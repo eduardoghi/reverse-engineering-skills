@@ -120,6 +120,20 @@ Read only the file that matches the problem. Each one is self-contained.
    interface calls go through `call dword [reg + offset]` and don't show up. For those, find the VMT
    slot that points at the method (a `ptr` hit) and search for its offset.
 
+   To go the other way, from a virtual or interface call to the methods it can reach, run
+   `bpl-xref vcall app.bpl 0x0045b2c4 --with other.bpl`. It decodes the function by following its
+   jumps, including the code the RTL enters through exception frames, and traces the object back
+   through every instruction that can have set it on any path. A constructor gives the exact class,
+   and a function result in `eax` is a class instance. A published field gives the field type.
+   `Self`, a parameter or a var parameter that gives an object back has the type in the mangled name.
+   A local that the RTL handles as an interface is an interface. An object passed as `Self` to a
+   static method is at least that class, but only when that call runs on every path to the virtual
+   call and the object comes from code that runs once. When the paths bring different values, it
+   lists the targets of each, and without a type every class counts. A static class that isn't
+   defined in the given files doesn't narrow anything, so pass the packages of the base classes with
+   `--with`. It assumes that no local is read before it's written and that a function result in
+   `eax` isn't a `Pointer` hard-cast to an interface.
+
    A call on an interface pointer (`mov ebx, [eax]; call dword [ebx + 0x74]`) doesn't use the class
    VMT. Its slot holds a stub that adjusts `Self` and jumps to the method (`add eax, -0x1c; jmp
    Method`, or `add dword [esp+4], -0x18; jmp Method` for a stdcall method), and the tables of all
@@ -351,7 +365,30 @@ with a literal can be read statically wherever a method reads it.
   (`@Unit@TClass@`). Methods that are only reached through a slot show no `call` references, so this is also how
   to find who runs them. The other way works too. To name the method behind a slot, read the dword at the class
   VMT export plus the slot offset and look the address up in the exports. When the class comes from another
-  package, do this in that package, where its VMT and methods are exported.
+  package, do this in that package, where its VMT and methods are exported. `bpl-xref vcall` does this search
+  for one call and keeps only the classes the type of the object allows.
+- **An interface never comes back in `eax`.** A function that returns an interface takes the result in a hidden
+  var parameter. An object used right after a call, straight from `eax`, is a class instance, and a call on it
+  goes through the VMT, not through an interface table.
+- **Which classes can share a process.** A package doesn't load into an EXE that already contains one of its
+  units, nor when it requires a package that does, because the RTL rejects duplicate units. Read the
+  `PACKAGEINFO` resource of each file (the units it contains and the packages it requires) before listing the
+  targets of a virtual call. A class that only exists in a server EXE is never the object of a call made in a
+  package.
+- **Interface table stubs and VMT slots are different targets.** At the same offset, the VMT of a class and the
+  table of an interface point at different methods. Count only the interface stubs when the object came from
+  an interface reference (`IntfCopy`, `IntfClear` or a `DelphiInterface` parameter), and only the VMT when it
+  is a class instance.
+- **Follow a value through every path.** Walking back in a straight line from a use finds the nearest assignment
+  above it, which at the end of an `if`, at the top of a loop or in a finally block is only one of the ways into
+  that point. Look for every jump that lands between the assignment and the use, and for the handlers an
+  exception frame pushes (`push offset handler` before `push dword ptr fs:[eax]`, and the address pushed after
+  `mov fs:[eax], edx` that the finally block returns to). A call inside an `if` (`if obj is TA then TA(obj).Foo`)
+  says nothing about the object after the `if`.
+- **A local can change without a write in the function.** A `lea` of it, or of a record or ShortString that
+  contains it, passed to a routine lets that routine write it, and a nested procedure (called after `push ebp`)
+  can write any local of its parent. The RTL helpers write only the variable they get (a string or interface is
+  4 bytes, a Variant 16), and `InitializeRecord` and `FinalizeRecord` only touch the managed fields.
 - **`TTreeNode.MoveTo` expands the new parent.** After the move it calls `SetChildren(True)` and
   `SetExpanded(True)` on the destination, which fires the tree's `OnExpanding`. In a program that asks for a
   password or loads data on expansion, that runs for every node moved. Switch the event off during the moves
