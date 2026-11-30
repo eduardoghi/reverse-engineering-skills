@@ -337,9 +337,12 @@ class Image:
     def resources(self, type_id):
         """Yield (entry, language, file offset, bytes) for each resource of a type, in every language.
 
-        Entries whose data lies outside the file are skipped.
+        Entries whose data lies outside the file are skipped. The directory is parsed once:
+        pefile counts the resource entries it reads on a file and stops at MAX_RESOURCE_ENTRIES,
+        so parsing it again on every call ends up with no resources at all in a big package.
         """
-        self.pe.parse_data_directories(directories=[pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_RESOURCE"]])
+        if not hasattr(self.pe, "DIRECTORY_ENTRY_RESOURCE"):
+            self.pe.parse_data_directories(directories=[pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_RESOURCE"]])
         root = getattr(self.pe, "DIRECTORY_ENTRY_RESOURCE", None)
         for rtype in root.entries if root else []:
             if rtype.id != type_id or not hasattr(rtype, "directory"):

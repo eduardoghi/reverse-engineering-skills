@@ -5,6 +5,8 @@ and record references, an import thunk, AnsiString literals, VMTs with published
 methods and fields, form and string table resources, exports and a relocation
 table. Run with `python3 -m unittest discover -s tests`. Needs pefile.
 """
+import importlib.machinery
+import importlib.util
 import json
 import os
 import struct
@@ -622,6 +624,19 @@ class DfmTest(Fixtures):
         out = self.ok("dfm", self.bpl)
         self.assertRegex(out, r"TFORDEREDIT  FOrderEdit: TFOrderEdit  \d+ bytes  4 events")
         self.assertRegex(out, r"TFGHOST  FGhost: TFGhost  \d+ bytes  1 events")
+
+    def test_resources_are_parsed_once(self):
+        loader = importlib.machinery.SourceFileLoader("bpl_xref_module", BPL_XREF)
+        module = importlib.util.module_from_spec(importlib.util.spec_from_loader("bpl_xref_module", loader))
+        loader.exec_module(module)
+        img = module.Image(self.bpl)
+        calls, parse = [], img.pe.parse_data_directories
+        img.pe.parse_data_directories = lambda *a, **k: (calls.append(1), parse(*a, **k))[1]
+        first = img.form_resources()
+        self.assertTrue(first)
+        for _ in range(3):
+            self.assertEqual(img.form_resources(), first)
+        self.assertLessEqual(len(calls), 1)
 
     def test_text_keeps_cp1252_caption(self):
         out = self.ok("dfm", self.bpl, "TFORDEREDIT")
