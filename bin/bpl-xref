@@ -7,6 +7,7 @@
   bpl-xref strings FILE               every literal and resourcestring, sorted for diff
   bpl-xref dfm FILE [FORM...]         list form resources or print them as text
   bpl-xref vmt FILE [CLASS...]        list classes or print published methods and fields
+  bpl-xref vcall FILE ADDR...         list the methods a virtual or interface call can reach
 
 Each reference in code shows the nearest function prologue before it
 (push ebp; mov ebp, esp) and the exported functions around it. Nested
@@ -46,8 +47,8 @@ MAX_CANDIDATES = 10
 # VMT slots as offsets from the class pointer. Delphi 2009 added three virtual
 # methods between vmtParent and the VMT, which moved every slot 12 bytes back.
 VMT_LAYOUTS = {
-    "Delphi 2 to 2007": {"self": -0x4C, "fields": -0x38, "methods": -0x34, "name": -0x2C, "parent": -0x24},
-    "Delphi 2009 or later": {"self": -0x58, "fields": -0x44, "methods": -0x40, "name": -0x38, "parent": -0x30},
+    "Delphi 2 to 2007": {"self": -0x4C, "intf": -0x48, "fields": -0x38, "methods": -0x34, "name": -0x2C, "parent": -0x24},
+    "Delphi 2009 or later": {"self": -0x58, "intf": -0x54, "fields": -0x44, "methods": -0x40, "name": -0x38, "parent": -0x30},
 }
 # Code page of AnsiString literals and form strings, the Windows ANSI code
 # page of Western European and Brazilian installs. Unlike latin-1 it maps
@@ -73,6 +74,9 @@ def safe(text):
 
 
 class Image:
+    # Every file opened in this run, where vcall looks for the code of an imported routine.
+    opened = []
+
     def __init__(self, path, allow_64=False):
         # pefile stops at 8192 exports by default and treats the rest as
         # corrupt. Delphi packages export every unit symbol and easily pass
@@ -102,6 +106,18 @@ class Image:
         self._records = None
         self._export_names = None
         self.string_ranges = []
+        self._export_vas = None
+        Image.opened.append(self)
+
+    def export_va(self, name):
+        """Address of the export with that name, or None."""
+        if self._export_vas is None:
+            self._export_vas = {}
+            if hasattr(self.pe, "DIRECTORY_ENTRY_EXPORT"):
+                for sym in self.pe.DIRECTORY_ENTRY_EXPORT.symbols:
+                    if sym.name:
+                        self._export_vas.setdefault(sym.name.decode("latin-1"), self.base + sym.address)
+        return self._export_vas.get(name)
 
     def in_code(self, va):
         rva = va - self.base
@@ -1224,6 +1240,1439 @@ def cmd_vmt(img, args):
         sys.exit("bpl-xref: no class with that name (run without CLASS to list them)")
 
 
+# vcall: the methods a virtual or interface call can reach.
+#
+# The object of `call dword [reg + offset]` is followed back through every
+# path of the function: the code is decoded by following the jumps, and each
+# register or local is traced to every instruction that can have set it.
+
+FLOW_LIMIT = 0x40000
+# How many decoded functions stay in memory. Each keeps its instructions with capstone details.
+FLOW_CACHE = 32
+# The definition of every local at once, by a nested procedure or a write through esp.
+ALL_LOCALS = ("L", "*")
+TRACKED = ("eax", "ebx", "ecx", "edx", "esi", "edi")
+REG32 = dict(zip(TRACKED, TRACKED), al="eax", ah="eax", ax="eax", bl="ebx", bh="ebx", bx="ebx",
+             cl="ecx", ch="ecx", cx="ecx", dl="edx", dh="edx", dx="edx", si="esi", di="edi")
+# RTL routines whose var parameter is one managed variable, with its size. A local whose address
+# only goes to them changes only there. The array clears take the count in edx.
+MANAGED_VAR = (("@System@@LStrArrayClr$", None), ("@System@@UStrArrayClr$", None), ("@System@@WStrArrayClr$", None),
+               ("@System@@Var", 16), ("@System@@LStr", 4), ("@System@@UStr", 4), ("@System@@WStr", 4),
+               ("@System@@Intf", 4), ("@System@@DynArray", 4))
+# Helpers of those families that write a ShortString or an array instead.
+WIDE_WRITE = re.compile(r"ShortStr|To(?:String|Array)")
+# Routines outside those families that write nil to the variable whose address they get.
+NIL_VAR = ("@Sysutils@FreeAndNil$",)
+# RTL routines that only set the managed fields of a record or array to nil (or add a reference to
+# them). A field that holds an object stays as it was, and a nil one makes the call fail, so for an
+# object they write nothing.
+MANAGED_ONLY = ("@System@@InitializeRecord$", "@System@@FinalizeRecord$", "@System@@AddRefRecord$",
+                "@System@@InitializeArray$", "@System@@FinalizeArray$", "@System@@AddRefArray$")
+# CopyRecord writes the whole record in eax, whose type info goes in ecx.
+COPY_RECORD = "@System@@CopyRecord$"
+# FillChar(var X; Count in edx; Value in cl). Zero bytes make every object in X nil.
+FILL_CHAR = ("@System@@FillChar$", "@System@FillChar$")
+# Bytes of a var parameter by its one-letter type in the mangled name.
+LETTER_SIZE = {"c": 1, "o": 1, "b": 2, "s": 2, "i": 4, "l": 4, "f": 4, "d": 8, "j": 8, "g": 10}
+# tkLString, tkWString, tkVariant, tkArray, tkRecord, tkInterface, tkDynArray and tkUString.
+TYPE_KIND_SIZE = {10: 4, 11: 4, 12: 16, 15: 4, 17: 4, 18: 4}
+# What the compiler calls to finalize the managed locals, each on a whole variable.
+FINALIZE = {"@System@@LStrClr$": 4, "@System@@UStrClr$": 4, "@System@@WStrClr$": 4, "@System@@IntfClear$": 4,
+            "@System@@DynArrayClear$": 4, "@System@@VarClr$": 16, "@System@@FinalizeRecord$": None,
+            "@System@@FinalizeArray$": None, "@System@@LStrArrayClr$": "edx", "@System@@UStrArrayClr$": "edx",
+            "@System@@WStrArrayClr$": "edx"}
+# A local whose address goes to one of them holds an interface reference.
+INTF_HELPERS = ("@System@@IntfCopy$", "@System@@IntfClear$", "@System@@IntfCast$")
+# The RTL runs the code right after a jump to one of them when an exception unwinds the frame.
+FINALLY_HANDLERS = ("@System@@HandleFinally$", "@System@@HandleAnyException$", "@System@@HandleAutoException$")
+ON_EXCEPTION = "@System@@HandleOnException$"
+# The borland mangling of a parameter: modifiers, then a length-prefixed name such as
+# 17System@AnsiString or a one-letter type.
+PARAM = re.compile(r"([xrpuw]*)(?:(\d+)|([a-z]))")
+# One-letter types and named types that the register convention passes in eax, edx and ecx.
+REGISTER_LETTERS = set("csilob")
+REGISTER_NAMES = ("System@AnsiString", "System@WideString", "System@UnicodeString", "System@Variant",
+                  "System@OleVariant", "System@%DelphiInterface$")
+
+
+def disassembler():
+    try:
+        import capstone
+    except ImportError:
+        sys.exit("bpl-xref: vcall needs the capstone module (pacman -S python-capstone or pip install capstone)")
+    return capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_32)
+
+
+def params_of(name):
+    """(modifiers, type) of each explicit parameter in a mangled name, the type being the name
+    for a length-prefixed type and the letter otherwise. `tN` repeats the type of parameter N,
+    and a lone `v` means no parameters."""
+    sig = name.split("$qqr", 1)[1] if "$qqr" in name else ""
+    if sig == "v":
+        return []
+    out, pos = [], 0
+    while pos < len(sig):
+        m = PARAM.match(sig, pos)
+        if not m:
+            break
+        if m.group(2):
+            n = int(m.group(2))
+            out.append((m.group(1), sig[m.end():m.end() + n]))
+            pos = m.end() + n
+        elif m.group(3) == "t" and m.end() < len(sig) and sig[m.end()].isalnum():
+            k = int(sig[m.end()], 36) - 1
+            if not 0 <= k < len(out):
+                break
+            out.append((m.group(1) + out[k][0], out[k][1]))
+            pos = m.end() + 1
+        else:
+            out.append((m.group(1), m.group(3)))
+            pos = m.end()
+    return out
+
+
+def register_param(mods, t):
+    """Whether the register convention passes a parameter of this mangled type in a register.
+    Floating point and 8-byte types go on the stack."""
+    return "p" in mods or "r" in mods or t in REGISTER_LETTERS or t.startswith(REGISTER_NAMES)
+
+
+# RTL helpers declared without parameters that take none from the stack. The others of System
+# can take some (LStrCopy takes the result, LStrCatN the strings), so their names say nothing.
+RTL_NO_STACK = ("LStrLen", "LStrAsg", "LStrLAsg", "LStrClr", "LStrArrayClr", "LStrCmp", "LStrEqual", "LStrCat",
+                "LStrCat3", "LStrFromString", "LStrFromPChar", "LStrFromChar", "LStrFromWStr", "LStrToPChar",
+                "LStrAddRef", "LStrSetLength", "LStrDelete", "LStrInsert", "LStrPos", "WStrLen", "WStrAsg",
+                "WStrLAsg", "WStrClr", "WStrArrayClr", "WStrCmp", "WStrEqual", "WStrCat", "WStrCat3",
+                "WStrFromLStr", "WStrToPWChar", "UStrLen", "UStrAsg", "UStrLAsg", "UStrClr", "UStrArrayClr",
+                "UStrCmp", "UStrEqual", "UStrCat", "UStrCat3", "IntfClear", "IntfCopy", "IntfCast", "IntfAddRef",
+                "VarClr", "VarCopy", "DynArrayClear", "DynArrayAsg", "DynArrayLength", "DynArrayHigh",
+                "InitializeRecord", "FinalizeRecord", "AddRefRecord", "CopyRecord", "InitializeArray",
+                "FinalizeArray", "AddRefArray", "IsClass", "AsClass", "ClassCreate", "AfterConstruction",
+                "BeforeDestruction", "DoneExcept", "RaiseExcept", "RaiseAgain", "HandleFinally",
+                "HandleAnyException", "HandleOnException", "HandleAutoException", "TryFinallyExit",
+                "CheckAutoResult", "Round", "Trunc")
+# RTL helpers that take something from the stack: (modifiers, type, dwords) of each, last pushed last.
+RTL_STACK = {"LStrCopy": [("r", "System@AnsiString", 1)], "WStrCopy": [("r", "System@WideString", 1)],
+             "UStrCopy": [("r", "System@UnicodeString", 1)]}
+
+
+def stack_params(name, count=None):
+    """(params, full) for a register-convention routine: the (modifiers, type, dwords) of each
+    parameter it takes from the stack, in the order they are pushed, and whether the three
+    registers are in use, when a hidden result also goes on the stack. params is None when the
+    name doesn't say: no mangled name, a parameter whose size is unknown, or an RTL helper outside
+    the lists. count is the edx constant before a call to LStrCatN, which takes that many strings."""
+    m = re.match(r"@System@@([A-Za-z0-9]+)\$", name or "")
+    if m:
+        if m.group(1) in RTL_NO_STACK:
+            return [], False
+        if m.group(1) in RTL_STACK:
+            return RTL_STACK[m.group(1)], False
+        if m.group(1) in ("LStrCatN", "WStrCatN", "UStrCatN") and count is not None and 0 < count < 256:
+            return [("x", "System@AnsiString", 1)] * count, False
+        return None, False
+    if "$qqr" not in (name or ""):
+        return None, False
+    regs = 2 if "$bctr$" in name else (1 if class_of_method(name) else 0)
+    out = []
+    for mods, t in params_of(name):
+        if register_param(mods, t) and regs < 3:
+            regs += 1
+        elif register_param(mods, t):
+            out.append((mods, t, 1))
+        elif t in ("d", "j", "f", "g"):
+            out.append((mods, t, {"d": 2, "j": 2, "f": 1, "g": 3}[t]))
+        else:
+            return None, False
+    return out, regs >= 3
+
+
+def var_type(mods, t):
+    """(bytes, kind, type) for a parameter of this mangled type that gets an address: the bytes
+    the routine can write through it, and the kind and type of an object it gives back there
+    ("class" or "interface", or None). The bytes are 0 for a parameter passed by value or const,
+    a pointer to const included (a const open array), and None when unknown (an untyped pointer,
+    a record, a hidden result, whose type t is None)."""
+    unknown = (None, None, None)
+    if t is None:
+        return unknown
+    if "r" not in mods:
+        return (0, None, None) if "p" not in mods or "x" in mods else unknown
+    if "p" in mods:
+        return 4, ("class" if len(t) > 1 else None), (t.rsplit("@", 1)[-1] if len(t) > 1 else None)
+    if t in LETTER_SIZE:
+        return LETTER_SIZE[t], None, None
+    m = re.search(r"DelphiInterface\$t\d+(?:[^@%]+@)*([^@%]+)%", t)
+    if m:
+        return 4, "interface", m.group(1)
+    if t.startswith(("System@AnsiString", "System@WideString", "System@UnicodeString")):
+        return 4, None, None
+    if t.startswith(("System@Variant", "System@OleVariant")):
+        return 16, None, None
+    return unknown
+
+
+def class_of_method(name):
+    """TClass for @Unit@TClass@Method$... and for its destructor, or None."""
+    m = re.match(r"@(?:[^@$]+@)+?(T[^@$]+)@(?:[^@$]+|\$bdtr)\$", name or "")
+    return m.group(1) if m else None
+
+
+def alt(kind, type=None, exact=False, origin=None, step=""):
+    """One value an object can have: kind "class", "interface", "nil" or None (unknown)."""
+    return {"kind": kind, "type": type, "exact": exact, "origin": origin, "steps": [step] if step else []}
+
+
+class Flow:
+    """Control flow and definitions of the function at start.
+
+    The code is decoded by following the jumps. Control enters at the start
+    and, from the RTL, at the handlers of the exception frames: the addresses
+    the code pushes, the code after a jump to HandleFinally or
+    HandleAnyException, and the handlers of a HandleOnException table. error
+    says why the function couldn't be decoded.
+    """
+
+    def __init__(self, img, start, limit=FLOW_LIMIT, decode_only=False):
+        import capstone
+        self.cs, self.X = capstone, capstone.x86
+        self.md = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_32)
+        self.md.detail = True
+        self.img, self.start, self.end = img, start, start + limit
+        self.funcs = img.__dict__.setdefault("_func_set", set(img.func_addrs))
+        self.insn, self.jumps, self.handlers = {}, {}, set()
+        self.error, self.memo = None, {}
+        self._decode()
+        if self.error is None and not decode_only:
+            self._blocks()
+        if self.error is None and not decode_only:
+            self._locals()
+
+    def _fail(self, why):
+        self.error = why
+
+    # -- decoding -------------------------------------------------------
+
+    def _one(self, va):
+        off = self.img.to_off(va)
+        if off is None:
+            return None
+        return next(self.md.disasm(bytes(self.img.data[off:off + 16]), va, 1), None)
+
+    def _thunk(self, t):
+        off = self.img.to_off(t)
+        if off is not None and self.img.data[off:off + 2] == b"\xff\x25":
+            slot = struct.unpack_from("<I", self.img.data, off + 2)[0]
+            if slot in self.img.iat():
+                return slot
+        return None
+
+    def name_at(self, t):
+        """Export or import name of the code at t, or ''."""
+        name = self.img.export_name(t)
+        if name:
+            return name
+        slot = self._thunk(t)
+        return self.img.iat()[slot][1] if slot is not None else ""
+
+    def callee(self, x):
+        """Name of the routine a direct call or a call through the IAT reaches, or ''."""
+        op = x.operands[0] if x.operands else None
+        if op is None:
+            return ""
+        if op.type == self.X.X86_OP_IMM:
+            return self.name_at(op.imm & 0xFFFFFFFF)
+        if op.type == self.X.X86_OP_MEM and not op.mem.base and not op.mem.index:
+            slot = op.mem.disp & 0xFFFFFFFF
+            return self.img.iat()[slot][1] if slot in self.img.iat() else ""
+        return ""
+
+    def _inside(self, t):
+        return (self.start <= t < self.end and self.img.in_code(t) and self._thunk(t) is None
+                and (t == self.start or t not in self.funcs))
+
+    def _frame_push(self, x, prev, va):
+        """Whether `push imm` at va builds an exception frame: the handler pushed right before
+        `push dword ptr fs:[eax]` (or fs:[0] in a nested frame), or the address a finally block
+        returns to, pushed right after `mov dword ptr fs:[eax], edx` closes the frame."""
+        nxt = self._one(va + x.size)
+        return bool((nxt and nxt.mnemonic == "push" and re.fullmatch(r"dword ptr fs:\[[^\]]+\]", nxt.op_str))
+                    or (prev and prev.mnemonic == "mov" and re.fullmatch(r"dword ptr fs:\[[^\]]+\], edx", prev.op_str)))
+
+    def _check_pushes(self, pushes):
+        """Other constants pushed that point into the function. Past the last instruction they are
+        literals, which come after the code. One that starts an instruction can be an entry, and
+        one that falls in a gap or inside an instruction leaves the code unknown."""
+        last = max(a + x.size for a, x in self.insn.items())
+        for v in sorted(pushes):
+            if v >= last:
+                continue
+            if v in self.insn:
+                self.handlers.add(v)
+            else:
+                return self._fail(f"a constant pushed in the function points at 0x{v:08x}, between its instructions")
+
+    def _enter(self, v, work):
+        if not self.start <= v < self.end:
+            return self._fail(f"a handler at 0x{v:08x} lies outside the function")
+        self.handlers.add(v)
+        work.append(v)
+
+    def _on_exception(self, at, work, strict):
+        """Enter the handlers of the table after a jump to HandleOnException: a count, then the
+        class and the handler of each `on` clause."""
+        count = self.img.read_u32(at)
+        handlers = [self.img.read_u32(at + 8 + 8 * e) for e in range(count)] if count and 0 < count < 64 else []
+        table_end = at + 4 + 8 * len(handlers)
+        if not handlers or not all(h and table_end <= h < self.end and self.img.in_code(h) for h in handlers):
+            if strict:
+                self._fail(f"no HandleOnException table at 0x{at:08x}")
+            return False
+        for h in handlers:
+            self._enter(h, work)
+        return True
+
+    def _padding(self, at):
+        off = self.img.to_off(at)
+        if off is None:
+            return True
+        if at % 4 == 0 and self.img.data[off:off + 3] == PROLOGUE:
+            return True
+        tail = bytes(self.img.data[off:off + (-at) % 4])
+        return all(b in (0x00, 0x90, 0xCC) for b in tail) or tail in (b"\x8b\xc0", b"\x8d\x40\x00")
+
+    def _after_exit(self, t, nxt, work):
+        """A jump that leaves the function: a tail call, or the jump of an exception handler, after
+        which comes code the RTL runs."""
+        name = self.name_at(t)
+        if name.startswith(FINALLY_HANDLERS):
+            self._enter(nxt, work)
+        elif name.startswith(ON_EXCEPTION):
+            self._on_exception(nxt, work, strict=True)
+        elif not name:
+            # Without names, as in an EXE, any jump out may be the jump of a handler.
+            if not self._on_exception(nxt, work, strict=False) and not self._padding(nxt):
+                self._enter(nxt, work)
+
+    def _case_table(self, x, recent):
+        """Targets of `jmp dword [idx*4 + table]`, bounded by the `cmp idx, n` and `ja` before it."""
+        op = x.operands[0]
+        if op.type != self.X.X86_OP_MEM or op.mem.base or not op.mem.index or op.mem.scale != 4:
+            return None
+        idx = REG32.get(x.reg_name(op.mem.index))
+        bound, jcc = None, None
+        for y in reversed(recent[:-1]):
+            ops = y.operands
+            if y.mnemonic in ("ja", "jae", "jbe", "jb"):
+                jcc = jcc or y.mnemonic
+                continue
+            if (y.mnemonic == "cmp" and len(ops) == 2 and ops[0].type == self.X.X86_OP_REG
+                    and REG32.get(y.reg_name(ops[0].reg)) == idx and ops[1].type == self.X.X86_OP_IMM):
+                bound = ops[1].imm
+                break
+            if idx in self._regs(y)[1]:
+                return None
+        if bound is None or jcc not in ("ja", "jae") or not 0 <= bound < 4096:
+            return None
+        table = op.mem.disp & 0xFFFFFFFF
+        targets = [self.img.read_u32(table + 4 * k) for k in range(bound + 1 if jcc == "ja" else bound)]
+        return targets if all(t is not None and self._inside(t) for t in targets) else None
+
+    def _decode(self):
+        X, work, pushes = self.X, [self.start], set()
+        while work and self.error is None:
+            va, recent = work.pop(), []
+            while va not in self.insn and self.error is None:
+                if not self._inside(va):
+                    return self._fail(f"the code runs out of the function at 0x{va:08x}")
+                x = self._one(va)
+                if x is None:
+                    return self._fail(f"no instruction at 0x{va:08x}")
+                self.insn[va] = x
+                recent = recent[-7:] + [x]
+                m, nxt, ops = x.mnemonic, va + x.size, x.operands
+                if m == "push" and ops and ops[0].type == X.X86_OP_IMM:
+                    v = ops[0].imm & 0xFFFFFFFF
+                    if self._frame_push(x, recent[-2] if len(recent) > 1 else None, va):
+                        if not self._inside(v):
+                            return self._fail(f"an exception frame at 0x{va:08x} points outside the function")
+                        self._enter(v, work)
+                    elif self.start < v < self.end:
+                        pushes.add(v)
+                if m in ("ret", "retf"):
+                    break
+                if x.group(self.cs.CS_GRP_JUMP):
+                    if ops[0].type != X.X86_OP_IMM:
+                        table = self._case_table(x, recent) if m == "jmp" else None
+                        if table is None:
+                            return self._fail(f"indirect jump at 0x{va:08x}")
+                        self.jumps[va] = set(table)
+                        work.extend(table)
+                        break
+                    t = ops[0].imm & 0xFFFFFFFF
+                    if m == "jmp":
+                        if self._inside(t):
+                            self.jumps[va] = {t}
+                            work.append(t)
+                        else:
+                            self.jumps[va] = set()
+                            self._after_exit(t, nxt, work)
+                        break
+                    if not self._inside(t):
+                        return self._fail(f"conditional jump out of the function at 0x{va:08x}")
+                    self.jumps[va] = {t}
+                    work.append(t)
+                va = nxt
+        if self.error is None:
+            self._check_pushes(pushes)
+
+    def _blocks(self):
+        self.order = sorted(self.insn)
+        for a, b in zip(self.order, self.order[1:]):
+            if a + self.insn[a].size > b:
+                return self._fail(f"instructions overlap at 0x{b:08x}")
+        self.pos = {a: k for k, a in enumerate(self.order)}
+        leaders = {self.start} | self.handlers
+        for a in self.order:
+            leaders |= self.jumps.get(a, set())
+            if a in self.jumps or self.insn[a].mnemonic in ("ret", "retf"):
+                leaders.add(a + self.insn[a].size)
+        self.blocks, self.block_of, cur, end = {}, {}, None, None
+        for a in self.order:
+            if a in leaders or a != end:
+                cur = a
+                self.blocks[cur] = []
+            self.blocks[cur].append(a)
+            self.block_of[a] = cur
+            end = a + self.insn[a].size
+        self.succ = {b: set() for b in self.blocks}
+        self.pred = {b: set() for b in self.blocks}
+        for b, vs in self.blocks.items():
+            last = self.insn[vs[-1]]
+            outs = set(self.jumps.get(vs[-1], ()))
+            nxt = vs[-1] + last.size
+            if last.mnemonic not in ("jmp", "ret", "retf") and nxt in self.blocks:
+                outs.add(nxt)
+            for t in outs:
+                self.succ[b].add(t)
+                self.pred[t].add(b)
+
+    # -- locals and definitions -----------------------------------------
+
+    def _regs(self, x):
+        """(registers read, registers written), as the tracked 32-bit registers."""
+        try:
+            reads, writes = x.regs_access()
+        except self.cs.CsError:
+            return set(TRACKED), set(TRACKED)
+        name = x.reg_name
+        return ({REG32[name(r)] for r in reads if name(r) in REG32},
+                {REG32[name(r)] for r in writes if name(r) in REG32})
+
+    def _src(self, x, op):
+        X = self.X
+        if op.type == X.X86_OP_REG:
+            n = x.reg_name(op.reg)
+            return ("reg", n) if n in TRACKED else ("other", n)
+        if op.type == X.X86_OP_IMM:
+            return ("nil",) if op.imm == 0 else ("imm", op.imm & 0xFFFFFFFF)
+        if op.type == X.X86_OP_MEM and op.size == 4 and not op.mem.index and not op.mem.segment:
+            base = x.reg_name(op.mem.base) if op.mem.base else None
+            if base == "ebp" and self.framed:
+                return ("local", op.mem.disp)
+            if base in TRACKED:
+                return ("field", base, op.mem.disp)
+            if base is None:
+                return ("abs", op.mem.disp & 0xFFFFFFFF)
+        return ("other", x.op_str)
+
+    def _block_before(self, va):
+        """The instructions of va's block before va, nearest first."""
+        vs = self.blocks[self.block_of[va]]
+        return [self.insn[a] for a in reversed(vs[:vs.index(va)])]
+
+    def _const_before(self, va, reg):
+        """The constant the block puts in reg before va, or None."""
+        for y in self._block_before(va):
+            if reg in self._regs(y)[1]:
+                ops = y.operands
+                if self._zeroes(y) and y.reg_name(ops[0].reg) == reg:
+                    return 0
+                if y.mnemonic == "mov" and ops[1].type == self.X.X86_OP_IMM and y.reg_name(ops[0].reg) == reg:
+                    return ops[1].imm
+                return None
+        return None
+
+    def _lea_of(self, va, reg):
+        """disp of the `lea reg, [ebp + disp]` that last set reg before va in its block, or None."""
+        for y in self._block_before(va):
+            if reg in self._regs(y)[1]:
+                ops = y.operands
+                if (y.mnemonic == "lea" and y.reg_name(ops[0].reg) == reg and ops[1].mem.base
+                        and y.reg_name(ops[1].mem.base) == "ebp" and not ops[1].mem.index):
+                    return ops[1].mem.disp
+                return None
+        return None
+
+    def _lea_use(self, va):
+        """Where the address a `lea` computes goes in its block: "dead" when it is dropped, (call,
+        callee, registers holding it, None) for a call that receives it in registers, (call,
+        callee, {"stack"}, (modifiers, type)) for one that takes it from the stack in a parameter
+        it can write, None otherwise. A push and its pop keep the address across calls that take
+        nothing from the stack, and a stack parameter that is only read lets it go on."""
+        x = self.insn[va]
+        dest = x.reg_name(x.operands[0].reg)
+        if dest in ("esp", "ebp"):
+            return "dead"
+        held = {REG32.get(dest)} - {None}
+        if not held:
+            return None
+        stack = []
+        vs = self.blocks[self.block_of[va]]
+        for a in vs[vs.index(va) + 1:]:
+            y = self.insn[a]
+            ops = y.operands
+            if y.mnemonic == "call":
+                name = self.callee(y)
+                if held & {"eax", "ecx", "edx"}:
+                    return (a, name, held, None) if True not in stack else None
+                if True in stack:
+                    slots = self._stack_slots(a)
+                    if slots is None:
+                        return None
+                    n = len(slots)
+                    # The last parameter is the last push. A const open array (pointer to const)
+                    # is only read, and any other parameter that gets the address can write through it.
+                    taken = stack[max(0, len(stack) - n):]
+                    got = [slot for flag, slot in zip(reversed(taken), reversed(slots)) if flag]
+                    del stack[max(0, len(stack) - n):]
+                    written = [slot for slot in got if var_type(*slot)[0] != 0]
+                    if len(written) > 1 or (written and (True in stack or held)):
+                        return None
+                    if written:
+                        return a, name, {"stack"}, written[0]
+                else:
+                    stack = []
+                held -= {"eax", "ecx", "edx"}
+                continue
+            if y.mnemonic == "push":
+                stack.append(ops[0].type == self.X.X86_OP_REG and y.reg_name(ops[0].reg) in held)
+                continue
+            if y.mnemonic == "pop" and ops[0].type == self.X.X86_OP_REG:
+                r = y.reg_name(ops[0].reg)
+                if (stack.pop() if stack else False) and r in TRACKED:
+                    held.add(r)
+                else:
+                    held.discard(r)
+                continue
+            reads, writes = self._regs(y)
+            if self._zeroes(y):
+                reads = set()
+            copy = (y.mnemonic == "mov" and len(ops) == 2 and ops[0].type == ops[1].type == self.X.X86_OP_REG
+                    and y.reg_name(ops[1].reg) in held and y.reg_name(ops[0].reg) in TRACKED)
+            if copy:
+                held.add(y.reg_name(ops[0].reg))
+                continue
+            if reads & held or "esp" in self._raw_writes(y):
+                return None
+            held -= writes
+            if not held and True not in stack:
+                return "dead"
+        return None
+
+    def _escaped_at(self, va):
+        """Locals whose address some earlier lea let out and that va can change."""
+        return self.esc_at.get(va, ())
+
+    def _spread_escapes(self):
+        """esc_at: the escaped locals at each call and write through a pointer. A local escapes
+        from its lea on, in the rest of the block and in every block reachable from it."""
+        points = {b: [a for a in vs if self.insn[a].mnemonic == "call" or any(
+            op.type == self.X.X86_OP_MEM and op.access & self.cs.CS_AC_WRITE for op in self.insn[a].operands)]
+            for b, vs in self.blocks.items()}
+        handlers, reach = None, {}
+        self.esc_at = {}
+        for va, keys in self.escapes:
+            if not keys:
+                continue
+            b = self.block_of[va]
+            if b not in reach:
+                if handlers is None:
+                    handlers = self._closure(self.handlers)
+                reach[b] = self._closure(self.succ[b]) | handlers
+            after = [a for a in points[b] if a > va]
+            for b2 in reach[b]:
+                after += points[b2]
+            for a in after:
+                self.esc_at.setdefault(a, set()).update(keys)
+
+    def _closure(self, starts):
+        seen, work = set(), list(starts)
+        while work:
+            b = work.pop()
+            if b not in seen:
+                seen.add(b)
+                work.extend(self.succ[b])
+        return frozenset(seen)
+
+    def _typeinfo_size(self, call, reg):
+        """Bytes of the type whose type info goes in reg to the call at va, from a cell of this
+        file (`mov reg, [cell]`), or None. An array routine also takes the count in ecx."""
+        for y in self._block_before(call):
+            if reg in self._regs(y)[1]:
+                ops = y.operands
+                if not (y.mnemonic == "mov" and ops[1].type == self.X.X86_OP_MEM and not ops[1].mem.base
+                        and not ops[1].mem.index):
+                    return None
+                cell = ops[1].mem.disp & 0xFFFFFFFF
+                if cell in self.img.iat():
+                    return None
+                ti = self.img.read_u32(cell)
+                off = self.img.to_off(ti) if ti else None
+                if off is None:
+                    return None
+                kind, n = self.img.data[off], self.img.data[off + 1]
+                if kind in (13, 14):
+                    return self.img.read_u32(ti + 2 + n)
+                return TYPE_KIND_SIZE.get(kind)
+        return None
+
+    def _param_info(self, name, held):
+        """(bytes, kind, type) of the var parameter that gets the address in held, from the type in
+        the mangled name: the bytes a routine can write through it, and the kind and type of an
+        object it gives back there ("class" or "interface", or None). The bytes are 0 for a
+        parameter passed by value or const and None when unknown (an untyped pointer, a record, the
+        hidden result)."""
+        unknown = (None, None, None)
+        regs = [r for r in ("eax", "edx", "ecx") if r in held]
+        if len(regs) != 1 or "$qqr" not in name:
+            return unknown
+        cls = class_of_method(name)
+        k = ("eax", "edx", "ecx").index(regs[0]) - (1 if cls else 0)
+        params = params_of(name)
+        if not 0 <= k < len(params):
+            return unknown
+        for mods, t in params[:k]:
+            if not register_param(mods, t):
+                return unknown
+        return var_type(*params[k])
+
+    def _ret_dwords(self, call):
+        """Dwords the routine called at call takes off the stack, from the `ret N` in its own code,
+        found in this file or, for an import, in another file opened in this run. None when its
+        code isn't at hand. A finally block returns with a bare ret, so the largest N counts."""
+        x = self.insn[call]
+        op = x.operands[0] if x.operands else None
+        if op is None or op.type != self.X.X86_OP_IMM:
+            return None
+        target, img = op.imm & 0xFFFFFFFF, self.img
+        slot = self._thunk(target)
+        if slot is not None:
+            name = self.img.iat()[slot][1]
+            found = next(((im, im.export_va(name)) for im in Image.opened if im is not self.img and im.export_va(name)), None)
+            if not found:
+                return None
+            img, target = found
+        cache = img.__dict__.setdefault("_rets", {})
+        if target not in cache:
+            light = Flow(img, target, decode_only=True)
+            rets = [y for y in light.insn.values() if y.mnemonic == "ret"]
+            cache[target] = None if light.error or not rets else max(
+                (y.operands[0].imm if y.operands else 0) for y in rets) // 4
+        return cache[target]
+
+    def _stack_slots(self, call):
+        """(modifiers, type) of each stack dword the call at call takes, in push order, or None.
+        The type is None where it isn't known, as for a hidden result."""
+        y = self.insn[call]
+        name = self.callee(y)
+        params, full = stack_params(name, self._const_before(call, "edx"))
+        n = self._ret_dwords(call)
+        slots = None if params is None else [(mods, t) for mods, t, dw in params for _ in range(dw)]
+        if n is None:
+            return slots if slots is not None and not full else None
+        if slots is None:
+            return [("", None)] * n
+        if n == len(slots):
+            return slots
+        if full and n == len(slots) + 1:
+            return slots + [("r", None)]
+        return None
+
+    def _pushed(self, va):
+        """(push address, source operand) of the push that the pop at va takes back, in the same
+        block, or None. Each call in between has to take a known number of stack arguments."""
+        depth = 0
+        for y in self._block_before(va):
+            if y.mnemonic == "push":
+                if depth == 0:
+                    return y.address, self._src(y, y.operands[0])
+                depth -= 1
+            elif y.mnemonic == "pop":
+                depth += 1
+            elif y.mnemonic == "call":
+                slots = self._stack_slots(y.address)
+                if slots is None:
+                    return None
+                depth += len(slots)
+            elif "esp" in self._raw_writes(y):
+                return None
+        return None
+
+    def _zeroes(self, x):
+        """Whether x is `xor r, r` or `sub r, r`, which only writes zero, though it names r twice."""
+        ops = x.operands
+        return (x.mnemonic in ("xor", "sub") and len(ops) == 2 and ops[0].type == ops[1].type == self.X.X86_OP_REG
+                and ops[0].reg == ops[1].reg)
+
+    def _nested(self, va):
+        """Whether the call at va is to a nested procedure, which gets the frame pointer pushed and
+        can write any local of this function."""
+        for y in self._block_before(va)[:4]:
+            if y.mnemonic == "push":
+                return y.op_str == "ebp"
+        return False
+
+    def _stack_temp(self, va, op):
+        """Whether an esp-based write lands in stack the same block just allocated, below the locals."""
+        room = 0
+        for y in self._block_before(va):
+            ops = y.operands
+            if y.mnemonic == "push":
+                room += 4
+            elif y.mnemonic == "pop":
+                room -= 4
+            elif (y.mnemonic in ("add", "sub") and len(ops) == 2 and ops[0].type == self.X.X86_OP_REG
+                  and y.reg_name(ops[0].reg) == "esp" and ops[1].type == self.X.X86_OP_IMM):
+                room += -ops[1].imm if y.mnemonic == "add" else ops[1].imm
+            elif y.mnemonic == "call" or "esp" in self._raw_writes(y):
+                break
+        return 0 <= op.mem.disp and op.mem.disp + op.size <= room
+
+    def _raw_writes(self, x):
+        try:
+            return {x.reg_name(r) for r in x.regs_access()[1]}
+        except self.cs.CsError:
+            return {"esp", "ebp"}
+
+    def _epilogue(self, at):
+        for _ in range(8):
+            x = self.insn.get(at)
+            if x is None:
+                return False
+            if x.mnemonic in ("ret", "retf"):
+                return True
+            # The epilogue can load the result into eax first.
+            result = x.mnemonic in ("mov", "movzx") and x.operands[0].type == self.X.X86_OP_REG
+            if not (x.mnemonic == "pop" or result):
+                return False
+            at += x.size
+        return False
+
+    def _whole_vars(self):
+        """{disp: size or None} of the locals the compiler finalizes. They sit in the finally block
+        that returns to the epilogue, where each clear takes a whole variable."""
+        found = {}
+        for va in self.order:
+            x = self.insn[va]
+            ops = x.operands
+            if not (x.mnemonic == "push" and ops and ops[0].type == self.X.X86_OP_IMM
+                    and self._epilogue(ops[0].imm & 0xFFFFFFFF)):
+                continue
+            for a in self.order[self.pos[va] + 1:]:
+                y = self.insn[a]
+                if y.mnemonic in ("ret", "retf") or a in self.jumps:
+                    break
+                if y.mnemonic != "call":
+                    continue
+                name = self.callee(y)
+                kind = next((v for k, v in FINALIZE.items() if name.startswith(k)), False)
+                d = self._lea_of(a, "eax") if kind is not False else None
+                if d is None:
+                    continue
+                if kind == "edx":
+                    count = self._const_before(a, "edx")
+                    for i in range(count if count and count < 256 else 0):
+                        found[d + 4 * i] = 4
+                    if not count:
+                        found.setdefault(d, None)
+                elif kind is None:
+                    size = self._typeinfo_size(a, "edx")
+                    if size is not None and name.startswith("@System@@FinalizeArray$"):
+                        count = self._const_before(a, "ecx")
+                        size = size * count if count and count < 65536 else None
+                    found[d] = size
+                else:
+                    found[d] = kind
+        return found
+
+    def _locals(self):
+        X = self.X
+        x0, x1 = self.insn.get(self.start), self.insn.get(self.start + 1)
+        self.framed = bool(x0 and x0.mnemonic == "push" and x0.op_str == "ebp" and x1
+                           and x1.mnemonic == "mov" and x1.op_str == "ebp, esp")
+        if self.framed:
+            for va in self.order:
+                x = self.insn[va]
+                writes = self._raw_writes(x) if va != self.start + 1 else set()
+                nxt = self.insn.get(va + x.size)
+                if "ebp" in writes and not (x.mnemonic == "pop" and x.op_str == "ebp" and nxt and nxt.mnemonic == "ret"):
+                    self.framed = False
+                    break
+        # The dwords at [ebp + disp] this function uses or takes the address of.
+        self.keys = set()
+        leas = []
+        for va in self.order:
+            x = self.insn[va]
+            for op in x.operands:
+                if op.type == X.X86_OP_MEM and op.mem.base and x.reg_name(op.mem.base) == "ebp" and not op.mem.index:
+                    if x.mnemonic == "lea":
+                        leas.append((va, op.mem.disp))
+                        self.keys.add(op.mem.disp)
+                    elif op.size == 4:
+                        self.keys.add(op.mem.disp)
+        whole = self._whole_vars() if self.framed else {}
+        starts = sorted(whole)
+        # A local whose address goes to an RTL routine changes only in that call, since the RTL
+        # doesn't keep the address. Any other use can keep it, and then the local can change in any
+        # call or write through a pointer that can run after the lea.
+        self.intf_locals, self.call_writes, self.escapes, self.out_params = set(), {}, [], {}
+        for va, d in leas:
+            use = self._lea_use(va)
+            if use == "dead":
+                continue
+            size, kept = None, True
+            if use:
+                call, name, held, slot = use
+                if slot is not None:
+                    size, okind, otype = var_type(*slot)
+                    if okind:
+                        self.out_params[(call, d)] = (okind, otype)
+                    kept = not name.startswith("@System@@")
+                    held = set()
+                if name.startswith(INTF_HELPERS) and "eax" in held:
+                    self.intf_locals.add(d)
+                if held and held <= {"eax", "ecx", "edx"}:
+                    if name.startswith(MANAGED_ONLY) and held == {"eax"}:
+                        continue
+                    if name.startswith(NIL_VAR):
+                        size, kept = 4, False
+                    elif name.startswith(COPY_RECORD) and held == {"eax"}:
+                        size = self._typeinfo_size(call, "ecx")
+                        kept = size is None
+                    elif name.startswith(COPY_RECORD) and held == {"edx"}:
+                        continue
+                    elif name.startswith(FILL_CHAR) and held == {"eax"}:
+                        count = self._const_before(call, "edx")
+                        size = count if count is not None and 0 < count < 1 << 20 else None
+                        kept = size is None
+                        if size is not None:
+                            nil = self._const_before(call, "ecx") == 0
+                            writes = self.call_writes.setdefault(call, {})
+                            for k in self.keys:
+                                if d <= k < d + size:
+                                    writes[k] = ("nil", call) if nil else ("unknown", call)
+                            continue
+                    else:
+                        # A routine can keep the address of a var parameter, so the escape stays,
+                        # but only over the bytes of its type.
+                        size, okind, otype = self._param_info(name, held)
+                        if okind:
+                            self.out_params[(call, d)] = (okind, otype)
+                    for prefix, s in MANAGED_VAR:
+                        if name.startswith(prefix):
+                            if s is None:
+                                count = self._const_before(call, "edx")
+                                size = 4 * count if count and count < 256 else None
+                            elif not WIDE_WRITE.search(name):
+                                size = s
+                            kept = size is None
+                            break
+            if size is None:
+                size = whole.get(d)
+            if size is not None:
+                top = d + size
+            else:
+                # A variable of unknown size reaches at most the next variable the compiler finalizes.
+                top = next((s for s in starts if s > d), 0 if d < 0 else float("inf"))
+            keys = {k for k in self.keys if d <= k < top}
+            if kept:
+                self.escapes.append((va, keys))
+            else:
+                writes = self.call_writes.setdefault(use[0], {})
+                for k in keys:
+                    writes[k] = ("nil", use[0]) if use[1].startswith(NIL_VAR) else ("unknown", use[0])
+        self._spread_escapes()
+        self.out_by_call = {}
+        for (c, k), v in self.out_params.items():
+            self.out_by_call.setdefault(c, {})[k] = v
+        self.defs, self.all_defs = {}, {}
+        for va in self.order:
+            x = self.insn[va]
+            defs = {}
+            if x.mnemonic == "call":
+                defs["eax"] = ("call", va)
+                defs["ecx"] = defs["edx"] = ("unknown", va)
+                for k, d in self.call_writes.get(va, {}).items():
+                    defs[("L", k)] = d
+                if self._nested(va):
+                    defs = {r: d for r, d in defs.items() if not isinstance(r, tuple)}
+                    defs[ALL_LOCALS] = ("unknown", va)
+                for k in self._escaped_at(va):
+                    defs[("L", k)] = ("unknown", va)
+                for k, (okind, otype) in self.out_by_call.get(va, {}).items():
+                    if not self._nested(va):
+                        defs[("L", k)] = ("out", va, okind, otype)
+            else:
+                ops = x.operands
+                for r in self._regs(x)[1]:
+                    if x.mnemonic == "mov" and ops[0].type == X.X86_OP_REG and x.reg_name(ops[0].reg) == r:
+                        defs[r] = ("mov", va, self._src(x, ops[1]))
+                    elif x.mnemonic == "pop" and ops[0].type == X.X86_OP_REG and x.reg_name(ops[0].reg) == r:
+                        pushed = self._pushed(va)
+                        defs[r] = ("popped", va) + pushed if pushed else ("unknown", va)
+                    elif (x.mnemonic in ("xor", "sub") and len(ops) == 2 and ops[0].type == ops[1].type == X.X86_OP_REG
+                          and ops[0].reg == ops[1].reg and x.reg_name(ops[0].reg) == r):
+                        defs[r] = ("nil", va)
+                    else:
+                        defs[r] = ("unknown", va)
+                for op in ops:
+                    if op.type != X.X86_OP_MEM or not op.access & self.cs.CS_AC_WRITE:
+                        continue
+                    base = x.reg_name(op.mem.base) if op.mem.base else None
+                    if base == "ebp" and not op.mem.index and self.framed:
+                        w, s = op.mem.disp, op.size
+                        for k in self.keys:
+                            if k < w + s and w < k + 4:
+                                precise = k == w and s == 4 and x.mnemonic == "mov"
+                                defs[("L", k)] = ("mov", va, self._src(x, ops[1])) if precise else ("unknown", va)
+                    elif base == "esp" and not op.mem.index and self._stack_temp(va, op):
+                        pass
+                    elif base == "esp":
+                        defs[ALL_LOCALS] = ("unknown", va)
+                    else:
+                        for k in self._escaped_at(va):
+                            defs[("L", k)] = ("unknown", va)
+            self.defs[va] = defs
+            for loc, d in defs.items():
+                self.all_defs.setdefault(loc, set()).add(d)
+
+    # -- following values -----------------------------------------------
+
+    def reaching(self, loc, va):
+        """Definitions of loc that can reach va, with ("entry",) when the value can come from the
+        function entry and ("handler",) when it can come from an RTL entry."""
+        found, seen = set(), set()
+        b = self.block_of[va]
+        stack = [(b, self.blocks[b].index(va) - 1)]
+        while stack:
+            b, k = stack.pop()
+            vs = self.blocks[b]
+            for j in range(k, -1, -1):
+                defs = self.defs[vs[j]]
+                d = defs.get(loc) or (defs.get(ALL_LOCALS) if isinstance(loc, tuple) else None)
+                if d:
+                    found.add(d)
+                    break
+            else:
+                if b == self.start:
+                    found.add(("entry",))
+                if b in self.handlers:
+                    found.add(("handler",))
+                for p in self.pred[b]:
+                    if p not in seen:
+                        seen.add(p)
+                        stack.append((p, len(self.blocks[p]) - 1))
+        return found
+
+    def value(self, loc, va, guard=frozenset()):
+        """The values loc can hold right before va, as a list of alt() dicts."""
+        key = (loc, va)
+        if key in self.memo:
+            return self.memo[key]
+        if key in guard:
+            return [alt(None, step="its copies go round a loop")]
+        guard = guard | {key}
+        local = isinstance(loc, tuple)
+        if local and not self.framed:
+            out = [alt(None, step="a local of a function without a stable frame pointer")]
+        elif local and loc[1] in self.intf_locals:
+            out = [alt("interface", step=f"[ebp {loc[1]:+#x}] is an interface variable (the RTL interface helpers take it)")]
+        else:
+            defs = self.reaching(loc, va)
+            if local and ("handler",) in defs:
+                # An exception can unwind from any point, so an RTL entry sees every write.
+                defs = (defs - {("handler",)}) | self.all_defs.get(loc, set()) | self.all_defs.get(ALL_LOCALS, set()) | {("entry",)}
+            if local and defs == {("entry",)}:
+                out = [alt(None, step=f"[ebp {loc[1]:+#x}] is read before any write")]
+            else:
+                if local and loc[1] < 0:
+                    # Reading a local before writing it gives nil or garbage, and the compiler warns.
+                    defs.discard(("entry",))
+                out = []
+                for d in sorted(defs, key=repr):
+                    out.extend(self._from_def(loc, d, guard))
+        self.memo[key] = out
+        return out
+
+    def _from_def(self, loc, d, guard):
+        if d == ("entry",):
+            return [self._entry(loc)]
+        if d == ("handler",):
+            return [alt(None, step=f"{loc} comes from an exception handler")]
+        kind, va = d[0], d[1]
+        if kind == "nil":
+            return [alt("nil")]
+        if kind == "unknown":
+            where = f"[ebp {loc[1]:+#x}]" if isinstance(loc, tuple) else loc
+            return [alt(None, step=f"{where} set by {self.insn[va].mnemonic} {self.insn[va].op_str} at 0x{va:08x}")]
+        if kind == "call":
+            name = self.callee(self.insn[va])
+            if "$bctr$" in name:
+                refs = self.reaching("eax", va)
+                cls = None
+                if len(refs) == 1:
+                    (r,) = refs
+                    if r[0] == "mov" and r[2][0] == "abs":
+                        cls = self.img.class_name_in(r[2][1])
+                    elif r[0] == "mov" and r[2][0] == "imm":
+                        cls = self.img.classes().get(r[2][1])
+                if cls and cls != "?":
+                    return [alt("class", cls, True, ("def", va), f"created by the constructor at 0x{va:08x} with class {cls}")]
+            # eax_result marks the values that only this rule makes class instances: a Pointer
+            # result hard-cast to an interface would also come back in eax.
+            return [dict(alt("class", None, False, ("def", va),
+                             f"returned in eax by the call at 0x{va:08x} {name or self.insn[va].op_str} (an interface would come back through a hidden parameter)"),
+                         eax_result=True)]
+        if kind == "out":
+            return [alt(d[2], d[3], False, ("def", va),
+                        f"given back by the call at 0x{va:08x} {self.callee(self.insn[va])} in a var parameter of type {d[3]}")]
+        if kind == "popped":
+            # The value the matching push put on the stack, as it was at the push.
+            va, src = d[2], d[3]
+        else:
+            src = d[2]
+        if src[0] == "nil":
+            return [alt("nil")]
+        if src[0] == "reg":
+            return self.value(src[1], va, guard)
+        if src[0] == "local":
+            return self.value(("L", src[1]), va, guard)
+        if src[0] == "field":
+            owners = [a for a in self.value(src[1], va, guard) if a["kind"] != "nil"]
+            if not owners or any(a["kind"] != "class" or not a["type"] for a in owners):
+                return [alt(None, step=f"field +{src[2]:#x} at 0x{va:08x} of an object of unknown class")]
+            out = []
+            for owner in owners:
+                types = field_types(self.images, owner["type"], src[2])
+                if not types:
+                    return [alt(None, step=f"no published field +{src[2]:#x} in {owner['type']}")]
+                out += [alt("class", t, False, ("def", va), f"published field +{src[2]:#x} of {owner['type']}, read at 0x{va:08x}, type {t}")
+                        for t in sorted(types)]
+            return out
+        return [alt(None, step=f"loaded from {src[1:]} at 0x{va:08x}")]
+
+    def _entry(self, loc):
+        """The value a register has when the function starts: Self or a parameter typed in the name."""
+        name = self.img.export_name(self.start) or ""
+        if isinstance(loc, tuple) or loc not in ("eax", "edx", "ecx") or not name:
+            return alt(None, step=f"{loc} at the start of the function")
+        if "$bctr$" in name:
+            return alt(None, step=f"{loc} at the start of the constructor {name}")
+        cls = class_of_method(name)
+        regs = ["eax", "edx", "ecx"]
+        if cls and loc == "eax":
+            return alt("class", cls, False, ("entry", "eax"), f"Self of {name}")
+        params = params_of(name)
+        k = regs.index(loc) - (1 if cls else 0)
+        # Floating point and 8-byte parameters go on the stack, so every parameter before this one
+        # has to be of a type the convention passes in a register.
+        for mods, t in params[:k]:
+            if not register_param(mods, t):
+                return alt(None, step=f"{loc} at the start of {name}, after a parameter that may go on the stack")
+        if not 0 <= k < len(params):
+            return alt(None, step=f"{loc} at the start of {name}")
+        mods, t = params[k]
+        m = re.search(r"DelphiInterface\$t\d+(?:[^@%]+@)*([^@%]+)%", t)
+        if m and "r" not in mods:
+            return alt("interface", m.group(1), False, ("entry", loc), f"parameter {k + 1} of {name}, an interface {m.group(1)}")
+        if mods in ("p", "xp") and len(t) > 1:
+            c = t.rsplit("@", 1)[-1]
+            return alt("class", c, False, ("entry", loc), f"parameter {k + 1} of {name}, a {c}")
+        return alt(None, step=f"{loc} is parameter {k + 1} of {name}, not an object")
+
+    def dominates(self, a, b):
+        """Whether every path to b, from the start or from an RTL entry, goes through a."""
+        ba, bb = self.block_of[a], self.block_of[b]
+        if ba == bb:
+            return self.pos[a] <= self.pos[b]
+        roots = ({self.start} | self.handlers) - {ba}
+        seen, work = set(roots), list(roots)
+        while work:
+            b2 = work.pop()
+            if b2 == bb:
+                return False
+            for s in self.succ[b2]:
+                if s != ba and s not in seen:
+                    seen.add(s)
+                    work.append(s)
+        return True
+
+    def once(self, origin):
+        """Whether the origin of a value runs at most once in a call of the function."""
+        if origin[0] == "entry":
+            return True
+        b = self.block_of[origin[1]]
+        work = list(self.succ[b] | self.handlers)
+        seen = set(work)
+        while work:
+            b2 = work.pop()
+            if b2 == b:
+                return False
+            for s in self.succ[b2]:
+                if s not in seen:
+                    seen.add(s)
+                    work.append(s)
+        return True
+
+    def narrow(self, a, load, parents):
+        """Narrow a class value by the static methods it goes to as Self. It counts only a call that
+        runs on every path to load and gets in eax the same value, from an origin that runs once."""
+        if a["kind"] != "class" or a["exact"] or not a["origin"] or not self.once(a["origin"]):
+            return a
+        best, steps = a["type"], []
+        for va in self.order:
+            x = self.insn[va]
+            if x.mnemonic != "call":
+                continue
+            name = self.callee(x)
+            c = class_of_method(name)
+            if not c or "$bctr$" in name or name.startswith("@System@") or not self.dominates(va, load):
+                continue
+            values = self.value("eax", va)
+            if not values or any(v["origin"] != a["origin"] or v["kind"] == "nil" for v in values):
+                continue
+            if best is None or descends(c, best, parents):
+                if best != c:
+                    steps.append(f"passed as Self to {name} at 0x{va:08x}, so at least a {c}")
+                best = c
+            elif not descends(best, c, parents):
+                return a
+        return dict(a, type=best, steps=a["steps"] + steps)
+
+
+FLOWS = collections.OrderedDict()
+
+
+def function_flow(img, site, start=None):
+    """The Flow of the function that holds site, or a string with the reason there is none. It
+    tries start, the export before site and the nearest prologue."""
+    tries = [start] if start else []
+    i = bisect.bisect_right(img.func_addrs, site) - 1
+    if i >= 0 and site - img.func_addrs[i] < FLOW_LIMIT:
+        tries.append(img.func_addrs[i])
+    off = img.to_off(site)
+    section = img.pe.get_section_by_rva(site - img.base)
+    if off is not None and section is not None:
+        # The prologue only counts at a function boundary: aligned to 4, after a ret, a jump or
+        # the padding between functions. The same bytes inside another instruction would start
+        # the code in the middle of a function.
+        low, p = max(section.PointerToRawData, off - FLOW_LIMIT), off + 1
+        while True:
+            p = img.data.rfind(PROLOGUE, low, p)
+            if p == -1:
+                break
+            va = img.to_va(p)
+            before = bytes(img.data[p - 3:p])
+            if va % 4 == 0 and (before[-1] in (0xC3, 0x90, 0xCC, 0x00) or before[-2:] == b"\x8b\xc0"
+                                or before == b"\x8d\x40\x00" or before[0] == 0xC2):
+                tries.append(va)
+                break
+    why = "no function start before this address"
+    for s in dict.fromkeys(tries):
+        key = (id(img), s)
+        if key in FLOWS:
+            FLOWS.move_to_end(key)
+        else:
+            FLOWS[key] = Flow(img, s)
+            while len(FLOWS) > FLOW_CACHE:
+                FLOWS.popitem(last=False)
+        flow = FLOWS[key]
+        if flow.error is None and site in flow.insn:
+            return flow
+        why = flow.error or f"the function at 0x{s:08x} doesn't reach this address"
+    return why
+
+
+def field_types(images, cls, offset, seen=None):
+    """Types of the published field at offset in each class named cls and its ancestors."""
+    seen = seen if seen is not None else set()
+    if cls in seen:
+        return set()
+    seen.add(cls)
+    found = set()
+    for img in images:
+        for vmt in img.class_vmts(cls):
+            chain, imported = img.ancestry(vmt)
+            hit = None
+            for c in chain:
+                hit = next((t for off, _, t in img.published_fields(c) if off == offset and t != "?"), None)
+                if hit:
+                    break
+            if hit:
+                found.add(hit)
+            elif imported:
+                found |= field_types(images, imported_class(imported[1]), offset, seen)
+    return found
+
+
+def class_world(images):
+    """{class name: set of parent names} over every image. Units can reuse a class name, so a
+    name can have more than one parent."""
+    parents = {}
+    for img in images:
+        classes = img.classes()
+        for vmt, name in classes.items():
+            parent, imported = img.parent(vmt)
+            p = classes.get(parent) if parent else (imported_class(imported[1]) if imported else None)
+            parents.setdefault(name, set())
+            if p:
+                parents[name].add(p)
+    return parents
+
+
+def descends(name, base, parents):
+    """Whether some class named name descends from or is a class named base."""
+    seen, work = set(), [name]
+    while work:
+        n = work.pop()
+        if n == base:
+            return True
+        if n in seen:
+            continue
+        seen.add(n)
+        work.extend(parents.get(n, ()))
+    return False
+
+
+def interface_guids(images):
+    """{interface name: set of (GUID bytes, parent name)} from tkInterface type info."""
+    found = {}
+    for img in images:
+        for m in re.finditer(rb"\x0f([\x02-\x40])(I[A-Za-z0-9_]+)", img.data):
+            n = m.group(1)[0]
+            if len(m.group(2)) < n:
+                continue
+            name = m.group(2)[:n].decode()
+            o = m.start() + 2 + n
+            if o + 21 > len(img.data):
+                continue
+            cell = struct.unpack_from("<I", img.data, o)[0]
+            parent = None
+            if cell in img.iat():
+                parent = img.iat()[cell][1].replace("@$xp$", "").lstrip("0123456789").rsplit("@", 1)[-1]
+            elif cell:
+                # A parent from the same file: the cell holds its type info, kind 0x0F then the name.
+                # Bytes in code can look like type info, but their parent pointer is not relocated
+                # and doesn't lead to a name.
+                va = img.to_va(o)
+                if img.relocs is not None and (va is None or va - img.base not in img.relocs):
+                    continue
+                ti = img.read_u32(cell)
+                to = img.to_off(ti) if ti else None
+                if to is not None and img.data[to] == 0x0F:
+                    parent = img.ident_at(ti + 1)
+                if parent is None:
+                    continue
+            found.setdefault(name, set()).add((bytes(img.data[o + 5:o + 21]), parent))
+    return found
+
+
+def interface_bases(guids, base):
+    """GUIDs of base and of every interface that descends from it, or an empty set (no filter)
+    for the root, which goes by two names."""
+    if base in ("IUnknown", "IInterface"):
+        return set()
+
+    def down(name, seen):
+        if name == base:
+            return True
+        if name in seen or name not in guids:
+            return False
+        return any(p and down(p, seen | {name}) for _, p in guids[name])
+    return {g for name, entries in guids.items() if down(name, frozenset()) for g, _ in entries}
+
+
+def slot_targets(img, md, offset, wanted, vmt=True, imt=True):
+    """(target, class, table) for the VMT slot and the interface table slots at offset in each
+    class, when wanted(class, table, GUID) accepts them."""
+    out = []
+    for va, name in img.classes().items():
+        if vmt and wanted(name, "VMT", None):
+            target = img.read_u32(va + offset)
+            if target and img.in_code(target):
+                out.append((target, name, "VMT"))
+        if not imt:
+            continue
+        table = img.read_u32(va + img.vmt["intf"])
+        count = img.read_u32(table) if table else None
+        for e in range(count if count and count < 64 else 0):
+            entry = table + 4 + e * 28
+            eo = img.to_off(entry)
+            if eo is None:
+                break
+            guid = bytes(img.data[eo:eo + 16])
+            if not wanted(name, "interface", guid):
+                continue
+            methods = img.read_u32(entry + 16)
+            stub = img.read_u32(methods + offset) if methods else None
+            if not stub or not img.in_code(stub):
+                continue
+            so = img.to_off(stub)
+            jump = next((x for x in md.disasm(bytes(img.data[so:so + 16]), stub) if x.mnemonic == "jmp"), None)
+            target = int(jump.op_str, 16) if jump and jump.op_str.startswith("0x") else stub
+            out.append((target, name, "interface"))
+    return out
+
+
+def trace_call(img, others, site, md=None, parents=None, start=None):
+    """The object of the indirect call at site. Returns a dict with the offset, whether the
+    register is loaded from an object ("table"), the values the object can have ("alternatives",
+    alt() dicts without the nil ones) and a summary in kind, type and exact. parents is
+    class_world() of img and others, computed here when not given."""
+    flow = function_flow(img, site, start)
+    if isinstance(flow, str):
+        return {"error": flow}
+    images = [img] + list(others)
+    if getattr(flow, "images", None) != images:
+        # The values depend on the classes of the other files, through the field types.
+        flow.images, flow.memo = images, {}
+    x = flow.insn[site]
+    op = x.operands[0] if x.mnemonic == "call" and x.operands else None
+    base = x.reg_name(op.mem.base) if op is not None and op.type == flow.X.X86_OP_MEM and op.mem.base else None
+    if base not in TRACKED or op.mem.index or op.mem.disp < 0:
+        return {"error": f"not an indirect call through a register: {x.mnemonic} {x.op_str}"}
+    offset = op.mem.disp
+    result = {"call": f"0x{site:08x} {x.mnemonic} {x.op_str}", "offset": offset, "table": False,
+              "alternatives": [], "kind": None, "type": None, "exact": False, "steps": []}
+    loads = []
+    for d in flow.reaching(base, site):
+        if d[0] == "mov" and d[2][0] == "field" and d[2][2] == 0:
+            loads.append((d[1], d[2][1]))
+        else:
+            result["steps"].append(f"{base} is not always loaded with mov {base}, [obj]")
+            return result
+    if parents is None:
+        parents = class_world(flow.images)
+    alts = []
+    for load, obj in loads:
+        for a in flow.value(obj, load):
+            if a["kind"] == "nil":
+                continue
+            a = flow.narrow(a, load, parents)
+            # Without the definition of the static class, a subclass that reaches it through an
+            # intermediate class from another file would be missed, so the type does not narrow.
+            if a["kind"] == "class" and a["type"] and a["type"] not in parents:
+                a = dict(a, type=None, exact=False,
+                         steps=a["steps"] + [f"{a['type']} is not defined in the given files, so every class counts (add its package with --with)"])
+            alts.append(a)
+    unique = []
+    for a in alts:
+        a = {k: v for k, v in a.items() if k != "origin"} | {"origin": repr(a["origin"])}
+        same = ("kind", "type", "exact", "eax_result")
+        if all(any(a.get(k) != u.get(k) for k in same) for u in unique):
+            unique.append(a)
+    if not unique:
+        unique = [alt(None, step="the object is nil on every path")]
+    result["table"] = True
+    result["alternatives"] = unique
+    if len(unique) == 1:
+        result.update(kind=unique[0]["kind"], type=unique[0]["type"], exact=unique[0]["exact"])
+    else:
+        kinds = {a["kind"] for a in unique}
+        result["kind"] = kinds.pop() if len(kinds) == 1 else None
+    result["steps"] = [s for a in unique for s in a["steps"]]
+    return result
+
+
+def vcall(img, others, site, md=None):
+    """Resolve the indirect call at site: trace_call() plus the targets, as (address, module,
+    class, table, method name)."""
+    md = md or disassembler()
+    images = [img] + list(others)
+    parents = class_world(images)
+    result = trace_call(img, others, site, md, parents)
+    if "error" in result:
+        return result
+    alts = result["alternatives"] if result["table"] else []
+    guids = interface_guids(images) if any(a["kind"] == "interface" and a["type"] for a in alts) else {}
+    bases = {a["type"]: interface_bases(guids, a["type"]) for a in alts if a["kind"] == "interface" and a["type"]}
+
+    def accepts(a, cls, table, guid):
+        if a["kind"] is None:
+            return True
+        if a["kind"] == "class":
+            if table != "VMT":
+                return False
+            if not a["type"]:
+                return True
+            return cls == a["type"] if a["exact"] else descends(cls, a["type"], parents)
+        if table != "interface":
+            return False
+        return not a["type"] or not bases[a["type"]] or guid in bases[a["type"]]
+
+    def wanted(cls, table, guid):
+        return any(accepts(a, cls, table, guid) for a in alts)
+
+    vmt = any(a["kind"] in (None, "class") for a in alts)
+    imt = any(a["kind"] in (None, "interface") for a in alts)
+    targets = []
+    for im in images:
+        export = getattr(im.pe, "DIRECTORY_ENTRY_EXPORT", None)
+        module = export.name.decode("latin-1") if export and export.name else "?"
+        for target, cls, table in slot_targets(im, md, result["offset"], wanted, vmt, imt):
+            targets.append((target, module, cls, table, im.export_name(target) or ""))
+    result["targets"] = sorted(set(targets))
+    return result
+
+
+def cmd_vcall(img, args):
+    others = [Image(f) for f in args.with_files]
+    md = disassembler()
+    results = []
+    for arg in args.sites:
+        try:
+            site = int(arg, 16)
+        except ValueError:
+            sys.exit(f"bpl-xref: {arg!r} is not a hex address")
+        r = vcall(img, others, site, md)
+        r["site"] = f"0x{site:08x}"
+        results.append(r)
+    if args.json:
+        print(json.dumps(results, indent=1))
+        return
+    what = {"class": "class instance, through the VMT", "interface": "interface reference, through an interface table",
+            None: "unknown, VMT slots and interface table slots alike"}
+    for r in results:
+        if "error" in r:
+            print(f"{r['site']}: {r['error']}")
+            continue
+        print(r["call"])
+        if not r["table"]:
+            for step in r["steps"]:
+                print(f"    {safe(step)}")
+            print("    the register does not hold the table of an object, so the targets are unknown")
+            continue
+        for a in r["alternatives"]:
+            exact = ", exactly" if a["exact"] else ""
+            print(f"    object: {what[a['kind']]}" + (f", static type {safe(a['type'])}{exact}" if a["type"] else ", static type unknown"))
+            for step in a["steps"]:
+                print(f"      {safe(step)}")
+        print(f"    targets at offset 0x{r['offset']:x}: {len({t[0] for t in r['targets']})}")
+        for target, module, cls, table, name in r["targets"]:
+            print(f"      0x{target:08x} {safe(cls)} ({table}, {safe(module)}) {safe(name)}")
+
+
 def main():
     head, tail = __doc__.split("\n\n", 1)
     ap = argparse.ArgumentParser(prog="bpl-xref", description=head, epilog=tail,
@@ -1301,6 +2750,27 @@ def main():
     p.add_argument("--names", action="store_true",
                    help="print 'address Class.Method' for every published method, for ApplyNames.java")
     p.set_defaults(func=cmd_vmt)
+
+    p = sub.add_parser("vcall", help="list the methods a virtual or interface call can reach",
+                       description="For each `call dword [reg + offset]`, trace the object back from the "
+                                   "`mov reg, [obj]` that loads its table, through every path of the function "
+                                   "and every instruction that can have set it: a constructor (exact class), a "
+                                   "function result in eax (a class instance, since Delphi returns an "
+                                   "interface through a hidden parameter), a published field (the field "
+                                   "type), Self or a parameter typed in the mangled name, and a local handed "
+                                   "to the RTL interface helpers (an interface). An object passed as Self to "
+                                   "a static method on every path to the call is at least that class. Then "
+                                   "list the method at that offset in each class that can be the object, VMT "
+                                   "slots for a class instance and interface table stubs for an interface "
+                                   "reference. Without a type, every class counts. Add the other packages "
+                                   "with --with, since subclasses and the stubs of an interface can live "
+                                   "there. Needs capstone.")
+    p.add_argument("file")
+    p.add_argument("sites", nargs="+", metavar="addr", help="hex address of the call instruction")
+    p.add_argument("--with", dest="with_files", action="append", default=[], metavar="FILE",
+                   help="another package or EXE whose classes count (repeat for each)")
+    p.add_argument("--json", action="store_true", help="print the results as JSON")
+    p.set_defaults(func=cmd_vcall)
 
     args = ap.parse_args()
     if args.cmd == "flags":

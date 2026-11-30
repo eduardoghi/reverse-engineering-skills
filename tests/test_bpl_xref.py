@@ -106,13 +106,14 @@ def imports(data, dll, names):
     return desc, 40, slots
 
 
-def vmt(data, name, parent_cell=0, methods=(), fields=(), field_types=(), slot_count=19):
+def vmt(data, name, parent_cell=0, methods=(), fields=(), field_types=(), slot_count=19, virtuals=()):
     """Write a VMT and its tables. Returns (VMT address, class cell).
 
     slot_count is the number of dwords before the VMT, 19 up to Delphi 2007
     and 22 from Delphi 2009 on. The first eleven keep their order in both.
     The class cell is the vmtSelfPtr slot, which holds the VMT address, the
-    way Delphi refers to a class defined in the same module.
+    way Delphi refers to a class defined in the same module. virtuals are
+    the addresses of the virtual methods, from slot 0 on.
     """
     name_va = data.put(short_string(name))
     method_table = field_table = 0
@@ -140,7 +141,10 @@ def vmt(data, name, parent_cell=0, methods=(), fields=(), field_types=(), slot_c
         address, field_table, method_table, name_va, 0x3B0, parent_cell)
     for value in slots:
         data.ptr(value)
-    data.u32(0)
+    for code in virtuals:
+        data.ptr(code)
+    if not virtuals:
+        data.u32(0)
     return address, cell
 
 
@@ -380,6 +384,105 @@ def build(path, with_exports, with_relocs, slot_count=19, helper_parent=0, strin
     write_pe(path, sections, dirs, dll=with_exports)
     return {"literal": literal, "record": record, "unused_record": unused_record,
             "helper": helper, "base": base, "edit": edit}
+
+
+def build_vcall(path):
+    """Write a fixture with four indirect calls in TKennel.Feed and return their addresses.
+
+    TDog descends from TAnimal and TCar from nothing, each with one virtual
+    method in slot 0. TKennel has a published field Pet of type TAnimal at
+    0x40. Feed calls slot 0 on a TDog the constructor creates, on Pet, on the
+    result of Pick (a plain function, so the type is unknown) and on that
+    result after handing it to the static method TDog.Bark. Choose creates a
+    TDog or a TCar depending on a branch, Guarded hands the result of Pick to
+    TDog.Bark only inside an `if`, and Join calls slot 0 on Pet or on the
+    result of Pick, depending on the path.
+    """
+    data = Section(DATA_RVA)
+    text = Section(TEXT_RVA)
+    text.pad_to(0x10)
+    funcs = {}
+    for name in ("SpeakA", "SpeakD", "DriveC", "DogCreate", "CarCreate", "Pick", "Bark"):
+        text.align(16, b"\xcc")
+        funcs[name] = text.put(b"\x55\x8b\xec\x5d\xc3")
+    animal, animal_cell = vmt(data, "TAnimal", virtuals=[funcs["SpeakA"]])
+    dog, dog_cell = vmt(data, "TDog", animal_cell, virtuals=[funcs["SpeakD"]])
+    _, car_cell = vmt(data, "TCar", virtuals=[funcs["DriveC"]])
+    vmt(data, "TKennel", fields=[(0x40, 0, "Pet")], field_types=[animal_cell])
+
+    def call(target):
+        text.put(b"\xe8" + struct.pack("<i", target - (text.va + 5)))
+
+    text.align(16, b"\xcc")
+    feed = text.put(b"\x55\x8b\xec\x53\x56\x8b\xd8")    # push ebp; mov ebp, esp; push ebx; push esi; mov ebx, eax
+    text.put(b"\xb2\x01\xa1")                              # mov dl, 1; mov eax, [TDog cell]
+    text.ptr(dog_cell)
+    call(funcs["DogCreate"])
+    text.put(b"\x8b\x10")                                  # mov edx, [eax]
+    site_ctor = text.put(b"\xff\x12")                       # call dword [edx]
+    text.put(b"\x8b\x43\x40\x8b\x10")                      # mov eax, [ebx + 0x40]; mov edx, [eax]
+    site_field = text.put(b"\xff\x12")
+    call(funcs["Pick"])
+    text.put(b"\x8b\x10")
+    site_unknown = text.put(b"\xff\x12")
+    call(funcs["Pick"])
+    text.put(b"\x8b\xf0\x8b\xc6")                          # mov esi, eax; mov eax, esi
+    call(funcs["Bark"])
+    text.put(b"\x8b\xc6\x8b\x10")                          # mov eax, esi; mov edx, [eax]
+    site_self = text.put(b"\xff\x12")
+    not_indirect = text.put(b"\x5e\x5b\x5d\xc3")           # pop esi; pop ebx; pop ebp; ret
+
+    prologue = b"\x55\x8b\xec\x53\x56\x8b\xd8"
+    epilogue = b"\x5e\x5b\x5d\xc3"
+    text.align(16, b"\xcc")
+    choose = text.put(prologue + b"\x85\xd2\x74\x0e\xb2\x01\xa1")  # test edx, edx; jz (car); mov dl, 1; mov eax, [TDog]
+    text.ptr(dog_cell)
+    call(funcs["DogCreate"])
+    text.put(b"\xeb\x0c\xb2\x01\xa1")                      # jmp (join); (car) mov dl, 1; mov eax, [TCar]
+    text.ptr(car_cell)
+    call(funcs["CarCreate"])
+    text.put(b"\x8b\x10")                                  # (join) mov edx, [eax]
+    site_choose = text.put(b"\xff\x12")
+    text.put(epilogue)
+
+    text.align(16, b"\xcc")
+    guarded = text.put(prologue)
+    call(funcs["Pick"])
+    text.put(b"\x8b\xf0\x85\xdb\x74\x07\x8b\xc6")          # mov esi, eax; test ebx, ebx; jz (skip); mov eax, esi
+    call(funcs["Bark"])
+    text.put(b"\x8b\xc6\x8b\x10")                          # (skip) mov eax, esi; mov edx, [eax]
+    site_guarded = text.put(b"\xff\x12")
+    text.put(epilogue)
+
+    text.align(16, b"\xcc")
+    join = text.put(prologue)
+    call(funcs["Pick"])
+    text.put(b"\x85\xd2\x74\x03\x8b\x43\x40\x8b\x10")      # test edx, edx; jz (l); mov eax, [ebx + 0x40]; (l) mov edx, [eax]
+    site_join = text.put(b"\xff\x12")
+    text.put(epilogue)
+
+    dirs = {0: exports(data, "kennel.bpl", {
+        "@Ukennel@TAnimal@Speak$qqrv": funcs["SpeakA"],
+        "@Ukennel@TDog@Speak$qqrv": funcs["SpeakD"],
+        "@Ukennel@TCar@Drive$qqrv": funcs["DriveC"],
+        "@Ukennel@TDog@$bctr$qqrv": funcs["DogCreate"],
+        "@Ukennel@TCar@$bctr$qqrv": funcs["CarCreate"],
+        "@Ukennel@TKennel@Choose$qqro": choose,
+        "@Ukennel@TKennel@Guarded$qqrv": guarded,
+        "@Ukennel@TKennel@Join$qqro": join,
+        "@Ukennel@Pick$qqrv": funcs["Pick"],
+        "@Ukennel@TDog@Bark$qqrv": funcs["Bark"],
+        "@Ukennel@TKennel@Feed$qqrv": feed,
+    })}
+    reloc = relocations(text.relocs + data.relocs)
+    dirs[5] = (RELOC_RVA, len(reloc))
+    write_pe(path, [(b".text", TEXT_RVA, bytes(text.buf), 0x60000020),
+                    (b".data", DATA_RVA, bytes(data.buf), 0xC0000040),
+                    (b".reloc", RELOC_RVA, reloc, 0x42000040)], dirs, dll=True)
+    return {"ctor": site_ctor, "field": site_field, "unknown": site_unknown, "self": site_self,
+            "choose": site_choose, "guarded": site_guarded, "join": site_join,
+            "not_indirect": not_indirect, "speak_a": funcs["SpeakA"], "speak_d": funcs["SpeakD"],
+            "drive_c": funcs["DriveC"]}
 
 
 def patch(path, edit):
@@ -662,3 +765,72 @@ class MalformedTest(Fixtures):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class VcallTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        try:
+            import capstone  # noqa: F401
+        except ImportError:
+            raise unittest.SkipTest("vcall needs the capstone module")
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.path = os.path.join(cls.tmp.name, "kennel.bpl")
+        cls.addr = build_vcall(cls.path)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+    def resolve(self, site):
+        code, out, err = run("vcall", self.path, f"{site:x}", "--json")
+        self.assertEqual(code, 0, err)
+        result = json.loads(out)[0]
+        return result, {t[0] for t in result.get("targets", [])}
+
+    def test_constructor_gives_the_exact_class(self):
+        result, targets = self.resolve(self.addr["ctor"])
+        self.assertEqual((result["kind"], result["type"]), ("class", "TDog"))
+        self.assertEqual(targets, {self.addr["speak_d"]})
+
+    def test_published_field_gives_its_type_and_the_subclasses(self):
+        result, targets = self.resolve(self.addr["field"])
+        self.assertEqual((result["kind"], result["type"]), ("class", "TAnimal"))
+        self.assertEqual(targets, {self.addr["speak_a"], self.addr["speak_d"]})
+
+    def test_function_result_is_a_class_instance_of_unknown_type(self):
+        result, targets = self.resolve(self.addr["unknown"])
+        self.assertEqual((result["kind"], result["type"]), ("class", None))
+        self.assertEqual(targets, {self.addr["speak_a"], self.addr["speak_d"], self.addr["drive_c"]})
+
+    def test_object_passed_as_self_narrows_the_type(self):
+        result, targets = self.resolve(self.addr["self"])
+        self.assertEqual((result["kind"], result["type"]), ("class", "TDog"))
+        self.assertEqual(targets, {self.addr["speak_d"]})
+
+    def test_each_path_adds_its_class(self):
+        result, targets = self.resolve(self.addr["choose"])
+        self.assertEqual(sorted((a["type"], a["exact"]) for a in result["alternatives"]), [("TCar", True), ("TDog", True)])
+        self.assertEqual(targets, {self.addr["speak_d"], self.addr["drive_c"]})
+
+    def test_static_call_inside_an_if_does_not_narrow(self):
+        result, targets = self.resolve(self.addr["guarded"])
+        self.assertEqual((result["kind"], result["type"]), ("class", None))
+        self.assertEqual(targets, {self.addr["speak_a"], self.addr["speak_d"], self.addr["drive_c"]})
+
+    def test_join_keeps_the_value_of_every_path(self):
+        result, targets = self.resolve(self.addr["join"])
+        self.assertEqual(sorted(str(a["type"]) for a in result["alternatives"]), ["None", "TAnimal"])
+        self.assertEqual(targets, {self.addr["speak_a"], self.addr["speak_d"], self.addr["drive_c"]})
+
+    def test_rejects_an_instruction_that_is_not_an_indirect_call(self):
+        code, out, _ = run("vcall", self.path, f"{self.addr['not_indirect']:x}")
+        self.assertEqual(code, 0)
+        self.assertIn("not an indirect call", out)
+
+    def test_text_output_lists_the_targets(self):
+        code, out, err = run("vcall", self.path, f"{self.addr['field']:x}")
+        self.assertEqual(code, 0, err)
+        self.assertIn("static type TAnimal", out)
+        self.assertIn("TDog (VMT, kennel.bpl) @Ukennel@TDog@Speak$qqrv", out)
+        self.assertNotIn("TCar", out)

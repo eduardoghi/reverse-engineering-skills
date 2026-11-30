@@ -36,8 +36,9 @@ Skills and helper scripts for Claude Code reverse-engineering work. New skills g
   (`calls`), prints rizin flags that name import thunks and string literals in the disassembly
   (`flags`), lists every literal and resourcestring in a form `diff` can compare between builds
   (`strings`), reads the form resources to map each event to its method or prints them as JSON for
-  scripts (`dfm`) and lists the published methods and fields of each class from its VMT, which also
-  works on EXEs without exports (`vmt`).
+  scripts (`dfm`), lists the published methods and fields of each class from its VMT, which also
+  works on EXEs without exports (`vmt`), and lists the methods a virtual or interface call can reach
+  from the type it traces for the object (`vcall`, which needs `capstone`).
 - `bin/pe-stacks`: call stacks of 32-bit Windows code from a `perf` recording of a Wine process, used by
   the `wine-debugging` skill. Under wow64 `perf` can't unwind those frames, so it scans the raw user
   stack that `--call-graph=dwarf` copies for return addresses into the PE images and names them from
@@ -154,7 +155,8 @@ Requirements for `java-decompile`:
 
 Requirements for `delphi-bpl`:
 
-- Python 3 with `pefile` (`pacman -S python-pefile`)
+- Python 3 with `pefile` (`pacman -S python-pefile`), and `capstone` for `bpl-xref vcall`
+  (`pacman -S python-capstone`)
 - rizin with the rz-ghidra plugin (`pacman -S rizin rz-ghidra`)
 - Optional, for long sessions: Ghidra 12.1.3 or newer and the ReVa extension
 
@@ -238,6 +240,7 @@ kismet-trace follow Level.umap.json OnDoorOpened
 ue-locres Game.locres "old door"
 ue-save props slot1.sav --oodle oodle-data-shared.dll --depth 1
 bpl-xref vmt app.exe TFORDEREDIT
+bpl-xref vcall app.bpl 0x0045b2c4 --with vcl70.bpl
 
 inno-unpack info setup.exe
 inno-unpack actions setup.exe
@@ -267,7 +270,7 @@ The tests build their inputs in code (small PE files for `bpl-xref`, a blueprint
 `kismet-trace`, localization files and saves for `ue-locres` and `ue-save`, installers of every
 format for `inno-unpack` and `nsis-script`, DPMX archives for `hsp-unpack`), so no real binaries or
 games are needed. The `bpl-xref` tests need `pefile` and are
-skipped without it, and the `inno-unpack` tests that check XXH128 digests need `xxhash`.
+skipped without it, the `vcall` ones also need `capstone`, and the `inno-unpack` tests that check XXH128 digests need `xxhash`.
 
 ## License
 
