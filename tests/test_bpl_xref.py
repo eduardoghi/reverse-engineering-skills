@@ -108,7 +108,7 @@ def imports(data, dll, names):
     return desc, 40, slots
 
 
-def vmt(data, name, parent_cell=0, methods=(), fields=(), field_types=(), slot_count=19, virtuals=()):
+def vmt(data, name, parent_cell=0, methods=(), fields=(), field_types=(), slot_count=19, virtuals=(), size=0x3B0):
     """Write a VMT and its tables. Returns (VMT address, class cell).
 
     slot_count is the number of dwords before the VMT, 19 up to Delphi 2007
@@ -140,7 +140,7 @@ def vmt(data, name, parent_cell=0, methods=(), fields=(), field_types=(), slot_c
     address = cell + 4 * slot_count
     slots = [0] * slot_count
     slots[0], slots[5], slots[6], slots[8], slots[9], slots[10] = (
-        address, field_table, method_table, name_va, 0x3B0, parent_cell)
+        address, field_table, method_table, name_va, size, parent_cell)
     for value in slots:
         data.ptr(value)
     for code in virtuals:
@@ -388,7 +388,7 @@ def build(path, with_exports, with_relocs, slot_count=19, helper_parent=0, strin
             "helper": helper, "base": base, "edit": edit}
 
 
-def build_vcall(path, regression=False, unknown=False, recursive_nested=None):
+def build_vcall(path, regression=False, unknown=False, recursive_nested=None, array_layout=None, foreign_write=None):
     """Write a fixture with four indirect calls in TKennel.Feed and return their addresses.
 
     TDog descends from TAnimal and TCar from nothing, each with one virtual
@@ -448,7 +448,13 @@ def build_vcall(path, regression=False, unknown=False, recursive_nested=None):
         make_other_object()
         text.put(b"\xc9\xc3")                                 # leave; ret
     vmt(data, "TShop", virtuals=[shop_get])
-    vmt(data, "TKennel", fields=[(0x40, 0, "Pet")], field_types=[animal_cell])
+    # The array at +0x184 is declared in TKennel, so it ends inside TKennel's instance. With
+    # "unknown-size", TKennel has no size and the array can't be bounded.
+    kennel_size = (0 if array_layout == "unknown-size" else 0x18f) if array_layout else 0x3b0
+    _, kennel_cell = vmt(data, "TKennel", fields=[(0x40, 0, "Pet")], field_types=[animal_cell], size=kennel_size)
+    if array_layout in ("descendant", "unknown-size"):
+        vmt(data, "TLargeKennel", kennel_cell, size=0x190)
+
     text.align(16, b"\xcc")
     feed = text.put(b"\x55\x8b\xec\x53\x56\x8b\xd8")    # push ebp; mov ebp, esp; push ebx; push esi; mov ebx, eax
     text.put(b"\xb2\x01\xa1")                              # mov dl, 1; mov eax, [TDog cell]
@@ -596,6 +602,25 @@ def build_vcall(path, regression=False, unknown=False, recursive_nested=None):
     text.align(16, b"\xcc")
     set_slot = text.put(b"\x55\x8b\xec\x89\x94\xc8" + struct.pack("<i", 0x184) + b"\x5d\xc3")  # mov [eax + ecx*8 + 0x184], edx
     text.align(16, b"\xcc")
+    if regression or array_layout:
+        set_second_slot = text.put(prologue)
+        make_other_object()
+        text.put(b"\x89\x83" + struct.pack("<i", 0x18c) + epilogue)  # mov [ebx + 0x18c], eax
+        text.align(16, b"\xcc")
+    if foreign_write:
+        # Foreign writes element 1 through an object of unknown class (what Pick returns), a new
+        # TCar, or a bit mask, which can't be a reference.
+        foreign = text.put(prologue)
+        call(funcs["Pick"])
+        text.put(b"\x8b\xd8")                                   # mov ebx, eax
+        if foreign_write == "object":
+            text.put(b"\xb2\x01\xa1")
+            text.ptr(car_cell)
+            call(funcs["CarCreate"])
+        else:
+            text.put(b"\xb8\x01\x00\x00\x00\xd3\xe0")           # mov eax, 1; shl eax, cl
+        text.put(b"\x89\x83" + struct.pack("<i", 0x18c) + epilogue)  # mov [ebx + 0x18c], eax
+        text.align(16, b"\xcc")
     use_slot = text.put(prologue + b"\x8b\x84\xcb" + struct.pack("<i", 0x184) + b"\x8b\x10")  # mov eax, [ebx + ecx*8 + 0x184]
     site_element = text.put(b"\xff\x12")
     text.put(epilogue)
@@ -649,6 +674,11 @@ def build_vcall(path, regression=False, unknown=False, recursive_nested=None):
     }
     if regression:
         names["@Ukennel@ShortWrapper$qqrv"] = short_wrapper
+    if foreign_write:
+        names["@Ukennel@Foreign$qqrv"] = foreign
+    if regression or array_layout:
+        owner = "TLargeKennel" if array_layout in ("descendant", "unknown-size") else "TKennel"
+        names[f"@Ukennel@{owner}@SetSecondSlot$qqrv"] = set_second_slot
     dirs = {0: exports(data, "kennel.bpl", names), 1: (imp_rva, imp_size)}
     reloc = relocations(text.relocs + data.relocs)
     dirs[5] = (RELOC_RVA, len(reloc))
@@ -1158,6 +1188,50 @@ class VcallTest(unittest.TestCase):
 
     def test_virtual_result_includes_returns_with_a_different_epilogue(self):
         self.check_inference_variants("virtual")
+
+    def test_array_element_includes_writes_with_a_constant_index(self):
+        self.check_inference_variants("element")
+
+    def test_fixed_array_write_must_fit_inside_all_four_bytes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "kennel.bpl")
+            addr = build_vcall(path, array_layout="out-of-bounds")
+            result, targets = self.resolve(addr["element"], path)
+        self.assertEqual(result["type"], "TDog")
+        self.assertEqual(targets, {addr["speak_d"]})
+
+    def test_field_of_a_larger_descendant_is_not_an_element_of_the_base_array(self):
+        # TLargeKennel's own field at +0x18c starts where TKennel, which declares the array, ends.
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "kennel.bpl")
+            addr = build_vcall(path, array_layout="descendant")
+            result, targets = self.resolve(addr["element"], path)
+        self.assertEqual(result["type"], "TDog")
+        self.assertEqual(targets, {addr["speak_d"]})
+
+    def test_write_through_an_object_of_unknown_class_joins_the_result(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "kennel.bpl")
+            addr = build_vcall(path, foreign_write="object")
+            result, targets = self.resolve(addr["element"], path)
+        self.assertEqual({a["type"] for a in result["alternatives"]}, {"TDog", "TCar"})
+        self.assertEqual(targets, {addr["speak_d"], addr["drive_c"]})
+
+    def test_bit_mask_written_through_an_object_of_unknown_class_is_not_a_reference(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "kennel.bpl")
+            addr = build_vcall(path, foreign_write="mask")
+            result, targets = self.resolve(addr["element"], path)
+        self.assertEqual(result["type"], "TDog")
+        self.assertEqual(targets, {addr["speak_d"]})
+
+    def test_array_without_the_size_of_its_class_stays_unbounded(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "kennel.bpl")
+            addr = build_vcall(path, array_layout="unknown-size")
+            result, targets = self.resolve(addr["element"], path)
+        self.assertEqual({a["type"] for a in result["alternatives"]}, {"TDog", "TCar"})
+        self.assertEqual(targets, {addr["speak_d"], addr["drive_c"]})
 
     def test_rejects_an_instruction_that_is_not_an_indirect_call(self):
         code, out, _ = run("vcall", self.path, f"{self.addr['not_indirect']:x}")

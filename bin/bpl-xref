@@ -2862,6 +2862,10 @@ FIELD_WRITES_ACTIVE = set()
 FIELD_STORE_HELPERS = {"@System@@IntfCopy": "edx", "@System@@IntfClear": None}
 # RTL helpers that copy memory that can hold object references, so their target stays unknown.
 OBJECT_COPY_HELPERS = {"@System@@CopyRecord", "@System@@CopyArray", "@System@@CopyObject"}
+SCALAR_MODRM = {
+    4: rb"[\x80-\x83\x85-\x8b\x8d-\x93\x95-\x9b\x9d-\xa3\xa5-\xab\xad-\xb3\xb5-\xbb\xbd-\xbf]",
+    1: rb"[\x40-\x43\x45-\x4b\x4d-\x53\x55-\x5b\x5d-\x63\x65-\x6b\x6d-\x73\x75-\x7b\x7d-\x7f]",
+}
 
 
 def module_name(img):
@@ -2882,32 +2886,118 @@ def inside_an_instruction(img, va):
     return False
 
 
-def write_candidates(img, offset, indexed=False):
+def constant_offset_pattern(offset, last, scale, width):
+    """A byte pattern for nonnegative displacements within a possibly bounded instance.
+
+    Byte ranges can admit extra values when a bound crosses a byte boundary. The caller checks
+    the full displacement before treating a match as a candidate.
+    """
+    low = max(offset, 0)
+    high = (1 << (width * 8 - 1)) - 1
+    if last is not None:
+        high = min(high, last)
+    if low > high:
+        return None
+    parts = []
+    for shift in range(0, width * 8, 8):
+        start, end = low >> shift, high >> shift
+        if start >> 8 == end >> 8:
+            start, end = start & 0xff, end & 0xff
+        else:
+            start, end = 0, 0xff
+        step = scale if shift == 0 else 1
+        if shift == 0:
+            start += (offset - start) % scale
+        if start > end:
+            return None
+        if start == end:
+            parts.append(re.escape(bytes([start])))
+        elif step == 1:
+            parts.append(b"[" + re.escape(bytes([start])) + b"-" + re.escape(bytes([end])) + b"]")
+        else:
+            parts.append(b"[" + re.escape(bytes(range(start, end + 1, step))) + b"]")
+    return b"".join(parts)
+
+
+# Instructions whose result can't be a 32-bit reference whatever their input: a flag, a bit index
+# or count, or a value widened from 8 or 16 bits.
+NUMBER_OPS = {"bsf", "bsr", "popcnt", "lzcnt", "tzcnt", "lahf"}
+# Arithmetic that only gives a number when what it works on is a constant.
+CONSTANT_OPS = {"shl", "sal", "shr", "sar", "rol", "ror", "imul", "mul"}
+
+
+def not_a_reference_constant(img, value):
+    """Whether a nonzero constant can't be an object or interface reference: a number outside the
+    image, or an address in its code that isn't a class, such as the method of an event handler.
+    Objects live on the heap. A constant inside the data of the image, or a class, stays a
+    possible reference."""
+    lo, hi = img.base, img.base + img.pe.OPTIONAL_HEADER.SizeOfImage
+    return not lo <= value < hi or (img.in_code(value) and value not in img.classes())
+
+
+def number_def(flow, d):
+    """Whether the definition d gives a number that can't be a reference: an instruction of
+    NUMBER_OPS, a setcc, a movzx or movsx from 8 or 16 bits, or an instruction of CONSTANT_OPS
+    whose operands are all constants or come only from constants (`mov eax, 1; shl eax, cl`
+    counts, since the shift count can't make a reference out of a constant)."""
+    if d[0] == "mov" and d[2][0] == "imm":
+        return not_a_reference_constant(flow.img, d[2][1])
+    if d[0] != "unknown":
+        return False
+    x = flow.insn[d[1]]
+    m = x.mnemonic
+    if m in NUMBER_OPS or m.startswith("set"):
+        return True
+    if m in ("movzx", "movsx"):
+        return len(x.operands) == 2 and x.operands[1].size in (1, 2)
+    if m in CONSTANT_OPS and x.operands and x.operands[0].type == flow.X.X86_OP_REG:
+        reg = REG32.get(x.reg_name(x.operands[0].reg))
+        defs = flow.reaching(reg, d[1]) if reg in TRACKED else ()
+        sources = [o for o in x.operands[1:] if o.type == flow.X.X86_OP_REG and REG32.get(x.reg_name(o.reg)) != "ecx"]
+        return (bool(defs) and all(e[0] == "mov" and e[2][0] == "imm" for e in defs)
+                and all(o.type != flow.X.X86_OP_MEM for o in x.operands[1:]) and not sources)
+    return False
+
+
+def scalar_value(flow, reg, va):
+    """Whether every definition of reg that reaches va gives a number that can't be a reference
+    (number_def), with nil counting too. A copy from another register is followed once."""
+    defs = flow.reaching(reg, va)
+    if not defs or ("entry",) in defs or ("handler",) in defs:
+        return False
+    scalar = False
+    for d in defs:
+        if d[0] == "nil":
+            continue
+        if number_def(flow, d):
+            scalar = True
+            continue
+        if d[0] == "mov" and d[2][0] == "reg" and d[2][1] in TRACKED and d[2][1] != reg:
+            inner = flow.reaching(d[2][1], d[1])
+            if inner and all(number_def(flow, e) for e in inner):
+                scalar = True
+                continue
+        return False
+    return scalar
+
+
+def write_candidates(img, offset, scale=None):
     """Addresses in the code of img whose bytes may be `mov [reg + offset], reg`, `mov [reg +
     offset], imm32` or `lea reg, [reg + offset]`, from a byte scan, or with indexed the same with
-    an index register (`[reg + i*n + offset]`, through a SIB byte). They still have to be decoded
-    as instructions of a function to count."""
+    an index register (`[reg + i*n + offset]`, through a SIB byte). These hits still have to be
+    decoded as instructions of a function to count."""
     disp32 = struct.pack("<i", offset)
-    if indexed:
+    disp8 = struct.pack("<b", offset) if -0x80 <= offset < 0x80 else None
+    if scale is None:
+        pats = [rb"[\x89\x8d]" + SCALAR_MODRM[4] + re.escape(disp32), rb"\xc7[\x80-\x83\x85-\x87]" + re.escape(disp32)]
+        if disp8 is not None:
+            pats += [rb"[\x89\x8d]" + SCALAR_MODRM[1] + re.escape(disp8), rb"\xc7[\x40-\x43\x45-\x47]" + re.escape(disp8)]
+    else:
         pats = [rb"[\x89\x8d][\x84\x8c\x94\x9c\xa4\xac\xb4\xbc]." + re.escape(disp32),
                 rb"\xc7\x84." + re.escape(disp32)]
-        if -0x80 <= offset < 0x80:
-            disp8 = struct.pack("<b", offset)
+        if disp8 is not None:
             pats += [rb"[\x89\x8d][\x44\x4c\x54\x5c\x64\x6c\x74\x7c]." + re.escape(disp8),
                      rb"\xc7\x44." + re.escape(disp8)]
-        found = set()
-        for start, size, va0 in img.code_ranges():
-            chunk = img.data[start:start + size]
-            for pat in pats:
-                for m in re.finditer(pat, chunk, re.S):
-                    found.add(va0 + m.start())
-        return sorted(found)
-    pats = [rb"[\x89\x8d][\x80-\x83\x85-\x8b\x8d-\x93\x95-\x9b\x9d-\xa3\xa5-\xab\xad-\xb3\xb5-\xbb\xbd-\xbf]" + re.escape(disp32),
-            rb"\xc7[\x80-\x83\x85-\x87]" + re.escape(disp32)]
-    if -0x80 <= offset < 0x80:
-        disp8 = struct.pack("<b", offset)
-        pats += [rb"[\x89\x8d][\x40-\x43\x45-\x4b\x4d-\x53\x55-\x5b\x5d-\x63\x65-\x6b\x6d-\x73\x75-\x7b\x7d-\x7f]" + re.escape(disp8),
-                 rb"\xc7[\x40-\x43\x45-\x47]" + re.escape(disp8)]
     found = set()
     for start, size, va0 in img.code_ranges():
         chunk = img.data[start:start + size]
@@ -2917,11 +3007,62 @@ def write_candidates(img, offset, indexed=False):
     return sorted(found)
 
 
+def constant_index_candidates(img, offset, scale, last):
+    """Find fixed-offset writes to possible array elements that fit within the instance."""
+    patterns = []
+    for width, modrm in SCALAR_MODRM.items():
+        disp = constant_offset_pattern(offset, last, scale, width)
+        if disp is not None:
+            # Consume only the opcode so a hit inside another match is still considered.
+            patterns.append(rb"[\x89\x8d\xc7](?=" + modrm + b"(" + disp + b"))")
+    found = set()
+    for start, size, va0 in img.code_ranges():
+        chunk = img.data[start:start + size]
+        for pat in patterns:
+            for m in re.finditer(pat, chunk, re.S):
+                if chunk[m.start()] == 0xc7 and chunk[m.end()] & 0x38:
+                    continue
+                disp = int.from_bytes(m[1], "little", signed=True)
+                if disp >= offset and (last is None or disp <= last):
+                    found.add(va0 + m.start())
+    return sorted(found)
+
+
+def declared_end(images, cls, offset, parents):
+    """The offset of the last 4-byte element an array that holds offset can have in an object of
+    class cls, or None when it can't be bounded. A class lays its own fields out from the size of
+    its parent to its own size (vmtInstanceSize), so the field at offset is declared in some class
+    D of the line from TObject to cls, and a fixed array declared there ends inside D. Every class
+    of the line whose size passes offset is D or a descendant of it, so the smallest of those sizes
+    bounds the array. A class whose size isn't in images is skipped, and a name that stands for
+    classes of different sizes, or a line that branches, gives no bound."""
+    sizes = {}
+    for i in images:
+        for vmt, name in i.classes().items():
+            sizes.setdefault(name, set()).add(i.read_u32(vmt + i.vmt["size"]) or 0)
+    bound, seen, name = None, set(), cls
+    while name is not None and name not in seen:
+        seen.add(name)
+        known = sizes.get(name, set()) - {0}
+        if len(known) > 1:
+            return None
+        if known:
+            (size,) = known
+            if size > offset and (bound is None or size < bound):
+                bound = size
+        up = parents.get(name) or set()
+        if len(up) > 1:
+            return None
+        name = next(iter(up), None)
+    return bound - 4 if bound is not None else None
+
+
 def field_writes(images, cls, offset, parents, scale=None):
     """(types, steps) of the values stored in the field at offset of objects of class cls, from
     every write to that offset in images whose object can be a cls: `mov [obj + offset], reg`,
     `mov [obj + offset], imm` (only 0, nil, counts) and `lea reg, [obj + offset]` handed to
-    IntfCopy or IntfClear. types is None when some write can't be read: its function doesn't
+    IntfCopy or IntfClear. A scale also includes writes at offsets for constant indexes.
+    types is None when some write can't be read: its function doesn't
     decode, its object has no known class, the value has no type, or the field address goes to
     another routine. A write through an object whose class is neither cls, a descendant nor an
     ancestor of it is to another field at the same offset and doesn't count, and only the files
@@ -2949,23 +3090,29 @@ def _field_writes(images, cls, offset, parents, scale=None):
     holders = set()
     for i in images:
         for vmt, name in i.classes().items():
-            if descends(name, cls, parents) or (descends(cls, name, parents)
-                                                and (i.read_u32(vmt + i.vmt["size"]) or 0) > offset):
+            size = i.read_u32(vmt + i.vmt["size"]) or 0
+            if (descends(name, cls, parents) or
+                    (descends(cls, name, parents) and (size > offset or (scale is not None and size < 4)))):
                 holders.add(name)
+    last = declared_end(images, cls, offset, parents) if scale is not None else None
     related = lambda t: t in holders or descends(t, cls, parents)
     owners = {module_name(i).lower() for i in images
               if any(name in holders for name in i.classes().values())}
     scanned = [i for i in images if module_name(i).lower() in owners
                or any(dll.lower() in owners for dll, _ in i.iat().values())]
     types, steps = set(), []
-    for img in scanned:
-        for w in write_candidates(img, offset, scale is not None):
+    # A write with an unknown type makes the whole result inconclusive. Check the indexed
+    # candidates first so a constant-offset scan isn't needed when an indexed write does that.
+    scans = (False, True) if scale is not None else (False,)
+    for fixed, img in ((fixed, img) for fixed in scans for img in scanned):
+        sites = constant_index_candidates(img, offset, scale, last) if fixed else write_candidates(img, offset, scale)
+        for w in sites:
             flow = function_flow(img, w)
             if isinstance(flow, str):
                 if inside_an_instruction(img, w):
                     # The bytes are part of a longer instruction of a function that decodes.
                     continue
-                if img.in_code(w) and flow != "no function start before this address":
+                if img.in_code(w) and (scale is not None or flow != "no function start before this address"):
                     return None, [f"possible write to +{offset:#x} at 0x{w:08x} in {module_name(img)}: {flow}"]
                 continue
             x = flow.insn.get(w)
@@ -2975,9 +3122,15 @@ def _field_writes(images, cls, offset, parents, scale=None):
                 flow.images, flow.memo = images, {}
             X = flow.X
             mem = next((o for o in x.operands if o.type == X.X86_OP_MEM), None)
-            if mem is None or mem.mem.disp != offset or not mem.mem.base:
+            if mem is None or not mem.mem.base:
                 continue
-            if (scale is None) != (not mem.mem.index) or (scale is not None and mem.mem.scale != scale):
+            disp = mem.mem.disp
+            if mem.mem.index:
+                if scale is None or mem.mem.scale != scale or disp != offset:
+                    continue
+            elif scale is None and disp != offset:
+                continue
+            elif scale is not None and (disp < offset or (disp - offset) % scale):
                 continue
             if x.mnemonic == "mov" and mem.size != 4:
                 # An object or interface reference takes 4 bytes, so a narrower write is to a
@@ -2996,18 +3149,23 @@ def _field_writes(images, cls, offset, parents, scale=None):
                                     and name not in OBJECT_COPY_HELPERS):
                     continue
             owners = [a for a in flow.value(base, w) if a["kind"] != "nil"]
-            if any(a["kind"] != "class" or not a["type"] for a in owners):
-                return None, [f"write to +{offset:#x} at 0x{w:08x} in {module_name(img)} through an object of unknown class"]
-            if not any(related(a["type"]) for a in owners):
+            known = all(a["kind"] == "class" and a["type"] for a in owners)
+            if known and not any(related(a["type"]) for a in owners):
                 continue
-            where = f"0x{w:08x} in {module_name(img)}"
+            # A write through an object of unknown class may be to this field, so what it stores
+            # joins the result instead of leaving it open. Only a value that can't be told apart
+            # from a reference of unknown class does that.
+            where = f"0x{w:08x} in {module_name(img)}" + ("" if known else ", through an object of unknown class")
             if x.mnemonic == "mov" and x.operands[0].type == X.X86_OP_MEM:
                 src = x.operands[1]
                 if src.type == X.X86_OP_IMM:
-                    if src.imm != 0:
-                        return None, [f"write of a constant to +{offset:#x} at {where}"]
+                    if src.imm != 0 and not not_a_reference_constant(img, src.imm & 0xFFFFFFFF):
+                        return None, [f"write of a constant to +{disp:#x} at {where}"]
                     continue
-                values = flow.value(REG32.get(x.reg_name(src.reg)), w)
+                reg = REG32.get(x.reg_name(src.reg))
+                if reg in TRACKED and scalar_value(flow, reg, w):
+                    continue
+                values = flow.value(reg, w)
             elif x.mnemonic == "lea":
                 dest = REG32.get(x.reg_name(x.operands[0].reg))
                 nxt = [flow.insn[a] for a in sorted(flow.insn) if w < a <= w + 24]
@@ -3016,7 +3174,7 @@ def _field_writes(images, cls, offset, parents, scale=None):
                 if dest != "eax" or name not in FIELD_STORE_HELPERS:
                     if call is None:
                         continue
-                    return None, [f"the address of +{offset:#x} goes to {name or call.op_str} at {where}"]
+                    return None, [f"the address of +{disp:#x} goes to {name or call.op_str} at {where}"]
                 held = FIELD_STORE_HELPERS[name]
                 if held is None:
                     continue
@@ -3027,7 +3185,7 @@ def _field_writes(images, cls, offset, parents, scale=None):
                 if a["kind"] == "nil":
                     continue
                 if not a["type"]:
-                    return None, [f"value of unknown type written to +{offset:#x} at {where}"] + a["steps"]
+                    return None, [f"value of unknown type written to +{disp:#x} at {where}"] + a["steps"]
                 types.add((a["kind"], a["type"]))
                 steps.append(f"{a['kind']} {a['type']} written at {where}")
     return types, steps
