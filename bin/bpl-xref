@@ -49,8 +49,8 @@ MAX_CANDIDATES = 10
 # VMT slots as offsets from the class pointer. Delphi 2009 added three virtual
 # methods between vmtParent and the VMT, which moved every slot 12 bytes back.
 VMT_LAYOUTS = {
-    "Delphi 2 to 2007": {"self": -0x4C, "intf": -0x48, "fields": -0x38, "methods": -0x34, "name": -0x2C, "parent": -0x24},
-    "Delphi 2009 or later": {"self": -0x58, "intf": -0x54, "fields": -0x44, "methods": -0x40, "name": -0x38, "parent": -0x30},
+    "Delphi 2 to 2007": {"self": -0x4C, "intf": -0x48, "fields": -0x38, "methods": -0x34, "name": -0x2C, "size": -0x28, "parent": -0x24},
+    "Delphi 2009 or later": {"self": -0x58, "intf": -0x54, "fields": -0x44, "methods": -0x40, "name": -0x38, "size": -0x34, "parent": -0x30},
 }
 # Code page of AnsiString literals and form strings, the Windows ANSI code
 # page of Western European and Brazilian installs. Unlike latin-1 it maps
@@ -2244,6 +2244,12 @@ class Flow:
                         cls = self.img.classes().get(r[2][1])
                 if cls and cls != "?":
                     return [alt("class", cls, True, ("def", va), f"created by the constructor at 0x{va:08x} with class {cls}")]
+            target = self.insn[va].operands[0].imm & 0xFFFFFFFF if self.insn[va].operands and self.insn[va].operands[0].type == self.X.X86_OP_IMM else None
+            returned = returned_classes(getattr(self, "images", [self.img]), self.img, target) if target is not None else None
+            if returned:
+                return [alt("class", c, False, ("def", va),
+                            f"returned in eax by the call at 0x{va:08x} {name}, whose every ret gives back a {c} or nil")
+                        for c in sorted(returned)]
             # eax_result marks the values that only this rule makes class instances: a Pointer
             # result hard-cast to an interface would also come back in eax.
             return [dict(alt("class", None, False, ("def", va),
@@ -2280,10 +2286,17 @@ class Flow:
             out = []
             for owner in owners:
                 types = field_types(self.images, owner["type"], src[2])
-                if not types:
-                    return [alt(None, step=f"no published field +{src[2]:#x} in {owner['type']}")]
-                out += [alt("class", t, False, ("def", va), f"published field +{src[2]:#x} of {owner['type']}, read at 0x{va:08x}, type {t}")
-                        for t in sorted(types)]
+                if types:
+                    out += [alt("class", t, False, ("def", va), f"published field +{src[2]:#x} of {owner['type']}, read at 0x{va:08x}, type {t}")
+                            for t in sorted(types)]
+                    continue
+                written, why = field_writes(self.images, owner["type"], src[2], class_world(self.images))
+                if written is None:
+                    return [alt(None, step=f"no published field +{src[2]:#x} in {owner['type']}, and its writes don't say the type ({why[0]})")]
+                if not written:
+                    return [alt(None, step=f"no published field +{src[2]:#x} in {owner['type']}, and no write to it was found")]
+                out += [alt(kind, t, False, ("def", va), f"field +{src[2]:#x} of {owner['type']}, read at 0x{va:08x}, holds what its writes store: {kind} {t}")
+                        for kind, t in sorted(written)]
             return out
         return [alt(None, step=f"loaded from {src[1:]} at 0x{va:08x}")]
 
@@ -2311,7 +2324,8 @@ class Flow:
         m = re.search(r"DelphiInterface\$t\d+(?:[^@%]+@)*([^@%]+)%", t)
         if m and "r" not in mods:
             return alt("interface", m.group(1), False, ("entry", loc), f"parameter {k + 1} of {name}, an interface {m.group(1)}")
-        if mods in ("p", "xp") and len(t) > 1:
+        # A class instance is a pointer, with x for const before or after it (`const A: TClass` is px).
+        if mods in ("p", "xp", "px") and len(t) > 1:
             c = t.rsplit("@", 1)[-1]
             return alt("class", c, False, ("entry", loc), f"parameter {k + 1} of {name}, a {c}")
         return alt(None, step=f"{loc} is parameter {k + 1} of {name}, not an object")
@@ -2483,6 +2497,198 @@ def function_flow(img, site, start=None):
             return flow
         why = flow.error or f"the function at 0x{s:08x} doesn't reach this address"
     return why
+
+
+RETURNED = {}
+RETURNED_ACTIVE = set()
+
+
+def resolve_code(images, img, target):
+    """(image, address) of the code a call to target runs: target itself, or the export an import
+    thunk at target names in one of images. None when the thunk leads out of images."""
+    off = img.to_off(target)
+    if off is None or img.data[off:off + 2] != b"\xff\x25":
+        return img, target
+    slot = struct.unpack_from("<I", img.data, off + 2)[0]
+    if slot not in img.iat():
+        return img, target
+    dll, name = img.iat()[slot]
+    for other in images:
+        if module_name(other).lower() == dll.lower():
+            va = other.export_address(name)
+            return (other, va) if va else None
+    return None
+
+
+def returned_classes(images, img, target):
+    """The classes a function gives back in eax, from the value of eax at each of its rets, or
+    None when some ret gives back a value of unknown class or the function doesn't decode. Nil
+    results don't count. Only for functions, since a constructor is read by its class."""
+    code = resolve_code(images, img, target)
+    if code is None:
+        return None
+    key = (id(code[0]), code[1], tuple(id(i) for i in images))
+    if key in RETURNED:
+        return RETURNED[key]
+    if key in RETURNED_ACTIVE:
+        return None
+    RETURNED_ACTIVE.add(key)
+    try:
+        flow = function_flow(code[0], code[1], code[1])
+        result = None
+        if not isinstance(flow, str) and flow.start == code[1]:
+            if getattr(flow, "images", None) != images:
+                flow.images, flow.memo = images, {}
+            found = set()
+            ends = {y.address + y.size: y for y in flow.insn.values()}
+            # A function returns through its epilogue, a ret right after a pop. The ret that ends
+            # a finally block (after `push <address>` and the cleanup calls) returns into the
+            # function, so it doesn't count.
+            rets = [y for y in flow.insn.values() if y.mnemonic == "ret"
+                    and ends.get(y.address) is not None and ends[y.address].mnemonic == "pop"]
+            if not rets:
+                found = None
+            for x in rets:
+                values = [a for a in flow.value("eax", x.address) if a["kind"] != "nil"]
+                if not values or any(a["kind"] != "class" or not a["type"] for a in values):
+                    found = None
+                    break
+                found |= {a["type"] for a in values}
+            result = found or None
+    finally:
+        RETURNED_ACTIVE.discard(key)
+    RETURNED[key] = result
+    return result
+
+
+FIELD_WRITES = {}
+FIELD_WRITES_ACTIVE = set()
+# RTL helpers that take the address of a field in eax and store the value in edx (IntfCopy) or nil.
+FIELD_STORE_HELPERS = {"@System@@IntfCopy": "edx", "@System@@IntfClear": None}
+
+
+def module_name(img):
+    """The name the export directory gives the file, or ?."""
+    export = getattr(img.pe, "DIRECTORY_ENTRY_EXPORT", None)
+    return export.name.decode("latin-1") if export and export.name else "?"
+
+
+def write_candidates(img, offset):
+    """Addresses in the code of img whose bytes may be `mov [reg + offset], reg`, `mov [reg +
+    offset], imm32` or `lea reg, [reg + offset]`, from a byte scan. They still have to be decoded
+    as instructions of a function to count."""
+    disp32 = struct.pack("<i", offset)
+    pats = [rb"[\x89\x8d][\x80-\x83\x85-\x8b\x8d-\x93\x95-\x9b\x9d-\xa3\xa5-\xab\xad-\xb3\xb5-\xbb\xbd-\xbf]" + re.escape(disp32),
+            rb"\xc7[\x80-\x83\x85-\x87]" + re.escape(disp32)]
+    if -0x80 <= offset < 0x80:
+        disp8 = struct.pack("<b", offset)
+        pats += [rb"[\x89\x8d][\x40-\x43\x45-\x4b\x4d-\x53\x55-\x5b\x5d-\x63\x65-\x6b\x6d-\x73\x75-\x7b\x7d-\x7f]" + re.escape(disp8),
+                 rb"\xc7[\x40-\x43\x45-\x47]" + re.escape(disp8)]
+    found = set()
+    for start, size, va0 in img.code_ranges():
+        chunk = img.data[start:start + size]
+        for pat in pats:
+            for m in re.finditer(pat, chunk, re.S):
+                found.add(va0 + m.start())
+    return sorted(found)
+
+
+def field_writes(images, cls, offset, parents):
+    """(types, steps) of the values stored in the field at offset of objects of class cls, from
+    every write to that offset in images whose object can be a cls: `mov [obj + offset], reg`,
+    `mov [obj + offset], imm` (only 0, nil, counts) and `lea reg, [obj + offset]` handed to
+    IntfCopy or IntfClear. types is None when some write can't be read: its function doesn't
+    decode, its object has no known class, the value has no type, or the field address goes to
+    another routine. A write through an object whose class is neither cls, a descendant nor an
+    ancestor of it is to another field at the same offset and doesn't count, and only the files
+    that define a class of that line, or import from one that does, are searched. The result is
+    the union over every write, so it is the type the field can have at any time after it is
+    set."""
+    key = (cls, offset, tuple(id(i) for i in images))
+    if key in FIELD_WRITES:
+        return FIELD_WRITES[key]
+    if key in FIELD_WRITES_ACTIVE:
+        return None, [f"the type of field +{offset:#x} of {cls} depends on itself"]
+    FIELD_WRITES_ACTIVE.add(key)
+    try:
+        result = _field_writes(images, cls, offset, parents)
+    finally:
+        FIELD_WRITES_ACTIVE.discard(key)
+    FIELD_WRITES[key] = result
+    return result
+
+
+def _field_writes(images, cls, offset, parents):
+    # Code can only reach the field through a class of its line of inheritance: cls, a descendant,
+    # or an ancestor whose instances are big enough to hold it (vmtInstanceSize). Only the files
+    # that define one of them, and the files that import from those, can write it.
+    holders = set()
+    for i in images:
+        for vmt, name in i.classes().items():
+            if descends(name, cls, parents) or (descends(cls, name, parents)
+                                                and (i.read_u32(vmt + i.vmt["size"]) or 0) > offset):
+                holders.add(name)
+    related = lambda t: t in holders or descends(t, cls, parents)
+    owners = {module_name(i).lower() for i in images
+              if any(name in holders for name in i.classes().values())}
+    scanned = [i for i in images if module_name(i).lower() in owners
+               or any(dll.lower() in owners for dll, _ in i.iat().values())]
+    types, steps = set(), []
+    for img in scanned:
+        for w in write_candidates(img, offset):
+            flow = function_flow(img, w)
+            if isinstance(flow, str):
+                if img.in_code(w) and flow != "no function start before this address":
+                    return None, [f"possible write to +{offset:#x} at 0x{w:08x} in {module_name(img)}: {flow}"]
+                continue
+            x = flow.insn.get(w)
+            if x is None or not x.operands:
+                continue
+            if getattr(flow, "images", None) != images:
+                flow.images, flow.memo = images, {}
+            X = flow.X
+            mem = next((o for o in x.operands if o.type == X.X86_OP_MEM), None)
+            if mem is None or mem.mem.index or mem.mem.disp != offset or not mem.mem.base:
+                continue
+            base = REG32.get(x.reg_name(mem.mem.base))
+            if base not in TRACKED:
+                continue
+            owners = [a for a in flow.value(base, w) if a["kind"] != "nil"]
+            if any(a["kind"] != "class" or not a["type"] for a in owners):
+                return None, [f"write to +{offset:#x} at 0x{w:08x} in {module_name(img)} through an object of unknown class"]
+            if not any(related(a["type"]) for a in owners):
+                continue
+            where = f"0x{w:08x} in {module_name(img)}"
+            if x.mnemonic == "mov" and x.operands[0].type == X.X86_OP_MEM:
+                src = x.operands[1]
+                if src.type == X.X86_OP_IMM:
+                    if src.imm != 0:
+                        return None, [f"write of a constant to +{offset:#x} at {where}"]
+                    continue
+                values = flow.value(REG32.get(x.reg_name(src.reg)), w)
+            elif x.mnemonic == "lea":
+                dest = REG32.get(x.reg_name(x.operands[0].reg))
+                nxt = [flow.insn[a] for a in sorted(flow.insn) if w < a <= w + 24]
+                call = next((y for y in nxt if y.mnemonic == "call"), None)
+                name = flow.callee(call).split("$")[0] if call is not None else ""
+                if dest != "eax" or name not in FIELD_STORE_HELPERS:
+                    if call is None:
+                        continue
+                    return None, [f"the address of +{offset:#x} goes to {name or call.op_str} at {where}"]
+                held = FIELD_STORE_HELPERS[name]
+                if held is None:
+                    continue
+                values = flow.value(held, call.address)
+            else:
+                continue
+            for a in values:
+                if a["kind"] == "nil":
+                    continue
+                if not a["type"]:
+                    return None, [f"value of unknown type written to +{offset:#x} at {where}"] + a["steps"]
+                types.add((a["kind"], a["type"]))
+                steps.append(f"{a['kind']} {a['type']} written at {where}")
+    return types, steps
 
 
 def field_types(images, cls, offset, seen=None):

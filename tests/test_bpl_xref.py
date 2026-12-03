@@ -400,6 +400,10 @@ def build_vcall(path):
     TDog.Bark only inside an `if`, and Join calls slot 0 on Pet or on the
     result of Pick, depending on the path. UseGlobal calls slot 0 on the
     imported variable Kennel, which BarkGlobal hands to TDog.Bark directly.
+    GetDog returns what the TDog constructor gives back, and UseGetDog calls
+    slot 0 on its result. TKennel.SetPet stores its const TDog parameter in the
+    unpublished field +0x44, TCar.Park stores a TCar at the same offset of a
+    TCar, and TKennel.UsePet calls slot 0 on the field.
     """
     data = Section(DATA_RVA)
     text = Section(TEXT_RVA)
@@ -464,6 +468,26 @@ def build_vcall(path):
     site_join = text.put(b"\xff\x12")
     text.put(epilogue)
 
+    text.align(16, b"\xcc")
+    get_dog = text.put(b"\x55\x8b\xec\xb2\x01\xa1")      # push ebp; mov ebp, esp; mov dl, 1; mov eax, [TDog cell]
+    text.ptr(dog_cell)
+    call(funcs["DogCreate"])
+    text.put(b"\x5d\xc3")                                  # pop ebp; ret
+    text.align(16, b"\xcc")
+    use_get_dog = text.put(prologue)
+    call(get_dog)
+    text.put(b"\x8b\x10")
+    site_returned = text.put(b"\xff\x12")
+    text.put(epilogue)
+    text.align(16, b"\xcc")
+    set_pet = text.put(b"\x55\x8b\xec\x89\x50\x44\x5d\xc3")  # mov [eax + 0x44], edx
+    text.align(16, b"\xcc")
+    park = text.put(b"\x55\x8b\xec\x89\x50\x44\x5d\xc3")
+    text.align(16, b"\xcc")
+    use_pet = text.put(prologue + b"\x8b\x43\x44\x8b\x10")    # mov eax, [ebx + 0x44]; mov edx, [eax]
+    site_written = text.put(b"\xff\x12")
+    text.put(epilogue)
+
     imp_rva, imp_size, slots = imports(data, "core.bpl", ["@Ucore@Kennel", "@Ucore@Kennels$qqrv"])
     text.align(16, b"\xcc")
     bark_global = text.put(prologue + b"\xa1")                # mov eax, [Kennel slot]
@@ -499,6 +523,11 @@ def build_vcall(path):
         "@Ukennel@BarkGlobal$qqrv": bark_global,
         "@Ukennel@UseGlobal$qqrv": use_global,
         "@Ukennel@UseFunction$qqrv": use_function,
+        "@Ukennel@GetDog$qqrv": get_dog,
+        "@Ukennel@UseGetDog$qqrv": use_get_dog,
+        "@Ukennel@TKennel@SetPet$qqrpx12Ukennel@TDog": set_pet,
+        "@Ukennel@TCar@Park$qqrpx12Ukennel@TCar": park,
+        "@Ukennel@TKennel@UsePet$qqrv": use_pet,
     }), 1: (imp_rva, imp_size)}
     reloc = relocations(text.relocs + data.relocs)
     dirs[5] = (RELOC_RVA, len(reloc))
@@ -508,6 +537,7 @@ def build_vcall(path):
     return {"ctor": site_ctor, "field": site_field, "unknown": site_unknown, "self": site_self,
             "choose": site_choose, "guarded": site_guarded, "join": site_join,
             "not_indirect": not_indirect, "global": site_global, "function": site_function,
+            "returned": site_returned, "written": site_written,
             "speak_a": funcs["SpeakA"], "speak_d": funcs["SpeakD"],
             "drive_c": funcs["DriveC"]}
 
@@ -947,6 +977,16 @@ class VcallTest(unittest.TestCase):
         result, targets = self.resolve(self.addr["function"])
         self.assertIsNone(result["type"])
         self.assertEqual(targets, {self.addr["speak_a"], self.addr["speak_d"], self.addr["drive_c"]})
+
+    def test_function_result_gets_the_class_every_ret_gives_back(self):
+        result, targets = self.resolve(self.addr["returned"])
+        self.assertEqual((result["kind"], result["type"]), ("class", "TDog"))
+        self.assertEqual(targets, {self.addr["speak_d"]})
+
+    def test_unpublished_field_gets_the_class_its_writes_store(self):
+        result, targets = self.resolve(self.addr["written"])
+        self.assertEqual((result["kind"], result["type"]), ("class", "TDog"))
+        self.assertEqual(targets, {self.addr["speak_d"]})
 
     def test_rejects_an_instruction_that_is_not_an_indirect_call(self):
         code, out, _ = run("vcall", self.path, f"{self.addr['not_indirect']:x}")
