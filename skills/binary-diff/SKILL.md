@@ -154,6 +154,9 @@ which change whenever a form is opened in the designer.
 
 ## Delphi executables
 
+For a single Delphi function, `bpl-xref fingerprint` on both builds says whether it changed without
+a Ghidra run.
+
 An executable without exports or symbols gives ghidriff no names to match on, and Ghidra's analysis
 misses the event handlers that are only reached through a class's published method table, along
 with the code they call. Name those handlers in the project between two ghidriff runs:

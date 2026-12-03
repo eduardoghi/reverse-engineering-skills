@@ -22,6 +22,12 @@ shows. On an EXE, which has no exports, also name the published methods in the p
 `bpl-xref vmt --names` and `ghidra_scripts/ApplyNames.java` before trusting the report, or changed
 event handlers can be missing from it.
 
+To check whether one function changed between two builds without a full diff, run
+`bpl-xref fingerprint old.bpl Name` and the same on the new file. The hash ignores where the code
+sits and the build folder that `Assert` embeds in the source path, and changes when an instruction,
+a called name or a string literal does. `--depth 2` also covers the nested procedures and byte
+tables the function uses. Data it reads through any other address doesn't count.
+
 For a first pass over one unit, before running ghidriff, compare its exported functions instruction by
 instruction. Take each export of the unit and the next export as the range, so the nested procedures
 that sit before the next export are included. Disassemble both builds with `objdump`, mask what moves

@@ -125,6 +125,10 @@ Read only the file that matches the problem. Each one is self-contained.
    jumps, including the code the RTL enters through exception frames, and traces the object back
    through every instruction that can have set it on any path. A constructor gives the exact class,
    and a function result in `eax` is a class instance. A published field gives the field type.
+   A field without published type info gets the classes the writes to that offset store, only when
+   every write in the files that can reach the field has a known class, so a single write of unknown
+   type leaves it open. A function result in `eax` gets the classes the function gives back at every
+   ret of its epilogue, when each of them gives one.
    `Self`, a parameter or a var parameter that gives an object back has the type in the mangled name.
    A local that the RTL handles as an interface is an interface. An object passed as `Self` to a
    static method is at least that class, but only when that call runs on every path to the virtual
