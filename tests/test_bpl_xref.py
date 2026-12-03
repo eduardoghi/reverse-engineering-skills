@@ -388,7 +388,7 @@ def build(path, with_exports, with_relocs, slot_count=19, helper_parent=0, strin
             "helper": helper, "base": base, "edit": edit}
 
 
-def build_vcall(path):
+def build_vcall(path, regression=False, unknown=False, recursive_nested=None):
     """Write a fixture with four indirect calls in TKennel.Feed and return their addresses.
 
     TDog descends from TAnimal and TCar from nothing, each with one virtual
@@ -416,21 +416,39 @@ def build_vcall(path):
     funcs = {}
     for name in ("SpeakA", "SpeakD", "DriveC", "DogCreate", "CarCreate", "Pick", "Bark"):
         text.align(16, b"\xcc")
-        funcs[name] = text.put(b"\x55\x8b\xec\x5d\xc3")
+        funcs[name] = text.put(b"\x55\x8b\xec")
+        if name == "Pick" and regression and unknown:
+            text.put(b"\xa1")                                # Load an object reference of unknown class.
+            text.ptr(data.u32(0))
+        text.put(b"\x5d\xc3")
     animal, animal_cell = vmt(data, "TAnimal", virtuals=[funcs["SpeakA"]])
     dog, dog_cell = vmt(data, "TDog", animal_cell, virtuals=[funcs["SpeakD"]])
     _, car_cell = vmt(data, "TCar", virtuals=[funcs["DriveC"]])
-    text.align(16, b"\xcc")
-    shop_get = text.put(b"\x55\x8b\xec\xb2\x01\xa1")        # TShop.GetDog: a new TDog in eax
-    text.ptr(dog_cell)
-    text.put(b"\xe8" + struct.pack("<i", funcs["DogCreate"] - (text.va + 5)))
-    text.put(b"\x5d\xc3")
-    vmt(data, "TShop", virtuals=[shop_get])
-    vmt(data, "TKennel", fields=[(0x40, 0, "Pet")], field_types=[animal_cell])
 
     def call(target):
         text.put(b"\xe8" + struct.pack("<i", target - (text.va + 5)))
 
+    def make_other_object():
+        if unknown:
+            call(funcs["Pick"])
+        else:
+            text.put(b"\xb2\x01\xa1")
+            text.ptr(car_cell)
+            call(funcs["CarCreate"])
+
+    text.align(16, b"\xcc")
+    shop_get = text.put(b"\x55\x8b\xec")
+    if regression:
+        text.put(b"\x85\xc9\x74\x0e")                         # test ecx, ecx; jz to the second return path
+    text.put(b"\xb2\x01\xa1")                                 # TShop.GetDog returns a new TDog in eax
+    text.ptr(dog_cell)
+    call(funcs["DogCreate"])
+    text.put(b"\x5d\xc3")
+    if regression:
+        make_other_object()
+        text.put(b"\xc9\xc3")                                 # leave; ret
+    vmt(data, "TShop", virtuals=[shop_get])
+    vmt(data, "TKennel", fields=[(0x40, 0, "Pet")], field_types=[animal_cell])
     text.align(16, b"\xcc")
     feed = text.put(b"\x55\x8b\xec\x53\x56\x8b\xd8")    # push ebp; mov ebp, esp; push ebx; push esi; mov ebx, eax
     text.put(b"\xb2\x01\xa1")                              # mov dl, 1; mov eax, [TDog cell]
@@ -507,6 +525,11 @@ def build_vcall(path):
     site_callers = text.put(b"\xff\x12")
     text.put(b"\x5d\xc3")
     text.align(16, b"\xcc")
+    if regression:
+        short_wrapper = text.put(b"\x55\x8b\xec")
+        make_other_object()
+        text.put(b"\x5d\xeb" + struct.pack("<b", helper - (text.va + 3)))  # pop ebp; jmp short helper
+        text.align(16, b"\xcc")
     pointed = helper_body()
     site_pointed = text.put(b"\xff\x12")
     text.put(b"\x5d\xc3")
@@ -522,13 +545,43 @@ def build_vcall(path):
     text.put(b"\x5d\xc3")
 
     text.align(16, b"\xcc")
-    nested = text.put(b"\x55\x8b\xec\xb2\x01\xa1")          # the nested procedure: a new TDog
-    text.ptr(dog_cell)
-    call(funcs["DogCreate"])
-    text.put(b"\x8b\x55\x08\x89\x42\xfc\x5d\xc3")         # mov edx, [ebp + 8]; mov [edx - 4], eax
+    nested = text.put(b"\x55\x8b\xec")
+    if recursive_nested:
+        text.put(b"\x85\xc0\x74")                          # test eax, eax; jz to the epilogue
+        branch = len(text.buf)
+        text.put(b"\x00")
+        if recursive_nested == "write":
+            make_other_object()
+            text.put(b"\x8b\x55\x08\x89\x42\xfc")          # mov edx, [ebp + 8]; mov [edx - 4], eax
+        text.put(b"\x8b\x45\x08\x8b\x50\xfc")              # mov eax, [ebp + 8]; mov edx, [eax - 4]
+        text.put(b"\xff\x75\x08" if recursive_nested == "stack" else b"\x50")
+        text.put(b"\x31\xc0")                              # zero eax for the recursive base case
+        call(nested)
+        text.put(b"\x59")                                  # pop ecx to discard the stack argument
+        if recursive_nested == "escape":
+            text.put(b"\x51")                              # push the popped frame to a different routine
+            call(funcs["Pick"])
+            text.put(b"\x59")
+        text.buf[branch] = len(text.buf) - branch - 1
+    else:
+        text.put(b"\xb2\x01\xa1")                          # Create a TDog in the nested procedure.
+        text.ptr(dog_cell)
+        call(funcs["DogCreate"])
+        text.put(b"\x8b\x55\x08\x89\x42\xfc")              # mov edx, [ebp + 8]; mov [edx - 4], eax
+        if regression:
+            make_other_object()
+            # The write through ecx overwrites the same parent local.
+            text.put(b"\x8b\x55\x08\x8d\x4a\xf8\x89\x41\x04")  # lea ecx, [edx - 8]; mov [ecx + 4], eax
+    text.put(b"\x5d\xc3")
     text.align(16, b"\xcc")
-    outer = text.put(b"\x55\x8b\xec\x51\x33\xc0\x89\x45\xfc")  # push ecx; xor eax, eax; mov [ebp - 4], eax
-    text.put(b"\x55")                                       # push ebp
+    outer = text.put(b"\x55\x8b\xec\x51")                    # Reserve the parent local with push ecx.
+    if recursive_nested:
+        text.put(b"\xb2\x01\xa1")
+        text.ptr(dog_cell)
+        call(funcs["DogCreate"])
+    else:
+        text.put(b"\x33\xc0")
+    text.put(b"\x89\x45\xfc\x55")                            # mov [ebp - 4], eax; push ebp
     call(nested)
     text.put(b"\x59\x8b\x45\xfc\x8b\x10")                   # pop ecx; mov eax, [ebp - 4]; mov edx, [eax]
     site_nested = text.put(b"\xff\x12")
@@ -567,7 +620,7 @@ def build_vcall(path):
     site_function = text.put(b"\xff\x12")
     text.put(epilogue)
 
-    dirs = {0: exports(data, "kennel.bpl", {
+    names = {
         "@Ukennel@TAnimal@Speak$qqrv": funcs["SpeakA"],
         "@Ukennel@TDog@Speak$qqrv": funcs["SpeakD"],
         "@Ukennel@TCar@Drive$qqrv": funcs["DriveC"],
@@ -593,7 +646,10 @@ def build_vcall(path):
         "@Ukennel@TShop@GetDog$qqrv": shop_get,
         "@Ukennel@TKennel@SetSlot$qqrpx12Ukennel@TDogi": set_slot,
         "@Ukennel@TKennel@UseSlot$qqrv": use_slot,
-    }), 1: (imp_rva, imp_size)}
+    }
+    if regression:
+        names["@Ukennel@ShortWrapper$qqrv"] = short_wrapper
+    dirs = {0: exports(data, "kennel.bpl", names), 1: (imp_rva, imp_size)}
     reloc = relocations(text.relocs + data.relocs)
     dirs[5] = (RELOC_RVA, len(reloc))
     write_pe(path, [(b".text", TEXT_RVA, bytes(text.buf), 0x60000020),
@@ -996,8 +1052,8 @@ class VcallTest(unittest.TestCase):
     def tearDownClass(cls):
         cls.tmp.cleanup()
 
-    def resolve(self, site):
-        code, out, err = run("vcall", self.path, f"{site:x}", "--json")
+    def resolve(self, site, path=None):
+        code, out, err = run("vcall", path or self.path, f"{site:x}", "--json")
         self.assertEqual(code, 0, err)
         result = json.loads(out)[0]
         return result, {t[0] for t in result.get("targets", [])}
@@ -1081,6 +1137,28 @@ class VcallTest(unittest.TestCase):
         self.assertEqual((result["kind"], result["type"]), ("class", "TDog"))
         self.assertEqual(targets, {self.addr["speak_d"]})
 
+    def check_inference_variants(self, site, inconclusive=False):
+        for unknown in (False, True):
+            with self.subTest(unknown=unknown), tempfile.TemporaryDirectory() as tmp:
+                path = os.path.join(tmp, "kennel.bpl")
+                addr = build_vcall(path, regression=True, unknown=unknown)
+                result, targets = self.resolve(addr[site], path)
+                if unknown or inconclusive:
+                    self.assertTrue(any(a["type"] is None for a in result["alternatives"]))
+                    self.assertEqual(targets, {addr["speak_a"], addr["speak_d"], addr["drive_c"], addr["shop_get"]})
+                else:
+                    self.assertEqual({a["type"] for a in result["alternatives"]}, {"TDog", "TCar"})
+                    self.assertEqual(targets, {addr["speak_d"], addr["drive_c"]})
+
+    def test_short_tail_jump_contributes_to_unnamed_function_parameters(self):
+        self.check_inference_variants("callers")
+
+    def test_nested_write_through_a_derived_frame_address_stays_inconclusive(self):
+        self.check_inference_variants("nested", inconclusive=True)
+
+    def test_virtual_result_includes_returns_with_a_different_epilogue(self):
+        self.check_inference_variants("virtual")
+
     def test_rejects_an_instruction_that_is_not_an_indirect_call(self):
         code, out, _ = run("vcall", self.path, f"{self.addr['not_indirect']:x}")
         self.assertEqual(code, 0)
@@ -1092,6 +1170,25 @@ class VcallTest(unittest.TestCase):
         self.assertIn("static type TAnimal", out)
         self.assertIn("TDog (VMT, kennel.bpl) @Ukennel@TDog@Speak$qqrv", out)
         self.assertNotIn("TCar", out)
+
+    def test_read_only_recursion_preserves_the_parent_local(self):
+        for mode in ("register", "stack"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
+                path = os.path.join(tmp, "kennel.bpl")
+                addr = build_vcall(path, recursive_nested=mode)
+                result, targets = self.resolve(addr["nested"], path)
+                self.assertEqual(result["type"], "TDog")
+                self.assertEqual(targets, {addr["speak_d"]})
+
+    def test_recursive_frame_write_or_escape_keeps_the_local_inconclusive(self):
+        for mode in ("write", "escape"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
+                path = os.path.join(tmp, "kennel.bpl")
+                addr = build_vcall(path, recursive_nested=mode)
+                result, targets = self.resolve(addr["nested"], path)
+                self.assertIsNone(result["type"])
+                self.assertIn(addr["speak_d"], targets)
+                self.assertIn(addr["drive_c"], targets)
 
 
 class TablesTest(unittest.TestCase):

@@ -2281,7 +2281,7 @@ class Flow:
                 returned = virtual_returned(images, self.img, va)
             if returned:
                 return [alt("class", c, False, ("def", va),
-                            f"returned in eax by the call at 0x{va:08x} {name}, whose every ret gives back a {c} or nil")
+                            f"{c} is a possible class returned in eax by the call at 0x{va:08x} {name}")
                         for c in sorted(returned)]
             # eax_result marks the values that only this rule makes class instances: a Pointer
             # result hard-cast to an interface would also come back in eax.
@@ -2544,13 +2544,52 @@ def function_flow(img, site, start=None):
     return why
 
 
+def recursive_frame_pushes(flow):
+    """Map each push forwarding the static link to its cleanup pop, or None if unproven."""
+    X, forwarded = flow.X, {}
+    for va, x in flow.insn.items():
+        if (x.mnemonic != "call" or x.operands[0].type != X.X86_OP_IMM
+                or x.operands[0].imm & 0xFFFFFFFF != flow.start):
+            continue
+        cleanup = flow.insn.get(va + x.size)
+        if (not flow.framed or cleanup is None or cleanup.mnemonic != "pop" or cleanup.op_str not in TRACKED
+                or flow.block_of[cleanup.address] != flow.block_of[va]):
+            return None
+        popped = flow._pushed(cleanup.address)
+        if not popped:
+            return None
+        push, source = popped
+        for y in flow._block_before(va):
+            if y.address == push:
+                break
+            try:
+                reads, writes = y.regs_access()
+            except flow.cs.CsError:
+                return None
+            if any(y.reg_name(r) == "esp" for r in reads + writes):
+                return None
+        else:
+            return None
+        if source == ("local", 8):
+            if flow.reaching(("L", 8), push) != {("entry",)}:
+                return None
+        else:
+            defs = flow.reaching(source[1], push) if source[0] == "reg" else ()
+            if not defs or not all(d[0] == "mov" and d[2] == ("local", 8) for d in defs):
+                return None
+        forwarded[push] = cleanup.address
+    return forwarded
+
+
 def nested_local_values(flow, call, offset, guard):
     """The values the local [ebp + offset] of flow's function can hold after the nested procedure
     called at call returns: the values it had before the call plus those the procedure writes
     through the parent frame it gets on the stack (`mov r, [ebp + 8]` and `mov [r + offset], src`),
     or None when that can't be told. The procedure can't be read when it doesn't decode, takes the
-    address of the local, writes it in another way, uses a negative offset through a register it
-    didn't load from [ebp + 8], or hands the frame on to another procedure."""
+    address of the local through the frame or an alias, writes it in another way, uses a negative
+    offset through a register it didn't load from [ebp + 8], or hands the frame on to another procedure.
+    Direct recursion can reuse the frame when the procedure only reads the local and the link stays
+    within that procedure."""
     x = flow.insn[call]
     if not x.operands or x.operands[0].type != flow.X.X86_OP_IMM:
         return None
@@ -2562,27 +2601,66 @@ def nested_local_values(flow, call, offset, guard):
     if getattr(inner, "images", None) != images:
         inner.images, inner.memo = images, {}
     X, found = inner.X, []
+    forwarded = recursive_frame_pushes(inner)
+    if forwarded is None:
+        return None
+    cleanup_pops = set(forwarded.values())
 
-    def frame(reg, at):
-        defs = inner.reaching(reg, at)
-        return bool(defs) and all(d[0] == "mov" and d[2] == ("local", 8) for d in defs)
+    def frame_defs(reg, at):
+        if reg not in TRACKED:
+            return []
+        return [(d[0] == "mov" and d[2] == ("local", 8)) or (d[0] == "popped" and d[1] in cleanup_pops)
+                for d in inner.reaching(reg, at)]
 
     for va, y in sorted(inner.insn.items()):
+        if va in forwarded:
+            continue
+        if forwarded:
+            if y.mnemonic == "call" or (y.mnemonic == "jmp" and not inner.jumps.get(va)):
+                if any(any(frame_defs(r, va)) for r in ("eax", "edx", "ecx")):
+                    return None
+            elif y.mnemonic in ("ret", "retf") and any(any(frame_defs(r, va)) for r in ("eax", "edx")):
+                return None
+            if not inner._zeroes(y):
+                memory_bases = {REG32.get(y.reg_name(o.mem.base)) for o in y.operands
+                                if o.type == X.X86_OP_MEM and o.mem.base}
+                if any(any(frame_defs(r, va)) for r in inner._regs(y)[0] - memory_bases):
+                    return None
         if y.mnemonic == "push" and y.operands and y.operands[0].type == X.X86_OP_MEM and \
                 y.operands[0].mem.disp == 8 and y.reg_name(y.operands[0].mem.base) == "ebp":
             return None
         for k, o in enumerate(y.operands):
-            if o.type != X.X86_OP_MEM or not o.mem.base or o.mem.index or o.mem.disp != offset:
+            if (o.type == X.X86_OP_REG and o.access & inner.cs.CS_AC_READ
+                    and not (forwarded and inner._zeroes(y))
+                    and any(frame_defs(REG32.get(y.reg_name(o.reg)), va))):
+                return None
+            if o.type != X.X86_OP_MEM:
+                continue
+            if forwarded and o.mem.index and any(frame_defs(REG32.get(y.reg_name(o.mem.index)), va)):
+                return None
+            if not o.mem.base:
                 continue
             base = REG32.get(y.reg_name(o.mem.base))
+            if forwarded and y.reg_name(o.mem.base) == "ebp" and o.mem.disp < 12 and o.mem.disp + o.size > 8:
+                if (y.mnemonic != "mov" or inner._src(y, o) != ("local", 8)
+                        or y.operands[0].type != X.X86_OP_REG or y.reg_name(y.operands[0].reg) not in TRACKED
+                        or inner.reaching(("L", 8), va) != {("entry",)}):
+                    return None
             if base not in TRACKED:
                 continue
-            if not frame(base, va):
-                if offset < 0:
+            defs = frame_defs(base, va)
+            if (y.mnemonic == "lea" or o.mem.index or (forwarded and y.mnemonic.startswith("rep"))) and any(defs):
+                # A derived address can still alias this local at another displacement.
+                return None
+            if (forwarded and any(defs) and o.mem.disp < offset + 4 and o.mem.disp + o.size > offset
+                    and o.access != inner.cs.CS_AC_READ):
+                return None
+            if o.mem.index or o.mem.disp != offset:
+                continue
+            if not defs or not all(defs):
+                if offset < 0 or any(defs):
                     return None
                 continue
-            if y.mnemonic == "lea":
-                return None
             if k != 0 or y.mnemonic in ("cmp", "test", "push"):
                 continue
             if y.mnemonic != "mov" or len(y.operands) != 2:
@@ -2607,15 +2685,22 @@ MAX_CALLERS = 64
 
 
 def callers_of(img, start):
-    """(direct, pointed) for the code at start: the addresses of the call and jmp rel32 that reach
-    it, decoded as instructions of their functions, and whether a relocated pointer to it exists,
-    which means it can also be reached through a table or a callback."""
+    """Byte-scan candidates for direct calls and jumps to start, and whether a relocated pointer to
+    it exists. Such a pointer means it can also be reached through a table or a callback."""
     data, sites = img.data, []
     for begin, size, va0 in img.code_ranges():
         for m in re.finditer(rb"[\xe8\xe9]", data[begin:begin + size - 4]):
             va = va0 + m.start()
             if (va + 5 + struct.unpack_from("<i", data, begin + m.start() + 1)[0]) & 0xFFFFFFFF == start:
                 sites.append(va)
+        # A short jump reaches start from a signed byte displacement relative to its end.
+        low = max(0, start - va0 - 129)
+        high = min(size - 1, start - va0 + 127)
+        if low < high:
+            for m in re.finditer(rb"\xeb", data[begin + low:begin + high]):
+                pos = low + m.start()
+                if va0 + pos + 2 + struct.unpack_from("<b", data, begin + pos + 1)[0] == start:
+                    sites.append(va0 + pos)
     pointed = any(True for _ in img.pointers_to({start}))
     return sites, pointed
 
@@ -2636,12 +2721,19 @@ def callers_values(images, img, start, loc):
         result = None
         sites, pointed = callers_of(img, start)
         if sites and not pointed and len(sites) <= MAX_CALLERS:
-            values = []
+            values, confirmed = [], False
             for site in sites:
                 flow = function_flow(img, site)
-                if isinstance(flow, str) or site not in flow.insn or flow.insn[site].mnemonic not in ("call", "jmp"):
+                if isinstance(flow, str):
+                    if inside_an_instruction(img, site):
+                        continue
                     values = None
                     break
+                x = flow.insn[site]
+                if (x.mnemonic not in ("call", "jmp") or x.operands[0].type != flow.X.X86_OP_IMM
+                        or x.operands[0].imm & 0xFFFFFFFF != start):
+                    continue
+                confirmed = True
                 if getattr(flow, "images", None) != images:
                     flow.images, flow.memo = images, {}
                 for a in flow.value(loc, site):
@@ -2650,7 +2742,7 @@ def callers_values(images, img, start, loc):
                     values.append(dict(a, origin=("entry", loc),
                                        steps=[f"{loc} at the start of the unnamed function at 0x{start:08x}, "
                                               f"called from 0x{site:08x}"] + a["steps"]))
-            if values is not None:
+            if values is not None and confirmed:
                 unique = []
                 for a in values:
                     if all(any(a.get(k) != u.get(k) for k in ("kind", "type", "exact")) for u in unique):
@@ -2746,12 +2838,9 @@ def returned_classes(images, img, target):
             if getattr(flow, "images", None) != images:
                 flow.images, flow.memo = images, {}
             found = set()
-            ends = {y.address + y.size: y for y in flow.insn.values()}
-            # A function returns through its epilogue, a ret right after a pop. The ret that ends
-            # a finally block (after `push <address>` and the cleanup calls) returns into the
-            # function, so it doesn't count.
-            rets = [y for y in flow.insn.values() if y.mnemonic == "ret"
-                    and ends.get(y.address) is not None and ends[y.address].mnemonic == "pop"]
+            # Frameless functions and alternate epilogues can return without a pop. A ret in a
+            # finally block can obscure the result, so include it when its role is uncertain.
+            rets = [y for y in flow.insn.values() if y.mnemonic in ("ret", "retf")]
             if not rets:
                 found = None
             for x in rets:
