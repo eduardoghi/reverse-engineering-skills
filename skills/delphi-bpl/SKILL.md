@@ -132,7 +132,9 @@ Read only the file that matches the problem. Each one is self-contained.
    lists the targets of each, and without a type every class counts. A static class that isn't
    defined in the given files doesn't narrow anything, so pass the packages of the base classes with
    `--with`. It assumes that no local is read before it's written and that a function result in
-   `eax` isn't a `Pointer` hard-cast to an interface.
+   `eax` isn't a `Pointer` hard-cast to an interface. An object read from an imported global
+   variable (`mov eax, [slot]; mov eax, [eax]`) gets the class of the instance methods the file
+   calls directly on that variable.
 
    A call on an interface pointer (`mov ebx, [eax]; call dword [ebx + 0x74]`) doesn't use the class
    VMT. Its slot holds a stub that adjusts `Self` and jumps to the method (`add eax, -0x1c; jmp
@@ -181,6 +183,12 @@ Read only the file that matches the problem. Each one is self-contained.
 
    For a quick look at a wide range without names, `objdump -d -M intel --no-show-raw-insn
    --start-address=0x0045a1c0 --stop-address=0x0045b000 app.bpl` takes a fraction of a second.
+
+   Decoding a whole large package to look for a pattern takes half an hour and gigabytes of memory.
+   Search the bytes first (`A1` and the four bytes of an address is `mov eax, [address]`, `E8` a
+   relative call) and decode only a few instructions around each hit. Capstone prints small
+   displacements in decimal (`[ebp - 8]`) and larger ones in hex (`[ebp - 0x1c]`), so a regular
+   expression over its text has to accept both.
 
 6. **Decompile one function with rz-ghidra** when the control flow is hard to follow in the
    disassembly. A small function takes a few seconds, a 2,000-instruction one around 20.
@@ -315,6 +323,11 @@ with a literal can be read statically wherever a method reads it.
   dwords at the table address and disassemble from each target. The jump is preceded by
   `cmp eax, N; ja <default>`, so values above the table go to the default branch. They are not unknown
   cases.
+- **Two-level case.** When the values are sparse, the compiler maps the value through a byte table
+  first (`mov al, byte [eax + bytes]`) and then jumps through the address table. `bpl-xref case
+  FILE ADDR` reads both tables and groups the values by target.
+- **Enumerations.** A `case` or `cmp` on a small number usually tests an enumeration. `bpl-xref enum
+  FILE TType` prints the names of its values from the type info.
 - **A value chosen in a `case` and passed on.** Code often assigns a literal to a local in each branch
   (`LStrLAsg` into `[ebp - X]`) and passes the local afterwards. Collect every literal assigned to that
   local in the function. When two locals are filled per branch, pair each value with the one assigned
@@ -323,6 +336,9 @@ with a literal can be read statically wherever a method reads it.
   import name of the slot says which one it is. An argument read from `Sysutils.EmptyStr` is an empty
   string, not a value you need to trace. An initialized typed constant is read as `mov edx, [address]`
   with a data address that holds a pointer to the literal, so it can be read statically.
+  The declared type of an imported global object can be read from the instance methods called on it
+  directly (`mov eax, [slot]; mov eax, [eax]; call TClass.Method`). It is that class or a
+  descendant. A class method gets the class reference in `eax` instead, so it doesn't count.
 - **Nested procedures** get the parent's frame pointer as a hidden parameter and read the parent's
   locals through it, so a negative offset from a pointer loaded from `[ebp+8]` is a local of the
   enclosing function. For the same reason a nested procedure can write any local of the parent. When
