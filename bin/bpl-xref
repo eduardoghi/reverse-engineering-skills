@@ -8,6 +8,8 @@
   bpl-xref dfm FILE [FORM...]         list form resources or print them as text
   bpl-xref vmt FILE [CLASS...]        list classes or print published methods and fields
   bpl-xref vcall FILE ADDR...         list the methods a virtual or interface call can reach
+  bpl-xref enum FILE TYPE...          print the names of an enumerated type from its RTTI
+  bpl-xref case FILE ADDR...          print the value -> target map of a case jump
 
 Each reference in code shows the nearest function prologue before it
 (push ebp; mov ebp, esp) and the exported functions around it. Nested
@@ -2261,6 +2263,16 @@ class Flow:
             return self.value(src[1], va, guard)
         if src[0] == "local":
             return self.value(("L", src[1]), va, guard)
+        if src[0] == "field" and src[2] == 0:
+            # mov r, [slot]; mov r, [r] reads an imported global variable through its IAT slot.
+            refs = self.reaching(src[1], va)
+            if len(refs) == 1:
+                (r,) = refs
+                if r[0] == "mov" and r[2][0] == "abs" and r[2][1] in self.img.iat():
+                    g = global_class(self.img, r[2][1], self.images)
+                    if g:
+                        return [alt("class", g[0], False, ("def", va),
+                                    f"global variable {g[1]} read at 0x{va:08x}, at least {g[0]} by the methods called directly on it")]
         if src[0] == "field":
             owners = [a for a in self.value(src[1], va, guard) if a["kind"] != "nil"]
             if not owners or any(a["kind"] != "class" or not a["type"] for a in owners):
@@ -2365,6 +2377,72 @@ class Flow:
 
 
 FLOWS = collections.OrderedDict()
+
+
+def call_name(img, t):
+    """Export or import name of the code at t, or ''."""
+    name = img.export_name(t)
+    if name:
+        return name
+    off = img.to_off(t)
+    if off is not None and img.data[off:off + 2] == b"\xff\x25":
+        slot = struct.unpack_from("<I", img.data, off + 2)[0]
+        if slot in img.iat():
+            return img.iat()[slot][1]
+    return ""
+
+
+def global_types(img):
+    """{IAT slot: set of classes} for the global object variables img imports, from the instance
+    methods called directly on their value. Delphi only compiles a call to a method of TClass on a
+    value whose declared type is TClass or a descendant, so the object descends from every class
+    found. The pattern is `mov eax, [slot]; mov eax, [eax]` (the slot holds the address of the
+    variable) followed by a direct call with nothing else written to eax in between. A class
+    method gets the class reference in eax, not the object, so it doesn't match after the second
+    load. A variable of img itself is left out, because `mov eax, [cell]` before a class method
+    looks the same when the cell holds a class reference. The search is on the bytes (A1 is
+    `mov eax, [abs]`) and only the few instructions after each hit are decoded, because decoding
+    a whole package takes minutes."""
+    cached = getattr(img, "_global_types", None)
+    if cached is not None:
+        return cached
+    md = disassembler()
+    variables = {slot for slot, (_, name) in img.iat().items() if "$" not in name}
+    found = collections.defaultdict(set)
+    for start, size, va0 in img.code_ranges():
+        for m in re.finditer(rb"\xa1(.{4})", img.data[start:start + size], re.S):
+            cell = struct.unpack("<I", m.group(1))[0]
+            if cell not in variables or img.data[start + m.end():start + m.end() + 2] != b"\x8b\x00":
+                continue
+            after = va0 + m.start() + 7
+            off = img.to_off(after)
+            for x in md.disasm(img.data[off:off + 40], after):
+                if x.mnemonic == "call":
+                    name = call_name(img, int(x.op_str, 16)) if x.op_str.startswith("0x") else ""
+                    c = re.match(r"@\w+@(T\w+)@\w+\$qqr", name)
+                    if c and "$bctr$" not in name and "$bdtr$" not in name:
+                        found[cell].add(c.group(1))
+                    break
+                if re.match(r"(?:eax|ax|al|ah)\b", x.op_str) and x.mnemonic not in ("cmp", "test", "push"):
+                    break
+                if x.mnemonic.startswith("j") or x.mnemonic.startswith("ret"):
+                    break
+    img._global_types = dict(found)
+    return img._global_types
+
+
+def global_class(img, slot, images):
+    """(class, name of the variable) of the global object imported through slot, by
+    global_types, the most derived of the classes found when they lie on one line of
+    inheritance, or None."""
+    classes = global_types(img).get(slot)
+    if not classes:
+        return None
+    parents = class_world(images)
+    deepest = max(classes, key=lambda c: sum(descends(c, o, parents) for o in classes))
+    if not all(descends(deepest, c, parents) for c in classes):
+        return None
+    return deepest, img.iat()[slot][1]
 
 
 def function_flow(img, site, start=None):
@@ -2639,6 +2717,141 @@ def vcall(img, others, site, md=None):
     return result
 
 
+TK_ENUMERATION = 3
+IDENT = re.compile(rb"[A-Za-z_][A-Za-z0-9_]*")
+
+
+def enum_types(img, name):
+    """[(address, min, max, names or None, base)] of each tkEnumeration type info named name, any
+    case. The type info is the kind byte, the name as a ShortString, OrdType, MinValue, MaxValue
+    and a pointer to the cell of the base type, then the names as ShortStrings when the type is
+    its own base. A subrange of another enumeration has no names, and base is the name of that
+    type. Delphi 2009 and later write the unit name after the names, which is not read."""
+    wanted = name.encode("latin-1")
+    found = []
+    for m in re.finditer(re.escape(bytes([TK_ENUMERATION, len(wanted)])) + re.escape(wanted), img.data, re.I):
+        off = m.end()
+        if len(img.data) < off + 13 or not IDENT.fullmatch(img.data[m.start() + 2:off]):
+            continue
+        lo, hi = struct.unpack_from("<ii", img.data, off + 1)
+        if not 0 <= hi - lo < 4096:
+            continue
+        names, at = [], off + 13
+        for _ in range(hi - lo + 1):
+            n = img.data[at] if at < len(img.data) else 0
+            raw = img.data[at + 1:at + 1 + n]
+            if not n or not IDENT.fullmatch(raw):
+                names = None
+                break
+            names.append(raw.decode("latin-1"))
+            at += 1 + n
+        base = None
+        if names is None:
+            cell = struct.unpack_from("<I", img.data, off + 9)[0]
+            target = img.read_u32(cell)
+            if cell in img.iat():
+                base = img.iat()[cell][1]
+            elif target is not None and (o := img.to_off(target)) is not None and img.data[o] == TK_ENUMERATION:
+                base = ansi(img.data[o + 2:o + 2 + img.data[o + 1]])
+        found.append((img.to_va(m.start()), lo, hi, names, base))
+    return found
+
+
+def cmd_enum(img, args):
+    any_found = False
+    for name in args.types:
+        for va, lo, hi, names, base in enum_types(img, name):
+            any_found = True
+            print(f"0x{va:08x} {safe(name)} ({lo}..{hi})")
+            if names is None:
+                print(f"    subrange of {safe(base) if base else 'another enumeration'}, without names of its own")
+                continue
+            for k, n in enumerate(names):
+                print(f"    {lo + k} {safe(n)}")
+    if not any_found:
+        sys.exit("bpl-xref: no enumerated type with that name (the name is matched whole, any case)")
+
+
+def case_map(img, site, md=None):
+    """The value -> target map of the case jump at site, `jmp dword [reg*4 + table]`, as a dict
+    with the selector register, the bound, the default target and the targets, or an error. The
+    selector is the register the `cmp reg, n` before the jump tests, and values above n go to the
+    default of the `ja`. A two-level case first loads the table index from a byte table
+    (`mov al, byte [reg + bytes]`) and the selector is that reg. The arithmetic on the selector
+    right before the cmp (`and eax, 0x7f`) is listed and not undone."""
+    md = md or disassembler()
+    window = None
+    for back in range(0x40, 0, -1):
+        off = img.to_off(site - back)
+        if off is None:
+            continue
+        insts = list(md.disasm(img.data[off:off + back + 7], site - back))
+        if any(x.address == site for x in insts):
+            window = [x for x in insts if x.address <= site]
+            break
+    if not window or window[-1].mnemonic != "jmp":
+        return {"error": f"no jump at 0x{site:08x}"}
+    m = re.fullmatch(r"dword ptr \[(e\w\w)\*4 \+ (0x[0-9a-f]+)\]", window[-1].op_str)
+    if not m:
+        return {"error": f"not a jump through a table: jmp {window[-1].op_str}"}
+    index, table = m.group(1), int(m.group(2), 16)
+    selector, indices, bound, default, steps, at = index, None, None, None, [], None
+    for k in range(len(window) - 2, -1, -1):
+        x = window[k]
+        if x.mnemonic in ("mov", "movzx") and indices is None and bound is None:
+            b = re.fullmatch(r"(\w+), byte ptr \[(e\w\w) \+ (0x[0-9a-f]+)\]", x.op_str)
+            if b and b.group(1) in (index[1] + "l", index):
+                selector, indices = b.group(2), int(b.group(3), 16)
+                continue
+        if x.mnemonic in ("ja", "jae") and default is None:
+            default, strict = int(x.op_str, 16), x.mnemonic == "ja"
+            continue
+        c = re.fullmatch(rf"{selector}, (0x[0-9a-f]+|\d+)", x.op_str)
+        if x.mnemonic == "cmp" and c and default is not None:
+            bound, at = (int(c.group(1), 0) if strict else int(c.group(1), 0) - 1), k
+            break
+    if bound is None or not 0 <= bound < 4096:
+        return {"error": "no cmp and ja bounding the selector right before the jump"}
+    # The arithmetic on the selector right before the cmp, back to the instruction that loads it.
+    for x in reversed(window[:at]):
+        if x.op_str.startswith(selector + ",") and x.mnemonic in ("add", "sub", "and", "shr", "shl"):
+            steps.append(f"{x.mnemonic} {x.op_str}")
+        elif x.op_str == selector and x.mnemonic in ("inc", "dec"):
+            steps.append(f"{x.mnemonic} {x.op_str}")
+        else:
+            break
+    if indices is not None:
+        raw = img.data[img.to_off(indices):img.to_off(indices) + bound + 1]
+        slots = list(raw)
+    else:
+        slots = list(range(bound + 1))
+    targets = {v: img.read_u32(table + 4 * s) for v, s in enumerate(slots)}
+    return {"site": site, "selector": selector, "bound": bound, "default": default, "table": table,
+            "indices": indices, "targets": targets, "steps": list(reversed(steps))}
+
+
+def cmd_case(img, args):
+    md = disassembler()
+    for s in args.sites:
+        r = case_map(img, int(s, 16), md)
+        if "error" in r:
+            print(f"{s}: {r['error']}")
+            continue
+        extra = f", byte table 0x{r['indices']:08x}" if r["indices"] is not None else ""
+        print(f"0x{r['site']:08x} case on {r['selector']} (0..{r['bound']}), jump table 0x{r['table']:08x}{extra}")
+        if r["steps"]:
+            print(f"    selector after {'; '.join(r['steps'])}")
+        groups = collections.defaultdict(list)
+        for v, t in r["targets"].items():
+            groups[t].append(v)
+        for t, values in sorted(groups.items(), key=lambda kv: kv[1][0]):
+            name = call_name(img, t) if t is not None else ""
+            where = f"0x{t:08x}" if t is not None else "?"
+            print(f"    {', '.join(map(str, values))} -> {where}{' ' + safe(name) if name else ''}"
+                  f"{' (default)' if t == r['default'] else ''}")
+        print(f"    above {r['bound']} -> 0x{r['default']:08x} (default)")
+
+
 def cmd_vcall(img, args):
     others = [Image(f) for f in args.with_files]
     md = disassembler()
@@ -2774,6 +2987,26 @@ def main():
                    help="another package or EXE whose classes count (repeat for each)")
     p.add_argument("--json", action="store_true", help="print the results as JSON")
     p.set_defaults(func=cmd_vcall)
+
+    p = sub.add_parser("enum", help="print the names of an enumerated type from its RTTI",
+                       description="Find the type info of each enumerated type with that name and print "
+                                   "its range and the name of each value. A subrange of another "
+                                   "enumeration has no names of its own and shows the base type. Use it "
+                                   "to read what the numbers a case or a comparison tests mean.")
+    p.add_argument("file")
+    p.add_argument("types", nargs="+", metavar="type", help="type name, such as TFieldType (any case)")
+    p.set_defaults(func=cmd_enum)
+
+    p = sub.add_parser("case", help="print the value -> target map of a case jump",
+                       description="For each `jmp dword [reg*4 + table]`, read the `cmp reg, n` and `ja` "
+                                   "before it and print which values reach each target, grouped. A "
+                                   "two-level case, which loads the table index from a byte table "
+                                   "first (`mov al, byte [eax + bytes]`), is read through both tables. "
+                                   "Arithmetic on the selector right before the cmp is shown, since "
+                                   "the values are those after it.")
+    p.add_argument("file")
+    p.add_argument("sites", nargs="+", metavar="addr", help="hex address of the jmp instruction")
+    p.set_defaults(func=cmd_case)
 
     args = ap.parse_args()
     if args.cmd == "flags":

@@ -398,7 +398,8 @@ def build_vcall(path):
     result after handing it to the static method TDog.Bark. Choose creates a
     TDog or a TCar depending on a branch, Guarded hands the result of Pick to
     TDog.Bark only inside an `if`, and Join calls slot 0 on Pet or on the
-    result of Pick, depending on the path.
+    result of Pick, depending on the path. UseGlobal calls slot 0 on the
+    imported variable Kennel, which BarkGlobal hands to TDog.Bark directly.
     """
     data = Section(DATA_RVA)
     text = Section(TEXT_RVA)
@@ -463,6 +464,26 @@ def build_vcall(path):
     site_join = text.put(b"\xff\x12")
     text.put(epilogue)
 
+    imp_rva, imp_size, slots = imports(data, "core.bpl", ["@Ucore@Kennel", "@Ucore@Kennels$qqrv"])
+    text.align(16, b"\xcc")
+    bark_global = text.put(prologue + b"\xa1")                # mov eax, [Kennel slot]
+    text.ptr(slots["@Ucore@Kennel"])
+    text.put(b"\x8b\x00")                                  # mov eax, [eax]
+    call(funcs["Bark"])
+    text.put(epilogue)
+    text.align(16, b"\xcc")
+    use_global = text.put(prologue + b"\xa1")
+    text.ptr(slots["@Ucore@Kennel"])
+    text.put(b"\x8b\x00\x8b\x10")                          # mov eax, [eax]; mov edx, [eax]
+    site_global = text.put(b"\xff\x12")
+    text.put(epilogue)
+    text.align(16, b"\xcc")
+    use_function = text.put(prologue + b"\xa1")             # the same load from the slot of a function
+    text.ptr(slots["@Ucore@Kennels$qqrv"])
+    text.put(b"\x8b\x00\x8b\x10")
+    site_function = text.put(b"\xff\x12")
+    text.put(epilogue)
+
     dirs = {0: exports(data, "kennel.bpl", {
         "@Ukennel@TAnimal@Speak$qqrv": funcs["SpeakA"],
         "@Ukennel@TDog@Speak$qqrv": funcs["SpeakD"],
@@ -475,7 +496,10 @@ def build_vcall(path):
         "@Ukennel@Pick$qqrv": funcs["Pick"],
         "@Ukennel@TDog@Bark$qqrv": funcs["Bark"],
         "@Ukennel@TKennel@Feed$qqrv": feed,
-    })}
+        "@Ukennel@BarkGlobal$qqrv": bark_global,
+        "@Ukennel@UseGlobal$qqrv": use_global,
+        "@Ukennel@UseFunction$qqrv": use_function,
+    }), 1: (imp_rva, imp_size)}
     reloc = relocations(text.relocs + data.relocs)
     dirs[5] = (RELOC_RVA, len(reloc))
     write_pe(path, [(b".text", TEXT_RVA, bytes(text.buf), 0x60000020),
@@ -483,8 +507,84 @@ def build_vcall(path):
                     (b".reloc", RELOC_RVA, reloc, 0x42000040)], dirs, dll=True)
     return {"ctor": site_ctor, "field": site_field, "unknown": site_unknown, "self": site_self,
             "choose": site_choose, "guarded": site_guarded, "join": site_join,
-            "not_indirect": not_indirect, "speak_a": funcs["SpeakA"], "speak_d": funcs["SpeakD"],
+            "not_indirect": not_indirect, "global": site_global, "function": site_function,
+            "speak_a": funcs["SpeakA"], "speak_d": funcs["SpeakD"],
             "drive_c": funcs["DriveC"]}
+
+
+def build_tables(path):
+    """Write a fixture with the type info of an enumeration and of a subrange of it, and two
+    case jumps, one through a single table and one through a byte table first. Returns the
+    addresses the tests check."""
+    data = Section(DATA_RVA)
+    text = Section(TEXT_RVA)
+    text.pad_to(0x10)
+    data.align()
+    # tkEnumeration, name, OrdType, MinValue and MaxValue, then the cell of the base type, which
+    # is the type itself, and the names.
+    color = data.put(bytes([3]) + short_string("TColorish") + bytes([1]) + struct.pack("<ii", 0, 2))
+    base_cell = data.va
+    data.u32(0)
+    for n in ("clRed", "clGreen", "clBlue"):
+        data.put(short_string(n))
+    data.align()
+    cell = data.ptr(color)
+    struct.pack_into("<I", data.buf, base_cell - IMAGE_BASE - DATA_RVA, cell)
+    data.relocs.append(base_cell - IMAGE_BASE)
+    data.align()
+    # A subrange has the cell of its base type and no names.
+    warm = data.put(bytes([3]) + short_string("TWarm") + bytes([1]) + struct.pack("<ii", 0, 1))
+    data.ptr(cell)
+    data.put(b"\0" * 8)
+
+    def label(at, target):
+        """Fill the rel8 of the jump whose operand byte is at the text offset at."""
+        text.buf[at] = (target - (IMAGE_BASE + TEXT_RVA + at + 1)) & 0xFF
+
+    text.align(16, b"\xcc")
+    plain = text.put(b"\x55\x8b\xec\x48")                   # push ebp; mov ebp, esp; dec eax
+    text.put(b"\x83\xf8\x02\x77\x00")                       # cmp eax, 2; ja (default)
+    ja_plain = len(text.buf) - 1
+    jmp_plain = text.put(b"\xff\x24\x85")                    # jmp dword [eax*4 + table]
+    disp_plain = text.ptr(0)
+    table_plain = text.va
+    for _ in range(3):
+        text.ptr(0)
+    one = text.put(b"\x90")
+    two = text.put(b"\x90")
+    default_plain = text.put(b"\x5d\xc3")
+    for k, target in enumerate((one, two, one)):
+        struct.pack_into("<I", text.buf, table_plain - IMAGE_BASE - TEXT_RVA + 4 * k, target)
+    struct.pack_into("<I", text.buf, disp_plain - IMAGE_BASE - TEXT_RVA, table_plain)
+    label(ja_plain, default_plain)
+
+    text.align(16, b"\xcc")
+    text.put(b"\x55\x8b\xec\x83\xe0\x7f")                   # push ebp; mov ebp, esp; and eax, 0x7f
+    text.put(b"\x83\xf8\x03\x77\x00")                       # cmp eax, 3; ja (default)
+    ja_two = len(text.buf) - 1
+    text.put(b"\x8a\x80")                                   # mov al, byte [eax + bytes]
+    disp_bytes = text.ptr(0)
+    jmp_two = text.put(b"\xff\x24\x85")
+    disp_two = text.ptr(0)
+    table_two = text.va
+    text.ptr(0)
+    text.ptr(0)
+    first = text.put(b"\x90")
+    second = text.put(b"\x90")
+    default_two = text.put(b"\x5d\xc3")
+    index = text.put(bytes([1, 0, 0, 1]))
+    struct.pack_into("<I", text.buf, disp_bytes - IMAGE_BASE - TEXT_RVA, index)
+    struct.pack_into("<II", text.buf, table_two - IMAGE_BASE - TEXT_RVA, first, second)
+    struct.pack_into("<I", text.buf, disp_two - IMAGE_BASE - TEXT_RVA, table_two)
+    label(ja_two, default_two)
+
+    reloc = relocations(sorted(set(text.relocs + data.relocs)))
+    write_pe(path, [(b".text", TEXT_RVA, bytes(text.buf), 0x60000020),
+                    (b".data", DATA_RVA, bytes(data.buf), 0xC0000040),
+                    (b".reloc", RELOC_RVA, reloc, 0x42000040)], {5: (RELOC_RVA, len(reloc))}, dll=True)
+    return {"color": color, "warm": warm, "jmp_plain": jmp_plain, "one": one, "two": two,
+            "default_plain": default_plain, "jmp_two": jmp_two, "first": first, "second": second,
+            "default_two": default_two, "plain": plain}
 
 
 def patch(path, edit):
@@ -838,6 +938,16 @@ class VcallTest(unittest.TestCase):
         self.assertEqual(sorted(str(a["type"]) for a in result["alternatives"]), ["None", "TAnimal"])
         self.assertEqual(targets, {self.addr["speak_a"], self.addr["speak_d"], self.addr["drive_c"]})
 
+    def test_global_variable_gets_the_class_of_the_methods_called_on_it(self):
+        result, targets = self.resolve(self.addr["global"])
+        self.assertEqual((result["kind"], result["type"]), ("class", "TDog"))
+        self.assertEqual(targets, {self.addr["speak_d"]})
+
+    def test_imported_function_slot_is_not_a_global_variable(self):
+        result, targets = self.resolve(self.addr["function"])
+        self.assertIsNone(result["type"])
+        self.assertEqual(targets, {self.addr["speak_a"], self.addr["speak_d"], self.addr["drive_c"]})
+
     def test_rejects_an_instruction_that_is_not_an_indirect_call(self):
         code, out, _ = run("vcall", self.path, f"{self.addr['not_indirect']:x}")
         self.assertEqual(code, 0)
@@ -849,3 +959,59 @@ class VcallTest(unittest.TestCase):
         self.assertIn("static type TAnimal", out)
         self.assertIn("TDog (VMT, kennel.bpl) @Ukennel@TDog@Speak$qqrv", out)
         self.assertNotIn("TCar", out)
+
+
+class TablesTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        try:
+            import capstone  # noqa: F401
+        except ImportError:
+            raise unittest.SkipTest("case needs the capstone module")
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.path = os.path.join(cls.tmp.name, "tables.bpl")
+        cls.addr = build_tables(cls.path)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+    def test_enum_prints_each_value_with_its_name(self):
+        code, out, err = run("enum", self.path, "tcolorish")
+        self.assertEqual(code, 0, err)
+        self.assertIn(f"0x{self.addr['color']:08x} tcolorish (0..2)", out)
+        self.assertIn("    0 clRed\n    1 clGreen\n    2 clBlue", out)
+
+    def test_enum_subrange_names_its_base_type(self):
+        code, out, err = run("enum", self.path, "TWarm")
+        self.assertEqual(code, 0, err)
+        self.assertIn("subrange of TColorish", out)
+
+    def test_enum_fails_for_an_unknown_type(self):
+        code, _, err = run("enum", self.path, "TMissing")
+        self.assertEqual(code, 1)
+        self.assertIn("no enumerated type", err)
+
+    def test_case_groups_the_values_of_each_target(self):
+        code, out, err = run("case", self.path, f"{self.addr['jmp_plain']:x}")
+        self.assertEqual(code, 0, err)
+        self.assertIn("case on eax (0..2)", out)
+        self.assertIn("selector after dec eax", out)
+        self.assertIn(f"    0, 2 -> 0x{self.addr['one']:08x}", out)
+        self.assertIn(f"    1 -> 0x{self.addr['two']:08x}", out)
+        self.assertIn(f"above 2 -> 0x{self.addr['default_plain']:08x} (default)", out)
+
+    def test_case_reads_the_byte_table_first(self):
+        code, out, err = run("case", self.path, f"{self.addr['jmp_two']:x}")
+        self.assertEqual(code, 0, err)
+        self.assertIn("case on eax (0..3)", out)
+        self.assertIn("byte table", out)
+        self.assertIn("selector after and eax, 0x7f", out)
+        self.assertIn(f"    0, 3 -> 0x{self.addr['second']:08x}", out)
+        self.assertIn(f"    1, 2 -> 0x{self.addr['first']:08x}", out)
+        self.assertIn(f"above 3 -> 0x{self.addr['default_two']:08x} (default)", out)
+
+    def test_case_rejects_an_address_that_is_not_a_table_jump(self):
+        code, out, _ = run("case", self.path, f"{self.addr['plain']:x}")
+        self.assertEqual(code, 0)
+        self.assertIn("no jump", out)
