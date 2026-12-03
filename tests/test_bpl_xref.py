@@ -403,7 +403,12 @@ def build_vcall(path):
     GetDog returns what the TDog constructor gives back, and UseGetDog calls
     slot 0 on its result. TKennel.SetPet stores its const TDog parameter in the
     unpublished field +0x44, TCar.Park stores a TCar at the same offset of a
-    TCar, and TKennel.UsePet calls slot 0 on the field.
+    TCar, and TKennel.UsePet calls slot 0 on the field. CallHelper hands a new
+    TDog to an unnamed function that calls slot 0 on its eax, and Pointed is the
+    same function with its address in a data table. Outer calls slot 0 on a local
+    a nested procedure fills with a TDog. UseShop calls slot 0 on what the
+    virtual method of TShop returns, a TDog. TKennel.SetSlot stores a TDog in an
+    array of records at +0x184 and TKennel.UseSlot calls slot 0 on an element.
     """
     data = Section(DATA_RVA)
     text = Section(TEXT_RVA)
@@ -415,6 +420,12 @@ def build_vcall(path):
     animal, animal_cell = vmt(data, "TAnimal", virtuals=[funcs["SpeakA"]])
     dog, dog_cell = vmt(data, "TDog", animal_cell, virtuals=[funcs["SpeakD"]])
     _, car_cell = vmt(data, "TCar", virtuals=[funcs["DriveC"]])
+    text.align(16, b"\xcc")
+    shop_get = text.put(b"\x55\x8b\xec\xb2\x01\xa1")        # TShop.GetDog: a new TDog in eax
+    text.ptr(dog_cell)
+    text.put(b"\xe8" + struct.pack("<i", funcs["DogCreate"] - (text.va + 5)))
+    text.put(b"\x5d\xc3")
+    vmt(data, "TShop", virtuals=[shop_get])
     vmt(data, "TKennel", fields=[(0x40, 0, "Pet")], field_types=[animal_cell])
 
     def call(target):
@@ -488,6 +499,54 @@ def build_vcall(path):
     site_written = text.put(b"\xff\x12")
     text.put(epilogue)
 
+    def helper_body():
+        return text.put(b"\x55\x8b\xec\x8b\x10")             # push ebp; mov ebp, esp; mov edx, [eax]
+
+    text.align(16, b"\xcc")
+    helper = helper_body()
+    site_callers = text.put(b"\xff\x12")
+    text.put(b"\x5d\xc3")
+    text.align(16, b"\xcc")
+    pointed = helper_body()
+    site_pointed = text.put(b"\xff\x12")
+    text.put(b"\x5d\xc3")
+    data.align()
+    data.ptr(pointed)                                         # the address of Pointed is taken
+    text.align(16, b"\xcc")
+    call_helper = text.put(b"\x55\x8b\xec\xb2\x01\xa1")     # mov dl, 1; mov eax, [TDog cell]
+    text.ptr(dog_cell)
+    call(funcs["DogCreate"])
+    call(helper)
+    call(funcs["DogCreate"])
+    call(pointed)
+    text.put(b"\x5d\xc3")
+
+    text.align(16, b"\xcc")
+    nested = text.put(b"\x55\x8b\xec\xb2\x01\xa1")          # the nested procedure: a new TDog
+    text.ptr(dog_cell)
+    call(funcs["DogCreate"])
+    text.put(b"\x8b\x55\x08\x89\x42\xfc\x5d\xc3")         # mov edx, [ebp + 8]; mov [edx - 4], eax
+    text.align(16, b"\xcc")
+    outer = text.put(b"\x55\x8b\xec\x51\x33\xc0\x89\x45\xfc")  # push ecx; xor eax, eax; mov [ebp - 4], eax
+    text.put(b"\x55")                                       # push ebp
+    call(nested)
+    text.put(b"\x59\x8b\x45\xfc\x8b\x10")                   # pop ecx; mov eax, [ebp - 4]; mov edx, [eax]
+    site_nested = text.put(b"\xff\x12")
+    text.put(b"\x59\x5d\xc3")                               # pop ecx; pop ebp; ret
+
+    text.align(16, b"\xcc")
+    use_shop = text.put(b"\x55\x8b\xec\x8b\x10\xff\x12")     # mov edx, [eax]; call [edx] (TShop.GetDog)
+    text.put(b"\x8b\x10")
+    site_virtual = text.put(b"\xff\x12")
+    text.put(b"\x5d\xc3")
+
+    text.align(16, b"\xcc")
+    set_slot = text.put(b"\x55\x8b\xec\x89\x94\xc8" + struct.pack("<i", 0x184) + b"\x5d\xc3")  # mov [eax + ecx*8 + 0x184], edx
+    text.align(16, b"\xcc")
+    use_slot = text.put(prologue + b"\x8b\x84\xcb" + struct.pack("<i", 0x184) + b"\x8b\x10")  # mov eax, [ebx + ecx*8 + 0x184]
+    site_element = text.put(b"\xff\x12")
+    text.put(epilogue)
+
     imp_rva, imp_size, slots = imports(data, "core.bpl", ["@Ucore@Kennel", "@Ucore@Kennels$qqrv"])
     text.align(16, b"\xcc")
     bark_global = text.put(prologue + b"\xa1")                # mov eax, [Kennel slot]
@@ -528,6 +587,12 @@ def build_vcall(path):
         "@Ukennel@TKennel@SetPet$qqrpx12Ukennel@TDog": set_pet,
         "@Ukennel@TCar@Park$qqrpx12Ukennel@TCar": park,
         "@Ukennel@TKennel@UsePet$qqrv": use_pet,
+        "@Ukennel@CallHelper$qqrv": call_helper,
+        "@Ukennel@Outer$qqrv": outer,
+        "@Ukennel@UseShop$qqrp13Ukennel@TShop": use_shop,
+        "@Ukennel@TShop@GetDog$qqrv": shop_get,
+        "@Ukennel@TKennel@SetSlot$qqrpx12Ukennel@TDogi": set_slot,
+        "@Ukennel@TKennel@UseSlot$qqrv": use_slot,
     }), 1: (imp_rva, imp_size)}
     reloc = relocations(text.relocs + data.relocs)
     dirs[5] = (RELOC_RVA, len(reloc))
@@ -537,8 +602,9 @@ def build_vcall(path):
     return {"ctor": site_ctor, "field": site_field, "unknown": site_unknown, "self": site_self,
             "choose": site_choose, "guarded": site_guarded, "join": site_join,
             "not_indirect": not_indirect, "global": site_global, "function": site_function,
-            "returned": site_returned, "written": site_written,
-            "speak_a": funcs["SpeakA"], "speak_d": funcs["SpeakD"],
+            "returned": site_returned, "written": site_written, "callers": site_callers,
+            "pointed": site_pointed, "nested": site_nested, "virtual": site_virtual, "element": site_element,
+            "speak_a": funcs["SpeakA"], "speak_d": funcs["SpeakD"], "shop_get": shop_get,
             "drive_c": funcs["DriveC"]}
 
 
@@ -949,7 +1015,7 @@ class VcallTest(unittest.TestCase):
     def test_function_result_is_a_class_instance_of_unknown_type(self):
         result, targets = self.resolve(self.addr["unknown"])
         self.assertEqual((result["kind"], result["type"]), ("class", None))
-        self.assertEqual(targets, {self.addr["speak_a"], self.addr["speak_d"], self.addr["drive_c"]})
+        self.assertEqual(targets, {self.addr["speak_a"], self.addr["speak_d"], self.addr["drive_c"], self.addr["shop_get"]})
 
     def test_object_passed_as_self_narrows_the_type(self):
         result, targets = self.resolve(self.addr["self"])
@@ -964,12 +1030,12 @@ class VcallTest(unittest.TestCase):
     def test_static_call_inside_an_if_does_not_narrow(self):
         result, targets = self.resolve(self.addr["guarded"])
         self.assertEqual((result["kind"], result["type"]), ("class", None))
-        self.assertEqual(targets, {self.addr["speak_a"], self.addr["speak_d"], self.addr["drive_c"]})
+        self.assertEqual(targets, {self.addr["speak_a"], self.addr["speak_d"], self.addr["drive_c"], self.addr["shop_get"]})
 
     def test_join_keeps_the_value_of_every_path(self):
         result, targets = self.resolve(self.addr["join"])
         self.assertEqual(sorted(str(a["type"]) for a in result["alternatives"]), ["None", "TAnimal"])
-        self.assertEqual(targets, {self.addr["speak_a"], self.addr["speak_d"], self.addr["drive_c"]})
+        self.assertEqual(targets, {self.addr["speak_a"], self.addr["speak_d"], self.addr["drive_c"], self.addr["shop_get"]})
 
     def test_global_variable_gets_the_class_of_the_methods_called_on_it(self):
         result, targets = self.resolve(self.addr["global"])
@@ -979,7 +1045,7 @@ class VcallTest(unittest.TestCase):
     def test_imported_function_slot_is_not_a_global_variable(self):
         result, targets = self.resolve(self.addr["function"])
         self.assertIsNone(result["type"])
-        self.assertEqual(targets, {self.addr["speak_a"], self.addr["speak_d"], self.addr["drive_c"]})
+        self.assertEqual(targets, {self.addr["speak_a"], self.addr["speak_d"], self.addr["drive_c"], self.addr["shop_get"]})
 
     def test_function_result_gets_the_class_every_ret_gives_back(self):
         result, targets = self.resolve(self.addr["returned"])
@@ -988,6 +1054,30 @@ class VcallTest(unittest.TestCase):
 
     def test_unpublished_field_gets_the_class_its_writes_store(self):
         result, targets = self.resolve(self.addr["written"])
+        self.assertEqual((result["kind"], result["type"]), ("class", "TDog"))
+        self.assertEqual(targets, {self.addr["speak_d"]})
+
+    def test_parameter_of_an_unnamed_function_comes_from_its_callers(self):
+        result, targets = self.resolve(self.addr["callers"])
+        self.assertEqual((result["kind"], result["type"]), ("class", "TDog"))
+        self.assertEqual(targets, {self.addr["speak_d"]})
+
+    def test_function_whose_address_is_taken_keeps_its_parameter_unknown(self):
+        result, _ = self.resolve(self.addr["pointed"])
+        self.assertIsNone(result["type"])
+
+    def test_local_written_by_a_nested_procedure(self):
+        result, targets = self.resolve(self.addr["nested"])
+        self.assertEqual((result["kind"], result["type"]), ("class", "TDog"))
+        self.assertEqual(targets, {self.addr["speak_d"]})
+
+    def test_result_of_a_virtual_call_gets_what_its_methods_return(self):
+        result, targets = self.resolve(self.addr["virtual"])
+        self.assertEqual((result["kind"], result["type"]), ("class", "TDog"))
+        self.assertEqual(targets, {self.addr["speak_d"]})
+
+    def test_element_of_an_array_gets_the_class_its_writes_store(self):
+        result, targets = self.resolve(self.addr["element"])
         self.assertEqual((result["kind"], result["type"]), ("class", "TDog"))
         self.assertEqual(targets, {self.addr["speak_d"]})
 
