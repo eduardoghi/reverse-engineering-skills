@@ -1,8 +1,9 @@
 # reverse-engineering-skills
 
+[![CI](https://github.com/eduardoghi/reverse-engineering-skills/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/eduardoghi/reverse-engineering-skills/actions/workflows/ci.yml)
 [![XERJ Corpus Hub contributor](https://hub.xerj.org/contributors/eduardoghi/badge.svg)](https://hub.xerj.org/contributors/eduardoghi)
 
-Skills and helper scripts for Claude Code reverse-engineering work. New skills get added as they're needed.
+Skills and helper scripts for reverse engineering with Codex and Claude Code. New skills get added as they're needed.
 
 ## Skills
 
@@ -69,6 +70,38 @@ Skills and helper scripts for Claude Code reverse-engineering work. New skills g
 
 ## Setup
 
+### Codex
+
+Add the GitHub marketplace and install the plugin from a terminal:
+
+```sh
+codex plugin marketplace add eduardoghi/reverse-engineering-skills
+codex plugin add reverse-engineering-skills@reverse-engineering-skills --json
+```
+
+To install from an existing clone, run `codex plugin marketplace add .` from the repository root
+in place of the first command.
+
+For skills that invoke the helper scripts by name, add the plugin's `bin/` directory to `PATH`.
+Replace the example path with the `installedPath` from the install command, or with the path to
+your clone. Set `PATH` before starting Codex from that terminal:
+
+```sh
+export PATH="/path/to/reverse-engineering-skills/bin:$PATH"
+codex
+```
+
+On Windows, the helpers use the `.cmd` wrappers in the same directory. In PowerShell:
+
+```powershell
+$env:Path = "C:\path\to\reverse-engineering-skills\bin;$env:Path"
+codex
+```
+
+In a new Codex session, type `$` to select a skill such as `reverse-engineering-skills:java-decompile`.
+
+### Claude Code
+
 Install it as a plugin, inside Claude Code 2.1.275 or later:
 
 ```text
@@ -112,7 +145,7 @@ java-decompile --check
 bpl-xref --help > /dev/null && echo 'bpl-xref ok'   # fails if pefile is missing
 ```
 
-### Windows
+#### Windows
 
 Windows runs a script by its extension and ignores the `#!` line, so each script in `bin/` has a `.cmd` next to
 it that runs it with `python` (or `bash`, for `java-decompile`). The scripts run by name once `bin\` is on
@@ -134,8 +167,9 @@ Open a new terminal for the `PATH` change to take effect.
 ### Skills that need Linux
 
 `wine-debugging` and `native-memory-tracing` only work on a Linux host, since they rely on Wine, `perf`,
-`strace`, `LD_PRELOAD` and `/proc`. That is why the Windows setup above leaves them out, and why `bin/pe-stacks`
-and `bin/gem-log.c` have no `.cmd`. Their `SKILL.md` declares this in the frontmatter:
+`strace`, `LD_PRELOAD` and `/proc`. That is why the Claude Code junction setup on Windows leaves them
+out, and why `bin/pe-stacks` and `bin/gem-log.c` have no `.cmd`. Their `SKILL.md` declares this in the
+frontmatter:
 
 ```yaml
 metadata:
@@ -261,6 +295,18 @@ hsp-unpack extract keygen.exe /tmp/keygen-files
 (they have a `.java-decompile-output` marker). It refuses any other non-empty folder.
 
 ## Tests
+
+To reproduce the Linux and Windows CI jobs, use Python 3.14 with the pinned test dependencies:
+
+```sh
+python -m pip install --only-binary=:all: -r requirements-test.txt
+python tests/run_ci.py
+```
+
+The CI runner fails on skipped tests. Two Inno Setup tests need permission to create symbolic
+links, which on Windows requires Developer Mode or the appropriate privilege.
+
+For a local run that allows skips when optional dependencies or permissions are missing:
 
 ```sh
 python3 -m unittest discover -s tests

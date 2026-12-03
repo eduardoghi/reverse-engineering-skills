@@ -1,7 +1,7 @@
 {
     "$schema": "https://anthropic.com/claude-code/marketplace.schema.json",
     "name": "reverse-engineering-skills",
-    "description": "Skills and helper scripts for reverse engineering with Claude Code",
+    "description": "Skills and helper scripts for reverse engineering with Codex and Claude Code",
     "owner": {
         "name": "Eduardo Hillesheim"
     },
