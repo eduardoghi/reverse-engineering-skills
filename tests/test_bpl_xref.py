@@ -760,6 +760,8 @@ class DfmTest(Fixtures):
         module = importlib.util.module_from_spec(importlib.util.spec_from_loader("bpl_xref_module", loader))
         loader.exec_module(module)
         img = module.Image(self.bpl)
+        # pefile keeps the file mapped until close(), and Windows can't delete an open file.
+        self.addCleanup(img.pe.close)
         calls, parse = [], img.pe.parse_data_directories
         img.pe.parse_data_directories = lambda *a, **k: (calls.append(1), parse(*a, **k))[1]
         first = img.form_resources()
