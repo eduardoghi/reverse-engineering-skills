@@ -22,3 +22,6 @@ tmp/
 
 # Python
 __pycache__/
+
+# Serena project settings
+.serena/
