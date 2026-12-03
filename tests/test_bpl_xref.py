@@ -542,13 +542,14 @@ def build_vcall(path):
             "drive_c": funcs["DriveC"]}
 
 
-def build_tables(path):
+def build_tables(path, pad=0x10, step=b"\x48"):
     """Write a fixture with the type info of an enumeration and of a subrange of it, and two
     case jumps, one through a single table and one through a byte table first. Returns the
-    addresses the tests check."""
+    addresses the tests check. pad moves the code, and step is the instruction that changes the
+    selector before the first case (dec eax)."""
     data = Section(DATA_RVA)
     text = Section(TEXT_RVA)
-    text.pad_to(0x10)
+    text.pad_to(pad)
     data.align()
     # tkEnumeration, name, OrdType, MinValue and MaxValue, then the cell of the base type, which
     # is the type itself, and the names.
@@ -572,7 +573,7 @@ def build_tables(path):
         text.buf[at] = (target - (IMAGE_BASE + TEXT_RVA + at + 1)) & 0xFF
 
     text.align(16, b"\xcc")
-    plain = text.put(b"\x55\x8b\xec\x48")                   # push ebp; mov ebp, esp; dec eax
+    plain = text.put(b"\x55\x8b\xec" + step)                # push ebp; mov ebp, esp; dec eax
     text.put(b"\x83\xf8\x02\x77\x00")                       # cmp eax, 2; ja (default)
     ja_plain = len(text.buf) - 1
     jmp_plain = text.put(b"\xff\x24\x85")                    # jmp dword [eax*4 + table]
@@ -589,7 +590,7 @@ def build_tables(path):
     label(ja_plain, default_plain)
 
     text.align(16, b"\xcc")
-    text.put(b"\x55\x8b\xec\x83\xe0\x7f")                   # push ebp; mov ebp, esp; and eax, 0x7f
+    two_level = text.put(b"\x55\x8b\xec\x83\xe0\x7f")       # push ebp; mov ebp, esp; and eax, 0x7f
     text.put(b"\x83\xf8\x03\x77\x00")                       # cmp eax, 3; ja (default)
     ja_two = len(text.buf) - 1
     text.put(b"\x8a\x80")                                   # mov al, byte [eax + bytes]
@@ -614,7 +615,7 @@ def build_tables(path):
                     (b".reloc", RELOC_RVA, reloc, 0x42000040)], {5: (RELOC_RVA, len(reloc))}, dll=True)
     return {"color": color, "warm": warm, "jmp_plain": jmp_plain, "one": one, "two": two,
             "default_plain": default_plain, "jmp_two": jmp_two, "first": first, "second": second,
-            "default_two": default_two, "plain": plain}
+            "default_two": default_two, "plain": plain, "two_level": two_level}
 
 
 def patch(path, edit):
@@ -1057,3 +1058,43 @@ class TablesTest(unittest.TestCase):
         code, out, _ = run("case", self.path, f"{self.addr['plain']:x}")
         self.assertEqual(code, 0)
         self.assertIn("no jump", out)
+
+
+class FingerprintTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        try:
+            import capstone  # noqa: F401
+        except ImportError:
+            raise unittest.SkipTest("fingerprint needs the capstone module")
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.paths = {name: os.path.join(cls.tmp.name, f"{name}.bpl") for name in ("base", "moved", "changed")}
+        cls.addr = {"base": build_tables(cls.paths["base"]),
+                    "moved": build_tables(cls.paths["moved"], pad=0x50),
+                    "changed": build_tables(cls.paths["changed"], step=b"\x40")}   # inc eax
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+    def hash_of(self, name, key):
+        code, out, err = run("fingerprint", self.paths[name], f"{self.addr[name][key]:x}")
+        self.assertEqual(code, 0, err)
+        self.assertRegex(out, r"^[0-9a-f]{64}  0x")
+        return out.split()[0]
+
+    def test_moving_the_code_keeps_the_hash(self):
+        self.assertNotEqual(self.addr["base"]["plain"], self.addr["moved"]["plain"])
+        self.assertEqual(self.hash_of("base", "plain"), self.hash_of("moved", "plain"))
+        self.assertEqual(self.hash_of("base", "two_level"), self.hash_of("moved", "two_level"))
+
+    def test_changing_an_instruction_changes_the_hash(self):
+        self.assertNotEqual(self.hash_of("base", "plain"), self.hash_of("changed", "plain"))
+
+    def test_different_functions_have_different_hashes(self):
+        self.assertNotEqual(self.hash_of("base", "plain"), self.hash_of("base", "two_level"))
+
+    def test_rejects_an_address_that_does_not_start_a_function(self):
+        code, out, _ = run("fingerprint", self.paths["base"], f"{self.addr['base']['plain'] + 3:x}")
+        self.assertEqual(code, 0)
+        self.assertNotRegex(out, r"^[0-9a-f]{64}")

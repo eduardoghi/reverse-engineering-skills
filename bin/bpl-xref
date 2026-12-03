@@ -10,6 +10,7 @@
   bpl-xref vcall FILE ADDR...         list the methods a virtual or interface call can reach
   bpl-xref enum FILE TYPE...          print the names of an enumerated type from its RTTI
   bpl-xref case FILE ADDR...          print the value -> target map of a case jump
+  bpl-xref fingerprint FILE ADDR...   hash a function so that two builds can be compared
 
 Each reference in code shows the nearest function prologue before it
 (push ebp; mov ebp, esp) and the exported functions around it. Nested
@@ -1560,12 +1561,14 @@ class Flow:
                 self._enter(nxt, work)
 
     def _case_table(self, x, recent):
-        """Targets of `jmp dword [idx*4 + table]`, bounded by the `cmp idx, n` and `ja` before it."""
+        """Targets of `jmp dword [idx*4 + table]`, bounded by the `cmp idx, n` and `ja` before it.
+        A two-level case loads the slot from a byte table first (`mov al, byte [eax + bytes]`
+        between the ja and the jump), and then only the slots that table holds are targets."""
         op = x.operands[0]
         if op.type != self.X.X86_OP_MEM or op.mem.base or not op.mem.index or op.mem.scale != 4:
             return None
         idx = REG32.get(x.reg_name(op.mem.index))
-        bound, jcc = None, None
+        bound, jcc, slots_from = None, None, None
         for y in reversed(recent[:-1]):
             ops = y.operands
             if y.mnemonic in ("ja", "jae", "jbe", "jb"):
@@ -1575,12 +1578,26 @@ class Flow:
                     and REG32.get(y.reg_name(ops[0].reg)) == idx and ops[1].type == self.X.X86_OP_IMM):
                 bound = ops[1].imm
                 break
+            if (jcc is None and slots_from is None and y.mnemonic == "mov" and len(ops) == 2
+                    and ops[0].type == self.X.X86_OP_REG and y.reg_name(ops[0].reg) == idx[1] + "l"
+                    and ops[1].type == self.X.X86_OP_MEM and ops[1].size == 1 and not ops[1].mem.index
+                    and REG32.get(y.reg_name(ops[1].mem.base)) == idx):
+                slots_from = ops[1].mem.disp & 0xFFFFFFFF
+                continue
             if idx in self._regs(y)[1]:
                 return None
         if bound is None or jcc not in ("ja", "jae") or not 0 <= bound < 4096:
             return None
+        count = bound + 1 if jcc == "ja" else bound
         table = op.mem.disp & 0xFFFFFFFF
-        targets = [self.img.read_u32(table + 4 * k) for k in range(bound + 1 if jcc == "ja" else bound)]
+        if slots_from is not None:
+            off = self.img.to_off(slots_from)
+            if off is None or off + count > len(self.img.data):
+                return None
+            slots = sorted(set(self.img.data[off:off + count]))
+        else:
+            slots = range(count)
+        targets = [self.img.read_u32(table + 4 * k) for k in slots]
         return targets if all(t is not None and self._inside(t) for t in targets) else None
 
     def _decode(self):
@@ -3058,6 +3075,73 @@ def cmd_case(img, args):
         print(f"    above {r['bound']} -> 0x{r['default']:08x} (default)")
 
 
+def fingerprint(img, start, depth=0, seen=None):
+    """SHA-256 of the instructions of the function at start, or a string with the reason there is
+    none. The function is decoded by following its jumps and case tables, and each address in an
+    operand is replaced by what it stands for: the distance from the start inside the function,
+    the export or import name, or the text of a string literal, with a source file path (the one
+    Assert passes) cut to the file name. The hash then stays the same when
+    the file is built at another address and changes when the code does. With depth, a call to a
+    function without a name is replaced by that function's own fingerprint, down to depth levels,
+    and a table read by byte (`byte [reg + address]` outside the code) by its first 64 bytes. Any
+    other address counts as `address`, so a change to the data it points at goes unseen."""
+    import hashlib
+    seen = set() if seen is None else seen
+    seen.add(start)
+    off = img.to_off(start)
+    known = img.export_name(start) or start in img.func_addrs
+    if not known and (off is None or img.data[off:off + 3] != PROLOGUE):
+        return f"no function starts at 0x{start:08x} (not an export, a known start or push ebp; mov ebp, esp)"
+    flow = function_flow(img, start, start)
+    if isinstance(flow, str):
+        return flow
+    if flow.start != start:
+        return f"no function starts at 0x{start:08x}"
+    low, high = start, max(x.address + x.size for x in flow.insn.values())
+    lo, hi = img.base, img.base + img.pe.OPTIONAL_HEADER.SizeOfImage
+
+    def name(m, x):
+        value = int(m.group(0), 16)
+        if not lo <= value < hi:
+            return m.group(0)
+        if low <= value < high:
+            return f"+{value - low:#x}"
+        named = call_name(img, value) or (img.iat()[value][1] if value in img.iat() else "")
+        if named:
+            return named
+        literal = img.literal_at(value)
+        if literal:
+            # Assert embeds the full path of the source file, which carries the build folder.
+            source = re.fullmatch(r"(?:[A-Za-z]:)?[\\/].*[\\/]([^\\/]+\.(?:pas|inc|dpr|dpk))", literal[0], re.I)
+            return repr(source.group(1) if source else literal[0])
+        if depth and x.mnemonic == "call" and img.in_code(value) and value not in seen:
+            return "function " + fingerprint(img, value, depth - 1, seen)
+        if depth and "byte ptr [e" in x.op_str and not img.in_code(value):
+            off = img.to_off(value)
+            return "bytes " + (img.data[off:off + 64].hex() if off is not None else "?")
+        return "address"
+
+    lines = [x.mnemonic + " " + re.sub(r"0x[0-9a-f]+", lambda m: name(m, x), x.op_str)
+             for _, x in sorted(flow.insn.items())]
+    return hashlib.sha256("\n".join(lines).encode()).hexdigest()
+
+
+def cmd_fingerprint(img, args):
+    for arg in args.functions:
+        try:
+            va = int(arg, 16)
+        except ValueError:
+            va = img.export_address(arg)
+            if va is None:
+                sys.exit(f"bpl-xref: {arg!r} is neither a hex address nor an export name")
+        result = fingerprint(img, va, args.depth)
+        label = img.export_name(va) or ""
+        if re.fullmatch(r"[0-9a-f]{64}", result):
+            print(f"{result}  0x{va:08x}{' ' + safe(label) if label else ''}")
+        else:
+            print(f"0x{va:08x}: {result}")
+
+
 def cmd_vcall(img, args):
     others = [Image(f) for f in args.with_files]
     md = disassembler()
@@ -3213,6 +3297,20 @@ def main():
     p.add_argument("file")
     p.add_argument("sites", nargs="+", metavar="addr", help="hex address of the jmp instruction")
     p.set_defaults(func=cmd_case)
+
+    p = sub.add_parser("fingerprint", help="hash a function so that two builds can be compared",
+                       description="Print a SHA-256 of each function that doesn't depend on where the "
+                                   "file was built: addresses inside the function become distances "
+                                   "from its start, and addresses outside become the export, import "
+                                   "or string literal they point at. The same function in two builds "
+                                   "gives the same hash unless its code changed. With --depth N, "
+                                   "functions it calls that have no name, such as nested procedures, "
+                                   "and the byte tables it reads count too, down to N levels.")
+    p.add_argument("file")
+    p.add_argument("functions", nargs="+", metavar="addr", help="hex address or exact export name")
+    p.add_argument("--depth", type=int, default=0, metavar="N",
+                   help="also hash unnamed callees and byte tables, down to N levels (default 0)")
+    p.set_defaults(func=cmd_fingerprint)
 
     args = ap.parse_args()
     if args.cmd == "flags":
