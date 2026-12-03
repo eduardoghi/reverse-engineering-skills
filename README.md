@@ -3,7 +3,8 @@
 [![CI](https://github.com/eduardoghi/reverse-engineering-skills/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/eduardoghi/reverse-engineering-skills/actions/workflows/ci.yml)
 [![XERJ Corpus Hub contributor](https://hub.xerj.org/contributors/eduardoghi/badge.svg)](https://hub.xerj.org/contributors/eduardoghi)
 
-Skills and helper scripts for reverse engineering with Codex and Claude Code. New skills get added as they're needed.
+Reverse engineering skills for Codex and Claude Code, with tools for inspecting binaries, installers,
+and game files. New skills get added as they're needed.
 
 ## Skills
 
@@ -38,8 +39,10 @@ Skills and helper scripts for reverse engineering with Codex and Claude Code. Ne
   (`flags`), lists every literal and resourcestring in a form `diff` can compare between builds
   (`strings`), reads the form resources to map each event to its method or prints them as JSON for
   scripts (`dfm`), lists the published methods and fields of each class from its VMT, which also
-  works on EXEs without exports (`vmt`), and lists the methods a virtual or interface call can reach
-  from the type it traces for the object (`vcall`, which needs `capstone`).
+  works on EXEs without exports (`vmt`). It lists possible targets of virtual and interface calls by
+  tracing object types through assignments, callers, and function results (`vcall`), reads enumeration
+  names from RTTI (`enum`), maps case values to jump targets, including two-level tables (`case`), and
+  generates normalized function hashes for comparison between builds (`fingerprint`).
 - `bin/pe-stacks`: call stacks of 32-bit Windows code from a `perf` recording of a Wine process, used by
   the `wine-debugging` skill. Under wow64 `perf` can't unwind those frames, so it scans the raw user
   stack that `--call-graph=dwarf` copies for return addresses into the PE images and names them from
@@ -54,14 +57,14 @@ Skills and helper scripts for reverse engineering with Codex and Claude Code. Ne
 - `bin/ue-save`: reads Unreal Engine save files (GVAS), also inside Unreal's compressed chunk format
   with zlib or Oodle, and lists the header and the properties with their values (`props`) or writes
   the plain GVAS (`unpack`).
-- `bin/inno-unpack` reads Inno Setup installers from version 6.0 to 7.1 without running them. Prints
-  the format and how the data is stored (`info`), the files with size and hash (`list`), what the
+- `bin/inno-unpack` reads Inno Setup 5.5.7 Unicode installers and formats from 6.0 to 7.1 without running them.
+  Prints the format and how the data is stored (`info`), the files with size and hash (`list`), what the
   installer does besides copying files (`actions`), the names and strings in the compiled `[Code]`
   script (`code`) and its disassembly with every external function it can reach (`disasm`), writes the
-  setup engine with the call filter undone (`engine`) and the embedded files after checking each hash
-  (`extract`). `--password` decrypts formats from 6.4 on, including `Encryption=full`. A modified build
-  is reported as such, and the fork of 6.4.2 that uses XXH32 is read in full. Anything older than 6.0
-  still needs innoextract, except 5.5.7 (u), and so do the ARC4 formats before 6.4.
+  setup engine with the call filter undone (`engine`), and extracts the embedded files and verifies their
+  hashes when supported (`extract`). `--password` decrypts formats from 6.4 on, including `Encryption=full`.
+  A modified build is reported as such, and the fork of 6.4.2 that uses XXH32 is read in full. Use innoextract
+  for other formats older than 6.0 and for ARC4 encryption before 6.4.
 - `bin/nsis-script` prints what an NSIS 3 Unicode installer does without running it, such as the files it
   extracts, what it runs and the registry keys it writes. 7-Zip extracts the files but doesn't show this.
 - `bin/hsp-unpack` reads programs written in HSP without running them. Lists the DPMX archive that follows
@@ -189,7 +192,7 @@ Requirements for `java-decompile`:
 
 Requirements for `delphi-bpl`:
 
-- Python 3 with `pefile` (`pacman -S python-pefile`), and `capstone` for `bpl-xref vcall`
+- Python 3 with `pefile` (`pacman -S python-pefile`), and `capstone` for `vcall`, `case` and `fingerprint`
   (`pacman -S python-capstone`)
 - rizin with the rz-ghidra plugin (`pacman -S rizin rz-ghidra`)
 - Optional, for long sessions: Ghidra 12.1.3 or newer and the ReVa extension
