@@ -1,0 +1,50 @@
+name: CI
+
+# A push to main runs it once, and a branch runs it through its pull request.
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+          architecture: x64
+      - name: Install test dependencies
+        run: |
+          python -m pip install --only-binary=:all: -r requirements-test.txt
+      - name: Verify optional backends
+        run: python -c "import pefile, capstone, xxhash; from Crypto.Cipher import ChaCha20"
+      - name: Check Windows symbolic links
+        if: runner.os == 'Windows'
+        shell: python
+        run: |
+          from pathlib import Path
+          from tempfile import TemporaryDirectory
+
+          with TemporaryDirectory() as directory:
+              root = Path(directory)
+              target = root / "file"
+              target.touch()
+              (root / "file-link").symlink_to(target)
+              target_dir = root / "dir"
+              target_dir.mkdir()
+              (root / "dir-link").symlink_to(target_dir, target_is_directory=True)
+      - name: Run the full suite
+        run: python tests/run_ci.py
