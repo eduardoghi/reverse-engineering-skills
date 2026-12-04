@@ -651,6 +651,18 @@ def build_vcall(path, regression=False, unknown=False, recursive_nested=None, ar
     site_virtual = text.put(b"\xff\x12")
     text.put(b"\x5d\xc3")
 
+    # An unnamed function right after the literals of the previous one, with no padding to show the
+    # boundary, that only a direct call reaches.
+    text.align(16, b"\xcc")
+    text.put(b"\x03CPR")
+    after_literal = text.put(b"\x55\x8b\xec\x8b\x10")      # mov edx, [eax]
+    site_after_literal = text.put(b"\xff\x12")
+    text.put(b"\x5d\xc3")
+    text.align(16, b"\xcc")
+    text.put(b"\x55\x8b\xec")
+    call(after_literal)
+    text.put(b"\x5d\xc3")
+
     text.align(16, b"\xcc")
     set_slot = text.put(b"\x55\x8b\xec\x89\x94\xc8" + struct.pack("<i", 0x184) + b"\x5d\xc3")  # mov [eax + ecx*8 + 0x184], edx
     text.align(16, b"\xcc")
@@ -742,6 +754,7 @@ def build_vcall(path, regression=False, unknown=False, recursive_nested=None, ar
             "not_indirect": not_indirect, "global": site_global, "function": site_function,
             "returned": site_returned, "written": site_written, "callers": site_callers,
             "pointed": site_pointed, "nested": site_nested, "virtual": site_virtual, "element": site_element,
+            "after_literal": site_after_literal,
             "speak_a": funcs["SpeakA"], "speak_d": funcs["SpeakD"], "shop_get": shop_get,
             "drive_c": funcs["DriveC"]}
 
@@ -1139,6 +1152,11 @@ class VcallTest(unittest.TestCase):
         self.assertEqual(code, 0, err)
         result = json.loads(out)[0]
         return result, {t[0] for t in result.get("targets", [])}
+
+    def test_function_after_the_literals_of_another_is_found_by_its_caller(self):
+        result, _ = self.resolve(self.addr["after_literal"])
+        self.assertNotIn("error", result)
+        self.assertTrue(result["table"])
 
     def test_constructor_gives_the_exact_class(self):
         result, targets = self.resolve(self.addr["ctor"])

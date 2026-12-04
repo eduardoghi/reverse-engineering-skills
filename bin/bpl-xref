@@ -2539,7 +2539,8 @@ def function_flow(img, site, start=None):
                 tries.append(va)
                 break
     why = "no function start before this address"
-    for s in dict.fromkeys(tries):
+
+    def attempt(s):
         key = (id(img), s)
         if key in FLOWS:
             FLOWS.move_to_end(key)
@@ -2547,10 +2548,29 @@ def function_flow(img, site, start=None):
             FLOWS[key] = Flow(img, s)
             while len(FLOWS) > FLOW_CACHE:
                 FLOWS.popitem(last=False)
-        flow = FLOWS[key]
+        return FLOWS[key]
+
+    for s in dict.fromkeys(tries):
+        flow = attempt(s)
         if flow.error is None and site in flow.insn:
             return flow
         why = flow.error or f"the function at 0x{s:08x} doesn't reach this address"
+    if off is not None and section is not None:
+        # A function can start right after the literals of the previous one, where no padding
+        # shows the boundary. The nearest aligned prologue still starts one when a direct call
+        # reaches it.
+        p = off + 1
+        while True:
+            p = img.data.rfind(PROLOGUE, max(section.PointerToRawData, off - FLOW_LIMIT), p)
+            if p == -1:
+                break
+            va = img.to_va(p)
+            if va % 4 == 0:
+                if va not in tries and callers_of(img, va)[0]:
+                    flow = attempt(va)
+                    if flow.error is None and site in flow.insn:
+                        return flow
+                break
     return why
 
 
