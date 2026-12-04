@@ -347,12 +347,16 @@ with a literal can be read statically wherever a method reads it.
   The declared type of an imported global object can be read from the instance methods called on it
   directly (`mov eax, [slot]; mov eax, [eax]; call TClass.Method`). It is that class or a
   descendant. A class method gets the class reference in `eax` instead, so it doesn't count.
-- **Nested procedures** get the parent's frame pointer as a hidden parameter and read the parent's
-  locals through it, so a negative offset from a pointer loaded from `[ebp+8]` is a local of the
-  enclosing function. For the same reason a nested procedure can write any local of the parent. When
-  you follow a value through a local, a call to a nested procedure in between (`push ebp;
-  call <nested>`) may have changed it. A positive offset from the same pointer is a stack parameter
-  of the enclosing function, with `[parent + 8]` the last one pushed.
+- **Nested procedures** get the parent's frame pointer as a hidden parameter, pushed before their own
+  stack parameters, so it sits at `[ebp + 8 + N]`, where N is the number of bytes the procedure's
+  `ret N` removes (`[ebp+8]` when it takes none). A negative offset from a pointer loaded from there
+  is a local of the enclosing function. A nested procedure can hand that pointer on to a sibling
+  (`push dword [ebp+8+N]`), or hand its own `ebp` to a procedure nested in it, which reaches the
+  outer frame two links up (`mov eax, [ebp+8]; mov eax, [eax+8]`). When you follow a value through
+  a local, a call to a nested procedure in between may have changed it along any of these paths.
+  `bpl-xref vcall` follows them and keeps the local when no procedure in the chain writes it. A
+  positive offset from the same pointer is a stack parameter of the enclosing function, with
+  `[parent + 8]` the last one pushed.
 - **Object fields** are offsets from Self (`[eax + 0x480]`). Ghidra may type Self as a pointer and
   scale the offset, so `(ushort *)p + 0x240` is byte offset `0x480`. Getter and setter exports
   (`GetFoo`/`SetFoo`) are a cheap way to map offsets to field names: decompile a few and read the

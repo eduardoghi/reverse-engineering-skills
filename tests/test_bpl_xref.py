@@ -388,7 +388,8 @@ def build(path, with_exports, with_relocs, slot_count=19, helper_parent=0, strin
             "helper": helper, "base": base, "edit": edit}
 
 
-def build_vcall(path, regression=False, unknown=False, recursive_nested=None, array_layout=None, foreign_write=None):
+def build_vcall(path, regression=False, unknown=False, recursive_nested=None, array_layout=None, foreign_write=None,
+                nested_chain=None):
     """Write a fixture with four indirect calls in TKennel.Feed and return their addresses.
 
     TDog descends from TAnimal and TCar from nothing, each with one virtual
@@ -409,6 +410,12 @@ def build_vcall(path, regression=False, unknown=False, recursive_nested=None, ar
     a nested procedure fills with a TDog. UseShop calls slot 0 on what the
     virtual method of TShop returns, a TDog. TKennel.SetSlot stores a TDog in an
     array of records at +0x184 and TKennel.UseSlot calls slot 0 on an element.
+    With nested_chain, the nested procedure of Outer hands the frame on to a sibling that writes
+    a TCar into the local ("sibling") or only reads it ("sibling-read"), or its own frame to a
+    procedure nested in it that reaches the local two links up ("grandchild"). With "stack-link" it
+    takes a stack parameter, so its link sits above it, and with "escape" it stores the frame in a
+    global. With "returned", it leaves the frame in eax and Outer writes a TCar through it. With
+    "loop", Outer calls a nested procedure that only reads the local twice in a loop.
     """
     data = Section(DATA_RVA)
     text = Section(TEXT_RVA)
@@ -551,8 +558,38 @@ def build_vcall(path, regression=False, unknown=False, recursive_nested=None, ar
     text.put(b"\x5d\xc3")
 
     text.align(16, b"\xcc")
+    helper_nested = None
+    if nested_chain in ("sibling", "sibling-read", "grandchild"):
+        helper_nested = text.put(b"\x55\x8b\xec")
+        if nested_chain == "sibling-read":
+            text.put(b"\x8b\x45\x08\x8b\x50\xfc")             # mov eax, [ebp + 8]; mov edx, [eax - 4]
+        else:
+            make_other_object()
+            text.put(b"\x8b\x55\x08")                         # mov edx, [ebp + 8]
+            if nested_chain == "grandchild":
+                text.put(b"\x8b\x52\x08")                     # mov edx, [edx + 8], the link of the frame above
+            text.put(b"\x89\x42\xfc")                         # mov [edx - 4], eax
+        text.put(b"\x5d\xc3")
+        text.align(16, b"\xcc")
     nested = text.put(b"\x55\x8b\xec")
-    if recursive_nested:
+    if nested_chain:
+        if helper_nested:
+            # The sibling gets the link this procedure got, and the grandchild gets this frame.
+            text.put(b"\x55" if nested_chain == "grandchild" else b"\xff\x75\x08")
+            call(helper_nested)
+            text.put(b"\x59")
+        elif nested_chain == "stack-link":
+            make_other_object()
+            text.put(b"\x8b\x55\x0c\x89\x42\xfc")             # mov edx, [ebp + 0xc]; mov [edx - 4], eax
+        elif nested_chain == "loop":
+            text.put(b"\x8b\x45\x08\x8b\x50\xfc")             # mov eax, [ebp + 8]; mov edx, [eax - 4]
+        elif nested_chain == "returned":
+            text.put(b"\x8b\x45\x08")                         # mov eax, [ebp + 8], left as the result
+        elif nested_chain == "escape":
+            text.put(b"\x8b\x45\x08\xa3")                     # mov eax, [ebp + 8]; mov [global], eax
+            text.ptr(data.u32(0))
+        text.put(b"\x5d" + (b"\xc2\x04\x00" if nested_chain == "stack-link" else b"\xc3"))
+    elif recursive_nested:
         text.put(b"\x85\xc0\x74")                          # test eax, eax; jz to the epilogue
         branch = len(text.buf)
         text.put(b"\x00")
@@ -581,14 +618,29 @@ def build_vcall(path, regression=False, unknown=False, recursive_nested=None, ar
     text.put(b"\x5d\xc3")
     text.align(16, b"\xcc")
     outer = text.put(b"\x55\x8b\xec\x51")                    # Reserve the parent local with push ecx.
-    if recursive_nested:
+    if recursive_nested or nested_chain:
         text.put(b"\xb2\x01\xa1")
         text.ptr(dog_cell)
         call(funcs["DogCreate"])
     else:
         text.put(b"\x33\xc0")
-    text.put(b"\x89\x45\xfc\x55")                            # mov [ebp - 4], eax; push ebp
-    call(nested)
+    if nested_chain == "loop":
+        text.put(b"\x89\x45\xfc\xbe\x02\x00\x00\x00")          # mov [ebp - 4], eax; mov esi, 2
+        loop = text.va
+        text.put(b"\x55")                                      # push ebp
+        call(nested)
+        text.put(b"\x59\x4e\x75" + bytes([(loop - (text.va + 3)) & 0xFF]))  # pop ecx; dec esi; jnz loop
+        text.put(b"\x55")                                      # push ebp, for the pop below
+    else:
+        text.put(b"\x89\x45\xfc\x55")                        # mov [ebp - 4], eax; push ebp
+        if nested_chain == "stack-link":
+            text.put(b"\x6a\x00")                              # push 0, the stack parameter
+        call(nested)
+    if nested_chain == "returned":
+        text.put(b"\x59\x8b\xd0")                              # pop ecx; mov edx, eax
+        make_other_object()
+        text.put(b"\x89\x42\xfc\x55")                          # mov [edx - 4], eax; push ebp, for the pop below
+    
     text.put(b"\x59\x8b\x45\xfc\x8b\x10")                   # pop ecx; mov eax, [ebp - 4]; mov edx, [eax]
     site_nested = text.put(b"\xff\x12")
     text.put(b"\x59\x5d\xc3")                               # pop ecx; pop ebp; ret
@@ -1183,8 +1235,8 @@ class VcallTest(unittest.TestCase):
     def test_short_tail_jump_contributes_to_unnamed_function_parameters(self):
         self.check_inference_variants("callers")
 
-    def test_nested_write_through_a_derived_frame_address_stays_inconclusive(self):
-        self.check_inference_variants("nested", inconclusive=True)
+    def test_nested_write_through_a_derived_frame_address_joins_the_result(self):
+        self.check_inference_variants("nested")
 
     def test_virtual_result_includes_returns_with_a_different_epilogue(self):
         self.check_inference_variants("virtual")
@@ -1253,6 +1305,48 @@ class VcallTest(unittest.TestCase):
                 result, targets = self.resolve(addr["nested"], path)
                 self.assertEqual(result["type"], "TDog")
                 self.assertEqual(targets, {addr["speak_d"]})
+
+    def resolve_chain(self, mode):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "kennel.bpl")
+            addr = build_vcall(path, nested_chain=mode)
+            result, targets = self.resolve(addr["nested"], path)
+        return result, targets, addr
+
+    def test_frame_handed_to_a_sibling_brings_its_write(self):
+        result, targets, addr = self.resolve_chain("sibling")
+        self.assertEqual({a["type"] for a in result["alternatives"]}, {"TDog", "TCar"})
+        self.assertEqual(targets, {addr["speak_d"], addr["drive_c"]})
+
+    def test_frame_handed_to_a_sibling_that_only_reads_keeps_the_local(self):
+        result, targets, addr = self.resolve_chain("sibling-read")
+        self.assertEqual(result["type"], "TDog")
+        self.assertEqual(targets, {addr["speak_d"]})
+
+    def test_grandchild_reaching_the_local_two_links_up_brings_its_write(self):
+        result, targets, addr = self.resolve_chain("grandchild")
+        self.assertEqual({a["type"] for a in result["alternatives"]}, {"TDog", "TCar"})
+        self.assertEqual(targets, {addr["speak_d"], addr["drive_c"]})
+
+    def test_link_above_the_stack_parameters_brings_its_write(self):
+        result, targets, addr = self.resolve_chain("stack-link")
+        self.assertEqual({a["type"] for a in result["alternatives"]}, {"TDog", "TCar"})
+        self.assertEqual(targets, {addr["speak_d"], addr["drive_c"]})
+
+    def test_frame_the_caller_uses_from_eax_keeps_the_local_inconclusive(self):
+        result, targets, addr = self.resolve_chain("returned")
+        self.assertIsNone(result["type"])
+        self.assertIn(addr["drive_c"], targets)
+
+    def test_loop_of_nested_calls_that_leave_the_local_alone_keeps_it(self):
+        result, targets, addr = self.resolve_chain("loop")
+        self.assertEqual(result["type"], "TDog")
+        self.assertEqual(targets, {addr["speak_d"]})
+
+    def test_frame_stored_in_a_global_keeps_the_local_inconclusive(self):
+        result, targets, addr = self.resolve_chain("escape")
+        self.assertIsNone(result["type"])
+        self.assertIn(addr["drive_c"], targets)
 
     def test_recursive_frame_write_or_escape_keeps_the_local_inconclusive(self):
         for mode in ("write", "escape"):

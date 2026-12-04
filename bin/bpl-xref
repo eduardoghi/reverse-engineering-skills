@@ -1953,10 +1953,20 @@ class Flow:
 
     def _nested(self, va):
         """Whether the call at va is to a nested procedure, which gets the frame pointer pushed and
-        can write any local of this function."""
+        can write any local of this function. The frame is the last push before the call, or one
+        that stays under the stack parameters until it (link_call)."""
         for y in self._block_before(va)[:4]:
             if y.mnemonic == "push":
-                return y.op_str == "ebp"
+                if y.op_str == "ebp":
+                    return True
+                break
+        after = self.insn.get(va + self.insn[va].size)
+        if after is None or after.mnemonic != "pop":
+            return False
+        for y in self._block_before(va):
+            if y.mnemonic == "push" and y.op_str == "ebp":
+                link = link_call(self, y.address)
+                return link is not None and link.address == va
         return False
 
     def _stack_temp(self, va, op):
@@ -2544,140 +2554,455 @@ def function_flow(img, site, start=None):
     return why
 
 
-def recursive_frame_pushes(flow):
-    """Map each push forwarding the static link to its cleanup pop, or None if unproven."""
-    X, forwarded = flow.X, {}
-    for va, x in flow.insn.items():
-        if (x.mnemonic != "call" or x.operands[0].type != X.X86_OP_IMM
-                or x.operands[0].imm & 0xFFFFFFFF != flow.start):
+# RTL helpers that write only the variable whose address comes in eax, with its size in bytes.
+# They only read what edx and ecx point to.
+RTL_DEST_WRITES = {"LStrAsg": 4, "LStrLAsg": 4, "LStrClr": 4, "LStrFromString": 4, "LStrFromPChar": 4,
+                   "LStrFromChar": 4, "LStrFromWStr": 4, "LStrCat": 4, "LStrCat3": 4, "LStrSetLength": 4,
+                   "WStrAsg": 4, "WStrLAsg": 4, "WStrClr": 4, "WStrFromLStr": 4, "WStrCat": 4, "WStrCat3": 4,
+                   "UStrAsg": 4, "UStrLAsg": 4, "UStrClr": 4, "UStrCat": 4, "UStrCat3": 4, "IntfClear": 4,
+                   "IntfCopy": 4, "IntfCast": 4, "DynArrayClear": 4, "DynArrayAsg": 4, "VarClr": 16}
+# Bytes of a var parameter by its mangled type, for the types whose size the name gives.
+VAR_SIZES = {"o": 1, "c": 1, "uc": 1, "zc": 1, "b": 2, "s": 2, "us": 2, "i": 4, "ui": 4, "l": 4, "ul": 4,
+             "f": 4, "j": 8, "uj": 8, "d": 8, "g": 10}
+VAR_SIZE_NAMES = ("System@AnsiString", "System@UnicodeString", "System@WideString", "System@%DelphiInterface$")
+
+
+def var_param_size(images, t):
+    """Bytes a var parameter of mangled type t takes, or None when the name doesn't say: a record or
+    an array. A class in the images is a reference."""
+    if t in VAR_SIZES:
+        return VAR_SIZES[t]
+    if t.startswith(VAR_SIZE_NAMES):
+        return 4
+    short = t.rsplit("@", 1)[-1]
+    if any(short in img.classes().values() for img in images):
+        return 4
+    return None
+
+
+def call_register_use(images, name, reg):
+    """How a call to the named routine uses an address that comes in reg: ("write", size) when it can
+    write that many bytes there, "read" when it only reads, "unused" when reg isn't an argument, or
+    None when the name doesn't say. A register right after the explicit parameters can carry the
+    hidden result, which the routine writes."""
+    m = re.match(r"@System@@([A-Za-z0-9]+)\$", name or "")
+    if m:
+        if m.group(1) in RTL_DEST_WRITES:
+            return ("write", RTL_DEST_WRITES[m.group(1)]) if reg == "eax" else "read"
+        return None
+    if "$qqr" not in (name or ""):
+        return None
+    order = ["eax", "edx", "ecx"]
+    used = 2 if "$bctr$" in name else (1 if class_of_method(name) else 0)
+    slots = {}
+    for mods, t in params_of(name):
+        if register_param(mods, t) and used < 3:
+            slots[order[used]] = (mods, t)
+            used += 1
+    if reg in slots:
+        mods, t = slots[reg]
+        if "r" in mods:
+            size = var_param_size(images, t)
+            return ("write", size) if size else None
+        return "read" if "x" in mods and "p" not in mods else None
+    index = order.index(reg)
+    if index < used:
+        return None
+    return None if index == used else "unused"
+
+
+def eax_used_after(flow, call, returns=False):
+    """Whether any instruction of flow uses the eax that the call at call leaves. A ret counts
+    only with returns, since giving it back is up to the caller."""
+    X = flow.X
+    for va, y in flow.insn.items():
+        if y.mnemonic.startswith("ret") and not returns:
             continue
-        cleanup = flow.insn.get(va + x.size)
-        if (not flow.framed or cleanup is None or cleanup.mnemonic != "pop" or cleanup.op_str not in TRACKED
-                or flow.block_of[cleanup.address] != flow.block_of[va]):
-            return None
-        popped = flow._pushed(cleanup.address)
-        if not popped:
-            return None
-        push, source = popped
-        for y in flow._block_before(va):
-            if y.address == push:
-                break
-            try:
-                reads, writes = y.regs_access()
-            except flow.cs.CsError:
-                return None
-            if any(y.reg_name(r) == "esp" for r in reads + writes):
-                return None
-        else:
-            return None
-        if source == ("local", 8):
-            if flow.reaching(("L", 8), push) != {("entry",)}:
-                return None
-        else:
-            defs = flow.reaching(source[1], push) if source[0] == "reg" else ()
-            if not defs or not all(d[0] == "mov" and d[2] == ("local", 8) for d in defs):
-                return None
-        forwarded[push] = cleanup.address
-    return forwarded
+        regs = set()
+        for o in y.operands:
+            if o.type == X.X86_OP_REG and o.access & flow.cs.CS_AC_READ:
+                regs.add(REG32.get(y.reg_name(o.reg)))
+            elif o.type == X.X86_OP_MEM:
+                regs |= {REG32.get(y.reg_name(r)) for r in (o.mem.base, o.mem.index) if r}
+        if y.mnemonic in ("call", "jmp") or y.mnemonic.startswith("ret"):
+            regs.add("eax")
+        if "eax" in regs and ("call", call) in flow.reaching("eax", va):
+            return True
+    return False
 
 
-def nested_local_values(flow, call, offset, guard):
-    """The values the local [ebp + offset] of flow's function can hold after the nested procedure
-    called at call returns: the values it had before the call plus those the procedure writes
-    through the parent frame it gets on the stack (`mov r, [ebp + 8]` and `mov [r + offset], src`),
-    or None when that can't be told. The procedure can't be read when it doesn't decode, takes the
-    address of the local through the frame or an alias, writes it in another way, uses a negative
-    offset through a register it didn't load from [ebp + 8], or hands the frame on to another procedure.
-    Direct recursion can reuse the frame when the procedure only reads the local and the link stays
-    within that procedure."""
+def entry_register_unused(img, start, reg):
+    """Whether the function at start never uses the value reg has when it starts: no instruction
+    reads it, no call can take it and no ret gives it back."""
+    flow = function_flow(img, start, start)
+    if isinstance(flow, str) or flow.start != start:
+        return False
+    X = flow.X
+    for va, y in flow.insn.items():
+        regs = set()
+        for o in y.operands:
+            if o.type == X.X86_OP_REG and o.access & flow.cs.CS_AC_READ:
+                regs.add(REG32.get(y.reg_name(o.reg)))
+            elif o.type == X.X86_OP_MEM:
+                regs |= {REG32.get(y.reg_name(r)) for r in (o.mem.base, o.mem.index) if r}
+        if y.mnemonic in ("call", "jmp") or y.mnemonic.startswith("ret"):
+            regs |= {"eax", "edx", "ecx"}
+        if reg in regs and ("entry",) in flow.reaching(reg, va):
+            return False
+    return True
+
+
+def nested_stack_bytes(flow):
+    """Bytes of stack parameters the procedure removes, from its ret N, or None when it has no
+    ret. A finally block returns to the RTL with a bare ret, so the largest N counts."""
+    rets = [(y.operands[0].imm if y.operands else 0) for y in flow.insn.values() if y.mnemonic == "ret"]
+    return max(rets) if rets else None
+
+
+def link_call(flow, push):
+    """The direct call to a nested procedure that takes the value pushed at push as its static link,
+    or None. The value has to stay on the stack, in the same block, until a call to an unnamed
+    procedure that removes exactly the bytes pushed after it (its ret N) and is followed by the pop
+    that takes it back. Calls in between count as taking only what their names say, and none for a
+    call whose name says nothing. The final count proves that: a call that took more leaves fewer
+    bytes than the procedure removes. This relies on the compiler pushing the arguments of a call
+    after anything pushed for a later call, as Delphi does."""
+    X = flow.X
+    block = flow.blocks[flow.block_of[push]]
+    pending = 0
+    for va in block[block.index(push) + 1:]:
+        y = flow.insn[va]
+        ops = y.operands
+        if y.mnemonic == "push":
+            pending += 4
+        elif y.mnemonic == "pop":
+            if pending < 4:
+                return None
+            pending -= 4
+        elif (y.mnemonic in ("add", "sub") and len(ops) == 2 and ops[0].type == X.X86_OP_REG
+              and y.reg_name(ops[0].reg) == "esp" and ops[1].type == X.X86_OP_IMM):
+            k = (ops[1].imm + 2 ** 31) % 2 ** 32 - 2 ** 31
+            pending += -k if y.mnemonic == "add" else k
+            if pending < 0:
+                return None
+        elif y.mnemonic == "call":
+            after = flow.insn.get(va + y.size)
+            if ops and ops[0].type == X.X86_OP_IMM and not flow.callee(y):
+                dwords = flow._ret_dwords(va)
+                if dwords is None:
+                    return None
+                taken = 4 * dwords
+                if taken == pending and after is not None and after.mnemonic == "pop":
+                    return y
+                pending -= taken
+            else:
+                slots = flow._stack_slots(va)
+                pending -= 4 * len(slots) if slots else 0
+            if pending < 0:
+                return None
+        elif "esp" in flow._raw_writes(y):
+            return None
+    return None
+
+
+def frame_writes(img, images, target, upper=(), visiting=frozenset()):
+    """The bytes of an outer frame that the nested procedure at target can write, as (offset, size,
+    values) with values the alternatives of what it stores (None when unknown), or None when that
+    can't be told. The outer frame is the one len(upper) + 1 levels up the static link, and upper
+    holds where the link sits in each frame between them. A procedure finds its parent's frame in
+    the link the caller pushes before its stack parameters, at [ebp + 8 + the bytes its ret takes],
+    and the frame above through the link of the parent. The procedure is followed through every
+    address it derives from a frame (the frame plus a constant), and a value of that kind may only
+    be read through, written through, compared, moved between registers or passed where the use is
+    known: an RTL helper or a var parameter of a known size, or the static link of another nested
+    procedure, which is followed in turn. Anything else, such as storing the address or passing it
+    to an unknown routine, leaves it unknown. A cycle among nested procedures adds nothing new to
+    the writes already found."""
+    key = (id(img), target, upper)
+    if key in visiting:
+        return []
+    visiting = visiting | {key}
+    inner = function_flow(img, target, target)
+    if isinstance(inner, str) or inner.start != target or not inner.framed:
+        return None
+    if getattr(inner, "images", None) != images:
+        inner.images, inner.memo = images, {}
+    X = inner.X
+    stack_bytes = nested_stack_bytes(inner)
+    if stack_bytes is None:
+        return None
+    slots = (8 + stack_bytes,) + tuple(upper)
+    dist = len(slots)
+    memo = {}
+
+    def from_source(src, at, depth):
+        if src == ("other", "ebp"):
+            return {("anc", 0, 0)}
+        if src[0] == "reg":
+            return values(src[1], at, depth + 1)
+        if src[0] == "local":
+            return {("anc", 1, 0)} if src[1] == slots[0] else {None}
+        if src[0] == "field":
+            out = set()
+            for v in values(src[1], at, depth + 1):
+                if v == "?":
+                    out.add("?")
+                elif v and 1 <= v[1] < dist and v[2] + src[2] == slots[v[1]]:
+                    out.add(("anc", v[1] + 1, 0))
+                else:
+                    out.add(None)
+            return out
+        return {None}
+
+    def values(reg, at, depth=0):
+        """What reg holds at `at`: ("anc", level, offset) for an address in a frame up the chain,
+        None for anything else and "?" when that can't be followed."""
+        if reg not in TRACKED or depth > 40:
+            return {"?"} if depth > 40 else {None}
+        if (reg, at) in memo:
+            return memo[(reg, at)]
+        memo[(reg, at)] = {"?"}
+        out = set()
+        for d in inner.reaching(reg, at):
+            if d[0] in ("entry", "nil", "handler"):
+                out.add(None)
+            elif d[0] == "mov":
+                out |= from_source(d[2], d[1], depth)
+            elif d[0] == "popped":
+                out |= from_source(d[3], d[2], depth)
+            elif d[0] == "unknown":
+                y = inner.insn[d[1]]
+                ops = y.operands
+                if (y.mnemonic in ("add", "sub") and len(ops) == 2 and ops[0].type == X.X86_OP_REG
+                        and REG32.get(y.reg_name(ops[0].reg)) == reg and ops[1].type == X.X86_OP_IMM):
+                    k = ops[1].imm if y.mnemonic == "add" else -ops[1].imm
+                    k = (k + 2 ** 31) % 2 ** 32 - 2 ** 31
+                    out |= {("anc", v[1], v[2] + k) if v and v != "?" else v for v in values(reg, d[1], depth + 1)}
+                elif (y.mnemonic == "lea" and ops[1].mem.base and not ops[1].mem.index
+                      and REG32.get(y.reg_name(ops[1].mem.base)) in TRACKED):
+                    base = REG32.get(y.reg_name(ops[1].mem.base))
+                    out |= {("anc", v[1], v[2] + ops[1].mem.disp) if v and v != "?" else v
+                            for v in values(base, d[1], depth + 1)}
+                else:
+                    out.add(None)
+            else:
+                out.add(None)
+        memo[(reg, at)] = out
+        return out
+
+    def risky(vals):
+        return any(v is not None for v in vals)
+
+    writes = []
+
+    def write(level, offset, size, stored):
+        """A write of size bytes at offset in the frame `level` up the chain."""
+        if level == dist:
+            writes.append((offset, size, stored))
+            return True
+        # Writing the link of a frame in between would send the chain elsewhere.
+        return not (offset < slots[level] + 4 and offset + size > slots[level])
+
+    consumed = {}
+    for va, y in inner.insn.items():
+        if y.mnemonic == "pop":
+            pushed = inner._pushed(va)
+            if pushed:
+                consumed[pushed[0]] = va
+    for va, y in sorted(inner.insn.items()):
+        ops = y.operands
+        string_op = y.mnemonic.startswith("rep") or y.mnemonic.split()[0] in ("movsb", "movsw", "movsd", "stosb", "stosw", "stosd", "movs", "stos")
+        for k, o in enumerate(ops):
+            if o.type == X.X86_OP_MEM:
+                if o.mem.index and risky(values(REG32.get(y.reg_name(o.mem.index)), va)):
+                    return None
+                if not o.mem.base:
+                    continue
+                base = y.reg_name(o.mem.base)
+                writes_here = bool(o.access & inner.cs.CS_AC_WRITE)
+                if base == "ebp":
+                    if writes_here and not write(0, o.mem.disp, o.size, None):
+                        return None
+                    continue
+                if REG32.get(base) not in TRACKED:
+                    continue
+                for v in values(REG32.get(base), va):
+                    if v is None:
+                        continue
+                    if v == "?" or o.mem.index or string_op:
+                        if writes_here or v != "?":
+                            return None
+                        continue
+                    if not writes_here:
+                        continue
+                    stored = None
+                    if y.mnemonic == "mov" and k == 0 and len(ops) == 2:
+                        src = ops[1]
+                        if src.type == X.X86_OP_IMM and src.imm == 0:
+                            stored = [alt("nil")]
+                        elif src.type == X.X86_OP_REG and REG32.get(y.reg_name(src.reg)) in TRACKED:
+                            stored = [dict(a, steps=[f"written by the nested procedure at 0x{target:08x} (0x{va:08x})"] + a["steps"])
+                                      for a in inner.value(REG32.get(y.reg_name(src.reg)), va)]
+                    if not write(v[1], v[2] + o.mem.disp, o.size, stored):
+                        return None
+            elif o.type == X.X86_OP_REG and o.access & inner.cs.CS_AC_READ:
+                name = y.reg_name(o.reg)
+                if name == "ebp":
+                    if not (y.mnemonic == "push" or (y.mnemonic == "mov" and k == 1 and ops[0].type == X.X86_OP_REG)):
+                        return None
+                    continue
+                reg = REG32.get(name)
+                if reg not in TRACKED or inner._zeroes(y) or not risky(values(reg, va)):
+                    continue
+                if y.mnemonic in ("cmp", "test", "push"):
+                    continue
+                if y.mnemonic == "mov" and k == 1 and ops[0].type == X.X86_OP_REG:
+                    continue
+                if (y.mnemonic in ("add", "sub") and k == 0 and len(ops) == 2 and ops[1].type == X.X86_OP_IMM):
+                    continue
+                return None
+        if y.mnemonic == "push" and ops and va != target:
+            # The push ebp of the prologue keeps the caller's frame pointer, which only the
+            # epilogue takes back.
+            src = inner._src(y, ops[0])
+            vals = from_source(src, va, 0)
+            if not risky(vals):
+                continue
+            pop = consumed.get(va)
+            if pop is None:
+                # push ebp; push handler; push fs:[...] opens an exception frame, which keeps ebp
+                # for the RTL to restore.
+                nxt = inner.insn.get(va + y.size)
+                if (src == ("other", "ebp") and nxt is not None and nxt.mnemonic == "push" and nxt.operands
+                        and nxt.operands[0].type == X.X86_OP_IMM and inner._frame_push(nxt, y, nxt.address)):
+                    continue
+                call = link_call(inner, va)
+                if call is None:
+                    return None
+            else:
+                call = next((c for c in inner.insn.values() if c.mnemonic == "call" and c.address + c.size == pop), None)
+                if call is None:
+                    continue
+            # The pushed value is the static link of the procedure the call reaches.
+            if "?" in vals or len(vals) != 1 or call.operands[0].type != X.X86_OP_IMM:
+                return None
+            (v,) = vals
+            callee = call.operands[0].imm & 0xFFFFFFFF
+            if v[2] != 0 or inner.callee(call):
+                return None
+            if v[1] <= dist:
+                sub = frame_writes(img, images, callee, slots[v[1]:dist], visiting)
+                if sub is None:
+                    return None
+                # An address the callee leaves in eax only matters if this procedure uses it, and
+                # one that reaches a ret becomes this procedure's result, a level of the callee
+                # being v[1] - 1 levels further from here.
+                left = [w for w in sub if w[0] == "eax"]
+                if left and eax_used_after(inner, call.address):
+                    return None
+                if left and eax_used_after(inner, call.address, returns=True):
+                    writes.extend(("eax", w[1] + v[1] - 1, w[2]) for w in left)
+                writes.extend(w for w in sub if w[0] != "eax")
+        if y.mnemonic == "call":
+            for reg in ("eax", "edx", "ecx"):
+                vals = values(reg, va)
+                if not risky(vals):
+                    continue
+                if "?" in vals or not ops or ops[0].type != X.X86_OP_IMM:
+                    return None
+                use = call_register_use(images, inner.callee(y), reg)
+                if use is None and not inner.callee(y) and entry_register_unused(img, ops[0].imm & 0xFFFFFFFF, reg):
+                    use = "unused"
+                if use is None or any(v[1] == 0 for v in vals if v):
+                    return None
+                if use == "read" or use == "unused":
+                    continue
+                for v in vals:
+                    if v and not write(v[1], v[2], use[1], None):
+                        return None
+        elif y.mnemonic in ("ret", "retf"):
+            # Only eax can be a result, and the caller decides whether it uses it (eax_used_after).
+            for v in values("eax", va):
+                if v == "?":
+                    return None
+                if v:
+                    writes.append(("eax", v[1], v[2]))
+        elif y.mnemonic == "jmp" and not inner.jumps.get(va):
+            if any(risky(values(reg, va)) for reg in ("eax", "edx", "ecx")):
+                return None
+    return writes
+
+
+def nested_found(flow, call, offset):
+    """The values the nested procedure called at call stores in the local [ebp + offset] of flow's
+    function, [] when it leaves the local alone, or None when that can't be told (frame_writes)
+    or a write covers the local only in part or with a value it can't follow."""
+    cache = flow.__dict__.setdefault("_nested_found", {})
+    if (call, offset) in cache:
+        return cache[(call, offset)]
+    cache[(call, offset)] = None
     x = flow.insn[call]
     if not x.operands or x.operands[0].type != flow.X.X86_OP_IMM:
         return None
     target = x.operands[0].imm & 0xFFFFFFFF
-    inner = function_flow(flow.img, target, target)
-    if isinstance(inner, str) or inner.start != target:
-        return None
     images = getattr(flow, "images", [flow.img])
-    if getattr(inner, "images", None) != images:
-        inner.images, inner.memo = images, {}
-    X, found = inner.X, []
-    forwarded = recursive_frame_pushes(inner)
-    if forwarded is None:
+    writes = frame_writes(flow.img, images, target)
+    if writes is None or (any(w[0] == "eax" for w in writes) and eax_used_after(flow, call)):
         return None
-    cleanup_pops = set(forwarded.values())
-
-    def frame_defs(reg, at):
-        if reg not in TRACKED:
-            return []
-        return [(d[0] == "mov" and d[2] == ("local", 8)) or (d[0] == "popped" and d[1] in cleanup_pops)
-                for d in inner.reaching(reg, at)]
-
-    for va, y in sorted(inner.insn.items()):
-        if va in forwarded:
+    found = []
+    for start, size, stored in writes:
+        if start == "eax":
             continue
-        if forwarded:
-            if y.mnemonic == "call" or (y.mnemonic == "jmp" and not inner.jumps.get(va)):
-                if any(any(frame_defs(r, va)) for r in ("eax", "edx", "ecx")):
-                    return None
-            elif y.mnemonic in ("ret", "retf") and any(any(frame_defs(r, va)) for r in ("eax", "edx")):
+        if start < offset + 4 and start + size > offset:
+            if start != offset or size != 4 or stored is None:
                 return None
-            if not inner._zeroes(y):
-                memory_bases = {REG32.get(y.reg_name(o.mem.base)) for o in y.operands
-                                if o.type == X.X86_OP_MEM and o.mem.base}
-                if any(any(frame_defs(r, va)) for r in inner._regs(y)[0] - memory_bases):
-                    return None
-        if y.mnemonic == "push" and y.operands and y.operands[0].type == X.X86_OP_MEM and \
-                y.operands[0].mem.disp == 8 and y.reg_name(y.operands[0].mem.base) == "ebp":
-            return None
-        for k, o in enumerate(y.operands):
-            if (o.type == X.X86_OP_REG and o.access & inner.cs.CS_AC_READ
-                    and not (forwarded and inner._zeroes(y))
-                    and any(frame_defs(REG32.get(y.reg_name(o.reg)), va))):
-                return None
-            if o.type != X.X86_OP_MEM:
-                continue
-            if forwarded and o.mem.index and any(frame_defs(REG32.get(y.reg_name(o.mem.index)), va)):
-                return None
-            if not o.mem.base:
-                continue
-            base = REG32.get(y.reg_name(o.mem.base))
-            if forwarded and y.reg_name(o.mem.base) == "ebp" and o.mem.disp < 12 and o.mem.disp + o.size > 8:
-                if (y.mnemonic != "mov" or inner._src(y, o) != ("local", 8)
-                        or y.operands[0].type != X.X86_OP_REG or y.reg_name(y.operands[0].reg) not in TRACKED
-                        or inner.reaching(("L", 8), va) != {("entry",)}):
-                    return None
-            if base not in TRACKED:
-                continue
-            defs = frame_defs(base, va)
-            if (y.mnemonic == "lea" or o.mem.index or (forwarded and y.mnemonic.startswith("rep"))) and any(defs):
-                # A derived address can still alias this local at another displacement.
-                return None
-            if (forwarded and any(defs) and o.mem.disp < offset + 4 and o.mem.disp + o.size > offset
-                    and o.access != inner.cs.CS_AC_READ):
-                return None
-            if o.mem.index or o.mem.disp != offset:
-                continue
-            if not defs or not all(defs):
-                if offset < 0 or any(defs):
-                    return None
-                continue
-            if k != 0 or y.mnemonic in ("cmp", "test", "push"):
-                continue
-            if y.mnemonic != "mov" or len(y.operands) != 2:
-                return None
-            src = y.operands[1]
-            if src.type == X.X86_OP_IMM:
-                if src.imm:
-                    return None
-                found.append(alt("nil"))
-            elif src.type == X.X86_OP_REG and REG32.get(y.reg_name(src.reg)) in TRACKED:
-                found += [dict(a, origin=("def", call), steps=[f"written by the nested procedure at 0x{target:08x} (0x{va:08x})"] + a["steps"])
-                          for a in inner.value(REG32.get(y.reg_name(src.reg)), va)]
-            else:
-                return None
-    before = flow.value(("L", offset), call, guard)
-    return [a for a in before + found if a["kind"] != "nil"] or [alt("nil")]
+            found += [dict(a, origin=("def", call)) for a in stored]
+    cache[(call, offset)] = found
+    return found
 
+
+def nested_local_values(flow, call, offset, guard):
+    """The values the local [ebp + offset] of flow's function can hold after the nested procedure
+    called at call returns: the values it had before the call plus those the procedure, or a nested
+    procedure it hands the frame to, stores there (nested_found), or None when that can't be told.
+    The values before come through every nested call that leaves the local alone, so a loop of such
+    calls adds nothing."""
+    found = nested_found(flow, call, offset)
+    if found is None:
+        return None
+    loc = ("L", offset)
+    guard = guard | {(loc, call)}
+    defs, seen, pending = set(), {call}, [call]
+    while pending:
+        reach = flow.reaching(loc, pending.pop())
+        if ("handler",) in reach:
+            defs = None
+            break
+        for d in reach:
+            if (d[0] == "unknown" and flow.insn[d[1]].mnemonic == "call" and flow._nested(d[1])
+                    and nested_found(flow, d[1], offset) == []):
+                if d[1] not in seen:
+                    seen.add(d[1])
+                    pending.append(d[1])
+                continue
+            defs.add(d)
+    if defs is None:
+        before = flow.value(loc, call, guard)
+    elif defs == {("entry",)}:
+        before = [alt(None, step=f"[ebp {offset:+#x}] is read before any write")]
+    else:
+        if offset < 0:
+            # Reading a local before writing it gives nil or garbage, and the compiler warns.
+            defs.discard(("entry",))
+        before = [a for d in sorted(defs, key=repr) for a in flow._from_def(loc, d, guard)]
+    # A chain of nested calls repeats the values of each one, so each value counts once.
+    out, seen_values = [], set()
+    for a in before + found:
+        key = (a["kind"], a["type"], a["exact"], a["origin"])
+        if a["kind"] != "nil" and key not in seen_values:
+            seen_values.add(key)
+            out.append(a)
+    return out or [alt("nil")]
 
 CALLERS = {}
 CALLERS_ACTIVE = set()
