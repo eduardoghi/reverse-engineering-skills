@@ -62,6 +62,8 @@ it also rules out reading the target with an interpreter started from inside its
    the procedures that use them to see when they fire. `code` is the quick version, a scan of names and
    strings that says what the script can reach but not when. A password that nobody is asked for is often
    built by the script itself from single characters, so read `InitializeSetup` and `CurPageChanged`.
+   If `disasm` exits with status 2, a procedure couldn't be decoded in full, so the script may do more
+   than the listing shows. Treat the analysis of the script as incomplete.
 
    ```sh
    inno-unpack disasm setup.exe > script.txt

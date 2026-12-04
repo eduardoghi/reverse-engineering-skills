@@ -18,7 +18,8 @@ and INI changes, deletions, shortcuts, DLLs it registers and files it fetches. `
 lists the names and strings found in the compiled [Code] script. It scans the
 bytecode instead of decompiling it, so it says what the script can call, not
 when. `disasm` disassembles that script, with the full list of external functions
-it can reach. `engine` writes the setup engine stored in the installer, the program
+it can reach. It exits with status 2 if a selected routine cannot be decoded in full.
+`engine` writes the setup engine stored in the installer, the program
 that actually runs, with the call filter undone so its CALL targets are real.
 `extract` writes the embedded files under DIR and checks each one against the hash
 stored in the installer, keeping only the ones that match.
@@ -37,7 +38,8 @@ The standard library is enough for everything. PyCryptodome speeds up decryption
 which is too slow for large installers in plain Python.
 
 Everything in an installer is treated as untrusted. Strings are escaped before
-printing and destinations can't leave DIR.
+printing, destinations are checked against DIR, and extracted files are published
+by replacement. Metadata and engine blocks share a 256 MiB decoded size limit.
 """
 import argparse
 import bz2
@@ -53,6 +55,8 @@ import sys
 import tempfile
 import zlib
 from collections import namedtuple
+from contextlib import contextmanager
+from decimal import Decimal
 
 try:
     import xxhash
@@ -82,6 +86,7 @@ ENCRYPTION = ("none", "files", "full")
 REGISTRY_ROOTS = {1: "HKA", 0x80000000: "HKCR", 0x80000001: "HKCU", 0x80000002: "HKLM", 0x80000003: "HKU",
                   0x80000005: "HKCC"}
 REG_TYPES = ("none", "string", "expandstring", "dword", "binary", "multistring", "qword")
+REG_DELETE_FLAGS = ((1 << 6, "deletekey"), (1 << 7, "deletevalue"))
 DELETE_TYPES = ("files", "filesandordirs", "dirifempty")
 WINDOWS_DEVICES = {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"} | {
     f"{device}{suffix}" for device in ("COM", "LPT") for suffix in "0123456789\u00b9\u00b2\u00b3"}
@@ -142,12 +147,13 @@ class InnoError(Exception):
 
 
 class Reader:
-    def __init__(self, data):
+    def __init__(self, data, pos=0, end=None):
         self.data = data
-        self.pos = 0
+        self.pos = pos
+        self.end = len(data) if end is None else end
 
     def take(self, n):
-        if n < 0 or self.pos + n > len(self.data):
+        if n < 0 or self.pos + n > self.end:
             raise InnoError(f"read of {n} bytes at {self.pos} runs past the end, the layout doesn't fit this file")
         chunk = self.data[self.pos:self.pos + n]
         self.pos += n
@@ -333,21 +339,39 @@ def read_block(view, pos, checksum=zlib.crc32, decrypt=None):
     if end > len(view):
         raise InnoError("block runs past the end of the file")
     data = bytearray()
+    decompressor = None
     while pos < end:
+        if end - pos <= 4:
+            raise InnoError("incomplete block data piece")
         crc = struct.unpack("<I", bytes(view[pos:pos + 4]))[0]
         pos += 4
         piece = bytes(view[pos:min(pos + BLOCK_CHUNK, end)])
         if checksum(piece) != crc:
             raise InnoError(f"bad CRC in block data at {pos:#x}")
-        data += decrypt(piece) if decrypt else piece
         pos += len(piece)
-    if compressed:
-        decompressor = lzma.LZMADecompressor(format=lzma.FORMAT_RAW,
-                                             filters=[lzma_filter(data[:5], 1 << 30)])
-        plain = decompressor.decompress(bytes(data[5:]), max_length=MAX_BLOCK + 1)
-        if len(plain) > MAX_BLOCK:
-            raise InnoError(f"block expands past {MAX_BLOCK} bytes")
-        return plain, end
+        piece = decrypt(piece) if decrypt else piece
+        if not compressed:
+            if len(data) + len(piece) > MAX_BLOCK:
+                raise InnoError(f"stored block grows past {MAX_BLOCK} bytes")
+            data += piece
+            continue
+        if decompressor is None:
+            if len(piece) < 5:
+                raise InnoError("incomplete LZMA properties in block")
+            # A block that fits in MAX_BLOCK never needs a longer history.
+            decompressor = lzma.LZMADecompressor(format=lzma.FORMAT_RAW,
+                                                 filters=[lzma_filter(piece[:5], MAX_BLOCK)])
+            piece = piece[5:]
+        while not decompressor.eof:
+            budget = MAX_BLOCK - len(data) + 1
+            data += decompressor.decompress(piece, max_length=min(budget, 1 << 20))
+            if len(data) > MAX_BLOCK:
+                raise InnoError(f"block expands past {MAX_BLOCK} bytes")
+            if decompressor.needs_input:
+                break
+            piece = b""
+    if compressed and decompressor is None:
+        raise InnoError("incomplete LZMA properties in block")
     return bytes(data), end
 
 
@@ -481,6 +505,8 @@ class Installer:
         self.header = read_entries(reader, 1, layout.header_strings, HEADER_ANSI, layout.header_fixed)[0]
         has_issig = layout.file_ansi > 0
         counts = struct.unpack_from(f"<{17 if has_issig else 16}i", self.header.fixed)
+        # Inno Setup marks 64-bit PascalScript in the high bit of CompiledCodeVersion.
+        self.code_is_64bit = bool(struct.unpack_from("<I", self.header.fixed, len(counts) * 4)[0] & 0x80000000)
         names = ["languages", "messages", "permissions", "types", "components", "tasks", "dirs"]
         names += ["issig", "files", "locations", "icons", "ini", "registry", "install_delete",
                   "uninstall_delete", "run", "uninstall_run"] if has_issig else \
@@ -512,7 +538,8 @@ class Installer:
         self.run = read_entries(reader, self.counts["run"], layout.run_strings, 0, layout.run_fixed)
         self.uninstall_run = read_entries(reader, self.counts["uninstall_run"], layout.run_strings, 0, layout.run_fixed)
         images = struct.unpack("<i", reader.take(4))[0]
-        if not -1 <= images <= 256:
+        # Each image has at least its four-byte stream length.
+        if not -1 <= images <= (len(self.setup0) - reader.pos) // 4:
             raise InnoError("no wizard images after the entries, the layout doesn't fit this file")
         self.locations = self._locations()
 
@@ -683,15 +710,24 @@ def new_digest(name):
     return hashlib.new(name)
 
 
+@contextmanager
+def temporary_output(target):
+    directory = os.path.dirname(target)
+    os.makedirs(directory, exist_ok=True)
+    descriptor, partial = tempfile.mkstemp(dir=directory, suffix=".part")
+    try:
+        yield descriptor, partial
+    finally:
+        if os.path.exists(partial):
+            os.remove(partial)
+
+
 def extract_location(stream, location, targets):
     """Copy one file out of the chunk, restoring the bytes, and verify its hash when it can."""
     digest = new_digest(location.hash_name)
-    os.makedirs(os.path.dirname(targets[0]), exist_ok=True)
-    # mkstemp doesn't follow a link left in the output, which a fixed name would.
-    descriptor, partial = tempfile.mkstemp(dir=os.path.dirname(targets[0]), suffix=".part")
     left = location.size
     address = 0
-    try:
+    with temporary_output(targets[0]) as (descriptor, partial):
         with os.fdopen(descriptor, "wb") as output:
             while left > 0:
                 buffer = stream.read(min(left, FILTER_BLOCK))
@@ -706,12 +742,13 @@ def extract_location(stream, location, targets):
             return False
         os.chmod(partial, 0o644)
         os.replace(partial, targets[0])
-    finally:
-        if os.path.exists(partial):
-            os.remove(partial)
+    # Replace every directory entry so an existing hard link keeps its original contents.
     for extra in targets[1:]:
-        os.makedirs(os.path.dirname(extra), exist_ok=True)
-        shutil.copyfile(targets[0], extra)
+        with temporary_output(extra) as (descriptor, partial):
+            with os.fdopen(descriptor, "wb") as output, open(targets[0], "rb") as source:
+                shutil.copyfileobj(source, output)
+            os.chmod(partial, 0o644)
+            os.replace(partial, extra)
     return True
 
 
@@ -813,10 +850,12 @@ def registry_lines(installer):
         strings = entry.strings
         root = struct.unpack_from("<I", entry.fixed, 20)[0]
         kind = entry.fixed[26]
+        options = entry.fixed[-2]
+        flags = " ".join(name for bit, name in REG_DELETE_FLAGS if options & bit)
         lines.append(fields(("root", REGISTRY_ROOTS.get(root, f"{root:#x}")), ("subkey", strings[REG_SUBKEY]),
                             ("name", strings[REG_VALUE_NAME]),
                             ("type", REG_TYPES[kind] if kind < len(REG_TYPES) else str(kind)),
-                            ("data", strings[REG_VALUE_DATA]),
+                            ("data", strings[REG_VALUE_DATA]), ("flags", flags),
                             *conditions(strings, REG_COMPONENTS, REG_TASKS, REG_LANGUAGES, REG_CHECK)))
     return lines
 
@@ -887,7 +926,8 @@ IFPS_TYPE_NAMES = {0: "return", 1: "u8", 2: "s8", 3: "u16", 4: "s16", 5: "u32", 
                    9: "extended", 10: "string", 11: "record", 12: "array", 13: "pointer", 14: "pchar", 15: "resource",
                    16: "variant", 17: "s64", 18: "char", 19: "widestring", 20: "widechar", 21: "procptr",
                    22: "staticarray", 23: "set", 24: "currency", 25: "class", 26: "interface", 27: "notification",
-                   28: "unicodestring"}
+                   28: "unicodestring", 29: "u64"}
+IFPS_INTEGER_FORMATS = {1: "<B", 2: "<b", 3: "<H", 4: "<h", 5: "<I", 6: "<i", 17: "<q", 29: "<Q"}
 IFPS_CALC = ("+", "-", "*", "/", "mod", "shl", "shr", "and", "or", "xor")
 IFPS_COMPARE = (">=", "<=", ">", "<", "<>", "=", "in", "is")
 IFPS_DECLARATION = re.compile(rb"(?:dll|class|intf):[\x20-\x7e]{1,200}(?:\x00[\x20-\x7e]{1,200})?")
@@ -896,8 +936,9 @@ IFPS_DECLARATION = re.compile(rb"(?:dll|class|intf):[\x20-\x7e]{1,200}(?:\x00[\x
 class Script:
     """A compiled PascalScript, the bytecode of the [Code] section."""
 
-    def __init__(self, code):
+    def __init__(self, code, is_64bit=False):
         self.reader = reader = Reader(code)
+        self.is_64bit = is_64bit
         if reader.take(4) != IFPS_ID:
             raise InnoError("not a compiled script")
         self.build = reader.u32()
@@ -909,6 +950,7 @@ class Script:
         self.types = [self._type() for _ in range(counts[0])]
         self.procs = [self._proc() for _ in range(counts[1])]
         self.variables = [self._variable() for _ in range(counts[2])]
+        self.code_start = reader.pos
 
     def _name(self):
         return self.reader.take(self.reader.u32()).decode("latin1")
@@ -979,24 +1021,21 @@ class Script:
             raise InnoError(f"constant of type {type_index}, which doesn't exist")
         reader = self.reader
         base, _, detail = self.types[type_index]
-        if base in (1, 2):
-            return str(reader.u8())
+        integer_format = IFPS_INTEGER_FORMATS.get(base)
+        if integer_format:
+            return str(struct.unpack(integer_format, reader.take(struct.calcsize(integer_format)))[0])
         if base == 18:
             return repr(escape(chr(reader.u8())))
-        if base in (3, 4):
-            return str(struct.unpack("<H", reader.take(2))[0])
         if base == 20:
             return repr(escape(reader.take(2).decode("utf-16-le", "replace")))
-        if base in (5, 6):
-            return str(reader.i32())
-        if base == 17:
-            return str(struct.unpack("<q", reader.take(8))[0])
         if base == 7:
             return str(struct.unpack("<f", reader.take(4))[0])
-        if base in (8, 24):
+        if base == 8 or (base == 9 and self.is_64bit):
             return str(struct.unpack("<d", reader.take(8))[0])
         if base == 9:
             return reader.take(10).hex()
+        if base == 24:
+            return str(Decimal(struct.unpack("<q", reader.take(8))[0]).scaleb(-4))
         if base in (10, 14):
             return f'"{escape(reader.take(reader.u32()).decode("latin1"))}"'
         if base in (19, 28):
@@ -1100,18 +1139,19 @@ class Script:
         return names[index] if index < len(names) else f"op_{index}"
 
     def disassemble(self, index):
-        """Yield the lines of a procedure and stop with a note at the first bad instruction."""
+        """Yield the lines of a procedure and raise at the first bad instruction."""
         _, _, _, offset, size = self.procs[index]
-        reader = self.reader
-        reader.pos = offset
+        data = self.reader.data
         end = offset + size
+        if offset < self.code_start or end > len(data):
+            raise InnoError(f"{offset:#06x}\tcan't decode further: procedure body is outside the bytecode")
+        reader = self.reader = Reader(data, pos=offset, end=end)
         while reader.pos < end:
             start = reader.pos
             try:
                 line = self._instruction()
             except InnoError as error:
-                yield f"{start:#06x}\tcan't decode further: {error}"
-                return
+                raise InnoError(f"{start:#06x}\tcan't decode further: {error}") from error
             if line:
                 yield f"{start:#06x}\t{line}"
 
@@ -1123,7 +1163,7 @@ def command_disasm(installer, args):
         return 0
     if code[:4] != IFPS_ID:
         raise InnoError("not a compiled script, nothing to disassemble")
-    script = Script(code)
+    script = Script(code, installer.code_is_64bit)
     print(f"build\t{script.build}")
     print(f"procedures\t{len(script.procs)}, main is {script.proc_name(script.main) if script.procs else 'absent'}")
     # This list is what the script can reach. Anything absent from it can't run.
@@ -1131,17 +1171,22 @@ def command_disasm(installer, args):
     print_section("Variables", [f"G{index}\t{script._type_name(kind)}\t{escape(name)}".rstrip("\t")
                                 for index, (kind, name) in enumerate(script.variables)])
     found = False
+    incomplete = False
     for index, proc in enumerate(script.procs):
         if proc[0] or (args.proc and proc[1].lower() != args.proc.lower()):
             continue
         found = True
         print(f"[Procedure {index}]\t{script.proc_name(index)}")
-        for line in script.disassemble(index):
-            print(line)
+        try:
+            for line in script.disassemble(index):
+                print(line)
+        except InnoError as error:
+            print(error)
+            incomplete = True
         print()
     if args.proc and not found:
         raise InnoError(f"no procedure named {escape(args.proc)}")
-    return 0
+    return 2 if incomplete else 0
 
 
 def command_engine(installer, args):
@@ -1168,6 +1213,7 @@ def command_extract(installer, args):
     os.makedirs(output_root, exist_ok=True)
     wanted = {}
     taken = {}
+    target_sizes = {}
     for entry in installer.files:
         index = installer.file_location(entry)
         destination = entry.strings[FILE_DEST]
@@ -1179,9 +1225,11 @@ def command_extract(installer, args):
         path = unique_path(os.path.join(output_root, safe_relative(destination)), location.digest, taken)
         if os.path.commonpath((output_root, os.path.realpath(path))) != output_root:
             raise InnoError(f"destination leaves the output directory: {escape(destination)}")
+        target = os.path.normcase(path)
+        target_sizes[target] = max(location.size, target_sizes.get(target, 0))
         if path not in wanted.setdefault(index, []):
             wanted[index].append(path)
-    needed = sum(installer.locations[index].size for index in wanted)
+    needed = sum(target_sizes.values())
     available = shutil.disk_usage(output_root).free
     if needed > available:
         raise InnoError(f"the files claim {needed} bytes and {available} are free")
@@ -1189,7 +1237,8 @@ def command_extract(installer, args):
     for index in wanted:
         location = installer.locations[index]
         chunks.setdefault((location.first_slice, location.start_offset), []).append(location)
-    written = skipped = failed = unverified = 0
+    written_paths = set()
+    skipped = failed = unverified = 0
     for key in sorted(chunks):
         members = sorted(chunks[key], key=lambda location: location.chunk_suboffset)
         encrypted = members[0].encrypted
@@ -1214,15 +1263,16 @@ def command_extract(installer, args):
             while position < location.chunk_suboffset:
                 position += len(stream.read(min(location.chunk_suboffset - position, 1 << 20)))
             if extract_location(stream, location, wanted[location.index]):
-                written += len(wanted[location.index])
+                paths = {os.path.normcase(path) for path in wanted[location.index]}
                 if new_digest(location.hash_name) is None:
-                    unverified += len(wanted[location.index])
+                    unverified += len(paths - written_paths)
+                written_paths.update(paths)
             else:
                 failed += 1
                 print(f"hash mismatch, removed\t{escape(wanted[location.index][0])}", file=sys.stderr)
             position += location.size
     note = f", {unverified} not verified, XXH128 needs the xxhash module" if unverified else ""
-    print(f"{written} files written to {escape(output_root)}, {skipped} skipped, {failed} failed{note}")
+    print(f"{len(written_paths)} files written to {escape(output_root)}, {skipped} skipped, {failed} failed{note}")
     return 1 if failed or skipped or unverified else 0
 
 

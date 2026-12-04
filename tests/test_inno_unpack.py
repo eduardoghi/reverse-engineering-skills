@@ -23,12 +23,15 @@ import importlib.util
 import io
 import lzma
 import os
+import random
 import struct
 import subprocess
 import sys
 import tempfile
 import unittest
 import zlib
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 try:
     import xxhash
@@ -169,7 +172,7 @@ class FileSpec:
 def build(version="7.1.1", files=(), method="lzma", solid=True, run=(), uninstall_run=(), registry=(), ini=(),
           delete=(), icons=(), code=b"", encryption=0, encrypted_chunk=False, embedded=True, bad_digest=False,
           uncompressed_blocks=False, unstored_chunk=False, claimed_size=None, password=None, modified=False,
-          engine=b""):
+          engine=b"", code64=False, wizard_images=()):
     layout = inno.MODIFIED_LAYOUTS[version] if modified else inno.LAYOUTS[version]
     numbers = tuple(int(part) for part in version.split("."))
     wide_blocks = numbers >= (6, 7)
@@ -238,6 +241,9 @@ def build(version="7.1.1", files=(), method="lzma", solid=True, run=(), uninstal
     counts += [len(files), len(stored), len(icons), len(ini), len(registry), len(delete), 0, len(run), len(uninstall_run)]
     header_fixed = bytearray(layout.header_fixed)
     struct.pack_into(f"<{len(counts)}i", header_fixed, 0, *counts)
+    if code64:
+        # Inno Setup 7.1.1 stores CompiledCodeVersion after the 17 entry counts.
+        struct.pack_into("<I", header_fixed, 68, 0x87010100)
     header_fixed[layout.compress_offset] = (MODIFIED_METHODS if modified else METHODS)[method]
     if keys and not modern:
         fields = keys.test + keys.salt + struct.pack("<i", KDF_ITERATIONS) + BASE_NONCE
@@ -261,10 +267,12 @@ def build(version="7.1.1", files=(), method="lzma", solid=True, run=(), uninstal
         setup0 += entry(strings, 13, bytes(layout.icon_fixed))
     for strings in ini:
         setup0 += entry(strings, 10, bytes(21))
-    for root, kind, strings in registry:
+    for root, kind, strings, *options in registry:
         fixed = bytearray(layout.registry_fixed)
         struct.pack_into("<I", fixed, 20, root)
         fixed[26] = kind
+        if options:
+            fixed[-2] = options[0]
         setup0 += entry(strings, 9, fixed)
     for kind, name in delete:
         fixed = bytearray(21)
@@ -276,7 +284,8 @@ def build(version="7.1.1", files=(), method="lzma", solid=True, run=(), uninstal
             fixed[24] = wait
             fixed[26 if layout.run_fixed == 28 else 25] = options
             setup0 += entry(strings, layout.run_strings, fixed)
-    setup0 += struct.pack("<i", 0)
+    setup0 += struct.pack("<i", len(wizard_images))
+    setup0 += b"".join(blob(image) for image in wizard_images)
 
     data = b"Inno Setup Setup Data (" + version.encode() + b")" + (b" (u)" if version == "5.5.7" else b"")
     data += bytes(64 - len(data))
@@ -304,23 +313,27 @@ def build(version="7.1.1", files=(), method="lzma", solid=True, run=(), uninstal
     return stub + table(size, offset0, offset1 if embedded else 0, checksum, location) + data + bytes(area) + stored_engine
 
 
-def ifps(types, externals, code, global_types=()):
-    """A compiled script with one exported procedure named MAIN that holds code."""
+def ifps(types, externals, code, global_types=(), additional=()):
+    """A compiled script with an exported MAIN and optional additional procedures."""
+    bodies = [(b"MAIN", code), *additional]
+
     def procs(offset):
         out = bytearray()
         for name, declaration in externals:
             raw = name.encode()
             out += bytes([3, len(raw)]) + raw + struct.pack("<I", len(declaration)) + declaration
-        out += bytes([2]) + struct.pack("<II", offset, len(code))
-        out += struct.pack("<I", 4) + b"MAIN" + struct.pack("<I", 1) + b"\0"
+        for name, body in bodies:
+            out += bytes([2]) + struct.pack("<II", offset, len(body))
+            out += blob(name) + blob(b"\0")
+            offset += len(body)
         return bytes(out)
 
     def assemble(offset):
-        head = b"IFPS" + struct.pack("<IIIIII", 23, len(types), len(externals) + 1, len(global_types), 0, 0)
+        head = b"IFPS" + struct.pack("<IIIIII", 23, len(types), len(externals) + len(bodies), len(global_types), 0, 0)
         variables = b"".join(struct.pack("<IB", kind, 0) for kind in global_types)
         return head + b"".join(types) + procs(offset) + variables
 
-    return assemble(len(assemble(0))) + code
+    return assemble(len(assemble(0))) + b"".join(body for _, body in bodies)
 
 
 def script_type(kind, name=None):
@@ -468,6 +481,23 @@ class CallFilter(unittest.TestCase):
 
 
 class Destinations(ToolCase):
+    def test_identical_destination_is_counted_once(self):
+        files = [FileSpec("{app}\\a.txt", b"same"), FileSpec("{app}\\a.txt", b"same")]
+        _, code, stdout, err = self.extract(build(files=files))
+        self.assertEqual(code, 0, err)
+        self.assertIn("1 files written", stdout)
+        self.assertEqual(self.read("app", "a.txt"), b"same")
+
+    def test_space_check_counts_each_destination(self):
+        shared = FileSpec("{app}\\one.txt", b"hello")
+        installer = inno.Installer(build(files=[shared, FileSpec("{app}\\two.txt", location=shared)]))
+        out = os.path.join(self.folder.name, "out")
+        args = argparse.Namespace(dir=out, only=None)
+        with patch.object(inno.shutil, "disk_usage", return_value=SimpleNamespace(free=6)):
+            with self.assertRaisesRegex(inno.InnoError, "claim 10 bytes"):
+                inno.command_extract(installer, args)
+        self.assertEqual(os.listdir(out), [])
+
     def test_paths_stay_inside_the_output(self):
         files = [FileSpec("{app}\\..\\..\\..\\evil.txt", b"1"), FileSpec("C:\\Windows\\System32\\evil.dll", b"2"),
                  FileSpec("\\\\server\\share\\evil.txt", b"3"), FileSpec("/etc/evil", b"4"),
@@ -546,6 +576,23 @@ class Destinations(ToolCase):
         self.assertEqual(self.read("app", "one.dll"), b"shared bytes")
         self.assertEqual(self.read("sys", "two.dll"), b"shared bytes")
 
+    def test_all_destinations_are_published_by_replacement(self):
+        root = os.path.realpath(os.path.join(self.folder.name, "out"))
+        first = os.path.join(root, "app", "one.txt")
+        second = os.path.join(root, "app", "two.txt")
+        os.makedirs(os.path.dirname(first))
+        for target in (first, second):
+            with open(target, "wb") as existing:
+                existing.write(b"old data")
+        shared = FileSpec("{app}\\one.txt", b"shared bytes")
+        installer = inno.Installer(build(files=[shared, FileSpec("{app}\\two.txt", location=shared)]))
+        args = argparse.Namespace(dir=root, only=None)
+        with patch.object(inno.os, "replace", wraps=os.replace) as replace, contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(inno.command_extract(installer, args), 0)
+        self.assertEqual([call.args[1] for call in replace.call_args_list], [first, second])
+        self.assertEqual(self.read("app", "one.txt"), b"shared bytes")
+        self.assertEqual(self.read("app", "two.txt"), b"shared bytes")
+
     def test_only_filters_by_destination(self):
         files = [FileSpec("{app}\\Keep.EXE", b"1"), FileSpec("{app}\\skip.txt", b"2"), FileSpec("{tmp}\\keep2.exe", b"3")]
         out, code, stdout, err = self.extract(build("7.1.1", files), "--only", "*.exe")
@@ -575,6 +622,26 @@ class Limits(unittest.TestCase):
     def test_block_at_the_limit_is_read(self):
         data = block(bytes(4096), wide=True)
         self.assertEqual(inno.read_block(data, 0), (bytes(4096), len(data)))
+
+    def test_stored_block_uses_the_same_output_limit(self):
+        data = block(bytes(4096), wide=True, compressed=False)
+        self.assertEqual(inno.read_block(data, 0), (bytes(4096), len(data)))
+        with self.assertRaisesRegex(inno.InnoError, "past 4096 bytes"):
+            inno.read_block(block(bytes(4097), wide=True, compressed=False), 0)
+
+    def test_lzma_input_is_streamed_in_crc_sized_pieces(self):
+        plain = random.Random(0).randbytes(12000)
+        data = block(plain, wide=True)
+        decoder = lzma.LZMADecompressor(format=lzma.FORMAT_RAW, filters=[LZMA_FILTER])
+        spy = Mock(wraps=decoder)
+        type(spy).eof = property(lambda _: decoder.eof)
+        type(spy).needs_input = property(lambda _: decoder.needs_input)
+        with patch.object(inno, "MAX_BLOCK", len(plain)), patch.object(inno.lzma, "LZMADecompressor") as factory:
+            factory.return_value = spy
+            self.assertEqual(inno.read_block(data, 0), (plain, len(data)))
+        sizes = [len(call.args[0]) for call in spy.decompress.call_args_list]
+        self.assertGreater(len(sizes), 1)
+        self.assertLessEqual(max(sizes), 4096)
 
     def test_dictionary_stays_under_the_ceiling(self):
         chunk = bytes(8) + b"zlb\x1a" + LZMA_PROPS[:1] + struct.pack("<I", 0xFFFFFFFF) + bytes(32)
@@ -689,6 +756,26 @@ class Failures(ToolCase):
 
 
 class Output(ToolCase):
+    def test_info_accepts_more_than_256_wizard_images(self):
+        bitmap = (struct.pack("<2sIHHI", b"BM", 58, 0, 0, 54)
+                  + struct.pack("<IiiHHIIiiII", 40, 1, 1, 1, 24, 0, 4, 0, 0, 0, 0) + bytes(4))
+        code, out, err = self.run_tool("info", self.write(build(wizard_images=[bitmap] * 257)))
+        self.assertEqual(code, 0, err)
+        self.assertIn("format\t7.1.1", out)
+
+    def test_actions_show_registry_delete_flags(self):
+        for version in ("6.7.0", "7.1.1"):
+            with self.subTest(version=version):
+                # Shared.Struct.pas puts roDeleteKey and roDeleteValue at bits 6 and 7.
+                registry = [(0x80000001, 0, ["Software\\Key"], 0x40),
+                            (0x80000001, 0, ["Software\\Key", "Value"], 0x80),
+                            (0x80000001, 0, ["Software\\Plain"])]
+                code, out, err = self.run_tool("actions", self.write(build(version, registry=registry)))
+                self.assertEqual(code, 0, err)
+                self.assertIn("subkey=Software\\Key\ttype=none\tflags=deletekey", out)
+                self.assertIn("subkey=Software\\Key\tname=Value\ttype=none\tflags=deletevalue", out)
+                self.assertIn("subkey=Software\\Plain\ttype=none\n", out.replace("\r\n", "\n"))
+
     def test_actions_show_what_the_installer_does(self):
         files = [FileSpec("{sys}\\plugin.dll", b"dll", regserver=True),
                  FileSpec("{app}\\tool.zip", source="https://example.com/tool.zip", external=True)]
@@ -1002,6 +1089,28 @@ class Engine(ToolCase):
 
 
 class Disassembly(ToolCase):
+    def test_x64_extended_preserves_alignment(self):
+        body = b"\x02" + constant(0, struct.pack("<d", 1.25)) + b"\x09"
+        data = build(code=ifps([script_type(9)], [], body), code64=True)
+        code, out, err = self.run_tool("disasm", self.write(data))
+        self.assertEqual(code, 0, err)
+        self.assertIn("\tpush #1.25", out)
+        self.assertIn("\tret", out)
+        self.assertNotIn("can't decode", out)
+
+    def test_number_constants_use_the_pascal_script_types(self):
+        for kind, raw, value in ((2, b"\xff", "-1"), (4, struct.pack("<h", -123), "-123"),
+                                 (5, struct.pack("<I", 0xffffffff), "4294967295"),
+                                 (24, struct.pack("<q", 12345), "1.2345"),
+                                 (29, struct.pack("<Q", 1 << 63), "9223372036854775808")):
+            with self.subTest(kind=kind):
+                body = b"\x02" + constant(0, raw) + b"\x09"
+                data = build(code=ifps([script_type(kind)], [], body))
+                code, out, err = self.run_tool("disasm", self.write(data))
+                self.assertEqual(code, 0, err)
+                self.assertIn(f"\tpush #{value}\n", out.replace("\r\n", "\n"))
+                self.assertIn("\tret", out)
+
     TYPES = [script_type(1), script_type(6), script_type(28, "!TEXT"), script_type(6, "COUNT")]
     EXTERNALS = [("SHELLEXEC", b"\x01\x00"), ("", b"dll:kernel32.dll\x00GetTickCount\x00\x00"),
                  ("", b"class:TWIZARDFORM|NEXTBUTTON|\x01")]
@@ -1039,20 +1148,28 @@ class Disassembly(ToolCase):
         self.assertNotIn("can't decode", out)
 
     def test_bad_opcode_stops_that_procedure_only(self):
-        code, out, err = self.run_tool("disasm", self.write(build("7.1.1", code=self.compiled(b"\x09\x63\x09"))))
-        self.assertEqual(code, 0, err)
+        script = ifps([], [], b"\x09\x63\x09", additional=[(b"NEXT", b"\x09")])
+        path = self.write(build(code=script))
+        code, out, err = self.run_tool("disasm", path)
+        self.assertEqual(code, 2, err)
         self.assertIn("can't decode further: opcode 99 isn't known", out)
+        self.assertIn("\tret", out.split("[Procedure 1]\tNEXT")[1])
+        code, out, err = self.run_tool("disasm", path, "--proc", "next")
+        self.assertEqual(code, 0, err)
+        self.assertIn("\tret", out)
 
     def test_call_outside_the_table_is_reported(self):
         body = b"\x05" + struct.pack("<I", 9999)
         code, out, err = self.run_tool("disasm", self.write(build("7.1.1", code=self.compiled(body))))
-        self.assertEqual(code, 0, err)
+        self.assertEqual(code, 2, err)
         self.assertIn("procedure 9999, which doesn't exist", out)
 
     def test_truncated_instruction_doesnt_run_past_the_end(self):
-        code, out, err = self.run_tool("disasm", self.write(build("7.1.1", code=self.compiled(b"\x05\x01"))))
-        self.assertEqual(code, 0, err)
+        script = ifps([], [], b"\x05\x01", additional=[(b"NEXT", b"\x00\x00\x00\x09")])
+        code, out, err = self.run_tool("disasm", self.write(build(code=script)), "--proc", "main")
+        self.assertEqual(code, 2, err)
         self.assertIn("can't decode further", out)
+        self.assertNotIn("\tcall ", out)
 
     def test_proc_picks_one_procedure_and_refuses_an_unknown_one(self):
         path = self.write(build("7.1.1", code=self.compiled()))
