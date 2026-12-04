@@ -130,7 +130,11 @@ Read only the file that matches the problem. Each one is self-contained.
    type leaves it open. A function result in `eax` gets the classes from all decoded returns.
    A return whose class can't be determined leaves the result open.
    `Self`, a parameter or a var parameter that gives an object back has the type in the mangled name.
-   A local that the RTL handles as an interface is an interface. An object passed as `Self` to a
+   A local that the RTL handles as an interface is an interface. An object of a known class plus a
+   constant that is the IOffset of an interface in the class's interface table is a reference to
+   that interface, named by its GUID. A field filled through `add reg, offset` followed by
+   `IntfCopy` counts as a write to the field, the same as through `lea`, and a write to a record on
+   the function's own stack doesn't count. An object passed as `Self` to a
    static method is at least that class, but only when that call runs on every path to the virtual
    call and the object comes from code that runs once. When the paths bring different values, it
    lists the targets of each, and without a type every class counts. A static class that isn't

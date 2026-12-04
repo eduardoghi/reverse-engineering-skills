@@ -108,14 +108,16 @@ def imports(data, dll, names):
     return desc, 40, slots
 
 
-def vmt(data, name, parent_cell=0, methods=(), fields=(), field_types=(), slot_count=19, virtuals=(), size=0x3B0):
+def vmt(data, name, parent_cell=0, methods=(), fields=(), field_types=(), slot_count=19, virtuals=(), size=0x3B0,
+        intf_table=0):
     """Write a VMT and its tables. Returns (VMT address, class cell).
 
     slot_count is the number of dwords before the VMT, 19 up to Delphi 2007
     and 22 from Delphi 2009 on. The first eleven keep their order in both.
     The class cell is the vmtSelfPtr slot, which holds the VMT address, the
     way Delphi refers to a class defined in the same module. virtuals are
-    the addresses of the virtual methods, from slot 0 on.
+    the addresses of the virtual methods, from slot 0 on. intf_table is the
+    address of the interface table, in slot 1.
     """
     name_va = data.put(short_string(name))
     method_table = field_table = 0
@@ -139,8 +141,8 @@ def vmt(data, name, parent_cell=0, methods=(), fields=(), field_types=(), slot_c
     cell = data.va
     address = cell + 4 * slot_count
     slots = [0] * slot_count
-    slots[0], slots[5], slots[6], slots[8], slots[9], slots[10] = (
-        address, field_table, method_table, name_va, size, parent_cell)
+    slots[0], slots[1], slots[5], slots[6], slots[8], slots[9], slots[10] = (
+        address, intf_table, field_table, method_table, name_va, size, parent_cell)
     for value in slots:
         data.ptr(value)
     for code in virtuals:
@@ -388,8 +390,11 @@ def build(path, with_exports, with_relocs, slot_count=19, helper_parent=0, strin
             "helper": helper, "base": base, "edit": edit}
 
 
+WIDGET_GUID = bytes(range(0x30, 0x40))
+
+
 def build_vcall(path, regression=False, unknown=False, recursive_nested=None, array_layout=None, foreign_write=None,
-                nested_chain=None):
+                nested_chain=None, interface_field=False):
     """Write a fixture with four indirect calls in TKennel.Feed and return their addresses.
 
     TDog descends from TAnimal and TCar from nothing, each with one virtual
@@ -415,7 +420,12 @@ def build_vcall(path, regression=False, unknown=False, recursive_nested=None, ar
     procedure nested in it that reaches the local two links up ("grandchild"). With "stack-link" it
     takes a stack parameter, so its link sits above it, and with "escape" it stores the frame in a
     global. With "returned", it leaves the frame in eax and Outer writes a TCar through it. With
-    "loop", Outer calls a nested procedure that only reads the local twice in a loop.
+    "loop", Outer calls a nested procedure that only reads the local twice in a loop. With
+    "handler", it calls one inside a try block and once more after it, where an exception handler
+    can also lead.
+    With interface_field, THolder.SetUp stores a new TWidget turned into its IWidget (add edx, 0x10)
+    in the unpublished field +0x50 through add eax, 0x50 and IntfCopy, FillRecord stores a value of
+    unknown type at +0x50 of a record on its stack, and THolder.Use calls slot 0 on the field.
     """
     data = Section(DATA_RVA)
     text = Section(TEXT_RVA)
@@ -581,7 +591,7 @@ def build_vcall(path, regression=False, unknown=False, recursive_nested=None, ar
         elif nested_chain == "stack-link":
             make_other_object()
             text.put(b"\x8b\x55\x0c\x89\x42\xfc")             # mov edx, [ebp + 0xc]; mov [edx - 4], eax
-        elif nested_chain == "loop":
+        elif nested_chain in ("loop", "handler"):
             text.put(b"\x8b\x45\x08\x8b\x50\xfc")             # mov eax, [ebp + 8]; mov edx, [eax - 4]
         elif nested_chain == "returned":
             text.put(b"\x8b\x45\x08")                         # mov eax, [ebp + 8], left as the result
@@ -624,7 +634,18 @@ def build_vcall(path, regression=False, unknown=False, recursive_nested=None, ar
         call(funcs["DogCreate"])
     else:
         text.put(b"\x33\xc0")
-    if nested_chain == "loop":
+    if nested_chain == "handler":
+        text.put(b"\x89\x45\xfc\x31\xc0\x55\x68")               # mov [ebp - 4], eax; xor eax, eax; push ebp; push handler
+        handler_at = len(text.buf)
+        text.ptr(0xFFFFFFFF)
+        text.put(b"\x64\xff\x30\x64\x89\x20\x55")               # push fs:[eax]; mov fs:[eax], esp; push ebp
+        call(nested)
+        text.put(b"\x59\x31\xc0\x5a\x59\x59\x64\x89\x10\xeb\x02")  # pop ecx; close the frame; jmp past the handler
+        struct.pack_into("<I", text.buf, handler_at, text.va)
+        text.put(b"\xeb\x00\x55")                              # the handler jumps on; push ebp
+        call(nested)
+        text.put(b"\x59\x55")                                  # pop ecx; push ebp, for the pop below
+    elif nested_chain == "loop":
         text.put(b"\x89\x45\xfc\xbe\x02\x00\x00\x00")          # mov [ebp - 4], eax; mov esi, 2
         loop = text.va
         text.put(b"\x55")                                      # push ebp
@@ -689,7 +710,48 @@ def build_vcall(path, regression=False, unknown=False, recursive_nested=None, ar
     site_element = text.put(b"\xff\x12")
     text.put(epilogue)
 
-    imp_rva, imp_size, slots = imports(data, "core.bpl", ["@Ucore@Kennel", "@Ucore@Kennels$qqrv"])
+    imported = ["@Ucore@Kennel", "@Ucore@Kennels$qqrv"] + (["@System@@IntfCopy$qqrv"] if interface_field else [])
+    imp_rva, imp_size, slots = imports(data, "core.bpl", imported)
+    holder_names, holder_sites = {}, {}
+    if interface_field:
+        data.align()
+        data.put(b"\x0f" + short_string("IWidget") + struct.pack("<I", 0) + b"\x00" + WIDGET_GUID)
+        text.align(16, b"\xcc")
+        widget_ping = text.put(b"\x55\x8b\xec\x5d\xc3")
+        text.align(16, b"\xcc")
+        widget_create = text.put(b"\x55\x8b\xec\x5d\xc3")
+        text.align(16, b"\xcc")
+        stub = text.put(b"\x83\xc0\xf0")                           # add eax, -0x10
+        text.put(b"\xe9" + struct.pack("<i", widget_ping - (text.va + 5)))
+        data.align()
+        vtable = data.ptr(stub)
+        table = data.u32(1)
+        data.put(WIDGET_GUID)
+        data.ptr(vtable)
+        data.u32(0x10)
+        data.u32(0)
+        _, widget_cell = vmt(data, "TWidget", intf_table=table, size=0x20)
+        vmt(data, "THolder", size=0x60)
+        text.align(16, b"\xcc")
+        set_up = text.put(b"\x55\x8b\xec\x53\x8b\xd8\xb2\x01\xa1")   # push ebx; mov ebx, eax; mov dl, 1; mov eax, [cell]
+        text.ptr(widget_cell)
+        call(widget_create)
+        text.put(b"\x8b\xd0\x85\xd2\x74\x03\x83\xc2\x10")           # mov edx, eax; test edx, edx; je; add edx, 0x10
+        text.put(b"\x8b\xc3\x83\xc0\x50\xff\x15")                   # mov eax, ebx; add eax, 0x50; call [IntfCopy]
+        text.ptr(slots["@System@@IntfCopy$qqrv"])
+        text.put(b"\x5b\x5d\xc3")
+        text.align(16, b"\xcc")
+        use_holder = text.put(b"\x55\x8b\xec\x8b\x40\x50\x8b\x10")   # mov eax, [eax + 0x50]; mov edx, [eax]
+        holder_sites["holder"] = text.put(b"\xff\x12")
+        text.put(b"\x5d\xc3")
+        text.align(16, b"\xcc")
+        fill_record = text.put(b"\x55\x8b\xec\x81\xec\x00\x01\x00\x00\x56\x8d\xb5\x00\xff\xff\xff")
+        call(funcs["Pick"])
+        text.put(b"\x89\x46\x50\x5e\x8b\xe5\x5d\xc3")              # mov [esi + 0x50], eax
+        holder_sites["widget_ping"] = widget_ping
+        holder_names = {"@Ukennel@TWidget@$bctr$qqrv": widget_create, "@Ukennel@TWidget@Ping$qqrv": widget_ping,
+                        "@Ukennel@THolder@SetUp$qqrv": set_up, "@Ukennel@THolder@Use$qqrv": use_holder,
+                        "@Ukennel@FillRecord$qqrv": fill_record}
     text.align(16, b"\xcc")
     bark_global = text.put(prologue + b"\xa1")                # mov eax, [Kennel slot]
     text.ptr(slots["@Ucore@Kennel"])
@@ -720,6 +782,7 @@ def build_vcall(path, regression=False, unknown=False, recursive_nested=None, ar
         "@Ukennel@TKennel@Join$qqro": join,
         "@Ukennel@Pick$qqrv": funcs["Pick"],
         "@Ukennel@TDog@Bark$qqrv": funcs["Bark"],
+        **holder_names,
         "@Ukennel@TKennel@Feed$qqrv": feed,
         "@Ukennel@BarkGlobal$qqrv": bark_global,
         "@Ukennel@UseGlobal$qqrv": use_global,
@@ -754,7 +817,7 @@ def build_vcall(path, regression=False, unknown=False, recursive_nested=None, ar
             "not_indirect": not_indirect, "global": site_global, "function": site_function,
             "returned": site_returned, "written": site_written, "callers": site_callers,
             "pointed": site_pointed, "nested": site_nested, "virtual": site_virtual, "element": site_element,
-            "after_literal": site_after_literal,
+            "after_literal": site_after_literal, **holder_sites,
             "speak_a": funcs["SpeakA"], "speak_d": funcs["SpeakD"], "shop_get": shop_get,
             "drive_c": funcs["DriveC"]}
 
@@ -1153,6 +1216,15 @@ class VcallTest(unittest.TestCase):
         result = json.loads(out)[0]
         return result, {t[0] for t in result.get("targets", [])}
 
+    def test_field_set_to_an_object_turned_into_an_interface_has_that_interface(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "kennel.bpl")
+            addr = build_vcall(path, interface_field=True)
+            result, targets = self.resolve(addr["holder"], path)
+        self.assertIn(("interface", "IWidget"), {(a["kind"], a["type"]) for a in result["alternatives"]})
+        self.assertNotIn(None, {a["type"] for a in result["alternatives"]})
+        self.assertEqual(targets, {addr["widget_ping"]})
+
     def test_function_after_the_literals_of_another_is_found_by_its_caller(self):
         result, _ = self.resolve(self.addr["after_literal"])
         self.assertNotIn("error", result)
@@ -1355,6 +1427,11 @@ class VcallTest(unittest.TestCase):
         result, targets, addr = self.resolve_chain("returned")
         self.assertIsNone(result["type"])
         self.assertIn(addr["drive_c"], targets)
+
+    def test_handler_path_through_nested_calls_that_leave_the_local_alone_keeps_it(self):
+        result, targets, addr = self.resolve_chain("handler")
+        self.assertEqual(result["type"], "TDog")
+        self.assertEqual(targets, {addr["speak_d"]})
 
     def test_loop_of_nested_calls_that_leave_the_local_alone_keeps_it(self):
         result, targets, addr = self.resolve_chain("loop")

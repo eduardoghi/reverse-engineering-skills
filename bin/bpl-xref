@@ -1956,6 +1956,9 @@ class Flow:
         can write any local of this function. The frame is the last push before the call, or one
         that stays under the stack parameters until it (link_call)."""
         for y in self._block_before(va)[:4]:
+            if y.mnemonic == "pop":
+                # The push before it was taken back and isn't on the stack at the call.
+                break
             if y.mnemonic == "push":
                 if y.op_str == "ebp":
                     return True
@@ -2237,8 +2240,11 @@ class Flow:
         else:
             defs = self.reaching(loc, va)
             if local and ("handler",) in defs:
-                # An exception can unwind from any point, so an RTL entry sees every write.
+                # An exception can unwind from any point, so an RTL entry sees every write. A
+                # nested call that leaves the local alone only passes on values of that same set.
                 defs = (defs - {("handler",)}) | self.all_defs.get(loc, set()) | self.all_defs.get(ALL_LOCALS, set()) | {("entry",)}
+                defs = {d for d in defs if not (d[0] == "unknown" and self.insn[d[1]].mnemonic == "call"
+                                                and self._nested(d[1]) and nested_found(self, d[1], loc[1]) == [])}
             if local and defs == {("entry",)}:
                 out = [alt(None, step=f"[ebp {loc[1]:+#x}] is read before any write")]
             else:
@@ -2263,6 +2269,10 @@ class Flow:
         kind, va = d[0], d[1]
         if kind == "nil":
             return [alt("nil")]
+        if kind == "unknown" and not isinstance(loc, tuple):
+            cast = interface_cast(self, va, loc, guard)
+            if cast is not None:
+                return cast
         if kind == "unknown" and isinstance(loc, tuple) and loc[0] == "L" and self.insn[va].mnemonic == "call" and self._nested(va):
             got = nested_local_values(self, va, loc[1], guard)
             if got is not None:
@@ -2636,7 +2646,7 @@ def eax_used_after(flow, call, returns=False):
     only with returns, since giving it back is up to the caller."""
     X = flow.X
     for va, y in flow.insn.items():
-        if y.mnemonic.startswith("ret") and not returns:
+        if (y.mnemonic.startswith("ret") and not returns) or flow._zeroes(y):
             continue
         regs = set()
         for o in y.operands:
@@ -2647,6 +2657,13 @@ def eax_used_after(flow, call, returns=False):
         if y.mnemonic in ("call", "jmp") or y.mnemonic.startswith("ret"):
             regs.add("eax")
         if "eax" in regs and ("call", call) in flow.reaching("eax", va):
+            if y.mnemonic == "call" and y.operands and y.operands[0].type == X.X86_OP_IMM:
+                # A routine whose name or code shows it doesn't take eax doesn't use it.
+                images = getattr(flow, "images", [flow.img])
+                name = flow.callee(y)
+                if call_register_use(images, name, "eax") == "unused" or (
+                        not name and entry_register_unused(flow.img, y.operands[0].imm & 0xFFFFFFFF, "eax")):
+                    continue
             return True
     return False
 
@@ -2991,7 +3008,11 @@ def nested_local_values(flow, call, offset, guard):
     if found is None:
         return None
     loc = ("L", offset)
-    guard = guard | {(loc, call)}
+    # Its own key, apart from the value() keys, stops a cycle between nested calls that write.
+    key = ("nested", loc, call)
+    if key in guard:
+        return [alt(None, step="its copies go round a loop")]
+    guard = guard | {key}
     defs, seen, pending = set(), {call}, [call]
     while pending:
         reach = flow.reaching(loc, pending.pop())
@@ -3328,15 +3349,18 @@ def scalar_value(flow, reg, va):
 
 def write_candidates(img, offset, scale=None):
     """Addresses in the code of img whose bytes may be `mov [reg + offset], reg`, `mov [reg +
-    offset], imm32` or `lea reg, [reg + offset]`, from a byte scan, or with indexed the same with
+    offset], imm32`, `lea reg, [reg + offset]` or `add reg, offset`, from a byte scan, or with indexed the same with
     an index register (`[reg + i*n + offset]`, through a SIB byte). These hits still have to be
     decoded as instructions of a function to count."""
     disp32 = struct.pack("<i", offset)
     disp8 = struct.pack("<b", offset) if -0x80 <= offset < 0x80 else None
     if scale is None:
-        pats = [rb"[\x89\x8d]" + SCALAR_MODRM[4] + re.escape(disp32), rb"\xc7[\x80-\x83\x85-\x87]" + re.escape(disp32)]
+        # add reg, offset also turns an object into the address of its field.
+        pats = [rb"[\x89\x8d]" + SCALAR_MODRM[4] + re.escape(disp32), rb"\xc7[\x80-\x83\x85-\x87]" + re.escape(disp32),
+                rb"\x05" + re.escape(disp32), rb"\x81[\xc0-\xc3\xc5-\xc7]" + re.escape(disp32)]
         if disp8 is not None:
-            pats += [rb"[\x89\x8d]" + SCALAR_MODRM[1] + re.escape(disp8), rb"\xc7[\x40-\x43\x45-\x47]" + re.escape(disp8)]
+            pats += [rb"[\x89\x8d]" + SCALAR_MODRM[1] + re.escape(disp8), rb"\xc7[\x40-\x43\x45-\x47]" + re.escape(disp8),
+                     rb"\x83[\xc0-\xc3\xc5-\xc7]" + re.escape(disp8)]
     else:
         pats = [rb"[\x89\x8d][\x84\x8c\x94\x9c\xa4\xac\xb4\xbc]." + re.escape(disp32),
                 rb"\xc7\x84." + re.escape(disp32)]
@@ -3400,6 +3424,79 @@ def declared_end(images, cls, offset, parents):
             return None
         name = next(iter(up), None)
     return bound - 4 if bound is not None else None
+
+
+_GUID_NAMES = {}
+
+
+def guid_names(images):
+    """{GUID bytes: set of interface names} from interface_guids, kept for each list of images with
+    weak references, like class_world."""
+    import weakref
+    key = tuple(id(img) for img in images)
+    kept = _GUID_NAMES.get(key)
+    if kept is None or any(ref() is not img for ref, img in zip(kept[0], images)):
+        names = {}
+        for name, entries in interface_guids(images).items():
+            for guid, _ in entries:
+                names.setdefault(guid, set()).add(name)
+        kept = ([weakref.ref(img) for img in images], names)
+        _GUID_NAMES[key] = kept
+    return kept[1]
+
+
+def class_interface(images, cls, ioffset, parents):
+    """The interface that an instance of cls holds at ioffset, from the interface tables of cls and
+    its ancestors (the IOffset of each entry), or None when no entry or more than one name fits. A
+    class name used by more than one unit counts only when all of them agree."""
+    names = guid_names(images)
+    found, seen, pending = set(), set(), [cls]
+    while pending:
+        name = pending.pop()
+        if name in seen:
+            continue
+        seen.add(name)
+        pending.extend(parents.get(name, ()))
+        for img in images:
+            for vmt, cname in img.classes().items():
+                if cname != name:
+                    continue
+                table = img.read_u32(vmt + img.vmt["intf"])
+                count = img.read_u32(table) if table else None
+                for e in range(count if count and count < 64 else 0):
+                    entry = table + 4 + e * 28
+                    eo = img.to_off(entry)
+                    if eo is None or img.read_u32(entry + 20) != ioffset:
+                        continue
+                    found |= names.get(bytes(img.data[eo:eo + 16]), {None})
+    return found.pop() if len(found) == 1 and None not in found else None
+
+
+def interface_cast(flow, va, loc, guard):
+    """The values of loc after `add loc, k` or `sub loc, -k` at va when loc held an instance of a
+    known class and k is the IOffset of one of its interfaces, which is how Delphi turns an object
+    into an interface reference: the interface, or nil where the object was nil. None when the
+    instruction is something else or some value doesn't fit."""
+    x = flow.insn[va]
+    ops = x.operands
+    if (x.mnemonic not in ("add", "sub") or len(ops) != 2 or ops[0].type != flow.X.X86_OP_REG
+            or REG32.get(x.reg_name(ops[0].reg)) != loc or ops[1].type != flow.X.X86_OP_IMM):
+        return None
+    k = (ops[1].imm + 2 ** 31) % 2 ** 32 - 2 ** 31
+    k = k if x.mnemonic == "add" else -k
+    images = getattr(flow, "images", [flow.img])
+    parents = class_world(images)
+    out = []
+    for a in flow.value(loc, va, guard):
+        if a["kind"] == "nil":
+            out.append(a)
+            continue
+        name = class_interface(images, a["type"], k, parents) if a["kind"] == "class" and a["type"] else None
+        if name is None:
+            return None
+        out.append(alt("interface", name, False, ("def", va),
+                       f"{a['type']} cast to {name} (IOffset {k:#x}) at 0x{va:08x}"))
+    return out
 
 
 def field_writes(images, cls, offset, parents, scale=None):
@@ -3466,6 +3563,16 @@ def _field_writes(images, cls, offset, parents, scale=None):
             if getattr(flow, "images", None) != images:
                 flow.images, flow.memo = images, {}
             X = flow.X
+            if x.mnemonic == "add":
+                written = field_address_use(flow, x, w, offset, images, related)
+                if written is None:
+                    return None, [f"the address of +{offset:#x} made at 0x{w:08x} in {module_name(img)} goes to a routine that can write it"]
+                for a in written:
+                    if not a["type"]:
+                        return None, [f"value of unknown type written to +{offset:#x} at 0x{w:08x} in {module_name(img)}"] + a["steps"]
+                    types.add((a["kind"], a["type"]))
+                    steps.append(f"{a['kind']} {a['type']} written at 0x{w:08x} in {module_name(img)}")
+                continue
             mem = next((o for o in x.operands if o.type == X.X86_OP_MEM), None)
             if mem is None or not mem.mem.base:
                 continue
@@ -3482,7 +3589,7 @@ def _field_writes(images, cls, offset, parents, scale=None):
                 # field of another type at the same offset.
                 continue
             base = REG32.get(x.reg_name(mem.mem.base))
-            if base not in TRACKED:
+            if base not in TRACKED or frame_address(flow, base, w):
                 continue
             if x.mnemonic == "lea":
                 nxt = [flow.insn[a] for a in sorted(flow.insn) if w < a <= w + 24]
@@ -3534,6 +3641,62 @@ def _field_writes(images, cls, offset, parents, scale=None):
                 types.add((a["kind"], a["type"]))
                 steps.append(f"{a['kind']} {a['type']} written at {where}")
     return types, steps
+
+
+def frame_address(flow, reg, va):
+    """Whether reg holds, on every path to va, an address in the stack frame of flow's function
+    (lea reg, [ebp + d]), such as a local record, which is never a field of an object."""
+    X = flow.X
+    defs = flow.reaching(reg, va)
+    if not defs or not flow.framed:
+        return False
+    for d in defs:
+        if d[0] != "unknown":
+            return False
+        y = flow.insn[d[1]]
+        if (y.mnemonic != "lea" or y.operands[1].mem.index or not y.operands[1].mem.base
+                or y.reg_name(y.operands[1].mem.base) != "ebp" or REG32.get(y.reg_name(y.operands[0].reg)) != reg):
+            return False
+    return True
+
+
+def field_address_use(flow, x, w, offset, images, related):
+    """The values stored in a field through `add reg, offset` at w, which turns an object into the
+    address of its field: [] when it isn't that or nothing writes through it, the alternatives of
+    what a store helper puts there, or None when a routine that can write it gets the address. The
+    object has to be one that can hold the field, and the address has to reach the next call in a
+    register; the routine's name says how it uses that register (call_register_use)."""
+    X = flow.X
+    ops = x.operands
+    if len(ops) != 2 or ops[0].type != X.X86_OP_REG or ops[1].type != X.X86_OP_IMM:
+        return []
+    if (ops[1].imm + 2 ** 31) % 2 ** 32 - 2 ** 31 != offset:
+        return []
+    reg = REG32.get(x.reg_name(ops[0].reg))
+    if reg not in TRACKED or frame_address(flow, reg, w):
+        return []
+    owners = [a for a in flow.value(reg, w) if a["kind"] != "nil"]
+    if all(a["kind"] == "class" and a["type"] for a in owners) and not any(related(a["type"]) for a in owners):
+        return []
+    call = next((flow.insn[a] for a in sorted(flow.insn) if w < a <= w + 24 and flow.insn[a].mnemonic == "call"), None)
+    if call is None:
+        return []
+    holders = [r for r in ("eax", "edx", "ecx") if flow.reaching(r, call.address) == {("unknown", w)}]
+    if not holders:
+        return []
+    name = flow.callee(call)
+    out = []
+    for r in holders:
+        if r == "eax" and name.split("$")[0] in FIELD_STORE_HELPERS:
+            held = FIELD_STORE_HELPERS[name.split("$")[0]]
+            if held is not None:
+                out += [a for a in flow.value(held, call.address) if a["kind"] != "nil"]
+            continue
+        use = call_register_use(images, name, r)
+        if use in ("read", "unused") or (use and use[1] != 4):
+            continue
+        return None
+    return out
 
 
 def field_types(images, cls, offset, seen=None):
