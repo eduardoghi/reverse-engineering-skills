@@ -1,8 +1,8 @@
 """Tests for bin/ue-locres and bin/ue-save against files built here.
 
-The layouts follow what CUE4Parse reads, locres versions 0 to 2 and GVAS
+The layouts follow what CUE4Parse reads, locres versions 0 to 3 and GVAS
 saves with and without the custom version block, the property GUID byte and
-the inner tag of struct arrays. Run with `python3 -m unittest discover -s tests`.
+the inner tag of struct arrays, which gives the bytes of all the items. Run with `python3 -m unittest discover -s tests`.
 """
 import datetime
 import os
@@ -63,12 +63,13 @@ class Gvas:
         self.custom_versions = custom_versions
         self.inner_array_tag = inner_array_tag
 
-    def tag(self, name, kind, value, extra=b""):
+    def tag(self, name, kind, value, extra=b"", size=None, index=0):
         guid = b"\0" if self.package >= 503 else b""
-        return fstring(name) + fstring(kind) + struct.pack("<ii", len(value), 0) + extra + guid + value
+        size = len(value) if size is None else size
+        return fstring(name) + fstring(kind) + struct.pack("<ii", size, index) + extra + guid + value
 
-    def struct_tag(self, name, struct_name, value):
-        return self.tag(name, "StructProperty", value, fstring(struct_name) + b"\0" * 16)
+    def struct_tag(self, name, struct_name, value, size=None):
+        return self.tag(name, "StructProperty", value, fstring(struct_name) + b"\0" * 16, size)
 
     def bool_tag(self, name, value):
         guid = b"\0" if self.package >= 503 else b""
@@ -80,7 +81,8 @@ class Gvas:
         items = item("Doors", 3) + item("Keys", 1)
         array = struct.pack("<i", 2)
         if self.inner_array_tag:
-            array += self.struct_tag("Records", "Record", b"")
+            # The inner tag gives the bytes of all the items, as Unreal writes it.
+            array += self.struct_tag("Records", "Record", b"", size=len(items))
         array += items
         return (self.tag("SaveSlot", "StrProperty", fstring("slot1"))
                 + self.tag("Score", "IntProperty", struct.pack("<i", 42))
@@ -92,12 +94,17 @@ class Gvas:
                 + self.struct_tag("Player", "PlayerData", self.tag("Health", "FloatProperty", struct.pack("<f", 0.5)) + fstring("None"))
                 + fstring("None") + struct.pack("<i", 0))
 
-    def build(self):
-        head = b"GVAS" + struct.pack("<ii", 2 if self.custom_versions else 1, self.package)
-        head += struct.pack("<HHHI", 4, 27, 2, 0) + fstring("++UE4+Release-4.27")
+    def head(self, save_version=None, ue5=None, engine=(4, 27, 2), class_name="/Script/Game.MySave_C"):
+        """The header up to the class name. ue5 adds a UE5 package version, which needs save version 3."""
+        version = save_version if save_version is not None else 3 if ue5 else 2 if self.custom_versions else 1
+        head = b"GVAS" + struct.pack("<ii", version, self.package) + (struct.pack("<i", ue5) if ue5 else b"")
+        head += struct.pack("<HHHI", *engine, 0) + fstring("++UE4+Release-4.27")
         if self.custom_versions:
             head += struct.pack("<ii", 3, 2) + (b"\x11" * 16 + struct.pack("<i", 5)) + (b"\x22" * 16 + struct.pack("<i", 9))
-        return head + fstring("/Script/Game.MySave_C") + self.props()
+        return head + fstring(class_name)
+
+    def build(self):
+        return self.head() + self.props()
 
 
 def chunked(data, block=64, prefix=b"SAVE"):
@@ -142,7 +149,7 @@ class LocresTest(Files):
     EXPECTED = "\tdoor_title\tOld Door\n\tdoor_hint\tPush\\tthe door\\nslowly\nUI\tgreeting\tOlá\n"
 
     def test_every_version(self):
-        for version in (0, 1, 2):
+        for version in (0, 1, 2, 3):
             with self.subTest(version=version):
                 self.assertEqual(self.ok("ue-locres", self.write(f"v{version}.locres", locres(version))), self.EXPECTED)
 
@@ -164,6 +171,31 @@ class LocresTest(Files):
                 code, _, err = run("ue-locres", self.write("off.locres", bad))
                 self.assertEqual(code, 1)
                 self.assertIn(f"string table offset {offset} is outside the file", err)
+
+
+    def test_text_table_overlapping_the_entries(self):
+        good = locres(3)
+        bad = good[:17] + struct.pack("<q", 25) + good[25:]
+        code, _, err = run("ue-locres", self.write("overlap.locres", bad))
+        self.assertEqual(code, 1)
+        self.assertIn("string table offset 25 overlaps the entries", err)
+
+    def test_text_without_its_terminator(self):
+        good = locres(3)
+        # The last text of the table, "Olá" in UTF-16, loses its terminator to its reference count.
+        at = good.rfind(fstring("Olá"))
+        bad = good[:at] + struct.pack("<i", -3) + "Olá".encode("utf-16-le") + struct.pack("<i", 1)
+        code, _, err = run("ue-locres", self.write("noterm.locres", bad))
+        self.assertEqual(code, 1)
+        self.assertIn("has no terminator", err)
+
+    def test_entry_count_that_does_not_match_is_reported(self):
+        good = locres(3)
+        bad = good[:25] + struct.pack("<I", 9) + good[29:]
+        code, out, err = run("ue-locres", self.write("count.locres", bad))
+        self.assertEqual(code, 0, err)
+        self.assertEqual(out, self.EXPECTED)
+        self.assertIn("declares 9 entries and has 3", err)
 
 
 class SaveTest(Files):
@@ -262,13 +294,93 @@ class SaveTest(Files):
         self.assertIn("block size 1099511627776", self.malformed("block.sav", bytes(data)))
 
     def test_newer_property_tags_are_refused(self):
-        data = self.NEW.build()
         # Version 3 adds a UE5 package version before the engine version.
-        ue5 = data[:4] + struct.pack("<ii", 3, 522) + struct.pack("<i", 1012) + data[12:]
+        ue5 = self.NEW.head(ue5=1012, engine=(5, 4, 0)) + self.NEW.props()
         code, out, err = run("ue-save", "props", self.write("ue5.sav", ue5))
         self.assertEqual(code, 1)
         self.assertIn("package version 522/1012", out)
         self.assertIn("UE 5.4 and newer", err)
+
+    def blocks(self, data, block=1 << 20):
+        """chunked() with one block, and where its compressed size and its data start."""
+        c = bytearray(chunked(data, block=block))
+        return c, 4 + 32, 4 + 48
+
+    def test_zlib_block_has_to_be_one_complete_stream(self):
+        c, sizes, start = self.blocks(self.OLD.build())
+        clen = struct.unpack_from("<Q", c, sizes)[0]
+        for name, cut in (("checksum", -4), ("extra", 3)):
+            with self.subTest(name):
+                bad = c[:start + clen + min(cut, 0)] + b"XYZ"[:max(cut, 0)]
+                struct.pack_into("<Q", bad, sizes, clen + cut)
+                struct.pack_into("<Q", bad, 4 + 16, clen + cut)
+                self.assertIn("isn't one complete stream", self.malformed(f"{name}.sav", bytes(bad)))
+
+    def test_block_table_has_to_add_up_to_the_totals(self):
+        c, _, _ = self.blocks(self.OLD.build())
+        struct.pack_into("<Q", c, 4 + 16, 999)
+        self.assertIn("doesn't add up to its totals", self.malformed("totals.sav", bytes(c)))
+
+    def test_total_expansion_is_capped(self):
+        c, _, _ = self.blocks(self.OLD.build())
+        struct.pack_into("<Q", c, 4 + 24, (1 << 30) + 1)
+        self.assertIn("past the limit of 1073741824 in all", self.malformed("total.sav", bytes(c)))
+
+    def test_zlib_with_a_smaller_window(self):
+        data = self.OLD.build()
+        z = zlib.compressobj(wbits=9)
+        packed = z.compress(data) + z.flush()
+        self.assertEqual(packed[0], 0x18)
+        save = b"SAVE" + struct.pack("<QQQQ", 0x9E2A83C1, 1 << 20, len(packed), len(data))
+        save += struct.pack("<QQ", len(packed), len(data)) + packed
+        self.assertIn("Score\tIntProperty\t4 bytes\t42", self.ok("ue-save", "props", self.write("w9.sav", save)))
+
+    def test_block_size_written_as_the_tag_is_the_legacy_size(self):
+        c, _, _ = self.blocks(self.OLD.build())
+        struct.pack_into("<Q", c, 4 + 8, 0x9E2A83C1)
+        self.assertIn("Score\tIntProperty\t4 bytes\t42", self.ok("ue-save", "props", self.write("tag.sav", bytes(c))))
+
+    def test_arrays_of_native_structs_are_read_as_values(self):
+        save = self.NEW
+        cases = (("Guid", b"".join(bytes([i]) * 16 for i in range(3)), ["[0]\t" + "00" * 16, "[2]\t" + "02" * 16]),
+                 ("Vector", struct.pack("<6f", 1, 2, 3, 4, 5, 6), ["[0]\t(1.0, 2.0, 3.0)", "[1]\t(4.0, 5.0, 6.0)"]))
+        for struct_name, items, lines in cases:
+            with self.subTest(struct_name):
+                count = len(lines) if struct_name == "Vector" else 3
+                array = struct.pack("<i", count) + save.struct_tag("Ids", struct_name, b"", size=len(items)) + items
+                data = save.head() + save.tag("Ids", "ArrayProperty", array, fstring("StructProperty")) + fstring("None")
+                out = self.ok("ue-save", "props", self.write(f"{struct_name}.sav", data), "--depth", "1")
+                for line in lines:
+                    self.assertIn(line, out)
+                self.assertNotIn("not a tagged property list", out)
+
+    def test_property_list_without_none_stops(self):
+        data = self.OLD.build()
+        cut = data[:data.find(fstring("Hard"))]
+        err = self.malformed("cut.sav", cut)
+        self.assertIn("without None", err)
+
+    def test_negative_array_count_is_unreadable(self):
+        save = self.OLD
+        data = save.head() + save.tag("Maps", "ArrayProperty", struct.pack("<i", -1), fstring("NameProperty")) + fstring("None")
+        out = self.ok("ue-save", "props", self.write("negcount.sav", data))
+        self.assertIn("Maps\tArrayProperty NameProperty\t4 bytes\t(unreadable: array count -1)", out)
+
+    def test_fixed_array_elements_show_their_index(self):
+        save = self.OLD
+        data = (save.head() + save.tag("Score", "IntProperty", struct.pack("<i", 10), index=1)
+                + save.tag("Score", "IntProperty", struct.pack("<i", 30), index=3) + fstring("None"))
+        out = self.ok("ue-save", "props", self.write("index.sav", data))
+        self.assertIn("Score[1]\tIntProperty\t4 bytes\t10\nScore[3]\tIntProperty\t4 bytes\t30", out)
+
+    def test_header_follows_the_save_version(self):
+        name = "/Script/" + "A" * 505
+        v1 = self.OLD.head(class_name=name) + fstring("None")
+        self.assertIn(f"0 custom versions, class {name}", self.ok("ue-save", "props", self.write("v1.sav", v1)))
+        # A game declared version 2 and left the block out, so a class name there means no block.
+        v2 = self.OLD.head(save_version=2) + fstring("None")
+        self.assertIn("no custom version block, class /Script/Game.MySave_C",
+                      self.ok("ue-save", "props", self.write("v2.sav", v2)))
 
 
 if __name__ == "__main__":

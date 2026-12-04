@@ -9,7 +9,9 @@ it inside their own header and compress it in Unreal's chunk format, a
 64-bit tag 0x9E2A83C1 followed by the block size, the compressed and
 uncompressed totals, the size of each block and the blocks. Blocks are
 zlib or Oodle. Oodle needs the library given with --oodle, such as the
-oodle-data-shared.dll that CUE4Parse downloads.
+oodle-data-shared.dll that CUE4Parse downloads. Each zlib block has to be
+a complete stream of the size its table gives, the table has to add up to
+the totals, and the whole save can't expand past 1 GiB.
 """
 import argparse
 import ctypes
@@ -18,15 +20,27 @@ import struct
 import sys
 import zlib
 
-CHUNK_TAG = struct.pack("<Q", 0x9E2A83C1)
+PACKAGE_FILE_TAG = 0x9E2A83C1
+CHUNK_TAG = struct.pack("<Q", PACKAGE_FILE_TAG)
 # The saves this was tried on used blocks of 128 KiB. The cap only rejects nonsense sizes before
 # memory is allocated for them.
 MAX_BLOCK = 64 << 20
+# Unreal writes the tag itself as the block size in old files and reads it as its default block size.
+LEGACY_BLOCK = 128 << 10
+# All the decompressed data stays in memory, so the total has a cap of its own.
+MAX_TOTAL = 1 << 30
 # Package versions that change the property tag, from Unreal's object versions.
 STRUCT_GUID_IN_PROPERTY_TAG = 441
 PROPERTY_GUID_IN_PROPERTY_TAG = 503
 PROPERTY_TAG_SET_MAP_SUPPORT = 509
 UE5_PROPERTY_TAG_EXTENSION = 1011
+# Structs that Unreal serializes as raw bytes instead of a tagged property list, by size: an UE5
+# save writes the vector types with doubles.
+NATIVE_STRUCTS = {"Guid": {16: "guid"}, "DateTime": {8: "datetime"}, "Timespan": {8: "<q"},
+                  "Vector": {12: "<3f", 24: "<3d"}, "Rotator": {12: "<3f", 24: "<3d"},
+                  "Vector2D": {8: "<2f", 16: "<2d"}, "Vector4": {16: "<4f", 32: "<4d"},
+                  "Quat": {16: "<4f", 32: "<4d"}, "LinearColor": {16: "<4f"}, "Color": {4: "<4B"},
+                  "IntPoint": {8: "<2i"}, "IntVector": {12: "<3i"}}
 NUMBERS = {"IntProperty": "<i", "UInt32Property": "<I", "Int64Property": "<q", "UInt64Property": "<Q",
            "Int16Property": "<h", "UInt16Property": "<H", "Int8Property": "<b", "FloatProperty": "<f",
            "DoubleProperty": "<d"}
@@ -89,9 +103,14 @@ def gvas_bytes(data, oodle_path):
     out = bytearray()
     r = Reader(data, start)
     while r.pos + 32 <= len(data) and data[r.pos:r.pos + 8] == CHUNK_TAG:
-        _tag, block, _csize, usize = struct.unpack("<QQQQ", r.take(32))
+        at = r.pos
+        _tag, block, csize, usize = struct.unpack("<QQQQ", r.take(32))
+        if block == PACKAGE_FILE_TAG:
+            block = LEGACY_BLOCK
         if not 0 < block <= MAX_BLOCK:
-            raise Malformed(f"block size {block} at {r.pos - 24} is outside 1 to {MAX_BLOCK}")
+            raise Malformed(f"block size {block} at {at + 8} is outside 1 to {MAX_BLOCK}")
+        if usize > MAX_TOTAL - len(out):
+            raise Malformed(f"the chunk at {at} expands to {usize} bytes, past the limit of {MAX_TOTAL} in all")
         blocks, total = [], 0
         while total < usize:
             c, u = struct.unpack("<QQ", r.take(16))
@@ -100,17 +119,13 @@ def gvas_bytes(data, oodle_path):
                 raise Malformed(f"block of {u} bytes at {r.pos - 16} is outside 1 to {block}")
             blocks.append((c, u))
             total += u
+        if total != usize or sum(c for c, _ in blocks) != csize:
+            raise Malformed(f"the block table of the chunk at {at} doesn't add up to its totals"
+                            f" ({sum(c for c, _ in blocks)} and {total} for {csize} and {usize})")
         for c, u in blocks:
             chunk = r.take(c)
-            if chunk[:1] == b"\x78":
-                z = zlib.decompressobj()
-                try:
-                    raw = z.decompress(chunk, u)
-                except zlib.error as e:
-                    raise Malformed(f"zlib block at {r.pos - c}: {e}")
-                if len(raw) != u or z.unconsumed_tail:
-                    raise Malformed(f"zlib block at {r.pos - c} doesn't hold the {u} bytes the table gives")
-                out += raw
+            if is_zlib(chunk):
+                out += inflate(chunk, u, r.pos - c)
             else:
                 if oodle_path is None:
                     raise Malformed("the blocks are compressed with Oodle, pass --oodle with the library")
@@ -119,7 +134,31 @@ def gvas_bytes(data, oodle_path):
                 out += oodle_decompress(lib, chunk, u)
     if out[:4] != b"GVAS":
         raise Malformed("the decompressed data doesn't start with GVAS")
-    return bytes(out)
+    return out
+
+
+def is_zlib(chunk):
+    """Whether chunk starts with a zlib header: deflate with a window of at most 32 KiB and the
+    check bits that make the first two bytes a multiple of 31."""
+    return (len(chunk) >= 2 and chunk[0] & 0x0F == 8 and chunk[0] >> 4 <= 7
+            and (chunk[0] << 8 | chunk[1]) % 31 == 0)
+
+
+def inflate(chunk, size, at):
+    """The size bytes of the zlib stream in chunk, which has to end with its checksum right where
+    the chunk ends."""
+    z = zlib.decompressobj()
+    try:
+        raw = z.decompress(chunk, size)
+        # The output limit can stop it before the end of the stream and its checksum.
+        more = z.decompress(z.unconsumed_tail, 1) if len(raw) == size and not z.eof else b""
+    except zlib.error as e:
+        raise Malformed(f"zlib block at {at}: {e}")
+    if len(raw) != size or more:
+        raise Malformed(f"zlib block at {at} doesn't hold the {size} bytes the table gives")
+    if not z.eof or z.unused_data or z.unconsumed_tail:
+        raise Malformed(f"zlib block at {at} isn't one complete stream")
+    return raw
 
 
 def is_name(r):
@@ -132,40 +171,61 @@ def is_name(r):
         text = Reader(r.data, r.pos, r.end).fstring()
     except Malformed:
         return False
-    return 0 < len(text) < 512 and all(c.isprintable() for c in text)
+    return len(text) > 0 and all(c.isprintable() for c in text)
+
+
+def custom_block_follows(r):
+    """Whether a custom version block in format 3 starts here and a class name follows it."""
+    probe = Reader(r.data, r.pos, r.end)
+    try:
+        if probe.unpack("<i") != 3:
+            return False
+        count = probe.unpack("<i")
+        if not 0 <= count <= (probe.end - probe.pos) // 20:
+            return False
+        probe.take(20 * count)
+    except Malformed:
+        return False
+    return is_name(probe)
 
 
 def read_header(r):
-    """Read the GVAS header. Fields that only some versions have are detected by checking what follows."""
+    """Read the GVAS header. The save version says which fields there are: version 2 adds the
+    custom version block and version 3 a UE5 package version. Some games write a header that
+    doesn't match, so what follows decides where the version alone can't: a UE5 package version
+    before an engine version that isn't 4 or 5, and a version 2 or later save with a class name
+    where the block should be has none (custom_versions is None)."""
     if r.take(4) != b"GVAS":
         raise Malformed("no GVAS magic")
     h = {"save_version": r.unpack("<i"), "package_ue4": r.unpack("<i"), "package_ue5": None}
-    # A UE5 save has a second package version before the engine version.
     major = Reader(r.data, r.pos, r.end).unpack("<H")
-    if major not in (4, 5):
+    if h["save_version"] >= 3 or major not in (4, 5):
         h["package_ue5"] = r.unpack("<i")
     h["engine"] = f"{r.unpack('<H')}.{r.unpack('<H')}.{r.unpack('<H')}-{r.unpack('<I')}"
     h["branch"] = r.fstring()
     h["custom_versions"] = 0
-    if not is_name(r):
-        fmt = r.unpack("<i")
-        if fmt != 3:
-            raise Malformed(f"custom version format {fmt} isn't read, only format 3")
-        h["custom_versions"] = r.unpack("<i")
-        r.take(20 * h["custom_versions"])
+    if h["save_version"] >= 2 or custom_block_follows(r):
+        if not custom_block_follows(r) and is_name(r):
+            h["custom_versions"] = None
+        else:
+            fmt = r.unpack("<i")
+            if fmt != 3:
+                raise Malformed(f"custom version format {fmt} isn't read, only format 3")
+            h["custom_versions"] = r.unpack("<i")
+            r.take(20 * h["custom_versions"])
     h["class"] = r.fstring()
     return h
 
 
 def read_tag(r, h):
-    """Return (name, type, size, extra) for the next property tag, or None at the end of a list."""
+    """Return (name, type, size, extra) for the next property tag, or None at the end of a list.
+    extra has the array index, which is the element of a fixed-size array."""
     name = r.fstring()
     if name == "None":
         return None
     kind = r.fstring()
     size = r.unpack("<i")
-    r.unpack("<i")  # array index
-    extra = {}
+    extra = {"index": r.unpack("<i")}
     if kind == "StructProperty":
         extra["struct"] = r.fstring()
         if h["package_ue4"] >= STRUCT_GUID_IN_PROPERTY_TAG:
@@ -192,6 +252,25 @@ def escape(text):
     return "".join(c if c.isprintable() else f"\\x{ord(c):02x}" for c in text)
 
 
+def native_value(struct_name, raw):
+    """The value of a struct that Unreal writes as raw bytes, or None when the struct isn't one of
+    those or raw has another size."""
+    fmt = NATIVE_STRUCTS.get(struct_name, {}).get(len(raw))
+    if fmt is None:
+        return None
+    if fmt == "guid":
+        return raw.hex()
+    if fmt == "datetime":
+        ticks = struct.unpack("<q", raw)[0]
+        try:
+            return (datetime.datetime(1, 1, 1) + datetime.timedelta(microseconds=ticks // 10)).isoformat()
+        except OverflowError:
+            # Unreal's DateTime covers the same years 1 to 9999 as Python's.
+            return f"{ticks} ticks, not a valid date"
+    values = struct.unpack(fmt, raw)
+    return str(values[0] if len(values) == 1 else values)
+
+
 def describe(r, h, name, kind, size, extra, depth, indent, out):
     """Print one property and, for structs and arrays of structs, their fields up to depth."""
     pad = "  " * indent
@@ -210,6 +289,8 @@ def describe(r, h, name, kind, size, extra, depth, indent, out):
             value = repr(v.fstring()) if extra.get("enum", "None") != "None" else str(v.unpack("<B"))
         elif kind == "ArrayProperty":
             count = v.unpack("<i")
+            if count < 0:
+                raise Malformed(f"array count {count}")
             value = f"{count} items"
             if extra.get("inner") in ("StrProperty", "NameProperty") and count <= 16:
                 value += " " + repr([v.fstring() for _ in range(count)])
@@ -221,34 +302,36 @@ def describe(r, h, name, kind, size, extra, depth, indent, out):
                     has_tag = probe.fstring() == name and probe.fstring() == "StructProperty"
                 except Malformed:
                     has_tag = False
-                if has_tag:
-                    read_tag(v, h)
-                children = ("items", count, None, v)
+                inner = read_tag(v, h) if has_tag else None
+                struct_name = inner[3].get("struct") if inner else None
+                if struct_name in NATIVE_STRUCTS:
+                    # The items are raw structs, and the inner tag gives the bytes of all of them.
+                    item = inner[2] // count if count else 0
+                    if count and (inner[2] % count or item not in NATIVE_STRUCTS[struct_name]):
+                        raise Malformed(f"{count} items of {struct_name} in {inner[2]} bytes")
+                    children = ("raw", count, (struct_name, item), v)
+                else:
+                    children = ("items", count, None, v)
         elif kind == "StructProperty":
             struct_name = extra["struct"]
-            if struct_name == "DateTime":
-                ticks = v.unpack("<q")
-                try:
-                    value = (datetime.datetime(1, 1, 1) + datetime.timedelta(microseconds=ticks // 10)).isoformat()
-                except OverflowError:
-                    # Unreal's DateTime covers the same years 1 to 9999 as Python's.
-                    value = f"{ticks} ticks, not a valid date"
-            elif struct_name in ("Vector", "Rotator") and size == 12:
-                value = str(struct.unpack("<3f", v.take(12)))
-            elif struct_name in ("Vector", "Rotator") and size == 24:
-                value = str(struct.unpack("<3d", v.take(24)))
-            elif struct_name == "Guid" and size == 16:
-                value = v.take(16).hex()
+            raw = native_value(struct_name, bytes(v.data[v.pos:v.end])) if struct_name in NATIVE_STRUCTS else None
+            if raw is not None:
+                value = raw
             elif depth > 0:
                 children = ("fields", None, None, v)
     except Malformed as e:
         value = f"(unreadable: {e})"
-    out.append(f"{pad}{escape(name)}\t{label}\t{size} bytes\t{escape(value)}".rstrip())
+    index = f"[{extra['index']}]" if extra.get("index") else ""
+    out.append(f"{pad}{escape(name)}{index}\t{label}\t{size} bytes\t{escape(value)}".rstrip())
     if children:
         mode, count, inner, cr = children
         try:
             if mode == "fields":
                 list_props(cr, h, depth - 1, indent + 1, out)
+            elif mode == "raw":
+                struct_name, item = inner
+                for i in range(count):
+                    out.append(f"{pad}  [{i}]\t{escape(native_value(struct_name, bytes(cr.take(item))))}")
             else:
                 # Each item reads at least its closing None, so the reader always moves on and
                 # a count larger than the bytes ends here instead of looping.
@@ -264,11 +347,13 @@ def describe(r, h, name, kind, size, extra, depth, indent, out):
 
 
 def list_props(r, h, depth, indent, out):
+    """Print the properties up to the None that Unreal writes after every property list."""
     while r.pos < r.end:
         tag = read_tag(r, h)
         if tag is None:
             return
         describe(r, h, *tag, depth, indent, out)
+    raise Malformed(f"the property list ends at byte {r.pos} without None")
 
 
 def cmd_unpack(data, args):
@@ -282,8 +367,9 @@ def cmd_props(data, args):
     h = read_header(r)
     print(f"save version {h['save_version']}, package version {h['package_ue4']}"
           + (f"/{h['package_ue5']}" if h["package_ue5"] is not None else "")
-          + f", engine {h['engine']} {escape(h['branch'])}, {h['custom_versions']} custom versions,"
-            f" class {escape(h['class'])}")
+          + f", engine {h['engine']} {escape(h['branch'])}, "
+          + (f"{h['custom_versions']} custom versions" if h["custom_versions"] is not None else "no custom version block")
+          + f", class {escape(h['class'])}")
     if h["package_ue5"] is not None and h["package_ue5"] >= UE5_PROPERTY_TAG_EXTENSION:
         sys.exit("ue-save: property tags of UE 5.4 and newer aren't read")
     out = []

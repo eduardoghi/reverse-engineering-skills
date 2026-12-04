@@ -181,12 +181,13 @@ ue-save props slot1.sav --oodle oodle-data-shared.dll --depth 2    # fields of s
 ue-save unpack slot1.sav slot1.gvas --oodle oodle-data-shared.dll  # the plain GVAS, for a hex editor
 ```
 
-Use the Oodle library the exporter downloaded. `ue-save` works out from the bytes whether a save has
-the custom version block and the tag before the items of struct arrays, because the header can't be
-trusted for them. One game built on UE 4.11 declared package version 500, from which Unreal writes
-that tag, but its saves had none, and its header had no custom version block. Games can also append
-their own data after the property list, and `props` says how many bytes follow it. Property tags of
-UE 5.4 and newer use a different layout and are refused.
+Use the Oodle library the exporter downloaded. `ue-save` reads the custom version block from save
+version 2 on, as the format says, but one game built on UE 4.11 had no block in its header. A class
+name where the block should be is read as no block, and the header line then says `no custom version
+block`. The tag before the items of struct arrays is found from the bytes, because the same game
+declared package version 500, from which Unreal writes that tag, and its saves had none. Games can
+also append their own data after the property list, and `props` says how many bytes follow it.
+Property tags of UE 5.4 and newer use a different layout and are refused.
 
 Work on copies. Before putting a save from elsewhere in the game's folder, back up the folder and
 turn off Steam Cloud for the game, or the swapped save can be uploaded over the real one.

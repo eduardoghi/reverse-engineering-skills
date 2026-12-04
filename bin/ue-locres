@@ -10,7 +10,10 @@ only entries whose key or text contains one of the given texts (any case).
 Reads the legacy format, which has no magic number, and the versions that
 start with a magic number and a version byte: 1 keeps the texts in a table
 at the end of the file, 2 and 3 also store a hash before each namespace and
-key, the number of entries and a reference count for each text.
+key, the number of entries and a reference count for each text. The table has
+to start after the entries and every text has to end with its terminator. A
+number of entries that doesn't match the entries, which Unreal only uses to
+reserve memory, and an index past the table are reported and don't stop it.
 """
 import argparse
 import struct
@@ -48,16 +51,19 @@ class Reader:
 
     def fstring(self):
         """An FString, whose signed length counts the terminator and is negative for UTF-16."""
+        at = self.pos
         n = self.unpack("<i")
         if n == 0:
             return ""
-        if n > 0:
-            return self.take(n)[:-1].decode("latin-1")
-        return self.take(-2 * n)[:-2].decode("utf-16-le", "replace")
+        raw = self.take(n) if n > 0 else self.take(-2 * n)
+        end = b"\0" if n > 0 else b"\0\0"
+        if raw[-len(end):] != end:
+            raise Truncated(f"string at {at} has no terminator")
+        return raw[:-len(end)].decode("latin-1") if n > 0 else raw[:-2].decode("utf-16-le", "replace")
 
 
 def read_locres(data):
-    """Return (version, [(namespace, key, text)])."""
+    """Return (version, [(namespace, key, text)], warnings)."""
     r = Reader(data)
     version = 0
     if data[:16] == MAGIC:
@@ -65,21 +71,11 @@ def read_locres(data):
         version = r.unpack("<B")
         if version > LATEST:
             raise ValueError(f"locres version {version} is newer than this reader ({LATEST})")
-    table = []
-    if version >= 1:
-        offset = r.unpack("<q")
-        if offset != -1:
-            if not 0 <= offset < len(data):
-                raise Truncated(f"string table offset {offset} is outside the file")
-            t = Reader(data, offset)
-            for _ in range(t.count()):
-                text = t.fstring()
-                if version >= 2:
-                    t.unpack("<i")  # reference count
-                table.append(text)
-    if version >= 2:
-        r.unpack("<I")  # number of entries
-    entries = []
+    offset = r.unpack("<q") if version >= 1 else -1
+    if offset != -1 and not 0 <= offset < len(data):
+        raise Truncated(f"string table offset {offset} is outside the file")
+    declared = r.unpack("<I") if version >= 2 else None
+    entries, warnings = [], []
     for _ in range(r.count()):
         if version >= 2:
             r.unpack("<I")  # namespace hash
@@ -89,13 +85,23 @@ def read_locres(data):
                 r.unpack("<I")  # key hash
             key = r.fstring()
             r.unpack("<I")  # hash of the source string
-            if version >= 1:
-                index = r.unpack("<i")
-                text = table[index] if 0 <= index < len(table) else None
-            else:
-                text = r.fstring()
+            text = r.unpack("<i") if version >= 1 else r.fstring()
             entries.append((namespace, key, text))
-    return version, entries
+    if declared is not None and declared != len(entries):
+        warnings.append(f"the file declares {declared} entries and has {len(entries)}")
+    if version >= 1:
+        # Unreal writes the text table after the entries, so one that starts earlier overlaps them.
+        table = []
+        if offset != -1:
+            if offset < r.pos:
+                raise Truncated(f"string table offset {offset} overlaps the entries, which end at {r.pos}")
+            t = Reader(data, offset)
+            for _ in range(t.count()):
+                table.append(t.fstring())
+                if version >= 2:
+                    t.unpack("<i")  # reference count
+        entries = [(ns, key, table[i] if 0 <= i < len(table) else None) for ns, key, i in entries]
+    return version, entries, warnings
 
 
 def escape(text):
@@ -112,11 +118,13 @@ def main():
     args = ap.parse_args()
     try:
         data = open(args.file, "rb").read()
-        _version, entries = read_locres(data)
+        _version, entries, warnings = read_locres(data)
     except OSError as e:
         sys.exit(f"ue-locres: {e}")
     except (Truncated, ValueError, UnicodeDecodeError) as e:
         sys.exit(f"ue-locres: {args.file}: not a readable locres ({e})")
+    for warning in warnings:
+        print(f"ue-locres: {args.file}: {warning}", file=sys.stderr)
     wanted = [t.lower() for t in args.texts]
     for namespace, key, text in entries:
         if text is None:
