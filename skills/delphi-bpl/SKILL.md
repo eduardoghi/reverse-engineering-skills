@@ -138,7 +138,11 @@ Read only the file that matches the problem. Each one is self-contained.
    `--with`. It assumes that no local is read before it's written and that a function result in
    `eax` isn't a `Pointer` hard-cast to an interface. An object read from an imported global
    variable (`mov eax, [slot]; mov eax, [eax]`) gets the class of the instance methods the file
-   calls directly on that variable.
+   calls directly on that variable. An array element gets the classes that indexed writes and
+   constant-index writes inside the declaring class store. A write through an object of unknown
+   class joins the result when its value has a known class, and doesn't count when the value can't
+   be a reference (a setcc, an 8- or 16-bit value, a bit count, a shifted or multiplied constant,
+   or a code address that isn't a class).
 
    A call on an interface pointer (`mov ebx, [eax]; call dword [ebx + 0x74]`) doesn't use the class
    VMT. Its slot holds a stub that adjusts `Self` and jumps to the method (`add eax, -0x1c; jmp
@@ -188,7 +192,7 @@ Read only the file that matches the problem. Each one is self-contained.
    For a quick look at a wide range without names, `objdump -d -M intel --no-show-raw-insn
    --start-address=0x0045a1c0 --stop-address=0x0045b000 app.bpl` takes a fraction of a second.
 
-   Decoding a whole large package to look for a pattern takes half an hour and gigabytes of memory.
+   Decoding a whole large package to look for a pattern is slow and uses a lot of memory.
    Search the bytes first (`A1` and the four bytes of an address is `mov eax, [address]`, `E8` a
    relative call) and decode only a few instructions around each hit. Capstone prints small
    displacements in decimal (`[ebp - 8]`) and larger ones in hex (`[ebp - 0x1c]`), so a regular
@@ -347,11 +351,27 @@ with a literal can be read statically wherever a method reads it.
   locals through it, so a negative offset from a pointer loaded from `[ebp+8]` is a local of the
   enclosing function. For the same reason a nested procedure can write any local of the parent. When
   you follow a value through a local, a call to a nested procedure in between (`push ebp;
-  call <nested>`) may have changed it.
+  call <nested>`) may have changed it. A positive offset from the same pointer is a stack parameter
+  of the enclosing function, with `[parent + 8]` the last one pushed.
 - **Object fields** are offsets from Self (`[eax + 0x480]`). Ghidra may type Self as a pointer and
   scale the offset, so `(ushort *)p + 0x240` is byte offset `0x480`. Getter and setter exports
   (`GetFoo`/`SetFoo`) are a cheap way to map offsets to field names: decompile a few and read the
   offset each one touches.
+- **Which class declares a field.** A class lays out its own fields between the instance size of
+  its parent and its own (`vmtInstanceSize`, at VMT - 0x28 up to Delphi 2007 and VMT - 0x34 from
+  Delphi 2009 on). The field at `+X` belongs to the first class, going up from the object's class,
+  whose instance size is larger than X. This holds for fields declared in the class, not for memory
+  the object allocates and points to.
+- **Event assignments.** An event is a `TMethod`, a code pointer followed by a data pointer.
+  `mov [obj + X + 4], Self` next to `mov [obj + X], <code address>` assigns a handler to the event
+  field at X, so the address is a method, not an object reference.
+- **Elements of a fixed array.** An array declared inside a class is written through an index
+  register (`[obj + i*4 + X]`) and, when the index is a constant, as a plain field
+  (`mov [obj + X + 8], eax` for element 2). To find every write to the array, search both forms, at
+  offsets from X up to the end of the class that declares it.
+- **Code without a Delphi prologue.** C object files linked into a package, such as zlib, have
+  functions without `push ebp; mov ebp, esp`. A search for function starts by prologue misses them,
+  and a byte pattern found inside them can't be confirmed by decoding from a known start.
 - **Unit initialization** is in `@Unit@initialization$qqrv` and `@Unit@Finalization$qqrv`. Global
   registrations (class factories, lookup tables) often happen there.
 - **try blocks** start with `xor eax, eax; push ebp; push <handler>; push dword fs:[eax];
