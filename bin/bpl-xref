@@ -3213,9 +3213,24 @@ def field_types(images, cls, offset, seen=None):
     return found
 
 
+_CLASS_WORLDS = {}
+
+
 def class_world(images):
     """{class name: set of parent names} over every image. Units can reuse a class name, so a
-    name can have more than one parent."""
+    name can have more than one parent. The result is kept for each list of images, which tracing
+    asks for again and again, and callers must not change it. The cache holds weak references, so
+    it doesn't keep an image (and its open file) alive."""
+    import weakref
+    key = tuple(id(img) for img in images)
+    kept = _CLASS_WORLDS.get(key)
+    if kept is None or any(ref() is not img for ref, img in zip(kept[0], images)):
+        kept = ([weakref.ref(img) for img in images], _class_world(images))
+        _CLASS_WORLDS[key] = kept
+    return kept[1]
+
+
+def _class_world(images):
     parents = {}
     for img in images:
         classes = img.classes()

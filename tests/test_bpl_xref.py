@@ -1265,7 +1265,7 @@ class VcallTest(unittest.TestCase):
                 self.assertIn(addr["drive_c"], targets)
 
 
-class StackParamsTest(unittest.TestCase):
+class HelpersTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         loader = importlib.machinery.SourceFileLoader("bpl_xref_module", BPL_XREF)
@@ -1274,6 +1274,25 @@ class StackParamsTest(unittest.TestCase):
 
     def test_rtl_helper_with_register_arguments_takes_nothing_from_the_stack(self):
         self.assertEqual(self.module.stack_params("@System@@LStrToString$qqrv"), ([], False))
+
+    def test_class_world_is_kept_for_the_same_images_only(self):
+        class Fake:
+            def __init__(self, classes):
+                self._classes, self.calls = classes, 0
+
+            def classes(self):
+                self.calls += 1
+                return self._classes
+
+            def parent(self, vmt):
+                return None, None
+
+        first = Fake({0x10: "TFoo"})
+        world = self.module.class_world([first])
+        self.assertIs(self.module.class_world([first]), world)
+        self.assertEqual(first.calls, 1)
+        second = Fake({0x20: "TBar"})
+        self.assertIn("TBar", self.module.class_world([second]))
 
     def test_unknown_rtl_helper_is_not_guessed(self):
         self.assertEqual(self.module.stack_params("@System@@LStrUnknown$qqrv"), (None, False))
