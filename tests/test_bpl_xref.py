@@ -1265,6 +1265,20 @@ class VcallTest(unittest.TestCase):
                 self.assertIn(addr["drive_c"], targets)
 
 
+class StackParamsTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        loader = importlib.machinery.SourceFileLoader("bpl_xref_module", BPL_XREF)
+        cls.module = importlib.util.module_from_spec(importlib.util.spec_from_loader("bpl_xref_module", loader))
+        loader.exec_module(cls.module)
+
+    def test_rtl_helper_with_register_arguments_takes_nothing_from_the_stack(self):
+        self.assertEqual(self.module.stack_params("@System@@LStrToString$qqrv"), ([], False))
+
+    def test_unknown_rtl_helper_is_not_guessed(self):
+        self.assertEqual(self.module.stack_params("@System@@LStrUnknown$qqrv"), (None, False))
+
+
 class TablesTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

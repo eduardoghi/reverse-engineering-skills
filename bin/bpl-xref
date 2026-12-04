@@ -1346,7 +1346,7 @@ def register_param(mods, t):
 # RTL helpers declared without parameters that take none from the stack. The others of System
 # can take some (LStrCopy takes the result, LStrCatN the strings), so their names say nothing.
 RTL_NO_STACK = ("LStrLen", "LStrAsg", "LStrLAsg", "LStrClr", "LStrArrayClr", "LStrCmp", "LStrEqual", "LStrCat",
-                "LStrCat3", "LStrFromString", "LStrFromPChar", "LStrFromChar", "LStrFromWStr", "LStrToPChar",
+                "LStrCat3", "LStrFromString", "LStrToString", "LStrFromPChar", "LStrFromChar", "LStrFromWStr", "LStrToPChar",
                 "LStrAddRef", "LStrSetLength", "LStrDelete", "LStrInsert", "LStrPos", "WStrLen", "WStrAsg",
                 "WStrLAsg", "WStrClr", "WStrArrayClr", "WStrCmp", "WStrEqual", "WStrCat", "WStrCat3",
                 "WStrFromLStr", "WStrToPWChar", "UStrLen", "UStrAsg", "UStrLAsg", "UStrClr", "UStrArrayClr",
