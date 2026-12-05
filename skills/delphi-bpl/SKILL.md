@@ -359,6 +359,11 @@ with a literal can be read statically wherever a method reads it.
   (`LStrLAsg` into `[ebp - X]`) and passes the local afterwards. Collect every literal assigned to that
   local in the function. When two locals are filled per branch, pair each value with the one assigned
   just before it in the same branch.
+- **A name passed next to an id may be only a label.** A shared routine that gets both a text code and
+  a number can select what runs by the number alone and use the text for messages. Before attributing
+  a call to the owner of the text, read the callee to see which argument picks the action, then follow
+  that argument back to every caller. A function whose callers all pass the id of another entry runs
+  that entry, whatever its literal says.
 - **Global variables.** An imported variable is read as `mov eax, [slot]; mov eax, [eax]`, and the
   import name of the slot says which one it is. An argument read from `Sysutils.EmptyStr` is an empty
   string, not a value you need to trace. An initialized typed constant is read as `mov edx, [address]`
