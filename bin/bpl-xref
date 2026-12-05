@@ -1806,18 +1806,13 @@ class Flow:
                 return "dead"
         return None
 
-    def _escaped_at(self, va):
-        """Locals whose address some earlier lea let out and that va can change."""
-        return self.esc_at.get(va, ())
-
     def _spread_escapes(self):
-        """esc_at: the escaped locals at each call and write through a pointer. A local escapes
-        from its lea on, in the rest of the block and in every block reachable from it."""
-        points = {b: [a for a in vs if self.insn[a].mnemonic == "call" or any(
-            op.type == self.X.X86_OP_MEM and op.access & self.cs.CS_AC_WRITE for op in self.insn[a].operands)]
-            for b, vs in self.blocks.items()}
+        """Where the escaped locals can change: a local escapes from its lea on, in the rest of the
+        block and in every block reachable from it, at each call and write through a pointer
+        (esc_points). Each escape is kept once, with the blocks it reaches, and _escaped answers
+        for one point and local, so a large function doesn't keep a copy per point."""
         handlers, reach = None, {}
-        self.esc_at = {}
+        self.esc_reach, self.esc_by_key, self.esc_list = {}, {}, []
         for va, keys in self.escapes:
             if not keys:
                 continue
@@ -1826,11 +1821,38 @@ class Flow:
                 if handlers is None:
                     handlers = self._closure(self.handlers)
                 reach[b] = self._closure(self.succ[b]) | handlers
-            after = [a for a in points[b] if a > va]
-            for b2 in reach[b]:
-                after += points[b2]
-            for a in after:
-                self.esc_at.setdefault(a, set()).update(keys)
+            self.esc_reach[b] = reach[b]
+            self.esc_list.append((va, keys, b))
+            for k in keys:
+                first = self.esc_by_key.setdefault(k, {})
+                if va < first.get(b, float("inf")):
+                    first[b] = va
+
+    def _escaped(self, at, offset):
+        """Whether an escape of the local [ebp + offset] lets the point at `at` change it."""
+        if at not in self.esc_points or offset in self.esc_kept.get(at, ()):
+            return False
+        b = self.block_of[at]
+        return any((b == lb and at > va) or b in self.esc_reach[lb]
+                   for lb, va in self.esc_by_key.get(offset, {}).items())
+
+    def escapes_at(self, at, offset):
+        """The leas whose escape lets the local [ebp + offset] change at `at`."""
+        if not self._escaped(at, offset):
+            return []
+        b = self.block_of[at]
+        return [va for va, keys, lb in self.esc_list
+                if offset in keys and ((b == lb and at > va) or b in self.esc_reach[lb])]
+
+    def all_defs_of(self, loc):
+        """Every definition of loc in the function, the escapes included."""
+        got = self.all_defs.get(loc, set())
+        if not (isinstance(loc, tuple) and loc[0] == "L" and loc[1] in self.esc_by_key):
+            return got
+        cache = self.__dict__.setdefault("_all_defs_of", {})
+        if loc not in cache:
+            cache[loc] = got | {("unknown", a) for a in self.esc_points if self._escaped(a, loc[1])}
+        return cache[loc]
 
     def _closure(self, starts):
         seen, work = set(), list(starts)
@@ -2076,6 +2098,7 @@ class Flow:
         # doesn't keep the address. Any other use can keep it, and then the local can change in any
         # call or write through a pointer that can run after the lea.
         self.intf_locals, self.call_writes, self.escapes, self.out_params = set(), {}, [], {}
+        self.escape_uses = {}
         for va, d in leas:
             use = self._lea_use(va)
             if use == "dead":
@@ -2137,6 +2160,9 @@ class Flow:
             keys = {k for k in self.keys if d <= k < top}
             if kept:
                 self.escapes.append((va, keys))
+                # Where the address went, for local_transparent to read that routine when asked.
+                if use and use[3] is None and len(use[2]) == 1 and use[2] <= {"eax", "ecx", "edx"}:
+                    self.escape_uses[va] = (use[0], next(iter(use[2])), d)
             else:
                 writes = self.call_writes.setdefault(use[0], {})
                 for k in keys:
@@ -2146,6 +2172,9 @@ class Flow:
         for (c, k), v in self.out_params.items():
             self.out_by_call.setdefault(c, {})[k] = v
         self.defs, self.all_defs = {}, {}
+        # The points where an escaped local can change, and at a call the locals it fills as var
+        # parameters, which keep that value (_escaped).
+        self.esc_points, self.esc_kept = set(), {}
         for va in self.order:
             x = self.insn[va]
             defs = {}
@@ -2157,11 +2186,11 @@ class Flow:
                 if self._nested(va):
                     defs = {r: d for r, d in defs.items() if not isinstance(r, tuple)}
                     defs[ALL_LOCALS] = ("unknown", va)
-                for k in self._escaped_at(va):
-                    defs[("L", k)] = ("unknown", va)
+                self.esc_points.add(va)
                 for k, (okind, otype) in self.out_by_call.get(va, {}).items():
                     if not self._nested(va):
                         defs[("L", k)] = ("out", va, okind, otype)
+                        self.esc_kept.setdefault(va, set()).add(k)
             else:
                 ops = x.operands
                 for r in self._regs(x)[1]:
@@ -2190,8 +2219,7 @@ class Flow:
                     elif base == "esp":
                         defs[ALL_LOCALS] = ("unknown", va)
                     else:
-                        for k in self._escaped_at(va):
-                            defs[("L", k)] = ("unknown", va)
+                        self.esc_points.add(va)
             self.defs[va] = defs
             for loc, d in defs.items():
                 self.all_defs.setdefault(loc, set()).add(d)
@@ -2207,9 +2235,13 @@ class Flow:
         while stack:
             b, k = stack.pop()
             vs = self.blocks[b]
+            escapes = isinstance(loc, tuple) and loc[0] == "L" and loc[1] in self.esc_by_key
             for j in range(k, -1, -1):
                 defs = self.defs[vs[j]]
-                d = defs.get(loc) or (defs.get(ALL_LOCALS) if isinstance(loc, tuple) else None)
+                if escapes and self._escaped(vs[j], loc[1]):
+                    d = ("unknown", vs[j])
+                else:
+                    d = defs.get(loc) or (defs.get(ALL_LOCALS) if isinstance(loc, tuple) else None)
                 if d:
                     found.add(d)
                     break
@@ -2242,9 +2274,8 @@ class Flow:
             if local and ("handler",) in defs:
                 # An exception can unwind from any point, so an RTL entry sees every write. A
                 # nested call that leaves the local alone only passes on values of that same set.
-                defs = (defs - {("handler",)}) | self.all_defs.get(loc, set()) | self.all_defs.get(ALL_LOCALS, set()) | {("entry",)}
-                defs = {d for d in defs if not (d[0] == "unknown" and self.insn[d[1]].mnemonic == "call"
-                                                and self._nested(d[1]) and nested_found(self, d[1], loc[1]) == [])}
+                defs = (defs - {("handler",)}) | self.all_defs_of(loc) | self.all_defs.get(ALL_LOCALS, set()) | {("entry",)}
+                defs = {d for d in defs if not (d[0] == "unknown" and local_transparent(self, d[1], loc[1]))}
             if local and defs == {("entry",)}:
                 out = [alt(None, step=f"[ebp {loc[1]:+#x}] is read before any write")]
             else:
@@ -2273,8 +2304,8 @@ class Flow:
             cast = interface_cast(self, va, loc, guard)
             if cast is not None:
                 return cast
-        if kind == "unknown" and isinstance(loc, tuple) and loc[0] == "L" and self.insn[va].mnemonic == "call" and self._nested(va):
-            got = nested_local_values(self, va, loc[1], guard)
+        if kind == "unknown" and isinstance(loc, tuple) and loc[0] == "L":
+            got = local_after_call(self, va, loc[1], guard)
             if got is not None:
                 return got
         if kind == "unknown":
@@ -2347,6 +2378,13 @@ class Flow:
         if src[0] == "field":
             owners = [a for a in self.value(src[1], va, guard) if a["kind"] != "nil"]
             if not owners or any(a["kind"] != "class" or not a["type"] for a in owners):
+                # A parameter that points to a local of every caller, such as a record passed by
+                # reference, holds there what each caller's local holds.
+                param = entry_register_of(self, src[1], va)
+                images = getattr(self, "images", [self.img])
+                got = record_field_by_callers(images, self.img, self.start, param, src[2]) if param else None
+                if got is not None:
+                    return got
                 return [alt(None, step=f"field +{src[2]:#x} at 0x{va:08x} of an object of unknown class")]
             out = []
             for owner in owners:
@@ -2374,10 +2412,14 @@ class Flow:
             return alt(None, step=f"{loc} at the start of the constructor {name}")
         cls = class_of_method(name)
         regs = ["eax", "edx", "ecx"]
-        if cls and loc == "eax":
-            return alt("class", cls, False, ("entry", "eax"), f"Self of {name}")
         params = params_of(name)
-        k = regs.index(loc) - (1 if cls else 0)
+        # A class method names the class reference it gets in eax as its first parameter.
+        class_method = bool(cls and params and params[0][1] == "System@TMetaClass")
+        if cls and loc == "eax":
+            if class_method:
+                return alt(None, step=f"eax is the class reference of the class method {name}")
+            return alt("class", cls, False, ("entry", "eax"), f"Self of {name}")
+        k = regs.index(loc) - (1 if cls and not class_method else 0)
         # Floating point and 8-byte parameters go on the stack, so every parameter before this one
         # has to be of a type the convention passes in a register.
         for mods, t in params[:k]:
@@ -2390,9 +2432,13 @@ class Flow:
         if m and "r" not in mods:
             return alt("interface", m.group(1), False, ("entry", loc), f"parameter {k + 1} of {name}, an interface {m.group(1)}")
         # A class instance is a pointer, with x for const before or after it (`const A: TClass` is px).
+        # A pointer to a record has the same code, so the name has to be a class.
         if mods in ("p", "xp", "px") and len(t) > 1:
             c = t.rsplit("@", 1)[-1]
-            return alt("class", c, False, ("entry", loc), f"parameter {k + 1} of {name}, a {c}")
+            images = getattr(self, "images", [self.img])
+            if any(c in i.classes().values() for i in images):
+                return alt("class", c, False, ("entry", loc), f"parameter {k + 1} of {name}, a {c}")
+            return alt(None, step=f"{loc} is parameter {k + 1} of {name}, a pointer to {c}")
         return alt(None, step=f"{loc} is parameter {k + 1} of {name}, not an object")
 
     def dominates(self, a, b):
@@ -2524,6 +2570,11 @@ def global_class(img, slot, images):
     return deepest, img.iat()[slot][1]
 
 
+# How deep the reading of a routine that gets a local's address runs (pointer_call_writes). Inside
+# it, local_transparent doesn't start another one.
+POINTER_ANALYSIS = [0]
+
+
 def function_flow(img, site, start=None):
     """The Flow of the function that holds site, or a string with the reason there is none. It
     tries start, the export before site and the nearest prologue."""
@@ -2590,11 +2641,28 @@ RTL_DEST_WRITES = {"LStrAsg": 4, "LStrLAsg": 4, "LStrClr": 4, "LStrFromString": 
                    "LStrFromChar": 4, "LStrFromWStr": 4, "LStrCat": 4, "LStrCat3": 4, "LStrSetLength": 4,
                    "WStrAsg": 4, "WStrLAsg": 4, "WStrClr": 4, "WStrFromLStr": 4, "WStrCat": 4, "WStrCat3": 4,
                    "UStrAsg": 4, "UStrLAsg": 4, "UStrClr": 4, "UStrCat": 4, "UStrCat3": 4, "IntfClear": 4,
-                   "IntfCopy": 4, "IntfCast": 4, "DynArrayClear": 4, "DynArrayAsg": 4, "VarClr": 16}
+                   "IntfCopy": 4, "IntfCast": 4, "DynArrayClear": 4, "DynArrayAsg": 4, "VarClr": 16,
+                   "LStrCatN": 4, "WStrCatN": 4, "UStrCatN": 4, "LStrFromPCharLen": 4, "LStrFromWChar": 4,
+                   "LStrFromWPChar": 4, "LStrFromWPCharLen": 4, "LStrFromArray": 4, "LStrFromWArray": 4,
+                   "UStrFromPCharLen": 4, "WStrFromPCharLen": 4, "DynArraySetLength": 4, "VarCopy": 16}
 # Bytes of a var parameter by its mangled type, for the types whose size the name gives.
 VAR_SIZES = {"o": 1, "c": 1, "uc": 1, "zc": 1, "b": 2, "s": 2, "us": 2, "i": 4, "ui": 4, "l": 4, "ul": 4,
              "f": 4, "j": 8, "uj": 8, "d": 8, "g": 10}
 VAR_SIZE_NAMES = ("System@AnsiString", "System@UnicodeString", "System@WideString", "System@%DelphiInterface$")
+
+
+def string_count(flow, x, va):
+    """The number of elements the string instruction at va handles: one without rep, or the
+    constant the block puts in ecx before it, or None."""
+    if not x.mnemonic.startswith("rep"):
+        return 1
+    for y in flow._block_before(va):
+        if "ecx" in flow._regs(y)[1]:
+            ops = y.operands
+            if y.mnemonic == "mov" and ops[0].type == flow.X.X86_OP_REG and ops[1].type == flow.X.X86_OP_IMM:
+                return ops[1].imm & 0xFFFFFFFF
+            return None
+    return None
 
 
 def var_param_size(images, t):
@@ -2604,6 +2672,10 @@ def var_param_size(images, t):
         return VAR_SIZES[t]
     if t.startswith(VAR_SIZE_NAMES):
         return 4
+    # A ShortString of n characters, with its length byte.
+    m = re.fullmatch(r"System@%SmallString\$iuc\$(\d+)%", t)
+    if m:
+        return int(m.group(1)) + 1
     short = t.rsplit("@", 1)[-1]
     if any(short in img.classes().values() for img in images):
         return 4
@@ -2634,11 +2706,13 @@ def call_register_use(images, name, reg):
         if "r" in mods:
             size = var_param_size(images, t)
             return ("write", size) if size else None
-        return "read" if "x" in mods and "p" not in mods else None
+        # A const parameter, or a pointer to const (px, as for a const open array), is only read.
+        return "read" if ("x" in mods and "p" not in mods) or mods.startswith("px") else None
     index = order.index(reg)
     if index < used:
         return None
-    return None if index == used else "unused"
+    # A constructor gives the object back in eax, so no hidden result follows its parameters.
+    return None if index == used and "$bctr$" not in name else "unused"
 
 
 def eax_used_after(flow, call, returns=False):
@@ -2668,22 +2742,117 @@ def eax_used_after(flow, call, returns=False):
     return False
 
 
-def entry_register_unused(img, start, reg):
+# RTL helpers that copy into a ShortString whose address comes in eax and whose capacity comes in
+# ecx (cl), so they write that many characters and the length byte.
+SHORTSTRING_COPIES = ("@System@@PStrNCpy$", "@System@@LStrToString$")
+
+
+def shortstring_destination(flow, call, va):
+    """Bytes the ShortString copy called at va writes through eax, from the capacity the block puts
+    in ecx or cl before it, or None when it is another routine or the capacity isn't a constant."""
+    if not flow.callee(call).startswith(SHORTSTRING_COPIES):
+        return None
+    for y in flow._block_before(va):
+        if "ecx" in flow._regs(y)[1]:
+            ops = y.operands
+            if y.mnemonic == "mov" and ops[0].type == flow.X.X86_OP_REG and ops[1].type == flow.X.X86_OP_IMM:
+                return (ops[1].imm & 0xFF) + 1
+            return None
+    return None
+
+
+def block_routine_use(flow, call, va, reg):
+    """How FillChar (destination in eax, count in edx) and Move (source in eax, destination in
+    edx, count in ecx) called at va use reg: the bytes they write there, "read", or None when it is
+    another routine or the count isn't a constant the block puts in the register."""
+    name = flow.callee(call)
+
+    def constant(r):
+        for y in flow._block_before(va):
+            if r in flow._regs(y)[1]:
+                ops = y.operands
+                if flow._zeroes(y):
+                    return 0
+                if y.mnemonic == "mov" and ops[0].type == flow.X.X86_OP_REG and ops[1].type == flow.X.X86_OP_IMM:
+                    return ops[1].imm & 0xFFFFFFFF
+                return None
+        return None
+    if name.startswith("@System@@FillChar$") or name.startswith("@System@FillChar$"):
+        return constant("edx") if reg == "eax" else ("read" if reg in ("edx", "ecx") else None)
+    if name.startswith("@System@Move$"):
+        if reg == "eax":
+            return "read"
+        return constant("ecx") if reg == "edx" else ("read" if reg == "ecx" else None)
+    return None
+
+
+def indirect_call_ignores(img, site, reg):
+    """Whether no target of the indirect call at site uses the value reg has when it starts, from
+    the targets vcall finds, up to 32 of them, in the files open in this run."""
+    try:
+        r = vcall(img, [i for i in Image.opened if i is not img], site, disassembler())
+    except Exception:
+        return False
+    targets = {(t[0], t[1]) for t in r.get("targets") or ()}
+    if "error" in r or not targets or len(targets) > 32:
+        return False
+    for address, module in targets:
+        owner = next((i for i in Image.opened if module_name(i) == module), None)
+        if owner is None or not entry_register_unused(owner, address, reg):
+            return False
+    return True
+
+
+def register_unused_by(flow, target, reg, depth=0):
+    """Whether the routine called at target never uses the value reg has when it starts, read in
+    its own code, which for an import thunk is the export in the file that has it."""
+    img = flow.img
+    slot = flow._thunk(target)
+    if slot is not None:
+        name = img.iat()[slot][1]
+        found = next(((im, im.export_va(name)) for im in Image.opened if im is not img and im.export_va(name)), None)
+        if not found:
+            return False
+        img, target = found
+    return entry_register_unused(img, target, reg, depth)
+
+
+def entry_register_unused(img, start, reg, depth=0):
     """Whether the function at start never uses the value reg has when it starts: no instruction
-    reads it, no call can take it and no ret gives it back."""
+    reads it, no call can take it and no ret gives it back. A direct call whose name doesn't say is
+    read the same way, two calls deep."""
     flow = function_flow(img, start, start)
     if isinstance(flow, str) or flow.start != start:
         return False
     X = flow.X
+    # The pushes right after `push ebp; mov ebp, esp` only make room for locals, which are written
+    # before they are read, so what they push isn't used.
+    room = set()
+    if flow.framed:
+        for a in sorted(flow.insn)[2:]:
+            if flow.insn[a].mnemonic != "push" or flow.insn[a].operands[0].type != X.X86_OP_REG:
+                break
+            room.add(a)
     for va, y in flow.insn.items():
+        if va in room or flow._zeroes(y):
+            continue
         regs = set()
         for o in y.operands:
             if o.type == X.X86_OP_REG and o.access & flow.cs.CS_AC_READ:
                 regs.add(REG32.get(y.reg_name(o.reg)))
             elif o.type == X.X86_OP_MEM:
                 regs |= {REG32.get(y.reg_name(r)) for r in (o.mem.base, o.mem.index) if r}
-        if y.mnemonic in ("call", "jmp") or y.mnemonic.startswith("ret"):
+        if y.mnemonic.startswith("ret"):
+            # Only eax, and edx for a 64-bit result, go back to the caller.
+            regs |= {"eax", "edx"}
+        elif y.mnemonic in ("call", "jmp"):
             regs |= {"eax", "edx", "ecx"}
+            # A call whose name or code says it doesn't take reg doesn't use it.
+            if y.mnemonic == "call" and reg in regs and ("entry",) in flow.reaching(reg, va):
+                if call_register_use([img], flow.callee(y), reg) == "unused" or (
+                        depth < 2 and y.operands and y.operands[0].type == X.X86_OP_IMM
+                        and register_unused_by(flow, y.operands[0].imm & 0xFFFFFFFF, reg, depth + 1)):
+                    regs.discard(reg)
         if reg in regs and ("entry",) in flow.reaching(reg, va):
             return False
     return True
@@ -2742,7 +2911,7 @@ def link_call(flow, push):
     return None
 
 
-def frame_writes(img, images, target, upper=(), visiting=frozenset()):
+def frame_writes(img, images, target, upper=(), visiting=frozenset(), pointer=None, kept=frozenset()):
     """The bytes of an outer frame that the nested procedure at target can write, as (offset, size,
     values) with values the alternatives of what it stores (None when unknown), or None when that
     can't be told. The outer frame is the one len(upper) + 1 levels up the static link, and upper
@@ -2754,21 +2923,40 @@ def frame_writes(img, images, target, upper=(), visiting=frozenset()):
     known: an RTL helper or a var parameter of a known size, or the static link of another nested
     procedure, which is followed in turn. Anything else, such as storing the address or passing it
     to an unknown routine, leaves it unknown. A cycle among nested procedures adds nothing new to
-    the writes already found."""
-    key = (id(img), target, upper)
+    the writes already found. With pointer, the region is the one the address in that register
+    points to when the routine starts, such as a record passed by reference, instead of a frame up
+    the chain. The address can also be kept in a local of the routine and read back, and kept
+    holds the (level, offset) of the locals up the chain that keep it, which a nested procedure
+    reads through the link. A write to one of them leaves it unknown. It can also be passed on to
+    another routine in a register, which is read the same way."""
+    key = (id(img), target, upper, pointer, kept)
     if key in visiting:
         return []
     visiting = visiting | {key}
+    off = img.to_off(target)
+    if pointer is not None and off is not None and img.data[off:off + 2] == b"\xff\x25":
+        # An import thunk: read the routine in the file that exports it.
+        slot = struct.unpack_from("<I", img.data, off + 2)[0]
+        name = img.iat().get(slot, (None, None))[1]
+        found = next(((i, i.export_va(name)) for i in Image.opened if i is not img and name and i.export_va(name)), None)
+        if not found:
+            return None
+        return frame_writes(found[0], images, found[1], upper, visiting, pointer, kept)
     inner = function_flow(img, target, target)
-    if isinstance(inner, str) or inner.start != target or not inner.framed:
+    # Only the walk up the chain needs a frame.
+    if isinstance(inner, str) or inner.start != target or (pointer is None and not inner.framed):
         return None
     if getattr(inner, "images", None) != images:
         inner.images, inner.memo = images, {}
     X = inner.X
-    stack_bytes = nested_stack_bytes(inner)
-    if stack_bytes is None:
-        return None
-    slots = (8 + stack_bytes,) + tuple(upper)
+    if pointer is None:
+        stack_bytes = nested_stack_bytes(inner)
+        if stack_bytes is None:
+            return None
+        slots = (8 + stack_bytes,) + tuple(upper)
+    else:
+        # The region is one level up, with no link to reach it through.
+        slots = (None,)
     dist = len(slots)
     memo = {}
 
@@ -2777,8 +2965,24 @@ def frame_writes(img, images, target, upper=(), visiting=frozenset()):
             return {("anc", 0, 0)}
         if src[0] == "reg":
             return values(src[1], at, depth + 1)
-        if src[0] == "local":
-            return {("anc", 1, 0)} if src[1] == slots[0] else {None}
+        if src[0] == "local" and src[1] == slots[0]:
+            return {("anc", 1, 0)}
+        if src[0] == "local" and src[1] < 0:
+            # A local of this routine that the address was kept in. A call to a nested procedure
+            # leaves it alone, which write() makes sure of for the locals that keep it.
+            if depth > 40:
+                return {"?"}
+            out = set()
+            for d in inner.reaching(("L", src[1]), at):
+                if d[0] == "mov":
+                    out |= from_source(d[2], d[1], depth + 1)
+                elif d[0] == "unknown" and d[1] in child_calls:
+                    out |= from_source(src, d[1], depth + 1)
+                elif d[0] == "unknown" and src[1] in own_kept:
+                    out.add("?")
+                else:
+                    out.add(None)
+            return out
         if src[0] == "field":
             out = set()
             for v in values(src[1], at, depth + 1):
@@ -2786,6 +2990,8 @@ def frame_writes(img, images, target, upper=(), visiting=frozenset()):
                     out.add("?")
                 elif v and 1 <= v[1] < dist and v[2] + src[2] == slots[v[1]]:
                     out.add(("anc", v[1] + 1, 0))
+                elif v and (v[1], v[2] + src[2]) in kept:
+                    out.add(("anc", dist, 0))
                 else:
                     out.add(None)
             return out
@@ -2801,7 +3007,9 @@ def frame_writes(img, images, target, upper=(), visiting=frozenset()):
         memo[(reg, at)] = {"?"}
         out = set()
         for d in inner.reaching(reg, at):
-            if d[0] in ("entry", "nil", "handler"):
+            if d == ("entry",) and reg == pointer:
+                out.add(("anc", 1, 0))
+            elif d[0] in ("entry", "nil", "handler"):
                 out.add(None)
             elif d[0] == "mov":
                 out |= from_source(d[2], d[1], depth)
@@ -2831,11 +3039,42 @@ def frame_writes(img, images, target, upper=(), visiting=frozenset()):
         return any(v is not None for v in vals)
 
     writes = []
+    spilled, own_links = False, False
+    # The calls to procedures nested in this one, which get its frame as their link, and the locals
+    # of this routine that keep the address of the region.
+    child_calls, own_kept = set(), set()
+    for va, y in inner.insn.items():
+        if y.mnemonic == "push" and y.op_str == "ebp" and va != target:
+            link = link_call(inner, va)
+            if link is not None:
+                child_calls.add(link.address)
+
+    def spill(y, va):
+        """The offset of the local that `mov [ebp + k], reg` at va keeps the region's address in."""
+        ops = y.operands
+        if (y.mnemonic == "mov" and len(ops) == 2 and ops[0].type == X.X86_OP_MEM and ops[1].type == X.X86_OP_REG
+                and not ops[0].mem.index and ops[0].mem.base and y.reg_name(ops[0].mem.base) == "ebp"
+                and ops[0].mem.disp < 0 and ops[0].size == 4
+                and values(REG32.get(y.reg_name(ops[1].reg)), va) == {("anc", dist, 0)}):
+            return ops[0].mem.disp
+        return None
+
+    for va, y in sorted(inner.insn.items()):
+        k = spill(y, va)
+        if k is not None:
+            own_kept.add(k)
 
     def write(level, offset, size, stored):
         """A write of size bytes at offset in the frame `level` up the chain."""
+        if any(lv == level and offset < k + 4 and offset + size > k for lv, k in kept) or (
+                level == 0 and any(offset < k + 4 and offset + size > k for k in own_kept)):
+            # It would put something else where the address of the region is kept.
+            if not (level == 0 and stored == "region"):
+                return False
         if level == dist:
             writes.append((offset, size, stored))
+            return True
+        if slots[level] is None:
             return True
         # Writing the link of a frame in between would send the chain elsewhere.
         return not (offset < slots[level] + 4 and offset + size > slots[level])
@@ -2858,13 +3097,22 @@ def frame_writes(img, images, target, upper=(), visiting=frozenset()):
                 base = y.reg_name(o.mem.base)
                 writes_here = bool(o.access & inner.cs.CS_AC_WRITE)
                 if base == "ebp":
-                    if writes_here and not write(0, o.mem.disp, o.size, None):
+                    kept_here = "region" if spill(y, va) is not None else None
+                    if writes_here and not write(0, o.mem.disp, o.size, kept_here):
                         return None
                     continue
                 if REG32.get(base) not in TRACKED:
                     continue
                 for v in values(REG32.get(base), va):
                     if v is None:
+                        continue
+                    if string_op and v != "?" and not o.mem.index:
+                        if not writes_here:
+                            continue
+                        # rep movs and rep stos write ecx elements, a count the block sets.
+                        count = string_count(inner, y, va)
+                        if count is None or not write(v[1], v[2] + o.mem.disp, count * o.size, None):
+                            return None
                         continue
                     if v == "?" or o.mem.index or string_op:
                         if writes_here or v != "?":
@@ -2894,6 +3142,12 @@ def frame_writes(img, images, target, upper=(), visiting=frozenset()):
                 if y.mnemonic in ("cmp", "test", "push"):
                     continue
                 if y.mnemonic == "mov" and k == 1 and ops[0].type == X.X86_OP_REG:
+                    continue
+                if (y.mnemonic == "mov" and k == 1 and ops[0].type == X.X86_OP_MEM and not ops[0].mem.index
+                        and ops[0].mem.base and y.reg_name(ops[0].mem.base) == "ebp" and ops[0].mem.disp < 0
+                        and ops[0].size == 4 and values(reg, va) == {("anc", dist, 0)}):
+                    # Kept in a local of this routine and read back through it (from_source).
+                    spilled = True
                     continue
                 if (y.mnemonic in ("add", "sub") and k == 0 and len(ops) == 2 and ops[1].type == X.X86_OP_IMM):
                     continue
@@ -2927,8 +3181,13 @@ def frame_writes(img, images, target, upper=(), visiting=frozenset()):
             callee = call.operands[0].imm & 0xFFFFFFFF
             if v[2] != 0 or inner.callee(call):
                 return None
+            own_links = own_links or v[1] == 0
             if v[1] <= dist:
-                sub = frame_writes(img, images, callee, slots[v[1]:dist], visiting)
+                # The callee's level 1 is level v[1] here, so the locals that keep the address move with it.
+                below = {(e - v[1] + 1, k) for e, k in kept if e >= v[1]}
+                if v[1] == 0:
+                    below |= {(1, k) for k in own_kept}
+                sub = frame_writes(img, images, callee, slots[v[1]:dist], visiting, kept=frozenset(below))
                 if sub is None:
                     return None
                 # An address the callee leaves in eax only matters if this procedure uses it, and
@@ -2945,13 +3204,51 @@ def frame_writes(img, images, target, upper=(), visiting=frozenset()):
                 vals = values(reg, va)
                 if not risky(vals):
                     continue
-                if "?" in vals or not ops or ops[0].type != X.X86_OP_IMM:
+                if "?" in vals or not ops:
                     return None
+                if ops[0].type != X.X86_OP_IMM:
+                    # A call through a table only gets the address if one of its targets uses reg.
+                    if indirect_call_ignores(img, va, reg):
+                        continue
+                    return None
+                counted = shortstring_destination(inner, y, va) if reg == "eax" else None
+                block = block_routine_use(inner, y, va, reg)
+                if block == "read":
+                    continue
+                if block is not None:
+                    counted = block
+                if counted is not None:
+                    for v in vals:
+                        if v and not write(v[1], v[2], counted, None):
+                            return None
+                    continue
                 use = call_register_use(images, inner.callee(y), reg)
-                if use is None and not inner.callee(y) and entry_register_unused(img, ops[0].imm & 0xFFFFFFFF, reg):
+                if use is None and register_unused_by(inner, ops[0].imm & 0xFFFFFFFF, reg):
                     use = "unused"
-                if use is None or any(v[1] == 0 for v in vals if v):
+                if use in ("read", "unused"):
+                    continue
+                if any(v[1] == 0 for v in vals if v):
                     return None
+                if use is None or (use not in ("read", "unused") and use[1] is None):
+                    # The routine gets the address of the region itself: read it the same way,
+                    # except an RTL helper outside the lists, whose code is too general to follow.
+                    if len(vals) != 1 or next(iter(vals))[1] != dist:
+                        return None
+                    (v,) = vals
+                    sub = None
+                    if not inner.callee(y).startswith("@System@@"):
+                        sub = frame_writes(img, images, ops[0].imm & 0xFFFFFFFF, (), visiting, pointer=reg)
+                    if sub is not None and any(w[0] == "eax" for w in sub) and eax_used_after(inner, va):
+                        sub = None
+                    if sub is None:
+                        if pointer is not None:
+                            return None
+                        # In a frame, the routine can only reach the variable the address is in,
+                        # from there to the next variable (nested_found bounds it).
+                        writes.append(("escape", v[2]))
+                        continue
+                    writes.extend((v[2] + w[0], w[1], None) for w in sub if w[0] != "eax")
+                    continue
                 if use == "read" or use == "unused":
                     continue
                 for v in vals:
@@ -2970,6 +3267,34 @@ def frame_writes(img, images, target, upper=(), visiting=frozenset()):
     return writes
 
 
+def pointer_call_writes(flow, call, reg):
+    """The bytes the routine called at call can write through the address of a local of flow's
+    function that it gets in reg, as (offset, size) from that address, or None when that can't be
+    told (frame_writes with pointer). An address it leaves in eax only counts when the code right
+    after the call reads eax before writing it."""
+    x = flow.insn[call]
+    if not x.operands or x.operands[0].type != flow.X.X86_OP_IMM:
+        return None
+    POINTER_ANALYSIS[0] += 1
+    try:
+        writes = frame_writes(flow.img, [flow.img], x.operands[0].imm & 0xFFFFFFFF, pointer=reg)
+    finally:
+        POINTER_ANALYSIS[0] -= 1
+    if writes is None:
+        return None
+    if any(w[0] == "eax" for w in writes):
+        vs = flow.blocks[flow.block_of[call]]
+        for a in vs[vs.index(call) + 1:]:
+            reads, written = flow._regs(flow.insn[a])
+            if "eax" in reads:
+                return None
+            if "eax" in written:
+                break
+        else:
+            return None
+    return [(w[0], w[1]) for w in writes if w[0] != "eax"]
+
+
 def nested_found(flow, call, offset):
     """The values the nested procedure called at call stores in the local [ebp + offset] of flow's
     function, [] when it leaves the local alone, or None when that can't be told (frame_writes)
@@ -2986,10 +3311,20 @@ def nested_found(flow, call, offset):
     writes = frame_writes(flow.img, images, target)
     if writes is None or (any(w[0] == "eax" for w in writes) and eax_used_after(flow, call)):
         return None
+    # An address handed to a routine that can't be read reaches at most the next variable the
+    # compiler finalizes, the same bound the escape of a lea gets in the flow.
+    escapes = [w[1] for w in writes if w[0] == "escape"]
+    if escapes:
+        starts = sorted(flow._whole_vars()) if flow.framed else []
+        for start in escapes:
+            top = next((s for s in starts if s > start), 0 if start < 0 else float("inf"))
+            if start < offset + 4 and offset < top:
+                return None
     found = []
-    for start, size, stored in writes:
-        if start == "eax":
+    for w in writes:
+        if w[0] in ("eax", "escape"):
             continue
+        start, size, stored = w
         if start < offset + 4 and start + size > offset:
             if start != offset or size != 4 or stored is None:
                 return None
@@ -2998,14 +3333,50 @@ def nested_found(flow, call, offset):
     return found
 
 
-def nested_local_values(flow, call, offset, guard):
-    """The values the local [ebp + offset] of flow's function can hold after the nested procedure
-    called at call returns: the values it had before the call plus those the procedure, or a nested
-    procedure it hands the frame to, stores there (nested_found), or None when that can't be told.
-    The values before come through every nested call that leaves the local alone, so a loop of such
-    calls adds nothing."""
-    found = nested_found(flow, call, offset)
-    if found is None:
+def local_transparent(flow, at, offset):
+    """Whether the instruction at `at`, which the flow counts as a possible write to the local
+    [ebp + offset], leaves it alone. A nested procedure must not write it (nested_found). Every
+    escape that reaches `at` must come from an address handed to a routine that neither keeps it
+    nor passes it where it can't be followed (pointer_call_writes), and the call that gets it must
+    not write the local. A known write by the call itself, or a var parameter it fills, counts."""
+    x = flow.insn[at]
+    if offset in flow.call_writes.get(at, {}) or offset in flow.out_by_call.get(at, {}):
+        return False
+    if x.mnemonic == "call" and flow._nested(at) and nested_found(flow, at, offset) != []:
+        return False
+    cache = flow.__dict__.setdefault("_escape_reads", {})
+    for lea in flow.escapes_at(at, offset):
+        use = flow.escape_uses.get(lea)
+        if use is None:
+            return False
+        call, reg, d = use
+        if call not in cache:
+            if POINTER_ANALYSIS[0]:
+                # Inside another such reading, a new one could start a chain without end.
+                return False
+            cache[call] = pointer_call_writes(flow, call, reg)
+        writes = cache[call]
+        if writes is None:
+            return False
+        if call == at and any(d + start < offset + 4 and offset < d + start + size for start, size in writes):
+            return False
+    return True
+
+
+def local_after_call(flow, call, offset, guard):
+    """The values the local [ebp + offset] can hold after the call at call: those it had before
+    plus what a nested procedure stores there (nested_found), walking back through every write
+    that leaves it alone (local_transparent), so a loop of such calls adds nothing. None when the
+    call can change it in a way that can't be told."""
+    if flow.insn[call].mnemonic == "call" and flow._nested(call):
+        found = nested_found(flow, call, offset)
+        if found is None:
+            return None
+        if flow._escaped(call, offset) and not local_transparent(flow, call, offset):
+            return None
+    elif local_transparent(flow, call, offset):
+        found = []
+    else:
         return None
     loc = ("L", offset)
     # Its own key, apart from the value() keys, stops a cycle between nested calls that write.
@@ -3020,8 +3391,7 @@ def nested_local_values(flow, call, offset, guard):
             defs = None
             break
         for d in reach:
-            if (d[0] == "unknown" and flow.insn[d[1]].mnemonic == "call" and flow._nested(d[1])
-                    and nested_found(flow, d[1], offset) == []):
+            if d[0] == "unknown" and local_transparent(flow, d[1], offset):
                 if d[1] not in seen:
                     seen.add(d[1])
                     pending.append(d[1])
@@ -3045,14 +3415,26 @@ def nested_local_values(flow, call, offset, guard):
             out.append(a)
     return out or [alt("nil")]
 
+
 CALLERS = {}
 CALLERS_ACTIVE = set()
 MAX_CALLERS = 64
 
 
+CALLERS_OF = {}
+
+
 def callers_of(img, start):
     """Byte-scan candidates for direct calls and jumps to start, and whether a relocated pointer to
     it exists. Such a pointer means it can also be reached through a table or a callback."""
+    key = (img, start)
+    if key not in CALLERS_OF:
+        CALLERS_OF[key] = _callers_of(img, start)
+    sites, pointed = CALLERS_OF[key]
+    return list(sites), pointed
+
+
+def _callers_of(img, start):
     data, sites = img.data, []
     for begin, size, va0 in img.code_ranges():
         for m in re.finditer(rb"[\xe8\xe9]", data[begin:begin + size - 4]):
@@ -3118,6 +3500,132 @@ def callers_values(images, img, start, loc):
         CALLERS_ACTIVE.discard(key)
     CALLERS[key] = result
     return result
+
+
+def entry_register_of(flow, reg, va):
+    """The register parameter (eax, edx or ecx) whose value reg holds at va on every path, through
+    moves between registers and locals of the function, or None."""
+    seen = set()
+
+    def zeroing_xchg(at):
+        """Whether at is the xchg that ends the prologue loop zeroing the locals with ecx."""
+        y = flow.insn[at]
+        if y.mnemonic != "xchg" or "ecx" not in y.op_str:
+            return False
+        prev = max((a for a in flow.insn if a < at), default=None)
+        jump = flow.insn[prev] if prev is not None else None
+        return (jump is not None and jump.mnemonic == "jne" and jump.operands[0].type == flow.X.X86_OP_IMM
+                and jump.operands[0].imm < at)
+
+    class Unknown(Exception):
+        pass
+
+    def back(loc, at):
+        """The registers whose value at the start reaches loc at `at`. A point seen before adds
+        nothing, since a loop only passes on values that came in some other way."""
+        if (loc, at) in seen:
+            return set()
+        if len(seen) > 80:
+            raise Unknown
+        seen.add((loc, at))
+        found = set()
+        defs = flow.reaching(loc, at)
+        local = isinstance(loc, tuple)
+        if local and ("handler",) in defs:
+            # From an exception handler, every write of the function can reach, as in value().
+            defs = (defs - {("handler",)}) | flow.all_defs_of(loc) | flow.all_defs.get(ALL_LOCALS, set())
+        for d in defs:
+            if d == ("entry",) and loc in ("eax", "edx", "ecx"):
+                found.add(loc)
+            elif d[0] == "mov" and d[2][0] == "reg":
+                found |= back(d[2][1], d[1])
+            elif d[0] == "mov" and d[2][0] == "local":
+                found |= back(("L", d[2][1]), d[1])
+            elif d[0] == "unknown" and zeroing_xchg(d[1]):
+                # It gives ecx back to a register, and leaves the counter, zero, in the local.
+                if not local:
+                    found.add("ecx")
+            elif local and d[0] == "unknown" and local_transparent(flow, d[1], loc[1]):
+                found |= back(loc, d[1])
+            elif local and d == ("entry",):
+                continue
+            else:
+                raise Unknown
+        return found
+
+    try:
+        found = back(reg, va)
+    except Unknown:
+        return None
+    return found.pop() if len(found) == 1 else None
+
+
+RECORD_FIELDS = {}
+
+
+def record_field_by_callers(images, img, start, reg, disp):
+    """The values at [reg + disp] when the function at start begins, where every caller passes in
+    reg the address of one of its own locals (lea reg, [ebp + d]): what each caller's local at
+    d + disp holds before the call. None when some caller does something else, the function's
+    address is taken, or there are no callers. Callers in other files reach it through their
+    import of its name. The answer depends only on the files, so it is kept. A question that comes
+    back to itself through the callers gets None."""
+    key = (img, start, reg, disp, tuple(images))
+    if key not in RECORD_FIELDS:
+        RECORD_FIELDS[key] = None
+        RECORD_FIELDS[key] = _record_field_by_callers(images, img, start, reg, disp)
+    got = RECORD_FIELDS[key]
+    return None if got is None else list(got)
+
+
+def _record_field_by_callers(images, img, start, reg, disp):
+    name = img.export_name(start)
+    sites, pointed = callers_of(img, start)
+    if pointed:
+        return None
+    calls = [(img, s) for s in sites]
+    for other in images:
+        if other is img or not name:
+            continue
+        for slot, (_dll, imported) in other.iat().items():
+            if imported != name:
+                continue
+            packed = struct.pack("<I", slot)
+            for thunk in [other.to_va(m.start()) for m in re.finditer(re.escape(b"\xff\x25" + packed), other.data)]:
+                if thunk is None:
+                    continue
+                more, pointed = callers_of(other, thunk)
+                if pointed:
+                    return None
+                calls += [(other, s) for s in more]
+            calls += [(other, other.to_va(m.start())) for m in re.finditer(re.escape(b"\xff\x15" + packed), other.data)]
+    if not calls or len(calls) > MAX_CALLERS:
+        return None
+    out = []
+    for owner, site in calls:
+        flow = function_flow(owner, site)
+        if isinstance(flow, str):
+            if inside_an_instruction(owner, site):
+                continue
+            return None
+        x = flow.insn.get(site)
+        if x is None or x.mnemonic != "call":
+            continue
+        if getattr(flow, "images", None) != images:
+            flow.images, flow.memo = images, {}
+        offsets = set()
+        for d in flow.reaching(reg, site):
+            y = flow.insn.get(d[1]) if d[0] == "unknown" else None
+            if (y is None or y.mnemonic != "lea" or y.operands[1].mem.index or not y.operands[1].mem.base
+                    or y.reg_name(y.operands[1].mem.base) != "ebp"):
+                return None
+            offsets.add(y.operands[1].mem.disp)
+        if len(offsets) != 1 or not flow.framed:
+            return None
+        local = offsets.pop() + disp
+        out += [dict(a, steps=[f"[{reg} + {disp:#x}] at the start of 0x{start:08x} is [ebp {local:+#x}] of the caller "
+                               f"at 0x{site:08x}"] + a["steps"]) for a in flow.value(("L", local), site)]
+    return out or None
 
 
 def follow_stub(img, va):

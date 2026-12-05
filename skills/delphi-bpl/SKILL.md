@@ -148,6 +148,17 @@ Read only the file that matches the problem. Each one is self-contained.
    be a reference (a setcc, an 8- or 16-bit value, a bit count, a shifted or multiplied constant,
    or a code address that isn't a class).
 
+   A field of a record the function gets by reference, a parameter that every caller fills with the
+   address of one of its own locals (`lea eax, [ebp - X]`), holds what that local holds in each
+   caller before the call. When the caller hands the address of the record to another routine
+   first, that routine is read too. The field keeps its value when the routine only reads the record
+   or writes other bytes of it, directly, through FillChar or Move with a constant count, through
+   `rep movs` with a constant `ecx`, or through a var parameter of known size such as a
+   `ShortString[N]` (N + 1 bytes). A routine that keeps the address in a local or hands it on in a
+   register is followed through it. Writing the field, storing the address anywhere else, or
+   passing it to a routine whose code isn't in the given files leaves the field open. An import is
+   read in the package that exports it, so pass that package with `--with`.
+
    A call on an interface pointer (`mov ebx, [eax]; call dword [ebx + 0x74]`) doesn't use the class
    VMT. Its slot holds a stub that adjusts `Self` and jumps to the method (`add eax, -0x1c; jmp
    Method`, or `add dword [esp+4], -0x18; jmp Method` for a stdcall method), and the tables of all
@@ -318,7 +329,11 @@ with a literal can be read statically wherever a method reads it.
   recognize the argument by its content. A prologue that zeroes many locals uses `ecx` as the loop
   counter (`push ecx; mov ecx, N; push 0; push 0; dec ecx; jne; xchg [ebp - 4], ecx`). The `xchg`
   puts the caller's `ecx` back, so when you trace a parameter back to the entry, stop there instead
-  of reading `mov ecx, N` as its value.
+  of reading `mov ecx, N` as its value. A class method gets the class reference in `eax`, and its
+  mangled name lists it as the first parameter (`$qqrp17System@TMetaClass...`), so the parameters
+  after it start in `edx`. A constructor takes the class in `eax` and the allocation flag in `dl`,
+  and unlike a function it has no hidden result after its parameters. A few `push ecx` right after
+  `mov ebp, esp` only make room for locals and don't pass `ecx` on.
 - **Strings.** An AnsiString literal has a `-1` reference count and a 32-bit length right before the
   first character, and code points at that character. A UnicodeString literal (Delphi 2009 and later)
   is UTF-16 with the same layout plus a code page and element size. ShortString constants and RTTI
@@ -360,7 +375,10 @@ with a literal can be read statically wherever a method reads it.
   a local, a call to a nested procedure in between may have changed it along any of these paths.
   `bpl-xref vcall` follows them and keeps the local when no procedure in the chain writes it. A
   positive offset from the same pointer is a stack parameter of the enclosing function, with
-  `[parent + 8]` the last one pushed.
+  `[parent + 8]` the last one pushed. When a nested procedure hands the address of a parent local to
+  a routine that can't be read, that routine can write from there up to the next variable the
+  compiler finalizes (the clears in the parent's finally block), so a local above that variable
+  keeps its value.
 - **Object fields** are offsets from Self (`[eax + 0x480]`). Ghidra may type Self as a pointer and
   scale the offset, so `(ushort *)p + 0x240` is byte offset `0x480`. Getter and setter exports
   (`GetFoo`/`SetFoo`) are a cheap way to map offsets to field names: decompile a few and read the

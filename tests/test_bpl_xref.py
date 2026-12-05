@@ -822,6 +822,247 @@ def build_vcall(path, regression=False, unknown=False, recursive_nested=None, ar
             "drive_c": funcs["DriveC"]}
 
 
+# The routines Caller can hand the address of its record to, before Use reads the field at +8.
+RECORD_MODES = ("plain", "reader", "writer", "other-field", "fill-short", "fill-long", "movs-short",
+                "movs-long", "shortstring", "const-pointer", "unknown", "keeps", "kept", "kept-writer",
+                "passed-on", "passed-on-writer", "constructor", "indirect", "reserve", "export", "export-writer",
+                "export-missing", "use-local", "use-xchg", "use-handler")
+# The modes whose run opens the package that exports Clear and Wipe.
+RECORD_WITH_CORE = ("export", "export-writer")
+
+
+def build_record(path, mode):
+    """Write a fixture where Caller stores a new TDog in the field +8 of a record on its stack and
+    hands the record's address in eax to Use, an unnamed function that calls slot 0 on that field,
+    and return the addresses. Before that, Caller hands the address to Step, which, by mode:
+    "plain" isn't called, "reader" only reads the field, "writer" stores a new TCar in it,
+    "other-field" stores the TCar at +0x10, "fill-short" and "fill-long" call FillChar for 8 and
+    0x10 bytes, "movs-short" and "movs-long" copy 2 and 3 dwords there with rep movsd, "shortstring"
+    passes it to an import that takes a var ShortString[2], "const-pointer" to one that takes a
+    pointer to const, "unknown" to an import whose parameters the name doesn't give, and "keeps"
+    stores it in a global. With "kept" and "kept-writer", Step keeps it in a local of its own and
+    clears +0x10 or +8 through what it reads back, and with "passed-on" and "passed-on-writer" it
+    hands it in eax to Inner, which clears one of them. The address stays only in ecx while Step
+    calls the imported constructor of TBox ("constructor") or slot 0 of a new TDog ("indirect"),
+    which with "reserve" pushes ecx only to make room for a local. With "export", "export-writer" and
+    "export-missing", Step calls the import Clear or Wipe, which build_core writes and which clear
+    +0x10 or +8. With "use-local", Use keeps its parameter in a local and reads it back, with
+    "use-xchg" it gets the record in ecx and runs the prologue loop that zeroes locals, ending in
+    `xchg [ebp - 4], ecx`, and with "use-handler" it reads the local after a try block, where the
+    exception handler leads too. TDog.Make is a class method that calls slot 0 on its TCar
+    parameter in edx, and TDog.Kind one that calls slot 0 on the class reference in eax."""
+    data = Section(DATA_RVA)
+    text = Section(TEXT_RVA)
+    text.pad_to(0x10)
+    imported = ["@System@@FillChar$qqrpvi4Char", "@Ucore@Fill$qqrr26System@%SmallString$iuc$2%",
+                "@Ucore@Peek$qqrpxv", "@Ucore@Grab$qqrv", "@Ucore@Clear$qqrpv", "@Ucore@Wipe$qqrpv",
+                "@Ucore@TBox@$bctr$qqrv"]
+    imp_rva, imp_size, slots = imports(data, "core.bpl", imported)
+    thunks = {}
+    for name in imported:
+        text.align(4, b"\xcc")
+        thunks[name] = text.put(b"\xff\x25")
+        text.ptr(slots[name])
+
+    def call(target):
+        text.put(b"\xe8" + struct.pack("<i", target - (text.va + 5)))
+
+    funcs = {}
+    for name in ("SpeakD", "DriveC", "DogCreate", "CarCreate"):
+        text.align(16, b"\xcc")
+        # With "reserve", push ecx and pop ecx make room for a local, as a method with one does.
+        funcs[name] = text.put(b"\x55\x8b\xec" + (b"\x51\x59" if name == "SpeakD" and mode == "reserve" else b"") + b"\x5d\xc3")
+    _, dog_cell = vmt(data, "TDog", virtuals=[funcs["SpeakD"]])
+    _, car_cell = vmt(data, "TCar", virtuals=[funcs["DriveC"]])
+    data.align()
+    source = data.put(b"\0" * 16)
+
+    inner = None
+    if mode.startswith("passed-on"):
+        text.align(16, b"\xcc")
+        inner = text.put(b"\x55\x8b\xec\xc7\x40" + (b"\x08" if mode == "passed-on-writer" else b"\x10")
+                         + b"\x00\x00\x00\x00\x5d\xc3")      # mov dword [eax + d], 0
+    text.align(16, b"\xcc")
+    step = text.put(b"\x55\x8b\xec")
+    if mode.startswith("kept"):
+        text.put(b"\x51\x89\x45\xfc\x8b\x55\xfc\xc7\x42")   # push ecx; mov [ebp - 4], eax; mov edx, [ebp - 4]
+        text.put((b"\x08" if mode == "kept-writer" else b"\x10") + b"\x00\x00\x00\x00\x59")  # mov dword [edx + d], 0; pop ecx
+    elif inner:
+        call(inner)
+    elif mode == "constructor":
+        text.put(b"\x8b\xc8\xb2\x01\xa1")                    # mov ecx, eax; mov dl, 1; mov eax, [cell]
+        text.ptr(car_cell)
+        call(thunks["@Ucore@TBox@$bctr$qqrv"])
+    elif mode in ("indirect", "reserve"):
+        text.put(b"\x53\x8b\xd8\xb2\x01\xa1")                # push ebx; mov ebx, eax; mov dl, 1; mov eax, [cell]
+        text.ptr(dog_cell)
+        call(funcs["DogCreate"])
+        text.put(b"\x8b\xcb\x8b\x10\xff\x12\x5b")              # mov ecx, ebx; mov edx, [eax]; call [edx]; pop ebx
+    elif mode.startswith("export"):
+        call(thunks["@Ucore@Wipe$qqrpv" if mode == "export-writer" else "@Ucore@Clear$qqrpv"])
+    elif mode == "reader":
+        text.put(b"\x8b\x50\x08")                               # mov edx, [eax + 8]
+    elif mode in ("writer", "other-field"):
+        text.put(b"\x53\x8b\xd8\xb2\x01\xa1")                   # push ebx; mov ebx, eax; mov dl, 1; mov eax, [cell]
+        text.ptr(car_cell)
+        call(funcs["CarCreate"])
+        text.put(b"\x89\x43" + (b"\x08" if mode == "writer" else b"\x10") + b"\x5b")  # mov [ebx + d], eax; pop ebx
+    elif mode in ("fill-short", "fill-long"):
+        text.put(b"\xba" + struct.pack("<I", 8 if mode == "fill-short" else 0x10) + b"\x33\xc9")  # mov edx, n; xor ecx, ecx
+        call(thunks["@System@@FillChar$qqrpvi4Char"])
+    elif mode in ("movs-short", "movs-long"):
+        text.put(b"\x56\x57\x8b\xf8\xbe")                       # push esi; push edi; mov edi, eax; mov esi, source
+        text.ptr(source)
+        text.put(b"\xb9" + struct.pack("<I", 2 if mode == "movs-short" else 3) + b"\xf3\xa5\x5f\x5e")  # mov ecx, n; rep movsd
+    elif mode == "shortstring":
+        call(thunks["@Ucore@Fill$qqrr26System@%SmallString$iuc$2%"])
+    elif mode == "const-pointer":
+        call(thunks["@Ucore@Peek$qqrpxv"])
+    elif mode == "unknown":
+        call(thunks["@Ucore@Grab$qqrv"])
+    elif mode == "keeps":
+        text.put(b"\xa3")                                       # mov [global], eax
+        text.ptr(data.u32(0))
+    text.put(b"\x5d\xc3")
+
+    text.align(16, b"\xcc")
+    use = text.put(b"\x55\x8b\xec")
+    if mode == "use-local":
+        text.put(b"\x51\x89\x45\xfc\x8b\x45\xfc")              # push ecx; mov [ebp - 4], eax; mov eax, [ebp - 4]
+    elif mode == "use-xchg":
+        text.put(b"\x51\xb9\x02\x00\x00\x00")                # push ecx; mov ecx, 2
+        text.put(b"\x6a\x00\x6a\x00\x49\x75\xf9")             # push 0; push 0; dec ecx; jne back
+        text.put(b"\x87\x4d\xfc\x8b\xc1")                    # xchg [ebp - 4], ecx; mov eax, ecx
+    elif mode == "use-handler":
+        text.put(b"\x51\x89\x45\xfc\x33\xc0\x55\x68")          # push ecx; mov [ebp - 4], eax; xor eax, eax; push ebp; push handler
+        handler_at = len(text.buf)
+        text.ptr(0xFFFFFFFF)
+        text.put(b"\x64\xff\x30\x64\x89\x20")                # push fs:[eax]; mov fs:[eax], esp
+        text.put(b"\x33\xc0\x5a\x59\x59\x64\x89\x10\xeb\x02")  # close the frame; jmp past the handler
+        struct.pack_into("<I", text.buf, handler_at, text.va)
+        text.put(b"\xeb\x00\x8b\x45\xfc")                    # the handler jumps on; mov eax, [ebp - 4]
+    text.put(b"\x8b\x40\x08\x8b\x10")                       # mov eax, [eax + 8]; mov edx, [eax]
+    site = text.put(b"\xff\x12")
+    text.put(b"\x8b\xe5\x5d\xc3")                          # mov esp, ebp; pop ebp; ret
+
+    text.align(16, b"\xcc")
+    make = text.put(b"\x55\x8b\xec\x8b\xc2\x8b\x10")         # mov eax, edx; mov edx, [eax]
+    site_param = text.put(b"\xff\x12")
+    text.put(b"\x5d\xc3")
+    text.align(16, b"\xcc")
+    kind = text.put(b"\x55\x8b\xec\x8b\x10")                 # mov edx, [eax]
+    site_class = text.put(b"\xff\x12")
+    text.put(b"\x5d\xc3")
+
+    text.align(16, b"\xcc")
+    caller = text.put(b"\x55\x8b\xec\x83\xec\x40\xb2\x01\xa1")  # sub esp, 0x40; mov dl, 1; mov eax, [cell]
+    text.ptr(dog_cell)
+    call(funcs["DogCreate"])
+    text.put(b"\x89\x45\xe8")                                   # mov [ebp - 0x18], eax, the field +8 of [ebp - 0x20]
+    if mode != "plain" and not mode.startswith("use-"):
+        text.put(b"\x8d\x45\xe0")                               # lea eax, [ebp - 0x20]
+        call(step)
+    text.put(b"\x8d\x4d\xe0" if mode == "use-xchg" else b"\x8d\x45\xe0")  # lea ecx or eax, [ebp - 0x20]
+    call(use)
+    text.put(b"\x8b\xe5\x5d\xc3")
+
+    names = {"@Urecord@TDog@Speak$qqrv": funcs["SpeakD"], "@Urecord@TCar@Drive$qqrv": funcs["DriveC"],
+             "@Urecord@TDog@$bctr$qqrv": funcs["DogCreate"], "@Urecord@TCar@$bctr$qqrv": funcs["CarCreate"],
+             "@Urecord@Caller$qqrv": caller,
+             "@Urecord@TDog@Make$qqrp17System@TMetaClassp12Urecord@TCar": make,
+             "@Urecord@TDog@Kind$qqrp17System@TMetaClass": kind}
+    dirs = {0: exports(data, "record.bpl", names), 1: (imp_rva, imp_size)}
+    reloc = relocations(text.relocs + data.relocs)
+    dirs[5] = (RELOC_RVA, len(reloc))
+    write_pe(path, [(b".text", TEXT_RVA, bytes(text.buf), 0x60000020),
+                    (b".data", DATA_RVA, bytes(data.buf), 0xC0000040),
+                    (b".reloc", RELOC_RVA, reloc, 0x42000040)], dirs, dll=True)
+    return {"site": site, "site_param": site_param, "site_class": site_class,
+            "speak_d": funcs["SpeakD"], "drive_c": funcs["DriveC"]}
+
+
+def build_core(path):
+    """Write the package that exports Clear and Wipe, which clear the dword at +0x10 and at +8 of
+    the record whose address comes in eax."""
+    data = Section(DATA_RVA)
+    text = Section(TEXT_RVA)
+    text.pad_to(0x10)
+    clear = text.put(b"\x55\x8b\xec\xc7\x40\x10\x00\x00\x00\x00\x5d\xc3")  # mov dword [eax + 0x10], 0
+    text.align(16, b"\xcc")
+    wipe = text.put(b"\x55\x8b\xec\xc7\x40\x08\x00\x00\x00\x00\x5d\xc3")   # mov dword [eax + 8], 0
+    dirs = {0: exports(data, "core.bpl", {"@Ucore@Clear$qqrpv": clear, "@Ucore@Wipe$qqrpv": wipe})}
+    reloc = relocations(text.relocs + data.relocs)
+    dirs[5] = (RELOC_RVA, len(reloc))
+    write_pe(path, [(b".text", TEXT_RVA, bytes(text.buf), 0x60000020),
+                    (b".data", DATA_RVA, bytes(data.buf), 0xC0000040),
+                    (b".reloc", RELOC_RVA, reloc, 0x42000040)], dirs, dll=True)
+
+
+def build_frame(path, finalized):
+    """Write a fixture where Outer keeps a new TDog in [ebp - 4] and calls Nested, which hands the
+    address of Outer's [ebp - 0x30] to Grab, an import whose parameters the name doesn't give,
+    before Outer calls slot 0 on [ebp - 4]. With finalized, the finally block of Outer clears the
+    string at [ebp - 8], so what Grab gets reaches at most that variable."""
+    data = Section(DATA_RVA)
+    text = Section(TEXT_RVA)
+    text.pad_to(0x10)
+    imported = ["@System@@LStrClr$qqrr17System@AnsiString", "@Ucore@Grab$qqrv"]
+    imp_rva, imp_size, slots = imports(data, "core.bpl", imported)
+    thunks = {}
+    for name in imported:
+        text.align(4, b"\xcc")
+        thunks[name] = text.put(b"\xff\x25")
+        text.ptr(slots[name])
+
+    def call(target):
+        text.put(b"\xe8" + struct.pack("<i", target - (text.va + 5)))
+
+    funcs = {}
+    for name in ("SpeakD", "DogCreate"):
+        text.align(16, b"\xcc")
+        funcs[name] = text.put(b"\x55\x8b\xec\x5d\xc3")
+    _, dog_cell = vmt(data, "TDog", virtuals=[funcs["SpeakD"]])
+
+    text.align(16, b"\xcc")
+    nested = text.put(b"\x55\x8b\xec\x8b\x45\x08\x83\xc0\xd0")  # mov eax, [ebp + 8]; add eax, -0x30
+    call(thunks["@Ucore@Grab$qqrv"])
+    text.put(b"\x5d\xc3")
+
+    text.align(16, b"\xcc")
+    outer = text.put(b"\x55\x8b\xec\x83\xec\x40\x33\xc0\x55\x68")  # sub esp, 0x40; xor eax, eax; push ebp; push handler
+    handler_at = len(text.buf)
+    text.ptr(0xFFFFFFFF)
+    text.put(b"\x64\xff\x30\x64\x89\x20\xb2\x01\xa1")          # push fs:[eax]; mov fs:[eax], esp; mov dl, 1; mov eax, [cell]
+    text.ptr(dog_cell)
+    call(funcs["DogCreate"])
+    text.put(b"\x89\x45\xfc\x55")                                # mov [ebp - 4], eax; push ebp
+    call(nested)
+    text.put(b"\x59\x8b\x45\xfc\x8b\x10")                       # pop ecx; mov eax, [ebp - 4]; mov edx, [eax]
+    site = text.put(b"\xff\x12")
+    text.put(b"\x33\xc0\x5a\x59\x59\x64\x89\x10\x68")            # close the frame; push the epilogue
+    epilogue_at = len(text.buf)
+    text.ptr(0xFFFFFFFF)
+    finally_block = text.va
+    if finalized:
+        text.put(b"\x8d\x45\xf8")                                # lea eax, [ebp - 8]
+        call(thunks["@System@@LStrClr$qqrr17System@AnsiString"])
+    text.put(b"\xc3")
+    struct.pack_into("<I", text.buf, handler_at, text.va)
+    text.put(b"\xeb" + bytes([(finally_block - (text.va + 2)) & 0xFF]))  # the handler runs the finally block
+    struct.pack_into("<I", text.buf, epilogue_at, text.va)
+    text.put(b"\x8b\xe5\x5d\xc3")                                # mov esp, ebp; pop ebp; ret
+
+    names = {"@Uframe@TDog@Speak$qqrv": funcs["SpeakD"], "@Uframe@TDog@$bctr$qqrv": funcs["DogCreate"],
+             "@Uframe@Outer$qqrv": outer}
+    dirs = {0: exports(data, "frame.bpl", names), 1: (imp_rva, imp_size)}
+    reloc = relocations(text.relocs + data.relocs)
+    dirs[5] = (RELOC_RVA, len(reloc))
+    write_pe(path, [(b".text", TEXT_RVA, bytes(text.buf), 0x60000020),
+                    (b".data", DATA_RVA, bytes(data.buf), 0xC0000040),
+                    (b".reloc", RELOC_RVA, reloc, 0x42000040)], dirs, dll=True)
+    return {"site": site, "speak_d": funcs["SpeakD"]}
+
+
 def build_tables(path, pad=0x10, step=b"\x48"):
     """Write a fixture with the type info of an enumeration and of a subrange of it, and two
     case jumps, one through a single table and one through a byte table first. Returns the
@@ -1452,6 +1693,145 @@ class VcallTest(unittest.TestCase):
                 self.assertIsNone(result["type"])
                 self.assertIn(addr["speak_d"], targets)
                 self.assertIn(addr["drive_c"], targets)
+
+
+class RecordTest(unittest.TestCase):
+    """A record on the caller's stack, passed by reference to a routine that reads a field."""
+
+    @classmethod
+    def setUpClass(cls):
+        try:
+            import capstone  # noqa: F401
+        except ImportError:
+            raise unittest.SkipTest("vcall needs the capstone module")
+        cls.tmp = tempfile.TemporaryDirectory()
+        core = os.path.join(cls.tmp.name, "core.bpl")
+        build_core(core)
+        cls.results = {}
+        for mode in RECORD_MODES:
+            path = os.path.join(cls.tmp.name, f"{mode}.bpl")
+            addr = build_record(path, mode)
+            more = ("--with", core) if mode in RECORD_WITH_CORE else ()
+            code, out, err = run("vcall", path, f"{addr['site']:x}", *more, "--json")
+            result = json.loads(out)[0] if code == 0 else None
+            cls.results[mode] = (code, err, result, {t[0] for t in (result or {}).get("targets", [])}, addr)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+    def assertKept(self, mode):
+        code, err, result, targets, addr = self.results[mode]
+        self.assertEqual(code, 0, err)
+        self.assertEqual(result["type"], "TDog")
+        self.assertEqual(targets, {addr["speak_d"]})
+
+    def assertInconclusive(self, mode):
+        code, err, result, targets, addr = self.results[mode]
+        self.assertEqual(code, 0, err)
+        self.assertIsNone(result["type"])
+        self.assertIn(addr["drive_c"], targets)
+
+    def test_field_of_a_record_passed_by_reference_comes_from_the_caller(self):
+        self.assertKept("plain")
+
+    def test_routine_that_only_reads_the_record_keeps_the_field(self):
+        self.assertKept("reader")
+
+    def test_routine_that_writes_the_field_leaves_it_inconclusive(self):
+        self.assertInconclusive("writer")
+
+    def test_routine_that_writes_another_field_keeps_the_field(self):
+        self.assertKept("other-field")
+
+    def test_fillchar_with_a_constant_count_writes_only_those_bytes(self):
+        self.assertKept("fill-short")
+        self.assertInconclusive("fill-long")
+
+    def test_rep_movs_with_a_constant_count_writes_only_those_bytes(self):
+        self.assertKept("movs-short")
+        self.assertInconclusive("movs-long")
+
+    def test_var_shortstring_parameter_writes_its_length_and_characters(self):
+        self.assertKept("shortstring")
+
+    def test_pointer_to_const_parameter_is_only_read(self):
+        self.assertKept("const-pointer")
+
+    def test_address_passed_to_a_routine_without_known_parameters_leaves_it_inconclusive(self):
+        self.assertInconclusive("unknown")
+
+    def test_address_stored_in_a_global_leaves_it_inconclusive(self):
+        self.assertInconclusive("keeps")
+
+    def test_address_kept_in_a_local_of_the_routine_is_followed_through_it(self):
+        self.assertKept("kept")
+        self.assertInconclusive("kept-writer")
+
+    def test_address_passed_on_to_another_routine_is_followed_into_it(self):
+        self.assertKept("passed-on")
+        self.assertInconclusive("passed-on-writer")
+
+    def test_constructor_takes_no_hidden_result_after_its_parameters(self):
+        self.assertKept("constructor")
+
+    def test_indirect_call_whose_targets_ignore_the_register_keeps_the_field(self):
+        self.assertKept("indirect")
+
+    def test_push_that_only_makes_room_for_a_local_does_not_use_the_register(self):
+        self.assertKept("reserve")
+
+    def test_import_is_read_in_the_package_that_exports_it(self):
+        self.assertKept("export")
+        self.assertInconclusive("export-writer")
+        self.assertInconclusive("export-missing")
+
+    def test_parameter_kept_in_a_local_still_comes_from_the_callers(self):
+        self.assertKept("use-local")
+
+    def test_prologue_loop_that_zeroes_locals_gives_ecx_back(self):
+        self.assertKept("use-xchg")
+
+    def test_local_read_after_a_try_block_still_comes_from_the_callers(self):
+        self.assertKept("use-handler")
+
+    def test_class_method_gets_the_class_reference_in_eax(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "record.bpl")
+            addr = build_record(path, "plain")
+            for site, kind, typ in ((addr["site_param"], "class", "TCar"), (addr["site_class"], None, None)):
+                code, out, err = run("vcall", path, f"{site:x}", "--json")
+                self.assertEqual(code, 0, err)
+                result = json.loads(out)[0]
+                self.assertEqual((result["kind"], result["type"]), (kind, typ))
+
+
+class FrameEscapeTest(unittest.TestCase):
+    """A nested procedure that hands an address in its parent's frame where it can't be read."""
+
+    @classmethod
+    def setUpClass(cls):
+        try:
+            import capstone  # noqa: F401
+        except ImportError:
+            raise unittest.SkipTest("vcall needs the capstone module")
+
+    def resolve(self, finalized):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "frame.bpl")
+            addr = build_frame(path, finalized)
+            code, out, err = run("vcall", path, f"{addr['site']:x}", "--json")
+        self.assertEqual(code, 0, err)
+        return json.loads(out)[0], addr
+
+    def test_escape_stops_at_the_next_variable_the_compiler_finalizes(self):
+        result, addr = self.resolve(True)
+        self.assertEqual(result["type"], "TDog")
+        self.assertEqual({t[0] for t in result["targets"]}, {addr["speak_d"]})
+
+    def test_escape_without_a_finalized_variable_above_reaches_the_local(self):
+        result, _ = self.resolve(False)
+        self.assertIsNone(result["type"])
 
 
 class HelpersTest(unittest.TestCase):
