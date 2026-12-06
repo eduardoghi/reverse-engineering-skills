@@ -405,7 +405,9 @@ class ToolCase(unittest.TestCase):
     def run_tool(self, *args):
         env = dict(os.environ, PYTHONIOENCODING="utf-8")
         result = subprocess.run([sys.executable, TOOL, *args], capture_output=True, env=env, timeout=120)
-        return result.returncode, result.stdout.decode("utf-8"), result.stderr.decode("utf-8")
+        # Text output ends its lines with CRLF on Windows.
+        out, err = (stream.decode("utf-8").replace("\r\n", "\n") for stream in (result.stdout, result.stderr))
+        return result.returncode, out, err
 
     def extract(self, data, *args):
         path = self.write(data)
@@ -983,7 +985,7 @@ class Output(ToolCase):
                 self.assertEqual(code, 0, err)
                 self.assertIn("subkey=Software\\Key\ttype=none\tflags=deletekey", out)
                 self.assertIn("subkey=Software\\Key\tname=Value\ttype=none\tflags=deletevalue", out)
-                self.assertIn("subkey=Software\\Plain\ttype=none\n", out.replace("\r\n", "\n"))
+                self.assertIn("subkey=Software\\Plain\ttype=none\n", out)
 
     def test_actions_show_what_the_installer_does(self):
         files = [FileSpec("{sys}\\plugin.dll", b"dll", regserver=True),
@@ -999,7 +1001,7 @@ class Output(ToolCase):
         code, out, err = self.run_tool("actions", self.write(data))
         self.assertEqual(code, 0, err)
         self.assertIn("[Run]\nname={tmp}\\setup.exe\tparams=/quiet\tworkingdir={tmp}\tverb=open\t"
-                      "flags=shellexec postinstall nowait\tcheck=IsWin64\n", out.replace("\r\n", "\n"))
+                      "flags=shellexec postinstall nowait\tcheck=IsWin64\n", out)
         self.assertIn("[UninstallRun]", out)
         self.assertIn("name={app}\\clean.exe", out)
         self.assertIn("root=HKCU\tsubkey=Software\\Run\tname=Start\ttype=dword\tdata=1", out)
@@ -1317,7 +1319,7 @@ class Disassembly(ToolCase):
                 data = build(code=ifps([script_type(kind)], [], body))
                 code, out, err = self.run_tool("disasm", self.write(data))
                 self.assertEqual(code, 0, err)
-                self.assertIn(f"\tpush #{value}\n", out.replace("\r\n", "\n"))
+                self.assertIn(f"\tpush #{value}\n", out)
                 self.assertIn("\tret", out)
 
     TYPES = [script_type(1), script_type(6), script_type(28, "!TEXT"), script_type(6, "COUNT")]
