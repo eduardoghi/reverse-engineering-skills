@@ -139,8 +139,10 @@ Read only the file that matches the problem. Each one is self-contained.
    call and the object comes from code that runs once. When the paths bring different values, it
    lists the targets of each, and without a type every class counts. A static class that isn't
    defined in the given files doesn't narrow anything, so pass the packages of the base classes with
-   `--with`. It assumes that no local is read before it's written and that a function result in
-   `eax` isn't a `Pointer` hard-cast to an interface. An object read from an imported global
+   `--with`. It assumes that no local is read before it's written, that a function result in
+   `eax` isn't a `Pointer` hard-cast to an interface, and that a routine given the address of a local
+   writes only inside that variable, so the address reaches at most the next variable the compiler
+   finalizes. An object read from an imported global
    variable (`mov eax, [slot]; mov eax, [eax]`) gets the class of the instance methods the file
    calls directly on that variable. An array element gets the classes that indexed writes and
    constant-index writes inside the declaring class store. A write through an object of unknown
