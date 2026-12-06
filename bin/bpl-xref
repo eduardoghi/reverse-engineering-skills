@@ -3344,18 +3344,19 @@ def local_transparent(flow, at, offset):
         return False
     if x.mnemonic == "call" and flow._nested(at) and nested_found(flow, at, offset) != []:
         return False
+    # One reading per call and register, since a call can get the addresses of two locals.
     cache = flow.__dict__.setdefault("_escape_reads", {})
     for lea in flow.escapes_at(at, offset):
         use = flow.escape_uses.get(lea)
         if use is None:
             return False
         call, reg, d = use
-        if call not in cache:
+        if (call, reg) not in cache:
             if POINTER_ANALYSIS[0]:
                 # Inside another such reading, a new one could start a chain without end.
                 return False
-            cache[call] = pointer_call_writes(flow, call, reg)
-        writes = cache[call]
+            cache[(call, reg)] = pointer_call_writes(flow, call, reg)
+        writes = cache[(call, reg)]
         if writes is None:
             return False
         if call == at and any(d + start < offset + 4 and offset < d + start + size for start, size in writes):

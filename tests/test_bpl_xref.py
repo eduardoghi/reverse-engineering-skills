@@ -996,6 +996,58 @@ def build_record(path, mode):
             "speak_d": funcs["SpeakD"], "drive_c": funcs["DriveC"]}
 
 
+def build_pair(path):
+    """Write a fixture where Caller keeps a new TDog in the field +8 of two records on its stack,
+    [ebp - 0x20] and [ebp - 0x40], and hands their addresses to Step in eax and edx. Step only reads
+    the field of the first and stores a new TCar in the field of the second. Caller then calls slot 0
+    on each field, first on the one of [ebp - 0x20] (site_a), then on the other (site_b)."""
+    data = Section(DATA_RVA)
+    text = Section(TEXT_RVA)
+    text.pad_to(0x10)
+
+    def call(target):
+        text.put(b"\xe8" + struct.pack("<i", target - (text.va + 5)))
+
+    funcs = {}
+    for name in ("SpeakD", "DriveC", "DogCreate", "CarCreate"):
+        text.align(16, b"\xcc")
+        funcs[name] = text.put(b"\x55\x8b\xec\x5d\xc3")
+    _, dog_cell = vmt(data, "TDog", virtuals=[funcs["SpeakD"]])
+    _, car_cell = vmt(data, "TCar", virtuals=[funcs["DriveC"]])
+
+    text.align(16, b"\xcc")
+    step = text.put(b"\x55\x8b\xec\x53\x8b\x48\x08\x8b\xda\xb2\x01\xa1")  # push ebx; mov ecx, [eax + 8]; mov ebx, edx
+    text.ptr(car_cell)
+    call(funcs["CarCreate"])
+    text.put(b"\x89\x43\x08\x5b\x5d\xc3")                         # mov [ebx + 8], eax; pop ebx
+
+    text.align(16, b"\xcc")
+    caller = text.put(b"\x55\x8b\xec\x83\xec\x40\xb2\x01\xa1")    # sub esp, 0x40; mov dl, 1; mov eax, [cell]
+    text.ptr(dog_cell)
+    call(funcs["DogCreate"])
+    text.put(b"\x89\x45\xe8\xb2\x01\xa1")                         # mov [ebp - 0x18], eax
+    text.ptr(dog_cell)
+    call(funcs["DogCreate"])
+    text.put(b"\x89\x45\xc8\x8d\x45\xe0\x8d\x55\xc0")             # mov [ebp - 0x38], eax; lea eax, [ebp - 0x20]; lea edx, [ebp - 0x40]
+    call(step)
+    text.put(b"\x8b\x45\xe8\x8b\x10")                             # mov eax, [ebp - 0x18]; mov edx, [eax]
+    site_a = text.put(b"\xff\x12")
+    text.put(b"\x8b\x45\xc8\x8b\x10")                             # mov eax, [ebp - 0x38]; mov edx, [eax]
+    site_b = text.put(b"\xff\x12")
+    text.put(b"\x8b\xe5\x5d\xc3")
+
+    names = {"@Upair@TDog@Speak$qqrv": funcs["SpeakD"], "@Upair@TCar@Drive$qqrv": funcs["DriveC"],
+             "@Upair@TDog@$bctr$qqrv": funcs["DogCreate"], "@Upair@TCar@$bctr$qqrv": funcs["CarCreate"],
+             "@Upair@Caller$qqrv": caller}
+    dirs = {0: exports(data, "pair.bpl", names)}
+    reloc = relocations(text.relocs + data.relocs)
+    dirs[5] = (RELOC_RVA, len(reloc))
+    write_pe(path, [(b".text", TEXT_RVA, bytes(text.buf), 0x60000020),
+                    (b".data", DATA_RVA, bytes(data.buf), 0xC0000040),
+                    (b".reloc", RELOC_RVA, reloc, 0x42000040)], dirs, dll=True)
+    return {"site_a": site_a, "site_b": site_b, "speak_d": funcs["SpeakD"], "drive_c": funcs["DriveC"]}
+
+
 def build_core(path):
     """Write the package that exports Clear and Wipe, which clear the dword at +0x10 and at +8 of
     the record whose address comes in eax."""
@@ -1815,6 +1867,19 @@ class RecordTest(unittest.TestCase):
         self.assertEqual(code, 0, err)
         self.assertEqual({a["type"] for a in result["alternatives"]}, {"TDog", "TCar"})
         self.assertEqual(targets, {addr["speak_d"], addr["drive_c"]})
+
+    def test_two_addresses_handed_to_one_call_are_read_per_register(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "pair.bpl")
+            addr = build_pair(path)
+            # Both sites in one run share the flow of Caller, the first one reading the call first.
+            code, out, err = run("vcall", path, f"{addr['site_a']:x}", f"{addr['site_b']:x}", "--json")
+        self.assertEqual(code, 0, err)
+        first, second = json.loads(out)
+        self.assertEqual(first["type"], "TDog")
+        self.assertEqual({t[0] for t in first["targets"]}, {addr["speak_d"]})
+        self.assertIsNone(second["type"])
+        self.assertIn(addr["drive_c"], {t[0] for t in second["targets"]})
 
     def test_class_method_gets_the_class_reference_in_eax(self):
         with tempfile.TemporaryDirectory() as tmp:
