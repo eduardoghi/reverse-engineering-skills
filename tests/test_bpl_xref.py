@@ -1065,15 +1065,17 @@ def build_core(path):
                     (b".reloc", RELOC_RVA, reloc, 0x42000040)], dirs, dll=True)
 
 
-def build_frame(path, finalized):
+def build_frame(path, finalized, escaped=-0x30, rewrite=False):
     """Write a fixture where Outer keeps a new TDog in [ebp - 4] and calls Nested, which hands the
-    address of Outer's [ebp - 0x30] to Grab, an import whose parameters the name doesn't give,
+    address of Outer's [ebp + escaped] to Grab, an import whose parameters the name doesn't give,
     before Outer calls slot 0 on [ebp - 4]. With finalized, the finally block of Outer clears the
-    string at [ebp - 8], so what Grab gets reaches at most that variable."""
+    string at [ebp - 8], so what Grab gets reaches at most that variable. With rewrite, Outer stores
+    another new TDog in [ebp - 4] after Nested and then calls Pick, another such import, which can
+    write through an address Grab kept."""
     data = Section(DATA_RVA)
     text = Section(TEXT_RVA)
     text.pad_to(0x10)
-    imported = ["@System@@LStrClr$qqrr17System@AnsiString", "@Ucore@Grab$qqrv"]
+    imported = ["@System@@LStrClr$qqrr17System@AnsiString", "@Ucore@Grab$qqrv", "@Ucore@Pick$qqrv"]
     imp_rva, imp_size, slots = imports(data, "core.bpl", imported)
     thunks = {}
     for name in imported:
@@ -1091,7 +1093,7 @@ def build_frame(path, finalized):
     _, dog_cell = vmt(data, "TDog", virtuals=[funcs["SpeakD"]])
 
     text.align(16, b"\xcc")
-    nested = text.put(b"\x55\x8b\xec\x8b\x45\x08\x83\xc0\xd0")  # mov eax, [ebp + 8]; add eax, -0x30
+    nested = text.put(b"\x55\x8b\xec\x8b\x45\x08\x83\xc0" + struct.pack("<b", escaped))  # mov eax, [ebp + 8]; add eax, escaped
     call(thunks["@Ucore@Grab$qqrv"])
     text.put(b"\x5d\xc3")
 
@@ -1104,7 +1106,14 @@ def build_frame(path, finalized):
     call(funcs["DogCreate"])
     text.put(b"\x89\x45\xfc\x55")                                # mov [ebp - 4], eax; push ebp
     call(nested)
-    text.put(b"\x59\x8b\x45\xfc\x8b\x10")                       # pop ecx; mov eax, [ebp - 4]; mov edx, [eax]
+    text.put(b"\x59")                                           # pop ecx
+    if rewrite:
+        text.put(b"\xb2\x01\xa1")
+        text.ptr(dog_cell)
+        call(funcs["DogCreate"])
+        text.put(b"\x89\x45\xfc")                               # mov [ebp - 4], eax
+        call(thunks["@Ucore@Pick$qqrv"])
+    text.put(b"\x8b\x45\xfc\x8b\x10")                           # mov eax, [ebp - 4]; mov edx, [eax]
     site = text.put(b"\xff\x12")
     text.put(b"\x33\xc0\x5a\x59\x59\x64\x89\x10\x68")            # close the frame; push the epilogue
     epilogue_at = len(text.buf)
@@ -1902,10 +1911,10 @@ class FrameEscapeTest(unittest.TestCase):
         except ImportError:
             raise unittest.SkipTest("vcall needs the capstone module")
 
-    def resolve(self, finalized):
+    def resolve(self, finalized, **mode):
         with tempfile.TemporaryDirectory() as tmp:
             path = os.path.join(tmp, "frame.bpl")
-            addr = build_frame(path, finalized)
+            addr = build_frame(path, finalized, **mode)
             code, out, err = run("vcall", path, f"{addr['site']:x}", "--json")
         self.assertEqual(code, 0, err)
         return json.loads(out)[0], addr
@@ -1918,6 +1927,15 @@ class FrameEscapeTest(unittest.TestCase):
     def test_escape_without_a_finalized_variable_above_reaches_the_local(self):
         result, _ = self.resolve(False)
         self.assertIsNone(result["type"])
+
+    def test_address_let_out_by_a_nested_procedure_can_be_written_by_a_later_call(self):
+        result, _ = self.resolve(True, escaped=-4, rewrite=True)
+        self.assertIsNone(result["type"])
+
+    def test_later_call_leaves_alone_a_local_outside_what_the_nested_procedure_let_out(self):
+        result, addr = self.resolve(True, rewrite=True)
+        self.assertEqual(result["type"], "TDog")
+        self.assertEqual({t[0] for t in result["targets"]}, {addr["speak_d"]})
 
 
 class HelpersTest(unittest.TestCase):

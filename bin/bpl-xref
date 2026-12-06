@@ -1836,6 +1836,46 @@ class Flow:
         return any((b == lb and at > va) or b in self.esc_reach[lb]
                    for lb, va in self.esc_by_key.get(offset, {}).items())
 
+    def _nested_leak(self, call):
+        """The ranges (start, end) of this function's frame whose address the nested procedure
+        called at `call` lets out where it can't be followed, each from the address up to the next
+        variable the compiler finalizes, as in nested_found. None stands for the whole frame, when
+        frame_writes can't tell or the procedure leaves an address of the frame in eax for this
+        function to use."""
+        cache = self.__dict__.setdefault("_nested_leaks", {})
+        if call not in cache:
+            cache[call] = None
+            x = self.insn[call]
+            leaks = None
+            if x.operands and x.operands[0].type == self.X.X86_OP_IMM:
+                images = getattr(self, "images", [self.img])
+                writes = frame_writes(self.img, images, x.operands[0].imm & 0xFFFFFFFF)
+                if writes is not None and not (any(w[0] == "eax" for w in writes) and eax_used_after(self, call)):
+                    starts = sorted(self._whole_vars()) if self.framed else []
+                    leaks = [(w[1], next((s for s in starts if s > w[1]), 0 if w[1] < 0 else float("inf")))
+                             for w in writes if w[0] == "escape"]
+            cache[call] = leaks
+        return cache[call]
+
+    def _leaked_at(self, at, offset):
+        """Whether the call or write through a pointer at `at` can write the local [ebp + offset]
+        through an address a nested procedure called before it let out (_nested_leak), which keeps
+        working after the procedure returns."""
+        if not self.nested_calls or at not in self.esc_points or self.insn[at].mnemonic == "call" and self._nested(at):
+            return False
+        b = self.block_of[at]
+        reach = self.__dict__.setdefault("_reach_after", {})
+        for call in self.nested_calls:
+            nb = self.block_of[call]
+            if nb not in reach:
+                reach[nb] = self._closure(self.succ[nb]) | self._closure(self.handlers)
+            if not ((nb == b and call < at) or b in reach[nb]):
+                continue
+            leaks = self._nested_leak(call)
+            if leaks is None or any(start < offset + 4 and offset < end for start, end in leaks):
+                return True
+        return False
+
     def escapes_at(self, at, offset):
         """The leas whose escape lets the local [ebp + offset] change at `at`."""
         if not self._escaped(at, offset):
@@ -1847,11 +1887,12 @@ class Flow:
     def all_defs_of(self, loc):
         """Every definition of loc in the function, the escapes included."""
         got = self.all_defs.get(loc, set())
-        if not (isinstance(loc, tuple) and loc[0] == "L" and loc[1] in self.esc_by_key):
+        if not (isinstance(loc, tuple) and loc[0] == "L" and (loc[1] in self.esc_by_key or self.nested_calls)):
             return got
         cache = self.__dict__.setdefault("_all_defs_of", {})
         if loc not in cache:
-            cache[loc] = got | {("unknown", a) for a in self.esc_points if self._escaped(a, loc[1])}
+            cache[loc] = got | {("unknown", a) for a in self.esc_points
+                                if self._escaped(a, loc[1]) or self._leaked_at(a, loc[1])}
         return cache[loc]
 
     def _closure(self, starts):
@@ -2175,6 +2216,8 @@ class Flow:
         # The points where an escaped local can change, and at a call the locals it fills as var
         # parameters, which keep that value (_escaped).
         self.esc_points, self.esc_kept = set(), {}
+        # The calls to nested procedures, whose let-out addresses _leaked_at follows.
+        self.nested_calls = []
         for va in self.order:
             x = self.insn[va]
             defs = {}
@@ -2184,6 +2227,7 @@ class Flow:
                 for k, d in self.call_writes.get(va, {}).items():
                     defs[("L", k)] = d
                 if self._nested(va):
+                    self.nested_calls.append(va)
                     defs = {r: d for r, d in defs.items() if not isinstance(r, tuple)}
                     defs[ALL_LOCALS] = ("unknown", va)
                 self.esc_points.add(va)
@@ -2236,9 +2280,10 @@ class Flow:
             b, k = stack.pop()
             vs = self.blocks[b]
             escapes = isinstance(loc, tuple) and loc[0] == "L" and loc[1] in self.esc_by_key
+            leaks = isinstance(loc, tuple) and loc[0] == "L" and self.nested_calls
             for j in range(k, -1, -1):
                 defs = self.defs[vs[j]]
-                if escapes and self._escaped(vs[j], loc[1]):
+                if (escapes and self._escaped(vs[j], loc[1])) or (leaks and self._leaked_at(vs[j], loc[1])):
                     d = ("unknown", vs[j])
                 else:
                     d = defs.get(loc) or (defs.get(ALL_LOCALS) if isinstance(loc, tuple) else None)
@@ -3338,9 +3383,12 @@ def local_transparent(flow, at, offset):
     [ebp + offset], leaves it alone. A nested procedure must not write it (nested_found). Every
     escape that reaches `at` must come from an address handed to a routine that neither keeps it
     nor passes it where it can't be followed (pointer_call_writes), and the call that gets it must
-    not write the local. A known write by the call itself, or a var parameter it fills, counts."""
+    not write the local. A known write by the call itself, or a var parameter it fills, counts, and
+    so does an address of the local that a nested procedure called before let out (_leaked_at)."""
     x = flow.insn[at]
     if offset in flow.call_writes.get(at, {}) or offset in flow.out_by_call.get(at, {}):
+        return False
+    if flow._leaked_at(at, offset):
         return False
     if x.mnemonic == "call" and flow._nested(at) and nested_found(flow, at, offset) != []:
         return False
