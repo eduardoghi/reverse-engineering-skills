@@ -1,1 +1,6 @@
 *.cmd text eol=crlf
+# The Inno Setup fixtures keep their exact bytes. The tests compare the inputs byte for byte, and
+# the fixtures README gives the SHA-256 of the license texts.
+tests/fixtures/inno/src/** -text
+tests/fixtures/inno/licenses/** -text
+tests/fixtures/inno/*.xz binary

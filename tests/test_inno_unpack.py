@@ -1,18 +1,21 @@
-"""Tests for bin/inno-unpack against installers built here.
+"""Tests for bin/inno-unpack.
 
-The builder writes the offset table, the compressed blocks with a CRC every
-4 KiB, the records of each format and the file chunks, as the Inno Setup
-compiler does. Record sizes come from the table in the tool, so these tests prove
-the logic for every format but not the numbers in the table. Those were checked
-against Shared.Struct.pas and the official installers of each release. Run with
-`python3 -m unittest discover -s tests`.
+OfficialBuilds reads trimmed copies of installers that the official compiler of
+each release built from fixtures/inno/fixture.iss. They keep neither the loader
+nor the setup engine, so they don't run, but every command but engine reads them. What
+the tool reports is compared with that script and with the files it installs, so
+these tests check the record sizes and the decryption of the tool against the
+compiler. fixtures/inno/README.md says how they were made.
 
-Encrypted installers are built here too, from Setup.FileExtractor.pas and
-Shared.EncryptionFunc.pas, so these tests prove the code agrees with this reading
-of the source. That reading was checked with installers compiled by the official
-ISCC of 6.4.2, 6.5.4 and 7.1.1, with Encryption=yes and Encryption=full where it
-exists. The ciphers and checksums are pinned to published vectors. The tests that
-need XXH128 are skipped without the xxhash module.
+The other tests build installers here, with the offset table, the compressed
+blocks with a CRC every 4 KiB, the records of each format, the file chunks and the
+encryption of Setup.FileExtractor.pas and Shared.EncryptionFunc.pas, as the
+compiler writes them. The builder keeps its own copy of the record sizes, which
+BuilderTables ties to the ones the official installers check. These installers
+reach what the official ones don't, such as damaged files, external files, the
+modified build and 6.4.0, which only appeared in a prerelease. The ciphers and
+checksums are pinned to published vectors. The tests that need XXH128 are skipped
+without the xxhash module. Run with `python3 -m unittest discover -s tests`.
 """
 import argparse
 import bz2
@@ -21,15 +24,18 @@ import hashlib
 import importlib.machinery
 import importlib.util
 import io
+import json
 import lzma
 import os
 import random
+import re
 import struct
 import subprocess
 import sys
 import tempfile
 import unittest
 import zlib
+from collections import namedtuple
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -51,6 +57,36 @@ LZMA_PROPS = bytes([0x5D]) + struct.pack("<I", 1 << 20)
 LZMA_FILTER = {"id": lzma.FILTER_LZMA1, "lc": 3, "lp": 0, "pb": 2, "dict_size": 1 << 20}
 KDF_ITERATIONS = 100
 BASE_NONCE = bytes(range(100, 124))
+
+# The builder's own copy of the record sizes of each format, in the order of the Layout of the
+# tool. BuilderTables ties it to the official installers in fixtures/inno.
+Layout = namedtuple("Layout", "header_strings header_fixed compress_offset language_strings language_fixed "
+                              "component_fixed task_fixed file_strings file_ansi file_fixed icon_fixed "
+                              "registry_fixed run_strings run_fixed location_fixed")
+LAYOUTS = {
+    "5.5.7": Layout(28, 157, 138, 6, 21, 42, 26, 10, 0, 43, 32, 29, 13, 27, 74),
+    "6.0.0": Layout(30, 167, 148, 6, 21, 42, 26, 10, 0, 43, 32, 29, 13, 27, 74),
+    "6.1.0": Layout(30, 167, 148, 6, 21, 42, 26, 10, 0, 43, 48, 29, 13, 27, 74),
+    "6.3.0": Layout(32, 166, 148, 6, 21, 42, 26, 10, 0, 43, 48, 29, 13, 27, 75),
+    "6.4.0": Layout(32, 177, 160, 6, 21, 42, 26, 10, 0, 43, 48, 29, 13, 27, 87),
+    "6.4.0.1": Layout(32, 177, 160, 6, 21, 42, 26, 10, 0, 43, 48, 29, 13, 27, 87),
+    "6.4.2": Layout(33, 177, 160, 6, 21, 42, 26, 10, 0, 43, 48, 29, 13, 27, 87),
+    "6.4.3": Layout(33, 177, 160, 6, 21, 42, 26, 10, 0, 43, 48, 29, 13, 27, 85),
+    "6.5.0": Layout(34, 133, 116, 6, 21, 42, 26, 15, 1, 77, 48, 29, 13, 27, 85),
+    "6.5.2": Layout(34, 141, 124, 6, 21, 42, 26, 15, 1, 77, 48, 29, 13, 27, 89),
+    "6.6.0": Layout(34, 149, 132, 4, 19, 42, 26, 15, 1, 77, 48, 29, 13, 27, 89),
+    "6.6.1": Layout(34, 150, 133, 4, 19, 42, 26, 15, 1, 77, 48, 29, 13, 27, 89),
+    "6.7.0": Layout(39, 162, 143, 4, 19, 39, 23, 15, 1, 80, 48, 29, 13, 27, 89),
+    "7.0.0.1": Layout(39, 162, 143, 4, 19, 39, 23, 15, 1, 80, 48, 29, 14, 27, 89),
+    "7.0.0.3": Layout(39, 166, 147, 4, 19, 39, 23, 15, 1, 81, 48, 30, 14, 28, 89),
+    "7.1.1": Layout(38, 166, 147, 4, 19, 39, 23, 15, 1, 81, 48, 30, 14, 28, 89),
+}
+# The fork of 6.4.2 that uses XXH32, with a 64-byte salt and 16-byte digests.
+MODIFIED_LAYOUTS = {"6.4.2": LAYOUTS["6.4.2"]._replace(header_fixed=225, compress_offset=208, location_fixed=71)}
+# Where 6.4 keeps PasswordTest in the fixed part of the header.
+HEADER_PASSWORD_TEST = 94
+
+FIXTURES = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fixtures", "inno")
 
 
 def apply_call_filter(data, step=0x10000):
@@ -173,7 +209,7 @@ def build(version="7.1.1", files=(), method="lzma", solid=True, run=(), uninstal
           delete=(), icons=(), code=b"", encryption=0, encrypted_chunk=False, embedded=True, bad_digest=False,
           uncompressed_blocks=False, unstored_chunk=False, claimed_size=None, password=None, modified=False,
           engine=b"", code64=False, wizard_images=()):
-    layout = inno.MODIFIED_LAYOUTS[version] if modified else inno.LAYOUTS[version]
+    layout = MODIFIED_LAYOUTS[version] if modified else LAYOUTS[version]
     numbers = tuple(int(part) for part in version.split("."))
     wide_blocks = numbers >= (6, 7)
     modern = numbers >= (6, 5)
@@ -247,7 +283,7 @@ def build(version="7.1.1", files=(), method="lzma", solid=True, run=(), uninstal
     header_fixed[layout.compress_offset] = (MODIFIED_METHODS if modified else METHODS)[method]
     if keys and not modern:
         fields = keys.test + keys.salt + struct.pack("<i", KDF_ITERATIONS) + BASE_NONCE
-        header_fixed[inno.HEADER_PASSWORD_TEST:inno.HEADER_PASSWORD_TEST + len(fields)] = fields
+        header_fixed[HEADER_PASSWORD_TEST:HEADER_PASSWORD_TEST + len(fields)] = fields
 
     setup0 = entry(["Demo App", "Demo App 1.0", "demo-id", "", "Example Publisher", "", "", "", "", "1.0"],
                    layout.header_strings, header_fixed, ansi=(b"", b"", b"", code))
@@ -384,7 +420,7 @@ class ToolCase(unittest.TestCase):
 class EveryFormat(ToolCase):
     def test_each_format_lists_and_extracts(self):
         program = code_like(200000)
-        for version in inno.LAYOUTS:
+        for version in LAYOUTS:
             with self.subTest(version=version):
                 files = [FileSpec("{app}\\app.exe", program, call_filter=True), FileSpec("{app}\\readme.txt", b"hello"),
                          FileSpec("{tmp}\\sub\\data.bin", bytes(range(256)) * 300), FileSpec("", uninstaller=True),
@@ -401,7 +437,7 @@ class EveryFormat(ToolCase):
 
                 code, out, err = self.run_tool("list", path)
                 self.assertEqual(code, 0, err)
-                old = inno.LAYOUTS[version].location_fixed in (74, 75)
+                old = LAYOUTS[version].location_fixed in (74, 75)
                 digest = hashlib.sha1(program) if old else hashlib.sha256(program)
                 self.assertIn(f"{len(program)}\t{digest.name}:{digest.hexdigest()}\t{{app}}\\app.exe", out)
                 self.assertIn("-\tuninstaller", out)
@@ -425,6 +461,175 @@ class EveryFormat(ToolCase):
         code, out, err = self.run_tool("list", path)
         self.assertEqual(code, 0, err)
         self.assertIn("{app}\\a.txt", out)
+
+
+def official_fixtures():
+    with open(os.path.join(FIXTURES, "manifest.json"), encoding="utf-8") as source:
+        return json.load(source)["fixtures"]
+
+
+def setup_format(entry):
+    return re.search(r"\(([0-9.]+)\)", entry["setup_id"]).group(1)
+
+
+# What fixtures/inno/fixture.iss asks for, as inno-unpack reports it. Each [Files] line gives the
+# file in src, where it goes and what list adds after the name. tool.exe looks like an x86 program
+# to the compiler, which applies its call filter to it in compressed chunks.
+OFFICIAL_FILES = [("readme.txt", "{app}\\readme.txt", ""), ("data.bin", "{app}\\data\\data.bin", "\tcheck=WantData"),
+                  ("tool.exe", "{app}\\tool.exe", ""), ("readme.txt", "{app}\\docs\\copy.txt", "")]
+# actions leaves out skipifsilent and uninsdeletekey, which don't change what runs or what is
+# deleted. The compiler stores a dword as hexadecimal text after a dollar sign.
+OFFICIAL_ACTIONS = """\
+[Run]
+name={app}\\tool.exe\tparams=/first\tflags=postinstall nowait
+
+[UninstallRun]
+name={app}\\tool.exe\tparams=/remove
+
+[Registry]
+root=HKCU\tsubkey=Software\\DemoFixture\tname=Path\ttype=string\tdata={app}
+root=HKCU\tsubkey=Software\\DemoFixture\tname=Runs\ttype=dword\tdata=$1
+
+[Ini]
+file={app}\\demo.ini\tsection=Main\tkey=Path\tvalue={app}
+
+[InstallDelete]
+name={app}\\old.txt\ttype=files
+
+[Icons]
+name={group}\\Demo Tool\ttarget={app}\\tool.exe"""
+OFFICIAL_INFO = ["app\tDemo Fixture", "version\t1.0", "publisher\tExample Publisher", "app id\tDemoFixture",
+                 "languages\tenglish", "run\t1 on install, 1 on uninstall", "registry\t2"]
+# The [Setup] values of the script, by the names info gives them.
+OFFICIAL_COMPRESSION = {"lzma2": "lzma2", "lzma": "lzma", "zip": "zip", "bzip": "bzip2", "none": "stored"}
+OFFICIAL_ENCRYPTION = {"no": "none", "yes": "files", "full": "full"}
+
+
+class OfficialBuilds(ToolCase):
+    """Trimmed copies of installers that the official compiler of each release built from
+    fixtures/inno/fixture.iss. What the tool reports is compared with that script and with the
+    files in fixtures/inno/src."""
+
+    def unpack(self, name, entry):
+        """The path of the installer, checked against its hash, and the arguments of its password."""
+        with open(os.path.join(FIXTURES, entry["file"]), "rb") as source:
+            data = lzma.decompress(source.read())
+        self.assertEqual(hashlib.sha256(data).hexdigest(), entry["trimmed"]["sha256"])
+        return self.write(data, name + ".bin"), ("--password", entry["password"]) if entry["password"] else ()
+
+    def sources(self):
+        out = {}
+        for source, _, _ in OFFICIAL_FILES:
+            with open(os.path.join(FIXTURES, "src", source), "rb") as data:
+                out[source] = data.read()
+        return out
+
+    def test_info(self):
+        sources = self.sources()
+        files = f"files\t{len(OFFICIAL_FILES) + 1} entries, {len(sources)} stored, {sum(map(len, sources.values()))} bytes"
+        for name, entry in official_fixtures().items():
+            with self.subTest(fixture=name):
+                path, password = self.unpack(name, entry)
+                code, out, err = self.run_tool("info", *password, path)
+                self.assertEqual(code, 0, err)
+                expected = [f"format\t{setup_format(entry)}", f"compression\t{OFFICIAL_COMPRESSION[entry['compression']]}",
+                            f"encryption\t{OFFICIAL_ENCRYPTION[entry['encryption']]}", files, *OFFICIAL_INFO]
+                for line in expected:
+                    self.assertIn(line, out.splitlines())
+
+    def test_list(self):
+        sources = self.sources()
+        for name, entry in official_fixtures().items():
+            with self.subTest(fixture=name):
+                path, password = self.unpack(name, entry)
+                # The compiler keeps SHA-1 digests of the files before 6.4 and SHA-256 from 6.4.
+                digest = "sha1" if tuple(map(int, setup_format(entry).split("."))) < (6, 4) else "sha256"
+                expected = ["-\tuninstaller"] + [
+                    f"{len(sources[source])}\t{digest}:{hashlib.new(digest, sources[source]).hexdigest()}\t{dest}{extra}"
+                    for source, dest, extra in OFFICIAL_FILES]
+                code, out, err = self.run_tool("list", *password, path)
+                self.assertEqual(code, 0, err)
+                self.assertEqual(out.splitlines(), expected)
+
+    def test_actions(self):
+        for name, entry in official_fixtures().items():
+            with self.subTest(fixture=name):
+                path, password = self.unpack(name, entry)
+                code, out, err = self.run_tool("actions", *password, path)
+                self.assertEqual(code, 0, err)
+                self.assertEqual(out.strip(), OFFICIAL_ACTIONS)
+
+    def test_extract(self):
+        sources = self.sources()
+        expected = {os.path.join("app", *dest[len("{app}\\"):].split("\\")): sources[source]
+                    for source, dest, _ in OFFICIAL_FILES}
+        for name, entry in official_fixtures().items():
+            with self.subTest(fixture=name):
+                path, password = self.unpack(name, entry)
+                out_dir = os.path.join(self.folder.name, "out-" + name)
+                code, out, err = self.run_tool("extract", *password, path, out_dir)
+                self.assertEqual(code, 0, err + out)
+                self.assertIn(f"{len(expected)} files written", out)
+                written = {}
+                for folder, _, names in os.walk(out_dir):
+                    for file_name in names:
+                        with open(os.path.join(folder, file_name), "rb") as source:
+                            written[os.path.relpath(os.path.join(folder, file_name), out_dir)] = source.read()
+                self.assertEqual(written, expected)
+
+    def test_script(self):
+        for name, entry in official_fixtures().items():
+            with self.subTest(fixture=name):
+                path, password = self.unpack(name, entry)
+                code, out, err = self.run_tool("code", *password, path)
+                self.assertEqual(code, 0, err)
+                self.assertIn("\nMSGBOX\n", out)
+                self.assertIn("\nWANTDATA\n", out)
+                self.assertIn("[Strings]\nInstall the data file?\n", out)
+                code, out, err = self.run_tool("disasm", *password, path)
+                self.assertEqual(code, 0, err)
+                self.assertRegex(out, r"\[Procedure \d+\]\tWANTDATA\n")
+                body = out.split("\tWANTDATA\n", 1)[1].split("\n\n", 1)[0]
+                # MsgBox('Install the data file?', mbConfirmation, MB_YESNO) = IDYES, where mbConfirmation
+                # is 1 in TMsgBoxType and MB_YESNO 4 and IDYES 6 come from the Windows headers.
+                for part in (':= #"Install the data file?"', ":= #1", ":= #4", "call MSGBOX", "= #6"):
+                    self.assertIn(part, body)
+
+    def test_password(self):
+        for name, entry in official_fixtures().items():
+            if not entry["password"]:
+                continue
+            with self.subTest(fixture=name):
+                path, _ = self.unpack(name, entry)
+                code, _, err = self.run_tool("info", "--password", "wrong", path)
+                self.assertEqual(code, 2)
+                self.assertIn("wrong password", err)
+                if entry["encryption"] == "full":
+                    code, _, err = self.run_tool("info", path)
+                    self.assertEqual(code, 2)
+                    self.assertIn("nothing can be read without --password", err)
+                else:
+                    code, out, err = self.run_tool("extract", path, os.path.join(self.folder.name, "out-" + name))
+                    self.assertEqual(code, 1, err)
+                    self.assertIn("encrypted, skipped", err)
+                    self.assertIn("0 files written", out)
+
+
+class BuilderTables(unittest.TestCase):
+    def test_builder_keeps_the_tables_the_official_builds_check(self):
+        """OfficialBuilds checks the record sizes of the tool against the compiler, and the builder
+        has to write the same records for the other tests to mean anything."""
+        self.assertEqual(Layout._fields, inno.Layout._fields)
+        self.assertEqual(LAYOUTS, inno.LAYOUTS)
+        self.assertEqual(MODIFIED_LAYOUTS, inno.MODIFIED_LAYOUTS)
+        self.assertEqual(HEADER_PASSWORD_TEST, inno.HEADER_PASSWORD_TEST)
+
+    def test_official_builds_cover_every_format(self):
+        """6.4.0 only appeared in a prerelease, so it is the one format no official compiler writes."""
+        fixtures = official_fixtures().values()
+        self.assertEqual(set(LAYOUTS) - {setup_format(entry) for entry in fixtures}, {"6.4.0"})
+        encrypted = {setup_format(entry)[:3] for entry in fixtures if entry["password"]}
+        self.assertEqual(encrypted, {"6.4", "6.5", "7.1"})
 
 
 class Compression(ToolCase):

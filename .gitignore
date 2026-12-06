@@ -17,6 +17,8 @@ tmp/
 *.bpl
 *.dll
 *.exe
+# Written for the Inno Setup fixtures, not taken from any program.
+!tests/fixtures/inno/src/tool.exe
 *.gpr
 *.rep/
 
