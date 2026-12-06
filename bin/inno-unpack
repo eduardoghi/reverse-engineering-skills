@@ -537,10 +537,18 @@ class Installer:
         self.uninstall_delete = read_entries(reader, self.counts["uninstall_delete"], 7, 0, 21)
         self.run = read_entries(reader, self.counts["run"], layout.run_strings, 0, layout.run_fixed)
         self.uninstall_run = read_entries(reader, self.counts["uninstall_run"], layout.run_strings, 0, layout.run_fixed)
-        images = struct.unpack("<i", reader.take(4))[0]
-        # Each image has at least its four-byte stream length.
-        if not -1 <= images <= (len(self.setup0) - reader.pos) // 4:
-            raise InnoError("no wizard images after the entries, the layout doesn't fit this file")
+        if self.version == "5.5.7":
+            # 5.5 stores exactly one wizard image and one small image, each as its length and its bytes.
+            for _ in range(2):
+                size = reader.i32()
+                if not 0 <= size <= reader.end - reader.pos:
+                    raise InnoError("no wizard images after the entries, the layout doesn't fit this file")
+                reader.take(size)
+        else:
+            # From 6.0 a count comes first, and each image has at least its four-byte stream length.
+            images = reader.i32()
+            if not -1 <= images <= (len(self.setup0) - reader.pos) // 4:
+                raise InnoError("no wizard images after the entries, the layout doesn't fit this file")
         self.locations = self._locations()
 
     def _locations(self):

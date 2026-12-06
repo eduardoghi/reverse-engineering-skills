@@ -284,8 +284,12 @@ def build(version="7.1.1", files=(), method="lzma", solid=True, run=(), uninstal
             fixed[24] = wait
             fixed[26 if layout.run_fixed == 28 else 25] = options
             setup0 += entry(strings, layout.run_strings, fixed)
-    setup0 += struct.pack("<i", len(wizard_images))
-    setup0 += b"".join(blob(image) for image in wizard_images)
+    if version == "5.5.7":
+        # 5.5 stores exactly one wizard image and one small image, with no count before them.
+        setup0 += b"".join(blob(image) for image in (list(wizard_images) + [b"", b""])[:2])
+    else:
+        setup0 += struct.pack("<i", len(wizard_images))
+        setup0 += b"".join(blob(image) for image in wizard_images)
 
     data = b"Inno Setup Setup Data (" + version.encode() + b")" + (b" (u)" if version == "5.5.7" else b"")
     data += bytes(64 - len(data))
