@@ -3566,7 +3566,8 @@ RECORD_FIELDS = {}
 def record_field_by_callers(images, img, start, reg, disp):
     """The values at [reg + disp] when the function at start begins, where every caller passes in
     reg the address of one of its own locals (lea reg, [ebp + d]): what each caller's local at
-    d + disp holds before the call. None when some caller does something else, the function's
+    d + disp holds before the call. A function that jumps to it passes what its own callers pass.
+    None when some caller does something else, the function's
     address is taken, or there are no callers. Callers in other files reach it through their
     import of its name. The answer depends only on the files, so it is kept. A question that comes
     back to itself through the callers gets None."""
@@ -3609,10 +3610,20 @@ def _record_field_by_callers(images, img, start, reg, disp):
                 continue
             return None
         x = flow.insn.get(site)
-        if x is None or x.mnemonic != "call":
+        if x is None or x.mnemonic not in ("call", "jmp"):
             continue
         if getattr(flow, "images", None) != images:
             flow.images, flow.memo = images, {}
+        if x.mnemonic == "jmp":
+            # A tail jump hands over the registers the jumping function got, so the record is the
+            # one its own callers pass in the register reg comes from.
+            entry = entry_register_of(flow, reg, site)
+            got = record_field_by_callers(images, owner, flow.start, entry, disp) if entry else None
+            if got is None:
+                return None
+            out += [dict(a, steps=[f"0x{site:08x} jumps to 0x{start:08x} with {reg} from {entry} at the start of "
+                                   f"0x{flow.start:08x}"] + a["steps"]) for a in got]
+            continue
         offsets = set()
         for d in flow.reaching(reg, site):
             y = flow.insn.get(d[1]) if d[0] == "unknown" else None

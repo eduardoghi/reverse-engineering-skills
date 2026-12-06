@@ -826,7 +826,7 @@ def build_vcall(path, regression=False, unknown=False, recursive_nested=None, ar
 RECORD_MODES = ("plain", "reader", "writer", "other-field", "fill-short", "fill-long", "movs-short",
                 "movs-long", "shortstring", "const-pointer", "unknown", "keeps", "kept", "kept-writer",
                 "passed-on", "passed-on-writer", "constructor", "indirect", "reserve", "export", "export-writer",
-                "export-missing", "use-local", "use-xchg", "use-handler")
+                "export-missing", "use-local", "use-xchg", "use-handler", "via-jump")
 # The modes whose run opens the package that exports Clear and Wipe.
 RECORD_WITH_CORE = ("export", "export-writer")
 
@@ -849,7 +849,8 @@ def build_record(path, mode):
     +0x10 or +8. With "use-local", Use keeps its parameter in a local and reads it back, with
     "use-xchg" it gets the record in ecx and runs the prologue loop that zeroes locals, ending in
     `xchg [ebp - 4], ecx`, and with "use-handler" it reads the local after a try block, where the
-    exception handler leads too. TDog.Make is a class method that calls slot 0 on its TCar
+    exception handler leads too. With "via-jump", CallerB keeps a new TCar in the same field of its own
+    record and reaches Use through Tramp, which ends in a tail jump. TDog.Make is a class method that calls slot 0 on its TCar
     parameter in edx, and TDog.Kind one that calls slot 0 on the class reference in eax."""
     data = Section(DATA_RVA)
     text = Section(TEXT_RVA)
@@ -965,12 +966,26 @@ def build_record(path, mode):
     text.put(b"\x8d\x4d\xe0" if mode == "use-xchg" else b"\x8d\x45\xe0")  # lea ecx or eax, [ebp - 0x20]
     call(use)
     text.put(b"\x8b\xe5\x5d\xc3")
+    caller_b = None
+    if mode == "via-jump":
+        text.align(16, b"\xcc")
+        tramp = text.put(b"\x55\x8b\xec\x5d")                   # push ebp; mov ebp, esp; pop ebp
+        text.put(b"\xe9" + struct.pack("<i", use - (text.va + 5)))  # jmp Use, with eax as it came
+        text.align(16, b"\xcc")
+        caller_b = text.put(b"\x55\x8b\xec\x83\xec\x40\xb2\x01\xa1")
+        text.ptr(car_cell)
+        call(funcs["CarCreate"])
+        text.put(b"\x89\x45\xe8\x8d\x45\xe0")                   # mov [ebp - 0x18], eax; lea eax, [ebp - 0x20]
+        call(tramp)
+        text.put(b"\x8b\xe5\x5d\xc3")
 
     names = {"@Urecord@TDog@Speak$qqrv": funcs["SpeakD"], "@Urecord@TCar@Drive$qqrv": funcs["DriveC"],
              "@Urecord@TDog@$bctr$qqrv": funcs["DogCreate"], "@Urecord@TCar@$bctr$qqrv": funcs["CarCreate"],
              "@Urecord@Caller$qqrv": caller,
              "@Urecord@TDog@Make$qqrp17System@TMetaClassp12Urecord@TCar": make,
              "@Urecord@TDog@Kind$qqrp17System@TMetaClass": kind}
+    if caller_b:
+        names["@Urecord@CallerB$qqrv"] = caller_b
     dirs = {0: exports(data, "record.bpl", names), 1: (imp_rva, imp_size)}
     reloc = relocations(text.relocs + data.relocs)
     dirs[5] = (RELOC_RVA, len(reloc))
@@ -1794,6 +1809,12 @@ class RecordTest(unittest.TestCase):
 
     def test_local_read_after_a_try_block_still_comes_from_the_callers(self):
         self.assertKept("use-handler")
+
+    def test_caller_that_reaches_the_function_through_a_tail_jump_counts(self):
+        code, err, result, targets, addr = self.results["via-jump"]
+        self.assertEqual(code, 0, err)
+        self.assertEqual({a["type"] for a in result["alternatives"]}, {"TDog", "TCar"})
+        self.assertEqual(targets, {addr["speak_d"], addr["drive_c"]})
 
     def test_class_method_gets_the_class_reference_in_eax(self):
         with tempfile.TemporaryDirectory() as tmp:
