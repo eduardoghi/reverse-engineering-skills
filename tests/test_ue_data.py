@@ -1,10 +1,19 @@
-"""Tests for bin/ue-locres and bin/ue-save against files built here.
+"""Tests for bin/ue-locres and bin/ue-save.
 
-The layouts follow what CUE4Parse reads, locres versions 0 to 3 and GVAS
-saves with and without the custom version block, the property GUID byte and
-the inner tag of struct arrays, which gives the bytes of all the items. Run with `python3 -m unittest discover -s tests`.
+Most tests build their files here. The layouts follow what CUE4Parse reads,
+locres versions 0 to 3 and GVAS saves with and without the custom version
+block, the property GUID byte and the inner tag of struct arrays, which gives
+the bytes of all the items.
+
+EngineLocres and GvasSaves read .locres files and saves copied without changes
+from other repositories into fixtures/ue, whose README.md says what is known
+about where each one comes from. The expected values come from those
+repositories, not from the tools. Run with
+`python3 -m unittest discover -s tests`.
 """
 import datetime
+import hashlib
+import json
 import os
 import struct
 import subprocess
@@ -396,6 +405,131 @@ class SaveTest(Files):
         v2 = self.OLD.head(save_version=2) + fstring("None")
         self.assertIn("no custom version block, class /Script/Game.MySave_C",
                       self.ok("ue-save", "props", self.write("v2.sav", v2)))
+
+
+FIXTURES = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fixtures", "ue")
+
+
+def fixtures(kind):
+    """The entries of fixtures/ue/manifest.json of one kind, by file."""
+    with open(os.path.join(FIXTURES, "manifest.json"), encoding="utf-8") as source:
+        return {entry["file"]: entry for entry in json.load(source)["files"] if entry["kind"] == kind}
+
+
+def archive_entries(data):
+    """(namespace, key, translation) of each entry of a .archive, the JSON file in UTF-16 that the
+    localization pipeline of Unreal keeps next to the .locres it compiles."""
+    def walk(node, namespace):
+        for child in node.get("Children", []):
+            yield namespace, child["Key"], child["Translation"]["Text"]
+        for sub in node.get("Subnamespaces", []):
+            yield from walk(sub, sub["Namespace"])
+    return list(walk(json.loads(data.decode("utf-16")), ""))
+
+
+def locres_line(*fields):
+    """An entry as ue-locres prints it, with tabs, line breaks, backslashes and unprintable
+    characters escaped."""
+    special = {"\t": "\\t", "\n": "\\n", "\r": "\\r", "\\": "\\\\"}
+    return "\t".join("".join(special.get(c, c if c.isprintable() else f"\\x{ord(c):02x}") for c in field)
+                     for field in fields)
+
+
+class FixtureFiles(Files):
+    def fixture(self, entry):
+        """The bytes of a fixture, checked against the SHA-256 of the manifest."""
+        with open(os.path.join(FIXTURES, entry["file"]), "rb") as source:
+            data = source.read()
+        self.assertEqual(hashlib.sha256(data).hexdigest(), entry["sha256"], entry["file"])
+        return data
+
+
+class FixtureManifest(FixtureFiles):
+    def test_every_file_matches_the_manifest(self):
+        """The copies keep the bytes of the commits they come from, so no checkout may change them,
+        and the folder holds only what the manifest lists besides its own files."""
+        with open(os.path.join(FIXTURES, "manifest.json"), encoding="utf-8") as source:
+            files = json.load(source)["files"]
+        for entry in files:
+            with self.subTest(file=entry["file"]):
+                self.fixture(entry)
+        here = {os.path.relpath(os.path.join(folder, name), FIXTURES).replace(os.sep, "/")
+                for folder, _, names in os.walk(FIXTURES) for name in names}
+        self.assertEqual(here - {"README.md", "manifest.json", "fetch_fixtures.py"}, {entry["file"] for entry in files})
+
+
+class EngineLocres(FixtureFiles):
+    """The .locres files of the LocalizationTutorial project at the commits where it used UE 4.27
+    and 5.1, compared with the .archive files of the same commits."""
+
+    def test_every_entry_matches_the_archive(self):
+        archives = fixtures("archive")
+        namespaces, texts = set(), []
+        for name, entry in fixtures("locres").items():
+            with self.subTest(file=name):
+                self.fixture(entry)
+                entries = archive_entries(self.fixture(archives[entry["archive"]]))
+                # The compiled file leaves out the entries that have no translation.
+                expected = sorted(locres_line(*e) for e in entries if e[2])
+                code, out, err = run("ue-locres", os.path.join(FIXTURES, name))
+                self.assertEqual((code, err), (0, ""))
+                self.assertEqual(sorted(out.splitlines()), expected)
+                namespaces.update(e[0] for e in entries)
+                texts += [e[2] for e in entries]
+        self.assertEqual({entry["engine"] for entry in fixtures("locres").values()}, {"4.27", "5.1"})
+        # Unreal writes an empty namespace and texts that aren't ASCII in their own ways.
+        self.assertIn("", namespaces)
+        self.assertTrue(any(not text.isascii() for text in texts))
+
+
+class GvasSaves(FixtureFiles):
+    """Saves from the tests of the gvas crate. The values expected here are the ones that the tests
+    of gvas and gvas2json expect, in the format of ue-save."""
+
+    def props(self, name):
+        entry = fixtures("save")["saves/" + name]
+        self.fixture(entry)
+        return self.ok("ue-save", "props", os.path.join(FIXTURES, entry["file"]), "--depth", "2")
+
+    def test_slot1(self):
+        # tests/common/slot1.rs of gvas.
+        ticks = 637864237380020000
+        when = (datetime.datetime(1, 1, 1) + datetime.timedelta(microseconds=ticks // 10)).isoformat()
+        f_property = struct.unpack("<f", struct.pack("<f", 3.14159))[0]
+        expected = [
+            "save version 2, package version 522, engine 4.27.2-18319896 ++UE4+Release-4.27, 57 custom versions, "
+            "class /Script/UE4SaveFile.TestSaveGame",
+            "u8_test\tByteProperty None\t1 bytes\t129",
+            "i8_test\tInt8Property\t1 bytes\t-123",
+            "ushort_test\tUInt16Property\t2 bytes\t65530",
+            "short_test\tInt16Property\t2 bytes\t-32764",
+            "uint32_test\tUInt32Property\t4 bytes\t4294967294",
+            "int32_test\tIntProperty\t4 bytes\t-2147483647",
+            "ulong_test\tUInt64Property\t8 bytes\t18446744073709551614",
+            "long_test\tInt64Property\t8 bytes\t-9223372036854775807",
+            f"f_property\tFloatProperty\t4 bytes\t{f_property}",
+            "d_property\tDoubleProperty\t8 bytes\t3.14159265358979",
+            "str_property\tStrProperty\t16 bytes\t'Hello world'",
+            "struct_property\tStructProperty CustomStruct\t60 bytes",
+            "  test_field\tUInt64Property\t8 bytes\t12345",
+            f"date_time_property\tStructProperty DateTime\t8 bytes\t{when}",
+            "array_of_structs\tArrayProperty StructProperty\t206 bytes\t2 items",
+            "  [0]",
+            "    test_field\tUInt64Property\t8 bytes\t10",
+            "  [1]",
+            "    test_field\tUInt64Property\t8 bytes\t10",
+            "array_of_ints\tArrayProperty IntProperty\t24 bytes\t5 items",
+            "array_of_strings\tArrayProperty StrProperty\t85 bytes\t3 items " + repr(["Hello world from array"] * 3)]
+        self.assertEqual(self.props("Slot1.sav").splitlines(), expected)
+
+    def test_regression_01(self):
+        # resources/test/sample1.json of gvas2json, which holds the same file as sample1.sav. It
+        # writes the Guid with dashes, in the order of its bytes.
+        guid = "D49982B3-DF3D-D549-B4AE-57C71D5838E4".replace("-", "").lower()
+        expected = ["save version 2, package version 517, engine 4.23.1-9631420 ++UE4+Release-4.23, 45 custom versions, "
+                    "class /Script/SaveTest.TestSaveGame",
+                    f"Thing\tStructProperty Guid\t16 bytes\t{guid}"]
+        self.assertEqual(self.props("regression_01.bin").splitlines(), expected)
 
 
 if __name__ == "__main__":

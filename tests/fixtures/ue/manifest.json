@@ -1,0 +1,496 @@
+{
+ "sources": {
+  "LocalizationTutorial": "https://github.com/Soskat/LocalizationTutorial",
+  "gvas": "https://github.com/localcc/gvas"
+ },
+ "files": [
+  {
+   "file": "licenses/LocalizationTutorial-058b3cb.txt",
+   "source": "LocalizationTutorial",
+   "commit": "058b3cba6da0192bc47c8f9875fc2749bac1bc22",
+   "path": "LICENSE",
+   "sha256": "78aed2b1e774e46b661ad956e4f94db3be2c7298432b2b22f563509adda4def8",
+   "kind": "license"
+  },
+  {
+   "file": "locres/ue4.27/AnotherDLC/en/AnotherDLC.locres",
+   "source": "LocalizationTutorial",
+   "commit": "058b3cba6da0192bc47c8f9875fc2749bac1bc22",
+   "path": "LocalizationTutorial/Content/Localization/AnotherDLC/en/AnotherDLC.locres",
+   "sha256": "f1811ed8a758622da4edba32269a3ecd9bcc852db5b6910a36f18ecfc8785cb0",
+   "kind": "locres",
+   "engine": "4.27",
+   "archive": "locres/ue4.27/AnotherDLC/en/AnotherDLC.archive",
+   "license": [
+    "licenses/LocalizationTutorial-058b3cb.txt",
+    "licenses/LocalizationTutorial-3f98c34.txt"
+   ]
+  },
+  {
+   "file": "locres/ue4.27/AnotherDLC/en/AnotherDLC.archive",
+   "source": "LocalizationTutorial",
+   "commit": "058b3cba6da0192bc47c8f9875fc2749bac1bc22",
+   "path": "LocalizationTutorial/Content/Localization/AnotherDLC/en/AnotherDLC.archive",
+   "sha256": "b32e1d5fad3b99055aac4090a746a716feafe991586126d483e0985e358ce044",
+   "kind": "archive",
+   "engine": "4.27",
+   "license": [
+    "licenses/LocalizationTutorial-058b3cb.txt",
+    "licenses/LocalizationTutorial-3f98c34.txt"
+   ]
+  },
+  {
+   "file": "locres/ue4.27/AnotherDLC/es/AnotherDLC.locres",
+   "source": "LocalizationTutorial",
+   "commit": "058b3cba6da0192bc47c8f9875fc2749bac1bc22",
+   "path": "LocalizationTutorial/Content/Localization/AnotherDLC/es/AnotherDLC.locres",
+   "sha256": "e62a11f2b5843ab4466dbe70f9be1b39180e452f41c9497bd87b8a61496be961",
+   "kind": "locres",
+   "engine": "4.27",
+   "archive": "locres/ue4.27/AnotherDLC/es/AnotherDLC.archive",
+   "license": [
+    "licenses/LocalizationTutorial-058b3cb.txt",
+    "licenses/LocalizationTutorial-3f98c34.txt"
+   ]
+  },
+  {
+   "file": "locres/ue4.27/AnotherDLC/es/AnotherDLC.archive",
+   "source": "LocalizationTutorial",
+   "commit": "058b3cba6da0192bc47c8f9875fc2749bac1bc22",
+   "path": "LocalizationTutorial/Content/Localization/AnotherDLC/es/AnotherDLC.archive",
+   "sha256": "3a26992599ad4a451285beb96de918f22542b9bde4cf44c7932b084c31b4800a",
+   "kind": "archive",
+   "engine": "4.27",
+   "license": [
+    "licenses/LocalizationTutorial-058b3cb.txt",
+    "licenses/LocalizationTutorial-3f98c34.txt"
+   ]
+  },
+  {
+   "file": "locres/ue4.27/AnotherDLC/pl/AnotherDLC.locres",
+   "source": "LocalizationTutorial",
+   "commit": "058b3cba6da0192bc47c8f9875fc2749bac1bc22",
+   "path": "LocalizationTutorial/Content/Localization/AnotherDLC/pl/AnotherDLC.locres",
+   "sha256": "839ed6dadd9dfd308e040d33a82ea14df41213dd30999cb17d1072705e99e09b",
+   "kind": "locres",
+   "engine": "4.27",
+   "archive": "locres/ue4.27/AnotherDLC/pl/AnotherDLC.archive",
+   "license": [
+    "licenses/LocalizationTutorial-058b3cb.txt",
+    "licenses/LocalizationTutorial-3f98c34.txt"
+   ]
+  },
+  {
+   "file": "locres/ue4.27/AnotherDLC/pl/AnotherDLC.archive",
+   "source": "LocalizationTutorial",
+   "commit": "058b3cba6da0192bc47c8f9875fc2749bac1bc22",
+   "path": "LocalizationTutorial/Content/Localization/AnotherDLC/pl/AnotherDLC.archive",
+   "sha256": "6649012ee9845ee921fc28b45a1b8c51bda6d22a5ad499dd19c15562c6114873",
+   "kind": "archive",
+   "engine": "4.27",
+   "license": [
+    "licenses/LocalizationTutorial-058b3cb.txt",
+    "licenses/LocalizationTutorial-3f98c34.txt"
+   ]
+  },
+  {
+   "file": "locres/ue4.27/MainGame/en/MainGame.locres",
+   "source": "LocalizationTutorial",
+   "commit": "058b3cba6da0192bc47c8f9875fc2749bac1bc22",
+   "path": "LocalizationTutorial/Content/Localization/MainGame/en/MainGame.locres",
+   "sha256": "971d37820bac5e8073b10a6c7d4c1c632aefce3344dd8d3e9eeeada92e387dc9",
+   "kind": "locres",
+   "engine": "4.27",
+   "archive": "locres/ue4.27/MainGame/en/MainGame.archive",
+   "license": [
+    "licenses/LocalizationTutorial-058b3cb.txt",
+    "licenses/LocalizationTutorial-3f98c34.txt"
+   ]
+  },
+  {
+   "file": "locres/ue4.27/MainGame/en/MainGame.archive",
+   "source": "LocalizationTutorial",
+   "commit": "058b3cba6da0192bc47c8f9875fc2749bac1bc22",
+   "path": "LocalizationTutorial/Content/Localization/MainGame/en/MainGame.archive",
+   "sha256": "e3f7a30c3a70e15e11b460201423cf753aa5445d00c09442835693d63ffa2db6",
+   "kind": "archive",
+   "engine": "4.27",
+   "license": [
+    "licenses/LocalizationTutorial-058b3cb.txt",
+    "licenses/LocalizationTutorial-3f98c34.txt"
+   ]
+  },
+  {
+   "file": "locres/ue4.27/MainGame/pl/MainGame.locres",
+   "source": "LocalizationTutorial",
+   "commit": "058b3cba6da0192bc47c8f9875fc2749bac1bc22",
+   "path": "LocalizationTutorial/Content/Localization/MainGame/pl/MainGame.locres",
+   "sha256": "30e9ade87d0cf5cbfc1fd6665b2ce4adc44ec6c3fd6c7afa831f20d32d8de6c8",
+   "kind": "locres",
+   "engine": "4.27",
+   "archive": "locres/ue4.27/MainGame/pl/MainGame.archive",
+   "license": [
+    "licenses/LocalizationTutorial-058b3cb.txt",
+    "licenses/LocalizationTutorial-3f98c34.txt"
+   ]
+  },
+  {
+   "file": "locres/ue4.27/MainGame/pl/MainGame.archive",
+   "source": "LocalizationTutorial",
+   "commit": "058b3cba6da0192bc47c8f9875fc2749bac1bc22",
+   "path": "LocalizationTutorial/Content/Localization/MainGame/pl/MainGame.archive",
+   "sha256": "7c9dc5bd700b9f874e9bf2ba343cac40c81132cc9c47f4270c80a33abb7cbe28",
+   "kind": "archive",
+   "engine": "4.27",
+   "license": [
+    "licenses/LocalizationTutorial-058b3cb.txt",
+    "licenses/LocalizationTutorial-3f98c34.txt"
+   ]
+  },
+  {
+   "file": "locres/ue4.27/SomeDLC/de/SomeDLC.locres",
+   "source": "LocalizationTutorial",
+   "commit": "058b3cba6da0192bc47c8f9875fc2749bac1bc22",
+   "path": "LocalizationTutorial/Content/Localization/SomeDLC/de/SomeDLC.locres",
+   "sha256": "bbb482f4b9d8dbb46714641f9378bccd389728dec6d75c615e895c592b04a0c9",
+   "kind": "locres",
+   "engine": "4.27",
+   "archive": "locres/ue4.27/SomeDLC/de/SomeDLC.archive",
+   "license": [
+    "licenses/LocalizationTutorial-058b3cb.txt",
+    "licenses/LocalizationTutorial-3f98c34.txt"
+   ]
+  },
+  {
+   "file": "locres/ue4.27/SomeDLC/de/SomeDLC.archive",
+   "source": "LocalizationTutorial",
+   "commit": "058b3cba6da0192bc47c8f9875fc2749bac1bc22",
+   "path": "LocalizationTutorial/Content/Localization/SomeDLC/de/SomeDLC.archive",
+   "sha256": "842236bfb4351db5b1cd69c5d1a4c7803fab04f5383ea475ac6a4663b1c89993",
+   "kind": "archive",
+   "engine": "4.27",
+   "license": [
+    "licenses/LocalizationTutorial-058b3cb.txt",
+    "licenses/LocalizationTutorial-3f98c34.txt"
+   ]
+  },
+  {
+   "file": "locres/ue4.27/SomeDLC/en/SomeDLC.locres",
+   "source": "LocalizationTutorial",
+   "commit": "058b3cba6da0192bc47c8f9875fc2749bac1bc22",
+   "path": "LocalizationTutorial/Content/Localization/SomeDLC/en/SomeDLC.locres",
+   "sha256": "1220dcb60e3b67b12bea635014e4d8dedc6b5f41fff17c65e61aae861f30a316",
+   "kind": "locres",
+   "engine": "4.27",
+   "archive": "locres/ue4.27/SomeDLC/en/SomeDLC.archive",
+   "license": [
+    "licenses/LocalizationTutorial-058b3cb.txt",
+    "licenses/LocalizationTutorial-3f98c34.txt"
+   ]
+  },
+  {
+   "file": "locres/ue4.27/SomeDLC/en/SomeDLC.archive",
+   "source": "LocalizationTutorial",
+   "commit": "058b3cba6da0192bc47c8f9875fc2749bac1bc22",
+   "path": "LocalizationTutorial/Content/Localization/SomeDLC/en/SomeDLC.archive",
+   "sha256": "29536edc1c6a3621479359b4fdfd48c83f050a2800e9556fc5742a3286c4f972",
+   "kind": "archive",
+   "engine": "4.27",
+   "license": [
+    "licenses/LocalizationTutorial-058b3cb.txt",
+    "licenses/LocalizationTutorial-3f98c34.txt"
+   ]
+  },
+  {
+   "file": "locres/ue4.27/SomeDLC/pl/SomeDLC.locres",
+   "source": "LocalizationTutorial",
+   "commit": "058b3cba6da0192bc47c8f9875fc2749bac1bc22",
+   "path": "LocalizationTutorial/Content/Localization/SomeDLC/pl/SomeDLC.locres",
+   "sha256": "2cd234767ebf455db37edcb96d2b916f868d892d60c00f59baea0012734ef772",
+   "kind": "locres",
+   "engine": "4.27",
+   "archive": "locres/ue4.27/SomeDLC/pl/SomeDLC.archive",
+   "license": [
+    "licenses/LocalizationTutorial-058b3cb.txt",
+    "licenses/LocalizationTutorial-3f98c34.txt"
+   ]
+  },
+  {
+   "file": "locres/ue4.27/SomeDLC/pl/SomeDLC.archive",
+   "source": "LocalizationTutorial",
+   "commit": "058b3cba6da0192bc47c8f9875fc2749bac1bc22",
+   "path": "LocalizationTutorial/Content/Localization/SomeDLC/pl/SomeDLC.archive",
+   "sha256": "7617c38bf8de01b1fb107096034a6145a36e83bf965e024a3eb6718229d095d9",
+   "kind": "archive",
+   "engine": "4.27",
+   "license": [
+    "licenses/LocalizationTutorial-058b3cb.txt",
+    "licenses/LocalizationTutorial-3f98c34.txt"
+   ]
+  },
+  {
+   "file": "licenses/LocalizationTutorial-aa94375.txt",
+   "source": "LocalizationTutorial",
+   "commit": "aa94375d0d549cf17044d0dd464d9755be48cd3f",
+   "path": "LICENSE",
+   "sha256": "bebf13fd2de191efd10da2ce3dc2bfb3b19618ff610e04839a37f5ae61372c14",
+   "kind": "license"
+  },
+  {
+   "file": "locres/ue5.1/Shared/de/Shared.locres",
+   "source": "LocalizationTutorial",
+   "commit": "aa94375d0d549cf17044d0dd464d9755be48cd3f",
+   "path": "LocalizationTutorial/Content/Localization/Shared/de/Shared.locres",
+   "sha256": "1a36f65f5695cc8e566730cd8e805792643e924b05e19ed9a88ddf53351397fc",
+   "kind": "locres",
+   "engine": "5.1",
+   "archive": "locres/ue5.1/Shared/de/Shared.archive",
+   "license": [
+    "licenses/LocalizationTutorial-aa94375.txt",
+    "licenses/LocalizationTutorial-3f98c34.txt"
+   ]
+  },
+  {
+   "file": "locres/ue5.1/Shared/de/Shared.archive",
+   "source": "LocalizationTutorial",
+   "commit": "aa94375d0d549cf17044d0dd464d9755be48cd3f",
+   "path": "LocalizationTutorial/Content/Localization/Shared/de/Shared.archive",
+   "sha256": "1d91f1becd03034aa168993865260e29efea41df1026956ee1adf8e6f767dbaf",
+   "kind": "archive",
+   "engine": "5.1",
+   "license": [
+    "licenses/LocalizationTutorial-aa94375.txt",
+    "licenses/LocalizationTutorial-3f98c34.txt"
+   ]
+  },
+  {
+   "file": "locres/ue5.1/Shared/en/Shared.locres",
+   "source": "LocalizationTutorial",
+   "commit": "aa94375d0d549cf17044d0dd464d9755be48cd3f",
+   "path": "LocalizationTutorial/Content/Localization/Shared/en/Shared.locres",
+   "sha256": "d9c7677d91464b1808e180d12dcc6888bbaf97dbab20d5db05b98961c1bbe3c8",
+   "kind": "locres",
+   "engine": "5.1",
+   "archive": "locres/ue5.1/Shared/en/Shared.archive",
+   "license": [
+    "licenses/LocalizationTutorial-aa94375.txt",
+    "licenses/LocalizationTutorial-3f98c34.txt"
+   ]
+  },
+  {
+   "file": "locres/ue5.1/Shared/en/Shared.archive",
+   "source": "LocalizationTutorial",
+   "commit": "aa94375d0d549cf17044d0dd464d9755be48cd3f",
+   "path": "LocalizationTutorial/Content/Localization/Shared/en/Shared.archive",
+   "sha256": "5ce425552b2eab242fac107236a6670de18a75667eaa4d3d94278a27fb829237",
+   "kind": "archive",
+   "engine": "5.1",
+   "license": [
+    "licenses/LocalizationTutorial-aa94375.txt",
+    "licenses/LocalizationTutorial-3f98c34.txt"
+   ]
+  },
+  {
+   "file": "locres/ue5.1/Shared/es-ES/Shared.locres",
+   "source": "LocalizationTutorial",
+   "commit": "aa94375d0d549cf17044d0dd464d9755be48cd3f",
+   "path": "LocalizationTutorial/Content/Localization/Shared/es-ES/Shared.locres",
+   "sha256": "27ea4c0b3cced612ab3997f47b1bce0f93028e52e9e8e5c6ae5f53fd9da67861",
+   "kind": "locres",
+   "engine": "5.1",
+   "archive": "locres/ue5.1/Shared/es-ES/Shared.archive",
+   "license": [
+    "licenses/LocalizationTutorial-aa94375.txt",
+    "licenses/LocalizationTutorial-3f98c34.txt"
+   ]
+  },
+  {
+   "file": "locres/ue5.1/Shared/es-ES/Shared.archive",
+   "source": "LocalizationTutorial",
+   "commit": "aa94375d0d549cf17044d0dd464d9755be48cd3f",
+   "path": "LocalizationTutorial/Content/Localization/Shared/es-ES/Shared.archive",
+   "sha256": "454063ba80c58c3c2fbd56e4ec6fcd51bacb7b32252243d6069667011cde4835",
+   "kind": "archive",
+   "engine": "5.1",
+   "license": [
+    "licenses/LocalizationTutorial-aa94375.txt",
+    "licenses/LocalizationTutorial-3f98c34.txt"
+   ]
+  },
+  {
+   "file": "locres/ue5.1/Shared/pl/Shared.locres",
+   "source": "LocalizationTutorial",
+   "commit": "aa94375d0d549cf17044d0dd464d9755be48cd3f",
+   "path": "LocalizationTutorial/Content/Localization/Shared/pl/Shared.locres",
+   "sha256": "955f9c2c3a13b3dab647dab854094cae903ce78b4f055b9f70b5ce080b7c8431",
+   "kind": "locres",
+   "engine": "5.1",
+   "archive": "locres/ue5.1/Shared/pl/Shared.archive",
+   "license": [
+    "licenses/LocalizationTutorial-aa94375.txt",
+    "licenses/LocalizationTutorial-3f98c34.txt"
+   ]
+  },
+  {
+   "file": "locres/ue5.1/Shared/pl/Shared.archive",
+   "source": "LocalizationTutorial",
+   "commit": "aa94375d0d549cf17044d0dd464d9755be48cd3f",
+   "path": "LocalizationTutorial/Content/Localization/Shared/pl/Shared.archive",
+   "sha256": "c7f0ae6844bdc81daf77a5938d5cd51e2d1bdc5a0beecf0aa7c34ea5e3e10faa",
+   "kind": "archive",
+   "engine": "5.1",
+   "license": [
+    "licenses/LocalizationTutorial-aa94375.txt",
+    "licenses/LocalizationTutorial-3f98c34.txt"
+   ]
+  },
+  {
+   "file": "locres/ue5.1/TextLocalization/de/TextLocalization.locres",
+   "source": "LocalizationTutorial",
+   "commit": "aa94375d0d549cf17044d0dd464d9755be48cd3f",
+   "path": "LocalizationTutorial/Content/Localization/TextLocalization/de/TextLocalization.locres",
+   "sha256": "835455942f0944fb530314dc7c6e98799fefda8885b8c2dafc1ba11a171ecedc",
+   "kind": "locres",
+   "engine": "5.1",
+   "archive": "locres/ue5.1/TextLocalization/de/TextLocalization.archive",
+   "license": [
+    "licenses/LocalizationTutorial-aa94375.txt",
+    "licenses/LocalizationTutorial-3f98c34.txt"
+   ]
+  },
+  {
+   "file": "locres/ue5.1/TextLocalization/de/TextLocalization.archive",
+   "source": "LocalizationTutorial",
+   "commit": "aa94375d0d549cf17044d0dd464d9755be48cd3f",
+   "path": "LocalizationTutorial/Content/Localization/TextLocalization/de/TextLocalization.archive",
+   "sha256": "03cc15d94674cf80fb5785b472108e029e46390b172f4accd61ff45d5c445cd7",
+   "kind": "archive",
+   "engine": "5.1",
+   "license": [
+    "licenses/LocalizationTutorial-aa94375.txt",
+    "licenses/LocalizationTutorial-3f98c34.txt"
+   ]
+  },
+  {
+   "file": "locres/ue5.1/TextLocalization/en/TextLocalization.locres",
+   "source": "LocalizationTutorial",
+   "commit": "aa94375d0d549cf17044d0dd464d9755be48cd3f",
+   "path": "LocalizationTutorial/Content/Localization/TextLocalization/en/TextLocalization.locres",
+   "sha256": "1126d6fcac05e7fc16d0922e4ed288c489c784802eb3d8d11d0a1dc3843ee893",
+   "kind": "locres",
+   "engine": "5.1",
+   "archive": "locres/ue5.1/TextLocalization/en/TextLocalization.archive",
+   "license": [
+    "licenses/LocalizationTutorial-aa94375.txt",
+    "licenses/LocalizationTutorial-3f98c34.txt"
+   ]
+  },
+  {
+   "file": "locres/ue5.1/TextLocalization/en/TextLocalization.archive",
+   "source": "LocalizationTutorial",
+   "commit": "aa94375d0d549cf17044d0dd464d9755be48cd3f",
+   "path": "LocalizationTutorial/Content/Localization/TextLocalization/en/TextLocalization.archive",
+   "sha256": "3a6fa92fbc8dc1434db0ffd245b4aea922422dc749fed79332d5ec1aa313bf3b",
+   "kind": "archive",
+   "engine": "5.1",
+   "license": [
+    "licenses/LocalizationTutorial-aa94375.txt",
+    "licenses/LocalizationTutorial-3f98c34.txt"
+   ]
+  },
+  {
+   "file": "locres/ue5.1/TextLocalization/es-ES/TextLocalization.locres",
+   "source": "LocalizationTutorial",
+   "commit": "aa94375d0d549cf17044d0dd464d9755be48cd3f",
+   "path": "LocalizationTutorial/Content/Localization/TextLocalization/es-ES/TextLocalization.locres",
+   "sha256": "152a92c9d45bdaaa21f7abd50b5afebb014734d7e39acf27661a275220fbfeb5",
+   "kind": "locres",
+   "engine": "5.1",
+   "archive": "locres/ue5.1/TextLocalization/es-ES/TextLocalization.archive",
+   "license": [
+    "licenses/LocalizationTutorial-aa94375.txt",
+    "licenses/LocalizationTutorial-3f98c34.txt"
+   ]
+  },
+  {
+   "file": "locres/ue5.1/TextLocalization/es-ES/TextLocalization.archive",
+   "source": "LocalizationTutorial",
+   "commit": "aa94375d0d549cf17044d0dd464d9755be48cd3f",
+   "path": "LocalizationTutorial/Content/Localization/TextLocalization/es-ES/TextLocalization.archive",
+   "sha256": "36b2d2f67e93db6e1b756eb63e623487beef15e2f328e0fed79e391c1c0eac2b",
+   "kind": "archive",
+   "engine": "5.1",
+   "license": [
+    "licenses/LocalizationTutorial-aa94375.txt",
+    "licenses/LocalizationTutorial-3f98c34.txt"
+   ]
+  },
+  {
+   "file": "locres/ue5.1/TextLocalization/pl/TextLocalization.locres",
+   "source": "LocalizationTutorial",
+   "commit": "aa94375d0d549cf17044d0dd464d9755be48cd3f",
+   "path": "LocalizationTutorial/Content/Localization/TextLocalization/pl/TextLocalization.locres",
+   "sha256": "72fe596952d7fb7321ccc997b65e94ec97af10852b9c49133ee74ee127f8c170",
+   "kind": "locres",
+   "engine": "5.1",
+   "archive": "locres/ue5.1/TextLocalization/pl/TextLocalization.archive",
+   "license": [
+    "licenses/LocalizationTutorial-aa94375.txt",
+    "licenses/LocalizationTutorial-3f98c34.txt"
+   ]
+  },
+  {
+   "file": "locres/ue5.1/TextLocalization/pl/TextLocalization.archive",
+   "source": "LocalizationTutorial",
+   "commit": "aa94375d0d549cf17044d0dd464d9755be48cd3f",
+   "path": "LocalizationTutorial/Content/Localization/TextLocalization/pl/TextLocalization.archive",
+   "sha256": "6e099c75a5a06ed4b76f7ede6c3f2f31ed9a676b71022c413859229bb0f82811",
+   "kind": "archive",
+   "engine": "5.1",
+   "license": [
+    "licenses/LocalizationTutorial-aa94375.txt",
+    "licenses/LocalizationTutorial-3f98c34.txt"
+   ]
+  },
+  {
+   "file": "licenses/LocalizationTutorial-3f98c34.txt",
+   "source": "LocalizationTutorial",
+   "commit": "3f98c346f79c370463daa5c90e57b920d8a65574",
+   "path": "LICENSE",
+   "sha256": "99546596923e6fb1e01107c3a11cb80bfbc74603d041c468bc274d39d7d3f8ce",
+   "kind": "license"
+  },
+  {
+   "file": "licenses/gvas-ba44fe7.txt",
+   "source": "gvas",
+   "commit": "ba44fe7201a6cde98c05043b7ca666985d5c8099",
+   "path": "LICENSE",
+   "sha256": "c4bed58b17f4adcfda9bbaa83c9d5b63dd8222981fd2bdbc955bb01981372d90",
+   "kind": "license"
+  },
+  {
+   "file": "saves/Slot1.sav",
+   "source": "gvas",
+   "commit": "ba44fe7201a6cde98c05043b7ca666985d5c8099",
+   "path": "resources/test/Slot1.sav",
+   "sha256": "295651ff854db34c162016a4404ec70b96d6f8efb0a2909775179d739ab817dd",
+   "kind": "save",
+   "last_changed": "6478abf02ac081dab3651601a19c79d353b8cd0c",
+   "license": [
+    "licenses/gvas-ba44fe7.txt"
+   ]
+  },
+  {
+   "file": "saves/regression_01.bin",
+   "source": "gvas",
+   "commit": "ba44fe7201a6cde98c05043b7ca666985d5c8099",
+   "path": "resources/test/regression_01.bin",
+   "sha256": "556d5cfbdfdee4cbf851ac7e1cf6187b602f9bccccd03215e4f577147308edf2",
+   "kind": "save",
+   "last_changed": "a9686f91ea9e8c9a0011732b4fe08962db1dc703",
+   "license": [
+    "licenses/gvas-ba44fe7.txt"
+   ]
+  }
+ ]
+}
