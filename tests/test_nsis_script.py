@@ -16,7 +16,7 @@ import zlib
 TOOL = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "bin", "nsis-script")
 MAGIC = b"\xef\xbe\xad\xdeNullsoftInst"
 TEMP = "\x03肙"  # $TEMP as NSIS stores it, code 3 and the number 25 split in 7-bit runs
-EXTRACT, DELETE, CREATE_DIR, EXEC, RET, WRITE_REG, SLEEP = 20, 21, 11, 41, 1, 51, 7
+EXTRACT, DELETE, CREATE_DIR, EXEC, RET, WRITE_REG, DELETE_REG, SLEEP = 20, 21, 11, 41, 1, 51, 50, 7
 
 
 def table(strings):
@@ -72,8 +72,22 @@ def installer(block, layout):
     else:
         packed = deflate_data(block)
         body = struct.pack("<I", 0x80000000 | len(packed)) + packed
+    return framed(body, size)
+
+
+def framed(body, size):
+    """The first header and the data that follows it, after a stub."""
     first = struct.pack("<I", 2) + MAGIC + struct.pack("<II", size, len(body) + 28)
     return b"MZ" + bytes(64) + first + body
+
+
+def signed(value):
+    """A 32-bit parameter such as a root key, as the signed field of an entry."""
+    return value - (1 << 32) if value >= 1 << 31 else value
+
+
+# The start of an NSIS bzip2 block, 0x31, an origin pointer of 3 bytes and the map of byte ranges.
+BZIP2_START = b"\x31\x00\x06\x1e\xff\xff"
 
 
 ACTIONS = [(CREATE_DIR, TEMP), (EXTRACT, 0, "keygen.exe"), (EXEC, TEMP + "\\keygen.exe", 0, 1), (DELETE, TEMP + "\\keygen.exe"),
@@ -114,7 +128,7 @@ class Output(ToolCase):
         out = self.result()
         lines = out.split("\n")
         self.assertEqual(lines[:5], ["CreateDirectory\t$TEMP", "ExtractFile\tkeygen.exe", "Exec\t$TEMP\\keygen.exe",
-                                     "DeleteFile\t$TEMP\\keygen.exe", "WriteReg\tSoftware\\Run\tStart\tevil.exe"])
+                                     "DeleteFile\t$TEMP\\keygen.exe", "WriteReg\tHKCU\tSoftware\\Run\tStart\tevil.exe"])
 
     def test_every_instruction_is_counted(self):
         out = self.result()
@@ -152,6 +166,38 @@ class Output(ToolCase):
         self.assertIn("1\tone", section)
         self.assertIn("5\ttwo", section)
 
+    def test_surrogate_pairs_make_one_character(self):
+        self.assertIn("DeleteFile\t\U0001F600.txt", self.result([(DELETE, "\U0001F600.txt")]))
+
+    def test_surrogates_without_their_pair_are_escaped(self):
+        cases = {"a\ud83d": "a\\ud83d", "\ud83db": "\\ud83db", "\ude00x": "\\ude00x",
+                 "\ude00\ud83d": "\\ude00\\ud83d", "\ud83d" + TEMP: "\\ud83d$TEMP",
+                 "\ud83d\ud83d\ude00": "\\ud83d\U0001F600"}
+        for stored, expected in cases.items():
+            with self.subTest(expected=expected):
+                self.assertIn(f"DeleteFile\t{expected}\n", self.result([(DELETE, stored)]))
+
+    def test_root_keys_show_their_view(self):
+        out = self.result([(WRITE_REG, signed(0x80000001 | 0x40000000), "K", "N", "D", 1, 1),
+                           (WRITE_REG, 0, "K", "N", "D", 1, 1), (WRITE_REG, 0x1234, "K", "N", "D", 1, 1),
+                           # DeleteRegKey keeps the view in its flags, next to the bit of a key.
+                           (DELETE_REG, 0, signed(0x80000002), "K", 0, 1 | 0x200)])
+        self.assertIn("WriteReg\tHKCU32\tK\tN\tD\nWriteReg\tSHCTX\tK\tN\tD\nWriteReg\troot 0x1234\tK\tN\tD\n"
+                      "DeleteReg\tHKLM64\tK\n", out)
+
+    def test_opcodes_that_no_compiler_writes_are_counted_by_number(self):
+        out = self.result([(66,), (70,)])
+        self.assertIn("1\top66", out)
+        self.assertIn("1\top70", out)
+
+    def test_a_deflate_stream_that_starts_like_bzip2_is_read(self):
+        # A stored deflate block whose first byte also has the padding bits set reads as 0x31.
+        plain = struct.pack("<I", len(header(ACTIONS))) + header(ACTIONS)
+        body = b"\x31" + struct.pack("<HH", len(plain), len(plain) ^ 0xFFFF) + plain
+        code, out, err = self.run_tool(framed(body, len(header(ACTIONS))))
+        self.assertEqual(code, 0, err)
+        self.assertIn("Exec\t$TEMP\\keygen.exe", out)
+
     def test_control_characters_are_escaped(self):
         out = self.result([(DELETE, "red\x1b[31m.txt")])
         self.assertNotIn("\x1b", out)
@@ -175,6 +221,24 @@ class Failures(ToolCase):
         code, out, err = self.run_tool(bytes(data))
         self.assertEqual(code, 2)
         self.assertIn("nsis-script:", err)
+
+    def test_bzip2_is_named_in_both_layouts(self):
+        rest = bytes(range(200))
+        for name, body in (("compressed header", struct.pack("<I", 0x80000000 | 206) + BZIP2_START + rest),
+                           ("solid", BZIP2_START + rest)):
+            with self.subTest(layout=name):
+                code, _, err = self.run_tool(framed(body, 4000))
+                self.assertEqual(code, 2)
+                self.assertIn("compressed with bzip2", err)
+
+    def test_data_that_only_starts_with_0x31_is_not_called_bzip2(self):
+        # The origin pointer can't pass the largest block, and the map of byte ranges can't be empty.
+        for name, start in (("origin too far", b"\x31\x0e\x00\x00\xff\xff"), ("empty map", b"\x31\x00\x06\x1e\x00\x00"),
+                            ("too short", b"\x31\x00\x06")):
+            with self.subTest(case=name):
+                code, _, err = self.run_tool(framed(start + bytes(range(50)) if name != "too short" else start, 4000))
+                self.assertEqual(code, 2)
+                self.assertNotIn("bzip2", err)
 
     def test_absurd_header_size_is_refused(self):
         data = bytearray(installer(header(ACTIONS), "stored"))

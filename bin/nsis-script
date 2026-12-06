@@ -9,8 +9,11 @@ that touches the system, such as the files it extracts, the programs it runs and
 registry keys it writes. Jumps, comparisons and page logic are counted, not printed, so
 this says what an installer can do and not when. --strings prints the string table too.
 
-Reads NSIS 3 Unicode installers compressed with LZMA or deflate. ANSI installers and
-bzip2 are refused, and the opcodes differ before NSIS 3.
+Reads NSIS 3 Unicode installers compressed with LZMA or deflate, or not compressed.
+ANSI installers and bzip2 are refused, and the opcodes differ before NSIS 3. Opcodes are
+named as the standard distribution of NSIS numbers them. The logging distribution, built
+with NSIS_CONFIG_LOG, adds LogText as opcode 63 and moves every later opcode one up, so
+in its installers the names from 63 on are off by one.
 
 Everything in the file is treated as untrusted. Strings are escaped before printing.
 """
@@ -30,27 +33,50 @@ ENTRIES_BLOCK, STRINGS_BLOCK, LANGUAGE_BLOCK = 2, 3, 4
 LANG_CODE, SHELL_CODE, VAR_CODE, SKIP_CODE = 1, 2, 3, 4
 VARIABLES = {20: "$CMDLINE", 21: "$INSTDIR", 22: "$OUTDIR", 23: "$EXEDIR", 24: "$LANGUAGE", 25: "$TEMP", 26: "$PLUGINSDIR",
              27: "$EXEPATH", 28: "$EXEFILE", 29: "$HWNDPARENT", 30: "$_CLICK", 31: "$_OUTDIR"}
-# Opcode names, with the parameters that hold strings. Anything else is only counted.
+# Opcode names, with the parameters that hold strings, as fileform.h of the exehead numbers them
+# without NSIS_CONFIG_LOG. Anything else is only counted. 66 is a free slot since 3.06, and
+# GetLabelAddress and GetFunctionAddress never reach the installer, since makensis turns them
+# into AssignVar.
 OPCODES = {1: ("Return", ()), 2: ("Nop", ()), 3: ("Abort", (0,)), 4: ("Quit", ()), 5: ("Call", ()), 6: ("DetailPrint", ()),
            7: ("Sleep", ()), 8: ("BringToFront", ()), 9: ("SetDetailsView", ()), 10: ("SetFileAttributes", (0,)),
            11: ("CreateDirectory", (0,)), 12: ("IfFileExists", (0,)), 13: ("SetFlag", ()), 14: ("IfFlag", ()), 15: ("GetFlag", ()),
-           16: ("Rename", (0, 1)), 17: ("GetFullPathName", (1,)), 18: ("SearchPath", (1,)), 19: ("GetTempFileName", (1,)),
+           16: ("Rename", (0, 1)), 17: ("GetFullPathName", (0,)), 18: ("SearchPath", (1,)), 19: ("GetTempFileName", (1,)),
            20: ("ExtractFile", (1,)), 21: ("DeleteFile", (0,)), 22: ("MessageBox", (1,)), 23: ("RMDir", (0,)), 24: ("StrLen", ()),
            25: ("AssignVar", ()), 26: ("StrCmp", ()), 27: ("ReadEnvStr", (1,)), 28: ("IntCmp", ()), 29: ("IntOp", ()), 30: ("IntFmt", ()),
            31: ("PushPop", ()), 32: ("FindWindow", ()), 33: ("SendMessage", ()), 34: ("IsWindow", ()), 35: ("GetDlgItem", ()),
            36: ("SetCtlColors", ()), 37: ("SetBrandingImage", ()), 38: ("CreateFont", ()), 39: ("ShowWindow", ()),
-           40: ("ExecShell", (1, 2, 3)), 41: ("Exec", (0,)), 42: ("GetFileTime", ()), 43: ("GetDllVersion", ()),
+           40: ("ExecShell", (0, 1, 2)), 41: ("Exec", (0,)), 42: ("GetFileTime", ()), 43: ("GetDllVersion", ()),
            44: ("RegisterDLL", (0, 1)), 45: ("CreateShortcut", (0, 1, 2)), 46: ("CopyFiles", (0, 1)), 47: ("Reboot", ()),
-           48: ("WriteINI", (0, 1, 2, 3)), 49: ("ReadINI", (1, 2, 3)), 50: ("DeleteReg", (1, 2)), 51: ("WriteReg", (1, 2, 3)),
+           48: ("WriteINI", ()), 49: ("ReadINI", (1, 2, 3)), 50: ("DeleteReg", ()), 51: ("WriteReg", ()),
            52: ("ReadReg", (1, 2)), 53: ("EnumReg", (2,)), 54: ("FileClose", ()), 55: ("FileOpen", (3,)), 56: ("FileWrite", ()),
            57: ("FileRead", ()), 58: ("FileSeek", ()), 59: ("FindClose", ()), 60: ("FindNext", ()), 61: ("FindFirst", (2,)),
-           62: ("WriteUninstaller", (0,)), 63: ("LogText", ()), 64: ("SectionSet", ()), 65: ("InstTypeSet", ()),
-           66: ("GetLabelAddr", ()), 67: ("GetFunctionAddr", ()), 68: ("LockWindow", ()), 69: ("FileWriteUTF16", ()),
-           70: ("FileReadUTF16", ())}
+           62: ("WriteUninstaller", (0,)), 63: ("SectionSet", ()), 64: ("InstTypeSet", ()), 65: ("GetOSInfo", ()),
+           67: ("LockWindow", ()), 68: ("FileWriteUTF16", ()), 69: ("FileReadUTF16", ())}
 PRINTED = {3, 10, 11, 16, 17, 18, 20, 21, 23, 27, 40, 41, 44, 45, 46, 48, 50, 51, 55, 61, 62}
+READ_ENV, REGISTER_DLL, WRITE_INI, DELETE_REG, WRITE_REG = 27, 44, 48, 50, 51
+# Root keys as makensis stores them, the HKEY itself or 0 for SHCTX. The bits of the registry view a
+# key is forced to are added to it, except for DeleteRegKey, which keeps them in its flags as
+# KEY_WOW64_32KEY and KEY_WOW64_64KEY moved one bit up, next to the bit that marks a key.
+REG_ROOTS = {0: "SHCTX", 0x80000000: "HKCR", 0x80000001: "HKCU", 0x80000002: "HKLM", 0x80000003: "HKU",
+             0x80000004: "HKPD", 0x80000005: "HKCC", 0x80000006: "HKDD"}
+VIEW_32, VIEW_64 = 0x40000000, 0x20000000
+DELREG_KEY, DELREG_VIEW_32, DELREG_VIEW_64 = 1, 0x400, 0x200
+# WriteRegBin, WriteRegMultiStr and WriteRegNone keep their data in the data block, not in the string
+# table. Their entries hold REG_BINARY in parameter 4 and the real type in parameter 5.
+REG_BINARY = 3
+DATA_TYPES = {0: "REG_NONE", 3: "REG_BINARY", 7: "REG_MULTI_SZ"}
+# NSIS writes its own bzip2 stream, without the magic numbers and checksums of bzip2. A block starts
+# with 0x31 and an origin pointer of 3 bytes that its decoder refuses past this, the largest block of
+# the level the official build uses, and a map of the byte ranges in use that can't be empty.
+BZIP2_BLOCK = 0x31
+BZIP2_MAX_ORIGIN = 10 + 9 * 100000
 
 
 class NsisError(Exception):
+    pass
+
+
+class Bzip2Header(NsisError):
     pass
 
 
@@ -76,8 +102,16 @@ def deflate_stream(data, limit):
     return zlib.decompressobj(-15).decompress(data, limit)
 
 
+def nsis_bzip2(data):
+    """Whether data starts like a bzip2 block of NSIS."""
+    if len(data) < 6 or data[0] != BZIP2_BLOCK:
+        return False
+    return int.from_bytes(data[1:4], "big") <= BZIP2_MAX_ORIGIN and int.from_bytes(data[4:6], "big") != 0
+
+
 def decode(data, limit):
-    """Try the supported methods, in the order NSIS installers tend to use them."""
+    """Try the supported methods, in the order NSIS installers tend to use them. bzip2 is only
+    named once both fail, so a valid stream is never taken for it."""
     for method in (lzma_stream, deflate_stream):
         try:
             plain = method(data, limit)
@@ -85,6 +119,8 @@ def decode(data, limit):
             continue
         if len(plain) >= limit - 4:
             return plain
+    if nsis_bzip2(data):
+        raise Bzip2Header("the header is compressed with bzip2, which this doesn't read")
     raise NsisError("the header isn't LZMA or deflate, or it is corrupt")
 
 
@@ -103,13 +139,17 @@ def read_header(data):
         return body[4:4 + size]
     # The first bytes of a solid LZMA stream, 5d 00 00 80, also read as the compressed flag, so
     # that flag can't tell the two apart and each layout has to be tried.
+    flagged = None
     if word & COMPRESSED_FLAG and (word & ~COMPRESSED_FLAG) <= len(body) - 4:
         try:
             return decode(body[4:4 + (word & ~COMPRESSED_FLAG)], size)
-        except NsisError:
-            pass
+        except NsisError as error:
+            flagged = error
     # A solid installer compresses everything as one stream, with the size in front of the header.
-    plain = decode(body, size + 4)
+    try:
+        plain = decode(body, size + 4)
+    except NsisError as error:
+        raise flagged if isinstance(flagged, Bzip2Header) else error
     if struct.unpack_from("<I", plain, 0)[0] != size:
         raise NsisError("the header size inside the stream doesn't match")
     return plain[4:]
@@ -138,14 +178,23 @@ class Script:
         if offset < 0 or pos >= len(self.table):
             return ""
         out = []
+        high = False
         while pos + 2 <= len(self.table):
             unit = struct.unpack_from("<H", self.table, pos)[0]
             pos += 2
             if unit == 0:
                 break
             if unit > SKIP_CODE or pos + 2 > len(self.table):
-                out.append(chr(unit))
+                # A high surrogate right before a low one makes one character. Any other surrogate
+                # stays alone and is escaped when printed.
+                if high and 0xDC00 <= unit <= 0xDFFF:
+                    out[-1] = chr(0x10000 + ((ord(out[-1]) - 0xD800) << 10) + (unit - 0xDC00))
+                    high = False
+                else:
+                    out.append(chr(unit))
+                    high = 0xD800 <= unit <= 0xDBFF
                 continue
+            high = False
             value = struct.unpack_from("<H", self.table, pos)[0]
             pos += 2
             # The value is split in two runs of 7 bits, which keeps zero bytes out of the table.
@@ -162,6 +211,43 @@ class Script:
             else:
                 out.append(chr(value))
         return "".join(out)
+
+    def action(self, entry):
+        """The name of an instruction that touches the system and its texts, or None when it is
+        only counted. Some opcodes serve several instructions, told apart by their parameters."""
+        opcode, parm = entry[0], entry[1:]
+        text = self.string
+        if opcode == READ_ENV:
+            if parm[2] == 1:
+                # ReadEnvStr stores the name between percent signs and expands it.
+                name = text(parm[1])
+                return "ReadEnvStr", [name[1:-1] if len(name) > 2 and name[0] == name[-1] == "%" else name]
+            return "ExpandEnvStrings", [text(parm[1])]
+        if opcode == REGISTER_DLL:
+            # RegDLL and UnRegDLL keep the text they show while they run, CallInstDLL keeps none.
+            return "CallInstDLL" if parm[2] == 0 else "RegisterDLL", [text(parm[0]), text(parm[1])]
+        if opcode == WRITE_INI:
+            # Writes set parameter 4. A delete leaves the value at zero, and the key too for a
+            # section, and FlushINI leaves everything but the file.
+            if parm[4] == 1:
+                return "WriteINIStr", [text(parm[3]), text(parm[0]), text(parm[1]), text(parm[2])]
+            if parm[0] == 0:
+                return "FlushINI", [text(parm[3])]
+            if parm[1] == 0:
+                return "DeleteINISec", [text(parm[3]), text(parm[0])]
+            return "DeleteINIStr", [text(parm[3]), text(parm[0]), text(parm[1])]
+        if opcode == DELETE_REG:
+            view = 0
+            if parm[4] & DELREG_KEY:
+                view = (VIEW_32 if parm[4] & DELREG_VIEW_32 else 0) | (VIEW_64 if parm[4] & DELREG_VIEW_64 else 0)
+            return "DeleteReg", [root_key(parm[1], view), text(parm[2]), text(parm[3])]
+        if opcode == WRITE_REG:
+            data = f"({DATA_TYPES.get(parm[5], 'type ' + str(parm[5]))} data)" if parm[4] == REG_BINARY else text(parm[3])
+            return "WriteReg", [root_key(parm[0]), text(parm[1]), text(parm[2]), data]
+        if opcode in PRINTED:
+            name, fields = OPCODES[opcode]
+            return name, [text(parm[field]) for field in fields]
+        return None
 
     def entries(self):
         for index in range(self.entries_count):
@@ -180,6 +266,16 @@ class Script:
             pos = end + 1
 
 
+def root_key(value, view=0):
+    """The name of a registry root key, with the view it is forced to."""
+    value &= 0xFFFFFFFF
+    view |= value & (VIEW_32 | VIEW_64)
+    name = REG_ROOTS.get(value & ~(VIEW_32 | VIEW_64))
+    if name is None:
+        return f"root {value:#x}"
+    return name + {VIEW_32: "32", VIEW_64: "64", VIEW_32 | VIEW_64: "ANY"}.get(view, "")
+
+
 def main():
     parser = argparse.ArgumentParser(description="Print what an NSIS installer does without running it.")
     parser.add_argument("file")
@@ -194,12 +290,13 @@ def main():
         return 2
     counts = Counter()
     for entry in script.entries():
-        opcode = entry[0]
-        name, fields = OPCODES.get(opcode, (f"op{opcode}", ()))
+        action = script.action(entry)
+        if action is None:
+            counts[OPCODES.get(entry[0], (f"op{entry[0]}",))[0]] += 1
+            continue
+        name, texts = action
         counts[name] += 1
-        if opcode in PRINTED:
-            texts = [script.string(entry[1 + field]) for field in fields]
-            print("\t".join([name] + [escape(text) for text in texts if text]))
+        print("\t".join([name] + [escape(text) for text in texts if text]))
     print()
     print("[Instructions]")
     for name, count in counts.most_common():
