@@ -318,11 +318,11 @@ python3 -m unittest discover -s tests
 The tests build their inputs in code (small PE files for `bpl-xref`, a blueprint export for
 `kismet-trace`, localization files and saves for `ue-locres` and `ue-save`, installers of every
 format for `inno-unpack` and `nsis-script`, DPMX archives for `hsp-unpack`), so no real binaries or
-games are needed. The `inno-unpack` tests also read trimmed copies of installers built by the
-official Inno Setup compilers, which don't run, kept in `tests/fixtures/inno` with the script, the
-generator, their origin and the licenses that apply. The `ue-locres` and `ue-save` tests also read
-`.locres` files and saves copied from other repositories into `tests/fixtures/ue` with their
-commits, hashes and licenses.
+games are needed. The `inno-unpack` and `nsis-script` tests also read trimmed copies of installers
+built by the official Inno Setup and NSIS compilers, which don't run, kept in `tests/fixtures/inno`
+and `tests/fixtures/nsis` with the script, the generator, their origin and the licenses that apply.
+The `ue-locres` and `ue-save` tests also read `.locres` files and saves copied from other
+repositories into `tests/fixtures/ue` with their commits, hashes and licenses.
 The `bpl-xref` tests need `pefile` and are
 skipped without it, the `vcall` ones also need `capstone`, and the `inno-unpack` tests that check XXH128 digests need `xxhash`.
 

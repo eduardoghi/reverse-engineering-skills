@@ -4,6 +4,10 @@
 tests/fixtures/inno/src/** -text
 tests/fixtures/inno/licenses/** -text
 tests/fixtures/inno/*.xz binary
+tests/fixtures/nsis/src/** -text
+tests/fixtures/nsis/fixture.nsi -text
+tests/fixtures/nsis/licenses/** -text
+tests/fixtures/nsis/*.xz binary
 tests/fixtures/ue/locres/** -text
 tests/fixtures/ue/saves/** -text
 tests/fixtures/ue/licenses/** -text

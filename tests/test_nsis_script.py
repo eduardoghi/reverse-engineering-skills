@@ -1,9 +1,17 @@
-"""Tests for bin/nsis-script against installers built here.
+"""Tests for bin/nsis-script.
 
-The builder writes the first header and a script header with the block table, the
-entries and a Unicode string table, in each layout the tool reads. Run with
-`python3 -m unittest discover -s tests`.
+OfficialBuilds reads trimmed copies of installers that the official compilers of
+NSIS 3.13 and 3.0 built from fixtures/nsis/fixture.nsi, and compares what the tool
+prints with what each line of that script asks for. fixtures/nsis/README.md says how
+they were made.
+
+The other tests build installers here, with the first header and a script header with
+the block table, the entries and a Unicode string table, in each layout the tool reads.
+They reach what no official compiler writes, such as damaged headers and the opcodes
+that makensis never emits. Run with `python3 -m unittest discover -s tests`.
 """
+import hashlib
+import json
 import lzma
 import os
 import struct
@@ -258,3 +266,120 @@ class Failures(ToolCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+FIXTURES = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fixtures", "nsis")
+
+
+def official_fixtures():
+    with open(os.path.join(FIXTURES, "manifest.json"), encoding="utf-8") as source:
+        return json.load(source)["fixtures"]
+
+
+def script_actions(release, latest):
+    """What fixtures/nsis/fixture.nsi asks for, line by line, as nsis-script prints it. SetOutPath
+    creates its folder, ExecWait is Exec, RegDLL and UnRegDLL show the function they call, and
+    DeleteRegValue and DeleteRegKey are both DeleteReg."""
+    lines = [
+        "CreateDirectory\t$INSTDIR", "ExtractFile\treadme.txt", "ExtractFile\tdata.bin",
+        "SetFileAttributes\tC:\\X\\attributes.txt", "CreateDirectory\tC:\\X\\created",
+        "Rename\tC:\\X\\old.txt\tC:\\X\\new.txt", "GetFullPathName\tC:\\X\\full.txt", "SearchPath\tsearched.exe",
+        "DeleteFile\tC:\\X\\deleted.txt", "RMDir\tC:\\X\\removed", "ReadEnvStr\tREAD_VAR",
+        "ExpandEnvStrings\t%EXPAND_VAR%\\x", "ExecShell\topen\tC:\\X\\shell.exe\t/shell",
+        'Exec\t"C:\\X\\run.exe" /run', 'Exec\t"C:\\X\\wait.exe" /wait',
+        "RegisterDLL\tC:\\X\\reg.dll\tDllRegisterServer", "RegisterDLL\tC:\\X\\unreg.dll\tDllUnregisterServer",
+        "CallInstDLL\tC:\\X\\call.dll\tCallMe", "CreateShortcut\tC:\\X\\link.lnk\tC:\\X\\target.exe\t/params",
+        "CopyFiles\tC:\\X\\from\\*.*\tC:\\X\\to", "WriteINIStr\tC:\\X\\file.ini\tSection\tKey\tValue",
+        "DeleteINIStr\tC:\\X\\file.ini\tSection\tGone", "DeleteINISec\tC:\\X\\file.ini\tOld", "FlushINI\tC:\\X\\file.ini",
+        "WriteReg\tHKCU\tSoftware\\NsisFixture\tStr\ttext", "WriteReg\tHKLM\tSoftware\\NsisFixture\tExpand\t%TEMP%\\x",
+        "WriteReg\tSHCTX\tSoftware\\NsisFixture\tDword\t0x1234",
+        "WriteReg\tHKCR\tSoftware\\NsisFixture\tBin\t(REG_BINARY data)",
+        "DeleteReg\tHKCU\tSoftware\\NsisFixture\tStr", "DeleteReg\tHKU\tSoftware\\NsisFixture",
+        "FileOpen\tC:\\X\\opened.txt", "FindFirst\tC:\\X\\*.log", "Abort\tstopped"]
+    builtin = ["$0", "$9", "$R0", "$R9", "$CMDLINE", "$INSTDIR", "$OUTDIR", "$EXEDIR", "$LANGUAGE", "$TEMP", "$PLUGINSDIR",
+               "$EXEPATH", "$EXEFILE", "$HWNDPARENT", "$_CLICK", "$_OUTDIR"]
+    # Variables declared with Var follow the 32 that NSIS declares itself, in the order of the script.
+    declared = [f"$var{32 + number - 1}" for number in (1, 96, 97)]
+    # Shell folders keep the CSIDL for the current user in the low byte and the one for all users in
+    # the high byte, as build.cpp of makensis pairs them. CSIDL_WINDOWS is 0x24, CSIDL_SYSTEM 0x25,
+    # CSIDL_LOCAL_APPDATA 0x1C and CSIDL_COMMON_APPDATA 0x23. $LOCALAPPDATA is paired with itself in
+    # 3.0 and with CSIDL_COMMON_APPDATA in 3.13.
+    local_appdata = (0x1C, 0x1C) if release == "3.0" else (0x1C, 0x23)
+    shell = [f"$SHELL({all_users << 8 | current:#x})" for current, all_users in ((0x24, 0x24), (0x25, 0x25), local_appdata)]
+    lines += [f"DeleteFile\t{name}\\a" for name in builtin + declared + shell]
+    lines.append("DeleteFile\tC:\\X\\$dollar")
+    lines += ["DeleteFile\tC:\\X\\Ol\u00e1 \u00e7\u00e3o", "DeleteFile\tC:\\X\\\u65e5\u672c\u8a9e",
+              "DeleteFile\tC:\\X\\\U0001F600", "DeleteFile\tC:\\X\\a\\u0001b\\u0004c\\u0009d"]
+    if latest:
+        lines += ["WriteReg\tHKCU32\tSoftware\\NsisFixture\tMulti\t(REG_MULTI_SZ data)",
+                  "WriteReg\tHKLM64\tSoftware\\NsisFixture\tNone\t(REG_NONE data)", "DeleteReg\tHKLM64\tSoftware\\NsisFixture"]
+    return lines + ["WriteUninstaller\tC:\\X\\uninst.exe"]
+
+
+def script_counts(latest):
+    """How many times the script uses each instruction that nsis-script only counts."""
+    counts = {"FileWrite": 1, "FileRead": 1, "FileSeek": 1, "FileClose": 1, "FindNext": 1, "FindClose": 1,
+              "SectionSet": 1, "InstTypeSet": 1, "LockWindow": 1, "FileWriteUTF16": 1, "FileReadUTF16": 1}
+    if latest:
+        # GetKnownFolderPath and GetWinVer.
+        counts["GetOSInfo"] = 2
+    return counts
+
+
+class OfficialBuilds(ToolCase):
+    """Trimmed copies of installers that the official compilers built from fixtures/nsis/fixture.nsi."""
+
+    def unpack(self, entry):
+        with open(os.path.join(FIXTURES, entry["file"]), "rb") as source:
+            data = lzma.decompress(source.read())
+        self.assertEqual(hashlib.sha256(data).hexdigest(), entry["trimmed"]["sha256"])
+        return data
+
+    def readable(self):
+        return {name: entry for name, entry in official_fixtures().items()
+                if "ANSI" not in entry["defines"] and entry["defines"].get("COMPRESSOR") != "bzip2"}
+
+    def test_every_action_of_the_script_is_printed(self):
+        for name, entry in self.readable().items():
+            with self.subTest(fixture=name):
+                code, out, err = self.run_tool(self.unpack(entry))
+                self.assertEqual(code, 0, err)
+                printed = out[:out.index("\n\n[Instructions]")].split("\n")
+                self.assertEqual(printed, script_actions(entry["release"], "LATEST" in entry["defines"]))
+
+    def test_every_instruction_is_counted_under_its_name(self):
+        for name, entry in self.readable().items():
+            with self.subTest(fixture=name):
+                code, out, err = self.run_tool(self.unpack(entry))
+                self.assertEqual(code, 0, err)
+                counts = {}
+                for line in out[out.index("[Instructions]") + len("[Instructions]\n"):].strip().split("\n"):
+                    number, instruction = line.split("\t")
+                    counts[instruction] = int(number)
+                actions = script_actions(entry["release"], "LATEST" in entry["defines"])
+                expected = dict(script_counts("LATEST" in entry["defines"]))
+                for line in actions:
+                    instruction = line.split("\t")[0]
+                    expected[instruction] = expected.get(instruction, 0) + 1
+                for instruction, number in expected.items():
+                    self.assertEqual(counts.get(instruction), number, instruction)
+                # makensis never writes these, so their names must not show up.
+                for absent in ("LogText", "GetLabelAddr", "GetFunctionAddr", "op66", "op70"):
+                    self.assertNotIn(absent, counts)
+
+    def test_unsupported_formats_are_refused_by_name(self):
+        for name, entry in official_fixtures().items():
+            if entry in self.readable().values():
+                continue
+            with self.subTest(fixture=name):
+                code, _, err = self.run_tool(self.unpack(entry))
+                self.assertEqual(code, 2)
+                # bzip2 is found before the header is read, so an ANSI bzip2 installer would say bzip2.
+                expected = "compressed with bzip2" if entry["defines"].get("COMPRESSOR") == "bzip2" else "ANSI installer"
+                self.assertIn(expected, err)
+
+    def test_fixtures_cover_every_variant(self):
+        variants = {(entry["release"], entry["variant"]) for entry in official_fixtures().values()}
+        expected = {("3.13", variant) for variant in ("zlib", "zlib-solid", "lzma", "lzma-solid", "stored", "bzip2",
+                                                      "bzip2-solid", "ansi")}
+        self.assertEqual(variants, expected | {("3.0", "lzma-solid")})
+
