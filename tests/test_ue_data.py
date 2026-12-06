@@ -209,9 +209,24 @@ class SaveTest(Files):
         for line in ("SaveSlot\tStrProperty\t10 bytes\t'slot1'", "Score\tIntProperty\t4 bytes\t42",
                      "Hard\tBoolProperty\t0 bytes\ttrue", "SavedAt\tStructProperty DateTime\t8 bytes\t2026-10-24T21:37:26",
                      "Where\tStructProperty Vector\t12 bytes\t(1.5, -2.0, 3.0)",
-                     "Maps\tArrayProperty NameProperty\t22 bytes\t2 items ['Town', 'Lake']",
-                     "4 bytes after the property list"):
+                     "Maps\tArrayProperty NameProperty\t22 bytes\t2 items ['Town', 'Lake']"):
             self.assertIn(line, out)
+        # The save ends with the flag that says the object has no GUID.
+        self.assertNotIn("object GUID", out)
+        self.assertNotIn("bytes after", out)
+
+    def test_object_guid_after_the_property_list(self):
+        body = self.OLD.head() + self.OLD.props()[:-4]
+        guid = bytes(range(16))
+        cases = [(struct.pack("<I", 1) + guid, "object GUID 000102030405060708090a0b0c0d0e0f\n"),
+                 (struct.pack("<I", 0) + b"actors", f"6 bytes after the object GUID flag, from offset {len(body) + 4}"),
+                 (struct.pack("<I", 1) + guid + b"xy", f"2 bytes after the object GUID, from offset {len(body) + 20}"),
+                 # A flag is 0 or 1, and one without its 16 bytes isn't the flag either.
+                 (struct.pack("<I", 7), f"4 bytes after the property list, from offset {len(body)}"),
+                 (struct.pack("<I", 1) + guid[:8], f"12 bytes after the property list, from offset {len(body)}")]
+        for i, (tail, line) in enumerate(cases):
+            with self.subTest(tail=tail):
+                self.assertIn(line, self.ok("ue-save", "props", self.write(f"guid{i}.sav", body + tail)))
 
     def test_custom_versions_and_guid_bytes(self):
         out = self.ok("ue-save", "props", self.write("new.sav", self.NEW.build()))

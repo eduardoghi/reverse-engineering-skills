@@ -185,8 +185,10 @@ Use the Oodle library the exporter downloaded. `ue-save` reads the custom versio
 version 2 on, as the format says, but one game built on UE 4.11 had no block in its header. A class
 name where the block should be is read as no block, and the header line then says `no custom version
 block`. The tag before the items of struct arrays is found from the bytes, because the same game
-declared package version 500, from which Unreal writes that tag, and its saves had none. Games can
-also append their own data after the property list, and `props` says how many bytes follow it.
+declared package version 500, from which Unreal writes that tag, and its saves had none. After the
+property list Unreal writes a 32-bit flag that says whether a 16-byte GUID of the object follows,
+and `props` prints the GUID when there is one. Games can append their own data after that, and
+`props` says how many bytes follow.
 Property tags of UE 5.4 and newer use a different layout and are refused.
 
 Work on copies. Before putting a save from elsewhere in the game's folder, back up the folder and

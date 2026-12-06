@@ -356,6 +356,22 @@ def list_props(r, h, depth, indent, out):
     raise Malformed(f"the property list ends at byte {r.pos} without None")
 
 
+def object_guid(r):
+    """Read what UObject::Serialize writes after the property list through
+    FLazyObjectPtr::PossiblySerializeObjectGuid, a 32-bit bool that is 0 or 1 and, when it is 1, the
+    16-byte GUID of the object. Return the GUID in hex, "" when the flag says there is none, or None
+    when the bytes there aren't that flag, which leaves the reader where it was."""
+    probe = Reader(r.data, r.pos, r.end)
+    try:
+        flag = probe.unpack("<I")
+        guid = probe.take(16).hex() if flag == 1 else "" if flag == 0 else None
+    except Malformed:
+        return None
+    if guid is not None:
+        r.pos = probe.pos
+    return guid
+
+
 def cmd_unpack(data, args):
     with open(args.out, "wb") as fh:
         fh.write(data)
@@ -377,9 +393,13 @@ def cmd_props(data, args):
         list_props(r, h, args.depth, 0, out)
     finally:
         print("\n".join(out))
-    # Games can append their own data after the property list, such as saved actors.
+    guid = object_guid(r)
+    if guid:
+        print(f"object GUID {guid}")
+    # Games can append their own data after the object, such as saved actors.
     if r.pos < len(data):
-        print(f"{len(data) - r.pos} bytes after the property list, from offset {r.pos}")
+        after = "the property list" if guid is None else "the object GUID" if guid else "the object GUID flag"
+        print(f"{len(data) - r.pos} bytes after {after}, from offset {r.pos}")
 
 
 def main():
@@ -396,7 +416,9 @@ def main():
                        description="Print the GVAS header and the top-level properties, one per line "
                                    "with name, type, size and value. Simple values are decoded, "
                                    "structs and arrays show their type and size. With --depth N, the "
-                                   "fields of structs and of arrays of structs are listed N levels deep.")
+                                   "fields of structs and of arrays of structs are listed N levels deep. "
+                                   "The GUID of the save object follows when it has one, and any bytes "
+                                   "after the object are counted.")
     p.add_argument("file")
     p.add_argument("--oodle", metavar="LIB", help="Oodle library for Oodle-compressed blocks")
     p.add_argument("--depth", type=int, default=0, help="levels of struct fields to list (default 0)")
