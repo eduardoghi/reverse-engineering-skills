@@ -53,8 +53,10 @@ Read only the file that matches the problem. Each one is self-contained.
 
    A fragment works too. It is reported as `'Customer' in 'CustomerName' at 0x...`, with the references
    of the literal that holds it. For each match it prints the literal kind guessed from the bytes before it (AnsiString,
-   UnicodeString, ShortString), every relocated pointer to it in code, the nearest
-   `push ebp; mov ebp, esp` before each reference and the exports around it. Nested procedures are
+   UnicodeString, ShortString), every relocated pointer to it in code, the function that holds each
+   reference and the exports around it. The function is the nearest known start (an export, a
+   published method, the target of a call or a prologue) whose code reaches the reference. When none
+   does, it prints the nearest `push ebp; mov ebp, esp` instead, marked as not checked. Nested procedures are
    not exported and sit right before their parent, so when the reference is between two exports the
    "next" one is often the owner.
 
@@ -88,7 +90,10 @@ Read only the file that matches the problem. Each one is self-contained.
    Find the form by a caption or label in the text output, then take the component's `OnClick`,
    `OnChange` or other event. `--events` prints each handler with the exported method it names
    (`@Unit@TForm@BtnSaveClick$qqrp14System@TObject`), so the address is ready for steps 4 to 6.
-   Events inside collection items show up as `Edit1.Buttons[0].OnClick`. Without an export, as in
+   Events inside collection items show up as `Edit1.Buttons[0].OnClick`. Dataset events such as
+   `BeforePost` and `AfterOpen` don't start with `On`, so a property counts as an event when it starts
+   with `On` or when its value names a method of the form's class or an ancestor in this file. An
+   event whose handler is only in another package and doesn't start with `On` is missed. Without an export, as in
    an EXE or for a handler an ancestor form declares, it looks the name up in the published method
    tables of the form's class and its ancestors and prints `0x... TFOrderEdit.BtnSaveClick
    (published)`. When the ancestry continues in another package it names the imported ancestor
@@ -114,9 +119,10 @@ Read only the file that matches the problem. Each one is self-contained.
    bpl-xref calls app.bpl 0x0045a1c0 '@Uorders@TOrder@Post$qqrv'
    ```
 
-   It takes hex addresses or exact export names and lists `call`/`jmp rel32` instructions plus
-   relocated pointers (VMT slots, event handler tables). The rel32 hits come from a byte scan, not
-   from disassembly, so treat them as candidates and check each one with `pd 1 @ addr`. Virtual and
+   It takes hex addresses or exact export names and lists direct calls and jumps, conditional and
+   short ones included, plus relocated pointers (VMT slots, event handler tables). The jumps come
+   from a byte scan, not from disassembly, so treat them as candidates and check each one with
+   `pd 1 @ addr`, the short ones above all. Virtual and
    interface calls go through `call dword [reg + offset]` and don't show up. For those, find the VMT
    slot that points at the method (a `ptr` hit) and search for its offset.
 
@@ -148,7 +154,15 @@ Read only the file that matches the problem. Each one is self-contained.
    constant-index writes inside the declaring class store. A write through an object of unknown
    class joins the result when its value has a known class, and doesn't count when the value can't
    be a reference (a setcc, an 8- or 16-bit value, a bit count, a shifted or multiplied constant,
-   or a code address that isn't a class).
+   or a code address that isn't a class). Writes through objects of unknown class alone leave the
+   field open, since the class's own writes went unseen, and `Self` of a constructor is the class
+   it constructs. A field cleared with `IntfClear` whose address then goes on to another routine,
+   the way the compiler passes an out parameter, leaves it open too.
+
+   A VMT slot counts only up to the last slot of the class, which ends where the next table the
+   VMT header points at or the next class begins. An interface stub that calls a virtual method
+   through the VMT lists that method in the class and in every subclass, as `interface, VMT +0x38
+   of TComponent`. A stub of any other shape is listed by its own address as `interface stub`.
 
    A field of a record the function gets by reference, a parameter that every caller fills with the
    address of one of its own locals (`lea eax, [ebp - X]`), holds what that local holds in each
@@ -163,7 +177,10 @@ Read only the file that matches the problem. Each one is self-contained.
 
    A call on an interface pointer (`mov ebx, [eax]; call dword [ebx + 0x74]`) doesn't use the class
    VMT. Its slot holds a stub that adjusts `Self` and jumps to the method (`add eax, -0x1c; jmp
-   Method`, or `add dword [esp+4], -0x18; jmp Method` for a stdcall method), and the tables of all
+   Method`, or `add dword [esp+4], -0x18; jmp Method` for a stdcall method). When the method is
+   virtual, the stub calls it through the VMT instead (`add eax, -0x1c; push eax; mov eax, [eax];
+   mov eax, [eax + 0x38]; xchg [esp], eax; ret`, or `jmp dword [eax + 0x38]` after the stdcall
+   adjustment), so the target depends on the class of the object. The tables of all
    the interfaces of a class sit one after another. To name the method behind an offset, take a
    method you know the interface has, find its stub (the `jmp` that `bpl-xref calls` lists for the
    method), then the pointer to the stub (a `ptr` hit), and walk back to the start of that table.
@@ -343,6 +360,10 @@ with a literal can be read statically wherever a method reads it.
   before the call. A 4-byte immediate holds the length byte and up to three characters
   (`mov dword [ebp - X], 0x43424103` is `"\x03ABC"`), and a longer one is copied from a literal with
   `lea edi, [ebp - X]; mov esi, <literal>; movsd`. `LStrFromString` then turns it into an AnsiString.
+  A literal passed as `PChar` or `PWideChar`, such as a registry key, a DLL name or the name for
+  `GetProcAddress`, has no header, only the text and a terminating zero. `bpl-xref` finds those
+  through the relocated pointers to them, so not in a file without a relocation table, and only
+  with at least 4 ASCII or 3 Latin-1 UTF-16 characters. Search a shorter one with `str`.
   Exports such as `@System@@UStrCat` mean Delphi 2009
   or later, `@System@@LStrCat` alone means an older compiler.
 - **Calls to other packages** go through a `jmp dword [import]` thunk. rizin names it

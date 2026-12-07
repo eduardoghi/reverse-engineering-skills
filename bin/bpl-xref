@@ -39,6 +39,9 @@ PROLOGUE = b"\x55\x8b\xec"
 IMAGE_SCN_MEM_EXECUTE = 0x20000000
 IMAGE_REL_BASED_HIGHLOW = 3
 MAX_LITERAL = 1 << 16
+# The longest zero-terminated literal without a header that is looked for, in characters.
+MAX_PCHAR = 4096
+SHORT_NAME = re.compile(rb"[A-Za-z_][\w<>.,$ `\[\]]*")
 RT_STRING = 6
 RT_RCDATA = 10
 DFM_SIGNATURE = b"TPF0"
@@ -98,12 +101,18 @@ class Image:
         self.data = pe.__data__
         self.base = pe.OPTIONAL_HEADER.ImageBase
         self.code = [s for s in pe.sections if s.Characteristics & IMAGE_SCN_MEM_EXECUTE]
+        # (start RVA, size in memory, file offset, size in the file) of each section.
+        self._sections = [(s.VirtualAddress, max(s.Misc_VirtualSize, s.SizeOfRawData), s.PointerToRawData,
+                           min(s.SizeOfRawData, max(len(self.data) - s.PointerToRawData, 0))) for s in pe.sections]
+        self._headers = min(pe.OPTIONAL_HEADER.SizeOfHeaders, len(self.data))
         self.relocs = self._highlow_relocs()
         self.funcs = self._exported_functions()
         self.func_addrs = [a for a, _ in self.funcs]
         self._classes = None
         self.vmt_layout = None
         self.vmt = VMT_LAYOUTS["Delphi 2 to 2007"]  # replaced once classes() has scanned the file
+        self._vmt_marks = None
+        self._starts = None
         self._iat = None
         self._strings = None
         self._records = None
@@ -131,14 +140,16 @@ class Image:
         return None if rva is None else self.base + rva
 
     def to_off(self, va):
-        # pefile hands back an RVA outside every section unchanged, a negative
-        # one included, and values read from the file can be anything.
-        if va < self.base:
+        """File offset of va, or None when the file has no byte for it. Values read from the file
+        can be anything. The part of a section past its data in the file, such as all of BSS,
+        is zeros the loader adds, and outside the sections only the headers are in the file."""
+        rva = va - self.base
+        if rva < 0:
             return None
-        try:
-            return self.pe.get_offset_from_rva(va - self.base)
-        except pefile.PEFormatError:
-            return None
+        for start, size, raw, raw_size in self._sections:
+            if start <= rva < start + size:
+                return raw + rva - start if rva - start < raw_size else None
+        return rva if rva < self._headers else None
 
     def read_u32(self, va):
         off = self.to_off(va)
@@ -226,8 +237,52 @@ class Image:
                     yield va0 + ref - start, target
                     ref = data.find(pat, ref + 1, start + size)
 
+    def boundary(self, va):
+        """Whether va is where a function can start: aligned to 4, after a ret, a jump or the
+        padding the compiler puts between functions."""
+        off = self.to_off(va)
+        if va % 4 or off is None or off < 3:
+            return False
+        before = bytes(self.data[off - 3:off])
+        return (before[-1] in (0xC3, 0x90, 0xCC, 0x00) or before[-2:] == b"\x8b\xc0"
+                or before == b"\x8d\x40\x00" or before[0] == 0xC2 or before[-2] == 0xEB)
+
+    def function_starts(self):
+        """Sorted addresses known to start a function: exports, published methods, and code at a
+        boundary that a direct call, a relocated pointer or the prologue push ebp; mov ebp, esp
+        marks. A call found in the bytes can sit inside another instruction, so it only counts
+        at a boundary."""
+        if self._starts is None:
+            starts = set(self.func_addrs)
+            for vmt in self.classes():
+                starts |= {code for _, code in self.published_methods(vmt) if self.in_code(code)}
+            marks = set()
+            for begin, size, va0 in self.code_ranges():
+                chunk = self.data[begin:begin + size]
+                for m in re.finditer(rb"\xe8", chunk[:max(size - 4, 0)]):
+                    marks.add((va0 + m.start() + 5 + struct.unpack_from("<i", chunk, m.start() + 1)[0]) & 0xFFFFFFFF)
+                marks |= {va0 + m.start() for m in re.finditer(re.escape(PROLOGUE), chunk)}
+            if self.relocs is not None:
+                marks |= {self.read_u32(self.base + rva) for rva in self.relocs}
+            starts |= {t for t in marks if t is not None and self.in_code(t) and self.boundary(t)}
+            self._starts = sorted(starts)
+        return self._starts
+
+    def straight_to(self, start, va):
+        """Whether the instructions from start, decoded in a straight line, reach the one that holds
+        va with no ret before it."""
+        off = self.to_off(start)
+        if off is None:
+            return False
+        for x in disassembler().disasm(bytes(self.data[off:off + va - start + 16]), start):
+            if x.address + x.size > va:
+                return x.address <= va
+            if x.mnemonic.startswith("ret"):
+                return False
+        return False
+
     def describe(self, va):
-        """Lines locating va: nearest prologue and surrounding exports, or its section."""
+        """Lines locating va: the function that holds it and surrounding exports, or its section."""
         if not self.in_code(va):
             section = self.pe.get_section_by_rva(va - self.base)
             name = section.Name.rstrip(b"\0").decode("latin-1") if section else "?"
@@ -235,9 +290,28 @@ class Image:
         lines = []
         off = self.to_off(va)
         section = self.pe.get_section_by_rva(va - self.base)
-        start = self.data.rfind(PROLOGUE, section.PointerToRawData, off)
-        if start != -1:
-            lines.append(f"nearest prologue 0x{self.to_va(start):08x}")
+        starts = self.function_starts()
+        i = bisect.bisect_right(starts, va) - 1
+        found = None
+        # The nearest known start whose code, followed through its jumps, reaches va.
+        # va is usually the operand of an instruction, the pointer inside a mov or a push.
+        for start in starts[max(i - 3, 0):i + 1][::-1]:
+            if va - start < FLOW_LIMIT:
+                flow = function_flow(self, start, start)
+                if not isinstance(flow, str) and any(
+                        (x := flow.insn.get(va - k)) is not None and k < x.size for k in range(16)):
+                    found = start
+                    break
+        if found is None and i >= 0 and va - starts[i] < FLOW_LIMIT and self.straight_to(starts[i], va):
+            # A function whose jumps don't all decode, such as one with a jump through a register,
+            # still holds va when its code runs into va without a ret on the way.
+            found = starts[i]
+        if found is not None:
+            lines.append(f"function 0x{found:08x}")
+        else:
+            start = self.data.rfind(PROLOGUE, section.PointerToRawData, off)
+            if start != -1:
+                lines.append(f"nearest prologue 0x{self.to_va(start):08x}, not checked to reach it")
         i = bisect.bisect_right(self.func_addrs, va)
         if i > 0:
             a, n = self.funcs[i - 1]
@@ -252,7 +326,8 @@ class Image:
 
         Literals have a -1 reference count and a 32-bit length right before
         the text. A UnicodeString (Delphi 2009+) also has an element size of 2
-        in front of that.
+        in front of that. Control characters count, such as #7, but not NUL,
+        and not the C1 range, which an undefined cp1252 byte decodes to.
         """
         data = self.data
         off = self.to_off(va)
@@ -269,9 +344,56 @@ class Image:
             size = n
         else:
             return None
-        if not all(c.isprintable() or c in "\t\r\n" for c in text):
+        if not all(c.isprintable() or "\0" < c < " " or c == "\x7f" for c in text):
             return None
         return text, size
+
+    def pchar_at(self, va):
+        """(text, size in bytes, wide) when va starts a zero-terminated literal without a header,
+        the kind a PChar or PWideChar parameter gets. Without a header only the text tells it from
+        other data, such as code, so it takes at least 4 printable ASCII characters or 3 UTF-16
+        characters of Latin-1, and shorter texts or other characters aren't found."""
+        off = self.to_off(va)
+        if off is None or self.literal_at(va):
+            return None
+        data = self.data
+        end = off
+        while end + 1 < len(data) and end - off < 2 * MAX_PCHAR and (data[end] or data[end + 1]):
+            end += 2
+        if data[end:end + 2] == b"\0\0" and end - off >= 6 and not any(data[off + 1:end:2]):
+            text = data[off:end:2].decode("latin-1")
+            if all(c.isprintable() or c in "\t\r\n" for c in text):
+                return text, end - off, True
+        end = data.find(b"\0", off, off + MAX_PCHAR)
+        raw = data[off:end]
+        # A name the compiler keeps as a ShortString, after its length or the kind byte of its type
+        # info, reads as text too.
+        # A pointer stored in data, followed by a zero, reads as a short text too.
+        lo, hi = self.base, self.base + self.pe.OPTIONAL_HEADER.SizeOfImage
+        if (end - off < 4 or not 0x20 <= raw[0] < 0x7F
+                or (raw[0] < len(raw) and SHORT_NAME.fullmatch(raw[1:1 + raw[0]]))
+                or lo <= int.from_bytes(raw[:4], "little") < hi
+                or not all(0x20 <= b < 0x7F or b in b"\t\r\n" for b in raw)):
+            return None
+        return raw.decode("ascii"), end - off, False
+
+    def pchar_literals(self):
+        """Yield (va, text, size, wide) for each literal without a header that a relocated pointer
+        points at. Without a relocation table there is no telling them apart from numbers."""
+        if self.relocs is None:
+            return
+        targets, handlers = set(), set()
+        for rva in self.relocs:
+            value = self.read_u32(self.base + rva)
+            off = self.to_off(self.base + rva)
+            # push ebp; push handler; push fs:[eax], the frame of a try block, points at code.
+            if off is not None and self.data[off - 2:off] == b"\x55\x68" and self.data[off + 4:off + 7] == b"\x64\xff\x30":
+                handlers.add(value)
+            targets.add(value)
+        targets.discard(None)
+        for va in sorted(targets - handlers):
+            if self.pe.get_section_by_rva(va - self.base) and (lit := self.pchar_at(va)):
+                yield va, *lit
 
     def literals(self):
         """Yield (va, text, size) for each string literal the file points at.
@@ -482,6 +604,36 @@ class Image:
         self._classes = found[self.vmt_layout]
         return self._classes
 
+    def vmt_end(self, vmt):
+        """Address right after the last virtual method slot of a class, or None.
+
+        The compiler lays the tables the VMT header points at (interfaces, automation, init,
+        type info, fields, methods, dynamic methods, name) and the next class after the slots,
+        so the end is the nearest of them at or above the VMT. A class without virtual methods
+        of its own or inherited past TObject's ends at its VMT.
+        """
+        if self._vmt_marks is None:
+            classes = self.classes()
+            marks = set()
+            for va in classes:
+                marks.add(va + self.vmt["self"])
+                for field in range(self.vmt["intf"], self.vmt["name"] + 4, 4):
+                    if pointer := self.read_u32(va + field):
+                        marks.add(pointer)
+            self._vmt_marks = sorted(marks)
+        i = bisect.bisect_left(self._vmt_marks, vmt)
+        return self._vmt_marks[i] if i < len(self._vmt_marks) else None
+
+    def vmt_slot(self, vmt, offset):
+        """The method in the virtual slot at offset of a class, or None past its last slot. TObject's
+        own virtual methods sit at negative offsets, between vmtParent and the VMT. Without a
+        structure after the VMT, its end is unknown and any slot that points at code counts."""
+        end = self.vmt_end(vmt)
+        if offset <= self.vmt["parent"] or (end is not None and vmt + offset + 4 > end):
+            return None
+        target = self.read_u32(vmt + offset)
+        return target if target and self.in_code(target) else None
+
     def _aligned_dwords(self):
         for s in self.pe.sections:
             raw = self.data[s.PointerToRawData:s.PointerToRawData + s.SizeOfRawData]
@@ -658,7 +810,7 @@ def cmd_str(img, args):
     data = img.data
     any_match = False
     img.resource_strings()
-    literals = list(img.literals())
+    literals = list(img.literals()) + [(va, text, size) for va, text, size, _ in img.pchar_literals()]
     for needle in args.strings:
         # A fragment of a literal is reported once, through the literal that
         # holds it, because code points at the first character.
@@ -726,19 +878,20 @@ def cmd_calls(img, args):
         targets[va] = []
 
     data = img.data
-    # call/jmp rel32: target = address of the next instruction + rel32.
-    # Matches inside other instructions are possible but would also need to
-    # land exactly on the target.
-    opcodes = {0xE8: "call", 0xE9: "jmp"}
-    pat = re.compile(rb"[\xe8\xe9]")
+    # Direct calls and jumps, conditional ones included: target = address of the next instruction
+    # + the displacement. Matches inside other instructions are possible but would also need to
+    # land exactly on the target, which is likelier for the short forms.
+    forms = [(re.compile(rb"[\xe8\xe9]"), 1, 4), (re.compile(rb"\x0f[\x80-\x8f]"), 2, 4),
+             (re.compile(rb"[\x70-\x7f\xeb]"), 1, 1)]
     for start, size, va0 in img.code_ranges():
-        end = start + size - 4
-        for m in pat.finditer(data, start, end):
-            i = m.start()
-            va = va0 + i - start
-            target = (va + 5 + struct.unpack_from("<i", data, i + 1)[0]) & 0xFFFFFFFF
-            if target in targets:
-                targets[target].append((opcodes[data[i]], va))
+        for pat, opsize, width in forms:
+            for m in pat.finditer(data, start, start + size - width - opsize + 1):
+                i = m.start()
+                va = va0 + i - start
+                disp = struct.unpack_from("<i" if width == 4 else "<b", data, i + opsize)[0]
+                target = (va + opsize + width + disp) & 0xFFFFFFFF
+                if target in targets:
+                    targets[target].append((jump_kind(data[i:i + opsize]), va))
     for va, target in img.pointers_to(set(targets)):
         targets[target].append(("ptr", va))
 
@@ -750,6 +903,18 @@ def cmd_calls(img, args):
             print_refs(img, refs)
         else:
             print("    no references (it may only be reached through a register or a table built at run time)")
+
+
+CONDITIONS = ["o", "no", "b", "ae", "e", "ne", "be", "a", "s", "ns", "p", "np", "l", "ge", "le", "g"]
+
+
+def jump_kind(opcode):
+    """call, jmp or the mnemonic of a conditional jump, from its opcode bytes."""
+    if opcode[0] == 0xE8:
+        return "call"
+    if opcode[0] in (0xE9, 0xEB):
+        return "jmp"
+    return "j" + CONDITIONS[opcode[-1] & 0xF]
 
 
 def flag_name(prefix, text, limit):
@@ -787,9 +952,10 @@ def cmd_flags(img, args):
             chunk = img.data[off:off + (hi - lo) + 3]
             targets = {struct.unpack_from("<I", chunk, i)[0] for i in range(len(chunk) - 3)}
         targets.discard(None)
-        literals = ((va, *lit) for va in sorted(targets) if (lit := img.literal_at(va)))
+        literals = [(va, *lit) for va in sorted(targets) if (lit := img.literal_at(va))]
+        literals += [(va, *lit[:2]) for va in sorted(targets) if (lit := img.pchar_at(va))]
     else:
-        literals = img.literals()
+        literals = list(img.literals()) + [(va, text, size) for va, text, size, _ in img.pchar_literals()]
 
     strings = 0
     for va, text, size in literals:
@@ -807,6 +973,8 @@ def cmd_strings(img, args):
     lines = []
     for _va, text, size in img.literals():
         lines.append(f"{'ansi' if size == len(text) else 'unicode'}\t{text!r}")
+    for _va, text, _size, wide in img.pchar_literals():
+        lines.append(f"{'pwidechar' if wide else 'pchar'}\t{text!r}")
     records = img.resstring_records()
     for ident, texts in img.resource_strings().items():
         names = sorted(name for rec in records.get(ident, []) if (name := img.export_name(rec)))
@@ -1061,28 +1229,52 @@ def dfm_without(obj, names):
     return dict(obj, props=props(obj["props"]), children=[dfm_without(c, names) for c in obj["children"]])
 
 
-def dfm_events(obj, owner=None):
+def dfm_events(obj, owner=None, methods_of=None):
     """Yield (owner class, component, event, handler) for each event property.
 
     Handlers are methods of the class that owns the form, or of a frame when
-    the component sits inside an inline frame.
+    the component sits inside an inline frame. TReader tells an event by the
+    type of the property, which the form doesn't hold, so an identifier is
+    an event when the property starts with On or when methods_of(owner), the
+    lowercase method names of the owner class, has it (BeforePost, AfterOpen).
     """
     if owner is None or obj["flags"] & DfmReader.FLAG_INLINE:
         owner = obj["class"]
-    for comp, event, handler in prop_events(obj["name"], obj["props"]):
+    methods = methods_of(owner) if methods_of else set()
+    for comp, event, handler in prop_events(obj["name"], obj["props"], methods):
         yield owner, comp, event, handler
     for child in obj["children"]:
-        yield from dfm_events(child, owner)
+        yield from dfm_events(child, owner, methods_of)
 
 
-def prop_events(path, props):
+def prop_events(path, props, methods=frozenset()):
     """Yield (path, event, handler) from properties, including collection items."""
     for name, (kind, value) in props:
-        if name.startswith("On") and kind == "ident" and value != "nil":
+        if kind == "ident" and value != "nil" and (name.startswith("On") or value.lower() in methods):
             yield path, name, value
         elif kind == "collection":
             for i, (_index, item) in enumerate(value):
-                yield from prop_events(f"{path}.{name}[{i}]", item)
+                yield from prop_events(f"{path}.{name}[{i}]", item, methods)
+
+
+def class_methods(img, by_class):
+    """methods_of() for dfm_events: the lowercase names of the exported and published methods of a
+    class and of its ancestors in this file."""
+    exported = collections.defaultdict(set)
+    for cls, method in by_class:
+        exported[cls].add(method)
+    cache = {}
+
+    def methods_of(owner):
+        if owner not in cache:
+            names = set(exported[owner.lower()])
+            for vmt in img.class_vmts(owner):
+                for cls in img.ancestry(vmt)[0]:
+                    names |= exported[img.classes()[cls].lower()]
+                    names |= {name.lower() for name, _ in img.published_methods(cls)}
+            cache[owner] = names
+        return cache[owner]
+    return methods_of
 
 
 def method_index(img):
@@ -1116,9 +1308,10 @@ def cmd_dfm(img, args):
     elif args.events or args.all or args.json:
         selected = forms
     else:
+        methods_of = class_methods(img, method_index(img)[0])
         for res, size, obj, err in forms:
             if obj:
-                n = sum(1 for _ in dfm_events(obj))
+                n = sum(1 for _ in dfm_events(obj, methods_of=methods_of))
                 print(f"{safe(res)}  {safe(obj['name'])}: {safe(obj['class'])}  {size} bytes  {n} events")
             else:
                 print(f"{safe(res)}  {size} bytes  unreadable: {err}")
@@ -1138,6 +1331,7 @@ def cmd_dfm(img, args):
         return
 
     by_class, by_method = method_index(img) if args.events else ({}, {})
+    methods_of = class_methods(img, by_class)
     for res, size, obj, err in selected:
         if not obj:
             print(f"{safe(res)}: unreadable: {err}")
@@ -1145,7 +1339,7 @@ def cmd_dfm(img, args):
         if not args.events:
             print("\n".join(dfm_text(dfm_without(obj, DFM_GEOMETRY) if args.no_geometry else obj)))
             continue
-        for owner, comp, event, handler in dfm_events(obj):
+        for owner, comp, event, handler in dfm_events(obj, methods_of=methods_of):
             exact = by_class.get((owner.lower(), handler.lower()))
             print(f"{safe(res)}  {safe(comp)}.{safe(event)} = {safe(handler)}")
             if exact:
@@ -1421,6 +1615,12 @@ def var_type(mods, t):
 def class_of_method(name):
     """TClass for @Unit@TClass@Method$... and for its destructor, or None."""
     m = re.match(r"@(?:[^@$]+@)+?(T[^@$]+)@(?:[^@$]+|\$bdtr)\$", name or "")
+    return m.group(1) if m else None
+
+
+def class_of_constructor(name):
+    """TClass for the constructor @Unit@TClass@$bctr$..., or None."""
+    m = re.match(r"@(?:[^@$]+@)+?(T[^@$]+)@\$bctr\$", name or "")
     return m.group(1) if m else None
 
 
@@ -2358,6 +2558,11 @@ class Flow:
             return [alt(None, step=f"{where} set by {self.insn[va].mnemonic} {self.insn[va].op_str} at 0x{va:08x}")]
         if kind == "call":
             name = self.callee(self.insn[va])
+            owner = self.img.export_name(self.start) or ""
+            if name.split("$")[0] == "@System@@ClassCreate" and class_of_constructor(owner):
+                cls = class_of_constructor(owner)
+                return [alt("class", cls, False, ("def", va),
+                            f"the object @ClassCreate makes at 0x{va:08x} in the constructor {owner}")]
             if "$bctr$" in name:
                 refs = self.reaching("eax", va)
                 cls = None
@@ -2454,6 +2659,11 @@ class Flow:
         if isinstance(loc, tuple) or loc not in ("eax", "edx", "ecx") or not name:
             return alt(None, step=f"{loc} at the start of the function")
         if "$bctr$" in name:
+            # eax is the object, or the class reference when the constructor allocates it, and then
+            # @ClassCreate turns it into the object before any use. Either way a cls or a descendant.
+            cls = class_of_constructor(name)
+            if loc == "eax" and cls:
+                return alt("class", cls, False, ("entry", "eax"), f"Self of the constructor {name}")
             return alt(None, step=f"{loc} at the start of the constructor {name}")
         cls = class_of_method(name)
         regs = ["eax", "edx", "ecx"]
@@ -2507,6 +2717,10 @@ class Flow:
         """Whether the origin of a value runs at most once in a call of the function."""
         if origin[0] == "entry":
             return True
+        if origin[1] not in self.block_of:
+            # A value written by another routine, such as a nested procedure that sets a local
+            # of this one, can't be shown to run once here.
+            return False
         b = self.block_of[origin[1]]
         work = list(self.succ[b] | self.handlers)
         seen = set(work)
@@ -3794,6 +4008,9 @@ FIELD_WRITES = {}
 FIELD_WRITES_ACTIVE = set()
 # RTL helpers that take the address of a field in eax and store the value in edx (IntfCopy) or nil.
 FIELD_STORE_HELPERS = {"@System@@IntfCopy": "edx", "@System@@IntfClear": None}
+# @IntfClear gives back the address it clears, which is how the compiler passes a field as an
+# out parameter: it clears it and hands eax on to the routine that fills it.
+ADDRESS_RETURNING_HELPERS = {"@System@@IntfClear"}
 # RTL helpers that copy memory that can hold object references, so their target stays unknown.
 OBJECT_COPY_HELPERS = {"@System@@CopyRecord", "@System@@CopyArray", "@System@@CopyObject"}
 SCALAR_MODRM = {
@@ -4111,6 +4328,8 @@ def _field_writes(images, cls, offset, parents, scale=None):
     scanned = [i for i in images if module_name(i).lower() in owners
                or any(dll.lower() in owners for dll, _ in i.iat().values())]
     types, steps = set(), []
+    # Whether some value comes from a write through an object of a known class of the line.
+    anchored = False
     # A write with an unknown type makes the whole result inconclusive. Check the indexed
     # candidates first so a constant-offset scan isn't needed when an indexed write does that.
     scans = (False, True) if scale is not None else (False,)
@@ -4135,11 +4354,16 @@ def _field_writes(images, cls, offset, parents, scale=None):
                 written = field_address_use(flow, x, w, offset, images, related)
                 if written is None:
                     return None, [f"the address of +{offset:#x} made at 0x{w:08x} in {module_name(img)} goes to a routine that can write it"]
+                reg = REG32.get(x.reg_name(x.operands[0].reg))
+                owners = [a for a in flow.value(reg, w) if a["kind"] != "nil"]
+                known = bool(owners) and all(a["kind"] == "class" and a["type"] for a in owners)
                 for a in written:
                     if not a["type"]:
                         return None, [f"value of unknown type written to +{offset:#x} at 0x{w:08x} in {module_name(img)}"] + a["steps"]
                     types.add((a["kind"], a["type"]))
-                    steps.append(f"{a['kind']} {a['type']} written at 0x{w:08x} in {module_name(img)}")
+                    anchored |= known
+                    steps.append(f"{a['kind']} {a['type']} written at 0x{w:08x} in {module_name(img)}"
+                                 + ("" if known else ", through an object of unknown class"))
                 continue
             mem = next((o for o in x.operands if o.type == X.X86_OP_MEM), None)
             if mem is None or not mem.mem.base:
@@ -4195,6 +4419,8 @@ def _field_writes(images, cls, offset, parents, scale=None):
                     if call is None:
                         continue
                     return None, [f"the address of +{disp:#x} goes to {name or call.op_str} at {where}"]
+                if name in ADDRESS_RETURNING_HELPERS and eax_used_after(flow, call.address):
+                    return None, [f"the address of +{disp:#x} goes on after {name} at {where}"]
                 held = FIELD_STORE_HELPERS[name]
                 if held is None:
                     continue
@@ -4207,7 +4433,12 @@ def _field_writes(images, cls, offset, parents, scale=None):
                 if not a["type"]:
                     return None, [f"value of unknown type written to +{disp:#x} at {where}"] + a["steps"]
                 types.add((a["kind"], a["type"]))
+                anchored |= known
                 steps.append(f"{a['kind']} {a['type']} written at {where}")
+    if types and not anchored:
+        # Writes through objects of unknown class can be to a field of another class at the same
+        # offset, and the class's own writes went unseen (an indexed write, an out parameter).
+        return None, [f"only writes through objects of unknown class store an object in +{offset:#x}"] + steps
     return types, steps
 
 
@@ -4256,6 +4487,8 @@ def field_address_use(flow, x, w, offset, images, related):
     out = []
     for r in holders:
         if r == "eax" and name.split("$")[0] in FIELD_STORE_HELPERS:
+            if name.split("$")[0] in ADDRESS_RETURNING_HELPERS and eax_used_after(flow, call.address):
+                return None
             held = FIELD_STORE_HELPERS[name.split("$")[0]]
             if held is not None:
                 out += [a for a in flow.value(held, call.address) if a["kind"] != "nil"]
@@ -4381,14 +4614,51 @@ def interface_bases(guids, base):
     return {g for name, entries in guids.items() if down(name, frozenset()) for g, _ in entries}
 
 
+# The stub of an interface method implemented by a virtual method calls it through the VMT of
+# the object, after it turns the interface pointer back into the object. With the register
+# convention it returns into the method (add eax, -N; push eax; mov eax, [eax];
+# mov eax, [eax + slot]; xchg [esp], eax; ret), and with stdcall and safecall it jumps
+# (add [esp + 4], -N; mov eax, [esp + 4]; mov eax, [eax]; jmp [eax + slot]).
+VMT_LOAD = "mov eax, dword ptr [eax]"
+SLOT_OPERAND = re.compile(r"dword ptr \[eax(?: ([+-]) (0x[0-9a-f]+|\d+))?\]")
+
+
+def interface_stub(img, md, stub):
+    """What an interface method stub calls: ("method", address) when it jumps to the method,
+    ("slot", offset) when it calls the virtual method at that VMT offset of the object, or None
+    for any other code."""
+    so = img.to_off(stub)
+    insns = list(md.disasm(bytes(img.data[so:so + 32]), stub)) if so is not None else []
+    for i, x in enumerate(insns):
+        if x.mnemonic == "jmp":
+            if x.op_str.startswith("0x"):
+                return "method", int(x.op_str, 16)
+            m = SLOT_OPERAND.fullmatch(x.op_str)
+            if m and i and f"{insns[i - 1].mnemonic} {insns[i - 1].op_str}" == VMT_LOAD:
+                return "slot", int(m.group(2) or "0", 0) * (-1 if m.group(1) == "-" else 1)
+            return None
+        if x.mnemonic == "ret":
+            tail = [f"{y.mnemonic} {y.op_str}" for y in insns[max(i - 3, 0):i]]
+            if len(tail) < 3 or tail[0] != VMT_LOAD or not tail[1].startswith("mov eax, "):
+                return None
+            m = SLOT_OPERAND.fullmatch(tail[1].removeprefix("mov eax, "))
+            if m and tail[2] == "xchg dword ptr [esp], eax":
+                return "slot", int(m.group(2) or "0", 0) * (-1 if m.group(1) == "-" else 1)
+            return None
+    return None
+
+
 def slot_targets(img, md, offset, wanted, vmt=True, imt=True):
     """(target, class, table) for the VMT slot and the interface table slots at offset in each
-    class, when wanted(class, table, GUID) accepts them."""
+    class, when wanted(class, table, GUID) accepts them. The VMT slot of a class counts only up
+    to the last slot of its VMT. An interface stub that calls a virtual method gives ("slot",
+    offset) as its target, to be read in the class and its subclasses, and a stub whose code
+    isn't one of the shapes above gives its own address, with "interface stub" as the table."""
     out = []
     for va, name in img.classes().items():
         if vmt and wanted(name, "VMT", None):
-            target = img.read_u32(va + offset)
-            if target and img.in_code(target):
+            target = img.vmt_slot(va, offset)
+            if target:
                 out.append((target, name, "VMT"))
         if not imt:
             continue
@@ -4406,10 +4676,13 @@ def slot_targets(img, md, offset, wanted, vmt=True, imt=True):
             stub = img.read_u32(methods + offset) if methods else None
             if not stub or not img.in_code(stub):
                 continue
-            so = img.to_off(stub)
-            jump = next((x for x in md.disasm(bytes(img.data[so:so + 16]), stub) if x.mnemonic == "jmp"), None)
-            target = int(jump.op_str, 16) if jump and jump.op_str.startswith("0x") else stub
-            out.append((target, name, "interface"))
+            calls = interface_stub(img, md, stub)
+            if calls is None:
+                out.append((stub, name, "interface stub"))
+            elif calls[0] == "method":
+                out.append((calls[1], name, "interface"))
+            else:
+                out.append((calls, name, "interface"))
     return out
 
 
@@ -4505,30 +4778,51 @@ def vcall(img, others, site, md=None):
     vmt = any(a["kind"] in (None, "class") for a in alts)
     imt = any(a["kind"] in (None, "interface") for a in alts)
     targets = []
-    for im in images:
+    dispatch = set()
+
+    def module_of(im):
         export = getattr(im.pe, "DIRECTORY_ENTRY_EXPORT", None)
-        module = export.name.decode("latin-1") if export and export.name else "?"
+        return export.name.decode("latin-1") if export and export.name else "?"
+
+    for im in images:
         for target, cls, table in slot_targets(im, md, result["offset"], wanted, vmt, imt):
-            targets.append((target, module, cls, table, im.export_name(target) or ""))
+            if isinstance(target, tuple):
+                dispatch.add((cls, target[1]))
+            else:
+                targets.append((target, module_of(im), cls, table, im.export_name(target) or ""))
+    # A stub that calls through the VMT reaches the method of the class that implements the
+    # interface or of any subclass, which can override it.
+    for im in images:
+        for va, name in im.classes().items():
+            for cls, slot in dispatch:
+                if name == cls or descends(name, cls, parents):
+                    target = im.vmt_slot(va, slot)
+                    if target:
+                        targets.append((target, module_of(im), name, f"interface, VMT {slot:+#x} of {cls}",
+                                        im.export_name(target) or ""))
     result["targets"] = sorted(set(targets))
     return result
 
 
 TK_ENUMERATION = 3
 IDENT = re.compile(rb"[A-Za-z_][A-Za-z0-9_]*")
+QUALIFIED = re.compile(rb"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*")
 
 
 def enum_types(img, name):
-    """[(address, min, max, names or None, base)] of each tkEnumeration type info named name, any
-    case. The type info is the kind byte, the name as a ShortString, OrdType, MinValue, MaxValue
+    """[(address, full name, min, max, names or None, base)] of each tkEnumeration type info named
+    name, any case. A type declared inside a class has the dotted name TClass.TType, which name can
+    give whole or by its last part. The type info is the kind byte, the name as a ShortString, OrdType, MinValue, MaxValue
     and a pointer to the cell of the base type, then the names as ShortStrings when the type is
     its own base. A subrange of another enumeration has no names, and base is the name of that
     type. Delphi 2009 and later write the unit name after the names, which is not read."""
     wanted = name.encode("latin-1")
     found = []
-    for m in re.finditer(re.escape(bytes([TK_ENUMERATION, len(wanted)])) + re.escape(wanted), img.data, re.I):
+    pattern = re.escape(bytes([TK_ENUMERATION])) + rb"(.)((?:[A-Za-z_][A-Za-z0-9_]*\.)*" + re.escape(wanted) + rb")"
+    for m in re.finditer(pattern, img.data, re.I | re.S):
         off = m.end()
-        if len(img.data) < off + 13 or not IDENT.fullmatch(img.data[m.start() + 2:off]):
+        full = m.group(2)
+        if len(img.data) < off + 13 or m.group(1)[0] != len(full) or not QUALIFIED.fullmatch(full):
             continue
         lo, hi = struct.unpack_from("<ii", img.data, off + 1)
         if not 0 <= hi - lo < 4096:
@@ -4550,23 +4844,50 @@ def enum_types(img, name):
                 base = img.iat()[cell][1]
             elif target is not None and (o := img.to_off(target)) is not None and img.data[o] == TK_ENUMERATION:
                 base = ansi(img.data[o + 2:o + 2 + img.data[o + 1]])
-        found.append((img.to_va(m.start()), lo, hi, names, base))
+        found.append((img.to_va(m.start()), full.decode("latin-1"), lo, hi, names, base))
     return found
 
 
 def cmd_enum(img, args):
     any_found = False
     for name in args.types:
-        for va, lo, hi, names, base in enum_types(img, name):
+        for va, full, lo, hi, names, base in enum_types(img, name):
             any_found = True
-            print(f"0x{va:08x} {safe(name)} ({lo}..{hi})")
+            print(f"0x{va:08x} {safe(full)} ({lo}..{hi})")
             if names is None:
                 print(f"    subrange of {safe(base) if base else 'another enumeration'}, without names of its own")
                 continue
             for k, n in enumerate(names):
                 print(f"    {lo + k} {safe(n)}")
     if not any_found:
-        sys.exit("bpl-xref: no enumerated type with that name (the name is matched whole, any case)")
+        sys.exit("bpl-xref: no enumerated type with that name (the name is matched whole or as the part "
+                 "after the class, any case)")
+
+
+def case_windows(img, site, md, back=0x40):
+    """Candidate runs of the instructions right before site, each ending with site itself. The
+    one from the decoded function comes first, since bytes read in a straight line from an
+    earlier address can be another case's jump table and swallow the real cmp. It stops where
+    the decoded code isn't contiguous. When the function doesn't decode, the bytes up to back
+    before site are decoded from each start that falls on site, the nearest first, since a
+    farther start has more room to begin in data."""
+    flow = function_flow(img, site)
+    if not isinstance(flow, str) and site in flow.insn:
+        order = sorted(a for a in flow.insn if site - back <= a <= site)
+        window = [flow.insn[site]]
+        for a in reversed(order[:-1]):
+            if a + flow.insn[a].size != window[0].address:
+                break
+            window.insert(0, flow.insn[a])
+        yield window
+        return
+    for start in range(1, back + 1):
+        off = img.to_off(site - start)
+        if off is None:
+            continue
+        insts = list(md.disasm(img.data[off:off + start + 7], site - start))
+        if any(x.address == site for x in insts):
+            yield [x for x in insts if x.address <= site]
 
 
 def case_map(img, site, md=None):
@@ -4577,15 +4898,16 @@ def case_map(img, site, md=None):
     (`mov al, byte [reg + bytes]`) and the selector is that reg. The arithmetic on the selector
     right before the cmp (`and eax, 0x7f`) is listed and not undone."""
     md = md or disassembler()
-    window = None
-    for back in range(0x40, 0, -1):
-        off = img.to_off(site - back)
-        if off is None:
-            continue
-        insts = list(md.disasm(img.data[off:off + back + 7], site - back))
-        if any(x.address == site for x in insts):
-            window = [x for x in insts if x.address <= site]
-            break
+    result = None
+    for window in case_windows(img, site, md):
+        result = case_in_window(img, site, window)
+        if "error" not in result:
+            return result
+    return result or {"error": f"no jump at 0x{site:08x}"}
+
+
+def case_in_window(img, site, window):
+    """case_map() read from one run of instructions that ends with the jump at site."""
     if not window or window[-1].mnemonic != "jmp":
         return {"error": f"no jump at 0x{site:08x}"}
     m = re.fullmatch(r"dword ptr \[(e\w\w)\*4 \+ (0x[0-9a-f]+)\]", window[-1].op_str)
@@ -4649,7 +4971,7 @@ def cmd_case(img, args):
         print(f"    above {r['bound']} -> 0x{r['default']:08x} (default)")
 
 
-def fingerprint(img, start, depth=0, seen=None):
+def fingerprint(img, start, depth=0, seen=None, called=False):
     """SHA-256 of the instructions of the function at start, or a string with the reason there is
     none. The function is decoded by following its jumps and case tables, and each address in an
     operand is replaced by what it stands for: the distance from the start inside the function,
@@ -4658,12 +4980,14 @@ def fingerprint(img, start, depth=0, seen=None):
     the file is built at another address and changes when the code does. With depth, a call to a
     function without a name is replaced by that function's own fingerprint, down to depth levels,
     and a table read by byte (`byte [reg + address]` outside the code) by its first 64 bytes. Any
-    other address counts as `address`, so a change to the data it points at goes unseen."""
+    other address counts as `address`, so a change to the data it points at goes unseen. A call
+    target is a function start, called, even without the usual prologue, and one that doesn't
+    decode counts as `function ?`, without its address."""
     import hashlib
     seen = set() if seen is None else seen
     seen.add(start)
     off = img.to_off(start)
-    known = img.export_name(start) or start in img.func_addrs
+    known = called or img.export_name(start) or start in img.func_addrs
     if not known and (off is None or img.data[off:off + 3] != PROLOGUE):
         return f"no function starts at 0x{start:08x} (not an export, a known start or push ebp; mov ebp, esp)"
     flow = function_flow(img, start, start)
@@ -4689,7 +5013,8 @@ def fingerprint(img, start, depth=0, seen=None):
             source = re.fullmatch(r"(?:[A-Za-z]:)?[\\/].*[\\/]([^\\/]+\.(?:pas|inc|dpr|dpk))", literal[0], re.I)
             return repr(source.group(1) if source else literal[0])
         if depth and x.mnemonic == "call" and img.in_code(value) and value not in seen:
-            return "function " + fingerprint(img, value, depth - 1, seen)
+            nested = fingerprint(img, value, depth - 1, seen, called=True)
+            return "function " + (nested if re.fullmatch(r"[0-9a-f]{64}", nested) else "?")
         if depth and "byte ptr [e" in x.op_str and not img.in_code(value):
             off = img.to_off(value)
             return "bytes " + (img.data[off:off + 64].hex() if off is not None else "?")
@@ -4769,9 +5094,11 @@ def main():
     p.set_defaults(func=cmd_str)
 
     p = sub.add_parser("calls", help="find calls, jumps and pointers to an address",
-                       description="List call/jmp rel32 instructions and relocated pointers (method "
-                                   "tables, event handlers) that lead to each address. Use it for "
-                                   "nested procedures and other functions without exports.")
+                       description="List direct calls and jumps, conditional and short ones included, "
+                                   "and relocated pointers (method tables, event handlers) that lead to "
+                                   "each address. Use it for nested procedures and other functions "
+                                   "without exports. The jumps come from a scan of the bytes, so a short "
+                                   "one can also be two bytes inside another instruction.")
     p.add_argument("file")
     p.add_argument("targets", nargs="+", metavar="addr", help="hex address or exact export name")
     p.set_defaults(func=cmd_calls)
@@ -4793,7 +5120,11 @@ def main():
                                    "names) and each string table entry, one per line and sorted, "
                                    "without addresses or string IDs, so the output of two builds "
                                    "can be compared with diff. A resourcestring line has the name "
-                                   "of its exported record, or - when it has none.")
+                                   "of its exported record, or - when it has none. A literal without "
+                                   "the AnsiString or UnicodeString header, passed as PChar or "
+                                   "PWideChar, is a pchar or pwidechar line. Only a relocated pointer "
+                                   "and its text tell it apart from data, so it needs a relocation "
+                                   "table and takes at least 4 ASCII or 3 Latin-1 UTF-16 characters.")
     p.add_argument("file")
     p.set_defaults(func=cmd_strings)
 
@@ -4858,7 +5189,9 @@ def main():
                                    "enumeration has no names of its own and shows the base type. Use it "
                                    "to read what the numbers a case or a comparison tests mean.")
     p.add_argument("file")
-    p.add_argument("types", nargs="+", metavar="type", help="type name, such as TFieldType (any case)")
+    p.add_argument("types", nargs="+", metavar="type",
+                   help="type name, such as TFieldType (any case). A type declared inside a class can "
+                        "be named with or without the class, as TCustomButton.TButtonStyle or TButtonStyle")
     p.set_defaults(func=cmd_enum)
 
     p = sub.add_parser("case", help="print the value -> target map of a case jump",

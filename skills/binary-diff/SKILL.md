@@ -149,7 +149,8 @@ diff old.dfm new.dfm
 
 `strings` lists every literal the code points at and every string table entry, sorted by text and
 without addresses or string IDs, which move between builds, so the diff shows only texts that were
-added or removed. `--no-geometry` drops `Left`, `Top`, `Width`, `Height` and similar properties,
+added or removed. Literals without a header, passed as `PChar` or `PWideChar`, come from the
+relocation table, so an EXE without one shows only the literals with a header. `--no-geometry` drops `Left`, `Top`, `Width`, `Height` and similar properties,
 which change whenever a form is opened in the designer.
 
 ## Delphi executables

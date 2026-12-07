@@ -272,16 +272,20 @@ def relocations(rvas):
     return bytes(out)
 
 
+DOS_MESSAGE = b"This program cannot be run in DOS mode.\r\r\n$"
+
+
 def write_pe(path, sections, dirs, dll):
-    """Write a PE32 file from [(name, rva, bytes, characteristics)] and {directory index: (rva, size)}."""
+    """Write a PE32 file from [(name, rva, bytes, characteristics[, size in memory])] and
+    {directory index: (rva, size)}. A section without bytes, such as BSS, has none in the file."""
     file_align, sect_align, headers = 0x200, 0x1000, 0x400
     raw_off, table = headers, []
-    for name, rva, body, chars in sections:
+    for name, rva, body, chars, *vsize in sections:
         raw_size = len(body) + (-len(body) % file_align)
-        table.append((name, rva, body, chars, raw_off, raw_size))
+        table.append((name, rva, body, chars, raw_off if body else 0, raw_size, vsize[0] if vsize else len(body)))
         raw_off += raw_size
-    last = sections[-1]
-    size_of_image = last[1] + len(last[2]) + (-len(last[2]) % sect_align)
+    end = max(rva + vsize for _, rva, _, _, _, _, vsize in table)
+    size_of_image = end + (-end % sect_align)
     data_dirs = b"".join(struct.pack("<II", *dirs.get(i, (0, 0))) for i in range(16))
     optional = struct.pack(
         "<HBBIIIIIIIIIHHHHHHIIIIHHIIIIII",
@@ -292,18 +296,19 @@ def write_pe(path, sections, dirs, dll):
                        0x2102 if dll else 0x0102)
     header = bytearray(headers)
     header[0:2] = b"MZ"
+    header[0x4E:0x4E + len(DOS_MESSAGE)] = DOS_MESSAGE
     struct.pack_into("<I", header, 0x3C, 0x80)
     pos = 0x80
     for chunk in (b"PE\0\0", coff, optional):
         header[pos:pos + len(chunk)] = chunk
         pos += len(chunk)
-    for name, rva, body, chars, off, raw_size in table:
-        header[pos:pos + 40] = struct.pack("<8sIIIIIIHHI", name, len(body), rva, raw_size, off,
+    for name, rva, body, chars, off, raw_size, vsize in table:
+        header[pos:pos + 40] = struct.pack("<8sIIIIIIHHI", name, vsize, rva, raw_size, off,
                                            0, 0, 0, 0, chars)
         pos += 40
     with open(path, "wb") as fh:
         fh.write(header)
-        for _name, _rva, body, _chars, _off, raw_size in table:
+        for _name, _rva, body, _chars, _off, raw_size, _vsize in table:
             fh.write(body + b"\0" * (raw_size - len(body)))
 
 
@@ -1215,6 +1220,204 @@ def build_tables(path, pad=0x10, step=b"\x48"):
             "default_two": default_two, "plain": plain, "two_level": two_level}
 
 
+BSS_RVA = 0x5000
+AUDIT_GUID = bytes(range(0x40, 0x50))
+LONG_CLASS = "TAuditClassWithAVeryLongNameForTests"   # 36 characters, so its length byte reads as '$'
+
+
+def build_audit(path, pad=0x10):
+    """Write a fixture with the code that Delphi compilers lay out and that bpl-xref misread, and
+    return the addresses the tests check. pad moves the code.
+
+    The VMTs sit in the code section, as Delphi puts them, so what follows a VMT is code-like
+    data: TA has one virtual method and is followed by TBB, whose published method table puts a
+    code address at TA + 0xC, and TBase is followed by TSub, whose vmtSelfPtr lands at TBase +
+    0xC. TBase implements an interface whose two stubs call its virtual method Get through the
+    VMT, one with the register convention and one with stdcall, and TSub overrides Get. THost
+    has object fields at +0x40, +0x48 and +0x4c: TOther's constructor writes a TA at +0x48 of
+    its own instance, an unnamed function writes a TSub at +0x40 of an object it doesn't know,
+    THost.Init writes a TSub at +0x48 and +0x4c, and THost.Fill hands the address of +0x4c on
+    after IntfClear, as the compiler passes an out parameter. CaseOuter jumps through a table
+    whose last entry, ending in a zero byte, runs into the cmp of a second case. Caller calls
+    Callee, which has no prologue, and CallsLiteral calls a function without a prologue that
+    loads a literal. Branchy reaches two labels with je and jne. The code points at a PWideChar,
+    a PAnsiChar, an AnsiString #7 and into BSS, and the form TFAudit has a BeforePost event.
+    """
+    text = Section(TEXT_RVA)
+    data = Section(DATA_RVA)
+    text.pad_to(pad)
+    imp_rva, imp_size, slots = imports(data, "rtl.bpl", ["@System@@IntfClear$qqrr44System@IInterface",
+                                                       "@Uaudit@FillStorage$qqrpv"])
+    names, a = {}, {}
+
+    def func(code=b"\x55\x8b\xec", name=None):
+        text.align(16, b"\xcc")
+        va = text.put(code)
+        if name:
+            names[name] = va
+        return va
+
+    def call(target):
+        text.put(b"\xe8" + struct.pack("<i", target - (text.va + 5)))
+
+    for key, name in (("get_base", "@Uaudit@TBase@Get$qqrv"), ("get_sub", "@Uaudit@TSub@Get$qqrv"),
+                      ("run_a", "@Uaudit@TA@Run$qqrv"), ("pub_bb", None), ("sub_create", "@Uaudit@TSub@$bctr$qqrv"),
+                      ("a_create", "@Uaudit@TA@$bctr$qqrv"), ("form_show", None), ("before_post", None)):
+        a[key] = func(name=name)
+        text.put(b"\x5d\xc3")
+    text.align(16, b"\xcc")
+    # add eax, -8; push eax; mov eax, [eax]; mov eax, [eax]; xchg [esp], eax; ret
+    a["stub_reg"] = text.put(b"\x83\xc0\xf8\x50\x8b\x00\x8b\x00\x87\x04\x24\xc3")
+    text.align(16, b"\xcc")
+    # add dword [esp + 4], -8; mov eax, [esp + 4]; mov eax, [eax]; jmp dword [eax]
+    a["stub_std"] = text.put(b"\x83\x44\x24\x04\xf8\x8b\x44\x24\x04\x8b\x00\xff\x20")
+
+    text.align()
+    vtable = text.ptr(a["stub_reg"])
+    text.ptr(a["stub_std"])
+    table = text.u32(1)
+    text.put(AUDIT_GUID)
+    text.ptr(vtable)
+    text.u32(8)
+    text.u32(0)
+    a["ta"], ta_cell = vmt(text, "TA", virtuals=[a["run_a"]])
+    vmt(text, "TBB", methods=[("Pub", a["pub_bb"])])
+    a["tbase"], base_cell = vmt(text, "TBase", virtuals=[a["get_base"]], intf_table=table)
+    a["tsub"], sub_cell = vmt(text, "TSub", base_cell, virtuals=[a["get_sub"]])
+    vmt(text, "THost", size=0x50)
+    vmt(text, "TOther", size=0x50)
+    vmt(text, LONG_CLASS)
+    vmt(text, "TFAudit", methods=[("FormShow", a["form_show"]), ("OrdersBeforePost", a["before_post"])])
+
+    def unknown_site(offset):
+        func()
+        text.put(b"\x8b\x10")                                          # mov edx, [eax]
+        site = text.put(b"\xff\x52" + bytes([offset]) if offset else b"\xff\x12")
+        text.put(b"\x5d\xc3")
+        return site
+
+    a["site_slot0"], a["site_slot4"], a["site_slotc"] = unknown_site(0), unknown_site(4), unknown_site(0xC)
+
+    def store(cell, create, offset):
+        """push ebx; mov ebx, eax; mov dl, 1; mov eax, [cell]; call create; mov [ebx + offset], eax"""
+        text.put(b"\x53\x8b\xd8\xb2\x01\xa1")
+        text.ptr(cell)
+        call(create)
+        text.put(b"\x89\x43" + bytes([offset]))
+
+    func(name="@Uaudit@TOther@$bctr$qqrv")
+    store(ta_cell, a["a_create"], 0x48)
+    text.put(b"\x8b\xc3\x5b\x5d\xc3")
+    func()
+    store(sub_cell, a["sub_create"], 0x40)
+    text.put(b"\x5b\x5d\xc3")
+    func(name="@Uaudit@THost@Init$qqrv")
+    store(sub_cell, a["sub_create"], 0x48)
+    text.put(b"\x89\x43\x4c\x5b\x5d\xc3")
+    func(b"\x55\x8b\xec\x53\x8b\xd8\x8b\xc3\x83\xc0\x4c\xff\x15", "@Uaudit@THost@Fill$qqrv")
+    text.ptr(slots["@System@@IntfClear$qqrr44System@IInterface"])
+    text.put(b"\x50\xff\x15")                                          # push eax; call [FillStorage]
+    text.ptr(slots["@Uaudit@FillStorage$qqrpv"])
+    text.put(b"\x5b\x5d\xc3")
+    for offset in (0x40, 0x48, 0x4c):
+        func(name=f"@Uaudit@THost@Use{offset:X}$qqrv")
+        text.put(b"\x8b\x40" + bytes([offset]) + b"\x8b\x10")         # mov eax, [eax + offset]; mov edx, [eax]
+        a[f"site_field{offset:x}"] = text.put(b"\xff\x12")
+        text.put(b"\x5d\xc3")
+
+    def label(at, target):
+        text.buf[at] = (target - (IMAGE_BASE + TEXT_RVA + at + 1)) & 0xFF
+
+    func(name="@Uaudit@CaseOuter$qqri")
+    text.put(b"\x83\xf8\x07\x77\x00")                                  # cmp eax, 7; ja
+    ja_outer = len(text.buf) - 1
+    text.put(b"\xff\x24\x85")
+    disp_outer = text.ptr(0)
+    table_outer = text.va
+    for _ in range(8):
+        text.ptr(0)
+    inner = text.put(b"\x83\xf8\x1c\x77\x00")                          # cmp eax, 0x1c; ja
+    ja_inner = len(text.buf) - 1
+    a["jmp_inner"] = text.put(b"\xff\x24\x85")
+    disp_inner = text.ptr(0)
+    table_inner = text.va
+    for _ in range(29):
+        text.ptr(0)
+    body = text.put(b"\x90")
+    a["outer_default"] = text.put(b"\x5d\xc3")
+    a["inner_default"] = text.put(b"\x33\xc0\x5d\xc3")
+    for k in range(8):
+        struct.pack_into("<I", text.buf, table_outer - IMAGE_BASE - TEXT_RVA + 4 * k, inner if k == 0 else body)
+    for k in range(29):
+        struct.pack_into("<I", text.buf, table_inner - IMAGE_BASE - TEXT_RVA + 4 * k, body)
+    struct.pack_into("<I", text.buf, disp_outer - IMAGE_BASE - TEXT_RVA, table_outer)
+    struct.pack_into("<I", text.buf, disp_inner - IMAGE_BASE - TEXT_RVA, table_inner)
+    label(ja_outer, a["outer_default"])
+    label(ja_inner, a["inner_default"])
+
+    text.align(16, b"\xcc")
+    a["callee"] = text.put(b"\x53\x8b\xd8\x5b\xc3")                    # push ebx; mov ebx, eax; pop ebx; ret
+    a["caller"] = func()
+    call(a["callee"])
+    text.put(b"\x5d\xc3")
+
+    literal = ansi_literal(data, b"Audit literal")
+    bell = ansi_literal(data, b"\x07")
+    text.align(16, b"\xcc")
+    a["loads_literal"] = text.put(b"\x53\xb8")                         # push ebx; mov eax, offset literal
+    text.ptr(literal)
+    text.put(b"\x5b\xc3")
+    func(name="@Uaudit@CallsLiteral$qqrv")
+    call(a["loads_literal"])
+    text.put(b"\x5d\xc3")
+
+    a["branchy"] = func(b"\x55\x8b\xec\x85\xc0\x74\x02\x33\xc0", "@Uaudit@Branchy$qqri")
+    a["after_je"] = text.put(b"\x85\xc0\x0f\x85\x02\x00\x00\x00\x33\xc0")
+    a["after_jne"] = text.put(b"\x5d\xc3")
+
+    text.align()
+    wide = text.put("Software\\Audit\\Key".encode("utf-16-le") + b"\0\0")
+    text.align()
+    narrow = text.put(b"kernel32.dll\0")
+    func(name="@Uaudit@Strings$qqrv")
+    text.put(b"\x68")
+    text.ptr(wide)
+    text.put(b"\xba")
+    text.ptr(narrow)
+    text.put(b"\xb8")
+    text.ptr(bell)
+    text.put(b"\xa1")
+    text.ptr(IMAGE_BASE + BSS_RVA + 0x4E)                              # a variable in BSS
+    text.put(b"\x5d\xc3")
+
+    # An enumeration declared inside a class has the dotted name in its type info.
+    data.align()
+    a["kind"] = data.put(bytes([3]) + short_string("TOwner.TKind") + bytes([1]) + struct.pack("<ii", 0, 1))
+    base_slot = data.va
+    data.u32(0)
+    data.put(short_string("kFirst") + short_string("kSecond"))
+    data.align()
+    cell = data.ptr(a["kind"])
+    struct.pack_into("<I", data.buf, base_slot - IMAGE_BASE - DATA_RVA, cell)
+    data.relocs.append(base_slot - IMAGE_BASE)
+
+    form = b"TPF0" + dfm_object("TFAudit", "FAudit", [dfm_ident("OnShow", "FormShow")], [
+        dfm_object("TClientDataSet", "Orders", [dfm_ident("BeforePost", "OrdersBeforePost"),
+                                                dfm_ident("IndexType", "itDefault")]),
+        dfm_object("TDataSource", "Source", [dfm_ident("DataSet", "Orders")]),
+    ])
+    rsrc = resources({RT_RCDATA: {"TFAUDIT": form}})
+    dirs = {0: exports(data, "audit.bpl", names), 1: (imp_rva, imp_size), 2: (RSRC_RVA, len(rsrc))}
+    reloc = relocations(sorted(set(text.relocs + data.relocs)))
+    dirs[5] = (RELOC_RVA, len(reloc))
+    write_pe(path, [(b".text", TEXT_RVA, bytes(text.buf), 0x60000020),
+                    (b".data", DATA_RVA, bytes(data.buf), 0xC0000040),
+                    (b".rsrc", RSRC_RVA, rsrc, 0x40000040),
+                    (b".reloc", RELOC_RVA, reloc, 0x42000040),
+                    (b".bss", BSS_RVA, b"", 0xC0000080, 0x200)], dirs, dll=True)
+    return a
+
+
 def patch(path, edit):
     """Change a built file in place. edit(pe, data) gets the parsed file and a bytearray of it."""
     pe = pefile.PE(path)
@@ -1266,7 +1469,7 @@ class StrTest(Fixtures):
         out = self.ok("str", self.bpl, LITERAL)
         self.assertIn(f"{LITERAL!r} (cp1252, AnsiString literal) at 0x{self.at['literal']:08x}", out)
         self.assertIn(f"    ref 0x{REF_LITERAL:08x}", out)
-        self.assertIn(f"nearest prologue 0x{VA_POST:08x}", out)
+        self.assertIn(f"function 0x{VA_POST:08x}", out)
         self.assertIn("prev export 0x%08x @Uorders@TOrder@Post$qqrv" % VA_POST, out)
 
     def test_fragment_reports_the_literal_that_holds_it(self):
@@ -1989,7 +2192,7 @@ class TablesTest(unittest.TestCase):
     def test_enum_prints_each_value_with_its_name(self):
         code, out, err = run("enum", self.path, "tcolorish")
         self.assertEqual(code, 0, err)
-        self.assertIn(f"0x{self.addr['color']:08x} tcolorish (0..2)", out)
+        self.assertIn(f"0x{self.addr['color']:08x} TColorish (0..2)", out)
         self.assertIn("    0 clRed\n    1 clGreen\n    2 clBlue", out)
 
     def test_enum_subrange_names_its_base_type(self):
@@ -2025,6 +2228,123 @@ class TablesTest(unittest.TestCase):
         code, out, _ = run("case", self.path, f"{self.addr['plain']:x}")
         self.assertEqual(code, 0)
         self.assertIn("no jump", out)
+
+
+class CompilerLayoutTest(unittest.TestCase):
+    """build_audit(): code laid out the way Delphi compilers do, which the tool misread."""
+
+    @classmethod
+    def setUpClass(cls):
+        try:
+            import capstone  # noqa: F401
+        except ImportError:
+            raise unittest.SkipTest("vcall, case and fingerprint need the capstone module")
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.path = os.path.join(cls.tmp.name, "audit.bpl")
+        cls.moved = os.path.join(cls.tmp.name, "moved.bpl")
+        cls.addr = build_audit(cls.path)
+        cls.moved_addr = build_audit(cls.moved, pad=0x50)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+    def ok(self, *args):
+        code, out, err = run(*args)
+        self.assertEqual(code, 0, err)
+        return out
+
+    def vcall(self, site):
+        result = json.loads(self.ok("vcall", self.path, f"{self.addr[site]:x}", "--json"))[0]
+        return result, {(t[0], t[2], t[3]) for t in result["targets"]}
+
+    def test_interface_stub_that_calls_through_the_vmt_reaches_the_overrides(self):
+        a = self.addr
+        _, targets = self.vcall("site_slot0")
+        self.assertIn((a["get_base"], "TBase", "interface, VMT +0x0 of TBase"), targets)
+        self.assertIn((a["get_sub"], "TSub", "interface, VMT +0x0 of TBase"), targets)
+        self.assertNotIn(a["stub_reg"], {t[0] for t in targets})
+        # The stdcall stub jumps through the VMT instead of returning into it.
+        _, targets = self.vcall("site_slot4")
+        self.assertEqual({t[0] for t in targets}, {a["get_base"], a["get_sub"]})
+
+    def test_slot_past_the_end_of_a_vmt_is_not_a_target(self):
+        # TA + 0xC holds the published method of TBB and TBase + 0xC the vmtSelfPtr of TSub.
+        _, targets = self.vcall("site_slotc")
+        self.assertEqual(targets, set())
+
+    def test_writes_through_objects_of_unknown_class_alone_leave_the_field_open(self):
+        result, _ = self.vcall("site_field40")
+        self.assertIsNone(result["type"])
+        self.assertIn("only writes through objects of unknown class", " ".join(result["steps"]))
+
+    def test_a_constructor_writes_a_field_of_its_own_class(self):
+        # TOther.Create stores a TA at +0x48 of a TOther, which isn't a THost.
+        result, targets = self.vcall("site_field48")
+        self.assertEqual(result["type"], "TSub")
+        self.assertEqual({t[0] for t in targets}, {self.addr["get_sub"]})
+
+    def test_field_passed_as_an_out_parameter_after_intfclear_leaves_it_open(self):
+        result, _ = self.vcall("site_field4c")
+        self.assertIsNone(result["type"])
+        self.assertIn("goes to a routine that can write it", " ".join(result["steps"]))
+
+    def test_case_after_the_jump_table_of_another_reads_its_own_cmp(self):
+        out = self.ok("case", self.path, f"{self.addr['jmp_inner']:x}")
+        self.assertIn("case on eax (0..28)", out)
+        self.assertIn(f"above 28 -> 0x{self.addr['inner_default']:08x} (default)", out)
+
+    def test_depth_keeps_the_hash_when_a_callee_has_no_prologue(self):
+        hashes = [self.ok("fingerprint", "--depth", "1", path, f"{addr['caller']:x}").split()[0]
+                  for path, addr in ((self.path, self.addr), (self.moved, self.moved_addr))]
+        self.assertNotEqual(self.addr["caller"], self.moved_addr["caller"])
+        self.assertRegex(hashes[0], r"^[0-9a-f]{64}$")
+        self.assertEqual(hashes[0], hashes[1])
+
+    def test_reference_in_a_function_without_prologue_names_that_function(self):
+        out = self.ok("str", self.path, "Audit literal")
+        self.assertIn(f"function 0x{self.addr['loads_literal']:08x}", out)
+
+    def test_conditional_and_short_jumps_are_references(self):
+        out = self.ok("calls", self.path, f"{self.addr['after_je']:x}", f"{self.addr['after_jne']:x}")
+        self.assertIn(f"    je 0x{self.addr['branchy'] + 5:08x}", out)
+        self.assertIn(f"    jne 0x{self.addr['after_je'] + 2:08x}", out)
+
+    def test_strings_without_a_header_and_with_control_characters(self):
+        lines = self.ok("strings", self.path).splitlines()
+        for line in ("pwidechar\t'Software\\\\Audit\\\\Key'", "pchar\t'kernel32.dll'", "ansi\t'\\x07'"):
+            self.assertIn(line, lines)
+        # A class name is a ShortString, and BSS has no bytes in the file to read text from.
+        self.assertNotIn(LONG_CLASS, "\n".join(lines))
+        self.assertNotIn("This program", "\n".join(lines))
+
+    def test_str_finds_a_fragment_of_a_literal_without_a_header(self):
+        out = self.ok("str", self.path, "Audit\\Key")
+        self.assertIn("'Audit\\\\Key' in 'Software\\\\Audit\\\\Key'", out)
+        self.assertIn("    ref 0x", out)
+
+    def test_event_that_does_not_start_with_on(self):
+        out = self.ok("dfm", "--events", self.path)
+        self.assertIn(f"TFAUDIT  Orders.BeforePost = OrdersBeforePost\n    0x{self.addr['before_post']:08x} "
+                      "TFAudit.OrdersBeforePost (published)", out)
+        self.assertNotIn("IndexType", out)
+        self.assertNotIn("DataSet", out)
+
+    def test_enumeration_declared_inside_a_class(self):
+        for name in ("TKind", "towner.tkind"):
+            with self.subTest(name=name):
+                self.assertIn(f"0x{self.addr['kind']:08x} TOwner.TKind (0..1)\n    0 kFirst\n    1 kSecond",
+                              self.ok("enum", self.path, name))
+
+    def test_value_set_by_another_routine_is_not_narrowed(self):
+        # A nested procedure that reads a local of its caller gets values whose origin is an
+        # instruction of the caller, which the flow of the procedure doesn't hold.
+        loader = importlib.machinery.SourceFileLoader("bpl_xref_layout", BPL_XREF)
+        module = importlib.util.module_from_spec(importlib.util.spec_from_loader("bpl_xref_layout", loader))
+        loader.exec_module(module)
+        flow = module.function_flow(module.Image(self.path), self.addr["caller"], self.addr["caller"])
+        self.assertNotIsInstance(flow, str)
+        self.assertFalse(flow.once(("def", self.addr["branchy"])))
 
 
 class FingerprintTest(unittest.TestCase):
