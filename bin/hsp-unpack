@@ -8,13 +8,14 @@
 An HSP program is a stock runtime with a DPMX archive appended to it, so the PE on
 its own says nothing about what the program does and the overlay looks like a hidden
 payload. The logic sits in start.ax inside that archive. `list` prints the files of
-the archive, with the ones encrypted by #epack marked, start.ax among them. `script` decodes
-start.ax and prints the DLLs and functions it declares, the plug-ins of #regcmd that
-the runtime loads before the first instruction, and its strings. `extract` writes the
+the archive, with the ones encrypted by #epack marked, start.ax among them. `script`
+reads a standalone AX or decodes start.ax from an archive. It prints DLL imports,
+COM interfaces and vtable slots, #regcmd plug-ins and strings. `extract` writes the
 files under DIR, with start.ax decoded. The cipher of #epack isn't in the public source
 of HSP, so an encrypted file is written as stored, with .encrypted added to its name.
 
-HSP 3.7 packs the files in a DPM2 archive, which this doesn't read.
+Standalone AX files from HSP 3.7 are supported. Its DPM2 archives require a
+different reader.
 
 start.ax is scrambled with a key of two bytes, which is recovered from the HSP3 magic
 that every script starts with. The instructions aren't disassembled, and HSP's own
@@ -30,14 +31,18 @@ import re
 import struct
 import sys
 from collections import namedtuple
+from uuid import UUID
 
 ARCHIVE_ID = b"DPMX"
 SCRIPT_ID = b"HSP3"
 ENTRY_SIZE = 32
 # Fields of HSPHED, in 32-bit words. The sections are pairs of offset and size.
 HEADER_WORDS = 20
-TOTAL_SIZE, DATA_SEGMENT, LIBRARIES, FUNCTIONS = 3, 6, 12, 14
+TOTAL_SIZE, CODE_SEGMENT, DATA_SEGMENT, LIBRARIES, FUNCTIONS = 3, 4, 6, 12, 14
 LIBRARY_SIZE, FUNCTION_SIZE = 16, 28
+LIBDAT_FLAG_COMOBJ, STRUCTPRM_SUBID_COMOBJ = 4, -7
+IID_SIZE = 16
+BOOT_OPTION, BOOTOPT_UTF8 = 88, 0x20000
 # After those words, pt_hpidat and the size of HPIDAT in bytes, a short (HSP 3.0 and later). Each
 # HPIDAT is flag, option, library and function, and the runtime loads the library of every entry
 # with HPIDAT_FLAG_TYPEFUNC and calls the function before the script starts (hsp3extlib.cpp).
@@ -46,8 +51,6 @@ PLUGIN_TABLE, PLUGIN_SIZE, PLUGIN_LOADED = 80, 16, 0
 ENCRYPTED_SUFFIX = ".encrypted"
 # The FPACK header of HSP 3.7 (HFPHED in filepack.h), the ID, the file count and the tables.
 PACK2_ID = b"DPM2"
-# STRUCTDAT.index is a library number, or negative for the script's own functions.
-FIRST_LIBRARY_FUNCTION = 0
 WINDOWS_DEVICES = {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"} | {
     f"{device}{suffix}" for device in ("COM", "LPT") for suffix in "0123456789¹²³"}
 
@@ -111,7 +114,7 @@ def decode_script(blob):
     The magic alone leaves a few candidates, so the size in the header has to match too.
     """
     if len(blob) < HEADER_WORDS * 4:
-        raise HspError("start.ax is too short to hold a header")
+        raise HspError("the script is too short to hold a header")
     if blob[:4] == SCRIPT_ID:
         return blob
     for xor_key in range(256):
@@ -127,6 +130,11 @@ class Script:
         self.data = data
         self.words = struct.unpack_from(f"<{HEADER_WORDS}I", data)
         self.segment = self._section(DATA_SEGMENT)
+        self.encoding = "cp932"
+        if min(self.words[CODE_SEGMENT], len(data)) >= BOOT_OPTION + 4:
+            boot_option = struct.unpack_from("<I", data, BOOT_OPTION)[0]
+            if boot_option & BOOTOPT_UTF8:
+                self.encoding = "utf-8"
 
     def _section(self, field):
         offset, size = self.words[field], self.words[field + 1]
@@ -135,25 +143,52 @@ class Script:
         return self.data[offset:offset + size]
 
     def text(self, index):
-        if index >= len(self.segment):
+        if not 0 <= index < len(self.segment):
             return ""
-        return self.segment[index:self.segment.find(b"\0", index)].decode("cp932", "replace")
+        end = self.segment.find(b"\0", index)
+        return self.segment[index:end].decode(self.encoding, "replace") if end >= 0 else ""
 
     def libraries(self):
         raw = self._section(LIBRARIES)
         return [struct.unpack_from("<iiii", raw, pos) for pos in range(0, len(raw) - LIBRARY_SIZE + 1, LIBRARY_SIZE)]
 
-    def imports(self):
-        """Return each declared library with the functions the script binds from it."""
-        libraries = [self.text(entry[1]) for entry in self.libraries()]
-        found = {index: [] for index in range(len(libraries))}
+    def functions(self):
         raw = self._section(FUNCTIONS)
         for pos in range(0, len(raw) - FUNCTION_SIZE + 1, FUNCTION_SIZE):
-            index = struct.unpack_from("<h", raw, pos)[0]
-            name = struct.unpack_from("<i", raw, pos + 12)[0]
-            if index >= FIRST_LIBRARY_FUNCTION and index in found and name >= 0:
-                found[index].append(self.text(name))
-        return [(library, found[index]) for index, library in enumerate(libraries)]
+            # STRUCTDAT library index, subid, name in DS, and otindex.
+            yield struct.unpack_from("<hh8xi4xi", raw, pos)
+
+    def imports(self):
+        """Return each declared library with the functions the script binds from it."""
+        libraries = {index: (self.text(name), []) for index, (flag, name, _, _) in enumerate(self.libraries())
+                     if flag != LIBDAT_FLAG_COMOBJ}
+        for index, subid, name, _ in self.functions():
+            if index in libraries and subid != STRUCTPRM_SUBID_COMOBJ and name >= 0:
+                libraries[index][1].append(self.text(name))
+        return list(libraries.values())
+
+    def com_libraries(self):
+        for index, (flag, iid, _, clsid) in enumerate(self.libraries()):
+            if flag == LIBDAT_FLAG_COMOBJ:
+                if not 0 <= iid <= len(self.segment) - IID_SIZE:
+                    raise HspError("a COM IID runs past the bounds of the data segment")
+                yield index, iid, clsid
+
+    def com_interfaces(self):
+        interfaces = {}
+        for index, iid, clsid in self.com_libraries():
+            class_name = self.text(clsid)
+            if clsid != -1 and not class_name:
+                raise HspError("a COM class reference does not point to a string")
+            interfaces[index] = (UUID(bytes_le=self.segment[iid:iid + IID_SIZE]), class_name, [])
+        for index, subid, _, slot in self.functions():
+            if subid == STRUCTPRM_SUBID_COMOBJ:
+                if index not in interfaces:
+                    raise HspError("a COM function refers to an invalid interface")
+                # The #usecom record has otindex -1. #comfunc records hold the vtable slot.
+                if slot >= 0:
+                    interfaces[index][2].append(slot)
+        return list(interfaces.values())
 
     def plugins(self):
         """Return (flag, library, function) for each plug-in that #regcmd declares."""
@@ -167,7 +202,12 @@ class Script:
                                                     for pos in range(offset, offset + size - PLUGIN_SIZE + 1, PLUGIN_SIZE))]
 
     def strings(self):
-        return [item.decode("cp932", "replace") for item in self.segment.split(b"\0") if len(item) >= 4]
+        iids = [iid for _, iid, _ in self.com_libraries()]
+        segment = bytearray(self.segment) if iids else self.segment
+        for iid in iids:
+            # The last IID byte can sit immediately before a string in DS.
+            segment[iid:iid + IID_SIZE] = bytes(IID_SIZE)
+        return [item.decode(self.encoding, "replace") for item in segment.split(b"\0") if len(item) >= 4]
 
 
 def script_entry(data, entries):
@@ -183,22 +223,37 @@ def command_list(data, args):
 
 
 def command_script(data, args):
-    entries = read_archive(data)
-    entry = script_entry(data, entries)
-    plain = decode_script(data[entry.offset:entry.offset + entry.size])
+    if not data.startswith(SCRIPT_ID):
+        entry = script_entry(data, read_archive(data))
+        data = data[entry.offset:entry.offset + entry.size]
+    plain = decode_script(data)
+    script = Script(plain)
+    imports = script.imports()
+    plugins = script.plugins()
+    interfaces = script.com_interfaces()
+    strings = script.strings()
     if args.dump:
         with open(args.dump, "wb") as output:
             output.write(plain)
-    script = Script(plain)
     print("[Imports]")
-    for library, functions in script.imports():
+    for library, functions in imports:
         print("\t".join([escape(library)] + [escape(name) for name in functions]))
-    for flag, library, function in script.plugins():
+    for flag, library, function in plugins:
         loaded = "loaded at start" if flag == PLUGIN_LOADED else f"flag {flag}"
         print(f"{escape(library)}\t#regcmd {escape(function)} ({loaded})")
+    if interfaces:
+        print()
+        print("[COM]")
+        for iid, class_name, slots in interfaces:
+            parts = [f"IID {{{str(iid).upper()}}}"]
+            if class_name:
+                kind = "CLSID" if class_name.startswith("{") else "ProgID"
+                parts.append(f"{kind} {escape(class_name)}")
+            parts.extend(f"vtable slot {slot}" for slot in slots)
+            print("\t".join(parts))
     print()
     print("[Strings]")
-    for text in script.strings():
+    for text in strings:
         print(escape(text))
 
 
@@ -251,7 +306,7 @@ def main():
     command = commands.add_parser("list", help="files of the DPMX archive")
     command.add_argument("file")
     command.set_defaults(handler=command_list)
-    command = commands.add_parser("script", help="imports and strings of start.ax")
+    command = commands.add_parser("script", help="imports, COM interfaces and strings of a standalone or packed AX")
     command.add_argument("file")
     command.add_argument("--dump", help="also write the decoded script to this file")
     command.set_defaults(handler=command_script)

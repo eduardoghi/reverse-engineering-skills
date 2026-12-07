@@ -226,8 +226,9 @@ None of these clears a file. They mean the string alone is not a finding.
 The two R2R keygens these tools were built on are an NSIS wrapper around a few files in `%TEMP%`, with a
 runtime, a crypto DLL, a music player and a tracker module. `nsis-script` shows whether a wrapper only
 extracts, runs and deletes. Both are also written in HSP, which makes `keygen.exe` a stock runtime with the
-logic in an archive after it. `hsp-unpack` decodes that script and prints the DLLs and functions it declares,
-by library, and its strings. A `#regcmd` line is a plug-in DLL that the runtime loads and runs before the
+logic in an archive after it. `hsp-unpack script` prints DLL imports, COM interfaces with their IIDs,
+CLSIDs or ProgIDs and vtable slots, and strings. It accepts standalone AX files through HSP 3.7.
+A `#regcmd` line is a plug-in DLL that the runtime loads and runs before the
 script starts. `list` marks the files packed with `#epack`, whose cipher isn't public, and `extract` writes
 them as stored with `.encrypted` added, so their bytes say nothing about what they hold. HSP 3.7 programs
 use a DPM2 archive, which `hsp-unpack` doesn't read.
@@ -238,7 +239,7 @@ nsis-script KeyGen.exe
 hsp-unpack script 'kg/$TEMP/keygen.exe'
 ```
 
-A clean list here is a list of DLLs and text. It doesn't show HSP's built-in commands such as `exec`, and
+A clean list here describes declared imports and text. It doesn't show HSP's built-in commands such as `exec`, and
 the instructions aren't disassembled, so run a keygen only in a disposable environment, with no network
 and no shared folders beyond an empty one for its output. A sandbox contains the program and proves nothing
 about it. One that notices the sandbox and stays quiet looks clean, so a quiet run isn't a reason to run it

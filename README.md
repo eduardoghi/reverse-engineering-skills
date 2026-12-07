@@ -67,9 +67,9 @@ and game files. New skills get added as they're needed.
   for other formats older than 6.0 and for ARC4 encryption before 6.4.
 - `bin/nsis-script` prints what an NSIS 3 Unicode installer does without running it, such as the files it
   extracts, what it runs and the registry keys it writes. 7-Zip extracts the files but doesn't show this.
-- `bin/hsp-unpack` reads programs written in HSP up to 3.6 without running them. Lists the DPMX archive that
-  follows the runtime (`list`), decodes `start.ax` and prints the DLLs and functions it declares, the plug-ins
-  the runtime loads and its strings (`script`) and writes the files (`extract`).
+- `bin/hsp-unpack` reads standalone HSP AX files through 3.7 and DPMX archives through HSP 3.6 without running
+  them. It lists archive entries (`list`), shows DLL imports, COM interfaces and vtable slots, plug-ins and
+  strings from standalone or packed scripts (`script`) and writes files from archives (`extract`).
 
 ## Setup
 
@@ -292,6 +292,7 @@ nsis-script setup.exe --strings
 
 hsp-unpack list keygen.exe
 hsp-unpack script keygen.exe --dump start.ax
+hsp-unpack script start.ax
 hsp-unpack extract keygen.exe /tmp/keygen-files
 ```
 
@@ -319,9 +320,10 @@ python3 -m unittest discover -s tests
 The tests build their inputs in code (small PE files for `bpl-xref`, a blueprint export for
 `kismet-trace`, localization files and saves for `ue-locres` and `ue-save`, installers of every
 format for `inno-unpack` and `nsis-script`, DPMX archives for `hsp-unpack`), so no real binaries or
-games are needed. The `inno-unpack` and `nsis-script` tests also read trimmed copies of installers
-built by the official Inno Setup and NSIS compilers, which don't run, kept in `tests/fixtures/inno`
-and `tests/fixtures/nsis` with the script, the generator, their origin and the licenses that apply.
+games are needed. The `inno-unpack`, `nsis-script` and `hsp-unpack` tests also read outputs built by
+the official Inno Setup, NSIS and HSP compilers. Their fixture directories contain the sources,
+generation recipes, provenance and licenses. The packed executables in the corpus have been trimmed
+so they cannot run.
 The `ue-locres` and `ue-save` tests also read `.locres` files and saves copied from other
 repositories into `tests/fixtures/ue` with their commits, hashes and licenses.
 The `bpl-xref` tests need `pefile` and are

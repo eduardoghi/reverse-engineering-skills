@@ -172,6 +172,54 @@ class OfficialBuilds(ToolCase):
                 self.assertEqual(code, 2)
                 self.assertIn("DPM2 archive, the format of HSP 3.7", err)
 
+    def test_standalone_ax_lists_dlls_plugins_and_com(self):
+        dump = Path(self.folder.name) / "dump.ax"
+        for path in sorted(FIXTURES.glob("*-*.ax")):
+            with self.subTest(file=path.name):
+                code, out, err = self.run_tool("script", path, "--dump", dump)
+                self.assertEqual(code, 0, err)
+                imports, com, strings = out.replace("\r\n", "\n").strip().split("\n\n")
+                self.assertEqual(imports.splitlines(), [
+                    "[Imports]",
+                    "kernel32.dll\tSleep",
+                    "fixture-plugin.dll\t#regcmd _fixture_init@4 (loaded at start)",
+                ])
+                self.assertEqual(com.splitlines(), [
+                    "[COM]",
+                    "IID {44434241-4645-4847-494A-4B4C4D4E4F50}\tProgID Scripting.Dictionary\tvtable slot 2",
+                    "IID {00020400-0000-0000-C000-000000000046}\tCLSID {0002DF01-0000-0000-C000-000000000046}"
+                    "\tvtable slot 6",
+                    "IID {00000000-0000-0000-C000-000000000046}",
+                ])
+                self.assertIn("HSP fixture", strings.splitlines())
+                self.assertIn("Scripting.Dictionary", strings.splitlines())
+                self.assertNotIn("ABCDEFGHIJKLMNOP", strings)
+                self.assertNotIn("FHSP fixture", strings)
+                self.assertNotIn("fixture_invoke", out)
+                self.assertNotIn("fixture_release", out)
+                self.assertEqual(dump.read_bytes(), path.read_bytes())
+
+    def test_dpmx_script_report_matches_the_standalone_ax(self):
+        for version in ("3.51", "3.6"):
+            with self.subTest(version=version):
+                ax = FIXTURES / self.manifest["releases"][version]["packed_script"]
+                code, expected, err = self.run_tool("script", ax)
+                self.assertEqual(code, 0, err)
+                data = lzma.decompress((FIXTURES / f"{version}-trimmed.xz").read_bytes())
+                code, out, err = self.run_tool("script", self.write(data))
+                self.assertEqual(code, 0, err)
+                self.assertEqual(out, expected)
+
+    def test_utf8_ax_uses_the_encoding_declared_in_the_header(self):
+        data = bytearray((FIXTURES / "3.7-release.ax").read_bytes())
+        boot_option, = struct.unpack_from("<I", data, 88)
+        struct.pack_into("<I", data, 88, boot_option | 0x20000)
+        start = data.index(b"HSP fixture\0")
+        data[start:start + 11] = "\u3042\u3044\u3046ok".encode("utf-8")
+        code, out, err = self.run_tool("script", self.write(data))
+        self.assertEqual(code, 0, err)
+        self.assertIn("\u3042\u3044\u3046ok", out.splitlines())
+
 
 class Decoding(unittest.TestCase):
     def test_every_kind_of_key_comes_back(self):
@@ -316,6 +364,30 @@ class Commands(ToolCase):
 
 
 class Failures(ToolCase):
+    def test_com_references_outside_their_tables_are_refused(self):
+        original = (FIXTURES / "3.7-release.ax").read_bytes()
+        ds_size, = struct.unpack_from("<I", original, 28)
+        libs, _, functions, _ = struct.unpack_from("<4I", original, 48)
+        for fmt, offset, value, message in (
+            ("<i", libs + 16 + 4, ds_size - 15, "a COM IID runs past"),
+            ("<i", libs + 16 + 12, ds_size, "a COM class reference"),
+            ("<h", functions + 28, 0, "a COM function refers to an invalid interface"),
+        ):
+            with self.subTest(message=message):
+                data = bytearray(original)
+                struct.pack_into(fmt, data, offset, value)
+                dump = Path(self.folder.name) / "dump.ax"
+                code, out, err = self.run_tool("script", self.write(data), "--dump", dump)
+                self.assertEqual(code, 2)
+                self.assertEqual(out, "")
+                self.assertIn(message, err)
+                self.assertFalse(dump.exists())
+
+    def test_short_standalone_ax_is_refused(self):
+        code, _, err = self.run_tool("script", self.write(b"HSP3"))
+        self.assertEqual(code, 2)
+        self.assertIn("too short to hold a header", err)
+
     def test_not_an_hsp_program(self):
         code, out, err = self.run_tool("list", self.write(b"MZ" + bytes(4096)))
         self.assertEqual(code, 2)
