@@ -54,6 +54,26 @@ def header(entries, ansi=False):
     return struct.pack("<I", 0) + b"".join(struct.pack("<II", *block) for block in blocks) + packed + raw_table
 
 
+def language_header(entries, tables):
+    """A header whose language tables, one (LANGID, [string]) per language, give the text of each
+    language string. The size of a table sits at offset 100, after the block table and the fields
+    of InstallDirRegKey and the colors."""
+    strings = [item for entry in entries for item in entry[1:] if isinstance(item, str)]
+    strings += [text for _, texts in tables for text in texts if isinstance(text, str)]
+    raw_table, offsets = table(strings)
+    top = 104
+    packed = b"".join(struct.pack("<7i", *(list(entry) + [0] * (7 - len(entry)))) for entry in entries)
+    size = 10 + 4 * max(len(texts) for _, texts in tables)
+    languages = b"".join(struct.pack("<Hii", langid, 0, 0) + b"".join(
+        struct.pack("<i", offsets[text] if isinstance(text, str) else text) for text in texts) for langid, texts in tables)
+    strings_at = top + len(packed)
+    blocks = [(top, 0), (top, 0), (top, len(entries)), (strings_at, 0), (strings_at + len(raw_table), len(tables)),
+              (0, 0), (0, 0), (0, 0)]
+    common = struct.pack("<I", 0) + b"".join(struct.pack("<II", *block) for block in blocks)
+    common += bytes(100 - len(common)) + struct.pack("<I", size)
+    return common + packed + raw_table + languages
+
+
 def lzma_data(data, dictionary=1 << 20):
     props = bytes([0x5D]) + struct.pack("<I", dictionary)
     return props + lzma.compress(data, format=lzma.FORMAT_RAW, filters=[
@@ -83,10 +103,10 @@ def installer(block, layout):
     return framed(body, size)
 
 
-def framed(body, size):
-    """The first header and the data that follows it, after a stub."""
+def framed(body, size, stub=b"MZ" + bytes(510)):
+    """The first header and the data that follows it, after a stub of a multiple of 512 bytes."""
     first = struct.pack("<I", 2) + MAGIC + struct.pack("<II", size, len(body) + 28)
-    return b"MZ" + bytes(64) + first + body
+    return stub + first + body
 
 
 def signed(value):
@@ -98,8 +118,9 @@ def signed(value):
 BZIP2_START = b"\x31\x00\x06\x1e\xff\xff"
 
 
-ACTIONS = [(CREATE_DIR, TEMP), (EXTRACT, 0, "keygen.exe"), (EXEC, TEMP + "\\keygen.exe", 0, 1), (DELETE, TEMP + "\\keygen.exe"),
-           (WRITE_REG, -0x7FFFFFFF, "Software\\Run", "Start", "evil.exe"), (SLEEP, 5), (RET,)]
+REG_SZ = 1
+ACTIONS = [(CREATE_DIR, TEMP), (EXTRACT, 0, "keygen.exe"), (EXEC, TEMP + "\\keygen.exe"), (DELETE, TEMP + "\\keygen.exe"),
+           (WRITE_REG, -0x7FFFFFFF, "Software\\Run", "Start", "evil.exe", REG_SZ, REG_SZ), (SLEEP, 5), (RET,)]
 
 
 class ToolCase(unittest.TestCase):
@@ -136,7 +157,7 @@ class Output(ToolCase):
         out = self.result()
         lines = out.split("\n")
         self.assertEqual(lines[:5], ["CreateDirectory\t$TEMP", "ExtractFile\tkeygen.exe", "Exec\t$TEMP\\keygen.exe",
-                                     "DeleteFile\t$TEMP\\keygen.exe", "WriteReg\tHKCU\tSoftware\\Run\tStart\tevil.exe"])
+                                     "DeleteFile\t$TEMP\\keygen.exe", "WriteRegStr\tHKCU\tSoftware\\Run\tStart\tevil.exe"])
 
     def test_every_instruction_is_counted(self):
         out = self.result()
@@ -167,6 +188,18 @@ class Output(ToolCase):
         self.assertIn("$SHELL(0x2081)\\a.txt", out)
         self.assertIn("$LANG(2)", out)
 
+    def test_a_parameter_that_is_a_language_string_shows_its_text(self):
+        # makensis stores $(name) as -index - 1, and each language table holds the text of index 0.
+        cases = [([(1033, ["a.exe"]), (1046, ["a.exe"])], "a.exe"),
+                 ([(1033, ["a.exe"]), (1046, ["b.exe"])], "[1033] a.exe | [1046] b.exe"),
+                 ([(1033, ["a.exe"]), (1046, [-5])], "[1033] a.exe | [1046] $LANG(0)")]
+        for tables, expected in cases:
+            with self.subTest(expected=expected):
+                block = language_header([(EXEC, -1), (EXEC, -1)], tables)
+                code, out, err = self.run_tool(installer(block, "solid"))
+                self.assertEqual(code, 0, err)
+                self.assertEqual(out.split("\n")[:2], [f"Exec\t{expected}"] * 2)
+
     def test_strings_option_prints_the_table(self):
         code, out, err = self.run_tool(installer(header([(DELETE, "one"), (DELETE, "two")]), "solid"), "--strings")
         self.assertEqual(code, 0, err)
@@ -190,8 +223,8 @@ class Output(ToolCase):
                            (WRITE_REG, 0, "K", "N", "D", 1, 1), (WRITE_REG, 0x1234, "K", "N", "D", 1, 1),
                            # DeleteRegKey keeps the view in its flags, next to the bit of a key.
                            (DELETE_REG, 0, signed(0x80000002), "K", 0, 1 | 0x200)])
-        self.assertIn("WriteReg\tHKCU32\tK\tN\tD\nWriteReg\tSHCTX\tK\tN\tD\nWriteReg\troot 0x1234\tK\tN\tD\n"
-                      "DeleteReg\tHKLM64\tK\n", out)
+        self.assertIn("WriteRegStr\tHKCU32\tK\tN\tD\nWriteRegStr\tSHCTX\tK\tN\tD\nWriteRegStr\troot 0x1234\tK\tN\tD\n"
+                      "DeleteRegKey\tHKLM64\tK\n", out)
 
     def test_opcodes_that_no_compiler_writes_are_counted_by_number(self):
         out = self.result([(66,), (70,)])
@@ -276,25 +309,26 @@ def official_fixtures():
 
 
 def script_actions(release, latest):
-    """What fixtures/nsis/fixture.nsi asks for, line by line, as nsis-script prints it. SetOutPath
-    creates its folder, ExecWait is Exec, RegDLL and UnRegDLL show the function they call, and
-    DeleteRegValue and DeleteRegKey are both DeleteReg."""
+    """What fixtures/nsis/fixture.nsi asks for, line by line, as nsis-script prints it. RegDLL and
+    UnRegDLL show the function they call, Delete is DeleteFile and a language string shows the text
+    of each language when they differ, English being 1033 and Brazilian Portuguese 1046."""
     lines = [
-        "CreateDirectory\t$INSTDIR", "ExtractFile\treadme.txt", "ExtractFile\tdata.bin",
+        "SetOutPath\t$INSTDIR", "ExtractFile\treadme.txt", "ExtractFile\tdata.bin",
         "SetFileAttributes\tC:\\X\\attributes.txt", "CreateDirectory\tC:\\X\\created",
         "Rename\tC:\\X\\old.txt\tC:\\X\\new.txt", "GetFullPathName\tC:\\X\\full.txt", "SearchPath\tsearched.exe",
-        "DeleteFile\tC:\\X\\deleted.txt", "RMDir\tC:\\X\\removed", "ReadEnvStr\tREAD_VAR",
+        "DeleteFile\tC:\\X\\deleted.txt", "RMDir /r\tC:\\X\\removed", "ReadEnvStr\tREAD_VAR",
         "ExpandEnvStrings\t%EXPAND_VAR%\\x", "ExecShell\topen\tC:\\X\\shell.exe\t/shell",
-        'Exec\t"C:\\X\\run.exe" /run', 'Exec\t"C:\\X\\wait.exe" /wait',
+        'Exec\t"C:\\X\\run.exe" /run', 'ExecWait\t"C:\\X\\wait.exe" /wait',
         "RegisterDLL\tC:\\X\\reg.dll\tDllRegisterServer", "RegisterDLL\tC:\\X\\unreg.dll\tDllUnregisterServer",
         "CallInstDLL\tC:\\X\\call.dll\tCallMe", "CreateShortcut\tC:\\X\\link.lnk\tC:\\X\\target.exe\t/params",
         "CopyFiles\tC:\\X\\from\\*.*\tC:\\X\\to", "WriteINIStr\tC:\\X\\file.ini\tSection\tKey\tValue",
         "DeleteINIStr\tC:\\X\\file.ini\tSection\tGone", "DeleteINISec\tC:\\X\\file.ini\tOld", "FlushINI\tC:\\X\\file.ini",
-        "WriteReg\tHKCU\tSoftware\\NsisFixture\tStr\ttext", "WriteReg\tHKLM\tSoftware\\NsisFixture\tExpand\t%TEMP%\\x",
-        "WriteReg\tSHCTX\tSoftware\\NsisFixture\tDword\t0x1234",
-        "WriteReg\tHKCR\tSoftware\\NsisFixture\tBin\t(REG_BINARY data)",
-        "DeleteReg\tHKCU\tSoftware\\NsisFixture\tStr", "DeleteReg\tHKU\tSoftware\\NsisFixture",
-        "FileOpen\tC:\\X\\opened.txt", "FindFirst\tC:\\X\\*.log", "Abort\tstopped"]
+        "WriteRegStr\tHKCU\tSoftware\\NsisFixture\tStr\ttext",
+        "WriteRegExpandStr\tHKLM\tSoftware\\NsisFixture\tExpand\t%TEMP%\\x",
+        "WriteRegDWORD\tSHCTX\tSoftware\\NsisFixture\tDword\t0x1234",
+        "WriteRegBin\tHKCR\tSoftware\\NsisFixture\tBin\t(REG_BINARY data)",
+        "DeleteRegValue\tHKCU\tSoftware\\NsisFixture\tStr", "DeleteRegKey\tHKU\tSoftware\\NsisFixture",
+        "FileOpen\tC:\\X\\opened.txt\tw", "FindFirst\tC:\\X\\*.log", "Abort\tstopped"]
     builtin = ["$0", "$9", "$R0", "$R9", "$CMDLINE", "$INSTDIR", "$OUTDIR", "$EXEDIR", "$LANGUAGE", "$TEMP", "$PLUGINSDIR",
                "$EXEPATH", "$EXEFILE", "$HWNDPARENT", "$_CLICK", "$_OUTDIR"]
     # Variables declared with Var follow the 32 that NSIS declares itself, in the order of the script.
@@ -310,8 +344,20 @@ def script_actions(release, latest):
     lines += ["DeleteFile\tC:\\X\\Ol\u00e1 \u00e7\u00e3o", "DeleteFile\tC:\\X\\\u65e5\u672c\u8a9e",
               "DeleteFile\tC:\\X\\\U0001F600", "DeleteFile\tC:\\X\\a\\u0001b\\u0004c\\u0009d"]
     if latest:
-        lines += ["WriteReg\tHKCU32\tSoftware\\NsisFixture\tMulti\t(REG_MULTI_SZ data)",
-                  "WriteReg\tHKLM64\tSoftware\\NsisFixture\tNone\t(REG_NONE data)", "DeleteReg\tHKLM64\tSoftware\\NsisFixture"]
+        lines += ["WriteRegMultiStr\tHKCU32\tSoftware\\NsisFixture\tMulti\t(REG_MULTI_SZ data)",
+                  "WriteRegNone\tHKLM64\tSoftware\\NsisFixture\tNone\t(REG_NONE data)",
+                  "DeleteRegKey\tHKLM64\tSoftware\\NsisFixture"]
+    run = "[1046] C:\\X\\lang-pt.exe | [1033] C:\\X\\lang-en.exe"
+    lines += [f"Exec\t{run}", f"WriteRegStr\tHKCU\tSoftware\\NsisFixture\\Lang\tLang\t{run}",
+              'ExecShell\t""\tC:\\X\\verbless.exe', 'ExecShell\topen\tC:\\X\\hidden.exe\t""\tSW_HIDE',
+              'WriteRegStr\tHKCU\tSoftware\\NsisFixture\t""\tdefault', 'DeleteRegValue\tHKCU\tSoftware\\NsisFixture\t""',
+              # Up to NSIS 3.1, /ifempty only checks for subkeys, the one condition it had then.
+              f"DeleteRegKey {'/ifnosubkeys' if release == '3.0' else '/ifempty'}\tHKCU\tSoftware\\NsisFixture\\Empty",
+              "RMDir\tC:\\X\\empty",
+              "RMDir /REBOOTOK\tC:\\X\\later", "DeleteFile /REBOOTOK\tC:\\X\\later.txt",
+              "Rename /REBOOTOK\tC:\\X\\a.txt\tC:\\X\\b.txt", "GetFullPathName /SHORT\tC:\\X\\short.txt",
+              "CopyFiles /SILENT /FILESONLY\tC:\\X\\from\\*.*\tC:\\X\\to", "FileOpen\tC:\\X\\read.txt\tr",
+              "FileOpen\tC:\\X\\append.txt\ta"]
     return lines + ["WriteUninstaller\tC:\\X\\uninst.exe"]
 
 
@@ -358,13 +404,29 @@ class OfficialBuilds(ToolCase):
                 actions = script_actions(entry["release"], "LATEST" in entry["defines"])
                 expected = dict(script_counts("LATEST" in entry["defines"]))
                 for line in actions:
-                    instruction = line.split("\t")[0]
+                    # Options are printed after the name and counted under it.
+                    instruction = line.split("\t")[0].split(" ")[0]
                     expected[instruction] = expected.get(instruction, 0) + 1
                 for instruction, number in expected.items():
                     self.assertEqual(counts.get(instruction), number, instruction)
                 # makensis never writes these, so their names must not show up.
                 for absent in ("LogText", "GetLabelAddr", "GetFunctionAddr", "op66", "op70"):
                     self.assertNotIn(absent, counts)
+
+    def test_a_header_off_the_512_byte_grid_is_not_the_installer(self):
+        # The header of another installer hidden in the stub, as in the pixels of an icon. The
+        # installer only looks for its first header at multiples of 512.
+        fixtures = self.readable()
+        decoy, real = self.unpack(fixtures["3.13-stored"]), self.unpack(fixtures["3.13-lzma"])
+        stub = b"MZ" + bytes(438) + decoy
+        stub += bytes(-len(stub) % 512)
+        code, out, err = self.run_tool(stub + real)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(out, self.run_tool(real)[1])
+        code, _, err = self.run_tool(b"MZ" + bytes(438) + decoy)
+        self.assertEqual(code, 2)
+        # The trimmed copy keeps the zeros of the stub before its header.
+        self.assertIn(f"the only NSIS header, at {440 + decoy.find(MAGIC) - 4:#x}, isn't at a multiple of 512", err)
 
     def test_unsupported_formats_are_refused_by_name(self):
         for name, entry in official_fixtures().items():

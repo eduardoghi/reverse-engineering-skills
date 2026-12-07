@@ -37,6 +37,10 @@ the tables of the tool.
 | 3.13-ansi | LZMA, solid, ANSI | refused as ANSI |
 | 3.0-lzma-solid | LZMA, solid | yes |
 
+The script loads English and Brazilian Portuguese, and passes language strings as whole parameters,
+one with a different text in each language. It also has pairs of instructions that differ only in
+an empty parameter or an option, such as `ExecShell "" file` and `RMDir` without `/r`.
+
 The 3.13 fixtures add `GetKnownFolderPath`, `GetWinVer`, `WriteRegMultiStr`, `WriteRegNone` and
 root keys forced to a registry view, which NSIS 3.0 doesn't have. The ANSI fixture leaves out the
 Unicode texts and the UTF-16 file instructions.

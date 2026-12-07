@@ -21,6 +21,14 @@ Icon "src\install.ico"
 UninstallIcon "src\uninstall.ico"
 InstType "Full"
 
+; Two languages give a language string a text in each.
+LoadLanguageFile "${NSISDIR}\Contrib\Language files\English.nlf"
+LoadLanguageFile "${NSISDIR}\Contrib\Language files\PortugueseBR.nlf"
+LangString FIX_RUN ${LANG_ENGLISH} "C:\X\lang-en.exe"
+LangString FIX_RUN ${LANG_PORTUGUESEBR} "C:\X\lang-pt.exe"
+LangString FIX_KEY ${LANG_ENGLISH} "Software\NsisFixture\Lang"
+LangString FIX_KEY ${LANG_PORTUGUESEBR} "Software\NsisFixture\Lang"
+
 ; v97 is the 129th variable, past what one run of 7 bits holds.
 Var v1
 Var v2
@@ -201,6 +209,23 @@ Section "Main" SecMain
   WriteRegNone HKLM64 "Software\NsisFixture" "None"
   DeleteRegKey HKLM64 "Software\NsisFixture"
 !endif
+  ; Parameters that are only a language string, and instructions that differ from others above
+  ; only in an empty parameter or an option.
+  Exec "$(FIX_RUN)"
+  WriteRegStr HKCU "$(FIX_KEY)" "Lang" "$(FIX_RUN)"
+  ExecShell "" "C:\X\verbless.exe"
+  ExecShell "open" "C:\X\hidden.exe" "" SW_HIDE
+  WriteRegStr HKCU "Software\NsisFixture" "" "default"
+  DeleteRegValue HKCU "Software\NsisFixture" ""
+  DeleteRegKey /ifempty HKCU "Software\NsisFixture\Empty"
+  RMDir "C:\X\empty"
+  RMDir /REBOOTOK "C:\X\later"
+  Delete /REBOOTOK "C:\X\later.txt"
+  Rename /REBOOTOK "C:\X\a.txt" "C:\X\b.txt"
+  GetFullPathName /SHORT $0 "C:\X\short.txt"
+  CopyFiles /SILENT /FILESONLY "C:\X\from\*.*" "C:\X\to"
+  FileOpen $2 "C:\X\read.txt" r
+  FileOpen $2 "C:\X\append.txt" a
   WriteUninstaller "C:\X\uninst.exe"
 SectionEnd
 

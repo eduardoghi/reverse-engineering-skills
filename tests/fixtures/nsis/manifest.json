@@ -2,8 +2,8 @@
  "fixtures": {
   "3.0-lzma-solid": {
    "built": {
-    "sha256": "0808384b02d6cacf01992c3abb1b917cf43edc127afb05de96d111c78d503fd0",
-    "size": 38741
+    "sha256": "e0374e7d14a32985782b16e37992b51508fc60dd0c81064044022b156d3d7fc5",
+    "size": 39770
    },
    "compiler": "makensis.exe",
    "defines": {
@@ -13,11 +13,11 @@
    "file": "3.0-lzma-solid.trimmed.xz",
    "first_header": 35840,
    "release": "3.0",
-   "script_sha256": "c2c864cb5b8d2fd1d93d6a4cd6e6f417a6fb8655f15e13fc3f0c8f69eee1fbdd",
+   "script_sha256": "95f30e5160039bd657bdd54cb29af91770d0bf06dcee72ab97c558ff59e4f389",
    "source": null,
    "trimmed": {
-    "sha256": "d0b42ac6b1d892f8f35235a170c827852da4eea42a866b16f3f84f24ba843f2f",
-    "xz_size": 3072
+    "sha256": "fda77ce58d067d8393e7dd340694e43cb6f5500aa1e3231496d9c0c0b616f269",
+    "xz_size": 4104
    },
    "variant": "lzma-solid",
    "zip": {
@@ -27,8 +27,8 @@
   },
   "3.13-ansi": {
    "built": {
-    "sha256": "8bef76bbacf5f2493d0c3d8a24e18e1264abc060342886c50c9a3d4ac272aa4e",
-    "size": 39668
+    "sha256": "fafdf0b87ff069e7ca0a4441762fc016b6b5b7486867b4be7668171d12ef2914",
+    "size": 40667
    },
    "compiler": "native makensis, the same bytes as makensis.exe",
    "defines": {
@@ -40,14 +40,14 @@
    "file": "3.13-ansi.trimmed.xz",
    "first_header": 36864,
    "release": "3.13",
-   "script_sha256": "c2c864cb5b8d2fd1d93d6a4cd6e6f417a6fb8655f15e13fc3f0c8f69eee1fbdd",
+   "script_sha256": "95f30e5160039bd657bdd54cb29af91770d0bf06dcee72ab97c558ff59e4f389",
    "source": {
     "sha256": "a8ffe024602d46b6d766f9e1ce30c324ad2a24daeacd3efc2642d436a0c157ac",
     "url": "https://downloads.sourceforge.net/project/nsis/NSIS%203/3.13/nsis-3.13-src.tar.bz2"
    },
    "trimmed": {
-    "sha256": "e0296e504d4a5fb273c2acbf2b6a901175a2735789dd99270dd6682557ded989",
-    "xz_size": 2972
+    "sha256": "064d5723916ec4d3f5bccba9305c6b37d1d7bf71cac6c6e64d48adb5ff4771f1",
+    "xz_size": 3984
    },
    "variant": "ansi",
    "zip": {
@@ -57,8 +57,8 @@
   },
   "3.13-bzip2": {
    "built": {
-    "sha256": "dabb42b1bc4289ddfcbf687839a04f376eff0e9469cfe89d683c175593161c8e",
-    "size": 40844
+    "sha256": "57d9fc5e639b114eadb9d5181ec4210b7a99f155389126f55d94edc56d0a867e",
+    "size": 42036
    },
    "compiler": "native makensis, the same bytes as makensis.exe",
    "defines": {
@@ -68,14 +68,14 @@
    "file": "3.13-bzip2.trimmed.xz",
    "first_header": 37376,
    "release": "3.13",
-   "script_sha256": "c2c864cb5b8d2fd1d93d6a4cd6e6f417a6fb8655f15e13fc3f0c8f69eee1fbdd",
+   "script_sha256": "95f30e5160039bd657bdd54cb29af91770d0bf06dcee72ab97c558ff59e4f389",
    "source": {
     "sha256": "a8ffe024602d46b6d766f9e1ce30c324ad2a24daeacd3efc2642d436a0c157ac",
     "url": "https://downloads.sourceforge.net/project/nsis/NSIS%203/3.13/nsis-3.13-src.tar.bz2"
    },
    "trimmed": {
-    "sha256": "b4e1d1f88b6df7b93be47ec04d32c6f426a3abf59c0a895f2b1bc363c555d021",
-    "xz_size": 3568
+    "sha256": "c7661f849f7ea8232b1c26b8eb21fbacc33f2829f0afc071169aade22c8a33fd",
+    "xz_size": 4748
    },
    "variant": "bzip2",
    "zip": {
@@ -85,8 +85,8 @@
   },
   "3.13-bzip2-solid": {
    "built": {
-    "sha256": "ecf86b50d38e79abddd662e427a2fd326a6e26ae55c6f3974905022dcace21b2",
-    "size": 41679
+    "sha256": "f4690762543320f357d968ca49c295bbc99b796771a69e4096b87e8e2d56171f",
+    "size": 42870
    },
    "compiler": "native makensis, the same bytes as makensis.exe",
    "defines": {
@@ -97,14 +97,14 @@
    "file": "3.13-bzip2-solid.trimmed.xz",
    "first_header": 37888,
    "release": "3.13",
-   "script_sha256": "c2c864cb5b8d2fd1d93d6a4cd6e6f417a6fb8655f15e13fc3f0c8f69eee1fbdd",
+   "script_sha256": "95f30e5160039bd657bdd54cb29af91770d0bf06dcee72ab97c558ff59e4f389",
    "source": {
     "sha256": "a8ffe024602d46b6d766f9e1ce30c324ad2a24daeacd3efc2642d436a0c157ac",
     "url": "https://downloads.sourceforge.net/project/nsis/NSIS%203/3.13/nsis-3.13-src.tar.bz2"
    },
    "trimmed": {
-    "sha256": "39dcadaaf1754c379b87984c932d7dbc34eae4ef38cc231b71863f79de8cc51e",
-    "xz_size": 3908
+    "sha256": "9620155b6f93bd11adb1b2efe212c75371bb9341f093520499244d3d2371bdcb",
+    "xz_size": 5104
    },
    "variant": "bzip2-solid",
    "zip": {
@@ -114,8 +114,8 @@
   },
   "3.13-lzma": {
    "built": {
-    "sha256": "3b68ba9074dba1a5f2dc4540735be611d5d973893f3df28ecc798234915ad3ed",
-    "size": 39885
+    "sha256": "5b1975b510f51fdd91d0a5db4740cc67614eb5199dcf12963f0d8ac591f8ddd3",
+    "size": 40875
    },
    "compiler": "native makensis, the same bytes as makensis.exe",
    "defines": {
@@ -125,14 +125,14 @@
    "file": "3.13-lzma.trimmed.xz",
    "first_header": 36864,
    "release": "3.13",
-   "script_sha256": "c2c864cb5b8d2fd1d93d6a4cd6e6f417a6fb8655f15e13fc3f0c8f69eee1fbdd",
+   "script_sha256": "95f30e5160039bd657bdd54cb29af91770d0bf06dcee72ab97c558ff59e4f389",
    "source": {
     "sha256": "a8ffe024602d46b6d766f9e1ce30c324ad2a24daeacd3efc2642d436a0c157ac",
     "url": "https://downloads.sourceforge.net/project/nsis/NSIS%203/3.13/nsis-3.13-src.tar.bz2"
    },
    "trimmed": {
-    "sha256": "606a8361ee2c09586ad2eb082570f173106e5f327728e4a84739e2721c290fef",
-    "xz_size": 3136
+    "sha256": "08df8ac9df886103fca8da368243cbcdc06b24bf639a3943bc5e8f14cbdaef4c",
+    "xz_size": 4136
    },
    "variant": "lzma",
    "zip": {
@@ -142,8 +142,8 @@
   },
   "3.13-lzma-solid": {
    "built": {
-    "sha256": "688743399fbc7d538126159963edc5cb924f5ca0243a3b98798bb4f8ea5542fb",
-    "size": 40386
+    "sha256": "0cbc71e843dfd998682fe2111b0b27404041bab31492482ae534c7af5affbde3",
+    "size": 41374
    },
    "compiler": "native makensis, the same bytes as makensis.exe",
    "defines": {
@@ -154,14 +154,14 @@
    "file": "3.13-lzma-solid.trimmed.xz",
    "first_header": 37376,
    "release": "3.13",
-   "script_sha256": "c2c864cb5b8d2fd1d93d6a4cd6e6f417a6fb8655f15e13fc3f0c8f69eee1fbdd",
+   "script_sha256": "95f30e5160039bd657bdd54cb29af91770d0bf06dcee72ab97c558ff59e4f389",
    "source": {
     "sha256": "a8ffe024602d46b6d766f9e1ce30c324ad2a24daeacd3efc2642d436a0c157ac",
     "url": "https://downloads.sourceforge.net/project/nsis/NSIS%203/3.13/nsis-3.13-src.tar.bz2"
    },
    "trimmed": {
-    "sha256": "c3d9eb0564b5182c6361a96d0b5bc963ae22ce8cfef1235f85f564525010bbba",
-    "xz_size": 3176
+    "sha256": "a84098aa3d9fc67662eba66722b39bd2b23c9ec0338def353c9e3fb0dd0e0887",
+    "xz_size": 4176
    },
    "variant": "lzma-solid",
    "zip": {
@@ -171,8 +171,8 @@
   },
   "3.13-stored": {
    "built": {
-    "sha256": "1972ea7af756c567a28de9e07a25e110b75167cb71dcedc8b334a697e4150a39",
-    "size": 52824
+    "sha256": "8077d7c992a782307467cfba5974edd8f7490ce849282b78448c09cbb67697c7",
+    "size": 57178
    },
    "compiler": "native makensis, the same bytes as makensis.exe",
    "defines": {
@@ -182,14 +182,14 @@
    "file": "3.13-stored.trimmed.xz",
    "first_header": 38400,
    "release": "3.13",
-   "script_sha256": "c2c864cb5b8d2fd1d93d6a4cd6e6f417a6fb8655f15e13fc3f0c8f69eee1fbdd",
+   "script_sha256": "95f30e5160039bd657bdd54cb29af91770d0bf06dcee72ab97c558ff59e4f389",
    "source": {
     "sha256": "a8ffe024602d46b6d766f9e1ce30c324ad2a24daeacd3efc2642d436a0c157ac",
     "url": "https://downloads.sourceforge.net/project/nsis/NSIS%203/3.13/nsis-3.13-src.tar.bz2"
    },
    "trimmed": {
-    "sha256": "43d580a4bad31d4cd85c4772a7037d8a2343641aa35c25d737c5126c181eb135",
-    "xz_size": 2592
+    "sha256": "3b7895c888d799d9635ec912cf3300828b0b5733626dba53d3fd84a540e1519c",
+    "xz_size": 3272
    },
    "variant": "stored",
    "zip": {
@@ -199,8 +199,8 @@
   },
   "3.13-zlib": {
    "built": {
-    "sha256": "999ae53c10c5eba7a63184f522a09b099fe2bfcff3c2b31333cbb8def4e0b5ba",
-    "size": 41842
+    "sha256": "5a368373264b7e2d577f190bfa806ebeaa753d843520fe963100de8c3d948e07",
+    "size": 43093
    },
    "compiler": "native makensis, the same bytes as makensis.exe",
    "defines": {
@@ -210,14 +210,14 @@
    "file": "3.13-zlib.trimmed.xz",
    "first_header": 38400,
    "release": "3.13",
-   "script_sha256": "c2c864cb5b8d2fd1d93d6a4cd6e6f417a6fb8655f15e13fc3f0c8f69eee1fbdd",
+   "script_sha256": "95f30e5160039bd657bdd54cb29af91770d0bf06dcee72ab97c558ff59e4f389",
    "source": {
     "sha256": "a8ffe024602d46b6d766f9e1ce30c324ad2a24daeacd3efc2642d436a0c157ac",
     "url": "https://downloads.sourceforge.net/project/nsis/NSIS%203/3.13/nsis-3.13-src.tar.bz2"
    },
    "trimmed": {
-    "sha256": "c8f355bce81994c71ee2e75b03e4b6765fb0d10f1f35493fa90375244a612f40",
-    "xz_size": 3588
+    "sha256": "19d68aaaa3b13c45a0024550ec04b7aa5264984f05607bf89fe5830f2ec09101",
+    "xz_size": 4836
    },
    "variant": "zlib",
    "zip": {
@@ -227,8 +227,8 @@
   },
   "3.13-zlib-solid": {
    "built": {
-    "sha256": "a4071e971a6f6158536e88dce07e64d4841888b8bb6b300360fd49782d822cd5",
-    "size": 42972
+    "sha256": "3d48e039d6730c0c7da343d5b16b4d0cf59b3af99e8101ae6ef89d525c19810b",
+    "size": 44270
    },
    "compiler": "native makensis, the same bytes as makensis.exe",
    "defines": {
@@ -239,14 +239,14 @@
    "file": "3.13-zlib-solid.trimmed.xz",
    "first_header": 39424,
    "release": "3.13",
-   "script_sha256": "c2c864cb5b8d2fd1d93d6a4cd6e6f417a6fb8655f15e13fc3f0c8f69eee1fbdd",
+   "script_sha256": "95f30e5160039bd657bdd54cb29af91770d0bf06dcee72ab97c558ff59e4f389",
    "source": {
     "sha256": "a8ffe024602d46b6d766f9e1ce30c324ad2a24daeacd3efc2642d436a0c157ac",
     "url": "https://downloads.sourceforge.net/project/nsis/NSIS%203/3.13/nsis-3.13-src.tar.bz2"
    },
    "trimmed": {
-    "sha256": "b163501edc2e9e3e536c589114ca354566412fd7056de5d7664a71d06ddcff66",
-    "xz_size": 3716
+    "sha256": "570f2b8f12f48379eb6d932e6c3ac9a1b28b32dec7ab47a2b8f8151c6d85c35d",
+    "xz_size": 5028
    },
    "variant": "zlib-solid",
    "zip": {

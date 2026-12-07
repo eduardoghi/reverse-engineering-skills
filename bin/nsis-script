@@ -15,6 +15,10 @@ named as the standard distribution of NSIS numbers them. The logging distributio
 with NSIS_CONFIG_LOG, adds LogText as opcode 63 and moves every later opcode one up, so
 in its installers the names from 63 on are off by one.
 
+Each instruction prints its parameters in the order of the script, with "" for an empty one
+followed by others. A parameter that is a whole language string, $(name) in the script, prints its
+text, or the text of each language when they differ.
+
 Everything in the file is treated as untrusted. Strings are escaped before printing.
 """
 import argparse
@@ -26,10 +30,19 @@ from collections import Counter
 
 MAGIC = b"\xef\xbe\xad\xdeNullsoftInst"
 FIRST_HEADER = 28
+# The installer reads itself in blocks of 512 bytes and takes the first that starts with a first
+# header whose flags it knows (loadHeaders in fileform.c of the exehead).
+HEADER_ALIGN = 512
+FH_FLAGS_MASK = 15
 COMPRESSED_FLAG = 0x80000000
 MAX_HEADER = 1 << 26
 ENTRY_SIZE = 28
 ENTRIES_BLOCK, STRINGS_BLOCK, LANGUAGE_BLOCK = 2, 3, 4
+# The common header keeps the size of one language table after the block table, the root and
+# names of InstallDirRegKey and five colors. A table is the LANGID, the offset of its dialogs, the
+# right-to-left flag, then the offset of each language string (set_language in Ui.c).
+LANGTABLE_SIZE_AT = 100
+LANGTABLE_TOP = 10
 LANG_CODE, SHELL_CODE, VAR_CODE, SKIP_CODE = 1, 2, 3, 4
 VARIABLES = {20: "$CMDLINE", 21: "$INSTDIR", 22: "$OUTDIR", 23: "$EXEDIR", 24: "$LANGUAGE", 25: "$TEMP", 26: "$PLUGINSDIR",
              27: "$EXEPATH", 28: "$EXEFILE", 29: "$HWNDPARENT", 30: "$_CLICK", 31: "$_OUTDIR"}
@@ -53,7 +66,24 @@ OPCODES = {1: ("Return", ()), 2: ("Nop", ()), 3: ("Abort", (0,)), 4: ("Quit", ()
            62: ("WriteUninstaller", (0,)), 63: ("SectionSet", ()), 64: ("InstTypeSet", ()), 65: ("GetOSInfo", ()),
            67: ("LockWindow", ()), 68: ("FileWriteUTF16", ()), 69: ("FileReadUTF16", ())}
 PRINTED = {3, 10, 11, 16, 17, 18, 20, 21, 23, 27, 40, 41, 44, 45, 46, 48, 50, 51, 55, 61, 62}
-READ_ENV, REGISTER_DLL, WRITE_INI, DELETE_REG, WRITE_REG = 27, 44, 48, 50, 51
+RMDIR, READ_ENV, REGISTER_DLL, WRITE_INI, DELETE_REG, WRITE_REG, FILE_OPEN = 23, 27, 44, 48, 50, 51, 55
+DEL_RECURSE, DEL_REBOOT = 2, 4
+CREATE_DIR, RENAME, FULL_PATH, DELETE, EXEC_SHELL, EXEC, COPY_FILES = 11, 16, 17, 21, 40, 41, 46
+# Options the script gives an instruction, as the bits or values makensis keeps for them in one
+# parameter: the opcode, the parameter, then each value it is masked with, the value and the option.
+OPTIONS = {DELETE: (1, [(DEL_REBOOT, DEL_REBOOT, "/REBOOTOK")]),
+           RENAME: (2, [(1, 1, "/REBOOTOK")]),
+           RMDIR: (1, [(DEL_RECURSE, DEL_RECURSE, "/r"), (DEL_REBOOT, DEL_REBOOT, "/REBOOTOK")]),
+           FULL_PATH: (2, [(1, 0, "/SHORT")]),
+           COPY_FILES: (2, [(0x4, 0x4, "/SILENT"), (0x80, 0x80, "/FILESONLY")])}
+# SetOutPath is CreateDirectory that also sets $OUTDIR, ExecWait is Exec that waits, and
+# ExecShellWait asks ShellExecuteEx for the process, SEE_MASK_NOCLOSEPROCESS.
+VARIANTS = {CREATE_DIR: (1, 1, "SetOutPath"), EXEC: (2, 1, "ExecWait"), EXEC_SHELL: (4, 0x40, "ExecShellWait")}
+SW_SHOWNORMAL = 1
+SHOW_MODES = {0: "SW_HIDE", 2: "SW_SHOWMINIMIZED", 3: "SW_SHOWMAXIMIZED", 5: "SW_SHOW", 7: "SW_SHOWMINNOACTIVE",
+              8: "SW_SHOWNA", 10: "SW_SHOWDEFAULT"}
+# FileOpen keeps the access it asks for, GENERIC_READ, GENERIC_WRITE or both.
+OPEN_MODES = {0x80000000: "r", 0x40000000: "w", 0xC0000000: "a"}
 # Root keys as makensis stores them, the HKEY itself or 0 for SHCTX. The bits of the registry view a
 # key is forced to are added to it, except for DeleteRegKey, which keeps them in its flags as
 # KEY_WOW64_32KEY and KEY_WOW64_64KEY moved one bit up, next to the bit that marks a key.
@@ -61,10 +91,15 @@ REG_ROOTS = {0: "SHCTX", 0x80000000: "HKCR", 0x80000001: "HKCU", 0x80000002: "HK
              0x80000004: "HKPD", 0x80000005: "HKCC", 0x80000006: "HKDD"}
 VIEW_32, VIEW_64 = 0x40000000, 0x20000000
 DELREG_KEY, DELREG_VIEW_32, DELREG_VIEW_64 = 1, 0x400, 0x200
+# The other flags of DeleteRegKey, after the bit that marks a key.
+DELREG_IF_EMPTY = {0x6: "/ifempty", 0x2: "/ifnosubkeys", 0x4: "/ifnovalues"}
 # WriteRegBin, WriteRegMultiStr and WriteRegNone keep their data in the data block, not in the string
 # table. Their entries hold REG_BINARY in parameter 4 and the real type in parameter 5.
 REG_BINARY = 3
 DATA_TYPES = {0: "REG_NONE", 3: "REG_BINARY", 7: "REG_MULTI_SZ"}
+# The instruction that wrote a value, from the type in parameter 5.
+WRITE_REG_NAMES = {0: "WriteRegNone", 1: "WriteRegStr", 2: "WriteRegExpandStr", 3: "WriteRegBin", 4: "WriteRegDWORD",
+                   7: "WriteRegMultiStr"}
 # NSIS writes its own bzip2 stream, without the magic numbers and checksums of bzip2. A block starts
 # with 0x31 and an origin pointer of 3 bytes that its decoder refuses past this, the largest block of
 # the level the official build uses, and a map of the byte ranges in use that can't be empty.
@@ -124,13 +159,27 @@ def decode(data, limit):
     raise NsisError("the header isn't LZMA or deflate, or it is corrupt")
 
 
+def first_header(data):
+    """Offset of the first header the installer itself would use."""
+    for start in range(0, len(data) - FIRST_HEADER + 1, HEADER_ALIGN):
+        if data[start + 4:start + 4 + len(MAGIC)] == MAGIC:
+            flags = struct.unpack_from("<I", data, start)[0]
+            if flags & ~FH_FLAGS_MASK == 0:
+                return start
+    pos = data.find(MAGIC)
+    if pos >= 4:
+        # Anything else, such as a header hidden in a resource, is never run.
+        raise NsisError(f"the only NSIS header, at {pos - 4:#x}, isn't at a multiple of {HEADER_ALIGN}, "
+                        "where the installer looks for it")
+    raise NsisError("no NSIS header found")
+
+
 def read_header(data):
     """Return the header block, from a stored, a compressed or a solid installer."""
-    pos = data.find(MAGIC)
-    if pos < 4:
-        raise NsisError("no NSIS header found")
-    start = pos - 4
-    _, _, size = struct.unpack_from("<I16sI", data, start)
+    start = first_header(data)
+    _, _, size, following = struct.unpack_from("<I16sII", data, start)
+    if following > len(data) - start:
+        raise NsisError("the first header declares more data than the file holds, so the installer refuses it")
     if not 0 < size <= MAX_HEADER:
         raise NsisError("header size makes no sense")
     body = data[start + FIRST_HEADER:]
@@ -171,11 +220,49 @@ class Script:
         self.table = header[strings_offset:language_offset]
         if self.table[:2] != b"\0\0":
             raise NsisError("this is an ANSI installer, only Unicode ones can be read")
+        self.languages = self.language_tables(language_offset, blocks[LANGUAGE_BLOCK][1])
+        self.resolved = {}
+
+    def language_tables(self, offset, count):
+        """The LANGID and the string offsets of each language table, or none if they don't fit."""
+        if len(self.header) < LANGTABLE_SIZE_AT + 4:
+            return []
+        size = struct.unpack_from("<I", self.header, LANGTABLE_SIZE_AT)[0]
+        if size < LANGTABLE_TOP or (size - LANGTABLE_TOP) % 4 or offset + count * size > len(self.header):
+            return []
+        tables = []
+        for index in range(count):
+            start = offset + index * size
+            strings = struct.unpack_from(f"<{(size - LANGTABLE_TOP) // 4}i", self.header, start + LANGTABLE_TOP)
+            tables.append((struct.unpack_from("<H", self.header, start)[0], strings))
+        return tables
+
+    def language_string(self, index):
+        """A language string by its index, $(name) in the script, which the installer takes from the
+        table of the language it runs in. Languages that differ are listed with their LANGID."""
+        if index in self.resolved:
+            return self.resolved[index]
+        texts = {}
+        for langid, strings in self.languages:
+            # A table without a string offset for it keeps the placeholder, next to the others.
+            ok = index < len(strings) and strings[index] >= 0
+            texts.setdefault(self.string(strings[index]) if ok else f"$LANG({index})", []).append(langid)
+        if not texts:
+            text = f"$LANG({index})"
+        elif len(texts) == 1:
+            text = next(iter(texts))
+        else:
+            text = " | ".join(f"[{','.join(str(langid) for langid in ids)}] {text}" for text, ids in texts.items())
+        self.resolved[index] = text
+        return text
 
     def string(self, offset):
         """Decode the string at a character offset, with variables spelled out."""
+        if offset < 0:
+            # A parameter that is only a language string holds its index as -index - 1 (lang.cpp).
+            return self.language_string(-offset - 1)
         pos = offset * 2
-        if offset < 0 or pos >= len(self.table):
+        if pos >= len(self.table):
             return ""
         out = []
         high = False
@@ -237,17 +324,39 @@ class Script:
                 return "DeleteINISec", [text(parm[3]), text(parm[0])]
             return "DeleteINIStr", [text(parm[3]), text(parm[0]), text(parm[1])]
         if opcode == DELETE_REG:
-            view = 0
             if parm[4] & DELREG_KEY:
                 view = (VIEW_32 if parm[4] & DELREG_VIEW_32 else 0) | (VIEW_64 if parm[4] & DELREG_VIEW_64 else 0)
-            return "DeleteReg", [root_key(parm[1], view), text(parm[2]), text(parm[3])]
+                name = " ".join(["DeleteRegKey"] + [flag for bits, flag in DELREG_IF_EMPTY.items()
+                                                    if parm[4] & 0x6 == bits])
+                return name, [root_key(parm[1], view), text(parm[2])], 2
+            return "DeleteRegValue", [root_key(parm[1]), text(parm[2]), text(parm[3])], 3
         if opcode == WRITE_REG:
             data = f"({DATA_TYPES.get(parm[5], 'type ' + str(parm[5]))} data)" if parm[4] == REG_BINARY else text(parm[3])
-            return "WriteReg", [root_key(parm[0]), text(parm[1]), text(parm[2]), data]
+            name = WRITE_REG_NAMES.get(parm[5], f"WriteReg type {parm[5]}")
+            return name, [root_key(parm[0]), text(parm[1]), text(parm[2]), data], 4
+        if opcode == FILE_OPEN:
+            mode = parm[1] & 0xFFFFFFFF
+            return "FileOpen", [text(parm[3]), OPEN_MODES.get(mode, f"access {mode:#x}")]
         if opcode in PRINTED:
             name, fields = OPCODES[opcode]
-            return name, [text(parm[field]) for field in fields]
+            texts = [text(parm[field]) for field in fields]
+            if opcode in VARIANTS:
+                field, mask, variant = VARIANTS[opcode]
+                name = variant if parm[field] & mask else name
+            if opcode in OPTIONS:
+                field, options = OPTIONS[opcode]
+                name = " ".join([name] + [option for mask, value, option in options if parm[field] & mask == value])
+            if opcode == EXEC_SHELL and parm[3] != SW_SHOWNORMAL:
+                texts.append(SHOW_MODES.get(parm[3], f"show {parm[3]}"))
+            return name, texts
         return None
+
+    @staticmethod
+    def fields(texts, keep=0):
+        """The parameters as printed. An empty one shows as "" when a later one, or one of the first
+        keep, has to hold its place, so two instructions that differ only there don't look alike."""
+        last = max([keep] + [number + 1 for number, text in enumerate(texts) if text])
+        return [text if text else '""' for text in texts[:last]]
 
     def entries(self):
         for index in range(self.entries_count):
@@ -294,9 +403,9 @@ def main():
         if action is None:
             counts[OPCODES.get(entry[0], (f"op{entry[0]}",))[0]] += 1
             continue
-        name, texts = action
-        counts[name] += 1
-        print("\t".join([name] + [escape(text) for text in texts if text]))
+        name, texts, *keep = action
+        counts[name.split(" ")[0]] += 1
+        print("\t".join([name] + [escape(text) for text in Script.fields(texts, *keep)]))
     print()
     print("[Instructions]")
     for name, count in counts.most_common():
