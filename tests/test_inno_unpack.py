@@ -587,7 +587,7 @@ class OfficialBuilds(ToolCase):
                 self.assertEqual(code, 0, err)
                 self.assertIn("\nMSGBOX\n", out)
                 self.assertIn("\nWANTDATA\n", out)
-                self.assertIn("[Strings]\nInstall the data file?\n", out)
+                self.assertIn("\nInstall the data file?\n", out[out.index("[Strings]"):])
                 code, out, err = self.run_tool("disasm", *password, path)
                 self.assertEqual(code, 0, err)
                 self.assertRegex(out, r"\[Procedure \d+\]\tWANTDATA\n")
@@ -596,6 +596,20 @@ class OfficialBuilds(ToolCase):
                 # is 1 in TMsgBoxType and MB_YESNO 4 and IDYES 6 come from the Windows headers.
                 for part in (':= #"Install the data file?"', ":= #1", ":= #4", "call MSGBOX", "= #6"):
                     self.assertIn(part, body)
+                # The compiler writes the DLL name in UTF-8, a break inside a case as a jump that drops
+                # the selector, Cm_P2G, and from 6.0 on the event attribute that makes Setup run
+                # ProbeWizard at InitializeWizard.
+                self.assertRegex(out, r"\n\d+\tdll:files:bibliot\u00e9ca\.dll WinExec\n")
+                probe = out.split("\tPROBEWIZARD", 1)[1].split("\n\n", 1)[0]
+                self.assertIn("pop2 goto", probe)
+                self.assertIn("call dll:files:bibliot\u00e9ca.dll WinExec", probe)
+                self.assertNotIn("can't decode", probe)
+                if entry["release"].startswith("5."):
+                    continue
+                self.assertTrue(probe.startswith("\tevent InitializeWizard\n"), probe[:80])
+                code, out, err = self.run_tool("disasm", *password, path, "--proc", "InitializeWizard")
+                self.assertEqual(code, 0, err)
+                self.assertIn("\tPROBEWIZARD\tevent InitializeWizard\n", out)
 
     def test_password(self):
         for name, entry in official_fixtures().items():
@@ -1308,6 +1322,24 @@ class Disassembly(ToolCase):
         self.assertIn("\tpush #1.25", out)
         self.assertIn("\tret", out)
         self.assertNotIn("can't decode", out)
+
+    def test_extended_follows_the_engine_in_the_7_0_0_1_previews(self):
+        # The previews don't mark 64-bit code in the setup header. The engine they embed runs it.
+        def engine(machine):
+            return b"MZ" + bytes(0x3A) + struct.pack("<I", 0x40) + b"PE\0\0" + struct.pack("<H", machine) + bytes(64)
+
+        ten_bytes = (b"\x02" + constant(0, bytes(8) + b"\xff\x3f") + b"\x09", "#0000000000000000ff3f")
+        eight_bytes = (b"\x02" + constant(0, struct.pack("<d", 1.25)) + b"\x09", "#1.25")
+        for machine, (body, shown) in ((0x8664, eight_bytes), (0x14C, ten_bytes)):
+            with self.subTest(machine=machine):
+                data = build("7.0.0.1", code=ifps([script_type(9)], [], body), engine=engine(machine))
+                code, out, err = self.run_tool("disasm", self.write(data))
+                self.assertEqual(code, 0, err)
+                self.assertIn(f"\tpush {shown}\n", out)
+                self.assertIn("\tret", out)
+        code, out, err = self.run_tool("disasm", self.write(build("7.0.0.1", code=ifps([script_type(9)], [], eight_bytes[0]))))
+        self.assertEqual(code, 2, err)
+        self.assertIn("the engine of this file can't be read", out)
 
     def test_number_constants_use_the_pascal_script_types(self):
         for kind, raw, value in ((2, b"\xff", "-1"), (4, struct.pack("<h", -123), "-123"),

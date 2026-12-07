@@ -136,7 +136,8 @@ def compiler(release):
 def script(release, settings, setupldr, output):
     lines = {"PROGRAMS": "{pf}" if release.startswith("5.") else "{autopf}", "OUTPUT": output,
              "SETUPLDR": setupldr, "COMPRESSION": settings["compression"], "SOLID": settings["solid"],
-             "ENCRYPTION": f"Encryption={settings['encryption']}\nPassword={PASSWORD}" if settings["encryption"] else ""}
+             "ENCRYPTION": f"Encryption={settings['encryption']}\nPassword={PASSWORD}" if settings["encryption"] else "",
+             "EVENT": "" if release.startswith("5.") else "<event('InitializeWizard')>"}
     text = (HERE / "fixture.iss").read_text(encoding="utf-8")
     return re.sub(r"@([A-Z]+)@", lambda m: lines[m.group(1)], text)
 

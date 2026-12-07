@@ -119,6 +119,12 @@ LAYOUTS = {
     "7.1.1": Layout(38, 166, 147, 4, 19, 39, 23, 15, 1, 81, 48, 30, 14, 28, 89),
 }
 HEADER_ANSI = 4
+# CompiledCodeVersion follows the entry counts from 7.0.0.3 on, with 64-bit PascalScript in its high
+# bit. The 7.0.0.1 previews compile the script for the engine they embed, 64-bit with
+# SetupArchitecture=x64, and earlier releases only have a 32-bit engine.
+CODE_VERSION_LAYOUTS = {"7.0.0.3", "7.1.1"}
+ENGINE_FOLLOWS_LAYOUTS = {"7.0.0.1"}
+IMAGE_FILE_MACHINE_AMD64 = 0x8664
 
 # A fork of 6.4.2, recognized by its XXH32 checksums. The KDF salt grows from 16 to 64
 # bytes, which adds 48 to the header, and the digest shrinks from 32 to 16 bytes. Its
@@ -505,8 +511,12 @@ class Installer:
         self.header = read_entries(reader, 1, layout.header_strings, HEADER_ANSI, layout.header_fixed)[0]
         has_issig = layout.file_ansi > 0
         counts = struct.unpack_from(f"<{17 if has_issig else 16}i", self.header.fixed)
-        # Inno Setup marks 64-bit PascalScript in the high bit of CompiledCodeVersion.
-        self.code_is_64bit = bool(struct.unpack_from("<I", self.header.fixed, len(counts) * 4)[0] & 0x80000000)
+        if self.version in CODE_VERSION_LAYOUTS and not self.modified:
+            self.code_is_64bit = bool(struct.unpack_from("<I", self.header.fixed, len(counts) * 4)[0] & 0x80000000)
+        elif self.version in ENGINE_FOLLOWS_LAYOUTS and not self.modified:
+            self.code_is_64bit = None  # read from the engine when the script is disassembled
+        else:
+            self.code_is_64bit = False
         names = ["languages", "messages", "permissions", "types", "components", "tasks", "dirs"]
         names += ["issig", "files", "locations", "icons", "ini", "registry", "install_delete",
                   "uninstall_delete", "run", "uninstall_run"] if has_issig else \
@@ -900,7 +910,8 @@ def command_actions(installer, args):
 
 
 PROCEDURE = re.compile(rb"(?<![A-Za-z0-9_])[A-Z_][A-Z0-9_]{3,}(?![a-z0-9_])")
-IMPORT = re.compile(rb"(?:dll|class|intf):[\x20-\x7e]{1,200}(?:\x00[\x20-\x7e]{1,200})?")
+# The library and the function, each up to a zero byte, in UTF-8 (Setup.ScriptRunner.pas).
+IMPORT = re.compile(rb"(?:dll|class|intf):[^\x00-\x1f\x7f]+(?:\x00[^\x00-\x1f\x7f]+)?")
 ASCII_TEXT = re.compile(rb"[\x20-\x7e]{6,}")
 WIDE_TEXT = re.compile(rb"(?:[\x20-\x7e]\x00){4,}")
 
@@ -917,7 +928,7 @@ def command_code(installer, args):
     if code[:4] != b"IFPS":
         print("not a compiled script, nothing to scan")
         return
-    print_section("Imports", sorted({escape(match.replace(b"\0", b" ").decode("latin1"))
+    print_section("Imports", sorted({escape(declared_text(match.replace(b"\0", b" ")))
                                      for match in IMPORT.findall(code)}))
     print_section("Names", sorted({match.decode("latin1") for match in PROCEDURE.findall(code)}))
     texts = {match.decode("latin1") for match in ASCII_TEXT.findall(code)}
@@ -938,7 +949,15 @@ IFPS_TYPE_NAMES = {0: "return", 1: "u8", 2: "s8", 3: "u16", 4: "s16", 5: "u32", 
 IFPS_INTEGER_FORMATS = {1: "<B", 2: "<b", 3: "<H", 4: "<h", 5: "<I", 6: "<i", 17: "<q", 29: "<Q"}
 IFPS_CALC = ("+", "-", "*", "/", "mod", "shl", "shr", "and", "or", "xor")
 IFPS_COMPARE = (">=", "<=", ">", "<", "<>", "=", "in", "is")
-IFPS_DECLARATION = re.compile(rb"(?:dll|class|intf):[\x20-\x7e]{1,200}(?:\x00[\x20-\x7e]{1,200})?")
+IFPS_DECLARATION = re.compile(rb"(dll|class|intf):")
+
+
+def declared_text(raw):
+    """Text of a name the compiler writes in UTF-8, or byte by byte when it isn't UTF-8."""
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return raw.decode("latin1")
 
 
 class Script:
@@ -964,12 +983,14 @@ class Script:
         return self.reader.take(self.reader.u32()).decode("latin1")
 
     def _attributes(self):
+        """[(name, [value])] of the attributes that follow a type or a procedure."""
         if self.build < 21:
-            return
+            return []
+        attributes = []
         for _ in range(self.reader.u32()):
-            self._name()
-            for _ in range(self.reader.u32()):
-                self._immediate(self.reader.u32())
+            name = self._name()
+            attributes.append((name, [self._immediate(self.reader.u32()) for _ in range(self.reader.u32())]))
+        return attributes
 
     def _type(self):
         reader = self.reader
@@ -1005,9 +1026,8 @@ class Script:
             if flags & IFPS_PROC_EXPORTED:
                 name = self._name()
                 declaration = reader.take(reader.u32())
-        if flags & IFPS_PROC_ATTRIBUTES:
-            self._attributes()
-        return bool(flags & IFPS_PROC_EXTERNAL), name, declaration, offset, size
+        attributes = self._attributes() if flags & IFPS_PROC_ATTRIBUTES else []
+        return bool(flags & IFPS_PROC_EXTERNAL), name, declaration, offset, size, attributes
 
     def _variable(self):
         kind = self.reader.u32()
@@ -1017,11 +1037,13 @@ class Script:
     def proc_name(self, index):
         if index >= len(self.procs):
             raise InnoError(f"call to procedure {index}, which doesn't exist")
-        external, name, declaration, _, _ = self.procs[index]
+        external, name, declaration, _, _, _ = self.procs[index]
         if external and not name:
             match = IFPS_DECLARATION.match(declaration)
             if match:
-                return escape(match.group().replace(b"\0", b" ").decode("latin1"))
+                # The prefix, the library and the function, which the runtime splits at zero bytes.
+                parts = [part for part in declaration[match.end():].split(b"\0")[:2] if part]
+                return escape(declared_text(match.group() + b" ".join(parts)))
         return escape(name) or f"proc_{index}"
 
     def _immediate(self, type_index):
@@ -1038,6 +1060,9 @@ class Script:
             return repr(escape(reader.take(2).decode("utf-16-le", "replace")))
         if base == 7:
             return str(struct.unpack("<f", reader.take(4))[0])
+        if base == 9 and self.is_64bit is None:
+            raise InnoError("an Extended constant takes 8 bytes in a 64-bit engine and 10 in a 32-bit one, "
+                            "and the engine of this file can't be read")
         if base == 8 or (base == 9 and self.is_64bit):
             return str(struct.unpack("<d", reader.take(8))[0])
         if base == 9:
@@ -1138,6 +1163,11 @@ class Script:
         if op == 22:
             target = operand()
             return f"setcopypointer {target} {operand()}"
+        if op in (25, 26):
+            # Cm_PG and Cm_P2G drop one or two stack entries and jump. The compiler writes them for
+            # break and continue inside a case, which keeps its selector on the stack.
+            jump = reader.i32()
+            return f"{'pop' if op == 25 else 'pop2'} goto {reader.pos + jump:#x}"
         if op == 255:
             return ""
         raise InnoError(f"opcode {op} isn't known")
@@ -1146,9 +1176,15 @@ class Script:
     def _table(names, index):
         return names[index] if index < len(names) else f"op_{index}"
 
+    def events(self, index):
+        """The events a procedure handles through the event attribute, which Setup calls with the
+        procedure of that name (GetProcNos in Setup.ScriptRunner.pas)."""
+        return [values[0][1:-1] for name, values in self.procs[index][5]
+                if name.lower() == "event" and len(values) == 1 and values[0].startswith('"')]
+
     def disassemble(self, index):
         """Yield the lines of a procedure and raise at the first bad instruction."""
-        _, _, _, offset, size = self.procs[index]
+        _, _, _, offset, size, _ = self.procs[index]
         data = self.reader.data
         end = offset + size
         if offset < self.code_start or end > len(data):
@@ -1171,7 +1207,13 @@ def command_disasm(installer, args):
         return 0
     if code[:4] != IFPS_ID:
         raise InnoError("not a compiled script, nothing to disassemble")
-    script = Script(code, installer.code_is_64bit)
+    is_64bit = installer.code_is_64bit
+    if is_64bit is None:
+        try:
+            is_64bit = engine_is_64bit(installer)
+        except InnoError:
+            is_64bit = None  # only an Extended constant depends on it
+    script = Script(code, is_64bit)
     print(f"build\t{script.build}")
     print(f"procedures\t{len(script.procs)}, main is {script.proc_name(script.main) if script.procs else 'absent'}")
     # This list is what the script can reach. Anything absent from it can't run.
@@ -1181,10 +1223,12 @@ def command_disasm(installer, args):
     found = False
     incomplete = False
     for index, proc in enumerate(script.procs):
-        if proc[0] or (args.proc and proc[1].lower() != args.proc.lower()):
+        events = script.events(index)
+        if proc[0] or (args.proc and args.proc.lower() not in {proc[1].lower()} | {e.lower() for e in events}):
             continue
         found = True
-        print(f"[Procedure {index}]\t{script.proc_name(index)}")
+        print(f"[Procedure {index}]\t{script.proc_name(index)}"
+              + "".join(f"\tevent {escape(event)}" for event in events))
         try:
             for line in script.disassemble(index):
                 print(line)
@@ -1195,6 +1239,19 @@ def command_disasm(installer, args):
     if args.proc and not found:
         raise InnoError(f"no procedure named {escape(args.proc)}")
     return 2 if incomplete else 0
+
+
+def engine_is_64bit(installer):
+    """Whether the engine stored in the installer is an x64 program."""
+    data, _ = read_block(installer.view, installer.table.engine_offset, installer.checksum)
+    engine = bytearray(data)
+    undo_call_filter(engine, 0)
+    if engine[:2] != b"MZ" or len(engine) < 0x40:
+        raise InnoError("the engine isn't a Windows program, so the bitness of the script is unknown")
+    pe = struct.unpack_from("<I", engine, 0x3C)[0]
+    if engine[pe:pe + 4] != b"PE\0\0":
+        raise InnoError("the engine isn't a Windows program, so the bitness of the script is unknown")
+    return struct.unpack_from("<H", engine, pe + 4)[0] == IMAGE_FILE_MACHINE_AMD64
 
 
 def command_engine(installer, args):

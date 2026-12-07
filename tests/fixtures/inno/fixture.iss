@@ -1,4 +1,4 @@
-; Script of the Inno Setup fixtures. make_fixtures.py fills the fields between at signs for each fixture
+﻿; Script of the Inno Setup fixtures. make_fixtures.py fills the fields between at signs for each fixture
 ; and compiles it twice, with UseSetupLdr=yes and UseSetupLdr=no.
 [Setup]
 AppId=DemoFixture
@@ -49,4 +49,21 @@ Filename: "{app}\tool.exe"; Parameters: "/remove"
 function WantData: Boolean;
 begin
   Result := MsgBox('Install the data file?', mbConfirmation, MB_YESNO) = IDYES;
+end;
+
+{ A DLL name that isn't ASCII, a break inside a case, which compiles to a jump that drops the
+  selector, and a procedure that Setup runs through the event attribute from 6.0 on. }
+function RunAccented(lpCmdLine: AnsiString; uCmdShow: Cardinal): Cardinal;
+  external 'WinExec@files:bibliotéca.dll stdcall delayload';
+
+@EVENT@
+procedure ProbeWizard;
+var
+  I: Integer;
+begin
+  for I := 0 to 3 do
+    case I of
+      2: break;
+    end;
+  RunAccented('probe.exe', 0);
 end;

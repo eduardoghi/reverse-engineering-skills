@@ -12,7 +12,9 @@ the definitions of the tool.
 
 ## Files
 
-- `fixture.iss`, the script. `make_fixtures.py` fills the settings between at signs.
+- `fixture.iss`, the script. `make_fixtures.py` fills the settings between at signs, and leaves
+  out the event attribute for 5.5, which doesn't know attributes. The `[Code]` section holds a DLL
+  import whose name isn't ASCII and a break inside a case.
 - `src/`, the files the script installs and its 1x1 wizard images, all written for these fixtures.
   `data.bin` holds 3000 bytes from `random.Random(20261206)`. `tool.exe` is a minimal PE header for
   i386 followed by code full of relative calls and jumps, which makes the compiler apply its call
