@@ -16,8 +16,9 @@ with NSIS_CONFIG_LOG, adds LogText as opcode 63 and moves every later opcode one
 in its installers the names from 63 on are off by one.
 
 Each instruction prints its parameters in the order of the script, with "" for an empty one
-followed by others. A parameter that is a whole language string, $(name) in the script, prints its
-text, or the text of each language when they differ.
+followed by others. A language string, $(name) in the script, prints its text, as a whole
+parameter or inside one and nested in other language strings, and when the languages give
+different texts the parameter prints the text of each one.
 
 Everything in the file is treated as untrusted. Strings are escaped before printing.
 """
@@ -43,6 +44,9 @@ ENTRIES_BLOCK, STRINGS_BLOCK, LANGUAGE_BLOCK = 2, 3, 4
 # right-to-left flag, then the offset of each language string (set_language in Ui.c).
 LANGTABLE_SIZE_AT = 100
 LANGTABLE_TOP = 10
+# A language string can hold others. The installer stops a text at NSIS_MAX_STRLEN, 8192 in the
+# largest official build, and the nesting has a limit here, which also stops a loop.
+MAX_EXPANDED, MAX_NESTING = 8192, 16
 LANG_CODE, SHELL_CODE, VAR_CODE, SKIP_CODE = 1, 2, 3, 4
 VARIABLES = {20: "$CMDLINE", 21: "$INSTDIR", 22: "$OUTDIR", 23: "$EXEDIR", 24: "$LANGUAGE", 25: "$TEMP", 26: "$PLUGINSDIR",
              27: "$EXEPATH", 28: "$EXEFILE", 29: "$HWNDPARENT", 30: "$_CLICK", 31: "$_OUTDIR"}
@@ -237,36 +241,46 @@ class Script:
             tables.append((struct.unpack_from("<H", self.header, start)[0], strings))
         return tables
 
-    def language_string(self, index):
-        """A language string by its index, $(name) in the script, which the installer takes from the
-        table of the language it runs in. Languages that differ are listed with their LANGID."""
-        if index in self.resolved:
-            return self.resolved[index]
-        texts = {}
-        for langid, strings in self.languages:
-            # A table without a string offset for it keeps the placeholder, next to the others.
-            ok = index < len(strings) and strings[index] >= 0
-            texts.setdefault(self.string(strings[index]) if ok else f"$LANG({index})", []).append(langid)
-        if not texts:
-            text = f"$LANG({index})"
-        elif len(texts) == 1:
-            text = next(iter(texts))
-        else:
-            text = " | ".join(f"[{','.join(str(langid) for langid in ids)}] {text}" for text, ids in texts.items())
-        self.resolved[index] = text
+    def string(self, offset):
+        """The text of a parameter, with variables spelled out and language strings resolved as the
+        installer does (GetNSISString in util.c): a whole parameter that is $(name) and every
+        $(name) inside a text, nested ones too, in the language it runs in. When the languages give
+        different texts, each one is listed with its LANGID."""
+        if offset in self.resolved:
+            return self.resolved[offset]
+        self.lang_used = False
+        text = self.expand(offset, None)
+        if self.lang_used and self.languages:
+            texts = {}
+            for number, (langid, _) in enumerate(self.languages):
+                texts.setdefault(self.expand(offset, number), []).append(langid)
+            if len(texts) == 1:
+                text = next(iter(texts))
+            else:
+                text = " | ".join(f"[{','.join(str(langid) for langid in ids)}] {text}" for text, ids in texts.items())
+        self.resolved[offset] = text
         return text
 
-    def string(self, offset):
-        """Decode the string at a character offset, with variables spelled out."""
+    def expand(self, offset, language):
+        budget = [MAX_EXPANDED]
+        text = self.decode(offset, language, budget)
+        return text + (f"[cut at {MAX_EXPANDED} characters]" if budget[0] <= 0 else "")
+
+    def decode(self, offset, language, budget=None, nested=()):
+        """Decode the string at a character offset in the table of one language, by its number in
+        self.languages, or with language strings left as $LANG(n) when language is None. A language
+        string that refers back to one it is part of, or nests too deep, stays $LANG(n), and the whole
+        text stops at MAX_EXPANDED characters, which also bounds strings that repeat others."""
+        budget = [MAX_EXPANDED] if budget is None else budget
         if offset < 0:
             # A parameter that is only a language string holds its index as -index - 1 (lang.cpp).
-            return self.language_string(-offset - 1)
+            return self.language_entry(-offset - 1, language, budget, nested)
         pos = offset * 2
         if pos >= len(self.table):
             return ""
         out = []
         high = False
-        while pos + 2 <= len(self.table):
+        while pos + 2 <= len(self.table) and budget[0] > 0:
             unit = struct.unpack_from("<H", self.table, pos)[0]
             pos += 2
             if unit == 0:
@@ -280,6 +294,7 @@ class Script:
                 else:
                     out.append(chr(unit))
                     high = 0xD800 <= unit <= 0xDBFF
+                    budget[0] -= 1
                 continue
             high = False
             value = struct.unpack_from("<H", self.table, pos)[0]
@@ -294,10 +309,24 @@ class Script:
             elif unit == SHELL_CODE:
                 out.append(f"$SHELL({value:#x})")
             elif unit == LANG_CODE:
-                out.append(f"$LANG({number})")
+                out.append(self.language_entry(number, language, budget, nested))
+                continue
             else:
                 out.append(chr(value))
+            budget[0] -= len(out[-1])
         return "".join(out)
+
+    def language_entry(self, index, language, budget, nested):
+        """The text of language string index in one language, or $LANG(index) when there is no
+        language, the table has no valid offset for it or it would nest in itself."""
+        self.lang_used = True
+        placeholder = f"$LANG({index})"
+        if language is None or index in nested or len(nested) >= MAX_NESTING:
+            return placeholder
+        strings = self.languages[language][1]
+        if index >= len(strings) or not 0 <= strings[index] * 2 < len(self.table):
+            return placeholder
+        return self.decode(strings[index], language, budget, nested + (index,))
 
     def action(self, entry):
         """The name of an instruction that touches the system and its texts, or None when it is
@@ -366,7 +395,7 @@ class Script:
         pos = 1
         total = len(self.table) // 2
         while pos < total:
-            text = self.string(pos)
+            text = self.decode(pos, None)
             end = pos
             while end < total and self.table[end * 2:end * 2 + 2] != b"\0\0":
                 end += 1

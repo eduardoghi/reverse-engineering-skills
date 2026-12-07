@@ -54,6 +54,11 @@ def header(entries, ansi=False):
     return struct.pack("<I", 0) + b"".join(struct.pack("<II", *block) for block in blocks) + packed + raw_table
 
 
+def lang(index):
+    """A language string inside a text, $(name) in the script: code 1 and its index in 7-bit runs."""
+    return "\x01" + chr(0x8080 | (index & 0x7F) | (index >> 7) << 8)
+
+
 def language_header(entries, tables):
     """A header whose language tables, one (LANGID, [string]) per language, give the text of each
     language string. The size of a table sits at offset 100, after the block table and the fields
@@ -62,7 +67,10 @@ def language_header(entries, tables):
     strings += [text for _, texts in tables for text in texts if isinstance(text, str)]
     raw_table, offsets = table(strings)
     top = 104
-    packed = b"".join(struct.pack("<7i", *(list(entry) + [0] * (7 - len(entry)))) for entry in entries)
+    packed = b""
+    for entry in entries:
+        fields = [entry[0]] + [offsets[item] if isinstance(item, str) else item for item in entry[1:]]
+        packed += struct.pack("<7i", *(fields + [0] * (7 - len(fields))))
     size = 10 + 4 * max(len(texts) for _, texts in tables)
     languages = b"".join(struct.pack("<Hii", langid, 0, 0) + b"".join(
         struct.pack("<i", offsets[text] if isinstance(text, str) else text) for text in texts) for langid, texts in tables)
@@ -192,13 +200,37 @@ class Output(ToolCase):
         # makensis stores $(name) as -index - 1, and each language table holds the text of index 0.
         cases = [([(1033, ["a.exe"]), (1046, ["a.exe"])], "a.exe"),
                  ([(1033, ["a.exe"]), (1046, ["b.exe"])], "[1033] a.exe | [1046] b.exe"),
-                 ([(1033, ["a.exe"]), (1046, [-5])], "[1033] a.exe | [1046] $LANG(0)")]
+                 ([(1033, ["a.exe"]), (1046, [-5])], "[1033] a.exe | [1046] $LANG(0)"),
+                 # An offset past the string table is no text either.
+                 ([(1033, ["a.exe"]), (1046, [99999])], "[1033] a.exe | [1046] $LANG(0)")]
         for tables, expected in cases:
             with self.subTest(expected=expected):
                 block = language_header([(EXEC, -1), (EXEC, -1)], tables)
                 code, out, err = self.run_tool(installer(block, "solid"))
                 self.assertEqual(code, 0, err)
                 self.assertEqual(out.split("\n")[:2], [f"Exec\t{expected}"] * 2)
+
+    def test_language_strings_inside_others_are_resolved_in_each_language(self):
+        # GetNSISString of the installer expands a language string inside a text in the language it
+        # runs in, nested ones too. The CMD string holds FILE, which differs by language.
+        tables = [(1033, ["notepad " + lang(1), "one.txt"]), (1046, ["notepad " + lang(1), "two.txt"])]
+        expected = "[1033] notepad one.txt | [1046] notepad two.txt"
+        block = language_header([(EXEC, -1), (EXEC, "start " + lang(0))], tables)
+        code, out, err = self.run_tool(installer(block, "solid"))
+        self.assertEqual(code, 0, err)
+        self.assertEqual(out.split("\n")[:2], [f"Exec\t{expected}",
+                                               "Exec\t[1033] start notepad one.txt | [1046] start notepad two.txt"])
+
+    def test_language_strings_that_loop_or_grow_stop(self):
+        # A string that holds itself keeps the placeholder, and one that doubles at each level is cut.
+        tables = [(1033, ["x" + lang(0)] + [lang(k + 2) * 4 for k in range(15)] + ["abcdefgh"])]
+        block = language_header([(EXEC, -1), (EXEC, -2)], tables)
+        code, out, err = self.run_tool(installer(block, "solid"))
+        self.assertEqual(code, 0, err)
+        lines = out.split("\n")
+        self.assertEqual(lines[0], "Exec\tx$LANG(0)")
+        self.assertTrue(lines[1].endswith("[cut at 8192 characters]"), lines[1][-60:])
+        self.assertLess(len(lines[1]), 8300)
 
     def test_strings_option_prints_the_table(self):
         code, out, err = self.run_tool(installer(header([(DELETE, "one"), (DELETE, "two")]), "solid"), "--strings")
