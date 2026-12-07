@@ -301,8 +301,8 @@ hsp-unpack disasm start.ax --encoding utf-8 --metadata-encoding cp932
 hsp-unpack extract keygen.exe /tmp/keygen-files
 ```
 
-For `script`, `--encoding auto` checks the same DS text candidates that the report lists against
-both CP932 and UTF-8.
+For both commands, `--encoding auto` checks the bytecode's typed string references against
+CP932 and UTF-8. `script` also checks any remaining DS text candidates separately.
 If only one encoding fits, it uses that encoding and warns if this contradicts a UTF-8 hint.
 If both fit non-ASCII bytes, it warns about the ambiguity and prefers UTF-8 when the AX boot
 flag or the standard `hsp3utf` runtime suggests it. Otherwise it prefers CP932. Pure ASCII
@@ -312,10 +312,13 @@ or can disagree with how the compiler wrote the strings. Force the display encod
 `--encoding cp932` or `--encoding utf-8`. `--dump` writes the decoded AX bytes after validation,
 independent of the display encoding.
 
-`[Text candidates from DS]` lists NUL-separated byte sequences of at least four bytes after
-excluding registered binary IIDs. Binary data that meets this threshold can appear on its own or
-run into a neighboring string and influence the encoding choice. Use `disasm` to read the strings
-referenced by bytecode tokens.
+`[String literals]` lists strings referenced by bytecode tokens. Imports, plug-ins and COM
+metadata are reported in their own fields. `[Text candidates from DS]` lists NUL-separated byte
+sequences of at least four bytes from the remaining data. The scan excludes known literal and
+metadata ranges, referenced doubles and binary COM IIDs. The remaining bytes can still include
+binary or debug data, so candidates can influence the heuristic encoding of that section.
+`script` reads token types without requiring the disassembler to recognize the instructions.
+A truncated token stops the report before `--dump` writes the destination.
 
 The COM report labels a valid braced GUID as a CLSID and reports other class strings as ProgID
 candidates, following the runtime's lookup order. The report does not resolve the Windows registry.
@@ -335,20 +338,23 @@ when the mnemonic tables disagree. For example, `0x1e` is `resume` in 3.6 and `v
 Use `--hsp-version 3.51`, `3.6` or `3.7` to select a table explicitly. Unknown tokens and invalid
 operand references are shown in the listing. A static target must start an instruction. The
 reader checks token widths, conditional displacements, statement boundaries, parentheses and
-the operand structure of core commands with known grammar. An incomplete known instruction
-ends the command with an error before printing a listing. A cut that leaves a legal instruction
-prefix can be indistinguishable if the AX section sizes are also rewritten.
+mandatory operand positions in standard commands. Optional positions can use the runtime's
+defaults. A missing jump operand is an error. A supplied expression that the runtime evaluates
+as a label is displayed as a dynamic target. An incomplete known instruction ends the command
+with an error before printing a listing. A cut that leaves a legal instruction prefix can be
+indistinguishable if the AX section sizes are also rewritten. The operand rules follow the
+[OpenHSP runtime](https://github.com/onitama/OpenHSP/blob/456fd2c8c20e8dd26eebfe1f00f1e6adeb64058b/src/hsp3/hsp3code.cpp).
 
 The compiler emits bytecode string literals through `PutDS`, which can convert them for a UTF-8
 runtime. DLL names, exports, plug-in names, COM class references and module names go through
 `PutDSBuf`. Their bytes can follow the source encoding instead. In particular, a CP932 source
 with UTF-8 output can yield UTF-8 literals and CP932 metadata in the same AX. UTF-8 input can
-also yield UTF-8 metadata, depending on compiler settings. `disasm --encoding auto` checks
-typed literal references and uses the runtime hints only for that category. Both commands
-check typed metadata independently and warn when the two encodings fit with different results.
+also yield UTF-8 metadata, depending on compiler settings. Both commands check typed metadata
+without using the runtime hints and warn when the two encodings fit with different results.
 In that case, they prefer CP932. Use
 `--metadata-encoding cp932` or `--metadata-encoding utf-8` to override the metadata decision
-without changing `--encoding`. Each override applies to the whole category. See the OpenHSP
+without changing `--encoding`. An explicit `--encoding` applies to both literals and remaining
+text candidates. See the OpenHSP
 emitters in [3.6](https://github.com/onitama/OpenHSP/blob/b3f5abe784f94ba22efa37e114deeff922f6692a/src/hspcmp/codegen.cpp)
 and [3.7](https://github.com/onitama/OpenHSP/blob/456fd2c8c20e8dd26eebfe1f00f1e6adeb64058b/src/hspcmp/codegen.cpp#L2599-L2655).
 

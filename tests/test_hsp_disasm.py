@@ -3,6 +3,7 @@
 import hashlib
 import json
 import struct
+from pathlib import Path
 
 from test_hsp_unpack import FIXTURES, ToolCase, script
 
@@ -215,7 +216,10 @@ class ReviewRegressions(ToolCase):
                     self.assertIn("'日本語の表示'", out)
                     code, out, err = self.run_tool("script", fixture)
                     self.assertEqual(code, 0, err)
+                    self.assertEqual(err, "")
                     self.assertIn("日本.dll\t関数", out.splitlines())
+                    self.assertIn("[String literals]\n日本語の表示", out)
+                    self.assertEqual(out.split("[Text candidates from DS]", 1)[1].strip(), "")
 
     def test_explicit_encodings_control_separate_categories(self):
         fixture = REVIEW / "3.7-mixed-cp932.ax"
@@ -299,6 +303,27 @@ class ReviewRegressions(ToolCase):
         self.assertTrue(any(row.endswith("goto (dynamic target)") for row in rows))
         self.assertTrue(any(row.endswith("run") for row in rows))
         self.assertTrue(any(row.endswith("exgoto") for row in rows))
+
+    def test_script_reads_typed_literals_without_validating_instructions(self):
+        ax = script(strings=["text", "untyped data"])
+        data = with_code(ax, 0x2ffe, 0, 0x1002, 1, 0x200f, 0x17)
+        path = self.write(data)
+        code, out, err = self.run_tool("script", path)
+        self.assertEqual(code, 0, err)
+        self.assertIn("[String literals]\ntext", out)
+        self.assertIn("[Text candidates from DS]\nuntyped data", out)
+        code, _, _ = self.run_tool("disasm", path)
+        self.assertEqual(code, 2)
+
+    def test_script_rejects_truncated_token_before_overwriting_dump(self):
+        path = self.write(with_code(script(), 0xa004, 1))
+        dump = Path(self.folder.name) / "dump.ax"
+        dump.write_bytes(b"existing output")
+        code, out, err = self.run_tool("script", path, "--dump", dump)
+        self.assertEqual(code, 2)
+        self.assertEqual(out, "")
+        self.assertIn("incomplete CS token operand", err)
+        self.assertEqual(dump.read_bytes(), b"existing output")
 
     def test_label_target_inside_a_token_group_is_invalid(self):
         ax = (DISASM / "3.7-flow.ax").read_bytes()

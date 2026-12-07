@@ -227,9 +227,10 @@ The two R2R keygens these tools were built on are an NSIS wrapper around a few f
 runtime, a crypto DLL, a music player and a tracker module. `nsis-script` shows whether a wrapper only
 extracts, runs and deletes. Both are also written in HSP, which makes `keygen.exe` a stock runtime with the
 logic in an archive after it. `hsp-unpack script` prints DLL imports, COM interfaces with their IIDs,
-CLSIDs or ProgIDs and vtable slots, and text candidates from DS. Candidates can include binary
-data from the same segment. It accepts standalone AX files from the official Windows releases
-through HSP 3.7. When automatic encoding selection warns about ambiguity, use
+CLSIDs or ProgIDs and vtable slots, typed string literals, and text candidates from the remaining
+DS bytes. Candidates can include unidentified binary data. It accepts standalone AX files
+from the official Windows releases through HSP 3.7. When automatic encoding selection warns
+about ambiguity, use
 `--encoding` for text candidates or disassembled literals and `--metadata-encoding` for DLL,
 export and module names. Both commands look for the runtime's `start.ax` entry in a DPMX archive.
 A `#regcmd` line is a plug-in DLL that the runtime loads and runs before the

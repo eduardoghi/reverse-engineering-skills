@@ -60,6 +60,7 @@ MODULE_COMMAND, MODULE_FUNCTION, MODULE_STRUCT = -1, -2, -3
 MODULE_FUNCTIONS = {MODULE_COMMAND, MODULE_FUNCTION, MODULE_STRUCT}
 SUBID_COM, COM_OBJECT_PARAM = -7, -12
 IID_SIZE = 16
+DOUBLE_SIZE = 8
 GUID_TEXT = re.compile(r"\{[0-9A-Fa-f]{8}(?:-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}\}")
 BOOT_OPTION, BOOTOPT_RUNTIME, BOOTOPT_UTF8 = 88, 0x1000, 0x20000
 UTF8_RUNTIMES = {b"hsp3utf", b"hsp3utf.exe", b"hsp3utf.hrt"}
@@ -228,18 +229,15 @@ class Script:
         self.parameters = list(STRUCTPRM.iter_unpack(self.section("MINFO")))
         self.plugin_records = list(HPIDAT.iter_unpack(self.section("HPIDAT")))
         self.iids = self._read_iids()
-        metadata = self._validate_records()
+        self.metadata = self._validate_records()
         self._validate_extra_options()
-        self.text_candidates = self._text_candidates()
         self.utf8_hint = bool(boot & BOOTOPT_UTF8) or runtime_name in UTF8_RUNTIMES
         self.encoding, self.encoding_warning = encoding, None
-        if encoding == "auto":
-            self.encoding, self.encoding_warning = choose_encoding(self.text_candidates, self.utf8_hint)
         self.metadata_encoding, self.metadata_encoding_warning = metadata_encoding, None
         if metadata_encoding == "auto":
             # PutDSBuf does not request the runtime string conversion used by PutDS.
             self.metadata_encoding, self.metadata_encoding_warning = choose_encoding(
-                metadata, False, "AX metadata strings")
+                self.metadata.values(), False, "AX metadata strings")
 
     def _read_sections(self):
         if len(self.data) < HEADER_SIZE or not self.data.startswith(SCRIPT_ID):
@@ -327,17 +325,23 @@ class Script:
         return None if value is None else value.decode(self.metadata_encoding, "replace")
 
     def _validate_records(self):
-        metadata = []
+        metadata = {}
+
+        def add_metadata(offset, field, optional=False):
+            value = self._text_bytes(offset, field, optional)
+            if value is not None:
+                metadata[offset] = value
+            return value
+
         interfaces = set()
         for index, (flag, name, _, clsid) in enumerate(self.libraries):
             if flag == LIBDAT_DLL:
-                metadata.append(self._text_bytes(name, f"DLL library {index} name", optional=True))
+                add_metadata(name, f"DLL library {index} name", optional=True)
             elif flag == LIBDAT_COM:
                 interfaces.add(index)
-                class_name = self._text_bytes(clsid, f"COM class reference {index}", optional=True)
+                class_name = add_metadata(clsid, f"COM class reference {index}", optional=True)
                 if class_name == b"":
                     raise HspError(f"COM class reference {index} points to an empty string in DS")
-                metadata.append(class_name)
             elif flag not in (LIBDAT_NONE, LIBDAT_MODULE):
                 raise HspError(f"LIBDAT record {index} has invalid on-disk type {flag}")
 
@@ -352,18 +356,19 @@ class Script:
                         raise HspError(f"COM interface {record.library} has multiple declarations")
                     declarations.add(record.library)
             elif record.library >= 0 or record.subid in DLL_SUBIDS | DLL_BOUND_SUBIDS:
-                metadata.append(self._validate_dll_function(index, record))
+                self._validate_dll_function(index, record)
+                add_metadata(record.name, f"DLL function {index} name", optional=True)
             elif record.library in MODULE_FUNCTIONS:
-                metadata.append(self._text_bytes(record.name, f"module function {index} name"))
+                add_metadata(record.name, f"module function {index} name")
             else:
                 raise HspError(f"FINFO record {index} has invalid type or library index {record.library}")
 
         if interfaces != declarations:
             raise HspError(f"COM interface {min(interfaces - declarations)} has no declaration")
         for index, (_, _, library, function, _) in enumerate(self.plugin_records):
-            metadata.append(self._text_bytes(library, f"HPIDAT record {index} library name"))
-            metadata.append(self._text_bytes(function, f"HPIDAT record {index} function name"))
-        return [name for name in metadata if name is not None]
+            add_metadata(library, f"HPIDAT record {index} library name")
+            add_metadata(function, f"HPIDAT record {index} function name")
+        return metadata
 
     def _validate_parameters(self, index, record):
         if min(record.param_start, record.param_count, record.stack_size) < 0:
@@ -409,7 +414,6 @@ class Script:
             raise HspError(f"DLL function {index} has invalid on-disk type {record.subid}")
         if not 0 <= record.library < len(self.libraries) or self.libraries[record.library][0] != LIBDAT_DLL:
             raise HspError(f"DLL function {index} refers to an invalid library")
-        return self._text_bytes(record.name, f"DLL function {index} name", optional=True)
 
     def _validate_com_function(self, index, record):
         if record.name != -1:
@@ -452,16 +456,36 @@ class Script:
         return [(flag, self.text(library, "plug-in library"), self.text(function, "plug-in function"))
                 for flag, _, library, function, _ in self.plugin_records]
 
-    def _text_candidates(self):
-        segment = bytearray(self.segment) if self.iids else self.segment
-        for iid in self.iids:
-            # An IID can be followed immediately by a string in DS.
-            segment[iid:iid + IID_SIZE] = bytes(IID_SIZE)
-        return [item for item in segment.split(b"\0") if len(item) >= 4]
 
-    def strings(self):
-        """Return text candidates from DS, which also contains binary values."""
-        return [item.decode(self.encoding, "replace") for item in self.text_candidates]
+class DataReferences:
+    """DS references recognized by token type, independent of the instruction grammar."""
+
+    def __init__(self, script, tokens):
+        self.script = script
+        self.strings = {}
+        self.doubles = {token.value for token in tokens if token.kind == DNUM
+                        and token.value + DOUBLE_SIZE <= len(script.segment)}
+        for token in tokens:
+            if token.kind == STRING and token.value not in self.strings:
+                try:
+                    text = script._text_bytes(token.value, "CS string")
+                except HspError:
+                    text = None
+                self.strings[token.value] = text
+
+    def literals(self):
+        return [value for _, value in sorted(self.strings.items()) if value is not None]
+
+    def candidates(self):
+        segment = bytearray(self.script.segment)
+        for offsets, size in ((self.script.iids, IID_SIZE), (self.doubles, DOUBLE_SIZE)):
+            for offset in offsets:
+                segment[offset:offset + size] = bytes(size)
+        for strings in (self.script.metadata, self.strings):
+            for offset, value in strings.items():
+                if value is not None:
+                    segment[offset:offset + len(value)] = bytes(len(value))
+        return [item for item in segment.split(b"\0") if len(item) >= 4]
 
 
 def bytecode_tokens(code):
@@ -629,18 +653,10 @@ class Disassembly:
         for start, end in zip(boundaries, [*boundaries[1:], len(self.tokens)]):
             self.validate_instruction(self.tokens[start], self.tokens[start + 1:end], end < len(self.tokens))
 
-        self.strings = {}
-        for token in self.tokens:
-            if token.kind == STRING and token.value not in self.strings:
-                try:
-                    text = script._text_bytes(token.value, "CS string")
-                except HspError:
-                    text = None
-                self.strings[token.value] = text
+        self.references = DataReferences(script, self.tokens)
         if encoding == "auto":
-            typed = [value for value in self.strings.values() if value is not None]
-            script.encoding, script.encoding_warning = choose_encoding(typed, script.utf8_hint,
-                                                                       "typed DS strings")
+            script.encoding, script.encoding_warning = choose_encoding(
+                self.references.literals(), script.utf8_hint, "typed DS strings")
 
     def validate_instruction(self, head, tokens, has_successor):
         kind, value = head.kind, head.value
@@ -766,13 +782,13 @@ class Disassembly:
             signed = value - (1 << 32) if value & 0x80000000 else value
             return str(signed)
         if kind == STRING:
-            text = self.strings[value]
+            text = self.references.strings[value]
             if text is None:
                 return f"DS+{value:#x} (invalid string reference)"
             return f"DS+{value:#x} {text.decode(self.script.encoding, 'replace')!r}"
         if kind == DNUM:
             segment = self.script.segment
-            if value + 8 > len(segment):
+            if value not in self.references.doubles:
                 return f"DS+{value:#x} (invalid double reference)"
             number, = struct.unpack_from("<d", segment, value)
             return f"DS+{value:#x} {number!r}"
@@ -827,9 +843,10 @@ def decode_ax_input(data):
     return decode_script(data)
 
 
-def warn_encoding(script):
-    if script.encoding_warning:
-        print(f"hsp-unpack warning. {script.encoding_warning}. Use --encoding to override", file=sys.stderr)
+def warn_encoding(script, candidate_warning=None):
+    for warning in (script.encoding_warning, candidate_warning):
+        if warning:
+            print(f"hsp-unpack warning. {warning}. Use --encoding to override", file=sys.stderr)
     if script.metadata_encoding_warning:
         print(f"hsp-unpack warning. {script.metadata_encoding_warning}. Use --metadata-encoding to override",
               file=sys.stderr)
@@ -841,11 +858,18 @@ def command_script(data, args):
     imports = script.imports()
     plugins = script.plugins()
     interfaces = script.com_interfaces()
-    strings = script.strings()
+    tokens = list(bytecode_tokens(script.section("CS")))
+    references = DataReferences(script, tokens)
+    literals = references.literals()
+    candidates = references.candidates()
+    candidate_encoding, candidate_warning = args.encoding, None
+    if args.encoding == "auto":
+        script.encoding, script.encoding_warning = choose_encoding(literals, script.utf8_hint, "typed DS strings")
+        candidate_encoding, candidate_warning = choose_encoding(candidates, script.utf8_hint)
     if args.dump:
         with open(args.dump, "wb") as output:
             output.write(plain)
-    warn_encoding(script)
+    warn_encoding(script, candidate_warning)
     print("[Imports]")
     for library, functions in imports:
         names = [escape(name) if name is not None else "<dynamic export>" for name in functions]
@@ -863,10 +887,15 @@ def command_script(data, args):
                 parts.append(f"{kind} {escape(class_name)}")
             parts.extend(f"vtable slot {slot}" for slot in slots)
             print("\t".join(parts))
+    if literals:
+        print()
+        print("[String literals]")
+        for value in literals:
+            print(escape(value.decode(script.encoding, "replace")))
     print()
     print("[Text candidates from DS]")
-    for text in strings:
-        print(escape(text))
+    for candidate in candidates:
+        print(escape(candidate.decode(candidate_encoding, "replace")))
 
 
 def command_disasm(data, args):

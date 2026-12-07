@@ -176,7 +176,7 @@ class OfficialBuilds(ToolCase):
             with self.subTest(file=path.name):
                 code, out, err = self.run_tool("script", path, "--dump", dump)
                 self.assertEqual(code, 0, err)
-                imports, com, strings = out.replace("\r\n", "\n").strip().split("\n\n")
+                imports, com, literals, candidates = out.replace("\r\n", "\n").strip().split("\n\n")
                 self.assertEqual(imports.splitlines(), [
                     "[Imports]",
                     "kernel32.dll\tSleep",
@@ -189,10 +189,10 @@ class OfficialBuilds(ToolCase):
                     "\tvtable slot 6",
                     "IID {00000000-0000-0000-C000-000000000046}",
                 ])
-                self.assertIn("HSP fixture", strings.splitlines())
-                self.assertIn("Scripting.Dictionary", strings.splitlines())
-                self.assertNotIn("ABCDEFGHIJKLMNOP", strings)
-                self.assertNotIn("FHSP fixture", strings)
+                self.assertIn("HSP fixture", literals.splitlines())
+                self.assertNotIn("Scripting.Dictionary", literals + candidates)
+                self.assertNotIn("ABCDEFGHIJKLMNOP", literals + candidates)
+                self.assertNotIn("FHSP fixture", literals + candidates)
                 self.assertNotIn("fixture_invoke", out)
                 self.assertNotIn("fixture_release", out)
                 self.assertEqual(dump.read_bytes(), path.read_bytes())
@@ -230,7 +230,7 @@ class OfficialBuilds(ToolCase):
                     self.assertEqual(code, 0, err)
                     self.assertIn(text, out.splitlines())
                     if encoding == "auto" and stored_encoding == "cp932":
-                        self.assertIn("the AX suggests UTF-8 but DS text candidates fit only CP932", err)
+                        self.assertIn("the AX suggests UTF-8 but typed DS strings fit only CP932", err)
                     else:
                         self.assertEqual(err, "")
                     self.assertEqual(dump.read_bytes(), path.read_bytes())
@@ -255,7 +255,8 @@ class OfficialBuilds(ToolCase):
         self.assertEqual(code, 0, err)
         self.assertIn("\tProgID 0002DF01-0000-0000-C000-000000000046", out)
         self.assertNotIn("\tCLSID", out)
-        self.assertIn("ABCDEFGHnormal string", out.split("[Text candidates from DS]", 1)[1].splitlines())
+        self.assertIn("[String literals]\nnormal string", out)
+        self.assertNotIn("ABCDEFGH", out)
 
     def test_encoding_option_also_applies_to_packed_ax(self):
         data = (FIXTURES / "encoding" / "3.6-utf8-unmarked.ax").read_bytes()
