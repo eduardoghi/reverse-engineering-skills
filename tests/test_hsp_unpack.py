@@ -336,7 +336,7 @@ class Commands(ToolCase):
         struct.pack_into("<i", plain, libs + 16, 3)
         code, out, err = self.run_tool("script", self.write(plain))
         self.assertEqual(code, 0, err)
-        self.assertEqual(out.splitlines()[:3], ["[Imports]", "", "[Text candidates from DS]"])
+        self.assertEqual(out.splitlines()[:2], ["[Imports]", ""])
 
     def test_com_class_is_classified_by_guid_syntax(self):
         ax = (FIXTURES / "3.7-release.ax").read_bytes()

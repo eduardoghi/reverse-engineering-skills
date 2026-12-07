@@ -69,8 +69,8 @@ and game files. New skills get added as they're needed.
   extracts, what it runs and the registry keys it writes. 7-Zip extracts the files but doesn't show this.
 - `bin/hsp-unpack` reads standalone AX files from the official Windows HSP releases through 3.7 and DPMX
   archives through HSP 3.6 without running them. It lists archive entries (`list`), shows DLL imports,
-  COM interfaces and vtable slots, plug-ins and DS text candidates (`script`), disassembles the
-  bytecode (`disasm`), and writes archive files (`extract`).
+  COM interfaces and vtable slots, plug-ins, module names and DS text candidates (`script`),
+  disassembles the bytecode (`disasm`), and writes archive files (`extract`).
 
 ## Setup
 
@@ -313,7 +313,9 @@ or can disagree with how the compiler wrote the strings. Force the display encod
 independent of the display encoding.
 
 `[String literals]` lists strings referenced by bytecode tokens. Imports, plug-ins and COM
-metadata are reported in their own fields. `[Text candidates from DS]` lists NUL-separated byte
+metadata are reported in their own fields. `[Modules]` lists each structure, command and function
+that the script defines with `#module`, `#deffunc`, `#defcfunc` and their variants, by FINFO index as
+`disasm` shows them. `[Text candidates from DS]` lists NUL-separated byte
 sequences of at least four bytes from the remaining data. The scan excludes known literal and
 metadata ranges, referenced doubles and binary COM IIDs. The remaining bytes can still include
 binary or debug data, so candidates can influence the heuristic encoding of that section.

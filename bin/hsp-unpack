@@ -11,7 +11,7 @@ its own says nothing about what the program does and the overlay looks like a hi
 payload. The logic sits in start.ax inside that archive. `list` prints the files of
 the archive, with the ones encrypted by #epack marked, start.ax among them. `script`
 reads a standalone AX or decodes start.ax from an archive. It prints DLL imports,
-COM interfaces and vtable slots, #regcmd plug-ins and text candidates from DS.
+COM interfaces and vtable slots, #regcmd plug-ins, module names and text from DS.
 `disasm` lists bytecode tokens with typed operands and static targets. `extract` writes the
 files under DIR, with start.ax decoded. The cipher of #epack isn't in the public source
 of HSP, so an encrypted file is written as stored, with .encrypted added to its name.
@@ -440,6 +440,14 @@ class Script:
             if record.subid in DLL_SUBIDS:
                 libraries[record.library][1].append(self.text(record.name, "DLL function name", optional=True))
         return list(libraries.values())
+
+    def modules(self):
+        """Return the index, role and name of each FINFO record the script defines itself."""
+        roles = {MODULE_COMMAND: "command", MODULE_FUNCTION: "function", MODULE_STRUCT: "structure"}
+        return [(index, roles[record.library], self.text(record.name, "module function name"))
+                for index, record in enumerate(self.functions)
+                if record.subid != SUBID_COM and record.subid not in DLL_SUBIDS | DLL_BOUND_SUBIDS
+                and record.library in MODULE_FUNCTIONS]
 
     def com_interfaces(self):
         interfaces = {}
@@ -874,6 +882,7 @@ def command_script(data, args):
     imports = script.imports()
     plugins = script.plugins()
     interfaces = script.com_interfaces()
+    modules = script.modules()
     tokens = list(bytecode_tokens(script.section("CS")))
     references = DataReferences(script, tokens)
     literals = references.literals()
@@ -903,6 +912,11 @@ def command_script(data, args):
                 parts.append(f"{kind} {escape(class_name)}")
             parts.extend(f"vtable slot {slot}" for slot in slots)
             print("\t".join(parts))
+    if modules:
+        print()
+        print("[Modules]")
+        for index, role, name in modules:
+            print(f"FINFO[{index}]\t{role}\t{escape(name)}")
     if literals:
         print()
         print("[String literals]")
@@ -976,7 +990,7 @@ def main():
     command = commands.add_parser("list", help="files of the DPMX archive")
     command.add_argument("file")
     command.set_defaults(handler=command_list)
-    command = commands.add_parser("script", help="imports, COM interfaces and DS text candidates from an AX")
+    command = commands.add_parser("script", help="imports, COM interfaces, modules and DS text from an AX")
     command.add_argument("file")
     command.add_argument("--dump", help="also write the decoded script to this file")
     command.set_defaults(handler=command_script)

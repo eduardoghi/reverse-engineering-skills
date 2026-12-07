@@ -409,3 +409,25 @@ class OperandRegressions(ToolCase):
                 self.assertEqual(err, "")
                 self.assertNotIn("[problem:", out)
                 self.assertNotIn("invalid", out)
+
+    def test_script_lists_modules_by_finfo_index(self):
+        code, out, err = self.run_tool("script", DISASM / "3.6-flow.ax")
+        self.assertEqual(code, 0, err)
+        self.assertIn("\n".join([
+            "[Modules]",
+            "FINFO[0]\tfunction\ttriple",
+            "FINFO[1]\tstructure\tcounterbox",
+            "FINFO[2]\tcommand\t__init",
+            "FINFO[3]\tcommand\tboxadd",
+        ]), out.replace("\r\n", "\n"))
+        for version in ("3.51", "3.6", "3.7"):
+            for metadata in ("cp932", "utf8"):
+                with self.subTest(version=version, metadata=metadata):
+                    code, out, err = self.run_tool("script", REVIEW / f"{version}-mixed-{metadata}.ax")
+                    self.assertEqual(code, 0, err)
+                    self.assertIn("[Modules]\nFINFO[0]\tcommand\t試験\n", out.replace("\r\n", "\n"))
+
+    def test_script_omits_modules_when_the_script_defines_none(self):
+        code, out, err = self.run_tool("script", FIXTURES / "3.6-release.ax")
+        self.assertEqual(code, 0, err)
+        self.assertNotIn("[Modules]", out)
