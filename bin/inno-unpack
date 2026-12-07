@@ -911,8 +911,10 @@ def command_actions(installer, args):
 
 
 PROCEDURE = re.compile(rb"(?<![A-Za-z0-9_])[A-Z_][A-Z0-9_]{3,}(?![a-z0-9_])")
-# The library and the function, each up to a zero byte, in UTF-8 (Setup.ScriptRunner.pas).
-IMPORT = re.compile(rb"(?:dll|class|intf):[^\x00-\x1f\x7f]+(?:\x00[^\x00-\x1f\x7f]+)?")
+# The library and the function, each up to a zero byte, in UTF-8 (Setup.ScriptRunner.pas), the class
+# and its member up to the second |, or for an interface a dot and the number of the method in 4
+# bytes, which can be any bytes (uPSCompiler.pas).
+IMPORT = re.compile(rb"(?:dll|class):[^\x00-\x1f\x7f]+(?:\x00[^\x00-\x1f\x7f]+)?|intf:\.[\s\S]{4}")
 ASCII_TEXT = re.compile(rb"[\x20-\x7e]{6,}")
 WIDE_TEXT = re.compile(rb"(?:[\x20-\x7e]\x00){4,}")
 

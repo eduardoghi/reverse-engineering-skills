@@ -1378,6 +1378,20 @@ class Disassembly(ToolCase):
         section = out[out.index("[External]"):out.index("\n\n", out.index("[External]"))]
         self.assertEqual(section.split("\n")[1:], ["0\tclass:TFORM|CAPTION@|", "1\tintf:method 7"])
 
+    def test_code_and_disasm_name_every_import_alike(self):
+        # The scan of code reads each kind by its layout, so it names every import as disasm does,
+        # the number of an interface method included, whatever its bytes are.
+        externals = [("", b"dll:k\xc3\xa9rnel.dll\x00WinExec\x00\x01"), ("", b"class:TFORM|CAPTION@|\x01\x00!"),
+                     ("", b"intf:." + struct.pack("<I", 3) + b"\x00"), ("", b"intf:." + struct.pack("<I", 0x0A00) + b"\x00")]
+        path = self.write(build("7.1.1", code=ifps([], externals, b"\x09")))
+        code, out, err = self.run_tool("disasm", path)
+        self.assertEqual(code, 0, err)
+        listed = [line.split("\t", 1)[1] for line in out[out.index("[External]"):].split("\n\n")[0].split("\n")[1:]]
+        self.assertEqual(listed, ["dll:k\u00e9rnel.dll WinExec", "class:TFORM|CAPTION@|", "intf:method 3", "intf:method 2560"])
+        code, out, err = self.run_tool("code", path)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(out[out.index("[Imports]"):].split("\n\n")[0].split("\n")[1:], sorted(listed))
+
     def test_lists_what_the_script_can_reach(self):
         code, out, err = self.run_tool("disasm", self.write(build("7.1.1", code=self.compiled())))
         self.assertEqual(code, 0, err)
