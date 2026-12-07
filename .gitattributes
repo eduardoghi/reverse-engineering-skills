@@ -13,6 +13,9 @@ tests/fixtures/hsp/src/plain.packlist whitespace=cr-at-eol
 tests/fixtures/hsp/licenses/** binary
 tests/fixtures/hsp/encoding/*.hsp -text
 tests/fixtures/hsp/encoding/*.ax binary
+tests/fixtures/hsp/encoding/cp932-runtime.hsp binary
+tests/fixtures/hsp/metadata/**/*.ax binary
+tests/fixtures/hsp/metadata/**/*.hsp -text
 tests/fixtures/nsis/src/** -text
 tests/fixtures/nsis/fixture.nsi -text
 tests/fixtures/nsis/licenses/** -text

@@ -16,6 +16,7 @@ VARIANTS = {
     "utf8-unmarked": ["-i", "unmarked.hsp"],
     "utf8-marked": ["-i", "runtime.hsp"],
     "utf8-runtime-name": ["-i", "runtime-name.hsp"],
+    "cp932-runtime-name": ["cp932-runtime.hsp"],
 }
 
 

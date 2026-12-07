@@ -1,6 +1,10 @@
 {
   "wine": "wine-11.23",
   "inputs": {
+    "cp932-runtime.hsp": {
+      "size": 46,
+      "sha256": "60af40b2b0368cb1fdcf9c1c13a66a511795b9018dc0408a7f229e65c752b10a"
+    },
     "runtime-name.hsp": {
       "size": 39,
       "sha256": "9869846de4d2b29d274313dfeea167093858582ce6533650349e38071d3dfff9"
@@ -52,6 +56,16 @@
         "runtime-name.hsp"
       ]
     },
+    "3.51-cp932-runtime-name.ax": {
+      "size": 175,
+      "sha256": "ab34074ede366d1a3bb54b2517700762ffd9529bcb6785055d71e07ef8b6abe1",
+      "release": "3.51",
+      "command": [
+        "hspcmp.exe",
+        "-o3.51-cp932-runtime-name.ax",
+        "cp932-runtime.hsp"
+      ]
+    },
     "3.6-utf8-unmarked.ax": {
       "size": 167,
       "sha256": "398ee29e422d34457b57c611442a728b9df649a98413052e67ac35a8f938514f",
@@ -85,6 +99,16 @@
         "runtime-name.hsp"
       ]
     },
+    "3.6-cp932-runtime-name.ax": {
+      "size": 175,
+      "sha256": "fae84303018817989cfdad0c8278c250c92ff0685ed68c055fcfb1431a26dd5e",
+      "release": "3.6",
+      "command": [
+        "hspcmp.exe",
+        "-o3.6-cp932-runtime-name.ax",
+        "cp932-runtime.hsp"
+      ]
+    },
     "3.7-utf8-unmarked.ax": {
       "size": 167,
       "sha256": "398ee29e422d34457b57c611442a728b9df649a98413052e67ac35a8f938514f",
@@ -105,6 +129,16 @@
         "-o3.7-utf8-marked.ax",
         "-i",
         "runtime.hsp"
+      ]
+    },
+    "3.7-cp932-runtime-name.ax": {
+      "size": 175,
+      "sha256": "fae84303018817989cfdad0c8278c250c92ff0685ed68c055fcfb1431a26dd5e",
+      "release": "3.7",
+      "command": [
+        "hspcmp.exe",
+        "-o3.7-cp932-runtime-name.ax",
+        "cp932-runtime.hsp"
       ]
     }
   }

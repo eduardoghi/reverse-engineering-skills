@@ -1,0 +1,5 @@
+#varint counter
+counter = 2
+mes "first string"
+strexchange "other string"
+end
