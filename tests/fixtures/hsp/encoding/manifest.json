@@ -1,0 +1,111 @@
+{
+  "wine": "wine-11.23",
+  "inputs": {
+    "runtime-name.hsp": {
+      "size": 39,
+      "sha256": "9869846de4d2b29d274313dfeea167093858582ce6533650349e38071d3dfff9"
+    },
+    "runtime.hsp": {
+      "size": 42,
+      "sha256": "cdae81d2129c1562ab9296c83d64dd744b56911651e32afd58f650662949d9dc"
+    },
+    "text.hsp": {
+      "size": 35,
+      "sha256": "37d370a4703262f44e88d1932621dc4066c171c17ac5c27e17b47875ff947c93"
+    },
+    "unmarked.hsp": {
+      "size": 35,
+      "sha256": "e85a5095d9ae399007ee5d9d5cbd9023af7bc1b021b922890c8b2b95225171e5"
+    }
+  },
+  "fixtures": {
+    "3.51-utf8-unmarked.ax": {
+      "size": 167,
+      "sha256": "be67978dc28c6ee7a0301f741811784494feee6a8deec0ae26c607e640794c33",
+      "release": "3.51",
+      "command": [
+        "hspcmp.exe",
+        "-o3.51-utf8-unmarked.ax",
+        "-i",
+        "unmarked.hsp"
+      ]
+    },
+    "3.51-utf8-marked.ax": {
+      "size": 183,
+      "sha256": "d30ceeda31b6867bf41257e8c90ff12668f6637e86575f33692e19fb7c404f2d",
+      "release": "3.51",
+      "command": [
+        "hspcmp.exe",
+        "-o3.51-utf8-marked.ax",
+        "-i",
+        "runtime.hsp"
+      ]
+    },
+    "3.51-utf8-runtime-name.ax": {
+      "size": 183,
+      "sha256": "6263c07120a1caeffc9f0c856b297b1033d2343b3247a6a6326f611ee9f0b5cd",
+      "release": "3.51",
+      "command": [
+        "hspcmp.exe",
+        "-o3.51-utf8-runtime-name.ax",
+        "-i",
+        "runtime-name.hsp"
+      ]
+    },
+    "3.6-utf8-unmarked.ax": {
+      "size": 167,
+      "sha256": "398ee29e422d34457b57c611442a728b9df649a98413052e67ac35a8f938514f",
+      "release": "3.6",
+      "command": [
+        "hspcmp.exe",
+        "-o3.6-utf8-unmarked.ax",
+        "-i",
+        "unmarked.hsp"
+      ]
+    },
+    "3.6-utf8-marked.ax": {
+      "size": 183,
+      "sha256": "86921e3a051659dbe305b6c88659a51781b89dc1ab3aa77429b2c3bdc0de442f",
+      "release": "3.6",
+      "command": [
+        "hspcmp.exe",
+        "-o3.6-utf8-marked.ax",
+        "-i",
+        "runtime.hsp"
+      ]
+    },
+    "3.6-utf8-runtime-name.ax": {
+      "size": 183,
+      "sha256": "af41088db3fbba886d7b67008b39be798e8bc5ad9bb9265bccd9128248427bce",
+      "release": "3.6",
+      "command": [
+        "hspcmp.exe",
+        "-o3.6-utf8-runtime-name.ax",
+        "-i",
+        "runtime-name.hsp"
+      ]
+    },
+    "3.7-utf8-unmarked.ax": {
+      "size": 167,
+      "sha256": "398ee29e422d34457b57c611442a728b9df649a98413052e67ac35a8f938514f",
+      "release": "3.7",
+      "command": [
+        "hspcmp.exe",
+        "-o3.7-utf8-unmarked.ax",
+        "-i",
+        "unmarked.hsp"
+      ]
+    },
+    "3.7-utf8-marked.ax": {
+      "size": 183,
+      "sha256": "86921e3a051659dbe305b6c88659a51781b89dc1ab3aa77429b2c3bdc0de442f",
+      "release": "3.7",
+      "command": [
+        "hspcmp.exe",
+        "-o3.7-utf8-marked.ax",
+        "-i",
+        "runtime.hsp"
+      ]
+    }
+  }
+}
