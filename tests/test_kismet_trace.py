@@ -20,6 +20,17 @@ def var(name, token="EX_LocalVariable"):
     return {"Token": token, "Variable": {"Type": "BoolProperty", "Name": name}}
 
 
+def field(name, owner=f"Function'BP_Door_C:{UBER}'"):
+    """A property reference as CUE4Parse writes it from UE 4.25, when it resolves the owner."""
+    return {"Owner": {"ObjectName": owner, "ObjectPath": "BP_Door.0"},
+            "Property": {"Type": "BoolProperty", "Name": name, "Flags": "RF_Public"}}
+
+
+def path(name):
+    """A property reference from UE 4.25 whose owner CUE4Parse can't resolve."""
+    return {"Path": [name], "ResolvedOwner": {"ObjectName": "Class'Actor'", "ObjectPath": "/Script/Engine"}}
+
+
 def func(name, cls="KismetSystemLibrary"):
     return {"ObjectName": f"Function'{cls}:{name}'", "ObjectPath": "/Script/Engine"}
 
@@ -199,6 +210,100 @@ class KismetTraceTest(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertNotIn("\x1b", err)
         self.assertIn("On\\x1b[31mRed", err)
+
+    def test_property_references_of_ue_4_25_and_later(self):
+        exports = [{"Type": "Function", "Name": "F", "ScriptBytecode": [
+            at(0, {"Token": "EX_Let", "Variable": {"Token": "EX_LocalVariable", "Variable": field("bOpen")},
+                   "Expression": {"Token": "EX_InstanceVariable", "Variable": path("bReady")}}),
+            at(10, {"Token": "EX_LetValueOnPersistentFrame", "DestinationProperty": field("Count"),
+                    "AssignmentExpression": {"Token": "EX_StructMemberContext", "Property": path("X"),
+                                             "StructExpression": {"Token": "EX_LocalVariable",
+                                                                  "Variable": field("Where")}}}),
+            at(20, {"Token": "EX_Return", "Expression": {"Token": "EX_Nothing"}}),
+        ]}]
+        out = self.ok("list", self.write("fieldpath.json", exports))
+        self.assertIn("  [0] bOpen = bReady\n", out)
+        self.assertIn("  [10] Count = Where.X\n", out)
+
+    def test_constants_whose_value_is_an_expression(self):
+        level = {"Token": "EX_SoftObjectConst", "Value": string("/Game/Maps/Cave.Cave")}
+        texts = [
+            {"SourceString": string("Open"), "KeyString": string("7B2A51C4"), "Namespace": string("Door")},
+            {"StringTableAsset": {"ObjectName": "StringTable'ST_UI'", "ObjectPath": "/Game/ST_UI"},
+             "TableIdString": string("/Game/ST_UI.ST_UI"), "KeyString": string("Locked")},
+            {"SourceString": string("Exit")},
+            {"SourceString": ""},
+        ]
+        transform = {"Rotation": {"X": 0.0, "Y": 0.0, "Z": 0.0, "W": 1.0, "IsNormalized": True},
+                     "Translation": {"X": 1.0, "Y": 2.0, "Z": 3.0}, "Scale3D": {"X": 1.0, "Y": 1.0, "Z": 1.0},
+                     "IsRotationNormalized": True}
+        exports = [{"Type": "Function", "Name": "F", "ScriptBytecode": [
+            at(0, call("OpenLevel", level)),
+            at(10, call("Show", *({"Token": "EX_TextConst", "Value": v} for v in texts))),
+            at(20, call("Spawn", {"Token": "EX_TransformConst", "Value": transform})),
+        ]}]
+        out = self.ok("list", self.write("consts.json", exports))
+        self.assertIn("  [0] OpenLevel('/Game/Maps/Cave.Cave')\n", out)
+        self.assertIn("  [10] Show(NSLOCTEXT('Door', '7B2A51C4', 'Open'), LOCTABLE('/Game/ST_UI.ST_UI', 'Locked'), "
+                      "'Exit', '')\n", out)
+        self.assertIn("  [20] Spawn(Transform(rotation (0.0, 0.0, 0.0, 1.0), translation (1.0, 2.0, 3.0), "
+                      "scale (1.0, 1.0, 1.0)))\n", out)
+
+    def test_event_with_many_parameters(self):
+        # The stub copies each parameter before it calls the ubergraph.
+        for copy_token in ("EX_LetValueOnPersistentFrame", "EX_LetBool"):
+            with self.subTest(copy_token=copy_token):
+                big = stub("OnHit", 55)
+                copies = [at(i, {"Token": copy_token, "DestinationProperty": field(f"P{i}"),
+                                 "Variable": var(f"P{i}"), "AssignmentExpression": var(f"Arg{i}"),
+                                 "Expression": var(f"Arg{i}")}) for i in range(1, 21)]
+                big["ScriptBytecode"][:0] = copies
+                path = self.write("bigstub.json", EXPORTS + [big])
+                self.assertIn("      55 OnHit\n", self.ok("events", path))
+                self.assertIn("   [70] bClosed = true", self.ok("follow", path, "OnHit"))
+
+    def test_follow_keeps_the_flow_stack_when_it_reaches_shown_code(self):
+        # A sequence whose two outputs reach the same node: the branch arrives
+        # at 40 with 80 pushed, so 80 runs after the pop at 55.
+        exports = [
+            {"Type": "Function", "Name": UBER, "ScriptBytecode": [
+                at(15, {"Token": "EX_JumpIfNot", "CodeOffset": 60, "BooleanExpression": var("bArmed")}),
+                at(29, call("PrintString", string("armed"))),
+                at(40, call("PrintString", string("shared"))),
+                at(55, {"Token": "EX_PopExecutionFlow"}),
+                at(60, {"Token": "EX_PushExecutionFlow", "PushingAddress": 80}),
+                at(65, {"Token": "EX_Jump", "CodeOffset": 40}),
+                at(80, call("PrintString", string("cleanup"))),
+                at(95, {"Token": "EX_PopExecutionFlow"}),
+            ]},
+            stub("OnHit", 15),
+        ]
+        out = self.ok("follow", self.write("shared.json", exports), "OnHit")
+        self.assertEqual(out, "\n".join([
+            "",
+            "######## OnHit @ 15",
+            "-- path from 15",
+            "   [15] if not (bArmed) -> branch 60",
+            "   [29] PrintString('armed')",
+            "   [40] PrintString('shared')",
+            "   [55] end",
+            "  -- branch from 60",
+            "     (continues as already shown at 40)",
+            "     [55] pop -> 80, pushed on this path",
+            "     [80] PrintString('cleanup')",
+            "     [95] end",
+            "",
+        ]))
+
+    def test_ubergraph_without_bytecode(self):
+        # CUE4Parse leaves out the bytecode of a function it fails to read.
+        exports = [{"Type": "Function", "Name": UBER}] + EXPORTS[1:]
+        path = self.write("nouber.json", exports)
+        self.assertIn("ExecuteUbergraph_BP_Door(0)", self.ok("list", path, "OnOpen"))
+        self.assertEqual(self.ok("events", path), "       0 OnOpen\n      55 OnClose\n")
+        code, _, err = run("follow", path, "OnOpen")
+        self.assertEqual(code, 1)
+        self.assertIn(f"{UBER} has no bytecode in the export", err)
 
     def test_export_without_bytecode(self):
         path = os.path.join(self.tmp.name, "nobytecode.json")

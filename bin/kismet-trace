@@ -39,6 +39,12 @@ def short(obj):
         return str(obj)
     if "Name" in obj and "Type" in obj:
         return obj["Name"]
+    # From UE 4.25 a property is a field path. CUE4Parse writes the property it resolves under
+    # Property, and the path itself, innermost name first, when it can't resolve the owner.
+    if isinstance(obj.get("Property"), dict) and "Owner" in obj:
+        return short(obj["Property"])
+    if isinstance(obj.get("Path"), list):
+        return str(obj["Path"][0]) if obj["Path"] else "None"
     name = obj.get("ObjectName", "")
     m = re.fullmatch(r"\w+'(.*)'", name)
     name = m.group(1) if m else name
@@ -49,8 +55,30 @@ def args_of(e):
     return ", ".join(r(p) for p in e.get("Parameters", []))
 
 
+def text_const(v):
+    """An FScriptText, written as the engine macro that makes the same text.
+
+    CUE4Parse writes each part as an expression and leaves out the parts the
+    kind of text doesn't have, so the keys present tell the kind apart.
+    """
+    if not isinstance(v, dict):
+        return value_text(v)
+    if "TableIdString" in v:
+        return f"LOCTABLE({r(v['TableIdString'])}, {r(v.get('KeyString'))})"
+    if "KeyString" in v:
+        return f"NSLOCTEXT({r(v.get('Namespace'))}, {r(v['KeyString'])}, {r(v.get('SourceString'))})"
+    if isinstance(v.get("SourceString"), dict):
+        return r(v["SourceString"])
+    return value_text(v)
+
+
 def value_text(v):
     if isinstance(v, dict):
+        if all(k in v for k in ("Rotation", "Translation", "Scale3D")):
+            return (f"Transform(rotation {value_text(v['Rotation'])}, translation {value_text(v['Translation'])}, "
+                    f"scale {value_text(v['Scale3D'])})")
+        if all(k in v for k in ("X", "Y", "Z", "W")):
+            return f"({v['X']}, {v['Y']}, {v['Z']}, {v['W']})"
         if all(k in v for k in ("X", "Y", "Z")):
             return f"({v['X']}, {v['Y']}, {v['Z']})"
         if all(k in v for k in ("Pitch", "Yaw", "Roll")):
@@ -58,7 +86,7 @@ def value_text(v):
         for key in ("SourceString", "LocalizedString", "CultureInvariantString", "Text"):
             if isinstance(v.get(key), str):
                 return repr(v[key])
-        return json.dumps(v, ensure_ascii=False)[:80]
+        return json.dumps(v, ensure_ascii=False)
     return repr(v) if isinstance(v, str) else str(v)
 
 
@@ -126,9 +154,15 @@ def r(e):
         return "self"
     if t in ("NoObject", "NoInterface"):
         return "None"
-    if t in ("ObjectConst", "SoftObjectConst", "FieldPathConst"):
+    if t == "ObjectConst":
         return short(e["Value"])
-    if t in ("VectorConst", "Vector3fConst", "RotationConst", "TransformConst", "TextConst"):
+    if t in ("SoftObjectConst", "FieldPathConst"):
+        # The path is an expression, a string constant in the files seen.
+        v = e["Value"]
+        return r(v) if isinstance(v, dict) else short(v)
+    if t == "TextConst":
+        return text_const(e.get("Value"))
+    if t in ("VectorConst", "Vector3fConst", "RotationConst", "TransformConst"):
         return value_text(e.get("Value"))
     if t == "PropertyConst":
         return short(e["Property"])
@@ -189,16 +223,12 @@ class Script:
         self.uber = next((f for f in self.funcs if f["Name"].startswith("ExecuteUbergraph")), None)
         self.entries = {}
         for f in self.funcs:
-            code = f.get("ScriptBytecode") or []
-            if f is self.uber or len(code) > 10:
-                continue
-            for s in code:
-                if (s.get("Token", "").removeprefix("EX_") in CALLS and short(s.get("Function")).startswith("ExecuteUbergraph")
-                        and s.get("Parameters") and s["Parameters"][0].get("Token") == "EX_IntConst"
-                        and is_offset(s["Parameters"][0].get("Value"))):
-                    self.entries[f["Name"]] = s["Parameters"][0]["Value"]
+            entry = None if f is self.uber else stub_entry(f.get("ScriptBytecode") or [])
+            if entry is not None:
+                self.entries[f["Name"]] = entry
         if self.uber:
-            code = [s for s in self.uber["ScriptBytecode"] if is_offset(s.get("StatementIndex"))]
+            # CUE4Parse leaves the bytecode out of a function it fails to read.
+            code = [s for s in self.uber.get("ScriptBytecode") or [] if is_offset(s.get("StatementIndex"))]
             self.at = {s["StatementIndex"]: s for s in code}
             order = [s["StatementIndex"] for s in code]
             self.next = dict(zip(order, order[1:]))
@@ -214,6 +244,30 @@ class Script:
         if not hits:
             sys.exit(f"kismet-trace: no event named {name!r} (run `events` to list them)")
         sys.exit(f"kismet-trace: {name!r} matches {len(hits)} events: " + safe(", ".join(sorted(hits)[:10])))
+
+
+# What an event stub holds besides the call: one copy per parameter (a Let when the
+# ubergraph frame isn't persistent) and the return.
+STUB_STATEMENTS = LETS | SILENT | {"LetValueOnPersistentFrame", "Return"}
+
+
+def stub_entry(code):
+    """Ubergraph offset an event stub starts at, or None for a function that isn't one.
+
+    The compiler makes each event a function that copies its parameters into
+    the ubergraph frame and calls ExecuteUbergraph with the offset
+    (CreateFunctionStubForEvent), so the stub grows with the parameters.
+    """
+    entry = None
+    for s in code:
+        t = s.get("Token", "").removeprefix("EX_")
+        params = s.get("Parameters") or [{}]
+        if (entry is None and t in CALLS and short(s.get("Function")).startswith("ExecuteUbergraph")
+                and params[0].get("Token") == "EX_IntConst" and is_offset(params[0].get("Value"))):
+            entry = params[0]["Value"]
+        elif t not in STUB_STATEMENTS:
+            return None
+    return entry
 
 
 def is_offset(value):
@@ -277,28 +331,53 @@ def cmd_follow(script, args):
     if not script.uber:
         sys.exit("kismet-trace: the file has no ExecuteUbergraph function")
     uber_name = script.uber["Name"]
+    if not script.at:
+        sys.exit(f"kismet-trace: {safe(uber_name)} has no bytecode in the export")
     for arg in args.events:
         name, start = script.event_offset(arg)
         if start not in script.at:
             sys.exit(f"kismet-trace: {start} is not a statement offset in {uber_name}")
         print(f"\n######## {safe(str(name))} @ {start}")
         printed = set()
-        queue = [(start, (), 0, "")]
+        # The same statement runs on with what the flow stack holds, so a path
+        # stops only where it was already followed with the same stack.
+        walked = set()
+        # A path found while walking statements already shown is printed only
+        # if it reaches one that isn't.
+        queue = [(start, (), 0, "", True)]
         steps = 0
         while queue:
-            pc, stack, depth, why = queue.pop(0)
+            pc, stack, depth, why, always = queue.pop(0)
             pad = "  " * depth
-            print(f"{pad}-- {why or 'path'} from {safe(repr(pc))}")
+            lines = [f"{pad}-- {why or 'path'} from {safe(repr(pc))}"]
+            news = 0
+            rejoined = False
             while pc is not None and steps < MAX_STEPS:
                 steps += 1
                 # Jump targets come from the file and can be any JSON value.
                 if not is_offset(pc) or pc not in script.at:
-                    print(f"{pad}   {safe(repr(pc))} is not a statement offset, not followed")
+                    lines.append(f"{pad}   {safe(repr(pc))} is not a statement offset, not followed")
+                    news += 1
                     break
-                if pc in printed:
-                    print(f"{pad}   (continues as already shown at {pc})")
+                if (pc, stack) in walked:
+                    if not rejoined:
+                        lines.append(f"{pad}   (continues as already shown at {pc})")
                     break
+                walked.add((pc, stack))
+                new = pc not in printed
+                if new and rejoined:
+                    lines.append(f"{pad}   then {pc}, from this path's flow stack")
+                    rejoined = False
+                elif not new and not rejoined:
+                    lines.append(f"{pad}   (continues as already shown at {pc})")
+                    rejoined = True
                 printed.add(pc)
+                news += new
+
+                def say(text):
+                    if new:
+                        lines.append(f"{pad}   [{pc}] {text}")
+
                 s = script.at[pc]
                 t = s["Token"]
                 if t == "EX_Jump":
@@ -310,34 +389,39 @@ def cmd_follow(script, args):
                     continue
                 if t == "EX_PopExecutionFlow":
                     if not stack:
-                        print(f"{pad}   [{pc}] end")
+                        say("end")
                         break
+                    if rejoined and stack[-1] not in printed:
+                        lines.append(f"{pad}   [{pc}] pop -> {safe(repr(stack[-1]))}, pushed on this path")
+                        rejoined = False
                     pc, stack = stack[-1], stack[:-1]
                     continue
                 if t == "EX_PopExecutionFlowIfNot":
-                    print(f"{pad}   [{pc}] if not ({safe(r(s['BooleanExpression']))}) -> end of this flow")
+                    say(f"if not ({safe(r(s['BooleanExpression']))}) -> end of this flow")
                     if stack:
-                        queue.append((stack[-1], stack[:-1], depth + 1, "after the flow ends, path"))
+                        queue.append((stack[-1], stack[:-1], depth + 1, "after the flow ends, path", new))
                     pc = script.next.get(pc)
                     continue
                 if t == "EX_JumpIfNot":
-                    print(f"{pad}   [{pc}] if not ({safe(r(s['BooleanExpression']))}) -> branch {safe(repr(s['CodeOffset']))}")
-                    queue.append((s["CodeOffset"], stack, depth + 1, "branch"))
+                    say(f"if not ({safe(r(s['BooleanExpression']))}) -> branch {safe(repr(s['CodeOffset']))}")
+                    queue.append((s["CodeOffset"], stack, depth + 1, "branch", new))
                     pc = script.next.get(pc)
                     continue
                 if t == "EX_ComputedJump":
-                    print(f"{pad}   [{pc}] {safe(r(s))} (target computed at run time, not followed)")
+                    say(f"{safe(r(s))} (target computed at run time, not followed)")
                     break
                 if t in ("EX_Return", "EX_EndOfScript"):
-                    print(f"{pad}   [{pc}] return")
+                    say("return")
                     break
                 text = r(s)
                 if shown(text, args.hide):
-                    print(f"{pad}   [{pc}] {safe(text)}")
+                    say(safe(text))
                 resume = latent_resume(s, uber_name)
                 if resume is not None and resume in script.at:
-                    queue.append((resume, (), depth + 1, "resumes later"))
+                    queue.append((resume, (), depth + 1, "resumes later", new))
                 pc = script.next.get(pc)
+            if always or news:
+                print("\n".join(lines))
             if steps >= MAX_STEPS:
                 print(f"kismet-trace: stopped after {MAX_STEPS} statements", file=sys.stderr)
                 break
@@ -371,7 +455,8 @@ def main():
                                    "execution flow stack and print each path once. The target of every "
                                    "`if not (...)` is printed afterwards as its own branch, and the point "
                                    "where a latent action such as Delay resumes as a later path. A "
-                                   "statement already printed is not repeated.")
+                                   "statement already printed is not repeated, and a path that reaches "
+                                   "one goes on with what it pushed on the flow stack.")
     common(p)
     p.add_argument("events", nargs="+", metavar="event", help="event name, part of one, or an offset")
     p.set_defaults(func=cmd_follow)
