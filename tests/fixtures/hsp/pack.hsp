@@ -1,0 +1,26 @@
+#include "hspcmp.as"
+
+hsc_ini "input.hsp"
+hsc_compath "common/"
+hsc_objname "start.ax"
+hsc_comp 0,6,0,0
+result = stat
+if result != 0 : gosub *report : end 1
+
+hsc3_make "",0,0
+result = stat
+gosub *report
+if result != 0 : end 2
+
+pack_ini "standalone"
+pack_make 1,12345
+result = stat
+gosub *report
+if result != 0 : end 3
+end
+
+*report
+sdim messages, 65536
+hsc_getmes messages
+mes messages
+return

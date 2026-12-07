@@ -4,6 +4,13 @@
 tests/fixtures/inno/src/** -text
 tests/fixtures/inno/licenses/** -text
 tests/fixtures/inno/*.xz binary
+tests/fixtures/hsp/*.hsp -text
+tests/fixtures/hsp/*.ax binary
+tests/fixtures/hsp/*.dpm binary
+tests/fixtures/hsp/*.xz binary
+tests/fixtures/hsp/src/** -text
+tests/fixtures/hsp/src/plain.packlist whitespace=cr-at-eol
+tests/fixtures/hsp/licenses/** binary
 tests/fixtures/nsis/src/** -text
 tests/fixtures/nsis/fixture.nsi -text
 tests/fixtures/nsis/licenses/** -text

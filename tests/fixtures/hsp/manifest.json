@@ -1,0 +1,238 @@
+{
+  "wine": "wine-11.23",
+  "inputs": {
+    "fixture.hsp": {
+      "size": 753,
+      "sha256": "63bc1bb6c0ab6768614085a5f0a1b6f03692df68209f801ede026198c825ddbc"
+    },
+    "fixture37.hsp": {
+      "size": 52,
+      "sha256": "8173d84e9cf55a021cd3b84a2925fd50e15e2c0ba0f426787fb65339a913e330"
+    },
+    "pack.hsp": {
+      "size": 392,
+      "sha256": "b2cd53df2790513d1032908d832e9ac72f004a2e57f4c314e7a263d4e5e26c60"
+    },
+    "pack_plain.hsp": {
+      "size": 140,
+      "sha256": "e801d0b764e4b79c2310ee708cf22ddfba43610807661e9559fe7c51e606583c"
+    },
+    "src/assets/nested.txt": {
+      "size": 20,
+      "sha256": "e7e5d4d5f0ae90338f4ca53693006eae334e0ac4567f05425f16641cfc2c5acd"
+    },
+    "src/plain.packlist": {
+      "size": 41,
+      "sha256": "62fa451319ccf34a4f03c29fd256cd39ad66a99d27cfa1bd22625a4a3225415c"
+    },
+    "src/plain.txt": {
+      "size": 19,
+      "sha256": "25078fe47c43fa6f004fe8e2d02911b2b035ba9e8623c613dc0536ba03cbc75a"
+    },
+    "src/private.txt": {
+      "size": 23,
+      "sha256": "5ae0e2d196314e08b95e3fbbcfc0ea52aafb871c123d9a1d95185433bcf99c75"
+    }
+  },
+  "releases": {
+    "3.51": {
+      "zip": {
+        "name": "hsp351p.zip",
+        "url": "https://www.onionsoft.net/hsp/file/hsp351p.zip",
+        "sha256": "76882cee1f146583c47bbf1a738aaad03b94c92200be30069c46ffaede5dfd5c"
+      },
+      "sdk_files": {
+        "hspcmp.exe": {
+          "size": 200704,
+          "sha256": "4afadde862997191238be3c7929a7c1daea483983cec4815271984722168097d"
+        },
+        "hspcmp.dll": {
+          "size": 233472,
+          "sha256": "aaf99ab88f236a0e7113a7b67539044072b0c2edc26a7f29ea63cb7e77c8efc9"
+        },
+        "hsp3cl.exe": {
+          "size": 237568,
+          "sha256": "b555bf011d70411738f818d8357fa1b94a7877f54a4c1095312f39a3d1ce5389"
+        },
+        "hsprt": {
+          "size": 225280,
+          "sha256": "33d256edec5d46dc0d921438c16707759a9c2926c373124a730e4503ab34cc05"
+        }
+      },
+      "format": "DPMX",
+      "packed_script": "3.51-release.ax",
+      "executable_layout": {
+        "original": {
+          "size": 226153,
+          "sha256": "d2bc373e11d8ae1480706ec1e1f2014e04716f655f728805e4e3571756a0790e"
+        },
+        "startup_offset": 213312,
+        "startup": {
+          "size": 36,
+          "sha256": "9b9005b8d82b9963cb1ea99f4d2f55b71d4f398548c54b5c95a7b1155a25e8e2"
+        },
+        "overlay_offset": 225280,
+        "overlay": {
+          "size": 873,
+          "sha256": "1cf955bed193bc1e17c449388f85b9bacd8462f04b1a020f992e48bd8ae1a8a2"
+        }
+      },
+      "artifacts": {
+        "3.51-release.ax": {
+          "size": 719,
+          "sha256": "9e8769ef65fa7bd9233bd34d5eb745f86df1a3b07c40c0f8735c1a5ff9fcdc23"
+        },
+        "3.51-debug.ax": {
+          "size": 977,
+          "sha256": "e4fec1e56d983b53ae243ae0dabc860b27df840a66b02b285a5229a8294660f7"
+        },
+        "3.51-standalone.dpm": {
+          "size": 873,
+          "sha256": "dc2ec4a7023d8f45951bdca01d136c6f6df1d6b6dcd69d9d670a372e2e9e3644"
+        },
+        "3.51-trimmed.xz": {
+          "size": 716,
+          "sha256": "4a023ae8af07387936a3f657a7f7e581d0e1cf14f444bfa2e330788b78b59daf"
+        },
+        "licenses/3.51-HSPLicense.txt": {
+          "size": 2901,
+          "sha256": "45b19b92719b7c9bb9bf3a5e36ec9b0be270c439d65f55e6946d98e0b7470f12"
+        }
+      }
+    },
+    "3.6": {
+      "zip": {
+        "name": "hsp36.zip",
+        "url": "https://www.onionsoft.net/hsp/file/hsp36.zip",
+        "sha256": "4c6f452644f0b9af362cb91582d150509c4f72f6f09cf0a0aa173fc447cf5231"
+      },
+      "sdk_files": {
+        "hspcmp.exe": {
+          "size": 251392,
+          "sha256": "a372817826faf5553aa97ea2d886158cf32367e4e8a3c2c0d53047b8cfdd7aab"
+        },
+        "hspcmp.dll": {
+          "size": 275968,
+          "sha256": "9295f970a13ea5fe879a080fd9f054f08ab79a0c5b6178be8393a41d69ba8563"
+        },
+        "hsp3cl.exe": {
+          "size": 322560,
+          "sha256": "613e06bf95d6b7f2c0bce0410f4fdb5f712c016c0896ae3f83319c5489d1d3f5"
+        },
+        "hsprt": {
+          "size": 354816,
+          "sha256": "be508c1b9f6a45fa24b7bb9698db8e24ae4e204286e79d02392c34bb87bd292e"
+        }
+      },
+      "format": "DPMX",
+      "packed_script": "3.6-release.ax",
+      "executable_layout": {
+        "original": {
+          "size": 355689,
+          "sha256": "57c90f046c4d4cd130cf57ce23bb17af1fd3b512dbf5d47c28dd62dc954fed90"
+        },
+        "startup_offset": 348328,
+        "startup": {
+          "size": 36,
+          "sha256": "ccc8632ba96b6d272eca5ef1c2254a8f93146927846ceb974929301e41a2bf6a"
+        },
+        "overlay_offset": 354816,
+        "overlay": {
+          "size": 873,
+          "sha256": "5100a46b60250d82ad1cf94cd3583c03f2e56f0e0bddf140cf2bbdbeb8d927c8"
+        }
+      },
+      "artifacts": {
+        "3.6-release.ax": {
+          "size": 719,
+          "sha256": "9730be7367e5bf4960a55c0e88bcf41c9b6edc1e88cd66d0163ef46ad0a616f0"
+        },
+        "3.6-debug.ax": {
+          "size": 1002,
+          "sha256": "907cc4e048df5aaa533b3c32db85a15965386c8de926f4d7afd2484624f18aca"
+        },
+        "3.6-standalone.dpm": {
+          "size": 873,
+          "sha256": "fc64187c248a549d91c46dfecbc2d082e642ef7669cbae13eae5fa2e0b7f47d8"
+        },
+        "3.6-trimmed.xz": {
+          "size": 740,
+          "sha256": "b73625c40b51872bdc665143327b819710f759c81259024c5245f0fb9f7e6537"
+        },
+        "licenses/3.6-HSPLicense.txt": {
+          "size": 2901,
+          "sha256": "a01749b127ac3edceb36ebec3a3586d5137a54c20d74e205008e05da3b59283b"
+        }
+      }
+    },
+    "3.7": {
+      "zip": {
+        "name": "hsp37le.zip",
+        "url": "https://www.onionsoft.net/wp/download/113/",
+        "sha256": "77915041e1c78b42169dcdbe2ef35648555d34a2f608f94fb2aa46f96f864110"
+      },
+      "sdk_files": {
+        "hspcmp.exe": {
+          "size": 268800,
+          "sha256": "a40a760986b52d598b904fda3e3a9feb70a8cc3cf7c9a55b38a2eb9d5d37cd7f"
+        },
+        "hspcmp.dll": {
+          "size": 301056,
+          "sha256": "03dd98a44750b2cbb6c37878e531ab0ec11dbd33a96e8e2c7bf232619f8b9023"
+        },
+        "hsp3cl.exe": {
+          "size": 337408,
+          "sha256": "5bba2fac6f339872f15086f7af44484f494223feaf097a957af06fabdb3c0a22"
+        },
+        "hsprt": {
+          "size": 322560,
+          "sha256": "56944a6ecc74fa139159a04aec20d008f223764e3a69f2c62058a2da934023f7"
+        }
+      },
+      "format": "DPM2",
+      "packed_script": "3.7-release.ax",
+      "executable_layout": {
+        "original": {
+          "size": 323565,
+          "sha256": "417b632b482c0b09a54e3686333e1a86ffe28cee05ed1ae26b0a13feef7e643d"
+        },
+        "startup_offset": 316048,
+        "startup": {
+          "size": 36,
+          "sha256": "e8d42731ae4785952aa1d6bb2226b621a645bb457d8239461f162e8258e5d17a"
+        },
+        "overlay_offset": 322560,
+        "overlay": {
+          "size": 1005,
+          "sha256": "4db4c3dbc90f93829c2660790142bba1646eae9dc3956f8bc60acdc5fee8e700"
+        }
+      },
+      "artifacts": {
+        "3.7-release.ax": {
+          "size": 719,
+          "sha256": "9730be7367e5bf4960a55c0e88bcf41c9b6edc1e88cd66d0163ef46ad0a616f0"
+        },
+        "3.7-debug.ax": {
+          "size": 1045,
+          "sha256": "663279aad3d43894bbc69350f92ced42c61c1b817a88fafd1cd533f453bea20a"
+        },
+        "3.7-standalone.dpm": {
+          "size": 1021,
+          "sha256": "9f2fe6dcc0acd8195d9cce31d69be4aa6e4ef98c5ff5b6d95ed349f9c90f4069"
+        },
+        "3.7-plainpack.dpm": {
+          "size": 950,
+          "sha256": "d1524c3d2cfe482115d7a722146e59d5ecb4b16387990efa0dff8693c19119c2"
+        },
+        "3.7-trimmed.xz": {
+          "size": 1100,
+          "sha256": "f43a24165e62baea24b74a3da956f919c4098431d586184466f90bfd3e1137f6"
+        },
+        "licenses/3.7-HSPLicense.txt": {
+          "size": 2901,
+          "sha256": "8fe27fd33acfd629362e251196889d1fe67983afa3334d0cda8cb8da6238568a"
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,9 @@
+#include "hspcmp.as"
+
+pack_ini "plainpack"
+pack_make 1,12345
+result = stat
+sdim messages, 65536
+hsc_getmes messages
+mes messages
+end result

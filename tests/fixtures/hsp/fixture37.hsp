@@ -1,0 +1,2 @@
+#packdir "assets/nested.txt"
+#include "fixture.hsp"

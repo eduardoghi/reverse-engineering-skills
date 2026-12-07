@@ -1,0 +1,24 @@
+#packopt name "fixture"
+#pack "plain.txt"
+#epack "private.txt"
+
+#uselib "kernel32.dll"
+#func fixture_sleep "Sleep" int
+#regcmd "_fixture_init@4", "fixture-plugin.dll", 0
+#usecom fixture_interface "{44434241-4645-4847-494A-4B4C4D4E4F50}" "Scripting.Dictionary"
+#comfunc fixture_release 2
+#usecom fixture_dispatch "{00020400-0000-0000-C000-000000000046}" "{0002DF01-0000-0000-C000-000000000046}"
+#comfunc fixture_invoke 6
+#usecom fixture_unknown "{00000000-0000-0000-C000-000000000046}"
+
+goto *body
+newcom instance, fixture_interface
+fixture_release instance
+newcom instance, fixture_dispatch
+fixture_invoke instance
+newcom instance, fixture_unknown
+fixture_sleep 1
+*body
+counter = 70000
+if counter > 3 : mes "HSP fixture" : else : mes "other branch"
+end

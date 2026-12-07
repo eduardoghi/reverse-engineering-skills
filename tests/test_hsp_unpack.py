@@ -1,16 +1,20 @@
-"""Tests for bin/hsp-unpack against programs built here.
+"""Tests for bin/hsp-unpack against synthetic inputs and official HSP outputs.
 
 The builder writes a DPMX archive and an HSP3 script with the fields the tool reads,
 scrambled the way two real programs were. Run with `python3 -m unittest discover -s tests`.
 """
+import hashlib
 import importlib.machinery
 import importlib.util
+import json
+import lzma
 import os
 import struct
 import subprocess
 import sys
 import tempfile
 import unittest
+from pathlib import Path
 
 TOOL = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "bin", "hsp-unpack")
 loader = importlib.machinery.SourceFileLoader("hsp_unpack", TOOL)
@@ -19,6 +23,7 @@ hsp = importlib.util.module_from_spec(spec)
 loader.exec_module(hsp)
 
 HEADER_SIZE = 80
+FIXTURES = Path(__file__).resolve().parent / "fixtures" / "hsp"
 
 
 def segment(strings):
@@ -101,6 +106,71 @@ class ToolCase(unittest.TestCase):
         env = dict(os.environ, PYTHONIOENCODING="utf-8")
         result = subprocess.run([sys.executable, TOOL, *args], capture_output=True, env=env, timeout=60)
         return result.returncode, result.stdout.decode("utf-8"), result.stderr.decode("utf-8")
+
+
+class OfficialBuilds(ToolCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.manifest = json.loads((FIXTURES / "manifest.json").read_text(encoding="utf-8"))
+
+    def assert_file_info(self, data, info):
+        self.assertEqual(len(data), info["size"])
+        self.assertEqual(hashlib.sha256(data).hexdigest(), info["sha256"])
+
+    def test_fixture_hashes(self):
+        files = dict(self.manifest["inputs"])
+        for release in self.manifest["releases"].values():
+            files.update(release["artifacts"])
+        for name, info in files.items():
+            with self.subTest(file=name):
+                self.assert_file_info((FIXTURES / name).read_bytes(), info)
+
+    def test_trimmed_executables_keep_the_metadata_and_overlays(self):
+        for version, release in self.manifest["releases"].items():
+            with self.subTest(version=version):
+                data = lzma.decompress((FIXTURES / f"{version}-trimmed.xz").read_bytes())
+                layout = release["executable_layout"]
+                startup = layout["startup_offset"]
+                startup_end = startup + layout["startup"]["size"]
+                overlay = layout["overlay_offset"]
+                self.assertFalse(any(data[:startup]))
+                self.assertFalse(any(data[startup_end:overlay]))
+                self.assert_file_info(data[startup:startup_end], layout["startup"])
+                self.assert_file_info(data[overlay:], layout["overlay"])
+                self.assertEqual(data[overlay:overlay + 4], release["format"].encode("ascii"))
+
+    def test_dpmx_list_and_extract_match_the_compiler_inputs(self):
+        plain_file = (FIXTURES / "src" / "plain.txt").read_bytes()
+        private_file = (FIXTURES / "src" / "private.txt").read_bytes()
+        for version in ("3.51", "3.6"):
+            release = self.manifest["releases"][version]
+            ax = (FIXTURES / release["packed_script"]).read_bytes()
+            exe = lzma.decompress((FIXTURES / f"{version}-trimmed.xz").read_bytes())
+            for path in (self.write(exe), FIXTURES / f"{version}-standalone.dpm"):
+                with self.subTest(version=version, archive=Path(path).name):
+                    code, out, err = self.run_tool("list", path)
+                    self.assertEqual(code, 0, err)
+                    self.assertEqual(out.splitlines(), [
+                        f"{len(plain_file)}\tplain.txt",
+                        f"{len(private_file)}\tprivate.txt\tencrypted",
+                        f"{len(ax)}\tstart.ax\tencrypted",
+                    ])
+                    with tempfile.TemporaryDirectory(dir=self.folder.name) as target:
+                        code, _, err = self.run_tool("extract", path, target)
+                        self.assertEqual(code, 0, err)
+                        self.assertEqual((Path(target) / "plain.txt").read_bytes(), plain_file)
+                        self.assertEqual((Path(target) / "start.ax").read_bytes(), ax)
+                        stored = (Path(target) / "private.txt.encrypted").read_bytes()
+                        self.assertEqual(len(stored), len(private_file))
+                        self.assertNotEqual(stored, private_file)
+
+    def test_official_dpm2_is_reported(self):
+        exe = lzma.decompress((FIXTURES / "3.7-trimmed.xz").read_bytes())
+        for path in (self.write(exe), FIXTURES / "3.7-standalone.dpm", FIXTURES / "3.7-plainpack.dpm"):
+            with self.subTest(archive=Path(path).name):
+                code, _, err = self.run_tool("list", path)
+                self.assertEqual(code, 2)
+                self.assertIn("DPM2 archive, the format of HSP 3.7", err)
 
 
 class Decoding(unittest.TestCase):
