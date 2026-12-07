@@ -8,6 +8,7 @@ from test_hsp_unpack import FIXTURES, ToolCase, script
 
 
 DISASM = FIXTURES / "disasm"
+REVIEW = FIXTURES / "disasm-review"
 
 
 def with_code(ax, *words):
@@ -163,3 +164,38 @@ class DisasmTests(ToolCase):
                 self.assertEqual(code, 2)
                 self.assertEqual(out, "")
                 self.assertIn(message, err)
+
+
+class ReviewRegressions(ToolCase):
+    def test_official_review_fixture_hashes(self):
+        manifest = json.loads((REVIEW / "manifest.json").read_text(encoding="utf-8"))
+        for name, info in (manifest["inputs"] | manifest["fixtures"]).items():
+            with self.subTest(name=name):
+                data = (REVIEW / name).read_bytes()
+                self.assertEqual(len(data), info["size"])
+                self.assertEqual(hashlib.sha256(data).hexdigest(), info["sha256"])
+        generated = (REVIEW / "mixed.hsp").read_text(encoding="utf-8").encode("cp932")
+        self.assertEqual(hashlib.sha256(generated).hexdigest(), manifest["generated_cp932_input"]["sha256"])
+
+    def test_dpmx_commands_select_the_runtime_startup_entry(self):
+        archive = REVIEW / "start.dpm"
+        code, out, err = self.run_tool("list", archive)
+        self.assertEqual(code, 0, err)
+        self.assertEqual([line.split("\t")[1] for line in out.splitlines()], ["extra.ax", "start.ax"])
+        for command in ("script", "disasm"):
+            with self.subTest(command=command):
+                code, out, err = self.run_tool(command, archive)
+                self.assertEqual(code, 0, err)
+                self.assertIn("Startup script", out)
+                self.assertNotIn("Extra script", out)
+                code, out, err = self.run_tool(command, REVIEW / "extra.dpm")
+                self.assertEqual(code, 2)
+                self.assertEqual(out, "")
+                self.assertIn("no compiled script named start.ax", err)
+
+    def test_stored_dpmx_name_must_match_the_runtime_lookup(self):
+        archive = self.write((REVIEW / "start.dpm").read_bytes().replace(b"start.ax\0", b"START.AX\0", 1))
+        code, out, err = self.run_tool("script", archive)
+        self.assertEqual(code, 2)
+        self.assertEqual(out, "")
+        self.assertIn("no compiled script named start.ax", err)

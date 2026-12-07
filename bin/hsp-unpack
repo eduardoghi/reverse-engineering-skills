@@ -617,9 +617,10 @@ class Disassembly:
 
 def script_entry(entries):
     for entry in entries:
-        if entry.name.lower().endswith(".ax"):
+        # dpmchk looks for the exact stored name after lowercasing the requested path.
+        if entry.name == "start.ax":
             return entry
-    raise HspError("the archive holds no compiled script")
+    raise HspError("the archive holds no compiled script named start.ax")
 
 
 def command_list(data, args):
