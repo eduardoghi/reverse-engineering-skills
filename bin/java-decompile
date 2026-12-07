@@ -255,7 +255,9 @@ else
     # under BOOT-INF/classes, so keep its errors until we know the fallback is needed.
     # Extra options must come before --only: Vineflower 1.12.0 reads anything after
     # it as an input path and ignores it ("warn: missing ...").
-    if run_vineflower "${extra[@]}" --only="$only" "$input" "$output" 2>"$tmp/vineflower.err" \
+    # Its --only matches the start of the path, so the slash keeps com/foo from
+    # taking com/foobar too.
+    if run_vineflower "${extra[@]}" --only="$only/" "$input" "$output" 2>"$tmp/vineflower.err" \
         && [ "$(count_java "$output")" -gt 0 ]; then
         :
     elif [ -f "$input" ] && command -v unzip >/dev/null 2>&1 && unzip -tqq "$input" >/dev/null 2>&1; then
