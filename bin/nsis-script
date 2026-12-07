@@ -21,7 +21,8 @@ parameter or inside one and nested in other language strings, and when the langu
 different texts the parameter prints the text of each one. The text is printed as the file stores
 it, and a note follows when the part of known length is longer than the installer uses, which
 stops at NSIS_MAX_STRLEN characters, 1024 in the standard build of NSIS and 8192 in the
-large-strings one. The output stops at a limit of its own, said where it stops and in the exit status 2.
+large-strings one. The decoding of texts and the output stop at limits of their own, which the
+output says where it stops and the exit status 2 says too.
 
 Everything in the file is treated as untrusted. Strings are escaped before printing.
 """
@@ -48,10 +49,13 @@ ENTRIES_BLOCK, STRINGS_BLOCK, LANGUAGE_BLOCK = 2, 3, 4
 LANGTABLE_SIZE_AT = 100
 LANGTABLE_TOP = 10
 # Limits of this tool, which reads hostile files: what language strings add to one text, the
-# nesting of language strings, which also stops a loop, the characters it prints in all and the
-# texts it keeps resolved.
+# nesting of language strings, which also stops a loop, the characters it decodes in all, which
+# bounds the work on every text before it is grouped, escaped or kept, the characters it prints in
+# all and the characters of the texts it keeps resolved.
 MAX_EXPANDED, MAX_NESTING = 8192, 16
-MAX_OUTPUT, MAX_CACHED = 32 << 20, 16 << 20
+MAX_WORK, MAX_OUTPUT, MAX_CACHED = 64 << 20, 32 << 20, 16 << 20
+# Room the output keeps for the lines that say where it stopped, each well under 300 characters.
+STOP_ROOM = 1024
 # NSIS_MAX_STRLEN of the standard distribution and of the large-strings one. GetNSISString of the
 # installer stops writing a text there, nested language strings included, so the installer uses
 # no more of what the file stores.
@@ -134,6 +138,21 @@ class NsisError(Exception):
 
 class Bzip2Header(NsisError):
     pass
+
+
+class OutOfWork(NsisError):
+    """The decoding reached MAX_WORK characters."""
+
+
+class Text(str):
+    """A parameter as printed, with how many of its characters are known: what the file stores,
+    language strings included, without variables and shell folders, whose length is only known
+    when the installer runs. Texts that print alike can differ there."""
+
+    def __new__(cls, text, known=0):
+        value = super().__new__(cls, text)
+        value.known = known
+        return value
 
 
 def escape(text):
@@ -245,7 +264,7 @@ class Script:
         self.resolved = {}
         self.cached = 0
         self.known = 0
-        self.known_length = {}
+        self.work = 0
 
     def language_tables(self, offset, count):
         """The LANGID and the string offsets of each language table, or none if they don't fit."""
@@ -261,36 +280,37 @@ class Script:
             tables.append((struct.unpack_from("<H", self.header, start)[0], strings))
         return tables
 
-    def string(self, offset):
+    def string(self, offset, transform=None):
         """The text of a parameter, with variables spelled out and language strings resolved as the
         installer does (GetNSISString in util.c): a whole parameter that is $(name) and every
-        $(name) inside a text, nested ones too, in the language it runs in. When the languages give
-        different texts, each one is listed with its LANGID."""
-        if offset in self.resolved:
-            return self.resolved[offset]
+        $(name) inside a text, nested ones too, in the language it runs in. transform, when given,
+        is applied to the text of each language, before the languages that give different texts are
+        listed, each with its LANGID."""
+        key = (offset, transform)
+        if key in self.resolved:
+            return self.resolved[key]
         self.lang_used = False
-        text, known = self.expand(offset, None)
+        variants = [self.expand(offset, None)]
         if self.lang_used and self.languages:
-            texts, known = {}, 0
-            for number, (langid, _) in enumerate(self.languages):
-                variant, length = self.expand(offset, number)
-                texts.setdefault(variant, []).append(langid)
-                known = max(known, length)
-            if len(texts) == 1:
-                text = next(iter(texts))
-            else:
-                text = " | ".join(f"[{','.join(str(langid) for langid in ids)}] {text}" for text, ids in texts.items())
-        # A text the installer can't use whole keeps the count of its characters.
-        if known > RUNTIME_STRLEN:
-            self.known_length[text] = max(known, self.known_length.get(text, 0))
-        if self.cached < MAX_CACHED:
-            self.resolved[offset] = text
+            variants = [self.expand(offset, number) for number in range(len(self.languages))]
+        texts, known = {}, 0
+        for number, (text, length) in enumerate(variants):
+            texts.setdefault(transform(text) if transform else text, []).append(
+                self.languages[number][0] if len(variants) > 1 else None)
+            known = max(known, length)
+        if len(texts) == 1:
+            text = Text(next(iter(texts)), known)
+        else:
+            text = Text(" | ".join(f"[{','.join(str(langid) for langid in ids)}] {text}" for text, ids in texts.items()),
+                        known)
+        # A text enters the cache only when it fits in what is left of it.
+        if self.cached + len(text) <= MAX_CACHED:
+            self.resolved[key] = text
             self.cached += len(text)
         return text
 
     def expand(self, offset, language):
-        """The text at offset in one language, and how many of its characters are known, which
-        leaves out variables and shell folders, whose length is only known when the installer runs."""
+        """The text at offset in one language and how many of its characters are known."""
         budget, self.known = [MAX_EXPANDED], 0
         text = self.decode(offset, language, budget)
         return text + (f"[language strings cut at {MAX_EXPANDED} characters]" if budget[0] <= 0 else ""), self.known
@@ -326,6 +346,7 @@ class Script:
                     high = 0xD800 <= unit <= 0xDBFF
                     budget[0] -= bool(nested)
                 self.known += 1
+                self.charge(1)
                 continue
             high = False
             value = struct.unpack_from("<H", self.table, pos)[0]
@@ -348,9 +369,16 @@ class Script:
             else:
                 out.append(chr(value))
                 self.known += 1
+            self.charge(len(out[-1]))
             if nested:
                 budget[0] -= len(out[-1])
         return "".join(out)
+
+    def charge(self, characters):
+        """Count decoded characters against MAX_WORK, before anything is built from them."""
+        self.work += characters
+        if self.work > MAX_WORK:
+            raise OutOfWork(f"the texts reached the {MAX_WORK} characters this tool decodes")
 
     def language_entry(self, index, language, budget, nested):
         """The text of language string index in one language, or $LANG(index) when there is no
@@ -373,9 +401,9 @@ class Script:
         text = text or self.string
         if opcode == READ_ENV:
             if parm[2] == 1:
-                # ReadEnvStr stores the name between percent signs and expands it.
-                name = text(parm[1])
-                return "ReadEnvStr", [name[1:-1] if len(name) > 2 and name[0] == name[-1] == "%" else name]
+                # ReadEnvStr stores the name between percent signs and expands it, so the signs
+                # come off the name of each language.
+                return "ReadEnvStr", [text(parm[1], unpercent) if text == self.string else text(parm[1])]
             return "ExpandEnvStrings", [text(parm[1])]
         if opcode == REGISTER_DLL:
             # RegDLL and UnRegDLL keep the text they show while they run, CallInstDLL keeps none.
@@ -442,6 +470,11 @@ class Script:
             pos = end + 1
 
 
+def unpercent(name):
+    """The name of an environment variable that ReadEnvStr stores as %NAME%."""
+    return name[1:-1] if len(name) > 2 and name[0] == name[-1] == "%" else name
+
+
 def root_key(value, view=0):
     """The name of a registry root key, with the view it is forced to."""
     value &= 0xFFFFFFFF
@@ -465,51 +498,73 @@ def main():
         print(f"nsis-script: {error}", file=sys.stderr)
         return 2
     counts = Counter()
-    left = MAX_OUTPUT
+    left = MAX_OUTPUT - STOP_ROOM
     stopped = None
+
+    def emit(line):
+        """Print a line while it fits in the output, or return False."""
+        nonlocal left
+        if len(line) + 1 > left:
+            return False
+        left -= len(line) + 1
+        print(line)
+        return True
+
     for index, entry in enumerate(script.entries()):
-        # Once the output is past its limit, the instructions are still counted, by name only.
-        action = script.action(entry, (lambda offset: "") if stopped is not None else None)
+        # Once the output is incomplete, the instructions are still counted, by name only.
+        try:
+            action = script.action(entry, (lambda offset, transform=None: "") if stopped is not None else None)
+        except OutOfWork as error:
+            stopped = (index, str(error))
+            action = script.action(entry, lambda offset, transform=None: "")
         if action is None:
-            counts[OPCODES.get(entry[0], (f"op{entry[0]}",))[0]] += 1
+            opcode = entry[0]
+            counts[OPCODES.get(opcode, (f"op{opcode}" if 0 <= opcode < 1000 else "op1000 or more",))[0]] += 1
             continue
         name, texts, *keep = action
         counts[name.split(" ")[0]] += 1
         if stopped is not None:
             continue
+        # The length is known before anything is escaped, and escaping at most grows it sixfold.
+        if sum(len(text) + 1 for text in texts) + len(name) > left:
+            stopped = (index, f"the actions reached the {MAX_OUTPUT} characters this tool prints")
+            continue
         lines = ["\t".join([name] + [escape(text) for text in Script.fields(texts, *keep)])]
         for number, text in enumerate(texts, 1):
-            length = script.known_length.get(text, 0)
-            if length > RUNTIME_STRLEN:
-                lines.append(f"  (parameter {number} has at least {length} characters, and the installer uses no more "
+            known = getattr(text, "known", 0)
+            if known > RUNTIME_STRLEN:
+                lines.append(f"  (parameter {number} has at least {known} characters, and the installer uses no more "
                              f"than its first {RUNTIME_STRLEN}, or {LARGE_RUNTIME_STRLEN} with the large-strings build "
                              "of NSIS)")
-        size = sum(len(line) + 1 for line in lines)
-        if size > left:
-            stopped = index
-            print(f"[output stopped before instruction {index} of {script.entries_count}, past the "
-                  f"{MAX_OUTPUT} characters this tool prints, so the actions after it aren't shown]")
-            continue
-        left -= size
-        print("\n".join(lines))
-    print()
-    print("[Instructions]")
-    for name, count in counts.most_common():
-        print(f"{count}\t{name}")
-    if args.strings:
-        print()
-        print("[Strings]")
-        for offset, text in script.strings():
-            line = f"{offset}\t{escape(text)}"
-            if len(line) + 1 > left:
-                stopped = offset if stopped is None else stopped
-                print(f"[output stopped at string {offset}, past the {MAX_OUTPUT} characters this tool prints]")
-                break
-            left -= len(line) + 1
-            print(line)
+        if not emit("\n".join(lines)):
+            stopped = (index, f"the actions reached the {MAX_OUTPUT} characters this tool prints")
     if stopped is not None:
-        print(f"nsis-script: the output is incomplete, it stopped at the limit of {MAX_OUTPUT} characters",
-              file=sys.stderr)
+        print(f"[output stopped before instruction {stopped[0]} of {script.entries_count}, since {stopped[1]}, "
+              "so the actions from there on aren't shown]")
+    complete = stopped is None
+    emit("")
+    emit("[Instructions]")
+    for name, count in counts.most_common():
+        if not emit(f"{count}\t{name}"):
+            print("[the counts stop here, past the characters this tool prints]")
+            complete = False
+            break
+    if args.strings and complete:
+        emit("")
+        emit("[Strings]")
+        try:
+            for offset, text in script.strings():
+                if len(text) + 12 > left or not emit(f"{offset}\t{escape(text)}"):
+                    print(f"[the strings stop at {offset}, past the characters this tool prints]")
+                    complete = False
+                    break
+        except OutOfWork as error:
+            print(f"[the strings stop here, since {error}]")
+            complete = False
+    elif args.strings:
+        print("[Strings] isn't printed, since the output is already incomplete")
+    if not complete:
+        print("nsis-script: the output is incomplete, see the line that says where it stops", file=sys.stderr)
         return 2
     return 0
 

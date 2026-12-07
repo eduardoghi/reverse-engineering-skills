@@ -10,7 +10,11 @@ the block table, the entries and a Unicode string table, in each layout the tool
 They reach what no official compiler writes, such as damaged headers and the opcodes
 that makensis never emits. Run with `python3 -m unittest discover -s tests`.
 """
+import contextlib
 import hashlib
+import importlib.machinery
+import importlib.util
+import io
 import json
 import lzma
 import os
@@ -19,6 +23,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 import zlib
 
 TOOL = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "bin", "nsis-script")
@@ -322,6 +327,71 @@ class Output(ToolCase):
         out = self.result([(DELETE, "red\x1b[31m.txt")])
         self.assertNotIn("\x1b", out)
         self.assertIn("\\u001b[31m", out)
+
+
+class Limits(ToolCase):
+    """The limits on work, output and cache hold for any input, with small limits set on a copy of
+    the tool loaded as a module."""
+
+    def setUp(self):
+        super().setUp()
+        loader = importlib.machinery.SourceFileLoader("nsis_script_limits", TOOL)
+        self.tool = importlib.util.module_from_spec(importlib.util.spec_from_loader("nsis_script_limits", loader))
+        loader.exec_module(self.tool)
+
+    def main(self, data, *args):
+        path = os.path.join(self.folder.name, "setup.exe")
+        with open(path, "wb") as output:
+            output.write(data)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()), \
+                unittest.mock.patch.object(sys, "argv", ["nsis-script", path, *args]):
+            code = self.tool.main()
+        return code, out.getvalue()
+
+    def test_output_never_passes_its_limit(self):
+        self.tool.MAX_OUTPUT = 3000
+        for length in (10, 200, 900, 2900, 5000):
+            for uses in (1, 3, 40):
+                with self.subTest(length=length, uses=uses):
+                    entries = [(DELETE, "x" * length)] + [(DELETE, 1)] * (uses - 1) + [(99 + k,) for k in range(uses)]
+                    code, out = self.main(installer(header(entries), "solid"), "--strings")
+                    self.assertLessEqual(len(out), self.tool.MAX_OUTPUT)
+                    if code:
+                        self.assertIn("stopped", out)
+
+    def test_decoding_stops_at_its_limit(self):
+        # Without a cache every use decodes its text again, which the limit still bounds.
+        self.tool.MAX_WORK, self.tool.MAX_CACHED = 5000, 0
+        code, out = self.main(installer(header([(DELETE, "x" * 2000)] + [(DELETE, 1)] * 10), "solid"))
+        self.assertEqual(code, 2)
+        self.assertIn("since the texts reached the 5000 characters this tool decodes", out)
+        self.assertIn("11\tDeleteFile", out)
+
+    def test_cache_never_passes_its_limit(self):
+        self.tool.MAX_CACHED = 50
+        texts = [chr(ord("a") + k) * (5 + 7 * k) for k in range(8)]
+        script = self.tool.Script(header([(DELETE, text) for text in texts]))
+        for entry in script.entries():
+            script.action(entry)
+        self.assertLessEqual(script.cached, 50)
+        self.assertLessEqual(sum(len(text) for text in script.resolved.values()), 50)
+
+    def test_known_length_belongs_to_each_parameter(self):
+        # Both print the same text, but only the first stores a 1025th character, the other a variable.
+        prefix = "y" * 1020
+        code, out = self.main(installer(header([(DELETE, prefix + "$TEMP"), (DELETE, prefix + TEMP)]), "solid"))
+        self.assertEqual(code, 0)
+        lines = out.split("\n")
+        self.assertEqual(lines[0], lines[2])
+        self.assertIn("has at least 1025 characters", lines[1])
+        self.assertTrue(lines[3].startswith("DeleteFile\t") or lines[3] == "", lines[3][:40])
+
+    def test_read_env_str_takes_the_signs_off_each_language(self):
+        tables = [(1033, ["%TEMP%"]), (1046, ["%PATH%"])]
+        code, out = self.main(installer(language_header([(27, 0, -1, 1)], tables), "solid"))
+        self.assertEqual(code, 0)
+        self.assertEqual(out.split("\n")[0], "ReadEnvStr\t[1033] TEMP | [1046] PATH")
 
 
 class Failures(ToolCase):
