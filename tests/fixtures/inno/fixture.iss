@@ -52,7 +52,8 @@ begin
 end;
 
 { A DLL name that isn't ASCII, a break inside a case, which compiles to a jump that drops the
-  selector, and a procedure that Setup runs through the event attribute from 6.0 on. }
+  selector, a property set through a class import, and a procedure that Setup runs through the
+  event attribute from 6.0 on. }
 function RunAccented(lpCmdLine: AnsiString; uCmdShow: Cardinal): Cardinal;
   external 'WinExec@files:bibliotéca.dll stdcall delayload';
 
@@ -66,4 +67,5 @@ begin
       2: break;
     end;
   RunAccented('probe.exe', 0);
+  WizardForm.Caption := 'Probe';
 end;

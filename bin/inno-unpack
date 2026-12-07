@@ -929,8 +929,7 @@ def command_code(installer, args):
     if code[:4] != b"IFPS":
         print("not a compiled script, nothing to scan")
         return
-    print_section("Imports", sorted({escape(declared_text(match.replace(b"\0", b" ")))
-                                     for match in IMPORT.findall(code)}))
+    print_section("Imports", sorted({escape(declared_name(match)) for match in IMPORT.findall(code)}))
     print_section("Names", sorted({match.decode("latin1") for match in PROCEDURE.findall(code)}))
     texts = {match.decode("latin1") for match in ASCII_TEXT.findall(code)}
     texts |= {match.decode("utf-16-le") for match in WIDE_TEXT.findall(code)}
@@ -959,6 +958,24 @@ def declared_text(raw):
         return raw.decode("utf-8")
     except UnicodeDecodeError:
         return raw.decode("latin1")
+
+
+def declared_name(declaration):
+    """What a declaration of uPSCompiler.pas names, or None for another kind. dll: holds the
+    library and the function up to zero bytes, class: the class and the method or property up to
+    the second |, then binary flags, and intf: a dot and the number of the method, 4 bytes."""
+    match = IFPS_DECLARATION.match(declaration)
+    if not match:
+        return None
+    kind, rest = match.group(1), declaration[match.end():]
+    if kind == b"dll":
+        return declared_text(b"dll:" + b" ".join(part for part in rest.split(b"\0")[:2] if part))
+    if kind == b"class":
+        parts = rest.split(b"|")
+        return declared_text(b"class:" + b"|".join(parts[:2]) + (b"|" if len(parts) > 2 else b""))
+    if rest[:1] == b"." and len(rest) >= 5:
+        return f"intf:method {struct.unpack_from('<I', rest, 1)[0]}"
+    return "intf:?"
 
 
 class Script:
@@ -1040,11 +1057,9 @@ class Script:
             raise InnoError(f"call to procedure {index}, which doesn't exist")
         external, name, declaration, _, _, _ = self.procs[index]
         if external and not name:
-            match = IFPS_DECLARATION.match(declaration)
-            if match:
-                # The prefix, the library and the function, which the runtime splits at zero bytes.
-                parts = [part for part in declaration[match.end():].split(b"\0")[:2] if part]
-                return escape(declared_text(match.group() + b" ".join(parts)))
+            declared = declared_name(declaration)
+            if declared is not None:
+                return escape(declared)
         return escape(name) or f"proc_{index}"
 
     def _immediate(self, type_index):

@@ -600,6 +600,8 @@ class OfficialBuilds(ToolCase):
                 # the selector, Cm_P2G, and from 6.0 on the event attribute that makes Setup run
                 # ProbeWizard at InitializeWizard.
                 self.assertRegex(out, r"\n\d+\tdll:files:bibliot\u00e9ca\.dll WinExec\n")
+                # A class import is the class and the property up to the second |, then binary flags.
+                self.assertRegex(out, r"\n\d+\tclass:TFORM\|CAPTION@\|\n")
                 probe = out.split("\tPROBEWIZARD", 1)[1].split("\n\n", 1)[0]
                 self.assertIn("pop2 goto", probe)
                 self.assertIn("call dll:files:bibliot\u00e9ca.dll WinExec", probe)
@@ -1367,6 +1369,14 @@ class Disassembly(ToolCase):
 
     def compiled(self, body=None):
         return ifps(self.TYPES, self.EXTERNALS, self.BODY if body is None else body, global_types=(2,))
+
+    def test_class_and_interface_imports_show_only_their_names(self):
+        # class: ends its name at the second |, and intf: holds the number of the method in binary.
+        externals = [("", b"class:TFORM|CAPTION@|\x01\x00!"), ("", b"intf:." + struct.pack("<I", 7) + b"\x00")]
+        code, out, err = self.run_tool("disasm", self.write(build("7.1.1", code=ifps([], externals, b"\x09"))))
+        self.assertEqual(code, 0, err)
+        section = out[out.index("[External]"):out.index("\n\n", out.index("[External]"))]
+        self.assertEqual(section.split("\n")[1:], ["0\tclass:TFORM|CAPTION@|", "1\tintf:method 7"])
 
     def test_lists_what_the_script_can_reach(self):
         code, out, err = self.run_tool("disasm", self.write(build("7.1.1", code=self.compiled())))

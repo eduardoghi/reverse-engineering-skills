@@ -2,8 +2,8 @@
  "fixtures": {
   "5.5.8-base": {
    "built": {
-    "sha256": "7292dc163d9878895e7f8d7657860cf94d5783abb3825e208a8de6221dc7b11b",
-    "size": 507317
+    "sha256": "c9bf408fc87841bf0bb26a3439dbca77edc92b26c20354b1cfffbc7d6def3cb8",
+    "size": 507375
    },
    "compression": "lzma2",
    "encryption": "no",
@@ -21,7 +21,7 @@
     ],
     [
      124676,
-     129469,
+     129527,
      "setup-0"
     ],
     [
@@ -33,20 +33,20 @@
    "offset_table_version": 1,
    "password": null,
    "release": "5.5.8",
-   "script_sha256": "abeb5c06ee82d14021c7c8d9e045c6e3a869708e4e23dd55ed83610a0841e62b",
+   "script_sha256": "6dd1d581238015bae81156c454e17a0736e63e6ccb22f0530c275a62962125b6",
    "setup1_disk_header": 12,
    "setup_id": "Inno Setup Setup Data (5.5.7) (u)",
    "solid": true,
    "trimmed": {
-    "sha256": "b7e3b45d6a37c3bd283f998500e8d700d41de6bccbe1b3b01184968297faea31",
-    "xz_size": 10528
+    "sha256": "9e0928dd28e3d20d9f19d2fb844b4862809f2f5fdad3986aef61c89b34c758a7",
+    "xz_size": 10584
    },
    "variant": "base"
   },
   "6.0.5-base": {
    "built": {
-    "sha256": "37260f66777d561d1b879ae2ad5bf1fbe8796b30dd40d7b7974f91ad3f5c395a",
-    "size": 1483538
+    "sha256": "109c36eed3fd41fa4fcccc428ef8c1e456e6371efc4da092e40dd4f2ae239fcb",
+    "size": 1483567
    },
    "compression": "lzma2",
    "encryption": "no",
@@ -64,7 +64,7 @@
     ],
     [
      786180,
-     791166,
+     791195,
      "setup-0"
     ],
     [
@@ -76,20 +76,20 @@
    "offset_table_version": 1,
    "password": null,
    "release": "6.0.5",
-   "script_sha256": "04d85680e4cb84820f009a0d27f47d49b830b6afaceab7f9769c058bca64cae4",
+   "script_sha256": "804e7748e7235f1fe858f932da3b2fce5a96060efc9f20cc1e72cec748af3157",
    "setup1_disk_header": 12,
    "setup_id": "Inno Setup Setup Data (6.0.0)",
    "solid": true,
    "trimmed": {
-    "sha256": "b72b34988b9207e7d21fa8cc52c18878c7b149798501129e29f22d398b53f8ad",
-    "xz_size": 10860
+    "sha256": "d085b4ff9aa20ad1a973933c5483f52d3088cfe773aa901927d2d9f1c8437318",
+    "xz_size": 10892
    },
    "variant": "base"
   },
   "6.2.2-base": {
    "built": {
-    "sha256": "abbd9c3c1034d66765055914747b3a3006f3250ef07d2863313441878bdc8345",
-    "size": 1658402
+    "sha256": "462095b9cc2fe4047366e8f110051c0d282445b1d03a95979265e98a1a8eb0d2",
+    "size": 1658433
    },
    "compression": "lzma2",
    "encryption": "no",
@@ -107,7 +107,7 @@
     ],
     [
      837892,
-     842988,
+     843019,
      "setup-0"
     ],
     [
@@ -119,20 +119,20 @@
    "offset_table_version": 1,
    "password": null,
    "release": "6.2.2",
-   "script_sha256": "04d85680e4cb84820f009a0d27f47d49b830b6afaceab7f9769c058bca64cae4",
+   "script_sha256": "804e7748e7235f1fe858f932da3b2fce5a96060efc9f20cc1e72cec748af3157",
    "setup1_disk_header": 12,
    "setup_id": "Inno Setup Setup Data (6.1.0)",
    "solid": true,
    "trimmed": {
-    "sha256": "81652aee8c58d18bc908982ab867f08c9797683d4dfcd9361ef0e8bac749a8a3",
-    "xz_size": 10992
+    "sha256": "515a200cab417cb27344d1c3c29f844a0ef0b01e1bd5e78e29bf7152daeb89dd",
+    "xz_size": 11024
    },
    "variant": "base"
   },
   "6.3.3-base": {
    "built": {
-    "sha256": "14c1f81f275525a5369b57367abaf17279c6d81d2810851e9dc5cb3ccf902705",
-    "size": 1786900
+    "sha256": "4bdbb2639cd8f82e33ca5066c192be9d2f51ae62edac1f1b4c4ba7687911c186",
+    "size": 1786933
    },
    "compression": "lzma2",
    "encryption": "no",
@@ -150,7 +150,7 @@
     ],
     [
      851204,
-     856281,
+     856314,
      "setup-0"
     ],
     [
@@ -162,20 +162,20 @@
    "offset_table_version": 1,
    "password": null,
    "release": "6.3.3",
-   "script_sha256": "04d85680e4cb84820f009a0d27f47d49b830b6afaceab7f9769c058bca64cae4",
+   "script_sha256": "804e7748e7235f1fe858f932da3b2fce5a96060efc9f20cc1e72cec748af3157",
    "setup1_disk_header": 12,
    "setup_id": "Inno Setup Setup Data (6.3.0)",
    "solid": true,
    "trimmed": {
-    "sha256": "d80190d619f85116413bafcba7085d581030c87742643367748fe309174b5bd0",
-    "xz_size": 10988
+    "sha256": "046e6900d5a8b070896198cb2b36da31965a4cf3ee93028750d7e25ff9b68daf",
+    "xz_size": 11024
    },
    "variant": "base"
   },
   "6.4.1-base": {
    "built": {
-    "sha256": "57309cd8650845a74527095e8566ea072b850de46e0ac94108a4744397eeb8a9",
-    "size": 1819032
+    "sha256": "d6a80490b826df38aa006e24a589f4c69119ec20700a6cbb4cbbe0eddf2183e9",
+    "size": 1819053
    },
    "compression": "lzma2",
    "encryption": "no",
@@ -193,7 +193,7 @@
     ],
     [
      850175,
-     855337,
+     855358,
      "setup-0"
     ],
     [
@@ -205,20 +205,20 @@
    "offset_table_version": 1,
    "password": null,
    "release": "6.4.1",
-   "script_sha256": "04d85680e4cb84820f009a0d27f47d49b830b6afaceab7f9769c058bca64cae4",
+   "script_sha256": "804e7748e7235f1fe858f932da3b2fce5a96060efc9f20cc1e72cec748af3157",
    "setup1_disk_header": 12,
    "setup_id": "Inno Setup Setup Data (6.4.0.1)",
    "solid": true,
    "trimmed": {
-    "sha256": "3f93bcd140b3dbc3eef0395be6b29f7f5bcb7a14b2f1d93a17fc8bdab48dc82a",
-    "xz_size": 11080
+    "sha256": "a3f4986dd7d2a790a8dcfb38c8a0e7e6ef8eaf5fcfafa3a19a02e1cedafbeb28",
+    "xz_size": 11096
    },
    "variant": "base"
   },
   "6.4.2-base": {
    "built": {
-    "sha256": "389a75caa09785785824c8c360f01fd90cf8926484e9ebe8e66303c0c4e1e7df",
-    "size": 1859707
+    "sha256": "d9c959ea6e8f246eac32196566c00ef60278784787728fa0535547c41169c4ec",
+    "size": 1859735
    },
    "compression": "lzma2",
    "encryption": "no",
@@ -236,7 +236,7 @@
     ],
     [
      873215,
-     878372,
+     878400,
      "setup-0"
     ],
     [
@@ -248,20 +248,20 @@
    "offset_table_version": 1,
    "password": null,
    "release": "6.4.2",
-   "script_sha256": "04d85680e4cb84820f009a0d27f47d49b830b6afaceab7f9769c058bca64cae4",
+   "script_sha256": "804e7748e7235f1fe858f932da3b2fce5a96060efc9f20cc1e72cec748af3157",
    "setup1_disk_header": 12,
    "setup_id": "Inno Setup Setup Data (6.4.2)",
    "solid": true,
    "trimmed": {
-    "sha256": "81121912a8e187de7f12b0a185e0536493cfe0e7374f87be8b88813d80825a94",
-    "xz_size": 11080
+    "sha256": "0edf1bb7998d59f6e1caf31cae7fd64299d937b80c039db92eb8f75c74e29e10",
+    "xz_size": 11100
    },
    "variant": "base"
   },
   "6.4.3-base": {
    "built": {
-    "sha256": "77de90b5d96ca35b86c2e75547fc90373049386730fccc2c649841073dfaf731",
-    "size": 1859535
+    "sha256": "48f9479d2a9a2946664c94b1af4fd6df641b76739963e99f0aa955cfafcb56f1",
+    "size": 1859563
    },
    "compression": "lzma2",
    "encryption": "no",
@@ -279,7 +279,7 @@
     ],
     [
      873215,
-     878370,
+     878398,
      "setup-0"
     ],
     [
@@ -291,20 +291,20 @@
    "offset_table_version": 1,
    "password": null,
    "release": "6.4.3",
-   "script_sha256": "04d85680e4cb84820f009a0d27f47d49b830b6afaceab7f9769c058bca64cae4",
+   "script_sha256": "804e7748e7235f1fe858f932da3b2fce5a96060efc9f20cc1e72cec748af3157",
    "setup1_disk_header": 12,
    "setup_id": "Inno Setup Setup Data (6.4.3)",
    "solid": true,
    "trimmed": {
-    "sha256": "5781ced845416a821a42f63af7a254ede0ed6410e2bb150cfc9da45283eeb8e0",
-    "xz_size": 11080
+    "sha256": "02a481423ba49bd92da25bb2dfe197b147bd841c0230dcedc78a70990d2beb6f",
+    "xz_size": 11100
    },
    "variant": "base"
   },
   "6.4.3-encrypted": {
    "built": {
-    "sha256": "56acc31379c2aa1ad9dbf81d5c9f55a48a88a2c84ec95a4c0d89033f84b79f8a",
-    "size": 1859581
+    "sha256": "471570c93d2f2431578c024930d9627a2ad85fb2602165136fbcf3008ca476bf",
+    "size": 1859605
    },
    "compression": "lzma2",
    "encryption": "yes",
@@ -322,7 +322,7 @@
     ],
     [
      873215,
-     878416,
+     878440,
      "setup-0"
     ],
     [
@@ -334,20 +334,20 @@
    "offset_table_version": 1,
    "password": "fixture",
    "release": "6.4.3",
-   "script_sha256": "a36d6c4f9500af9299e10b38d2f332b1ae417af1d80ad0fb02b43fbee7ed1b6f",
+   "script_sha256": "2b2a7e2c7a460860225aa0ef2d0fee91e61c360b17cb5a75d48ee2912cda3512",
    "setup1_disk_header": 12,
    "setup_id": "Inno Setup Setup Data (6.4.3)",
    "solid": true,
    "trimmed": {
-    "sha256": "8da43a1ae1008dea3dcf648847d0afff3f1f65d5ed2a9a22a88ca5daa466dbe8",
-    "xz_size": 11120
+    "sha256": "ee728e72cf63260d7ac31111f3f9b6816045918b4effa64551685038b4147a44",
+    "xz_size": 11144
    },
    "variant": "encrypted"
   },
   "6.5.0-base": {
    "built": {
-    "sha256": "d5af6d634c8c39c923cace9f14ff261f747a4e618d37be4d9134e83fd33d7169",
-    "size": 1902888
+    "sha256": "71611d9fc84f88e45eb15e83b4f7e1510eb39807a53171b91ee9112401dcc1da",
+    "size": 1902930
    },
    "compression": "lzma2",
    "encryption": "no",
@@ -365,7 +365,7 @@
     ],
     [
      887551,
-     892845,
+     892887,
      "setup-0"
     ],
     [
@@ -377,20 +377,20 @@
    "offset_table_version": 2,
    "password": null,
    "release": "6.5.0",
-   "script_sha256": "04d85680e4cb84820f009a0d27f47d49b830b6afaceab7f9769c058bca64cae4",
+   "script_sha256": "804e7748e7235f1fe858f932da3b2fce5a96060efc9f20cc1e72cec748af3157",
    "setup1_disk_header": 12,
    "setup_id": "Inno Setup Setup Data (6.5.0)",
    "solid": true,
    "trimmed": {
-    "sha256": "38693462a6c96d7eca193d406d1aea81e58767450018c938e94ddd7f0f89b6dd",
-    "xz_size": 11184
+    "sha256": "d0d5041f237ada3d1ca1e0f3eb89c77670e7e2a905eb909d2e2a91148d2c8a8c",
+    "xz_size": 11228
    },
    "variant": "base"
   },
   "6.5.4-base": {
    "built": {
-    "sha256": "b19f050bc86775e5fe43c1d4bf6f621df559273f8226eef9b62282129a7c4437",
-    "size": 1936610
+    "sha256": "515bf2a17da723f427047da391f608859e7a19e2662e4cb73933e898babd2a93",
+    "size": 1936652
    },
    "compression": "lzma2",
    "encryption": "no",
@@ -408,7 +408,7 @@
     ],
     [
      887551,
-     892854,
+     892896,
      "setup-0"
     ],
     [
@@ -420,20 +420,20 @@
    "offset_table_version": 2,
    "password": null,
    "release": "6.5.4",
-   "script_sha256": "04d85680e4cb84820f009a0d27f47d49b830b6afaceab7f9769c058bca64cae4",
+   "script_sha256": "804e7748e7235f1fe858f932da3b2fce5a96060efc9f20cc1e72cec748af3157",
    "setup1_disk_header": 16,
    "setup_id": "Inno Setup Setup Data (6.5.2)",
    "solid": true,
    "trimmed": {
-    "sha256": "979386dc3d8e9e394580f679643cb3f45c317ec8fd5011b38f0b1e4471bd41ae",
-    "xz_size": 11196
+    "sha256": "5ef73c08b16bbe61c6a7956b88f98b98bfaadea17045e8f121324d6446015540",
+    "xz_size": 11244
    },
    "variant": "base"
   },
   "6.5.4-encrypted": {
    "built": {
-    "sha256": "8da9ae96724fbd09e5520e015b4c8231e77018800b504b215e29147c1ca9cfb7",
-    "size": 1936613
+    "sha256": "e1e2af96851ff5ad9a496f1a3b948f1c152e164800d807932f9bbb7e15b2ae8d",
+    "size": 1936654
    },
    "compression": "lzma2",
    "encryption": "yes",
@@ -451,7 +451,7 @@
     ],
     [
      887551,
-     892857,
+     892898,
      "setup-0"
     ],
     [
@@ -463,20 +463,20 @@
    "offset_table_version": 2,
    "password": "fixture",
    "release": "6.5.4",
-   "script_sha256": "a36d6c4f9500af9299e10b38d2f332b1ae417af1d80ad0fb02b43fbee7ed1b6f",
+   "script_sha256": "2b2a7e2c7a460860225aa0ef2d0fee91e61c360b17cb5a75d48ee2912cda3512",
    "setup1_disk_header": 16,
    "setup_id": "Inno Setup Setup Data (6.5.2)",
    "solid": true,
    "trimmed": {
-    "sha256": "edf19d55c118b60081f10d4f07f849024b511ba0103a459f3cf148639ec4f097",
-    "xz_size": 11244
+    "sha256": "22158107737256454ba3fd80de2971a6b74d1518aa82ea2a0c2c55924d6bc2cf",
+    "xz_size": 11284
    },
    "variant": "encrypted"
   },
   "6.5.4-encrypted-full": {
    "built": {
-    "sha256": "ffaabf8f71b813f2a782e896c550b09b65b098adb5d5dbd68f2e01aced53de65",
-    "size": 1936613
+    "sha256": "58b6757b50af0cbd1ec4b490e92463c678c2e208d0a9358adda4dc2aff450168",
+    "size": 1936654
    },
    "compression": "lzma2",
    "encryption": "full",
@@ -494,7 +494,7 @@
     ],
     [
      887551,
-     892857,
+     892898,
      "setup-0"
     ],
     [
@@ -506,20 +506,20 @@
    "offset_table_version": 2,
    "password": "fixture",
    "release": "6.5.4",
-   "script_sha256": "356c990472c7d046f37fd477aa3c34e96548930f0522ea9189addeef1aa4e53d",
+   "script_sha256": "819d9072e253cf0ad882824d0537db8a09bb123ab7fee07507774bcd0ac3b886",
    "setup1_disk_header": 16,
    "setup_id": "Inno Setup Setup Data (6.5.2)",
    "solid": true,
    "trimmed": {
-    "sha256": "3c98ce21badc803a4ab6e459175ccdad587a2119d6ca9fcba8d3aa054ac87576",
-    "xz_size": 11236
+    "sha256": "3159208c0101390a9fc8ff81aa7353d4998014c3077180338597d36469f34e0e",
+    "xz_size": 11284
    },
    "variant": "encrypted-full"
   },
   "6.6.0-base": {
    "built": {
-    "sha256": "9e8ac25d51ea04e93f16116bc4402156c068bff513308942276486520a49a0d2",
-    "size": 1999904
+    "sha256": "911f9baa3e945486d71d9c117e0e8156585d2b1cfeda88deb2009de48b3ba94b",
+    "size": 1999937
    },
    "compression": "lzma2",
    "encryption": "no",
@@ -537,7 +537,7 @@
     ],
     [
      943359,
-     948661,
+     948694,
      "setup-0"
     ],
     [
@@ -549,20 +549,20 @@
    "offset_table_version": 2,
    "password": null,
    "release": "6.6.0",
-   "script_sha256": "04d85680e4cb84820f009a0d27f47d49b830b6afaceab7f9769c058bca64cae4",
+   "script_sha256": "804e7748e7235f1fe858f932da3b2fce5a96060efc9f20cc1e72cec748af3157",
    "setup1_disk_header": 16,
    "setup_id": "Inno Setup Setup Data (6.6.0)",
    "solid": true,
    "trimmed": {
-    "sha256": "f1f3f64a1dc6d2c1ef290be2ed0529e5728c8b79c634a074c63e63d3be1354ce",
-    "xz_size": 11208
+    "sha256": "72a1c0b05ba8ec9902a8f0e91c8d7d311bcb3fd7da7fafcc6a70e0e25e7e4303",
+    "xz_size": 11244
    },
    "variant": "base"
   },
   "6.6.1-base": {
    "built": {
-    "sha256": "2c817aa124b15a2ca892cfb2aa02996d44fb619314f1ca98b1a15afa8b22d21f",
-    "size": 2000253
+    "sha256": "923fa6d93e45e447e61c367fd2aef20dd376d41e27836e778dc0cfe83d5f81f4",
+    "size": 2000302
    },
    "compression": "lzma2",
    "encryption": "no",
@@ -580,7 +580,7 @@
     ],
     [
      943359,
-     948635,
+     948684,
      "setup-0"
     ],
     [
@@ -592,20 +592,20 @@
    "offset_table_version": 2,
    "password": null,
    "release": "6.6.1",
-   "script_sha256": "04d85680e4cb84820f009a0d27f47d49b830b6afaceab7f9769c058bca64cae4",
+   "script_sha256": "804e7748e7235f1fe858f932da3b2fce5a96060efc9f20cc1e72cec748af3157",
    "setup1_disk_header": 16,
    "setup_id": "Inno Setup Setup Data (6.6.1)",
    "solid": true,
    "trimmed": {
-    "sha256": "8955e849dfa6c1ac27bcb5f974ab68f0c22592ae7bfb81c9eee1ddad5762c833",
-    "xz_size": 11184
+    "sha256": "be4bb46aa5c46e3ee3af24440709ea55c53d8d689370625c6e35580a22831cad",
+    "xz_size": 11232
    },
    "variant": "base"
   },
   "6.7.4-base": {
    "built": {
-    "sha256": "86375831d6de954cdf35843e8f02621096a2faa065e7c609b57bc947edcdb508",
-    "size": 2143760
+    "sha256": "809aca621ae251646c745ab63f361479f4e9795a71ad4c430abfea5a79dad30c",
+    "size": 2143793
    },
    "compression": "lzma2",
    "encryption": "no",
@@ -623,7 +623,7 @@
     ],
     [
      955647,
-     960952,
+     960985,
      "setup-0"
     ],
     [
@@ -635,20 +635,20 @@
    "offset_table_version": 2,
    "password": null,
    "release": "6.7.4",
-   "script_sha256": "04d85680e4cb84820f009a0d27f47d49b830b6afaceab7f9769c058bca64cae4",
+   "script_sha256": "804e7748e7235f1fe858f932da3b2fce5a96060efc9f20cc1e72cec748af3157",
    "setup1_disk_header": 16,
    "setup_id": "Inno Setup Setup Data (6.7.0)",
    "solid": true,
    "trimmed": {
-    "sha256": "bac6e783edaa4178bc39e7c85c8aacf8263ae9c0325055ff12566db233a37315",
-    "xz_size": 11232
+    "sha256": "e4c4b1c5289910c654eca9cebd0c6a9d9a58c1ff934495c5123bcb46db84f62a",
+    "xz_size": 11264
    },
    "variant": "base"
   },
   "7.0.0-preview-3-base": {
    "built": {
-    "sha256": "50bbfc897f9d4959e36862ae6cc668a855503c4ca8062452b31fdccc2eed00e8",
-    "size": 2132878
+    "sha256": "5b91400e2243bad37f37bf3e1541b9c11497486b742d99111dc25cf01e7acd3b",
+    "size": 2132919
    },
    "compression": "lzma2",
    "encryption": "no",
@@ -666,7 +666,7 @@
     ],
     [
      948479,
-     953814,
+     953855,
      "setup-0"
     ],
     [
@@ -678,20 +678,20 @@
    "offset_table_version": 2,
    "password": null,
    "release": "7.0.0-preview-3",
-   "script_sha256": "04d85680e4cb84820f009a0d27f47d49b830b6afaceab7f9769c058bca64cae4",
+   "script_sha256": "804e7748e7235f1fe858f932da3b2fce5a96060efc9f20cc1e72cec748af3157",
    "setup1_disk_header": 16,
    "setup_id": "Inno Setup Setup Data (7.0.0.1)",
    "solid": true,
    "trimmed": {
-    "sha256": "06455252f7ec04c6ab75e53c2e05ffb2c803269a90336dc0ecd90c16d58e03f9",
-    "xz_size": 11264
+    "sha256": "f592f514f77d0b1927568c24fb4d027207e8a5bc137ea98e93a790dee0deee2b",
+    "xz_size": 11304
    },
    "variant": "base"
   },
   "7.0.2-base": {
    "built": {
-    "sha256": "940f0d00541302bfec1ff851f05ac61188385decf11022d8000bf2c1844e18b3",
-    "size": 2135196
+    "sha256": "b3119c15c4ec50b6bd68de23fcf91284a20d711cfd00ab9948c173bfffe5aaf6",
+    "size": 2135242
    },
    "compression": "lzma2",
    "encryption": "no",
@@ -709,7 +709,7 @@
     ],
     [
      948479,
-     953790,
+     953836,
      "setup-0"
     ],
     [
@@ -721,20 +721,20 @@
    "offset_table_version": 2,
    "password": null,
    "release": "7.0.2",
-   "script_sha256": "04d85680e4cb84820f009a0d27f47d49b830b6afaceab7f9769c058bca64cae4",
+   "script_sha256": "804e7748e7235f1fe858f932da3b2fce5a96060efc9f20cc1e72cec748af3157",
    "setup1_disk_header": 16,
    "setup_id": "Inno Setup Setup Data (7.0.0.3)",
    "solid": true,
    "trimmed": {
-    "sha256": "adbb7c8f531e543cb47e933769738f743ed50295c35c2338d33a30e5d09e90e9",
-    "xz_size": 11240
+    "sha256": "b37ed880f351bab41204b8738d2f96866aa53727e305d480fd5af48d02b5dc1c",
+    "xz_size": 11280
    },
    "variant": "base"
   },
   "7.1.1-base": {
    "built": {
-    "sha256": "0eec13a598469b575f96ffa53077e00150bb15cf59b6c2a8ca0ae0dde5439f63",
-    "size": 2143904
+    "sha256": "45ca3e290b228ca391f7da7148408f79b45016239ba39fb1f8dc7646460c4e03",
+    "size": 2143957
    },
    "compression": "lzma2",
    "encryption": "no",
@@ -752,7 +752,7 @@
     ],
     [
      952063,
-     957371,
+     957424,
      "setup-0"
     ],
     [
@@ -764,20 +764,20 @@
    "offset_table_version": 2,
    "password": null,
    "release": "7.1.1",
-   "script_sha256": "04d85680e4cb84820f009a0d27f47d49b830b6afaceab7f9769c058bca64cae4",
+   "script_sha256": "804e7748e7235f1fe858f932da3b2fce5a96060efc9f20cc1e72cec748af3157",
    "setup1_disk_header": 16,
    "setup_id": "Inno Setup Setup Data (7.1.1)",
    "solid": true,
    "trimmed": {
-    "sha256": "44f4f3272eb98adcd4a041c4ce77c2a8fb38649536c4751328d0b6ca9ae1054e",
-    "xz_size": 11236
+    "sha256": "628dfcdc20eeec7a2545b7f1cf7fbff48c211a0c381921131e8a6d51bd14ed48",
+    "xz_size": 11292
    },
    "variant": "base"
   },
   "7.1.1-bzip": {
    "built": {
-    "sha256": "26c50c1fe69f3ad45c90c395d57b4fc912cf0811dee618ba149f38ffe0ad5476",
-    "size": 2162419
+    "sha256": "5adab724c92ee644fbc5f51d0ccab27e07395a0d53e7aa23a77ac6a41fa758b7",
+    "size": 2162463
    },
    "compression": "bzip",
    "encryption": "no",
@@ -795,7 +795,7 @@
     ],
     [
      953128,
-     975886,
+     975930,
      "setup-0"
     ],
     [
@@ -807,20 +807,20 @@
    "offset_table_version": 2,
    "password": null,
    "release": "7.1.1",
-   "script_sha256": "5d96ea631458d5006de634ff21f19f79256269e9e4a2cc43a6d3931b2f7a3e52",
+   "script_sha256": "a33341b315b778c7f719dabf5b57cf7cbccfde65acac5709dde872ae4cb1388a",
    "setup1_disk_header": 16,
    "setup_id": "Inno Setup Setup Data (7.1.1)",
    "solid": false,
    "trimmed": {
-    "sha256": "a19fc0a3f9c6f7316d14bef7acfe3fcbc684c318d420b309559778d922784fef",
-    "xz_size": 29892
+    "sha256": "45714fe36b62120b035612c3f7cce89544a01109b9b9c8ad0ff1f3f46bbed3b7",
+    "xz_size": 29944
    },
    "variant": "bzip"
   },
   "7.1.1-encrypted": {
    "built": {
-    "sha256": "0cad533915d49052cbda3eca8de35d256de59c5dcbb3f8557eebfe8fd9561d7e",
-    "size": 2143904
+    "sha256": "84feda23755d5ab3b7b364edc919ecf0943d32acc5a71675da7138c22c324938",
+    "size": 2143961
    },
    "compression": "lzma2",
    "encryption": "yes",
@@ -838,7 +838,7 @@
     ],
     [
      952063,
-     957371,
+     957428,
      "setup-0"
     ],
     [
@@ -850,20 +850,20 @@
    "offset_table_version": 2,
    "password": "fixture",
    "release": "7.1.1",
-   "script_sha256": "a36d6c4f9500af9299e10b38d2f332b1ae417af1d80ad0fb02b43fbee7ed1b6f",
+   "script_sha256": "2b2a7e2c7a460860225aa0ef2d0fee91e61c360b17cb5a75d48ee2912cda3512",
    "setup1_disk_header": 16,
    "setup_id": "Inno Setup Setup Data (7.1.1)",
    "solid": true,
    "trimmed": {
-    "sha256": "58f4e7ec0556f14af08fde7fc7f53a7e884e0497057d23ab7f59274b3dcca68d",
-    "xz_size": 11276
+    "sha256": "8c7fd8f68c1b309195a4ec55e4c5a10a3c34cabaf062fcb62abe3cfff9b16655",
+    "xz_size": 11328
    },
    "variant": "encrypted"
   },
   "7.1.1-encrypted-full": {
    "built": {
-    "sha256": "40d3643b0c34befdc603e50a5c21c12fb6f5234bbc7147c41faf85d8b589bf98",
-    "size": 2143904
+    "sha256": "760beb2222bb7ceb68d54fadbf9ba302c7b336270bacb48a0e09e552862ed582",
+    "size": 2143961
    },
    "compression": "lzma2",
    "encryption": "full",
@@ -881,7 +881,7 @@
     ],
     [
      952063,
-     957371,
+     957428,
      "setup-0"
     ],
     [
@@ -893,20 +893,20 @@
    "offset_table_version": 2,
    "password": "fixture",
    "release": "7.1.1",
-   "script_sha256": "356c990472c7d046f37fd477aa3c34e96548930f0522ea9189addeef1aa4e53d",
+   "script_sha256": "819d9072e253cf0ad882824d0537db8a09bb123ab7fee07507774bcd0ac3b886",
    "setup1_disk_header": 16,
    "setup_id": "Inno Setup Setup Data (7.1.1)",
    "solid": true,
    "trimmed": {
-    "sha256": "4ab9fc88daa4fb3432352d71dd472812153bc5592abd5740295e2b0fd88e9bc9",
-    "xz_size": 11272
+    "sha256": "3eba199bc8480a07137cd1e1bb69f64bf687a783a3aecd566564151855ee8ad1",
+    "xz_size": 11336
    },
    "variant": "encrypted-full"
   },
   "7.1.1-lzma": {
    "built": {
-    "sha256": "bc6f27431f0b644ab1b620a30f1476a1aa340bb6537db54c61597372ad7f08e6",
-    "size": 2144011
+    "sha256": "9def7164cf6d97073c6d2443dcc17dfee3a46124de789715b6569c63dec9276a",
+    "size": 2144062
    },
    "compression": "lzma",
    "encryption": "no",
@@ -924,7 +924,7 @@
     ],
     [
      952159,
-     957478,
+     957529,
      "setup-0"
     ],
     [
@@ -936,20 +936,20 @@
    "offset_table_version": 2,
    "password": null,
    "release": "7.1.1",
-   "script_sha256": "7c6e317657c800fa0cf878e604ed321d560fa1a01d58fe00e971206a2670da9f",
+   "script_sha256": "19f25017c91a50e0a984cadacaafb7ea4e8b0931325ed0f4b8dd07e2a4a7f1be",
    "setup1_disk_header": 16,
    "setup_id": "Inno Setup Setup Data (7.1.1)",
    "solid": false,
    "trimmed": {
-    "sha256": "fa3da902b0f4e292ec907fbce64adef953846619e7a502ab5126e71c53c23348",
-    "xz_size": 11320
+    "sha256": "cf746b4023cf885cb8f55c3801b3351c396bd79bc99bea1f549f5010f729e3a5",
+    "xz_size": 11380
    },
    "variant": "lzma"
   },
   "7.1.1-none": {
    "built": {
-    "sha256": "c67241fac14e303162575dd4047cfa7968d975d725c44de2504757caa0d428d4",
-    "size": 2148070
+    "sha256": "9a9956bc9908ce276be96abea87c7686a58a666500379b5fc5ffdeb76b40b4da",
+    "size": 2148119
    },
    "compression": "none",
    "encryption": "no",
@@ -967,7 +967,7 @@
     ],
     [
      956225,
-     961537,
+     961586,
      "setup-0"
     ],
     [
@@ -979,20 +979,20 @@
    "offset_table_version": 2,
    "password": null,
    "release": "7.1.1",
-   "script_sha256": "a33a7f1eacf3d14fb47e2e96d520ffa6d5f7ed1e5c232673066b360b00357767",
+   "script_sha256": "4796c51726a451e9662c395d95205c04dd152c292756e53e1e2c48fc63210d43",
    "setup1_disk_header": 16,
    "setup_id": "Inno Setup Setup Data (7.1.1)",
    "solid": false,
    "trimmed": {
-    "sha256": "f2356bf36e4fb57c54f601e61832db4cb1780355d26642ffd92f72432c4b8544",
-    "xz_size": 11356
+    "sha256": "93c4b6d06ba950ea9ccd7ab0d538e5cf5372146f1f090cd0479a23e54268669d",
+    "xz_size": 11408
    },
    "variant": "none"
   },
   "7.1.1-zip": {
    "built": {
-    "sha256": "dbab1f26b3eb8181251d811beb0e65f5243b1c5cb46902f522f4803396250c15",
-    "size": 2159856
+    "sha256": "122f6cdbe8afd439e35353a786f4bdb7c6ea823b3fd6c920cf394be2b1dc94c5",
+    "size": 2159899
    },
    "compression": "zip",
    "encryption": "no",
@@ -1010,7 +1010,7 @@
     ],
     [
      952726,
-     973323,
+     973366,
      "setup-0"
     ],
     [
@@ -1022,13 +1022,13 @@
    "offset_table_version": 2,
    "password": null,
    "release": "7.1.1",
-   "script_sha256": "579c5e1acfe5a68060bbe85cef4c3f83694a2f2b6542aea5a0249d060e52b332",
+   "script_sha256": "9d1c31b494cdcd9dc484e0da5c6c7143deb5065d62be8e7580c1f45528f25734",
    "setup1_disk_header": 16,
    "setup_id": "Inno Setup Setup Data (7.1.1)",
    "solid": false,
    "trimmed": {
-    "sha256": "e80ea9b9b7b12004a014563c59279e9f8588641724871377999505a03974b222",
-    "xz_size": 27396
+    "sha256": "c450a8c4b35dce6a124c09613dadf16191bf39f04f099a3da078cdaeb1e0cda6",
+    "xz_size": 27436
    },
    "variant": "zip"
   }
