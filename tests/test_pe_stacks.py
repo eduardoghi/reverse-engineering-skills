@@ -141,10 +141,23 @@ class FramesTest(unittest.TestCase):
         with contextlib.redirect_stdout(out):
             self.tool.report([sample], self.ranges, args)
         text = out.getvalue()
-        running = text.split("running functions, from the instruction pointer:\n")[1].split("\n\n")[0]
-        self.assertEqual(running.strip().split()[-1], "hot.dll!hot_leaf")
-        self.assertIn("functions on the stack, from return-address candidates (inclusive):", text)
+        running = text.split("running code, from the instruction pointer:\n")[1].split("\n\n")[0]
+        self.assertEqual(running.strip().split()[-1], "hot.dll!hot_leaf+...")
+        self.assertIn("code on the stack, from return-address candidates (inclusive):", text)
         self.assertIn("1  ip hot.dll!hot_leaf+1  <  hot.dll!hot_leaf+37  <  hot.dll!middle+2", text)
+
+    def test_summary_doesnt_name_code_past_an_export_after_it(self):
+        # The ip is known and its function isn't: code after the start of hot_leaf can be a private
+        # function that follows it, so only a sample right at the export counts as hot_leaf.
+        args = argparse.Namespace(t0=0, t1=float("inf"), module=None, depth=4, top=25, all=True)
+        samples = [(1.0, self.at["hot_leaf"], b""), (1.0, self.at["hot_leaf"] + 0x30, b"")]
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.tool.report(samples, self.ranges, args)
+        running = out.getvalue().split("running code, from the instruction pointer:\n")[1].split("\n\n")[0]
+        self.assertEqual(sorted(line.split()[-1] for line in running.strip().split("\n")),
+                         ["hot.dll!hot_leaf", "hot.dll!hot_leaf+..."])
+        self.assertIn("name+... is code past its start", out.getvalue())
 
     def test_words_that_only_look_like_return_addresses(self):
         image = self.ranges[0][2]

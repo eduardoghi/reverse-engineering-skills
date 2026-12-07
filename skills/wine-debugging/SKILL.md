@@ -70,8 +70,9 @@ pe-stacks --maps maps.txt --module app.dll --depth 1 perf.data
 Pick the busy window for `--from` and `--to` from the samples per second it prints. `--module` starts
 each path at the innermost frame of one image, which shows the function of the program that spends the
 time when most of the CPU is in the runtime library. A private function shows as the export before it
-plus an offset, so read it with `bpl-xref` or rizin. The function that was running comes from the
-instruction pointer, marked `ip` in the paths and counted apart. The other frames are candidates,
+plus an offset, so read it with `bpl-xref` or rizin. In the counts, code past the start of an export
+shows as `name+...`, since it can be a function without an export that follows it. The code that
+was running comes from the instruction pointer, marked `ip` in the paths and counted apart. The other frames are candidates,
 words of the stack right after the bytes of a call instruction. The scan can't tell where the
 instructions before a word start, so a candidate can also be a stale return address left by a call
 that already returned or a word after call bytes inside another instruction. The real chain repeats

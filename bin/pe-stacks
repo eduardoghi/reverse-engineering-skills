@@ -187,6 +187,14 @@ def main():
     report(samples(args.perf_data), load_images(maps), args)
 
 
+def area(frame):
+    """The summary key of a frame. Only its address is certain, and its name is the export at or
+    before it, so code past the start of an export, which can be another function that has no
+    export, counts as export+... and not as the export itself."""
+    name, offset = frame.rsplit("+", 1)
+    return name if offset == "0" else name + "+..."
+
+
 def report(sample_list, ranges, args):
     """Print the summary of (time, ip, stack) samples. Only the frame from the instruction pointer
     is known, and the words of the stack are candidates for return addresses."""
@@ -201,11 +209,11 @@ def report(sample_list, ranges, args):
             continue
         frames, running = frames_of(ranges, starts, ip, stack)
         if running:
-            running_counts[frames[0].rsplit("+", 1)[0]] += 1
+            running_counts[area(frames[0])] += 1
             frames = ["ip " + frames[0]] + frames[1:]
         total += 1
         per_second[int(t)] += 1
-        for f in set(f.rsplit("+", 1)[0] for f in frames[1 if running else 0:]):
+        for f in set(area(f) for f in frames[1 if running else 0:]):
             candidates[f] += 1
         if args.module:
             mine = [i for i, f in enumerate(frames) if f.removeprefix("ip ").startswith(args.module + "!")]
@@ -214,14 +222,16 @@ def report(sample_list, ranges, args):
 
     print("%d samples of 32-bit code" % total)
     print("\nsamples per second:", " ".join("%d:%d" % kv for kv in sorted(per_second.items())))
-    print("\nrunning functions, from the instruction pointer:")
+    print("\nnames are the export at or before each address, and name+... is code past its start, which can")
+    print("be another function without an export")
+    print("\nrunning code, from the instruction pointer:")
     for f, n in running_counts.most_common(args.top):
         print("%6d %5.1f%%  %s" % (n, 100.0 * n / max(total, 1), f))
     # A candidate is a stack word right after the bytes of a call. It can be a stale return
     # address, or a word that follows call bytes inside another instruction, such as the
     # immediate of mov eax, 0xD0FF0000.
     common = [f for f, n in candidates.items() if n == total]
-    print("\nfunctions on the stack, from return-address candidates (inclusive):")
+    print("\ncode on the stack, from return-address candidates (inclusive):")
     if common and not args.all:
         print("  %d functions found in every sample are hidden, --all lists them" % len(common))
     for f, n in [kv for kv in candidates.most_common() if args.all or kv[0] not in common][:args.top]:
