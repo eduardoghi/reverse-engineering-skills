@@ -309,7 +309,10 @@ class Script:
             elif unit == SHELL_CODE:
                 out.append(f"$SHELL({value:#x})")
             elif unit == LANG_CODE:
+                # The nested text took its own characters from the budget. The expansion costs
+                # one more, so strings that expand to nothing can't nest and repeat without a bound.
                 out.append(self.language_entry(number, language, budget, nested))
+                budget[0] -= 1
                 continue
             else:
                 out.append(chr(value))
@@ -321,7 +324,7 @@ class Script:
         language, the table has no valid offset for it or it would nest in itself."""
         self.lang_used = True
         placeholder = f"$LANG({index})"
-        if language is None or index in nested or len(nested) >= MAX_NESTING:
+        if language is None or index in nested or len(nested) >= MAX_NESTING or budget[0] <= 0:
             return placeholder
         strings = self.languages[language][1]
         if index >= len(strings) or not 0 <= strings[index] * 2 < len(self.table):
