@@ -1392,6 +1392,15 @@ class Disassembly(ToolCase):
         self.assertEqual(code, 0, err)
         self.assertEqual(out[out.index("[Imports]"):].split("\n\n")[0].split("\n")[1:], sorted(listed))
 
+    def test_code_keeps_binary_interface_declarations_out_of_strings(self):
+        externals = [("", b"intf:." + struct.pack("<I", n) + b"\x00") for n in (3, 0x41424344)]
+        body = b"\x02" + constant(0, blob(b"sample/intf:.ABCD.txt")) + b"\x09"
+        path = self.write(build("7.1.1", code=ifps([script_type(10)], externals, body)))
+        code, out, err = self.run_tool("code", path)
+        self.assertEqual(code, 0, err)
+        self.assertIn("\nintf:method 3\n", out)
+        self.assertEqual(out.split("[Strings]\n", 1)[1].splitlines(), ["sample/intf:.ABCD.txt", ""])
+
     def test_lists_what_the_script_can_reach(self):
         code, out, err = self.run_tool("disasm", self.write(build("7.1.1", code=self.compiled())))
         self.assertEqual(code, 0, err)

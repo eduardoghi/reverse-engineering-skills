@@ -914,7 +914,8 @@ PROCEDURE = re.compile(rb"(?<![A-Za-z0-9_])[A-Z_][A-Z0-9_]{3,}(?![a-z0-9_])")
 # The library and the function, each up to a zero byte, in UTF-8 (Setup.ScriptRunner.pas), the class
 # and its member up to the second |, or for an interface a dot and the number of the method in 4
 # bytes, which can be any bytes (uPSCompiler.pas).
-IMPORT = re.compile(rb"(?:dll|class):[^\x00-\x1f\x7f]+(?:\x00[^\x00-\x1f\x7f]+)?|intf:\.[\s\S]{4}")
+INTERFACE_IMPORT = re.compile(rb"intf:\.[\s\S]{4}")
+IMPORT = re.compile(rb"(?:dll|class):[^\x00-\x1f\x7f]+(?:\x00[^\x00-\x1f\x7f]+)?|" + INTERFACE_IMPORT.pattern)
 ASCII_TEXT = re.compile(rb"[\x20-\x7e]{6,}")
 WIDE_TEXT = re.compile(rb"(?:[\x20-\x7e]\x00){4,}")
 
@@ -933,7 +934,9 @@ def command_code(installer, args):
         return
     print_section("Imports", sorted({escape(declared_name(match)) for match in IMPORT.findall(code)}))
     print_section("Names", sorted({match.decode("latin1") for match in PROCEDURE.findall(code)}))
-    texts = {match.decode("latin1") for match in ASCII_TEXT.findall(code)}
+    # The ASCII scan stops at binary method bytes. Check the declaration at its original offset.
+    texts = {match[0].decode("latin1") for match in ASCII_TEXT.finditer(code)
+             if not INTERFACE_IMPORT.match(code, match.start())}
     texts |= {match.decode("utf-16-le") for match in WIDE_TEXT.findall(code)}
     print_section("Strings", sorted(escape(text) for text in texts
                                     if re.search(r"[a-z.\\/:]", text) and not IMPORT.match(text.encode("latin1", "replace"))))
