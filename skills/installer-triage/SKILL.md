@@ -230,7 +230,8 @@ logic in an archive after it. `hsp-unpack script` prints DLL imports, COM interf
 CLSIDs or ProgIDs and vtable slots, and text candidates from DS. Candidates can include binary
 data from the same segment. It accepts standalone AX files from the official Windows releases
 through HSP 3.7. When automatic encoding selection warns about ambiguity, use
-`script --encoding cp932` or `script --encoding utf-8` to select the display encoding.
+`--encoding` for text candidates or disassembled literals and `--metadata-encoding` for DLL,
+export and module names. Both commands look for the runtime's `start.ax` entry in a DPMX archive.
 A `#regcmd` line is a plug-in DLL that the runtime loads and runs before the
 script starts. `list` marks the files packed with `#epack`, whose cipher isn't public, and `extract` writes
 them as stored with `.encrypted` added, so their bytes say nothing about what they hold. HSP 3.7 programs
@@ -245,7 +246,8 @@ hsp-unpack disasm 'kg/$TEMP/keygen.exe'
 
 A clean script report describes declared imports and text. The disassembly shows built-in commands such
 as `exec`, typed operands and static targets. Select the HSP version explicitly if an opcode has
-different meanings in 3.6 and 3.7. Run a keygen only in a disposable environment, with no network
+different meanings in 3.6 and 3.7. HGIMG4 and other extensions can use opcodes outside the
+standard mnemonic table. Run a keygen only in a disposable environment, with no network
 and no shared folders beyond an empty one for its output. A sandbox contains the program and proves nothing
 about it. One that notices the sandbox and stays quiet looks clean, so a quiet run isn't a reason to run it
 on the real machine. What matters is that only checked output leaves, such as a license file read as text.

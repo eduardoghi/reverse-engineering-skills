@@ -146,12 +146,14 @@ class DisasmTests(ToolCase):
         self.assertTrue(rows[2].endswith("end"))
 
     def test_invalid_references_and_non_token_targets_are_explicit(self):
-        data = with_code(script(extra=bytes(2)), 0x200b, 0, 1, 0x0002, 0xffff, 0x0003, 0xffff, 0x0007, 0)
+        data = with_code(script(extra=bytes(32)), 0x200b, 0, 1, 0x1004, 1,
+                         0x2009, 0x0f, 0x0002, 0xffff, 0x2009, 0x0f, 0x0003, 0xffff,
+                         0x200f, 0, 0x0007, 0)
         rows = self.disasm(self.write(data))[2:]
         self.assertTrue(rows[0].endswith("invalid CS target 0x8"))
-        self.assertTrue(rows[1].endswith("DS+0xffff (invalid string reference)"))
-        self.assertTrue(rows[2].endswith("DS+0xffff (invalid double reference)"))
-        self.assertTrue(rows[3].endswith("OT[0] (invalid label index)"))
+        self.assertTrue(rows[3].endswith("DS+0xffff (invalid string reference)"))
+        self.assertTrue(rows[5].endswith("DS+0xffff (invalid double reference)"))
+        self.assertTrue(rows[7].endswith("OT[0] (invalid label index)"))
 
     def test_truncated_tokens_fail_without_printing_a_partial_listing(self):
         for words, message in (
@@ -239,3 +241,41 @@ class ReviewRegressions(ToolCase):
         self.assertEqual(code, 0, err)
         self.assertEqual(err, "")
         self.assertIn("DLL 'é.dll' export 'é'", out)
+
+    def test_complete_tokens_can_form_incomplete_instructions(self):
+        ax = (DISASM / "3.7-flow.ax").read_bytes()
+        for words, message in (
+            ((), "AX has an empty CS segment"),
+            ((0x0004, 1), "does not start with an instruction"),
+            ((0x200f, 0), "incomplete CS expression"),
+            ((0xa00b, 0, 0, 0, 0x200f, 0x10), "incomplete CS expression"),
+            ((0x200b, 0, 0, 0x0004, 1, 0x0004, 2), "incomplete CS expression"),
+            ((0x200b, 0, 0, 0x0004, 1, 0x0000, 0x0a), "missing operand"),
+            ((0x2001, 0), "incomplete CS assignment"),
+            ((0x2001, 0, 0x0000, 8), "incomplete CS expression"),
+            ((0x200b, 0, 0, 0x000d, 2), "incomplete CS expression"),
+            ((0x2009, 0x0f, 0x000d, 2, 0x0000, 40), "with an open parenthesis"),
+            ((0x200f, 0x19, 0x0004, 0), "without goto or gosub"),
+            ((0x200f, 0x0c, 0x0007, 0), "with missing operands"),
+        ):
+            with self.subTest(words=words):
+                code, out, err = self.run_tool("disasm", self.write(with_code(ax, *words)))
+                self.assertEqual(code, 2)
+                self.assertEqual(out, "")
+                self.assertIn(message, err)
+
+    def test_label_target_inside_a_token_group_is_invalid(self):
+        ax = (DISASM / "3.7-flow.ax").read_bytes()
+        data = with_code(ax, 0x200f, 0, 0x0007, 0, 0x2009, 0x0f, 0x0004, 7, 0x200f, 0x10)
+        ot, = struct.unpack_from("<I", data, 32)
+        struct.pack_into("<I", data, ot, 6)
+        code, out, err = self.run_tool("disasm", self.write(data))
+        self.assertEqual(code, 0, err)
+        self.assertIn("OT[0] -> invalid CS target 0xc", out)
+
+    def test_hgimg4_opcode_and_operand_remain_in_the_listing(self):
+        code, out, err = self.run_tool("disasm", REVIEW / "hgimg4.ax")
+        self.assertEqual(code, 0, err)
+        rows = [line.split(maxsplit=5) for line in out.splitlines()[2:]]
+        self.assertEqual(rows[0], ["00000000", "2009", "0060", "EXTCMD", "statement", "unknown opcode 0x60"])
+        self.assertEqual(rows[1], ["00000004", "1004", "0001", "INUM", "single", "1"])

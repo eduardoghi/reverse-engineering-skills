@@ -297,6 +297,7 @@ hsp-unpack script start.ax
 hsp-unpack script start.ax --encoding utf-8
 hsp-unpack disasm keygen.exe --hsp-version 3.6
 hsp-unpack disasm start.ax --hsp-version 3.7
+hsp-unpack disasm start.ax --encoding utf-8 --metadata-encoding cp932
 hsp-unpack extract keygen.exe /tmp/keygen-files
 ```
 
@@ -319,9 +320,11 @@ referenced by bytecode tokens.
 The COM report labels a valid braced GUID as a CLSID and reports other class strings as ProgID
 candidates, following the runtime's lookup order. The report does not resolve the Windows registry.
 
-`disasm` accepts standalone AX and scripts recoverable from DPMX archives. It lists one token per
-row with the raw header and value in hex, the type, flags and interpreted operand. Addresses are
-byte offsets from the start of CS. Conditional instructions show their encoded skip in 16-bit words
+`script` and `disasm` accept standalone AX and select the stored `start.ax` entry of a DPMX archive,
+including when another AX precedes it. This matches the runtime lookup of the lowercase name.
+`disasm` lists one token per row with the raw header and value in hex, the type, flags and
+interpreted operand. Addresses are byte offsets from the start of CS. Conditional instructions
+show their encoded skip in 16-bit words
 and the resulting CS address. Label operands resolve through OT. Module calls, DLL exports and COM
 references resolve through the AX tables. COM methods are identified by their interface and slot.
 Loop back edges that depend on the active runtime loop and jumps through variables have no direct
@@ -330,9 +333,28 @@ static target in the listing.
 An AX header of `0x0360` can come from HSP 3.6 or 3.7. Automatic mode shows both interpretations
 when the mnemonic tables disagree. For example, `0x1e` is `resume` in 3.6 and `varprop` in 3.7.
 Use `--hsp-version 3.51`, `3.6` or `3.7` to select a table explicitly. Unknown tokens and invalid
-operand references are shown in the listing. Incomplete tokens or conditional displacements
-end the command with an error. Automatic encoding for the disassembly uses valid typed string
-references when available. The same `--encoding` override applies.
+operand references are shown in the listing. A static target must start an instruction. The
+reader checks token widths, conditional displacements, statement boundaries, parentheses and
+the operand structure of core commands with known grammar. An incomplete known instruction
+ends the command with an error before printing a listing. A cut that leaves a legal instruction
+prefix can be indistinguishable if the AX section sizes are also rewritten.
+
+The compiler emits bytecode string literals through `PutDS`, which can convert them for a UTF-8
+runtime. DLL names, exports, plug-in names, COM class references and module names go through
+`PutDSBuf`. Their bytes can follow the source encoding instead. In particular, a CP932 source
+with UTF-8 output can yield UTF-8 literals and CP932 metadata in the same AX. UTF-8 input can
+also yield UTF-8 metadata, depending on compiler settings. `disasm --encoding auto` checks
+typed literal references and uses the runtime hints only for that category. Both commands
+check typed metadata independently and warn when the two encodings fit with different results.
+In that case, they prefer CP932. Use
+`--metadata-encoding cp932` or `--metadata-encoding utf-8` to override the metadata decision
+without changing `--encoding`. Each override applies to the whole category. See the OpenHSP
+emitters in [3.6](https://github.com/onitama/OpenHSP/blob/b3f5abe784f94ba22efa37e114deeff922f6692a/src/hspcmp/codegen.cpp)
+and [3.7](https://github.com/onitama/OpenHSP/blob/456fd2c8c20e8dd26eebfe1f00f1e6adeb64058b/src/hspcmp/codegen.cpp#L2599-L2655).
+
+The table covers standard HSP mnemonics. HGIMG4 and other runtime or plug-in extensions can
+assign their own meanings to opcodes. The listing retains the token type, raw opcode, flags and
+operands for extensions, with an unknown opcode shown when there is no standard mnemonic.
 
 The opcode table in `bin/hsp-opcodes.tsv` includes the OpenHSP BSD three-clause notices and the
 revisions used for the mnemonic tables. Keep it next to the script when installing the tool.
