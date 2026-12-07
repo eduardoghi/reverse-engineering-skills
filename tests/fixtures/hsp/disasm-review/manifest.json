@@ -1,0 +1,75 @@
+{
+  "wine": "wine-11.23",
+  "inputs": {
+    "extra.hsp": {
+      "size": 23,
+      "sha256": "93f20afb2b893967a760117323a2c337c1a23c4b66cc0266644081648b4157d5"
+    },
+    "extra.packlist": {
+      "size": 10,
+      "sha256": "eb2d7a33144da0828da445856c2cd1eaf5e3a8e559d6010ceda736f7f272f152"
+    },
+    "hgimg4.hsp": {
+      "size": 35,
+      "sha256": "64d6164d1e6bd223783d431cfbb55228356257f53365ee5fad573a3f6a13c8bf"
+    },
+    "main.hsp": {
+      "size": 25,
+      "sha256": "e7768eceab20a154da44f11e3c392e60a0b3ad9d1543835ac39c89e89a807980"
+    },
+    "mixed.hsp": {
+      "size": 197,
+      "sha256": "bfc168bb77b1360629ce06cf6a8ed567587f9c5cf3b4138559c0aaabd16a4843"
+    },
+    "start.packlist": {
+      "size": 20,
+      "sha256": "01147a21515352af79492dcfe73aba8dc3c14e2a8d74a67e6e7828e8841da2a9"
+    },
+    "../pack_plain.hsp": {
+      "size": 140,
+      "sha256": "e801d0b764e4b79c2310ee708cf22ddfba43610807661e9559fe7c51e606583c"
+    }
+  },
+  "generated_cp932_input": {
+    "size": 179,
+    "sha256": "d9d73bc9019ba1193b8aa5d435fe34466e5f69f4ab0a481366b3b2b51bcaadd2"
+  },
+  "fixtures": {
+    "3.51-mixed-cp932.ax": {
+      "size": 340,
+      "sha256": "d85c44afb3cfe7afdfeaffcf421d6e7e57ff793bb8de9d0583a7d1519b557d62"
+    },
+    "3.51-mixed-utf8.ax": {
+      "size": 346,
+      "sha256": "b51313e665175860c5b89a132712fe123df2c1e1d329104aa648ee52babdea74"
+    },
+    "3.6-mixed-cp932.ax": {
+      "size": 340,
+      "sha256": "66ec6402677f5a84c0483aff1b5ab512ab2bac9f1826a187c53f0425dc633103"
+    },
+    "3.6-mixed-utf8.ax": {
+      "size": 346,
+      "sha256": "1febc1d5e608cbc7698f356270053e170e8127ec1babba146487000d394f6b40"
+    },
+    "start.dpm": {
+      "size": 392,
+      "sha256": "ef0575999d5b8736e56ac83b6ef2d37e35d4b7600fbd56f7fd1b9cc5c4c78075"
+    },
+    "extra.dpm": {
+      "size": 203,
+      "sha256": "c03d0c17ba3bc0d43f81b270e727a80b056b31f855a240e4412bfc122957cf3f"
+    },
+    "3.7-mixed-cp932.ax": {
+      "size": 340,
+      "sha256": "66ec6402677f5a84c0483aff1b5ab512ab2bac9f1826a187c53f0425dc633103"
+    },
+    "3.7-mixed-utf8.ax": {
+      "size": 346,
+      "sha256": "1febc1d5e608cbc7698f356270053e170e8127ec1babba146487000d394f6b40"
+    },
+    "hgimg4.ax": {
+      "size": 194,
+      "sha256": "9a032b298fdf997eb3f5f8b358f665a3be1b207a6716da0f2d233be11eb26089"
+    }
+  }
+}

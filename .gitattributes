@@ -19,6 +19,10 @@ tests/fixtures/hsp/metadata/**/*.hsp -text
 tests/fixtures/hsp/disasm/*.ax binary
 tests/fixtures/hsp/disasm/*.dpm binary
 tests/fixtures/hsp/disasm/*.hsp -text
+tests/fixtures/hsp/disasm-review/*.ax binary
+tests/fixtures/hsp/disasm-review/*.dpm binary
+tests/fixtures/hsp/disasm-review/*.hsp -text
+tests/fixtures/hsp/disasm-review/*.packlist -text whitespace=cr-at-eol
 tests/fixtures/nsis/src/** -text
 tests/fixtures/nsis/fixture.nsi -text
 tests/fixtures/nsis/licenses/** -text

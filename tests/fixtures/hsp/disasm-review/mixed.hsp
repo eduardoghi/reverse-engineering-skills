@@ -1,0 +1,16 @@
+#runtime "hsp3utf"
+#cmpopt utf8 1
+
+goto *main
+#module
+#deffunc 試験 int x
+mes x
+return
+#global
+#uselib "日本.dll"
+#func 外部 "関数" int
+*main
+試験 2
+外部 3
+mes "日本語の表示"
+end
