@@ -368,6 +368,13 @@ class Limits(ToolCase):
         self.assertIn("since the texts reached the 5000 characters this tool decodes", out)
         self.assertIn("11\tDeleteFile", out)
 
+    def test_language_string_placeholders_count_as_work(self):
+        # Without language tables every $(name) prints as a placeholder, which is decoding work too.
+        self.tool.MAX_WORK, self.tool.MAX_CACHED = 5000, 0
+        code, out = self.main(installer(header([(DELETE, lang(0) * 1000)] + [(DELETE, 1)] * 19), "solid"))
+        self.assertEqual(code, 2)
+        self.assertIn("since the texts reached the 5000 characters this tool decodes", out)
+
     def test_cache_never_passes_its_limit(self):
         self.tool.MAX_CACHED = 50
         texts = [chr(ord("a") + k) * (5 + 7 * k) for k in range(8)]

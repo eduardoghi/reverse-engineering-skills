@@ -290,14 +290,15 @@ class Script:
         if key in self.resolved:
             return self.resolved[key]
         self.lang_used = False
-        variants = [self.expand(offset, None)]
+        text, known = self.expand(offset, None)
+        texts = {transform(text) if transform else text: [None]}
         if self.lang_used and self.languages:
-            variants = [self.expand(offset, number) for number in range(len(self.languages))]
-        texts, known = {}, 0
-        for number, (text, length) in enumerate(variants):
-            texts.setdefault(transform(text) if transform else text, []).append(
-                self.languages[number][0] if len(variants) > 1 else None)
-            known = max(known, length)
+            # Each language is grouped as soon as it is decoded, so only distinct texts are kept.
+            texts, known = {}, 0
+            for number, (langid, _) in enumerate(self.languages):
+                text, length = self.expand(offset, number)
+                texts.setdefault(transform(text) if transform else text, []).append(langid)
+                known = max(known, length)
         if len(texts) == 1:
             text = Text(next(iter(texts)), known)
         else:
@@ -313,7 +314,11 @@ class Script:
         """The text at offset in one language and how many of its characters are known."""
         budget, self.known = [MAX_EXPANDED], 0
         text = self.decode(offset, language, budget)
-        return text + (f"[language strings cut at {MAX_EXPANDED} characters]" if budget[0] <= 0 else ""), self.known
+        if budget[0] <= 0:
+            mark = f"[language strings cut at {MAX_EXPANDED} characters]"
+            self.charge(len(mark))
+            text += mark
+        return text, self.known
 
     def decode(self, offset, language, budget=None, nested=()):
         """Decode the string at a character offset in the table of one language, by its number in
@@ -385,13 +390,15 @@ class Script:
         language, the table has no valid offset for it or it would nest in itself."""
         self.lang_used = True
         # The text of the table itself is printed whole. Only what language strings add to it
-        # counts against the limit, since that is what can repeat.
+        # counts against the limit, since that is what can repeat. A placeholder is work too, and
+        # a text decoded below charges its own characters.
         placeholder = f"$LANG({index})"
-        if language is None or index in nested or len(nested) >= MAX_NESTING or budget[0] <= 0:
+        strings = self.languages[language][1] if language is not None else ()
+        if (language is None or index in nested or len(nested) >= MAX_NESTING or budget[0] <= 0
+                or index >= len(strings) or not 0 <= strings[index] * 2 < len(self.table)):
+            self.charge(len(placeholder))
             return placeholder
-        strings = self.languages[language][1]
-        if index >= len(strings) or not 0 <= strings[index] * 2 < len(self.table):
-            return placeholder
+        self.charge(1)
         return self.decode(strings[index], language, budget, nested + (index,))
 
     def action(self, entry, text=None):
