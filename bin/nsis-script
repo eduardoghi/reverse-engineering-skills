@@ -51,9 +51,11 @@ LANGTABLE_TOP = 10
 # Limits of this tool, which reads hostile files: what language strings add to one text, the
 # nesting of language strings, which also stops a loop, the characters it decodes in all, which
 # bounds the work on every text before it is grouped, escaped or kept, the characters it prints in
-# all and the characters of the texts it keeps resolved.
+# all and the characters of the texts it keeps resolved. Lookups and decodes cost work even when
+# they yield no text.
 MAX_EXPANDED, MAX_NESTING = 8192, 16
 MAX_WORK, MAX_OUTPUT, MAX_CACHED = 64 << 20, 32 << 20, 16 << 20
+MAX_CACHE_ENTRIES = 16384
 # Room the output keeps for the lines that say where it stopped, each well under 300 characters.
 STOP_ROOM = 1024
 # NSIS_MAX_STRLEN of the standard distribution and of the large-strings one. GetNSISString of the
@@ -141,7 +143,7 @@ class Bzip2Header(NsisError):
 
 
 class OutOfWork(NsisError):
-    """The decoding reached MAX_WORK characters."""
+    """Text processing reached MAX_WORK."""
 
 
 class Text(str):
@@ -286,6 +288,7 @@ class Script:
         $(name) inside a text, nested ones too, in the language it runs in. transform, when given,
         is applied to the text of each language, before the languages that give different texts are
         listed, each with its LANGID."""
+        self.charge(1)
         key = (offset, transform)
         if key in self.resolved:
             return self.resolved[key]
@@ -304,8 +307,7 @@ class Script:
         else:
             text = Text(" | ".join(f"[{','.join(str(langid) for langid in ids)}] {text}" for text, ids in texts.items()),
                         known)
-        # A text enters the cache only when it fits in what is left of it.
-        if self.cached + len(text) <= MAX_CACHED:
+        if text and len(self.resolved) < MAX_CACHE_ENTRIES and self.cached + len(text) <= MAX_CACHED:
             self.resolved[key] = text
             self.cached += len(text)
         return text
@@ -326,6 +328,7 @@ class Script:
         string that refers back to one it is part of, or nests too deep, stays $LANG(n), and what
         language strings add stops at MAX_EXPANDED characters, which also bounds strings that repeat
         others. The text at offset itself, outside them, is never cut."""
+        self.charge(1)
         budget = [MAX_EXPANDED] if budget is None else budget
         if offset < 0:
             # A parameter that is only a language string holds its index as -index - 1 (lang.cpp).
@@ -380,10 +383,10 @@ class Script:
         return "".join(out)
 
     def charge(self, characters):
-        """Count decoded characters against MAX_WORK, before anything is built from them."""
+        """Count text lookups, decodes and characters against MAX_WORK."""
         self.work += characters
         if self.work > MAX_WORK:
-            raise OutOfWork(f"the texts reached the {MAX_WORK} characters this tool decodes")
+            raise OutOfWork(f"text processing reached its limit of {MAX_WORK} work units")
 
     def language_entry(self, index, language, budget, nested):
         """The text of language string index in one language, or $LANG(index) when there is no
@@ -398,7 +401,6 @@ class Script:
                 or index >= len(strings) or not 0 <= strings[index] * 2 < len(self.table)):
             self.charge(len(placeholder))
             return placeholder
-        self.charge(1)
         return self.decode(strings[index], language, budget, nested + (index,))
 
     def action(self, entry, text=None):
@@ -550,12 +552,15 @@ def main():
               "so the actions from there on aren't shown]")
     complete = stopped is None
     emit("")
-    emit("[Instructions]")
-    for name, count in counts.most_common():
-        if not emit(f"{count}\t{name}"):
-            print("[the counts stop here, past the characters this tool prints]")
-            complete = False
-            break
+    if emit("[Instructions]"):
+        for name, count in counts.most_common():
+            if not emit(f"{count}\t{name}"):
+                print("[the counts stop here, past the characters this tool prints]")
+                complete = False
+                break
+    else:
+        print("[Instructions] isn't printed, since it would pass the characters this tool prints")
+        complete = False
     if args.strings and complete:
         emit("")
         emit("[Strings]")

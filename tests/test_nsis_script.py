@@ -365,7 +365,7 @@ class Limits(ToolCase):
         self.tool.MAX_WORK, self.tool.MAX_CACHED = 5000, 0
         code, out = self.main(installer(header([(DELETE, "x" * 2000)] + [(DELETE, 1)] * 10), "solid"))
         self.assertEqual(code, 2)
-        self.assertIn("since the texts reached the 5000 characters this tool decodes", out)
+        self.assertIn("since text processing reached its limit of 5000 work units", out)
         self.assertIn("11\tDeleteFile", out)
 
     def test_language_string_placeholders_count_as_work(self):
@@ -373,7 +373,7 @@ class Limits(ToolCase):
         self.tool.MAX_WORK, self.tool.MAX_CACHED = 5000, 0
         code, out = self.main(installer(header([(DELETE, lang(0) * 1000)] + [(DELETE, 1)] * 19), "solid"))
         self.assertEqual(code, 2)
-        self.assertIn("since the texts reached the 5000 characters this tool decodes", out)
+        self.assertIn("since text processing reached its limit of 5000 work units", out)
 
     def test_cache_never_passes_its_limit(self):
         self.tool.MAX_CACHED = 50
@@ -383,6 +383,40 @@ class Limits(ToolCase):
             script.action(entry)
         self.assertLessEqual(script.cached, 50)
         self.assertLessEqual(sum(len(text) for text in script.resolved.values()), 50)
+
+    def test_cache_limits_short_entries_independently_of_text_volume(self):
+        self.tool.MAX_CACHE_ENTRIES = 2
+        script = self.tool.Script(header([(DELETE, "a"), (DELETE, "b"), (DELETE, "c")]))
+        self.assertEqual([script.action(entry)[1][0] for entry in script.entries() if entry[0] == DELETE],
+                         ["a", "b", "c"])
+        self.assertEqual(len(script.resolved), 2)
+        self.assertEqual(script.cached, 2)
+
+    def test_empty_and_invalid_offsets_cost_work_and_stay_out_of_the_cache(self):
+        self.tool.MAX_WORK = 4
+        script = self.tool.Script(header([(DELETE, "x")]))
+        self.assertEqual(script.string(0), "")
+        self.assertEqual(script.string(len(script.table)), "")
+        self.assertEqual(script.resolved, {})
+        with self.assertRaises(self.tool.OutOfWork):
+            script.string(0)
+
+    def test_cache_hits_cost_work(self):
+        script = self.tool.Script(header([(DELETE, "x")]))
+        self.assertEqual(script.string(1), "x")
+        self.tool.MAX_WORK = script.work + 1
+        self.assertEqual(script.string(1), "x")
+        with self.assertRaises(self.tool.OutOfWork):
+            script.string(1)
+
+    def test_counts_cannot_print_without_the_instructions_heading(self):
+        # The action and count fit individually, but the heading does not fit after the action.
+        self.tool.MAX_OUTPUT = self.tool.STOP_ROOM + len("DeleteFile\tX\n\n1\tDeleteFile\n")
+        code, out = self.main(installer(header([(DELETE, "X")]), "solid"), "--strings")
+        self.assertEqual(code, 2)
+        self.assertIn("[Instructions] isn't printed", out)
+        self.assertNotIn("\n1\tDeleteFile\n", out)
+        self.assertNotIn("\n[Strings]\n", out)
 
     def test_known_length_belongs_to_each_parameter(self):
         # Both print the same text, but only the first stores a 1025th character, the other a variable.
