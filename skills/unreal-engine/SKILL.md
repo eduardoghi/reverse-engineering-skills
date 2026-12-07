@@ -189,7 +189,8 @@ name where the block should be is read as no block, and the header line then say
 block`. The tag before the items of struct arrays is found from the bytes, because the same game
 declared package version 500, from which Unreal writes that tag, and its saves had none. After the
 property list Unreal writes a 32-bit flag that says whether a 16-byte GUID of the object follows,
-and `props` prints the GUID when there is one. Games can append their own data after that, and
+and `props` prints the GUID when there is one. A GUID is printed as Unreal prints it, its four 32-bit
+words as 32 hex digits, so it matches the one an asset exported by CUE4Parse shows, without the dashes. Games can append their own data after that, and
 `props` says how many bytes follow.
 Property tags of UE 5.4 and newer use a different layout and are refused.
 

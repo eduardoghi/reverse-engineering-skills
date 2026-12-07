@@ -227,7 +227,8 @@ class SaveTest(Files):
     def test_object_guid_after_the_property_list(self):
         body = self.OLD.head() + self.OLD.props()[:-4]
         guid = bytes(range(16))
-        cases = [(struct.pack("<I", 1) + guid, "object GUID 000102030405060708090a0b0c0d0e0f\n"),
+        # An FGuid is four little-endian 32-bit words, each printed as 8 hex digits (Guid.cpp).
+        cases = [(struct.pack("<I", 1) + guid, "object GUID 03020100070605040B0A09080F0E0D0C\n"),
                  (struct.pack("<I", 0) + b"actors", f"6 bytes after the object GUID flag, from offset {len(body) + 4}"),
                  (struct.pack("<I", 1) + guid + b"xy", f"2 bytes after the object GUID, from offset {len(body) + 20}"),
                  # A flag is 0 or 1, and one without its 16 bytes isn't the flag either.
@@ -367,7 +368,10 @@ class SaveTest(Files):
     def test_arrays_of_native_structs_are_read_as_values(self):
         save = self.NEW
         cases = (("Guid", b"".join(bytes([i]) * 16 for i in range(3)), ["[0]\t" + "00" * 16, "[2]\t" + "02" * 16]),
-                 ("Vector", struct.pack("<6f", 1, 2, 3, 4, 5, 6), ["[0]\t(1.0, 2.0, 3.0)", "[1]\t(4.0, 5.0, 6.0)"]))
+                 ("Vector", struct.pack("<6f", 1, 2, 3, 4, 5, 6), ["[0]\t(1.0, 2.0, 3.0)", "[1]\t(4.0, 5.0, 6.0)"]),
+                 # FColor keeps its bytes as B, G, R, A, here a LightColor of FF9C3F.
+                 ("Color", bytes([63, 156, 255, 255, 0, 0, 0, 128, 1, 2, 3, 4]),
+                  ["[0]\t(R=255,G=156,B=63,A=255)", "[2]\t(R=3,G=2,B=1,A=4)"]))
         for struct_name, items, lines in cases:
             with self.subTest(struct_name):
                 count = len(lines) if struct_name == "Vector" else 3
@@ -523,9 +527,12 @@ class GvasSaves(FixtureFiles):
         self.assertEqual(self.props("Slot1.sav").splitlines(), expected)
 
     def test_regression_01(self):
-        # resources/test/sample1.json of gvas2json, which holds the same file as sample1.sav. It
-        # writes the Guid with dashes, in the order of its bytes.
-        guid = "D49982B3-DF3D-D549-B4AE-57C71D5838E4".replace("-", "").lower()
+        # resources/test/sample1.json of gvas2json, which holds the same file as sample1.sav, writes
+        # the Guid with dashes in the order of its bytes. Unreal prints each of its four
+        # little-endian words as 8 hex digits (EGuidFormats::Digits in Guid.cpp).
+        raw = bytes.fromhex("D49982B3-DF3D-D549-B4AE-57C71D5838E4".replace("-", ""))
+        guid = "".join(f"{word:08X}" for word in struct.unpack("<4I", raw))
+        self.assertEqual(guid, "B38299D449D53DDFC757AEB4E438581D")
         expected = ["save version 2, package version 517, engine 4.23.1-9631420 ++UE4+Release-4.23, 45 custom versions, "
                     "class /Script/SaveTest.TestSaveGame",
                     f"Thing\tStructProperty Guid\t16 bytes\t{guid}"]

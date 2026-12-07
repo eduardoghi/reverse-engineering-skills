@@ -39,7 +39,7 @@ UE5_PROPERTY_TAG_EXTENSION = 1011
 NATIVE_STRUCTS = {"Guid": {16: "guid"}, "DateTime": {8: "datetime"}, "Timespan": {8: "<q"},
                   "Vector": {12: "<3f", 24: "<3d"}, "Rotator": {12: "<3f", 24: "<3d"},
                   "Vector2D": {8: "<2f", 16: "<2d"}, "Vector4": {16: "<4f", 32: "<4d"},
-                  "Quat": {16: "<4f", 32: "<4d"}, "LinearColor": {16: "<4f"}, "Color": {4: "<4B"},
+                  "Quat": {16: "<4f", 32: "<4d"}, "LinearColor": {16: "<4f"}, "Color": {4: "color"},
                   "IntPoint": {8: "<2i"}, "IntVector": {12: "<3i"}}
 NUMBERS = {"IntProperty": "<i", "UInt32Property": "<I", "Int64Property": "<q", "UInt64Property": "<Q",
            "Int16Property": "<h", "UInt16Property": "<H", "Int8Property": "<b", "FloatProperty": "<f",
@@ -252,6 +252,12 @@ def escape(text):
     return "".join(c if c.isprintable() else f"\\x{ord(c):02x}" for c in text)
 
 
+def guid_text(raw):
+    """An FGuid as Unreal prints it by default (EGuidFormats::Digits): its four 32-bit words, each as
+    8 uppercase hex digits. The bytes are those words in little-endian order."""
+    return "".join(f"{word:08X}" for word in struct.unpack("<4I", raw))
+
+
 def native_value(struct_name, raw):
     """The value of a struct that Unreal writes as raw bytes, or None when the struct isn't one of
     those or raw has another size."""
@@ -259,7 +265,11 @@ def native_value(struct_name, raw):
     if fmt is None:
         return None
     if fmt == "guid":
-        return raw.hex()
+        return guid_text(raw)
+    if fmt == "color":
+        # FColor keeps its bytes as B, G, R, A, and Unreal prints it as FColor::ToString does.
+        b, g, r, a = raw
+        return f"(R={r},G={g},B={b},A={a})"
     if fmt == "datetime":
         ticks = struct.unpack("<q", raw)[0]
         try:
@@ -359,12 +369,12 @@ def list_props(r, h, depth, indent, out):
 def object_guid(r):
     """Read what UObject::Serialize writes after the property list through
     FLazyObjectPtr::PossiblySerializeObjectGuid, a 32-bit bool that is 0 or 1 and, when it is 1, the
-    16-byte GUID of the object. Return the GUID in hex, "" when the flag says there is none, or None
-    when the bytes there aren't that flag, which leaves the reader where it was."""
+    16-byte GUID of the object. Return the GUID as guid_text() prints it, "" when the flag says there
+    is none, or None when the bytes there aren't that flag, which leaves the reader where it was."""
     probe = Reader(r.data, r.pos, r.end)
     try:
         flag = probe.unpack("<I")
-        guid = probe.take(16).hex() if flag == 1 else "" if flag == 0 else None
+        guid = guid_text(probe.take(16)) if flag == 1 else "" if flag == 0 else None
     except Malformed:
         return None
     if guid is not None:
