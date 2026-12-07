@@ -218,7 +218,7 @@ class ReviewRegressions(ToolCase):
                     self.assertEqual(code, 0, err)
                     self.assertEqual(err, "")
                     self.assertIn("日本.dll\t関数", out.splitlines())
-                    self.assertIn("[String literals]\n日本語の表示", out)
+                    self.assertIn("[String literals]\n日本語の表示", out.replace("\r\n", "\n"))
                     self.assertEqual(out.split("[Text candidates from DS]", 1)[1].strip(), "")
 
     def test_explicit_encodings_control_separate_categories(self):
@@ -328,8 +328,8 @@ class ReviewRegressions(ToolCase):
         path = self.write(data)
         code, out, err = self.run_tool("script", path)
         self.assertEqual(code, 0, err)
-        self.assertIn("[String literals]\ntext", out)
-        self.assertIn("[Text candidates from DS]\nuntyped data", out)
+        self.assertIn("[String literals]\ntext", out.replace("\r\n", "\n"))
+        self.assertIn("[Text candidates from DS]\nuntyped data", out.replace("\r\n", "\n"))
         code, out, err = self.run_tool("disasm", path)
         self.assertEqual(code, 0, err)
         self.assertRegex(out, r"run \[problem: [^]]*missing operands \(argument 1\)\]")
