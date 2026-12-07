@@ -10,12 +10,13 @@ its own says nothing about what the program does and the overlay looks like a hi
 payload. The logic sits in start.ax inside that archive. `list` prints the files of
 the archive, with the ones encrypted by #epack marked, start.ax among them. `script`
 reads a standalone AX or decodes start.ax from an archive. It prints DLL imports,
-COM interfaces and vtable slots, #regcmd plug-ins and strings. `extract` writes the
+COM interfaces and vtable slots, #regcmd plug-ins and text candidates from DS. `extract` writes the
 files under DIR, with start.ax decoded. The cipher of #epack isn't in the public source
 of HSP, so an encrypted file is written as stored, with .encrypted added to its name.
 
 Standalone AX files from HSP 3.7 are supported. Its DPM2 archives require a
 different reader.
+OpenHSP 3.6 can emit a different AX layout on Linux x86-64, outside this reader's support.
 
 start.ax is scrambled with a key of two bytes, which is recovered from the HSP3 magic
 that every script starts with. The instructions aren't disassembled, and HSP's own
@@ -57,9 +58,11 @@ DLL_BOUND_SUBIDS = {-4, -6}
 MODULE_FUNCTIONS = {-1, -2, -3}
 SUBID_COM, COM_OBJECT_PARAM = -7, -12
 IID_SIZE = 16
-GUID_TEXT = re.compile(r"[0-9A-Fa-f]{8}(?:-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}")
+GUID_TEXT = re.compile(r"\{[0-9A-Fa-f]{8}(?:-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}\}")
 BOOT_OPTION, BOOTOPT_RUNTIME, BOOTOPT_UTF8 = 88, 0x1000, 0x20000
 UTF8_RUNTIMES = {b"hsp3utf", b"hsp3utf.exe", b"hsp3utf.hrt"}
+EXOPT_DSINDEX, EXOPT_VARFIX = 1, 2
+VARFIX_TYPES = {1, 2, 3, 4, 5}
 PLUGIN_LOADED = 0
 # The flag of an entry the runtime decrypts as it reads it (d_fenc in dpmread.cpp).
 ENCRYPTED_SUFFIX = ".encrypted"
@@ -140,6 +143,30 @@ def decode_script(blob):
     raise HspError("start.ax doesn't decode to an HSP3 script with this transform")
 
 
+def choose_encoding(fragments, utf8_hint):
+    """Choose an encoding for the report and describe any uncertainty."""
+    preferred = "utf-8" if utf8_hint else "cp932"
+    non_ascii = [item for item in fragments if not item.isascii()]
+    if not non_ascii:
+        return preferred, None
+
+    valid = []
+    for encoding in ("cp932", "utf-8"):
+        try:
+            for item in non_ascii:
+                item.decode(encoding)
+        except UnicodeDecodeError:
+            continue
+        valid.append(encoding)
+    if len(valid) == 1:
+        if utf8_hint and valid[0] == "cp932":
+            return "cp932", "the AX suggests UTF-8 but DS text candidates fit only CP932"
+        return valid[0], None
+    if valid:
+        return preferred, f"ambiguous AX encoding. DS text candidates fit CP932 and UTF-8. Using {preferred}"
+    return preferred, f"DS text candidates fit neither CP932 nor UTF-8 throughout. Using {preferred} with replacement"
+
+
 class Script:
     """Validated sections and metadata of a decoded AX."""
 
@@ -149,15 +176,18 @@ class Script:
         self.segment = bytes(self.section("DS"))
         boot, runtime = self._boot_options()
         runtime_name = self._runtime_name(runtime) if boot & BOOTOPT_RUNTIME else b""
-        if encoding == "auto":
-            encoding = "utf-8" if boot & BOOTOPT_UTF8 or runtime_name in UTF8_RUNTIMES else "cp932"
-        self.encoding = encoding
         self.libraries = list(LIBDAT.iter_unpack(self.section("LIBDAT")))
         self.functions = [Function(*record) for record in STRUCTDAT.iter_unpack(self.section("FINFO"))]
         self.parameters = list(STRUCTPRM.iter_unpack(self.section("MINFO")))
         self.plugin_records = list(HPIDAT.iter_unpack(self.section("HPIDAT")))
         self.iids = self._read_iids()
         self._validate_records()
+        self._validate_extra_options()
+        self.fragments = self._text_fragments()
+        self.encoding, self.encoding_warning = encoding, None
+        if encoding == "auto":
+            utf8_hint = bool(boot & BOOTOPT_UTF8) or runtime_name in UTF8_RUNTIMES
+            self.encoding, self.encoding_warning = choose_encoding(self.fragments, utf8_hint)
 
     def _read_sections(self):
         if len(self.data) < HEADER_SIZE or not self.data.startswith(SCRIPT_ID):
@@ -283,6 +313,40 @@ class Script:
         if record.param_start + record.param_count > len(self.parameters):
             raise HspError(f"FINFO record {index} has a parameter range outside MINFO")
 
+    def _validate_extra_options(self):
+        options = self.section("EXOPT")
+        if not options:
+            return
+        variables, = struct.unpack_from("<i", self.data, 8)
+        pos = 0
+        while pos < len(options):
+            tag, length = struct.unpack_from("<HH", options, pos)
+            pos += 4
+            if tag == 0:
+                if length or pos != len(options):
+                    raise HspError("AX EXOPT has an invalid terminator")
+                return
+
+            # The compiler counts DSINDEX entries but writes the VARFIX length in bytes.
+            if tag == EXOPT_DSINDEX and length:
+                end = pos + length * 4
+            elif tag == EXOPT_VARFIX and length == 8:
+                end = pos + length
+            else:
+                raise HspError(f"AX EXOPT has an unsupported tag or invalid length for tag {tag}")
+            if end > len(options):
+                raise HspError(f"AX EXOPT record {tag} is truncated")
+
+            if tag == EXOPT_DSINDEX:
+                for offset, in struct.iter_unpack("<i", options[pos:end]):
+                    self._text_bytes(offset, "EXOPT DSINDEX entry")
+            else:
+                variable, value_type = struct.unpack_from("<ii", options, pos)
+                if not 0 <= variable < variables or value_type not in VARFIX_TYPES:
+                    raise HspError("AX EXOPT VARFIX has an invalid variable index or type")
+            pos = end
+        raise HspError("AX EXOPT is missing its terminator")
+
     def _validate_dll_function(self, index, record):
         if record.subid not in DLL_SUBIDS:
             raise HspError(f"DLL function {index} has invalid on-disk type {record.subid}")
@@ -327,12 +391,17 @@ class Script:
         return [(flag, self.text(library, "plug-in library"), self.text(function, "plug-in function"))
                 for flag, _, library, function, _ in self.plugin_records]
 
-    def strings(self):
+    def _text_fragments(self):
         segment = bytearray(self.segment) if self.iids else self.segment
         for iid in self.iids:
             # An IID can be followed immediately by a string in DS.
             segment[iid:iid + IID_SIZE] = bytes(IID_SIZE)
-        return [item.decode(self.encoding, "replace") for item in segment.split(b"\0") if len(item) >= 4]
+        return segment.split(b"\0")
+
+    def strings(self):
+        """Return text candidates from DS, which also contains binary values."""
+        return [item.decode(self.encoding, "replace") for item in self.fragments if len(item) >= 4]
+
 
 def script_entry(entries):
     for entry in entries:
@@ -359,6 +428,8 @@ def command_script(data, args):
     if args.dump:
         with open(args.dump, "wb") as output:
             output.write(plain)
+    if script.encoding_warning:
+        print(f"hsp-unpack warning. {script.encoding_warning}. Use --encoding to override", file=sys.stderr)
     print("[Imports]")
     for library, functions in imports:
         names = [escape(name) if name is not None else "<dynamic export>" for name in functions]
@@ -372,13 +443,12 @@ def command_script(data, args):
         for iid, class_name, slots in interfaces:
             parts = [f"IID {{{str(iid).upper()}}}"]
             if class_name:
-                guid_text = class_name[1:-1] if class_name.startswith("{") and class_name.endswith("}") else class_name
-                kind = "CLSID" if GUID_TEXT.fullmatch(guid_text) else "ProgID"
+                kind = "CLSID" if GUID_TEXT.fullmatch(class_name) else "ProgID"
                 parts.append(f"{kind} {escape(class_name)}")
             parts.extend(f"vtable slot {slot}" for slot in slots)
             print("\t".join(parts))
     print()
-    print("[Strings]")
+    print("[Text candidates from DS]")
     for text in strings:
         print(escape(text))
 
@@ -432,11 +502,11 @@ def main():
     command = commands.add_parser("list", help="files of the DPMX archive")
     command.add_argument("file")
     command.set_defaults(handler=command_list)
-    command = commands.add_parser("script", help="imports, COM interfaces and strings of a standalone or packed AX")
+    command = commands.add_parser("script", help="imports, COM interfaces and DS text candidates from an AX")
     command.add_argument("file")
     command.add_argument("--dump", help="also write the decoded script to this file")
     command.add_argument("--encoding", choices=("auto", "cp932", "utf-8"), default="auto",
-                         help="AX string encoding (default auto uses the runtime metadata and falls back to CP932)")
+                         help="AX text encoding (auto checks the DS bytes and uses the runtime hints)")
     command.set_defaults(handler=command_script)
     command = commands.add_parser("extract", help="write the files, with start.ax decoded")
     command.add_argument("file")

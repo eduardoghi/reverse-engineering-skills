@@ -208,27 +208,54 @@ class OfficialBuilds(ToolCase):
                 self.assertEqual(code, 0, err)
                 self.assertEqual(out, expected)
 
-    def test_official_utf8_ax_encoding(self):
+    def test_official_ax_encoding(self):
         directory = FIXTURES / "encoding"
         manifest = json.loads((directory / "manifest.json").read_text(encoding="utf-8"))
         for name, info in manifest["inputs"].items():
             self.assert_file_info((directory / name).read_bytes(), info)
         expected = "日本語のサンプル"
-        cp932 = expected.encode("utf-8").decode("cp932", "replace")
         for name, info in manifest["fixtures"].items():
             path = directory / name
             self.assert_file_info(path.read_bytes(), info)
+            stored_encoding = "cp932" if "-cp932-" in name else "utf-8"
+            encoded = expected.encode(stored_encoding)
             for encoding, text in (
-                ("auto", cp932 if name.endswith("-unmarked.ax") else expected),
-                ("cp932", cp932),
-                ("utf-8", expected),
+                ("auto", expected),
+                ("cp932", encoded.decode("cp932", "replace")),
+                ("utf-8", encoded.decode("utf-8", "replace")),
             ):
                 with self.subTest(file=name, encoding=encoding):
                     dump = Path(self.folder.name) / "utf8.ax"
                     code, out, err = self.run_tool("script", path, "--encoding", encoding, "--dump", dump)
                     self.assertEqual(code, 0, err)
                     self.assertIn(text, out.splitlines())
+                    if encoding == "auto" and stored_encoding == "cp932":
+                        self.assertIn("the AX suggests UTF-8 but DS text candidates fit only CP932", err)
+                    else:
+                        self.assertEqual(err, "")
                     self.assertEqual(dump.read_bytes(), path.read_bytes())
+
+    def test_official_ax_extra_options(self):
+        directory = FIXTURES / "metadata"
+        for line in (directory / "SHA256SUMS").read_text(encoding="utf-8").splitlines():
+            digest, filename = line.split(maxsplit=1)
+            self.assertEqual(hashlib.sha256((directory / filename).read_bytes()).hexdigest(), digest)
+        for release in ("3.6", "3.7"):
+            with self.subTest(release=release):
+                ax = directory / release / "review-options.ax"
+                dump = Path(self.folder.name) / "options.ax"
+                code, out, err = self.run_tool("script", ax, "--dump", dump)
+                self.assertEqual(code, 0, err)
+                self.assertIn("first string", out.splitlines())
+                self.assertEqual(dump.read_bytes(), ax.read_bytes())
+
+    def test_official_com_and_ds_candidate_report(self):
+        ax = FIXTURES / "metadata" / "3.7" / "review-ds.ax"
+        code, out, err = self.run_tool("script", ax)
+        self.assertEqual(code, 0, err)
+        self.assertIn("\tProgID 0002DF01-0000-0000-C000-000000000046", out)
+        self.assertNotIn("\tCLSID", out)
+        self.assertIn("ABCDEFGHnormal string", out.split("[Text candidates from DS]", 1)[1].splitlines())
 
     def test_encoding_option_also_applies_to_packed_ax(self):
         data = (FIXTURES / "encoding" / "3.6-utf8-unmarked.ax").read_bytes()
@@ -308,17 +335,51 @@ class Commands(ToolCase):
         struct.pack_into("<i", plain, libs + 16, 3)
         code, out, err = self.run_tool("script", self.write(plain))
         self.assertEqual(code, 0, err)
-        self.assertEqual(out.splitlines()[:3], ["[Imports]", "", "[Strings]"])
+        self.assertEqual(out.splitlines()[:3], ["[Imports]", "", "[Text candidates from DS]"])
 
     def test_com_class_is_classified_by_guid_syntax(self):
         ax = (FIXTURES / "3.7-release.ax").read_bytes()
         clsid = b"{0002DF01-0000-0000-C000-000000000046}"
-        for new, kind in ((b"{Z002DF01-0000-0000-C000-000000000046}", "ProgID"),
-                          (clsid[1:-1], "CLSID")):
+        for new, kind in ((clsid, "CLSID"),
+                          (b"{Z002DF01-0000-0000-C000-000000000046}", "ProgID"),
+                          (clsid[1:-1], "ProgID")):
             with self.subTest(value=new):
                 code, out, err = self.run_tool("script", self.write(ax.replace(clsid, new.ljust(len(clsid), b"\0"))))
                 self.assertEqual(code, 0, err)
                 self.assertIn(f"\t{kind} {new.decode('ascii')}\tvtable slot 6", out)
+
+    def test_auto_reports_ambiguity_when_both_decodings_are_valid(self):
+        data = bytearray(script(strings=["text"]))
+        offset = data.index(b"text\0")
+        raw = "éé".encode("utf-8")
+        data[offset:offset + 4] = raw
+        for boot_option, encoding in ((0, "cp932"), (0x20000, "utf-8")):
+            with self.subTest(boot_option=boot_option):
+                struct.pack_into("<I", data, 88, boot_option)
+                code, out, err = self.run_tool("script", self.write(data))
+                self.assertEqual(code, 0, err)
+                self.assertIn(raw.decode(encoding), out.splitlines())
+                self.assertIn("ambiguous AX encoding", err)
+                self.assertIn(f"Using {encoding}", err)
+        code, out, err = self.run_tool("script", self.write(data), "--encoding", "cp932")
+        self.assertEqual(code, 0, err)
+        self.assertIn(raw.decode("cp932"), out.splitlines())
+        self.assertEqual(err, "")
+
+    def test_auto_warns_if_neither_encoding_fits_all_fragments(self):
+        data = script(strings=["text"]).replace(b"text\0", b"\x810xx\0")
+        code, out, err = self.run_tool("script", self.write(data))
+        self.assertEqual(code, 0, err)
+        self.assertIn(b"\x810xx".decode("cp932", "replace"), out.splitlines())
+        self.assertIn("fit neither CP932 nor UTF-8", err)
+
+    def test_utf8_boot_flag_does_not_override_valid_cp932(self):
+        data = bytearray(script(strings=["日本語"]))
+        struct.pack_into("<I", data, 88, 0x20000)
+        code, out, err = self.run_tool("script", self.write(data))
+        self.assertEqual(code, 0, err)
+        self.assertIn("日本語", out.splitlines())
+        self.assertIn("the AX suggests UTF-8 but DS text candidates fit only CP932", err)
 
     def test_vtable_slot_zero_is_a_method(self):
         data = bytearray((FIXTURES / "3.7-release.ax").read_bytes())
@@ -474,6 +535,38 @@ class Failures(ToolCase):
         code, = struct.unpack_from("<I", data, 16)
         struct.pack_into("<I", data, 92, code)
         self.assert_script_rejected(data, "runtime name is outside the runtime options")
+
+    def test_exopt_records_and_terminator_are_validated_before_dump(self):
+        ax = (FIXTURES / "metadata" / "3.7" / "review-options.ax").read_bytes()
+        opt, size = struct.unpack_from("<II", ax, 104)
+        self.assertEqual(opt + size, len(ax))
+        options = ax[opt:]
+        tag, count = struct.unpack_from("<HH", options)
+        self.assertEqual(tag, 1)
+        varfix = (1 + count) * 4
+        ds_size, = struct.unpack_from("<I", ax, 28)
+        variants = (
+            (options[:4], "EXOPT record 1 is truncated"),
+            (options[:-8], "EXOPT record 2 is truncated"),
+            (options[:-4], "EXOPT is missing its terminator"),
+            (options + bytes(4), "EXOPT has an invalid terminator"),
+            (options[:-4] + struct.pack("<HH", 0, 1), "EXOPT has an invalid terminator"),
+            (struct.pack("<HH", 1, 0) + options[4:], "invalid length for tag 1"),
+            (struct.pack("<HH", 99, count) + options[4:], "unsupported tag"),
+            (options[:4] + struct.pack("<i", ds_size) + options[8:], "EXOPT DSINDEX entry does not point"),
+            (options[:varfix] + struct.pack("<HH", 2, 2) + options[varfix + 4:], "invalid length for tag 2"),
+            (options[:varfix + 4] + struct.pack("<I", 1) + options[varfix + 8:], "invalid variable index"),
+            (options[:varfix + 8] + struct.pack("<I", 6) + options[varfix + 12:], "invalid variable index or type"),
+        )
+        for extra, message in variants:
+            with self.subTest(message=message):
+                data = bytearray(ax[:opt] + extra)
+                struct.pack_into("<I", data, 12, len(data))
+                struct.pack_into("<I", data, 108, len(extra))
+                self.assert_script_rejected(data, message)
+        data = bytearray(ax)
+        struct.pack_into("<i", data, 8, -1)
+        self.assert_script_rejected(data, "EXOPT VARFIX has an invalid variable index or type")
 
     def test_dll_records_and_references_are_validated(self):
         ax = (FIXTURES / "3.7-release.ax").read_bytes()
