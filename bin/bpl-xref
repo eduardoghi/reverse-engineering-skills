@@ -113,6 +113,7 @@ class Image:
         self.vmt = VMT_LAYOUTS["Delphi 2 to 2007"]  # replaced once classes() has scanned the file
         self._vmt_marks = None
         self._starts = None
+        self._intf_marks = None
         self._iat = None
         self._strings = None
         self._records = None
@@ -248,22 +249,24 @@ class Image:
                 or before == b"\x8d\x40\x00" or before[0] == 0xC2 or before[-2] == 0xEB)
 
     def function_starts(self):
-        """Sorted addresses known to start a function: exports, published methods, and code at a
-        boundary that a direct call, a relocated pointer or the prologue push ebp; mov ebp, esp
-        marks. A call found in the bytes can sit inside another instruction, so it only counts
-        at a boundary."""
+        """Sorted addresses known to start a function: exports, published methods, virtual methods
+        in the slots of a VMT, and code at a boundary that a direct call or the prologue push ebp;
+        mov ebp, esp marks. A call found in the bytes can sit inside another instruction, so it only
+        counts at a boundary. Any other relocated pointer into code isn't one, since case tables,
+        exception handlers and blocks a function jumps into are pointed at too."""
         if self._starts is None:
             starts = set(self.func_addrs)
             for vmt in self.classes():
                 starts |= {code for _, code in self.published_methods(vmt) if self.in_code(code)}
+                end = self.vmt_end(vmt)
+                if end is not None:
+                    starts |= {t for k in range(0, end - vmt, 4) if (t := self.vmt_slot(vmt, k))}
             marks = set()
             for begin, size, va0 in self.code_ranges():
                 chunk = self.data[begin:begin + size]
                 for m in re.finditer(rb"\xe8", chunk[:max(size - 4, 0)]):
                     marks.add((va0 + m.start() + 5 + struct.unpack_from("<i", chunk, m.start() + 1)[0]) & 0xFFFFFFFF)
                 marks |= {va0 + m.start() for m in re.finditer(re.escape(PROLOGUE), chunk)}
-            if self.relocs is not None:
-                marks |= {self.read_u32(self.base + rva) for rva in self.relocs}
             starts |= {t for t in marks if t is not None and self.in_code(t) and self.boundary(t)}
             self._starts = sorted(starts)
         return self._starts
@@ -625,6 +628,25 @@ class Image:
             self._vmt_marks = sorted(marks)
         i = bisect.bisect_left(self._vmt_marks, vmt)
         return self._vmt_marks[i] if i < len(self._vmt_marks) else None
+
+    def method_table_end(self, methods):
+        """Where the method table of an interface at methods ends, or None when that isn't known.
+        The table holds no count, but the compiler lays the tables of the interfaces and the
+        interface tables of the classes one after another, so the next of them bounds it."""
+        if self._intf_marks is None:
+            marks = set()
+            for vmt in self.classes():
+                table = self.read_u32(vmt + self.vmt["intf"])
+                count = self.read_u32(table) if table else None
+                if not count or count >= 64:
+                    continue
+                marks.add(table)
+                for e in range(count):
+                    if pointer := self.read_u32(table + 4 + e * 28 + 16):
+                        marks.add(pointer)
+            self._intf_marks = sorted(marks)
+        i = bisect.bisect_right(self._intf_marks, methods)
+        return self._intf_marks[i] if i < len(self._intf_marks) else None
 
     def vmt_slot(self, vmt, offset):
         """The method in the virtual slot at offset of a class, or None past its last slot. TObject's
@@ -4699,7 +4721,8 @@ def interface_stub(img, md, stub):
 def slot_targets(img, md, offset, wanted, vmt=True, imt=True):
     """(target, class, table) for the VMT slot and the interface table slots at offset in each
     class, when wanted(class, table, GUID) accepts them. The VMT slot of a class counts only up
-    to the last slot of its VMT. An interface stub that calls a virtual method gives ("slot",
+    to the last slot of its VMT, and an interface slot up to the next method table or interface
+    table, when there is one. An interface stub that calls a virtual method gives ("slot",
     offset) as its target, to be read in the class and its subclasses, and a stub whose code
     isn't one of the shapes above gives its own address, with "interface stub" as the table."""
     out = []
@@ -4721,6 +4744,9 @@ def slot_targets(img, md, offset, wanted, vmt=True, imt=True):
             if not wanted(name, "interface", guid):
                 continue
             methods = img.read_u32(entry + 16)
+            end = img.method_table_end(methods) if methods else None
+            if end is not None and methods + offset + 4 > end:
+                continue
             stub = img.read_u32(methods + offset) if methods else None
             if not stub or not img.in_code(stub):
                 continue
@@ -4913,7 +4939,8 @@ def cmd_enum(img, args):
 
 
 def case_windows(img, site, md, back=0x40):
-    """Candidate runs of the instructions right before site, each ending with site itself. The
+    """Candidate runs of the instructions right before site, each ending with site itself, with
+    whether the run comes from the decoded function. The
     one from the decoded function comes first, since bytes read in a straight line from an
     earlier address can be another case's jump table and swallow the real cmp. It stops where
     the decoded code isn't contiguous. When the function doesn't decode, the bytes up to back
@@ -4927,7 +4954,7 @@ def case_windows(img, site, md, back=0x40):
             if a + flow.insn[a].size != window[0].address:
                 break
             window.insert(0, flow.insn[a])
-        yield window
+        yield window, True
         return
     for start in range(1, back + 1):
         off = img.to_off(site - start)
@@ -4935,7 +4962,7 @@ def case_windows(img, site, md, back=0x40):
             continue
         insts = list(md.disasm(img.data[off:off + start + 7], site - start))
         if any(x.address == site for x in insts):
-            yield [x for x in insts if x.address <= site]
+            yield [x for x in insts if x.address <= site], False
 
 
 def case_map(img, site, md=None):
@@ -4946,12 +4973,25 @@ def case_map(img, site, md=None):
     (`mov al, byte [reg + bytes]`) and the selector is that reg. The arithmetic on the selector
     right before the cmp (`and eax, 0x7f`) is listed and not undone."""
     md = md or disassembler()
-    result = None
-    for window in case_windows(img, site, md):
+    result, found = None, []
+    for window, decoded in case_windows(img, site, md):
         result = case_in_window(img, site, window)
-        if "error" not in result:
+        if "error" in result:
+            continue
+        if decoded:
             return result
-    return result or {"error": f"no jump at 0x{site:08x}"}
+        found.append(result)
+    if not found:
+        return result or {"error": f"no jump at 0x{site:08x}"}
+    # The nearest straight-line run that holds a cmp and a ja gives the bounds. Runs from
+    # farther starts fall into step with the real instructions before that cmp, so the
+    # arithmetic on the selector is the one most of the runs that agree on the bounds decode,
+    # and a near run that starts at the cmp itself doesn't drop it.
+    key = lambda r: (r["cmp"], r["selector"], r["bound"], r["default"], r["indices"])
+    agreeing = [r for r in found if key(r) == key(found[0])]
+    votes = collections.Counter(tuple(r["steps"]) for r in agreeing)
+    best = max(votes, key=lambda steps: (votes[steps], len(steps)))
+    return dict(found[0], steps=list(best))
 
 
 def case_in_window(img, site, window):
@@ -4994,7 +5034,7 @@ def case_in_window(img, site, window):
         slots = list(range(bound + 1))
     targets = {v: img.read_u32(table + 4 * s) for v, s in enumerate(slots)}
     return {"site": site, "selector": selector, "bound": bound, "default": default, "table": table,
-            "indices": indices, "targets": targets, "steps": list(reversed(steps))}
+            "indices": indices, "targets": targets, "steps": list(reversed(steps)), "cmp": window[at].address}
 
 
 def cmd_case(img, args):
@@ -5019,7 +5059,7 @@ def cmd_case(img, args):
         print(f"    above {r['bound']} -> 0x{r['default']:08x} (default)")
 
 
-def fingerprint(img, start, depth=0, seen=None, called=False):
+def fingerprint(img, start, depth=0, path=(), called=False, memo=None):
     """SHA-256 of the instructions of the function at start, or a string with the reason there is
     none. The function is decoded by following its jumps and case tables, and each address in an
     operand is replaced by what it stands for: the distance from the start inside the function,
@@ -5030,10 +5070,13 @@ def fingerprint(img, start, depth=0, seen=None, called=False):
     and a table read by byte (`byte [reg + address]` outside the code) by its first 64 bytes. Any
     other address counts as `address`, so a change to the data it points at goes unseen. A call
     target is a function start, called, even without the usual prologue, and one that doesn't
-    decode counts as `function ?`, without its address."""
+    decode counts as `function ?`, without its address. Each call gets the fingerprint of its own
+    target, so calling A twice differs from calling A and then B, and a call back into a function
+    of the chain that leads to it counts as `function recursion N`, N its level in that chain.
+    memo keeps the fingerprint of each target, depth and chain for the calls that repeat."""
     import hashlib
-    seen = set() if seen is None else seen
-    seen.add(start)
+    path = path + (start,)
+    memo = {} if memo is None else memo
     off = img.to_off(start)
     known = called or img.export_name(start) or start in img.func_addrs
     if not known and (off is None or img.data[off:off + 3] != PROLOGUE):
@@ -5060,8 +5103,14 @@ def fingerprint(img, start, depth=0, seen=None, called=False):
             # Assert embeds the full path of the source file, which carries the build folder.
             source = re.fullmatch(r"(?:[A-Za-z]:)?[\\/].*[\\/]([^\\/]+\.(?:pas|inc|dpr|dpk))", literal[0], re.I)
             return repr(source.group(1) if source else literal[0])
-        if depth and x.mnemonic == "call" and img.in_code(value) and value not in seen:
-            nested = fingerprint(img, value, depth - 1, seen, called=True)
+        if depth and x.mnemonic == "call" and img.in_code(value):
+            if value in path:
+                return f"function recursion {path.index(value)}"
+            # The marks of recursion depend on the chain, so it is part of the key.
+            key = (value, depth, path)
+            if key not in memo:
+                memo[key] = fingerprint(img, value, depth - 1, path, True, memo)
+            nested = memo[key]
             return "function " + (nested if re.fullmatch(r"[0-9a-f]{64}", nested) else "?")
         if depth and "byte ptr [e" in x.op_str and not img.in_code(value):
             off = img.to_off(value)

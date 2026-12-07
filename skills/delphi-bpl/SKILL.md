@@ -55,7 +55,8 @@ Read only the file that matches the problem. Each one is self-contained.
    of the literal that holds it. For each match it prints the literal kind guessed from the bytes before it (AnsiString,
    UnicodeString, ShortString), every relocated pointer to it in code, the function that holds each
    reference and the exports around it. The function is the nearest known start (an export, a
-   published method, the target of a call or a prologue) whose code reaches the reference. When none
+   published or virtual method, the target of a call or a prologue) whose code reaches the
+   reference. A block that a function jumps into isn't a start, even when a table points at it. When none
    does, it prints the nearest `push ebp; mov ebp, esp` instead, marked as not checked. Nested procedures are
    not exported and sit right before their parent, so when the reference is between two exports the
    "next" one is often the owner.

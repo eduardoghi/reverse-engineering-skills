@@ -1225,7 +1225,7 @@ AUDIT_GUID = bytes(range(0x40, 0x50))
 LONG_CLASS = "TAuditClassWithAVeryLongNameForTests"   # 36 characters, so its length byte reads as '$'
 
 
-def build_audit(path, pad=0x10):
+def build_audit(path, pad=0x10, third_call="a"):
     """Write a fixture with the code that Delphi compilers lay out and that bpl-xref misread, and
     return the addresses the tests check. pad moves the code.
 
@@ -1242,6 +1242,9 @@ def build_audit(path, pad=0x10):
     Callee, which has no prologue, and CallsLiteral calls a function without a prologue that
     loads a literal. Branchy reaches two labels with je and jne. The code points at a PWideChar,
     a PAnsiChar, an AnsiString #7 and into BSS, and the form TFAudit has a BeforePost event.
+    Outer sets up a frame and jumps into a block that a relocated pointer also points at.
+    TTwo implements two interfaces, with three and four methods, whose tables sit one after the
+    other. CallsThree calls A, B and then A or B, as third_call says.
     """
     text = Section(TEXT_RVA)
     data = Section(DATA_RVA)
@@ -1288,6 +1291,27 @@ def build_audit(path, pad=0x10):
     vmt(text, "TOther", size=0x50)
     vmt(text, LONG_CLASS)
     vmt(text, "TFAudit", methods=[("FormShow", a["form_show"]), ("OrdersBeforePost", a["before_post"])])
+    for key in ("method_a", "method_b", "fourth_b"):
+        a[key] = func(name=f"@Uaudit@TTwo@{key}$qqrv")
+        text.put(b"\x5d\xc3")
+    stubs = {}
+    for key in ("method_a", "method_b", "fourth_b"):
+        text.align(16, b"\xcc")
+        stubs[key] = text.put(b"\x83\xc0\xf8\xe9" + struct.pack("<i", a[key] - (text.va + 8)))  # add eax, -8; jmp
+    text.align()
+    first = text.va
+    for _ in range(3):
+        text.ptr(stubs["method_a"])
+    second = text.va
+    for key in ("method_b", "method_b", "method_b", "fourth_b"):
+        text.ptr(stubs[key])
+    two = text.u32(2)
+    for guid, vtable in ((AUDIT_GUID[::-1], first), (bytes(16), second)):
+        text.put(guid)
+        text.ptr(vtable)
+        text.u32(8)
+        text.u32(0)
+    vmt(text, "TTwo", intf_table=two)
 
     def unknown_site(offset):
         func()
@@ -1357,6 +1381,20 @@ def build_audit(path, pad=0x10):
 
     text.align(16, b"\xcc")
     a["callee"] = text.put(b"\x53\x8b\xd8\x5b\xc3")                    # push ebx; mov ebx, eax; pop ebx; ret
+    text.align(16, b"\xcc")
+    callee_a = text.put(b"\xb8\x01\x00\x00\x00\xc3")                 # mov eax, 1; ret
+    text.align(16, b"\xcc")
+    callee_b = text.put(b"\xb8\x02\x00\x00\x00\xc3")                 # mov eax, 2; ret
+    a["calls_three"] = func(name="@Uaudit@CallsThree$qqrv")
+    for target in (callee_a, callee_b, callee_a if third_call == "a" else callee_b):
+        call(target)
+    text.put(b"\x5d\xc3")
+    block_literal = ansi_literal(data, b"Internal block literal")
+    a["outer"] = func(b"\x55\x8b\xec\xeb\x0b", "@Uaudit@Outer$qqrv")   # push ebp; mov ebp, esp; jmp block
+    text.put(b"\x90" * 11)
+    a["block"] = text.put(b"\xb8")                                    # mov eax, offset literal; pop ebp; ret
+    text.ptr(block_literal)
+    text.put(b"\x5d\xc3")
     a["caller"] = func()
     call(a["callee"])
     text.put(b"\x5d\xc3")
@@ -1392,6 +1430,8 @@ def build_audit(path, pad=0x10):
     text.put(b"\xa1")
     text.ptr(IMAGE_BASE + BSS_RVA + 0x4E)                              # a variable in BSS
     text.put(b"\x5d\xc3")
+    data.align()
+    data.ptr(a["block"])                                              # a pointer into Outer's block
 
     # An enumeration declared inside a class has the dotted name in its type info.
     data.align()
@@ -2227,6 +2267,21 @@ class TablesTest(unittest.TestCase):
         self.assertIn(f"    1, 2 -> 0x{self.addr['first']:08x}", out)
         self.assertIn(f"above 3 -> 0x{self.addr['default_two']:08x} (default)", out)
 
+    def test_selector_arithmetic_is_kept_when_the_function_doesnt_decode(self):
+        # Without its prologue the function has no start, so the case is read from the bytes. The
+        # nearest run starts at the cmp, and the runs from farther starts show the dec eax before it.
+        path = os.path.join(self.tmp.name, "no-prologue.bpl")
+        with open(self.path, "rb") as source:
+            data = bytearray(source.read())
+        off = pefile.PE(data=bytes(data)).get_offset_from_rva(self.addr["plain"] - IMAGE_BASE)
+        data[off:off + 3] = b"\x90" * 3
+        with open(path, "wb") as output:
+            output.write(data)
+        code, out, err = run("case", path, f"{self.addr['jmp_plain']:x}")
+        self.assertEqual(code, 0, err)
+        self.assertIn("case on eax (0..2)", out)
+        self.assertIn("selector after dec eax", out)
+
     def test_case_rejects_an_address_that_is_not_a_table_jump(self):
         code, out, _ = run("case", self.path, f"{self.addr['plain']:x}")
         self.assertEqual(code, 0)
@@ -2269,12 +2324,30 @@ class CompilerLayoutTest(unittest.TestCase):
         self.assertNotIn(a["stub_reg"], {t[0] for t in targets})
         # The stdcall stub jumps through the VMT instead of returning into it.
         _, targets = self.vcall("site_slot4")
-        self.assertEqual({t[0] for t in targets}, {a["get_base"], a["get_sub"]})
+        self.assertEqual({t[0] for t in targets if t[2].startswith("interface, VMT")}, {a["get_base"], a["get_sub"]})
+        self.assertNotIn(a["stub_std"], {t[0] for t in targets})
 
     def test_slot_past_the_end_of_a_vmt_is_not_a_target(self):
         # TA + 0xC holds the published method of TBB and TBase + 0xC the vmtSelfPtr of TSub.
         _, targets = self.vcall("site_slotc")
-        self.assertEqual(targets, set())
+        self.assertEqual({t for t in targets if t[2] == "VMT"}, set())
+
+    def test_slot_past_the_end_of_an_interface_table_is_not_a_target(self):
+        # The first table of TTwo has three methods, so +0xC of it is the first of the next table.
+        _, targets = self.vcall("site_slotc")
+        self.assertEqual({t[0] for t in targets if t[2] == "interface"}, {self.addr["fourth_b"]})
+
+    def test_block_a_function_jumps_into_is_part_of_it(self):
+        # A relocated pointer to the block says nothing about where a function starts.
+        out = self.ok("str", self.path, "Internal block literal")
+        self.assertIn(f"function 0x{self.addr['outer']:08x}", out)
+
+    def test_depth_tells_a_repeated_call_from_a_call_to_another_function(self):
+        other = os.path.join(self.tmp.name, "third-b.bpl")
+        addr = build_audit(other, third_call="b")
+        hashes = [self.ok("fingerprint", "--depth", "1", path, f"{where:x}").split()[0]
+                  for path, where in ((self.path, self.addr["calls_three"]), (other, addr["calls_three"]))]
+        self.assertNotEqual(hashes[0], hashes[1])
 
     def test_writes_through_objects_of_unknown_class_alone_leave_the_field_open(self):
         result, _ = self.vcall("site_field40")
