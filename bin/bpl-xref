@@ -112,6 +112,7 @@ class Image:
         self.vmt_layout = None
         self.vmt = VMT_LAYOUTS["Delphi 2 to 2007"]  # replaced once classes() has scanned the file
         self._vmt_marks = None
+        self._metadata_starts = None
         self._starts = None
         self._iat = None
         self._strings = None
@@ -247,6 +248,18 @@ class Image:
         return (before[-1] in (0xC3, 0x90, 0xCC, 0x00) or before[-2:] == b"\x8b\xc0"
                 or before == b"\x8d\x40\x00" or before[0] == 0xC2 or before[-2] == 0xEB)
 
+    def metadata_function_starts(self):
+        """Function starts from exports and Delphi method tables."""
+        if self._metadata_starts is None:
+            starts = set(self.func_addrs)
+            for vmt in self.classes():
+                starts |= {code for _, code in self.published_methods(vmt) if self.in_code(code)}
+                end = self.vmt_end(vmt)
+                if end is not None:
+                    starts |= {t for k in range(0, end - vmt, 4) if (t := self.vmt_slot(vmt, k))}
+            self._metadata_starts = frozenset(starts)
+        return self._metadata_starts
+
     def function_starts(self):
         """Sorted addresses known to start a function: exports, published methods, virtual methods
         in the slots of a VMT, and code at a boundary that a direct call or the prologue push ebp;
@@ -254,12 +267,7 @@ class Image:
         counts at a boundary. Any other relocated pointer into code isn't one, since case tables,
         exception handlers and blocks a function jumps into are pointed at too."""
         if self._starts is None:
-            starts = set(self.func_addrs)
-            for vmt in self.classes():
-                starts |= {code for _, code in self.published_methods(vmt) if self.in_code(code)}
-                end = self.vmt_end(vmt)
-                if end is not None:
-                    starts |= {t for k in range(0, end - vmt, 4) if (t := self.vmt_slot(vmt, k))}
+            starts = set(self.metadata_function_starts())
             marks = set()
             for begin, size, va0 in self.code_ranges():
                 chunk = self.data[begin:begin + size]
@@ -4952,23 +4960,22 @@ def cmd_enum(img, args):
 
 
 def case_windows(img, site, md, back=0x40):
-    """Candidate runs of the instructions right before site, each ending with site itself, with
-    whether the run comes from the decoded function, which comes first. The
-    one from the decoded function comes first, since bytes read in a straight line from an
-    earlier address can be another case's jump table and swallow the real cmp. It stops where
-    the decoded code isn't contiguous. When the function doesn't decode, the bytes up to back
-    before site are decoded from each start that falls on site, the nearest first, since a
-    farther start has more room to begin in data."""
+    """Runs ending at site, with whether they come from flow anchored by metadata.
+
+    The flow window comes first and stops where its code is no longer contiguous. Linear windows
+    follow, nearest first, because earlier starts may decode a preceding jump table as code.
+    """
+    metadata_starts = img.metadata_function_starts()
     flow = function_flow(img, site)
-    if isinstance(flow, str):
-        # A function whose decoding stopped at a jump through a register it can't follow still
-        # decoded, from its start and along its jumps, the code it reached before that.
-        starts = img.function_starts()
+    if isinstance(flow, str) or flow.start not in metadata_starts:
+        # A prologue or call found in raw bytes can begin inside an instruction. Only metadata
+        # anchors the start, even when the decoded flow reaches the case before an indirect jump.
+        starts = sorted(metadata_starts)
         i = bisect.bisect_right(starts, site) - 1
         flow = next((f for start in starts[max(i - 3, 0):i + 1][::-1] if site - start < FLOW_LIMIT
-                     and (f := flow_from(img, start)).error and f.error.startswith("indirect jump at")
-                     and site in f.insn), flow)
-    if not isinstance(flow, str) and site in flow.insn:
+                     and site in (f := flow_from(img, start)).insn
+                     and (f.error is None or f.error.startswith("indirect jump at"))), None)
+    if flow is not None:
         order = sorted(a for a in flow.insn if site - back <= a <= site)
         window = [flow.insn[site]]
         for a in reversed(order[:-1]):
@@ -4976,8 +4983,8 @@ def case_windows(img, site, md, back=0x40):
                 break
             window.insert(0, flow.insn[a])
         yield window, True
-    # When the decoded code before the jump doesn't hold the cmp, as when the decoding reached the
-    # jump from elsewhere, the bytes are read too, and what they give is marked as read from them.
+    # A flow may reach the jump from elsewhere and lack the cmp. The byte windows can still report
+    # what they find, with the same uncertainty as when there is no flow anchored by metadata.
     for start in range(1, back + 1):
         off = img.to_off(site - start)
         if off is None:
@@ -5070,11 +5077,11 @@ def cmd_case(img, args):
         extra = f", byte table 0x{r['indices']:08x}" if r["indices"] is not None else ""
         print(f"0x{r['site']:08x} case on {r['selector']} (0..{r['bound']}), jump table 0x{r['table']:08x}{extra}")
         if r["steps"] is None:
-            print("    the arithmetic on the selector before the cmp is unknown, since the function doesn't decode "
-                  "and the bytes before it read differently by where the decoding starts")
+            print("    the arithmetic on the selector before the cmp is unknown, since the function start or flow "
+                  "is unverified and the byte windows don't agree")
         elif r["steps"]:
             print(f"    selector after {'; '.join(r['steps'])}"
-                  + ("" if r["steps_checked"] else " (read from the bytes, since the function doesn't decode)"))
+                  + ("" if r["steps_checked"] else " (read from the bytes, since the function start or flow is unverified)"))
         groups = collections.defaultdict(list)
         for v, t in r["targets"].items():
             groups[t].append(v)

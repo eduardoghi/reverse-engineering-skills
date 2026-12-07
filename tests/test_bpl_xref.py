@@ -1144,7 +1144,7 @@ def build_frame(path, finalized, escaped=-0x30, rewrite=False):
     return {"site": site, "speak_d": funcs["SpeakD"]}
 
 
-def build_tables(path, pad=0x10, step=b"\x48"):
+def build_tables(path, pad=0x10, step=b"\x48", export_cases=False):
     """Write a fixture with the type info of an enumeration and of a subrange of it, and two
     case jumps, one through a single table and one through a byte table first. Returns the
     addresses the tests check. pad moves the code, and step is the instruction that changes the
@@ -1212,9 +1212,12 @@ def build_tables(path, pad=0x10, step=b"\x48"):
     label(ja_two, default_two)
 
     reloc = relocations(sorted(set(text.relocs + data.relocs)))
+    dirs = {5: (RELOC_RVA, len(reloc))}
+    if export_cases:
+        dirs[0] = exports(data, "tables.bpl", {"PlainCase": plain, "TwoLevelCase": two_level})
     write_pe(path, [(b".text", TEXT_RVA, bytes(text.buf), 0x60000020),
                     (b".data", DATA_RVA, bytes(data.buf), 0xC0000040),
-                    (b".reloc", RELOC_RVA, reloc, 0x42000040)], {5: (RELOC_RVA, len(reloc))}, dll=True)
+                    (b".reloc", RELOC_RVA, reloc, 0x42000040)], dirs, dll=True)
     return {"color": color, "warm": warm, "jmp_plain": jmp_plain, "one": one, "two": two,
             "default_plain": default_plain, "jmp_two": jmp_two, "first": first, "second": second,
             "default_two": default_two, "plain": plain, "two_level": two_level}
@@ -2311,7 +2314,9 @@ class TablesTest(unittest.TestCase):
         self.assertIn(f"above 2 -> 0x{self.addr['default_plain']:08x} (default)", out)
 
     def test_case_reads_the_byte_table_first(self):
-        code, out, err = run("case", self.path, f"{self.addr['jmp_two']:x}")
+        path = os.path.join(self.tmp.name, "two-level.bpl")
+        addr = build_tables(path, export_cases=True)
+        code, out, err = run("case", path, f"{addr['jmp_two']:x}")
         self.assertEqual(code, 0, err)
         self.assertIn("case on eax (0..3)", out)
         self.assertIn("byte table", out)
@@ -2333,21 +2338,44 @@ class TablesTest(unittest.TestCase):
         code, out, err = run("case", path, f"{self.addr['jmp_plain']:x}")
         self.assertEqual(code, 0, err)
         self.assertIn("case on eax (0..2)", out)
-        self.assertIn("selector after dec eax (read from the bytes, since the function doesn't decode)", out)
+        self.assertIn("selector after dec eax (read from the bytes, since the function start or flow is unverified)", out)
 
     def test_selector_arithmetic_of_a_function_that_stops_decoding_is_confirmed(self):
-        # A jmp ecx in a target of the table stops the decoding after it reached the jump, so the
-        # dec eax before it comes from the decoded code.
+        # The export anchors the flow even when a jmp ecx stops decoding after the case.
         path = os.path.join(self.tmp.name, "indirect.bpl")
-        with open(self.path, "rb") as source:
+        addr = build_tables(path, export_cases=True)
+        with open(path, "rb") as source:
             data = bytearray(source.read())
-        off = pefile.PE(data=bytes(data)).get_offset_from_rva(self.addr["one"] - IMAGE_BASE)
+        off = pefile.PE(data=bytes(data)).get_offset_from_rva(addr["one"] - IMAGE_BASE)
         data[off:off + 2] = b"\xff\xe1"
         with open(path, "wb") as output:
             output.write(data)
-        code, out, err = run("case", path, f"{self.addr['jmp_plain']:x}")
+        code, out, err = run("case", path, f"{addr['jmp_plain']:x}")
         self.assertEqual(code, 0, err)
         self.assertIn("selector after dec eax\n", out)
+
+    def test_case_does_not_trust_flow_from_a_prologue_inside_an_operand(self):
+        for default in (b"\xc3", b"\xff\xe2"):                # ret or jmp edx
+            with self.subTest(default=default.hex()):
+                path = os.path.join(self.tmp.name, "fake-prologue.bpl")
+                text = Section(TEXT_RVA)
+                text.put(b"\x90" * 17)
+                # The displacement and immediate of mov contain a fake prologue and dec eax.
+                text.put(bytes.fromhex("c7 80 90 55 8b ec 90 90 90 48"))
+                text.put(bytes.fromhex("83 f8 01 77 32"))
+                site = text.put(bytes.fromhex("ff 24 85"))
+                text.ptr(IMAGE_BASE + TEXT_RVA + 0x40)
+                text.pad_to(0x40)
+                text.ptr(IMAGE_BASE + TEXT_RVA + 0x50)
+                text.ptr(IMAGE_BASE + TEXT_RVA + 0x51)
+                text.pad_to(0x50)
+                text.put(b"\xc3\xc3" + default)
+                write_pe(path, [(b".text", TEXT_RVA, bytes(text.buf), 0x60000020)], {}, dll=True)
+                code, out, err = run("case", path, f"{site:x}")
+                self.assertEqual(code, 0, err)
+                self.assertIn("case on eax (0..1)", out)
+                self.assertIn("the arithmetic on the selector before the cmp is unknown", out)
+                self.assertNotIn("selector after dec eax", out)
 
     def test_selector_arithmetic_that_the_bytes_dont_settle_is_unknown(self):
         # Decoded from inside mov ecx, 0x48909090, its 0x48 reads as dec eax, and from the mov it doesn't.
