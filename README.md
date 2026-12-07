@@ -334,15 +334,23 @@ Loop back edges that depend on the active runtime loop and jumps through variabl
 static target in the listing.
 
 An AX header of `0x0360` can come from HSP 3.6 or 3.7. Automatic mode shows both interpretations
-when the mnemonic tables disagree. For example, `0x1e` is `resume` in 3.6 and `varprop` in 3.7.
-Use `--hsp-version 3.51`, `3.6` or `3.7` to select a table explicitly. Unknown tokens and invalid
-operand references are shown in the listing. A static target must start an instruction. The
-reader checks token widths, conditional displacements, statement boundaries, parentheses and
-mandatory operand positions in standard commands. Optional positions can use the runtime's
-defaults. A missing jump operand is an error. A supplied expression that the runtime evaluates
-as a label is displayed as a dynamic target. An incomplete known instruction ends the command
-with an error before printing a listing. A cut that leaves a legal instruction prefix can be
-indistinguishable if the AX section sizes are also rewritten. The operand rules follow the
+when the mnemonic tables disagree. For example, `0x1e` is `resume` in 3.6 and `varprop` in 3.7. Use
+`--hsp-version 3.51`, `3.6` or `3.7` to select a table explicitly. Automatic mode refuses other
+header versions. AX files with `0x0300` or `0x0301` headers, from releases before 3.5, can be
+disassembled with `--hsp-version 3.51`. The official AX and executables of HSP 3.32 and 3.4 tested
+this way decoded without unknown opcodes, but the 3.51 table is not verified against those releases.
+Unknown tokens and invalid operand references are shown in the listing. A static target must start
+an instruction. The reader checks token widths, conditional displacements and statement boundaries.
+A truncated token, an empty CS or a CS that doesn't start with an instruction ends the command with
+an error before printing a listing, because the token stream can't be framed. Within an instruction,
+the reader also checks parentheses, expressions and mandatory operand positions in standard
+commands. Optional positions can use the runtime's defaults. A problem there is marked on the
+instruction's row with `[problem: ...]`, the listing continues with the next instruction, and a
+warning gives the count. The official compilers accept a missing mandatory operand, which fails only
+if the runtime executes the instruction, so the reader doesn't decide whether the code is reachable.
+A supplied expression that the runtime evaluates as a label is displayed as a dynamic target. A cut
+that leaves a legal instruction prefix can be indistinguishable if the AX section sizes are also
+rewritten. The operand rules follow the
 [OpenHSP runtime](https://github.com/onitama/OpenHSP/blob/456fd2c8c20e8dd26eebfe1f00f1e6adeb64058b/src/hsp3/hsp3code.cpp).
 
 The compiler emits bytecode string literals through `PutDS`, which can convert them for a UTF-8

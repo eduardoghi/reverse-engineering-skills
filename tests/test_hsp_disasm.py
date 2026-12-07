@@ -246,11 +246,30 @@ class ReviewRegressions(ToolCase):
         self.assertEqual(err, "")
         self.assertIn("DLL 'é.dll' export 'é'", out)
 
-    def test_complete_tokens_can_form_incomplete_instructions(self):
+    def test_unframed_code_segments_fail_without_a_listing(self):
         ax = (DISASM / "3.7-flow.ax").read_bytes()
         for words, message in (
             ((), "AX has an empty CS segment"),
             ((0x0004, 1), "does not start with an instruction"),
+        ):
+            with self.subTest(words=words):
+                code, out, err = self.run_tool("disasm", self.write(with_code(ax, *words)))
+                self.assertEqual(code, 2)
+                self.assertEqual(out, "")
+                self.assertIn(message, err)
+
+    def assert_marked(self, data, message, *args):
+        """Check that the first instruction carries the problem and the listing goes on."""
+        code, out, err = self.run_tool("disasm", self.write(data), *args)
+        self.assertEqual(code, 0, err)
+        self.assertIn("operand problems, marked with [problem: ...] in the listing", err)
+        rows = out.splitlines()[2:]
+        self.assertRegex(rows[0], r"\[problem: [^]]*(" + message + r")")
+        return rows
+
+    def test_complete_tokens_can_form_incomplete_instructions(self):
+        ax = (DISASM / "3.7-flow.ax").read_bytes()
+        for words, message in (
             ((0x200f, 0), "incomplete CS expression"),
             ((0xa00b, 0, 0, 0, 0x200f, 0x10), "incomplete CS expression"),
             ((0x200b, 0, 0, 0x0004, 1, 0x0004, 2), "incomplete CS expression"),
@@ -263,12 +282,9 @@ class ReviewRegressions(ToolCase):
             ((0x200f, 0x0c, 0x0007, 0), "with missing operands"),
         ):
             with self.subTest(words=words):
-                code, out, err = self.run_tool("disasm", self.write(with_code(ax, *words)))
-                self.assertEqual(code, 2)
-                self.assertEqual(out, "")
-                self.assertIn(message, err)
+                self.assert_marked(with_code(ax, *words), message)
 
-    def test_missing_required_arguments_are_rejected(self):
+    def test_missing_required_arguments_are_marked(self):
         end = (0x200f, 0x10)
         ax = (DISASM / "3.7-flow.ax").read_bytes()
         for words in (
@@ -285,10 +301,12 @@ class ReviewRegressions(ToolCase):
             (0x2009, 0x02, *end),
         ):
             with self.subTest(words=words):
-                code, out, err = self.run_tool("disasm", self.write(with_code(ax, *words)), "--hsp-version", "3.7")
-                self.assertEqual(code, 2)
-                self.assertEqual(out, "")
-                self.assertRegex(err, "incomplete CS|missing operand|invalid CS jump operand")
+                rows = self.assert_marked(with_code(ax, *words),
+                                          "incomplete CS|missing operand|invalid CS jump operand",
+                                          "--hsp-version", "3.7")
+                if words[-2:] == end:
+                    self.assertTrue(rows[-1].endswith("end"))
+                    self.assertNotIn("[problem:", rows[-1])
 
     def test_runtime_defaults_and_dynamic_arguments(self):
         ax = (DISASM / "3.7-flow.ax").read_bytes()
@@ -312,8 +330,9 @@ class ReviewRegressions(ToolCase):
         self.assertEqual(code, 0, err)
         self.assertIn("[String literals]\ntext", out)
         self.assertIn("[Text candidates from DS]\nuntyped data", out)
-        code, _, _ = self.run_tool("disasm", path)
-        self.assertEqual(code, 2)
+        code, out, err = self.run_tool("disasm", path)
+        self.assertEqual(code, 0, err)
+        self.assertRegex(out, r"run \[problem: [^]]*missing operands \(argument 1\)\]")
 
     def test_script_rejects_truncated_token_before_overwriting_dump(self):
         path = self.write(with_code(script(), 0xa004, 1))
@@ -340,3 +359,53 @@ class ReviewRegressions(ToolCase):
         rows = [line.split(maxsplit=5) for line in out.splitlines()[2:]]
         self.assertEqual(rows[0], ["00000000", "2009", "0060", "EXTCMD", "statement", "unknown opcode 0x60"])
         self.assertEqual(rows[1], ["00000004", "1004", "0001", "INUM", "single", "1"])
+
+
+OPERANDS = FIXTURES / "disasm-operands"
+# Each compiled source holds one call inside if 0 { ... } that omits a mandatory operand.
+MISSING_OPERANDS = {
+    "bload-novar": ("bload", 2), "button-nolabel": ("button", 2), "chkbox-one": ("chkbox", 2),
+    "dim-none": ("dim", 1), "dirlist-novar": ("dirlist", 2), "dup-one": ("dup", 2),
+    "exist-none": ("exist", 1), "getstr-one": ("getstr", 2), "mesbox-none": ("mesbox", 1),
+    "newcom-none": ("newcom", 1), "notesel-none": ("notesel", 1), "poke-none": ("poke", 1),
+    "split-one": ("split", 2), "strrep-two": ("strrep", 3), "title-none": ("title", 1),
+}
+
+
+class OperandRegressions(ToolCase):
+    def test_operand_fixture_hashes(self):
+        manifest = json.loads((OPERANDS / "manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual(len(manifest["fixtures"]), 27)
+        for name, info in (manifest["inputs"] | manifest["fixtures"]).items():
+            with self.subTest(name=name):
+                data = (OPERANDS / name).read_bytes()
+                self.assertEqual(len(data), info["size"])
+                self.assertEqual(hashlib.sha256(data).hexdigest(), info["sha256"])
+
+    def test_compiled_calls_without_mandatory_operands_are_marked(self):
+        for name, (command, argument) in MISSING_OPERANDS.items():
+            with self.subTest(name=name):
+                code, out, err = self.run_tool("disasm", OPERANDS / f"{name}.ax", "--hsp-version", "3.6")
+                self.assertEqual(code, 0, err)
+                self.assertIn("1 instruction has operand problems", err)
+                rows = out.splitlines()[2:]
+                marked = [row for row in rows if "[problem:" in row]
+                self.assertEqual(len(marked), 1)
+                self.assertIn(f"{command} [problem: ", marked[0])
+                self.assertTrue(marked[0].endswith(f"with missing operands (argument {argument})]"))
+                # The conditional skips the call, and the instructions after it stay in the listing.
+                self.assertIn("if skip", rows[0])
+                following = [row for row in rows[rows.index(marked[0]) + 1:] if " statement " in row]
+                self.assertTrue(following[0].endswith("end"))
+                self.assertNotIn("[problem:", "\n".join(following))
+
+    def test_compiled_controls_have_no_marks(self):
+        controls = sorted(path for path in OPERANDS.glob("*.ax") if path.stem not in MISSING_OPERANDS)
+        self.assertEqual(len(controls), 12)
+        for path in controls:
+            with self.subTest(name=path.stem):
+                code, out, err = self.run_tool("disasm", path, "--hsp-version", "3.6")
+                self.assertEqual(code, 0, err)
+                self.assertEqual(err, "")
+                self.assertNotIn("[problem:", out)
+                self.assertNotIn("invalid", out)

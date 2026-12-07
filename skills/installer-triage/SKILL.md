@@ -248,7 +248,9 @@ hsp-unpack disasm 'kg/$TEMP/keygen.exe'
 A clean script report describes declared imports and text. The disassembly shows built-in commands such
 as `exec`, typed operands and static targets. Select the HSP version explicitly if an opcode has
 different meanings in 3.6 and 3.7. HGIMG4 and other extensions can use opcodes outside the
-standard mnemonic table. Run a keygen only in a disposable environment, with no network
+standard mnemonic table. A row marked `[problem: ...]` has an instruction with missing or malformed
+operands. The compiler accepts these, so the line can be dead code, but the rest of the listing is
+still complete. Run a keygen only in a disposable environment, with no network
 and no shared folders beyond an empty one for its output. A sandbox contains the program and proves nothing
 about it. One that notices the sandbox and stays quiet looks clean, so a quiet run isn't a reason to run it
 on the real machine. What matters is that only checked output leaves, such as a license file read as text.
