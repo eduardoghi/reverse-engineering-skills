@@ -937,8 +937,7 @@ def command_code(installer, args):
         except InnoError:
             pass  # Without a procedure table, leave the text visible.
         else:
-            if all(external or script.code_start <= offset <= len(code) - size
-                   for external, _, _, offset, size, _ in script.procs):
+            if script.has_valid_procedure_table():
                 interfaces = script.interface_declarations
     imports = {escape(declared_name(match)) for match in IMPORT.findall(code)}
     imports.update(escape(declared_name(code[start:end])) for start, end in interfaces)
@@ -955,6 +954,8 @@ def command_code(installer, args):
 
 
 IFPS_ID = b"IFPS"
+IFPS_MIN_BUILD, IFPS_MAX_BUILD = 12, 23
+IFPS_NO_MAIN = 0xFFFFFFFF
 IFPS_PROC_EXTERNAL, IFPS_PROC_EXPORTED, IFPS_PROC_ATTRIBUTES = 1, 2, 4
 IFPS_EXPORTED_TYPE = 0x80
 IFPS_LOCAL_BASE = 0x60000000
@@ -1016,6 +1017,19 @@ class Script:
         self.procs = [self._proc() for _ in range(counts[1])]
         self.variables = [self._variable() for _ in range(counts[2])]
         self.code_start = reader.pos
+
+    def has_valid_procedure_table(self):
+        """Check the procedure ranges and header as TPSExec.LoadData does in uPSRuntime.pas."""
+        if not IFPS_MIN_BUILD <= self.build <= IFPS_MAX_BUILD:
+            return False
+        if self.main != IFPS_NO_MAIN and not 0 <= self.main < len(self.procs):
+            return False
+        length = len(self.reader.data)
+        # Inno caps the decoded block below the signed 32-bit limit. A negative offset or size
+        # read as unsigned cannot fit in these ranges. Also keep bodies out of the metadata so
+        # a declaration cannot overlap bytes that may be a procedure's text.
+        return all(external or (self.code_start <= offset < length and 0 < size <= length - offset)
+                   for external, _, _, offset, size, _ in self.procs)
 
     def _name(self):
         return self.reader.take(self.reader.u32()).decode("latin1")

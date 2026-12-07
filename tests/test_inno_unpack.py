@@ -1434,6 +1434,50 @@ class Disassembly(ToolCase):
                 self.assertNotIn("[Imports]", out)
                 self.assertIn("[Strings]\nintf:.ABCD\n", out)
 
+    def test_code_uses_interface_declarations_only_with_valid_procedure_ranges(self):
+        declaration = b"intf:.ABCD\0"
+        template = ifps([], [("", declaration)], b"\x09", additional=[(b"NEXT", b"\x09")])
+        # Both bodies have one byte. Mutate the second record to check that one invalid procedure
+        # prevents the table from being used even when the other body is valid.
+        fields = template.index(b"NEXT") - 12
+        length = len(template)
+        cases = [
+            ("ends at EOF", length - 1, 1, True),
+            ("zero size", length - 1, 0, False),
+            ("empty at EOF", length, 0, False),
+            ("starts at EOF", length, 1, False),
+            ("starts past EOF", length + 1, 1, False),
+            ("ends past EOF", length - 1, 2, False),
+            ("negative offset", 0xFFFFFFFF, 1, False),
+            ("negative size", length - 1, 0xFFFFFFFF, False),
+            ("overlaps metadata", template.index(declaration), 1, False),
+        ]
+        for name, offset, size, valid in cases:
+            with self.subTest(name=name):
+                code = bytearray(template)
+                struct.pack_into("<II", code, fields, offset, size)
+                status, out, err = self.run_tool("code", self.write(build("7.1.1", code=bytes(code))))
+                self.assertEqual(status, 0, err)
+                if valid:
+                    self.assertIn("[Imports]\nintf:method 1145258561\n", out)
+                    self.assertNotIn("[Strings]", out)
+                else:
+                    self.assertNotIn("[Imports]", out)
+                    self.assertIn("[Strings]\nintf:.ABCD\n", out)
+
+    def test_code_checks_the_build_and_main_procedure_before_using_the_table(self):
+        template = ifps([], [("", b"intf:.ABCD\0")], b"\x09")
+        for build_number, main, valid in ((12, 1, True), (23, 0xFFFFFFFF, True),
+                                          (11, 1, False), (24, 1, False), (23, 2, False)):
+            with self.subTest(build=build_number, main=main):
+                code = bytearray(template)
+                struct.pack_into("<I", code, 4, build_number)
+                struct.pack_into("<I", code, 20, main)
+                status, out, err = self.run_tool("code", self.write(build("7.1.1", code=bytes(code))))
+                self.assertEqual(status, 0, err)
+                self.assertEqual("[Imports]\nintf:method 1145258561\n" in out, valid)
+                self.assertEqual("[Strings]\nintf:.ABCD\n" in out, not valid)
+
     def test_lists_what_the_script_can_reach(self):
         code, out, err = self.run_tool("disasm", self.write(build("7.1.1", code=self.compiled())))
         self.assertEqual(code, 0, err)
