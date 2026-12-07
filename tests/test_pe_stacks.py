@@ -109,6 +109,9 @@ class FramesTest(unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls):
+        # pefile keeps the file mapped until close(), and Windows can't delete an open file.
+        for img in {img for _, _, img in cls.ranges}:
+            img.pe.close()
         cls.tmp.cleanup()
 
     def frames(self, ip, *words):
