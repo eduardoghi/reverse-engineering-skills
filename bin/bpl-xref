@@ -113,7 +113,6 @@ class Image:
         self.vmt = VMT_LAYOUTS["Delphi 2 to 2007"]  # replaced once classes() has scanned the file
         self._vmt_marks = None
         self._starts = None
-        self._intf_marks = None
         self._iat = None
         self._strings = None
         self._records = None
@@ -614,39 +613,39 @@ class Image:
 
         The compiler lays the tables the VMT header points at (interfaces, automation, init,
         type info, fields, methods, dynamic methods, name) and the next class after the slots,
-        so the end is the nearest of them at or above the VMT. A class without virtual methods
-        of its own or inherited past TObject's ends at its VMT.
+        so the end is the nearest of them at or above the VMT, or of the method tables of the
+        interfaces, which don't overlap a VMT either. A class without virtual methods of its own
+        or inherited past TObject's ends at its VMT.
         """
+        marks = self.structure_marks()
+        i = bisect.bisect_left(marks, vmt)
+        return marks[i] if i < len(marks) else None
+
+    def structure_marks(self):
+        """Sorted starts of the structures the classes point at: the start of each class, the
+        tables its VMT header points at, its interface table and the method table of each
+        interface. Structures don't overlap, so each one bounds the table before it."""
         if self._vmt_marks is None:
-            classes = self.classes()
             marks = set()
-            for va in classes:
+            for va in self.classes():
                 marks.add(va + self.vmt["self"])
                 for field in range(self.vmt["intf"], self.vmt["name"] + 4, 4):
                     if pointer := self.read_u32(va + field):
                         marks.add(pointer)
-            self._vmt_marks = sorted(marks)
-        i = bisect.bisect_left(self._vmt_marks, vmt)
-        return self._vmt_marks[i] if i < len(self._vmt_marks) else None
-
-    def method_table_end(self, methods):
-        """Where the method table of an interface at methods ends, or None when that isn't known.
-        The table holds no count, but the compiler lays the tables of the interfaces and the
-        interface tables of the classes one after another, so the next of them bounds it."""
-        if self._intf_marks is None:
-            marks = set()
-            for vmt in self.classes():
-                table = self.read_u32(vmt + self.vmt["intf"])
+                table = self.read_u32(va + self.vmt["intf"])
                 count = self.read_u32(table) if table else None
-                if not count or count >= 64:
-                    continue
-                marks.add(table)
-                for e in range(count):
+                for e in range(count if count and count < 64 else 0):
                     if pointer := self.read_u32(table + 4 + e * 28 + 16):
                         marks.add(pointer)
-            self._intf_marks = sorted(marks)
-        i = bisect.bisect_right(self._intf_marks, methods)
-        return self._intf_marks[i] if i < len(self._intf_marks) else None
+            self._vmt_marks = sorted(marks)
+        return self._vmt_marks
+
+    def method_table_end(self, methods):
+        """Where the method table of an interface at methods ends, or None when no known structure
+        follows it. The table holds no count, so the next structure is the only bound."""
+        marks = self.structure_marks()
+        i = bisect.bisect_right(marks, methods)
+        return marks[i] if i < len(marks) else None
 
     def vmt_slot(self, vmt, offset):
         """The method in the virtual slot at offset of a class, or None past its last slot. TObject's
@@ -1838,6 +1837,9 @@ class Flow:
         if op.type != self.X.X86_OP_MEM or op.mem.base or not op.mem.index or op.mem.scale != 4:
             return None
         idx = REG32.get(x.reg_name(op.mem.index))
+        if idx is None:
+            # An index that isn't one of the 32-bit registers a case uses isn't a case table.
+            return None
         bound, jcc, slots_from = None, None, None
         for y in reversed(recent[:-1]):
             ops = y.operands
@@ -2904,6 +2906,18 @@ def global_class(img, slot, images):
 POINTER_ANALYSIS = [0]
 
 
+def flow_from(img, start):
+    """The Flow decoded from start, kept in FLOWS, with its error if it has one."""
+    key = (id(img), start)
+    if key in FLOWS:
+        FLOWS.move_to_end(key)
+    else:
+        FLOWS[key] = Flow(img, start)
+        while len(FLOWS) > FLOW_CACHE:
+            FLOWS.popitem(last=False)
+    return FLOWS[key]
+
+
 def function_flow(img, site, start=None):
     """The Flow of the function that holds site, or a string with the reason there is none. It
     tries start, the export before site and the nearest prologue."""
@@ -2930,15 +2944,7 @@ def function_flow(img, site, start=None):
                 break
     why = "no function start before this address"
 
-    def attempt(s):
-        key = (id(img), s)
-        if key in FLOWS:
-            FLOWS.move_to_end(key)
-        else:
-            FLOWS[key] = Flow(img, s)
-            while len(FLOWS) > FLOW_CACHE:
-                FLOWS.popitem(last=False)
-        return FLOWS[key]
+    attempt = lambda s: flow_from(img, s)
 
     for s in dict.fromkeys(tries):
         flow = attempt(s)
@@ -4718,6 +4724,10 @@ def interface_stub(img, md, stub):
     return None
 
 
+# The label of a slot read from a table whose end no known structure marks, which can be past it.
+UNBOUNDED = ", end of the table unknown"
+
+
 def slot_targets(img, md, offset, wanted, vmt=True, imt=True):
     """(target, class, table) for the VMT slot and the interface table slots at offset in each
     class, when wanted(class, table, GUID) accepts them. The VMT slot of a class counts only up
@@ -4730,7 +4740,7 @@ def slot_targets(img, md, offset, wanted, vmt=True, imt=True):
         if vmt and wanted(name, "VMT", None):
             target = img.vmt_slot(va, offset)
             if target:
-                out.append((target, name, "VMT"))
+                out.append((target, name, "VMT" + ("" if img.vmt_end(va) is not None else UNBOUNDED)))
         if not imt:
             continue
         table = img.read_u32(va + img.vmt["intf"])
@@ -4751,12 +4761,13 @@ def slot_targets(img, md, offset, wanted, vmt=True, imt=True):
             if not stub or not img.in_code(stub):
                 continue
             calls = interface_stub(img, md, stub)
+            open_end = "" if end is not None else UNBOUNDED
             if calls is None:
-                out.append((stub, name, "interface stub"))
+                out.append((stub, name, "interface stub" + open_end))
             elif calls[0] == "method":
-                out.append((calls[1], name, "interface"))
+                out.append((calls[1], name, "interface" + open_end))
             else:
-                out.append((calls, name, "interface"))
+                out.append(((calls[0], calls[1], open_end), name, "interface"))
     return out
 
 
@@ -4861,18 +4872,20 @@ def vcall(img, others, site, md=None):
     for im in images:
         for target, cls, table in slot_targets(im, md, result["offset"], wanted, vmt, imt):
             if isinstance(target, tuple):
-                dispatch.add((cls, target[1]))
+                dispatch.add((cls, target[1], target[2]))
             else:
                 targets.append((target, module_of(im), cls, table, im.export_name(target) or ""))
     # A stub that calls through the VMT reaches the method of the class that implements the
     # interface or of any subclass, which can override it.
     for im in images:
         for va, name in im.classes().items():
-            for cls, slot in dispatch:
+            for cls, slot, open_end in dispatch:
                 if name == cls or descends(name, cls, parents):
                     target = im.vmt_slot(va, slot)
                     if target:
-                        targets.append((target, module_of(im), name, f"interface, VMT {slot:+#x} of {cls}",
+                        if im.vmt_end(va) is None:
+                            open_end = UNBOUNDED
+                        targets.append((target, module_of(im), name, f"interface, VMT {slot:+#x} of {cls}{open_end}",
                                         im.export_name(target) or ""))
     result["targets"] = sorted(set(targets))
     return result
@@ -4940,13 +4953,21 @@ def cmd_enum(img, args):
 
 def case_windows(img, site, md, back=0x40):
     """Candidate runs of the instructions right before site, each ending with site itself, with
-    whether the run comes from the decoded function. The
+    whether the run comes from the decoded function, which comes first. The
     one from the decoded function comes first, since bytes read in a straight line from an
     earlier address can be another case's jump table and swallow the real cmp. It stops where
     the decoded code isn't contiguous. When the function doesn't decode, the bytes up to back
     before site are decoded from each start that falls on site, the nearest first, since a
     farther start has more room to begin in data."""
     flow = function_flow(img, site)
+    if isinstance(flow, str):
+        # A function whose decoding stopped at a jump through a register it can't follow still
+        # decoded, from its start and along its jumps, the code it reached before that.
+        starts = img.function_starts()
+        i = bisect.bisect_right(starts, site) - 1
+        flow = next((f for start in starts[max(i - 3, 0):i + 1][::-1] if site - start < FLOW_LIMIT
+                     and (f := flow_from(img, start)).error and f.error.startswith("indirect jump at")
+                     and site in f.insn), flow)
     if not isinstance(flow, str) and site in flow.insn:
         order = sorted(a for a in flow.insn if site - back <= a <= site)
         window = [flow.insn[site]]
@@ -4955,7 +4976,8 @@ def case_windows(img, site, md, back=0x40):
                 break
             window.insert(0, flow.insn[a])
         yield window, True
-        return
+    # When the decoded code before the jump doesn't hold the cmp, as when the decoding reached the
+    # jump from elsewhere, the bytes are read too, and what they give is marked as read from them.
     for start in range(1, back + 1):
         off = img.to_off(site - start)
         if off is None:
@@ -4983,15 +5005,15 @@ def case_map(img, site, md=None):
         found.append(result)
     if not found:
         return result or {"error": f"no jump at 0x{site:08x}"}
-    # The nearest straight-line run that holds a cmp and a ja gives the bounds. Runs from
-    # farther starts fall into step with the real instructions before that cmp, so the
-    # arithmetic on the selector is the one most of the runs that agree on the bounds decode,
-    # and a near run that starts at the cmp itself doesn't drop it.
+    # The nearest straight-line run that holds a cmp and a ja gives the bounds. What comes before
+    # that cmp depends on where the decoding starts, since it can start inside an instruction, and
+    # nothing here shows where one starts. The arithmetic on the selector is given only when every
+    # run that decodes something before the cmp reads the same, and it is still only read from the
+    # bytes. Otherwise it is unknown.
     key = lambda r: (r["cmp"], r["selector"], r["bound"], r["default"], r["indices"])
-    agreeing = [r for r in found if key(r) == key(found[0])]
-    votes = collections.Counter(tuple(r["steps"]) for r in agreeing)
-    best = max(votes, key=lambda steps: (votes[steps], len(steps)))
-    return dict(found[0], steps=list(best))
+    before = {tuple(r["steps"]) for r in found if key(r) == key(found[0]) and r["window"][0].address < r["cmp"]}
+    steps = list(before.pop()) if len(before) == 1 else None
+    return dict(found[0], steps=steps, steps_checked=False)
 
 
 def case_in_window(img, site, window):
@@ -5034,7 +5056,8 @@ def case_in_window(img, site, window):
         slots = list(range(bound + 1))
     targets = {v: img.read_u32(table + 4 * s) for v, s in enumerate(slots)}
     return {"site": site, "selector": selector, "bound": bound, "default": default, "table": table,
-            "indices": indices, "targets": targets, "steps": list(reversed(steps)), "cmp": window[at].address}
+            "indices": indices, "targets": targets, "steps": list(reversed(steps)), "cmp": window[at].address,
+            "steps_checked": True, "window": window}
 
 
 def cmd_case(img, args):
@@ -5046,8 +5069,12 @@ def cmd_case(img, args):
             continue
         extra = f", byte table 0x{r['indices']:08x}" if r["indices"] is not None else ""
         print(f"0x{r['site']:08x} case on {r['selector']} (0..{r['bound']}), jump table 0x{r['table']:08x}{extra}")
-        if r["steps"]:
-            print(f"    selector after {'; '.join(r['steps'])}")
+        if r["steps"] is None:
+            print("    the arithmetic on the selector before the cmp is unknown, since the function doesn't decode "
+                  "and the bytes before it read differently by where the decoding starts")
+        elif r["steps"]:
+            print(f"    selector after {'; '.join(r['steps'])}"
+                  + ("" if r["steps_checked"] else " (read from the bytes, since the function doesn't decode)"))
         groups = collections.defaultdict(list)
         for v, t in r["targets"].items():
             groups[t].append(v)

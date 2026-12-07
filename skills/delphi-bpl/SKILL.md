@@ -165,7 +165,9 @@ Read only the file that matches the problem. Each one is self-contained.
    A VMT slot counts only up to the last slot of the class, which ends where the next table the
    VMT header points at or the next class begins. An interface stub that calls a virtual method
    through the VMT lists that method in the class and in every subclass, as `interface, VMT +0x38
-   of TComponent`. A stub of any other shape is listed by its own address as `interface stub`.
+   of TComponent`. A stub of any other shape is listed by its own address as `interface stub`. A
+   slot read from a table that no known structure follows can lie past its end, and its target
+   is marked `end of the table unknown`.
 
    A field of a record the function gets by reference, a parameter that every caller fills with the
    address of one of its own locals (`lea eax, [ebp - X]`), holds what that local holds in each
@@ -378,7 +380,11 @@ with a literal can be read statically wherever a method reads it.
   cases.
 - **Two-level case.** When the values are sparse, the compiler maps the value through a byte table
   first (`mov al, byte [eax + bytes]`) and then jumps through the address table. `bpl-xref case
-  FILE ADDR` reads both tables and groups the values by target.
+  FILE ADDR` reads both tables and groups the values by target. It reads the instructions before
+  the jump from the decoded function. When the function doesn't decode as far as the jump, the
+  arithmetic on the selector is read from the bytes and said to be, or called unknown when the
+  bytes read differently by where the decoding starts, since an immediate can hold bytes that read
+  as `dec eax`.
 - **Enumerations.** A `case` or `cmp` on a small number usually tests an enumeration. `bpl-xref enum
   FILE TType` prints the names of its values from the type info.
 - **A value chosen in a `case` and passed on.** Code often assigns a literal to a local in each branch

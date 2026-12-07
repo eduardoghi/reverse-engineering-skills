@@ -1461,6 +1461,59 @@ def build_audit(path, pad=0x10, third_call="a"):
     return a
 
 
+
+def build_unsure(path):
+    """Write a fixture where what the tool reads has no evidence of its bounds, and return the
+    addresses the tests check. A case jump follows mov ecx, 0x48909090 at the start of the code,
+    with no function start, so the 0x48 of the immediate reads as dec eax from starts inside the
+    mov. TOpen implements two interfaces, the method table of the second sits after every other
+    structure, and a code pointer follows its four slots."""
+    text, data = Section(TEXT_RVA), Section(DATA_RVA)
+    text.put(b"\xb9\x90\x90\x90\x48\x83\xf8\x01\x77\x00")    # mov ecx, 0x48909090; cmp eax, 1; ja
+    ja = len(text.buf) - 1
+    a = {"case": text.put(b"\xff\x24\x85")}
+    disp = text.ptr(0)
+    table = text.va
+    text.ptr(0)
+    text.ptr(0)
+    one = text.put(b"\x90")
+    default = text.put(b"\xc3")
+    for k in range(2):
+        struct.pack_into("<I", text.buf, table - IMAGE_BASE - TEXT_RVA + 4 * k, one)
+    struct.pack_into("<I", text.buf, disp - IMAGE_BASE - TEXT_RVA, table)
+    text.buf[ja] = (default - (IMAGE_BASE + TEXT_RVA + ja + 1)) & 0xFF
+    for key in ("method_a", "method_b", "fourth_b", "beyond"):
+        text.align(16, b"\xcc")
+        a[key] = text.put(b"\x31\xc0\xc3")                          # xor eax, eax; ret
+    text.align(16, b"\xcc")
+    a["site"] = text.put(b"\x55\x8b\xec\x8b\x10\xff\x52\x10\x5d\xc3") + 5   # call [edx + 0x10]
+    first = text.va
+    for _ in range(3):
+        text.ptr(a["method_a"])
+    intf = text.u32(2)
+    text.put(b"A" * 16)
+    text.ptr(first)
+    text.u32(8)
+    text.u32(0)
+    text.put(b"B" * 16)
+    second_slot = text.ptr(0)
+    text.u32(12)
+    text.u32(0)
+    vmt(text, "TOpen", intf_table=intf)
+    text.align()
+    second = text.va
+    for key in ("method_b", "method_b", "method_b", "fourth_b", "beyond"):
+        text.ptr(a[key])
+    struct.pack_into("<I", text.buf, second_slot - IMAGE_BASE - TEXT_RVA, second)
+    names = {"@Uopen@TOpen@" + key + "$qqrv": a[key] for key in ("method_a", "method_b", "fourth_b", "beyond")}
+    names["@Uopen@Caller$qqrv"] = a["site"] - 5
+    ex = exports(data, "open.bpl", names)
+    reloc = relocations(sorted(set(text.relocs + data.relocs)))
+    write_pe(path, [(b".text", TEXT_RVA, bytes(text.buf), 0x60000020), (b".data", DATA_RVA, bytes(data.buf), 0xC0000040),
+                    (b".reloc", RELOC_RVA, reloc, 0x42000040)], {0: ex, 5: (RELOC_RVA, len(reloc))}, dll=True)
+    return a
+
+
 def patch(path, edit):
     """Change a built file in place. edit(pe, data) gets the parsed file and a bytearray of it."""
     pe = pefile.PE(path)
@@ -2280,7 +2333,32 @@ class TablesTest(unittest.TestCase):
         code, out, err = run("case", path, f"{self.addr['jmp_plain']:x}")
         self.assertEqual(code, 0, err)
         self.assertIn("case on eax (0..2)", out)
-        self.assertIn("selector after dec eax", out)
+        self.assertIn("selector after dec eax (read from the bytes, since the function doesn't decode)", out)
+
+    def test_selector_arithmetic_of_a_function_that_stops_decoding_is_confirmed(self):
+        # A jmp ecx in a target of the table stops the decoding after it reached the jump, so the
+        # dec eax before it comes from the decoded code.
+        path = os.path.join(self.tmp.name, "indirect.bpl")
+        with open(self.path, "rb") as source:
+            data = bytearray(source.read())
+        off = pefile.PE(data=bytes(data)).get_offset_from_rva(self.addr["one"] - IMAGE_BASE)
+        data[off:off + 2] = b"\xff\xe1"
+        with open(path, "wb") as output:
+            output.write(data)
+        code, out, err = run("case", path, f"{self.addr['jmp_plain']:x}")
+        self.assertEqual(code, 0, err)
+        self.assertIn("selector after dec eax\n", out)
+
+    def test_selector_arithmetic_that_the_bytes_dont_settle_is_unknown(self):
+        # Decoded from inside mov ecx, 0x48909090, its 0x48 reads as dec eax, and from the mov it doesn't.
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "unsure.bpl")
+            addr = build_unsure(path)
+            code, out, err = run("case", path, f"{addr['case']:x}")
+        self.assertEqual(code, 0, err)
+        self.assertIn("case on eax (0..1)", out)
+        self.assertIn("the arithmetic on the selector before the cmp is unknown", out)
+        self.assertNotIn("selector after", out)
 
     def test_case_rejects_an_address_that_is_not_a_table_jump(self):
         code, out, _ = run("case", self.path, f"{self.addr['plain']:x}")
@@ -2336,6 +2414,17 @@ class CompilerLayoutTest(unittest.TestCase):
         # The first table of TTwo has three methods, so +0xC of it is the first of the next table.
         _, targets = self.vcall("site_slotc")
         self.assertEqual({t[0] for t in targets if t[2] == "interface"}, {self.addr["fourth_b"]})
+
+    def test_slot_of_a_table_whose_end_is_unknown_says_so(self):
+        # Every target comes from a table whose end is known or carries that it isn't, and the
+        # method table of an interface bounds the VMT before it.
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "open.bpl")
+            addr = build_unsure(path)
+            code, out, err = run("vcall", path, f"{addr['site']:x}", "--json")
+        self.assertEqual(code, 0, err)
+        targets = {t[0]: t[3] for t in json.loads(out)[0]["targets"]}
+        self.assertEqual(targets, {addr["beyond"]: "interface stub, end of the table unknown"})
 
     def test_block_a_function_jumps_into_is_part_of_it(self):
         # A relocated pointer to the block says nothing about where a function starts.
