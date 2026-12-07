@@ -289,11 +289,29 @@ class KismetTraceTest(unittest.TestCase):
             "   [55] end",
             "  -- branch from 60",
             "     (continues as already shown at 40)",
-            "     [55] pop -> 80, pushed on this path",
+            "     [55] pop -> 80, from this path's flow stack",
             "     [80] PrintString('cleanup')",
             "     [95] end",
             "",
         ]))
+
+    def test_follow_shows_where_a_path_resumes_in_code_already_shown(self):
+        # When bFlag is false the path pushes 60 instead of 50, so it runs Log('B') without Log('A').
+        exports = [{"Type": "Function", "Name": UBER, "ScriptBytecode": [
+            at(0, {"Token": "EX_JumpIfNot", "CodeOffset": 20, "BooleanExpression": var("bFlag")}),
+            at(5, {"Token": "EX_PushExecutionFlow", "PushingAddress": 50}),
+            at(10, {"Token": "EX_Jump", "CodeOffset": 40}),
+            at(20, {"Token": "EX_PushExecutionFlow", "PushingAddress": 60}),
+            at(25, {"Token": "EX_Jump", "CodeOffset": 40}),
+            at(40, {"Token": "EX_PopExecutionFlow"}),
+            at(50, call("Log", string("A"))),
+            at(55, {"Token": "EX_Jump", "CodeOffset": 60}),
+            at(60, call("Log", string("B"))),
+            at(65, {"Token": "EX_Return", "Expression": {"Token": "EX_Nothing"}}),
+        ]}, stub("OnHit", 0)]
+        out = self.ok("follow", self.write("resume.json", exports), "OnHit")
+        self.assertIn("  -- branch from 20\n     (continues as already shown at 40)\n"
+                      "     [40] pop -> 60, from this path's flow stack\n     (continues as already shown at 60)\n", out)
 
     def test_ubergraph_without_bytecode(self):
         # CUE4Parse leaves out the bytecode of a function it fails to read.

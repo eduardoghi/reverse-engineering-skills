@@ -391,8 +391,10 @@ def cmd_follow(script, args):
                     if not stack:
                         say("end")
                         break
-                    if rejoined and stack[-1] not in printed:
-                        lines.append(f"{pad}   [{pc}] pop -> {safe(repr(stack[-1]))}, pushed on this path")
+                    if rejoined:
+                        # Where this path resumes can differ from what was shown, even when that
+                        # code was shown too, so the resume is always printed.
+                        lines.append(f"{pad}   [{pc}] pop -> {safe(repr(stack[-1]))}, from this path's flow stack")
                         rejoined = False
                     pc, stack = stack[-1], stack[:-1]
                     continue
@@ -456,7 +458,7 @@ def main():
                                    "`if not (...)` is printed afterwards as its own branch, and the point "
                                    "where a latent action such as Delay resumes as a later path. A "
                                    "statement already printed is not repeated, and a path that reaches "
-                                   "one goes on with what it pushed on the flow stack.")
+                                   "one goes on with what its flow stack holds.")
     common(p)
     p.add_argument("events", nargs="+", metavar="event", help="event name, part of one, or an offset")
     p.set_defaults(func=cmd_follow)

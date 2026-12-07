@@ -134,8 +134,9 @@ switch (cmd)
    reading `list` from top to bottom doesn't work. Start from the event that matters and `follow` it.
    Each `if not (...)` prints its target as its own branch afterwards, and a latent action such as
    `Delay` or `Wait` prints where the event resumes later. Statements already shown are not repeated,
-   but a path that reaches them still carries what it pushed on the flow stack. `pop -> N, pushed on
-   this path` marks where it leaves the code already shown to run what it pushed.
+   but a path that reaches them still carries its own flow stack. `pop -> N, from this path's flow
+   stack` marks where it resumes, even when the code there was shown too, since that is where two
+   paths through the same code differ.
    `--hide` takes a regular expression for bookkeeping that repeats everywhere, such as the arrays
    behind a project's own DoOnce macros. Check what a pattern hides before trusting the output,
    because a broad one can drop the call you are looking for.
