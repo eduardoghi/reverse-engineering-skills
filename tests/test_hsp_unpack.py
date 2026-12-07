@@ -227,6 +227,16 @@ class Commands(ToolCase):
         self.assertEqual(sorted(os.listdir(target)), ["plain.txt", "secret.bin.encrypted", "start.ax"])
         self.assertIn("secret.bin is encrypted with #epack and was written as stored", out)
 
+    def test_encrypted_file_is_named_where_it_was_written(self):
+        # A plain file already takes the name with the suffix, so the encrypted one gets another.
+        data = program([("x.encrypted", b"plain"), ("x", b"packed")], encrypted=["x"])
+        target = os.path.join(self.folder.name, "out")
+        code, out, err = self.run_tool("extract", self.write(data), target)
+        self.assertEqual(code, 0, err)
+        self.assertIn("x is encrypted with #epack and was written as stored, as x.encrypted~2", out)
+        with open(os.path.join(target, "x.encrypted~2"), "rb") as source:
+            self.assertEqual(source.read(), b"packed")
+
     def test_control_characters_are_escaped(self):
         plain = script(strings=["red\x1b[31m"])
         code, out, err = self.run_tool("script", self.write(program([("start.ax", plain)])))

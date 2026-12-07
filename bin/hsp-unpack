@@ -235,13 +235,14 @@ def command_extract(data, args):
         elif entry.encrypted:
             # The bytes aren't the file, so its name mustn't make them look like it.
             name += ENCRYPTED_SUFFIX
-            encrypted.append(entry.name)
-        with open(os.path.join(args.dir, unique_name(name, taken)), "wb") as output:
+        written = unique_name(name, taken)
+        if entry.encrypted and not entry.name.lower().endswith(".ax"):
+            encrypted.append((entry.name, written))
+        with open(os.path.join(args.dir, written), "wb") as output:
             output.write(blob)
     print(f"{len(entries)} files written to {escape(args.dir)}")
-    for name in encrypted:
-        print(f"{escape(name)} is encrypted with #epack and was written as stored, as {escape(safe_name(name))}"
-              f"{ENCRYPTED_SUFFIX}")
+    for name, written in encrypted:
+        print(f"{escape(name)} is encrypted with #epack and was written as stored, as {escape(written)}")
 
 
 def main():
