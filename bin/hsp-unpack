@@ -143,10 +143,10 @@ def decode_script(blob):
     raise HspError("start.ax doesn't decode to an HSP3 script with this transform")
 
 
-def choose_encoding(fragments, utf8_hint):
+def choose_encoding(candidates, utf8_hint):
     """Choose an encoding for the report and describe any uncertainty."""
     preferred = "utf-8" if utf8_hint else "cp932"
-    non_ascii = [item for item in fragments if not item.isascii()]
+    non_ascii = [item for item in candidates if not item.isascii()]
     if not non_ascii:
         return preferred, None
 
@@ -183,11 +183,11 @@ class Script:
         self.iids = self._read_iids()
         self._validate_records()
         self._validate_extra_options()
-        self.fragments = self._text_fragments()
+        self.text_candidates = self._text_candidates()
         self.encoding, self.encoding_warning = encoding, None
         if encoding == "auto":
             utf8_hint = bool(boot & BOOTOPT_UTF8) or runtime_name in UTF8_RUNTIMES
-            self.encoding, self.encoding_warning = choose_encoding(self.fragments, utf8_hint)
+            self.encoding, self.encoding_warning = choose_encoding(self.text_candidates, utf8_hint)
 
     def _read_sections(self):
         if len(self.data) < HEADER_SIZE or not self.data.startswith(SCRIPT_ID):
@@ -391,16 +391,16 @@ class Script:
         return [(flag, self.text(library, "plug-in library"), self.text(function, "plug-in function"))
                 for flag, _, library, function, _ in self.plugin_records]
 
-    def _text_fragments(self):
+    def _text_candidates(self):
         segment = bytearray(self.segment) if self.iids else self.segment
         for iid in self.iids:
             # An IID can be followed immediately by a string in DS.
             segment[iid:iid + IID_SIZE] = bytes(IID_SIZE)
-        return segment.split(b"\0")
+        return [item for item in segment.split(b"\0") if len(item) >= 4]
 
     def strings(self):
         """Return text candidates from DS, which also contains binary values."""
-        return [item.decode(self.encoding, "replace") for item in self.fragments if len(item) >= 4]
+        return [item.decode(self.encoding, "replace") for item in self.text_candidates]
 
 
 def script_entry(entries):

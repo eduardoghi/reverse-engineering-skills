@@ -366,6 +366,28 @@ class Commands(ToolCase):
         self.assertIn(raw.decode("cp932"), out.splitlines())
         self.assertEqual(err, "")
 
+    def test_auto_ignores_binary_fragments_excluded_from_the_report(self):
+        # HSP 3.7 stored this UTF-8 string next to a double in DS.
+        raw = "éé".encode("utf-8")
+        number = bytes.fromhex("a6 00 00 00 00 00 00 44")
+        data = bytearray(script(strings=["text", "1234567"]))
+        offset = data.index(b"text\0" + b"1234567\0")
+        replacement = raw + b"\0" + number
+        data[offset:offset + len(replacement)] = replacement
+        struct.pack_into("<I", data, 88, 0x20000)
+
+        path = self.write(data)
+        code, out, err = self.run_tool("script", path)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(out.split("[Text candidates from DS]\n", 1)[1].splitlines(), ["éé"])
+        self.assertIn("ambiguous AX encoding", err)
+        self.assertIn("Using utf-8", err)
+
+        code, out, err = self.run_tool("script", path, "--encoding", "cp932")
+        self.assertEqual(code, 0, err)
+        self.assertIn(raw.decode("cp932"), out.splitlines())
+        self.assertEqual(err, "")
+
     def test_auto_warns_if_neither_encoding_fits_all_fragments(self):
         data = script(strings=["text"]).replace(b"text\0", b"\x810xx\0")
         code, out, err = self.run_tool("script", self.write(data))

@@ -298,7 +298,8 @@ hsp-unpack script start.ax --encoding utf-8
 hsp-unpack extract keygen.exe /tmp/keygen-files
 ```
 
-For `script`, `--encoding auto` checks the DS text candidates against both CP932 and UTF-8.
+For `script`, `--encoding auto` checks the same DS text candidates that the report lists against
+both CP932 and UTF-8.
 If only one encoding fits, it uses that encoding and warns if this contradicts a UTF-8 hint.
 If both fit non-ASCII bytes, it warns about the ambiguity and prefers UTF-8 when the AX boot
 flag or the standard `hsp3utf` runtime suggests it. Otherwise it prefers CP932. Pure ASCII
@@ -308,11 +309,13 @@ or can disagree with how the compiler wrote the strings. Force the display encod
 `--encoding cp932` or `--encoding utf-8`. `--dump` writes the decoded AX bytes after validation,
 independent of the display encoding.
 
-`[Text candidates from DS]` lists byte sequences separated by NULs after excluding registered
-binary IIDs. A number or other binary data can appear on its own or run into a neighboring string.
-The disassembler will resolve text through typed references. The COM report labels a valid braced
-GUID as a CLSID and reports other class strings as ProgID candidates, following the runtime's lookup
-order. The report does not resolve the Windows registry.
+`[Text candidates from DS]` lists NUL-separated byte sequences of at least four bytes after
+excluding registered binary IIDs. Binary data that meets this threshold can appear on its own or
+run into a neighboring string and influence the encoding choice. Automatic detection remains
+heuristic until the disassembler can resolve text through typed references.
+
+The COM report labels a valid braced GUID as a CLSID and reports other class strings as ProgID
+candidates, following the runtime's lookup order. The report does not resolve the Windows registry.
 
 AX validation covers the DSINDEX and VARFIX records emitted by the official HSP 3.6 and 3.7
 compilers. Other EXOPT tags are rejected. OpenHSP 3.6 builds targeting native Linux x86-64 can
