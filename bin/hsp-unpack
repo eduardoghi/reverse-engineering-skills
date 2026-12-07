@@ -91,10 +91,32 @@ TYPE_MASK = 0x0fff
 SINGLE, STATEMENT, ARGUMENT, WIDE = 0x1000, 0x2000, 0x4000, 0x8000
 TOKEN_FLAGS = ((SINGLE, "single"), (STATEMENT, "statement"), (ARGUMENT, "argument"), (WIDE, "wide"))
 OPERAND_ONLY = {MARK, STRING, DNUM, INUM, XLABEL, LABEL, EXTSYSVAR, INTFUNC, SYSVAR}
-# Minimum encoded arguments for core operations whose runtime requires a variable or a label.
-CORE_REQUIRED_ARGUMENTS = {0x03: 1, 0x04: 1, 0x06: 1, 0x09: 1, 0x0a: 1, 0x0b: 1,
-                           0x0d: 1, 0x0e: 2, 0x0f: 3, 0x12: 2, 0x14: 1, 0x16: 1,
-                           0x18: 4, 0x1a: 1, 0x1d: 2}
+# Required operand positions from the OpenHSP statement handlers. Positions absent
+# from a signature may use runtime defaults. See the notices in hsp-opcodes.tsv.
+REQUIRED_OPERANDS = {
+    **dict.fromkeys(("goto", "gosub", "break", "repeat", "continue", "dim", "sdim", "foreach",
+                     "delmod", "mref", "run", "mcall", "varprop", "strexchange"), (0,)),
+    **dict.fromkeys(("foreach-check", "dimtype", "dup", "newmod", "newlab"), (0, 1)),
+    "dupptr": (0, 1, 2), "exgoto": (0, 3),
+    **dict.fromkeys(("onexit", "onerror", "onkey", "onclick", "oncmd", "exist", "delete",
+                     "mkdir", "chdir", "memfile", "poke", "wpoke", "lpoke", "chdpm", "memexpand",
+                     "memset", "notesel", "noteadd", "noteload", "notesave", "noteget",
+                     "sortval", "sortstr", "sortnote", "sortget"), (0,)),
+    **dict.fromkeys(("dirlist", "bload", "bsave", "bcopy", "getstr", "memcpy", "split", "setease"), (0, 1)),
+    "strrep": (0, 1, 2),
+    **dict.fromkeys(("exec", "mmload", "mci", "title", "font", "picload", "bmpsave", "getkey",
+                     "input", "mesbox", "stick", "celload", "mmstat"), (0,)),
+    **dict.fromkeys(("button", "chkbox"), (0, 1)),
+    **dict.fromkeys(("listbox", "combox"), (0, 2)),
+    "layerobj": (3,),
+    **dict.fromkeys(("newcom", "delcom"), (0,)),
+    **dict.fromkeys(("cnvstow", "axobj", "winobj", "comevarg", "sarrayconv", "cnvstoa"), (0, 1)),
+    "querycom": (0, 1, 2), "comevent": (0, 1, 3),
+}
+# The compiler places the internal loop label or mcall receiver immediately
+# before the first comma-delimited operand.
+UNSEPARATED_FIRST_OPERAND = {"break", "repeat", "continue", "foreach", "foreach-check", "mcall"}
+JUMP_MODES = {"button", "onexit", "onerror", "onkey", "onclick", "oncmd"}
 CALCULATIONS = ("add", "sub", "mul", "div", "mod", "and", "or", "xor",
                 "eq", "ne", "gt", "lt", "ge", "le", "shr", "shl")
 MARKS = {ord(char): char for char in "()[]?"}
@@ -486,13 +508,27 @@ def top_level_operands(head, tokens):
 
 
 def argument_groups(tokens):
-    starts = [0]
-    starts.extend(index for index, token in enumerate(tokens) if index and token.header & ARGUMENT)
-    return [tokens[start:end] for start, end in zip(starts, [*starts[1:], len(tokens)])] if tokens else []
+    groups = []
+    for token in tokens:
+        if token.header & ARGUMENT:
+            groups.append([])
+        if not groups:
+            groups.append([])
+        groups[-1].append(token)
+    if tokens and tokens[0].header & ARGUMENT:
+        # EXFLG_2 before the first token encodes an omitted first argument.
+        groups.insert(0, [])
+    return groups
 
 
-def check_expression(head, operands):
+def omitted(tokens):
+    return not tokens or tokens[0].kind == MARK and tokens[0].value == ord("?")
+
+
+def check_expression(head, operands, *, initial=False):
     """Check the outer postfix stack of an expression whose grammar is known."""
+    if omitted(operands) or (initial and operands[0].header & ARGUMENT):
+        raise HspError(f"incomplete CS expression at instruction byte offset {head.offset:#x}")
     depth = 0
     structure_source = False
     call_needs_open = False
@@ -524,12 +560,24 @@ def check_expression(head, operands):
         raise HspError(f"incomplete CS expression at instruction byte offset {head.offset:#x}")
 
 
-def require_operands(head, arguments, minimum):
-    if len(arguments) < minimum:
-        raise HspError(f"incomplete CS instruction at byte offset {head.offset:#x} with missing operands")
+def require_operands(head, arguments, positions):
+    for position in positions:
+        if position >= len(arguments) or omitted(arguments[position]):
+            raise HspError(f"incomplete CS instruction at byte offset {head.offset:#x} with missing operands "
+                           f"(argument {position + 1})")
 
 
-def validate_assignment(head, operands):
+def validate_assignment(head, tokens, operands):
+    if tokens and tokens[0].kind == MARK and tokens[0].value == ord("("):
+        depth = 1
+        for index, token in enumerate(tokens[1:], 1):
+            if token.kind == MARK:
+                depth += (token.value == ord("(")) - (token.value == ord(")"))
+            if depth == 0:
+                for argument in argument_groups(top_level_operands(head, tokens[1:index])):
+                    if not omitted(argument):
+                        check_expression(head, argument)
+                break
     operator = next((index for index, token in enumerate(operands)
                      if token.kind == MARK and token.value < len(CALCULATIONS)), None)
     if operator is None:
@@ -579,7 +627,7 @@ class Disassembly:
             raise HspError("the CS segment does not start with an instruction")
         self.starts = {self.tokens[index].offset for index in boundaries}
         for start, end in zip(boundaries, [*boundaries[1:], len(self.tokens)]):
-            self.validate_instruction(self.tokens[start], self.tokens[start + 1:end])
+            self.validate_instruction(self.tokens[start], self.tokens[start + 1:end], end < len(self.tokens))
 
         self.strings = {}
         for token in self.tokens:
@@ -594,38 +642,52 @@ class Disassembly:
             script.encoding, script.encoding_warning = choose_encoding(typed, script.utf8_hint,
                                                                        "typed DS strings")
 
-    def validate_instruction(self, head, tokens):
+    def validate_instruction(self, head, tokens, has_successor):
         kind, value = head.kind, head.value
         if kind in OPERAND_ONLY:
             raise HspError(f"operand token used as an instruction at CS byte offset {head.offset:#x}")
         names = self.mnemonics.get((kind, value))
-        known_builtin = names is not None and any(names[index] != "-" for index in self.columns)
+        candidates = {names[index] for index in self.columns if names[index] != "-"} if names else set()
         if (kind not in (VAR, STRUCT, MODCMD, DLLFUNC)
                 and not (kind == DLLCTRL and value >= COM_FINFO_OFFSET)
-                and not known_builtin):
-            # The wire format still identifies the token width of an unknown instruction.
+                and not candidates):
             return
         operands = top_level_operands(head, tokens)
         if kind in (VAR, STRUCT):
-            validate_assignment(head, operands)
-        elif kind == CMPCMD and value == 0:
-            check_expression(head, operands)
-        elif kind == PROGCMD:
-            if value in (0, 1):
-                check_expression(head, operands)
-            elif value == 0x19:
-                mode = next((index for index, token in enumerate(operands)
-                             if token.kind == PROGCMD and token.value in (0, 1)), None)
-                if mode is None:
-                    raise HspError(f"incomplete CS on instruction at byte offset {head.offset:#x} without goto or gosub")
-                check_expression(head, operands[:mode])
-            elif value in CORE_REQUIRED_ARGUMENTS:
-                require_operands(head, argument_groups(operands), CORE_REQUIRED_ARGUMENTS[value])
-            elif value == 0x0c:
-                # foreach-check receives an internal label immediately followed by the array operand.
-                require_operands(head, operands, 2)
-            elif value == 0x1e and self.versions == ("3.7",):
-                require_operands(head, argument_groups(operands), 1)
+            validate_assignment(head, tokens, operands)
+            return
+        if kind == CMPCMD and value == 0:
+            check_expression(head, operands, initial=True)
+            if not has_successor:
+                raise HspError(f"incomplete CS conditional at byte offset {head.offset:#x} with no next instruction")
+            return
+        if kind == PROGCMD and value == 0x19:
+            mode = next((index for index, token in enumerate(operands)
+                         if token.kind == PROGCMD and token.value in (0, 1)), None)
+            if mode is None:
+                raise HspError(f"incomplete CS on instruction at byte offset {head.offset:#x} without goto or gosub")
+            check_expression(head, operands[:mode], initial=True)
+            return
+        if len(candidates) != 1:
+            return
+        name, = candidates
+        if name in ("goto", "gosub"):
+            # code_getlb reads either a direct label or a label-valued expression.
+            check_expression(head, operands, initial=True)
+            if len(operands) == 1 and operands[0].kind in (INUM, DNUM, STRING):
+                raise HspError(f"invalid CS jump operand at byte offset {operands[0].offset:#x} with a non-label literal")
+        elif name in REQUIRED_OPERANDS:
+            if (name in JUMP_MODES and operands and operands[0].kind == PROGCMD
+                    and operands[0].value in (0, 1)):
+                operands = operands[1:]
+            if name in UNSEPARATED_FIRST_OPERAND and operands:
+                arguments = [[operands[0]], *argument_groups(operands[1:])]
+            else:
+                arguments = argument_groups(operands)
+            required = REQUIRED_OPERANDS[name]
+            require_operands(head, arguments, required)
+            for position in required:
+                check_expression(head, arguments[position])
 
     def target(self, offset):
         if offset not in self.starts:

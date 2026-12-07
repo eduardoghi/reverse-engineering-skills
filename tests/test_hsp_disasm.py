@@ -264,6 +264,42 @@ class ReviewRegressions(ToolCase):
                 self.assertEqual(out, "")
                 self.assertIn(message, err)
 
+    def test_missing_required_arguments_are_rejected(self):
+        end = (0x200f, 0x10)
+        ax = (DISASM / "3.7-flow.ax").read_bytes()
+        for words in (
+            (0x200f, 0, 0x0000, ord("?"), *end),
+            (0x200f, 1, 0x4007, 0, *end),
+            (0x200f, 0, 0x1004, 7, *end),
+            (0x200f, 0x17, *end),
+            (0x200f, 0x20, *end),
+            (0x200f, 0x0d, 1, 0, *end),
+            (0x200f, 0x0f, 1, 0, 0x4000, ord("?"), 0x4004, 8, *end),
+            (0x2001, 0, 0, ord("("), 4, 1, 0, 0, 0, ord(")"), 0, 8, 4, 4),
+            (0x200b, 0, 2, 4, 0),
+            (0x2008, 0x12, *end),
+            (0x2009, 0x02, *end),
+        ):
+            with self.subTest(words=words):
+                code, out, err = self.run_tool("disasm", self.write(with_code(ax, *words)), "--hsp-version", "3.7")
+                self.assertEqual(code, 2)
+                self.assertEqual(out, "")
+                self.assertRegex(err, "incomplete CS|missing operand|invalid CS jump operand")
+
+    def test_runtime_defaults_and_dynamic_arguments(self):
+        ax = (DISASM / "3.7-flow.ax").read_bytes()
+        data = with_code(ax, 0x200f, 0, 1, 0,                          # goto labelvar
+                         0x200f, 0x17, 1, 0,                          # run pathvar
+                         0x200f, 0x18, 1, 0, 0x4000, ord("?"),         # exgoto value,,,
+                         0x4000, ord("?"), 0x4007, 0,                  # label
+                         0x200f, 0x10)
+        code, out, err = self.run_tool("disasm", self.write(data))
+        self.assertEqual(code, 0, err)
+        rows = out.splitlines()
+        self.assertTrue(any(row.endswith("goto (dynamic target)") for row in rows))
+        self.assertTrue(any(row.endswith("run") for row in rows))
+        self.assertTrue(any(row.endswith("exgoto") for row in rows))
+
     def test_label_target_inside_a_token_group_is_invalid(self):
         ax = (DISASM / "3.7-flow.ax").read_bytes()
         data = with_code(ax, 0x200f, 0, 0x0007, 0, 0x2009, 0x0f, 0x0004, 7, 0x200f, 0x10)
