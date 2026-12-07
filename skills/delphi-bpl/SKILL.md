@@ -380,11 +380,13 @@ with a literal can be read statically wherever a method reads it.
   cases.
 - **Two-level case.** When the values are sparse, the compiler maps the value through a byte table
   first (`mov al, byte [eax + bytes]`) and then jumps through the address table. `bpl-xref case
-  FILE ADDR` reads both tables and groups the values by target. An export or Delphi method table
-  can establish the function start, even when decoding stops at an indirect jump after reaching
-  the instructions of the case. If the start or flow is unverified, the report marks selector
-  arithmetic as read from bytes when the byte windows agree, or as unknown otherwise. An immediate
-  can hold bytes that read as `dec eax`.
+  FILE ADDR` reads both tables and groups the values by target. An export or a published method
+  entry can establish the function start, even when decoding stops at an indirect jump after
+  reaching the instructions of the case. A VMT slot or a relocated pointer can't, since a VMT
+  ends only where the next known structure begins, which can leave data among its slots, and a
+  relocated pointer can point into the middle of a function. If the start or flow is unverified,
+  the report marks selector arithmetic as read from bytes when the byte windows agree, or as
+  unknown otherwise. An immediate can hold bytes that read as `dec eax`.
 - **Enumerations.** A `case` or `cmp` on a small number usually tests an enumeration. `bpl-xref enum
   FILE TType` prints the names of its values from the type info.
 - **A value chosen in a `case` and passed on.** Code often assigns a literal to a local in each branch

@@ -249,25 +249,26 @@ class Image:
                 or before == b"\x8d\x40\x00" or before[0] == 0xC2 or before[-2] == 0xEB)
 
     def metadata_function_starts(self):
-        """Function starts from exports and Delphi method tables."""
+        """Function starts from exports and published method entries with explicit addresses."""
         if self._metadata_starts is None:
             starts = set(self.func_addrs)
             for vmt in self.classes():
                 starts |= {code for _, code in self.published_methods(vmt) if self.in_code(code)}
-                end = self.vmt_end(vmt)
-                if end is not None:
-                    starts |= {t for k in range(0, end - vmt, 4) if (t := self.vmt_slot(vmt, k))}
             self._metadata_starts = frozenset(starts)
         return self._metadata_starts
 
     def function_starts(self):
-        """Sorted addresses known to start a function: exports, published methods, virtual methods
-        in the slots of a VMT, and code at a boundary that a direct call or the prologue push ebp;
-        mov ebp, esp marks. A call found in the bytes can sit inside another instruction, so it only
-        counts at a boundary. Any other relocated pointer into code isn't one, since case tables,
-        exception handlers and blocks a function jumps into are pointed at too."""
+        """Sorted function starts and candidates from VMT slots, calls and prologues.
+
+        A call found in the bytes can sit inside another instruction, so it only counts at a
+        boundary. Other relocated pointers can point into code without starting a function.
+        """
         if self._starts is None:
             starts = set(self.metadata_function_starts())
+            for vmt in self.classes():
+                end = self.vmt_end(vmt)
+                if end is not None:
+                    starts |= {t for k in range(0, end - vmt, 4) if (t := self.vmt_slot(vmt, k))}
             marks = set()
             for begin, size, va0 in self.code_ranges():
                 chunk = self.data[begin:begin + size]
@@ -4968,8 +4969,8 @@ def case_windows(img, site, md, back=0x40):
     metadata_starts = img.metadata_function_starts()
     flow = function_flow(img, site)
     if isinstance(flow, str) or flow.start not in metadata_starts:
-        # A prologue or call found in raw bytes can begin inside an instruction. Only metadata
-        # anchors the start, even when the decoded flow reaches the case before an indirect jump.
+        # A pointer past a VMT base, a prologue or a call found in raw bytes can point into an
+        # instruction. Require an export or published method to anchor the flow.
         starts = sorted(metadata_starts)
         i = bisect.bisect_right(starts, site) - 1
         flow = next((f for start in starts[max(i - 3, 0):i + 1][::-1] if site - start < FLOW_LIMIT

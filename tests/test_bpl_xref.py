@@ -1465,6 +1465,21 @@ def build_audit(path, pad=0x10, third_call="a"):
 
 
 
+def case_with_embedded_prologue(default):
+    """Code whose mov operand contains a fake prologue and dec eax before a case."""
+    text = Section(TEXT_RVA)
+    start = text.put(b"\x90" * 17)
+    text.put(bytes.fromhex("c7 80 90 55 8b ec 90 90 90 48 83 f8 01 77 32"))
+    site = text.put(bytes.fromhex("ff 24 85"))
+    text.ptr(start + 0x40)
+    text.pad_to(0x40)
+    text.ptr(start + 0x50)
+    text.ptr(start + 0x51)
+    text.pad_to(0x50)
+    text.put(b"\xc3\xc3" + default)
+    return text, site, start + 0x14
+
+
 def build_unsure(path):
     """Write a fixture where what the tool reads has no evidence of its bounds, and return the
     addresses the tests check. A case jump follows mov ecx, 0x48909090 at the start of the code,
@@ -2358,19 +2373,29 @@ class TablesTest(unittest.TestCase):
         for default in (b"\xc3", b"\xff\xe2"):                # ret or jmp edx
             with self.subTest(default=default.hex()):
                 path = os.path.join(self.tmp.name, "fake-prologue.bpl")
-                text = Section(TEXT_RVA)
-                text.put(b"\x90" * 17)
-                # The displacement and immediate of mov contain a fake prologue and dec eax.
-                text.put(bytes.fromhex("c7 80 90 55 8b ec 90 90 90 48"))
-                text.put(bytes.fromhex("83 f8 01 77 32"))
-                site = text.put(bytes.fromhex("ff 24 85"))
-                text.ptr(IMAGE_BASE + TEXT_RVA + 0x40)
-                text.pad_to(0x40)
-                text.ptr(IMAGE_BASE + TEXT_RVA + 0x50)
-                text.ptr(IMAGE_BASE + TEXT_RVA + 0x51)
-                text.pad_to(0x50)
-                text.put(b"\xc3\xc3" + default)
+                text, site, _ = case_with_embedded_prologue(default)
                 write_pe(path, [(b".text", TEXT_RVA, bytes(text.buf), 0x60000020)], {}, dll=True)
+                code, out, err = run("case", path, f"{site:x}")
+                self.assertEqual(code, 0, err)
+                self.assertIn("case on eax (0..1)", out)
+                self.assertIn("the arithmetic on the selector before the cmp is unknown", out)
+                self.assertNotIn("selector after dec eax", out)
+
+    def test_case_does_not_trust_a_pointer_past_the_vmt_base(self):
+        for relocated in (False, True):
+            with self.subTest(relocated=relocated):
+                path = os.path.join(self.tmp.name, "case-vmt-pointer.bpl")
+                text, site, fake_start = case_with_embedded_prologue(b"\xff\xe2")
+                data = Section(DATA_RVA)
+                vmt(data, "TBefore")
+                put_pointer = data.ptr if relocated else data.u32
+                put_pointer(fake_start)
+                vmt(data, "TAfter")
+                reloc = relocations(sorted(text.relocs + data.relocs))
+                write_pe(path, [(b".text", TEXT_RVA, bytes(text.buf), 0x60000020),
+                                (b".data", DATA_RVA, bytes(data.buf), 0xC0000040),
+                                (b".reloc", RELOC_RVA, reloc, 0x42000040)],
+                         {5: (RELOC_RVA, len(reloc))}, dll=True)
                 code, out, err = run("case", path, f"{site:x}")
                 self.assertEqual(code, 0, err)
                 self.assertIn("case on eax (0..1)", out)
