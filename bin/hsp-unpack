@@ -8,8 +8,13 @@
 An HSP program is a stock runtime with a DPMX archive appended to it, so the PE on
 its own says nothing about what the program does and the overlay looks like a hidden
 payload. The logic sits in start.ax inside that archive. `list` prints the files of
-the archive. `script` decodes start.ax and prints the DLLs and functions it declares
-and its strings. `extract` writes the files under DIR, with start.ax decoded.
+the archive, with the ones encrypted by #epack marked, start.ax among them. `script` decodes
+start.ax and prints the DLLs and functions it declares, the plug-ins of #regcmd that
+the runtime loads before the first instruction, and its strings. `extract` writes the
+files under DIR, with start.ax decoded. The cipher of #epack isn't in the public source
+of HSP, so an encrypted file is written as stored, with .encrypted added to its name.
+
+HSP 3.7 packs the files in a DPM2 archive, which this doesn't read.
 
 start.ax is scrambled with a key of two bytes, which is recovered from the HSP3 magic
 that every script starts with. The instructions aren't disassembled, and HSP's own
@@ -33,6 +38,14 @@ ENTRY_SIZE = 32
 HEADER_WORDS = 20
 TOTAL_SIZE, DATA_SEGMENT, LIBRARIES, FUNCTIONS = 3, 6, 12, 14
 LIBRARY_SIZE, FUNCTION_SIZE = 16, 28
+# After those words, pt_hpidat and the size of HPIDAT in bytes, a short (HSP 3.0 and later). Each
+# HPIDAT is flag, option, library and function, and the runtime loads the library of every entry
+# with HPIDAT_FLAG_TYPEFUNC and calls the function before the script starts (hsp3extlib.cpp).
+PLUGIN_TABLE, PLUGIN_SIZE, PLUGIN_LOADED = 80, 16, 0
+# The flag of an entry the runtime decrypts as it reads it (d_fenc in dpmread.cpp).
+ENCRYPTED_SUFFIX = ".encrypted"
+# The FPACK header of HSP 3.7 (HFPHED in filepack.h), the ID, the file count and the tables.
+PACK2_ID = b"DPM2"
 # STRUCTDAT.index is a library number, or negative for the script's own functions.
 FIRST_LIBRARY_FUNCTION = 0
 WINDOWS_DEVICES = {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"} | {
@@ -43,7 +56,7 @@ class HspError(Exception):
     pass
 
 
-Entry = namedtuple("Entry", "name seed offset size")
+Entry = namedtuple("Entry", "name encrypted offset size")
 
 
 def escape(text):
@@ -66,12 +79,18 @@ def read_archive(data):
             for index in range(count):
                 raw = data[pos + 16 + index * ENTRY_SIZE:pos + 16 + (index + 1) * ENTRY_SIZE]
                 name = raw[:16].split(b"\0")[0].decode("latin1")
-                seed, offset, size = struct.unpack_from("<III", raw, 20)
+                encrypted, offset, size = struct.unpack_from("<III", raw, 20)
                 if start + offset + size > len(data):
                     raise HspError(f"{escape(name)} runs past the end of the file")
-                entries.append(Entry(name, seed, start + offset, size))
+                entries.append(Entry(name, bool(encrypted), start + offset, size))
             return entries
         pos = data.find(ARCHIVE_ID, pos + 1)
+    pos = data.find(PACK2_ID)
+    while pos >= 0:
+        count, strings, files = struct.unpack_from("<iii", data, pos + 4) if pos + 16 <= len(data) else (0, 0, 0)
+        if 0 < count and 0 < strings < len(data) - pos and 0 < files < len(data) - pos:
+            raise HspError("this is a DPM2 archive, the format of HSP 3.7, which this doesn't read")
+        pos = data.find(PACK2_ID, pos + 1)
     raise HspError("no DPMX archive found, this isn't an HSP executable")
 
 
@@ -136,6 +155,17 @@ class Script:
                 found[index].append(self.text(name))
         return [(library, found[index]) for index, library in enumerate(libraries)]
 
+    def plugins(self):
+        """Return (flag, library, function) for each plug-in that #regcmd declares."""
+        if len(self.data) < PLUGIN_TABLE + 6:
+            return []
+        offset, size = struct.unpack_from("<Ih", self.data, PLUGIN_TABLE)
+        if size <= 0 or offset + size > len(self.data):
+            return []
+        return [(flag, self.text(library), self.text(function))
+                for flag, _, library, function in (struct.unpack_from("<hhii", self.data, pos)
+                                                    for pos in range(offset, offset + size - PLUGIN_SIZE + 1, PLUGIN_SIZE))]
+
     def strings(self):
         return [item.decode("cp932", "replace") for item in self.segment.split(b"\0") if len(item) >= 4]
 
@@ -149,7 +179,7 @@ def script_entry(data, entries):
 
 def command_list(data, args):
     for entry in read_archive(data):
-        print(f"{entry.size}\t{escape(entry.name)}")
+        print(f"{entry.size}\t{escape(entry.name)}" + ("\tencrypted" if entry.encrypted else ""))
 
 
 def command_script(data, args):
@@ -163,6 +193,9 @@ def command_script(data, args):
     print("[Imports]")
     for library, functions in script.imports():
         print("\t".join([escape(library)] + [escape(name) for name in functions]))
+    for flag, library, function in script.plugins():
+        loaded = "loaded at start" if flag == PLUGIN_LOADED else f"flag {flag}"
+        print(f"{escape(library)}\t#regcmd {escape(function)} ({loaded})")
     print()
     print("[Strings]")
     for text in script.strings():
@@ -192,13 +225,23 @@ def command_extract(data, args):
     entries = read_archive(data)
     os.makedirs(args.dir, exist_ok=True)
     taken = set()
+    encrypted = []
     for entry in entries:
         blob = data[entry.offset:entry.offset + entry.size]
+        name = safe_name(entry.name)
         if entry.name.lower().endswith(".ax"):
+            # The script's key comes back from its header, encrypted or not.
             blob = decode_script(blob)
-        with open(os.path.join(args.dir, unique_name(safe_name(entry.name), taken)), "wb") as output:
+        elif entry.encrypted:
+            # The bytes aren't the file, so its name mustn't make them look like it.
+            name += ENCRYPTED_SUFFIX
+            encrypted.append(entry.name)
+        with open(os.path.join(args.dir, unique_name(name, taken)), "wb") as output:
             output.write(blob)
     print(f"{len(entries)} files written to {escape(args.dir)}")
+    for name in encrypted:
+        print(f"{escape(name)} is encrypted with #epack and was written as stored, as {escape(safe_name(name))}"
+              f"{ENCRYPTED_SUFFIX}")
 
 
 def main():

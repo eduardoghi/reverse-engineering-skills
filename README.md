@@ -67,9 +67,9 @@ and game files. New skills get added as they're needed.
   for other formats older than 6.0 and for ARC4 encryption before 6.4.
 - `bin/nsis-script` prints what an NSIS 3 Unicode installer does without running it, such as the files it
   extracts, what it runs and the registry keys it writes. 7-Zip extracts the files but doesn't show this.
-- `bin/hsp-unpack` reads programs written in HSP without running them. Lists the DPMX archive that follows
-  the runtime (`list`), decodes `start.ax` and prints the DLLs and functions it declares and its strings
-  (`script`) and writes the files (`extract`).
+- `bin/hsp-unpack` reads programs written in HSP up to 3.6 without running them. Lists the DPMX archive that
+  follows the runtime (`list`), decodes `start.ax` and prints the DLLs and functions it declares, the plug-ins
+  the runtime loads and its strings (`script`) and writes the files (`extract`).
 
 ## Setup
 

@@ -31,9 +31,11 @@ def segment(strings):
     return bytes(out), offsets
 
 
-def script(imports=(), strings=(), extra=b""):
-    """A compiled script. imports holds pairs of library and function names."""
+def script(imports=(), strings=(), extra=b"", plugins=()):
+    """A compiled script. imports holds pairs of library and function names, and plugins the flag,
+    library and function of each #regcmd, which the header of HSP 3.0 and later points at."""
     names = [library for library, _ in imports] + [name for _, functions in imports for name in functions] + list(strings)
+    names += [name for _, library, function in plugins for name in (library, function)]
     data, offsets = segment(names)
     libraries = b"".join(struct.pack("<iiii", 0, offsets[library], 0, 0) for library, _ in imports)
     functions = b""
@@ -44,16 +46,22 @@ def script(imports=(), strings=(), extra=b""):
     functions += struct.pack("<hhiiiiii", -1, 0, 0, 0, 0, 0, 0, 0)
     code = b"\x00" * 16 + extra
     sections = [code, data, b"", b"", libraries, functions]
+    hpidat = b"".join(struct.pack("<hhii", flag, 0, offsets[library], offsets[function]) + bytes(4)
+                      for flag, library, function in plugins)
+    header = HEADER_SIZE + (16 if plugins else 0)
     words = [0] * 20
-    position = HEADER_SIZE
+    position = header
     for field, body in zip((4, 6, 8, 10, 12, 14), sections):
         words[field] = position
         words[field + 1] = len(body)
         position += len(body)
     words[1] = 0x360
-    words[3] = position
+    words[3] = position + len(hpidat)
     body = struct.pack("<20I", *words)
-    return b"HSP3" + body[4:] + b"".join(sections)
+    if plugins:
+        # pt_hpidat, the size of HPIDAT in bytes, max_varhpi, bootoption and runtime.
+        body += struct.pack("<IhhII", position, len(hpidat), 0, 0, 0)
+    return b"HSP3" + body[4:] + b"".join(sections) + hpidat
 
 
 def scramble(plain, xor_key, add_key, sign):
@@ -66,12 +74,14 @@ def scramble(plain, xor_key, add_key, sign):
     return bytes(out)
 
 
-def program(files, runtime=b"MZ runtime"):
-    """A runtime with an archive appended. files holds pairs of name and bytes."""
+def program(files, runtime=b"MZ runtime", encrypted=()):
+    """A runtime with an archive appended. files holds pairs of name and bytes, and the script and
+    the names in encrypted get the flag of #epack, as the compiler sets it."""
     table = bytearray()
     body = bytearray()
     for name, blob in files:
-        table += name.encode("latin1").ljust(16, b"\0") + struct.pack("<iIII", -1, 1 if name.endswith(".ax") else 0, len(body), len(blob))
+        flag = 1 if name.endswith(".ax") or name in encrypted else 0
+        table += name.encode("latin1").ljust(16, b"\0") + struct.pack("<iIII", -1, flag, len(body), len(blob))
         body += blob
     return runtime + b"DPMX" + struct.pack("<III", 16 + len(table), len(files), 0) + bytes(table) + bytes(body)
 
@@ -195,6 +205,28 @@ class Commands(ToolCase):
                 kept.add(source.read())
         self.assertEqual(kept, {b"one", b"two", b"three", b"four"})
 
+    def test_plugins_of_regcmd_are_listed_with_the_imports(self):
+        # The runtime loads each one and calls its function before the first instruction.
+        plain = script([("kernel32.dll", ["Sleep"])], plugins=[(0, "evilplugin.dll", "_hsp3hpi_init@4"), (0, "ab", "f")])
+        code, out, err = self.run_tool("script", self.write(program([("start.ax", scramble(plain, 13, 186, -1))])))
+        self.assertEqual(code, 0, err)
+        section = out.replace("\r\n", "\n").split("\n\n")[0].split("\n")
+        self.assertEqual(section, ["[Imports]", "kernel32.dll\tSleep", "evilplugin.dll\t#regcmd _hsp3hpi_init@4 (loaded at start)",
+                                   "ab\t#regcmd f (loaded at start)"])
+
+    def test_file_encrypted_with_epack_is_marked_and_kept_apart(self):
+        data = program([("secret.bin", b"\xc2\x82\x19\x76"), ("plain.txt", b"text"), ("start.ax", script())],
+                       encrypted=["secret.bin"])
+        path = self.write(data)
+        code, out, err = self.run_tool("list", path)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(out.replace("\r\n", "\n").split("\n")[:2], ["4\tsecret.bin\tencrypted", "4\tplain.txt"])
+        target = os.path.join(self.folder.name, "out")
+        code, out, err = self.run_tool("extract", path, target)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(sorted(os.listdir(target)), ["plain.txt", "secret.bin.encrypted", "start.ax"])
+        self.assertIn("secret.bin is encrypted with #epack and was written as stored", out)
+
     def test_control_characters_are_escaped(self):
         plain = script(strings=["red\x1b[31m"])
         code, out, err = self.run_tool("script", self.write(program([("start.ax", plain)])))
@@ -208,6 +240,13 @@ class Failures(ToolCase):
         code, out, err = self.run_tool("list", self.write(b"MZ" + bytes(4096)))
         self.assertEqual(code, 2)
         self.assertIn("no DPMX archive", err)
+
+    def test_archive_of_hsp_3_7_is_named(self):
+        # HFPHED, the FPACK header of HSP 3.7, with a file count and its string and file tables.
+        pack = b"DPM2" + struct.pack("<iiiiiii", 3, 0x80, 0xb0, 0x1f, 0, 0, 0) + bytes(0x100)
+        code, out, err = self.run_tool("list", self.write(b"MZ runtime" + pack))
+        self.assertEqual(code, 2)
+        self.assertIn("DPM2 archive, the format of HSP 3.7", err)
 
     def test_the_id_elsewhere_in_the_runtime_is_skipped(self):
         # Three entries and a table size that doesn't fit them, so this can't be the archive.
