@@ -387,23 +387,24 @@ def cmd_follow(script, args):
                     stack += (s["PushingAddress"],)
                     pc = script.next.get(pc)
                     continue
-                if t == "EX_PopExecutionFlow":
+                if t in ("EX_PopExecutionFlow", "EX_PopExecutionFlowIfNot"):
+                    conditional = t == "EX_PopExecutionFlowIfNot"
+                    condition = f"if not ({safe(r(s['BooleanExpression']))}) " if conditional else ""
+                    if stack and rejoined:
+                        lines.append(f"{pad}   [{pc}] {condition}pop -> {safe(repr(stack[-1]))}, "
+                                     "from this path's flow stack")
+                        resumes += 1
+                    if conditional:
+                        say(f"{condition}-> end of this flow")
+                        if stack:
+                            queue.append((stack[-1], stack[:-1], depth + 1, "after the flow ends, path", new))
+                        pc = script.next.get(pc)
+                        continue
                     if not stack:
                         say("end")
                         break
-                    if rejoined:
-                        # Where this path resumes can differ from what was shown, even when that
-                        # code was shown too, so the resume is always printed.
-                        lines.append(f"{pad}   [{pc}] pop -> {safe(repr(stack[-1]))}, from this path's flow stack")
-                        rejoined = False
-                        resumes += 1
+                    rejoined = False
                     pc, stack = stack[-1], stack[:-1]
-                    continue
-                if t == "EX_PopExecutionFlowIfNot":
-                    say(f"if not ({safe(r(s['BooleanExpression']))}) -> end of this flow")
-                    if stack:
-                        queue.append((stack[-1], stack[:-1], depth + 1, "after the flow ends, path", new))
-                    pc = script.next.get(pc)
                     continue
                 if t == "EX_JumpIfNot":
                     say(f"if not ({safe(r(s['BooleanExpression']))}) -> branch {safe(repr(s['CodeOffset']))}")

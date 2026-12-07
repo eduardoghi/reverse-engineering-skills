@@ -316,10 +316,15 @@ class KismetTraceTest(unittest.TestCase):
     def test_paths_that_differ_only_in_where_they_resume_print_differently(self):
         # Two entries reach a shared block with different addresses pushed, directly or through a
         # branch that a condition inside the block queues. The output has to tell them apart.
-        def program(dest, second_branch):
+        def program(dest, second_branch, conditional):
+            pop = ({"Token": "EX_PopExecutionFlowIfNot", "BooleanExpression": var("bThird")}
+                   if conditional else {"Token": "EX_PopExecutionFlow"})
+            resume = [at(47 if second_branch else 40, pop)]
+            if conditional:
+                resume.append(at(48, {"Token": "EX_Jump", "CodeOffset": 70}))
             shared = ([at(40, {"Token": "EX_JumpIfNot", "CodeOffset": 47, "BooleanExpression": var("bOther")}),
-                       at(45, {"Token": "EX_Jump", "CodeOffset": 70}), at(47, {"Token": "EX_PopExecutionFlow"})]
-                      if second_branch else [at(40, {"Token": "EX_PopExecutionFlow"})])
+                       at(45, {"Token": "EX_Jump", "CodeOffset": 70}), *resume]
+                      if second_branch else resume)
             return [{"Type": "Function", "Name": UBER, "ScriptBytecode": [
                 at(0, {"Token": "EX_JumpIfNot", "CodeOffset": 20, "BooleanExpression": var("bFlag")}),
                 at(5, {"Token": "EX_PushExecutionFlow", "PushingAddress": 50}),
@@ -335,11 +340,15 @@ class KismetTraceTest(unittest.TestCase):
             ]}, stub("OnHit", 0)]
 
         for second_branch in (False, True):
-            with self.subTest(second_branch=second_branch):
-                same, other = (self.ok("follow", self.write(f"resume{dest}.json", program(dest, second_branch)), "OnHit")
-                               for dest in (50, 60))
-                self.assertNotEqual(same, other)
-                self.assertIn("pop -> 60, from this path's flow stack", other)
+            for conditional in (False, True):
+                with self.subTest(second_branch=second_branch, conditional=conditional):
+                    same, other = (
+                        self.ok("follow", self.write(f"resume{dest}.json", program(dest, second_branch, conditional)), "OnHit")
+                        for dest in (50, 60)
+                    )
+                    self.assertNotEqual(same, other)
+                    condition = "if not (bThird) " if conditional else ""
+                    self.assertIn(f"{condition}pop -> 60, from this path's flow stack", other)
 
     def test_ubergraph_without_bytecode(self):
         # CUE4Parse leaves out the bytecode of a function it fails to read.
