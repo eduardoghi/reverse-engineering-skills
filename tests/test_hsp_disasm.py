@@ -1,0 +1,165 @@
+"""Check HSP bytecode against compiler fixtures and malformed CS records."""
+
+import hashlib
+import json
+import struct
+
+from test_hsp_unpack import FIXTURES, ToolCase, script
+
+
+DISASM = FIXTURES / "disasm"
+
+
+def with_code(ax, *words):
+    """Replace CS with the given words and leave the other sections at their original offsets."""
+    data = bytearray(ax)
+    offset, size = struct.unpack_from("<II", data, 16)
+    code = struct.pack(f"<{len(words)}H", *words)
+    if len(code) > size:
+        raise ValueError("replacement CS exceeds the fixture allocation")
+    data[offset:offset + len(code)] = code
+    struct.pack_into("<I", data, 20, len(code))
+    return data
+
+
+class DisasmTests(ToolCase):
+    def disasm(self, *args):
+        status, out, err = self.run_tool("disasm", *args)
+        self.assertEqual(status, 0, err)
+        self.assertEqual(err, "")
+        return out.splitlines()
+
+    def test_fixture_hashes(self):
+        manifest = json.loads((DISASM / "manifest.json").read_text(encoding="utf-8"))
+        for name, info in (manifest["inputs"] | manifest["fixtures"]).items():
+            with self.subTest(name=name):
+                path = FIXTURES / name if name == "pack.hsp" else DISASM / name
+                data = path.read_bytes()
+                self.assertEqual(len(data), info["size"])
+                self.assertEqual(hashlib.sha256(data).hexdigest(), info["sha256"])
+
+    def test_official_bytecode_types_flags_and_operands(self):
+        for version in ("3.51", "3.6", "3.7"):
+            with self.subTest(version=version):
+                lines = self.disasm(DISASM / f"{version}-flow.ax", "--hsp-version", version)
+                # Use the raw token columns as well as the resolved operands.
+                rows = [line.split(maxsplit=5) for line in lines[2:]]
+                self.assertFalse(any("invalid" in row[-1] or "unknown" in row[-1] for row in rows))
+                self.assertIn(["00000060", "5004", "0003", "INUM", "single|argument", "3"], rows)
+                self.assertIn(["000000c0", "8004", "00011170", "INUM", "wide", "70000"], rows)
+                self.assertIn(["000000d6", "8004", "fffffffe", "INUM", "wide", "-2"], rows)
+                self.assertIn(["000000e8", "0003", "003e", "DNUM", "-", "DS+0x3e 2.5"], rows)
+                self.assertIn(["000000a8", "0002", "003a", "STRING", "-", "DS+0x3a 'abc'"], rows)
+                by_address = {row[0]: row[-1] for row in rows}
+                self.assertEqual(by_address["0000004c"], "onexit")
+                self.assertEqual(by_address["000000a0"], "strlen")
+                self.assertEqual(by_address["00000100"], "if skip 13 words -> CS+0x00000120")
+                self.assertEqual(by_address["0000011a"], "else skip 4 words -> CS+0x00000128")
+                self.assertEqual(by_address["00000004"], "OT[0] -> CS+0x00000018")
+                self.assertEqual(by_address["00000128"], "repeat")
+                self.assertEqual(by_address["0000012c"], "OT[7] -> CS+0x00000174")
+                self.assertEqual(by_address["00000146"], "continue")
+                self.assertEqual(by_address["00000160"], "break")
+                self.assertEqual(by_address["00000168"], "gosub")
+                self.assertEqual(by_address["0000016c"], "OT[6] -> CS+0x00000048")
+                self.assertEqual(by_address["00000170"], "loop")
+                self.assertEqual(by_address["0000017c"], "foreach-check")
+                self.assertEqual(by_address["00000084"], "FINFO[0] module function 'triple' -> OT[1] -> CS+0x00000008")
+                self.assertEqual(by_address["000001a8"], "MINFO[1] structure FINFO[1] 'counterbox'")
+                self.assertEqual(by_address["000001b0"], "FINFO[3] module command 'boxadd' -> OT[4] -> CS+0x00000030")
+                self.assertEqual(by_address["000001d0"], "FINFO[4] DLL 'kernel32.dll' export 'GetTickCount'")
+                self.assertIn("goto (dynamic target)", by_address.values())
+                self.assertIn("exgoto", by_address.values())
+
+    def test_version_selection_uses_explicit_table_for_conflicts(self):
+        old = self.disasm(DISASM / "3.51-flow.ax")
+        self.assertIn("using 3.51 mnemonics", old[0])
+        for compiled, expected in (("3.6", "resume"), ("3.7", "varprop")):
+            with self.subTest(version=compiled):
+                path = DISASM / f"{compiled}-flow.ax"
+                auto = self.disasm(path)
+                self.assertIn("using 3.6 and 3.7 mnemonics", auto[0])
+                ambiguous = next(line for line in auto if line.startswith("000001dc"))
+                self.assertTrue(ambiguous.endswith("ambiguous opcode 0x1e (3.6 resume / 3.7 varprop)"))
+                selected = self.disasm(path, "--hsp-version", compiled)
+                self.assertTrue(next(line for line in selected if line.startswith("000001dc")).endswith(expected))
+        self.assertTrue(any("ambiguous opcode 0x1f (3.6 yield / 3.7 unknown)" in line
+                            for line in self.disasm(DISASM / "3.6-flow.ax")))
+
+    def test_unknown_header_requires_explicit_mnemonic_selection(self):
+        data = bytearray(with_code(script(), 0x200f, 0x10))
+        struct.pack_into("<I", data, 4, 0x370)
+        path = self.write(data)
+        code, out, err = self.run_tool("disasm", path)
+        self.assertEqual(code, 2)
+        self.assertEqual(out, "")
+        self.assertIn("unknown AX version 0x370", err)
+        self.assertTrue(self.disasm(path, "--hsp-version", "3.7")[-1].endswith("end"))
+
+    def test_dpmx_and_standalone_ax_disassemble_identically(self):
+        version = ("--hsp-version", "3.6")
+        self.assertEqual(self.disasm(DISASM / "3.6-flow.dpm", *version), self.disasm(DISASM / "3.6-flow.ax", *version))
+
+    def test_com_declarations_and_calls_are_resolved_by_record(self):
+        lines = self.disasm(FIXTURES / "3.7-release.ax")
+        output = "\n".join(lines)
+        self.assertIn("FINFO[1] COM interface IID {44434241-4645-4847-494A-4B4C4D4E4F50}", output)
+        self.assertIn("FINFO[2] COM vtable slot 2 IID {44434241-4645-4847-494A-4B4C4D4E4F50}", output)
+        self.assertIn("ProgID 'Scripting.Dictionary'", output)
+        self.assertIn("FINFO[4] COM vtable slot 6 IID {00020400-0000-0000-C000-000000000046}", output)
+        self.assertIn("CLSID '{0002DF01-0000-0000-C000-000000000046}'", output)
+        self.assertNotIn("fixture_invoke", output)
+
+    def test_typed_ds_references_keep_numeric_bytes_out_of_strings(self):
+        lines = self.disasm(FIXTURES / "metadata" / "3.7" / "review-ds.ax")
+        output = "\n".join(lines)
+        self.assertIn("DS+0x35 1.5839800103804824e+40", output)
+        self.assertIn("DS+0x3d 'normal string'", output)
+        self.assertNotIn("ABCDEFGHnormal string", output)
+
+    def test_encoding_uses_typed_strings(self):
+        # An invalid byte for both encodings that sits directly before the valid UTF-8 string.
+        path = FIXTURES / "encoding" / "3.6-utf8-unmarked.ax"
+        data = bytearray(path.read_bytes())
+        code_start, = struct.unpack_from("<I", data, 16)
+        ds, size = struct.unpack_from("<II", data, 24)
+        data[ds:ds] = b"\x81"
+        struct.pack_into("<I", data, 12, len(data))
+        struct.pack_into("<I", data, 28, size + 1)
+        for field in (32, 40, 48, 56, 64, 72, 80, 104):
+            offset, = struct.unpack_from("<I", data, field)
+            struct.pack_into("<I", data, field, offset + 1)
+        # The AX is mes at offset 0, and the string operand at offset 4 changes from DS+0 to DS+1.
+        self.assertEqual(struct.unpack_from("<H", data, code_start + 4)[0] & 0x0fff, 2)
+        struct.pack_into("<H", data, code_start + 6, 1)
+        output = "\n".join(self.disasm(self.write(data)))
+        self.assertIn("DS+0x1 '日本語のサンプル'", output)
+
+    def test_unknown_records_preserve_alignment(self):
+        data = with_code(script(), 0x2ffe, 0x1234, 0x200b, 0x55, 0, 0x200f, 0x10)
+        rows = self.disasm(self.write(data))[2:]
+        self.assertIn("TYPE_ffe", rows[0])
+        self.assertTrue(rows[0].endswith("unknown opcode 0x1234"))
+        self.assertTrue(rows[1].endswith("unknown opcode 0x55 skip 0 words -> CS+0x0000000a"))
+        self.assertTrue(rows[2].startswith("0000000a"))
+        self.assertTrue(rows[2].endswith("end"))
+
+    def test_invalid_references_and_non_token_targets_are_explicit(self):
+        data = with_code(script(extra=bytes(2)), 0x200b, 0, 1, 0x0002, 0xffff, 0x0003, 0xffff, 0x0007, 0)
+        rows = self.disasm(self.write(data))[2:]
+        self.assertTrue(rows[0].endswith("invalid CS target 0x8"))
+        self.assertTrue(rows[1].endswith("DS+0xffff (invalid string reference)"))
+        self.assertTrue(rows[2].endswith("DS+0xffff (invalid double reference)"))
+        self.assertTrue(rows[3].endswith("OT[0] (invalid label index)"))
+
+    def test_truncated_tokens_fail_without_printing_a_partial_listing(self):
+        for words, message in (
+            ((0x200f, 0x10, 0x8004, 1), "incomplete CS token operand at byte offset 0x4"),
+            ((0x200f, 0x10, 0x0004), "incomplete CS token operand at byte offset 0x4"),
+            ((0x200f, 0x10, 0x200b, 0), "incomplete CS conditional displacement at byte offset 0x4"),
+        ):
+            with self.subTest(words=words):
+                code, out, err = self.run_tool("disasm", self.write(with_code(script(), *words)))
+                self.assertEqual(code, 2)
+                self.assertEqual(out, "")
+                self.assertIn(message, err)

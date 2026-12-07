@@ -3,6 +3,7 @@
 
   hsp-unpack list FILE
   hsp-unpack script FILE [--dump OUT] [--encoding auto|cp932|utf-8]
+  hsp-unpack disasm FILE [--hsp-version auto|3.51|3.6|3.7] [--encoding auto|cp932|utf-8]
   hsp-unpack extract FILE DIR
 
 An HSP program is a stock runtime with a DPMX archive appended to it, so the PE on
@@ -10,7 +11,8 @@ its own says nothing about what the program does and the overlay looks like a hi
 payload. The logic sits in start.ax inside that archive. `list` prints the files of
 the archive, with the ones encrypted by #epack marked, start.ax among them. `script`
 reads a standalone AX or decodes start.ax from an archive. It prints DLL imports,
-COM interfaces and vtable slots, #regcmd plug-ins and text candidates from DS. `extract` writes the
+COM interfaces and vtable slots, #regcmd plug-ins and text candidates from DS.
+`disasm` lists bytecode tokens with typed operands and static targets. `extract` writes the
 files under DIR, with start.ax decoded. The cipher of #epack isn't in the public source
 of HSP, so an encrypted file is written as stored, with .encrypted added to its name.
 
@@ -18,10 +20,8 @@ Standalone AX files from HSP 3.7 are supported. Its DPM2 archives require a
 different reader.
 OpenHSP 3.6 can emit a different AX layout on Linux x86-64, outside this reader's support.
 
-start.ax is scrambled with a key of two bytes, which is recovered from the HSP3 magic
-that every script starts with. The instructions aren't disassembled, and HSP's own
-commands such as exec aren't in the tables printed here, so a script can still do
-more than its strings show.
+start.ax can be scrambled with a key of two bytes, which is recovered from the HSP3
+magic that every script starts with.
 
 Everything in the file is treated as untrusted. Strings are escaped before printing
 and names can't leave DIR.
@@ -33,6 +33,7 @@ import struct
 import sys
 from bisect import bisect_right
 from collections import namedtuple
+from pathlib import Path
 from uuid import UUID
 
 ARCHIVE_ID = b"DPMX"
@@ -55,7 +56,8 @@ LIBDAT_NONE, LIBDAT_DLL, LIBDAT_MODULE, LIBDAT_COM = 0, 1, 3, 4
 DLL_SUBIDS = {-3, -5}
 # The runtime changes the subid after binding. These values are invalid on disk.
 DLL_BOUND_SUBIDS = {-4, -6}
-MODULE_FUNCTIONS = {-1, -2, -3}
+MODULE_COMMAND, MODULE_FUNCTION, MODULE_STRUCT = -1, -2, -3
+MODULE_FUNCTIONS = {MODULE_COMMAND, MODULE_FUNCTION, MODULE_STRUCT}
 SUBID_COM, COM_OBJECT_PARAM = -7, -12
 IID_SIZE = 16
 GUID_TEXT = re.compile(r"\{[0-9A-Fa-f]{8}(?:-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}\}")
@@ -78,6 +80,24 @@ class HspError(Exception):
 
 Entry = namedtuple("Entry", "name encrypted offset size")
 Function = namedtuple("Function", "library subid param_start param_count name stack_size target flags")
+# Token values follow OpenHSP hsp3struct.h and hspvar_core.h. The notices are in hsp-opcodes.tsv.
+MARK, VAR, STRING, DNUM, INUM, STRUCT, LABEL = 0, 1, 2, 3, 4, 5, 7
+CMPCMD, MODCMD, PROGCMD, DLLFUNC, DLLCTRL = 11, 12, 15, 16, 17
+TOKEN_TYPES = (
+    "MARK", "VAR", "STRING", "DNUM", "INUM", "STRUCT", "XLABEL", "LABEL",
+    "INTCMD", "EXTCMD", "EXTSYSVAR", "CMPCMD", "MODCMD", "INTFUNC", "SYSVAR", "PROGCMD", "DLLFUNC", "DLLCTRL",
+)
+TYPE_MASK = 0x0fff
+SINGLE, STATEMENT, ARGUMENT, WIDE = 0x1000, 0x2000, 0x4000, 0x8000
+TOKEN_FLAGS = ((SINGLE, "single"), (STATEMENT, "statement"), (ARGUMENT, "argument"), (WIDE, "wide"))
+CALCULATIONS = ("add", "sub", "mul", "div", "mod", "and", "or", "xor",
+                "eq", "ne", "gt", "lt", "ge", "le", "shr", "shl")
+MARKS = {ord(char): char for char in "()[]?"}
+COM_FINFO_OFFSET = 0x1000
+STRUCT_TAG = -5
+THISMOD = 0xffffffff
+HSP_VERSIONS = ("3.51", "3.6", "3.7")
+Token = namedtuple("Token", "offset header kind value skip")
 
 
 def escape(text):
@@ -143,7 +163,7 @@ def decode_script(blob):
     raise HspError("start.ax doesn't decode to an HSP3 script with this transform")
 
 
-def choose_encoding(candidates, utf8_hint):
+def choose_encoding(candidates, utf8_hint, description="DS text candidates"):
     """Choose an encoding for the report and describe any uncertainty."""
     preferred = "utf-8" if utf8_hint else "cp932"
     non_ascii = [item for item in candidates if not item.isascii()]
@@ -160,11 +180,11 @@ def choose_encoding(candidates, utf8_hint):
         valid.append(encoding)
     if len(valid) == 1:
         if utf8_hint and valid[0] == "cp932":
-            return "cp932", "the AX suggests UTF-8 but DS text candidates fit only CP932"
+            return "cp932", f"the AX suggests UTF-8 but {description} fit only CP932"
         return valid[0], None
     if valid:
-        return preferred, f"ambiguous AX encoding. DS text candidates fit CP932 and UTF-8. Using {preferred}"
-    return preferred, f"DS text candidates fit neither CP932 nor UTF-8 throughout. Using {preferred} with replacement"
+        return preferred, f"ambiguous AX encoding. {description} fit CP932 and UTF-8. Using {preferred}"
+    return preferred, f"{description} fit neither CP932 nor UTF-8 throughout. Using {preferred} with replacement"
 
 
 class Script:
@@ -184,15 +204,17 @@ class Script:
         self._validate_records()
         self._validate_extra_options()
         self.text_candidates = self._text_candidates()
+        self.utf8_hint = bool(boot & BOOTOPT_UTF8) or runtime_name in UTF8_RUNTIMES
         self.encoding, self.encoding_warning = encoding, None
         if encoding == "auto":
-            utf8_hint = bool(boot & BOOTOPT_UTF8) or runtime_name in UTF8_RUNTIMES
-            self.encoding, self.encoding_warning = choose_encoding(self.text_candidates, utf8_hint)
+            self.encoding, self.encoding_warning = choose_encoding(self.text_candidates, self.utf8_hint)
 
     def _read_sections(self):
         if len(self.data) < HEADER_SIZE or not self.data.startswith(SCRIPT_ID):
             raise HspError("invalid AX header")
-        _, version, _, declared = struct.unpack_from("<4I", self.data)
+        _, version, variables, declared = struct.unpack_from("<IIiI", self.data)
+        self.header_version = version
+        self.variable_count = variables
         if declared != len(self.data):
             raise HspError(f"AX declares {declared} bytes but contains {len(self.data)}")
         code_start, = struct.unpack_from("<I", self.data, 16)
@@ -317,7 +339,6 @@ class Script:
         options = self.section("EXOPT")
         if not options:
             return
-        variables, = struct.unpack_from("<i", self.data, 8)
         pos = 0
         while pos < len(options):
             tag, length = struct.unpack_from("<HH", options, pos)
@@ -342,7 +363,7 @@ class Script:
                     self._text_bytes(offset, "EXOPT DSINDEX entry")
             else:
                 variable, value_type = struct.unpack_from("<ii", options, pos)
-                if not 0 <= variable < variables or value_type not in VARFIX_TYPES:
+                if not 0 <= variable < self.variable_count or value_type not in VARFIX_TYPES:
                     raise HspError("AX EXOPT VARFIX has an invalid variable index or type")
             pos = end
         raise HspError("AX EXOPT is missing its terminator")
@@ -378,14 +399,18 @@ class Script:
 
     def com_interfaces(self):
         interfaces = {}
-        for index, (flag, iid, _, clsid) in enumerate(self.libraries):
+        for index, (flag, _, _, _) in enumerate(self.libraries):
             if flag == LIBDAT_COM:
-                guid = UUID(bytes_le=self.segment[iid:iid + IID_SIZE])
-                interfaces[index] = (guid, self.text(clsid, "COM class reference", optional=True), [])
+                interfaces[index] = (*self.com_interface(index), [])
         for record in self.functions:
             if record.subid == SUBID_COM and record.target >= 0:
                 interfaces[record.library][2].append(record.target)
         return list(interfaces.values())
+
+    def com_interface(self, index):
+        _, iid, _, clsid = self.libraries[index]
+        guid = UUID(bytes_le=self.segment[iid:iid + IID_SIZE])
+        return guid, self.text(clsid, "COM class reference", optional=True)
 
     def plugins(self):
         return [(flag, self.text(library, "plug-in library"), self.text(function, "plug-in function"))
@@ -403,6 +428,193 @@ class Script:
         return [item.decode(self.encoding, "replace") for item in self.text_candidates]
 
 
+def bytecode_tokens(code):
+    """Read CS tokens in order, including the branch word consumed by cmdfunc_ifcmd."""
+    pos = 0
+    while pos < len(code):
+        start = pos
+        header, = struct.unpack_from("<H", code, pos)
+        kind = header & TYPE_MASK
+        operand = "<I" if header & WIDE else "<H"
+        pos += 2
+        width = struct.calcsize(operand)
+        if pos + width > len(code):
+            raise HspError(f"incomplete CS token operand at byte offset {start:#x}")
+        value, = struct.unpack_from(operand, code, pos)
+        pos += width
+        skip = None
+        if kind == CMPCMD:
+            if pos + 2 > len(code):
+                raise HspError(f"incomplete CS conditional displacement at byte offset {start:#x}")
+            skip, = struct.unpack_from("<H", code, pos)
+            pos += 2
+        yield Token(start, header, kind, value, skip)
+
+
+def mnemonic_columns():
+    table = {}
+    with Path(__file__).resolve().with_name("hsp-opcodes.tsv").open(encoding="utf-8") as source:
+        for line in source:
+            if line.startswith("#"):
+                continue
+            kind, opcode, *names = line.rstrip("\n").split("\t")
+            table[int(kind), int(opcode, 16)] = tuple(names)
+    return table
+
+
+def com_class_kind(name):
+    return "CLSID" if GUID_TEXT.fullmatch(name) else "ProgID"
+
+
+class Disassembly:
+    def __init__(self, script, version, encoding):
+        self.script = script
+        self.tokens = list(bytecode_tokens(script.section("CS")))
+        self.starts = {token.offset for token in self.tokens}
+        self.offsets = script.section("OT")
+        self.mnemonics = mnemonic_columns()
+        if version != "auto":
+            self.versions = (version,)
+        elif script.header_version == 0x350:
+            self.versions = ("3.51",)
+        elif script.header_version == 0x360:
+            self.versions = ("3.6", "3.7")
+        else:
+            raise HspError(f"unknown AX version {script.header_version:#x}. Select --hsp-version")
+        self.columns = [HSP_VERSIONS.index(item) for item in self.versions]
+
+        self.strings = {}
+        for token in self.tokens:
+            if token.kind == STRING and token.value not in self.strings:
+                try:
+                    text = script._text_bytes(token.value, "CS string")
+                except HspError:
+                    text = None
+                self.strings[token.value] = text
+        if encoding == "auto":
+            typed = [value for value in self.strings.values() if value is not None]
+            if typed:
+                script.encoding, script.encoding_warning = choose_encoding(typed, script.utf8_hint,
+                                                                           "typed DS strings")
+
+    def target(self, offset):
+        if offset not in self.starts:
+            return f"invalid CS target {offset:#x}"
+        return f"CS+0x{offset:08x}"
+
+    def label(self, index):
+        prefix = f"OT[{index}]"
+        if not 0 <= index < len(self.offsets) // 4:
+            return f"{prefix} (invalid label index)"
+        words, = struct.unpack_from("<i", self.offsets, index * 4)
+        return f"{prefix} -> {self.target(words * 2)}"
+
+    def builtin(self, kind, value):
+        names = self.mnemonics.get((kind, value), ("-",) * len(HSP_VERSIONS))
+        candidates = [names[index] for index in self.columns]
+        if all(name == "-" for name in candidates):
+            return f"unknown opcode {value:#x}"
+        if len(set(candidates)) == 1:
+            return candidates[0]
+        choices = (f"{version} {name if name != '-' else 'unknown'}"
+                   for version, name in zip(self.versions, candidates))
+        return f"ambiguous opcode {value:#x} ({' / '.join(choices)})"
+
+    def structure(self, value):
+        if value == THISMOD:
+            return "thismod"
+        prefix = f"MINFO[{value}]"
+        if value >= len(self.script.parameters):
+            return f"{prefix} (invalid parameter index)"
+        type_id, subid, offset = self.script.parameters[value]
+        if type_id == STRUCT_TAG:
+            functions = self.script.functions
+            if 0 <= subid < len(functions) and functions[subid].library == MODULE_STRUCT:
+                name = self.script.text(functions[subid].name, "structure name")
+                return f"{prefix} structure FINFO[{subid}] {name!r}"
+            return f"{prefix} (invalid structure index FINFO[{subid}])"
+        return f"{prefix} parameter type={type_id} subid={subid} offset={offset}"
+
+    def call(self, kind, index):
+        prefix = f"FINFO[{index}]"
+        script = self.script
+        if index >= len(script.functions):
+            return f"{prefix} (invalid function index)"
+        record = script.functions[index]
+        if kind == DLLFUNC and record.subid in DLL_SUBIDS:
+            _, name, _, _ = script.libraries[record.library]
+            library = script.text(name, "DLL library name", optional=True)
+            export = script.text(record.name, "DLL function name", optional=True)
+            library_text = repr(library) if library is not None else "<dynamic library>"
+            export_text = repr(export) if export is not None else "<dynamic export>"
+            return f"{prefix} DLL {library_text} export {export_text}"
+        if kind == MODCMD and record.library in (MODULE_COMMAND, MODULE_FUNCTION):
+            name = script.text(record.name, "module function name")
+            role = "command" if record.library == MODULE_COMMAND else "function"
+            return f"{prefix} module {role} {name!r} -> {self.label(record.target)}"
+        if kind == DLLCTRL and record.subid == SUBID_COM:
+            iid, name = script.com_interface(record.library)
+            role = "interface" if record.target == -1 else f"vtable slot {record.target}"
+            detail = f"COM {role} IID {{{str(iid).upper()}}}"
+            if name is not None:
+                detail += f" {com_class_kind(name)} {name!r}"
+            return f"{prefix} {detail}"
+        return f"{prefix} (invalid function kind for {TOKEN_TYPES[kind]})"
+
+    def operand(self, token, following):
+        kind, value = token.kind, token.value
+        if kind == MARK:
+            if value < len(CALCULATIONS):
+                return CALCULATIONS[value]
+            return MARKS.get(value, f"unknown mark {value:#x}")
+        if kind == VAR:
+            status = " (invalid variable index)" if value >= self.script.variable_count else ""
+            return f"var[{value}]{status}"
+        if kind == INUM:
+            signed = value - (1 << 32) if value & 0x80000000 else value
+            return str(signed)
+        if kind == STRING:
+            text = self.strings[value]
+            if text is None:
+                return f"DS+{value:#x} (invalid string reference)"
+            return f"DS+{value:#x} {text.decode(self.script.encoding, 'replace')!r}"
+        if kind == DNUM:
+            segment = self.script.segment
+            if value + 8 > len(segment):
+                return f"DS+{value:#x} (invalid double reference)"
+            number, = struct.unpack_from("<d", segment, value)
+            return f"DS+{value:#x} {number!r}"
+        if kind == STRUCT:
+            return self.structure(value)
+        if kind == LABEL:
+            return self.label(value)
+        if kind in (DLLFUNC, MODCMD):
+            return self.call(kind, value)
+        if kind == DLLCTRL and value >= COM_FINFO_OFFSET:
+            return self.call(kind, value - COM_FINFO_OFFSET)
+
+        name = self.builtin(kind, value)
+        if token.skip is not None:
+            next_offset = token.offset + (8 if token.header & WIDE else 6)
+            return f"{name} skip {token.skip} words -> {self.target(next_offset + token.skip * 2)}"
+        if (kind == PROGCMD and value in (0, 1) and token.header & STATEMENT
+                and following is not None and following.kind != LABEL and not following.header & STATEMENT):
+            return f"{name} (dynamic target)"
+        return name
+
+    def lines(self):
+        versions = " and ".join(self.versions)
+        yield f"HSP AX 0x{self.script.header_version:04x} using {versions} mnemonics"
+        yield "CS byte offset  Header Value     Type       Flags and operand"
+        for index, token in enumerate(self.tokens):
+            following = self.tokens[index + 1] if index + 1 < len(self.tokens) else None
+            kind = TOKEN_TYPES[token.kind] if token.kind < len(TOKEN_TYPES) else f"TYPE_{token.kind:03x}"
+            flags = "|".join(label for bit, label in TOKEN_FLAGS if token.header & bit) or "-"
+            width = 8 if token.header & WIDE else 4
+            raw_value = f"{token.value:0{width}x}"
+            detail = self.operand(token, following)
+            yield f"{token.offset:08x}        {token.header:04x}   {raw_value:8}  {kind:9}  {flags:20}  {detail}"
+
 def script_entry(entries):
     for entry in entries:
         if entry.name.lower().endswith(".ax"):
@@ -415,11 +627,20 @@ def command_list(data, args):
         print(f"{entry.size}\t{escape(entry.name)}" + ("\tencrypted" if entry.encrypted else ""))
 
 
-def command_script(data, args):
+def decode_ax_input(data):
     if not data.startswith(SCRIPT_ID):
         entry = script_entry(read_archive(data))
         data = data[entry.offset:entry.offset + entry.size]
-    plain = decode_script(data)
+    return decode_script(data)
+
+
+def warn_encoding(script):
+    if script.encoding_warning:
+        print(f"hsp-unpack warning. {script.encoding_warning}. Use --encoding to override", file=sys.stderr)
+
+
+def command_script(data, args):
+    plain = decode_ax_input(data)
     script = Script(plain, args.encoding)
     imports = script.imports()
     plugins = script.plugins()
@@ -428,8 +649,7 @@ def command_script(data, args):
     if args.dump:
         with open(args.dump, "wb") as output:
             output.write(plain)
-    if script.encoding_warning:
-        print(f"hsp-unpack warning. {script.encoding_warning}. Use --encoding to override", file=sys.stderr)
+    warn_encoding(script)
     print("[Imports]")
     for library, functions in imports:
         names = [escape(name) if name is not None else "<dynamic export>" for name in functions]
@@ -443,7 +663,7 @@ def command_script(data, args):
         for iid, class_name, slots in interfaces:
             parts = [f"IID {{{str(iid).upper()}}}"]
             if class_name:
-                kind = "CLSID" if GUID_TEXT.fullmatch(class_name) else "ProgID"
+                kind = com_class_kind(class_name)
                 parts.append(f"{kind} {escape(class_name)}")
             parts.extend(f"vtable slot {slot}" for slot in slots)
             print("\t".join(parts))
@@ -451,6 +671,14 @@ def command_script(data, args):
     print("[Text candidates from DS]")
     for text in strings:
         print(escape(text))
+
+
+def command_disasm(data, args):
+    script = Script(decode_ax_input(data), args.encoding)
+    disassembly = Disassembly(script, args.hsp_version, args.encoding)
+    warn_encoding(script)
+    for line in disassembly.lines():
+        print(line)
 
 
 def safe_name(name):
@@ -505,9 +733,15 @@ def main():
     command = commands.add_parser("script", help="imports, COM interfaces and DS text candidates from an AX")
     command.add_argument("file")
     command.add_argument("--dump", help="also write the decoded script to this file")
-    command.add_argument("--encoding", choices=("auto", "cp932", "utf-8"), default="auto",
-                         help="AX text encoding (auto checks the DS bytes and uses the runtime hints)")
     command.set_defaults(handler=command_script)
+    disasm = commands.add_parser("disasm", help="list HSP bytecode tokens, operands and static targets")
+    disasm.add_argument("file")
+    disasm.add_argument("--hsp-version", choices=("auto", *HSP_VERSIONS), default="auto",
+                        help="mnemonic table (auto leaves 3.6 and 3.7 opcode conflicts explicit)")
+    disasm.set_defaults(handler=command_disasm)
+    for parser_with_encoding in (command, disasm):
+        parser_with_encoding.add_argument("--encoding", choices=("auto", "cp932", "utf-8"), default="auto",
+                                          help="AX text encoding (auto checks DS bytes and runtime hints)")
     command = commands.add_parser("extract", help="write the files, with start.ax decoded")
     command.add_argument("file")
     command.add_argument("dir")

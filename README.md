@@ -69,8 +69,8 @@ and game files. New skills get added as they're needed.
   extracts, what it runs and the registry keys it writes. 7-Zip extracts the files but doesn't show this.
 - `bin/hsp-unpack` reads standalone AX files from the official Windows HSP releases through 3.7 and DPMX
   archives through HSP 3.6 without running them. It lists archive entries (`list`), shows DLL imports,
-  COM interfaces and vtable slots, plug-ins and DS text candidates (`script`), and writes archive files
-  (`extract`).
+  COM interfaces and vtable slots, plug-ins and DS text candidates (`script`), disassembles the
+  bytecode (`disasm`), and writes archive files (`extract`).
 
 ## Setup
 
@@ -295,6 +295,8 @@ hsp-unpack list keygen.exe
 hsp-unpack script keygen.exe --dump start.ax
 hsp-unpack script start.ax
 hsp-unpack script start.ax --encoding utf-8
+hsp-unpack disasm keygen.exe --hsp-version 3.6
+hsp-unpack disasm start.ax --hsp-version 3.7
 hsp-unpack extract keygen.exe /tmp/keygen-files
 ```
 
@@ -311,11 +313,29 @@ independent of the display encoding.
 
 `[Text candidates from DS]` lists NUL-separated byte sequences of at least four bytes after
 excluding registered binary IIDs. Binary data that meets this threshold can appear on its own or
-run into a neighboring string and influence the encoding choice. Automatic detection remains
-heuristic until the disassembler can resolve text through typed references.
+run into a neighboring string and influence the encoding choice. Use `disasm` to read the strings
+referenced by bytecode tokens.
 
 The COM report labels a valid braced GUID as a CLSID and reports other class strings as ProgID
 candidates, following the runtime's lookup order. The report does not resolve the Windows registry.
+
+`disasm` accepts standalone AX and scripts recoverable from DPMX archives. It lists one token per
+row with the raw header and value in hex, the type, flags and interpreted operand. Addresses are
+byte offsets from the start of CS. Conditional instructions show their encoded skip in 16-bit words
+and the resulting CS address. Label operands resolve through OT. Module calls, DLL exports and COM
+references resolve through the AX tables. COM methods are identified by their interface and slot.
+Loop back edges that depend on the active runtime loop and jumps through variables have no direct
+static target in the listing.
+
+An AX header of `0x0360` can come from HSP 3.6 or 3.7. Automatic mode shows both interpretations
+when the mnemonic tables disagree. For example, `0x1e` is `resume` in 3.6 and `varprop` in 3.7.
+Use `--hsp-version 3.51`, `3.6` or `3.7` to select a table explicitly. Unknown tokens and invalid
+operand references are shown in the listing. Incomplete tokens or conditional displacements
+end the command with an error. Automatic encoding for the disassembly uses valid typed string
+references when available. The same `--encoding` override applies.
+
+The opcode table in `bin/hsp-opcodes.tsv` includes the OpenHSP BSD three-clause notices and the
+revisions used for the mnemonic tables. Keep it next to the script when installing the tool.
 
 AX validation covers the DSINDEX and VARFIX records emitted by the official HSP 3.6 and 3.7
 compilers. Other EXOPT tags are rejected. OpenHSP 3.6 builds targeting native Linux x86-64 can
@@ -357,4 +377,5 @@ skipped without it, the `vcall` ones also need `capstone`, and the `inno-unpack`
 
 ## License
 
-MIT, see `LICENSE`.
+The repository uses the MIT license in `LICENSE`. The HSP opcode table carries its OpenHSP
+BSD three-clause notices in `bin/hsp-opcodes.tsv`.

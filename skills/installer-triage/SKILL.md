@@ -240,10 +240,12 @@ use a DPM2 archive, which `hsp-unpack` doesn't read.
 nsis-script KeyGen.exe
 7z x KeyGen.exe -okg
 hsp-unpack script 'kg/$TEMP/keygen.exe'
+hsp-unpack disasm 'kg/$TEMP/keygen.exe'
 ```
 
-A clean list here describes declared imports and text. It doesn't show HSP's built-in commands such as `exec`, and
-the instructions aren't disassembled, so run a keygen only in a disposable environment, with no network
+A clean script report describes declared imports and text. The disassembly shows built-in commands such
+as `exec`, typed operands and static targets. Select the HSP version explicitly if an opcode has
+different meanings in 3.6 and 3.7. Run a keygen only in a disposable environment, with no network
 and no shared folders beyond an empty one for its output. A sandbox contains the program and proves nothing
 about it. One that notices the sandbox and stays quiet looks clean, so a quiet run isn't a reason to run it
 on the real machine. What matters is that only checked output leaves, such as a license file read as text.

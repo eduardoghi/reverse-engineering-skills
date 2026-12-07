@@ -1,0 +1,273 @@
+# HSP opcode names adapted from OpenHSP src/hspcmp/hspcmd.cpp and src/hsp3/hsp3code.cpp.
+# The 3.51 column uses the HSP 3.5-era reference with behavior checked against the 3.51 compiler.
+# OpenHSP revisions
+# https://github.com/onitama/OpenHSP/tree/ec81454cb5eac9d62ab214e10cca332ac3b44244
+# https://github.com/onitama/OpenHSP/tree/b3f5abe784f94ba22efa37e114deeff922f6692a
+# https://github.com/onitama/OpenHSP/tree/456fd2c8c20e8dd26eebfe1f00f1e6adeb64058b
+#
+# BSD 3-Clause License
+#
+# Copyright (c) 1997-2018, onion software/onitama
+# in collaboration with Sencha, Yume-Yume Yuuka, Y-JINN, chobin,
+# Usuaji, Kenji Yuukoku, puma, tom, sakura, fujidig, zakki, naznyark,
+# Lonely Wolf, Shark++, HyperPageProject, Chokuto, S.Programs,
+# Yuki, K-K, USK, NGND001, yoshis, naka, JET, eller, arue, mjhd_otsuka, tds12
+# Copyright (c) 1993-2020, ONION software/onitama
+# Copyright (c) 1993-2025, ONION software/onitama
+# All rights reserved.
+#
+# Redistribution and use in source and binary forms, with or without
+# modification, are permitted provided that the following conditions are met:
+#
+# 1. Redistributions of source code must retain the above copyright notice, this
+#    list of conditions and the following disclaimer.
+#
+# 2. Redistributions in binary form must reproduce the above copyright notice,
+#    this list of conditions and the following disclaimer in the documentation
+#    and/or other materials provided with the distribution.
+#
+# 3. Neither the name of the copyright holder nor the names of its
+#    contributors may be used to endorse or promote products derived from
+#    this software without specific prior written permission.
+#
+# THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+# AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+# IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+# DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+# FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+# DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+# SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+# CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+# OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+# OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+# Type	Opcode (hex)	3.51	3.6	3.7
+8	0000	onexit	onexit	onexit
+8	0001	onerror	onerror	onerror
+8	0002	onkey	onkey	onkey
+8	0003	onclick	onclick	onclick
+8	0004	oncmd	oncmd	oncmd
+8	0011	exist	exist	exist
+8	0012	delete	delete	delete
+8	0013	mkdir	mkdir	mkdir
+8	0014	chdir	chdir	chdir
+8	0015	dirlist	dirlist	dirlist
+8	0016	bload	bload	bload
+8	0017	bsave	bsave	bsave
+8	0018	bcopy	bcopy	bcopy
+8	0019	memfile	memfile	memfile
+8	001a	poke	poke	poke
+8	001b	wpoke	wpoke	wpoke
+8	001c	lpoke	lpoke	lpoke
+8	001d	getstr	getstr	getstr
+8	001e	chdpm	chdpm	chdpm
+8	001f	memexpand	memexpand	memexpand
+8	0020	memcpy	memcpy	memcpy
+8	0021	memset	memset	memset
+8	0022	notesel	notesel	notesel
+8	0023	noteadd	noteadd	noteadd
+8	0024	notedel	notedel	notedel
+8	0025	noteload	noteload	noteload
+8	0026	notesave	notesave	notesave
+8	0027	randomize	randomize	randomize
+8	0028	noteunsel	noteunsel	noteunsel
+8	0029	noteget	noteget	noteget
+8	002a	split	split	split
+8	002b	strrep	strrep	strrep
+8	002c	setease	setease	setease
+8	002d	sortval	sortval	sortval
+8	002e	sortstr	sortstr	sortstr
+8	002f	sortnote	sortnote	sortnote
+8	0030	sortget	sortget	sortget
+9	0000	button	button	button
+9	0001	chgdisp	chgdisp	chgdisp
+9	0002	exec	exec	exec
+9	0003	dialog	dialog	dialog
+9	0008	mmload	mmload	mmload
+9	0009	mmplay	mmplay	mmplay
+9	000a	mmstop	mmstop	mmstop
+9	000b	mci	mci	mci
+9	000c	pset	pset	pset
+9	000d	pget	pget	pget
+9	000e	syscolor	syscolor	syscolor
+9	000f	mes	mes	mes
+9	0010	title	title	title
+9	0011	pos	pos	pos
+9	0012	circle	circle	circle
+9	0013	cls	cls	cls
+9	0014	font	font	font
+9	0015	sysfont	sysfont	sysfont
+9	0016	objsize	objsize	objsize
+9	0017	picload	picload	picload
+9	0018	color	color	color
+9	0019	palcolor	palcolor	palcolor
+9	001a	palette	palette	palette
+9	001b	redraw	redraw	redraw
+9	001c	width	width	width
+9	001d	gsel	gsel	gsel
+9	001e	gcopy	gcopy	gcopy
+9	001f	gzoom	gzoom	gzoom
+9	0020	gmode	gmode	gmode
+9	0021	bmpsave	bmpsave	bmpsave
+9	0022	hsvcolor	hsvcolor	hsvcolor
+9	0023	getkey	getkey	getkey
+9	0024	listbox	listbox	listbox
+9	0025	chkbox	chkbox	chkbox
+9	0026	combox	combox	combox
+9	0027	input	input	input
+9	0028	mesbox	mesbox	mesbox
+9	0029	buffer	buffer	buffer
+9	002a	screen	screen	screen
+9	002b	bgscr	bgscr	bgscr
+9	002c	mouse	mouse	mouse
+9	002d	objsel	objsel	objsel
+9	002e	groll	groll	groll
+9	002f	line	line	line
+9	0030	clrobj	clrobj	clrobj
+9	0031	boxf	boxf	boxf
+9	0032	objprm	objprm	objprm
+9	0033	objmode	objmode	objmode
+9	0034	stick	stick	stick
+9	0035	grect	grect	grect
+9	0036	grotate	grotate	grotate
+9	0037	gsquare	gsquare	gsquare
+9	0038	gradf	gradf	gradf
+9	0039	objimage	objimage	objimage
+9	003a	objskip	objskip	objskip
+9	003b	objenable	objenable	objenable
+9	003c	celload	celload	celload
+9	003d	celdiv	celdiv	celdiv
+9	003e	celput	celput	celput
+9	003f	gfilter	gfilter	gfilter
+9	0040	setreq	setreq	setreq
+9	0041	getreq	getreq	getreq
+9	0042	mmvol	mmvol	mmvol
+9	0043	mmpan	mmpan	mmpan
+9	0044	mmstat	mmstat	mmstat
+9	0045	mtlist	mtlist	mtlist
+9	0046	mtinfo	mtinfo	mtinfo
+9	0047	devinfo	devinfo	devinfo
+9	0048	devinfoi	devinfoi	devinfoi
+9	0049	devprm	devprm	devprm
+9	004a	devcontrol	devcontrol	devcontrol
+9	004b	httpload	httpload	httpload
+9	004c	httpinfo	httpinfo	httpinfo
+9	004d	-	objcolor	objcolor
+9	004e	-	rgbcolor	rgbcolor
+9	004f	-	viewcalc	viewcalc
+9	0050	-	layerobj	layerobj
+9	005c	-	celbitmap	celbitmap
+9	005d	gmulcolor	gmulcolor	gmulcolor
+9	005e	setcls	setcls	setcls
+9	005f	celputm	celputm	celputm
+10	0000	mousex	mousex	mousex
+10	0001	mousey	mousey	mousey
+10	0002	mousew	mousew	mousew
+10	0003	hwnd	hwnd	hwnd
+10	0004	hinstance	hinstance	hinstance
+10	0005	hdc	hdc	hdc
+10	0100	ginfo	ginfo	ginfo
+10	0101	objinfo	objinfo	objinfo
+10	0102	dirinfo	dirinfo	dirinfo
+10	0103	sysinfo	sysinfo	sysinfo
+11	0000	if	if	if
+11	0001	else	else	else
+13	0000	int	int	int
+13	0001	rnd	rnd	rnd
+13	0002	strlen	strlen	strlen
+13	0003	length	length	length
+13	0004	length2	length2	length2
+13	0005	length3	length3	length3
+13	0006	length4	length4	length4
+13	0007	vartype	vartype	vartype
+13	0008	gettime	gettime	gettime
+13	0009	peek	peek	peek
+13	000a	wpeek	wpeek	wpeek
+13	000b	lpeek	lpeek	lpeek
+13	000c	varptr	varptr	varptr
+13	000d	varuse	varuse	varuse
+13	000e	noteinfo	noteinfo	noteinfo
+13	000f	instr	instr	instr
+13	0010	abs	abs	abs
+13	0011	limit	limit	limit
+13	0012	getease	getease	getease
+13	0013	notefind	notefind	notefind
+13	0014	varsize	varsize	varsize
+13	0100	str	str	str
+13	0101	strmid	strmid	strmid
+13	0103	strf	strf	strf
+13	0104	getpath	getpath	getpath
+13	0105	strtrim	strtrim	strtrim
+13	0180	sin	sin	sin
+13	0181	cos	cos	cos
+13	0182	tan	tan	tan
+13	0183	atan	atan	atan
+13	0184	sqrt	sqrt	sqrt
+13	0185	double	double	double
+13	0186	absf	absf	absf
+13	0187	expf	expf	expf
+13	0188	logf	logf	logf
+13	0189	limitf	limitf	limitf
+13	018a	powf	powf	powf
+13	018b	geteasef	geteasef	geteasef
+14	0000	system	system	system
+14	0001	hspstat	hspstat	hspstat
+14	0002	hspver	hspver	hspver
+14	0003	stat	stat	stat
+14	0004	cnt	cnt	cnt
+14	0005	err	err	err
+14	0006	strsize	strsize	strsize
+14	0007	looplev	looplev	looplev
+14	0008	sublev	sublev	sublev
+14	0009	iparam	iparam	iparam
+14	000a	wparam	wparam	wparam
+14	000b	lparam	lparam	lparam
+14	000c	refstr	refstr	refstr
+14	000d	refdval	refdval	refdval
+15	0000	goto	goto	goto
+15	0001	gosub	gosub	gosub
+15	0002	return	return	return
+15	0003	break	break	break
+15	0004	repeat	repeat	repeat
+15	0005	loop	loop	loop
+15	0006	continue	continue	continue
+15	0007	wait	wait	wait
+15	0008	await	await	await
+15	0009	dim	dim	dim
+15	000a	sdim	sdim	sdim
+15	000b	foreach	foreach	foreach
+15	000c	foreach-check	foreach-check	foreach-check
+15	000d	dimtype	dimtype	dimtype
+15	000e	dup	dup	dup
+15	000f	dupptr	dupptr	dupptr
+15	0010	end	end	end
+15	0011	stop	stop	stop
+15	0012	newmod	newmod	newmod
+15	0014	delmod	delmod	delmod
+15	0016	mref	mref	mref
+15	0017	run	run	run
+15	0018	exgoto	exgoto	exgoto
+15	0019	on	on	on
+15	001a	mcall	mcall	mcall
+15	001b	assert	assert	assert
+15	001c	logmes	logmes	logmes
+15	001d	newlab	newlab	newlab
+15	001e	resume	resume	varprop
+15	001f	yield	yield	-
+15	0020	-	strexchange	strexchange
+17	0000	newcom	newcom	newcom
+17	0001	querycom	querycom	querycom
+17	0002	delcom	delcom	delcom
+17	0003	cnvstow	cnvstow	cnvstow
+17	0004	comres	comres	comres
+17	0005	axobj	axobj	axobj
+17	0006	winobj	winobj	winobj
+17	0007	sendmsg	sendmsg	sendmsg
+17	0008	comevent	comevent	comevent
+17	0009	comevarg	comevarg	comevarg
+17	000a	sarrayconv	sarrayconv	sarrayconv
+17	000c	cnvstoa	cnvstoa	cnvstoa
+17	0100	callfunc	callfunc	callfunc
+17	0101	cnvwtos	cnvwtos	cnvwtos
+17	0102	comevdisp	comevdisp	comevdisp
+17	0103	libptr	libptr	libptr
+17	0104	cnvatos	cnvatos	cnvatos
