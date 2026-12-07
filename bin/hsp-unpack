@@ -2,7 +2,7 @@
 """Read programs written in HSP (Hot Soup Processor) without running them.
 
   hsp-unpack list FILE
-  hsp-unpack script FILE [--dump OUT]
+  hsp-unpack script FILE [--dump OUT] [--encoding auto|cp932|utf-8]
   hsp-unpack extract FILE DIR
 
 An HSP program is a stock runtime with a DPMX archive appended to it, so the PE on
@@ -30,23 +30,37 @@ import os
 import re
 import struct
 import sys
+from bisect import bisect_right
 from collections import namedtuple
 from uuid import UUID
 
 ARCHIVE_ID = b"DPMX"
 SCRIPT_ID = b"HSP3"
 ENTRY_SIZE = 32
-# Fields of HSPHED, in 32-bit words. The sections are pairs of offset and size.
-HEADER_WORDS = 20
-TOTAL_SIZE, CODE_SEGMENT, DATA_SEGMENT, LIBRARIES, FUNCTIONS = 3, 4, 6, 12, 14
-LIBRARY_SIZE, FUNCTION_SIZE = 16, 28
-LIBDAT_FLAG_COMOBJ, STRUCTPRM_SUBID_COMOBJ = 4, -7
+HEADER_SIZE, PLUGIN_HEADER_SIZE, EXTENDED_HEADER_SIZE = 80, 96, 112
+TOTAL_SIZE = 12
+LIBDAT = struct.Struct("<iiii")
+STRUCTDAT = struct.Struct("<hh6i")
+STRUCTPRM = struct.Struct("<hhi")
+HPIDAT = struct.Struct("<hhiii")
+# HSPHED section names, directory offsets and widths of fixed-width records.
+AX_SECTIONS = (
+    ("CS", 16, 2), ("DS", 24, 1), ("OT", 32, 4), ("DI", 40, 1),
+    ("LIBDAT", 48, LIBDAT.size), ("FINFO", 56, STRUCTDAT.size),
+    ("MINFO", 64, STRUCTPRM.size), ("FINFO2", 72, 1),
+    ("HPIDAT", 80, HPIDAT.size), ("SR", 96, 1), ("EXOPT", 104, 4),
+)
+LIBDAT_NONE, LIBDAT_DLL, LIBDAT_MODULE, LIBDAT_COM = 0, 1, 3, 4
+DLL_SUBIDS = {-3, -5}
+# The runtime changes the subid after binding. These values are invalid on disk.
+DLL_BOUND_SUBIDS = {-4, -6}
+MODULE_FUNCTIONS = {-1, -2, -3}
+SUBID_COM, COM_OBJECT_PARAM = -7, -12
 IID_SIZE = 16
-BOOT_OPTION, BOOTOPT_UTF8 = 88, 0x20000
-# After those words, pt_hpidat and the size of HPIDAT in bytes, a short (HSP 3.0 and later). Each
-# HPIDAT is flag, option, library and function, and the runtime loads the library of every entry
-# with HPIDAT_FLAG_TYPEFUNC and calls the function before the script starts (hsp3extlib.cpp).
-PLUGIN_TABLE, PLUGIN_SIZE, PLUGIN_LOADED = 80, 16, 0
+GUID_TEXT = re.compile(r"[0-9A-Fa-f]{8}(?:-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}")
+BOOT_OPTION, BOOTOPT_RUNTIME, BOOTOPT_UTF8 = 88, 0x1000, 0x20000
+UTF8_RUNTIMES = {b"hsp3utf", b"hsp3utf.exe", b"hsp3utf.hrt"}
+PLUGIN_LOADED = 0
 # The flag of an entry the runtime decrypts as it reads it (d_fenc in dpmread.cpp).
 ENCRYPTED_SUFFIX = ".encrypted"
 # The FPACK header of HSP 3.7 (HFPHED in filepack.h), the ID, the file count and the tables.
@@ -60,6 +74,7 @@ class HspError(Exception):
 
 
 Entry = namedtuple("Entry", "name encrypted offset size")
+Function = namedtuple("Function", "library subid param_start param_count name stack_size target flags")
 
 
 def escape(text):
@@ -113,104 +128,213 @@ def decode_script(blob):
 
     The magic alone leaves a few candidates, so the size in the header has to match too.
     """
-    if len(blob) < HEADER_WORDS * 4:
+    if len(blob) < HEADER_SIZE:
         raise HspError("the script is too short to hold a header")
     if blob[:4] == SCRIPT_ID:
         return blob
     for xor_key in range(256):
         add_key = (SCRIPT_ID[0] - (blob[0] ^ xor_key)) & 0xFF
-        start = unscramble(blob[:HEADER_WORDS * 4], xor_key, add_key)
-        if start[:4] == SCRIPT_ID and struct.unpack_from("<I", start, TOTAL_SIZE * 4)[0] == len(blob):
+        start = unscramble(blob[:HEADER_SIZE], xor_key, add_key)
+        if start[:4] == SCRIPT_ID and struct.unpack_from("<I", start, TOTAL_SIZE)[0] == len(blob):
             return unscramble(blob, xor_key, add_key)
     raise HspError("start.ax doesn't decode to an HSP3 script with this transform")
 
 
 class Script:
-    def __init__(self, data):
+    """Validated sections and metadata of a decoded AX."""
+
+    def __init__(self, data, encoding="auto"):
         self.data = data
-        self.words = struct.unpack_from(f"<{HEADER_WORDS}I", data)
-        self.segment = self._section(DATA_SEGMENT)
-        self.encoding = "cp932"
-        if min(self.words[CODE_SEGMENT], len(data)) >= BOOT_OPTION + 4:
-            boot_option = struct.unpack_from("<I", data, BOOT_OPTION)[0]
-            if boot_option & BOOTOPT_UTF8:
-                self.encoding = "utf-8"
+        self.sections = self._read_sections()
+        self.segment = bytes(self.section("DS"))
+        boot, runtime = self._boot_options()
+        runtime_name = self._runtime_name(runtime) if boot & BOOTOPT_RUNTIME else b""
+        if encoding == "auto":
+            encoding = "utf-8" if boot & BOOTOPT_UTF8 or runtime_name in UTF8_RUNTIMES else "cp932"
+        self.encoding = encoding
+        self.libraries = list(LIBDAT.iter_unpack(self.section("LIBDAT")))
+        self.functions = [Function(*record) for record in STRUCTDAT.iter_unpack(self.section("FINFO"))]
+        self.parameters = list(STRUCTPRM.iter_unpack(self.section("MINFO")))
+        self.plugin_records = list(HPIDAT.iter_unpack(self.section("HPIDAT")))
+        self.iids = self._read_iids()
+        self._validate_records()
 
-    def _section(self, field):
-        offset, size = self.words[field], self.words[field + 1]
-        if offset + size > len(self.data):
-            raise HspError("a section runs past the end of the script")
-        return self.data[offset:offset + size]
+    def _read_sections(self):
+        if len(self.data) < HEADER_SIZE or not self.data.startswith(SCRIPT_ID):
+            raise HspError("invalid AX header")
+        _, version, _, declared = struct.unpack_from("<4I", self.data)
+        if declared != len(self.data):
+            raise HspError(f"AX declares {declared} bytes but contains {len(self.data)}")
+        code_start, = struct.unpack_from("<I", self.data, 16)
+        # Older headers can end before HPIDAT, or carry the runtime name just after it.
+        header_size = EXTENDED_HEADER_SIZE
+        if version < 0x350:
+            header_size = HEADER_SIZE if code_start == HEADER_SIZE else PLUGIN_HEADER_SIZE
+        if not header_size <= code_start <= declared:
+            raise HspError("AX code section starts outside the payload")
 
-    def text(self, index):
+        sections = {}
+        for name, field, width in AX_SECTIONS:
+            if field + 8 > header_size or (name == "EXOPT" and version < 0x360):
+                continue
+            offset, size = struct.unpack_from("<Ih" if name == "HPIDAT" else "<II", self.data, field)
+            if size < 0 or size % width:
+                raise HspError(f"AX {name} section has an incomplete record")
+            if offset + size > declared:
+                raise HspError(f"AX {name} section runs past the end of the script")
+            if size and offset < header_size:
+                raise HspError(f"AX {name} section overlaps the header")
+            sections[name] = (offset, offset + size)
+        occupied = sorted((start, end, name) for name, (start, end) in sections.items() if start != end)
+        previous_end = header_size
+        for start, end, name in occupied:
+            if start < previous_end:
+                raise HspError(f"AX {name} section overlaps another section")
+            previous_end = end
+        if "SR" in sections and sections["SR"][1] > code_start:
+            raise HspError("AX runtime options extend beyond the code start")
+        return sections
+
+    def section(self, name):
+        start, end = self.sections.get(name, (0, 0))
+        return memoryview(self.data)[start:end]
+
+    def _boot_options(self):
+        if "HPIDAT" not in self.sections:
+            return 0, 0
+        return struct.unpack_from("<II", self.data, BOOT_OPTION)
+
+    def _runtime_name(self, offset):
+        code_start, _ = self.sections["CS"]
+        start, end = self.sections.get("SR", (PLUGIN_HEADER_SIZE, code_start))
+        if not start <= offset < end <= code_start:
+            raise HspError("AX runtime name is outside the runtime options")
+        stop = self.data.find(b"\0", offset, end)
+        if stop <= offset:
+            raise HspError("AX runtime name is empty or unterminated")
+        return self.data[offset:stop].lower()
+
+    def _read_iids(self):
+        positions = sorted({name for flag, name, _, _ in self.libraries if flag == LIBDAT_COM})
+        previous_end = 0
+        for offset in positions:
+            if not 0 <= offset <= len(self.segment) - IID_SIZE:
+                raise HspError("a COM IID runs past the bounds of the data segment")
+            if offset < previous_end:
+                raise HspError("COM IIDs overlap in the data segment")
+            previous_end = offset + IID_SIZE
+        return positions
+
+    def _text_bytes(self, index, field, optional=False):
+        if index == -1 and optional:
+            return None
         if not 0 <= index < len(self.segment):
-            return ""
+            raise HspError(f"{field} does not point to a string in DS")
         end = self.segment.find(b"\0", index)
-        return self.segment[index:end].decode(self.encoding, "replace") if end >= 0 else ""
+        if end < 0:
+            raise HspError(f"{field} points to an unterminated string in DS")
+        iid = bisect_right(self.iids, end) - 1
+        if iid >= 0 and self.iids[iid] + IID_SIZE > index:
+            raise HspError(f"{field} overlaps a binary COM IID in DS")
+        return self.segment[index:end]
 
-    def libraries(self):
-        raw = self._section(LIBRARIES)
-        return [struct.unpack_from("<iiii", raw, pos) for pos in range(0, len(raw) - LIBRARY_SIZE + 1, LIBRARY_SIZE)]
+    def text(self, index, field, optional=False):
+        value = self._text_bytes(index, field, optional)
+        return None if value is None else value.decode(self.encoding, "replace")
 
-    def functions(self):
-        raw = self._section(FUNCTIONS)
-        for pos in range(0, len(raw) - FUNCTION_SIZE + 1, FUNCTION_SIZE):
-            # STRUCTDAT library index, subid, name in DS, and otindex.
-            yield struct.unpack_from("<hh8xi4xi", raw, pos)
+    def _validate_records(self):
+        interfaces = set()
+        for index, (flag, name, _, clsid) in enumerate(self.libraries):
+            if flag == LIBDAT_DLL:
+                self._text_bytes(name, f"DLL library {index} name", optional=True)
+            elif flag == LIBDAT_COM:
+                interfaces.add(index)
+                if self._text_bytes(clsid, f"COM class reference {index}", optional=True) == b"":
+                    raise HspError(f"COM class reference {index} points to an empty string in DS")
+            elif flag not in (LIBDAT_NONE, LIBDAT_MODULE):
+                raise HspError(f"LIBDAT record {index} has invalid on-disk type {flag}")
+
+        declarations = set()
+        for index, record in enumerate(self.functions):
+            self._validate_parameters(index, record)
+            if record.subid == SUBID_COM:
+                if record.library not in interfaces:
+                    raise HspError("a COM function refers to an invalid interface")
+                if self._validate_com_function(index, record):
+                    if record.library in declarations:
+                        raise HspError(f"COM interface {record.library} has multiple declarations")
+                    declarations.add(record.library)
+            elif record.library >= 0 or record.subid in DLL_SUBIDS | DLL_BOUND_SUBIDS:
+                self._validate_dll_function(index, record)
+            elif record.library in MODULE_FUNCTIONS:
+                self._text_bytes(record.name, f"module function {index} name")
+            else:
+                raise HspError(f"FINFO record {index} has invalid type or library index {record.library}")
+
+        if interfaces != declarations:
+            raise HspError(f"COM interface {min(interfaces - declarations)} has no declaration")
+        for index, (_, _, library, function, _) in enumerate(self.plugin_records):
+            self._text_bytes(library, f"HPIDAT record {index} library name")
+            self._text_bytes(function, f"HPIDAT record {index} function name")
+
+    def _validate_parameters(self, index, record):
+        if min(record.param_start, record.param_count, record.stack_size) < 0:
+            raise HspError(f"FINFO record {index} has a negative parameter range or stack size")
+        if record.param_start + record.param_count > len(self.parameters):
+            raise HspError(f"FINFO record {index} has a parameter range outside MINFO")
+
+    def _validate_dll_function(self, index, record):
+        if record.subid not in DLL_SUBIDS:
+            raise HspError(f"DLL function {index} has invalid on-disk type {record.subid}")
+        if not 0 <= record.library < len(self.libraries) or self.libraries[record.library][0] != LIBDAT_DLL:
+            raise HspError(f"DLL function {index} refers to an invalid library")
+        self._text_bytes(record.name, f"DLL function {index} name", optional=True)
+
+    def _validate_com_function(self, index, record):
+        if record.name != -1:
+            raise HspError(f"COM record {index} must omit its function name")
+        if record.target == -1 and record.param_count == 0 and record.stack_size == 0:
+            return True
+        if record.target < 0:
+            raise HspError(f"COM record {index} has an invalid vtable slot")
+        if record.param_count == 0 or record.stack_size < 4:
+            raise HspError(f"COM method {index} has no first COM object parameter")
+        param_type, _, offset = self.parameters[record.param_start]
+        if param_type != COM_OBJECT_PARAM or offset != 0:
+            raise HspError(f"COM method {index} has no first COM object parameter")
+        return False
 
     def imports(self):
-        """Return each declared library with the functions the script binds from it."""
-        libraries = {index: (self.text(name), []) for index, (flag, name, _, _) in enumerate(self.libraries())
-                     if flag != LIBDAT_FLAG_COMOBJ}
-        for index, subid, name, _ in self.functions():
-            if index in libraries and subid != STRUCTPRM_SUBID_COMOBJ and name >= 0:
-                libraries[index][1].append(self.text(name))
+        libraries = {index: (self.text(name, "DLL library name", optional=True), [])
+                     for index, (flag, name, _, _) in enumerate(self.libraries) if flag == LIBDAT_DLL}
+        for record in self.functions:
+            if record.subid in DLL_SUBIDS:
+                libraries[record.library][1].append(self.text(record.name, "DLL function name", optional=True))
         return list(libraries.values())
-
-    def com_libraries(self):
-        for index, (flag, iid, _, clsid) in enumerate(self.libraries()):
-            if flag == LIBDAT_FLAG_COMOBJ:
-                if not 0 <= iid <= len(self.segment) - IID_SIZE:
-                    raise HspError("a COM IID runs past the bounds of the data segment")
-                yield index, iid, clsid
 
     def com_interfaces(self):
         interfaces = {}
-        for index, iid, clsid in self.com_libraries():
-            class_name = self.text(clsid)
-            if clsid != -1 and not class_name:
-                raise HspError("a COM class reference does not point to a string")
-            interfaces[index] = (UUID(bytes_le=self.segment[iid:iid + IID_SIZE]), class_name, [])
-        for index, subid, _, slot in self.functions():
-            if subid == STRUCTPRM_SUBID_COMOBJ:
-                if index not in interfaces:
-                    raise HspError("a COM function refers to an invalid interface")
-                # The #usecom record has otindex -1. #comfunc records hold the vtable slot.
-                if slot >= 0:
-                    interfaces[index][2].append(slot)
+        for index, (flag, iid, _, clsid) in enumerate(self.libraries):
+            if flag == LIBDAT_COM:
+                guid = UUID(bytes_le=self.segment[iid:iid + IID_SIZE])
+                interfaces[index] = (guid, self.text(clsid, "COM class reference", optional=True), [])
+        for record in self.functions:
+            if record.subid == SUBID_COM and record.target >= 0:
+                interfaces[record.library][2].append(record.target)
         return list(interfaces.values())
 
     def plugins(self):
-        """Return (flag, library, function) for each plug-in that #regcmd declares."""
-        if len(self.data) < PLUGIN_TABLE + 6:
-            return []
-        offset, size = struct.unpack_from("<Ih", self.data, PLUGIN_TABLE)
-        if size <= 0 or offset + size > len(self.data):
-            return []
-        return [(flag, self.text(library), self.text(function))
-                for flag, _, library, function in (struct.unpack_from("<hhii", self.data, pos)
-                                                    for pos in range(offset, offset + size - PLUGIN_SIZE + 1, PLUGIN_SIZE))]
+        return [(flag, self.text(library, "plug-in library"), self.text(function, "plug-in function"))
+                for flag, _, library, function, _ in self.plugin_records]
 
     def strings(self):
-        iids = [iid for _, iid, _ in self.com_libraries()]
-        segment = bytearray(self.segment) if iids else self.segment
-        for iid in iids:
-            # The last IID byte can sit immediately before a string in DS.
+        segment = bytearray(self.segment) if self.iids else self.segment
+        for iid in self.iids:
+            # An IID can be followed immediately by a string in DS.
             segment[iid:iid + IID_SIZE] = bytes(IID_SIZE)
         return [item.decode(self.encoding, "replace") for item in segment.split(b"\0") if len(item) >= 4]
 
-
-def script_entry(data, entries):
+def script_entry(entries):
     for entry in entries:
         if entry.name.lower().endswith(".ax"):
             return entry
@@ -224,10 +348,10 @@ def command_list(data, args):
 
 def command_script(data, args):
     if not data.startswith(SCRIPT_ID):
-        entry = script_entry(data, read_archive(data))
+        entry = script_entry(read_archive(data))
         data = data[entry.offset:entry.offset + entry.size]
     plain = decode_script(data)
-    script = Script(plain)
+    script = Script(plain, args.encoding)
     imports = script.imports()
     plugins = script.plugins()
     interfaces = script.com_interfaces()
@@ -237,7 +361,8 @@ def command_script(data, args):
             output.write(plain)
     print("[Imports]")
     for library, functions in imports:
-        print("\t".join([escape(library)] + [escape(name) for name in functions]))
+        names = [escape(name) if name is not None else "<dynamic export>" for name in functions]
+        print("\t".join([escape(library) if library is not None else "<dynamic library>", *names]))
     for flag, library, function in plugins:
         loaded = "loaded at start" if flag == PLUGIN_LOADED else f"flag {flag}"
         print(f"{escape(library)}\t#regcmd {escape(function)} ({loaded})")
@@ -247,7 +372,8 @@ def command_script(data, args):
         for iid, class_name, slots in interfaces:
             parts = [f"IID {{{str(iid).upper()}}}"]
             if class_name:
-                kind = "CLSID" if class_name.startswith("{") else "ProgID"
+                guid_text = class_name[1:-1] if class_name.startswith("{") and class_name.endswith("}") else class_name
+                kind = "CLSID" if GUID_TEXT.fullmatch(guid_text) else "ProgID"
                 parts.append(f"{kind} {escape(class_name)}")
             parts.extend(f"vtable slot {slot}" for slot in slots)
             print("\t".join(parts))
@@ -309,6 +435,8 @@ def main():
     command = commands.add_parser("script", help="imports, COM interfaces and strings of a standalone or packed AX")
     command.add_argument("file")
     command.add_argument("--dump", help="also write the decoded script to this file")
+    command.add_argument("--encoding", choices=("auto", "cp932", "utf-8"), default="auto",
+                         help="AX string encoding (default auto uses the runtime metadata and falls back to CP932)")
     command.set_defaults(handler=command_script)
     command = commands.add_parser("extract", help="write the files, with start.ax decoded")
     command.add_argument("file")

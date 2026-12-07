@@ -22,7 +22,7 @@ spec = importlib.util.spec_from_loader("hsp_unpack", loader)
 hsp = importlib.util.module_from_spec(spec)
 loader.exec_module(hsp)
 
-HEADER_SIZE = 80
+HEADER_SIZE = 112
 FIXTURES = Path(__file__).resolve().parent / "fixtures" / "hsp"
 
 
@@ -42,20 +42,19 @@ def script(imports=(), strings=(), extra=b"", plugins=()):
     names = [library for library, _ in imports] + [name for _, functions in imports for name in functions] + list(strings)
     names += [name for _, library, function in plugins for name in (library, function)]
     data, offsets = segment(names)
-    libraries = b"".join(struct.pack("<iiii", 0, offsets[library], 0, 0) for library, _ in imports)
+    libraries = b"".join(struct.pack("<iiii", 1, offsets[library], 0, -1) for library, _ in imports)
     functions = b""
     for index, (_, called) in enumerate(imports):
         for name in called:
-            functions += struct.pack("<hhiiiiii", index, 0, 0, 0, offsets[name], 0, 0, 0)
+            functions += struct.pack("<hhiiiiii", index, -3, 0, 0, offsets[name], 0, 0, 0)
     # The script's own functions have a negative index and must not be listed.
     functions += struct.pack("<hhiiiiii", -1, 0, 0, 0, 0, 0, 0, 0)
     code = b"\x00" * 16 + extra
     sections = [code, data, b"", b"", libraries, functions]
     hpidat = b"".join(struct.pack("<hhii", flag, 0, offsets[library], offsets[function]) + bytes(4)
                       for flag, library, function in plugins)
-    header = HEADER_SIZE + (16 if plugins else 0)
     words = [0] * 20
-    position = header
+    position = HEADER_SIZE
     for field, body in zip((4, 6, 8, 10, 12, 14), sections):
         words[field] = position
         words[field + 1] = len(body)
@@ -63,9 +62,8 @@ def script(imports=(), strings=(), extra=b"", plugins=()):
     words[1] = 0x360
     words[3] = position + len(hpidat)
     body = struct.pack("<20I", *words)
-    if plugins:
-        # pt_hpidat, the size of HPIDAT in bytes, max_varhpi, bootoption and runtime.
-        body += struct.pack("<IhhII", position, len(hpidat), 0, 0, 0)
+    body += struct.pack("<Ihh6I", position, len(hpidat), 0, 0, 0, HEADER_SIZE, 0,
+                        position + len(hpidat), 0)
     return b"HSP3" + body[4:] + b"".join(sections) + hpidat
 
 
@@ -210,15 +208,34 @@ class OfficialBuilds(ToolCase):
                 self.assertEqual(code, 0, err)
                 self.assertEqual(out, expected)
 
-    def test_utf8_ax_uses_the_encoding_declared_in_the_header(self):
-        data = bytearray((FIXTURES / "3.7-release.ax").read_bytes())
-        boot_option, = struct.unpack_from("<I", data, 88)
-        struct.pack_into("<I", data, 88, boot_option | 0x20000)
-        start = data.index(b"HSP fixture\0")
-        data[start:start + 11] = "\u3042\u3044\u3046ok".encode("utf-8")
-        code, out, err = self.run_tool("script", self.write(data))
+    def test_official_utf8_ax_encoding(self):
+        directory = FIXTURES / "encoding"
+        manifest = json.loads((directory / "manifest.json").read_text(encoding="utf-8"))
+        for name, info in manifest["inputs"].items():
+            self.assert_file_info((directory / name).read_bytes(), info)
+        expected = "日本語のサンプル"
+        cp932 = expected.encode("utf-8").decode("cp932", "replace")
+        for name, info in manifest["fixtures"].items():
+            path = directory / name
+            self.assert_file_info(path.read_bytes(), info)
+            for encoding, text in (
+                ("auto", cp932 if name.endswith("-unmarked.ax") else expected),
+                ("cp932", cp932),
+                ("utf-8", expected),
+            ):
+                with self.subTest(file=name, encoding=encoding):
+                    dump = Path(self.folder.name) / "utf8.ax"
+                    code, out, err = self.run_tool("script", path, "--encoding", encoding, "--dump", dump)
+                    self.assertEqual(code, 0, err)
+                    self.assertIn(text, out.splitlines())
+                    self.assertEqual(dump.read_bytes(), path.read_bytes())
+
+    def test_encoding_option_also_applies_to_packed_ax(self):
+        data = (FIXTURES / "encoding" / "3.6-utf8-unmarked.ax").read_bytes()
+        packed = program([("start.ax", scramble(data, 13, 186, -1))])
+        code, out, err = self.run_tool("script", self.write(packed), "--encoding", "utf-8")
         self.assertEqual(code, 0, err)
-        self.assertIn("\u3042\u3044\u3046ok", out.splitlines())
+        self.assertIn("日本語のサンプル", out.splitlines())
 
 
 class Decoding(unittest.TestCase):
@@ -272,6 +289,58 @@ class Commands(ToolCase):
         code, out, err = self.run_tool("script", path)
         self.assertEqual(code, 0, err)
         self.assertIn("wininet.dll", out)
+
+    def test_dll_wildcards_and_legacy_function_type(self):
+        plain = bytearray(script([("a.dll", ["proc"]), ("b.dll", ["other"])]))
+        libs, _, functions = struct.unpack_from("<III", plain, 48)
+        struct.pack_into("<i", plain, libs + 4, -1)
+        struct.pack_into("<h", plain, functions + 2, -5)
+        struct.pack_into("<i", plain, functions + 12, -1)
+        code, out, err = self.run_tool("script", self.write(plain))
+        self.assertEqual(code, 0, err)
+        self.assertIn("<dynamic library>\t<dynamic export>", out.splitlines())
+        self.assertIn("b.dll\tother", out.splitlines())
+
+    def test_non_dll_library_types_do_not_create_imports(self):
+        plain = bytearray(script([("a.dll", []), ("b.dll", [])]))
+        libs, = struct.unpack_from("<I", plain, 48)
+        struct.pack_into("<i", plain, libs, 0)
+        struct.pack_into("<i", plain, libs + 16, 3)
+        code, out, err = self.run_tool("script", self.write(plain))
+        self.assertEqual(code, 0, err)
+        self.assertEqual(out.splitlines()[:3], ["[Imports]", "", "[Strings]"])
+
+    def test_com_class_is_classified_by_guid_syntax(self):
+        ax = (FIXTURES / "3.7-release.ax").read_bytes()
+        clsid = b"{0002DF01-0000-0000-C000-000000000046}"
+        for new, kind in ((b"{Z002DF01-0000-0000-C000-000000000046}", "ProgID"),
+                          (clsid[1:-1], "CLSID")):
+            with self.subTest(value=new):
+                code, out, err = self.run_tool("script", self.write(ax.replace(clsid, new.ljust(len(clsid), b"\0"))))
+                self.assertEqual(code, 0, err)
+                self.assertIn(f"\t{kind} {new.decode('ascii')}\tvtable slot 6", out)
+
+    def test_vtable_slot_zero_is_a_method(self):
+        data = bytearray((FIXTURES / "3.7-release.ax").read_bytes())
+        functions, = struct.unpack_from("<I", data, 56)
+        struct.pack_into("<i", data, functions + 56 + 20, 0)
+        code, out, err = self.run_tool("script", self.write(data))
+        self.assertEqual(code, 0, err)
+        self.assertIn("ProgID Scripting.Dictionary\tvtable slot 0", out)
+
+    def test_legacy_packed_ax_with_a_shorter_header(self):
+        ax = bytearray(script([("a.dll", ["proc"])]))
+        del ax[96:112]
+        struct.pack_into("<I", ax, 4, 0x330)
+        struct.pack_into("<I", ax, 12, len(ax))
+        for field in range(16, 88, 8):
+            offset, = struct.unpack_from("<I", ax, field)
+            if offset:
+                struct.pack_into("<I", ax, field, offset - 16)
+        data = program([("start.ax", scramble(ax, 13, 186, -1))])
+        code, out, err = self.run_tool("script", self.write(data))
+        self.assertEqual(code, 0, err)
+        self.assertIn("a.dll\tproc", out.splitlines())
 
     def test_dump_writes_the_decoded_script(self):
         data, plain = self.sample()
@@ -364,13 +433,95 @@ class Commands(ToolCase):
 
 
 class Failures(ToolCase):
+    def assert_script_rejected(self, data, message):
+        dump = Path(self.folder.name) / "keep.ax"
+        dump.write_bytes(b"existing data")
+        code, out, err = self.run_tool("script", self.write(data), "--dump", dump)
+        self.assertEqual(code, 2)
+        self.assertEqual(out, "")
+        self.assertIn(message, err)
+        self.assertEqual(dump.read_bytes(), b"existing data")
+
+    def test_ax_declared_size_is_checked_for_standalone_and_packed_input(self):
+        ax = script()
+        for data in (ax + b"trailer", ax[:-1], program([("start.ax", ax[:-1])])):
+            with self.subTest(length=len(data)):
+                self.assert_script_rejected(data, "AX declares")
+
+    def test_sections_and_record_widths_are_checked_before_dump(self):
+        ax = (FIXTURES / "3.7-release.ax").read_bytes()
+        ds, = struct.unpack_from("<I", ax, 24)
+        for field, value, message in (
+            (16, 96, "code section starts outside"),
+            (24, 108, "DS section overlaps the header"),
+            (40, ds, "section overlaps another section"),
+            (80, len(ax), "HPIDAT section runs past the end"),
+            (20, 3, "CS section has an incomplete record"),
+            (36, 5, "OT section has an incomplete record"),
+            (52, 63, "LIBDAT section has an incomplete record"),
+            (60, 167, "FINFO section has an incomplete record"),
+            (68, 23, "MINFO section has an incomplete record"),
+            (84, 15, "HPIDAT section has an incomplete record"),
+            (108, 3, "EXOPT section has an incomplete record"),
+        ):
+            with self.subTest(field=field, value=value):
+                data = bytearray(ax)
+                struct.pack_into("<I", data, field, value)
+                self.assert_script_rejected(data, message)
+
+    def test_runtime_name_must_be_contained_in_its_section(self):
+        data = bytearray((FIXTURES / "encoding" / "3.6-utf8-runtime-name.ax").read_bytes())
+        code, = struct.unpack_from("<I", data, 16)
+        struct.pack_into("<I", data, 92, code)
+        self.assert_script_rejected(data, "runtime name is outside the runtime options")
+
+    def test_dll_records_and_references_are_validated(self):
+        ax = (FIXTURES / "3.7-release.ax").read_bytes()
+        ds, ds_size = struct.unpack_from("<II", ax, 24)
+        libs, _, functions = struct.unpack_from("<III", ax, 48)
+        plugins, = struct.unpack_from("<I", ax, 80)
+        tail = ax.index(b"other branch\0", ds) - ds
+        cases = (
+            ("<i", libs, 2, "LIBDAT record 0 has invalid on-disk type"),
+            ("<i", libs, 3, "DLL function 0 refers to an invalid library"),
+            ("<i", libs + 4, -2, "DLL library 0 name does not point to a string"),
+            ("<h", functions, -1, "DLL function 0 refers to an invalid library"),
+            ("<h", functions, 4, "DLL function 0 refers to an invalid library"),
+            ("<h", functions, 1, "DLL function 0 refers to an invalid library"),
+            ("<h", functions + 2, -4, "DLL function 0 has invalid on-disk type"),
+            ("<h", functions + 2, 0, "DLL function 0 has invalid on-disk type"),
+            ("<i", functions + 8, 4, "parameter range outside MINFO"),
+            ("<i", functions + 12, ds_size, "DLL function 0 name does not point to a string"),
+            ("<i", plugins + 8, ds_size, "HPIDAT record 0 function name does not point to a string"),
+        )
+        for fmt, offset, value, message in cases:
+            with self.subTest(offset=offset, value=value):
+                data = bytearray(ax)
+                struct.pack_into(fmt, data, offset, value)
+                self.assert_script_rejected(data, message)
+        data = bytearray(ax)
+        struct.pack_into("<i", data, functions + 12, tail)
+        data[ds + ds_size - 1] = ord("x")
+        self.assert_script_rejected(data, "DLL function 0 name points to an unterminated string")
+
+    def test_dll_and_com_strings_cannot_reference_binary_iids(self):
+        ax = (FIXTURES / "3.7-release.ax").read_bytes()
+        libs, _, functions = struct.unpack_from("<III", ax, 48)
+        iid, = struct.unpack_from("<i", ax, libs + 16 + 4)
+        for offset in (libs + 4, libs + 16 + 12, functions + 12):
+            for string_start in (iid, iid + 4):
+                with self.subTest(offset=offset, string_start=string_start):
+                    data = bytearray(ax)
+                    struct.pack_into("<i", data, offset, string_start)
+                    self.assert_script_rejected(data, "overlaps a binary COM IID")
+
     def test_com_references_outside_their_tables_are_refused(self):
         original = (FIXTURES / "3.7-release.ax").read_bytes()
         ds_size, = struct.unpack_from("<I", original, 28)
         libs, _, functions, _ = struct.unpack_from("<4I", original, 48)
         for fmt, offset, value, message in (
             ("<i", libs + 16 + 4, ds_size - 15, "a COM IID runs past"),
-            ("<i", libs + 16 + 12, ds_size, "a COM class reference"),
+            ("<i", libs + 16 + 12, ds_size, "COM class reference"),
             ("<h", functions + 28, 0, "a COM function refers to an invalid interface"),
         ):
             with self.subTest(message=message):
@@ -382,6 +533,23 @@ class Failures(ToolCase):
                 self.assertEqual(out, "")
                 self.assertIn(message, err)
                 self.assertFalse(dump.exists())
+
+    def test_com_declarations_and_vtable_slots_are_validated(self):
+        ax = (FIXTURES / "3.7-release.ax").read_bytes()
+        functions, _, parameters = struct.unpack_from("<III", ax, 56)
+        declaration, method = functions + 28, functions + 56
+        for fmt, field, value, message in (
+            ("<i", method + 20, -2, "invalid vtable slot"),
+            ("<i", method + 20, -1, "invalid vtable slot"),
+            ("<i", declaration + 20, 0, "no first COM object parameter"),
+            ("<i", method + 12, 0, "must omit its function name"),
+            ("<h", parameters + 8, 4, "no first COM object parameter"),
+            ("<h", declaration, 2, "multiple declarations"),
+        ):
+            with self.subTest(field=field, value=value):
+                data = bytearray(ax)
+                struct.pack_into(fmt, data, field, value)
+                self.assert_script_rejected(data, message)
 
     def test_short_standalone_ax_is_refused(self):
         code, _, err = self.run_tool("script", self.write(b"HSP3"))

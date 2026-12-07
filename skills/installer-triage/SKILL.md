@@ -228,6 +228,7 @@ runtime, a crypto DLL, a music player and a tracker module. `nsis-script` shows 
 extracts, runs and deletes. Both are also written in HSP, which makes `keygen.exe` a stock runtime with the
 logic in an archive after it. `hsp-unpack script` prints DLL imports, COM interfaces with their IIDs,
 CLSIDs or ProgIDs and vtable slots, and strings. It accepts standalone AX files through HSP 3.7.
+If the compiler emitted unmarked UTF-8 strings, use `script --encoding utf-8` to display them.
 A `#regcmd` line is a plug-in DLL that the runtime loads and runs before the
 script starts. `list` marks the files packed with `#epack`, whose cipher isn't public, and `extract` writes
 them as stored with `.encrypted` added, so their bytes say nothing about what they hold. HSP 3.7 programs

@@ -293,8 +293,16 @@ nsis-script setup.exe --strings
 hsp-unpack list keygen.exe
 hsp-unpack script keygen.exe --dump start.ax
 hsp-unpack script start.ax
+hsp-unpack script start.ax --encoding utf-8
 hsp-unpack extract keygen.exe /tmp/keygen-files
 ```
+
+For `script`, `--encoding auto` uses UTF-8 when the AX boot flag requests it or names the standard
+`hsp3utf` runtime. Otherwise it uses CP932. The compiler can emit UTF-8 strings without recording
+either hint, and a runtime can be named independently of the string encoding. The AX data segment also
+holds binary values, so automatic mode uses the header instead of guessing from those bytes.
+Use `--encoding cp932` or `--encoding utf-8` to override it. The choice only affects displayed text.
+`--dump` writes the original decoded AX bytes after validation.
 
 `--clean` only empties directories that java-decompile created or initialized while they were empty
 (they have a `.java-decompile-output` marker). It refuses any other non-empty folder.
