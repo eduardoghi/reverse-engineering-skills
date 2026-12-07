@@ -2585,7 +2585,10 @@ class CompilerLayoutTest(unittest.TestCase):
         loader = importlib.machinery.SourceFileLoader("bpl_xref_layout", BPL_XREF)
         module = importlib.util.module_from_spec(importlib.util.spec_from_loader("bpl_xref_layout", loader))
         loader.exec_module(module)
-        flow = module.function_flow(module.Image(self.path), self.addr["caller"], self.addr["caller"])
+        img = module.Image(self.path)
+        # pefile keeps the file mapped until close(), and Windows can't delete an open file.
+        self.addCleanup(img.pe.close)
+        flow = module.function_flow(img, self.addr["caller"], self.addr["caller"])
         self.assertNotIsInstance(flow, str)
         self.assertFalse(flow.once(("def", self.addr["branchy"])))
 
