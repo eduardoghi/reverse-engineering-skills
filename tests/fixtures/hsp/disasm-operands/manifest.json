@@ -1,0 +1,251 @@
+{
+  "wine": "wine-11.23",
+  "release": "3.6",
+  "inputs": {
+    "bload-novar.hsp": {
+      "size": 23,
+      "sha256": "0cf96303c51d81392903ae9646cd5992c510f54c24c5d22bf7b221ca90ec1b39"
+    },
+    "button-nolabel.hsp": {
+      "size": 24,
+      "sha256": "c035a0a1931b70c0896c5741fb53081a1d7ebea5bc8458f776cbd1fba629fb81"
+    },
+    "chkbox-one.hsp": {
+      "size": 24,
+      "sha256": "c855940d24038bb0e72ab46294809e2877028a88b8628c381810261345e265ed"
+    },
+    "dim-none.hsp": {
+      "size": 17,
+      "sha256": "9503ae351c7be1c214b97850b2e65d3ce4f7c3c0ff065d87a1a2ebea02d06d45"
+    },
+    "dirlist-novar.hsp": {
+      "size": 23,
+      "sha256": "c287ec274680b0e94d11485dcd13b7d41c6aad9ac54208e002b476d9deb7f3ad"
+    },
+    "dup-one.hsp": {
+      "size": 19,
+      "sha256": "3960994a74d65245d7d83b489c008a1fa4251fb34c4681ee3d3874e6136fa056"
+    },
+    "exgoto-full.hsp": {
+      "size": 34,
+      "sha256": "82cf55c340fa7c6d70b436befcfa5aa97c8d2cbce693973fb46a4e9f8d4ff03a"
+    },
+    "exist-none.hsp": {
+      "size": 19,
+      "sha256": "2cdb3c1ff350fc924715096fa558d7b5cb2811833c734b06809fb1585a7f2175"
+    },
+    "foreach-ok.hsp": {
+      "size": 31,
+      "sha256": "90fca5cc322dfa5a676fe6b6e1a8e7c7279ef3d16086ea2889f8b1b2ec17015b"
+    },
+    "getstr-one.hsp": {
+      "size": 22,
+      "sha256": "aab0d1b5565611484bc29b9da6c380af38f3942493247d30ddfed9ee498d3db5"
+    },
+    "gosub-expr.hsp": {
+      "size": 49,
+      "sha256": "7f8866292857764a3da174590769f1d50fe7cbc5841a822df7f8748335be0857"
+    },
+    "goto-var.hsp": {
+      "size": 25,
+      "sha256": "2d0902e9080b88570dd79721d3576a398e87c6b43713a40f8b3eb2f03ca8516e"
+    },
+    "layerobj-ok.hsp": {
+      "size": 45,
+      "sha256": "8a313cadd9e4d1c6885ada46d15c91b5701f41977a7978c30e2028d493ab1165"
+    },
+    "listbox-ok.hsp": {
+      "size": 24,
+      "sha256": "639f98c7a752b499e9e499e837f17104bf185fd28f4e6c772c45f9f79de6da31"
+    },
+    "mesbox-none.hsp": {
+      "size": 20,
+      "sha256": "dccd703da869be77da4cfdd09e0bae830cb3ef52caf57e109719fe93c79cc195"
+    },
+    "newcom-none.hsp": {
+      "size": 20,
+      "sha256": "7fc029510b09cf69d951bbb10dc885567de12a0464ba0d09c6ef1477ce6d2746"
+    },
+    "notesel-none.hsp": {
+      "size": 21,
+      "sha256": "ec001bff1ee14ae471a9cf29e5b83453032c377ec79825c7fb3b77af16503166"
+    },
+    "on-goto.hsp": {
+      "size": 37,
+      "sha256": "d680de05046d0c81e4d780063a8cdad41bad2a5ff6291a59936b75d228288ec3"
+    },
+    "oncmd-two.hsp": {
+      "size": 46,
+      "sha256": "16e7ec7faf480089dbc3b26fbe6f781402981389b027a6cad10fbdada01ce02a"
+    },
+    "onexit-plain.hsp": {
+      "size": 32,
+      "sha256": "f95f2fee7d774f69f79fc6859663c5b22e05cdde40a58d042d037355e07a4cc4"
+    },
+    "onkey-gosub.hsp": {
+      "size": 40,
+      "sha256": "99f4a482da993f8684e9a4e4855c724102a12419a388935ac6b64cd30ebce9f1"
+    },
+    "poke-none.hsp": {
+      "size": 18,
+      "sha256": "67e6c3b74a79f423c874b38e7a4809f20fdf6b4e425a3fca80b2fa39397ac2ed"
+    },
+    "repeat-nested.hsp": {
+      "size": 68,
+      "sha256": "d9f48a4f4ad824a36890229c70d181961ff9e0e27566c22ae176c1cf3bc83ec1"
+    },
+    "sdim-ok.hsp": {
+      "size": 15,
+      "sha256": "a1767f681bd30fa395429581aad65ab11f17f7c3a3f0099511b838847e2d8f05"
+    },
+    "split-one.hsp": {
+      "size": 21,
+      "sha256": "d3703a8b7346e883151912d7101f0a6554040e21c281db9e42a73cb13a964ccd"
+    },
+    "strrep-two.hsp": {
+      "size": 27,
+      "sha256": "508ef6a9153bdc4f1ccc71515fb86c6add3c1d44ccc91365772f386ed03e0ba8"
+    },
+    "title-none.hsp": {
+      "size": 19,
+      "sha256": "7f2410c1695806ba723336f76f8335d49978a00758fe51ea4263ca334a21a195"
+    }
+  },
+  "fixtures": {
+    "bload-novar.ax": {
+      "size": 154,
+      "sha256": "07cbd72f074b20364624e19b7a35fbe3c375ad990bbe8670173321962c9fcc6f",
+      "source": "bload-novar.hsp"
+    },
+    "button-nolabel.ax": {
+      "size": 154,
+      "sha256": "7d34d09e3d47dc0a9b40a341a99403e55a13125198678eed11d73e191047a771",
+      "source": "button-nolabel.hsp"
+    },
+    "chkbox-one.ax": {
+      "size": 154,
+      "sha256": "27470ee12b13061f10f0898585e91aa6bfb34125448c69baff803abd31dc9664",
+      "source": "chkbox-one.hsp"
+    },
+    "dim-none.ax": {
+      "size": 148,
+      "sha256": "118af402b2a71a14cbf6e676640488976b43a3f68961e35e430219f02235d54c",
+      "source": "dim-none.hsp"
+    },
+    "dirlist-novar.ax": {
+      "size": 152,
+      "sha256": "98387ac0ce7cc043353b5c06d514b887a5797d1940ea3205b217b5d17ddb5994",
+      "source": "dirlist-novar.hsp"
+    },
+    "dup-one.ax": {
+      "size": 152,
+      "sha256": "53f62b0ff55f8ff539db3f6b0e3b4421efc56dfcb6d05a98c0f7557e377fbf9f",
+      "source": "dup-one.hsp"
+    },
+    "exgoto-full.ax": {
+      "size": 170,
+      "sha256": "3ce5b70d8f0489fd349b348967ab45c07c817248b1c636cbec5db6eb4163f02c",
+      "source": "exgoto-full.hsp"
+    },
+    "exist-none.ax": {
+      "size": 148,
+      "sha256": "90dc4a4c675840c1cd368d4e3736a75f96e8a902a38f26fc1733814980e71e8b",
+      "source": "exist-none.hsp"
+    },
+    "foreach-ok.ax": {
+      "size": 174,
+      "sha256": "7aebbe3a984c70ec2570b810cd4a5ea5a5621708e069d79fd37c0943f7880e45",
+      "source": "foreach-ok.hsp"
+    },
+    "getstr-one.ax": {
+      "size": 152,
+      "sha256": "2e0b1aa0ed7340eabc04782e585588551acb8226f4dcfc70e20d1578bd16d1b7",
+      "source": "getstr-one.hsp"
+    },
+    "gosub-expr.ax": {
+      "size": 174,
+      "sha256": "5bcb07579ea88532c90fc3cad8f317a95c6b43b4dfc67430b7b96323869ef4d5",
+      "source": "gosub-expr.hsp"
+    },
+    "goto-var.ax": {
+      "size": 158,
+      "sha256": "3b20ae03a2e1d8ab05efc5670bbf2180f6885b8e6cb7b85a8ec4ffefec9cd7a6",
+      "source": "goto-var.hsp"
+    },
+    "layerobj-ok.ax": {
+      "size": 178,
+      "sha256": "a6e415be5d1f5b2999474299eff4efc7d03987ea5a2268a4e237727815c49cc8",
+      "source": "layerobj-ok.hsp"
+    },
+    "listbox-ok.ax": {
+      "size": 152,
+      "sha256": "73775dc227711f3bd2abc4bfaba8f41c42e463848390744786751743557905b7",
+      "source": "listbox-ok.hsp"
+    },
+    "mesbox-none.ax": {
+      "size": 148,
+      "sha256": "34529e0f3c48fb0a906caf801efaa4b32944adc87128f6817bcbf411316f27a9",
+      "source": "mesbox-none.hsp"
+    },
+    "newcom-none.ax": {
+      "size": 148,
+      "sha256": "527093c058f839fe9adb52f43991fe1025b6827f793999050e46b9adbf4c4f92",
+      "source": "newcom-none.hsp"
+    },
+    "notesel-none.ax": {
+      "size": 148,
+      "sha256": "d9f6be1c597d06a14b0c45554c6a8ec64175624edb90752152a522c02027c3c8",
+      "source": "notesel-none.hsp"
+    },
+    "on-goto.ax": {
+      "size": 174,
+      "sha256": "36f543a7481e5ae53f8dd8ebf5cf3f20efa2bbc124f34a5750e516ae0b228758",
+      "source": "on-goto.hsp"
+    },
+    "oncmd-two.ax": {
+      "size": 174,
+      "sha256": "9e83d6730ddbfac97279f49f61f8cef341b36550698fa8ba0e279b74b44ab611",
+      "source": "oncmd-two.hsp"
+    },
+    "onexit-plain.ax": {
+      "size": 166,
+      "sha256": "59b12744bb446cb79679577a174792f26c144fa1f240d53bf3a09d60798ca8e0",
+      "source": "onexit-plain.hsp"
+    },
+    "onkey-gosub.ax": {
+      "size": 170,
+      "sha256": "339633d67a1264fe62ea999b2a1b958fae506b9ae0ac73e73eb6512cd228d338",
+      "source": "onkey-gosub.hsp"
+    },
+    "poke-none.ax": {
+      "size": 148,
+      "sha256": "d4fe4851886dec5063b34e819f88411968e93be8961b2cf035d07c4800c2f381",
+      "source": "poke-none.hsp"
+    },
+    "repeat-nested.ax": {
+      "size": 208,
+      "sha256": "777402a129f3838c6a5bc7b32b20f7fb92a022be97fc97268e37573c00326eca",
+      "source": "repeat-nested.hsp"
+    },
+    "sdim-ok.ax": {
+      "size": 146,
+      "sha256": "85552412f8cbcdf387526f444f94f0385bb45189a8053a086b00221dc2cd5961",
+      "source": "sdim-ok.hsp"
+    },
+    "split-one.ax": {
+      "size": 152,
+      "sha256": "76694009510b3a06ee5b594585393970d8a53dfbdd12c54f221388e969ca9d8e",
+      "source": "split-one.hsp"
+    },
+    "strrep-two.ax": {
+      "size": 158,
+      "sha256": "68652bdafda9eaf5b93dcfdb0df1ae2e6a4d6d4f3c47547c97ec89cf98e80644",
+      "source": "strrep-two.hsp"
+    },
+    "title-none.ax": {
+      "size": 148,
+      "sha256": "11ccd0c6a45c0940e61d9b6d03c40e8cf790d9989805ebce5b13f5b750b50ccf",
+      "source": "title-none.hsp"
+    }
+  }
+}

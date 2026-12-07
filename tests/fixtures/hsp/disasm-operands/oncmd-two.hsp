@@ -1,0 +1,2 @@
+oncmd gosub *k, 0x10 : stop : *k : return
+end

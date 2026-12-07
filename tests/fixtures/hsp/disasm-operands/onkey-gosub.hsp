@@ -1,0 +1,2 @@
+onkey gosub *k : stop : *k : return
+end

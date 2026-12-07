@@ -1,0 +1,2 @@
+l = *a : goto l : *a
+end

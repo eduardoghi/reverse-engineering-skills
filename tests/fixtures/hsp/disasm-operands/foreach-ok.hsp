@@ -1,0 +1,2 @@
+dim a,3 : foreach a : loop
+end

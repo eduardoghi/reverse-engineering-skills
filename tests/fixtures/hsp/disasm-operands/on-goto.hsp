@@ -1,0 +1,2 @@
+n=1 : on n goto *a, *b : *a : *b
+end
