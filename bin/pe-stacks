@@ -10,14 +10,15 @@ process. perf unwinds its frames as 64-bit ones, so --call-graph=fp gives
 garbage and the PE images show up as [JIT] or as DLLs without symbols. The
 dwarf mode still copies the raw user stack of every sample. This tool reads
 that copy, takes every 32-bit word that points into an executable section of
-a PE image right after a call instruction, and treats it as a return address.
-The words closer to the stack pointer are the deeper frames, and the sampled
-instruction pointer, when it is in a PE image, is the innermost one: the
-function that was running.
+a PE image right after the bytes of a call instruction, and lists it as a
+candidate for a return address. The words closer to the stack pointer are the
+deeper frames. The sampled instruction pointer, when it is in a PE image, is the
+innermost frame, the function that was running, and the only one that is known.
 
 A stack scan finds stale return addresses too, left by calls that already
-returned. They repeat less than the real chain, so read the counts, not a
-single sample. Names come from the export table, so a nested or private
+returned, and words after call bytes that are part of another instruction, since
+nothing tells where the instructions before them start. They repeat less than the
+real chain, so read the counts, not a single sample. Names come from the export table, so a nested or private
 function shows as the export before it plus an offset.
 """
 import argparse
@@ -183,39 +184,49 @@ def main():
         maps = open("/proc/%s/maps" % args.pid).read().splitlines()
     else:
         ap.error("give the PID or --maps")
-    ranges = load_images(maps)
-    starts = [r[0] for r in ranges]
+    report(samples(args.perf_data), load_images(maps), args)
 
-    inclusive = collections.Counter()
-    running_functions = set()
+
+def report(sample_list, ranges, args):
+    """Print the summary of (time, ip, stack) samples. Only the frame from the instruction pointer
+    is known, and the words of the stack are candidates for return addresses."""
+    starts = [r[0] for r in ranges]
+    running_counts = collections.Counter()
+    candidates = collections.Counter()
     paths = collections.Counter()
     per_second = collections.Counter()
     total = 0
-    for t, ip, stack in samples(args.perf_data):
+    for t, ip, stack in sample_list:
         if not args.t0 <= t < args.t1 or ip > 0xFFFFFFFF:
             continue
         frames, running = frames_of(ranges, starts, ip, stack)
         if running:
-            running_functions.add(frames[0].rsplit("+", 1)[0])
+            running_counts[frames[0].rsplit("+", 1)[0]] += 1
+            frames = ["ip " + frames[0]] + frames[1:]
         total += 1
         per_second[int(t)] += 1
-        for f in set(f.rsplit("+", 1)[0] for f in frames):
-            inclusive[f] += 1
+        for f in set(f.rsplit("+", 1)[0] for f in frames[1 if running else 0:]):
+            candidates[f] += 1
         if args.module:
-            frames = frames[[i for i, f in enumerate(frames) if f.startswith(args.module + "!")][0]:] \
-                if any(f.startswith(args.module + "!") for f in frames) else []
+            mine = [i for i, f in enumerate(frames) if f.removeprefix("ip ").startswith(args.module + "!")]
+            frames = frames[mine[0]:] if mine else []
         paths[tuple(frames[:args.depth])] += 1
 
     print("%d samples of 32-bit code" % total)
     print("\nsamples per second:", " ".join("%d:%d" % kv for kv in sorted(per_second.items())))
-    # The outer frames every sample shares hide by default, but never a function caught running.
-    common = [f for f, n in inclusive.items() if n == total and f not in running_functions]
-    print("\nfunctions on the stack (inclusive):")
+    print("\nrunning functions, from the instruction pointer:")
+    for f, n in running_counts.most_common(args.top):
+        print("%6d %5.1f%%  %s" % (n, 100.0 * n / max(total, 1), f))
+    # A candidate is a stack word right after the bytes of a call. It can be a stale return
+    # address, or a word that follows call bytes inside another instruction, such as the
+    # immediate of mov eax, 0xD0FF0000.
+    common = [f for f, n in candidates.items() if n == total]
+    print("\nfunctions on the stack, from return-address candidates (inclusive):")
     if common and not args.all:
         print("  %d functions found in every sample are hidden, --all lists them" % len(common))
-    for f, n in [kv for kv in inclusive.most_common() if args.all or kv[0] not in common][:args.top]:
+    for f, n in [kv for kv in candidates.most_common() if args.all or kv[0] not in common][:args.top]:
         print("%6d %5.1f%%  %s" % (n, 100.0 * n / max(total, 1), f))
-    print("\ninnermost frames, deepest first:")
+    print("\ninnermost frames, deepest first (ip is where the sample ran, the rest are candidates):")
     for p, n in paths.most_common(args.top):
         print("%6d  %s" % (n, "  <  ".join(p) or "(none)"))
 

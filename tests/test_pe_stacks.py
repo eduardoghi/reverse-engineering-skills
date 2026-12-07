@@ -7,7 +7,10 @@ outside the code. perf isn't needed, since the tests read the frames of one samp
 does. Run with
 `python3 -m unittest discover -s tests`. Needs pefile.
 """
+import argparse
+import contextlib
 import importlib.machinery
+import io
 import importlib.util
 import os
 import struct
@@ -53,6 +56,8 @@ def build(path):
     put(0x50, b"\xe8\x00\x00\xef\xff\xc3", "after_finally")
     put(0x58, b"\xff\x59\xc3", "after_far_call")                             # FF /3, here pop ecx; ret
     put(0x60, b"\xe8" + struct.pack("<i", 0x7000000), "after_call_outside")   # call rel32 out of the code
+    # mov eax, 0xD0FF0000 ends with ff d0, the bytes of call eax, which a stack scan can't tell apart.
+    put(0x70, b"\x90\x90\xb8\x00\x00\xff\xd0", "after_mov_with_call_bytes")
     at["hot_leaf"], at["middle"], at["outer"] = va + 0x40, va + 0x20, va
 
     names = [b"hot_leaf", b"middle", b"outer"]
@@ -125,6 +130,21 @@ class FramesTest(unittest.TestCase):
                      "after_call_abs", "after_call_sib_disp32"):
             with self.subTest(word=name):
                 self.assertTrue(image.follows_call(self.at[name]))
+
+    def test_report_tells_the_running_function_from_candidates(self):
+        # Only the instruction pointer is known. The stack words after call bytes are candidates,
+        # such as the one after the immediate of mov eax, 0xD0FF0000.
+        args = argparse.Namespace(t0=0, t1=float("inf"), module=None, depth=4, top=25, all=True)
+        words = (self.at["after_mov_with_call_bytes"], self.at["after_call_eax"])
+        sample = (1.0, self.at["hot_leaf"] + 1, struct.pack("<2I", *words))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.tool.report([sample], self.ranges, args)
+        text = out.getvalue()
+        running = text.split("running functions, from the instruction pointer:\n")[1].split("\n\n")[0]
+        self.assertEqual(running.strip().split()[-1], "hot.dll!hot_leaf")
+        self.assertIn("functions on the stack, from return-address candidates (inclusive):", text)
+        self.assertIn("1  ip hot.dll!hot_leaf+1  <  hot.dll!hot_leaf+37  <  hot.dll!middle+2", text)
 
     def test_words_that_only_look_like_return_addresses(self):
         image = self.ranges[0][2]
