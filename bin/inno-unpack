@@ -500,7 +500,8 @@ class Installer:
             raise InnoError("wrong password")
 
     def chunk_cipher(self, first_slice, start_offset):
-        """Return the decryption of a chunk. StartOffset was a signed 32 bits before 6.7."""
+        """Return the decryption of a chunk. StartOffset was a signed 32 bits before 6.5.2, whose
+        layout is the first with a location entry of 89 bytes, and the nonce takes it sign-extended."""
         if self.layout.location_fixed != 89 and start_offset >= 1 << 31:
             start_offset -= 1 << 32
         return xchacha20(self.key, nonce_for(self.scheme.nonce, start_offset, first_slice))
