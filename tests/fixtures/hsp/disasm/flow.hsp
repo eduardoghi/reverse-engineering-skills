@@ -1,0 +1,62 @@
+#packopt name "fixture"
+
+#module arithmetic
+#defcfunc triple int value
+return value * 3
+#global
+
+#module counterbox amount
+#modinit int initial
+amount = initial
+return
+#modfunc boxadd int delta
+amount += delta
+return
+#global
+
+#uselib "kernel32.dll"
+#cfunc tick "GetTickCount"
+
+goto *main
+*callback
+return
+
+*main
+onexit gosub *callback
+dim values, 3
+values(0) = 8
+result = triple(values(0)) + strlen("abc")
+result = result + 70000
+result = result + $fffffffe
+real_value = 2.5 * sqrt(4.0)
+if result > 10 {
+    mes "then branch"
+} else {
+    mes "else branch"
+}
+repeat 3
+    if cnt = 0 : continue
+    if cnt > 1 : break
+    gosub *callback
+loop
+foreach values
+    mes values(cnt)
+loop
+
+newmod boxes, counterbox, 5
+boxadd boxes(0), 1
+result = tick()
+#ifdef FLOW_36
+resume
+yield
+#endif
+#ifdef FLOW_37
+varprop result, 4
+#endif
+on 0 gosub *callback, *callback
+exgoto result, 1, 0, *finish
+label_value = *finish
+goto label_value
+
+*finish
+end

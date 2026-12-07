@@ -1,0 +1,47 @@
+{
+  "wine": "wine-11.23",
+  "inputs": {
+    "flow.hsp": {
+      "size": 934,
+      "sha256": "dbe08836e0fb471ad1d414ec054b9c45a9d4c56944d54a1c79465f2e27de8257"
+    },
+    "flow36.hsp": {
+      "size": 36,
+      "sha256": "805ff623c88e1736192095b226e1a06fb3eb3573744d85a08640d453e504d456"
+    },
+    "flow37.hsp": {
+      "size": 36,
+      "sha256": "934ee2ee38b20a8f94a334820d01d9918b84d7b849a3395d0ac8585b08668a48"
+    },
+    "pack.hsp": {
+      "size": 392,
+      "sha256": "b2cd53df2790513d1032908d832e9ac72f004a2e57f4c314e7a263d4e5e26c60"
+    }
+  },
+  "fixtures": {
+    "3.51-flow.ax": {
+      "size": 1024,
+      "sha256": "5e1d6550da1dc10f2c023f3fe314004afbcfb0577c155df91cb7bd5451fc0178",
+      "release": "3.51",
+      "source": "flow.hsp"
+    },
+    "3.6-flow.ax": {
+      "size": 1032,
+      "sha256": "ff03d20e9a33b44d04702d618bf5ed0d4f92e2dcbd63246f2576fc78db38fe40",
+      "release": "3.6",
+      "source": "flow36.hsp"
+    },
+    "3.6-flow.dpm": {
+      "size": 1080,
+      "sha256": "c5a5da8ac81538a1a52c6c38cce91f12497f038e8a85ae87dc75abeb6eaff7b2",
+      "release": "3.6",
+      "source": "flow36.hsp"
+    },
+    "3.7-flow.ax": {
+      "size": 1036,
+      "sha256": "90159513033de31d1085e256a02bdb94503a4c1d09594c6d7a1b040984466f5a",
+      "release": "3.7",
+      "source": "flow37.hsp"
+    }
+  }
+}
