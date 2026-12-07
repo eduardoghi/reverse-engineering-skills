@@ -2,8 +2,8 @@
 """Read programs written in HSP (Hot Soup Processor) without running them.
 
   hsp-unpack list FILE
-  hsp-unpack script FILE [--dump OUT] [--encoding auto|cp932|utf-8]
-  hsp-unpack disasm FILE [--hsp-version auto|3.51|3.6|3.7] [--encoding auto|cp932|utf-8]
+  hsp-unpack script FILE [--dump OUT] [--encoding ENCODING] [--metadata-encoding ENCODING]
+  hsp-unpack disasm FILE [--hsp-version VERSION] [--encoding ENCODING] [--metadata-encoding ENCODING]
   hsp-unpack extract FILE DIR
 
 An HSP program is a stock runtime with a DPMX archive appended to it, so the PE on
@@ -190,7 +190,7 @@ def choose_encoding(candidates, utf8_hint, description="DS text candidates"):
 class Script:
     """Validated sections and metadata of a decoded AX."""
 
-    def __init__(self, data, encoding="auto"):
+    def __init__(self, data, encoding="auto", metadata_encoding="auto"):
         self.data = data
         self.sections = self._read_sections()
         self.segment = bytes(self.section("DS"))
@@ -201,13 +201,18 @@ class Script:
         self.parameters = list(STRUCTPRM.iter_unpack(self.section("MINFO")))
         self.plugin_records = list(HPIDAT.iter_unpack(self.section("HPIDAT")))
         self.iids = self._read_iids()
-        self._validate_records()
+        metadata = self._validate_records()
         self._validate_extra_options()
         self.text_candidates = self._text_candidates()
         self.utf8_hint = bool(boot & BOOTOPT_UTF8) or runtime_name in UTF8_RUNTIMES
         self.encoding, self.encoding_warning = encoding, None
         if encoding == "auto":
             self.encoding, self.encoding_warning = choose_encoding(self.text_candidates, self.utf8_hint)
+        self.metadata_encoding, self.metadata_encoding_warning = metadata_encoding, None
+        if metadata_encoding == "auto":
+            # PutDSBuf does not request the runtime string conversion used by PutDS.
+            self.metadata_encoding, self.metadata_encoding_warning = choose_encoding(
+                metadata, False, "AX metadata strings")
 
     def _read_sections(self):
         if len(self.data) < HEADER_SIZE or not self.data.startswith(SCRIPT_ID):
@@ -292,17 +297,20 @@ class Script:
 
     def text(self, index, field, optional=False):
         value = self._text_bytes(index, field, optional)
-        return None if value is None else value.decode(self.encoding, "replace")
+        return None if value is None else value.decode(self.metadata_encoding, "replace")
 
     def _validate_records(self):
+        metadata = []
         interfaces = set()
         for index, (flag, name, _, clsid) in enumerate(self.libraries):
             if flag == LIBDAT_DLL:
-                self._text_bytes(name, f"DLL library {index} name", optional=True)
+                metadata.append(self._text_bytes(name, f"DLL library {index} name", optional=True))
             elif flag == LIBDAT_COM:
                 interfaces.add(index)
-                if self._text_bytes(clsid, f"COM class reference {index}", optional=True) == b"":
+                class_name = self._text_bytes(clsid, f"COM class reference {index}", optional=True)
+                if class_name == b"":
                     raise HspError(f"COM class reference {index} points to an empty string in DS")
+                metadata.append(class_name)
             elif flag not in (LIBDAT_NONE, LIBDAT_MODULE):
                 raise HspError(f"LIBDAT record {index} has invalid on-disk type {flag}")
 
@@ -317,17 +325,18 @@ class Script:
                         raise HspError(f"COM interface {record.library} has multiple declarations")
                     declarations.add(record.library)
             elif record.library >= 0 or record.subid in DLL_SUBIDS | DLL_BOUND_SUBIDS:
-                self._validate_dll_function(index, record)
+                metadata.append(self._validate_dll_function(index, record))
             elif record.library in MODULE_FUNCTIONS:
-                self._text_bytes(record.name, f"module function {index} name")
+                metadata.append(self._text_bytes(record.name, f"module function {index} name"))
             else:
                 raise HspError(f"FINFO record {index} has invalid type or library index {record.library}")
 
         if interfaces != declarations:
             raise HspError(f"COM interface {min(interfaces - declarations)} has no declaration")
         for index, (_, _, library, function, _) in enumerate(self.plugin_records):
-            self._text_bytes(library, f"HPIDAT record {index} library name")
-            self._text_bytes(function, f"HPIDAT record {index} function name")
+            metadata.append(self._text_bytes(library, f"HPIDAT record {index} library name"))
+            metadata.append(self._text_bytes(function, f"HPIDAT record {index} function name"))
+        return [name for name in metadata if name is not None]
 
     def _validate_parameters(self, index, record):
         if min(record.param_start, record.param_count, record.stack_size) < 0:
@@ -373,7 +382,7 @@ class Script:
             raise HspError(f"DLL function {index} has invalid on-disk type {record.subid}")
         if not 0 <= record.library < len(self.libraries) or self.libraries[record.library][0] != LIBDAT_DLL:
             raise HspError(f"DLL function {index} refers to an invalid library")
-        self._text_bytes(record.name, f"DLL function {index} name", optional=True)
+        return self._text_bytes(record.name, f"DLL function {index} name", optional=True)
 
     def _validate_com_function(self, index, record):
         if record.name != -1:
@@ -493,9 +502,8 @@ class Disassembly:
                 self.strings[token.value] = text
         if encoding == "auto":
             typed = [value for value in self.strings.values() if value is not None]
-            if typed:
-                script.encoding, script.encoding_warning = choose_encoding(typed, script.utf8_hint,
-                                                                           "typed DS strings")
+            script.encoding, script.encoding_warning = choose_encoding(typed, script.utf8_hint,
+                                                                       "typed DS strings")
 
     def target(self, offset):
         if offset not in self.starts:
@@ -638,11 +646,14 @@ def decode_ax_input(data):
 def warn_encoding(script):
     if script.encoding_warning:
         print(f"hsp-unpack warning. {script.encoding_warning}. Use --encoding to override", file=sys.stderr)
+    if script.metadata_encoding_warning:
+        print(f"hsp-unpack warning. {script.metadata_encoding_warning}. Use --metadata-encoding to override",
+              file=sys.stderr)
 
 
 def command_script(data, args):
     plain = decode_ax_input(data)
-    script = Script(plain, args.encoding)
+    script = Script(plain, args.encoding, args.metadata_encoding)
     imports = script.imports()
     plugins = script.plugins()
     interfaces = script.com_interfaces()
@@ -675,7 +686,7 @@ def command_script(data, args):
 
 
 def command_disasm(data, args):
-    script = Script(decode_ax_input(data), args.encoding)
+    script = Script(decode_ax_input(data), args.encoding, args.metadata_encoding)
     disassembly = Disassembly(script, args.hsp_version, args.encoding)
     warn_encoding(script)
     for line in disassembly.lines():
@@ -742,7 +753,9 @@ def main():
     disasm.set_defaults(handler=command_disasm)
     for parser_with_encoding in (command, disasm):
         parser_with_encoding.add_argument("--encoding", choices=("auto", "cp932", "utf-8"), default="auto",
-                                          help="AX text encoding (auto checks DS bytes and runtime hints)")
+                                          help="AX literal or DS scan encoding")
+        parser_with_encoding.add_argument("--metadata-encoding", choices=("auto", "cp932", "utf-8"), default="auto",
+                                          help="AX metadata encoding (independent of the runtime text encoding)")
     command = commands.add_parser("extract", help="write the files, with start.ax decoded")
     command.add_argument("file")
     command.add_argument("dir")

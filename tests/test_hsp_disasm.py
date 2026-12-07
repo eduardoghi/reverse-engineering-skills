@@ -199,3 +199,43 @@ class ReviewRegressions(ToolCase):
         self.assertEqual(code, 2)
         self.assertEqual(out, "")
         self.assertIn("no compiled script named start.ax", err)
+
+    def test_mixed_metadata_and_literals_from_official_compilers(self):
+        for version in ("3.51", "3.6", "3.7"):
+            for metadata in ("cp932", "utf8"):
+                with self.subTest(version=version, metadata=metadata):
+                    fixture = REVIEW / f"{version}-mixed-{metadata}.ax"
+                    code, out, err = self.run_tool("disasm", fixture)
+                    self.assertEqual(code, 0, err)
+                    self.assertEqual(err, "")
+                    self.assertIn("module command '試験'", out)
+                    self.assertIn("DLL '日本.dll' export '関数'", out)
+                    self.assertIn("'日本語の表示'", out)
+                    code, out, err = self.run_tool("script", fixture)
+                    self.assertEqual(code, 0, err)
+                    self.assertIn("日本.dll\t関数", out.splitlines())
+
+    def test_explicit_encodings_control_separate_categories(self):
+        fixture = REVIEW / "3.7-mixed-cp932.ax"
+        code, out, err = self.run_tool("disasm", fixture, "--encoding", "cp932", "--metadata-encoding", "cp932")
+        self.assertEqual(code, 0, err)
+        self.assertIn("module command '試験'", out)
+        self.assertNotIn("'日本語の表示'", out)
+        code, out, err = self.run_tool("disasm", fixture, "--encoding", "utf-8", "--metadata-encoding", "utf-8")
+        self.assertEqual(code, 0, err)
+        self.assertIn("'日本語の表示'", out)
+        self.assertNotIn("module command '試験'", out)
+
+    def test_metadata_ambiguity_is_reported_and_can_be_overridden(self):
+        # These names use bytes that also decode as UTF-8.
+        ax = script([("ﾃｩ.dll", ["ﾃｩ"])])
+        path = self.write(with_code(ax, 0x2010, 0, 0x200f, 0x10))
+        code, out, err = self.run_tool("disasm", path)
+        self.assertEqual(code, 0, err)
+        self.assertIn("AX metadata strings fit CP932 and UTF-8", err)
+        self.assertIn("--metadata-encoding", err)
+        self.assertIn("DLL 'ﾃｩ.dll' export 'ﾃｩ'", out)
+        code, out, err = self.run_tool("disasm", path, "--metadata-encoding", "utf-8")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(err, "")
+        self.assertIn("DLL 'é.dll' export 'é'", out)
