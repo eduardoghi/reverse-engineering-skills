@@ -295,14 +295,16 @@ class Image:
         found = None
         # The nearest known start whose code, followed through its jumps, reaches va.
         # va is usually the operand of an instruction, the pointer inside a mov or a push.
-        for start in starts[max(i - 3, 0):i + 1][::-1]:
+        # Without capstone nothing is decoded, and only the nearest prologue is given.
+        for start in (starts[max(i - 3, 0):i + 1][::-1] if have_capstone() else []):
             if va - start < FLOW_LIMIT:
                 flow = function_flow(self, start, start)
                 if not isinstance(flow, str) and any(
                         (x := flow.insn.get(va - k)) is not None and k < x.size for k in range(16)):
                     found = start
                     break
-        if found is None and i >= 0 and va - starts[i] < FLOW_LIMIT and self.straight_to(starts[i], va):
+        if (found is None and i >= 0 and va - starts[i] < FLOW_LIMIT and have_capstone()
+                and self.straight_to(starts[i], va)):
             # A function whose jumps don't all decode, such as one with a jump through a register,
             # still holds va when its code runs into va without a ret on the way.
             found = starts[i]
@@ -883,6 +885,7 @@ def cmd_calls(img, args):
     # land exactly on the target, which is likelier for the short forms.
     forms = [(re.compile(rb"[\xe8\xe9]"), 1, 4), (re.compile(rb"\x0f[\x80-\x8f]"), 2, 4),
              (re.compile(rb"[\x70-\x7f\xeb]"), 1, 1)]
+    unchecked = False
     for start, size, va0 in img.code_ranges():
         for pat, opsize, width in forms:
             for m in pat.finditer(data, start, start + size - width - opsize + 1):
@@ -890,8 +893,20 @@ def cmd_calls(img, args):
                 va = va0 + i - start
                 disp = struct.unpack_from("<i" if width == 4 else "<b", data, i + opsize)[0]
                 target = (va + opsize + width + disp) & 0xFFFFFFFF
-                if target in targets:
-                    targets[target].append((jump_kind(data[i:i + opsize]), va))
+                if target not in targets:
+                    continue
+                kind = jump_kind(data[i:i + opsize])
+                if data[i] not in (0xE8, 0xE9):
+                    # A conditional or short jump is two bytes that turn up inside other
+                    # instructions, such as the immediate of mov eax, 0x274, so it counts only
+                    # where the decoded function starts an instruction.
+                    checked = decoded_at(img, va)
+                    if checked is False:
+                        continue
+                    if checked is None:
+                        kind += "?"
+                        unchecked = True
+                targets[target].append((kind, va))
     for va, target in img.pointers_to(set(targets)):
         targets[target].append(("ptr", va))
 
@@ -903,6 +918,9 @@ def cmd_calls(img, args):
             print_refs(img, refs)
         else:
             print("    no references (it may only be reached through a register or a table built at run time)")
+    if unchecked:
+        print("a jump marked ? was found in the bytes only, since its function couldn't be decoded"
+              + ("" if have_capstone() else " without capstone") + ", so it may be part of another instruction")
 
 
 CONDITIONS = ["o", "no", "b", "ae", "e", "ne", "be", "a", "s", "ns", "p", "np", "l", "ge", "le", "g"]
@@ -1493,6 +1511,36 @@ PARAM = re.compile(r"([xrpuw]*)(?:(\d+)|([a-z]))")
 REGISTER_LETTERS = set("csilob")
 REGISTER_NAMES = ("System@AnsiString", "System@WideString", "System@UnicodeString", "System@Variant",
                   "System@OleVariant", "System@%DelphiInterface$")
+
+
+def have_capstone():
+    """Whether capstone can be imported. str and calls work without it, with less checked."""
+    try:
+        import capstone  # noqa: F401
+    except ImportError:
+        return False
+    return True
+
+
+def decoded_at(img, va):
+    """Whether the code of the function that holds va, decoded through its jumps, has an
+    instruction that starts at va: True, False when va falls inside another instruction, or None
+    when that can't be told, without capstone or when no known start decodes up to va."""
+    if not img.in_code(va) or not have_capstone():
+        return None
+    starts = img.function_starts()
+    i = bisect.bisect_right(starts, va) - 1
+    for start in starts[max(i - 3, 0):i + 1][::-1]:
+        if va - start >= FLOW_LIMIT:
+            continue
+        flow = function_flow(img, start, start)
+        if isinstance(flow, str):
+            continue
+        if va in flow.insn:
+            return True
+        if any((x := flow.insn.get(va - k)) is not None and k < x.size for k in range(1, 16)):
+            return False
+    return None
 
 
 def disassembler():
@@ -5097,8 +5145,10 @@ def main():
                        description="List direct calls and jumps, conditional and short ones included, "
                                    "and relocated pointers (method tables, event handlers) that lead to "
                                    "each address. Use it for nested procedures and other functions "
-                                   "without exports. The jumps come from a scan of the bytes, so a short "
-                                   "one can also be two bytes inside another instruction.")
+                                   "without exports. The jumps come from a scan of the bytes. A "
+                                   "conditional or short one is kept where the decoded code of its "
+                                   "function starts an instruction, and marked ? when that can't be "
+                                   "checked, such as without capstone.")
     p.add_argument("file")
     p.add_argument("targets", nargs="+", metavar="addr", help="hex address or exact export name")
     p.set_defaults(func=cmd_calls)

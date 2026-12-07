@@ -193,7 +193,8 @@ Requirements for `java-decompile`:
 Requirements for `delphi-bpl`:
 
 - Python 3 with `pefile` (`pacman -S python-pefile`), and `capstone` for `vcall`, `case` and `fingerprint`
-  (`pacman -S python-capstone`)
+  (`pacman -S python-capstone`). `str` and `calls` run without it but check less, since the function of a
+  reference is then the nearest prologue, and a conditional jump stays unchecked
 - rizin with the rz-ghidra plugin (`pacman -S rizin rz-ghidra`)
 - Optional, for long sessions: Ghidra 12.1.3 or newer and the ReVa extension
 

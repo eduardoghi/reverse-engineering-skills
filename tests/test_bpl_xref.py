@@ -1371,6 +1371,9 @@ def build_audit(path, pad=0x10):
     call(a["loads_literal"])
     text.put(b"\x5d\xc3")
 
+    # mov eax, 0x274 holds the bytes of je +2 in its immediate, a jump to the pop ebp after it.
+    a["fake_jump"] = func(b"\x55\x8b\xec\xb8\x74\x02\x00\x00", "@Uaudit@FakeJump$qqrv")
+    a["after_fake_jump"] = text.put(b"\x5d\xc3")
     a["branchy"] = func(b"\x55\x8b\xec\x85\xc0\x74\x02\x33\xc0", "@Uaudit@Branchy$qqri")
     a["after_je"] = text.put(b"\x85\xc0\x0f\x85\x02\x00\x00\x00\x33\xc0")
     a["after_jne"] = text.put(b"\x5d\xc3")
@@ -2309,6 +2312,31 @@ class CompilerLayoutTest(unittest.TestCase):
         out = self.ok("calls", self.path, f"{self.addr['after_je']:x}", f"{self.addr['after_jne']:x}")
         self.assertIn(f"    je 0x{self.addr['branchy'] + 5:08x}", out)
         self.assertIn(f"    jne 0x{self.addr['after_je'] + 2:08x}", out)
+
+    def test_jump_bytes_inside_another_instruction_are_not_a_reference(self):
+        # FakeJump's mov eax, 0x274 holds 74 02, which would be je to the pop ebp after it.
+        out = self.ok("calls", self.path, f"{self.addr['after_fake_jump']:x}")
+        self.assertIn("no references", out)
+        self.assertNotIn("je", out)
+
+    def test_str_and_calls_work_without_capstone(self):
+        # Nothing is decoded, so the function of a reference is the nearest prologue, unchecked,
+        # and a conditional jump is kept as one that couldn't be checked.
+        blocked = os.path.join(self.tmp.name, "nocapstone", "capstone")
+        os.makedirs(blocked, exist_ok=True)
+        with open(os.path.join(blocked, "__init__.py"), "w") as module:
+            module.write("raise ImportError('capstone is blocked for this test')\n")
+        env = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONPATH=os.path.dirname(blocked))
+
+        def run_blocked(*args):
+            r = subprocess.run([sys.executable, BPL_XREF, *args], capture_output=True, env=env, timeout=60)
+            self.assertEqual(r.returncode, 0, r.stderr.decode("utf-8"))
+            return r.stdout.decode("utf-8").replace("\r\n", "\n")
+
+        self.assertIn("nearest prologue 0x", run_blocked("str", self.path, "Audit literal"))
+        out = run_blocked("calls", self.path, f"{self.addr['after_je']:x}")
+        self.assertIn(f"    je? 0x{self.addr['branchy'] + 5:08x}", out)
+        self.assertIn("without capstone", out)
 
     def test_strings_without_a_header_and_with_control_characters(self):
         lines = self.ok("strings", self.path).splitlines()

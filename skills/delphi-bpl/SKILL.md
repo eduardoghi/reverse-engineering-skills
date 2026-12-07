@@ -121,8 +121,10 @@ Read only the file that matches the problem. Each one is self-contained.
 
    It takes hex addresses or exact export names and lists direct calls and jumps, conditional and
    short ones included, plus relocated pointers (VMT slots, event handler tables). The jumps come
-   from a byte scan, not from disassembly, so treat them as candidates and check each one with
-   `pd 1 @ addr`, the short ones above all. Virtual and
+   from a byte scan, so treat them as candidates and check each one with `pd 1 @ addr`. A
+   conditional or short jump is kept only where the decoded code of its function starts an
+   instruction, and is marked `?` when that can't be checked, which is always the case without
+   capstone. Virtual and
    interface calls go through `call dword [reg + offset]` and don't show up. For those, find the VMT
    slot that points at the method (a `ptr` hit) and search for its offset.
 
