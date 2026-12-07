@@ -264,13 +264,14 @@ class Script:
     def expand(self, offset, language):
         budget = [MAX_EXPANDED]
         text = self.decode(offset, language, budget)
-        return text + (f"[cut at {MAX_EXPANDED} characters]" if budget[0] <= 0 else "")
+        return text + (f"[language strings cut at {MAX_EXPANDED} characters]" if budget[0] <= 0 else "")
 
     def decode(self, offset, language, budget=None, nested=()):
         """Decode the string at a character offset in the table of one language, by its number in
         self.languages, or with language strings left as $LANG(n) when language is None. A language
-        string that refers back to one it is part of, or nests too deep, stays $LANG(n), and the whole
-        text stops at MAX_EXPANDED characters, which also bounds strings that repeat others."""
+        string that refers back to one it is part of, or nests too deep, stays $LANG(n), and what
+        language strings add stops at MAX_EXPANDED characters, which also bounds strings that repeat
+        others. The text at offset itself, outside them, is never cut."""
         budget = [MAX_EXPANDED] if budget is None else budget
         if offset < 0:
             # A parameter that is only a language string holds its index as -index - 1 (lang.cpp).
@@ -280,7 +281,7 @@ class Script:
             return ""
         out = []
         high = False
-        while pos + 2 <= len(self.table) and budget[0] > 0:
+        while pos + 2 <= len(self.table) and (not nested or budget[0] > 0):
             unit = struct.unpack_from("<H", self.table, pos)[0]
             pos += 2
             if unit == 0:
@@ -294,7 +295,7 @@ class Script:
                 else:
                     out.append(chr(unit))
                     high = 0xD800 <= unit <= 0xDBFF
-                    budget[0] -= 1
+                    budget[0] -= bool(nested)
                 continue
             high = False
             value = struct.unpack_from("<H", self.table, pos)[0]
@@ -316,13 +317,16 @@ class Script:
                 continue
             else:
                 out.append(chr(value))
-            budget[0] -= len(out[-1])
+            if nested:
+                budget[0] -= len(out[-1])
         return "".join(out)
 
     def language_entry(self, index, language, budget, nested):
         """The text of language string index in one language, or $LANG(index) when there is no
         language, the table has no valid offset for it or it would nest in itself."""
         self.lang_used = True
+        # The text of the table itself is printed whole. Only what language strings add to it
+        # counts against the limit, since that is what can repeat.
         placeholder = f"$LANG({index})"
         if language is None or index in nested or len(nested) >= MAX_NESTING or budget[0] <= 0:
             return placeholder

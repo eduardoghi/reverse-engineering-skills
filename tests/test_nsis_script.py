@@ -229,13 +229,23 @@ class Output(ToolCase):
         self.assertEqual(code, 0, err)
         lines = out.split("\n")
         self.assertEqual(lines[0], "Exec\tx$LANG(0)")
-        self.assertTrue(lines[1].endswith("[cut at 8192 characters]"), lines[1][-60:])
+        self.assertTrue(lines[1].endswith("[language strings cut at 8192 characters]"), lines[1][-60:])
         self.assertLess(len(lines[1]), 8300)
         # Strings that expand to nothing at every level are bounded by the count of expansions.
         tables = [(1033, [lang(k + 1) * 4 for k in range(15)] + [""])]
         code, out, err = self.run_tool(installer(language_header([(EXEC, -1)], tables), "solid"))
         self.assertEqual(code, 0, err)
-        self.assertEqual(out.split("\n")[0], "Exec\t[cut at 8192 characters]")
+        self.assertEqual(out.split("\n")[0], "Exec\t[language strings cut at 8192 characters]")
+
+    def test_long_text_outside_language_strings_is_never_cut(self):
+        # 1800 variables spell out to 9000 characters, past the limit on what language strings add.
+        text = TEMP * 1800 + "END_MARKER"
+        code, out, err = self.run_tool(installer(header([(DELETE, text)]), "solid"), "--strings")
+        self.assertEqual(code, 0, err)
+        expected = "$TEMP" * 1800 + "END_MARKER"
+        self.assertIn(f"DeleteFile\t{expected}\n", out)
+        self.assertIn(f"\t{expected}\n", out[out.index("[Strings]"):])
+        self.assertNotIn("cut at", out)
 
     def test_strings_option_prints_the_table(self):
         code, out, err = self.run_tool(installer(header([(DELETE, "one"), (DELETE, "two")]), "solid"), "--strings")
