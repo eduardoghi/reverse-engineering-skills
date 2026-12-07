@@ -379,7 +379,7 @@ class Commands(ToolCase):
         path = self.write(data)
         code, out, err = self.run_tool("script", path)
         self.assertEqual(code, 0, err)
-        self.assertEqual(out.split("[Text candidates from DS]\n", 1)[1].splitlines(), ["éé"])
+        self.assertEqual(out.split("[Text candidates from DS]", 1)[1].splitlines()[1:], ["éé"])
         self.assertIn("ambiguous AX encoding", err)
         self.assertIn("Using utf-8", err)
 
