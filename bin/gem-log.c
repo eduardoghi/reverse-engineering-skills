@@ -25,8 +25,10 @@ int ioctl(int fd, unsigned long req, ...) {
     va_end(ap);
     if (!real) real = dlsym(RTLD_NEXT, "ioctl");
     int ret = real(fd, req, arg);
-    if (req == DRM_IOCTL_I915_GEM_CREATE_EXT && ret == 0) {
-        struct drm_i915_gem_create_ext *c = arg;
+    // Mesa creates buffers with GEM_CREATE_EXT, the Intel media driver with the older GEM_CREATE.
+    // Both start with the size, which the kernel rounds up to what it allocated.
+    if ((req == DRM_IOCTL_I915_GEM_CREATE_EXT || req == DRM_IOCTL_I915_GEM_CREATE) && ret == 0) {
+        struct drm_i915_gem_create *c = arg;
         void *frames[32];
         int n = backtrace(frames, 32);
         char head[128], name[32] = "";

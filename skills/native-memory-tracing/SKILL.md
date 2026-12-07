@@ -55,8 +55,9 @@ GEMLOG=gem.txt LD_PRELOAD=./gem-log.so ./program
 
 Skip the first seconds, group the rest by stack and sum the sizes. Sizes can hint at what is being allocated.
 Allocations of 512 KB and 256 KB in similar numbers looked like the Y and UV planes of a 704x480 NV12 frame,
-but confirm that in the stacks. `bin/gem-log.c` only knows the i915 ioctl, so other drivers need their own
-request from their DRM header.
+but confirm that in the stacks. `bin/gem-log.c` records the two i915 requests that create buffers,
+`GEM_CREATE_EXT`, which Mesa uses, and the older `GEM_CREATE`, which the Intel media driver of VA-API uses.
+Other drivers need their own request from their DRM header.
 
 ## Resolving the stacks
 
