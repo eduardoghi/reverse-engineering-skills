@@ -1,0 +1,137 @@
+"""Tests for bin/pe-stacks against a small 32-bit DLL built here.
+
+The DLL holds the code shapes a stack scan meets, which are return addresses right after call
+rel32 and after call r/m32 of each length, and words that only look like them, such as the address
+after the call to HandleFinally of a Delphi try block, a far call and a call whose target is
+outside the code. perf isn't needed, since the tests read the frames of one sample as pe-stacks
+does. Run with
+`python3 -m unittest discover -s tests`. Needs pefile.
+"""
+import importlib.machinery
+import importlib.util
+import os
+import struct
+import tempfile
+import unittest
+
+try:
+    import pefile  # noqa: F401
+except ImportError:
+    raise unittest.SkipTest("pe-stacks needs the pefile module")
+
+TOOL = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "bin", "pe-stacks")
+BASE, TEXT_RVA, EDATA_RVA = 0x10000000, 0x1000, 0x2000
+
+
+def load_tool():
+    loader = importlib.machinery.SourceFileLoader("pe_stacks", TOOL)
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader("pe_stacks", loader))
+    loader.exec_module(module)
+    return module
+
+
+def build(path):
+    """Write the DLL and return the address of each word and function the tests use, by name."""
+    text, at = bytearray(b"\xcc" * 0x200), {}
+
+    def put(offset, raw, name=None):
+        text[offset:offset + len(raw)] = raw
+        if name:
+            at[name] = BASE + TEXT_RVA + offset + len(raw)
+
+    va = BASE + TEXT_RVA
+    # outer calls middle, middle calls hot_leaf, which loops without calling anything.
+    put(0x00, b"\x55\x8b\xec\xe8" + struct.pack("<i", 0x20 - 0x08), "after_call_rel32")
+    put(0x08, b"\x5d\xc3")
+    put(0x20, b"\xff\xd0", "after_call_eax")                                 # call eax
+    put(0x22, b"\xff\x50\x10", "after_call_disp8")                           # call [eax + 0x10]
+    put(0x25, b"\xff\x54\x24\x08", "after_call_sib_disp8")                   # call [esp + 8]
+    put(0x29, b"\xff\x15" + struct.pack("<I", va + 0x100), "after_call_abs")  # call [abs]
+    put(0x2f, b"\xff\x94\x81" + struct.pack("<I", 0x40), "after_call_sib_disp32")  # call [ecx + eax*4 + 0x40]
+    put(0x40, b"\x40\xeb\xfd", None)                                         # hot_leaf, inc eax; jmp
+    # Delphi's finally calls HandleFinally, then returns into the next handler (e8 ... ef ff c3).
+    put(0x50, b"\xe8\x00\x00\xef\xff\xc3", "after_finally")
+    put(0x58, b"\xff\x59\xc3", "after_far_call")                             # FF /3, here pop ecx; ret
+    put(0x60, b"\xe8" + struct.pack("<i", 0x7000000), "after_call_outside")   # call rel32 out of the code
+    at["hot_leaf"], at["middle"], at["outer"] = va + 0x40, va + 0x20, va
+
+    names = [b"hot_leaf", b"middle", b"outer"]
+    edata = bytearray(0x100)
+    name_rvas, pos = [], 0x60
+    for name in names:
+        name_rvas.append(EDATA_RVA + pos)
+        edata[pos:pos + len(name) + 1] = name + b"\0"
+        pos += len(name) + 1
+    dll_name = EDATA_RVA + pos
+    edata[pos:pos + 8] = b"hot.dll\0"
+    functions = [at[n.decode()] - BASE for n in names]
+    struct.pack_into("<IIHHIIIIIII", edata, 0, 0, 0, 0, 0, dll_name, 1, 3, 3,
+                     EDATA_RVA + 0x28, EDATA_RVA + 0x34, EDATA_RVA + 0x40)
+    struct.pack_into("<3I", edata, 0x28, *functions)
+    struct.pack_into("<3I", edata, 0x34, *name_rvas)
+    struct.pack_into("<3H", edata, 0x40, 0, 1, 2)
+
+    sections = [(b".text", TEXT_RVA, bytes(text), 0x60000020), (b".edata", EDATA_RVA, bytes(edata), 0x40000040)]
+    optional = struct.pack("<HBBIIIIIIIIIHHHHHHIIIIHHIIIIII", 0x10B, 2, 25, 0x200, 0x200, 0, 0, TEXT_RVA, EDATA_RVA,
+                           BASE, 0x1000, 0x200, 4, 0, 0, 0, 4, 0, 0, 0x3000, 0x400, 0, 2, 0,
+                           0x100000, 0x1000, 0x100000, 0x1000, 0, 16)
+    optional += struct.pack("<II", EDATA_RVA, 0x100) + bytes(8 * 15)
+    header = bytearray(0x400)
+    header[0:2] = b"MZ"
+    struct.pack_into("<I", header, 0x3C, 0x80)
+    coff = struct.pack("<HHIIIHH", 0x14C, len(sections), 0, 0, 0, len(optional), 0x2102)
+    header[0x80:0x80 + 4 + len(coff) + len(optional)] = b"PE\0\0" + coff + optional
+    pos = 0x80 + 4 + len(coff) + len(optional)
+    for i, (name, rva, body, chars) in enumerate(sections):
+        header[pos:pos + 40] = struct.pack("<8sIIIIIIHHI", name, len(body), rva, 0x200, 0x400 + 0x200 * i,
+                                           0, 0, 0, 0, chars)
+        pos += 40
+    with open(path, "wb") as fh:
+        fh.write(header + b"".join(body + bytes(0x200 - len(body)) for _, _, body, _ in sections))
+    return at
+
+
+class FramesTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        path = os.path.join(cls.tmp.name, "hot.dll")
+        cls.at = build(path)
+        cls.tool = load_tool()
+        maps = [f"{BASE:x}-{BASE + 0x3000:x} r-xp 00000000 00:00 0 {path}"]
+        cls.ranges = cls.tool.load_images(maps)
+        cls.starts = [r[0] for r in cls.ranges]
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+    def frames(self, ip, *words):
+        return self.tool.frames_of(self.ranges, self.starts, ip, struct.pack(f"<{len(words)}I", *words))
+
+    def test_the_running_function_is_the_innermost_frame(self):
+        frames, running = self.frames(self.at["hot_leaf"] + 1, self.at["after_call_eax"], self.at["after_call_rel32"])
+        self.assertTrue(running)
+        self.assertEqual(frames, ["hot.dll!hot_leaf+1", "hot.dll!middle+2", "hot.dll!outer+8"])
+
+    def test_an_ip_outside_the_images_adds_no_frame(self):
+        frames, running = self.frames(0x7000, self.at["after_call_rel32"])
+        self.assertFalse(running)
+        self.assertEqual(frames, ["hot.dll!outer+8"])
+
+    def test_return_address_after_each_call_encoding(self):
+        image = self.ranges[0][2]
+        for name in ("after_call_rel32", "after_call_eax", "after_call_disp8", "after_call_sib_disp8",
+                     "after_call_abs", "after_call_sib_disp32"):
+            with self.subTest(word=name):
+                self.assertTrue(image.follows_call(self.at[name]))
+
+    def test_words_that_only_look_like_return_addresses(self):
+        image = self.ranges[0][2]
+        for name in ("after_finally", "after_far_call", "after_call_outside"):
+            with self.subTest(word=name):
+                self.assertFalse(image.follows_call(self.at[name]))
+
+
+if __name__ == "__main__":
+    unittest.main()
