@@ -1401,6 +1401,39 @@ class Disassembly(ToolCase):
         self.assertIn("\nintf:method 3\n", out)
         self.assertEqual(out.split("[Strings]\n", 1)[1].splitlines(), ["sample/intf:.ABCD.txt", ""])
 
+    def test_code_keeps_interface_like_literals_with_or_without_imports(self):
+        literals = [b"intf:.A", b"intf:.ABCD"]
+        body = b"".join(b"\x02" + constant(0, blob(value)) + b"\x04" for value in literals) + b"\x09"
+        declaration = ("", b"intf:.ABCD\x00")
+        for externals in ([], [declaration]):
+            with self.subTest(has_import=bool(externals)):
+                path = self.write(build("7.1.1", code=ifps([script_type(10)], externals, body)))
+                code, out, err = self.run_tool("code", path)
+                self.assertEqual(code, 0, err)
+                self.assertIn("[Strings]\n", out)
+                self.assertEqual(out.split("[Strings]\n", 1)[1].splitlines(), ["intf:.A", "intf:.ABCD", ""])
+                if externals:
+                    self.assertIn("[Imports]\nintf:method 1145258561\n\n", out)
+                else:
+                    self.assertNotIn("[Imports]", out)
+                code, out, err = self.run_tool("disasm", path)
+                self.assertEqual(code, 0, err)
+                self.assertIn('push #"intf:.A"\n', out)
+                self.assertIn('push #"intf:.ABCD"\n', out)
+
+    def test_code_keeps_interface_like_text_when_the_procedure_table_cannot_be_read(self):
+        short_header = b"IFPS" + bytes(4) + b"intf:.ABCD"
+        declaration = b"intf:.ABCD\0"
+        overlap = bytearray(ifps([], [("", declaration)], b"\x09"))
+        declaration_at = overlap.index(declaration)
+        struct.pack_into("<I", overlap, declaration_at + len(declaration) + 1, declaration_at)
+        for code in (short_header, bytes(overlap)):
+            with self.subTest(length=len(code)):
+                status, out, err = self.run_tool("code", self.write(build("7.1.1", code=code)))
+                self.assertEqual(status, 0, err)
+                self.assertNotIn("[Imports]", out)
+                self.assertIn("[Strings]\nintf:.ABCD\n", out)
+
     def test_lists_what_the_script_can_reach(self):
         code, out, err = self.run_tool("disasm", self.write(build("7.1.1", code=self.compiled())))
         self.assertEqual(code, 0, err)

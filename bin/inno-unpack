@@ -911,11 +911,9 @@ def command_actions(installer, args):
 
 
 PROCEDURE = re.compile(rb"(?<![A-Za-z0-9_])[A-Z_][A-Z0-9_]{3,}(?![a-z0-9_])")
-# The library and the function, each up to a zero byte, in UTF-8 (Setup.ScriptRunner.pas), the class
-# and its member up to the second |, or for an interface a dot and the number of the method in 4
-# bytes, which can be any bytes (uPSCompiler.pas).
-INTERFACE_IMPORT = re.compile(rb"intf:\.[\s\S]{4}")
-IMPORT = re.compile(rb"(?:dll|class):[^\x00-\x1f\x7f]+(?:\x00[^\x00-\x1f\x7f]+)?|" + INTERFACE_IMPORT.pattern)
+# The library and the function, each up to a zero byte, in UTF-8 (Setup.ScriptRunner.pas), or
+# the class and its member up to the second |. Interface imports require the procedure table.
+IMPORT = re.compile(rb"(?:dll|class):[^\x00-\x1f\x7f]+(?:\x00[^\x00-\x1f\x7f]+)?")
 ASCII_TEXT = re.compile(rb"[\x20-\x7e]{6,}")
 WIDE_TEXT = re.compile(rb"(?:[\x20-\x7e]\x00){4,}")
 
@@ -932,12 +930,26 @@ def command_code(installer, args):
     if code[:4] != b"IFPS":
         print("not a compiled script, nothing to scan")
         return
-    print_section("Imports", sorted({escape(declared_name(match)) for match in IMPORT.findall(code)}))
+    interfaces = []
+    if b"intf:." in code:
+        try:
+            script = Script(code, installer.code_is_64bit)
+        except InnoError:
+            pass  # Without a procedure table, leave the text visible.
+        else:
+            if all(external or script.code_start <= offset <= len(code) - size
+                   for external, _, _, offset, size, _ in script.procs):
+                interfaces = script.interface_declarations
+    imports = {escape(declared_name(match)) for match in IMPORT.findall(code)}
+    imports.update(escape(declared_name(code[start:end])) for start, end in interfaces)
+    print_section("Imports", sorted(imports))
     print_section("Names", sorted({match.decode("latin1") for match in PROCEDURE.findall(code)}))
-    # The ASCII scan stops at binary method bytes. Check the declaration at its original offset.
-    texts = {match[0].decode("latin1") for match in ASCII_TEXT.finditer(code)
-             if not INTERFACE_IMPORT.match(code, match.start())}
-    texts |= {match.decode("utf-16-le") for match in WIDE_TEXT.findall(code)}
+    texts = set()
+    pos = 0
+    for start, end in (*interfaces, (len(code), len(code))):
+        texts.update(match.decode("latin1") for match in ASCII_TEXT.findall(code, pos, start))
+        texts.update(match.decode("utf-16-le") for match in WIDE_TEXT.findall(code, pos, start))
+        pos = end
     print_section("Strings", sorted(escape(text) for text in texts
                                     if re.search(r"[a-z.\\/:]", text) and not IMPORT.match(text.encode("latin1", "replace"))))
 
@@ -997,7 +1009,10 @@ class Script:
         reader.u32()  # size of the import table
         if any(count > len(code) for count in counts):
             raise InnoError("entry counts make no sense for a compiled script")
-        self.types = [self._type() for _ in range(counts[0])]
+        self.types = []
+        for _ in range(counts[0]):
+            self.types.append(self._type())
+        self.interface_declarations = []
         self.procs = [self._proc() for _ in range(counts[1])]
         self.variables = [self._variable() for _ in range(counts[2])]
         self.code_start = reader.pos
@@ -1043,7 +1058,11 @@ class Script:
         if flags & IFPS_PROC_EXTERNAL:
             name = reader.take(reader.u8()).decode("latin1")
             if flags & IFPS_PROC_EXPORTED:
-                declaration = reader.take(reader.u32())
+                length = reader.u32()
+                start = reader.pos
+                declaration = reader.take(length)
+                if length >= 10 and declaration.startswith(b"intf:."):
+                    self.interface_declarations.append((start, reader.pos))
         else:
             offset, size = reader.u32(), reader.u32()
             if flags & IFPS_PROC_EXPORTED:
