@@ -343,14 +343,14 @@ def cmd_follow(script, args):
         # stops only where it was already followed with the same stack.
         walked = set()
         # A path found while walking statements already shown is printed only
-        # if it reaches one that isn't.
+        # if it reaches one that isn't or resumes from its flow stack.
         queue = [(start, (), 0, "", True)]
         steps = 0
         while queue:
             pc, stack, depth, why, always = queue.pop(0)
             pad = "  " * depth
             lines = [f"{pad}-- {why or 'path'} from {safe(repr(pc))}"]
-            news = 0
+            news = resumes = 0
             rejoined = False
             while pc is not None and steps < MAX_STEPS:
                 steps += 1
@@ -396,6 +396,7 @@ def cmd_follow(script, args):
                         # code was shown too, so the resume is always printed.
                         lines.append(f"{pad}   [{pc}] pop -> {safe(repr(stack[-1]))}, from this path's flow stack")
                         rejoined = False
+                        resumes += 1
                     pc, stack = stack[-1], stack[:-1]
                     continue
                 if t == "EX_PopExecutionFlowIfNot":
@@ -422,7 +423,9 @@ def cmd_follow(script, args):
                 if resume is not None and resume in script.at:
                     queue.append((resume, (), depth + 1, "resumes later", new))
                 pc = script.next.get(pc)
-            if always or news:
+            # A path found in code already shown is printed when it runs something new or resumes
+            # from its flow stack, which is where it can differ from the paths shown.
+            if always or news or resumes:
                 print("\n".join(lines))
             if steps >= MAX_STEPS:
                 print(f"kismet-trace: stopped after {MAX_STEPS} statements", file=sys.stderr)
