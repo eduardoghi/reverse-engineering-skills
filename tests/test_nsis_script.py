@@ -25,6 +25,7 @@ TOOL = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
 MAGIC = b"\xef\xbe\xad\xdeNullsoftInst"
 TEMP = "\x03肙"  # $TEMP as NSIS stores it, code 3 and the number 25 split in 7-bit runs
 EXTRACT, DELETE, CREATE_DIR, EXEC, RET, WRITE_REG, DELETE_REG, SLEEP = 20, 21, 11, 41, 1, 51, 50, 7
+EXEC_SHELL = 40
 
 
 def table(strings):
@@ -246,6 +247,37 @@ class Output(ToolCase):
         self.assertIn(f"DeleteFile\t{expected}\n", out)
         self.assertIn(f"\t{expected}\n", out[out.index("[Strings]"):])
         self.assertNotIn("cut at", out)
+
+    def test_text_longer_than_the_installer_uses_is_marked(self):
+        # GetNSISString stops at NSIS_MAX_STRLEN, nested language strings included. The file keeps
+        # the whole text, which is printed, and a note says how much of it the installer can use.
+        tables = [(1033, ["a" * 650, "b" * 650])]
+        block = language_header([(EXEC, "example.exe " + lang(0) + lang(1) + "END_MARKER")], tables)
+        code, out, err = self.run_tool(installer(block, "solid"))
+        self.assertEqual(code, 0, err)
+        lines = out.split("\n")
+        self.assertEqual(lines[0], "Exec\texample.exe " + "a" * 650 + "b" * 650 + "END_MARKER")
+        self.assertEqual(lines[1], "  (parameter 1 has at least 1322 characters, and the installer uses no more than its "
+                                   "first 1024, or 8192 with the large-strings build of NSIS)")
+
+    def test_output_stops_at_its_limit_and_says_so(self):
+        # One long text used by many instructions would print its length times their number.
+        entries = [(DELETE, "A" * 400000)] + [(DELETE, 1)] * 99
+        code, out, err = self.run_tool(installer(header(entries), "solid"))
+        self.assertEqual(code, 2)
+        self.assertIn("the output is incomplete", err)
+        self.assertIn("[output stopped before instruction 83 of 100", out)
+        self.assertEqual(sum(line.startswith("DeleteFile\t") for line in out.split("\n")), 83)
+        self.assertIn("100\tDeleteFile", out[out.index("[Instructions]"):])
+
+    def test_exec_shell_shows_its_options(self):
+        # The SEE_MASK bits of 3.13, DDEWAIT and NO_UI by default, and the zero of compilers before.
+        masks = [(0x700, "ExecShell /DOENVSUBST"), (0x500, "ExecShell"), (0x100, "ExecShell /ALLOWERRORUI"),
+                 (0x50C, "ExecShell /INVOKEIDLIST"), (0, "ExecShell")]
+        entries = [(EXEC_SHELL, "open", "x.exe", "", 1, mask) for mask, _ in masks]
+        code, out, err = self.run_tool(installer(header(entries), "solid"))
+        self.assertEqual(code, 0, err)
+        self.assertEqual(out.split("\n")[:len(masks)], [f"{name}\topen\tx.exe" for _, name in masks])
 
     def test_strings_option_prints_the_table(self):
         code, out, err = self.run_tool(installer(header([(DELETE, "one"), (DELETE, "two")]), "solid"), "--strings")
