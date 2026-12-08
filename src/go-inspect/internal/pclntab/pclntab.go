@@ -559,7 +559,7 @@ func uvarint32(b []byte) (uint32, int) {
 type strIndex struct {
 	tab  []byte
 	offs []uint32 // sorted, unique
-	ends []uint32 // end of the string at offs[i], or unterminated or tooLong
+	lens []uint32 // length of the string at offs[i] (at most MaxNameLen), or unterminated or tooLong
 	work int      // bytes searched while building, for the tests
 }
 
@@ -580,12 +580,12 @@ func newStrIndex(tab []byte, refs []uint32) strIndex {
 			uniq = append(uniq, o)
 		}
 	}
-	s := strIndex{tab: tab, offs: uniq, ends: make([]uint32, len(uniq))}
+	s := strIndex{tab: tab, offs: uniq, lens: make([]uint32, len(uniq))}
 	nul := -1 // terminator found for the previous offset
 	for i, off := range uniq {
 		start := int(off)
 		if start >= len(tab) {
-			s.ends[i] = unterminated
+			s.lens[i] = unterminated
 			continue
 		}
 		if nul < start {
@@ -593,17 +593,18 @@ func newStrIndex(tab []byte, refs []uint32) strIndex {
 			if k < 0 {
 				s.work += len(tab) - start
 				for j := i; j < len(uniq); j++ {
-					s.ends[j] = unterminated // and so is every later offset
+					s.lens[j] = unterminated // and so is every later offset
 				}
 				break
 			}
 			s.work += k + 1
 			nul = start + k
 		}
+		// A length, not the end, so that tables larger than 4 GiB can't truncate it.
 		if nul-start > limits.MaxNameLen {
-			s.ends[i] = tooLong
+			s.lens[i] = tooLong
 		} else {
-			s.ends[i] = uint32(nul)
+			s.lens[i] = uint32(nul - start)
 		}
 	}
 	return s
@@ -619,18 +620,18 @@ func (s *strIndex) find(off uint32) int {
 
 func (s *strIndex) ok(off uint32) bool {
 	i := s.find(off)
-	return i >= 0 && s.ends[i] < tooLong
+	return i >= 0 && s.lens[i] < tooLong
 }
 
 func (s *strIndex) isTooLong(off uint32) bool {
 	i := s.find(off)
-	return i >= 0 && s.ends[i] == tooLong
+	return i >= 0 && s.lens[i] == tooLong
 }
 
 func (s *strIndex) get(off uint32) []byte {
 	i := s.find(off)
-	if i < 0 || s.ends[i] >= tooLong {
+	if i < 0 || s.lens[i] >= tooLong {
 		return nil
 	}
-	return s.tab[off:s.ends[i]]
+	return s.tab[off : uint64(off)+uint64(s.lens[i])]
 }

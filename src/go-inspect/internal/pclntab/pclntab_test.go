@@ -553,3 +553,19 @@ func MustNew(t *testing.T, data []byte) *Table {
 	}
 	return tab
 }
+
+// The index keeps lengths, so a string far into a large table is returned whole. The table here is
+// small, but the offsets and lengths are those a table past 4 GiB would need to keep apart.
+func TestStrIndexLengths(t *testing.T) {
+	tab := append(bytes.Repeat([]byte{'a'}, 100), 0)
+	tab = append(tab, []byte("name\x00")...)
+	s := newStrIndex(tab, []uint32{101, 0, 101})
+	if string(s.get(101)) != "name" || len(s.get(0)) != 100 || len(s.offs) != 2 {
+		t.Errorf("get(101) = %q, len(get(0)) = %d, %d offsets", s.get(101), len(s.get(0)), len(s.offs))
+	}
+	long := append(bytes.Repeat([]byte{'b'}, limits.MaxNameLen+1), 0)
+	s = newStrIndex(long, []uint32{0})
+	if s.get(0) != nil || !s.isTooLong(0) {
+		t.Errorf("a name past the limit was returned")
+	}
+}
