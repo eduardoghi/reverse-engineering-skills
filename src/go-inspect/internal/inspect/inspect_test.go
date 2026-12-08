@@ -258,8 +258,8 @@ func TestForgedHeaders(t *testing.T) {
 	}
 }
 
-// A file range is read once for all scans however many times it is offered, and a region is read
-// for its own bytes, not for those of the region that holds its address.
+// A file range is read once for all scans however many times it is scanned, every scan gets its
+// bytes, and a region is read for its own bytes, not for those of the region that holds its address.
 func TestScanReadsOncePerRange(t *testing.T) {
 	_, data := load(t)
 	b := data["go1.20.14-linux-386-strip"]
@@ -279,20 +279,16 @@ func TestScanReadsOncePerRange(t *testing.T) {
 	if !ok || len(d) != 16 {
 		t.Fatalf("nested region read %d bytes", len(d))
 	}
-	reads := 0
 	for i := 0; i < 3; i++ {
-		if _, ok := res.readForScan(big); ok {
-			reads++
+		if d, ok := res.readForScan(big); !ok || uint64(len(d)) != big.FileSize {
+			t.Fatalf("scan %d of the region got %d bytes", i, len(d))
 		}
-	}
-	if reads != 1 {
-		t.Errorf("%d reads of one range", reads)
 	}
 	if got := bud.MemoryUsed() - memBefore; got != 16+big.FileSize {
 		t.Errorf("memory charged %d bytes, want %d", got, 16+big.FileSize)
 	}
-	if got := bud.WorkUsed() - workBefore; got != 16+big.FileSize {
-		t.Errorf("work charged %d bytes, want %d", got, 16+big.FileSize)
+	if got := bud.WorkUsed() - workBefore; got != 16+3*big.FileSize {
+		t.Errorf("work charged %d bytes, want %d", got, 16+3*big.FileSize)
 	}
 }
 
@@ -453,5 +449,19 @@ func TestCompressedSectionNames(t *testing.T) {
 	binary.LittleEndian.PutUint64(b[flags:], binary.LittleEndian.Uint64(b[flags:])|uint64(elf.SHF_COMPRESSED))
 	if _, err := Analyze(bytes.NewReader(b), int64(len(b))); err == nil || !strings.Contains(err.Error(), "compressed") {
 		t.Fatalf("err = %v", err)
+	}
+}
+
+// The search for the moduledata gets the bytes the search for the table already read. Making .rdata
+// executable puts it last in the scan order, after .data, which the table search then reads first.
+func TestScanSharesRegions(t *testing.T) {
+	_, data := load(t)
+	b := append([]byte(nil), data["go1.27.4-windows-amd64-strip.exe"]...)
+	s := peSection(t, b, ".rdata")
+	ch := binary.LittleEndian.Uint32(b[s+36:])
+	binary.LittleEndian.PutUint32(b[s+36:], ch|0x20000000) // IMAGE_SCN_MEM_EXECUTE
+	r := analyze(t, b)
+	if r.Table == nil || r.Module == nil || !r.AddressesConfirmed() {
+		t.Fatalf("table %v, module %v, text start %+v", r.Table != nil, r.Module, r.TextStart)
 	}
 }

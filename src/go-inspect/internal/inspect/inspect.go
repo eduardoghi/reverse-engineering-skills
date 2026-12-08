@@ -196,19 +196,28 @@ func (res *Result) usePclntab(data []byte, va uint64, source string) error {
 	return nil
 }
 
-// readForScan reads the file bytes of a region for a scan. A file range is read once per analysis,
-// and the reads count against the budget of the file.
+// readForScan returns the file bytes of a region for a scan. A file range is read once per analysis
+// and kept, so the search for the moduledata sees the bytes the search for the table already read,
+// and every scan of the bytes is charged as work.
 func (res *Result) readForScan(r binfile.Region) ([]byte, bool) {
-	key := [2]uint64{r.Offset, r.FileSize}
-	if _, seen := res.scanned[key]; r.FileSize == 0 || seen {
+	if r.FileSize == 0 {
 		return nil, false
 	}
-	res.scanned[key] = nil
-	data, err := res.File.ReadRegion(r, r.VA, r.FileSize)
-	if err == nil {
-		err = res.File.Budget().Work(uint64(len(data)))
+	key := [2]uint64{r.Offset, r.FileSize}
+	data, ok := res.scanned[key]
+	if !ok {
+		var err error
+		data, err = res.File.ReadRegion(r, r.VA, r.FileSize)
+		if err != nil {
+			res.warnf("region %s was not scanned: %v", r.Name, err)
+			data = nil
+		}
+		res.scanned[key] = data
 	}
-	if err != nil {
+	if data == nil {
+		return nil, false
+	}
+	if err := res.File.Budget().Work(uint64(len(data))); err != nil {
 		res.warnf("region %s was not scanned: %v", r.Name, err)
 		return nil, false
 	}
