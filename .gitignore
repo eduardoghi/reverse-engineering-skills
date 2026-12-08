@@ -13,7 +13,9 @@ tmp/
 *.swp
 .DS_Store
 
-# Native binaries and Ghidra projects
+# Native binaries and Ghidra projects. bin/native holds the executables that
+# src/go-inspect/build.py writes.
+bin/native/
 *.bpl
 *.dll
 *.exe
