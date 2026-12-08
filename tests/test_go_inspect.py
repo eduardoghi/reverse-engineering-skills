@@ -56,11 +56,20 @@ class GoSuite(unittest.TestCase):
                               text=True, check=True).stdout.split()
         exe = ROOT / "bin" / "native" / f"{host[0]}-{host[1]}" / ("go-inspect.exe" if host[0] == "windows" else "go-inspect")
         self.assertTrue(exe.is_file(), "build go-inspect first with python3 src/go-inspect/build.py")
+        # Settings from outside must not reach the build. The variables are set in the environment,
+        # and the same ones in the user's go environment file (go env -w), which go reads from
+        # XDG_CONFIG_HOME on Linux and APPDATA on Windows. --out is relative to the current
+        # directory.
         with tempfile.TemporaryDirectory() as out:
-            p = subprocess.run([sys.executable, str(SRC / "build.py"), "--out", out], env=go_env(),
+            config = Path(out) / "config"
+            (config / "go").mkdir(parents=True)
+            hostile = {"GOFIPS140": "latest", "GOAMD64": "v3", "GOFLAGS": "-tags=hostile", "GOEXPERIMENT": "arenas"}
+            (config / "go" / "env").write_text("".join(f"{k}={v}\n" for k, v in hostile.items()))
+            env = dict(go_env(), XDG_CONFIG_HOME=str(config), APPDATA=str(config), **hostile)
+            p = subprocess.run([sys.executable, str(SRC / "build.py"), "--out", "relative"], env=env, cwd=out,
                                capture_output=True, text=True)
             self.assertEqual(p.returncode, 0, p.stderr)
-            fresh = Path(out) / exe.parent.name / exe.name
+            fresh = Path(out) / "relative" / exe.parent.name / exe.name
             self.assertEqual(hashlib.sha256(fresh.read_bytes()).hexdigest(), hashlib.sha256(exe.read_bytes()).hexdigest(),
                              f"{exe} is stale, rebuild it with python3 src/go-inspect/build.py")
 

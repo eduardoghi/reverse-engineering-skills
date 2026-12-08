@@ -5,8 +5,12 @@
 
 Without --target it builds for the machine it runs on. The build is reproducible, because CGO is
 off, paths and VCS data are left out, the build ID is empty and the instruction set levels are
-fixed, so the same toolchain gives the same bytes on any machine. The program uses only the
-standard library, so nothing is fetched besides the toolchain.
+fixed, so the same toolchain gives the same bytes on any machine. Settings from outside are kept
+out. The go environment file of the user (go env -w) is ignored with GOENV=off, a go.work with
+GOWORK=off, and every GO variable of the environment is dropped except those that only say where
+the toolchain and its caches are. The values that decide the output are then read back with go env
+and checked. The program uses only the standard library, so nothing is fetched besides the
+toolchain.
 
 The go command runs with GOTOOLCHAIN set to the pinned release. When the installed go is another
 release, the go command downloads the pinned one once, checks it against the Go checksum database
@@ -49,22 +53,31 @@ def main():
     ap.add_argument("--out", type=Path, default=ROOT / "bin" / "native", help="output directory")
     ap.add_argument("--go", default=os.environ.get("GO", "go"), help="go command, by default $GO or go")
     args = ap.parse_args()
+    args.out = args.out.resolve()  # relative to where the script was run, not to the module
 
     pinned = pinned_toolchain()
     env = {k: v for k, v in os.environ.items() if not k.startswith("GO") and k not in ("CGO_ENABLED", "CC")}
+    # Where the toolchain, its download and the caches are. None of these changes the output.
     for keep in ("GOPATH", "GOCACHE", "GOMODCACHE", "GOPROXY", "GOSUMDB", "GOTOOLCHAIN"):
         if keep in os.environ:
             env[keep] = os.environ[keep]
     if env.get("GOTOOLCHAIN") != "local":
         env["GOTOOLCHAIN"] = pinned
         print(f"go-inspect build: using {pinned}; the go command downloads it once if it is not installed", file=sys.stderr)
-    env.update(CGO_ENABLED="0", GOFLAGS="-mod=readonly", GOEXPERIMENT="", GOAMD64="v1", GOARM64="v8.0", GO386="sse2")
+    fixed = dict(CGO_ENABLED="0", GOFLAGS="-mod=readonly", GOEXPERIMENT="", GOAMD64="v1", GOARM64="v8.0",
+                 GO386="sse2", GOFIPS140="off", GOWORK="off")
+    env.update(fixed, GOENV="off")
     try:
-        version, hostos, hostarch = go_env(args.go, env, "GOVERSION", "GOHOSTOS", "GOHOSTARCH")
+        names = ["GOVERSION", "GOHOSTOS", "GOHOSTARCH"] + list(fixed)
+        values = dict(zip(names, go_env(args.go, env, *names)))
     except (OSError, subprocess.CalledProcessError) as e:
         raise SystemExit(f"go-inspect build: cannot run {args.go} ({e}). Install Go from https://go.dev/dl/")
+    version, hostos, hostarch = values["GOVERSION"], values["GOHOSTOS"], values["GOHOSTARCH"]
     if version != pinned:
         raise SystemExit(f"go-inspect build: {args.go} is {version}, and the reproducible build needs exactly {pinned}")
+    for k, v in fixed.items():
+        if values[k] != v:
+            raise SystemExit(f"go-inspect build: go env reports {k}={values[k]!r}, not {v!r}, so the build would not be reproducible")
 
     targets = TARGETS if args.all else (args.target or [f"{hostos}/{hostarch}"])
     for target in targets:
