@@ -122,7 +122,11 @@ func run(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "go-inspect: %s: %s\n", safe(path), safe(res.TableError))
 		return exitNoTable
 	}
-	funcs := res.Functions()
+	funcs, err := res.Functions()
+	if err != nil {
+		fmt.Fprintf(stderr, "go-inspect: %s: %s\n", safe(path), safe(err.Error()))
+		return exitRefused
+	}
 	if cmd == "funcs" {
 		if *jsonOut {
 			err = writeFuncsJSON(stdout, path, digest, res, funcs)

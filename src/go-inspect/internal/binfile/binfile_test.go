@@ -2,6 +2,7 @@ package binfile
 
 import (
 	"bytes"
+	"debug/macho"
 	"encoding/binary"
 	"strings"
 	"testing"
@@ -11,7 +12,7 @@ import (
 	"github.com/eduardoghi/reverse-engineering-skills/src/go-inspect/internal/fixtures"
 )
 
-func budgetFor(n int) *limits.Budget { return limits.NewBudget(limits.ReadBudget(uint64(n))) }
+func budgetFor(n int) *limits.Budget { return limits.NewBudget(uint64(n)) }
 
 func fixtureFiles(t testing.TB) map[string][]byte {
 	t.Helper()
@@ -124,20 +125,20 @@ func FuzzOpen(f *testing.F) {
 // Every read of the parsers goes through the budget, so a budget smaller than the headers stops them.
 func TestBudgetCoversTheParsers(t *testing.T) {
 	for name, b := range fixtureFiles(t) {
-		small := limits.NewBudget(256)
+		small := limits.NewBudgetOf(256, 1<<30)
 		if _, err := Open(bytes.NewReader(b), int64(len(b)), small); err == nil {
 			t.Errorf("%s: opened within 256 bytes", name)
 		}
-		if small.Used() > 256 {
-			t.Errorf("%s: %d bytes read for a budget of 256", name, small.Used())
+		if small.MemoryUsed() > 256 {
+			t.Errorf("%s: %d bytes read for a budget of 256", name, small.MemoryUsed())
 		}
 		full := budgetFor(len(b))
 		f, err := Open(bytes.NewReader(b), int64(len(b)), full)
 		if err != nil {
 			t.Fatalf("%s: %v", name, err)
 		}
-		if full.Used() == 0 || full.Used() > uint64(len(b)) {
-			t.Errorf("%s: opening read %d bytes of a %d-byte file", name, full.Used(), len(b))
+		if full.MemoryUsed() == 0 || full.MemoryUsed() > uint64(len(b)) {
+			t.Errorf("%s: opening read %d bytes of a %d-byte file", name, full.MemoryUsed(), len(b))
 		}
 		_ = f
 	}
@@ -160,8 +161,8 @@ func TestPERelocationsChecked(t *testing.T) {
 	if _, err := Open(bytes.NewReader(b), int64(len(b)), budget); err == nil || !strings.Contains(err.Error(), "relocation") {
 		t.Fatalf("err = %v", err)
 	}
-	if budget.Used() > 1<<16 {
-		t.Errorf("%d bytes read before refusing", budget.Used())
+	if budget.MemoryUsed() > 1<<16 {
+		t.Errorf("%d bytes read before refusing", budget.MemoryUsed())
 	}
 }
 
@@ -192,5 +193,48 @@ func TestSanitizeRegions(t *testing.T) {
 	}
 	if _, ok := f.RegionAt(0x3000); ok {
 		t.Errorf("RegionAt past the regions succeeded")
+	}
+}
+
+// A single read can't pass MaxRead, whatever the budget left.
+func TestReadCap(t *testing.T) {
+	b := limits.NewBudgetOf(4*limits.MaxRead, 1)
+	if err := b.Read(limits.MaxRead + 1); err == nil {
+		t.Fatal("a read past MaxRead was allowed")
+	}
+	if b.MemoryUsed() != 0 {
+		t.Errorf("a refused read was charged")
+	}
+}
+
+// The name lookups of debug/elf are charged as work before it runs, so a tiny work budget stops it.
+func TestSectionNameWorkCharged(t *testing.T) {
+	b := fixtureFiles(t)["go1.27.4-linux-amd64-pie-strip"]
+	if _, err := Open(bytes.NewReader(b), int64(len(b)), limits.NewBudgetOf(1<<30, 16)); err == nil || !strings.Contains(err.Error(), "work") {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+// debug/macho never sees the symbol records, which go-inspect reads itself.
+func TestMachOSymbolsHidden(t *testing.T) {
+	src := fixtureFiles(t)["go1.27.4-darwin-arm64-strip"]
+	plain, err := macho.NewFile(bytes.NewReader(src))
+	if err != nil || plain.Symtab == nil || len(plain.Symtab.Syms) == 0 {
+		t.Fatalf("the fixture should have symbols: %v", err)
+	}
+	f := &File{r: bytes.NewReader(src), size: uint64(len(src)), budget: budgetFor(len(src)), Symbols: map[string]Symbol{}}
+	view, err := f.machoView()
+	if err != nil {
+		t.Fatal(err)
+	}
+	hidden, err := macho.NewFile(view)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hidden.Symtab != nil && len(hidden.Symtab.Syms) != 0 {
+		t.Errorf("debug/macho saw %d symbols", len(hidden.Symtab.Syms))
+	}
+	if len(hidden.Sections) != len(plain.Sections) {
+		t.Errorf("hiding the symbols changed the sections")
 	}
 }

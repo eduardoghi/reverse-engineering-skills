@@ -45,7 +45,7 @@ func TestCorpusMatchesGosym(t *testing.T) {
 			t.Errorf("%s: gosym: %v", path, err)
 			return nil
 		}
-		mine := res.Functions()
+		mine, _ := res.Functions()
 		if len(tab.Funcs) != mine.Len() {
 			t.Errorf("%s: gosym has %d functions, go-inspect %d", path, len(tab.Funcs), mine.Len())
 			return nil

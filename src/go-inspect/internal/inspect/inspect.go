@@ -2,13 +2,12 @@
 // address its entries are relative to, the build information and the compiler version, and says
 // for each value whether it was read from the file or inferred.
 //
-// All reads of one analysis share the read budget of the limits package, the build information
-// reader of the standard library included.
+// One analysis shares one budget of the limits package. Reads, scans and the records derived from
+// the tables are charged to it.
 package inspect
 
 import (
 	"bytes"
-	"debug/buildinfo"
 	"errors"
 	"fmt"
 	"io"
@@ -65,7 +64,7 @@ type Result struct {
 	textStart  uint64
 	TableError string
 	Warnings   []string
-	scanned    map[[2]uint64]bool // file ranges already scanned
+	scanned    map[[2]uint64][]byte // bytes of the file ranges already read for a scan
 }
 
 // Analyze reads the container and the Go metadata. It fails only when the file is not a readable
@@ -74,16 +73,23 @@ func Analyze(r io.ReaderAt, size int64) (*Result, error) {
 	if size < 0 {
 		return nil, errors.New("negative file size")
 	}
-	budget := limits.NewBudget(limits.ReadBudget(uint64(size)))
+	budget := limits.NewBudget(uint64(size))
 	f, err := binfile.Open(r, size, budget)
 	if err != nil {
 		return nil, err
 	}
-	res := &Result{File: f, scanned: map[[2]uint64]bool{}}
+	res := &Result{File: f, scanned: map[[2]uint64][]byte{}}
 	for _, w := range f.Warnings {
 		res.warnf("%s", w)
 	}
-	res.readBuildInfo(limits.ReaderAt{R: r, B: budget})
+	if bi, err := res.readBuildInfo(); err != nil {
+		res.BuildError = err.Error()
+		if errors.Is(err, limits.ErrBudget) {
+			res.warnf("the build information was not read: %v", err)
+		}
+	} else {
+		res.BuildInfo = bi
+	}
 	if err := res.findPclntab(); err != nil {
 		res.TableError = err.Error()
 	} else {
@@ -103,33 +109,6 @@ func (res *Result) warnf(format string, args ...any) {
 		res.Warnings = append(res.Warnings, fmt.Sprintf(format, args...))
 	case n == limits.MaxWarnings:
 		res.Warnings = append(res.Warnings, "more warnings were left out")
-	}
-}
-
-// guard turns a panic of a standard library parser into an error.
-func guard(what string, fn func() error) (err error) {
-	defer func() {
-		if p := recover(); p != nil {
-			err = fmt.Errorf("%s failed on malformed input: %v", what, p)
-		}
-	}()
-	return fn()
-}
-
-func (res *Result) readBuildInfo(r io.ReaderAt) {
-	err := guard("debug/buildinfo", func() error {
-		bi, err := buildinfo.Read(r)
-		if err != nil {
-			return err
-		}
-		res.BuildInfo = bi
-		return nil
-	})
-	if err != nil {
-		res.BuildError = err.Error()
-		if errors.Is(err, limits.ErrBudget) {
-			res.warnf("the build information was not read: %v", err)
-		}
 	}
 }
 
@@ -218,18 +197,19 @@ func (res *Result) usePclntab(data []byte, va uint64, source string) error {
 }
 
 // readForScan reads the file bytes of a region for a scan. A file range is read once per analysis,
-// and the reads count against the read budget of the file.
+// and the reads count against the budget of the file.
 func (res *Result) readForScan(r binfile.Region) ([]byte, bool) {
 	key := [2]uint64{r.Offset, r.FileSize}
-	if r.FileSize == 0 || res.scanned[key] {
+	if _, seen := res.scanned[key]; r.FileSize == 0 || seen {
 		return nil, false
 	}
-	res.scanned[key] = true
+	res.scanned[key] = nil
 	data, err := res.File.ReadRegion(r, r.VA, r.FileSize)
+	if err == nil {
+		err = res.File.Budget().Work(uint64(len(data)))
+	}
 	if err != nil {
-		if errors.Is(err, limits.ErrBudget) {
-			res.warnf("region %s was not scanned: %v", r.Name, err)
-		}
+		res.warnf("region %s was not scanned: %v", r.Name, err)
 		return nil, false
 	}
 	return data, true

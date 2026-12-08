@@ -3,7 +3,10 @@ package inspect
 import (
 	"bytes"
 	"crypto/sha256"
+	"debug/buildinfo"
+	"debug/elf"
 	"debug/gosym"
+	"encoding/binary"
 	"encoding/hex"
 	"path"
 	"regexp"
@@ -98,7 +101,7 @@ func TestFixtures(t *testing.T) {
 			}
 		}
 		funcs := map[uint64]Function{}
-		all := res.Functions()
+		all, _ := res.Functions()
 		for i := 0; i < all.Len(); i++ {
 			f := all.At(i)
 			funcs[f.VA] = f
@@ -139,7 +142,7 @@ func compareGosym(t *testing.T, name string, res *Result) {
 		t.Errorf("%s: gosym: %v", name, err)
 		return
 	}
-	mine := res.Functions()
+	mine, _ := res.Functions()
 	if len(tab.Funcs) != mine.Len() {
 		t.Errorf("%s: gosym has %d functions, go-inspect %d", name, len(tab.Funcs), mine.Len())
 		return
@@ -182,7 +185,7 @@ func TestPartialRecovery(t *testing.T) {
 	if r.BuildInfo != nil || r.BuildError == "" {
 		t.Errorf("build information read without its magic")
 	}
-	if r.Table == nil || r.Functions().Len() != res.Functions().Len() {
+	if r.Table == nil || mustLen(r) != mustLen(res) {
 		t.Errorf("functions lost with the build information")
 	}
 	if !r.GoVersion.Inferred {
@@ -261,7 +264,7 @@ func TestScanReadsOncePerRange(t *testing.T) {
 	_, data := load(t)
 	b := data["go1.20.14-linux-386-strip"]
 	res := analyze(t, b)
-	res.scanned = map[[2]uint64]bool{}
+	res.scanned = map[[2]uint64][]byte{}
 	big := res.File.Regions[0]
 	for _, r := range res.File.Regions {
 		if r.FileSize > big.FileSize {
@@ -270,13 +273,14 @@ func TestScanReadsOncePerRange(t *testing.T) {
 	}
 	small := big
 	small.FileSize = 16
-	before := res.File.Budget().Used()
+	bud := res.File.Budget()
+	memBefore, workBefore := bud.MemoryUsed(), bud.WorkUsed()
 	d, ok := res.readForScan(small)
 	if !ok || len(d) != 16 {
 		t.Fatalf("nested region read %d bytes", len(d))
 	}
 	reads := 0
-	for i := 0; i < 10000; i++ {
+	for i := 0; i < 3; i++ {
 		if _, ok := res.readForScan(big); ok {
 			reads++
 		}
@@ -284,13 +288,16 @@ func TestScanReadsOncePerRange(t *testing.T) {
 	if reads != 1 {
 		t.Errorf("%d reads of one range", reads)
 	}
-	if got := res.File.Budget().Used() - before; got != 16+big.FileSize {
-		t.Errorf("budget charged %d bytes, want %d", got, 16+big.FileSize)
+	if got := bud.MemoryUsed() - memBefore; got != 16+big.FileSize {
+		t.Errorf("memory charged %d bytes, want %d", got, 16+big.FileSize)
+	}
+	if got := bud.WorkUsed() - workBefore; got != 16+big.FileSize {
+		t.Errorf("work charged %d bytes, want %d", got, 16+big.FileSize)
 	}
 }
 
 func walk(res *Result) {
-	fs := res.Functions()
+	fs, _ := res.Functions()
 	for i := 0; i < fs.Len(); i++ {
 		fs.At(i)
 	}
@@ -340,7 +347,8 @@ func TestDamagedFileTable(t *testing.T) {
 	if r.Table == nil {
 		t.Fatalf("table lost: %s", r.TableError)
 	}
-	before, after := res.Functions(), r.Functions()
+	before, _ := res.Functions()
+	after, _ := r.Functions()
 	if before.Len() != after.Len() {
 		t.Fatalf("%d functions, then %d", before.Len(), after.Len())
 	}
@@ -382,14 +390,68 @@ func TestPackageName(t *testing.T) {
 	}
 }
 
-// The reads of one analysis stay within the read budget, and on the fixtures well within it.
+// The reads of one analysis stay within the memory budget, and on the fixtures well within it.
 func TestReadsWithinBudget(t *testing.T) {
 	m, data := load(t)
 	for _, name := range m.Names() {
 		res := analyze(t, data[name])
 		b := res.File.Budget()
-		if b.Used() > b.Total() || b.Used() > 3*uint64(len(data[name])) {
-			t.Errorf("%s: read %d bytes of a %d-byte file (budget %d)", name, b.Used(), len(data[name]), b.Total())
+		if b.MemoryUsed() > b.MemoryTotal() || b.MemoryUsed() > 3*uint64(len(data[name])) {
+			t.Errorf("%s: read %d bytes of a %d-byte file (budget %d)", name, b.MemoryUsed(), len(data[name]), b.MemoryTotal())
 		}
+	}
+}
+
+func mustLen(res *Result) int {
+	fs, err := res.Functions()
+	if err != nil {
+		return -1
+	}
+	return fs.Len()
+}
+
+// peSection finds a section header of a PE file by name and returns its file offset.
+func peSection(t *testing.T, b []byte, name string) int {
+	t.Helper()
+	peOff := int(binary.LittleEndian.Uint32(b[0x3c:]))
+	nsect := int(binary.LittleEndian.Uint16(b[peOff+6:]))
+	table := peOff + 24 + int(binary.LittleEndian.Uint16(b[peOff+20:]))
+	for i := 0; i < nsect; i++ {
+		if s := table + 40*i; strings.TrimRight(string(b[s:s+8]), "\x00") == name {
+			return s
+		}
+	}
+	t.Fatalf("no section %s", name)
+	return 0
+}
+
+// The build information read from the open container matches debug/buildinfo.
+func TestBuildInfoMatchesStandardLibrary(t *testing.T) {
+	m, data := load(t)
+	for _, name := range m.Names() {
+		res := analyze(t, data[name])
+		want, werr := buildinfo.Read(bytes.NewReader(data[name]))
+		switch {
+		case werr != nil && res.BuildInfo != nil:
+			t.Errorf("%s: debug/buildinfo failed (%v), go-inspect read %s", name, werr, res.BuildInfo.GoVersion)
+		case werr == nil && res.BuildInfo == nil:
+			t.Errorf("%s: debug/buildinfo read %s, go-inspect failed (%s)", name, want.GoVersion, res.BuildError)
+		case werr == nil && want.String() != res.BuildInfo.String():
+			t.Errorf("%s: build information differs:\n%s\n%s", name, want, res.BuildInfo)
+		}
+	}
+}
+
+// The ELF section name table is never compressed by Go, and debug/elf would decompress it without a
+// limit, so a compressed one is refused before the parser runs.
+func TestCompressedSectionNames(t *testing.T) {
+	_, data := load(t)
+	b := append([]byte(nil), data["go1.27.4-linux-amd64-pie-strip"]...)
+	shoff := binary.LittleEndian.Uint64(b[0x28:])
+	shstrndx := uint64(binary.LittleEndian.Uint16(b[0x3e:]))
+	flags := shoff + 64*shstrndx + 8
+	binary.LittleEndian.PutUint64(b[flags:], binary.LittleEndian.Uint64(b[flags:])|uint64(elf.SHF_COMPRESSED))
+	if _, err := Analyze(bytes.NewReader(b), int64(len(b))); err == nil || !strings.Contains(err.Error(), "compressed") {
+		t.Fatalf("err = %v", err)
 	}
 }

@@ -161,16 +161,18 @@ type infoOut struct {
 	Warnings       []string         `json:"warnings"`
 }
 
-// resourcesJSON reports the read budget of the file and how much of it the analysis used.
+// resourcesJSON reports the budgets of the analysis and how much of them it used.
 type resourcesJSON struct {
-	ReadBudget uint64 `json:"read_budget"`
-	BytesRead  uint64 `json:"bytes_read"`
+	MemoryBudget uint64 `json:"memory_budget"`
+	MemoryUsed   uint64 `json:"memory_used"`
+	WorkBudget   uint64 `json:"work_budget"`
+	WorkUsed     uint64 `json:"work_used"`
 }
 
 func infoJSON(path, digest string, res *inspect.Result) infoOut {
 	out := infoOut{Schema: schemaVersion, File: fileInfo(path, digest, res), GoVersion: res.GoVersion,
 		BuildInfoError: res.BuildError, PclntabError: res.TableError, TextStart: res.TextStart, Warnings: res.Warnings,
-		Addresses: addressBasis(res), Resources: resourcesJSON{res.File.Budget().Total(), res.File.Budget().Used()}}
+		Addresses: addressBasis(res), Resources: resources(res)}
 	if out.Warnings == nil {
 		out.Warnings = []string{}
 	}
@@ -464,6 +466,11 @@ func ghidraName(name string) string {
 		}
 		return r
 	}, name)
+}
+
+func resources(res *inspect.Result) resourcesJSON {
+	b := res.File.Budget()
+	return resourcesJSON{b.MemoryTotal(), b.MemoryUsed(), b.WorkTotal(), b.WorkUsed()}
 }
 
 // rebase moves va from the image base of the file to target, failing on overflow and underflow.
