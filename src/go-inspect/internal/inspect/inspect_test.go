@@ -355,6 +355,33 @@ func TestDamagedFileTable(t *testing.T) {
 	}
 }
 
+func TestPackageName(t *testing.T) {
+	for _, c := range []struct {
+		name          string
+		colonPrefixes bool
+		want          string
+	}{
+		{"go.dev/a/lib.Answer", false, "go.dev/a/lib"},
+		{"go.dev/a/lib.Answer", true, "go.dev/a/lib"},
+		{"go.uber.org/zap.(*Logger).Info", false, "go.uber.org/zap"},
+		{"gopkg.in/yaml%2ev3.(*Decoder).Decode", true, "gopkg.in/yaml.v3"},
+		{"crypto/internal/entropy/v1%2e0%2e0.Seed", true, "crypto/internal/entropy/v1.0.0"},
+		{"example.com/m/pkg.Func[go.shape.struct { A example.com/x.T }]", true, "example.com/m/pkg"},
+		{"main.(*Stack[...]).Pop", true, "main"},
+		{"go.buildid", false, ""},
+		{"go:buildid", true, ""},
+		{"go.itab.*example.com/x.T,error", false, ""},
+		{"type..eq.example.com/x.T", false, ""},
+		{"type:.eq.example.com/x.T", true, ""},
+		{"runtime.main", true, "runtime"},
+		{"gogo", true, ""},
+	} {
+		if got := PackageName(c.name, c.colonPrefixes); got != c.want {
+			t.Errorf("PackageName(%q, %v) = %q, want %q", c.name, c.colonPrefixes, got, c.want)
+		}
+	}
+}
+
 // The reads of one analysis stay within the read budget, and on the fixtures well within it.
 func TestReadsWithinBudget(t *testing.T) {
 	m, data := load(t)

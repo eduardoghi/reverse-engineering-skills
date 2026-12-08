@@ -90,12 +90,19 @@ func (fs *Functions) At(i int) Function {
 	return fn
 }
 
-// PackageName returns the import path part of a function name, or "" for names that belong to no
-// package. It follows Sym.PackageName in debug/gosym (Go source tree, see LICENSE-Go). Bracketed type
-// arguments are ignored, and the package ends at the first dot after the last slash. Compiler
-// generated names have no package. From Go 1.20 (colonPrefixes) they start with "go:" or "type:",
-// and before that with "go." or "type.". In the older form a name such as go.uber.org/zap.New is
-// still a package path, told apart by the domain-like first element.
+// PackageName returns the import path of the package a function name belongs to, or "" for names
+// that belong to no package. It follows Sym.PackageName in debug/gosym (Go source tree, see
+// LICENSE-Go), with two corrections for module paths that contain dots.
+//
+//   - The linker writes a dot in the last element of an import path as %2e (cmd/internal/objabi
+//     PathToPrefix), so the package ends at the first dot after the last slash, and the escapes are
+//     undone in the result. gopkg.in/yaml%2ev3.(*Decoder).Decode is in gopkg.in/yaml.v3.
+//   - Compiler generated names start with "go:" or "type:" from Go 1.20 (colonPrefixes) and with
+//     "go." or "type." before that, which a module path such as go.dev/a/lib also starts with. In
+//     the older form a name that starts with "go." is still a package path when its first element is
+//     a domain followed by a slash, which go.buildid and go.itab.* names never have.
+//
+// Bracketed type arguments are ignored.
 func PackageName(name string, colonPrefixes bool) string {
 	masked := maskBrackets(name)
 	if strings.HasPrefix(masked, "go:") || strings.HasPrefix(masked, "type:") {
@@ -114,28 +121,61 @@ func PackageName(name string, colonPrefixes bool) string {
 		pathend = 0
 	}
 	if i := strings.Index(masked[pathend:], "."); i != -1 {
-		return name[:pathend+i]
+		return unescapePath(name[:pathend+i])
 	}
 	return ""
 }
 
-// domainFirstElement reports whether the name starts with an element like go.uber.org followed by a
-// slash, which compiler generated names such as go.buildid or go.itab.* never are.
+// domainFirstElement reports whether the name starts with a domain-like element (letters, digits,
+// dots and hyphens) followed by a slash.
 func domainFirstElement(name string) bool {
 	slash := strings.IndexByte(name, '/')
-	if slash < 0 {
+	if slash <= 0 {
 		return false
 	}
-	elem := name[:slash]
-	if strings.Count(elem, ".") < 2 {
-		return false
-	}
-	for _, c := range elem {
-		if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '.' || c == '-') {
+	for _, c := range name[:slash] {
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '.' || c == '-') {
 			return false
 		}
 	}
 	return true
+}
+
+// unescapePath undoes the %XX escapes PathToPrefix writes in symbol names. A malformed escape is
+// left as it is.
+func unescapePath(p string) string {
+	if !strings.Contains(p, "%") {
+		return p
+	}
+	var b strings.Builder
+	for i := 0; i < len(p); i++ {
+		if p[i] == '%' && i+2 < len(p) {
+			if v, ok := hexByte(p[i+1], p[i+2]); ok {
+				b.WriteByte(v)
+				i += 2
+				continue
+			}
+		}
+		b.WriteByte(p[i])
+	}
+	return b.String()
+}
+
+func hexByte(a, b byte) (byte, bool) {
+	h := func(c byte) (byte, bool) {
+		switch {
+		case c >= '0' && c <= '9':
+			return c - '0', true
+		case c >= 'a' && c <= 'f':
+			return c - 'a' + 10, true
+		case c >= 'A' && c <= 'F':
+			return c - 'A' + 10, true
+		}
+		return 0, false
+	}
+	x, ok1 := h(a)
+	y, ok2 := h(b)
+	return x<<4 | y, ok1 && ok2
 }
 
 // maskBrackets replaces the text inside balanced brackets with underscores, keeping byte positions.
