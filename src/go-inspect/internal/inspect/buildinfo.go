@@ -27,8 +27,9 @@ const (
 var errNoBuildInfo = errors.New("no build information (Go 1.12 and older don't write it)")
 
 // buildInfoArea is where debug/buildinfo looks for the blob. ELF and Mach-O files have a section of
-// its own. In PE files it is the first section with exactly the flags of initialized, readable and
-// writable data, ignoring the alignment.
+// its own. In PE files it is the first section with bytes in the file and exactly the flags of
+// initialized, readable and writable data, ignoring the alignment. A section with no bytes in the
+// file (SizeOfRawData 0) is passed over, as debug/buildinfo and go version -m do.
 func (res *Result) buildInfoArea() (start, size uint64, ok bool) {
 	f := res.File
 	switch f.Format {
@@ -44,7 +45,7 @@ func (res *Result) buildInfoArea() (start, size uint64, ok bool) {
 		const data = 0x00000040 | 0x40000000 | 0x80000000 // initialized data, read, write
 		const align32 = 0x600000
 		for _, s := range f.Sections {
-			if s.VA != f.ImageBase && s.Size != 0 && s.Flags&^align32 == data {
+			if s.VA != f.ImageBase && s.FileSize != 0 && s.Flags&^align32 == data {
 				return s.VA, s.Size, true
 			}
 		}

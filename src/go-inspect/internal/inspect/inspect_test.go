@@ -528,3 +528,21 @@ func TestListingCostCoversAllocations(t *testing.T) {
 		}
 	}
 }
+
+// A PE section with no bytes in the file is passed over when looking for the build information, as
+// go version -m does. The review made .rdata writable with no raw data, which put it before .data.
+func TestBuildInfoSkipsSectionsWithoutBytes(t *testing.T) {
+	_, data := load(t)
+	b := append([]byte(nil), data["go1.27.4-windows-amd64-strip.exe"]...)
+	s := peSection(t, b, ".rdata")
+	binary.LittleEndian.PutUint32(b[s+16:], 0)          // SizeOfRawData
+	binary.LittleEndian.PutUint32(b[s+36:], 0xc0000040) // initialized data, read, write
+	res := analyze(t, b)
+	want, err := buildinfo.Read(bytes.NewReader(b))
+	if err != nil {
+		t.Fatalf("debug/buildinfo: %v", err)
+	}
+	if res.BuildInfo == nil || res.BuildInfo.String() != want.String() {
+		t.Fatalf("build information %v (%s), debug/buildinfo %s", res.BuildInfo, res.BuildError, want.GoVersion)
+	}
+}
