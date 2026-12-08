@@ -271,13 +271,20 @@ func (res *Result) scanPclntab() (bool, error) {
 	return false, lastErr
 }
 
+// scanSample is how many functions of a scanned candidate are decoded to check it.
+const scanSample = 256
+
 // plausibleEntries checks that a table found by scanning has structurally sound function records
 // with names, and for the layouts with absolute entries that they lie in an executable region, so
 // that a stray magic number in data is not taken for the table. Problems with the file, line and
 // pc-value tables don't count against it, since they only take away optional information.
 func (res *Result) plausibleEntries() bool {
 	t := res.Table
-	l := t.FirstFuncs(256)
+	if err := res.chargeListing(scanSample); err != nil {
+		res.warnf("a table candidate was not checked: %v", err)
+		return false
+	}
+	l := t.FirstFuncs(scanSample)
 	named := 0
 	for i := range l.Funcs {
 		if l.Funcs[i].HasName && l.Funcs[i].Problems&pclntab.StructuralProblems == 0 {

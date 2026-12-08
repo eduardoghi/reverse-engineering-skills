@@ -10,6 +10,7 @@ import (
 	"encoding/hex"
 	"path"
 	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -485,5 +486,45 @@ func TestCompressedSectionNames(t *testing.T) {
 	binary.LittleEndian.PutUint64(b[flags:], binary.LittleEndian.Uint64(b[flags:])|uint64(elf.SHF_COMPRESSED))
 	if _, err := Analyze(bytes.NewReader(b), int64(len(b))); err == nil || !strings.Contains(err.Error(), "compressed") {
 		t.Fatalf("err = %v", err)
+	}
+}
+
+// Checking a scanned candidate decodes part of its table, which is charged before it happens. With
+// the budget spent, the candidate is refused and nothing more is reserved (the review's
+// audit_budget_test, which found it accepted with no budget left).
+func TestCandidateCheckCharged(t *testing.T) {
+	_, data := load(t)
+	res := analyze(t, data["go1.27.4-windows-amd64-strip.exe"])
+	b := res.File.Budget()
+	if err := b.Work(b.WorkTotal() - b.WorkUsed()); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Alloc(b.MemoryTotal() - b.MemoryUsed()); err != nil {
+		t.Fatal(err)
+	}
+	if res.plausibleEntries() {
+		t.Fatal("candidate accepted with no budget left")
+	}
+	if _, err := res.Functions(); err == nil {
+		t.Fatal("listing decoded with no budget left")
+	}
+}
+
+// What a listing reserves covers what decoding it allocates.
+func TestListingCostCoversAllocations(t *testing.T) {
+	m, data := load(t)
+	for _, name := range m.Names() {
+		res := analyze(t, data[name])
+		for _, n := range []int{scanSample, int(res.Table.NFunc)} {
+			memory, _ := res.Table.ListingCost(n)
+			var before, after runtime.MemStats
+			runtime.GC()
+			runtime.ReadMemStats(&before)
+			l := res.Table.FirstFuncs(n)
+			runtime.ReadMemStats(&after)
+			if got := after.TotalAlloc - before.TotalAlloc; got > memory {
+				t.Errorf("%s: %d functions allocated %d bytes, %d reserved", name, len(l.Funcs), got, memory)
+			}
+		}
 	}
 }

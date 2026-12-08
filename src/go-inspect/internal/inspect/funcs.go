@@ -3,7 +3,6 @@ package inspect
 import (
 	"math/bits"
 	"strings"
-	"unsafe"
 
 	"github.com/eduardoghi/reverse-engineering-skills/src/go-inspect/internal/pclntab"
 )
@@ -34,21 +33,26 @@ type Function struct {
 }
 
 // Functions decodes the function table once and returns a listing to walk. It returns nil when
-// there is no table. The records (a fixed size per function, plus two words per distinct name and
-// file) are charged to the memory budget, and resolving names and paths, which examines the name and
-// file tables once, to the work budget, before anything is decoded.
+// there is no table. What the listing takes (pclntab.Table.ListingCost) is charged to the memory and
+// work budgets before anything is decoded.
 func (res *Result) Functions() (*Functions, error) {
 	if res.Table == nil {
 		return nil, nil
 	}
-	b := res.File.Budget()
-	if err := b.Alloc(res.Table.NFunc * uint64(unsafe.Sizeof(pclntab.Func{})+16)); err != nil {
-		return nil, err
-	}
-	if err := b.Work(uint64(len(res.Table.Data()))); err != nil {
+	if err := res.chargeListing(int(res.Table.NFunc)); err != nil {
 		return nil, err
 	}
 	return &Functions{res: res, l: res.Table.Funcs()}, nil
+}
+
+// chargeListing reserves what decoding the first n functions takes.
+func (res *Result) chargeListing(n int) error {
+	memory, work := res.Table.ListingCost(n)
+	b := res.File.Budget()
+	if err := b.Alloc(memory); err != nil {
+		return err
+	}
+	return b.Work(work)
 }
 
 // Functions is a decoded table. Each record is resolved when it is visited, so walking it doesn't

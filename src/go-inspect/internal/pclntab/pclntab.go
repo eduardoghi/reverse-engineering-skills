@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"unsafe"
 
 	"github.com/eduardoghi/reverse-engineering-skills/src/go-inspect/internal/limits"
 )
@@ -393,6 +394,25 @@ func (t *Table) ftEntry(i int) (pc, funcoff uint64) {
 	return pc, funcoff
 }
 
+// ListingCost is an upper bound on what FirstFuncs(n) takes, for the caller to reserve before the
+// call. memory counts the records (Func), the offsets collected for names and files, the two indexes
+// built from them (a sorted copy of the offsets and a length per offset), plus a margin per function
+// and a constant for the listing itself and the sorting. work counts the records and pc-value entries
+// read, the sorting of the offsets, and the name and file tables, which the terminator searches
+// examine at most once. TestListingCostCoversAllocations checks the memory bound against what
+// decoding the fixtures allocates.
+func (t *Table) ListingCost(n int) (memory, work uint64) {
+	n = max(0, min(n, int(t.NFunc)))
+	k := uint64(n)
+	memory = k*uint64(unsafe.Sizeof(Func{})+2*4+2*(4+4)+16) + 4096
+	files := len(t.filetab)
+	if t.Version == Go12 {
+		files = len(t.data)
+	}
+	work = k*(t.recordSize+uint64(4*t.fieldSize)+64) + uint64(len(t.funcnametab)+files)
+	return memory, work
+}
+
 // Funcs decodes every entry. A bad entry keeps what could be read and lists its problems.
 func (t *Table) Funcs() *Listing { return t.FirstFuncs(int(t.NFunc)) }
 
@@ -401,7 +421,7 @@ func (t *Table) FirstFuncs(n int) *Listing {
 	n = max(0, min(n, int(t.NFunc)))
 	l := &Listing{Funcs: make([]Func, n)}
 	nameOffs := make([]uint32, 0, n)
-	var fileOffs []uint32
+	fileOffs := make([]uint32, 0, n)
 	sz0 := int(t.PtrSize)
 	if t.Version >= Go118 {
 		sz0 = 4
