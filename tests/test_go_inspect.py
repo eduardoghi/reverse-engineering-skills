@@ -1,0 +1,161 @@
+"""Tests for go-inspect. They run its Go test suite, check that the build is reproducible, call the
+launcher in bin/ and compare the JSON output with the fixtures built by the official toolchains.
+
+They need Go (any release from 1.21 on, which fetches the toolchain pinned in src/go-inspect/go.mod)
+and the executable written by `python3 src/go-inspect/build.py`.
+"""
+import gzip
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+SRC = ROOT / "src" / "go-inspect"
+LAUNCHER = ROOT / "bin" / "go-inspect"
+FIXTURES = ROOT / "tests" / "fixtures" / "go"
+MANIFEST = json.loads((FIXTURES / "manifest.json").read_text(encoding="utf-8"))
+
+
+def pinned():
+    m = re.search(r"^toolchain (go\S+)$", (SRC / "go.mod").read_text(), re.M)
+    assert m, "go.mod has no toolchain line"
+    return m.group(1)
+
+
+def go_env():
+    env = {k: v for k, v in os.environ.items() if k not in ("GOFLAGS", "GOOS", "GOARCH", "CGO_ENABLED")}
+    env.setdefault("GOTOOLCHAIN", pinned())
+    return env
+
+
+def run_launcher(*args):
+    return subprocess.run([sys.executable, str(LAUNCHER), *args], capture_output=True, text=True,
+                          encoding="utf-8")
+
+
+class GoSuite(unittest.TestCase):
+    def test_go_vet_and_tests(self):
+        go = shutil.which("go")
+        assert go, "go is not on PATH"
+        for cmd in (["vet", "./..."], ["test", "-count=1", "./..."]):
+            p = subprocess.run([go, *cmd], cwd=SRC, env=go_env(), capture_output=True, text=True)
+            self.assertEqual(p.returncode, 0, f"go {' '.join(cmd)}\n{p.stdout}\n{p.stderr}")
+
+    def test_build_is_reproducible(self):
+        # The executable the launcher runs must be what the current source builds to.
+        go = shutil.which("go")
+        assert go, "go is not on PATH"
+        host = subprocess.run([go, "env", "GOHOSTOS", "GOHOSTARCH"], cwd=SRC, env=go_env(), capture_output=True,
+                              text=True, check=True).stdout.split()
+        exe = ROOT / "bin" / "native" / f"{host[0]}-{host[1]}" / ("go-inspect.exe" if host[0] == "windows" else "go-inspect")
+        self.assertTrue(exe.is_file(), "build go-inspect first with python3 src/go-inspect/build.py")
+        with tempfile.TemporaryDirectory() as out:
+            p = subprocess.run([sys.executable, str(SRC / "build.py"), "--out", out], env=go_env(),
+                               capture_output=True, text=True)
+            self.assertEqual(p.returncode, 0, p.stderr)
+            fresh = Path(out) / exe.parent.name / exe.name
+            self.assertEqual(hashlib.sha256(fresh.read_bytes()).hexdigest(), hashlib.sha256(exe.read_bytes()).hexdigest(),
+                             f"{exe} is stale, rebuild it with python3 src/go-inspect/build.py")
+
+
+class Launcher(unittest.TestCase):
+    def test_missing_executable(self):
+        with tempfile.TemporaryDirectory() as root:
+            (Path(root) / "bin").mkdir()
+            copy = Path(root) / "bin" / "go-inspect"
+            shutil.copyfile(LAUNCHER, copy)
+            p = subprocess.run([sys.executable, str(copy), "info", "x"], capture_output=True, text=True)
+            self.assertEqual(p.returncode, 2)
+            self.assertIn("build.py", p.stderr)
+            self.assertEqual(p.stdout, "")
+
+    def test_through_a_link(self):
+        with tempfile.TemporaryDirectory() as d:
+            link = Path(d) / "go-inspect"
+            link.symlink_to(LAUNCHER)
+            p = subprocess.run([sys.executable, str(link), "--help"], capture_output=True, text=True)
+            self.assertEqual(p.returncode, 0, p.stderr)
+
+    def test_help(self):
+        p = run_launcher("--help")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("go-inspect names", p.stdout)
+
+    def test_cmd_wrapper_has_crlf(self):
+        self.assertTrue((ROOT / "bin" / "go-inspect.cmd").read_bytes().endswith(b"\r\n"))
+
+
+class Fixtures(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.paths = {}
+        for name, fx in MANIFEST["fixtures"].items():
+            data = gzip.decompress((FIXTURES / (name + ".gz")).read_bytes())
+            assert hashlib.sha256(data).hexdigest() == fx["sha256"], name
+            path = Path(cls.tmp.name) / name
+            path.write_bytes(data)
+            cls.paths[name] = path
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+    def json_of(self, *args):
+        p = run_launcher(*args)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        return json.loads(p.stdout)
+
+    def test_info(self):
+        for name, fx in MANIFEST["fixtures"].items():
+            with self.subTest(name):
+                info = self.json_of("info", "--json", str(self.paths[name]))
+                self.assertEqual(info["file"]["arch"], fx["goarch"])
+                self.assertEqual(info["file"]["sha256"], fx["sha256"])
+                bi = fx["reference"]["build_info"]
+                if bi:
+                    self.assertEqual(info["go_version"]["value"], bi["go_version"])
+                    self.assertEqual(info["build_info"]["main"]["path"], bi["main"])
+                    self.assertEqual([[d["path"], d["version"]] for d in info["build_info"]["deps"]], bi["deps"])
+                else:
+                    self.assertIsNone(info["build_info"])
+                    self.assertTrue(info["go_version"].get("inferred") or info["go_version"]["source"].startswith("symbol"))
+                if fx["reference"]["runtime_text"] and info["pclntab"]["magic"] in ("0xfffffff0", "0xfffffff1"):
+                    self.assertEqual(info["text_start"]["value"], fx["reference"]["runtime_text"])
+
+    def test_funcs_and_names(self):
+        for name, fx in MANIFEST["fixtures"].items():
+            with self.subTest(name):
+                funcs = self.json_of("funcs", "--json", str(self.paths[name]))["functions"]
+                by_va = {f["va"]: f for f in funcs}
+                for va, symbol in fx["reference"]["functions"]:
+                    if symbol == "runtime.text":
+                        continue
+                    self.assertIn(va, by_va, symbol)
+                    got = by_va[va]["name"]
+                    plain = re.sub(r"\[[^\]]*\]", "", symbol.removesuffix(".abi0"))
+                    self.assertEqual(re.sub(r"\[[^\]]*\]", "", got), plain)
+                p = run_launcher("names", str(self.paths[name]))
+                self.assertEqual(p.returncode, 0, p.stderr)
+                lines = p.stdout.splitlines()
+                self.assertTrue(all(re.fullmatch(r"0x[0-9a-f]+ \S+", line) for line in lines))
+                self.assertEqual(len(lines), sum(1 for f in funcs if f["name"]))
+
+    def test_text_output_lines(self):
+        name = "go1.20.14-linux-386-strip"
+        p = run_launcher("funcs", str(self.paths[name]))
+        self.assertEqual(p.returncode, 0, p.stderr)
+        line = next(l for l in p.stdout.splitlines() if "\tmain.describe\t" in l)
+        self.assertTrue(line.endswith("main.go:10"), line)
+        self.assertNotIn("\r", p.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()

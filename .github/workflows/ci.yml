@@ -46,5 +46,11 @@ jobs:
               target_dir = root / "dir"
               target_dir.mkdir()
               (root / "dir-link").symlink_to(target_dir, target_is_directory=True)
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.27.4"
+          cache: false
+      - name: Build go-inspect
+        run: python src/go-inspect/build.py
       - name: Run the full suite
         run: python tests/run_ci.py
