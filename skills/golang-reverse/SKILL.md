@@ -91,6 +91,10 @@ value, whether it was read from the file or inferred.
      address for PE, Mach-O and ELF files linked above 0. An ELF linked at 0, such as a PIE built
      by the external linker, goes to 0x100000 (0x10000 for 32-bit). `info` shows the base Ghidra
      uses when it differs.
+   - `names` refuses (exit status 4) when the text start the addresses rest on is only inferred,
+     because then every address may be shifted. `--allow-inferred-addresses` writes them anyway with
+     a warning, and then check a few functions against the disassembly before applying the list. It
+     also refuses a `--base` that would make an address overflow, before writing any line.
    - Ghidra rejects spaces in names, so `names` writes them as underscores, as Ghidra's Go
      analyzer does.
    - `go:buildid` (`go.buildid` before Go 1.20) is in the table but sits on data, so ApplyNames
@@ -122,7 +126,20 @@ value, whether it was read from the file or inferred.
 - From Go 1.18 the table stores offsets from the start of the Go text. `info` says where that start
   came from, which is the `runtime.text` symbol, the moduledata, the table header (1.18 to 1.25) or,
   as an inference with a warning, the start of the text section. With cgo the C code comes first, so
-  the section start is wrong and the moduledata is the source to trust.
+  the section start is wrong and the moduledata is the source to trust. The `addresses` field of
+  `info --json` and `funcs --json` is `confirmed`, `inferred` or `unknown` accordingly.
+- A damaged file or line table leaves the functions with their names and addresses. The warnings
+  say which subtable was left out.
+
+## Limits
+
+go-inspect reads at most four times the file size (plus 64 MiB), standard library parsers
+included, so a forged file can't make it read or allocate without bound. Each function needs its own
+record in the table, so the function count is bounded by the table's bytes, and the names and paths
+a listing writes are bounded by twice the table size (plus 16 MiB). On the executables tried, from
+small fixtures to an 86 MB rclone, the analysis read at most 1.13 times the file and the listings
+wrote less than the table, so these limits only stop forged files. `info --json` reports the read
+budget and what was used.
 
 ## Beyond go-inspect
 

@@ -79,8 +79,10 @@ and game files. New skills get added as they're needed.
   release, with or without symbols, without running them. It prints the compiler version, module,
   dependencies and build settings (`info`), every function of the Go function table with its
   addresses, bounds, package, file and line (`funcs`, also as JSON), and names for
-  `ghidra_scripts/ApplyNames.java` at the addresses Ghidra uses (`names`). It is written in Go, so
-  build it once as described under Setup. `bin/go-inspect` runs that executable and never builds or
+  `ghidra_scripts/ApplyNames.java` at the addresses Ghidra uses (`names`), which it refuses to write
+  when they rest on an inferred text start unless told to. Reads, function counts and output are
+  bounded by the size of the file, standard library parsers included. It is written in Go, so build
+  it once as described under Setup. `bin/go-inspect` runs that executable and never builds or
   downloads anything.
 
 ## Setup
@@ -127,7 +129,9 @@ python3 src/go-inspect/build.py
 
 The `go` command fetches the pinned toolchain when the installed one is another release and checks it
 against the Go checksum database. With `GOTOOLCHAIN=local` set it never downloads, and the build then
-needs exactly the pinned release. The executable goes to `bin/native/<os>-<arch>/`, where
+needs exactly the pinned release. Settings from outside the script don't reach the build, neither
+the `GO` variables of the environment nor the user's `go env -w` file, and the script checks the
+values that decide the output before building. The executable goes to `bin/native/<os>-<arch>/`, where
 `bin/go-inspect` finds it. The build is reproducible (no cgo, `-trimpath`, no VCS stamp or build ID),
 so the same source and toolchain give the same bytes, and `bin/native/SHA256SUMS` lists their hashes.
 `--all` builds Linux, Windows and macOS executables for amd64 and arm64 from any of them.
