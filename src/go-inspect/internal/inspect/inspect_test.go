@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/eduardoghi/reverse-engineering-skills/src/go-inspect/internal/binfile"
 	"github.com/eduardoghi/reverse-engineering-skills/src/go-inspect/internal/fixtures"
 )
 
@@ -272,5 +273,35 @@ func TestScanBudget(t *testing.T) {
 	}
 	if read > len(regions) || total > 2*len(b) {
 		t.Errorf("%d reads of %d bytes for %d distinct regions of a %d-byte file", read, total, len(regions), len(b))
+	}
+}
+
+// A region nested in a larger one at the same address is read for its own range only, so the budget
+// counts what is read and can't wrap around.
+func TestScanBudgetNestedRegion(t *testing.T) {
+	_, data := load(t)
+	b := data["go1.20.14-linux-386-strip"]
+	res := analyze(t, b)
+	big := res.File.Regions[0]
+	for _, r := range res.File.Regions {
+		if r.FileSize > big.FileSize {
+			big = r
+		}
+	}
+	small := big
+	small.FileSize = 16
+	res.File.Regions = append([]binfile.Region{big}, small)
+	scan := res.newScanBudget()
+	d, ok := scan.read(small)
+	if !ok || len(d) != 16 || scan.left != 2*res.File.Size()-16 {
+		t.Fatalf("nested region read %d bytes, budget left %d", len(d), scan.left)
+	}
+	for i := 0; i < 10000; i++ {
+		r := small
+		r.FileSize = uint64(17 + i)
+		scan.read(r)
+	}
+	if scan.left > 2*res.File.Size() {
+		t.Fatalf("budget wrapped around to %d", scan.left)
 	}
 }

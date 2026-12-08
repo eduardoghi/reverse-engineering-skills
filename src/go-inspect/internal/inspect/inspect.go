@@ -209,18 +209,24 @@ func (b *scanBudget) read(r binfile.Region) ([]byte, bool) {
 		return nil, false
 	}
 	b.seen[key] = true
-	if r.FileSize > b.left {
+	// Read exactly the file range of this region, which is what the key and the budget count.
+	size := b.res.File.Size()
+	if r.Offset >= size {
+		return nil, false
+	}
+	n := min(r.FileSize, size-r.Offset, binfile.MaxRead)
+	if n > b.left {
 		if b.left > 0 {
 			b.res.warnf("the regions declared add up to more than twice the file size, so the scan stopped")
 			b.left = 0
 		}
 		return nil, false
 	}
-	data, err := b.res.File.RegionTail(r.VA, binfile.MaxRead)
+	data, err := b.res.File.ReadAt(r.Offset, n)
 	if err != nil {
 		return nil, false
 	}
-	b.left -= uint64(len(data))
+	b.left -= n
 	return data, true
 }
 
