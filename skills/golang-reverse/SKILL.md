@@ -133,13 +133,24 @@ value, whether it was read from the file or inferred.
 
 ## Limits
 
-go-inspect reads at most four times the file size (plus 64 MiB), standard library parsers
-included, so a forged file can't make it read or allocate without bound. Each function needs its own
-record in the table, so the function count is bounded by the table's bytes, and the names and paths
-a listing writes are bounded by twice the table size (plus 16 MiB). On the executables tried, from
-small fixtures to an 86 MB rclone, the analysis read at most 1.13 times the file and the listings
-wrote less than the table, so these limits only stop forged files. `info --json` reports the read
-budget and what was used.
+go-inspect treats the file as hostile and meters each analysis.
+
+- Every byte read, by go-inspect or by the debug/elf, debug/pe and debug/macho parsers it uses,
+  counts against a memory budget of four times the file size plus 64 MiB, and no single read may
+  pass 1 GiB. The records go-inspect derives from the tables count against the same budget. Scans
+  and searches count against a work budget of sixteen times the file plus 256 MiB.
+- Each function needs its own record in the table, so the function count is bounded by the table's
+  bytes, and the names and paths a listing writes by twice the table size plus 16 MiB.
+- The structures the standard library parsers build are not counted byte by byte. The headers are
+  checked first so that those structures stay proportional to the bytes the parsers read, and the
+  parsers never see the PE and Mach-O symbol records, which go-inspect reads itself. That bounds
+  their memory to a small multiple of the metered reads, but it is a bound, not an exact count, and
+  go-inspect is not a sandbox. Run unknown files under the usual isolation all the same.
+
+On the executables tried, from small fixtures to an 86 MB rclone, the analysis read at most 1.06
+times the file (1.45 for garble builds, scanned in full), examined at most 1.49 times it, and the
+listings wrote less than the table, so these limits only stop forged files.
+`info --json` reports both budgets and what was used.
 
 ## Beyond go-inspect
 
