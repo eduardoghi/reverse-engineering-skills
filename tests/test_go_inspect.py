@@ -97,8 +97,23 @@ class Launcher(unittest.TestCase):
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertIn("go-inspect names", p.stdout)
 
-    def test_cmd_wrapper_has_crlf(self):
-        self.assertTrue((ROOT / "bin" / "go-inspect.cmd").read_bytes().endswith(b"\r\n"))
+    def test_cmd_wrapper(self):
+        cmd = ROOT / "bin" / "go-inspect.cmd"
+        self.assertTrue(cmd.read_bytes().endswith(b"\r\n"))
+        if os.name != "nt":
+            self.assertIn(b'"%~dp0go-inspect" %*', cmd.read_bytes())
+            return
+        # On Windows the wrapper is what runs when go-inspect is typed, so run it through cmd.exe.
+        with tempfile.TemporaryDirectory() as d:
+            data = gzip.decompress((FIXTURES / "go1.20.14-linux-386-strip.gz").read_bytes())
+            path = Path(d) / "with space.bin"
+            path.write_bytes(data)
+            p = subprocess.run(["cmd", "/c", str(cmd), "funcs", str(path)], capture_output=True)
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertIn(b"\tmain.describe\t", p.stdout)
+            self.assertNotIn(b"\r", p.stdout)
+            p = subprocess.run(["cmd", "/c", str(cmd), "names", str(Path(d) / "missing")], capture_output=True)
+            self.assertEqual(p.returncode, 3, p.stderr)
 
 
 class Fixtures(unittest.TestCase):
@@ -159,11 +174,12 @@ class Fixtures(unittest.TestCase):
 
     def test_text_output_lines(self):
         name = "go1.20.14-linux-386-strip"
-        p = run_launcher("funcs", str(self.paths[name]))
+        # Bytes, so that the check sees the line endings go-inspect writes, not the translated ones.
+        p = subprocess.run([sys.executable, str(LAUNCHER), "funcs", str(self.paths[name])], capture_output=True)
         self.assertEqual(p.returncode, 0, p.stderr)
-        line = next(l for l in p.stdout.splitlines() if "\tmain.describe\t" in l)
+        self.assertNotIn(b"\r", p.stdout)
+        line = next(l for l in p.stdout.decode().split("\n") if "\tmain.describe\t" in l)
         self.assertTrue(line.endswith("main.go:10"), line)
-        self.assertNotIn("\r", p.stdout)
 
 
 if __name__ == "__main__":
