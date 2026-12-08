@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"math/bits"
 	"runtime/debug"
 	"strings"
@@ -473,13 +474,24 @@ func resources(res *inspect.Result) resourcesJSON {
 	return resourcesJSON{b.MemoryTotal(), b.MemoryUsed(), b.WorkTotal(), b.WorkUsed()}
 }
 
-// rebase moves va from the image base of the file to target, failing on overflow and underflow.
-func rebase(va, imageBase, target uint64) (uint64, bool) {
+// maxAddress is the largest address names may write for a file. A 32-bit file can't hold an
+// address past 32 bits, and ApplyNames.java parses addresses with Long.decode, which stops at the
+// largest signed 64-bit value.
+func maxAddress(ptrSize int) uint64 {
+	if ptrSize == 4 {
+		return 0xffffffff
+	}
+	return math.MaxInt64
+}
+
+// rebase moves va from the image base of the file to target, failing on underflow and when the
+// result passes limit.
+func rebase(va, imageBase, target, limit uint64) (uint64, bool) {
 	if va < imageBase {
 		return 0, false
 	}
 	v, carry := bits.Add64(va-imageBase, target, 0)
-	return v, carry == 0
+	return v, carry == 0 && v <= limit
 }
 
 // writeNames writes "0xADDRESS name" lines, with addresses moved from the image base of the file to
@@ -489,7 +501,7 @@ func writeNames(w io.Writer, res *inspect.Result, fs *inspect.Functions, target 
 	if err := checkOutput(res, fs); err != nil {
 		return 0, 0, err
 	}
-	imageBase := res.File.ImageBase
+	imageBase, limit := res.File.ImageBase, maxAddress(res.File.PtrSize)
 	for i := 0; i < fs.Len(); i++ {
 		fn := fs.At(i)
 		if fn.Name == nil {
@@ -498,9 +510,9 @@ func writeNames(w io.Writer, res *inspect.Result, fs *inspect.Functions, target 
 		if !fn.HasVA {
 			return 0, 0, fmt.Errorf("function %d (%s) has no address", i, safe(string(fn.Name)))
 		}
-		if _, ok := rebase(fn.VA, imageBase, target); !ok {
-			return 0, 0, fmt.Errorf("function %s at %#x can't be moved from image base %#x to %#x without overflow",
-				safe(string(fn.Name)), fn.VA, imageBase, target)
+		if _, ok := rebase(fn.VA, imageBase, target, limit); !ok {
+			return 0, 0, fmt.Errorf("function %s at %#x can't be moved from image base %#x to %#x, because the result would overflow or pass %#x, the largest address of a %d-bit file that ApplyNames.java accepts",
+				safe(string(fn.Name)), fn.VA, imageBase, target, limit, 8*res.File.PtrSize)
 		}
 	}
 	bw := bufio.NewWriter(w)
@@ -510,7 +522,7 @@ func writeNames(w io.Writer, res *inspect.Result, fs *inspect.Functions, target 
 			skipped++
 			continue
 		}
-		addr, _ := rebase(fn.VA, imageBase, target)
+		addr, _ := rebase(fn.VA, imageBase, target, limit)
 		fmt.Fprintf(bw, "%#x %s\n", addr, ghidraName(string(fn.Name)))
 		written++
 	}

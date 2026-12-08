@@ -279,9 +279,27 @@ func TestRebase(t *testing.T) {
 		{0x3ff000, 0x400000, 0, 0, false},
 		{0x401000, 0x400000, ^uint64(0), 0, false},
 	} {
-		got, ok := rebase(c.va, c.base, c.target)
+		got, ok := rebase(c.va, c.base, c.target, ^uint64(0))
 		if ok != c.ok || (ok && got != c.want) {
 			t.Errorf("rebase(%#x, %#x, %#x) = %#x, %v", c.va, c.base, c.target, got, ok)
 		}
+	}
+}
+
+// names refuses a base that puts an address past what the file's width holds or past the largest
+// value ApplyNames.java parses.
+func TestNamesAddressWidth(t *testing.T) {
+	for _, c := range []struct{ fixture, base string }{
+		{"go1.20.14-linux-386-strip", "0xfffff000"},              // past 32 bits
+		{"go1.27.4-linux-amd64-pie-strip", "0x8000000000000000"}, // past Long.MAX_VALUE
+	} {
+		path := fixture(t, c.fixture)
+		code, out, stderr := cli("names", "--base", c.base, path)
+		if code != exitRefused || out != "" || !strings.Contains(stderr, "ApplyNames.java") {
+			t.Errorf("%s --base %s: exit %d, %d bytes out, stderr %q", c.fixture, c.base, code, len(out), stderr)
+		}
+	}
+	if code, _, _ := cli("names", "--base", "0x10000", fixture(t, "go1.20.14-linux-386-strip")); code != exitOK {
+		t.Errorf("a base inside 32 bits was refused")
 	}
 }
