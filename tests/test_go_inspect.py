@@ -103,16 +103,32 @@ class Launcher(unittest.TestCase):
         if os.name != "nt":
             self.assertIn(b'"%~dp0go-inspect" %*', cmd.read_bytes())
             return
-        # On Windows the wrapper is what runs when go-inspect is typed, so run it through cmd.exe.
+        # On Windows the wrapper is what runs when go-inspect is typed. It runs here from a checkout
+        # whose path has spaces, on a file whose path has spaces too, executed directly (as a shell
+        # or subprocess does through PATH) and through cmd /s /c with the command line in a second
+        # pair of quotes. cmd /c "wrapper" args "arg" is not used, because cmd strips the first and
+        # the last quote of such a line before it runs anything.
+        exes = list((ROOT / "bin" / "native").glob("windows-*/go-inspect.exe"))
+        self.assertTrue(exes, "build go-inspect first with python src/go-inspect/build.py")
         with tempfile.TemporaryDirectory() as d:
+            bin_dir = Path(d) / "check out" / "bin"
+            for exe in exes:
+                (bin_dir / "native" / exe.parent.name).mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(exe, bin_dir / "native" / exe.parent.name / exe.name)
+            shutil.copyfile(ROOT / "bin" / "go-inspect", bin_dir / "go-inspect")
+            shutil.copyfile(cmd, bin_dir / "go-inspect.cmd")
             data = gzip.decompress((FIXTURES / "go1.20.14-linux-386-strip.gz").read_bytes())
-            path = Path(d) / "with space.bin"
-            path.write_bytes(data)
-            p = subprocess.run(["cmd", "/c", str(cmd), "funcs", str(path)], capture_output=True)
-            self.assertEqual(p.returncode, 0, p.stderr)
-            self.assertIn(b"\tmain.describe\t", p.stdout)
-            self.assertNotIn(b"\r", p.stdout)
-            p = subprocess.run(["cmd", "/c", str(cmd), "names", str(Path(d) / "missing")], capture_output=True)
+            target = Path(d) / "arg dir" / "with space.bin"
+            target.parent.mkdir()
+            target.write_bytes(data)
+            wrapper = bin_dir / "go-inspect.cmd"
+            for how, run in (("directly", [str(wrapper), "funcs", str(target)]),
+                             ("cmd /s /c", f'cmd /s /c ""{wrapper}" funcs "{target}""')):
+                p = subprocess.run(run, capture_output=True)
+                self.assertEqual(p.returncode, 0, (how, p.stderr))
+                self.assertIn(b"\tmain.describe\t", p.stdout, how)
+                self.assertNotIn(b"\r", p.stdout, how)
+            p = subprocess.run([str(wrapper), "names", str(Path(d) / "arg dir" / "missing file")], capture_output=True)
             self.assertEqual(p.returncode, 3, p.stderr)
 
 

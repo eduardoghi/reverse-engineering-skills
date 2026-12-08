@@ -189,7 +189,9 @@ bpl-xref --help > /dev/null && echo 'bpl-xref ok'   # fails if pefile is missing
 Windows runs a script by its extension and ignores the `#!` line, so each script in `bin/` has a `.cmd` next to
 it that runs it with `python` (or `bash`, for `java-decompile`). The scripts run by name once `bin\` is on
 `PATH`, which the plugin already does. They need `python` on `PATH` for Python 3, and `java-decompile` needs Git
-Bash. On a clone, run this in PowerShell from the repository folder (it can be re-run safely). Junctions are
+Bash. Paths with spaces work when a wrapper runs by name or from a program. Through `cmd /c`, put the
+whole command in a second pair of quotes, as in `cmd /s /c ""C:\some dir\bin\go-inspect.cmd" info "C:\a b\app.exe""`,
+because `cmd /c` drops the first and the last quote of the line otherwise. On a clone, run this in PowerShell from the repository folder (it can be re-run safely). Junctions are
 used because symbolic links need administrator rights or Developer Mode:
 
 ```powershell
