@@ -35,3 +35,6 @@ tests/fixtures/ue/licenses/** -text
 tests/fixtures/go/*.gz binary
 tests/fixtures/go/src/** -text
 tests/fixtures/go/licenses/** -text
+# Go sources keep LF on every platform, as gofmt writes them.
+src/go-inspect/**/*.go text eol=lf
+src/go-inspect/go.mod text eol=lf
