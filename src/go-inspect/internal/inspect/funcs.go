@@ -1,6 +1,7 @@
 package inspect
 
 import (
+	"math/bits"
 	"strings"
 
 	"github.com/eduardoghi/reverse-engineering-skills/src/go-inspect/internal/pclntab"
@@ -9,52 +10,84 @@ import (
 // Function is one function of the table, with its addresses resolved.
 type Function struct {
 	// VA is the link-time virtual address, which is where disassemblers that honour the preferred
-	// image base (Ghidra for PE, Mach-O and non-PIE ELF) show the function.
-	VA uint64
-	// RVA is VA minus the image base of the container.
-	RVA uint64
+	// image base (Ghidra for PE, Mach-O and ELF linked above 0) show the function. HasVA is false
+	// when the text start is unknown or the address does not fit in 64 bits.
+	VA    uint64
+	HasVA bool
+	// RVA is VA minus the image base of the container, absent for addresses below the image base.
+	RVA    uint64
+	HasRVA bool
 	// FileOffset is the position of the first byte in the file, absent when the address has no
 	// file bytes behind it.
 	FileOffset    uint64
 	HasFileOffset bool
-	// End is the entry of the next function, 0 when the table does not give one.
+	// End is the entry of the next function.
 	End       uint64
-	Name      string
+	HasEnd    bool
+	Name      []byte // belongs to the table, nil when unknown
 	Package   string // inferred from the name
-	File      string
+	File      []byte // belongs to the table, nil when unknown
 	EntryLine int
 	StartLine int
 	Problems  []string
 }
 
-// Functions decodes the function table. It returns nil when there is no table.
-func (res *Result) Functions() []Function {
+// Functions decodes the function table once and returns a listing to walk. It returns nil when
+// there is no table.
+func (res *Result) Functions() *Functions {
 	if res.Table == nil {
 		return nil
 	}
-	f := res.File
+	return &Functions{res: res, l: res.Table.Funcs()}
+}
+
+// Functions is a decoded table. Each record is resolved when it is visited, so walking it doesn't
+// keep the resolved records in memory.
+type Functions struct {
+	res *Result
+	l   *pclntab.Listing
+}
+
+// Len is the number of functions.
+func (fs *Functions) Len() int { return len(fs.l.Funcs) }
+
+// TextBytes is the number of bytes of names and files a listing of every function writes.
+func (fs *Functions) TextBytes() uint64 { return fs.l.TextBytes() }
+
+// Entry is the raw table entry of function i, an offset from the text start for Go 1.18 and later.
+func (fs *Functions) Entry(i int) uint64 { return fs.l.Funcs[i].Entry }
+
+// At resolves function i.
+func (fs *Functions) At(i int) Function {
+	res, f, r := fs.res, fs.res.File, &fs.l.Funcs[i]
+	fn := Function{Name: fs.l.Name(r), File: fs.l.File(r), EntryLine: int(r.EntryLine), StartLine: int(r.StartLine),
+		Problems: r.Problems.Messages()}
 	base := uint64(0)
 	if res.Table.EntriesAreOffsets() {
 		base = res.textStart
 	}
-	raw := res.Table.Funcs()
-	out := make([]Function, 0, len(raw))
-	for _, r := range raw {
-		fn := Function{Name: r.Name, File: r.File, EntryLine: r.EntryLine, StartLine: r.StartLine, Problems: r.Problems}
-		fn.VA = base + r.Entry
-		if r.End != 0 {
-			fn.End = base + r.End
+	if res.AddressesKnown() {
+		var carry uint64
+		fn.VA, carry = bits.Add64(base, r.Entry, 0)
+		fn.HasVA = carry == 0
+		if !fn.HasVA {
+			fn.Problems = append(fn.Problems, "address does not fit in 64 bits")
 		}
-		if fn.VA >= f.ImageBase {
-			fn.RVA = fn.VA - f.ImageBase
+		if r.HasEnd {
+			fn.End, carry = bits.Add64(base, r.End, 0)
+			fn.HasEnd = carry == 0 && fn.HasVA
 		}
-		if base != 0 || !res.Table.EntriesAreOffsets() {
-			fn.FileOffset, fn.HasFileOffset = f.Offset(fn.VA)
-		}
-		fn.Package = PackageName(r.Name, res.Table.Version >= pclntab.Go120)
-		out = append(out, fn)
 	}
-	return out
+	if fn.HasVA {
+		if fn.VA >= f.ImageBase {
+			fn.RVA, fn.HasRVA = fn.VA-f.ImageBase, true
+		}
+		fn.FileOffset, fn.HasFileOffset = f.Offset(fn.VA)
+	}
+	if fn.Name != nil {
+		fn.Package = PackageName(string(fn.Name), res.Table.Version >= pclntab.Go120)
+	}
+	return fn
 }
 
 // PackageName returns the import path part of a function name, or "" for names that belong to no

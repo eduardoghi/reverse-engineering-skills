@@ -2,10 +2,16 @@ package binfile
 
 import (
 	"bytes"
+	"encoding/binary"
+	"strings"
 	"testing"
+
+	"github.com/eduardoghi/reverse-engineering-skills/src/go-inspect/internal/limits"
 
 	"github.com/eduardoghi/reverse-engineering-skills/src/go-inspect/internal/fixtures"
 )
+
+func budgetFor(n int) *limits.Budget { return limits.NewBudget(limits.ReadBudget(uint64(n))) }
 
 func fixtureFiles(t testing.TB) map[string][]byte {
 	t.Helper()
@@ -28,7 +34,7 @@ func fixtureFiles(t testing.TB) map[string][]byte {
 // declares more bytes than the file has.
 func TestBoundedReads(t *testing.T) {
 	for name, b := range fixtureFiles(t) {
-		f, err := Open(bytes.NewReader(b), int64(len(b)))
+		f, err := Open(bytes.NewReader(b), int64(len(b)), budgetFor(len(b)))
 		if err != nil {
 			t.Fatalf("%s: %v", name, err)
 		}
@@ -61,11 +67,11 @@ func TestBoundedReads(t *testing.T) {
 		if cut <= 0 || cut >= len(b) {
 			continue
 		}
-		g, err := Open(bytes.NewReader(b[:cut]), int64(cut))
+		g, err := Open(bytes.NewReader(b[:cut]), int64(cut), budgetFor(cut))
 		if err != nil {
 			continue // a format whose headers sit at the end of the file
 		}
-		tail, err := g.RegionTail(last.VA, MaxRead)
+		tail, err := g.ReadRegion(last, last.VA, ^uint64(0))
 		if err == nil && uint64(len(tail)) > uint64(cut)-last.Offset {
 			t.Errorf("%s: region tail of %d bytes from a file cut at %d", name, len(tail), cut)
 		}
@@ -92,7 +98,7 @@ func TestGhidraImageBase(t *testing.T) {
 
 func TestNotAnExecutable(t *testing.T) {
 	for _, b := range [][]byte{nil, []byte("MZ"), []byte("\x7fELF"), []byte("hello world"), {0xca, 0xfe, 0xba, 0xbe, 0, 0, 0, 1}} {
-		if _, err := Open(bytes.NewReader(b), int64(len(b))); err == nil {
+		if _, err := Open(bytes.NewReader(b), int64(len(b)), budgetFor(len(b))); err == nil {
 			t.Errorf("%q accepted", b)
 		}
 	}
@@ -103,14 +109,88 @@ func FuzzOpen(f *testing.F) {
 		f.Add(b[:min(len(b), 8192)])
 	}
 	f.Fuzz(func(t *testing.T, b []byte) {
-		file, err := Open(bytes.NewReader(b), int64(len(b)))
+		file, err := Open(bytes.NewReader(b), int64(len(b)), budgetFor(len(b)))
 		if err != nil {
 			return
 		}
 		for _, r := range file.Regions {
-			if tail, err := file.RegionTail(r.VA, MaxRead); err == nil && uint64(len(tail)) > uint64(len(b)) {
+			if tail, err := file.ReadRegion(r, r.VA, ^uint64(0)); err == nil && uint64(len(tail)) > uint64(len(b)) {
 				t.Fatalf("region tail of %d bytes from a %d-byte file", len(tail), len(b))
 			}
 		}
 	})
+}
+
+// Every read of the parsers goes through the budget, so a budget smaller than the headers stops them.
+func TestBudgetCoversTheParsers(t *testing.T) {
+	for name, b := range fixtureFiles(t) {
+		small := limits.NewBudget(256)
+		if _, err := Open(bytes.NewReader(b), int64(len(b)), small); err == nil {
+			t.Errorf("%s: opened within 256 bytes", name)
+		}
+		if small.Used() > 256 {
+			t.Errorf("%s: %d bytes read for a budget of 256", name, small.Used())
+		}
+		full := budgetFor(len(b))
+		f, err := Open(bytes.NewReader(b), int64(len(b)), full)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if full.Used() == 0 || full.Used() > uint64(len(b)) {
+			t.Errorf("%s: opening read %d bytes of a %d-byte file", name, full.Used(), len(b))
+		}
+		_ = f
+	}
+}
+
+// debug/pe allocates each relocation table from its declared count before reading it, so tables
+// that don't fit in the file are refused before it runs.
+func TestPERelocationsChecked(t *testing.T) {
+	b := append([]byte(nil), fixtureFiles(t)["go1.27.4-windows-amd64-strip.exe"]...)
+	peOff := binary.LittleEndian.Uint32(b[0x3c:])
+	optSize := binary.LittleEndian.Uint16(b[peOff+20:])
+	nsect := binary.LittleEndian.Uint16(b[peOff+6:])
+	table := peOff + 24 + uint32(optSize)
+	for i := uint32(0); i < uint32(nsect); i++ {
+		s := table + 40*i
+		binary.LittleEndian.PutUint32(b[s+24:], 0x400)  // every section shares one table
+		binary.LittleEndian.PutUint16(b[s+32:], 0xffff) // of the largest size
+	}
+	budget := budgetFor(len(b))
+	if _, err := Open(bytes.NewReader(b), int64(len(b)), budget); err == nil || !strings.Contains(err.Error(), "relocation") {
+		t.Fatalf("err = %v", err)
+	}
+	if budget.Used() > 1<<16 {
+		t.Errorf("%d bytes read before refusing", budget.Used())
+	}
+}
+
+// Regions are sorted, regions that overlap an earlier one are dropped, and so are regions whose
+// range wraps around the address space.
+func TestSanitizeRegions(t *testing.T) {
+	f := &File{size: 0x3000, Regions: []Region{
+		{Name: "b", VA: 0x2000, Size: 0x1000, Offset: 0x1000, FileSize: 0x1000},
+		{Name: "a", VA: 0x1000, Size: 0x1000, Offset: 0, FileSize: 0x1000},
+		{Name: "overlap", VA: 0x1800, Size: 0x1000, Offset: 0, FileSize: 0x1000},
+		{Name: "wrap", VA: ^uint64(0) - 0x10, Size: 0x100, Offset: 0, FileSize: 0x100},
+		{Name: "past", VA: 0x5000, Size: 0x1000, Offset: 0x2800, FileSize: 0x1000},
+		{Name: "empty", VA: 0x9000, Size: 0, Offset: 0, FileSize: 0x100},
+	}}
+	f.sanitize()
+	var names []string
+	for _, r := range f.Regions {
+		names = append(names, r.Name)
+	}
+	if strings.Join(names, ",") != "a,b,past" || f.Regions[2].FileSize != 0x800 {
+		t.Errorf("regions %v, last file size %#x", names, f.Regions[2].FileSize)
+	}
+	if len(f.Warnings) != 2 {
+		t.Errorf("warnings %v", f.Warnings)
+	}
+	if r, ok := f.RegionAt(0x2fff); !ok || r.Name != "b" {
+		t.Errorf("RegionAt(0x2fff) = %v %v", r.Name, ok)
+	}
+	if _, ok := f.RegionAt(0x3000); ok {
+		t.Errorf("RegionAt past the regions succeeded")
+	}
 }

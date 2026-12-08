@@ -6,6 +6,8 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+
+	"github.com/eduardoghi/reverse-engineering-skills/src/go-inspect/internal/limits"
 )
 
 // fn describes one function of a synthetic table.
@@ -231,19 +233,19 @@ func TestLayouts(t *testing.T) {
 		}
 		got := tab.Funcs()
 		for i, want := range sample {
-			g := got[i]
+			g := &got.Funcs[i]
 			wantEnd := want.entry + 0x20
-			if g.Entry != want.entry || g.End != wantEnd || g.Name != want.name || g.EntryLine != int(want.line) || len(g.Problems) != 0 {
+			if g.Entry != want.entry || g.End != wantEnd || string(got.Name(g)) != want.name || g.EntryLine != want.line || g.Problems != 0 {
 				t.Errorf("%v/%d: function %d = %+v, want %+v", l.v, l.ptr, i, g, want)
 			}
-			if want.file != "" && g.File != want.file {
-				t.Errorf("%v/%d: function %d file %q, want %q", l.v, l.ptr, i, g.File, want.file)
+			if want.file != "" && string(got.File(g)) != want.file {
+				t.Errorf("%v/%d: function %d file %q, want %q", l.v, l.ptr, i, got.File(g), want.file)
 			}
 			wantStart := 0
 			if l.v >= Go120 {
 				wantStart = int(want.startLine)
 			}
-			if g.StartLine != wantStart {
+			if int(g.StartLine) != wantStart {
 				t.Errorf("%v/%d: function %d start line %d, want %d", l.v, l.ptr, i, g.StartLine, wantStart)
 			}
 		}
@@ -259,8 +261,8 @@ func TestTruncated(t *testing.T) {
 			if err != nil {
 				continue
 			}
-			for _, f := range tab.Funcs() {
-				if f.Name == "" && len(f.Problems) == 0 {
+			for _, f := range tab.Funcs().Funcs {
+				if !f.HasName && f.Problems == 0 {
 					t.Errorf("%v/%d cut at %d: unnamed function without a problem", l.v, l.ptr, n)
 				}
 			}
@@ -317,14 +319,15 @@ func TestBadEntries(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%v/%d: %v", l.v, l.ptr, err)
 		}
-		got := tab3.Funcs()
-		if got[1].Entry != sample[1].entry || got[1].Name != "" || len(got[1].Problems) == 0 {
+		l3 := tab3.Funcs()
+		got := l3.Funcs
+		if got[1].Entry != sample[1].entry || got[1].HasName || got[1].Problems&ProblemRecord == 0 {
 			t.Errorf("%v/%d: bad function data gave %+v", l.v, l.ptr, got[1])
 		}
-		if got[2].Name != "" || len(got[2].Problems) == 0 {
+		if got[2].HasName || got[2].Problems&ProblemName == 0 {
 			t.Errorf("%v/%d: bad name gave %+v", l.v, l.ptr, got[2])
 		}
-		if got[0].Name != sample[0].name || got[3].Name != sample[3].name {
+		if string(l3.Name(&got[0])) != sample[0].name || string(l3.Name(&got[3])) != sample[3].name {
 			t.Errorf("%v/%d: good functions changed: %+v %+v", l.v, l.ptr, got[0], got[3])
 		}
 	}
@@ -346,8 +349,8 @@ func TestUnorderedEntries(t *testing.T) {
 	ftStart := len(data) - len(tab.funcdata)
 	binary.LittleEndian.PutUint32(data[ftStart+2*4:], 0x10) // entry of function 1 before function 0
 	tab, _ = New(data)
-	got := tab.Funcs()
-	if got[0].End != 0 || len(got[0].Problems) == 0 {
+	got := tab.Funcs().Funcs
+	if got[0].HasEnd || got[0].Problems&ProblemEnd == 0 {
 		t.Errorf("function 0 = %+v", got[0])
 	}
 }
@@ -359,7 +362,7 @@ func TestBadHeader(t *testing.T) {
 		func(b []byte) { b[4] = 1 },          // padding
 		func(b []byte) { b[6] = 3 },          // quantum
 		func(b []byte) { b[7] = 2 },          // pointer size
-		func(b []byte) { b[8+4*8+7] = 0xff }, // cutab offset far outside the table
+		func(b []byte) { b[8+3*8+7] = 0xff }, // funcnametab offset far outside the table
 	} {
 		b := append([]byte(nil), data...)
 		mutate(b)
@@ -379,8 +382,11 @@ func TestCStringsLinear(t *testing.T) {
 		for i := range offs {
 			offs[i] = uint64(i)
 		}
-		_, scanned := cstringsCounted(tab, offs)
-		return scanned
+		refs := make([]uint32, len(offs))
+		for i, o := range offs {
+			refs[i] = uint32(o)
+		}
+		return newStrIndex(tab, refs).work
 	}
 	small, large := work(1<<12), work(1<<16)
 	if large > 20*small {
@@ -400,14 +406,150 @@ func FuzzNew(f *testing.F) {
 		if tab.NFunc > uint64(len(data)) {
 			t.Fatalf("function count %d larger than the table", tab.NFunc)
 		}
-		funcs := tab.Funcs()
-		if uint64(len(funcs)) != tab.NFunc {
-			t.Fatalf("%d functions for a count of %d", len(funcs), tab.NFunc)
+		l := tab.Funcs()
+		if uint64(len(l.Funcs)) != tab.NFunc {
+			t.Fatalf("%d functions for a count of %d", len(l.Funcs), tab.NFunc)
 		}
-		for _, fn := range funcs {
-			if len(fn.Name) > MaxNameLen || len(fn.File) > MaxNameLen {
+		// Every function needs its own record, so the count can't exceed what the bytes hold.
+		if tab.NFunc*tab.recordSize > uint64(len(data)) {
+			t.Fatalf("%d functions of %d-byte records in a %d-byte table", tab.NFunc, tab.recordSize, len(data))
+		}
+		if l.TextBytes() > uint64(len(data))*uint64(len(l.Funcs)+1) {
+			t.Fatalf("text larger than possible")
+		}
+		for i := range l.Funcs {
+			if len(l.Name(&l.Funcs[i])) > limits.MaxNameLen || len(l.File(&l.Funcs[i])) > limits.MaxNameLen {
 				t.Fatalf("name longer than the limit")
 			}
 		}
 	})
+}
+
+// A damaged optional subtable leaves the functions with their entries and names. The file table of
+// every layout and the pc-value table of the 1.16+ layouts are cut off in turn.
+func TestOptionalSubtables(t *testing.T) {
+	for _, l := range layouts() {
+		data := build(l.v, l.ptr, sample)
+		tab, _ := New(data)
+		var cases [][]byte
+		if l.v == Go12 {
+			b := append([]byte(nil), data...)
+			binary.LittleEndian.PutUint32(b[tab.firstRecord-4:], 0xfffffff0) // file table offset
+			cases = append(cases, b)
+		} else {
+			first := 2
+			if l.v >= Go118 {
+				first = 3
+			}
+			for _, k := range []int{1, 2, 3} { // cutab, filetab, pctab
+				b := append([]byte(nil), data...)
+				putField(b[8+(first+k)*l.ptr:], l.ptr, 0)
+				cases = append(cases, b)
+			}
+		}
+		for n, b := range cases {
+			tab, err := New(b)
+			if err != nil {
+				t.Fatalf("%v/%d case %d: %v", l.v, l.ptr, n, err)
+			}
+			if len(tab.Warnings) == 0 {
+				t.Errorf("%v/%d case %d: no warning", l.v, l.ptr, n)
+			}
+			got := tab.Funcs()
+			for i, want := range sample {
+				f := &got.Funcs[i]
+				if f.Entry != want.entry || string(got.Name(f)) != want.name || f.HasFile {
+					t.Errorf("%v/%d case %d: function %d = %+v %q", l.v, l.ptr, n, i, f, got.Name(f))
+				}
+			}
+		}
+	}
+}
+
+// A name offset past the end of the name table is refused even when it lands on a NUL-terminated
+// string of the next subtable.
+func TestNameStaysInItsSubtable(t *testing.T) {
+	for _, l := range layouts() {
+		if l.v == Go12 {
+			continue // one table holds everything in that layout
+		}
+		data := build(l.v, l.ptr, sample)
+		tab, _ := New(data)
+		_, off0 := tab.ftEntry(0)
+		ftStart := len(data) - len(tab.funcdata)
+		sz0 := l.ptr
+		if l.v >= Go118 {
+			sz0 = 4
+		}
+		b := append([]byte(nil), data...)
+		// The file table follows the compilation units, so this points at a real file name.
+		binary.LittleEndian.PutUint32(b[ftStart+int(off0)+sz0:], uint32(len(tab.funcnametab)+len(tab.cutab)))
+		tab2, _ := New(b)
+		got := tab2.Funcs()
+		if f := &got.Funcs[0]; f.HasName || f.Problems&ProblemName == 0 {
+			t.Errorf("%v/%d: name read from another subtable: %q", l.v, l.ptr, got.Name(f))
+		}
+	}
+}
+
+// Records that repeat or overlap an earlier one, or sit inside the function table, are not decoded,
+// so a forged table can't describe more functions than its bytes hold.
+func TestOverlappingRecords(t *testing.T) {
+	for _, l := range layouts() {
+		data := build(l.v, l.ptr, sample)
+		tab, _ := New(data)
+		fs := tab.fieldSize
+		ftOff := len(data) - len(tab.funcdata) + int(tab.firstRecord) - len(tab.functab)
+		if l.v == Go12 {
+			ftOff = 8 + l.ptr
+		}
+		_, off0 := tab.ftEntry(0)
+		b := append([]byte(nil), data...)
+		putField(b[ftOff+3*fs:], fs, off0) // function 1 reuses the record of function 0
+		putField(b[ftOff+5*fs:], fs, 0)    // function 2 points into the function table
+		got := MustNew(t, b).Funcs().Funcs
+		if got[1].Problems&ProblemOverlap == 0 || got[1].HasName {
+			t.Errorf("%v/%d: repeated record decoded: %+v", l.v, l.ptr, got[1])
+		}
+		if got[2].Problems&(ProblemOverlap|ProblemRecord) == 0 || got[2].HasName {
+			t.Errorf("%v/%d: record inside the function table decoded: %+v", l.v, l.ptr, got[2])
+		}
+		if !got[0].HasName || !got[3].HasName {
+			t.Errorf("%v/%d: valid records lost", l.v, l.ptr)
+		}
+	}
+}
+
+// Many functions that name one long string cost one index entry, and the text they would write is
+// counted so that the caller can refuse it.
+func TestRepeatedName(t *testing.T) {
+	long := strings.Repeat("x", 4000)
+	funcs := make([]fn, 200)
+	for i := range funcs {
+		funcs[i] = fn{uint64(0x100 + 0x20*i), long, "/f.go", 1, 1}
+	}
+	data := build(Go120, 8, funcs)
+	tab, _ := New(data)
+	// Point every record at the first name.
+	ftStart := len(data) - len(tab.funcdata)
+	for i := range funcs {
+		_, off := tab.ftEntry(i)
+		binary.LittleEndian.PutUint32(data[ftStart+int(off)+4:], 0)
+	}
+	l := MustNew(t, data).Funcs()
+	if len(l.names.offs) != 1 {
+		t.Errorf("%d index entries for one name", len(l.names.offs))
+	}
+	if l.TextBytes() < 200*4000 {
+		t.Errorf("text bytes %d do not count the repetitions", l.TextBytes())
+	}
+}
+
+func MustNew(t *testing.T, data []byte) *Table {
+	t.Helper()
+	tab, err := New(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return tab
 }

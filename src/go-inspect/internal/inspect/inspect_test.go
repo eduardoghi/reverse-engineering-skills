@@ -11,7 +11,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/eduardoghi/reverse-engineering-skills/src/go-inspect/internal/binfile"
 	"github.com/eduardoghi/reverse-engineering-skills/src/go-inspect/internal/fixtures"
 )
 
@@ -99,7 +98,9 @@ func TestFixtures(t *testing.T) {
 			}
 		}
 		funcs := map[uint64]Function{}
-		for _, f := range res.Functions() {
+		all := res.Functions()
+		for i := 0; i < all.Len(); i++ {
+			f := all.At(i)
 			funcs[f.VA] = f
 		}
 		for _, pair := range ref.Functions {
@@ -108,12 +109,12 @@ func TestFixtures(t *testing.T) {
 			}
 			va, _ := strconv.ParseUint(strings.TrimPrefix(pair[0], "0x"), 16, 64)
 			got, ok := funcs[va]
-			if !ok || !sameName(got.Name, pair[1]) {
+			if !ok || !sameName(string(got.Name), pair[1]) {
 				t.Errorf("%s: %s %s, got %+v", name, pair[0], pair[1], got)
 				continue
 			}
 			base := typeArgs.ReplaceAllString(pair[1], "")
-			if line, ok := m.SourceLines[path.Base(got.File)][base]; ok {
+			if line, ok := m.SourceLines[path.Base(string(got.File))][base]; ok {
 				gotLine := got.StartLine
 				if gotLine == 0 {
 					gotLine = got.EntryLine
@@ -122,7 +123,7 @@ func TestFixtures(t *testing.T) {
 					t.Errorf("%s: %s line %d, want %d", name, pair[1], gotLine, line)
 				}
 			}
-			if got.End <= got.VA || !got.HasFileOffset {
+			if !got.HasEnd || got.End <= got.VA || !got.HasFileOffset || !got.HasRVA {
 				t.Errorf("%s: %s bounds %#x-%#x, file offset %v", name, pair[1], got.VA, got.End, got.HasFileOffset)
 			}
 		}
@@ -139,8 +140,8 @@ func compareGosym(t *testing.T, name string, res *Result) {
 		return
 	}
 	mine := res.Functions()
-	if len(tab.Funcs) != len(mine) {
-		t.Errorf("%s: gosym has %d functions, go-inspect %d", name, len(tab.Funcs), len(mine))
+	if len(tab.Funcs) != mine.Len() {
+		t.Errorf("%s: gosym has %d functions, go-inspect %d", name, len(tab.Funcs), mine.Len())
 		return
 	}
 	for i, g := range tab.Funcs {
@@ -148,8 +149,8 @@ func compareGosym(t *testing.T, name string, res *Result) {
 		if line < 0 {
 			line = 0 // linker symbols without a line table
 		}
-		f := mine[i]
-		if g.Entry != f.VA || g.End != f.End || g.Name != f.Name || file != f.File || line != f.EntryLine {
+		f := mine.At(i)
+		if g.Entry != f.VA || g.End != f.End || g.Name != string(f.Name) || file != string(f.File) || line != f.EntryLine {
 			t.Errorf("%s: function %d: gosym %#x-%#x %q %s:%d, go-inspect %#x-%#x %q %s:%d", name, i,
 				g.Entry, g.End, g.Name, file, line, f.VA, f.End, f.Name, f.File, f.EntryLine)
 			return
@@ -181,7 +182,7 @@ func TestPartialRecovery(t *testing.T) {
 	if r.BuildInfo != nil || r.BuildError == "" {
 		t.Errorf("build information read without its magic")
 	}
-	if r.Table == nil || len(r.Functions()) != len(res.Functions()) {
+	if r.Table == nil || r.Functions().Len() != res.Functions().Len() {
 		t.Errorf("functions lost with the build information")
 	}
 	if !r.GoVersion.Inferred {
@@ -204,7 +205,7 @@ func TestTruncatedFixtures(t *testing.T) {
 			}
 			res, err := Analyze(bytes.NewReader(b[:n]), int64(n))
 			if err == nil && res.Table != nil {
-				res.Functions()
+				walk(res)
 			}
 		}
 	}
@@ -225,7 +226,7 @@ func FuzzAnalyze(f *testing.F) {
 	f.Fuzz(func(t *testing.T, b []byte) {
 		res, err := Analyze(bytes.NewReader(b), int64(len(b)))
 		if err == nil && res.Table != nil {
-			res.Functions()
+			walk(res)
 		}
 	})
 }
@@ -254,34 +255,13 @@ func TestForgedHeaders(t *testing.T) {
 	}
 }
 
-// Regions declared many times over are scanned once, and the bytes read stay within the budget.
-func TestScanBudget(t *testing.T) {
+// A file range is read once for all scans however many times it is offered, and a region is read
+// for its own bytes, not for those of the region that holds its address.
+func TestScanReadsOncePerRange(t *testing.T) {
 	_, data := load(t)
 	b := data["go1.20.14-linux-386-strip"]
 	res := analyze(t, b)
-	regions := res.File.Regions
-	for i := 0; i < 1000; i++ {
-		res.File.Regions = append(res.File.Regions, regions...)
-	}
-	scan := res.newScanBudget()
-	read, total := 0, 0
-	for _, r := range res.File.Regions {
-		if d, ok := scan.read(r); ok {
-			read++
-			total += len(d)
-		}
-	}
-	if read > len(regions) || total > 2*len(b) {
-		t.Errorf("%d reads of %d bytes for %d distinct regions of a %d-byte file", read, total, len(regions), len(b))
-	}
-}
-
-// A region nested in a larger one at the same address is read for its own range only, so the budget
-// counts what is read and can't wrap around.
-func TestScanBudgetNestedRegion(t *testing.T) {
-	_, data := load(t)
-	b := data["go1.20.14-linux-386-strip"]
-	res := analyze(t, b)
+	res.scanned = map[[2]uint64]bool{}
 	big := res.File.Regions[0]
 	for _, r := range res.File.Regions {
 		if r.FileSize > big.FileSize {
@@ -290,18 +270,99 @@ func TestScanBudgetNestedRegion(t *testing.T) {
 	}
 	small := big
 	small.FileSize = 16
-	res.File.Regions = append([]binfile.Region{big}, small)
-	scan := res.newScanBudget()
-	d, ok := scan.read(small)
-	if !ok || len(d) != 16 || scan.left != 2*res.File.Size()-16 {
-		t.Fatalf("nested region read %d bytes, budget left %d", len(d), scan.left)
+	before := res.File.Budget().Used()
+	d, ok := res.readForScan(small)
+	if !ok || len(d) != 16 {
+		t.Fatalf("nested region read %d bytes", len(d))
 	}
+	reads := 0
 	for i := 0; i < 10000; i++ {
-		r := small
-		r.FileSize = uint64(17 + i)
-		scan.read(r)
+		if _, ok := res.readForScan(big); ok {
+			reads++
+		}
 	}
-	if scan.left > 2*res.File.Size() {
-		t.Fatalf("budget wrapped around to %d", scan.left)
+	if reads != 1 {
+		t.Errorf("%d reads of one range", reads)
+	}
+	if got := res.File.Budget().Used() - before; got != 16+big.FileSize {
+		t.Errorf("budget charged %d bytes, want %d", got, 16+big.FileSize)
+	}
+}
+
+func walk(res *Result) {
+	fs := res.Functions()
+	for i := 0; i < fs.Len(); i++ {
+		fs.At(i)
+	}
+}
+
+// moduledataPointer is where the moduledata of the cgo fixture keeps its pointer to the table.
+func cgoFixture(t *testing.T) ([]byte, *Result) {
+	t.Helper()
+	_, data := load(t)
+	b := append([]byte(nil), data["go1.26.11-linux-amd64-cgo-strip"]...)
+	return b, analyze(t, b)
+}
+
+// Without the moduledata and the symbols, the text start of a cgo build can only be inferred from
+// the section, which is wrong by the size of the C code. The result says so, which is what names
+// relies on to refuse the addresses.
+func TestInferredTextStart(t *testing.T) {
+	b, res := cgoFixture(t)
+	if !res.AddressesConfirmed() || res.Module == nil {
+		t.Fatalf("the fixture's addresses should be confirmed by the moduledata")
+	}
+	off, ok := res.File.Offset(res.Module.VA)
+	if !ok {
+		t.Fatal("moduledata not in the file")
+	}
+	for i := uint64(0); i < 8; i++ {
+		b[off+i] = 0 // the pcHeader pointer
+	}
+	r := analyze(t, b)
+	if r.Module != nil || r.AddressesConfirmed() || !r.AddressesKnown() || !r.TextStart.Inferred {
+		t.Fatalf("text start %+v, module %v", r.TextStart, r.Module)
+	}
+	if r.TextStartAddr() == res.TextStartAddr() {
+		t.Errorf("the section start happens to equal runtime.text, so the test proves nothing")
+	}
+}
+
+// A damaged file table leaves every function with its address and name.
+func TestDamagedFileTable(t *testing.T) {
+	b, res := cgoFixture(t)
+	ps := uint64(res.File.PtrSize)
+	off := res.Pclntab.Offset + 8 + 5*ps // filetabOffset of the 1.20 header
+	for i := uint64(0); i < ps; i++ {
+		b[off+i] = 0
+	}
+	r := analyze(t, b)
+	if r.Table == nil {
+		t.Fatalf("table lost: %s", r.TableError)
+	}
+	before, after := res.Functions(), r.Functions()
+	if before.Len() != after.Len() {
+		t.Fatalf("%d functions, then %d", before.Len(), after.Len())
+	}
+	for i := 0; i < after.Len(); i++ {
+		x, y := before.At(i), after.At(i)
+		if x.VA != y.VA || string(x.Name) != string(y.Name) || y.File != nil || y.StartLine != x.StartLine {
+			t.Fatalf("function %d: %#x %q, then %#x %q file %q", i, x.VA, x.Name, y.VA, y.Name, y.File)
+		}
+	}
+	if len(r.Warnings) == 0 {
+		t.Errorf("no warning about the file table")
+	}
+}
+
+// The reads of one analysis stay within the read budget, and on the fixtures well within it.
+func TestReadsWithinBudget(t *testing.T) {
+	m, data := load(t)
+	for _, name := range m.Names() {
+		res := analyze(t, data[name])
+		b := res.File.Budget()
+		if b.Used() > b.Total() || b.Used() > 3*uint64(len(data[name])) {
+			t.Errorf("%s: read %d bytes of a %d-byte file (budget %d)", name, b.Used(), len(data[name]), b.Total())
+		}
 	}
 }

@@ -1,13 +1,17 @@
-// Package binfile reads the container of an executable (ELF, PE or Mach-O) through the standard
-// library parsers and exposes what the Go metadata readers need. That is the architecture, the
-// loadable regions with their file offsets, the named sections and a few symbols.
+// Package binfile reads the container of an executable (ELF, PE or Mach-O) and exposes what the Go
+// metadata readers need. That is the architecture, the loadable regions with their file offsets,
+// the named sections and a few symbols.
 //
-// Every read is bounded by the file size and by the region it falls in, because the file may be
-// hostile. The standard parsers are called under recover, since a malformed header can still make
-// them panic.
+// The file may be hostile, so every read goes through the read budget of the limits package,
+// including the reads of the debug/elf, debug/pe and debug/macho parsers. Before debug/pe runs, the
+// relocation tables it would allocate are checked against the file, because it allocates them
+// before reading. The ELF symbol table is searched in place instead of through elf.File.Symbols,
+// which builds a record for every symbol. The parsers run under recover as well, which turns a
+// panic on malformed input into an error but is not what bounds memory.
 package binfile
 
 import (
+	"bytes"
 	"debug/elf"
 	"debug/macho"
 	"debug/pe"
@@ -15,15 +19,15 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/bits"
 	"sort"
-)
 
-// MaxRead is the largest single read this package performs. A Go pclntab of a very large program is
-// a few hundred MiB at most.
-const MaxRead = 1 << 30
+	"github.com/eduardoghi/reverse-engineering-skills/src/go-inspect/internal/limits"
+)
 
 // Region is a loadable segment (ELF program header, PE section, Mach-O segment). FileSize may be
 // smaller than Size, and the rest of the region is zero-filled memory with no bytes in the file.
+// Regions never overlap in address and their file bytes lie inside the file.
 type Region struct {
 	Name     string
 	VA       uint64
@@ -34,7 +38,8 @@ type Region struct {
 	Write    bool
 }
 
-// Section is a named section, when the container has a section table.
+// Section is a named section, when the container has a section table. Its file bytes lie inside the
+// file.
 type Section struct {
 	Name     string
 	VA       uint64
@@ -61,7 +66,7 @@ type File struct {
 	ImageBaseNote string
 	Entry         uint64
 	HasEntry      bool
-	Regions       []Region
+	Regions       []Region // sorted by address
 	Sections      []Section
 	// Symbols holds the static symbols whose names WantSymbol accepts. HasSymtab reports whether
 	// the file has a static symbol table at all.
@@ -69,16 +74,20 @@ type File struct {
 	HasSymtab bool
 	Warnings  []string
 
-	r    io.ReaderAt
-	size uint64
+	r      io.ReaderAt
+	size   uint64
+	budget *limits.Budget
 }
+
+var wanted = []string{"runtime.text", "runtime.etext", "runtime.pclntab", "runtime.epclntab",
+	"runtime.buildVersion", "runtime.firstmoduledata", "pclntab", "epclntab"}
 
 // WantSymbol reports whether a static symbol is kept in File.Symbols.
 func WantSymbol(name string) bool {
-	switch name {
-	case "runtime.text", "runtime.etext", "runtime.pclntab", "runtime.epclntab",
-		"runtime.buildVersion", "runtime.firstmoduledata", "pclntab", "epclntab":
-		return true
+	for _, w := range wanted {
+		if name == w {
+			return true
+		}
 	}
 	return false
 }
@@ -86,30 +95,31 @@ func WantSymbol(name string) bool {
 // ErrFormat is returned for input that is not an ELF, PE or Mach-O file.
 var ErrFormat = errors.New("not an ELF, PE or Mach-O executable")
 
-// Open identifies the container and reads its headers. size is the length of the file.
-func Open(r io.ReaderAt, size int64) (f *File, err error) {
-	if size < 0 {
-		return nil, errors.New("negative file size")
+// Open identifies the container and reads its headers. size is the length of the file, and every
+// read, here and later, is charged to budget.
+func Open(r io.ReaderAt, size int64, budget *limits.Budget) (f *File, err error) {
+	if size < 0 || uint64(size) > limits.MaxFileSize {
+		return nil, fmt.Errorf("file size %d is outside the supported range", size)
 	}
 	defer func() {
 		if p := recover(); p != nil {
 			f, err = nil, fmt.Errorf("malformed headers (the parser failed: %v)", p)
 		}
 	}()
-	var magic [4]byte
-	if _, err := r.ReadAt(magic[:], 0); err != nil {
+	f = &File{r: r, size: uint64(size), budget: budget, Symbols: map[string]Symbol{}}
+	magic, err := f.ReadAt(0, min(4, f.size))
+	if err != nil || len(magic) < 4 {
 		return nil, ErrFormat
 	}
-	f = &File{r: r, size: uint64(size), Symbols: map[string]Symbol{}}
 	switch {
-	case string(magic[:]) == "\x7fELF":
+	case string(magic) == "\x7fELF":
 		err = f.openELF()
 	case magic[0] == 'M' && magic[1] == 'Z':
 		err = f.openPE()
-	case binary.LittleEndian.Uint32(magic[:]) == macho.Magic32 || binary.LittleEndian.Uint32(magic[:]) == macho.Magic64 ||
-		binary.BigEndian.Uint32(magic[:]) == macho.Magic32 || binary.BigEndian.Uint32(magic[:]) == macho.Magic64:
+	case binary.LittleEndian.Uint32(magic) == macho.Magic32 || binary.LittleEndian.Uint32(magic) == macho.Magic64 ||
+		binary.BigEndian.Uint32(magic) == macho.Magic32 || binary.BigEndian.Uint32(magic) == macho.Magic64:
 		err = f.openMachO()
-	case binary.BigEndian.Uint32(magic[:]) == macho.MagicFat:
+	case binary.BigEndian.Uint32(magic) == macho.MagicFat:
 		return nil, errors.New("Mach-O universal binary: extract one architecture first (lipo -thin)")
 	default:
 		return nil, ErrFormat
@@ -117,8 +127,54 @@ func Open(r io.ReaderAt, size int64) (f *File, err error) {
 	if err != nil {
 		return nil, err
 	}
-	sort.Slice(f.Regions, func(i, j int) bool { return f.Regions[i].VA < f.Regions[j].VA })
+	f.sanitize()
 	return f, nil
+}
+
+// reader is what the standard library parsers get.
+func (f *File) reader() io.ReaderAt { return limits.ReaderAt{R: f.r, B: f.budget} }
+
+// Budget is the read budget of the file.
+func (f *File) Budget() *limits.Budget { return f.budget }
+
+// sanitize clamps the file bytes of regions and sections to the file, drops regions whose address
+// range wraps around, sorts the regions and drops any that overlap an earlier one, so that an
+// address belongs to one region at most and lookups are binary searches.
+func (f *File) sanitize() {
+	clamp := func(off, n uint64) uint64 {
+		if off >= f.size {
+			return 0
+		}
+		return min(n, f.size-off)
+	}
+	var regions []Region
+	for _, r := range f.Regions {
+		if r.Size == 0 {
+			continue // not loaded, such as the __DWARF segment of Mach-O files
+		}
+		if _, carry := bits.Add64(r.VA, r.Size, 0); carry != 0 {
+			f.warnf("region %s at %#x of %d bytes is dropped, its range wraps around", r.Name, r.VA, r.Size)
+			continue
+		}
+		r.FileSize = clamp(r.Offset, min(r.FileSize, r.Size))
+		regions = append(regions, r)
+	}
+	sort.SliceStable(regions, func(i, j int) bool { return regions[i].VA < regions[j].VA })
+	f.Regions = f.Regions[:0]
+	for _, r := range regions {
+		if n := len(f.Regions); n > 0 {
+			last := f.Regions[n-1]
+			if r.VA < last.VA+last.Size {
+				f.warnf("region %s at %#x overlaps %s and is dropped", r.Name, r.VA, last.Name)
+				continue
+			}
+		}
+		f.Regions = append(f.Regions, r)
+	}
+	for i := range f.Sections {
+		s := &f.Sections[i]
+		s.FileSize = clamp(s.Offset, s.FileSize)
+	}
 }
 
 // GhidraImageBase is where Ghidra loads the file by default. Its ELF loader (ElfLoaderOptionsFactory
@@ -137,13 +193,14 @@ func (f *File) GhidraImageBase() uint64 {
 // Size returns the length of the file.
 func (f *File) Size() uint64 { return f.size }
 
-// ReadAt reads n bytes at file offset off. It fails instead of returning a short read.
+// ReadAt reads n bytes at file offset off, charged to the budget. It fails instead of returning a
+// short read.
 func (f *File) ReadAt(off, n uint64) ([]byte, error) {
-	if n > MaxRead {
-		return nil, fmt.Errorf("read of %d bytes exceeds the limit", n)
-	}
 	if off > f.size || n > f.size-off {
 		return nil, fmt.Errorf("read of %d bytes at offset %#x goes past the end of the file", n, off)
+	}
+	if err := f.budget.Take(n); err != nil {
+		return nil, err
 	}
 	b := make([]byte, n)
 	if _, err := f.r.ReadAt(b, int64(off)); err != nil && !(err == io.EOF && n == 0) {
@@ -154,12 +211,11 @@ func (f *File) ReadAt(off, n uint64) ([]byte, error) {
 
 // RegionAt returns the region that contains va.
 func (f *File) RegionAt(va uint64) (Region, bool) {
-	for _, r := range f.Regions {
-		if va >= r.VA && va-r.VA < r.Size {
-			return r, true
-		}
+	i := sort.Search(len(f.Regions), func(i int) bool { return f.Regions[i].VA > va }) - 1
+	if i < 0 || va-f.Regions[i].VA >= f.Regions[i].Size {
+		return Region{}, false
 	}
-	return Region{}, false
+	return f.Regions[i], true
 }
 
 // Offset maps a virtual address to a file offset. It fails for addresses outside the regions and for
@@ -169,11 +225,7 @@ func (f *File) Offset(va uint64) (uint64, bool) {
 	if !ok || va-r.VA >= r.FileSize {
 		return 0, false
 	}
-	off := r.Offset + (va - r.VA)
-	if off >= f.size {
-		return 0, false
-	}
-	return off, true
+	return r.Offset + (va - r.VA), true // below the file size, as sanitize clamped FileSize
 }
 
 // ReadVA reads n bytes at va. The bytes must all be backed by the file and lie in one region.
@@ -189,26 +241,14 @@ func (f *File) ReadVA(va, n uint64) ([]byte, error) {
 	return f.ReadAt(r.Offset+rel, n)
 }
 
-// RegionTail reads from va to the end of the file-backed part of its region, at most limit bytes.
-func (f *File) RegionTail(va, limit uint64) ([]byte, error) {
-	r, ok := f.RegionAt(va)
-	if !ok {
-		return nil, fmt.Errorf("address %#x is not in any loadable region", va)
+// ReadRegion reads the file bytes of region r from va to the end of the region, or n bytes when n
+// is smaller. The bytes come from r itself, which is the region the caller validated.
+func (f *File) ReadRegion(r Region, va, n uint64) ([]byte, error) {
+	if va < r.VA || va-r.VA >= r.FileSize {
+		return nil, fmt.Errorf("address %#x is not backed by the file in %s", va, r.Name)
 	}
 	rel := va - r.VA
-	if rel >= r.FileSize {
-		return nil, fmt.Errorf("address %#x is not backed by the file", va)
-	}
-	n := r.FileSize - rel
-	if off := r.Offset + rel; off > f.size {
-		return nil, fmt.Errorf("address %#x maps past the end of the file", va)
-	} else if n > f.size-off {
-		n = f.size - off
-	}
-	if n > limit {
-		n = limit
-	}
-	return f.ReadAt(r.Offset+rel, n)
+	return f.ReadAt(r.Offset+rel, min(n, r.FileSize-rel))
 }
 
 // Section returns the section with the given name.
@@ -221,11 +261,6 @@ func (f *File) Section(name string) (Section, bool) {
 	return Section{}, false
 }
 
-// SectionData reads the file-backed bytes of a section.
-func (f *File) SectionData(s Section) ([]byte, error) {
-	return f.ReadAt(s.Offset, s.FileSize)
-}
-
 // Uintptr decodes a pointer-sized word.
 func (f *File) Uintptr(b []byte) uint64 {
 	if f.PtrSize == 4 {
@@ -235,11 +270,13 @@ func (f *File) Uintptr(b []byte) uint64 {
 }
 
 func (f *File) warnf(format string, args ...any) {
-	f.Warnings = append(f.Warnings, fmt.Sprintf(format, args...))
+	if len(f.Warnings) < limits.MaxWarnings {
+		f.Warnings = append(f.Warnings, fmt.Sprintf(format, args...))
+	}
 }
 
 func (f *File) openELF() error {
-	e, err := elf.NewFile(f.r)
+	e, err := elf.NewFile(f.reader())
 	if err != nil {
 		return fmt.Errorf("ELF: %w", err)
 	}
@@ -266,7 +303,7 @@ func (f *File) openELF() error {
 			continue
 		}
 		f.Regions = append(f.Regions, Region{Name: fmt.Sprintf("PT_LOAD %#x", p.Vaddr), VA: p.Vaddr, Size: p.Memsz,
-			Offset: p.Off, FileSize: min(p.Filesz, p.Memsz), Exec: p.Flags&elf.PF_X != 0, Write: p.Flags&elf.PF_W != 0})
+			Offset: p.Off, FileSize: p.Filesz, Exec: p.Flags&elf.PF_X != 0, Write: p.Flags&elf.PF_W != 0})
 		aligned := p.Vaddr
 		if p.Align > 1 && p.Align&(p.Align-1) == 0 {
 			aligned &^= p.Align - 1
@@ -277,7 +314,8 @@ func (f *File) openELF() error {
 	}
 	f.ImageBase = base
 	f.ImageBaseNote = "lowest PT_LOAD address, rounded down to its alignment"
-	for _, s := range e.Sections {
+	var symtab, strtab *elf.Section
+	for i, s := range e.Sections {
 		if s.Type == elf.SHT_NULL {
 			continue
 		}
@@ -286,6 +324,12 @@ func (f *File) openELF() error {
 			fs = 0
 		}
 		f.Sections = append(f.Sections, Section{Name: s.Name, VA: s.Addr, Size: s.Size, Offset: s.Offset, FileSize: fs})
+		if s.Type == elf.SHT_SYMTAB && symtab == nil {
+			symtab = e.Sections[i]
+			if int(s.Link) > 0 && int(s.Link) < len(e.Sections) {
+				strtab = e.Sections[s.Link]
+			}
+		}
 	}
 	if len(f.Regions) == 0 {
 		// Without program headers, the allocated sections stand in for the regions.
@@ -297,20 +341,56 @@ func (f *File) openELF() error {
 			if s.Type == elf.SHT_NOBITS {
 				fs = 0
 			}
-			f.Regions = append(f.Regions, Region{Name: s.Name, VA: s.Addr, Size: s.Size, Offset: s.Offset, FileSize: min(fs, s.Size),
+			f.Regions = append(f.Regions, Region{Name: s.Name, VA: s.Addr, Size: s.Size, Offset: s.Offset, FileSize: fs,
 				Exec: s.Flags&elf.SHF_EXECINSTR != 0, Write: s.Flags&elf.SHF_WRITE != 0})
 		}
 	}
-	syms, err := e.Symbols()
-	if err == nil {
-		f.HasSymtab = len(syms) > 0
-		for _, s := range syms {
-			if WantSymbol(s.Name) {
-				f.Symbols[s.Name] = Symbol{VA: s.Value, Size: s.Size}
+	if symtab != nil && strtab != nil {
+		if err := f.elfSymbols(e, symtab, strtab); err != nil {
+			f.warnf("ELF symbol table unreadable: %v", err)
+		}
+	}
+	return nil
+}
+
+// elfSymbols looks the wanted names up in the symbol table without building a record per symbol.
+func (f *File) elfSymbols(e *elf.File, symtab, strtab *elf.Section) error {
+	entsize := uint64(elf.Sym64Size)
+	if e.Class == elf.ELFCLASS32 {
+		entsize = elf.Sym32Size
+	}
+	syms, err := f.ReadAt(symtab.Offset, symtab.Size)
+	if err != nil {
+		return err
+	}
+	strs, err := f.ReadAt(strtab.Offset, strtab.Size)
+	if err != nil {
+		return err
+	}
+	f.HasSymtab = len(syms) >= int(2*entsize)
+	for off := entsize; off+entsize <= uint64(len(syms)); off += entsize { // entry 0 is the null symbol
+		s := syms[off:]
+		var nameOff uint32
+		var value, size uint64
+		if entsize == elf.Sym32Size {
+			nameOff, value, size = e.ByteOrder.Uint32(s), uint64(e.ByteOrder.Uint32(s[4:])), uint64(e.ByteOrder.Uint32(s[8:]))
+		} else {
+			nameOff, value, size = e.ByteOrder.Uint32(s), e.ByteOrder.Uint64(s[8:]), e.ByteOrder.Uint64(s[16:])
+		}
+		if uint64(nameOff) >= uint64(len(strs)) {
+			continue
+		}
+		name := strs[nameOff:]
+		if end := bytes.IndexByte(name[:min(len(name), 64)], 0); end >= 0 {
+			name = name[:end]
+		} else {
+			continue // longer than every wanted name
+		}
+		for _, w := range wanted {
+			if string(name) == w {
+				f.Symbols[w] = Symbol{VA: value, Size: size}
 			}
 		}
-	} else if !errors.Is(err, elf.ErrNoSymbols) {
-		f.warnf("ELF symbol table unreadable: %v", err)
 	}
 	return nil
 }
@@ -339,24 +419,63 @@ func elfArch(m elf.Machine) string {
 	return "unknown (" + m.String() + ")"
 }
 
+// checkPE reads the COFF header and the section table and refuses relocation tables that debug/pe
+// would allocate from their declared counts but that don't fit in the file.
+func (f *File) checkPE() error {
+	dos, err := f.ReadAt(0, min(64, f.size))
+	if err != nil || len(dos) < 64 {
+		return errors.New("PE: truncated DOS header")
+	}
+	peOff := uint64(binary.LittleEndian.Uint32(dos[0x3c:]))
+	hdr, err := f.ReadAt(peOff, 24)
+	if err != nil || string(hdr[:4]) != "PE\x00\x00" {
+		return errors.New("PE: no PE signature at the offset of the DOS header")
+	}
+	nsect := uint64(binary.LittleEndian.Uint16(hdr[6:]))
+	optSize := uint64(binary.LittleEndian.Uint16(hdr[20:]))
+	table, err := f.ReadAt(peOff+24+optSize, nsect*40)
+	if err != nil {
+		return fmt.Errorf("PE: section table: %w", err)
+	}
+	var relocBytes uint64
+	for i := uint64(0); i < nsect; i++ {
+		s := table[i*40:]
+		ptr, n := uint64(binary.LittleEndian.Uint32(s[24:])), uint64(binary.LittleEndian.Uint16(s[32:]))
+		if n == 0 {
+			continue
+		}
+		if ptr > f.size || n*10 > f.size-ptr {
+			return fmt.Errorf("PE: relocations of section %d at %#x go past the end of the file", i, ptr)
+		}
+		relocBytes += n * 10
+	}
+	if relocBytes > f.size {
+		return fmt.Errorf("PE: the relocation tables declare %d bytes, more than the file has", relocBytes)
+	}
+	return nil
+}
+
 func (f *File) openPE() error {
-	p, err := pe.NewFile(f.r)
+	if err := f.checkPE(); err != nil {
+		return err
+	}
+	p, err := pe.NewFile(f.reader())
 	if err != nil {
 		return fmt.Errorf("PE: %w", err)
 	}
 	f.Format = "pe"
 	f.ByteOrder = binary.LittleEndian
+	var entry uint32
 	switch oh := p.OptionalHeader.(type) {
 	case *pe.OptionalHeader32:
-		f.PtrSize = 4
-		f.ImageBase = uint64(oh.ImageBase)
-		f.Entry, f.HasEntry = f.ImageBase+uint64(oh.AddressOfEntryPoint), oh.AddressOfEntryPoint != 0
+		f.PtrSize, f.ImageBase, entry = 4, uint64(oh.ImageBase), oh.AddressOfEntryPoint
 	case *pe.OptionalHeader64:
-		f.PtrSize = 8
-		f.ImageBase = oh.ImageBase
-		f.Entry, f.HasEntry = f.ImageBase+uint64(oh.AddressOfEntryPoint), oh.AddressOfEntryPoint != 0
+		f.PtrSize, f.ImageBase, entry = 8, oh.ImageBase, oh.AddressOfEntryPoint
 	default:
 		return errors.New("PE: no optional header")
+	}
+	if v, carry := bits.Add64(f.ImageBase, uint64(entry), 0); carry == 0 && entry != 0 {
+		f.Entry, f.HasEntry = v, true
 	}
 	f.ImageBaseNote = "ImageBase of the optional header"
 	switch p.Machine {
@@ -376,18 +495,22 @@ func (f *File) openPE() error {
 		f.Type = "dll"
 	}
 	for _, s := range p.Sections {
-		va := f.ImageBase + uint64(s.VirtualAddress)
+		va, carry := bits.Add64(f.ImageBase, uint64(s.VirtualAddress), 0)
+		if carry != 0 {
+			f.warnf("section %s is dropped, its address wraps around", s.Name)
+			continue
+		}
 		size := uint64(s.VirtualSize)
 		if size == 0 {
 			size = uint64(s.Size)
 		}
-		fs := min(uint64(s.Size), size)
+		fs := uint64(s.Size)
 		if s.Characteristics&pe.IMAGE_SCN_CNT_UNINITIALIZED_DATA != 0 {
 			fs = 0
 		}
 		f.Regions = append(f.Regions, Region{Name: s.Name, VA: va, Size: size, Offset: uint64(s.Offset), FileSize: fs,
 			Exec: s.Characteristics&pe.IMAGE_SCN_MEM_EXECUTE != 0, Write: s.Characteristics&pe.IMAGE_SCN_MEM_WRITE != 0})
-		f.Sections = append(f.Sections, Section{Name: s.Name, VA: va, Size: size, Offset: uint64(s.Offset), FileSize: fs})
+		f.Sections = append(f.Sections, Section{Name: s.Name, VA: va, Size: size, Offset: uint64(s.Offset), FileSize: min(fs, size)})
 	}
 	f.HasSymtab = len(p.Symbols) > 0
 	for _, s := range p.Symbols {
@@ -395,13 +518,17 @@ func (f *File) openPE() error {
 			continue
 		}
 		sec := p.Sections[s.SectionNumber-1]
-		f.Symbols[s.Name] = Symbol{VA: f.ImageBase + uint64(sec.VirtualAddress) + uint64(s.Value)}
+		va, c1 := bits.Add64(f.ImageBase, uint64(sec.VirtualAddress), 0)
+		va, c2 := bits.Add64(va, uint64(s.Value), 0)
+		if c1 == 0 && c2 == 0 {
+			f.Symbols[s.Name] = Symbol{VA: va}
+		}
 	}
 	return nil
 }
 
 func (f *File) openMachO() error {
-	m, err := macho.NewFile(f.r)
+	m, err := macho.NewFile(f.reader())
 	if err != nil {
 		return fmt.Errorf("Mach-O: %w", err)
 	}
@@ -446,7 +573,26 @@ func (f *File) openMachO() error {
 		}
 		const protW, protX = 2, 4
 		f.Regions = append(f.Regions, Region{Name: seg.Name, VA: seg.Addr, Size: seg.Memsz, Offset: seg.Offset,
-			FileSize: min(seg.Filesz, seg.Memsz), Exec: seg.Prot&protX != 0, Write: seg.Prot&protW != 0})
+			FileSize: seg.Filesz, Exec: seg.Prot&protX != 0, Write: seg.Prot&protW != 0})
+	}
+	for _, l := range m.Loads {
+		// LC_MAIN (0x80000028) holds the entry as an offset from the __TEXT segment. debug/macho
+		// keeps it as raw bytes, which are cmd, cmdsize, entryoff and stacksize.
+		raw := l.Raw()
+		if len(raw) < 16 {
+			continue
+		}
+		switch m.ByteOrder.Uint32(raw) {
+		case 0x80000028:
+			if v, carry := bits.Add64(f.ImageBase, m.ByteOrder.Uint64(raw[8:]), 0); f.ImageBase != 0 && carry == 0 {
+				f.Entry, f.HasEntry = v, true
+			}
+		case 0x5:
+			// LC_UNIXTHREAD holds cmd, cmdsize, flavor, count, then the thread state with the PC.
+			if pc, ok := threadPC(m.Cpu, m.ByteOrder, raw[8:]); ok {
+				f.Entry, f.HasEntry = pc, true
+			}
+		}
 	}
 	for _, s := range m.Sections {
 		fs := s.Size
@@ -454,25 +600,6 @@ func (f *File) openMachO() error {
 			fs = 0
 		}
 		f.Sections = append(f.Sections, Section{Name: s.Name, VA: s.Addr, Size: s.Size, Offset: uint64(s.Offset), FileSize: fs})
-	}
-	for _, l := range m.Loads {
-		// LC_MAIN (0x80000028) holds the entry as an offset from the __TEXT segment. debug/macho
-		// keeps it as raw bytes: cmd, cmdsize, entryoff, stacksize.
-		raw := l.Raw()
-		if len(raw) < 16 {
-			continue
-		}
-		switch m.ByteOrder.Uint32(raw) {
-		case 0x80000028:
-			if f.ImageBase != 0 {
-				f.Entry, f.HasEntry = f.ImageBase+m.ByteOrder.Uint64(raw[8:]), true
-			}
-		case 0x5:
-			// LC_UNIXTHREAD: cmd, cmdsize, flavor, count, then the thread state with the initial PC.
-			if pc, ok := threadPC(m.Cpu, m.ByteOrder, raw[8:]); ok {
-				f.Entry, f.HasEntry = pc, true
-			}
-		}
 	}
 	if m.Symtab != nil {
 		f.HasSymtab = len(m.Symtab.Syms) > 0

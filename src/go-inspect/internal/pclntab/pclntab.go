@@ -5,6 +5,12 @@
 // because debug/gosym trusts the counts in the header (a forged function count reaches a make of
 // that size, and running out of memory is not recoverable), drops the whole table when one entry is
 // bad, does not expose the header, and has no way to read the fields later stages need.
+//
+// Every subtable is read inside its own bounds. From Go 1.16 the header gives the offsets of the
+// name, compilation unit, file, pc-value and function tables, which the linker writes in that order,
+// so each one ends where the next begins. The function table and the function records are required.
+// The others only add files and lines, and a damaged one leaves the functions with their names and
+// addresses.
 package pclntab
 
 import (
@@ -13,6 +19,8 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+
+	"github.com/eduardoghi/reverse-engineering-skills/src/go-inspect/internal/limits"
 )
 
 // Version is the layout of the table, identified by its magic number.
@@ -48,9 +56,6 @@ const (
 	magic120 = 0xfffffff1
 )
 
-// MaxNameLen bounds a function or file name. Longer strings are reported as problems.
-const MaxNameLen = 1 << 16
-
 // Header is the decoded table header.
 type Header struct {
 	Version   Version
@@ -69,7 +74,6 @@ type Header struct {
 type Table struct {
 	Header
 	data        []byte
-	str         string // data as a string, so that names are substrings without copies
 	funcnametab []byte
 	cutab       []byte
 	filetab     []byte
@@ -77,8 +81,12 @@ type Table struct {
 	funcdata    []byte
 	functab     []byte
 	fieldSize   int
-	// offsets of the tables from the start of data, for the 1.2 layout where they all share data
-	funcnameBase, filetabBase, pctabBase, funcdataBase int
+	recordSize  uint64 // fixed part of a function record, which every record needs to itself
+	firstRecord uint64 // lowest offset in funcdata where a record may start
+	lines       bool   // the pc-value tables are usable
+	files       bool   // the compilation unit and file tables are usable as well
+	// Warnings describes subtables that could not be used.
+	Warnings []string
 }
 
 // ErrMagic means the bytes do not start with a known pclntab header.
@@ -91,12 +99,8 @@ func ParseHeader(data []byte) (Header, error) {
 		(data[6] != 1 && data[6] != 2 && data[6] != 4) || (data[7] != 4 && data[7] != 8) {
 		return h, ErrMagic
 	}
-	le, be := binary.LittleEndian.Uint32(data), binary.BigEndian.Uint32(data)
-	for _, c := range []struct {
-		order binary.ByteOrder
-		magic uint32
-	}{{binary.LittleEndian, le}, {binary.BigEndian, be}} {
-		switch c.magic {
+	for _, order := range []binary.ByteOrder{binary.LittleEndian, binary.BigEndian} {
+		switch order.Uint32(data) {
 		case magic12:
 			h.Version = Go12
 		case magic116:
@@ -108,7 +112,7 @@ func ParseHeader(data []byte) (Header, error) {
 		default:
 			continue
 		}
-		h.ByteOrder, h.Magic = c.order, c.magic
+		h.ByteOrder, h.Magic = order, order.Uint32(data)
 		break
 	}
 	if h.Version == 0 {
@@ -118,8 +122,8 @@ func ParseHeader(data []byte) (Header, error) {
 	return h, nil
 }
 
-// New validates the header and the table bounds of data, which runs from the header to at most
-// the end of the region that holds it. Entries are checked one by one when they are read.
+// New validates the header and the bounds of every subtable of data, which runs from the header to
+// the end of the table, or of the region that holds it when the end is unknown.
 func New(data []byte) (*Table, error) {
 	h, err := ParseHeader(data)
 	if err != nil {
@@ -137,107 +141,143 @@ func New(data []byte) (*Table, error) {
 		}
 		return h.ByteOrder.Uint64(data[off:]), nil
 	}
-	sub := func(name string, i int) ([]byte, int, error) {
-		off, err := word(i)
-		if err != nil {
-			return nil, 0, err
-		}
-		if off == 0 || off >= uint64(len(data)) {
-			return nil, 0, fmt.Errorf("%s offset %#x is outside the table (%d bytes)", name, off, len(data))
-		}
-		return data[off:], int(off), nil
-	}
 	if t.NFunc, err = word(0); err != nil {
 		return nil, err
 	}
-	switch h.Version {
-	case Go118, Go120:
-		t.fieldSize = 4
-		if t.NFiles, err = word(1); err != nil {
+	sz0 := ps
+	nfields := uint64(8) // nameoff, args, deferreturn or frame, pcsp, pcfile, pcln, npcdata, cuOffset or nfuncdata
+	if h.Version >= Go118 {
+		sz0 = 4
+	}
+	if h.Version >= Go120 {
+		nfields = 9 // startLine
+	}
+	t.recordSize = uint64(sz0) + 4*nfields
+	if h.Version == Go12 {
+		t.fieldSize = ps
+		t.funcnametab, t.pctab, t.funcdata = data, data, data
+		if 8+ps > len(data) {
+			return nil, errors.New("function table is past the end of the table")
+		}
+		if err := t.sizeFunctab(uint64(8 + ps)); err != nil {
 			return nil, err
 		}
+		t.lines = true
+		t.go12Files()
+		return t, nil
+	}
+	t.fieldSize = ps
+	first := 2 // offsets start at header word 2 (1.16) or 3 (1.18+, after textStart)
+	if h.Version >= Go118 {
+		t.fieldSize = 4
+		first = 3
 		if t.TextStart, err = word(2); err != nil {
 			return nil, err
 		}
-		var errs [5]error
-		t.funcnametab, t.funcnameBase, errs[0] = sub("funcnametab", 3)
-		t.cutab, _, errs[1] = sub("cutab", 4)
-		t.filetab, t.filetabBase, errs[2] = sub("filetab", 5)
-		t.pctab, t.pctabBase, errs[3] = sub("pctab", 6)
-		t.funcdata, t.funcdataBase, errs[4] = sub("pclntable", 7)
-		if err := errors.Join(errs[:]...); err != nil {
+	}
+	if t.NFiles, err = word(1); err != nil {
+		return nil, err
+	}
+	names := []string{"funcnametab", "cutab", "filetab", "pctab", "pclntable"}
+	var offs [5]uint64
+	for k := range offs {
+		if offs[k], err = word(first + k); err != nil {
 			return nil, err
 		}
-	case Go116:
-		t.fieldSize = ps
-		if t.NFiles, err = word(1); err != nil {
-			return nil, err
-		}
-		var errs [5]error
-		t.funcnametab, t.funcnameBase, errs[0] = sub("funcnametab", 2)
-		t.cutab, _, errs[1] = sub("cutab", 3)
-		t.filetab, t.filetabBase, errs[2] = sub("filetab", 4)
-		t.pctab, t.pctabBase, errs[3] = sub("pctab", 5)
-		t.funcdata, t.funcdataBase, errs[4] = sub("pclntable", 6)
-		if err := errors.Join(errs[:]...); err != nil {
-			return nil, err
-		}
-	case Go12:
-		t.fieldSize = ps
-		t.funcnametab, t.pctab, t.funcdata = data, data, data
-		ftStart := 8 + ps
-		if ftStart > len(data) {
-			return nil, errors.New("functab is past the end of the table")
-		}
-		t.functab = data[ftStart:]
 	}
-	ft := t.functab
-	if h.Version != Go12 {
-		ft = t.funcdata
+	hdrEnd := uint64(8 + (first+5)*ps)
+	n := uint64(len(data))
+	if offs[0] < hdrEnd || offs[0] >= offs[4] || offs[4] >= n {
+		return nil, fmt.Errorf("funcnametab at %#x and pclntable at %#x are not in order inside the table (%d bytes)", offs[0], offs[4], n)
 	}
-	// nfunc pairs and the end PC, as checked arithmetic before any allocation depends on nfunc.
-	maxFuncs := uint64(len(ft)) / uint64(2*t.fieldSize)
-	if t.NFunc == 0 || t.NFunc > maxFuncs {
-		return nil, fmt.Errorf("function count %d does not fit in the %d bytes of the function table", t.NFunc, len(ft))
-	}
-	size := (2*int(t.NFunc) + 1) * t.fieldSize
-	if size > len(ft) {
-		return nil, fmt.Errorf("function table of %d entries is past the end of the table", t.NFunc)
-	}
-	t.functab = ft[:size]
-	if h.Version == Go12 {
-		// In 1.2 the function table is followed by the offset of the file table, which holds a count
-		// and then one offset per file.
-		end := 8 + ps + size
-		if end+4 > len(data) {
-			return nil, errors.New("1.2 file table offset is past the end of the table")
+	// An optional subtable is usable when its offset falls between the previous usable one and the
+	// function table. Each subtable ends where the next usable one starts.
+	valid := [5]bool{true, false, false, false, true}
+	prev := offs[0]
+	for k := 1; k < 4; k++ {
+		if offs[k] > prev && offs[k] < offs[4] {
+			valid[k], prev = true, offs[k]
+		} else {
+			t.Warnings = append(t.Warnings, fmt.Sprintf("%s offset %#x is out of order or outside the table, so it is not used", names[k], offs[k]))
 		}
-		fileoff := h.ByteOrder.Uint32(data[end:])
-		if uint64(fileoff)+4 > uint64(len(data)) {
-			return nil, fmt.Errorf("1.2 file table at %#x is outside the table", fileoff)
-		}
-		n := uint64(h.ByteOrder.Uint32(data[fileoff:]))
-		if n*4 > uint64(len(data))-uint64(fileoff) {
-			return nil, fmt.Errorf("1.2 file table of %d entries is past the end of the table", n)
-		}
-		t.NFiles = n
-		t.filetab = data[fileoff : uint64(fileoff)+n*4]
 	}
-	t.str = string(data)
+	bound := func(k int) []byte {
+		end := offs[4]
+		for j := k + 1; j < 5; j++ {
+			if valid[j] {
+				end = offs[j]
+				break
+			}
+		}
+		return data[offs[k]:end]
+	}
+	t.funcnametab = bound(0)
+	if valid[1] {
+		t.cutab = bound(1)
+	}
+	if valid[2] {
+		t.filetab = bound(2)
+	}
+	if valid[3] {
+		t.pctab = bound(3)
+	}
+	t.funcdata = data[offs[4]:]
+	if err := t.sizeFunctab(0); err != nil {
+		return nil, err
+	}
+	t.lines = valid[3]
+	t.files = valid[1] && valid[2] && valid[3]
+	if !t.lines {
+		t.Warnings = append(t.Warnings, "without the pc-value tables, no function has a file or line")
+	} else if !t.files {
+		t.Warnings = append(t.Warnings, "without the compilation unit and file tables, no function has a file")
+	}
 	return t, nil
 }
 
-// Func is one entry of the function table.
-type Func struct {
-	// Entry and End are addresses for the 1.2 and 1.16 layouts and offsets from the start of the
-	// text for 1.18 and later. End is the entry of the next function in the table (the last one
-	// uses the end PC that closes the table), so it includes any padding after the code.
-	Entry, End uint64
-	Name       string
-	File       string // file of the entry instruction, empty when unknown
-	EntryLine  int    // line of the entry instruction, 0 when unknown
-	StartLine  int    // line of the func keyword, recorded from Go 1.20 on, 0 when absent
-	Problems   []string
+// sizeFunctab bounds the function count by what the table can hold, before anything is allocated
+// for it. Each function needs a pair of functab fields and a record of its own (the linker writes
+// the records one after another, which the reader enforces), so n functions take at least
+// (2n+1) fields and n records. start is the offset of the functab inside funcdata.
+func (t *Table) sizeFunctab(start uint64) error {
+	fs := uint64(t.fieldSize)
+	if start > uint64(len(t.funcdata)) || uint64(len(t.funcdata))-start < fs {
+		return errors.New("function table is past the end of the table")
+	}
+	avail := uint64(len(t.funcdata)) - start
+	maxFuncs := (avail - fs) / (2*fs + t.recordSize)
+	if t.NFunc == 0 || t.NFunc > maxFuncs {
+		return fmt.Errorf("function count %d does not fit in the %d bytes of the function table", t.NFunc, avail)
+	}
+	size := (2*t.NFunc + 1) * fs
+	t.functab = t.funcdata[start : start+size]
+	t.firstRecord = start + size
+	return nil
+}
+
+// go12Files locates the file table of the 1.2 layout, which follows the function table as an
+// offset to a count and one offset per file. A damaged one leaves the functions without files.
+func (t *Table) go12Files() {
+	end := t.firstRecord
+	data := t.data
+	if end+4 > uint64(len(data)) {
+		t.Warnings = append(t.Warnings, "1.2 file table offset is past the end of the table, so files are not read")
+		return
+	}
+	t.firstRecord = end + 4
+	fileoff := uint64(t.ByteOrder.Uint32(data[end:]))
+	if fileoff+4 > uint64(len(data)) {
+		t.Warnings = append(t.Warnings, fmt.Sprintf("1.2 file table at %#x is outside the table, so files are not read", fileoff))
+		return
+	}
+	n := uint64(t.ByteOrder.Uint32(data[fileoff:]))
+	if n*4 > uint64(len(data))-fileoff {
+		t.Warnings = append(t.Warnings, fmt.Sprintf("1.2 file table of %d entries is past the end of the table, so files are not read", n))
+		return
+	}
+	t.NFiles = n
+	t.filetab = data[fileoff : fileoff+n*4]
+	t.files = true
 }
 
 // Data returns the bytes the table was read from.
@@ -245,6 +285,91 @@ func (t *Table) Data() []byte { return t.data }
 
 // EntriesAreOffsets reports whether Func.Entry and End are relative to the start of the text.
 func (t *Table) EntriesAreOffsets() bool { return t.Version >= Go118 }
+
+// Problem is a set of things that went wrong while decoding one function.
+type Problem uint16
+
+const (
+	ProblemEnd      Problem = 1 << iota // the next entry does not follow this one
+	ProblemRecord                       // the function record is outside the table
+	ProblemOverlap                      // the record overlaps the previous one or the function table
+	ProblemEntry                        // the record's entry differs from the table entry
+	ProblemName                         // the name is outside the name table or unterminated
+	ProblemNameLong                     // the name is longer than limits.MaxNameLen
+	ProblemLines                        // the line table is unreadable
+	ProblemFiles                        // the file table is unreadable for this function
+	ProblemFileName                     // the file name is outside the file table, unterminated or too long
+)
+
+var problemText = []string{
+	"the next table entry does not follow this one, so the end is unknown",
+	"function record outside the table",
+	"function record overlaps the previous one or the function table",
+	"function record entry differs from the table entry",
+	"name outside the name table or unterminated",
+	"name longer than the limit",
+	"line table unreadable",
+	"file table unreadable",
+	"file name outside the file table, unterminated or too long",
+}
+
+// Messages describes the problems, in a fixed order.
+func (p Problem) Messages() []string {
+	var out []string
+	for i, text := range problemText {
+		if p&(1<<i) != 0 {
+			out = append(out, text)
+		}
+	}
+	return out
+}
+
+// Func is one entry of the table. Names and files are offsets into the table, read with
+// Listing.Name and Listing.File, so a listing costs a fixed amount of memory per function.
+type Func struct {
+	// Entry and End are addresses for the 1.2 and 1.16 layouts and offsets from the start of the
+	// text for 1.18 and later. End is the entry of the next function in the table (the last one
+	// uses the end PC that closes the table), so it includes any padding after the code.
+	Entry, End       uint64
+	HasEnd           bool
+	HasName, HasFile bool
+	nameOff, fileOff uint32
+	EntryLine        int32 // line of the entry instruction, 0 when unknown
+	StartLine        int32 // line of the func keyword, recorded from Go 1.20 on, 0 when absent
+	Problems         Problem
+}
+
+// Listing is the decoded table.
+type Listing struct {
+	Funcs []Func
+	names strIndex
+	files strIndex
+}
+
+// Name returns the name of f, nil when it has none. The bytes belong to the table.
+func (l *Listing) Name(f *Func) []byte {
+	if !f.HasName {
+		return nil
+	}
+	return l.names.get(f.nameOff)
+}
+
+// File returns the source file of f's entry, nil when unknown.
+func (l *Listing) File(f *Func) []byte {
+	if !f.HasFile {
+		return nil
+	}
+	return l.files.get(f.fileOff)
+}
+
+// TextBytes is the number of bytes of names and file names a listing writes.
+func (l *Listing) TextBytes() uint64 {
+	var n uint64
+	for i := range l.Funcs {
+		n += uint64(len(l.Name(&l.Funcs[i])) + len(l.File(&l.Funcs[i])))
+	}
+	return n
+}
 
 func (t *Table) uint(b []byte, size int) uint64 {
 	if size == 4 {
@@ -263,110 +388,83 @@ func (t *Table) ftEntry(i int) (pc, funcoff uint64) {
 	return pc, funcoff
 }
 
-// funcFields are the fixed fields of _func that this package reads.
-type funcFields struct {
-	entry, nameOff, pcfile, pcln, cuOffset uint64
-	startLine                              int32
-	hasCU, hasStartLine                    bool
-}
+// Funcs decodes every entry. A bad entry keeps what could be read and lists its problems.
+func (t *Table) Funcs() *Listing { return t.FirstFuncs(int(t.NFunc)) }
 
-func (t *Table) readFunc(funcoff uint64) (funcFields, error) {
-	var ff funcFields
+// FirstFuncs decodes the first n entries, or all of them when the table has fewer.
+func (t *Table) FirstFuncs(n int) *Listing {
+	n = max(0, min(n, int(t.NFunc)))
+	l := &Listing{Funcs: make([]Func, n)}
+	nameOffs := make([]uint32, 0, n)
+	var fileOffs []uint32
 	sz0 := int(t.PtrSize)
 	if t.Version >= Go118 {
 		sz0 = 4
 	}
-	nfields := 8 // nameoff, args, deferreturn or frame, pcsp, pcfile, pcln, npcdata, cuOffset or nfuncdata
-	if t.Version >= Go120 {
-		nfields = 9
-	}
-	need := uint64(sz0 + 4*nfields)
-	if funcoff >= uint64(len(t.funcdata)) || need > uint64(len(t.funcdata))-funcoff {
-		return ff, fmt.Errorf("function data at %#x is outside the table", funcoff)
-	}
-	d := t.funcdata[funcoff:]
-	ff.entry = t.uint(d, sz0)
-	field := func(n int) uint32 { return t.ByteOrder.Uint32(d[sz0+(n-1)*4:]) }
-	ff.nameOff = uint64(field(1))
-	ff.pcfile = uint64(field(5))
-	ff.pcln = uint64(field(6))
-	if t.Version >= Go116 {
-		ff.cuOffset, ff.hasCU = uint64(field(8)), true
-	}
-	if t.Version >= Go120 {
-		ff.startLine, ff.hasStartLine = int32(field(9)), true
-	}
-	return ff, nil
-}
-
-// Funcs decodes every entry. A bad entry keeps what could be read and lists its problems, and only
-// a table that cannot be walked at all fails.
-func (t *Table) Funcs() []Func { return t.FirstFuncs(int(t.NFunc)) }
-
-// FirstFuncs decodes the first n entries, or all of them when the table has fewer.
-func (t *Table) FirstFuncs(n int) []Func {
-	n = max(0, min(n, int(t.NFunc)))
-	funcs := make([]Func, n)
-	fields := make([]funcFields, n)
-	read := make([]bool, n)
-	nameOffs := make([]uint64, 0, n)
-	for i := range funcs {
-		f := &funcs[i]
+	next := t.firstRecord // records must follow the function table and each other
+	for i := range l.Funcs {
+		f := &l.Funcs[i]
 		pc, funcoff := t.ftEntry(i)
-		next, _ := t.ftEntry(i + 1)
+		nextPC, _ := t.ftEntry(i + 1)
 		f.Entry = pc
-		if next > pc {
-			f.End = next
+		if nextPC > pc {
+			f.End, f.HasEnd = nextPC, true
 		} else {
-			f.Problems = append(f.Problems, fmt.Sprintf("next table entry %#x does not follow the entry %#x", next, pc))
+			f.Problems |= ProblemEnd
 		}
-		ff, err := t.readFunc(funcoff)
-		if err != nil {
-			f.Problems = append(f.Problems, err.Error())
+		switch {
+		case funcoff >= uint64(len(t.funcdata)) || t.recordSize > uint64(len(t.funcdata))-funcoff:
+			f.Problems |= ProblemRecord
+			continue
+		case funcoff < next:
+			f.Problems |= ProblemOverlap
 			continue
 		}
-		fields[i], read[i] = ff, true
-		if ff.entry != pc {
-			f.Problems = append(f.Problems, fmt.Sprintf("function data entry %#x differs from the table entry", ff.entry))
+		next = funcoff + t.recordSize
+		d := t.funcdata[funcoff:]
+		field := func(k int) uint32 { return t.ByteOrder.Uint32(d[sz0+(k-1)*4:]) }
+		if t.uint(d, sz0) != pc {
+			f.Problems |= ProblemEntry
 		}
-		if ff.hasStartLine && ff.startLine > 0 {
-			f.StartLine = int(ff.startLine)
-		}
-		nameOffs = append(nameOffs, ff.nameOff)
-	}
-	names := cstrings(t.funcnametab, nameOffs)
-	var fileOffs []uint64
-	fileOf := make([]uint64, n)
-	hasFile := make([]bool, n)
-	for i := range funcs {
-		f := &funcs[i]
-		if !read[i] {
-			continue
-		}
-		ff := fields[i]
-		if s, ok := names[ff.nameOff]; ok {
-			f.Name = s
+		if off := uint64(field(1)); off < uint64(len(t.funcnametab)) {
+			f.nameOff, f.HasName = uint32(off), true
+			nameOffs = append(nameOffs, uint32(off))
 		} else {
-			f.Problems = append(f.Problems, fmt.Sprintf("name at %#x is outside the name table or unterminated", ff.nameOff))
+			f.Problems |= ProblemName
+		}
+		if t.Version >= Go120 {
+			if v := int32(field(9)); v > 0 {
+				f.StartLine = v
+			}
+		}
+		if !t.lines {
+			continue
 		}
 		// Linker generated functions such as go:buildid have no line or file table (offset 0).
-		if line, ok, err := t.firstValue(ff.pcln); err != nil {
-			f.Problems = append(f.Problems, "line table: "+err.Error())
+		if line, ok, err := t.firstValue(uint64(field(6))); err != nil {
+			f.Problems |= ProblemLines
 		} else if ok && line > 0 {
-			f.EntryLine = int(line)
+			f.EntryLine = line
 		}
-		fno, ok, err := t.firstValue(ff.pcfile)
+		if !t.files {
+			continue
+		}
+		var cu uint64
+		if t.Version >= Go116 {
+			cu = uint64(field(8))
+		}
+		fno, ok, err := t.firstValue(uint64(field(5)))
 		if err != nil {
-			f.Problems = append(f.Problems, "file table: "+err.Error())
+			f.Problems |= ProblemFiles
 			continue
 		}
 		if !ok {
 			continue
 		}
-		if off, ok, err := t.fileOffset(ff, fno); err != nil {
-			f.Problems = append(f.Problems, err.Error())
+		if off, ok, err := t.fileOffset(cu, fno); err != nil {
+			f.Problems |= ProblemFiles
 		} else if ok {
-			fileOf[i], hasFile[i] = off, true
+			f.fileOff, f.HasFile = off, true
 			fileOffs = append(fileOffs, off)
 		}
 	}
@@ -374,22 +472,28 @@ func (t *Table) FirstFuncs(n int) []Func {
 	if t.Version == Go12 {
 		filetab = t.data
 	}
-	files := cstrings(filetab, fileOffs)
-	for i := range funcs {
-		if !hasFile[i] {
-			continue
+	l.names = newStrIndex(t.funcnametab, nameOffs)
+	l.files = newStrIndex(filetab, fileOffs)
+	for i := range l.Funcs {
+		f := &l.Funcs[i]
+		if f.HasName && !l.names.ok(f.nameOff) {
+			f.HasName = false
+			if l.names.isTooLong(f.nameOff) {
+				f.Problems |= ProblemNameLong
+			} else {
+				f.Problems |= ProblemName
+			}
 		}
-		if s, ok := files[fileOf[i]]; ok {
-			funcs[i].File = s
-		} else {
-			funcs[i].Problems = append(funcs[i].Problems, fmt.Sprintf("file name at %#x is outside the file table or unterminated", fileOf[i]))
+		if f.HasFile && !l.files.ok(f.fileOff) {
+			f.HasFile = false
+			f.Problems |= ProblemFileName
 		}
 	}
-	return funcs
+	return l
 }
 
 // fileOffset maps a file number from the pcfile table to the offset of its name.
-func (t *Table) fileOffset(ff funcFields, fno int32) (uint64, bool, error) {
+func (t *Table) fileOffset(cu uint64, fno int32) (uint32, bool, error) {
 	if t.Version == Go12 {
 		if fno <= 0 {
 			return 0, false, nil
@@ -397,20 +501,20 @@ func (t *Table) fileOffset(ff funcFields, fno int32) (uint64, bool, error) {
 		if uint64(fno) >= t.NFiles {
 			return 0, false, fmt.Errorf("file number %d is outside the file table", fno)
 		}
-		return uint64(t.ByteOrder.Uint32(t.filetab[4*uint64(fno):])), true, nil
+		return t.ByteOrder.Uint32(t.filetab[4*uint64(fno):]), true, nil
 	}
-	if fno < 0 || ff.cuOffset == 0xffffffff {
+	if fno < 0 || cu == 0xffffffff {
 		return 0, false, nil
 	}
-	idx := (ff.cuOffset + uint64(fno)) * 4
+	idx := (cu + uint64(fno)) * 4
 	if idx+4 > uint64(len(t.cutab)) {
-		return 0, false, fmt.Errorf("compilation unit entry %d+%d is outside the table", ff.cuOffset, fno)
+		return 0, false, fmt.Errorf("compilation unit entry %d+%d is outside the table", cu, fno)
 	}
 	off := t.ByteOrder.Uint32(t.cutab[idx:])
 	if off == 0xffffffff {
 		return 0, false, nil
 	}
-	return uint64(off), true, nil
+	return off, true, nil
 }
 
 // firstValue decodes the value a pc-value table gives at the function entry. ok is false when the
@@ -451,45 +555,82 @@ func uvarint32(b []byte) (uint32, int) {
 	return 0, -1
 }
 
-// cstrings resolves NUL-terminated strings at the given offsets of tab. The offsets are visited in
-// ascending order and the search for each terminator resumes from the previous one, so the work is
-// linear in the table size however the offsets overlap. Strings longer than MaxNameLen are left out.
-func cstrings(tab []byte, offs []uint64) map[uint64]string {
-	out, _ := cstringsCounted(tab, offs)
-	return out
+// strIndex holds where each referenced NUL-terminated string of a table ends.
+type strIndex struct {
+	tab  []byte
+	offs []uint32 // sorted, unique
+	ends []uint32 // end of the string at offs[i], or unterminated or tooLong
+	work int      // bytes searched while building, for the tests
 }
 
-// cstringsCounted is cstrings that also returns how many bytes it searched, for the tests.
-func cstringsCounted(tab []byte, offs []uint64) (map[uint64]string, int) {
-	out := make(map[uint64]string, len(offs))
-	scanned := 0
-	if len(offs) == 0 {
-		return out, 0
+const (
+	unterminated = ^uint32(0)
+	tooLong      = ^uint32(0) - 1
+)
+
+// newStrIndex finds the terminator of every referenced string. The offsets are visited in ascending
+// order and the search for each terminator resumes from the previous one, so the work is linear in
+// the table size however the offsets overlap, and the memory is two words per distinct offset.
+func newStrIndex(tab []byte, refs []uint32) strIndex {
+	offs := append([]uint32(nil), refs...)
+	sort.Slice(offs, func(i, j int) bool { return offs[i] < offs[j] })
+	uniq := offs[:0]
+	for i, o := range offs {
+		if i == 0 || o != offs[i-1] {
+			uniq = append(uniq, o)
+		}
 	}
-	sorted := append([]uint64(nil), offs...)
-	sort.Slice(sorted, func(i, j int) bool { return sorted[i] < sorted[j] })
-	s := string(tab)
-	nul := -1 // position of the terminator found for the previous offset
-	for i, off := range sorted {
-		if i > 0 && off == sorted[i-1] {
+	s := strIndex{tab: tab, offs: uniq, ends: make([]uint32, len(uniq))}
+	nul := -1 // terminator found for the previous offset
+	for i, off := range uniq {
+		start := int(off)
+		if start >= len(tab) {
+			s.ends[i] = unterminated
 			continue
 		}
-		if off >= uint64(len(tab)) {
-			break
-		}
-		start := int(off)
 		if nul < start {
 			k := bytes.IndexByte(tab[start:], 0)
 			if k < 0 {
-				scanned += len(tab) - start
-				break // no terminator up to the end of the table, for this and every later offset
+				s.work += len(tab) - start
+				for j := i; j < len(uniq); j++ {
+					s.ends[j] = unterminated // and so is every later offset
+				}
+				break
 			}
-			scanned += k + 1
+			s.work += k + 1
 			nul = start + k
 		}
-		if nul-start <= MaxNameLen {
-			out[off] = s[start:nul]
+		if nul-start > limits.MaxNameLen {
+			s.ends[i] = tooLong
+		} else {
+			s.ends[i] = uint32(nul)
 		}
 	}
-	return out, scanned
+	return s
+}
+
+func (s *strIndex) find(off uint32) int {
+	i := sort.Search(len(s.offs), func(i int) bool { return s.offs[i] >= off })
+	if i < len(s.offs) && s.offs[i] == off {
+		return i
+	}
+	return -1
+}
+
+func (s *strIndex) ok(off uint32) bool {
+	i := s.find(off)
+	return i >= 0 && s.ends[i] < tooLong
+}
+
+func (s *strIndex) isTooLong(off uint32) bool {
+	i := s.find(off)
+	return i >= 0 && s.ends[i] == tooLong
+}
+
+func (s *strIndex) get(off uint32) []byte {
+	i := s.find(off)
+	if i < 0 || s.ends[i] >= tooLong {
+		return nil
+	}
+	return s.tab[off:s.ends[i]]
 }

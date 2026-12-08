@@ -2,7 +2,7 @@
 //
 //	go-inspect info  [--json] FILE
 //	go-inspect funcs [--json] FILE
-//	go-inspect names [--base ADDRESS|ghidra] FILE
+//	go-inspect names [--base ADDRESS|ghidra] [--allow-inferred-addresses] FILE
 //
 // info prints the container (format, architecture, image base), the compiler version, the module,
 // its dependencies and build settings, and where the function table is. funcs lists every function
@@ -28,21 +28,28 @@ import (
 const usage = `usage:
   go-inspect info  [--json] FILE
   go-inspect funcs [--json] FILE
-  go-inspect names [--base ADDRESS|ghidra] FILE
+  go-inspect names [--base ADDRESS|ghidra] [--allow-inferred-addresses] FILE
 
 info   compiler version, module, dependencies, build settings and where the Go tables are
 funcs  every function of the Go function table, with addresses, bounds, package, file and line
 names  "0xADDRESS name" lines for ApplyNames.java at the link-time addresses. --base moves them to
-       the image base a disassembler used, and --base ghidra to the one Ghidra picks by default
+       the image base a disassembler used, and --base ghidra to the one Ghidra picks by default.
+       It refuses addresses based on an inferred text start unless --allow-inferred-addresses
+
+Exit status 0 on success, 1 when the file has no Go function table, 2 for usage errors, 3 when
+the file can't be read, and 4 when the output is withheld (inferred or overflowing addresses, or
+an output larger than its budget).
 `
 
 // Exit codes. A file without a Go function table is not an error for info, but funcs and names have
-// nothing to print.
+// nothing to print. exitRefused means the output was withheld, because the addresses can't be
+// established safely, an address would overflow, or the output would exceed its budget.
 const (
 	exitOK      = 0
 	exitNoTable = 1
 	exitUsage   = 2
 	exitFile    = 3
+	exitRefused = 4
 )
 
 func main() {
@@ -62,6 +69,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	fs.SetOutput(stderr)
 	jsonOut := fs.Bool("json", false, "write JSON")
 	base := fs.String("base", "", "image base the addresses of names are rebased to (hexadecimal, or ghidra)")
+	allowInferred := fs.Bool("allow-inferred-addresses", false, "let names write addresses based on an inferred text start")
 	switch cmd {
 	case "info", "funcs", "names":
 	default:
@@ -75,13 +83,22 @@ func run(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "go-inspect %s: expected one FILE\n%s", cmd, usage)
 		return exitUsage
 	}
-	if cmd != "names" && *base != "" {
-		fmt.Fprintf(stderr, "go-inspect %s: --base only applies to names\n", cmd)
+	if cmd != "names" && (*base != "" || *allowInferred) {
+		fmt.Fprintf(stderr, "go-inspect %s: --base and --allow-inferred-addresses only apply to names\n", cmd)
 		return exitUsage
 	}
 	if cmd == "names" && *jsonOut {
 		fmt.Fprintln(stderr, "go-inspect names: the output is always in the ApplyNames.java format, and funcs --json writes JSON")
 		return exitUsage
+	}
+	var target uint64
+	if cmd == "names" && *base != "" && *base != "ghidra" {
+		v, err := strconv.ParseUint(strings.TrimPrefix(strings.ToLower(*base), "0x"), 16, 64)
+		if err != nil {
+			fmt.Fprintf(stderr, "go-inspect names: --base %q is neither a hexadecimal address nor ghidra\n", safe(*base))
+			return exitUsage
+		}
+		target = v
 	}
 	path := fs.Arg(0)
 	res, digest, err := analyzeFile(path)
@@ -89,68 +106,67 @@ func run(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "go-inspect: %s: %s\n", safe(path), safe(err.Error()))
 		return exitFile
 	}
-	switch cmd {
-	case "info":
+	if cmd == "info" {
 		if *jsonOut {
 			err = writeJSON(stdout, infoJSON(path, digest, res))
 		} else {
 			err = writeInfo(stdout, path, digest, res)
 		}
 		if err != nil {
-			fmt.Fprintf(stderr, "go-inspect: %v\n", err)
+			fmt.Fprintf(stderr, "go-inspect: %s\n", safe(err.Error()))
 			return exitFile
 		}
 		return exitOK
-	case "funcs":
-		if res.Table == nil {
-			fmt.Fprintf(stderr, "go-inspect: %s: %s\n", safe(path), safe(res.TableError))
-			return exitNoTable
-		}
-		funcs := res.Functions()
+	}
+	if res.Table == nil {
+		fmt.Fprintf(stderr, "go-inspect: %s: %s\n", safe(path), safe(res.TableError))
+		return exitNoTable
+	}
+	funcs := res.Functions()
+	if cmd == "funcs" {
 		if *jsonOut {
-			err = writeJSON(stdout, funcsJSON(path, digest, res, funcs))
+			err = writeFuncsJSON(stdout, path, digest, res, funcs)
 		} else {
 			err = writeFuncs(stdout, res, funcs)
 		}
 		if err != nil {
-			fmt.Fprintf(stderr, "go-inspect: %v\n", err)
-			return exitFile
-		}
-		return exitOK
-	default: // names
-		if res.Table == nil {
-			fmt.Fprintf(stderr, "go-inspect: %s: %s\n", safe(path), safe(res.TableError))
-			return exitNoTable
-		}
-		if !res.TextStartKnown() {
-			fmt.Fprintf(stderr, "go-inspect: %s: the text start is unknown, so the functions have no addresses\n", safe(path))
-			return exitNoTable
-		}
-		target := res.File.ImageBase
-		if *base == "ghidra" {
-			target = res.File.GhidraImageBase()
-		} else if *base != "" {
-			v, err := strconv.ParseUint(strings.TrimPrefix(strings.ToLower(*base), "0x"), 16, 64)
-			if err != nil {
-				fmt.Fprintf(stderr, "go-inspect names: --base %q is neither a hexadecimal address nor ghidra\n", *base)
-				return exitUsage
-			}
-			target = v
-		}
-		if *base == "" && res.File.GhidraImageBase() != res.File.ImageBase {
-			fmt.Fprintf(stderr, "go-inspect: the file is linked at %#x and Ghidra loads it at %#x by default; pass --base ghidra for Ghidra\n",
-				res.File.ImageBase, res.File.GhidraImageBase())
-		}
-		n, skipped, err := writeNames(stdout, res, res.Functions(), target)
-		if err != nil {
-			fmt.Fprintf(stderr, "go-inspect: %v\n", err)
-			return exitFile
-		}
-		if skipped > 0 {
-			fmt.Fprintf(stderr, "go-inspect: %d of %d functions have no usable name and were left out\n", skipped, n+skipped)
+			fmt.Fprintf(stderr, "go-inspect: %s: %s\n", safe(path), safe(err.Error()))
+			return exitRefused
 		}
 		return exitOK
 	}
+	// names
+	switch {
+	case !res.AddressesKnown():
+		fmt.Fprintf(stderr, "go-inspect: %s: the text start is unknown, so the functions have no addresses\n", safe(path))
+		return exitRefused
+	case !res.AddressesConfirmed() && !*allowInferred:
+		fmt.Fprintf(stderr, "go-inspect: %s: refusing to write names, because the text start is inferred (%s) and every address may be shifted. "+
+			"Pass --allow-inferred-addresses to write them anyway\n", safe(path), safe(res.TextStart.Source))
+		return exitRefused
+	case !res.AddressesConfirmed():
+		fmt.Fprintf(stderr, "go-inspect: WARNING: the addresses below are relative to an inferred text start (%s) and may all be shifted. "+
+			"Check a few of them against the disassembly before applying the names\n", safe(res.TextStart.Source))
+	}
+	switch *base {
+	case "ghidra":
+		target = res.File.GhidraImageBase()
+	case "":
+		target = res.File.ImageBase
+		if res.File.GhidraImageBase() != res.File.ImageBase {
+			fmt.Fprintf(stderr, "go-inspect: the file is linked at %#x and Ghidra loads it at %#x by default, so pass --base ghidra for Ghidra\n",
+				res.File.ImageBase, res.File.GhidraImageBase())
+		}
+	}
+	n, skipped, err := writeNames(stdout, res, funcs, target)
+	if err != nil {
+		fmt.Fprintf(stderr, "go-inspect: %s: %s\n", safe(path), safe(err.Error()))
+		return exitRefused
+	}
+	if skipped > 0 {
+		fmt.Fprintf(stderr, "go-inspect: %d of %d functions have no usable name and were left out\n", skipped, n+skipped)
+	}
+	return exitOK
 }
 
 func analyzeFile(path string) (*inspect.Result, string, error) {

@@ -193,3 +193,95 @@ func TestTextOutputEscapes(t *testing.T) {
 		t.Errorf("safe = %q", got)
 	}
 }
+
+// zeroModulePointer removes the pointer from the moduledata of the cgo fixture to its table, which
+// leaves the text start to be inferred from the .text section (the reproduction of the review).
+func zeroModulePointer(t *testing.T) string {
+	t.Helper()
+	path := fixture(t, "go1.26.11-linux-amd64-cgo-strip")
+	b, _ := os.ReadFile(path)
+	res, _, err := analyzeFile(path)
+	if err != nil || res.Module == nil {
+		t.Fatalf("no moduledata: %v", err)
+	}
+	off, _ := res.File.Offset(res.Module.VA)
+	copy(b[off:off+8], make([]byte, 8))
+	os.WriteFile(path, b, 0o644)
+	return path
+}
+
+func TestNamesRefuseInferredAddresses(t *testing.T) {
+	path := zeroModulePointer(t)
+	code, out, stderr := cli("names", "--base", "ghidra", path)
+	if code != exitRefused || out != "" || !strings.Contains(stderr, "inferred") {
+		t.Fatalf("exit %d, %d bytes out, stderr %q", code, len(out), stderr)
+	}
+	code, out, stderr = cli("names", "--allow-inferred-addresses", path)
+	if code != exitOK || out == "" || !strings.Contains(stderr, "WARNING") {
+		t.Fatalf("exit %d, %d bytes out, stderr %q", code, len(out), stderr)
+	}
+	_, info, _ := cli("info", "--json", path)
+	if !strings.Contains(info, `"addresses": "inferred"`) {
+		t.Errorf("info does not mark the addresses as inferred")
+	}
+	_, funcs, _ := cli("funcs", "--json", path)
+	if !strings.Contains(funcs, `"addresses": "inferred"`) {
+		t.Errorf("funcs does not mark the addresses as inferred")
+	}
+	_, text, _ := cli("funcs", path)
+	if !strings.HasPrefix(text, "# warning: the addresses are relative to an inferred text start") {
+		t.Errorf("funcs text starts with %q", text[:80])
+	}
+}
+
+func TestNamesRebaseOverflow(t *testing.T) {
+	path := fixture(t, "go1.26.11-linux-amd64-cgo-strip")
+	for _, base := range []string{"ffffffffffffffff", "0xffffffffffff0000"} {
+		code, out, stderr := cli("names", "--base", base, path)
+		if code != exitRefused || out != "" || !strings.Contains(stderr, "overflow") {
+			t.Errorf("--base %s: exit %d, %d bytes out, stderr %q", base, code, len(out), stderr)
+		}
+	}
+	if code, _, _ := cli("names", "--base", "0", path); code != exitOK {
+		t.Errorf("--base 0 refused")
+	}
+	if code, _, _ := cli("funcs", "--allow-inferred-addresses", path); code != exitUsage {
+		t.Errorf("--allow-inferred-addresses accepted by funcs")
+	}
+}
+
+// The JSON listing is written record by record and stays valid JSON.
+func TestFuncsJSONStreamed(t *testing.T) {
+	path := fixture(t, "go1.27.4-windows-amd64-strip.exe")
+	_, out, _ := cli("funcs", "--json", path)
+	var v struct {
+		Addresses string
+		Functions []map[string]any
+	}
+	if err := json.Unmarshal([]byte(out), &v); err != nil {
+		t.Fatal(err)
+	}
+	_, info, _ := cli("info", "--json", path)
+	var i struct{ Pclntab struct{ Functions int } }
+	json.Unmarshal([]byte(info), &i)
+	if v.Addresses != "confirmed" || len(v.Functions) != i.Pclntab.Functions {
+		t.Errorf("addresses %q, %d functions of %d", v.Addresses, len(v.Functions), i.Pclntab.Functions)
+	}
+}
+
+func TestRebase(t *testing.T) {
+	for _, c := range []struct {
+		va, base, target, want uint64
+		ok                     bool
+	}{
+		{0x401000, 0x400000, 0x100000, 0x101000, true},
+		{0x401000, 0x400000, 0, 0x1000, true},
+		{0x3ff000, 0x400000, 0, 0, false},
+		{0x401000, 0x400000, ^uint64(0), 0, false},
+	} {
+		got, ok := rebase(c.va, c.base, c.target)
+		if ok != c.ok || (ok && got != c.want) {
+			t.Errorf("rebase(%#x, %#x, %#x) = %#x, %v", c.va, c.base, c.target, got, ok)
+		}
+	}
+}

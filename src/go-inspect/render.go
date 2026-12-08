@@ -2,17 +2,20 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
+	"math/bits"
 	"runtime/debug"
 	"strings"
 	"unicode"
 	"unicode/utf8"
 
 	"github.com/eduardoghi/reverse-engineering-skills/src/go-inspect/internal/inspect"
+	"github.com/eduardoghi/reverse-engineering-skills/src/go-inspect/internal/limits"
 )
 
 // schemaVersion changes when a JSON field changes meaning or is removed.
@@ -153,12 +156,21 @@ type infoOut struct {
 	PclntabError   string           `json:"pclntab_error,omitempty"`
 	Moduledata     *moduledataJSON  `json:"moduledata"`
 	TextStart      *inspect.Sourced `json:"text_start"`
+	Addresses      string           `json:"addresses"`
+	Resources      resourcesJSON    `json:"resources"`
 	Warnings       []string         `json:"warnings"`
+}
+
+// resourcesJSON reports the read budget of the file and how much of it the analysis used.
+type resourcesJSON struct {
+	ReadBudget uint64 `json:"read_budget"`
+	BytesRead  uint64 `json:"bytes_read"`
 }
 
 func infoJSON(path, digest string, res *inspect.Result) infoOut {
 	out := infoOut{Schema: schemaVersion, File: fileInfo(path, digest, res), GoVersion: res.GoVersion,
-		BuildInfoError: res.BuildError, PclntabError: res.TableError, TextStart: res.TextStart, Warnings: res.Warnings}
+		BuildInfoError: res.BuildError, PclntabError: res.TableError, TextStart: res.TextStart, Warnings: res.Warnings,
+		Addresses: addressBasis(res), Resources: resourcesJSON{res.File.Budget().Total(), res.File.Budget().Used()}}
 	if out.Warnings == nil {
 		out.Warnings = []string{}
 	}
@@ -278,96 +290,165 @@ func yesNo(b bool, yes, no string) string {
 }
 
 type funcJSON struct {
-	VA         string   `json:"va"`
-	RVA        string   `json:"rva"`
+	VA         *string  `json:"va"`
+	RVA        *string  `json:"rva"`
 	FileOffset *string  `json:"file_offset"`
 	End        *string  `json:"end"`
 	Size       *uint64  `json:"size"`
-	Name       string   `json:"name"`
+	Name       *string  `json:"name"`
 	Package    string   `json:"package"`
-	File       string   `json:"file"`
+	File       *string  `json:"file"`
 	EntryLine  int      `json:"entry_line"`
 	StartLine  int      `json:"start_line"`
 	Problems   []string `json:"problems,omitempty"`
 }
 
-type funcsOut struct {
+// funcsHead is the part of the funcs output before the function list. The list is written one
+// record at a time after it, so the output is never held in memory as a whole.
+type funcsHead struct {
 	Schema       int               `json:"schema"`
 	File         fileJSON          `json:"file"`
 	TextStart    *inspect.Sourced  `json:"text_start"`
+	Addresses    string            `json:"addresses"`
 	FieldSources map[string]string `json:"field_sources"`
 	Warnings     []string          `json:"warnings"`
-	Functions    []funcJSON        `json:"functions"`
 }
 
 // fieldSources documents, once per output, where each function field comes from.
 var fieldSources = map[string]string{
-	"va":          "function table entry plus the text start for Go 1.18 and later",
-	"rva":         "va minus file.image_base",
+	"va":          "function table entry plus the text start for Go 1.18 and later, null when the text start is unknown. The addresses field says whether the text start is confirmed or inferred",
+	"rva":         "va minus file.image_base, null below the image base",
 	"file_offset": "va mapped through the loadable regions of the container, null when no file bytes back it",
 	"end":         "entry of the next function in the table, so it includes alignment padding. Null when the table gives no larger entry",
 	"size":        "end minus va",
-	"name":        "function name table",
+	"name":        "function name table, null when unreadable",
 	"package":     "inferred from the name with the rules of debug/gosym, and empty for compiler generated names",
-	"file":        "file table, for the entry instruction",
+	"file":        "file table, for the entry instruction, null when unknown",
 	"entry_line":  "line table at the entry instruction, 0 when unknown",
 	"start_line":  "startLine field of the function data (Go 1.20 and later), 0 when absent",
 }
 
-func funcsJSON(path, digest string, res *inspect.Result, funcs []inspect.Function) funcsOut {
-	out := funcsOut{Schema: schemaVersion, File: fileInfo(path, digest, res), TextStart: res.TextStart,
-		FieldSources: fieldSources, Warnings: res.Warnings, Functions: make([]funcJSON, 0, len(funcs))}
-	if out.Warnings == nil {
-		out.Warnings = []string{}
+// addressBasis says how far the function addresses can be trusted.
+func addressBasis(res *inspect.Result) string {
+	switch {
+	case res.AddressesConfirmed():
+		return "confirmed"
+	case res.AddressesKnown():
+		return "inferred"
 	}
-	known := res.TextStartKnown()
-	for _, fn := range funcs {
-		j := funcJSON{VA: hexAddr(fn.VA), RVA: hexAddr(fn.RVA), Name: fn.Name, Package: fn.Package, File: fn.File,
-			EntryLine: fn.EntryLine, StartLine: fn.StartLine, Problems: fn.Problems}
-		if !known {
-			j.VA, j.RVA = "", ""
-		}
-		if fn.HasFileOffset {
-			s := hexAddr(fn.FileOffset)
-			j.FileOffset = &s
-		}
-		if fn.End != 0 && known {
-			s := hexAddr(fn.End)
-			size := fn.End - fn.VA
-			j.End, j.Size = &s, &size
-		}
-		out.Functions = append(out.Functions, j)
-	}
-	return out
+	return "unknown"
 }
 
-func writeFuncs(w io.Writer, res *inspect.Result, funcs []inspect.Function) error {
+func strPtr(s string) *string { return &s }
+
+func bytesPtr(b []byte) *string {
+	if b == nil {
+		return nil
+	}
+	s := string(b)
+	return &s
+}
+
+func funcRecord(fn inspect.Function) funcJSON {
+	j := funcJSON{Name: bytesPtr(fn.Name), Package: fn.Package, File: bytesPtr(fn.File), EntryLine: fn.EntryLine,
+		StartLine: fn.StartLine, Problems: fn.Problems}
+	if fn.HasVA {
+		j.VA = strPtr(hexAddr(fn.VA))
+	}
+	if fn.HasRVA {
+		j.RVA = strPtr(hexAddr(fn.RVA))
+	}
+	if fn.HasFileOffset {
+		j.FileOffset = strPtr(hexAddr(fn.FileOffset))
+	}
+	if fn.HasEnd {
+		size := fn.End - fn.VA
+		j.End, j.Size = strPtr(hexAddr(fn.End)), &size
+	}
+	return j
+}
+
+// checkOutput refuses a listing whose names and paths would exceed the output budget, before any of
+// it is written, so that names referenced again and again can't multiply the output.
+func checkOutput(res *inspect.Result, fs *inspect.Functions) error {
+	if n, max := fs.TextBytes(), limits.OutputBudget(res.Pclntab.Size); n > max {
+		return fmt.Errorf("the listing would write %d bytes of names and paths, more than the %d bytes allowed for a %d-byte table", n, max, res.Pclntab.Size)
+	}
+	return nil
+}
+
+func writeFuncsJSON(w io.Writer, path, digest string, res *inspect.Result, fs *inspect.Functions) error {
+	if err := checkOutput(res, fs); err != nil {
+		return err
+	}
 	bw := bufio.NewWriter(w)
-	known := res.TextStartKnown()
-	if !known {
+	head := funcsHead{Schema: schemaVersion, File: fileInfo(path, digest, res), TextStart: res.TextStart,
+		Addresses: addressBasis(res), FieldSources: fieldSources, Warnings: res.Warnings}
+	if head.Warnings == nil {
+		head.Warnings = []string{}
+	}
+	b, err := json.MarshalIndent(head, "", "  ")
+	if err != nil {
+		return err
+	}
+	bw.Write(b[:len(b)-2]) // drop the closing "\n}" to append the list
+	bw.WriteString(",\n  \"functions\": [")
+	for i := 0; i < fs.Len(); i++ {
+		if i > 0 {
+			bw.WriteString(",")
+		}
+		bw.WriteString("\n    ")
+		var rec bytes.Buffer
+		e := json.NewEncoder(&rec)
+		e.SetEscapeHTML(false)
+		if err := e.Encode(funcRecord(fs.At(i))); err != nil {
+			return err
+		}
+		bw.Write(bytes.TrimRight(rec.Bytes(), "\n"))
+	}
+	bw.WriteString("\n  ]\n}\n")
+	return bw.Flush()
+}
+
+func writeFuncs(w io.Writer, res *inspect.Result, fs *inspect.Functions) error {
+	if err := checkOutput(res, fs); err != nil {
+		return err
+	}
+	bw := bufio.NewWriter(w)
+	switch addressBasis(res) {
+	case "inferred":
+		fmt.Fprintf(bw, "# warning: the addresses are relative to an inferred text start (%s)\n", safe(res.TextStart.Source))
+	case "unknown":
 		fmt.Fprintln(bw, "# text start unknown, so the first column is an offset from the start of the text")
 	}
 	for _, warn := range res.Warnings {
 		fmt.Fprintf(bw, "# warning: %s\n", safe(warn))
 	}
-	for _, fn := range funcs {
+	for i := 0; i < fs.Len(); i++ {
+		fn := fs.At(i)
 		size := "?"
-		if fn.End != 0 {
+		if fn.HasEnd {
 			size = fmt.Sprint(fn.End - fn.VA)
 		}
-		loc := fn.File
+		loc := string(fn.File)
 		if line := fn.StartLine; line > 0 {
 			loc += fmt.Sprintf(":%d", line)
 		} else if fn.EntryLine > 0 {
 			loc += fmt.Sprintf(":%d", fn.EntryLine)
 		}
-		name := fn.Name
-		if name == "" {
+		name := string(fn.Name)
+		if fn.Name == nil {
 			name = "?"
 		}
-		fmt.Fprintf(bw, "%#x\t%s\t%s\t%s", fn.VA, size, safe(name), safe(loc))
+		addr := "?"
+		if fn.HasVA {
+			addr = hexAddr(fn.VA)
+		} else if !res.AddressesKnown() {
+			addr = "+" + hexAddr(fs.Entry(i))
+		}
+		fmt.Fprintf(bw, "%s\t%s\t%s\t%s", addr, size, safe(name), safe(loc))
 		if len(fn.Problems) > 0 {
-			fmt.Fprintf(bw, "\t[%s]", safe(strings.Join(fn.Problems, "; ")))
+			fmt.Fprintf(bw, "\t[%s]", safe(strings.Join(fn.Problems, ", ")))
 		}
 		fmt.Fprintln(bw)
 	}
@@ -385,18 +466,45 @@ func ghidraName(name string) string {
 	}, name)
 }
 
-// writeNames writes "0xADDRESS name" lines. Addresses are moved from the image base of the file to
-// target, the image base the disassembler used.
-func writeNames(w io.Writer, res *inspect.Result, funcs []inspect.Function, target uint64) (written, skipped int, err error) {
-	bw := bufio.NewWriter(w)
+// rebase moves va from the image base of the file to target, failing on overflow and underflow.
+func rebase(va, imageBase, target uint64) (uint64, bool) {
+	if va < imageBase {
+		return 0, false
+	}
+	v, carry := bits.Add64(va-imageBase, target, 0)
+	return v, carry == 0
+}
+
+// writeNames writes "0xADDRESS name" lines, with addresses moved from the image base of the file to
+// target. Every address is checked before the first line is written, so the output is complete or
+// absent.
+func writeNames(w io.Writer, res *inspect.Result, fs *inspect.Functions, target uint64) (written, skipped int, err error) {
+	if err := checkOutput(res, fs); err != nil {
+		return 0, 0, err
+	}
 	imageBase := res.File.ImageBase
-	for _, fn := range funcs {
-		if fn.Name == "" {
+	for i := 0; i < fs.Len(); i++ {
+		fn := fs.At(i)
+		if fn.Name == nil {
+			continue
+		}
+		if !fn.HasVA {
+			return 0, 0, fmt.Errorf("function %d (%s) has no address", i, safe(string(fn.Name)))
+		}
+		if _, ok := rebase(fn.VA, imageBase, target); !ok {
+			return 0, 0, fmt.Errorf("function %s at %#x can't be moved from image base %#x to %#x without overflow",
+				safe(string(fn.Name)), fn.VA, imageBase, target)
+		}
+	}
+	bw := bufio.NewWriter(w)
+	for i := 0; i < fs.Len(); i++ {
+		fn := fs.At(i)
+		if fn.Name == nil {
 			skipped++
 			continue
 		}
-		addr := fn.VA - imageBase + target
-		fmt.Fprintf(bw, "%#x %s\n", addr, ghidraName(fn.Name))
+		addr, _ := rebase(fn.VA, imageBase, target)
+		fmt.Fprintf(bw, "%#x %s\n", addr, ghidraName(string(fn.Name)))
 		written++
 	}
 	return written, skipped, bw.Flush()
