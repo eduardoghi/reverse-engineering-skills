@@ -266,3 +266,42 @@ func TestMachOSecondSymtab(t *testing.T) {
 		t.Fatalf("err = %v", err)
 	}
 }
+
+// A second LC_DYSYMTAB is refused like a second LC_SYMTAB (the review's duplicate-dysymtab).
+func TestMachOSecondDysymtab(t *testing.T) {
+	src := append([]byte(nil), fixtureFiles(t)["go1.27.4-darwin-arm64-strip"]...)
+	order := binary.LittleEndian
+	ncmds := order.Uint32(src[16:])
+	type command struct{ off, cmd, size uint32 }
+	var cmds []command
+	for i, off := uint32(0), uint32(32); i < ncmds; i++ {
+		c := command{off, order.Uint32(src[off:]), order.Uint32(src[off+4:])}
+		cmds = append(cmds, c)
+		off += c.size
+	}
+	var dysym []byte
+	for _, c := range cmds {
+		if c.cmd == uint32(macho.LoadCmdDysymtab) {
+			dysym = append([]byte(nil), src[c.off:c.off+80]...)
+		}
+	}
+	if dysym == nil {
+		t.Fatal("no LC_DYSYMTAB")
+	}
+	replaced := false
+	for _, c := range cmds {
+		if c.cmd != uint32(macho.LoadCmdDysymtab) && c.cmd != uint32(macho.LoadCmdSymtab) && c.size >= 80 {
+			copy(src[c.off:], dysym)
+			order.PutUint32(src[c.off+4:], c.size)
+			replaced = true
+			break
+		}
+	}
+	if !replaced {
+		t.Fatal("no command to replace")
+	}
+	_, err := Open(bytes.NewReader(src), int64(len(src)), budgetFor(len(src)))
+	if err == nil || !strings.Contains(err.Error(), "more than one LC_DYSYMTAB") {
+		t.Fatalf("err = %v", err)
+	}
+}
