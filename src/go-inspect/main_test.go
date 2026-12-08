@@ -175,3 +175,21 @@ func TestExitCodes(t *testing.T) {
 		t.Errorf("info without a table:\n%s", out)
 	}
 }
+
+// Names and paths from the file can't put terminal control sequences or extra lines in text output.
+func TestTextOutputEscapes(t *testing.T) {
+	path := fixture(t, "go1.20.14-linux-386-strip")
+	b, _ := os.ReadFile(path)
+	b = bytes.Replace(b, []byte("main.describe\x00"), []byte("main.\x1b[2J\nx\xffb\x00") /* same length */, 1)
+	os.WriteFile(path, b, 0o644)
+	_, out, _ := cli("funcs", path)
+	if strings.ContainsAny(out, "\x1b\xff") {
+		t.Fatalf("raw control bytes in the output")
+	}
+	if !strings.Contains(out, `main.\x1b[2J\x0ax\xffb`) {
+		t.Errorf("escaped name missing:\n%s", out[:200])
+	}
+	if got := safe("C:\\Go\\src\u202e.go"); got != `C:\Go\src\u202e.go` {
+		t.Errorf("safe = %q", got)
+	}
+}

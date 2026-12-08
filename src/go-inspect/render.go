@@ -10,6 +10,7 @@ import (
 	"runtime/debug"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/eduardoghi/reverse-engineering-skills/src/go-inspect/internal/inspect"
 )
@@ -23,6 +24,39 @@ func sha256File(r io.Reader) (string, error) {
 		return "", err
 	}
 	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// safe escapes what a terminal could interpret in a string taken from the file, so that a hostile
+// name can't move the cursor, change colours or forge lines. Control, format and other non-printable
+// characters and bytes that are not UTF-8 become \xNN or \uNNNN. JSON output needs no such step,
+// because encoding/json escapes control characters itself.
+func safe(s string) string {
+	clean := true
+	for _, r := range s {
+		if r == utf8.RuneError || !unicode.IsPrint(r) {
+			clean = false
+			break
+		}
+	}
+	if clean {
+		return s
+	}
+	var b strings.Builder
+	for i := 0; i < len(s); {
+		r, size := utf8.DecodeRuneInString(s[i:])
+		switch {
+		case r == utf8.RuneError && size <= 1:
+			fmt.Fprintf(&b, "\\x%02x", s[i])
+		case !unicode.IsPrint(r) && r < 0x100:
+			fmt.Fprintf(&b, "\\x%02x", r)
+		case !unicode.IsPrint(r):
+			fmt.Fprintf(&b, "\\u%04x", r)
+		default:
+			b.WriteString(s[i : i+size])
+		}
+		i += size
+	}
+	return b.String()
 }
 
 // hexAddr writes addresses as strings, so that 64-bit values survive JSON readers that use doubles.
@@ -159,9 +193,9 @@ func writeInfo(w io.Writer, path, digest string, res *inspect.Result) error {
 	bw := bufio.NewWriter(w)
 	o := infoJSON(path, digest, res)
 	f := o.File
-	fmt.Fprintf(bw, "file         %s\n", f.Path)
+	fmt.Fprintf(bw, "file         %s\n", safe(f.Path))
 	fmt.Fprintf(bw, "sha256       %s\n", f.SHA256)
-	fmt.Fprintf(bw, "format       %s %s (%s, %d-bit, %s)\n", f.Format, f.Type, f.Arch, f.PointerSize*8, f.ByteOrder)
+	fmt.Fprintf(bw, "format       %s %s (%s, %d-bit, %s)\n", f.Format, safe(f.Type), safe(f.Arch), f.PointerSize*8, f.ByteOrder)
 	fmt.Fprintf(bw, "image base   %s (%s)\n", f.ImageBase, f.ImageBaseSource)
 	if f.GhidraImageBase != f.ImageBase {
 		fmt.Fprintf(bw, "ghidra base  %s (Ghidra's ELF loader moves images linked at 0, see names --base ghidra)\n", f.GhidraImageBase)
@@ -173,7 +207,7 @@ func writeInfo(w io.Writer, path, digest string, res *inspect.Result) error {
 	}
 	fmt.Fprintf(bw, "symbols      %s\n", yesNo(f.HasSymbolTable, "symbol table present", "no symbol table"))
 	if v := o.GoVersion; v != nil {
-		fmt.Fprintf(bw, "go version   %s (%s)\n", v.Value, describe(v))
+		fmt.Fprintf(bw, "go version   %s (%s)\n", safe(v.Value), safe(describe(v)))
 	} else {
 		fmt.Fprintf(bw, "go version   unknown\n")
 	}
@@ -183,20 +217,20 @@ func writeInfo(w io.Writer, path, digest string, res *inspect.Result) error {
 			off = ", file offset " + p.FileOffset
 		}
 		fmt.Fprintf(bw, "pclntab      %s%s, magic %s (Go %s), %d functions, %d files (%s)\n",
-			p.VA, off, p.Magic, p.GoRange, p.Functions, p.Files, p.Source)
+			p.VA, off, p.Magic, p.GoRange, p.Functions, p.Files, safe(p.Source))
 	} else {
-		fmt.Fprintf(bw, "pclntab      none (%s)\n", o.PclntabError)
+		fmt.Fprintf(bw, "pclntab      none (%s)\n", safe(o.PclntabError))
 	}
 	if t := o.TextStart; t != nil && t.Value == "" {
-		fmt.Fprintf(bw, "text start   not needed, %s\n", t.Source)
+		fmt.Fprintf(bw, "text start   not needed, %s\n", safe(t.Source))
 	} else if t != nil {
-		fmt.Fprintf(bw, "text start   %s (%s)\n", t.Value, describe(t))
+		fmt.Fprintf(bw, "text start   %s (%s)\n", t.Value, safe(describe(t)))
 	}
 	if m := o.Moduledata; m != nil {
-		fmt.Fprintf(bw, "moduledata   %s, text %s-%s (%s)\n", m.VA, m.Text, m.Etext, m.Source)
+		fmt.Fprintf(bw, "moduledata   %s, text %s-%s (%s)\n", m.VA, m.Text, m.Etext, safe(m.Source))
 	}
 	if b := o.BuildInfo; b != nil {
-		fmt.Fprintf(bw, "path         %s\n", b.Path)
+		fmt.Fprintf(bw, "path         %s\n", safe(b.Path))
 		if b.Main != nil {
 			fmt.Fprintf(bw, "main module  %s\n", moduleLine(b.Main))
 		}
@@ -204,24 +238,24 @@ func writeInfo(w io.Writer, path, digest string, res *inspect.Result) error {
 			fmt.Fprintf(bw, "dep          %s\n", moduleLine(d))
 		}
 		for _, s := range b.Settings {
-			fmt.Fprintf(bw, "build        %s=%s\n", s.Key, s.Value)
+			fmt.Fprintf(bw, "build        %s=%s\n", safe(s.Key), safe(s.Value))
 		}
 	} else {
-		fmt.Fprintf(bw, "build info   none (%s)\n", o.BuildInfoError)
+		fmt.Fprintf(bw, "build info   none (%s)\n", safe(o.BuildInfoError))
 	}
 	for _, warn := range o.Warnings {
-		fmt.Fprintf(bw, "warning      %s\n", warn)
+		fmt.Fprintf(bw, "warning      %s\n", safe(warn))
 	}
 	return bw.Flush()
 }
 
 func moduleLine(m *moduleJSON) string {
-	s := m.Path
+	s := safe(m.Path)
 	if m.Version != "" {
-		s += " " + m.Version
+		s += " " + safe(m.Version)
 	}
 	if m.Sum != "" {
-		s += " " + m.Sum
+		s += " " + safe(m.Sum)
 	}
 	if m.Replace != nil {
 		s += " => " + moduleLine(m.Replace)
@@ -314,7 +348,7 @@ func writeFuncs(w io.Writer, res *inspect.Result, funcs []inspect.Function) erro
 		fmt.Fprintln(bw, "# text start unknown, so the first column is an offset from the start of the text")
 	}
 	for _, warn := range res.Warnings {
-		fmt.Fprintf(bw, "# warning: %s\n", warn)
+		fmt.Fprintf(bw, "# warning: %s\n", safe(warn))
 	}
 	for _, fn := range funcs {
 		size := "?"
@@ -331,9 +365,9 @@ func writeFuncs(w io.Writer, res *inspect.Result, funcs []inspect.Function) erro
 		if name == "" {
 			name = "?"
 		}
-		fmt.Fprintf(bw, "%#x\t%s\t%s\t%s", fn.VA, size, name, loc)
+		fmt.Fprintf(bw, "%#x\t%s\t%s\t%s", fn.VA, size, safe(name), safe(loc))
 		if len(fn.Problems) > 0 {
-			fmt.Fprintf(bw, "\t[%s]", strings.Join(fn.Problems, "; "))
+			fmt.Fprintf(bw, "\t[%s]", safe(strings.Join(fn.Problems, "; ")))
 		}
 		fmt.Fprintln(bw)
 	}

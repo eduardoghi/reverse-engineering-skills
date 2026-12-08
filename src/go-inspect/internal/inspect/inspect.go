@@ -190,6 +190,40 @@ func (res *Result) tryPclntab(va, limit uint64, source string) error {
 	return nil
 }
 
+// scanBudget reads regions for a scan. Regions with the same file range are read once, and the
+// bytes read in all add up to at most twice the file size, so that a header declaring the same
+// bytes many times over can't multiply the work.
+type scanBudget struct {
+	res  *Result
+	left uint64
+	seen map[[2]uint64]bool
+}
+
+func (res *Result) newScanBudget() *scanBudget {
+	return &scanBudget{res: res, left: 2 * res.File.Size(), seen: map[[2]uint64]bool{}}
+}
+
+func (b *scanBudget) read(r binfile.Region) ([]byte, bool) {
+	key := [2]uint64{r.Offset, r.FileSize}
+	if r.FileSize == 0 || b.seen[key] {
+		return nil, false
+	}
+	b.seen[key] = true
+	if r.FileSize > b.left {
+		if b.left > 0 {
+			b.res.warnf("the regions declared add up to more than twice the file size, so the scan stopped")
+			b.left = 0
+		}
+		return nil, false
+	}
+	data, err := b.res.File.RegionTail(r.VA, binfile.MaxRead)
+	if err != nil {
+		return nil, false
+	}
+	b.left -= uint64(len(data))
+	return data, true
+}
+
 // maxScanCandidates bounds the headers the scan decodes, so that a file filled with forged headers
 // costs linear time. A real file has one table, and the magic number seldom appears elsewhere.
 const maxScanCandidates = 64
@@ -209,12 +243,10 @@ func (res *Result) scanPclntab() (bool, error) {
 	})
 	var lastErr error
 	tried := 0
+	scan := res.newScanBudget()
 	for _, r := range order {
-		if r.FileSize == 0 {
-			continue
-		}
-		data, err := f.RegionTail(r.VA, binfile.MaxRead)
-		if err != nil {
+		data, ok := scan.read(r)
+		if !ok {
 			continue
 		}
 		// The linker aligns the table, so only aligned positions are candidates, and the cheap
@@ -319,12 +351,13 @@ func (res *Result) findModule() {
 	} else {
 		f.ByteOrder.PutUint64(want[:], p.VA)
 	}
+	scan := res.newScanBudget()
 	for _, r := range f.Regions {
-		if !r.Write || r.FileSize == 0 {
+		if !r.Write {
 			continue
 		}
-		data, err := f.RegionTail(r.VA, binfile.MaxRead)
-		if err != nil {
+		data, ok := scan.read(r)
+		if !ok {
 			continue
 		}
 		for pos := 0; ; {

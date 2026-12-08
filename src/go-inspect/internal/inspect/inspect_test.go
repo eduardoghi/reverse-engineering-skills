@@ -252,3 +252,25 @@ func TestForgedHeaders(t *testing.T) {
 		t.Errorf("scan error: %s", r.TableError)
 	}
 }
+
+// Regions declared many times over are scanned once, and the bytes read stay within the budget.
+func TestScanBudget(t *testing.T) {
+	_, data := load(t)
+	b := data["go1.20.14-linux-386-strip"]
+	res := analyze(t, b)
+	regions := res.File.Regions
+	for i := 0; i < 1000; i++ {
+		res.File.Regions = append(res.File.Regions, regions...)
+	}
+	scan := res.newScanBudget()
+	read, total := 0, 0
+	for _, r := range res.File.Regions {
+		if d, ok := scan.read(r); ok {
+			read++
+			total += len(d)
+		}
+	}
+	if read > len(regions) || total > 2*len(b) {
+		t.Errorf("%d reads of %d bytes for %d distinct regions of a %d-byte file", read, total, len(regions), len(b))
+	}
+}

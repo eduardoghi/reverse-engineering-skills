@@ -86,7 +86,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	path := fs.Arg(0)
 	res, digest, err := analyzeFile(path)
 	if err != nil {
-		fmt.Fprintf(stderr, "go-inspect: %s: %v\n", path, err)
+		fmt.Fprintf(stderr, "go-inspect: %s: %s\n", safe(path), safe(err.Error()))
 		return exitFile
 	}
 	switch cmd {
@@ -103,7 +103,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return exitOK
 	case "funcs":
 		if res.Table == nil {
-			fmt.Fprintf(stderr, "go-inspect: %s: %s\n", path, res.TableError)
+			fmt.Fprintf(stderr, "go-inspect: %s: %s\n", safe(path), safe(res.TableError))
 			return exitNoTable
 		}
 		funcs := res.Functions()
@@ -119,11 +119,11 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return exitOK
 	default: // names
 		if res.Table == nil {
-			fmt.Fprintf(stderr, "go-inspect: %s: %s\n", path, res.TableError)
+			fmt.Fprintf(stderr, "go-inspect: %s: %s\n", safe(path), safe(res.TableError))
 			return exitNoTable
 		}
 		if !res.TextStartKnown() {
-			fmt.Fprintf(stderr, "go-inspect: %s: the text start is unknown, so the functions have no addresses\n", path)
+			fmt.Fprintf(stderr, "go-inspect: %s: the text start is unknown, so the functions have no addresses\n", safe(path))
 			return exitNoTable
 		}
 		target := res.File.ImageBase
