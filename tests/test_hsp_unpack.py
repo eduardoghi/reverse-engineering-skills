@@ -255,7 +255,7 @@ class OfficialBuilds(ToolCase):
         self.assertEqual(code, 0, err)
         self.assertIn("\tProgID 0002DF01-0000-0000-C000-000000000046", out)
         self.assertNotIn("\tCLSID", out)
-        self.assertIn("[String literals]\nnormal string", out)
+        self.assertIn("[String literals]\nnormal string", out.replace("\r\n", "\n"))
         self.assertNotIn("ABCDEFGH", out)
 
     def test_encoding_option_also_applies_to_packed_ax(self):
