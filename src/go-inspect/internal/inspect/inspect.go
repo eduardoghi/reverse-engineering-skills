@@ -271,15 +271,16 @@ func (res *Result) scanPclntab() (bool, error) {
 	return false, lastErr
 }
 
-// plausibleEntries checks that a table found by scanning names its first functions, and for the
-// layouts with absolute entries that they lie in an executable region, so that a stray magic
-// number in data is not taken for the table.
+// plausibleEntries checks that a table found by scanning has structurally sound function records
+// with names, and for the layouts with absolute entries that they lie in an executable region, so
+// that a stray magic number in data is not taken for the table. Problems with the file, line and
+// pc-value tables don't count against it, since they only take away optional information.
 func (res *Result) plausibleEntries() bool {
 	t := res.Table
 	l := t.FirstFuncs(256)
 	named := 0
 	for i := range l.Funcs {
-		if l.Funcs[i].HasName && l.Funcs[i].Problems == 0 {
+		if l.Funcs[i].HasName && l.Funcs[i].Problems&pclntab.StructuralProblems == 0 {
 			named++
 		}
 	}

@@ -421,6 +421,42 @@ func peSection(t *testing.T, b []byte, name string) int {
 	return 0
 }
 
+// The search for the moduledata gets the bytes the search for the table already read. Making .rdata
+// executable puts it last in the scan order, after .data, which the table search then reads first.
+func TestScanSharesRegions(t *testing.T) {
+	_, data := load(t)
+	b := append([]byte(nil), data["go1.27.4-windows-amd64-strip.exe"]...)
+	s := peSection(t, b, ".rdata")
+	ch := binary.LittleEndian.Uint32(b[s+36:])
+	binary.LittleEndian.PutUint32(b[s+36:], ch|0x20000000) // IMAGE_SCN_MEM_EXECUTE
+	r := analyze(t, b)
+	if r.Table == nil || r.Module == nil || !r.AddressesConfirmed() {
+		t.Fatalf("table %v, module %v, text start %+v", r.Table != nil, r.Module, r.TextStart)
+	}
+}
+
+// A table found by scanning is identified by its structure, so a damaged pc-value table leaves every
+// function with its name and address.
+func TestScannedTableWithDamagedPCValues(t *testing.T) {
+	_, data := load(t)
+	b := append([]byte(nil), data["go1.27.4-windows-amd64-strip.exe"]...)
+	res := analyze(t, b)
+	if !strings.HasPrefix(res.Pclntab.Source, "scan of") {
+		t.Fatalf("the fixture's table is found by %s, not by scanning", res.Pclntab.Source)
+	}
+	off := res.Pclntab.Offset + 8 + 6*8 // pctabOffset of the 1.20 header
+	for i := uint64(0); i < 8; i++ {
+		b[off+i] = 0
+	}
+	r := analyze(t, b)
+	if r.Table == nil {
+		t.Fatalf("table lost: %s", r.TableError)
+	}
+	if mustLen(r) != mustLen(res) || !r.AddressesConfirmed() {
+		t.Errorf("%d functions, then %d, addresses confirmed %v", mustLen(res), mustLen(r), r.AddressesConfirmed())
+	}
+}
+
 // The build information read from the open container matches debug/buildinfo.
 func TestBuildInfoMatchesStandardLibrary(t *testing.T) {
 	m, data := load(t)
@@ -449,19 +485,5 @@ func TestCompressedSectionNames(t *testing.T) {
 	binary.LittleEndian.PutUint64(b[flags:], binary.LittleEndian.Uint64(b[flags:])|uint64(elf.SHF_COMPRESSED))
 	if _, err := Analyze(bytes.NewReader(b), int64(len(b))); err == nil || !strings.Contains(err.Error(), "compressed") {
 		t.Fatalf("err = %v", err)
-	}
-}
-
-// The search for the moduledata gets the bytes the search for the table already read. Making .rdata
-// executable puts it last in the scan order, after .data, which the table search then reads first.
-func TestScanSharesRegions(t *testing.T) {
-	_, data := load(t)
-	b := append([]byte(nil), data["go1.27.4-windows-amd64-strip.exe"]...)
-	s := peSection(t, b, ".rdata")
-	ch := binary.LittleEndian.Uint32(b[s+36:])
-	binary.LittleEndian.PutUint32(b[s+36:], ch|0x20000000) // IMAGE_SCN_MEM_EXECUTE
-	r := analyze(t, b)
-	if r.Table == nil || r.Module == nil || !r.AddressesConfirmed() {
-		t.Fatalf("table %v, module %v, text start %+v", r.Table != nil, r.Module, r.TextStart)
 	}
 }

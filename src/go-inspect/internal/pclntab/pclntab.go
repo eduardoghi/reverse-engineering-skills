@@ -301,6 +301,11 @@ const (
 	ProblemFileName                     // the file name is outside the file table, unterminated or too long
 )
 
+// StructuralProblems are the problems that say a record does not belong to a sound table: the
+// function table, the record or the name it points at is wrong. The others only take away optional
+// information (the end, lines and files), and a table is identified by the first kind alone.
+const StructuralProblems = ProblemRecord | ProblemOverlap | ProblemEntry | ProblemName | ProblemNameLong
+
 var problemText = []string{
 	"the next table entry does not follow this one, so the end is unknown",
 	"function record outside the table",
