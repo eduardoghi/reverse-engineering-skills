@@ -27,6 +27,9 @@ and game files. New skills get added as they're needed.
 - `skills/installer-triage`: decide whether a Windows installer or the programs inside it look malicious
   without running anything, from what the installer declares to tampering in each binary.
 
+- `skills/golang-reverse`: read what a Go executable is built from and name its functions, with or
+  without symbols, from the metadata every Go build keeps, using `go-inspect` and Ghidra.
+
 ## Scripts
 
 - `bin/gem-log.c` is an `LD_PRELOAD` library for the `native-memory-tracing` skill that records the size and
@@ -72,6 +75,17 @@ and game files. New skills get added as they're needed.
   COM interfaces and vtable slots, plug-ins, module names and DS text candidates (`script`),
   disassembles the bytecode (`disasm`), and writes archive files (`extract`).
 
+- `bin/go-inspect` reads the Go metadata of ELF, PE and Mach-O executables from Go 1.2 to the newest
+  release, with or without symbols, without running them. It prints the compiler version, module,
+  dependencies and build settings (`info`), every function of the Go function table with its
+  addresses, bounds, package, file and line (`funcs`, also as JSON), and names for
+  `ghidra_scripts/ApplyNames.java` at the addresses Ghidra uses (`names`), which it refuses to write
+  when they rest on an inferred text start unless told to. Reads, records, scans and output are
+  metered against budgets proportional to the size of the file, including what the standard library
+  parsers read, as the `golang-reverse` skill details. It is written in Go, so build
+  it once as described under Setup. `bin/go-inspect` runs that executable and never builds or
+  downloads anything.
+
 ## Setup
 
 ### Codex
@@ -103,6 +117,25 @@ codex
 ```
 
 In a new Codex session, type `$` to select a skill such as `reverse-engineering-skills:java-decompile`.
+
+### go-inspect
+
+`go-inspect` is a compiled program. Its source is in `src/go-inspect`, a Go module that uses only the
+standard library and pins its toolchain in `go.mod`. Build it once after installing or updating the
+plugin, with Go 1.21 or later on `PATH`:
+
+```sh
+python3 src/go-inspect/build.py
+```
+
+The `go` command fetches the pinned toolchain when the installed one is another release and checks it
+against the Go checksum database. With `GOTOOLCHAIN=local` set it never downloads, and the build then
+needs exactly the pinned release. Settings from outside the script don't reach the build, neither
+the `GO` variables of the environment nor the user's `go env -w` file, and the script checks the
+values that decide the output before building. The executable goes to `bin/native/<os>-<arch>/`, where
+`bin/go-inspect` finds it. The build is reproducible (no cgo, `-trimpath`, no VCS stamp or build ID),
+so the same source and toolchain give the same bytes, and `bin/native/SHA256SUMS` lists their hashes.
+`--all` builds Linux, Windows and macOS executables for amd64 and arm64 from any of them.
 
 ### Claude Code
 
@@ -145,6 +178,9 @@ ln -sfn "$PWD/bin/inno-unpack" ~/.local/bin/inno-unpack
 ln -sfn "$PWD/bin/nsis-script" ~/.local/bin/nsis-script
 ln -sfn "$PWD/bin/hsp-unpack" ~/.local/bin/hsp-unpack
 ln -sfn "$PWD/skills/installer-triage" ~/.claude/skills/installer-triage
+ln -sfn "$PWD/skills/golang-reverse" ~/.claude/skills/golang-reverse
+ln -sfn "$PWD/bin/go-inspect" ~/.local/bin/go-inspect
+python3 src/go-inspect/build.py
 java-decompile --check
 bpl-xref --help > /dev/null && echo 'bpl-xref ok'   # fails if pefile is missing
 ```
@@ -154,12 +190,14 @@ bpl-xref --help > /dev/null && echo 'bpl-xref ok'   # fails if pefile is missing
 Windows runs a script by its extension and ignores the `#!` line, so each script in `bin/` has a `.cmd` next to
 it that runs it with `python` (or `bash`, for `java-decompile`). The scripts run by name once `bin\` is on
 `PATH`, which the plugin already does. They need `python` on `PATH` for Python 3, and `java-decompile` needs Git
-Bash. On a clone, run this in PowerShell from the repository folder (it can be re-run safely). Junctions are
+Bash. Paths with spaces work when a wrapper runs by name or from a program. Through `cmd /c`, put the
+whole command in a second pair of quotes, as in `cmd /s /c ""C:\some dir\bin\go-inspect.cmd" info "C:\a b\app.exe""`,
+because `cmd /c` drops the first and the last quote of the line otherwise. On a clone, run this in PowerShell from the repository folder (it can be re-run safely). Junctions are
 used because symbolic links need administrator rights or Developer Mode:
 
 ```powershell
 New-Item -ItemType Directory -Force "$HOME\.claude\skills" | Out-Null
-foreach ($s in 'java-decompile', 'delphi-bpl', 'binary-diff', 'binary-patch', 'unreal-engine', 'dotnet-decompile', 'installer-triage') {
+foreach ($s in 'java-decompile', 'delphi-bpl', 'binary-diff', 'binary-patch', 'unreal-engine', 'dotnet-decompile', 'installer-triage', 'golang-reverse') {
     if (-not (Test-Path "$HOME\.claude\skills\$s")) { New-Item -ItemType Junction -Path "$HOME\.claude\skills\$s" -Target "$PWD\skills\$s" | Out-Null }
 }
 $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
@@ -234,6 +272,11 @@ Requirements for `installer-triage`:
 - `inno-unpack`, `nsis-script` and `hsp-unpack`, above
 - Python 3 with `pefile`, and `capstone` to read machine code when a finding calls for it
 
+Requirements for `go-inspect` and `golang-reverse`:
+
+- Go 1.21 or later to build `go-inspect` once (see above), and Python 3 for `bin/go-inspect`
+- Ghidra 12.2 or newer to read the code, with `ghidra_scripts/ApplyNames.java`
+
 Requirements for `binary-diff`:
 
 - Ghidra 12.1.3 or newer, with the PyGhidra wheel it ships
@@ -299,6 +342,10 @@ hsp-unpack disasm keygen.exe --hsp-version 3.6
 hsp-unpack disasm start.ax --hsp-version 3.7
 hsp-unpack disasm start.ax --encoding utf-8 --metadata-encoding cp932
 hsp-unpack extract keygen.exe /tmp/keygen-files
+
+go-inspect info app.exe
+go-inspect funcs --json app.exe > funcs.json
+go-inspect names --base ghidra app.exe > app.names
 ```
 
 For both commands, `--encoding auto` checks the bytecode's typed string references against
@@ -392,6 +439,10 @@ python -m pip install --only-binary=:all: -r requirements-test.txt
 python tests/run_ci.py
 ```
 
+The suite also runs `go vet` and `go test` for `go-inspect` and checks that the executable in
+`bin/native` matches a fresh build, so build it first with `python src/go-inspect/build.py` and keep
+Go on `PATH`.
+
 The CI runner fails on skipped tests. Two Inno Setup tests need permission to create symbolic
 links, which on Windows requires Developer Mode or the appropriate privilege.
 
@@ -408,6 +459,10 @@ games are needed. The `inno-unpack`, `nsis-script` and `hsp-unpack` tests also r
 the official Inno Setup, NSIS and HSP compilers. Their fixture directories contain the sources,
 generation recipes, provenance and licenses. The packed executables in the corpus have been trimmed
 so they cannot run.
+The `go-inspect` tests read executables built from a small program by the official Go toolchains, in
+`tests/fixtures/go` with the recipe, toolchain hashes and the reference data taken from the same
+program built with symbols. Its Go tests also build function tables of every layout in code and fuzz
+the parsers (`go test -fuzz FuzzNew ./internal/pclntab` and likewise `FuzzOpen` and `FuzzAnalyze`).
 The `ue-locres` and `ue-save` tests also read `.locres` files and saves copied from other
 repositories into `tests/fixtures/ue` with their commits, hashes and licenses.
 The `bpl-xref` tests need `pefile` and are
@@ -415,5 +470,8 @@ skipped without it, the `vcall` ones also need `capstone`, and the `inno-unpack`
 
 ## License
 
-The repository uses the MIT license in `LICENSE`. The HSP opcode table carries its OpenHSP
+The repository uses the MIT license in `LICENSE`. `src/go-inspect` follows the table layouts and
+package name rules of the Go source tree, whose BSD three-clause license is in
+`src/go-inspect/LICENSE-Go`, and the Go fixtures carry the same license in
+`tests/fixtures/go/licenses`. The HSP opcode table carries its OpenHSP
 BSD three-clause notices in `bin/hsp-opcodes.tsv`.

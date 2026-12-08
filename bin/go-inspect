@@ -1,0 +1,43 @@
+#!/usr/bin/env python3
+"""Run the go-inspect executable for this machine, from bin/native/<os>-<arch>/.
+
+go-inspect is written in Go. This launcher only finds and runs the executable that
+src/go-inspect/build.py wrote, and never compiles or downloads anything. When the executable is
+missing it says how to build it and exits with status 2. See `go-inspect --help` for the commands.
+"""
+import os
+import platform
+import subprocess
+import sys
+
+ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))  # also when run through a link
+ARCHES = {"x86_64": "amd64", "amd64": "amd64", "aarch64": "arm64", "arm64": "arm64",
+          "i386": "386", "i686": "386", "x86": "386"}
+
+
+def executable():
+    system = platform.system().lower()
+    goos = {"linux": "linux", "windows": "windows", "darwin": "darwin"}.get(system)
+    goarch = ARCHES.get(platform.machine().lower())
+    if goos is None or goarch is None:
+        return None, f"{platform.system()}/{platform.machine()}"
+    name = "go-inspect.exe" if goos == "windows" else "go-inspect"
+    return os.path.join(ROOT, "bin", "native", f"{goos}-{goarch}", name), f"{goos}/{goarch}"
+
+
+def main():
+    path, target = executable()
+    if path is None or not os.path.isfile(path):
+        sys.stderr.write(
+            f"go-inspect: no executable for {target} in {os.path.join(ROOT, 'bin', 'native')}.\n"
+            f"Build it with Go installed (the pinned toolchain is fetched by the go command):\n"
+            f"  python3 {os.path.join(ROOT, 'src', 'go-inspect', 'build.py')}\n")
+        return 2
+    if os.name == "nt":
+        return subprocess.call([path] + sys.argv[1:])
+    os.execv(path, [path] + sys.argv[1:])
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

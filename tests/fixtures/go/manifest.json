@@ -1,0 +1,705 @@
+{
+  "toolchains": {
+    "go1.8.7": {
+      "url": "https://go.dev/dl/go1.8.7.linux-amd64.tar.gz",
+      "sha256": "de32e8db3dc030e1448a6ca52d87a1e04ad31c6b212007616cfcc87beb0e4d60"
+    },
+    "go1.12.17": {
+      "url": "https://go.dev/dl/go1.12.17.linux-amd64.tar.gz",
+      "sha256": "a53dd476129d496047487bfd53d021dd17e0c96895865a0e7d0469ce3db8c8d2"
+    },
+    "go1.16.15": {
+      "url": "https://go.dev/dl/go1.16.15.linux-amd64.tar.gz",
+      "sha256": "77c782a633186d78c384f972fb113a43c24be0234c42fef22c2d8c4c4c8e7475"
+    },
+    "go1.18.10": {
+      "url": "https://go.dev/dl/go1.18.10.linux-amd64.tar.gz",
+      "sha256": "5e05400e4c79ef5394424c0eff5b9141cb782da25f64f79d54c98af0a37f8d49"
+    },
+    "go1.20.14": {
+      "url": "https://go.dev/dl/go1.20.14.linux-amd64.tar.gz",
+      "sha256": "ff445e48af27f93f66bd949ae060d97991c83e11289009d311f25426258f9c44"
+    },
+    "go1.26.11": {
+      "url": "https://go.dev/dl/go1.26.11.linux-amd64.tar.gz",
+      "sha256": "9849f4e04ee35303714e34fbc3ac8ab44ea3e448a95aa182f91e3b9b79c710ec"
+    },
+    "go1.27.4": {
+      "url": "https://go.dev/dl/go1.27.4.linux-amd64.tar.gz",
+      "sha256": "7226736c2339719cda28fbf3a54d71aa63bcefe376e98cef00034268dab24840"
+    }
+  },
+  "reference_tools": "go tool nm and go version -m of go1.27.4",
+  "source_lines": {
+    "cgo_off.go": {
+      "main.cgoValue": 7
+    },
+    "cgo_on.go": {
+      "main.cgoValue": 10
+    },
+    "dep.go": {
+      "example.com/fixturedep.Value": 5
+    },
+    "extra_go116.go": {
+      "main.extra": 9
+    },
+    "extra_old.go": {
+      "main.extra": 7
+    },
+    "generic_go118.go": {
+      "main.pick": 7,
+      "main.init.0": 9
+    },
+    "main.go": {
+      "main.describe": 10,
+      "main.main": 12
+    },
+    "shapes.go": {
+      "example.com/fixture/shapes.Rect.Area": 12,
+      "example.com/fixture/shapes.(*Square).Area": 18
+    }
+  },
+  "fixtures": {
+    "go1.8.7-windows-386-strip.exe": {
+      "toolchain": "go1.8.7",
+      "goos": "windows",
+      "goarch": "386",
+      "kind": "strip",
+      "recipe": "GOOS=windows GOARCH=386 CGO_ENABLED=0 GO111MODULE=off GOROOT_FINAL=/usr/local/go go build -gcflags=-trimpath=WORK/gopath/go1.8.7/src -asmflags=-trimpath=WORK/gopath/go1.8.7/src '-ldflags=-s -w' -o OUTPUT .",
+      "sha256": "bbc10b4bf9e326b6e24b04a3959620d0bc582637e11022815f6c938fa1824cb1",
+      "size": 526336,
+      "reference": {
+        "symbols_sha256": "bfda1c99f114b308ffc0019224f0f8671e9b9f2a27826881bb2b30f58c39aa4a",
+        "build_info": null,
+        "runtime_text": "0x401000",
+        "text_symbols": 985,
+        "functions": [
+          [
+            "0x401000",
+            "runtime.text"
+          ],
+          [
+            "0x421fd0",
+            "runtime.main"
+          ],
+          [
+            "0x442f80",
+            "example.com/fixture/shapes.Rect.Area"
+          ],
+          [
+            "0x442fb0",
+            "example.com/fixture/shapes.(*Square).Area"
+          ],
+          [
+            "0x442fe0",
+            "example.com/fixture/shapes.(*Rect).Area"
+          ],
+          [
+            "0x443070",
+            "main.cgoValue"
+          ],
+          [
+            "0x4430a0",
+            "main.extra"
+          ],
+          [
+            "0x4430d0",
+            "main.describe"
+          ],
+          [
+            "0x443110",
+            "main.main"
+          ],
+          [
+            "0x4432b0",
+            "main.init"
+          ]
+        ]
+      },
+      "gz_sha256": "7b0a7fd03f911a93b105109945badf26587a4f7e69dbd118365620acb860682d"
+    },
+    "go1.12.17-linux-arm64-sym": {
+      "toolchain": "go1.12.17",
+      "goos": "linux",
+      "goarch": "arm64",
+      "kind": "sym",
+      "recipe": "GOOS=linux GOARCH=arm64 CGO_ENABLED=0 GO111MODULE=on GOROOT_FINAL=/usr/local/go go build -gcflags=all=-trimpath=WORK/module/go1.12.17 -asmflags=all=-trimpath=WORK/module/go1.12.17 -ldflags=-w -o OUTPUT .",
+      "sha256": "26c50022867956397de47679a035817ce84e041a8bca42837e0992c8ae161fa1",
+      "size": 921601,
+      "reference": {
+        "symbols_sha256": "26c50022867956397de47679a035817ce84e041a8bca42837e0992c8ae161fa1",
+        "build_info": null,
+        "runtime_text": "0x11000",
+        "text_symbols": 971,
+        "functions": [
+          [
+            "0x11000",
+            "runtime.text"
+          ],
+          [
+            "0x34920",
+            "runtime.main"
+          ],
+          [
+            "0x5ea80",
+            "example.com/fixture/shapes.Rect.Area"
+          ],
+          [
+            "0x5eaa0",
+            "example.com/fixture/shapes.(*Square).Area"
+          ],
+          [
+            "0x5eac0",
+            "example.com/fixture/shapes.(*Rect).Area"
+          ],
+          [
+            "0x5eb40",
+            "main.cgoValue"
+          ],
+          [
+            "0x5eb50",
+            "main.extra"
+          ],
+          [
+            "0x5eb60",
+            "main.describe"
+          ],
+          [
+            "0x5ebc0",
+            "main.main"
+          ],
+          [
+            "0x5ed50",
+            "main.init.0"
+          ],
+          [
+            "0x5ede0",
+            "main.init"
+          ]
+        ]
+      },
+      "gz_sha256": "1caaff5065906d760f903a57e551ee3edaaf75936088c3f94ab7370873f48df2"
+    },
+    "go1.16.15-darwin-amd64-strip": {
+      "toolchain": "go1.16.15",
+      "goos": "darwin",
+      "goarch": "amd64",
+      "kind": "strip",
+      "recipe": "GOOS=darwin GOARCH=amd64 CGO_ENABLED=0 GO111MODULE=on go build -trimpath '-ldflags=-s -w' -o OUTPUT .",
+      "sha256": "b7d4cc06f4bdac7070b4dbdc5e936a13df2faf581bdad7bf21a80c5c0f4c8993",
+      "size": 889936,
+      "reference": {
+        "symbols_sha256": "dc71adf2afdefee70145b206ed3edd74514a4850f45b2049eacf4416cfda062d",
+        "build_info": {
+          "go_version": "go1.16.15",
+          "main": "example.com/fixture",
+          "deps": [
+            [
+              "example.com/fixturedep",
+              "v0.0.0"
+            ]
+          ]
+        },
+        "runtime_text": "0x1001000",
+        "text_symbols": 1016,
+        "functions": [
+          [
+            "0x1001000",
+            "runtime.text"
+          ],
+          [
+            "0x102f900",
+            "runtime.main"
+          ],
+          [
+            "0x105e240",
+            "example.com/fixturedep.Value"
+          ],
+          [
+            "0x105e260",
+            "example.com/fixture/shapes.Rect.Area"
+          ],
+          [
+            "0x105e280",
+            "example.com/fixture/shapes.(*Square).Area"
+          ],
+          [
+            "0x105e2a0",
+            "example.com/fixture/shapes.(*Rect).Area"
+          ],
+          [
+            "0x105e300",
+            "main.cgoValue"
+          ],
+          [
+            "0x105e320",
+            "main.extra"
+          ],
+          [
+            "0x105e360",
+            "main.describe"
+          ],
+          [
+            "0x105e3c0",
+            "main.main"
+          ]
+        ]
+      },
+      "gz_sha256": "0cb25e51e4b93eb1d427747b8b23fb0905dd89d48bbd0d6b567a7dcaadb55b8c"
+    },
+    "go1.18.10-windows-arm64-strip.exe": {
+      "toolchain": "go1.18.10",
+      "goos": "windows",
+      "goarch": "arm64",
+      "kind": "strip",
+      "recipe": "GOOS=windows GOARCH=arm64 CGO_ENABLED=0 GO111MODULE=on go build -buildvcs=false -trimpath '-ldflags=-s -w' -o OUTPUT .",
+      "sha256": "05fafb3a36b0abf9aefac1314db16059d201ab98ae1c3f2799717f37123af5cd",
+      "size": 774656,
+      "reference": {
+        "symbols_sha256": "458650ee0eef33fb618b9721d0e47b5728ebf5c1339f26ac3dd86202089cf305",
+        "build_info": {
+          "go_version": "go1.18.10",
+          "main": "example.com/fixture",
+          "deps": [
+            [
+              "example.com/fixturedep",
+              "v0.0.0"
+            ]
+          ]
+        },
+        "runtime_text": "0x100001000",
+        "text_symbols": 1003,
+        "functions": [
+          [
+            "0x100001000",
+            "runtime.text"
+          ],
+          [
+            "0x10002fc90",
+            "runtime.main"
+          ],
+          [
+            "0x10005a110",
+            "example.com/fixturedep.Value"
+          ],
+          [
+            "0x10005a120",
+            "example.com/fixture/shapes.Rect.Area"
+          ],
+          [
+            "0x10005a130",
+            "example.com/fixture/shapes.(*Square).Area"
+          ],
+          [
+            "0x10005a140",
+            "example.com/fixture/shapes.(*Rect).Area"
+          ],
+          [
+            "0x10005a1c0",
+            "main.cgoValue"
+          ],
+          [
+            "0x10005a1d0",
+            "main.extra"
+          ],
+          [
+            "0x10005a210",
+            "main.init.0"
+          ],
+          [
+            "0x10005a280",
+            "main.describe"
+          ],
+          [
+            "0x10005a2e0",
+            "main.main"
+          ],
+          [
+            "0x10005a440",
+            "main.pick[go.shape.int_0]"
+          ]
+        ]
+      },
+      "gz_sha256": "c06878a4d59e050c208cbd0ad5880fcce86939eb7a1c5e973c5e20829a1a535d"
+    },
+    "go1.20.14-linux-386-strip": {
+      "toolchain": "go1.20.14",
+      "goos": "linux",
+      "goarch": "386",
+      "kind": "strip",
+      "recipe": "GOOS=linux GOARCH=386 CGO_ENABLED=0 GO111MODULE=on go build -buildvcs=false -trimpath '-ldflags=-s -w' -o OUTPUT .",
+      "sha256": "82bc58d9e57539d674e4cb96509778fbf6ea5b3513bdabbdab743829c9a45c81",
+      "size": 786432,
+      "reference": {
+        "symbols_sha256": "0adf3cbdeb8d6fa739b34a37619e9b7ea9bd722c72080f2be0ac39ec4d9595cf",
+        "build_info": {
+          "go_version": "go1.20.14",
+          "main": "example.com/fixture",
+          "deps": [
+            [
+              "example.com/fixturedep",
+              "v0.0.0"
+            ]
+          ]
+        },
+        "runtime_text": "0x8049000",
+        "text_symbols": 1101,
+        "functions": [
+          [
+            "0x8049000",
+            "runtime.text"
+          ],
+          [
+            "0x8079560",
+            "runtime.main"
+          ],
+          [
+            "0x80a0fe0",
+            "example.com/fixturedep.Value"
+          ],
+          [
+            "0x80a1010",
+            "example.com/fixture/shapes.Rect.Area"
+          ],
+          [
+            "0x80a1040",
+            "example.com/fixture/shapes.(*Square).Area"
+          ],
+          [
+            "0x80a1070",
+            "example.com/fixture/shapes.(*Rect).Area"
+          ],
+          [
+            "0x80a10c0",
+            "main.cgoValue"
+          ],
+          [
+            "0x80a10f0",
+            "main.extra"
+          ],
+          [
+            "0x80a1120",
+            "main.init.0"
+          ],
+          [
+            "0x80a1190",
+            "main.describe"
+          ],
+          [
+            "0x80a11d0",
+            "main.main"
+          ],
+          [
+            "0x80a1360",
+            "main.pick[go.shape.int]"
+          ]
+        ]
+      },
+      "gz_sha256": "9d4f89a264202021551690d8ac3aca90b510f8c236c298298dc39a06455a0ea6"
+    },
+    "go1.26.11-linux-amd64-cgo-strip": {
+      "toolchain": "go1.26.11",
+      "goos": "linux",
+      "goarch": "amd64",
+      "kind": "cgo",
+      "recipe": "GOOS=linux GOARCH=amd64 CGO_ENABLED=1 GO111MODULE=on go build -buildvcs=false -trimpath -tags=fixturecgo -o OUTPUT . && strip --strip-all OUTPUT",
+      "sha256": "b16ca8d3b1a8eb5e8e1da0ee397405cafeb72c89da550215efc9efca2c7f20aa",
+      "size": 1251520,
+      "reference": {
+        "symbols_sha256": "9bada634bd417a57fc09b33af7bef285918f792602df920ea5edab10ecfec191",
+        "build_info": {
+          "go_version": "go1.26.11",
+          "main": "example.com/fixture",
+          "deps": [
+            [
+              "example.com/fixturedep",
+              "v0.0.0"
+            ]
+          ]
+        },
+        "runtime_text": "0x402440",
+        "text_symbols": 1613,
+        "functions": [
+          [
+            "0x402440",
+            "runtime.text"
+          ],
+          [
+            "0x445c80",
+            "runtime.main"
+          ],
+          [
+            "0x47cfe0",
+            "example.com/fixturedep.Value"
+          ],
+          [
+            "0x47d000",
+            "example.com/fixture/shapes.Rect.Area"
+          ],
+          [
+            "0x47d020",
+            "example.com/fixture/shapes.(*Square).Area"
+          ],
+          [
+            "0x47d040",
+            "example.com/fixture/shapes.(*Rect).Area"
+          ],
+          [
+            "0x47e580",
+            "main.extra"
+          ],
+          [
+            "0x47e5a0",
+            "main.init.0"
+          ],
+          [
+            "0x47e600",
+            "main.describe"
+          ],
+          [
+            "0x47e660",
+            "main.main"
+          ],
+          [
+            "0x47e780",
+            "main._Cfunc_fixture_twice.abi0"
+          ],
+          [
+            "0x47e820",
+            "main.cgoValue"
+          ],
+          [
+            "0x47e860",
+            "main.pick[go.shape.int]"
+          ]
+        ]
+      },
+      "gz_sha256": "51a4a097f0b12b81eaa3963e36dc3b16046f83bdaaa8e50bad6abdf4ab4aeb80"
+    },
+    "go1.27.4-windows-amd64-strip.exe": {
+      "toolchain": "go1.27.4",
+      "goos": "windows",
+      "goarch": "amd64",
+      "kind": "strip",
+      "recipe": "GOOS=windows GOARCH=amd64 CGO_ENABLED=0 GO111MODULE=on go build -buildvcs=false -trimpath '-ldflags=-s -w' -o OUTPUT .",
+      "sha256": "20439374a4b8c96ba980ca061ded98c1ff3d6ae5910d773b09257fe6391878e0",
+      "size": 1219072,
+      "reference": {
+        "symbols_sha256": "e6b659c94357a4b0a6d09d79fc16e7a1fea950eb217bc2b95c59e1ffe5db8917",
+        "build_info": {
+          "go_version": "go1.27.4",
+          "main": "example.com/fixture",
+          "deps": [
+            [
+              "example.com/fixturedep",
+              "v0.0.0"
+            ]
+          ]
+        },
+        "runtime_text": "0x140001000",
+        "text_symbols": 1427,
+        "functions": [
+          [
+            "0x140001000",
+            "runtime.text"
+          ],
+          [
+            "0x140043be0",
+            "runtime.main"
+          ],
+          [
+            "0x14007c920",
+            "example.com/fixturedep.Value"
+          ],
+          [
+            "0x14007c940",
+            "example.com/fixture/shapes.Rect.Area"
+          ],
+          [
+            "0x14007c960",
+            "example.com/fixture/shapes.(*Square).Area"
+          ],
+          [
+            "0x14007c980",
+            "example.com/fixture/shapes.(*Rect).Area"
+          ],
+          [
+            "0x14007c9a0",
+            "main.cgoValue"
+          ],
+          [
+            "0x14007c9c0",
+            "main.extra"
+          ],
+          [
+            "0x14007c9e0",
+            "main.init.0"
+          ],
+          [
+            "0x14007ca40",
+            "main.describe"
+          ],
+          [
+            "0x14007caa0",
+            "main.main"
+          ],
+          [
+            "0x14007cbc0",
+            "main.pick[go.shape.int]"
+          ]
+        ]
+      },
+      "gz_sha256": "819aa41b79c33358242fdcdb4e5b5f2480e578adbb5ede4179877c71aa979021"
+    },
+    "go1.27.4-darwin-arm64-strip": {
+      "toolchain": "go1.27.4",
+      "goos": "darwin",
+      "goarch": "arm64",
+      "kind": "strip",
+      "recipe": "GOOS=darwin GOARCH=arm64 CGO_ENABLED=0 GO111MODULE=on go build -buildvcs=false -trimpath '-ldflags=-s -w' -o OUTPUT .",
+      "sha256": "ed85fab83fd958761bd0f32b3b7d7401cc2bf6bab502bc587c3ae0fee29621f5",
+      "size": 1178930,
+      "reference": {
+        "symbols_sha256": "08d1a23f177612b0c4c651869f93e9a82c8dab01648a0c3e3c8f4bc7f834b8b5",
+        "build_info": {
+          "go_version": "go1.27.4",
+          "main": "example.com/fixture",
+          "deps": [
+            [
+              "example.com/fixturedep",
+              "v0.0.0"
+            ]
+          ]
+        },
+        "runtime_text": "0x100001000",
+        "text_symbols": 1446,
+        "functions": [
+          [
+            "0x100001000",
+            "runtime.text"
+          ],
+          [
+            "0x10003de60",
+            "runtime.main"
+          ],
+          [
+            "0x100074560",
+            "example.com/fixturedep.Value"
+          ],
+          [
+            "0x100074570",
+            "example.com/fixture/shapes.Rect.Area"
+          ],
+          [
+            "0x100074580",
+            "example.com/fixture/shapes.(*Square).Area"
+          ],
+          [
+            "0x100074590",
+            "example.com/fixture/shapes.(*Rect).Area"
+          ],
+          [
+            "0x1000745e0",
+            "main.cgoValue"
+          ],
+          [
+            "0x1000745f0",
+            "main.extra"
+          ],
+          [
+            "0x100074630",
+            "main.init.0"
+          ],
+          [
+            "0x100074690",
+            "main.describe"
+          ],
+          [
+            "0x1000746e0",
+            "main.main"
+          ],
+          [
+            "0x1000747f0",
+            "main.pick[go.shape.int]"
+          ]
+        ]
+      },
+      "gz_sha256": "cf69e4ca0084b27bc1b06896a23d28026d54f54243c69ce0c1eafa5295717c5f"
+    },
+    "go1.27.4-linux-amd64-pie-strip": {
+      "toolchain": "go1.27.4",
+      "goos": "linux",
+      "goarch": "amd64",
+      "kind": "pie",
+      "recipe": "GOOS=linux GOARCH=amd64 CGO_ENABLED=0 GO111MODULE=on go build -buildvcs=false -trimpath -buildmode=pie '-ldflags=-s -w' -o OUTPUT .",
+      "sha256": "3e306eb8f137ba518ab57602246d3bb5478b74f5987f4b96473a7cbe6b0ee3c6",
+      "size": 1327404,
+      "reference": {
+        "symbols_sha256": "0bd9ba0edecfc34ee5648d8b9a385a0de21581de835bb8d69c2831396d26ce07",
+        "build_info": {
+          "go_version": "go1.27.4",
+          "main": "example.com/fixture",
+          "deps": [
+            [
+              "example.com/fixturedep",
+              "v0.0.0"
+            ]
+          ]
+        },
+        "runtime_text": "0x401000",
+        "text_symbols": 1491,
+        "functions": [
+          [
+            "0x401000",
+            "runtime.text"
+          ],
+          [
+            "0x4456a0",
+            "runtime.main"
+          ],
+          [
+            "0x47df40",
+            "example.com/fixturedep.Value"
+          ],
+          [
+            "0x47df60",
+            "example.com/fixture/shapes.Rect.Area"
+          ],
+          [
+            "0x47df80",
+            "example.com/fixture/shapes.(*Square).Area"
+          ],
+          [
+            "0x47dfa0",
+            "example.com/fixture/shapes.(*Rect).Area"
+          ],
+          [
+            "0x47dfc0",
+            "main.cgoValue"
+          ],
+          [
+            "0x47dfe0",
+            "main.extra"
+          ],
+          [
+            "0x47e000",
+            "main.init.0"
+          ],
+          [
+            "0x47e060",
+            "main.describe"
+          ],
+          [
+            "0x47e0c0",
+            "main.main"
+          ],
+          [
+            "0x47e1e0",
+            "main.pick[go.shape.int]"
+          ]
+        ]
+      },
+      "gz_sha256": "51964061bfff3145f54ca029aab65220e3099bd9eea54ee9c52167954bbddbf9"
+    }
+  }
+}

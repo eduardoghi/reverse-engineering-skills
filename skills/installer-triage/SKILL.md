@@ -182,6 +182,12 @@ it also rules out reading the target with an interpreter started from inside its
    print(any(bytes.fromhex(oid) in blob for oid in ("2b060104018237020301", "2b060104018237020302")))
    ```
 
+   A program written in Go says what it is built from. `go-inspect info` gives the compiler version,
+   the module, every dependency with its version, and the build settings, `-ldflags` included, without
+   running it. A dependency nobody would expect in that program, a `-X` value with a host, or a build
+   whose version and module are gone (usually garble) is worth reading. The `golang-reverse` skill goes
+   further.
+
 9. **State what was and wasn't covered.** Name what passed, then what couldn't be done. The usual gaps
    are below.
 
