@@ -30,7 +30,8 @@ type machoSymtab struct {
 // each reference. go-inspect needs a handful of symbols, so the parser is given a view where
 // LC_SYMTAB has no symbols (and LC_DYSYMTAB no symbol ranges), and macho.go reads them directly. The other tables debug/macho reads
 // (relocations, indirect symbols) are allocated after they are read, so the memory budget covers
-// what they read.
+// what they read. A file has one LC_SYMTAB and one LC_DYSYMTAB at most, and a file with more is
+// refused, since debug/macho would parse every one and only one could be hidden.
 func (f *File) checkMachO() (order binary.ByteOrder, is64 bool, st *machoSymtab, dysymtab uint64, err error) {
 	hdr, err := f.ReadAt(0, min(32, f.size))
 	if err != nil || len(hdr) < 28 {
@@ -65,9 +66,15 @@ func (f *File) checkMachO() (order binary.ByteOrder, is64 bool, st *machoSymtab,
 		c := cmds[off : off+size]
 		switch {
 		case cmd == uint32(macho.LoadCmdSymtab) && size >= 24:
+			if st != nil {
+				return nil, false, nil, 0, errors.New("Mach-O: more than one LC_SYMTAB command")
+			}
 			st = &machoSymtab{cmdOff: start + off, symoff: uint64(order.Uint32(c[8:])), nsyms: uint64(order.Uint32(c[12:])),
 				stroff: uint64(order.Uint32(c[16:])), strsize: uint64(order.Uint32(c[20:]))}
 		case cmd == uint32(macho.LoadCmdDysymtab) && size >= 80:
+			if dysymtab != 0 {
+				return nil, false, nil, 0, errors.New("Mach-O: more than one LC_DYSYMTAB command")
+			}
 			dysymtab = start + off
 		case cmd == uint32(macho.LoadCmdSegment) && size >= 56:
 			sections += uint64(order.Uint32(c[48:]))

@@ -238,3 +238,31 @@ func TestMachOSymbolsHidden(t *testing.T) {
 		t.Errorf("hiding the symbols changed the sections")
 	}
 }
+
+// A second LC_SYMTAB could carry symbols past the one that is hidden, so it is refused.
+func TestMachOSecondSymtab(t *testing.T) {
+	src := append([]byte(nil), fixtureFiles(t)["go1.27.4-darwin-arm64-strip"]...)
+	order := binary.LittleEndian
+	ncmds, sizeofcmds := order.Uint32(src[16:]), order.Uint32(src[20:])
+	// Turn the first load command after LC_SYMTAB into a copy of it.
+	var symtab []byte
+	for i, off := uint32(0), uint32(32); i < ncmds; i++ {
+		cmd, size := order.Uint32(src[off:]), order.Uint32(src[off+4:])
+		if symtab != nil && size >= uint32(len(symtab)) {
+			copy(src[off:], symtab)
+			order.PutUint32(src[off+4:], size)
+			break
+		}
+		if cmd == uint32(macho.LoadCmdSymtab) {
+			symtab = append([]byte(nil), src[off:off+24]...)
+		}
+		off += size
+		if off >= 32+sizeofcmds {
+			t.Fatal("no command to replace")
+		}
+	}
+	_, err := Open(bytes.NewReader(src), int64(len(src)), budgetFor(len(src)))
+	if err == nil || !strings.Contains(err.Error(), "more than one LC_SYMTAB") {
+		t.Fatalf("err = %v", err)
+	}
+}
