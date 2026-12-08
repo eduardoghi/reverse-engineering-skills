@@ -150,7 +150,9 @@ go-inspect treats the file as hostile and meters each analysis.
 On the executables tried, from small fixtures to an 86 MB rclone, the analysis read at most 1.06
 times the file (1.45 for garble builds, scanned in full), examined at most 1.49 times it, and the
 listings wrote less than the table, so these limits only stop forged files.
-`info --json` reports both budgets and what was used.
+`info --json` reports both budgets and what was used in its `resources` object, in bytes, as
+`memory_budget`, `memory_used`, `work_budget` and `work_used`. The used values cover the analysis up
+to the info output, and a `funcs` or `names` run also charges its listing.
 
 ## Beyond go-inspect
 

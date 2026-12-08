@@ -162,7 +162,11 @@ type infoOut struct {
 	Warnings       []string         `json:"warnings"`
 }
 
-// resourcesJSON reports the budgets of the analysis and how much of them it used.
+// resourcesJSON is the resources object of info --json, all values in bytes. memory_budget and
+// work_budget are the totals of limits.MemoryBudget and limits.WorkBudget for the file. memory_used is
+// what the analysis read from the file plus the records it derived, and work_used is what its scans
+// and searches examined, both up to the moment info writes its output (a funcs or names run adds the
+// listing on top). Renaming or removing one of these fields takes a new schema number.
 type resourcesJSON struct {
 	MemoryBudget uint64 `json:"memory_budget"`
 	MemoryUsed   uint64 `json:"memory_used"`

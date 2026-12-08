@@ -303,3 +303,37 @@ func TestNamesAddressWidth(t *testing.T) {
 		t.Errorf("a base inside 32 bits was refused")
 	}
 }
+
+// The JSON outputs keep schema 1, and the resource counters of info have exactly these fields, in
+// bytes, with the used values within their budgets.
+func TestResourceSchema(t *testing.T) {
+	path := fixture(t, "go1.20.14-linux-386-strip")
+	_, out, _ := cli("info", "--json", path)
+	var info map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(out), &info); err != nil {
+		t.Fatal(err)
+	}
+	if string(info["schema"]) != "1" {
+		t.Errorf("info schema %s", info["schema"])
+	}
+	var r map[string]uint64
+	if err := json.Unmarshal(info["resources"], &r); err != nil {
+		t.Fatal(err)
+	}
+	keys := []string{"memory_budget", "memory_used", "work_budget", "work_used"}
+	if len(r) != len(keys) {
+		t.Errorf("resources %v", r)
+	}
+	for _, k := range keys {
+		if _, ok := r[k]; !ok {
+			t.Errorf("resources lacks %s", k)
+		}
+	}
+	if r["memory_used"] == 0 || r["memory_used"] > r["memory_budget"] || r["work_used"] > r["work_budget"] {
+		t.Errorf("resources %v", r)
+	}
+	_, funcs, _ := cli("funcs", "--json", path)
+	if !strings.HasPrefix(funcs, "{\n  \"schema\": 1,") {
+		t.Errorf("funcs schema: %q", funcs[:40])
+	}
+}
