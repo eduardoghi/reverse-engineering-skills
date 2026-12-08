@@ -39,5 +39,11 @@ hashes.
 python3 tests/fixtures/go/make_fixtures.py --cache ~/go-archives --output /tmp/go-fixtures
 ```
 
-Omit `--output` to refresh the checked-in files. The output does not depend on the work directory,
-except for the build ID note of the Go 1.12 fixture, so two runs give the same bytes otherwise.
+Omit `--output` to refresh the checked-in files. `--output` may name a directory that doesn't exist
+yet. Eight fixtures come out byte for byte the same from any work directory. The Go 1.12 fixture
+does not, because in module mode that release compiles a generated `_gomod_.go` from a random
+temporary directory of the go command, whose path lands in the file table and in the build ID. Its
+names, addresses and lines don't change. The `symbols_sha256` of the Go 1.8 and 1.12 references
+depends on the work directory too, because their DWARF records it. The tests check the stored
+fixtures against their recorded hashes, so after regenerating, compare the reference data of those
+two instead of their bytes.

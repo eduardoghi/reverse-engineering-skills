@@ -9,11 +9,19 @@ with its symbol table to read the reference with `go tool nm` and `go version -m
 once as stored. The cgo fixture goes through the external linker, which lays out a -s build
 differently, so it is stored as the symbol build stripped by binutils `strip --strip-all`.
 
-Go 1.13 and later build with -trimpath. Go 1.12 and older have no such flag, so the compiler's own
--trimpath option removes the work directory from the source paths and GOROOT_FINAL replaces the
-toolchain directory with /usr/local/go. The output does not depend on --work, except for the build
-ID note of the Go 1.12 fixture, because go build of that release hashes the build directory into
-the ID and overrides any -buildid in -ldflags.
+Go 1.13 and later build with -trimpath, and Go 1.18 and later with -buildvcs=false, so that a
+version control checkout around --work can't stamp the build. Go 1.12 and older have no -trimpath,
+so the compiler's own -trimpath option removes the work directory from the source paths and
+GOROOT_FINAL replaces the toolchain directory with /usr/local/go.
+
+Eight fixtures come out byte for byte the same from any --work. The Go 1.12 fixture does not. In
+module mode that release compiles a generated _gomod_.go from the temporary directory of the go
+command, whose random path lands in the file table (so .gopclntab changes) and in the build ID,
+which go build of that release sets itself, overriding any -buildid in -ldflags. Names, addresses
+and lines are the same in every build. The symbols_sha256 of the Go 1.8 and 1.12 references also
+changes, because their DWARF records the build directory. The tests read the fixtures as stored and
+check them against their recorded hashes, so a regeneration only needs to compare the reference
+data for those two.
 """
 import argparse
 import gzip
@@ -118,6 +126,9 @@ def build(goroot, version, goos, goarch, kind, symbols, out, work):
     env = env_for(goroot, work, version, goos, goarch, kind == "cgo")
     env.update(extra)  # GO111MODULE
     flags = []
+    if minor(version) >= 18:
+        flags.append("-buildvcs=false")
+        env["GOWORK"] = "off"
     if minor(version) >= 13:
         flags.append("-trimpath")
     else:
@@ -194,6 +205,8 @@ def main():
     ap.add_argument("--work", type=Path, default=Path(tempfile.gettempdir()) / "go-inspect-fixtures")
     ap.add_argument("--output", type=Path, default=HERE)
     args = ap.parse_args()
+    args.output = args.output.resolve()
+    args.output.mkdir(parents=True, exist_ok=True)
     work = args.work.resolve()
     work.mkdir(parents=True, exist_ok=True)
     roots = {v: toolchain(v, args.cache, work) for v in TOOLCHAINS}

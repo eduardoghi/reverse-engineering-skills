@@ -252,7 +252,7 @@
       "goos": "windows",
       "goarch": "arm64",
       "kind": "strip",
-      "recipe": "GOOS=windows GOARCH=arm64 CGO_ENABLED=0 GO111MODULE=on go build -trimpath '-ldflags=-s -w' -o OUTPUT .",
+      "recipe": "GOOS=windows GOARCH=arm64 CGO_ENABLED=0 GO111MODULE=on go build -buildvcs=false -trimpath '-ldflags=-s -w' -o OUTPUT .",
       "sha256": "05fafb3a36b0abf9aefac1314db16059d201ab98ae1c3f2799717f37123af5cd",
       "size": 774656,
       "reference": {
@@ -327,7 +327,7 @@
       "goos": "linux",
       "goarch": "386",
       "kind": "strip",
-      "recipe": "GOOS=linux GOARCH=386 CGO_ENABLED=0 GO111MODULE=on go build -trimpath '-ldflags=-s -w' -o OUTPUT .",
+      "recipe": "GOOS=linux GOARCH=386 CGO_ENABLED=0 GO111MODULE=on go build -buildvcs=false -trimpath '-ldflags=-s -w' -o OUTPUT .",
       "sha256": "82bc58d9e57539d674e4cb96509778fbf6ea5b3513bdabbdab743829c9a45c81",
       "size": 786432,
       "reference": {
@@ -402,7 +402,7 @@
       "goos": "linux",
       "goarch": "amd64",
       "kind": "cgo",
-      "recipe": "GOOS=linux GOARCH=amd64 CGO_ENABLED=1 GO111MODULE=on go build -trimpath -tags=fixturecgo -o OUTPUT . && strip --strip-all OUTPUT",
+      "recipe": "GOOS=linux GOARCH=amd64 CGO_ENABLED=1 GO111MODULE=on go build -buildvcs=false -trimpath -tags=fixturecgo -o OUTPUT . && strip --strip-all OUTPUT",
       "sha256": "b16ca8d3b1a8eb5e8e1da0ee397405cafeb72c89da550215efc9efca2c7f20aa",
       "size": 1251520,
       "reference": {
@@ -481,7 +481,7 @@
       "goos": "windows",
       "goarch": "amd64",
       "kind": "strip",
-      "recipe": "GOOS=windows GOARCH=amd64 CGO_ENABLED=0 GO111MODULE=on go build -trimpath '-ldflags=-s -w' -o OUTPUT .",
+      "recipe": "GOOS=windows GOARCH=amd64 CGO_ENABLED=0 GO111MODULE=on go build -buildvcs=false -trimpath '-ldflags=-s -w' -o OUTPUT .",
       "sha256": "20439374a4b8c96ba980ca061ded98c1ff3d6ae5910d773b09257fe6391878e0",
       "size": 1219072,
       "reference": {
@@ -556,7 +556,7 @@
       "goos": "darwin",
       "goarch": "arm64",
       "kind": "strip",
-      "recipe": "GOOS=darwin GOARCH=arm64 CGO_ENABLED=0 GO111MODULE=on go build -trimpath '-ldflags=-s -w' -o OUTPUT .",
+      "recipe": "GOOS=darwin GOARCH=arm64 CGO_ENABLED=0 GO111MODULE=on go build -buildvcs=false -trimpath '-ldflags=-s -w' -o OUTPUT .",
       "sha256": "ed85fab83fd958761bd0f32b3b7d7401cc2bf6bab502bc587c3ae0fee29621f5",
       "size": 1178930,
       "reference": {
@@ -631,7 +631,7 @@
       "goos": "linux",
       "goarch": "amd64",
       "kind": "pie",
-      "recipe": "GOOS=linux GOARCH=amd64 CGO_ENABLED=0 GO111MODULE=on go build -trimpath -buildmode=pie '-ldflags=-s -w' -o OUTPUT .",
+      "recipe": "GOOS=linux GOARCH=amd64 CGO_ENABLED=0 GO111MODULE=on go build -buildvcs=false -trimpath -buildmode=pie '-ldflags=-s -w' -o OUTPUT .",
       "sha256": "3e306eb8f137ba518ab57602246d3bb5478b74f5987f4b96473a7cbe6b0ee3c6",
       "size": 1327404,
       "reference": {
