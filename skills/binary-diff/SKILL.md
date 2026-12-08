@@ -188,3 +188,12 @@ functions matched and the report showed the 2 handlers that really changed and t
 moved to another package.
 
 Delphi packages have their own notes in the `delphi-bpl` skill.
+
+## Go executables
+
+A Go executable keeps the name of every function in its function table, even without symbols, and
+Ghidra's Go analyzer reads it for Go 1.18 to 1.26. For other versions, or when the analysis leaves
+the functions unnamed, apply the names before ghidriff pairs them, as for Delphi above, with
+`go-inspect names --base ghidra app_1.0.exe > old.names` in place of `bpl-xref vmt --names`.
+`go-inspect info` on both builds shows the dependencies and the Go version that changed, which explain
+much of a diff in the standard library and module code. The `golang-reverse` skill has the details.
