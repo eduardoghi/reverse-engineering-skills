@@ -3,7 +3,7 @@ use std::mem::size_of;
 use object::endian::{LittleEndian as LE, U16, U32, U64};
 use object::pe;
 
-use super::advance;
+use super::{TableIssue, TableStatus, advance};
 use crate::image::{MAX_NAME, head};
 use crate::{Budget, Error, PeKind, PeView, Result, Rva};
 
@@ -24,6 +24,7 @@ pub struct ImportTable<'a> {
     modules: Vec<&'a [u8]>,
     imports: Vec<Import<'a>>,
     by_slot: Vec<u32>,
+    status: TableStatus,
 }
 
 impl<'a> ImportTable<'a> {
@@ -32,46 +33,58 @@ impl<'a> ImportTable<'a> {
             modules: Vec::new(),
             imports: Vec::new(),
             by_slot: Vec::new(),
+            status: TableStatus::new(),
         };
-        let Some(dir) = image.directory(pe::IMAGE_DIRECTORY_ENTRY_IMPORT)? else {
+        let Some(dir) = result
+            .status
+            .directory(image, pe::IMAGE_DIRECTORY_ENTRY_IMPORT)?
+        else {
+            return Ok(result);
+        };
+        advance(dir.rva, dir.size)?;
+        let Some(span) = result
+            .status
+            .recover(image.tail(dir.rva), TableIssue::Directory)?
+        else {
             return Ok(result);
         };
         const WIDTH: usize = size_of::<pe::ImageImportDescriptor>();
-        let span = image.tail(dir.rva)?;
-        let declared = dir.size as usize;
-        if declared >= WIDTH && declared > span.len() {
-            return Err(Error::Malformed("import directory exceeds file region"));
-        }
-        // Some linkers leave Size zero or too small. In this case inspect at
-        // most one descriptor and still require the complete record.
-        let count = (declared / WIDTH).max(1);
+        let mut used = 0;
         let mut terminated = false;
-        for index in 0..count {
-            let raw = span
-                .get(index * WIDTH..)
-                .ok_or(Error::Malformed("import descriptor span"))?;
+        for raw in span.as_chunks::<WIDTH>().0 {
             let descriptor =
                 head::<pe::ImageImportDescriptor>(raw, budget, "import descriptor span")?;
+            used += WIDTH;
             if descriptor.is_null() {
                 terminated = true;
                 break;
             }
-            let name = image.name(Rva(descriptor.name.get(LE)), MAX_NAME, budget)?;
-            let module = result.modules.len() as u32;
-            budget.push(&mut result.modules, name)?;
             let iat = Rva(descriptor.first_thunk.get(LE));
             if iat.0 == 0 {
-                return Err(Error::Malformed("null import address table"));
+                result.status.damage(TableIssue::ImportDescriptor);
+                continue;
             }
+            let name = image.name(Rva(descriptor.name.get(LE)), MAX_NAME, budget);
+            let Some(name) = result.status.recover(name, TableIssue::ImportDescriptor)? else {
+                continue;
+            };
+            let module = result.modules.len() as u32;
+            budget.push(&mut result.modules, name)?;
             let lookup = match descriptor.original_first_thunk.get(LE) {
                 0 => iat,
                 lookup => Rva(lookup),
             };
-            result.read_thunks(image, lookup, iat, module, budget)?;
+            let thunks = result.read_thunks(image, lookup, iat, module, budget);
+            result.status.recover(thunks, TableIssue::ImportThunk)?;
         }
-        if !terminated && declared >= WIDTH {
-            return Err(Error::Malformed("missing import descriptor terminator"));
+        let declared = dir.size as usize;
+        if declared < used || declared > span.len() {
+            result.status.warn(TableIssue::DeclaredImportSize);
         }
+        if !terminated {
+            result.status.damage(TableIssue::ImportTerminator);
+        }
+        result.status.finish(!result.imports.is_empty());
         budget.allocate(&mut result.by_slot, result.imports.len())?;
         result.by_slot.extend(0..result.imports.len() as u32);
         budget.sort(result.by_slot.len())?;
@@ -114,33 +127,24 @@ impl<'a> ImportTable<'a> {
             if value == 0 {
                 return Ok(());
             }
-            let target = if value & ordinal_bit != 0 {
-                if value & !(ordinal_bit | u64::from(u16::MAX)) != 0 {
-                    return Err(Error::Malformed("reserved bits in ordinal thunk"));
-                }
-                ImportTarget::Ordinal(value as u16)
-            } else {
-                // PE32+ also encodes the name RVA in bits 30 through 0.
-                if value >= 1 << 31 {
-                    return Err(Error::Malformed("reserved bits in name thunk"));
-                }
-                let hint_rva = Rva(value as u32);
-                let raw = image.read(hint_rva, 2, budget)?;
-                let hint = head::<U16<LE>>(raw, budget, "import hint")?.get(LE);
-                let name = image.name(advance(hint_rva, 2)?, MAX_NAME, budget)?;
-                ImportTarget::Name { hint, name }
-            };
-            budget.push(
-                &mut self.imports,
-                Import {
-                    slot,
-                    target,
-                    module,
-                },
-            )?;
+            let target = import_target(image, value, ordinal_bit, budget);
+            if let Some(target) = self.status.recover(target, TableIssue::ImportThunk)? {
+                budget.push(
+                    &mut self.imports,
+                    Import {
+                        slot,
+                        target,
+                        module,
+                    },
+                )?;
+            }
             slot = advance(slot, width)?;
         }
         Err(Error::Malformed("missing import thunk terminator"))
+    }
+
+    pub fn status(&self) -> &TableStatus {
+        &self.status
     }
 
     pub fn modules(&self) -> &[&'a [u8]] {
@@ -161,4 +165,26 @@ impl<'a> ImportTable<'a> {
         let entry = &self.imports[self.by_slot[index] as usize];
         Some((self.modules[entry.module as usize], entry))
     }
+}
+
+fn import_target<'a>(
+    image: &PeView<'a>,
+    value: u64,
+    ordinal_bit: u64,
+    budget: &mut Budget,
+) -> Result<ImportTarget<'a>> {
+    if value & ordinal_bit != 0 {
+        if value & !(ordinal_bit | u64::from(u16::MAX)) != 0 {
+            return Err(Error::Malformed("reserved bits in ordinal thunk"));
+        }
+        return Ok(ImportTarget::Ordinal(value as u16));
+    }
+    if value >= 1 << 31 {
+        return Err(Error::Malformed("reserved bits in name thunk"));
+    }
+    let hint_rva = Rva(value as u32);
+    let raw = image.read(hint_rva, 2, budget)?;
+    let hint = head::<U16<LE>>(raw, budget, "import hint")?.get(LE);
+    let name = image.name(advance(hint_rva, 2)?, MAX_NAME, budget)?;
+    Ok(ImportTarget::Name { hint, name })
 }

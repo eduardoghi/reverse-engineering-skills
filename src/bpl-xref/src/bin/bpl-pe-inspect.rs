@@ -10,8 +10,8 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use bpl_xref::{
-    Budget, ExportTable, ExportTarget, ImageBytes, ImportTable, ImportTarget, Limits, PeView,
-    Relocations,
+    Budget, ExportTable, ExportTarget, Highlow, ImageBytes, ImportTable, ImportTarget, Limits,
+    PeView, Relocations, TableStatus,
 };
 
 fn main() -> ExitCode {
@@ -36,7 +36,7 @@ fn main() -> ExitCode {
 
 fn inspect(path: &Path, tables: bool, out: &mut impl Write) -> bpl_xref::Result<()> {
     let start = Instant::now();
-    let mut budget = Budget::new(Limits::for_input_bytes(path.metadata()?.len()));
+    let mut budget = Budget::new(Limits::for_inputs([path.metadata()?.len()])?);
     let file = ImageBytes::open(path, &mut budget)?;
     let image = PeView::parse(file.as_slice(), &mut budget)?;
     let load_ns = start.elapsed().as_nanos();
@@ -45,10 +45,21 @@ fn inspect(path: &Path, tables: bool, out: &mut impl Write) -> bpl_xref::Result<
     let imports = ImportTable::parse(&image, &mut budget)?;
     let relocations = Relocations::parse(&image, &mut budget)?;
     let index_ns = start.elapsed().as_nanos();
+    let statuses = [
+        ("exports", exports.status()),
+        ("imports", imports.status()),
+        ("relocations", relocations.status()),
+    ];
     if tables {
+        for (table, status) in statuses {
+            write_status(out, table, status)?;
+        }
         for (ordinal, target) in exports.slots() {
             match target {
                 ExportTarget::Hole => writeln!(out, "export\t{ordinal}\thole")?,
+                ExportTarget::Invalid(rva) => {
+                    writeln!(out, "export\t{ordinal}\tinvalid\t{:08x}", rva.0)?
+                }
                 ExportTarget::Address(rva) => writeln!(out, "export\t{ordinal}\t{:08x}", rva.0)?,
                 ExportTarget::Forwarder(forwarder) => {
                     write!(out, "export\t{ordinal}\tforward\t")?;
@@ -74,7 +85,7 @@ fn inspect(path: &Path, tables: bool, out: &mut impl Write) -> bpl_xref::Result<
                 }
             }
         }
-        for reloc in relocations.entries() {
+        for reloc in relocations.validated_entries() {
             write!(out, "reloc\t{:08x}\t{}", reloc.rva.0, reloc.kind)?;
             if let Some(adjustment) = reloc.highadj_addend() {
                 write!(out, "\t{adjustment}")?;
@@ -85,18 +96,39 @@ fn inspect(path: &Path, tables: bool, out: &mut impl Write) -> bpl_xref::Result<
         let budget = budget.used();
         writeln!(
             out,
-            "load_ns={load_ns} index_ns={index_ns} exports={} export_slots={} imports={} highlow={} relocations={} read_bytes={} memory_bytes={} work={}",
+            "load_ns={load_ns} index_ns={index_ns} exports={} export_slots={} imports={} highlow={} relocations={} read_bytes={} memory_bytes={} work={} exports_state={} imports_state={} relocations_state={}",
             exports.names().len(),
             exports.slot_count(),
             imports.entries().count(),
-            relocations.highlow().count(),
-            relocations.entries().len(),
+            match relocations.highlow() {
+                Highlow::Complete(entries) | Highlow::Partial(entries) => entries.count(),
+                Highlow::Absent | Highlow::Invalid => 0,
+            },
+            relocations.validated_entries().len(),
             budget.read_bytes,
             budget.memory_bytes,
-            budget.work
+            budget.work,
+            exports.status().state().as_str(),
+            imports.status().state().as_str(),
+            relocations.status().state().as_str(),
         )?;
     }
+    if !tables {
+        for (table, status) in statuses {
+            for (issue, count) in status.issues() {
+                eprintln!("{table} {} ({count})", issue.as_str());
+            }
+        }
+    }
     out.flush()?;
+    Ok(())
+}
+
+fn write_status(out: &mut impl Write, table: &str, status: &TableStatus) -> io::Result<()> {
+    writeln!(out, "state\t{table}\t{}", status.state().as_str())?;
+    for (issue, count) in status.issues() {
+        writeln!(out, "issue\t{table}\t{}\t{count}", issue.as_str())?;
+    }
     Ok(())
 }
 

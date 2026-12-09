@@ -4,7 +4,7 @@ use std::mem::size_of;
 use object::endian::{LittleEndian as LE, U16, U32};
 use object::pe;
 
-use super::advance;
+use super::{TableIssue, TableStatus, advance};
 use crate::image::{MAX_NAME, head, table};
 use crate::{Budget, Error, PeView, Result, Rva};
 
@@ -24,6 +24,7 @@ pub struct Forwarder<'a> {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ExportTarget<'a> {
     Hole,
+    Invalid(Rva),
     Address(Rva),
     Forwarder(Forwarder<'a>),
 }
@@ -38,7 +39,8 @@ pub struct ExportTable<'a> {
     pub module: Option<&'a [u8]>,
     base: u32,
     addresses: &'a [U32<LE>],
-    forwarders: Vec<(u32, Forwarder<'a>)>,
+    non_addresses: Vec<(u32, ExportTarget<'a>)>,
+    status: TableStatus,
     names: Vec<ExportName<'a>>,
     by_name: Vec<(u64, u32)>,
     by_rva: Vec<(Rva, u32)>,
@@ -51,30 +53,48 @@ impl<'a> ExportTable<'a> {
             module: None,
             base: 0,
             addresses: &[],
-            forwarders: Vec::new(),
+            non_addresses: Vec::new(),
+            status: TableStatus::new(),
             names: Vec::new(),
             by_name: Vec::new(),
             by_rva: Vec::new(),
             name_hash: RandomState::new(),
         };
-        let Some(dir) = image.directory(pe::IMAGE_DIRECTORY_ENTRY_EXPORT)? else {
+        let Some(dir) = result
+            .status
+            .directory(image, pe::IMAGE_DIRECTORY_ENTRY_EXPORT)?
+        else {
+            return Ok(result);
+        };
+        let end = advance(dir.rva, dir.size)?;
+        // A readable directory header and its RVA-addressed arrays can still
+        // be used when the rest of the advertised export range is damaged.
+        let Some(raw) = result
+            .status
+            .recover(image.tail(dir.rva), TableIssue::Directory)?
+        else {
             return Ok(result);
         };
         if dir.size < size_of::<pe::ImageExportDirectory>() as u32 {
-            return Err(Error::Malformed("export directory size"));
+            result.status.damage(TableIssue::Directory);
+            return Ok(result);
         }
-        let end = advance(dir.rva, dir.size)?;
-        if end.0 > image.image_size() {
-            return Err(Error::Malformed("export directory outside the image"));
+        if dir.size as usize > raw.len() || end.0 > image.image_size() {
+            result.status.damage(TableIssue::Directory);
         }
-        let raw = image
-            .tail(dir.rva)?
-            .get(..dir.size as usize)
-            .ok_or(Error::Malformed("export directory exceeds file region"))?;
-        let header = head::<pe::ImageExportDirectory>(raw, budget, "export directory")?;
+        let Some(header) = result.status.recover(
+            head::<pe::ImageExportDirectory>(raw, budget, "export directory"),
+            TableIssue::Directory,
+        )?
+        else {
+            return Ok(result);
+        };
         let module = Rva(header.name.get(LE));
         if module.0 != 0 {
-            result.module = Some(image.name(module, MAX_NAME, budget)?);
+            result.module = result.status.recover(
+                image.name(module, MAX_NAME, budget),
+                TableIssue::ExportNames,
+            )?;
         }
         result.base = header.base.get(LE);
         let functions = header.number_of_functions.get(LE);
@@ -82,15 +102,17 @@ impl<'a> ExportTable<'a> {
             result
                 .base
                 .checked_add(functions - 1)
-                .ok_or(Error::Malformed("export ordinal range"))?;
+                .ok_or(Error::Overflow("export ordinal range"))?;
         }
         result.addresses = export_array(
             image,
             header.address_of_functions.get(LE),
             functions,
             budget,
-            "export address table",
+            &mut result.status,
+            TableIssue::ExportAddresses,
         )?;
+        let mut has_forwarder = false;
         for (index, entry) in result.addresses.iter().enumerate() {
             let rva = Rva(entry.get(LE));
             if rva.0 == 0 {
@@ -98,47 +120,72 @@ impl<'a> ExportTable<'a> {
             }
             let ordinal = result.base + index as u32;
             if dir.rva <= rva && rva < end {
-                let raw = image.name(rva, (end.0 - rva.0) as usize, budget)?;
-                budget.push(&mut result.forwarders, (ordinal, parse_forwarder(raw)?))?;
-            } else {
-                if !image.memory_span(rva, 1) {
-                    return Err(Error::Malformed("export target outside mapped image"));
-                }
+                let forwarder = image
+                    .name(rva, (end.0 - rva.0) as usize, budget)
+                    .and_then(parse_forwarder);
+                let target = match result.status.recover(forwarder, TableIssue::Forwarder)? {
+                    Some(f) => {
+                        has_forwarder = true;
+                        ExportTarget::Forwarder(f)
+                    }
+                    None => ExportTarget::Invalid(rva),
+                };
+                budget.push(&mut result.non_addresses, (ordinal, target))?;
+            } else if image.memory_span(rva, 1) {
                 budget.push(&mut result.by_rva, (rva, ordinal))?;
+            } else {
+                result.status.damage(TableIssue::ExportTarget);
+                budget.push(
+                    &mut result.non_addresses,
+                    (ordinal, ExportTarget::Invalid(rva)),
+                )?;
             }
         }
 
         // The arrays and names have their own RVAs. Only forwarder strings
         // are identified and bounded by the directory's advertised interval.
         let count = header.number_of_names.get(LE);
+        if result.addresses.is_empty() && count != 0 {
+            result.status.damage(TableIssue::ExportNameAssociation);
+            return Ok(result);
+        }
         let pointers = export_array::<U32<LE>>(
             image,
             header.address_of_names.get(LE),
             count,
             budget,
-            "export name pointers",
+            &mut result.status,
+            TableIssue::ExportNames,
         )?;
         let ordinals = export_array::<U16<LE>>(
             image,
             header.address_of_name_ordinals.get(LE),
             count,
             budget,
-            "export name ordinals",
+            &mut result.status,
+            TableIssue::ExportNames,
         )?;
-        budget.allocate(&mut result.names, pointers.len())?;
-        budget.allocate(&mut result.by_name, pointers.len())?;
-        for (index, (pointer, ordinal)) in pointers.iter().zip(ordinals).enumerate() {
+        let count = pointers.len().min(ordinals.len());
+        budget.allocate(&mut result.names, count)?;
+        budget.allocate(&mut result.by_name, count)?;
+        for (pointer, ordinal) in pointers.iter().zip(ordinals) {
             let eat_index = u32::from(ordinal.get(LE));
             if result
                 .addresses
                 .get(eat_index as usize)
                 .is_none_or(|entry| entry.get(LE) == 0)
             {
-                return Err(Error::Malformed(
-                    "export name ordinal does not identify a target",
-                ));
+                result.status.damage(TableIssue::ExportNameAssociation);
+                continue;
             }
-            let name = image.name(Rva(pointer.get(LE)), MAX_NAME, budget)?;
+            let Some(name) = result.status.recover(
+                image.name(Rva(pointer.get(LE)), MAX_NAME, budget),
+                TableIssue::ExportNames,
+            )?
+            else {
+                continue;
+            };
+            let index = result.names.len();
             budget.work(name.len() as u64)?;
             result.names.push(ExportName {
                 name,
@@ -152,7 +199,14 @@ impl<'a> ExportTable<'a> {
         result.by_name.sort_unstable();
         budget.sort(result.by_rva.len())?;
         result.by_rva.sort_unstable();
+        result
+            .status
+            .finish(has_forwarder || !result.by_rva.is_empty());
         Ok(result)
+    }
+
+    pub fn status(&self) -> &TableStatus {
+        &self.status
     }
 
     pub fn names(&self) -> &[ExportName<'a>] {
@@ -165,14 +219,14 @@ impl<'a> ExportTable<'a> {
     }
 
     pub fn slots(&self) -> impl Iterator<Item = (u32, ExportTarget<'a>)> + '_ {
-        let mut forwarders = self.forwarders.iter().peekable();
+        let mut exceptions = self.non_addresses.iter().peekable();
         self.addresses
             .iter()
             .enumerate()
             .map(move |(index, entry)| {
                 let ordinal = self.base + index as u32;
-                let target = if forwarders.peek().is_some_and(|(next, _)| *next == ordinal) {
-                    ExportTarget::Forwarder(forwarders.next().unwrap().1)
+                let target = if exceptions.peek().is_some_and(|(next, _)| *next == ordinal) {
+                    exceptions.next().unwrap().1
                 } else {
                     address_or_hole(entry.get(LE))
                 };
@@ -184,10 +238,10 @@ impl<'a> ExportTable<'a> {
         let index = ordinal.checked_sub(self.base)? as usize;
         let entry = self.addresses.get(index)?;
         match self
-            .forwarders
+            .non_addresses
             .binary_search_by_key(&ordinal, |(ord, _)| *ord)
         {
-            Ok(index) => Some(ExportTarget::Forwarder(self.forwarders[index].1)),
+            Ok(index) => Some(self.non_addresses[index].1),
             Err(_) => Some(address_or_hole(entry.get(LE))),
         }
     }
@@ -235,15 +289,26 @@ fn export_array<'a, T: object::pod::Pod>(
     rva: u32,
     count: u32,
     budget: &mut Budget,
-    what: &'static str,
+    status: &mut TableStatus,
+    issue: TableIssue,
 ) -> Result<&'a [T]> {
     if count == 0 {
         return Ok(&[]);
     }
     if rva == 0 {
-        return Err(Error::Malformed(what));
+        status.damage(issue);
+        return Ok(&[]);
     }
-    table(image.tail(Rva(rva))?, count as usize, budget, what)
+    let Some(tail) = status.recover(image.tail(Rva(rva)), issue)? else {
+        return Ok(&[]);
+    };
+    let actual = tail.len() / size_of::<T>();
+    let count = count as usize;
+    if count > actual {
+        status.damage(issue);
+        return Ok(&[]);
+    }
+    table(tail, count, budget, "export array")
 }
 
 fn parse_forwarder(raw: &[u8]) -> Result<Forwarder<'_>> {
@@ -268,7 +333,7 @@ fn parse_forwarder(raw: &[u8]) -> Result<Forwarder<'_>> {
             ordinal = ordinal
                 .checked_mul(10)
                 .and_then(|n| n.checked_add(u16::from(digit - b'0')))
-                .ok_or(Error::Malformed("forwarder ordinal"))?;
+                .ok_or(Error::Overflow("forwarder ordinal"))?;
         }
         ForwarderTarget::Ordinal(ordinal)
     } else {

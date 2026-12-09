@@ -72,7 +72,13 @@ def check(executable):
             finally:
                 image.pe.close()
             output = subprocess.check_output([executable, "--tables", fixture], text=True, encoding="ascii", timeout=60)
-            actual = sorted(tuple(line.split("\t")) for line in output.splitlines())
+            rows = [tuple(line.split("\t")) for line in output.splitlines()]
+            states = {row[1]: row[2] for row in rows if row[0] == "state"}
+            keys = {"exports": "export", "imports": "import", "relocations": "reloc"}
+            assert states == {table: "complete" if any(row[0] == kind for row in expected) else "absent"
+                              for table, kind in keys.items()}, (name, states)
+            assert not any(row[0] == "issue" for row in rows), (name, rows)
+            actual = sorted(row for row in rows if row[0] != "state")
             if expected != actual:
                 missing, extra = Counter(expected) - Counter(actual), Counter(actual) - Counter(expected)
                 raise AssertionError(f"{name} differs (missing {missing.most_common(5)}, extra {extra.most_common(5)})")

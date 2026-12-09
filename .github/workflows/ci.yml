@@ -63,12 +63,15 @@ jobs:
           channel = tomllib.loads(Path("rust-toolchain.toml").read_text(encoding="utf-8"))["toolchain"]["channel"]
           subprocess.run(["rustup", "toolchain", "install", channel, "--profile", "minimal",
                           "--component", "rustfmt", "--component", "clippy"], check=True)
-      - name: Check the bpl-xref PE foundation
+      - name: Check bpl-xref formatting
         working-directory: src/bpl-xref
-        run: |
-          cargo fmt --check
-          cargo clippy --locked --all-targets -- -D warnings
-          cargo test --locked
+        run: cargo fmt --check
+      - name: Run Clippy on bpl-xref
+        working-directory: src/bpl-xref
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Run bpl-xref PE tests
+        working-directory: src/bpl-xref
+        run: cargo test --locked
       - name: Verify the bpl-xref PE build on Ubuntu
         if: runner.os == 'Linux'
         run: python src/bpl-xref/build.py --verify

@@ -6,6 +6,7 @@ use std::path::Path;
 use object::endian::{LittleEndian as LE, U16, U32};
 use object::{pe, pod};
 
+use crate::file_map::{self, FileMapping};
 use crate::{Budget, Error, FileOffset, Result, Rva, Va};
 
 const MAX_SECTIONS: usize = 4096;
@@ -27,7 +28,7 @@ impl ImageBytes {
         }
         let size = meta.len();
         budget.check_file(size)?;
-        budget.read(size.checked_add(1).ok_or(Error::Limit("read"))?)?;
+        budget.reserve_io(size.checked_add(1).ok_or(Error::Limit("file I/O"))?)?;
         let len = usize::try_from(size).map_err(|_| Error::Limit("file size"))?;
         let mut data = Vec::new();
         budget.allocate(&mut data, len)?;
@@ -60,15 +61,31 @@ pub struct Section {
     pub name: [u8; 8],
     pub rva: Rva,
     pub virtual_size: u32,
+    pub mapped_size: u32,
     pub file_offset: FileOffset,
     pub raw_size: u32,
     pub executable: bool,
     available: u32,
+    mapped_file_offset: FileOffset,
+    mapped_raw: u32,
+    mapped_available: u32,
 }
 
 impl Section {
-    fn image_size(self) -> u32 {
-        self.virtual_size.max(self.raw_size)
+    fn content_size(&self) -> u32 {
+        if self.virtual_size == 0 {
+            self.raw_size
+        } else {
+            self.virtual_size
+        }
+    }
+
+    pub fn mapped_file_offset(self) -> Option<FileOffset> {
+        (self.mapped_raw != 0).then_some(self.mapped_file_offset)
+    }
+
+    pub fn available_mapped_bytes(self) -> u32 {
+        self.mapped_available
     }
 
     pub fn available_raw_bytes(self) -> u32 {
@@ -78,9 +95,20 @@ impl Section {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AddressRegion {
-    File { offset: FileOffset, available: u32 },
-    ZeroFill { available: u32 },
-    Truncated { missing: u32 },
+    File {
+        offset: FileOffset,
+        available: u32,
+    },
+    ZeroFill {
+        available: u32,
+    },
+    Padding {
+        offset: Option<FileOffset>,
+        available: u32,
+    },
+    Truncated {
+        missing: u32,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -95,10 +123,13 @@ pub struct PeView<'a> {
     machine: u16,
     base: Va,
     image_size: u32,
+    declared_image_size: u32,
     headers: u32,
     directories: &'a [pe::ImageDataDirectory],
     sections: Vec<Section>,
-    by_file_offset: Vec<u16>,
+    file_mappings: Vec<FileMapping>,
+    section_alignment: u32,
+    file_alignment: u32,
 }
 
 impl<'a> PeView<'a> {
@@ -125,7 +156,16 @@ impl<'a> PeView<'a> {
             .get(..optional_size)
             .ok_or(Error::Malformed("optional header span"))?;
         let magic = head::<U16<LE>>(optional, budget, "optional header magic")?.get(LE);
-        let (kind, base, image_size, headers, directory_count, fixed_size) = match magic {
+        let (
+            kind,
+            base,
+            image_size,
+            headers,
+            directory_count,
+            fixed_size,
+            section_alignment,
+            file_alignment,
+        ) = match magic {
             pe::IMAGE_NT_OPTIONAL_HDR32_MAGIC => {
                 let h =
                     head::<pe::ImageOptionalHeader32>(optional, budget, "PE32 optional header")?;
@@ -136,6 +176,8 @@ impl<'a> PeView<'a> {
                     h.size_of_headers.get(LE),
                     h.number_of_rva_and_sizes.get(LE),
                     size_of::<pe::ImageOptionalHeader32>(),
+                    h.section_alignment.get(LE),
+                    h.file_alignment.get(LE),
                 )
             }
             pe::IMAGE_NT_OPTIONAL_HDR64_MAGIC => {
@@ -148,10 +190,17 @@ impl<'a> PeView<'a> {
                     h.size_of_headers.get(LE),
                     h.number_of_rva_and_sizes.get(LE),
                     size_of::<pe::ImageOptionalHeader64>(),
+                    h.section_alignment.get(LE),
+                    h.file_alignment.get(LE),
                 )
             }
             _ => return Err(Error::Malformed("optional header magic")),
         };
+        let alignment = Alignment::new(section_alignment, file_alignment)?;
+        let declared_image_size = image_size;
+        let image_size = declared_image_size
+            .checked_next_multiple_of(alignment.section)
+            .ok_or(Error::Overflow("image extent"))?;
         let last = image_size
             .checked_sub(1)
             .and_then(|end| base.checked_add_rva(Rva(end)))
@@ -183,18 +232,42 @@ impl<'a> PeView<'a> {
             budget,
             "section table",
         )?;
-        let (sections, by_file_offset) =
-            parse_sections(raw_sections, headers, image_size, data.len(), budget)?;
+        let sections = parse_sections(
+            raw_sections,
+            headers,
+            image_size,
+            data.len(),
+            alignment,
+            budget,
+        )?;
+        let mut file_mappings = Vec::new();
+        budget.allocate(&mut file_mappings, sections.len() + 1)?;
+        file_mappings.push(FileMapping::new(FileOffset(0), headers, Rva(0)));
+        for section in &sections {
+            if section.mapped_available != 0 {
+                file_mappings.push(FileMapping::new(
+                    section.mapped_file_offset,
+                    section.mapped_available,
+                    section.rva,
+                ));
+            }
+        }
+        budget.sort(file_mappings.len())?;
+        file_mappings.sort_unstable_by_key(|entry| (entry.start, entry.rva));
+        file_map::index(&mut file_mappings);
         Ok(Self {
             data,
             kind,
             machine: header.machine.get(LE).0,
             base,
             image_size,
+            declared_image_size,
             headers,
             directories,
             sections,
-            by_file_offset,
+            file_mappings,
+            section_alignment,
+            file_alignment,
         })
     }
 
@@ -212,6 +285,18 @@ impl<'a> PeView<'a> {
 
     pub fn image_size(&self) -> u32 {
         self.image_size
+    }
+
+    pub fn declared_image_size(&self) -> u32 {
+        self.declared_image_size
+    }
+
+    pub fn section_alignment(&self) -> u32 {
+        self.section_alignment
+    }
+
+    pub fn file_alignment(&self) -> u32 {
+        self.file_alignment
     }
 
     pub fn sections(&self) -> &[Section] {
@@ -236,47 +321,67 @@ impl<'a> PeView<'a> {
                 available: self.headers - rva.0,
             });
         }
-        let index = self
-            .sections
-            .partition_point(|s| s.rva <= rva)
-            .checked_sub(1)?;
-        let section = self.sections[index];
-        let delta = rva.0 - section.rva.0;
-        if delta < section.available {
-            Some(AddressRegion::File {
-                offset: FileOffset(section.file_offset.0 + u64::from(delta)),
-                available: section.available - delta,
-            })
-        } else if delta < section.raw_size {
+        let (section, delta) = self.section_at(rva)?;
+        let body = section.content_size();
+        let end = if delta < body {
+            body
+        } else {
+            section.mapped_size
+        };
+        if delta < section.mapped_available {
+            let offset = FileOffset(section.mapped_file_offset.0 + u64::from(delta));
+            let available = section.mapped_available.min(end) - delta;
+            if delta < body {
+                Some(AddressRegion::File { offset, available })
+            } else {
+                Some(AddressRegion::Padding {
+                    offset: Some(offset),
+                    available,
+                })
+            }
+        } else if delta < section.mapped_raw {
             Some(AddressRegion::Truncated {
-                missing: section.raw_size - delta,
+                missing: section.mapped_raw.min(end) - delta,
             })
-        } else if delta < section.image_size() {
+        } else if delta < body {
             Some(AddressRegion::ZeroFill {
-                available: section.image_size() - delta,
+                available: body - delta,
             })
         } else {
-            None
+            Some(AddressRegion::Padding {
+                offset: None,
+                available: end - delta,
+            })
         }
     }
 
     pub fn rva_to_offset(&self, rva: Rva) -> Option<FileOffset> {
         match self.region(rva)? {
             AddressRegion::File { offset, .. } => Some(offset),
+            AddressRegion::Padding { offset, .. } => offset,
             _ => None,
         }
     }
 
-    pub fn offset_to_rva(&self, offset: FileOffset) -> Option<Rva> {
-        if offset.0 < u64::from(self.headers) {
-            return Some(Rva(offset.0 as u32));
-        }
+    /// Visits each file-backed mapping, ordered by its physical start and then RVA.
+    /// Shared bytes can map to several RVAs, including an alias of the headers.
+    pub fn visit_offset_rvas(
+        &self,
+        offset: FileOffset,
+        budget: &mut Budget,
+        mut callback: impl FnMut(Rva),
+    ) -> Result<()> {
+        file_map::visit(&self.file_mappings, offset, budget, &mut callback)
+    }
+
+    fn section_at(&self, rva: Rva) -> Option<(&Section, u32)> {
         let index = self
-            .by_file_offset
-            .partition_point(|&i| self.sections[usize::from(i)].file_offset <= offset);
-        let section = self.sections[usize::from(*self.by_file_offset.get(index.checked_sub(1)?)?)];
-        let delta = offset.0 - section.file_offset.0;
-        (delta < u64::from(section.available)).then(|| Rva(section.rva.0 + delta as u32))
+            .sections
+            .partition_point(|s| s.rva <= rva)
+            .checked_sub(1)?;
+        let section = &self.sections[index];
+        let delta = rva.0 - section.rva.0;
+        (delta < section.mapped_size).then_some((section, delta))
     }
 
     /// A span must be wholly file backed by one region, including its last byte.
@@ -290,11 +395,18 @@ impl<'a> PeView<'a> {
     }
 
     pub(crate) fn tail(&self, rva: Rva) -> Result<&'a [u8]> {
-        let Some(AddressRegion::File { offset, available }) = self.region(rva) else {
-            return Err(Error::Malformed("RVA has no file bytes"));
-        };
-        let start = offset.0 as usize;
-        Ok(&self.data[start..start + available as usize])
+        if rva.0 < self.headers {
+            return Ok(&self.data[rva.0 as usize..self.headers as usize]);
+        }
+        if let Some((section, delta)) = self.section_at(rva)
+            && delta < section.mapped_available
+        {
+            let offset = section.mapped_file_offset.0 as usize;
+            return Ok(
+                &self.data[offset + delta as usize..offset + section.mapped_available as usize]
+            );
+        }
+        Err(Error::Malformed("RVA has no file bytes"))
     }
 
     pub(crate) fn directory(&self, index: usize) -> Result<Option<Directory>> {
@@ -340,15 +452,30 @@ impl<'a> PeView<'a> {
         if rva.0 < self.headers {
             return bytes <= self.headers - rva.0;
         }
-        let Some(index) = self
-            .sections
-            .partition_point(|s| s.rva <= rva)
-            .checked_sub(1)
-        else {
-            return false;
-        };
-        let section = self.sections[index];
-        bytes <= section.image_size().saturating_sub(rva.0 - section.rva.0)
+        self.section_at(rva)
+            .is_some_and(|(section, delta)| bytes <= section.mapped_size - delta)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Alignment {
+    section: u32,
+    flat: bool,
+}
+
+impl Alignment {
+    fn new(section: u32, file: u32) -> Result<Self> {
+        // This static mapper uses the 4 KiB page convention of the Delphi corpus.
+        let flat = section < 4096;
+        if !section.is_power_of_two()
+            || !file.is_power_of_two()
+            || file > section
+            || (flat && file != section)
+            || (!flat && !(512..=65536).contains(&file))
+        {
+            return Err(Error::Malformed("section and file alignment"));
+        }
+        Ok(Self { section, flat })
     }
 }
 
@@ -357,69 +484,84 @@ fn parse_sections(
     headers: u32,
     image_size: u32,
     file_len: usize,
+    alignment: Alignment,
     budget: &mut Budget,
-) -> Result<(Vec<Section>, Vec<u16>)> {
+) -> Result<Vec<Section>> {
     let mut sections = Vec::new();
     budget.allocate(&mut sections, raw_sections.len())?;
     for raw in raw_sections {
         let raw_size = raw.size_of_raw_data.get(LE);
+        let virtual_size = raw.virtual_size.get(LE);
+        let rva = Rva(raw.virtual_address.get(LE));
         let offset = u64::from(raw.pointer_to_raw_data.get(LE));
-        let section = Section {
+        let body = if virtual_size == 0 {
+            raw_size
+        } else {
+            virtual_size
+        };
+        if body == 0 {
+            continue;
+        }
+        let mapped_size = body
+            .checked_next_multiple_of(alignment.section)
+            .ok_or(Error::Overflow("section extent"))?;
+        if rva.0 < headers
+            || !rva.0.is_multiple_of(alignment.section)
+            || rva
+                .checked_add(mapped_size)
+                .ok_or(Error::Overflow("section RVA"))?
+                .0
+                > image_size
+        {
+            return Err(Error::Malformed("section image range or alignment"));
+        }
+        if alignment.flat && raw_size != 0 && offset != u64::from(rva.0) {
+            return Err(Error::Malformed(
+                "non-flat file offset in low-alignment image",
+            ));
+        }
+        if offset == 0 && raw_size != 0 {
+            return Err(Error::Malformed("raw section without file offset"));
+        }
+        // Page-aligned images use sector boundaries for the mapped file start.
+        // Keep the declared extent and do not infer bytes after its raw end.
+        let start = if alignment.flat {
+            offset
+        } else {
+            offset & !511
+        };
+        let mapped_raw = if raw_size == 0 {
+            0
+        } else {
+            (offset - start + u64::from(raw_size)).min(u64::from(mapped_size)) as u32
+        };
+        sections.push(Section {
             name: raw.name,
-            rva: Rva(raw.virtual_address.get(LE)),
-            virtual_size: raw.virtual_size.get(LE),
+            rva,
+            virtual_size,
+            mapped_size,
             file_offset: FileOffset(offset),
             raw_size,
             executable: raw.characteristics.get(LE).0 & pe::IMAGE_SCN_MEM_EXECUTE.0 != 0,
             available: ((file_len as u64)
                 .saturating_sub(offset)
                 .min(u64::from(raw_size))) as u32,
-        };
-        if section.image_size() == 0 {
-            continue;
-        }
-        if section.rva.0 < headers
-            || section
-                .rva
-                .checked_add(section.image_size())
-                .is_none_or(|end| end.0 > image_size)
-        {
-            return Err(Error::Malformed("section image range"));
-        }
-        if raw_size != 0 && offset < u64::from(headers) {
-            return Err(Error::Malformed("section raw data overlaps headers"));
-        }
-        sections.push(section);
+            mapped_file_offset: FileOffset(start),
+            mapped_raw,
+            mapped_available: ((file_len as u64)
+                .saturating_sub(start)
+                .min(u64::from(mapped_raw))) as u32,
+        });
     }
     budget.sort(sections.len())?;
     sections.sort_unstable_by_key(|s| s.rva);
     if sections
         .windows(2)
-        .any(|pair| pair[0].rva.0 + pair[0].image_size() > pair[1].rva.0)
+        .any(|pair| pair[0].rva.0 + pair[0].mapped_size > pair[1].rva.0)
     {
-        return Err(Error::Malformed("overlapping section RVAs"));
+        return Err(Error::Malformed("ambiguous overlapping section RVAs"));
     }
-    let mut by_file_offset = Vec::new();
-    budget.allocate(&mut by_file_offset, sections.len())?;
-    by_file_offset.extend(
-        sections
-            .iter()
-            .enumerate()
-            .filter(|(_, s)| s.raw_size != 0)
-            .map(|(index, _)| index as u16),
-    );
-    budget.sort(by_file_offset.len())?;
-    by_file_offset.sort_unstable_by_key(|&i| sections[usize::from(i)].file_offset);
-    for pair in by_file_offset.windows(2) {
-        let (left, right) = (
-            sections[usize::from(pair[0])],
-            sections[usize::from(pair[1])],
-        );
-        if left.file_offset.0 + u64::from(left.raw_size) > right.file_offset.0 {
-            return Err(Error::Malformed("overlapping section file offsets"));
-        }
-    }
-    Ok((sections, by_file_offset))
+    Ok(sections)
 }
 
 pub(crate) fn head<'a, T: pod::Pod>(

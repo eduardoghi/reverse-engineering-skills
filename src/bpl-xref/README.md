@@ -16,36 +16,56 @@ and safe to write to a terminal. The text is a development format.
 
 ## Reading policy
 
-- PE32 and PE32+ headers share an address mapper. A virtual address, RVA and file
-  offset are different types. The mapper distinguishes file-backed data, zero-fill,
-  missing bytes after truncation and gaps. Multi-byte reads stay in one file-backed
-  region. Sections claim the greater of their declared virtual and raw sizes.
-  Overlapping claims in the RVA or file space are rejected.
-- Export tables are read by their own RVAs. Their placement before the directory
-  header is supported by the existing fixtures. Only a forwarder string is
-  constrained to the export directory interval, as prescribed by PE/COFF. Its
-  library and target are separated at the first dot. Ordinals are interpreted
-  unsigned, aliases retain name-table order and gaps remain holes.
-- Imports use the lookup table or IAT as specified by the descriptor. A size
-  field shorter than one descriptor permits inspecting one complete descriptor.
-  Otherwise the descriptor terminator must occur within the declared size.
-  Thunks and their terminators stay inside a file region, while IAT slots must
-  refer to mapped image memory. Import names are borrowed raw bytes.
-- Base relocation blocks are checked for extent and alignment. ABSOLUTE padding
-  is omitted and HIGHADJ consumes its second word as data. Recognized types use
-  their width when validating target spans. Other types are exposed as raw
-  records. Delay imports and resource payload parsing belong to later stages.
-- The budget limits an individual input, cumulative file reads, memory
-  reservations and work. The probe scales those limits by input size with absolute
-  ceilings. Work units account for scanned bytes and a sorting
-  allowance. Memory charges include both reservations during vector growth.
-  These counters describe work done by this crate and are not an RSS estimate
-  or an isolation mechanism. The development listing also has an output cap.
+- RVA mappings are unique. Physical byte ranges may alias. Reverse lookup visits every
+  matching RVA through an interval index. Regions distinguish available file bytes,
+  declared content zero-fill, alignment padding with or without file backing,
+  missing raw bytes and unmapped gaps. Readable spans stay within one file-backed
+  mapping. Conflicting virtual ranges are a structural error.
+- Round a nonzero VirtualSize up to SectionAlignment to obtain the virtual extent.
+  Use SizeOfRawData in that calculation only when VirtualSize is zero. Raw backing is
+  capped by the resulting virtual extent. The declared physical extent and actual
+  available bytes remain separately observable. The mapped image extent rounds
+  the declared SizeOfImage to SectionAlignment while keeping both values. This
+  mapper uses the 4 KiB page
+  convention of the tested Delphi corpus. Below that alignment it requires equal
+  FileAlignment and SectionAlignment and matching file offsets and RVAs for backed
+  sections. For page-aligned images it uses a 512-byte sector origin for raw
+  offsets, without inferring file bytes past the declared raw end.
+- Export tables have their own RVAs. This permits arrays before the directory
+  header that the existing fixtures require. Forwarder strings stay in the directory
+  interval. The parser distinguishes holes, invalid raw targets, forwarders and
+  mapped addresses. Invalid associations are skipped and counted. Aliases retain
+  name-table order, and indexes only confirm mapped targets.
+- Imports read descriptors up to the null terminator inside a single backed region.
+  Short, zero or overlong directory sizes are recorded. An undersized directory
+  can still produce a complete table with a warning. Malformed descriptors and
+  thunks do not erase validated records. Overlapping IAT slots are ambiguous and
+  produce an error.
+- Base relocation blocks are checked for extent and alignment. Truncation stops
+  the block walk and keeps validated earlier records. A block with an unaligned
+  page RVA is skipped as declared. An out-of-image target is excluded. ABSOLUTE
+  padding is omitted. HIGHADJ consumes its second word as data. Other types may
+  be exposed as raw records with architecture-specific semantics.
+- Table states are absent, complete, partial and invalid. Partial tables contain
+  validated entries and evidence of damage. Invalid tables have no usable entries.
+  Absent directories have no damage. The HIGHLOW API exposes these states
+  explicitly so a caller can distinguish byte-scan fallback from incomplete data.
+  Limit, allocation and arithmetic failures propagate as errors. The development
+  listing emits state and issue records alongside the data.
+- A budget covers file I/O, requested memory and processing. File I/O reserves
+  the bytes requested from disk and one EOF-check byte per input. Reading an
+  in-memory slice charges work rather than I/O. Plan a shared budget from known
+  input sizes using `Limits::for_inputs` and reuse it across image loads and table
+  parsers. The per-file cap still applies, vector growth is charged cumulatively,
+  and the debug listing has an output cap. These counters measure accounted work
+  and do not express actual RSS or isolation.
 
-The policy follows the [Microsoft PE/COFF specification](https://learn.microsoft.com/en-us/windows/win32/debug/pe-format)
-and the Delphi fixture corpus. The low-level `object` layouts provide a borrowed
-view of validated structures. Sections and symbol tables use the mapping and
-limits above.
+Sources for the mapping policy are Microsoft's format, the Corkami samples and
+the Wine implementation, with repository fixtures and real Delphi binaries as
+compatibility checks. The parser models a bounded static view of image mappings.
+[PE/COFF specification](https://learn.microsoft.com/en-us/windows/win32/debug/pe-format)
+[Corkami PE notes](https://github.com/corkami/docs/blob/master/PE/PE.md)
+[Wine image mapper](https://github.com/wine-mirror/wine/blob/master/dlls/ntdll/unix/virtual.c)
 
 ## Build verification
 

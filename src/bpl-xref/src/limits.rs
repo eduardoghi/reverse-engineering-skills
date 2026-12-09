@@ -5,6 +5,7 @@ use crate::{Error, Result};
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
     pub file_bytes: u64,
+    /// Bytes reserved for file I/O, including EOF checks.
     pub read_bytes: u64,
     pub memory_bytes: u64,
     pub work: u64,
@@ -28,6 +29,27 @@ impl Limits {
             work: scaled(24, 4 << 20, caps.work),
         }
     }
+
+    /// Plan one budget from the declared sizes of all inputs. Opening inputs
+    /// still charges the actual size and an EOF probe to the shared budget.
+    pub fn for_inputs(sizes: impl IntoIterator<Item = u64>) -> Result<Self> {
+        let caps = Self::default();
+        let mut total = 0u64;
+        let mut io = 0u64;
+        for size in sizes {
+            if size > caps.file_bytes {
+                return Err(Error::Limit("file size"));
+            }
+            total = total.checked_add(size).ok_or(Error::Limit("file I/O"))?;
+            io = io.checked_add(size + 1).ok_or(Error::Limit("file I/O"))?;
+            if io > caps.read_bytes {
+                return Err(Error::Limit("file I/O"));
+            }
+        }
+        let mut limits = Self::for_input_bytes(total);
+        limits.read_bytes = limits.read_bytes.max(io);
+        Ok(limits)
+    }
 }
 
 impl Default for Limits {
@@ -43,6 +65,7 @@ impl Default for Limits {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Counters {
+    /// Bytes reserved for file I/O, including EOF checks.
     pub read_bytes: u64,
     pub memory_bytes: u64,
     pub work: u64,
@@ -74,12 +97,12 @@ impl Budget {
         Ok(())
     }
 
-    pub(crate) fn read(&mut self, bytes: u64) -> Result<()> {
+    pub(crate) fn reserve_io(&mut self, bytes: u64) -> Result<()> {
         charge(
             &mut self.used.read_bytes,
             bytes,
             self.limits.read_bytes,
-            "read",
+            "file I/O",
         )
     }
 

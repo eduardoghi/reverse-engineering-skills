@@ -1,8 +1,9 @@
 #![forbid(unsafe_code)]
 
 use bpl_xref::{
-    AddressRegion, Budget, Error, ExportTable, ExportTarget, FileOffset, ForwarderTarget,
-    ImageBytes, ImportTable, ImportTarget, Limits, PeKind, PeView, Relocations, Rva, Va,
+    AddressRegion, Budget, Error, ExportTable, ExportTarget, FileOffset, ForwarderTarget, Highlow,
+    ImageBytes, ImportTable, ImportTarget, Limits, PeKind, PeView, Relocations, Rva, TableIssue,
+    TableState, Va,
 };
 
 const OPTIONAL: usize = 0x98;
@@ -125,8 +126,12 @@ fn layouts_and_region_boundaries() {
         assert_eq!(pe.va_to_rva(Va(base - 1)), None);
         assert_eq!(pe.rva_to_va(Rva(u32::MAX)), None);
         assert_eq!(pe.rva_to_offset(Rva(0x1000)), Some(FileOffset(0x200)));
-        assert_eq!(pe.offset_to_rva(FileOffset(0x37f)), Some(Rva(0x117f)));
-        assert_eq!(pe.offset_to_rva(FileOffset(0x380)), None);
+        let mut offsets = Vec::new();
+        pe.visit_offset_rvas(FileOffset(0x37f), &mut b, |rva| offsets.push(rva))
+            .unwrap();
+        pe.visit_offset_rvas(FileOffset(0x380), &mut b, |_| panic!("unexpected mapping"))
+            .unwrap();
+        assert_eq!(offsets, [Rva(0x117f)]);
         assert_eq!(pe.rva_to_offset(Rva(0x1ff)), Some(FileOffset(0x1ff)));
         assert_eq!(
             pe.region(Rva(0x1180)),
@@ -136,7 +141,13 @@ fn layouts_and_region_boundaries() {
             pe.region(Rva(0x1200)),
             Some(AddressRegion::ZeroFill { available: 0x100 })
         );
-        assert_eq!(pe.region(Rva(0x1300)), None);
+        assert_eq!(
+            pe.region(Rva(0x1300)),
+            Some(AddressRegion::Padding {
+                offset: None,
+                available: 0xd00
+            })
+        );
         assert!(pe.read(Rva(0x117f), 2, &mut b).is_err());
         assert!(pe.read(Rva(0x1ff), 2, &mut b).is_err());
     }
@@ -152,14 +163,20 @@ fn ambiguous_and_out_of_bounds_headers() {
     put_u16(&mut d, 0x86, 2);
     assert!(matches!(
         PeView::parse(&d, &mut b),
-        Err(Error::Malformed("overlapping section RVAs"))
+        Err(Error::Malformed("ambiguous overlapping section RVAs"))
     ));
-    put_u32(&mut d, OPTIONAL + 56, 0x3000);
+    put_u32(&mut d, OPTIONAL + 56, 0x2200);
     put_u32(&mut d, section + 52, 0x2000);
-    assert!(matches!(
-        PeView::parse(&d, &mut b),
-        Err(Error::Malformed("overlapping section file offsets"))
-    ));
+    let pe = PeView::parse(&d, &mut b).unwrap();
+    assert_eq!(
+        (pe.declared_image_size(), pe.image_size()),
+        (0x2200, 0x3000)
+    );
+    let mut aliases = Vec::new();
+    pe.visit_offset_rvas(FileOffset(0x240), &mut b, |rva| aliases.push(rva))
+        .unwrap();
+    assert_eq!(aliases, [Rva(0x1040), Rva(0x2040)]);
+    assert_eq!(pe.rva_to_offset(Rva(0x2040)), Some(FileOffset(0x240)));
     put_u32(&mut d, dirs(false) - 4, u32::MAX);
     assert!(matches!(
         PeView::parse(&d, &mut b),
@@ -179,7 +196,21 @@ fn export_aliases_holes_and_forwarders() {
     let image = PeView::parse(&d, &mut b).unwrap();
     let exp = ExportTable::parse(&image, &mut b).unwrap();
     assert_eq!(exp.slot_count(), 5);
-    assert_eq!(exp.names().len(), 4);
+    assert_eq!(exp.status().state(), TableState::Complete);
+    let names: Vec<_> = exp
+        .names()
+        .iter()
+        .map(|entry| (entry.name, entry.ordinal))
+        .collect();
+    assert_eq!(
+        names,
+        [
+            (b"One".as_slice(), 7),
+            (b"Alias", 7),
+            (b"Fwd", 9),
+            (b"Another", 10)
+        ]
+    );
     assert_eq!(exp.by_name(b"Alias", &mut b).unwrap().unwrap().ordinal, 7);
     assert_eq!(exp.by_name(b"One", &mut b).unwrap().unwrap().ordinal, 7);
     assert_eq!(exp.by_name(b"one", &mut b).unwrap(), None);
@@ -220,10 +251,9 @@ fn high_unsigned_ordinals_and_hostile_array_count() {
     put_u32(&mut d, RAW + 0x100 + 20, u32::MAX - 7);
     let pe = PeView::parse(&d, &mut b).unwrap();
     let before = b.used().memory_bytes;
-    assert!(matches!(
-        ExportTable::parse(&pe, &mut b),
-        Err(Error::Malformed("export address table"))
-    ));
+    let table = ExportTable::parse(&pe, &mut b).unwrap();
+    assert_eq!(table.status().state(), TableState::Invalid);
+    assert_eq!(table.slot_count(), 0);
     assert_eq!(b.used().memory_bytes, before);
 }
 
@@ -273,22 +303,29 @@ fn imports_with_fallback_lookup_and_zero_directory_size() {
 }
 
 #[test]
-fn unterminated_import_descriptor_and_reserved_thunk_bits() {
+fn short_import_directory_and_reserved_thunk_bits() {
     let mut d = imports_fixture(true);
     put_u64(&mut d, RAW + 0x68, (1 << 63) | (1 << 32) | 42);
     let mut b = Budget::default();
     let pe = PeView::parse(&d, &mut b).unwrap();
-    assert!(matches!(
-        ImportTable::parse(&pe, &mut b),
-        Err(Error::Malformed("reserved bits in ordinal thunk"))
-    ));
+    let imports = ImportTable::parse(&pe, &mut b).unwrap();
+    assert_eq!(imports.status().state(), TableState::Partial);
+    assert_eq!(imports.entries().count(), 1);
+    assert!(
+        imports
+            .status()
+            .issues()
+            .any(|(issue, _)| issue == TableIssue::ImportThunk)
+    );
     put_u64(&mut d, RAW + 0x68, (1 << 63) | 42);
     directory(&mut d, true, 1, 0x1000, 20);
     let pe = PeView::parse(&d, &mut b).unwrap();
-    assert!(matches!(
-        ImportTable::parse(&pe, &mut b),
-        Err(Error::Malformed("missing import descriptor terminator"))
-    ));
+    let imports = ImportTable::parse(&pe, &mut b).unwrap();
+    assert_eq!(imports.status().state(), TableState::Complete);
+    assert_eq!(
+        imports.status().issues().collect::<Vec<_>>(),
+        [(TableIssue::DeclaredImportSize, 1)]
+    );
 }
 
 #[test]
@@ -303,23 +340,32 @@ fn relocation_types_padding_and_highadj_pair() {
     let mut b = Budget::default();
     let pe = PeView::parse(&d, &mut b).unwrap();
     let reloc = Relocations::parse(&pe, &mut b).unwrap();
-    assert!(reloc.present);
-    assert_eq!(reloc.highlow().collect::<Vec<_>>(), [Rva(0x1050)]);
-    assert_eq!(reloc.entries()[1].highadj_addend(), Some(0xf876u16 as i16));
-    assert_eq!(reloc.entries()[2].kind, 10);
+    let Highlow::Complete(entries) = reloc.highlow() else {
+        panic!("expected complete relocation data")
+    };
+    assert_eq!(entries.collect::<Vec<_>>(), [Rva(0x1050)]);
+    assert_eq!(
+        reloc.validated_entries()[1].highadj_addend(),
+        Some(0xf876u16 as i16)
+    );
+    assert_eq!(reloc.validated_entries()[2].kind, 10);
     put_u32(&mut d, RAW + 4, 14);
     let pe = PeView::parse(&d, &mut b).unwrap();
-    assert!(matches!(
-        Relocations::parse(&pe, &mut b),
-        Err(Error::Malformed("base relocation block span or alignment"))
-    ));
+    let reloc = Relocations::parse(&pe, &mut b).unwrap();
+    assert!(matches!(reloc.highlow(), Highlow::Invalid));
+    assert_eq!(
+        reloc.status().issues().collect::<Vec<_>>(),
+        [(TableIssue::RelocationBlock, 1)]
+    );
     put_u32(&mut d, RAW + 4, 16);
     put_u16(&mut d, RAW + 14, 0x4080);
     let pe = PeView::parse(&d, &mut b).unwrap();
-    assert!(matches!(
-        Relocations::parse(&pe, &mut b),
-        Err(Error::Malformed("missing HIGHADJ addend"))
-    ));
+    let reloc = Relocations::parse(&pe, &mut b).unwrap();
+    assert!(matches!(reloc.highlow(), Highlow::Partial(_)));
+    assert_eq!(
+        reloc.status().issues().collect::<Vec<_>>(),
+        [(TableIssue::RelocationAddend, 1)]
+    );
 }
 
 #[test]
@@ -343,8 +389,10 @@ fn cumulative_budgets_charge_before_allocating_or_reading() {
         PeView::parse(&d, &mut bounded),
         Err(Error::Limit("work"))
     ));
+    let mut header_budget = Budget::default();
+    PeView::parse(&d, &mut header_budget).unwrap();
     let mut no_index = Budget::new(Limits {
-        memory_bytes: 80,
+        memory_bytes: header_budget.used().memory_bytes + 1,
         ..Limits::default()
     });
     let pe = PeView::parse(&d, &mut no_index).unwrap();
@@ -365,7 +413,7 @@ fn cumulative_budgets_charge_before_allocating_or_reading() {
     let before = read.used().memory_bytes;
     assert!(matches!(
         ImageBytes::open(&path, &mut read),
-        Err(Error::Limit("read"))
+        Err(Error::Limit("file I/O"))
     ));
     assert_eq!(read.used().memory_bytes, before);
 }
@@ -412,4 +460,219 @@ fn scaled_limits_keep_absolute_ceilings() {
     assert!(small.work < large.work);
     assert_eq!(large.memory_bytes, Limits::default().memory_bytes);
     assert_eq!(large.work, Limits::default().work);
+}
+
+#[test]
+fn alignment_distinguishes_bodies_raw_padding_and_excess() {
+    let mut d = image(false, 0x1200, 0x100);
+    let section = dirs(false) + 16 * 8;
+    let copy = d[section..section + 40].to_vec();
+    d[section + 40..section + 80].copy_from_slice(&copy);
+    put_u16(&mut d, 0x86, 2);
+    put_u32(&mut d, section + 52, 0x2000);
+    put_u32(&mut d, section + 56, 0x200);
+    put_u32(&mut d, section + 60, 0x1200);
+
+    let mut budget = Budget::default();
+    let pe = PeView::parse(&d, &mut budget).unwrap();
+    assert_eq!(pe.sections()[0].virtual_size, 0x100);
+    assert_eq!(pe.sections()[0].mapped_size, 0x1000);
+    assert_eq!(pe.sections()[0].raw_size, 0x1200);
+    assert_eq!(pe.sections()[0].available_raw_bytes(), 0x1200);
+    assert_eq!(pe.sections()[0].available_mapped_bytes(), 0x1000);
+    assert_eq!(
+        pe.region(Rva(0x1100)),
+        Some(AddressRegion::Padding {
+            offset: Some(FileOffset(0x300)),
+            available: 0xf00,
+        })
+    );
+    assert_eq!(pe.rva_to_offset(Rva(0x2000)), Some(FileOffset(0x1200)));
+}
+
+#[test]
+fn low_alignment_and_zero_virtual_size() {
+    let mut d = image(false, 0x200, 0);
+    let section = dirs(false) + 16 * 8;
+    let mut budget = Budget::default();
+    let pe = PeView::parse(&d, &mut budget).unwrap();
+    assert_eq!(pe.sections()[0].virtual_size, 0);
+    assert_eq!(pe.sections()[0].mapped_size, 0x1000);
+    assert_eq!(
+        pe.region(Rva(0x1000)),
+        Some(AddressRegion::File {
+            offset: FileOffset(0x200),
+            available: 0x200,
+        })
+    );
+    put_u32(&mut d, OPTIONAL + 32, 0x200);
+    put_u32(&mut d, OPTIONAL + 56, 0x400);
+    put_u32(&mut d, section + 12, 0x200);
+    let pe = PeView::parse(&d, &mut budget).unwrap();
+    assert_eq!(
+        (pe.section_alignment(), pe.file_alignment()),
+        (0x200, 0x200)
+    );
+    assert_eq!(pe.sections()[0].mapped_size, 0x200);
+    assert_eq!(pe.rva_to_offset(Rva(0x201)), Some(FileOffset(0x201)));
+    put_u32(&mut d, section + 20, 0x400);
+    assert!(matches!(
+        PeView::parse(&d, &mut budget),
+        Err(Error::Malformed(
+            "non-flat file offset in low-alignment image"
+        ))
+    ));
+}
+
+#[test]
+fn import_size_does_not_bound_descriptors_and_other_tables_survive() {
+    for size in [0, 20, 40, 60] {
+        let mut d = imports_fixture(false);
+        directory(&mut d, false, 1, 0x1000, size);
+        put_u32(&mut d, RAW + 20 + 12, 0x10c0);
+        put_u32(&mut d, RAW + 20 + 16, 0x10d0);
+        d[RAW + 0xc0..RAW + 0xc6].copy_from_slice(b"Y.dll\0");
+        put_u32(&mut d, RAW + 0xd0, (1 << 31) | 10);
+        directory(&mut d, false, 5, 0, 60);
+        let mut b = Budget::default();
+        let pe = PeView::parse(&d, &mut b).unwrap();
+        let imports = ImportTable::parse(&pe, &mut b).unwrap();
+        assert_eq!(imports.modules(), &[b"X.dll", b"Y.dll"]);
+        assert_eq!(imports.entries().count(), 3);
+        assert_eq!(imports.status().state(), TableState::Complete);
+        assert_eq!(
+            imports.status().issues().next(),
+            (size < 60).then_some((TableIssue::DeclaredImportSize, 1))
+        );
+        assert!(matches!(
+            Relocations::parse(&pe, &mut b).unwrap().highlow(),
+            Highlow::Invalid
+        ));
+        assert_eq!(
+            ExportTable::parse(&pe, &mut b).unwrap().status().state(),
+            TableState::Absent
+        );
+    }
+}
+
+#[test]
+fn broken_export_associations_do_not_hide_other_aliases() {
+    let mut d = exports_fixture();
+    put_u16(&mut d, RAW + 0x40 + 2 * 2, 1);
+    put_u16(&mut d, RAW + 0x40 + 3 * 2, 99);
+    put_u32(&mut d, RAW + 4 * 4, 0x7fff0000);
+    let mut b = Budget::default();
+    let image = PeView::parse(&d, &mut b).unwrap();
+    let exports = ExportTable::parse(&image, &mut b).unwrap();
+    assert_eq!(exports.status().state(), TableState::Partial);
+    assert_eq!(
+        exports.status().issues().collect::<Vec<_>>(),
+        [
+            (TableIssue::ExportNameAssociation, 2),
+            (TableIssue::ExportTarget, 1)
+        ]
+    );
+    assert_eq!(
+        exports
+            .names()
+            .iter()
+            .map(|entry| entry.name)
+            .collect::<Vec<_>>(),
+        [b"One".as_slice(), b"Alias"]
+    );
+    assert_eq!(
+        exports.by_ordinal(11),
+        Some(ExportTarget::Invalid(Rva(0x7fff0000)))
+    );
+    assert_eq!(exports.ordinals_at(Rva(0x7fff0000)).count(), 0);
+}
+
+#[test]
+fn relocation_recovery_keeps_only_confirmed_entries() {
+    let mut d = image(false, 0x400, 0x400);
+    directory(&mut d, false, 5, 0x1000, 70);
+    for (i, (page, word)) in [
+        (0x1000, 0x3040),
+        (0x1004, 0x3070),
+        (0x9000, 0x3080),
+        (0x1000, 0x3090),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let block = RAW + 12 * i;
+        put_u32(&mut d, block, page);
+        put_u32(&mut d, block + 4, 12);
+        put_u16(&mut d, block + 8, word);
+    }
+    put_u32(&mut d, RAW + 48, 0x1000);
+    put_u32(&mut d, RAW + 52, 24);
+    let mut b = Budget::default();
+    let pe = PeView::parse(&d, &mut b).unwrap();
+    let reloc = Relocations::parse(&pe, &mut b).unwrap();
+    let Highlow::Partial(entries) = reloc.highlow() else {
+        panic!("expected partial HIGHLOW")
+    };
+    assert_eq!(entries.collect::<Vec<_>>(), [Rva(0x1040), Rva(0x1090)]);
+    assert_eq!(
+        reloc.status().issues().collect::<Vec<_>>(),
+        [
+            (TableIssue::RelocationBlock, 1),
+            (TableIssue::RelocationPage, 1),
+            (TableIssue::RelocationTarget, 1)
+        ]
+    );
+}
+
+#[test]
+fn planning_a_shared_io_budget_checks_each_file_and_the_total() {
+    let caps = Limits::default();
+    assert!(matches!(
+        Limits::for_inputs([caps.file_bytes + 1]),
+        Err(Error::Limit("file size"))
+    ));
+    assert!(matches!(
+        Limits::for_inputs([caps.file_bytes, caps.file_bytes]),
+        Err(Error::Limit("file I/O"))
+    ));
+    assert!(
+        Limits::for_inputs([0x1000, 0x1000]).unwrap().read_bytes
+            > Limits::for_inputs([0x1000]).unwrap().read_bytes
+    );
+}
+
+#[test]
+fn import_directory_cannot_search_past_file_backing() {
+    let mut d = imports_fixture(false);
+    d.copy_within(RAW..RAW + 20, RAW + 0x3ec);
+    directory(&mut d, false, 1, 0x13ec, 20);
+    let mut b = Budget::default();
+    let pe = PeView::parse(&d, &mut b).unwrap();
+    let imports = ImportTable::parse(&pe, &mut b).unwrap();
+    assert_eq!(imports.entries().count(), 2);
+    assert_eq!(imports.status().state(), TableState::Partial);
+    assert_eq!(
+        imports.status().issues().collect::<Vec<_>>(),
+        [(TableIssue::ImportTerminator, 1)]
+    );
+}
+
+#[test]
+fn absent_relocations_differ_from_a_complete_table_with_no_highlow() {
+    let mut d = image(false, 0x200, 0x200);
+    let mut b = Budget::default();
+    let pe = PeView::parse(&d, &mut b).unwrap();
+    assert!(matches!(
+        Relocations::parse(&pe, &mut b).unwrap().highlow(),
+        Highlow::Absent
+    ));
+    directory(&mut d, false, 5, 0x1000, 12);
+    put_u32(&mut d, RAW, 0x1000);
+    put_u32(&mut d, RAW + 4, 12);
+    let pe = PeView::parse(&d, &mut b).unwrap();
+    let relocations = Relocations::parse(&pe, &mut b).unwrap();
+    let Highlow::Complete(entries) = relocations.highlow() else {
+        panic!("expected a complete relocation table")
+    };
+    assert_eq!(entries.count(), 0);
 }
