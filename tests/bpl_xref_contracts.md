@@ -1,0 +1,31 @@
+# bpl-xref migration contracts
+
+Run from the repository root with the test dependencies installed.
+
+```sh
+python tests/bpl_xref_contracts.py
+python tests/bpl_xref_contracts.py --candidate /path/to/bpl-xref --select strings
+python tests/bpl_xref_contracts.py --candidate /path/to/bpl-xref --report /tmp/bpl-contracts.json
+```
+
+The default CI discovery runs the reference checks on generated fixtures. The original
+`test_bpl_xref.py` remains the reference suite. `--candidate` adds an executable to compare.
+Repeat `--select` for commands implemented so far. `--report` includes versions, fixture hashes,
+arguments, and captured process observations. Keep reports from local corpora outside Git.
+
+- Text contracts compare stdout and stderr separately after normalizing CRLF. This preserves
+  names that rizin and Ghidra read, the sort order for string diffs, DFM text, and hashes.
+- JSON contracts compare typed values. Key order and whitespace are presentation details.
+  Array order, duplicate keys, scalar types, and the presence of fields affect the comparison.
+- Usage and diagnostics compare the exit status, channel, and stable evidence. Exact help
+  layout, platform-specific file errors, and Python traceback details are outside the contract.
+- Independent assertions use fixture addresses and values for the nested case table,
+  published method names, DFM collections and events, and the fingerprint of a fixture moved
+  to another address. The test cases reproduce the patterns found during prior audits.
+- The reference-only decoder-blocked checks verify Python's documented fallback. The Rust
+  executable will carry its decoder, so those invocations don't impose an optional Python
+  dependency on the candidate.
+
+The matrix covers CLI entry points. The fixture assertions and the existing test suite exercise
+more cases than the comparisons alone. Check tables and field boundaries in the PE foundation
+before it exposes a matching CLI.
