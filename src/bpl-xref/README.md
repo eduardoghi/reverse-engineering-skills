@@ -1,0 +1,84 @@
+# bpl-xref PE foundation
+
+This crate implements the PE layer for the Rust migration. The public `bin/bpl-xref`
+launcher continues to run the Python CLI. The development executable reads a PE and
+reports the time, counts, and analysis budget for its headers and symbol tables.
+
+```sh
+python src/bpl-xref/build.py
+python src/bpl-xref/check_fixtures.py
+src/bpl-xref/target/tools/bpl-pe-inspect FILE
+```
+
+Use `--tables` to inspect individual ordinals, aliases, forwarders, IAT slots and
+base relocations. Names are hex encoded so arbitrary input bytes are preserved
+and safe to write to a terminal. The text is a development format.
+
+## Reading policy
+
+- RVA mappings are unique. Physical byte ranges may alias. Reverse lookup visits every
+  matching RVA through an interval index. Regions distinguish available file bytes,
+  declared content zero-fill, alignment padding with or without file backing,
+  missing raw bytes and unmapped gaps. Readable spans stay within one file-backed
+  mapping. Conflicting virtual ranges are a structural error.
+- Round a nonzero VirtualSize up to SectionAlignment to obtain the virtual extent.
+  Use SizeOfRawData in that calculation only when VirtualSize is zero. Raw backing is
+  capped by the resulting virtual extent. The declared physical extent and actual
+  available bytes remain separately observable. The mapped image extent rounds
+  the declared SizeOfImage to SectionAlignment while keeping both values. This
+  mapper uses the 4 KiB page
+  convention of the tested Delphi corpus. Below that alignment it requires equal
+  FileAlignment and SectionAlignment and matching file offsets and RVAs for backed
+  sections. For page-aligned images it uses a 512-byte sector origin for raw
+  offsets, without inferring file bytes past the declared raw end.
+- Export tables have their own RVAs. This permits arrays before the directory
+  header that the existing fixtures require. Forwarder strings stay in the directory
+  interval. The parser distinguishes holes, invalid raw targets, forwarders and
+  mapped addresses. Invalid associations are skipped and counted. Aliases retain
+  name-table order, and indexes only confirm mapped targets.
+- Imports read descriptors up to the null terminator inside a single backed region.
+  Short, zero or overlong directory sizes are recorded. An undersized directory
+  can still produce a complete table with a warning. Malformed descriptors and
+  thunks do not erase validated records. Overlapping IAT slots are ambiguous and
+  produce an error.
+- Base relocation blocks are checked for extent and alignment. Truncation stops
+  the block walk and keeps validated earlier records. A block with an unaligned
+  page RVA is skipped as declared. An out-of-image target is excluded. ABSOLUTE
+  padding is omitted. HIGHADJ consumes its second word as data. Other types may
+  be exposed as raw records with architecture-specific semantics.
+- Table states are absent, complete, partial and invalid. Partial tables contain
+  validated entries and evidence of damage. Invalid tables have no usable entries.
+  Absent directories have no damage. The HIGHLOW API exposes these states
+  explicitly so a caller can distinguish byte-scan fallback from incomplete data.
+  Limit, allocation and arithmetic failures propagate as errors. The development
+  listing emits state and issue records alongside the data.
+- A budget covers file I/O, requested memory and processing. File I/O reserves
+  the bytes requested from disk and one EOF-check byte per input. Reading an
+  in-memory slice charges work rather than I/O. Plan a shared budget from known
+  input sizes using `Limits::for_inputs` and reuse it across image loads and table
+  parsers. The per-file cap still applies, vector growth is charged cumulatively,
+  and the debug listing has an output cap. These counters measure accounted work
+  and do not express actual RSS or isolation.
+
+Sources for the mapping policy are Microsoft's format, the Corkami samples and
+the Wine implementation, with repository fixtures and real Delphi binaries as
+compatibility checks. The parser models a bounded static view of image mappings.
+[PE/COFF specification](https://learn.microsoft.com/en-us/windows/win32/debug/pe-format)
+[Corkami PE notes](https://github.com/corkami/docs/blob/master/PE/PE.md)
+[Wine image mapper](https://github.com/wine-mirror/wine/blob/master/dlls/ntdll/unix/virtual.c)
+
+## Build verification
+
+The script uses the exact toolchain in `rust-toolchain.toml` and Cargo's locked
+resolver. `--offline` requires the toolchain and crate cache to be provisioned.
+`--verify` builds from two source trees with remapped paths and compares SHA-256
+on the same host and toolchain. CI exercises this check on Ubuntu and builds and
+tests the executable on Ubuntu and Windows. The development executable runs
+without Cargo or Python.
+
+```sh
+cd src/bpl-xref
+cargo fmt --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
+```
