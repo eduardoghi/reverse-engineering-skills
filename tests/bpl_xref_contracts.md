@@ -29,3 +29,10 @@ arguments, and captured process observations. Keep reports from local corpora ou
 The matrix covers CLI entry points. The fixture assertions and the existing test suite exercise
 more cases than the comparisons alone. Check tables and field boundaries in the PE foundation
 before it exposes a matching CLI.
+
+The matrix uses the complete documented options. Argparse's abbreviation and positional
+interleaving rules are outside the contract. Missing files must report a path and a
+file-not-found diagnostic. Only the Python reference may include its legacy traceback.
+The report replaces generated fixture paths in argv and in the captured output. It records
+the installed distribution versions separately from the optional Capstone runtime version
+and ABI. Use the versions in `requirements-test.txt` for a full run.
