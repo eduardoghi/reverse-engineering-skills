@@ -16,6 +16,7 @@ const RESOURCE_PREFIX: &str = "resourcestring\t";
 /// mapped file region and is decoded only when the output line is built.
 #[derive(Clone, Copy, Debug)]
 struct LiteralSpan<'a> {
+    va: Va,
     text: &'a [u8],
     wide: bool,
 }
@@ -23,6 +24,7 @@ struct LiteralSpan<'a> {
 /// A zero-terminated PChar or PWideChar literal inside one mapped region.
 #[derive(Clone, Copy, Debug)]
 struct PcharSpan<'a> {
+    va: Va,
     text: &'a [u8],
     wide: bool,
 }
@@ -30,11 +32,30 @@ struct PcharSpan<'a> {
 /// A decoded string table entry. The sequence resolves a repeated language,
 /// where the last table wins as it does in the reference.
 #[derive(Clone, Debug)]
-struct ResourceText {
-    id: i64,
-    language: Option<u32>,
-    text: String,
+pub(crate) struct ResourceText {
+    pub(crate) id: i64,
+    pub(crate) language: Option<u32>,
+    pub(crate) text: String,
     sequence: usize,
+}
+
+pub(crate) struct CatalogLiteral {
+    pub(crate) va: Va,
+    pub(crate) text: String,
+    pub(crate) size: usize,
+}
+
+pub(crate) struct StringCatalog<'a> {
+    pub(crate) literals: Vec<CatalogLiteral>,
+    pub(crate) pchars: Vec<CatalogLiteral>,
+    pub(crate) resources: Vec<ResourceText>,
+    pub(crate) records: Vec<(i64, Va)>,
+    pub(crate) export_names: Vec<(Rva, usize, &'a [u8])>,
+    pub(crate) string_ranges: Vec<(u64, u64)>,
+    pub(crate) resource_state: TableState,
+    pub(crate) resource_issues: Vec<(TableIssue, u64)>,
+    pub(crate) relocation_state: TableState,
+    pub(crate) relocation_issues: Vec<(TableIssue, u64)>,
 }
 
 /// Result of the string analysis. The lines are the CLI contract. The table
@@ -54,7 +75,7 @@ pub fn analyze(
     budget: &mut Budget,
 ) -> Result<StringReport> {
     let mut resources = Resources::parse(image, budget)?;
-    let resource_texts = resource_strings(image, &mut resources, budget)?;
+    let (resource_texts, _string_ranges) = resource_strings(image, &mut resources, budget)?;
     let resource_state = resources.status().state();
     let resource_issues = resources.status().issues().collect::<Vec<_>>();
     let samples = relocation_samples(image, &resource_texts, budget)?;
@@ -153,6 +174,150 @@ pub fn analyze(
     })
 }
 
+pub(crate) fn catalog<'a>(
+    image: &PeView<'a>,
+    exports: &ExportTable<'a>,
+    budget: &mut Budget,
+) -> Result<StringCatalog<'a>> {
+    let mut resources = Resources::parse(image, budget)?;
+    let (resource_texts, string_ranges) = resource_strings(image, &mut resources, budget)?;
+    let resource_state = resources.status().state();
+    let resource_issues = resources.status().issues().collect::<Vec<_>>();
+    let samples = relocation_samples(image, &resource_texts, budget)?;
+    let relocation_state = samples.relocations.state();
+    let relocation_issues = samples.relocations.issues().collect::<Vec<_>>();
+    let literal_spans = literals(image, &samples.targets, budget)?;
+    let pchar_spans = if samples.present {
+        pchar_literals(image, &samples.targets, &samples.handlers, budget)?
+    } else {
+        Vec::new()
+    };
+    let export_names = export_names_by_rva(exports, budget)?;
+    let records = records_from_candidates(samples.candidates, budget)?;
+    let mut literals = Vec::new();
+    for span in literal_spans {
+        let text = decode_literal(span, budget)?;
+        budget.push(
+            &mut literals,
+            CatalogLiteral {
+                va: span.va,
+                size: span.text.len(),
+                text,
+            },
+        )?;
+    }
+    let mut pchars = Vec::new();
+    for span in pchar_spans {
+        let text = decode_pchar(span, budget)?;
+        budget.push(
+            &mut pchars,
+            CatalogLiteral {
+                va: span.va,
+                size: span.text.len(),
+                text,
+            },
+        )?;
+    }
+    Ok(StringCatalog {
+        literals,
+        pchars,
+        resources: resource_texts,
+        records,
+        export_names,
+        string_ranges,
+        resource_state,
+        resource_issues,
+        relocation_state,
+        relocation_issues,
+    })
+}
+
+pub(crate) fn all_literals(
+    image: &PeView<'_>,
+    budget: &mut Budget,
+) -> Result<(Vec<CatalogLiteral>, Vec<CatalogLiteral>, TableStatus)> {
+    let samples = relocation_samples(image, &[], budget)?;
+    let literal_spans = literals(image, &samples.targets, budget)?;
+    let pchar_spans = if samples.present {
+        pchar_literals(image, &samples.targets, &samples.handlers, budget)?
+    } else {
+        Vec::new()
+    };
+    let mut literals = Vec::new();
+    for span in literal_spans {
+        let text = decode_literal(span, budget)?;
+        budget.push(
+            &mut literals,
+            CatalogLiteral {
+                va: span.va,
+                size: span.text.len(),
+                text,
+            },
+        )?;
+    }
+    let mut pchars = Vec::new();
+    for span in pchar_spans {
+        let text = decode_pchar(span, budget)?;
+        budget.push(
+            &mut pchars,
+            CatalogLiteral {
+                va: span.va,
+                size: span.text.len(),
+                text,
+            },
+        )?;
+    }
+    Ok((literals, pchars, samples.relocations))
+}
+
+pub(crate) fn literal_catalog_at(
+    image: &PeView<'_>,
+    va: Va,
+    budget: &mut Budget,
+) -> Result<Option<CatalogLiteral>> {
+    let Some(span) = literal_at(image, va, budget)? else {
+        return Ok(None);
+    };
+    let text = decode_literal(span, budget)?;
+    Ok(Some(CatalogLiteral {
+        va: span.va,
+        size: span.text.len(),
+        text,
+    }))
+}
+
+pub(crate) fn pchar_catalog_at(
+    image: &PeView<'_>,
+    va: Va,
+    budget: &mut Budget,
+) -> Result<Option<CatalogLiteral>> {
+    let Some(span) = pchar_at(image, va, budget)? else {
+        return Ok(None);
+    };
+    let text = decode_pchar(span, budget)?;
+    Ok(Some(CatalogLiteral {
+        va: span.va,
+        size: span.text.len(),
+        text,
+    }))
+}
+
+pub(crate) fn in_code(image: &PeView<'_>, va: Va) -> bool {
+    let Some(rva) = image.va_to_rva(va) else {
+        return false;
+    };
+    let Some(section) = image.section_at(rva) else {
+        return false;
+    };
+    section.executable && rva.0 - section.rva.0 < section.virtual_size
+}
+
+pub(crate) fn safe_bytes(name: &[u8]) -> String {
+    let mut text = String::new();
+    push_safe(&mut text, name);
+    text
+}
+
 struct RelocSamples {
     present: bool,
     targets: Vec<Va>,
@@ -192,7 +357,8 @@ fn relocation_samples(
         {
             budget.push(&mut samples.handlers, Va(u64::from(value)))?;
         }
-        if let Some(ident) = read_u32_va(image, Va(va.0 + 4), budget)?
+        if !texts.is_empty()
+            && let Some(ident) = read_u32_va(image, Va(va.0 + 4), budget)?
             && value != 0
         {
             budget.work(text_lookup)?;
@@ -250,7 +416,7 @@ fn relocation_samples(
     Ok(samples)
 }
 
-fn for_each_section_bytes<'a>(
+pub(crate) fn for_each_section_bytes<'a>(
     image: &PeView<'a>,
     executable_only: bool,
     budget: &mut Budget,
@@ -413,7 +579,11 @@ fn literal_at<'a>(
                 {
                     let text = &prefix_tail[10..10 + text_len];
                     if utf16_acceptable(text) {
-                        return Ok(Some(LiteralSpan { text, wide: true }));
+                        return Ok(Some(LiteralSpan {
+                            va,
+                            text,
+                            wide: true,
+                        }));
                     }
                     return Ok(None);
                 }
@@ -431,7 +601,11 @@ fn literal_at<'a>(
         return Ok(None);
     }
     if text.iter().all(|&byte| literal_char_ok(cp1252(byte))) {
-        Ok(Some(LiteralSpan { text, wide: false }))
+        Ok(Some(LiteralSpan {
+            va,
+            text,
+            wide: false,
+        }))
     } else {
         Ok(None)
     }
@@ -472,6 +646,7 @@ fn pchar_at<'a>(image: &PeView<'a>, va: Va, budget: &mut Budget) -> Result<Optio
     }
     if wide && end + 1 < tail.len() && tail[end] == 0 && tail[end + 1] == 0 && end >= 6 {
         return Ok(Some(PcharSpan {
+            va,
             text: &tail[..end],
             wide: true,
         }));
@@ -502,6 +677,7 @@ fn pchar_at<'a>(image: &PeView<'a>, va: Va, budget: &mut Budget) -> Result<Optio
         return Ok(None);
     }
     Ok(Some(PcharSpan {
+        va,
         text: raw,
         wide: false,
     }))
@@ -533,12 +709,15 @@ fn short_name_fullmatch(raw: &[u8]) -> bool {
         })
 }
 
+type ResourceStrings = (Vec<ResourceText>, Vec<(u64, u64)>);
+
 fn resource_strings(
     image: &PeView<'_>,
     resources: &mut Resources,
     budget: &mut Budget,
-) -> Result<Vec<ResourceText>> {
+) -> Result<ResourceStrings> {
     let mut texts = Vec::new();
+    let mut ranges = Vec::new();
     let mut sequence = 0usize;
     for index in 0..resources.entries().len() {
         let entry = resources.entries()[index];
@@ -551,6 +730,9 @@ fn resource_strings(
         let Some(body) = resources.data(image, &entry, budget)? else {
             continue;
         };
+        if let Some(offset) = image.rva_to_offset(entry.data_rva) {
+            budget.push(&mut ranges, (offset.0, offset.0 + body.len() as u64))?;
+        }
         let first = (i64::from(name_id) - 1) * 16;
         let mut position = 0usize;
         for index in 0..16i64 {
@@ -580,7 +762,7 @@ fn resource_strings(
     texts.dedup_by(|a, b| a.id == b.id && a.language == b.language);
     budget.sort(texts.len())?;
     texts.sort_unstable_by_key(|text| (text.id, text.language));
-    Ok(texts)
+    Ok((texts, ranges))
 }
 
 fn records_from_candidates(
@@ -642,7 +824,7 @@ fn export_names_by_rva<'a>(
     Ok(names)
 }
 
-fn export_name<'a>(names: &[(Rva, usize, &'a [u8])], rva: Rva) -> Option<&'a [u8]> {
+pub(crate) fn export_name<'a>(names: &[(Rva, usize, &'a [u8])], rva: Rva) -> Option<&'a [u8]> {
     let index = names.partition_point(|&(key, _, _)| key < rva);
     names
         .get(index)
@@ -765,6 +947,15 @@ fn literal_char_ok(c: char) -> bool {
 
 fn wide_char_ok(c: char) -> bool {
     is_printable(c) || matches!(c, '\t' | '\r' | '\n')
+}
+
+pub(crate) fn repr_with_budget(text: &str, budget: &mut Budget) -> Result<String> {
+    budget.work((text.len() as u64).saturating_mul(2))?;
+    let len = py_repr_len(text);
+    budget.reserve(len as u64)?;
+    let mut out = String::with_capacity(len);
+    push_py_repr(&mut out, text);
+    Ok(out)
 }
 
 fn repr_line(prefix: &str, text: &str, budget: &mut Budget) -> Result<String> {
@@ -972,6 +1163,7 @@ mod tests {
     fn decode_reserves_the_utf8_output_size() {
         let ansi = [0x80u8; 10];
         let span = LiteralSpan {
+            va: Va(0x400000),
             text: &ansi,
             wide: false,
         };
@@ -993,6 +1185,7 @@ mod tests {
 
         let wide = [0x80u8, 0, 0x80, 0];
         let span = PcharSpan {
+            va: Va(0x400000),
             text: &wide,
             wide: true,
         };

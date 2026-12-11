@@ -2,7 +2,7 @@
 
 use bpl_xref::{
     Budget, Error, ExportTable, Limits, PeView, StringReport, TableIssue, TableState,
-    string_analysis,
+    flags_command, str_command, string_analysis,
 };
 
 const OPTIONAL: usize = 0x98;
@@ -276,4 +276,27 @@ fn exhausted_work_and_memory_budgets_stop_before_allocating_output() {
         collect_with(&data, memory),
         Err(Error::Limit("memory"))
     ));
+}
+
+#[test]
+fn str_and_flags_use_the_shared_literal_catalog() {
+    let mut data = image(0x400);
+    ansi_literal(&mut data, 0x1200, b"ABC");
+    let mut budget = Budget::default();
+    let view = PeView::parse(&data, &mut budget).unwrap();
+    let exports = ExportTable::parse(&view, &mut budget).unwrap();
+    let mut out = Vec::new();
+    let report = str_command(&mut out, &view, &exports, &["ABC".to_owned()], &mut budget).unwrap();
+    assert!(report.matched);
+    let text = String::from_utf8(out).unwrap();
+    assert!(text.contains("'ABC' (cp1252, AnsiString literal) at 0x00401200"));
+    assert!(text.contains("no direct references"));
+
+    let mut out = Vec::new();
+    let report = flags_command(&mut out, &view, None, &mut budget).unwrap();
+    assert_eq!((report.thunks, report.strings), (0, 1));
+    assert_eq!(
+        String::from_utf8(out).unwrap(),
+        "f+ str.ABC 3 @ 0x00401200\n"
+    );
 }

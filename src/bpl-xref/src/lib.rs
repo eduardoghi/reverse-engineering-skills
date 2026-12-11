@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 mod address;
+mod commands;
 mod file_map;
 mod image;
 mod limits;
@@ -8,8 +9,12 @@ mod resources;
 mod strings;
 mod symbols;
 mod unicode_printable;
+mod xref;
 
 pub use address::{FileOffset, Rva, Va};
+pub use commands::{
+    CommandError, CommandReport, FlagsReport, run_flags as flags_command, run_str as str_command,
+};
 pub use image::{AddressRegion, ImageBytes, PeKind, PeView, Section};
 pub use limits::{Budget, Counters, Limits};
 pub use resources::{ResourceEntry, Resources};
@@ -19,6 +24,7 @@ pub use symbols::{
     HighlowEntries, Import, ImportTable, ImportTarget, Relocations, TableIssue, TableState,
     TableStatus,
 };
+pub use xref::{ReferenceIndex, ReferenceSource};
 
 use std::fmt;
 use std::io;

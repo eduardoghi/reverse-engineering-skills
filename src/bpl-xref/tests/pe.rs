@@ -2,8 +2,8 @@
 
 use bpl_xref::{
     AddressRegion, Budget, Error, ExportTable, ExportTarget, FileOffset, ForwarderTarget, Highlow,
-    ImageBytes, ImportTable, ImportTarget, Limits, PeKind, PeView, Relocations, Rva, TableIssue,
-    TableState, Va,
+    ImageBytes, ImportTable, ImportTarget, Limits, PeKind, PeView, ReferenceIndex, ReferenceSource,
+    Relocations, Rva, TableIssue, TableState, Va,
 };
 
 const OPTIONAL: usize = 0x98;
@@ -418,6 +418,76 @@ fn scanning_highlow_reports_the_same_state_and_targets() {
     .state();
     assert_eq!(state, TableState::Partial);
     assert_eq!(seen, [Rva(0x1050)]);
+}
+
+#[test]
+fn reference_index_uses_relocations_and_code_scan_fallbacks() {
+    let mut d = image(false, 0x400, 0x400);
+    directory(&mut d, false, 5, 0x1000, 12);
+    put_u32(&mut d, RAW, 0x1000);
+    put_u32(&mut d, RAW + 4, 12);
+    put_u16(&mut d, RAW + 8, 0x3050);
+    let target = 0x401234u32;
+    put_u32(&mut d, RAW + 0x50, target);
+    let mut b = Budget::default();
+    let pe = PeView::parse(&d, &mut b).unwrap();
+    let mut index = ReferenceIndex::build(&pe, &mut b).unwrap();
+    assert_eq!(index.source(), ReferenceSource::Relocation);
+    assert_eq!(
+        index
+            .references(&pe, &[Va(u64::from(target))], &mut b)
+            .unwrap(),
+        [(Va(0x401050), Va(u64::from(target)))]
+    );
+
+    let mut d = image(false, 0x400, 0x400);
+    let target = 0x401234u32;
+    put_u32(&mut d, RAW + 0x40, target);
+    let mut b = Budget::default();
+    let pe = PeView::parse(&d, &mut b).unwrap();
+    let mut index = ReferenceIndex::build(&pe, &mut b).unwrap();
+    assert_eq!(index.source(), ReferenceSource::CodeScan);
+    assert_eq!(
+        index
+            .references(&pe, &[Va(u64::from(target))], &mut b)
+            .unwrap(),
+        [(Va(0x401040), Va(u64::from(target)))]
+    );
+}
+
+#[test]
+fn reference_index_keeps_partial_and_invalid_relocation_states() {
+    let mut d = image(false, 0x200, 0x200);
+    directory(&mut d, false, 5, 0x1000, 12);
+    put_u32(&mut d, RAW, 0x1000);
+    put_u32(&mut d, RAW + 4, 12);
+    put_u16(&mut d, RAW + 8, 0x3050);
+    put_u16(&mut d, RAW + 10, 0x4060);
+    let target = 0x401234u32;
+    put_u32(&mut d, RAW + 0x50, target);
+    let mut b = Budget::default();
+    let pe = PeView::parse(&d, &mut b).unwrap();
+    let mut index = ReferenceIndex::build(&pe, &mut b).unwrap();
+    assert_eq!(index.source(), ReferenceSource::Relocation);
+    assert_eq!(index.status().state(), TableState::Partial);
+    assert_eq!(
+        index
+            .references(&pe, &[Va(u64::from(target))], &mut b)
+            .unwrap(),
+        [(Va(0x401050), Va(u64::from(target)))]
+    );
+
+    put_u32(&mut d, RAW + 4, 14);
+    let pe = PeView::parse(&d, &mut b).unwrap();
+    let mut index = ReferenceIndex::build(&pe, &mut b).unwrap();
+    assert_eq!(index.source(), ReferenceSource::Relocation);
+    assert_eq!(index.status().state(), TableState::Invalid);
+    assert!(
+        index
+            .references(&pe, &[Va(u64::from(target))], &mut b)
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[test]
