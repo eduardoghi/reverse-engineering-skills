@@ -1,4 +1,4 @@
-"""Build the development PE executable using the pinned toolchain and lockfile."""
+"""Build the development executables using the pinned toolchain and lockfile."""
 
 import argparse
 import hashlib
@@ -10,7 +10,11 @@ import tempfile
 import tomllib
 
 HERE = Path(__file__).resolve().parent
-NAME = "bpl-pe-inspect.exe" if os.name == "nt" else "bpl-pe-inspect"
+BINARIES = ("bpl-pe-inspect", "bpl-xref")
+
+
+def executable(name):
+    return f"{name}.exe" if os.name == "nt" else name
 
 
 def build(source, target, offline):
@@ -22,12 +26,12 @@ def build(source, target, offline):
     host = subprocess.check_output(["rustc", f"+{channel}", "-vV"], cwd=source, env=env, text=True)
     triple = next(line.split()[1] for line in host.splitlines() if line.startswith("host:"))
     mode = "--frozen" if offline else "--locked"
-    subprocess.run(
-        ["cargo", f"+{channel}", "build", mode, "--release", "--bin", "bpl-pe-inspect",
-         "--target", triple, "--target-dir", str(target)],
-        cwd=source, env=env, check=True,
-    )
-    return target / triple / "release" / NAME
+    command = ["cargo", f"+{channel}", "build", mode, "--release"]
+    for name in BINARIES:
+        command += ["--bin", name]
+    command += ["--target", triple, "--target-dir", str(target)]
+    subprocess.run(command, cwd=source, env=env, check=True)
+    return {name: target / triple / "release" / executable(name) for name in BINARIES}
 
 
 def digest(path):
@@ -45,20 +49,21 @@ def main():
     with tempfile.TemporaryDirectory(prefix="bpl-xref-build-") as directory:
         work = Path(directory).resolve()
         first = build(HERE, work / "first", args.offline)
-        sha = digest(first)
+        hashes = {name: digest(path) for name, path in first.items()}
         if args.verify:
             second_source = work / "source copy"
             shutil.copytree(HERE / "src", second_source / "src")
             for name in ("Cargo.toml", "Cargo.lock", "rust-toolchain.toml"):
                 shutil.copyfile(HERE / name, second_source / name)
             second = build(second_source, work / "second", args.offline)
-            if digest(second) != sha:
-                raise SystemExit("bpl-pe-inspect builds differ between source trees")
+            if any(digest(second[name]) != hashes[name] for name in BINARIES):
+                raise SystemExit("bpl-xref builds differ between source trees")
             print("verified build in two source trees")
         out.mkdir(parents=True, exist_ok=True)
-        executable = out / NAME
-        shutil.copy2(first, executable)
-        print(f"{sha}  {executable}")
+        for name in BINARIES:
+            destination = out / executable(name)
+            shutil.copy2(first[name], destination)
+            print(f"{hashes[name]}  {destination}")
 
 
 if __name__ == "__main__":

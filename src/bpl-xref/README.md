@@ -1,18 +1,38 @@
 # bpl-xref PE foundation
 
 This crate implements the PE layer for the Rust migration. The public `bin/bpl-xref`
-launcher continues to run the Python CLI. The development executable reads a PE and
-reports the time, counts, and analysis budget for its headers and symbol tables.
+launcher continues to run the Python CLI. The development executables read a PE and
+either report the time, counts, and analysis budget of its headers and symbol tables
+or run the experimental `strings` command.
 
 ```sh
 python src/bpl-xref/build.py
 python src/bpl-xref/check_fixtures.py
+python src/bpl-xref/check_strings.py
 src/bpl-xref/target/tools/bpl-pe-inspect FILE
+src/bpl-xref/target/tools/bpl-xref strings FILE
 ```
 
-Use `--tables` to inspect individual ordinals, aliases, forwarders, IAT slots and
-base relocations. Names are hex encoded so arbitrary input bytes are preserved
+Use `bpl-pe-inspect --tables` to inspect individual ordinals, aliases, forwarders, IAT
+slots and base relocations. Names are hex encoded so arbitrary input bytes are preserved
 and safe to write to a terminal. The text is a development format.
+
+## strings
+
+`strings` prints one sorted line per literal and string table entry, without addresses or
+IDs, so two builds can be compared with `diff`. The Rust command reproduces the Python
+contract, including AnsiString and UnicodeString headers, PChar and PWideChar candidates
+found through relocated pointers, CP1252 and UTF-16LE decoding with the reference
+replacement rules, control-character escaping, and RT_STRING entries labelled with the
+exported name of their TResStringRec record. A file without a relocation directory uses
+the header scan and the aligned word-pair fallback for records. Malformed resources and
+records are skipped or reported as partial instead of hiding the usable entries.
+
+The resource walker is bounded by the directory span, a per-directory entry count, a
+cumulative entry count, a depth limit and a cycle check per path. Literal spans are kept
+as file offsets and decoded only when a line is built. Relocation targets are read through
+`Relocations::scan_highlow`, which avoids materializing one record per relocation in large
+packages.
 
 ## Reading policy
 
