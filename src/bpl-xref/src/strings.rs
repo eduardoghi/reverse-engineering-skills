@@ -1035,7 +1035,7 @@ fn line_cost(a: &str, b: &str) -> u64 {
 /// In-place heap sort that charges the comparison width before looking at the
 /// two items. Numbers are not enough for long labels and lines that share a
 /// prefix.
-fn budgeted_sort<T, C, F>(
+pub(crate) fn budgeted_sort<T, C, F>(
     items: &mut [T],
     budget: &mut Budget,
     mut cost: C,
@@ -1094,7 +1094,7 @@ where
     }
 }
 
-fn safe_len(name: &[u8]) -> usize {
+pub(crate) fn safe_len(name: &[u8]) -> usize {
     name.iter().fold(0usize, |total, &byte| {
         total.saturating_add(if (0x20..=0x7e).contains(&byte) { 1 } else { 4 })
     })
@@ -1242,6 +1242,11 @@ mod tests {
         assert!(!utf16_acceptable(&[
             0x00, 0xd8, 0x01, 0xd8, 0x00, 0xdc, 0x81, 0x00
         ]));
+    }
+
+    #[test]
+    fn safe_bytes_escapes_latin1_once() {
+        assert_eq!(safe_bytes(b"caf\xe9"), "caf\\xe9");
     }
 
     #[test]

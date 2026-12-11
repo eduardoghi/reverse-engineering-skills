@@ -61,7 +61,9 @@ impl ReferenceIndex {
         let mut refs = Vec::new();
         match self.source {
             ReferenceSource::Relocation => {
+                let lookup = u64::from((self.entries.len().max(1) as u64).ilog2() + 1);
                 for &target in targets {
+                    budget.work(lookup)?;
                     let start = self.entries.partition_point(|&(key, _)| key < target);
                     for &(_, site) in self.entries[start..]
                         .iter()
@@ -73,7 +75,9 @@ impl ReferenceIndex {
             }
             ReferenceSource::CodeScan => {
                 self.prepare_targets(image, targets, budget)?;
+                let lookup = u64::from((self.cache.len().max(1) as u64).ilog2() + 1);
                 for &target in targets {
+                    budget.work(lookup)?;
                     let index = self
                         .cache
                         .binary_search_by_key(&target, |&(key, _)| key)
@@ -91,19 +95,23 @@ impl ReferenceIndex {
         Ok(refs)
     }
 
-    fn prepare_targets(
+    pub fn prepare_targets(
         &mut self,
         image: &PeView<'_>,
         targets: &[Va],
         budget: &mut Budget,
     ) -> Result<()> {
+        if self.source == ReferenceSource::Relocation {
+            return Ok(());
+        }
+        let cache_lookup = u64::from((self.cache.len().max(1) as u64).ilog2() + 1);
         let mut missing = Vec::new();
         for &target in targets {
+            budget.work(cache_lookup)?;
             if self
                 .cache
                 .binary_search_by_key(&target, |&(key, _)| key)
                 .is_err()
-                && missing.binary_search(&target).is_err()
             {
                 budget.push(&mut missing, target)?;
             }
@@ -114,14 +122,9 @@ impl ReferenceIndex {
         budget.sort(missing.len())?;
         missing.sort_unstable();
         missing.dedup();
-        budget.sort(missing.len())?;
+        let mut prepared: Vec<(Va, Vec<Va>)> = Vec::new();
         for &target in &missing {
-            let index = self.cache.partition_point(|&(key, _)| key < target);
-            budget.push(&mut self.cache, (target, Vec::new()))?;
-            if index != self.cache.len() - 1 {
-                let last = self.cache.pop().expect("pushed entry");
-                self.cache.insert(index, last);
-            }
+            budget.push(&mut prepared, (target, Vec::new()))?;
         }
         for_each_section_bytes(image, true, budget, |budget, va, bytes| {
             if bytes.len() < 4 {
@@ -135,21 +138,22 @@ impl ReferenceIndex {
                     raw[0], raw[1], raw[2], raw[3],
                 ])));
                 if let Ok(position) = missing.binary_search(&value) {
-                    let index = self
-                        .cache
-                        .binary_search_by_key(&missing[position], |&(key, _)| key)
-                        .expect("cache entry");
-                    budget.push(&mut self.cache[index].1, Va(va.0 + offset as u64))?;
+                    budget.push(&mut prepared[position].1, Va(va.0 + offset as u64))?;
                 }
             }
             Ok(())
         })?;
-        for (_, sites) in &mut self.cache {
+        for (_, sites) in &mut prepared {
             budget.sort(sites.len())?;
             sites.sort_unstable();
             budget.work(sites.len() as u64)?;
             sites.dedup();
         }
+        for entry in prepared {
+            budget.push(&mut self.cache, entry)?;
+        }
+        budget.sort(self.cache.len())?;
+        self.cache.sort_unstable_by_key(|&(key, _)| key);
         Ok(())
     }
 

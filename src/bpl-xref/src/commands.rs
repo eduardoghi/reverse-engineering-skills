@@ -1,12 +1,12 @@
-use std::collections::HashSet;
-use std::fmt::Write as _;
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
 
 use memchr::{memchr_iter, memmem};
 
 use crate::strings::{
-    CatalogLiteral, StringCatalog, all_literals, catalog, export_name, for_each_section_bytes,
-    in_code, literal_catalog_at, pchar_catalog_at, repr_with_budget, safe_bytes,
+    CatalogLiteral, StringCatalog, all_literals, budgeted_sort, catalog, export_name,
+    for_each_section_bytes, in_code, literal_catalog_at, pchar_catalog_at, repr_with_budget,
+    safe_bytes,
 };
 use crate::symbols::{
     ExportTable, ImportTable, ImportTarget, Relocations, TableIssue, TableState, TableStatus,
@@ -20,6 +20,8 @@ pub struct CommandReport {
     pub resource_issues: Vec<(TableIssue, u64)>,
     pub relocations: TableState,
     pub relocation_issues: Vec<(TableIssue, u64)>,
+    pub exports: TableState,
+    pub export_issues: Vec<(TableIssue, u64)>,
 }
 
 pub struct FlagsReport {
@@ -27,6 +29,8 @@ pub struct FlagsReport {
     pub strings: usize,
     pub relocations: TableState,
     pub relocation_issues: Vec<(TableIssue, u64)>,
+    pub imports: TableState,
+    pub import_issues: Vec<(TableIssue, u64)>,
 }
 
 #[derive(Debug)]
@@ -45,6 +49,19 @@ type CommandResult<T> = std::result::Result<T, CommandError>;
 
 const PROLOGUE: &[u8; 3] = b"\x55\x8b\xec";
 
+struct RawMatch {
+    encoding: RawEncoding,
+    va: Va,
+    kind: Option<&'static str>,
+}
+
+struct ResourcePlan<'a> {
+    needle: &'a str,
+    needle_repr: &'a str,
+    matches: Vec<&'a crate::strings::ResourceText>,
+    wanted: Vec<Va>,
+}
+
 pub fn run_str<W: Write>(
     out: &mut W,
     image: &PeView<'_>,
@@ -60,63 +77,43 @@ pub fn run_str<W: Write>(
         let needle_repr = repr_with_budget(needle, budget)?;
         let mut holders = Vec::new();
         for literal in catalog.literals.iter().chain(catalog.pchars.iter()) {
+            budget.work((literal.text.len().min(needle.len()) + 1) as u64)?;
             if needle != &literal.text && literal.text.contains(needle) {
                 budget.push(&mut holders, literal)?;
             }
         }
+        let mut raw_matches = Vec::new();
         for encoding in [RawEncoding::Ansi, RawEncoding::Utf16] {
             if let Some(pattern) = encoding.encode(needle) {
                 let step = encoding.step();
-                let name = encoding.name();
                 let mut callback = |budget: &mut Budget, offset: usize| -> Result<()> {
+                    budget.work(12)?;
                     let kind = literal_kind(image.data(), offset, pattern.len(), encoding);
+                    budget.work(step as u64)?;
                     let terminated = terminated(image.data(), offset, pattern.len(), step);
-                    let va = rva_for_offset(image, offset as u64, budget)?
-                        .map(|rva| Va(image.image_base().0 + u64::from(rva.0)));
-                    let in_table = catalog
-                        .string_ranges
-                        .iter()
-                        .any(|&(lo, hi)| lo <= offset as u64 && (offset as u64) < hi);
-                    let in_holder = va.is_some_and(|va| {
-                        holders
+                    let mut in_table = false;
+                    if !catalog.string_ranges.is_empty() {
+                        budget.work((catalog.string_ranges.len() + 1) as u64)?;
+                        in_table = catalog
+                            .string_ranges
                             .iter()
-                            .any(|lit| lit.va < va && va.0 < lit.va.0 + lit.size as u64)
-                    });
-                    if let Some(va) = va
-                        && (kind.is_some() || terminated)
-                        && !in_table
-                        && !in_holder
-                    {
-                        any_match = true;
-                        let label = kind.map(|kind| format!(", {kind}")).unwrap_or_default();
-                        let line = format!("{needle_repr} ({name}{label}) at 0x{:08x}", va.0);
-                        write_line(out, budget, &line)?;
-                        let mut targets = Vec::new();
-                        budget.push(&mut targets, va)?;
-                        if kind == Some("ShortString")
-                            && let Some(length_va) = va.0.checked_sub(1)
+                            .any(|&(lo, hi)| lo <= offset as u64 && (offset as u64) < hi);
+                    }
+                    for rva in rvas_for_offset(image, offset as u64, budget)? {
+                        let va = Va(image.image_base().0 + u64::from(rva.0));
+                        let mut in_holder = false;
+                        if !holders.is_empty() {
+                            budget.work((holders.len() + 1) as u64)?;
+                            in_holder = holders
+                                .iter()
+                                .any(|lit| lit.va < va && va.0 < lit.va.0 + lit.size as u64);
+                        }
+                        if (kind.is_some() || terminated)
+                            && !in_table
+                            && !in_holder
+                            && mapped_span_ok(image, rva, kind, pattern.len(), step, budget)?
                         {
-                            budget.push(&mut targets, Va(length_va))?;
-                        }
-                        if kind == Some("ShortString") {
-                            write_line(
-                                out,
-                                budget,
-                                &format!("    length byte at 0x{:08x}", va.0 - 1),
-                            )?;
-                        }
-                        let refs = index.references_with_kind(image, &targets, budget)?;
-                        if refs.is_empty() {
-                            write_line(out, budget, "    no direct references")?;
-                        } else {
-                            print_ref_sites(out, budget, image, &context, refs.iter().copied())?;
-                            if refs.iter().any(|(is_ref, _)| !is_ref) {
-                                write_line(
-                                    out,
-                                    budget,
-                                    "    (run `bpl-xref calls` on a ptr address to find the code that reads it)",
-                                )?;
-                            }
+                            budget.push(&mut raw_matches, RawMatch { encoding, va, kind })?;
                         }
                     }
                     Ok(())
@@ -124,14 +121,81 @@ pub fn run_str<W: Write>(
                 for_each_overlap(image.data(), &pattern, budget, &mut callback)?;
             }
         }
+        let (resource_matches, wanted) = resource_plan(&catalog, needle, budget)?;
+        any_match |= !raw_matches.is_empty() || !holders.is_empty() || !resource_matches.is_empty();
+        let mut targets = Vec::new();
+        for raw in &raw_matches {
+            budget.push(&mut targets, raw.va)?;
+            if raw.kind == Some("ShortString")
+                && let Some(length_va) = raw.va.0.checked_sub(1)
+            {
+                budget.push(&mut targets, Va(length_va))?;
+            }
+        }
+        for holder in &holders {
+            budget.push(&mut targets, holder.va)?;
+        }
+        for &record in &wanted {
+            budget.push(&mut targets, record)?;
+        }
+        budget.sort(targets.len())?;
+        targets.sort_unstable();
+        targets.dedup();
+        index.prepare_targets(image, &targets, budget)?;
+
+        for raw in raw_matches {
+            let label = match raw.kind {
+                Some(kind) => budgeted_format(budget, 40, || format!(", {kind}"))?,
+                None => String::new(),
+            };
+            let capacity = needle_repr
+                .len()
+                .saturating_add(raw.encoding.name().len())
+                .saturating_add(label.len())
+                .saturating_add(40);
+            let line = budgeted_format(budget, capacity, || {
+                format!(
+                    "{needle_repr} ({}{label}) at 0x{:08x}",
+                    raw.encoding.name(),
+                    raw.va.0
+                )
+            })?;
+            write_line(out, budget, &line)?;
+            let mut raw_targets = Vec::new();
+            budget.push(&mut raw_targets, raw.va)?;
+            if raw.kind == Some("ShortString")
+                && let Some(length_va) = raw.va.0.checked_sub(1)
+            {
+                budget.push(&mut raw_targets, Va(length_va))?;
+                let line = budgeted_format(budget, 48, || {
+                    format!("    length byte at 0x{length_va:08x}")
+                })?;
+                write_line(out, budget, &line)?;
+            }
+            let refs = index.references_with_kind(image, &raw_targets, budget)?;
+            if refs.is_empty() {
+                write_line(out, budget, "    no direct references")?;
+            } else {
+                print_ref_sites(out, budget, image, &context, refs.iter().copied())?;
+                if refs.iter().any(|(is_ref, _)| !is_ref) {
+                    write_line(
+                        out,
+                        budget,
+                        "    (run `bpl-xref calls` on a ptr address to find the code that reads it)",
+                    )?;
+                }
+            }
+        }
         for holder in holders {
-            any_match = true;
             let text = repr_with_budget(&holder.text, budget)?;
-            write_line(
-                out,
-                budget,
-                &format!("{needle_repr} in {text} at 0x{:08x}", holder.va.0),
-            )?;
+            let capacity = needle_repr
+                .len()
+                .saturating_add(text.len())
+                .saturating_add(32);
+            let line = budgeted_format(budget, capacity, || {
+                format!("{needle_repr} in {text} at 0x{:08x}", holder.va.0)
+            })?;
+            write_line(out, budget, &line)?;
             let targets = [holder.va];
             let refs = index.references_with_kind(image, &targets, budget)?;
             if refs.is_empty() {
@@ -140,24 +204,23 @@ pub fn run_str<W: Write>(
                 print_ref_sites(out, budget, image, &context, refs.iter().copied())?;
             }
         }
-        if print_resstrings(
-            out,
-            image,
-            &catalog,
-            &mut index,
-            &context,
-            (needle, &needle_repr),
-            budget,
-        )? {
-            any_match = true;
-        }
+        let plan = ResourcePlan {
+            needle,
+            needle_repr: &needle_repr,
+            matches: resource_matches,
+            wanted,
+        };
+        print_resstrings(out, image, &catalog, &mut index, &context, plan, budget)?;
     }
+    let export_issues = exports.status().issues().collect::<Vec<_>>();
     Ok(CommandReport {
         matched: any_match,
         resources: catalog.resource_state,
         resource_issues: catalog.resource_issues,
         relocations: catalog.relocation_state,
         relocation_issues: catalog.relocation_issues,
+        exports: exports.status().state(),
+        export_issues,
     })
 }
 
@@ -169,6 +232,7 @@ pub fn run_flags<W: Write>(
 ) -> CommandResult<FlagsReport> {
     let imports = ImportTable::parse(image, budget)?;
     let mut used = HashSet::new();
+    let mut next_suffix = HashMap::new();
     let mut thunks = 0usize;
     for_each_section_bytes(image, true, budget, |budget, va, bytes| {
         budget.work(bytes.len() as u64)?;
@@ -189,14 +253,18 @@ pub fn run_flags<W: Write>(
                 continue;
             };
             let name = match import.target {
-                ImportTarget::Ordinal(ordinal) => format!("ord{ordinal}"),
-                ImportTarget::Name { name, .. } => latin1_string(name),
+                ImportTarget::Ordinal(ordinal) => {
+                    budgeted_format(budget, 24, || format!("ord{ordinal}"))?
+                }
+                ImportTarget::Name { name, .. } => budgeted_latin1_string(name, budget)?,
             };
+            let flag = flag_name("thunk.", &name, 96, budget)?;
             emit_flag(
                 out,
                 budget,
                 &mut used,
-                &flag_name("thunk.", &name, 96),
+                &mut next_suffix,
+                &flag,
                 6,
                 Va(va.0 + found as u64),
             )?;
@@ -213,39 +281,46 @@ pub fn run_flags<W: Write>(
     };
     let mut strings = 0usize;
     for literal in &literals {
+        let flag = flag_name("str.", &literal.text, 48, budget)?;
         emit_flag(
             out,
             budget,
             &mut used,
-            &flag_name("str.", &literal.text, 48),
+            &mut next_suffix,
+            &flag,
             literal.size,
             literal.va,
         )?;
         strings += 1;
     }
     for pchar in &pchars {
+        let flag = flag_name("str.", &pchar.text, 48, budget)?;
         emit_flag(
             out,
             budget,
             &mut used,
-            &flag_name("str.", &pchar.text, 48),
+            &mut next_suffix,
+            &flag,
             pchar.size,
             pchar.va,
         )?;
         strings += 1;
     }
     let relocation_issues = status.issues().collect::<Vec<_>>();
+    let import_issues = imports.status().issues().collect::<Vec<_>>();
     Ok(FlagsReport {
         thunks,
         strings,
         relocations: status.state(),
         relocation_issues,
+        imports: imports.status().state(),
+        import_issues,
     })
 }
 
 struct DescribeContext {
     sections: Vec<(Rva, Vec<(u32, Va)>)>,
-    funcs: Vec<(Va, String)>,
+    funcs: Vec<(Va, Vec<u8>)>,
     func_addrs: Vec<Va>,
 }
 
@@ -284,14 +359,19 @@ impl DescribeContext {
             if !in_code(image, va) {
                 continue;
             }
-            budget.push(&mut funcs, (va, latin1_string(name)))?;
+            budget.work(name.len() as u64)?;
+            budget.reserve(name.len() as u64)?;
+            budget.push(&mut funcs, (va, name.to_vec()))?;
         }
         budget.sort(funcs.len())?;
-        funcs.sort_unstable_by(|(left_va, left_name), (right_va, right_name)| {
-            left_va
-                .cmp(right_va)
-                .then_with(|| left_name.as_bytes().cmp(right_name.as_bytes()))
-        });
+        budgeted_sort(
+            &mut funcs,
+            budget,
+            |left: &(Va, Vec<u8>), right: &(Va, Vec<u8>)| {
+                (left.1.len().min(right.1.len()) as u64).saturating_add(1)
+            },
+            |left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1)),
+        )?;
         let mut func_addrs = Vec::new();
         for &(va, _) in &funcs {
             budget.push(&mut func_addrs, va)?;
@@ -308,14 +388,16 @@ impl DescribeContext {
             return Ok(vec!["in section ?".to_owned()]);
         };
         if !in_code(image, va) {
-            let name = image
-                .section_at(rva)
-                .map(|section| {
-                    let end = section.name.iter().position(|&b| b == 0).unwrap_or(8);
-                    safe_bytes(&section.name[..end])
-                })
-                .unwrap_or_else(|| "?".to_owned());
-            return Ok(vec![format!("in section {name}")]);
+            let name = if let Some(section) = image.section_at(rva) {
+                let end = section.name.iter().position(|&b| b == 0).unwrap_or(8);
+                budgeted_safe_bytes(&section.name[..end], budget)?
+            } else {
+                "?".to_owned()
+            };
+            let capacity = name.len().saturating_add(16);
+            return Ok(vec![budgeted_format(budget, capacity, || {
+                format!("in section {name}")
+            })?]);
         }
         let section = image.section_at(rva);
         let mut lines = Vec::new();
@@ -326,16 +408,15 @@ impl DescribeContext {
             if let Ok(index) = self
                 .sections
                 .binary_search_by_key(&section.rva, |&(key, _)| key)
-                && let Some(prologue) = self.sections[index]
-                    .1
-                    .partition_point(|&(offset, _)| offset < delta)
-                    .checked_sub(1)
-                    .map(|at| self.sections[index].1[at].1)
+                && let Some(prologue) = prologue_before(&self.sections[index].1, delta)
             {
-                lines.push(format!(
-                    "nearest prologue 0x{:08x}, not checked to reach it",
-                    prologue.0
-                ));
+                let line = budgeted_format(budget, 64, || {
+                    format!(
+                        "nearest prologue 0x{:08x}, not checked to reach it",
+                        prologue.0
+                    )
+                })?;
+                budget.push(&mut lines, line)?;
             }
         }
         let lookup = u64::from((self.func_addrs.len().max(1) as u64).ilog2() + 1);
@@ -343,22 +424,33 @@ impl DescribeContext {
         let index = self.func_addrs.partition_point(|&addr| addr <= va);
         if index > 0 {
             let (addr, name) = &self.funcs[index - 1];
-            lines.push(format!(
-                "prev export 0x{:08x} {}",
-                addr.0,
-                safe_bytes(name.as_bytes())
-            ));
+            let rendered = budgeted_safe_bytes(name, budget)?;
+            let capacity = rendered.len().saturating_add(32);
+            let line = budgeted_format(budget, capacity, || {
+                format!("prev export 0x{:08x} {rendered}", addr.0)
+            })?;
+            budget.push(&mut lines, line)?;
         }
         if index < self.funcs.len() {
             let (addr, name) = &self.funcs[index];
-            lines.push(format!(
-                "next export 0x{:08x} {}",
-                addr.0,
-                safe_bytes(name.as_bytes())
-            ));
+            let rendered = budgeted_safe_bytes(name, budget)?;
+            let capacity = rendered.len().saturating_add(32);
+            let line = budgeted_format(budget, capacity, || {
+                format!("next export 0x{:08x} {rendered}", addr.0)
+            })?;
+            budget.push(&mut lines, line)?;
         }
         Ok(lines)
     }
+}
+
+fn prologue_before(prologues: &[(u32, Va)], delta: u32) -> Option<Va> {
+    prologues
+        .partition_point(|&(offset, _)| {
+            (offset as usize).saturating_add(PROLOGUE.len()) <= delta as usize
+        })
+        .checked_sub(1)
+        .map(|at| prologues[at].1)
 }
 
 fn print_ref_sites<W: Write>(
@@ -366,16 +458,22 @@ fn print_ref_sites<W: Write>(
     budget: &mut Budget,
     image: &PeView<'_>,
     context: &DescribeContext,
-    refs: impl Iterator<Item = (bool, Va)>,
+    sites: impl Iterator<Item = (bool, Va)>,
 ) -> Result<()> {
-    let mut refs = refs.collect::<Vec<_>>();
+    let mut refs: Vec<(bool, Va)> = Vec::new();
+    for item in sites {
+        budget.push(&mut refs, item)?;
+    }
     budget.sort(refs.len())?;
     refs.sort_unstable_by_key(|&(_, site)| site);
     for (is_ref, site) in refs {
         let kind = if is_ref { "ref" } else { "ptr" };
-        write_line(out, budget, &format!("    {kind} 0x{:08x}", site.0))?;
+        let line = budgeted_format(budget, 32, || format!("    {kind} 0x{:08x}", site.0))?;
+        write_line(out, budget, &line)?;
         for line in context.describe(image, site, budget)? {
-            write_line(out, budget, &format!("        {line}"))?;
+            let capacity = line.len().saturating_add(8);
+            let rendered = budgeted_format(budget, capacity, || format!("        {line}"))?;
+            write_line(out, budget, &rendered)?;
         }
     }
     Ok(())
@@ -387,37 +485,20 @@ fn print_resstrings<W: Write>(
     catalog: &StringCatalog<'_>,
     index: &mut ReferenceIndex,
     context: &DescribeContext,
-    needle: (&str, &str),
+    plan: ResourcePlan<'_>,
     budget: &mut Budget,
-) -> Result<bool> {
-    let (needle, needle_repr) = needle;
-    let mut matches = Vec::new();
-    for text in &catalog.resources {
-        if text.text.contains(needle) {
-            budget.push(&mut matches, text)?;
-        }
+) -> Result<()> {
+    if plan.matches.is_empty() {
+        return Ok(());
     }
-    if matches.is_empty() {
-        return Ok(false);
-    }
-    let mut wanted = Vec::new();
-    for text in &matches {
-        let start = catalog.records.partition_point(|&(id, _)| id < text.id);
-        let end = catalog.records.partition_point(|&(id, _)| id <= text.id);
-        for &(_, va) in &catalog.records[start..end] {
-            budget.push(&mut wanted, va)?;
-        }
-    }
-    budget.sort(wanted.len())?;
-    wanted.sort_unstable();
-    wanted.dedup();
-    let refs = index.references_with_target(image, &wanted, budget)?;
-    for text in matches {
-        let where_ = if text.text == needle {
+    let refs = index.references_with_target(image, &plan.wanted, budget)?;
+    let groups = group_refs(refs, budget)?;
+    for text in plan.matches {
+        let where_ = if text.text == plan.needle {
             String::new()
         } else {
             let rendered = repr_with_budget(&text.text, budget)?;
-            format!(" in {rendered}")
+            budgeted_format(budget, rendered.len() + 5, || format!(" in {rendered}"))?
         };
         let start = catalog
             .resources
@@ -427,20 +508,28 @@ fn print_resstrings<W: Write>(
             .partition_point(|other| other.id <= text.id);
         let languages = end - start;
         let language = if languages > 1 {
-            text.language
-                .map(|language| format!(", language 0x{language:04x}"))
-                .unwrap_or_default()
+            match text.language {
+                Some(language) => {
+                    budgeted_format(budget, 32, || format!(", language 0x{language:04x}"))?
+                }
+                None => String::new(),
+            }
         } else {
             String::new()
         };
-        write_line(
-            out,
-            budget,
-            &format!(
-                "{needle_repr} (resourcestring {}{language}){where_}",
-                text.id
-            ),
-        )?;
+        let capacity = plan
+            .needle_repr
+            .len()
+            .saturating_add(language.len())
+            .saturating_add(where_.len())
+            .saturating_add(64);
+        let line = budgeted_format(budget, capacity, || {
+            format!(
+                "{} (resourcestring {}{language}){where_}",
+                plan.needle_repr, text.id
+            )
+        })?;
+        write_line(out, budget, &line)?;
         let rec_start = catalog.records.partition_point(|&(id, _)| id < text.id);
         let rec_end = catalog.records.partition_point(|&(id, _)| id <= text.id);
         if rec_start == rec_end {
@@ -455,21 +544,22 @@ fn print_resstrings<W: Write>(
             let rva = image.va_to_rva(record_va);
             let name = rva.and_then(|rva| export_name(&catalog.export_names, rva));
             if let Some(name) = name {
-                write_line(
-                    out,
-                    budget,
-                    &format!("    record 0x{:08x} {}", record_va.0, safe_bytes(name)),
-                )?;
+                let rendered = budgeted_safe_bytes(name, budget)?;
+                let capacity = rendered.len().saturating_add(32);
+                let line = budgeted_format(budget, capacity, || {
+                    format!("    record 0x{:08x} {rendered}", record_va.0)
+                })?;
+                write_line(out, budget, &line)?;
             } else {
-                write_line(out, budget, &format!("    record 0x{:08x}", record_va.0))?;
+                let line =
+                    budgeted_format(budget, 32, || format!("    record 0x{:08x}", record_va.0))?;
+                write_line(out, budget, &line)?;
             }
-            let record_refs = refs
-                .iter()
-                .filter(|&&(_, _, target)| target == record_va)
-                .map(|&(is_ref, site, _)| (is_ref, site))
-                .collect::<Vec<_>>();
-            if !record_refs.is_empty() {
-                print_ref_sites(out, budget, image, context, record_refs.into_iter())?;
+            let lookup = u64::from((groups.len().max(1) as u64).ilog2() + 1);
+            budget.work(lookup)?;
+            let group = groups.binary_search_by_key(&record_va, |&(target, _)| target);
+            if let Ok(index) = group {
+                print_ref_sites(out, budget, image, context, groups[index].1.iter().copied())?;
             } else if name.is_some() {
                 write_line(
                     out,
@@ -481,7 +571,29 @@ fn print_resstrings<W: Write>(
             }
         }
     }
-    Ok(true)
+    Ok(())
+}
+
+type RefGroups = Vec<(Va, Vec<(bool, Va)>)>;
+
+fn group_refs(refs: Vec<(bool, Va, Va)>, budget: &mut Budget) -> Result<RefGroups> {
+    let mut pairs = Vec::new();
+    for (is_ref, site, target) in refs {
+        budget.push(&mut pairs, (target, is_ref, site))?;
+    }
+    budget.sort(pairs.len())?;
+    pairs.sort_unstable_by_key(|&(target, _, site)| (target, site));
+    budget.work(pairs.len() as u64)?;
+    pairs.dedup();
+    let mut groups: Vec<(Va, Vec<(bool, Va)>)> = Vec::new();
+    for (target, is_ref, site) in pairs {
+        if groups.last().is_none_or(|&(last, _)| last != target) {
+            budget.push(&mut groups, (target, Vec::new()))?;
+        }
+        let index = groups.len() - 1;
+        budget.push(&mut groups[index].1, (is_ref, site))?;
+    }
+    Ok(groups)
 }
 
 #[derive(Clone, Copy)]
@@ -595,14 +707,103 @@ fn terminated(data: &[u8], offset: usize, bytes: usize, step: usize) -> bool {
     data[start..end].iter().all(|&byte| byte == 0)
 }
 
-fn rva_for_offset(image: &PeView<'_>, offset: u64, budget: &mut Budget) -> Result<Option<Rva>> {
-    let mut first = None;
-    image.visit_offset_rvas(FileOffset(offset), budget, |rva| {
-        if first.is_none() {
-            first = Some(rva);
+fn rvas_for_offset(image: &PeView<'_>, offset: u64, budget: &mut Budget) -> Result<Vec<Rva>> {
+    let mut rvas = Vec::new();
+    image.visit_offset_rvas(FileOffset(offset), budget, |rva| rvas.push(rva))?;
+    budget.reserve((rvas.len().saturating_mul(std::mem::size_of::<Rva>())) as u64)?;
+    Ok(rvas)
+}
+
+fn mapped_span_ok(
+    image: &PeView<'_>,
+    rva: Rva,
+    kind: Option<&'static str>,
+    bytes: usize,
+    step: usize,
+    budget: &mut Budget,
+) -> Result<bool> {
+    let prefix = match kind {
+        Some("ShortString") => 1usize,
+        Some(_) => 8usize,
+        None => 0usize,
+    };
+    let needed = prefix
+        .checked_add(bytes)
+        .and_then(|len| len.checked_add(step))
+        .ok_or(Error::Overflow("literal span"))?;
+    let Some(start) = u32::try_from(prefix)
+        .ok()
+        .and_then(|p| rva.0.checked_sub(p))
+    else {
+        return Ok(false);
+    };
+    match image.read(
+        Rva(start),
+        u32::try_from(needed).map_err(|_| Error::Limit("read length"))?,
+        budget,
+    ) {
+        Ok(_) => Ok(true),
+        Err(Error::Malformed(_)) => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
+fn budgeted_format(
+    budget: &mut Budget,
+    capacity: usize,
+    build: impl FnOnce() -> String,
+) -> Result<String> {
+    budget.work(capacity as u64)?;
+    budget.reserve(capacity as u64)?;
+    Ok(build())
+}
+
+fn budgeted_latin1_string(bytes: &[u8], budget: &mut Budget) -> Result<String> {
+    let capacity = bytes.len().saturating_mul(2);
+    budget.work(capacity as u64)?;
+    budget.reserve(capacity as u64)?;
+    let mut text = String::with_capacity(capacity);
+    for &byte in bytes {
+        text.push(char::from(byte));
+    }
+    Ok(text)
+}
+
+fn budgeted_safe_bytes(name: &[u8], budget: &mut Budget) -> Result<String> {
+    let capacity = crate::strings::safe_len(name);
+    budget.work(capacity as u64)?;
+    budget.reserve(capacity as u64)?;
+    budget.work(name.len() as u64)?;
+    Ok(safe_bytes(name))
+}
+
+fn resource_plan<'a>(
+    catalog: &'a StringCatalog<'_>,
+    needle: &str,
+    budget: &mut Budget,
+) -> Result<(Vec<&'a crate::strings::ResourceText>, Vec<Va>)> {
+    let mut matches = Vec::new();
+    for text in &catalog.resources {
+        budget.work((text.text.len().saturating_add(needle.len()) + 1) as u64)?;
+        if text.text.contains(needle) {
+            budget.push(&mut matches, text)?;
         }
-    })?;
-    Ok(first)
+    }
+    let mut wanted = Vec::new();
+    for text in &matches {
+        let lookup = u64::from((catalog.records.len().max(1) as u64).ilog2() + 1);
+        budget.work(lookup.saturating_mul(2))?;
+        let start = catalog.records.partition_point(|&(id, _)| id < text.id);
+        let end = catalog.records.partition_point(|&(id, _)| id <= text.id);
+        for &(_, va) in &catalog.records[start..end] {
+            budget.push(&mut wanted, va)?;
+        }
+    }
+    budget.sort(wanted.len())?;
+    wanted.sort_unstable();
+    budget.work(wanted.len() as u64)?;
+    wanted.dedup();
+    Ok((matches, wanted))
 }
 
 fn for_each_overlap(
@@ -624,6 +825,7 @@ fn for_each_overlap(
         budget.work((end - start) as u64)?;
         for position in memchr_iter(first, &data[start..end]) {
             let offset = start + position;
+            budget.work(needle.len() as u64)?;
             if data[offset..].starts_with(needle) {
                 callback(budget, offset)?;
             }
@@ -644,25 +846,38 @@ fn emit_flag<W: Write>(
     out: &mut W,
     budget: &mut Budget,
     used: &mut HashSet<String>,
+    next_suffix: &mut HashMap<String, usize>,
     name: &str,
     size: usize,
     va: Va,
 ) -> Result<()> {
     let mut unique = name.to_owned();
-    let mut suffix = 1usize;
-    while used.contains(&unique) {
-        unique.clear();
-        let _ = write!(unique, "{name}_{suffix}");
+    let mut suffix = *next_suffix.get(name).unwrap_or(&1);
+    loop {
+        budget.work((unique.len().saturating_add(8)) as u64)?;
+        if !used.contains(&unique) {
+            break;
+        }
+        let capacity = name.len().saturating_add(24);
+        unique = budgeted_format(budget, capacity, || format!("{name}_{suffix}"))?;
         suffix += 1;
     }
-    budget.reserve((unique.len() + 32) as u64)?;
-    budget.work(unique.len() as u64)?;
+    budget.reserve((unique.len().saturating_add(32)) as u64)?;
+    budget.work(name.len() as u64)?;
+    next_suffix.insert(name.to_owned(), suffix);
     used.insert(unique.clone());
-    write_line(out, budget, &format!("f+ {unique} {size} @ 0x{:08x}", va.0))
+    let capacity = unique.len().saturating_add(40);
+    let line = budgeted_format(budget, capacity, || {
+        format!("f+ {unique} {size} @ 0x{:08x}", va.0)
+    })?;
+    write_line(out, budget, &line)
 }
 
-fn flag_name(prefix: &str, text: &str, limit: usize) -> String {
-    let mut out = String::with_capacity(prefix.len() + limit);
+fn flag_name(prefix: &str, text: &str, limit: usize, budget: &mut Budget) -> Result<String> {
+    let capacity = prefix.len().saturating_add(limit);
+    budget.work(text.len() as u64)?;
+    budget.reserve(capacity as u64)?;
+    let mut out = String::with_capacity(capacity);
     out.push_str(prefix);
     for c in text.trim_start_matches('@').chars().take(limit) {
         if c.is_ascii_alphanumeric() || matches!(c, '.' | '_') {
@@ -671,11 +886,7 @@ fn flag_name(prefix: &str, text: &str, limit: usize) -> String {
             out.push('_');
         }
     }
-    out
-}
-
-fn latin1_string(bytes: &[u8]) -> String {
-    bytes.iter().map(|&byte| char::from(byte)).collect()
+    Ok(out)
 }
 
 fn range_literals(
@@ -696,30 +907,11 @@ fn range_literals(
         Ok(())
     })?;
     if status.state() == TableState::Absent {
-        let Some(rva) = image.va_to_rva(Va(lo)) else {
-            return Err(CommandError::Outside(lo));
-        };
-        let Some(offset) = image.rva_to_offset(rva) else {
-            return Err(CommandError::Outside(lo));
-        };
-        let start = offset.0 as usize;
-        let end = start
-            .saturating_add((hi.saturating_sub(lo).saturating_add(3)) as usize)
-            .min(image.data().len());
-        let chunk = &image.data()[start.min(end)..end];
-        budget.work(chunk.len() as u64)?;
-        for index in 0..chunk.len().saturating_sub(3) {
-            let raw = &chunk[index..index + 4];
-            budget.push(
-                &mut targets,
-                Va(u64::from(u32::from_le_bytes([
-                    raw[0], raw[1], raw[2], raw[3],
-                ]))),
-            )?;
-        }
+        targets = range_targets_absent(image, lo, hi, budget)?;
     }
     budget.sort(targets.len())?;
     targets.sort_unstable();
+    budget.work(targets.len() as u64)?;
     targets.dedup();
     let mut literals = Vec::new();
     let mut pchars = Vec::new();
@@ -736,6 +928,46 @@ fn range_literals(
     Ok((literals, pchars, status))
 }
 
+fn range_targets_absent(
+    image: &PeView<'_>,
+    lo: u64,
+    hi: u64,
+    budget: &mut Budget,
+) -> CommandResult<Vec<Va>> {
+    if image.va_to_rva(Va(lo)).is_none() {
+        return Err(CommandError::Outside(lo));
+    }
+    let mut targets = Vec::new();
+    let mut va = lo;
+    while va < hi {
+        let Some(rva) = image.va_to_rva(Va(va)) else {
+            break;
+        };
+        let tail = match image.tail(rva) {
+            Ok(tail) => tail,
+            Err(Error::Malformed(_)) => break,
+            Err(err) => return Err(CommandError::Error(err)),
+        };
+        if tail.is_empty() {
+            break;
+        }
+        budget.work(tail.len() as u64)?;
+        let remaining = (hi - va) as usize;
+        let positions = tail.len().saturating_sub(3).min(remaining);
+        for index in 0..positions {
+            let raw = &tail[index..index + 4];
+            budget.push(
+                &mut targets,
+                Va(u64::from(u32::from_le_bytes([
+                    raw[0], raw[1], raw[2], raw[3],
+                ]))),
+            )?;
+        }
+        va = va.saturating_add(tail.len() as u64);
+    }
+    Ok(targets)
+}
+
 fn read_u32_va(image: &PeView<'_>, va: Va, budget: &mut Budget) -> Result<Option<u32>> {
     let Some(rva) = image.va_to_rva(va) else {
         return Ok(None);
@@ -744,5 +976,72 @@ fn read_u32_va(image: &PeView<'_>, va: Va, budget: &mut Budget) -> Result<Option
         Ok(raw) => Ok(Some(u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]))),
         Err(Error::Malformed(_)) => Ok(None),
         Err(err) => Err(err),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flag_collisions_keep_order_and_cross_base_suffixes() {
+        let mut out = Vec::new();
+        let mut budget = Budget::default();
+        let mut used = HashSet::new();
+        let mut next_suffix = HashMap::new();
+        for (index, name) in ["same", "same_1", "same", "same_2", "same_1", "same"]
+            .into_iter()
+            .enumerate()
+        {
+            emit_flag(
+                &mut out,
+                &mut budget,
+                &mut used,
+                &mut next_suffix,
+                name,
+                1,
+                Va(0x401000 + index as u64),
+            )
+            .unwrap();
+        }
+        let names = String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(|line| line.split_whitespace().nth(1).unwrap().to_owned())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            names,
+            ["same", "same_1", "same_2", "same_2_1", "same_1_1", "same_3"]
+        );
+    }
+
+    #[test]
+    fn prologue_must_end_before_the_queried_address() {
+        let prologues = [(0xfd, Va(0x4010fd)), (0xfe, Va(0x4010fe))];
+        assert_eq!(prologue_before(&prologues, 0x100), Some(Va(0x4010fd)));
+        assert_eq!(prologue_before(&prologues, 0x101), Some(Va(0x4010fe)));
+        assert_eq!(prologue_before(&prologues, 0xff), None);
+    }
+
+    #[test]
+    fn thousands_of_equal_flag_names_stay_unique() {
+        let mut out = Vec::new();
+        let mut budget = Budget::default();
+        let mut used = HashSet::new();
+        let mut next_suffix = HashMap::new();
+        for index in 0..2000 {
+            emit_flag(
+                &mut out,
+                &mut budget,
+                &mut used,
+                &mut next_suffix,
+                "same",
+                1,
+                Va(0x401000 + index),
+            )
+            .unwrap();
+        }
+        assert_eq!(used.len(), 2000);
+        assert_eq!(String::from_utf8(out).unwrap().lines().count(), 2000);
     }
 }

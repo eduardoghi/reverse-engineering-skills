@@ -299,6 +299,7 @@ fn run_str(path: &Path, needles: &[String]) -> Result<ExitCode, String> {
     out.flush().map_err(|err| err.to_string())?;
     warn("resources", report.resources, &report.resource_issues);
     warn("relocations", report.relocations, &report.relocation_issues);
+    warn("exports", report.exports, &report.export_issues);
     if !report.matched {
         eprintln!("bpl-xref: no match");
         return Ok(ExitCode::FAILURE);
