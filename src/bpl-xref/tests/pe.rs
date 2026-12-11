@@ -442,16 +442,27 @@ fn reference_index_uses_relocations_and_code_scan_fallbacks() {
 
     let mut d = image(false, 0x400, 0x400);
     let target = 0x401234u32;
+    let second = 0x401256u32;
     put_u32(&mut d, RAW + 0x40, target);
+    put_u32(&mut d, RAW + 0x48, second);
     let mut b = Budget::default();
     let pe = PeView::parse(&d, &mut b).unwrap();
     let mut index = ReferenceIndex::build(&pe, &mut b).unwrap();
     assert_eq!(index.source(), ReferenceSource::CodeScan);
+    index
+        .prepare_targets(&pe, &[Va(u64::from(second)), Va(u64::from(target))], &mut b)
+        .unwrap();
     assert_eq!(
         index
             .references(&pe, &[Va(u64::from(target))], &mut b)
             .unwrap(),
         [(Va(0x401040), Va(u64::from(target)))]
+    );
+    assert_eq!(
+        index
+            .references(&pe, &[Va(u64::from(second))], &mut b)
+            .unwrap(),
+        [(Va(0x401048), Va(u64::from(second)))]
     );
 }
 

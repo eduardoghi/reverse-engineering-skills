@@ -112,6 +112,41 @@ fn unicode_literal(data: &mut [u8], rva: u32, text: &[u16]) {
     }
 }
 
+fn alias_sections_image() -> Vec<u8> {
+    let raw_size = 0x400usize;
+    let mut data = vec![0; RAW + raw_size];
+    data[..2].copy_from_slice(b"MZ");
+    put_u32(&mut data, 0x3c, 0x80);
+    data[0x80..0x84].copy_from_slice(b"PE\0\0");
+    put_u16(&mut data, 0x84, 0x14c);
+    put_u16(&mut data, 0x86, 2);
+    let section = OPTIONAL + 96 + 16 * 8;
+    put_u16(&mut data, 0x94, (section - OPTIONAL) as u16);
+    put_u16(&mut data, OPTIONAL, 0x10b);
+    put_u32(&mut data, OPTIONAL + 28, BASE as u32);
+    put_u32(&mut data, OPTIONAL + 32, 0x1000);
+    put_u32(&mut data, OPTIONAL + 36, 0x200);
+    put_u32(&mut data, OPTIONAL + 56, 0x3000);
+    put_u32(&mut data, OPTIONAL + 60, RAW as u32);
+    put_u32(&mut data, OPTIONAL + 92, 16);
+    for (index, (name, rva, flags)) in [
+        (b".text".as_slice(), 0x1000u32, 0x60000020u32),
+        (b".data".as_slice(), 0x2000u32, 0xc0000040u32),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let header = section + index * 40;
+        data[header..header + name.len()].copy_from_slice(name);
+        put_u32(&mut data, header + 8, raw_size as u32);
+        put_u32(&mut data, header + 12, rva);
+        put_u32(&mut data, header + 16, raw_size as u32);
+        put_u32(&mut data, header + 20, RAW as u32);
+        put_u32(&mut data, header + 36, flags);
+    }
+    data
+}
+
 fn resource_image(directory_size: u32) -> Vec<u8> {
     let raw_size = 0x800usize;
     let mut data = vec![0; RAW + raw_size];
@@ -276,6 +311,60 @@ fn exhausted_work_and_memory_budgets_stop_before_allocating_output() {
         collect_with(&data, memory),
         Err(Error::Limit("memory"))
     ));
+}
+
+#[test]
+fn shared_physical_regions_keep_every_rva() {
+    let mut data = alias_sections_image();
+    ansi_literal(&mut data, 0x1200, b"ABC");
+    let mut budget = Budget::default();
+    let view = PeView::parse(&data, &mut budget).unwrap();
+    let exports = ExportTable::parse(&view, &mut budget).unwrap();
+    let mut out = Vec::new();
+    str_command(&mut out, &view, &exports, &["ABC".to_owned()], &mut budget).unwrap();
+    let text = String::from_utf8(out).unwrap();
+    assert!(text.contains("'ABC' (cp1252, AnsiString literal) at 0x00401200"));
+    assert!(text.contains("'ABC' (cp1252, AnsiString literal) at 0x00402200"));
+}
+
+#[test]
+fn flags_range_does_not_read_windows_across_section_regions() {
+    let mut data = adjacent_sections_image();
+    ansi_literal(&mut data, 0x2200, b"ABC");
+    // This value starts at the last three bytes of .text and would only be
+    // visible by reading four physically consecutive bytes into .data.
+    put_u32(&mut data, at(0x1ffd), 0x00402200);
+    put_u32(&mut data, at(0x21f0), 0x00402200);
+    let mut budget = Budget::default();
+    let view = PeView::parse(&data, &mut budget).unwrap();
+    let mut out = Vec::new();
+    let report = flags_command(&mut out, &view, Some((0x401ff0, 0x402000)), &mut budget).unwrap();
+    assert_eq!(report.strings, 0);
+    assert!(out.is_empty());
+
+    let mut out = Vec::new();
+    let report = flags_command(&mut out, &view, Some((0x4021f0, 0x402220)), &mut budget).unwrap();
+    assert_eq!(report.strings, 1);
+    assert_eq!(
+        String::from_utf8(out).unwrap(),
+        "f+ str.ABC 3 @ 0x00402200\n"
+    );
+}
+
+#[test]
+fn str_groups_holder_targets_without_relocations() {
+    let mut data = image(0x400);
+    ansi_literal(&mut data, 0x1200, b"ABC");
+    ansi_literal(&mut data, 0x1300, b"DBC");
+    let mut budget = Budget::default();
+    let view = PeView::parse(&data, &mut budget).unwrap();
+    let exports = ExportTable::parse(&view, &mut budget).unwrap();
+    let mut out = Vec::new();
+    let report = str_command(&mut out, &view, &exports, &["BC".to_owned()], &mut budget).unwrap();
+    assert!(report.matched);
+    let text = String::from_utf8(out).unwrap();
+    assert!(text.contains("'BC' in 'ABC' at 0x00401200"));
+    assert!(text.contains("'BC' in 'DBC' at 0x00401300"));
 }
 
 #[test]
