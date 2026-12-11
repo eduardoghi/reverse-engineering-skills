@@ -25,95 +25,28 @@ pub struct Relocations {
 
 impl Relocations {
     pub fn parse(image: &PeView<'_>, budget: &mut Budget) -> Result<Self> {
-        let mut result = Self {
-            status: TableStatus::new(),
-            entries: Vec::new(),
-        };
-        let Some(dir) = result
-            .status
-            .directory(image, pe::IMAGE_DIRECTORY_ENTRY_BASERELOC)?
-        else {
-            return Ok(result);
-        };
-        advance(dir.rva, dir.size)?;
-        let Some(tail) = result
-            .status
-            .recover(image.tail(dir.rva), TableIssue::Directory)?
-        else {
-            return Ok(result);
-        };
-        if dir.size == 0 {
-            result.status.damage(TableIssue::Directory);
-            return Ok(result);
-        }
-        let size = dir.size as usize;
-        if size > tail.len() {
-            result.status.damage(TableIssue::Directory);
-        }
-        let mut remaining = &tail[..size.min(tail.len())];
-        while !remaining.is_empty() {
-            let Some(block) = result.status.recover(
-                head::<pe::ImageBaseRelocation>(remaining, budget, "base relocation block header"),
-                TableIssue::RelocationBlock,
-            )?
-            else {
-                break;
-            };
-            let page = Rva(block.virtual_address.get(LE));
-            let size = block.size_of_block.get(LE) as usize;
-            if size < 8 || !size.is_multiple_of(4) || size > remaining.len() {
-                result.status.damage(TableIssue::RelocationBlock);
-                break;
+        let mut entries = Vec::new();
+        let status = walk(image, budget, |budget, entry| {
+            budget.push(&mut entries, entry)
+        })?;
+        Ok(Self { status, entries })
+    }
+
+    /// Visits the HIGHLOW targets without materializing the whole table. A
+    /// caller that only needs the patched addresses avoids one record per
+    /// relocation in large packages.
+    pub fn scan_highlow(
+        image: &PeView<'_>,
+        budget: &mut Budget,
+        mut callback: impl FnMut(&mut Budget, Rva) -> Result<()>,
+    ) -> Result<TableState> {
+        let status = walk(image, budget, |budget, entry| {
+            if entry.kind == pe::IMAGE_REL_BASED_HIGHLOW.0 as u8 {
+                callback(budget, entry.rva)?;
             }
-            let block_entries = &remaining[8..size];
-            remaining = &remaining[size..];
-            if page.0 & 0xfff != 0 {
-                result.status.damage(TableIssue::RelocationPage);
-                continue;
-            }
-            let words = table::<U16<LE>>(
-                block_entries,
-                (size - 8) / 2,
-                budget,
-                "base relocation words",
-            )?;
-            let mut words = words.iter().map(|value| value.get(LE));
-            while let Some(word) = words.next() {
-                let kind = pe::BaseRelocationType(word >> 12);
-                if kind == pe::IMAGE_REL_BASED_ABSOLUTE {
-                    continue;
-                }
-                let rva = advance(page, u32::from(word & 0xfff))?;
-                let (width, adjustment) = match kind {
-                    pe::IMAGE_REL_BASED_HIGH | pe::IMAGE_REL_BASED_LOW => (2, 0),
-                    pe::IMAGE_REL_BASED_HIGHLOW => (4, 0),
-                    pe::IMAGE_REL_BASED_HIGHADJ => {
-                        let Some(addend) = words.next() else {
-                            result.status.damage(TableIssue::RelocationAddend);
-                            break;
-                        };
-                        (2, addend as i16)
-                    }
-                    pe::IMAGE_REL_BASED_DIR64 => (8, 0),
-                    // Keep other machine-specific relocation types as raw records.
-                    _ => (1, 0),
-                };
-                if !image.memory_span(rva, width) {
-                    result.status.damage(TableIssue::RelocationTarget);
-                    continue;
-                }
-                budget.push(
-                    &mut result.entries,
-                    BaseRelocation {
-                        rva,
-                        kind: kind.0 as u8,
-                        adjustment,
-                    },
-                )?;
-            }
-        }
-        result.status.finish(!result.entries.is_empty());
-        Ok(result)
+            Ok(())
+        })?;
+        Ok(status.state())
     }
 
     pub fn status(&self) -> &TableStatus {
@@ -153,4 +86,92 @@ impl Iterator for HighlowEntries<'_> {
             .find(|entry| entry.kind == pe::IMAGE_REL_BASED_HIGHLOW.0 as u8)
             .map(|entry| entry.rva)
     }
+}
+
+fn walk(
+    image: &PeView<'_>,
+    budget: &mut Budget,
+    mut callback: impl FnMut(&mut Budget, BaseRelocation) -> Result<()>,
+) -> Result<TableStatus> {
+    let mut status = TableStatus::new();
+    let Some(dir) = status.directory(image, pe::IMAGE_DIRECTORY_ENTRY_BASERELOC)? else {
+        return Ok(status);
+    };
+    advance(dir.rva, dir.size)?;
+    let Some(tail) = status.recover(image.tail(dir.rva), TableIssue::Directory)? else {
+        return Ok(status);
+    };
+    if dir.size == 0 {
+        status.damage(TableIssue::Directory);
+        return Ok(status);
+    }
+    let size = dir.size as usize;
+    if size > tail.len() {
+        status.damage(TableIssue::Directory);
+    }
+    let mut remaining = &tail[..size.min(tail.len())];
+    let mut accepted = false;
+    while !remaining.is_empty() {
+        let Some(block) = status.recover(
+            head::<pe::ImageBaseRelocation>(remaining, budget, "base relocation block header"),
+            TableIssue::RelocationBlock,
+        )?
+        else {
+            break;
+        };
+        let page = Rva(block.virtual_address.get(LE));
+        let size = block.size_of_block.get(LE) as usize;
+        if size < 8 || !size.is_multiple_of(4) || size > remaining.len() {
+            status.damage(TableIssue::RelocationBlock);
+            break;
+        }
+        let block_entries = &remaining[8..size];
+        remaining = &remaining[size..];
+        if page.0 & 0xfff != 0 {
+            status.damage(TableIssue::RelocationPage);
+            continue;
+        }
+        let words = table::<U16<LE>>(
+            block_entries,
+            (size - 8) / 2,
+            budget,
+            "base relocation words",
+        )?;
+        let mut words = words.iter().map(|value| value.get(LE));
+        while let Some(word) = words.next() {
+            let kind = pe::BaseRelocationType(word >> 12);
+            if kind == pe::IMAGE_REL_BASED_ABSOLUTE {
+                continue;
+            }
+            let rva = advance(page, u32::from(word & 0xfff))?;
+            let (width, adjustment) = match kind {
+                pe::IMAGE_REL_BASED_HIGH | pe::IMAGE_REL_BASED_LOW => (2, 0),
+                pe::IMAGE_REL_BASED_HIGHLOW => (4, 0),
+                pe::IMAGE_REL_BASED_HIGHADJ => {
+                    let Some(addend) = words.next() else {
+                        status.damage(TableIssue::RelocationAddend);
+                        break;
+                    };
+                    (2, addend as i16)
+                }
+                pe::IMAGE_REL_BASED_DIR64 => (8, 0),
+                // Keep other machine-specific relocation types as raw records.
+                _ => (1, 0),
+            };
+            if !image.memory_span(rva, width) {
+                status.damage(TableIssue::RelocationTarget);
+                continue;
+            }
+            let entry = BaseRelocation {
+                rva,
+                kind: kind.0 as u8,
+                adjustment,
+            };
+            budget.work(1)?;
+            callback(budget, entry)?;
+            accepted = true;
+        }
+    }
+    status.finish(accepted);
+    Ok(status)
 }
