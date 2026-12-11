@@ -39,14 +39,13 @@ impl Relocations {
         image: &PeView<'_>,
         budget: &mut Budget,
         mut callback: impl FnMut(&mut Budget, Rva) -> Result<()>,
-    ) -> Result<TableState> {
-        let status = walk(image, budget, |budget, entry| {
+    ) -> Result<TableStatus> {
+        walk(image, budget, |budget, entry| {
             if entry.kind == pe::IMAGE_REL_BASED_HIGHLOW.0 as u8 {
                 callback(budget, entry.rva)?;
             }
             Ok(())
-        })?;
-        Ok(status.state())
+        })
     }
 
     pub fn status(&self) -> &TableStatus {

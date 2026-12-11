@@ -9,7 +9,10 @@ use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use bpl_xref::{Budget, ExportTable, ImageBytes, Limits, PeKind, PeView, string_lines};
+use bpl_xref::{
+    Budget, ExportTable, ImageBytes, Limits, PeKind, PeView, TableIssue, TableState,
+    string_analysis,
+};
 
 fn main() -> ExitCode {
     let mut args = env::args_os().skip(1);
@@ -101,12 +104,25 @@ fn run_strings(path: &Path) -> Result<(), String> {
         return Err("64-bit PE, only 32-bit code uses absolute pointers".to_owned());
     }
     let exports = ExportTable::parse(&image, &mut budget).map_err(|err| err.to_string())?;
-    let lines = string_lines(&image, &exports, &mut budget).map_err(|err| err.to_string())?;
+    let report = string_analysis(&image, &exports, &mut budget).map_err(|err| err.to_string())?;
     let mut out = BufWriter::new(io::stdout().lock());
-    for line in lines {
+    for line in &report.lines {
         out.write_all(line.as_bytes())
             .map_err(|err| err.to_string())?;
         out.write_all(b"\n").map_err(|err| err.to_string())?;
     }
-    out.flush().map_err(|err| err.to_string())
+    out.flush().map_err(|err| err.to_string())?;
+    warn("resources", report.resources, &report.resource_issues);
+    warn("relocations", report.relocations, &report.relocation_issues);
+    Ok(())
+}
+
+fn warn(name: &str, state: TableState, issues: &[(TableIssue, u64)]) {
+    if !matches!(state, TableState::Partial | TableState::Invalid) {
+        return;
+    }
+    eprintln!("bpl-xref: {name}: {}", state.as_str());
+    for (issue, count) in issues {
+        eprintln!("bpl-xref: {name} {} ({count})", issue.as_str());
+    }
 }

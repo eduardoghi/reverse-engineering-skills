@@ -1,6 +1,9 @@
 #![forbid(unsafe_code)]
 
-use bpl_xref::{Budget, Error, ExportTable, Limits, PeView, string_lines};
+use bpl_xref::{
+    Budget, Error, ExportTable, Limits, PeView, StringReport, TableIssue, TableState,
+    string_analysis,
+};
 
 const OPTIONAL: usize = 0x98;
 const RAW: usize = 0x200;
@@ -48,6 +51,48 @@ fn at(rva: u32) -> usize {
     RAW + (rva - TEXT_RVA) as usize
 }
 
+fn adjacent_sections_image() -> Vec<u8> {
+    let text_raw = 0x1000usize;
+    let data_raw = 0x400usize;
+    let mut data = vec![0; RAW + text_raw + data_raw];
+    data[..2].copy_from_slice(b"MZ");
+    put_u32(&mut data, 0x3c, 0x80);
+    data[0x80..0x84].copy_from_slice(b"PE\0\0");
+    put_u16(&mut data, 0x84, 0x14c);
+    put_u16(&mut data, 0x86, 2);
+    let section = OPTIONAL + 96 + 16 * 8;
+    put_u16(&mut data, 0x94, (section - OPTIONAL) as u16);
+    put_u16(&mut data, OPTIONAL, 0x10b);
+    put_u32(&mut data, OPTIONAL + 28, BASE as u32);
+    put_u32(&mut data, OPTIONAL + 32, 0x1000);
+    put_u32(&mut data, OPTIONAL + 36, 0x200);
+    put_u32(&mut data, OPTIONAL + 56, 0x3000);
+    put_u32(&mut data, OPTIONAL + 60, RAW as u32);
+    put_u32(&mut data, OPTIONAL + 92, 16);
+    for (index, (name, rva, raw_size, raw_offset, flags)) in [
+        (b".text".as_slice(), 0x1000u32, text_raw, RAW, 0x60000020u32),
+        (
+            b".data".as_slice(),
+            0x2000u32,
+            data_raw,
+            RAW + 0x1000,
+            0xc0000040u32,
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let header = section + index * 40;
+        data[header..header + name.len()].copy_from_slice(name);
+        put_u32(&mut data, header + 8, raw_size as u32);
+        put_u32(&mut data, header + 12, rva);
+        put_u32(&mut data, header + 16, raw_size as u32);
+        put_u32(&mut data, header + 20, raw_offset as u32);
+        put_u32(&mut data, header + 36, flags);
+    }
+    data
+}
+
 fn ansi_literal(data: &mut [u8], rva: u32, text: &[u8]) {
     let offset = at(rva);
     data[offset - 8..offset - 4].fill(0xff);
@@ -67,11 +112,63 @@ fn unicode_literal(data: &mut [u8], rva: u32, text: &[u16]) {
     }
 }
 
-fn collect(data: &[u8]) -> Vec<String> {
+fn resource_image(directory_size: u32) -> Vec<u8> {
+    let raw_size = 0x800usize;
+    let mut data = vec![0; RAW + raw_size];
+    data[..2].copy_from_slice(b"MZ");
+    put_u32(&mut data, 0x3c, 0x80);
+    data[0x80..0x84].copy_from_slice(b"PE\0\0");
+    put_u16(&mut data, 0x84, 0x14c);
+    put_u16(&mut data, 0x86, 1);
+    let section = OPTIONAL + 96 + 16 * 8;
+    put_u16(&mut data, 0x94, (section - OPTIONAL) as u16);
+    put_u16(&mut data, OPTIONAL, 0x10b);
+    put_u32(&mut data, OPTIONAL + 28, BASE as u32);
+    put_u32(&mut data, OPTIONAL + 32, 0x1000);
+    put_u32(&mut data, OPTIONAL + 36, 0x200);
+    put_u32(&mut data, OPTIONAL + 56, 0x2000);
+    put_u32(&mut data, OPTIONAL + 60, RAW as u32);
+    put_u32(&mut data, OPTIONAL + 92, 16);
+    put_u32(&mut data, OPTIONAL + 96 + 2 * 8, 0x1100);
+    put_u32(&mut data, OPTIONAL + 96 + 2 * 8 + 4, directory_size);
+    data[section..section + 5].copy_from_slice(b".data");
+    put_u32(&mut data, section + 8, 0x1000);
+    put_u32(&mut data, section + 12, 0x1000);
+    put_u32(&mut data, section + 16, raw_size as u32);
+    put_u32(&mut data, section + 20, RAW as u32);
+    put_u32(&mut data, section + 36, 0xc0000040);
+
+    let rva = |rva: u32| RAW + (rva - 0x1000) as usize;
+    let root = rva(0x1100);
+    put_u16(&mut data, root + 14, 1);
+    put_u32(&mut data, root + 16, 6);
+    put_u32(&mut data, root + 20, 0x8000_0000 | 0x30);
+    let kind = rva(0x1130);
+    put_u16(&mut data, kind + 14, 1);
+    put_u32(&mut data, kind + 16, 4096);
+    put_u32(&mut data, kind + 20, 0x8000_0000 | 0x50);
+    let language = rva(0x1150);
+    put_u16(&mut data, language + 14, 1);
+    put_u32(&mut data, language + 16, 0x409);
+    put_u32(&mut data, language + 20, 0x70);
+    let entry = rva(0x1170);
+    put_u32(&mut data, entry, 0x1300);
+    put_u32(&mut data, entry + 4, 2 + 6);
+    put_u16(&mut data, rva(0x1300), 3);
+    let text = rva(0x1300) + 2;
+    data[text..text + 6].copy_from_slice(&[b'A', 0, b'B', 0, b'C', 0]);
+    data
+}
+
+fn report(data: &[u8]) -> StringReport {
     let mut budget = Budget::default();
     let view = PeView::parse(data, &mut budget).unwrap();
     let exports = ExportTable::parse(&view, &mut budget).unwrap();
-    string_lines(&view, &exports, &mut budget).unwrap()
+    string_analysis(&view, &exports, &mut budget).unwrap()
+}
+
+fn collect(data: &[u8]) -> Vec<String> {
+    report(data).lines
 }
 
 fn collect_with(data: &[u8], limits: Limits) -> Result<Vec<String>, Error> {
@@ -79,7 +176,7 @@ fn collect_with(data: &[u8], limits: Limits) -> Result<Vec<String>, Error> {
     let view = PeView::parse(data, &mut parse_budget).unwrap();
     let exports = ExportTable::parse(&view, &mut parse_budget).unwrap();
     let mut budget = Budget::new(limits);
-    string_lines(&view, &exports, &mut budget)
+    string_analysis(&view, &exports, &mut budget).map(|report| report.lines)
 }
 
 #[test]
@@ -110,6 +207,52 @@ fn a_literal_that_claims_more_bytes_than_the_file_has_is_ignored() {
     ansi_literal(&mut data, 0x1200, b"ABC");
     put_u32(&mut data, at(0x1200) - 4, u32::MAX);
     assert!(collect(&data).is_empty());
+}
+
+#[test]
+fn a_literal_split_between_adjacent_sections_is_rejected() {
+    let mut data = adjacent_sections_image();
+    ansi_literal(&mut data, 0x1200, b"ABC");
+    // The header is the last eight bytes of .text and the text starts .data.
+    ansi_literal(&mut data, 0x2000, b"XYZ");
+    assert_eq!(collect(&data), ["ansi\t'ABC'"]);
+}
+
+#[test]
+fn partial_resource_recovery_is_kept_in_the_report() {
+    let data = resource_image(0x20);
+    let report = report(&data);
+    assert_eq!(report.resources, TableState::Partial);
+    assert!(
+        report
+            .resource_issues
+            .iter()
+            .any(|(issue, _)| *issue == TableIssue::ResourceOutsideSize)
+    );
+    assert_eq!(report.relocations, TableState::Absent);
+}
+
+#[test]
+fn partial_resources_are_reported_on_stderr() {
+    let data = resource_image(0x20);
+    let path = std::env::temp_dir().join(format!(
+        "bpl-strings-partial-{}-{}.exe",
+        std::process::id(),
+        line!()
+    ));
+    std::fs::write(&path, data).unwrap();
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_bpl-xref"))
+        .arg("strings")
+        .arg(&path)
+        .output()
+        .unwrap();
+    std::fs::remove_file(path).unwrap();
+    assert!(output.status.success());
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stdout.contains("resourcestring"));
+    assert!(stderr.contains("resources: partial"));
+    assert!(stderr.contains("resource-outside-size"));
 }
 
 #[test]

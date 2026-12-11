@@ -34,10 +34,13 @@ payloads are validated separately. A directory that leaves its declared span is 
 walked when its bytes are mapped, and the anomaly marks the table as partial. Literal
 spans borrow one mapped file region and are decoded only when a line is built. Reads,
 `memmem` and `memchr` scans, Unicode classification, `repr` construction, sorting and
-output buffers all charge the budget before the work. Relocation targets are read through
-`Relocations::scan_highlow`, which avoids materializing one record per relocation in large
-packages. Unicode printability comes from a generated table for Python 3.14.10
-`unicodedata` 16.0.0, not from a hand-written approximation.
+output buffers all charge the budget before the work. Line and label sorts also charge
+the compared width, not only the number of comparisons. Relocation targets are read
+through `Relocations::scan_highlow`, which avoids materializing one record per relocation
+in large packages. Unicode printability comes from a generated table for Python 3.14.10
+`unicodedata` 16.0.0, not from a hand-written approximation. Partial or invalid resource
+and relocation recovery is kept in the analysis result and reported on stderr, while
+stdout stays identical for valid files.
 
 ## Reading policy
 

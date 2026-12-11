@@ -13,7 +13,7 @@ pub use address::{FileOffset, Rva, Va};
 pub use image::{AddressRegion, ImageBytes, PeKind, PeView, Section};
 pub use limits::{Budget, Counters, Limits};
 pub use resources::{ResourceEntry, Resources};
-pub use strings::lines as string_lines;
+pub use strings::{StringReport, analyze as string_analysis};
 pub use symbols::{
     BaseRelocation, ExportName, ExportTable, ExportTarget, Forwarder, ForwarderTarget, Highlow,
     HighlowEntries, Import, ImportTable, ImportTarget, Relocations, TableIssue, TableState,

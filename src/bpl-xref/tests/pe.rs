@@ -389,7 +389,8 @@ fn scanning_highlow_reports_the_same_state_and_targets() {
         seen.push(rva);
         Ok(())
     })
-    .unwrap();
+    .unwrap()
+    .state();
     assert_eq!(state, TableState::Complete);
     assert_eq!(seen, expected);
 
@@ -400,7 +401,8 @@ fn scanning_highlow_reports_the_same_state_and_targets() {
         seen.push(rva);
         Ok(())
     })
-    .unwrap();
+    .unwrap()
+    .state();
     assert_eq!(state, TableState::Invalid);
     assert!(seen.is_empty());
 
@@ -412,7 +414,8 @@ fn scanning_highlow_reports_the_same_state_and_targets() {
         seen.push(rva);
         Ok(())
     })
-    .unwrap();
+    .unwrap()
+    .state();
     assert_eq!(state, TableState::Partial);
     assert_eq!(seen, [Rva(0x1050)]);
 }
