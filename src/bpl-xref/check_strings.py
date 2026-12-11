@@ -43,6 +43,7 @@ def main():
     import test_bpl_xref as fixtures
 
     reference()  # The module registers the cp1252 fallback used by the fixtures.
+    environment = dict(os.environ, PYTHONIOENCODING="utf-8")
     with tempfile.TemporaryDirectory(prefix="bpl-strings-fixtures-") as directory:
         root = Path(directory)
         build = {
@@ -65,7 +66,7 @@ def main():
             make(fixture)
             reference_result = subprocess.run(
                 [sys.executable, str(ROOT / "bin" / "bpl-xref"), "strings", str(fixture)],
-                capture_output=True, timeout=60,
+                capture_output=True, timeout=60, env=environment,
             )
             candidate_result = subprocess.run(
                 [str(candidate), "strings", str(fixture)],
