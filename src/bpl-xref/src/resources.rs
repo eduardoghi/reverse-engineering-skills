@@ -31,6 +31,8 @@ pub struct Resources {
 const MAX_DIRECTORY_ENTRIES: usize = 4096;
 const MAX_TOTAL_ENTRIES: usize = 32768;
 const MAX_DEPTH: u8 = 2;
+const DIRECTORY_HEADER: u32 = 16;
+const DATA_ENTRY: u32 = 16;
 
 impl Resources {
     pub fn parse(image: &PeView<'_>, budget: &mut Budget) -> Result<Self> {
@@ -48,10 +50,21 @@ impl Resources {
             result.status.damage(TableIssue::ResourceDirectory);
             return Ok(result);
         }
+        let end = match dir.rva.checked_add(dir.size) {
+            Some(end) => end,
+            None => {
+                result.status.damage(TableIssue::ResourceDirectory);
+                return Ok(result);
+            }
+        };
+        if end.0 > image.image_size() {
+            result.status.damage(TableIssue::ResourceDirectory);
+        }
         let mut walker = Walker {
             image,
             budget,
             base: dir.rva,
+            end,
             entries: &mut result.entries,
             status: &mut result.status,
             total: 0,
@@ -70,18 +83,24 @@ impl Resources {
         &self.entries
     }
 
-    /// The file-backed payload of an entry, or `None` when the data directory
-    /// points outside the available bytes. A truncated shared resource does not
-    /// hide the other entries.
+    /// The file-backed payload of an entry. A payload that leaves the file or
+    /// its region is skipped and marks the table as partially recovered.
     pub fn data<'a>(
-        &self,
+        &mut self,
         image: &PeView<'a>,
         entry: &ResourceEntry,
         budget: &mut Budget,
     ) -> Result<Option<&'a [u8]>> {
+        if entry.size == 0 {
+            return Ok(Some(&[]));
+        }
         match image.read(entry.data_rva, entry.size, budget) {
             Ok(body) => Ok(Some(body)),
-            Err(Error::Malformed(_)) => Ok(None),
+            Err(Error::Malformed(_)) => {
+                self.status.damage(TableIssue::ResourceData);
+                self.status.finish(!self.entries.is_empty());
+                Ok(None)
+            }
             Err(err) => Err(err),
         }
     }
@@ -91,12 +110,17 @@ struct Walker<'a, 'b> {
     image: &'b PeView<'a>,
     budget: &'b mut Budget,
     base: Rva,
+    end: Rva,
     entries: &'b mut Vec<ResourceEntry>,
     status: &'b mut TableStatus,
     total: usize,
 }
 
 impl Walker<'_, '_> {
+    fn outside_declared(&self, rva: Rva, bytes: u32) -> bool {
+        rva.checked_add(bytes).is_none_or(|end| end.0 > self.end.0)
+    }
+
     fn walk(
         &mut self,
         directory: Rva,
@@ -105,8 +129,11 @@ impl Walker<'_, '_> {
         name_id: Option<u32>,
         path: &mut Vec<Rva>,
     ) -> Result<()> {
-        let tail = match self.image.tail(directory) {
-            Ok(tail) => tail,
+        if self.outside_declared(directory, DIRECTORY_HEADER) {
+            self.status.damage(TableIssue::ResourceOutsideSize);
+        }
+        let header_bytes = match self.image.read(directory, DIRECTORY_HEADER, self.budget) {
+            Ok(bytes) => bytes,
             Err(Error::Malformed(_)) => {
                 self.status.damage(TableIssue::ResourceDirectory);
                 return Ok(());
@@ -114,7 +141,7 @@ impl Walker<'_, '_> {
             Err(err) => return Err(err),
         };
         let header = match self.status.recover(
-            head::<pe::ImageResourceDirectory>(tail, self.budget, "resource directory"),
+            head::<pe::ImageResourceDirectory>(header_bytes, self.budget, "resource directory"),
             TableIssue::ResourceDirectory,
         )? {
             Some(header) => header,
@@ -131,18 +158,50 @@ impl Walker<'_, '_> {
             self.status.damage(TableIssue::ResourceEntries);
             return Ok(());
         }
-        let available =
-            tail.len().saturating_sub(16) / size_of::<pe::ImageResourceDirectoryEntry>();
-        if count > available {
+        let entry_start = match directory.checked_add(DIRECTORY_HEADER) {
+            Some(start) => start,
+            None => {
+                self.status.damage(TableIssue::ResourceDirectory);
+                return Ok(());
+            }
+        };
+        let declared_bytes = match count.checked_mul(size_of::<pe::ImageResourceDirectoryEntry>()) {
+            Some(bytes) => bytes,
+            None => {
+                self.status.damage(TableIssue::ResourceEntries);
+                return Ok(());
+            }
+        };
+        if self.outside_declared(
+            entry_start,
+            u32::try_from(declared_bytes).unwrap_or(u32::MAX),
+        ) {
+            self.status.damage(TableIssue::ResourceOutsideSize);
+        }
+        let available = match self.image.tail(directory) {
+            Ok(tail) => tail.len().saturating_sub(DIRECTORY_HEADER as usize),
+            Err(Error::Malformed(_)) => 0,
+            Err(err) => return Err(err),
+        };
+        let readable = declared_bytes.min(available);
+        let readable = readable - readable % size_of::<pe::ImageResourceDirectoryEntry>();
+        if readable != declared_bytes {
             self.status.damage(TableIssue::ResourceDirectory);
         }
-        let count = count.min(available);
-        if count == 0 {
+        if readable == 0 {
             return Ok(());
         }
+        let raw = match self.image.read(entry_start, readable as u32, self.budget) {
+            Ok(raw) => raw,
+            Err(Error::Malformed(_)) => {
+                self.status.damage(TableIssue::ResourceDirectory);
+                return Ok(());
+            }
+            Err(err) => return Err(err),
+        };
         let raw = match table::<pe::ImageResourceDirectoryEntry>(
-            &tail[16..],
-            count,
+            raw,
+            readable / size_of::<pe::ImageResourceDirectoryEntry>(),
             self.budget,
             "resource directory entries",
         ) {
@@ -206,9 +265,11 @@ impl Walker<'_, '_> {
                 self.status.damage(TableIssue::ResourceEntry);
                 continue;
             }
-            let language = if named { None } else { Some(name) };
-            let data = match self.image.tail(target) {
-                Ok(tail) => tail,
+            if self.outside_declared(target, DATA_ENTRY) {
+                self.status.damage(TableIssue::ResourceOutsideSize);
+            }
+            let data_bytes = match self.image.read(target, DATA_ENTRY, self.budget) {
+                Ok(bytes) => bytes,
                 Err(Error::Malformed(_)) => {
                     self.status.damage(TableIssue::ResourceData);
                     continue;
@@ -216,7 +277,7 @@ impl Walker<'_, '_> {
                 Err(err) => return Err(err),
             };
             let data = match self.status.recover(
-                head::<pe::ImageResourceDataEntry>(data, self.budget, "resource data entry"),
+                head::<pe::ImageResourceDataEntry>(data_bytes, self.budget, "resource data entry"),
                 TableIssue::ResourceData,
             )? {
                 Some(data) => data,
@@ -228,6 +289,7 @@ impl Walker<'_, '_> {
                 self.status.damage(TableIssue::ResourceData);
                 continue;
             }
+            let language = if named { None } else { Some(name) };
             self.budget.push(
                 self.entries,
                 ResourceEntry {

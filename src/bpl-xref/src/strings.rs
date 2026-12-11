@@ -4,26 +4,26 @@ use memchr::{memchr, memmem};
 
 use crate::resources::Resources;
 use crate::symbols::{ExportTable, ExportTarget, Relocations, TableState};
+use crate::unicode_printable::is_printable;
 use crate::{Budget, Error, PeView, Result, Rva, Va};
 
 const RT_STRING: u32 = 6;
 const MAX_LITERAL: u32 = 1 << 16;
 const MAX_PCHAR: usize = 4096;
+const RESOURCE_PREFIX: &str = "resourcestring\t";
 
-/// A Delphi literal with the reference-count header, kept as a file span so
-/// the text is decoded only when the output line is built.
+/// A Delphi literal with the reference-count header. The text borrows the
+/// mapped file region and is decoded only when the output line is built.
 #[derive(Clone, Copy, Debug)]
-struct LiteralSpan {
-    offset: usize,
-    len: usize,
+struct LiteralSpan<'a> {
+    text: &'a [u8],
     wide: bool,
 }
 
-/// A zero-terminated PChar or PWideChar literal, also kept as a file span.
+/// A zero-terminated PChar or PWideChar literal inside one mapped region.
 #[derive(Clone, Copy, Debug)]
-struct PcharSpan {
-    offset: usize,
-    len: usize,
+struct PcharSpan<'a> {
+    text: &'a [u8],
     wide: bool,
 }
 
@@ -43,13 +43,12 @@ pub fn lines(
     exports: &ExportTable<'_>,
     budget: &mut Budget,
 ) -> Result<Vec<String>> {
-    let data = image.data();
-    let resources = Resources::parse(image, budget)?;
-    let resource_texts = resource_strings(image, &resources, budget)?;
-    let samples = relocation_samples(image, data, &resource_texts, budget)?;
-    let literals = literals(image, data, &samples.targets, budget)?;
+    let mut resources = Resources::parse(image, budget)?;
+    let resource_texts = resource_strings(image, &mut resources, budget)?;
+    let samples = relocation_samples(image, &resource_texts, budget)?;
+    let literals = literals(image, &samples.targets, budget)?;
     let pchars = if samples.present {
-        pchar_literals(image, data, &samples.targets, &samples.handlers, budget)?
+        pchar_literals(image, &samples.targets, &samples.handlers, budget)?
     } else {
         Vec::new()
     };
@@ -58,20 +57,26 @@ pub fn lines(
 
     let mut lines = Vec::new();
     for literal in &literals {
-        let text = decode_literal(data, *literal);
-        let kind = if literal.wide { "unicode" } else { "ansi" };
-        push_line(&mut lines, format!("{kind}\t{}", py_repr(&text)), budget)?;
+        let text = decode_literal(*literal, budget)?;
+        let prefix = if literal.wide { "unicode\t" } else { "ansi\t" };
+        let line = repr_line(prefix, &text, budget)?;
+        budget.push(&mut lines, line)?;
     }
     for pchar in &pchars {
-        let text = decode_pchar(data, *pchar);
-        let kind = if pchar.wide { "pwidechar" } else { "pchar" };
-        push_line(&mut lines, format!("{kind}\t{}", py_repr(&text)), budget)?;
+        let text = decode_pchar(*pchar, budget)?;
+        let prefix = if pchar.wide { "pwidechar\t" } else { "pchar\t" };
+        let line = repr_line(prefix, &text, budget)?;
+        budget.push(&mut lines, line)?;
     }
     for text in &resource_texts {
+        let record_lookup = u64::from((records.len().max(1) as u64).ilog2() + 1);
+        budget.work(record_lookup.saturating_mul(2))?;
         let start = records.partition_point(|&(id, _)| id < text.id);
         let end = records.partition_point(|&(id, _)| id <= text.id);
         let mut labels: Vec<&[u8]> = Vec::new();
+        let lookup = u64::from((export_names.len().max(1) as u64).ilog2() + 1);
         for &(_, va) in &records[start..end] {
+            budget.work(lookup)?;
             if let Some(rva) = image.va_to_rva(va)
                 && let Some(name) = export_name(&export_names, rva)
             {
@@ -80,29 +85,44 @@ pub fn lines(
         }
         budget.sort(labels.len())?;
         labels.sort_unstable();
-        let label = if labels.is_empty() {
-            "-".to_owned()
+        let mut names_bytes = 0usize;
+        let mut label_len = 0usize;
+        for name in &labels {
+            names_bytes = names_bytes.saturating_add(name.len());
+            label_len = label_len.saturating_add(safe_len(name));
+        }
+        if labels.is_empty() {
+            label_len = 1;
         } else {
-            let mut joined = String::new();
+            label_len = label_len.saturating_add(labels.len() - 1);
+        }
+        budget.work((names_bytes + text.text.len()) as u64)?;
+        let repr_len = py_repr_len(&text.text);
+        let total = RESOURCE_PREFIX
+            .len()
+            .saturating_add(label_len)
+            .saturating_add(1)
+            .saturating_add(repr_len);
+        budget.reserve(total as u64)?;
+        let mut line = String::with_capacity(total);
+        line.push_str(RESOURCE_PREFIX);
+        if labels.is_empty() {
+            line.push('-');
+        } else {
             for (index, name) in labels.iter().enumerate() {
                 if index != 0 {
-                    joined.push(' ');
+                    line.push(' ');
                 }
-                push_safe(&mut joined, name);
+                push_safe(&mut line, name);
             }
-            joined
-        };
-        let line = format!("resourcestring\t{label}\t{}", py_repr(&text.text));
-        push_line(&mut lines, line, budget)?;
+        }
+        line.push('\t');
+        push_py_repr(&mut line, &text.text);
+        budget.push(&mut lines, line)?;
     }
     budget.sort(lines.len())?;
     lines.sort_unstable();
     Ok(lines)
-}
-
-fn push_line(lines: &mut Vec<String>, line: String, budget: &mut Budget) -> Result<()> {
-    budget.reserve(line.len() as u64)?;
-    budget.push(lines, line)
 }
 
 struct RelocSamples {
@@ -114,7 +134,6 @@ struct RelocSamples {
 
 fn relocation_samples(
     image: &PeView<'_>,
-    data: &[u8],
     texts: &[ResourceText],
     budget: &mut Budget,
 ) -> Result<RelocSamples> {
@@ -129,53 +148,53 @@ fn relocation_samples(
             .binary_search_by_key(&i64::from(id), |text| text.id)
             .is_ok()
     };
+    let text_lookup = u64::from((texts.len().max(1) as u64).ilog2() + 1);
     let state = Relocations::scan_highlow(image, budget, |budget, rva| {
         let va = Va(image.image_base().0 + u64::from(rva.0));
-        let Some(value) = read_u32_va(image, data, va) else {
+        let Some(value) = read_u32_va(image, va, budget)? else {
             return Ok(());
         };
         budget.push(&mut samples.targets, Va(u64::from(value)))?;
-        if let Some(off) = file_offset(image, va)
-            && off >= 2
-            && data[off - 2..off] == [0x55, 0x68]
-            && data.get(off + 4..off + 7) == Some(&[0x64, 0xff, 0x30])
+        if let Some(off) = va.0.checked_sub(2)
+            && let Some(bytes) = read_va(image, Va(off), 9, budget)?
+            && bytes[0..2] == [0x55, 0x68]
+            && bytes[6..9] == [0x64, 0xff, 0x30]
         {
             budget.push(&mut samples.handlers, Va(u64::from(value)))?;
         }
-        if let Some(ident) = read_u32_va(image, data, Va(va.0 + 4))
+        if let Some(ident) = read_u32_va(image, Va(va.0 + 4), budget)?
             && value != 0
-            && exists(ident)
         {
-            budget.push(&mut samples.candidates, (i64::from(ident), value, va))?;
+            budget.work(text_lookup)?;
+            if exists(ident) {
+                budget.push(&mut samples.candidates, (i64::from(ident), value, va))?;
+            }
         }
         Ok(())
     })?;
     samples.present = state != TableState::Absent;
     if !samples.present {
-        for (start, len, va) in code_ranges(image, data) {
-            for found in memmem::find_iter(&data[start..start + len], &[0xff; 4]) {
+        for_each_section_bytes(image, true, budget, |budget, va, bytes| {
+            budget.work(bytes.len() as u64)?;
+            for found in memmem::find_iter(bytes, &[0xff; 4]) {
                 let target =
                     va.0.checked_add(found as u64)
                         .and_then(|v| v.checked_add(8))
                         .ok_or(Error::Overflow("literal reference"))?;
                 budget.push(&mut samples.targets, Va(target))?;
             }
-        }
+            Ok(())
+        })?;
         let mut previous: Option<(Va, u32)> = None;
-        for section in image.sections() {
-            let start = section.file_offset.0 as usize;
-            if start >= data.len() {
-                continue;
-            }
-            let len = (section.raw_size as usize).min(data.len() - start);
-            let len = len & !3;
-            let va0 = image.image_base().0 + u64::from(section.rva.0);
+        for_each_section_bytes(image, false, budget, |budget, va, bytes| {
+            let len = bytes.len() & !3;
+            budget.work((len / 4) as u64)?;
             for offset in (0..len).step_by(4) {
-                let raw = &data[start + offset..start + offset + 4];
+                let raw = &bytes[offset..offset + 4];
                 let value = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
-                let va = Va(va0 + offset as u64);
+                let current = Va(va.0 + offset as u64);
                 if let Some((previous_va, module)) = previous
-                    && previous_va.0 + 4 == va.0
+                    && previous_va.0 + 4 == current.0
                     && module != 0
                     && exists(value)
                 {
@@ -184,9 +203,10 @@ fn relocation_samples(
                         (i64::from(value), module, previous_va),
                     )?;
                 }
-                previous = Some((va, value));
+                previous = Some((current, value));
             }
-        }
+            Ok(())
+        })?;
     }
     budget.sort(samples.targets.len())?;
     samples.targets.sort_unstable();
@@ -197,47 +217,14 @@ fn relocation_samples(
     Ok(samples)
 }
 
-fn literals(
-    image: &PeView<'_>,
-    data: &[u8],
-    targets: &[Va],
+fn for_each_section_bytes<'a>(
+    image: &PeView<'a>,
+    executable_only: bool,
     budget: &mut Budget,
-) -> Result<Vec<LiteralSpan>> {
-    let mut result = Vec::new();
-    for &va in targets {
-        if let Some(span) = literal_at(image, data, va, budget)? {
-            budget.push(&mut result, span)?;
-        }
-    }
-    Ok(result)
-}
-
-fn pchar_literals(
-    image: &PeView<'_>,
-    data: &[u8],
-    targets: &[Va],
-    handlers: &[Va],
-    budget: &mut Budget,
-) -> Result<Vec<PcharSpan>> {
-    let mut result = Vec::new();
-    for &va in targets {
-        if handlers.binary_search(&va).is_ok() {
-            continue;
-        }
-        if !section_contains_va(image, va) {
-            continue;
-        }
-        if let Some(span) = pchar_at(image, data, va, budget)? {
-            budget.push(&mut result, span)?;
-        }
-    }
-    Ok(result)
-}
-
-fn code_ranges<'a>(image: &PeView<'a>, data: &'a [u8]) -> Vec<(usize, usize, Va)> {
-    let mut ranges = Vec::new();
+    mut callback: impl FnMut(&mut Budget, Va, &'a [u8]) -> Result<()>,
+) -> Result<()> {
     for section in image.sections() {
-        if !section.executable {
+        if executable_only && !section.executable {
             continue;
         }
         let declared = if section.virtual_size == 0 {
@@ -245,167 +232,193 @@ fn code_ranges<'a>(image: &PeView<'a>, data: &'a [u8]) -> Vec<(usize, usize, Va)
         } else {
             section.raw_size.min(section.virtual_size)
         };
-        let start = section.file_offset.0 as usize;
-        if start >= data.len() {
+        let tail = match image.tail(section.rva) {
+            Ok(tail) => tail,
+            Err(Error::Malformed(_)) => continue,
+            Err(err) => return Err(err),
+        };
+        let len = (declared as usize).min(tail.len());
+        if len == 0 {
             continue;
         }
-        let len = (declared as usize).min(data.len() - start);
-        if len != 0 {
-            ranges.push((
-                start,
-                len,
-                Va(image.image_base().0 + u64::from(section.rva.0)),
-            ));
-        }
+        let va = Va(image.image_base().0 + u64::from(section.rva.0));
+        callback(budget, va, &tail[..len])?;
     }
-    ranges
+    Ok(())
 }
 
-/// Match the reference reader when converting an address to a file offset. A
-/// section covers max(VirtualSize, SizeOfRawData), but only the bytes backed by
-/// the file are readable. Header bytes follow when no section matches.
-fn file_offset(image: &PeView<'_>, va: Va) -> Option<usize> {
-    let rva = image.va_to_rva(va)?;
-    for section in image.sections() {
-        let size = section.virtual_size.max(section.raw_size);
-        if rva.0 >= section.rva.0 && rva.0 - section.rva.0 < size {
-            let delta = rva.0 - section.rva.0;
-            if delta >= section.available_raw_bytes() {
-                return None;
-            }
-            return usize::try_from(section.file_offset.0 + u64::from(delta)).ok();
-        }
-    }
-    (rva.0 < image.headers_size()).then_some(rva.0 as usize)
-}
-
-fn section_contains_va(image: &PeView<'_>, va: Va) -> bool {
+fn read_va<'a>(
+    image: &PeView<'a>,
+    va: Va,
+    len: usize,
+    budget: &mut Budget,
+) -> Result<Option<&'a [u8]>> {
     let Some(rva) = image.va_to_rva(va) else {
-        return false;
+        return Ok(None);
     };
-    image.sections().iter().any(|section| {
-        let size = section.virtual_size.max(section.raw_size);
-        rva.0 >= section.rva.0 && rva.0 - section.rva.0 < size
-    })
+    let len = u32::try_from(len).map_err(|_| Error::Limit("read length"))?;
+    match image.read(rva, len, budget) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(Error::Malformed(_)) => Ok(None),
+        Err(err) => Err(err),
+    }
 }
 
-fn read_u32_va(image: &PeView<'_>, data: &[u8], va: Va) -> Option<u32> {
-    let off = file_offset(image, va)?;
-    let end = off.checked_add(4)?;
-    let raw = data.get(off..end)?;
-    Some(u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]))
+fn read_u32_va(image: &PeView<'_>, va: Va, budget: &mut Budget) -> Result<Option<u32>> {
+    let Some(raw) = read_va(image, va, 4, budget)? else {
+        return Ok(None);
+    };
+    Ok(Some(u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]])))
 }
 
-fn literal_at(
-    image: &PeView<'_>,
-    data: &[u8],
+/// Charge each searched block before touching it, so a short text does not
+/// consume the budget of the whole 4096-byte window.
+fn find_nul(hay: &[u8], budget: &mut Budget) -> Result<Option<usize>> {
+    let mut start = 0usize;
+    while start < hay.len() {
+        let end = (start + 256).min(hay.len());
+        budget.work((end - start) as u64)?;
+        if let Some(index) = memchr(0, &hay[start..end]) {
+            return Ok(Some(start + index));
+        }
+        start = end;
+    }
+    Ok(None)
+}
+
+fn literals<'a>(
+    image: &PeView<'a>,
+    targets: &[Va],
+    budget: &mut Budget,
+) -> Result<Vec<LiteralSpan<'a>>> {
+    let mut result = Vec::new();
+    for &va in targets {
+        if let Some(span) = literal_at(image, va, budget)? {
+            budget.push(&mut result, span)?;
+        }
+    }
+    Ok(result)
+}
+
+fn pchar_literals<'a>(
+    image: &PeView<'a>,
+    targets: &[Va],
+    handlers: &[Va],
+    budget: &mut Budget,
+) -> Result<Vec<PcharSpan<'a>>> {
+    let mut result = Vec::new();
+    for &va in targets {
+        if handlers.binary_search(&va).is_ok() {
+            continue;
+        }
+        let Some(rva) = image.va_to_rva(va) else {
+            continue;
+        };
+        if image.section_at(rva).is_none() {
+            continue;
+        }
+        if let Some(span) = pchar_at(image, va, budget)? {
+            budget.push(&mut result, span)?;
+        }
+    }
+    Ok(result)
+}
+
+fn literal_at<'a>(
+    image: &PeView<'a>,
     va: Va,
     budget: &mut Budget,
-) -> Result<Option<LiteralSpan>> {
-    budget.work(8)?;
-    let Some(off) = file_offset(image, va) else {
+) -> Result<Option<LiteralSpan<'a>>> {
+    let Some(header_va) = va.0.checked_sub(8) else {
         return Ok(None);
     };
-    if off < 8 || data[off - 8..off - 4] != [0xff; 4] {
+    let Some(header) = read_va(image, Va(header_va), 8, budget)? else {
+        return Ok(None);
+    };
+    if header[0..4] != [0xff; 4] {
         return Ok(None);
     }
-    let raw = &data[off - 4..off];
+    let raw = &header[4..8];
     let n = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
     if n == 0 || n > MAX_LITERAL {
         return Ok(None);
     }
     let n = n as usize;
-    let wide_end = off
-        .checked_add(n.checked_mul(2).ok_or(Error::Overflow("literal length"))?)
+    let wide_len = n
+        .checked_mul(2)
+        .and_then(|len| len.checked_add(2))
         .ok_or(Error::Overflow("literal length"))?;
-    if off >= 10
-        && data[off - 10..off - 8] == [0x02, 0x00]
-        && data.get(wide_end..wide_end + 2) == Some(&[0, 0])
+    if let Some(prefix_va) = va.0.checked_sub(10)
+        && read_va(image, Va(prefix_va), 2, budget)? == Some(&[0x02, 0x00])
+        && let Some(full) = read_va(image, va, wide_len, budget)?
+        && full[n * 2..n * 2 + 2] == [0, 0]
     {
-        let text = &data[off..wide_end];
-        budget.work(text.len() as u64)?;
+        let text = &full[..n * 2];
         if utf16_acceptable(text) {
-            return Ok(Some(LiteralSpan {
-                offset: off,
-                len: text.len(),
-                wide: true,
-            }));
+            return Ok(Some(LiteralSpan { text, wide: true }));
         }
         return Ok(None);
     }
-    let end = off
-        .checked_add(n)
-        .ok_or(Error::Overflow("literal length"))?;
-    if data.get(end) != Some(&0) {
+    let ansi_len = n.checked_add(1).ok_or(Error::Overflow("literal length"))?;
+    let Some(full) = read_va(image, va, ansi_len, budget)? else {
+        return Ok(None);
+    };
+    if full[n] != 0 {
         return Ok(None);
     }
-    let text = &data[off..end];
-    budget.work(text.len() as u64)?;
+    let text = &full[..n];
     if text.iter().all(|&byte| literal_char_ok(cp1252(byte))) {
-        Ok(Some(LiteralSpan {
-            offset: off,
-            len: text.len(),
-            wide: false,
-        }))
+        Ok(Some(LiteralSpan { text, wide: false }))
     } else {
         Ok(None)
     }
 }
 
-fn pchar_at(
-    image: &PeView<'_>,
-    data: &[u8],
-    va: Va,
-    budget: &mut Budget,
-) -> Result<Option<PcharSpan>> {
-    let Some(off) = file_offset(image, va) else {
+fn pchar_at<'a>(image: &PeView<'a>, va: Va, budget: &mut Budget) -> Result<Option<PcharSpan<'a>>> {
+    let Some(rva) = image.va_to_rva(va) else {
         return Ok(None);
     };
-    if literal_at(image, data, va, budget)?.is_some() {
+    let tail = match image.tail(rva) {
+        Ok(tail) => tail,
+        Err(Error::Malformed(_)) => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    if literal_at(image, va, budget)?.is_some() {
         return Ok(None);
     }
 
-    let mut end = off;
+    let mut end = 0usize;
     let limit = 2 * MAX_PCHAR;
     let mut wide = true;
     loop {
-        if end + 1 >= data.len() {
-            wide = false;
-            break;
-        }
-        let low = data[end];
-        let high = data[end + 1];
-        if low == 0 && high == 0 {
-            break;
-        }
-        if end - off >= limit {
+        if end + 1 >= tail.len() {
             wide = false;
             break;
         }
         budget.work(2)?;
-        // Any nonzero high byte or non-printable low byte is already fatal to
-        // the wide candidate, so stop instead of scanning to the terminator.
-        if high != 0 || !wide_char_ok(latin1(low)) {
+        let low = tail[end];
+        let high = tail[end + 1];
+        if low == 0 && high == 0 {
+            break;
+        }
+        if end >= limit || high != 0 || !wide_char_ok(latin1(low)) {
             wide = false;
             break;
         }
         end += 2;
     }
-    if wide && end + 1 < data.len() && data[end] == 0 && data[end + 1] == 0 && end - off >= 6 {
+    if wide && end + 1 < tail.len() && tail[end] == 0 && tail[end + 1] == 0 && end >= 6 {
         return Ok(Some(PcharSpan {
-            offset: off,
-            len: end - off,
+            text: &tail[..end],
             wide: true,
         }));
     }
 
-    let hay = &data[off..data.len().min(off + MAX_PCHAR)];
-    let Some(relative) = memchr(0, hay) else {
+    let hay = &tail[..tail.len().min(MAX_PCHAR)];
+    let Some(end) = find_nul(hay, budget)? else {
         return Ok(None);
     };
-    budget.work(relative as u64 + 1)?;
-    let end = off + relative;
-    let raw = &data[off..end];
+    let raw = &tail[..end];
     if raw.len() < 4
         || !(0x20..0x7f).contains(&raw[0])
         || (usize::from(raw[0]) < raw.len()
@@ -426,41 +439,20 @@ fn pchar_at(
         return Ok(None);
     }
     Ok(Some(PcharSpan {
-        offset: off,
-        len: raw.len(),
+        text: raw,
         wide: false,
     }))
 }
 
 fn utf16_acceptable(bytes: &[u8]) -> bool {
-    let (units, _) = bytes.as_chunks::<2>();
-    let mut index = 0;
-    while index < units.len() {
-        let unit = units[index];
-        index += 1;
-        let first = u16::from_le_bytes(unit);
-        let code = if (0xd800..=0xdbff).contains(&first) {
-            let Some(low) = units.get(index) else {
-                return literal_char_ok('\u{fffd}');
-            };
-            index += 1;
-            let second = u16::from_le_bytes(*low);
-            if (0xdc00..=0xdfff).contains(&second) {
-                0x10000 + ((u32::from(first) - 0xd800) << 10) + (u32::from(second) - 0xdc00)
-            } else {
-                return literal_char_ok('\u{fffd}')
-                    && literal_char_ok(char::from_u32(u32::from(second)).unwrap_or('\u{fffd}'));
-            }
-        } else if (0xdc00..=0xdfff).contains(&first) {
-            0xfffd
-        } else {
-            u32::from(first)
-        };
-        if !literal_char_ok(char::from_u32(code).unwrap_or('\u{fffd}')) {
+    let (units, remainder) = bytes.as_chunks::<2>();
+    for result in char::decode_utf16(units.iter().map(|unit| u16::from_le_bytes(*unit))) {
+        let c = result.unwrap_or('\u{fffd}');
+        if !literal_char_ok(c) {
             return false;
         }
     }
-    true
+    remainder.is_empty() || literal_char_ok('\u{fffd}')
 }
 
 fn short_name_fullmatch(raw: &[u8]) -> bool {
@@ -480,19 +472,20 @@ fn short_name_fullmatch(raw: &[u8]) -> bool {
 
 fn resource_strings(
     image: &PeView<'_>,
-    resources: &Resources,
+    resources: &mut Resources,
     budget: &mut Budget,
 ) -> Result<Vec<ResourceText>> {
     let mut texts = Vec::new();
     let mut sequence = 0usize;
-    for entry in resources.entries() {
+    for index in 0..resources.entries().len() {
+        let entry = resources.entries()[index];
         if entry.type_id != RT_STRING {
             continue;
         }
         let Some(name_id) = entry.name_id else {
             continue;
         };
-        let Some(body) = resources.data(image, entry, budget)? else {
+        let Some(body) = resources.data(image, &entry, budget)? else {
             continue;
         };
         let first = (i64::from(name_id) - 1) * 16;
@@ -520,9 +513,10 @@ fn resource_strings(
     }
     budget.sort(texts.len())?;
     // For a repeated language the last table in the file wins.
-    texts.sort_by_key(|text| (text.id, text.language, Reverse(text.sequence)));
+    texts.sort_unstable_by_key(|text| (text.id, text.language, Reverse(text.sequence)));
     texts.dedup_by(|a, b| a.id == b.id && a.language == b.language);
-    texts.sort_by_key(|text| (text.id, text.language));
+    budget.sort(texts.len())?;
+    texts.sort_unstable_by_key(|text| (text.id, text.language));
     Ok(texts)
 }
 
@@ -573,41 +567,50 @@ fn common_module(candidates: &[(i64, u32, Va)], budget: &mut Budget) -> Result<O
 fn export_names_by_rva<'a>(
     exports: &ExportTable<'a>,
     budget: &mut Budget,
-) -> Result<Vec<(Rva, &'a [u8])>> {
+) -> Result<Vec<(Rva, usize, &'a [u8])>> {
     let mut names = Vec::new();
-    for entry in exports.names() {
+    for (index, entry) in exports.names().iter().enumerate() {
         if let Some(ExportTarget::Address(rva)) = exports.by_ordinal(entry.ordinal) {
-            budget.push(&mut names, (rva, entry.name))?;
+            budget.push(&mut names, (rva, index, entry.name))?;
         }
     }
     budget.sort(names.len())?;
-    names.sort_by_key(|&(rva, _)| rva);
+    names.sort_unstable_by_key(|&(rva, index, _)| (rva, index));
     Ok(names)
 }
 
-fn export_name<'a>(names: &[(Rva, &'a [u8])], rva: Rva) -> Option<&'a [u8]> {
-    let index = names.partition_point(|&(key, _)| key < rva);
+fn export_name<'a>(names: &[(Rva, usize, &'a [u8])], rva: Rva) -> Option<&'a [u8]> {
+    let index = names.partition_point(|&(key, _, _)| key < rva);
     names
         .get(index)
-        .filter(|&&(key, _)| key == rva)
-        .map(|&(_, name)| name)
+        .filter(|&&(key, _, _)| key == rva)
+        .map(|&(_, _, name)| name)
 }
 
-fn decode_literal(data: &[u8], span: LiteralSpan) -> String {
-    let raw = &data[span.offset..span.offset + span.len];
+fn decode_literal(span: LiteralSpan<'_>, budget: &mut Budget) -> Result<String> {
     if span.wide {
-        decode_utf16_raw(raw)
+        decode_utf16(span.text, budget)
     } else {
-        raw.iter().map(|&byte| cp1252(byte)).collect()
+        budget.work(span.text.len() as u64)?;
+        budget.reserve(span.text.len() as u64)?;
+        Ok(span.text.iter().map(|&byte| cp1252(byte)).collect())
     }
 }
 
-fn decode_pchar(data: &[u8], span: PcharSpan) -> String {
-    let raw = &data[span.offset..span.offset + span.len];
+fn decode_pchar(span: PcharSpan<'_>, budget: &mut Budget) -> Result<String> {
     if span.wide {
-        raw.iter().step_by(2).map(|&byte| latin1(byte)).collect()
+        let len = span.text.len() / 2;
+        budget.work(span.text.len() as u64)?;
+        budget.reserve(len as u64)?;
+        let mut text = String::with_capacity(len);
+        for &byte in span.text.iter().step_by(2) {
+            text.push(latin1(byte));
+        }
+        Ok(text)
     } else {
-        raw.iter().map(|&byte| latin1(byte)).collect()
+        budget.work(span.text.len() as u64)?;
+        budget.reserve(span.text.len() as u64)?;
+        Ok(span.text.iter().map(|&byte| latin1(byte)).collect())
     }
 }
 
@@ -624,32 +627,8 @@ fn decode_utf16(bytes: &[u8], budget: &mut Budget) -> Result<String> {
 fn decode_utf16_raw(bytes: &[u8]) -> String {
     let (units, remainder) = bytes.as_chunks::<2>();
     let mut text = String::with_capacity(bytes.len());
-    let mut index = 0;
-    while index < units.len() {
-        let unit = units[index];
-        index += 1;
-        let first = u16::from_le_bytes(unit);
-        if (0xd800..=0xdbff).contains(&first) {
-            if let Some(low) = units.get(index) {
-                index += 1;
-                let second = u16::from_le_bytes(*low);
-                if (0xdc00..=0xdfff).contains(&second) {
-                    let code = 0x10000
-                        + ((u32::from(first) - 0xd800) << 10)
-                        + (u32::from(second) - 0xdc00);
-                    text.push(char::from_u32(code).unwrap_or('\u{fffd}'));
-                } else {
-                    text.push('\u{fffd}');
-                    text.push(char::from_u32(u32::from(second)).unwrap_or('\u{fffd}'));
-                }
-            } else {
-                text.push('\u{fffd}');
-            }
-        } else if (0xdc00..=0xdfff).contains(&first) {
-            text.push('\u{fffd}');
-        } else {
-            text.push(char::from_u32(u32::from(first)).unwrap_or('\u{fffd}'));
-        }
+    for result in char::decode_utf16(units.iter().map(|unit| u16::from_le_bytes(*unit))) {
+        text.push(result.unwrap_or('\u{fffd}'));
     }
     if !remainder.is_empty() {
         text.push('\u{fffd}');
@@ -702,67 +681,43 @@ fn wide_char_ok(c: char) -> bool {
     is_printable(c) || matches!(c, '\t' | '\r' | '\n')
 }
 
-/// Python's `str.isprintable` for the character categories that matter to the
-/// Delphi corpus. Printable means neither a control, separator, format,
-/// surrogate, private use nor a noncharacter. Unassigned code points are kept
-/// printable because Rust has no Unicode category table here.
-fn is_printable(c: char) -> bool {
-    if c == ' ' {
-        return true;
-    }
-    if c.is_control() {
-        return false;
-    }
-    let code = u32::from(c);
-    if code < 0x80 {
-        return true;
-    }
-    !matches!(
-        code,
-        0x00a0
-            | 0x00ad
-            | 0x1680
-            | 0x180e
-            | 0x2028
-            | 0x2029
-            | 0x202f
-            | 0x205f
-            | 0x3000
-            | 0x0600..=0x0605
-            | 0x061c
-            | 0x06dd
-            | 0x070f
-            | 0x0890..=0x0891
-            | 0x08e2
-            | 0x2000..=0x200f
-            | 0x202a..=0x202e
-            | 0x2060..=0x2064
-            | 0x2066..=0x206f
-            | 0xfdd0..=0xfdef
-            | 0xfeff
-            | 0xfff9..=0xfffb
-            | 0xe000..=0xf8ff
-            | 0xf0000..=0xffffd
-            | 0x100000..=0x10fffd
-            | 0x110bd
-            | 0x110cd
-            | 0x13430..=0x1343f
-            | 0x1bca0..=0x1bca3
-            | 0x1d173..=0x1d17a
-            | 0xe0001
-            | 0xe0020..=0xe007f
-    ) && !(code & 0xffff == 0xfffe || code & 0xffff == 0xffff)
+fn repr_line(prefix: &str, text: &str, budget: &mut Budget) -> Result<String> {
+    budget.work((prefix.len() + text.len()) as u64)?;
+    let repr_len = py_repr_len(text);
+    let total = prefix.len().saturating_add(repr_len);
+    budget.reserve(total as u64)?;
+    let mut line = String::with_capacity(total);
+    line.push_str(prefix);
+    push_py_repr(&mut line, text);
+    Ok(line)
 }
 
-/// Format a `str` the way Python's repr does. Printable text stays literal and
-/// everything else uses the same `\x`, `\u` and `\U` escapes.
-fn py_repr(text: &str) -> String {
+fn py_repr_len(text: &str) -> usize {
     let quote = if text.contains('\'') && !text.contains('"') {
         '"'
     } else {
         '\''
     };
-    let mut out = String::with_capacity(text.len() + 2);
+    let mut len = 2;
+    for c in text.chars() {
+        len += match c {
+            '\\' | '\t' | '\n' | '\r' => 2,
+            c if c == quote => 2,
+            c if is_printable(c) => c.len_utf8(),
+            c if u32::from(c) <= 0xff => 4,
+            c if u32::from(c) <= 0xffff => 6,
+            _ => 10,
+        };
+    }
+    len
+}
+
+fn push_py_repr(out: &mut String, text: &str) {
+    let quote = if text.contains('\'') && !text.contains('"') {
+        '"'
+    } else {
+        '\''
+    };
     out.push(quote);
     for c in text.chars() {
         match c {
@@ -775,13 +730,27 @@ fn py_repr(text: &str) -> String {
                 out.push(quote);
             }
             c if is_printable(c) => out.push(c),
-            c if u32::from(c) <= 0xff => out.push_str(&format!("\\x{:02x}", u32::from(c))),
-            c if u32::from(c) <= 0xffff => out.push_str(&format!("\\u{:04x}", u32::from(c))),
-            c => out.push_str(&format!("\\U{:08x}", u32::from(c))),
+            c if u32::from(c) <= 0xff => push_escape(out, 'x', u32::from(c), 2),
+            c if u32::from(c) <= 0xffff => push_escape(out, 'u', u32::from(c), 4),
+            c => push_escape(out, 'U', u32::from(c), 8),
         }
     }
     out.push(quote);
-    out
+}
+
+fn push_escape(out: &mut String, kind: char, code: u32, digits: usize) {
+    out.push('\\');
+    out.push(kind);
+    for shift in (0..digits).rev() {
+        let nibble = (code >> (shift * 4)) & 0xf;
+        out.push(char::from_digit(nibble, 16).unwrap_or('0'));
+    }
+}
+
+fn safe_len(name: &[u8]) -> usize {
+    name.iter().fold(0usize, |total, &byte| {
+        total.saturating_add(if (0x20..=0x7e).contains(&byte) { 1 } else { 4 })
+    })
 }
 
 fn push_safe(out: &mut String, name: &[u8]) {
@@ -789,9 +758,16 @@ fn push_safe(out: &mut String, name: &[u8]) {
         if (0x20..=0x7e).contains(&byte) {
             out.push(char::from(byte));
         } else {
-            out.push_str(&format!("\\x{byte:02x}"));
+            push_escape(out, 'x', u32::from(byte), 2);
         }
     }
+}
+
+#[cfg(test)]
+fn py_repr(text: &str) -> String {
+    let mut out = String::with_capacity(py_repr_len(text));
+    push_py_repr(&mut out, text);
+    out
 }
 
 #[cfg(test)]
@@ -812,6 +788,23 @@ mod tests {
         assert_eq!(decode_utf16_raw(&[0x00, 0xd8]), "\u{fffd}");
         assert_eq!(decode_utf16_raw(&[0x00, 0xd8, 0x00, 0xdc]), "\u{10000}");
         assert_eq!(decode_utf16_raw(b"A\0\0"), "A\u{fffd}");
+        assert_eq!(
+            decode_utf16_raw(&[0x00, 0xd8, 0x01, 0xd8, 0x00, 0xdc]),
+            "\u{fffd}\u{10400}"
+        );
+        assert_eq!(
+            decode_utf16_raw(&[0x00, 0xd8, 0x41, 0x00, 0x00, 0x00]),
+            "\u{fffd}A\u{0}"
+        );
+    }
+
+    #[test]
+    fn utf16_validation_checks_the_whole_literal() {
+        assert!(utf16_acceptable(&[0x00, 0xd8, 0x41, 0x00]));
+        assert!(utf16_acceptable(&[0x00, 0xd8, 0x01, 0xd8, 0x00, 0xdc]));
+        assert!(!utf16_acceptable(&[
+            0x00, 0xd8, 0x01, 0xd8, 0x00, 0xdc, 0x81, 0x00
+        ]));
     }
 
     #[test]
@@ -826,6 +819,10 @@ mod tests {
         assert_eq!(py_repr("\u{2028}"), "'\\u2028'");
         assert_eq!(py_repr("I'm \"x\""), "'I\\'m \"x\"'");
         assert_eq!(py_repr("a\"b"), "'a\"b'");
+        for c in ['\u{0000}', '\u{001f}', '\u{007f}', '\u{0080}', '\u{009f}'] {
+            let text = c.to_string();
+            assert_eq!(py_repr_len(&text), py_repr(&text).len());
+        }
     }
 
     #[test]

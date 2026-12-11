@@ -79,17 +79,15 @@ fn walks_string_table_entries() {
     string_tree(&mut data);
     let mut budget = Budget::default();
     let view = PeView::parse(&data, &mut budget).unwrap();
-    let resources = Resources::parse(&view, &mut budget).unwrap();
+    let mut resources = Resources::parse(&view, &mut budget).unwrap();
     assert_eq!(resources.status().state(), TableState::Complete);
     let entries = resources.entries();
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].type_id, 6);
     assert_eq!(entries[0].name_id, Some(4096));
     assert_eq!(entries[0].language, Some(0x409));
-    let body = resources
-        .data(&view, &entries[0], &mut budget)
-        .unwrap()
-        .unwrap();
+    let entry = entries[0];
+    let body = resources.data(&view, &entry, &mut budget).unwrap().unwrap();
     assert_eq!(body.len(), 8);
 }
 
@@ -141,6 +139,49 @@ fn a_truncated_directory_keeps_only_the_available_entries() {
             .status()
             .issues()
             .any(|(issue, _)| issue == TableIssue::ResourceDirectory)
+    );
+}
+
+#[test]
+fn metadata_outside_the_declared_size_is_recovered_and_reported() {
+    let mut data = image();
+    string_tree(&mut data);
+    // The root header and first entry fit, the type directory does not.
+    put_u32(&mut data, OPTIONAL + 96 + 2 * 8 + 4, 0x20);
+    let mut budget = Budget::default();
+    let view = PeView::parse(&data, &mut budget).unwrap();
+    let resources = Resources::parse(&view, &mut budget).unwrap();
+    assert_eq!(resources.entries().len(), 1);
+    assert_eq!(resources.status().state(), TableState::Partial);
+    assert!(
+        resources
+            .status()
+            .issues()
+            .any(|(issue, _)| issue == TableIssue::ResourceOutsideSize)
+    );
+}
+
+#[test]
+fn a_payload_that_does_not_fit_marks_the_table_partial() {
+    let mut data = image();
+    string_tree(&mut data);
+    put_u32(&mut data, at(RESOURCE_RVA + 0x70) + 4, 0x1000);
+    let mut budget = Budget::default();
+    let view = PeView::parse(&data, &mut budget).unwrap();
+    let mut resources = Resources::parse(&view, &mut budget).unwrap();
+    let entry = resources.entries()[0];
+    assert!(
+        resources
+            .data(&view, &entry, &mut budget)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(resources.status().state(), TableState::Partial);
+    assert!(
+        resources
+            .status()
+            .issues()
+            .any(|(issue, _)| issue == TableIssue::ResourceData)
     );
 }
 

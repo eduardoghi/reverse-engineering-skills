@@ -7,6 +7,7 @@ mod limits;
 mod resources;
 mod strings;
 mod symbols;
+mod unicode_printable;
 
 pub use address::{FileOffset, Rva, Va};
 pub use image::{AddressRegion, ImageBytes, PeKind, PeView, Section};

@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-use bpl_xref::{Budget, ExportTable, PeView, string_lines};
+use bpl_xref::{Budget, Error, ExportTable, Limits, PeView, string_lines};
 
 const OPTIONAL: usize = 0x98;
 const RAW: usize = 0x200;
@@ -74,6 +74,14 @@ fn collect(data: &[u8]) -> Vec<String> {
     string_lines(&view, &exports, &mut budget).unwrap()
 }
 
+fn collect_with(data: &[u8], limits: Limits) -> Result<Vec<String>, Error> {
+    let mut parse_budget = Budget::default();
+    let view = PeView::parse(data, &mut parse_budget).unwrap();
+    let exports = ExportTable::parse(&view, &mut parse_budget).unwrap();
+    let mut budget = Budget::new(limits);
+    string_lines(&view, &exports, &mut budget)
+}
+
 #[test]
 fn finds_ansi_and_unicode_literals_without_relocations() {
     let mut data = image(0x400);
@@ -102,4 +110,27 @@ fn a_literal_that_claims_more_bytes_than_the_file_has_is_ignored() {
     ansi_literal(&mut data, 0x1200, b"ABC");
     put_u32(&mut data, at(0x1200) - 4, u32::MAX);
     assert!(collect(&data).is_empty());
+}
+
+#[test]
+fn exhausted_work_and_memory_budgets_stop_before_allocating_output() {
+    let mut data = image(0x400);
+    ansi_literal(&mut data, 0x1200, b"ABC");
+    let work = Limits {
+        work: 16,
+        ..Limits::default()
+    };
+    assert!(matches!(
+        collect_with(&data, work),
+        Err(Error::Limit("work"))
+    ));
+    let memory = Limits {
+        work: u64::MAX,
+        memory_bytes: 1,
+        ..Limits::default()
+    };
+    assert!(matches!(
+        collect_with(&data, memory),
+        Err(Error::Limit("memory"))
+    ));
 }

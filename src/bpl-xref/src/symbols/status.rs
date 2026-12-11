@@ -46,9 +46,10 @@ pub enum TableIssue {
     ResourceDepth,
     ResourceCycle,
     ResourceEntries,
+    ResourceOutsideSize,
 }
 
-const ISSUES: [TableIssue; 20] = [
+const ISSUES: [TableIssue; 21] = [
     TableIssue::Directory,
     TableIssue::DeclaredImportSize,
     TableIssue::ExportAddresses,
@@ -69,6 +70,7 @@ const ISSUES: [TableIssue; 20] = [
     TableIssue::ResourceDepth,
     TableIssue::ResourceCycle,
     TableIssue::ResourceEntries,
+    TableIssue::ResourceOutsideSize,
 ];
 
 impl TableIssue {
@@ -94,6 +96,7 @@ impl TableIssue {
             Self::ResourceDepth => "resource-depth",
             Self::ResourceCycle => "resource-cycle",
             Self::ResourceEntries => "resource-entries",
+            Self::ResourceOutsideSize => "resource-outside-size",
         }
     }
 }
