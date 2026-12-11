@@ -369,6 +369,58 @@ fn relocation_types_padding_and_highadj_pair() {
 }
 
 #[test]
+fn scanning_highlow_reports_the_same_state_and_targets() {
+    let mut d = image(true, 0x200, 0x200);
+    directory(&mut d, true, 5, 0x1000, 16);
+    put_u32(&mut d, RAW, 0x1000);
+    put_u32(&mut d, RAW + 4, 16);
+    for (i, v) in [0x3050, 0x4060, 0xf876, 0xa080].into_iter().enumerate() {
+        put_u16(&mut d, RAW + 8 + i * 2, v);
+    }
+    let mut b = Budget::default();
+    let pe = PeView::parse(&d, &mut b).unwrap();
+    let reloc = Relocations::parse(&pe, &mut b).unwrap();
+    let Highlow::Complete(entries) = reloc.highlow() else {
+        panic!("expected complete relocation data")
+    };
+    let expected: Vec<_> = entries.collect();
+    let mut seen = Vec::new();
+    let state = Relocations::scan_highlow(&pe, &mut b, |_, rva| {
+        seen.push(rva);
+        Ok(())
+    })
+    .unwrap()
+    .state();
+    assert_eq!(state, TableState::Complete);
+    assert_eq!(seen, expected);
+
+    put_u32(&mut d, RAW + 4, 14);
+    let pe = PeView::parse(&d, &mut b).unwrap();
+    let mut seen = Vec::new();
+    let state = Relocations::scan_highlow(&pe, &mut b, |_, rva| {
+        seen.push(rva);
+        Ok(())
+    })
+    .unwrap()
+    .state();
+    assert_eq!(state, TableState::Invalid);
+    assert!(seen.is_empty());
+
+    put_u32(&mut d, RAW + 4, 16);
+    put_u16(&mut d, RAW + 14, 0x4080);
+    let pe = PeView::parse(&d, &mut b).unwrap();
+    let mut seen = Vec::new();
+    let state = Relocations::scan_highlow(&pe, &mut b, |_, rva| {
+        seen.push(rva);
+        Ok(())
+    })
+    .unwrap()
+    .state();
+    assert_eq!(state, TableState::Partial);
+    assert_eq!(seen, [Rva(0x1050)]);
+}
+
+#[test]
 fn cumulative_budgets_charge_before_allocating_or_reading() {
     let d = exports_fixture();
     let mut tiny = Budget::new(Limits {

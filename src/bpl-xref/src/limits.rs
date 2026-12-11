@@ -110,6 +110,16 @@ impl Budget {
         charge(&mut self.used.work, units, self.limits.work, "work")
     }
 
+    /// Charges derived memory before a caller builds a buffer of that size.
+    pub(crate) fn reserve(&mut self, bytes: u64) -> Result<()> {
+        charge(
+            &mut self.used.memory_bytes,
+            bytes,
+            self.limits.memory_bytes,
+            "memory",
+        )
+    }
+
     pub(crate) fn sort(&mut self, entries: usize) -> Result<()> {
         let levels = entries.max(1).ilog2() + 1;
         let units = (entries as u64)

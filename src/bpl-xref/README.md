@@ -1,18 +1,46 @@
 # bpl-xref PE foundation
 
 This crate implements the PE layer for the Rust migration. The public `bin/bpl-xref`
-launcher continues to run the Python CLI. The development executable reads a PE and
-reports the time, counts, and analysis budget for its headers and symbol tables.
+launcher continues to run the Python CLI. The development executables read a PE and
+either report the time, counts, and analysis budget of its headers and symbol tables
+or run the experimental `strings` command.
 
 ```sh
 python src/bpl-xref/build.py
 python src/bpl-xref/check_fixtures.py
+python src/bpl-xref/check_strings.py
 src/bpl-xref/target/tools/bpl-pe-inspect FILE
+src/bpl-xref/target/tools/bpl-xref strings FILE
 ```
 
-Use `--tables` to inspect individual ordinals, aliases, forwarders, IAT slots and
-base relocations. Names are hex encoded so arbitrary input bytes are preserved
+Use `bpl-pe-inspect --tables` to inspect individual ordinals, aliases, forwarders, IAT
+slots and base relocations. Names are hex encoded so arbitrary input bytes are preserved
 and safe to write to a terminal. The text is a development format.
+
+## strings
+
+`strings` prints one sorted line per literal and string table entry, without addresses or
+IDs, so two builds can be compared with `diff`. The Rust command reproduces the Python
+contract, including AnsiString and UnicodeString headers, PChar and PWideChar candidates
+found through relocated pointers, CP1252 and UTF-16LE decoding with the reference
+replacement rules, control-character escaping, and RT_STRING entries labelled with the
+exported name of their TResStringRec record. A file without a relocation directory uses
+the header scan and the aligned word-pair fallback for records. Malformed resources and
+records are skipped or reported as partial instead of hiding the usable entries.
+
+The resource walker is bounded by the declared directory span, a per-directory entry
+count, a cumulative entry count, a depth limit and a cycle check per path. Metadata and
+payloads are validated separately. A directory that leaves its declared span is still
+walked when its bytes are mapped, and the anomaly marks the table as partial. Literal
+spans borrow one mapped file region and are decoded only when a line is built. Reads,
+`memmem` and `memchr` scans, Unicode classification, `repr` construction, sorting and
+output buffers all charge the budget before the work. Line and label sorts also charge
+the compared width, not only the number of comparisons. Relocation targets are read
+through `Relocations::scan_highlow`, which avoids materializing one record per relocation
+in large packages. Unicode printability comes from a generated table for Python 3.14.10
+`unicodedata` 16.0.0, not from a hand-written approximation. Partial or invalid resource
+and relocation recovery is kept in the analysis result and reported on stderr, while
+stdout stays identical for valid files.
 
 ## Reading policy
 

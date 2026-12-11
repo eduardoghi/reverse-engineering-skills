@@ -82,10 +82,15 @@ def corpus(root):
     empty.touch()
     truncated = root / "truncated.exe"
     missing = root / "missing-input.exe"
+    translated = root / "translated.exe"
     fixtures.build(orders, True, True)
     pe32plus(orders, wide)
     truncated.write_bytes(orders.read_bytes()[:128])
     fixtures.build(exe, False, False, slot_count=22)
+    fixtures.build(translated, False, True, strings={
+        0x409: fixtures.string_block(["Invalid order %s", "Order saved"]),
+        0x416: fixtures.string_block(["Pedido inválido %s", "Pedido salvo"]),
+    })
     fixtures.build(damaged, True, True)
     # Keep the valid resource directory but break the first serialized form.
     raw = damaged.read_bytes()
@@ -133,6 +138,8 @@ def corpus(root):
     add("flags invalid hex", "flags", orders, "no", "402000",
         mode="diagnostic", status=2, evidence=("hex",))
     add("strings exact lines", "strings", audit)
+    add("strings without relocations", "strings", exe)
+    add("strings every language", "strings", translated)
     for path in (bad, empty, truncated):
         add(f"strings malformed {path.name}", "strings", path, mode="diagnostic", status=1,
             evidence=(path.name, "PE"))
@@ -253,6 +260,28 @@ def independent(cases, results):
             "resourcestring\t-\t'Order saved'",
             "resourcestring\t@Uorders@SInvalidOrder\t'Invalid order %s'",
         ]
+    for name, expected in {
+        "strings exact lines": [
+            "ansi\t'Audit literal'",
+            "ansi\t'Internal block literal'",
+            "ansi\t'\\x07'",
+            "pchar\t'kernel32.dll'",
+            "pwidechar\t'Software\\\\Audit\\\\Key'",
+        ],
+        "strings without relocations": [
+            "resourcestring\t-\t'Invalid order %s'",
+            "resourcestring\t-\t'Order saved'",
+        ],
+        "strings every language": [
+            f"ansi\t{fixtures.LITERAL!r}",
+            "resourcestring\t-\t'Invalid order %s'",
+            "resourcestring\t-\t'Order saved'",
+            "resourcestring\t-\t'Pedido inválido %s'",
+            "resourcestring\t-\t'Pedido salvo'",
+        ],
+    }.items():
+        if name in results:
+            assert output(name).splitlines() == expected
     wide = "dfm PE32+"
     if wide in results:
         forms64 = json.loads(output(wide))

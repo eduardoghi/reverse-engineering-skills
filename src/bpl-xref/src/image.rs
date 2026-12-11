@@ -303,6 +303,16 @@ impl<'a> PeView<'a> {
         &self.sections
     }
 
+    /// The bytes this view was parsed from. Multi-byte access must still be
+    /// bounded by a mapping; this is exposed for offset-based readers.
+    pub fn data(&self) -> &'a [u8] {
+        self.data
+    }
+
+    pub fn headers_size(&self) -> u32 {
+        self.headers
+    }
+
     pub fn rva_to_va(&self, rva: Rva) -> Option<Va> {
         (rva.0 < self.image_size)
             .then(|| self.base.checked_add_rva(rva))
@@ -321,7 +331,7 @@ impl<'a> PeView<'a> {
                 available: self.headers - rva.0,
             });
         }
-        let (section, delta) = self.section_at(rva)?;
+        let (section, delta) = self.section_at_inner(rva)?;
         let body = section.content_size();
         let end = if delta < body {
             body
@@ -374,7 +384,11 @@ impl<'a> PeView<'a> {
         file_map::visit(&self.file_mappings, offset, budget, &mut callback)
     }
 
-    fn section_at(&self, rva: Rva) -> Option<(&Section, u32)> {
+    pub fn section_at(&self, rva: Rva) -> Option<&Section> {
+        self.section_at_inner(rva).map(|(section, _)| section)
+    }
+
+    fn section_at_inner(&self, rva: Rva) -> Option<(&Section, u32)> {
         let index = self
             .sections
             .partition_point(|s| s.rva <= rva)
@@ -398,7 +412,7 @@ impl<'a> PeView<'a> {
         if rva.0 < self.headers {
             return Ok(&self.data[rva.0 as usize..self.headers as usize]);
         }
-        if let Some((section, delta)) = self.section_at(rva)
+        if let Some((section, delta)) = self.section_at_inner(rva)
             && delta < section.mapped_available
         {
             let offset = section.mapped_file_offset.0 as usize;
@@ -452,7 +466,7 @@ impl<'a> PeView<'a> {
         if rva.0 < self.headers {
             return bytes <= self.headers - rva.0;
         }
-        self.section_at(rva)
+        self.section_at_inner(rva)
             .is_some_and(|(section, delta)| bytes <= section.mapped_size - delta)
     }
 }
