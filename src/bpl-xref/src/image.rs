@@ -303,6 +303,16 @@ impl<'a> PeView<'a> {
         &self.sections
     }
 
+    /// The bytes this view was parsed from. Multi-byte access must still be
+    /// bounded by a mapping; this is exposed for offset-based readers.
+    pub fn data(&self) -> &'a [u8] {
+        self.data
+    }
+
+    pub fn headers_size(&self) -> u32 {
+        self.headers
+    }
+
     pub fn rva_to_va(&self, rva: Rva) -> Option<Va> {
         (rva.0 < self.image_size)
             .then(|| self.base.checked_add_rva(rva))

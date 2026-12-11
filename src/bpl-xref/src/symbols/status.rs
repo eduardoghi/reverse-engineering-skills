@@ -40,9 +40,15 @@ pub enum TableIssue {
     RelocationPage,
     RelocationTarget,
     RelocationAddend,
+    ResourceDirectory,
+    ResourceEntry,
+    ResourceData,
+    ResourceDepth,
+    ResourceCycle,
+    ResourceEntries,
 }
 
-const ISSUES: [TableIssue; 14] = [
+const ISSUES: [TableIssue; 20] = [
     TableIssue::Directory,
     TableIssue::DeclaredImportSize,
     TableIssue::ExportAddresses,
@@ -57,6 +63,12 @@ const ISSUES: [TableIssue; 14] = [
     TableIssue::RelocationPage,
     TableIssue::RelocationTarget,
     TableIssue::RelocationAddend,
+    TableIssue::ResourceDirectory,
+    TableIssue::ResourceEntry,
+    TableIssue::ResourceData,
+    TableIssue::ResourceDepth,
+    TableIssue::ResourceCycle,
+    TableIssue::ResourceEntries,
 ];
 
 impl TableIssue {
@@ -76,6 +88,12 @@ impl TableIssue {
             Self::RelocationPage => "relocation-page",
             Self::RelocationTarget => "relocation-target",
             Self::RelocationAddend => "relocation-addend",
+            Self::ResourceDirectory => "resource-directory",
+            Self::ResourceEntry => "resource-entry",
+            Self::ResourceData => "resource-data",
+            Self::ResourceDepth => "resource-depth",
+            Self::ResourceCycle => "resource-cycle",
+            Self::ResourceEntries => "resource-entries",
         }
     }
 }

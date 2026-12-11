@@ -4,11 +4,13 @@ mod address;
 mod file_map;
 mod image;
 mod limits;
+mod resources;
 mod symbols;
 
 pub use address::{FileOffset, Rva, Va};
 pub use image::{AddressRegion, ImageBytes, PeKind, PeView, Section};
 pub use limits::{Budget, Counters, Limits};
+pub use resources::{ResourceEntry, Resources};
 pub use symbols::{
     BaseRelocation, ExportName, ExportTable, ExportTarget, Forwarder, ForwarderTarget, Highlow,
     HighlowEntries, Import, ImportTable, ImportTarget, Relocations, TableIssue, TableState,
