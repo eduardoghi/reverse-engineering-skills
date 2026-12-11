@@ -28,11 +28,16 @@ exported name of their TResStringRec record. A file without a relocation directo
 the header scan and the aligned word-pair fallback for records. Malformed resources and
 records are skipped or reported as partial instead of hiding the usable entries.
 
-The resource walker is bounded by the directory span, a per-directory entry count, a
-cumulative entry count, a depth limit and a cycle check per path. Literal spans are kept
-as file offsets and decoded only when a line is built. Relocation targets are read through
+The resource walker is bounded by the declared directory span, a per-directory entry
+count, a cumulative entry count, a depth limit and a cycle check per path. Metadata and
+payloads are validated separately. A directory that leaves its declared span is still
+walked when its bytes are mapped, and the anomaly marks the table as partial. Literal
+spans borrow one mapped file region and are decoded only when a line is built. Reads,
+`memmem` and `memchr` scans, Unicode classification, `repr` construction, sorting and
+output buffers all charge the budget before the work. Relocation targets are read through
 `Relocations::scan_highlow`, which avoids materializing one record per relocation in large
-packages.
+packages. Unicode printability comes from a generated table for Python 3.14.10
+`unicodedata` 16.0.0, not from a hand-written approximation.
 
 ## Reading policy
 

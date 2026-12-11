@@ -1,4 +1,4 @@
-"""Compare the Rust strings command with Python on the generated fixtures."""
+"""Compare the Rust strings command with Python on fixtures and contracts."""
 
 import argparse
 import importlib.machinery
@@ -14,10 +14,23 @@ ROOT = HERE.parent.parent
 
 
 def reference():
-    loader = importlib.machinery.SourceFileLoader("bpl_reference", str(ROOT / "bin/bpl-xref"))
+    loader = importlib.machinery.SourceFileLoader("bpl_reference", str(ROOT / "bin" / "bpl-xref"))
     module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
     loader.exec_module(module)
     return module
+
+
+def text_output(result, name):
+    try:
+        return result.stdout.decode("utf-8")
+    except UnicodeDecodeError as error:
+        raise AssertionError(f"{name} produced invalid UTF-8: {error}") from error
+
+
+def normalized(result, name):
+    # The Python CLI writes text mode on Windows. Only the CRLF/LF difference
+    # is outside the contract.
+    return result.returncode, text_output(result, name).replace("\r\n", "\n")
 
 
 def main():
@@ -51,16 +64,14 @@ def main():
             fixture = root / name
             make(fixture)
             reference_result = subprocess.run(
-                [sys.executable, str(ROOT / "bin/bpl-xref"), "strings", str(fixture)],
+                [sys.executable, str(ROOT / "bin" / "bpl-xref"), "strings", str(fixture)],
                 capture_output=True, timeout=60,
             )
             candidate_result = subprocess.run(
                 [str(candidate), "strings", str(fixture)],
                 capture_output=True, timeout=60,
             )
-            if (reference_result.returncode, reference_result.stdout) != (
-                candidate_result.returncode, candidate_result.stdout
-            ):
+            if normalized(reference_result, name) != normalized(candidate_result, name):
                 raise AssertionError(
                     f"{name} differs\n"
                     f"reference {reference_result.returncode}: {reference_result.stdout[:400]!r}\n"
@@ -68,6 +79,11 @@ def main():
                     f"{candidate_result.stderr.decode('utf-8', 'replace')}"
                 )
     print(f"{len(build)} generated strings fixtures matched Python")
+
+    import bpl_xref_contracts
+
+    count = bpl_xref_contracts.check(candidate, ("strings",))
+    print(f"{count} strings contracts matched Python")
 
 
 if __name__ == "__main__":
