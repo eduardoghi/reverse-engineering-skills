@@ -42,6 +42,22 @@ in large packages. Unicode printability comes from a generated table for Python 
 and relocation recovery is kept in the analysis result and reported on stderr, while
 stdout stays identical for valid files.
 
+## Reference index, str and flags
+
+`str` and `flags` share a compact inverse reference index. With a relocation table,
+one pass over the HIGHLOW slots stores `(target, site)` pairs sorted by target, so each
+query is a binary search instead of another full scan. Without a relocation table the
+fallback scans code once for the requested targets and caches the result. Complete,
+partial, invalid and absent relocation states remain distinct. A partial table only
+indexes validated slots, and an invalid table does not fall back to code scanning.
+
+`str` is structural until the decoder and CFG stages. It reproduces the Python
+no-Capstone path for `describe` and for raw CP1252 and UTF-16LE matches, with a
+precomputed prologue index and the exported-function neighbours. `flags` reproduces the
+Rizin flag names, import thunks, literal sanitization, collision suffixes, range mode and
+stderr counts. The experimental commands use a bounded memory and work floor so dense
+small packages with large relocation tables still fit, while the absolute caps remain.
+
 ## Reading policy
 
 - RVA mappings are unique. Physical byte ranges may alias. Reverse lookup visits every
