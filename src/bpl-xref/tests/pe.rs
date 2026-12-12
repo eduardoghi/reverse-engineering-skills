@@ -470,37 +470,54 @@ fn reference_index_uses_relocations_and_code_scan_fallbacks() {
 fn failed_cache_preparation_keeps_previous_results() {
     let mut d = image(false, 0x400, 0x400);
     let first = 0x401234u32;
-    let second = 0x401256u32;
     put_u32(&mut d, RAW + 0x40, first);
-    put_u32(&mut d, RAW + 0x48, second);
-    let mut b = Budget::default();
-    let pe = PeView::parse(&d, &mut b).unwrap();
-    let mut index = ReferenceIndex::build(&pe, &mut b).unwrap();
-    index
-        .prepare_targets(&pe, &[Va(u64::from(first))], &mut b)
-        .unwrap();
-    assert_eq!(
-        index
-            .references(&pe, &[Va(u64::from(first))], &mut b)
-            .unwrap(),
-        [(Va(0x401040), Va(u64::from(first)))]
-    );
+    let new_targets: Vec<Va> = (0..8)
+        .map(|index| {
+            let target = 0x402000 + index * 0x100;
+            put_u32(&mut d, RAW + 0x48 + index as usize * 8, target);
+            Va(u64::from(target))
+        })
+        .collect();
+    let first_target = Va(u64::from(first));
 
-    let mut tight = Budget::new(Limits {
-        memory_bytes: 1,
+    let mut rehearsal_build = Budget::default();
+    let pe = PeView::parse(&d, &mut rehearsal_build).unwrap();
+    let mut rehearsal = ReferenceIndex::build(&pe, &mut rehearsal_build).unwrap();
+    rehearsal
+        .prepare_targets(&pe, &[first_target], &mut rehearsal_build)
+        .unwrap();
+    let mut measure = Budget::new(Limits {
+        memory_bytes: u64::MAX,
         work: u64::MAX,
         ..Limits::default()
     });
-    assert!(
-        index
-            .prepare_targets(&pe, &[Va(u64::from(second))], &mut tight)
-            .is_err()
-    );
+    rehearsal
+        .prepare_targets(&pe, &new_targets, &mut measure)
+        .unwrap();
+    let total_work = measure.used().work;
+
+    let mut index_build = Budget::default();
+    let mut index = ReferenceIndex::build(&pe, &mut index_build).unwrap();
+    index
+        .prepare_targets(&pe, &[first_target], &mut index_build)
+        .unwrap();
+    let mut tight = Budget::new(Limits {
+        memory_bytes: u64::MAX,
+        work: total_work - 1,
+        ..Limits::default()
+    });
+    assert!(matches!(
+        index.prepare_targets(&pe, &new_targets, &mut tight),
+        Err(Error::Limit("work"))
+    ));
+    assert!(index.cache_is_sorted());
+    assert!(index.is_cached(first_target));
+    assert!(new_targets.iter().all(|target| !index.is_cached(*target)));
+
+    let mut query = Budget::default();
     assert_eq!(
-        index
-            .references(&pe, &[Va(u64::from(first))], &mut b)
-            .unwrap(),
-        [(Va(0x401040), Va(u64::from(first)))]
+        index.references(&pe, &[first_target], &mut query).unwrap(),
+        [(Va(0x401040), first_target)]
     );
 }
 

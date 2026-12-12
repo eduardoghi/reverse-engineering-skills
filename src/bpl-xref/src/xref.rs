@@ -52,6 +52,16 @@ impl ReferenceIndex {
         self.source
     }
 
+    pub fn is_cached(&self, target: Va) -> bool {
+        self.cache
+            .binary_search_by_key(&target, |&(key, _)| key)
+            .is_ok()
+    }
+
+    pub fn cache_is_sorted(&self) -> bool {
+        self.cache.windows(2).all(|pair| pair[0].0 < pair[1].0)
+    }
+
     pub fn references(
         &mut self,
         image: &PeView<'_>,
