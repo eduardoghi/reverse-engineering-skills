@@ -33,6 +33,7 @@ pub struct DfmOptions {
     pub no_geometry: bool,
 }
 
+#[derive(Debug)]
 pub struct DfmReport {
     pub resources: TableState,
     pub resource_issues: Vec<(TableIssue, u64)>,
@@ -41,9 +42,9 @@ pub struct DfmReport {
 #[derive(Debug)]
 pub enum DfmCommandError {
     Error(Error),
-    NoForms,
-    NoSelection,
-    EventsUnavailable,
+    NoForms(DfmReport),
+    NoSelection(DfmReport),
+    EventsUnavailable(DfmReport),
 }
 
 impl From<Error> for DfmCommandError {
@@ -264,6 +265,13 @@ pub fn run_str<W: Write>(
     })
 }
 
+fn lowercase_budgeted(text: &str, budget: &mut Budget) -> Result<String> {
+    let capacity = text.len().saturating_mul(3);
+    budget.work(text.len() as u64)?;
+    budget.reserve(capacity as u64)?;
+    Ok(text.to_lowercase())
+}
+
 pub fn run_dfm<W: Write>(
     out: &mut W,
     image: &PeView<'_>,
@@ -272,42 +280,60 @@ pub fn run_dfm<W: Write>(
 ) -> std::result::Result<DfmReport, DfmCommandError> {
     let report = read_forms(image, budget)?;
     if report.forms.is_empty() {
-        return Err(DfmCommandError::NoForms);
+        return Err(DfmCommandError::NoForms(DfmReport {
+            resources: report.resources,
+            resource_issues: report.resource_issues,
+        }));
     }
     if options.events && !options.json {
-        return Err(DfmCommandError::EventsUnavailable);
+        return Err(DfmCommandError::EventsUnavailable(DfmReport {
+            resources: report.resources,
+            resource_issues: report.resource_issues,
+        }));
     }
     let selected = if !options.forms.is_empty() {
-        let wanted = options
-            .forms
-            .iter()
-            .map(|name| name.to_lowercase())
-            .collect::<Vec<_>>();
-        let selected = report
-            .forms
-            .iter()
-            .filter(|form| {
-                let resource = form.resource.to_lowercase();
-                if wanted.contains(&resource) {
-                    return true;
+        let mut wanted = Vec::new();
+        for name in &options.forms {
+            let lower = lowercase_budgeted(name, budget)?;
+            budget.push(&mut wanted, lower)?;
+        }
+        let mut selected = Vec::new();
+        budget.allocate(&mut selected, report.forms.len())?;
+        for form in &report.forms {
+            budget.work((wanted.len() + 1) as u64)?;
+            let resource = lowercase_budgeted(&form.resource, budget)?;
+            if wanted.contains(&resource) {
+                budget.push(&mut selected, form)?;
+                continue;
+            }
+            if let Some(object) = &form.object {
+                budget.work(2)?;
+                let class = lowercase_budgeted(&object.class, budget)?;
+                let name = lowercase_budgeted(&object.name, budget)?;
+                if wanted.contains(&class) || wanted.contains(&name) {
+                    budget.push(&mut selected, form)?;
                 }
-                form.object.as_ref().is_some_and(|object| {
-                    wanted.contains(&object.class.to_lowercase())
-                        || wanted.contains(&object.name.to_lowercase())
-                })
-            })
-            .collect::<Vec<_>>();
+            }
+        }
         if selected.is_empty() {
-            return Err(DfmCommandError::NoSelection);
+            return Err(DfmCommandError::NoSelection(DfmReport {
+                resources: report.resources,
+                resource_issues: report.resource_issues,
+            }));
         }
         selected
     } else if options.all || options.json || options.events {
-        report.forms.iter().collect::<Vec<_>>()
+        let mut selected = Vec::new();
+        budget.allocate(&mut selected, report.forms.len())?;
+        for form in &report.forms {
+            budget.push(&mut selected, form)?;
+        }
+        selected
     } else {
         let mut lines = Vec::new();
         for form in &report.forms {
             let line = list_line(form, budget)?;
-            lines.push(line);
+            budget.push(&mut lines, line)?;
         }
         for line in lines {
             write_line(out, budget, &line)?;
@@ -319,23 +345,29 @@ pub fn run_dfm<W: Write>(
     };
 
     if options.json {
-        let mut text = String::from("[");
-        budget.work(1)?;
-        for (index, form) in selected.iter().enumerate() {
+        let mut items = Vec::new();
+        for form in &selected {
+            let value = json_form(form, options.no_geometry, budget)?;
+            budget.push(&mut items, value)?;
+        }
+        let mut total = 3usize;
+        for item in &items {
+            total = total.saturating_add(item.len());
+        }
+        if !items.is_empty() {
+            total = total.saturating_add(items.len() - 1);
+        }
+        budget.work(total as u64)?;
+        budget.reserve(total as u64)?;
+        let mut text = String::with_capacity(total);
+        text.push('[');
+        for (index, item) in items.iter().enumerate() {
             if index != 0 {
-                budget.work(1)?;
                 text.push(',');
             }
-            let value = json_form(form, options.no_geometry, budget)?;
-            budget.work(value.len() as u64)?;
-            budget.reserve(value.len() as u64)?;
-            text.push_str(&value);
+            text.push_str(item);
         }
-        budget.work(2)?;
-        text.push_str(
-            "]
-",
-        );
+        text.push_str("]\n");
         out.write_all(text.as_bytes())?;
         return Ok(DfmReport {
             resources: report.resources,

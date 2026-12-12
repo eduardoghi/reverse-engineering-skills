@@ -409,20 +409,23 @@ fn run_dfm(path: &Path, options: &DfmOptions) -> Result<ExitCode, String> {
             warn("resources", report.resources, &report.resource_issues);
             Ok(ExitCode::SUCCESS)
         }
-        Err(DfmCommandError::NoForms) => {
+        Err(DfmCommandError::NoForms(report)) => {
             out.flush().map_err(|err| err.to_string())?;
+            warn("resources", report.resources, &report.resource_issues);
             eprintln!("bpl-xref: no form resources (RCDATA starting with TPF0)");
             Ok(ExitCode::FAILURE)
         }
-        Err(DfmCommandError::NoSelection) => {
+        Err(DfmCommandError::NoSelection(report)) => {
             out.flush().map_err(|err| err.to_string())?;
+            warn("resources", report.resources, &report.resource_issues);
             eprintln!(
                 "bpl-xref: no form with that resource, class or object name (run without FORM to list them)"
             );
             Ok(ExitCode::FAILURE)
         }
-        Err(DfmCommandError::EventsUnavailable) => {
+        Err(DfmCommandError::EventsUnavailable(report)) => {
             out.flush().map_err(|err| err.to_string())?;
+            warn("resources", report.resources, &report.resource_issues);
             eprintln!(
                 "bpl-xref: dfm --events depends on RTTI and VMT, not available in this stage"
             );

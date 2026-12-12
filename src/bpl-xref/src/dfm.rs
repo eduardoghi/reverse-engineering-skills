@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use crate::resources::Resources;
 use crate::strings::{decode_cp1252, decode_utf16_raw};
 use crate::symbols::{TableIssue, TableState};
@@ -28,7 +30,7 @@ pub const DFM_GEOMETRY: [&str; 11] = [
 #[derive(Clone, Debug)]
 pub struct DfmObject<'a> {
     pub flags: u8,
-    pub child_pos: Option<DfmValue<'a>>,
+    pub child_pos: Option<i64>,
     pub class: String,
     pub name: String,
     pub props: Vec<DfmProp<'a>>,
@@ -45,12 +47,26 @@ pub struct DfmProp<'a> {
 pub enum DfmValue<'a> {
     Int(i64),
     Float(f64),
+    Extended { raw: [u8; 10], value: f64 },
+    Currency(i64),
     Str(String),
     Ident(String),
     Set(Vec<String>),
     List(Vec<DfmValue<'a>>),
     Collection(Vec<DfmItem<'a>>),
     Binary(&'a [u8]),
+}
+
+impl DfmValue<'_> {
+    /// The original 80-bit encoding of an Extended value, kept so callers can
+    /// inspect noncanonical inputs without re-reading the form.
+    #[allow(dead_code)]
+    pub fn extended_raw(&self) -> Option<[u8; 10]> {
+        match self {
+            DfmValue::Extended { raw, .. } => Some(*raw),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -101,6 +117,7 @@ pub fn read_forms<'a>(image: &PeView<'a>, budget: &mut Budget) -> Result<DfmRepo
                 budget.reserve((units.len() as u64).saturating_mul(3))?;
                 decode_utf16_raw(units)
             }
+            None if entry.name_rva.is_some() => continue,
             None => match entry.name_id {
                 Some(id) => id.to_string(),
                 None => "None".to_owned(),
@@ -220,8 +237,10 @@ impl<'a, 'b> DfmReader<'a, 'b> {
     }
 
     fn decode_cp1252(&mut self, raw: &[u8]) -> ReadResult<String> {
+        // CP1252 bytes in 0x80..=0x9f decode to three-byte UTF-8 sequences.
+        let capacity = (raw.len() as u64).saturating_mul(3);
         self.budget.work(raw.len() as u64)?;
-        self.budget.reserve(raw.len() as u64)?;
+        self.budget.reserve(capacity)?;
         Ok(decode_cp1252(raw))
     }
 
@@ -243,7 +262,15 @@ impl<'a, 'b> DfmReader<'a, 'b> {
         if self.peek()? & 0xF0 == 0xF0 {
             flags = self.u8()? & 0x0F;
             if flags & FLAG_CHILD_POS != 0 {
-                child_pos = Some(self.read_value(depth)?);
+                let at = self.pos;
+                match self.read_value(depth)? {
+                    DfmValue::Int(value) => child_pos = Some(value),
+                    _ => {
+                        return Err(ReadError::Dfm(format!(
+                            "invalid child position at byte {at}"
+                        )));
+                    }
+                }
             }
         }
         let class = self.short_string()?;
@@ -302,9 +329,13 @@ impl<'a, 'b> DfmReader<'a, 'b> {
             19 => Ok(DfmValue::Int(self.i64()?)),
             5 => {
                 let raw = self.take(10)?;
-                Ok(DfmValue::Float(extended_to_float([
+                let bytes = [
                     raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7], raw[8], raw[9],
-                ])))
+                ];
+                Ok(DfmValue::Extended {
+                    raw: bytes,
+                    value: extended_to_float(bytes),
+                })
             }
             6 => Ok(DfmValue::Str(self.short_string()?)),
             7 => Ok(DfmValue::Ident(self.short_string()?)),
@@ -371,7 +402,7 @@ impl<'a, 'b> DfmReader<'a, 'b> {
                 Ok(DfmValue::Collection(items))
             }
             15 => Ok(DfmValue::Float(f64::from(self.f32()?))),
-            16 => Ok(DfmValue::Float(self.i64()? as f64 / 10000.0)),
+            16 => Ok(DfmValue::Currency(self.i64()?)),
             17 | 21 => Ok(DfmValue::Float(self.f64()?)),
             18 => {
                 let len = self.i32()?;
@@ -404,22 +435,124 @@ impl<'a, 'b> DfmReader<'a, 'b> {
 pub fn extended_to_float(raw: [u8; 10]) -> f64 {
     let mut mantissa_bytes = [0u8; 8];
     mantissa_bytes.copy_from_slice(&raw[..8]);
-    let mantissa = u64::from_le_bytes(mantissa_bytes);
+    let significand = u64::from_le_bytes(mantissa_bytes);
     let exponent = u16::from_le_bytes([raw[8], raw[9]]);
-    let sign = if exponent & 0x8000 != 0 { -1.0 } else { 1.0 };
+    let negative = exponent & 0x8000 != 0;
     let exponent = exponent & 0x7fff;
+    let integer = significand & (1u64 << 63) != 0;
+    let fraction = significand & !(1u64 << 63);
     if exponent == 0x7fff {
-        // The explicit integer bit does not make an all-ones exponent a NaN.
-        // Only a nonzero fraction does.
-        let fraction = mantissa & !(1u64 << 63);
-        return if fraction == 0 {
-            sign * f64::INFINITY
+        // A canonical infinity has the explicit integer bit set and a zero
+        // fraction. A clear integer bit is a pseudo-infinity or pseudo-NaN,
+        // which the 80-bit format does not define, so it becomes NaN.
+        return if integer && fraction == 0 {
+            if negative {
+                f64::NEG_INFINITY
+            } else {
+                f64::INFINITY
+            }
         } else {
             f64::NAN
         };
     }
-    let value = (mantissa as f64) * 2f64.powi(i32::from(exponent) - 16446);
-    sign * value
+    // The 64-bit significand includes the explicit integer bit. A canonical
+    // normal uses significand * 2^(exponent - 16383 - 63). Exponent zero is the
+    // subnormal/pseudo-denormal encoding and shares the scale of exponent one.
+    let power = if exponent == 0 {
+        -16445
+    } else {
+        i32::from(exponent) - 16446
+    };
+    scaled_significand(significand, power, negative)
+}
+
+/// Rounds `significand * 2^power` to the nearest f64, ties to even, without an
+/// intermediate overflow or underflow. The 64-bit significand is handled as an
+/// integer so subnormal results are rounded only once.
+fn scaled_significand(significand: u64, power: i32, negative: bool) -> f64 {
+    let sign_bit = if negative { 1u64 << 63 } else { 0 };
+    if significand == 0 {
+        return f64::from_bits(sign_bit);
+    }
+    let msb = 63 - significand.leading_zeros() as i32;
+    let leading_exponent = msb + power;
+    if leading_exponent >= -1022 {
+        if leading_exponent > 1023 {
+            return f64::from_bits(sign_bit | (0x7ffu64 << 52));
+        }
+        let mantissa = if msb >= 52 {
+            let shift = (msb - 52) as u32;
+            let mut mantissa = significand >> shift;
+            if shift > 0 {
+                let remainder = significand & ((1u64 << shift) - 1);
+                let half = 1u64 << (shift - 1);
+                if remainder > half || (remainder == half && mantissa & 1 != 0) {
+                    mantissa += 1;
+                }
+            }
+            mantissa
+        } else {
+            significand << (52 - msb)
+        };
+        if mantissa == 1u64 << 53 {
+            let biased = leading_exponent + 1024;
+            if biased >= 0x7ff {
+                return f64::from_bits(sign_bit | (0x7ffu64 << 52));
+            }
+            return f64::from_bits(sign_bit | ((biased as u64) << 52));
+        }
+        let biased = (leading_exponent + 1023) as u64;
+        return f64::from_bits(sign_bit | (biased << 52) | (mantissa & ((1u64 << 52) - 1)));
+    }
+    // Subnormal results are rounded to the fixed quantum 2^-1074.
+    let shift = -(power + 1074);
+    let subnormal = if shift <= 0 {
+        significand << ((-shift) as u32)
+    } else if shift >= 64 {
+        // The quotient is zero; only a value strictly above half a quantum
+        // rounds up. A tie at exactly one half rounds to the even zero.
+        u64::from(shift == 64 && significand > (1u64 << 63))
+    } else {
+        let shift = shift as u32;
+        let quotient = significand >> shift;
+        let remainder = significand & ((1u64 << shift) - 1);
+        let half = 1u64 << (shift - 1);
+        if remainder > half || (remainder == half && quotient & 1 != 0) {
+            quotient + 1
+        } else {
+            quotient
+        }
+    };
+    f64::from_bits(sign_bit | subnormal)
+}
+
+/// Converts a Currency value (scaled by 10000) with a single, correctly rounded
+/// division. Converting the integer to f64 first would round twice.
+pub fn currency_to_float(value: i64) -> f64 {
+    if value == 0 {
+        return 0.0;
+    }
+    let negative = value < 0;
+    let magnitude = i128::from(value).unsigned_abs();
+    let denominator = 10_000u128;
+    let msb = 127 - magnitude.leading_zeros() as i32;
+    let mut shift = (52 - (msb - 13)).max(0) as u32;
+    let mut quotient = (magnitude << shift) / denominator;
+    while quotient >= (1u128 << 53) {
+        shift -= 1;
+        quotient = (magnitude << shift) / denominator;
+    }
+    while quotient < (1u128 << 52) {
+        shift += 1;
+        quotient = (magnitude << shift) / denominator;
+    }
+    let remainder = (magnitude << shift) % denominator;
+    let twice = remainder * 2;
+    let mut rounded = quotient;
+    if twice > denominator || (twice == denominator && quotient & 1 != 0) {
+        rounded += 1;
+    }
+    scaled_significand(rounded as u64, -(shift as i32), negative)
 }
 
 pub fn python_float_repr(value: f64) -> String {
@@ -450,25 +583,24 @@ pub fn python_float_repr(value: f64) -> String {
 }
 
 fn valid_ident(name: &str, budget: &mut Budget) -> Result<String> {
-    let capacity = name.len().saturating_mul(6);
     budget.work(name.len() as u64)?;
-    budget.reserve(capacity as u64)?;
-    let mut out = String::with_capacity(capacity);
+    let mut out = String::new();
     for c in name.chars() {
         if (' '..='~').contains(&c) {
             out.push(c);
         } else {
-            out.push_str(&format!("\\x{:02x}", u32::from(c)));
+            use std::fmt::Write as _;
+            out.write_fmt(format_args!("\\x{:02x}", u32::from(c)))
+                .map_err(|_| Error::Allocation)?;
         }
     }
+    charge_string(budget, &out)?;
     Ok(out)
 }
 
 fn dfm_quote(text: &str, budget: &mut Budget) -> Result<String> {
-    let capacity = text.len().saturating_mul(12).saturating_add(2);
     budget.work(text.len() as u64)?;
-    budget.reserve(capacity as u64)?;
-    let mut out = String::with_capacity(capacity);
+    let mut out = String::new();
     let mut quoted = false;
     for c in text.chars() {
         if is_printable(c) {
@@ -486,17 +618,87 @@ fn dfm_quote(text: &str, budget: &mut Budget) -> Result<String> {
                 out.push('\'');
                 quoted = false;
             }
-            out.push_str(&format!("#{}", u32::from(c)));
+            use std::fmt::Write as _;
+            out.write_fmt(format_args!("#{}", u32::from(c)))
+                .map_err(|_| Error::Allocation)?;
         }
     }
     if quoted {
         out.push('\'');
     }
     if out.is_empty() {
-        Ok("''".to_owned())
-    } else {
-        Ok(out)
+        out.push_str("''");
     }
+    charge_string(budget, &out)?;
+    Ok(out)
+}
+
+fn charge_string(budget: &mut Budget, text: &String) -> Result<()> {
+    budget.reserve(text.capacity() as u64)
+}
+
+fn reserve_string(out: &mut String, budget: &mut Budget, needed: usize) -> Result<()> {
+    if needed <= out.capacity() {
+        return Ok(());
+    }
+    let capacity = needed.max(out.capacity().saturating_mul(2)).max(16);
+    budget.reserve(capacity as u64)?;
+    out.try_reserve_exact(capacity - out.len())
+        .map_err(|_| Error::Allocation)?;
+    if out.capacity() > capacity {
+        budget.reserve((out.capacity() - capacity) as u64)?;
+    }
+    Ok(())
+}
+
+fn write_budgeted(
+    out: &mut String,
+    budget: &mut Budget,
+    capacity: usize,
+    args: std::fmt::Arguments<'_>,
+) -> Result<()> {
+    budget.work(capacity as u64)?;
+    reserve_string(out, budget, out.len().saturating_add(capacity))?;
+    use std::fmt::Write as _;
+    out.write_fmt(args).map_err(|_| Error::Allocation)?;
+    Ok(())
+}
+
+fn push_str_budgeted(out: &mut String, budget: &mut Budget, text: &str) -> Result<()> {
+    budget.work(text.len() as u64)?;
+    reserve_string(out, budget, out.len().saturating_add(text.len()))?;
+    out.push_str(text);
+    Ok(())
+}
+
+fn push_char_budgeted(out: &mut String, budget: &mut Budget, c: char) -> Result<()> {
+    budget.work(1)?;
+    reserve_string(out, budget, out.len().saturating_add(c.len_utf8()))?;
+    out.push(c);
+    Ok(())
+}
+
+fn push_i64_budgeted(out: &mut String, budget: &mut Budget, value: i64) -> Result<()> {
+    write_budgeted(out, budget, 24, format_args!("{value}"))
+}
+
+fn push_usize_budgeted(out: &mut String, budget: &mut Budget, value: usize) -> Result<()> {
+    write_budgeted(out, budget, 24, format_args!("{value}"))
+}
+
+fn indent_string(budget: &mut Budget, indent: usize) -> Result<String> {
+    let capacity = indent.saturating_mul(2);
+    budget.work(capacity as u64)?;
+    let pad = "  ".repeat(indent);
+    charge_string(budget, &pad)?;
+    Ok(pad)
+}
+
+fn append_closing(line: &mut String, c: char, budget: &mut Budget) -> Result<()> {
+    budget.work(1)?;
+    budget.reserve(c.len_utf8() as u64)?;
+    line.push(c);
+    Ok(())
 }
 
 fn format_line(
@@ -505,8 +707,9 @@ fn format_line(
     build: impl FnOnce() -> String,
 ) -> Result<String> {
     budget.work(capacity as u64)?;
-    budget.reserve(capacity as u64)?;
-    Ok(build())
+    let line = build();
+    charge_string(budget, &line)?;
+    Ok(line)
 }
 
 fn push_line(lines: &mut Vec<String>, line: String, budget: &mut Budget) -> Result<()> {
@@ -579,28 +782,29 @@ pub fn text_lines<'a>(
     skip_geometry: bool,
     budget: &mut Budget,
 ) -> Result<Vec<String>> {
+    let mut lines = Vec::new();
     match &form.object {
-        Some(object) => object_lines(object, 0, skip_geometry, budget),
+        Some(object) => emit_object(object, 0, skip_geometry, &mut lines, budget)?,
         None => {
-            let mut lines = Vec::new();
             let error = form.error.as_deref().unwrap_or("");
             let resource = valid_ident(&form.resource, budget)?;
             let line = format_line(budget, resource.len() + error.len() + 32, || {
                 format!("{resource}: unreadable: {error}")
             })?;
             push_line(&mut lines, line, budget)?;
-            Ok(lines)
         }
     }
+    Ok(lines)
 }
 
-fn object_lines<'a>(
+fn emit_object<'a>(
     object: &DfmObject<'a>,
     indent: usize,
     skip_geometry: bool,
+    lines: &mut Vec<String>,
     budget: &mut Budget,
-) -> Result<Vec<String>> {
-    let pad = "  ".repeat(indent);
+) -> Result<()> {
+    let pad = indent_string(budget, indent)?;
     let keyword = if object.flags & FLAG_INLINE != 0 {
         "inline"
     } else if object.flags & FLAG_INHERITED != 0 {
@@ -608,8 +812,9 @@ fn object_lines<'a>(
     } else {
         "object"
     };
-    let position = match &object.child_pos {
-        Some(value) => format!(" [{}]", value_str(value)),
+    budget.work(32)?;
+    let position = match object.child_pos {
+        Some(value) => format!(" [{value}]"),
         None => String::new(),
     };
     let name = valid_ident(&object.name, budget)?;
@@ -621,33 +826,27 @@ fn object_lines<'a>(
         .saturating_add(class.len())
         .saturating_add(position.len())
         .saturating_add(8);
-    let mut lines = Vec::new();
     let line = format_line(budget, capacity, || {
         format!("{pad}{keyword} {name}: {class}{position}")
     })?;
-    push_line(&mut lines, line, budget)?;
-    lines.extend(props_lines(
-        &object.props,
-        indent + 1,
-        skip_geometry,
-        budget,
-    )?);
+    push_line(lines, line, budget)?;
+    emit_props(&object.props, indent + 1, skip_geometry, lines, budget)?;
     for child in &object.children {
-        lines.extend(object_lines(child, indent + 1, skip_geometry, budget)?);
+        emit_object(child, indent + 1, skip_geometry, lines, budget)?;
     }
     let line = format_line(budget, pad.len() + 4, || format!("{pad}end"))?;
-    push_line(&mut lines, line, budget)?;
-    Ok(lines)
+    push_line(lines, line, budget)?;
+    Ok(())
 }
 
-fn props_lines<'a>(
+fn emit_props<'a>(
     props: &[DfmProp<'a>],
     indent: usize,
     skip_geometry: bool,
+    lines: &mut Vec<String>,
     budget: &mut Budget,
-) -> Result<Vec<String>> {
-    let mut lines = Vec::new();
-    let pad = "  ".repeat(indent);
+) -> Result<()> {
+    let pad = indent_string(budget, indent)?;
     for prop in props {
         if skip_geometry && DFM_GEOMETRY.contains(&prop.name.as_str()) {
             continue;
@@ -658,12 +857,12 @@ fn props_lines<'a>(
         let line = format_line(budget, pad.len() + name.len() + first.len() + 8, || {
             format!("{pad}{name} = {first}")
         })?;
-        push_line(&mut lines, line, budget)?;
+        push_line(lines, line, budget)?;
         for line in value {
-            push_line(&mut lines, line, budget)?;
+            push_line(lines, line, budget)?;
         }
     }
-    Ok(lines)
+    Ok(())
 }
 
 fn value_lines<'a>(
@@ -689,6 +888,22 @@ fn value_lines<'a>(
                 budget,
             )?;
         }
+        DfmValue::Extended { value, .. } => {
+            let value = *value;
+            push_line(
+                &mut lines,
+                format_line(budget, 32, || python_float_repr(value))?,
+                budget,
+            )?;
+        }
+        DfmValue::Currency(value) => {
+            let value = *value;
+            push_line(
+                &mut lines,
+                format_line(budget, 32, || python_float_repr(currency_to_float(value)))?,
+                budget,
+            )?;
+        }
         DfmValue::Str(text) => {
             let quoted = dfm_quote(text, budget)?;
             push_line(&mut lines, quoted, budget)?;
@@ -698,12 +913,8 @@ fn value_lines<'a>(
             push_line(&mut lines, rendered, budget)?;
         }
         DfmValue::Set(names) => {
-            let capacity = names.iter().fold(2usize, |total, name| {
-                total.saturating_add(name.len().saturating_mul(6).saturating_add(2))
-            });
             budget.work(names.len() as u64)?;
-            budget.reserve(capacity as u64)?;
-            let mut rendered = String::with_capacity(capacity);
+            let mut rendered = String::new();
             rendered.push('[');
             for (index, name) in names.iter().enumerate() {
                 if index != 0 {
@@ -713,6 +924,7 @@ fn value_lines<'a>(
                 rendered.push_str(&safe);
             }
             rendered.push(']');
+            charge_string(budget, &rendered)?;
             push_line(&mut lines, rendered, budget)?;
         }
         DfmValue::Binary(bytes) => {
@@ -724,14 +936,14 @@ fn value_lines<'a>(
             )?;
         }
         DfmValue::List(items) => {
-            let pad = "  ".repeat(indent);
+            let pad = indent_string(budget, indent)?;
             push_line(
                 &mut lines,
                 format_line(budget, 1, || "(".to_owned())?,
                 budget,
             )?;
             for item in items {
-                let mut sub = value_lines(item, indent + 1, skip_geometry, budget)?;
+                let mut sub = value_lines(item, indent + 1, false, budget)?;
                 let first = sub.remove(0);
                 let line = format_line(budget, pad.len() + first.len() + 4, || {
                     format!("{pad}  {first}")
@@ -742,11 +954,11 @@ fn value_lines<'a>(
                 }
             }
             if let Some(last) = lines.last_mut() {
-                last.push(')');
+                append_closing(last, ')', budget)?;
             }
         }
         DfmValue::Collection(items) => {
-            let pad = "  ".repeat(indent);
+            let pad = indent_string(budget, indent)?;
             push_line(
                 &mut lines,
                 format_line(budget, 1, || "<".to_owned())?,
@@ -758,30 +970,21 @@ fn value_lines<'a>(
                     .map(|index| format!(" [{index}]"))
                     .unwrap_or_default();
                 budget.work(suffix.len() as u64)?;
+                charge_string(budget, &suffix)?;
                 let line = format_line(budget, pad.len() + suffix.len() + 8, || {
                     format!("{pad}  item{suffix}")
                 })?;
                 push_line(&mut lines, line, budget)?;
-                lines.extend(props_lines(&item.props, indent + 2, skip_geometry, budget)?);
+                emit_props(&item.props, indent + 2, skip_geometry, &mut lines, budget)?;
                 let line = format_line(budget, pad.len() + 6, || format!("{pad}  end"))?;
                 push_line(&mut lines, line, budget)?;
             }
             if let Some(last) = lines.last_mut() {
-                last.push('>');
+                append_closing(last, '>', budget)?;
             }
         }
     }
     Ok(lines)
-}
-
-fn value_str(value: &DfmValue<'_>) -> String {
-    match value {
-        DfmValue::Int(value) => value.to_string(),
-        DfmValue::Float(value) => python_float_repr(*value),
-        DfmValue::Str(text) => text.clone(),
-        DfmValue::Ident(text) => text.clone(),
-        _ => String::new(),
-    }
 }
 
 pub fn json_form<'a>(
@@ -791,19 +994,19 @@ pub fn json_form<'a>(
 ) -> Result<String> {
     let mut out = String::new();
     budget.reserve(form.resource.len().saturating_add(160) as u64)?;
-    out.push_str("{\"resource\":");
+    push_str_budgeted(&mut out, budget, "{\"resource\":")?;
     push_json_string(&mut out, &form.resource, budget)?;
     match &form.object {
         Some(object) => {
-            out.push(',');
+            push_char_budgeted(&mut out, budget, ',')?;
             json_object_fields(&mut out, object, skip_geometry, budget)?;
         }
         None => {
-            out.push_str(",\"error\":");
+            push_str_budgeted(&mut out, budget, ",\"error\":")?;
             push_json_string(&mut out, form.error.as_deref().unwrap_or(""), budget)?;
         }
     }
-    out.push('}');
+    push_char_budgeted(&mut out, budget, '}')?;
     Ok(out)
 }
 
@@ -813,9 +1016,9 @@ fn json_object_fields<'a>(
     skip_geometry: bool,
     budget: &mut Budget,
 ) -> Result<()> {
-    out.push_str("\"name\":");
+    push_str_budgeted(out, budget, "\"name\":")?;
     push_json_string(out, &object.name, budget)?;
-    out.push_str(",\"class\":");
+    push_str_budgeted(out, budget, ",\"class\":")?;
     push_json_string(out, &object.class, budget)?;
     let kind = if object.flags & FLAG_INLINE != 0 {
         "inline"
@@ -824,20 +1027,20 @@ fn json_object_fields<'a>(
     } else {
         "object"
     };
-    out.push_str(",\"kind\":");
+    push_str_budgeted(out, budget, ",\"kind\":")?;
     push_json_string(out, kind, budget)?;
-    out.push_str(",\"props\":");
+    push_str_budgeted(out, budget, ",\"props\":")?;
     json_props(out, &object.props, skip_geometry, budget)?;
-    out.push_str(",\"children\":[");
+    push_str_budgeted(out, budget, ",\"children\":[")?;
     for (index, child) in object.children.iter().enumerate() {
         if index != 0 {
-            out.push(',');
+            push_char_budgeted(out, budget, ',')?;
         }
-        out.push('{');
+        push_char_budgeted(out, budget, '{')?;
         json_object_fields(out, child, skip_geometry, budget)?;
-        out.push('}');
+        push_char_budgeted(out, budget, '}')?;
     }
-    out.push(']');
+    push_char_budgeted(out, budget, ']')?;
     Ok(())
 }
 
@@ -848,27 +1051,33 @@ fn json_props<'a>(
     budget: &mut Budget,
 ) -> Result<()> {
     let mut kept: Vec<(&str, &DfmValue<'a>)> = Vec::new();
+    let mut positions: HashMap<&str, usize> = HashMap::new();
+    budget.reserve((props.len() as u64).saturating_mul(64))?;
+    positions
+        .try_reserve(props.len())
+        .map_err(|_| Error::Allocation)?;
     for prop in props {
         if skip_geometry && DFM_GEOMETRY.contains(&prop.name.as_str()) {
             continue;
         }
-        budget.work(1)?;
-        if let Some(existing) = kept.iter_mut().find(|(name, _)| *name == prop.name) {
-            existing.1 = &prop.value;
+        budget.work((prop.name.len().saturating_add(1)) as u64)?;
+        if let Some(&index) = positions.get(prop.name.as_str()) {
+            kept[index].1 = &prop.value;
         } else {
+            positions.insert(prop.name.as_str(), kept.len());
             budget.push(&mut kept, (prop.name.as_str(), &prop.value))?;
         }
     }
-    out.push('{');
+    push_char_budgeted(out, budget, '{')?;
     for (index, (name, value)) in kept.iter().enumerate() {
         if index != 0 {
-            out.push(',');
+            push_char_budgeted(out, budget, ',')?;
         }
         push_json_string(out, name, budget)?;
-        out.push(':');
+        push_char_budgeted(out, budget, ':')?;
         json_value(out, value, skip_geometry, budget)?;
     }
-    out.push('}');
+    push_char_budgeted(out, budget, '}')?;
     Ok(())
 }
 
@@ -879,57 +1088,71 @@ fn json_value<'a>(
     budget: &mut Budget,
 ) -> Result<()> {
     match value {
-        DfmValue::Int(value) => out.push_str(&value.to_string()),
+        DfmValue::Int(value) => push_i64_budgeted(out, budget, *value)?,
         DfmValue::Float(value) => {
-            if value.is_finite() {
-                out.push_str(&python_float_repr(*value));
-            } else {
-                push_json_string(out, &python_float_repr(*value), budget)?;
-            }
+            push_json_float(out, *value, budget)?;
+        }
+        DfmValue::Extended { value, .. } => {
+            push_json_float(out, *value, budget)?;
+        }
+        DfmValue::Currency(value) => {
+            push_json_float(out, currency_to_float(*value), budget)?;
         }
         DfmValue::Str(text) | DfmValue::Ident(text) => push_json_string(out, text, budget)?,
         DfmValue::Set(names) => {
-            out.push('[');
+            push_char_budgeted(out, budget, '[')?;
             for (index, name) in names.iter().enumerate() {
                 if index != 0 {
-                    out.push(',');
+                    push_char_budgeted(out, budget, ',')?;
                 }
                 push_json_string(out, name, budget)?;
             }
-            out.push(']');
+            push_char_budgeted(out, budget, ']')?;
         }
         DfmValue::List(items) => {
-            out.push('[');
+            push_char_budgeted(out, budget, '[')?;
             for (index, item) in items.iter().enumerate() {
                 if index != 0 {
-                    out.push(',');
+                    push_char_budgeted(out, budget, ',')?;
                 }
-                json_value(out, item, skip_geometry, budget)?;
+                json_value(out, item, false, budget)?;
             }
-            out.push(']');
+            push_char_budgeted(out, budget, ']')?;
         }
         DfmValue::Collection(items) => {
-            out.push('[');
+            push_char_budgeted(out, budget, '[')?;
             for (index, item) in items.iter().enumerate() {
                 if index != 0 {
-                    out.push(',');
+                    push_char_budgeted(out, budget, ',')?;
                 }
-                out.push_str("{\"index\":");
+                push_str_budgeted(out, budget, "{\"index\":")?;
                 match item.index {
-                    Some(index) => out.push_str(&index.to_string()),
-                    None => out.push_str("null"),
+                    Some(index) => push_i64_budgeted(out, budget, index)?,
+                    None => push_str_budgeted(out, budget, "null")?,
                 }
-                out.push_str(",\"props\":");
+                push_str_budgeted(out, budget, ",\"props\":")?;
                 json_props(out, &item.props, skip_geometry, budget)?;
-                out.push('}');
+                push_char_budgeted(out, budget, '}')?;
             }
-            out.push(']');
+            push_char_budgeted(out, budget, ']')?;
         }
         DfmValue::Binary(bytes) => {
-            out.push_str("{\"binary\":");
-            out.push_str(&bytes.len().to_string());
-            out.push('}');
+            push_str_budgeted(out, budget, "{\"binary\":")?;
+            push_usize_budgeted(out, budget, bytes.len())?;
+            push_char_budgeted(out, budget, '}')?;
         }
+    }
+    Ok(())
+}
+
+fn push_json_float(out: &mut String, value: f64, budget: &mut Budget) -> Result<()> {
+    let rendered = python_float_repr(value);
+    if value.is_finite() {
+        budget.work(rendered.len() as u64)?;
+        budget.reserve(rendered.len() as u64)?;
+        push_str_budgeted(out, budget, &rendered)?;
+    } else {
+        push_json_string(out, &rendered, budget)?;
     }
     Ok(())
 }
@@ -937,29 +1160,29 @@ fn json_value<'a>(
 fn push_json_string(out: &mut String, text: &str, budget: &mut Budget) -> Result<()> {
     budget.work(text.len() as u64)?;
     budget.reserve((text.len() as u64).saturating_mul(6))?;
-    out.push('"');
+    push_char_budgeted(out, budget, '"')?;
     for c in text.chars() {
         match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\u{8}' => out.push_str("\\b"),
-            '\u{c}' => out.push_str("\\f"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (' '..='~').contains(&c) => out.push(c),
+            '"' => push_str_budgeted(out, budget, "\\\"")?,
+            '\\' => push_str_budgeted(out, budget, "\\\\")?,
+            '\u{8}' => push_str_budgeted(out, budget, "\\b")?,
+            '\u{c}' => push_str_budgeted(out, budget, "\\f")?,
+            '\n' => push_str_budgeted(out, budget, "\\n")?,
+            '\r' => push_str_budgeted(out, budget, "\\r")?,
+            '\t' => push_str_budgeted(out, budget, "\\t")?,
+            c if (' '..='~').contains(&c) => push_char_budgeted(out, budget, c)?,
             c if u32::from(c) <= 0xffff => {
-                out.push_str(&format!("\\u{:04x}", u32::from(c)));
+                write_budgeted(out, budget, 8, format_args!("\\u{:04x}", u32::from(c)))?;
             }
             c => {
                 let code = u32::from(c) - 0x10000;
                 let high = 0xd800 + (code >> 10);
                 let low = 0xdc00 + (code & 0x3ff);
-                out.push_str(&format!("\\u{high:04x}\\u{low:04x}"));
+                write_budgeted(out, budget, 16, format_args!("\\u{high:04x}\\u{low:04x}"))?;
             }
         }
     }
-    out.push('"');
+    push_char_budgeted(out, budget, '"')?;
     Ok(())
 }
 
@@ -990,6 +1213,12 @@ mod tests {
     fn extended_handles_zero_infinity_nan_and_invalid_values() {
         let one = extended(1u64 << 63, 16383);
         assert_eq!(extended_to_float(one), 1.0);
+        let preserved = DfmValue::Extended {
+            raw: one,
+            value: extended_to_float(one),
+        };
+        assert_eq!(preserved.extended_raw(), Some(one));
+        assert_eq!(DfmValue::Int(1).extended_raw(), None);
         let half = extended(1u64 << 63, 16382);
         assert_eq!(extended_to_float(half), 0.5);
         let negative_zero = extended(0, 0x8000);
@@ -1002,6 +1231,78 @@ mod tests {
         assert!(extended_to_float(nan).is_nan());
         let pseudo_nan = extended(1, 0x7fff);
         assert!(extended_to_float(pseudo_nan).is_nan());
+    }
+
+    #[test]
+    fn extended_scaling_handles_the_minimum_normal_boundary() {
+        let raw = extended(1u64 << 63, 15361);
+        let value = extended_to_float(raw);
+        assert_eq!(value.to_bits(), 0x0010_0000_0000_0000);
+        assert_eq!(value, 2.2250738585072014e-308);
+    }
+
+    #[test]
+    fn extended_distinguishes_canonical_and_noncanonical_encodings() {
+        assert_eq!(extended_to_float(extended(0, 0)), 0.0);
+        assert!(extended_to_float(extended(0, 0x8000)).is_sign_negative());
+        assert_eq!(
+            extended_to_float(extended(1u64 << 63, 0x7fff)),
+            f64::INFINITY
+        );
+        assert!(extended_to_float(extended((1u64 << 63) | 1, 0x7fff)).is_nan());
+        assert!(extended_to_float(extended(0, 0x7fff)).is_nan());
+        let unnormal = extended_to_float(extended(1, 16383));
+        assert_eq!(unnormal, 2f64.powi(-63));
+        assert_eq!(extended_to_float(extended(1, 0)), 0.0);
+    }
+
+    #[test]
+    fn extended_rounds_subnormals_once_and_handles_overflow() {
+        // Smallest positive subnormal, 2^-1074.
+        assert_eq!(extended_to_float(extended(1, 15372)).to_bits(), 1);
+        // 3 * 2^-1075 is half a quantum above 1, a tie that rounds to even.
+        assert_eq!(extended_to_float(extended(3, 15371)).to_bits(), 2);
+        assert_eq!(extended_to_float(extended(5, 15371)).to_bits(), 2);
+        assert_eq!(extended_to_float(extended(7, 15371)).to_bits(), 4);
+        assert_eq!(extended_to_float(extended(1, 1000)).to_bits(), 0);
+        let negative_zero = extended(0, 0x8000);
+        assert_eq!(extended_to_float(negative_zero).to_bits(), 1 << 63);
+        // 2^1024 overflows to infinity.
+        let overflow = extended(u64::MAX, 17407);
+        assert_eq!(extended_to_float(overflow), f64::INFINITY);
+        assert_eq!(
+            extended_to_float(extended(u64::MAX, 0x8000 | 17407)),
+            f64::NEG_INFINITY
+        );
+    }
+
+    #[test]
+    fn currency_uses_the_exact_integer_ratio() {
+        let value = currency_to_float(9_223_372_036_854_775_296);
+        assert_eq!(value, 922_337_203_685_477.5);
+        assert_eq!(currency_to_float(12500), 1.25);
+        assert_eq!(currency_to_float(-12500), -1.25);
+        assert_eq!(currency_to_float(1), 0.0001);
+        assert_eq!(currency_to_float(0), 0.0);
+        assert_eq!(currency_to_float(i64::MIN).to_bits(), 0xc30a_36e2_eb1c_432d);
+        assert!(currency_to_float(-1).is_sign_negative());
+    }
+
+    #[test]
+    fn child_position_rejects_non_integer_values() {
+        let mut data = DFM_SIGNATURE.to_vec();
+        data.extend_from_slice(&[0xf2, 6, 1, b'7']);
+        let mut budget = Budget::default();
+        let mut reader = DfmReader::new(&data, &mut budget);
+        assert!(reader.read_object(0).is_err());
+
+        // A control character in a string child position must not reach the
+        // text serializer.
+        let mut data = DFM_SIGNATURE.to_vec();
+        data.extend_from_slice(&[0xf2, 6, 1, 0x01]);
+        let mut budget = Budget::default();
+        let mut reader = DfmReader::new(&data, &mut budget);
+        assert!(reader.read_object(0).is_err());
     }
 
     #[test]
@@ -1027,9 +1328,10 @@ mod tests {
         assert!(
             matches!(value(&[15, 0, 0, 0x80, 0x3f]), Ok(DfmValue::Float(v)) if (v - 1.0).abs() < 1e-12)
         );
-        assert!(
-            matches!(value(&[16, 0x10, 0x27, 0, 0, 0, 0, 0, 0]), Ok(DfmValue::Float(v)) if v == 1.0)
-        );
+        assert!(matches!(
+            value(&[16, 0xd4, 0x30, 0, 0, 0, 0, 0, 0]),
+            Ok(DfmValue::Currency(12500))
+        ));
         assert!(matches!(value(&[8]), Ok(DfmValue::Ident(v)) if v == "False"));
         assert!(matches!(value(&[7, 3, b'n', b'i', b'l']), Ok(DfmValue::Ident(v)) if v == "nil"));
         assert!(
@@ -1057,6 +1359,25 @@ mod tests {
     }
 
     #[test]
+    fn rejects_deeply_nested_real_objects_and_lists() {
+        let mut objects = DFM_SIGNATURE.to_vec();
+        for _ in 0..66 {
+            objects.extend_from_slice(&[1, b'A', 0, 0]);
+        }
+        objects.extend(std::iter::repeat_n(0u8, 66));
+        let mut budget = Budget::default();
+        let mut reader = DfmReader::new(&objects, &mut budget);
+        assert!(reader.read_object(0).is_err());
+
+        let mut lists = DFM_SIGNATURE.to_vec();
+        lists.extend(std::iter::repeat_n(1u8, 66));
+        lists.extend(std::iter::repeat_n(0u8, 66));
+        let mut budget = Budget::default();
+        let mut reader = DfmReader::new(&lists, &mut budget);
+        assert!(reader.read_value(0).is_err());
+    }
+
+    #[test]
     fn rejects_unknown_types_truncation_and_excess_depth() {
         let unknown = value(&[99]);
         assert!(unknown.unwrap_err().contains("unknown value type 99"));
@@ -1074,12 +1395,13 @@ mod tests {
 #[cfg(test)]
 mod serializer_tests {
     use super::*;
+    use crate::Limits;
 
     fn sample_object() -> DfmObject<'static> {
         let binary: &'static [u8] = &[1, 2, 3];
         DfmObject {
             flags: 0,
-            child_pos: Some(DfmValue::Int(2)),
+            child_pos: Some(2),
             class: "TForm".to_owned(),
             name: "Form1".to_owned(),
             props: vec![
@@ -1106,6 +1428,17 @@ mod serializer_tests {
                 DfmProp {
                     name: "Infinity".to_owned(),
                     value: DfmValue::Float(f64::INFINITY),
+                },
+                DfmProp {
+                    name: "Extended".to_owned(),
+                    value: DfmValue::Extended {
+                        raw: [0; 10],
+                        value: 1.0,
+                    },
+                },
+                DfmProp {
+                    name: "Currency".to_owned(),
+                    value: DfmValue::Currency(12500),
                 },
                 DfmProp {
                     name: "Names".to_owned(),
@@ -1147,10 +1480,139 @@ mod serializer_tests {
         assert!(text.contains("  Big = 1e+20"));
         assert!(text.contains("  NegativeZero = -0.0"));
         assert!(text.contains("  Infinity = inf"));
+        assert!(text.contains("  Extended = 1.0"));
+        assert!(text.contains("  Currency = 1.25"));
         assert!(text.contains("  Names = [a, b]"));
         assert!(text.contains("  Blob = {3 bytes of binary data}"));
         assert!(text.contains("  Items = <\n    item\n      Title = 'Customer'\n    end>"));
         assert!(!text.contains("Left ="));
+    }
+
+    #[test]
+    fn no_geometry_does_not_recurse_into_lists() {
+        let object = DfmObject {
+            flags: 0,
+            child_pos: None,
+            class: "T".to_owned(),
+            name: "N".to_owned(),
+            props: vec![
+                DfmProp {
+                    name: "Left".to_owned(),
+                    value: DfmValue::Int(1),
+                },
+                DfmProp {
+                    name: "Values".to_owned(),
+                    value: DfmValue::List(vec![DfmValue::Collection(vec![DfmItem {
+                        index: None,
+                        props: vec![DfmProp {
+                            name: "Left".to_owned(),
+                            value: DfmValue::Int(2),
+                        }],
+                    }])]),
+                },
+            ],
+            children: vec![],
+        };
+        let form = DfmForm {
+            resource: "R".to_owned(),
+            size: 1,
+            object: Some(object),
+            error: None,
+        };
+        let mut budget = Budget::default();
+        let text = text_lines(&form, true, &mut budget).unwrap().join("\n");
+        assert!(!text.contains("  Left = 1"));
+        assert!(text.contains("Left = 2"));
+        let mut budget = Budget::default();
+        let json = json_form(&form, true, &mut budget).unwrap();
+        assert!(!json.contains("\"Left\":1"));
+        assert!(json.contains("\"Left\":2"));
+    }
+
+    #[test]
+    fn json_duplicate_props_keep_first_position_and_last_value() {
+        let object = DfmObject {
+            flags: 0,
+            child_pos: None,
+            class: "T".to_owned(),
+            name: "N".to_owned(),
+            props: vec![
+                DfmProp {
+                    name: "Name".to_owned(),
+                    value: DfmValue::Str("first".to_owned()),
+                },
+                DfmProp {
+                    name: "Other".to_owned(),
+                    value: DfmValue::Int(2),
+                },
+                DfmProp {
+                    name: "Name".to_owned(),
+                    value: DfmValue::Str("last".to_owned()),
+                },
+            ],
+            children: vec![],
+        };
+        let form = DfmForm {
+            resource: "R".to_owned(),
+            size: 1,
+            object: Some(object),
+            error: None,
+        };
+        let mut budget = Budget::default();
+        let json = json_form(&form, false, &mut budget).unwrap();
+        assert!(json.contains("\"props\":{\"Name\":\"last\",\"Other\":2}"));
+    }
+
+    #[test]
+    fn serializer_stops_when_the_memory_budget_is_exhausted() {
+        let form = DfmForm {
+            resource: "R".to_owned(),
+            size: 1,
+            object: Some(sample_object()),
+            error: None,
+        };
+        let mut budget = Budget::new(Limits {
+            memory_bytes: 1,
+            work: u64::MAX,
+            ..Limits::default()
+        });
+        assert!(text_lines(&form, false, &mut budget).is_err());
+        let mut budget = Budget::new(Limits {
+            memory_bytes: 1,
+            work: u64::MAX,
+            ..Limits::default()
+        });
+        assert!(json_form(&form, false, &mut budget).is_err());
+    }
+
+    #[test]
+    fn json_many_props_are_serialized_once() {
+        let prefix = "A".repeat(64);
+        let props = (0..2000)
+            .map(|index| DfmProp {
+                name: format!("{prefix}{index}"),
+                value: DfmValue::Int(index),
+            })
+            .collect::<Vec<_>>();
+        let object = DfmObject {
+            flags: 0,
+            child_pos: None,
+            class: "T".to_owned(),
+            name: "N".to_owned(),
+            props,
+            children: vec![],
+        };
+        let form = DfmForm {
+            resource: "R".to_owned(),
+            size: 1,
+            object: Some(object),
+            error: None,
+        };
+        let mut budget = Budget::default();
+        let json = json_form(&form, false, &mut budget).unwrap();
+        assert!(json.contains("\"A"));
+        assert!(json.contains("1999\":1999"));
+        assert!(json.len() > 2000 * 64);
     }
 
     #[test]
@@ -1167,6 +1629,8 @@ mod serializer_tests {
         assert!(json.contains("\"Big\":1e+20"));
         assert!(json.contains("\"NegativeZero\":-0.0"));
         assert!(json.contains("\"Infinity\":\"inf\""));
+        assert!(json.contains("\"Extended\":1.0"));
+        assert!(json.contains("\"Currency\":1.25"));
         assert!(json.contains("\"Names\":[\"a\",\"b\"]"));
         assert!(json.contains("\"Blob\":{\"binary\":3}"));
         assert!(json.contains("\"Items\":[{\"index\":null,\"props\":{\"Title\":\"Customer\"}}]"));

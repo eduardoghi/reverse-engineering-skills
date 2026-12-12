@@ -28,6 +28,7 @@ pub struct ResourceEntry {
 pub struct Resources {
     entries: Vec<ResourceEntry>,
     status: TableStatus,
+    end: Option<Rva>,
 }
 
 const MAX_DIRECTORY_ENTRIES: usize = 4096;
@@ -41,6 +42,7 @@ impl Resources {
         let mut result = Self {
             entries: Vec::new(),
             status: TableStatus::new(),
+            end: None,
         };
         let Some(dir) = result
             .status
@@ -59,6 +61,7 @@ impl Resources {
                 return Ok(result);
             }
         };
+        result.end = Some(end);
         if end.0 > image.image_size() {
             result.status.damage(TableIssue::ResourceDirectory);
         }
@@ -121,20 +124,30 @@ impl Resources {
                 return Ok(None);
             }
         };
-        let Some(body_rva) = rva.checked_add(2) else {
-            self.status.damage(TableIssue::ResourceName);
-            self.status.finish(!self.entries.is_empty());
-            return Ok(None);
+        let total = match bytes.checked_add(2) {
+            Some(total) => total,
+            None => {
+                self.status.damage(TableIssue::ResourceName);
+                self.status.finish(!self.entries.is_empty());
+                return Ok(None);
+            }
         };
-        match image.read(body_rva, bytes, budget) {
-            Ok(body) => Ok(Some(body)),
+        if self
+            .end
+            .is_some_and(|end| rva.checked_add(total).is_none_or(|span| span.0 > end.0))
+        {
+            self.status.damage(TableIssue::ResourceOutsideSize);
+        }
+        let full = match image.read(rva, total, budget) {
+            Ok(full) => full,
             Err(Error::Malformed(_)) => {
                 self.status.damage(TableIssue::ResourceName);
                 self.status.finish(!self.entries.is_empty());
-                Ok(None)
+                return Ok(None);
             }
-            Err(err) => Err(err),
-        }
+            Err(err) => return Err(err),
+        };
+        Ok(Some(&full[2..]))
     }
 
     /// The file-backed payload of an entry. A payload that leaves the file or
