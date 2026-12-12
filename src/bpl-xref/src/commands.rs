@@ -77,14 +77,20 @@ pub fn run_str<W: Write>(
         let needle_repr = repr_with_budget(needle, budget)?;
         let mut holders = Vec::new();
         for literal in catalog.literals.iter().chain(catalog.pchars.iter()) {
-            budget.work((literal.text.len().min(needle.len()) + 1) as u64)?;
+            budget.work(
+                literal
+                    .text
+                    .len()
+                    .saturating_add(needle.len())
+                    .saturating_add(1) as u64,
+            )?;
             if needle != &literal.text && literal.text.contains(needle) {
                 budget.push(&mut holders, literal)?;
             }
         }
         let mut raw_matches = Vec::new();
         for encoding in [RawEncoding::Ansi, RawEncoding::Utf16] {
-            if let Some(pattern) = encoding.encode(needle) {
+            if let Some(pattern) = encoding.encode(needle, budget)? {
                 let step = encoding.step();
                 let mut callback = |budget: &mut Budget, offset: usize| -> Result<()> {
                     budget.work(12)?;
@@ -617,20 +623,35 @@ impl RawEncoding {
         }
     }
 
-    fn encode(self, text: &str) -> Option<Vec<u8>> {
+    fn encode(self, text: &str, budget: &mut Budget) -> Result<Option<Vec<u8>>> {
         match self {
-            Self::Ansi => cp1252_encode(text),
-            Self::Utf16 => Some(text.encode_utf16().flat_map(u16::to_le_bytes).collect()),
+            Self::Ansi => cp1252_encode(text, budget),
+            Self::Utf16 => {
+                let capacity = text.len().saturating_mul(2);
+                budget.work(text.len() as u64)?;
+                budget.reserve(capacity as u64)?;
+                let mut bytes = Vec::with_capacity(capacity);
+                for unit in text.encode_utf16() {
+                    bytes.extend_from_slice(&unit.to_le_bytes());
+                }
+                Ok(Some(bytes))
+            }
         }
     }
 }
 
-fn cp1252_encode(text: &str) -> Option<Vec<u8>> {
-    let mut bytes = Vec::with_capacity(text.len());
+fn cp1252_encode(text: &str, budget: &mut Budget) -> Result<Option<Vec<u8>>> {
+    let capacity = text.len();
+    budget.work(text.len() as u64)?;
+    budget.reserve(capacity as u64)?;
+    let mut bytes = Vec::with_capacity(capacity);
     for c in text.chars() {
-        bytes.push(cp1252_byte(c)?);
+        let Some(byte) = cp1252_byte(c) else {
+            return Ok(None);
+        };
+        bytes.push(byte);
     }
-    Some(bytes)
+    Ok(Some(bytes))
 }
 
 fn cp1252_byte(c: char) -> Option<u8> {
@@ -708,9 +729,10 @@ fn terminated(data: &[u8], offset: usize, bytes: usize, step: usize) -> bool {
 }
 
 fn rvas_for_offset(image: &PeView<'_>, offset: u64, budget: &mut Budget) -> Result<Vec<Rva>> {
+    let capacity = image.sections().len().saturating_add(1);
     let mut rvas = Vec::new();
+    budget.allocate(&mut rvas, capacity)?;
     image.visit_offset_rvas(FileOffset(offset), budget, |rva| rvas.push(rva))?;
-    budget.reserve((rvas.len().saturating_mul(std::mem::size_of::<Rva>())) as u64)?;
     Ok(rvas)
 }
 
@@ -770,10 +792,10 @@ fn budgeted_latin1_string(bytes: &[u8], budget: &mut Budget) -> Result<String> {
 }
 
 fn budgeted_safe_bytes(name: &[u8], budget: &mut Budget) -> Result<String> {
+    budget.work(name.len() as u64)?;
     let capacity = crate::strings::safe_len(name);
     budget.work(capacity as u64)?;
     budget.reserve(capacity as u64)?;
-    budget.work(name.len() as u64)?;
     Ok(safe_bytes(name))
 }
 
@@ -851,7 +873,10 @@ fn emit_flag<W: Write>(
     size: usize,
     va: Va,
 ) -> Result<()> {
-    let mut unique = name.to_owned();
+    budget.work(name.len() as u64)?;
+    budget.reserve((name.len().saturating_add(32)) as u64)?;
+    let mut unique = String::with_capacity(name.len());
+    unique.push_str(name);
     let mut suffix = *next_suffix.get(name).unwrap_or(&1);
     loop {
         budget.work((unique.len().saturating_add(8)) as u64)?;
@@ -862,8 +887,11 @@ fn emit_flag<W: Write>(
         unique = budgeted_format(budget, capacity, || format!("{name}_{suffix}"))?;
         suffix += 1;
     }
-    budget.reserve((unique.len().saturating_add(32)) as u64)?;
-    budget.work(name.len() as u64)?;
+    let table_entry = unique.len().saturating_add(name.len()).saturating_add(128);
+    budget.reserve(table_entry as u64)?;
+    budget.work((unique.len().saturating_add(name.len())) as u64)?;
+    used.try_reserve(1).map_err(|_| Error::Allocation)?;
+    next_suffix.try_reserve(1).map_err(|_| Error::Allocation)?;
     next_suffix.insert(name.to_owned(), suffix);
     used.insert(unique.clone());
     let capacity = unique.len().saturating_add(40);

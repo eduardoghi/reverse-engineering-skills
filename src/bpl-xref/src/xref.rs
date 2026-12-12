@@ -149,10 +149,13 @@ impl ReferenceIndex {
             budget.work(sites.len() as u64)?;
             sites.dedup();
         }
+        let final_len = self.cache.len().saturating_add(prepared.len());
+        budget.allocate(&mut self.cache, final_len)?;
+        budget.work(prepared.len() as u64)?;
+        budget.sort(final_len)?;
         for entry in prepared {
-            budget.push(&mut self.cache, entry)?;
+            self.cache.push(entry);
         }
-        budget.sort(self.cache.len())?;
         self.cache.sort_unstable_by_key(|&(key, _)| key);
         Ok(())
     }

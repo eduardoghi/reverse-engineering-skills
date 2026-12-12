@@ -467,6 +467,44 @@ fn reference_index_uses_relocations_and_code_scan_fallbacks() {
 }
 
 #[test]
+fn failed_cache_preparation_keeps_previous_results() {
+    let mut d = image(false, 0x400, 0x400);
+    let first = 0x401234u32;
+    let second = 0x401256u32;
+    put_u32(&mut d, RAW + 0x40, first);
+    put_u32(&mut d, RAW + 0x48, second);
+    let mut b = Budget::default();
+    let pe = PeView::parse(&d, &mut b).unwrap();
+    let mut index = ReferenceIndex::build(&pe, &mut b).unwrap();
+    index
+        .prepare_targets(&pe, &[Va(u64::from(first))], &mut b)
+        .unwrap();
+    assert_eq!(
+        index
+            .references(&pe, &[Va(u64::from(first))], &mut b)
+            .unwrap(),
+        [(Va(0x401040), Va(u64::from(first)))]
+    );
+
+    let mut tight = Budget::new(Limits {
+        memory_bytes: 1,
+        work: u64::MAX,
+        ..Limits::default()
+    });
+    assert!(
+        index
+            .prepare_targets(&pe, &[Va(u64::from(second))], &mut tight)
+            .is_err()
+    );
+    assert_eq!(
+        index
+            .references(&pe, &[Va(u64::from(first))], &mut b)
+            .unwrap(),
+        [(Va(0x401040), Va(u64::from(first)))]
+    );
+}
+
+#[test]
 fn reference_index_keeps_partial_and_invalid_relocation_states() {
     let mut d = image(false, 0x200, 0x200);
     directory(&mut d, false, 5, 0x1000, 12);
