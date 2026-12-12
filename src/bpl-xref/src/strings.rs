@@ -885,7 +885,11 @@ fn decode_utf16(bytes: &[u8], budget: &mut Budget) -> Result<String> {
     Ok(decode_utf16_raw(bytes))
 }
 
-fn decode_utf16_raw(bytes: &[u8]) -> String {
+pub(crate) fn decode_cp1252(bytes: &[u8]) -> String {
+    bytes.iter().map(|&byte| cp1252(byte)).collect()
+}
+
+pub(crate) fn decode_utf16_raw(bytes: &[u8]) -> String {
     let (units, remainder) = bytes.as_chunks::<2>();
     let mut text = String::with_capacity(bytes.len());
     for result in char::decode_utf16(units.iter().map(|unit| u16::from_le_bytes(*unit))) {

@@ -10,8 +10,8 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use bpl_xref::{
-    Budget, CommandError, ExportTable, ImageBytes, Limits, PeKind, PeView, TableIssue, TableState,
-    flags_command, str_command, string_analysis,
+    Budget, CommandError, DfmCommandError, DfmOptions, ExportTable, ImageBytes, Limits, PeKind,
+    PeView, TableIssue, TableState, dfm_command, flags_command, str_command, string_analysis,
 };
 
 fn main() -> ExitCode {
@@ -20,6 +20,7 @@ fn main() -> ExitCode {
         Some(command) if command == OsStr::new("strings") => strings(args.collect()),
         Some(command) if command == OsStr::new("str") => str(args.collect()),
         Some(command) if command == OsStr::new("flags") => flags(args.collect()),
+        Some(command) if command == OsStr::new("dfm") => dfm(args.collect()),
         Some(command) if command == OsStr::new("-h") || command == OsStr::new("--help") => {
             print!("{HELP}");
             ExitCode::SUCCESS
@@ -44,6 +45,7 @@ commands:
   str        find the code that references a string literal
   flags      print rizin flags for import thunks and string literals
   strings    print every literal and resourcestring, sorted for diff
+  dfm        list form resources or print them as text or JSON
 ";
 
 const STRINGS_HELP: &str = "\
@@ -57,6 +59,23 @@ positional arguments:
 
 options:
   -h, --help  show this help message and exit
+";
+
+const DFM_HELP: &str = "\
+usage: bpl-xref dfm [-h] [--all] [--events] [--json] [--no-geometry] file [form ...]
+
+Read binary form resources (RCDATA that starts with TPF0).
+
+positional arguments:
+  file           PE image to read
+  form           resource, class or object name (any case)
+
+options:
+  -h, --help     show this help message and exit
+  --all          print every form as text
+  --events       event association is not available in this stage
+  --json         print forms as JSON
+  --no-geometry  leave out position and size properties
 ";
 
 const STR_HELP: &str = "\
@@ -233,6 +252,77 @@ fn flags(mut args: Vec<OsString>) -> ExitCode {
     }
 }
 
+fn dfm(mut args: Vec<OsString>) -> ExitCode {
+    let mut options = DfmOptions {
+        forms: Vec::new(),
+        all: false,
+        events: false,
+        json: false,
+        no_geometry: false,
+    };
+    let mut positional = Vec::new();
+    let mut literal = false;
+    for arg in args.drain(..) {
+        if !literal && arg == OsStr::new("--") {
+            literal = true;
+            continue;
+        }
+        if !literal {
+            match arg.to_str() {
+                Some("-h") | Some("--help") => {
+                    print!("{DFM_HELP}");
+                    return ExitCode::SUCCESS;
+                }
+                Some("--all") => {
+                    options.all = true;
+                    continue;
+                }
+                Some("--events") => {
+                    options.events = true;
+                    continue;
+                }
+                Some("--json") => {
+                    options.json = true;
+                    continue;
+                }
+                Some("--no-geometry") => {
+                    options.no_geometry = true;
+                    continue;
+                }
+                Some(value) if value.starts_with('-') => {
+                    eprintln!(
+                        "usage: bpl-xref dfm [-h] [--all] [--events] [--json] [--no-geometry] file [form ...]\nbpl-xref: error: unrecognized arguments: {value}"
+                    );
+                    return ExitCode::from(2);
+                }
+                _ => {}
+            }
+        }
+        positional.push(arg);
+    }
+    if positional.is_empty() {
+        eprintln!(
+            "usage: bpl-xref dfm [-h] [--all] [--events] [--json] [--no-geometry] file [form ...]\nbpl-xref: error: the following arguments are required: file"
+        );
+        return ExitCode::from(2);
+    }
+    let path = PathBuf::from(positional.remove(0));
+    for form in positional {
+        let Some(form) = form.to_str() else {
+            eprintln!("bpl-xref: error: form name is not valid UTF-8");
+            return ExitCode::from(2);
+        };
+        options.forms.push(form.to_owned());
+    }
+    match run_dfm(&path, &options) {
+        Ok(code) => code,
+        Err(message) => {
+            eprintln!("bpl-xref: {}: {message}", path.display());
+            ExitCode::FAILURE
+        }
+    }
+}
+
 fn parse_hex(text: &str) -> Option<u64> {
     let text = text.trim();
     let text = text
@@ -252,6 +342,7 @@ fn open_image<'a>(
     file: &'a mut Option<ImageBytes>,
     min_memory: u64,
     min_work: u64,
+    allow_64: bool,
 ) -> Result<PeView<'a>, String> {
     let size = std::fs::metadata(path)
         .map_err(|err| err.to_string())?
@@ -264,7 +355,7 @@ fn open_image<'a>(
     *file = Some(bytes);
     let image =
         PeView::parse(file.as_ref().unwrap().as_slice(), budget).map_err(|err| err.to_string())?;
-    if image.kind() != PeKind::Pe32 {
+    if image.kind() != PeKind::Pe32 && !allow_64 {
         return Err("64-bit PE, only 32-bit code uses absolute pointers".to_owned());
     }
     Ok(image)
@@ -273,7 +364,7 @@ fn open_image<'a>(
 fn run_strings(path: &Path) -> Result<(), String> {
     let mut file = None;
     let mut budget = Budget::default();
-    let image = open_image(path, &mut budget, &mut file, 0, 0)?;
+    let image = open_image(path, &mut budget, &mut file, 0, 0, false)?;
     let exports = ExportTable::parse(&image, &mut budget).map_err(|err| err.to_string())?;
     let report = string_analysis(&image, &exports, &mut budget).map_err(|err| err.to_string())?;
     let mut out = BufWriter::new(io::stdout().lock());
@@ -291,7 +382,7 @@ fn run_strings(path: &Path) -> Result<(), String> {
 fn run_str(path: &Path, needles: &[String]) -> Result<ExitCode, String> {
     let mut file = None;
     let mut budget = Budget::default();
-    let image = open_image(path, &mut budget, &mut file, 256 << 20, 512 << 20)?;
+    let image = open_image(path, &mut budget, &mut file, 256 << 20, 512 << 20, false)?;
     let exports = ExportTable::parse(&image, &mut budget).map_err(|err| err.to_string())?;
     let mut out = BufWriter::new(io::stdout().lock());
     let report = str_command(&mut out, &image, &exports, needles, &mut budget)
@@ -307,10 +398,47 @@ fn run_str(path: &Path, needles: &[String]) -> Result<ExitCode, String> {
     Ok(ExitCode::SUCCESS)
 }
 
+fn run_dfm(path: &Path, options: &DfmOptions) -> Result<ExitCode, String> {
+    let mut file = None;
+    let mut budget = Budget::default();
+    let image = open_image(path, &mut budget, &mut file, 512 << 20, 512 << 20, true)?;
+    let mut out = BufWriter::new(io::stdout().lock());
+    match dfm_command(&mut out, &image, options, &mut budget) {
+        Ok(report) => {
+            out.flush().map_err(|err| err.to_string())?;
+            warn("resources", report.resources, &report.resource_issues);
+            Ok(ExitCode::SUCCESS)
+        }
+        Err(DfmCommandError::NoForms(report)) => {
+            out.flush().map_err(|err| err.to_string())?;
+            warn("resources", report.resources, &report.resource_issues);
+            eprintln!("bpl-xref: no form resources (RCDATA starting with TPF0)");
+            Ok(ExitCode::FAILURE)
+        }
+        Err(DfmCommandError::NoSelection(report)) => {
+            out.flush().map_err(|err| err.to_string())?;
+            warn("resources", report.resources, &report.resource_issues);
+            eprintln!(
+                "bpl-xref: no form with that resource, class or object name (run without FORM to list them)"
+            );
+            Ok(ExitCode::FAILURE)
+        }
+        Err(DfmCommandError::EventsUnavailable(report)) => {
+            out.flush().map_err(|err| err.to_string())?;
+            warn("resources", report.resources, &report.resource_issues);
+            eprintln!(
+                "bpl-xref: dfm --events depends on RTTI and VMT, not available in this stage"
+            );
+            Ok(ExitCode::FAILURE)
+        }
+        Err(DfmCommandError::Error(err)) => Err(err.to_string()),
+    }
+}
+
 fn run_flags(path: &Path, range: Option<(u64, u64)>) -> Result<ExitCode, String> {
     let mut file = None;
     let mut budget = Budget::default();
-    let image = open_image(path, &mut budget, &mut file, 256 << 20, 512 << 20)?;
+    let image = open_image(path, &mut budget, &mut file, 256 << 20, 512 << 20, false)?;
     let mut out = BufWriter::new(io::stdout().lock());
     let report = match flags_command(&mut out, &image, range, &mut budget) {
         Ok(report) => report,

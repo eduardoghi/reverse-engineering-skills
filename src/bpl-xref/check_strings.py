@@ -83,8 +83,8 @@ def main():
 
     import bpl_xref_contracts
 
-    count = bpl_xref_contracts.check(candidate, ("strings", "str", "flags"))
-    print(f"{count} string and reference contracts matched Python")
+    count = bpl_xref_contracts.check(candidate, ("strings", "str", "flags", "dfm"))
+    print(f"{count} string, reference and form contracts matched Python")
 
 
 if __name__ == "__main__":

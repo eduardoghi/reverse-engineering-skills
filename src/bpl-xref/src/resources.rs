@@ -14,6 +14,8 @@ pub struct ResourceEntry {
     pub type_id: u32,
     /// `None` for a named resource instead of a numeric one.
     pub name_id: Option<u32>,
+    /// RVA of the length-prefixed UTF-16 resource name for a named entry.
+    pub name_rva: Option<Rva>,
     /// `None` for a named language instead of a numeric one.
     pub language: Option<u32>,
     pub data_rva: Rva,
@@ -26,6 +28,7 @@ pub struct ResourceEntry {
 pub struct Resources {
     entries: Vec<ResourceEntry>,
     status: TableStatus,
+    end: Option<Rva>,
 }
 
 const MAX_DIRECTORY_ENTRIES: usize = 4096;
@@ -39,6 +42,7 @@ impl Resources {
         let mut result = Self {
             entries: Vec::new(),
             status: TableStatus::new(),
+            end: None,
         };
         let Some(dir) = result
             .status
@@ -57,6 +61,7 @@ impl Resources {
                 return Ok(result);
             }
         };
+        result.end = Some(end);
         if end.0 > image.image_size() {
             result.status.damage(TableIssue::ResourceDirectory);
         }
@@ -70,7 +75,7 @@ impl Resources {
             total: 0,
         };
         let mut path = Vec::new();
-        walker.walk(dir.rva, 0, 0, None, &mut path)?;
+        walker.walk(dir.rva, 0, 0, None, None, &mut path)?;
         result.status.finish(!result.entries.is_empty());
         Ok(result)
     }
@@ -81,6 +86,71 @@ impl Resources {
 
     pub fn entries(&self) -> &[ResourceEntry] {
         &self.entries
+    }
+
+    /// The UTF-16LE units of a named resource, without the length prefix.
+    pub fn name_units<'a>(
+        &mut self,
+        image: &PeView<'a>,
+        entry: &ResourceEntry,
+        budget: &mut Budget,
+    ) -> Result<Option<&'a [u8]>> {
+        let Some(rva) = entry.name_rva else {
+            return Ok(None);
+        };
+        let header = match image.read(rva, 2, budget) {
+            Ok(header) => header,
+            Err(Error::Malformed(_)) => {
+                self.status.damage(TableIssue::ResourceName);
+                self.status.finish(!self.entries.is_empty());
+                return Ok(None);
+            }
+            Err(err) => return Err(err),
+        };
+        let units = usize::from(u16::from_le_bytes([header[0], header[1]]));
+        if units > 4096 {
+            self.status.damage(TableIssue::ResourceName);
+            self.status.finish(!self.entries.is_empty());
+            return Ok(None);
+        }
+        let bytes = match units
+            .checked_mul(2)
+            .and_then(|bytes| u32::try_from(bytes).ok())
+        {
+            Some(bytes) => bytes,
+            None => {
+                self.status.damage(TableIssue::ResourceName);
+                self.status.finish(!self.entries.is_empty());
+                return Ok(None);
+            }
+        };
+        let total = match bytes.checked_add(2) {
+            Some(total) => total,
+            None => {
+                self.status.damage(TableIssue::ResourceName);
+                self.status.finish(!self.entries.is_empty());
+                return Ok(None);
+            }
+        };
+        if self
+            .end
+            .is_some_and(|end| rva.checked_add(total).is_none_or(|span| span.0 > end.0))
+        {
+            self.status.damage(TableIssue::ResourceOutsideSize);
+        }
+        let full = match image.read(rva, total, budget) {
+            Ok(full) => full,
+            Err(Error::Malformed(_)) => {
+                self.status.damage(TableIssue::ResourceName);
+                self.status.finish(!self.entries.is_empty());
+                return Ok(None);
+            }
+            Err(err) => return Err(err),
+        };
+        // A valid name recovered outside the declared directory size leaves the
+        // table partially usable, not invalid.
+        self.status.finish(!self.entries.is_empty());
+        Ok(Some(&full[2..]))
     }
 
     /// The file-backed payload of an entry. A payload that leaves the file or
@@ -127,6 +197,7 @@ impl Walker<'_, '_> {
         depth: u8,
         type_id: u32,
         name_id: Option<u32>,
+        name_rva: Option<Rva>,
         path: &mut Vec<Rva>,
     ) -> Result<()> {
         if self.outside_declared(directory, DIRECTORY_HEADER) {
@@ -216,6 +287,20 @@ impl Walker<'_, '_> {
             let name = entry.name_or_id.get(LE);
             let offset = entry.offset_to_data_or_directory.get(LE);
             let named = name & pe::IMAGE_RESOURCE_NAME_IS_STRING != 0;
+            let entry_name_rva = if named {
+                match self
+                    .base
+                    .checked_add(name & !pe::IMAGE_RESOURCE_NAME_IS_STRING)
+                {
+                    Some(rva) => Some(rva),
+                    None => {
+                        self.status.damage(TableIssue::ResourceEntry);
+                        continue;
+                    }
+                }
+            } else {
+                None
+            };
             let is_directory = offset & pe::IMAGE_RESOURCE_DATA_IS_DIRECTORY != 0;
             let target = offset & !pe::IMAGE_RESOURCE_DATA_IS_DIRECTORY;
             let target = match self.base.checked_add(target) {
@@ -237,7 +322,7 @@ impl Walker<'_, '_> {
                         continue;
                     }
                     path.push(target);
-                    self.walk(target, 1, name, None, path)?;
+                    self.walk(target, 1, name, None, None, path)?;
                     path.pop();
                 } else {
                     self.status.damage(TableIssue::ResourceEntry);
@@ -255,8 +340,9 @@ impl Walker<'_, '_> {
                     continue;
                 }
                 let next_name = if named { None } else { Some(name) };
+                let next_name_rva = if named { entry_name_rva } else { None };
                 path.push(target);
-                self.walk(target, depth + 1, type_id, next_name, path)?;
+                self.walk(target, depth + 1, type_id, next_name, next_name_rva, path)?;
                 path.pop();
                 continue;
             }
@@ -295,6 +381,7 @@ impl Walker<'_, '_> {
                 ResourceEntry {
                     type_id,
                     name_id,
+                    name_rva,
                     language,
                     data_rva,
                     size,

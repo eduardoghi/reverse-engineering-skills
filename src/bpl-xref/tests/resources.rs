@@ -204,3 +204,82 @@ fn file_backed_image_bytes_are_not_needed_for_the_tree() {
     );
     std::fs::remove_file(path).unwrap();
 }
+
+fn named_tree(data: &mut [u8], name_rva: u32, units: u16) {
+    string_tree(data);
+    // Name the RCDATA entry; the language entry still points at its data.
+    put_u32(
+        data,
+        at(RESOURCE_RVA + 0x30) + 16,
+        0x8000_0000 | (name_rva - RESOURCE_RVA),
+    );
+    put_u16(data, at(name_rva), units);
+}
+
+#[test]
+fn named_resource_units_are_read_within_the_declared_region() {
+    let mut data = image();
+    named_tree(&mut data, 0x1280, 3);
+    let text = at(0x1280) + 2;
+    data[text..text + 6].copy_from_slice(&[b'A', 0, b'B', 0, b'C', 0]);
+    let mut budget = Budget::default();
+    let view = PeView::parse(&data, &mut budget).unwrap();
+    let mut resources = Resources::parse(&view, &mut budget).unwrap();
+    let entry = resources.entries()[0];
+    assert!(entry.name_rva.is_some());
+    let units = resources
+        .name_units(&view, &entry, &mut budget)
+        .unwrap()
+        .unwrap();
+    assert_eq!(units, &[b'A', 0, b'B', 0, b'C', 0]);
+}
+
+#[test]
+fn named_resource_outside_the_declared_size_is_recovered_and_reported() {
+    let mut data = image();
+    named_tree(&mut data, 0x1280, 3);
+    // Shrink the declared directory so the name lies outside it but the file
+    // still holds the whole name.
+    put_u32(&mut data, OPTIONAL + 96 + 2 * 8 + 4, 0x80);
+    let text = at(0x1280) + 2;
+    data[text..text + 6].copy_from_slice(&[b'A', 0, b'B', 0, b'C', 0]);
+    let mut budget = Budget::default();
+    let view = PeView::parse(&data, &mut budget).unwrap();
+    let mut resources = Resources::parse(&view, &mut budget).unwrap();
+    let entry = resources.entries()[0];
+    let units = resources
+        .name_units(&view, &entry, &mut budget)
+        .unwrap()
+        .unwrap();
+    assert_eq!(units.len(), 6);
+    assert_eq!(resources.status().state(), TableState::Partial);
+    assert!(
+        resources
+            .status()
+            .issues()
+            .any(|(issue, _)| issue == TableIssue::ResourceOutsideSize)
+    );
+}
+
+#[test]
+fn a_named_resource_span_outside_the_image_is_damaged_and_skipped() {
+    let mut data = image();
+    // The length prefix sits in the last two mapped bytes; the text does not fit.
+    named_tree(&mut data, 0x13fe, 4);
+    let mut budget = Budget::default();
+    let view = PeView::parse(&data, &mut budget).unwrap();
+    let mut resources = Resources::parse(&view, &mut budget).unwrap();
+    let entry = resources.entries()[0];
+    assert!(
+        resources
+            .name_units(&view, &entry, &mut budget)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        resources
+            .status()
+            .issues()
+            .any(|(issue, _)| issue == TableIssue::ResourceName)
+    );
+}

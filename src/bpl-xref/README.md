@@ -58,6 +58,37 @@ Rizin flag names, import thunks, literal sanitization, collision suffixes, range
 stderr counts. The experimental commands use a bounded memory and work floor so dense
 small packages with large relocation tables still fit, while the absolute caps remain.
 
+## DFM forms
+
+`dfm` reads RCDATA resources whose payload starts with `TPF0`, using the same bounded
+resource walker as `strings`. The binary reader keeps typed integer, float, string,
+identifier, set, list, collection and binary values. Text and JSON serializers consume
+the same tree. Collections retain their optional index and property order, and the
+`--no-geometry` filter is applied during serialization without cloning the tree.
+
+Extended and Currency values keep their original encoding in the tree. Extended is
+decoded as an IEEE 80-bit value with one correctly rounded scaling. Canonical normals
+have a nonzero exponent and the explicit integer bit set. A nonzero exponent with a
+clear integer bit is an unnormal, which x87 does not support, so it becomes NaN while
+its bytes stay in the tree. Exponent zero with a clear integer bit is the canonical
+subnormal encoding, and a clear integer bit with an all-ones exponent is a
+pseudo-infinity or pseudo-NaN, also reported as NaN. This corrects the intermediate
+`ldexp` underflow and the `mantissa << 1` test in the Python command. Currency is divided by 10000 with a single correctly rounded integer
+ratio, so converting the integer to f64 first cannot round twice. A child position must be
+an integer value; any other type is rejected so no unescaped text reaches the serializer.
+The `--no-geometry` filter removes geometry properties from objects and collection items,
+as the Python command does, but not from values inside lists.
+
+The command supports listing, selection by resource, class or object name, text output,
+JSON, PE32 and PE32+. Resource recovery states and diagnostics are reported on stderr.
+Event association is intentionally not implemented before RTTI and VMT. Until then the
+listing counts only event properties whose names start with `On`, and `--events` exits
+with an explicit diagnostic. The parser still preserves every identifier property needed
+for that later step.
+
+The DFM commands use a bounded memory floor so large form packages fit the cumulative
+parser and serializer accounting while the absolute caps remain in force.
+
 ## Reading policy
 
 - RVA mappings are unique. Physical byte ranges may alias. Reverse lookup visits every
