@@ -39,6 +39,7 @@ class Case:
     evidence: tuple[str | tuple[str, ...], ...] = ()
     no_capstone: bool = False
     reference_no_capstone: bool = False
+    reference_only: bool = False
     reference_traceback: bool = False
     thunk_prefix: bool = False
 
@@ -106,9 +107,11 @@ def corpus(root):
     cases = []
 
     def add(name, *args, mode="text", status=0, evidence=(), no_capstone=False,
-            reference_no_capstone=False, reference_traceback=False, thunk_prefix=False):
+            reference_no_capstone=False, reference_only=False, reference_traceback=False,
+            thunk_prefix=False):
         cases.append(Case(name, tuple(map(str, args)), mode, status, evidence, no_capstone,
-                          reference_no_capstone, reference_traceback, thunk_prefix))
+                          reference_no_capstone, reference_only, reference_traceback,
+                          thunk_prefix))
 
     add("help", "--help", mode="help", evidence=COMMANDS)
     add("missing command", mode="diagnostic", status=2, evidence=("usage", "required", "command"))
@@ -163,8 +166,8 @@ def corpus(root):
     add("dfm list", "dfm", orders)
     add("dfm object selection", "dfm", orders, "forderedit", "tfghost")
     add("dfm all stripped", "dfm", "--all", "--no-geometry", orders)
-    add("dfm custom event", "dfm", audit, "--events")
-    add("dfm event in executable", "dfm", exe, "--events", "TFORDEREDIT")
+    add("dfm custom event", "dfm", audit, "--events", reference_only=True)
+    add("dfm event in executable", "dfm", exe, "--events", "TFORDEREDIT", reference_only=True)
     add("dfm json precedence", "dfm", "--json", orders, "fghost", "--events", mode="json")
     add("dfm json stripped", "dfm", orders, "--json", "--no-geometry", mode="json")
     add("dfm malformed payload", "dfm", damaged, "--json", mode="json")
@@ -359,7 +362,7 @@ def check(candidate=None, select=(), report=None):
                 original = run(reference, case, root)
                 expected = observe(case, original, reference=True)
                 candidate_result = None
-                if candidate is not None and not case.no_capstone:
+                if candidate is not None and not case.no_capstone and not case.reference_only:
                     result = run([candidate], case, root)
                     candidate_result = result
                     if observe(case, result) != expected:

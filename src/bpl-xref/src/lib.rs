@@ -2,6 +2,7 @@
 
 mod address;
 mod commands;
+mod dfm;
 mod file_map;
 mod image;
 mod limits;
@@ -13,7 +14,8 @@ mod xref;
 
 pub use address::{FileOffset, Rva, Va};
 pub use commands::{
-    CommandError, CommandReport, FlagsReport, run_flags as flags_command, run_str as str_command,
+    CommandError, CommandReport, DfmCommandError, DfmOptions, DfmReport, FlagsReport,
+    run_dfm as dfm_command, run_flags as flags_command, run_str as str_command,
 };
 pub use image::{AddressRegion, ImageBytes, PeKind, PeView, Section};
 pub use limits::{Budget, Counters, Limits};

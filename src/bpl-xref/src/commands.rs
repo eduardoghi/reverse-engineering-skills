@@ -3,6 +3,7 @@ use std::io::Write;
 
 use memchr::{memchr_iter, memmem};
 
+use crate::dfm::{json_form, list_line, read_forms, text_lines};
 use crate::strings::{
     CatalogLiteral, StringCatalog, all_literals, budgeted_sort, catalog, export_name,
     for_each_section_bytes, in_code, literal_catalog_at, pchar_catalog_at, repr_with_budget,
@@ -22,6 +23,39 @@ pub struct CommandReport {
     pub relocation_issues: Vec<(TableIssue, u64)>,
     pub exports: TableState,
     pub export_issues: Vec<(TableIssue, u64)>,
+}
+
+pub struct DfmOptions {
+    pub forms: Vec<String>,
+    pub all: bool,
+    pub events: bool,
+    pub json: bool,
+    pub no_geometry: bool,
+}
+
+pub struct DfmReport {
+    pub resources: TableState,
+    pub resource_issues: Vec<(TableIssue, u64)>,
+}
+
+#[derive(Debug)]
+pub enum DfmCommandError {
+    Error(Error),
+    NoForms,
+    NoSelection,
+    EventsUnavailable,
+}
+
+impl From<Error> for DfmCommandError {
+    fn from(error: Error) -> Self {
+        Self::Error(error)
+    }
+}
+
+impl From<std::io::Error> for DfmCommandError {
+    fn from(error: std::io::Error) -> Self {
+        Self::Error(Error::Io(error))
+    }
 }
 
 pub struct FlagsReport {
@@ -227,6 +261,96 @@ pub fn run_str<W: Write>(
         relocation_issues: catalog.relocation_issues,
         exports: exports.status().state(),
         export_issues,
+    })
+}
+
+pub fn run_dfm<W: Write>(
+    out: &mut W,
+    image: &PeView<'_>,
+    options: &DfmOptions,
+    budget: &mut Budget,
+) -> std::result::Result<DfmReport, DfmCommandError> {
+    let report = read_forms(image, budget)?;
+    if report.forms.is_empty() {
+        return Err(DfmCommandError::NoForms);
+    }
+    if options.events && !options.json {
+        return Err(DfmCommandError::EventsUnavailable);
+    }
+    let selected = if !options.forms.is_empty() {
+        let wanted = options
+            .forms
+            .iter()
+            .map(|name| name.to_lowercase())
+            .collect::<Vec<_>>();
+        let selected = report
+            .forms
+            .iter()
+            .filter(|form| {
+                let resource = form.resource.to_lowercase();
+                if wanted.contains(&resource) {
+                    return true;
+                }
+                form.object.as_ref().is_some_and(|object| {
+                    wanted.contains(&object.class.to_lowercase())
+                        || wanted.contains(&object.name.to_lowercase())
+                })
+            })
+            .collect::<Vec<_>>();
+        if selected.is_empty() {
+            return Err(DfmCommandError::NoSelection);
+        }
+        selected
+    } else if options.all || options.json || options.events {
+        report.forms.iter().collect::<Vec<_>>()
+    } else {
+        let mut lines = Vec::new();
+        for form in &report.forms {
+            let line = list_line(form, budget)?;
+            lines.push(line);
+        }
+        for line in lines {
+            write_line(out, budget, &line)?;
+        }
+        return Ok(DfmReport {
+            resources: report.resources,
+            resource_issues: report.resource_issues,
+        });
+    };
+
+    if options.json {
+        let mut text = String::from("[");
+        budget.work(1)?;
+        for (index, form) in selected.iter().enumerate() {
+            if index != 0 {
+                budget.work(1)?;
+                text.push(',');
+            }
+            let value = json_form(form, options.no_geometry, budget)?;
+            budget.work(value.len() as u64)?;
+            budget.reserve(value.len() as u64)?;
+            text.push_str(&value);
+        }
+        budget.work(2)?;
+        text.push_str(
+            "]
+",
+        );
+        out.write_all(text.as_bytes())?;
+        return Ok(DfmReport {
+            resources: report.resources,
+            resource_issues: report.resource_issues,
+        });
+    }
+
+    for form in selected {
+        for line in text_lines(form, options.no_geometry, budget)? {
+            write_line(out, budget, &line)?;
+        }
+    }
+    Ok(DfmReport {
+        resources: report.resources,
+        resource_issues: report.resource_issues,
     })
 }
 
