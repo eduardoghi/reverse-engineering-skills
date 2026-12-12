@@ -1,8 +1,8 @@
 #![forbid(unsafe_code)]
 
 use bpl_xref::{
-    Budget, ClassIndex, ImportTable, Limits, Parent, PeView, TableState, Va, VmtLayout, VmtOptions,
-    enum_command, vmt_command,
+    Budget, ClassIndex, ImportTable, Limits, Parent, PeView, TableIssue, TableState, Va, VmtLayout,
+    VmtOptions, enum_command, vmt_command,
 };
 
 const OPTIONAL: usize = 0x98;
@@ -247,14 +247,20 @@ fn discovers_old_and_modern_layouts_without_relocations() {
 }
 
 #[test]
-fn an_unreadable_relocation_directory_falls_back_to_aligned_dwords() {
+fn an_unreadable_relocation_directory_is_not_treated_as_absent() {
     let mut text = Section::default();
     vmt(&mut text, "TFallback", 19, 0, 0, 0, 0, &[]);
     let data = image(&text.body, &[], &[(5, 0x7FFF_0000, 8)]);
     let (view, mut budget) = parse(&data);
     let index = ClassIndex::discover(&view, &mut budget).unwrap();
-    assert_eq!(index.classes().len(), 1);
-    assert_eq!(index.classes()[0].name, b"TFallback");
+    assert!(index.classes().is_empty());
+    assert_eq!(index.relocation_state(), TableState::Invalid);
+    assert!(
+        index
+            .relocation_issues()
+            .iter()
+            .any(|(issue, _)| *issue == TableIssue::Directory)
+    );
 }
 
 #[test]
@@ -568,11 +574,18 @@ fn enumerations_and_class_qualified_names() {
         Some(b"TKind".to_vec()),
         Some(b"Missing".to_vec()),
     ];
-    let found = bpl_xref::enumerated_types(&view, &imports, &queries, &mut budget).unwrap();
+    let scan = bpl_xref::enumerated_types(&view, &imports, &queries, &mut budget).unwrap();
+    let found = &scan.types;
     assert_eq!(found[0].len(), 1);
     assert_eq!(found[0][0].name, b"TColorish");
-    assert_eq!(found[0][0].values.as_ref().unwrap()[2], b"clBlue");
-    assert_eq!(found[1][0].base.as_deref(), Some("TColorish"));
+    match &found[0][0].values {
+        bpl_xref::EnumValues::Names(values) => assert_eq!(values[2], b"clBlue"),
+        other => panic!("expected names, got {other:?}"),
+    }
+    match &found[1][0].values {
+        bpl_xref::EnumValues::Subrange(base) => assert_eq!(base, "TColorish"),
+        other => panic!("expected subrange, got {other:?}"),
+    }
     assert_eq!(found[2][0].name, b"TOwner.TKind");
     assert_eq!(found[3][0].name, b"TOwner.TKind");
     assert!(found[4].is_empty());
@@ -693,4 +706,256 @@ fn import_table_is_absent_without_a_directory() {
     let (view, mut budget) = parse(&data);
     let imports = ImportTable::parse(&view, &mut budget).unwrap();
     assert_eq!(imports.status().state(), TableState::Absent);
+}
+
+fn two_section_image(first: &[u8], second: &[u8], second_raw: usize) -> Vec<u8> {
+    const RAW0: usize = 0x400;
+    const RAW_SIZE: usize = 0x200;
+    let file_len = (second_raw + RAW_SIZE).max(RAW0 + RAW_SIZE);
+    let mut data = vec![0u8; file_len];
+    data[..2].copy_from_slice(b"MZ");
+    put_u32(&mut data, 0x3c, 0x80);
+    data[0x80..0x84].copy_from_slice(b"PE\0\0");
+    put_u16(&mut data, 0x84, 0x14c);
+    put_u16(&mut data, 0x86, 2);
+    let section_table = OPTIONAL + 96 + 16 * 8;
+    put_u16(&mut data, 0x94, (section_table - OPTIONAL) as u16);
+    put_u16(&mut data, OPTIONAL, 0x10b);
+    put_u32(&mut data, OPTIONAL + 28, BASE as u32);
+    put_u32(&mut data, OPTIONAL + 32, 0x1000);
+    put_u32(&mut data, OPTIONAL + 36, 0x200);
+    put_u32(&mut data, OPTIONAL + 56, 0x3000);
+    put_u32(&mut data, OPTIONAL + 60, 0x400);
+    put_u32(&mut data, OPTIONAL + 92, 16);
+    for (index, (name, rva, raw, characteristics)) in [
+        (b".text".as_slice(), TEXT_RVA, RAW0, 0x60000020u32),
+        (b".data".as_slice(), 0x2000u32, second_raw, 0xc0000040u32),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let header = section_table + index * 40;
+        data[header..header + name.len()].copy_from_slice(name);
+        put_u32(&mut data, header + 8, RAW_SIZE as u32);
+        put_u32(&mut data, header + 12, rva);
+        put_u32(&mut data, header + 16, RAW_SIZE as u32);
+        put_u32(&mut data, header + 20, raw as u32);
+        put_u32(&mut data, header + 36, characteristics);
+    }
+    data[RAW0..RAW0 + first.len().min(RAW_SIZE)]
+        .copy_from_slice(&first[..first.len().min(RAW_SIZE)]);
+    data[second_raw..second_raw + second.len().min(RAW_SIZE)]
+        .copy_from_slice(&second[..second.len().min(RAW_SIZE)]);
+    data
+}
+
+#[test]
+fn a_short_string_crossing_a_section_boundary_is_rejected() {
+    let mut first = vec![0u8; 0x200];
+    let vmt = BASE + 0x1000 + 0x4C;
+    put_u32(&mut first, 0, vmt as u32);
+    put_u32(&mut first, 6 * 4, BASE as u32 + 0x11ff);
+    first[0x1ff] = 3;
+    let mut second = vec![0u8; 0x200];
+    second[..3].copy_from_slice(b"Foo");
+    let data = two_section_image(&first, &second, 0x600);
+    let (view, mut budget) = parse(&data);
+    let index = ClassIndex::discover(&view, &mut budget).unwrap();
+    assert!(index.is_empty());
+}
+
+#[test]
+fn an_offset_with_two_rvas_is_reported_as_ambiguous() {
+    let mut body = vec![0u8; 0x200];
+    body[0] = 3;
+    body[1] = 6;
+    body[2..8].copy_from_slice(b"TAmbig");
+    body[8] = 1;
+    put_u32(&mut body, 9, 0);
+    put_u32(&mut body, 13, 0);
+    put_u32(&mut body, 17, 0);
+    body[21] = 4;
+    body[22..26].copy_from_slice(b"kOne");
+    let data = two_section_image(&body, &body, 0x400);
+    let (view, mut budget) = parse(&data);
+    let imports = ImportTable::parse(&view, &mut budget).unwrap();
+    let scan =
+        bpl_xref::enumerated_types(&view, &imports, &[Some(b"TAmbig".to_vec())], &mut budget)
+            .unwrap();
+    assert_eq!(scan.ambiguous, 1);
+    assert!(scan.types[0].is_empty());
+}
+
+#[test]
+fn a_truncated_method_name_is_not_reported() {
+    let mut text = Section::default();
+    let code = text.va();
+    text.put(b"\x55\x8b\xec\x5d\xc3");
+    let main = vmt(&mut text, "TMain", 19, 0, 0, 0, 0, &[]);
+    let methods = text.va();
+    text.u16(1);
+    text.u16(15);
+    text.ptr(code);
+    text.put(&[10, b'R', b'u', b'n']);
+    let cell_offset = (main.cell - BASE - u64::from(TEXT_RVA)) as usize;
+    text.patch_u32(cell_offset + 6 * 4, methods as u32);
+    let data = image(&text.body, &text.relocs, &[]);
+    let (view, mut budget) = parse(&data);
+    let index = ClassIndex::discover(&view, &mut budget).unwrap();
+    let methods = index
+        .published_methods(&view, Va(main.vmt), &mut budget)
+        .unwrap();
+    assert!(methods.is_empty());
+}
+
+#[test]
+fn a_method_record_shorter_than_its_fields_is_not_reported() {
+    let mut text = Section::default();
+    let main = vmt(&mut text, "TMain", 19, 0, 0, 0, 0, &[]);
+    let methods = text.va();
+    text.u16(1);
+    text.u16(5);
+    text.put(&[0; 8]);
+    let cell_offset = (main.cell - BASE - u64::from(TEXT_RVA)) as usize;
+    text.patch_u32(cell_offset + 6 * 4, methods as u32);
+    let data = image(&text.body, &text.relocs, &[]);
+    let (view, mut budget) = parse(&data);
+    let index = ClassIndex::discover(&view, &mut budget).unwrap();
+    assert!(
+        index
+            .published_methods(&view, Va(main.vmt), &mut budget)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn vmt_names_skips_methods_whose_address_is_not_code() {
+    let mut text = Section::default();
+    let code = text.va();
+    text.put(b"\x55\x8b\xec\x5d\xc3");
+    let methods = method_table(&mut text, &[("Good", code), ("Forged", 0x7FFF_0000)]);
+    let _main = vmt(&mut text, "TMain", 19, 0, methods, 0, 0, &[]);
+    let data = image(&text.body, &text.relocs, &[]);
+    let (view, mut budget) = parse(&data);
+    let imports = ImportTable::parse(&view, &mut budget).unwrap();
+    let mut out = Vec::new();
+    let report = vmt_command(
+        &mut out,
+        &view,
+        &imports,
+        &VmtOptions {
+            classes: vec!["TMain".to_owned()],
+            names: true,
+        },
+        &mut budget,
+    )
+    .unwrap();
+    assert_eq!(report.skipped_methods, 1);
+    assert_eq!(
+        String::from_utf8(out).unwrap(),
+        format!("0x{code:08x} TMain.Good\n")
+    );
+}
+
+#[test]
+fn an_enum_without_names_or_a_valid_base_is_unrecovered() {
+    let mut text = Section::default();
+    let type_info = text.va();
+    text.put(&[3]);
+    text.short_string("TBroken");
+    text.put(&[1]);
+    text.u32(0);
+    text.u32(0);
+    let cell = text.va();
+    text.u32(0);
+    text.put(&[0]);
+    text.patch_u32(
+        (cell - BASE - u64::from(TEXT_RVA)) as usize,
+        type_info as u32,
+    );
+    let data = image(&text.body, &text.relocs, &[]);
+    let (view, mut budget) = parse(&data);
+    let imports = ImportTable::parse(&view, &mut budget).unwrap();
+    let scan =
+        bpl_xref::enumerated_types(&view, &imports, &[Some(b"TBroken".to_vec())], &mut budget)
+            .unwrap();
+    assert_eq!(scan.unrecovered, 1);
+    assert!(matches!(
+        scan.types[0][0].values,
+        bpl_xref::EnumValues::Unrecovered
+    ));
+}
+
+#[test]
+fn ancestry_charges_growth_and_fails_under_a_tight_budget() {
+    let mut text = Section::default();
+    let a = vmt(&mut text, "TA", 19, 0, 0, 0, 0, &[]);
+    let b = vmt(&mut text, "TB", 19, a.cell, 0, 0, 0, &[]);
+    let data = image(&text.body, &text.relocs, &[]);
+    let (view, mut budget) = parse(&data);
+    let index = ClassIndex::discover(&view, &mut budget).unwrap();
+    let imports = ImportTable::parse(&view, &mut budget).unwrap();
+    let mut tight = Budget::new(Limits {
+        work: 8,
+        ..Limits::default()
+    });
+    assert!(
+        index
+            .ancestry(&view, &imports, Va(b.vmt), &mut tight)
+            .is_err()
+    );
+}
+
+#[test]
+fn a_shared_method_table_is_charged_on_every_read() {
+    let mut text = Section::default();
+    let code = text.va();
+    text.put(b"\x55\x8b\xec\x5d\xc3");
+    let methods = method_table(&mut text, &[("Run", code)]);
+    let first = vmt(&mut text, "TFirst", 19, 0, methods, 0, 0, &[]);
+    let second = vmt(&mut text, "TSecond", 19, 0, methods, 0, 0, &[]);
+    let data = image(&text.body, &text.relocs, &[]);
+    let (view, mut budget) = parse(&data);
+    let index = ClassIndex::discover(&view, &mut budget).unwrap();
+    assert_eq!(
+        index
+            .published_methods(&view, Va(first.vmt), &mut budget)
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        index
+            .published_methods(&view, Va(second.vmt), &mut budget)
+            .unwrap()
+            .len(),
+        1
+    );
+    let mut tight = Budget::new(Limits {
+        work: 3,
+        ..Limits::default()
+    });
+    assert!(
+        index
+            .published_methods(&view, Va(second.vmt), &mut tight)
+            .is_err()
+    );
+}
+
+#[test]
+fn a_long_class_name_is_charged_before_it_is_kept() {
+    let mut text = Section::default();
+    let name: String = "T".repeat(200);
+    vmt(&mut text, &name, 19, 0, 0, 0, 0, &[]);
+    let data = image(&text.body, &text.relocs, &[]);
+    let (view, _parse_budget) = parse(&data);
+    let mut tight = Budget::new(Limits {
+        memory_bytes: 64,
+        ..Limits::default()
+    });
+    assert!(matches!(
+        ClassIndex::discover(&view, &mut tight),
+        Err(bpl_xref::Error::Limit("memory"))
+    ));
 }
