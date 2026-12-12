@@ -469,14 +469,28 @@ fn run_vmt(path: &Path, options: &VmtOptions) -> Result<ExitCode, String> {
     let result = vmt_command(&mut out, &image, &imports, options, &mut budget);
     out.flush().map_err(|err| err.to_string())?;
     match result {
-        Ok(()) => Ok(ExitCode::SUCCESS),
-        Err(VmtCommandError::NoClasses) => {
+        Ok(report) => {
+            import_warnings(&imports);
+            warn("relocations", report.relocations, &report.relocation_issues);
+            if report.skipped_methods > 0 {
+                eprintln!(
+                    "bpl-xref: vmt names: {} published methods with no direct code target were skipped",
+                    report.skipped_methods
+                );
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Err(VmtCommandError::NoClasses(report)) => {
+            import_warnings(&imports);
+            warn("relocations", report.relocations, &report.relocation_issues);
             eprintln!(
                 "bpl-xref: no VMTs found with the Delphi 2 to 2007 or the Delphi 2009 layout"
             );
             Ok(ExitCode::FAILURE)
         }
-        Err(VmtCommandError::NoClass) => {
+        Err(VmtCommandError::NoClass(report)) => {
+            import_warnings(&imports);
+            warn("relocations", report.relocations, &report.relocation_issues);
             eprintln!("bpl-xref: no class with that name (run without CLASS to list them)");
             Ok(ExitCode::FAILURE)
         }
@@ -493,14 +507,46 @@ fn run_enum(path: &Path, types: &[String]) -> Result<ExitCode, String> {
     let result = enum_command(&mut out, &image, &imports, types, &mut budget);
     out.flush().map_err(|err| err.to_string())?;
     match result {
-        Ok(()) => Ok(ExitCode::SUCCESS),
-        Err(EnumCommandError::NoTypes) => {
+        Ok(report) => {
+            import_warnings(&imports);
+            enum_warnings(&report);
+            Ok(ExitCode::SUCCESS)
+        }
+        Err(EnumCommandError::NoTypes(report)) => {
+            import_warnings(&imports);
+            enum_warnings(&report);
             eprintln!(
                 "bpl-xref: no enumerated type with that name (the name is matched whole or as the part after the class, any case)"
             );
             Ok(ExitCode::FAILURE)
         }
         Err(EnumCommandError::Error(err)) => Err(err.to_string()),
+    }
+}
+
+fn import_warnings(imports: &ImportTable) {
+    let issues = imports.status().issues().collect::<Vec<_>>();
+    warn("imports", imports.status().state(), &issues);
+}
+
+fn enum_warnings(report: &bpl_xref::EnumReport) {
+    if report.ambiguous > 0 {
+        eprintln!(
+            "bpl-xref: enum: {} structures map to more than one RVA and were skipped",
+            report.ambiguous
+        );
+    }
+    if report.unmapped > 0 {
+        eprintln!(
+            "bpl-xref: enum: {} structures have no single mapped region and were skipped",
+            report.unmapped
+        );
+    }
+    if report.unrecovered > 0 {
+        eprintln!(
+            "bpl-xref: enum: {} structures have no recoverable names or base type",
+            report.unrecovered
+        );
     }
 }
 

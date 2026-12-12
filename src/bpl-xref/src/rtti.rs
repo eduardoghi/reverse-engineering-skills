@@ -11,8 +11,8 @@ use memchr::memchr_iter;
 use object::pe;
 
 use crate::strings::{budgeted_sort, decode_cp1252, in_code};
-use crate::symbols::{ImportTable, ImportTarget, Relocations};
-use crate::{AddressRegion, Budget, FileOffset, PeView, Result, Va};
+use crate::symbols::{ImportTable, ImportTarget, Relocations, TableIssue, TableState};
+use crate::{Budget, Error, FileOffset, PeView, Result, Rva, Va};
 
 const TK_ENUMERATION: u8 = 3;
 const MAX_ENUM_VALUES: i64 = 4096;
@@ -110,40 +110,63 @@ pub enum Parent {
 
 pub type ImportedParent = (Vec<u8>, Vec<u8>);
 pub type Ancestry = (Vec<Va>, Option<ImportedParent>);
-type EnumBody = (Option<Vec<Vec<u8>>>, Option<String>);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CandidateSource {
+    Relocations,
+    AlignedDwords,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MethodTarget {
+    Code,
+    ImportSlot,
+    OutsideCode,
+}
 
 pub struct ClassIndex {
     layout: VmtLayout,
     classes: Vec<ClassEntry>,
     by_name: Vec<(Vec<u8>, u32)>,
     marks: Vec<u64>,
+    source: CandidateSource,
+    relocation_state: TableState,
+    relocation_issues: Vec<(TableIssue, u64)>,
 }
 
 impl ClassIndex {
     pub fn discover(image: &PeView<'_>, budget: &mut Budget) -> Result<Self> {
         let mut old = Vec::new();
         let mut modern = Vec::new();
-        // The reference treats a directory without an address, without a size or
-        // without file bytes as absent, even when the block walk would report
-        // damage. Mirror that before deciding the fallback.
-        let usable = match image.directory(pe::IMAGE_DIRECTORY_ENTRY_BASERELOC) {
-            Ok(Some(directory)) => {
-                directory.size != 0
-                    && table_offset(image, Va(image.image_base().0 + u64::from(directory.rva.0)))
-                        .is_some()
-            }
-            _ => false,
-        };
-        if usable {
-            Relocations::scan_highlow(image, budget, |budget, rva| {
-                let va = Va(image.image_base().0 + u64::from(rva.0));
-                let Some(value) = read_u32_at(image, va, budget)? else {
-                    return Ok(());
-                };
-                consider(image, va, value, &mut old, &mut modern, budget)
-            })?;
-        }
-        if !usable {
+        let (source, relocation_state, relocation_issues) =
+            match image.directory(pe::IMAGE_DIRECTORY_ENTRY_BASERELOC) {
+                Ok(None) => (
+                    CandidateSource::AlignedDwords,
+                    TableState::Absent,
+                    Vec::new(),
+                ),
+                Ok(Some(_)) => {
+                    let status = Relocations::scan_highlow(image, budget, |budget, rva| {
+                        let va = Va(image.image_base().0 + u64::from(rva.0));
+                        let Some(value) = read_u32_at(image, va, budget)? else {
+                            return Ok(());
+                        };
+                        consider(image, va, value, &mut old, &mut modern, budget)
+                    })?;
+                    let mut issues = Vec::new();
+                    for issue in status.issues() {
+                        budget.push(&mut issues, issue)?;
+                    }
+                    (CandidateSource::Relocations, status.state(), issues)
+                }
+                Err(Error::Malformed(_)) => {
+                    let mut issues = Vec::new();
+                    budget.push(&mut issues, (TableIssue::Directory, 1))?;
+                    (CandidateSource::Relocations, TableState::Invalid, issues)
+                }
+                Err(err) => return Err(err),
+            };
+        if source == CandidateSource::AlignedDwords {
             let data = image.data();
             for section in image.sections() {
                 if section.raw_size == 0 {
@@ -183,6 +206,7 @@ impl ClassIndex {
             budget.work(name.len() as u64)?;
             budget.reserve(name.len() as u64)?;
             let lower_name = name.to_ascii_lowercase();
+            budget.work(lower_name.len() as u64)?;
             budget.reserve(lower_name.len() as u64)?;
             classes.push(ClassEntry {
                 vmt,
@@ -212,7 +236,22 @@ impl ClassIndex {
             classes,
             by_name,
             marks,
+            source,
+            relocation_state,
+            relocation_issues,
         })
+    }
+
+    pub fn source(&self) -> CandidateSource {
+        self.source
+    }
+
+    pub fn relocation_state(&self) -> TableState {
+        self.relocation_state
+    }
+
+    pub fn relocation_issues(&self) -> &[(TableIssue, u64)] {
+        &self.relocation_issues
     }
 
     pub fn layout(&self) -> VmtLayout {
@@ -237,17 +276,25 @@ impl ClassIndex {
 
     pub fn find(&self, name: &str, budget: &mut Budget) -> Result<Vec<&ClassEntry>> {
         let lower = ascii_lowercase(name, budget)?;
-        let lookup = u64::from((self.by_name.len().max(1) as u64).ilog2() + 1);
-        budget.work(lookup)?;
-        let start = self
-            .by_name
-            .partition_point(|(key, _)| key.as_slice() < lower.as_slice());
+        let mut low = 0usize;
+        let mut high = self.by_name.len();
+        while low < high {
+            let middle = low + (high - low) / 2;
+            let key = &self.by_name[middle].0;
+            budget.work((key.len().min(lower.len()) + 1) as u64)?;
+            if key.as_slice() < lower.as_slice() {
+                low = middle + 1;
+            } else {
+                high = middle;
+            }
+        }
         let mut found = Vec::new();
-        for &(ref key, index) in &self.by_name[start..] {
+        for &(ref key, index) in &self.by_name[low..] {
             budget.work((key.len().min(lower.len()) + 1) as u64)?;
             if key.as_slice() != lower.as_slice() {
                 break;
             }
+            budget.work(1)?;
             budget.push(&mut found, &self.classes[index as usize])?;
         }
         Ok(found)
@@ -298,7 +345,8 @@ impl ClassIndex {
         let mut imported = None;
         while let Some(va) = current {
             budget.work(1)?;
-            budget.reserve(size_of::<Va>() as u64)?;
+            budget.reserve((size_of::<u64>() * 2 + 16) as u64)?;
+            seen.try_reserve(1).map_err(|_| Error::Allocation)?;
             if !seen.insert(va.0) {
                 break;
             }
@@ -328,37 +376,38 @@ impl ClassIndex {
         let Some(table) = field_u32(image, vmt, offsets.methods, budget)? else {
             return Ok(Vec::new());
         };
-        let Some(offset) = table_offset(image, Va(u64::from(table))) else {
+        if table == 0 {
+            return Ok(Vec::new());
+        }
+        let table = Va(u64::from(table));
+        let Some(count_bytes) = read_span(image, table, 2, budget)? else {
             return Ok(Vec::new());
         };
-        let data = image.data();
-        let Some(count_bytes) = data.get(offset..offset + 2) else {
-            return Ok(Vec::new());
-        };
-        budget.work(2)?;
         let count = u16::from_le_bytes([count_bytes[0], count_bytes[1]]);
         let mut methods = Vec::new();
-        let mut position = offset + 2;
+        let mut position = table.0.checked_add(2);
         for _ in 0..count {
-            let Some(head) = position.checked_add(7) else {
+            let Some(at) = position else {
                 break;
             };
-            if head > data.len() {
+            let Some(header) = read_span(image, Va(at), 7, budget)? else {
+                break;
+            };
+            let size = u16::from_le_bytes([header[0], header[1]]);
+            let name_length = header[6] as usize;
+            let Some(needed) = 7usize.checked_add(name_length) else {
+                break;
+            };
+            if (size as usize) < needed {
                 break;
             }
-            budget.work(7)?;
-            let size = u16::from_le_bytes([data[position], data[position + 1]]);
-            let code = u32::from_le_bytes([
-                data[position + 2],
-                data[position + 3],
-                data[position + 4],
-                data[position + 5],
-            ]);
-            let length = data[position + 6] as usize;
-            let end = head.saturating_add(length).min(data.len());
-            budget.work(end.saturating_sub(head) as u64)?;
-            budget.reserve(end.saturating_sub(head) as u64)?;
-            let name = data[head..end].to_vec();
+            let Some(record) = read_span(image, Va(at), size as usize, budget)? else {
+                break;
+            };
+            let code = u32::from_le_bytes([record[2], record[3], record[4], record[5]]);
+            budget.work(name_length as u64)?;
+            budget.reserve(name_length as u64)?;
+            let name = record[7..needed].to_vec();
             budget.push(
                 &mut methods,
                 PublishedMethod {
@@ -366,10 +415,7 @@ impl ClassIndex {
                     code: Va(u64::from(code)),
                 },
             )?;
-            if size < 7 {
-                break;
-            }
-            position = position.saturating_add(size as usize);
+            position = at.checked_add(size as u64);
         }
         Ok(methods)
     }
@@ -385,59 +431,60 @@ impl ClassIndex {
         let Some(table) = field_u32(image, vmt, offsets.fields, budget)? else {
             return Ok(Vec::new());
         };
-        let Some(offset) = table_offset(image, Va(u64::from(table))) else {
-            return Ok(Vec::new());
-        };
-        let data = image.data();
-        if offset.checked_add(6).is_none_or(|end| end > data.len()) {
+        if table == 0 {
             return Ok(Vec::new());
         }
-        budget.work(6)?;
-        let count = u16::from_le_bytes([data[offset], data[offset + 1]]);
-        let class_table = u32::from_le_bytes([
-            data[offset + 2],
-            data[offset + 3],
-            data[offset + 4],
-            data[offset + 5],
-        ]);
+        let table = Va(u64::from(table));
+        let Some(header) = read_span(image, table, 6, budget)? else {
+            return Ok(Vec::new());
+        };
+        let count = u16::from_le_bytes([header[0], header[1]]);
+        let class_table = u32::from_le_bytes([header[2], header[3], header[4], header[5]]);
         let mut types = Vec::new();
-        if let Some(table) = table_offset(image, Va(u64::from(class_table)))
-            && let Some(count_bytes) = data.get(table..table + 2)
-        {
-            budget.work(2)?;
-            let count = u16::from_le_bytes([count_bytes[0], count_bytes[1]]) as usize;
-            let raw = data
-                .get(table + 2..table + 2 + 4 * count)
-                .unwrap_or(&data[table + 2..]);
-            budget.work((raw.len() / 4 * 4) as u64)?;
-            for raw in raw.as_chunks::<4>().0 {
-                let cell = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
-                let name = class_name_in(self, image, imports, Va(u64::from(cell)), budget)?;
-                budget.push(&mut types, name)?;
+        if class_table != 0 {
+            let class_table = Va(u64::from(class_table));
+            if let Some(count_bytes) = read_span(image, class_table, 2, budget)? {
+                let type_count = u16::from_le_bytes([count_bytes[0], count_bytes[1]]) as usize;
+                if let Some(total) = type_count
+                    .checked_mul(4)
+                    .and_then(|value| value.checked_add(2))
+                    && let Some(raw) = read_span(image, class_table, total, budget)?
+                {
+                    for raw in raw[2..].as_chunks::<4>().0 {
+                        let cell = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+                        let name =
+                            class_name_in(self, image, imports, Va(u64::from(cell)), budget)?;
+                        budget.push(&mut types, name)?;
+                    }
+                }
             }
         }
         let mut fields = Vec::new();
-        let mut position = offset + 6;
+        let mut position = table.0.checked_add(6);
         for _ in 0..count {
-            let Some(head) = position.checked_add(7) else {
+            let Some(at) = position else {
                 break;
             };
-            if head > data.len() {
+            let Some(field_header) = read_span(image, Va(at), 7, budget)? else {
                 break;
-            }
-            budget.work(7)?;
+            };
             let field_offset = u32::from_le_bytes([
-                data[position],
-                data[position + 1],
-                data[position + 2],
-                data[position + 3],
+                field_header[0],
+                field_header[1],
+                field_header[2],
+                field_header[3],
             ]);
-            let index = u16::from_le_bytes([data[position + 4], data[position + 5]]) as usize;
-            let length = data[position + 6] as usize;
-            let end = head.saturating_add(length).min(data.len());
-            budget.work(end.saturating_sub(head) as u64)?;
-            budget.reserve(end.saturating_sub(head) as u64)?;
-            let name = data[head..end].to_vec();
+            let index = u16::from_le_bytes([field_header[4], field_header[5]]) as usize;
+            let name_length = field_header[6] as usize;
+            let Some(needed) = 7usize.checked_add(name_length) else {
+                break;
+            };
+            let Some(record) = read_span(image, Va(at), needed, budget)? else {
+                break;
+            };
+            budget.work(name_length as u64)?;
+            budget.reserve(name_length as u64)?;
+            let name = record[7..needed].to_vec();
             let class = match types.get(index) {
                 Some(name) => {
                     budget.work(name.len() as u64)?;
@@ -454,7 +501,7 @@ impl ClassIndex {
                     class,
                 },
             )?;
-            position = position.saturating_add(7 + length);
+            position = at.checked_add(needed as u64);
         }
         Ok(fields)
     }
@@ -491,6 +538,9 @@ impl ClassIndex {
         let Some(slot) = vmt.0.checked_add_signed(i64::from(offset)) else {
             return Ok(None);
         };
+        if !same_region(image, vmt, Va(slot)) {
+            return Ok(None);
+        }
         let Some(target) = read_u32_at(image, Va(slot), budget)? else {
             return Ok(None);
         };
@@ -529,13 +579,27 @@ impl ClassIndex {
 }
 
 #[derive(Clone, Debug)]
+pub enum EnumValues {
+    Names(Vec<Vec<u8>>),
+    Subrange(String),
+    Unrecovered,
+}
+
+#[derive(Clone, Debug)]
 pub struct EnumeratedType {
     pub va: Va,
     pub name: Vec<u8>,
     pub low: i64,
     pub high: i64,
-    pub values: Option<Vec<Vec<u8>>>,
-    pub base: Option<String>,
+    pub values: EnumValues,
+}
+
+#[derive(Debug, Default)]
+pub struct EnumScan {
+    pub types: Vec<Vec<EnumeratedType>>,
+    pub ambiguous: u64,
+    pub unmapped: u64,
+    pub unrecovered: u64,
 }
 
 pub fn enumerated_types(
@@ -543,11 +607,11 @@ pub fn enumerated_types(
     imports: &ImportTable<'_>,
     queries: &[Option<Vec<u8>>],
     budget: &mut Budget,
-) -> Result<Vec<Vec<EnumeratedType>>> {
-    let mut found: Vec<Vec<EnumeratedType>> = Vec::new();
-    budget.allocate(&mut found, queries.len())?;
+) -> Result<EnumScan> {
+    let mut scan = EnumScan::default();
+    budget.allocate(&mut scan.types, queries.len())?;
     for _ in 0..queries.len() {
-        found.push(Vec::new());
+        scan.types.push(Vec::new());
     }
     let data = image.data();
     budget.work(data.len() as u64)?;
@@ -594,111 +658,183 @@ pub fn enumerated_types(
         if matches.is_empty() {
             continue;
         }
-        let Some(va) = va_at_offset(image, position as u64, budget)? else {
+        let count = difference as usize + 1;
+        let (values_complete, values_end) = scan_enum_values(data, after, count, budget)?;
+        let total_length = if values_complete {
+            values_end - position
+        } else {
+            after - position
+        };
+        let Ok(total_length) = u32::try_from(total_length) else {
             continue;
         };
-        let (values, base) = read_enum_body(image, imports, data, end, difference, budget)?;
-        let count = difference as usize + 1;
-        for index in matches {
-            let mut names = Vec::new();
-            if let Some(values) = &values {
-                budget.allocate(&mut names, values.len())?;
-                for value in values {
-                    budget.work(value.len() as u64)?;
-                    budget.reserve(value.len() as u64)?;
-                    names.push(value.clone());
+        let rva = match mapping_for_offset(image, position as u64, budget)? {
+            OffsetMapping::Single(rva) => rva,
+            OffsetMapping::Ambiguous => {
+                scan.ambiguous = scan.ambiguous.saturating_add(1);
+                continue;
+            }
+            OffsetMapping::Unmapped => {
+                scan.unmapped = scan.unmapped.saturating_add(1);
+                continue;
+            }
+        };
+        let span = match image.read(rva, total_length, budget) {
+            Ok(span) => span,
+            Err(Error::Malformed(_)) => {
+                scan.unmapped = scan.unmapped.saturating_add(1);
+                continue;
+            }
+            Err(err) => return Err(err),
+        };
+        let Some(va) = image.rva_to_va(rva) else {
+            scan.unmapped = scan.unmapped.saturating_add(1);
+            continue;
+        };
+        let values = if values_complete {
+            EnumValues::Names(enum_value_names(span, after - position, count, budget)?)
+        } else {
+            match enum_base(image, imports, span, end - position, va, budget)? {
+                Some(base) => EnumValues::Subrange(base),
+                None => {
+                    scan.unrecovered = scan.unrecovered.saturating_add(1);
+                    EnumValues::Unrecovered
                 }
             }
+        };
+        for index in matches {
+            budget.work(name.len() as u64)?;
+            budget.reserve(name.len() as u64)?;
             let item = EnumeratedType {
                 va,
                 name: name.to_vec(),
                 low: i64::from(low),
                 high: i64::from(high),
-                values: values.as_ref().map(|_| names),
-                base: base.clone(),
+                values: clone_enum_values(&values, budget)?,
             };
-            budget.work((name.len() + count) as u64)?;
-            budget.push(&mut found[index], item)?;
+            budget.work(1)?;
+            budget.push(&mut scan.types[index], item)?;
         }
     }
-    Ok(found)
+    Ok(scan)
 }
 
-fn read_enum_body(
-    image: &PeView<'_>,
-    imports: &ImportTable<'_>,
+fn scan_enum_values(
     data: &[u8],
-    end: usize,
-    difference: i64,
+    start: usize,
+    count: usize,
     budget: &mut Budget,
-) -> Result<EnumBody> {
-    let mut values = Vec::new();
-    let mut position = end + 13;
-    let count = difference as usize + 1;
-    let mut complete = true;
+) -> Result<(bool, usize)> {
+    let mut position = start;
     for _ in 0..count {
         let Some(&length) = data.get(position) else {
-            complete = false;
-            break;
+            return Ok((false, start));
         };
-        let start = position + 1;
-        let Some(value_end) = start.checked_add(length as usize) else {
-            complete = false;
-            break;
+        let Some(end) = position.checked_add(1 + length as usize) else {
+            return Ok((false, start));
         };
-        let Some(name) = data.get(start..value_end) else {
-            complete = false;
-            break;
+        let Some(name) = data.get(position + 1..end) else {
+            return Ok((false, start));
         };
         budget.work(length as u64 + 1)?;
         if length == 0 || !identifier(name) {
-            complete = false;
-            break;
+            return Ok((false, start));
         }
+        position = end;
+    }
+    Ok((true, position))
+}
+
+fn enum_value_names(
+    span: &[u8],
+    start: usize,
+    count: usize,
+    budget: &mut Budget,
+) -> Result<Vec<Vec<u8>>> {
+    let mut values = Vec::new();
+    let mut position = start;
+    for _ in 0..count {
+        let length = span[position] as usize;
+        let start = position + 1;
+        let end = start + length;
+        budget.work(length as u64)?;
         budget.reserve(length as u64)?;
-        budget.push(&mut values, name.to_vec())?;
-        position = value_end;
+        budget.push(&mut values, span[start..end].to_vec())?;
+        position = end;
     }
-    if complete && values.len() == count {
-        return Ok((Some(values), None));
-    }
-    let cell = u32::from_le_bytes([
-        data[end + 9],
-        data[end + 10],
-        data[end + 11],
-        data[end + 12],
-    ]);
-    let base = enum_base(image, imports, Va(u64::from(cell)), budget)?;
-    Ok((None, base))
+    Ok(values)
+}
+
+fn clone_enum_values(values: &EnumValues, budget: &mut Budget) -> Result<EnumValues> {
+    Ok(match values {
+        EnumValues::Names(names) => {
+            let mut cloned = Vec::new();
+            budget.allocate(&mut cloned, names.len())?;
+            for name in names {
+                budget.work(name.len() as u64)?;
+                budget.reserve(name.len() as u64)?;
+                cloned.push(name.clone());
+            }
+            EnumValues::Names(cloned)
+        }
+        EnumValues::Subrange(base) => {
+            budget.work(base.len() as u64)?;
+            budget.reserve(base.len() as u64)?;
+            EnumValues::Subrange(base.clone())
+        }
+        EnumValues::Unrecovered => EnumValues::Unrecovered,
+    })
 }
 
 fn enum_base(
     image: &PeView<'_>,
     imports: &ImportTable<'_>,
-    cell: Va,
+    span: &[u8],
+    end: usize,
+    candidate: Va,
     budget: &mut Budget,
 ) -> Result<Option<String>> {
+    let cell = u32::from_le_bytes([
+        span[end + 9],
+        span[end + 10],
+        span[end + 11],
+        span[end + 12],
+    ]);
+    let cell = Va(u64::from(cell));
     if let Some((_, name)) = import_at(image, imports, cell, budget)? {
-        return Ok(Some(latin1_string(&name)));
+        return Ok(Some(latin1_string(&name, budget)?));
     }
     let Some(target) = read_u32_at(image, cell, budget)? else {
         return Ok(None);
     };
-    let Some(offset) = table_offset(image, Va(u64::from(target))) else {
-        return Ok(None);
-    };
-    let data = image.data();
-    if data.get(offset) != Some(&TK_ENUMERATION) {
+    let target = Va(u64::from(target));
+    if target == candidate {
         return Ok(None);
     }
-    let Some(&length) = data.get(offset + 1) else {
+    let Some(bytes) = read_span(image, target, 2, budget)? else {
         return Ok(None);
     };
-    let Some(raw) = data.get(offset + 2..offset + 2 + length as usize) else {
+    if bytes[0] != TK_ENUMERATION {
+        return Ok(None);
+    }
+    let length = bytes[1] as usize;
+    if length == 0 {
+        return Ok(None);
+    }
+    let Some(total) = 2usize
+        .checked_add(length)
+        .and_then(|value| value.checked_add(13))
+    else {
         return Ok(None);
     };
-    budget.work(raw.len() as u64)?;
-    Ok(Some(decode_cp1252(raw)))
+    let Some(header) = read_span(image, target, total, budget)? else {
+        return Ok(None);
+    };
+    let name = &header[2..2 + length];
+    if !qualified(name) {
+        return Ok(None);
+    }
+    Ok(Some(decode_cp1252(name)))
 }
 
 fn consider(
@@ -714,16 +850,52 @@ fn consider(
     }
     let vmt = Va(u64::from(value));
     if va.0.checked_add(0x4C) == Some(vmt.0)
+        && vmt_header_valid(image, vmt, DELPHI_2_TO_2007, budget)?
         && let Some(name) = class_name_at(image, vmt, DELPHI_2_TO_2007.name, budget)?
     {
         budget.push(old, (vmt, name))?;
     }
     if va.0.checked_add(0x58) == Some(vmt.0)
+        && vmt_header_valid(image, vmt, DELPHI_2009_OR_LATER, budget)?
         && let Some(name) = class_name_at(image, vmt, DELPHI_2009_OR_LATER.name, budget)?
     {
         budget.push(modern, (vmt, name))?;
     }
     Ok(())
+}
+
+fn vmt_header_valid(
+    image: &PeView<'_>,
+    vmt: Va,
+    offsets: Offsets,
+    budget: &mut Budget,
+) -> Result<bool> {
+    let Some(start) = vmt.0.checked_add_signed(i64::from(offsets.self_)) else {
+        return Ok(false);
+    };
+    let Some(length) = offsets
+        .parent
+        .checked_sub(offsets.self_)
+        .and_then(|value| value.checked_add(4))
+        .and_then(|value| usize::try_from(value).ok())
+    else {
+        return Ok(false);
+    };
+    Ok(read_span(image, Va(start), length, budget)?.is_some())
+}
+
+fn same_region(image: &PeView<'_>, left: Va, right: Va) -> bool {
+    let Some(left_rva) = image.va_to_rva(left) else {
+        return false;
+    };
+    let Some(right_rva) = image.va_to_rva(right) else {
+        return false;
+    };
+    match (image.section_at(left_rva), image.section_at(right_rva)) {
+        (Some(a), Some(b)) => a.rva == b.rva,
+        (None, None) => true,
+        _ => false,
+    }
 }
 
 fn class_name_at(
@@ -745,25 +917,29 @@ fn ident_at(image: &PeView<'_>, va: Va, budget: &mut Budget) -> Result<Option<Ve
     if va.0 == 0 {
         return Ok(None);
     }
-    let Some(&length) = read_bytes_at(image, va, 1, budget)?.and_then(|raw| raw.first()) else {
+    let Some(header) = read_span(image, va, 1, budget)? else {
         return Ok(None);
     };
+    let length = header[0] as usize;
     if length == 0 {
         return Ok(None);
     }
-    let Some(raw) = read_bytes_at(image, Va(va.0 + 1), length as usize, budget)? else {
+    let Some(raw) = read_span(image, va, 1 + length, budget)? else {
         return Ok(None);
     };
-    if !raw.iter().all(|&byte| (0x21..=0x7E).contains(&byte)) {
+    let name = &raw[1..];
+    if name.len() != length || !name.iter().all(|&byte| (0x21..=0x7E).contains(&byte)) {
         return Ok(None);
     }
-    budget.reserve(raw.len() as u64)?;
-    Ok(Some(raw.to_vec()))
+    budget.work(name.len() as u64)?;
+    budget.reserve(name.len() as u64)?;
+    Ok(Some(name.to_vec()))
 }
 
 fn sort_candidates(candidates: &mut Vec<(Va, Vec<u8>)>, budget: &mut Budget) -> Result<()> {
     budget.sort(candidates.len())?;
     candidates.sort_unstable_by_key(|left| left.0);
+    budget.work(candidates.len() as u64)?;
     let mut last: Option<Va> = None;
     candidates.retain(|(vmt, _)| {
         if last == Some(*vmt) {
@@ -788,39 +964,38 @@ fn read_interfaces(
     if table == 0 {
         return Ok(Vec::new());
     }
-    let Some(count) = read_u32_at(image, Va(u64::from(table)), budget)? else {
+    let table = Va(u64::from(table));
+    let Some(count) = read_u32_at(image, table, budget)? else {
         return Ok(Vec::new());
     };
     if count == 0 || count >= MAX_INTERFACE_ENTRIES {
         return Ok(Vec::new());
     }
+    let Some(total) = (count as usize)
+        .checked_mul(28)
+        .and_then(|value| value.checked_add(4))
+    else {
+        return Ok(Vec::new());
+    };
+    let Some(raw) = read_span(image, table, total, budget)? else {
+        return Ok(Vec::new());
+    };
     let mut entries = Vec::new();
     budget.allocate(&mut entries, count as usize)?;
-    for index in 0..count {
-        let Some(entry) = u64::from(table)
-            .checked_add(4)
-            .and_then(|base| base.checked_add(u64::from(index) * 28))
-        else {
-            break;
-        };
-        let Some(vtable) = read_u32_at(image, Va(entry + 16), budget)? else {
-            continue;
-        };
+    for entry in raw[4..].as_chunks::<28>().0 {
+        let vtable = u32::from_le_bytes([entry[16], entry[17], entry[18], entry[19]]);
         if vtable == 0 {
             continue;
         }
-        let guid = read_bytes_at(image, Va(entry), 16, budget)?.map(|raw| {
-            let mut guid = [0u8; 16];
-            guid.copy_from_slice(raw);
-            guid
-        });
-        let flags = read_u32_at(image, Va(entry + 20), budget)?;
+        let mut guid = [0u8; 16];
+        guid.copy_from_slice(&entry[..16]);
+        let flags = u32::from_le_bytes([entry[20], entry[21], entry[22], entry[23]]);
         budget.push(
             &mut entries,
             InterfaceEntry {
-                guid,
+                guid: Some(guid),
                 vtable: Va(u64::from(vtable)),
-                flags,
+                flags: Some(flags),
             },
         )?;
     }
@@ -865,7 +1040,10 @@ fn class_name_in(
     budget: &mut Budget,
 ) -> Result<Vec<u8>> {
     if let Some((_, name)) = import_at(image, imports, cell, budget)? {
-        return Ok(imported_class(&name));
+        let name = imported_class(&name);
+        budget.work(name.len() as u64)?;
+        budget.reserve(name.len() as u64)?;
+        return Ok(name.to_vec());
     }
     let Some(value) = read_u32_at(image, cell, budget)? else {
         return Ok(b"?".to_vec());
@@ -911,15 +1089,23 @@ fn import_name(target: ImportTarget<'_>, budget: &mut Budget) -> Result<Vec<u8>>
     }
 }
 
-pub(crate) fn imported_class(name: &[u8]) -> Vec<u8> {
+pub(crate) fn imported_class(name: &[u8]) -> &[u8] {
     if name.len() >= 3 && name.first() == Some(&b'@') && name.last() == Some(&b'@') {
         let inner = &name[1..name.len() - 1];
-        let parts = inner.split(|&byte| byte == b'@').collect::<Vec<_>>();
-        if parts.len() >= 2 && parts.iter().all(|part| !part.is_empty()) {
-            return parts[parts.len() - 1].to_vec();
+        let mut segments = 0usize;
+        for part in inner.split(|&byte| byte == b'@') {
+            if part.is_empty() {
+                return name;
+            }
+            segments += 1;
+        }
+        if segments >= 2
+            && let Some(position) = inner.iter().rposition(|&byte| byte == b'@')
+        {
+            return &inner[position + 1..];
         }
     }
-    name.to_vec()
+    name
 }
 
 fn field_u32(image: &PeView<'_>, vmt: Va, offset: i32, budget: &mut Budget) -> Result<Option<u32>> {
@@ -930,53 +1116,74 @@ fn field_u32(image: &PeView<'_>, vmt: Va, offset: i32, budget: &mut Budget) -> R
 }
 
 fn read_u32_at(image: &PeView<'_>, va: Va, budget: &mut Budget) -> Result<Option<u32>> {
-    let Some(raw) = read_bytes_at(image, va, 4, budget)? else {
+    let Some(raw) = read_span(image, va, 4, budget)? else {
         return Ok(None);
     };
     Ok(Some(u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]])))
 }
 
-fn read_bytes_at<'a>(
+fn read_span<'a>(
     image: &PeView<'a>,
     va: Va,
     length: usize,
     budget: &mut Budget,
 ) -> Result<Option<&'a [u8]>> {
-    let Some(offset) = table_offset(image, va) else {
+    let Some(rva) = image.va_to_rva(va) else {
         return Ok(None);
     };
-    let data = image.data();
-    let Some(end) = offset.checked_add(length) else {
+    let Ok(length) = u32::try_from(length) else {
         return Ok(None);
     };
-    let Some(raw) = data.get(offset..end) else {
-        return Ok(None);
-    };
-    budget.work(length as u64)?;
-    Ok(Some(raw))
+    match image.read(rva, length, budget) {
+        Ok(raw) => Ok(Some(raw)),
+        Err(Error::Malformed(_)) => Ok(None),
+        Err(err) => Err(err),
+    }
 }
 
-fn table_offset(image: &PeView<'_>, va: Va) -> Option<usize> {
-    let rva = image.va_to_rva(va)?;
-    let offset = match image.region(rva)? {
-        AddressRegion::File { offset, .. }
-        | AddressRegion::Padding {
-            offset: Some(offset),
-            ..
-        } => offset,
-        _ => return None,
-    };
-    usize::try_from(offset.0).ok()
+enum OffsetMapping {
+    Single(Rva),
+    Ambiguous,
+    Unmapped,
 }
 
-fn va_at_offset(image: &PeView<'_>, offset: u64, budget: &mut Budget) -> Result<Option<Va>> {
-    let mut result = None;
+fn mapping_for_offset(
+    image: &PeView<'_>,
+    offset: u64,
+    budget: &mut Budget,
+) -> Result<OffsetMapping> {
+    let mut first = None;
+    let mut multiple = false;
     image.visit_offset_rvas(FileOffset(offset), budget, |rva| {
-        if result.is_none() {
-            result = image.rva_to_va(rva);
+        if first.is_none() {
+            first = Some(rva);
+        } else {
+            multiple = true;
         }
     })?;
-    Ok(result)
+    Ok(match (first, multiple) {
+        (None, _) => OffsetMapping::Unmapped,
+        (Some(_), true) => OffsetMapping::Ambiguous,
+        (Some(rva), false) => OffsetMapping::Single(rva),
+    })
+}
+
+pub(crate) fn method_target(
+    image: &PeView<'_>,
+    imports: &ImportTable<'_>,
+    target: Va,
+    budget: &mut Budget,
+) -> Result<MethodTarget> {
+    budget.work(1)?;
+    if in_code(image, target) {
+        return Ok(MethodTarget::Code);
+    }
+    if let Some(rva) = image.va_to_rva(target)
+        && imports.by_slot(rva).is_some()
+    {
+        return Ok(MethodTarget::ImportSlot);
+    }
+    Ok(MethodTarget::OutsideCode)
 }
 
 fn ascii_lowercase(text: &str, budget: &mut Budget) -> Result<Vec<u8>> {
@@ -985,8 +1192,10 @@ fn ascii_lowercase(text: &str, budget: &mut Budget) -> Result<Vec<u8>> {
     Ok(text.bytes().map(|byte| byte.to_ascii_lowercase()).collect())
 }
 
-fn latin1_string(bytes: &[u8]) -> String {
-    bytes.iter().map(|&byte| char::from(byte)).collect()
+fn latin1_string(bytes: &[u8], budget: &mut Budget) -> Result<String> {
+    budget.work(bytes.len() as u64)?;
+    budget.reserve((bytes.len() as u64).saturating_mul(2))?;
+    Ok(bytes.iter().map(|&byte| char::from(byte)).collect())
 }
 
 pub(crate) fn identifier(name: &[u8]) -> bool {

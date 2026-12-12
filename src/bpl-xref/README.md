@@ -101,23 +101,35 @@ classes wins, and a tie keeps the older layout, as the reference does.
 The class index stores the VMT, name and interface table entries once. Parent cells
 resolve either to another class in the image or to an import slot; the imported name
 is shortened only in the class listing, while the ancestry line keeps the full import
-name. Published method and field tables are read with explicit lengths and stay
-within the file bytes. Fields resolve their class through the class cell table,
-including imported classes. The structure marks built from class cells, VMT header
-pointers and interface method tables bound virtual slots and published tables, so a
-slot past the next structure is not reported.
+name. Published method and field tables are read with explicit lengths. Every compound
+record, including its header and name, must fit in one file-backed mapped region.
+Fields resolve their class through the class cell table, including imported classes.
+The structure marks built from class cells, VMT header pointers and interface method
+tables bound virtual slots and published tables, so a slot past the next structure is
+not reported.
+
+The relocation state is kept in the index. An absent directory allows the aligned
+dword fallback. A present directory, even one that is damaged or has no readable
+bytes, is never silently replaced by that fallback. Partial relocations only expose
+validated records, and `vmt` reports the state and issue counts on stderr. Candidates
+also record whether they came from relocations or from the dword scan.
 
 `enum` scans the file once for `tkEnumeration` type infos and matches each requested
 name whole or as the part after a class qualifier, case-insensitively. It validates
 the ShortString length, the OrdType bytes, the value range and every value name, and
-resolves a subrange base through a local cell or an import slot. A candidate whose
-file offset has no mapped RVA is skipped, avoiding the Python traceback on overlay
-data.
+resolves a subrange base through a local cell or an import slot. A complete names
+table and a validated base stay distinct from a structure whose names or base could
+not be recovered. The output labels the last case instead of claiming a subrange.
+A file offset that maps to more than one RVA is reported as ambiguous and skipped.
+The whole record must fit in one mapped region; overlay candidates without an RVA are
+reported and skipped, avoiding the Python traceback.
 
-`vmt` and `enum` reject PE32+ images, keep the Python exit codes for absent classes
-and types, and escape names from the file before writing. Virtual slot and interface
-metadata are exposed through `ClassIndex` for the later `vcall` stage; call resolution
-is not implemented here.
+`vmt --names` only exports published methods whose address is direct code. Import
+slots and addresses outside executable sections are counted and reported on stderr,
+not sent to Ghidra. `vmt` and `enum` reject PE32+ images, keep the Python exit codes
+for absent classes and types, and escape names from the file before writing. Virtual
+slot and interface metadata are exposed through `ClassIndex` for the later `vcall`
+stage; call resolution is not implemented here.
 
 ## Reading policy
 

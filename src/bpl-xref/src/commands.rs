@@ -1,10 +1,14 @@
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
+use std::mem::size_of;
 
 use memchr::{memchr_iter, memmem};
 
 use crate::dfm::{json_form, list_line, read_forms, text_lines};
-use crate::rtti::{ClassIndex, Parent, enumerated_types, identifier, imported_class};
+use crate::rtti::{
+    ClassIndex, EnumScan, EnumValues, MethodTarget, Parent, PublishedMethod, enumerated_types,
+    identifier, imported_class, method_target,
+};
 use crate::strings::{
     CatalogLiteral, StringCatalog, all_literals, budgeted_sort, catalog, export_name,
     for_each_section_bytes, in_code, literal_catalog_at, pchar_catalog_at, repr_with_budget,
@@ -87,10 +91,27 @@ impl From<Error> for CommandError {
 }
 
 #[derive(Debug)]
+pub struct VmtReport {
+    pub relocations: TableState,
+    pub relocation_issues: Vec<(TableIssue, u64)>,
+    pub skipped_methods: u64,
+}
+
+impl Default for VmtReport {
+    fn default() -> Self {
+        Self {
+            relocations: TableState::Absent,
+            relocation_issues: Vec::new(),
+            skipped_methods: 0,
+        }
+    }
+}
+
+#[derive(Debug)]
 pub enum VmtCommandError {
     Error(Error),
-    NoClasses,
-    NoClass,
+    NoClasses(VmtReport),
+    NoClass(VmtReport),
 }
 
 impl From<Error> for VmtCommandError {
@@ -99,10 +120,17 @@ impl From<Error> for VmtCommandError {
     }
 }
 
+#[derive(Debug, Default)]
+pub struct EnumReport {
+    pub ambiguous: u64,
+    pub unmapped: u64,
+    pub unrecovered: u64,
+}
+
 #[derive(Debug)]
 pub enum EnumCommandError {
     Error(Error),
-    NoTypes,
+    NoTypes(EnumReport),
 }
 
 impl From<Error> for EnumCommandError {
@@ -1201,28 +1229,55 @@ fn read_u32_va(image: &PeView<'_>, va: Va, budget: &mut Budget) -> Result<Option
     }
 }
 
+fn vmt_report(index: &ClassIndex, budget: &mut Budget) -> Result<VmtReport> {
+    let mut issues = Vec::new();
+    for &(issue, count) in index.relocation_issues() {
+        budget.push(&mut issues, (issue, count))?;
+    }
+    Ok(VmtReport {
+        relocations: index.relocation_state(),
+        relocation_issues: issues,
+        skipped_methods: 0,
+    })
+}
+
 pub fn run_vmt<W: Write>(
     out: &mut W,
     image: &PeView<'_>,
     imports: &ImportTable<'_>,
     options: &VmtOptions,
     budget: &mut Budget,
-) -> std::result::Result<(), VmtCommandError> {
+) -> std::result::Result<VmtReport, VmtCommandError> {
     let index = ClassIndex::discover(image, budget)?;
+    let mut report = vmt_report(&index, budget)?;
     if index.is_empty() {
-        return Err(VmtCommandError::NoClasses);
+        return Err(VmtCommandError::NoClasses(report));
     }
     if options.names {
-        return write_vmt_names(out, image, &index, options, budget);
+        let (skipped, matched) = write_vmt_names(out, image, imports, &index, options, budget)?;
+        report.skipped_methods = skipped;
+        if !matched {
+            return Err(VmtCommandError::NoClass(report));
+        }
+        return Ok(report);
     }
     if options.classes.is_empty() {
         for class in index.classes() {
             let base = match index.parent(image, imports, class.vmt, budget)? {
-                Parent::Local(vmt) => index
-                    .class(vmt)
-                    .map(|parent| parent.name.clone())
-                    .unwrap_or_else(|| b"-".to_vec()),
-                Parent::Imported { name, .. } => imported_class(&name),
+                Parent::Local(vmt) => match index.class(vmt) {
+                    Some(parent) => {
+                        budget.work(parent.name.len() as u64)?;
+                        budget.reserve(parent.name.len() as u64)?;
+                        parent.name.clone()
+                    }
+                    None => b"-".to_vec(),
+                },
+                Parent::Imported { name, .. } => {
+                    let name = imported_class(&name);
+                    budget.work(name.len() as u64)?;
+                    budget.reserve(name.len() as u64)?;
+                    name.to_vec()
+                }
                 Parent::None => b"-".to_vec(),
             };
             let methods = index.published_methods(image, class.vmt, budget)?.len();
@@ -1240,7 +1295,7 @@ pub fn run_vmt<W: Write>(
             })?;
             write_line(out, budget, &line)?;
         }
-        return Ok(());
+        return Ok(report);
     }
 
     let mut matched = false;
@@ -1248,26 +1303,36 @@ pub fn run_vmt<W: Write>(
         for class in index.find(wanted, budget)? {
             matched = true;
             let (chain, imported) = index.ancestry(image, imports, class.vmt, budget)?;
-            let mut rendered = Vec::new();
+            let mut capacity = 0usize;
+            for &vmt in &chain {
+                if let Some(entry) = index.class(vmt) {
+                    capacity = capacity.saturating_add(entry.name.len()).saturating_add(3);
+                }
+            }
+            if let Some((module, name)) = &imported {
+                capacity = capacity
+                    .saturating_add(name.len())
+                    .saturating_add(module.len())
+                    .saturating_add(7);
+            }
+            budget.work(capacity as u64)?;
+            budget.reserve(capacity as u64)?;
+            let mut rendered = Vec::with_capacity(capacity);
             for &vmt in &chain {
                 if let Some(entry) = index.class(vmt) {
                     if !rendered.is_empty() {
                         rendered.extend_from_slice(b" < ");
                     }
-                    budget.work(entry.name.len() as u64)?;
-                    budget.reserve(entry.name.len() as u64)?;
                     rendered.extend_from_slice(&entry.name);
                 }
             }
-            if let Some((module, name)) = imported {
+            if let Some((module, name)) = &imported {
                 if !rendered.is_empty() {
                     rendered.extend_from_slice(b" < ");
                 }
-                budget.work((name.len() + module.len() + 4) as u64)?;
-                budget.reserve((name.len() + module.len() + 4) as u64)?;
-                rendered.extend_from_slice(&name);
+                rendered.extend_from_slice(name);
                 rendered.extend_from_slice(b" in ");
-                rendered.extend_from_slice(&module);
+                rendered.extend_from_slice(module);
             }
             let chain_text = budgeted_safe_bytes(&rendered, budget)?;
             let line = budgeted_format(budget, chain_text.len() + 16, || {
@@ -1283,6 +1348,7 @@ pub fn run_vmt<W: Write>(
                 if methods.is_empty() && fields.is_empty() {
                     continue;
                 }
+                budget.reserve(methods.len().saturating_mul(size_of::<PublishedMethod>()) as u64)?;
                 budget.sort(methods.len())?;
                 methods.sort_by_key(|method| method.code);
                 budgeted_sort(
@@ -1325,26 +1391,32 @@ pub fn run_vmt<W: Write>(
         }
     }
     if !matched {
-        return Err(VmtCommandError::NoClass);
+        return Err(VmtCommandError::NoClass(report));
     }
-    Ok(())
+    Ok(report)
 }
 
 fn write_vmt_names<W: Write>(
     out: &mut W,
     image: &PeView<'_>,
+    imports: &ImportTable<'_>,
     index: &ClassIndex,
     options: &VmtOptions,
     budget: &mut Budget,
-) -> std::result::Result<(), VmtCommandError> {
+) -> Result<(u64, bool)> {
     let mut wanted = Vec::new();
     for name in &options.classes {
+        budget.work(name.len() as u64)?;
+        budget.reserve(name.len() as u64)?;
         budget.push(&mut wanted, name.to_ascii_lowercase())?;
     }
     let mut lines = Vec::new();
     let mut matched = false;
+    let mut skipped = 0u64;
     for class in index.classes() {
         if !wanted.is_empty() {
+            budget.work(class.name.len() as u64)?;
+            budget.reserve(class.name.len() as u64)?;
             let lower = class.name.to_ascii_lowercase();
             budget.work(lower.len() as u64)?;
             if !wanted
@@ -1359,6 +1431,13 @@ fn write_vmt_names<W: Write>(
             if !identifier(&method.name) {
                 continue;
             }
+            if !matches!(
+                method_target(image, imports, method.code, budget)?,
+                MethodTarget::Code
+            ) {
+                skipped = skipped.saturating_add(1);
+                continue;
+            }
             let capacity = class.name.len() + method.name.len() + 1;
             budget.work(capacity as u64)?;
             budget.reserve(capacity as u64)?;
@@ -1370,7 +1449,7 @@ fn write_vmt_names<W: Write>(
         }
     }
     if !wanted.is_empty() && !matched {
-        return Err(VmtCommandError::NoClass);
+        return Ok((skipped, false));
     }
     budgeted_sort(
         &mut lines,
@@ -1385,7 +1464,7 @@ fn write_vmt_names<W: Write>(
         let line = budgeted_format(budget, name.len() + 16, || format!("0x{:08x} {name}", va.0))?;
         write_line(out, budget, &line)?;
     }
-    Ok(())
+    Ok((skipped, true))
 }
 
 pub fn run_enum<W: Write>(
@@ -1394,18 +1473,35 @@ pub fn run_enum<W: Write>(
     imports: &ImportTable<'_>,
     types: &[String],
     budget: &mut Budget,
-) -> std::result::Result<(), EnumCommandError> {
+) -> std::result::Result<EnumReport, EnumCommandError> {
     let mut queries = Vec::new();
     for name in types {
         budget.work(name.len() as u64)?;
-        let query = name
-            .chars()
-            .map(|character| u8::try_from(u32::from(character)).ok())
-            .collect::<Option<Vec<u8>>>();
         budget.reserve(name.len() as u64)?;
-        budget.push(&mut queries, query)?;
+        let mut query = Vec::with_capacity(name.len());
+        let mut possible = true;
+        for character in name.chars() {
+            match u8::try_from(u32::from(character)) {
+                Ok(byte) => query.push(byte),
+                Err(_) => {
+                    possible = false;
+                    break;
+                }
+            }
+        }
+        budget.push(&mut queries, possible.then_some(query))?;
     }
-    let found = enumerated_types(image, imports, &queries, budget)?;
+    let EnumScan {
+        types: found,
+        ambiguous,
+        unmapped,
+        unrecovered,
+    } = enumerated_types(image, imports, &queries, budget)?;
+    let report = EnumReport {
+        ambiguous,
+        unmapped,
+        unrecovered,
+    };
     let mut any = false;
     for result in found {
         for item in result {
@@ -1416,7 +1512,7 @@ pub fn run_enum<W: Write>(
             })?;
             write_line(out, budget, &line)?;
             match item.values {
-                Some(values) => {
+                EnumValues::Names(values) => {
                     for (index, value) in values.iter().enumerate() {
                         let value_name = budgeted_safe_bytes(value, budget)?;
                         let number = item.low.saturating_add(index as i64);
@@ -1426,23 +1522,27 @@ pub fn run_enum<W: Write>(
                         write_line(out, budget, &line)?;
                     }
                 }
-                None => {
-                    let base = match item.base {
-                        Some(base) => budgeted_safe_text(&base, budget)?,
-                        None => "another enumeration".to_owned(),
-                    };
+                EnumValues::Subrange(base) => {
+                    let base = budgeted_safe_text(&base, budget)?;
                     let line = budgeted_format(budget, base.len() + 64, || {
                         format!("    subrange of {base}, without names of its own")
                     })?;
                     write_line(out, budget, &line)?;
                 }
+                EnumValues::Unrecovered => {
+                    write_line(
+                        out,
+                        budget,
+                        "    names and base type could not be recovered",
+                    )?;
+                }
             }
         }
     }
     if !any {
-        return Err(EnumCommandError::NoTypes);
+        return Err(EnumCommandError::NoTypes(report));
     }
-    Ok(())
+    Ok(report)
 }
 
 fn budgeted_safe_text(text: &str, budget: &mut Budget) -> Result<String> {
