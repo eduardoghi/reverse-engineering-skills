@@ -38,6 +38,7 @@ class Case:
     status: int = 0
     evidence: tuple[str | tuple[str, ...], ...] = ()
     no_capstone: bool = False
+    reference_no_capstone: bool = False
     reference_traceback: bool = False
     thunk_prefix: bool = False
 
@@ -104,8 +105,10 @@ def corpus(root):
         "raise ImportError('blocked for the reference test')\n", encoding="utf-8")
     cases = []
 
-    def add(name, *args, mode="text", status=0, evidence=(), no_capstone=False, reference_traceback=False, thunk_prefix=False):
-        cases.append(Case(name, tuple(map(str, args)), mode, status, evidence, no_capstone, reference_traceback, thunk_prefix))
+    def add(name, *args, mode="text", status=0, evidence=(), no_capstone=False,
+            reference_no_capstone=False, reference_traceback=False, thunk_prefix=False):
+        cases.append(Case(name, tuple(map(str, args)), mode, status, evidence, no_capstone,
+                          reference_no_capstone, reference_traceback, thunk_prefix))
 
     add("help", "--help", mode="help", evidence=COMMANDS)
     add("missing command", mode="diagnostic", status=2, evidence=("usage", "required", "command"))
@@ -113,11 +116,14 @@ def corpus(root):
     for cmd in COMMANDS:
         add(f"{cmd} help", cmd, "-h", mode="help", evidence=(cmd, *OPTIONS.get(cmd, ())))
         add(f"{cmd} missing file", cmd, mode="diagnostic", status=2, evidence=("usage", "required", "file"))
-    add("str literal and resource", "str", orders, fixtures.LITERAL, "Invalid order", "missing literal")
-    add("str without relocations", "str", exe, fixtures.LITERAL)
-    add("str fragment and option terminator", "str", audit, "--", "Audit\\Key")
-    add("str absent", "str", orders, "missing literal", mode="diagnostic", status=1, evidence=("no match",))
-    add("str without decoder", "str", audit, "Audit literal", no_capstone=True)
+    add("str literal and resource", "str", orders, fixtures.LITERAL, "Invalid order", "missing literal",
+        reference_no_capstone=True)
+    add("str without relocations", "str", exe, fixtures.LITERAL, reference_no_capstone=True)
+    add("str fragment and option terminator", "str", audit, "--", "Audit\\Key",
+        reference_no_capstone=True)
+    add("str absent", "str", orders, "missing literal", mode="diagnostic", status=1,
+        evidence=("no match",), reference_no_capstone=True)
+    add("str without decoder", "str", audit, "Audit literal", reference_no_capstone=True)
     add("calls name and hex and duplicate", "calls", orders, "@Uorders@TOrder@Post$qqrv",
         f"0x{fixtures.VA_SAVE:08x}", f"{fixtures.VA_SAVE:x}")
     add("calls conditional and short", "calls", audit, f"{a['after_je']:x}", f"{a['branchy']:x}")
@@ -195,7 +201,7 @@ def corpus(root):
 
 def run(prefix, case, root):
     env = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONHASHSEED="0", COLUMNS="80", NO_COLOR="1")
-    if case.no_capstone:
+    if case.no_capstone or case.reference_no_capstone:
         env["PYTHONPATH"] = str(root / "nocapstone")
     result = subprocess.run([*prefix, *case.args], cwd=root, env=env, capture_output=True, timeout=60)
     return (result.returncode, *(s.decode("utf-8").replace("\r\n", "\n")
@@ -260,6 +266,18 @@ def independent(cases, results):
             "resourcestring\t-\t'Order saved'",
             "resourcestring\t@Uorders@SInvalidOrder\t'Invalid order %s'",
         ]
+    string_ref = "str literal and resource"
+    if string_ref in results:
+        text = output(string_ref)
+        assert f"{fixtures.LITERAL!r} (cp1252, AnsiString literal) at 0x" in text
+        assert f"(resourcestring {fixtures.FIRST_STRING_ID}) in 'Invalid order %s'" in text
+        assert "@Uorders@SInvalidOrder" in text
+    flags = "flags whole"
+    if flags in results:
+        text = output(flags)
+        thunk = fixtures.IMAGE_BASE + fixtures.TEXT_RVA + fixtures.THUNK
+        assert f"f+ thunk.Dialogs_ShowMessage_qqrx17System_AnsiString 6 @ 0x{thunk:08x}" in text
+        assert "f+ str.Pedido___cancelado 18 @ 0x" in text
     for name, expected in {
         "strings exact lines": [
             "ansi\t'Audit literal'",

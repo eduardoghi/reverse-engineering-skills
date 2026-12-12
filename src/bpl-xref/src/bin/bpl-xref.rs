@@ -1,5 +1,5 @@
 //! Experimental Rust command line. The public wrapper still runs the Python
-//! implementation; this binary currently exposes the `strings` command.
+//! implementation; this binary currently exposes `strings`, `str` and `flags`.
 
 #![forbid(unsafe_code)]
 
@@ -10,14 +10,16 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use bpl_xref::{
-    Budget, ExportTable, ImageBytes, Limits, PeKind, PeView, TableIssue, TableState,
-    string_analysis,
+    Budget, CommandError, ExportTable, ImageBytes, Limits, PeKind, PeView, TableIssue, TableState,
+    flags_command, str_command, string_analysis,
 };
 
 fn main() -> ExitCode {
     let mut args = env::args_os().skip(1);
     match args.next().as_deref() {
         Some(command) if command == OsStr::new("strings") => strings(args.collect()),
+        Some(command) if command == OsStr::new("str") => str(args.collect()),
+        Some(command) if command == OsStr::new("flags") => flags(args.collect()),
         Some(command) if command == OsStr::new("-h") || command == OsStr::new("--help") => {
             print!("{HELP}");
             ExitCode::SUCCESS
@@ -39,6 +41,8 @@ usage: bpl-xref COMMAND ...
 Cross-references for 32-bit PE files (BPL, DLL or EXE), tuned for Delphi.
 
 commands:
+  str        find the code that references a string literal
+  flags      print rizin flags for import thunks and string literals
   strings    print every literal and resourcestring, sorted for diff
 ";
 
@@ -50,6 +54,33 @@ one per line and sorted, without addresses or string IDs.
 
 positional arguments:
   file        PE image to read
+
+options:
+  -h, --help  show this help message and exit
+";
+
+const STR_HELP: &str = "\
+usage: bpl-xref str [-h] file string [string ...]
+
+Print each match, where the text is, and the references to it.
+
+positional arguments:
+  file        PE image to read
+  string      text or fragment to find
+
+options:
+  -h, --help  show this help message and exit
+";
+
+const FLAGS_HELP: &str = "\
+usage: bpl-xref flags [-h] file [start end]
+
+Print rizin flags for import thunks and string literals.
+
+positional arguments:
+  file        PE image to read
+  start       start of the code range (hex)
+  end         end of the code range (hex, exclusive)
 
 options:
   -h, --help  show this help message and exit
@@ -92,17 +123,157 @@ fn strings(mut args: Vec<OsString>) -> ExitCode {
     }
 }
 
-fn run_strings(path: &Path) -> Result<(), String> {
+fn str(mut args: Vec<OsString>) -> ExitCode {
+    let mut positional = Vec::new();
+    let mut literal = false;
+    for arg in args.drain(..) {
+        if !literal && arg == OsStr::new("--") {
+            literal = true;
+        } else if !literal && (arg == OsStr::new("-h") || arg == OsStr::new("--help")) {
+            print!("{STR_HELP}");
+            return ExitCode::SUCCESS;
+        } else if !literal && arg.to_string_lossy().starts_with('-') {
+            eprintln!(
+                "usage: bpl-xref str [-h] file string [string ...]\nbpl-xref: error: unrecognized arguments: {}",
+                arg.to_string_lossy()
+            );
+            return ExitCode::from(2);
+        } else {
+            positional.push(arg);
+        }
+    }
+    if positional.len() < 2 {
+        eprintln!(
+            "usage: bpl-xref str [-h] file string [string ...]\nbpl-xref: error: the following arguments are required: file, string"
+        );
+        return ExitCode::from(2);
+    }
+    let path = PathBuf::from(positional.remove(0));
+    let mut needles = Vec::new();
+    for needle in positional {
+        let Some(needle) = needle.to_str() else {
+            eprintln!("bpl-xref: error: string is not valid UTF-8");
+            return ExitCode::from(2);
+        };
+        needles.push(needle.to_owned());
+    }
+    match run_str(&path, &needles) {
+        Ok(code) => code,
+        Err(message) => {
+            eprintln!("bpl-xref: {}: {message}", path.display());
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn flags(mut args: Vec<OsString>) -> ExitCode {
+    if args
+        .iter()
+        .any(|arg| arg == OsStr::new("-h") || arg == OsStr::new("--help"))
+    {
+        print!("{FLAGS_HELP}");
+        return ExitCode::SUCCESS;
+    }
+    if args.len() > 3 {
+        eprintln!(
+            "usage: bpl-xref flags [-h] file [start end]\nbpl-xref: error: unrecognized arguments: {}",
+            args[3..]
+                .iter()
+                .map(|arg| arg.to_string_lossy())
+                .collect::<Vec<_>>()
+                .join(" ")
+        );
+        return ExitCode::from(2);
+    }
+    if args.is_empty() {
+        eprintln!(
+            "usage: bpl-xref flags [-h] file [start end]\nbpl-xref: error: the following arguments are required: file"
+        );
+        return ExitCode::from(2);
+    }
+    let path = PathBuf::from(args.remove(0));
+    let range = match args.len() {
+        0 => None,
+        1 => {
+            eprintln!(
+                "usage: bpl-xref flags [-h] file [start end]\nbpl-xref: error: flags needs both START and END, or neither"
+            );
+            return ExitCode::from(2);
+        }
+        _ => {
+            let Some(start) = args[0].to_str() else {
+                eprintln!("bpl-xref: error: flags: START and END must be hex addresses");
+                return ExitCode::from(2);
+            };
+            let Some(end) = args[1].to_str() else {
+                eprintln!("bpl-xref: error: flags: START and END must be hex addresses");
+                return ExitCode::from(2);
+            };
+            let Some(start) = parse_hex(start) else {
+                eprintln!("bpl-xref: error: flags: START and END must be hex addresses");
+                return ExitCode::from(2);
+            };
+            let Some(end) = parse_hex(end) else {
+                eprintln!("bpl-xref: error: flags: START and END must be hex addresses");
+                return ExitCode::from(2);
+            };
+            if end <= start {
+                eprintln!("bpl-xref: error: flags: END must be greater than START");
+                return ExitCode::from(2);
+            }
+            Some((start, end))
+        }
+    };
+    match run_flags(&path, range) {
+        Ok(code) => code,
+        Err(message) => {
+            eprintln!("bpl-xref: {}: {message}", path.display());
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn parse_hex(text: &str) -> Option<u64> {
+    let text = text.trim();
+    let text = text
+        .strip_prefix("0x")
+        .or_else(|| text.strip_prefix("0X"))
+        .unwrap_or(text);
+    let digits = text.replace('_', "");
+    if digits.is_empty() {
+        return None;
+    }
+    u64::from_str_radix(&digits, 16).ok()
+}
+
+fn open_image<'a>(
+    path: &Path,
+    budget: &mut Budget,
+    file: &'a mut Option<ImageBytes>,
+    min_memory: u64,
+    min_work: u64,
+) -> Result<PeView<'a>, String> {
     let size = std::fs::metadata(path)
         .map_err(|err| err.to_string())?
         .len();
-    let limits = Limits::for_inputs([size]).map_err(|err| err.to_string())?;
-    let mut budget = Budget::new(limits);
-    let file = ImageBytes::open(path, &mut budget).map_err(|err| err.to_string())?;
-    let image = PeView::parse(file.as_slice(), &mut budget).map_err(|err| err.to_string())?;
+    let mut limits = Limits::for_inputs([size]).map_err(|err| err.to_string())?;
+    limits.memory_bytes = limits.memory_bytes.max(min_memory);
+    limits.work = limits.work.max(min_work);
+    *budget = Budget::new(limits);
+    let bytes = ImageBytes::open(path, budget).map_err(|err| err.to_string())?;
+    *file = Some(bytes);
+    let image =
+        PeView::parse(file.as_ref().unwrap().as_slice(), budget).map_err(|err| err.to_string())?;
     if image.kind() != PeKind::Pe32 {
         return Err("64-bit PE, only 32-bit code uses absolute pointers".to_owned());
     }
+    Ok(image)
+}
+
+fn run_strings(path: &Path) -> Result<(), String> {
+    let mut file = None;
+    let mut budget = Budget::default();
+    let image = open_image(path, &mut budget, &mut file, 0, 0)?;
     let exports = ExportTable::parse(&image, &mut budget).map_err(|err| err.to_string())?;
     let report = string_analysis(&image, &exports, &mut budget).map_err(|err| err.to_string())?;
     let mut out = BufWriter::new(io::stdout().lock());
@@ -115,6 +286,48 @@ fn run_strings(path: &Path) -> Result<(), String> {
     warn("resources", report.resources, &report.resource_issues);
     warn("relocations", report.relocations, &report.relocation_issues);
     Ok(())
+}
+
+fn run_str(path: &Path, needles: &[String]) -> Result<ExitCode, String> {
+    let mut file = None;
+    let mut budget = Budget::default();
+    let image = open_image(path, &mut budget, &mut file, 256 << 20, 512 << 20)?;
+    let exports = ExportTable::parse(&image, &mut budget).map_err(|err| err.to_string())?;
+    let mut out = BufWriter::new(io::stdout().lock());
+    let report = str_command(&mut out, &image, &exports, needles, &mut budget)
+        .map_err(|err| err.to_string())?;
+    out.flush().map_err(|err| err.to_string())?;
+    warn("resources", report.resources, &report.resource_issues);
+    warn("relocations", report.relocations, &report.relocation_issues);
+    warn("exports", report.exports, &report.export_issues);
+    if !report.matched {
+        eprintln!("bpl-xref: no match");
+        return Ok(ExitCode::FAILURE);
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn run_flags(path: &Path, range: Option<(u64, u64)>) -> Result<ExitCode, String> {
+    let mut file = None;
+    let mut budget = Budget::default();
+    let image = open_image(path, &mut budget, &mut file, 256 << 20, 512 << 20)?;
+    let mut out = BufWriter::new(io::stdout().lock());
+    let report = match flags_command(&mut out, &image, range, &mut budget) {
+        Ok(report) => report,
+        Err(CommandError::Outside(address)) => {
+            out.flush().map_err(|err| err.to_string())?;
+            eprintln!("bpl-xref: 0x{address:08x} is not inside the file");
+            return Ok(ExitCode::FAILURE);
+        }
+        Err(CommandError::Error(err)) => return Err(err.to_string()),
+    };
+    out.flush().map_err(|err| err.to_string())?;
+    eprintln!(
+        "bpl-xref: {} import thunks, {} string literals",
+        report.thunks, report.strings
+    );
+    warn("relocations", report.relocations, &report.relocation_issues);
+    Ok(ExitCode::SUCCESS)
 }
 
 fn warn(name: &str, state: TableState, issues: &[(TableIssue, u64)]) {

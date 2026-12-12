@@ -80,7 +80,7 @@ jobs:
         run: python src/bpl-xref/build.py
       - name: Compare generated bpl-xref PE fixtures
         run: python src/bpl-xref/check_fixtures.py
-      - name: Compare generated bpl-xref strings fixtures and contracts
+      - name: Compare generated bpl-xref string and reference contracts
         run: python src/bpl-xref/check_strings.py
       - name: Run the full suite
         run: python tests/run_ci.py
