@@ -89,6 +89,36 @@ for that later step.
 The DFM commands use a bounded memory floor so large form packages fit the cumulative
 parser and serializer accounting while the absolute caps remain in force.
 
+## VMT and RTTI
+
+`vmt` finds Delphi classes through the `vmtSelfPtr` self pointer in both supported
+layouts, the -0x4C slots of Delphi 2 to 2007 and the -0x58 slots of Delphi 2009 and
+later. With a relocation table only relocated dwords are tested; an absent table
+falls back to aligned dwords in each section. A candidate is kept only when the
+layout's class name slot points at a printable ShortString. The layout with more
+classes wins, and a tie keeps the older layout, as the reference does.
+
+The class index stores the VMT, name and interface table entries once. Parent cells
+resolve either to another class in the image or to an import slot; the imported name
+is shortened only in the class listing, while the ancestry line keeps the full import
+name. Published method and field tables are read with explicit lengths and stay
+within the file bytes. Fields resolve their class through the class cell table,
+including imported classes. The structure marks built from class cells, VMT header
+pointers and interface method tables bound virtual slots and published tables, so a
+slot past the next structure is not reported.
+
+`enum` scans the file once for `tkEnumeration` type infos and matches each requested
+name whole or as the part after a class qualifier, case-insensitively. It validates
+the ShortString length, the OrdType bytes, the value range and every value name, and
+resolves a subrange base through a local cell or an import slot. A candidate whose
+file offset has no mapped RVA is skipped, avoiding the Python traceback on overlay
+data.
+
+`vmt` and `enum` reject PE32+ images, keep the Python exit codes for absent classes
+and types, and escape names from the file before writing. Virtual slot and interface
+metadata are exposed through `ClassIndex` for the later `vcall` stage; call resolution
+is not implemented here.
+
 ## Reading policy
 
 - RVA mappings are unique. Physical byte ranges may alias. Reverse lookup visits every

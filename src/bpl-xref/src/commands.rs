@@ -4,6 +4,7 @@ use std::io::Write;
 use memchr::{memchr_iter, memmem};
 
 use crate::dfm::{json_form, list_line, read_forms, text_lines};
+use crate::rtti::{ClassIndex, Parent, enumerated_types, identifier, imported_class};
 use crate::strings::{
     CatalogLiteral, StringCatalog, all_literals, budgeted_sort, catalog, export_name,
     for_each_section_bytes, in_code, literal_catalog_at, pchar_catalog_at, repr_with_budget,
@@ -23,6 +24,11 @@ pub struct CommandReport {
     pub relocation_issues: Vec<(TableIssue, u64)>,
     pub exports: TableState,
     pub export_issues: Vec<(TableIssue, u64)>,
+}
+
+pub struct VmtOptions {
+    pub classes: Vec<String>,
+    pub names: bool,
 }
 
 pub struct DfmOptions {
@@ -75,6 +81,31 @@ pub enum CommandError {
 }
 
 impl From<Error> for CommandError {
+    fn from(error: Error) -> Self {
+        Self::Error(error)
+    }
+}
+
+#[derive(Debug)]
+pub enum VmtCommandError {
+    Error(Error),
+    NoClasses,
+    NoClass,
+}
+
+impl From<Error> for VmtCommandError {
+    fn from(error: Error) -> Self {
+        Self::Error(error)
+    }
+}
+
+#[derive(Debug)]
+pub enum EnumCommandError {
+    Error(Error),
+    NoTypes,
+}
+
+impl From<Error> for EnumCommandError {
     fn from(error: Error) -> Self {
         Self::Error(error)
     }
@@ -1168,6 +1199,271 @@ fn read_u32_va(image: &PeView<'_>, va: Va, budget: &mut Budget) -> Result<Option
         Err(Error::Malformed(_)) => Ok(None),
         Err(err) => Err(err),
     }
+}
+
+pub fn run_vmt<W: Write>(
+    out: &mut W,
+    image: &PeView<'_>,
+    imports: &ImportTable<'_>,
+    options: &VmtOptions,
+    budget: &mut Budget,
+) -> std::result::Result<(), VmtCommandError> {
+    let index = ClassIndex::discover(image, budget)?;
+    if index.is_empty() {
+        return Err(VmtCommandError::NoClasses);
+    }
+    if options.names {
+        return write_vmt_names(out, image, &index, options, budget);
+    }
+    if options.classes.is_empty() {
+        for class in index.classes() {
+            let base = match index.parent(image, imports, class.vmt, budget)? {
+                Parent::Local(vmt) => index
+                    .class(vmt)
+                    .map(|parent| parent.name.clone())
+                    .unwrap_or_else(|| b"-".to_vec()),
+                Parent::Imported { name, .. } => imported_class(&name),
+                Parent::None => b"-".to_vec(),
+            };
+            let methods = index.published_methods(image, class.vmt, budget)?.len();
+            let fields = index
+                .published_fields(image, imports, class.vmt, budget)?
+                .len();
+            let name = budgeted_safe_bytes(&class.name, budget)?;
+            let base = budgeted_safe_bytes(&base, budget)?;
+            let capacity = name.len().saturating_add(base.len()).saturating_add(64);
+            let line = budgeted_format(budget, capacity, || {
+                format!(
+                    "0x{:08x} {name} < {base}  {methods} methods  {fields} fields",
+                    class.vmt.0
+                )
+            })?;
+            write_line(out, budget, &line)?;
+        }
+        return Ok(());
+    }
+
+    let mut matched = false;
+    for wanted in &options.classes {
+        for class in index.find(wanted, budget)? {
+            matched = true;
+            let (chain, imported) = index.ancestry(image, imports, class.vmt, budget)?;
+            let mut rendered = Vec::new();
+            for &vmt in &chain {
+                if let Some(entry) = index.class(vmt) {
+                    if !rendered.is_empty() {
+                        rendered.extend_from_slice(b" < ");
+                    }
+                    budget.work(entry.name.len() as u64)?;
+                    budget.reserve(entry.name.len() as u64)?;
+                    rendered.extend_from_slice(&entry.name);
+                }
+            }
+            if let Some((module, name)) = imported {
+                if !rendered.is_empty() {
+                    rendered.extend_from_slice(b" < ");
+                }
+                budget.work((name.len() + module.len() + 4) as u64)?;
+                budget.reserve((name.len() + module.len() + 4) as u64)?;
+                rendered.extend_from_slice(&name);
+                rendered.extend_from_slice(b" in ");
+                rendered.extend_from_slice(&module);
+            }
+            let chain_text = budgeted_safe_bytes(&rendered, budget)?;
+            let line = budgeted_format(budget, chain_text.len() + 16, || {
+                format!("0x{:08x} {chain_text}", class.vmt.0)
+            })?;
+            write_line(out, budget, &line)?;
+            for &vmt in &chain {
+                let Some(entry) = index.class(vmt) else {
+                    continue;
+                };
+                let mut methods = index.published_methods(image, vmt, budget)?;
+                let mut fields = index.published_fields(image, imports, vmt, budget)?;
+                if methods.is_empty() && fields.is_empty() {
+                    continue;
+                }
+                budget.sort(methods.len())?;
+                methods.sort_by_key(|method| method.code);
+                budgeted_sort(
+                    &mut fields,
+                    budget,
+                    |left, right| {
+                        (left.name.len().min(right.name.len())
+                            + left.class.len().min(right.class.len())
+                            + 1) as u64
+                    },
+                    |left, right| {
+                        (left.offset, left.name.as_slice(), left.class.as_slice()).cmp(&(
+                            right.offset,
+                            right.name.as_slice(),
+                            right.class.as_slice(),
+                        ))
+                    },
+                )?;
+                let class_name = budgeted_safe_bytes(&entry.name, budget)?;
+                let line =
+                    budgeted_format(budget, class_name.len() + 4, || format!("  {class_name}"))?;
+                write_line(out, budget, &line)?;
+                for method in methods {
+                    let name = budgeted_safe_bytes(&method.name, budget)?;
+                    let line = budgeted_format(budget, name.len() + 16, || {
+                        format!("    0x{:08x} {name}", method.code.0)
+                    })?;
+                    write_line(out, budget, &line)?;
+                }
+                for field in fields {
+                    let name = budgeted_safe_bytes(&field.name, budget)?;
+                    let class = budgeted_safe_bytes(&field.class, budget)?;
+                    let capacity = name.len().saturating_add(class.len()).saturating_add(24);
+                    let line = budgeted_format(budget, capacity, || {
+                        format!("    +0x{:x} {name}: {class}", field.offset)
+                    })?;
+                    write_line(out, budget, &line)?;
+                }
+            }
+        }
+    }
+    if !matched {
+        return Err(VmtCommandError::NoClass);
+    }
+    Ok(())
+}
+
+fn write_vmt_names<W: Write>(
+    out: &mut W,
+    image: &PeView<'_>,
+    index: &ClassIndex,
+    options: &VmtOptions,
+    budget: &mut Budget,
+) -> std::result::Result<(), VmtCommandError> {
+    let mut wanted = Vec::new();
+    for name in &options.classes {
+        budget.push(&mut wanted, name.to_ascii_lowercase())?;
+    }
+    let mut lines = Vec::new();
+    let mut matched = false;
+    for class in index.classes() {
+        if !wanted.is_empty() {
+            let lower = class.name.to_ascii_lowercase();
+            budget.work(lower.len() as u64)?;
+            if !wanted
+                .iter()
+                .any(|name| name.as_bytes() == lower.as_slice())
+            {
+                continue;
+            }
+        }
+        matched = true;
+        for method in index.published_methods(image, class.vmt, budget)? {
+            if !identifier(&method.name) {
+                continue;
+            }
+            let capacity = class.name.len() + method.name.len() + 1;
+            budget.work(capacity as u64)?;
+            budget.reserve(capacity as u64)?;
+            let mut name = Vec::with_capacity(capacity);
+            name.extend_from_slice(&class.name);
+            name.push(b'.');
+            name.extend_from_slice(&method.name);
+            budget.push(&mut lines, (method.code, name))?;
+        }
+    }
+    if !wanted.is_empty() && !matched {
+        return Err(VmtCommandError::NoClass);
+    }
+    budgeted_sort(
+        &mut lines,
+        budget,
+        |left, right| (left.1.len().min(right.1.len()) + 1) as u64,
+        |left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1)),
+    )?;
+    budget.work(lines.len() as u64)?;
+    lines.dedup();
+    for (va, name) in lines {
+        let name = budgeted_safe_bytes(&name, budget)?;
+        let line = budgeted_format(budget, name.len() + 16, || format!("0x{:08x} {name}", va.0))?;
+        write_line(out, budget, &line)?;
+    }
+    Ok(())
+}
+
+pub fn run_enum<W: Write>(
+    out: &mut W,
+    image: &PeView<'_>,
+    imports: &ImportTable<'_>,
+    types: &[String],
+    budget: &mut Budget,
+) -> std::result::Result<(), EnumCommandError> {
+    let mut queries = Vec::new();
+    for name in types {
+        budget.work(name.len() as u64)?;
+        let query = name
+            .chars()
+            .map(|character| u8::try_from(u32::from(character)).ok())
+            .collect::<Option<Vec<u8>>>();
+        budget.reserve(name.len() as u64)?;
+        budget.push(&mut queries, query)?;
+    }
+    let found = enumerated_types(image, imports, &queries, budget)?;
+    let mut any = false;
+    for result in found {
+        for item in result {
+            any = true;
+            let name = budgeted_safe_bytes(&item.name, budget)?;
+            let line = budgeted_format(budget, name.len() + 32, || {
+                format!("0x{:08x} {name} ({}..{})", item.va.0, item.low, item.high)
+            })?;
+            write_line(out, budget, &line)?;
+            match item.values {
+                Some(values) => {
+                    for (index, value) in values.iter().enumerate() {
+                        let value_name = budgeted_safe_bytes(value, budget)?;
+                        let number = item.low.saturating_add(index as i64);
+                        let line = budgeted_format(budget, value_name.len() + 24, || {
+                            format!("    {number} {value_name}")
+                        })?;
+                        write_line(out, budget, &line)?;
+                    }
+                }
+                None => {
+                    let base = match item.base {
+                        Some(base) => budgeted_safe_text(&base, budget)?,
+                        None => "another enumeration".to_owned(),
+                    };
+                    let line = budgeted_format(budget, base.len() + 64, || {
+                        format!("    subrange of {base}, without names of its own")
+                    })?;
+                    write_line(out, budget, &line)?;
+                }
+            }
+        }
+    }
+    if !any {
+        return Err(EnumCommandError::NoTypes);
+    }
+    Ok(())
+}
+
+fn budgeted_safe_text(text: &str, budget: &mut Budget) -> Result<String> {
+    let capacity = text.chars().fold(0usize, |total, character| {
+        total.saturating_add(if (' '..='~').contains(&character) {
+            1
+        } else {
+            4
+        })
+    });
+    budget.work(capacity as u64)?;
+    budget.reserve(capacity as u64)?;
+    let mut safe = String::with_capacity(capacity);
+    for character in text.chars() {
+        if (' '..='~').contains(&character) {
+            safe.push(character);
+        } else {
+            safe.push_str(&format!("\\x{:02x}", u32::from(character)));
+        }
+    }
+    Ok(safe)
 }
 
 #[cfg(test)]
