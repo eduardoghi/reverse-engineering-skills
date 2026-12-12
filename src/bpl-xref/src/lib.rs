@@ -7,6 +7,7 @@ mod file_map;
 mod image;
 mod limits;
 mod resources;
+mod rtti;
 mod strings;
 mod symbols;
 mod unicode_printable;
@@ -20,6 +21,10 @@ pub use commands::{
 pub use image::{AddressRegion, ImageBytes, PeKind, PeView, Section};
 pub use limits::{Budget, Counters, Limits};
 pub use resources::{ResourceEntry, Resources};
+pub use rtti::{
+    ClassEntry, ClassIndex, EnumeratedType, InterfaceEntry, Parent, PublishedField,
+    PublishedMethod, VmtLayout, enumerated_types,
+};
 pub use strings::{StringReport, analyze as string_analysis};
 pub use symbols::{
     BaseRelocation, ExportName, ExportTable, ExportTarget, Forwarder, ForwarderTarget, Highlow,
