@@ -67,11 +67,13 @@ the same tree. Collections retain their optional index and property order, and t
 `--no-geometry` filter is applied during serialization without cloning the tree.
 
 Extended and Currency values keep their original encoding in the tree. Extended is
-decoded as an IEEE 80-bit value with one correctly rounded scaling. The explicit
-integer bit distinguishes canonical normals from pseudo-denormals and unnormals, and a
-clear integer bit with an all-ones exponent is a pseudo-infinity or pseudo-NaN, reported
-as NaN. This corrects the intermediate `ldexp` underflow and the `mantissa << 1` test in
-the Python command. Currency is divided by 10000 with a single correctly rounded integer
+decoded as an IEEE 80-bit value with one correctly rounded scaling. Canonical normals
+have a nonzero exponent and the explicit integer bit set. A nonzero exponent with a
+clear integer bit is an unnormal, which x87 does not support, so it becomes NaN while
+its bytes stay in the tree. Exponent zero with a clear integer bit is the canonical
+subnormal encoding, and a clear integer bit with an all-ones exponent is a
+pseudo-infinity or pseudo-NaN, also reported as NaN. This corrects the intermediate
+`ldexp` underflow and the `mantissa << 1` test in the Python command. Currency is divided by 10000 with a single correctly rounded integer
 ratio, so converting the integer to f64 first cannot round twice. A child position must be
 an integer value; any other type is rejected so no unescaped text reaches the serializer.
 The `--no-geometry` filter removes geometry properties from objects and collection items,

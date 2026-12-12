@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::fmt::Write as _;
 
 use crate::resources::Resources;
 use crate::strings::{decode_cp1252, decode_utf16_raw};
@@ -455,6 +456,11 @@ pub fn extended_to_float(raw: [u8; 10]) -> f64 {
             f64::NAN
         };
     }
+    // A nonzero exponent with a clear integer bit is an unnormal, which the
+    // x87 format does not support. Keep the raw bytes but expose NaN.
+    if exponent != 0 && !integer {
+        return f64::NAN;
+    }
     // The 64-bit significand includes the explicit integer bit. A canonical
     // normal uses significand * 2^(exponent - 16383 - 63). Exponent zero is the
     // subnormal/pseudo-denormal encoding and shares the scale of exponent one.
@@ -556,30 +562,47 @@ pub fn currency_to_float(value: i64) -> f64 {
 }
 
 pub fn python_float_repr(value: f64) -> String {
+    let mut out = String::new();
+    write_float_repr(&mut out, value).expect("writing to String cannot fail");
+    out
+}
+
+fn write_float_repr(out: &mut String, value: f64) -> std::fmt::Result {
+    use std::fmt::Write as _;
     if value.is_nan() {
-        return "nan".to_owned();
+        return out.write_str("nan");
     }
     if value.is_infinite() {
-        return if value.is_sign_negative() {
-            "-inf".to_owned()
+        return out.write_str(if value.is_sign_negative() {
+            "-inf"
         } else {
-            "inf".to_owned()
-        };
+            "inf"
+        });
     }
-    let text = format!("{value:?}");
-    let Some((mantissa, exponent)) = text.split_once('e') else {
-        return text;
+    let start = out.len();
+    write!(out, "{value:?}")?;
+    let text = &out[start..];
+    let Some(index) = text.find('e') else {
+        return Ok(());
     };
+    let exponent = &text[index + 1..];
     let (sign, digits) = match exponent.as_bytes().first() {
         Some(b'+') | Some(b'-') => (&exponent[..1], &exponent[1..]),
         _ => ("+", exponent),
     };
-    let digits = if digits.len() < 2 {
-        format!("0{digits}")
-    } else {
-        digits.to_owned()
-    };
-    format!("{mantissa}e{sign}{digits}")
+    let mut digits_buf = [b'0'; 8];
+    let count = digits.len().min(digits_buf.len());
+    digits_buf[..count].copy_from_slice(&digits.as_bytes()[..count]);
+    let sign = sign.as_bytes()[0] as char;
+    let pad = count < 2;
+    out.truncate(start + index);
+    out.push('e');
+    out.push(sign);
+    if pad {
+        out.push('0');
+    }
+    out.push_str(std::str::from_utf8(&digits_buf[..count]).expect("exponent is ASCII"));
+    Ok(())
 }
 
 fn valid_ident(name: &str, budget: &mut Budget) -> Result<String> {
@@ -587,14 +610,11 @@ fn valid_ident(name: &str, budget: &mut Budget) -> Result<String> {
     let mut out = String::new();
     for c in name.chars() {
         if (' '..='~').contains(&c) {
-            out.push(c);
+            push_char_budgeted(&mut out, budget, c)?;
         } else {
-            use std::fmt::Write as _;
-            out.write_fmt(format_args!("\\x{:02x}", u32::from(c)))
-                .map_err(|_| Error::Allocation)?;
+            write_budgeted(&mut out, budget, 8, format_args!("\\x{:02x}", u32::from(c)))?;
         }
     }
-    charge_string(budget, &out)?;
     Ok(out)
 }
 
@@ -605,36 +625,29 @@ fn dfm_quote(text: &str, budget: &mut Budget) -> Result<String> {
     for c in text.chars() {
         if is_printable(c) {
             if !quoted {
-                out.push('\'');
+                push_char_budgeted(&mut out, budget, '\'')?;
                 quoted = true;
             }
             if c == '\'' {
-                out.push_str("''");
+                push_str_budgeted(&mut out, budget, "''")?;
             } else {
-                out.push(c);
+                push_char_budgeted(&mut out, budget, c)?;
             }
         } else {
             if quoted {
-                out.push('\'');
+                push_char_budgeted(&mut out, budget, '\'')?;
                 quoted = false;
             }
-            use std::fmt::Write as _;
-            out.write_fmt(format_args!("#{}", u32::from(c)))
-                .map_err(|_| Error::Allocation)?;
+            write_budgeted(&mut out, budget, 16, format_args!("#{}", u32::from(c)))?;
         }
     }
     if quoted {
-        out.push('\'');
+        push_char_budgeted(&mut out, budget, '\'')?;
     }
     if out.is_empty() {
-        out.push_str("''");
+        push_str_budgeted(&mut out, budget, "''")?;
     }
-    charge_string(budget, &out)?;
     Ok(out)
-}
-
-fn charge_string(budget: &mut Budget, text: &String) -> Result<()> {
-    budget.reserve(text.capacity() as u64)
 }
 
 fn reserve_string(out: &mut String, budget: &mut Budget, needed: usize) -> Result<()> {
@@ -689,26 +702,31 @@ fn push_usize_budgeted(out: &mut String, budget: &mut Budget, value: usize) -> R
 fn indent_string(budget: &mut Budget, indent: usize) -> Result<String> {
     let capacity = indent.saturating_mul(2);
     budget.work(capacity as u64)?;
-    let pad = "  ".repeat(indent);
-    charge_string(budget, &pad)?;
+    let mut pad = String::new();
+    reserve_string(&mut pad, budget, capacity)?;
+    for _ in 0..indent {
+        pad.push_str("  ");
+    }
     Ok(pad)
 }
 
 fn append_closing(line: &mut String, c: char, budget: &mut Budget) -> Result<()> {
-    budget.work(1)?;
-    budget.reserve(c.len_utf8() as u64)?;
-    line.push(c);
-    Ok(())
+    push_char_budgeted(line, budget, c)
 }
 
 fn format_line(
     budget: &mut Budget,
     capacity: usize,
-    build: impl FnOnce() -> String,
+    build: impl FnOnce(&mut String) -> std::fmt::Result,
 ) -> Result<String> {
     budget.work(capacity as u64)?;
-    let line = build();
-    charge_string(budget, &line)?;
+    let mut line = String::new();
+    reserve_string(&mut line, budget, capacity)?;
+    let charged = line.capacity();
+    build(&mut line).map_err(|_| Error::Allocation)?;
+    if line.capacity() > charged {
+        budget.reserve((line.capacity() - charged) as u64)?;
+    }
     Ok(line)
 }
 
@@ -756,8 +774,9 @@ pub fn list_line(form: &DfmForm<'_>, budget: &mut Budget) -> Result<String> {
                 .saturating_add(name.len())
                 .saturating_add(class.len())
                 .saturating_add(80);
-            format_line(budget, capacity, || {
-                format!(
+            format_line(budget, capacity, |out| {
+                write!(
+                    out,
                     "{resource}  {name}: {class}  {} bytes  {events} events",
                     form.size
                 )
@@ -770,8 +789,8 @@ pub fn list_line(form: &DfmForm<'_>, budget: &mut Budget) -> Result<String> {
                 .len()
                 .saturating_add(error.len())
                 .saturating_add(48);
-            format_line(budget, capacity, || {
-                format!("{resource}  {} bytes  unreadable: {error}", form.size)
+            format_line(budget, capacity, |out| {
+                write!(out, "{resource}  {} bytes  unreadable: {error}", form.size)
             })
         }
     }
@@ -788,8 +807,8 @@ pub fn text_lines<'a>(
         None => {
             let error = form.error.as_deref().unwrap_or("");
             let resource = valid_ident(&form.resource, budget)?;
-            let line = format_line(budget, resource.len() + error.len() + 32, || {
-                format!("{resource}: unreadable: {error}")
+            let line = format_line(budget, resource.len() + error.len() + 32, |out| {
+                write!(out, "{resource}: unreadable: {error}")
             })?;
             push_line(&mut lines, line, budget)?;
         }
@@ -812,29 +831,29 @@ fn emit_object<'a>(
     } else {
         "object"
     };
-    budget.work(32)?;
-    let position = match object.child_pos {
-        Some(value) => format!(" [{value}]"),
-        None => String::new(),
-    };
     let name = valid_ident(&object.name, budget)?;
     let class = valid_ident(&object.class, budget)?;
+    let position_capacity = if object.child_pos.is_some() { 24 } else { 0 };
     let capacity = pad
         .len()
         .saturating_add(keyword.len())
         .saturating_add(name.len())
         .saturating_add(class.len())
-        .saturating_add(position.len())
+        .saturating_add(position_capacity)
         .saturating_add(8);
-    let line = format_line(budget, capacity, || {
-        format!("{pad}{keyword} {name}: {class}{position}")
+    let line = format_line(budget, capacity, |out| {
+        write!(out, "{pad}{keyword} {name}: {class}")?;
+        if let Some(value) = object.child_pos {
+            write!(out, " [{value}]")?;
+        }
+        Ok(())
     })?;
     push_line(lines, line, budget)?;
     emit_props(&object.props, indent + 1, skip_geometry, lines, budget)?;
     for child in &object.children {
         emit_object(child, indent + 1, skip_geometry, lines, budget)?;
     }
-    let line = format_line(budget, pad.len() + 4, || format!("{pad}end"))?;
+    let line = format_line(budget, pad.len() + 4, |out| write!(out, "{pad}end"))?;
     push_line(lines, line, budget)?;
     Ok(())
 }
@@ -854,8 +873,8 @@ fn emit_props<'a>(
         let mut value = value_lines(&prop.value, indent, skip_geometry, budget)?;
         let first = value.remove(0);
         let name = valid_ident(&prop.name, budget)?;
-        let line = format_line(budget, pad.len() + name.len() + first.len() + 8, || {
-            format!("{pad}{name} = {first}")
+        let line = format_line(budget, pad.len() + name.len() + first.len() + 8, |out| {
+            write!(out, "{pad}{name} = {first}")
         })?;
         push_line(lines, line, budget)?;
         for line in value {
@@ -876,7 +895,7 @@ fn value_lines<'a>(
         DfmValue::Int(value) => {
             push_line(
                 &mut lines,
-                format_line(budget, 24, || value.to_string())?,
+                format_line(budget, 24, |out| write!(out, "{value}"))?,
                 budget,
             )?;
         }
@@ -884,7 +903,7 @@ fn value_lines<'a>(
             let value = *value;
             push_line(
                 &mut lines,
-                format_line(budget, 32, || python_float_repr(value))?,
+                format_line(budget, 32, |out| write_float_repr(out, value))?,
                 budget,
             )?;
         }
@@ -892,7 +911,7 @@ fn value_lines<'a>(
             let value = *value;
             push_line(
                 &mut lines,
-                format_line(budget, 32, || python_float_repr(value))?,
+                format_line(budget, 32, |out| write_float_repr(out, value))?,
                 budget,
             )?;
         }
@@ -900,7 +919,9 @@ fn value_lines<'a>(
             let value = *value;
             push_line(
                 &mut lines,
-                format_line(budget, 32, || python_float_repr(currency_to_float(value)))?,
+                format_line(budget, 32, |out| {
+                    write_float_repr(out, currency_to_float(value))
+                })?,
                 budget,
             )?;
         }
@@ -915,23 +936,23 @@ fn value_lines<'a>(
         DfmValue::Set(names) => {
             budget.work(names.len() as u64)?;
             let mut rendered = String::new();
-            rendered.push('[');
+            push_char_budgeted(&mut rendered, budget, '[')?;
             for (index, name) in names.iter().enumerate() {
                 if index != 0 {
-                    rendered.push_str(", ");
+                    push_str_budgeted(&mut rendered, budget, ", ")?;
                 }
                 let safe = valid_ident(name, budget)?;
-                rendered.push_str(&safe);
+                push_str_budgeted(&mut rendered, budget, &safe)?;
             }
-            rendered.push(']');
-            charge_string(budget, &rendered)?;
+            push_char_budgeted(&mut rendered, budget, ']')?;
             push_line(&mut lines, rendered, budget)?;
         }
         DfmValue::Binary(bytes) => {
-            let rendered = format!("{{{} bytes of binary data}}", bytes.len());
             push_line(
                 &mut lines,
-                format_line(budget, rendered.len(), || rendered)?,
+                format_line(budget, 64, |out| {
+                    write!(out, "{{{} bytes of binary data}}", bytes.len())
+                })?,
                 budget,
             )?;
         }
@@ -939,14 +960,14 @@ fn value_lines<'a>(
             let pad = indent_string(budget, indent)?;
             push_line(
                 &mut lines,
-                format_line(budget, 1, || "(".to_owned())?,
+                format_line(budget, 1, |out| write!(out, "("))?,
                 budget,
             )?;
             for item in items {
                 let mut sub = value_lines(item, indent + 1, false, budget)?;
                 let first = sub.remove(0);
-                let line = format_line(budget, pad.len() + first.len() + 4, || {
-                    format!("{pad}  {first}")
+                let line = format_line(budget, pad.len() + first.len() + 4, |out| {
+                    write!(out, "{pad}  {first}")
                 })?;
                 push_line(&mut lines, line, budget)?;
                 for line in sub {
@@ -961,22 +982,25 @@ fn value_lines<'a>(
             let pad = indent_string(budget, indent)?;
             push_line(
                 &mut lines,
-                format_line(budget, 1, || "<".to_owned())?,
+                format_line(budget, 1, |out| write!(out, "<"))?,
                 budget,
             )?;
             for item in items {
-                let suffix = item
-                    .index
-                    .map(|index| format!(" [{index}]"))
-                    .unwrap_or_default();
-                budget.work(suffix.len() as u64)?;
-                charge_string(budget, &suffix)?;
-                let line = format_line(budget, pad.len() + suffix.len() + 8, || {
-                    format!("{pad}  item{suffix}")
-                })?;
+                let suffix_capacity = if item.index.is_some() { 24 } else { 0 };
+                let line = format_line(
+                    budget,
+                    pad.len().saturating_add(suffix_capacity).saturating_add(16),
+                    |out| {
+                        write!(out, "{pad}  item")?;
+                        if let Some(index) = item.index {
+                            write!(out, " [{index}]")?;
+                        }
+                        Ok(())
+                    },
+                )?;
                 push_line(&mut lines, line, budget)?;
                 emit_props(&item.props, indent + 2, skip_geometry, &mut lines, budget)?;
-                let line = format_line(budget, pad.len() + 6, || format!("{pad}  end"))?;
+                let line = format_line(budget, pad.len() + 6, |out| write!(out, "{pad}  end"))?;
                 push_line(&mut lines, line, budget)?;
             }
             if let Some(last) = lines.last_mut() {
@@ -1251,20 +1275,25 @@ mod tests {
         );
         assert!(extended_to_float(extended((1u64 << 63) | 1, 0x7fff)).is_nan());
         assert!(extended_to_float(extended(0, 0x7fff)).is_nan());
-        let unnormal = extended_to_float(extended(1, 16383));
-        assert_eq!(unnormal, 2f64.powi(-63));
+        // A nonzero exponent with a clear integer bit is an unnormal.
+        assert!(extended_to_float(extended(1, 16383)).is_nan());
+        assert!(extended_to_float(extended(1, 15372)).is_nan());
+        // Exponent zero is the canonical subnormal encoding, and it underflows
+        // to zero in f64.
         assert_eq!(extended_to_float(extended(1, 0)), 0.0);
+        assert_eq!(extended_to_float(extended(u64::MAX, 0)), 0.0);
     }
 
     #[test]
     fn extended_rounds_subnormals_once_and_handles_overflow() {
-        // Smallest positive subnormal, 2^-1074.
-        assert_eq!(extended_to_float(extended(1, 15372)).to_bits(), 1);
-        // 3 * 2^-1075 is half a quantum above 1, a tie that rounds to even.
-        assert_eq!(extended_to_float(extended(3, 15371)).to_bits(), 2);
-        assert_eq!(extended_to_float(extended(5, 15371)).to_bits(), 2);
-        assert_eq!(extended_to_float(extended(7, 15371)).to_bits(), 4);
-        assert_eq!(extended_to_float(extended(1, 1000)).to_bits(), 0);
+        // Canonical normals with a small exponent produce f64 subnormals.
+        // Significand 2^63 at exponent 15309 is exactly 2^-1074.
+        assert_eq!(extended_to_float(extended(1u64 << 63, 15309)).to_bits(), 1);
+        // 1.5, 2.5 and 3.5 quanta sit on ties that round to even.
+        assert_eq!(extended_to_float(extended(3u64 << 62, 15309)).to_bits(), 2);
+        assert_eq!(extended_to_float(extended(5u64 << 61, 15310)).to_bits(), 2);
+        assert_eq!(extended_to_float(extended(7u64 << 61, 15310)).to_bits(), 4);
+        assert_eq!(extended_to_float(extended(1 << 63, 1000)).to_bits(), 0);
         let negative_zero = extended(0, 0x8000);
         assert_eq!(extended_to_float(negative_zero).to_bits(), 1 << 63);
         // 2^1024 overflows to infinity.
@@ -1561,6 +1590,62 @@ mod serializer_tests {
         let mut budget = Budget::default();
         let json = json_form(&form, false, &mut budget).unwrap();
         assert!(json.contains("\"props\":{\"Name\":\"last\",\"Other\":2}"));
+    }
+
+    fn small_budget(memory_bytes: u64) -> Budget {
+        Budget::new(Limits {
+            memory_bytes,
+            work: u64::MAX,
+            ..Limits::default()
+        })
+    }
+
+    #[test]
+    fn text_helpers_fail_inside_their_buffers() {
+        let long = "\u{1f600}".repeat(400);
+        let mut budget = small_budget(64);
+        assert!(valid_ident(&long, &mut budget).is_err());
+        let mut budget = small_budget(64);
+        assert!(dfm_quote(&long, &mut budget).is_err());
+        let mut budget = small_budget(64);
+        assert!(indent_string(&mut budget, 10_000).is_err());
+        let mut budget = small_budget(64);
+        assert!(
+            format_line(&mut budget, 10_000, |out| {
+                out.push('x');
+                Ok(())
+            })
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn text_serializer_fails_during_a_large_value() {
+        let object = DfmObject {
+            flags: 0,
+            child_pos: Some(7),
+            class: "T".to_owned(),
+            name: "N".to_owned(),
+            props: vec![DfmProp {
+                name: "Caption".to_owned(),
+                value: DfmValue::Str("x".repeat(100_000)),
+            }],
+            children: vec![],
+        };
+        let form = DfmForm {
+            resource: "R".to_owned(),
+            size: 1,
+            object: Some(object),
+            error: None,
+        };
+        let mut budget = small_budget(512);
+        assert!(text_lines(&form, false, &mut budget).is_err());
+
+        let names = (0..2_000)
+            .map(|index| format!("name{index}"))
+            .collect::<Vec<_>>();
+        let mut budget = small_budget(256);
+        assert!(value_lines(&DfmValue::Set(names), 0, false, &mut budget).is_err());
     }
 
     #[test]

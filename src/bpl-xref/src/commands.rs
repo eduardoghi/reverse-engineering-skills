@@ -272,6 +272,12 @@ fn lowercase_budgeted(text: &str, budget: &mut Budget) -> Result<String> {
     Ok(text.to_lowercase())
 }
 
+fn match_work(wanted: &[String], candidate: &str) -> u64 {
+    wanted.iter().fold(0u64, |total, name| {
+        total.saturating_add((name.len().saturating_add(candidate.len()).saturating_add(1)) as u64)
+    })
+}
+
 pub fn run_dfm<W: Write>(
     out: &mut W,
     image: &PeView<'_>,
@@ -300,16 +306,17 @@ pub fn run_dfm<W: Write>(
         let mut selected = Vec::new();
         budget.allocate(&mut selected, report.forms.len())?;
         for form in &report.forms {
-            budget.work((wanted.len() + 1) as u64)?;
             let resource = lowercase_budgeted(&form.resource, budget)?;
+            budget.work(match_work(&wanted, &resource))?;
             if wanted.contains(&resource) {
                 budget.push(&mut selected, form)?;
                 continue;
             }
             if let Some(object) = &form.object {
-                budget.work(2)?;
                 let class = lowercase_budgeted(&object.class, budget)?;
                 let name = lowercase_budgeted(&object.name, budget)?;
+                budget
+                    .work(match_work(&wanted, &class).saturating_add(match_work(&wanted, &name)))?;
                 if wanted.contains(&class) || wanted.contains(&name) {
                     budget.push(&mut selected, form)?;
                 }

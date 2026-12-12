@@ -252,6 +252,7 @@ fn named_resource_outside_the_declared_size_is_recovered_and_reported() {
         .unwrap()
         .unwrap();
     assert_eq!(units.len(), 6);
+    assert_eq!(resources.status().state(), TableState::Partial);
     assert!(
         resources
             .status()

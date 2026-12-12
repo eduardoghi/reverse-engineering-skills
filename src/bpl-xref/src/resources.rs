@@ -147,6 +147,9 @@ impl Resources {
             }
             Err(err) => return Err(err),
         };
+        // A valid name recovered outside the declared directory size leaves the
+        // table partially usable, not invalid.
+        self.status.finish(!self.entries.is_empty());
         Ok(Some(&full[2..]))
     }
 
