@@ -471,7 +471,7 @@ fn run_vmt(path: &Path, options: &VmtOptions) -> Result<ExitCode, String> {
     match result {
         Ok(report) => {
             import_warnings(&imports);
-            warn("relocations", report.relocations, &report.relocation_issues);
+            vmt_warnings(&report);
             if report.skipped_methods > 0 {
                 eprintln!(
                     "bpl-xref: vmt names: {} published methods with no direct code target were skipped",
@@ -482,7 +482,7 @@ fn run_vmt(path: &Path, options: &VmtOptions) -> Result<ExitCode, String> {
         }
         Err(VmtCommandError::NoClasses(report)) => {
             import_warnings(&imports);
-            warn("relocations", report.relocations, &report.relocation_issues);
+            vmt_warnings(&report);
             eprintln!(
                 "bpl-xref: no VMTs found with the Delphi 2 to 2007 or the Delphi 2009 layout"
             );
@@ -490,7 +490,7 @@ fn run_vmt(path: &Path, options: &VmtOptions) -> Result<ExitCode, String> {
         }
         Err(VmtCommandError::NoClass(report)) => {
             import_warnings(&imports);
-            warn("relocations", report.relocations, &report.relocation_issues);
+            vmt_warnings(&report);
             eprintln!("bpl-xref: no class with that name (run without CLASS to list them)");
             Ok(ExitCode::FAILURE)
         }
@@ -522,6 +522,27 @@ fn run_enum(path: &Path, types: &[String]) -> Result<ExitCode, String> {
         }
         Err(EnumCommandError::Error(err)) => Err(err.to_string()),
     }
+}
+
+fn vmt_warnings(report: &bpl_xref::VmtReport) {
+    warn("relocations", report.relocations, &report.relocation_issues);
+    warn(
+        "method tables",
+        report.methods.state,
+        &report.methods.issues,
+    );
+    warn("field tables", report.fields.state, &report.fields.issues);
+    warn(
+        "field class tables",
+        report.field_types.state,
+        &report.field_types.issues,
+    );
+    warn(
+        "interface tables",
+        report.interfaces.state,
+        &report.interfaces.issues,
+    );
+    warn("ancestry", report.ancestry.state, &report.ancestry.issues);
 }
 
 fn import_warnings(imports: &ImportTable) {

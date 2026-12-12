@@ -114,19 +114,27 @@ bytes, is never silently replaced by that fallback. Partial relocations only exp
 validated records, and `vmt` reports the state and issue counts on stderr. Candidates
 also record whether they came from relocations or from the dword scan.
 
+Method, field, field-class and interface tables have their own complete, partial,
+invalid and absent states. The status and issue counts reach `VmtReport` and the CLI.
+An ancestry chain interrupted by a cycle or a corrupt parent is partial, not complete.
+
 `enum` scans the file once for `tkEnumeration` type infos and matches each requested
 name whole or as the part after a class qualifier, case-insensitively. It validates
-the ShortString length, the OrdType bytes, the value range and every value name, and
-resolves a subrange base through a local cell or an import slot. A complete names
+the ShortString length, the OrdType byte, the value range and every value name, and
+resolves a subrange base through a local cell or an import slot. A local base must be
+a complete `tkEnumeration` with the same OrdType and a range that contains the
+subrange. An imported base is labelled external and not verified. A complete names
 table and a validated base stay distinct from a structure whose names or base could
 not be recovered. The output labels the last case instead of claiming a subrange.
 A file offset that maps to more than one RVA is reported as ambiguous and skipped.
 The whole record must fit in one mapped region; overlay candidates without an RVA are
 reported and skipped, avoiding the Python traceback.
 
-`vmt --names` only exports published methods whose address is direct code. Import
-slots and addresses outside executable sections are counted and reported on stderr,
-not sent to Ghidra. `vmt` and `enum` reject PE32+ images, keep the Python exit codes
+`vmt --names` only exports published methods whose address is a plausible byte in
+file-backed executable code. Import slots, zero-fill, padding without content,
+truncated regions and addresses outside executable sections are counted and reported
+on stderr, not sent to Ghidra. This stage does not confirm that the byte is a real
+function start; that needs the decoder and CFG from a later stage. `vmt` and `enum` reject PE32+ images, keep the Python exit codes
 for absent classes and types, and escape names from the file before writing. Virtual
 slot and interface metadata are exposed through `ClassIndex` for the later `vcall`
 stage; call resolution is not implemented here.

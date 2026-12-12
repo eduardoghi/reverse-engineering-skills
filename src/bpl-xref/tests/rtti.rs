@@ -1,8 +1,8 @@
 #![forbid(unsafe_code)]
 
 use bpl_xref::{
-    Budget, ClassIndex, ImportTable, Limits, Parent, PeView, TableIssue, TableState, Va, VmtLayout,
-    VmtOptions, enum_command, vmt_command,
+    Budget, ClassIndex, ImportTable, Limits, MethodTarget, Parent, PeView, TableIssue, TableState,
+    Va, VmtLayout, VmtOptions, enum_command, method_target, vmt_command,
 };
 
 const OPTIONAL: usize = 0x98;
@@ -318,20 +318,20 @@ fn reads_published_methods_fields_and_ancestry() {
     let methods = index
         .published_methods(&view, Va(derived.vmt), &mut budget)
         .unwrap();
-    assert_eq!(methods.len(), 2);
-    assert_eq!(methods[0].name, b"Run");
-    assert_eq!(methods[0].code, Va(old_code));
+    assert_eq!(methods.methods.len(), 2);
+    assert_eq!(methods.methods[0].name, b"Run");
+    assert_eq!(methods.methods[0].code, Va(old_code));
     let fields = index
         .published_fields(&view, &imports, Va(derived.vmt), &mut budget)
         .unwrap();
-    assert_eq!(fields[0].offset, 0x40);
-    assert_eq!(fields[0].name, b"Pet");
-    assert_eq!(fields[0].class, b"THelper");
-    let (chain, imported) = index
+    assert_eq!(fields.fields[0].offset, 0x40);
+    assert_eq!(fields.fields[0].name, b"Pet");
+    assert_eq!(fields.fields[0].class, b"THelper");
+    let ancestry = index
         .ancestry(&view, &imports, Va(derived.vmt), &mut budget)
         .unwrap();
-    assert_eq!(chain, [Va(derived.vmt), Va(base.vmt)]);
-    assert!(imported.is_none());
+    assert_eq!(ancestry.chain, [Va(derived.vmt), Va(base.vmt)]);
+    assert!(ancestry.imported.is_none());
     assert!(matches!(
         index
             .parent(&view, &imports, Va(derived.vmt), &mut budget)
@@ -353,10 +353,11 @@ fn ancestry_stops_at_a_cycle() {
     let (view, mut budget) = parse(&data);
     let index = ClassIndex::discover(&view, &mut budget).unwrap();
     let imports = ImportTable::parse(&view, &mut budget).unwrap();
-    let (chain, _) = index
+    let ancestry = index
         .ancestry(&view, &imports, Va(a.vmt), &mut budget)
         .unwrap();
-    assert_eq!(chain, [Va(a.vmt), Va(b.vmt)]);
+    assert_eq!(ancestry.chain, [Va(a.vmt), Va(b.vmt)]);
+    assert_eq!(ancestry.status.state(), TableState::Partial);
 }
 
 #[test]
@@ -424,12 +425,15 @@ fn truncated_method_and_field_tables_keep_what_is_readable() {
     text.u16(11);
     text.ptr(code);
     text.put(&[3, b'R', b'u', b'n']);
+    let main = vmt(&mut text, "TMain", 19, 0, methods, 0, 0, &[]);
     let fields = text.u16(5);
     text.ptr(0x7FFF_0000);
     text.u32(0x40);
     text.u16(0);
     text.put(&[3, b'P', b'e', b't']);
-    let main = vmt(&mut text, "TMain", 19, 0, methods, fields, 0, &[]);
+    text.put(&[9, b'X']);
+    let cell_offset = (main.cell - BASE - u64::from(TEXT_RVA)) as usize;
+    text.patch_u32(cell_offset + 5 * 4, fields as u32);
     let data = image(&text.body, &text.relocs, &[]);
     let (view, mut budget) = parse(&data);
     let index = ClassIndex::discover(&view, &mut budget).unwrap();
@@ -437,14 +441,50 @@ fn truncated_method_and_field_tables_keep_what_is_readable() {
     let methods = index
         .published_methods(&view, Va(main.vmt), &mut budget)
         .unwrap();
-    assert!(!methods.is_empty());
-    assert_eq!(methods[0].name, b"Run");
+    assert!(!methods.methods.is_empty());
+    assert_eq!(methods.methods[0].name, b"Run");
+    assert_eq!(methods.status.state(), TableState::Partial);
+    assert!(
+        methods
+            .status
+            .issues()
+            .any(|(issue, _)| issue == TableIssue::MethodTable)
+    );
     let fields = index
         .published_fields(&view, &imports, Va(main.vmt), &mut budget)
         .unwrap();
-    assert!(!fields.is_empty());
-    assert_eq!(fields[0].name, b"Pet");
-    assert_eq!(fields[0].class, b"?");
+    assert!(!fields.fields.is_empty());
+    assert_eq!(fields.fields[0].name, b"Pet");
+    assert_eq!(fields.fields[0].class, b"?");
+    assert_eq!(fields.status.state(), TableState::Partial);
+    assert!(
+        fields
+            .status
+            .issues()
+            .any(|(issue, _)| issue == TableIssue::FieldTable)
+    );
+    assert_eq!(fields.class_status.state(), TableState::Invalid);
+    assert!(
+        fields
+            .class_status
+            .issues()
+            .any(|(issue, _)| issue == TableIssue::FieldClassTable)
+    );
+    let mut out = Vec::new();
+    let report = vmt_command(
+        &mut out,
+        &view,
+        &imports,
+        &VmtOptions {
+            classes: vec!["TMain".to_owned()],
+            names: false,
+        },
+        &mut budget,
+    )
+    .unwrap();
+    assert_eq!(report.methods.state, TableState::Partial);
+    assert_eq!(report.fields.state, TableState::Partial);
+    assert_eq!(report.field_types.state, TableState::Invalid);
 }
 
 fn imports(section: &mut Section, dll: &str, names: &[&str]) -> (u32, u32, Vec<u64>) {
@@ -510,13 +550,13 @@ fn imported_parent_and_field_class_are_named() {
     let fields = index
         .published_fields(&view, &imports, Va(main.vmt), &mut budget)
         .unwrap();
-    assert_eq!(fields[0].class, b"TButton");
-    let (chain, imported) = index
+    assert_eq!(fields.fields[0].class, b"TButton");
+    let ancestry = index
         .ancestry(&view, &imports, Va(main.vmt), &mut budget)
         .unwrap();
-    assert_eq!(chain, [Va(main.vmt)]);
+    assert_eq!(ancestry.chain, [Va(main.vmt)]);
     assert_eq!(
-        imported,
+        ancestry.imported,
         Some((b"vcl70.bpl".to_vec(), b"@Forms@TForm@".to_vec()))
     );
     let _ = base;
@@ -805,7 +845,8 @@ fn a_truncated_method_name_is_not_reported() {
     let methods = index
         .published_methods(&view, Va(main.vmt), &mut budget)
         .unwrap();
-    assert!(methods.is_empty());
+    assert!(methods.methods.is_empty());
+    assert_eq!(methods.status.state(), TableState::Invalid);
 }
 
 #[test]
@@ -821,12 +862,11 @@ fn a_method_record_shorter_than_its_fields_is_not_reported() {
     let data = image(&text.body, &text.relocs, &[]);
     let (view, mut budget) = parse(&data);
     let index = ClassIndex::discover(&view, &mut budget).unwrap();
-    assert!(
-        index
-            .published_methods(&view, Va(main.vmt), &mut budget)
-            .unwrap()
-            .is_empty()
-    );
+    let methods = index
+        .published_methods(&view, Va(main.vmt), &mut budget)
+        .unwrap();
+    assert!(methods.methods.is_empty());
+    assert_eq!(methods.status.state(), TableState::Invalid);
 }
 
 #[test]
@@ -922,6 +962,7 @@ fn a_shared_method_table_is_charged_on_every_read() {
         index
             .published_methods(&view, Va(first.vmt), &mut budget)
             .unwrap()
+            .methods
             .len(),
         1
     );
@@ -929,6 +970,7 @@ fn a_shared_method_table_is_charged_on_every_read() {
         index
             .published_methods(&view, Va(second.vmt), &mut budget)
             .unwrap()
+            .methods
             .len(),
         1
     );
@@ -958,4 +1000,142 @@ fn a_long_class_name_is_charged_before_it_is_kept() {
         ClassIndex::discover(&view, &mut tight),
         Err(bpl_xref::Error::Limit("memory"))
     ));
+}
+
+#[test]
+fn an_import_slot_is_not_a_direct_code_target() {
+    let mut text = Section::default();
+    let (import_rva, import_size, slots) = imports(&mut text, "vcl70.bpl", &["@Forms@TForm@"]);
+    let data = image(&text.body, &text.relocs, &[(1, import_rva, import_size)]);
+    let (view, mut budget) = parse(&data);
+    let imports = ImportTable::parse(&view, &mut budget).unwrap();
+    assert_eq!(
+        method_target(&view, &imports, Va(slots[0]), &mut budget).unwrap(),
+        MethodTarget::ImportSlot
+    );
+}
+
+#[test]
+fn a_code_target_in_zero_fill_is_not_exported() {
+    let mut text = Section::default();
+    let methods = method_table(&mut text, &[("Zero", 0)]);
+    let _main = vmt(&mut text, "TMain", 19, 0, methods, 0, 0, &[]);
+    let target = BASE + u64::from(TEXT_RVA) + text.body.len() as u64 + 0x10;
+    let entry = (methods - BASE - u64::from(TEXT_RVA)) as usize;
+    text.patch_u32(entry + 4, target as u32);
+    let virtual_size = text.body.len() as u32 + 0x20;
+    let mut data = image(&text.body, &text.relocs, &[]);
+    let section = OPTIONAL + 96 + 16 * 8;
+    put_u32(&mut data, section + 8, virtual_size);
+    let (view, mut budget) = parse(&data);
+    let imports = ImportTable::parse(&view, &mut budget).unwrap();
+    assert_eq!(
+        method_target(&view, &imports, Va(target), &mut budget).unwrap(),
+        MethodTarget::UnbackedCode
+    );
+    let mut out = Vec::new();
+    let report = vmt_command(
+        &mut out,
+        &view,
+        &imports,
+        &VmtOptions {
+            classes: vec!["TMain".to_owned()],
+            names: true,
+        },
+        &mut budget,
+    )
+    .unwrap();
+    assert_eq!(report.skipped_methods, 1);
+    assert!(out.is_empty());
+}
+
+#[test]
+fn a_subrange_outside_its_base_is_not_confirmed() {
+    let mut text = Section::default();
+    let base = text.va();
+    text.put(&[3]);
+    text.short_string("TBaseVals");
+    text.put(&[1]);
+    text.u32(0);
+    text.u32(2);
+    let base_cell = text.va();
+    text.u32(0);
+    for name in ["kZero", "kOne", "kTwo"] {
+        text.short_string(name);
+    }
+    text.align(4);
+    let cell = text.ptr(base);
+    text.patch_u32(
+        (base_cell - BASE - u64::from(TEXT_RVA)) as usize,
+        cell as u32,
+    );
+    text.align(4);
+    text.put(&[3]);
+    text.short_string("TBadRange");
+    text.put(&[1]);
+    text.u32(1);
+    text.u32(5);
+    text.ptr(cell);
+    text.put(&[0; 8]);
+    let data = image(&text.body, &text.relocs, &[]);
+    let (view, mut budget) = parse(&data);
+    let imports = ImportTable::parse(&view, &mut budget).unwrap();
+    let scan =
+        bpl_xref::enumerated_types(&view, &imports, &[Some(b"TBadRange".to_vec())], &mut budget)
+            .unwrap();
+    assert_eq!(scan.unrecovered, 1);
+    assert!(matches!(
+        scan.types[0][0].values,
+        bpl_xref::EnumValues::Unrecovered
+    ));
+}
+
+#[test]
+fn an_imported_enum_base_is_external_and_not_validated() {
+    let mut text = Section::default();
+    let (import_rva, import_size, slots) =
+        imports(&mut text, "rtl.bpl", &["@System@TExternalEnum@"]);
+    text.put(&[3]);
+    text.short_string("TExternalSubrange");
+    text.put(&[1]);
+    text.u32(0);
+    text.u32(1);
+    text.ptr(slots[0]);
+    text.put(&[0; 8]);
+    let data = image(&text.body, &text.relocs, &[(1, import_rva, import_size)]);
+    let (view, mut budget) = parse(&data);
+    let imports = ImportTable::parse(&view, &mut budget).unwrap();
+    let scan = bpl_xref::enumerated_types(
+        &view,
+        &imports,
+        &[Some(b"TExternalSubrange".to_vec())],
+        &mut budget,
+    )
+    .unwrap();
+    match &scan.types[0][0].values {
+        bpl_xref::EnumValues::ExternalSubrange(base) => assert_eq!(base, "@System@TExternalEnum@"),
+        other => panic!("expected external subrange, got {other:?}"),
+    }
+}
+
+#[test]
+fn an_interface_table_that_is_truncated_is_invalid() {
+    let mut text = Section::default();
+    let main = vmt(&mut text, "TMain", 19, 0, 0, 0, 0, &[]);
+    let table = text.va();
+    text.u32(1);
+    text.put(&[0; 10]);
+    let cell_offset = (main.cell - BASE - u64::from(TEXT_RVA)) as usize;
+    text.patch_u32(cell_offset + 4, table as u32);
+    let data = image(&text.body, &text.relocs, &[]);
+    let (view, mut budget) = parse(&data);
+    let index = ClassIndex::discover(&view, &mut budget).unwrap();
+    let class = index.class(Va(main.vmt)).unwrap();
+    assert_eq!(class.interface_status().state(), TableState::Invalid);
+    assert!(
+        class
+            .interface_status()
+            .issues()
+            .any(|(issue, _)| issue == TableIssue::InterfaceTable)
+    );
 }

@@ -1,9 +1,10 @@
 use crate::image::Directory;
 use crate::{Error, PeView, Result};
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum TableState {
     /// No advertised directory.
+    #[default]
     Absent,
     /// All navigable records were validated. Size inconsistencies may still be reported.
     Complete,
@@ -48,9 +49,15 @@ pub enum TableIssue {
     ResourceEntries,
     ResourceOutsideSize,
     ResourceName,
+    VmtHeader,
+    MethodTable,
+    FieldTable,
+    FieldClassTable,
+    InterfaceTable,
+    Ancestry,
 }
 
-const ISSUES: [TableIssue; 22] = [
+const ISSUES: [TableIssue; 28] = [
     TableIssue::Directory,
     TableIssue::DeclaredImportSize,
     TableIssue::ExportAddresses,
@@ -73,6 +80,12 @@ const ISSUES: [TableIssue; 22] = [
     TableIssue::ResourceEntries,
     TableIssue::ResourceOutsideSize,
     TableIssue::ResourceName,
+    TableIssue::VmtHeader,
+    TableIssue::MethodTable,
+    TableIssue::FieldTable,
+    TableIssue::FieldClassTable,
+    TableIssue::InterfaceTable,
+    TableIssue::Ancestry,
 ];
 
 impl TableIssue {
@@ -100,10 +113,17 @@ impl TableIssue {
             Self::ResourceEntries => "resource-entries",
             Self::ResourceOutsideSize => "resource-outside-size",
             Self::ResourceName => "resource-name",
+            Self::VmtHeader => "vmt-header",
+            Self::MethodTable => "method-table",
+            Self::FieldTable => "field-table",
+            Self::FieldClassTable => "field-class-table",
+            Self::InterfaceTable => "interface-table",
+            Self::Ancestry => "ancestry",
         }
     }
 }
 
+#[derive(Clone, Debug)]
 pub struct TableStatus {
     state: TableState,
     counts: [u64; ISSUES.len()],
@@ -144,6 +164,12 @@ impl TableStatus {
                 Ok(None)
             }
             Err(err) => Err(err),
+        }
+    }
+
+    pub(crate) fn present(&mut self) {
+        if self.state == TableState::Absent {
+            self.state = TableState::Complete;
         }
     }
 
