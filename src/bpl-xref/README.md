@@ -132,10 +132,26 @@ General registers are stored as masks, partial writes retain their 8, 16 or 32
 bit width, and memory operands retain base, index, scale, displacement, size,
 address width and effective segment. Sixteen-bit forms use SI/DI, thirty-two-bit
 forms use ESI/EDI, and string destinations keep ES while source overrides such
-as FS remain visible. The IR is fixed-size and contains no heap allocation.
+as FS remain visible. Repeated string accesses keep their element width and
+conditional access, and an implicit memory access equal to an explicit operand
+is not reported twice. The IR is fixed-size and contains no heap allocation.
 Instruction is 184 bytes, Operand 16, MemoryOperand 12 and Access 76 on the
 pinned toolchain. The 15 original bytes are not duplicated because they can be
 recovered safely from the original `PeView` using the address and length.
+
+The fixed-size masks aggregate general registers by their 32-bit index. Write
+widths are kept, but AL and AH both map to EAX, and reads are not split by
+width. The exact accesses, including LAHF/SAHF and explicit AL/AH operands, are
+available from `Decoder::for_each_exact_register_access`, which re-decodes the
+original bytes and charges the work to the budget. The fixed arrays for other
+registers and implicit memory are bounded; `Access::is_complete` is false when
+an exceptional instruction such as SKINIT or PUSHAD exceeds them, so a truncated
+access list is never presented as complete.
+
+`Decoder::new` charges the iced factory collections for their observed maximum
+growth, with 96 register entries, 32 memory entries and 34 work units per
+instruction. iced has no API to reserve these capacities, so the charge is
+conservative and happens before semantic collection.
 
 A separate compatibility renderer reproduces the initial Capstone text used by
 the Python command. It is not used for semantic decisions. The preserved probe

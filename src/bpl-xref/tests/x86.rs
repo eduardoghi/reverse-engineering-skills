@@ -2,6 +2,7 @@
 
 use bpl_xref::x86::{DecodeError, Decoder, RegionKind};
 use bpl_xref::{Budget, Limits, PeKind, PeView, Va};
+use iced_x86::{OpAccess, Register};
 
 const OPTIONAL: usize = 0x98;
 const HEADERS: usize = 0x400;
@@ -197,6 +198,22 @@ fn semantic_collection_is_charged_before_the_instruction() {
 }
 
 #[test]
+fn decode_and_semantic_work_are_charged_before_collection() {
+    let data = image(&[0x90], 1, 1, &[]);
+    let (view, _) = parse(&data);
+    let mut budget = Budget::new(Limits {
+        memory_bytes: u64::MAX,
+        work: 40,
+        ..Limits::default()
+    });
+    let mut decoder = Decoder::new(&view, &mut budget).unwrap();
+    let error = decoder
+        .decode(Va(BASE + u64::from(TEXT_RVA)), &mut budget)
+        .unwrap_err();
+    assert!(matches!(error, DecodeError::Budget(_)));
+}
+
+#[test]
 fn decoder_initialization_is_charged() {
     let data = image(&[0x90], 1, 1, &[]);
     let (view, _) = parse(&data);
@@ -238,4 +255,52 @@ fn rejects_an_image_outside_the_32_bit_address_space() {
     put_u32(&mut data, OPTIONAL + 56, 0x2000);
     let mut budget = Budget::default();
     assert!(PeView::parse(&data, &mut budget).is_err());
+}
+
+#[test]
+fn exact_register_access_recovers_partial_and_implicit_registers() {
+    let data = image(&[0x9f, 0x9e, 0xb0, 0x01, 0xb4, 0x02], 6, 6, &[]);
+    let (view, mut budget) = parse(&data);
+    let mut decoder = Decoder::new(&view, &mut budget).unwrap();
+    let base = Va(BASE + u64::from(TEXT_RVA));
+    let cases: [(u64, Register, OpAccess); 4] = [
+        (0, Register::AH, OpAccess::Write),
+        (1, Register::AH, OpAccess::Read),
+        (2, Register::AL, OpAccess::Write),
+        (4, Register::AH, OpAccess::Write),
+    ];
+    for (offset, register, access) in cases {
+        let va = Va(base.0 + offset);
+        let instruction = decoder.decode(va, &mut budget).unwrap();
+        assert!(
+            instruction.access.write_gpr.contains(Register::EAX)
+                || instruction.access.read_gpr.contains(Register::EAX)
+        );
+        let mut exact = Vec::new();
+        decoder
+            .for_each_exact_register_access(va, &mut budget, |reg, acc| {
+                exact.push((reg, acc));
+            })
+            .unwrap();
+        assert!(
+            exact.contains(&(register, access)),
+            "missing {register:?} {access:?} in {exact:?}"
+        );
+    }
+}
+
+#[test]
+fn exact_register_access_is_budgeted() {
+    let data = image(&[0x9f], 1, 1, &[]);
+    let (view, _) = parse(&data);
+    let mut budget = Budget::new(Limits {
+        memory_bytes: u64::MAX,
+        work: 1,
+        ..Limits::default()
+    });
+    let mut decoder = Decoder::new(&view, &mut budget).unwrap();
+    let error = decoder
+        .for_each_exact_register_access(Va(BASE + u64::from(TEXT_RVA)), &mut budget, |_, _| {})
+        .unwrap_err();
+    assert!(matches!(error, DecodeError::Budget(_)));
 }

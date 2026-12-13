@@ -8,7 +8,7 @@ use std::env;
 use std::path::Path;
 use std::time::Instant;
 
-use bpl_xref::x86::{DecodeError, Decoder, format_instruction, ir_sizes};
+use bpl_xref::x86::{DecodeError, Decoder, OperandKind, format_instruction, ir_sizes};
 use bpl_xref::{Budget, ImageBytes, PeKind, PeView, Rva, Va};
 use iced_x86::{Decoder as IcedDecoder, DecoderOptions, Instruction as IcedInstruction};
 
@@ -146,41 +146,143 @@ fn trace(image: &PeView<'_>, start: Va, count: usize, budget: &mut Budget) {
     let mut va = start;
     let mut emitted = 0usize;
     while emitted < count {
-        match decoder.decode(va, budget) {
-            Ok(instruction) => {
-                println!(
-                    "{:08x}\tok\t{}\t{:?}\t{}\t{}",
-                    va.0,
-                    instruction.len,
-                    instruction.flow,
-                    instruction.op_count,
-                    format_instruction(&instruction)
-                );
-                va = Va(va.0 + u64::from(instruction.len));
-            }
-            Err(DecodeError::Invalid { length, .. }) => {
-                println!("{:08x}\tinvalid\t{length}\t\t0\t", va.0);
-                va = Va(va.0 + 1);
-            }
+        let line = match decoder.decode(va, budget) {
+            Ok(instruction) => ok_line(va, &instruction),
+            Err(DecodeError::Invalid { length, .. }) => status_line(va, "invalid", length, ""),
             Err(DecodeError::Truncated { available, .. }) => {
-                println!("{:08x}\ttruncated\t{available}\t\t0\t", va.0);
-                va = Va(va.0 + 1);
+                status_line(va, "truncated", available, "")
             }
             Err(DecodeError::Unbacked { .. }) | Err(DecodeError::Unmapped(_)) => {
-                println!("{:08x}\tunbacked\t0\t\t0\t", va.0);
-                va = Va(va.0 + 1);
+                status_line(va, "unbacked", 0, "")
             }
-            Err(DecodeError::NotExecutable(_)) => {
-                println!("{:08x}\tnot-executable\t0\t\t0\t", va.0);
-                va = Va(va.0 + 1);
-            }
+            Err(DecodeError::NotExecutable(_)) => status_line(va, "not-executable", 0, ""),
             Err(DecodeError::UnsupportedImage { .. }) | Err(DecodeError::AddressSpace) => {
                 panic!("image rejected by decoder");
             }
             Err(DecodeError::Budget(error)) => panic!("budget: {error}"),
-        }
+        };
+        println!("{line}");
+        let length = decoder_advance(&line).unwrap_or(1);
+        va = Va(va.0 + u64::from(length));
         emitted += 1;
     }
+}
+
+fn status_line(va: Va, status: &str, length: u8, text: &str) -> String {
+    format!("{:08x}\t{status}\t{length}\t-\t-\t-\t0\t-\t-\t{text}", va.0)
+}
+
+fn decoder_advance(line: &str) -> Option<u8> {
+    let mut fields = line.split('\t');
+    fields.next()?;
+    let status = fields.next()?;
+    let length = fields.next()?.parse().ok()?;
+    (status == "ok").then_some(length)
+}
+
+fn ok_line(va: Va, instruction: &bpl_xref::x86::Instruction) -> String {
+    let operands = instruction
+        .operands()
+        .iter()
+        .map(operand_token)
+        .collect::<Vec<_>>()
+        .join(";");
+    let target = instruction
+        .operands()
+        .iter()
+        .find_map(|operand| match operand.kind {
+            OperandKind::NearBranch { target, .. } => Some(format!("{target:x}")),
+            OperandKind::FarBranch {
+                selector, offset, ..
+            } => Some(format!("{selector:x}:{offset:x}")),
+            _ => None,
+        })
+        .unwrap_or_else(|| "-".to_owned());
+    format!(
+        "{:08x}\tok\t{}\t{:?}\t{:?}\t{target}\t{}\t{operands}\t{}\t{}",
+        va.0,
+        instruction.len,
+        instruction.flow,
+        instruction.condition,
+        instruction.op_count,
+        access_token(&instruction.access),
+        format_instruction(instruction)
+    )
+}
+
+fn operand_token(operand: &bpl_xref::x86::Operand) -> String {
+    let access = format!("{:?}", operand.access);
+    match &operand.kind {
+        OperandKind::Register(register) => {
+            format!("r:{register:?}:{}:{access}", register.size())
+        }
+        OperandKind::Memory(memory) => format!(
+            "m:{:?}:{:?}:{:?}:{}:{}:{:?}:{:?}:{:?}:{access}",
+            memory.segment,
+            memory.base,
+            memory.index,
+            memory.scale,
+            memory.displacement,
+            memory.size.size(),
+            memory.address_size,
+            memory.segment_visible
+        ),
+        OperandKind::Immediate { value, kind, size } => {
+            format!("i:{value}:{size}:{kind:?}:{access}")
+        }
+        OperandKind::NearBranch { target, kind } => {
+            format!("n:{target}:{kind:?}:{access}")
+        }
+        OperandKind::FarBranch {
+            selector,
+            offset,
+            kind,
+        } => format!("f:{selector}:{offset}:{kind:?}:{access}"),
+    }
+}
+
+fn access_token(access: &bpl_xref::x86::Access) -> String {
+    let other = access
+        .other()
+        .iter()
+        .map(|entry| format!("{:?}:{:?}", entry.register, entry.access))
+        .collect::<Vec<_>>()
+        .join(",");
+    let implicit = access
+        .implicit_memory()
+        .iter()
+        .map(|memory| {
+            format!(
+                "{:?}:{:?}:{:?}:{}:{}:{:?}:{:?}:{}",
+                memory.segment,
+                memory.base,
+                memory.index,
+                memory.scale,
+                memory.displacement,
+                memory.size,
+                memory.access,
+                memory.address_size as u32
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    format!(
+        "gprR={:x},gprW={:x},gpr8={:x},gpr16={:x},gpr32={:x},condR={:x},condW={:x},segR={:x},segW={:x},flags={:x}/{:x}/{:x}/{:x}/{:x},other={other},imem={implicit}",
+        access.read_gpr.0,
+        access.write_gpr.0,
+        access.write_gpr8.0,
+        access.write_gpr16.0,
+        access.write_gpr32.0,
+        access.conditional_read_gpr.0,
+        access.conditional_write_gpr.0,
+        access.read_segments.0,
+        access.write_segments.0,
+        access.read_flags,
+        access.written_flags,
+        access.cleared_flags,
+        access.set_flags,
+        access.undefined_flags
+    )
 }
 
 fn raw_window<'a>(image: &PeView<'a>, rva: Rva, offset: u32, available: u32) -> &'a [u8] {

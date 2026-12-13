@@ -4,7 +4,8 @@ use std::mem::size_of;
 
 use iced_x86::{
     CodeSize, Decoder as IcedDecoder, DecoderError, DecoderOptions, Instruction as IcedInstruction,
-    InstructionInfoFactory, OpAccess, OpKind, Register, UsedMemory, UsedRegister,
+    InstructionInfoFactory, MemorySize, Mnemonic, OpAccess, OpKind, Register, UsedMemory,
+    UsedRegister,
 };
 
 use super::ir::{
@@ -14,9 +15,14 @@ use super::ir::{
 use crate::{AddressRegion, Budget, Error, PeKind, PeView, Va};
 
 const MAX_INSTRUCTION_BYTES: u32 = 15;
-const DECODE_WORK: u64 = 32;
-const FACTORY_REGISTER_CAPACITY: usize = 32;
-const FACTORY_MEMORY_CAPACITY: usize = 16;
+const DECODE_WORK: u64 = 40;
+/// Cumulative iced `Vec` growth for the register collection. The iced default
+/// capacity is 10 and `Vec` doubles, so the observed maximum of 25 used
+/// registers allocates 10 + 20 + 40 entries over the factory lifetime.
+const FACTORY_REGISTER_CAPACITY: usize = 96;
+/// Cumulative iced `Vec` growth for the memory collection. The iced default
+/// capacity is 8 and the observed maximum in 32-bit mode is 8.
+const FACTORY_MEMORY_CAPACITY: usize = 32;
 const IMAGE_FILE_MACHINE_I386: u16 = 0x14c;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -87,6 +93,36 @@ impl<'a> Decoder<'a> {
         va: Va,
         budget: &mut Budget,
     ) -> std::result::Result<Instruction, DecodeError> {
+        let raw = self.decode_raw(va, budget)?;
+        Ok(convert(&raw, va, self.info.info(&raw)))
+    }
+
+    /// Enumerates the exact register accesses of the instruction at `va`.
+    ///
+    /// The fixed-size IR aggregates general registers by their 32-bit index and
+    /// keeps only write widths, so it cannot distinguish AL from AH. This
+    /// re-decodes the instruction and visits each exact access. The work is
+    /// charged to `budget` before the semantic collection.
+    pub fn for_each_exact_register_access(
+        &mut self,
+        va: Va,
+        budget: &mut Budget,
+        mut visit: impl FnMut(Register, OpAccess),
+    ) -> std::result::Result<(), DecodeError> {
+        let raw = self.decode_raw(va, budget)?;
+        let info = self.info.info(&raw);
+        for used in info.used_registers() {
+            visit(used.register(), used.access());
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn decode_raw(
+        &mut self,
+        va: Va,
+        budget: &mut Budget,
+    ) -> std::result::Result<IcedInstruction, DecodeError> {
         let rva = self.image.va_to_rva(va).ok_or(DecodeError::Unmapped(va))?;
         let section = self
             .image
@@ -167,8 +203,7 @@ impl<'a> Decoder<'a> {
                 length: raw.len() as u8,
             });
         }
-        let instruction = convert(&raw, va, self.info.info(&raw));
-        Ok(instruction)
+        Ok(raw)
     }
 }
 
@@ -361,7 +396,7 @@ fn build_access(
             index: used.index(),
             scale: used.scale() as u8,
             displacement: normalize_mem_ref_displacement(used),
-            size: used.memory_size(),
+            size: element_size(raw.mnemonic(), used.memory_size()),
             access: used.access(),
             address_size: used.address_size(),
         };
@@ -378,11 +413,6 @@ fn build_access(
         } else {
             access.overflow = true;
         }
-    }
-    if info.used_registers().len() > FACTORY_REGISTER_CAPACITY
-        || info.used_memory().len() > FACTORY_MEMORY_CAPACITY
-    {
-        access.overflow = true;
     }
     access
 }
@@ -496,9 +526,41 @@ fn memory_operand(raw: &IcedInstruction, kind: OpKind) -> MemoryOperand {
         index,
         scale: raw.memory_index_scale() as u8,
         displacement,
-        size: raw.memory_size(),
+        size: element_size(raw.mnemonic(), raw.memory_size()),
         address_size,
         segment_visible,
+    }
+}
+
+#[inline]
+fn element_size(mnemonic: Mnemonic, size: MemorySize) -> MemorySize {
+    if size != MemorySize::Unknown {
+        return size;
+    }
+    match mnemonic {
+        Mnemonic::Movsb
+        | Mnemonic::Stosb
+        | Mnemonic::Lodsb
+        | Mnemonic::Scasb
+        | Mnemonic::Cmpsb
+        | Mnemonic::Insb
+        | Mnemonic::Outsb
+        | Mnemonic::Xlatb => MemorySize::UInt8,
+        Mnemonic::Movsw
+        | Mnemonic::Stosw
+        | Mnemonic::Lodsw
+        | Mnemonic::Scasw
+        | Mnemonic::Cmpsw
+        | Mnemonic::Insw
+        | Mnemonic::Outsw => MemorySize::UInt16,
+        Mnemonic::Movsd
+        | Mnemonic::Stosd
+        | Mnemonic::Lodsd
+        | Mnemonic::Scasd
+        | Mnemonic::Cmpsd
+        | Mnemonic::Insd
+        | Mnemonic::Outsd => MemorySize::UInt32,
+        _ => size,
     }
 }
 
@@ -842,6 +904,90 @@ mod tests {
         assert!(!super::conditional_read(OpAccess::ReadCondWrite));
         assert!(super::conditional_write(OpAccess::ReadCondWrite));
         assert!(super::reads(OpAccess::ReadCondWrite));
+    }
+
+    fn memory_operands(
+        instruction: &super::Instruction,
+    ) -> Vec<(super::super::ir::MemoryOperand, OpAccess)> {
+        instruction
+            .operands()
+            .iter()
+            .filter_map(|operand| match operand.kind {
+                OperandKind::Memory(memory) => Some((memory, operand.access)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn rep_movs_does_not_duplicate_explicit_memory_as_implicit() {
+        let instruction = decode_bytes(b"\xf3\xa4", Va(0x401000)).unwrap();
+        let memory = memory_operands(&instruction);
+        assert_eq!(memory.len(), 2);
+        assert_eq!(memory[0].0.size, MemorySize::UInt8);
+        assert_eq!(memory[0].1, OpAccess::CondWrite);
+        assert_eq!(memory[1].0.size, MemorySize::UInt8);
+        assert_eq!(memory[1].1, OpAccess::CondRead);
+        assert_eq!(instruction.access.implicit_memory_count, 0);
+        assert!(instruction.access.is_complete());
+    }
+
+    #[test]
+    fn rep_stos_keeps_element_width_and_conditional_access() {
+        let instruction = decode_bytes(b"\xf3\xab", Va(0x401000)).unwrap();
+        let memory = memory_operands(&instruction);
+        assert_eq!(memory.len(), 1);
+        assert_eq!(memory[0].0.size, MemorySize::UInt32);
+        assert_eq!(memory[0].1, OpAccess::CondWrite);
+        assert_eq!(instruction.access.implicit_memory_count, 0);
+        assert!(instruction.access.is_complete());
+    }
+
+    #[test]
+    fn rep_movs_with_address_and_segment_override_keeps_both_accesses() {
+        for (bytes, address_size) in [
+            (b"\x67\xf3\xa4".as_slice(), super::CodeSize::Code16),
+            (b"\x64\xf3\xa4".as_slice(), super::CodeSize::Code32),
+            (b"\x67\x64\xf3\xa4".as_slice(), super::CodeSize::Code16),
+        ] {
+            let instruction = decode_bytes(bytes, Va(0x401000)).unwrap();
+            let memory = memory_operands(&instruction);
+            assert_eq!(memory.len(), 2, "{bytes:02x?}");
+            assert_eq!(memory[0].0.size, MemorySize::UInt8);
+            assert_eq!(memory[1].0.size, MemorySize::UInt8);
+            assert_eq!(memory[0].0.address_size, address_size);
+            assert_eq!(memory[1].0.address_size, address_size);
+            assert_eq!(memory[0].0.segment, Register::ES);
+            assert!(memory[0].0.segment_visible);
+            assert_eq!(instruction.access.implicit_memory_count, 0);
+            assert!(instruction.access.is_complete());
+        }
+    }
+
+    #[test]
+    fn push_keeps_the_explicit_memory_and_the_implicit_stack_write() {
+        let instruction = decode_bytes(b"\xff\x30", Va(0x401000)).unwrap();
+        let memory = memory_operands(&instruction);
+        assert_eq!(memory.len(), 1);
+        assert_eq!(memory[0].0.size, MemorySize::UInt32);
+        assert_eq!(memory[0].1, OpAccess::Read);
+        let implicit = instruction.access.implicit_memory();
+        assert_eq!(implicit.len(), 1);
+        assert_eq!(implicit[0].segment, Register::SS);
+        assert_eq!(implicit[0].base, Register::ESP);
+        assert_eq!(implicit[0].access, OpAccess::Write);
+        assert!(instruction.access.is_complete());
+    }
+
+    #[test]
+    fn real_metadata_overflow_is_reported_for_exceptional_instructions() {
+        let skinit = decode_bytes(b"\x0f\x01\xde", Va(0x401000)).unwrap();
+        assert!(!skinit.access.is_complete());
+        assert_eq!(skinit.access.other().len(), 6);
+
+        let pushad = decode_bytes(b"\x60", Va(0x401000)).unwrap();
+        assert!(!pushad.access.is_complete());
+        assert_eq!(pushad.access.implicit_memory().len(), 2);
     }
 
     #[test]
