@@ -4,7 +4,8 @@ use std::mem::size_of;
 
 use memchr::{memchr_iter, memmem};
 
-use crate::dfm::{json_form, list_line, read_forms, text_lines};
+use crate::dfm::{json_form, list_line, read_forms, safe_text, text_lines};
+use crate::events::EventResolver;
 use crate::rtti::{
     ClassIndex, EnumScan, EnumValues, MethodTarget, Parent, PublishedMethod, enumerated_types,
     identifier, imported_class, method_target,
@@ -47,14 +48,14 @@ pub struct DfmOptions {
 pub struct DfmReport {
     pub resources: TableState,
     pub resource_issues: Vec<(TableIssue, u64)>,
+    pub events: Option<crate::events::EventReport>,
 }
 
 #[derive(Debug)]
 pub enum DfmCommandError {
     Error(Error),
-    NoForms(DfmReport),
-    NoSelection(DfmReport),
-    EventsUnavailable(DfmReport),
+    NoForms(Box<DfmReport>),
+    NoSelection(Box<DfmReport>),
 }
 
 impl From<Error> for DfmCommandError {
@@ -97,7 +98,12 @@ pub struct TableSummary {
 }
 
 impl TableSummary {
-    fn note(&mut self, issue: TableIssue, state: TableState, budget: &mut Budget) -> Result<()> {
+    pub(crate) fn note(
+        &mut self,
+        issue: TableIssue,
+        state: TableState,
+        budget: &mut Budget,
+    ) -> Result<()> {
         budget.work(1)?;
         if let Some(entry) = self.issues.iter_mut().find(|(known, _)| *known == issue) {
             entry.1 = entry.1.saturating_add(1);
@@ -108,7 +114,7 @@ impl TableSummary {
         Ok(())
     }
 
-    fn merge(&mut self, status: &TableStatus, budget: &mut Budget) -> Result<()> {
+    pub(crate) fn merge(&mut self, status: &TableStatus, budget: &mut Budget) -> Result<()> {
         for (issue, count) in status.issues() {
             budget.work(1)?;
             if let Some(entry) = self.issues.iter_mut().find(|(known, _)| *known == issue) {
@@ -389,16 +395,11 @@ pub fn run_dfm<W: Write>(
 ) -> std::result::Result<DfmReport, DfmCommandError> {
     let report = read_forms(image, budget)?;
     if report.forms.is_empty() {
-        return Err(DfmCommandError::NoForms(DfmReport {
+        return Err(DfmCommandError::NoForms(Box::new(DfmReport {
             resources: report.resources,
             resource_issues: report.resource_issues,
-        }));
-    }
-    if options.events && !options.json {
-        return Err(DfmCommandError::EventsUnavailable(DfmReport {
-            resources: report.resources,
-            resource_issues: report.resource_issues,
-        }));
+            events: None,
+        })));
     }
     let selected = if !options.forms.is_empty() {
         let mut wanted = Vec::new();
@@ -426,10 +427,11 @@ pub fn run_dfm<W: Write>(
             }
         }
         if selected.is_empty() {
-            return Err(DfmCommandError::NoSelection(DfmReport {
+            return Err(DfmCommandError::NoSelection(Box::new(DfmReport {
                 resources: report.resources,
                 resource_issues: report.resource_issues,
-            }));
+                events: None,
+            })));
         }
         selected
     } else if options.all || options.json || options.events {
@@ -440,9 +442,17 @@ pub fn run_dfm<W: Write>(
         }
         selected
     } else {
+        let exports = ExportTable::parse(image, budget)?;
+        let imports = ImportTable::parse(image, budget)?;
+        let index = ClassIndex::discover(image, budget)?;
+        let mut resolver = EventResolver::new(image, &imports, &index, &exports, budget)?;
         let mut lines = Vec::new();
         for form in &report.forms {
-            let line = list_line(form, budget)?;
+            let events = match &form.object {
+                Some(object) => resolver.count_events(object, budget)?,
+                None => 0,
+            };
+            let line = list_line(form, events, budget)?;
             budget.push(&mut lines, line)?;
         }
         for line in lines {
@@ -451,6 +461,7 @@ pub fn run_dfm<W: Write>(
         return Ok(DfmReport {
             resources: report.resources,
             resource_issues: report.resource_issues,
+            events: Some(resolver.report()),
         });
     };
 
@@ -482,6 +493,54 @@ pub fn run_dfm<W: Write>(
         return Ok(DfmReport {
             resources: report.resources,
             resource_issues: report.resource_issues,
+            events: None,
+        });
+    }
+
+    if options.events {
+        let exports = ExportTable::parse(image, budget)?;
+        let imports = ImportTable::parse(image, budget)?;
+        let index = ClassIndex::discover(image, budget)?;
+        let mut resolver = EventResolver::new(image, &imports, &index, &exports, budget)?;
+        for form in selected {
+            let Some(object) = &form.object else {
+                let resource = safe_text(&form.resource, budget)?;
+                let error = form.error.as_deref().unwrap_or("");
+                let capacity = resource
+                    .len()
+                    .saturating_add(error.len())
+                    .saturating_add(48);
+                let line = budgeted_format(budget, capacity, || {
+                    format!("{resource}: unreadable: {error}")
+                })?;
+                write_line(out, budget, &line)?;
+                continue;
+            };
+            let events = resolver.collect_events(object, budget)?;
+            let resource = safe_text(&form.resource, budget)?;
+            for event in events {
+                let component = safe_text(&event.component, budget)?;
+                let name = safe_text(&event.event, budget)?;
+                let handler = safe_text(&event.handler, budget)?;
+                let capacity = resource
+                    .len()
+                    .saturating_add(component.len())
+                    .saturating_add(name.len())
+                    .saturating_add(handler.len())
+                    .saturating_add(8);
+                let line = budgeted_format(budget, capacity, || {
+                    format!("{resource}  {component}.{name} = {handler}")
+                })?;
+                write_line(out, budget, &line)?;
+                for line in resolver.resolve(&event.owner, &event.handler, budget)? {
+                    write_line(out, budget, &line)?;
+                }
+            }
+        }
+        return Ok(DfmReport {
+            resources: report.resources,
+            resource_issues: report.resource_issues,
+            events: Some(resolver.report()),
         });
     }
 
@@ -493,6 +552,7 @@ pub fn run_dfm<W: Write>(
     Ok(DfmReport {
         resources: report.resources,
         resource_issues: report.resource_issues,
+        events: None,
     })
 }
 

@@ -11,9 +11,10 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use bpl_xref::{
-    Budget, CommandError, DfmCommandError, DfmOptions, EnumCommandError, ExportTable, ImageBytes,
-    ImportTable, Limits, PeKind, PeView, TableIssue, TableState, VmtCommandError, VmtOptions,
-    dfm_command, enum_command, flags_command, str_command, string_analysis, vmt_command,
+    Budget, CommandError, DfmCommandError, DfmOptions, EnumCommandError, EventReport, ExportTable,
+    ImageBytes, ImportTable, Limits, PeKind, PeView, TableIssue, TableState, VmtCommandError,
+    VmtOptions, dfm_command, enum_command, flags_command, str_command, string_analysis,
+    vmt_command,
 };
 
 fn main() -> ExitCode {
@@ -79,7 +80,7 @@ positional arguments:
 options:
   -h, --help     show this help message and exit
   --all          print every form as text
-  --events       event association is not available in this stage
+  --events       print event handlers and their exported or published methods
   --json         print forms as JSON
   --no-geometry  leave out position and size properties
 ";
@@ -524,6 +525,21 @@ fn run_enum(path: &Path, types: &[String]) -> Result<ExitCode, String> {
     }
 }
 
+fn event_warnings(report: Option<&EventReport>) {
+    let Some(report) = report else {
+        return;
+    };
+    warn("relocations", report.relocations, &report.relocation_issues);
+    warn("exports", report.exports.state, &report.exports.issues);
+    warn("imports", report.imports.state, &report.imports.issues);
+    warn(
+        "method tables",
+        report.methods.state,
+        &report.methods.issues,
+    );
+    warn("ancestry", report.ancestry.state, &report.ancestry.issues);
+}
+
 fn vmt_warnings(report: &bpl_xref::VmtReport) {
     warn("relocations", report.relocations, &report.relocation_issues);
     warn(
@@ -655,27 +671,22 @@ fn run_dfm(path: &Path, options: &DfmOptions) -> Result<ExitCode, String> {
         Ok(report) => {
             out.flush().map_err(|err| err.to_string())?;
             warn("resources", report.resources, &report.resource_issues);
+            event_warnings(report.events.as_ref());
             Ok(ExitCode::SUCCESS)
         }
         Err(DfmCommandError::NoForms(report)) => {
             out.flush().map_err(|err| err.to_string())?;
             warn("resources", report.resources, &report.resource_issues);
+            event_warnings(report.events.as_ref());
             eprintln!("bpl-xref: no form resources (RCDATA starting with TPF0)");
             Ok(ExitCode::FAILURE)
         }
         Err(DfmCommandError::NoSelection(report)) => {
             out.flush().map_err(|err| err.to_string())?;
             warn("resources", report.resources, &report.resource_issues);
+            event_warnings(report.events.as_ref());
             eprintln!(
                 "bpl-xref: no form with that resource, class or object name (run without FORM to list them)"
-            );
-            Ok(ExitCode::FAILURE)
-        }
-        Err(DfmCommandError::EventsUnavailable(report)) => {
-            out.flush().map_err(|err| err.to_string())?;
-            warn("resources", report.resources, &report.resource_issues);
-            eprintln!(
-                "bpl-xref: dfm --events depends on RTTI and VMT, not available in this stage"
             );
             Ok(ExitCode::FAILURE)
         }
