@@ -558,13 +558,14 @@ impl<'a> EventResolver<'a> {
         let ambiguous = distinct.len() > 1
             || invalid > 0
             || uncertain_at.is_some()
-            || !imported_lines.is_empty();
+            || !imported_lines.is_empty()
+            || precedence_uncertain;
         let mut lines = Vec::new();
         if ambiguous {
             if distinct.len() > 1 || !imported_lines.is_empty() {
                 self.report.ambiguous = self.report.ambiguous.saturating_add(1);
             }
-            if uncertain_at.is_some() || invalid > 0 {
+            if uncertain_at.is_some() || invalid > 0 || precedence_uncertain {
                 self.report.uncertain = self.report.uncertain.saturating_add(1);
             }
             for hit in &hits {

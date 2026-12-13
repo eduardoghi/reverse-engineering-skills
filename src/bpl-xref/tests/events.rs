@@ -711,3 +711,31 @@ fn a_partial_export_table_does_not_prove_a_match() {
     let events = report.events.expect("event report");
     assert_eq!(events.exports.state, TableState::Partial);
 }
+
+#[test]
+fn precedence_uncertainty_guards_a_single_published_method() {
+    let mut data = build();
+    // The export names are unavailable, so the published association cannot be proven.
+    patch_u32_rva(&mut data, EDATA_RVA + 24, 99);
+    let (view, mut budget) = parse(&data);
+    let options = DfmOptions {
+        forms: Vec::new(),
+        all: false,
+        events: true,
+        json: false,
+        no_geometry: false,
+    };
+    let (text, report) = dfm(&view, &options, &mut budget);
+    let partial = section(&text, 3, 4);
+    assert!(partial.contains("? 0x"));
+    assert!(partial.contains("TPartial.Run (published)"));
+    assert!(
+        !partial
+            .lines()
+            .any(|line| line.starts_with("    0x") && line.contains("(published)")),
+        "published association was not guarded\n{partial}"
+    );
+    assert!(partial.contains("the export table is incomplete or an exported target was discarded"));
+    let events = report.events.expect("event report");
+    assert!(events.uncertain >= 1);
+}
