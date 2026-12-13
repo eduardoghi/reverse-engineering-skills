@@ -12,6 +12,7 @@ mod rtti;
 mod strings;
 mod symbols;
 mod unicode_printable;
+pub mod x86;
 mod xref;
 
 pub use address::{FileOffset, Rva, Va};

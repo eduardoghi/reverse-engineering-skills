@@ -1,0 +1,642 @@
+//! Bounded iced-x86 adapter.
+
+use std::mem::size_of;
+
+use iced_x86::{
+    CodeSize, Decoder as IcedDecoder, DecoderError, DecoderOptions, Instruction as IcedInstruction,
+    InstructionInfoFactory, OpAccess, OpKind, Register, UsedMemory, UsedRegister,
+};
+
+use super::ir::{
+    Access, BranchKind, ImmediateKind, Instruction, MAX_OPERANDS, MemRef, MemoryOperand, Operand,
+    OperandKind, Prefixes, RegisterAccess, gpr_index, segment_index,
+};
+use crate::{AddressRegion, Budget, Error, PeView, Result, Va};
+
+const MAX_INSTRUCTION_BYTES: u32 = 15;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RegionKind {
+    ZeroFill,
+    Padding,
+    Truncated,
+    Unmapped,
+    NotExecutable,
+}
+
+#[derive(Debug)]
+pub enum DecodeError {
+    Unmapped(Va),
+    NotExecutable(Va),
+    Unbacked { address: Va, kind: RegionKind },
+    Truncated { address: Va, available: u8 },
+    Invalid { address: Va, length: u8 },
+    Budget(Error),
+}
+
+impl From<Error> for DecodeError {
+    fn from(error: Error) -> Self {
+        Self::Budget(error)
+    }
+}
+
+pub struct Decoder<'a> {
+    image: &'a PeView<'a>,
+    info: InstructionInfoFactory,
+}
+
+impl<'a> Decoder<'a> {
+    pub fn new(image: &'a PeView<'a>, budget: &mut Budget) -> Result<Self> {
+        let factory_bytes = size_of::<InstructionInfoFactory>()
+            + 10 * size_of::<UsedRegister>()
+            + 8 * size_of::<UsedMemory>();
+        budget.reserve(factory_bytes as u64)?;
+        Ok(Self {
+            image,
+            info: InstructionInfoFactory::new(),
+        })
+    }
+
+    /// Decodes one instruction at `va` inside one mapped, file-backed,
+    /// executable region. Bytes never cross into another RVA region.
+    pub fn decode(
+        &mut self,
+        va: Va,
+        budget: &mut Budget,
+    ) -> std::result::Result<Instruction, DecodeError> {
+        let rva = self.image.va_to_rva(va).ok_or(DecodeError::Unmapped(va))?;
+        let section = self
+            .image
+            .section_at(rva)
+            .ok_or(DecodeError::Unmapped(va))?;
+        if !section.executable {
+            return Err(DecodeError::NotExecutable(va));
+        }
+        let region = self.image.region(rva).ok_or(DecodeError::Unmapped(va))?;
+        let available = match region {
+            AddressRegion::File { available, .. } if available > 0 => available,
+            AddressRegion::ZeroFill { .. } => {
+                return Err(DecodeError::Unbacked {
+                    address: va,
+                    kind: RegionKind::ZeroFill,
+                });
+            }
+            AddressRegion::Padding { .. } => {
+                return Err(DecodeError::Unbacked {
+                    address: va,
+                    kind: RegionKind::Padding,
+                });
+            }
+            AddressRegion::Truncated { .. } => {
+                return Err(DecodeError::Unbacked {
+                    address: va,
+                    kind: RegionKind::Truncated,
+                });
+            }
+            AddressRegion::File { .. } => {
+                return Err(DecodeError::Unbacked {
+                    address: va,
+                    kind: RegionKind::Unmapped,
+                });
+            }
+        };
+        let window_len = available.min(MAX_INSTRUCTION_BYTES) as usize;
+        let tail = self
+            .image
+            .tail(rva)
+            .map_err(|_| DecodeError::Unmapped(va))?;
+        let window = &tail[..tail.len().min(window_len)];
+        if window.is_empty() {
+            return Err(DecodeError::Unbacked {
+                address: va,
+                kind: RegionKind::Unmapped,
+            });
+        }
+        budget.work(window.len() as u64)?;
+        let mut decoder = IcedDecoder::with_ip(32, window, va.0, DecoderOptions::NONE);
+        let mut raw = IcedInstruction::default();
+        decoder.decode_out(&mut raw);
+        match decoder.last_error() {
+            DecoderError::NoMoreBytes => {
+                return Err(DecodeError::Truncated {
+                    address: va,
+                    available: window.len() as u8,
+                });
+            }
+            DecoderError::InvalidInstruction => {
+                return Err(DecodeError::Invalid {
+                    address: va,
+                    length: raw.len() as u8,
+                });
+            }
+            DecoderError::None => {}
+            _ => {
+                return Err(DecodeError::Invalid {
+                    address: va,
+                    length: raw.len() as u8,
+                });
+            }
+        }
+        if raw.is_invalid() || raw.len() == 0 || raw.len() > window.len() {
+            return Err(DecodeError::Invalid {
+                address: va,
+                length: raw.len() as u8,
+            });
+        }
+        let instruction = convert(&raw, va, self.info.info(&raw));
+        Ok(instruction)
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn decode_bytes(
+    bytes: &[u8],
+    address: Va,
+) -> std::result::Result<Instruction, DecodeError> {
+    let mut factory = InstructionInfoFactory::new();
+    let mut raw = IcedInstruction::default();
+    let mut decoder = IcedDecoder::with_ip(32, bytes, address.0, DecoderOptions::NONE);
+    decoder.decode_out(&mut raw);
+    match decoder.last_error() {
+        DecoderError::NoMoreBytes => {
+            return Err(DecodeError::Truncated {
+                address,
+                available: bytes.len().min(15) as u8,
+            });
+        }
+        DecoderError::InvalidInstruction => {
+            return Err(DecodeError::Invalid {
+                address,
+                length: raw.len() as u8,
+            });
+        }
+        DecoderError::None => {}
+        _ => {
+            return Err(DecodeError::Invalid {
+                address,
+                length: raw.len() as u8,
+            });
+        }
+    }
+    if raw.is_invalid() || raw.len() == 0 || raw.len() > bytes.len() {
+        return Err(DecodeError::Invalid {
+            address,
+            length: raw.len() as u8,
+        });
+    }
+    Ok(convert(&raw, address, factory.info(&raw)))
+}
+
+fn convert(raw: &IcedInstruction, address: Va, info: &iced_x86::InstructionInfo) -> Instruction {
+    let op_count = raw.op_count().min(MAX_OPERANDS as u32) as u8;
+    let mut operands = [Operand {
+        access: OpAccess::None,
+        kind: OperandKind::Register(Register::None),
+    }; MAX_OPERANDS];
+    let mut explicit_memory = [None; MAX_OPERANDS];
+    for index in 0..u32::from(op_count) {
+        let kind = raw.op_kind(index);
+        let access = info.op_access(index);
+        let operand = match kind {
+            OpKind::Register => Operand {
+                access,
+                kind: OperandKind::Register(raw.op_register(index)),
+            },
+            OpKind::NearBranch16 | OpKind::NearBranch32 | OpKind::NearBranch64 => Operand {
+                access,
+                kind: OperandKind::NearBranch {
+                    target: raw.near_branch_target() as u32,
+                    kind: match kind {
+                        OpKind::NearBranch16 => BranchKind::Near16,
+                        OpKind::NearBranch32 => BranchKind::Near32,
+                        _ => BranchKind::Near64,
+                    },
+                },
+            },
+            OpKind::FarBranch16 => Operand {
+                access,
+                kind: OperandKind::FarBranch {
+                    selector: raw.far_branch_selector(),
+                    offset: u32::from(raw.far_branch16()),
+                    kind: BranchKind::Far16,
+                },
+            },
+            OpKind::FarBranch32 => Operand {
+                access,
+                kind: OperandKind::FarBranch {
+                    selector: raw.far_branch_selector(),
+                    offset: raw.far_branch32(),
+                    kind: BranchKind::Far32,
+                },
+            },
+            kind if is_memory(kind) => {
+                let memory = memory_operand(raw, kind);
+                explicit_memory[index as usize] = Some(memory);
+                Operand {
+                    access,
+                    kind: OperandKind::Memory(memory),
+                }
+            }
+            kind if is_immediate(kind) => Operand {
+                access,
+                kind: OperandKind::Immediate {
+                    value: raw.immediate(index) as u32,
+                    kind: immediate_kind(kind),
+                    size: immediate_size(kind),
+                },
+            },
+            _ => Operand {
+                access,
+                kind: OperandKind::Register(Register::None),
+            },
+        };
+        operands[index as usize] = operand;
+    }
+
+    Instruction {
+        address,
+        len: raw.len() as u8,
+        op_count,
+        mnemonic: raw.mnemonic(),
+        code: raw.code(),
+        flow: raw.flow_control(),
+        condition: raw.condition_code(),
+        operands,
+        access: build_access(raw, info, &explicit_memory),
+        prefixes: Prefixes(
+            (u16::from(raw.has_lock_prefix()) * Prefixes::LOCK)
+                | (u16::from(raw.has_rep_prefix()) * Prefixes::REP)
+                | (u16::from(raw.has_repe_prefix()) * Prefixes::REPE)
+                | (u16::from(raw.has_repne_prefix()) * Prefixes::REPNE)
+                | (u16::from(raw.has_segment_prefix()) * Prefixes::SEGMENT),
+        ),
+        code_size: raw.code_size(),
+        memory_size: raw.memory_size(),
+        stack_pointer_increment: raw.stack_pointer_increment(),
+    }
+}
+
+fn build_access(
+    raw: &IcedInstruction,
+    info: &iced_x86::InstructionInfo,
+    explicit_memory: &[Option<MemoryOperand>; MAX_OPERANDS],
+) -> Access {
+    let mut access = Access {
+        read_flags: raw.rflags_read(),
+        written_flags: raw.rflags_written(),
+        cleared_flags: raw.rflags_cleared(),
+        set_flags: raw.rflags_set(),
+        undefined_flags: raw.rflags_undefined(),
+        ..Access::default()
+    };
+    for used in info.used_registers() {
+        let register = used.register();
+        let used_access = used.access();
+        if let Some(index) = gpr_index(register) {
+            let bit = 1u16 << index;
+            if reads(used_access) {
+                access.read_gpr.0 |= bit;
+            }
+            if writes(used_access) {
+                access.write_gpr.0 |= bit;
+            }
+            if conditional_read(used_access) {
+                access.conditional_read_gpr.0 |= bit;
+            }
+            if conditional_write(used_access) {
+                access.conditional_write_gpr.0 |= bit;
+            }
+        } else if let Some(index) = segment_index(register) {
+            let bit = 1u8 << index;
+            if reads(used_access) {
+                access.read_segments.0 |= bit;
+            }
+            if writes(used_access) {
+                access.write_segments.0 |= bit;
+            }
+        } else if usize::from(access.other_count) < access.other.len() {
+            access.other[usize::from(access.other_count)] = RegisterAccess {
+                register,
+                access: used_access,
+            };
+            access.other_count += 1;
+        } else {
+            access.overflow = true;
+        }
+    }
+    for used in info.used_memory() {
+        let reference = MemRef {
+            segment: used.segment(),
+            base: used.base(),
+            index: used.index(),
+            scale: used.scale() as u8,
+            displacement: used.displacement() as u32,
+            size: used.memory_size(),
+            access: used.access(),
+        };
+        if explicit_memory
+            .iter()
+            .flatten()
+            .any(|memory| same_memory(memory, &reference))
+        {
+            continue;
+        }
+        if usize::from(access.implicit_memory_count) < access.implicit_memory.len() {
+            access.implicit_memory[usize::from(access.implicit_memory_count)] = reference;
+            access.implicit_memory_count += 1;
+        } else {
+            access.overflow = true;
+        }
+    }
+    access
+}
+
+fn memory_operand(raw: &IcedInstruction, kind: OpKind) -> MemoryOperand {
+    let (segment, base) = match kind {
+        OpKind::MemoryESDI => (Register::ES, Register::EDI),
+        OpKind::MemoryESEDI => (Register::ES, Register::EDI),
+        OpKind::MemoryESRDI => (Register::ES, Register::EDI),
+        OpKind::MemorySegSI | OpKind::MemorySegESI | OpKind::MemorySegRSI => {
+            (Register::DS, Register::ESI)
+        }
+        OpKind::MemorySegDI | OpKind::MemorySegEDI | OpKind::MemorySegRDI => {
+            (Register::DS, Register::EDI)
+        }
+        _ => (raw.memory_segment(), raw.memory_base()),
+    };
+    let index = raw.memory_index();
+    let address_size = if base.size() == 2 || index.size() == 2 {
+        CodeSize::Code16
+    } else {
+        CodeSize::Code32
+    };
+    let segment_prefix = if matches!(
+        kind,
+        OpKind::MemoryESDI | OpKind::MemoryESEDI | OpKind::MemoryESRDI
+    ) {
+        Register::None
+    } else {
+        raw.segment_prefix()
+    };
+    MemoryOperand {
+        segment,
+        segment_prefix,
+        base,
+        index,
+        scale: raw.memory_index_scale() as u8,
+        displacement: raw.memory_displacement32(),
+        size: raw.memory_size(),
+        address_size,
+        segment_visible: matches!(
+            kind,
+            OpKind::MemoryESDI | OpKind::MemoryESEDI | OpKind::MemoryESRDI
+        ),
+    }
+}
+
+fn same_memory(left: &MemoryOperand, right: &MemRef) -> bool {
+    left.segment == right.segment
+        && left.base == right.base
+        && left.index == right.index
+        && left.scale == right.scale
+        && left.displacement == right.displacement
+        && left.size == right.size
+}
+
+fn is_memory(kind: OpKind) -> bool {
+    matches!(
+        kind,
+        OpKind::Memory
+            | OpKind::MemorySegSI
+            | OpKind::MemorySegESI
+            | OpKind::MemorySegRSI
+            | OpKind::MemorySegDI
+            | OpKind::MemorySegEDI
+            | OpKind::MemorySegRDI
+            | OpKind::MemoryESDI
+            | OpKind::MemoryESEDI
+            | OpKind::MemoryESRDI
+    )
+}
+
+fn is_immediate(kind: OpKind) -> bool {
+    matches!(
+        kind,
+        OpKind::Immediate8
+            | OpKind::Immediate8_2nd
+            | OpKind::Immediate16
+            | OpKind::Immediate32
+            | OpKind::Immediate64
+            | OpKind::Immediate8to16
+            | OpKind::Immediate8to32
+            | OpKind::Immediate8to64
+            | OpKind::Immediate32to64
+    )
+}
+
+fn immediate_kind(kind: OpKind) -> ImmediateKind {
+    match kind {
+        OpKind::Immediate8_2nd
+        | OpKind::Immediate8to16
+        | OpKind::Immediate8to32
+        | OpKind::Immediate8to64
+        | OpKind::Immediate32to64 => ImmediateKind::Signed,
+        _ => ImmediateKind::Unsigned,
+    }
+}
+
+fn immediate_size(kind: OpKind) -> u8 {
+    match kind {
+        OpKind::Immediate8
+        | OpKind::Immediate8_2nd
+        | OpKind::Immediate8to16
+        | OpKind::Immediate8to32
+        | OpKind::Immediate8to64 => 1,
+        OpKind::Immediate16 => 2,
+        OpKind::Immediate32 | OpKind::Immediate32to64 => 4,
+        OpKind::Immediate64 => 8,
+        _ => 0,
+    }
+}
+
+fn reads(access: OpAccess) -> bool {
+    matches!(
+        access,
+        OpAccess::Read | OpAccess::ReadWrite | OpAccess::ReadCondWrite | OpAccess::CondRead
+    )
+}
+
+fn writes(access: OpAccess) -> bool {
+    matches!(
+        access,
+        OpAccess::Write | OpAccess::ReadWrite | OpAccess::ReadCondWrite | OpAccess::CondWrite
+    )
+}
+
+fn conditional_read(access: OpAccess) -> bool {
+    matches!(access, OpAccess::CondRead | OpAccess::ReadCondWrite)
+}
+
+fn conditional_write(access: OpAccess) -> bool {
+    matches!(access, OpAccess::CondWrite | OpAccess::ReadCondWrite)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::ir::{ImmediateKind, OperandKind};
+    use super::{DecodeError, decode_bytes};
+    use crate::Va;
+    use iced_x86::{FlowControl, MemorySize, OpAccess, Register};
+
+    #[test]
+    fn partial_register_writes_map_to_the_full_register() {
+        let instruction = decode_bytes(b"\xb0\x7f", Va(0x401000)).unwrap();
+        assert!(matches!(
+            instruction.operands()[0].kind,
+            OperandKind::Register(Register::AL)
+        ));
+        assert!(instruction.access.write_gpr.contains(Register::EAX));
+        assert!(!instruction.access.read_gpr.contains(Register::EAX));
+    }
+
+    #[test]
+    fn zeroing_xor_is_write_only_in_iced() {
+        let instruction = decode_bytes(b"\x31\xc0", Va(0x401000)).unwrap();
+        assert!(instruction.access.write_gpr.contains(Register::EAX));
+        assert!(!instruction.access.read_gpr.contains(Register::EAX));
+        assert_ne!(instruction.access.modified_flags(), 0);
+    }
+
+    #[test]
+    fn rep_string_operation_keeps_conditional_access_and_segments() {
+        let instruction = decode_bytes(b"\xf3\xab", Va(0x401000)).unwrap();
+        assert!(instruction.prefixes.contains(crate::x86::Prefixes::REP));
+        assert!(
+            instruction
+                .access
+                .conditional_read_gpr
+                .contains(Register::ECX)
+        );
+        assert!(
+            instruction
+                .access
+                .conditional_write_gpr
+                .contains(Register::EDI)
+        );
+        assert!(instruction.access.read_gpr.contains(Register::EAX));
+        let memory = instruction
+            .operands()
+            .iter()
+            .find_map(|operand| match operand.kind {
+                OperandKind::Memory(memory) => Some(memory),
+                _ => None,
+            })
+            .expect("destination memory");
+        assert_eq!(memory.segment, Register::ES);
+        assert_eq!(memory.base, Register::EDI);
+        assert!(memory.segment_visible);
+    }
+
+    #[test]
+    fn lea_has_a_memory_operand_without_memory_access() {
+        let instruction = decode_bytes(b"\x8d\x45\xf0", Va(0x401000)).unwrap();
+        assert_eq!(instruction.access.implicit_memory_count, 0);
+        let memory = instruction
+            .operands()
+            .iter()
+            .find_map(|operand| match operand.kind {
+                OperandKind::Memory(memory) => Some((memory, operand.access)),
+                _ => None,
+            })
+            .expect("lea memory");
+        assert_eq!(memory.1, OpAccess::NoMemAccess);
+        assert_eq!(memory.0.base, Register::EBP);
+        assert_eq!(memory.0.displacement, 0xfffffff0);
+        assert!(instruction.access.write_gpr.contains(Register::EAX));
+        assert!(instruction.access.read_gpr.contains(Register::EBP));
+    }
+
+    #[test]
+    fn call_and_push_keep_implicit_stack_access() {
+        let call = decode_bytes(b"\xe8\xf0\xff\xff\xff", Va(0x401000)).unwrap();
+        assert_eq!(call.flow, FlowControl::Call);
+        assert_eq!(call.stack_pointer_increment, -4);
+        assert!(call.access.write_gpr.contains(Register::ESP));
+        assert!(call.access.implicit_memory().iter().any(|memory| {
+            memory.segment == Register::SS
+                && memory.base == Register::ESP
+                && memory.size == MemorySize::UInt32
+                && memory.access == OpAccess::Write
+        }));
+
+        let push = decode_bytes(b"\x64\xff\x30", Va(0x401000)).unwrap();
+        let memory = push
+            .operands()
+            .iter()
+            .find_map(|operand| match operand.kind {
+                OperandKind::Memory(memory) => Some(memory),
+                _ => None,
+            })
+            .expect("fs memory");
+        assert_eq!(memory.segment_prefix, Register::FS);
+        assert_eq!(memory.size, MemorySize::UInt32);
+        assert_eq!(push.stack_pointer_increment, -4);
+    }
+
+    #[test]
+    fn operand_size_near_jump_uses_sixteen_bit_ip() {
+        let instruction = decode_bytes(b"\x66\xe9\xfc\xff", Va(0x401000)).unwrap();
+        assert_eq!(instruction.len, 4);
+        assert_eq!(instruction.flow, FlowControl::UnconditionalBranch);
+        assert!(matches!(
+            instruction.operands()[0].kind,
+            OperandKind::NearBranch { target: 0x1000, .. }
+        ));
+    }
+
+    #[test]
+    fn invalid_and_truncated_are_distinct() {
+        assert!(matches!(
+            decode_bytes(b"\xf0\x90", Va(0x401000)),
+            Err(DecodeError::Invalid { length: 2, .. })
+        ));
+        assert!(matches!(
+            decode_bytes(b"\x0f", Va(0x401000)),
+            Err(DecodeError::Truncated { available: 1, .. })
+        ));
+    }
+
+    #[test]
+    fn adversarial_byte_sequences_do_not_panic() {
+        let mut state = 0x9e37_79b9u32;
+        for length in 1..=15usize {
+            for _ in 0..512 {
+                let mut bytes = [0u8; 15];
+                for byte in bytes.iter_mut().take(length) {
+                    state ^= state << 13;
+                    state ^= state >> 17;
+                    state ^= state << 5;
+                    *byte = state as u8;
+                }
+                let _ = decode_bytes(&bytes[..length], Va(0x401000));
+            }
+        }
+        for byte in 0..=255u8 {
+            let _ = decode_bytes(&[byte], Va(0x401000));
+        }
+    }
+
+    #[test]
+    fn immediate_kinds_distinguish_signed_extensions() {
+        let instruction = decode_bytes(b"\x6a\xff", Va(0x401000)).unwrap();
+        let operand = instruction
+            .operands()
+            .iter()
+            .find_map(|operand| match operand.kind {
+                OperandKind::Immediate { kind, value, size } => Some((kind, value, size)),
+                _ => None,
+            })
+            .expect("push immediate");
+        assert_eq!(operand, (ImmediateKind::Signed, 0xffff_ffff, 1));
+    }
+}
