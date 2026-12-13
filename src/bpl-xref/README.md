@@ -111,6 +111,35 @@ method, ancestry, export and import tables are reported on stderr.
 The DFM commands use a bounded memory floor so large form packages fit the cumulative
 parser and serializer accounting while the absolute caps remain in force.
 
+## Instruction decoder
+
+The `x86` module is the bounded 32-bit decoder built on `iced-x86`. It is an
+internal foundation for the later commands and does not add a public CLI
+command yet.
+
+Decoding reads at most 15 bytes from one mapped, file-backed, executable RVA
+region. It never crosses a section boundary, never reads zero-fill or truncated
+bytes, and distinguishes an invalid instruction, a truncated instruction, an
+unmapped address, an unbacked region and a budget failure. An invalid
+instruction never supplies a length for control-flow advancement.
+
+The typed IR keeps the address, length, mnemonic and `Code` identity, explicit
+operands, register and memory access, conditional access, flags, segment
+prefixes, absolute and relative targets, stack effects and implicit memory.
+General registers are stored as masks, partial registers map to their 32-bit
+register, and memory operands retain base, index, scale, displacement, size and
+segment. The IR is fixed-size and contains no heap allocation. Instruction is
+176 bytes, Operand 16, MemoryOperand 12 and Access 72 on the pinned toolchain.
+The 15 original bytes are not duplicated because they can be recovered safely
+from the original `PeView` using the address and length.
+
+A separate compatibility renderer reproduces the initial Capstone text used by
+the Python command. It is not used for semantic decisions. The preserved probe
+corpus matches, with two documented formatting differences. Capstone prints
+`0x411000` for `66 e9 fc ff` while iced, GNU objdump and ndisasm agree on
+`0x1000`, and Capstone formats a few negative logical immediates as hexadecimal
+while the renderer keeps the signed value.
+
 ## VMT and RTTI
 
 `vmt` finds Delphi classes through the `vmtSelfPtr` self pointer in both supported
