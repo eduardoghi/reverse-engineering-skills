@@ -16,13 +16,16 @@ use crate::{AddressRegion, Budget, Error, PeKind, PeView, Va};
 
 const MAX_INSTRUCTION_BYTES: u32 = 15;
 const DECODE_WORK: u64 = 40;
-/// Cumulative iced `Vec` growth for the register collection. The iced default
-/// capacity is 10 and `Vec` doubles, so the observed maximum of 25 used
-/// registers allocates 10 + 20 + 40 entries over the factory lifetime.
-const FACTORY_REGISTER_CAPACITY: usize = 96;
-/// Cumulative iced `Vec` growth for the memory collection. The iced default
-/// capacity is 8 and the observed maximum in 32-bit mode is 8.
-const FACTORY_MEMORY_CAPACITY: usize = 32;
+/// Cumulative iced `Vec` growth for the register collection. The generated
+/// `add_implied_accesses` arms give a conservative 82-entry bound and explicit
+/// operands add at most 10, so doubling `Vec` reaches capacity 160. Charging
+/// 320 entries covers 10 + 20 + 40 + 80 + 160.
+const FACTORY_REGISTER_CAPACITY: usize = 320;
+/// Cumulative iced `Vec` growth for the memory collection. ENTER with nesting
+/// level 31 adds 62 implicit writes, explicit operands add at most 2, and
+/// doubling `Vec` from 8 reaches capacity 64. Charging 256 covers
+/// 8 + 16 + 32 + 64.
+const FACTORY_MEMORY_CAPACITY: usize = 256;
 const IMAGE_FILE_MACHINE_I386: u16 = 0x14c;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -977,6 +980,13 @@ mod tests {
         assert_eq!(implicit[0].base, Register::ESP);
         assert_eq!(implicit[0].access, OpAccess::Write);
         assert!(instruction.access.is_complete());
+    }
+
+    #[test]
+    fn enter_with_maximum_nesting_exceeds_the_fixed_memory_list() {
+        let enter = decode_bytes(b"\xc8\x00\x00\x1f", Va(0x401000)).unwrap();
+        assert!(!enter.access.is_complete());
+        assert_eq!(enter.access.implicit_memory().len(), 2);
     }
 
     #[test]

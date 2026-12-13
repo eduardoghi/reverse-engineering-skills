@@ -148,10 +148,13 @@ registers and implicit memory are bounded; `Access::is_complete` is false when
 an exceptional instruction such as SKINIT or PUSHAD exceeds them, so a truncated
 access list is never presented as complete.
 
-`Decoder::new` charges the iced factory collections for their observed maximum
-growth, with 96 register entries, 32 memory entries and 34 work units per
-instruction. iced has no API to reserve these capacities, so the charge is
-conservative and happens before semantic collection.
+`Decoder::new` charges the iced factory collections before semantic
+collection. iced has no API to reserve these capacities. The generated
+`add_implied_accesses` arms bound implicit registers at 82 and explicit
+operands add at most 10, while ENTER with nesting level 31 adds 62 implicit
+memory writes. The charge therefore covers 320 register entries, 256 memory
+entries and 40 work units per instruction, including the cumulative `Vec`
+growth from the default capacities 10 and 8.
 
 A separate compatibility renderer reproduces the initial Capstone text used by
 the Python command. It is not used for semantic decisions. The preserved probe
