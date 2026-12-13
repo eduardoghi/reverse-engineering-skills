@@ -80,11 +80,20 @@ The `--no-geometry` filter removes geometry properties from objects and collecti
 as the Python command does, but not from values inside lists.
 
 The command supports listing, selection by resource, class or object name, text output,
-JSON, PE32 and PE32+. Resource recovery states and diagnostics are reported on stderr.
-Event association is intentionally not implemented before RTTI and VMT. Until then the
-listing counts only event properties whose names start with `On`, and `--events` exits
-with an explicit diagnostic. The parser still preserves every identifier property needed
-for that later step.
+JSON, events, PE32 and PE32+. Resource recovery states and diagnostics are reported on
+stderr.
+
+`--events` associates identifier properties with methods. A property is an event when
+its name starts with `On` or when its handler is a method of the class that owns the
+form or inline frame, which covers names such as `BeforePost`. An exact exported method
+of the owner class comes first. Otherwise the published method tables of the owner class
+and its ancestors are searched in order, so an override in a derived class wins. When
+the ancestry continues in another module, the output names that module instead of
+guessing. Without an exact or published match, exported methods with the handler name
+are printed as guarded candidates, at most ten, and no candidate is chosen. An
+unresolved handler with no candidate gets an explicit diagnostic. Collection items are
+traversed and their component path includes the property and item index. Partial or
+invalid method, ancestry, export and import tables are reported on stderr.
 
 The DFM commands use a bounded memory floor so large form packages fit the cumulative
 parser and serializer accounting while the absolute caps remain in force.
