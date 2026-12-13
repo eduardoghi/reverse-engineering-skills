@@ -92,8 +92,18 @@ the ancestry continues in another module, the output names that module instead o
 guessing. Without an exact or published match, exported methods with the handler name
 are printed as guarded candidates, at most ten, and no candidate is chosen. An
 unresolved handler with no candidate gets an explicit diagnostic. Collection items are
-traversed and their component path includes the property and item index. Partial or
-invalid method, ancestry, export and import tables are reported on stderr.
+traversed and their component path includes the property and item index.
+
+Exported and published targets must be file-backed code. An exported method pointing at
+an invalid address is omitted and counted as skipped, while a published method with an
+invalid target is shown as a guarded line with its target kind. Homonymous classes in
+different units keep their unit in the exported index. Matching exported names that
+point at one address are treated as aliases, but distinct addresses for the same class
+and method stay guarded and name the unit ambiguity instead of being called exact.
+When a derived published table is only partially recovered, a recovered method is still
+proven, but a miss no longer falls through to a base method as a normal match because
+the missing entries may hold an override. Partial or invalid method, ancestry, export
+and import tables are reported on stderr.
 
 The DFM commands use a bounded memory floor so large form packages fit the cumulative
 parser and serializer accounting while the absolute caps remain in force.

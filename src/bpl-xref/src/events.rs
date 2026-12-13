@@ -10,8 +10,8 @@ use std::rc::Rc;
 
 use crate::commands::TableSummary;
 use crate::dfm::{DfmObject, DfmProp, DfmValue, FLAG_INLINE, safe_text};
-use crate::rtti::ClassIndex;
-use crate::strings::{budgeted_sort, in_code, safe_bytes, safe_len};
+use crate::rtti::{ClassIndex, MethodTarget, method_target};
+use crate::strings::{budgeted_sort, safe_bytes, safe_len};
 use crate::symbols::{ExportTable, ExportTarget, ImportTable, TableIssue, TableState};
 use crate::{Budget, Error, PeView, Result, Va};
 
@@ -25,6 +25,9 @@ pub struct EventReport {
     pub imports: TableSummary,
     pub methods: TableSummary,
     pub ancestry: TableSummary,
+    pub skipped_targets: u64,
+    pub ambiguous: u64,
+    pub uncertain: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -38,8 +41,17 @@ pub struct DfmEvent {
 struct ExportedFunction {
     va: Va,
     name: Vec<u8>,
+    #[allow(dead_code)]
+    unit: String,
     class: String,
     method: String,
+}
+
+struct PublishedHit {
+    class: Vec<u8>,
+    method: Vec<u8>,
+    code: Va,
+    target: MethodTarget,
 }
 
 pub struct EventResolver<'a> {
@@ -82,26 +94,42 @@ impl<'a> EventResolver<'a> {
             {
                 continue;
             }
-            let Some(ExportTarget::Address(rva)) = exports.by_ordinal(name.ordinal) else {
+            let target = exports.by_ordinal(name.ordinal);
+            let Some(ExportTarget::Address(rva)) = target else {
+                if parse_exported_method(name.name).is_some() {
+                    report.skipped_targets = report.skipped_targets.saturating_add(1);
+                }
                 continue;
             };
             let Some(va) = image.rva_to_va(rva) else {
+                if parse_exported_method(name.name).is_some() {
+                    report.skipped_targets = report.skipped_targets.saturating_add(1);
+                }
                 continue;
             };
-            if !in_code(image, va) {
+            if !matches!(
+                method_target(image, imports, va, budget)?,
+                MethodTarget::Code
+            ) {
+                if parse_exported_method(name.name).is_some() {
+                    report.skipped_targets = report.skipped_targets.saturating_add(1);
+                }
                 continue;
             }
-            let Some((class, method)) = parse_exported_method(name.name) else {
+            let Some((unit, class, method)) = parse_exported_method(name.name) else {
                 continue;
             };
+            let unit = latin1_lower(unit, budget)?;
             let class = latin1_lower(class, budget)?;
             let method = latin1_lower(method, budget)?;
+            budget.work(name.name.len() as u64)?;
             budget.reserve(name.name.len() as u64)?;
             budget.push(
                 &mut functions,
                 ExportedFunction {
                     va,
                     name: name.name.to_vec(),
+                    unit,
                     class,
                     method,
                 },
@@ -118,34 +146,7 @@ impl<'a> EventResolver<'a> {
             },
         )?;
 
-        let mut by_class: HashMap<(String, String), Vec<usize>> = HashMap::new();
-        let mut by_method: HashMap<String, Vec<usize>> = HashMap::new();
-        let mut exported_by_class: HashMap<String, Vec<String>> = HashMap::new();
-        by_class
-            .try_reserve(functions.len())
-            .map_err(|_| Error::Allocation)?;
-        by_method
-            .try_reserve(functions.len())
-            .map_err(|_| Error::Allocation)?;
-        exported_by_class
-            .try_reserve(functions.len())
-            .map_err(|_| Error::Allocation)?;
-        budget.reserve((functions.len() as u64).saturating_mul(128))?;
-        for (index, function) in functions.iter().enumerate() {
-            budget.work(function.class.len() as u64 + function.method.len() as u64 + 2)?;
-            by_class
-                .entry((function.class.clone(), function.method.clone()))
-                .or_default()
-                .push(index);
-            by_method
-                .entry(function.method.clone())
-                .or_default()
-                .push(index);
-            exported_by_class
-                .entry(function.class.clone())
-                .or_default()
-                .push(function.method.clone());
-        }
+        let (by_class, by_method, exported_by_class) = build_function_maps(&functions, budget)?;
 
         Ok(Self {
             image,
@@ -190,23 +191,41 @@ impl<'a> EventResolver<'a> {
     ) -> Result<Vec<String>> {
         let owner_lower = lower_text(owner, budget)?;
         let handler_lower = lower_text(handler, budget)?;
-        if let Some(exact) = self
+        let exact = match self
             .by_class
             .get(&(owner_lower.clone(), handler_lower.clone()))
         {
-            let mut lines = Vec::new();
-            for &index in exact {
-                let function = &self.functions[index];
-                let name = safe_budgeted(&function.name, budget)?;
-                let capacity = name.len().saturating_add(24);
-                let line = budgeted_line(budget, capacity, || {
-                    format!("    0x{:08x} {name}", function.va.0)
-                })?;
-                budget.push(&mut lines, line)?;
+            Some(indices) => {
+                let mut copied = Vec::new();
+                for &index in indices {
+                    budget.work(1)?;
+                    budget.push(&mut copied, index)?;
+                }
+                copied
             }
-            if !lines.is_empty() {
+            None => Vec::new(),
+        };
+        if !exact.is_empty() {
+            let mut distinct = HashSet::new();
+            for &index in &exact {
+                budget.work(1)?;
+                distinct.insert(self.functions[index].va.0);
+            }
+            if distinct.len() == 1 {
+                let mut lines = Vec::new();
+                for &index in &exact {
+                    let function = &self.functions[index];
+                    let name = safe_budgeted(&function.name, budget)?;
+                    let capacity = name.len().saturating_add(24);
+                    let line = budgeted_line(budget, capacity, || {
+                        format!("    0x{:08x} {name}", function.va.0)
+                    })?;
+                    budget.push(&mut lines, line)?;
+                }
                 return Ok(lines);
             }
+            self.report.ambiguous = self.report.ambiguous.saturating_add(1);
+            return self.ambiguous_exact(owner, handler, &exact, distinct.len(), budget);
         }
         let published = self.published_handler(owner, &handler_lower, budget)?;
         if !published.is_empty() {
@@ -215,16 +234,46 @@ impl<'a> EventResolver<'a> {
         self.candidates(owner, &handler_lower, budget)
     }
 
+    fn ambiguous_exact(
+        &self,
+        owner: &str,
+        handler: &str,
+        exact: &[usize],
+        distinct: usize,
+        budget: &mut Budget,
+    ) -> Result<Vec<String>> {
+        let mut lines = Vec::new();
+        for &index in exact {
+            let function = &self.functions[index];
+            let name = safe_budgeted(&function.name, budget)?;
+            let capacity = name.len().saturating_add(24);
+            let line = budgeted_line(budget, capacity, || {
+                format!("    ? 0x{:08x} {name}", function.va.0)
+            })?;
+            budget.push(&mut lines, line)?;
+        }
+        let owner = safe_text(owner, budget)?;
+        let handler = safe_text(handler, budget)?;
+        let capacity = owner.len().saturating_add(handler.len()).saturating_add(96);
+        let line = budgeted_line(budget, capacity, || {
+            format!(
+                "    ? {distinct} distinct targets for {owner}.{handler}, the owning unit is ambiguous"
+            )
+        })?;
+        budget.push(&mut lines, line)?;
+        Ok(lines)
+    }
+
     fn methods_of(&mut self, owner: &str, budget: &mut Budget) -> Result<Rc<HashSet<String>>> {
         if let Some(methods) = self.methods_cache.get(owner) {
             return Ok(Rc::clone(methods));
         }
         let owner_lower = lower_text(owner, budget)?;
         let mut names: HashSet<String> = HashSet::new();
+        budget.reserve(48)?;
         if let Some(methods) = self.exported_by_class.get(&owner_lower) {
             for method in methods {
-                budget_string(budget, method)?;
-                names.insert(method.clone());
+                insert_method_name(&mut names, method, budget)?;
             }
         }
         let vmts = self.vmts_of(owner, budget)?;
@@ -238,21 +287,21 @@ impl<'a> EventResolver<'a> {
                 let class_lower = latin1_lower(&class.name, budget)?;
                 if let Some(methods) = self.exported_by_class.get(&class_lower) {
                     for method in methods {
-                        budget_string(budget, method)?;
-                        names.insert(method.clone());
+                        insert_method_name(&mut names, method, budget)?;
                     }
                 }
                 let table = self.index.published_methods(self.image, cls, budget)?;
                 self.report.methods.merge(&table.status, budget)?;
                 for method in table.methods {
                     let lower = latin1_lower(&method.name, budget)?;
-                    budget_string(budget, &lower)?;
-                    names.insert(lower);
+                    insert_method_name(&mut names, &lower, budget)?;
                 }
             }
         }
+        budget.reserve(32)?;
         let methods = Rc::new(names);
-        budget.reserve(owner.len() as u64)?;
+        budget.work(owner.len() as u64)?;
+        budget.reserve(owner.len() as u64 + 64)?;
         self.methods_cache
             .insert(owner.to_owned(), Rc::clone(&methods));
         Ok(methods)
@@ -267,8 +316,10 @@ impl<'a> EventResolver<'a> {
             budget.work(1)?;
             budget.push(&mut vmts, class.vmt)?;
         }
+        budget.reserve(32)?;
         let vmts = Rc::new(vmts);
-        budget.reserve(owner.len() as u64)?;
+        budget.work(owner.len() as u64)?;
+        budget.reserve(owner.len() as u64 + 64)?;
         self.vmts_cache.insert(owner.to_owned(), Rc::clone(&vmts));
         Ok(vmts)
     }
@@ -279,7 +330,9 @@ impl<'a> EventResolver<'a> {
         handler_lower: &str,
         budget: &mut Budget,
     ) -> Result<Vec<String>> {
-        let mut lines = Vec::new();
+        let mut hits: Vec<PublishedHit> = Vec::new();
+        let mut imported_lines: Vec<String> = Vec::new();
+        let mut uncertain_at: Option<Vec<u8>> = None;
         for &vmt in self.vmts_of(owner, budget)?.iter() {
             let ancestry = self.index.ancestry(self.image, self.imports, vmt, budget)?;
             self.report.ancestry.merge(&ancestry.status, budget)?;
@@ -290,54 +343,192 @@ impl<'a> EventResolver<'a> {
                 };
                 let table = self.index.published_methods(self.image, cls, budget)?;
                 self.report.methods.merge(&table.status, budget)?;
-                for method in table.methods {
-                    let lower = latin1_lower(&method.name, budget)?;
-                    if lower != handler_lower {
-                        continue;
+                let mut method = None;
+                for candidate in table.methods {
+                    let lower = latin1_lower(&candidate.name, budget)?;
+                    if lower == handler_lower {
+                        method = Some(candidate);
+                        break;
                     }
-                    let class_name = safe_budgeted(&class.name, budget)?;
-                    let method_name = safe_budgeted(&method.name, budget)?;
-                    let capacity = class_name
-                        .len()
-                        .saturating_add(method_name.len())
-                        .saturating_add(32);
-                    let line = budgeted_line(budget, capacity, || {
-                        format!(
-                            "    0x{:08x} {class_name}.{method_name} (published)",
-                            method.code.0
-                        )
-                    })?;
-                    budget.push(&mut lines, line)?;
+                }
+                if let Some(method) = method {
+                    let target = method_target(self.image, self.imports, method.code, budget)?;
+                    budget.work((class.name.len() + method.name.len() + 2) as u64)?;
+                    budget.reserve((class.name.len() + method.name.len() + 48) as u64)?;
+                    budget.push(
+                        &mut hits,
+                        PublishedHit {
+                            class: class.name.clone(),
+                            method: method.name,
+                            code: method.code,
+                            target,
+                        },
+                    )?;
                     found = true;
                     break;
                 }
-                if found {
+                if !matches!(
+                    table.status.state(),
+                    TableState::Complete | TableState::Absent
+                ) {
+                    if uncertain_at.is_none() {
+                        budget.work(class.name.len() as u64)?;
+                        budget.reserve(class.name.len() as u64)?;
+                        uncertain_at = Some(class.name.clone());
+                    }
                     break;
                 }
             }
             if found {
                 continue;
             }
-            let Some((module, name)) = ancestry.imported.as_ref() else {
-                continue;
-            };
-            let Some(last) = ancestry.chain.last().and_then(|&vmt| self.index.class(vmt)) else {
-                continue;
-            };
-            let last_name = safe_budgeted(&last.name, budget)?;
-            let name = safe_budgeted(name, budget)?;
-            let module = safe_budgeted(module, budget)?;
-            let capacity = last_name
-                .len()
-                .saturating_add(name.len())
-                .saturating_add(module.len())
-                .saturating_add(96);
-            let line = budgeted_line(budget, capacity, || {
-                format!(
-                    "    not in this file, {last_name} inherits from {name} in {module}, look for the method in its exports"
+            if uncertain_at.is_none()
+                && !matches!(
+                    ancestry.status.state(),
+                    TableState::Complete | TableState::Absent
                 )
-            })?;
-            budget.push(&mut lines, line)?;
+                && let Some(last) = ancestry.chain.last().and_then(|&vmt| self.index.class(vmt))
+            {
+                budget.work(last.name.len() as u64)?;
+                budget.reserve(last.name.len() as u64)?;
+                uncertain_at = Some(last.name.clone());
+            }
+            if uncertain_at.is_none()
+                && let Some((module, name)) = ancestry.imported.as_ref()
+            {
+                let Some(last) = ancestry.chain.last().and_then(|&vmt| self.index.class(vmt))
+                else {
+                    continue;
+                };
+                let last_name = safe_budgeted(&last.name, budget)?;
+                let name = safe_budgeted(name, budget)?;
+                let module = safe_budgeted(module, budget)?;
+                let capacity = last_name
+                    .len()
+                    .saturating_add(name.len())
+                    .saturating_add(module.len())
+                    .saturating_add(96);
+                let line = budgeted_line(budget, capacity, || {
+                    format!(
+                        "    not in this file, {last_name} inherits from {name} in {module}, look for the method in its exports"
+                    )
+                })?;
+                budget.push(&mut imported_lines, line)?;
+            }
+        }
+
+        if hits.is_empty() {
+            if let Some(class) = uncertain_at {
+                self.report.uncertain = self.report.uncertain.saturating_add(1);
+                let owner = safe_text(owner, budget)?;
+                let class = safe_budgeted(&class, budget)?;
+                let capacity = owner.len().saturating_add(class.len()).saturating_add(128);
+                let mut lines = Vec::new();
+                let line = budgeted_line(budget, capacity, || {
+                    format!(
+                        "    ? {owner} is not proven because the published table or ancestry of {class} is incomplete"
+                    )
+                })?;
+                budget.push(&mut lines, line)?;
+                return Ok(lines);
+            }
+            return Ok(imported_lines);
+        }
+
+        let mut distinct = HashSet::new();
+        let mut invalid = 0u64;
+        for hit in &hits {
+            budget.work(1)?;
+            if hit.target == MethodTarget::Code {
+                distinct.insert(hit.code.0);
+            } else {
+                invalid = invalid.saturating_add(1);
+            }
+        }
+        let ambiguous = distinct.len() > 1
+            || invalid > 0
+            || uncertain_at.is_some()
+            || !imported_lines.is_empty();
+        let mut lines = Vec::new();
+        if ambiguous {
+            if distinct.len() > 1 || !imported_lines.is_empty() {
+                self.report.ambiguous = self.report.ambiguous.saturating_add(1);
+            }
+            if uncertain_at.is_some() || invalid > 0 {
+                self.report.uncertain = self.report.uncertain.saturating_add(1);
+            }
+            for hit in &hits {
+                let class_name = safe_budgeted(&hit.class, budget)?;
+                let method_name = safe_budgeted(&hit.method, budget)?;
+                let capacity = class_name
+                    .len()
+                    .saturating_add(method_name.len())
+                    .saturating_add(48);
+                let line = budgeted_line(budget, capacity, || {
+                    if hit.target == MethodTarget::Code {
+                        format!(
+                            "    ? 0x{:08x} {class_name}.{method_name} (published)",
+                            hit.code.0
+                        )
+                    } else {
+                        format!(
+                            "    ? 0x{:08x} {class_name}.{method_name} (published, {})",
+                            hit.code.0,
+                            target_label(hit.target)
+                        )
+                    }
+                })?;
+                budget.push(&mut lines, line)?;
+            }
+            for line in imported_lines {
+                budget.push(&mut lines, line)?;
+            }
+            if let Some(class) = uncertain_at {
+                let owner = safe_text(owner, budget)?;
+                let class = safe_budgeted(&class, budget)?;
+                let capacity = owner.len().saturating_add(class.len()).saturating_add(128);
+                let line = budgeted_line(budget, capacity, || {
+                    format!(
+                        "    ? {owner} is not proven because the published table or ancestry of {class} is incomplete"
+                    )
+                })?;
+                budget.push(&mut lines, line)?;
+            }
+            if distinct.len() > 1 {
+                let owner = safe_text(owner, budget)?;
+                let handler = safe_text(handler_lower, budget)?;
+                let capacity = owner.len().saturating_add(handler.len()).saturating_add(96);
+                let line = budgeted_line(budget, capacity, || {
+                    format!(
+                        "    ? {} distinct targets for {owner}.{handler}, the owning class is ambiguous",
+                        distinct.len()
+                    )
+                })?;
+                budget.push(&mut lines, line)?;
+            }
+            if invalid > 0 {
+                self.report.skipped_targets = self.report.skipped_targets.saturating_add(invalid);
+                let line = budgeted_line(budget, 96, || {
+                    format!("    ? {invalid} published target(s) have no file-backed code")
+                })?;
+                budget.push(&mut lines, line)?;
+            }
+        } else {
+            for hit in &hits {
+                let class_name = safe_budgeted(&hit.class, budget)?;
+                let method_name = safe_budgeted(&hit.method, budget)?;
+                let capacity = class_name
+                    .len()
+                    .saturating_add(method_name.len())
+                    .saturating_add(32);
+                let line = budgeted_line(budget, capacity, || {
+                    format!(
+                        "    0x{:08x} {class_name}.{method_name} (published)",
+                        hit.code.0
+                    )
+                })?;
+                budget.push(&mut lines, line)?;
+            }
         }
         Ok(lines)
     }
@@ -525,9 +716,61 @@ impl<'a> EventResolver<'a> {
     }
 }
 
+type FunctionMaps = (
+    HashMap<(String, String), Vec<usize>>,
+    HashMap<String, Vec<usize>>,
+    HashMap<String, Vec<String>>,
+);
+
+fn build_function_maps(
+    functions: &[ExportedFunction],
+    budget: &mut Budget,
+) -> Result<FunctionMaps> {
+    let mut by_class: HashMap<(String, String), Vec<usize>> = HashMap::new();
+    let mut by_method: HashMap<String, Vec<usize>> = HashMap::new();
+    let mut exported_by_class: HashMap<String, Vec<String>> = HashMap::new();
+    budget.reserve((functions.len() as u64).saturating_mul(256))?;
+    by_class
+        .try_reserve(functions.len())
+        .map_err(|_| Error::Allocation)?;
+    by_method
+        .try_reserve(functions.len())
+        .map_err(|_| Error::Allocation)?;
+    exported_by_class
+        .try_reserve(functions.len())
+        .map_err(|_| Error::Allocation)?;
+    for (index, function) in functions.iter().enumerate() {
+        let key_len = function.class.len() as u64 + function.method.len() as u64 + 2;
+        budget.work(key_len.saturating_mul(2))?;
+        budget.reserve(
+            key_len
+                .saturating_add(96)
+                .saturating_add(std::mem::size_of::<usize>() as u64 * 2),
+        )?;
+        by_class
+            .entry((function.class.clone(), function.method.clone()))
+            .or_default()
+            .push(index);
+        by_method
+            .entry(function.method.clone())
+            .or_default()
+            .push(index);
+        budget.reserve(
+            key_len
+                .saturating_add(96)
+                .saturating_add(std::mem::size_of::<usize>() as u64 * 2),
+        )?;
+        exported_by_class
+            .entry(function.class.clone())
+            .or_default()
+            .push(function.method.clone());
+    }
+    Ok((by_class, by_method, exported_by_class))
+}
+
 /// Parse a Delphi exported method name such as
 /// `@Uorders@TFOrderEdit@BtnSaveClick$qqrp14System@TObject`.
-pub(crate) fn parse_exported_method(name: &[u8]) -> Option<(&[u8], &[u8])> {
+pub(crate) fn parse_exported_method(name: &[u8]) -> Option<(&[u8], &[u8], &[u8])> {
     if !name.starts_with(b"@") {
         return None;
     }
@@ -535,6 +778,7 @@ pub(crate) fn parse_exported_method(name: &[u8]) -> Option<(&[u8], &[u8])> {
     if unit_end == 1 {
         return None;
     }
+    let unit = &name[1..unit_end];
     let class_start = unit_end + 1;
     let class_end = name[class_start..].iter().position(|&byte| byte == b'@')? + class_start;
     let class = &name[class_start..class_end];
@@ -547,7 +791,7 @@ pub(crate) fn parse_exported_method(name: &[u8]) -> Option<(&[u8], &[u8])> {
     if method.is_empty() || method.contains(&b'@') {
         return None;
     }
-    Some((class, method))
+    Some((unit, class, method))
 }
 
 fn latin1_lower(raw: &[u8], budget: &mut Budget) -> Result<String> {
@@ -559,13 +803,29 @@ fn latin1_lower(raw: &[u8], budget: &mut Budget) -> Result<String> {
 
 fn lower_text(text: &str, budget: &mut Budget) -> Result<String> {
     budget.work(text.len() as u64)?;
-    budget.reserve((text.len() as u64).saturating_mul(3))?;
+    budget.reserve((text.len() as u64).saturating_mul(4))?;
     Ok(text.to_lowercase())
 }
 
 fn budget_string(budget: &mut Budget, text: &str) -> Result<()> {
     budget.work(text.len() as u64)?;
     budget.reserve(text.len() as u64)
+}
+
+fn insert_method_name(names: &mut HashSet<String>, name: &str, budget: &mut Budget) -> Result<()> {
+    budget.work((name.len() + 1) as u64)?;
+    budget.reserve((name.len() + 48) as u64)?;
+    names.insert(name.to_owned());
+    Ok(())
+}
+
+fn target_label(target: MethodTarget) -> &'static str {
+    match target {
+        MethodTarget::Code => "code",
+        MethodTarget::UnbackedCode => "unbacked code",
+        MethodTarget::ImportSlot => "import slot",
+        MethodTarget::OutsideCode => "outside code",
+    }
 }
 
 fn safe_budgeted(name: &[u8], budget: &mut Budget) -> Result<String> {
@@ -583,22 +843,31 @@ fn budgeted_line(
 ) -> Result<String> {
     budget.work(capacity as u64)?;
     budget.reserve(capacity as u64)?;
-    Ok(build())
+    let line = build();
+    if line.capacity() > capacity {
+        budget.reserve((line.capacity() - capacity) as u64)?;
+    }
+    Ok(line)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::parse_exported_method;
+    use super::{
+        ExportedFunction, budgeted_line, build_function_maps, insert_method_name,
+        parse_exported_method,
+    };
+    use crate::{Budget, Limits, Va};
+    use std::collections::HashSet;
 
     #[test]
     fn parses_delphi_mangled_methods() {
         assert_eq!(
             parse_exported_method(b"@Uorders@TFOrderEdit@BtnSaveClick$qqrp14System@TObject"),
-            Some((&b"TFOrderEdit"[..], &b"BtnSaveClick"[..]))
+            Some((&b"Uorders"[..], &b"TFOrderEdit"[..], &b"BtnSaveClick"[..]))
         );
         assert_eq!(
             parse_exported_method(b"@Units@TForm@Run$qqrv"),
-            Some((&b"TForm"[..], &b"Run"[..]))
+            Some((&b"Units"[..], &b"TForm"[..], &b"Run"[..]))
         );
     }
 
@@ -611,8 +880,47 @@ mod tests {
         assert_eq!(parse_exported_method(b"@U@T$x@Run$qqrv"), None);
         assert_eq!(
             parse_exported_method(b"@U@T@Run$x@More$qqrv"),
-            Some((&b"T"[..], &b"Run"[..]))
+            Some((&b"U"[..], &b"T"[..], &b"Run"[..]))
         );
         assert_eq!(parse_exported_method(b"@@T@Run$qqrv"), None);
+    }
+
+    fn function(class: &str, method: &str) -> ExportedFunction {
+        ExportedFunction {
+            va: Va(0x401000),
+            name: b"@U@T@Run$qqrv".to_vec(),
+            unit: "U".to_owned(),
+            class: class.to_owned(),
+            method: method.to_owned(),
+        }
+    }
+
+    #[test]
+    fn index_building_charges_before_allocating_map_storage() {
+        let functions = vec![function("TA", "Run"), function("TB", "Run")];
+        let mut budget = Budget::new(Limits {
+            memory_bytes: 64,
+            work: u64::MAX,
+            ..Limits::default()
+        });
+        assert!(build_function_maps(&functions, &mut budget).is_err());
+    }
+
+    #[test]
+    fn cache_insertion_and_formatting_charge_memory() {
+        let mut budget = Budget::new(Limits {
+            memory_bytes: 8,
+            work: u64::MAX,
+            ..Limits::default()
+        });
+        let mut names = HashSet::new();
+        assert!(insert_method_name(&mut names, "Run", &mut budget).is_err());
+
+        let mut budget = Budget::new(Limits {
+            memory_bytes: 8,
+            work: u64::MAX,
+            ..Limits::default()
+        });
+        assert!(budgeted_line(&mut budget, 8, || "x".repeat(64)).is_err());
     }
 }

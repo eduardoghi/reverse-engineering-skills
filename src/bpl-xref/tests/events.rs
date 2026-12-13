@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-use bpl_xref::{Budget, DfmOptions, PeView, TableState, dfm_command};
+use bpl_xref::{Budget, DfmOptions, Limits, PeView, TableState, dfm_command};
 
 const OPTIONAL: usize = 0x98;
 const RAW: usize = 0x200;
@@ -237,7 +237,7 @@ fn form(class: &str, name: &str, props: Vec<Vec<u8>>, children: Vec<Vec<u8>>) ->
 }
 
 fn resource_section(forms: &[Vec<u8>]) -> Vec<u8> {
-    let lang_start = 0x40u32;
+    let lang_start = (0x28 + 8 * forms.len() as u32).next_multiple_of(4);
     let data_start = lang_start + 0x18 * forms.len() as u32;
     let payload_start = data_start + 0x10 * forms.len() as u32;
     let mut body = vec![0u8; payload_start as usize];
@@ -295,6 +295,14 @@ fn build() -> Vec<u8> {
     text.put(b"\x55\x8b\xec\x5d\xc3");
     let candidate = text.va(TEXT_RVA);
     text.put(b"\x55\x8b\xec\x5d\xc3");
+    let clone_one = text.va(TEXT_RVA);
+    text.put(b"\x55\x8b\xec\x5d\xc3");
+    let clone_two = text.va(TEXT_RVA);
+    text.put(b"\x55\x8b\xec\x5d\xc3");
+    let uncertain_base_run = text.va(TEXT_RVA);
+    text.put(b"\x55\x8b\xec\x5d\xc3");
+    let uncertain_base_only = text.va(TEXT_RVA);
+    text.put(b"\x55\x8b\xec\x5d\xc3");
 
     let base_methods = method_table(&mut text, &[("BaseOnly", base_only), ("Run", base_run)]);
     let base = vmt(&mut text, "TBase", 0, base_methods);
@@ -315,10 +323,37 @@ fn build() -> Vec<u8> {
     let partial = vmt(&mut text, "TPartial", 0, partial_methods);
     let _partial_form = vmt(&mut text, "TPartialForm", partial.cell, 0);
 
+    let uncertain_base_methods = method_table(&mut text, &[("Run", uncertain_base_run)]);
+    let uncertain_base = vmt(&mut text, "TUncertainBase", 0, uncertain_base_methods);
+    text.align(4);
+    let uncertain_derived_methods = text.u16(2);
+    text.u16((7 + 8) as u16);
+    text.ptr(uncertain_base_only);
+    text.short_string("BaseOnly");
+    text.u16(0xffff);
+    text.ptr(uncertain_base_only);
+    text.short_string("X");
+    let uncertain_derived = vmt(
+        &mut text,
+        "TUncertainDerived",
+        uncertain_base.cell,
+        uncertain_derived_methods,
+    );
+    let _uncertain_form = vmt(&mut text, "TUncertainForm", uncertain_derived.cell, 0);
+
+    let bad_methods = method_table(&mut text, &[("Bad", BASE + 0x7FFF_0000)]);
+    let bad_published = vmt(&mut text, "TBadPublished", 0, bad_methods);
+    let _bad_published_form = vmt(&mut text, "TBadPublishedForm", bad_published.cell, 0);
+
     let exports = export_section(&[
         ("@Uevents@TFormEvents@LocalHandler$qqrv", local_code),
         ("@Uevents@TA@Run$qqrv", candidate),
         ("@Uevents@TB@Run$qqrv", candidate),
+        ("@Uone@TClone@Run$qqrv", clone_one),
+        ("@Utwo@TClone@Run$qqrv", clone_two),
+        ("@Ualiasone@TAlias@Run$qqrv", candidate),
+        ("@Ualiastwo@TAlias@Run$qqrv", candidate),
+        ("@Ubad@TBad@Run$qqrv", BASE + 0x7FFF_0000),
     ]);
 
     let events_form = form(
@@ -353,7 +388,36 @@ fn build() -> Vec<u8> {
         vec![ident("OnRun", "Run")],
         Vec::new(),
     );
-    let resources = resource_section(&[events_form, ambiguous, partial_form]);
+    let clone_form = form("TClone", "FClone", vec![ident("OnRun", "Run")], Vec::new());
+    let alias_form = form("TAlias", "FAlias", vec![ident("OnRun", "Run")], Vec::new());
+    let uncertain_form = form(
+        "TUncertainForm",
+        "FUncertain",
+        vec![ident("OnBaseOnly", "BaseOnly"), ident("OnRun", "Run")],
+        Vec::new(),
+    );
+    let bad_published_form = form(
+        "TBadPublishedForm",
+        "FBadPub",
+        vec![ident("OnBad", "Bad")],
+        Vec::new(),
+    );
+    let bad_export_form = form(
+        "TBad",
+        "FBadExport",
+        vec![ident("OnRun", "Run")],
+        Vec::new(),
+    );
+    let resources = resource_section(&[
+        events_form,
+        ambiguous,
+        partial_form,
+        clone_form,
+        alias_form,
+        uncertain_form,
+        bad_published_form,
+        bad_export_form,
+    ]);
     image(&text.body, &exports, &resources)
 }
 
@@ -454,4 +518,107 @@ fn default_listing_counts_non_on_events_known_to_the_class() {
         .find(|line| line.contains("FForm: TFormEvents"))
         .expect("form listing");
     assert!(line.contains("6 events"), "{line}");
+}
+
+fn section(text: &str, id: u32, next: u32) -> &str {
+    let marker = format!("{id}  ");
+    let start = text.find(&marker).expect("form section");
+    let rest = &text[start..];
+    match rest.find(&format!("\n{next}  ")) {
+        Some(end) => &rest[..end],
+        None => rest,
+    }
+}
+
+#[test]
+fn homonymous_classes_in_different_units_are_not_proven() {
+    let data = build();
+    let (view, mut budget) = parse(&data);
+    let options = DfmOptions {
+        forms: Vec::new(),
+        all: false,
+        events: true,
+        json: false,
+        no_geometry: false,
+    };
+    let (text, _) = dfm(&view, &options, &mut budget);
+    let clone = section(&text, 4, 5);
+    assert!(clone.contains("? 0x"));
+    assert!(clone.contains("@Uone@TClone@Run$qqrv"));
+    assert!(clone.contains("@Utwo@TClone@Run$qqrv"));
+    assert!(clone.contains("owning unit is ambiguous"));
+    assert!(!clone.lines().any(|line| line.starts_with("    0x")));
+
+    let alias = section(&text, 5, 6);
+    assert!(alias.contains("@Ualiasone@TAlias@Run$qqrv"));
+    assert!(alias.contains("@Ualiastwo@TAlias@Run$qqrv"));
+    assert!(!alias.contains('?'));
+}
+
+#[test]
+fn invalid_exported_and_published_targets_are_not_proven() {
+    let data = build();
+    let (view, mut budget) = parse(&data);
+    let options = DfmOptions {
+        forms: Vec::new(),
+        all: false,
+        events: true,
+        json: false,
+        no_geometry: false,
+    };
+    let (text, report) = dfm(&view, &options, &mut budget);
+    let bad_published = section(&text, 7, 8);
+    assert!(bad_published.contains("(published, outside code)"));
+    assert!(bad_published.contains("no file-backed code"));
+    let bad_export = section(&text, 8, 9);
+    assert!(!bad_export.contains("@Ubad@TBad@Run$qqrv"));
+    assert!(bad_export.contains("? 0x"));
+    let events = report.events.expect("event report");
+    assert!(
+        events.skipped_targets >= 2,
+        "skipped {}",
+        events.skipped_targets
+    );
+}
+
+#[test]
+fn partial_derived_table_keeps_recovered_hits_and_marks_absence_uncertain() {
+    let data = build();
+    let (view, mut budget) = parse(&data);
+    let options = DfmOptions {
+        forms: Vec::new(),
+        all: false,
+        events: true,
+        json: false,
+        no_geometry: false,
+    };
+    let (text, _) = dfm(&view, &options, &mut budget);
+    let uncertain = section(&text, 6, 7);
+    assert!(uncertain.contains("TUncertainDerived.BaseOnly (published)"));
+    assert!(uncertain.contains(
+        "is not proven because the published table or ancestry of TUncertainDerived is incomplete"
+    ));
+    assert!(!uncertain.contains("TUncertainBase.Run (published)"));
+}
+
+#[test]
+fn tiny_budgets_fail_cleanly_during_event_resolution() {
+    let data = build();
+    let (view, _) = parse(&data);
+    for memory in [1u64, 4096] {
+        let mut budget = Budget::new(Limits {
+            memory_bytes: memory,
+            work: u64::MAX,
+            ..Limits::default()
+        });
+        let options = DfmOptions {
+            forms: Vec::new(),
+            all: false,
+            events: true,
+            json: false,
+            no_geometry: false,
+        };
+        let mut out = Vec::new();
+        assert!(dfm_command(&mut out, &view, &options, &mut budget).is_err());
+    }
 }
