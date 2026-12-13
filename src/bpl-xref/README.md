@@ -116,14 +116,17 @@ also record whether they came from relocations or from the dword scan.
 
 Method, field, field-class and interface tables have their own complete, partial,
 invalid and absent states. The status and issue counts reach `VmtReport` and the CLI.
-An ancestry chain interrupted by a cycle or a corrupt parent is partial, not complete.
+A field class cell that cannot be read or an index outside the class table damages
+the field-class state, while a readable reference to a class outside the image stays
+a legitimate unknown. An ancestry chain interrupted by a cycle or a corrupt parent
+is partial, not complete, and the invalid parent is kept in the list report.
 
 `enum` scans the file once for `tkEnumeration` type infos and matches each requested
 name whole or as the part after a class qualifier, case-insensitively. It validates
 the ShortString length, the OrdType byte, the value range and every value name, and
 resolves a subrange base through a local cell or an import slot. A local base must be
-a complete `tkEnumeration` with the same OrdType and a range that contains the
-subrange. An imported base is labelled external and not verified. A complete names
+a complete `tkEnumeration` with valid value names, the same OrdType, and a range that
+contains the subrange. An imported base is labelled external and not verified. A complete names
 table and a validated base stay distinct from a structure whose names or base could
 not be recovered. The output labels the last case instead of claiming a subrange.
 A file offset that maps to more than one RVA is reported as ambiguous and skipped.

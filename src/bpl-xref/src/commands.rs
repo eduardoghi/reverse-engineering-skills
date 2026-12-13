@@ -97,6 +97,17 @@ pub struct TableSummary {
 }
 
 impl TableSummary {
+    fn note(&mut self, issue: TableIssue, state: TableState, budget: &mut Budget) -> Result<()> {
+        budget.work(1)?;
+        if let Some(entry) = self.issues.iter_mut().find(|(known, _)| *known == issue) {
+            entry.1 = entry.1.saturating_add(1);
+        } else {
+            budget.push(&mut self.issues, (issue, 1))?;
+        }
+        self.state = worse_state(self.state, state);
+        Ok(())
+    }
+
     fn merge(&mut self, status: &TableStatus, budget: &mut Budget) -> Result<()> {
         for (issue, count) in status.issues() {
             budget.work(1)?;
@@ -1317,6 +1328,12 @@ pub fn run_vmt<W: Write>(
                     name.to_vec()
                 }
                 Parent::None => b"-".to_vec(),
+                Parent::Invalid => {
+                    report
+                        .ancestry
+                        .note(TableIssue::Ancestry, TableState::Partial, budget)?;
+                    b"-".to_vec()
+                }
             };
             let method_table = index.published_methods(image, class.vmt, budget)?;
             report.methods.merge(&method_table.status, budget)?;

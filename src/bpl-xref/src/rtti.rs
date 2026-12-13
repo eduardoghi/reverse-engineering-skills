@@ -129,6 +129,7 @@ pub enum Parent {
     None,
     Local(Va),
     Imported { module: Vec<u8>, name: Vec<u8> },
+    Invalid,
 }
 
 pub type ImportedParent = (Vec<u8>, Vec<u8>);
@@ -345,7 +346,7 @@ impl ClassIndex {
     ) -> Result<(Parent, bool)> {
         let offsets = self.layout.offsets();
         let Some(cell) = field_u32(image, vmt, offsets.parent, budget)? else {
-            return Ok((Parent::None, false));
+            return Ok((Parent::Invalid, false));
         };
         if cell == 0 {
             return Ok((Parent::None, true));
@@ -363,13 +364,13 @@ impl ClassIndex {
             ));
         }
         let Some(value) = read_u32_at(image, cell_va, budget)? else {
-            return Ok((Parent::None, false));
+            return Ok((Parent::Invalid, false));
         };
         let parent = Va(u64::from(value));
         if self.class(parent).is_some() {
             Ok((Parent::Local(parent), true))
         } else {
-            Ok((Parent::None, false))
+            Ok((Parent::Invalid, false))
         }
     }
 
@@ -406,6 +407,10 @@ impl ClassIndex {
             }
             match parent {
                 Parent::None => break,
+                Parent::Invalid => {
+                    status.damage(TableIssue::Ancestry);
+                    break;
+                }
                 Parent::Local(parent) => current = Some(parent),
                 Parent::Imported { module, name } => {
                     imported = Some((module, name));
@@ -549,7 +554,15 @@ impl ClassIndex {
                     for raw in raw[2..].as_chunks::<4>().0 {
                         let cell = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
                         let name =
-                            class_name_in(self, image, imports, Va(u64::from(cell)), budget)?;
+                            match class_name_in(self, image, imports, Va(u64::from(cell)), budget)?
+                            {
+                                ClassName::Resolved(name) => name,
+                                ClassName::Unknown => b"?".to_vec(),
+                                ClassName::Corrupt => {
+                                    class_status.damage(TableIssue::FieldClassTable);
+                                    b"?".to_vec()
+                                }
+                            };
                         budget.push(&mut types, name)?;
                     }
                 } else {
@@ -558,7 +571,6 @@ impl ClassIndex {
             } else {
                 class_status.damage(TableIssue::FieldClassTable);
             }
-            class_status.finish(!types.is_empty());
         }
         let mut fields = Vec::new();
         let mut position = table.0.checked_add(6);
@@ -600,7 +612,10 @@ impl ClassIndex {
                     budget.reserve(name.len() as u64)?;
                     name.clone()
                 }
-                None => b"?".to_vec(),
+                None => {
+                    class_status.damage(TableIssue::FieldClassTable);
+                    b"?".to_vec()
+                }
             };
             budget.push(
                 &mut fields,
@@ -613,6 +628,7 @@ impl ClassIndex {
             position = at.checked_add(needed as u64);
         }
         status.finish(!fields.is_empty());
+        class_status.finish(!types.is_empty());
         Ok(FieldTable {
             fields,
             status,
@@ -927,6 +943,39 @@ enum EnumBase {
     External(String),
 }
 
+fn enum_names_valid(
+    image: &PeView<'_>,
+    target: Va,
+    start: usize,
+    count: usize,
+    budget: &mut Budget,
+) -> Result<bool> {
+    let mut offset = start;
+    for _ in 0..count {
+        let Some(va) = target.0.checked_add(offset as u64) else {
+            return Ok(false);
+        };
+        if !same_region(image, target, Va(va)) {
+            return Ok(false);
+        }
+        let Some(header) = read_span(image, Va(va), 1, budget)? else {
+            return Ok(false);
+        };
+        let length = header[0] as usize;
+        if length == 0 {
+            return Ok(false);
+        }
+        let Some(raw) = read_span(image, Va(va), 1 + length, budget)? else {
+            return Ok(false);
+        };
+        if !identifier(&raw[1..]) {
+            return Ok(false);
+        }
+        offset = offset.saturating_add(1 + length);
+    }
+    Ok(true)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn enum_base(
     image: &PeView<'_>,
@@ -1002,6 +1051,18 @@ fn enum_base(
         || candidate_low < base_low
         || candidate_high > base_high
     {
+        return Ok(None);
+    }
+    let names_start = base_end
+        .checked_add(13)
+        .ok_or(Error::Overflow("enum base names"))?;
+    if !enum_names_valid(
+        image,
+        target,
+        names_start,
+        base_difference as usize + 1,
+        budget,
+    )? {
         return Ok(None);
     }
     budget.reserve((name.len() as u64).saturating_mul(3))?;
@@ -1210,29 +1271,38 @@ fn build_marks(
     Ok(marks)
 }
 
+enum ClassName {
+    Resolved(Vec<u8>),
+    Unknown,
+    Corrupt,
+}
+
 fn class_name_in(
     index: &ClassIndex,
     image: &PeView<'_>,
     imports: &ImportTable<'_>,
     cell: Va,
     budget: &mut Budget,
-) -> Result<Vec<u8>> {
+) -> Result<ClassName> {
+    if cell.0 == 0 {
+        return Ok(ClassName::Corrupt);
+    }
     if let Some((_, name)) = import_at(image, imports, cell, budget)? {
         let name = imported_class(&name);
         budget.work(name.len() as u64)?;
         budget.reserve(name.len() as u64)?;
-        return Ok(name.to_vec());
+        return Ok(ClassName::Resolved(name.to_vec()));
     }
     let Some(value) = read_u32_at(image, cell, budget)? else {
-        return Ok(b"?".to_vec());
+        return Ok(ClassName::Corrupt);
     };
     Ok(match index.class(Va(u64::from(value))) {
         Some(class) => {
             budget.work(class.name.len() as u64)?;
             budget.reserve(class.name.len() as u64)?;
-            class.name.clone()
+            ClassName::Resolved(class.name.clone())
         }
-        None => b"?".to_vec(),
+        None => ClassName::Unknown,
     })
 }
 

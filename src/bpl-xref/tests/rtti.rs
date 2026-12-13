@@ -1139,3 +1139,120 @@ fn an_interface_table_that_is_truncated_is_invalid() {
             .any(|(issue, _)| issue == TableIssue::InterfaceTable)
     );
 }
+
+#[test]
+fn a_local_base_needs_valid_value_names() {
+    let mut text = Section::default();
+    let base = text.va();
+    text.put(&[3]);
+    text.short_string("TBaseBadNames");
+    text.put(&[1]);
+    text.u32(0);
+    text.u32(1);
+    let base_cell = text.va();
+    text.u32(0);
+    text.put(&[0, 0]);
+    text.align(4);
+    let cell = text.va();
+    text.ptr(base);
+    text.patch_u32(
+        (base_cell - BASE - u64::from(TEXT_RVA)) as usize,
+        cell as u32,
+    );
+    text.align(4);
+    text.put(&[3]);
+    text.short_string("TChildOfBadNames");
+    text.put(&[1]);
+    text.u32(0);
+    text.u32(1);
+    text.ptr(cell);
+    text.put(&[0; 8]);
+    let data = image(&text.body, &text.relocs, &[]);
+    let (view, mut budget) = parse(&data);
+    let imports = ImportTable::parse(&view, &mut budget).unwrap();
+    let scan = bpl_xref::enumerated_types(
+        &view,
+        &imports,
+        &[Some(b"TChildOfBadNames".to_vec())],
+        &mut budget,
+    )
+    .unwrap();
+    assert_eq!(scan.unrecovered, 1);
+}
+
+#[test]
+fn unknown_and_corrupt_field_class_references_are_distinct() {
+    let mut text = Section::default();
+    let unknown_cell = text.va();
+    text.u32(0x1234_5678);
+    let fields_unknown = field_table(&mut text, &[(0x40, 0, "Pet")], &[unknown_cell]);
+    let unknown = vmt(&mut text, "TUnknown", 19, 0, 0, fields_unknown, 0, &[]);
+    let fields_corrupt = field_table(&mut text, &[(0x40, 1, "Pet")], &[0x7FFF_0000]);
+    let corrupt = vmt(&mut text, "TCorrupt", 19, 0, 0, fields_corrupt, 0, &[]);
+    let data = image(&text.body, &text.relocs, &[]);
+    let (view, mut budget) = parse(&data);
+    let index = ClassIndex::discover(&view, &mut budget).unwrap();
+    let imports = ImportTable::parse(&view, &mut budget).unwrap();
+    let unknown_fields = index
+        .published_fields(&view, &imports, Va(unknown.vmt), &mut budget)
+        .unwrap();
+    assert_eq!(unknown_fields.fields[0].class, b"?");
+    assert_eq!(unknown_fields.class_status.state(), TableState::Complete);
+    assert!(
+        !unknown_fields
+            .class_status
+            .issues()
+            .any(|(issue, _)| issue == TableIssue::FieldClassTable)
+    );
+    let corrupt_fields = index
+        .published_fields(&view, &imports, Va(corrupt.vmt), &mut budget)
+        .unwrap();
+    assert_eq!(corrupt_fields.fields[0].class, b"?");
+    assert_eq!(corrupt_fields.class_status.state(), TableState::Partial);
+    assert!(
+        corrupt_fields
+            .class_status
+            .issues()
+            .any(|(issue, _)| issue == TableIssue::FieldClassTable)
+    );
+}
+
+#[test]
+fn an_invalid_parent_is_reported_in_the_listing() {
+    let mut text = Section::default();
+    let main = vmt(&mut text, "TMain", 19, 0x7FFF_0000, 0, 0, 0, &[]);
+    let data = image(&text.body, &text.relocs, &[]);
+    let (view, mut budget) = parse(&data);
+    let index = ClassIndex::discover(&view, &mut budget).unwrap();
+    let imports = ImportTable::parse(&view, &mut budget).unwrap();
+    assert!(matches!(
+        index
+            .parent(&view, &imports, Va(main.vmt), &mut budget)
+            .unwrap(),
+        Parent::Invalid
+    ));
+    let ancestry = index
+        .ancestry(&view, &imports, Va(main.vmt), &mut budget)
+        .unwrap();
+    assert_eq!(ancestry.status.state(), TableState::Partial);
+    let mut out = Vec::new();
+    let report = vmt_command(
+        &mut out,
+        &view,
+        &imports,
+        &VmtOptions {
+            classes: Vec::new(),
+            names: false,
+        },
+        &mut budget,
+    )
+    .unwrap();
+    assert_eq!(report.ancestry.state, TableState::Partial);
+    assert!(
+        report
+            .ancestry
+            .issues
+            .iter()
+            .any(|(issue, _)| *issue == TableIssue::Ancestry)
+    );
+}
