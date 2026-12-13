@@ -89,6 +89,59 @@ for that later step.
 The DFM commands use a bounded memory floor so large form packages fit the cumulative
 parser and serializer accounting while the absolute caps remain in force.
 
+## VMT and RTTI
+
+`vmt` finds Delphi classes through the `vmtSelfPtr` self pointer in both supported
+layouts, the -0x4C slots of Delphi 2 to 2007 and the -0x58 slots of Delphi 2009 and
+later. With a relocation table only relocated dwords are tested; an absent table
+falls back to aligned dwords in each section. A candidate is kept only when the
+layout's class name slot points at a printable ShortString. The layout with more
+classes wins, and a tie keeps the older layout, as the reference does.
+
+The class index stores the VMT, name and interface table entries once. Parent cells
+resolve either to another class in the image or to an import slot; the imported name
+is shortened only in the class listing, while the ancestry line keeps the full import
+name. Published method and field tables are read with explicit lengths. Every compound
+record, including its header and name, must fit in one file-backed mapped region.
+Fields resolve their class through the class cell table, including imported classes.
+The structure marks built from class cells, VMT header pointers and interface method
+tables bound virtual slots and published tables, so a slot past the next structure is
+not reported.
+
+The relocation state is kept in the index. An absent directory allows the aligned
+dword fallback. A present directory, even one that is damaged or has no readable
+bytes, is never silently replaced by that fallback. Partial relocations only expose
+validated records, and `vmt` reports the state and issue counts on stderr. Candidates
+also record whether they came from relocations or from the dword scan.
+
+Method, field, field-class and interface tables have their own complete, partial,
+invalid and absent states. The status and issue counts reach `VmtReport` and the CLI.
+A field class cell that cannot be read or an index outside the class table damages
+the field-class state, while a readable reference to a class outside the image stays
+a legitimate unknown. An ancestry chain interrupted by a cycle or a corrupt parent
+is partial, not complete, and the invalid parent is kept in the list report.
+
+`enum` scans the file once for `tkEnumeration` type infos and matches each requested
+name whole or as the part after a class qualifier, case-insensitively. It validates
+the ShortString length, the OrdType byte, the value range and every value name, and
+resolves a subrange base through a local cell or an import slot. A local base must be
+a complete `tkEnumeration` with valid value names, the same OrdType, and a range that
+contains the subrange. An imported base is labelled external and not verified. A complete names
+table and a validated base stay distinct from a structure whose names or base could
+not be recovered. The output labels the last case instead of claiming a subrange.
+A file offset that maps to more than one RVA is reported as ambiguous and skipped.
+The whole record must fit in one mapped region; overlay candidates without an RVA are
+reported and skipped, avoiding the Python traceback.
+
+`vmt --names` only exports published methods whose address is a plausible byte in
+file-backed executable code. Import slots, zero-fill, padding without content,
+truncated regions and addresses outside executable sections are counted and reported
+on stderr, not sent to Ghidra. This stage does not confirm that the byte is a real
+function start; that needs the decoder and CFG from a later stage. `vmt` and `enum` reject PE32+ images, keep the Python exit codes
+for absent classes and types, and escape names from the file before writing. Virtual
+slot and interface metadata are exposed through `ClassIndex` for the later `vcall`
+stage; call resolution is not implemented here.
+
 ## Reading policy
 
 - RVA mappings are unique. Physical byte ranges may alias. Reverse lookup visits every

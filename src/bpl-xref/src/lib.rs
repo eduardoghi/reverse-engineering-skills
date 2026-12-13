@@ -7,6 +7,7 @@ mod file_map;
 mod image;
 mod limits;
 mod resources;
+mod rtti;
 mod strings;
 mod symbols;
 mod unicode_printable;
@@ -14,12 +15,19 @@ mod xref;
 
 pub use address::{FileOffset, Rva, Va};
 pub use commands::{
-    CommandError, CommandReport, DfmCommandError, DfmOptions, DfmReport, FlagsReport,
-    run_dfm as dfm_command, run_flags as flags_command, run_str as str_command,
+    CommandError, CommandReport, DfmCommandError, DfmOptions, DfmReport, EnumCommandError,
+    EnumReport, FlagsReport, TableSummary, VmtCommandError, VmtOptions, VmtReport,
+    run_dfm as dfm_command, run_enum as enum_command, run_flags as flags_command,
+    run_str as str_command, run_vmt as vmt_command,
 };
 pub use image::{AddressRegion, ImageBytes, PeKind, PeView, Section};
 pub use limits::{Budget, Counters, Limits};
 pub use resources::{ResourceEntry, Resources};
+pub use rtti::{
+    CandidateSource, ClassEntry, ClassIndex, EnumScan, EnumValues, EnumeratedType, InterfaceEntry,
+    MethodTarget, Parent, PublishedField, PublishedMethod, VmtLayout, enumerated_types,
+    method_target,
+};
 pub use strings::{StringReport, analyze as string_analysis};
 pub use symbols::{
     BaseRelocation, ExportName, ExportTable, ExportTarget, Forwarder, ForwarderTarget, Highlow,

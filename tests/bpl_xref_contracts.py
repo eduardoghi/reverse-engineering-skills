@@ -77,6 +77,8 @@ def corpus(root):
     tables = root / "tables.bpl"
     audit = root / "audit.bpl"
     moved = root / "moved.bpl"
+    norelocs = root / "norelocs.exe"
+    unicode = root / "d2009.exe"
     bad = root / "not-pe"
     bad.write_bytes(b"not a PE")
     wide = root / "orders64.exe"
@@ -89,6 +91,8 @@ def corpus(root):
     pe32plus(orders, wide)
     truncated.write_bytes(orders.read_bytes()[:128])
     fixtures.build(exe, False, False, slot_count=22)
+    fixtures.build(norelocs, False, False)
+    fixtures.build(unicode, False, True, slot_count=22)
     fixtures.build(translated, False, True, strings={
         0x409: fixtures.string_block(["Invalid order %s", "Order saved"]),
         0x416: fixtures.string_block(["Pedido inválido %s", "Pedido salvo"]),
@@ -175,8 +179,12 @@ def corpus(root):
     add("dfm no resources", "dfm", tables, mode="diagnostic", status=1, evidence=("no form resources",))
     add("vmt absent", "vmt", tables, mode="diagnostic", status=1, evidence=("no VMTs found",))
     add("vmt list", "vmt", orders)
+    add("vmt list without relocations", "vmt", norelocs)
+    add("vmt list delphi 2009", "vmt", unicode)
     add("vmt ancestry", "vmt", exe, "tfbaseedit", "TFORDEREDIT")
+    add("vmt ancestry delphi 2009", "vmt", unicode, "tforderedit")
     add("vmt names", "vmt", "--names", exe, "tforderedit")
+    add("vmt names delphi 2009", "vmt", "--names", unicode, "tfbaseedit")
     add("vmt names missing class", "vmt", exe, "missing", "--names",
         mode="diagnostic", status=1, evidence=("no class",))
     add("vcall text", "vcall", audit, f"{a['site_slot0']:x}")
@@ -188,6 +196,7 @@ def corpus(root):
     add("vcall bad hex", "vcall", audit, "no", mode="diagnostic", status=1, evidence=("no", "hex address"))
     add("enum casefold and subrange", "enum", tables, "tcolorish", "TWarm", "missing",
         evidence=(f"0x{t['color']:08x} TColorish (0..2)", "0 clRed\n    1 clGreen\n    2 clBlue", "subrange of TColorish"))
+    add("enum class-qualified and short name", "enum", audit, "TOwner.TKind", "tkind")
     add("enum absent", "enum", tables, "missing", mode="diagnostic", status=1, evidence=("no enumerated type",))
     add("case two shapes and partial failure", "case", tables, f"{t['jmp_plain']:x}", f"{t['jmp_two']:x}", "0",
         evidence=(f"    0, 2 -> 0x{t['one']:08x}", f"    0, 3 -> 0x{t['second']:08x}", "byte table"))

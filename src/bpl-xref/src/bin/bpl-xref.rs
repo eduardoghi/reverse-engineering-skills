@@ -1,5 +1,6 @@
 //! Experimental Rust command line. The public wrapper still runs the Python
-//! implementation; this binary currently exposes `strings`, `str` and `flags`.
+//! implementation; this binary exposes `strings`, `str`, `flags`, `dfm`, `vmt`
+//! and `enum`.
 
 #![forbid(unsafe_code)]
 
@@ -10,8 +11,9 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use bpl_xref::{
-    Budget, CommandError, DfmCommandError, DfmOptions, ExportTable, ImageBytes, Limits, PeKind,
-    PeView, TableIssue, TableState, dfm_command, flags_command, str_command, string_analysis,
+    Budget, CommandError, DfmCommandError, DfmOptions, EnumCommandError, ExportTable, ImageBytes,
+    ImportTable, Limits, PeKind, PeView, TableIssue, TableState, VmtCommandError, VmtOptions,
+    dfm_command, enum_command, flags_command, str_command, string_analysis, vmt_command,
 };
 
 fn main() -> ExitCode {
@@ -21,6 +23,8 @@ fn main() -> ExitCode {
         Some(command) if command == OsStr::new("str") => str(args.collect()),
         Some(command) if command == OsStr::new("flags") => flags(args.collect()),
         Some(command) if command == OsStr::new("dfm") => dfm(args.collect()),
+        Some(command) if command == OsStr::new("vmt") => vmt(args.collect()),
+        Some(command) if command == OsStr::new("enum") => enumerated(args.collect()),
         Some(command) if command == OsStr::new("-h") || command == OsStr::new("--help") => {
             print!("{HELP}");
             ExitCode::SUCCESS
@@ -46,6 +50,8 @@ commands:
   flags      print rizin flags for import thunks and string literals
   strings    print every literal and resourcestring, sorted for diff
   dfm        list form resources or print them as text or JSON
+  vmt        list classes or print their published methods and fields
+  enum       print the names of an enumerated type from its RTTI
 ";
 
 const STRINGS_HELP: &str = "\
@@ -100,6 +106,33 @@ positional arguments:
   file        PE image to read
   start       start of the code range (hex)
   end         end of the code range (hex, exclusive)
+
+options:
+  -h, --help  show this help message and exit
+";
+
+const VMT_HELP: &str = "\
+usage: bpl-xref vmt [-h] [--names] file [class ...]
+
+List classes or print their published methods and fields.
+
+positional arguments:
+  file        PE image to read
+  class       class name (any case)
+
+options:
+  -h, --help  show this help message and exit
+  --names     print 'address Class.Method' for every published method
+";
+
+const ENUM_HELP: &str = "\
+usage: bpl-xref enum [-h] file type [type ...]
+
+Print the names of an enumerated type from its RTTI.
+
+positional arguments:
+  file        PE image to read
+  type        type name, such as TFieldType (any case)
 
 options:
   -h, --help  show this help message and exit
@@ -320,6 +353,221 @@ fn dfm(mut args: Vec<OsString>) -> ExitCode {
             eprintln!("bpl-xref: {}: {message}", path.display());
             ExitCode::FAILURE
         }
+    }
+}
+
+fn vmt(mut args: Vec<OsString>) -> ExitCode {
+    let mut names = false;
+    let mut positional = Vec::new();
+    let mut literal = false;
+    for arg in args.drain(..) {
+        if !literal && arg == OsStr::new("--") {
+            literal = true;
+            continue;
+        }
+        if !literal && (arg == OsStr::new("-h") || arg == OsStr::new("--help")) {
+            print!("{VMT_HELP}");
+            return ExitCode::SUCCESS;
+        }
+        if !literal && arg == OsStr::new("--names") {
+            names = true;
+            continue;
+        }
+        if !literal
+            && arg
+                .to_str()
+                .is_some_and(|value| value.starts_with('-') && value != "-")
+        {
+            eprintln!(
+                "usage: bpl-xref vmt [-h] [--names] file [class ...]\nbpl-xref: error: unrecognized arguments: {}",
+                arg.to_string_lossy()
+            );
+            return ExitCode::from(2);
+        }
+        positional.push(arg);
+    }
+    if positional.is_empty() {
+        eprintln!(
+            "usage: bpl-xref vmt [-h] [--names] file [class ...]\nbpl-xref: error: the following arguments are required: file"
+        );
+        return ExitCode::from(2);
+    }
+    let path = PathBuf::from(positional.remove(0));
+    let mut classes = Vec::new();
+    for class in positional {
+        let Some(class) = class.to_str() else {
+            eprintln!("bpl-xref: error: class name is not valid UTF-8");
+            return ExitCode::from(2);
+        };
+        classes.push(class.to_owned());
+    }
+    let options = VmtOptions { classes, names };
+    match run_vmt(&path, &options) {
+        Ok(code) => code,
+        Err(message) => {
+            eprintln!("bpl-xref: {}: {message}", path.display());
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn enumerated(mut args: Vec<OsString>) -> ExitCode {
+    let mut positional = Vec::new();
+    let mut literal = false;
+    for arg in args.drain(..) {
+        if !literal && arg == OsStr::new("--") {
+            literal = true;
+            continue;
+        }
+        if !literal && (arg == OsStr::new("-h") || arg == OsStr::new("--help")) {
+            print!("{ENUM_HELP}");
+            return ExitCode::SUCCESS;
+        }
+        if !literal
+            && arg
+                .to_str()
+                .is_some_and(|value| value.starts_with('-') && value != "-")
+        {
+            eprintln!(
+                "usage: bpl-xref enum [-h] file type [type ...]\nbpl-xref: error: unrecognized arguments: {}",
+                arg.to_string_lossy()
+            );
+            return ExitCode::from(2);
+        }
+        positional.push(arg);
+    }
+    if positional.len() < 2 {
+        eprintln!(
+            "usage: bpl-xref enum [-h] file type [type ...]\nbpl-xref: error: the following arguments are required: file, type"
+        );
+        return ExitCode::from(2);
+    }
+    let path = PathBuf::from(positional.remove(0));
+    let mut types = Vec::new();
+    for name in positional {
+        let Some(name) = name.to_str() else {
+            eprintln!("bpl-xref: error: type name is not valid UTF-8");
+            return ExitCode::from(2);
+        };
+        types.push(name.to_owned());
+    }
+    match run_enum(&path, &types) {
+        Ok(code) => code,
+        Err(message) => {
+            eprintln!("bpl-xref: {}: {message}", path.display());
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_vmt(path: &Path, options: &VmtOptions) -> Result<ExitCode, String> {
+    let mut file = None;
+    let mut budget = Budget::default();
+    let image = open_image(path, &mut budget, &mut file, 256 << 20, 512 << 20, false)?;
+    let imports = ImportTable::parse(&image, &mut budget).map_err(|err| err.to_string())?;
+    let mut out = BufWriter::new(io::stdout().lock());
+    let result = vmt_command(&mut out, &image, &imports, options, &mut budget);
+    out.flush().map_err(|err| err.to_string())?;
+    match result {
+        Ok(report) => {
+            import_warnings(&imports);
+            vmt_warnings(&report);
+            if report.skipped_methods > 0 {
+                eprintln!(
+                    "bpl-xref: vmt names: {} published methods with no direct code target were skipped",
+                    report.skipped_methods
+                );
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Err(VmtCommandError::NoClasses(report)) => {
+            import_warnings(&imports);
+            vmt_warnings(&report);
+            eprintln!(
+                "bpl-xref: no VMTs found with the Delphi 2 to 2007 or the Delphi 2009 layout"
+            );
+            Ok(ExitCode::FAILURE)
+        }
+        Err(VmtCommandError::NoClass(report)) => {
+            import_warnings(&imports);
+            vmt_warnings(&report);
+            eprintln!("bpl-xref: no class with that name (run without CLASS to list them)");
+            Ok(ExitCode::FAILURE)
+        }
+        Err(VmtCommandError::Error(err)) => Err(err.to_string()),
+    }
+}
+
+fn run_enum(path: &Path, types: &[String]) -> Result<ExitCode, String> {
+    let mut file = None;
+    let mut budget = Budget::default();
+    let image = open_image(path, &mut budget, &mut file, 256 << 20, 512 << 20, false)?;
+    let imports = ImportTable::parse(&image, &mut budget).map_err(|err| err.to_string())?;
+    let mut out = BufWriter::new(io::stdout().lock());
+    let result = enum_command(&mut out, &image, &imports, types, &mut budget);
+    out.flush().map_err(|err| err.to_string())?;
+    match result {
+        Ok(report) => {
+            import_warnings(&imports);
+            enum_warnings(&report);
+            Ok(ExitCode::SUCCESS)
+        }
+        Err(EnumCommandError::NoTypes(report)) => {
+            import_warnings(&imports);
+            enum_warnings(&report);
+            eprintln!(
+                "bpl-xref: no enumerated type with that name (the name is matched whole or as the part after the class, any case)"
+            );
+            Ok(ExitCode::FAILURE)
+        }
+        Err(EnumCommandError::Error(err)) => Err(err.to_string()),
+    }
+}
+
+fn vmt_warnings(report: &bpl_xref::VmtReport) {
+    warn("relocations", report.relocations, &report.relocation_issues);
+    warn(
+        "method tables",
+        report.methods.state,
+        &report.methods.issues,
+    );
+    warn("field tables", report.fields.state, &report.fields.issues);
+    warn(
+        "field class tables",
+        report.field_types.state,
+        &report.field_types.issues,
+    );
+    warn(
+        "interface tables",
+        report.interfaces.state,
+        &report.interfaces.issues,
+    );
+    warn("ancestry", report.ancestry.state, &report.ancestry.issues);
+}
+
+fn import_warnings(imports: &ImportTable) {
+    let issues = imports.status().issues().collect::<Vec<_>>();
+    warn("imports", imports.status().state(), &issues);
+}
+
+fn enum_warnings(report: &bpl_xref::EnumReport) {
+    if report.ambiguous > 0 {
+        eprintln!(
+            "bpl-xref: enum: {} structures map to more than one RVA and were skipped",
+            report.ambiguous
+        );
+    }
+    if report.unmapped > 0 {
+        eprintln!(
+            "bpl-xref: enum: {} structures have no single mapped region and were skipped",
+            report.unmapped
+        );
+    }
+    if report.unrecovered > 0 {
+        eprintln!(
+            "bpl-xref: enum: {} structures have no recoverable names or base type",
+            report.unrecovered
+        );
     }
 }
 
