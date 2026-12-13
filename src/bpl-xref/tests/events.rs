@@ -66,6 +66,36 @@ fn image(text: &[u8], edata: &[u8], rsrc: &[u8]) -> Vec<u8> {
     data
 }
 
+fn patch_u32_rva(data: &mut [u8], rva: u32, value: u32) {
+    let count = u16::from_le_bytes([data[0x86], data[0x87]]) as usize;
+    let table = OPTIONAL + 96 + 16 * 8;
+    for index in 0..count {
+        let header = table + index * 40;
+        let start = u32::from_le_bytes([
+            data[header + 12],
+            data[header + 13],
+            data[header + 14],
+            data[header + 15],
+        ]);
+        let size = u32::from_le_bytes([
+            data[header + 8],
+            data[header + 9],
+            data[header + 10],
+            data[header + 11],
+        ]);
+        if rva >= start && rva < start + size {
+            let raw = u32::from_le_bytes([
+                data[header + 20],
+                data[header + 21],
+                data[header + 22],
+                data[header + 23],
+            ]);
+            put_u32(data, (raw + rva - start) as usize, value);
+            return;
+        }
+    }
+}
+
 #[derive(Default)]
 struct Section {
     body: Vec<u8>,
@@ -168,7 +198,7 @@ fn export_section(functions: &[(&str, u64)]) -> Vec<u8> {
         body.extend_from_slice(&(index as u16).to_le_bytes());
     }
     body.extend_from_slice(&strings);
-    put_u32(&mut body, 12, EDATA_RVA + 40 + 8 * count as u32);
+    put_u32(&mut body, 12, 0);
     put_u32(&mut body, 16, 1);
     put_u32(&mut body, 20, count as u32);
     put_u32(&mut body, 24, count as u32);
@@ -282,6 +312,14 @@ fn resource_section(forms: &[Vec<u8>]) -> Vec<u8> {
 }
 
 fn build() -> Vec<u8> {
+    build_with(false)
+}
+
+fn build_with_invalid() -> Vec<u8> {
+    build_with(true)
+}
+
+fn build_with(extra: bool) -> Vec<u8> {
     let mut text = Section::default();
     let local_code = text.va(TEXT_RVA);
     text.put(b"\x55\x8b\xec\x5d\xc3");
@@ -302,6 +340,8 @@ fn build() -> Vec<u8> {
     let uncertain_base_run = text.va(TEXT_RVA);
     text.put(b"\x55\x8b\xec\x5d\xc3");
     let uncertain_base_only = text.va(TEXT_RVA);
+    text.put(b"\x55\x8b\xec\x5d\xc3");
+    let mixed_valid = text.va(TEXT_RVA);
     text.put(b"\x55\x8b\xec\x5d\xc3");
 
     let base_methods = method_table(&mut text, &[("BaseOnly", base_only), ("Run", base_run)]);
@@ -345,7 +385,7 @@ fn build() -> Vec<u8> {
     let bad_published = vmt(&mut text, "TBadPublished", 0, bad_methods);
     let _bad_published_form = vmt(&mut text, "TBadPublishedForm", bad_published.cell, 0);
 
-    let exports = export_section(&[
+    let mut export_list = vec![
         ("@Uevents@TFormEvents@LocalHandler$qqrv", local_code),
         ("@Uevents@TA@Run$qqrv", candidate),
         ("@Uevents@TB@Run$qqrv", candidate),
@@ -353,8 +393,13 @@ fn build() -> Vec<u8> {
         ("@Utwo@TClone@Run$qqrv", clone_two),
         ("@Ualiasone@TAlias@Run$qqrv", candidate),
         ("@Ualiastwo@TAlias@Run$qqrv", candidate),
-        ("@Ubad@TBad@Run$qqrv", BASE + 0x7FFF_0000),
-    ]);
+        ("@Uvalid@TMixed@Run$qqrv", mixed_valid),
+    ];
+    if extra {
+        export_list.push(("@Ubad@TBad@Run$qqrv", BASE + 0x7FFF_0000));
+        export_list.push(("@Uinvalid@TMixed@Run$qqrv", BASE + 0x7FFF_0000));
+    }
+    let exports = export_section(&export_list);
 
     let events_form = form(
         "TFormEvents",
@@ -408,7 +453,8 @@ fn build() -> Vec<u8> {
         vec![ident("OnRun", "Run")],
         Vec::new(),
     );
-    let resources = resource_section(&[
+    let mixed_form = form("TMixed", "FMixed", vec![ident("OnRun", "Run")], Vec::new());
+    let mut forms = vec![
         events_form,
         ambiguous,
         partial_form,
@@ -416,8 +462,12 @@ fn build() -> Vec<u8> {
         alias_form,
         uncertain_form,
         bad_published_form,
-        bad_export_form,
-    ]);
+        mixed_form,
+    ];
+    if extra {
+        forms.push(bad_export_form);
+    }
+    let resources = resource_section(&forms);
     image(&text.body, &exports, &resources)
 }
 
@@ -557,7 +607,7 @@ fn homonymous_classes_in_different_units_are_not_proven() {
 
 #[test]
 fn invalid_exported_and_published_targets_are_not_proven() {
-    let data = build();
+    let data = build_with_invalid();
     let (view, mut budget) = parse(&data);
     let options = DfmOptions {
         forms: Vec::new(),
@@ -570,7 +620,7 @@ fn invalid_exported_and_published_targets_are_not_proven() {
     let bad_published = section(&text, 7, 8);
     assert!(bad_published.contains("(published, outside code)"));
     assert!(bad_published.contains("no file-backed code"));
-    let bad_export = section(&text, 8, 9);
+    let bad_export = section(&text, 9, 10);
     assert!(!bad_export.contains("@Ubad@TBad@Run$qqrv"));
     assert!(bad_export.contains("? 0x"));
     let events = report.events.expect("event report");
@@ -621,4 +671,43 @@ fn tiny_budgets_fail_cleanly_during_event_resolution() {
         let mut out = Vec::new();
         assert!(dfm_command(&mut out, &view, &options, &mut budget).is_err());
     }
+}
+
+#[test]
+fn mixed_valid_and_invalid_exports_are_not_proven() {
+    let data = build_with_invalid();
+    let (view, mut budget) = parse(&data);
+    let options = DfmOptions {
+        forms: Vec::new(),
+        all: false,
+        events: true,
+        json: false,
+        no_geometry: false,
+    };
+    let (text, _) = dfm(&view, &options, &mut budget);
+    let mixed = section(&text, 8, 9);
+    assert!(mixed.contains("? 0x"));
+    assert!(mixed.contains("@Uvalid@TMixed@Run$qqrv"));
+    assert!(mixed.contains("@Uinvalid@TMixed@Run$qqrv (exported, invalid export)"));
+    assert!(mixed.contains("have no file-backed code"));
+    assert!(!mixed.lines().any(|line| line.starts_with("    0x")));
+}
+
+#[test]
+fn a_partial_export_table_does_not_prove_a_match() {
+    let mut data = build();
+    // The name table count no longer matches the available pointers.
+    patch_u32_rva(&mut data, EDATA_RVA + 24, 99);
+    let (view, mut budget) = parse(&data);
+    let options = DfmOptions {
+        forms: Vec::new(),
+        all: false,
+        events: true,
+        json: false,
+        no_geometry: false,
+    };
+    let (text, report) = dfm(&view, &options, &mut budget);
+    assert!(text.contains("the export table is incomplete"));
+    let events = report.events.expect("event report");
+    assert_eq!(events.exports.state, TableState::Partial);
 }

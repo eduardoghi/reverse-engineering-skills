@@ -6,10 +6,13 @@
 //! resolution lines for the event writer.
 
 use std::collections::{HashMap, HashSet};
+use std::fmt::{self, Write as _};
 use std::rc::Rc;
 
 use crate::commands::TableSummary;
-use crate::dfm::{DfmObject, DfmProp, DfmValue, FLAG_INLINE, safe_text};
+use crate::dfm::{
+    DfmObject, DfmProp, DfmValue, FLAG_INLINE, push_str_budgeted, reserve_string, safe_text,
+};
 use crate::rtti::{ClassIndex, MethodTarget, method_target};
 use crate::strings::{budgeted_sort, safe_bytes, safe_len};
 use crate::symbols::{ExportTable, ExportTarget, ImportTable, TableIssue, TableState};
@@ -54,6 +57,12 @@ struct PublishedHit {
     target: MethodTarget,
 }
 
+struct InvalidExport {
+    name: Vec<u8>,
+    va: Option<Va>,
+    label: &'static str,
+}
+
 pub struct EventResolver<'a> {
     image: &'a PeView<'a>,
     imports: &'a ImportTable<'a>,
@@ -62,6 +71,7 @@ pub struct EventResolver<'a> {
     by_class: HashMap<(String, String), Vec<usize>>,
     by_method: HashMap<String, Vec<usize>>,
     exported_by_class: HashMap<String, Vec<String>>,
+    invalid_by_class: HashMap<(String, String), Vec<InvalidExport>>,
     methods_cache: HashMap<String, Rc<HashSet<String>>>,
     vmts_cache: HashMap<String, Rc<Vec<Va>>>,
     report: EventReport,
@@ -87,33 +97,12 @@ impl<'a> EventResolver<'a> {
         report.imports.merge(imports.status(), budget)?;
 
         let mut functions = Vec::new();
+        let mut invalid_by_class: HashMap<(String, String), Vec<InvalidExport>> = HashMap::new();
         for name in exports.names() {
             budget.work(name.name.len() as u64 + 1)?;
             if name.name.starts_with(b"@$xp$")
                 || (name.name.starts_with(b"@") && name.name.ends_with(b"@"))
             {
-                continue;
-            }
-            let target = exports.by_ordinal(name.ordinal);
-            let Some(ExportTarget::Address(rva)) = target else {
-                if parse_exported_method(name.name).is_some() {
-                    report.skipped_targets = report.skipped_targets.saturating_add(1);
-                }
-                continue;
-            };
-            let Some(va) = image.rva_to_va(rva) else {
-                if parse_exported_method(name.name).is_some() {
-                    report.skipped_targets = report.skipped_targets.saturating_add(1);
-                }
-                continue;
-            };
-            if !matches!(
-                method_target(image, imports, va, budget)?,
-                MethodTarget::Code
-            ) {
-                if parse_exported_method(name.name).is_some() {
-                    report.skipped_targets = report.skipped_targets.saturating_add(1);
-                }
                 continue;
             }
             let Some((unit, class, method)) = parse_exported_method(name.name) else {
@@ -122,18 +111,49 @@ impl<'a> EventResolver<'a> {
             let unit = latin1_lower(unit, budget)?;
             let class = latin1_lower(class, budget)?;
             let method = latin1_lower(method, budget)?;
+            let (valid, va, label) = match exports.by_ordinal(name.ordinal) {
+                Some(ExportTarget::Address(rva)) => match image.rva_to_va(rva) {
+                    Some(va) => match method_target(image, imports, va, budget)? {
+                        MethodTarget::Code => (true, Some(va), "code"),
+                        other => (false, Some(va), target_label(other)),
+                    },
+                    None => (false, None, "outside image"),
+                },
+                Some(ExportTarget::Forwarder(_)) => (false, None, "forwarder"),
+                Some(ExportTarget::Invalid(_)) => (false, None, "invalid export"),
+                Some(ExportTarget::Hole) | None => (false, None, "missing export"),
+            };
             budget.work(name.name.len() as u64)?;
             budget.reserve(name.name.len() as u64)?;
-            budget.push(
-                &mut functions,
-                ExportedFunction {
-                    va,
-                    name: name.name.to_vec(),
-                    unit,
-                    class,
-                    method,
-                },
+            if valid {
+                budget.push(
+                    &mut functions,
+                    ExportedFunction {
+                        va: va.expect("valid export has an address"),
+                        name: name.name.to_vec(),
+                        unit,
+                        class,
+                        method,
+                    },
+                )?;
+                continue;
+            }
+            report.skipped_targets = report.skipped_targets.saturating_add(1);
+            let key_len = class.len() as u64 + method.len() as u64 + 2;
+            budget.work(key_len)?;
+            budget.reserve(
+                key_len
+                    .saturating_add(name.name.len() as u64)
+                    .saturating_add(64 + std::mem::size_of::<usize>() as u64),
             )?;
+            invalid_by_class
+                .entry((class, method))
+                .or_default()
+                .push(InvalidExport {
+                    name: name.name.to_vec(),
+                    va,
+                    label,
+                });
         }
         budgeted_sort(
             &mut functions,
@@ -156,6 +176,7 @@ impl<'a> EventResolver<'a> {
             by_class,
             by_method,
             exported_by_class,
+            invalid_by_class,
             methods_cache: HashMap::new(),
             vmts_cache: HashMap::new(),
             report,
@@ -191,10 +212,10 @@ impl<'a> EventResolver<'a> {
     ) -> Result<Vec<String>> {
         let owner_lower = lower_text(owner, budget)?;
         let handler_lower = lower_text(handler, budget)?;
-        let exact = match self
-            .by_class
-            .get(&(owner_lower.clone(), handler_lower.clone()))
-        {
+        budget.work((owner_lower.len() + handler_lower.len() + 2) as u64)?;
+        budget.reserve((owner_lower.len() + handler_lower.len() + 64) as u64)?;
+        let key = (owner_lower.clone(), handler_lower.clone());
+        let exact = match self.by_class.get(&key) {
             Some(indices) => {
                 let mut copied = Vec::new();
                 for &index in indices {
@@ -205,72 +226,154 @@ impl<'a> EventResolver<'a> {
             }
             None => Vec::new(),
         };
+        let mut invalid_lines = Vec::new();
+        let mut invalid_count = 0u64;
+        if let Some(entries) = self.invalid_by_class.get(&key) {
+            for entry in entries {
+                invalid_count = invalid_count.saturating_add(1);
+                let name = safe_budgeted(&entry.name, budget)?;
+                let capacity = name.len().saturating_add(64);
+                let line = budgeted_line(budget, capacity, |out| {
+                    if let Some(va) = entry.va {
+                        write!(
+                            out,
+                            "    ? 0x{:08x} {name} (exported, {})",
+                            va.0, entry.label
+                        )
+                    } else {
+                        write!(out, "    ? {name} (exported, {})", entry.label)
+                    }
+                })?;
+                budget.push(&mut invalid_lines, line)?;
+            }
+        }
+        let exports_incomplete = !matches!(
+            self.report.exports.state,
+            TableState::Complete | TableState::Absent
+        );
         if !exact.is_empty() {
             let mut distinct = HashSet::new();
             for &index in &exact {
-                budget.work(1)?;
-                distinct.insert(self.functions[index].va.0);
+                insert_address(&mut distinct, self.functions[index].va.0, budget)?;
             }
-            if distinct.len() == 1 {
-                let mut lines = Vec::new();
-                for &index in &exact {
-                    let function = &self.functions[index];
-                    let name = safe_budgeted(&function.name, budget)?;
-                    let capacity = name.len().saturating_add(24);
-                    let line = budgeted_line(budget, capacity, || {
-                        format!("    0x{:08x} {name}", function.va.0)
-                    })?;
-                    budget.push(&mut lines, line)?;
-                }
+            let certain = distinct.len() == 1 && !exports_incomplete && invalid_count == 0;
+            let mut lines = Vec::new();
+            for &index in &exact {
+                let function = &self.functions[index];
+                let name = safe_budgeted(&function.name, budget)?;
+                let capacity = name.len().saturating_add(24);
+                let line = budgeted_line(budget, capacity, |out| {
+                    if certain {
+                        write!(out, "    0x{:08x} {name}", function.va.0)
+                    } else {
+                        write!(out, "    ? 0x{:08x} {name}", function.va.0)
+                    }
+                })?;
+                budget.push(&mut lines, line)?;
+            }
+            if certain {
                 return Ok(lines);
             }
-            self.report.ambiguous = self.report.ambiguous.saturating_add(1);
-            return self.ambiguous_exact(owner, handler, &exact, distinct.len(), budget);
+            for line in invalid_lines {
+                budget.push(&mut lines, line)?;
+            }
+            for message in self.exact_messages(
+                owner,
+                handler,
+                distinct.len(),
+                invalid_count,
+                exports_incomplete,
+                budget,
+            )? {
+                budget.push(&mut lines, message)?;
+            }
+            if distinct.len() > 1 {
+                self.report.ambiguous = self.report.ambiguous.saturating_add(1);
+            }
+            self.report.uncertain = self.report.uncertain.saturating_add(1);
+            return Ok(lines);
         }
-        let published = self.published_handler(owner, &handler_lower, budget)?;
+        let precedence_uncertain = exports_incomplete || invalid_count > 0;
+        let published =
+            self.published_handler(owner, &handler_lower, precedence_uncertain, budget)?;
         if !published.is_empty() {
             return Ok(published);
         }
-        self.candidates(owner, &handler_lower, budget)
-    }
-
-    fn ambiguous_exact(
-        &self,
-        owner: &str,
-        handler: &str,
-        exact: &[usize],
-        distinct: usize,
-        budget: &mut Budget,
-    ) -> Result<Vec<String>> {
-        let mut lines = Vec::new();
-        for &index in exact {
-            let function = &self.functions[index];
-            let name = safe_budgeted(&function.name, budget)?;
-            let capacity = name.len().saturating_add(24);
-            let line = budgeted_line(budget, capacity, || {
-                format!("    ? 0x{:08x} {name}", function.va.0)
+        let mut lines = self.candidates(owner, &handler_lower, budget)?;
+        if precedence_uncertain {
+            let owner = safe_text(owner, budget)?;
+            let handler = safe_text(handler, budget)?;
+            let capacity = owner
+                .len()
+                .saturating_add(handler.len())
+                .saturating_add(160);
+            let line = budgeted_line(budget, capacity, |out| {
+                write!(
+                    out,
+                    "    ? the export table is incomplete or an exported target was discarded, so {owner}.{handler} is not proven"
+                )
             })?;
             budget.push(&mut lines, line)?;
         }
+        Ok(lines)
+    }
+
+    fn exact_messages(
+        &self,
+        owner: &str,
+        handler: &str,
+        distinct: usize,
+        invalid: u64,
+        exports_incomplete: bool,
+        budget: &mut Budget,
+    ) -> Result<Vec<String>> {
+        let mut lines = Vec::new();
         let owner = safe_text(owner, budget)?;
         let handler = safe_text(handler, budget)?;
-        let capacity = owner.len().saturating_add(handler.len()).saturating_add(96);
-        let line = budgeted_line(budget, capacity, || {
-            format!(
-                "    ? {distinct} distinct targets for {owner}.{handler}, the owning unit is ambiguous"
-            )
-        })?;
-        budget.push(&mut lines, line)?;
+        if distinct > 1 {
+            let capacity = owner.len().saturating_add(handler.len()).saturating_add(96);
+            let line = budgeted_line(budget, capacity, |out| {
+                write!(
+                    out,
+                    "    ? {distinct} distinct targets for {owner}.{handler}, the owning unit is ambiguous"
+                )
+            })?;
+            budget.push(&mut lines, line)?;
+        }
+        if invalid > 0 {
+            let line = budgeted_line(budget, 96, |out| {
+                write!(
+                    out,
+                    "    ? {invalid} exported target(s) for {owner}.{handler} have no file-backed code"
+                )
+            })?;
+            budget.push(&mut lines, line)?;
+        }
+        if exports_incomplete {
+            let capacity = owner
+                .len()
+                .saturating_add(handler.len())
+                .saturating_add(128);
+            let line = budgeted_line(budget, capacity, |out| {
+                write!(
+                    out,
+                    "    ? the export table is incomplete, so {owner}.{handler} is not proven"
+                )
+            })?;
+            budget.push(&mut lines, line)?;
+        }
         Ok(lines)
     }
 
     fn methods_of(&mut self, owner: &str, budget: &mut Budget) -> Result<Rc<HashSet<String>>> {
+        budget.work((owner.len() + 1) as u64)?;
         if let Some(methods) = self.methods_cache.get(owner) {
             return Ok(Rc::clone(methods));
         }
         let owner_lower = lower_text(owner, budget)?;
         let mut names: HashSet<String> = HashSet::new();
         budget.reserve(48)?;
+        budget.work((owner_lower.len() + 1) as u64)?;
         if let Some(methods) = self.exported_by_class.get(&owner_lower) {
             for method in methods {
                 insert_method_name(&mut names, method, budget)?;
@@ -285,6 +388,7 @@ impl<'a> EventResolver<'a> {
                     continue;
                 };
                 let class_lower = latin1_lower(&class.name, budget)?;
+                budget.work((class_lower.len() + 1) as u64)?;
                 if let Some(methods) = self.exported_by_class.get(&class_lower) {
                     for method in methods {
                         insert_method_name(&mut names, method, budget)?;
@@ -308,6 +412,7 @@ impl<'a> EventResolver<'a> {
     }
 
     fn vmts_of(&mut self, owner: &str, budget: &mut Budget) -> Result<Rc<Vec<Va>>> {
+        budget.work((owner.len() + 1) as u64)?;
         if let Some(vmts) = self.vmts_cache.get(owner) {
             return Ok(Rc::clone(vmts));
         }
@@ -328,6 +433,7 @@ impl<'a> EventResolver<'a> {
         &mut self,
         owner: &str,
         handler_lower: &str,
+        precedence_uncertain: bool,
         budget: &mut Budget,
     ) -> Result<Vec<String>> {
         let mut hits: Vec<PublishedHit> = Vec::new();
@@ -408,8 +514,9 @@ impl<'a> EventResolver<'a> {
                     .saturating_add(name.len())
                     .saturating_add(module.len())
                     .saturating_add(96);
-                let line = budgeted_line(budget, capacity, || {
-                    format!(
+                let line = budgeted_line(budget, capacity, |out| {
+                    write!(
+                        out,
                         "    not in this file, {last_name} inherits from {name} in {module}, look for the method in its exports"
                     )
                 })?;
@@ -418,14 +525,18 @@ impl<'a> EventResolver<'a> {
         }
 
         if hits.is_empty() {
+            if precedence_uncertain {
+                return Ok(Vec::new());
+            }
             if let Some(class) = uncertain_at {
                 self.report.uncertain = self.report.uncertain.saturating_add(1);
                 let owner = safe_text(owner, budget)?;
                 let class = safe_budgeted(&class, budget)?;
                 let capacity = owner.len().saturating_add(class.len()).saturating_add(128);
                 let mut lines = Vec::new();
-                let line = budgeted_line(budget, capacity, || {
-                    format!(
+                let line = budgeted_line(budget, capacity, |out| {
+                    write!(
+                        out,
                         "    ? {owner} is not proven because the published table or ancestry of {class} is incomplete"
                     )
                 })?;
@@ -438,9 +549,8 @@ impl<'a> EventResolver<'a> {
         let mut distinct = HashSet::new();
         let mut invalid = 0u64;
         for hit in &hits {
-            budget.work(1)?;
             if hit.target == MethodTarget::Code {
-                distinct.insert(hit.code.0);
+                insert_address(&mut distinct, hit.code.0, budget)?;
             } else {
                 invalid = invalid.saturating_add(1);
             }
@@ -464,14 +574,16 @@ impl<'a> EventResolver<'a> {
                     .len()
                     .saturating_add(method_name.len())
                     .saturating_add(48);
-                let line = budgeted_line(budget, capacity, || {
+                let line = budgeted_line(budget, capacity, |out| {
                     if hit.target == MethodTarget::Code {
-                        format!(
+                        write!(
+                            out,
                             "    ? 0x{:08x} {class_name}.{method_name} (published)",
                             hit.code.0
                         )
                     } else {
-                        format!(
+                        write!(
+                            out,
                             "    ? 0x{:08x} {class_name}.{method_name} (published, {})",
                             hit.code.0,
                             target_label(hit.target)
@@ -487,9 +599,25 @@ impl<'a> EventResolver<'a> {
                 let owner = safe_text(owner, budget)?;
                 let class = safe_budgeted(&class, budget)?;
                 let capacity = owner.len().saturating_add(class.len()).saturating_add(128);
-                let line = budgeted_line(budget, capacity, || {
-                    format!(
+                let line = budgeted_line(budget, capacity, |out| {
+                    write!(
+                        out,
                         "    ? {owner} is not proven because the published table or ancestry of {class} is incomplete"
+                    )
+                })?;
+                budget.push(&mut lines, line)?;
+            }
+            if precedence_uncertain {
+                let owner = safe_text(owner, budget)?;
+                let handler = safe_text(handler_lower, budget)?;
+                let capacity = owner
+                    .len()
+                    .saturating_add(handler.len())
+                    .saturating_add(160);
+                let line = budgeted_line(budget, capacity, |out| {
+                    write!(
+                        out,
+                        "    ? the export table is incomplete or an exported target was discarded, so the published association for {owner}.{handler} is not proven"
                     )
                 })?;
                 budget.push(&mut lines, line)?;
@@ -498,8 +626,9 @@ impl<'a> EventResolver<'a> {
                 let owner = safe_text(owner, budget)?;
                 let handler = safe_text(handler_lower, budget)?;
                 let capacity = owner.len().saturating_add(handler.len()).saturating_add(96);
-                let line = budgeted_line(budget, capacity, || {
-                    format!(
+                let line = budgeted_line(budget, capacity, |out| {
+                    write!(
+                        out,
                         "    ? {} distinct targets for {owner}.{handler}, the owning class is ambiguous",
                         distinct.len()
                     )
@@ -508,8 +637,11 @@ impl<'a> EventResolver<'a> {
             }
             if invalid > 0 {
                 self.report.skipped_targets = self.report.skipped_targets.saturating_add(invalid);
-                let line = budgeted_line(budget, 96, || {
-                    format!("    ? {invalid} published target(s) have no file-backed code")
+                let line = budgeted_line(budget, 96, |out| {
+                    write!(
+                        out,
+                        "    ? {invalid} published target(s) have no file-backed code"
+                    )
                 })?;
                 budget.push(&mut lines, line)?;
             }
@@ -521,8 +653,9 @@ impl<'a> EventResolver<'a> {
                     .len()
                     .saturating_add(method_name.len())
                     .saturating_add(32);
-                let line = budgeted_line(budget, capacity, || {
-                    format!(
+                let line = budgeted_line(budget, capacity, |out| {
+                    write!(
+                        out,
                         "    0x{:08x} {class_name}.{method_name} (published)",
                         hit.code.0
                     )
@@ -540,44 +673,49 @@ impl<'a> EventResolver<'a> {
         budget: &mut Budget,
     ) -> Result<Vec<String>> {
         let mut lines = Vec::new();
+        budget.work((handler_lower.len() + 1) as u64)?;
         let candidates = self.by_method.get(handler_lower);
         if let Some(candidates) = candidates {
             for &index in candidates.iter().take(MAX_CANDIDATES) {
                 let function = &self.functions[index];
                 let name = safe_budgeted(&function.name, budget)?;
                 let capacity = name.len().saturating_add(24);
-                let line = budgeted_line(budget, capacity, || {
-                    format!("    ? 0x{:08x} {name}", function.va.0)
+                let line = budgeted_line(budget, capacity, |out| {
+                    write!(out, "    ? 0x{:08x} {name}", function.va.0)
                 })?;
                 budget.push(&mut lines, line)?;
             }
             if candidates.len() > MAX_CANDIDATES {
                 let more = candidates.len() - MAX_CANDIDATES;
-                let line = budgeted_line(budget, 80, || {
-                    format!("    ? {more} more, find the ancestor form's class to pick one")
+                let line = budgeted_line(budget, 80, |out| {
+                    write!(
+                        out,
+                        "    ? {more} more, find the ancestor form's class to pick one"
+                    )
                 })?;
                 budget.push(&mut lines, line)?;
             }
             return Ok(lines);
         }
         if self.index.is_empty() {
-            let line = budgeted_line(budget, 48, || {
-                "    no exported method with that name".to_owned()
+            let line = budgeted_line(budget, 48, |out| {
+                out.write_str("    no exported method with that name")
             })?;
             budget.push(&mut lines, line)?;
             return Ok(lines);
         }
         if !self.vmts_of(owner, budget)?.is_empty() {
-            let line = budgeted_line(budget, 64, || {
-                "    no exported or published method with that name".to_owned()
+            let line = budgeted_line(budget, 64, |out| {
+                out.write_str("    no exported or published method with that name")
             })?;
             budget.push(&mut lines, line)?;
             return Ok(lines);
         }
         let owner = safe_text(owner, budget)?;
         let capacity = owner.len().saturating_add(160);
-        let line = budgeted_line(budget, capacity, || {
-            format!(
+        let line = budgeted_line(budget, capacity, |out| {
+            write!(
+                out,
                 "    no method with that name and no VMT for {owner} in this file (the linker kept the form without its class, or the class is in a package)"
             )
         })?;
@@ -678,8 +816,8 @@ impl<'a> EventResolver<'a> {
                         .saturating_add(prop.name.len())
                         .saturating_add(24);
                     for (index, item) in items.iter().enumerate() {
-                        let child = budgeted_line(budget, capacity, || {
-                            format!("{path}.{}[{index}]", prop.name)
+                        let child = budgeted_line(budget, capacity, |out| {
+                            write!(out, "{path}.{}[{index}]", prop.name)
                         })?;
                         self.collect_props(&child, &item.props, owner, methods, events, budget)?;
                     }
@@ -812,6 +950,13 @@ fn budget_string(budget: &mut Budget, text: &str) -> Result<()> {
     budget.reserve(text.len() as u64)
 }
 
+fn insert_address(set: &mut HashSet<u64>, address: u64, budget: &mut Budget) -> Result<()> {
+    budget.work((std::mem::size_of::<u64>() + 1) as u64)?;
+    budget.reserve((std::mem::size_of::<u64>() + 48) as u64)?;
+    set.insert(address);
+    Ok(())
+}
+
 fn insert_method_name(names: &mut HashSet<String>, name: &str, budget: &mut Budget) -> Result<()> {
     budget.work((name.len() + 1) as u64)?;
     budget.reserve((name.len() + 48) as u64)?;
@@ -836,18 +981,45 @@ fn safe_budgeted(name: &[u8], budget: &mut Budget) -> Result<String> {
     Ok(safe_bytes(name))
 }
 
+struct LineBuffer<'b> {
+    text: String,
+    budget: &'b mut Budget,
+    error: Option<Error>,
+}
+
+impl fmt::Write for LineBuffer<'_> {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        if self.error.is_some() {
+            return Err(fmt::Error);
+        }
+        if let Err(error) = push_str_budgeted(&mut self.text, self.budget, text) {
+            self.error = Some(error);
+            return Err(fmt::Error);
+        }
+        Ok(())
+    }
+}
+
 fn budgeted_line(
     budget: &mut Budget,
     capacity: usize,
-    build: impl FnOnce() -> String,
+    build: impl FnOnce(&mut LineBuffer<'_>) -> fmt::Result,
 ) -> Result<String> {
     budget.work(capacity as u64)?;
-    budget.reserve(capacity as u64)?;
-    let line = build();
-    if line.capacity() > capacity {
-        budget.reserve((line.capacity() - capacity) as u64)?;
+    let mut text = String::new();
+    reserve_string(&mut text, budget, capacity)?;
+    let mut buffer = LineBuffer {
+        text,
+        budget,
+        error: None,
+    };
+    if build(&mut buffer).is_err() {
+        return Err(buffer.error.take().unwrap_or(Error::Allocation));
     }
-    Ok(line)
+    if let Some(error) = buffer.error.take() {
+        return Err(error);
+    }
+    Ok(buffer.text)
 }
 
 #[cfg(test)]
@@ -858,6 +1030,7 @@ mod tests {
     };
     use crate::{Budget, Limits, Va};
     use std::collections::HashSet;
+    use std::fmt::Write as _;
 
     #[test]
     fn parses_delphi_mangled_methods() {
@@ -921,6 +1094,29 @@ mod tests {
             work: u64::MAX,
             ..Limits::default()
         });
-        assert!(budgeted_line(&mut budget, 8, || "x".repeat(64)).is_err());
+        assert!(
+            budgeted_line(&mut budget, 8, |out| {
+                for _ in 0..64 {
+                    out.write_str("x")?;
+                }
+                Ok(())
+            })
+            .is_err()
+        );
+
+        let mut called = false;
+        let mut budget = Budget::new(Limits {
+            memory_bytes: 1,
+            work: u64::MAX,
+            ..Limits::default()
+        });
+        assert!(
+            budgeted_line(&mut budget, 8, |_out| {
+                called = true;
+                Ok(())
+            })
+            .is_err()
+        );
+        assert!(!called, "the closure ran before the reservation");
     }
 }

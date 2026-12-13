@@ -102,8 +102,11 @@ point at one address are treated as aliases, but distinct addresses for the same
 and method stay guarded and name the unit ambiguity instead of being called exact.
 When a derived published table is only partially recovered, a recovered method is still
 proven, but a miss no longer falls through to a base method as a normal match because
-the missing entries may hold an override. Partial or invalid method, ancestry, export
-and import tables are reported on stderr.
+the missing entries may hold an override. A partially recovered export table also makes
+an exact or published association unproven, because a missing name could point at another
+destination or take precedence. A valid export that shares its class and method with a
+discarded invalid target is presented as guarded for the same reason. Partial or invalid
+method, ancestry, export and import tables are reported on stderr.
 
 The DFM commands use a bounded memory floor so large form packages fit the cumulative
 parser and serializer accounting while the absolute caps remain in force.

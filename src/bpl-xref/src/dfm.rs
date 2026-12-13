@@ -654,7 +654,7 @@ fn dfm_quote(text: &str, budget: &mut Budget) -> Result<String> {
     Ok(out)
 }
 
-fn reserve_string(out: &mut String, budget: &mut Budget, needed: usize) -> Result<()> {
+pub(crate) fn reserve_string(out: &mut String, budget: &mut Budget, needed: usize) -> Result<()> {
     if needed <= out.capacity() {
         return Ok(());
     }
@@ -681,7 +681,7 @@ fn write_budgeted(
     Ok(())
 }
 
-fn push_str_budgeted(out: &mut String, budget: &mut Budget, text: &str) -> Result<()> {
+pub(crate) fn push_str_budgeted(out: &mut String, budget: &mut Budget, text: &str) -> Result<()> {
     budget.work(text.len() as u64)?;
     reserve_string(out, budget, out.len().saturating_add(text.len()))?;
     out.push_str(text);
