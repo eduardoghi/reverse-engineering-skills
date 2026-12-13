@@ -145,8 +145,10 @@ width. The exact accesses, including LAHF/SAHF and explicit AL/AH operands, are
 available from `Decoder::for_each_exact_register_access`, which re-decodes the
 original bytes and charges the work to the budget. The fixed arrays for other
 registers and implicit memory are bounded; `Access::is_complete` is false when
-an exceptional instruction such as SKINIT or PUSHAD exceeds them, so a truncated
-access list is never presented as complete.
+an exceptional instruction such as SKINIT, PUSHAD or ENTER with maximum nesting
+exceeds them, so a truncated access list is never presented as complete.
+Consumers must check `Access::is_complete`, and stage 4 must recover the full
+implicit memory effects before using them in dataflow.
 
 `Decoder::new` charges the iced factory collections before semantic
 collection. iced has no API to reserve these capacities. The generated
