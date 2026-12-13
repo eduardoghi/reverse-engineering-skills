@@ -3,6 +3,7 @@
 mod address;
 mod commands;
 mod dfm;
+mod events;
 mod file_map;
 mod image;
 mod limits;
@@ -20,6 +21,7 @@ pub use commands::{
     run_dfm as dfm_command, run_enum as enum_command, run_flags as flags_command,
     run_str as str_command, run_vmt as vmt_command,
 };
+pub use events::{DfmEvent, EventReport};
 pub use image::{AddressRegion, ImageBytes, PeKind, PeView, Section};
 pub use limits::{Budget, Counters, Limits};
 pub use resources::{ResourceEntry, Resources};

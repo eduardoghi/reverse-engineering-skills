@@ -170,8 +170,9 @@ def corpus(root):
     add("dfm list", "dfm", orders)
     add("dfm object selection", "dfm", orders, "forderedit", "tfghost")
     add("dfm all stripped", "dfm", "--all", "--no-geometry", orders)
-    add("dfm custom event", "dfm", audit, "--events", reference_only=True)
-    add("dfm event in executable", "dfm", exe, "--events", "TFORDEREDIT", reference_only=True)
+    add("dfm custom event", "dfm", audit, "--events")
+    add("dfm events package", "dfm", orders, "--events")
+    add("dfm event in executable", "dfm", exe, "--events", "TFORDEREDIT")
     add("dfm json precedence", "dfm", "--json", orders, "fghost", "--events", mode="json")
     add("dfm json stripped", "dfm", orders, "--json", "--no-geometry", mode="json")
     add("dfm malformed payload", "dfm", damaged, "--json", mode="json")
@@ -337,6 +338,20 @@ def independent(cases, results):
     if event in results:
         assert "Orders.BeforePost = OrdersBeforePost" in output(event)
         assert "IndexType" not in output(event)
+    package_events = "dfm events package"
+    if package_events in results:
+        text = output(package_events)
+        assert (f"    0x{fixtures.VA_SAVE:08x} "
+                "@Uorders@TFOrderEdit@BtnSaveClick$qqrp14System@TObject") in text
+        assert f"    0x{fixtures.VA_CANCEL:08x} TFOrderEdit.BtnCancelClick (published)" in text
+        assert f"    0x{fixtures.VA_SHOW:08x} TFBaseEdit.FormShow (published)" in text
+        assert "no method with that name and no VMT for TFGhost" in text
+    exec_events = "dfm event in executable"
+    if exec_events in results:
+        text = output(exec_events)
+        assert f"    0x{fixtures.VA_SAVE:08x} TFOrderEdit.BtnSaveClick (published)" in text
+        assert f"    0x{fixtures.VA_SHOW:08x} TFBaseEdit.FormShow (published)" in text
+        assert "not in this file, TFBaseEdit inherits from @Forms@TForm@ in vcl70.bpl" in text
     flag_errors = ("flags missing end", "flags reversed range", "flags invalid hex")
     if all(name in results for name in flag_errors):
         messages = {results[name][2].strip().splitlines()[-1] for name in flag_errors}

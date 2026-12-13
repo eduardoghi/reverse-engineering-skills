@@ -12,7 +12,7 @@ const RT_RCDATA: u32 = 10;
 const MAX_DEPTH: usize = 64;
 const FLAG_INHERITED: u8 = 1;
 const FLAG_CHILD_POS: u8 = 2;
-const FLAG_INLINE: u8 = 4;
+pub(crate) const FLAG_INLINE: u8 = 4;
 
 pub const DFM_GEOMETRY: [&str; 11] = [
     "Left",
@@ -618,6 +618,10 @@ fn valid_ident(name: &str, budget: &mut Budget) -> Result<String> {
     Ok(out)
 }
 
+pub(crate) fn safe_text(text: &str, budget: &mut Budget) -> Result<String> {
+    valid_ident(text, budget)
+}
+
 fn dfm_quote(text: &str, budget: &mut Budget) -> Result<String> {
     budget.work(text.len() as u64)?;
     let mut out = String::new();
@@ -650,7 +654,7 @@ fn dfm_quote(text: &str, budget: &mut Budget) -> Result<String> {
     Ok(out)
 }
 
-fn reserve_string(out: &mut String, budget: &mut Budget, needed: usize) -> Result<()> {
+pub(crate) fn reserve_string(out: &mut String, budget: &mut Budget, needed: usize) -> Result<()> {
     if needed <= out.capacity() {
         return Ok(());
     }
@@ -677,7 +681,7 @@ fn write_budgeted(
     Ok(())
 }
 
-fn push_str_budgeted(out: &mut String, budget: &mut Budget, text: &str) -> Result<()> {
+pub(crate) fn push_str_budgeted(out: &mut String, budget: &mut Budget, text: &str) -> Result<()> {
     budget.work(text.len() as u64)?;
     reserve_string(out, budget, out.len().saturating_add(text.len()))?;
     out.push_str(text);
@@ -735,37 +739,9 @@ fn push_line(lines: &mut Vec<String>, line: String, budget: &mut Budget) -> Resu
     budget.push(lines, line)
 }
 
-pub fn event_count(object: &DfmObject<'_>, budget: &mut Budget) -> Result<usize> {
-    let mut count = 0usize;
-    count += event_props_count(&object.props, budget)?;
-    for child in &object.children {
-        count += event_count(child, budget)?;
-    }
-    Ok(count)
-}
-
-fn event_props_count(props: &[DfmProp<'_>], budget: &mut Budget) -> Result<usize> {
-    let mut count = 0usize;
-    for prop in props {
-        budget.work(1)?;
-        if prop.name.starts_with("On")
-            && matches!(&prop.value, DfmValue::Ident(value) if value != "nil")
-        {
-            count += 1;
-        }
-        if let DfmValue::Collection(items) = &prop.value {
-            for item in items {
-                count += event_props_count(&item.props, budget)?;
-            }
-        }
-    }
-    Ok(count)
-}
-
-pub fn list_line(form: &DfmForm<'_>, budget: &mut Budget) -> Result<String> {
+pub fn list_line(form: &DfmForm<'_>, events: usize, budget: &mut Budget) -> Result<String> {
     match &form.object {
         Some(object) => {
-            let events = event_count(object, budget)?;
             let resource = valid_ident(&form.resource, budget)?;
             let name = valid_ident(&object.name, budget)?;
             let class = valid_ident(&object.class, budget)?;
