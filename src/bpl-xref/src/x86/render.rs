@@ -144,7 +144,14 @@ fn format_immediate(
 ) -> String {
     if instruction.mnemonic == Mnemonic::Enter && index == 1 {
         let signed = value as i8;
-        return format!("-{}", format_magnitude(u64::from(signed.unsigned_abs())));
+        if signed < 0 {
+            return format!("-{}", format_magnitude(u64::from(signed.unsigned_abs())));
+        }
+        return if value <= 9 {
+            value.to_string()
+        } else {
+            format!("0x{value:x}")
+        };
     }
     if kind == super::ir::ImmediateKind::Signed {
         let signed = value as i32;
@@ -354,6 +361,14 @@ mod tests {
         for (name, bytes, expected) in cases {
             assert_eq!(&decoded(bytes), expected, "{name}");
         }
+    }
+
+    #[test]
+    fn enter_nesting_immediate_uses_the_signed_byte_value() {
+        assert_eq!(decoded(b"\xc8\xa5\x19\x10"), "enter 0x19a5, 0x10");
+        assert_eq!(decoded(b"\xc8\xa5\x19\x00"), "enter 0x19a5, 0");
+        assert_eq!(decoded(b"\xc8\xa5\x19\x0a"), "enter 0x19a5, 0xa");
+        assert_eq!(decoded(b"\xc8\xa5\x19\x90"), "enter 0x19a5, -0x70");
     }
 
     #[test]

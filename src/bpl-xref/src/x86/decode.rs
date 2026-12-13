@@ -11,9 +11,13 @@ use super::ir::{
     Access, BranchKind, ImmediateKind, Instruction, MAX_OPERANDS, MemRef, MemoryOperand, Operand,
     OperandKind, Prefixes, RegisterAccess, gpr_index, segment_index,
 };
-use crate::{AddressRegion, Budget, Error, PeView, Result, Va};
+use crate::{AddressRegion, Budget, Error, PeKind, PeView, Va};
 
 const MAX_INSTRUCTION_BYTES: u32 = 15;
+const DECODE_WORK: u64 = 32;
+const FACTORY_REGISTER_CAPACITY: usize = 32;
+const FACTORY_MEMORY_CAPACITY: usize = 16;
+const IMAGE_FILE_MACHINE_I386: u16 = 0x14c;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RegionKind {
@@ -31,6 +35,8 @@ pub enum DecodeError {
     Unbacked { address: Va, kind: RegionKind },
     Truncated { address: Va, available: u8 },
     Invalid { address: Va, length: u8 },
+    UnsupportedImage { kind: PeKind, machine: u16 },
+    AddressSpace,
     Budget(Error),
 }
 
@@ -46,10 +52,27 @@ pub struct Decoder<'a> {
 }
 
 impl<'a> Decoder<'a> {
-    pub fn new(image: &'a PeView<'a>, budget: &mut Budget) -> Result<Self> {
+    pub fn new(
+        image: &'a PeView<'a>,
+        budget: &mut Budget,
+    ) -> std::result::Result<Self, DecodeError> {
+        if image.kind() != PeKind::Pe32 || image.machine() != IMAGE_FILE_MACHINE_I386 {
+            return Err(DecodeError::UnsupportedImage {
+                kind: image.kind(),
+                machine: image.machine(),
+            });
+        }
+        let end = image
+            .image_base()
+            .0
+            .checked_add(u64::from(image.image_size()))
+            .ok_or(DecodeError::AddressSpace)?;
+        if image.image_base().0 > u64::from(u32::MAX) || end > u64::from(u32::MAX) + 1 {
+            return Err(DecodeError::AddressSpace);
+        }
         let factory_bytes = size_of::<InstructionInfoFactory>()
-            + 10 * size_of::<UsedRegister>()
-            + 8 * size_of::<UsedMemory>();
+            + FACTORY_REGISTER_CAPACITY * size_of::<UsedRegister>()
+            + FACTORY_MEMORY_CAPACITY * size_of::<UsedMemory>();
         budget.reserve(factory_bytes as u64)?;
         Ok(Self {
             image,
@@ -113,6 +136,7 @@ impl<'a> Decoder<'a> {
             });
         }
         budget.work(window.len() as u64)?;
+        budget.work(DECODE_WORK)?;
         let mut decoder = IcedDecoder::with_ip(32, window, va.0, DecoderOptions::NONE);
         let mut raw = IcedInstruction::default();
         decoder.decode_out(&mut raw);
@@ -299,6 +323,12 @@ fn build_access(
             }
             if writes(used_access) {
                 access.write_gpr.0 |= bit;
+                match register.size() {
+                    1 => access.write_gpr8.0 |= bit,
+                    2 => access.write_gpr16.0 |= bit,
+                    4 => access.write_gpr32.0 |= bit,
+                    _ => {}
+                }
             }
             if conditional_read(used_access) {
                 access.conditional_read_gpr.0 |= bit;
@@ -330,9 +360,10 @@ fn build_access(
             base: used.base(),
             index: used.index(),
             scale: used.scale() as u8,
-            displacement: used.displacement() as u32,
+            displacement: normalize_mem_ref_displacement(used),
             size: used.memory_size(),
             access: used.access(),
+            address_size: used.address_size(),
         };
         if explicit_memory
             .iter()
@@ -348,35 +379,115 @@ fn build_access(
             access.overflow = true;
         }
     }
+    if info.used_registers().len() > FACTORY_REGISTER_CAPACITY
+        || info.used_memory().len() > FACTORY_MEMORY_CAPACITY
+    {
+        access.overflow = true;
+    }
     access
 }
 
 fn memory_operand(raw: &IcedInstruction, kind: OpKind) -> MemoryOperand {
-    let (segment, base) = match kind {
-        OpKind::MemoryESDI => (Register::ES, Register::EDI),
-        OpKind::MemoryESEDI => (Register::ES, Register::EDI),
-        OpKind::MemoryESRDI => (Register::ES, Register::EDI),
-        OpKind::MemorySegSI | OpKind::MemorySegESI | OpKind::MemorySegRSI => {
-            (Register::DS, Register::ESI)
+    let (segment, segment_prefix, base, address_size, segment_visible) = match kind {
+        OpKind::MemorySegSI => (
+            raw.memory_segment(),
+            raw.segment_prefix(),
+            Register::SI,
+            CodeSize::Code16,
+            false,
+        ),
+        OpKind::MemorySegESI => (
+            raw.memory_segment(),
+            raw.segment_prefix(),
+            Register::ESI,
+            CodeSize::Code32,
+            false,
+        ),
+        OpKind::MemorySegRSI => (
+            raw.memory_segment(),
+            raw.segment_prefix(),
+            Register::ESI,
+            CodeSize::Code32,
+            false,
+        ),
+        OpKind::MemorySegDI => (
+            raw.memory_segment(),
+            raw.segment_prefix(),
+            Register::DI,
+            CodeSize::Code16,
+            false,
+        ),
+        OpKind::MemorySegEDI => (
+            raw.memory_segment(),
+            raw.segment_prefix(),
+            Register::EDI,
+            CodeSize::Code32,
+            false,
+        ),
+        OpKind::MemorySegRDI => (
+            raw.memory_segment(),
+            raw.segment_prefix(),
+            Register::EDI,
+            CodeSize::Code32,
+            false,
+        ),
+        OpKind::MemoryESDI => (
+            Register::ES,
+            Register::None,
+            Register::DI,
+            CodeSize::Code16,
+            true,
+        ),
+        OpKind::MemoryESEDI => (
+            Register::ES,
+            Register::None,
+            Register::EDI,
+            CodeSize::Code32,
+            true,
+        ),
+        OpKind::MemoryESRDI => (
+            Register::ES,
+            Register::None,
+            Register::EDI,
+            CodeSize::Code32,
+            true,
+        ),
+        _ => {
+            let base = raw.memory_base();
+            let address_size = if (raw.memory_displ_size() == 2
+                && base == Register::None
+                && raw.memory_index() == Register::None)
+                || base.size() == 2
+                || raw.memory_index().size() == 2
+            {
+                CodeSize::Code16
+            } else {
+                CodeSize::Code32
+            };
+            (
+                raw.memory_segment(),
+                raw.segment_prefix(),
+                base,
+                address_size,
+                false,
+            )
         }
-        OpKind::MemorySegDI | OpKind::MemorySegEDI | OpKind::MemorySegRDI => {
-            (Register::DS, Register::EDI)
+    };
+    let index = match kind {
+        OpKind::MemorySegSI | OpKind::MemorySegESI | OpKind::MemorySegRSI => Register::None,
+        OpKind::MemorySegDI | OpKind::MemorySegEDI | OpKind::MemorySegRDI => Register::None,
+        OpKind::MemoryESDI | OpKind::MemoryESEDI | OpKind::MemoryESRDI => Register::None,
+        _ => raw.memory_index(),
+    };
+    let raw_displacement = raw.memory_displacement32();
+    let displacement = if address_size == CodeSize::Code16 {
+        if base == Register::None && index == Register::None {
+            raw_displacement & 0xffff
+        } else {
+            i32::from(raw_displacement as u16 as i16) as u32
         }
-        _ => (raw.memory_segment(), raw.memory_base()),
-    };
-    let index = raw.memory_index();
-    let address_size = if base.size() == 2 || index.size() == 2 {
-        CodeSize::Code16
     } else {
-        CodeSize::Code32
-    };
-    let segment_prefix = if matches!(
-        kind,
-        OpKind::MemoryESDI | OpKind::MemoryESEDI | OpKind::MemoryESRDI
-    ) {
-        Register::None
-    } else {
-        raw.segment_prefix()
+        raw_displacement
     };
     MemoryOperand {
         segment,
@@ -384,13 +495,23 @@ fn memory_operand(raw: &IcedInstruction, kind: OpKind) -> MemoryOperand {
         base,
         index,
         scale: raw.memory_index_scale() as u8,
-        displacement: raw.memory_displacement32(),
+        displacement,
         size: raw.memory_size(),
         address_size,
-        segment_visible: matches!(
-            kind,
-            OpKind::MemoryESDI | OpKind::MemoryESEDI | OpKind::MemoryESRDI
-        ),
+        segment_visible,
+    }
+}
+
+fn normalize_mem_ref_displacement(used: &UsedMemory) -> u32 {
+    let raw = used.displacement() as u32;
+    if used.address_size() == CodeSize::Code16 {
+        if used.base() == Register::None && used.index() == Register::None {
+            raw & 0xffff
+        } else {
+            i32::from(raw as u16 as i16) as u32
+        }
+    } else {
+        raw
     }
 }
 
@@ -401,6 +522,7 @@ fn same_memory(left: &MemoryOperand, right: &MemRef) -> bool {
         && left.scale == right.scale
         && left.displacement == right.displacement
         && left.size == right.size
+        && left.address_size == right.address_size
 }
 
 fn is_memory(kind: OpKind) -> bool {
@@ -474,7 +596,7 @@ fn writes(access: OpAccess) -> bool {
 }
 
 fn conditional_read(access: OpAccess) -> bool {
-    matches!(access, OpAccess::CondRead | OpAccess::ReadCondWrite)
+    matches!(access, OpAccess::CondRead)
 }
 
 fn conditional_write(access: OpAccess) -> bool {
@@ -511,8 +633,15 @@ mod tests {
     fn rep_string_operation_keeps_conditional_access_and_segments() {
         let instruction = decode_bytes(b"\xf3\xab", Va(0x401000)).unwrap();
         assert!(instruction.prefixes.contains(crate::x86::Prefixes::REP));
+        assert!(instruction.access.read_gpr.contains(Register::ECX));
         assert!(
             instruction
+                .access
+                .conditional_write_gpr
+                .contains(Register::ECX)
+        );
+        assert!(
+            !instruction
                 .access
                 .conditional_read_gpr
                 .contains(Register::ECX)
@@ -604,6 +733,123 @@ mod tests {
             decode_bytes(b"\x0f", Va(0x401000)),
             Err(DecodeError::Truncated { available: 1, .. })
         ));
+    }
+
+    #[test]
+    fn sixteen_bit_addressing_uses_si_di_and_effective_width() {
+        let instruction = decode_bytes(b"\x67\x8b\x00", Va(0x401000)).unwrap();
+        let memory = instruction
+            .operands()
+            .iter()
+            .find_map(|operand| match operand.kind {
+                OperandKind::Memory(memory) => Some(memory),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(memory.base, Register::BX);
+        assert_eq!(memory.index, Register::SI);
+        assert_eq!(memory.address_size, super::CodeSize::Code16);
+
+        let absolute = decode_bytes(b"\x67\xa1\x34\x12", Va(0x401000)).unwrap();
+        let memory = absolute
+            .operands()
+            .iter()
+            .find_map(|operand| match operand.kind {
+                OperandKind::Memory(memory) => Some(memory),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(memory.base, Register::None);
+        assert_eq!(memory.index, Register::None);
+        assert_eq!(memory.address_size, super::CodeSize::Code16);
+        assert_eq!(memory.displacement, 0x1234);
+    }
+
+    #[test]
+    fn string_segments_keep_source_override_and_es_destination() {
+        let source_override = decode_bytes(b"\x64\xf3\xa4", Va(0x401000)).unwrap();
+        let memory: Vec<_> = source_override
+            .operands()
+            .iter()
+            .filter_map(|operand| match operand.kind {
+                OperandKind::Memory(memory) => Some(memory),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(memory.len(), 2);
+        assert_eq!(memory[0].segment, Register::ES);
+        assert!(memory[0].segment_visible);
+        assert_eq!(memory[1].segment, Register::FS);
+
+        let combined = decode_bytes(b"\x67\x64\xf3\xa4", Va(0x401000)).unwrap();
+        let combined_memory: Vec<_> = combined
+            .operands()
+            .iter()
+            .filter_map(|operand| match operand.kind {
+                OperandKind::Memory(memory) => Some(memory),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(combined_memory.len(), 2);
+        assert_eq!(combined_memory[0].base, Register::DI);
+        assert_eq!(combined_memory[0].address_size, super::CodeSize::Code16);
+        assert_eq!(combined_memory[1].base, Register::SI);
+        assert_eq!(combined_memory[1].segment, Register::FS);
+
+        let destination_override = decode_bytes(b"\x65\xf3\xab", Va(0x401000)).unwrap();
+        let destination = destination_override
+            .operands()
+            .iter()
+            .find_map(|operand| match operand.kind {
+                OperandKind::Memory(memory) => Some(memory),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(destination.segment, Register::ES);
+        assert!(destination.segment_visible);
+    }
+
+    #[test]
+    fn address_size_override_uses_si_and_di_for_strings() {
+        let instruction = decode_bytes(b"\x67\xf3\xa4", Va(0x401000)).unwrap();
+        let memory: Vec<_> = instruction
+            .operands()
+            .iter()
+            .filter_map(|operand| match operand.kind {
+                OperandKind::Memory(memory) => Some(memory),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(memory.len(), 2);
+        assert_eq!(memory[0].base, Register::DI);
+        assert_eq!(memory[0].address_size, super::CodeSize::Code16);
+        assert_eq!(memory[1].base, Register::SI);
+        assert_eq!(memory[1].address_size, super::CodeSize::Code16);
+    }
+
+    #[test]
+    fn partial_writes_are_distinct_from_full_writes() {
+        let byte = decode_bytes(b"\xb0\x7f", Va(0x401000)).unwrap();
+        assert!(byte.access.write_gpr8.contains(Register::EAX));
+        assert!(!byte.access.write_gpr32.contains(Register::EAX));
+        let full = decode_bytes(b"\xb8\x00\x00\x00\x00", Va(0x401000)).unwrap();
+        assert!(full.access.write_gpr32.contains(Register::EAX));
+        assert!(!full.access.write_gpr8.contains(Register::EAX));
+    }
+
+    #[test]
+    fn read_cond_write_is_not_a_conditional_read() {
+        assert!(!super::conditional_read(OpAccess::ReadCondWrite));
+        assert!(super::conditional_write(OpAccess::ReadCondWrite));
+        assert!(super::reads(OpAccess::ReadCondWrite));
+    }
+
+    #[test]
+    fn incomplete_access_is_explicit() {
+        let mut access = super::Access::default();
+        assert!(access.is_complete());
+        access.overflow = true;
+        assert!(!access.is_complete());
     }
 
     #[test]

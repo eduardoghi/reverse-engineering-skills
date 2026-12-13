@@ -58,12 +58,16 @@ pub struct MemRef {
     pub displacement: u32,
     pub size: MemorySize,
     pub access: OpAccess,
+    pub address_size: CodeSize,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Access {
     pub read_gpr: GprMask,
     pub write_gpr: GprMask,
+    pub write_gpr8: GprMask,
+    pub write_gpr16: GprMask,
+    pub write_gpr32: GprMask,
     pub conditional_read_gpr: GprMask,
     pub conditional_write_gpr: GprMask,
     pub read_segments: SegmentMask,
@@ -83,6 +87,10 @@ pub struct Access {
 impl Access {
     pub fn other(&self) -> &[RegisterAccess] {
         &self.other[..usize::from(self.other_count.min(MAX_OTHER_REGISTERS as u8))]
+    }
+
+    pub fn is_complete(&self) -> bool {
+        !self.overflow
     }
 
     pub fn modified_flags(&self) -> u32 {

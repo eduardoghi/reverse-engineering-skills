@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 use bpl_xref::x86::{DecodeError, Decoder, RegionKind};
-use bpl_xref::{Budget, Limits, PeView, Va};
+use bpl_xref::{Budget, Limits, PeKind, PeView, Va};
 
 const OPTIONAL: usize = 0x98;
 const HEADERS: usize = 0x400;
@@ -18,6 +18,10 @@ fn put_u16(data: &mut [u8], offset: usize, value: u16) {
 
 fn put_u32(data: &mut [u8], offset: usize, value: u32) {
     data[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+}
+
+fn put_u64(data: &mut [u8], offset: usize, value: u64) {
+    data[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
 }
 
 fn image(text: &[u8], text_virtual: u32, text_raw: u32, data: &[u8]) -> Vec<u8> {
@@ -72,6 +76,33 @@ fn image(text: &[u8], text_virtual: u32, text_raw: u32, data: &[u8]) -> Vec<u8> 
         bytes[start..start + body.len()].copy_from_slice(body);
     }
     bytes
+}
+
+fn pe64_image() -> Vec<u8> {
+    let mut data = vec![0u8; 0x600];
+    data[..2].copy_from_slice(b"MZ");
+    put_u32(&mut data, 0x3c, 0x80);
+    data[0x80..0x84].copy_from_slice(b"PE\0\0");
+    put_u16(&mut data, 0x84, 0x8664);
+    put_u16(&mut data, 0x86, 1);
+    let section_table = OPTIONAL + 0xf0 + 16 * 8;
+    put_u16(&mut data, 0x94, 0xf0);
+    put_u16(&mut data, OPTIONAL, 0x20b);
+    put_u64(&mut data, OPTIONAL + 24, 0x1_4000_0000);
+    put_u32(&mut data, OPTIONAL + 32, 0x1000);
+    put_u32(&mut data, OPTIONAL + 36, 0x200);
+    put_u32(&mut data, OPTIONAL + 56, 0x2000);
+    put_u32(&mut data, OPTIONAL + 60, 0x400);
+    put_u32(&mut data, OPTIONAL + 108, 16);
+    let header = section_table;
+    data[header..header + 5].copy_from_slice(b".text");
+    put_u32(&mut data, header + 8, 0x200);
+    put_u32(&mut data, header + 12, 0x1000);
+    put_u32(&mut data, header + 16, 0x200);
+    put_u32(&mut data, header + 20, 0x400);
+    put_u32(&mut data, header + 36, 0x60000020);
+    data[0x400] = 0x90;
+    data
 }
 
 fn parse(data: &[u8]) -> (PeView<'_>, Budget) {
@@ -150,6 +181,22 @@ fn budget_is_charged_before_decoding_the_window() {
 }
 
 #[test]
+fn semantic_collection_is_charged_before_the_instruction() {
+    let data = image(&[0x90], 1, 1, &[]);
+    let (view, _) = parse(&data);
+    let mut budget = Budget::new(Limits {
+        memory_bytes: u64::MAX,
+        work: 1,
+        ..Limits::default()
+    });
+    let mut decoder = Decoder::new(&view, &mut budget).unwrap();
+    let error = decoder
+        .decode(Va(BASE + u64::from(TEXT_RVA)), &mut budget)
+        .unwrap_err();
+    assert!(matches!(error, DecodeError::Budget(_)));
+}
+
+#[test]
 fn decoder_initialization_is_charged() {
     let data = image(&[0x90], 1, 1, &[]);
     let (view, _) = parse(&data);
@@ -159,4 +206,36 @@ fn decoder_initialization_is_charged() {
         ..Limits::default()
     });
     assert!(Decoder::new(&view, &mut budget).is_err());
+}
+
+#[test]
+fn rejects_pe32_plus_and_arm_images() {
+    let pe64 = pe64_image();
+    let (view, _) = parse(&pe64);
+    let mut budget = Budget::default();
+    assert!(matches!(
+        Decoder::new(&view, &mut budget),
+        Err(DecodeError::UnsupportedImage {
+            kind: PeKind::Pe32Plus,
+            machine: 0x8664,
+        })
+    ));
+
+    let mut arm = image(&[0x90], 1, 1, &[]);
+    put_u16(&mut arm, 0x84, 0x1c4);
+    let (view, _) = parse(&arm);
+    let mut budget = Budget::default();
+    assert!(matches!(
+        Decoder::new(&view, &mut budget),
+        Err(DecodeError::UnsupportedImage { machine: 0x1c4, .. })
+    ));
+}
+
+#[test]
+fn rejects_an_image_outside_the_32_bit_address_space() {
+    let mut data = image(&[0x90], 0x1000, 1, &[]);
+    put_u32(&mut data, OPTIONAL + 28, 0xffff_f000);
+    put_u32(&mut data, OPTIONAL + 56, 0x2000);
+    let mut budget = Budget::default();
+    assert!(PeView::parse(&data, &mut budget).is_err());
 }

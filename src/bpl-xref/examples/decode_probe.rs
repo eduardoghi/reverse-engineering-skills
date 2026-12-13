@@ -19,8 +19,10 @@ fn main() {
         eprintln!("usage: decode_probe adapter|raw FILE [DUMP_COUNT]");
         std::process::exit(2);
     });
-    let dump_count: usize = args
-        .next()
+    let third: Option<String> = args.next();
+    let fourth: Option<String> = args.next();
+    let dump_count: usize = third
+        .as_deref()
         .and_then(|value| value.parse().ok())
         .unwrap_or(0);
     let path = Path::new(&path);
@@ -29,6 +31,25 @@ fn main() {
     let bytes = ImageBytes::open(path, &mut budget).unwrap();
     let image = PeView::parse(bytes.as_slice(), &mut budget).unwrap();
     assert_eq!(image.kind(), PeKind::Pe32);
+    if mode == "trace" {
+        let start = third
+            .as_deref()
+            .and_then(|value| u64::from_str_radix(value.trim_start_matches("0x"), 16).ok())
+            .or_else(|| {
+                image
+                    .sections()
+                    .iter()
+                    .find(|section| section.executable && section.available_raw_bytes() > 0)
+                    .map(|section| image.image_base().0 + u64::from(section.rva.0))
+            })
+            .expect("trace start");
+        let count: usize = fourth
+            .as_deref()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(1000);
+        trace(&image, Va(start), count, &mut budget);
+        return;
+    }
     let mut decoder = Decoder::new(&image, &mut budget).unwrap();
     let started = Instant::now();
     let mut instructions = 0u64;
@@ -75,6 +96,9 @@ fn main() {
                         unbacked += 1;
                         offset += 1;
                     }
+                    Err(DecodeError::UnsupportedImage { .. }) | Err(DecodeError::AddressSpace) => {
+                        panic!("image rejected by decoder");
+                    }
                     Err(DecodeError::Budget(error)) => panic!("budget: {error}"),
                 },
                 "raw" => {
@@ -115,6 +139,48 @@ fn main() {
         elapsed.as_nanos(),
         sizes.join(",")
     );
+}
+
+fn trace(image: &PeView<'_>, start: Va, count: usize, budget: &mut Budget) {
+    let mut decoder = Decoder::new(image, budget).unwrap();
+    let mut va = start;
+    let mut emitted = 0usize;
+    while emitted < count {
+        match decoder.decode(va, budget) {
+            Ok(instruction) => {
+                println!(
+                    "{:08x}\tok\t{}\t{:?}\t{}\t{}",
+                    va.0,
+                    instruction.len,
+                    instruction.flow,
+                    instruction.op_count,
+                    format_instruction(&instruction)
+                );
+                va = Va(va.0 + u64::from(instruction.len));
+            }
+            Err(DecodeError::Invalid { length, .. }) => {
+                println!("{:08x}\tinvalid\t{length}\t\t0\t", va.0);
+                va = Va(va.0 + 1);
+            }
+            Err(DecodeError::Truncated { available, .. }) => {
+                println!("{:08x}\ttruncated\t{available}\t\t0\t", va.0);
+                va = Va(va.0 + 1);
+            }
+            Err(DecodeError::Unbacked { .. }) | Err(DecodeError::Unmapped(_)) => {
+                println!("{:08x}\tunbacked\t0\t\t0\t", va.0);
+                va = Va(va.0 + 1);
+            }
+            Err(DecodeError::NotExecutable(_)) => {
+                println!("{:08x}\tnot-executable\t0\t\t0\t", va.0);
+                va = Va(va.0 + 1);
+            }
+            Err(DecodeError::UnsupportedImage { .. }) | Err(DecodeError::AddressSpace) => {
+                panic!("image rejected by decoder");
+            }
+            Err(DecodeError::Budget(error)) => panic!("budget: {error}"),
+        }
+        emitted += 1;
+    }
 }
 
 fn raw_window<'a>(image: &PeView<'a>, rva: Rva, offset: u32, available: u32) -> &'a [u8] {
