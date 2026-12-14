@@ -81,19 +81,41 @@ pub(crate) fn validate_32_bit_image(image: &PeView<'_>) -> std::result::Result<(
 }
 
 impl<'a> Decoder<'a> {
+    pub(crate) const fn factory_bytes() -> usize {
+        size_of::<InstructionInfoFactory>()
+            + FACTORY_REGISTER_CAPACITY * size_of::<UsedRegister>()
+            + FACTORY_MEMORY_CAPACITY * size_of::<UsedMemory>()
+    }
+
     pub fn new(
         image: &'a PeView<'a>,
         budget: &mut Budget,
     ) -> std::result::Result<Self, DecodeError> {
         validate_32_bit_image(image)?;
-        let factory_bytes = size_of::<InstructionInfoFactory>()
-            + FACTORY_REGISTER_CAPACITY * size_of::<UsedRegister>()
-            + FACTORY_MEMORY_CAPACITY * size_of::<UsedMemory>();
-        budget.reserve(factory_bytes as u64)?;
+        budget.reserve(Self::factory_bytes() as u64)?;
         Ok(Self {
             image,
             info: InstructionInfoFactory::new(),
         })
+    }
+
+    /// Constructs a decoder around a factory whose memory the caller already
+    /// accounts for. The factory keeps no image state; iced clears it before
+    /// each instruction, so one factory can serve several decoders in turn.
+    /// On failure the factory is handed back unchanged.
+    pub(crate) fn with_factory(
+        image: &'a PeView<'a>,
+        info: InstructionInfoFactory,
+    ) -> std::result::Result<Self, (DecodeError, InstructionInfoFactory)> {
+        if let Err(error) = validate_32_bit_image(image) {
+            return Err((error, info));
+        }
+        Ok(Self { image, info })
+    }
+
+    /// Returns the factory for reuse by a later decoder.
+    pub(crate) fn into_factory(self) -> InstructionInfoFactory {
+        self.info
     }
 
     /// Decodes one instruction at `va` inside one mapped, file-backed,

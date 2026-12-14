@@ -17,7 +17,7 @@ use crate::symbols::{
     classify_export_name,
 };
 use crate::x86::{DecodeError, validate_32_bit_image};
-use crate::{Budget, Error, PeView, Result, Rva, Va};
+use crate::{Budget, Error, ImageId, PeView, Result, Rva, Va};
 
 const PROLOGUE: [u8; 3] = [0x55, 0x8b, 0xec];
 const CALL_OPCODE: u8 = 0xe8;
@@ -179,6 +179,7 @@ pub struct IndexState {
 }
 
 pub struct CodeIndex<'a> {
+    image_id: ImageId,
     starts: Vec<FunctionStart>,
     exports: Vec<ExportFunction<'a>>,
     state: IndexState,
@@ -272,6 +273,7 @@ impl<'a> CodeIndex<'a> {
             }
             issues
         };
+        let image_id = image.id();
         let state = IndexState {
             export_state: exports.status().state(),
             export_issues,
@@ -288,11 +290,16 @@ impl<'a> CodeIndex<'a> {
             scan,
         };
         Ok(Self {
+            image_id,
             starts,
             exports: exported,
             state,
             candidates,
         })
+    }
+
+    pub fn image_id(&self) -> ImageId {
+        self.image_id
     }
 
     /// All starts, ordered by address and with one record per address.

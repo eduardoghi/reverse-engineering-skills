@@ -276,7 +276,8 @@ fn index(data: &[u8]) -> (PeView<'_>, ExportTable<'_>, ClassIndex, CodeIndex<'_>
 #[test]
 fn exports_and_published_methods_keep_metadata_evidence() {
     let data = Fixture::new(0x1000).finish();
-    let (_view, _exports, _classes, index) = index(&data);
+    let (view, _exports, _classes, index) = index(&data);
+    assert_eq!(index.image_id(), view.id());
     let start = index.start(Va(BASE + 0x1010)).unwrap();
     assert!(start.evidence.contains(StartEvidence::EXPORT));
     assert!(start.boundary);

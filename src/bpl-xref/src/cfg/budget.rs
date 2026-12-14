@@ -1,0 +1,651 @@
+//! CFG budget accounting, subordinate to the session [`Budget`].
+
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use iced_x86::InstructionInfoFactory;
+
+use super::*;
+use crate::code_index::CodeIndex;
+use crate::symbols::ImportTable;
+use crate::x86::Decoder;
+use crate::{Budget, Error, PeView};
+
+/// Total CFG work and memory ceilings. These are children of the session
+/// [`Budget`], never independent global limits.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CfgLimits {
+    pub session_work: u64,
+    pub flow_work: u64,
+    pub cache_live_bytes: u64,
+    pub temp_live_bytes: u64,
+    pub total_live_bytes: u64,
+    pub single_flow_bytes: u64,
+    pub redecode_work: u64,
+}
+
+impl CfgLimits {
+    pub fn for_budget(parent: &Budget, executable_bytes: u64) -> Self {
+        let remaining_work = parent.remaining_work();
+        let remaining_memory = parent.remaining_memory();
+        let session_work =
+            remaining_work.min(executable_bytes.saturating_mul(8).clamp(4 << 20, 256 << 20));
+        let total_live_bytes = remaining_memory.min(64 << 20);
+        let cache_live_bytes = total_live_bytes / 2;
+        let temp_live_bytes = total_live_bytes - cache_live_bytes;
+        let single_flow_bytes = cache_live_bytes.min(16 << 20);
+        let redecode_work = (session_work / 2).min(32 << 20);
+        Self {
+            session_work,
+            flow_work: session_work.min(8 << 20),
+            cache_live_bytes,
+            temp_live_bytes,
+            total_live_bytes,
+            single_flow_bytes,
+            redecode_work,
+        }
+    }
+}
+
+impl Default for CfgLimits {
+    fn default() -> Self {
+        Self {
+            session_work: 8 << 20,
+            flow_work: 8 << 20,
+            cache_live_bytes: 64 << 20,
+            temp_live_bytes: 64 << 20,
+            total_live_bytes: 128 << 20,
+            single_flow_bytes: 16 << 20,
+            redecode_work: 4 << 20,
+        }
+    }
+}
+
+/// The quota that stopped an operation. Parent budget exhaustion is kept
+/// apart from the CFG's own quotas.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CfgResource {
+    /// CFG work for the whole session (`CfgLimits::session_work`).
+    SessionWork,
+    /// CFG work for one flow (`CfgLimits::flow_work`).
+    FlowWork,
+    /// Cumulative work of the parent [`Budget`].
+    ParentWork,
+    /// Cumulative memory of the parent [`Budget`].
+    ParentMemory,
+    /// Temporary construction memory (`CfgLimits::temp_live_bytes`).
+    TempMemory,
+    /// Memory retained by leases and the cache (`CfgLimits::cache_live_bytes`).
+    RetainedMemory,
+    /// Total live CFG memory (`CfgLimits::total_live_bytes`).
+    LiveMemory,
+    /// Reconstruction and re-decode work (`CfgLimits::redecode_work`).
+    Redecode,
+    Instructions,
+    Blocks,
+    Edges,
+    Span,
+    SingleFlow,
+}
+
+/// Decoding that starts a flow. Only these kinds can build one, so a build
+/// is always charged to the per-flow quota. Other work kinds are not
+/// accepted by `CfgBudget::build_flow`.
+///
+/// ```compile_fail
+/// use bpl_xref::cfg::{BuildKind, WorkKind};
+/// std::convert::identity::<BuildKind>(WorkKind::Query);
+/// ```
+///
+/// Charges and reservations are internal to the CFG. A consumer cannot
+/// call them.
+///
+/// ```compile_fail
+/// use bpl_xref::Budget;
+/// use bpl_xref::cfg::{CfgBudget, CfgLimits, WorkKind};
+/// let mut parent = Budget::default();
+/// let mut budget = CfgBudget::new(&mut parent, CfgLimits::default());
+/// budget.charge_work(1, WorkKind::Query).unwrap();
+/// ```
+///
+/// ```compile_fail
+/// use bpl_xref::Budget;
+/// use bpl_xref::cfg::{CfgBudget, CfgLimits};
+/// let mut parent = Budget::default();
+/// let mut budget = CfgBudget::new(&mut parent, CfgLimits::default());
+/// budget.release_retained(1);
+/// ```
+///
+/// The public surface that a consumer uses compiles.
+///
+/// ```
+/// use bpl_xref::Budget;
+/// use bpl_xref::cfg::{BuildKind, CfgBudget, CfgLimits, WorkKind};
+/// let mut parent = Budget::default();
+/// let budget = CfgBudget::new(&mut parent, CfgLimits::default());
+/// assert_eq!(WorkKind::from(BuildKind::Reconstruction), WorkKind::Reconstruction);
+/// assert_eq!(budget.live_bytes(), 0);
+/// ```
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BuildKind {
+    InitialDecode,
+    Reconstruction,
+}
+
+impl From<BuildKind> for WorkKind {
+    fn from(kind: BuildKind) -> Self {
+        match kind {
+            BuildKind::InitialDecode => WorkKind::InitialDecode,
+            BuildKind::Reconstruction => WorkKind::Reconstruction,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WorkKind {
+    InitialDecode,
+    Reconstruction,
+    Construction,
+    BoundaryQuery,
+    SemanticRedecode,
+    Query,
+}
+
+#[derive(Debug)]
+pub enum CfgStop {
+    Resource(CfgResource),
+    Budget(Error),
+}
+
+impl CfgStop {
+    /// The exhausted quota. A parent failure is classified by the parent
+    /// counter that refused the charge.
+    pub fn resource(&self) -> CfgResource {
+        match self {
+            CfgStop::Resource(resource) => *resource,
+            CfgStop::Budget(error) => parent_resource(error),
+        }
+    }
+}
+
+pub(crate) fn parent_resource(error: &Error) -> CfgResource {
+    match error {
+        Error::Limit("work") => CfgResource::ParentWork,
+        _ => CfgResource::ParentMemory,
+    }
+}
+
+impl From<CfgStop> for CfgError {
+    fn from(stop: CfgStop) -> Self {
+        CfgError::Exhausted(stop.resource())
+    }
+}
+
+#[derive(Debug)]
+pub enum CfgError {
+    ImageMismatch,
+    InvalidStart,
+    Exhausted(CfgResource),
+    SessionMismatch,
+    Internal(&'static str),
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct CfgStats {
+    pub initial_decodes: u64,
+    pub reconstructions: u64,
+    pub boundary_queries: u64,
+    pub semantic_redecodes: u64,
+    pub construction_work: u64,
+    pub query_work: u64,
+}
+
+static NEXT_SESSION: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Debug, Default)]
+struct Shared {
+    session_work: u64,
+    flow_work: u64,
+    redecode_work: u64,
+    live_bytes: u64,
+    peak_live_bytes: u64,
+    cumulative_bytes: u64,
+    temp_bytes: u64,
+    retained_bytes: u64,
+    session_bytes: u64,
+    reserved_work: u64,
+    reserved_temp: u64,
+    stats: CfgStats,
+}
+
+/// Session-local child budget. Decoder work is observed from the parent after
+/// the call; CFG-owned work is charged to the parent before the operation.
+pub struct CfgBudget<'a> {
+    parent: &'a mut Budget,
+    pub limits: CfgLimits,
+    session_id: u64,
+    shared: Rc<RefCell<Shared>>,
+    /// Decoder scratch reused by every flow of the session. It holds no image
+    /// state, and iced clears it before each instruction.
+    factory: Option<InstructionInfoFactory>,
+}
+
+#[derive(Clone, Copy)]
+enum Pool {
+    Temp,
+    Retained,
+    Session,
+}
+
+#[derive(Clone)]
+pub(crate) struct CfgSessionHandle {
+    session_id: u64,
+    shared: Rc<RefCell<Shared>>,
+}
+
+impl CfgSessionHandle {
+    pub(crate) fn session_id(&self) -> u64 {
+        self.session_id
+    }
+
+    pub(crate) fn release_retained(&self, bytes: u64) {
+        CfgBudget::release_retained_shared(&self.shared, bytes);
+    }
+}
+
+/// Whether `kind` is construction work of the current flow. Cache queries
+/// and evictions are session work only, so they neither inherit the flow
+/// quota of the previous build nor consume the quota of the next one.
+fn counts_for_flow(kind: WorkKind) -> bool {
+    !matches!(kind, WorkKind::Query)
+}
+
+impl<'a> CfgBudget<'a> {
+    pub fn new(parent: &'a mut Budget, limits: CfgLimits) -> Self {
+        Self {
+            parent,
+            limits,
+            session_id: NEXT_SESSION.fetch_add(1, Ordering::Relaxed),
+            shared: Rc::new(RefCell::new(Shared::default())),
+            factory: None,
+        }
+    }
+
+    pub fn session_id(&self) -> u64 {
+        self.session_id
+    }
+
+    pub(crate) fn session_handle(&self) -> CfgSessionHandle {
+        CfgSessionHandle {
+            session_id: self.session_id,
+            shared: Rc::clone(&self.shared),
+        }
+    }
+
+    pub fn parent_mut(&mut self) -> &mut Budget {
+        self.parent
+    }
+
+    pub fn parent_used_work(&self) -> u64 {
+        self.parent.used().work
+    }
+
+    pub fn parent_used_memory(&self) -> u64 {
+        self.parent.used().memory_bytes
+    }
+
+    pub fn session_work(&self) -> u64 {
+        self.shared.borrow().session_work
+    }
+
+    pub fn flow_work(&self) -> u64 {
+        self.shared.borrow().flow_work
+    }
+
+    pub fn redecode_work(&self) -> u64 {
+        self.shared.borrow().redecode_work
+    }
+
+    pub fn live_bytes(&self) -> u64 {
+        self.shared.borrow().live_bytes
+    }
+
+    pub fn temp_bytes(&self) -> u64 {
+        self.shared.borrow().temp_bytes
+    }
+
+    pub fn retained_bytes(&self) -> u64 {
+        self.shared.borrow().retained_bytes
+    }
+
+    /// Live bytes owned by the session itself, currently the decoder scratch
+    /// shared by all flows. Released when the budget is dropped.
+    pub fn session_bytes(&self) -> u64 {
+        self.shared.borrow().session_bytes
+    }
+
+    pub fn peak_live_bytes(&self) -> u64 {
+        self.shared.borrow().peak_live_bytes
+    }
+
+    pub fn cumulative_bytes(&self) -> u64 {
+        self.shared.borrow().cumulative_bytes
+    }
+
+    pub fn stats(&self) -> CfgStats {
+        self.shared.borrow().stats
+    }
+
+    pub(crate) fn reset_flow_work(&mut self) {
+        let mut shared = self.shared.borrow_mut();
+        shared.flow_work = 0;
+        shared.reserved_work = 0;
+        shared.reserved_temp = 0;
+    }
+
+    /// Work and temporary bytes kept aside so finishing blocks and edges can
+    /// always run after decoding stops on a quota.
+    pub(crate) fn set_finish_reserve(&mut self, work: u64, temp: u64) {
+        let mut shared = self.shared.borrow_mut();
+        shared.reserved_work = work;
+        shared.reserved_temp = temp;
+    }
+
+    pub(crate) fn clear_finish_reserve(&mut self) {
+        let mut shared = self.shared.borrow_mut();
+        shared.reserved_work = 0;
+        shared.reserved_temp = 0;
+    }
+
+    fn touch_live(shared: &mut Shared) {
+        shared.peak_live_bytes = shared.peak_live_bytes.max(shared.live_bytes);
+    }
+
+    pub(crate) fn ensure_decode_budget(&self, kind: WorkKind) -> Result<(), CfgStop> {
+        let shared = self.shared.borrow();
+        let reserve = if matches!(kind, WorkKind::InitialDecode | WorkKind::Reconstruction) {
+            shared.reserved_work
+        } else {
+            0
+        };
+        self.check_work(&shared, DECODE_WORK, kind, reserve)?;
+        if self.parent.remaining_work() < DECODE_WORK.saturating_add(reserve) {
+            return Err(CfgStop::Resource(CfgResource::ParentWork));
+        }
+        if self.parent.remaining_memory() < shared.reserved_temp.saturating_add(DECODE_TEMP_MARGIN)
+        {
+            return Err(CfgStop::Resource(CfgResource::ParentMemory));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn observe_decoder_work(
+        &mut self,
+        before: u64,
+        kind: WorkKind,
+    ) -> Result<(), CfgStop> {
+        let after = self.parent.used().work;
+        let units = after.saturating_sub(before);
+        self.record_work(units, kind)
+    }
+
+    /// Lends the session decoder scratch. The first call reserves its memory
+    /// as session-owned live bytes. Later flows reuse it without a new charge.
+    pub(crate) fn take_factory(&mut self) -> Result<InstructionInfoFactory, CfgStop> {
+        if let Some(factory) = self.factory.take() {
+            return Ok(factory);
+        }
+        self.reserve_bytes(Decoder::factory_bytes() as u64, Pool::Session)?;
+        Ok(InstructionInfoFactory::new())
+    }
+
+    pub(crate) fn return_factory(&mut self, factory: InstructionInfoFactory) {
+        self.factory = Some(factory);
+    }
+
+    pub(crate) fn charge_work(&mut self, units: u64, kind: WorkKind) -> Result<(), CfgStop> {
+        {
+            let shared = self.shared.borrow();
+            self.check_work(&shared, units, kind, 0)?;
+        }
+        self.parent.work(units).map_err(CfgStop::Budget)?;
+        self.record_work(units, kind)
+    }
+
+    fn check_work(
+        &self,
+        shared: &Shared,
+        units: u64,
+        kind: WorkKind,
+        reserve: u64,
+    ) -> Result<(), CfgStop> {
+        // Same precedence as `record_work`: session, then flow, then redecode.
+        if units
+            > self
+                .limits
+                .session_work
+                .saturating_sub(shared.session_work)
+                .saturating_sub(reserve)
+        {
+            return Err(CfgStop::Resource(CfgResource::SessionWork));
+        }
+        if counts_for_flow(kind)
+            && units
+                > self
+                    .limits
+                    .flow_work
+                    .saturating_sub(shared.flow_work)
+                    .saturating_sub(reserve)
+        {
+            return Err(CfgStop::Resource(CfgResource::FlowWork));
+        }
+        if matches!(
+            kind,
+            WorkKind::Reconstruction | WorkKind::BoundaryQuery | WorkKind::SemanticRedecode
+        ) && units
+            > self
+                .limits
+                .redecode_work
+                .saturating_sub(shared.redecode_work)
+        {
+            return Err(CfgStop::Resource(CfgResource::Redecode));
+        }
+        Ok(())
+    }
+
+    fn record_work(&mut self, units: u64, kind: WorkKind) -> Result<(), CfgStop> {
+        let mut shared = self.shared.borrow_mut();
+        shared.session_work = shared.session_work.saturating_add(units);
+        if counts_for_flow(kind) {
+            shared.flow_work = shared.flow_work.saturating_add(units);
+        }
+        if matches!(
+            kind,
+            WorkKind::Reconstruction | WorkKind::BoundaryQuery | WorkKind::SemanticRedecode
+        ) {
+            shared.redecode_work = shared.redecode_work.saturating_add(units);
+        }
+        match kind {
+            WorkKind::InitialDecode => shared.stats.initial_decodes += 1,
+            WorkKind::Reconstruction => shared.stats.reconstructions += 1,
+            WorkKind::BoundaryQuery => shared.stats.boundary_queries += 1,
+            WorkKind::SemanticRedecode => shared.stats.semantic_redecodes += 1,
+            WorkKind::Query => shared.stats.query_work += units,
+            WorkKind::Construction => shared.stats.construction_work += units,
+        }
+        if shared.session_work > self.limits.session_work {
+            return Err(CfgStop::Resource(CfgResource::SessionWork));
+        }
+        if shared.flow_work > self.limits.flow_work {
+            return Err(CfgStop::Resource(CfgResource::FlowWork));
+        }
+        if shared.redecode_work > self.limits.redecode_work {
+            return Err(CfgStop::Resource(CfgResource::Redecode));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn reserve_temp(&mut self, bytes: u64) -> Result<(), CfgStop> {
+        if bytes > u64::from(u32::MAX) {
+            return Err(CfgStop::Resource(CfgResource::TempMemory));
+        }
+        {
+            let shared = self.shared.borrow();
+            let temp_limit = self
+                .limits
+                .temp_live_bytes
+                .saturating_sub(shared.reserved_temp);
+            if bytes > temp_limit.saturating_sub(shared.temp_bytes) {
+                return Err(CfgStop::Resource(CfgResource::TempMemory));
+            }
+        }
+        self.reserve_bytes(bytes, Pool::Temp)
+    }
+
+    pub(crate) fn release_temp(&mut self, bytes: u64) {
+        let mut shared = self.shared.borrow_mut();
+        let bytes = bytes.min(shared.temp_bytes);
+        shared.temp_bytes -= bytes;
+        shared.live_bytes = shared.live_bytes.saturating_sub(bytes);
+    }
+
+    /// Reserve memory whose lifetime outlives construction. It is capped by
+    /// the retained-memory limit and by the total live-memory limit.
+    pub(crate) fn reserve_retained(&mut self, bytes: u64) -> Result<(), CfgStop> {
+        if bytes > u64::from(u32::MAX) {
+            return Err(CfgStop::Resource(CfgResource::RetainedMemory));
+        }
+        {
+            let shared = self.shared.borrow();
+            if bytes
+                > self
+                    .limits
+                    .cache_live_bytes
+                    .saturating_sub(shared.retained_bytes)
+            {
+                return Err(CfgStop::Resource(CfgResource::RetainedMemory));
+            }
+        }
+        self.reserve_bytes(bytes, Pool::Retained)
+    }
+
+    pub(crate) fn release_retained(&mut self, bytes: u64) {
+        Self::release_retained_shared(&self.shared, bytes);
+    }
+
+    fn release_retained_shared(shared: &Rc<RefCell<Shared>>, bytes: u64) {
+        let mut shared = shared.borrow_mut();
+        let bytes = bytes.min(shared.retained_bytes);
+        shared.retained_bytes -= bytes;
+        shared.live_bytes = shared.live_bytes.saturating_sub(bytes);
+    }
+
+    /// Move accounted temporary memory to retained memory without charging
+    /// the parent again or lowering live bytes.
+    pub(crate) fn transfer_temp_to_retained(&mut self, bytes: u64) -> Result<(), CfgStop> {
+        let mut shared = self.shared.borrow_mut();
+        debug_assert!(
+            bytes <= shared.temp_bytes,
+            "transfer exceeds temporary bytes"
+        );
+        if bytes > shared.temp_bytes {
+            return Err(CfgStop::Resource(CfgResource::TempMemory));
+        }
+        if bytes
+            > self
+                .limits
+                .cache_live_bytes
+                .saturating_sub(shared.retained_bytes)
+        {
+            return Err(CfgStop::Resource(CfgResource::RetainedMemory));
+        }
+        shared.temp_bytes -= bytes;
+        shared.retained_bytes += bytes;
+        Self::touch_live(&mut shared);
+        Ok(())
+    }
+
+    fn reserve_bytes(&mut self, bytes: u64, pool: Pool) -> Result<(), CfgStop> {
+        {
+            let shared = self.shared.borrow();
+            if bytes
+                > self
+                    .limits
+                    .total_live_bytes
+                    .saturating_sub(shared.live_bytes)
+            {
+                return Err(CfgStop::Resource(CfgResource::LiveMemory));
+            }
+        }
+        self.parent.reserve(bytes).map_err(CfgStop::Budget)?;
+        let mut shared = self.shared.borrow_mut();
+        shared.cumulative_bytes = shared.cumulative_bytes.saturating_add(bytes);
+        match pool {
+            Pool::Temp => shared.temp_bytes = shared.temp_bytes.saturating_add(bytes),
+            Pool::Retained => shared.retained_bytes = shared.retained_bytes.saturating_add(bytes),
+            Pool::Session => shared.session_bytes = shared.session_bytes.saturating_add(bytes),
+        }
+        shared.live_bytes = shared
+            .temp_bytes
+            .saturating_add(shared.retained_bytes)
+            .saturating_add(shared.session_bytes);
+        Self::touch_live(&mut shared);
+        Ok(())
+    }
+}
+
+impl Drop for CfgBudget<'_> {
+    /// Session-owned bytes stop being live. The parent keeps its cumulative
+    /// charge, as for every other release.
+    fn drop(&mut self) {
+        self.factory = None;
+        let mut shared = self.shared.borrow_mut();
+        let bytes = shared.session_bytes;
+        shared.session_bytes = 0;
+        shared.live_bytes = shared.live_bytes.saturating_sub(bytes);
+    }
+}
+
+/// Owned flow that keeps its retained memory accounted until it is dropped.
+pub struct FlowLease {
+    flow: Flow,
+    shared: Rc<RefCell<Shared>>,
+}
+
+impl FlowLease {
+    fn new(flow: Flow, shared: Rc<RefCell<Shared>>) -> Self {
+        Self { flow, shared }
+    }
+}
+
+impl std::ops::Deref for FlowLease {
+    type Target = Flow;
+
+    fn deref(&self) -> &Flow {
+        &self.flow
+    }
+}
+
+impl Drop for FlowLease {
+    fn drop(&mut self) {
+        CfgBudget::release_retained_shared(&self.shared, self.flow.live_bytes);
+    }
+}
+
+impl<'a> CfgBudget<'a> {
+    /// Build an owned flow whose retained memory is released only when the
+    /// returned lease is dropped.
+    pub fn build_flow(
+        &mut self,
+        image: &PeView<'_>,
+        index: &CodeIndex<'_>,
+        imports: &ImportTable<'_>,
+        start: Va,
+        options: FlowOptions,
+        kind: BuildKind,
+    ) -> Result<FlowLease, CfgError> {
+        let flow = build::build_flow_accounted(image, index, imports, start, options, self, kind)?;
+        Ok(FlowLease::new(flow, Rc::clone(&self.shared)))
+    }
+}
