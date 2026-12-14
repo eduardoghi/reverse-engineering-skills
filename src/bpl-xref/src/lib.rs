@@ -9,6 +9,7 @@ mod events;
 mod file_map;
 mod image;
 mod limits;
+pub mod locate;
 mod resources;
 mod rtti;
 mod strings;

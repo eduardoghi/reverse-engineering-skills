@@ -611,6 +611,70 @@ flow, also for a cache query. When one charge exceeds several work quotas, the
 reason follows the order `SessionWork`, `FlowWork`, `Redecode`, both in the
 check before a charge and in the record after it.
 
+### Location queries
+
+`locate::Locator` groups the `PeView`, `ExportTable`, `ImportTable`,
+`ClassIndex` and `CodeIndex` of one image and fails with `Malformed("image
+identity mismatch")` if any of them comes from another image. It derives once,
+under the session `Budget`, the list of exports that may name code.
+
+- `place` classifies an address as outside the image, in the headers, in no
+  section, in data, or in code with or without file bytes, with a few binary
+  searches and no flow. Only file-backed code goes further, so an address in
+  data, in the headers or without file bytes never builds a flow.
+- `exports_around` gives the nearest exports before and after an address,
+  leaving out exports classified as data (resourcestrings, VMTs, RTTI) and
+  exports outside the executable extent.
+- `symbols_at` visits the exports of any kind, the index start, the VMT, the
+  import slot and the import thunk (`jmp dword [slot]` read at the address)
+  that sit at an address. `call_target_name` prefers an export and falls back
+  to an import thunk. Both reuse the existing indexes. Published methods are
+  reported through the `PUBLISHED_METHOD` evidence of the start, without a
+  reverse index of method names.
+- `decoded_at`, `decoded_at_many`, `owner_of` and `describe` read flows.
+
+The candidates of a code address are at most four index starts at or before it,
+in its section and less than `FLOW_LIMIT` bytes before it. Every candidate flow
+is built with `FlowOptions::LOCATE`, and the block that covers the address is
+re-decoded as a boundary query. Every candidate is always examined, so an answer
+depends only on the address. It does not depend on the cache, on the order of a
+batch or on the other addresses of a batch. A batch fetches each distinct
+candidate flow once and walks each block once per flow for all its addresses,
+so it only reduces work. A batch needs at most `MAX_BATCH_FLOWS` (1 024)
+distinct candidate flows. Addresses that would need more, in ascending order,
+are answered `Budget(BatchFlows)` before any flow is built. The working memory
+of a batch is reserved before it starts, and a batch whose working memory or
+sorting work does not fit fails with `CfgError::Exhausted` without answers.
+
+A flow answers for its instructions only as far as its status allows. A flow
+that is `Complete` or partial by `UnresolvedTarget` is reliable. A flow stopped
+by a quota of its own (`Instructions`, `Blocks`, `Edges`, `Span`, `FlowWork`,
+`SingleFlow`) is reliable only when its start has strong metadata (an exported
+function name or a published method). A flow with an invalid instruction or a
+structural conflict, in its status or in any unresolved reference, is not
+reliable alone, because the status keeps only the first cause. Strong metadata
+at the start does not make the other boundaries of such a flow reliable. A flow
+stopped by a quota shared with the rest of the session (session or parent work,
+parent, temporary, retained or live memory, or `Redecode`) depends on what ran
+before it, so it turns the answer into `Budget`, as does a re-decode or a query
+charge that does not fit. Exhaustion is never reported as another answer.
+
+`decoded_at` answers `Start` or `Inside` from the nearest reliable covering
+flow when no candidate disagrees, `Conflict` with the first two disagreeing
+observations (a start in one flow and an interior or another instruction in
+another, reliable or not), `Insufficient` when only unreliable flows cover the
+address, `NotRecovered` when no candidate covers it, `Budget` and `NotCode`.
+`Absent` is reserved for addresses that no reliable and exhaustive candidate
+covers, and is never produced while no flow is exhaustive. Every positive
+answer carries the `FlowKey`, the start evidence, the status and the
+exhaustiveness of the flow behind it. `owner_of` ranks reliable covering flows
+by the strength of their start (exported function or published method, then VMT
+slot or unclassified export, then call target, prologue or section start)
+before distance, so a weak start never wins over a stronger one that covers the
+address. Within the winning strength, the nearest start wins when all agree
+and the answer is `Ambiguous` otherwise. `NotRecovered` names the nearest
+candidate start, which is not checked to reach the address.
+
 ### Measurements
 
 The probe builds real flows and reports budget and cache counters:

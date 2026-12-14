@@ -244,7 +244,7 @@ impl Flow {
         false
     }
 
-    fn empty(key: FlowKey, status: FlowStatus) -> Self {
+    pub(crate) fn empty(key: FlowKey, status: FlowStatus) -> Self {
         Self {
             key,
             status,
