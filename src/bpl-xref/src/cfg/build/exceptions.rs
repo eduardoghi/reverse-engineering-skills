@@ -592,20 +592,17 @@ impl<'a> Builder<'a, '_, '_> {
                 return Ok(record);
             }
         };
+        // The stub follows the protected region, as the finally body does.
+        if kind != FrameKind::Finally && handler < record.link_end {
+            record.reject(UnresolvedReason::ExceptionStub);
+            return Ok(record);
+        }
         record.kind = Some(kind);
         record.region_end = handler;
         match kind {
             FrameKind::Finally => {
                 // The second stub jump leads back to the finally body.
-                let body = match *self.bytes_at(after_stub) {
-                    [0xe9, a, b, c, d, ..] => after_stub
-                        .wrapping_add(5)
-                        .wrapping_add(u32::from_le_bytes([a, b, c, d])),
-                    [0xeb, rel, ..] => after_stub
-                        .wrapping_add(2)
-                        .wrapping_add(i32::from(rel as i8) as u32),
-                    _ => 0,
-                };
+                let body = direct_jump(self.bytes_at(after_stub), after_stub).unwrap_or(0);
                 if body >= handler || body < record.link_end {
                     record.reject(UnresolvedReason::ExceptionStub);
                     return Ok(record);
@@ -624,6 +621,15 @@ impl<'a> Builder<'a, '_, '_> {
                 // opening of the round.
             }
             FrameKind::Except | FrameKind::SafeCall => {
+                // A handler body that starts by jumping back before the stub
+                // has the shape of a finally stub.
+                if direct_jump(self.bytes_at(after_stub), after_stub)
+                    .is_some_and(|target| target < handler)
+                {
+                    record.kind = None;
+                    record.reject(UnresolvedReason::ExceptionStub);
+                    return Ok(record);
+                }
                 record.body = after_stub;
                 push_accounted(
                     &mut set.targets,
@@ -876,6 +882,21 @@ impl<'a> Builder<'a, '_, '_> {
         record.entry_count = count;
         record.table_end = end;
         Ok(Ok(()))
+    }
+}
+
+/// Target of the direct `jmp` (E9 or EB) whose bytes start `bytes` at `rva`.
+fn direct_jump(bytes: &[u8], rva: u32) -> Option<u32> {
+    match *bytes {
+        [0xe9, a, b, c, d, ..] => Some(
+            rva.wrapping_add(5)
+                .wrapping_add(u32::from_le_bytes([a, b, c, d])),
+        ),
+        [0xeb, rel, ..] => Some(
+            rva.wrapping_add(2)
+                .wrapping_add(i32::from(rel as i8) as u32),
+        ),
+        _ => None,
     }
 }
 

@@ -669,7 +669,8 @@ the complete frame shape below, and an unknown routine is
   keeps the value read at `L - 5` with `FRAME_CONT_UNREACHED` and gets no
   continuation edge.
 - `HandleAnyException` (except) and `HandleAutoException` (safecall). The
-  handler body starts at `H + 5`.
+  handler body starts right after the stub and may not begin with a direct
+  jump back before `H`, which is the shape of a finally stub.
 - `HandleOnException` (`on`). The stub is followed by a count between 1 and
   `MAX_ON_ENTRIES` and that many pairs of class cell and handler. A zero cell is
   `else` and is accepted only in the last pair. The table must be file-backed
@@ -677,6 +678,13 @@ the complete frame shape below, and an unknown routine is
   with relocations on every address when the image has a relocation directory.
   A failure is `ExceptionTable`. The table becomes a `DataKind::ExceptionTable`
   range.
+
+For every kind the stub comes after the opening, as the finally body does.
+Requiring also the closing and the `jmp` past the handler right before the
+stub was measured on the Inno Setup binaries and packages A, B and C and would
+reject real frames (24 except, 20 `on` and all 50 safecall frames have other
+code there, such as a closing in dead code after the `jmp` or `pop eax; xor
+ebx, ebx` before it), so it is not required.
 
 An `on` table is a data range of the resolution, under the rule of jump
 tables. A kept instruction that intersects it loses unless the opening is

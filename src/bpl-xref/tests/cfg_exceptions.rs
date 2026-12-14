@@ -1662,3 +1662,71 @@ fn jump_table_over_an_on_table_rejects_both() {
     assert!(reasons.contains(&UnresolvedReason::ExceptionTable));
     assert!(reasons.contains(&UnresolvedReason::JumpTableOverlap));
 }
+
+#[test]
+fn except_stub_followed_by_a_finally_jump_is_rejected() {
+    // A finally layout whose stub goes to HandleAnyException. The code after
+    // the stub jumps back to the body, the shape of a finally, not of an
+    // except handler.
+    for routine in [Rtl::HandleAnyException, Rtl::HandleAutoException] {
+        let (mut code, layout) = simple_finally(Mode::Signature, Terminal::Ret);
+        code.stub(layout.handler, routine);
+        let flow = build(&code, true);
+        assert_eq!(
+            flow.reasons(),
+            vec![UnresolvedReason::ExceptionStub],
+            "{flow:?}"
+        );
+        assert!(flow.frames.is_empty());
+    }
+}
+
+#[test]
+fn handler_stub_before_the_opening_is_rejected() {
+    // `jmp short` over a stub and its except body, then an opening whose
+    // `push H` names that earlier stub.
+    for routine in [Rtl::HandleAnyException, Rtl::HandleAutoException] {
+        let mut code = Code::new(Mode::Signature);
+        let stub = TEXT_RVA + 2;
+        let open = stub + 5 + 6;
+        code.short(TEXT_RVA, 0xeb, open);
+        code.stub(stub, routine);
+        code.call_rtl(stub + 5, Rtl::DoneExcept);
+        code.at(stub + 10, &[0xc3]);
+        let pc = code.open(open);
+        let pc = code.close(pc);
+        code.at(pc, &[0xc3]);
+        code.set_handler(open, stub);
+        let flow = build(&code, true);
+        assert_eq!(
+            flow.reasons(),
+            vec![UnresolvedReason::ExceptionStub],
+            "{flow:?}"
+        );
+        assert!(flow.frames.is_empty());
+    }
+    // The same for an `on` table behind an earlier stub.
+    let mut code = Code::new(Mode::Signature);
+    let stub = TEXT_RVA + 2;
+    let table = stub + 5;
+    let handler = table + 12;
+    let open = handler + 6;
+    code.short(TEXT_RVA, 0xeb, open);
+    code.stub(stub, Rtl::HandleOnException);
+    code.dword(table, 1);
+    code.dword(table + 4, BASE + 0x1800);
+    code.dword(table + 8, BASE + handler);
+    code.call_rtl(handler, Rtl::DoneExcept);
+    code.at(handler + 5, &[0xc3]);
+    let pc = code.open(open);
+    let pc = code.close(pc);
+    code.at(pc, &[0xc3]);
+    code.set_handler(open, stub);
+    let flow = build(&code, true);
+    assert_eq!(
+        flow.reasons(),
+        vec![UnresolvedReason::ExceptionStub],
+        "{flow:?}"
+    );
+    assert!(flow.frames.is_empty());
+}
