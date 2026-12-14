@@ -493,8 +493,26 @@ each flow (8 Mi units),
 and `redecode_work` (half the session quota, at most 32 Mi units) caps
 reconstructions inside the window. A consumer that alternates over more than 32
 flows pays full construction for each miss until one of these quotas stops it.
-`BoundaryQuery` and `SemanticRedecode` are reserved work kinds for later stages,
-and `PartialReason::CacheThrash` is not produced yet.
+`PartialReason::CacheThrash` is not produced yet.
+
+A flow keeps no instructions. `CfgBudget::visit_block`, `instruction_in_block`
+and `visit_range` decode the instructions of a block again from the image, with
+the decoder scratch of the session, as `BoundaryQuery` or `SemanticRedecode`
+work (`RedecodeKind`). Each query charges 64 units per instruction it may decode
+before decoding starts, computed from the instruction count of the block and,
+when the query stops at an address, from the offset of that address (each
+instruction has at least one byte). The decoder then spends from an allowance of
+exactly those units, so a query never charges more than it prepaid. If the
+charge does not fit, the query fails with `CfgError::Exhausted` and decodes
+nothing. `visit_range` refuses a range that needs more than
+`MAX_BLOCK_INSTRUCTIONS` instructions with `Exhausted(Instructions)` before any
+charge. Re-decoding is session and `redecode_work` work, not work of the last
+built flow, so it does not depend on which flow was built before it. The flow
+and the block must belong to the image (`ImageMismatch` otherwise), and a block
+that is not part of the flow, or a re-decode that does not reproduce the block,
+is `Internal`. Nothing is retained after the call. `CfgStats` counts one
+`boundary_queries` or `semantic_redecodes` per prepaid query and the decoded
+instructions in `redecoded_instructions`.
 
 ### Boundaries and evidence
 

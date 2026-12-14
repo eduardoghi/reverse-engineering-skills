@@ -7,12 +7,14 @@
 mod budget;
 mod build;
 mod cache;
+mod redecode;
 
 pub use budget::{
     BuildKind, CfgBudget, CfgError, CfgLimits, CfgResource, CfgStats, CfgStop, FlowLease, WorkKind,
 };
 pub(crate) use build::build_flow_accounted;
 pub use cache::{CacheStats, FlowCache};
+pub use redecode::{BlockWalk, InstructionAt, RangeWalk, RedecodeKind, Visit};
 
 use crate::{ImageId, Rva, Va};
 
