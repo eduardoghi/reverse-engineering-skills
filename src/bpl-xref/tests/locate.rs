@@ -1427,6 +1427,58 @@ fn queries_without_any_work_left_answer_budget_or_place() {
 }
 
 #[test]
+fn batch_without_working_memory_answers_like_single_queries() {
+    let data = sample().build();
+    let (indexes, parent) = parse(&data);
+    let session = session(&indexes, parent);
+    let mut scratch = Budget::default();
+    let locator = session.locator(&mut scratch);
+    let starved = CfgLimits {
+        temp_live_bytes: 0,
+        ..limits()
+    };
+    let refused = Exhaustion::Cfg(CfgResource::TempMemory);
+    let vas = [va(REAL), va(0x4010), va(TARGET + 1), va(0x10)];
+    for &address in &vas {
+        let mut parent = Budget::default();
+        let mut budget = CfgBudget::new(&mut parent, starved);
+        let mut cache = FlowCache::new();
+        let single = locator
+            .decoded_at(&mut cache, &mut budget, address)
+            .unwrap();
+        let batch = locator
+            .decoded_at_many(&mut cache, &mut budget, &[address])
+            .unwrap();
+        assert_eq!(batch, [single]);
+        let owner = locator.owner_of(&mut cache, &mut budget, address).unwrap();
+        let owners = locator
+            .owner_of_many(&mut cache, &mut budget, &[address])
+            .unwrap();
+        assert_eq!(owners, [owner]);
+        let place = locator.place(address);
+        if place.is_backed_code() {
+            assert_eq!(single, DecodedAt::Budget(refused));
+            assert_eq!(owner, Owner::Budget(refused));
+        } else {
+            assert_eq!(single, DecodedAt::NotCode(place));
+            assert_eq!(owner, Owner::NotCode(place));
+        }
+        assert_eq!(cache.stats.misses, 0);
+    }
+    let mut parent = Budget::default();
+    let mut budget = CfgBudget::new(&mut parent, starved);
+    let mut cache = FlowCache::new();
+    let answers = locator
+        .decoded_at_many(&mut cache, &mut budget, &vas)
+        .unwrap();
+    assert_eq!(answers[0], DecodedAt::Budget(refused));
+    assert!(matches!(answers[1], DecodedAt::NotCode(Place::Data { .. })));
+    assert_eq!(answers[2], DecodedAt::Budget(refused));
+    assert_eq!(answers[3], DecodedAt::NotCode(Place::Headers));
+    assert_eq!(budget.temp_bytes(), 0);
+}
+
+#[test]
 fn generated_images_keep_answers_coherent_and_order_independent() {
     let mut state = 0x6e0c_a7e5u64;
     let mut kinds = [0usize; 8];

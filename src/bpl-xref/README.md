@@ -644,10 +644,12 @@ candidate flow once and walks each block once per flow for all its addresses,
 so it only reduces work. A batch needs at most `MAX_BATCH_FLOWS` (1 024)
 distinct candidate flows. Addresses that would need more, in ascending order,
 are answered `Budget(BatchFlows)` before any flow is built. The working memory
-of a batch is reserved before it starts, and a batch whose working memory does
-not fit fails with `CfgError::Exhausted` without answers. When its sorting work
-does not fit, every code address of the batch is answered `Budget`. A single
-query never fails for a quota and answers `Budget` instead.
+of a batch and its answers are reserved before it starts and released after
+every working buffer is dropped. A batch never fails for a quota. When its
+working memory or its sorting work does not fit, every code address is answered
+`Budget` and every other address `NotCode`, as a single query with the same
+quota would answer. Those answers are built without a reservation, like the
+answer of a single query.
 
 A flow answers for its instructions only as far as its status allows. A flow
 that is `Complete` or partial by `UnresolvedTarget` is reliable. A flow stopped
