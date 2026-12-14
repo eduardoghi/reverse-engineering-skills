@@ -631,7 +631,8 @@ under the session `Budget`, the list of exports that may name code.
   to an import thunk. Both reuse the existing indexes. Published methods are
   reported through the `PUBLISHED_METHOD` evidence of the start, without a
   reverse index of method names.
-- `decoded_at`, `decoded_at_many`, `owner_of` and `describe` read flows.
+- `decoded_at`, `decoded_at_many`, `owner_of`, `owner_of_many` and `describe`
+  read flows.
 
 The candidates of a code address are at most four index starts at or before it,
 in its section and less than `FLOW_LIMIT` bytes before it. Every candidate flow
@@ -643,8 +644,10 @@ candidate flow once and walks each block once per flow for all its addresses,
 so it only reduces work. A batch needs at most `MAX_BATCH_FLOWS` (1 024)
 distinct candidate flows. Addresses that would need more, in ascending order,
 are answered `Budget(BatchFlows)` before any flow is built. The working memory
-of a batch is reserved before it starts, and a batch whose working memory or
-sorting work does not fit fails with `CfgError::Exhausted` without answers.
+of a batch is reserved before it starts, and a batch whose working memory does
+not fit fails with `CfgError::Exhausted` without answers. When its sorting work
+does not fit, every code address of the batch is answered `Budget`. A single
+query never fails for a quota and answers `Budget` instead.
 
 A flow answers for its instructions only as far as its status allows. A flow
 that is `Complete` or partial by `UnresolvedTarget` is reliable. A flow stopped

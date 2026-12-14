@@ -1307,3 +1307,65 @@ fn held_cache_flow_is_redecoded_with_the_same_budget() {
     );
     assert_eq!(flow.key.start, va(REAL));
 }
+
+#[test]
+fn queries_without_any_work_left_answer_budget_or_place() {
+    let data = sample().build();
+    let (indexes, parent) = parse(&data);
+    let session = session(&indexes, parent);
+    let mut scratch = Budget::default();
+    let locator = session.locator(&mut scratch);
+    let mut parent = Budget::default();
+    let exhausted = CfgLimits {
+        session_work: 0,
+        ..limits()
+    };
+    let mut budget = CfgBudget::new(&mut parent, exhausted);
+    let mut cache = FlowCache::new();
+    let budget_answer = DecodedAt::Budget(Exhaustion::Cfg(CfgResource::SessionWork));
+    assert_eq!(
+        locator
+            .decoded_at(&mut cache, &mut budget, va(REAL))
+            .unwrap(),
+        budget_answer
+    );
+    assert_eq!(
+        locator.owner_of(&mut cache, &mut budget, va(REAL)).unwrap(),
+        Owner::Budget(Exhaustion::Cfg(CfgResource::SessionWork))
+    );
+    assert!(matches!(
+        locator
+            .decoded_at(&mut cache, &mut budget, va(0x4010))
+            .unwrap(),
+        DecodedAt::NotCode(Place::Data { .. })
+    ));
+    let many = locator
+        .decoded_at_many(&mut cache, &mut budget, &[va(0x4010), va(REAL), va(TARGET)])
+        .unwrap();
+    assert!(matches!(many[0], DecodedAt::NotCode(_)));
+    assert_eq!(many[1], budget_answer);
+    assert_eq!(many[2], budget_answer);
+    let owners = locator
+        .owner_of_many(&mut cache, &mut budget, &[va(TARGET), va(0x10)])
+        .unwrap();
+    assert!(matches!(owners[0], Owner::Budget(_)));
+    assert_eq!(owners[1], Owner::NotCode(Place::Headers));
+    assert_eq!(cache.stats.misses, 0);
+    // Batch answers equal single owner answers.
+    let mut parent = Budget::default();
+    let mut budget = CfgBudget::new(&mut parent, limits());
+    let mut cache = FlowCache::new();
+    let vas = sample_addresses();
+    let owners = locator
+        .owner_of_many(&mut cache, &mut budget, &vas)
+        .unwrap();
+    for (&address, owner) in vas.iter().zip(&owners) {
+        let mut parent = Budget::default();
+        let mut budget = CfgBudget::new(&mut parent, limits());
+        let mut cache = FlowCache::new();
+        assert_eq!(
+            &locator.owner_of(&mut cache, &mut budget, address).unwrap(),
+            owner
+        );
+    }
+}

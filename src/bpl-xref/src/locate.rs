@@ -266,6 +266,19 @@ struct Seen {
     fact: Fact,
 }
 
+fn unseen() -> Seen {
+    Seen {
+        start: FunctionStart {
+            va: Va(0),
+            evidence: StartEvidence::empty(),
+            boundary: false,
+        },
+        via: None,
+        reliability: Reliability::Unreliable,
+        fact: Fact::Pending,
+    }
+}
+
 /// What a batch learned about one distinct address.
 #[derive(Clone, Copy, Debug)]
 struct Planned {
@@ -490,8 +503,14 @@ impl<'a> Locator<'a> {
         budget: &mut CfgBudget<'_>,
         va: Va,
     ) -> std::result::Result<DecodedAt, CfgError> {
-        let mut answers = self.decoded_at_many(cache, budget, &[va])?;
-        answers.pop().ok_or(CfgError::Internal("missing answer"))
+        match self.decoded_at_many(cache, budget, &[va]) {
+            Ok(mut answers) => answers.pop().ok_or(CfgError::Internal("missing answer")),
+            Err(CfgError::Exhausted(resource)) => Ok(match self.place(va) {
+                place if place.is_backed_code() => DecodedAt::Budget(Exhaustion::Cfg(resource)),
+                place => DecodedAt::NotCode(place),
+            }),
+            Err(error) => Err(error),
+        }
     }
 
     /// Answers `decoded_at` for every address of `vas`, in the same order.
@@ -501,7 +520,8 @@ impl<'a> Locator<'a> {
     /// and each block is decoded once per flow for all the addresses it
     /// covers. The working memory of the batch is reserved before it starts,
     /// and a batch whose working memory does not fit fails with
-    /// `CfgError::Exhausted`.
+    /// `CfgError::Exhausted` without answers. When the sorting work does not
+    /// fit, every code address is answered `Budget`.
     pub fn decoded_at_many(
         &self,
         cache: &mut FlowCache,
@@ -527,11 +547,34 @@ impl<'a> Locator<'a> {
         budget: &mut CfgBudget<'_>,
         va: Va,
     ) -> std::result::Result<Owner, CfgError> {
-        let (planned, _) = self.observe(cache, budget, &[va])?;
-        planned
-            .first()
-            .map(decide_owner)
-            .ok_or(CfgError::Internal("missing answer"))
+        match self.owner_of_many(cache, budget, &[va]) {
+            Ok(mut answers) => answers.pop().ok_or(CfgError::Internal("missing answer")),
+            Err(CfgError::Exhausted(resource)) => Ok(match self.place(va) {
+                place if place.is_backed_code() => Owner::Budget(Exhaustion::Cfg(resource)),
+                place => Owner::NotCode(place),
+            }),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Answers `owner_of` for every address of `vas`, in the same order, with
+    /// the batch behavior of `decoded_at_many`.
+    pub fn owner_of_many(
+        &self,
+        cache: &mut FlowCache,
+        budget: &mut CfgBudget<'_>,
+        vas: &[Va],
+    ) -> std::result::Result<Vec<Owner>, CfgError> {
+        let output = (vas.len() as u64).saturating_mul(size_of::<Owner>() as u64);
+        budget.reserve_temp(output)?;
+        let result = self.observe(cache, budget, vas).map(|(planned, slots)| {
+            slots
+                .iter()
+                .map(|&slot| decide_owner(&planned[slot as usize]))
+                .collect()
+        });
+        budget.release_temp(output);
+        result
     }
 
     /// The place, owner and surrounding exports of `va`.
@@ -606,7 +649,27 @@ impl<'a> Locator<'a> {
             return Err(CfgError::Exhausted(CfgResource::TempMemory));
         }
         let levels = u64::from(vas.len().max(1).ilog2() + 1);
-        budget.charge_work((vas.len() as u64).saturating_mul(levels), WorkKind::Query)?;
+        if let Err(stop) =
+            budget.charge_work((vas.len() as u64).saturating_mul(levels), WorkKind::Query)
+        {
+            // Without the sorting work, every address is placed on its own
+            // and no code address goes further.
+            let refused = Some(Exhaustion::Cfg(stop.resource()));
+            let planned = vas
+                .iter()
+                .map(|&va| {
+                    let place = self.place(va);
+                    Planned {
+                        va,
+                        place,
+                        refused: place.is_backed_code().then_some(refused).flatten(),
+                        count: 0,
+                        seen: [unseen(); MAX_CANDIDATES],
+                    }
+                })
+                .collect();
+            return Ok((planned, (0..vas.len() as u32).collect()));
+        }
         let mut order: Vec<usize> = (0..vas.len()).collect();
         order.sort_by_key(|&at| vas[at].0);
         let mut planned: Vec<Planned> = Vec::with_capacity(vas.len());
@@ -619,16 +682,7 @@ impl<'a> Locator<'a> {
                     place: Place::OutsideImage,
                     refused: None,
                     count: 0,
-                    seen: [Seen {
-                        start: FunctionStart {
-                            va: Va(0),
-                            evidence: StartEvidence::empty(),
-                            boundary: false,
-                        },
-                        via: None,
-                        reliability: Reliability::Unreliable,
-                        fact: Fact::Pending,
-                    }; MAX_CANDIDATES],
+                    seen: [unseen(); MAX_CANDIDATES],
                 });
             }
             slots[at] = (planned.len() - 1) as u32;
