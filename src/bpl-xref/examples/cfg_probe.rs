@@ -1,23 +1,29 @@
 //! Internal CFG probe. Not a public command.
 //!
-//! `build FILE [LIMIT]` builds flows from metadata starts through the cache and
-//! prints one JSON line per flow plus a session summary. `alternate FILE
-//! [FLOWS] [ROUNDS]` repeatedly queries the same flows to separate distinct
-//! flows from cache reconstructions.
+//! `build FILE [LIMIT]` builds metadata flows through the cache and prints one
+//! JSON line per flow plus a session summary. `alternate FILE [FLOWS] [ROUNDS]`
+//! repeats the same flows to expose cache reconstructions. `dump FILE
+//! START,START,...` prints detailed blocks, edges, calls, unresolved targets
+//! and instruction boundaries for differential comparison.
 
 use std::env;
 use std::path::Path;
 use std::time::Instant;
 
-use bpl_xref::cfg::{CfgBudget, CfgLimits, FlowCache, FlowOptions};
+use bpl_xref::cfg::{CfgBudget, CfgLimits, FlowCache, FlowOptions, FlowStatus, WorkKind};
 use bpl_xref::code_index::CodeIndex;
+use bpl_xref::x86::Decoder;
 use bpl_xref::{Budget, ClassIndex, ExportTable, ImageBytes, ImportTable, PeView, Va};
+
+fn json_string(value: &str) -> String {
+    value.replace('\\', "\\\\").replace('"', "\\\"")
+}
 
 fn main() {
     let mut args = env::args().skip(1);
     let mode = args.next().unwrap_or_else(|| "build".to_owned());
     let path = args.next().unwrap_or_else(|| {
-        eprintln!("usage: cfg_probe build|alternate FILE [COUNT] [ROUNDS]");
+        eprintln!("usage: cfg_probe build|alternate|dump FILE [COUNT] [ROUNDS]");
         std::process::exit(2);
     });
     let count: usize = args
@@ -44,6 +50,118 @@ fn main() {
     let imports = ImportTable::parse(&image, &mut budget).unwrap();
     let classes = ClassIndex::discover(&image, &mut budget).unwrap();
     let index = CodeIndex::build(&image, &exports, &imports, &classes, &mut budget).unwrap();
+    let cfg_limits = CfgLimits::for_budget(&budget, u64::from(image.image_size()));
+    let mut cfg = CfgBudget::new(&mut budget, cfg_limits);
+    let mut cache = FlowCache::new();
+    let started = Instant::now();
+    if mode == "dump" {
+        let requested = env::args()
+            .nth(4)
+            .map(|list| {
+                list.split(',')
+                    .filter_map(|item| u64::from_str_radix(item.trim_start_matches("0x"), 16).ok())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let starts: Vec<Va> = if requested.is_empty() {
+            index
+                .metadata_starts()
+                .take(count)
+                .map(|start| start.va)
+                .collect()
+        } else {
+            requested.into_iter().map(Va).collect()
+        };
+        for start in starts {
+            let flow = cache
+                .get(
+                    &image,
+                    &index,
+                    &imports,
+                    start,
+                    FlowOptions::default(),
+                    &mut cfg,
+                )
+                .unwrap();
+            let status = format!("{:?}", flow.status);
+            let mut blocks = Vec::new();
+            let mut instructions = Vec::new();
+            for block in &flow.blocks {
+                let first = block.edge_first as usize;
+                let end = first + usize::from(block.edge_count);
+                let edges: Vec<String> = flow.edges[first..end]
+                    .iter()
+                    .map(|edge| {
+                        format!(
+                            "{{\"target\":{},\"kind\":{},\"condition\":{}}}",
+                            edge.target_rva, edge.kind, edge.condition
+                        )
+                    })
+                    .collect();
+                blocks.push(format!(
+                    "{{\"start\":{},\"len\":{},\"instructions\":{},\"edges\":[{}]}}",
+                    block.start_rva,
+                    block.len,
+                    block.instruction_count,
+                    edges.join(",")
+                ));
+                let mut detail_budget = Budget::default();
+                let mut decoder = Decoder::new(&image, &mut detail_budget).unwrap();
+                let mut pc = block.start_rva;
+                let block_end = block.start_rva + u32::from(block.len);
+                while pc < block_end {
+                    let va = Va(image.image_base().0 + u64::from(pc));
+                    match decoder.decode(va, &mut detail_budget) {
+                        Ok(instruction) => {
+                            instructions.push(format!(
+                                "{{\"address\":{},\"length\":{}}}",
+                                pc, instruction.len
+                            ));
+                            pc += u32::from(instruction.len);
+                        }
+                        Err(_) => break,
+                    }
+                }
+            }
+            let calls: Vec<String> = flow
+                .calls
+                .iter()
+                .map(|call| {
+                    format!(
+                        "{{\"site\":{},\"target\":{},\"kind\":\"{:?}\"}}",
+                        call.site_rva,
+                        call.target()
+                            .map_or_else(|| "null".to_owned(), |value| value.to_string()),
+                        call.kind
+                    )
+                })
+                .collect();
+            let unresolved: Vec<String> = flow
+                .unresolved
+                .iter()
+                .map(|edge| {
+                    format!(
+                        "{{\"site\":{},\"target\":{},\"reason\":\"{:?}\"}}",
+                        edge.site_rva,
+                        edge.target()
+                            .map_or_else(|| "null".to_owned(), |value| value.to_string()),
+                        edge.reason
+                    )
+                })
+                .collect();
+            println!(
+                "{{\"start\":{},\"status\":\"{}\",\"blocks\":[{}],\"instructions\":[{}],\"calls\":[{}],\"unresolved\":[{}],\"live_bytes\":{}}}",
+                start.0,
+                status,
+                blocks.join(","),
+                instructions.join(","),
+                calls.join(","),
+                unresolved.join(","),
+                flow.live_bytes
+            );
+        }
+        return;
+    }
     let mut starts: Vec<Va> = index
         .metadata_starts()
         .map(|start| start.va)
@@ -57,10 +175,6 @@ fn main() {
             .map(|start| start.va)
             .collect();
     }
-    let cfg_limits = CfgLimits::for_budget(&budget, u64::from(image.image_size()));
-    let mut cfg = CfgBudget::new(&mut budget, cfg_limits);
-    let mut cache = FlowCache::new();
-    let started = Instant::now();
     if mode == "alternate" {
         for round in 0..rounds {
             for &start in &starts {
@@ -113,17 +227,20 @@ fn main() {
         }
     }
     let elapsed = started.elapsed();
+    let stats = cfg.stats();
     println!(
         concat!(
             "{{\"file\":\"{}\",\"mode\":\"{}\",\"flows\":{},\"elapsed_ms\":{:.3},",
             "\"cache_entries\":{},\"hits\":{},\"misses\":{},\"evictions\":{},",
             "\"reconstructions\":{},\"uncached\":{},",
             "\"session_work\":{},\"redecode_work\":{},\"live_bytes\":{},",
-            "\"peak_live_bytes\":{},\"cumulative_bytes\":{},\"limits\":{{",
+            "\"retained_bytes\":{},\"temp_bytes\":{},\"peak_live_bytes\":{},\"cumulative_bytes\":{},",
+            "\"construction_work\":{},\"query_work\":{},\"limits\":{{",
             "\"session_work\":{},\"flow_work\":{},\"cache_live_bytes\":{},",
+            "\"temp_live_bytes\":{},\"total_live_bytes\":{},",
             "\"single_flow_bytes\":{},\"redecode_work\":{}}}}}"
         ),
-        path.display(),
+        json_string(&path.display().to_string()),
         mode,
         starts.len(),
         elapsed.as_secs_f64() * 1000.0,
@@ -136,12 +253,20 @@ fn main() {
         cfg.session_work(),
         cfg.redecode_work(),
         cfg.live_bytes(),
+        cfg.retained_bytes(),
+        cfg.temp_bytes(),
         cfg.peak_live_bytes(),
         cfg.cumulative_bytes(),
+        stats.construction_work,
+        stats.query_work,
         cfg.limits.session_work,
         cfg.limits.flow_work,
         cfg.limits.cache_live_bytes,
+        cfg.limits.temp_live_bytes,
+        cfg.limits.total_live_bytes,
         cfg.limits.single_flow_bytes,
         cfg.limits.redecode_work,
     );
+    let _ = FlowStatus::Complete;
+    let _ = WorkKind::InitialDecode;
 }
