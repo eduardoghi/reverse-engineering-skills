@@ -466,7 +466,9 @@ inherits the work of the previous build nor consumes the quota of the next. A
 `Complete` flow is reusable. Partial flows are returned through the scratch slot
 and are not inserted. Eviction does not try to finish a partial flow in place.
 The reference returned by `FlowCache::get` borrows the cache, so a consumer
-cannot retain a flow across eviction. Counters record hits, misses, evictions,
+cannot retain a flow across eviction. It does not borrow the budget, so a
+consumer can hold the flow and charge more work, such as re-decoding one of its
+blocks, to the same `CfgBudget`. Counters record hits, misses, evictions,
 reconstructions, uncached results and refused queries.
 
 A cache binds to the first `CfgBudget` session that uses it. Queries and clear
