@@ -1,7 +1,12 @@
 //! CFG budget accounting, subordinate to the session [`Budget`].
 
+use std::cell::RefCell;
+use std::rc::Rc;
+
 use super::*;
-use crate::{Budget, Error};
+use crate::code_index::CodeIndex;
+use crate::symbols::ImportTable;
+use crate::{Budget, Error, PeView};
 
 /// Total CFG work and memory ceilings. These are children of the session
 /// [`Budget`], never independent global limits.
@@ -10,6 +15,8 @@ pub struct CfgLimits {
     pub session_work: u64,
     pub flow_work: u64,
     pub cache_live_bytes: u64,
+    pub temp_live_bytes: u64,
+    pub total_live_bytes: u64,
     pub single_flow_bytes: u64,
     pub redecode_work: u64,
 }
@@ -20,13 +27,17 @@ impl CfgLimits {
         let remaining_memory = parent.remaining_memory();
         let session_work =
             remaining_work.min(executable_bytes.saturating_mul(8).clamp(4 << 20, 256 << 20));
-        let cache_live_bytes = remaining_memory.min(64 << 20) / 2;
+        let total_live_bytes = remaining_memory.min(64 << 20);
+        let cache_live_bytes = total_live_bytes / 2;
+        let temp_live_bytes = total_live_bytes - cache_live_bytes;
         let single_flow_bytes = cache_live_bytes.min(16 << 20);
         let redecode_work = (session_work / 2).min(32 << 20);
         Self {
             session_work,
             flow_work: session_work.min(8 << 20),
             cache_live_bytes,
+            temp_live_bytes,
+            total_live_bytes,
             single_flow_bytes,
             redecode_work,
         }
@@ -39,6 +50,8 @@ impl Default for CfgLimits {
             session_work: 8 << 20,
             flow_work: 8 << 20,
             cache_live_bytes: 64 << 20,
+            temp_live_bytes: 64 << 20,
+            total_live_bytes: 128 << 20,
             single_flow_bytes: 16 << 20,
             redecode_work: 4 << 20,
         }
@@ -56,6 +69,7 @@ pub enum CfgResource {
     Blocks,
     Edges,
     Span,
+    SingleFlow,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -102,11 +116,8 @@ pub struct CfgStats {
     pub query_work: u64,
 }
 
-/// Session-local child budget. Decoder work is observed from the parent after
-/// the call; CFG-owned work is charged to the parent before the operation.
-pub struct CfgBudget<'a> {
-    parent: &'a mut Budget,
-    pub limits: CfgLimits,
+#[derive(Debug, Default)]
+struct Shared {
     session_work: u64,
     flow_work: u64,
     redecode_work: u64,
@@ -114,8 +125,18 @@ pub struct CfgBudget<'a> {
     peak_live_bytes: u64,
     cumulative_bytes: u64,
     temp_bytes: u64,
-    cache_bytes: u64,
-    pub stats: CfgStats,
+    retained_bytes: u64,
+    reserved_work: u64,
+    reserved_temp: u64,
+    stats: CfgStats,
+}
+
+/// Session-local child budget. Decoder work is observed from the parent after
+/// the call; CFG-owned work is charged to the parent before the operation.
+pub struct CfgBudget<'a> {
+    parent: &'a mut Budget,
+    pub limits: CfgLimits,
+    shared: Rc<RefCell<Shared>>,
 }
 
 impl<'a> CfgBudget<'a> {
@@ -123,15 +144,7 @@ impl<'a> CfgBudget<'a> {
         Self {
             parent,
             limits,
-            session_work: 0,
-            flow_work: 0,
-            redecode_work: 0,
-            live_bytes: 0,
-            peak_live_bytes: 0,
-            cumulative_bytes: 0,
-            temp_bytes: 0,
-            cache_bytes: 0,
-            stats: CfgStats::default(),
+            shared: Rc::new(RefCell::new(Shared::default())),
         }
     }
 
@@ -143,40 +156,79 @@ impl<'a> CfgBudget<'a> {
         self.parent.used().work
     }
 
+    pub fn parent_used_memory(&self) -> u64 {
+        self.parent.used().memory_bytes
+    }
+
     pub fn session_work(&self) -> u64 {
-        self.session_work
+        self.shared.borrow().session_work
     }
 
     pub fn flow_work(&self) -> u64 {
-        self.flow_work
+        self.shared.borrow().flow_work
     }
 
     pub fn redecode_work(&self) -> u64 {
-        self.redecode_work
+        self.shared.borrow().redecode_work
     }
 
     pub fn live_bytes(&self) -> u64 {
-        self.live_bytes
+        self.shared.borrow().live_bytes
+    }
+
+    pub fn temp_bytes(&self) -> u64 {
+        self.shared.borrow().temp_bytes
+    }
+
+    pub fn retained_bytes(&self) -> u64 {
+        self.shared.borrow().retained_bytes
     }
 
     pub fn peak_live_bytes(&self) -> u64 {
-        self.peak_live_bytes
+        self.shared.borrow().peak_live_bytes
     }
 
     pub fn cumulative_bytes(&self) -> u64 {
-        self.cumulative_bytes
+        self.shared.borrow().cumulative_bytes
+    }
+
+    pub fn stats(&self) -> CfgStats {
+        self.shared.borrow().stats
     }
 
     pub fn reset_flow_work(&mut self) {
-        self.flow_work = 0;
+        let mut shared = self.shared.borrow_mut();
+        shared.flow_work = 0;
+        shared.reserved_work = 0;
+        shared.reserved_temp = 0;
     }
 
-    fn touch_live(&mut self) {
-        self.peak_live_bytes = self.peak_live_bytes.max(self.live_bytes);
+    /// Work and temporary bytes kept aside so finishing blocks and edges can
+    /// always run after decoding stops on a quota.
+    pub fn set_finish_reserve(&mut self, work: u64, temp: u64) {
+        let mut shared = self.shared.borrow_mut();
+        shared.reserved_work = work;
+        shared.reserved_temp = temp;
     }
 
-    pub fn ensure_decode_budget(&self) -> Result<(), CfgStop> {
-        self.check_work(DECODE_WORK, WorkKind::InitialDecode)
+    pub fn clear_finish_reserve(&mut self) {
+        let mut shared = self.shared.borrow_mut();
+        shared.reserved_work = 0;
+        shared.reserved_temp = 0;
+    }
+
+    fn touch_live(shared: &mut Shared) {
+        shared.peak_live_bytes = shared.peak_live_bytes.max(shared.live_bytes);
+    }
+
+    pub fn ensure_decode_budget(&self, kind: WorkKind) -> Result<(), CfgStop> {
+        let shared = self.shared.borrow();
+        let reserve = if matches!(kind, WorkKind::InitialDecode | WorkKind::Reconstruction) {
+            shared.reserved_work
+        } else {
+            0
+        };
+        self.check_work(&shared, DECODE_WORK, kind, reserve)
     }
 
     pub fn observe_decoder_work(&mut self, before: u64, kind: WorkKind) -> Result<(), CfgStop> {
@@ -185,23 +237,62 @@ impl<'a> CfgBudget<'a> {
         self.record_work(units, kind)
     }
 
+    /// The decoder charges its factory directly to the parent. Mirror that
+    /// charge in temporary accounting without charging the parent twice.
+    pub fn observe_parent_memory(&mut self, before: u64) {
+        let after = self.parent.used().memory_bytes;
+        let delta = after.saturating_sub(before);
+        if delta > 0 {
+            let mut shared = self.shared.borrow_mut();
+            shared.temp_bytes = shared.temp_bytes.saturating_add(delta);
+            shared.cumulative_bytes = shared.cumulative_bytes.saturating_add(delta);
+            shared.live_bytes = shared.temp_bytes.saturating_add(shared.retained_bytes);
+            Self::touch_live(&mut shared);
+        }
+    }
+
     pub fn charge_work(&mut self, units: u64, kind: WorkKind) -> Result<(), CfgStop> {
-        self.check_work(units, kind)?;
+        {
+            let shared = self.shared.borrow();
+            self.check_work(&shared, units, kind, 0)?;
+        }
         self.parent.work(units).map_err(CfgStop::Budget)?;
         self.record_work(units, kind)
     }
 
-    fn check_work(&self, units: u64, kind: WorkKind) -> Result<(), CfgStop> {
-        if units > self.limits.flow_work.saturating_sub(self.flow_work) {
+    fn check_work(
+        &self,
+        shared: &Shared,
+        units: u64,
+        kind: WorkKind,
+        reserve: u64,
+    ) -> Result<(), CfgStop> {
+        if units
+            > self
+                .limits
+                .flow_work
+                .saturating_sub(shared.flow_work)
+                .saturating_sub(reserve)
+        {
             return Err(CfgStop::Resource(CfgResource::FlowWork));
         }
-        if units > self.limits.session_work.saturating_sub(self.session_work) {
+        if units
+            > self
+                .limits
+                .session_work
+                .saturating_sub(shared.session_work)
+                .saturating_sub(reserve)
+        {
             return Err(CfgStop::Resource(CfgResource::SessionWork));
         }
         if matches!(
             kind,
             WorkKind::Reconstruction | WorkKind::BoundaryQuery | WorkKind::SemanticRedecode
-        ) && units > self.limits.redecode_work.saturating_sub(self.redecode_work)
+        ) && units
+            > self
+                .limits
+                .redecode_work
+                .saturating_sub(shared.redecode_work)
         {
             return Err(CfgStop::Resource(CfgResource::Redecode));
         }
@@ -209,73 +300,182 @@ impl<'a> CfgBudget<'a> {
     }
 
     fn record_work(&mut self, units: u64, kind: WorkKind) -> Result<(), CfgStop> {
-        self.session_work = self.session_work.saturating_add(units);
-        self.flow_work = self.flow_work.saturating_add(units);
+        let mut shared = self.shared.borrow_mut();
+        shared.session_work = shared.session_work.saturating_add(units);
+        shared.flow_work = shared.flow_work.saturating_add(units);
         if matches!(
             kind,
             WorkKind::Reconstruction | WorkKind::BoundaryQuery | WorkKind::SemanticRedecode
         ) {
-            self.redecode_work = self.redecode_work.saturating_add(units);
+            shared.redecode_work = shared.redecode_work.saturating_add(units);
         }
         match kind {
-            WorkKind::InitialDecode => self.stats.initial_decodes += 1,
-            WorkKind::Reconstruction => self.stats.reconstructions += 1,
-            WorkKind::BoundaryQuery => self.stats.boundary_queries += 1,
-            WorkKind::SemanticRedecode => self.stats.semantic_redecodes += 1,
-            WorkKind::Query => self.stats.query_work += units,
-            WorkKind::Construction => self.stats.construction_work += units,
+            WorkKind::InitialDecode => shared.stats.initial_decodes += 1,
+            WorkKind::Reconstruction => shared.stats.reconstructions += 1,
+            WorkKind::BoundaryQuery => shared.stats.boundary_queries += 1,
+            WorkKind::SemanticRedecode => shared.stats.semantic_redecodes += 1,
+            WorkKind::Query => shared.stats.query_work += units,
+            WorkKind::Construction => shared.stats.construction_work += units,
         }
-        if self.session_work > self.limits.session_work {
+        if shared.session_work > self.limits.session_work {
             return Err(CfgStop::Resource(CfgResource::SessionWork));
         }
-        if self.flow_work > self.limits.flow_work {
+        if shared.flow_work > self.limits.flow_work {
             return Err(CfgStop::Resource(CfgResource::FlowWork));
         }
-        if self.redecode_work > self.limits.redecode_work {
+        if shared.redecode_work > self.limits.redecode_work {
             return Err(CfgStop::Resource(CfgResource::Redecode));
         }
         Ok(())
     }
 
     pub fn reserve_temp(&mut self, bytes: u64) -> Result<(), CfgStop> {
+        if bytes > u64::from(u32::MAX) {
+            return Err(CfgStop::Resource(CfgResource::LiveMemory));
+        }
+        {
+            let shared = self.shared.borrow();
+            let temp_limit = self
+                .limits
+                .temp_live_bytes
+                .saturating_sub(shared.reserved_temp);
+            if bytes > temp_limit.saturating_sub(shared.temp_bytes) {
+                return Err(CfgStop::Resource(CfgResource::LiveMemory));
+            }
+        }
         self.reserve_bytes(bytes, true)
     }
 
     pub fn release_temp(&mut self, bytes: u64) {
-        self.temp_bytes = self.temp_bytes.saturating_sub(bytes);
-        self.live_bytes = self.live_bytes.saturating_sub(bytes);
+        let mut shared = self.shared.borrow_mut();
+        let bytes = bytes.min(shared.temp_bytes);
+        shared.temp_bytes -= bytes;
+        shared.live_bytes = shared.live_bytes.saturating_sub(bytes);
     }
 
-    pub fn reserve_cache(&mut self, bytes: u64) -> Result<(), CfgStop> {
-        if bytes
-            > self
-                .limits
-                .cache_live_bytes
-                .saturating_sub(self.cache_bytes)
+    /// Reserve memory whose lifetime outlives construction. It is capped by
+    /// the retained-memory limit and by the total live-memory limit.
+    pub fn reserve_retained(&mut self, bytes: u64) -> Result<(), CfgStop> {
+        if bytes > u64::from(u32::MAX) {
+            return Err(CfgStop::Resource(CfgResource::LiveMemory));
+        }
         {
-            return Err(CfgStop::Resource(CfgResource::CacheMemory));
+            let shared = self.shared.borrow();
+            if bytes
+                > self
+                    .limits
+                    .cache_live_bytes
+                    .saturating_sub(shared.retained_bytes)
+            {
+                return Err(CfgStop::Resource(CfgResource::CacheMemory));
+            }
         }
         self.reserve_bytes(bytes, false)
     }
 
-    pub fn release_cache(&mut self, bytes: u64) {
-        self.cache_bytes = self.cache_bytes.saturating_sub(bytes);
-        self.live_bytes = self.live_bytes.saturating_sub(bytes);
+    pub fn release_retained(&mut self, bytes: u64) {
+        Self::release_retained_shared(&self.shared, bytes);
+    }
+
+    fn release_retained_shared(shared: &Rc<RefCell<Shared>>, bytes: u64) {
+        let mut shared = shared.borrow_mut();
+        let bytes = bytes.min(shared.retained_bytes);
+        shared.retained_bytes -= bytes;
+        shared.live_bytes = shared.live_bytes.saturating_sub(bytes);
+    }
+
+    /// Move accounted temporary memory to retained memory without charging
+    /// the parent again or lowering live bytes.
+    pub fn transfer_temp_to_retained(&mut self, bytes: u64) -> Result<(), CfgStop> {
+        let mut shared = self.shared.borrow_mut();
+        if bytes > shared.temp_bytes {
+            return Err(CfgStop::Resource(CfgResource::LiveMemory));
+        }
+        if bytes
+            > self
+                .limits
+                .cache_live_bytes
+                .saturating_sub(shared.retained_bytes)
+        {
+            return Err(CfgStop::Resource(CfgResource::CacheMemory));
+        }
+        shared.temp_bytes -= bytes;
+        shared.retained_bytes += bytes;
+        Self::touch_live(&mut shared);
+        Ok(())
     }
 
     fn reserve_bytes(&mut self, bytes: u64, temp: bool) -> Result<(), CfgStop> {
-        if bytes > u64::from(u32::MAX) {
-            return Err(CfgStop::Resource(CfgResource::LiveMemory));
+        {
+            let shared = self.shared.borrow();
+            if bytes
+                > self
+                    .limits
+                    .total_live_bytes
+                    .saturating_sub(shared.live_bytes)
+            {
+                return Err(CfgStop::Resource(CfgResource::LiveMemory));
+            }
         }
         self.parent.reserve(bytes).map_err(CfgStop::Budget)?;
-        self.cumulative_bytes = self.cumulative_bytes.saturating_add(bytes);
+        let mut shared = self.shared.borrow_mut();
+        shared.cumulative_bytes = shared.cumulative_bytes.saturating_add(bytes);
         if temp {
-            self.temp_bytes = self.temp_bytes.saturating_add(bytes);
+            shared.temp_bytes = shared.temp_bytes.saturating_add(bytes);
         } else {
-            self.cache_bytes = self.cache_bytes.saturating_add(bytes);
+            shared.retained_bytes = shared.retained_bytes.saturating_add(bytes);
         }
-        self.live_bytes = self.temp_bytes.saturating_add(self.cache_bytes);
-        self.touch_live();
+        shared.live_bytes = shared.temp_bytes.saturating_add(shared.retained_bytes);
+        Self::touch_live(&mut shared);
         Ok(())
+    }
+}
+
+/// Owned flow that keeps its retained memory accounted until it is dropped.
+pub struct FlowLease {
+    flow: Flow,
+    shared: Rc<RefCell<Shared>>,
+}
+
+impl FlowLease {
+    fn new(flow: Flow, shared: Rc<RefCell<Shared>>) -> Self {
+        Self { flow, shared }
+    }
+}
+
+impl std::ops::Deref for FlowLease {
+    type Target = Flow;
+
+    fn deref(&self) -> &Flow {
+        &self.flow
+    }
+}
+
+impl std::ops::DerefMut for FlowLease {
+    fn deref_mut(&mut self) -> &mut Flow {
+        &mut self.flow
+    }
+}
+
+impl Drop for FlowLease {
+    fn drop(&mut self) {
+        CfgBudget::release_retained_shared(&self.shared, self.flow.live_bytes);
+    }
+}
+
+impl<'a> CfgBudget<'a> {
+    /// Build an owned flow whose retained memory is released only when the
+    /// returned lease is dropped.
+    pub fn build_flow(
+        &mut self,
+        image: &PeView<'_>,
+        index: &CodeIndex<'_>,
+        imports: &ImportTable<'_>,
+        start: Va,
+        options: FlowOptions,
+        kind: WorkKind,
+    ) -> Result<FlowLease, CfgError> {
+        let flow = build::build_flow_accounted(image, index, imports, start, options, self, kind)?;
+        Ok(FlowLease::new(flow, Rc::clone(&self.shared)))
     }
 }
