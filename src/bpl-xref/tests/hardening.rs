@@ -179,15 +179,17 @@ fn oversized_forwarder_ordinal_is_recoverable() {
 #[test]
 fn overlapping_import_slots_keep_valid_records_and_partial_state() {
     let mut rdata = vec![0u8; 0x200];
-    for (index, name) in [0x2100u32, 0x2110].into_iter().enumerate() {
+    for (index, name, lookup) in [(0usize, 0x2100u32, 0x2080u32), (1, 0x2110, 0x2088)] {
         let offset = index * 20;
-        put32(&mut rdata, offset, 0x2080);
+        put32(&mut rdata, offset, lookup);
         put32(&mut rdata, offset + 12, name);
         put32(&mut rdata, offset + 16, 0x2090);
     }
     put32(&mut rdata, 0x80, 0x20c0);
+    put32(&mut rdata, 0x88, 0x20c8);
     put32(&mut rdata, 0x90, 0x20c0);
     rdata[0xc2..0xc6].copy_from_slice(b"Foo\0");
+    rdata[0xca..0xce].copy_from_slice(b"Bar\0");
     rdata[0x100..0x108].copy_from_slice(b"A.dll\0\0\0");
     rdata[0x110..0x118].copy_from_slice(b"B.dll\0\0\0");
     let data = image(
@@ -218,7 +220,148 @@ fn overlapping_import_slots_keep_valid_records_and_partial_state() {
     // Both validated records remain visible; the ambiguous slot lookup keeps
     // one deterministic entry and the table is marked Partial.
     assert_eq!(imports.entries().count(), 2);
-    assert!(imports.by_slot(bpl_xref::Rva(0x2090)).is_some());
+    assert!(imports.by_slot(bpl_xref::Rva(0x2090)).is_none());
+    assert_eq!(
+        imports.slot_at(bpl_xref::Rva(0x2090)),
+        bpl_xref::ImportSlot::Ambiguous
+    );
+    let targets: Vec<_> = imports
+        .slot_entries(bpl_xref::Rva(0x2090))
+        .map(|(_, import)| import.target)
+        .collect();
+    assert_eq!(targets.len(), 2);
+    assert_ne!(targets[0], targets[1]);
+    assert_eq!(
+        bpl_xref::method_target(
+            &view,
+            &imports,
+            bpl_xref::Va(BASE as u64 + 0x2090),
+            &mut budget
+        )
+        .unwrap(),
+        bpl_xref::MethodTarget::ImportSlot
+    );
+}
+
+#[test]
+fn partial_import_overlap_is_ambiguous() {
+    let mut rdata = vec![0u8; 0x200];
+    put32(&mut rdata, 0, 0x2080);
+    put32(&mut rdata, 12, 0x2100);
+    put32(&mut rdata, 16, 0x2090);
+    put32(&mut rdata, 20, 0x2088);
+    put32(&mut rdata, 32, 0x2110);
+    put32(&mut rdata, 36, 0x2092);
+    put32(&mut rdata, 0x80, 0x20c0);
+    put32(&mut rdata, 0x88, 0x20c8);
+    put32(&mut rdata, 0x90, 0x20c0);
+    put32(&mut rdata, 0x92, 0x20c8);
+    rdata[0xc2..0xc6].copy_from_slice(b"Foo\0");
+    rdata[0xca..0xce].copy_from_slice(b"Bar\0");
+    rdata[0x100..0x108].copy_from_slice(b"A.dll\0\0\0");
+    rdata[0x110..0x118].copy_from_slice(b"B.dll\0\0\0");
+    let data = image(
+        &[
+            text(),
+            Sec {
+                name: ".rdata",
+                rva: 0x2000,
+                vsize: 0x200,
+                raw: rdata,
+                flags: 0x4000_0040,
+                ptr: Some(0x600),
+            },
+        ],
+        0x3000,
+        &[(1, 0x2000, 0x2c)],
+    );
+    let (data, mut budget) = parses_without_error(&data);
+    let view = PeView::parse(&data, &mut budget).unwrap();
+    let imports = ImportTable::parse(&view, &mut budget).unwrap();
+    assert!(matches!(
+        imports.slot_at(bpl_xref::Rva(0x2090)),
+        bpl_xref::ImportSlot::Unambiguous(_, _)
+    ));
+    assert_eq!(
+        imports.slot_at(bpl_xref::Rva(0x2092)),
+        bpl_xref::ImportSlot::Ambiguous
+    );
+    assert!(matches!(
+        imports.slot_at(bpl_xref::Rva(0x2091)),
+        bpl_xref::ImportSlot::Unambiguous(_, _)
+    ));
+    assert!(matches!(
+        imports.slot_at(bpl_xref::Rva(0x2094)),
+        bpl_xref::ImportSlot::Unambiguous(_, _)
+    ));
+}
+
+#[test]
+fn identical_import_entries_are_still_ambiguous() {
+    let mut rdata = vec![0u8; 0x200];
+    for index in 0..2 {
+        let offset = index * 20;
+        put32(&mut rdata, offset, 0x2080);
+        put32(&mut rdata, offset + 12, 0x2100 + index as u32 * 0x10);
+        put32(&mut rdata, offset + 16, 0x2090);
+    }
+    put32(&mut rdata, 0x80, 0x20c0);
+    put32(&mut rdata, 0x90, 0x20c0);
+    rdata[0xc2..0xc6].copy_from_slice(b"Foo\0");
+    rdata[0x100..0x108].copy_from_slice(b"A.dll\0\0\0");
+    rdata[0x110..0x118].copy_from_slice(b"B.dll\0\0\0");
+    let data = image(
+        &[
+            text(),
+            Sec {
+                name: ".rdata",
+                rva: 0x2000,
+                vsize: 0x200,
+                raw: rdata,
+                flags: 0x4000_0040,
+                ptr: Some(0x600),
+            },
+        ],
+        0x3000,
+        &[(1, 0x2000, 0x28)],
+    );
+    let (data, mut budget) = parses_without_error(&data);
+    let view = PeView::parse(&data, &mut budget).unwrap();
+    let imports = ImportTable::parse(&view, &mut budget).unwrap();
+    assert_eq!(
+        imports.slot_at(bpl_xref::Rva(0x2090)),
+        bpl_xref::ImportSlot::Ambiguous
+    );
+    assert_eq!(imports.slot_entries(bpl_xref::Rva(0x2090)).count(), 2);
+}
+
+#[test]
+fn export_ordinal_range_overflow_is_recoverable() {
+    let mut rdata = vec![0u8; 0x200];
+    put32(&mut rdata, 16, 0xffff_fff0);
+    put32(&mut rdata, 20, 0x20);
+    put32(&mut rdata, 24, 0);
+    put32(&mut rdata, 28, 0x2040);
+    let data = image(
+        &[
+            text(),
+            Sec {
+                name: ".rdata",
+                rva: 0x2000,
+                vsize: 0x200,
+                raw: rdata,
+                flags: 0x4000_0040,
+                ptr: Some(0x600),
+            },
+        ],
+        0x3000,
+        &[(0, 0x2000, 0x100)],
+    );
+    let (data, mut budget) = parses_without_error(&data);
+    let view = PeView::parse(&data, &mut budget).unwrap();
+    let exports = ExportTable::parse(&view, &mut budget).unwrap();
+    assert_ne!(exports.status().state(), TableState::Complete);
+    assert_eq!(exports.slot_count(), 0x20);
 }
 
 #[test]
@@ -265,8 +408,10 @@ fn code_index_propagates_partial_import_state() {
         put32(&mut rdata, offset + 16, 0x2090);
     }
     put32(&mut rdata, 0x80, 0x20c0);
+    put32(&mut rdata, 0x88, 0x20c8);
     put32(&mut rdata, 0x90, 0x20c0);
     rdata[0xc2..0xc6].copy_from_slice(b"Foo\0");
+    rdata[0xca..0xce].copy_from_slice(b"Bar\0");
     rdata[0x100..0x108].copy_from_slice(b"A.dll\0\0\0");
     rdata[0x110..0x118].copy_from_slice(b"B.dll\0\0\0");
     let data = image(
