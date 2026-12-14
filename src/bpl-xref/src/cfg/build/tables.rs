@@ -165,7 +165,7 @@ impl TableRecord {
     /// Rejects a recognized table. The descriptor is kept, so a table
     /// rejected for overlapping an instruction its site depends on is
     /// recognized as the same rejected record in the next round.
-    fn reject(&mut self, reason: UnresolvedReason) {
+    pub(super) fn reject(&mut self, reason: UnresolvedReason) {
         self.reason = Some(reason);
         self.count = 0;
         self.confirmed = false;

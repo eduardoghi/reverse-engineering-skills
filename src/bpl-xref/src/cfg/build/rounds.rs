@@ -318,7 +318,7 @@ impl Builder<'_, '_, '_> {
             TableSet::default()
         };
         let frames = if self.options.include_exceptions {
-            match self.recognize_frames(resolution) {
+            match self.recognize_frames(resolution, &current.frames) {
                 Ok(frames) => frames,
                 Err(stop) => {
                     self.drop_table_set(tables);
@@ -328,7 +328,12 @@ impl Builder<'_, '_, '_> {
         } else {
             FrameSet::default()
         };
-        Ok(StructureState { tables, frames })
+        let mut state = StructureState { tables, frames };
+        if let Err(stop) = self.structure_conflicts(&mut state) {
+            self.drop_state(state);
+            return Err(stop);
+        }
+        Ok(state)
     }
 
     pub(super) fn structure(&mut self, state: &StructureState) -> Result<Structure, CfgStop> {
@@ -384,6 +389,16 @@ impl Builder<'_, '_, '_> {
                 push_accounted(
                     &mut structure.successors,
                     successor,
+                    self.budget,
+                    &mut self.temp_bytes,
+                )?;
+            }
+            // An `on` table is data of the resolution, with the opening as
+            // the site whose dependency decides an intersecting instruction.
+            if let Some((start, end)) = record.table_range() {
+                push_accounted(
+                    &mut structure.ranges,
+                    (start, end, record.site),
                     self.budget,
                     &mut self.temp_bytes,
                 )?;

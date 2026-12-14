@@ -320,8 +320,18 @@ fn except(
 /// length)`, a zero cell being `else`. Every handler body is that many `nop`
 /// and then jumps to the shared `call DoneExcept`.
 fn on_clauses(code: &mut Code, rva: u32, clauses: &[(u32, u32)]) -> (Layout, Vec<u32>) {
+    on_clauses_with(code, rva, clauses, nop)
+}
+
+/// `on_clauses` with the protected body written by `body`.
+fn on_clauses_with(
+    code: &mut Code,
+    rva: u32,
+    clauses: &[(u32, u32)],
+    body: impl FnOnce(&mut Code, u32) -> u32,
+) -> (Layout, Vec<u32>) {
     let pc = code.open(rva);
-    let pc = code.at(pc, &[0x90]);
+    let pc = body(code, pc);
     let pc = code.close(pc);
     let jump = pc;
     let handler = jump + 5;
@@ -1558,4 +1568,97 @@ fn stub_through_an_import_slot_is_not_a_frame_stub() {
         "{flow:?}"
     );
     assert!(flow.frames.is_empty());
+}
+
+#[test]
+fn branch_into_an_on_table_loses_to_the_table() {
+    // `jz` in the protected body targets the class cell of the table. The
+    // instruction decoded there loses to the table data, and the frame stays.
+    let mut code = Code::new(Mode::Signature);
+    let mut branch = 0;
+    let (layout, handlers) = on_clauses_with(&mut code, TEXT_RVA, &[(0x1800, 1)], |code, pc| {
+        branch = pc;
+        code.at(pc, &[0x74, 0x00])
+    });
+    code.at(layout.cont, &[0xc3]);
+    code.short(branch, 0x74, layout.body + 4);
+    let flow = build(&code, true);
+    assert_eq!(flow.frames.len(), 1, "{flow:?}");
+    assert_eq!(flow.targets(layout.open, EDGE_EXC_HANDLER), handlers);
+    assert!(!flow.reasons().contains(&UnresolvedReason::ExceptionTable));
+    assert!(!flow.has_instruction(layout.body + 4));
+    assert!(flow.unresolved.iter().any(|edge| edge.site_rva == branch));
+    assert_eq!(flow.data_ranges.len(), 1);
+}
+
+#[test]
+fn handler_jumping_back_into_its_on_table_settles() {
+    // The only handler jumps back to the count field. Without the table as
+    // data, the frame would enable the instruction that rejects it.
+    let mut code = Code::new(Mode::Signature);
+    let (layout, handlers) = on_clauses(&mut code, TEXT_RVA, &[(0x1800, 0)]);
+    code.at(layout.cont, &[0xc3]);
+    code.short(handlers[0], 0xeb, layout.body);
+    let flow = build(&code, true);
+    assert_ne!(
+        flow.status,
+        FlowStatus::Partial(PartialReason::Resource(CfgResource::RecoveryRounds)),
+        "{flow:?}"
+    );
+    assert!(flow.metrics.recovery_rounds < 4, "{flow:?}");
+    assert_eq!(flow.frames.len(), 1);
+    assert!(!flow.has_instruction(layout.body));
+}
+
+#[test]
+fn opening_reached_only_through_its_on_table_rejects_the_frame() {
+    // The entry jumps into the class cell, whose bytes jump to the opening.
+    // The opening depends on that instruction, so the table is rejected as a
+    // structural conflict, and the result is stable.
+    let mut code = Code::new(Mode::Signature);
+    let start = TEXT_RVA + 2;
+    let (layout, _) = on_clauses(&mut code, start, &[(0x1800, 1)]);
+    code.at(layout.cont, &[0xc3]);
+    let cell = layout.body + 4;
+    code.short(TEXT_RVA, 0xeb, cell);
+    // The cell bytes are `jmp short +0x1f` and still a mapped class address,
+    // 0x4010eb. The jump lands past the frame, on a `jmp` to the opening.
+    code.at(cell, &[0xeb, 0x1f, 0x40, 0x00]);
+    code.jmp(cell + 2 + 0x1f, start);
+    let flow = build(&code, true);
+    assert_eq!(
+        flow.status,
+        FlowStatus::Partial(PartialReason::StructuralConflict),
+        "{flow:?}"
+    );
+    assert!(flow.frames.is_empty());
+    assert!(flow.reasons().contains(&UnresolvedReason::ExceptionTable));
+    assert!(flow.has_instruction(cell));
+    assert!(flow.metrics.recovery_rounds < 4, "{flow:?}");
+}
+
+#[test]
+fn jump_table_over_an_on_table_rejects_both() {
+    // The jump table of the protected body reads its entries from the `on`
+    // table, cell and handler, both code addresses.
+    let mut code = Code::new(Mode::Signature);
+    let mut site = 0;
+    let (layout, _) = on_clauses_with(&mut code, TEXT_RVA, &[(0x1800, 1)], |code, pc| {
+        let pc = code.at(pc, &[0x83, 0xf8, 0x01, 0x77, 0x07]);
+        site = pc;
+        code.at(pc, &[0xff, 0x24, 0x85, 0, 0, 0, 0])
+    });
+    code.at(layout.cont, &[0xc3]);
+    code.dword(site + 3, BASE + layout.body + 4);
+    let options = FlowOptions {
+        include_jump_tables: true,
+        ..on()
+    };
+    let flow = build_with(&image(&code, None), options, None);
+    assert!(flow.frames.is_empty(), "{flow:?}");
+    assert!(flow.jump_tables.is_empty());
+    assert!(flow.data_ranges.is_empty());
+    let reasons = flow.reasons();
+    assert!(reasons.contains(&UnresolvedReason::ExceptionTable));
+    assert!(reasons.contains(&UnresolvedReason::JumpTableOverlap));
 }

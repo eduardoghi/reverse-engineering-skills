@@ -670,13 +670,21 @@ the complete frame shape below, and an unknown routine is
   continuation edge.
 - `HandleAnyException` (except) and `HandleAutoException` (safecall). The
   handler body starts at `H + 5`.
-- `HandleOnException` (`on`). `H + 5` holds a count between 1 and
+- `HandleOnException` (`on`). The stub is followed by a count between 1 and
   `MAX_ON_ENTRIES` and that many pairs of class cell and handler. A zero cell is
   `else` and is accepted only in the last pair. The table must be file-backed
-  bytes of the stub's section, crossed by no kept instruction, with every
-  handler in code after the table, and with relocations on every address when
-  the image has a relocation directory. A failure is `ExceptionTable`. The
-  table becomes a `DataKind::ExceptionTable` range.
+  bytes of the stub's section, with every handler in code after the table, and
+  with relocations on every address when the image has a relocation directory.
+  A failure is `ExceptionTable`. The table becomes a `DataKind::ExceptionTable`
+  range.
+
+An `on` table is a data range of the resolution, under the rule of jump
+tables. A kept instruction that intersects it loses unless the opening is
+reachable only through it. Then the frame is rejected with `ExceptionTable` and
+`StructuralConflict` in the next recognition. An `on` table that intersects a
+jump table, or another `on` table with other bytes, rejects both structures. A
+handler or table target inside an `on` table, or a handler target inside a jump
+table, rejects its structure the same way.
 
 Each frame adds one `EDGE_EXC_HANDLER` edge, flagged
 `EDGE_FLAG_REGION_SUMMARY`, from the block that ends with the opening to each

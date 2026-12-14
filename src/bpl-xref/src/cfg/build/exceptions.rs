@@ -71,6 +71,9 @@ pub(super) struct FrameRecord {
     pub flags: u8,
     /// The continuation of a finally frame is missing or ambiguous.
     pub cont_issue: bool,
+    /// The frame is rejected for a data conflict of its `on` table or of its
+    /// handler targets, a structural conflict.
+    pub table_overlap: bool,
     pub handler: u32,
     pub body: u32,
     pub cont: u32,
@@ -96,6 +99,7 @@ impl FrameRecord {
             kind: None,
             flags: FRAME_REGION_APPROX,
             cont_issue: false,
+            table_overlap: false,
             handler: 0,
             body: 0,
             cont: 0,
@@ -237,6 +241,16 @@ impl FrameSet {
     }
 }
 
+/// What frame recognition reads in one round.
+#[derive(Clone, Copy)]
+struct Round<'r> {
+    resolution: &'r Resolution,
+    /// Frames of the state the resolution used.
+    current: &'r FrameSet,
+    /// `(target, site)` of the kept direct jumps, sorted.
+    jumps: &'r [(u32, u32)],
+}
+
 /// How a recognized finally frame continues on its normal exit.
 enum Continuation {
     /// The `push CONT` after the closing is kept.
@@ -305,6 +319,7 @@ impl<'a> Builder<'a, '_, '_> {
     pub(super) fn recognize_frames(
         &mut self,
         resolution: &Resolution,
+        current: &FrameSet,
     ) -> Result<FrameSet, CfgStop> {
         let candidates = resolution.keys.len() as u64;
         self.budget
@@ -351,7 +366,7 @@ impl<'a> Builder<'a, '_, '_> {
                 .flatten()
         }));
         jumps.sort_unstable();
-        let set = self.recognize_frame_sites(resolution, &sites, &jumps);
+        let set = self.recognize_frame_sites(resolution, current, &sites, &jumps);
         drop((sites, jumps));
         self.temp_release(bytes);
         set
@@ -360,6 +375,7 @@ impl<'a> Builder<'a, '_, '_> {
     fn recognize_frame_sites(
         &mut self,
         resolution: &Resolution,
+        current: &FrameSet,
         sites: &[usize],
         jumps: &[(u32, u32)],
     ) -> Result<FrameSet, CfgStop> {
@@ -373,11 +389,15 @@ impl<'a> Builder<'a, '_, '_> {
             let site = resolution.keys[index];
             let first = set.targets.len();
             let entry_first = set.entries.len();
-            let outcome = self.read_frame(
+            let round = Round {
                 resolution,
+                current,
+                jumps,
+            };
+            let outcome = self.read_frame(
+                round,
                 FrameRecord::new(site, form),
                 form,
-                jumps,
                 &mut relocations,
                 &mut set,
             );
@@ -469,13 +489,13 @@ impl<'a> Builder<'a, '_, '_> {
     /// appended to `set`. A record with a reason has no edges.
     fn read_frame(
         &mut self,
-        resolution: &Resolution,
+        round: Round<'_>,
         mut record: FrameRecord,
         form: Opening,
-        jumps: &[(u32, u32)],
         relocations: &mut Option<RelocationIndex>,
         set: &mut FrameSet,
     ) -> Result<FrameRecord, CfgStop> {
+        let resolution = round.resolution;
         self.budget.charge_reserved_work(FRAME_RECOGNITION_WORK)?;
         let Some(handler) = self.rva_of(form.handler_va) else {
             record.reject(UnresolvedReason::ExceptionStub);
@@ -529,7 +549,7 @@ impl<'a> Builder<'a, '_, '_> {
                         record.flags |= FRAME_INDIRECT_TERMINAL;
                     }
                 }
-                match self.finally_continuation(resolution, body, jumps) {
+                match self.finally_continuation(resolution, body, round.jumps) {
                     Continuation::Kept { cont, closing } => {
                         record.cont = cont;
                         record.region_end = closing;
@@ -561,7 +581,7 @@ impl<'a> Builder<'a, '_, '_> {
                 record.body = after_stub;
                 record.cont = construct_end(resolution, handler);
                 if let Err(reason) =
-                    self.read_on_table(resolution, &mut record, relocations, set)?
+                    self.read_on_table(resolution, round.current, &mut record, relocations, set)?
                 {
                     record.reject(reason);
                 }
@@ -681,6 +701,7 @@ impl<'a> Builder<'a, '_, '_> {
     fn read_on_table(
         &mut self,
         resolution: &Resolution,
+        current: &FrameSet,
         record: &mut FrameRecord,
         relocations: &mut Option<RelocationIndex>,
         set: &mut FrameSet,
@@ -706,7 +727,18 @@ impl<'a> Builder<'a, '_, '_> {
             return Ok(Err(UnresolvedReason::ExceptionTable));
         }
         let end = table + size;
-        if intersects_kept(resolution, table, end) {
+        record.table_end = end;
+        // The table of the previous state was a data range of this
+        // resolution. A kept instruction still inside it means the opening
+        // depends on that instruction. The same table rejected for that
+        // reason had no range, so the instruction is still kept.
+        let persisted = current.record(record.site).is_some_and(|previous| {
+            (previous.reason.is_none() || previous.table_overlap)
+                && previous.body == record.body
+                && previous.table_end == end
+        });
+        if persisted && intersects_kept(resolution, table, end) {
+            record.table_overlap = true;
             return Ok(Err(UnresolvedReason::ExceptionTable));
         }
         if relocations.is_none() {
@@ -824,6 +856,167 @@ fn construct_end(resolution: &Resolution, handler: u32) -> u32 {
         })
         .next()
         .unwrap_or(0)
+}
+
+impl Builder<'_, '_, '_> {
+    /// Data conflicts that involve an `on` table, once both families are
+    /// recognized. An `on` table that intersects a jump table, or another `on`
+    /// table with other bytes, rejects both structures. A handler or table
+    /// target inside the data of an `on` table, or a handler target inside a
+    /// jump table, rejects its structure. The memory and the work are charged
+    /// before the vectors are built.
+    pub(super) fn structure_conflicts(
+        &mut self,
+        state: &mut StructureState,
+    ) -> Result<(), CfgStop> {
+        let on_tables = state
+            .frames
+            .active()
+            .filter(|record| record.table_range().is_some())
+            .count();
+        if on_tables == 0 {
+            return Ok(());
+        }
+        let table_ranges = 2 * state.tables.active().count();
+        let ranges = on_tables + table_ranges;
+        let bytes = (ranges * (size_of::<(u32, u32, usize)>() + size_of::<u32>())
+            + state.frames.records.len()
+            + state.tables.records.len()) as u64;
+        self.temp_reserve(bytes)?;
+        let targets = state.frames.targets.len() + state.tables.targets.len();
+        let work = ((ranges + targets) as u64).saturating_mul(STRUCTURE_SCAN_WORK);
+        if let Err(stop) = self.budget.charge_reserved_work(work) {
+            self.temp_release(bytes);
+            return Err(stop);
+        }
+        mark_structure_conflicts(state);
+        self.temp_release(bytes);
+        Ok(())
+    }
+}
+
+/// `(start, end, position)` sorted, and the running maximum of the ends.
+struct SortedRanges {
+    ranges: Vec<(u32, u32, usize)>,
+    reach: Vec<u32>,
+}
+
+impl SortedRanges {
+    fn new(mut ranges: Vec<(u32, u32, usize)>) -> Self {
+        ranges.sort_unstable();
+        let mut end = 0u32;
+        let reach = ranges
+            .iter()
+            .map(|&(_, range_end, _)| {
+                end = end.max(range_end);
+                end
+            })
+            .collect();
+        Self { ranges, reach }
+    }
+
+    /// Whether some range intersects `[start, end)`.
+    fn intersects(&self, start: u32, end: u32) -> bool {
+        let below = self.ranges.partition_point(|&(other, _, _)| other < end);
+        below > 0 && self.reach[below - 1] > start
+    }
+
+    fn contains(&self, rva: u32) -> bool {
+        self.intersects(rva, rva + 1)
+    }
+}
+
+fn mark_structure_conflicts(state: &mut StructureState) {
+    let frames = &state.frames;
+    let tables = &state.tables;
+    let on = SortedRanges::new(
+        frames
+            .records
+            .iter()
+            .enumerate()
+            .filter_map(|(position, record)| {
+                record
+                    .table_range()
+                    .map(|(start, end)| (start, end, position))
+            })
+            .collect(),
+    );
+    let jump = SortedRanges::new(
+        tables
+            .records
+            .iter()
+            .enumerate()
+            .filter(|(_, record)| record.reason.is_none())
+            .flat_map(|(position, record)| {
+                record
+                    .ranges()
+                    .into_iter()
+                    .flatten()
+                    .map(move |(start, end, _)| (start, end, position))
+            })
+            .collect(),
+    );
+    let mut frame_conflict = vec![false; frames.records.len()];
+    let mut table_conflict = vec![None; tables.records.len()];
+    // Equal `on` ranges are one table shared by frames with the same stub.
+    // Sorted by start and end, a different range that intersects is either an
+    // earlier one that reaches past the start or the next different one.
+    let mut index = 0;
+    while index < on.ranges.len() {
+        let (start, end, _) = on.ranges[index];
+        let group_end = index
+            + on.ranges[index..]
+                .iter()
+                .take_while(|&&(other, other_end, _)| (other, other_end) == (start, end))
+                .count();
+        let earlier = index > 0 && on.reach[index - 1] > start;
+        let later = on
+            .ranges
+            .get(group_end)
+            .is_some_and(|&(other, _, _)| other < end);
+        let conflict = earlier || later || jump.intersects(start, end);
+        for &(_, _, position) in &on.ranges[index..group_end] {
+            frame_conflict[position] |= conflict;
+        }
+        index = group_end;
+    }
+    for &(start, end, position) in &jump.ranges {
+        if on.intersects(start, end) {
+            table_conflict[position] = Some(UnresolvedReason::JumpTableOverlap);
+        }
+    }
+    for (position, record) in frames.records.iter().enumerate() {
+        if record.reason.is_none()
+            && frames
+                .targets(record)
+                .iter()
+                .any(|&target| on.contains(target) || jump.contains(target))
+        {
+            frame_conflict[position] = true;
+        }
+    }
+    for (position, record) in tables.records.iter().enumerate() {
+        if record.reason.is_none()
+            && table_conflict[position].is_none()
+            && tables
+                .targets(record)
+                .iter()
+                .any(|&target| on.contains(target))
+        {
+            table_conflict[position] = Some(UnresolvedReason::JumpTableTargetInvalid);
+        }
+    }
+    for (record, conflict) in state.frames.records.iter_mut().zip(frame_conflict) {
+        if conflict {
+            record.reject(UnresolvedReason::ExceptionTable);
+            record.table_overlap = true;
+        }
+    }
+    for (record, conflict) in state.tables.records.iter_mut().zip(table_conflict) {
+        if let Some(reason) = conflict {
+            record.reject(reason);
+        }
+    }
 }
 
 impl StructureState {
@@ -1022,6 +1215,10 @@ impl Builder<'_, '_, '_> {
                 Some(UnresolvedReason::ExceptionDepth) => Some((
                     edge(record.handler, UnresolvedReason::ExceptionDepth),
                     PartialReason::Resource(CfgResource::ExceptionDepth),
+                )),
+                Some(reason) if record.table_overlap => Some((
+                    edge(record.handler, reason),
+                    PartialReason::StructuralConflict,
                 )),
                 Some(reason) => Some((
                     edge(record.handler, reason),
