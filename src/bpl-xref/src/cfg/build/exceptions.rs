@@ -1,0 +1,1054 @@
+//! Delphi exception frames.
+//!
+//! A frame opens with `push ebp; push H; push dword fs:[r]; mov fs:[r], esp`.
+//! `H` is a stub that jumps to an RTL handler, and the identity of that
+//! handler gives the kind of frame. Frames are recognized from the kept
+//! instruction set of a recovery round and recomputed from scratch in every
+//! round. Handler bodies become structural successors of the opening, and the
+//! normal continuation of a finally body becomes a successor of its terminal.
+
+use std::hash::{Hash, Hasher};
+
+use super::rounds::{Resolution, StructureState};
+use super::rtl::{self, Evidence, Mark, Routine};
+use super::tables::{RelocationIndex, intersects_kept};
+use super::*;
+use crate::AddressRegion;
+
+/// Byte form of an opening that starts at a `push ebp`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct Opening {
+    /// `H`, the immediate of `push H`, as a VA.
+    pub handler_va: u32,
+    /// Offset of `push dword fs:[r]` and of `mov fs:[r], esp`.
+    push_offset: u32,
+    link_offset: u32,
+    /// Length of the whole opening.
+    len: u32,
+}
+
+/// The opening whose `push ebp` is at `rva`, from the image bytes. The
+/// segment register base is a 32-bit register other than `esp` and `ebp`, the
+/// same in both instructions, or the absolute address 0.
+pub(super) fn opening(image: &PeView<'_>, rva: u32) -> Option<Opening> {
+    let bytes = image.tail(Rva(rva)).ok()?;
+    let [0x55, 0x68, h0, h1, h2, h3, 0x64, 0xff, push, ..] = *bytes else {
+        return None;
+    };
+    let handler_va = u32::from_le_bytes([h0, h1, h2, h3]);
+    let base = push & 7;
+    if push & 0xf8 == 0x30 && !matches!(base, 4 | 5) {
+        return matches!(bytes.get(9..12), Some(&[0x64, 0x89, mov]) if mov == 0x20 | base)
+            .then_some(Opening {
+                handler_va,
+                push_offset: 6,
+                link_offset: 9,
+                len: 12,
+            });
+    }
+    let absolute = [0x35, 0, 0, 0, 0, 0x64, 0x89, 0x25, 0, 0, 0, 0];
+    (bytes.get(8..20) == Some(&absolute[..])).then_some(Opening {
+        handler_va,
+        push_offset: 6,
+        link_offset: 13,
+        len: 20,
+    })
+}
+
+/// One recognized frame opening in a round.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(super) struct FrameRecord {
+    /// `push ebp` of the opening.
+    pub site: u32,
+    /// `mov fs:[r], esp`. Handler edges leave from it.
+    pub link: u32,
+    /// First instruction after the opening.
+    pub link_end: u32,
+    /// Why the frame has no edges.
+    pub reason: Option<UnresolvedReason>,
+    pub kind: Option<FrameKind>,
+    /// `FRAME_*` flags of the descriptor.
+    pub flags: u8,
+    /// The continuation of a finally frame is missing or ambiguous.
+    pub cont_issue: bool,
+    pub handler: u32,
+    pub body: u32,
+    pub cont: u32,
+    pub terminal: u32,
+    pub region_end: u32,
+    /// End of the `on` table bytes, 0 without a table.
+    pub table_end: u32,
+    /// Distinct handler targets, `targets[first..first + count]`.
+    pub first: u32,
+    pub count: u32,
+    /// `on` entries, `entries[entry_first..entry_first + entry_count]`.
+    pub entry_first: u32,
+    pub entry_count: u32,
+}
+
+impl FrameRecord {
+    fn new(site: u32, form: Opening) -> Self {
+        Self {
+            site,
+            link: site + form.link_offset,
+            link_end: site + form.len,
+            reason: None,
+            kind: None,
+            flags: FRAME_REGION_APPROX,
+            cont_issue: false,
+            handler: 0,
+            body: 0,
+            cont: 0,
+            terminal: 0,
+            region_end: 0,
+            table_end: 0,
+            first: 0,
+            count: 0,
+            entry_first: 0,
+            entry_count: 0,
+        }
+    }
+
+    fn reject(&mut self, reason: UnresolvedReason) {
+        self.reason = Some(reason);
+        self.count = 0;
+        self.entry_count = 0;
+    }
+
+    /// The finally continuation, when it is a successor of the terminal.
+    pub fn continuation(&self) -> Option<(u32, u32)> {
+        (self.reason.is_none()
+            && self.kind == Some(FrameKind::Finally)
+            && !self.cont_issue
+            && self.flags & FRAME_CONT_UNREACHED == 0
+            && self.cont != 0
+            && self.terminal != 0)
+            .then_some((self.terminal, self.cont))
+    }
+
+    /// The bytes of an `on` table, while the frame is active.
+    pub fn table_range(&self) -> Option<(u32, u32)> {
+        (self.reason.is_none() && self.table_end != 0).then_some((self.body, self.table_end))
+    }
+}
+
+/// Exception frames of a round. Two sets are equal when every record (site,
+/// reason, kind, descriptor, targets and entries) is equal.
+#[derive(Debug, Default)]
+pub(super) struct FrameSet {
+    pub records: Vec<FrameRecord>,
+    pub targets: Vec<u32>,
+    /// `(class cell, handler)` of the `on` entries.
+    pub entries: Vec<(u32, u32)>,
+    /// Temporary bytes charged for the three vectors.
+    bytes: u64,
+}
+
+impl PartialEq for FrameSet {
+    fn eq(&self, other: &Self) -> bool {
+        self.records.len() == other.records.len()
+            && self
+                .records
+                .iter()
+                .zip(&other.records)
+                .all(|(left, right)| self.same(left, other, right))
+    }
+}
+
+impl Eq for FrameSet {}
+
+/// Records are compared without their offsets into the shared vectors.
+fn bare(record: &FrameRecord) -> FrameRecord {
+    FrameRecord {
+        first: 0,
+        entry_first: 0,
+        ..*record
+    }
+}
+
+impl FrameSet {
+    fn same(&self, left: &FrameRecord, other: &Self, right: &FrameRecord) -> bool {
+        bare(left) == bare(right)
+            && self.targets(left) == other.targets(right)
+            && self.entries(left) == other.entries(right)
+    }
+
+    pub fn targets(&self, record: &FrameRecord) -> &[u32] {
+        let first = record.first as usize;
+        self.targets
+            .get(first..first + record.count as usize)
+            .unwrap_or(&[])
+    }
+
+    pub fn entries(&self, record: &FrameRecord) -> &[(u32, u32)] {
+        let first = record.entry_first as usize;
+        self.entries
+            .get(first..first + record.entry_count as usize)
+            .unwrap_or(&[])
+    }
+
+    pub fn record(&self, site: u32) -> Option<&FrameRecord> {
+        self.records
+            .binary_search_by_key(&site, |record| record.site)
+            .ok()
+            .map(|index| &self.records[index])
+    }
+
+    pub fn active(&self) -> impl Iterator<Item = &FrameRecord> {
+        self.records.iter().filter(|record| record.reason.is_none())
+    }
+
+    pub(super) fn hash_into(&self, hasher: &mut impl Hasher) {
+        for record in &self.records {
+            bare(record).hash(hasher);
+            self.targets(record).hash(hasher);
+            self.entries(record).hash(hasher);
+        }
+    }
+
+    /// Appends the records present and equal in both sets.
+    fn intersect_into(&self, other: &Self, result: &mut Self) {
+        for record in &self.records {
+            if let Some(peer) = other.record(record.site)
+                && self.same(record, other, peer)
+            {
+                let first = result.targets.len() as u32;
+                let entry_first = result.entries.len() as u32;
+                result.targets.extend_from_slice(self.targets(record));
+                result.entries.extend_from_slice(self.entries(record));
+                result.records.push(FrameRecord {
+                    first,
+                    entry_first,
+                    ..*record
+                });
+            }
+        }
+    }
+
+    /// Temporary bytes charged for the set.
+    pub(super) fn bytes(&self) -> u64 {
+        self.bytes
+    }
+
+    fn data_bytes(&self) -> u64 {
+        self.records.capacity() as u64 * size_of::<FrameRecord>() as u64
+            + self.targets.capacity() as u64 * 4
+            + self.entries.capacity() as u64 * 8
+    }
+}
+
+/// How a recognized finally frame continues on its normal exit.
+enum Continuation {
+    /// The `push CONT` after the closing is kept.
+    Kept { cont: u32, closing: u32 },
+    /// The closing and `push CONT` exist in the bytes before the body, but the
+    /// normal path does not reach them.
+    Unreached { cont: u32 },
+    /// No candidate, or several with different values.
+    Missing,
+}
+
+/// Index of the kept candidate at `rva`.
+fn kept_at(resolution: &Resolution, rva: u32) -> Option<usize> {
+    resolution
+        .keys
+        .binary_search(&rva)
+        .ok()
+        .filter(|&index| resolution.kept[index])
+}
+
+/// Index of the kept candidate at `rva` with `len` bytes.
+fn kept_len(resolution: &Resolution, rva: u32, len: u8) -> Option<usize> {
+    kept_at(resolution, rva).filter(|&index| resolution.records[index].len == len)
+}
+
+/// `mov dword fs:[r1], r2` with a 32-bit base other than `esp` and `ebp`,
+/// and a source other than `esp`.
+fn closing_move(bytes: &[u8]) -> bool {
+    match *bytes {
+        [0x64, 0x89, modrm, ..] => {
+            modrm >> 6 == 0 && !matches!(modrm & 7, 4 | 5) && (modrm >> 3) & 7 != 4
+        }
+        _ => false,
+    }
+}
+
+/// `pop dword fs:[0]; add esp, 8`.
+const CLOSING_POP: [u8; 10] = [0x64, 0x8f, 0x05, 0, 0, 0, 0, 0x83, 0xc4, 0x08];
+
+impl<'a> Builder<'a, '_, '_> {
+    fn bytes_at(&self, rva: u32) -> &'a [u8] {
+        self.image.tail(Rva(rva)).unwrap_or(&[])
+    }
+
+    fn rva_of(&self, va: u32) -> Option<u32> {
+        self.image.va_to_rva(Va(u64::from(va))).map(|rva| rva.0)
+    }
+
+    /// Opening of the kept `push ebp` at `index`, when the other three
+    /// instructions of the opening are kept too.
+    fn kept_opening(&self, resolution: &Resolution, index: usize) -> Option<Opening> {
+        if resolution.records[index].mark != Mark::FrameOpen {
+            return None;
+        }
+        let site = resolution.keys[index];
+        let form = opening(self.image, site)?;
+        let push_len = (form.link_offset - form.push_offset) as u8;
+        let link_len = (form.len - form.link_offset) as u8;
+        (kept_len(resolution, site + 1, 5).is_some()
+            && kept_len(resolution, site + form.push_offset, push_len).is_some()
+            && kept_len(resolution, site + form.link_offset, link_len).is_some())
+        .then_some(form)
+    }
+
+    /// Recognizes every kept frame opening against the kept set.
+    pub(super) fn recognize_frames(
+        &mut self,
+        resolution: &Resolution,
+    ) -> Result<FrameSet, CfgStop> {
+        let candidates = resolution.keys.len() as u64;
+        self.budget
+            .charge_reserved_work(candidates.saturating_mul(STRUCTURE_SCAN_WORK))?;
+        let site_count = (0..resolution.keys.len())
+            .filter(|&index| {
+                resolution.kept[index] && resolution.records[index].mark == Mark::FrameOpen
+            })
+            .count();
+        if site_count == 0 {
+            return Ok(FrameSet::default());
+        }
+        // Sites, and `(target, site)` of every kept direct jump, which a
+        // finally body may be entered from after its `push CONT`.
+        let jump_count = (0..resolution.keys.len())
+            .filter(|&index| {
+                resolution.kept[index]
+                    && resolution.records[index].flow == FlowControl::UnconditionalBranch
+                    && resolution.records[index].followed_branch().is_some()
+            })
+            .count();
+        let bytes = (site_count * size_of::<usize>() + jump_count * size_of::<(u32, u32)>()) as u64;
+        self.temp_reserve(bytes)?;
+        if let Err(stop) = self
+            .budget
+            .charge_reserved_work(candidates.saturating_mul(STRUCTURE_SCAN_WORK))
+        {
+            self.temp_release(bytes);
+            return Err(stop);
+        }
+        let mut sites = Vec::with_capacity(site_count);
+        sites.extend((0..resolution.keys.len()).filter(|&index| {
+            resolution.kept[index] && resolution.records[index].mark == Mark::FrameOpen
+        }));
+        let mut jumps = Vec::with_capacity(jump_count);
+        jumps.extend((0..resolution.keys.len()).filter_map(|index| {
+            let record = resolution.records[index];
+            (resolution.kept[index] && record.flow == FlowControl::UnconditionalBranch)
+                .then(|| {
+                    record
+                        .followed_branch()
+                        .map(|target| (target, resolution.keys[index]))
+                })
+                .flatten()
+        }));
+        jumps.sort_unstable();
+        let set = self.recognize_frame_sites(resolution, &sites, &jumps);
+        drop((sites, jumps));
+        self.temp_release(bytes);
+        set
+    }
+
+    fn recognize_frame_sites(
+        &mut self,
+        resolution: &Resolution,
+        sites: &[usize],
+        jumps: &[(u32, u32)],
+    ) -> Result<FrameSet, CfgStop> {
+        let mut set = FrameSet::default();
+        let mut relocations: Option<RelocationIndex> = None;
+        let mut result = Ok(());
+        for &index in sites {
+            let Some(form) = self.kept_opening(resolution, index) else {
+                continue;
+            };
+            let site = resolution.keys[index];
+            let first = set.targets.len();
+            let entry_first = set.entries.len();
+            let outcome = self.read_frame(
+                resolution,
+                FrameRecord::new(site, form),
+                form,
+                jumps,
+                &mut relocations,
+                &mut set,
+            );
+            let mut record = match outcome {
+                Ok(record) => record,
+                Err(stop) => {
+                    result = Err(stop);
+                    break;
+                }
+            };
+            if record.reason.is_some() {
+                set.targets.truncate(first);
+                set.entries.truncate(entry_first);
+                record.count = 0;
+                record.entry_count = 0;
+            }
+            record.first = first as u32;
+            record.entry_first = entry_first as u32;
+            if let Err(stop) =
+                push_accounted(&mut set.records, record, self.budget, &mut self.temp_bytes)
+            {
+                result = Err(stop);
+                break;
+            }
+        }
+        if let Some(relocations) = relocations {
+            self.budget.return_relocations(relocations);
+        }
+        set.bytes = set.data_bytes();
+        if let Err(stop) = result.and_then(|()| self.limit_depth(&mut set)) {
+            self.drop_frame_set(set);
+            return Err(stop);
+        }
+        Ok(set)
+    }
+
+    /// Rejects frames nested deeper than `MAX_FRAME_DEPTH`. Nesting follows
+    /// the approximate regions, in opening order.
+    fn limit_depth(&mut self, set: &mut FrameSet) -> Result<(), CfgStop> {
+        let bytes = (set.records.len() * size_of::<u32>()) as u64;
+        self.temp_reserve(bytes)?;
+        let mut stack: Vec<u32> = Vec::with_capacity(set.records.len());
+        for record in &mut set.records {
+            if record.kind.is_none() {
+                continue;
+            }
+            while stack.last().is_some_and(|&end| end <= record.site) {
+                stack.pop();
+            }
+            if stack.len() >= MAX_FRAME_DEPTH as usize && record.reason.is_none() {
+                record.reject(UnresolvedReason::ExceptionDepth);
+            }
+            stack.push(record.region_end);
+        }
+        drop(stack);
+        self.temp_release(bytes);
+        Ok(())
+    }
+
+    pub(super) fn drop_frame_set(&mut self, set: FrameSet) {
+        let bytes = set.bytes;
+        drop(set);
+        self.temp_release(bytes);
+    }
+
+    /// Records of `left` equal in `right`. The memory is charged before the
+    /// vectors are built, from the size of `left`.
+    pub(super) fn intersect_frames(
+        &mut self,
+        left: &FrameSet,
+        right: &FrameSet,
+    ) -> Result<FrameSet, CfgStop> {
+        let bytes = (left.records.len() * size_of::<FrameRecord>()
+            + left.targets.len() * 4
+            + left.entries.len() * 8) as u64;
+        self.temp_reserve(bytes)?;
+        let mut result = FrameSet {
+            records: Vec::with_capacity(left.records.len()),
+            targets: Vec::with_capacity(left.targets.len()),
+            entries: Vec::with_capacity(left.entries.len()),
+            bytes,
+        };
+        left.intersect_into(right, &mut result);
+        Ok(result)
+    }
+
+    /// Reads the stub, identifies its RTL handler and reads the parts of the
+    /// frame that its kind requires. Handler targets and `on` entries are
+    /// appended to `set`. A record with a reason has no edges.
+    fn read_frame(
+        &mut self,
+        resolution: &Resolution,
+        mut record: FrameRecord,
+        form: Opening,
+        jumps: &[(u32, u32)],
+        relocations: &mut Option<RelocationIndex>,
+        set: &mut FrameSet,
+    ) -> Result<FrameRecord, CfgStop> {
+        self.budget.charge_reserved_work(FRAME_RECOGNITION_WORK)?;
+        let Some(handler) = self.rva_of(form.handler_va) else {
+            record.reject(UnresolvedReason::ExceptionStub);
+            return Ok(record);
+        };
+        record.handler = handler;
+        let Some((routine, evidence)) = self.stub_routine(handler) else {
+            record.reject(UnresolvedReason::ExceptionStub);
+            return Ok(record);
+        };
+        record.flags |= match evidence {
+            Evidence::Name => FRAME_STUB_BY_NAME,
+            Evidence::Signature => FRAME_STUB_BY_SIGNATURE,
+        };
+        let after_stub = handler.saturating_add(5);
+        let kind = match routine {
+            Routine::HandleFinally => FrameKind::Finally,
+            Routine::HandleAnyException => FrameKind::Except,
+            Routine::HandleOnException => FrameKind::On,
+            Routine::HandleAutoException => FrameKind::SafeCall,
+            _ => {
+                record.reject(UnresolvedReason::ExceptionStub);
+                return Ok(record);
+            }
+        };
+        record.kind = Some(kind);
+        record.region_end = handler;
+        match kind {
+            FrameKind::Finally => {
+                // The second stub jump leads back to the finally body.
+                let body = match *self.bytes_at(after_stub) {
+                    [0xe9, a, b, c, d, ..] => after_stub
+                        .wrapping_add(5)
+                        .wrapping_add(u32::from_le_bytes([a, b, c, d])),
+                    [0xeb, rel, ..] => after_stub
+                        .wrapping_add(2)
+                        .wrapping_add(i32::from(rel as i8) as u32),
+                    _ => 0,
+                };
+                if body >= handler || body < record.link_end {
+                    record.reject(UnresolvedReason::ExceptionStub);
+                    return Ok(record);
+                }
+                record.body = body;
+                record.region_end = body;
+                push_accounted(&mut set.targets, body, self.budget, &mut self.temp_bytes)?;
+                record.count = 1;
+                if let Some((terminal, indirect)) = finally_terminal(self, resolution, handler) {
+                    record.terminal = terminal;
+                    if indirect {
+                        record.flags |= FRAME_INDIRECT_TERMINAL;
+                    }
+                }
+                match self.finally_continuation(resolution, body, jumps) {
+                    Continuation::Kept { cont, closing } => {
+                        record.cont = cont;
+                        record.region_end = closing;
+                        if record.terminal == 0 {
+                            record.flags |= FRAME_CONT_UNREACHED;
+                        }
+                    }
+                    Continuation::Unreached { cont } => {
+                        record.cont = cont;
+                        record.flags |= FRAME_CONT_UNREACHED;
+                    }
+                    Continuation::Missing => record.cont_issue = true,
+                }
+            }
+            FrameKind::Except | FrameKind::SafeCall => {
+                record.body = after_stub;
+                push_accounted(
+                    &mut set.targets,
+                    after_stub,
+                    self.budget,
+                    &mut self.temp_bytes,
+                )?;
+                record.count = 1;
+                if kind == FrameKind::Except {
+                    record.cont = construct_end(resolution, handler);
+                }
+            }
+            FrameKind::On => {
+                record.body = after_stub;
+                record.cont = construct_end(resolution, handler);
+                if let Err(reason) =
+                    self.read_on_table(resolution, &mut record, relocations, set)?
+                {
+                    record.reject(reason);
+                }
+            }
+        }
+        Ok(record)
+    }
+
+    /// The RTL handler that the stub at `handler` jumps to.
+    fn stub_routine(&self, handler: u32) -> Option<(Routine, Evidence)> {
+        match *self.bytes_at(handler) {
+            [0xe9, a, b, c, d, ..] => {
+                let target = handler
+                    .wrapping_add(5)
+                    .wrapping_add(u32::from_le_bytes([a, b, c, d]));
+                let va = Va(self.image.image_base().0 + u64::from(target));
+                if !matches!(self.image.code_class(va), crate::CodeClass::Code) {
+                    return None;
+                }
+                rtl::identify(self.image, self.index, self.imports, target)
+            }
+            [0xff, 0x25, a, b, c, d, ..] => {
+                let slot = self.rva_of(u32::from_le_bytes([a, b, c, d]))?;
+                rtl::routine_by_slot(self.imports, slot).map(|routine| (routine, Evidence::Name))
+            }
+            _ => None,
+        }
+    }
+
+    /// The `push CONT` that follows the closing of the frame and leads into
+    /// the finally body at `body`, by fallthrough or by a direct jump.
+    fn finally_continuation(
+        &self,
+        resolution: &Resolution,
+        body: u32,
+        jumps: &[(u32, u32)],
+    ) -> Continuation {
+        let mut found: Option<(u32, u32)> = None;
+        let mut ambiguous = false;
+        let mut consider = |push: u32| {
+            if let Some((cont, closing)) = self.kept_push_after_closing(resolution, push) {
+                match found {
+                    Some((value, _)) if value != cont => ambiguous = true,
+                    Some(_) => {}
+                    None => found = Some((cont, closing)),
+                }
+            }
+        };
+        if let Some(push) = body.checked_sub(5) {
+            consider(push);
+        }
+        let first = jumps.partition_point(|&(target, _)| target < body);
+        for &(_, jump) in jumps[first..]
+            .iter()
+            .take_while(|&&(target, _)| target == body)
+        {
+            if let Some(push) = jump.checked_sub(5)
+                && kept_len(resolution, push, 5)
+                    .is_some_and(|index| resolution.records[index].end(push) == jump)
+            {
+                consider(push);
+            }
+        }
+        if ambiguous {
+            return Continuation::Missing;
+        }
+        if let Some((cont, closing)) = found {
+            return Continuation::Kept { cont, closing };
+        }
+        // Not reached by the kept set. The bytes before the body still show
+        // the closing and the push, so the normal path is just not recovered.
+        let Some(push) = body.checked_sub(5) else {
+            return Continuation::Missing;
+        };
+        let closed = push
+            .checked_sub(3)
+            .is_some_and(|start| closing_move(self.bytes_at(start)))
+            || push
+                .checked_sub(CLOSING_POP.len() as u32)
+                .is_some_and(|start| self.bytes_at(start).starts_with(&CLOSING_POP));
+        match *self.bytes_at(push) {
+            [0x68, a, b, c, d, ..] if closed => {
+                match self.rva_of(u32::from_le_bytes([a, b, c, d])) {
+                    Some(cont) => Continuation::Unreached { cont },
+                    None => Continuation::Missing,
+                }
+            }
+            _ => Continuation::Missing,
+        }
+    }
+
+    /// `(CONT, closing)` of a kept `push imm32` at `push` whose previous kept
+    /// instruction is a closing of the frame that falls into it.
+    fn kept_push_after_closing(&self, resolution: &Resolution, push: u32) -> Option<(u32, u32)> {
+        let index = kept_len(resolution, push, 5)?;
+        let [0x68, a, b, c, d, ..] = *self.bytes_at(push) else {
+            return None;
+        };
+        let cont = self.rva_of(u32::from_le_bytes([a, b, c, d]))?;
+        let previous = resolution.previous_kept(index)?;
+        let start = resolution.keys[previous];
+        let record = resolution.records[previous];
+        if record.end(start) != push || !record.falls_through() {
+            return None;
+        }
+        if record.len == 3 && closing_move(self.bytes_at(start)) {
+            return Some((cont, start));
+        }
+        let pop = push.checked_sub(CLOSING_POP.len() as u32)?;
+        (record.len == 3
+            && kept_len(resolution, pop, 7).is_some()
+            && self.bytes_at(pop).starts_with(&CLOSING_POP))
+        .then_some((cont, pop))
+    }
+
+    /// Reads the `on` table after the stub. Handlers become targets, entries
+    /// become `(cell, handler)`. The outer error is a quota stop, the inner one
+    /// the reason the table is rejected.
+    fn read_on_table(
+        &mut self,
+        resolution: &Resolution,
+        record: &mut FrameRecord,
+        relocations: &mut Option<RelocationIndex>,
+        set: &mut FrameSet,
+    ) -> Result<Result<(), UnresolvedReason>, CfgStop> {
+        let table = record.body;
+        let count = match *self.bytes_at(table) {
+            [a, b, c, d, ..] => u32::from_le_bytes([a, b, c, d]),
+            _ => return Ok(Err(UnresolvedReason::ExceptionTable)),
+        };
+        if count == 0 || count > MAX_ON_ENTRIES {
+            return Ok(Err(UnresolvedReason::ExceptionTable));
+        }
+        self.budget
+            .charge_reserved_work(u64::from(count).saturating_mul(ON_ENTRY_WORK))?;
+        let size = 4 + 8 * count;
+        let section = self
+            .image
+            .section_at(Rva(record.handler))
+            .map(|section| section.rva);
+        if self.image.section_at(Rva(table)).map(|section| section.rva) != section
+            || !matches!(self.image.region(Rva(table)), Some(AddressRegion::File { available, .. }) if available >= size)
+        {
+            return Ok(Err(UnresolvedReason::ExceptionTable));
+        }
+        let end = table + size;
+        if intersects_kept(resolution, table, end) {
+            return Ok(Err(UnresolvedReason::ExceptionTable));
+        }
+        if relocations.is_none() {
+            *relocations = Some(self.budget.take_relocations(self.image)?);
+        }
+        let Some(index) = relocations.as_ref() else {
+            return Ok(Err(UnresolvedReason::ExceptionTable));
+        };
+        let Some(check_relocation) = index.required() else {
+            return Ok(Err(UnresolvedReason::ExceptionTable));
+        };
+        let bytes = self.bytes_at(table);
+        let first = set.targets.len();
+        for entry in 0..count {
+            let field = 4 + 8 * entry as usize;
+            let read = |offset: usize| {
+                u32::from_le_bytes([
+                    bytes[offset],
+                    bytes[offset + 1],
+                    bytes[offset + 2],
+                    bytes[offset + 3],
+                ])
+            };
+            let (cell_va, handler_va) = (read(field), read(field + 4));
+            let cell_field = table + field as u32;
+            let last = entry + 1 == count;
+            let cell = if cell_va == 0 {
+                // A zero cell is the `else` clause, always the last one.
+                if !last {
+                    return Ok(Err(UnresolvedReason::ExceptionTable));
+                }
+                record.flags |= FRAME_HAS_ELSE;
+                0
+            } else {
+                match self.rva_of(cell_va) {
+                    Some(cell) if !check_relocation || index.relocated(cell_field) => cell,
+                    _ => return Ok(Err(UnresolvedReason::ExceptionTable)),
+                }
+            };
+            if check_relocation && !index.relocated(cell_field + 4) {
+                return Ok(Err(UnresolvedReason::ExceptionTable));
+            }
+            let va = Va(u64::from(handler_va));
+            let handler = match self.image.va_to_rva(va) {
+                Some(rva) if matches!(self.image.code_class(va), crate::CodeClass::Code) => rva.0,
+                _ => return Ok(Err(UnresolvedReason::ExceptionTable)),
+            };
+            if handler < end {
+                return Ok(Err(UnresolvedReason::ExceptionTable));
+            }
+            push_accounted(
+                &mut set.entries,
+                (cell, handler),
+                self.budget,
+                &mut self.temp_bytes,
+            )?;
+            push_accounted(&mut set.targets, handler, self.budget, &mut self.temp_bytes)?;
+        }
+        set.targets[first..].sort_unstable();
+        let mut write = first;
+        for read in first..set.targets.len() {
+            if write == first || set.targets[read] != set.targets[write - 1] {
+                set.targets[write] = set.targets[read];
+                write += 1;
+            }
+        }
+        set.targets.truncate(write);
+        record.count = (write - first) as u32;
+        record.entry_count = count;
+        record.table_end = end;
+        Ok(Ok(()))
+    }
+}
+
+/// Terminal of the finally body that ends at the stub `handler`, `ret` or
+/// `pop reg; jmp reg`, when it is kept. The flag tells the indirect form.
+fn finally_terminal(
+    builder: &Builder<'_, '_, '_>,
+    resolution: &Resolution,
+    handler: u32,
+) -> Option<(u32, bool)> {
+    let ret = handler.checked_sub(1)?;
+    if kept_len(resolution, ret, 1).is_some() && builder.bytes_at(ret).first() == Some(&0xc3) {
+        return Some((ret, false));
+    }
+    let jump = handler.checked_sub(2)?;
+    let pop = handler.checked_sub(3)?;
+    match (builder.bytes_at(pop), builder.bytes_at(jump)) {
+        ([pop_byte, ..], [0xff, modrm, ..])
+            if *modrm & 0xf8 == 0xe0
+                && *modrm & 7 != 4
+                && *pop_byte == 0x58 | (*modrm & 7)
+                && kept_len(resolution, pop, 1).is_some()
+                && kept_len(resolution, jump, 2).is_some() =>
+        {
+            Some((jump, true))
+        }
+        _ => None,
+    }
+}
+
+/// Target of the kept direct jump that ends right before the stub and jumps
+/// past it, the end of an except or `on` construct. 0 without one.
+fn construct_end(resolution: &Resolution, handler: u32) -> u32 {
+    [2u32, 5]
+        .into_iter()
+        .filter_map(|len| {
+            let start = handler.checked_sub(len)?;
+            let index = kept_len(resolution, start, len as u8)?;
+            let record = resolution.records[index];
+            (record.flow == FlowControl::UnconditionalBranch)
+                .then_some(record.followed_branch())
+                .flatten()
+                .filter(|&target| target > handler)
+        })
+        .next()
+        .unwrap_or(0)
+}
+
+impl StructureState {
+    /// Handler targets and finally continuations of the active frames.
+    pub(super) fn frame_targets(&self) -> impl Iterator<Item = u32> + '_ {
+        self.frames.active().flat_map(|record| {
+            self.frames
+                .targets(record)
+                .iter()
+                .copied()
+                .chain(record.continuation().map(|(_, cont)| cont))
+        })
+    }
+}
+
+/// Role of an address in a recognized frame, for `finish`.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(super) enum PointRole {
+    /// The `mov fs:[r], esp` that ends the opening.
+    Link,
+    /// The terminal of a finally body.
+    Terminal,
+    /// A finally body.
+    FinallyEntry,
+    /// An except, `on` or safecall handler body.
+    HandlerEntry,
+}
+
+/// Addresses of the active frames of the settled state, sorted, with the
+/// position of their record.
+pub(super) struct FramePoints {
+    points: Vec<(u32, PointRole, u32)>,
+    bytes: u64,
+}
+
+impl FramePoints {
+    pub fn empty() -> Self {
+        Self {
+            points: Vec::new(),
+            bytes: 0,
+        }
+    }
+
+    /// Roles and record positions at `rva`.
+    pub fn at(&self, rva: u32) -> impl Iterator<Item = (PointRole, usize)> + '_ {
+        let first = self.points.partition_point(|&(point, _, _)| point < rva);
+        self.points[first..]
+            .iter()
+            .take_while(move |&&(point, _, _)| point == rva)
+            .map(|&(_, role, record)| (role, record as usize))
+    }
+
+    pub fn has(&self, rva: u32, role: PointRole) -> bool {
+        self.at(rva).any(|(found, _)| found == role)
+    }
+}
+
+impl Builder<'_, '_, '_> {
+    /// Points of the active frames of the settled state. The memory and the
+    /// work are charged before the vector is built.
+    pub(super) fn frame_points(&mut self) -> Result<FramePoints, CfgStop> {
+        let frames = &self.structures.frames;
+        let count: usize = frames
+            .active()
+            .map(|record| 1 + usize::from(record.terminal != 0) + record.count as usize)
+            .sum();
+        if count == 0 {
+            return Ok(FramePoints::empty());
+        }
+        let bytes = (count * size_of::<(u32, PointRole, u32)>()) as u64;
+        self.budget
+            .charge_work(count as u64, WorkKind::Construction)?;
+        self.temp_reserve(bytes)?;
+        let frames = &self.structures.frames;
+        let mut points = Vec::with_capacity(count);
+        for (position, record) in frames.records.iter().enumerate() {
+            if record.reason.is_some() {
+                continue;
+            }
+            let position = position as u32;
+            points.push((record.link, PointRole::Link, position));
+            if record.terminal != 0 {
+                points.push((record.terminal, PointRole::Terminal, position));
+            }
+            let entry = if record.kind == Some(FrameKind::Finally) {
+                PointRole::FinallyEntry
+            } else {
+                PointRole::HandlerEntry
+            };
+            for &target in frames.targets(record) {
+                points.push((target, entry, position));
+            }
+        }
+        points.sort_unstable();
+        Ok(FramePoints { points, bytes })
+    }
+
+    pub(super) fn release_points(&mut self, points: FramePoints) {
+        let bytes = points.bytes;
+        drop(points);
+        self.temp_release(bytes);
+    }
+
+    /// Descriptors of the active frames whose opening survived
+    /// normalization, their `on` entries and the bytes of their `on` tables.
+    /// Parents follow the approximate regions.
+    pub(super) fn frame_descriptors(
+        &mut self,
+        blocks: &[BasicBlock],
+        block_index: &[u32],
+        data_ranges: &mut Vec<DataRange>,
+    ) -> Result<(Vec<ExceptionFrame>, Vec<OnEntry>), CfgStop> {
+        let mut frames: Vec<ExceptionFrame> = Vec::new();
+        let mut entries: Vec<OnEntry> = Vec::new();
+        let mut stack: Vec<(u32, u16)> = Vec::new();
+        for position in 0..self.structures.frames.records.len() {
+            let record = self.structures.frames.records[position];
+            let Some(kind) = record.kind.filter(|_| record.reason.is_none()) else {
+                continue;
+            };
+            let kept = self.decoded.contains_key(&record.site)
+                && site_in_block(block_index, record.site).is_some_and(|index| {
+                    let block = blocks[index];
+                    record.site < block.start_rva + u32::from(block.len)
+                });
+            if !kept {
+                continue;
+            }
+            while stack.last().is_some_and(|&(end, _)| end <= record.site) {
+                stack.pop();
+            }
+            let parent = stack.last().map_or(NO_PARENT, |&(_, parent)| parent);
+            let entries_first = entries.len() as u32;
+            for offset in 0..record.entry_count {
+                let (class_cell_rva, handler_rva) =
+                    self.structures.frames.entries[(record.entry_first + offset) as usize];
+                let entry = OnEntry {
+                    class_cell_rva,
+                    handler_rva,
+                };
+                push_accounted(&mut entries, entry, self.budget, &mut self.temp_bytes)?;
+            }
+            let Ok(index) = u16::try_from(frames.len()) else {
+                break;
+            };
+            let frame = ExceptionFrame {
+                open_rva: record.site,
+                handler_rva: record.handler,
+                body_rva: record.body,
+                cont_rva: if record.cont_issue { 0 } else { record.cont },
+                terminal_rva: record.terminal,
+                region_start: record.link_end,
+                region_end: record.region_end,
+                entries_first,
+                parent,
+                entries_len: record.entry_count as u16,
+                kind,
+                flags: record.flags,
+            };
+            push_accounted(&mut frames, frame, self.budget, &mut self.temp_bytes)?;
+            push_accounted(
+                &mut stack,
+                (record.region_end, index),
+                self.budget,
+                &mut self.temp_bytes,
+            )?;
+            if let Some((start, end)) = record.table_range() {
+                let range = DataRange {
+                    start_rva: start,
+                    len: end - start,
+                    kind: DataKind::ExceptionTable,
+                };
+                push_accounted(data_ranges, range, self.budget, &mut self.temp_bytes)?;
+            }
+        }
+        let stack_bytes = (stack.capacity() * size_of::<(u32, u16)>()) as u64;
+        drop(stack);
+        self.temp_release(stack_bytes);
+        Ok((frames, entries))
+    }
+}
+
+impl Builder<'_, '_, '_> {
+    /// Unresolved reference and flow status of a kept opening whose frame
+    /// is rejected, whose finally continuation is missing, or that recovery
+    /// left unsettled.
+    pub(super) fn frame_issue(&self, site: u32) -> Option<(UnresolvedEdge, PartialReason)> {
+        let edge = |target: u32, reason| UnresolvedEdge {
+            site_rva: site,
+            target_rva: target,
+            target_known: target != 0,
+            reason,
+        };
+        match self.structures.frames.record(site) {
+            Some(record) => match record.reason {
+                Some(UnresolvedReason::ExceptionDepth) => Some((
+                    edge(record.handler, UnresolvedReason::ExceptionDepth),
+                    PartialReason::Resource(CfgResource::ExceptionDepth),
+                )),
+                Some(reason) => Some((
+                    edge(record.handler, reason),
+                    PartialReason::UnresolvedTarget,
+                )),
+                None if record.cont_issue => Some((
+                    edge(0, UnresolvedReason::FinallyContinuation),
+                    PartialReason::UnresolvedTarget,
+                )),
+                None => None,
+            },
+            None if self.unsettled => {
+                let form = opening(self.image, site)?;
+                let kept = [site + 1, site + form.push_offset, site + form.link_offset]
+                    .iter()
+                    .all(|rva| self.decoded.contains_key(rva));
+                let handler = self.rva_of(form.handler_va).unwrap_or(0);
+                kept.then(|| {
+                    (
+                        edge(handler, UnresolvedReason::StructureUnsettled),
+                        PartialReason::Resource(CfgResource::RecoveryRounds),
+                    )
+                })
+            }
+            None => None,
+        }
+    }
+}

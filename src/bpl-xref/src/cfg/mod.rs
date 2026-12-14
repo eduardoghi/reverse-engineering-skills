@@ -65,6 +65,22 @@ const FINISH_WORK_PER_TABLE: u64 = 64;
 /// Finish bytes kept aside per recognized table and per table target.
 const FINISH_TEMP_PER_TABLE: u64 = 128;
 const FINISH_TEMP_PER_TABLE_TARGET: u64 = 32;
+/// Deepest nesting of exception frames accepted in one flow. The deepest
+/// nesting measured in Delphi binaries is 9.
+pub const MAX_FRAME_DEPTH: u32 = 32;
+/// Largest `on` table accepted, in entries. The largest measured has 9.
+pub const MAX_ON_ENTRIES: u32 = 64;
+/// Opening, stub and RTL identity of one exception frame.
+const FRAME_RECOGNITION_WORK: u64 = 32;
+/// Reading and validating one `on` entry (two fields, relocation, target).
+const ON_ENTRY_WORK: u64 = 4;
+/// Identity of the routine behind one call target.
+const RTL_CALL_WORK: u64 = 8;
+/// Finish work kept aside per recognized frame and per frame target.
+const FINISH_WORK_PER_FRAME: u64 = 64;
+/// Finish bytes kept aside per recognized frame and per frame target.
+const FINISH_TEMP_PER_FRAME: u64 = 128;
+const FINISH_TEMP_PER_FRAME_TARGET: u64 = 32;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct FlowOptions {
@@ -94,7 +110,7 @@ impl Default for FlowOptions {
 impl FlowOptions {
     /// Whether structural recovery rounds run for this flow.
     pub(crate) fn recovers_structures(&self) -> bool {
-        self.include_jump_tables
+        self.include_jump_tables || self.include_exceptions
     }
 }
 
@@ -144,6 +160,11 @@ pub struct FlowMetrics {
     pub jump_tables: u32,
     /// Recovery rounds run, 0 when structural recovery is off.
     pub recovery_rounds: u32,
+    /// Kept `push ebp` instructions that start the byte form of an exception
+    /// frame opening, counted with or without `include_exceptions`.
+    pub frame_sites: u32,
+    /// Exception frames recognized in the flow.
+    pub exception_frames: u32,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -225,6 +246,16 @@ pub enum UnresolvedReason {
     JumpTableOverlap,
     /// A structure that recovery rounds did not settle within their limit.
     StructureUnsettled,
+    /// The stub of an exception frame does not jump to an identified RTL
+    /// handler, or its form does not match the identified handler.
+    ExceptionStub,
+    /// An `on` table has an implausible count, an invalid or unrelocated
+    /// entry, or bytes that conflict with kept instructions.
+    ExceptionTable,
+    /// The normal continuation of a finally frame is missing or ambiguous.
+    FinallyContinuation,
+    /// The frame is nested deeper than `MAX_FRAME_DEPTH`.
+    ExceptionDepth,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -247,15 +278,113 @@ pub const EDGE_CONDITIONAL_TRUE: u8 = 3;
 pub const EDGE_CONDITIONAL_FALSE: u8 = 4;
 /// From a jump-table site to one distinct case target.
 pub const EDGE_TABLE_CASE: u8 = 5;
+/// Exceptional summary edge from the block that opens an exception frame to a
+/// handler body (finally body, except body, `on` handler or safecall body).
+/// It stands for every instruction of the protected region, which the CFG
+/// does not resolve. It never satisfies a normal successor.
+pub const EDGE_EXC_HANDLER: u8 = 6;
+/// Normal exit of a finally body, from its terminal to the continuation
+/// pushed before the body. The exceptional exit returns into the RTL and has
+/// no edge.
+pub const EDGE_EXC_RETURN: u8 = 7;
+/// Flag of an `EDGE_EXC_HANDLER` edge, which summarizes the protected region.
+pub const EDGE_FLAG_REGION_SUMMARY: u16 = 1;
+
+/// Block flag. The block ends with the opening of an exception frame and
+/// carries its `EDGE_EXC_HANDLER` edges.
+pub const BLOCK_FRAME_OPEN: u8 = 0x01;
+/// Block flag. Start of an except, `on` or safecall handler body.
+pub const BLOCK_HANDLER_ENTRY: u8 = 0x02;
+/// Block flag. Start of a finally body.
+pub const BLOCK_FINALLY_ENTRY: u8 = 0x04;
+/// Block flag. The block ends with the terminal of a finally body, which
+/// returns into the RTL on the exceptional path.
+pub const BLOCK_FINALLY_RETURN: u8 = 0x08;
+/// Block flag. The block ends with a call to `RaiseExcept` or `RaiseAgain`.
+/// Its fallthrough is dead and is not a successor.
+pub const BLOCK_NORETURN_CALL: u8 = 0x10;
+/// Block flag. The block calls `DoneExcept`, which ends an except or `on`
+/// handler and returns.
+pub const BLOCK_DONE_EXCEPT: u8 = 0x20;
+/// Block flag. The block calls `TryFinallyExit`, which runs the innermost
+/// finally body and returns.
+pub const BLOCK_TRY_FINALLY_EXIT: u8 = 0x40;
+
+/// Frame flag, always set. The protected region and the parent frame are
+/// approximated from addresses. They are not dataflow facts.
+pub const FRAME_REGION_APPROX: u8 = 0x01;
+/// Frame flag. The RTL handler was identified by an export or import name.
+pub const FRAME_STUB_BY_NAME: u8 = 0x02;
+/// Frame flag. The RTL handler was identified by a byte signature.
+pub const FRAME_STUB_BY_SIGNATURE: u8 = 0x04;
+/// Frame flag. The finally body ends with `pop reg; jmp reg`.
+pub const FRAME_INDIRECT_TERMINAL: u8 = 0x08;
+/// Frame flag. The last `on` entry is an `else` handler.
+pub const FRAME_HAS_ELSE: u8 = 0x10;
+/// Frame flag. The normal exit of the finally frame is not in the flow, so
+/// `cont_rva` is not a successor.
+pub const FRAME_CONT_UNREACHED: u8 = 0x20;
+/// `ExceptionFrame::parent` of an outermost frame.
+pub const NO_PARENT: u16 = u16::MAX;
+
+/// RTL handler of an exception frame.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum FrameKind {
+    /// try/finally, `HandleFinally`.
+    Finally,
+    /// try/except without `on`, `HandleAnyException`.
+    Except,
+    /// try/except with `on` clauses, `HandleOnException`.
+    On,
+    /// Safecall wrapper, `HandleAutoException`.
+    SafeCall,
+}
+
+/// One recognized Delphi exception frame. Addresses are RVAs, 0 when absent.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ExceptionFrame {
+    /// `push ebp` of the opening.
+    pub open_rva: u32,
+    /// The stub `jmp` to the RTL handler.
+    pub handler_rva: u32,
+    /// Finally body, except or safecall body, or the `on` table.
+    pub body_rva: u32,
+    /// Finally continuation, or the end of an except or `on` construct.
+    pub cont_rva: u32,
+    /// Terminal of a finally body.
+    pub terminal_rva: u32,
+    /// Approximate protected region, `region_start..region_end`.
+    pub region_start: u32,
+    pub region_end: u32,
+    /// `on` entries, `on_entries[entries_first..entries_first + entries_len]`.
+    pub entries_first: u32,
+    /// Index of the enclosing frame in `Flow::exception_frames`, or
+    /// `NO_PARENT`. Approximate, from the regions.
+    pub parent: u16,
+    pub entries_len: u16,
+    pub kind: FrameKind,
+    pub flags: u8,
+}
+
+/// One `on` clause. A zero cell is the `else` clause.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct OnEntry {
+    /// Cell that holds the class reference (a VMT pointer or an import slot).
+    pub class_cell_rva: u32,
+    pub handler_rva: u32,
+}
 
 /// Kind of table data inside an executable section.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum DataKind {
     AddressTable,
     IndexTable,
+    /// Count and entries of an `on` table after its stub.
+    ExceptionTable,
 }
 
-/// Bytes of a confirmed table. Instructions never overlap them.
+/// Bytes of a confirmed table or of a recognized `on` table. Instructions
+/// never overlap them.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct DataRange {
     pub start_rva: u32,
@@ -290,8 +419,13 @@ pub struct Flow {
     block_index: Vec<u32>,
     /// Confirmed jump tables, ordered by site.
     pub jump_tables: Vec<JumpTable>,
-    /// Table bytes of `jump_tables`, ordered by start.
+    /// Table bytes of `jump_tables` and of the `on` tables of
+    /// `exception_frames`, ordered by start.
     pub data_ranges: Vec<DataRange>,
+    /// Recognized exception frames, ordered by opening.
+    pub exception_frames: Vec<ExceptionFrame>,
+    /// `on` entries of `exception_frames`, in frame and table order.
+    pub on_entries: Vec<OnEntry>,
     pub live_bytes: u64,
     pub metrics: FlowMetrics,
 }
@@ -319,6 +453,8 @@ impl Flow {
             block_index: Vec::new(),
             jump_tables: Vec::new(),
             data_ranges: Vec::new(),
+            exception_frames: Vec::new(),
+            on_entries: Vec::new(),
             live_bytes: 0,
             metrics: FlowMetrics::default(),
         }

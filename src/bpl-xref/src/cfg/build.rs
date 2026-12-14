@@ -21,10 +21,14 @@ use crate::x86::{
 };
 use crate::{PeView, Rva, Va};
 
+mod exceptions;
 mod rounds;
+mod rtl;
 mod tables;
 
+use exceptions::{FramePoints, PointRole};
 use rounds::StructureState;
+use rtl::Mark;
 pub(crate) use tables::RelocationIndex;
 use tables::table_form;
 
@@ -57,6 +61,9 @@ struct Decoded {
     call: CallClass,
     /// Index register of a `jmp [index*4+disp32]`, `Register::None` otherwise.
     table_index: Register,
+    /// Role of the instruction in exception handling, set only with
+    /// `include_exceptions`.
+    mark: Mark,
 }
 
 impl Decoded {
@@ -64,15 +71,18 @@ impl Decoded {
         start.saturating_add(u32::from(self.len))
     }
 
+    /// Whether the next instruction is a normal successor. A call that does
+    /// not return has a dead fallthrough.
     fn falls_through(&self) -> bool {
-        matches!(
-            self.flow,
-            FlowControl::ConditionalBranch
-                | FlowControl::Call
-                | FlowControl::IndirectCall
-                | FlowControl::Next
-                | FlowControl::XbeginXabortXend
-        )
+        self.mark != Mark::NoReturn
+            && matches!(
+                self.flow,
+                FlowControl::ConditionalBranch
+                    | FlowControl::Call
+                    | FlowControl::IndirectCall
+                    | FlowControl::Next
+                    | FlowControl::XbeginXabortXend
+            )
     }
 
     /// Branch target that exploration follows.
@@ -381,13 +391,14 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
                         issue: None,
                         call: CallClass::None,
                         table_index: form.index(),
+                        mark: Mark::None,
                     };
                 }
                 None => (None, None, CallClass::None),
             },
             _ => (None, None, CallClass::None),
         };
-        Decoded {
+        let mut decoded = Decoded {
             len: instruction.len,
             flow: instruction.flow,
             condition: instruction.condition,
@@ -395,6 +406,40 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
             issue,
             call,
             table_index: Register::None,
+            mark: Mark::None,
+        };
+        if self.options.include_exceptions {
+            decoded.mark = self.mark(instruction, &decoded);
+        }
+        decoded
+    }
+
+    /// Role of an instruction in exception handling. A `push ebp` that
+    /// starts the byte form of a frame opening, or a call to an RTL routine
+    /// with a known effect on the flow.
+    fn mark(&self, instruction: &Instruction, decoded: &Decoded) -> Mark {
+        match decoded.call_kind() {
+            Some(kind) => {
+                rtl::call_mark(self.image, self.index, self.imports, kind, decoded.target)
+            }
+            None if instruction.code == iced_x86::Code::Push_r32
+                && instruction.len == 1
+                && matches!(
+                    instruction.operands().first().map(|operand| operand.kind),
+                    Some(OperandKind::Register(Register::EBP))
+                ) =>
+            {
+                let rva = instruction
+                    .address
+                    .0
+                    .wrapping_sub(self.image.image_base().0) as u32;
+                if exceptions::opening(self.image, rva).is_some() {
+                    Mark::FrameOpen
+                } else {
+                    Mark::None
+                }
+            }
+            None => Mark::None,
         }
     }
 
@@ -468,6 +513,18 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
                 restore(self);
                 self.mark_failed(pc, Failure::Crosses);
                 continue;
+            }
+            // The identity of a call target is read before the record.
+            if self.options.include_exceptions
+                && matches!(
+                    instruction.flow,
+                    FlowControl::Call | FlowControl::IndirectCall
+                )
+                && let Err(stop) = self.budget.charge_reserved_work(RTL_CALL_WORK)
+            {
+                restore(self);
+                self.stop(stop);
+                return;
             }
             if let Err(stop) = self.temp_reserve(TEMP_INSTRUCTION_BYTES) {
                 restore(self);
@@ -744,6 +801,30 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
                     add_leader(next, &mut leaders, &mut leaders_bytes);
                 }
             }
+            if decoded.len == 1 && exceptions::opening(self.image, start).is_some() {
+                self.metrics.frame_sites = self.metrics.frame_sites.saturating_add(1);
+            }
+            // The opening ends its block, and every handler body and normal
+            // continuation starts one.
+            if decoded.mark == Mark::FrameOpen
+                && let Some(record) = self.structures.frames.record(start)
+                && record.reason.is_none()
+            {
+                let continuation = record.continuation().map(|(_, cont)| cont);
+                let leaders_of_frame = self
+                    .structures
+                    .frames
+                    .targets(record)
+                    .iter()
+                    .copied()
+                    .chain([record.link_end])
+                    .chain(continuation);
+                for leader in leaders_of_frame {
+                    if self.decoded.contains_key(&leader) {
+                        add_leader(leader, &mut leaders, &mut leaders_bytes);
+                    }
+                }
+            }
         }
         if let Some(reason) = leader_failure {
             drop(leaders);
@@ -803,6 +884,13 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
         }
         drop(leaders);
         self.temp_release(leaders_bytes);
+        let points = match self.frame_points() {
+            Ok(points) => points,
+            Err(stop) => {
+                drop((blocks, block_index));
+                return self.empty_result(key, resource_reason(stop));
+            }
+        };
 
         let mut out_edges: Vec<Edge> = Vec::new();
         let mut calls: Vec<CallRef> = Vec::new();
@@ -852,8 +940,22 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
                         }
                     }
                 }
+                match decoded.mark {
+                    Mark::DoneExcept => block.flags |= BLOCK_DONE_EXCEPT,
+                    Mark::TryFinallyExit => block.flags |= BLOCK_TRY_FINALLY_EXIT,
+                    Mark::FrameOpen => {
+                        if let Some((edge, partial)) = self.frame_issue(site) {
+                            if let Err(stop) = self.push_unresolved(&mut unresolved, edge) {
+                                edge_failure = Some(resource_reason(stop));
+                                break 'blocks;
+                            }
+                            mark_partial(&mut status, partial);
+                        }
+                    }
+                    Mark::NoReturn | Mark::None => {}
+                }
                 if decoded.flow == FlowControl::IndirectBranch {
-                    let reason = self.indirect_reason(site, &decoded);
+                    let reason = self.indirect_reason(site, &decoded, &points);
                     if let Some((reason, partial)) = reason {
                         let edge = UnresolvedEdge {
                             site_rva: site,
@@ -922,7 +1024,11 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
                 FlowControl::Call
                 | FlowControl::IndirectCall
                 | FlowControl::Next
-                | FlowControl::XbeginXabortXend => add_spec(next, EDGE_NEXT, 0),
+                | FlowControl::XbeginXabortXend => {
+                    if last.falls_through() {
+                        add_spec(next, EDGE_NEXT, 0);
+                    }
+                }
                 FlowControl::Return
                 | FlowControl::IndirectBranch
                 | FlowControl::Interrupt
@@ -986,7 +1092,65 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
                 }
                 mark_partial(&mut status, partial);
             }
-            let all_edges = local_edges.len().saturating_add(table_edges);
+            if last.mark == Mark::NoReturn {
+                block.flags |= BLOCK_NORETURN_CALL;
+            }
+            for (role, _) in points.at(start) {
+                block.flags |= match role {
+                    PointRole::FinallyEntry => BLOCK_FINALLY_ENTRY,
+                    PointRole::HandlerEntry => BLOCK_HANDLER_ENTRY,
+                    PointRole::Link | PointRole::Terminal => 0,
+                };
+            }
+            // Exceptional edges of an opening and the normal exit of a
+            // finally terminal. Targets that are not blocks are unresolved.
+            let mut frame_edges = 0usize;
+            for (role, position) in points.at(last_start) {
+                let record = self.structures.frames.records[position];
+                let (first, count) = match role {
+                    PointRole::Link => {
+                        block.flags |= BLOCK_FRAME_OPEN;
+                        (record.first as usize, record.count as usize)
+                    }
+                    PointRole::Terminal => {
+                        block.flags |= BLOCK_FINALLY_RETURN;
+                        (0, 0)
+                    }
+                    PointRole::FinallyEntry | PointRole::HandlerEntry => continue,
+                };
+                let continuation = (role == PointRole::Terminal)
+                    .then(|| record.continuation().map(|(_, cont)| cont))
+                    .flatten();
+                for offset in 0..=count {
+                    let target = if offset < count {
+                        self.structures.frames.targets[first + offset]
+                    } else if let Some(cont) = continuation {
+                        cont
+                    } else {
+                        continue;
+                    };
+                    if block_index.binary_search(&target).is_ok() {
+                        frame_edges += 1;
+                        continue;
+                    }
+                    let (reason, partial) = self.missing_successor(target);
+                    let edge = UnresolvedEdge {
+                        site_rva: last_start,
+                        target_rva: target,
+                        target_known: true,
+                        reason,
+                    };
+                    if let Err(stop) = self.push_unresolved(&mut unresolved, edge) {
+                        edge_failure = Some(resource_reason(stop));
+                        break 'blocks;
+                    }
+                    mark_partial(&mut status, partial);
+                }
+            }
+            let all_edges = local_edges
+                .len()
+                .saturating_add(table_edges)
+                .saturating_add(frame_edges);
             if out_edges.len().saturating_add(all_edges) > self.options.max_edges as usize {
                 edge_failure = Some(PartialReason::Resource(CfgResource::Edges));
                 break;
@@ -1028,9 +1192,50 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
                     break 'blocks;
                 }
             }
+            for (role, position) in points.at(last_start) {
+                let record = self.structures.frames.records[position];
+                let (kind, flags, first, count) = match role {
+                    PointRole::Link => (
+                        EDGE_EXC_HANDLER,
+                        EDGE_FLAG_REGION_SUMMARY,
+                        record.first as usize,
+                        record.count as usize,
+                    ),
+                    PointRole::Terminal => (EDGE_EXC_RETURN, 0, 0, 0),
+                    PointRole::FinallyEntry | PointRole::HandlerEntry => continue,
+                };
+                let continuation = (role == PointRole::Terminal)
+                    .then(|| record.continuation().map(|(_, cont)| cont))
+                    .flatten();
+                for offset in 0..=count {
+                    let target = if offset < count {
+                        self.structures.frames.targets[first + offset]
+                    } else if let Some(cont) = continuation {
+                        cont
+                    } else {
+                        continue;
+                    };
+                    if block_index.binary_search(&target).is_err() {
+                        continue;
+                    }
+                    let edge = Edge {
+                        target_rva: target,
+                        kind,
+                        condition: 0,
+                        flags,
+                    };
+                    if let Err(stop) =
+                        push_accounted(&mut out_edges, edge, self.budget, &mut self.temp_bytes)
+                    {
+                        edge_failure = Some(resource_reason(stop));
+                        break 'blocks;
+                    }
+                }
+            }
             block.edge_first = edge_first;
             block.edge_count = edge_count;
         }
+        self.release_points(points);
         if let Some(reason) = edge_failure {
             // Blocks after the failure point have no successors recorded, so
             // no block list is coherent. The flow is returned empty.
@@ -1075,13 +1280,25 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
             mark_partial(&mut status, PartialReason::Resource(CfgResource::Blocks));
         }
 
-        let (jump_tables, data_ranges) = match self.table_descriptors(&blocks, &block_index) {
+        let descriptors = self.table_descriptors(&blocks, &block_index).and_then(
+            |(jump_tables, mut data_ranges)| {
+                let frames = self.frame_descriptors(&blocks, &block_index, &mut data_ranges);
+                Ok((jump_tables, data_ranges, frames?))
+            },
+        );
+        let (jump_tables, mut data_ranges, (exception_frames, on_entries)) = match descriptors {
             Ok(descriptors) => descriptors,
             Err(stop) => {
                 drop((blocks, block_index, out_edges, calls, unresolved));
                 return self.empty_result(key, resource_reason(stop));
             }
         };
+        // A table shared by several sites keeps one range with the largest
+        // extent.
+        data_ranges.sort_unstable_by_key(|range| {
+            (range.start_rva, range.kind as u8, u32::MAX - range.len)
+        });
+        data_ranges.dedup_by_key(|range| (range.start_rva, range.kind as u8));
         let mut flow = Flow {
             key,
             status,
@@ -1092,6 +1309,8 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
             block_index,
             jump_tables,
             data_ranges,
+            exception_frames,
+            on_entries,
             live_bytes: 0,
             metrics: self.metrics,
         };
@@ -1124,6 +1343,8 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
         flow.metrics.decoded_bytes = flow.blocks.iter().map(|block| u32::from(block.len)).sum();
         flow.metrics.unresolved_targets = u32::try_from(flow.unresolved.len()).unwrap_or(u32::MAX);
         flow.metrics.jump_tables = u32::try_from(flow.jump_tables.len()).unwrap_or(u32::MAX);
+        flow.metrics.exception_frames =
+            u32::try_from(flow.exception_frames.len()).unwrap_or(u32::MAX);
         flow.metrics.construction_work = self
             .budget
             .stats()
@@ -1161,8 +1382,12 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
         &self,
         site: u32,
         decoded: &Decoded,
+        points: &FramePoints,
     ) -> Option<(UnresolvedReason, Option<PartialReason>)> {
-        if decoded.table().is_none() || !self.options.recovers_structures() {
+        if points.has(site, PointRole::Terminal) {
+            return None;
+        }
+        if decoded.table().is_none() || !self.options.include_jump_tables {
             return Some((UnresolvedReason::IndirectBranch, None));
         }
         match self.structures.tables.record(site) {
@@ -1200,8 +1425,7 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
     }
 
     /// Descriptors and table bytes of the confirmed tables whose site
-    /// survived normalization. A table shared by several sites has one range,
-    /// with the largest extent.
+    /// survived normalization. The ranges are sorted and merged by `finish`.
     fn table_descriptors(
         &mut self,
         blocks: &[BasicBlock],
@@ -1252,12 +1476,6 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
                 push_accounted(&mut data_ranges, range, self.budget, &mut self.temp_bytes)?;
             }
         }
-        // A table shared by several sites keeps one range with the largest
-        // extent.
-        data_ranges.sort_unstable_by_key(|range| {
-            (range.start_rva, range.kind as u8, u32::MAX - range.len)
-        });
-        data_ranges.dedup_by_key(|range| (range.start_rva, range.kind as u8));
         Ok((jump_tables, data_ranges))
     }
 
@@ -1428,6 +1646,8 @@ fn flow_retained_bytes(flow: &Flow) -> u64 {
         + flow.block_index.capacity() as u64 * size_of::<u32>() as u64
         + flow.jump_tables.capacity() as u64 * size_of::<JumpTable>() as u64
         + flow.data_ranges.capacity() as u64 * size_of::<DataRange>() as u64
+        + flow.exception_frames.capacity() as u64 * size_of::<ExceptionFrame>() as u64
+        + flow.on_entries.capacity() as u64 * size_of::<OnEntry>() as u64
 }
 
 fn block_index_find(block_index: &[u32], target: u32) -> Option<usize> {
@@ -1573,6 +1793,8 @@ fn clear_to_empty_vectors(flow: &mut Flow) {
     flow.block_index = Vec::new();
     flow.jump_tables = Vec::new();
     flow.data_ranges = Vec::new();
+    flow.exception_frames = Vec::new();
+    flow.on_entries = Vec::new();
 }
 
 /// Empties a finished flow. Its status becomes the reason that emptied it.
@@ -1795,6 +2017,7 @@ mod tests {
                     issue: None,
                     call: CallClass::None,
                     table_index: Register::None,
+                    mark: Mark::None,
                 },
             ),
             (
@@ -1807,6 +2030,7 @@ mod tests {
                     issue: None,
                     call: CallClass::None,
                     table_index: Register::None,
+                    mark: Mark::None,
                 },
             ),
             (
@@ -1819,6 +2043,7 @@ mod tests {
                     issue: None,
                     call: CallClass::None,
                     table_index: Register::None,
+                    mark: Mark::None,
                 },
             ),
             (
@@ -1831,6 +2056,7 @@ mod tests {
                     issue: None,
                     call: CallClass::None,
                     table_index: Register::None,
+                    mark: Mark::None,
                 },
             ),
         ]);
@@ -1928,6 +2154,7 @@ mod tests {
                 issue: None,
                 call: CallClass::None,
                 table_index: Register::None,
+                mark: Mark::None,
             },
         )]);
         let mut blocks = vec![BasicBlock {

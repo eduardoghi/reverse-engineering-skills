@@ -8,6 +8,8 @@
 use std::collections::hash_map::DefaultHasher;
 use std::hash::Hasher;
 
+use super::exceptions::FrameSet;
+use super::rtl::Mark;
 use super::tables::TableSet;
 use super::*;
 
@@ -16,17 +18,24 @@ use super::*;
 #[derive(Debug, Default, Eq, PartialEq)]
 pub(super) struct StructureState {
     pub tables: TableSet,
+    pub frames: FrameSet,
 }
 
 impl StructureState {
     fn summary(&self) -> u64 {
         let mut hasher = DefaultHasher::new();
         self.tables.hash_into(&mut hasher);
+        self.frames.hash_into(&mut hasher);
         hasher.finish()
     }
 
     fn has_active(&self) -> bool {
-        self.tables.active().next().is_some()
+        self.tables.active().next().is_some() || self.frames.active().next().is_some()
+    }
+
+    /// Records of every family, active or rejected.
+    fn records(&self) -> usize {
+        self.tables.records.len() + self.frames.records.len()
     }
 
     /// Targets of the active structures, the roots of the next exploration.
@@ -34,6 +43,7 @@ impl StructureState {
         self.tables
             .active()
             .flat_map(|record| self.tables.targets(record).iter().copied())
+            .chain(self.frame_targets())
     }
 
     /// Rejects structures that are not confirmed. Returns whether any record
@@ -49,7 +59,7 @@ impl StructureState {
     }
 
     fn bytes(&self) -> u64 {
-        self.tables.bytes()
+        self.tables.bytes() + self.frames.bytes()
     }
 }
 
@@ -152,7 +162,7 @@ impl Builder<'_, '_, '_> {
                     return self.abandon(current);
                 }
             };
-            let compared = current.tables.records.len().max(next.tables.records.len()) as u64;
+            let compared = current.records().max(next.records()) as u64;
             if let Err(stop) = self
                 .budget
                 .charge_reserved_work(compared.saturating_mul(STATE_COMPARE_WORK))
@@ -184,7 +194,11 @@ impl Builder<'_, '_, '_> {
 
     /// Whether the explored set holds a candidate of an enabled structure.
     fn has_structure_candidate(&self) -> bool {
-        self.decoded.values().any(|record| record.table().is_some())
+        let tables = self.options.include_jump_tables;
+        let frames = self.options.include_exceptions;
+        self.decoded.values().any(|record| {
+            (tables && record.table().is_some()) || (frames && record.mark == Mark::FrameOpen)
+        })
     }
 
     /// Ends recovery without structures after a quota stop. The final
@@ -231,7 +245,7 @@ impl Builder<'_, '_, '_> {
             }
         };
         reduced.drop_unconfirmed();
-        for _ in 0..=reduced.tables.records.len() {
+        for _ in 0..=reduced.records() {
             self.set_structure_reserve(&reduced);
             let (recognized, resolution) = match self.recognize_round(&reduced, decoder) {
                 Ok(round) => round,
@@ -282,13 +296,39 @@ impl Builder<'_, '_, '_> {
         let resolution = self.resolve_kept(&structure);
         self.release_structure(structure);
         let resolution = resolution?;
-        match self.recognize_tables(&resolution, current, decoder) {
-            Ok(tables) => Ok((StructureState { tables }, resolution)),
+        match self.recognize_state(&resolution, current, decoder) {
+            Ok(state) => Ok((state, resolution)),
             Err(stop) => {
                 self.release_resolution(resolution);
                 Err(stop)
             }
         }
+    }
+
+    /// Every enabled family, recognized from the kept set of `resolution`.
+    fn recognize_state(
+        &mut self,
+        resolution: &Resolution,
+        current: &StructureState,
+        decoder: &mut Decoder<'_>,
+    ) -> Result<StructureState, CfgStop> {
+        let tables = if self.options.include_jump_tables {
+            self.recognize_tables(resolution, current, decoder)?
+        } else {
+            TableSet::default()
+        };
+        let frames = if self.options.include_exceptions {
+            match self.recognize_frames(resolution) {
+                Ok(frames) => frames,
+                Err(stop) => {
+                    self.drop_table_set(tables);
+                    return Err(stop);
+                }
+            }
+        } else {
+            FrameSet::default()
+        };
+        Ok(StructureState { tables, frames })
     }
 
     pub(super) fn structure(&mut self, state: &StructureState) -> Result<Structure, CfgStop> {
@@ -330,6 +370,25 @@ impl Builder<'_, '_, '_> {
                 )?;
             }
         }
+        let frames = &state.frames;
+        for record in frames.active() {
+            for &target in frames.targets(record) {
+                push_accounted(
+                    &mut structure.successors,
+                    (record.link, target),
+                    self.budget,
+                    &mut self.temp_bytes,
+                )?;
+            }
+            if let Some(successor) = record.continuation() {
+                push_accounted(
+                    &mut structure.successors,
+                    successor,
+                    self.budget,
+                    &mut self.temp_bytes,
+                )?;
+            }
+        }
         Ok(())
     }
 
@@ -359,7 +418,13 @@ impl Builder<'_, '_, '_> {
         right: &StructureState,
     ) -> Result<StructureState, CfgStop> {
         let tables = self.intersect_tables(&left.tables, &right.tables)?;
-        Ok(StructureState { tables })
+        match self.intersect_frames(&left.frames, &right.frames) {
+            Ok(frames) => Ok(StructureState { tables, frames }),
+            Err(stop) => {
+                self.drop_table_set(tables);
+                Err(stop)
+            }
+        }
     }
 
     /// Finish work and bytes for the structures of `state`, kept aside like
@@ -375,6 +440,16 @@ impl Builder<'_, '_, '_> {
             temp = temp
                 .saturating_add(FINISH_TEMP_PER_TABLE)
                 .saturating_add(FINISH_TEMP_PER_TABLE_TARGET.saturating_mul(targets));
+        }
+        for record in state.frames.active() {
+            let targets = u64::from(record.count) + 1;
+            work = work
+                .saturating_add(FINISH_WORK_PER_FRAME)
+                .saturating_add(EDGE_WORK.saturating_mul(targets));
+            temp = temp
+                .saturating_add(FINISH_TEMP_PER_FRAME)
+                .saturating_add(FINISH_TEMP_PER_FRAME_TARGET.saturating_mul(targets))
+                .saturating_add(8 * u64::from(record.entry_count));
         }
         self.structure_finish = (work, temp);
         self.budget.set_finish_reserve(

@@ -110,7 +110,17 @@ impl RelocationIndex {
         self.targets.capacity() as u64 * 4
     }
 
-    fn relocated(&self, rva: u32) -> bool {
+    /// Whether every absolute address must carry a relocation, or `None`
+    /// when the relocation directory is damaged.
+    pub(super) fn required(&self) -> Option<bool> {
+        match self.state {
+            RelocationState::Absent => Some(false),
+            RelocationState::Complete => Some(true),
+            RelocationState::Partial | RelocationState::Invalid => None,
+        }
+    }
+
+    pub(super) fn relocated(&self, rva: u32) -> bool {
         self.targets.binary_search(&rva).is_ok()
     }
 }
@@ -939,7 +949,7 @@ fn table_bytes<'a>(
         .ok_or(UnresolvedReason::JumpTableTruncated)
 }
 
-fn intersects_kept(resolution: &Resolution, start: u32, end: u32) -> bool {
+pub(super) fn intersects_kept(resolution: &Resolution, start: u32, end: u32) -> bool {
     let first = resolution
         .keys
         .partition_point(|&key| key < start.saturating_sub(MAX_INSTRUCTION_BYTES))
