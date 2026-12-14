@@ -21,10 +21,12 @@ use crate::x86::{
 };
 use crate::{PeView, Rva, Va};
 
+mod rounds;
 mod tables;
 
+use rounds::StructureState;
 pub(crate) use tables::RelocationIndex;
-use tables::{TableSet, table_form};
+use tables::table_form;
 
 const STRONG_TRANSFER_EVIDENCE: u8 =
     StartEvidence::EXPORT | StartEvidence::PUBLISHED_METHOD | StartEvidence::VMT_SLOT;
@@ -140,9 +142,9 @@ struct Builder<'a, 'b, 'c> {
     finish_work: u64,
     finish_temp: u64,
     /// Structures of the settled recovery state.
-    tables: TableSet,
-    /// Finish work and bytes kept aside for the tables of the current state.
-    table_finish: (u64, u64),
+    structures: StructureState,
+    /// Finish work and bytes kept aside for the structures of the current state.
+    structure_finish: (u64, u64),
     /// Recovery did not settle every recognized structure.
     unsettled: bool,
     /// Recovery already applied the final resolution.
@@ -251,8 +253,8 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
             temp_bytes: 0,
             finish_work: 0,
             finish_temp: 0,
-            tables: TableSet::default(),
-            table_finish: (0, 0),
+            structures: StructureState::default(),
+            structure_finish: (0, 0),
             unsettled: false,
             resolved: false,
             structural_roots: false,
@@ -286,8 +288,8 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
 
     fn sync_finish_reserve(&mut self) {
         self.budget.set_finish_reserve(
-            self.finish_work.saturating_add(self.table_finish.0),
-            self.finish_temp.saturating_add(self.table_finish.1),
+            self.finish_work.saturating_add(self.structure_finish.0),
+            self.finish_temp.saturating_add(self.structure_finish.1),
         );
     }
 
@@ -727,10 +729,10 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
                 self.metrics.table_sites = self.metrics.table_sites.saturating_add(1);
             }
             if decoded.table().is_some()
-                && let Some(record) = self.tables.record(start)
+                && let Some(record) = self.structures.tables.record(start)
                 && record.reason.is_none()
             {
-                for &target in self.tables.targets(record) {
+                for &target in self.structures.tables.targets(record) {
                     if self.decoded.contains_key(&target) {
                         add_leader(target, &mut leaders, &mut leaders_bytes);
                     }
@@ -966,7 +968,7 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
             let table_targets = self.table_targets(last_start, &last);
             let mut table_edges = 0usize;
             for position in table_targets.clone() {
-                let target = self.tables.targets[position];
+                let target = self.structures.tables.targets[position];
                 if block_index.binary_search(&target).is_ok() {
                     table_edges += 1;
                     continue;
@@ -1009,7 +1011,7 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
                 }
             }
             for position in table_targets {
-                let target = self.tables.targets[position];
+                let target = self.structures.tables.targets[position];
                 if block_index.binary_search(&target).is_err() {
                     continue;
                 }
@@ -1131,7 +1133,7 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
         self.decoded = BTreeMap::new();
         self.failed = BTreeMap::new();
         self.rejected = BTreeSet::new();
-        self.tables = TableSet::default();
+        self.structures = StructureState::default();
         self.temp_release(self.temp_bytes);
         flow
     }
@@ -1147,7 +1149,7 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
         if !self.structural_roots {
             return self.resolve_overlaps();
         }
-        let structure = self.structure(&TableSet::default())?;
+        let structure = self.structure(&StructureState::default())?;
         let resolution = self.resolve_kept(&structure);
         self.release_structure(structure);
         self.apply_resolution(resolution?)
@@ -1163,7 +1165,7 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
         if decoded.table().is_none() || !self.options.recovers_structures() {
             return Some((UnresolvedReason::IndirectBranch, None));
         }
-        match self.tables.record(site) {
+        match self.structures.tables.record(site) {
             Some(record) => match record.reason {
                 None => None,
                 Some(UnresolvedReason::JumpTableOverlap) => Some((
@@ -1183,12 +1185,12 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
         }
     }
 
-    /// Positions of the table targets of `site` in `self.tables.targets`.
+    /// Positions of the table targets of `site` in `self.structures.tables.targets`.
     fn table_targets(&self, site: u32, decoded: &Decoded) -> std::ops::Range<usize> {
         if decoded.flow != FlowControl::IndirectBranch || decoded.table().is_none() {
             return 0..0;
         }
-        match self.tables.record(site) {
+        match self.structures.tables.record(site) {
             Some(record) if record.reason.is_none() => {
                 let first = record.first as usize;
                 first..first + record.count as usize
@@ -1207,8 +1209,8 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
     ) -> Result<(Vec<JumpTable>, Vec<DataRange>), CfgStop> {
         let mut jump_tables = Vec::new();
         let mut data_ranges: Vec<DataRange> = Vec::new();
-        for position in 0..self.tables.records.len() {
-            let record = self.tables.records[position];
+        for position in 0..self.structures.tables.records.len() {
+            let record = self.structures.tables.records[position];
             if record.reason.is_some() {
                 continue;
             }

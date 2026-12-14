@@ -6,11 +6,11 @@
 //! structure whose evidence disappears contributes no successor and no
 //! `DataRange` to the next round.
 
-use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
 use iced_x86::{Code, ConditionCode, FlowControl, Mnemonic};
 
+use super::rounds::{MAX_INSTRUCTION_BYTES, Resolution, StructureState};
 use super::*;
 use crate::symbols::{Relocations, TableState as RelocationState};
 use crate::x86::{CodeSize, Instruction, MemorySize, OperandKind, Register};
@@ -161,7 +161,7 @@ impl TableRecord {
         self.confirmed = false;
     }
 
-    fn ranges(&self) -> [Option<(u32, u32, DataKind)>; 2] {
+    pub(super) fn ranges(&self) -> [Option<(u32, u32, DataKind)>; 2] {
         if self.reason.is_some() {
             return [None, None];
         }
@@ -182,8 +182,8 @@ impl TableRecord {
     }
 }
 
-/// Structural state of a round. Two states are equal when every record
-/// (site, reason, descriptor, targets and confirmation) is equal.
+/// Jump tables of a round. Two sets are equal when every record (site,
+/// reason, descriptor, targets and confirmation) is equal.
 #[derive(Debug, Default)]
 pub(super) struct TableSet {
     pub records: Vec<TableRecord>,
@@ -231,17 +231,15 @@ impl TableSet {
         self.records.iter().filter(|record| record.reason.is_none())
     }
 
-    fn summary(&self) -> u64 {
-        let mut hasher = DefaultHasher::new();
+    pub(super) fn hash_into(&self, hasher: &mut impl Hasher) {
         for record in &self.records {
             TableRecord {
                 first: 0,
                 ..*record
             }
-            .hash(&mut hasher);
-            self.targets(record).hash(&mut hasher);
+            .hash(hasher);
+            self.targets(record).hash(hasher);
         }
-        hasher.finish()
     }
 
     /// Appends the records present and equal in both states.
@@ -260,7 +258,7 @@ impl TableSet {
 
     /// Rejects active tables whose targets are not all kept. Returns whether
     /// any record changed.
-    fn reject_unconfirmed(&mut self) -> bool {
+    pub(super) fn reject_unconfirmed(&mut self) -> bool {
         let mut changed = false;
         for record in &mut self.records {
             if record.reason.is_none() && !record.confirmed {
@@ -273,70 +271,19 @@ impl TableSet {
 
     /// Removes active tables that are not confirmed. Used by the reduction,
     /// which may only lose records.
-    fn drop_unconfirmed(&mut self) {
+    pub(super) fn drop_unconfirmed(&mut self) {
         self.records
             .retain(|record| record.reason.is_some() || record.confirmed);
+    }
+
+    /// Temporary bytes charged for the set.
+    pub(super) fn bytes(&self) -> u64 {
+        self.bytes
     }
 
     fn data_bytes(&self) -> u64 {
         self.records.capacity() as u64 * size_of::<TableRecord>() as u64
             + self.targets.capacity() as u64 * 4
-    }
-}
-
-/// Successor edges and data ranges that a resolution uses, from one state.
-pub(super) struct Structure {
-    /// `(site, target)`, sorted.
-    pub successors: Vec<(u32, u32)>,
-    /// `(start, end, site)`, sorted by start.
-    pub ranges: Vec<(u32, u32, u32)>,
-    bytes: u64,
-}
-
-impl Structure {
-    pub fn empty() -> Self {
-        Self {
-            successors: Vec::new(),
-            ranges: Vec::new(),
-            bytes: 0,
-        }
-    }
-}
-
-/// Kept set of one resolution, indexed by candidate.
-pub(super) struct Resolution {
-    pub keys: Vec<u32>,
-    pub records: Vec<Decoded>,
-    pub kept: Vec<bool>,
-    pub excluded: Vec<bool>,
-    bytes: u64,
-}
-
-/// Longest x86 instruction. A kept instruction that covers or precedes an
-/// address starts at most this many bytes before it.
-const MAX_INSTRUCTION_BYTES: u32 = 15;
-
-impl Resolution {
-    /// The kept instruction that starts at the closest address below
-    /// `index`, searched only where it could still end at that address.
-    fn previous_kept(&self, index: usize) -> Option<usize> {
-        let floor = self.keys[index].saturating_sub(MAX_INSTRUCTION_BYTES);
-        (0..index)
-            .rev()
-            .take_while(|&candidate| self.keys[candidate] >= floor)
-            .find(|&candidate| self.kept[candidate])
-    }
-
-    /// The kept instruction whose bytes contain `rva`.
-    fn covering(&self, rva: u32) -> Option<usize> {
-        let floor = rva.saturating_sub(MAX_INSTRUCTION_BYTES);
-        let below = self.keys.partition_point(|&key| key <= rva);
-        (0..below)
-            .rev()
-            .take_while(|&candidate| self.keys[candidate] >= floor)
-            .find(|&candidate| {
-                self.kept[candidate] && rva < self.records[candidate].end(self.keys[candidate])
-            })
     }
 }
 
@@ -359,230 +306,6 @@ enum Phase {
 }
 
 impl Builder<'_, '_, '_> {
-    /// Recovery rounds. Each round explores, resolves with the structures of
-    /// the previous round and recognizes structures again from the kept set.
-    /// It converges when the recognized state equals the state used for the
-    /// resolution and every table in it is confirmed. A repeated state or the
-    /// round limit starts the monotonic reduction. The kept set of the final
-    /// state is applied once, at the end.
-    pub(super) fn recover_structures(&mut self, decoder: &mut Decoder<'_>, kind: WorkKind) {
-        // One state summary per round, charged before the rounds start.
-        let history_bytes = u64::from(MAX_RECOVERY_ROUNDS) * size_of::<u64>() as u64;
-        if let Err(stop) = self.temp_reserve(history_bytes) {
-            self.stop(stop);
-            return;
-        }
-        let mut history = Vec::with_capacity(MAX_RECOVERY_ROUNDS as usize);
-        self.run_rounds(decoder, kind, &mut history);
-        drop(history);
-        self.temp_release(history_bytes);
-    }
-
-    fn run_rounds(&mut self, decoder: &mut Decoder<'_>, kind: WorkKind, history: &mut Vec<u64>) {
-        let mut current = TableSet::default();
-        let mut rounds = 0u32;
-        loop {
-            rounds += 1;
-            self.metrics.recovery_rounds = rounds;
-            self.enqueue_roots(&current);
-            self.decode(decoder, kind);
-            if self.stop.is_some() {
-                return self.abandon(current);
-            }
-            // Without a table-form candidate nothing can be recognized, and
-            // the explored set is still the closure of the entry alone.
-            if !self.structural_roots
-                && !self.decoded.values().any(|record| record.table().is_some())
-            {
-                return;
-            }
-            let (mut next, resolution) = match self.recognize_round(&current, decoder) {
-                Ok(round) => round,
-                Err(stop) => {
-                    self.stop(stop);
-                    return self.abandon(current);
-                }
-            };
-            let compared = current.records.len().max(next.records.len()) as u64;
-            if let Err(stop) = self
-                .budget
-                .charge_reserved_work(compared.saturating_mul(STATE_COMPARE_WORK))
-            {
-                self.stop(stop);
-                self.release_resolution(resolution);
-                self.drop_table_set(next);
-                return self.abandon(current);
-            }
-            // Rejecting an unconfirmed table changes the state, so it is not
-            // a fixed point.
-            if next == current && !next.reject_unconfirmed() {
-                self.drop_table_set(next);
-                self.settle_final(current, resolution);
-                return;
-            }
-            self.release_resolution(resolution);
-            let summary = next.summary();
-            if rounds >= MAX_RECOVERY_ROUNDS || history.contains(&summary) {
-                self.reduce(current, next, decoder);
-                return;
-            }
-            history.push(current.summary());
-            self.drop_table_set(current);
-            self.set_table_reserve(&next);
-            current = next;
-        }
-    }
-
-    /// Ends recovery without structures after a quota stop. The final
-    /// resolution in `finish` keeps only what the entry reaches without them.
-    fn abandon(&mut self, current: TableSet) {
-        if current.active().next().is_some() {
-            self.unsettled = true;
-        }
-        self.drop_table_set(current);
-        self.set_table_reserve(&TableSet::default());
-    }
-
-    fn settle_final(&mut self, tables: TableSet, resolution: Resolution) {
-        match self.apply_resolution(resolution) {
-            Ok(()) => {
-                self.resolved = true;
-                self.tables = tables;
-            }
-            Err(stop) => {
-                self.stop(stop);
-                self.abandon(tables);
-            }
-        }
-    }
-
-    /// Monotonic reduction. `R` starts as the records equal in the last two
-    /// states and only loses records, so it ends in at most `|R| + 1` steps.
-    /// If it does not settle, no structure is kept.
-    fn reduce(&mut self, previous: TableSet, next: TableSet, decoder: &mut Decoder<'_>) {
-        self.unsettled = true;
-        let reduced = self.intersect(&previous, &next);
-        self.drop_table_set(previous);
-        self.drop_table_set(next);
-        let mut reduced = match reduced {
-            Ok(reduced) => reduced,
-            Err(stop) => {
-                self.stop(stop);
-                return self.abandon(TableSet::default());
-            }
-        };
-        reduced.drop_unconfirmed();
-        for _ in 0..=reduced.records.len() {
-            self.set_table_reserve(&reduced);
-            let (recognized, resolution) = match self.recognize_round(&reduced, decoder) {
-                Ok(round) => round,
-                Err(stop) => {
-                    self.stop(stop);
-                    return self.abandon(reduced);
-                }
-            };
-            let narrowed = self.intersect(&reduced, &recognized);
-            self.drop_table_set(recognized);
-            let mut narrowed = match narrowed {
-                Ok(narrowed) => narrowed,
-                Err(stop) => {
-                    self.release_resolution(resolution);
-                    self.stop(stop);
-                    return self.abandon(reduced);
-                }
-            };
-            narrowed.drop_unconfirmed();
-            if narrowed == reduced {
-                self.drop_table_set(narrowed);
-                return self.settle_final(reduced, resolution);
-            }
-            self.release_resolution(resolution);
-            self.drop_table_set(reduced);
-            reduced = narrowed;
-        }
-        self.abandon(reduced);
-    }
-
-    fn enqueue_roots(&mut self, set: &TableSet) {
-        for record in set.active() {
-            for &target in set.targets(record) {
-                if target >= self.start_rva && target < self.end_rva {
-                    self.structural_roots = true;
-                    self.enqueue(target);
-                }
-            }
-        }
-    }
-
-    /// Resolution with the structures of `current`, and the structures
-    /// recognized from its kept set.
-    fn recognize_round(
-        &mut self,
-        current: &TableSet,
-        decoder: &mut Decoder<'_>,
-    ) -> Result<(TableSet, Resolution), CfgStop> {
-        let structure = self.structure(current)?;
-        let resolution = self.resolve_kept(&structure);
-        self.release_structure(structure);
-        let resolution = resolution?;
-        match self.recognize(&resolution, current, decoder) {
-            Ok(recognized) => Ok((recognized, resolution)),
-            Err(stop) => {
-                self.release_resolution(resolution);
-                Err(stop)
-            }
-        }
-    }
-
-    pub(super) fn structure(&mut self, set: &TableSet) -> Result<Structure, CfgStop> {
-        let mut structure = Structure::empty();
-        let filled = self.fill_structure(set, &mut structure);
-        structure.bytes = (structure.successors.capacity() * size_of::<(u32, u32)>()
-            + structure.ranges.capacity() * size_of::<(u32, u32, u32)>())
-            as u64;
-        if let Err(stop) = filled {
-            self.release_structure(structure);
-            return Err(stop);
-        }
-        structure.successors.sort_unstable();
-        structure.ranges.sort_unstable();
-        Ok(structure)
-    }
-
-    fn fill_structure(&mut self, set: &TableSet, structure: &mut Structure) -> Result<(), CfgStop> {
-        for record in set.active() {
-            for &target in set.targets(record) {
-                push_accounted(
-                    &mut structure.successors,
-                    (record.site, target),
-                    self.budget,
-                    &mut self.temp_bytes,
-                )?;
-            }
-            for (start, end, _) in record.ranges().into_iter().flatten() {
-                push_accounted(
-                    &mut structure.ranges,
-                    (start, end, record.site),
-                    self.budget,
-                    &mut self.temp_bytes,
-                )?;
-            }
-        }
-        Ok(())
-    }
-
-    pub(super) fn release_structure(&mut self, structure: Structure) {
-        let bytes = structure.bytes;
-        drop(structure);
-        self.temp_release(bytes);
-    }
-
-    pub(super) fn release_resolution(&mut self, resolution: Resolution) {
-        let bytes = resolution.bytes;
-        drop(resolution);
-        self.temp_release(bytes);
-    }
-
     pub(super) fn drop_table_set(&mut self, set: TableSet) {
         let bytes = set.bytes;
         drop(set);
@@ -591,7 +314,11 @@ impl Builder<'_, '_, '_> {
 
     /// Records of `left` equal in `right`. The memory is charged before the
     /// vectors are built, from the size of `left`.
-    fn intersect(&mut self, left: &TableSet, right: &TableSet) -> Result<TableSet, CfgStop> {
+    pub(super) fn intersect_tables(
+        &mut self,
+        left: &TableSet,
+        right: &TableSet,
+    ) -> Result<TableSet, CfgStop> {
         let bytes = (left.records.len() * size_of::<TableRecord>() + left.targets.len() * 4) as u64;
         self.temp_reserve(bytes)?;
         let mut result = TableSet {
@@ -603,206 +330,11 @@ impl Builder<'_, '_, '_> {
         Ok(result)
     }
 
-    /// Finish work and bytes for the tables of `set`, kept aside like the
-    /// per-instruction finish reserve.
-    fn set_table_reserve(&mut self, set: &TableSet) {
-        let mut work = 0u64;
-        let mut temp = 0u64;
-        for record in set.active() {
-            let targets = u64::from(record.count);
-            work = work
-                .saturating_add(FINISH_WORK_PER_TABLE)
-                .saturating_add(EDGE_WORK.saturating_mul(targets));
-            temp = temp
-                .saturating_add(FINISH_TEMP_PER_TABLE)
-                .saturating_add(FINISH_TEMP_PER_TABLE_TARGET.saturating_mul(targets));
-        }
-        self.table_finish = (work, temp);
-        self.budget.set_finish_reserve(
-            self.finish_work.saturating_add(work),
-            self.finish_temp.saturating_add(temp),
-        );
-    }
-
-    /// Resolution over the whole explored set, with the structural successors
-    /// and data ranges of one state. Nothing is removed from the explored set.
-    pub(super) fn resolve_kept(&mut self, structure: &Structure) -> Result<Resolution, CfgStop> {
-        let count = self.decoded.len();
-        // Keys, records, kept and excluded flags, probe, cover and stack.
-        let per_candidate = 4 + size_of::<Decoded>() as u64 + 2 + 1 + 4 + 4;
-        let bytes = (count as u64)
-            .saturating_mul(per_candidate)
-            .saturating_add(structure.ranges.len() as u64);
-        self.temp_reserve(bytes)?;
-        let keys: Vec<u32> = self.decoded.keys().copied().collect();
-        let records: Vec<Decoded> = self.decoded.values().copied().collect();
-        let mut resolution = Resolution {
-            kept: vec![false; count],
-            excluded: vec![false; count],
-            keys,
-            records,
-            bytes,
-        };
-        if let Err(stop) = self.settle(&mut resolution, structure) {
-            self.release_resolution(resolution);
-            return Err(stop);
-        }
-        Ok(resolution)
-    }
-
-    #[allow(clippy::needless_range_loop)]
-    fn settle(
-        &mut self,
-        resolution: &mut Resolution,
-        structure: &Structure,
-    ) -> Result<(), CfgStop> {
-        let count = resolution.keys.len();
-        let graph = CandidateGraph {
-            keys: &resolution.keys,
-            records: &resolution.records,
-            end_rva: self.end_rva,
-            start: resolution.keys.binary_search(&self.start_rva).ok(),
-            structural: &structure.successors,
-        };
-        let excluded = &mut resolution.excluded;
-        let reach = &mut resolution.kept;
-        let mut probe = vec![false; count];
-        let mut cover = vec![0u32; count];
-        let mut dropped_ranges = vec![false; structure.ranges.len()];
-        let mut stack: Vec<u32> = Vec::with_capacity(count);
-        let mut repairs = 0u32;
-        // Each pass visits every candidate, structural edge and range.
-        let pass = (count as u64)
-            .saturating_add(structure.successors.len() as u64)
-            .saturating_add(structure.ranges.len() as u64)
-            .saturating_mul(RESOLVE_WORK);
-        loop {
-            self.budget.charge_reserved_work(pass)?;
-            graph.reach(excluded, reach, &mut stack);
-            let mut max_end = 0u32;
-            let mut coverer = 0usize;
-            let mut conflict = None;
-            for index in 0..count {
-                if !reach[index] {
-                    continue;
-                }
-                if graph.keys[index] < max_end {
-                    conflict = Some((coverer, index));
-                    break;
-                }
-                let end = graph.records[index].end(graph.keys[index]);
-                if end > max_end {
-                    max_end = end;
-                    coverer = index;
-                }
-            }
-            if let Some((lower, higher)) = conflict {
-                self.budget.charge_reserved_work(pass)?;
-                excluded[higher] = true;
-                graph.reach(excluded, &mut probe, &mut stack);
-                if !probe[lower] {
-                    excluded[higher] = false;
-                    excluded[lower] = true;
-                }
-                continue;
-            }
-            // A kept instruction that intersects a table loses unless the
-            // table's site is reachable only through it, as for overlapping
-            // instructions. Then the range is dropped for this resolution.
-            let mut range_conflict = None;
-            for (range, &(start, end, site)) in structure.ranges.iter().enumerate() {
-                if dropped_ranges[range] {
-                    continue;
-                }
-                let first = graph
-                    .keys
-                    .partition_point(|&key| key < start.saturating_sub(MAX_INSTRUCTION_BYTES))
-                    .saturating_sub(1);
-                let hit = (first..count)
-                    .take_while(|&index| graph.keys[index] < end)
-                    .find(|&index| {
-                        reach[index] && graph.records[index].end(graph.keys[index]) > start
-                    });
-                if let Some(index) = hit {
-                    range_conflict = Some((range, index, site));
-                    break;
-                }
-            }
-            if let Some((range, index, site)) = range_conflict {
-                self.budget.charge_reserved_work(pass)?;
-                excluded[index] = true;
-                graph.reach(excluded, &mut probe, &mut stack);
-                let site_kept = graph
-                    .keys
-                    .binary_search(&site)
-                    .is_ok_and(|site| probe[site]);
-                if !site_kept {
-                    excluded[index] = false;
-                    dropped_ranges[range] = true;
-                }
-                continue;
-            }
-            if repairs >= MAX_REPAIR_ROUNDS {
-                break;
-            }
-            let mut running = 0u32;
-            for index in 0..count {
-                cover[index] = running;
-                if reach[index] {
-                    running = running.max(graph.records[index].end(graph.keys[index]));
-                }
-            }
-            let mut repaired = false;
-            for index in (0..count).filter(|&index| reach[index]) {
-                for successor in graph.successors(index) {
-                    if let Ok(next) = graph.keys.binary_search(&successor)
-                        && excluded[next]
-                        && cover[next] <= graph.keys[next]
-                        && !inside_range(structure, &dropped_ranges, graph.keys[next])
-                    {
-                        excluded[next] = false;
-                        repaired = true;
-                    }
-                }
-            }
-            if !repaired {
-                break;
-            }
-            repairs += 1;
-        }
-        Ok(())
-    }
-
-    /// Removes unreachable candidates and records rejected ones, as the
-    /// resolution without structures does.
-    pub(super) fn apply_resolution(&mut self, resolution: Resolution) -> Result<(), CfgStop> {
-        let rejected = resolution
-            .excluded
-            .iter()
-            .zip(&resolution.kept)
-            .filter(|&(&excluded, _)| excluded)
-            .count() as u64;
-        let result = self.temp_reserve(rejected.saturating_mul(REJECTED_BYTES));
-        if result.is_ok() {
-            for index in 0..resolution.keys.len() {
-                if resolution.excluded[index] {
-                    self.rejected.insert(resolution.keys[index]);
-                }
-                if !resolution.kept[index] {
-                    self.decoded.remove(&resolution.keys[index]);
-                }
-            }
-            self.metrics.overlap_conflicts = u32::try_from(rejected).unwrap_or(u32::MAX);
-        }
-        self.release_resolution(resolution);
-        result
-    }
-
     /// Recognizes every kept table site against the kept set.
-    fn recognize(
+    pub(super) fn recognize_tables(
         &mut self,
         resolution: &Resolution,
-        current: &TableSet,
+        current: &StructureState,
         decoder: &mut Decoder<'_>,
     ) -> Result<TableSet, CfgStop> {
         let candidates = resolution.keys.len() as u64;
@@ -830,7 +362,7 @@ impl Builder<'_, '_, '_> {
     fn recognize_sites(
         &mut self,
         resolution: &Resolution,
-        current: &TableSet,
+        current: &StructureState,
         decoder: &mut Decoder<'_>,
         sites: &[usize],
         mut set: TableSet,
@@ -880,7 +412,8 @@ impl Builder<'_, '_, '_> {
         self.budget.return_relocations(relocations);
         self.temp_release(incoming.1);
         set.bytes = set.data_bytes();
-        if let Err(stop) = result.and_then(|()| self.check_conflicts(resolution, current, &mut set))
+        if let Err(stop) =
+            result.and_then(|()| self.check_conflicts(resolution, &current.tables, &mut set))
         {
             self.drop_table_set(set);
             return Err(stop);
@@ -893,7 +426,7 @@ impl Builder<'_, '_, '_> {
     fn incoming(
         &mut self,
         resolution: &Resolution,
-        current: &TableSet,
+        current: &StructureState,
     ) -> Result<(Vec<u32>, u64), CfgStop> {
         let mut targets = Vec::new();
         let mut bytes = 0u64;
@@ -911,11 +444,9 @@ impl Builder<'_, '_, '_> {
                 result = push(self, target);
             }
         }
-        for record in current.active() {
-            for &target in current.targets(record) {
-                if result.is_ok() {
-                    result = push(self, target);
-                }
+        for target in current.targets() {
+            if result.is_ok() {
+                result = push(self, target);
             }
         }
         if let Err(stop) = result {
@@ -1418,14 +949,6 @@ fn intersects_kept(resolution: &Resolution, start: u32, end: u32) -> bool {
         .any(|index| {
             resolution.kept[index] && resolution.records[index].end(resolution.keys[index]) > start
         })
-}
-
-fn inside_range(structure: &Structure, dropped: &[bool], rva: u32) -> bool {
-    structure
-        .ranges
-        .iter()
-        .zip(dropped)
-        .any(|(&(start, end, _), &dropped)| !dropped && start <= rva && rva < end)
 }
 
 /// Whether `instruction` may change the selector. While the selector is the
