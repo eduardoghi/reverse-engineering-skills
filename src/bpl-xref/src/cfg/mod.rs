@@ -9,7 +9,7 @@ mod build;
 mod cache;
 
 pub use budget::{
-    CfgBudget, CfgError, CfgLimits, CfgResource, CfgStats, CfgStop, FlowLease, WorkKind,
+    BuildKind, CfgBudget, CfgError, CfgLimits, CfgResource, CfgStats, CfgStop, FlowLease, WorkKind,
 };
 pub(crate) use build::build_flow_accounted;
 pub use cache::{CacheStats, FlowCache};

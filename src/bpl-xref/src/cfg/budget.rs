@@ -89,6 +89,59 @@ pub enum CfgResource {
     SingleFlow,
 }
 
+/// Decoding that starts a flow. Only these kinds can build one, so a build
+/// is always charged to the per-flow quota. Other work kinds are not
+/// accepted by `CfgBudget::build_flow`.
+///
+/// ```compile_fail
+/// use bpl_xref::cfg::{BuildKind, WorkKind};
+/// std::convert::identity::<BuildKind>(WorkKind::Query);
+/// ```
+///
+/// Charges and reservations are internal to the CFG. A consumer cannot
+/// call them.
+///
+/// ```compile_fail
+/// use bpl_xref::Budget;
+/// use bpl_xref::cfg::{CfgBudget, CfgLimits, WorkKind};
+/// let mut parent = Budget::default();
+/// let mut budget = CfgBudget::new(&mut parent, CfgLimits::default());
+/// budget.charge_work(1, WorkKind::Query).unwrap();
+/// ```
+///
+/// ```compile_fail
+/// use bpl_xref::Budget;
+/// use bpl_xref::cfg::{CfgBudget, CfgLimits};
+/// let mut parent = Budget::default();
+/// let mut budget = CfgBudget::new(&mut parent, CfgLimits::default());
+/// budget.release_retained(1);
+/// ```
+///
+/// The public surface that a consumer uses compiles.
+///
+/// ```
+/// use bpl_xref::Budget;
+/// use bpl_xref::cfg::{BuildKind, CfgBudget, CfgLimits, WorkKind};
+/// let mut parent = Budget::default();
+/// let budget = CfgBudget::new(&mut parent, CfgLimits::default());
+/// assert_eq!(WorkKind::from(BuildKind::Reconstruction), WorkKind::Reconstruction);
+/// assert_eq!(budget.live_bytes(), 0);
+/// ```
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BuildKind {
+    InitialDecode,
+    Reconstruction,
+}
+
+impl From<BuildKind> for WorkKind {
+    fn from(kind: BuildKind) -> Self {
+        match kind {
+            BuildKind::InitialDecode => WorkKind::InitialDecode,
+            BuildKind::Reconstruction => WorkKind::Reconstruction,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum WorkKind {
     InitialDecode,
@@ -284,7 +337,7 @@ impl<'a> CfgBudget<'a> {
         self.shared.borrow().stats
     }
 
-    pub fn reset_flow_work(&mut self) {
+    pub(crate) fn reset_flow_work(&mut self) {
         let mut shared = self.shared.borrow_mut();
         shared.flow_work = 0;
         shared.reserved_work = 0;
@@ -293,13 +346,13 @@ impl<'a> CfgBudget<'a> {
 
     /// Work and temporary bytes kept aside so finishing blocks and edges can
     /// always run after decoding stops on a quota.
-    pub fn set_finish_reserve(&mut self, work: u64, temp: u64) {
+    pub(crate) fn set_finish_reserve(&mut self, work: u64, temp: u64) {
         let mut shared = self.shared.borrow_mut();
         shared.reserved_work = work;
         shared.reserved_temp = temp;
     }
 
-    pub fn clear_finish_reserve(&mut self) {
+    pub(crate) fn clear_finish_reserve(&mut self) {
         let mut shared = self.shared.borrow_mut();
         shared.reserved_work = 0;
         shared.reserved_temp = 0;
@@ -309,7 +362,7 @@ impl<'a> CfgBudget<'a> {
         shared.peak_live_bytes = shared.peak_live_bytes.max(shared.live_bytes);
     }
 
-    pub fn ensure_decode_budget(&self, kind: WorkKind) -> Result<(), CfgStop> {
+    pub(crate) fn ensure_decode_budget(&self, kind: WorkKind) -> Result<(), CfgStop> {
         let shared = self.shared.borrow();
         let reserve = if matches!(kind, WorkKind::InitialDecode | WorkKind::Reconstruction) {
             shared.reserved_work
@@ -327,7 +380,11 @@ impl<'a> CfgBudget<'a> {
         Ok(())
     }
 
-    pub fn observe_decoder_work(&mut self, before: u64, kind: WorkKind) -> Result<(), CfgStop> {
+    pub(crate) fn observe_decoder_work(
+        &mut self,
+        before: u64,
+        kind: WorkKind,
+    ) -> Result<(), CfgStop> {
         let after = self.parent.used().work;
         let units = after.saturating_sub(before);
         self.record_work(units, kind)
@@ -347,7 +404,7 @@ impl<'a> CfgBudget<'a> {
         self.factory = Some(factory);
     }
 
-    pub fn charge_work(&mut self, units: u64, kind: WorkKind) -> Result<(), CfgStop> {
+    pub(crate) fn charge_work(&mut self, units: u64, kind: WorkKind) -> Result<(), CfgStop> {
         {
             let shared = self.shared.borrow();
             self.check_work(&shared, units, kind, 0)?;
@@ -363,6 +420,16 @@ impl<'a> CfgBudget<'a> {
         kind: WorkKind,
         reserve: u64,
     ) -> Result<(), CfgStop> {
+        // Same precedence as `record_work`: session, then flow, then redecode.
+        if units
+            > self
+                .limits
+                .session_work
+                .saturating_sub(shared.session_work)
+                .saturating_sub(reserve)
+        {
+            return Err(CfgStop::Resource(CfgResource::SessionWork));
+        }
         if counts_for_flow(kind)
             && units
                 > self
@@ -372,15 +439,6 @@ impl<'a> CfgBudget<'a> {
                     .saturating_sub(reserve)
         {
             return Err(CfgStop::Resource(CfgResource::FlowWork));
-        }
-        if units
-            > self
-                .limits
-                .session_work
-                .saturating_sub(shared.session_work)
-                .saturating_sub(reserve)
-        {
-            return Err(CfgStop::Resource(CfgResource::SessionWork));
         }
         if matches!(
             kind,
@@ -428,7 +486,7 @@ impl<'a> CfgBudget<'a> {
         Ok(())
     }
 
-    pub fn reserve_temp(&mut self, bytes: u64) -> Result<(), CfgStop> {
+    pub(crate) fn reserve_temp(&mut self, bytes: u64) -> Result<(), CfgStop> {
         if bytes > u64::from(u32::MAX) {
             return Err(CfgStop::Resource(CfgResource::TempMemory));
         }
@@ -445,7 +503,7 @@ impl<'a> CfgBudget<'a> {
         self.reserve_bytes(bytes, Pool::Temp)
     }
 
-    pub fn release_temp(&mut self, bytes: u64) {
+    pub(crate) fn release_temp(&mut self, bytes: u64) {
         let mut shared = self.shared.borrow_mut();
         let bytes = bytes.min(shared.temp_bytes);
         shared.temp_bytes -= bytes;
@@ -454,7 +512,7 @@ impl<'a> CfgBudget<'a> {
 
     /// Reserve memory whose lifetime outlives construction. It is capped by
     /// the retained-memory limit and by the total live-memory limit.
-    pub fn reserve_retained(&mut self, bytes: u64) -> Result<(), CfgStop> {
+    pub(crate) fn reserve_retained(&mut self, bytes: u64) -> Result<(), CfgStop> {
         if bytes > u64::from(u32::MAX) {
             return Err(CfgStop::Resource(CfgResource::RetainedMemory));
         }
@@ -472,7 +530,7 @@ impl<'a> CfgBudget<'a> {
         self.reserve_bytes(bytes, Pool::Retained)
     }
 
-    pub fn release_retained(&mut self, bytes: u64) {
+    pub(crate) fn release_retained(&mut self, bytes: u64) {
         Self::release_retained_shared(&self.shared, bytes);
     }
 
@@ -485,7 +543,7 @@ impl<'a> CfgBudget<'a> {
 
     /// Move accounted temporary memory to retained memory without charging
     /// the parent again or lowering live bytes.
-    pub fn transfer_temp_to_retained(&mut self, bytes: u64) -> Result<(), CfgStop> {
+    pub(crate) fn transfer_temp_to_retained(&mut self, bytes: u64) -> Result<(), CfgStop> {
         let mut shared = self.shared.borrow_mut();
         debug_assert!(
             bytes <= shared.temp_bytes,
@@ -585,7 +643,7 @@ impl<'a> CfgBudget<'a> {
         imports: &ImportTable<'_>,
         start: Va,
         options: FlowOptions,
-        kind: WorkKind,
+        kind: BuildKind,
     ) -> Result<FlowLease, CfgError> {
         let flow = build::build_flow_accounted(image, index, imports, start, options, self, kind)?;
         Ok(FlowLease::new(flow, Rc::clone(&self.shared)))

@@ -3,7 +3,7 @@
 use std::mem::size_of;
 
 use bpl_xref::cfg::{
-    BasicBlock, CallKind, CallRef, CfgBudget, CfgError, CfgLimits, CfgResource,
+    BasicBlock, BuildKind, CallKind, CallRef, CfgBudget, CfgError, CfgLimits, CfgResource,
     EDGE_CONDITIONAL_FALSE, EDGE_CONDITIONAL_TRUE, EDGE_NEXT, EDGE_UNCONDITIONAL, Edge, FlowCache,
     FlowOptions, FlowStatus, PartialReason, UnresolvedEdge, UnresolvedReason,
 };
@@ -328,7 +328,7 @@ fn build_owned(
             imports,
             Va(BASE + u64::from(start)),
             FlowOptions::default(),
-            bpl_xref::cfg::WorkKind::InitialDecode,
+            bpl_xref::cfg::BuildKind::InitialDecode,
         )
         .unwrap();
     Snapshot::from_flow(&lease)
@@ -735,7 +735,7 @@ fn build_owned_with_base(
             imports,
             Va(base + u64::from(start)),
             FlowOptions::default(),
-            bpl_xref::cfg::WorkKind::InitialDecode,
+            bpl_xref::cfg::BuildKind::InitialDecode,
         )
         .unwrap();
     Snapshot::from_flow(&lease)
@@ -908,7 +908,7 @@ fn budget_exhaustion_is_a_partial_flow() {
             &imports,
             Va(BASE + u64::from(TEXT_RVA)),
             FlowOptions::default(),
-            bpl_xref::cfg::WorkKind::InitialDecode,
+            bpl_xref::cfg::BuildKind::InitialDecode,
         )
         .unwrap();
     assert!(matches!(
@@ -937,7 +937,7 @@ fn exhausted_parent_budget_returns_a_partial_flow() {
             &imports,
             Va(BASE + u64::from(TEXT_RVA)),
             FlowOptions::default(),
-            bpl_xref::cfg::WorkKind::InitialDecode,
+            bpl_xref::cfg::BuildKind::InitialDecode,
         )
         .unwrap();
     assert!(matches!(
@@ -964,7 +964,7 @@ fn flow_lease_accounts_retained_memory_and_releases_on_drop() {
                 &imports,
                 start,
                 FlowOptions::default(),
-                bpl_xref::cfg::WorkKind::InitialDecode,
+                bpl_xref::cfg::BuildKind::InitialDecode,
             )
             .unwrap();
         assert_eq!(lease.status, FlowStatus::Complete);
@@ -982,7 +982,7 @@ fn flow_lease_accounts_retained_memory_and_releases_on_drop() {
                 &imports,
                 Va(BASE + u64::from(TEXT_RVA)),
                 FlowOptions::default(),
-                bpl_xref::cfg::WorkKind::InitialDecode,
+                bpl_xref::cfg::BuildKind::InitialDecode,
             )
             .unwrap();
         assert_eq!(budget.retained_bytes(), first_released + second.live_bytes);
@@ -1021,7 +1021,7 @@ fn single_flow_limit_is_applied_during_construction() {
             &imports,
             Va(BASE + u64::from(TEXT_RVA)),
             FlowOptions::default(),
-            bpl_xref::cfg::WorkKind::InitialDecode,
+            bpl_xref::cfg::BuildKind::InitialDecode,
         )
         .unwrap();
     assert!(matches!(
@@ -1247,7 +1247,7 @@ fn decode_quota_exhaustion_keeps_finish_space_and_invariants() {
             &imports,
             Va(BASE + u64::from(TEXT_RVA)),
             FlowOptions::default(),
-            bpl_xref::cfg::WorkKind::InitialDecode,
+            bpl_xref::cfg::BuildKind::InitialDecode,
         )
         .unwrap();
     assert!(matches!(
@@ -1320,7 +1320,7 @@ fn adversarial_code_keeps_invariants_and_quota() {
                     &imports,
                     Va(BASE + u64::from(start)),
                     FlowOptions::default(),
-                    bpl_xref::cfg::WorkKind::InitialDecode,
+                    bpl_xref::cfg::BuildKind::InitialDecode,
                 )
                 .unwrap();
             assert!(!matches!(lease.status, FlowStatus::Failed(_)));
@@ -1552,7 +1552,7 @@ fn span_end_fallthrough_is_partial_with_span_reason() {
             &imports,
             Va(BASE + u64::from(TEXT_RVA)),
             options,
-            bpl_xref::cfg::WorkKind::InitialDecode,
+            bpl_xref::cfg::BuildKind::InitialDecode,
         )
         .unwrap();
     assert!(matches!(
@@ -1645,7 +1645,7 @@ fn partial_flow_keeps_deferred_mandatory_edges() {
             &imports,
             Va(BASE + u64::from(TEXT_RVA)),
             FlowOptions::default(),
-            bpl_xref::cfg::WorkKind::InitialDecode,
+            bpl_xref::cfg::BuildKind::InitialDecode,
         )
         .unwrap();
     assert!(matches!(lease.status, FlowStatus::Partial(_)));
@@ -1681,7 +1681,7 @@ fn quota_smaller_than_decoder_scratch_or_instruction_is_partial_without_panic() 
                 &imports,
                 Va(BASE + u64::from(TEXT_RVA)),
                 FlowOptions::default(),
-                bpl_xref::cfg::WorkKind::InitialDecode,
+                bpl_xref::cfg::BuildKind::InitialDecode,
             )
             .unwrap();
         assert_eq!(
@@ -1804,7 +1804,7 @@ fn finalization_block_limit_stays_coherent() {
             &imports,
             Va(BASE + u64::from(TEXT_RVA)),
             options,
-            bpl_xref::cfg::WorkKind::InitialDecode,
+            bpl_xref::cfg::BuildKind::InitialDecode,
         )
         .unwrap();
     assert!(matches!(
@@ -1951,12 +1951,12 @@ fn lease_for(
             imports,
             Va(BASE + u64::from(start)),
             FlowOptions::default(),
-            bpl_xref::cfg::WorkKind::InitialDecode,
+            bpl_xref::cfg::BuildKind::InitialDecode,
         )
         .unwrap()
 }
 
-// Regression of audit D1. The call at 0x1006 belongs to an instruction that
+// The call at 0x1006 belongs to an instruction that
 // overlap resolution rejects, and no block is pruned afterwards.
 #[test]
 fn rejected_instruction_leaves_no_call_or_reference() {
@@ -1986,7 +1986,7 @@ fn rejected_instruction_leaves_no_call_or_reference() {
     );
 }
 
-// Regression of audit D2. A target queued by a rejected instruction must not
+// A target queued by a rejected instruction must not
 // reject the reachable ret at 0x1031.
 #[test]
 fn target_queued_by_a_rejected_instruction_does_not_block_reachable_code() {
@@ -2019,7 +2019,7 @@ fn target_queued_by_a_rejected_instruction_does_not_block_reachable_code() {
     );
 }
 
-// Regression of audit D3. An invalid target ends only its own path, in both
+// An invalid target ends only its own path, in both
 // directions, and is reported once.
 #[test]
 fn invalid_target_keeps_independent_paths_in_both_directions() {
@@ -2074,7 +2074,7 @@ fn invalid_arm_does_not_stop_other_arms() {
     );
 }
 
-// Regression of audit D4. Parent exhaustion keeps the parent counter that
+// Parent exhaustion keeps the parent counter that
 // refused the charge.
 #[test]
 fn parent_exhaustion_reports_parent_memory_or_parent_work() {
@@ -2116,7 +2116,7 @@ fn parent_exhaustion_reports_parent_memory_or_parent_work() {
     }
 }
 
-// Regression of audit D5. A hit with the parent exhausted returns an empty
+// A hit with the parent exhausted returns an empty
 // partial flow and leaves the stored complete flow and its LRU position alone.
 #[test]
 fn cache_query_without_work_is_partial_and_keeps_the_stored_flow() {
@@ -2168,7 +2168,7 @@ fn cache_query_without_work_is_partial_and_keeps_the_stored_flow() {
     assert!(cache.retained_bytes() >= stored_bytes + cache.admin_bytes());
 }
 
-// Regression of audit D6. Thousands of insertions and evictions keep the
+// Thousands of insertions and evictions keep the
 // retained bytes equal to what the cache really holds, while cumulative
 // accounting keeps growing.
 #[test]
@@ -2219,7 +2219,7 @@ fn long_cache_regime_keeps_retained_memory_stable() {
     assert_eq!(budget.live_bytes(), budget.session_bytes());
 }
 
-// Regression of audit D7. The fallthrough of a call that was not decoded
+// The fallthrough of a call that was not decoded
 // because of a quota stays as a deferred reference.
 #[test]
 fn call_fallthrough_stopped_by_quota_is_deferred() {
@@ -2258,7 +2258,7 @@ fn call_fallthrough_stopped_by_quota_is_deferred() {
     }
 }
 
-// Regression of audit D8. Retained and temporary quota failures keep their
+// Retained and temporary quota failures keep their
 // own reasons and never become SingleFlow.
 #[test]
 fn retained_and_temporary_quota_failures_keep_their_reasons() {
@@ -2298,7 +2298,7 @@ fn retained_and_temporary_quota_failures_keep_their_reasons() {
     assert!(statuses.contains("Partial(Resource(TempMemory))"));
 }
 
-// Regression of audit D9. A strong function start is an exit on either side of
+// A strong function start is an exit on either side of
 // the entry. A backward jump to a start without strong metadata stays outside
 // the span instead of becoming a presumed tail call.
 #[test]
@@ -2475,7 +2475,7 @@ fn small_and_large_functions() -> Vec<u8> {
     image(&text)
 }
 
-// R1. A query does not inherit the per-flow construction work of the flow
+// A query does not inherit the per-flow construction work of the flow
 // built before it, whatever residue that build left.
 #[test]
 fn query_after_a_flow_that_exhausted_flow_work_is_not_refused() {
@@ -2507,7 +2507,7 @@ fn query_after_a_flow_that_exhausted_flow_work_is_not_refused() {
     }
 }
 
-// R1. A hit after a construction stopped by FlowWork, and many repeated hits,
+// A hit after a construction stopped by FlowWork, and many repeated hits,
 // are limited only by the session and parent work.
 #[test]
 fn cache_hits_are_not_limited_by_flow_work() {
@@ -2545,7 +2545,7 @@ fn cache_hits_are_not_limited_by_flow_work() {
     assert!(budget.session_work() > session_before + 5_000 * 4);
 }
 
-// R1. Session and parent work still bound the queries.
+// Session and parent work still bound the queries.
 #[test]
 fn queries_stop_on_session_or_parent_work() {
     let data = small_and_large_functions();
@@ -2586,7 +2586,7 @@ fn queries_stop_on_session_or_parent_work() {
     }
 }
 
-// R2. An edge quota that cuts a block's mandatory successors must not leave
+// An edge quota that cuts a block's mandatory successors must not leave
 // blocks without them.
 #[test]
 fn edge_quota_never_leaves_blocks_without_successors() {
@@ -2606,7 +2606,7 @@ fn edge_quota_never_leaves_blocks_without_successors() {
                     max_edges,
                     ..FlowOptions::default()
                 },
-                bpl_xref::cfg::WorkKind::InitialDecode,
+                bpl_xref::cfg::BuildKind::InitialDecode,
             )
             .unwrap();
         check_snapshot(&view, &lease);
@@ -2623,7 +2623,7 @@ fn edge_quota_never_leaves_blocks_without_successors() {
     }
 }
 
-// R2. Every temporary quota that fails during finalization leaves either a
+// Every temporary quota that fails during finalization leaves either a
 // complete flow or a coherent one, and the block index always matches the
 // blocks.
 #[test]
@@ -2652,7 +2652,7 @@ fn finalization_failures_at_every_temporary_quota_stay_coherent() {
     assert!(reasons.contains("Partial(Resource(TempMemory))"));
 }
 
-// R2. A work quota that runs out while calls, references or edges are being
+// A work quota that runs out while calls, references or edges are being
 // generated leaves no block without its successors.
 #[test]
 fn finalization_work_failures_stay_coherent() {
@@ -2683,4 +2683,165 @@ fn finalization_work_failures_stay_coherent() {
     assert!(reasons.contains("Complete"));
     assert!(reasons.contains("Partial(Resource(FlowWork))"));
     assert!(nonempty_partial > 0);
+}
+
+/// `jz 0x1020; jmp 0x1006`, where 0x1006 lies inside `mov eax, imm32` at
+/// 0x1005, plus paths that keep the block list longer than three blocks.
+fn target_inside_a_late_instruction() -> Vec<u8> {
+    let mut text = vec![0u8; 0x40];
+    text[0x00..0x02].copy_from_slice(&[0x74, 0x1e]);
+    text[0x02..0x04].copy_from_slice(&[0xeb, 0x02]);
+    text[0x05] = 0xb8;
+    text[0x06..0x08].copy_from_slice(&[0xeb, 0x28]);
+    text[0x0a..0x0c].copy_from_slice(&[0xeb, 0x25]);
+    text[0x20..0x22].copy_from_slice(&[0xeb, 0xe3]);
+    text[0x30..0x32].copy_from_slice(&[0xb0, 0xc3]);
+    text[0x32] = 0xc3;
+    text
+}
+
+fn build_with_max_blocks(data: &[u8], max_blocks: u32) -> Snapshot {
+    let (view, _exports, imports, _classes, index) = indexes(data);
+    let mut parent = Budget::default();
+    let mut budget = CfgBudget::new(&mut parent, CfgLimits::default());
+    let lease = budget
+        .build_flow(
+            &view,
+            &index,
+            &imports,
+            Va(BASE + u64::from(TEXT_RVA)),
+            FlowOptions {
+                max_blocks,
+                ..FlowOptions::default()
+            },
+            BuildKind::InitialDecode,
+        )
+        .unwrap();
+    check_snapshot(&view, &lease);
+    Snapshot::from_flow(&lease)
+}
+
+// A target inside an instruction is InsideInstruction only while that
+// instruction is in a block of the flow. When the block quota leaves it out,
+// the target is Deferred and the flow is partial by Blocks.
+#[test]
+fn inside_instruction_target_is_deferred_when_its_instruction_has_no_block() {
+    let data = image(&target_inside_a_late_instruction());
+    let full = build_with_max_blocks(&data, 100);
+    assert!(full.block_index.contains(&0x1005));
+    assert!(full.unresolved.iter().any(|edge| {
+        edge.site_rva == 0x1002
+            && edge.target_rva == 0x1006
+            && edge.reason == UnresolvedReason::InsideInstruction
+    }));
+
+    let cut = build_with_max_blocks(&data, 3);
+    assert_eq!(
+        cut.status,
+        FlowStatus::Partial(PartialReason::Resource(CfgResource::Blocks))
+    );
+    assert!(!cut.block_index.contains(&0x1005));
+    assert!(
+        cut.unresolved
+            .iter()
+            .all(|edge| edge.reason != UnresolvedReason::InsideInstruction)
+    );
+    assert!(cut.unresolved.iter().any(|edge| {
+        edge.site_rva == 0x1002
+            && edge.target_rva == 0x1006
+            && edge.reason == UnresolvedReason::Deferred
+    }));
+}
+
+// Every block quota over overlapping code keeps InsideInstruction targets
+// inside an instruction of the flow (checked by check_snapshot).
+#[test]
+fn block_quota_over_overlapping_code_keeps_references_checkable() {
+    let mut texts = vec![target_inside_a_late_instruction()];
+    let mut dense = Vec::new();
+    for step in 0..24u8 {
+        dense.extend_from_slice(&[0x74, 0x03 + step % 3, 0xb8, 0xeb, 0xfb, 0x90, 0x90]);
+    }
+    dense.push(0xc3);
+    texts.push(dense);
+    let mut deferred = 0;
+    for text in texts {
+        let data = image(&text);
+        for max_blocks in 0..64 {
+            let flow = build_with_max_blocks(&data, max_blocks);
+            if flow.status == FlowStatus::Partial(PartialReason::Resource(CfgResource::Blocks))
+                && flow
+                    .unresolved
+                    .iter()
+                    .any(|edge| edge.reason == UnresolvedReason::Deferred)
+            {
+                deferred += 1;
+            }
+        }
+    }
+    assert!(deferred > 0);
+}
+
+// Both kinds that can start a flow are charged to the per-flow quota while
+// decoding, so the flow stops with a coherent prefix.
+#[test]
+fn every_build_kind_is_bounded_by_flow_work() {
+    let mut text = vec![0x90u8; 0x1800];
+    text.push(0xc3);
+    let data = image(&text);
+    let (view, _exports, imports, _classes, index) = indexes(&data);
+    for kind in [BuildKind::InitialDecode, BuildKind::Reconstruction] {
+        let mut parent = Budget::default();
+        let limits = CfgLimits {
+            flow_work: 20_000,
+            session_work: 1 << 30,
+            redecode_work: 1 << 30,
+            ..CfgLimits::for_budget(&parent, TEXT_RAW as u64)
+        };
+        let mut budget = CfgBudget::new(&mut parent, limits);
+        let lease = budget
+            .build_flow(
+                &view,
+                &index,
+                &imports,
+                Va(BASE + u64::from(TEXT_RVA)),
+                FlowOptions::default(),
+                kind,
+            )
+            .unwrap();
+        check_snapshot(&view, &lease);
+        assert_eq!(
+            lease.status,
+            FlowStatus::Partial(PartialReason::Resource(CfgResource::FlowWork))
+        );
+        assert!(!lease.blocks.is_empty(), "{kind:?}");
+        assert!(budget.flow_work() <= 20_000, "{kind:?}");
+        assert!(budget.session_work() <= 20_000, "{kind:?}");
+    }
+}
+
+// With equal session and flow quotas the session quota is reported, at the
+// check before a charge and at the record after it.
+#[test]
+fn equal_session_and_flow_quotas_report_session_work() {
+    let mut text = vec![0x90u8; 0x1800];
+    text.push(0xc3);
+    let data = image(&text);
+    let (view, _exports, imports, _classes, index) = indexes(&data);
+    for quota in (2_000..20_000u64).step_by(997) {
+        let mut parent = Budget::default();
+        let limits = CfgLimits {
+            flow_work: quota,
+            session_work: quota,
+            ..CfgLimits::for_budget(&parent, TEXT_RAW as u64)
+        };
+        let mut budget = CfgBudget::new(&mut parent, limits);
+        let lease = lease_for(&mut budget, &view, &index, &imports, TEXT_RVA);
+        check_snapshot(&view, &lease);
+        assert_eq!(
+            lease.status,
+            FlowStatus::Partial(PartialReason::Resource(CfgResource::SessionWork)),
+            "quota {quota}"
+        );
+    }
 }

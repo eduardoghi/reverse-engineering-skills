@@ -138,8 +138,9 @@ pub(crate) fn build_flow_accounted<'a, 'b, 'c>(
     start: Va,
     options: FlowOptions,
     budget: &'b mut CfgBudget<'c>,
-    decode_kind: WorkKind,
+    build_kind: BuildKind,
 ) -> Result<Flow, CfgError> {
+    let decode_kind = WorkKind::from(build_kind);
     if image.id() != index.image_id() || image.id() != imports.image_id() {
         return Err(CfgError::ImageMismatch);
     }
@@ -188,10 +189,9 @@ pub(crate) fn build_flow_accounted<'a, 'b, 'c>(
     builder.decode(&mut decoder, decode_kind);
     builder.budget.return_factory(decoder.into_factory());
     let decode_work = builder.budget.session_work().saturating_sub(work_before);
-    match decode_kind {
-        WorkKind::Reconstruction => builder.metrics.reconstruction_work = decode_work,
-        WorkKind::InitialDecode => builder.metrics.initial_decode_work = decode_work,
-        _ => {}
+    match build_kind {
+        BuildKind::Reconstruction => builder.metrics.reconstruction_work = decode_work,
+        BuildKind::InitialDecode => builder.metrics.initial_decode_work = decode_work,
     }
     Ok(builder.finish(key))
 }
@@ -631,18 +631,24 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
         }
 
         // Leaders are derived directly from the resolved, ordered map.
+        // A missing leader would merge blocks across a branch target, so a
+        // failed leader reserve empties the flow.
         let mut leaders: BTreeSet<u32> = BTreeSet::new();
         let mut leaders_bytes = 0u64;
+        let mut leader_failure = None;
         match reserve_temp_accounted(self.budget, &mut self.temp_bytes, TEMP_LEADER_BYTES) {
             Ok(()) => {
                 leaders.insert(self.start_rva);
                 leaders_bytes += TEMP_LEADER_BYTES;
             }
-            Err(stop) => mark_partial(&mut status, resource_reason(stop)),
+            Err(stop) => leader_failure = Some(resource_reason(stop)),
         }
         for (&start, decoded) in &self.decoded {
+            if leader_failure.is_some() {
+                break;
+            }
             let mut add_leader = |leader: u32, leaders: &mut BTreeSet<u32>, bytes: &mut u64| {
-                if leaders.contains(&leader) {
+                if leaders.contains(&leader) || leader_failure.is_some() {
                     return;
                 }
                 match reserve_temp_accounted(self.budget, &mut self.temp_bytes, TEMP_LEADER_BYTES) {
@@ -650,7 +656,7 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
                         leaders.insert(leader);
                         *bytes += TEMP_LEADER_BYTES;
                     }
-                    Err(stop) => mark_partial(&mut status, resource_reason(stop)),
+                    Err(stop) => leader_failure = Some(resource_reason(stop)),
                 }
             };
             if let Some(target) = decoded.followed_branch()
@@ -664,6 +670,10 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
                     add_leader(next, &mut leaders, &mut leaders_bytes);
                 }
             }
+        }
+        if let Some(reason) = leader_failure {
+            drop(leaders);
+            return self.empty_result(key, reason);
         }
 
         let mut blocks: Vec<BasicBlock> = Vec::new();
@@ -932,15 +942,18 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
                 &mut self.temp_bytes,
             )
         });
-        let dropped = match normalized {
-            Ok(dropped) => dropped,
+        let normalized = match normalized {
+            Ok(normalized) => normalized,
             Err(stop) => {
                 drop((blocks, block_index, out_edges, calls, unresolved));
                 return self.empty_result(key, resource_reason(stop));
             }
         };
-        if dropped && status == FlowStatus::Complete {
+        if normalized.dropped && status == FlowStatus::Complete {
             status = FlowStatus::Partial(PartialReason::StructuralConflict);
+        }
+        if normalized.deferred {
+            mark_partial(&mut status, PartialReason::Resource(CfgResource::Blocks));
         }
 
         let mut flow = Flow {
@@ -1174,12 +1187,12 @@ fn normalize_flow_in_place(
     start_rva: u32,
     budget: &mut CfgBudget<'_>,
     temp_bytes: &mut u64,
-) -> Result<bool, CfgStop> {
+) -> Result<Normalized, CfgStop> {
     let count = blocks.len();
     if count == 0 {
         calls.clear();
         unresolved.clear();
-        return Ok(false);
+        return Ok(Normalized::default());
     }
     // One flag per block plus the queue. The queue never holds more than
     // `count` entries, and it is allocated once with that capacity.
@@ -1259,10 +1272,33 @@ fn normalize_flow_in_place(
     };
     calls.retain(|call| surviving(call.site_rva));
     unresolved.retain(|edge| surviving(edge.site_rva));
+    // A target inside an instruction left out of every block (block quota)
+    // cannot be checked against the flow, so it is reported as deferred.
+    let mut deferred = false;
+    for edge in unresolved.iter_mut() {
+        if edge.reason == UnresolvedReason::InsideInstruction
+            && !decoded
+                .range(..edge.target_rva)
+                .next_back()
+                .is_some_and(|(&start, _)| surviving(start))
+        {
+            edge.reason = UnresolvedReason::Deferred;
+            deferred = true;
+        }
+    }
     drop(reachable);
     budget.release_temp(reachable_bytes);
     *temp_bytes = temp_bytes.saturating_sub(reachable_bytes);
-    Ok(dropped)
+    Ok(Normalized { dropped, deferred })
+}
+
+/// What normalization removed or reclassified.
+#[derive(Clone, Copy, Default)]
+struct Normalized {
+    /// Blocks unreachable from the entry were removed.
+    dropped: bool,
+    /// An `InsideInstruction` target lost its covering instruction.
+    deferred: bool,
 }
 
 fn clear_to_empty_vectors(flow: &mut Flow) {
@@ -1566,7 +1602,7 @@ mod tests {
         ];
         let mut calls = Vec::new();
         let mut unresolved = Vec::new();
-        let dropped = normalize_flow_in_place(
+        let normalized = normalize_flow_in_place(
             &mut blocks,
             &mut block_index,
             &mut edges,
@@ -1578,7 +1614,7 @@ mod tests {
             &mut temp_bytes,
         )
         .unwrap();
-        assert!(dropped);
+        assert!(normalized.dropped);
         assert_eq!(block_index, vec![0x1000, 0x1020, 0x1030]);
         assert_eq!(blocks.len(), 3);
         assert_eq!(blocks[0].edge_first, 0);

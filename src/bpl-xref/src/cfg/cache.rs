@@ -247,9 +247,9 @@ impl FlowCache {
             options,
             budget,
             if reconstructed {
-                WorkKind::Reconstruction
+                BuildKind::Reconstruction
             } else {
-                WorkKind::InitialDecode
+                BuildKind::InitialDecode
             },
         )?;
         if reconstructed {

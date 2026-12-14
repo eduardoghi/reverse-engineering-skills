@@ -395,9 +395,17 @@ lookups finish. If a finish reservation fails, or the `max_edges` limit stops
 the generation of edges, the result is discarded as an empty coherent partial
 flow instead of keeping blocks whose successors were not recorded. An emptied
 flow reports the reason that emptied it, which replaces an earlier partial
-reason. A block enters the block list only together with its index entry. The `single_flow_bytes` limit is checked during
+reason. A block enters the block list only together with its index entry. A
+failed leader reservation also empties the flow, because a missing leader would
+merge blocks across a branch target. The `single_flow_bytes` limit is checked during
 construction and again before returning. A retained flow larger than the limit is
 discarded as an empty partial flow with `SingleFlow`.
+
+`CfgBudget::build_flow` takes a `BuildKind`, either `InitialDecode` or
+`Reconstruction`, so every build is charged to the per-flow quota. Charges,
+reservations, releases and the finish reserve are crate-private, so a consumer
+can read the counters but cannot unbalance them. `parent_mut` gives access to
+the parent `Budget`, which only accepts further charges.
 
 `CfgBudget::build_flow` returns the immutable `FlowLease`. Dropping the lease
 releases the retained bytes recorded in private fields. Several leases can
@@ -412,10 +420,10 @@ The parent `Budget` is cumulative by design, and the CFG charges it for every
 temporary reservation of every flow. A session can therefore build only as many
 flows as its parent memory allows, whatever the live memory is. With the decoder
 scratch reused, building every metadata flow in one session costs between 4 and
-11 KB of parent memory per flow on the measured BPLs (about 4.5 KB less than
-when each flow created its own scratch). On package A the parent
-budget allows 16 622 complete flows of 53 417, on package B 7 922 of
-24 521 and on package C 6 633 of 29 936. Later flows are empty partial flows
+11 KB of parent memory per flow on the measured BPLs, and the scratch itself is
+charged once per session. On three private Delphi packages, the parent budget
+allows 16 622 complete flows of 53 417 on package A, 7 922 of 24 521 on package
+B and 6 633 of 29 936 on package C. Later flows are empty partial flows
 with `ParentMemory`. Small files such as `ISCC.exe` (3 632 flows) are almost
 entirely covered.
 
@@ -470,9 +478,12 @@ charge never allows an extra entry to be inserted.
 
 ### Re-decoding and amplification
 
-A miss for a key among the last 128 evicted keys is a reconstruction and is
-charged to the `redecode_work` quota as well as to the session and flow quotas.
-A miss for an older key counts as an initial build. There is no limit expressed
+A miss for a key among the last 128 evicted keys is a reconstruction. Its
+decoding is charged to the `redecode_work` quota as well as to the session and
+flow quotas. The construction that follows (leaders, blocks, calls, edges and
+normalization) is construction work, charged to the session and flow quotas
+only, as in an initial build. A miss for an older key counts as an initial
+build. There is no limit expressed
 as a ratio of re-decoded to decoded work. The effective bounds are absolute.
 `session_work` caps all CFG work of the session (at most 256 Mi units, and never
 more than the parent's remaining work), `flow_work` caps the construction of
@@ -513,9 +524,12 @@ recorded as `FarBranch` without following a target.
 Every required successor of a block end is either an edge or an unresolved
 reference of that site. `OutsideSpan` marks a successor beyond the span or
 section, `InvalidInstruction` a successor that does not decode, `InsideInstruction`
-a successor inside a kept instruction, `Overlap` a successor rejected because it
+a successor inside an instruction that is in a block of the flow, `Overlap` a
+successor rejected because it
 covers a kept instruction it depends on, and `Deferred` a successor that a quota
-left undecoded (including the fallthrough of a call).
+left undecoded (including the fallthrough of a call). When the block quota
+leaves out the instruction that covers a target, the target cannot be checked
+against the flow and is `Deferred`, and the flow is partial with `Blocks`.
 
 Only strong metadata (exports with function names, published methods and VMT
 slots) marks a transfer as an exit to another function. The check runs before
@@ -564,7 +578,9 @@ Structural causes are `InvalidInstruction`, `StructuralConflict` and
 address order. `Failed` is reserved for an invalid start, image mismatch or
 internal inconsistency. `SessionMismatch` rejects a cache bound to a different
 budget session. A quota failure never surfaces as an error. It becomes a partial
-flow, also for a cache query.
+flow, also for a cache query. When one charge exceeds several work quotas, the
+reason follows the order `SessionWork`, `FlowWork`, `Redecode`, both in the
+check before a charge and in the record after it.
 
 ### Measurements
 
@@ -577,9 +593,8 @@ cargo run --release --example cfg_probe -- dump FILE 0xSTART,0xSTART
 ```
 
 On package B, 200 metadata flows took 10.1 ms, 328 KiB peak live
-memory and 2.9 MiB cumulative allocations. package A took 3.4 ms,
+memory and 2.9 MiB cumulative allocations. Package A took 3.4 ms,
 82 KiB peak and 0.9 MiB cumulative. All 400 flows were complete. Alternating over
 2 000 flows for five rounds with a 32-entry cache keeps retained memory between
-17 and 30 KiB at the end, against 4.9 to 17.5 MiB before the administrative
-charge was fixed. These caps are initial values to be validated on wider
+17 and 30 KiB at the end. These caps are initial values to be validated on wider
 corpora, not proven ceilings.
