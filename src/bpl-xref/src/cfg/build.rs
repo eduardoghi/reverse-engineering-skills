@@ -1907,6 +1907,7 @@ fn classify_direct(image: &PeView<'_>, rva: Rva, target_va: u32) -> (Option<u32>
 mod tests {
     use super::*;
     use crate::{Budget, ClassIndex, ExportTable, ImportTable};
+    use exceptions::FrameSet;
 
     fn put16(data: &mut [u8], offset: usize, value: u16) {
         data[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
@@ -2592,6 +2593,59 @@ mod tests {
                 "{frames} frames and {jumps} jumps"
             );
         }
+    }
+
+    #[test]
+    fn kept_opening_with_a_lost_instruction_has_a_reason() {
+        // xor eax, eax; push ebp; push H; push fs:[eax]; mov fs:[eax], esp; ret
+        let mut text = vec![0x31, 0xc0, 0x55, 0x68, 0x40, 0x10, 0x40, 0x00];
+        text.extend_from_slice(&[0x64, 0xff, 0x30, 0x64, 0x89, 0x20, 0xc3]);
+        let data = fixture(&text);
+        let mut parent = Budget::default();
+        let view = PeView::parse(&data, &mut parent).unwrap();
+        let exports = ExportTable::parse(&view, &mut parent).unwrap();
+        let imports = ImportTable::parse(&view, &mut parent).unwrap();
+        let classes = ClassIndex::discover(&view, &mut parent).unwrap();
+        let index = CodeIndex::build(&view, &exports, &imports, &classes, &mut parent).unwrap();
+        let limits = CfgLimits::for_budget(&parent, 0x200);
+        let mut budget = CfgBudget::new(&mut parent, limits);
+        budget.reset_flow_work();
+        let options = FlowOptions {
+            include_exceptions: true,
+            ..FlowOptions::default()
+        };
+        let mut builder = Builder::new(
+            &view,
+            &index,
+            &imports,
+            options,
+            0x1000,
+            0x1200,
+            &mut budget,
+        );
+        builder.enqueue(0x1000);
+        let factory = builder.budget.take_factory().unwrap();
+        let mut decoder = Decoder::with_factory(&view, factory)
+            .map_err(|(e, _)| e)
+            .unwrap();
+        builder.decode(&mut decoder, WorkKind::InitialDecode);
+        builder.budget.return_factory(decoder.into_factory());
+        let structure = builder.structure(&StructureState::default()).unwrap();
+        let mut resolution = builder.resolve_kept(&structure).unwrap();
+        builder.release_structure(structure);
+        // The `push H` lost an overlap, the other three instructions stay.
+        let push = resolution.keys.binary_search(&0x1003).unwrap();
+        resolution.kept[push] = false;
+        let set = builder
+            .recognize_frames(&resolution, &FrameSet::default())
+            .unwrap();
+        let record = set.record(0x1002).copied();
+        builder.drop_frame_set(set);
+        builder.release_resolution(resolution);
+        let record = record.expect("a record for the kept push ebp");
+        assert_eq!(record.reason, Some(UnresolvedReason::ExceptionOpening));
+        assert_eq!(record.handler, 0x1040);
+        assert_eq!(record.kind, None);
     }
 
     fn same_result(left: &Flow, right: &Flow) -> bool {

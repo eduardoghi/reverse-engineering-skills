@@ -362,6 +362,7 @@ fn main() {
                         | UnresolvedReason::ExceptionTable
                         | UnresolvedReason::FinallyContinuation
                         | UnresolvedReason::ExceptionDepth
+                        | UnresolvedReason::ExceptionOpening
                         | UnresolvedReason::StructureUnsettled
                 ) {
                     println!(

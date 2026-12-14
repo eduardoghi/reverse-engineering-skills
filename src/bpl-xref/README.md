@@ -648,7 +648,9 @@ with no handler recovered and no RTL call marked.
 
 An opening is `push ebp; push H; push fs:[r]; mov fs:[r], esp` with the same
 base register in both `fs` instructions, or the same sequence with absolute
-`fs:[0]` operands, and all four instructions must be kept. `H` is a stub
+`fs:[0]` operands, and all four instructions must be kept. A kept `push ebp`
+that starts the bytes of an opening whose other instructions are not kept is
+`ExceptionOpening`. `H` is a stub
 `jmp rel32` to the routine or to an import thunk `jmp dword [slot]` of it, the
 only stub form found in the Inno Setup binaries and packages A, B and C. Parts
 of the frame placed after the stub start at the end of that instruction. The

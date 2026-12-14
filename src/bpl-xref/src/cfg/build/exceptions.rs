@@ -381,10 +381,26 @@ impl<'a> Builder<'a, '_, '_> {
         let mut relocations: Option<RelocationIndex> = None;
         let mut result = Ok(());
         for &index in sites {
+            let site = resolution.keys[index];
             let Some(form) = self.kept_opening(resolution, index) else {
+                // The bytes of an opening start at a kept `push ebp`, but
+                // another of its instructions lost to an overlap or lies
+                // outside the explored set.
+                if let Some(form) = opening(self.image, site) {
+                    let mut record = FrameRecord::new(site, form);
+                    record.handler = self.rva_of(form.handler_va).unwrap_or(0);
+                    record.reject(UnresolvedReason::ExceptionOpening);
+                    record.first = set.targets.len() as u32;
+                    record.entry_first = set.entries.len() as u32;
+                    if let Err(stop) =
+                        push_accounted(&mut set.records, record, self.budget, &mut self.temp_bytes)
+                    {
+                        result = Err(stop);
+                        break;
+                    }
+                }
                 continue;
             };
-            let site = resolution.keys[index];
             let first = set.targets.len();
             let entry_first = set.entries.len();
             let round = Round {

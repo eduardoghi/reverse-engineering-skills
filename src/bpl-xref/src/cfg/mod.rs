@@ -258,6 +258,9 @@ pub enum UnresolvedReason {
     FinallyContinuation,
     /// The frame is nested deeper than `MAX_FRAME_DEPTH`.
     ExceptionDepth,
+    /// A frame opening starts at a kept `push ebp`, but another of its
+    /// instructions is not kept.
+    ExceptionOpening,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
