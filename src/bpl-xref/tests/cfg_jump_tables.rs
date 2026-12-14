@@ -850,3 +850,94 @@ fn every_temporary_quota_ends_with_a_coherent_flow_and_no_leak() {
         flow.check();
     }
 }
+
+#[test]
+fn kept_instruction_crossing_a_table_start_is_found_past_other_candidates() {
+    // A five-byte jump at 0x1020 crosses the table start 0x1022. A second
+    // branch decodes a candidate at 0x1021, between the two starts.
+    let mut text = Text::new();
+    text.at(0x1000, &[0x83, 0xf8, 0x03]);
+    text.short(0x1003, 0x77, 0x1010);
+    text.table_jump(0x1005, 0x85, 0x1022);
+    text.short(0x1010, 0x74, 0x1020);
+    text.short(0x1012, 0xeb, 0x1021);
+    text.at(0x1020, &[0xe9, 0x90]);
+    text.table(0x1022, &[0x1040, 0x1041, 0x1042, 0x1043]);
+    text.at(0x1040, &[0xc3; 4]);
+    let data = image(&text, None);
+    let flow = build(&data, true);
+    assert_eq!(flow.jump_tables.len(), 1, "{flow:?}");
+    assert!(!flow.block_starts().contains(&0x1020));
+}
+
+#[test]
+fn index_table_at_the_start_of_another_address_table_rejects_both() {
+    // Site A has a direct table at 0x1100. Site B reads its index bytes from
+    // the same 0x1100 and its addresses from 0x1400.
+    let mut text = Text::new();
+    text.short(0x1000, 0x74, 0x1040);
+    text.at(0x1002, &[0x83, 0xf8, 0x03]);
+    text.short(0x1005, 0x77, 0x1078);
+    text.table_jump(0x1007, 0x85, 0x1100);
+    text.at(0x1040, &[0x83, 0xf9, 0x03]);
+    text.short(0x1043, 0x77, 0x1078);
+    let mut load = vec![0x0f, 0xb6, 0x91];
+    load.extend_from_slice(&(BASE + 0x1100).to_le_bytes());
+    text.at(0x1045, &load);
+    text.table_jump(0x104c, 0x95, 0x1400);
+    text.at(0x1078, &[0xc3]);
+    text.table(0x1100, &[0x1200, 0x1201, 0x1202, 0x1203]);
+    text.at(0x1200, &[0xc3; 4]);
+    let entries: Vec<u32> = (0..0x41).map(|_| 0x1200).collect();
+    text.table(0x1400, &entries);
+    let data = image(&text, None);
+    let flow = build(&data, true);
+    assert!(flow.jump_tables.is_empty(), "{flow:?}");
+    assert!(flow.data_ranges.is_empty());
+    assert_eq!(
+        flow.reasons(),
+        vec![
+            UnresolvedReason::JumpTableOverlap,
+            UnresolvedReason::JumpTableOverlap
+        ]
+    );
+}
+
+#[test]
+fn declared_relocation_size_past_the_file_is_not_reserved() {
+    let (text, _) = dense(3, 0x77, 4);
+    let mut data = image(&text, Some(&[0x1008, 0x100c, 0x1010, 0x1014, 0x1018]));
+    put32(&mut data, OPTIONAL + 96 + 5 * 8 + 4, 0x4000_0000);
+    let flow = build(&data, true);
+    assert_eq!(flow.reasons(), vec![UnresolvedReason::JumpTableUnrelocated]);
+    assert_eq!(
+        flow.status,
+        FlowStatus::Partial(PartialReason::UnresolvedTarget)
+    );
+}
+
+#[test]
+fn bound_chain_holds_at_most_max_bound_chain_instructions() {
+    // cmp, ja, n nops and the jump.
+    let chain = |nops: u32| {
+        let mut text = Text::new();
+        text.at(0x1000, &[0x83, 0xf8, 0x01]);
+        let ja = 0x1003;
+        let jump = ja + 2 + nops;
+        text.short(ja, 0x77, 0x1078);
+        for nop in 0..nops {
+            text.at(ja + 2 + nop, &[0x90]);
+        }
+        text.table_jump(jump, 0x85, jump + 7);
+        text.table(jump + 7, &[0x1080, 0x1081]);
+        text.at(0x1078, &[0xc3]);
+        text.at(0x1080, &[0xc3; 2]);
+        build(&image(&text, None), true)
+    };
+    let limit = bpl_xref::cfg::MAX_BOUND_CHAIN;
+    assert_eq!(chain(limit - 3).jump_tables.len(), 1);
+    assert_eq!(
+        chain(limit - 2).reasons(),
+        vec![UnresolvedReason::JumpTableNoBound]
+    );
+}
