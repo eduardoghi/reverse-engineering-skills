@@ -694,3 +694,21 @@ memory and 2.9 MiB cumulative allocations. Package A took 3.4 ms,
 2 000 flows for five rounds with a 32-entry cache keeps retained memory between
 17 and 30 KiB at the end. These caps are initial values to be validated on wider
 corpora, not proven ceilings.
+
+The location probe prints the answers for a list of hexadecimal addresses, one
+session per chunk, and counts the work of batches against single queries:
+
+```sh
+cargo run --release --example locate_probe -- query FILE ADDRESSES 200
+cargo run --release --example locate_probe -- bench FILE ADDRESSES
+```
+
+The cost of a location query is the construction of its candidate flows, not
+the re-decoding. On the Inno Setup 6.4.3 compiler DLL, 250 random code addresses
+cost 10.3 M work units and 735 flow builds as one batch, against 14.1 M and 853
+builds as single queries sharing one cache, with the same 1 274 re-decoded
+instructions. With the default limits, single queries of 1 000 addresses in one
+session answer `Budget` for 861 of them. A candidate start that falls in data
+inside the code section can cost millions of units by itself (one flow of that
+DLL costs 6.6 M), so a consumer that locates many addresses must split them over
+sessions, as for full sweeps.

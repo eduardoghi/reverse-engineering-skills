@@ -407,9 +407,9 @@ impl<'a> Locator<'a> {
         }
     }
 
-    /// Visits every symbol that sits exactly at `va`: exports of any kind,
-    /// the index start, a VMT, the import slot that holds the address and an
-    /// import thunk read at the address.
+    /// Visits every symbol that sits exactly at `va`, which covers exports
+    /// of any kind, the index start, a VMT, the import slot that holds the
+    /// address and an import thunk read at the address.
     pub fn symbols_at(
         &self,
         va: Va,
