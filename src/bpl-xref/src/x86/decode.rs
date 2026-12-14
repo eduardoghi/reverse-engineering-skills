@@ -22,9 +22,9 @@ const DECODE_WORK: u64 = 40;
 /// 320 entries covers 10 + 20 + 40 + 80 + 160.
 const FACTORY_REGISTER_CAPACITY: usize = 320;
 /// Cumulative iced `Vec` growth for the memory collection. ENTER with nesting
-/// level 31 adds 62 implicit writes, explicit operands add at most 2, and
-/// doubling `Vec` from 8 reaches capacity 64. Charging 256 covers
-/// 8 + 16 + 32 + 64.
+/// level 31 adds 62 implicit writes and explicit operands add at most 2, so
+/// doubling `Vec` from 8 reaches capacity 128. Charging 256 covers
+/// 8 + 16 + 32 + 64 + 128.
 const FACTORY_MEMORY_CAPACITY: usize = 256;
 const IMAGE_FILE_MACHINE_I386: u16 = 0x14c;
 
