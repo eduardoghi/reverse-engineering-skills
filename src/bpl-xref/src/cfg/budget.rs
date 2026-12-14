@@ -2,6 +2,7 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::*;
 use crate::code_index::CodeIndex;
@@ -103,6 +104,7 @@ pub enum CfgError {
     InvalidStart,
     Exhausted(CfgResource),
     Budget(Error),
+    SessionMismatch,
     Internal(&'static str),
 }
 
@@ -115,6 +117,8 @@ pub struct CfgStats {
     pub construction_work: u64,
     pub query_work: u64,
 }
+
+static NEXT_SESSION: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Default)]
 struct Shared {
@@ -136,7 +140,24 @@ struct Shared {
 pub struct CfgBudget<'a> {
     parent: &'a mut Budget,
     pub limits: CfgLimits,
+    session_id: u64,
     shared: Rc<RefCell<Shared>>,
+}
+
+#[derive(Clone)]
+pub(crate) struct CfgSessionHandle {
+    session_id: u64,
+    shared: Rc<RefCell<Shared>>,
+}
+
+impl CfgSessionHandle {
+    pub(crate) fn session_id(&self) -> u64 {
+        self.session_id
+    }
+
+    pub(crate) fn release_retained(&self, bytes: u64) {
+        CfgBudget::release_retained_shared(&self.shared, bytes);
+    }
 }
 
 impl<'a> CfgBudget<'a> {
@@ -144,7 +165,19 @@ impl<'a> CfgBudget<'a> {
         Self {
             parent,
             limits,
+            session_id: NEXT_SESSION.fetch_add(1, Ordering::Relaxed),
             shared: Rc::new(RefCell::new(Shared::default())),
+        }
+    }
+
+    pub fn session_id(&self) -> u64 {
+        self.session_id
+    }
+
+    pub(crate) fn session_handle(&self) -> CfgSessionHandle {
+        CfgSessionHandle {
+            session_id: self.session_id,
+            shared: Rc::clone(&self.shared),
         }
     }
 
@@ -228,7 +261,15 @@ impl<'a> CfgBudget<'a> {
         } else {
             0
         };
-        self.check_work(&shared, DECODE_WORK, kind, reserve)
+        self.check_work(&shared, DECODE_WORK, kind, reserve)?;
+        if self.parent.remaining_work() < DECODE_WORK.saturating_add(reserve) {
+            return Err(CfgStop::Resource(CfgResource::SessionWork));
+        }
+        if self.parent.remaining_memory() < shared.reserved_temp.saturating_add(DECODE_TEMP_MARGIN)
+        {
+            return Err(CfgStop::Resource(CfgResource::LiveMemory));
+        }
+        Ok(())
     }
 
     pub fn observe_decoder_work(&mut self, before: u64, kind: WorkKind) -> Result<(), CfgStop> {
@@ -448,12 +489,6 @@ impl std::ops::Deref for FlowLease {
 
     fn deref(&self) -> &Flow {
         &self.flow
-    }
-}
-
-impl std::ops::DerefMut for FlowLease {
-    fn deref_mut(&mut self) -> &mut Flow {
-        &mut self.flow
     }
 }
 

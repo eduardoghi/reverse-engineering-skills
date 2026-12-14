@@ -81,15 +81,28 @@ pub(crate) fn validate_32_bit_image(image: &PeView<'_>) -> std::result::Result<(
 }
 
 impl<'a> Decoder<'a> {
+    pub(crate) const fn factory_bytes() -> usize {
+        size_of::<InstructionInfoFactory>()
+            + FACTORY_REGISTER_CAPACITY * size_of::<UsedRegister>()
+            + FACTORY_MEMORY_CAPACITY * size_of::<UsedMemory>()
+    }
+
     pub fn new(
         image: &'a PeView<'a>,
         budget: &mut Budget,
     ) -> std::result::Result<Self, DecodeError> {
         validate_32_bit_image(image)?;
-        let factory_bytes = size_of::<InstructionInfoFactory>()
-            + FACTORY_REGISTER_CAPACITY * size_of::<UsedRegister>()
-            + FACTORY_MEMORY_CAPACITY * size_of::<UsedMemory>();
-        budget.reserve(factory_bytes as u64)?;
+        budget.reserve(Self::factory_bytes() as u64)?;
+        Ok(Self {
+            image,
+            info: InstructionInfoFactory::new(),
+        })
+    }
+
+    /// Constructs a decoder whose factory memory was already charged by the
+    /// caller before this call.
+    pub(crate) fn new_precharged(image: &'a PeView<'a>) -> std::result::Result<Self, DecodeError> {
+        validate_32_bit_image(image)?;
         Ok(Self {
             image,
             info: InstructionInfoFactory::new(),

@@ -2,12 +2,16 @@
 
 use std::collections::{HashMap, VecDeque};
 
+use super::budget::CfgSessionHandle;
 use super::*;
 use crate::code_index::CodeIndex;
 use crate::symbols::ImportTable;
 use crate::{PeView, Va};
 
 const ENTRY_ADMIN_BYTES: u64 = 96;
+const KEY_BYTES: u64 = 64;
+const LRU_WORK: u64 = 4;
+const EVICT_WORK: u64 = 8;
 
 #[derive(Clone, Debug, Default)]
 pub struct CacheStats {
@@ -25,8 +29,19 @@ pub struct FlowCache {
     recent_evictions: VecDeque<FlowKey>,
     scratch: Option<Flow>,
     scratch_bytes: u64,
-    history_bytes: u64,
+    admin_bytes: u64,
+    handle: Option<CfgSessionHandle>,
     pub stats: CacheStats,
+}
+
+fn grown_capacity(current: usize, required: usize) -> usize {
+    if required <= current {
+        current
+    } else if current == 0 {
+        required.max(8)
+    } else {
+        current.saturating_mul(2).max(8).max(required)
+    }
 }
 
 impl FlowCache {
@@ -37,7 +52,8 @@ impl FlowCache {
             recent_evictions: VecDeque::new(),
             scratch: None,
             scratch_bytes: 0,
-            history_bytes: 0,
+            admin_bytes: 0,
+            handle: None,
             stats: CacheStats::default(),
         }
     }
@@ -50,16 +66,75 @@ impl FlowCache {
         self.entries.is_empty()
     }
 
-    pub fn clear(&mut self, budget: &mut CfgBudget<'_>) {
-        for (key, flow) in self.entries.drain() {
-            budget.release_retained(flow.live_bytes + ENTRY_ADMIN_BYTES);
-            let _ = key;
+    pub fn session_id(&self) -> Option<u64> {
+        self.handle.as_ref().map(CfgSessionHandle::session_id)
+    }
+
+    fn bind_or_check(&mut self, budget: &CfgBudget<'_>) -> Result<(), CfgError> {
+        match &self.handle {
+            Some(handle) if handle.session_id() != budget.session_id() => {
+                Err(CfgError::SessionMismatch)
+            }
+            Some(_) => Ok(()),
+            None => {
+                self.handle = Some(budget.session_handle());
+                Ok(())
+            }
         }
+    }
+
+    pub fn clear(&mut self, budget: &mut CfgBudget<'_>) -> Result<(), CfgError> {
+        if self
+            .handle
+            .as_ref()
+            .is_some_and(|handle| handle.session_id() != budget.session_id())
+        {
+            return Err(CfgError::SessionMismatch);
+        }
+        let mut bytes = self.admin_bytes;
+        for (_, flow) in self.entries.drain() {
+            bytes = bytes.saturating_add(flow.live_bytes);
+        }
+        bytes = bytes.saturating_add(self.scratch_bytes);
+        self.scratch = None;
+        self.scratch_bytes = 0;
+        self.entries.clear();
+        self.entries.shrink_to_fit();
         self.lru.clear();
-        budget.release_retained(self.history_bytes);
-        self.history_bytes = 0;
+        self.lru.shrink_to_fit();
         self.recent_evictions.clear();
-        self.release_scratch(budget);
+        self.recent_evictions.shrink_to_fit();
+        self.admin_bytes = 0;
+        self.handle = None;
+        budget.release_retained(bytes);
+        Ok(())
+    }
+
+    fn reserve_admin(&mut self, budget: &mut CfgBudget<'_>, bytes: u64) -> bool {
+        if bytes == 0 {
+            return true;
+        }
+        if budget.reserve_retained(bytes).is_err() {
+            return false;
+        }
+        self.admin_bytes = self.admin_bytes.saturating_add(bytes);
+        true
+    }
+
+    fn insert_admin_need(&self, key_new: bool) -> u64 {
+        let mut need = 0u64;
+        if key_new {
+            let current = self.entries.capacity();
+            if self.entries.len() + 1 > current {
+                need += (grown_capacity(current, self.entries.len() + 1) - current) as u64
+                    * ENTRY_ADMIN_BYTES;
+            }
+        }
+        let lru_cap = self.lru.capacity();
+        if self.lru.len() + 1 > lru_cap {
+            need += (grown_capacity(lru_cap, self.lru.len() + 1) - lru_cap) as u64 * KEY_BYTES;
+        }
+        need
     }
 
     pub fn get<'b>(
@@ -74,13 +149,14 @@ impl FlowCache {
         if image.id() != index.image_id() || image.id() != imports.image_id() {
             return Err(CfgError::ImageMismatch);
         }
+        self.bind_or_check(budget)?;
         let key = FlowKey {
             image_id: image.id(),
             start,
             options,
         };
         if self.entries.contains_key(&key) {
-            budget.charge_work(QUERY_WORK, WorkKind::Query)?;
+            budget.charge_work(QUERY_WORK + LRU_WORK, WorkKind::Query)?;
             self.stats.hits += 1;
             self.touch(&key);
             return Ok(&self.entries[&key]);
@@ -114,29 +190,28 @@ impl FlowCache {
             return Ok(self.scratch.as_ref().unwrap());
         }
         self.release_scratch(budget);
-        while self.entries.len() >= FLOW_CACHE_ENTRIES {
-            self.evict_one(budget);
-        }
-        while budget.retained_bytes().saturating_add(ENTRY_ADMIN_BYTES)
-            > budget.limits.cache_live_bytes
+        let admin_need = self.insert_admin_need(true);
+        while self.entries.len() >= FLOW_CACHE_ENTRIES
+            || (budget.retained_bytes().saturating_add(admin_need) > budget.limits.cache_live_bytes
+                && !self.entries.is_empty())
         {
-            if self.entries.is_empty() {
+            if budget.charge_work(EVICT_WORK, WorkKind::Query).is_err() {
                 break;
             }
             self.evict_one(budget);
         }
-        if budget.reserve_retained(ENTRY_ADMIN_BYTES).is_err() {
+        if budget.retained_bytes().saturating_add(admin_need) > budget.limits.cache_live_bytes
+            || !self.reserve_admin(budget, admin_need)
+        {
             self.stats.uncached += 1;
             self.scratch_bytes = flow.live_bytes;
             self.scratch = Some(flow);
             return Ok(self.scratch.as_ref().unwrap());
         }
-        let bytes = flow.live_bytes;
         self.entries.insert(key, flow);
         self.lru.push_back(key);
         self.scratch_bytes = 0;
         debug_assert!(self.entries.contains_key(&key));
-        let _ = bytes;
         Ok(&self.entries[&key])
     }
 
@@ -152,19 +227,20 @@ impl FlowCache {
             return;
         };
         if let Some(flow) = self.entries.remove(&key) {
-            budget.release_retained(flow.live_bytes + ENTRY_ADMIN_BYTES);
+            budget.release_retained(flow.live_bytes);
             self.stats.evictions += 1;
-            self.recent_evictions.push_back(key);
-            let bytes = CACHE_KEY_BYTES;
-            if budget.reserve_retained(bytes).is_ok() {
-                self.history_bytes = self.history_bytes.saturating_add(bytes);
+            let history_cap = self.recent_evictions.capacity();
+            let history_need = if self.recent_evictions.len() + 1 > history_cap {
+                (grown_capacity(history_cap, self.recent_evictions.len() + 1) - history_cap) as u64
+                    * KEY_BYTES
+            } else {
+                0
+            };
+            if self.reserve_admin(budget, history_need) {
+                self.recent_evictions.push_back(key);
             }
             while self.recent_evictions.len() > RECENT_EVICTIONS {
                 self.recent_evictions.pop_front();
-                if self.history_bytes >= CACHE_KEY_BYTES {
-                    budget.release_retained(CACHE_KEY_BYTES);
-                    self.history_bytes -= CACHE_KEY_BYTES;
-                }
             }
         }
     }
@@ -181,5 +257,21 @@ impl FlowCache {
 impl Default for FlowCache {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+impl Drop for FlowCache {
+    fn drop(&mut self) {
+        let Some(handle) = self.handle.take() else {
+            return;
+        };
+        let mut bytes = self.admin_bytes.saturating_add(self.scratch_bytes);
+        for (_, flow) in self.entries.drain() {
+            bytes = bytes.saturating_add(flow.live_bytes);
+        }
+        self.scratch = None;
+        self.scratch_bytes = 0;
+        self.admin_bytes = 0;
+        handle.release_retained(bytes);
     }
 }
