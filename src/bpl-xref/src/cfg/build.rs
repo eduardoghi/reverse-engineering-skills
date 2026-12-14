@@ -5,6 +5,7 @@ use std::mem::size_of;
 
 use iced_x86::{ConditionCode, FlowControl};
 
+use super::budget::parent_resource;
 use super::*;
 use crate::code_index::{CodeIndex, StartEvidence};
 use crate::symbols::{ImportSlot, ImportTable};
@@ -142,11 +143,7 @@ impl Builder<'_, '_, '_> {
     }
 
     fn stop(&mut self, stop: CfgStop) {
-        let reason = match stop {
-            CfgStop::Resource(resource) => PartialReason::Resource(resource),
-            CfgStop::Budget(_) => PartialReason::Resource(CfgResource::SessionWork),
-        };
-        self.partial(reason);
+        self.partial(PartialReason::Resource(stop.resource()));
     }
 
     fn temp_reserve(&mut self, bytes: u64) -> Result<(), CfgStop> {
@@ -311,8 +308,8 @@ impl Builder<'_, '_, '_> {
             }
             let instruction = match decoded {
                 Ok(instruction) => instruction,
-                Err(DecodeError::Budget(_)) => {
-                    self.partial(PartialReason::Resource(CfgResource::SessionWork));
+                Err(DecodeError::Budget(error)) => {
+                    self.partial(PartialReason::Resource(parent_resource(&error)));
                     return;
                 }
                 Err(DecodeError::Invalid { .. })
@@ -494,30 +491,24 @@ impl Builder<'_, '_, '_> {
         // no candidate vector to sort or rebuild.
         let mut leaders: BTreeSet<u32> = BTreeSet::new();
         let mut leaders_bytes = 0u64;
-        if reserve_temp_accounted(self.budget, &mut self.temp_bytes, TEMP_LEADER_BYTES).is_ok() {
-            leaders.insert(self.start_rva);
-            leaders_bytes += TEMP_LEADER_BYTES;
-        } else {
-            mark_partial(
-                &mut status,
-                PartialReason::Resource(CfgResource::LiveMemory),
-            );
+        match reserve_temp_accounted(self.budget, &mut self.temp_bytes, TEMP_LEADER_BYTES) {
+            Ok(()) => {
+                leaders.insert(self.start_rva);
+                leaders_bytes += TEMP_LEADER_BYTES;
+            }
+            Err(stop) => mark_partial(&mut status, resource_reason(stop)),
         }
         for (&start, decoded) in &self.decoded {
             let mut add_leader = |leader: u32, leaders: &mut BTreeSet<u32>, bytes: &mut u64| {
                 if leaders.contains(&leader) {
                     return;
                 }
-                if reserve_temp_accounted(self.budget, &mut self.temp_bytes, TEMP_LEADER_BYTES)
-                    .is_ok()
-                {
-                    leaders.insert(leader);
-                    *bytes += TEMP_LEADER_BYTES;
-                } else {
-                    mark_partial(
-                        &mut status,
-                        PartialReason::Resource(CfgResource::LiveMemory),
-                    );
+                match reserve_temp_accounted(self.budget, &mut self.temp_bytes, TEMP_LEADER_BYTES) {
+                    Ok(()) => {
+                        leaders.insert(leader);
+                        *bytes += TEMP_LEADER_BYTES;
+                    }
+                    Err(stop) => mark_partial(&mut status, resource_reason(stop)),
                 }
             };
             if let Some(target) = decoded.target
@@ -571,7 +562,7 @@ impl Builder<'_, '_, '_> {
                     u16::try_from(block_end.saturating_sub(block_start)),
                     u16::try_from(count),
                 ) {
-                    if push_accounted(
+                    if let Err(stop) = push_accounted(
                         &mut blocks,
                         BasicBlock {
                             start_rva: block_start,
@@ -584,19 +575,15 @@ impl Builder<'_, '_, '_> {
                         self.budget,
                         &mut self.temp_bytes,
                     )
-                    .is_err()
-                        || push_accounted(
+                    .and_then(|()| {
+                        push_accounted(
                             &mut block_index,
                             block_start,
                             self.budget,
                             &mut self.temp_bytes,
                         )
-                        .is_err()
-                    {
-                        mark_partial(
-                            &mut status,
-                            PartialReason::Resource(CfgResource::SingleFlow),
-                        );
+                    }) {
+                        mark_partial(&mut status, resource_reason(stop));
                         truncated_blocks = true;
                         break;
                     }
@@ -623,7 +610,7 @@ impl Builder<'_, '_, '_> {
                     u16::try_from(block_end.saturating_sub(block_start)),
                     u16::try_from(count),
                 ) {
-                    if push_accounted(
+                    if let Err(stop) = push_accounted(
                         &mut blocks,
                         BasicBlock {
                             start_rva: block_start,
@@ -636,19 +623,15 @@ impl Builder<'_, '_, '_> {
                         self.budget,
                         &mut self.temp_bytes,
                     )
-                    .is_err()
-                        || push_accounted(
+                    .and_then(|()| {
+                        push_accounted(
                             &mut block_index,
                             block_start,
                             self.budget,
                             &mut self.temp_bytes,
                         )
-                        .is_err()
-                    {
-                        mark_partial(
-                            &mut status,
-                            PartialReason::Resource(CfgResource::SingleFlow),
-                        );
+                    }) {
+                        mark_partial(&mut status, resource_reason(stop));
                     }
                 } else {
                     mark_partial(&mut status, PartialReason::StructuralConflict);
@@ -839,12 +822,10 @@ impl Builder<'_, '_, '_> {
                 break;
             };
             for edge in local_edges.iter().copied() {
-                if push_accounted(&mut out_edges, edge, self.budget, &mut self.temp_bytes).is_err()
+                if let Err(stop) =
+                    push_accounted(&mut out_edges, edge, self.budget, &mut self.temp_bytes)
                 {
-                    mark_partial(
-                        &mut status,
-                        PartialReason::Resource(CfgResource::SingleFlow),
-                    );
+                    mark_partial(&mut status, resource_reason(stop));
                     edge_failed = true;
                     break;
                 }
@@ -934,15 +915,14 @@ impl Builder<'_, '_, '_> {
         let final_live = flow_retained_bytes(&flow);
         if final_live > self.temp_bytes {
             let extra = final_live - self.temp_bytes;
-            if self.budget.reserve_temp(extra).is_err() {
-                clear_to_empty(&mut flow, PartialReason::Resource(CfgResource::LiveMemory));
-            } else {
-                self.temp_bytes = self.temp_bytes.saturating_add(extra);
+            match self.budget.reserve_temp(extra) {
+                Ok(()) => self.temp_bytes = self.temp_bytes.saturating_add(extra),
+                Err(stop) => clear_to_empty(&mut flow, resource_reason(stop)),
             }
         }
         let final_live = flow_retained_bytes(&flow);
-        if self.budget.transfer_temp_to_retained(final_live).is_err() {
-            clear_to_empty(&mut flow, PartialReason::Resource(CfgResource::SingleFlow));
+        if let Err(stop) = self.budget.transfer_temp_to_retained(final_live) {
+            clear_to_empty(&mut flow, resource_reason(stop));
         }
         flow.live_bytes = flow_retained_bytes(&flow);
         flow.metrics.instructions = flow
@@ -971,10 +951,7 @@ fn mark_partial(status: &mut FlowStatus, reason: PartialReason) {
 }
 
 fn resource_reason(stop: CfgStop) -> PartialReason {
-    PartialReason::Resource(match stop {
-        CfgStop::Resource(resource) => resource,
-        CfgStop::Budget(_) => CfgResource::SessionWork,
-    })
+    PartialReason::Resource(stop.resource())
 }
 
 fn reserve_temp_accounted(
@@ -1508,7 +1485,7 @@ mod tests {
         let flow = build_with_order_limit(&[0xc3], false, Some(factory + 194));
         assert!(matches!(
             flow.status,
-            FlowStatus::Partial(PartialReason::Resource(CfgResource::LiveMemory))
+            FlowStatus::Partial(PartialReason::Resource(CfgResource::TempMemory))
         ));
         assert!(flow.blocks.is_empty());
         assert!(flow.edges.is_empty());

@@ -1508,7 +1508,7 @@ fn factory_smaller_than_quota_returns_partial_without_panic() {
         .unwrap();
     assert!(matches!(
         lease.status,
-        FlowStatus::Partial(PartialReason::Resource(CfgResource::LiveMemory))
+        FlowStatus::Partial(PartialReason::Resource(CfgResource::TempMemory))
     ));
     assert!(lease.live_bytes <= 64);
     check_snapshot(&lease);
