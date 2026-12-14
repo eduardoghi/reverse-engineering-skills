@@ -588,6 +588,15 @@ tables and the final `stack_pointer_increment` model are not implemented, so a
 flow that reaches only ordinary code is still complete. An unresolved indirect
 call or indirect branch does not make the intraprocedural flow incomplete.
 
+`Complete` therefore does not mean that an address missing from the flow is not
+code of the function. `Flow::exhaustive()` answers that question and is false
+for every flow, because it requires handlers and jump tables to be recovered,
+a `Complete` status and no `IndirectBranch`, `Deferred` or `OutsideSpan`
+reference. Even an exhaustive flow would not prove that an absent address is
+data or that it belongs to no other function. `FlowOptions::LOCATE` is the
+profile of the location queries, shared so they reuse the same cached flows. It
+equals the default options.
+
 `Partial` carries a reason, either a resource or a structural cause. Resources
 keep the CFG's own quotas apart from the parent's. `SessionWork`, `FlowWork`,
 `Redecode`, `TempMemory`, `RetainedMemory`, `LiveMemory` (total live),

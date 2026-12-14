@@ -633,3 +633,29 @@ fn range_above_the_instruction_cap_is_refused_before_any_charge() {
         .unwrap();
     assert_eq!(walk.visited, u32::from(flow.blocks[1].instruction_count));
 }
+
+#[test]
+fn locate_profile_equals_the_default_and_no_flow_is_exhaustive() {
+    assert_eq!(FlowOptions::LOCATE, FlowOptions::default());
+    let mut pe = Pe::new();
+    pe.code(TEXT_RVA, &[0x90, 0xc3]);
+    let data = pe.build();
+    let (indexes, mut parent) = parse(&data);
+    let index = code_index(&indexes, &mut parent);
+    let limits = CfgLimits::for_budget(&parent, TEXT_RAW as u64);
+    let mut budget = CfgBudget::new(&mut parent, limits);
+    let mut cache = FlowCache::new();
+    let flow = cache
+        .get(
+            &indexes.view,
+            &index,
+            &indexes.imports,
+            va(TEXT_RVA),
+            FlowOptions::LOCATE,
+            &mut budget,
+        )
+        .unwrap();
+    assert_eq!(flow.status, FlowStatus::Complete);
+    assert!(flow.unresolved.is_empty());
+    assert!(!flow.exhaustive());
+}
