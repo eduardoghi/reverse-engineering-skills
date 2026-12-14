@@ -1723,6 +1723,15 @@ mod tests {
     }
 
     fn build_with_order_limit(text: &[u8], reverse: bool, temp_limit: Option<u64>) -> Flow {
+        build_with_order_options(text, reverse, temp_limit, FlowOptions::default())
+    }
+
+    fn build_with_order_options(
+        text: &[u8],
+        reverse: bool,
+        temp_limit: Option<u64>,
+        options: FlowOptions,
+    ) -> Flow {
         let data = fixture(text);
         let mut parent = Budget::default();
         let view = PeView::parse(&data, &mut parent).unwrap();
@@ -1744,7 +1753,7 @@ mod tests {
             &view,
             &index,
             &imports,
-            FlowOptions::default(),
+            options,
             0x1000,
             0x1200,
             &mut budget,
@@ -1755,12 +1764,16 @@ mod tests {
         let mut decoder = Decoder::with_factory(&view, factory)
             .map_err(|(e, _)| e)
             .unwrap();
-        builder.decode(&mut decoder, WorkKind::InitialDecode);
+        if options.recovers_structures() {
+            builder.recover_structures(&mut decoder, WorkKind::InitialDecode);
+        } else {
+            builder.decode(&mut decoder, WorkKind::InitialDecode);
+        }
         builder.budget.return_factory(decoder.into_factory());
         let key = FlowKey {
             image_id: view.id(),
             start: Va(0x40_1000),
-            options: FlowOptions::default(),
+            options,
         };
         builder.finish(key)
     }
@@ -2013,6 +2026,97 @@ mod tests {
         }
         text.truncate(0x1f0);
         text
+    }
+
+    /// Generated code with bounded table jumps whose entries point anywhere in
+    /// the text, including inside instructions and inside other tables.
+    fn generated_text_with_tables(state: &mut u64) -> Vec<u8> {
+        let mut next = || {
+            *state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (*state >> 33) as u32
+        };
+        let mut text = Vec::with_capacity(0x200);
+        while text.len() < 0x1c0 {
+            match next() % 10 {
+                0 | 1 => {
+                    let entries = 1 + next() % 6;
+                    let site = 0x1000 + text.len() as u32;
+                    // cmp eax, entries-1; ja +k; jmp [eax*4+table]
+                    let table = site + 3 + 2 + 7;
+                    text.extend_from_slice(&[0x83, 0xf8, (entries - 1) as u8]);
+                    text.extend_from_slice(&[0x77, (next() % 40) as u8]);
+                    text.extend_from_slice(&[0xff, 0x24, 0x85]);
+                    text.extend_from_slice(&(0x40_0000 + table).to_le_bytes());
+                    for _ in 0..entries {
+                        let target = 0x1000 + next() % 0x1f0;
+                        text.extend_from_slice(&(0x40_0000 + target).to_le_bytes());
+                    }
+                }
+                2 => {
+                    // and eax, 1; jmp [eax*4+table] with an earlier table
+                    let base = 0x1000 + next() % 0x1e0;
+                    text.extend_from_slice(&[0x83, 0xe0, 0x01, 0xff, 0x24, 0x85]);
+                    text.extend_from_slice(&(0x40_0000 + base).to_le_bytes());
+                }
+                3 => text.push(0xc3),
+                4 => text.extend_from_slice(&[0xeb, (next() % 64) as u8 ^ 0xe0]),
+                5 | 6 => text
+                    .extend_from_slice(&[0x70 + (next() % 16) as u8, (next() % 48) as u8 ^ 0xf0]),
+                7 => text.extend_from_slice(&[0xb8, next() as u8, next() as u8, 0, 0]),
+                _ => text.push(next() as u8),
+            }
+        }
+        text.truncate(0x1f0);
+        text
+    }
+
+    #[test]
+    fn table_recovery_is_independent_of_discovery_order() {
+        let options = FlowOptions {
+            include_jump_tables: true,
+            ..FlowOptions::default()
+        };
+        let mut state = 0x007a_b1e5_u64;
+        let mut compared = 0;
+        let mut with_tables = 0;
+        let mut unsettled = 0;
+        for _ in 0..3_000 {
+            let text = generated_text_with_tables(&mut state);
+            let forward = build_with_order_options(&text, false, None, options);
+            let reverse = build_with_order_options(&text, true, None, options);
+            compared += 1;
+            if !forward.jump_tables.is_empty() {
+                with_tables += 1;
+            }
+            if forward.status
+                == FlowStatus::Partial(PartialReason::Resource(CfgResource::RecoveryRounds))
+            {
+                unsettled += 1;
+            }
+            assert!(
+                same_result(&forward, &reverse)
+                    && forward.jump_tables == reverse.jump_tables
+                    && forward.data_ranges == reverse.data_ranges
+                    && forward.metrics.recovery_rounds == reverse.metrics.recovery_rounds,
+                "order dependence for {text:02x?}\nforward {forward:?}\nreverse {reverse:?}"
+            );
+            for range in &forward.data_ranges {
+                let end = range.start_rva + range.len;
+                assert!(
+                    forward.blocks.iter().all(|block| {
+                        let block_end = block.start_rva + u32::from(block.len);
+                        !(block.start_rva < end && range.start_rva < block_end)
+                    }),
+                    "block inside {range:?} for {text:02x?}"
+                );
+            }
+        }
+        eprintln!(
+            "table order check {compared} flows, {with_tables} with tables, {unsettled} unsettled"
+        );
+        assert!(with_tables > 300, "only {with_tables} flows with tables");
     }
 
     fn same_result(left: &Flow, right: &Flow) -> bool {
