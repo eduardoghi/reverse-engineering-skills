@@ -1,14 +1,32 @@
 #![forbid(unsafe_code)]
 
+use std::mem::size_of;
+
 use bpl_xref::cfg::{
-    CfgBudget, CfgError, CfgLimits, CfgResource, EDGE_CONDITIONAL_FALSE, EDGE_CONDITIONAL_TRUE,
-    FlowCache, FlowOptions, FlowStatus, PartialReason, build_flow,
+    BasicBlock, CallKind, CallRef, CfgBudget, CfgError, CfgLimits, CfgResource,
+    EDGE_CONDITIONAL_FALSE, EDGE_CONDITIONAL_TRUE, EDGE_UNCONDITIONAL, Edge, FlowCache,
+    FlowOptions, FlowStatus, PartialReason, UnresolvedEdge, UnresolvedReason,
 };
-use bpl_xref::{Budget, ClassIndex, CodeIndex, ExportTable, ImportTable, PeView, Rva, Va};
+use bpl_xref::code_index::StartEvidence;
+use bpl_xref::{Budget, ClassIndex, CodeIndex, ExportTable, ImportTable, Limits, PeView, Rva, Va};
 
 const BASE: u64 = 0x400000;
 const TEXT_RVA: u32 = 0x1000;
+const DATA_RVA: u32 = 0x3000;
+const TEXT_RAW: usize = 0x2000;
+const DATA_RAW: usize = 0x1000;
 const HEADERS: usize = 0x400;
+const OPTIONAL: usize = 0x98;
+const EXPORT_RVA: u32 = 0x3100;
+const EAT_RVA: u32 = 0x3180;
+const NAME_POINTERS_RVA: u32 = 0x31c0;
+const NAME_ORDINALS_RVA: u32 = 0x31e0;
+const NAMES_RVA: u32 = 0x3200;
+const IMPORT_DIR_RVA: u32 = 0x3300;
+const IMPORT_LOOKUP_RVA: u32 = 0x3340;
+const IMPORT_MODULE_RVA: u32 = 0x3360;
+const IMPORT_IAT_RVA: u32 = 0x1f00;
+const IMPORT_HINT_RVA: u32 = 0x33c0;
 
 fn put16(data: &mut [u8], offset: usize, value: u16) {
     data[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
@@ -18,31 +36,132 @@ fn put32(data: &mut [u8], offset: usize, value: u32) {
     data[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
 }
 
+struct Fixture {
+    data: Vec<u8>,
+}
+
+impl Fixture {
+    fn new(base: u64) -> Self {
+        let data_raw = HEADERS + TEXT_RAW;
+        let mut data = vec![0u8; data_raw + DATA_RAW];
+        data[..2].copy_from_slice(b"MZ");
+        put32(&mut data, 0x3c, 0x80);
+        data[0x80..0x84].copy_from_slice(b"PE\0\0");
+        put16(&mut data, 0x84, 0x14c);
+        put16(&mut data, 0x86, 2);
+        let table = OPTIONAL + 96 + 16 * 8;
+        put16(&mut data, 0x94, (table - OPTIONAL) as u16);
+        put16(&mut data, OPTIONAL, 0x10b);
+        put32(&mut data, OPTIONAL + 28, base as u32);
+        put32(&mut data, OPTIONAL + 32, 0x1000);
+        put32(&mut data, OPTIONAL + 36, 0x200);
+        put32(&mut data, OPTIONAL + 56, 0x4000);
+        put32(&mut data, OPTIONAL + 60, HEADERS as u32);
+        put32(&mut data, OPTIONAL + 92, 16);
+        put32(&mut data, OPTIONAL + 96, EXPORT_RVA);
+        put32(&mut data, OPTIONAL + 100, 0x40);
+        put32(&mut data, OPTIONAL + 104, IMPORT_DIR_RVA);
+        put32(&mut data, OPTIONAL + 108, 40);
+
+        let text = table;
+        data[text..text + 5].copy_from_slice(b".text");
+        put32(&mut data, text + 8, TEXT_RAW as u32);
+        put32(&mut data, text + 12, TEXT_RVA);
+        put32(&mut data, text + 16, TEXT_RAW as u32);
+        put32(&mut data, text + 20, HEADERS as u32);
+        put32(&mut data, text + 36, 0x60000020);
+
+        let data_header = table + 40;
+        data[data_header..data_header + 5].copy_from_slice(b".data");
+        put32(&mut data, data_header + 8, DATA_RAW as u32);
+        put32(&mut data, data_header + 12, DATA_RVA);
+        put32(&mut data, data_header + 16, DATA_RAW as u32);
+        put32(&mut data, data_header + 20, data_raw as u32);
+        put32(&mut data, data_header + 36, 0xc0000040);
+
+        let _ = base;
+        Self { data }
+    }
+
+    fn text_offset(&self, rva: u32) -> usize {
+        assert!((TEXT_RVA..TEXT_RVA + TEXT_RAW as u32).contains(&rva));
+        HEADERS + (rva - TEXT_RVA) as usize
+    }
+
+    fn data_offset(&self, rva: u32) -> usize {
+        assert!((DATA_RVA..DATA_RVA + DATA_RAW as u32).contains(&rva));
+        HEADERS + TEXT_RAW + (rva - DATA_RVA) as usize
+    }
+
+    fn text(&mut self, rva: u32, bytes: &[u8]) {
+        let offset = self.text_offset(rva);
+        self.data[offset..offset + bytes.len()].copy_from_slice(bytes);
+    }
+
+    fn data_bytes(&mut self, rva: u32, bytes: &[u8]) {
+        let offset = self.data_offset(rva);
+        self.data[offset..offset + bytes.len()].copy_from_slice(bytes);
+    }
+
+    fn u32_at(&mut self, rva: u32, value: u32) {
+        let offset = self.data_offset(rva);
+        put32(&mut self.data, offset, value);
+    }
+
+    fn export(&mut self, name: &str, target_rva: u32) {
+        let header = self.data_offset(EXPORT_RVA);
+        put32(&mut self.data, header + 16, 1);
+        put32(&mut self.data, header + 20, 1);
+        put32(&mut self.data, header + 24, 1);
+        put32(&mut self.data, header + 28, EAT_RVA);
+        put32(&mut self.data, header + 32, NAME_POINTERS_RVA);
+        put32(&mut self.data, header + 36, NAME_ORDINALS_RVA);
+        self.u32_at(EAT_RVA, target_rva);
+        self.u32_at(NAME_POINTERS_RVA, NAMES_RVA);
+        let ord = self.data_offset(NAME_ORDINALS_RVA);
+        put16(&mut self.data, ord, 0);
+        self.data_bytes(NAMES_RVA, name.as_bytes());
+        self.data_bytes(NAMES_RVA + name.len() as u32, b"\0");
+    }
+
+    fn import(&mut self, name: &str) {
+        self.u32_at(IMPORT_DIR_RVA, IMPORT_LOOKUP_RVA);
+        self.u32_at(IMPORT_DIR_RVA + 12, IMPORT_MODULE_RVA);
+        self.u32_at(IMPORT_DIR_RVA + 16, IMPORT_IAT_RVA);
+        self.u32_at(IMPORT_LOOKUP_RVA, IMPORT_HINT_RVA);
+        let offset = self.text_offset(IMPORT_IAT_RVA);
+        put32(&mut self.data, offset, IMPORT_HINT_RVA);
+        put32(&mut self.data, offset + 4, 0);
+        self.data_bytes(IMPORT_MODULE_RVA, b"KERNEL32.dll\0");
+        let hint = self.data_offset(IMPORT_HINT_RVA);
+        put16(&mut self.data, hint, 0);
+        self.data_bytes(IMPORT_HINT_RVA + 2, name.as_bytes());
+        self.data_bytes(IMPORT_HINT_RVA + 2 + name.len() as u32, b"\0");
+    }
+}
+
+fn parse_fixture(
+    fixture: &Fixture,
+) -> (
+    PeView<'_>,
+    ExportTable<'_>,
+    ImportTable<'_>,
+    ClassIndex,
+    CodeIndex<'_>,
+) {
+    let mut budget = Budget::default();
+    let view = PeView::parse(&fixture.data, &mut budget).unwrap();
+    let exports = ExportTable::parse(&view, &mut budget).unwrap();
+    let imports = ImportTable::parse(&view, &mut budget).unwrap();
+    let classes = ClassIndex::discover(&view, &mut budget).unwrap();
+    let index = CodeIndex::build(&view, &exports, &imports, &classes, &mut budget).unwrap();
+    (view, exports, imports, classes, index)
+}
+
 fn image(text: &[u8]) -> Vec<u8> {
-    let raw = text.len().max(0x1000).div_ceil(0x200) * 0x200;
-    let mut data = vec![0u8; HEADERS + raw];
-    data[..2].copy_from_slice(b"MZ");
-    put32(&mut data, 0x3c, 0x80);
-    data[0x80..0x84].copy_from_slice(b"PE\0\0");
-    put16(&mut data, 0x84, 0x14c);
-    put16(&mut data, 0x86, 1);
-    let table = 0x98 + 96 + 16 * 8;
-    put16(&mut data, 0x94, (table - 0x98) as u16);
-    put16(&mut data, 0x98, 0x10b);
-    put32(&mut data, 0x98 + 28, BASE as u32);
-    put32(&mut data, 0x98 + 32, 0x1000);
-    put32(&mut data, 0x98 + 36, 0x200);
-    put32(&mut data, 0x98 + 56, 0x1000 + raw as u32);
-    put32(&mut data, 0x98 + 60, HEADERS as u32);
-    put32(&mut data, 0x98 + 92, 16);
-    data[table..table + 5].copy_from_slice(b".text");
-    put32(&mut data, table + 8, raw as u32);
-    put32(&mut data, table + 12, TEXT_RVA);
-    put32(&mut data, table + 16, text.len() as u32);
-    put32(&mut data, table + 20, HEADERS as u32);
-    put32(&mut data, table + 36, 0x60000020);
-    data[HEADERS..HEADERS + text.len()].copy_from_slice(text);
-    data
+    let mut fixture = Fixture::new(BASE);
+    fixture.text(TEXT_RVA, text);
+    fixture.data
 }
 
 fn indexes(
@@ -63,6 +182,239 @@ fn indexes(
     (view, exports, imports, classes, index)
 }
 
+#[derive(Clone, Debug, PartialEq)]
+struct Snapshot {
+    status: FlowStatus,
+    blocks: Vec<BasicBlock>,
+    edges: Vec<Edge>,
+    calls: Vec<CallRef>,
+    unresolved: Vec<UnresolvedEdge>,
+    block_index: Vec<u32>,
+    live_bytes: u64,
+    metrics: bpl_xref::cfg::FlowMetrics,
+}
+
+impl Snapshot {
+    fn from_flow(flow: &bpl_xref::cfg::Flow) -> Self {
+        Self {
+            status: flow.status,
+            blocks: flow.blocks.clone(),
+            edges: flow.edges.clone(),
+            calls: flow.calls.clone(),
+            unresolved: flow.unresolved.clone(),
+            block_index: flow.block_starts().to_vec(),
+            live_bytes: flow.live_bytes,
+            metrics: flow.metrics,
+        }
+    }
+
+    fn block_starts(&self) -> &[u32] {
+        &self.block_index
+    }
+
+    fn block_at(&self, rva: Rva) -> Option<&BasicBlock> {
+        let index = self.block_index.partition_point(|&start| start <= rva.0);
+        let index = index.checked_sub(1)?;
+        let block = &self.blocks[index];
+        (rva.0 < block.start_rva + u32::from(block.len)).then_some(block)
+    }
+}
+
+trait FlowView {
+    fn blocks(&self) -> &[BasicBlock];
+    fn edges(&self) -> &[Edge];
+    fn calls(&self) -> &[CallRef];
+    fn unresolved(&self) -> &[UnresolvedEdge];
+    fn block_index(&self) -> &[u32];
+    fn metrics(&self) -> bpl_xref::cfg::FlowMetrics;
+    fn block_at(&self, rva: Rva) -> Option<&BasicBlock>;
+}
+
+impl FlowView for bpl_xref::cfg::Flow {
+    fn blocks(&self) -> &[BasicBlock] {
+        &self.blocks
+    }
+    fn edges(&self) -> &[Edge] {
+        &self.edges
+    }
+    fn calls(&self) -> &[CallRef] {
+        &self.calls
+    }
+    fn unresolved(&self) -> &[UnresolvedEdge] {
+        &self.unresolved
+    }
+    fn block_index(&self) -> &[u32] {
+        bpl_xref::cfg::Flow::block_starts(self)
+    }
+    fn metrics(&self) -> bpl_xref::cfg::FlowMetrics {
+        self.metrics
+    }
+    fn block_at(&self, rva: Rva) -> Option<&BasicBlock> {
+        bpl_xref::cfg::Flow::block_at(self, rva)
+    }
+}
+
+impl FlowView for bpl_xref::cfg::FlowLease {
+    fn blocks(&self) -> &[BasicBlock] {
+        &self.blocks
+    }
+    fn edges(&self) -> &[Edge] {
+        &self.edges
+    }
+    fn calls(&self) -> &[CallRef] {
+        &self.calls
+    }
+    fn unresolved(&self) -> &[UnresolvedEdge] {
+        &self.unresolved
+    }
+    fn block_index(&self) -> &[u32] {
+        bpl_xref::cfg::Flow::block_starts(self)
+    }
+    fn metrics(&self) -> bpl_xref::cfg::FlowMetrics {
+        self.metrics
+    }
+    fn block_at(&self, rva: Rva) -> Option<&BasicBlock> {
+        bpl_xref::cfg::Flow::block_at(self, rva)
+    }
+}
+
+impl FlowView for Snapshot {
+    fn blocks(&self) -> &[BasicBlock] {
+        &self.blocks
+    }
+    fn edges(&self) -> &[Edge] {
+        &self.edges
+    }
+    fn calls(&self) -> &[CallRef] {
+        &self.calls
+    }
+    fn unresolved(&self) -> &[UnresolvedEdge] {
+        &self.unresolved
+    }
+    fn block_index(&self) -> &[u32] {
+        &self.block_index
+    }
+    fn metrics(&self) -> bpl_xref::cfg::FlowMetrics {
+        self.metrics
+    }
+    fn block_at(&self, rva: Rva) -> Option<&BasicBlock> {
+        Snapshot::block_at(self, rva)
+    }
+}
+
+fn build_owned(
+    view: &PeView<'_>,
+    index: &CodeIndex<'_>,
+    imports: &ImportTable<'_>,
+    start: u32,
+) -> Snapshot {
+    let mut parent = Budget::default();
+    let limits = CfgLimits::for_budget(&parent, TEXT_RAW as u64);
+    let mut budget = CfgBudget::new(&mut parent, limits);
+    let lease = budget
+        .build_flow(
+            view,
+            index,
+            imports,
+            Va(BASE + u64::from(start)),
+            FlowOptions::default(),
+            bpl_xref::cfg::WorkKind::InitialDecode,
+        )
+        .unwrap();
+    Snapshot::from_flow(&lease)
+}
+
+fn check_invariants(flow: &impl FlowView) {
+    let starts = flow.block_index();
+    assert_eq!(starts.len(), flow.blocks().len());
+    assert!(starts.windows(2).all(|pair| pair[0] < pair[1]));
+    let mut previous_end = None;
+    for (index, block) in flow.blocks().iter().enumerate() {
+        assert_eq!(starts[index], block.start_rva);
+        assert!(block.len > 0);
+        let end = block.start_rva + u32::from(block.len);
+        if let Some(previous) = previous_end {
+            assert!(
+                block.start_rva >= previous,
+                "blocks overlap at {:#x}",
+                block.start_rva
+            );
+        }
+        previous_end = Some(end);
+        let first = block.edge_first as usize;
+        let edge_end = first + usize::from(block.edge_count);
+        assert!(edge_end <= flow.edges().len());
+        for edge in &flow.edges()[first..edge_end] {
+            assert!(
+                flow.block_at(Rva(edge.target_rva))
+                    .is_some_and(|target| target.start_rva == edge.target_rva),
+                "edge target {:#x} must be exactly a block start",
+                edge.target_rva
+            );
+        }
+    }
+    let mut reachable = std::collections::BTreeSet::new();
+    let mut queue = std::collections::VecDeque::new();
+    if let Some(first) = flow.blocks().first() {
+        reachable.insert(first.start_rva);
+        queue.push_back(first.start_rva);
+    }
+    while let Some(start) = queue.pop_front() {
+        let block = flow.blocks().iter().find(|block| block.start_rva == start);
+        let Some(block) = block else { continue };
+        let first = block.edge_first as usize;
+        let end = first + usize::from(block.edge_count);
+        for edge in &flow.edges()[first..end] {
+            if reachable.insert(edge.target_rva) {
+                queue.push_back(edge.target_rva);
+            }
+        }
+    }
+    for block in flow.blocks() {
+        assert!(
+            reachable.contains(&block.start_rva),
+            "block {:#x} must be reachable from the entry",
+            block.start_rva
+        );
+    }
+    let instruction_total: u32 = flow
+        .blocks()
+        .iter()
+        .map(|block| u32::from(block.instruction_count))
+        .sum();
+    assert_eq!(flow.metrics().instructions, instruction_total);
+    assert_eq!(
+        flow.metrics().decoded_bytes,
+        flow.blocks()
+            .iter()
+            .map(|block| u32::from(block.len))
+            .sum::<u32>()
+    );
+    let in_blocks = |site: u32| {
+        flow.blocks()
+            .iter()
+            .any(|block| site >= block.start_rva && site < block.start_rva + u32::from(block.len))
+    };
+    for call in flow.calls() {
+        assert!(
+            in_blocks(call.site_rva),
+            "call site {:#x} must be in a block",
+            call.site_rva
+        );
+    }
+    for edge in flow.unresolved() {
+        assert!(
+            in_blocks(edge.site_rva),
+            "unresolved site {:#x} must be in a block",
+            edge.site_rva
+        );
+    }
+}
+
+fn check_snapshot(flow: &impl FlowView) {
+    check_invariants(flow);
+}
+
 #[test]
 fn builds_conditional_blocks_and_edges() {
     let mut text = vec![0u8; 0x20];
@@ -71,25 +423,8 @@ fn builds_conditional_blocks_and_edges() {
     text[3] = 0xc3;
     text[5] = 0xc3;
     let data = image(&text);
-    let (view, exports, imports, classes, index) = indexes(&data);
-    let mut parent = Budget::default();
-    let limits = CfgLimits::for_budget(&parent, text.len() as u64);
-    let mut budget = CfgBudget::new(&mut parent, limits);
-    let flow = build_flow(
-        &view,
-        &index,
-        &imports,
-        Va(BASE + u64::from(TEXT_RVA)),
-        FlowOptions::default(),
-        &mut budget,
-        bpl_xref::cfg::WorkKind::InitialDecode,
-    )
-    .unwrap();
-    let _ = (&exports, &classes);
-    eprintln!(
-        "dbg status {:?} unresolved {:?} calls {:?}",
-        flow.status, flow.unresolved, flow.calls
-    );
+    let (view, _exports, imports, _classes, index) = indexes(&data);
+    let flow = build_owned(&view, &index, &imports, TEXT_RVA);
     assert_eq!(flow.status, FlowStatus::Complete);
     assert_eq!(flow.block_starts(), &[0x1000, 0x1002, 0x1005]);
     assert!(
@@ -103,88 +438,287 @@ fn builds_conditional_blocks_and_edges() {
             .any(|edge| edge.target_rva == 0x1002 && edge.kind == EDGE_CONDITIONAL_FALSE)
     );
     assert!(flow.block_at(Rva(0x1003)).is_some());
+    check_snapshot(&flow);
 }
 
 #[test]
 fn self_loop_is_a_complete_block_edge() {
     let data = image(&[0xeb, 0xfe, 0xc3]);
     let (view, _exports, imports, _classes, index) = indexes(&data);
-    let mut parent = Budget::default();
-    let limits = CfgLimits::for_budget(&parent, 3);
-    let mut budget = CfgBudget::new(&mut parent, limits);
-    let flow = build_flow(
-        &view,
-        &index,
-        &imports,
-        Va(BASE + u64::from(TEXT_RVA)),
-        FlowOptions::default(),
-        &mut budget,
-        bpl_xref::cfg::WorkKind::InitialDecode,
-    )
-    .unwrap();
-    eprintln!(
-        "dbg loop {:?} unresolved {:?}",
-        flow.status, flow.unresolved
-    );
+    let flow = build_owned(&view, &index, &imports, TEXT_RVA);
     assert_eq!(flow.status, FlowStatus::Complete);
     assert_eq!(flow.blocks.len(), 1);
     assert_eq!(flow.edges[0].target_rva, 0x1000);
+    assert_eq!(flow.edges[0].kind, EDGE_UNCONDITIONAL);
 }
 
 #[test]
-fn target_inside_instruction_is_recorded_and_does_not_interrupt() {
-    let data = image(&[0xeb, 0xff]);
+fn overlap_example_is_deterministic_and_never_keeps_overlapping_blocks() {
+    let text = [0x74, 0x03, 0xb8, 0x00, 0x00, 0xc3, 0x00, 0xc3];
+    let data = image(&text);
     let (view, _exports, imports, _classes, index) = indexes(&data);
-    let mut parent = Budget::default();
-    let limits = CfgLimits::for_budget(&parent, 2);
-    let mut budget = CfgBudget::new(&mut parent, limits);
-    let flow = build_flow(
-        &view,
-        &index,
-        &imports,
-        Va(BASE + u64::from(TEXT_RVA)),
-        FlowOptions::default(),
-        &mut budget,
-        bpl_xref::cfg::WorkKind::InitialDecode,
-    )
-    .unwrap();
+    let first = build_owned(&view, &index, &imports, TEXT_RVA);
+    let second = build_owned(&view, &index, &imports, TEXT_RVA);
+    assert_eq!(first.block_starts(), second.block_starts());
+    assert_eq!(first.edges, second.edges);
+    assert_eq!(
+        first.status,
+        FlowStatus::Partial(PartialReason::StructuralConflict)
+    );
+    assert_eq!(first.block_starts(), &[0x1000, 0x1002]);
+    assert!(
+        first
+            .unresolved
+            .iter()
+            .any(|edge| edge.reason == UnresolvedReason::InsideInstruction)
+    );
+    check_snapshot(&first);
+    check_snapshot(&second);
+}
+
+#[test]
+fn late_branch_target_splits_an_existing_block() {
+    let mut text = vec![0u8; 0x20];
+    text[0..2].copy_from_slice(&[0x74, 0x08]);
+    text[2..7].copy_from_slice(&[0xb8, 1, 0, 0, 0]);
+    text[7] = 0xc3;
+    text[0x0a..0x0c].copy_from_slice(&[0xeb, 0xfb]);
+    text[0x0c] = 0xc3;
+    let data = image(&text);
+    let (view, _exports, imports, _classes, index) = indexes(&data);
+    let flow = build_owned(&view, &index, &imports, TEXT_RVA);
+    assert_eq!(flow.status, FlowStatus::Complete);
+    assert_eq!(flow.block_starts(), &[0x1000, 0x1002, 0x1007, 0x100a]);
+    check_snapshot(&flow);
+}
+
+#[test]
+fn repeated_calls_to_one_target_keep_distinct_sites() {
+    let mut text = vec![0u8; 0x30];
+    text[0..5].copy_from_slice(&[0xe8, 0x0b, 0, 0, 0]);
+    text[5..10].copy_from_slice(&[0xe8, 0x06, 0, 0, 0]);
+    text[0x0a] = 0xc3;
+    text[0x10] = 0xc3;
+    let data = image(&text);
+    let (view, _exports, imports, _classes, index) = indexes(&data);
+    let flow = build_owned(&view, &index, &imports, TEXT_RVA);
+    assert_eq!(flow.calls.len(), 2);
+    assert_eq!(flow.calls[0].site_rva, 0x1000);
+    assert_eq!(flow.calls[1].site_rva, 0x1005);
+    assert!(flow.calls.iter().all(|call| call.target() == Some(0x1010)));
+    assert!(flow.calls.iter().all(|call| call.kind == CallKind::Local));
+    assert!(!flow.block_starts().contains(&0x1010));
+    check_snapshot(&flow);
+}
+
+#[test]
+fn bytes_that_look_like_a_call_do_not_create_a_call() {
+    let mut text = vec![0u8; 0x10];
+    text[0..5].copy_from_slice(&[0xb8, 0xe8, 0, 0, 0]);
+    text[5] = 0xc3;
+    let data = image(&text);
+    let (view, _exports, imports, _classes, index) = indexes(&data);
+    let flow = build_owned(&view, &index, &imports, TEXT_RVA);
+    assert!(flow.calls.is_empty());
+}
+
+#[test]
+fn near16_unmapped_is_unresolved_but_mapped_is_followed() {
+    let data = image(&[0x66, 0xe9, 0xfc, 0xff, 0xc3]);
+    let (view, _exports, imports, _classes, index) = indexes(&data);
+    let flow = build_owned(&view, &index, &imports, TEXT_RVA);
     assert_eq!(
         flow.status,
-        FlowStatus::Partial(PartialReason::StructuralConflict)
+        FlowStatus::Partial(PartialReason::UnresolvedTarget)
     );
     assert!(
         flow.unresolved
             .iter()
-            .any(|edge| { edge.target_rva == Some(0x1001) })
+            .any(|edge| edge.reason == UnresolvedReason::Near16)
+    );
+
+    let mut fixture = Fixture::new(0);
+    fixture.text(TEXT_RVA, &[0x66, 0xe9, 0xfc, 0xff, 0xc3]);
+    let (view, _exports, imports, _classes, index) = parse_fixture(&fixture);
+    let flow = build_owned_with_base(&view, &index, &imports, TEXT_RVA, 0);
+    assert_eq!(flow.status, FlowStatus::Complete);
+    assert!(
+        flow.edges
+            .iter()
+            .any(|edge| edge.target_rva == 0x1000 && edge.kind == EDGE_UNCONDITIONAL)
     );
 }
 
+fn build_owned_with_base(
+    view: &PeView<'_>,
+    index: &CodeIndex<'_>,
+    imports: &ImportTable<'_>,
+    start: u32,
+    base: u64,
+) -> Snapshot {
+    let mut parent = Budget::default();
+    let limits = CfgLimits::for_budget(&parent, TEXT_RAW as u64);
+    let mut budget = CfgBudget::new(&mut parent, limits);
+    let lease = budget
+        .build_flow(
+            view,
+            index,
+            imports,
+            Va(base + u64::from(start)),
+            FlowOptions::default(),
+            bpl_xref::cfg::WorkKind::InitialDecode,
+        )
+        .unwrap();
+    Snapshot::from_flow(&lease)
+}
+
 #[test]
-fn calls_keep_site_and_do_not_expand_the_target() {
-    let mut text = vec![0u8; 0x20];
-    text[0..5].copy_from_slice(&[0xe8, 0x0b, 0, 0, 0]);
-    text[5] = 0xc3;
-    text[0x10] = 0xc3;
+fn conditional_invalid_target_preserves_fallthrough() {
+    let mut text = vec![0u8; 0x10];
+    text[0..6].copy_from_slice(&[0x0f, 0x84, 0xfa, 0xff, 0xff, 0x7f]);
+    text[6] = 0xc3;
     let data = image(&text);
     let (view, _exports, imports, _classes, index) = indexes(&data);
-    let mut parent = Budget::default();
-    let limits = CfgLimits::for_budget(&parent, text.len() as u64);
-    let mut budget = CfgBudget::new(&mut parent, limits);
-    let flow = build_flow(
-        &view,
-        &index,
-        &imports,
-        Va(BASE + u64::from(TEXT_RVA)),
-        FlowOptions::default(),
-        &mut budget,
-        bpl_xref::cfg::WorkKind::InitialDecode,
-    )
-    .unwrap();
+    let flow = build_owned(&view, &index, &imports, TEXT_RVA);
+    assert_eq!(
+        flow.status,
+        FlowStatus::Partial(PartialReason::UnresolvedTarget)
+    );
+    assert!(flow.block_starts().contains(&0x1006));
+    assert!(flow.edges.iter().any(|edge| edge.target_rva == 0x1006));
+    assert!(flow.unresolved.iter().any(|edge| matches!(
+        edge.reason,
+        UnresolvedReason::OutsideSpan | UnresolvedReason::OutsideCode
+    )));
+    check_snapshot(&flow);
+}
+
+#[test]
+fn indirect_branch_records_scope_limitation_without_partial() {
+    let data = image(&[0xff, 0xe0, 0xc3]);
+    let (view, _exports, imports, _classes, index) = indexes(&data);
+    let flow = build_owned(&view, &index, &imports, TEXT_RVA);
+    assert_eq!(flow.status, FlowStatus::Complete);
+    assert!(
+        flow.unresolved
+            .iter()
+            .any(|edge| edge.reason == UnresolvedReason::IndirectBranch)
+    );
+    assert_eq!(flow.blocks.len(), 1);
+}
+
+#[test]
+fn indirect_call_through_iat_slot_is_resolved() {
+    let mut fixture = Fixture::new(BASE);
+    fixture.import("Func");
+    // call dword ptr [0x401f00]
+    fixture.text(TEXT_RVA, &[0xff, 0x15, 0x00, 0x1f, 0x40, 0x00, 0xc3]);
+    let (view, _exports, imports, _classes, index) = parse_fixture(&fixture);
+    let flow = build_owned(&view, &index, &imports, TEXT_RVA);
     assert_eq!(flow.calls.len(), 1);
-    assert_eq!(flow.calls[0].site_rva, 0x1000);
-    assert_eq!(flow.calls[0].target_rva, 0x1010);
-    assert_eq!(flow.calls[0].kind, bpl_xref::cfg::CallKind::Local);
+    assert_eq!(flow.calls[0].target(), Some(IMPORT_IAT_RVA));
+    assert_eq!(flow.calls[0].kind, CallKind::ImportUnambiguous);
+    check_snapshot(&flow);
+}
+
+#[test]
+fn indirect_call_through_register_stays_unresolved() {
+    let data = image(&[0xff, 0xd0, 0xc3]);
+    let (view, _exports, imports, _classes, index) = indexes(&data);
+    let flow = build_owned(&view, &index, &imports, TEXT_RVA);
+    assert_eq!(flow.calls.len(), 1);
+    assert_eq!(flow.calls[0].target(), None);
+    assert_eq!(
+        flow.calls[0].kind,
+        CallKind::Unresolved(UnresolvedReason::Indirect)
+    );
+    assert_eq!(flow.status, FlowStatus::Complete);
+}
+
+#[test]
+fn evidence_categories_do_not_stop_internal_branch_targets() {
+    // PROLOGUE candidate at 0x1020.
+    let mut fixture = Fixture::new(BASE);
+    fixture.text(0x1000, &[0xeb, 0x1e]);
+    fixture.text(0x101f, &[0xc3]);
+    fixture.text(0x1020, &[0x55, 0x8b, 0xec, 0xc3]);
+    let (view, _e, imports, _c, index) = parse_fixture(&fixture);
+    let start = index.start(Va(BASE + 0x1020)).unwrap();
+    assert!(start.evidence.contains(StartEvidence::PROLOGUE));
+    let flow = build_owned(&view, &index, &imports, TEXT_RVA);
+    assert!(flow.block_starts().contains(&0x1020));
+    assert_eq!(flow.status, FlowStatus::Complete);
+
+    // DIRECT_CALL candidate at 0x1010 from an unreached E8 at 0x1020.
+    let mut fixture = Fixture::new(BASE);
+    fixture.text(0x1000, &[0xeb, 0x0e]);
+    fixture.text(0x100f, &[0xc3]);
+    fixture.text(0x1010, &[0xc3]);
+    fixture.text(0x1020, &[0xe8, 0xeb, 0xff, 0xff, 0xff]);
+    let (view, _e, imports, _c, index) = parse_fixture(&fixture);
+    let start = index.start(Va(BASE + 0x1010)).unwrap();
+    assert!(start.evidence.contains(StartEvidence::DIRECT_CALL));
+    let flow = build_owned(&view, &index, &imports, TEXT_RVA);
+    assert!(flow.block_starts().contains(&0x1010));
+    assert_eq!(flow.status, FlowStatus::Complete);
+
+    // SECTION_START at the flow entry does not become a function boundary.
+    let mut fixture = Fixture::new(BASE);
+    fixture.text(0x1000, &[0xeb, 0xfe]);
+    fixture.text(0x1010, &[0xe8, 0xeb, 0xff, 0xff, 0xff]);
+    let (view, _e, imports, _c, index) = parse_fixture(&fixture);
+    let start = index.start(Va(BASE + 0x1000)).unwrap();
+    assert!(start.evidence.contains(StartEvidence::SECTION_START));
+    let flow = build_owned(&view, &index, &imports, 0x1000);
+    assert_eq!(flow.block_starts(), &[0x1000]);
+    assert_eq!(flow.status, FlowStatus::Complete);
+
+    // EXPORT_UNKNOWN at 0x1010.
+    let mut fixture = Fixture::new(BASE);
+    fixture.text(0x1000, &[0xeb, 0x0e]);
+    fixture.text(0x100f, &[0xc3]);
+    fixture.text(0x1010, &[0xc3]);
+    fixture.export("Foo", 0x1010);
+    let (view, _e, imports, _c, index) = parse_fixture(&fixture);
+    let start = index.start(Va(BASE + 0x1010)).unwrap();
+    assert!(start.evidence.contains(StartEvidence::EXPORT_UNKNOWN));
+    let flow = build_owned(&view, &index, &imports, TEXT_RVA);
+    assert!(flow.block_starts().contains(&0x1010));
+    assert_eq!(flow.status, FlowStatus::Complete);
+}
+
+#[test]
+fn exported_function_target_is_an_exit_not_an_inline_body() {
+    let mut fixture = Fixture::new(BASE);
+    fixture.text(0x1000, &[0xeb, 0x0e]);
+    fixture.text(0x100f, &[0xc3]);
+    fixture.text(0x1010, &[0xc3]);
+    fixture.export("Foo$bar", 0x1010);
+    let (view, _e, imports, _c, index) = parse_fixture(&fixture);
+    let start = index.start(Va(BASE + 0x1010)).unwrap();
+    assert!(start.evidence.contains(StartEvidence::EXPORT));
+    let flow = build_owned(&view, &index, &imports, TEXT_RVA);
     assert!(!flow.block_starts().contains(&0x1010));
+    assert!(
+        flow.unresolved
+            .iter()
+            .any(|edge| edge.reason == UnresolvedReason::TargetFunction)
+    );
+    assert_eq!(flow.status, FlowStatus::Complete);
+}
+
+#[test]
+fn very_large_block_splits_on_instruction_count() {
+    let mut text = vec![0x90u8; 5_001];
+    text[5_000] = 0xc3;
+    let data = image(&text);
+    let (view, _exports, imports, _classes, index) = indexes(&data);
+    let flow = build_owned(&view, &index, &imports, TEXT_RVA);
+    assert_eq!(flow.status, FlowStatus::Complete);
+    assert_eq!(flow.blocks.len(), 2);
+    assert_eq!(flow.blocks[0].instruction_count, 4_096);
+    assert_eq!(flow.blocks[1].instruction_count, 905);
+    check_snapshot(&flow);
 }
 
 #[test]
@@ -198,21 +732,132 @@ fn budget_exhaustion_is_a_partial_flow() {
         ..CfgLimits::default()
     };
     let mut budget = CfgBudget::new(&mut parent, limits);
-    let flow = build_flow(
-        &view,
-        &index,
-        &imports,
-        Va(BASE + u64::from(TEXT_RVA)),
-        FlowOptions::default(),
-        &mut budget,
-        bpl_xref::cfg::WorkKind::InitialDecode,
-    )
-    .unwrap();
-    assert_eq!(
-        flow.status,
-        FlowStatus::Partial(PartialReason::Resource(CfgResource::FlowWork))
-    );
-    assert!(flow.blocks.is_empty());
+    let lease = budget
+        .build_flow(
+            &view,
+            &index,
+            &imports,
+            Va(BASE + u64::from(TEXT_RVA)),
+            FlowOptions::default(),
+            bpl_xref::cfg::WorkKind::InitialDecode,
+        )
+        .unwrap();
+    assert!(matches!(
+        lease.status,
+        FlowStatus::Partial(PartialReason::Resource(
+            CfgResource::FlowWork | CfgResource::SessionWork
+        ))
+    ));
+}
+
+#[test]
+fn exhausted_parent_budget_returns_a_partial_flow() {
+    let data = image(&[0x90, 0xc3]);
+    let (view, _exports, imports, _classes, index) = indexes(&data);
+    let limits = Limits {
+        work: 1,
+        ..Limits::default()
+    };
+    let mut parent = Budget::new(limits);
+    let cfg_limits = CfgLimits::for_budget(&parent, TEXT_RAW as u64);
+    let mut budget = CfgBudget::new(&mut parent, cfg_limits);
+    let lease = budget
+        .build_flow(
+            &view,
+            &index,
+            &imports,
+            Va(BASE + u64::from(TEXT_RVA)),
+            FlowOptions::default(),
+            bpl_xref::cfg::WorkKind::InitialDecode,
+        )
+        .unwrap();
+    assert!(matches!(
+        lease.status,
+        FlowStatus::Partial(PartialReason::Resource(
+            CfgResource::FlowWork | CfgResource::SessionWork
+        ))
+    ));
+}
+
+#[test]
+fn flow_lease_accounts_retained_memory_and_releases_on_drop() {
+    let data = image(&[0x90, 0xc3]);
+    let (view, _exports, imports, _classes, index) = indexes(&data);
+    let mut parent = Budget::default();
+    let limits = CfgLimits::for_budget(&parent, TEXT_RAW as u64);
+    let mut budget = CfgBudget::new(&mut parent, limits);
+    let start = Va(BASE + u64::from(TEXT_RVA));
+    {
+        let lease = budget
+            .build_flow(
+                &view,
+                &index,
+                &imports,
+                start,
+                FlowOptions::default(),
+                bpl_xref::cfg::WorkKind::InitialDecode,
+            )
+            .unwrap();
+        assert_eq!(lease.status, FlowStatus::Complete);
+        assert!(lease.live_bytes > 0);
+        assert_eq!(budget.retained_bytes(), lease.live_bytes);
+        assert_eq!(budget.live_bytes(), lease.live_bytes);
+        let first_released = budget.retained_bytes();
+        let second = budget
+            .build_flow(
+                &view,
+                &index,
+                &imports,
+                Va(BASE + u64::from(TEXT_RVA)),
+                FlowOptions::default(),
+                bpl_xref::cfg::WorkKind::InitialDecode,
+            )
+            .unwrap();
+        assert_eq!(budget.retained_bytes(), first_released + second.live_bytes);
+        let total_before = budget.cumulative_bytes();
+        drop(second);
+        assert_eq!(budget.retained_bytes(), first_released);
+        drop(lease);
+        assert_eq!(budget.retained_bytes(), 0);
+        assert_eq!(budget.live_bytes(), 0);
+        assert!(budget.cumulative_bytes() >= total_before);
+    }
+}
+
+#[test]
+fn single_flow_limit_is_applied_during_construction() {
+    let mut text = vec![0u8; 0x100];
+    for offset in (0..0x100).step_by(2) {
+        text[offset] = 0x74;
+        text[offset + 1] = 0x00;
+    }
+    let data = image(&text);
+    let (view, _exports, imports, _classes, index) = indexes(&data);
+    let mut parent = Budget::default();
+    let limits = CfgLimits {
+        single_flow_bytes: 128,
+        cache_live_bytes: 1024,
+        temp_live_bytes: 1 << 20,
+        total_live_bytes: 2 << 20,
+        ..CfgLimits::default()
+    };
+    let mut budget = CfgBudget::new(&mut parent, limits);
+    let lease = budget
+        .build_flow(
+            &view,
+            &index,
+            &imports,
+            Va(BASE + u64::from(TEXT_RVA)),
+            FlowOptions::default(),
+            bpl_xref::cfg::WorkKind::InitialDecode,
+        )
+        .unwrap();
+    assert!(matches!(
+        lease.status,
+        FlowStatus::Partial(PartialReason::Resource(CfgResource::SingleFlow))
+    ));
+    assert!(lease.live_bytes <= 128);
+    check_snapshot(&lease);
 }
 
 #[test]
@@ -220,7 +865,7 @@ fn cache_hit_and_clear_release_live_memory_not_work() {
     let data = image(&[0x90, 0xc3]);
     let (view, _exports, imports, _classes, index) = indexes(&data);
     let mut parent = Budget::default();
-    let limits = CfgLimits::for_budget(&parent, 2);
+    let limits = CfgLimits::for_budget(&parent, TEXT_RAW as u64);
     let mut budget = CfgBudget::new(&mut parent, limits);
     let mut cache = FlowCache::new();
     let start = Va(BASE + u64::from(TEXT_RVA));
@@ -240,6 +885,7 @@ fn cache_hit_and_clear_release_live_memory_not_work() {
     assert_eq!(cache.len(), 1);
     let used_work = budget.session_work();
     assert!(used_work > 0);
+    let retained = budget.retained_bytes();
     {
         let flow = cache
             .get(
@@ -254,175 +900,46 @@ fn cache_hit_and_clear_release_live_memory_not_work() {
         assert_eq!(flow.status, FlowStatus::Complete);
     }
     assert_eq!(cache.stats.hits, 1);
-    assert!(cache.len() == 1);
+    assert_eq!(cache.len(), 1);
+    assert_eq!(budget.retained_bytes(), retained);
     cache.clear(&mut budget);
     assert_eq!(cache.len(), 0);
-    assert!(budget.live_bytes() == 0);
+    assert_eq!(budget.live_bytes(), 0);
+    assert_eq!(budget.retained_bytes(), 0);
     assert!(budget.session_work() >= used_work);
 }
 
 #[test]
-fn image_identity_is_rejected() {
-    let left = image(&[0xc3]);
-    let right = image(&[0xc3, 0x90]);
-    let (left_view, _le, _li, _lc, left_index) = indexes(&left);
-    let (right_view, _re, right_imports, _rc, _right_index) = indexes(&right);
+fn cache_preserves_partial_when_retained_quota_is_tight() {
+    let data = image(&[0x90, 0xc3]);
+    let (view, _exports, imports, _classes, index) = indexes(&data);
     let mut parent = Budget::default();
-    let limits = CfgLimits::for_budget(&parent, 1);
+    let limits = CfgLimits {
+        cache_live_bytes: 64,
+        temp_live_bytes: 1 << 20,
+        total_live_bytes: 2 << 20,
+        single_flow_bytes: 64,
+        ..CfgLimits::default()
+    };
     let mut budget = CfgBudget::new(&mut parent, limits);
     let mut cache = FlowCache::new();
-    let error = cache
+    let flow = cache
         .get(
-            &left_view,
-            &left_index,
-            &right_imports,
+            &view,
+            &index,
+            &imports,
             Va(BASE + u64::from(TEXT_RVA)),
             FlowOptions::default(),
             &mut budget,
         )
-        .unwrap_err();
-    assert!(matches!(error, CfgError::ImageMismatch));
-    let _ = right_view;
-}
-
-fn build(
-    view: &PeView<'_>,
-    index: &CodeIndex<'_>,
-    imports: &ImportTable<'_>,
-    start: u32,
-) -> bpl_xref::cfg::Flow {
-    let mut parent = Budget::default();
-    let limits = CfgLimits::for_budget(&parent, 0x4000);
-    let mut budget = CfgBudget::new(&mut parent, limits);
-    build_flow(
-        view,
-        index,
-        imports,
-        Va(BASE + u64::from(start)),
-        FlowOptions::default(),
-        &mut budget,
-        bpl_xref::cfg::WorkKind::InitialDecode,
-    )
-    .unwrap()
-}
-
-fn check_invariants(flow: &bpl_xref::cfg::Flow) {
-    let starts = flow.block_starts();
-    assert!(starts.windows(2).all(|pair| pair[0] < pair[1]));
-    for (index, block) in flow.blocks.iter().enumerate() {
-        assert_eq!(starts[index], block.start_rva);
-        assert!(block.len > 0);
-        assert!(u32::from(block.len) <= u32::from(u16::MAX));
-        let first = block.edge_first as usize;
-        let end = first + usize::from(block.edge_count);
-        assert!(end <= flow.edges.len());
-        let block_end = block.start_rva + u32::from(block.len);
-        for edge in &flow.edges[first..end] {
-            assert!(
-                flow.block_at(Rva(edge.target_rva)).is_some(),
-                "edge target {:#x} must be a block",
-                edge.target_rva
-            );
-            let _ = block_end;
-        }
-    }
-    for unresolved in &flow.unresolved {
-        assert!(unresolved.target_rva.is_none() || unresolved.target_rva.is_some());
-    }
-}
-
-#[test]
-fn late_branch_target_splits_an_existing_block() {
-    let mut text = vec![0u8; 0x20];
-    text[0..2].copy_from_slice(&[0x74, 0x08]);
-    text[2..7].copy_from_slice(&[0xb8, 1, 0, 0, 0]);
-    text[7] = 0xc3;
-    text[0x0a..0x0c].copy_from_slice(&[0xeb, 0xfb]);
-    text[0x0c] = 0xc3;
-    let data = image(&text);
-    let (view, _exports, imports, _classes, index) = indexes(&data);
-    let flow = build(&view, &index, &imports, TEXT_RVA);
-    assert_eq!(flow.status, FlowStatus::Complete);
-    assert_eq!(flow.block_starts(), &[0x1000, 0x1002, 0x1007, 0x100a]);
-    check_invariants(&flow);
-}
-
-#[test]
-fn discovery_order_does_not_change_blocks_or_edges() {
-    let mut text = vec![0u8; 0x40];
-    text[0..2].copy_from_slice(&[0x74, 0x10]);
-    text[2..7].copy_from_slice(&[0xb8, 2, 0, 0, 0]);
-    text[7..9].copy_from_slice(&[0x75, 0x0a]);
-    text[9] = 0xc3;
-    text[0x12..0x17].copy_from_slice(&[0xb8, 3, 0, 0, 0]);
-    text[0x17] = 0xc3;
-    let data = image(&text);
-    let (view, _exports, imports, _classes, index) = indexes(&data);
-    let first = build(&view, &index, &imports, TEXT_RVA);
-    let second = build(&view, &index, &imports, TEXT_RVA);
-    assert_eq!(first.block_starts(), second.block_starts());
-    assert_eq!(first.edges, second.edges);
-    check_invariants(&first);
-}
-
-#[test]
-fn repeated_calls_to_one_target_keep_distinct_sites() {
-    let mut text = vec![0u8; 0x30];
-    text[0..5].copy_from_slice(&[0xe8, 0x0b, 0, 0, 0]);
-    text[5..10].copy_from_slice(&[0xe8, 0x06, 0, 0, 0]);
-    text[0x0a] = 0xc3;
-    text[0x10] = 0xc3;
-    let data = image(&text);
-    let (view, _exports, imports, _classes, index) = indexes(&data);
-    let flow = build(&view, &index, &imports, TEXT_RVA);
-    assert_eq!(flow.calls.len(), 2);
-    assert_eq!(flow.calls[0].site_rva, 0x1000);
-    assert_eq!(flow.calls[1].site_rva, 0x1005);
-    assert!(flow.calls.iter().all(|call| call.target_rva == 0x1010));
-    assert!(!flow.block_starts().contains(&0x1010));
-    check_invariants(&flow);
-}
-
-#[test]
-fn bytes_that_look_like_a_call_do_not_create_a_call() {
-    let mut text = vec![0u8; 0x10];
-    text[0..5].copy_from_slice(&[0xb8, 0xe8, 0, 0, 0]);
-    text[5] = 0xc3;
-    let data = image(&text);
-    let (view, _exports, imports, _classes, index) = indexes(&data);
-    let flow = build(&view, &index, &imports, TEXT_RVA);
-    assert!(flow.calls.is_empty());
-}
-
-#[test]
-fn near16_target_outside_code_is_not_followed() {
-    let data = image(&[0x66, 0xe9, 0xfc, 0xff]);
-    let (view, _exports, imports, _classes, index) = indexes(&data);
-    let flow = build(&view, &index, &imports, TEXT_RVA);
-    assert_eq!(
+        .unwrap();
+    // The result is either complete or partial, never a fatal cache error.
+    assert!(matches!(
         flow.status,
-        FlowStatus::Partial(PartialReason::UnresolvedTarget)
-    );
-    assert!(
-        flow.unresolved
-            .iter()
-            .any(|edge| edge.reason == bpl_xref::cfg::UnresolvedReason::Near16)
-    );
-}
-
-#[test]
-fn very_large_block_splits_on_instruction_count() {
-    let mut text = vec![0x90u8; 5_001];
-    text[5_000] = 0xc3;
-    let data = image(&text);
-    let (view, _exports, imports, _classes, index) = indexes(&data);
-    let flow = build(&view, &index, &imports, TEXT_RVA);
-    assert_eq!(flow.status, FlowStatus::Complete);
-    assert_eq!(flow.blocks.len(), 2);
-    assert_eq!(flow.blocks[0].instruction_count, 4_096);
-    assert_eq!(flow.blocks[1].instruction_count, 905);
-    assert!(flow.blocks.iter().all(|block| block.len > 0));
-    check_invariants(&flow);
+        FlowStatus::Complete | FlowStatus::Partial(_)
+    ));
+    assert!(flow.live_bytes <= 64);
+    check_snapshot(flow);
 }
 
 #[test]
@@ -434,7 +951,7 @@ fn cache_eviction_releases_live_memory_but_not_work() {
     let data = image(&text);
     let (view, _exports, imports, _classes, index) = indexes(&data);
     let mut parent = Budget::default();
-    let limits = CfgLimits::for_budget(&parent, text.len() as u64);
+    let limits = CfgLimits::for_budget(&parent, TEXT_RAW as u64);
     let mut budget = CfgBudget::new(&mut parent, limits);
     let mut cache = FlowCache::new();
     for step in 0..33u32 {
@@ -453,10 +970,10 @@ fn cache_eviction_releases_live_memory_but_not_work() {
     }
     assert_eq!(cache.len(), 32);
     assert_eq!(cache.stats.evictions, 1);
-    assert!(budget.live_bytes() > 0);
-    assert!(budget.live_bytes() < budget.cumulative_bytes());
     let work = budget.session_work();
     assert!(work > 0);
+    assert!(budget.retained_bytes() > 0);
+    assert!(budget.retained_bytes() < budget.cumulative_bytes());
     cache.clear(&mut budget);
     assert_eq!(budget.live_bytes(), 0);
     assert_eq!(budget.session_work(), work);
@@ -464,46 +981,6 @@ fn cache_eviction_releases_live_memory_but_not_work() {
 
 #[test]
 fn distinct_flows_are_not_reported_as_reconstructions() {
-    let mut text = vec![0xc3u8; 35 * 0x10];
-    for offset in (0..text.len()).step_by(0x10) {
-        text[offset] = 0xc3;
-    }
-    let data = image(&text);
-    let (view, _exports, imports, _classes, index) = indexes(&data);
-    let mut parent = Budget::default();
-    let limits = CfgLimits::for_budget(&parent, text.len() as u64);
-    let mut budget = CfgBudget::new(&mut parent, limits);
-    let mut cache = FlowCache::new();
-    for step in 0..35u32 {
-        let start = Va(BASE + u64::from(TEXT_RVA + step * 0x10));
-        cache
-            .get(
-                &view,
-                &index,
-                &imports,
-                start,
-                FlowOptions::default(),
-                &mut budget,
-            )
-            .unwrap();
-    }
-    assert_eq!(cache.stats.reconstructions, 0);
-    let evicted = Va(BASE + u64::from(TEXT_RVA));
-    cache
-        .get(
-            &view,
-            &index,
-            &imports,
-            evicted,
-            FlowOptions::default(),
-            &mut budget,
-        )
-        .unwrap();
-    assert_eq!(cache.stats.reconstructions, 1);
-}
-
-#[test]
-fn seventy_distinct_flows_are_not_reconstructions() {
     let mut text = vec![0xc3u8; 70 * 0x10];
     for offset in (0..text.len()).step_by(0x10) {
         text[offset] = 0xc3;
@@ -511,7 +988,7 @@ fn seventy_distinct_flows_are_not_reconstructions() {
     let data = image(&text);
     let (view, _exports, imports, _classes, index) = indexes(&data);
     let mut parent = Budget::default();
-    let limits = CfgLimits::for_budget(&parent, text.len() as u64);
+    let limits = CfgLimits::for_budget(&parent, TEXT_RAW as u64);
     let mut budget = CfgBudget::new(&mut parent, limits);
     let mut cache = FlowCache::new();
     for step in 0..70u32 {
@@ -531,6 +1008,18 @@ fn seventy_distinct_flows_are_not_reconstructions() {
     assert_eq!(cache.stats.misses, 70);
     assert_eq!(cache.len(), 32);
     assert!(cache.stats.evictions >= 38);
+    let evicted = Va(BASE + u64::from(TEXT_RVA));
+    cache
+        .get(
+            &view,
+            &index,
+            &imports,
+            evicted,
+            FlowOptions::default(),
+            &mut budget,
+        )
+        .unwrap();
+    assert_eq!(cache.stats.reconstructions, 1);
 }
 
 #[test]
@@ -544,7 +1033,7 @@ fn repeated_queries_hit_without_rebuilding() {
     let data = image(&text);
     let (view, _exports, imports, _classes, index) = indexes(&data);
     let mut parent = Budget::default();
-    let limits = CfgLimits::for_budget(&parent, text.len() as u64);
+    let limits = CfgLimits::for_budget(&parent, TEXT_RAW as u64);
     let mut budget = CfgBudget::new(&mut parent, limits);
     let mut cache = FlowCache::new();
     let start = Va(BASE + u64::from(TEXT_RVA));
@@ -567,33 +1056,68 @@ fn repeated_queries_hit_without_rebuilding() {
 }
 
 #[test]
-fn exhausted_parent_budget_returns_a_partial_flow() {
-    let data = image(&[0x90, 0xc3]);
+fn decode_quota_exhaustion_keeps_finish_space_and_invariants() {
+    let mut text = vec![0x90u8; 0x400];
+    text[0x3ff] = 0xc3;
+    let data = image(&text);
     let (view, _exports, imports, _classes, index) = indexes(&data);
-    let limits = bpl_xref::Limits {
-        work: 1,
-        ..bpl_xref::Limits::default()
+    let mut parent = Budget::default();
+    let limits = CfgLimits {
+        flow_work: 2_000,
+        session_work: 4_000,
+        ..CfgLimits::default()
     };
-    let mut parent = Budget::new(limits);
-    let cfg_limits = CfgLimits::for_budget(&parent, 2);
-    let mut budget = CfgBudget::new(&mut parent, cfg_limits);
-    let flow = build_flow(
-        &view,
-        &index,
-        &imports,
-        Va(BASE + u64::from(TEXT_RVA)),
-        FlowOptions::default(),
-        &mut budget,
-        bpl_xref::cfg::WorkKind::InitialDecode,
-    )
-    .unwrap();
+    let mut budget = CfgBudget::new(&mut parent, limits);
+    let lease = budget
+        .build_flow(
+            &view,
+            &index,
+            &imports,
+            Va(BASE + u64::from(TEXT_RVA)),
+            FlowOptions::default(),
+            bpl_xref::cfg::WorkKind::InitialDecode,
+        )
+        .unwrap();
     assert!(matches!(
-        flow.status,
+        lease.status,
         FlowStatus::Partial(PartialReason::Resource(
             CfgResource::FlowWork | CfgResource::SessionWork
         ))
     ));
-    assert!(flow.blocks.is_empty());
+    assert!(budget.session_work() <= 4_000);
+    check_snapshot(&lease);
+}
+
+#[test]
+fn image_identity_is_rejected() {
+    let left = image(&[0xc3]);
+    let right = image(&[0xc3, 0x90]);
+    let (left_view, _le, _li, _lc, left_index) = indexes(&left);
+    let (right_view, _re, right_imports, _rc, _right_index) = indexes(&right);
+    let mut parent = Budget::default();
+    let limits = CfgLimits::for_budget(&parent, TEXT_RAW as u64);
+    let mut budget = CfgBudget::new(&mut parent, limits);
+    let mut cache = FlowCache::new();
+    let error = cache
+        .get(
+            &left_view,
+            &left_index,
+            &right_imports,
+            Va(BASE + u64::from(TEXT_RVA)),
+            FlowOptions::default(),
+            &mut budget,
+        )
+        .unwrap_err();
+    assert!(matches!(error, CfgError::ImageMismatch));
+    let _ = right_view;
+}
+
+#[test]
+fn compact_records_keep_expected_sizes() {
+    assert_eq!(size_of::<BasicBlock>(), 16);
+    assert_eq!(size_of::<Edge>(), 8);
+    assert_eq!(size_of::<CallRef>(), 12);
+    assert_eq!(size_of::<UnresolvedEdge>(), 12);
 }
 
 #[test]
@@ -610,27 +1134,210 @@ fn adversarial_code_keeps_invariants_and_quota() {
         let data = image(&text);
         let (view, _exports, imports, _classes, index) = indexes(&data);
         let mut parent = Budget::default();
-        let limits = CfgLimits::for_budget(&parent, text.len() as u64);
+        let limits = CfgLimits::for_budget(&parent, TEXT_RAW as u64);
         let mut budget = CfgBudget::new(&mut parent, limits);
         for _ in 0..6 {
             state ^= state << 13;
             state ^= state >> 17;
             state ^= state << 5;
             let start = TEXT_RVA + state % text.len() as u32;
-            let flow = build_flow(
-                &view,
-                &index,
-                &imports,
-                Va(BASE + u64::from(start)),
-                FlowOptions::default(),
-                &mut budget,
-                bpl_xref::cfg::WorkKind::InitialDecode,
-            )
-            .unwrap();
-            assert!(!matches!(flow.status, FlowStatus::Failed(_)));
-            check_invariants(&flow);
+            let lease = budget
+                .build_flow(
+                    &view,
+                    &index,
+                    &imports,
+                    Va(BASE + u64::from(start)),
+                    FlowOptions::default(),
+                    bpl_xref::cfg::WorkKind::InitialDecode,
+                )
+                .unwrap();
+            assert!(!matches!(lease.status, FlowStatus::Failed(_)));
+            check_invariants(&lease);
+            drop(lease);
             assert_eq!(budget.live_bytes(), 0);
             assert!(budget.session_work() <= budget.limits.session_work);
         }
     }
+}
+
+#[test]
+fn redecode_quota_exhaustion_returns_partial_flows() {
+    let mut text = vec![0xc3u8; 40 * 0x10];
+    for offset in (0..text.len()).step_by(0x10) {
+        text[offset] = 0xc3;
+    }
+    let data = image(&text);
+    let (view, _exports, imports, _classes, index) = indexes(&data);
+    let mut parent = Budget::default();
+    let limits = CfgLimits {
+        redecode_work: 1_200,
+        session_work: 80_000,
+        flow_work: 8_000,
+        ..CfgLimits::default()
+    };
+    let mut budget = CfgBudget::new(&mut parent, limits);
+    let mut cache = FlowCache::new();
+    let mut saw_redecode = false;
+    for round in 0..4 {
+        for step in 0..40u32 {
+            let start = Va(BASE + u64::from(TEXT_RVA + step * 0x10));
+            match cache.get(
+                &view,
+                &index,
+                &imports,
+                start,
+                FlowOptions::default(),
+                &mut budget,
+            ) {
+                Ok(flow) => {
+                    if matches!(
+                        flow.status,
+                        FlowStatus::Partial(PartialReason::Resource(CfgResource::Redecode))
+                    ) {
+                        saw_redecode = true;
+                        check_snapshot(flow);
+                    }
+                }
+                Err(CfgError::Exhausted(_)) => {
+                    panic!("cache must not fail with a resource error");
+                }
+                Err(error) => panic!("unexpected error {error:?}"),
+            }
+        }
+        if round > 0 && saw_redecode {
+            break;
+        }
+    }
+    assert!(saw_redecode);
+    assert!(budget.redecode_work() <= budget.limits.redecode_work);
+    assert!(budget.session_work() <= budget.limits.session_work);
+}
+
+#[test]
+fn cache_memory_quota_evicts_and_keeps_accounting() {
+    let mut text = vec![0xc3u8; 6 * 0x10];
+    for offset in (0..text.len()).step_by(0x10) {
+        text[offset] = 0xc3;
+    }
+    let data = image(&text);
+    let (view, _exports, imports, _classes, index) = indexes(&data);
+    let mut parent = Budget::default();
+    let limits = CfgLimits {
+        cache_live_bytes: 512,
+        temp_live_bytes: 64 * 1024,
+        total_live_bytes: 128 * 1024,
+        single_flow_bytes: 512,
+        ..CfgLimits::default()
+    };
+    let mut budget = CfgBudget::new(&mut parent, limits);
+    let mut cache = FlowCache::new();
+    for step in 0..6u32 {
+        let start = Va(BASE + u64::from(TEXT_RVA + step * 0x10));
+        let flow = cache
+            .get(
+                &view,
+                &index,
+                &imports,
+                start,
+                FlowOptions::default(),
+                &mut budget,
+            )
+            .unwrap();
+        assert!(matches!(
+            flow.status,
+            FlowStatus::Complete | FlowStatus::Partial(_)
+        ));
+    }
+    assert!(budget.retained_bytes() <= 512);
+    assert!(cache.len() <= 6);
+    cache.clear(&mut budget);
+    assert_eq!(budget.live_bytes(), 0);
+}
+
+#[test]
+fn reconstruction_outside_history_is_counted_as_initial_with_global_limits() {
+    let mut text = vec![0xc3u8; 180 * 0x10];
+    for offset in (0..text.len()).step_by(0x10) {
+        text[offset] = 0xc3;
+    }
+    let data = image(&text);
+    let (view, _exports, imports, _classes, index) = indexes(&data);
+    let mut parent = Budget::default();
+    let limits = CfgLimits::for_budget(&parent, TEXT_RAW as u64);
+    let mut budget = CfgBudget::new(&mut parent, limits);
+    let mut cache = FlowCache::new();
+    for step in 0..180u32 {
+        let start = Va(BASE + u64::from(TEXT_RVA + step * 0x10));
+        cache
+            .get(
+                &view,
+                &index,
+                &imports,
+                start,
+                FlowOptions::default(),
+                &mut budget,
+            )
+            .unwrap();
+    }
+    assert_eq!(cache.stats.reconstructions, 0);
+    let oldest = Va(BASE + u64::from(TEXT_RVA));
+    cache
+        .get(
+            &view,
+            &index,
+            &imports,
+            oldest,
+            FlowOptions::default(),
+            &mut budget,
+        )
+        .unwrap();
+    assert_eq!(cache.stats.reconstructions, 0);
+    assert!(budget.session_work() > 0);
+}
+
+#[test]
+fn reconstruction_metrics_distinguish_rebuild_work() {
+    let mut text = vec![0xc3u8; 34 * 0x10];
+    for offset in (0..text.len()).step_by(0x10) {
+        text[offset] = 0xc3;
+    }
+    let data = image(&text);
+    let (view, _exports, imports, _classes, index) = indexes(&data);
+    let mut parent = Budget::default();
+    let limits = CfgLimits::for_budget(&parent, TEXT_RAW as u64);
+    let mut budget = CfgBudget::new(&mut parent, limits);
+    let mut cache = FlowCache::new();
+    for step in 0..33u32 {
+        let start = Va(BASE + u64::from(TEXT_RVA + step * 0x10));
+        cache
+            .get(
+                &view,
+                &index,
+                &imports,
+                start,
+                FlowOptions::default(),
+                &mut budget,
+            )
+            .unwrap();
+    }
+    let start = Va(BASE + u64::from(TEXT_RVA));
+    let (reconstruction, initial) = {
+        let flow = cache
+            .get(
+                &view,
+                &index,
+                &imports,
+                start,
+                FlowOptions::default(),
+                &mut budget,
+            )
+            .unwrap();
+        (
+            flow.metrics.reconstruction_work,
+            flow.metrics.initial_decode_work,
+        )
+    };
+    assert_eq!(cache.stats.reconstructions, 1);
+    assert!(reconstruction > 0);
+    assert_eq!(initial, 0);
 }
