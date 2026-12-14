@@ -1,6 +1,13 @@
-//! Flow construction: decoding, leaders, blocks, edges and calls.
+//! Flow construction with exploration, overlap resolution, blocks, edges and calls.
+//!
+//! Construction has two phases. Exploration decodes every candidate address
+//! reachable from the entry through fallthroughs and followed branch targets.
+//! Decoding one address does not depend on any other, so the explored set is
+//! the same for every queue order unless a quota stops exploration. Resolution
+//! then picks the consistent instruction set from those candidates, and blocks,
+//! edges, calls and unresolved references are derived only from that set.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::mem::size_of;
 
 use iced_x86::{ConditionCode, FlowControl};
@@ -17,13 +24,88 @@ use crate::{PeView, Rva, Va};
 const STRONG_TRANSFER_EVIDENCE: u8 =
     StartEvidence::EXPORT | StartEvidence::PUBLISHED_METHOD | StartEvidence::VMT_SLOT;
 
+/// Rounds in which resolution may restore candidates rejected by an
+/// instruction that later became unreachable.
+const MAX_REPAIR_ROUNDS: u32 = 16;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CallClass {
+    None,
+    Local,
+    ImportUnambiguous,
+    ImportAmbiguous,
+    Unresolved,
+}
+
 #[derive(Clone, Copy, Debug)]
 struct Decoded {
     len: u8,
     flow: FlowControl,
     condition: ConditionCode,
+    /// Direct branch target, or call target for calls.
     target: Option<u32>,
+    /// Why a branch target is not followed, or why a call is unresolved.
     issue: Option<UnresolvedReason>,
+    call: CallClass,
+}
+
+impl Decoded {
+    fn end(&self, start: u32) -> u32 {
+        start.saturating_add(u32::from(self.len))
+    }
+
+    fn falls_through(&self) -> bool {
+        matches!(
+            self.flow,
+            FlowControl::ConditionalBranch
+                | FlowControl::Call
+                | FlowControl::IndirectCall
+                | FlowControl::Next
+                | FlowControl::XbeginXabortXend
+        )
+    }
+
+    /// Branch target that exploration follows.
+    fn followed_branch(&self) -> Option<u32> {
+        if matches!(
+            self.flow,
+            FlowControl::ConditionalBranch | FlowControl::UnconditionalBranch
+        ) && self.issue.is_none()
+        {
+            self.target
+        } else {
+            None
+        }
+    }
+
+    /// Intraprocedural successors inside the span.
+    fn successors(&self, start: u32, end_rva: u32) -> [Option<u32>; 2] {
+        let next = self.end(start);
+        [
+            self.followed_branch(),
+            (self.falls_through() && next < end_rva).then_some(next),
+        ]
+    }
+
+    fn call_kind(&self) -> Option<CallKind> {
+        match self.call {
+            CallClass::None => None,
+            CallClass::Local => Some(CallKind::Local),
+            CallClass::ImportUnambiguous => Some(CallKind::ImportUnambiguous),
+            CallClass::ImportAmbiguous => Some(CallKind::ImportAmbiguous),
+            CallClass::Unresolved => Some(CallKind::Unresolved(
+                self.issue.unwrap_or(UnresolvedReason::Indirect),
+            )),
+        }
+    }
+}
+
+/// A candidate address whose decoding failed. It ends that path only.
+#[derive(Clone, Copy, Debug)]
+enum Failure {
+    Invalid,
+    /// The instruction crosses the span or section end.
+    Crosses,
 }
 
 struct Builder<'a, 'b, 'c> {
@@ -33,12 +115,13 @@ struct Builder<'a, 'b, 'c> {
     options: FlowOptions,
     start_rva: u32,
     end_rva: u32,
+    /// The end comes from `max_span`, not from the section end.
+    span_limited: bool,
     decoded: BTreeMap<u32, Decoded>,
-    pending: BTreeMap<u32, Option<u32>>,
-    calls: Vec<CallRef>,
-    unresolved: Vec<UnresolvedEdge>,
-    unresolved_seen: HashSet<(u32, u32, bool, u8)>,
-    status: FlowStatus,
+    failed: BTreeMap<u32, Failure>,
+    rejected: BTreeSet<u32>,
+    pending: BTreeSet<u32>,
+    stop: Option<PartialReason>,
     metrics: FlowMetrics,
     temp_bytes: u64,
     finish_work: u64,
@@ -81,33 +164,12 @@ pub(crate) fn build_flow_accounted<'a, 'b, 'c>(
         .section_at(start_rva)
         .map(|section| section.rva.0.saturating_add(section.content_size()))
         .unwrap_or(start_rva.0);
-    let end_rva = start_rva
-        .0
-        .saturating_add(options.max_span)
-        .min(section_end);
+    let span_end = start_rva.0.saturating_add(options.max_span);
+    let end_rva = span_end.min(section_end);
     budget.reset_flow_work();
-    let mut builder = Builder {
-        image,
-        index,
-        imports,
-        options,
-        start_rva: start_rva.0,
-        end_rva,
-        decoded: BTreeMap::new(),
-        pending: BTreeMap::new(),
-        calls: Vec::new(),
-        unresolved: Vec::new(),
-        unresolved_seen: HashSet::new(),
-        status: FlowStatus::Complete,
-        metrics: FlowMetrics::default(),
-        temp_bytes: 0,
-        finish_work: 0,
-        finish_temp: 0,
-        #[cfg(test)]
-        reverse_pending: false,
-        budget,
-    };
-    builder.enqueue(start_rva.0, None);
+    let mut builder = Builder::new(image, index, imports, options, start_rva.0, end_rva, budget);
+    builder.span_limited = span_end <= section_end;
+    builder.enqueue(start_rva.0);
     let factory = match builder.budget.take_factory() {
         Ok(factory) => factory,
         Err(stop) => {
@@ -134,22 +196,47 @@ pub(crate) fn build_flow_accounted<'a, 'b, 'c>(
     Ok(builder.finish(key))
 }
 
-impl Builder<'_, '_, '_> {
-    fn partial(&mut self, reason: PartialReason) {
-        if self.status == FlowStatus::Complete {
-            if std::env::var_os("CFG_DEBUG").is_some() {
-                eprintln!(
-                    "partial set {:?}\n{}",
-                    reason,
-                    std::backtrace::Backtrace::force_capture()
-                );
-            }
-            self.status = FlowStatus::Partial(reason);
+impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
+    fn new(
+        image: &'a PeView<'a>,
+        index: &'a CodeIndex<'a>,
+        imports: &'a ImportTable<'a>,
+        options: FlowOptions,
+        start_rva: u32,
+        end_rva: u32,
+        budget: &'b mut CfgBudget<'c>,
+    ) -> Self {
+        Self {
+            image,
+            index,
+            imports,
+            options,
+            start_rva,
+            end_rva,
+            span_limited: false,
+            decoded: BTreeMap::new(),
+            failed: BTreeMap::new(),
+            rejected: BTreeSet::new(),
+            pending: BTreeSet::new(),
+            stop: None,
+            metrics: FlowMetrics::default(),
+            temp_bytes: 0,
+            finish_work: 0,
+            finish_temp: 0,
+            #[cfg(test)]
+            reverse_pending: false,
+            budget,
         }
     }
 
     fn stop(&mut self, stop: CfgStop) {
-        self.partial(PartialReason::Resource(stop.resource()));
+        self.stop_with(PartialReason::Resource(stop.resource()));
+    }
+
+    fn stop_with(&mut self, reason: PartialReason) {
+        if self.stop.is_none() {
+            self.stop = Some(reason);
+        }
     }
 
     fn temp_reserve(&mut self, bytes: u64) -> Result<(), CfgStop> {
@@ -164,49 +251,24 @@ impl Builder<'_, '_, '_> {
         self.temp_bytes -= bytes;
     }
 
-    fn push_unresolved(&mut self, edge: UnresolvedEdge) -> Result<(), CfgStop> {
-        let key = (
-            edge.site_rva,
-            edge.target_rva,
-            edge.target_known,
-            edge.reason as u8,
-        );
-        if self.unresolved_seen.contains(&key) {
-            return Ok(());
-        }
-        self.temp_reserve(TEMP_UNRESOLVED_KEY_BYTES)?;
-        self.unresolved_seen.insert(key);
-        push_accounted(
-            &mut self.unresolved,
-            edge,
-            self.budget,
-            &mut self.temp_bytes,
-        )
-    }
-
-    fn record_unresolved(&mut self, edge: UnresolvedEdge) {
-        if let Err(stop) = self.push_unresolved(edge) {
-            self.stop(stop);
-        }
-    }
-
-    fn enqueue(&mut self, target: u32, site: Option<u32>) {
-        if self.pending.contains_key(&target) {
+    fn enqueue(&mut self, target: u32) {
+        if self.pending.contains(&target)
+            || self.decoded.contains_key(&target)
+            || self.failed.contains_key(&target)
+        {
             return;
         }
         if let Err(stop) = self.temp_reserve(QUEUE_BYTES) {
             self.stop(stop);
             return;
         }
-        self.pending.insert(target, site);
+        self.pending.insert(target);
     }
 
-    fn pop_pending(&mut self) -> Option<(u32, Option<u32>)> {
+    fn pop_pending(&mut self) -> Option<u32> {
         #[cfg(test)]
         let entry = if self.reverse_pending {
-            let key = *self.pending.keys().next_back()?;
-            let value = self.pending.remove(&key)?;
-            (key, value)
+            self.pending.pop_last()?
         } else {
             self.pending.pop_first()?
         };
@@ -216,32 +278,23 @@ impl Builder<'_, '_, '_> {
         Some(entry)
     }
 
-    fn overlap_at(&self, pc: u32, len: u32) -> Option<u32> {
-        if let Some((&start, decoded)) = self.decoded.range(..=pc).next_back()
-            && pc != start
-            && pc < start.saturating_add(u32::from(decoded.len))
-        {
-            return Some(start);
+    fn mark_failed(&mut self, pc: u32, failure: Failure) {
+        if let Err(stop) = self.temp_reserve(FAILED_BYTES) {
+            self.stop(stop);
+            return;
         }
-        let end = pc.saturating_add(len);
-        self.decoded
-            .range(pc..)
-            .next()
-            .map(|(&start, _)| start)
-            .filter(|&start| start < end)
+        self.failed.insert(pc, failure);
     }
 
-    fn consider_branch_target(&mut self, site: u32, target: u32) -> Option<UnresolvedReason> {
-        if target < self.start_rva || target >= self.end_rva {
-            return Some(UnresolvedReason::OutsideSpan);
-        }
+    /// Why a direct branch target is not followed. Strong metadata marks an
+    /// exit to a separate function in either direction from the entry, before
+    /// the span limit applies. Other targets outside the span stay
+    /// `OutsideSpan`, so a backward jump is never presumed to be a tail call.
+    fn branch_issue(&self, target: u32) -> Option<UnresolvedReason> {
         let va = Va(self.image.image_base().0 + u64::from(target));
-        match self.image.code_class(va) {
-            crate::CodeClass::Code => {}
-            crate::CodeClass::Unbacked => return Some(UnresolvedReason::Unbacked),
-            crate::CodeClass::Outside => return Some(UnresolvedReason::OutsideCode),
-        }
+        let class = self.image.code_class(va);
         if target != self.start_rva
+            && matches!(class, crate::CodeClass::Code)
             && self
                 .index
                 .start(va)
@@ -249,57 +302,82 @@ impl Builder<'_, '_, '_> {
         {
             return Some(UnresolvedReason::TargetFunction);
         }
-        self.enqueue(target, Some(site));
-        None
+        if target < self.start_rva || target >= self.end_rva {
+            return Some(UnresolvedReason::OutsideSpan);
+        }
+        match class {
+            crate::CodeClass::Code => None,
+            crate::CodeClass::Unbacked => Some(UnresolvedReason::Unbacked),
+            crate::CodeClass::Outside => Some(UnresolvedReason::OutsideCode),
+        }
     }
 
+    fn record(&self, instruction: &Instruction) -> Decoded {
+        let (target, issue, call) = match instruction.flow {
+            FlowControl::Call | FlowControl::IndirectCall => {
+                let (target, kind) = call_target(self.image, self.imports, instruction);
+                let (call, issue) = match kind {
+                    CallKind::Local => (CallClass::Local, None),
+                    CallKind::ImportUnambiguous => (CallClass::ImportUnambiguous, None),
+                    CallKind::ImportAmbiguous => (CallClass::ImportAmbiguous, None),
+                    CallKind::Unresolved(reason) => (CallClass::Unresolved, Some(reason)),
+                };
+                (target, issue, call)
+            }
+            FlowControl::ConditionalBranch | FlowControl::UnconditionalBranch => {
+                let (target, issue) = branch_target(self.image, instruction);
+                let issue = issue.or_else(|| target.and_then(|target| self.branch_issue(target)));
+                (target, issue, CallClass::None)
+            }
+            _ => (None, None, CallClass::None),
+        };
+        Decoded {
+            len: instruction.len,
+            flow: instruction.flow,
+            condition: instruction.condition,
+            target,
+            issue,
+            call,
+        }
+    }
+
+    /// Exploration. Every candidate is decoded on its own. A failed decode
+    /// ends only its own path, and a quota stop ends exploration.
     fn decode(&mut self, decoder: &mut Decoder<'_>, kind: WorkKind) {
-        while let Some((pc, origin)) = self.pop_pending() {
-            if pc < self.start_rva || pc >= self.end_rva {
-                self.record_unresolved(UnresolvedEdge {
-                    site_rva: origin.unwrap_or(pc),
-                    target_rva: pc,
-                    target_known: true,
-                    reason: UnresolvedReason::OutsideSpan,
-                });
-                self.partial(PartialReason::UnresolvedTarget);
-                continue;
-            }
-            if self.decoded.contains_key(&pc) {
-                continue;
-            }
-            if self.overlap_at(pc, 1).is_some() {
-                self.record_unresolved(UnresolvedEdge {
-                    site_rva: origin.unwrap_or(pc),
-                    target_rva: pc,
-                    target_known: true,
-                    reason: UnresolvedReason::InsideInstruction,
-                });
-                self.metrics.overlap_conflicts += 1;
-                self.partial(PartialReason::StructuralConflict);
+        while self.stop.is_none() {
+            let Some(pc) = self.pop_pending() else {
+                return;
+            };
+            if self.decoded.contains_key(&pc)
+                || self.failed.contains_key(&pc)
+                || pc < self.start_rva
+                || pc >= self.end_rva
+            {
                 continue;
             }
             if self.decoded.len() >= self.options.max_instructions as usize {
-                self.partial(PartialReason::Resource(CfgResource::Instructions));
+                self.stop_with(PartialReason::Resource(CfgResource::Instructions));
                 return;
             }
             if (self.decoded.len() as u64 + 1).saturating_mul(SINGLE_FLOW_PER_INSTRUCTION)
                 > self.budget.limits.single_flow_bytes
             {
-                self.partial(PartialReason::Resource(CfgResource::SingleFlow));
+                self.stop_with(PartialReason::Resource(CfgResource::SingleFlow));
                 return;
             }
-            let previous_work_reserve = self.finish_work;
-            let previous_temp_reserve = self.finish_temp;
+            let previous = (self.finish_work, self.finish_temp);
             self.finish_work = self.finish_work.saturating_add(FINISH_WORK_PER_INSTRUCTION);
             self.finish_temp = self.finish_temp.saturating_add(FINISH_TEMP_PER_INSTRUCTION);
             self.budget
                 .set_finish_reserve(self.finish_work, self.finish_temp);
+            let restore = |builder: &mut Self| {
+                (builder.finish_work, builder.finish_temp) = previous;
+                builder
+                    .budget
+                    .set_finish_reserve(builder.finish_work, builder.finish_temp);
+            };
             if let Err(stop) = self.budget.ensure_decode_budget(kind) {
-                self.finish_work = previous_work_reserve;
-                self.finish_temp = previous_temp_reserve;
-                self.budget
-                    .set_finish_reserve(self.finish_work, self.finish_temp);
+                restore(self);
                 self.stop(stop);
                 return;
             }
@@ -309,200 +387,259 @@ impl Builder<'_, '_, '_> {
                 self.budget.parent_mut(),
             );
             if let Err(stop) = self.budget.observe_decoder_work(before, kind) {
+                restore(self);
                 self.stop(stop);
                 return;
             }
             let instruction = match decoded {
                 Ok(instruction) => instruction,
                 Err(DecodeError::Budget(error)) => {
-                    self.partial(PartialReason::Resource(parent_resource(&error)));
+                    restore(self);
+                    self.stop_with(PartialReason::Resource(parent_resource(&error)));
                     return;
                 }
-                Err(DecodeError::Invalid { .. })
-                | Err(DecodeError::Truncated { .. })
-                | Err(DecodeError::Unbacked { .. })
-                | Err(DecodeError::Unmapped(_))
-                | Err(DecodeError::NotExecutable(_))
-                | Err(DecodeError::UnsupportedImage { .. })
-                | Err(DecodeError::AddressSpace) => {
-                    self.record_unresolved(UnresolvedEdge {
-                        site_rva: origin.unwrap_or(pc),
-                        target_rva: pc,
-                        target_known: true,
-                        reason: UnresolvedReason::InvalidInstruction,
-                    });
-                    self.partial(PartialReason::InvalidInstruction);
-                    return;
+                Err(_) => {
+                    restore(self);
+                    self.mark_failed(pc, Failure::Invalid);
+                    continue;
                 }
             };
             let len = u32::from(instruction.len);
-            if len == 0 || pc.saturating_add(len) > self.end_rva {
-                self.partial(PartialReason::InvalidInstruction);
-                return;
+            if len == 0 {
+                restore(self);
+                self.mark_failed(pc, Failure::Invalid);
+                continue;
             }
-            if let Some(conflict_start) = self.overlap_at(pc, len) {
-                if conflict_start < pc {
-                    self.finish_work = previous_work_reserve;
-                    self.finish_temp = previous_temp_reserve;
-                    self.budget
-                        .set_finish_reserve(self.finish_work, self.finish_temp);
-                    self.record_unresolved(UnresolvedEdge {
-                        site_rva: origin.unwrap_or(pc),
-                        target_rva: pc,
-                        target_known: true,
-                        reason: UnresolvedReason::InsideInstruction,
-                    });
-                    self.metrics.overlap_conflicts += 1;
-                    self.partial(PartialReason::StructuralConflict);
-                    continue;
-                }
-                // The new instruction starts lower and wins. Discard every
-                // already-decoded higher instruction whose bytes it covers.
-                let end = pc.saturating_add(len);
-                let covered: Vec<u32> = self
-                    .decoded
-                    .range(pc..end)
-                    .map(|(&start, _)| start)
-                    .filter(|&start| start != pc)
-                    .collect();
-                for start in covered {
-                    self.decoded.remove(&start);
-                    self.metrics.overlap_conflicts += 1;
-                }
-                self.partial(PartialReason::StructuralConflict);
+            if pc.saturating_add(len) > self.end_rva {
+                restore(self);
+                self.mark_failed(pc, Failure::Crosses);
+                continue;
             }
             if let Err(stop) = self.temp_reserve(TEMP_INSTRUCTION_BYTES) {
+                restore(self);
                 self.stop(stop);
                 return;
             }
-            let (target, issue) = branch_target(self.image, &instruction);
-            if matches!(instruction.flow, FlowControl::IndirectBranch) {
-                self.record_unresolved(UnresolvedEdge {
-                    site_rva: pc,
-                    target_rva: 0,
-                    target_known: false,
-                    reason: UnresolvedReason::IndirectBranch,
-                });
-            }
-            if matches!(
-                instruction.flow,
-                FlowControl::Call | FlowControl::IndirectCall
-            ) {
-                let (target, kind) = call_target(self.image, self.imports, &instruction);
-                if let Err(stop) = push_accounted(
-                    &mut self.calls,
-                    CallRef {
-                        site_rva: pc,
-                        target_rva: target.unwrap_or(0),
-                        target_known: target.is_some(),
-                        kind,
-                    },
-                    self.budget,
-                    &mut self.temp_bytes,
-                ) {
-                    self.stop(stop);
-                    return;
-                }
-                if let Err(stop) = self.budget.charge_work(CALL_WORK, WorkKind::Construction) {
-                    self.stop(stop);
-                    return;
-                }
-                if let CallKind::Unresolved(reason) = kind {
-                    self.record_unresolved(UnresolvedEdge {
-                        site_rva: pc,
-                        target_rva: target.unwrap_or(0),
-                        target_known: target.is_some(),
-                        reason,
-                    });
-                }
-            }
-            self.decoded.insert(
-                pc,
-                Decoded {
-                    len: instruction.len,
-                    flow: instruction.flow,
-                    condition: instruction.condition,
-                    target,
-                    issue,
-                },
-            );
-            let flow = instruction.flow;
-            match flow {
-                FlowControl::ConditionalBranch => {
-                    if let Some(target) = target
-                        && let Some(reason) = self.consider_branch_target(pc, target)
-                        && let Some(entry) = self.decoded.get_mut(&pc)
-                    {
-                        entry.issue = Some(reason);
-                    }
-                    let next = pc.saturating_add(len);
-                    if next < self.end_rva {
-                        self.enqueue(next, Some(pc));
-                    } else {
-                        self.record_unresolved(UnresolvedEdge {
-                            site_rva: pc,
-                            target_rva: next,
-                            target_known: true,
-                            reason: UnresolvedReason::OutsideSpan,
-                        });
-                        self.partial(PartialReason::UnresolvedTarget);
-                    }
-                }
-                FlowControl::UnconditionalBranch => {
-                    if let Some(target) = target
-                        && let Some(reason) = self.consider_branch_target(pc, target)
-                        && let Some(entry) = self.decoded.get_mut(&pc)
-                    {
-                        entry.issue = Some(reason);
-                    }
-                }
-                FlowControl::Call
-                | FlowControl::IndirectCall
-                | FlowControl::Next
-                | FlowControl::XbeginXabortXend => {
-                    let next = pc.saturating_add(len);
-                    if next < self.end_rva {
-                        self.enqueue(next, Some(pc));
-                    } else {
-                        self.record_unresolved(UnresolvedEdge {
-                            site_rva: pc,
-                            target_rva: next,
-                            target_known: true,
-                            reason: UnresolvedReason::OutsideSpan,
-                        });
-                        if self.start_rva.saturating_add(self.options.max_span) <= self.end_rva {
-                            self.partial(PartialReason::Resource(CfgResource::Span));
-                        } else {
-                            self.partial(PartialReason::UnresolvedTarget);
-                        }
-                    }
-                }
-                FlowControl::Return
-                | FlowControl::IndirectBranch
-                | FlowControl::Interrupt
-                | FlowControl::Exception => {}
+            let record = self.record(&instruction);
+            self.decoded.insert(pc, record);
+            for successor in record.successors(pc, self.end_rva).into_iter().flatten() {
+                self.enqueue(successor);
             }
         }
+    }
+
+    /// Resolution. Keeps the instructions reachable from the entry without
+    /// overlap, independently of the exploration order.
+    ///
+    /// When two reachable candidates overlap, the lower start wins and the
+    /// higher one is rejected. Reachability is then recomputed without the
+    /// rejected candidate, so everything that depended only on it disappears,
+    /// including targets it queued. Conflicts are settled one at a time in
+    /// address order. A rejected candidate that is reached again but is no
+    /// longer covered by a kept instruction is restored in a bounded number of
+    /// repair rounds.
+    fn resolve_overlaps(&mut self) -> Result<(), CfgStop> {
+        let count = self.decoded.len();
+        if count == 0 {
+            return Ok(());
+        }
+        self.budget
+            .charge_work(count as u64 * RESOLVE_WORK, WorkKind::Construction)?;
+        let mut max_end = 0u32;
+        let mut overlap = false;
+        for (&start, decoded) in &self.decoded {
+            if start < max_end {
+                overlap = true;
+                break;
+            }
+            max_end = max_end.max(decoded.end(start));
+        }
+        if !overlap {
+            // Every candidate was queued by another candidate, so all of
+            // them are reachable when nothing is rejected.
+            return Ok(());
+        }
+        let bytes = (count as u64).saturating_mul(RESOLVE_TEMP_PER_CANDIDATE);
+        self.temp_reserve(bytes)?;
+        let result = self.resolve_with_arrays(count);
+        self.temp_release(bytes);
+        result
+    }
+
+    fn resolve_with_arrays(&mut self, count: usize) -> Result<(), CfgStop> {
+        let keys: Vec<u32> = self.decoded.keys().copied().collect();
+        let records: Vec<Decoded> = self.decoded.values().copied().collect();
+        let graph = CandidateGraph {
+            keys: &keys,
+            records: &records,
+            end_rva: self.end_rva,
+            start: keys.binary_search(&self.start_rva).ok(),
+        };
+        let mut excluded = vec![false; count];
+        let mut reach = vec![false; count];
+        let mut probe = vec![false; count];
+        let mut cover = vec![0u32; count];
+        let mut stack: Vec<u32> = Vec::with_capacity(count);
+        let mut repairs = 0u32;
+        loop {
+            self.budget
+                .charge_work(count as u64 * RESOLVE_WORK, WorkKind::Construction)?;
+            graph.reach(&excluded, &mut reach, &mut stack);
+            // First reachable candidate that starts inside a lower reachable
+            // candidate, and the lower candidate that covers it.
+            let mut max_end = 0u32;
+            let mut coverer = 0usize;
+            let mut conflict = None;
+            for index in 0..count {
+                if !reach[index] {
+                    continue;
+                }
+                if keys[index] < max_end {
+                    conflict = Some((coverer, index));
+                    break;
+                }
+                let end = records[index].end(keys[index]);
+                if end > max_end {
+                    max_end = end;
+                    coverer = index;
+                }
+            }
+            if let Some((lower, higher)) = conflict {
+                // The lower start wins only if it stays reachable without the
+                // higher one. A lower candidate reached only through the
+                // higher one cannot invalidate its own predecessor, so it is
+                // the one rejected. This keeps resolution from oscillating.
+                self.budget
+                    .charge_work(count as u64 * RESOLVE_WORK, WorkKind::Construction)?;
+                excluded[higher] = true;
+                graph.reach(&excluded, &mut probe, &mut stack);
+                if !probe[lower] {
+                    excluded[higher] = false;
+                    excluded[lower] = true;
+                }
+                continue;
+            }
+            if repairs >= MAX_REPAIR_ROUNDS {
+                break;
+            }
+            let mut running = 0u32;
+            for index in 0..count {
+                cover[index] = running;
+                if reach[index] {
+                    running = running.max(records[index].end(keys[index]));
+                }
+            }
+            let mut repaired = false;
+            for index in (0..count).filter(|&index| reach[index]) {
+                for successor in graph.successors(index) {
+                    if let Ok(next) = keys.binary_search(&successor)
+                        && excluded[next]
+                        && cover[next] <= keys[next]
+                    {
+                        excluded[next] = false;
+                        repaired = true;
+                    }
+                }
+            }
+            if !repaired {
+                break;
+            }
+            repairs += 1;
+        }
+        let rejected = excluded.iter().filter(|&&value| value).count() as u64;
+        self.temp_reserve(rejected.saturating_mul(REJECTED_BYTES))?;
+        for index in 0..count {
+            if excluded[index] {
+                self.rejected.insert(keys[index]);
+            }
+            if !reach[index] {
+                self.decoded.remove(&keys[index]);
+            }
+        }
+        self.metrics.overlap_conflicts = u32::try_from(rejected).unwrap_or(u32::MAX);
+        Ok(())
+    }
+
+    /// Classifies a required successor that is not a block start.
+    fn missing_successor(&self, target: u32) -> (UnresolvedReason, PartialReason) {
+        if target < self.start_rva || target >= self.end_rva {
+            let reason = if self.span_limited {
+                PartialReason::Resource(CfgResource::Span)
+            } else {
+                PartialReason::UnresolvedTarget
+            };
+            return (UnresolvedReason::OutsideSpan, reason);
+        }
+        if let Some(failure) = self.failed.get(&target) {
+            let reason = match failure {
+                Failure::Crosses if self.span_limited => PartialReason::Resource(CfgResource::Span),
+                Failure::Invalid | Failure::Crosses => PartialReason::InvalidInstruction,
+            };
+            return (UnresolvedReason::InvalidInstruction, reason);
+        }
+        let inside = self
+            .decoded
+            .range(..target)
+            .next_back()
+            .is_some_and(|(&start, decoded)| target < decoded.end(start));
+        if inside {
+            return (
+                UnresolvedReason::InsideInstruction,
+                PartialReason::StructuralConflict,
+            );
+        }
+        if self.rejected.contains(&target) {
+            // Rejected because its bytes cover a kept instruction that is
+            // reached only through it, or left unsettled after the repair
+            // rounds. No kept instruction covers it.
+            return (UnresolvedReason::Overlap, PartialReason::StructuralConflict);
+        }
+        // Decoded but left out of the block list by a block quota, or never
+        // decoded because exploration stopped on a quota.
+        let stopped = if self.decoded.contains_key(&target) {
+            PartialReason::Resource(CfgResource::Blocks)
+        } else {
+            self.stop.unwrap_or(PartialReason::UnresolvedTarget)
+        };
+        (UnresolvedReason::Deferred, stopped)
+    }
+
+    fn empty_result(mut self, key: FlowKey, status: FlowStatus, reason: PartialReason) -> Flow {
+        let mut flow = Flow::empty(key, status);
+        mark_partial(&mut flow.status, reason);
+        flow.metrics = self.metrics;
+        self.decoded = BTreeMap::new();
+        self.failed = BTreeMap::new();
+        self.rejected = BTreeSet::new();
+        self.temp_release(self.temp_bytes);
+        flow
     }
 
     fn finish(mut self, key: FlowKey) -> Flow {
         self.budget.clear_finish_reserve();
         let construction_before = self.budget.stats().construction_work;
         let pending_bytes = QUEUE_BYTES.saturating_mul(self.pending.len() as u64);
-        self.pending.clear();
+        self.pending = BTreeSet::new();
         self.temp_release(pending_bytes);
-        let mut status = self.status;
+        let mut status = match self.stop {
+            Some(reason) => FlowStatus::Partial(reason),
+            None => FlowStatus::Complete,
+        };
+        if let Err(stop) = self.resolve_overlaps() {
+            return self.empty_result(key, status, resource_reason(stop));
+        }
 
-        // Leaders are derived directly from the ordered decoded map. There is
-        // no candidate vector to sort or rebuild.
+        // Leaders are derived directly from the resolved, ordered map.
         let mut leaders: BTreeSet<u32> = BTreeSet::new();
         let mut leaders_bytes = 0u64;
-        match reserve_temp_accounted(self.budget, &mut self.temp_bytes, TEMP_LEADER_BYTES) {
-            Ok(()) => {
-                leaders.insert(self.start_rva);
-                leaders_bytes += TEMP_LEADER_BYTES;
-            }
-            Err(stop) => mark_partial(&mut status, resource_reason(stop)),
+        if reserve_temp_accounted(self.budget, &mut self.temp_bytes, TEMP_LEADER_BYTES).is_ok() {
+            leaders.insert(self.start_rva);
+            leaders_bytes += TEMP_LEADER_BYTES;
+        } else {
+            mark_partial(
+                &mut status,
+                PartialReason::Resource(CfgResource::TempMemory),
+            );
         }
         for (&start, decoded) in &self.decoded {
             let mut add_leader = |leader: u32, leaders: &mut BTreeSet<u32>, bytes: &mut u64| {
@@ -517,25 +654,13 @@ impl Builder<'_, '_, '_> {
                     Err(stop) => mark_partial(&mut status, resource_reason(stop)),
                 }
             };
-            if let Some(target) = decoded.target
+            if let Some(target) = decoded.followed_branch()
                 && self.decoded.contains_key(&target)
-                && matches!(
-                    decoded.flow,
-                    FlowControl::ConditionalBranch | FlowControl::UnconditionalBranch
-                )
             {
                 add_leader(target, &mut leaders, &mut leaders_bytes);
             }
-            if matches!(
-                decoded.flow,
-                FlowControl::ConditionalBranch
-                    | FlowControl::UnconditionalBranch
-                    | FlowControl::Return
-                    | FlowControl::IndirectBranch
-                    | FlowControl::Interrupt
-                    | FlowControl::Exception
-            ) {
-                let next = start.saturating_add(u32::from(decoded.len));
+            if !decoded.falls_through() || decoded.flow == FlowControl::ConditionalBranch {
+                let next = decoded.end(start);
                 if self.decoded.contains_key(&next) {
                     add_leader(next, &mut leaders, &mut leaders_bytes);
                 }
@@ -546,58 +671,32 @@ impl Builder<'_, '_, '_> {
         let mut block_index: Vec<u32> = Vec::new();
         let mut current: Option<(u32, u32, u32)> = None;
         let mut truncated_blocks = false;
-        for (&start, decoded) in &self.decoded {
-            let instruction_end = start.saturating_add(u32::from(decoded.len));
+        let mut block_failure = None;
+        // Cursor iteration copies each record, so the map is not borrowed
+        // while blocks are charged.
+        let mut cursor = Some(self.start_rva);
+        while let Some(from) = cursor
+            && let Some((start, decoded)) = self
+                .decoded
+                .range(from..)
+                .next()
+                .map(|(&key, &value)| (key, value))
+        {
+            cursor = start.checked_add(1);
+            let instruction_end = decoded.end(start);
             let split = current.is_some_and(|(block_start, block_end, count)| {
                 leaders.contains(&start)
                     || start != block_end
                     || instruction_end.saturating_sub(block_start) > MAX_BLOCK_BYTES
                     || count >= MAX_BLOCK_INSTRUCTIONS
             });
-            if split && let Some((block_start, block_end, count)) = current.take() {
-                if blocks.len() >= self.options.max_blocks as usize {
-                    truncated_blocks = true;
-                    break;
-                }
-                if let Err(stop) = self.budget.charge_work(BLOCK_WORK, WorkKind::Construction) {
-                    mark_partial(&mut status, resource_reason(stop));
-                    truncated_blocks = true;
-                    break;
-                }
-                if let (Ok(len), Ok(count)) = (
-                    u16::try_from(block_end.saturating_sub(block_start)),
-                    u16::try_from(count),
-                ) {
-                    if let Err(stop) = push_accounted(
-                        &mut blocks,
-                        BasicBlock {
-                            start_rva: block_start,
-                            len,
-                            flags: 0,
-                            instruction_count: count,
-                            edge_first: 0,
-                            edge_count: 0,
-                        },
-                        self.budget,
-                        &mut self.temp_bytes,
-                    )
-                    .and_then(|()| {
-                        push_accounted(
-                            &mut block_index,
-                            block_start,
-                            self.budget,
-                            &mut self.temp_bytes,
-                        )
-                    }) {
-                        mark_partial(&mut status, resource_reason(stop));
-                        truncated_blocks = true;
-                        break;
-                    }
-                } else {
-                    mark_partial(&mut status, PartialReason::StructuralConflict);
-                    truncated_blocks = true;
-                    break;
-                }
+            if split
+                && let Some(block) = current.take()
+                && let Err(reason) = self.push_block(block, &mut blocks, &mut block_index)
+            {
+                truncated_blocks = true;
+                block_failure = Some(reason);
+                break;
             }
             if current.is_none() {
                 current = Some((start, start, 0));
@@ -606,63 +705,84 @@ impl Builder<'_, '_, '_> {
                 current = Some((block_start, instruction_end, count.saturating_add(1)));
             }
         }
-        if let Some((block_start, block_end, count)) = current
+        if let Some(block) = current
             && !truncated_blocks
+            && let Err(reason) = self.push_block(block, &mut blocks, &mut block_index)
         {
-            if blocks.len() < self.options.max_blocks as usize {
-                if let Err(stop) = self.budget.charge_work(BLOCK_WORK, WorkKind::Construction) {
-                    mark_partial(&mut status, resource_reason(stop));
-                } else if let (Ok(len), Ok(count)) = (
-                    u16::try_from(block_end.saturating_sub(block_start)),
-                    u16::try_from(count),
-                ) {
-                    if let Err(stop) = push_accounted(
-                        &mut blocks,
-                        BasicBlock {
-                            start_rva: block_start,
-                            len,
-                            flags: 0,
-                            instruction_count: count,
-                            edge_first: 0,
-                            edge_count: 0,
-                        },
-                        self.budget,
-                        &mut self.temp_bytes,
-                    )
-                    .and_then(|()| {
-                        push_accounted(
-                            &mut block_index,
-                            block_start,
-                            self.budget,
-                            &mut self.temp_bytes,
-                        )
-                    }) {
-                        mark_partial(&mut status, resource_reason(stop));
-                    }
-                } else {
-                    mark_partial(&mut status, PartialReason::StructuralConflict);
-                }
-            } else {
-                truncated_blocks = true;
-            }
+            truncated_blocks = true;
+            block_failure = Some(reason);
         }
         if truncated_blocks {
-            mark_partial(&mut status, PartialReason::Resource(CfgResource::Blocks));
+            mark_partial(
+                &mut status,
+                block_failure.unwrap_or(PartialReason::Resource(CfgResource::Blocks)),
+            );
         }
         drop(leaders);
         self.temp_release(leaders_bytes);
 
         let mut out_edges: Vec<Edge> = Vec::new();
-        let mut edge_failed = false;
-        for block in blocks.iter_mut() {
+        let mut calls: Vec<CallRef> = Vec::new();
+        let mut unresolved: Vec<UnresolvedEdge> = Vec::new();
+        let mut edge_failure = None;
+        'blocks: for block in blocks.iter_mut() {
             let start = block.start_rva;
             let end = start.saturating_add(u32::from(block.len));
-            let Some((last_start, last)) = self
-                .decoded
-                .range(start..end)
-                .next_back()
-                .map(|(&start, &decoded)| (start, decoded))
-            else {
+            let mut last = None;
+            let mut cursor = Some(start);
+            while let Some(from) = cursor
+                && let Some((site, decoded)) = self
+                    .decoded
+                    .range(from..end)
+                    .next()
+                    .map(|(&key, &value)| (key, value))
+            {
+                cursor = site.checked_add(1);
+                last = Some((site, decoded));
+                if let Some(kind) = decoded.call_kind() {
+                    if let Err(stop) = self.budget.charge_work(CALL_WORK, WorkKind::Construction) {
+                        edge_failure = Some(resource_reason(stop));
+                        break 'blocks;
+                    }
+                    let call = CallRef {
+                        site_rva: site,
+                        target_rva: decoded.target.unwrap_or(0),
+                        target_known: decoded.target.is_some(),
+                        kind,
+                    };
+                    if let Err(stop) =
+                        push_accounted(&mut calls, call, self.budget, &mut self.temp_bytes)
+                    {
+                        edge_failure = Some(resource_reason(stop));
+                        break 'blocks;
+                    }
+                    if let CallKind::Unresolved(reason) = kind {
+                        let edge = UnresolvedEdge {
+                            site_rva: site,
+                            target_rva: decoded.target.unwrap_or(0),
+                            target_known: decoded.target.is_some(),
+                            reason,
+                        };
+                        if let Err(stop) = self.push_unresolved(&mut unresolved, edge) {
+                            edge_failure = Some(resource_reason(stop));
+                            break 'blocks;
+                        }
+                    }
+                }
+                if decoded.flow == FlowControl::IndirectBranch {
+                    let edge = UnresolvedEdge {
+                        site_rva: site,
+                        target_rva: 0,
+                        target_known: false,
+                        reason: UnresolvedReason::IndirectBranch,
+                    };
+                    if let Err(stop) = self.push_unresolved(&mut unresolved, edge) {
+                        edge_failure = Some(resource_reason(stop));
+                        break 'blocks;
+                    }
+                }
+            }
+            let Some((last_start, last)) = last else {
                 continue;
             };
             let mut specs = [(0u32, 0u8, 0u8); 2];
@@ -673,17 +793,29 @@ impl Builder<'_, '_, '_> {
                     spec_count += 1;
                 }
             };
+            let next = last.end(last_start);
             match last.flow {
-                FlowControl::ConditionalBranch => {
+                FlowControl::ConditionalBranch | FlowControl::UnconditionalBranch => {
+                    let kind = if last.flow == FlowControl::ConditionalBranch {
+                        EDGE_CONDITIONAL_TRUE
+                    } else {
+                        EDGE_UNCONDITIONAL
+                    };
+                    let condition = if kind == EDGE_CONDITIONAL_TRUE {
+                        last.condition as u8
+                    } else {
+                        0
+                    };
                     if let Some(reason) = last.issue {
-                        if let Err(stop) = self.push_unresolved(UnresolvedEdge {
+                        let edge = UnresolvedEdge {
                             site_rva: last_start,
                             target_rva: last.target.unwrap_or(0),
                             target_known: last.target.is_some(),
                             reason,
-                        }) {
-                            mark_partial(&mut status, resource_reason(stop));
-                            edge_failed = true;
+                        };
+                        if let Err(stop) = self.push_unresolved(&mut unresolved, edge) {
+                            edge_failure = Some(resource_reason(stop));
+                            break;
                         }
                         if !matches!(
                             reason,
@@ -692,48 +824,20 @@ impl Builder<'_, '_, '_> {
                             mark_partial(&mut status, PartialReason::UnresolvedTarget);
                         }
                     } else if let Some(target) = last.target {
-                        add_spec(target, EDGE_CONDITIONAL_TRUE, last.condition as u8);
+                        add_spec(target, kind, condition);
                     }
-                    let next = last_start.saturating_add(u32::from(last.len));
-                    add_spec(next, EDGE_CONDITIONAL_FALSE, last.condition as u8);
-                }
-                FlowControl::UnconditionalBranch => {
-                    if let Some(reason) = last.issue {
-                        if let Err(stop) = self.push_unresolved(UnresolvedEdge {
-                            site_rva: last_start,
-                            target_rva: last.target.unwrap_or(0),
-                            target_known: last.target.is_some(),
-                            reason,
-                        }) {
-                            mark_partial(&mut status, resource_reason(stop));
-                            edge_failed = true;
-                        }
-                        if !matches!(
-                            reason,
-                            UnresolvedReason::TargetFunction | UnresolvedReason::FarBranch
-                        ) {
-                            mark_partial(&mut status, PartialReason::UnresolvedTarget);
-                        }
-                    } else if let Some(target) = last.target {
-                        add_spec(target, EDGE_UNCONDITIONAL, 0);
+                    if last.flow == FlowControl::ConditionalBranch {
+                        add_spec(next, EDGE_CONDITIONAL_FALSE, last.condition as u8);
                     }
                 }
                 FlowControl::Call
                 | FlowControl::IndirectCall
                 | FlowControl::Next
-                | FlowControl::XbeginXabortXend => {
-                    let next = last_start.saturating_add(u32::from(last.len));
-                    if block_index.binary_search(&next).is_ok() {
-                        add_spec(next, EDGE_NEXT, 0);
-                    }
-                }
+                | FlowControl::XbeginXabortXend => add_spec(next, EDGE_NEXT, 0),
                 FlowControl::Return
                 | FlowControl::IndirectBranch
                 | FlowControl::Interrupt
                 | FlowControl::Exception => {}
-            }
-            if edge_failed {
-                break;
             }
             let mut local_edges = [Edge {
                 target_rva: 0,
@@ -747,7 +851,6 @@ impl Builder<'_, '_, '_> {
                     if !local_edges[..local_edge_count]
                         .iter()
                         .any(|edge: &Edge| edge.target_rva == target && edge.kind == kind)
-                        && local_edge_count < local_edges.len()
                     {
                         local_edges[local_edge_count] = Edge {
                             target_rva: target,
@@ -757,100 +860,56 @@ impl Builder<'_, '_, '_> {
                         };
                         local_edge_count += 1;
                     }
-                } else if self.decoded.range(..=target).next_back().is_some_and(
-                    |(&start, decoded)| {
-                        target != start && target < start.saturating_add(u32::from(decoded.len))
-                    },
-                ) {
-                    if let Err(stop) = self.push_unresolved(UnresolvedEdge {
-                        site_rva: last_start,
-                        target_rva: target,
-                        target_known: true,
-                        reason: UnresolvedReason::InsideInstruction,
-                    }) {
-                        mark_partial(&mut status, resource_reason(stop));
-                        edge_failed = true;
-                    }
-                    self.metrics.overlap_conflicts += 1;
-                } else {
-                    let va = Va(self.image.image_base().0 + u64::from(target));
-                    let reason = if target < self.start_rva || target >= self.end_rva {
-                        Some(UnresolvedReason::OutsideSpan)
-                    } else {
-                        match self.image.code_class(va) {
-                            crate::CodeClass::Code => {
-                                if self.index.start(va).is_some_and(|start| {
-                                    start.evidence.contains(STRONG_TRANSFER_EVIDENCE)
-                                }) {
-                                    Some(UnresolvedReason::TargetFunction)
-                                } else {
-                                    Some(UnresolvedReason::Deferred)
-                                }
-                            }
-                            crate::CodeClass::Unbacked => Some(UnresolvedReason::Unbacked),
-                            crate::CodeClass::Outside => Some(UnresolvedReason::OutsideCode),
-                        }
-                    };
-                    if let Some(reason) = reason
-                        && let Err(stop) = self.push_unresolved(UnresolvedEdge {
-                            site_rva: last_start,
-                            target_rva: target,
-                            target_known: true,
-                            reason,
-                        })
-                    {
-                        mark_partial(&mut status, resource_reason(stop));
-                        edge_failed = true;
-                    }
+                    continue;
                 }
+                let (reason, partial) = self.missing_successor(target);
+                let edge = UnresolvedEdge {
+                    site_rva: last_start,
+                    target_rva: target,
+                    target_known: true,
+                    reason,
+                };
+                if let Err(stop) = self.push_unresolved(&mut unresolved, edge) {
+                    edge_failure = Some(resource_reason(stop));
+                    break 'blocks;
+                }
+                mark_partial(&mut status, partial);
             }
             let local_edges = &local_edges[..local_edge_count];
-            if edge_failed {
-                break;
-            }
             if out_edges.len().saturating_add(local_edges.len()) > self.options.max_edges as usize {
-                mark_partial(&mut status, PartialReason::Resource(CfgResource::Edges));
-                edge_failed = true;
+                edge_failure = Some(PartialReason::Resource(CfgResource::Edges));
                 break;
             }
             let edge_work = EDGE_WORK.saturating_mul(local_edges.len() as u64);
             if let Err(stop) = self.budget.charge_work(edge_work, WorkKind::Construction) {
-                mark_partial(&mut status, resource_reason(stop));
-                edge_failed = true;
+                edge_failure = Some(resource_reason(stop));
                 break;
             }
-            let Ok(edge_first) = u32::try_from(out_edges.len()) else {
-                mark_partial(&mut status, PartialReason::StructuralConflict);
-                break;
-            };
-            let Ok(edge_count) = u16::try_from(local_edges.len()) else {
-                mark_partial(&mut status, PartialReason::StructuralConflict);
+            let (Ok(edge_first), Ok(edge_count)) = (
+                u32::try_from(out_edges.len()),
+                u16::try_from(local_edges.len()),
+            ) else {
+                edge_failure = Some(PartialReason::StructuralConflict);
                 break;
             };
             for edge in local_edges.iter().copied() {
                 if let Err(stop) =
                     push_accounted(&mut out_edges, edge, self.budget, &mut self.temp_bytes)
                 {
-                    mark_partial(&mut status, resource_reason(stop));
-                    edge_failed = true;
-                    break;
+                    edge_failure = Some(resource_reason(stop));
+                    break 'blocks;
                 }
-            }
-            if edge_failed {
-                break;
             }
             block.edge_first = edge_first;
             block.edge_count = edge_count;
         }
-        if edge_failed {
-            mark_partial(&mut status, PartialReason::Resource(CfgResource::Edges));
+        if let Some(reason) = edge_failure {
+            mark_partial(&mut status, reason);
         }
         if blocks.is_empty() && status == FlowStatus::Complete {
             status = FlowStatus::Partial(PartialReason::InvalidInstruction);
         }
 
-        let mut calls = std::mem::take(&mut self.calls);
-        let mut unresolved = std::mem::take(&mut self.unresolved);
         let normalize_work = (blocks.len() as u64).saturating_mul(2);
         let normalize_budget = if normalize_work > 0 {
             self.budget
@@ -858,17 +917,8 @@ impl Builder<'_, '_, '_> {
         } else {
             Ok(())
         };
-        let dropped = match normalize_budget {
-            Err(stop) => {
-                mark_partial(&mut status, resource_reason(stop));
-                blocks = Vec::new();
-                block_index = Vec::new();
-                out_edges = Vec::new();
-                calls = Vec::new();
-                unresolved = Vec::new();
-                false
-            }
-            Ok(()) => match normalize_flow_in_place(
+        let normalized = normalize_budget.and_then(|()| {
+            normalize_flow_in_place(
                 &mut blocks,
                 &mut block_index,
                 &mut out_edges,
@@ -878,18 +928,14 @@ impl Builder<'_, '_, '_> {
                 self.start_rva,
                 self.budget,
                 &mut self.temp_bytes,
-            ) {
-                Ok(dropped) => dropped,
-                Err(stop) => {
-                    mark_partial(&mut status, resource_reason(stop));
-                    blocks = Vec::new();
-                    block_index = Vec::new();
-                    out_edges = Vec::new();
-                    calls = Vec::new();
-                    unresolved = Vec::new();
-                    false
-                }
-            },
+            )
+        });
+        let dropped = match normalized {
+            Ok(dropped) => dropped,
+            Err(stop) => {
+                drop((blocks, block_index, out_edges, calls, unresolved));
+                return self.empty_result(key, status, resource_reason(stop));
+            }
         };
         if dropped && status == FlowStatus::Complete {
             status = FlowStatus::Partial(PartialReason::StructuralConflict);
@@ -906,13 +952,6 @@ impl Builder<'_, '_, '_> {
             live_bytes: 0,
             metrics: self.metrics,
         };
-        flow.metrics.instructions = flow
-            .blocks
-            .iter()
-            .map(|block| u32::from(block.instruction_count))
-            .sum();
-        flow.metrics.decoded_bytes = flow.blocks.iter().map(|block| u32::from(block.len)).sum();
-
         if flow.blocks.is_empty() {
             clear_to_empty_vectors(&mut flow);
         } else if flow_retained_bytes(&flow) > self.budget.limits.single_flow_bytes {
@@ -929,6 +968,9 @@ impl Builder<'_, '_, '_> {
         let final_live = flow_retained_bytes(&flow);
         if let Err(stop) = self.budget.transfer_temp_to_retained(final_live) {
             clear_to_empty(&mut flow, resource_reason(stop));
+        } else {
+            // The transferred bytes are no longer temporary for this builder.
+            self.temp_bytes -= final_live.min(self.temp_bytes);
         }
         flow.live_bytes = flow_retained_bytes(&flow);
         flow.metrics.instructions = flow
@@ -937,6 +979,7 @@ impl Builder<'_, '_, '_> {
             .map(|block| u32::from(block.instruction_count))
             .sum();
         flow.metrics.decoded_bytes = flow.blocks.iter().map(|block| u32::from(block.len)).sum();
+        flow.metrics.unresolved_targets = u32::try_from(flow.unresolved.len()).unwrap_or(u32::MAX);
         flow.metrics.construction_work = self
             .budget
             .stats()
@@ -944,9 +987,101 @@ impl Builder<'_, '_, '_> {
             .saturating_sub(construction_before);
         // Drop temporary structures before releasing their accounting.
         self.decoded = BTreeMap::new();
-        self.unresolved_seen = HashSet::new();
+        self.failed = BTreeMap::new();
+        self.rejected = BTreeSet::new();
         self.temp_release(self.temp_bytes);
         flow
+    }
+
+    fn push_block(
+        &mut self,
+        (block_start, block_end, count): (u32, u32, u32),
+        blocks: &mut Vec<BasicBlock>,
+        block_index: &mut Vec<u32>,
+    ) -> Result<(), PartialReason> {
+        if blocks.len() >= self.options.max_blocks as usize {
+            return Err(PartialReason::Resource(CfgResource::Blocks));
+        }
+        self.budget
+            .charge_work(BLOCK_WORK, WorkKind::Construction)
+            .map_err(resource_reason)?;
+        let (Ok(len), Ok(count)) = (
+            u16::try_from(block_end.saturating_sub(block_start)),
+            u16::try_from(count),
+        ) else {
+            return Err(PartialReason::StructuralConflict);
+        };
+        let block = BasicBlock {
+            start_rva: block_start,
+            len,
+            flags: 0,
+            instruction_count: count,
+            edge_first: 0,
+            edge_count: 0,
+        };
+        push_accounted(blocks, block, self.budget, &mut self.temp_bytes)
+            .map_err(resource_reason)?;
+        push_accounted(block_index, block_start, self.budget, &mut self.temp_bytes)
+            .map_err(resource_reason)
+    }
+
+    /// Records one unresolved reference. References of one site are
+    /// contiguous, so duplicates are found among the last entries.
+    fn push_unresolved(
+        &mut self,
+        unresolved: &mut Vec<UnresolvedEdge>,
+        edge: UnresolvedEdge,
+    ) -> Result<(), CfgStop> {
+        if unresolved
+            .iter()
+            .rev()
+            .take_while(|existing| existing.site_rva == edge.site_rva)
+            .any(|existing| *existing == edge)
+        {
+            return Ok(());
+        }
+        push_accounted(unresolved, edge, self.budget, &mut self.temp_bytes)
+    }
+}
+
+/// Candidate instructions in address order, for overlap resolution.
+struct CandidateGraph<'a> {
+    keys: &'a [u32],
+    records: &'a [Decoded],
+    end_rva: u32,
+    start: Option<usize>,
+}
+
+impl CandidateGraph<'_> {
+    fn successors(&self, index: usize) -> impl Iterator<Item = u32> {
+        self.records[index]
+            .successors(self.keys[index], self.end_rva)
+            .into_iter()
+            .flatten()
+    }
+
+    /// Marks the candidates reachable from the entry without passing through
+    /// an excluded candidate.
+    fn reach(&self, excluded: &[bool], reach: &mut [bool], stack: &mut Vec<u32>) {
+        reach.fill(false);
+        stack.clear();
+        if let Some(index) = self.start
+            && !excluded[index]
+        {
+            reach[index] = true;
+            stack.push(index as u32);
+        }
+        while let Some(index) = stack.pop() {
+            for successor in self.successors(index as usize) {
+                if let Ok(next) = self.keys.binary_search(&successor)
+                    && !excluded[next]
+                    && !reach[next]
+                {
+                    reach[next] = true;
+                    stack.push(next as u32);
+                }
+            }
+        }
     }
 }
 
@@ -970,6 +1105,10 @@ fn reserve_temp_accounted(
     Ok(())
 }
 
+/// Charges the capacity growth of `vec` before the push. Only the added
+/// capacity is charged, so the old buffer that coexists with the new one
+/// during the reallocation is not counted here. The per-instruction
+/// estimates and the finish reserve cover that transient (see the README).
 fn push_accounted<T>(
     vec: &mut Vec<T>,
     value: T,
@@ -1031,12 +1170,16 @@ fn normalize_flow_in_place(
 ) -> Result<bool, CfgStop> {
     let count = blocks.len();
     if count == 0 {
+        calls.clear();
+        unresolved.clear();
         return Ok(false);
     }
+    // One flag per block plus the queue. The queue never holds more than
+    // `count` entries, and it is allocated once with that capacity.
     let reachable_bytes = (count as u64).saturating_mul(size_of::<bool>() as u64 + 4);
     reserve_temp_accounted(budget, temp_bytes, reachable_bytes)?;
     let mut reachable = vec![false; count];
-    let mut queue: VecDeque<u32> = VecDeque::new();
+    let mut queue: VecDeque<u32> = VecDeque::with_capacity(count);
     if let Some(start_position) = block_index_find(block_index, start_rva) {
         reachable[start_position] = true;
         queue.push_back(start_rva);
@@ -1098,15 +1241,17 @@ fn normalize_flow_in_place(
             }
         }
         block_index.truncate(write_index);
-        let surviving = |site: u32| {
-            site_in_block(block_index, site).is_some_and(|index| {
+    }
+    // Every reference must start at a kept instruction inside a kept block.
+    let surviving = |site: u32| {
+        decoded.contains_key(&site)
+            && site_in_block(block_index, site).is_some_and(|index| {
                 let block = blocks[index];
                 site < block.start_rva + u32::from(block.len)
             })
-        };
-        calls.retain(|call| decoded.contains_key(&call.site_rva) && surviving(call.site_rva));
-        unresolved.retain(|edge| decoded.contains_key(&edge.site_rva) && surviving(edge.site_rva));
-    }
+    };
+    calls.retain(|call| surviving(call.site_rva));
+    unresolved.retain(|edge| surviving(edge.site_rva));
     drop(reachable);
     budget.release_temp(reachable_bytes);
     *temp_bytes = temp_bytes.saturating_sub(reachable_bytes);
@@ -1285,30 +1430,20 @@ mod tests {
         }
         let mut budget = CfgBudget::new(&mut parent, limits);
         budget.reset_flow_work();
-        let mut builder = Builder {
-            image: &view,
-            index: &index,
-            imports: &imports,
-            options: FlowOptions::default(),
-            start_rva: 0x1000,
-            end_rva: 0x1200,
-            decoded: BTreeMap::new(),
-            pending: BTreeMap::new(),
-            calls: Vec::new(),
-            unresolved: Vec::new(),
-            unresolved_seen: HashSet::new(),
-            status: FlowStatus::Complete,
-            metrics: FlowMetrics::default(),
-            temp_bytes: 0,
-            finish_work: 0,
-            finish_temp: 0,
-            reverse_pending: reverse,
-            budget: &mut budget,
-        };
-        builder.enqueue(0x1000, None);
+        let mut builder = Builder::new(
+            &view,
+            &index,
+            &imports,
+            FlowOptions::default(),
+            0x1000,
+            0x1200,
+            &mut budget,
+        );
+        builder.reverse_pending = reverse;
+        builder.enqueue(0x1000);
         let factory = builder.budget.take_factory().unwrap();
         let mut decoder = Decoder::with_factory(&view, factory)
-            .map_err(|(error, _)| error)
+            .map_err(|(e, _)| e)
             .unwrap();
         builder.decode(&mut decoder, WorkKind::InitialDecode);
         builder.budget.return_factory(decoder.into_factory());
@@ -1335,6 +1470,7 @@ mod tests {
                     condition: ConditionCode::None,
                     target: None,
                     issue: None,
+                    call: CallClass::None,
                 },
             ),
             (
@@ -1345,6 +1481,7 @@ mod tests {
                     condition: ConditionCode::None,
                     target: None,
                     issue: None,
+                    call: CallClass::None,
                 },
             ),
             (
@@ -1355,6 +1492,7 @@ mod tests {
                     condition: ConditionCode::None,
                     target: None,
                     issue: None,
+                    call: CallClass::None,
                 },
             ),
             (
@@ -1365,6 +1503,7 @@ mod tests {
                     condition: ConditionCode::None,
                     target: None,
                     issue: None,
+                    call: CallClass::None,
                 },
             ),
         ]);
@@ -1460,6 +1599,7 @@ mod tests {
                 condition: ConditionCode::None,
                 target: None,
                 issue: None,
+                call: CallClass::None,
             },
         )]);
         let mut blocks = vec![BasicBlock {
@@ -1491,18 +1631,29 @@ mod tests {
     }
 
     #[test]
-    fn finish_clears_vectors_when_normalization_reserve_fails() {
-        let flow = build_with_order_limit(&[0xc3], false, Some(194));
-        assert!(matches!(
-            flow.status,
-            FlowStatus::Partial(PartialReason::Resource(CfgResource::TempMemory))
-        ));
-        assert!(flow.blocks.is_empty());
-        assert!(flow.edges.is_empty());
-        assert!(flow.calls.is_empty());
-        assert!(flow.unresolved.is_empty());
-        assert_eq!(flow.block_starts(), &[] as &[u32]);
-        assert_eq!(flow.live_bytes, 0);
+    fn finish_clears_vectors_when_a_finish_reserve_fails() {
+        // Sweep the temporary limit so that some construction step fails in
+        // finish. Every failure must leave a coherent empty flow.
+        let mut failures = 0;
+        for limit in 0..2_048u64 {
+            let flow = build_with_order_limit(&[0x90, 0x74, 0x00, 0xc3], false, Some(limit));
+            if flow.status == FlowStatus::Complete {
+                continue;
+            }
+            assert!(matches!(
+                flow.status,
+                FlowStatus::Partial(PartialReason::Resource(CfgResource::TempMemory))
+            ));
+            if flow.blocks.is_empty() {
+                failures += 1;
+                assert!(flow.edges.is_empty());
+                assert!(flow.calls.is_empty());
+                assert!(flow.unresolved.is_empty());
+                assert_eq!(flow.block_starts(), &[] as &[u32]);
+                assert_eq!(flow.live_bytes, 0);
+            }
+        }
+        assert!(failures > 0);
     }
 
     #[test]
@@ -1518,5 +1669,138 @@ mod tests {
             FlowStatus::Partial(PartialReason::StructuralConflict)
         );
         assert_eq!(forward.block_starts(), &[0x1000, 0x1002]);
+    }
+
+    /// Generates code dense in short jumps, calls, invalid bytes and
+    /// instructions whose immediates look like other instructions.
+    fn generated_text(state: &mut u64) -> Vec<u8> {
+        let mut next = || {
+            *state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (*state >> 33) as u32
+        };
+        let mut text = Vec::with_capacity(0x200);
+        while text.len() < 0x1f0 {
+            match next() % 12 {
+                0 => text.push(0x90),
+                1 => text.push(0xc3),
+                2 => text.extend_from_slice(&[0xeb, (next() % 64) as u8 ^ 0xe0]),
+                3 | 4 => text
+                    .extend_from_slice(&[0x70 + (next() % 16) as u8, (next() % 48) as u8 ^ 0xf0]),
+                5 => text.extend_from_slice(&[0xb8, next() as u8, next() as u8, 0, 0]),
+                6 => text.extend_from_slice(&[0xe8, (next() % 32) as u8, 0, 0, 0]),
+                7 => text.extend_from_slice(&[0xff, 0xff]),
+                8 => text.extend_from_slice(&[0xff, 0xd0]),
+                9 => text.extend_from_slice(&[0x0f, 0x84, (next() % 128) as u8, 0, 0, 0]),
+                _ => text.push(next() as u8),
+            }
+        }
+        text.truncate(0x1f0);
+        text
+    }
+
+    fn same_result(left: &Flow, right: &Flow) -> bool {
+        left.status == right.status
+            && left.blocks == right.blocks
+            && left.edges == right.edges
+            && left.calls == right.calls
+            && left.unresolved == right.unresolved
+            && left.block_starts() == right.block_starts()
+            && left.metrics.instructions == right.metrics.instructions
+            && left.metrics.overlap_conflicts == right.metrics.overlap_conflicts
+    }
+
+    #[test]
+    fn construction_is_independent_of_discovery_order_on_generated_code() {
+        let mut state = 0x5eed_0001u64;
+        let mut compared = 0;
+        let mut with_conflicts = 0;
+        for _ in 0..3_000 {
+            let text = generated_text(&mut state);
+            let forward = build_with_order(&text, false);
+            let reverse = build_with_order(&text, true);
+            if matches!(
+                forward.status,
+                FlowStatus::Partial(PartialReason::Resource(_))
+            ) || matches!(
+                reverse.status,
+                FlowStatus::Partial(PartialReason::Resource(_))
+            ) {
+                continue;
+            }
+            compared += 1;
+            if forward.metrics.overlap_conflicts > 0 {
+                with_conflicts += 1;
+            }
+            assert!(
+                same_result(&forward, &reverse),
+                "order dependence for {text:02x?}\nforward {forward:?}\nreverse {reverse:?}"
+            );
+        }
+        eprintln!("order check compared {compared} flows, {with_conflicts} with overlaps");
+        assert!(compared > 2_500, "compared {compared}");
+        assert!(
+            with_conflicts > 100,
+            "only {with_conflicts} cases with overlaps"
+        );
+    }
+
+    #[test]
+    fn stale_pending_target_of_a_rejected_instruction_does_not_block_reachable_code() {
+        // jz 0x1020; jmp 0x1006; L = mov eax, imm32 at 0x1005 covers H = jmp
+        // 0x1030 at 0x1006. H queues 0x1030, whose instruction covers the
+        // reachable ret at 0x1031.
+        let mut text = vec![0u8; 0x40];
+        text[0x00..0x02].copy_from_slice(&[0x74, 0x1e]);
+        text[0x02..0x04].copy_from_slice(&[0xeb, 0x02]);
+        text[0x05] = 0xb8;
+        text[0x06..0x08].copy_from_slice(&[0xeb, 0x28]);
+        text[0x0a..0x0c].copy_from_slice(&[0xeb, 0x25]);
+        text[0x20..0x22].copy_from_slice(&[0xeb, 0xe3]);
+        text[0x30..0x32].copy_from_slice(&[0xb0, 0xc3]);
+        text[0x32] = 0xc3;
+        for reverse in [false, true] {
+            let flow = build_with_order(&text, reverse);
+            assert_eq!(
+                flow.block_starts(),
+                &[0x1000, 0x1002, 0x1005, 0x1020, 0x1031]
+            );
+            assert!(flow.edges.iter().any(|edge| edge.target_rva == 0x1031));
+            assert_eq!(
+                flow.status,
+                FlowStatus::Partial(PartialReason::StructuralConflict)
+            );
+            assert_eq!(flow.unresolved.len(), 1);
+            assert_eq!(flow.unresolved[0].target(), Some(0x1006));
+            assert_eq!(
+                flow.unresolved[0].reason,
+                UnresolvedReason::InsideInstruction
+            );
+        }
+    }
+
+    #[test]
+    fn lower_candidate_reached_only_through_the_higher_one_is_rejected() {
+        // 0x1000 jmp 0x1004; 0x1004 nop; 0x1005 jmp 0x1003. The candidate at
+        // 0x1003 (mov al, imm8) covers 0x1004 but is reached only through it,
+        // so 0x1003 is rejected and 0x1004 stays.
+        let mut text = vec![0u8; 0x10];
+        text[0x00..0x02].copy_from_slice(&[0xeb, 0x02]);
+        text[0x03] = 0xb0;
+        text[0x04] = 0x90;
+        text[0x05..0x07].copy_from_slice(&[0xeb, 0xfc]);
+        for reverse in [false, true] {
+            let flow = build_with_order(&text, reverse);
+            assert_eq!(flow.block_starts(), &[0x1000, 0x1004]);
+            assert_eq!(
+                flow.status,
+                FlowStatus::Partial(PartialReason::StructuralConflict)
+            );
+            assert_eq!(flow.unresolved.len(), 1);
+            assert_eq!(flow.unresolved[0].site_rva, 0x1005);
+            assert_eq!(flow.unresolved[0].target(), Some(0x1003));
+            assert_eq!(flow.unresolved[0].reason, UnresolvedReason::Overlap);
+        }
     }
 }

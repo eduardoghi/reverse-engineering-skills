@@ -34,9 +34,15 @@ const TEMP_INSTRUCTION_BYTES: u64 = 64;
 const RECENT_EVICTIONS: usize = 128;
 const QUEUE_BYTES: u64 = 48;
 const TEMP_LEADER_BYTES: u64 = 48;
-const TEMP_UNRESOLVED_KEY_BYTES: u64 = 48;
+/// Failed and rejected candidates are kept in ordered sets.
+const FAILED_BYTES: u64 = 48;
+const REJECTED_BYTES: u64 = 48;
+/// One reachability pass of overlap resolution, per candidate.
+const RESOLVE_WORK: u64 = 2;
+/// Index arrays of overlap resolution (key, record, three flags, cover and stack).
+const RESOLVE_TEMP_PER_CANDIDATE: u64 = 32;
 const FINISH_WORK_PER_INSTRUCTION: u64 = 96;
-const FINISH_TEMP_PER_INSTRUCTION: u64 = 192;
+const FINISH_TEMP_PER_INSTRUCTION: u64 = 256;
 const SINGLE_FLOW_PER_INSTRUCTION: u64 = 12;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -151,6 +157,9 @@ pub enum UnresolvedReason {
     Unbacked,
     OutsideSpan,
     InsideInstruction,
+    /// Rejected by overlap resolution without lying inside a kept
+    /// instruction. Its own bytes cover a kept instruction that it depends on.
+    Overlap,
     TargetFunction,
     Near16,
     Indirect,
