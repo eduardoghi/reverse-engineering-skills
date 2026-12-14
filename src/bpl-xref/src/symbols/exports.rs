@@ -135,11 +135,8 @@ impl<'a> ExportTable<'a> {
         }
         result.base = header.base.get(LE);
         let functions = header.number_of_functions.get(LE);
-        if functions != 0 {
-            result
-                .base
-                .checked_add(functions - 1)
-                .ok_or(Error::Overflow("export ordinal range"))?;
+        if functions != 0 && result.base.checked_add(functions - 1).is_none() {
+            result.status.damage(TableIssue::ExportAddresses);
         }
         result.addresses = export_array(
             image,
@@ -155,7 +152,10 @@ impl<'a> ExportTable<'a> {
             if rva.0 == 0 {
                 continue;
             }
-            let ordinal = result.base + index as u32;
+            let Some(ordinal) = result.base.checked_add(index as u32) else {
+                result.status.damage(TableIssue::ExportAddresses);
+                continue;
+            };
             if dir.rva <= rva && rva < end {
                 let forwarder = image
                     .name(rva, (end.0 - rva.0) as usize, budget)
@@ -224,10 +224,11 @@ impl<'a> ExportTable<'a> {
             };
             let index = result.names.len();
             budget.work(name.len() as u64)?;
-            result.names.push(ExportName {
-                name,
-                ordinal: result.base + eat_index,
-            });
+            let Some(ordinal) = result.base.checked_add(eat_index) else {
+                result.status.damage(TableIssue::ExportNameAssociation);
+                continue;
+            };
+            result.names.push(ExportName { name, ordinal });
             result
                 .by_name
                 .push((result.name_hash.hash_one(name), index as u32));
@@ -264,14 +265,14 @@ impl<'a> ExportTable<'a> {
         self.addresses
             .iter()
             .enumerate()
-            .map(move |(index, entry)| {
-                let ordinal = self.base + index as u32;
+            .filter_map(move |(index, entry)| {
+                let ordinal = self.base.checked_add(index as u32)?;
                 let target = if exceptions.peek().is_some_and(|(next, _)| *next == ordinal) {
                     exceptions.next().unwrap().1
                 } else {
                     address_or_hole(entry.get(LE))
                 };
-                (ordinal, target)
+                Some((ordinal, target))
             })
     }
 
