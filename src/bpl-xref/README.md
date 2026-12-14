@@ -356,118 +356,188 @@ allocation ceiling, because every reservation and every CFG-owned work unit is
 charged to the parent first. Decoder work is charged by the decoder itself. The
 CFG observes the parent's work counter before and after the call and attributes
 the difference to initial decoding or reconstruction without charging it twice.
-The decoder factory memory is reserved by the decoder in the parent and mirrored
-in temporary accounting during the build.
 
-The budget tracks temporary memory, retained memory, total live memory, peak live
-memory, cumulative allocations, session work, per-flow work and work spent
-re-decoding. The limits are `temp_live_bytes`, `cache_live_bytes` and
-`total_live_bytes`, all below the remaining parent budget. Collections charge
-their effective capacity when they grow, including blocks, edges, calls,
-unresolved references, the temporary decode map, the pending queue, the leader
-set and cache administrative entries. Releasing temporary or cache memory lowers
-live bytes only. Cumulative allocations and work are never restored, so eviction
-cannot make room by forgetting what was already spent.
+The budget tracks temporary memory, retained memory, session memory, total live
+memory, peak live memory, cumulative allocations, session work, per-flow work and
+work spent re-decoding. The limits are `temp_live_bytes`, `cache_live_bytes`
+(memory retained by leases and the cache) and `total_live_bytes`, all below the
+remaining parent budget. Collections charge their added capacity before they
+grow, including blocks, edges, calls, unresolved references, the decode map, the
+pending queue, the leader set, the sets of failed and rejected candidates, the
+overlap-resolution arrays and the cache's administrative vectors. Releasing
+temporary or retained memory lowers live bytes only. Cumulative allocations and
+work are never restored, so eviction cannot make room by forgetting what was
+already spent.
+
+The decoder scratch (`InstructionInfoFactory`) belongs to the session. The first
+flow reserves it as session memory, and every later flow of the same
+`CfgBudget` reuses it without a new charge. It holds no image state and iced
+clears it before each instruction, so reuse does not leak data between flows or
+images. Each flow still validates its own image before decoding. Session memory
+stays live until the `CfgBudget` is dropped.
+
+Vector growth is charged as the capacity it adds. During a reallocation the old
+buffer coexists briefly with the new one, and that transient is not charged
+separately. The per-instruction estimates (64 bytes for the decode map, 48 for
+each queue or set entry) and the finish reserve are conservative instead.
+Measured against a counting allocator, the charged peak stayed between 1.5 and
+10 times the real heap peak on calls, indirect calls, chained conditional
+branches and external targets, and retained bytes matched the real allocations
+exactly. The estimates follow the current `RawVec` and B-tree layouts and are not
+a guarantee of the standard library.
 
 Decoding reserves construction work and temporary bytes for finishing the
-decoded prefix in both the internal quotas and the remaining parent budget. The
-decoded map is already ordered, so finalization iterates it directly without a
-candidate vector or sort. Leader and unresolved-key collections, block and edge
-capacity, reachability arrays and in-place normalization are all charged before
-the operation. Normalization compacts blocks, edges and calls without changing
-the ordered block index until all reachability lookups finish. If the
-normalization budget cannot be reserved, the result is discarded as an empty
-coherent partial flow with an explicit reason instead of keeping possibly
-disconnected blocks. The completion contract does not present a flow as complete when
-a required fallthrough or branch continuation was stopped by span, section or a
-quota. The pending target is kept as an unresolved `Deferred` or `OutsideSpan`
-reference with the partial reason. The `single_flow_bytes` limit is checked
-during construction and again before returning. A retained flow larger than the
-limit is discarded as an empty partial flow with `SingleFlow`, avoiding vector
-capacity loops and partially rebuilt edge ranges.
+decoded prefix in both the internal quotas and the remaining parent budget.
+Leader and block collections, edge capacity, reachability arrays and in-place
+normalization are charged before the operation. Normalization compacts blocks,
+edges and calls without changing the ordered block index until all reachability
+lookups finish. If a finish reservation fails, the result is discarded as an
+empty coherent partial flow with the exhausted resource instead of keeping
+possibly disconnected blocks. The `single_flow_bytes` limit is checked during
+construction and again before returning. A retained flow larger than the limit is
+discarded as an empty partial flow with `SingleFlow`.
 
 `CfgBudget::build_flow` returns the immutable `FlowLease`. Dropping the lease
 releases the retained bytes recorded in private fields. Several leases can
 coexist, and the budget stays queryable while they are alive. The lease does not
 expose mutable access to vectors or byte counters. Temporary construction
 memory is transferred to retained accounting without charging the parent
-again. The decoder factory is reserved as temporary memory before the decoder is
-constructed. The cache uses the same retained accounting and evicts entries to
-stay within its count and memory limits.
+again. Leases and the cache share the retained limit.
+
+### Session ceiling
+
+The parent `Budget` is cumulative by design, and the CFG charges it for every
+temporary reservation of every flow. A session can therefore build only as many
+flows as its parent memory allows, whatever the live memory is. With the decoder
+scratch reused, building every metadata flow in one session costs between 4 and
+11 KB of parent memory per flow on the measured BPLs (about 4.5 KB less than
+when each flow created its own scratch). On package A the parent
+budget allows 16 622 complete flows of 53 417, on package B 7 922 of
+24 521 and on package C 6 633 of 29 936. Later flows are empty partial flows
+with `ParentMemory`. Small files such as `ISCC.exe` (3 632 flows) are almost
+entirely covered.
+
+This is the current contract, not a bug. Consumers that walk a whole binary
+(calls, fingerprints, interprocedural analysis) must split the work into
+several parent budgets or wait for the proposed pool model, in which the CFG
+reserves its total live quota from the parent once and accounts temporary and
+retained memory inside that pool, so the parent charge follows peak live memory
+instead of every construction.
 
 ### Cache
 
 `FlowKey` contains the full `ImageId`, the start VA and the complete
 `FlowOptions`, not a hash of the options. `ImageId` comes from `PeView` and must
 match `CodeIndex::image_id()` and `ImportTable::image_id()`. A mismatch is an
-error, never a cache hit. The cache is LRU by both entry count and live bytes.
+error, never a cache hit.
 
-A `Complete` flow is reusable. Partial flows built under a failed quota are
-returned through the scratch slot and are not inserted in the cache. Eviction
-does not try to finish a partial flow in place. The reference returned by
-`FlowCache::get` borrows the cache, so a consumer cannot retain a flow across
-eviction. On eviction only live bytes drop. Counters record hits, misses,
-evictions, reconstructions and uncached results, including flows that exceeded
-the single flow limit.
+`ImageId` is a 128-bit non-cryptographic digest of the file bytes (two 64-bit
+FNV-style lanes). It separates images analyzed in one process by accident, and
+identical bytes always share an identity, which is correct because they produce
+identical flows. It does not resist an adversary who crafts two different files
+with the same digest and analyzes both with one cache. That case is outside the
+threat model of a session-local cache.
+
+The cache keeps at most 32 complete flows in one vector ordered from least to
+most recently used, plus the keys of the last 128 evicted flows. Both vectors
+are allocated once, with exactly those capacities, the first time they are
+needed, and the charge equals their real capacity. They never grow afterwards,
+so a full cache that evicts to make room is never charged again for growth.
+Administrative bytes are released when the cache is cleared or dropped.
+
+A query charges its lookup and LRU work before it runs. If that charge fails,
+the query returns an empty partial flow with the exhausted resource through the
+scratch slot, and a stored flow and its LRU position stay unchanged. A
+`Complete` flow is reusable. Partial flows are returned through the scratch slot
+and are not inserted. Eviction does not try to finish a partial flow in place.
+The reference returned by `FlowCache::get` borrows the cache, so a consumer
+cannot retain a flow across eviction. Counters record hits, misses, evictions,
+reconstructions, uncached results and refused queries.
 
 A cache binds to the first `CfgBudget` session that uses it. Queries and clear
 from another budget return `SessionMismatch` without touching entries or
 accounting. Dropping the cache without calling clear releases its entries,
-scratch and administrative capacity in the bound session. `HashMap` and
-`VecDeque` capacity is charged before growth and released only when the cache
-shrinks or is cleared or dropped. Administrative bytes use the real
-`size_of::<FlowKey>()` and `size_of::<Flow>()` plus conservative hashbrown and
-queue-slot overhead, with cumulative growth charged before the operation. The
-32-entry and memory limits are both rechecked after eviction attempts, so a
-failed eviction charge never allows an extra entry to be inserted. Eviction work and LRU updates are charged
-before they run. The reconstruction history is reserved before the key is
-pushed and skips the entry if the reservation fails.
+scratch and administrative capacity in the bound session. The 32-entry and
+memory limits are both rechecked after eviction attempts, so a failed eviction
+charge never allows an extra entry to be inserted.
 
-The cache keeps the last 128 evicted keys to classify a miss as a reconstruction.
-A miss for a key older than that window is counted as an initial build. The
-re-decode quota is therefore not an absolute bound on all rebuild work. The
-session work quota is the absolute bound, and the re-decode quota bounds the
-reconstructions inside the window plus boundary and semantic redecoding. The
-history size stays fixed.
+### Re-decoding and amplification
+
+A miss for a key among the last 128 evicted keys is a reconstruction and is
+charged to the `redecode_work` quota as well as to the session and flow quotas.
+A miss for an older key counts as an initial build. There is no limit expressed
+as a ratio of re-decoded to decoded work. The effective bounds are absolute.
+`session_work` caps all CFG work of the session (at most 256 Mi units, and never
+more than the parent's remaining work), `flow_work` caps each flow (8 Mi units),
+and `redecode_work` (half the session quota, at most 32 Mi units) caps
+reconstructions inside the window. A consumer that alternates over more than 32
+flows pays full construction for each miss until one of these quotas stops it.
+`BoundaryQuery` and `SemanticRedecode` are reserved work kinds for later stages,
+and `PartialReason::CacheThrash` is not produced yet.
 
 ### Boundaries and evidence
 
-The pending queue is ordered by address, so decoding always processes the lowest
-pending target. A new instruction is rejected when its start lies inside a
-decoded instruction or when its extent would overlap a decoded instruction at a
-higher address. The lower start address wins deterministically, a rejected target
-becomes an `InsideInstruction` unresolved reference, and blocks are built from
-the resolved instruction set only. The same resolution is also applied as a
-safety pass over the sorted candidates. A branch to a decoded instruction
-boundary splits the block, and blocks are never emitted with overlapping ranges.
-Blocks end at branch targets, after conditional or unconditional transfers and
-after terminators. Interrupt, exception and indirect-branch instructions end the
-flow without a fallthrough. A far branch is recorded as `FarBranch` without
-following a target. A conditional branch with an invalid target still
-records its valid fallthrough.
+Construction has two phases. Exploration decodes every candidate address
+reachable from the entry through fallthroughs and followed branch targets. Each
+address is decoded on its own, so the explored set does not depend on the queue
+order unless a quota stops exploration. A failed decode (invalid bytes, or an
+instruction that crosses the span or section end) ends only the path that
+reached it.
+
+Resolution then chooses the instructions of the flow. When two reachable
+candidates overlap, the lower start wins and the higher one is rejected, unless
+the lower one is reachable only through the higher one, in which case the lower
+one is rejected. Reachability is recomputed after each rejection, so targets,
+calls and references that depended only on a rejected candidate disappear with
+it. Conflicts are settled one at a time in address order. A rejected candidate
+that is reached again without being covered by a kept instruction is restored,
+for at most 16 repair rounds. Blocks, edges, calls and unresolved references are
+derived only from the kept instructions, and every reference starts at a kept
+instruction inside a kept block. The result does not depend on discovery order
+when no quota stops construction.
+
+A branch to a kept instruction boundary splits the block, and blocks are never
+emitted with overlapping ranges. Blocks end at branch targets, after conditional
+or unconditional transfers and after terminators. Interrupt, exception and
+indirect-branch instructions end the flow without a fallthrough. A far branch is
+recorded as `FarBranch` without following a target.
+
+Every required successor of a block end is either an edge or an unresolved
+reference of that site. `OutsideSpan` marks a successor beyond the span or
+section, `InvalidInstruction` a successor that does not decode, `InsideInstruction`
+a successor inside a kept instruction, `Overlap` a successor rejected because it
+covers a kept instruction it depends on, and `Deferred` a successor that a quota
+left undecoded (including the fallthrough of a call).
 
 Only strong metadata (exports with function names, published methods and VMT
-slots) marks a transfer as an exit to another function. `DIRECT_CALL`,
-`PROLOGUE`, `SECTION_START` and `EXPORT_UNKNOWN` are not promoted and do not stop
-a flow. `ExportKind::Data` never becomes a function start. An exit to a separate
-function is recorded as `TargetFunction` without making the flow partial. A
-target equal to the flow entry is never treated as an exit.
+slots) marks a transfer as an exit to another function. The check runs before
+the span limit, so a jump to a strong start before or after the entry is the
+same `TargetFunction` exit. This records the metadata, not proof that the target
+is an independent function. `DIRECT_CALL`, `PROLOGUE`, `SECTION_START` and
+`EXPORT_UNKNOWN` are not promoted and do not stop a flow, and a backward jump to
+such a start stays `OutsideSpan` and partial. It is never presumed to be a tail
+call. `ExportKind::Data` never becomes a function start. A target equal to the
+flow entry is never treated as an exit.
 
-A call reference is created only from an instruction reached by a valid decoded
-sequence. Each entry keeps its own site, optional target and classification
-(`Local`, `ImportUnambiguous`, `ImportAmbiguous` or `Unresolved`). Two calls to
-the same target remain two references. Calls do not expand the target flow. A
-raw `E8` byte inside another instruction or in data does not create a reference.
-A direct call whose target equals an import slot address is a local call to
-that address, not proof of a call to the imported function. An indirect call is
-resolved only when its operand is a 32-bit absolute memory slot without base,
-index or segment prefix. The slot is looked up with both `slot_at` and
-`by_slot`, so unambiguous and ambiguous import slots stay distinct. Other
-indirect calls remain unresolved with an explicit reason.
-Indirect branches record an unresolved `IndirectBranch` reference and do not make
-the intraprocedural flow partial. `Near16` keeps the effective 16-bit target
-produced by the decoder and is rejected only when that value does not map into
-the image.
+A fallthrough is not a transfer and does not consult function metadata. Code
+that falls into a following strong start (for example after a call that does
+not return) continues inline and can stay complete. None of the 20 303 metadata
+flows sampled from six real Delphi binaries does this.
+
+A call reference is created only from a kept instruction. Each entry keeps its
+own site, optional target and classification (`Local`, `ImportUnambiguous`,
+`ImportAmbiguous` or `Unresolved`). Two calls to the same target remain two
+references. Calls do not expand the target flow. A raw `E8` byte inside another
+instruction or in data does not create a reference. A direct call whose target
+equals an import slot address is a local call to that address, not proof of a
+call to the imported function. An indirect call is resolved only when its
+operand is a 32-bit absolute memory slot without base, index or segment prefix.
+The slot is looked up with both `slot_at` and `by_slot`, so unambiguous and
+ambiguous import slots stay distinct. Other indirect calls remain unresolved with
+an explicit reason. Indirect branches record an unresolved `IndirectBranch`
+reference and do not make the intraprocedural flow partial. `Near16` keeps the
+effective 16-bit target produced by the decoder and is rejected only when that
+value does not map into the image.
 
 ### States
 
@@ -476,14 +546,17 @@ tables and the final `stack_pointer_increment` model are not implemented, so a
 flow that reaches only ordinary code is still complete. An unresolved indirect
 call or indirect branch does not make the intraprocedural flow incomplete.
 
-`Partial` carries a reason, either a resource (`Span`, `Instructions`, `Blocks`,
-`Edges`, `SessionWork`, `FlowWork`, `LiveMemory`, `CacheMemory`, `SingleFlow` or
-`Redecode`), an invalid instruction, a structural conflict or an unresolved
-target. A flow can also be partial because of `InvalidInstruction`, with valid
-prefix blocks preserved. `Failed` is reserved for an invalid start, image
-mismatch or internal inconsistency. `SessionMismatch` rejects a cache bound to a
-different budget session. Invalid instructions, overlaps and quotas
-stay distinct, and a quota failure never surfaces as a fatal `Error::Limit`.
+`Partial` carries a reason, either a resource or a structural cause. Resources
+keep the CFG's own quotas apart from the parent's. `SessionWork`, `FlowWork`,
+`Redecode`, `TempMemory`, `RetainedMemory`, `LiveMemory` (total live),
+`SingleFlow`, `Span`, `Instructions`, `Blocks` and `Edges` belong to the CFG, and
+`ParentWork` and `ParentMemory` mean that the parent `Budget` refused a charge.
+Structural causes are `InvalidInstruction`, `StructuralConflict` and
+`UnresolvedTarget`. The first decoding stop wins, then structural causes in
+address order. `Failed` is reserved for an invalid start, image mismatch or
+internal inconsistency. `SessionMismatch` rejects a cache bound to a different
+budget session. A quota failure never surfaces as an error. It becomes a partial
+flow, also for a cache query.
 
 ### Measurements
 
@@ -495,11 +568,10 @@ cargo run --release --example cfg_probe -- alternate FILE 40 4
 cargo run --release --example cfg_probe -- dump FILE 0xSTART,0xSTART
 ```
 
-On package B, 200 metadata flows took 11.8 ms, 23 832 instructions,
-1 302 blocks, 21.4 KiB for the largest flow, 542 KiB peak live memory and 4.2 MiB
-cumulative allocations. package A took 3.5 ms, 7 402 instructions,
-5.1 KiB largest flow, 376 KiB peak and 2.3 MiB cumulative. All 400 metadata flows
-were complete. Alternating over 40 flows with a 32-entry cache produces only
-misses, 120 reconstructions in 160 queries and about 2.4 times the work of
-distinct builds, far below the re-decode quota. These caps are initial values to
-be validated on wider corpora, not proven ceilings.
+On package B, 200 metadata flows took 10.1 ms, 328 KiB peak live
+memory and 2.9 MiB cumulative allocations. package A took 3.4 ms,
+82 KiB peak and 0.9 MiB cumulative. All 400 flows were complete. Alternating over
+2 000 flows for five rounds with a 32-entry cache keeps retained memory between
+17 and 30 KiB at the end, against 4.9 to 17.5 MiB before the administrative
+charge was fixed. These caps are initial values to be validated on wider
+corpora, not proven ceilings.
