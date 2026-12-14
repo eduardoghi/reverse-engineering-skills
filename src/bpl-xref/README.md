@@ -166,6 +166,30 @@ corpus matches, with documented formatting differences. Capstone prints
 while the renderer keeps the signed value, and it hides the implicit `xlatb`
 memory operand that the IR retains.
 
+## Code index
+
+`CodeIndex` builds one ordered start index per image from the export table,
+published method entries, virtual method slots, direct call targets and Delphi
+prologue bytes. It reuses the parsed `ExportTable` and `ClassIndex` and does not
+duplicate their parsers.
+
+Every start keeps an evidence mask. Exported and published-method starts are
+metadata evidence. VMT slots, direct calls and prologues are candidates. A call
+target found in raw bytes does not prove that the address is an instruction
+start, and a boundary match does not prove that it is a function. The `boundary`
+helper checks four-byte alignment and the same previous-byte patterns used by
+the Python implementation, but remains a heuristic.
+
+The index records export and relocation table states, published-method table
+states, virtual classes without a known end, truncated or unreadable executable
+sections and counts of rejected call and prologue candidates. Queries use binary
+search over one sorted vector. Aliases keep separate export records but merge
+into one start with all evidence bits.
+
+Starts are collected in a budgeted hash table and sorted once. The index charges
+memory, per-candidate work, collection growth, comparisons and sorting. No CFG,
+block recovery, exception handler or jump-table logic is part of this stage.
+
 ## VMT and RTTI
 
 `vmt` finds Delphi classes through the `vmtSelfPtr` self pointer in both supported
