@@ -45,6 +45,27 @@ const FINISH_WORK_PER_INSTRUCTION: u64 = 96;
 const FINISH_TEMP_PER_INSTRUCTION: u64 = 256;
 const SINGLE_FLOW_PER_INSTRUCTION: u64 = 12;
 
+/// Recovery rounds of structural recognition (jump tables) per flow.
+pub const MAX_RECOVERY_ROUNDS: u32 = 16;
+/// Largest jump table accepted, in entries. It is an initial value to
+/// validate on wider corpora, not evidence that a table is genuine.
+pub const MAX_TABLE_ENTRIES: u32 = 4_096;
+/// Longest chain of kept instructions between a bound check and its jump.
+pub const MAX_BOUND_CHAIN: u32 = 32;
+/// Recognizer scan, per kept instruction and round.
+const STRUCTURE_SCAN_WORK: u64 = 1;
+/// Reading and validating one table entry (bytes, relocation, code class).
+const TABLE_ENTRY_WORK: u64 = 4;
+/// Reading one index-table byte costs one unit per this many bytes.
+const INDEX_BYTES_PER_WORK: u64 = 16;
+/// Comparing one structure between consecutive rounds.
+const STATE_COMPARE_WORK: u64 = 1;
+/// Finish work kept aside per recognized table and per table target.
+const FINISH_WORK_PER_TABLE: u64 = 64;
+/// Finish bytes kept aside per recognized table and per table target.
+const FINISH_TEMP_PER_TABLE: u64 = 128;
+const FINISH_TEMP_PER_TABLE_TARGET: u64 = 32;
+
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct FlowOptions {
     pub max_span: u32,
@@ -67,6 +88,13 @@ impl Default for FlowOptions {
             include_exceptions: false,
             include_jump_tables: false,
         }
+    }
+}
+
+impl FlowOptions {
+    /// Whether structural recovery rounds run for this flow.
+    pub(crate) fn recovers_structures(&self) -> bool {
+        self.include_jump_tables
     }
 }
 
@@ -109,6 +137,13 @@ pub struct FlowMetrics {
     pub construction_work: u64,
     pub overlap_conflicts: u32,
     pub unresolved_targets: u32,
+    /// Kept `jmp [index*4+disp32]` sites, counted with or without
+    /// `include_jump_tables`, so a complete flow shows what its scope left out.
+    pub table_sites: u32,
+    /// Jump tables that contribute edges to the flow.
+    pub jump_tables: u32,
+    /// Recovery rounds run, 0 when structural recovery is off.
+    pub recovery_rounds: u32,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -168,6 +203,28 @@ pub enum UnresolvedReason {
     FarBranch,
     Deferred,
     Malformed,
+    /// A `jmp [index*4+disp32]` without a bound check that dominates it.
+    JumpTableNoBound,
+    /// The bound depends on a junction, a signed or reversed comparison, a
+    /// transformed selector, an unsupported mask or a narrow comparison.
+    JumpTableAmbiguousBound,
+    /// The table is not wholly in file-backed bytes of the jump's section.
+    JumpTableUnbacked,
+    /// The table extends past its file-backed region.
+    JumpTableTruncated,
+    /// The image has relocations, but the table address or an entry is not
+    /// relocated, or the relocation directory is damaged.
+    JumpTableUnrelocated,
+    /// An entry points outside executable code, at a failed decode, inside a
+    /// kept instruction or inside table data.
+    JumpTableTargetInvalid,
+    /// The bound exceeds `MAX_TABLE_ENTRIES`.
+    JumpTableTooLarge,
+    /// The table bytes conflict with kept instructions, with the jump's own
+    /// bound chain or with another table.
+    JumpTableOverlap,
+    /// A structure that recovery rounds did not settle within their limit.
+    StructureUnsettled,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -188,6 +245,39 @@ pub const EDGE_NEXT: u8 = 1;
 pub const EDGE_UNCONDITIONAL: u8 = 2;
 pub const EDGE_CONDITIONAL_TRUE: u8 = 3;
 pub const EDGE_CONDITIONAL_FALSE: u8 = 4;
+/// From a jump-table site to one distinct case target.
+pub const EDGE_TABLE_CASE: u8 = 5;
+
+/// Kind of table data inside an executable section.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum DataKind {
+    AddressTable,
+    IndexTable,
+}
+
+/// Bytes of a confirmed table. Instructions never overlap them.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct DataRange {
+    pub start_rva: u32,
+    pub len: u32,
+    pub kind: DataKind,
+}
+
+/// Descriptor of a confirmed jump table. The value-to-target map is not
+/// stored; it is read again from the image when a consumer needs it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct JumpTable {
+    pub site_rva: u32,
+    pub table_rva: u32,
+    /// Index (byte) table of a two-level table, 0 when there is none.
+    pub index_table_rva: u32,
+    /// Selector values covered by the bound, `0..bound`.
+    pub bound: u32,
+    /// Entries of the address table.
+    pub entries: u32,
+    /// Target of the bound check, 0 for a mask bound.
+    pub default_rva: u32,
+}
 
 #[derive(Debug)]
 pub struct Flow {
@@ -198,6 +288,10 @@ pub struct Flow {
     pub calls: Vec<CallRef>,
     pub unresolved: Vec<UnresolvedEdge>,
     block_index: Vec<u32>,
+    /// Confirmed jump tables, ordered by site.
+    pub jump_tables: Vec<JumpTable>,
+    /// Table bytes of `jump_tables`, ordered by start.
+    pub data_ranges: Vec<DataRange>,
     pub live_bytes: u64,
     pub metrics: FlowMetrics,
 }
@@ -223,6 +317,8 @@ impl Flow {
             calls: Vec::new(),
             unresolved: Vec::new(),
             block_index: Vec::new(),
+            jump_tables: Vec::new(),
+            data_ranges: Vec::new(),
             live_bytes: 0,
             metrics: FlowMetrics::default(),
         }

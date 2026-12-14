@@ -21,6 +21,11 @@ use crate::x86::{
 };
 use crate::{PeView, Rva, Va};
 
+mod tables;
+
+pub(crate) use tables::RelocationIndex;
+use tables::{TableSet, table_form};
+
 const STRONG_TRANSFER_EVIDENCE: u8 =
     StartEvidence::EXPORT | StartEvidence::PUBLISHED_METHOD | StartEvidence::VMT_SLOT;
 
@@ -42,11 +47,14 @@ struct Decoded {
     len: u8,
     flow: FlowControl,
     condition: ConditionCode,
-    /// Direct branch target, or call target for calls.
+    /// Direct branch target, call target for calls, or table displacement
+    /// of a `jmp [index*4+disp32]`.
     target: Option<u32>,
     /// Why a branch target is not followed, or why a call is unresolved.
     issue: Option<UnresolvedReason>,
     call: CallClass,
+    /// Index register of a `jmp [index*4+disp32]`, `Register::None` otherwise.
+    table_index: Register,
 }
 
 impl Decoded {
@@ -85,6 +93,11 @@ impl Decoded {
             self.followed_branch(),
             (self.falls_through() && next < end_rva).then_some(next),
         ]
+    }
+
+    fn table(&self) -> Option<tables::TableForm> {
+        (self.table_index != Register::None)
+            .then(|| tables::TableForm::new(self.table_index, self.target.unwrap_or(0)))
     }
 
     fn call_kind(&self) -> Option<CallKind> {
@@ -126,6 +139,17 @@ struct Builder<'a, 'b, 'c> {
     temp_bytes: u64,
     finish_work: u64,
     finish_temp: u64,
+    /// Structures of the settled recovery state.
+    tables: TableSet,
+    /// Finish work and bytes kept aside for the tables of the current state.
+    table_finish: (u64, u64),
+    /// Recovery did not settle every recognized structure.
+    unsettled: bool,
+    /// Recovery already applied the final resolution.
+    resolved: bool,
+    /// Exploration started from a structure target, so the explored set may
+    /// hold candidates that only an abandoned structure reaches.
+    structural_roots: bool,
     #[cfg(test)]
     reverse_pending: bool,
     budget: &'b mut CfgBudget<'c>,
@@ -186,7 +210,11 @@ pub(crate) fn build_flow_accounted<'a, 'b, 'c>(
         }
     };
     let work_before = builder.budget.session_work();
-    builder.decode(&mut decoder, decode_kind);
+    if options.recovers_structures() {
+        builder.recover_structures(&mut decoder, decode_kind);
+    } else {
+        builder.decode(&mut decoder, decode_kind);
+    }
     builder.budget.return_factory(decoder.into_factory());
     let decode_work = builder.budget.session_work().saturating_sub(work_before);
     match build_kind {
@@ -223,6 +251,11 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
             temp_bytes: 0,
             finish_work: 0,
             finish_temp: 0,
+            tables: TableSet::default(),
+            table_finish: (0, 0),
+            unsettled: false,
+            resolved: false,
+            structural_roots: false,
             #[cfg(test)]
             reverse_pending: false,
             budget,
@@ -249,6 +282,13 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
         let bytes = bytes.min(self.temp_bytes);
         self.budget.release_temp(bytes);
         self.temp_bytes -= bytes;
+    }
+
+    fn sync_finish_reserve(&mut self) {
+        self.budget.set_finish_reserve(
+            self.finish_work.saturating_add(self.table_finish.0),
+            self.finish_temp.saturating_add(self.table_finish.1),
+        );
     }
 
     fn enqueue(&mut self, target: u32) {
@@ -329,6 +369,20 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
                 let issue = issue.or_else(|| target.and_then(|target| self.branch_issue(target)));
                 (target, issue, CallClass::None)
             }
+            FlowControl::IndirectBranch => match table_form(instruction) {
+                Some(form) => {
+                    return Decoded {
+                        len: instruction.len,
+                        flow: instruction.flow,
+                        condition: instruction.condition,
+                        target: Some(form.disp()),
+                        issue: None,
+                        call: CallClass::None,
+                        table_index: form.index(),
+                    };
+                }
+                None => (None, None, CallClass::None),
+            },
             _ => (None, None, CallClass::None),
         };
         Decoded {
@@ -338,6 +392,7 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
             target,
             issue,
             call,
+            table_index: Register::None,
         }
     }
 
@@ -368,13 +423,10 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
             let previous = (self.finish_work, self.finish_temp);
             self.finish_work = self.finish_work.saturating_add(FINISH_WORK_PER_INSTRUCTION);
             self.finish_temp = self.finish_temp.saturating_add(FINISH_TEMP_PER_INSTRUCTION);
-            self.budget
-                .set_finish_reserve(self.finish_work, self.finish_temp);
+            self.sync_finish_reserve();
             let restore = |builder: &mut Self| {
                 (builder.finish_work, builder.finish_temp) = previous;
-                builder
-                    .budget
-                    .set_finish_reserve(builder.finish_work, builder.finish_temp);
+                builder.sync_finish_reserve();
             };
             if let Err(stop) = self.budget.ensure_decode_budget(kind) {
                 restore(self);
@@ -474,6 +526,7 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
             records: &records,
             end_rva: self.end_rva,
             start: keys.binary_search(&self.start_rva).ok(),
+            structural: &[],
         };
         let mut excluded = vec![false; count];
         let mut reach = vec![false; count];
@@ -626,8 +679,14 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
             Some(reason) => FlowStatus::Partial(reason),
             None => FlowStatus::Complete,
         };
-        if let Err(stop) = self.resolve_overlaps() {
+        if let Err(stop) = self.resolve_final() {
             return self.empty_result(key, resource_reason(stop));
+        }
+        if self.unsettled {
+            mark_partial(
+                &mut status,
+                PartialReason::Resource(CfgResource::RecoveryRounds),
+            );
         }
 
         // Leaders are derived directly from the resolved, ordered map.
@@ -663,6 +722,19 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
                 && self.decoded.contains_key(&target)
             {
                 add_leader(target, &mut leaders, &mut leaders_bytes);
+            }
+            if decoded.table().is_some() {
+                self.metrics.table_sites = self.metrics.table_sites.saturating_add(1);
+            }
+            if decoded.table().is_some()
+                && let Some(record) = self.tables.record(start)
+                && record.reason.is_none()
+            {
+                for &target in self.tables.targets(record) {
+                    if self.decoded.contains_key(&target) {
+                        add_leader(target, &mut leaders, &mut leaders_bytes);
+                    }
+                }
             }
             if !decoded.falls_through() || decoded.flow == FlowControl::ConditionalBranch {
                 let next = decoded.end(start);
@@ -779,15 +851,21 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
                     }
                 }
                 if decoded.flow == FlowControl::IndirectBranch {
-                    let edge = UnresolvedEdge {
-                        site_rva: site,
-                        target_rva: 0,
-                        target_known: false,
-                        reason: UnresolvedReason::IndirectBranch,
-                    };
-                    if let Err(stop) = self.push_unresolved(&mut unresolved, edge) {
-                        edge_failure = Some(resource_reason(stop));
-                        break 'blocks;
+                    let reason = self.indirect_reason(site, &decoded);
+                    if let Some((reason, partial)) = reason {
+                        let edge = UnresolvedEdge {
+                            site_rva: site,
+                            target_rva: 0,
+                            target_known: false,
+                            reason,
+                        };
+                        if let Err(stop) = self.push_unresolved(&mut unresolved, edge) {
+                            edge_failure = Some(resource_reason(stop));
+                            break 'blocks;
+                        }
+                        if let Some(partial) = partial {
+                            mark_partial(&mut status, partial);
+                        }
                     }
                 }
             }
@@ -885,23 +963,62 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
                 mark_partial(&mut status, partial);
             }
             let local_edges = &local_edges[..local_edge_count];
-            if out_edges.len().saturating_add(local_edges.len()) > self.options.max_edges as usize {
+            let table_targets = self.table_targets(last_start, &last);
+            let mut table_edges = 0usize;
+            for position in table_targets.clone() {
+                let target = self.tables.targets[position];
+                if block_index.binary_search(&target).is_ok() {
+                    table_edges += 1;
+                    continue;
+                }
+                let (reason, partial) = self.missing_successor(target);
+                let edge = UnresolvedEdge {
+                    site_rva: last_start,
+                    target_rva: target,
+                    target_known: true,
+                    reason,
+                };
+                if let Err(stop) = self.push_unresolved(&mut unresolved, edge) {
+                    edge_failure = Some(resource_reason(stop));
+                    break 'blocks;
+                }
+                mark_partial(&mut status, partial);
+            }
+            let all_edges = local_edges.len().saturating_add(table_edges);
+            if out_edges.len().saturating_add(all_edges) > self.options.max_edges as usize {
                 edge_failure = Some(PartialReason::Resource(CfgResource::Edges));
                 break;
             }
-            let edge_work = EDGE_WORK.saturating_mul(local_edges.len() as u64);
+            let edge_work = EDGE_WORK.saturating_mul(all_edges as u64);
             if let Err(stop) = self.budget.charge_work(edge_work, WorkKind::Construction) {
                 edge_failure = Some(resource_reason(stop));
                 break;
             }
-            let (Ok(edge_first), Ok(edge_count)) = (
-                u32::try_from(out_edges.len()),
-                u16::try_from(local_edges.len()),
-            ) else {
+            let (Ok(edge_first), Ok(edge_count)) =
+                (u32::try_from(out_edges.len()), u16::try_from(all_edges))
+            else {
                 edge_failure = Some(PartialReason::StructuralConflict);
                 break;
             };
             for edge in local_edges.iter().copied() {
+                if let Err(stop) =
+                    push_accounted(&mut out_edges, edge, self.budget, &mut self.temp_bytes)
+                {
+                    edge_failure = Some(resource_reason(stop));
+                    break 'blocks;
+                }
+            }
+            for position in table_targets {
+                let target = self.tables.targets[position];
+                if block_index.binary_search(&target).is_err() {
+                    continue;
+                }
+                let edge = Edge {
+                    target_rva: target,
+                    kind: EDGE_TABLE_CASE,
+                    condition: 0,
+                    flags: 0,
+                };
                 if let Err(stop) =
                     push_accounted(&mut out_edges, edge, self.budget, &mut self.temp_bytes)
                 {
@@ -956,6 +1073,13 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
             mark_partial(&mut status, PartialReason::Resource(CfgResource::Blocks));
         }
 
+        let (jump_tables, data_ranges) = match self.table_descriptors(&blocks, &block_index) {
+            Ok(descriptors) => descriptors,
+            Err(stop) => {
+                drop((blocks, block_index, out_edges, calls, unresolved));
+                return self.empty_result(key, resource_reason(stop));
+            }
+        };
         let mut flow = Flow {
             key,
             status,
@@ -964,6 +1088,8 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
             calls,
             unresolved,
             block_index,
+            jump_tables,
+            data_ranges,
             live_bytes: 0,
             metrics: self.metrics,
         };
@@ -995,6 +1121,7 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
             .sum();
         flow.metrics.decoded_bytes = flow.blocks.iter().map(|block| u32::from(block.len)).sum();
         flow.metrics.unresolved_targets = u32::try_from(flow.unresolved.len()).unwrap_or(u32::MAX);
+        flow.metrics.jump_tables = u32::try_from(flow.jump_tables.len()).unwrap_or(u32::MAX);
         flow.metrics.construction_work = self
             .budget
             .stats()
@@ -1004,8 +1131,134 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
         self.decoded = BTreeMap::new();
         self.failed = BTreeMap::new();
         self.rejected = BTreeSet::new();
+        self.tables = TableSet::default();
         self.temp_release(self.temp_bytes);
         flow
+    }
+
+    /// Final resolution, unless recovery already applied it. While exploration
+    /// started only from the entry, it is the resolution without structures.
+    /// Otherwise the explored set may hold candidates reached only through
+    /// structures that did not settle, so reachability is always computed.
+    fn resolve_final(&mut self) -> Result<(), CfgStop> {
+        if self.resolved {
+            return Ok(());
+        }
+        if !self.structural_roots {
+            return self.resolve_overlaps();
+        }
+        let structure = self.structure(&TableSet::default())?;
+        let resolution = self.resolve_kept(&structure);
+        self.release_structure(structure);
+        self.apply_resolution(resolution?)
+    }
+
+    /// Why a kept indirect jump has no successor, and the flow status it
+    /// implies. A confirmed table returns `None`.
+    fn indirect_reason(
+        &self,
+        site: u32,
+        decoded: &Decoded,
+    ) -> Option<(UnresolvedReason, Option<PartialReason>)> {
+        if decoded.table().is_none() || !self.options.recovers_structures() {
+            return Some((UnresolvedReason::IndirectBranch, None));
+        }
+        match self.tables.record(site) {
+            Some(record) => match record.reason {
+                None => None,
+                Some(UnresolvedReason::JumpTableOverlap) => Some((
+                    UnresolvedReason::JumpTableOverlap,
+                    Some(PartialReason::StructuralConflict),
+                )),
+                Some(reason) => Some((reason, Some(PartialReason::UnresolvedTarget))),
+            },
+            None if self.unsettled => Some((
+                UnresolvedReason::StructureUnsettled,
+                Some(PartialReason::Resource(CfgResource::RecoveryRounds)),
+            )),
+            None => Some((
+                UnresolvedReason::IndirectBranch,
+                Some(self.stop.unwrap_or(PartialReason::UnresolvedTarget)),
+            )),
+        }
+    }
+
+    /// Positions of the table targets of `site` in `self.tables.targets`.
+    fn table_targets(&self, site: u32, decoded: &Decoded) -> std::ops::Range<usize> {
+        if decoded.flow != FlowControl::IndirectBranch || decoded.table().is_none() {
+            return 0..0;
+        }
+        match self.tables.record(site) {
+            Some(record) if record.reason.is_none() => {
+                let first = record.first as usize;
+                first..first + record.count as usize
+            }
+            _ => 0..0,
+        }
+    }
+
+    /// Descriptors and table bytes of the confirmed tables whose site
+    /// survived normalization. A table shared by several sites has one range,
+    /// with the largest extent.
+    fn table_descriptors(
+        &mut self,
+        blocks: &[BasicBlock],
+        block_index: &[u32],
+    ) -> Result<(Vec<JumpTable>, Vec<DataRange>), CfgStop> {
+        let mut jump_tables = Vec::new();
+        let mut data_ranges: Vec<DataRange> = Vec::new();
+        let records: Vec<_> = self.tables.active().copied().collect();
+        for record in records {
+            let site = record.site;
+            let kept = self.decoded.contains_key(&site)
+                && site_in_block(block_index, site).is_some_and(|index| {
+                    let block = blocks[index];
+                    site < block.start_rva + u32::from(block.len)
+                });
+            if !kept {
+                continue;
+            }
+            let table = JumpTable {
+                site_rva: site,
+                table_rva: record.table_rva,
+                index_table_rva: record.index_rva,
+                bound: record.bound,
+                entries: record.entries,
+                default_rva: record.default_rva,
+            };
+            push_accounted(&mut jump_tables, table, self.budget, &mut self.temp_bytes)?;
+            let mut ranges = [
+                (
+                    record.table_rva,
+                    record.entries.saturating_mul(4),
+                    DataKind::AddressTable,
+                ),
+                (record.index_rva, record.bound, DataKind::IndexTable),
+            ];
+            if record.index_rva == 0 {
+                ranges[1].1 = 0;
+            }
+            for (start_rva, len, kind) in ranges {
+                if len == 0 {
+                    continue;
+                }
+                if let Some(existing) = data_ranges
+                    .iter_mut()
+                    .find(|range| range.start_rva == start_rva && range.kind == kind)
+                {
+                    existing.len = existing.len.max(len);
+                    continue;
+                }
+                let range = DataRange {
+                    start_rva,
+                    len,
+                    kind,
+                };
+                push_accounted(&mut data_ranges, range, self.budget, &mut self.temp_bytes)?;
+            }
+        }
+        data_ranges.sort_unstable_by_key(|range| (range.start_rva, range.kind as u8));
+        Ok((jump_tables, data_ranges))
     }
 
     fn push_block(
@@ -1070,14 +1323,23 @@ struct CandidateGraph<'a> {
     records: &'a [Decoded],
     end_rva: u32,
     start: Option<usize>,
+    /// Structural successors `(site, target)` of the current state, sorted.
+    structural: &'a [(u32, u32)],
 }
 
 impl CandidateGraph<'_> {
-    fn successors(&self, index: usize) -> impl Iterator<Item = u32> {
+    fn successors(&self, index: usize) -> impl Iterator<Item = u32> + '_ {
+        let site = self.keys[index];
+        let first = self.structural.partition_point(|&(from, _)| from < site);
+        let structural = self.structural[first..]
+            .iter()
+            .take_while(move |&&(from, _)| from == site)
+            .map(|&(_, target)| target);
         self.records[index]
-            .successors(self.keys[index], self.end_rva)
+            .successors(site, self.end_rva)
             .into_iter()
             .flatten()
+            .chain(structural)
     }
 
     /// Marks the candidates reachable from the entry without passing through
@@ -1164,6 +1426,8 @@ fn flow_retained_bytes(flow: &Flow) -> u64 {
         + flow.calls.capacity() as u64 * size_of::<CallRef>() as u64
         + flow.unresolved.capacity() as u64 * size_of::<UnresolvedEdge>() as u64
         + flow.block_index.capacity() as u64 * size_of::<u32>() as u64
+        + flow.jump_tables.capacity() as u64 * size_of::<JumpTable>() as u64
+        + flow.data_ranges.capacity() as u64 * size_of::<DataRange>() as u64
 }
 
 fn block_index_find(block_index: &[u32], target: u32) -> Option<usize> {
@@ -1307,6 +1571,8 @@ fn clear_to_empty_vectors(flow: &mut Flow) {
     flow.calls = Vec::new();
     flow.unresolved = Vec::new();
     flow.block_index = Vec::new();
+    flow.jump_tables = Vec::new();
+    flow.data_ranges = Vec::new();
 }
 
 /// Empties a finished flow. Its status becomes the reason that emptied it.
@@ -1515,6 +1781,7 @@ mod tests {
                     target: None,
                     issue: None,
                     call: CallClass::None,
+                    table_index: Register::None,
                 },
             ),
             (
@@ -1526,6 +1793,7 @@ mod tests {
                     target: None,
                     issue: None,
                     call: CallClass::None,
+                    table_index: Register::None,
                 },
             ),
             (
@@ -1537,6 +1805,7 @@ mod tests {
                     target: None,
                     issue: None,
                     call: CallClass::None,
+                    table_index: Register::None,
                 },
             ),
             (
@@ -1548,6 +1817,7 @@ mod tests {
                     target: None,
                     issue: None,
                     call: CallClass::None,
+                    table_index: Register::None,
                 },
             ),
         ]);
@@ -1644,6 +1914,7 @@ mod tests {
                 target: None,
                 issue: None,
                 call: CallClass::None,
+                table_index: Register::None,
             },
         )]);
         let mut blocks = vec![BasicBlock {
