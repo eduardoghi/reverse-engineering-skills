@@ -39,8 +39,8 @@ pub use rtti::{
 pub use strings::{StringReport, analyze as string_analysis};
 pub use symbols::{
     BaseRelocation, ExportKind, ExportName, ExportTable, ExportTarget, Forwarder, ForwarderTarget,
-    Highlow, HighlowEntries, Import, ImportTable, ImportTarget, Relocations, TableIssue,
-    TableState, TableStatus, classify_export_name,
+    Highlow, HighlowEntries, Import, ImportSlot, ImportTable, ImportTarget, Relocations,
+    TableIssue, TableState, TableStatus, classify_export_name,
 };
 pub use xref::{ReferenceIndex, ReferenceSource};
 

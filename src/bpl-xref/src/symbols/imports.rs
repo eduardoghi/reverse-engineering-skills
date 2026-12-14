@@ -20,8 +20,16 @@ pub struct Import<'a> {
     module: u32,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ImportSlot<'a, 'b> {
+    NotImport,
+    Unambiguous(&'a [u8], &'b Import<'a>),
+    Ambiguous,
+}
+
 pub struct ImportTable<'a> {
     image_id: ImageId,
+    width: u32,
     modules: Vec<&'a [u8]>,
     imports: Vec<Import<'a>>,
     by_slot: Vec<u32>,
@@ -32,6 +40,7 @@ impl<'a> ImportTable<'a> {
     pub fn parse(image: &PeView<'a>, budget: &mut Budget) -> Result<Self> {
         let mut result = Self {
             image_id: image.id(),
+            width: if image.kind() == PeKind::Pe32 { 4 } else { 8 },
             modules: Vec::new(),
             imports: Vec::new(),
             by_slot: Vec::new(),
@@ -95,24 +104,18 @@ impl<'a> ImportTable<'a> {
         result
             .by_slot
             .sort_unstable_by_key(|&i| result.imports[i as usize].slot);
-        let width = if image.kind() == PeKind::Pe32 { 4 } else { 8 };
-        let mut unique = Vec::new();
-        budget.allocate(&mut unique, result.by_slot.len())?;
         let mut overlap = false;
-        for &index in &result.by_slot {
-            let slot = result.imports[index as usize].slot;
-            if let Some(&previous) = unique.last()
-                && slot.0 - result.imports[previous as usize].slot.0 < width
-            {
+        for pair in result.by_slot.windows(2) {
+            let first = result.imports[pair[0] as usize].slot;
+            let second = result.imports[pair[1] as usize].slot;
+            if second.0 - first.0 < result.width {
                 overlap = true;
-                continue;
+                break;
             }
-            unique.push(index);
         }
         if overlap {
             result.status.damage(TableIssue::ImportThunk);
         }
-        result.by_slot = unique;
         result.status.finish(!result.imports.is_empty());
         Ok(result)
     }
@@ -176,13 +179,51 @@ impl<'a> ImportTable<'a> {
             .map(|entry| (self.modules[entry.module as usize], entry))
     }
 
-    pub fn by_slot(&self, slot: Rva) -> Option<(&'a [u8], &Import<'a>)> {
-        let index = self
+    fn slot_range(&self, address: Rva) -> (usize, usize) {
+        let start = address.0.saturating_sub(self.width - 1);
+        let first = self
             .by_slot
-            .binary_search_by_key(&slot, |&i| self.imports[i as usize].slot)
-            .ok()?;
-        let entry = &self.imports[self.by_slot[index] as usize];
-        Some((self.modules[entry.module as usize], entry))
+            .partition_point(|&index| self.imports[index as usize].slot.0 < start);
+        let last = self
+            .by_slot
+            .partition_point(|&index| self.imports[index as usize].slot.0 <= address.0);
+        (first, last)
+    }
+
+    /// Classifies an address as outside every import slot, unambiguously
+    /// associated with one import, or covered by more than one slot.
+    pub fn slot_at<'b>(&'b self, address: Rva) -> ImportSlot<'a, 'b> {
+        let (first, last) = self.slot_range(address);
+        match last - first {
+            0 => ImportSlot::NotImport,
+            1 => {
+                let entry = &self.imports[self.by_slot[first] as usize];
+                ImportSlot::Unambiguous(self.modules[entry.module as usize], entry)
+            }
+            _ => ImportSlot::Ambiguous,
+        }
+    }
+
+    /// All import records whose slot contains the address. This preserves
+    /// overlapping and identical entries for callers that must report them.
+    pub fn slot_entries<'b>(
+        &'b self,
+        address: Rva,
+    ) -> impl Iterator<Item = (&'a [u8], &'b Import<'a>)> + 'b {
+        let (first, last) = self.slot_range(address);
+        self.by_slot[first..last].iter().map(|&index| {
+            let entry = &self.imports[index as usize];
+            (self.modules[entry.module as usize], entry)
+        })
+    }
+
+    /// Unambiguous import at `slot`, if any. Ambiguous slots return `None`;
+    /// use `slot_at` or `slot_entries` when ambiguity must be handled.
+    pub fn by_slot<'b>(&'b self, slot: Rva) -> Option<(&'a [u8], &'b Import<'a>)> {
+        match self.slot_at(slot) {
+            ImportSlot::Unambiguous(module, entry) => Some((module, entry)),
+            _ => None,
+        }
     }
 }
 

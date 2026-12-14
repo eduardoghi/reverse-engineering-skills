@@ -11,7 +11,9 @@ use memchr::memchr_iter;
 use object::pe;
 
 use crate::strings::{budgeted_sort, decode_cp1252, for_each_section_bytes, in_code};
-use crate::symbols::{ImportTable, ImportTarget, Relocations, TableIssue, TableState, TableStatus};
+use crate::symbols::{
+    ImportSlot, ImportTable, ImportTarget, Relocations, TableIssue, TableState, TableStatus,
+};
 use crate::{Budget, Error, FileOffset, ImageId, PeView, Result, Rva, Va};
 
 const TK_ENUMERATION: u8 = 3;
@@ -1425,7 +1427,7 @@ pub fn method_target(
     let Some(rva) = image.va_to_rva(target) else {
         return Ok(MethodTarget::OutsideCode);
     };
-    if imports.by_slot(rva).is_some() {
+    if !matches!(imports.slot_at(rva), ImportSlot::NotImport) {
         return Ok(MethodTarget::ImportSlot);
     }
     match image.code_class(target) {
