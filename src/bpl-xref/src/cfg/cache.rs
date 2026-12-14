@@ -1,6 +1,7 @@
 //! LRU flow cache bounded by entries and live memory.
 
 use std::collections::{HashMap, VecDeque};
+use std::mem::size_of;
 
 use super::budget::CfgSessionHandle;
 use super::*;
@@ -8,8 +9,11 @@ use crate::code_index::CodeIndex;
 use crate::symbols::ImportTable;
 use crate::{PeView, Va};
 
-const ENTRY_ADMIN_BYTES: u64 = 96;
-const KEY_BYTES: u64 = 64;
+// Inline key and flow storage in the HashMap bucket plus conservative
+// hashbrown control-byte and alignment overhead. Vec capacities are charged
+// separately by KEY_BYTES.
+const ENTRY_ADMIN_BYTES: u64 = size_of::<FlowKey>() as u64 + size_of::<Flow>() as u64 + 32;
+const KEY_BYTES: u64 = size_of::<FlowKey>() as u64 + 8;
 const LRU_WORK: u64 = 4;
 const EVICT_WORK: u64 = 8;
 
@@ -110,6 +114,11 @@ impl FlowCache {
         Ok(())
     }
 
+    fn can_insert(&self, budget: &CfgBudget<'_>, admin_need: u64) -> bool {
+        self.entries.len() < FLOW_CACHE_ENTRIES
+            && budget.retained_bytes().saturating_add(admin_need) <= budget.limits.cache_live_bytes
+    }
+
     fn reserve_admin(&mut self, budget: &mut CfgBudget<'_>, bytes: u64) -> bool {
         if bytes == 0 {
             return true;
@@ -200,9 +209,7 @@ impl FlowCache {
             }
             self.evict_one(budget);
         }
-        if budget.retained_bytes().saturating_add(admin_need) > budget.limits.cache_live_bytes
-            || !self.reserve_admin(budget, admin_need)
-        {
+        if !self.can_insert(budget, admin_need) || !self.reserve_admin(budget, admin_need) {
             self.stats.uncached += 1;
             self.scratch_bytes = flow.live_bytes;
             self.scratch = Some(flow);
@@ -273,5 +280,37 @@ impl Drop for FlowCache {
         self.scratch_bytes = 0;
         self.admin_bytes = 0;
         handle.release_retained(bytes);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Budget;
+    use crate::cfg::budget::CfgLimits;
+
+    #[test]
+    fn insertion_guard_checks_count_and_memory() {
+        let mut parent = Budget::default();
+        let limits = CfgLimits {
+            cache_live_bytes: 100,
+            ..CfgLimits::default()
+        };
+        let budget = crate::cfg::CfgBudget::new(&mut parent, limits);
+        let mut cache = FlowCache::new();
+        let options = FlowOptions::default();
+        for index in 0..FLOW_CACHE_ENTRIES {
+            let key = FlowKey {
+                image_id: crate::ImageId::of(&[index as u8]),
+                start: Va(index as u64),
+                options,
+            };
+            cache
+                .entries
+                .insert(key, Flow::empty(key, FlowStatus::Complete));
+        }
+        assert!(!cache.can_insert(&budget, 0));
+        cache.entries.clear();
+        assert!(!cache.can_insert(&budget, 200));
     }
 }

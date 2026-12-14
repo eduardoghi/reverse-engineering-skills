@@ -59,7 +59,7 @@ pub struct ImageId {
 }
 
 impl ImageId {
-    fn of(data: &[u8]) -> Self {
+    pub(crate) fn of(data: &[u8]) -> Self {
         let mut first = 0xcbf2_9ce4_8422_2325u64;
         let mut second = 0x8422_2325_cbf2_9ce4u64;
         for &byte in data {

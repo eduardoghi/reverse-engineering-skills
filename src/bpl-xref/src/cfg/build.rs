@@ -865,30 +865,44 @@ impl Builder<'_, '_, '_> {
         let mut calls = std::mem::take(&mut self.calls);
         let mut unresolved = std::mem::take(&mut self.unresolved);
         let normalize_work = (blocks.len() as u64).saturating_mul(2);
-        if normalize_work > 0
-            && let Err(stop) = self
-                .budget
+        let normalize_budget = if normalize_work > 0 {
+            self.budget
                 .charge_work(normalize_work, WorkKind::Construction)
-        {
-            mark_partial(&mut status, resource_reason(stop));
-        }
-        let normalized = normalize_flow_in_place(
-            &mut blocks,
-            &mut block_index,
-            &mut out_edges,
-            &mut calls,
-            &mut unresolved,
-            &self.decoded,
-            self.start_rva,
-            self.budget,
-            &mut self.temp_bytes,
-        );
-        let dropped = match normalized {
-            Ok(dropped) => dropped,
+        } else {
+            Ok(())
+        };
+        let dropped = match normalize_budget {
             Err(stop) => {
                 mark_partial(&mut status, resource_reason(stop));
+                blocks = Vec::new();
+                block_index = Vec::new();
+                out_edges = Vec::new();
+                calls = Vec::new();
+                unresolved = Vec::new();
                 false
             }
+            Ok(()) => match normalize_flow_in_place(
+                &mut blocks,
+                &mut block_index,
+                &mut out_edges,
+                &mut calls,
+                &mut unresolved,
+                &self.decoded,
+                self.start_rva,
+                self.budget,
+                &mut self.temp_bytes,
+            ) {
+                Ok(dropped) => dropped,
+                Err(stop) => {
+                    mark_partial(&mut status, resource_reason(stop));
+                    blocks = Vec::new();
+                    block_index = Vec::new();
+                    out_edges = Vec::new();
+                    calls = Vec::new();
+                    unresolved = Vec::new();
+                    false
+                }
+            },
         };
         if dropped && status == FlowStatus::Complete {
             status = FlowStatus::Partial(PartialReason::StructuralConflict);
@@ -915,28 +929,7 @@ impl Builder<'_, '_, '_> {
         if flow.blocks.is_empty() {
             clear_to_empty_vectors(&mut flow);
         } else if flow_retained_bytes(&flow) > self.budget.limits.single_flow_bytes {
-            if truncate_to_single_flow(
-                &mut flow,
-                self.budget.limits.single_flow_bytes,
-                self.start_rva,
-                self.budget,
-                &mut self.temp_bytes,
-            )
-            .is_err()
-            {
-                clear_to_empty_vectors(&mut flow);
-                mark_partial(
-                    &mut flow.status,
-                    PartialReason::Resource(CfgResource::LiveMemory),
-                );
-            }
-            mark_partial(
-                &mut flow.status,
-                PartialReason::Resource(CfgResource::SingleFlow),
-            );
-            if flow.blocks.is_empty() {
-                clear_to_empty_vectors(&mut flow);
-            }
+            clear_to_empty(&mut flow, PartialReason::Resource(CfgResource::SingleFlow));
         }
         let final_live = flow_retained_bytes(&flow);
         if final_live > self.temp_bytes {
@@ -1110,12 +1103,18 @@ fn normalize_flow_in_place(
                 edge_count,
                 ..block
             };
-            block_index[write_block] = block.start_rva;
             write_block += 1;
         }
         blocks.truncate(write_block);
-        block_index.truncate(write_block);
         edges.truncate(write_edge);
+        let mut write_index = 0usize;
+        for read_index in 0..count {
+            if reachable[read_index] {
+                block_index[write_index] = block_index[read_index];
+                write_index += 1;
+            }
+        }
+        block_index.truncate(write_index);
         let surviving = |site: u32| {
             site_in_block(block_index, site).is_some_and(|index| {
                 let block = blocks[index];
@@ -1129,142 +1128,6 @@ fn normalize_flow_in_place(
     budget.release_temp(reachable_bytes);
     *temp_bytes = temp_bytes.saturating_sub(reachable_bytes);
     Ok(dropped)
-}
-
-fn prune_unreachable(
-    flow: &mut Flow,
-    start_rva: u32,
-    budget: &mut CfgBudget<'_>,
-    temp_bytes: &mut u64,
-) -> Result<(), CfgStop> {
-    let count = flow.blocks.len();
-    if count == 0 {
-        return Ok(());
-    }
-    let reachable_bytes = (count as u64).saturating_mul(size_of::<bool>() as u64 + 4);
-    reserve_temp_accounted(budget, temp_bytes, reachable_bytes)?;
-    let mut reachable = vec![false; count];
-    let mut queue: VecDeque<u32> = VecDeque::new();
-    if let Ok(start_position) = flow.block_index.binary_search(&start_rva) {
-        reachable[start_position] = true;
-        queue.push_back(start_rva);
-    }
-    while let Some(start) = queue.pop_front() {
-        let Ok(position) = flow.block_index.binary_search(&start) else {
-            continue;
-        };
-        let block = flow.blocks[position];
-        let first = block.edge_first as usize;
-        let end = (first + usize::from(block.edge_count)).min(flow.edges.len());
-        for edge in &flow.edges[first..end] {
-            if let Ok(target) = flow.block_index.binary_search(&edge.target_rva)
-                && !reachable[target]
-            {
-                reachable[target] = true;
-                queue.push_back(edge.target_rva);
-            }
-        }
-    }
-    drop(queue);
-    if reachable.iter().any(|&value| !value) {
-        let mut write_block = 0usize;
-        let mut write_edge = 0usize;
-        for read_block in 0..count {
-            if !reachable[read_block] {
-                continue;
-            }
-            let block = flow.blocks[read_block];
-            let first = block.edge_first as usize;
-            let end = (first + usize::from(block.edge_count)).min(flow.edges.len());
-            let edge_first = write_edge as u32;
-            let mut edge_count = 0u16;
-            for edge_index in first..end {
-                let edge = flow.edges[edge_index];
-                if flow
-                    .block_index
-                    .binary_search(&edge.target_rva)
-                    .is_ok_and(|target| reachable[target])
-                {
-                    flow.edges[write_edge] = edge;
-                    write_edge += 1;
-                    edge_count += 1;
-                }
-            }
-            flow.blocks[write_block] = BasicBlock {
-                edge_first,
-                edge_count,
-                ..block
-            };
-            flow.block_index[write_block] = block.start_rva;
-            write_block += 1;
-        }
-        flow.blocks.truncate(write_block);
-        flow.block_index.truncate(write_block);
-        flow.edges.truncate(write_edge);
-        let surviving = |blocks: &[BasicBlock], block_index: &[u32], site: u32| {
-            site_in_block(block_index, site).is_some_and(|index| {
-                let block = blocks[index];
-                site < block.start_rva + u32::from(block.len)
-            })
-        };
-        flow.calls
-            .retain(|call| surviving(&flow.blocks, &flow.block_index, call.site_rva));
-        flow.unresolved
-            .retain(|edge| surviving(&flow.blocks, &flow.block_index, edge.site_rva));
-    }
-    drop(reachable);
-    budget.release_temp(reachable_bytes);
-    *temp_bytes = temp_bytes.saturating_sub(reachable_bytes);
-    Ok(())
-}
-
-fn truncate_to_single_flow(
-    flow: &mut Flow,
-    limit: u64,
-    start_rva: u32,
-    budget: &mut CfgBudget<'_>,
-    temp_bytes: &mut u64,
-) -> Result<(), CfgStop> {
-    while !flow.blocks.is_empty() && flow_retained_bytes(flow) > limit {
-        let last = flow.blocks.len() - 1;
-        let start = flow.blocks[last].start_rva;
-        let end = start + u32::from(flow.blocks[last].len);
-        flow.blocks.pop();
-        flow.block_index.pop();
-        flow.edges
-            .retain(|edge| edge.target_rva < start || edge.target_rva >= end);
-        flow.unresolved
-            .retain(|edge| edge.site_rva < start || edge.site_rva >= end);
-        flow.calls
-            .retain(|call| call.site_rva < start || call.site_rva >= end);
-    }
-    let surviving: BTreeSet<u32> = flow.blocks.iter().map(|block| block.start_rva).collect();
-    let mut write_edge = 0usize;
-    for read_block in 0..flow.blocks.len() {
-        let block = flow.blocks[read_block];
-        let first = block.edge_first as usize;
-        let end = (first + usize::from(block.edge_count)).min(flow.edges.len());
-        let edge_first = write_edge as u32;
-        let mut count = 0u16;
-        for edge_index in first..end {
-            let edge = flow.edges[edge_index];
-            if surviving.contains(&edge.target_rva) {
-                flow.edges[write_edge] = edge;
-                write_edge += 1;
-                count += 1;
-            }
-        }
-        flow.blocks[read_block].edge_first = edge_first;
-        flow.blocks[read_block].edge_count = count;
-    }
-    flow.edges.truncate(write_edge);
-    prune_unreachable(flow, start_rva, budget, temp_bytes)?;
-    flow.blocks.shrink_to_fit();
-    flow.block_index.shrink_to_fit();
-    flow.edges.shrink_to_fit();
-    flow.calls.shrink_to_fit();
-    flow.unresolved.shrink_to_fit();
-    Ok(())
 }
 
 fn clear_to_empty_vectors(flow: &mut Flow) {
@@ -1418,6 +1281,10 @@ mod tests {
     }
 
     fn build_with_order(text: &[u8], reverse: bool) -> Flow {
+        build_with_order_limit(text, reverse, None)
+    }
+
+    fn build_with_order_limit(text: &[u8], reverse: bool, temp_limit: Option<u64>) -> Flow {
         let data = fixture(text);
         let mut parent = Budget::default();
         let view = PeView::parse(&data, &mut parent).unwrap();
@@ -1425,7 +1292,11 @@ mod tests {
         let imports = ImportTable::parse(&view, &mut parent).unwrap();
         let classes = ClassIndex::discover(&view, &mut parent).unwrap();
         let index = CodeIndex::build(&view, &exports, &imports, &classes, &mut parent).unwrap();
-        let limits = CfgLimits::for_budget(&parent, 0x200);
+        let mut limits = CfgLimits::for_budget(&parent, 0x200);
+        if let Some(temp_limit) = temp_limit {
+            limits.temp_live_bytes = temp_limit;
+            limits.total_live_bytes = temp_limit.saturating_mul(2);
+        }
         let mut budget = CfgBudget::new(&mut parent, limits);
         budget.reset_flow_work();
         let mut builder = Builder {
@@ -1459,6 +1330,192 @@ mod tests {
             options: FlowOptions::default(),
         };
         builder.finish(key)
+    }
+
+    #[test]
+    fn normalize_compacts_without_mutating_lookup_index_early() {
+        let mut parent = Budget::default();
+        let limits = CfgLimits::for_budget(&parent, 0x1000);
+        let mut budget = CfgBudget::new(&mut parent, limits);
+        let mut temp_bytes = 0u64;
+        let decoded = BTreeMap::from([
+            (
+                0x1000,
+                Decoded {
+                    len: 1,
+                    flow: FlowControl::Return,
+                    condition: ConditionCode::None,
+                    target: None,
+                    issue: None,
+                },
+            ),
+            (
+                0x1010,
+                Decoded {
+                    len: 1,
+                    flow: FlowControl::Return,
+                    condition: ConditionCode::None,
+                    target: None,
+                    issue: None,
+                },
+            ),
+            (
+                0x1020,
+                Decoded {
+                    len: 1,
+                    flow: FlowControl::Return,
+                    condition: ConditionCode::None,
+                    target: None,
+                    issue: None,
+                },
+            ),
+            (
+                0x1030,
+                Decoded {
+                    len: 1,
+                    flow: FlowControl::Return,
+                    condition: ConditionCode::None,
+                    target: None,
+                    issue: None,
+                },
+            ),
+        ]);
+        let mut blocks = vec![
+            BasicBlock {
+                start_rva: 0x1000,
+                len: 1,
+                flags: 0,
+                instruction_count: 1,
+                edge_first: 0,
+                edge_count: 1,
+            },
+            BasicBlock {
+                start_rva: 0x1010,
+                len: 1,
+                flags: 0,
+                instruction_count: 1,
+                edge_first: 1,
+                edge_count: 0,
+            },
+            BasicBlock {
+                start_rva: 0x1020,
+                len: 1,
+                flags: 0,
+                instruction_count: 1,
+                edge_first: 1,
+                edge_count: 1,
+            },
+            BasicBlock {
+                start_rva: 0x1030,
+                len: 1,
+                flags: 0,
+                instruction_count: 1,
+                edge_first: 2,
+                edge_count: 0,
+            },
+        ];
+        let mut block_index = vec![0x1000, 0x1010, 0x1020, 0x1030];
+        let mut edges = vec![
+            Edge {
+                target_rva: 0x1020,
+                kind: EDGE_UNCONDITIONAL,
+                condition: 0,
+                flags: 0,
+            },
+            Edge {
+                target_rva: 0x1030,
+                kind: EDGE_UNCONDITIONAL,
+                condition: 0,
+                flags: 0,
+            },
+        ];
+        let mut calls = Vec::new();
+        let mut unresolved = Vec::new();
+        let dropped = normalize_flow_in_place(
+            &mut blocks,
+            &mut block_index,
+            &mut edges,
+            &mut calls,
+            &mut unresolved,
+            &decoded,
+            0x1000,
+            &mut budget,
+            &mut temp_bytes,
+        )
+        .unwrap();
+        assert!(dropped);
+        assert_eq!(block_index, vec![0x1000, 0x1020, 0x1030]);
+        assert_eq!(blocks.len(), 3);
+        assert_eq!(blocks[0].edge_first, 0);
+        assert_eq!(blocks[0].edge_count, 1);
+        assert_eq!(edges[0].target_rva, 0x1020);
+        assert_eq!(blocks[1].edge_first, 1);
+        assert_eq!(blocks[1].edge_count, 1);
+        assert_eq!(edges[1].target_rva, 0x1030);
+        assert_eq!(blocks[2].edge_count, 0);
+    }
+
+    #[test]
+    fn normalize_failure_is_reported_before_allocation() {
+        let mut parent = Budget::default();
+        let limits = CfgLimits {
+            temp_live_bytes: 0,
+            ..CfgLimits::for_budget(&parent, 0x1000)
+        };
+        let mut budget = CfgBudget::new(&mut parent, limits);
+        let mut temp_bytes = 0u64;
+        let decoded = BTreeMap::from([(
+            0x1000,
+            Decoded {
+                len: 1,
+                flow: FlowControl::Return,
+                condition: ConditionCode::None,
+                target: None,
+                issue: None,
+            },
+        )]);
+        let mut blocks = vec![BasicBlock {
+            start_rva: 0x1000,
+            len: 1,
+            flags: 0,
+            instruction_count: 1,
+            edge_first: 0,
+            edge_count: 0,
+        }];
+        let mut block_index = vec![0x1000];
+        let mut edges = Vec::new();
+        let mut calls = Vec::new();
+        let mut unresolved = Vec::new();
+        assert!(
+            normalize_flow_in_place(
+                &mut blocks,
+                &mut block_index,
+                &mut edges,
+                &mut calls,
+                &mut unresolved,
+                &decoded,
+                0x1000,
+                &mut budget,
+                &mut temp_bytes,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn finish_clears_vectors_when_normalization_reserve_fails() {
+        let factory = Decoder::factory_bytes() as u64;
+        let flow = build_with_order_limit(&[0xc3], false, Some(factory + 194));
+        assert!(matches!(
+            flow.status,
+            FlowStatus::Partial(PartialReason::Resource(CfgResource::LiveMemory))
+        ));
+        assert!(flow.blocks.is_empty());
+        assert!(flow.edges.is_empty());
+        assert!(flow.calls.is_empty());
+        assert!(flow.unresolved.is_empty());
+        assert_eq!(flow.block_starts(), &[] as &[u32]);
+        assert_eq!(flow.live_bytes, 0);
     }
 
     #[test]
