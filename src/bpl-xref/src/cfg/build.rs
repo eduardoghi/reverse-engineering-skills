@@ -2410,6 +2410,45 @@ mod tests {
                             routine(rtl::Routine::HandleFinally),
                         ));
                         text.extend_from_slice(&[0xeb, (l.wrapping_sub(handler + 7)) as u8]);
+                    } else if next() % 2 == 0 {
+                        // `on` with one or two clauses, the last one possibly
+                        // `else`. A handler may jump back into the table.
+                        let jump = pc(&text);
+                        handler = jump + 5;
+                        let entries = 1 + next() % 2;
+                        let table = handler + 5;
+                        let table_end = table + 4 + 8 * entries;
+                        let done = table_end + 2 * entries;
+                        text.push(0xe9);
+                        text.extend_from_slice(&rel32(jump, done + 5));
+                        text.push(0xe9);
+                        text.extend_from_slice(&rel32(
+                            handler,
+                            routine(rtl::Routine::HandleOnException),
+                        ));
+                        text.extend_from_slice(&entries.to_le_bytes());
+                        for entry in 0..entries {
+                            let cell = if entry + 1 == entries && next() % 2 == 0 {
+                                0
+                            } else {
+                                0x40_1600
+                            };
+                            text.extend_from_slice(&u32::to_le_bytes(cell));
+                            text.extend_from_slice(
+                                &(0x40_0000 + table_end + 2 * entry).to_le_bytes(),
+                            );
+                        }
+                        for entry in 0..entries {
+                            if next() % 4 == 0 {
+                                let from = table_end + 2 * entry + 2;
+                                let back = table + next() % (4 + 8 * entries);
+                                text.extend_from_slice(&[0xeb, back.wrapping_sub(from) as u8]);
+                            } else {
+                                text.extend_from_slice(&[0x90, 0x90]);
+                            }
+                        }
+                        text.push(0xe8);
+                        text.extend_from_slice(&rel32(done, routine(rtl::Routine::DoneExcept)));
                     } else {
                         let jump = pc(&text);
                         handler = jump + 5;
@@ -2466,6 +2505,7 @@ mod tests {
         };
         let mut state = 0x00e5_ce97_u64;
         let mut with_frames = 0;
+        let mut with_on = 0;
         let mut rejected = 0;
         for round in 0..3_000 {
             let text = generated_text_with_frames(&mut state);
@@ -2474,6 +2514,9 @@ mod tests {
             let reverse = build_with_order_options(&text, true, None, options);
             if !forward.exception_frames.is_empty() {
                 with_frames += 1;
+            }
+            if !forward.on_entries.is_empty() {
+                with_on += 1;
             }
             if forward
                 .unresolved
@@ -2492,11 +2535,22 @@ mod tests {
             for frame in &forward.exception_frames {
                 assert!(forward.block_at(Rva(frame.open_rva)).is_some());
             }
+            for range in &forward.data_ranges {
+                let end = range.start_rva + range.len;
+                assert!(
+                    forward.blocks.iter().all(|block| {
+                        let block_end = block.start_rva + u32::from(block.len);
+                        !(block.start_rva < end && range.start_rva < block_end)
+                    }),
+                    "block inside {range:?} for {text:02x?}"
+                );
+            }
         }
         eprintln!(
-            "frame order check 3000 flows, {with_frames} with frames, {rejected} with a rejected stub"
+            "frame order check 3000 flows, {with_frames} with frames, {with_on} with on tables, {rejected} with a rejected stub"
         );
         assert!(with_frames > 1_000, "only {with_frames} flows with frames");
+        assert!(with_on > 300, "only {with_on} flows with on tables");
         assert!(rejected > 50, "only {rejected} flows with a rejected stub");
     }
 
