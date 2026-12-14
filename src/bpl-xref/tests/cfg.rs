@@ -4,7 +4,7 @@ use std::mem::size_of;
 
 use bpl_xref::cfg::{
     BasicBlock, CallKind, CallRef, CfgBudget, CfgError, CfgLimits, CfgResource,
-    EDGE_CONDITIONAL_FALSE, EDGE_CONDITIONAL_TRUE, EDGE_UNCONDITIONAL, Edge, FlowCache,
+    EDGE_CONDITIONAL_FALSE, EDGE_CONDITIONAL_TRUE, EDGE_NEXT, EDGE_UNCONDITIONAL, Edge, FlowCache,
     FlowOptions, FlowStatus, PartialReason, UnresolvedEdge, UnresolvedReason,
 };
 use bpl_xref::code_index::StartEvidence;
@@ -228,6 +228,7 @@ trait FlowView {
     fn block_index(&self) -> &[u32];
     fn metrics(&self) -> bpl_xref::cfg::FlowMetrics;
     fn block_at(&self, rva: Rva) -> Option<&BasicBlock>;
+    fn status(&self) -> FlowStatus;
 }
 
 impl FlowView for bpl_xref::cfg::Flow {
@@ -251,6 +252,9 @@ impl FlowView for bpl_xref::cfg::Flow {
     }
     fn block_at(&self, rva: Rva) -> Option<&BasicBlock> {
         bpl_xref::cfg::Flow::block_at(self, rva)
+    }
+    fn status(&self) -> FlowStatus {
+        self.status
     }
 }
 
@@ -276,6 +280,9 @@ impl FlowView for bpl_xref::cfg::FlowLease {
     fn block_at(&self, rva: Rva) -> Option<&BasicBlock> {
         bpl_xref::cfg::Flow::block_at(self, rva)
     }
+    fn status(&self) -> FlowStatus {
+        self.status
+    }
 }
 
 impl FlowView for Snapshot {
@@ -299,6 +306,9 @@ impl FlowView for Snapshot {
     }
     fn block_at(&self, rva: Rva) -> Option<&BasicBlock> {
         Snapshot::block_at(self, rva)
+    }
+    fn status(&self) -> FlowStatus {
+        self.status
     }
 }
 
@@ -411,8 +421,167 @@ fn check_invariants(flow: &impl FlowView) {
     }
 }
 
-fn check_snapshot(flow: &impl FlowView) {
+/// Structural invariants plus checks against the real instruction stream.
+///
+/// Every block is re-decoded linearly with the public decoder. Blocks must end
+/// on an instruction boundary with the recorded count, only the last
+/// instruction of a block may transfer control, every reference must start at
+/// a real instruction of the flow, and every required successor of a block
+/// end must be an edge or an unresolved reference of that site. An
+/// `InsideInstruction` target must lie strictly inside a kept instruction, a
+/// `Deferred` target must not be a kept instruction, and a complete flow has no
+/// reference that makes it partial.
+fn check_snapshot(view: &PeView<'_>, flow: &impl FlowView) {
+    use bpl_xref::x86::{Decoder, FlowControl, OperandKind};
     check_invariants(flow);
+    let base = view.image_base().0;
+    let mut decode_budget = Budget::default();
+    let mut decoder = Decoder::new(view, &mut decode_budget).unwrap();
+    let mut extents = std::collections::BTreeMap::new();
+    for block in flow.blocks() {
+        let end = block.start_rva + u32::from(block.len);
+        let mut pc = block.start_rva;
+        let mut count = 0u16;
+        let mut last = None;
+        while pc < end {
+            let instruction = decoder
+                .decode(Va(base + u64::from(pc)), &mut decode_budget)
+                .unwrap_or_else(|error| {
+                    panic!("block {:#x} decodes {error:?} at {pc:#x}", block.start_rva)
+                });
+            if let Some((_, previous)) = last {
+                assert!(
+                    matches!(
+                        previous,
+                        FlowControl::Next
+                            | FlowControl::Call
+                            | FlowControl::IndirectCall
+                            | FlowControl::XbeginXabortXend
+                    ),
+                    "transfer before the end of block {:#x}",
+                    block.start_rva
+                );
+            }
+            extents.insert(pc, u32::from(instruction.len));
+            last = Some((pc, instruction.flow));
+            pc += u32::from(instruction.len);
+            count += 1;
+        }
+        assert_eq!(
+            pc, end,
+            "block {:#x} ends inside an instruction",
+            block.start_rva
+        );
+        assert_eq!(count, block.instruction_count);
+        let (site, _) = last.unwrap();
+        let instruction = decoder
+            .decode(Va(base + u64::from(site)), &mut decode_budget)
+            .unwrap();
+        let next = site + u32::from(instruction.len);
+        let target = instruction
+            .operands()
+            .iter()
+            .find_map(|operand| match operand.kind {
+                OperandKind::NearBranch { target, .. } => {
+                    view.va_to_rva(Va(u64::from(target))).map(|rva| rva.0)
+                }
+                _ => None,
+            });
+        let first = block.edge_first as usize;
+        let edges = &flow.edges()[first..first + usize::from(block.edge_count)];
+        let covered = |required: u32| {
+            edges.iter().any(|edge| edge.target_rva == required)
+                || flow
+                    .unresolved()
+                    .iter()
+                    .any(|edge| edge.site_rva == site && edge.target() == Some(required))
+        };
+        let has_issue = flow.unresolved().iter().any(|edge| edge.site_rva == site);
+        match instruction.flow {
+            FlowControl::ConditionalBranch => {
+                assert!(covered(next), "fallthrough of {site:#x} is lost");
+                if let Some(target) = target {
+                    assert!(covered(target) || has_issue, "target of {site:#x} is lost");
+                }
+            }
+            FlowControl::UnconditionalBranch => {
+                if let Some(target) = target {
+                    assert!(covered(target) || has_issue, "target of {site:#x} is lost");
+                } else {
+                    assert!(has_issue);
+                }
+            }
+            FlowControl::Next
+            | FlowControl::Call
+            | FlowControl::IndirectCall
+            | FlowControl::XbeginXabortXend => {
+                assert!(covered(next), "fallthrough of {site:#x} is lost");
+            }
+            FlowControl::IndirectBranch => assert!(has_issue),
+            FlowControl::Return | FlowControl::Interrupt | FlowControl::Exception => {
+                assert!(edges.is_empty());
+            }
+        }
+        for edge in edges {
+            let expected = match edge.kind {
+                EDGE_CONDITIONAL_FALSE | EDGE_NEXT => next,
+                _ => target.expect("branch edge without a direct target"),
+            };
+            assert_eq!(
+                edge.target_rva, expected,
+                "edge of {site:#x} has a wrong target"
+            );
+        }
+    }
+    for call in flow.calls() {
+        assert!(
+            extents.contains_key(&call.site_rva),
+            "call site {:#x} is not an instruction",
+            call.site_rva
+        );
+    }
+    let inside = |rva: u32| {
+        extents
+            .range(..rva)
+            .next_back()
+            .is_some_and(|(&start, &len)| rva < start + len)
+    };
+    for edge in flow.unresolved() {
+        assert!(
+            extents.contains_key(&edge.site_rva),
+            "unresolved site {:#x} is not an instruction",
+            edge.site_rva
+        );
+        match edge.reason {
+            UnresolvedReason::InsideInstruction => {
+                assert!(
+                    inside(edge.target_rva),
+                    "{edge:?} is not inside a kept instruction"
+                );
+            }
+            UnresolvedReason::Deferred => {
+                assert!(
+                    !extents.contains_key(&edge.target_rva),
+                    "{edge:?} was decoded"
+                );
+            }
+            _ => {}
+        }
+        if flow.status() == FlowStatus::Complete {
+            assert!(
+                matches!(
+                    edge.reason,
+                    UnresolvedReason::TargetFunction
+                        | UnresolvedReason::FarBranch
+                        | UnresolvedReason::IndirectBranch
+                ) || flow
+                    .calls()
+                    .iter()
+                    .any(|call| call.site_rva == edge.site_rva),
+                "complete flow keeps {edge:?}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -438,7 +607,7 @@ fn builds_conditional_blocks_and_edges() {
             .any(|edge| edge.target_rva == 0x1002 && edge.kind == EDGE_CONDITIONAL_FALSE)
     );
     assert!(flow.block_at(Rva(0x1003)).is_some());
-    check_snapshot(&flow);
+    check_snapshot(&view, &flow);
 }
 
 #[test]
@@ -472,8 +641,8 @@ fn overlap_example_is_deterministic_and_never_keeps_overlapping_blocks() {
             .iter()
             .any(|edge| edge.reason == UnresolvedReason::InsideInstruction)
     );
-    check_snapshot(&first);
-    check_snapshot(&second);
+    check_snapshot(&view, &first);
+    check_snapshot(&view, &second);
 }
 
 #[test]
@@ -489,7 +658,7 @@ fn late_branch_target_splits_an_existing_block() {
     let flow = build_owned(&view, &index, &imports, TEXT_RVA);
     assert_eq!(flow.status, FlowStatus::Complete);
     assert_eq!(flow.block_starts(), &[0x1000, 0x1002, 0x1007, 0x100a]);
-    check_snapshot(&flow);
+    check_snapshot(&view, &flow);
 }
 
 #[test]
@@ -508,7 +677,7 @@ fn repeated_calls_to_one_target_keep_distinct_sites() {
     assert!(flow.calls.iter().all(|call| call.target() == Some(0x1010)));
     assert!(flow.calls.iter().all(|call| call.kind == CallKind::Local));
     assert!(!flow.block_starts().contains(&0x1010));
-    check_snapshot(&flow);
+    check_snapshot(&view, &flow);
 }
 
 #[test]
@@ -590,7 +759,7 @@ fn conditional_invalid_target_preserves_fallthrough() {
         edge.reason,
         UnresolvedReason::OutsideSpan | UnresolvedReason::OutsideCode
     )));
-    check_snapshot(&flow);
+    check_snapshot(&view, &flow);
 }
 
 #[test]
@@ -618,7 +787,7 @@ fn indirect_call_through_iat_slot_is_resolved() {
     assert_eq!(flow.calls.len(), 1);
     assert_eq!(flow.calls[0].target(), Some(IMPORT_IAT_RVA));
     assert_eq!(flow.calls[0].kind, CallKind::ImportUnambiguous);
-    check_snapshot(&flow);
+    check_snapshot(&view, &flow);
 }
 
 #[test]
@@ -718,7 +887,7 @@ fn very_large_block_splits_on_instruction_count() {
     assert_eq!(flow.blocks.len(), 2);
     assert_eq!(flow.blocks[0].instruction_count, 4_096);
     assert_eq!(flow.blocks[1].instruction_count, 905);
-    check_snapshot(&flow);
+    check_snapshot(&view, &flow);
 }
 
 #[test]
@@ -860,7 +1029,7 @@ fn single_flow_limit_is_applied_during_construction() {
         FlowStatus::Partial(PartialReason::Resource(CfgResource::SingleFlow))
     ));
     assert!(lease.live_bytes <= 128);
-    check_snapshot(&lease);
+    check_snapshot(&view, &lease);
 }
 
 #[test]
@@ -942,7 +1111,7 @@ fn cache_preserves_partial_when_retained_quota_is_tight() {
         FlowStatus::Complete | FlowStatus::Partial(_)
     ));
     assert!(flow.live_bytes <= 64);
-    check_snapshot(flow);
+    check_snapshot(&view, flow);
 }
 
 #[test]
@@ -1088,7 +1257,7 @@ fn decode_quota_exhaustion_keeps_finish_space_and_invariants() {
         ))
     ));
     assert!(budget.session_work() <= 4_000);
-    check_snapshot(&lease);
+    check_snapshot(&view, &lease);
 }
 
 #[test]
@@ -1155,7 +1324,7 @@ fn adversarial_code_keeps_invariants_and_quota() {
                 )
                 .unwrap();
             assert!(!matches!(lease.status, FlowStatus::Failed(_)));
-            check_invariants(&lease);
+            check_snapshot(&view, &lease);
             drop(lease);
             assert_eq!(budget.live_bytes(), budget.session_bytes());
             assert!(budget.session_work() <= budget.limits.session_work);
@@ -1198,7 +1367,7 @@ fn redecode_quota_exhaustion_returns_partial_flows() {
                         FlowStatus::Partial(PartialReason::Resource(CfgResource::Redecode))
                     ) {
                         saw_redecode = true;
-                        check_snapshot(flow);
+                        check_snapshot(&view, flow);
                     }
                 }
                 Err(CfgError::Exhausted(_)) => {
@@ -1360,7 +1529,7 @@ fn fallthrough_at_section_end_is_partial_and_keeps_pending_target() {
             .iter()
             .any(|edge| edge.target() == Some(0x3000))
     );
-    check_snapshot(&flow);
+    check_snapshot(&view, &flow);
 }
 
 #[test]
@@ -1396,7 +1565,7 @@ fn span_end_fallthrough_is_partial_with_span_reason() {
             .iter()
             .any(|edge| edge.target() == Some(0x1004))
     );
-    check_snapshot(&lease);
+    check_snapshot(&view, &lease);
 }
 
 #[test]
@@ -1484,7 +1653,7 @@ fn partial_flow_keeps_deferred_mandatory_edges() {
         edge.reason == UnresolvedReason::Deferred
             && (edge.target() == Some(0x1006) || edge.target() == Some(0x1002))
     }));
-    check_snapshot(&lease);
+    check_snapshot(&view, &lease);
 }
 
 #[test]
@@ -1520,7 +1689,7 @@ fn quota_smaller_than_decoder_scratch_or_instruction_is_partial_without_panic() 
             FlowStatus::Partial(PartialReason::Resource(expected))
         );
         assert!(lease.live_bytes <= 64);
-        check_snapshot(&lease);
+        check_snapshot(&view, &lease);
     }
 }
 
@@ -1642,7 +1811,7 @@ fn finalization_block_limit_stays_coherent() {
         lease.status,
         FlowStatus::Partial(PartialReason::Resource(CfgResource::Blocks))
     ));
-    check_snapshot(&lease);
+    check_snapshot(&view, &lease);
     drop(lease);
     assert_eq!(budget.live_bytes(), budget.session_bytes());
     assert_eq!(budget.temp_bytes(), 0);
@@ -1758,4 +1927,518 @@ fn cache_admin_covers_inline_key_and_flow_storage() {
     assert!(budget.retained_bytes() >= minimum);
     drop(cache);
     assert_eq!(budget.retained_bytes(), 0);
+}
+
+fn text_image(layout: &[(u32, &[u8])]) -> Vec<u8> {
+    let mut fixture = Fixture::new(BASE);
+    for (offset, bytes) in layout {
+        fixture.text(TEXT_RVA + offset, bytes);
+    }
+    fixture.data
+}
+
+fn lease_for(
+    budget: &mut CfgBudget<'_>,
+    view: &PeView<'_>,
+    index: &CodeIndex<'_>,
+    imports: &ImportTable<'_>,
+    start: u32,
+) -> bpl_xref::cfg::FlowLease {
+    budget
+        .build_flow(
+            view,
+            index,
+            imports,
+            Va(BASE + u64::from(start)),
+            FlowOptions::default(),
+            bpl_xref::cfg::WorkKind::InitialDecode,
+        )
+        .unwrap()
+}
+
+// Regression of audit D1. The call at 0x1006 belongs to an instruction that
+// overlap resolution rejects, and no block is pruned afterwards.
+#[test]
+fn rejected_instruction_leaves_no_call_or_reference() {
+    let data = text_image(&[
+        (0x00, &[0x74, 0x1e]),
+        (0x02, &[0xeb, 0x02]),
+        (0x05, &[0xb8]),
+        (0x06, &[0xe8, 0x10, 0x00, 0x00, 0x90]),
+        (0x0b, &[0xc3]),
+        (0x20, &[0xeb, 0xe3]),
+    ]);
+    let (view, _exports, imports, _classes, index) = indexes(&data);
+    let flow = build_owned(&view, &index, &imports, TEXT_RVA);
+    check_snapshot(&view, &flow);
+    assert_eq!(
+        flow.status,
+        FlowStatus::Partial(PartialReason::StructuralConflict)
+    );
+    assert_eq!(flow.block_starts(), &[0x1000, 0x1002, 0x1005, 0x1020]);
+    assert!(flow.calls.is_empty());
+    assert_eq!(flow.unresolved.len(), 1);
+    assert_eq!(flow.unresolved[0].site_rva, 0x1002);
+    assert_eq!(flow.unresolved[0].target(), Some(0x1006));
+    assert_eq!(
+        flow.unresolved[0].reason,
+        UnresolvedReason::InsideInstruction
+    );
+}
+
+// Regression of audit D2. A target queued by a rejected instruction must not
+// reject the reachable ret at 0x1031.
+#[test]
+fn target_queued_by_a_rejected_instruction_does_not_block_reachable_code() {
+    let data = text_image(&[
+        (0x00, &[0x74, 0x1e]),
+        (0x02, &[0xeb, 0x02]),
+        (0x05, &[0xb8]),
+        (0x06, &[0xeb, 0x28]),
+        (0x08, &[0x00, 0x00]),
+        (0x0a, &[0xeb, 0x25]),
+        (0x20, &[0xeb, 0xe3]),
+        (0x30, &[0xb0, 0xc3]),
+        (0x32, &[0xc3]),
+    ]);
+    let (view, _exports, imports, _classes, index) = indexes(&data);
+    let flow = build_owned(&view, &index, &imports, TEXT_RVA);
+    check_snapshot(&view, &flow);
+    assert_eq!(
+        flow.block_starts(),
+        &[0x1000, 0x1002, 0x1005, 0x1020, 0x1031]
+    );
+    assert!(
+        flow.edges
+            .iter()
+            .any(|edge| edge.target_rva == 0x1031 && edge.kind == EDGE_UNCONDITIONAL)
+    );
+    assert!(
+        flow.block_at(Rva(0x1030))
+            .is_none_or(|block| block.start_rva == 0x1031)
+    );
+}
+
+// Regression of audit D3. An invalid target ends only its own path, in both
+// directions, and is reported once.
+#[test]
+fn invalid_target_keeps_independent_paths_in_both_directions() {
+    for layout in [
+        vec![
+            (0x00u32, &[0xeb, 0x0e][..]),
+            (0x08, &[0xff, 0xff][..]),
+            (0x10, &[0x74, 0xf6][..]),
+            (0x12, &[0x90, 0xc3][..]),
+        ],
+        vec![
+            (0x00, &[0xeb, 0x0e][..]),
+            (0x10, &[0x74, 0x1e][..]),
+            (0x12, &[0x90, 0xc3][..]),
+            (0x30, &[0xff, 0xff][..]),
+        ],
+    ] {
+        let data = text_image(&layout);
+        let (view, _e, imports, _c, index) = indexes(&data);
+        let flow = build_owned(&view, &index, &imports, TEXT_RVA);
+        check_snapshot(&view, &flow);
+        assert_eq!(
+            flow.status,
+            FlowStatus::Partial(PartialReason::InvalidInstruction)
+        );
+        assert_eq!(flow.block_starts(), &[0x1000, 0x1010, 0x1012]);
+        assert_eq!(flow.unresolved.len(), 1);
+        assert_eq!(
+            flow.unresolved[0].reason,
+            UnresolvedReason::InvalidInstruction
+        );
+    }
+}
+
+// An invalid instruction in one arm does not stop a later, independent arm.
+#[test]
+fn invalid_arm_does_not_stop_other_arms() {
+    let data = text_image(&[
+        (0x00, &[0x74, 0x10]), // jz 0x1012 (invalid)
+        (0x02, &[0x75, 0x1e]), // jnz 0x1022
+        (0x04, &[0xc3]),
+        (0x12, &[0xff, 0xff]),
+        (0x22, &[0x90, 0xc3]),
+    ]);
+    let (view, _e, imports, _c, index) = indexes(&data);
+    let flow = build_owned(&view, &index, &imports, TEXT_RVA);
+    check_snapshot(&view, &flow);
+    assert_eq!(flow.block_starts(), &[0x1000, 0x1002, 0x1004, 0x1022]);
+    assert_eq!(
+        flow.status,
+        FlowStatus::Partial(PartialReason::InvalidInstruction)
+    );
+}
+
+// Regression of audit D4. Parent exhaustion keeps the parent counter that
+// refused the charge.
+#[test]
+fn parent_exhaustion_reports_parent_memory_or_parent_work() {
+    let data = image(&[0x90, 0xc3]);
+    let (view, _exports, imports, _classes, index) = indexes(&data);
+    for (limits, expected) in [
+        (
+            Limits {
+                memory_bytes: 64 << 10,
+                ..Limits::default()
+            },
+            CfgResource::ParentMemory,
+        ),
+        (
+            Limits {
+                work: 50_000,
+                ..Limits::default()
+            },
+            CfgResource::ParentWork,
+        ),
+    ] {
+        let mut parent = Budget::new(limits);
+        // CFG quotas larger than the parent, so the parent refuses first.
+        let mut budget = CfgBudget::new(&mut parent, CfgLimits::default());
+        let mut status = FlowStatus::Complete;
+        for _ in 0..100_000 {
+            let lease = lease_for(&mut budget, &view, &index, &imports, TEXT_RVA);
+            check_snapshot(&view, &lease);
+            if lease.status != FlowStatus::Complete {
+                status = lease.status;
+                break;
+            }
+        }
+        assert_eq!(
+            status,
+            FlowStatus::Partial(PartialReason::Resource(expected))
+        );
+        assert!(budget.session_work() < budget.limits.session_work);
+    }
+}
+
+// Regression of audit D5. A hit with the parent exhausted returns an empty
+// partial flow and leaves the stored complete flow and its LRU position alone.
+#[test]
+fn cache_query_without_work_is_partial_and_keeps_the_stored_flow() {
+    let data = image(&[0x90, 0xc3, 0xc3]);
+    let (view, _exports, imports, _classes, index) = indexes(&data);
+    let mut parent = Budget::default();
+    let limits = CfgLimits::for_budget(&parent, TEXT_RAW as u64);
+    let mut budget = CfgBudget::new(&mut parent, limits);
+    let mut cache = FlowCache::new();
+    let start = Va(BASE + u64::from(TEXT_RVA));
+    let first = cache
+        .get(
+            &view,
+            &index,
+            &imports,
+            start,
+            FlowOptions::default(),
+            &mut budget,
+        )
+        .unwrap();
+    assert_eq!(first.status, FlowStatus::Complete);
+    let stored = Snapshot::from_flow(first);
+    let stored_bytes = stored.live_bytes;
+    let retained = budget.retained_bytes();
+    let remaining = budget.parent_mut().remaining_work();
+    budget.parent_mut().work(remaining).unwrap();
+    let refused = cache
+        .get(
+            &view,
+            &index,
+            &imports,
+            start,
+            FlowOptions::default(),
+            &mut budget,
+        )
+        .unwrap();
+    assert_eq!(
+        refused.status,
+        FlowStatus::Partial(PartialReason::Resource(CfgResource::ParentWork))
+    );
+    assert!(refused.blocks.is_empty());
+    assert_eq!(refused.live_bytes, 0);
+    assert_eq!(cache.len(), 1);
+    assert_eq!(cache.stats.exhausted_queries, 1);
+    assert_eq!(cache.stats.hits, 0);
+    assert_eq!(budget.retained_bytes(), retained);
+    assert_eq!(cache.retained_bytes(), retained);
+    // The stored entry keeps its retained bytes, so it was not replaced.
+    assert!(cache.retained_bytes() >= stored_bytes + cache.admin_bytes());
+}
+
+// Regression of audit D6. Thousands of insertions and evictions keep the
+// retained bytes equal to what the cache really holds, while cumulative
+// accounting keeps growing.
+#[test]
+fn long_cache_regime_keeps_retained_memory_stable() {
+    let text = vec![0xc3u8; 0x100];
+    let data = image(&text);
+    let (view, _exports, imports, _classes, index) = indexes(&data);
+    let mut parent = Budget::default();
+    let limits = CfgLimits::for_budget(&parent, TEXT_RAW as u64);
+    let mut budget = CfgBudget::new(&mut parent, limits);
+    let mut cache = FlowCache::new();
+    let mut samples = Vec::new();
+    for offset in 0..6_000u32 {
+        let flow = cache
+            .get(
+                &view,
+                &index,
+                &imports,
+                // A cycle of 100 starts exceeds the 32 entries, so every
+                // query misses, and stays inside the 128-key history, so
+                // misses are reconstructions.
+                Va(BASE + u64::from(TEXT_RVA + offset % 100)),
+                FlowOptions::default(),
+                &mut budget,
+            )
+            .unwrap();
+        assert_eq!(flow.status, FlowStatus::Complete);
+        assert_eq!(budget.retained_bytes(), cache.retained_bytes());
+        assert_eq!(budget.temp_bytes(), 0);
+        if offset % 1_000 == 999 {
+            samples.push((
+                budget.retained_bytes(),
+                cache.admin_bytes(),
+                budget.cumulative_bytes(),
+            ));
+        }
+    }
+    assert!(cache.stats.evictions > 5_900);
+    assert!(cache.stats.reconstructions > 5_800);
+    let first = samples[0];
+    for sample in &samples {
+        assert_eq!(sample.0, first.0, "retained bytes drift: {samples:?}");
+        assert_eq!(sample.1, first.1, "administrative bytes drift: {samples:?}");
+    }
+    assert!(samples.windows(2).all(|pair| pair[1].2 > pair[0].2));
+    drop(cache);
+    assert_eq!(budget.retained_bytes(), 0);
+    assert_eq!(budget.live_bytes(), budget.session_bytes());
+}
+
+// Regression of audit D7. The fallthrough of a call that was not decoded
+// because of a quota stays as a deferred reference.
+#[test]
+fn call_fallthrough_stopped_by_quota_is_deferred() {
+    let mut text = Vec::new();
+    for _ in 0..40 {
+        text.extend_from_slice(&[0xe8, 0, 0, 0, 0]);
+    }
+    text.push(0xc3);
+    let data = image(&text);
+    let (view, _exports, imports, _classes, index) = indexes(&data);
+    for flow_work in [400u64, 1_000, 2_000] {
+        let mut parent = Budget::default();
+        let limits = CfgLimits {
+            flow_work,
+            session_work: 1 << 20,
+            ..CfgLimits::default()
+        };
+        let mut budget = CfgBudget::new(&mut parent, limits);
+        let lease = lease_for(&mut budget, &view, &index, &imports, TEXT_RVA);
+        check_snapshot(&view, &lease);
+        assert_eq!(
+            lease.status,
+            FlowStatus::Partial(PartialReason::Resource(CfgResource::FlowWork))
+        );
+        let block = lease.blocks.last().unwrap();
+        let next = block.start_rva + u32::from(block.len);
+        let last_call = lease.calls.last().unwrap().site_rva;
+        assert!(
+            lease
+                .unresolved
+                .iter()
+                .any(|edge| edge.site_rva == last_call
+                    && edge.target() == Some(next)
+                    && edge.reason == UnresolvedReason::Deferred)
+        );
+    }
+}
+
+// Regression of audit D8. Retained and temporary quota failures keep their
+// own reasons and never become SingleFlow.
+#[test]
+fn retained_and_temporary_quota_failures_keep_their_reasons() {
+    let data = image(&[0x90, 0xc3]);
+    let (view, _exports, imports, _classes, index) = indexes(&data);
+    let mut parent = Budget::default();
+    let limits = CfgLimits {
+        cache_live_bytes: 100,
+        ..CfgLimits::default()
+    };
+    let mut budget = CfgBudget::new(&mut parent, limits);
+    let first = lease_for(&mut budget, &view, &index, &imports, TEXT_RVA);
+    assert_eq!(first.status, FlowStatus::Complete);
+    let second = lease_for(&mut budget, &view, &index, &imports, TEXT_RVA);
+    assert_eq!(
+        second.status,
+        FlowStatus::Partial(PartialReason::Resource(CfgResource::RetainedMemory))
+    );
+    drop((first, second));
+    let mut statuses = std::collections::BTreeSet::new();
+    for temp in 0..1_200u64 {
+        let mut parent = Budget::default();
+        let limits = CfgLimits {
+            temp_live_bytes: temp,
+            ..CfgLimits::default()
+        };
+        let mut budget = CfgBudget::new(&mut parent, limits);
+        let lease = lease_for(&mut budget, &view, &index, &imports, TEXT_RVA);
+        check_snapshot(&view, &lease);
+        statuses.insert(format!("{:?}", lease.status));
+    }
+    assert!(
+        statuses
+            .iter()
+            .all(|status| status == "Complete" || status == "Partial(Resource(TempMemory))")
+    );
+    assert!(statuses.contains("Partial(Resource(TempMemory))"));
+}
+
+// Regression of audit D9. A strong function start is an exit on either side of
+// the entry. A backward jump to a start without strong metadata stays outside
+// the span instead of becoming a presumed tail call.
+#[test]
+fn strong_targets_are_exits_in_both_directions_only_with_strong_metadata() {
+    for (jump_at, export_at, bytes, strong) in [
+        (0x20u32, 0x00u32, [0xeb, 0xde], true),
+        (0x00, 0x20, [0xeb, 0x1e], true),
+        (0x20, 0x00, [0xeb, 0xde], false),
+    ] {
+        let mut fixture = Fixture::new(BASE);
+        fixture.text(TEXT_RVA + export_at, &[0x55, 0x8b, 0xec, 0x5d, 0xc3]);
+        fixture.text(TEXT_RVA + jump_at, &bytes);
+        if strong {
+            fixture.export("Foo$bar", TEXT_RVA + export_at);
+        }
+        let (view, _exports, imports, _classes, index) = parse_fixture(&fixture);
+        let flow = build_owned(&view, &index, &imports, TEXT_RVA + jump_at);
+        check_snapshot(&view, &flow);
+        let target = TEXT_RVA + export_at;
+        if strong {
+            assert_eq!(flow.status, FlowStatus::Complete);
+            assert!(
+                flow.unresolved
+                    .iter()
+                    .any(|edge| edge.target() == Some(target)
+                        && edge.reason == UnresolvedReason::TargetFunction)
+            );
+        } else {
+            assert_eq!(
+                flow.status,
+                FlowStatus::Partial(PartialReason::UnresolvedTarget)
+            );
+            assert!(
+                flow.unresolved
+                    .iter()
+                    .any(|edge| edge.target() == Some(target)
+                        && edge.reason == UnresolvedReason::OutsideSpan)
+            );
+        }
+    }
+}
+
+// Fallthrough policy. A fallthrough is not a transfer and does not consult
+// function metadata, so it continues into a following strong start.
+#[test]
+fn fallthrough_into_a_strong_start_continues_inline() {
+    let mut fixture = Fixture::new(BASE);
+    fixture.text(TEXT_RVA, &[0xe8, 0x0b, 0x00, 0x00, 0x00]);
+    fixture.text(TEXT_RVA + 5, &[0x90, 0x90, 0x90]);
+    fixture.text(TEXT_RVA + 8, &[0x55, 0x8b, 0xec, 0x5d, 0xc3]);
+    fixture.text(TEXT_RVA + 0x10, &[0xc3]);
+    fixture.export("Foo$bar", TEXT_RVA + 8);
+    let (view, _exports, imports, _classes, index) = parse_fixture(&fixture);
+    assert!(
+        index
+            .start(Va(BASE + u64::from(TEXT_RVA + 8)))
+            .unwrap()
+            .evidence
+            .contains(StartEvidence::EXPORT)
+    );
+    let flow = build_owned(&view, &index, &imports, TEXT_RVA);
+    check_snapshot(&view, &flow);
+    assert_eq!(flow.status, FlowStatus::Complete);
+    assert_eq!(flow.block_starts(), &[0x1000]);
+    assert_eq!(flow.metrics.instructions, 8);
+    assert!(flow.unresolved.is_empty());
+}
+
+// Random cache queries and leases under combinations of small quotas.
+#[test]
+fn random_cache_and_lease_sequences_keep_accounting() {
+    let mut text = vec![0xc3u8; 0x800];
+    for function in 0..64usize {
+        let base = function * 0x20;
+        for offset in 0..(function % 24) {
+            text[base + offset] = 0x90;
+        }
+        text[base + function % 24] = 0xc3;
+    }
+    let data = image(&text);
+    let (view, _exports, imports, _classes, index) = indexes(&data);
+    let mut seed = 0x1234_5678u64;
+    let mut next = || {
+        seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (seed >> 33) as usize
+    };
+    for cache_limit in [0u64, 64, 200, 600, 2_000, 8_000, 1 << 20] {
+        for work_limit in [200u64, 2_000, 20_000, 1 << 20] {
+            for temp_limit in [300u64, 4_000, 1 << 20] {
+                let mut parent = Budget::default();
+                let mut limits = CfgLimits::for_budget(&parent, TEXT_RAW as u64);
+                limits.cache_live_bytes = cache_limit;
+                limits.temp_live_bytes = temp_limit;
+                limits.session_work = work_limit;
+                limits.redecode_work = work_limit / 3;
+                limits.single_flow_bytes = cache_limit.min(limits.single_flow_bytes);
+                let mut budget = CfgBudget::new(&mut parent, limits);
+                let mut cache = FlowCache::new();
+                let mut leases = Vec::new();
+                for _ in 0..200 {
+                    let start = TEXT_RVA + (next() % 64) as u32 * 0x20;
+                    match next() % 5 {
+                        0 => {
+                            let lease = lease_for(&mut budget, &view, &index, &imports, start);
+                            check_snapshot(&view, &lease);
+                            leases.push(lease);
+                        }
+                        1 => {
+                            if !leases.is_empty() {
+                                let position = next() % leases.len();
+                                leases.swap_remove(position);
+                            }
+                        }
+                        _ => {
+                            let flow = cache
+                                .get(
+                                    &view,
+                                    &index,
+                                    &imports,
+                                    Va(BASE + u64::from(start)),
+                                    FlowOptions::default(),
+                                    &mut budget,
+                                )
+                                .unwrap();
+                            check_snapshot(&view, &Snapshot::from_flow(flow));
+                        }
+                    }
+                    let leased: u64 = leases.iter().map(|lease| lease.live_bytes).sum();
+                    assert_eq!(budget.temp_bytes(), 0);
+                    assert_eq!(budget.retained_bytes(), leased + cache.retained_bytes());
+                    assert!(budget.retained_bytes() <= cache_limit);
+                    assert!(cache.len() <= 32);
+                }
+                drop(leases);
+                drop(cache);
+                assert_eq!(budget.retained_bytes(), 0);
+                assert_eq!(budget.live_bytes(), budget.session_bytes());
+            }
+        }
+    }
 }
