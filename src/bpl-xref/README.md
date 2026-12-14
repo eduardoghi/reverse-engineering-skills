@@ -704,8 +704,10 @@ not explored and their block carries `BLOCK_NORETURN_CALL`. Calls to
 `DoneExcept` and `TryFinallyExit` only mark their block. Block flags also mark
 openings, handler and finally entries and finally terminals. `FlowMetrics`
 counts opening sites (also with the option off) and recognized frames. Frame
-recognition charges each opening, each `on` entry and each identified call in
-advance, and the finish reserve grows with the frames of the state.
+recognition charges each opening, each `on` entry, each identified call and
+each continuation candidate in advance, and the finish reserve grows with the
+frames of the state. The continuation is read once per finally body, so frames
+that share a body do not multiply the jumps that lead into it.
 
 One finally that follows another costs one more round when the first
 continuation reaches the second opening, so a function with more sequential

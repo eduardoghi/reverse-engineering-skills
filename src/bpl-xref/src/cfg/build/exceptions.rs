@@ -247,8 +247,6 @@ struct Round<'r> {
     resolution: &'r Resolution,
     /// Frames of the state the resolution used.
     current: &'r FrameSet,
-    /// `(target, site)` of the kept direct jumps, sorted.
-    jumps: &'r [(u32, u32)],
 }
 
 /// How a recognized finally frame continues on its normal exit.
@@ -392,7 +390,6 @@ impl<'a> Builder<'a, '_, '_> {
             let round = Round {
                 resolution,
                 current,
-                jumps,
             };
             let outcome = self.read_frame(
                 round,
@@ -427,11 +424,85 @@ impl<'a> Builder<'a, '_, '_> {
             self.budget.return_relocations(relocations);
         }
         set.bytes = set.data_bytes();
-        if let Err(stop) = result.and_then(|()| self.limit_depth(&mut set)) {
+        let result = result
+            .and_then(|()| self.read_continuations(resolution, jumps, &mut set))
+            .and_then(|()| self.limit_depth(&mut set));
+        if let Err(stop) = result {
             self.drop_frame_set(set);
             return Err(stop);
         }
         Ok(set)
+    }
+
+    /// Reads the continuation of every active finally frame, once per body,
+    /// since frames that share a body share its candidates. The work of each
+    /// body is charged before its candidates are read.
+    fn read_continuations(
+        &mut self,
+        resolution: &Resolution,
+        jumps: &[(u32, u32)],
+        set: &mut FrameSet,
+    ) -> Result<(), CfgStop> {
+        let count = set
+            .records
+            .iter()
+            .filter(|record| record.reason.is_none() && record.kind == Some(FrameKind::Finally))
+            .count();
+        if count == 0 {
+            return Ok(());
+        }
+        let bytes = (count * size_of::<(u32, usize)>()) as u64;
+        self.temp_reserve(bytes)?;
+        let mut bodies: Vec<(u32, usize)> = Vec::with_capacity(count);
+        bodies.extend(
+            set.records
+                .iter()
+                .enumerate()
+                .filter_map(|(position, record)| {
+                    (record.reason.is_none() && record.kind == Some(FrameKind::Finally))
+                        .then_some((record.body, position))
+                }),
+        );
+        bodies.sort_unstable();
+        let mut result = Ok(());
+        let mut start = 0;
+        while start < bodies.len() {
+            let body = bodies[start].0;
+            let end = start
+                + bodies[start..]
+                    .iter()
+                    .take_while(|&&(other, _)| other == body)
+                    .count();
+            let first = jumps.partition_point(|&(target, _)| target < body);
+            let last = jumps.partition_point(|&(target, _)| target <= body);
+            let work = (1 + (last - first) as u64).saturating_mul(CONTINUATION_PROBE_WORK);
+            if let Err(stop) = self.budget.charge_reserved_work(work) {
+                result = Err(stop);
+                break;
+            }
+            let continuation = self.finally_continuation(resolution, body, &jumps[first..last]);
+            for &(_, position) in &bodies[start..end] {
+                let record = &mut set.records[position];
+                match continuation {
+                    Continuation::Kept { cont, closing } => {
+                        record.cont = cont;
+                        record.region_end = closing;
+                        if record.terminal == 0 {
+                            record.flags |= FRAME_CONT_UNREACHED;
+                        }
+                    }
+                    Continuation::Unreached { cont } => {
+                        record.cont = cont;
+                        record.flags |= FRAME_CONT_UNREACHED;
+                    }
+                    Continuation::Missing => record.cont_issue = true,
+                }
+            }
+            start = end;
+        }
+        drop(bodies);
+        self.temp_release(bytes);
+        result
     }
 
     /// Rejects frames nested deeper than `MAX_FRAME_DEPTH`. Nesting follows
@@ -549,20 +620,8 @@ impl<'a> Builder<'a, '_, '_> {
                         record.flags |= FRAME_INDIRECT_TERMINAL;
                     }
                 }
-                match self.finally_continuation(resolution, body, round.jumps) {
-                    Continuation::Kept { cont, closing } => {
-                        record.cont = cont;
-                        record.region_end = closing;
-                        if record.terminal == 0 {
-                            record.flags |= FRAME_CONT_UNREACHED;
-                        }
-                    }
-                    Continuation::Unreached { cont } => {
-                        record.cont = cont;
-                        record.flags |= FRAME_CONT_UNREACHED;
-                    }
-                    Continuation::Missing => record.cont_issue = true,
-                }
+                // The continuation is read once per body, after every
+                // opening of the round.
             }
             FrameKind::Except | FrameKind::SafeCall => {
                 record.body = after_stub;
@@ -610,9 +669,10 @@ impl<'a> Builder<'a, '_, '_> {
     }
 
     /// The `push CONT` that follows the closing of the frame and leads into
-    /// the finally body at `body`, by fallthrough or by a direct jump.
+    /// the finally body at `body`, by fallthrough or by one of the direct
+    /// jumps to it, `jumps`.
     fn finally_continuation(
-        &self,
+        &mut self,
         resolution: &Resolution,
         body: u32,
         jumps: &[(u32, u32)],
@@ -631,17 +691,23 @@ impl<'a> Builder<'a, '_, '_> {
         if let Some(push) = body.checked_sub(5) {
             consider(push);
         }
-        let first = jumps.partition_point(|&(target, _)| target < body);
-        for &(_, jump) in jumps[first..]
-            .iter()
-            .take_while(|&&(target, _)| target == body)
-        {
+        #[cfg(test)]
+        let mut probes = 1;
+        for &(_, jump) in jumps {
+            #[cfg(test)]
+            {
+                probes += 1;
+            }
             if let Some(push) = jump.checked_sub(5)
                 && kept_len(resolution, push, 5)
                     .is_some_and(|index| resolution.records[index].end(push) == jump)
             {
                 consider(push);
             }
+        }
+        #[cfg(test)]
+        {
+            self.continuation_probes += probes;
         }
         if ambiguous {
             return Continuation::Missing;

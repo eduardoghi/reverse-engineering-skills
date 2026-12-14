@@ -74,6 +74,8 @@ pub const MAX_ON_ENTRIES: u32 = 64;
 const FRAME_RECOGNITION_WORK: u64 = 32;
 /// Reading and validating one `on` entry (two fields, relocation, target).
 const ON_ENTRY_WORK: u64 = 4;
+/// Work per push candidate read for the continuation of a finally body.
+const CONTINUATION_PROBE_WORK: u64 = 4;
 /// Identity of the routine behind one call target.
 const RTL_CALL_WORK: u64 = 8;
 /// Finish work kept aside per recognized frame and per frame target.

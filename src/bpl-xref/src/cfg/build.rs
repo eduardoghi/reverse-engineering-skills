@@ -164,6 +164,9 @@ struct Builder<'a, 'b, 'c> {
     structural_roots: bool,
     #[cfg(test)]
     reverse_pending: bool,
+    /// Push candidates examined for finally continuations.
+    #[cfg(test)]
+    continuation_probes: u64,
     budget: &'b mut CfgBudget<'c>,
 }
 
@@ -270,6 +273,8 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
             structural_roots: false,
             #[cfg(test)]
             reverse_pending: false,
+            #[cfg(test)]
+            continuation_probes: 0,
             budget,
         }
     }
@@ -2492,6 +2497,101 @@ mod tests {
         );
         assert!(with_frames > 1_000, "only {with_frames} flows with frames");
         assert!(rejected > 50, "only {rejected} flows with a rejected stub");
+    }
+
+    /// `frames` finally openings that share one body `L`, and `jumps` kept
+    /// `jmp L` sites, each behind a `jz` over it. Every stub is `jmp
+    /// HandleFinally; jmp L` with 32-bit displacements.
+    fn shared_finally_text(frames: u32, jumps: u32) -> Vec<u8> {
+        let mut text = Vec::new();
+        let rel32 = |from: u32, to: u32| to.wrapping_sub(from + 5).to_le_bytes();
+        let body = 0x1000 + 12 * frames + 7 * jumps;
+        let stubs = body + 1;
+        for frame in 0..frames {
+            text.extend_from_slice(&[0x55, 0x68]);
+            text.extend_from_slice(&(0x40_0000 + stubs + 10 * frame).to_le_bytes());
+            text.extend_from_slice(&[0x64, 0xff, 0x30, 0x64, 0x89, 0x20]);
+        }
+        for _ in 0..jumps {
+            let jump = 0x1000 + text.len() as u32 + 2;
+            text.extend_from_slice(&[0x74, 0x05, 0xe9]);
+            text.extend_from_slice(&rel32(jump, body));
+        }
+        text.push(0xc3);
+        for _ in 0..frames {
+            let stub = 0x1000 + text.len() as u32;
+            text.push(0xe9);
+            text.extend_from_slice(&rel32(
+                stub,
+                0x1600 + 0x40 * rtl::Routine::HandleFinally as u32,
+            ));
+            text.push(0xe9);
+            text.extend_from_slice(&rel32(stub + 5, body));
+        }
+        assert!(text.len() <= 0x600);
+        text.resize(0x1000, 0xcc);
+        for (routine, bytes) in rtl::signatures() {
+            let start = (routine - 0x1000) as usize;
+            text[start..start + bytes.len()].copy_from_slice(bytes);
+        }
+        text
+    }
+
+    /// Push candidates examined for finally continuations.
+    fn continuation_probes(text: &[u8]) -> (u64, Flow) {
+        let data = fixture(text);
+        let mut parent = Budget::default();
+        let view = PeView::parse(&data, &mut parent).unwrap();
+        let exports = ExportTable::parse(&view, &mut parent).unwrap();
+        let imports = ImportTable::parse(&view, &mut parent).unwrap();
+        let classes = ClassIndex::discover(&view, &mut parent).unwrap();
+        let index = CodeIndex::build(&view, &exports, &imports, &classes, &mut parent).unwrap();
+        let limits = CfgLimits::for_budget(&parent, 0x1000);
+        let mut budget = CfgBudget::new(&mut parent, limits);
+        budget.reset_flow_work();
+        let options = FlowOptions {
+            include_exceptions: true,
+            ..FlowOptions::default()
+        };
+        let mut builder = Builder::new(
+            &view,
+            &index,
+            &imports,
+            options,
+            0x1000,
+            0x2000,
+            &mut budget,
+        );
+        builder.enqueue(0x1000);
+        let factory = builder.budget.take_factory().unwrap();
+        let mut decoder = Decoder::with_factory(&view, factory)
+            .map_err(|(e, _)| e)
+            .unwrap();
+        builder.recover_structures(&mut decoder, WorkKind::InitialDecode);
+        builder.budget.return_factory(decoder.into_factory());
+        let probes = builder.continuation_probes;
+        let key = FlowKey {
+            image_id: view.id(),
+            start: Va(0x40_1000),
+            options,
+        };
+        (probes, builder.finish(key))
+    }
+
+    #[test]
+    fn finally_continuations_are_read_once_per_body() {
+        for (frames, jumps) in [(8u32, 20u32), (16, 40), (32, 80)] {
+            let (probes, flow) = continuation_probes(&shared_finally_text(frames, jumps));
+            assert_eq!(flow.exception_frames.len(), frames as usize, "{flow:?}");
+            // `L - 5` and the site before each `jmp L`, once per round for
+            // the body shared by every frame.
+            let rounds = u64::from(flow.metrics.recovery_rounds);
+            assert_eq!(
+                probes,
+                rounds * (u64::from(jumps) + 1),
+                "{frames} frames and {jumps} jumps"
+            );
+        }
     }
 
     fn same_result(left: &Flow, right: &Flow) -> bool {
