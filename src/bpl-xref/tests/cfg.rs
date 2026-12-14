@@ -503,6 +503,37 @@ fn distinct_flows_are_not_reported_as_reconstructions() {
 }
 
 #[test]
+fn seventy_distinct_flows_are_not_reconstructions() {
+    let mut text = vec![0xc3u8; 70 * 0x10];
+    for offset in (0..text.len()).step_by(0x10) {
+        text[offset] = 0xc3;
+    }
+    let data = image(&text);
+    let (view, _exports, imports, _classes, index) = indexes(&data);
+    let mut parent = Budget::default();
+    let limits = CfgLimits::for_budget(&parent, text.len() as u64);
+    let mut budget = CfgBudget::new(&mut parent, limits);
+    let mut cache = FlowCache::new();
+    for step in 0..70u32 {
+        let start = Va(BASE + u64::from(TEXT_RVA + step * 0x10));
+        cache
+            .get(
+                &view,
+                &index,
+                &imports,
+                start,
+                FlowOptions::default(),
+                &mut budget,
+            )
+            .unwrap();
+    }
+    assert_eq!(cache.stats.reconstructions, 0);
+    assert_eq!(cache.stats.misses, 70);
+    assert_eq!(cache.len(), 32);
+    assert!(cache.stats.evictions >= 38);
+}
+
+#[test]
 fn repeated_queries_hit_without_rebuilding() {
     let mut text = vec![0u8; 0x100];
     text[0..5].copy_from_slice(&[0xb8, 7, 0, 0, 0]);
