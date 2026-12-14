@@ -18,7 +18,7 @@ use std::path::Path;
 
 use bpl_xref::cfg::{CfgBudget, CfgLimits, CfgStats, FlowCache, FlowOptions};
 use bpl_xref::code_index::{CodeIndex, ExportFunction};
-use bpl_xref::locate::{Coverage, DecodedAt, Locator, Observation, Owner, Place, Via};
+use bpl_xref::locate::{Coverage, DecodedAt, Exhaustion, Locator, Observation, Owner, Place, Via};
 use bpl_xref::{Budget, ClassIndex, ExportTable, ImageBytes, ImportTable, Limits, PeView, Rva, Va};
 
 fn safe(bytes: &[u8]) -> String {
@@ -220,7 +220,7 @@ fn main() {
         cfg
     };
     if mode == "bench" {
-        for size in [1usize, 10, 100, 1000] {
+        for size in [1usize, 10, 100, 250, 1000] {
             let sample = &addresses[..size.min(addresses.len())];
             for batch in [true, false] {
                 let mut parent = Budget::new(limits);
@@ -237,15 +237,25 @@ fn main() {
                         .map(|&va| locator.decoded_at(&mut cache, &mut cfg, va).unwrap())
                         .collect()
                 };
-                let budgets = answers
-                    .iter()
-                    .filter(|answer| matches!(answer, DecodedAt::Budget(_)))
-                    .count();
+                let count = |batch_flows: bool| {
+                    answers
+                        .iter()
+                        .filter(|answer| match answer {
+                            DecodedAt::Budget(Exhaustion::BatchFlows) => batch_flows,
+                            DecodedAt::Budget(Exhaustion::Cfg(_)) => !batch_flows,
+                            _ => false,
+                        })
+                        .count()
+                };
                 println!(
-                    "{{\"addresses\":{},\"mode\":\"{}\",\"budget_answers\":{},\"stats\":{}}}",
+                    concat!(
+                        "{{\"addresses\":{},\"mode\":\"{}\",\"budget_answers\":{},",
+                        "\"batch_flow_answers\":{},\"stats\":{}}}"
+                    ),
                     sample.len(),
                     if batch { "batch" } else { "single" },
-                    budgets,
+                    count(false),
+                    count(true),
                     stats_json(cfg.stats(), &cfg, &cache)
                 );
             }

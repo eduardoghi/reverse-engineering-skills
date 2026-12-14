@@ -1369,3 +1369,80 @@ fn queries_without_any_work_left_answer_budget_or_place() {
         );
     }
 }
+
+#[test]
+fn generated_images_keep_answers_coherent_and_order_independent() {
+    let mut state = 0x6e0c_a7e5u64;
+    let mut kinds = [0usize; 8];
+    for round in 0..60 {
+        let mut pe = Pe::new();
+        let text = generated(&mut state);
+        pe.code(TEXT_RVA, &text);
+        // A second copy shifted by one byte overlaps the first one with
+        // other instruction boundaries, and prologues give weak starts.
+        pe.code(TEXT_RVA + 0x201, &text);
+        for at in (0..0x400u32).step_by(0x40) {
+            pe.code(TEXT_RVA + 0x400 + at, &[0x55, 0x8b, 0xec]);
+        }
+        pe.export("@Unit@First$qqrv", TEXT_RVA);
+        if round % 2 == 0 {
+            pe.export("Second", TEXT_RVA + 0x201);
+        }
+        let data = pe.build();
+        let (indexes, parent) = parse(&data);
+        let session = session(&indexes, parent);
+        let mut scratch = Budget::default();
+        let locator = session.locator(&mut scratch);
+        let vas: Vec<Va> = (TEXT_RVA..TEXT_RVA + 0x800).step_by(3).map(va).collect();
+        let mut parent = Budget::default();
+        let mut budget = CfgBudget::new(&mut parent, limits());
+        let mut cache = FlowCache::new();
+        let forward = locator
+            .decoded_at_many(&mut cache, &mut budget, &vas)
+            .unwrap();
+        let reversed: Vec<Va> = vas.iter().rev().copied().collect();
+        let mut parent = Budget::default();
+        let mut budget = CfgBudget::new(&mut parent, limits());
+        let mut cache = FlowCache::new();
+        let backward = locator
+            .decoded_at_many(&mut cache, &mut budget, &reversed)
+            .unwrap();
+        for (at, answer) in forward.iter().enumerate() {
+            assert_eq!(*answer, backward[vas.len() - 1 - at]);
+            let address = vas[at];
+            let slot = match answer {
+                DecodedAt::Start { via, .. } => {
+                    assert!(via.flow.start <= address);
+                    0
+                }
+                DecodedAt::Inside { start, len, via } => {
+                    assert!(*start < address && address.0 < start.0 + u64::from(*len));
+                    assert!(via.flow.start <= *start);
+                    1
+                }
+                DecodedAt::Conflict { first, second } => {
+                    assert_ne!(first.coverage, second.coverage);
+                    2
+                }
+                DecodedAt::Insufficient(_) => 3,
+                DecodedAt::NotRecovered { .. } => 4,
+                DecodedAt::Budget(_) => panic!("budget for {address:?}"),
+                DecodedAt::NotCode(_) => 5,
+                DecodedAt::Absent { .. } => panic!("absent for {address:?}"),
+            };
+            kinds[slot] += 1;
+        }
+        // A sample of single queries with a cache warmed by the batch.
+        for (at, &address) in vas.iter().enumerate().step_by(37) {
+            assert_eq!(
+                locator
+                    .decoded_at(&mut cache, &mut budget, address)
+                    .unwrap(),
+                forward[at]
+            );
+        }
+    }
+    eprintln!("answer kinds {kinds:?}");
+    assert!(kinds[0] > 500 && kinds[1] > 200, "{kinds:?}");
+    assert!(kinds[2] > 0 && kinds[3] > 0 && kinds[4] > 0, "{kinds:?}");
+}
