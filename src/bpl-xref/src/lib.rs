@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 mod address;
+pub mod cfg;
 pub mod code_index;
 mod commands;
 mod dfm;
