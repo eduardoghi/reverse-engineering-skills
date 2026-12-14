@@ -186,13 +186,14 @@ within the same mapped region. The heuristic remains a heuristic.
 
 The index records export and relocation table states, published-method table
 states, virtual classes without a known end, truncated or unreadable executable
-sections and counts of rejected call and prologue candidates. Queries use binary
-search over one sorted vector. Aliases keep separate export records but merge
+sections and counts of rejected call and prologue candidates. The VMT walk is
+limited to the file-backed region and reads only complete four-byte slots.
+Queries use binary search over one sorted vector. Aliases keep separate export records but merge
 into one start with all evidence bits.
 
 Starts are collected in a budgeted hash table and sorted once. The index charges
-memory, per-candidate work, rejection paths, hash growth, transfer, comparisons
-and sorting. Queries by binary search are not charged by the index. Consumers
+memory, every export entry, per-candidate work, rejection paths, hash growth,
+transfer, comparisons and sorting. Queries by binary search are not charged by the index. Consumers
 that iterate `starts`, `metadata_starts`, `candidate_starts`, `exports` or
 repeat `previous_start`/`next_start` must charge their own work first. No CFG,
 block recovery, exception handler or jump-table logic is part of this stage.
