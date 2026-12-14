@@ -15,7 +15,10 @@ use crate::dfm::{
 };
 use crate::rtti::{ClassIndex, MethodTarget, method_target};
 use crate::strings::{budgeted_sort, safe_bytes, safe_len};
-use crate::symbols::{ExportTable, ExportTarget, ImportTable, TableIssue, TableState};
+use crate::symbols::{
+    ExportKind, ExportTable, ExportTarget, ImportTable, TableIssue, TableState,
+    classify_export_name,
+};
 use crate::{Budget, Error, PeView, Result, Va};
 
 const MAX_CANDIDATES: usize = 10;
@@ -100,9 +103,7 @@ impl<'a> EventResolver<'a> {
         let mut invalid_by_class: HashMap<(String, String), Vec<InvalidExport>> = HashMap::new();
         for name in exports.names() {
             budget.work(name.name.len() as u64 + 1)?;
-            if name.name.starts_with(b"@$xp$")
-                || (name.name.starts_with(b"@") && name.name.ends_with(b"@"))
-            {
+            if classify_export_name(name.name) == ExportKind::Data {
                 continue;
             }
             let Some((unit, class, method)) = parse_exported_method(name.name) else {

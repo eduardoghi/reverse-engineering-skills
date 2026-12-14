@@ -28,7 +28,7 @@ pub use commands::{
     run_str as str_command, run_vmt as vmt_command,
 };
 pub use events::{DfmEvent, EventReport};
-pub use image::{AddressRegion, ImageBytes, PeKind, PeView, Section};
+pub use image::{AddressRegion, CodeClass, ImageBytes, ImageId, PeKind, PeView, Section};
 pub use limits::{Budget, Counters, Limits};
 pub use resources::{ResourceEntry, Resources};
 pub use rtti::{
@@ -38,9 +38,9 @@ pub use rtti::{
 };
 pub use strings::{StringReport, analyze as string_analysis};
 pub use symbols::{
-    BaseRelocation, ExportName, ExportTable, ExportTarget, Forwarder, ForwarderTarget, Highlow,
-    HighlowEntries, Import, ImportTable, ImportTarget, Relocations, TableIssue, TableState,
-    TableStatus,
+    BaseRelocation, ExportKind, ExportName, ExportTable, ExportTarget, Forwarder, ForwarderTarget,
+    Highlow, HighlowEntries, Import, ImportTable, ImportTarget, Relocations, TableIssue,
+    TableState, TableStatus, classify_export_name,
 };
 pub use xref::{ReferenceIndex, ReferenceSource};
 

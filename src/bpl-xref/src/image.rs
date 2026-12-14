@@ -50,6 +50,27 @@ impl ImageBytes {
     }
 }
 
+/// Identity of one concrete image. Two images with equivalent headers, base
+/// and size but different bytes get different identifiers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ImageId {
+    first: u64,
+    second: u64,
+}
+
+impl ImageId {
+    fn of(data: &[u8]) -> Self {
+        let mut first = 0xcbf2_9ce4_8422_2325u64;
+        let mut second = 0x8422_2325_cbf2_9ce4u64;
+        for &byte in data {
+            first = (first ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3);
+            second = (second ^ u64::from(byte)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            second = second.rotate_left(7);
+        }
+        Self { first, second }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PeKind {
     Pe32,
@@ -72,7 +93,7 @@ pub struct Section {
 }
 
 impl Section {
-    fn content_size(&self) -> u32 {
+    pub fn content_size(&self) -> u32 {
         if self.virtual_size == 0 {
             self.raw_size
         } else {
@@ -91,6 +112,16 @@ impl Section {
     pub fn available_raw_bytes(self) -> u32 {
         self.available
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CodeClass {
+    /// Executable extent with file-backed bytes.
+    Code,
+    /// Executable extent without a file-backed byte at this address.
+    Unbacked,
+    /// Outside every executable section or beyond its content size.
+    Outside,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -119,6 +150,7 @@ pub(crate) struct Directory {
 
 pub struct PeView<'a> {
     data: &'a [u8],
+    id: ImageId,
     kind: PeKind,
     machine: u16,
     base: Va,
@@ -135,6 +167,8 @@ pub struct PeView<'a> {
 impl<'a> PeView<'a> {
     pub fn parse(data: &'a [u8], budget: &mut Budget) -> Result<Self> {
         budget.check_file(data.len() as u64)?;
+        budget.work(data.len() as u64)?;
+        let id = ImageId::of(data);
         let dos = head::<pe::ImageDosHeader>(data, budget, "DOS header")?;
         if dos.e_magic.get(LE) != pe::IMAGE_DOS_SIGNATURE {
             return Err(Error::Malformed("DOS signature"));
@@ -257,6 +291,7 @@ impl<'a> PeView<'a> {
         file_map::index(&mut file_mappings);
         Ok(Self {
             data,
+            id,
             kind,
             machine: header.machine.get(LE).0,
             base,
@@ -269,6 +304,10 @@ impl<'a> PeView<'a> {
             section_alignment,
             file_alignment,
         })
+    }
+
+    pub fn id(&self) -> ImageId {
+        self.id
     }
 
     pub fn kind(&self) -> PeKind {
@@ -363,6 +402,26 @@ impl<'a> PeView<'a> {
                 available: end - delta,
             })
         }
+    }
+
+    pub fn code_class(&self, va: Va) -> CodeClass {
+        let Some(rva) = self.va_to_rva(va) else {
+            return CodeClass::Outside;
+        };
+        let Some(section) = self.section_at(rva) else {
+            return CodeClass::Outside;
+        };
+        if !section.executable || rva.0 - section.rva.0 >= section.content_size() {
+            return CodeClass::Outside;
+        }
+        match self.region(rva) {
+            Some(AddressRegion::File { available, .. }) if available > 0 => CodeClass::Code,
+            _ => CodeClass::Unbacked,
+        }
+    }
+
+    pub fn is_code_extent(&self, va: Va) -> bool {
+        self.code_class(va) != CodeClass::Outside
     }
 
     pub fn rva_to_offset(&self, rva: Rva) -> Option<FileOffset> {

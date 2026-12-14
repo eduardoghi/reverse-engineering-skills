@@ -5,7 +5,7 @@ use object::pe;
 
 use super::{TableIssue, TableStatus, advance};
 use crate::image::{MAX_NAME, head};
-use crate::{Budget, Error, PeKind, PeView, Result, Rva};
+use crate::{Budget, Error, ImageId, PeKind, PeView, Result, Rva};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ImportTarget<'a> {
@@ -21,6 +21,7 @@ pub struct Import<'a> {
 }
 
 pub struct ImportTable<'a> {
+    image_id: ImageId,
     modules: Vec<&'a [u8]>,
     imports: Vec<Import<'a>>,
     by_slot: Vec<u32>,
@@ -30,6 +31,7 @@ pub struct ImportTable<'a> {
 impl<'a> ImportTable<'a> {
     pub fn parse(image: &PeView<'a>, budget: &mut Budget) -> Result<Self> {
         let mut result = Self {
+            image_id: image.id(),
             modules: Vec::new(),
             imports: Vec::new(),
             by_slot: Vec::new(),
@@ -41,7 +43,10 @@ impl<'a> ImportTable<'a> {
         else {
             return Ok(result);
         };
-        advance(dir.rva, dir.size)?;
+        if advance(dir.rva, dir.size).is_err() {
+            result.status.damage(TableIssue::Directory);
+            return Ok(result);
+        }
         let Some(span) = result
             .status
             .recover(image.tail(dir.rva), TableIssue::Directory)?
@@ -84,7 +89,6 @@ impl<'a> ImportTable<'a> {
         if !terminated {
             result.status.damage(TableIssue::ImportTerminator);
         }
-        result.status.finish(!result.imports.is_empty());
         budget.allocate(&mut result.by_slot, result.imports.len())?;
         result.by_slot.extend(0..result.imports.len() as u32);
         budget.sort(result.by_slot.len())?;
@@ -92,13 +96,24 @@ impl<'a> ImportTable<'a> {
             .by_slot
             .sort_unstable_by_key(|&i| result.imports[i as usize].slot);
         let width = if image.kind() == PeKind::Pe32 { 4 } else { 8 };
-        for pair in result.by_slot.windows(2) {
-            let first = result.imports[pair[0] as usize].slot;
-            let second = result.imports[pair[1] as usize].slot;
-            if second.0 - first.0 < width {
-                return Err(Error::Malformed("overlapping import slots"));
+        let mut unique = Vec::new();
+        budget.allocate(&mut unique, result.by_slot.len())?;
+        let mut overlap = false;
+        for &index in &result.by_slot {
+            let slot = result.imports[index as usize].slot;
+            if let Some(&previous) = unique.last()
+                && slot.0 - result.imports[previous as usize].slot.0 < width
+            {
+                overlap = true;
+                continue;
             }
+            unique.push(index);
         }
+        if overlap {
+            result.status.damage(TableIssue::ImportThunk);
+        }
+        result.by_slot = unique;
+        result.status.finish(!result.imports.is_empty());
         Ok(result)
     }
 
@@ -141,6 +156,10 @@ impl<'a> ImportTable<'a> {
             slot = advance(slot, width)?;
         }
         Err(Error::Malformed("missing import thunk terminator"))
+    }
+
+    pub(crate) fn image_id(&self) -> ImageId {
+        self.image_id
     }
 
     pub fn status(&self) -> &TableStatus {

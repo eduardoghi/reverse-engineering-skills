@@ -303,13 +303,7 @@ pub(crate) fn pchar_catalog_at(
 }
 
 pub(crate) fn in_code(image: &PeView<'_>, va: Va) -> bool {
-    let Some(rva) = image.va_to_rva(va) else {
-        return false;
-    };
-    let Some(section) = image.section_at(rva) else {
-        return false;
-    };
-    section.executable && rva.0 - section.rva.0 < section.virtual_size
+    image.is_code_extent(va)
 }
 
 pub(crate) fn safe_bytes(name: &[u8]) -> String {
@@ -426,11 +420,7 @@ pub(crate) fn for_each_section_bytes<'a>(
         if executable_only && !section.executable {
             continue;
         }
-        let declared = if section.virtual_size == 0 {
-            section.raw_size
-        } else {
-            section.raw_size.min(section.virtual_size)
-        };
+        let declared = section.raw_size.min(section.content_size());
         let tail = match image.tail(section.rva) {
             Ok(tail) => tail,
             Err(Error::Malformed(_)) => continue,

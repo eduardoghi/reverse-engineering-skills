@@ -96,7 +96,10 @@ fn walk(
     let Some(dir) = status.directory(image, pe::IMAGE_DIRECTORY_ENTRY_BASERELOC)? else {
         return Ok(status);
     };
-    advance(dir.rva, dir.size)?;
+    if advance(dir.rva, dir.size).is_err() {
+        status.damage(TableIssue::Directory);
+        return Ok(status);
+    }
     let Some(tail) = status.recover(image.tail(dir.rva), TableIssue::Directory)? else {
         return Ok(status);
     };
@@ -142,7 +145,10 @@ fn walk(
             if kind == pe::IMAGE_REL_BASED_ABSOLUTE {
                 continue;
             }
-            let rva = advance(page, u32::from(word & 0xfff))?;
+            let Ok(rva) = advance(page, u32::from(word & 0xfff)) else {
+                status.damage(TableIssue::RelocationTarget);
+                continue;
+            };
             let (width, adjustment) = match kind {
                 pe::IMAGE_REL_BASED_HIGH | pe::IMAGE_REL_BASED_LOW => (2, 0),
                 pe::IMAGE_REL_BASED_HIGHLOW => (4, 0),

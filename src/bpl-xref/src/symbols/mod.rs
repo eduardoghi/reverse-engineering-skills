@@ -3,7 +3,10 @@ mod imports;
 mod relocations;
 mod status;
 
-pub use exports::{ExportName, ExportTable, ExportTarget, Forwarder, ForwarderTarget};
+pub use exports::{
+    ExportKind, ExportName, ExportTable, ExportTarget, Forwarder, ForwarderTarget,
+    classify_export_name,
+};
 pub use imports::{Import, ImportTable, ImportTarget};
 pub use relocations::{BaseRelocation, Highlow, HighlowEntries, Relocations};
 pub use status::{TableIssue, TableState, TableStatus};
