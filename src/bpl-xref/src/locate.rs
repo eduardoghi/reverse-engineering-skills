@@ -44,9 +44,9 @@ use crate::{Budget, ClassIndex, CodeClass, Error, PeView, Result, Rva, Va};
 
 /// Index starts examined for one address, nearest first.
 pub const MAX_CANDIDATES: usize = 4;
-/// Distinct candidate flows that one batch may need. Addresses beyond the
-/// ceiling, in ascending address order, are answered with
-/// `Exhaustion::BatchFlows` before any flow is built.
+/// Distinct candidate flows that one batch may need. In ascending address
+/// order, an address whose new candidate flows would pass the ceiling is
+/// answered with `Exhaustion::BatchFlows` before any flow is built.
 pub const MAX_BATCH_FLOWS: usize = 1024;
 
 /// Placing one address and searching its candidates (a few binary searches).
@@ -655,8 +655,11 @@ impl<'a> Locator<'a> {
         let levels = u64::from(vas.len().max(1).ilog2() + 1);
         // Without the sorting work, every address is answered from its place.
         budget.charge_work((vas.len() as u64).saturating_mul(levels), WorkKind::Query)?;
+        // Unstable sorts work in place, so the reservation covers them. The
+        // order among equal addresses does not matter, since they share one
+        // planned entry.
         let mut order: Vec<usize> = (0..vas.len()).collect();
-        order.sort_by_key(|&at| vas[at].0);
+        order.sort_unstable_by_key(|&at| vas[at].0);
         let mut planned: Vec<Planned> = Vec::with_capacity(vas.len());
         let mut slots = vec![0u32; vas.len()];
         for &at in &order {
@@ -675,18 +678,15 @@ impl<'a> Locator<'a> {
 
         // Places and candidates, in ascending address order. The candidate
         // windows of ascending addresses never move back, so positions above
-        // the highest one seen so far are the new distinct flows.
+        // the highest one seen so far are the new distinct flows. An address
+        // whose new flows do not fit under the ceiling is refused, and a later
+        // address that needs fewer new flows, or none, still goes ahead.
         let mut distinct = 0usize;
         let mut highest: Option<u32> = None;
-        let mut over_ceiling = false;
         let mut members: Vec<Member> = Vec::with_capacity(vas.len() * MAX_CANDIDATES);
         for (number, item) in planned.iter_mut().enumerate() {
             item.place = self.place(item.va);
             if !item.place.is_backed_code() {
-                continue;
-            }
-            if over_ceiling {
-                item.refused = Some(Exhaustion::BatchFlows);
                 continue;
             }
             if let Err(stop) = budget.charge_work(PLAN_WORK, WorkKind::Query) {
@@ -702,7 +702,6 @@ impl<'a> Locator<'a> {
                 .filter(|&&position| highest.is_none_or(|highest| position > highest))
                 .count();
             if distinct + new > MAX_BATCH_FLOWS {
-                over_ceiling = true;
                 item.refused = Some(Exhaustion::BatchFlows);
                 continue;
             }
@@ -718,7 +717,8 @@ impl<'a> Locator<'a> {
                 });
             }
         }
-        members.sort_by_key(|member| (member.position, member.planned));
+        // Each address has distinct candidate positions, so the key is unique.
+        members.sort_unstable_by_key(|member| (member.position, member.planned));
 
         let mut offsets: Vec<u32> = Vec::with_capacity(vas.len());
         let mut group = 0usize;

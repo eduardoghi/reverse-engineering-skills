@@ -642,8 +642,10 @@ depends only on the address. It does not depend on the cache, on the order of a
 batch or on the other addresses of a batch. A batch fetches each distinct
 candidate flow once and walks each block once per flow for all its addresses,
 so it only reduces work. A batch needs at most `MAX_BATCH_FLOWS` (1 024)
-distinct candidate flows. Addresses that would need more, in ascending order,
-are answered `Budget(BatchFlows)` before any flow is built. The working memory
+distinct candidate flows. In ascending address order, an address whose new
+candidate flows would pass the ceiling is answered `Budget(BatchFlows)` before
+any flow is built, and a later address that needs fewer new flows, or none,
+still goes ahead. The working memory
 of a batch and its answers are reserved before it starts and released after
 every working buffer is dropped. A batch never fails for a quota. When its
 working memory or its sorting work does not fit, every code address is answered
