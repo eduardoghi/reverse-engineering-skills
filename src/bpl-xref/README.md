@@ -332,3 +332,112 @@ cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 ```
+
+## CFG
+
+`cfg` builds control-flow graphs on demand from a validated `PeView` and its
+`CodeIndex`. It stores compact blocks and edges, not the 184-byte `Instruction`
+IR. Instructions are re-decoded from the mapped image when a later stage needs
+operands, text or accesses. A `Flow` keeps 16-byte `BasicBlock` records, 8-byte
+`Edge` records, one 8-byte `CallRef` per call site and a sorted block index.
+
+`FLOW_LIMIT` is still an address span of `0x40000` bytes, measured from the flow
+start and clipped to the containing section. It is not an instruction count.
+`FLOW_CACHE_ENTRIES` limits the cache to 32 simultaneous flows by count; it is
+neither a work nor a memory budget. Instruction, block and edge limits are
+separate.
+
+### Budget
+
+`CfgBudget` is a child of the session `Budget` and never creates an independent
+allocation ceiling, because every reservation and every CFG-owned work unit is
+charged to the parent first. Decoder work is charged by the decoder itself; the CFG
+observes the parent's work counter before and after the call and attributes the
+difference to `initial_decode_work` or `reconstruction_work` without charging it
+twice.
+
+The budget tracks live memory, peak live memory, cumulative allocations, session
+work, per-flow work and work spent re-decoding. Releasing cache or temporary
+memory lowers live bytes only. Cumulative allocations and work are never
+restored, so eviction cannot make room by forgetting what was already spent.
+
+Blocks and edges charge construction work and temporary memory while the flow is
+built. The completed flow reports the effective capacity of its collections as
+`live_bytes`; the cache reserves that amount separately. Temporary memory is
+released when construction ends. A flow larger than `single_flow_bytes` is
+returned but not cached.
+
+### Cache
+
+`FlowKey` contains the full `ImageId`, the start VA and the complete
+`FlowOptions`, not a hash of the options. `ImageId` comes from `PeView` and must
+match `CodeIndex::image_id()` and `ImportTable::image_id()`; a mismatch is an
+error, never a cache hit. The cache is LRU by both entry count and live bytes.
+
+A `Complete` flow is reusable. A partial result built under a failed quota is not
+cached, and eviction does not try to finish it in place. The returned reference
+borrows the cache, so a consumer cannot retain a flow across eviction; memory
+held by consumers is therefore zero by construction. When an entry is evicted,
+only live bytes drop. Separate counters record hits, misses, evictions,
+reconstructions and uncached results, including flows that exceeded the single
+flow limit.
+
+Repeated reconstruction is bounded by an absolute re-decode work quota and by
+the session work quota, both reported as a partial flow. The budget does not keep
+an unbounded history of addresses; the cache keeps the last 128 evicted keys only
+to classify a miss as a reconstruction instead of a first-time flow.
+
+### Boundaries and evidence
+
+A branch target inside an existing block splits the block at a decoded
+instruction boundary. A target inside the bytes of an instruction is recorded as
+an unresolved edge with `InsideInstruction` and does not silently rewrite the
+decoded sequence. Blocks are built from the decoded map and the leader set after
+decoding, so the result does not depend on the order in which targets were
+queued. Temporary `Decoded` records hold length, flow control, condition and
+target only.
+
+Only `CodeIndex` metadata starts (exports, published methods, VMT slots) end a
+flow at a separate function. A structural or byte-scan candidate inside a
+recovered region does not stop the analysis. `SECTION_START` and
+`EXPORT_UNKNOWN` are not promoted to function seeds by the CFG, and an export
+whose `ExportKind` is `Data` never becomes a function start.
+
+A call reference is created only from an instruction reached by a valid decoded
+sequence. Each entry keeps its own site, target and classification (`Local`,
+`ImportUnambiguous`, `ImportAmbiguous` or `Unresolved`). Two calls to the same
+target remain two references. Calls do not expand the target flow. A raw `E8`
+byte inside another instruction or in data does not create a reference.
+`Near16` targets keep their 16-bit semantics; a target that does not map to code
+is unresolved and is not treated as a truncated 32-bit address.
+
+### States
+
+`Complete` means complete within the enabled scope. Exception handlers, jump
+tables and the final `stack_pointer_increment` model are not implemented, so a
+flow that reaches only ordinary code is still complete. An unresolved indirect
+call does not make the intraprocedural flow incomplete.
+
+`Partial` carries a reason (a resource such as `Span`, `Instructions`, `Blocks`,
+`Edges`, `SessionWork`, `FlowWork`, `LiveMemory`, `CacheMemory` or `Redecode`, an
+invalid instruction, a structural conflict, or an unresolved target). `Failed` is reserved
+for an invalid start, image mismatch or internal inconsistency. Invalid
+instructions, overlaps and quotas stay distinct, and a quota failure never
+surfaces as a fatal `Error::Limit`.
+
+### Measurements
+
+The probe builds real flows and reports budget and cache counters:
+
+```sh
+cargo run --release --example cfg_probe -- build FILE 200
+cargo run --release --example cfg_probe -- alternate FILE 40 4
+```
+
+On package B, 200 metadata flows took 7.3 ms, 23 832 instructions, 1 302
+blocks (18 instructions per block), 21 KiB for the largest flow and 317 KiB peak
+live memory. package A took 2.6 ms, 7 402 instructions and 64 KiB peak.
+Alternating over 40 flows with a 32-entry cache produces only misses,
+reconstructions for 120 of 160 queries and about 2.4 times the work of distinct
+builds, still far below the re-decode quota. These caps are initial values to be
+validated on wider corpora, not proven ceilings.
