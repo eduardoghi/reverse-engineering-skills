@@ -10,10 +10,11 @@ use std::mem::size_of;
 
 use memchr::memchr_iter;
 
-use crate::rtti::{CandidateSource, ClassIndex};
-use crate::strings::{budgeted_sort, in_code};
-use crate::symbols::{ExportTable, ExportTarget, TableIssue, TableState};
-use crate::{Budget, Error, PeView, Result, Va};
+use crate::rtti::{CandidateSource, ClassIndex, MethodTarget, method_target};
+use crate::strings::budgeted_sort;
+use crate::symbols::{ExportTable, ExportTarget, ImportTable, TableIssue, TableState};
+use crate::x86::{DecodeError, validate_32_bit_image};
+use crate::{Budget, Error, PeView, Result, Rva, Va};
 
 const PROLOGUE: [u8; 3] = [0x55, 0x8b, 0xec];
 const CALL_OPCODE: u8 = 0xe8;
@@ -117,10 +118,32 @@ pub struct CandidateCounts {
     pub prologues: u64,
     pub accepted: u64,
     pub outside_code: u64,
+    pub unbacked_code: u64,
+    pub import_slot: u64,
     pub unaligned: u64,
     pub no_file_byte: u64,
     pub no_room_before: u64,
+    pub cross_region: u64,
     pub no_boundary: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct TargetCounts {
+    pub accepted: u64,
+    pub outside_code: u64,
+    pub unbacked_code: u64,
+    pub import_slot: u64,
+}
+
+impl TargetCounts {
+    fn add(&mut self, target: MethodTarget) {
+        match target {
+            MethodTarget::Code => self.accepted += 1,
+            MethodTarget::OutsideCode => self.outside_code += 1,
+            MethodTarget::UnbackedCode => self.unbacked_code += 1,
+            MethodTarget::ImportSlot => self.import_slot += 1,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -139,6 +162,9 @@ pub struct IndexState {
     pub relocation_state: TableState,
     pub relocation_issues: Vec<(TableIssue, u64)>,
     pub published_methods: StateCounts,
+    pub export_targets: TargetCounts,
+    pub published_targets: TargetCounts,
+    pub vmt_targets: TargetCounts,
     pub vmt_without_end: u64,
     pub scan: ScanCounts,
 }
@@ -156,17 +182,27 @@ impl<'a> CodeIndex<'a> {
     pub fn build(
         image: &PeView<'a>,
         exports: &ExportTable<'a>,
+        imports: &ImportTable<'_>,
         classes: &ClassIndex,
         budget: &mut Budget,
     ) -> Result<Self> {
+        validate_32_bit_image(image).map_err(validation_error)?;
         let mut starts = StartSet::new();
         let mut exported = Vec::new();
         let mut candidates = CandidateCounts::default();
-        let mut published_methods = StateCounts::default();
-        let mut vmt_without_end = 0u64;
+        let mut class_state = ClassAccumulators::default();
+        let mut export_targets = TargetCounts::default();
         let mut scan = ScanCounts::default();
 
-        collect_exports(image, exports, budget, &mut starts, &mut exported)?;
+        collect_exports(
+            image,
+            exports,
+            imports,
+            budget,
+            &mut starts,
+            &mut exported,
+            &mut export_targets,
+        )?;
         budgeted_sort(
             &mut exported,
             budget,
@@ -177,12 +213,19 @@ impl<'a> CodeIndex<'a> {
         collect_classes(
             image,
             classes,
+            imports,
             budget,
             &mut starts,
-            &mut published_methods,
-            &mut vmt_without_end,
+            &mut class_state,
         )?;
-        scan_executable(image, budget, &mut starts, &mut candidates, &mut scan)?;
+        scan_executable(
+            image,
+            imports,
+            budget,
+            &mut starts,
+            &mut candidates,
+            &mut scan,
+        )?;
 
         let mut starts = starts.into_sorted(budget)?;
         budget.work(starts.len() as u64)?;
@@ -210,8 +253,11 @@ impl<'a> CodeIndex<'a> {
             class_source: classes.source(),
             relocation_state: classes.relocation_state(),
             relocation_issues,
-            published_methods,
-            vmt_without_end,
+            published_methods: class_state.published_methods,
+            export_targets,
+            published_targets: class_state.published_targets,
+            vmt_targets: class_state.vmt_targets,
+            vmt_without_end: class_state.vmt_without_end,
             scan,
         };
         Ok(Self {
@@ -263,19 +309,25 @@ impl<'a> CodeIndex<'a> {
         self.start(va).is_some()
     }
 
-    /// Nearest start at or before `va`.
+    /// Nearest start at or before `va`. This binary search is not charged by
+    /// the index. Consumers that perform repeated queries must charge their own
+    /// work before calling it.
     pub fn previous_start(&self, va: Va) -> Option<&FunctionStart> {
         let index = self.starts.partition_point(|start| start.va.0 <= va.0);
         self.starts.get(index.checked_sub(1)?)
     }
 
-    /// Nearest start strictly after `va`.
+    /// Nearest start strictly after `va`. This binary search is not charged by
+    /// the index. Consumers that perform repeated queries must charge their own
+    /// work before calling it.
     pub fn next_start(&self, va: Va) -> Option<&FunctionStart> {
         let index = self.starts.partition_point(|start| start.va.0 <= va.0);
         self.starts.get(index)
     }
 
-    /// Starts backed by export or published-method metadata.
+    /// Starts backed by export or published-method metadata. Iteration is
+    /// linear and must be charged by the consumer when it repeats over a large
+    /// index.
     pub fn metadata_starts(&self) -> impl Iterator<Item = &FunctionStart> + '_ {
         self.starts_with_evidence(StartEvidence::EXPORT | StartEvidence::PUBLISHED_METHOD)
     }
@@ -288,12 +340,23 @@ impl<'a> CodeIndex<'a> {
     }
 }
 
+fn validation_error(error: DecodeError) -> Error {
+    match error {
+        DecodeError::UnsupportedImage { .. } => Error::Malformed("code index requires PE32 I386"),
+        DecodeError::AddressSpace => Error::Malformed("code index address space"),
+        DecodeError::Budget(error) => error,
+        _ => Error::Malformed("code index image"),
+    }
+}
+
 fn collect_exports<'a>(
     image: &PeView<'a>,
     exports: &ExportTable<'a>,
+    imports: &ImportTable<'_>,
     budget: &mut Budget,
     starts: &mut StartSet,
     exported: &mut Vec<ExportFunction<'a>>,
+    targets: &mut TargetCounts,
 ) -> Result<()> {
     for name in exports.names() {
         let bytes = name.name;
@@ -309,7 +372,9 @@ fn collect_exports<'a>(
         let Some(va) = image.rva_to_va(rva) else {
             continue;
         };
-        if !in_code(image, va) {
+        let target = method_target(image, imports, va, budget)?;
+        targets.add(target);
+        if target != MethodTarget::Code {
             continue;
         }
         budget.work((bytes.len() as u64).saturating_add(1))?;
@@ -326,40 +391,70 @@ fn collect_exports<'a>(
     Ok(())
 }
 
+#[derive(Default)]
+struct ClassAccumulators {
+    published_methods: StateCounts,
+    published_targets: TargetCounts,
+    vmt_targets: TargetCounts,
+    vmt_without_end: u64,
+}
+
 fn collect_classes(
     image: &PeView<'_>,
     classes: &ClassIndex,
+    imports: &ImportTable<'_>,
     budget: &mut Budget,
     starts: &mut StartSet,
-    published_methods: &mut StateCounts,
-    vmt_without_end: &mut u64,
+    state: &mut ClassAccumulators,
 ) -> Result<()> {
     for class in classes.classes() {
         let methods = classes.published_methods(image, class.vmt, budget)?;
-        published_methods.add(methods.status.state());
+        state.published_methods.add(methods.status.state());
         for method in methods.methods {
-            if !in_code(image, method.code) {
+            let target = method_target(image, imports, method.code, budget)?;
+            state.published_targets.add(target);
+            if target != MethodTarget::Code {
                 continue;
             }
             budget.work(method.name.len() as u64)?;
             starts.insert(budget, method.code, StartEvidence::PUBLISHED_METHOD)?;
         }
         let Some(end) = classes.vmt_end(class.vmt) else {
-            *vmt_without_end += 1;
+            state.vmt_without_end += 1;
             continue;
         };
         if end.0 <= class.vmt.0 {
             continue;
         }
-        let bytes = end.0 - class.vmt.0;
-        let count = bytes / 4;
-        budget.work(count)?;
-        let mut offset = 0i32;
-        while (offset as u64) < bytes {
-            if let Some(target) = classes.virtual_slot(image, class.vmt, offset, budget)? {
-                starts.insert(budget, target, StartEvidence::VMT_SLOT)?;
+        let Some(vmt_rva) = image.va_to_rva(class.vmt) else {
+            continue;
+        };
+        let backed_end = match image.region(vmt_rva) {
+            Some(crate::AddressRegion::File { available, .. }) if available > 0 => {
+                class.vmt.0.saturating_add(u64::from(available))
             }
-            offset = offset.saturating_add(4);
+            _ => continue,
+        };
+        let end = end.0.min(backed_end);
+        if end <= class.vmt.0 {
+            continue;
+        }
+        let bytes = end - class.vmt.0;
+        let count = bytes / 4;
+        budget.work(count.saturating_mul(16))?;
+        let mut offset = 0u64;
+        while offset < bytes {
+            let Ok(offset_i32) = i32::try_from(offset) else {
+                break;
+            };
+            if let Some(target) = classes.virtual_slot(image, class.vmt, offset_i32, budget)? {
+                let kind = method_target(image, imports, target, budget)?;
+                state.vmt_targets.add(kind);
+                if kind == MethodTarget::Code {
+                    starts.insert(budget, target, StartEvidence::VMT_SLOT)?;
+                }
+            }
+            offset += 4;
         }
     }
     Ok(())
@@ -367,6 +462,7 @@ fn collect_classes(
 
 fn scan_executable(
     image: &PeView<'_>,
+    imports: &ImportTable<'_>,
     budget: &mut Budget,
     starts: &mut StartSet,
     candidates: &mut CandidateCounts,
@@ -385,11 +481,11 @@ fn scan_executable(
             continue;
         }
         let length = body.min(section.available_mapped_bytes());
-        if length == 0 {
-            continue;
-        }
         if length < body {
             scan.truncated_sections += 1;
+        }
+        if length == 0 {
+            continue;
         }
         let chunk = match image.read(section.rva, length, budget) {
             Ok(chunk) => chunk,
@@ -405,7 +501,7 @@ fn scan_executable(
             .rva_to_va(section.rva)
             .ok_or(Error::Overflow("code section address"))?;
 
-        budget.work(u64::from(length))?;
+        budget.work(u64::from(length).saturating_mul(2))?;
         for position in memchr_iter(CALL_OPCODE, chunk) {
             if position + 5 > chunk.len() {
                 continue;
@@ -421,6 +517,7 @@ fn scan_executable(
             let target = Va(next.wrapping_add_signed(i64::from(relative)) & u64::from(u32::MAX));
             consider_candidate(
                 image,
+                imports,
                 budget,
                 starts,
                 candidates,
@@ -439,6 +536,7 @@ fn scan_executable(
             let target = Va(base.0 + position as u64);
             consider_candidate(
                 image,
+                imports,
                 budget,
                 starts,
                 candidates,
@@ -452,15 +550,27 @@ fn scan_executable(
 
 fn consider_candidate(
     image: &PeView<'_>,
+    imports: &ImportTable<'_>,
     budget: &mut Budget,
     starts: &mut StartSet,
     candidates: &mut CandidateCounts,
     va: Va,
     evidence: u8,
 ) -> Result<()> {
-    if !in_code(image, va) {
-        candidates.outside_code += 1;
-        return Ok(());
+    match method_target(image, imports, va, budget)? {
+        MethodTarget::Code => {}
+        MethodTarget::OutsideCode => {
+            candidates.outside_code += 1;
+            return Ok(());
+        }
+        MethodTarget::UnbackedCode => {
+            candidates.unbacked_code += 1;
+            return Ok(());
+        }
+        MethodTarget::ImportSlot => {
+            candidates.import_slot += 1;
+            return Ok(());
+        }
     }
     match boundary_reason(image, va, budget)? {
         BoundaryReason::Ok => {
@@ -470,6 +580,7 @@ fn consider_candidate(
         BoundaryReason::Unaligned => candidates.unaligned += 1,
         BoundaryReason::NoFileByte => candidates.no_file_byte += 1,
         BoundaryReason::NoRoomBefore => candidates.no_room_before += 1,
+        BoundaryReason::CrossRegion => candidates.cross_region += 1,
         BoundaryReason::NoPattern => candidates.no_boundary += 1,
     }
     Ok(())
@@ -493,6 +604,8 @@ impl StartSet {
             return Ok(());
         }
         if self.entries.len() == self.entries.capacity() {
+            // Rehashing moves every resident entry.
+            budget.work(self.entries.len() as u64)?;
             let next = self.entries.capacity().saturating_mul(2).max(32);
             // Capacity plus hashbrown bucket and control-byte overhead. The
             // factor is deliberately above the exact key and evidence size.
@@ -511,6 +624,7 @@ impl StartSet {
     fn into_sorted(self, budget: &mut Budget) -> Result<Vec<FunctionStart>> {
         let mut starts = Vec::new();
         budget.allocate(&mut starts, self.entries.len())?;
+        budget.work(self.entries.len() as u64)?;
         for (va, evidence) in self.entries {
             starts.push(FunctionStart {
                 va: Va(va),
@@ -529,34 +643,49 @@ enum BoundaryReason {
     Unaligned,
     NoFileByte,
     NoRoomBefore,
+    CrossRegion,
     NoPattern,
 }
 
 /// The boundary heuristic shared by call and prologue scans.
 ///
 /// An address that passes is aligned to four bytes and follows a return,
-/// short jump, padding or epilogue pattern. It is not proof of a function or
-/// of a valid instruction start.
+/// short jump, padding or epilogue pattern in the same mapped region. It is
+/// not proof of a function or of a valid instruction start. The three bytes
+/// before the address are read through `PeView`, including the region check.
 pub fn boundary(image: &PeView<'_>, va: Va, budget: &mut Budget) -> Result<bool> {
     Ok(boundary_reason(image, va, budget)? == BoundaryReason::Ok)
 }
 
 fn boundary_reason(image: &PeView<'_>, va: Va, budget: &mut Budget) -> Result<BoundaryReason> {
+    budget.work(1)?;
     if !va.0.is_multiple_of(4) {
         return Ok(BoundaryReason::Unaligned);
     }
     let Some(rva) = image.va_to_rva(va) else {
         return Ok(BoundaryReason::NoFileByte);
     };
-    let Some(crate::AddressRegion::File { offset, .. }) = image.region(rva) else {
-        return Ok(BoundaryReason::NoFileByte);
-    };
-    let offset = offset.0 as usize;
-    if offset < 3 || offset > image.data().len() {
+    match image.region(rva) {
+        Some(crate::AddressRegion::File { available, .. }) if available > 0 => {}
+        _ => return Ok(BoundaryReason::NoFileByte),
+    }
+    if rva.0 < 3 {
         return Ok(BoundaryReason::NoRoomBefore);
     }
-    budget.work(3)?;
-    let before = &image.data()[offset - 3..offset];
+    let previous_rva = Rva(rva.0 - 3);
+    let same_region = match (image.section_at(rva), image.section_at(previous_rva)) {
+        (Some(current), Some(previous)) => current.rva == previous.rva,
+        (None, None) => rva.0 < image.headers_size(),
+        _ => false,
+    };
+    if !same_region {
+        return Ok(BoundaryReason::CrossRegion);
+    }
+    let before = match image.read(previous_rva, 3, budget) {
+        Ok(before) => before,
+        Err(Error::Malformed(_)) => return Ok(BoundaryReason::NoRoomBefore),
+        Err(error) => return Err(error),
+    };
     let ok = matches!(before[2], 0xc3 | 0x90 | 0xcc | 0x00)
         || before[1..3] == [0x8b, 0xc0]
         || before == [0x8d, 0x40, 0x00]
