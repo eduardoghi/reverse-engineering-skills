@@ -74,13 +74,18 @@ impl RelocationIndex {
             .directory(object::pe::IMAGE_DIRECTORY_ENTRY_BASERELOC)
             .ok()
             .flatten()
-            .map_or(0, |directory| u64::from(directory.size));
+            .map_or(0, |directory| {
+                // A declared size past the file bytes is damage, not data.
+                let available = image.tail(directory.rva).map_or(0, |tail| tail.len());
+                u64::from(directory.size).min(available as u64)
+            });
         size.saturating_mul(2)
     }
 
     pub(crate) fn build(image: &PeView<'_>, budget: &mut Budget) -> crate::Result<Self> {
         let bound = Self::reserve_bound(image) / 4;
-        let mut targets = Vec::new();
+        // Exact capacity, so the index never grows past its reservation.
+        let mut targets = Vec::with_capacity(bound as usize);
         let status = Relocations::scan_highlow(image, budget, |_, rva| {
             if (targets.len() as u64) < bound {
                 targets.push(rva.0);
@@ -531,6 +536,20 @@ impl Builder<'_, '_, '_> {
 
     pub(super) fn structure(&mut self, set: &TableSet) -> Result<Structure, CfgStop> {
         let mut structure = Structure::empty();
+        let filled = self.fill_structure(set, &mut structure);
+        structure.bytes = (structure.successors.capacity() * size_of::<(u32, u32)>()
+            + structure.ranges.capacity() * size_of::<(u32, u32, u32)>())
+            as u64;
+        if let Err(stop) = filled {
+            self.release_structure(structure);
+            return Err(stop);
+        }
+        structure.successors.sort_unstable();
+        structure.ranges.sort_unstable();
+        Ok(structure)
+    }
+
+    fn fill_structure(&mut self, set: &TableSet, structure: &mut Structure) -> Result<(), CfgStop> {
         for record in set.active() {
             for &target in set.targets(record) {
                 push_accounted(
@@ -549,12 +568,7 @@ impl Builder<'_, '_, '_> {
                 )?;
             }
         }
-        structure.successors.sort_unstable();
-        structure.ranges.sort_unstable();
-        structure.bytes = (structure.successors.capacity() * size_of::<(u32, u32)>()
-            + structure.ranges.capacity() * size_of::<(u32, u32, u32)>())
-            as u64;
-        Ok(structure)
+        Ok(())
     }
 
     pub(super) fn release_structure(&mut self, structure: Structure) {
@@ -657,7 +671,11 @@ impl Builder<'_, '_, '_> {
         let mut dropped_ranges = vec![false; structure.ranges.len()];
         let mut stack: Vec<u32> = Vec::with_capacity(count);
         let mut repairs = 0u32;
-        let pass = (count as u64).saturating_mul(RESOLVE_WORK);
+        // Each pass visits every candidate, structural edge and range.
+        let pass = (count as u64)
+            .saturating_add(structure.successors.len() as u64)
+            .saturating_add(structure.ranges.len() as u64)
+            .saturating_mul(RESOLVE_WORK);
         loop {
             self.budget.charge_reserved_work(pass)?;
             graph.reach(excluded, reach, &mut stack);
@@ -698,7 +716,7 @@ impl Builder<'_, '_, '_> {
                 }
                 let first = graph
                     .keys
-                    .partition_point(|&key| key < start)
+                    .partition_point(|&key| key < start.saturating_sub(MAX_INSTRUCTION_BYTES))
                     .saturating_sub(1);
                 let hit = (first..count)
                     .take_while(|&index| graph.keys[index] < end)
@@ -1075,7 +1093,8 @@ impl Builder<'_, '_, '_> {
         let mut low_byte_load = false;
         let mut phase = Phase::BeforeBranch;
         let mut current = site_index;
-        for _ in 0..MAX_BOUND_CHAIN {
+        // The chain counts the jump itself.
+        for _ in 1..MAX_BOUND_CHAIN {
             let current_rva = resolution.keys[current];
             let Some(previous) = resolution.previous_kept(current) else {
                 return Ok(Err(UnresolvedReason::JumpTableNoBound));
@@ -1220,7 +1239,12 @@ impl Builder<'_, '_, '_> {
         set: &mut TableSet,
     ) -> Result<(), CfgStop> {
         let records = set.records.len() as u64;
-        let bytes = records.saturating_mul(2 * size_of::<(u32, u32, usize)>() as u64 + 16);
+        // Two ranges, an overlap flag, two prefix entries and a verdict per record.
+        let per_record = 2 * size_of::<(u32, u8, u32, usize)>()
+            + 1
+            + 2 * size_of::<(u32, u32)>()
+            + size_of::<(Option<UnresolvedReason>, bool)>();
+        let bytes = records.saturating_mul(per_record as u64);
         self.temp_reserve(bytes)?;
         let work = records
             .saturating_mul(4)
@@ -1235,31 +1259,36 @@ impl Builder<'_, '_, '_> {
     }
 
     fn mark_conflicts(&self, resolution: &Resolution, current: &TableSet, set: &mut TableSet) {
-        let mut ranges: Vec<(u32, u32, usize)> = Vec::with_capacity(set.records.len() * 2);
+        let mut ranges: Vec<(u32, u8, u32, usize)> = Vec::with_capacity(set.records.len() * 2);
         for (position, record) in set.records.iter().enumerate() {
-            for (start, end, _) in record.ranges().into_iter().flatten() {
-                ranges.push((start, end, position));
+            for (start, end, kind) in record.ranges().into_iter().flatten() {
+                ranges.push((start, kind as u8, end, position));
             }
         }
         ranges.sort_unstable();
-        // Ranges with different bases that intersect reject both tables. The
-        // same base is one shared table, read with each site's bound. A range
-        // intersects one with another base when an earlier base reaches past
-        // its start, or when the next base starts before its end.
+        // Intersecting ranges reject both tables unless they have the same
+        // base and kind, which is one shared table read with each site's
+        // bound. A range meets another group when an earlier group reaches
+        // past its start, or when the next group starts before its end.
         let mut overlap = vec![false; set.records.len()];
         let mut earlier_end = 0u32;
         let mut group_end = 0u32;
-        let mut group_start = None;
+        let mut group = None;
         for index in 0..ranges.len() {
-            let (start, end, position) = ranges[index];
-            if group_start != Some(start) {
+            let (start, kind, end, position) = ranges[index];
+            if group != Some((start, kind)) {
                 earlier_end = earlier_end.max(group_end);
-                group_start = Some(start);
+                group = Some((start, kind));
                 group_end = 0;
             }
             group_end = group_end.max(end);
-            let next = ranges.partition_point(|&(other, _, _)| other <= start);
-            if earlier_end > start || ranges.get(next).is_some_and(|&(other, _, _)| other < end) {
+            let next = ranges
+                .partition_point(|&(other, other_kind, _, _)| (other, other_kind) <= (start, kind));
+            if earlier_end > start
+                || ranges
+                    .get(next)
+                    .is_some_and(|&(other, _, _, _)| other < end)
+            {
                 overlap[position] = true;
             }
         }
@@ -1304,11 +1333,11 @@ impl Builder<'_, '_, '_> {
         }
         // Prefix maximum of range ends, to test whether a target falls in
         // the data of any table that is still active.
-        ranges.retain(|&(_, _, position)| set.records[position].reason.is_none());
+        ranges.retain(|&(_, _, _, position)| set.records[position].reason.is_none());
         let mut reach_end = 0u32;
         let prefix: Vec<(u32, u32)> = ranges
             .iter()
-            .map(|&(start, end, _)| {
+            .map(|&(start, _, end, _)| {
                 reach_end = reach_end.max(end);
                 (start, reach_end)
             })
@@ -1382,7 +1411,7 @@ fn table_bytes<'a>(
 fn intersects_kept(resolution: &Resolution, start: u32, end: u32) -> bool {
     let first = resolution
         .keys
-        .partition_point(|&key| key < start)
+        .partition_point(|&key| key < start.saturating_sub(MAX_INSTRUCTION_BYTES))
         .saturating_sub(1);
     (first..resolution.keys.len())
         .take_while(|&index| resolution.keys[index] < end)

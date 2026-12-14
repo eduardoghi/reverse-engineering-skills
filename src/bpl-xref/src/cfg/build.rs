@@ -1207,8 +1207,11 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
     ) -> Result<(Vec<JumpTable>, Vec<DataRange>), CfgStop> {
         let mut jump_tables = Vec::new();
         let mut data_ranges: Vec<DataRange> = Vec::new();
-        let records: Vec<_> = self.tables.active().copied().collect();
-        for record in records {
+        for position in 0..self.tables.records.len() {
+            let record = self.tables.records[position];
+            if record.reason.is_some() {
+                continue;
+            }
             let site = record.site;
             let kept = self.decoded.contains_key(&site)
                 && site_in_block(block_index, site).is_some_and(|index| {
@@ -1227,7 +1230,7 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
                 default_rva: record.default_rva,
             };
             push_accounted(&mut jump_tables, table, self.budget, &mut self.temp_bytes)?;
-            let mut ranges = [
+            let ranges = [
                 (
                     record.table_rva,
                     record.entries.saturating_mul(4),
@@ -1235,18 +1238,8 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
                 ),
                 (record.index_rva, record.bound, DataKind::IndexTable),
             ];
-            if record.index_rva == 0 {
-                ranges[1].1 = 0;
-            }
             for (start_rva, len, kind) in ranges {
-                if len == 0 {
-                    continue;
-                }
-                if let Some(existing) = data_ranges
-                    .iter_mut()
-                    .find(|range| range.start_rva == start_rva && range.kind == kind)
-                {
-                    existing.len = existing.len.max(len);
+                if start_rva == 0 || len == 0 {
                     continue;
                 }
                 let range = DataRange {
@@ -1257,7 +1250,12 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
                 push_accounted(&mut data_ranges, range, self.budget, &mut self.temp_bytes)?;
             }
         }
-        data_ranges.sort_unstable_by_key(|range| (range.start_rva, range.kind as u8));
+        // A table shared by several sites keeps one range with the largest
+        // extent.
+        data_ranges.sort_unstable_by_key(|range| {
+            (range.start_rva, range.kind as u8, u32::MAX - range.len)
+        });
+        data_ranges.dedup_by_key(|range| (range.start_rva, range.kind as u8));
         Ok((jump_tables, data_ranges))
     }
 

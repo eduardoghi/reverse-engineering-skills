@@ -566,8 +566,10 @@ value does not map into the image.
 With `include_jump_tables`, construction runs in recovery rounds. Each round
 explores the closure of the entry and of the targets of the current structures,
 resolves overlaps with the structural successors and table bytes of that state,
-and recognizes the tables again from the kept instructions. No result of an
-earlier round is reused. The explored set only grows. Rounds converge when the
+and recognizes the tables again from the kept instructions. No recognizer
+result of an earlier round is reused. The previous state only tells the
+recognizer which tables were exclusion zones of this resolution, for the
+dependency rule below. The explored set only grows. Rounds converge when the
 recognized state (sites, descriptors, targets, reasons and confirmation) equals
 the state used for the resolution and every table in it is confirmed. A table
 is confirmed when every distinct target inside the span is the start of a kept
@@ -580,7 +582,7 @@ construction is the single exploration and resolution described above.
 
 A site is `jmp dword ptr [index*4 + disp32]` without a base register, with an
 index other than `esp`. Its bound must dominate it on a linear chain of at most
-`MAX_BOUND_CHAIN` kept instructions linked by fallthrough. No instruction of the
+`MAX_BOUND_CHAIN` kept instructions linked by fallthrough, the jump included. No instruction of the
 chain after the comparison may be the target of a kept branch, of a structure,
 or the entry. The accepted bounds are these:
 
@@ -615,8 +617,9 @@ Table bytes become `DataRange`s of the state. In resolution, a kept instruction
 that intersects a range loses unless the table's site is reachable only through
 it, in which case the table is rejected with `JumpTableOverlap` in the next
 recognition. A table that covers its own chain or jump is rejected. Sites that
-share a table base share one range with the largest extent. Ranges with
-different bases that intersect reject both tables. A range exists only while its
+share a table base and kind share one range with the largest extent. Any other
+intersecting ranges, including an index table and an address table at the same
+start, reject both tables. A range exists only while its
 table is in the current state.
 
 A confirmed table adds one `EDGE_TABLE_CASE` edge per distinct target in the
