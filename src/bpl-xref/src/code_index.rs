@@ -1,0 +1,611 @@
+//! Function start index for one image.
+//!
+//! The index is built once from metadata, virtual method slots and bounded
+//! scans of the executable bytes. Every start keeps the evidence that produced
+//! it. Calls and prologues found in raw bytes are candidates, not proof that
+//! the address is a valid instruction boundary or a confirmed function.
+
+use std::collections::HashMap;
+use std::mem::size_of;
+
+use memchr::memchr_iter;
+
+use crate::rtti::{CandidateSource, ClassIndex};
+use crate::strings::{budgeted_sort, in_code};
+use crate::symbols::{ExportTable, ExportTarget, TableIssue, TableState};
+use crate::{Budget, Error, PeView, Result, Va};
+
+const PROLOGUE: [u8; 3] = [0x55, 0x8b, 0xec];
+const CALL_OPCODE: u8 = 0xe8;
+
+/// Bit set of the evidence that contributed a start.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct StartEvidence(u8);
+
+impl StartEvidence {
+    pub const EXPORT: u8 = 1 << 0;
+    pub const PUBLISHED_METHOD: u8 = 1 << 1;
+    pub const VMT_SLOT: u8 = 1 << 2;
+    pub const DIRECT_CALL: u8 = 1 << 3;
+    pub const PROLOGUE: u8 = 1 << 4;
+
+    pub fn empty() -> Self {
+        Self(0)
+    }
+
+    pub fn bits(self) -> u8 {
+        self.0
+    }
+
+    pub fn contains(self, evidence: u8) -> bool {
+        self.0 & evidence != 0
+    }
+
+    pub fn insert(&mut self, evidence: u8) {
+        self.0 |= evidence;
+    }
+
+    pub fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    /// Exported or published-method metadata.
+    pub fn is_metadata(self) -> bool {
+        self.contains(Self::EXPORT | Self::PUBLISHED_METHOD)
+    }
+
+    /// A start that came from a structural or byte-scan candidate.
+    pub fn is_candidate(self) -> bool {
+        self.contains(Self::VMT_SLOT | Self::DIRECT_CALL | Self::PROLOGUE)
+    }
+}
+
+impl std::ops::BitOrAssign for StartEvidence {
+    fn bitor_assign(&mut self, other: Self) {
+        self.0 |= other.0;
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FunctionStart {
+    pub va: Va,
+    pub evidence: StartEvidence,
+    /// The address satisfies the same boundary heuristic used for raw scans.
+    /// This is not proof that the byte decodes as an instruction start.
+    pub boundary: bool,
+}
+
+impl FunctionStart {
+    pub fn is_metadata(self) -> bool {
+        self.evidence.is_metadata()
+    }
+
+    pub fn is_candidate(self) -> bool {
+        self.evidence.is_candidate()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ExportFunction<'a> {
+    pub va: Va,
+    pub ordinal: u32,
+    pub name: &'a [u8],
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct StateCounts {
+    pub absent: u64,
+    pub complete: u64,
+    pub partial: u64,
+    pub invalid: u64,
+}
+
+impl StateCounts {
+    pub fn add(&mut self, state: TableState) {
+        match state {
+            TableState::Absent => self.absent += 1,
+            TableState::Complete => self.complete += 1,
+            TableState::Partial => self.partial += 1,
+            TableState::Invalid => self.invalid += 1,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct CandidateCounts {
+    pub direct_calls: u64,
+    pub prologues: u64,
+    pub accepted: u64,
+    pub outside_code: u64,
+    pub unaligned: u64,
+    pub no_file_byte: u64,
+    pub no_room_before: u64,
+    pub no_boundary: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ScanCounts {
+    pub sections: u64,
+    pub truncated_sections: u64,
+    pub unreadable_sections: u64,
+    pub bytes: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct IndexState {
+    pub export_state: TableState,
+    pub export_issues: Vec<(TableIssue, u64)>,
+    pub class_source: CandidateSource,
+    pub relocation_state: TableState,
+    pub relocation_issues: Vec<(TableIssue, u64)>,
+    pub published_methods: StateCounts,
+    pub vmt_without_end: u64,
+    pub scan: ScanCounts,
+}
+
+pub struct CodeIndex<'a> {
+    starts: Vec<FunctionStart>,
+    exports: Vec<ExportFunction<'a>>,
+    state: IndexState,
+    candidates: CandidateCounts,
+}
+
+impl<'a> CodeIndex<'a> {
+    /// Builds the index once for an image. `exports` and `classes` must be the
+    /// indexes already parsed for the same image, so no parser is duplicated.
+    pub fn build(
+        image: &PeView<'a>,
+        exports: &ExportTable<'a>,
+        classes: &ClassIndex,
+        budget: &mut Budget,
+    ) -> Result<Self> {
+        let mut starts = StartSet::new();
+        let mut exported = Vec::new();
+        let mut candidates = CandidateCounts::default();
+        let mut published_methods = StateCounts::default();
+        let mut vmt_without_end = 0u64;
+        let mut scan = ScanCounts::default();
+
+        collect_exports(image, exports, budget, &mut starts, &mut exported)?;
+        budgeted_sort(
+            &mut exported,
+            budget,
+            |a, b| (a.name.len().min(b.name.len()) + 1) as u64,
+            |a, b| (a.va.0, a.name).cmp(&(b.va.0, b.name)),
+        )?;
+
+        collect_classes(
+            image,
+            classes,
+            budget,
+            &mut starts,
+            &mut published_methods,
+            &mut vmt_without_end,
+        )?;
+        scan_executable(image, budget, &mut starts, &mut candidates, &mut scan)?;
+
+        let mut starts = starts.into_sorted(budget)?;
+        budget.work(starts.len() as u64)?;
+        for start in &mut starts {
+            start.boundary = boundary(image, start.va, budget)?;
+        }
+
+        let export_issues = {
+            let mut issues = Vec::new();
+            for issue in exports.status().issues() {
+                budget.push(&mut issues, issue)?;
+            }
+            issues
+        };
+        let relocation_issues = {
+            let mut issues = Vec::new();
+            for &issue in classes.relocation_issues() {
+                budget.push(&mut issues, issue)?;
+            }
+            issues
+        };
+        let state = IndexState {
+            export_state: exports.status().state(),
+            export_issues,
+            class_source: classes.source(),
+            relocation_state: classes.relocation_state(),
+            relocation_issues,
+            published_methods,
+            vmt_without_end,
+            scan,
+        };
+        Ok(Self {
+            starts,
+            exports: exported,
+            state,
+            candidates,
+        })
+    }
+
+    /// All starts, ordered by address and with one record per address.
+    pub fn starts(&self) -> &[FunctionStart] {
+        &self.starts
+    }
+
+    /// Alias for `starts`, matching the Python `function_starts` name.
+    pub fn function_starts(&self) -> &[FunctionStart] {
+        &self.starts
+    }
+
+    pub fn starts_with_evidence(&self, evidence: u8) -> impl Iterator<Item = &FunctionStart> + '_ {
+        self.starts
+            .iter()
+            .filter(move |start| start.evidence.contains(evidence))
+    }
+
+    /// Exported functions, ordered by address and then name. Aliases keep
+    /// separate records with the same address.
+    pub fn exports(&self) -> &[ExportFunction<'a>] {
+        &self.exports
+    }
+
+    pub fn state(&self) -> &IndexState {
+        &self.state
+    }
+
+    pub fn candidates(&self) -> CandidateCounts {
+        self.candidates
+    }
+
+    pub fn start(&self, va: Va) -> Option<&FunctionStart> {
+        self.starts
+            .binary_search_by_key(&va.0, |start| start.va.0)
+            .ok()
+            .map(|index| &self.starts[index])
+    }
+
+    pub fn contains(&self, va: Va) -> bool {
+        self.start(va).is_some()
+    }
+
+    /// Nearest start at or before `va`.
+    pub fn previous_start(&self, va: Va) -> Option<&FunctionStart> {
+        let index = self.starts.partition_point(|start| start.va.0 <= va.0);
+        self.starts.get(index.checked_sub(1)?)
+    }
+
+    /// Nearest start strictly after `va`.
+    pub fn next_start(&self, va: Va) -> Option<&FunctionStart> {
+        let index = self.starts.partition_point(|start| start.va.0 <= va.0);
+        self.starts.get(index)
+    }
+
+    /// Starts backed by export or published-method metadata.
+    pub fn metadata_starts(&self) -> impl Iterator<Item = &FunctionStart> + '_ {
+        self.starts_with_evidence(StartEvidence::EXPORT | StartEvidence::PUBLISHED_METHOD)
+    }
+
+    /// Starts that came from a VMT slot, a raw call or a prologue scan.
+    pub fn candidate_starts(&self) -> impl Iterator<Item = &FunctionStart> + '_ {
+        self.starts_with_evidence(
+            StartEvidence::VMT_SLOT | StartEvidence::DIRECT_CALL | StartEvidence::PROLOGUE,
+        )
+    }
+}
+
+fn collect_exports<'a>(
+    image: &PeView<'a>,
+    exports: &ExportTable<'a>,
+    budget: &mut Budget,
+    starts: &mut StartSet,
+    exported: &mut Vec<ExportFunction<'a>>,
+) -> Result<()> {
+    for name in exports.names() {
+        let bytes = name.name;
+        if bytes.is_empty()
+            || bytes.starts_with(b"@$xp$")
+            || (bytes.starts_with(b"@") && bytes.ends_with(b"@"))
+        {
+            continue;
+        }
+        let Some(ExportTarget::Address(rva)) = exports.by_ordinal(name.ordinal) else {
+            continue;
+        };
+        let Some(va) = image.rva_to_va(rva) else {
+            continue;
+        };
+        if !in_code(image, va) {
+            continue;
+        }
+        budget.work((bytes.len() as u64).saturating_add(1))?;
+        starts.insert(budget, va, StartEvidence::EXPORT)?;
+        budget.push(
+            exported,
+            ExportFunction {
+                va,
+                ordinal: name.ordinal,
+                name: bytes,
+            },
+        )?;
+    }
+    Ok(())
+}
+
+fn collect_classes(
+    image: &PeView<'_>,
+    classes: &ClassIndex,
+    budget: &mut Budget,
+    starts: &mut StartSet,
+    published_methods: &mut StateCounts,
+    vmt_without_end: &mut u64,
+) -> Result<()> {
+    for class in classes.classes() {
+        let methods = classes.published_methods(image, class.vmt, budget)?;
+        published_methods.add(methods.status.state());
+        for method in methods.methods {
+            if !in_code(image, method.code) {
+                continue;
+            }
+            budget.work(method.name.len() as u64)?;
+            starts.insert(budget, method.code, StartEvidence::PUBLISHED_METHOD)?;
+        }
+        let Some(end) = classes.vmt_end(class.vmt) else {
+            *vmt_without_end += 1;
+            continue;
+        };
+        if end.0 <= class.vmt.0 {
+            continue;
+        }
+        let bytes = end.0 - class.vmt.0;
+        let count = bytes / 4;
+        budget.work(count)?;
+        let mut offset = 0i32;
+        while (offset as u64) < bytes {
+            if let Some(target) = classes.virtual_slot(image, class.vmt, offset, budget)? {
+                starts.insert(budget, target, StartEvidence::VMT_SLOT)?;
+            }
+            offset = offset.saturating_add(4);
+        }
+    }
+    Ok(())
+}
+
+fn scan_executable(
+    image: &PeView<'_>,
+    budget: &mut Budget,
+    starts: &mut StartSet,
+    candidates: &mut CandidateCounts,
+    scan: &mut ScanCounts,
+) -> Result<()> {
+    for section in image.sections() {
+        if !section.executable {
+            continue;
+        }
+        let body = if section.virtual_size == 0 {
+            section.raw_size
+        } else {
+            section.virtual_size.min(section.raw_size)
+        };
+        if body == 0 {
+            continue;
+        }
+        let length = body.min(section.available_mapped_bytes());
+        if length == 0 {
+            continue;
+        }
+        if length < body {
+            scan.truncated_sections += 1;
+        }
+        let chunk = match image.read(section.rva, length, budget) {
+            Ok(chunk) => chunk,
+            Err(Error::Malformed(_)) => {
+                scan.unreadable_sections += 1;
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+        scan.sections += 1;
+        scan.bytes += u64::from(length);
+        let base = image
+            .rva_to_va(section.rva)
+            .ok_or(Error::Overflow("code section address"))?;
+
+        budget.work(u64::from(length))?;
+        for position in memchr_iter(CALL_OPCODE, chunk) {
+            if position + 5 > chunk.len() {
+                continue;
+            }
+            candidates.direct_calls += 1;
+            let relative = i32::from_le_bytes([
+                chunk[position + 1],
+                chunk[position + 2],
+                chunk[position + 3],
+                chunk[position + 4],
+            ]);
+            let next = (base.0 + position as u64 + 5) & u64::from(u32::MAX);
+            let target = Va(next.wrapping_add_signed(i64::from(relative)) & u64::from(u32::MAX));
+            consider_candidate(
+                image,
+                budget,
+                starts,
+                candidates,
+                target,
+                StartEvidence::DIRECT_CALL,
+            )?;
+        }
+
+        for position in memchr_iter(PROLOGUE[0], chunk) {
+            if position + PROLOGUE.len() > chunk.len()
+                || chunk[position..position + PROLOGUE.len()] != PROLOGUE
+            {
+                continue;
+            }
+            candidates.prologues += 1;
+            let target = Va(base.0 + position as u64);
+            consider_candidate(
+                image,
+                budget,
+                starts,
+                candidates,
+                target,
+                StartEvidence::PROLOGUE,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn consider_candidate(
+    image: &PeView<'_>,
+    budget: &mut Budget,
+    starts: &mut StartSet,
+    candidates: &mut CandidateCounts,
+    va: Va,
+    evidence: u8,
+) -> Result<()> {
+    if !in_code(image, va) {
+        candidates.outside_code += 1;
+        return Ok(());
+    }
+    match boundary_reason(image, va, budget)? {
+        BoundaryReason::Ok => {
+            candidates.accepted += 1;
+            starts.insert(budget, va, evidence)?;
+        }
+        BoundaryReason::Unaligned => candidates.unaligned += 1,
+        BoundaryReason::NoFileByte => candidates.no_file_byte += 1,
+        BoundaryReason::NoRoomBefore => candidates.no_room_before += 1,
+        BoundaryReason::NoPattern => candidates.no_boundary += 1,
+    }
+    Ok(())
+}
+
+struct StartSet {
+    entries: HashMap<u64, StartEvidence>,
+}
+
+impl StartSet {
+    fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+        }
+    }
+
+    fn insert(&mut self, budget: &mut Budget, va: Va, evidence: u8) -> Result<()> {
+        budget.work(1)?;
+        if let Some(current) = self.entries.get_mut(&va.0) {
+            current.insert(evidence);
+            return Ok(());
+        }
+        if self.entries.len() == self.entries.capacity() {
+            let next = self.entries.capacity().saturating_mul(2).max(32);
+            // Capacity plus hashbrown bucket and control-byte overhead. The
+            // factor is deliberately above the exact key and evidence size.
+            let bytes = next
+                .checked_mul(size_of::<u64>() + size_of::<StartEvidence>() + 32)
+                .ok_or(Error::Limit("memory"))?;
+            budget.reserve(bytes as u64)?;
+            self.entries
+                .try_reserve(next - self.entries.len())
+                .map_err(|_| Error::Allocation)?;
+        }
+        self.entries.insert(va.0, StartEvidence(evidence));
+        Ok(())
+    }
+
+    fn into_sorted(self, budget: &mut Budget) -> Result<Vec<FunctionStart>> {
+        let mut starts = Vec::new();
+        budget.allocate(&mut starts, self.entries.len())?;
+        for (va, evidence) in self.entries {
+            starts.push(FunctionStart {
+                va: Va(va),
+                evidence,
+                boundary: false,
+            });
+        }
+        budgeted_sort(&mut starts, budget, |_, _| 1, |a, b| a.va.0.cmp(&b.va.0))?;
+        Ok(starts)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum BoundaryReason {
+    Ok,
+    Unaligned,
+    NoFileByte,
+    NoRoomBefore,
+    NoPattern,
+}
+
+/// The boundary heuristic shared by call and prologue scans.
+///
+/// An address that passes is aligned to four bytes and follows a return,
+/// short jump, padding or epilogue pattern. It is not proof of a function or
+/// of a valid instruction start.
+pub fn boundary(image: &PeView<'_>, va: Va, budget: &mut Budget) -> Result<bool> {
+    Ok(boundary_reason(image, va, budget)? == BoundaryReason::Ok)
+}
+
+fn boundary_reason(image: &PeView<'_>, va: Va, budget: &mut Budget) -> Result<BoundaryReason> {
+    if !va.0.is_multiple_of(4) {
+        return Ok(BoundaryReason::Unaligned);
+    }
+    let Some(rva) = image.va_to_rva(va) else {
+        return Ok(BoundaryReason::NoFileByte);
+    };
+    let Some(crate::AddressRegion::File { offset, .. }) = image.region(rva) else {
+        return Ok(BoundaryReason::NoFileByte);
+    };
+    let offset = offset.0 as usize;
+    if offset < 3 || offset > image.data().len() {
+        return Ok(BoundaryReason::NoRoomBefore);
+    }
+    budget.work(3)?;
+    let before = &image.data()[offset - 3..offset];
+    let ok = matches!(before[2], 0xc3 | 0x90 | 0xcc | 0x00)
+        || before[1..3] == [0x8b, 0xc0]
+        || before == [0x8d, 0x40, 0x00]
+        || before[0] == 0xc2
+        || before[1] == 0xeb;
+    Ok(if ok {
+        BoundaryReason::Ok
+    } else {
+        BoundaryReason::NoPattern
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn evidence_flags_are_composable() {
+        let mut evidence = StartEvidence(StartEvidence::EXPORT);
+        evidence.insert(StartEvidence::DIRECT_CALL);
+        assert!(evidence.is_metadata());
+        assert!(evidence.is_candidate());
+        assert!(evidence.contains(StartEvidence::EXPORT));
+        assert!(evidence.contains(StartEvidence::DIRECT_CALL));
+        assert_eq!(
+            evidence,
+            StartEvidence(StartEvidence::EXPORT).union(StartEvidence(StartEvidence::DIRECT_CALL))
+        );
+    }
+
+    #[test]
+    fn state_counts_cover_every_table_state() {
+        let mut counts = StateCounts::default();
+        for state in [
+            TableState::Absent,
+            TableState::Complete,
+            TableState::Partial,
+            TableState::Invalid,
+        ] {
+            counts.add(state);
+        }
+        assert_eq!(
+            counts,
+            StateCounts {
+                absent: 1,
+                complete: 1,
+                partial: 1,
+                invalid: 1,
+            }
+        );
+    }
+}
