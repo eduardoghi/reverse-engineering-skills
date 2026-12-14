@@ -170,15 +170,19 @@ memory operand that the IR retains.
 
 `CodeIndex` builds one ordered start index per image from the export table,
 published method entries, virtual method slots, direct call targets and Delphi
-prologue bytes. It reuses the parsed `ExportTable` and `ClassIndex` and does not
-duplicate their parsers.
+prologue bytes. It reuses the parsed `ExportTable`, `ImportTable` and
+`ClassIndex` and does not duplicate their parsers. Export, published-method and
+VMT targets are accepted only when `method_target` classifies them as
+file-backed code. Import slots, zero-fill, truncated regions and addresses
+outside executable code are not usable starts.
 
 Every start keeps an evidence mask. Exported and published-method starts are
 metadata evidence. VMT slots, direct calls and prologues are candidates. A call
 target found in raw bytes does not prove that the address is an instruction
 start, and a boundary match does not prove that it is a function. The `boundary`
 helper checks four-byte alignment and the same previous-byte patterns used by
-the Python implementation, but remains a heuristic.
+the Python implementation, reading the previous bytes through `PeView` and only
+within the same mapped region. The heuristic remains a heuristic.
 
 The index records export and relocation table states, published-method table
 states, virtual classes without a known end, truncated or unreadable executable
@@ -187,7 +191,10 @@ search over one sorted vector. Aliases keep separate export records but merge
 into one start with all evidence bits.
 
 Starts are collected in a budgeted hash table and sorted once. The index charges
-memory, per-candidate work, collection growth, comparisons and sorting. No CFG,
+memory, per-candidate work, rejection paths, hash growth, transfer, comparisons
+and sorting. Queries by binary search are not charged by the index. Consumers
+that iterate `starts`, `metadata_starts`, `candidate_starts`, `exports` or
+repeat `previous_start`/`next_start` must charge their own work first. No CFG,
 block recovery, exception handler or jump-table logic is part of this stage.
 
 ## VMT and RTTI
