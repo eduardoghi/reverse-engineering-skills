@@ -111,6 +111,61 @@ method, ancestry, export and import tables are reported on stderr.
 The DFM commands use a bounded memory floor so large form packages fit the cumulative
 parser and serializer accounting while the absolute caps remain in force.
 
+## Instruction decoder
+
+The `x86` module is the bounded 32-bit decoder built on `iced-x86`. It is an
+internal foundation for the later commands and does not add a public CLI
+command yet.
+
+Decoding reads at most 15 bytes from one mapped, file-backed, executable RVA
+region. It never crosses a section boundary, never reads zero-fill or truncated
+bytes, and distinguishes an invalid instruction, a truncated instruction, an
+unmapped address, an unbacked region and a budget failure. An invalid
+instruction never supplies a length for control-flow advancement. `Decoder::new`
+also rejects PE32+, non-I386 machines and images whose range leaves the 32-bit
+address space.
+
+The typed IR keeps the address, length, mnemonic and `Code` identity, explicit
+operands, register and memory access, conditional access, flags, segment
+prefixes, absolute and relative targets, stack effects and implicit memory.
+General registers are stored as masks, partial writes retain their 8, 16 or 32
+bit width, and memory operands retain base, index, scale, displacement, size,
+address width and effective segment. Sixteen-bit forms use SI/DI, thirty-two-bit
+forms use ESI/EDI, and string destinations keep ES while source overrides such
+as FS remain visible. Repeated string accesses keep their element width and
+conditional access, and an implicit memory access equal to an explicit operand
+is not reported twice. The IR is fixed-size and contains no heap allocation.
+Instruction is 184 bytes, Operand 16, MemoryOperand 12 and Access 76 on the
+pinned toolchain. The 15 original bytes are not duplicated because they can be
+recovered safely from the original `PeView` using the address and length.
+
+The fixed-size masks aggregate general registers by their 32-bit index. Write
+widths are kept, but AL and AH both map to EAX, and reads are not split by
+width. The exact accesses, including LAHF/SAHF and explicit AL/AH operands, are
+available from `Decoder::for_each_exact_register_access`, which re-decodes the
+original bytes and charges the work to the budget. The fixed arrays for other
+registers and implicit memory are bounded; `Access::is_complete` is false when
+an exceptional instruction such as SKINIT, PUSHAD or ENTER with maximum nesting
+exceeds them, so a truncated access list is never presented as complete.
+Consumers must check `Access::is_complete`, and stage 4 must recover the full
+implicit memory effects before using them in dataflow.
+
+`Decoder::new` charges the iced factory collections before semantic
+collection. iced has no API to reserve these capacities. The generated
+`add_implied_accesses` arms bound implicit registers at 82 and explicit
+operands add at most 10, while ENTER with nesting level 31 adds 62 implicit
+memory writes. The charge therefore covers 320 register entries, 256 memory
+entries and 40 work units per instruction, including the cumulative `Vec`
+growth from the default capacities 10 and 8.
+
+A separate compatibility renderer reproduces the initial Capstone text used by
+the Python command. It is not used for semantic decisions. The preserved probe
+corpus matches, with documented formatting differences. Capstone prints
+`0x411000` for `66 e9 fc ff` while iced, GNU objdump and ndisasm agree on
+`0x1000`. Capstone also formats a few negative logical immediates as hexadecimal
+while the renderer keeps the signed value, and it hides the implicit `xlatb`
+memory operand that the IR retains.
+
 ## VMT and RTTI
 
 `vmt` finds Delphi classes through the `vmtSelfPtr` self pointer in both supported
