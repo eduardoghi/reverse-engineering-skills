@@ -217,8 +217,8 @@ fn overlapping_import_slots_keep_valid_records_and_partial_state() {
             .issues()
             .any(|(issue, _)| issue.as_str() == "import-thunk")
     );
-    // Both validated records remain visible; the ambiguous slot lookup keeps
-    // one deterministic entry and the table is marked Partial.
+    // Both validated records remain visible. by_slot requires one exact start
+    // with no overlap, so this ambiguous slot is not resolved to a symbol.
     assert_eq!(imports.entries().count(), 2);
     assert!(imports.by_slot(bpl_xref::Rva(0x2090)).is_none());
     assert_eq!(
@@ -290,6 +290,19 @@ fn partial_import_overlap_is_ambiguous() {
         imports.slot_at(bpl_xref::Rva(0x2091)),
         bpl_xref::ImportSlot::Unambiguous(_, _)
     ));
+    assert!(imports.by_slot(bpl_xref::Rva(0x2090)).is_none());
+    assert!(imports.by_slot(bpl_xref::Rva(0x2091)).is_none());
+    assert!(imports.by_slot(bpl_xref::Rva(0x2092)).is_none());
+    assert_eq!(
+        bpl_xref::method_target(
+            &view,
+            &imports,
+            bpl_xref::Va(BASE as u64 + 0x2091),
+            &mut budget
+        )
+        .unwrap(),
+        bpl_xref::MethodTarget::ImportSlot
+    );
     assert!(matches!(
         imports.slot_at(bpl_xref::Rva(0x2094)),
         bpl_xref::ImportSlot::Unambiguous(_, _)

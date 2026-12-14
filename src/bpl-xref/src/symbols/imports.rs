@@ -217,13 +217,33 @@ impl<'a> ImportTable<'a> {
         })
     }
 
-    /// Unambiguous import at `slot`, if any. Ambiguous slots return `None`;
-    /// use `slot_at` or `slot_entries` when ambiguity must be handled.
+    /// Unambiguous import at the exact start of a slot, if any. The whole
+    /// four- or eight-byte slot must be free of overlap from the previous and
+    /// next records. Use `slot_at` or `slot_entries` for coverage queries.
     pub fn by_slot<'b>(&'b self, slot: Rva) -> Option<(&'a [u8], &'b Import<'a>)> {
-        match self.slot_at(slot) {
-            ImportSlot::Unambiguous(module, entry) => Some((module, entry)),
-            _ => None,
+        let first = self
+            .by_slot
+            .partition_point(|&index| self.imports[index as usize].slot.0 < slot.0);
+        let last = self
+            .by_slot
+            .partition_point(|&index| self.imports[index as usize].slot.0 <= slot.0);
+        if last - first != 1 {
+            return None;
         }
+        if first > 0 {
+            let previous = &self.imports[self.by_slot[first - 1] as usize];
+            if previous.slot.0.saturating_add(self.width) > slot.0 {
+                return None;
+            }
+        }
+        if last < self.by_slot.len() {
+            let next = &self.imports[self.by_slot[last] as usize];
+            if next.slot.0 < slot.0.saturating_add(self.width) {
+                return None;
+            }
+        }
+        let entry = &self.imports[self.by_slot[first] as usize];
+        Some((self.modules[entry.module as usize], entry))
     }
 }
 
