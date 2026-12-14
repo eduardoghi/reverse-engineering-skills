@@ -665,6 +665,10 @@ stopped by a quota shared with the rest of the session (session or parent work,
 parent, temporary, retained or live memory, or `Redecode`) depends on what ran
 before it, so it turns the answer into `Budget`, as does a re-decode or a query
 charge that does not fit. Exhaustion is never reported as another answer.
+The cache can change which addresses get `Budget` in one case. `FlowCache::get`
+builds a missing flow before it evicts older entries, so with a full cache a
+build may stop at the retained memory quota where an empty cache would let it
+finish. The answer is then `Budget(Cfg(RetainedMemory))`, never another one.
 
 `decoded_at` answers `Start` or `Inside` from the nearest reliable covering
 flow when no candidate disagrees, `Conflict` with the first two disagreeing
@@ -717,4 +721,8 @@ instructions. With the default limits, single queries of 1 000 addresses in one
 session answer `Budget` for 861 of them. A candidate start that falls in data
 inside the code section can cost millions of units by itself (one flow of that
 DLL costs 6.6 M), so a consumer that locates many addresses must split them over
-sessions, as for full sweeps.
+sessions, as for full sweeps. With every candidate flow already in the cache, a
+single query costs 64 work units per re-decoded instruction plus 66 to 160
+units for the plan and the cache lookups (194 to 2 690 units in all on the
+synthetic image of the tests) and 632 cumulative bytes of the parent budget for
+its working memory and answer.
