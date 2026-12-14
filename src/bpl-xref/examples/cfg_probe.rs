@@ -11,13 +11,19 @@
 //! prints one line per table site with its table or reason, and `cover FILE
 //! COUNT ADDRESS,...` builds the flow of the closest indexed start below each
 //! address and prints its tables and case targets.
+//!
+//! `BPL_XREF_CFG_EXCEPTIONS=1` enables `include_exceptions`. `dump` then also
+//! prints block and edge flags, exception frames and `on` entries. `frames
+//! FILE [LIMIT]` prints one line per recognized frame and per frame site with
+//! a reason, then one summary line per flow.
 
 use std::env;
 use std::path::Path;
 use std::time::Instant;
 
 use bpl_xref::cfg::{
-    CfgBudget, CfgLimits, FlowCache, FlowOptions, FlowStatus, UnresolvedReason, WorkKind,
+    CfgBudget, CfgLimits, EDGE_EXC_HANDLER, EDGE_EXC_RETURN, Flow, FlowCache, FlowOptions,
+    FlowStatus, UnresolvedReason, WorkKind,
 };
 use bpl_xref::code_index::CodeIndex;
 use bpl_xref::x86::Decoder;
@@ -31,7 +37,9 @@ fn main() {
     let mut args = env::args().skip(1);
     let mode = args.next().unwrap_or_else(|| "build".to_owned());
     let path = args.next().unwrap_or_else(|| {
-        eprintln!("usage: cfg_probe build|alternate|dump|tables|cover FILE [COUNT] [ROUNDS|LIST]");
+        eprintln!(
+            "usage: cfg_probe build|alternate|dump|tables|frames|cover FILE [COUNT] [ROUNDS|LIST]"
+        );
         std::process::exit(2);
     });
     let count: usize = args
@@ -66,8 +74,10 @@ fn main() {
     let mut cfg = CfgBudget::new(&mut budget, cfg_limits);
     let mut cache = FlowCache::new();
     let tables = env::var("BPL_XREF_CFG_TABLES").is_ok_and(|value| value == "1");
+    let exceptions = env::var("BPL_XREF_CFG_EXCEPTIONS").is_ok_and(|value| value == "1");
     let options = FlowOptions {
         include_jump_tables: tables,
+        include_exceptions: exceptions,
         ..FlowOptions::default()
     };
     let started = Instant::now();
@@ -163,14 +173,24 @@ fn main() {
                 let edges: Vec<String> = flow.edges[first..end]
                     .iter()
                     .map(|edge| {
+                        let flags = if exceptions {
+                            format!(",\"flags\":{}", edge.flags)
+                        } else {
+                            String::new()
+                        };
                         format!(
-                            "{{\"target\":{},\"kind\":{},\"condition\":{}}}",
+                            "{{\"target\":{},\"kind\":{},\"condition\":{}{flags}}}",
                             edge.target_rva, edge.kind, edge.condition
                         )
                     })
                     .collect();
+                let flags = if exceptions {
+                    format!(",\"flags\":{}", block.flags)
+                } else {
+                    String::new()
+                };
                 blocks.push(format!(
-                    "{{\"start\":{},\"len\":{},\"instructions\":{},\"edges\":[{}]}}",
+                    "{{\"start\":{},\"len\":{},\"instructions\":{},\"edges\":[{}]{flags}}}",
                     block.start_rva,
                     block.len,
                     block.instruction_count,
@@ -255,8 +275,48 @@ fn main() {
             } else {
                 String::new()
             };
+            let frames = if exceptions {
+                // With tables on, data ranges and rounds are already printed.
+                let shared = if tables {
+                    String::new()
+                } else {
+                    let ranges: Vec<String> = flow
+                        .data_ranges
+                        .iter()
+                        .map(|range| {
+                            format!(
+                                "{{\"start\":{},\"len\":{},\"kind\":\"{:?}\"}}",
+                                range.start_rva, range.len, range.kind
+                            )
+                        })
+                        .collect();
+                    format!(
+                        ",\"data_ranges\":[{}],\"rounds\":{}",
+                        ranges.join(","),
+                        flow.metrics.recovery_rounds
+                    )
+                };
+                let entries: Vec<String> = flow
+                    .on_entries
+                    .iter()
+                    .map(|entry| {
+                        format!(
+                            "{{\"cell\":{},\"handler\":{}}}",
+                            entry.class_cell_rva, entry.handler_rva
+                        )
+                    })
+                    .collect();
+                format!(
+                    ",\"exception_frames\":[{}],\"on_entries\":[{}]{}",
+                    frame_lines(flow).join(","),
+                    entries.join(","),
+                    shared
+                )
+            } else {
+                String::new()
+            };
             println!(
-                "{{\"start\":{},\"status\":\"{}\",\"blocks\":[{}],\"instructions\":[{}],\"calls\":[{}],\"unresolved\":[{}],\"live_bytes\":{}{}}}",
+                "{{\"start\":{},\"status\":\"{}\",\"blocks\":[{}],\"instructions\":[{}],\"calls\":[{}],\"unresolved\":[{}],\"live_bytes\":{}{}{}}}",
                 start.0,
                 status,
                 blocks.join(","),
@@ -264,7 +324,8 @@ fn main() {
                 calls.join(","),
                 unresolved.join(","),
                 flow.live_bytes,
-                structures
+                structures,
+                frames
             );
         }
         return;
@@ -284,7 +345,61 @@ fn main() {
             .map(|start| start.va)
             .collect();
     }
-    if mode == "tables" {
+    if mode == "frames" {
+        // One line per recognized frame, one per frame site with a reason,
+        // then one summary line per flow.
+        for &start in &starts {
+            let flow = cache
+                .get(&image, &index, &imports, start, options, &mut cfg)
+                .unwrap();
+            for line in frame_lines(flow) {
+                println!("{{\"start\":{},\"frame\":{line}}}", start.0);
+            }
+            for edge in &flow.unresolved {
+                if matches!(
+                    edge.reason,
+                    UnresolvedReason::ExceptionStub
+                        | UnresolvedReason::ExceptionTable
+                        | UnresolvedReason::FinallyContinuation
+                        | UnresolvedReason::ExceptionDepth
+                        | UnresolvedReason::StructureUnsettled
+                ) {
+                    println!(
+                        "{{\"start\":{},\"site\":{},\"target\":{},\"outcome\":\"{:?}\",\"status\":\"{:?}\"}}",
+                        start.0,
+                        edge.site_rva,
+                        edge.target()
+                            .map_or_else(|| "null".to_owned(), |value| value.to_string()),
+                        edge.reason,
+                        flow.status
+                    );
+                }
+            }
+            let mut handler_edges = 0;
+            let mut return_edges = 0;
+            for edge in &flow.edges {
+                handler_edges += usize::from(edge.kind == EDGE_EXC_HANDLER);
+                return_edges += usize::from(edge.kind == EDGE_EXC_RETURN);
+            }
+            let block_flags: Vec<String> = flow
+                .blocks
+                .iter()
+                .filter(|block| block.flags != 0)
+                .map(|block| format!("[{},{}]", block.start_rva, block.flags))
+                .collect();
+            println!(
+                "{{\"start\":{},\"flow\":\"{:?}\",\"frame_sites\":{},\"frames\":{},\"handler_edges\":{handler_edges},\"return_edges\":{return_edges},\"rounds\":{},\"instructions\":{},\"unresolved\":{},\"block_flags\":[{}]}}",
+                start.0,
+                flow.status,
+                flow.metrics.frame_sites,
+                flow.metrics.exception_frames,
+                flow.metrics.recovery_rounds,
+                flow.metrics.instructions,
+                flow.unresolved.len(),
+                block_flags.join(",")
+            );
+        }
+    } else if mode == "tables" {
         // One line per kept table site with a table or a reason, then one
         // summary line per flow.
         for &start in &starts {
@@ -429,4 +544,36 @@ fn main() {
     );
     let _ = FlowStatus::Complete;
     let _ = WorkKind::InitialDecode;
+}
+
+/// JSON objects of the exception frames of a flow.
+fn frame_lines(flow: &Flow) -> Vec<String> {
+    flow.exception_frames
+        .iter()
+        .map(|frame| {
+            let entries: Vec<String> = flow.on_entries[frame.entries_first as usize
+                ..frame.entries_first as usize + usize::from(frame.entries_len)]
+                .iter()
+                .map(|entry| format!("[{},{}]", entry.class_cell_rva, entry.handler_rva))
+                .collect();
+            format!(
+                "{{\"open\":{},\"kind\":\"{:?}\",\"handler\":{},\"body\":{},\"cont\":{},\"terminal\":{},\"region\":[{},{}],\"parent\":{},\"flags\":{},\"entries\":[{}]}}",
+                frame.open_rva,
+                frame.kind,
+                frame.handler_rva,
+                frame.body_rva,
+                frame.cont_rva,
+                frame.terminal_rva,
+                frame.region_start,
+                frame.region_end,
+                if frame.parent == bpl_xref::cfg::NO_PARENT {
+                    -1
+                } else {
+                    i64::from(frame.parent)
+                },
+                frame.flags,
+                entries.join(",")
+            )
+        })
+        .collect()
 }
