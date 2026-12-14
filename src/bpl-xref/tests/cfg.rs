@@ -1678,3 +1678,74 @@ fn history_reservation_failure_keeps_cache_coherent() {
     assert_eq!(budget.retained_bytes(), 0);
     assert_eq!(budget.live_bytes(), 0);
 }
+
+#[test]
+fn cache_count_limit_holds_under_tight_work() {
+    let mut text = vec![0xc3u8; 40 * 0x10];
+    for offset in (0..text.len()).step_by(0x10) {
+        text[offset] = 0xc3;
+    }
+    let data = image(&text);
+    let (view, _e, imports, _c, index) = indexes(&data);
+    let mut parent = Budget::default();
+    let limits = CfgLimits {
+        flow_work: 160,
+        session_work: 1_000_000,
+        ..CfgLimits::default()
+    };
+    let mut budget = CfgBudget::new(&mut parent, limits);
+    let mut cache = FlowCache::new();
+    for step in 0..40u32 {
+        let address = Va(BASE + u64::from(TEXT_RVA + step * 0x10));
+        let flow = cache
+            .get(
+                &view,
+                &index,
+                &imports,
+                address,
+                FlowOptions::default(),
+                &mut budget,
+            )
+            .unwrap();
+        assert!(matches!(
+            flow.status,
+            FlowStatus::Complete | FlowStatus::Partial(_)
+        ));
+        assert!(cache.len() <= 32);
+    }
+    assert!(cache.len() <= 32);
+    let retained = budget.retained_bytes();
+    drop(cache);
+    assert_eq!(budget.retained_bytes(), 0);
+    assert!(retained > 0);
+}
+
+#[test]
+fn cache_admin_covers_inline_key_and_flow_storage() {
+    let data = image(&[0x90, 0xc3]);
+    let (view, _e, imports, _c, index) = indexes(&data);
+    let mut parent = Budget::default();
+    let limits = CfgLimits::for_budget(&parent, TEXT_RAW as u64);
+    let mut budget = CfgBudget::new(&mut parent, limits);
+    let mut cache = FlowCache::new();
+    let start = Va(BASE + u64::from(TEXT_RVA));
+    let flow_live = {
+        let flow = cache
+            .get(
+                &view,
+                &index,
+                &imports,
+                start,
+                FlowOptions::default(),
+                &mut budget,
+            )
+            .unwrap();
+        flow.live_bytes
+    };
+    let minimum = flow_live
+        + size_of::<bpl_xref::cfg::FlowKey>() as u64
+        + size_of::<bpl_xref::cfg::Flow>() as u64;
+    assert!(budget.retained_bytes() >= minimum);
+    drop(cache);
+    assert_eq!(budget.retained_bytes(), 0);
+}
