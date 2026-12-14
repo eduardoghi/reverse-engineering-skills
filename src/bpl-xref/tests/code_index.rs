@@ -1,8 +1,8 @@
 #![forbid(unsafe_code)]
 
 use bpl_xref::{
-    Budget, ClassIndex, CodeIndex, ExportTable, ImportTable, Limits, PeView, StartEvidence,
-    TableIssue, TableState, Va, boundary,
+    Budget, ClassIndex, CodeIndex, ExportKind, ExportTable, ImportTable, Limits, PeView,
+    StartEvidence, TableIssue, TableState, Va, boundary,
 };
 
 const OPTIONAL: usize = 0x98;
@@ -129,9 +129,9 @@ impl Fixture {
             self.u32_at(EAT_RVA + index as u32 * 4, target);
         }
         let names = [
-            (0u16, "Unit.Func"),
+            (0u16, "Unit.Func$qqrv"),
             (0, "Alias"),
-            (1, "Unit.Proc"),
+            (1, "Unit.Proc$qqrv"),
             (2, "@$xp$Type"),
             (3, "@Unit@TClass@"),
         ];
@@ -280,9 +280,12 @@ fn exports_and_published_methods_keep_metadata_evidence() {
     let start = index.start(Va(BASE + 0x1010)).unwrap();
     assert!(start.evidence.contains(StartEvidence::EXPORT));
     assert!(start.boundary);
-    assert_eq!(index.exports().len(), 3);
+    assert_eq!(index.exports().len(), 5);
     assert_eq!(index.exports()[0].name, b"Alias");
-    assert_eq!(index.exports()[1].name, b"Unit.Func");
+    assert_eq!(index.exports()[1].name, b"Unit.Func$qqrv");
+    assert_eq!(index.exports()[2].kind, ExportKind::Data);
+    assert_eq!(index.exports()[3].kind, ExportKind::Data);
+    assert_eq!(index.exports()[4].name, b"Unit.Proc$qqrv");
 
     let published = index.start(Va(BASE + 0x1020)).unwrap();
     assert!(published.evidence.contains(StartEvidence::PUBLISHED_METHOD));
@@ -521,17 +524,18 @@ fn boundary_does_not_cross_adjacent_sections() {
     put_u32(&mut data, data_header + 36, 0xe0000020);
 
     let (view, mut budget) = parse(&data);
-    assert!(!boundary(&view, Va(BASE + 0x1000), &mut budget).unwrap());
-    assert!(!boundary(&view, Va(BASE + 0x2000), &mut budget).unwrap());
+    assert!(boundary(&view, Va(BASE + 0x1000), &mut budget).unwrap());
+    assert!(boundary(&view, Va(BASE + 0x2000), &mut budget).unwrap());
     assert!(boundary(&view, Va(BASE + 0x2004), &mut budget).unwrap());
 
     let gap = Fixture::new(0x1000).finish();
     let mut gap = gap;
     let data_header = OPTIONAL + 96 + 16 * 8 + 40;
     put_u32(&mut gap, data_header + 12, 0x3000);
+    put_u32(&mut gap, data_header + 36, 0xe0000020);
     put_u32(&mut gap, OPTIONAL + 56, 0x4000);
     let (view, mut budget) = parse(&gap);
-    assert!(!boundary(&view, Va(BASE + 0x3000), &mut budget).unwrap());
+    assert!(boundary(&view, Va(BASE + 0x3000), &mut budget).unwrap());
 
     let truncated = Fixture::new(0x800).finish();
     let (view, mut budget) = parse(&truncated);
@@ -590,6 +594,70 @@ fn pe64_image() -> Vec<u8> {
     put_u32(&mut data, section_table + 36, 0x60000020);
     data[0x400] = 0x90;
     data
+}
+
+#[test]
+fn negative_vmt_slots_are_indexed_without_scanning_all_fields() {
+    let mut data = Fixture::new(0x1000).finish();
+    set_data_u32(&mut data, 0x1000, VMT_RVA - 4, BASE as u32 + 0x1100);
+    set_data_u32(&mut data, 0x1000, VMT_RVA - 0x28, BASE as u32 + 0x1110);
+
+    let (_view, _exports, _classes, index) = index(&data);
+    let start = index.start(Va(BASE + 0x1100)).unwrap();
+    assert!(start.evidence.contains(StartEvidence::VMT_SLOT));
+    assert!(!index.contains(Va(BASE + 0x1110)));
+}
+
+#[test]
+fn section_start_is_a_structural_boundary() {
+    let mut data = Fixture::new(0x1000).finish();
+    set_text(&mut data, 0x1000, 0x10e0, &[0xe8, 0x1b, 0xff, 0xff, 0xff]);
+    let (_view, _exports, _classes, index) = index(&data);
+    let start = index.start(Va(BASE + 0x1000)).unwrap();
+    assert!(start.boundary);
+    assert!(start.evidence.contains(StartEvidence::SECTION_START));
+}
+
+#[test]
+fn zero_virtual_size_uses_raw_code_extent() {
+    let mut data = Fixture::new(0x1000).finish();
+    let text_header = OPTIONAL + 96 + 16 * 8;
+    put_u32(&mut data, text_header + 8, 0);
+    let (_view, _exports, _classes, index) = index(&data);
+    assert!(
+        index
+            .starts()
+            .iter()
+            .any(|start| start.va == Va(BASE + 0x1030))
+    );
+}
+
+#[test]
+fn image_identity_rejects_mixed_indexes() {
+    let left = Fixture::new(0x1000).finish();
+    let mut right = left.clone();
+    right[HEADERS + 0x200] ^= 0x01;
+
+    let (left_view, mut left_budget) = parse(&left);
+    let left_exports = ExportTable::parse(&left_view, &mut left_budget).unwrap();
+    let left_imports = ImportTable::parse(&left_view, &mut left_budget).unwrap();
+    let _left_classes = ClassIndex::discover(&left_view, &mut left_budget).unwrap();
+
+    let (right_view, mut right_budget) = parse(&right);
+    let _right_exports = ExportTable::parse(&right_view, &mut right_budget).unwrap();
+    let _right_imports = ImportTable::parse(&right_view, &mut right_budget).unwrap();
+    let right_classes = ClassIndex::discover(&right_view, &mut right_budget).unwrap();
+
+    assert!(matches!(
+        CodeIndex::build(
+            &left_view,
+            &left_exports,
+            &left_imports,
+            &right_classes,
+            &mut left_budget
+        ),
+        Err(bpl_xref::Error::Malformed("image identity mismatch"))
+    ));
 }
 
 #[test]
