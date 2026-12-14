@@ -2442,3 +2442,146 @@ fn random_cache_and_lease_sequences_keep_accounting() {
         }
     }
 }
+
+fn cache_query(
+    cache: &mut FlowCache,
+    budget: &mut CfgBudget<'_>,
+    view: &PeView<'_>,
+    index: &CodeIndex<'_>,
+    imports: &ImportTable<'_>,
+    start: u32,
+) -> Snapshot {
+    let flow = cache
+        .get(
+            view,
+            index,
+            imports,
+            Va(BASE + u64::from(start)),
+            FlowOptions::default(),
+            budget,
+        )
+        .unwrap();
+    let snapshot = Snapshot::from_flow(flow);
+    check_snapshot(view, &snapshot);
+    snapshot
+}
+
+/// A small function at 0x1000 and a 400-instruction function at 0x1100.
+fn small_and_large_functions() -> Vec<u8> {
+    let mut text = vec![0x90u8; 0x400];
+    text[0x00] = 0x90;
+    text[0x01] = 0xc3;
+    text[0x100 + 400] = 0xc3;
+    image(&text)
+}
+
+// R1. A query does not inherit the per-flow construction work of the flow
+// built before it, whatever residue that build left.
+#[test]
+fn query_after_a_flow_that_exhausted_flow_work_is_not_refused() {
+    let data = small_and_large_functions();
+    let (view, _exports, imports, _classes, index) = indexes(&data);
+    for flow_work in 3_000..3_200u64 {
+        let mut parent = Budget::default();
+        let limits = CfgLimits {
+            flow_work,
+            ..CfgLimits::for_budget(&parent, TEXT_RAW as u64)
+        };
+        let mut budget = CfgBudget::new(&mut parent, limits);
+        let mut cache = FlowCache::new();
+        let large = cache_query(
+            &mut cache,
+            &mut budget,
+            &view,
+            &index,
+            &imports,
+            TEXT_RVA + 0x100,
+        );
+        assert_eq!(
+            large.status,
+            FlowStatus::Partial(PartialReason::Resource(CfgResource::FlowWork))
+        );
+        let small = cache_query(&mut cache, &mut budget, &view, &index, &imports, TEXT_RVA);
+        assert_eq!(small.status, FlowStatus::Complete, "flow_work {flow_work}");
+        assert_eq!(cache.stats.exhausted_queries, 0);
+    }
+}
+
+// R1. A hit after a construction stopped by FlowWork, and many repeated hits,
+// are limited only by the session and parent work.
+#[test]
+fn cache_hits_are_not_limited_by_flow_work() {
+    let data = small_and_large_functions();
+    let (view, _exports, imports, _classes, index) = indexes(&data);
+    let mut parent = Budget::default();
+    let limits = CfgLimits {
+        flow_work: 4_000,
+        ..CfgLimits::for_budget(&parent, TEXT_RAW as u64)
+    };
+    let mut budget = CfgBudget::new(&mut parent, limits);
+    let mut cache = FlowCache::new();
+    let small = cache_query(&mut cache, &mut budget, &view, &index, &imports, TEXT_RVA);
+    assert_eq!(small.status, FlowStatus::Complete);
+    let large = cache_query(
+        &mut cache,
+        &mut budget,
+        &view,
+        &index,
+        &imports,
+        TEXT_RVA + 0x100,
+    );
+    assert_eq!(
+        large.status,
+        FlowStatus::Partial(PartialReason::Resource(CfgResource::FlowWork))
+    );
+    let session_before = budget.session_work();
+    for _ in 0..5_000 {
+        let hit = cache_query(&mut cache, &mut budget, &view, &index, &imports, TEXT_RVA);
+        assert_eq!(hit.status, FlowStatus::Complete);
+    }
+    assert_eq!(cache.stats.hits, 5_000);
+    assert_eq!(cache.stats.exhausted_queries, 0);
+    // Query work still accumulates in the session.
+    assert!(budget.session_work() > session_before + 5_000 * 4);
+}
+
+// R1. Session and parent work still bound the queries.
+#[test]
+fn queries_stop_on_session_or_parent_work() {
+    let data = small_and_large_functions();
+    let (view, _exports, imports, _classes, index) = indexes(&data);
+    for parent_limit in [None, Some(200_000u64)] {
+        let mut parent = Budget::new(Limits {
+            work: parent_limit.unwrap_or(Limits::default().work),
+            ..Limits::default()
+        });
+        let used = parent.used().work;
+        let limits = CfgLimits {
+            session_work: if parent_limit.is_some() {
+                1 << 30
+            } else {
+                used + 20_000
+            },
+            flow_work: 4_000,
+            ..CfgLimits::default()
+        };
+        let mut budget = CfgBudget::new(&mut parent, limits);
+        let mut cache = FlowCache::new();
+        let mut last = FlowStatus::Complete;
+        for _ in 0..100_000 {
+            let flow = cache_query(&mut cache, &mut budget, &view, &index, &imports, TEXT_RVA);
+            if flow.status != FlowStatus::Complete {
+                last = flow.status;
+                break;
+            }
+        }
+        let expected = if parent_limit.is_some() {
+            CfgResource::ParentWork
+        } else {
+            CfgResource::SessionWork
+        };
+        assert_eq!(last, FlowStatus::Partial(PartialReason::Resource(expected)));
+        assert_eq!(cache.stats.exhausted_queries, 1);
+        assert_eq!(cache.len(), 1);
+    }
+}

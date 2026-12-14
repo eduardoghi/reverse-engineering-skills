@@ -201,6 +201,13 @@ impl CfgSessionHandle {
     }
 }
 
+/// Whether `kind` is construction work of the current flow. Cache queries
+/// and evictions are session work only, so they neither inherit the flow
+/// quota of the previous build nor consume the quota of the next one.
+fn counts_for_flow(kind: WorkKind) -> bool {
+    !matches!(kind, WorkKind::Query)
+}
+
 impl<'a> CfgBudget<'a> {
     pub fn new(parent: &'a mut Budget, limits: CfgLimits) -> Self {
         Self {
@@ -356,12 +363,13 @@ impl<'a> CfgBudget<'a> {
         kind: WorkKind,
         reserve: u64,
     ) -> Result<(), CfgStop> {
-        if units
-            > self
-                .limits
-                .flow_work
-                .saturating_sub(shared.flow_work)
-                .saturating_sub(reserve)
+        if counts_for_flow(kind)
+            && units
+                > self
+                    .limits
+                    .flow_work
+                    .saturating_sub(shared.flow_work)
+                    .saturating_sub(reserve)
         {
             return Err(CfgStop::Resource(CfgResource::FlowWork));
         }
@@ -391,7 +399,9 @@ impl<'a> CfgBudget<'a> {
     fn record_work(&mut self, units: u64, kind: WorkKind) -> Result<(), CfgStop> {
         let mut shared = self.shared.borrow_mut();
         shared.session_work = shared.session_work.saturating_add(units);
-        shared.flow_work = shared.flow_work.saturating_add(units);
+        if counts_for_flow(kind) {
+            shared.flow_work = shared.flow_work.saturating_add(units);
+        }
         if matches!(
             kind,
             WorkKind::Reconstruction | WorkKind::BoundaryQuery | WorkKind::SemanticRedecode
