@@ -90,6 +90,20 @@ impl Budget {
         self.used
     }
 
+    pub fn remaining_work(&self) -> u64 {
+        self.limits.work.saturating_sub(self.used.work)
+    }
+
+    pub fn remaining_memory(&self) -> u64 {
+        self.limits
+            .memory_bytes
+            .saturating_sub(self.used.memory_bytes)
+    }
+
+    pub fn limits(&self) -> Limits {
+        self.limits
+    }
+
     pub(crate) fn check_file(&self, size: u64) -> Result<()> {
         if size > self.limits.file_bytes {
             return Err(Error::Limit("file size"));

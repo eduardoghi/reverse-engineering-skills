@@ -52,7 +52,7 @@ impl ImageBytes {
 
 /// Identity of one concrete image. Two images with equivalent headers, base
 /// and size but different bytes get different identifiers.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ImageId {
     first: u64,
     second: u64,
