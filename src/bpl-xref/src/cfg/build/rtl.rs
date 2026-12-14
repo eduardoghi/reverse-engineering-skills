@@ -248,6 +248,15 @@ pub(super) fn call_mark(
     }
 }
 
+/// Signature bytes of every routine at the start address it is placed at in
+/// generated test text, `0x1600 + 0x40 * routine`.
+#[cfg(test)]
+pub(super) fn signatures() -> impl Iterator<Item = (u32, &'static [u8])> {
+    SIGNATURES
+        .iter()
+        .map(|signature| (0x1600 + 0x40 * signature.routine as u32, signature.bytes))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

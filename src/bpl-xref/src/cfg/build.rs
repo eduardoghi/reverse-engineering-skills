@@ -1913,7 +1913,7 @@ mod tests {
 
     fn fixture(text: &[u8]) -> Vec<u8> {
         let headers = 0x400usize;
-        let raw = 0x200usize;
+        let raw = text.len().next_multiple_of(0x200).max(0x200);
         let mut data = vec![0u8; headers + raw];
         data[..2].copy_from_slice(b"MZ");
         put32(&mut data, 0x3c, 0x80);
@@ -2344,6 +2344,154 @@ mod tests {
             "table order check {compared} flows, {with_tables} with tables, {unsettled} unsettled"
         );
         assert!(with_tables > 300, "only {with_tables} flows with tables");
+    }
+
+    /// Code with exception frames of every kind, raises and noise, followed by
+    /// the RTL routines at `RTL`. Some frames get one corrupted byte.
+    fn generated_text_with_frames(state: &mut u64) -> Vec<u8> {
+        const RTL: u32 = 0x1600;
+        let mut next = || {
+            *state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (*state >> 33) as u32
+        };
+        let routine = |routine: rtl::Routine| RTL + 0x40 * routine as u32;
+        let rel32 = |from: u32, to: u32| to.wrapping_sub(from + 5).to_le_bytes();
+        let mut text: Vec<u8> = Vec::with_capacity(0x1000);
+        let pc = |text: &Vec<u8>| 0x1000 + text.len() as u32;
+        while text.len() < 0x1a0 {
+            match next() % 12 {
+                0..=2 => {
+                    // try/finally or try/except, with a short protected body.
+                    let finally = next() % 2 == 0;
+                    let open = text.len();
+                    text.extend_from_slice(&[0x55, 0x68, 0, 0, 0, 0, 0x64, 0xff, 0x30]);
+                    text.extend_from_slice(&[0x64, 0x89, 0x20]);
+                    for _ in 0..next() % 3 {
+                        match next() % 4 {
+                            0 => {
+                                let site = pc(&text);
+                                text.push(0xe8);
+                                text.extend_from_slice(&rel32(
+                                    site,
+                                    routine(rtl::Routine::RaiseExcept),
+                                ));
+                            }
+                            1 => text.extend_from_slice(&[0x74, (next() % 24) as u8]),
+                            _ => text.push(0x90),
+                        }
+                    }
+                    text.extend_from_slice(&[0x33, 0xc0, 0x5a, 0x59, 0x59, 0x64, 0x89, 0x10]);
+                    let handler;
+                    if finally {
+                        let push = pc(&text);
+                        let l = push + 5;
+                        let indirect = next() % 2 == 0;
+                        handler = l + 1 + if indirect { 3 } else { 1 };
+                        let cont = handler + 7;
+                        text.push(0x68);
+                        text.extend_from_slice(&(0x40_0000 + cont).to_le_bytes());
+                        text.push(0x90);
+                        if indirect {
+                            text.extend_from_slice(&[0x58, 0xff, 0xe0]);
+                        } else {
+                            text.push(0xc3);
+                        }
+                        text.push(0xe9);
+                        text.extend_from_slice(&rel32(
+                            handler,
+                            routine(rtl::Routine::HandleFinally),
+                        ));
+                        text.extend_from_slice(&[0xeb, (l.wrapping_sub(handler + 7)) as u8]);
+                    } else {
+                        let jump = pc(&text);
+                        handler = jump + 5;
+                        let end = handler + 5 + 1 + 5;
+                        text.push(0xe9);
+                        text.extend_from_slice(&rel32(jump, end));
+                        text.push(0xe9);
+                        text.extend_from_slice(&rel32(
+                            handler,
+                            routine(rtl::Routine::HandleAnyException),
+                        ));
+                        text.push(0x90);
+                        let done = pc(&text);
+                        text.push(0xe8);
+                        text.extend_from_slice(&rel32(done, routine(rtl::Routine::DoneExcept)));
+                    }
+                    text[open + 2..open + 6].copy_from_slice(&(0x40_0000 + handler).to_le_bytes());
+                    if next() % 8 == 0 {
+                        let position = open + (next() as usize % (text.len() - open));
+                        text[position] = next() as u8;
+                    }
+                }
+                3 => text.push(0xc3),
+                4 => text.extend_from_slice(&[0xeb, (next() % 64) as u8 ^ 0xe0]),
+                5 | 6 => text
+                    .extend_from_slice(&[0x70 + (next() % 16) as u8, (next() % 48) as u8 ^ 0xf0]),
+                7 => {
+                    let site = pc(&text);
+                    text.push(0xe8);
+                    text.extend_from_slice(&rel32(site, routine(rtl::Routine::RaiseAgain)));
+                }
+                8 => text.extend_from_slice(&[0xb8, next() as u8, next() as u8, 0, 0]),
+                _ => text.push(next() as u8),
+            }
+        }
+        text.truncate(0x1f0);
+        text.resize(0x1000, 0xcc);
+        for (routine, bytes) in rtl::signatures() {
+            let start = (routine - 0x1000) as usize;
+            text[start..start + bytes.len()].copy_from_slice(bytes);
+        }
+        text
+    }
+
+    #[test]
+    fn frame_recovery_is_independent_of_discovery_order() {
+        let options = FlowOptions {
+            include_exceptions: true,
+            ..FlowOptions::default()
+        };
+        let both = FlowOptions {
+            include_jump_tables: true,
+            ..options
+        };
+        let mut state = 0x00e5_ce97_u64;
+        let mut with_frames = 0;
+        let mut rejected = 0;
+        for round in 0..3_000 {
+            let text = generated_text_with_frames(&mut state);
+            let options = if round % 3 == 0 { both } else { options };
+            let forward = build_with_order_options(&text, false, None, options);
+            let reverse = build_with_order_options(&text, true, None, options);
+            if !forward.exception_frames.is_empty() {
+                with_frames += 1;
+            }
+            if forward
+                .unresolved
+                .iter()
+                .any(|edge| edge.reason == UnresolvedReason::ExceptionStub)
+            {
+                rejected += 1;
+            }
+            assert!(
+                same_result(&forward, &reverse)
+                    && forward.exception_frames == reverse.exception_frames
+                    && forward.on_entries == reverse.on_entries
+                    && forward.metrics.recovery_rounds == reverse.metrics.recovery_rounds,
+                "order dependence for {text:02x?}\nforward {forward:?}\nreverse {reverse:?}"
+            );
+            for frame in &forward.exception_frames {
+                assert!(forward.block_at(Rva(frame.open_rva)).is_some());
+            }
+        }
+        eprintln!(
+            "frame order check 3000 flows, {with_frames} with frames, {rejected} with a rejected stub"
+        );
+        assert!(with_frames > 1_000, "only {with_frames} flows with frames");
+        assert!(rejected > 50, "only {rejected} flows with a rejected stub");
     }
 
     fn same_result(left: &Flow, right: &Flow) -> bool {
