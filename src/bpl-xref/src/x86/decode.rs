@@ -60,25 +60,32 @@ pub struct Decoder<'a> {
     info: InstructionInfoFactory,
 }
 
+/// Validates the image contract shared by the decoder and other consumers of
+/// 32-bit x86 code, without constructing a decoder.
+pub(crate) fn validate_32_bit_image(image: &PeView<'_>) -> std::result::Result<(), DecodeError> {
+    if image.kind() != PeKind::Pe32 || image.machine() != IMAGE_FILE_MACHINE_I386 {
+        return Err(DecodeError::UnsupportedImage {
+            kind: image.kind(),
+            machine: image.machine(),
+        });
+    }
+    let end = image
+        .image_base()
+        .0
+        .checked_add(u64::from(image.image_size()))
+        .ok_or(DecodeError::AddressSpace)?;
+    if image.image_base().0 > u64::from(u32::MAX) || end > u64::from(u32::MAX) + 1 {
+        return Err(DecodeError::AddressSpace);
+    }
+    Ok(())
+}
+
 impl<'a> Decoder<'a> {
     pub fn new(
         image: &'a PeView<'a>,
         budget: &mut Budget,
     ) -> std::result::Result<Self, DecodeError> {
-        if image.kind() != PeKind::Pe32 || image.machine() != IMAGE_FILE_MACHINE_I386 {
-            return Err(DecodeError::UnsupportedImage {
-                kind: image.kind(),
-                machine: image.machine(),
-            });
-        }
-        let end = image
-            .image_base()
-            .0
-            .checked_add(u64::from(image.image_size()))
-            .ok_or(DecodeError::AddressSpace)?;
-        if image.image_base().0 > u64::from(u32::MAX) || end > u64::from(u32::MAX) + 1 {
-            return Err(DecodeError::AddressSpace);
-        }
+        validate_32_bit_image(image)?;
         let factory_bytes = size_of::<InstructionInfoFactory>()
             + FACTORY_REGISTER_CAPACITY * size_of::<UsedRegister>()
             + FACTORY_MEMORY_CAPACITY * size_of::<UsedMemory>();

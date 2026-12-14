@@ -4,6 +4,7 @@ mod decode;
 mod ir;
 mod render;
 
+pub(crate) use decode::validate_32_bit_image;
 pub use decode::{DecodeError, Decoder, RegionKind};
 pub use iced_x86::{
     Code, CodeSize, ConditionCode, FlowControl, MemorySize, Mnemonic, OpAccess, Register,

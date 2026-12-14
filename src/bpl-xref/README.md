@@ -166,6 +166,38 @@ corpus matches, with documented formatting differences. Capstone prints
 while the renderer keeps the signed value, and it hides the implicit `xlatb`
 memory operand that the IR retains.
 
+## Code index
+
+`CodeIndex` builds one ordered start index per image from the export table,
+published method entries, virtual method slots, direct call targets and Delphi
+prologue bytes. It reuses the parsed `ExportTable`, `ImportTable` and
+`ClassIndex` and does not duplicate their parsers. Export, published-method and
+VMT targets are accepted only when `method_target` classifies them as
+file-backed code. Import slots, zero-fill, truncated regions and addresses
+outside executable code are not usable starts.
+
+Every start keeps an evidence mask. Exported and published-method starts are
+metadata evidence. VMT slots, direct calls and prologues are candidates. A call
+target found in raw bytes does not prove that the address is an instruction
+start, and a boundary match does not prove that it is a function. The `boundary`
+helper checks four-byte alignment and the same previous-byte patterns used by
+the Python implementation, reading the previous bytes through `PeView` and only
+within the same mapped region. The heuristic remains a heuristic.
+
+The index records export and relocation table states, published-method table
+states, virtual classes without a known end, truncated or unreadable executable
+sections and counts of rejected call and prologue candidates. The VMT walk is
+limited to the file-backed region and reads only complete four-byte slots.
+Queries use binary search over one sorted vector. Aliases keep separate export records but merge
+into one start with all evidence bits.
+
+Starts are collected in a budgeted hash table and sorted once. The index charges
+memory, every export entry, per-candidate work, rejection paths, hash growth,
+transfer, comparisons and sorting. Queries by binary search are not charged by the index. Consumers
+that iterate `starts`, `metadata_starts`, `candidate_starts`, `exports` or
+repeat `previous_start`/`next_start` must charge their own work first. No CFG,
+block recovery, exception handler or jump-table logic is part of this stage.
+
 ## VMT and RTTI
 
 `vmt` finds Delphi classes through the `vmtSelfPtr` self pointer in both supported

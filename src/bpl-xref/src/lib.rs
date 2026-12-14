@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 mod address;
+pub mod code_index;
 mod commands;
 mod dfm;
 mod events;
@@ -16,6 +17,10 @@ pub mod x86;
 mod xref;
 
 pub use address::{FileOffset, Rva, Va};
+pub use code_index::{
+    CandidateCounts, CodeIndex, ExportFunction, FunctionStart, IndexState, ScanCounts,
+    StartEvidence, StateCounts, boundary,
+};
 pub use commands::{
     CommandError, CommandReport, DfmCommandError, DfmOptions, DfmReport, EnumCommandError,
     EnumReport, FlagsReport, TableSummary, VmtCommandError, VmtOptions, VmtReport,
