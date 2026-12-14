@@ -99,14 +99,23 @@ impl<'a> Decoder<'a> {
         })
     }
 
-    /// Constructs a decoder whose factory memory was already charged by the
-    /// caller before this call.
-    pub(crate) fn new_precharged(image: &'a PeView<'a>) -> std::result::Result<Self, DecodeError> {
-        validate_32_bit_image(image)?;
-        Ok(Self {
-            image,
-            info: InstructionInfoFactory::new(),
-        })
+    /// Constructs a decoder around a factory whose memory the caller already
+    /// accounts for. The factory keeps no image state; iced clears it before
+    /// each instruction, so one factory can serve several decoders in turn.
+    /// On failure the factory is handed back unchanged.
+    pub(crate) fn with_factory(
+        image: &'a PeView<'a>,
+        info: InstructionInfoFactory,
+    ) -> std::result::Result<Self, (DecodeError, InstructionInfoFactory)> {
+        if let Err(error) = validate_32_bit_image(image) {
+            return Err((error, info));
+        }
+        Ok(Self { image, info })
+    }
+
+    /// Returns the factory for reuse by a later decoder.
+    pub(crate) fn into_factory(self) -> InstructionInfoFactory {
+        self.info
     }
 
     /// Decodes one instruction at `va` inside one mapped, file-backed,

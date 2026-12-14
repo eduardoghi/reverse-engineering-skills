@@ -108,17 +108,23 @@ pub(crate) fn build_flow_accounted<'a, 'b, 'c>(
         budget,
     };
     builder.enqueue(start_rva.0, None);
-    let factory_bytes = Decoder::factory_bytes() as u64;
-    if let Err(stop) = builder.temp_reserve(factory_bytes) {
-        builder.stop(stop);
-        return Ok(builder.finish(key));
-    }
-    let mut decoder = match Decoder::new_precharged(image) {
+    let factory = match builder.budget.take_factory() {
+        Ok(factory) => factory,
+        Err(stop) => {
+            builder.stop(stop);
+            return Ok(builder.finish(key));
+        }
+    };
+    let mut decoder = match Decoder::with_factory(image, factory) {
         Ok(decoder) => decoder,
-        Err(_) => return Ok(builder.finish(key)),
+        Err((_, factory)) => {
+            builder.budget.return_factory(factory);
+            return Ok(builder.finish(key));
+        }
     };
     let work_before = builder.budget.session_work();
     builder.decode(&mut decoder, decode_kind);
+    builder.budget.return_factory(decoder.into_factory());
     let decode_work = builder.budget.session_work().saturating_sub(work_before);
     match decode_kind {
         WorkKind::Reconstruction => builder.metrics.reconstruction_work = decode_work,
@@ -1272,7 +1278,10 @@ mod tests {
         let mut limits = CfgLimits::for_budget(&parent, 0x200);
         if let Some(temp_limit) = temp_limit {
             limits.temp_live_bytes = temp_limit;
-            limits.total_live_bytes = temp_limit.saturating_mul(2);
+            // The decoder scratch is session memory, outside the temporary pool.
+            limits.total_live_bytes = temp_limit
+                .saturating_mul(2)
+                .saturating_add(Decoder::factory_bytes() as u64);
         }
         let mut budget = CfgBudget::new(&mut parent, limits);
         budget.reset_flow_work();
@@ -1297,10 +1306,12 @@ mod tests {
             budget: &mut budget,
         };
         builder.enqueue(0x1000, None);
-        let factory_bytes = Decoder::factory_bytes() as u64;
-        builder.temp_reserve(factory_bytes).unwrap();
-        let mut decoder = Decoder::new_precharged(&view).unwrap();
+        let factory = builder.budget.take_factory().unwrap();
+        let mut decoder = Decoder::with_factory(&view, factory)
+            .map_err(|(error, _)| error)
+            .unwrap();
         builder.decode(&mut decoder, WorkKind::InitialDecode);
+        builder.budget.return_factory(decoder.into_factory());
         let key = FlowKey {
             image_id: view.id(),
             start: Va(0x40_1000),
@@ -1481,8 +1492,7 @@ mod tests {
 
     #[test]
     fn finish_clears_vectors_when_normalization_reserve_fails() {
-        let factory = Decoder::factory_bytes() as u64;
-        let flow = build_with_order_limit(&[0xc3], false, Some(factory + 194));
+        let flow = build_with_order_limit(&[0xc3], false, Some(194));
         assert!(matches!(
             flow.status,
             FlowStatus::Partial(PartialReason::Resource(CfgResource::TempMemory))

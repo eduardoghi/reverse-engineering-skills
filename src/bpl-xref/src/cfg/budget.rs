@@ -4,9 +4,12 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use iced_x86::InstructionInfoFactory;
+
 use super::*;
 use crate::code_index::CodeIndex;
 use crate::symbols::ImportTable;
+use crate::x86::Decoder;
 use crate::{Budget, Error, PeView};
 
 /// Total CFG work and memory ceilings. These are children of the session
@@ -157,6 +160,7 @@ struct Shared {
     cumulative_bytes: u64,
     temp_bytes: u64,
     retained_bytes: u64,
+    session_bytes: u64,
     reserved_work: u64,
     reserved_temp: u64,
     stats: CfgStats,
@@ -169,12 +173,16 @@ pub struct CfgBudget<'a> {
     pub limits: CfgLimits,
     session_id: u64,
     shared: Rc<RefCell<Shared>>,
+    /// Decoder scratch reused by every flow of the session. It holds no image
+    /// state, and iced clears it before each instruction.
+    factory: Option<InstructionInfoFactory>,
 }
 
 #[derive(Clone, Copy)]
 enum Pool {
     Temp,
     Retained,
+    Session,
 }
 
 #[derive(Clone)]
@@ -200,6 +208,7 @@ impl<'a> CfgBudget<'a> {
             limits,
             session_id: NEXT_SESSION.fetch_add(1, Ordering::Relaxed),
             shared: Rc::new(RefCell::new(Shared::default())),
+            factory: None,
         }
     }
 
@@ -248,6 +257,12 @@ impl<'a> CfgBudget<'a> {
 
     pub fn retained_bytes(&self) -> u64 {
         self.shared.borrow().retained_bytes
+    }
+
+    /// Live bytes owned by the session itself, currently the decoder scratch
+    /// shared by all flows. Released when the budget is dropped.
+    pub fn session_bytes(&self) -> u64 {
+        self.shared.borrow().session_bytes
     }
 
     pub fn peak_live_bytes(&self) -> u64 {
@@ -309,6 +324,20 @@ impl<'a> CfgBudget<'a> {
         let after = self.parent.used().work;
         let units = after.saturating_sub(before);
         self.record_work(units, kind)
+    }
+
+    /// Lends the session decoder scratch. The first call reserves its memory
+    /// as session-owned live bytes. Later flows reuse it without a new charge.
+    pub(crate) fn take_factory(&mut self) -> Result<InstructionInfoFactory, CfgStop> {
+        if let Some(factory) = self.factory.take() {
+            return Ok(factory);
+        }
+        self.reserve_bytes(Decoder::factory_bytes() as u64, Pool::Session)?;
+        Ok(InstructionInfoFactory::new())
+    }
+
+    pub(crate) fn return_factory(&mut self, factory: InstructionInfoFactory) {
+        self.factory = Some(factory);
     }
 
     pub fn charge_work(&mut self, units: u64, kind: WorkKind) -> Result<(), CfgStop> {
@@ -487,10 +516,26 @@ impl<'a> CfgBudget<'a> {
         match pool {
             Pool::Temp => shared.temp_bytes = shared.temp_bytes.saturating_add(bytes),
             Pool::Retained => shared.retained_bytes = shared.retained_bytes.saturating_add(bytes),
+            Pool::Session => shared.session_bytes = shared.session_bytes.saturating_add(bytes),
         }
-        shared.live_bytes = shared.temp_bytes.saturating_add(shared.retained_bytes);
+        shared.live_bytes = shared
+            .temp_bytes
+            .saturating_add(shared.retained_bytes)
+            .saturating_add(shared.session_bytes);
         Self::touch_live(&mut shared);
         Ok(())
+    }
+}
+
+impl Drop for CfgBudget<'_> {
+    /// Session-owned bytes stop being live. The parent keeps its cumulative
+    /// charge, as for every other release.
+    fn drop(&mut self) {
+        self.factory = None;
+        let mut shared = self.shared.borrow_mut();
+        let bytes = shared.session_bytes;
+        shared.session_bytes = 0;
+        shared.live_bytes = shared.live_bytes.saturating_sub(bytes);
     }
 }
 

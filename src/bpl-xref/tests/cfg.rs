@@ -801,7 +801,10 @@ fn flow_lease_accounts_retained_memory_and_releases_on_drop() {
         assert_eq!(lease.status, FlowStatus::Complete);
         assert!(lease.live_bytes > 0);
         assert_eq!(budget.retained_bytes(), lease.live_bytes);
-        assert_eq!(budget.live_bytes(), lease.live_bytes);
+        assert_eq!(
+            budget.live_bytes(),
+            lease.live_bytes + budget.session_bytes()
+        );
         let first_released = budget.retained_bytes();
         let second = budget
             .build_flow(
@@ -819,7 +822,7 @@ fn flow_lease_accounts_retained_memory_and_releases_on_drop() {
         assert_eq!(budget.retained_bytes(), first_released);
         drop(lease);
         assert_eq!(budget.retained_bytes(), 0);
-        assert_eq!(budget.live_bytes(), 0);
+        assert_eq!(budget.live_bytes(), budget.session_bytes());
         assert!(budget.cumulative_bytes() >= total_before);
     }
 }
@@ -904,7 +907,7 @@ fn cache_hit_and_clear_release_live_memory_not_work() {
     assert_eq!(budget.retained_bytes(), retained);
     cache.clear(&mut budget).unwrap();
     assert_eq!(cache.len(), 0);
-    assert_eq!(budget.live_bytes(), 0);
+    assert_eq!(budget.live_bytes(), budget.session_bytes());
     assert_eq!(budget.retained_bytes(), 0);
     assert!(budget.session_work() >= used_work);
 }
@@ -975,7 +978,7 @@ fn cache_eviction_releases_live_memory_but_not_work() {
     assert!(budget.retained_bytes() > 0);
     assert!(budget.retained_bytes() < budget.cumulative_bytes());
     cache.clear(&mut budget).unwrap();
-    assert_eq!(budget.live_bytes(), 0);
+    assert_eq!(budget.live_bytes(), budget.session_bytes());
     assert_eq!(budget.session_work(), work);
 }
 
@@ -1154,7 +1157,7 @@ fn adversarial_code_keeps_invariants_and_quota() {
             assert!(!matches!(lease.status, FlowStatus::Failed(_)));
             check_invariants(&lease);
             drop(lease);
-            assert_eq!(budget.live_bytes(), 0);
+            assert_eq!(budget.live_bytes(), budget.session_bytes());
             assert!(budget.session_work() <= budget.limits.session_work);
         }
     }
@@ -1251,7 +1254,7 @@ fn cache_memory_quota_evicts_and_keeps_accounting() {
     assert!(budget.retained_bytes() <= 512);
     assert!(cache.len() <= 6);
     cache.clear(&mut budget).unwrap();
-    assert_eq!(budget.live_bytes(), 0);
+    assert_eq!(budget.live_bytes(), budget.session_bytes());
 }
 
 #[test]
@@ -1485,33 +1488,40 @@ fn partial_flow_keeps_deferred_mandatory_edges() {
 }
 
 #[test]
-fn factory_smaller_than_quota_returns_partial_without_panic() {
+fn quota_smaller_than_decoder_scratch_or_instruction_is_partial_without_panic() {
     let data = image(&[0x90, 0xc3]);
     let (view, _e, imports, _c, index) = indexes(&data);
-    let mut parent = Budget::default();
-    let limits = CfgLimits {
-        temp_live_bytes: 16,
-        cache_live_bytes: 64,
-        total_live_bytes: 1 << 20,
-        ..CfgLimits::default()
-    };
-    let mut budget = CfgBudget::new(&mut parent, limits);
-    let lease = budget
-        .build_flow(
-            &view,
-            &index,
-            &imports,
-            Va(BASE + u64::from(TEXT_RVA)),
-            FlowOptions::default(),
-            bpl_xref::cfg::WorkKind::InitialDecode,
-        )
-        .unwrap();
-    assert!(matches!(
-        lease.status,
-        FlowStatus::Partial(PartialReason::Resource(CfgResource::TempMemory))
-    ));
-    assert!(lease.live_bytes <= 64);
-    check_snapshot(&lease);
+    // The decoder scratch is session memory, limited by the total live quota.
+    // A temporary quota that cannot hold one instruction stops decoding.
+    for (temp, total, expected) in [
+        (1 << 20, 16, CfgResource::LiveMemory),
+        (16, 1 << 20, CfgResource::TempMemory),
+    ] {
+        let mut parent = Budget::default();
+        let limits = CfgLimits {
+            temp_live_bytes: temp,
+            cache_live_bytes: 64,
+            total_live_bytes: total,
+            ..CfgLimits::default()
+        };
+        let mut budget = CfgBudget::new(&mut parent, limits);
+        let lease = budget
+            .build_flow(
+                &view,
+                &index,
+                &imports,
+                Va(BASE + u64::from(TEXT_RVA)),
+                FlowOptions::default(),
+                bpl_xref::cfg::WorkKind::InitialDecode,
+            )
+            .unwrap();
+        assert_eq!(
+            lease.status,
+            FlowStatus::Partial(PartialReason::Resource(expected))
+        );
+        assert!(lease.live_bytes <= 64);
+        check_snapshot(&lease);
+    }
 }
 
 #[test]
@@ -1559,7 +1569,7 @@ fn cache_rejects_incompatible_budget_and_drop_releases_accounting() {
     assert!(budget_two.retained_bytes() == 0);
     drop(cache);
     assert_eq!(budget_one.retained_bytes(), 0);
-    assert_eq!(budget_one.live_bytes(), 0);
+    assert_eq!(budget_one.live_bytes(), budget_one.session_bytes());
 }
 
 #[test]
@@ -1602,7 +1612,7 @@ fn tight_cache_history_and_capacity_keep_accounting() {
     assert!(budget.retained_bytes() > 0);
     cache.clear(&mut budget).unwrap();
     assert_eq!(budget.retained_bytes(), 0);
-    assert_eq!(budget.live_bytes(), 0);
+    assert_eq!(budget.live_bytes(), budget.session_bytes());
 }
 
 #[test]
@@ -1634,7 +1644,7 @@ fn finalization_block_limit_stays_coherent() {
     ));
     check_snapshot(&lease);
     drop(lease);
-    assert_eq!(budget.live_bytes(), 0);
+    assert_eq!(budget.live_bytes(), budget.session_bytes());
     assert_eq!(budget.temp_bytes(), 0);
 }
 
@@ -1676,7 +1686,7 @@ fn history_reservation_failure_keeps_cache_coherent() {
     }
     drop(cache);
     assert_eq!(budget.retained_bytes(), 0);
-    assert_eq!(budget.live_bytes(), 0);
+    assert_eq!(budget.live_bytes(), budget.session_bytes());
 }
 
 #[test]
