@@ -138,6 +138,9 @@ is not reported twice. The IR is fixed-size and contains no heap allocation.
 Instruction is 184 bytes, Operand 16, MemoryOperand 12 and Access 76 on the
 pinned toolchain. The 15 original bytes are not duplicated because they can be
 recovered safely from the original `PeView` using the address and length.
+`stack_pointer_increment` is only iced's push/pop/call/ret and fixed-adjustment
+delta. It is not a complete model for `leave`, `mov esp, ebp`, `add esp, reg` or
+`xchg esp, reg`.
 
 The fixed-size masks aggregate general registers by their 32-bit index. Write
 widths are kept, but AL and AH both map to EAX, and reads are not split by
@@ -176,17 +179,27 @@ VMT targets are accepted only when `method_target` classifies them as
 file-backed code. Import slots, zero-fill, truncated regions and addresses
 outside executable code are not usable starts.
 
+Export names are classified as `Function`, `Data` or `Unknown`. Resourcestrings
+and class VMTs in CODE are kept in `exports()` with `Data` kind but are not
+promoted to function starts. Unknown names remain candidates with
+`EXPORT_UNKNOWN` evidence, and mangled `$` names stay functions even when they
+start with `@` or contain `_`.
+
 Every start keeps an evidence mask. Exported and published-method starts are
-metadata evidence. VMT slots, direct calls and prologues are candidates. A call
+metadata evidence. VMT slots, including the negative TObject slots allowed by
+the detected layout, direct calls and prologues are candidates. A call
 target found in raw bytes does not prove that the address is an instruction
 start, and a boundary match does not prove that it is a function. The `boundary`
 helper checks four-byte alignment and the same previous-byte patterns used by
 the Python implementation, reading the previous bytes through `PeView` and only
-within the same mapped region. The heuristic remains a heuristic.
+within the same mapped region. A file-backed executable section start is a
+structural boundary with `SECTION_START` evidence, not a confirmed function.
+The heuristic remains a heuristic.
 
 The index records export and relocation table states, published-method table
-states, virtual classes without a known end, truncated or unreadable executable
-sections and counts of rejected call and prologue candidates. The VMT walk is
+states, import states, virtual classes without a known end, truncated or
+unreadable executable sections and counts of rejected call and prologue
+candidates. The VMT walk is
 limited to the file-backed region and reads only complete four-byte slots.
 Queries use binary search over one sorted vector. Aliases keep separate export records but merge
 into one start with all evidence bits.
