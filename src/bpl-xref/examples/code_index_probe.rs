@@ -9,7 +9,7 @@ use std::time::Instant;
 
 use bpl_xref::code_index::{CodeIndex, StartEvidence};
 use bpl_xref::x86::ir_sizes;
-use bpl_xref::{Budget, ClassIndex, ExportTable, ImageBytes, PeView, Va};
+use bpl_xref::{Budget, ClassIndex, ExportTable, ImageBytes, ImportTable, PeView, Va};
 
 fn main() {
     let mut args = env::args().skip(1);
@@ -32,10 +32,11 @@ fn main() {
     let image = PeView::parse(bytes.as_slice(), &mut budget).unwrap();
     let started = Instant::now();
     let exports = ExportTable::parse(&image, &mut budget).unwrap();
+    let imports = ImportTable::parse(&image, &mut budget).unwrap();
     let after_exports = budget.used().memory_bytes;
     let classes = ClassIndex::discover(&image, &mut budget).unwrap();
     let after_classes = budget.used().memory_bytes;
-    let index = CodeIndex::build(&image, &exports, &classes, &mut budget).unwrap();
+    let index = CodeIndex::build(&image, &exports, &imports, &classes, &mut budget).unwrap();
     let after_index = budget.used().memory_bytes;
     let elapsed = started.elapsed();
 
@@ -121,7 +122,7 @@ fn main() {
     let candidates = index.candidates();
     let state = index.state();
     println!(
-        "{{\"file\":\"{}\",\"starts\":{},\"metadata\":{},\"candidates\":{},\"export_starts\":{},\"published_starts\":{},\"vmt_starts\":{},\"call_starts\":{},\"prologue_starts\":{},\"exports\":{},\"classes\":{},\"export_state\":\"{}\",\"class_source\":\"{:?}\",\"relocation_state\":\"{}\",\"published_absent\":{},\"published_complete\":{},\"published_partial\":{},\"published_invalid\":{},\"vmt_without_end\":{},\"scan_sections\":{},\"scan_truncated\":{},\"scan_unreadable\":{},\"scan_bytes\":{},\"direct_calls\":{},\"prologues\":{},\"accepted\":{},\"outside_code\":{},\"unaligned\":{},\"no_file_byte\":{},\"no_room_before\":{},\"no_boundary\":{},\"elapsed_ns\":{},\"resident_kib\":{},\"budget_memory\":{},\"budget_work\":{},\"memory_after_exports\":{},\"memory_after_classes\":{},\"memory_after_index\":{},\"ir\":{{{}}}}}",
+        "{{\"file\":\"{}\",\"starts\":{},\"metadata\":{},\"candidates\":{},\"export_starts\":{},\"published_starts\":{},\"vmt_starts\":{},\"call_starts\":{},\"prologue_starts\":{},\"exports\":{},\"classes\":{},\"export_state\":\"{}\",\"class_source\":\"{:?}\",\"relocation_state\":\"{}\",\"published_absent\":{},\"published_complete\":{},\"published_partial\":{},\"published_invalid\":{},\"vmt_without_end\":{},\"target_import_slot\":{},\"target_unbacked\":{},\"target_outside\":{},\"scan_sections\":{},\"scan_truncated\":{},\"scan_unreadable\":{},\"scan_bytes\":{},\"direct_calls\":{},\"prologues\":{},\"accepted\":{},\"outside_code\":{},\"unbacked_code\":{},\"import_slot\":{},\"unaligned\":{},\"no_file_byte\":{},\"no_room_before\":{},\"cross_region\":{},\"no_boundary\":{},\"elapsed_ns\":{},\"resident_kib\":{},\"budget_memory\":{},\"budget_work\":{},\"memory_after_exports\":{},\"memory_after_classes\":{},\"memory_after_index\":{},\"ir\":{{{}}}}}",
         path.display(),
         index.starts().len(),
         index.metadata_starts().count(),
@@ -141,6 +142,15 @@ fn main() {
         state.published_methods.partial,
         state.published_methods.invalid,
         state.vmt_without_end,
+        state.export_targets.import_slot
+            + state.published_targets.import_slot
+            + state.vmt_targets.import_slot,
+        state.export_targets.unbacked_code
+            + state.published_targets.unbacked_code
+            + state.vmt_targets.unbacked_code,
+        state.export_targets.outside_code
+            + state.published_targets.outside_code
+            + state.vmt_targets.outside_code,
         state.scan.sections,
         state.scan.truncated_sections,
         state.scan.unreadable_sections,
@@ -149,9 +159,12 @@ fn main() {
         candidates.prologues,
         candidates.accepted,
         candidates.outside_code,
+        candidates.unbacked_code,
+        candidates.import_slot,
         candidates.unaligned,
         candidates.no_file_byte,
         candidates.no_room_before,
+        candidates.cross_region,
         candidates.no_boundary,
         elapsed.as_nanos(),
         resident_kib,
