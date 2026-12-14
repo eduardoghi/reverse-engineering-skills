@@ -2585,3 +2585,102 @@ fn queries_stop_on_session_or_parent_work() {
         assert_eq!(cache.len(), 1);
     }
 }
+
+// R2. An edge quota that cuts a block's mandatory successors must not leave
+// blocks without them.
+#[test]
+fn edge_quota_never_leaves_blocks_without_successors() {
+    let data = image(&[0x74, 0x01, 0xc3, 0xc3]);
+    let (view, _exports, imports, _classes, index) = indexes(&data);
+    for max_edges in [0u32, 1, 2] {
+        let mut parent = Budget::default();
+        let limits = CfgLimits::for_budget(&parent, TEXT_RAW as u64);
+        let mut budget = CfgBudget::new(&mut parent, limits);
+        let lease = budget
+            .build_flow(
+                &view,
+                &index,
+                &imports,
+                Va(BASE + u64::from(TEXT_RVA)),
+                FlowOptions {
+                    max_edges,
+                    ..FlowOptions::default()
+                },
+                bpl_xref::cfg::WorkKind::InitialDecode,
+            )
+            .unwrap();
+        check_snapshot(&view, &lease);
+        if max_edges < 2 {
+            assert_eq!(
+                lease.status,
+                FlowStatus::Partial(PartialReason::Resource(CfgResource::Edges))
+            );
+            assert!(lease.blocks.is_empty());
+            assert_eq!(lease.live_bytes, 0);
+        } else {
+            assert_eq!(lease.status, FlowStatus::Complete);
+        }
+    }
+}
+
+// R2. Every temporary quota that fails during finalization leaves either a
+// complete flow or a coherent one, and the block index always matches the
+// blocks.
+#[test]
+fn finalization_failures_at_every_temporary_quota_stay_coherent() {
+    let mut text = Vec::new();
+    for _ in 0..12 {
+        text.extend_from_slice(&[0xe8, 0, 0, 0, 0, 0x74, 0x01, 0xc3, 0xff, 0xd0]);
+    }
+    text.push(0xc3);
+    let data = image(&text);
+    let (view, _exports, imports, _classes, index) = indexes(&data);
+    let mut reasons = std::collections::BTreeSet::new();
+    for temp in (0..60_000u64).step_by(11) {
+        let mut parent = Budget::default();
+        let limits = CfgLimits {
+            temp_live_bytes: temp,
+            ..CfgLimits::default()
+        };
+        let mut budget = CfgBudget::new(&mut parent, limits);
+        let lease = lease_for(&mut budget, &view, &index, &imports, TEXT_RVA);
+        check_snapshot(&view, &lease);
+        assert_eq!(lease.block_starts().len(), lease.blocks.len());
+        reasons.insert(format!("{:?}", lease.status));
+    }
+    assert!(reasons.contains("Complete"));
+    assert!(reasons.contains("Partial(Resource(TempMemory))"));
+}
+
+// R2. A work quota that runs out while calls, references or edges are being
+// generated leaves no block without its successors.
+#[test]
+fn finalization_work_failures_stay_coherent() {
+    let mut text = Vec::new();
+    for _ in 0..12 {
+        text.extend_from_slice(&[0xe8, 0, 0, 0, 0, 0x74, 0x01, 0xc3, 0xff, 0xd0]);
+    }
+    text.push(0xc3);
+    let data = image(&text);
+    let (view, _exports, imports, _classes, index) = indexes(&data);
+    let mut reasons = std::collections::BTreeSet::new();
+    let mut nonempty_partial = 0;
+    for flow_work in (0..40_000u64).step_by(5) {
+        let mut parent = Budget::default();
+        let limits = CfgLimits {
+            flow_work,
+            ..CfgLimits::default()
+        };
+        let mut budget = CfgBudget::new(&mut parent, limits);
+        let lease = lease_for(&mut budget, &view, &index, &imports, TEXT_RVA);
+        check_snapshot(&view, &lease);
+        assert_eq!(lease.block_starts().len(), lease.blocks.len());
+        if lease.status != FlowStatus::Complete && !lease.blocks.is_empty() {
+            nonempty_partial += 1;
+        }
+        reasons.insert(format!("{:?}", lease.status));
+    }
+    assert!(reasons.contains("Complete"));
+    assert!(reasons.contains("Partial(Resource(FlowWork))"));
+    assert!(nonempty_partial > 0);
+}

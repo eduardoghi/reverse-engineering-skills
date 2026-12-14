@@ -604,9 +604,10 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
         (UnresolvedReason::Deferred, stopped)
     }
 
-    fn empty_result(mut self, key: FlowKey, status: FlowStatus, reason: PartialReason) -> Flow {
-        let mut flow = Flow::empty(key, status);
-        mark_partial(&mut flow.status, reason);
+    /// An empty flow reports the reason that emptied it, which replaces an
+    /// earlier partial reason.
+    fn empty_result(mut self, key: FlowKey, reason: PartialReason) -> Flow {
+        let mut flow = Flow::empty(key, FlowStatus::Partial(reason));
         flow.metrics = self.metrics;
         self.decoded = BTreeMap::new();
         self.failed = BTreeMap::new();
@@ -626,20 +627,18 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
             None => FlowStatus::Complete,
         };
         if let Err(stop) = self.resolve_overlaps() {
-            return self.empty_result(key, status, resource_reason(stop));
+            return self.empty_result(key, resource_reason(stop));
         }
 
         // Leaders are derived directly from the resolved, ordered map.
         let mut leaders: BTreeSet<u32> = BTreeSet::new();
         let mut leaders_bytes = 0u64;
-        if reserve_temp_accounted(self.budget, &mut self.temp_bytes, TEMP_LEADER_BYTES).is_ok() {
-            leaders.insert(self.start_rva);
-            leaders_bytes += TEMP_LEADER_BYTES;
-        } else {
-            mark_partial(
-                &mut status,
-                PartialReason::Resource(CfgResource::TempMemory),
-            );
+        match reserve_temp_accounted(self.budget, &mut self.temp_bytes, TEMP_LEADER_BYTES) {
+            Ok(()) => {
+                leaders.insert(self.start_rva);
+                leaders_bytes += TEMP_LEADER_BYTES;
+            }
+            Err(stop) => mark_partial(&mut status, resource_reason(stop)),
         }
         for (&start, decoded) in &self.decoded {
             let mut add_leader = |leader: u32, leaders: &mut BTreeSet<u32>, bytes: &mut u64| {
@@ -904,7 +903,10 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
             block.edge_count = edge_count;
         }
         if let Some(reason) = edge_failure {
-            mark_partial(&mut status, reason);
+            // Blocks after the failure point have no successors recorded, so
+            // no block list is coherent. The flow is returned empty.
+            drop((blocks, block_index, out_edges, calls, unresolved));
+            return self.empty_result(key, reason);
         }
         if blocks.is_empty() && status == FlowStatus::Complete {
             status = FlowStatus::Partial(PartialReason::InvalidInstruction);
@@ -934,7 +936,7 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
             Ok(dropped) => dropped,
             Err(stop) => {
                 drop((blocks, block_index, out_edges, calls, unresolved));
-                return self.empty_result(key, status, resource_reason(stop));
+                return self.empty_result(key, resource_reason(stop));
             }
         };
         if dropped && status == FlowStatus::Complete {
@@ -1021,8 +1023,13 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
         };
         push_accounted(blocks, block, self.budget, &mut self.temp_bytes)
             .map_err(resource_reason)?;
-        push_accounted(block_index, block_start, self.budget, &mut self.temp_bytes)
-            .map_err(resource_reason)
+        // A block without its index entry would be invisible to lookups.
+        push_accounted(block_index, block_start, self.budget, &mut self.temp_bytes).map_err(
+            |stop| {
+                blocks.pop();
+                resource_reason(stop)
+            },
+        )
     }
 
     /// Records one unresolved reference. References of one site are
@@ -1266,10 +1273,11 @@ fn clear_to_empty_vectors(flow: &mut Flow) {
     flow.block_index = Vec::new();
 }
 
+/// Empties a finished flow. Its status becomes the reason that emptied it.
 fn clear_to_empty(flow: &mut Flow, reason: PartialReason) {
     clear_to_empty_vectors(flow);
     flow.live_bytes = 0;
-    mark_partial(&mut flow.status, reason);
+    flow.status = FlowStatus::Partial(reason);
 }
 
 fn branch_target(
