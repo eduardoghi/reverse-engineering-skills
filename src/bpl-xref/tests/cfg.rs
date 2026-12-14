@@ -564,3 +564,42 @@ fn exhausted_parent_budget_returns_a_partial_flow() {
     ));
     assert!(flow.blocks.is_empty());
 }
+
+#[test]
+fn adversarial_code_keeps_invariants_and_quota() {
+    let mut state = 0x243f_6a88u32;
+    for _ in 0..120 {
+        let mut text = vec![0u8; 0x200];
+        for byte in &mut text {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            *byte = state as u8;
+        }
+        let data = image(&text);
+        let (view, _exports, imports, _classes, index) = indexes(&data);
+        let mut parent = Budget::default();
+        let limits = CfgLimits::for_budget(&parent, text.len() as u64);
+        let mut budget = CfgBudget::new(&mut parent, limits);
+        for _ in 0..6 {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            let start = TEXT_RVA + state % text.len() as u32;
+            let flow = build_flow(
+                &view,
+                &index,
+                &imports,
+                Va(BASE + u64::from(start)),
+                FlowOptions::default(),
+                &mut budget,
+                bpl_xref::cfg::WorkKind::InitialDecode,
+            )
+            .unwrap();
+            assert!(!matches!(flow.status, FlowStatus::Failed(_)));
+            check_invariants(&flow);
+            assert_eq!(budget.live_bytes(), 0);
+            assert!(budget.session_work() <= budget.limits.session_work);
+        }
+    }
+}
