@@ -391,9 +391,11 @@ decoded prefix in both the internal quotas and the remaining parent budget.
 Leader and block collections, edge capacity, reachability arrays and in-place
 normalization are charged before the operation. Normalization compacts blocks,
 edges and calls without changing the ordered block index until all reachability
-lookups finish. If a finish reservation fails, the result is discarded as an
-empty coherent partial flow with the exhausted resource instead of keeping
-possibly disconnected blocks. The `single_flow_bytes` limit is checked during
+lookups finish. If a finish reservation fails, or the `max_edges` limit stops
+the generation of edges, the result is discarded as an empty coherent partial
+flow instead of keeping blocks whose successors were not recorded. An emptied
+flow reports the reason that emptied it, which replaces an earlier partial
+reason. A block enters the block list only together with its index entry. The `single_flow_bytes` limit is checked during
 construction and again before returning. A retained flow larger than the limit is
 discarded as an empty partial flow with `SingleFlow`.
 
@@ -441,13 +443,18 @@ threat model of a session-local cache.
 The cache keeps at most 32 complete flows in one vector ordered from least to
 most recently used, plus the keys of the last 128 evicted flows. Both vectors
 are allocated once, with exactly those capacities, the first time they are
-needed, and the charge equals their real capacity. They never grow afterwards,
+needed, and the charge equals their real capacity. If the allocator returns
+more capacity than charged and the excess does not fit the retained quota, the
+allocation is undone and the cache works without that collection. They never grow afterwards,
 so a full cache that evicts to make room is never charged again for growth.
 Administrative bytes are released when the cache is cleared or dropped.
 
 A query charges its lookup and LRU work before it runs. If that charge fails,
 the query returns an empty partial flow with the exhausted resource through the
-scratch slot, and a stored flow and its LRU position stay unchanged. A
+scratch slot, and a stored flow and its LRU position stay unchanged. Query and
+eviction work counts toward the session and the parent but not toward
+`flow_work`, which bounds the construction of one flow, so a query neither
+inherits the work of the previous build nor consumes the quota of the next. A
 `Complete` flow is reusable. Partial flows are returned through the scratch slot
 and are not inserted. Eviction does not try to finish a partial flow in place.
 The reference returned by `FlowCache::get` borrows the cache, so a consumer
@@ -468,7 +475,8 @@ charged to the `redecode_work` quota as well as to the session and flow quotas.
 A miss for an older key counts as an initial build. There is no limit expressed
 as a ratio of re-decoded to decoded work. The effective bounds are absolute.
 `session_work` caps all CFG work of the session (at most 256 Mi units, and never
-more than the parent's remaining work), `flow_work` caps each flow (8 Mi units),
+more than the parent's remaining work), `flow_work` caps the construction of
+each flow (8 Mi units),
 and `redecode_work` (half the session quota, at most 32 Mi units) caps
 reconstructions inside the window. A consumer that alternates over more than 32
 flows pays full construction for each miss until one of these quotas stops it.
