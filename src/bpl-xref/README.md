@@ -674,6 +674,8 @@ exhaustiveness of the flow behind it. `owner_of` ranks reliable covering flows
 by the strength of their start (exported function or published method, then VMT
 slot or unclassified export, then call target, prologue or section start)
 before distance, so a weak start never wins over a stronger one that covers the
+address. When the strongest covering flow is not reliable, the answer is
+`Insufficient` with its observation, even if a weaker reliable flow covers the
 address. Within the winning strength, the nearest start wins when all agree
 and the answer is `Ambiguous` otherwise. `NotRecovered` names the nearest
 candidate start, which is not checked to reach the address.

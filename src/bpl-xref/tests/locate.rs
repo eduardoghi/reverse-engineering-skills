@@ -909,6 +909,62 @@ fn false_prologue_inside_an_operand_is_a_conflict_not_a_boundary() {
 }
 
 #[test]
+fn weak_start_never_owns_an_address_that_a_stronger_unreliable_flow_covers() {
+    // The export jumps into the immediate of its `mov ecx, imm32`, where
+    // `55 8b ec` makes an aligned prologue start after a zero byte. The
+    // export flow is not reliable, and the weak flow is complete.
+    const EXPORT: u32 = 0x1200;
+    const WEAK: u32 = EXPORT + 8;
+    let mut pe = Pe::new();
+    pe.code(
+        EXPORT,
+        &[
+            0x85, 0xc0, 0x74, 0x04, 0x90, 0x90, 0xb9, 0x00, 0x55, 0x8b, 0xec, 0xc3,
+        ],
+    );
+    pe.export("@Unit@Shaky$qqrv", EXPORT);
+    let data = pe.build();
+    let (indexes, parent) = parse(&data);
+    let session = session(&indexes, parent);
+    assert!(
+        session
+            .index
+            .start(va(WEAK))
+            .is_some_and(|start| start.evidence.bits() == bpl_xref::StartEvidence::PROLOGUE)
+    );
+    let mut scratch = Budget::default();
+    let locator = session.locator(&mut scratch);
+    let mut parent = Budget::default();
+    let mut budget = CfgBudget::new(&mut parent, limits());
+    let mut cache = FlowCache::new();
+    // `mov ebp, esp` starts in the weak flow and lies inside the `mov` of
+    // the export flow.
+    assert!(matches!(
+        locator
+            .decoded_at(&mut cache, &mut budget, va(WEAK + 1))
+            .unwrap(),
+        DecodedAt::Conflict { .. }
+    ));
+    // Both flows agree on the final `ret`, so only the weak flow answers it.
+    match locator
+        .decoded_at(&mut cache, &mut budget, va(WEAK + 3))
+        .unwrap()
+    {
+        DecodedAt::Start { len: 1, via } => assert_eq!(via.flow.start, va(WEAK)),
+        other => panic!("{other:?}"),
+    }
+    for rva in [WEAK + 1, WEAK + 3] {
+        match locator.owner_of(&mut cache, &mut budget, va(rva)).unwrap() {
+            Owner::Insufficient(seen) => {
+                assert_eq!(seen.via.flow.start, va(EXPORT));
+                assert_ne!(seen.via.status, FlowStatus::Complete);
+            }
+            other => panic!("{rva:#x} {other:?}"),
+        }
+    }
+}
+
+#[test]
 fn code_after_a_tail_jump_is_not_recovered() {
     let data = sample().build();
     let (indexes, parent) = parse(&data);

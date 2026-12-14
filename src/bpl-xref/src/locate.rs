@@ -1011,7 +1011,20 @@ fn decide_owner(planned: &Planned) -> Owner {
             .filter(|&(_, reliability)| reliability == Reliability::Reliable)
             .map(|(seen, _)| seen)
     };
-    if let Some(strength) = reliable().map(|seen| Strength::of(seen.via.evidence)).max() {
+    // A weaker start never wins over a stronger one that covers the address,
+    // even when the stronger flow is not reliable enough to answer alone.
+    let strongest = covering(planned)
+        .map(|(seen, _)| Strength::of(seen.via.evidence))
+        .max();
+    let strength = reliable().map(|seen| Strength::of(seen.via.evidence)).max();
+    if let Some(top) = strongest
+        && strength.is_none_or(|strength| strength < top)
+        && let Some((seen, _)) =
+            covering(planned).find(|(seen, _)| Strength::of(seen.via.evidence) == top)
+    {
+        return Owner::Insufficient(seen);
+    }
+    if let Some(strength) = strength {
         let winners = || reliable().filter(move |seen| Strength::of(seen.via.evidence) == strength);
         if let Some((first, second)) = disagreement(winners()) {
             return Owner::Ambiguous { first, second };
@@ -1223,6 +1236,27 @@ mod tests {
         );
         let same = planned(&[(strong, Reliable, INSIDE), (other, Reliable, INSIDE)]);
         assert_eq!(decide_owner(&same), Owner::Verified { via: strong });
+        // A stronger covering flow that is not reliable keeps a weaker
+        // reliable one from owning the address.
+        let shaky = via(
+            0x40_0f00,
+            StartEvidence::EXPORT,
+            FlowStatus::Partial(PartialReason::StructuralConflict),
+            false,
+        );
+        let item = planned(&[(weak, Reliable, START), (shaky, Unreliable, INSIDE)]);
+        assert_eq!(
+            decide_owner(&item),
+            Owner::Insufficient(Observation {
+                via: shaky,
+                coverage: Coverage::Inside {
+                    start: Va(0x40_100e),
+                    len: 5,
+                },
+            })
+        );
+        let item = planned(&[(weak, Reliable, START), (medium, Unreliable, START)]);
+        assert!(matches!(decide_owner(&item), Owner::Insufficient(seen) if seen.via == medium));
     }
 
     #[test]
