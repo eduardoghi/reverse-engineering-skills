@@ -1,8 +1,8 @@
 #![forbid(unsafe_code)]
 
 use bpl_xref::{
-    Budget, ClassIndex, CodeIndex, ExportTable, Limits, PeView, StartEvidence, TableIssue,
-    TableState, Va, boundary,
+    Budget, ClassIndex, CodeIndex, ExportTable, ImportTable, Limits, PeView, StartEvidence,
+    TableIssue, TableState, Va, boundary,
 };
 
 const OPTIONAL: usize = 0x98;
@@ -23,6 +23,11 @@ const BAD_VMT_RVA: u32 = 0x2A00;
 const BAD_VMT_NAME_RVA: u32 = 0x2C00;
 const BAD_METHOD_TABLE_RVA: u32 = 0x2D00;
 const BAD_INTF_RVA: u32 = 0x2E00;
+const IMPORT_DIR_RVA: u32 = 0x2F00;
+const IMPORT_LOOKUP_RVA: u32 = 0x2F40;
+const IMPORT_MODULE_RVA: u32 = 0x2F60;
+const IMPORT_IAT_RVA: u32 = 0x1500;
+const IMPORT_HINT_RVA: u32 = 0x2FC0;
 
 fn put_u16(data: &mut [u8], offset: usize, value: u16) {
     data[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
@@ -58,6 +63,8 @@ impl Fixture {
         put_u32(&mut data, OPTIONAL + 92, 16);
         put_u32(&mut data, OPTIONAL + 96, EXPORT_RVA);
         put_u32(&mut data, OPTIONAL + 100, 0x40);
+        put_u32(&mut data, OPTIONAL + 104, IMPORT_DIR_RVA);
+        put_u32(&mut data, OPTIONAL + 108, 40);
 
         let text = table;
         data[text..text + 5].copy_from_slice(b".text");
@@ -153,6 +160,19 @@ impl Fixture {
         }
     }
 
+    fn imports(&mut self) {
+        self.u32_at(IMPORT_DIR_RVA, IMPORT_LOOKUP_RVA);
+        self.u32_at(IMPORT_DIR_RVA + 12, IMPORT_MODULE_RVA);
+        self.u32_at(IMPORT_DIR_RVA + 16, IMPORT_IAT_RVA);
+        self.u32_at(IMPORT_LOOKUP_RVA, IMPORT_HINT_RVA);
+        self.text(IMPORT_IAT_RVA, &IMPORT_HINT_RVA.to_le_bytes());
+        self.text(IMPORT_IAT_RVA + 4, &[0, 0, 0, 0]);
+        self.data(IMPORT_MODULE_RVA, b"KERNEL32.dll\0");
+        let offset = self.data_offset(IMPORT_HINT_RVA);
+        put_u16(&mut self.data, offset, 0);
+        self.data(IMPORT_HINT_RVA + 2, b"Func\0");
+    }
+
     fn classes(&mut self) {
         self.u32_at(VMT_RVA - 0x4c, BASE as u32 + VMT_RVA);
         self.u32_at(VMT_RVA - 0x48, BASE as u32 + INTF_RVA);
@@ -214,10 +234,28 @@ impl Fixture {
 
     fn finish(mut self) -> Vec<u8> {
         self.export_header();
+        self.imports();
         self.classes();
         self.code();
         self.data
     }
+}
+
+fn data_offset_for(text_raw: u32, rva: u32) -> usize {
+    HEADERS + text_raw as usize + (rva - DATA_RVA) as usize
+}
+
+fn text_offset_for(_text_raw: u32, rva: u32) -> usize {
+    HEADERS + (rva - TEXT_RVA) as usize
+}
+
+fn set_data_u32(data: &mut [u8], text_raw: u32, rva: u32, value: u32) {
+    put_u32(data, data_offset_for(text_raw, rva), value);
+}
+
+fn set_text(data: &mut [u8], text_raw: u32, rva: u32, bytes: &[u8]) {
+    let offset = text_offset_for(text_raw, rva);
+    data[offset..offset + bytes.len()].copy_from_slice(bytes);
 }
 
 fn parse(data: &[u8]) -> (PeView<'_>, Budget) {
@@ -229,8 +267,9 @@ fn parse(data: &[u8]) -> (PeView<'_>, Budget) {
 fn index(data: &[u8]) -> (PeView<'_>, ExportTable<'_>, ClassIndex, CodeIndex<'_>) {
     let (view, mut budget) = parse(data);
     let exports = ExportTable::parse(&view, &mut budget).unwrap();
+    let imports = ImportTable::parse(&view, &mut budget).unwrap();
     let classes = ClassIndex::discover(&view, &mut budget).unwrap();
-    let index = CodeIndex::build(&view, &exports, &classes, &mut budget).unwrap();
+    let index = CodeIndex::build(&view, &exports, &imports, &classes, &mut budget).unwrap();
     (view, exports, classes, index)
 }
 
@@ -336,7 +375,7 @@ fn zero_fill_and_outside_code_targets_are_rejected() {
     assert!(index.start(Va(BASE + 0x1100)).is_none());
     assert!(index.start(Va(BASE + 0x1110)).is_none());
     let counts = index.candidates();
-    assert!(counts.no_file_byte >= 1);
+    assert!(counts.unbacked_code >= 1);
     assert!(counts.outside_code >= 1);
 }
 
@@ -355,8 +394,9 @@ fn invalid_export_table_state_is_preserved() {
     put_u32(&mut data, OPTIONAL + 100, 0x10);
     let (view, mut budget) = parse(&data);
     let exports = ExportTable::parse(&view, &mut budget).unwrap();
+    let imports = ImportTable::parse(&view, &mut budget).unwrap();
     let classes = ClassIndex::discover(&view, &mut budget).unwrap();
-    let index = CodeIndex::build(&view, &exports, &classes, &mut budget).unwrap();
+    let index = CodeIndex::build(&view, &exports, &imports, &classes, &mut budget).unwrap();
     assert_eq!(index.state().export_state, TableState::Invalid);
     assert!(
         index
@@ -374,8 +414,9 @@ fn truncated_executable_section_is_reported_without_panicking() {
     data.truncate(0x1200);
     let (view, mut budget) = parse(&data);
     let exports = ExportTable::parse(&view, &mut budget).unwrap();
+    let imports = ImportTable::parse(&view, &mut budget).unwrap();
     let classes = ClassIndex::discover(&view, &mut budget).unwrap();
-    let index = CodeIndex::build(&view, &exports, &classes, &mut budget).unwrap();
+    let index = CodeIndex::build(&view, &exports, &imports, &classes, &mut budget).unwrap();
     assert_eq!(index.state().scan.truncated_sections, 1);
     assert!(index.state().scan.sections >= 1);
 }
@@ -418,11 +459,170 @@ fn adversarial_mutations_do_not_panic() {
         let mut budget = Budget::default();
         if let Ok(view) = PeView::parse(&data, &mut budget)
             && let Ok(exports) = ExportTable::parse(&view, &mut budget)
+            && let Ok(imports) = ImportTable::parse(&view, &mut budget)
             && let Ok(classes) = ClassIndex::discover(&view, &mut budget)
         {
-            let _ = CodeIndex::build(&view, &exports, &classes, &mut budget);
+            let _ = CodeIndex::build(&view, &exports, &imports, &classes, &mut budget);
         }
     }
+}
+
+#[test]
+fn unbacked_targets_are_rejected_for_each_metadata_source() {
+    let mut data = Fixture::new(0x800).finish();
+    set_data_u32(&mut data, 0x800, EAT_RVA, 0x1900);
+    set_data_u32(&mut data, 0x800, METHOD_TABLE_RVA + 4, BASE as u32 + 0x1900);
+    set_data_u32(&mut data, 0x800, VMT_RVA, BASE as u32 + 0x1900);
+
+    let (view, mut budget) = parse(&data);
+    let exports = ExportTable::parse(&view, &mut budget).unwrap();
+    let imports = ImportTable::parse(&view, &mut budget).unwrap();
+    let classes = ClassIndex::discover(&view, &mut budget).unwrap();
+    let index = CodeIndex::build(&view, &exports, &imports, &classes, &mut budget).unwrap();
+    assert!(!index.contains(Va(BASE + 0x1900)));
+    assert!(index.state().export_targets.unbacked_code >= 1);
+    assert!(index.state().published_targets.unbacked_code >= 1);
+    assert!(index.state().vmt_targets.unbacked_code >= 1);
+}
+
+#[test]
+fn import_slot_targets_are_rejected_for_each_metadata_source() {
+    let mut data = Fixture::new(0x1000).finish();
+    set_data_u32(&mut data, 0x1000, EAT_RVA, IMPORT_IAT_RVA);
+    set_data_u32(
+        &mut data,
+        0x1000,
+        METHOD_TABLE_RVA + 4,
+        BASE as u32 + IMPORT_IAT_RVA,
+    );
+    set_data_u32(&mut data, 0x1000, VMT_RVA, BASE as u32 + IMPORT_IAT_RVA);
+
+    let (view, mut budget) = parse(&data);
+    let exports = ExportTable::parse(&view, &mut budget).unwrap();
+    let imports = ImportTable::parse(&view, &mut budget).unwrap();
+    let classes = ClassIndex::discover(&view, &mut budget).unwrap();
+    let index = CodeIndex::build(&view, &exports, &imports, &classes, &mut budget).unwrap();
+    assert!(!index.contains(Va(BASE + u64::from(IMPORT_IAT_RVA))));
+    assert!(index.state().export_targets.import_slot >= 1);
+    assert!(index.state().published_targets.import_slot >= 1);
+    assert!(index.state().vmt_targets.import_slot >= 1);
+    assert_eq!(index.candidates().import_slot, 0);
+}
+
+#[test]
+fn boundary_does_not_cross_adjacent_sections() {
+    let mut data = Fixture::new(0x1000).finish();
+    set_text(&mut data, 0x1000, 0x1ffd, &[0xc3, 0x90, 0x90]);
+    set_text(&mut data, 0x1000, 0x1fff, &[0x90]);
+    set_data_u32(&mut data, 0x1000, DATA_RVA, 0x9090c390);
+    // Make the data section executable so the test is about region context,
+    // not about the executable flag.
+    let data_header = OPTIONAL + 96 + 16 * 8 + 40;
+    put_u32(&mut data, data_header + 36, 0xe0000020);
+
+    let (view, mut budget) = parse(&data);
+    assert!(!boundary(&view, Va(BASE + 0x1000), &mut budget).unwrap());
+    assert!(!boundary(&view, Va(BASE + 0x2000), &mut budget).unwrap());
+    assert!(boundary(&view, Va(BASE + 0x2004), &mut budget).unwrap());
+
+    let gap = Fixture::new(0x1000).finish();
+    let mut gap = gap;
+    let data_header = OPTIONAL + 96 + 16 * 8 + 40;
+    put_u32(&mut gap, data_header + 12, 0x3000);
+    put_u32(&mut gap, OPTIONAL + 56, 0x4000);
+    let (view, mut budget) = parse(&gap);
+    assert!(!boundary(&view, Va(BASE + 0x3000), &mut budget).unwrap());
+
+    let truncated = Fixture::new(0x800).finish();
+    let (view, mut budget) = parse(&truncated);
+    assert!(!boundary(&view, Va(BASE + 0x1900), &mut budget).unwrap());
+}
+
+#[test]
+fn completely_truncated_executable_section_is_counted() {
+    let mut data = Fixture::new(0x1000).finish();
+    data.truncate(HEADERS);
+    let (view, mut budget) = parse(&data);
+    let exports = ExportTable::parse(&view, &mut budget).unwrap();
+    let imports = ImportTable::parse(&view, &mut budget).unwrap();
+    let classes = ClassIndex::discover(&view, &mut budget).unwrap();
+    let index = CodeIndex::build(&view, &exports, &imports, &classes, &mut budget).unwrap();
+    assert!(index.state().scan.truncated_sections >= 1);
+    assert_eq!(index.state().scan.sections, 0);
+}
+
+#[test]
+fn vmt_slots_stop_at_the_file_backed_region() {
+    let mut data = Fixture::new(0x1000).finish();
+    // A structure mark far outside the mapped data section must not make the
+    // slot walk read past the backed region.
+    set_data_u32(&mut data, 0x1000, VMT_RVA - 0x48, 0x3f00);
+    set_data_u32(&mut data, 0x1000, VMT_RVA + 0x100, BASE as u32 + 0x1070);
+    let (view, mut budget) = parse(&data);
+    let exports = ExportTable::parse(&view, &mut budget).unwrap();
+    let imports = ImportTable::parse(&view, &mut budget).unwrap();
+    let classes = ClassIndex::discover(&view, &mut budget).unwrap();
+    let index = CodeIndex::build(&view, &exports, &imports, &classes, &mut budget).unwrap();
+    assert!(index.contains(Va(BASE + 0x1070)));
+}
+
+fn pe64_image() -> Vec<u8> {
+    let mut data = vec![0u8; 0x600];
+    data[..2].copy_from_slice(b"MZ");
+    put_u32(&mut data, 0x3c, 0x80);
+    data[0x80..0x84].copy_from_slice(b"PE\0\0");
+    put_u16(&mut data, 0x84, 0x8664);
+    put_u16(&mut data, 0x86, 1);
+    let section_table = OPTIONAL + 0xf0 + 16 * 8;
+    put_u16(&mut data, 0x94, 0xf0);
+    put_u16(&mut data, OPTIONAL, 0x20b);
+    data[OPTIONAL + 24..OPTIONAL + 32].copy_from_slice(&0x1_4000_0000u64.to_le_bytes());
+    put_u32(&mut data, OPTIONAL + 32, 0x1000);
+    put_u32(&mut data, OPTIONAL + 36, 0x200);
+    put_u32(&mut data, OPTIONAL + 56, 0x2000);
+    put_u32(&mut data, OPTIONAL + 60, 0x400);
+    put_u32(&mut data, OPTIONAL + 108, 16);
+    data[section_table..section_table + 5].copy_from_slice(b".text");
+    put_u32(&mut data, section_table + 8, 0x200);
+    put_u32(&mut data, section_table + 12, 0x1000);
+    put_u32(&mut data, section_table + 16, 0x200);
+    put_u32(&mut data, section_table + 20, 0x400);
+    put_u32(&mut data, section_table + 36, 0x60000020);
+    data[0x400] = 0x90;
+    data
+}
+
+#[test]
+fn rejects_pe32_plus_and_non_i386_images() {
+    let pe64 = pe64_image();
+    let (view, mut budget) = parse(&pe64);
+    let exports = ExportTable::parse(&view, &mut budget).unwrap();
+    let imports = ImportTable::parse(&view, &mut budget).unwrap();
+    let classes = ClassIndex::discover(&view, &mut budget).unwrap();
+    assert!(matches!(
+        CodeIndex::build(&view, &exports, &imports, &classes, &mut budget),
+        Err(bpl_xref::Error::Malformed("code index requires PE32 I386"))
+    ));
+
+    let mut arm = Fixture::new(0x1000).finish();
+    put_u16(&mut arm, 0x84, 0x1c4);
+    let (view, mut budget) = parse(&arm);
+    let exports = ExportTable::parse(&view, &mut budget).unwrap();
+    let imports = ImportTable::parse(&view, &mut budget).unwrap();
+    let classes = ClassIndex::discover(&view, &mut budget).unwrap();
+    assert!(matches!(
+        CodeIndex::build(&view, &exports, &imports, &classes, &mut budget),
+        Err(bpl_xref::Error::Malformed("code index requires PE32 I386"))
+    ));
+}
+
+#[test]
+fn rejects_an_image_outside_the_32_bit_address_space() {
+    let mut data = Fixture::new(0x1000).finish();
+    put_u32(&mut data, OPTIONAL + 28, 0xffff_f000);
+    put_u32(&mut data, OPTIONAL + 56, 0x2000);
+    let mut budget = Budget::default();
+    assert!(PeView::parse(&data, &mut budget).is_err());
 }
 
 #[test]
@@ -431,6 +631,7 @@ fn budget_exhaustion_is_reported() {
     let (view, _) = parse(&data);
     let mut probe = Budget::default();
     let _ = ExportTable::parse(&view, &mut probe).unwrap();
+    let _ = ImportTable::parse(&view, &mut probe).unwrap();
     let _ = ClassIndex::discover(&view, &mut probe).unwrap();
     let used = probe.used().work;
 
@@ -440,6 +641,7 @@ fn budget_exhaustion_is_reported() {
         ..Limits::default()
     });
     let exports = ExportTable::parse(&view, &mut budget).unwrap();
+    let imports = ImportTable::parse(&view, &mut budget).unwrap();
     let classes = ClassIndex::discover(&view, &mut budget).unwrap();
-    assert!(CodeIndex::build(&view, &exports, &classes, &mut budget).is_err());
+    assert!(CodeIndex::build(&view, &exports, &imports, &classes, &mut budget).is_err());
 }
