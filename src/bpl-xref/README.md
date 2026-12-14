@@ -374,12 +374,17 @@ decoded prefix in both the internal quotas and the remaining parent budget. The
 decoded map is already ordered, so finalization iterates it directly without a
 candidate vector or sort. Leader and unresolved-key collections, block and edge
 capacity, reachability arrays and in-place normalization are all charged before
-the operation. The completion contract does not present a flow as complete when
+the operation. Normalization compacts blocks, edges and calls without changing
+the ordered block index until all reachability lookups finish. If the
+normalization budget cannot be reserved, the result is discarded as an empty
+coherent partial flow with an explicit reason instead of keeping possibly
+disconnected blocks. The completion contract does not present a flow as complete when
 a required fallthrough or branch continuation was stopped by span, section or a
 quota. The pending target is kept as an unresolved `Deferred` or `OutsideSpan`
 reference with the partial reason. The `single_flow_bytes` limit is checked
 during construction and again before returning. A retained flow larger than the
-limit is truncated to a reachable prefix with its reason preserved.
+limit is discarded as an empty partial flow with `SingleFlow`, avoiding vector
+capacity loops and partially rebuilt edge ranges.
 
 `CfgBudget::build_flow` returns the immutable `FlowLease`. Dropping the lease
 releases the retained bytes recorded in private fields. Several leases can
@@ -410,7 +415,11 @@ from another budget return `SessionMismatch` without touching entries or
 accounting. Dropping the cache without calling clear releases its entries,
 scratch and administrative capacity in the bound session. `HashMap` and
 `VecDeque` capacity is charged before growth and released only when the cache
-shrinks or is cleared or dropped. Eviction work and LRU updates are charged
+shrinks or is cleared or dropped. Administrative bytes use the real
+`size_of::<FlowKey>()` and `size_of::<Flow>()` plus conservative hashbrown and
+queue-slot overhead, with cumulative growth charged before the operation. The
+32-entry and memory limits are both rechecked after eviction attempts, so a
+failed eviction charge never allows an extra entry to be inserted. Eviction work and LRU updates are charged
 before they run. The reconstruction history is reserved before the key is
 pushed and skips the entry if the reservation fails.
 
