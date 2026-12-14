@@ -370,17 +370,25 @@ live bytes only. Cumulative allocations and work are never restored, so eviction
 cannot make room by forgetting what was already spent.
 
 Decoding reserves construction work and temporary bytes for finishing the
-decoded prefix, so blocks and edges can still be emitted when a quota interrupts
-decoding. Work is also charged before sorting the decoded starts. The
-`single_flow_bytes` limit is checked during construction and again before
-returning. A retained flow larger than the limit is truncated to a reachable
-prefix with its reason preserved.
+decoded prefix in both the internal quotas and the remaining parent budget. The
+decoded map is already ordered, so finalization iterates it directly without a
+candidate vector or sort. Leader and unresolved-key collections, block and edge
+capacity, reachability arrays and in-place normalization are all charged before
+the operation. The completion contract does not present a flow as complete when
+a required fallthrough or branch continuation was stopped by span, section or a
+quota. The pending target is kept as an unresolved `Deferred` or `OutsideSpan`
+reference with the partial reason. The `single_flow_bytes` limit is checked
+during construction and again before returning. A retained flow larger than the
+limit is truncated to a reachable prefix with its reason preserved.
 
-`CfgBudget::build_flow` returns a `FlowLease`. Dropping the lease releases the
-retained bytes. Several leases can coexist, and the budget stays queryable while
-they are alive. Temporary construction memory is transferred to retained
-accounting without charging the parent again. The cache uses the same retained
-accounting and evicts entries to stay within its count and memory limits.
+`CfgBudget::build_flow` returns the immutable `FlowLease`. Dropping the lease
+releases the retained bytes recorded in private fields. Several leases can
+coexist, and the budget stays queryable while they are alive. The lease does not
+expose mutable access to vectors or byte counters. Temporary construction
+memory is transferred to retained accounting without charging the parent
+again. The decoder factory is reserved as temporary memory before the decoder is
+constructed. The cache uses the same retained accounting and evicts entries to
+stay within its count and memory limits.
 
 ### Cache
 
@@ -396,6 +404,15 @@ does not try to finish a partial flow in place. The reference returned by
 eviction. On eviction only live bytes drop. Counters record hits, misses,
 evictions, reconstructions and uncached results, including flows that exceeded
 the single flow limit.
+
+A cache binds to the first `CfgBudget` session that uses it. Queries and clear
+from another budget return `SessionMismatch` without touching entries or
+accounting. Dropping the cache without calling clear releases its entries,
+scratch and administrative capacity in the bound session. `HashMap` and
+`VecDeque` capacity is charged before growth and released only when the cache
+shrinks or is cleared or dropped. Eviction work and LRU updates are charged
+before they run. The reconstruction history is reserved before the key is
+pushed and skips the entry if the reservation fails.
 
 The cache keeps the last 128 evicted keys to classify a miss as a reconstruction.
 A miss for a key older than that window is counted as an initial build. The
@@ -416,7 +433,8 @@ safety pass over the sorted candidates. A branch to a decoded instruction
 boundary splits the block, and blocks are never emitted with overlapping ranges.
 Blocks end at branch targets, after conditional or unconditional transfers and
 after terminators. Interrupt, exception and indirect-branch instructions end the
-flow without a fallthrough. A conditional branch with an invalid target still
+flow without a fallthrough. A far branch is recorded as `FarBranch` without
+following a target. A conditional branch with an invalid target still
 records its valid fallthrough.
 
 Only strong metadata (exports with function names, published methods and VMT
@@ -431,10 +449,12 @@ sequence. Each entry keeps its own site, optional target and classification
 (`Local`, `ImportUnambiguous`, `ImportAmbiguous` or `Unresolved`). Two calls to
 the same target remain two references. Calls do not expand the target flow. A
 raw `E8` byte inside another instruction or in data does not create a reference.
-An indirect call is resolved only when its operand is an absolute memory slot
-without base, index or segment prefix. The slot is looked up with both
-`slot_at` and `by_slot`, so unambiguous and ambiguous import slots stay
-distinct. Other indirect calls remain unresolved with an explicit reason.
+A direct call whose target equals an import slot address is a local call to
+that address, not proof of a call to the imported function. An indirect call is
+resolved only when its operand is a 32-bit absolute memory slot without base,
+index or segment prefix. The slot is looked up with both `slot_at` and
+`by_slot`, so unambiguous and ambiguous import slots stay distinct. Other
+indirect calls remain unresolved with an explicit reason.
 Indirect branches record an unresolved `IndirectBranch` reference and do not make
 the intraprocedural flow partial. `Near16` keeps the effective 16-bit target
 produced by the decoder and is rejected only when that value does not map into
@@ -452,7 +472,8 @@ call or indirect branch does not make the intraprocedural flow incomplete.
 `Redecode`), an invalid instruction, a structural conflict or an unresolved
 target. A flow can also be partial because of `InvalidInstruction`, with valid
 prefix blocks preserved. `Failed` is reserved for an invalid start, image
-mismatch or internal inconsistency. Invalid instructions, overlaps and quotas
+mismatch or internal inconsistency. `SessionMismatch` rejects a cache bound to a
+different budget session. Invalid instructions, overlaps and quotas
 stay distinct, and a quota failure never surfaces as a fatal `Error::Limit`.
 
 ### Measurements
@@ -465,10 +486,10 @@ cargo run --release --example cfg_probe -- alternate FILE 40 4
 cargo run --release --example cfg_probe -- dump FILE 0xSTART,0xSTART
 ```
 
-On package B, 200 metadata flows took 12.1 ms, 23 832 instructions,
-1 302 blocks, 21.4 KiB for the largest flow, 410 KiB peak live memory and 4.2 MiB
-cumulative allocations. package A took 3.9 ms, 7 402 instructions,
-5.1 KiB largest flow, 91 KiB peak and 2.0 MiB cumulative. All 400 metadata flows
+On package B, 200 metadata flows took 11.8 ms, 23 832 instructions,
+1 302 blocks, 21.4 KiB for the largest flow, 542 KiB peak live memory and 4.2 MiB
+cumulative allocations. package A took 3.5 ms, 7 402 instructions,
+5.1 KiB largest flow, 376 KiB peak and 2.3 MiB cumulative. All 400 metadata flows
 were complete. Alternating over 40 flows with a 32-entry cache produces only
 misses, 120 reconstructions in 160 queries and about 2.4 times the work of
 distinct builds, far below the re-decode quota. These caps are initial values to
