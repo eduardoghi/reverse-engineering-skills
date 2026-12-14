@@ -593,6 +593,17 @@ fn pe64_image() -> Vec<u8> {
 }
 
 #[test]
+fn incomplete_vmt_slot_is_not_read_into_padding() {
+    let mut data = Fixture::new(0x1000).finish();
+    let data_header = OPTIONAL + 96 + 16 * 8 + 40;
+    put_u32(&mut data, data_header + 8, 0x40d);
+    set_data_u32(&mut data, 0x1000, VMT_RVA + 0x0c, BASE as u32 + 0x1100);
+
+    let (_view, _exports, _classes, index) = index(&data);
+    assert!(!index.contains(Va(BASE + 0x1100)));
+}
+
+#[test]
 fn rejects_pe32_plus_and_non_i386_images() {
     let pe64 = pe64_image();
     let (view, mut budget) = parse(&pe64);
