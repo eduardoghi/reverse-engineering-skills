@@ -34,6 +34,13 @@ pub struct CacheStats {
     pub exhausted_queries: u64,
 }
 
+/// Administrative collections of the cache, each allocated once.
+#[derive(Clone, Copy)]
+enum AdminVec {
+    Entries,
+    History,
+}
+
 pub struct FlowCache {
     /// Least recently used first.
     entries: Vec<Flow>,
@@ -143,34 +150,55 @@ impl FlowCache {
             && budget.retained_bytes().saturating_add(admin_need) <= budget.limits.cache_live_bytes
     }
 
-    /// Charges `charged` bytes, then allocates. The real capacity is then
-    /// compared with the charge; an allocator that returns more is charged
-    /// for the excess, which cannot be refused once the memory exists.
-    fn reserve_admin(
-        &mut self,
-        budget: &mut CfgBudget<'_>,
-        charged: u64,
-        allocate: impl FnOnce(&mut Self) -> bool,
-    ) -> bool {
-        if charged > 0 && budget.reserve_retained(charged).is_err() {
+    /// Allocates one administrative collection with the exact capacity of
+    /// its bound, charged before the allocation. Each collection is allocated
+    /// only while empty. If the allocator returns more capacity than charged
+    /// and the excess does not fit the retained quota, the allocation is
+    /// undone, so the charge never falls below the real capacity.
+    fn reserve_admin(&mut self, budget: &mut CfgBudget<'_>, which: AdminVec) -> bool {
+        let (capacity, empty, slots, slot_bytes) = match which {
+            AdminVec::Entries => (
+                self.entries.capacity(),
+                self.entries.is_empty(),
+                FLOW_CACHE_ENTRIES,
+                FLOW_SLOT_BYTES,
+            ),
+            AdminVec::History => (
+                self.recent_evictions.capacity(),
+                self.recent_evictions.is_empty(),
+                RECENT_EVICTIONS,
+                KEY_SLOT_BYTES,
+            ),
+        };
+        if capacity >= slots {
+            return true;
+        }
+        if !empty {
             return false;
         }
-        let before = self.admin_bytes;
-        self.admin_bytes = self.admin_bytes.saturating_add(charged);
-        if !allocate(self) {
-            budget.release_retained(charged);
-            self.admin_bytes = before;
+        let charged = (slots - capacity) as u64 * slot_bytes;
+        if budget.reserve_retained(charged).is_err() {
             return false;
         }
+        let allocated = match which {
+            AdminVec::Entries => self.entries.try_reserve_exact(slots).is_ok(),
+            AdminVec::History => self.recent_evictions.try_reserve_exact(slots).is_ok(),
+        };
+        let expected = self.admin_bytes.saturating_add(charged);
         let real = self.admin_capacity_bytes();
-        if real > self.admin_bytes {
-            let _ = budget.reserve_retained(real - self.admin_bytes);
+        if allocated && (real <= expected || budget.reserve_retained(real - expected).is_ok()) {
+            if real < expected {
+                budget.release_retained(expected - real);
+            }
             self.admin_bytes = real;
-        } else if real < self.admin_bytes {
-            budget.release_retained(self.admin_bytes - real);
-            self.admin_bytes = real;
+            return true;
         }
-        true
+        match which {
+            AdminVec::Entries => self.entries = Vec::new(),
+            AdminVec::History => self.recent_evictions = VecDeque::new(),
+        }
+        budget.release_retained(charged);
+        false
     }
 
     pub fn get<'b>(
@@ -248,14 +276,7 @@ impl FlowCache {
             }
             self.evict_one(budget);
         }
-        if !self.can_insert(budget, admin_need)
-            || !self.reserve_admin(budget, admin_need, |cache| {
-                cache
-                    .entries
-                    .try_reserve_exact(FLOW_CACHE_ENTRIES - cache.entries.len())
-                    .is_ok()
-            })
-        {
+        if !self.can_insert(budget, admin_need) || !self.reserve_admin(budget, AdminVec::Entries) {
             self.stats.uncached += 1;
             self.scratch_bytes = flow.live_bytes;
             self.scratch = Some(flow);
@@ -276,19 +297,9 @@ impl FlowCache {
         self.stats.evictions += 1;
         let key = flow.key;
         drop(flow);
-        if self.recent_evictions.capacity() < RECENT_EVICTIONS {
-            let need =
-                (RECENT_EVICTIONS - self.recent_evictions.capacity()) as u64 * KEY_SLOT_BYTES;
-            let reserved = self.reserve_admin(budget, need, |cache| {
-                cache
-                    .recent_evictions
-                    .try_reserve_exact(RECENT_EVICTIONS - cache.recent_evictions.len())
-                    .is_ok()
-            });
-            if !reserved {
-                // Without history the miss is classified as an initial build.
-                return;
-            }
+        if !self.reserve_admin(budget, AdminVec::History) {
+            // Without history the miss is classified as an initial build.
+            return;
         }
         // Bounded before the push, so the history never grows.
         if self.recent_evictions.len() >= RECENT_EVICTIONS {
