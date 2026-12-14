@@ -360,6 +360,7 @@ fn collect_exports<'a>(
 ) -> Result<()> {
     for name in exports.names() {
         let bytes = name.name;
+        budget.work((bytes.len() as u64).saturating_add(1))?;
         if bytes.is_empty()
             || bytes.starts_with(b"@$xp$")
             || (bytes.starts_with(b"@") && bytes.ends_with(b"@"))
@@ -377,7 +378,6 @@ fn collect_exports<'a>(
         if target != MethodTarget::Code {
             continue;
         }
-        budget.work((bytes.len() as u64).saturating_add(1))?;
         starts.insert(budget, va, StartEvidence::EXPORT)?;
         budget.push(
             exported,
@@ -442,8 +442,8 @@ fn collect_classes(
         let bytes = end - class.vmt.0;
         let count = bytes / 4;
         budget.work(count.saturating_mul(16))?;
-        let mut offset = 0u64;
-        while offset < bytes {
+        for slot in 0..count {
+            let offset = slot * 4;
             let Ok(offset_i32) = i32::try_from(offset) else {
                 break;
             };
@@ -454,7 +454,6 @@ fn collect_classes(
                     starts.insert(budget, target, StartEvidence::VMT_SLOT)?;
                 }
             }
-            offset += 4;
         }
     }
     Ok(())
