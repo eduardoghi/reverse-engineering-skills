@@ -482,7 +482,7 @@ impl<'a> Builder<'a, '_, '_> {
             return Ok(record);
         };
         record.handler = handler;
-        let Some((routine, evidence)) = self.stub_routine(handler) else {
+        let Some((routine, evidence, stub_len)) = self.stub_routine(handler) else {
             record.reject(UnresolvedReason::ExceptionStub);
             return Ok(record);
         };
@@ -490,7 +490,7 @@ impl<'a> Builder<'a, '_, '_> {
             Evidence::Name => FRAME_STUB_BY_NAME,
             Evidence::Signature => FRAME_STUB_BY_SIGNATURE,
         };
-        let after_stub = handler.saturating_add(5);
+        let after_stub = handler.saturating_add(stub_len);
         let kind = match routine {
             Routine::HandleFinally => FrameKind::Finally,
             Routine::HandleAnyException => FrameKind::Except,
@@ -570,25 +570,23 @@ impl<'a> Builder<'a, '_, '_> {
         Ok(record)
     }
 
-    /// The RTL handler that the stub at `handler` jumps to.
-    fn stub_routine(&self, handler: u32) -> Option<(Routine, Evidence)> {
-        match *self.bytes_at(handler) {
-            [0xe9, a, b, c, d, ..] => {
-                let target = handler
-                    .wrapping_add(5)
-                    .wrapping_add(u32::from_le_bytes([a, b, c, d]));
-                let va = Va(self.image.image_base().0 + u64::from(target));
-                if !matches!(self.image.code_class(va), crate::CodeClass::Code) {
-                    return None;
-                }
-                rtl::identify(self.image, self.index, self.imports, target)
-            }
-            [0xff, 0x25, a, b, c, d, ..] => {
-                let slot = self.rva_of(u32::from_le_bytes([a, b, c, d]))?;
-                rtl::routine_by_slot(self.imports, slot).map(|routine| (routine, Evidence::Name))
-            }
-            _ => None,
+    /// The RTL handler that the stub at `handler` jumps to, and the length of
+    /// the stub. The stub is a direct `jmp rel32`, the only form found in the
+    /// corpus. The target may be the routine or an import thunk to it.
+    fn stub_routine(&self, handler: u32) -> Option<(Routine, Evidence, u32)> {
+        let [0xe9, a, b, c, d, ..] = *self.bytes_at(handler) else {
+            return None;
+        };
+        const STUB_LEN: u32 = 5;
+        let target = handler
+            .wrapping_add(STUB_LEN)
+            .wrapping_add(u32::from_le_bytes([a, b, c, d]));
+        let va = Va(self.image.image_base().0 + u64::from(target));
+        if !matches!(self.image.code_class(va), crate::CodeClass::Code) {
+            return None;
         }
+        rtl::identify(self.image, self.index, self.imports, target)
+            .map(|(routine, evidence)| (routine, evidence, STUB_LEN))
     }
 
     /// The `push CONT` that follows the closing of the frame and leads into

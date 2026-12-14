@@ -649,9 +649,11 @@ with no handler recovered and no RTL call marked.
 An opening is `push ebp; push H; push fs:[r]; mov fs:[r], esp` with the same
 base register in both `fs` instructions, or the same sequence with absolute
 `fs:[0]` operands, and all four instructions must be kept. `H` is a stub
-`jmp routine`, either a direct jump or a thunk `jmp dword [slot]`. The routine
-is identified by its export name, by the name of the import behind the slot,
-or by the byte signature of the Delphi 2009 to 12 RTL. Names must be decorated
+`jmp rel32` to the routine or to an import thunk `jmp dword [slot]` of it, the
+only stub form found in the Inno Setup binaries and packages A, B and C. Parts
+of the frame placed after the stub start at the end of that instruction. The
+routine is identified by its export name, by the name of the import behind the
+thunk, or by the byte signature of the Delphi 2009 to 12 RTL. Names must be decorated
 (`@System@@HandleFinally$qqrv` and the like). A signature is accepted only for
 the complete frame shape below, and an unknown routine is
 `ExceptionStub`. The routine gives the kind.

@@ -1538,3 +1538,24 @@ fn every_temporary_quota_ends_with_a_coherent_flow_and_no_leak() {
         "{statuses:?}"
     );
 }
+
+#[test]
+fn stub_through_an_import_slot_is_not_a_frame_stub() {
+    // The stub is always a direct `jmp rel32` in the corpus. A `jmp dword
+    // [slot]` at H, even to a named RTL import, has another length and is
+    // rejected.
+    let mut code = Code::new(Mode::Name);
+    let layout = except(&mut code, TEXT_RVA, Rtl::HandleAnyException, nop, nop);
+    code.at(layout.cont, &[0xc3]);
+    let slot = BASE + IAT_RVA + 4 * Rtl::HandleAnyException as u32;
+    let mut stub = vec![0xff, 0x25];
+    stub.extend_from_slice(&slot.to_le_bytes());
+    code.at(layout.handler, &stub);
+    let flow = build(&code, true);
+    assert_eq!(
+        flow.reasons(),
+        vec![UnresolvedReason::ExceptionStub],
+        "{flow:?}"
+    );
+    assert!(flow.frames.is_empty());
+}
