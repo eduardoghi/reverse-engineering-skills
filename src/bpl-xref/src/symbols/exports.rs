@@ -6,7 +6,7 @@ use object::pe;
 
 use super::{TableIssue, TableStatus, advance};
 use crate::image::{MAX_NAME, head, table};
-use crate::{Budget, Error, PeView, Result, Rva};
+use crate::{Budget, Error, ImageId, PeView, Result, Rva};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ForwarderTarget<'a> {
@@ -35,8 +35,41 @@ pub struct ExportName<'a> {
     pub ordinal: u32,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ExportKind {
+    /// A name that identifies code, with or without a Delphi mangled signature.
+    Function,
+    /// A name that identifies data, such as a resourcestring record or VMT.
+    Data,
+    /// A named address that cannot be classified from the export name alone.
+    Unknown,
+}
+
+/// Classifies an export name without assuming that every executable target is
+/// a function. Resourcestrings and class VMTs live in CODE in Delphi packages
+/// and are exported with data names.
+pub fn classify_export_name(name: &[u8]) -> ExportKind {
+    if name.starts_with(b"@$xp$") {
+        return ExportKind::Data;
+    }
+    if name.contains(&b'$') {
+        return ExportKind::Function;
+    }
+    if name.starts_with(b"@") && name.ends_with(b"@") {
+        return ExportKind::Data;
+    }
+    if let Some(rest) = name.strip_prefix(b"@")
+        && let Some(separator) = rest.iter().position(|&byte| byte == b'@')
+        && rest[separator + 1..].starts_with(b"_")
+    {
+        return ExportKind::Data;
+    }
+    ExportKind::Unknown
+}
+
 pub struct ExportTable<'a> {
     pub module: Option<&'a [u8]>,
+    image_id: ImageId,
     base: u32,
     addresses: &'a [U32<LE>],
     non_addresses: Vec<(u32, ExportTarget<'a>)>,
@@ -51,6 +84,7 @@ impl<'a> ExportTable<'a> {
     pub fn parse(image: &PeView<'a>, budget: &mut Budget) -> Result<Self> {
         let mut result = Self {
             module: None,
+            image_id: image.id(),
             base: 0,
             addresses: &[],
             non_addresses: Vec::new(),
@@ -66,7 +100,10 @@ impl<'a> ExportTable<'a> {
         else {
             return Ok(result);
         };
-        let end = advance(dir.rva, dir.size)?;
+        let Ok(end) = advance(dir.rva, dir.size) else {
+            result.status.damage(TableIssue::Directory);
+            return Ok(result);
+        };
         // A readable directory header and its RVA-addressed arrays can still
         // be used when the rest of the advertised export range is damaged.
         let Some(raw) = result
@@ -98,11 +135,8 @@ impl<'a> ExportTable<'a> {
         }
         result.base = header.base.get(LE);
         let functions = header.number_of_functions.get(LE);
-        if functions != 0 {
-            result
-                .base
-                .checked_add(functions - 1)
-                .ok_or(Error::Overflow("export ordinal range"))?;
+        if functions != 0 && result.base.checked_add(functions - 1).is_none() {
+            result.status.damage(TableIssue::ExportAddresses);
         }
         result.addresses = export_array(
             image,
@@ -118,7 +152,10 @@ impl<'a> ExportTable<'a> {
             if rva.0 == 0 {
                 continue;
             }
-            let ordinal = result.base + index as u32;
+            let Some(ordinal) = result.base.checked_add(index as u32) else {
+                result.status.damage(TableIssue::ExportAddresses);
+                continue;
+            };
             if dir.rva <= rva && rva < end {
                 let forwarder = image
                     .name(rva, (end.0 - rva.0) as usize, budget)
@@ -187,10 +224,11 @@ impl<'a> ExportTable<'a> {
             };
             let index = result.names.len();
             budget.work(name.len() as u64)?;
-            result.names.push(ExportName {
-                name,
-                ordinal: result.base + eat_index,
-            });
+            let Some(ordinal) = result.base.checked_add(eat_index) else {
+                result.status.damage(TableIssue::ExportNameAssociation);
+                continue;
+            };
+            result.names.push(ExportName { name, ordinal });
             result
                 .by_name
                 .push((result.name_hash.hash_one(name), index as u32));
@@ -203,6 +241,10 @@ impl<'a> ExportTable<'a> {
             .status
             .finish(has_forwarder || !result.by_rva.is_empty());
         Ok(result)
+    }
+
+    pub(crate) fn image_id(&self) -> ImageId {
+        self.image_id
     }
 
     pub fn status(&self) -> &TableStatus {
@@ -223,14 +265,14 @@ impl<'a> ExportTable<'a> {
         self.addresses
             .iter()
             .enumerate()
-            .map(move |(index, entry)| {
-                let ordinal = self.base + index as u32;
+            .filter_map(move |(index, entry)| {
+                let ordinal = self.base.checked_add(index as u32)?;
                 let target = if exceptions.peek().is_some_and(|(next, _)| *next == ordinal) {
                     exceptions.next().unwrap().1
                 } else {
                     address_or_hole(entry.get(LE))
                 };
-                (ordinal, target)
+                Some((ordinal, target))
             })
     }
 
@@ -333,7 +375,7 @@ fn parse_forwarder(raw: &[u8]) -> Result<Forwarder<'_>> {
             ordinal = ordinal
                 .checked_mul(10)
                 .and_then(|n| n.checked_add(u16::from(digit - b'0')))
-                .ok_or(Error::Overflow("forwarder ordinal"))?;
+                .ok_or(Error::Malformed("forwarder ordinal"))?;
         }
         ForwarderTarget::Ordinal(ordinal)
     } else {

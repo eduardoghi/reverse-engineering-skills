@@ -76,9 +76,9 @@ fn main() {
     if mode == "exports" {
         for export in index.exports() {
             println!(
-                "{:08x}\t{}\t{}",
+                "{:08x}\t{:?}\t{}",
                 export.va.0,
-                export.ordinal,
+                export.kind,
                 String::from_utf8_lossy(export.name)
             );
         }
@@ -98,6 +98,21 @@ fn main() {
         .starts()
         .iter()
         .filter(|start| start.evidence.contains(StartEvidence::EXPORT))
+        .count();
+    let export_unknown_starts = index
+        .starts()
+        .iter()
+        .filter(|start| start.evidence.contains(StartEvidence::EXPORT_UNKNOWN))
+        .count();
+    let section_start_starts = index
+        .starts()
+        .iter()
+        .filter(|start| start.evidence.contains(StartEvidence::SECTION_START))
+        .count();
+    let data_exports = index
+        .exports()
+        .iter()
+        .filter(|export| export.kind == bpl_xref::ExportKind::Data)
         .count();
     let published_starts = index
         .starts()
@@ -122,12 +137,15 @@ fn main() {
     let candidates = index.candidates();
     let state = index.state();
     println!(
-        "{{\"file\":\"{}\",\"starts\":{},\"metadata\":{},\"candidates\":{},\"export_starts\":{},\"published_starts\":{},\"vmt_starts\":{},\"call_starts\":{},\"prologue_starts\":{},\"exports\":{},\"classes\":{},\"export_state\":\"{}\",\"class_source\":\"{:?}\",\"relocation_state\":\"{}\",\"published_absent\":{},\"published_complete\":{},\"published_partial\":{},\"published_invalid\":{},\"vmt_without_end\":{},\"target_import_slot\":{},\"target_unbacked\":{},\"target_outside\":{},\"scan_sections\":{},\"scan_truncated\":{},\"scan_unreadable\":{},\"scan_bytes\":{},\"direct_calls\":{},\"prologues\":{},\"accepted\":{},\"outside_code\":{},\"unbacked_code\":{},\"import_slot\":{},\"unaligned\":{},\"no_file_byte\":{},\"no_room_before\":{},\"cross_region\":{},\"no_boundary\":{},\"elapsed_ns\":{},\"resident_kib\":{},\"budget_memory\":{},\"budget_work\":{},\"memory_after_exports\":{},\"memory_after_classes\":{},\"memory_after_index\":{},\"ir\":{{{}}}}}",
+        "{{\"file\":\"{}\",\"starts\":{},\"metadata\":{},\"candidates\":{},\"export_starts\":{},\"export_unknown_starts\":{},\"section_start_starts\":{},\"data_exports\":{},\"published_starts\":{},\"vmt_starts\":{},\"call_starts\":{},\"prologue_starts\":{},\"exports\":{},\"classes\":{},\"export_state\":\"{}\",\"import_state\":\"{}\",\"class_source\":\"{:?}\",\"relocation_state\":\"{}\",\"published_absent\":{},\"published_complete\":{},\"published_partial\":{},\"published_invalid\":{},\"vmt_without_end\":{},\"target_import_slot\":{},\"target_unbacked\":{},\"target_outside\":{},\"scan_sections\":{},\"scan_truncated\":{},\"scan_unreadable\":{},\"scan_bytes\":{},\"direct_calls\":{},\"prologues\":{},\"accepted\":{},\"outside_code\":{},\"unbacked_code\":{},\"import_slot\":{},\"unaligned\":{},\"no_file_byte\":{},\"no_room_before\":{},\"cross_region\":{},\"section_start\":{},\"no_boundary\":{},\"elapsed_ns\":{},\"resident_kib\":{},\"budget_memory\":{},\"budget_work\":{},\"memory_after_exports\":{},\"memory_after_classes\":{},\"memory_after_index\":{},\"ir\":{{{}}}}}",
         path.display(),
         index.starts().len(),
         index.metadata_starts().count(),
         index.candidate_starts().count(),
         export_starts,
+        export_unknown_starts,
+        section_start_starts,
+        data_exports,
         published_starts,
         vmt_starts,
         call_starts,
@@ -135,6 +153,7 @@ fn main() {
         index.exports().len(),
         classes.classes().len(),
         state.export_state.as_str(),
+        state.import_state.as_str(),
         state.class_source,
         state.relocation_state.as_str(),
         state.published_methods.absent,
@@ -165,6 +184,7 @@ fn main() {
         candidates.no_file_byte,
         candidates.no_room_before,
         candidates.cross_region,
+        candidates.section_start,
         candidates.no_boundary,
         elapsed.as_nanos(),
         resident_kib,

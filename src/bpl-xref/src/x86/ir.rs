@@ -187,6 +187,10 @@ pub struct Instruction {
     pub prefixes: Prefixes,
     pub code_size: CodeSize,
     pub memory_size: MemorySize,
+    /// Net stack pointer delta reported by iced for push, pop, call, ret and
+    /// fixed stack adjustments. It is not the complete effect of instructions
+    /// such as `leave`, `add esp, eax`, `mov esp, ebp` or `xchg esp, eax`.
+    /// Dataflow must not treat this field as a full stack model.
     pub stack_pointer_increment: i32,
 }
 

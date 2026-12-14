@@ -12,7 +12,10 @@ use memchr::memchr_iter;
 
 use crate::rtti::{CandidateSource, ClassIndex, MethodTarget, method_target};
 use crate::strings::budgeted_sort;
-use crate::symbols::{ExportTable, ExportTarget, ImportTable, TableIssue, TableState};
+use crate::symbols::{
+    ExportKind, ExportTable, ExportTarget, ImportTable, TableIssue, TableState,
+    classify_export_name,
+};
 use crate::x86::{DecodeError, validate_32_bit_image};
 use crate::{Budget, Error, PeView, Result, Rva, Va};
 
@@ -29,6 +32,8 @@ impl StartEvidence {
     pub const VMT_SLOT: u8 = 1 << 2;
     pub const DIRECT_CALL: u8 = 1 << 3;
     pub const PROLOGUE: u8 = 1 << 4;
+    pub const EXPORT_UNKNOWN: u8 = 1 << 5;
+    pub const SECTION_START: u8 = 1 << 6;
 
     pub fn empty() -> Self {
         Self(0)
@@ -57,7 +62,7 @@ impl StartEvidence {
 
     /// A start that came from a structural or byte-scan candidate.
     pub fn is_candidate(self) -> bool {
-        self.contains(Self::VMT_SLOT | Self::DIRECT_CALL | Self::PROLOGUE)
+        self.contains(Self::VMT_SLOT | Self::DIRECT_CALL | Self::PROLOGUE | Self::EXPORT_UNKNOWN)
     }
 }
 
@@ -91,6 +96,7 @@ pub struct ExportFunction<'a> {
     pub va: Va,
     pub ordinal: u32,
     pub name: &'a [u8],
+    pub kind: ExportKind,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -124,6 +130,7 @@ pub struct CandidateCounts {
     pub no_file_byte: u64,
     pub no_room_before: u64,
     pub cross_region: u64,
+    pub section_start: u64,
     pub no_boundary: u64,
 }
 
@@ -158,6 +165,8 @@ pub struct ScanCounts {
 pub struct IndexState {
     pub export_state: TableState,
     pub export_issues: Vec<(TableIssue, u64)>,
+    pub import_state: TableState,
+    pub import_issues: Vec<(TableIssue, u64)>,
     pub class_source: CandidateSource,
     pub relocation_state: TableState,
     pub relocation_issues: Vec<(TableIssue, u64)>,
@@ -187,6 +196,12 @@ impl<'a> CodeIndex<'a> {
         budget: &mut Budget,
     ) -> Result<Self> {
         validate_32_bit_image(image).map_err(validation_error)?;
+        if exports.image_id() != image.id()
+            || imports.image_id() != image.id()
+            || classes.image_id() != image.id()
+        {
+            return Err(Error::Malformed("image identity mismatch"));
+        }
         let mut starts = StartSet::new();
         let mut exported = Vec::new();
         let mut candidates = CandidateCounts::default();
@@ -231,11 +246,21 @@ impl<'a> CodeIndex<'a> {
         budget.work(starts.len() as u64)?;
         for start in &mut starts {
             start.boundary = boundary(image, start.va, budget)?;
+            if start.boundary && is_section_start(image, start.va) {
+                start.evidence.insert(StartEvidence::SECTION_START);
+            }
         }
 
         let export_issues = {
             let mut issues = Vec::new();
             for issue in exports.status().issues() {
+                budget.push(&mut issues, issue)?;
+            }
+            issues
+        };
+        let import_issues = {
+            let mut issues = Vec::new();
+            for issue in imports.status().issues() {
                 budget.push(&mut issues, issue)?;
             }
             issues
@@ -250,6 +275,8 @@ impl<'a> CodeIndex<'a> {
         let state = IndexState {
             export_state: exports.status().state(),
             export_issues,
+            import_state: imports.status().state(),
+            import_issues,
             class_source: classes.source(),
             relocation_state: classes.relocation_state(),
             relocation_issues,
@@ -335,7 +362,10 @@ impl<'a> CodeIndex<'a> {
     /// Starts that came from a VMT slot, a raw call or a prologue scan.
     pub fn candidate_starts(&self) -> impl Iterator<Item = &FunctionStart> + '_ {
         self.starts_with_evidence(
-            StartEvidence::VMT_SLOT | StartEvidence::DIRECT_CALL | StartEvidence::PROLOGUE,
+            StartEvidence::VMT_SLOT
+                | StartEvidence::DIRECT_CALL
+                | StartEvidence::PROLOGUE
+                | StartEvidence::EXPORT_UNKNOWN,
         )
     }
 }
@@ -361,32 +391,39 @@ fn collect_exports<'a>(
     for name in exports.names() {
         let bytes = name.name;
         budget.work((bytes.len() as u64).saturating_add(1))?;
-        if bytes.is_empty()
-            || bytes.starts_with(b"@$xp$")
-            || (bytes.starts_with(b"@") && bytes.ends_with(b"@"))
-        {
+        if bytes.is_empty() {
             continue;
         }
+        let kind = classify_export_name(bytes);
         let Some(ExportTarget::Address(rva)) = exports.by_ordinal(name.ordinal) else {
             continue;
         };
         let Some(va) = image.rva_to_va(rva) else {
             continue;
         };
-        let target = method_target(image, imports, va, budget)?;
-        targets.add(target);
-        if target != MethodTarget::Code {
-            continue;
-        }
-        starts.insert(budget, va, StartEvidence::EXPORT)?;
         budget.push(
             exported,
             ExportFunction {
                 va,
                 ordinal: name.ordinal,
                 name: bytes,
+                kind,
             },
         )?;
+        if kind == ExportKind::Data {
+            continue;
+        }
+        let target = method_target(image, imports, va, budget)?;
+        targets.add(target);
+        if target != MethodTarget::Code {
+            continue;
+        }
+        let evidence = if kind == ExportKind::Function {
+            StartEvidence::EXPORT
+        } else {
+            StartEvidence::EXPORT_UNKNOWN
+        };
+        starts.insert(budget, va, evidence)?;
     }
     Ok(())
 }
@@ -419,6 +456,33 @@ fn collect_classes(
             budget.work(method.name.len() as u64)?;
             starts.insert(budget, method.code, StartEvidence::PUBLISHED_METHOD)?;
         }
+        let first = i64::from(classes.parent_offset()) + 4;
+        let consider = |budget: &mut Budget,
+                        offset: i32,
+                        starts: &mut StartSet,
+                        state: &mut ClassAccumulators|
+         -> Result<()> {
+            if let Some(target) = classes.virtual_slot(image, class.vmt, offset, budget)? {
+                let kind = method_target(image, imports, target, budget)?;
+                state.vmt_targets.add(kind);
+                if kind == MethodTarget::Code {
+                    starts.insert(budget, target, StartEvidence::VMT_SLOT)?;
+                }
+            }
+            Ok(())
+        };
+
+        // Negative TObject slots are valid even when the class has no known end.
+        let mut offset = first;
+        while offset <= -4 {
+            let Ok(offset_i32) = i32::try_from(offset) else {
+                break;
+            };
+            budget.work(16)?;
+            consider(budget, offset_i32, starts, state)?;
+            offset += 4;
+        }
+
         let Some(end) = classes.vmt_end(class.vmt) else {
             state.vmt_without_end += 1;
             continue;
@@ -440,20 +504,18 @@ fn collect_classes(
             continue;
         }
         let bytes = end - class.vmt.0;
-        let count = bytes / 4;
-        budget.work(count.saturating_mul(16))?;
-        for slot in 0..count {
-            let offset = slot * 4;
+        let Some(last) = i64::try_from(bytes).ok() else {
+            continue;
+        };
+        let count = last / 4;
+        budget.work(count.saturating_mul(16) as u64)?;
+        let mut offset = 0;
+        while offset + 4 <= last {
             let Ok(offset_i32) = i32::try_from(offset) else {
                 break;
             };
-            if let Some(target) = classes.virtual_slot(image, class.vmt, offset_i32, budget)? {
-                let kind = method_target(image, imports, target, budget)?;
-                state.vmt_targets.add(kind);
-                if kind == MethodTarget::Code {
-                    starts.insert(budget, target, StartEvidence::VMT_SLOT)?;
-                }
-            }
+            consider(budget, offset_i32, starts, state)?;
+            offset += 4;
         }
     }
     Ok(())
@@ -471,11 +533,7 @@ fn scan_executable(
         if !section.executable {
             continue;
         }
-        let body = if section.virtual_size == 0 {
-            section.raw_size
-        } else {
-            section.virtual_size.min(section.raw_size)
-        };
+        let body = section.content_size().min(section.raw_size);
         if body == 0 {
             continue;
         }
@@ -572,8 +630,13 @@ fn consider_candidate(
         }
     }
     match boundary_reason(image, va, budget)? {
-        BoundaryReason::Ok => {
+        reason @ (BoundaryReason::Ok | BoundaryReason::SectionStart) => {
             candidates.accepted += 1;
+            let mut evidence = evidence;
+            if reason == BoundaryReason::SectionStart {
+                candidates.section_start += 1;
+                evidence |= StartEvidence::SECTION_START;
+            }
             starts.insert(budget, va, evidence)?;
         }
         BoundaryReason::Unaligned => candidates.unaligned += 1,
@@ -643,7 +706,17 @@ enum BoundaryReason {
     NoFileByte,
     NoRoomBefore,
     CrossRegion,
+    SectionStart,
     NoPattern,
+}
+
+fn is_section_start(image: &PeView<'_>, va: Va) -> bool {
+    let Some(rva) = image.va_to_rva(va) else {
+        return false;
+    };
+    image
+        .section_at(rva)
+        .is_some_and(|section| section.executable && section.rva == rva)
 }
 
 /// The boundary heuristic shared by call and prologue scans.
@@ -653,7 +726,10 @@ enum BoundaryReason {
 /// not proof of a function or of a valid instruction start. The three bytes
 /// before the address are read through `PeView`, including the region check.
 pub fn boundary(image: &PeView<'_>, va: Va, budget: &mut Budget) -> Result<bool> {
-    Ok(boundary_reason(image, va, budget)? == BoundaryReason::Ok)
+    Ok(matches!(
+        boundary_reason(image, va, budget)?,
+        BoundaryReason::Ok | BoundaryReason::SectionStart
+    ))
 }
 
 fn boundary_reason(image: &PeView<'_>, va: Va, budget: &mut Budget) -> Result<BoundaryReason> {
@@ -667,6 +743,12 @@ fn boundary_reason(image: &PeView<'_>, va: Va, budget: &mut Budget) -> Result<Bo
     match image.region(rva) {
         Some(crate::AddressRegion::File { available, .. }) if available > 0 => {}
         _ => return Ok(BoundaryReason::NoFileByte),
+    }
+    if let Some(section) = image.section_at(rva)
+        && section.executable
+        && rva == section.rva
+    {
+        return Ok(BoundaryReason::SectionStart);
     }
     if rva.0 < 3 {
         return Ok(BoundaryReason::NoRoomBefore);

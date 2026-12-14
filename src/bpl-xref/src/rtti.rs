@@ -10,9 +10,11 @@ use std::mem::size_of;
 use memchr::memchr_iter;
 use object::pe;
 
-use crate::strings::{budgeted_sort, decode_cp1252, in_code};
-use crate::symbols::{ImportTable, ImportTarget, Relocations, TableIssue, TableState, TableStatus};
-use crate::{AddressRegion, Budget, Error, FileOffset, PeView, Result, Rva, Va};
+use crate::strings::{budgeted_sort, decode_cp1252, for_each_section_bytes, in_code};
+use crate::symbols::{
+    ImportSlot, ImportTable, ImportTarget, Relocations, TableIssue, TableState, TableStatus,
+};
+use crate::{Budget, Error, FileOffset, ImageId, PeView, Result, Rva, Va};
 
 const TK_ENUMERATION: u8 = 3;
 const MAX_ORD_TYPE: u8 = 5;
@@ -151,6 +153,7 @@ pub enum MethodTarget {
 }
 
 pub struct ClassIndex {
+    image_id: ImageId,
     layout: VmtLayout,
     classes: Vec<ClassEntry>,
     by_name: Vec<(Vec<u8>, u32)>,
@@ -193,29 +196,19 @@ impl ClassIndex {
                 Err(err) => return Err(err),
             };
         if source == CandidateSource::AlignedDwords {
-            let data = image.data();
-            for section in image.sections() {
-                if section.raw_size == 0 {
-                    continue;
-                }
-                let available =
-                    (section.available_raw_bytes() as usize).min(section.raw_size as usize);
-                let len = available & !3;
+            for_each_section_bytes(image, false, budget, |budget, va0, bytes| {
+                let len = bytes.len() & !3;
                 if len == 0 {
-                    continue;
+                    return Ok(());
                 }
-                let start = section.file_offset.0 as usize;
-                let Some(bytes) = data.get(start..start + len) else {
-                    continue;
-                };
                 budget.work((len / 4) as u64)?;
-                let va0 = image.image_base().0 + u64::from(section.rva.0);
-                for (index, raw) in bytes.as_chunks::<4>().0.iter().enumerate() {
+                for (index, raw) in bytes[..len].as_chunks::<4>().0.iter().enumerate() {
                     let value = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
-                    let va = Va(va0 + (index as u64) * 4);
+                    let va = Va(va0.0 + (index as u64) * 4);
                     consider(image, va, value, &mut old, &mut modern, budget)?;
                 }
-            }
+                Ok(())
+            })?;
         }
         sort_candidates(&mut old, budget)?;
         sort_candidates(&mut modern, budget)?;
@@ -259,6 +252,7 @@ impl ClassIndex {
         )?;
         let marks = build_marks(image, &classes, offsets, budget)?;
         Ok(Self {
+            image_id: image.id(),
             layout,
             classes,
             by_name,
@@ -267,6 +261,10 @@ impl ClassIndex {
             relocation_state,
             relocation_issues,
         })
+    }
+
+    pub(crate) fn image_id(&self) -> ImageId {
+        self.image_id
     }
 
     pub fn source(&self) -> CandidateSource {
@@ -634,6 +632,10 @@ impl ClassIndex {
             status,
             class_status,
         })
+    }
+
+    pub fn parent_offset(&self) -> i32 {
+        self.layout.offsets().parent
     }
 
     pub fn vmt_end(&self, vmt: Va) -> Option<Va> {
@@ -1425,15 +1427,13 @@ pub fn method_target(
     let Some(rva) = image.va_to_rva(target) else {
         return Ok(MethodTarget::OutsideCode);
     };
-    if imports.by_slot(rva).is_some() {
+    if !matches!(imports.slot_at(rva), ImportSlot::NotImport) {
         return Ok(MethodTarget::ImportSlot);
     }
-    if !in_code(image, target) {
-        return Ok(MethodTarget::OutsideCode);
-    }
-    match image.region(rva) {
-        Some(AddressRegion::File { available, .. }) if available > 0 => Ok(MethodTarget::Code),
-        _ => Ok(MethodTarget::UnbackedCode),
+    match image.code_class(target) {
+        crate::image::CodeClass::Code => Ok(MethodTarget::Code),
+        crate::image::CodeClass::Unbacked => Ok(MethodTarget::UnbackedCode),
+        crate::image::CodeClass::Outside => Ok(MethodTarget::OutsideCode),
     }
 }
 

@@ -615,11 +615,12 @@ fn repeated_name_references_are_charged_by_bytes_searched() {
         put_u32(&mut d, RAW + 0x200 + i * 4, 0x1400);
     }
     d[RAW + 0x400..RAW + 0x500].fill(b'x');
+    let mut parse_budget = Budget::default();
+    let pe = PeView::parse(&d, &mut parse_budget).unwrap();
     let mut b = Budget::new(Limits {
         work: 2048,
         ..Limits::for_input_bytes(d.len() as u64)
     });
-    let pe = PeView::parse(&d, &mut b).unwrap();
     assert!(matches!(
         ExportTable::parse(&pe, &mut b),
         Err(Error::Limit("work"))

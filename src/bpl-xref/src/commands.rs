@@ -16,7 +16,8 @@ use crate::strings::{
     safe_bytes,
 };
 use crate::symbols::{
-    ExportTable, ImportTable, ImportTarget, Relocations, TableIssue, TableState, TableStatus,
+    ExportKind, ExportTable, ImportTable, ImportTarget, Relocations, TableIssue, TableState,
+    TableStatus, classify_export_name,
 };
 use crate::xref::ReferenceIndex;
 use crate::{Budget, Error, FileOffset, PeView, Result, Rva, Va};
@@ -682,9 +683,7 @@ impl DescribeContext {
 
         let mut funcs = Vec::new();
         for &(rva, _, name) in &catalog.export_names {
-            if name.starts_with(b"@$xp$")
-                || (name.first() == Some(&b'@') && name.last() == Some(&b'@'))
-            {
+            if classify_export_name(name) == ExportKind::Data {
                 continue;
             }
             let va = Va(image.image_base().0 + u64::from(rva.0));

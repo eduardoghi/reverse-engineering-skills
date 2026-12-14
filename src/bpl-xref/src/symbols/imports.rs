@@ -5,7 +5,7 @@ use object::pe;
 
 use super::{TableIssue, TableStatus, advance};
 use crate::image::{MAX_NAME, head};
-use crate::{Budget, Error, PeKind, PeView, Result, Rva};
+use crate::{Budget, Error, ImageId, PeKind, PeView, Result, Rva};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ImportTarget<'a> {
@@ -20,7 +20,16 @@ pub struct Import<'a> {
     module: u32,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ImportSlot<'a, 'b> {
+    NotImport,
+    Unambiguous(&'a [u8], &'b Import<'a>),
+    Ambiguous,
+}
+
 pub struct ImportTable<'a> {
+    image_id: ImageId,
+    width: u32,
     modules: Vec<&'a [u8]>,
     imports: Vec<Import<'a>>,
     by_slot: Vec<u32>,
@@ -30,6 +39,8 @@ pub struct ImportTable<'a> {
 impl<'a> ImportTable<'a> {
     pub fn parse(image: &PeView<'a>, budget: &mut Budget) -> Result<Self> {
         let mut result = Self {
+            image_id: image.id(),
+            width: if image.kind() == PeKind::Pe32 { 4 } else { 8 },
             modules: Vec::new(),
             imports: Vec::new(),
             by_slot: Vec::new(),
@@ -41,7 +52,10 @@ impl<'a> ImportTable<'a> {
         else {
             return Ok(result);
         };
-        advance(dir.rva, dir.size)?;
+        if advance(dir.rva, dir.size).is_err() {
+            result.status.damage(TableIssue::Directory);
+            return Ok(result);
+        }
         let Some(span) = result
             .status
             .recover(image.tail(dir.rva), TableIssue::Directory)?
@@ -84,21 +98,25 @@ impl<'a> ImportTable<'a> {
         if !terminated {
             result.status.damage(TableIssue::ImportTerminator);
         }
-        result.status.finish(!result.imports.is_empty());
         budget.allocate(&mut result.by_slot, result.imports.len())?;
         result.by_slot.extend(0..result.imports.len() as u32);
         budget.sort(result.by_slot.len())?;
         result
             .by_slot
             .sort_unstable_by_key(|&i| result.imports[i as usize].slot);
-        let width = if image.kind() == PeKind::Pe32 { 4 } else { 8 };
+        let mut overlap = false;
         for pair in result.by_slot.windows(2) {
             let first = result.imports[pair[0] as usize].slot;
             let second = result.imports[pair[1] as usize].slot;
-            if second.0 - first.0 < width {
-                return Err(Error::Malformed("overlapping import slots"));
+            if second.0 - first.0 < result.width {
+                overlap = true;
+                break;
             }
         }
+        if overlap {
+            result.status.damage(TableIssue::ImportThunk);
+        }
+        result.status.finish(!result.imports.is_empty());
         Ok(result)
     }
 
@@ -143,6 +161,10 @@ impl<'a> ImportTable<'a> {
         Err(Error::Malformed("missing import thunk terminator"))
     }
 
+    pub(crate) fn image_id(&self) -> ImageId {
+        self.image_id
+    }
+
     pub fn status(&self) -> &TableStatus {
         &self.status
     }
@@ -157,12 +179,70 @@ impl<'a> ImportTable<'a> {
             .map(|entry| (self.modules[entry.module as usize], entry))
     }
 
-    pub fn by_slot(&self, slot: Rva) -> Option<(&'a [u8], &Import<'a>)> {
-        let index = self
+    fn slot_range(&self, address: Rva) -> (usize, usize) {
+        let start = address.0.saturating_sub(self.width - 1);
+        let first = self
             .by_slot
-            .binary_search_by_key(&slot, |&i| self.imports[i as usize].slot)
-            .ok()?;
-        let entry = &self.imports[self.by_slot[index] as usize];
+            .partition_point(|&index| self.imports[index as usize].slot.0 < start);
+        let last = self
+            .by_slot
+            .partition_point(|&index| self.imports[index as usize].slot.0 <= address.0);
+        (first, last)
+    }
+
+    /// Classifies an address as outside every import slot, unambiguously
+    /// associated with one import, or covered by more than one slot.
+    pub fn slot_at<'b>(&'b self, address: Rva) -> ImportSlot<'a, 'b> {
+        let (first, last) = self.slot_range(address);
+        match last - first {
+            0 => ImportSlot::NotImport,
+            1 => {
+                let entry = &self.imports[self.by_slot[first] as usize];
+                ImportSlot::Unambiguous(self.modules[entry.module as usize], entry)
+            }
+            _ => ImportSlot::Ambiguous,
+        }
+    }
+
+    /// All import records whose slot contains the address. This preserves
+    /// overlapping and identical entries for callers that must report them.
+    pub fn slot_entries<'b>(
+        &'b self,
+        address: Rva,
+    ) -> impl Iterator<Item = (&'a [u8], &'b Import<'a>)> + 'b {
+        let (first, last) = self.slot_range(address);
+        self.by_slot[first..last].iter().map(|&index| {
+            let entry = &self.imports[index as usize];
+            (self.modules[entry.module as usize], entry)
+        })
+    }
+
+    /// Unambiguous import at the exact start of a slot, if any. The whole
+    /// four- or eight-byte slot must be free of overlap from the previous and
+    /// next records. Use `slot_at` or `slot_entries` for coverage queries.
+    pub fn by_slot<'b>(&'b self, slot: Rva) -> Option<(&'a [u8], &'b Import<'a>)> {
+        let first = self
+            .by_slot
+            .partition_point(|&index| self.imports[index as usize].slot.0 < slot.0);
+        let last = self
+            .by_slot
+            .partition_point(|&index| self.imports[index as usize].slot.0 <= slot.0);
+        if last - first != 1 {
+            return None;
+        }
+        if first > 0 {
+            let previous = &self.imports[self.by_slot[first - 1] as usize];
+            if previous.slot.0.saturating_add(self.width) > slot.0 {
+                return None;
+            }
+        }
+        if last < self.by_slot.len() {
+            let next = &self.imports[self.by_slot[last] as usize];
+            if next.slot.0 < slot.0.saturating_add(self.width) {
+                return None;
+            }
+        }
+        let entry = &self.imports[self.by_slot[first] as usize];
         Some((self.modules[entry.module as usize], entry))
     }
 }
