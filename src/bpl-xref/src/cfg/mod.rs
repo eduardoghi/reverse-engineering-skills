@@ -6,9 +6,11 @@
 
 mod budget;
 mod build;
+mod cache;
 
 pub use budget::{CfgBudget, CfgError, CfgLimits, CfgResource, CfgStats, CfgStop, WorkKind};
 pub use build::build_flow;
+pub use cache::{CacheStats, FlowCache};
 
 use crate::{ImageId, Rva, Va};
 
@@ -24,11 +26,13 @@ const DECODE_WORK: u64 = 64;
 const BLOCK_WORK: u64 = 32;
 const EDGE_WORK: u64 = 8;
 const CALL_WORK: u64 = 8;
+const QUERY_WORK: u64 = 4;
 const TEMP_INSTRUCTION_BYTES: u64 = 64;
 const TEMP_BLOCK_BYTES: u64 = 32;
 const TEMP_EDGE_BYTES: u64 = 16;
 const TEMP_CALL_BYTES: u64 = 16;
 const TEMP_UNRESOLVED_BYTES: u64 = 16;
+const RECENT_EVICTIONS: usize = 128;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct FlowOptions {
