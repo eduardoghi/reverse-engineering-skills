@@ -2594,6 +2594,7 @@ mod tests {
         let mut with_frames = 0;
         let mut with_on = 0;
         let mut rejected = 0;
+        let mut exhaustive = 0;
         for round in 0..3_000 {
             let text = generated_text_with_frames(&mut state);
             let options = if round % 3 == 0 { both } else { options };
@@ -2618,9 +2619,15 @@ mod tests {
                     && forward.on_entries == reverse.on_entries
                     && forward.metrics.recovery_rounds == reverse.metrics.recovery_rounds
                     && forward.metrics.frame_orphans == reverse.metrics.frame_orphans
-                    && forward.metrics.traps == reverse.metrics.traps,
+                    && forward.metrics.traps == reverse.metrics.traps
+                    && forward.exhaustive() == reverse.exhaustive(),
                 "order dependence for {text:02x?}\nforward {forward:?}\nreverse {reverse:?}"
             );
+            if forward.exhaustive() {
+                exhaustive += 1;
+                assert_eq!(forward.status, FlowStatus::Complete);
+                assert!(options == both);
+            }
             for frame in &forward.exception_frames {
                 assert!(forward.block_at(Rva(frame.open_rva)).is_some());
             }
@@ -2636,8 +2643,9 @@ mod tests {
             }
         }
         eprintln!(
-            "frame order check 3000 flows, {with_frames} with frames, {with_on} with on tables, {rejected} with a rejected stub"
+            "frame order check 3000 flows, {with_frames} with frames, {with_on} with on tables, {rejected} with a rejected stub, {exhaustive} exhaustive"
         );
+        assert!(exhaustive > 100, "only {exhaustive} exhaustive flows");
         assert!(with_frames > 1_000, "only {with_frames} flows with frames");
         assert!(with_on > 300, "only {with_on} flows with on tables");
         assert!(rejected > 50, "only {rejected} flows with a rejected stub");

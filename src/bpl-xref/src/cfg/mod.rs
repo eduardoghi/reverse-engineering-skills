@@ -476,16 +476,45 @@ impl Flow {
         &self.block_index
     }
 
-    /// Whether the absence of an address from this flow is an answer, that
-    /// is, whether recovery from the entry left no successor pending under
-    /// the enabled options. It would require a `Complete` status, exception
-    /// handlers and jump tables both recovered, and no `IndirectBranch`,
-    /// `Deferred` or `OutsideSpan` reference. Construction recovers neither
-    /// handlers nor tables, so no flow is exhaustive. Even an exhaustive flow
-    /// would not prove that an absent address is data or that it belongs to
-    /// no other function.
+    /// Whether recovery from the entry of this flow left no successor
+    /// pending, under the hypotheses the CFG models. Then an address the
+    /// flow does not hold is not reached from this entry by the modeled
+    /// transfers. It does not prove that the address is data, that no other
+    /// function holds it, that every function of the image was recovered, or
+    /// that exceptional execution is fully described.
+    ///
+    /// It requires both structure families (`include_exceptions` and
+    /// `include_jump_tables`), a `Complete` status, no frame transition of a
+    /// frame the flow does not hold (`FlowMetrics::frame_orphans`), no trap
+    /// (`FlowMetrics::traps`), and no unresolved reference other than an
+    /// unresolved call or a direct jump to another function
+    /// (`UnresolvedReason::TargetFunction`). Any other unresolved reference
+    /// (an indirect or far branch, a target outside the span or the code, a
+    /// deferred or overlapping target, a rejected jump table or exception
+    /// frame) leaves a successor unknown.
+    ///
+    /// The hypotheses are that calls return unless they call `RaiseExcept`
+    /// or `RaiseAgain`, that a direct jump to a start with strong metadata
+    /// leaves the function, that the exceptional exit of a finally body and
+    /// the propagation of an exception leave the function through the RTL,
+    /// and that the entry is not inside the protected region of a frame
+    /// opened before it. That last one is checked only through the frame
+    /// transitions the flow reaches, so a flow whose paths never leave such a
+    /// region normally is not told apart.
     pub fn exhaustive(&self) -> bool {
-        false
+        let options = self.key.options;
+        options.include_exceptions
+            && options.include_jump_tables
+            && self.status == FlowStatus::Complete
+            && self.metrics.frame_orphans == 0
+            && self.metrics.traps == 0
+            && self.unresolved.iter().all(|edge| {
+                edge.reason == UnresolvedReason::TargetFunction
+                    || self
+                        .calls
+                        .binary_search_by_key(&edge.site_rva, |call| call.site_rva)
+                        .is_ok()
+            })
     }
 
     pub(crate) fn empty(key: FlowKey, status: FlowStatus) -> Self {
