@@ -618,7 +618,10 @@ comparison of a narrow register is accepted only when the jump uses its zero
 extension. Adjustments before the comparison do not matter, because the
 unsigned comparison tests the adjusted value. Signed or reversed conditions,
 other masks and any other write to the selector make the site
-`JumpTableAmbiguousBound`. A site without a comparison or mask on its chain is
+`JumpTableAmbiguousBound` when the chain holds evidence of a bound for the
+selector, which is a conditional branch, a `cmp` or `test` of the selector or
+an `and` of it with an immediate. Without such evidence, as when a call, an
+arithmetic write or a junction stops the chain before any branch, the site is
 `JumpTableNoBound`. A count of zero is ambiguous, and a count above
 `MAX_TABLE_ENTRIES` is `JumpTableTooLarge`.
 

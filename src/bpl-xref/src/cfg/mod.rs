@@ -242,10 +242,12 @@ pub enum UnresolvedReason {
     FarBranch,
     Deferred,
     Malformed,
-    /// A `jmp [index*4+disp32]` without a bound check that dominates it.
+    /// A `jmp [index*4+disp32]` whose chain holds no evidence of a bound
+    /// (no conditional branch, comparison, test or mask of the selector).
     JumpTableNoBound,
-    /// The bound depends on a junction, a signed or reversed comparison, a
-    /// transformed selector, an unsupported mask or a narrow comparison.
+    /// The chain holds evidence of a bound, but it depends on a junction, a
+    /// signed or reversed comparison, a transformed selector, an unsupported
+    /// mask or a narrow comparison.
     JumpTableAmbiguousBound,
     /// The table is not wholly in file-backed bytes of the jump's section.
     JumpTableUnbacked,

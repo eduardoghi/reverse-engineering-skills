@@ -635,7 +635,7 @@ impl Builder<'_, '_, '_> {
         let mut phase = Phase::BeforeBranch;
         let mut current = site_index;
         // The chain counts the jump itself.
-        for _ in 1..MAX_BOUND_CHAIN {
+        for step in 1..MAX_BOUND_CHAIN {
             let current_rva = resolution.keys[current];
             let Some(previous) = resolution.previous_kept(current) else {
                 return Ok(Err(UnresolvedReason::JumpTableNoBound));
@@ -645,8 +645,19 @@ impl Builder<'_, '_, '_> {
             if record.end(previous_rva) != current_rva || !record.falls_through() {
                 return Ok(Err(UnresolvedReason::JumpTableNoBound));
             }
+            // Before the branch, a stop is ambiguous only when the rest of
+            // the chain shows bound evidence for the selector.
+            let remaining = MAX_BOUND_CHAIN - step;
+            let before_branch = matches!(phase, Phase::BeforeBranch);
             if incoming.binary_search(&current_rva).is_ok() {
-                return Ok(Err(UnresolvedReason::JumpTableAmbiguousBound));
+                return self.stopped(
+                    before_branch,
+                    resolution,
+                    previous,
+                    needed,
+                    remaining,
+                    decoder,
+                );
             }
             let Some(instruction) = self.redecode(decoder, previous_rva)? else {
                 return Ok(Err(UnresolvedReason::JumpTableNoBound));
@@ -670,7 +681,8 @@ impl Builder<'_, '_, '_> {
                         continue;
                     }
                     if instruction.flow != FlowControl::Next {
-                        return Ok(Err(UnresolvedReason::JumpTableAmbiguousBound));
+                        return self
+                            .stopped(true, resolution, previous, needed, remaining, decoder);
                     }
                     if !writes_selector(&instruction, needed, narrow) {
                         continue;
@@ -679,7 +691,8 @@ impl Builder<'_, '_, '_> {
                         // A narrow selector is tracked through one widening
                         // of one register only.
                         Transfer::Copy(_) | Transfer::Widen(_) if narrow.is_some() => {
-                            return Ok(Err(UnresolvedReason::JumpTableAmbiguousBound));
+                            return self
+                                .stopped(true, resolution, previous, needed, remaining, decoder);
                         }
                         Transfer::Copy(source) => needed = source,
                         Transfer::Widen(source) => {
@@ -692,7 +705,9 @@ impl Builder<'_, '_, '_> {
                             low_byte,
                         } => {
                             if index_table.is_some() {
-                                return Ok(Err(UnresolvedReason::JumpTableAmbiguousBound));
+                                return self.stopped(
+                                    true, resolution, previous, needed, remaining, decoder,
+                                );
                             }
                             index_table = Some((table, current_rva.saturating_sub(4)));
                             low_byte_load = low_byte;
@@ -711,7 +726,8 @@ impl Builder<'_, '_, '_> {
                             }));
                         }
                         Transfer::Other => {
-                            return Ok(Err(UnresolvedReason::JumpTableAmbiguousBound));
+                            return self
+                                .stopped(true, resolution, previous, needed, remaining, decoder);
                         }
                     }
                 }
@@ -768,6 +784,75 @@ impl Builder<'_, '_, '_> {
             }
         }
         Ok(Err(UnresolvedReason::JumpTableNoBound))
+    }
+
+    /// The reason of a chain that stopped at `from` without a bound. After
+    /// the bounding branch, or when the rest of the fallthrough chain holds
+    /// bound evidence for `selector`, the bound is ambiguous. Otherwise the
+    /// site has no bound.
+    fn stopped(
+        &mut self,
+        before_branch: bool,
+        resolution: &Resolution,
+        from: usize,
+        selector: Register,
+        steps: u32,
+        decoder: &mut Decoder<'_>,
+    ) -> Result<Result<Bound, UnresolvedReason>, CfgStop> {
+        let evidence =
+            !before_branch || self.bound_evidence(resolution, from, selector, steps, decoder)?;
+        Ok(Err(if evidence {
+            UnresolvedReason::JumpTableAmbiguousBound
+        } else {
+            UnresolvedReason::JumpTableNoBound
+        }))
+    }
+
+    /// Whether the fallthrough chain from `from` back, for at most `steps`
+    /// kept instructions, holds evidence of a bound for `selector`, which is
+    /// a conditional branch, a `cmp` or `test` of the selector or an `and` of
+    /// it with an immediate.
+    fn bound_evidence(
+        &mut self,
+        resolution: &Resolution,
+        from: usize,
+        selector: Register,
+        steps: u32,
+        decoder: &mut Decoder<'_>,
+    ) -> Result<bool, CfgStop> {
+        let mut current = from;
+        for _ in 0..steps {
+            if resolution.records[current].flow == FlowControl::ConditionalBranch {
+                return Ok(true);
+            }
+            let Some(instruction) = self.redecode(decoder, resolution.keys[current])? else {
+                return Ok(false);
+            };
+            let first = instruction.operands().first().map(|operand| operand.kind);
+            let on_selector = matches!(first, Some(OperandKind::Register(register))
+                if register.full_register32() == selector.full_register32());
+            let immediate = matches!(
+                instruction.operands().get(1).map(|operand| operand.kind),
+                Some(OperandKind::Immediate { .. })
+            );
+            if on_selector
+                && (matches!(instruction.mnemonic, Mnemonic::Cmp | Mnemonic::Test)
+                    || (instruction.mnemonic == Mnemonic::And && immediate))
+            {
+                return Ok(true);
+            }
+            let Some(previous) = resolution.previous_kept(current) else {
+                return Ok(false);
+            };
+            let record = resolution.records[previous];
+            if record.end(resolution.keys[previous]) != resolution.keys[current]
+                || !record.falls_through()
+            {
+                return Ok(false);
+            }
+            current = previous;
+        }
+        Ok(false)
     }
 
     /// Conflicts that need the whole state. Tables against each other,
