@@ -17,7 +17,8 @@ use super::*;
 use crate::code_index::{CodeIndex, StartEvidence};
 use crate::symbols::{ImportSlot, ImportTable};
 use crate::x86::{
-    BranchKind, CodeSize, DecodeError, Decoder, Instruction, MemorySize, OperandKind, Register,
+    BranchKind, CodeSize, DecodeError, Decoder, Instruction, MemorySize, OpAccess, OperandKind,
+    Register,
 };
 use crate::{PeView, Rva, Va};
 
@@ -420,9 +421,27 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
     }
 
     /// Role of an instruction in exception handling. A `push ebp` that
-    /// starts the byte form of a frame opening, or a call to an RTL routine
-    /// with a known effect on the flow.
+    /// starts the byte form of a frame opening, a call to an RTL routine with
+    /// a known effect on the flow, a write through `fs` or a `ret` right
+    /// before a `HandleFinally` stub.
     fn mark(&self, instruction: &Instruction, decoded: &Decoded) -> Mark {
+        if writes_fs(instruction) {
+            return Mark::FrameLink;
+        }
+        if instruction.flow == FlowControl::Return && instruction.len == 1 {
+            let rva = instruction
+                .address
+                .0
+                .wrapping_sub(self.image.image_base().0) as u32;
+            return match rva
+                .checked_add(1)
+                .and_then(|stub| exceptions::direct_jump(self.bytes_at(stub), stub))
+                .and_then(|target| rtl::identify(self.image, self.index, self.imports, target))
+            {
+                Some((rtl::Routine::HandleFinally, _)) => Mark::FinallyReturn,
+                _ => Mark::None,
+            };
+        }
         match decoded.call_kind() {
             Some(kind) => {
                 rtl::call_mark(self.image, self.index, self.imports, kind, decoded.target)
@@ -519,11 +538,12 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
                 self.mark_failed(pc, Failure::Crosses);
                 continue;
             }
-            // The identity of a call target is read before the record.
+            // The identity of a call target, or of the stub after a `ret`,
+            // is read before the record.
             if self.options.include_exceptions
                 && matches!(
                     instruction.flow,
-                    FlowControl::Call | FlowControl::IndirectCall
+                    FlowControl::Call | FlowControl::IndirectCall | FlowControl::Return
                 )
                 && let Err(stop) = self.budget.charge_reserved_work(RTL_CALL_WORK)
             {
@@ -945,6 +965,28 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
                         }
                     }
                 }
+                if matches!(
+                    decoded.flow,
+                    FlowControl::Interrupt | FlowControl::Exception
+                ) {
+                    self.metrics.traps = self.metrics.traps.saturating_add(1);
+                }
+                if matches!(
+                    decoded.mark,
+                    Mark::FrameLink | Mark::FinallyReturn | Mark::TryFinallyExit
+                ) {
+                    match self.frame_holds(site, decoded.mark, &points) {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            self.metrics.frame_orphans =
+                                self.metrics.frame_orphans.saturating_add(1);
+                        }
+                        Err(stop) => {
+                            edge_failure = Some(resource_reason(stop));
+                            break 'blocks;
+                        }
+                    }
+                }
                 match decoded.mark {
                     Mark::DoneExcept => block.flags |= BLOCK_DONE_EXCEPT,
                     Mark::TryFinallyExit => block.flags |= BLOCK_TRY_FINALLY_EXIT,
@@ -957,7 +999,7 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
                             mark_partial(&mut status, partial);
                         }
                     }
-                    Mark::NoReturn | Mark::None => {}
+                    Mark::NoReturn | Mark::FrameLink | Mark::FinallyReturn | Mark::None => {}
                 }
                 if decoded.flow == FlowControl::IndirectBranch {
                     let reason = self.indirect_reason(site, &decoded, &points);
@@ -1379,6 +1421,37 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
         let resolution = self.resolve_kept(&structure);
         self.release_structure(structure);
         self.apply_resolution(resolution?)
+    }
+
+    /// Whether a kept frame transition at `site` belongs to an active frame
+    /// of the flow. A write through `fs` must lie between the opening and the
+    /// stub of a frame, a `ret` before a `HandleFinally` stub must be the
+    /// terminal of a frame, and a call to `TryFinallyExit` must lie between
+    /// the opening and the stub of a finally frame. Anything else belongs to
+    /// a frame opened outside the flow or of another form.
+    fn frame_holds(
+        &mut self,
+        site: u32,
+        mark: Mark,
+        points: &FramePoints,
+    ) -> Result<bool, CfgStop> {
+        let frames = &self.structures.frames;
+        let count = frames.records.len() as u64;
+        self.budget
+            .charge_work(count.max(1), WorkKind::Construction)?;
+        let frames = &self.structures.frames;
+        Ok(match mark {
+            Mark::FinallyReturn => points.has(site, PointRole::Terminal),
+            Mark::FrameLink => frames
+                .active()
+                .any(|record| record.site <= site && site < record.handler),
+            Mark::TryFinallyExit => frames.active().any(|record| {
+                record.kind == Some(FrameKind::Finally)
+                    && record.site < site
+                    && site < record.handler
+            }),
+            _ => true,
+        })
     }
 
     /// Why a kept indirect jump has no successor, and the flow status it
@@ -1807,6 +1880,20 @@ fn clear_to_empty(flow: &mut Flow, reason: PartialReason) {
     clear_to_empty_vectors(flow);
     flow.live_bytes = 0;
     flow.status = FlowStatus::Partial(reason);
+}
+
+/// Whether an instruction writes memory through the `fs` segment.
+fn writes_fs(instruction: &Instruction) -> bool {
+    instruction.operands().iter().any(|operand| {
+        matches!(operand.kind, OperandKind::Memory(memory) if memory.segment == Register::FS)
+            && matches!(
+                operand.access,
+                OpAccess::Write
+                    | OpAccess::ReadWrite
+                    | OpAccess::CondWrite
+                    | OpAccess::ReadCondWrite
+            )
+    })
 }
 
 fn branch_target(
@@ -2529,7 +2616,9 @@ mod tests {
                 same_result(&forward, &reverse)
                     && forward.exception_frames == reverse.exception_frames
                     && forward.on_entries == reverse.on_entries
-                    && forward.metrics.recovery_rounds == reverse.metrics.recovery_rounds,
+                    && forward.metrics.recovery_rounds == reverse.metrics.recovery_rounds
+                    && forward.metrics.frame_orphans == reverse.metrics.frame_orphans
+                    && forward.metrics.traps == reverse.metrics.traps,
                 "order dependence for {text:02x?}\nforward {forward:?}\nreverse {reverse:?}"
             );
             for frame in &forward.exception_frames {

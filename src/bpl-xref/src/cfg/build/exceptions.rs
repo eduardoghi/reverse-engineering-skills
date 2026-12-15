@@ -289,7 +289,7 @@ fn closing_move(bytes: &[u8]) -> bool {
 const CLOSING_POP: [u8; 10] = [0x64, 0x8f, 0x05, 0, 0, 0, 0, 0x83, 0xc4, 0x08];
 
 impl<'a> Builder<'a, '_, '_> {
-    fn bytes_at(&self, rva: u32) -> &'a [u8] {
+    pub(super) fn bytes_at(&self, rva: u32) -> &'a [u8] {
         self.image.tail(Rva(rva)).unwrap_or(&[])
     }
 
@@ -902,7 +902,7 @@ impl<'a> Builder<'a, '_, '_> {
 }
 
 /// Target of the direct `jmp` (E9 or EB) whose bytes start `bytes` at `rva`.
-fn direct_jump(bytes: &[u8], rva: u32) -> Option<u32> {
+pub(super) fn direct_jump(bytes: &[u8], rva: u32) -> Option<u32> {
     match *bytes {
         [0xe9, a, b, c, d, ..] => Some(
             rva.wrapping_add(5)

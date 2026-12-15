@@ -222,6 +222,12 @@ pub(super) enum Mark {
     DoneExcept,
     /// A call to `TryFinallyExit`, which runs the innermost finally body.
     TryFinallyExit,
+    /// A write to memory through `fs`, which links or unlinks an exception
+    /// frame.
+    FrameLink,
+    /// A `ret` right before a stub that jumps to `HandleFinally`, the byte
+    /// form of a finally terminal.
+    FinallyReturn,
 }
 
 /// Mark of a call whose target or import slot was resolved.

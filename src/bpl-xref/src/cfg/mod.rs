@@ -183,6 +183,17 @@ pub struct FlowMetrics {
     pub frame_sites: u32,
     /// Exception frames recognized in the flow.
     pub exception_frames: u32,
+    /// Kept instructions, counted with `include_exceptions`, that link or
+    /// unlink an exception frame the flow does not hold. They are writes
+    /// through `fs` outside the opening and stub of every recognized frame,
+    /// `ret` instructions before a `HandleFinally` stub that are not the
+    /// terminal of a recognized frame, and calls to `TryFinallyExit` outside
+    /// every recognized finally frame. A flow whose entry lies inside a
+    /// protected region, or that holds a frame of another form, has some.
+    pub frame_orphans: u16,
+    /// Kept interrupt and trap instructions (`int`, `int3`, `ud2` and the
+    /// like), which end their path without a modeled successor.
+    pub traps: u16,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
