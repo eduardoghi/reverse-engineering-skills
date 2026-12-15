@@ -201,6 +201,11 @@ impl FlowCache {
         false
     }
 
+    /// Returns the flow for `start` and `options`, from the cache or built
+    /// now. The returned reference borrows the cache only. The budget is
+    /// borrowed for the call, so a consumer can hold the flow and still
+    /// charge further work, such as re-decoding one of its blocks, to the
+    /// same budget.
     pub fn get<'b>(
         &'b mut self,
         image: &PeView<'_>,
@@ -208,7 +213,7 @@ impl FlowCache {
         imports: &ImportTable<'_>,
         start: Va,
         options: FlowOptions,
-        budget: &'b mut CfgBudget<'_>,
+        budget: &mut CfgBudget<'_>,
     ) -> Result<&'b Flow, CfgError> {
         if image.id() != index.image_id() || image.id() != imports.image_id() {
             return Err(CfgError::ImageMismatch);

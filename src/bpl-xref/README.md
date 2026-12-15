@@ -466,7 +466,9 @@ inherits the work of the previous build nor consumes the quota of the next. A
 `Complete` flow is reusable. Partial flows are returned through the scratch slot
 and are not inserted. Eviction does not try to finish a partial flow in place.
 The reference returned by `FlowCache::get` borrows the cache, so a consumer
-cannot retain a flow across eviction. Counters record hits, misses, evictions,
+cannot retain a flow across eviction. It does not borrow the budget, so a
+consumer can hold the flow and charge more work, such as re-decoding one of its
+blocks, to the same `CfgBudget`. Counters record hits, misses, evictions,
 reconstructions, uncached results and refused queries.
 
 A cache binds to the first `CfgBudget` session that uses it. Queries and clear
@@ -491,8 +493,26 @@ each flow (8 Mi units),
 and `redecode_work` (half the session quota, at most 32 Mi units) caps
 reconstructions inside the window. A consumer that alternates over more than 32
 flows pays full construction for each miss until one of these quotas stops it.
-`BoundaryQuery` and `SemanticRedecode` are reserved work kinds for later stages,
-and `PartialReason::CacheThrash` is not produced yet.
+`PartialReason::CacheThrash` is not produced yet.
+
+A flow keeps no instructions. `CfgBudget::visit_block`, `instruction_in_block`
+and `visit_range` decode the instructions of a block again from the image, with
+the decoder scratch of the session, as `BoundaryQuery` or `SemanticRedecode`
+work (`RedecodeKind`). Each query charges 64 units per instruction it may decode
+before decoding starts, computed from the instruction count of the block and,
+when the query stops at an address, from the offset of that address (each
+instruction has at least one byte). The decoder then spends from an allowance of
+exactly those units, so a query never charges more than it prepaid. If the
+charge does not fit, the query fails with `CfgError::Exhausted` and decodes
+nothing. `visit_range` refuses a range that needs more than
+`MAX_BLOCK_INSTRUCTIONS` instructions with `Exhausted(Instructions)` before any
+charge. Re-decoding is session and `redecode_work` work, not work of the last
+built flow, so it does not depend on which flow was built before it. The flow
+and the block must belong to the image (`ImageMismatch` otherwise), and a block
+that is not part of the flow, or a re-decode that does not reproduce the block,
+is `Internal`. Nothing is retained after the call. `CfgStats` counts one
+`boundary_queries` or `semantic_redecodes` per prepaid query and the decoded
+instructions in `redecoded_instructions`.
 
 ### Boundaries and evidence
 
@@ -568,6 +588,15 @@ tables and the final `stack_pointer_increment` model are not implemented, so a
 flow that reaches only ordinary code is still complete. An unresolved indirect
 call or indirect branch does not make the intraprocedural flow incomplete.
 
+`Complete` therefore does not mean that an address missing from the flow is not
+code of the function. `Flow::exhaustive()` answers that question and is false
+for every flow, because it requires handlers and jump tables to be recovered,
+a `Complete` status and no `IndirectBranch`, `Deferred` or `OutsideSpan`
+reference. Even an exhaustive flow would not prove that an absent address is
+data or that it belongs to no other function. `FlowOptions::LOCATE` is the
+profile of the location queries, shared so they reuse the same cached flows. It
+equals the default options.
+
 `Partial` carries a reason, either a resource or a structural cause. Resources
 keep the CFG's own quotas apart from the parent's. `SessionWork`, `FlowWork`,
 `Redecode`, `TempMemory`, `RetainedMemory`, `LiveMemory` (total live),
@@ -581,6 +610,100 @@ budget session. A quota failure never surfaces as an error. It becomes a partial
 flow, also for a cache query. When one charge exceeds several work quotas, the
 reason follows the order `SessionWork`, `FlowWork`, `Redecode`, both in the
 check before a charge and in the record after it.
+
+### Location queries
+
+`locate::Locator` groups the `PeView`, `ExportTable`, `ImportTable`,
+`ClassIndex` and `CodeIndex` of one image and fails with `Malformed("image
+identity mismatch")` if any of them comes from another image. It derives once,
+under the session `Budget`, the list of exports that may name code.
+
+- `place` classifies an address as outside the image, in the headers, in no
+  section, in data, in code with or without file bytes, or as known data in
+  the executable extent, with a few binary searches and no flow. Only
+  file-backed code goes further, so an address in data, in the headers,
+  without file bytes or proven to be data never builds a flow.
+- Known data (`Place::KnownData`) needs metadata that delimits it. Every
+  export at the address classified as data (resourcestrings, VMTs, RTTI) and
+  a VMT start prove their own address, never the bytes after it, whose extent
+  no metadata gives. An import slot proves its four bytes. Code evidence at
+  the same address, an index start (call target, prologue, VMT slot or code
+  export) or an export not classified as data, conflicts with the proof, and
+  the address stays code for the flows to answer.
+- `exports_around` gives the nearest exports before and after an address,
+  leaving out exports classified as data (resourcestrings, VMTs, RTTI) and
+  exports outside the executable extent.
+- `symbols_at` visits the exports of any kind, the index start, the VMT, the
+  import slot and the import thunk (`jmp dword [slot]` read at the address)
+  that sit at an address. `call_target_name` prefers an export and falls back
+  to an import thunk. Both reuse the existing indexes. Published methods are
+  reported through the `PUBLISHED_METHOD` evidence of the start, without a
+  reverse index of method names.
+- `decoded_at`, `decoded_at_many`, `owner_of`, `owner_of_many` and `describe`
+  read flows.
+
+The candidates of a code address are at most four index starts at or before it,
+in its section and less than `FLOW_LIMIT` bytes before it. Every candidate flow
+is built with `FlowOptions::LOCATE`, and the block that covers the address is
+re-decoded as a boundary query. Every candidate is always examined, so an answer
+depends only on the address. It does not depend on the cache, on the order of a
+batch or on the other addresses of a batch. A batch fetches each distinct
+candidate flow once and walks each block once per flow for all its addresses,
+so it only reduces work. A batch needs at most `MAX_BATCH_FLOWS` (1 024)
+distinct candidate flows. In ascending address order, an address whose new
+candidate flows would pass the ceiling is answered `Budget(BatchFlows)` before
+any flow is built, and a later address that needs fewer new flows, or none,
+still goes ahead.
+
+The answers belong to the caller. Before any other work, their memory is
+charged to the parent `Budget`, with the work of placing every address twice
+(once to plan it and once to answer it from its place alone). When the parent
+refuses either charge, the query or batch fails with
+`CfgError::Exhausted(ParentMemory)` or `Exhausted(ParentWork)` and answers
+nothing, and a single query, which is a batch of one, fails the same way. Past
+that point a batch never fails for a quota. Its working memory is reserved as
+temporary CFG memory in two parts, the order and slot of every requested
+address (8 bytes each) and, once the batch is sorted, the planning of every
+distinct address, so repeated addresses are planned once. Both sorts are
+charged before they run. When a reservation or a sort charge does not fit,
+every code address is answered `Budget` and every other address `NotCode`, as
+a single query with the same quota would answer, and the working memory is
+released after every working buffer is dropped.
+
+A flow answers for its instructions only as far as its status allows. A flow
+that is `Complete` or partial by `UnresolvedTarget` is reliable. A flow stopped
+by a quota of its own (`Instructions`, `Blocks`, `Edges`, `Span`, `FlowWork`,
+`SingleFlow`) is reliable only when its start has strong metadata (an exported
+function name or a published method). A flow with an invalid instruction or a
+structural conflict, in its status or in any unresolved reference, is not
+reliable alone, because the status keeps only the first cause. Strong metadata
+at the start does not make the other boundaries of such a flow reliable. A flow
+stopped by a quota shared with the rest of the session (session or parent work,
+parent, temporary, retained or live memory, or `Redecode`) depends on what ran
+before it, so it turns the answer into `Budget`, as does a re-decode or a query
+charge that does not fit. Exhaustion is never reported as another answer.
+The cache can change which addresses get `Budget` in one case. `FlowCache::get`
+builds a missing flow before it evicts older entries, so with a full cache a
+build may stop at the retained memory quota where an empty cache would let it
+finish. The answer is then `Budget(Cfg(RetainedMemory))`, never another one.
+
+`decoded_at` answers `Start` or `Inside` from the nearest reliable covering
+flow when no candidate disagrees, `Conflict` with the first two disagreeing
+observations (a start in one flow and an interior or another instruction in
+another, reliable or not), `Insufficient` when only unreliable flows cover the
+address, `NotRecovered` when no candidate covers it, `Budget` and `NotCode`.
+`Absent` is reserved for addresses that no reliable and exhaustive candidate
+covers, and is never produced while no flow is exhaustive. Every positive
+answer carries the `FlowKey`, the start evidence, the status and the
+exhaustiveness of the flow behind it. `owner_of` ranks reliable covering flows
+by the strength of their start (exported function or published method, then VMT
+slot or unclassified export, then call target, prologue or section start)
+before distance, so a weak start never wins over a stronger one that covers the
+address. When the strongest covering flow is not reliable, the answer is
+`Insufficient` with its observation, even if a weaker reliable flow covers the
+address. Within the winning strength, the nearest start wins when all agree
+and the answer is `Ambiguous` otherwise. `NotRecovered` names the nearest
+candidate start, which is not checked to reach the address.
 
 ### Measurements
 
@@ -598,3 +721,25 @@ memory and 2.9 MiB cumulative allocations. Package A took 3.4 ms,
 2 000 flows for five rounds with a 32-entry cache keeps retained memory between
 17 and 30 KiB at the end. These caps are initial values to be validated on wider
 corpora, not proven ceilings.
+
+The location probe prints the answers for a list of hexadecimal addresses, one
+session per chunk, and counts the work of batches against single queries:
+
+```sh
+cargo run --release --example locate_probe -- query FILE ADDRESSES 200
+cargo run --release --example locate_probe -- bench FILE ADDRESSES
+```
+
+The cost of a location query is the construction of its candidate flows, not
+the re-decoding. On the Inno Setup 6.4.3 compiler DLL, 250 random code addresses
+cost 10.3 M work units and 735 flow builds as one batch, against 14.1 M and 853
+builds as single queries sharing one cache, with the same 1 274 re-decoded
+instructions. With the default limits, single queries of 1 000 addresses in one
+session answer `Budget` for 861 of them. A candidate start that falls in data
+inside the code section can cost millions of units by itself (one flow of that
+DLL costs 6.6 M), so a consumer that locates many addresses must split them over
+sessions, as for full sweeps. With every candidate flow already in the cache, a
+single query costs 64 work units per re-decoded instruction plus 66 to 160
+units for the plan and the cache lookups (194 to 2 690 units in all on the
+synthetic image of the tests) and 632 cumulative bytes of the parent budget for
+its working memory and answer.

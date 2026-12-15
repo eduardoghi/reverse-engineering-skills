@@ -1033,6 +1033,40 @@ fn single_flow_limit_is_applied_during_construction() {
 }
 
 #[test]
+fn cached_flow_and_budget_are_borrowed_independently() {
+    let data = image(&[0x90, 0xc3]);
+    let (view, _exports, imports, _classes, index) = indexes(&data);
+    let mut parent = Budget::default();
+    let limits = CfgLimits::for_budget(&parent, TEXT_RAW as u64);
+    let mut budget = CfgBudget::new(&mut parent, limits);
+    let mut cache = FlowCache::new();
+    let start = Va(BASE + u64::from(TEXT_RVA));
+    let flow = cache
+        .get(
+            &view,
+            &index,
+            &imports,
+            start,
+            FlowOptions::default(),
+            &mut budget,
+        )
+        .unwrap();
+    // The flow is still held while the budget is read and charged again.
+    let work = budget.session_work();
+    let _ = budget.build_flow(
+        &view,
+        &index,
+        &imports,
+        start,
+        FlowOptions::default(),
+        BuildKind::InitialDecode,
+    );
+    assert!(budget.session_work() > work);
+    assert_eq!(flow.status, FlowStatus::Complete);
+    assert_eq!(flow.block_starts(), &[TEXT_RVA]);
+}
+
+#[test]
 fn cache_hit_and_clear_release_live_memory_not_work() {
     let data = image(&[0x90, 0xc3]);
     let (view, _exports, imports, _classes, index) = indexes(&data);
