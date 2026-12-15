@@ -2141,14 +2141,14 @@ fn locate_answers_inside_handlers_tables_and_their_data() {
             ..
         }
     ));
-    // The stub is code that no modeled transfer of the function reaches. It
-    // is absent from the examined flows, which is not a proof of data.
-    assert!(
-        matches!(decoded[7], DecodedAt::Absent { .. }),
-        "{:?}",
-        decoded[7]
-    );
-    assert!(matches!(decoded[8], DecodedAt::Absent { .. }));
+    // Only the RTL enters the stub, so no flow explores it and no answer
+    // claims its absence.
+    for answer in &decoded[7..] {
+        assert!(
+            matches!(answer, DecodedAt::NotRecovered { candidates } if *candidates > 0),
+            "{answer:?}"
+        );
+    }
     for (answer, owner) in decoded.iter().zip(&owners).take(7) {
         assert_eq!(start_of(answer), Some(TEXT_RVA));
         assert!(

@@ -40,15 +40,17 @@
 //!
 //! A negative answer is about the examined flows only. `DecodedAt::Absent`
 //! needs every candidate to be reliable and exhaustive and none of them to
-//! leave the address in the gap after a call that does not return or at an
-//! unreached finally continuation. Even then it does not prove that the
-//! address is data, that a function whose start is not a candidate does not
-//! hold it, or that it is dead, and `owner_of` never names an owner from it.
+//! leave the address in code it knows of but does not explore, the gap after
+//! a call that does not return, an unreached finally continuation or the
+//! stub of a recognized frame, which only the RTL enters. Even then it does
+//! not prove that the address is data, that a function whose start is not a
+//! candidate does not hold it, or that it is dead, and `owner_of` never names
+//! an owner from it.
 
 use std::mem::size_of;
 
 use crate::cfg::{
-    BLOCK_NORETURN_CALL, BasicBlock, CfgBudget, CfgError, CfgResource, DataKind,
+    BLOCK_NORETURN_CALL, BasicBlock, CfgBudget, CfgError, CfgResource, DataKind, ExceptionFrame,
     FRAME_CONT_UNREACHED, Flow, FlowCache, FlowKey, FlowOptions, FlowStatus, InstructionAt,
     PartialReason, RedecodeKind, UnresolvedReason, WorkKind,
 };
@@ -242,8 +244,8 @@ pub enum DecodedAt {
     },
     /// No candidate flow covers the address, every one is reliable and
     /// exhaustive, and in none of them the address lies after a call that
-    /// does not return or at an unreached finally continuation. `via` is the
-    /// nearest candidate. It is an answer about the examined flows only. It
+    /// does not return, at an unreached finally continuation or in the stub of
+    /// a recognized frame. `via` is the nearest candidate. It is an answer about the examined flows only. It
     /// does not prove that the address is data, that a function whose start
     /// is not a candidate does not hold it, or that the address is dead.
     Absent { via: Via },
@@ -313,8 +315,9 @@ enum Fact {
     Pending,
     Covered(Coverage),
     NotCovered,
-    /// Not covered, in the gap after a call that does not return or at an
-    /// unreached finally continuation, which the flow does not explore.
+    /// Not covered, in code the flow knows of but does not explore, the gap
+    /// after a call that does not return, an unreached finally continuation
+    /// or the stub of a recognized frame.
     Unreached,
     Exhausted(CfgResource),
 }
@@ -1063,11 +1066,24 @@ fn outside_blocks(flow: &Flow, base: u64, rva: u32) -> Fact {
     }
     let gap = previous.map_or(0, |block| block.start_rva + u32::from(block.len));
     if flow.exception_frames.iter().any(|frame| {
-        frame.flags & FRAME_CONT_UNREACHED != 0 && gap <= frame.cont_rva && frame.cont_rva <= rva
+        (frame.flags & FRAME_CONT_UNREACHED != 0 && gap <= frame.cont_rva && frame.cont_rva <= rva)
+            || (frame.handler_rva..stub_end(frame)).contains(&rva)
     }) {
         return Fact::Unreached;
     }
     Fact::NotCovered
+}
+
+/// End of the stub of a frame, `jmp` to the RTL handler and, for a finally
+/// frame, the `jmp` back to its body. The body of an except or safecall frame
+/// and the `on` table follow the stub. A finally stub holds two jumps of at
+/// most five bytes each.
+fn stub_end(frame: &ExceptionFrame) -> u32 {
+    if frame.body_rva > frame.handler_rva {
+        frame.body_rva
+    } else {
+        frame.handler_rva.saturating_add(10)
+    }
 }
 
 /// Quotas whose state depends on the work done before a flow was built.
