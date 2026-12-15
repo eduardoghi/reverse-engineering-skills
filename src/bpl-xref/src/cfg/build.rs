@@ -134,6 +134,53 @@ enum Failure {
     Crosses,
 }
 
+/// Heap bound of one node of a standard library B-tree with keys `K` and
+/// values `V`. A leaf holds a parent pointer, its index in the parent, its
+/// length and up to 11 keys and 11 values. An internal node adds 12 child
+/// pointers. The layout is not public, so `btree_bounds_cover_the_heap`
+/// checks this bound against the allocator.
+const fn btree_node_bytes<K, V>() -> u64 {
+    let pointer = size_of::<usize>();
+    let align = max_usize(
+        align_of::<usize>(),
+        max_usize(align_of::<K>(), align_of::<V>()),
+    );
+    let leaf =
+        (pointer + 2 + 2 + 11 * size_of::<K>() + 11 * size_of::<V>()).next_multiple_of(align);
+    (leaf + 12 * pointer) as u64
+}
+
+const fn max_usize(a: usize, b: usize) -> usize {
+    if a > b { a } else { b }
+}
+
+/// Charge per entry of a B-tree. Every node except the root holds at least
+/// 5 entries after any insertion or removal, so a tree of `n` entries has
+/// at most `1 + (n - 1) / 5` nodes. A fifth of a node per entry, plus the
+/// root charged once while the tree exists, covers it at every allocation.
+const fn btree_entry_bytes<K, V>() -> u64 {
+    btree_node_bytes::<K, V>().div_ceil(5)
+}
+
+/// Decoded instructions, by start.
+const TEMP_INSTRUCTION_BYTES: u64 = btree_entry_bytes::<u32, Decoded>();
+/// Pending addresses, and leaders and rejected candidates.
+const QUEUE_BYTES: u64 = btree_entry_bytes::<u32, ()>();
+const TEMP_LEADER_BYTES: u64 = btree_entry_bytes::<u32, ()>();
+const REJECTED_BYTES: u64 = btree_entry_bytes::<u32, ()>();
+const FAILED_BYTES: u64 = btree_entry_bytes::<u32, Failure>();
+/// Roots of the decoded, failed, rejected and pending trees, charged before
+/// the first entry and kept until the trees are dropped.
+const FLOW_TREE_BYTES: u64 = btree_node_bytes::<u32, Decoded>()
+    + btree_node_bytes::<u32, Failure>()
+    + 2 * btree_node_bytes::<u32, ()>();
+/// Root of the leader tree of `finish`.
+const LEADER_TREE_BYTES: u64 = btree_node_bytes::<u32, ()>();
+/// Index arrays of overlap resolution (key, record, three flags, cover and
+/// stack).
+const RESOLVE_TEMP_PER_CANDIDATE: u64 =
+    (3 * size_of::<u32>() + size_of::<Decoded>() + 3 * size_of::<bool>()) as u64;
+
 struct Builder<'a, 'b, 'c> {
     image: &'a PeView<'a>,
     index: &'a CodeIndex<'a>,
@@ -210,6 +257,10 @@ pub(crate) fn build_flow_accounted<'a, 'b, 'c>(
     budget.reset_flow_work();
     let mut builder = Builder::new(image, index, imports, options, start_rva.0, end_rva, budget);
     builder.span_limited = span_end <= section_end;
+    if let Err(stop) = builder.temp_reserve(FLOW_TREE_BYTES) {
+        builder.stop(stop);
+        return Ok(builder.finish(key));
+    }
     builder.enqueue(start_rva.0);
     let factory = match builder.budget.take_factory() {
         Ok(factory) => factory,
@@ -290,6 +341,7 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
         }
     }
 
+    #[cfg_attr(test, track_caller)]
     fn temp_reserve(&mut self, bytes: u64) -> Result<(), CfgStop> {
         self.budget.reserve_temp(bytes)?;
         self.temp_bytes = self.temp_bytes.saturating_add(bytes);
@@ -779,10 +831,11 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
         let mut leaders: BTreeSet<u32> = BTreeSet::new();
         let mut leaders_bytes = 0u64;
         let mut leader_failure = None;
-        match reserve_temp_accounted(self.budget, &mut self.temp_bytes, TEMP_LEADER_BYTES) {
+        let first_leader = LEADER_TREE_BYTES + TEMP_LEADER_BYTES;
+        match reserve_temp_accounted(self.budget, &mut self.temp_bytes, first_leader) {
             Ok(()) => {
                 leaders.insert(self.start_rva);
-                leaders_bytes += TEMP_LEADER_BYTES;
+                leaders_bytes += first_leader;
             }
             Err(stop) => leader_failure = Some(resource_reason(stop)),
         }
@@ -1670,6 +1723,7 @@ fn resource_reason(stop: CfgStop) -> PartialReason {
     PartialReason::Resource(stop.resource())
 }
 
+#[cfg_attr(test, track_caller)]
 fn reserve_temp_accounted(
     budget: &mut CfgBudget<'_>,
     temp_bytes: &mut u64,
@@ -1680,36 +1734,40 @@ fn reserve_temp_accounted(
     Ok(())
 }
 
-/// Charges the capacity growth of `vec` before the push. Only the added
-/// capacity is charged, so the old buffer that coexists with the new one
-/// during the reallocation is not counted here. The per-instruction
-/// estimates and the finish reserve cover that transient (see the README).
+/// Charges the capacity growth of `vec` before the push. While the buffer
+/// grows, the old and the new buffer are both live, so the old capacity is
+/// charged too until the push returns.
+#[cfg_attr(test, track_caller)]
 fn push_accounted<T>(
     vec: &mut Vec<T>,
     value: T,
     budget: &mut CfgBudget<'_>,
     temp_bytes: &mut u64,
 ) -> Result<(), CfgStop> {
-    let extra = if vec.len() == vec.capacity() {
-        let current = vec.capacity();
-        let min_cap = if size_of::<T>() == 1 {
-            8
-        } else if size_of::<T>() <= 1024 {
-            4
-        } else {
-            1
-        };
-        let new_cap = current.max(min_cap).saturating_mul(2).max(current + 1);
-        let new_cap = if current == 0 { min_cap } else { new_cap };
-        new_cap.saturating_sub(current) as u64 * size_of::<T>() as u64
-    } else {
-        0
-    };
-    if extra > 0 {
-        budget.reserve_temp(extra)?;
-        *temp_bytes = temp_bytes.saturating_add(extra);
+    if vec.len() < vec.capacity() {
+        vec.push(value);
+        return Ok(());
     }
+    let current = vec.capacity();
+    let min_cap = if size_of::<T>() == 1 {
+        8
+    } else if size_of::<T>() <= 1024 {
+        4
+    } else {
+        1
+    };
+    let new_cap = if current == 0 {
+        min_cap
+    } else {
+        current.saturating_mul(2).max(current + 1)
+    };
+    let extra = new_cap.saturating_sub(current) as u64 * size_of::<T>() as u64;
+    let old = current as u64 * size_of::<T>() as u64;
+    budget.reserve_temp(extra.saturating_add(old))?;
     vec.push(value);
+    budget.release_temp(old);
+    *temp_bytes = temp_bytes.saturating_add(extra);
+    debug_assert!(vec.capacity() as u64 * size_of::<T>() as u64 <= old + extra);
     Ok(())
 }
 
@@ -1990,6 +2048,100 @@ fn classify_direct(image: &PeView<'_>, rva: Rva, target_va: u32) -> (Option<u32>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Checks `btree_node_bytes` and `btree_entry_bytes` with the counting
+    /// allocator. One root per tree and one entry charge per live entry cover
+    /// every node allocation, for ascending, descending and scattered
+    /// insertions followed by removals from both ends and the middle.
+    fn check_btree_bound<V: Copy>(value: V) {
+        let root = btree_node_bytes::<u32, V>() as i64;
+        let entry = btree_entry_bytes::<u32, V>() as i64;
+        for order in 0..3u32 {
+            let count = 3000u32;
+            crate::test_alloc::start();
+            crate::test_alloc::charge(root);
+            let mut map = BTreeMap::new();
+            for step in 0..count {
+                let key = match order {
+                    0 => step,
+                    1 => count - step,
+                    _ => step.wrapping_mul(7919) % (count * 3),
+                };
+                if let std::collections::btree_map::Entry::Vacant(slot) = map.entry(key) {
+                    crate::test_alloc::charge(entry);
+                    slot.insert(value);
+                }
+            }
+            let mut turn = 0u32;
+            while !map.is_empty() {
+                let removed = match turn % 3 {
+                    0 => map.pop_first().is_some(),
+                    1 => map.pop_last().is_some(),
+                    _ => {
+                        let middle = *map.keys().nth(map.len() / 2).unwrap();
+                        map.remove(&middle).is_some()
+                    }
+                };
+                assert!(removed);
+                crate::test_alloc::charge(-entry);
+                turn += 1;
+                // Refill now and then, so nodes split again after merges.
+                if turn.is_multiple_of(50) {
+                    for key in turn * 1000..turn * 1000 + 20 {
+                        crate::test_alloc::charge(entry);
+                        map.insert(key, value);
+                    }
+                }
+            }
+            drop(map);
+            let report = crate::test_alloc::stop();
+            crate::test_alloc::charge(-root);
+            assert!(report.events > 0);
+            assert!(
+                report.worst_excess <= 0,
+                "order {order}: {report:?}, node bound {root}, entry {entry}"
+            );
+        }
+    }
+
+    /// The README quotes these values for 64-bit targets.
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn estimates_follow_the_layouts() {
+        assert_eq!(size_of::<Decoded>(), 16);
+        assert_eq!(TEMP_INSTRUCTION_BYTES, 66);
+        assert_eq!(QUEUE_BYTES, 31);
+        assert_eq!(FAILED_BYTES, 34);
+        assert_eq!(FLOW_TREE_BYTES, 800);
+        assert_eq!(RESOLVE_TEMP_PER_CANDIDATE, 31);
+    }
+
+    #[test]
+    fn btree_bounds_cover_the_heap() {
+        check_btree_bound(());
+        check_btree_bound(Failure::Invalid);
+        check_btree_bound(Decoded {
+            len: 1,
+            flow: FlowControl::Next,
+            condition: ConditionCode::None,
+            target: None,
+            issue: None,
+            call: CallClass::None,
+            table_index: Register::None,
+            mark: rtl::Mark::None,
+        });
+        // A set has the layout of a map with unit values.
+        crate::test_alloc::start();
+        crate::test_alloc::charge(btree_node_bytes::<u32, ()>() as i64);
+        let mut set = BTreeSet::new();
+        for key in 0..2000u32 {
+            crate::test_alloc::charge(btree_entry_bytes::<u32, ()>() as i64);
+            set.insert(key.wrapping_mul(7919));
+        }
+        drop(set);
+        let report = crate::test_alloc::stop();
+        assert!(report.worst_excess <= 0, "{report:?}");
+    }
     use crate::{Budget, ClassIndex, ExportTable, ImportTable};
     use exceptions::FrameSet;
 

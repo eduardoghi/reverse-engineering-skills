@@ -471,6 +471,8 @@ impl<'a> CfgBudget<'a> {
         let bytes = bytes.min(shared.session_bytes);
         shared.session_bytes -= bytes;
         shared.live_bytes = shared.live_bytes.saturating_sub(bytes);
+        #[cfg(test)]
+        crate::test_alloc::charge(-(bytes as i64));
     }
 
     /// Charges construction work before `finish`, keeping the finish reserve
@@ -579,6 +581,7 @@ impl<'a> CfgBudget<'a> {
         Ok(())
     }
 
+    #[cfg_attr(test, track_caller)]
     pub(crate) fn reserve_temp(&mut self, bytes: u64) -> Result<(), CfgStop> {
         if bytes > u64::from(u32::MAX) {
             return Err(CfgStop::Resource(CfgResource::TempMemory));
@@ -601,10 +604,13 @@ impl<'a> CfgBudget<'a> {
         let bytes = bytes.min(shared.temp_bytes);
         shared.temp_bytes -= bytes;
         shared.live_bytes = shared.live_bytes.saturating_sub(bytes);
+        #[cfg(test)]
+        crate::test_alloc::charge(-(bytes as i64));
     }
 
     /// Reserve memory whose lifetime outlives construction. It is capped by
     /// the retained-memory limit and by the total live-memory limit.
+    #[cfg_attr(test, track_caller)]
     pub(crate) fn reserve_retained(&mut self, bytes: u64) -> Result<(), CfgStop> {
         if bytes > u64::from(u32::MAX) {
             return Err(CfgStop::Resource(CfgResource::RetainedMemory));
@@ -632,6 +638,8 @@ impl<'a> CfgBudget<'a> {
         let bytes = bytes.min(shared.retained_bytes);
         shared.retained_bytes -= bytes;
         shared.live_bytes = shared.live_bytes.saturating_sub(bytes);
+        #[cfg(test)]
+        crate::test_alloc::charge(-(bytes as i64));
     }
 
     /// Move accounted temporary memory to retained memory without charging
@@ -659,6 +667,7 @@ impl<'a> CfgBudget<'a> {
         Ok(())
     }
 
+    #[cfg_attr(test, track_caller)]
     fn reserve_bytes(&mut self, bytes: u64, pool: Pool) -> Result<(), CfgStop> {
         {
             let shared = self.shared.borrow();
@@ -684,6 +693,8 @@ impl<'a> CfgBudget<'a> {
             .saturating_add(shared.retained_bytes)
             .saturating_add(shared.session_bytes);
         Self::touch_live(&mut shared);
+        #[cfg(test)]
+        crate::test_alloc::charge(bytes as i64);
         Ok(())
     }
 }
@@ -698,6 +709,8 @@ impl Drop for CfgBudget<'_> {
         let bytes = shared.session_bytes;
         shared.session_bytes = 0;
         shared.live_bytes = shared.live_bytes.saturating_sub(bytes);
+        #[cfg(test)]
+        crate::test_alloc::charge(-(bytes as i64));
     }
 }
 

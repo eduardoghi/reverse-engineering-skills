@@ -376,15 +376,27 @@ clears it before each instruction, so reuse does not leak data between flows or
 images. Each flow still validates its own image before decoding. Session memory
 stays live until the `CfgBudget` is dropped.
 
-Vector growth is charged as the capacity it adds. During a reallocation the old
-buffer coexists briefly with the new one, and that transient is not charged
-separately. The per-instruction estimates (64 bytes for the decode map, 48 for
-each queue or set entry) and the finish reserve are conservative instead.
-Measured against a counting allocator, the charged peak stayed between 1.5 and
-10 times the real heap peak on calls, indirect calls, chained conditional
-branches and external targets, and retained bytes matched the real allocations
-exactly. The estimates follow the current `RawVec` and B-tree layouts and are not
-a guarantee of the standard library.
+Vector growth is charged as the capacity it adds. While a vector grows, the old
+buffer coexists with the new one, so the old capacity is also charged until the
+push returns. B-tree entries are charged from the node layout of the standard
+library. A node holds up to 11 entries, an internal node adds 12 child pointers,
+and every node except the root keeps at least 5 entries. Each entry is charged a
+fifth of an internal node, and each tree charges one root node before its first
+entry and keeps it until the tree is dropped. On 64-bit targets that is 66
+bytes per decoded instruction, 31 for each queue, leader or rejected entry, and
+800 bytes per flow for the roots of the decode, failed, rejected and pending
+trees. The
+layout is not a guarantee of the standard library, so a unit test checks these
+bounds with a counting allocator. Another one checks, at every allocation and
+reallocation, that the heap requested by construction, the cache, leases and
+the Locator stays within the bytes charged for live memory, on minimal flows,
+long and branching flows, overlapping candidates, calls, jump tables, exception
+frames and Locator batches with evictions, with the four combinations of
+`include_jump_tables` and `include_exceptions`. Sizes are the requested
+layouts, so allocator rounding is outside the budget. The decoder tables that
+iced builds on the first decode are a fixed cost of the process (about 0.36 MB
+and 7 700 allocations), outside every session budget, and the shared counters
+of a `CfgBudget` are allocated by its infallible constructor before any charge.
 
 Decoding reserves construction work and temporary bytes for finishing the
 decoded prefix in both the internal quotas and the remaining parent budget.

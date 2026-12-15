@@ -1,4 +1,7 @@
-#![forbid(unsafe_code)]
+// The counting allocator of the unit tests is the only unsafe code, and it
+// is not compiled outside them.
+#![cfg_attr(not(test), forbid(unsafe_code))]
+#![cfg_attr(test, deny(unsafe_code))]
 
 mod address;
 pub mod cfg;
@@ -14,6 +17,8 @@ mod resources;
 mod rtti;
 mod strings;
 mod symbols;
+#[cfg(test)]
+mod test_alloc;
 mod unicode_printable;
 pub mod x86;
 mod xref;
