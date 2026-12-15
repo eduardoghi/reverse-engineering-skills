@@ -406,8 +406,15 @@ iced builds on the first decode are a fixed cost of the process (about 0.36 MB
 and 7 700 allocations), outside every session budget, and the shared counters
 of a `CfgBudget` are allocated by its infallible constructor before any charge.
 
-Decoding reserves construction work and temporary bytes for finishing the
-decoded prefix in both the internal quotas and the remaining parent budget.
+Decoding keeps aside construction work and temporary bytes for finishing the
+decoded prefix. The bytes are charged as temporary memory while decoding grows,
+so nothing else can take them before `finish`, which then draws on them before
+charging anything more. A flow whose decoding started is therefore never
+emptied by a lack of memory in `finish` (a sweep of the parent memory checks
+it). Work cannot be given back once charged, so the work reserve is only kept
+out of the CFG quotas and out of the parent's remaining work until `finish`
+starts. A refused increase of either reserve stops decoding before the
+instruction that needed it.
 Leader and block collections, edge capacity, reachability arrays and in-place
 normalization are charged before the operation. Normalization compacts blocks,
 edges and calls without changing the ordered block index until all reachability

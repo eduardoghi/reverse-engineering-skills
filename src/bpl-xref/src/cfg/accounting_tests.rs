@@ -529,3 +529,108 @@ fn a_panic_in_a_visitor_returns_the_decoder_to_its_session() {
     let report = test_alloc::stop();
     assert_eq!(report.events, 0, "{report:?}");
 }
+
+#[test]
+fn finish_draws_on_the_held_bytes_without_a_second_charge() {
+    let mut parent = Budget::default();
+    let mut budget = CfgBudget::new(&mut parent, CfgLimits::default());
+    budget.set_finish_reserve(10, 1000).unwrap();
+    assert_eq!(budget.temp_bytes(), 1000);
+    let charged = budget.parent_used_memory();
+    // Raising and lowering the reserve charges and releases only the change.
+    budget.set_finish_reserve(10, 1200).unwrap();
+    assert_eq!(budget.parent_used_memory(), charged + 200);
+    budget.set_finish_reserve(10, 1000).unwrap();
+    assert_eq!(budget.temp_bytes(), 1000);
+    let charged = budget.parent_used_memory();
+    budget.begin_finish();
+    budget.reserve_temp(600).unwrap();
+    assert_eq!(budget.parent_used_memory(), charged);
+    budget.reserve_temp(600).unwrap();
+    assert_eq!(budget.parent_used_memory(), charged + 200);
+    assert_eq!(budget.temp_bytes(), 1200);
+    budget.end_finish();
+    assert_eq!(budget.temp_bytes(), 1200);
+    budget.release_temp(1200);
+    assert_eq!(budget.live_bytes(), 0);
+    assert!(budget.accounting_consistent());
+}
+
+/// Outcome of one build on a parent of `memory` bytes left after the
+/// indexes.
+fn build_on_parent(
+    case: &Case,
+    start: u32,
+    options: FlowOptions,
+    memory: u64,
+) -> (FlowStatus, bool, FlowMetrics) {
+    let mut parent = Budget::default();
+    let indexes = indexes(&case.data, &mut parent);
+    let index = CodeIndex::build(
+        &indexes.view,
+        &indexes.exports,
+        &indexes.imports,
+        &indexes.classes,
+        &mut parent,
+    )
+    .unwrap();
+    let used = parent.used();
+    let mut parent = Budget::new(crate::Limits {
+        memory_bytes: used.memory_bytes + memory,
+        ..crate::Limits::default()
+    });
+    parent.reserve(used.memory_bytes).unwrap();
+    let mut budget = CfgBudget::new(&mut parent, CfgLimits::default());
+    let lease = budget
+        .build_flow(
+            &indexes.view,
+            &index,
+            &indexes.imports,
+            Va(BASE + u64::from(start)),
+            options,
+            BuildKind::InitialDecode,
+        )
+        .unwrap();
+    assert_eq!(budget.temp_bytes(), 0);
+    assert!(budget.accounting_consistent());
+    assert!(budget.parent_used_memory() <= used.memory_bytes + memory);
+    (lease.status, lease.blocks.is_empty(), lease.metrics)
+}
+
+/// Sweeps the parent memory left for the CFG and checks that a flow whose
+/// decoding started is never emptied by `finish`: the bytes held for it
+/// were charged while decoding.
+#[test]
+fn finish_never_runs_out_of_parent_memory_after_decoding() {
+    for (case, step) in [(minimal(), 1), (branches(), 61), (jump_table(16), 7)] {
+        for options in all_options() {
+            let mut previous: Option<u32> = None;
+            for memory in (0..60_000u64).step_by(step) {
+                let (status, empty, metrics) =
+                    build_on_parent(&case, case.starts[0], options, memory);
+                let decoded = metrics.initial_decode_work > 0;
+                let emptied = empty
+                    && matches!(
+                        status,
+                        FlowStatus::Partial(PartialReason::Resource(
+                            CfgResource::ParentMemory
+                                | CfgResource::TempMemory
+                                | CfgResource::LiveMemory
+                        ))
+                    );
+                assert!(
+                    !(decoded && emptied),
+                    "{} {options:?} with {memory} bytes: {status:?} {metrics:?}",
+                    case.name
+                );
+                // More parent memory never yields fewer instructions.
+                let instructions = metrics.instructions;
+                assert!(previous.is_none_or(|previous| instructions >= previous));
+                previous = Some(instructions);
+                if status == FlowStatus::Complete {
+                    break;
+                }
+            }
+        }
+    }
+}

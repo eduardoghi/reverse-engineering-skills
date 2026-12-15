@@ -229,7 +229,11 @@ struct Shared {
     retained_bytes: u64,
     session_bytes: u64,
     reserved_work: u64,
-    reserved_temp: u64,
+    /// Temporary bytes charged for finishing the decoded prefix and not
+    /// yet used. They are part of `temp_bytes`.
+    held_temp: u64,
+    /// `finish` runs, so temporary reservations draw on `held_temp` first.
+    finishing: bool,
     /// A release exceeded the bytes held by its pool or by its builder.
     inconsistent: bool,
     /// The `CfgBudget` was dropped, so nothing is kept for later use.
@@ -410,24 +414,50 @@ impl<'a> CfgBudget<'a> {
     }
 
     pub(crate) fn reset_flow_work(&mut self) {
+        self.end_finish();
         let mut shared = self.shared.borrow_mut();
         shared.flow_work = 0;
         shared.reserved_work = 0;
-        shared.reserved_temp = 0;
     }
 
-    /// Work and temporary bytes kept aside so finishing blocks and edges can
-    /// always run after decoding stops on a quota.
-    pub(crate) fn set_finish_reserve(&mut self, work: u64, temp: u64) {
-        let mut shared = self.shared.borrow_mut();
-        shared.reserved_work = work;
-        shared.reserved_temp = temp;
+    /// Keeps aside the work and temporary bytes that finishing blocks and
+    /// edges needs, so `finish` can always run after decoding stops on a
+    /// quota. The bytes are charged now, as temporary memory held for
+    /// `finish`. Work cannot be given back once charged, so it is only kept
+    /// out of the quotas and of the parent's remaining work. A refused
+    /// increase leaves both reserves unchanged.
+    pub(crate) fn set_finish_reserve(&mut self, work: u64, temp: u64) -> Result<(), CfgStop> {
+        let held = self.shared.borrow().held_temp;
+        if temp > held {
+            self.reserve_temp(temp - held)?;
+            self.shared.borrow_mut().held_temp = temp;
+        } else if temp < held {
+            self.shared.borrow_mut().held_temp = temp;
+            self.release_temp(held - temp);
+        }
+        self.shared.borrow_mut().reserved_work = work;
+        Ok(())
     }
 
-    pub(crate) fn clear_finish_reserve(&mut self) {
+    /// Starts `finish`. The work reserve returns to the quotas, and the held
+    /// bytes serve the temporary reservations of `finish` without a second
+    /// charge.
+    pub(crate) fn begin_finish(&mut self) {
         let mut shared = self.shared.borrow_mut();
         shared.reserved_work = 0;
-        shared.reserved_temp = 0;
+        shared.finishing = true;
+    }
+
+    /// Ends `finish` and releases the held bytes it did not use.
+    pub(crate) fn end_finish(&mut self) {
+        let held = {
+            let mut shared = self.shared.borrow_mut();
+            shared.finishing = false;
+            std::mem::take(&mut shared.held_temp)
+        };
+        if held > 0 {
+            self.release_temp(held);
+        }
     }
 
     fn touch_live(shared: &mut Shared) {
@@ -448,8 +478,7 @@ impl<'a> CfgBudget<'a> {
         if self.parent.remaining_work() < DECODE_WORK.saturating_add(reserve) {
             return Err(CfgStop::Resource(CfgResource::ParentWork));
         }
-        if self.parent.remaining_memory() < shared.reserved_temp.saturating_add(DECODE_TEMP_MARGIN)
-        {
+        if self.parent.remaining_memory() < DECODE_TEMP_MARGIN {
             return Err(CfgStop::Resource(CfgResource::ParentMemory));
         }
         Ok(())
@@ -666,22 +695,38 @@ impl<'a> CfgBudget<'a> {
         Ok(())
     }
 
+    /// Reserves temporary memory. During `finish`, the bytes held for it
+    /// are used first, and only the rest is charged.
     #[cfg_attr(test, track_caller)]
     pub(crate) fn reserve_temp(&mut self, bytes: u64) -> Result<(), CfgStop> {
         if bytes > u64::from(u32::MAX) {
             return Err(CfgStop::Resource(CfgResource::TempMemory));
         }
-        {
+        let held = {
             let shared = self.shared.borrow();
-            let temp_limit = self
-                .limits
-                .temp_live_bytes
-                .saturating_sub(shared.reserved_temp);
-            if bytes > temp_limit.saturating_sub(shared.temp_bytes) {
-                return Err(CfgStop::Resource(CfgResource::TempMemory));
+            if shared.finishing {
+                shared.held_temp.min(bytes)
+            } else {
+                0
             }
+        };
+        let charged = bytes - held;
+        if charged > 0 {
+            {
+                let shared = self.shared.borrow();
+                if charged
+                    > self
+                        .limits
+                        .temp_live_bytes
+                        .saturating_sub(shared.temp_bytes)
+                {
+                    return Err(CfgStop::Resource(CfgResource::TempMemory));
+                }
+            }
+            self.reserve_bytes(charged, Pool::Temp)?;
         }
-        self.reserve_bytes(bytes, Pool::Temp)
+        self.shared.borrow_mut().held_temp -= held;
+        Ok(())
     }
 
     #[cfg_attr(test, track_caller)]

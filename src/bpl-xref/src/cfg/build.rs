@@ -347,11 +347,11 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
         release_temp_accounted(self.budget, &mut self.temp_bytes, bytes);
     }
 
-    fn sync_finish_reserve(&mut self) {
+    fn sync_finish_reserve(&mut self) -> Result<(), CfgStop> {
         self.budget.set_finish_reserve(
             self.finish_work.saturating_add(self.structure_finish.0),
             self.finish_temp.saturating_add(self.structure_finish.1),
-        );
+        )
     }
 
     fn enqueue(&mut self, target: u32) {
@@ -539,11 +539,17 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
             let previous = (self.finish_work, self.finish_temp);
             self.finish_work = self.finish_work.saturating_add(FINISH_WORK_PER_INSTRUCTION);
             self.finish_temp = self.finish_temp.saturating_add(FINISH_TEMP_PER_INSTRUCTION);
-            self.sync_finish_reserve();
+            // Restoring a smaller reserve only releases bytes.
             let restore = |builder: &mut Self| {
                 (builder.finish_work, builder.finish_temp) = previous;
-                builder.sync_finish_reserve();
+                let restored = builder.sync_finish_reserve();
+                debug_assert!(restored.is_ok());
             };
+            if let Err(stop) = self.sync_finish_reserve() {
+                restore(self);
+                self.stop(stop);
+                return;
+            }
             if let Err(stop) = self.budget.ensure_decode_budget(kind) {
                 restore(self);
                 self.stop(stop);
@@ -795,11 +801,12 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
         self.failed = BTreeMap::new();
         self.rejected = BTreeSet::new();
         self.temp_release(self.temp_bytes);
+        self.budget.end_finish();
         flow
     }
 
     fn finish(mut self, key: FlowKey) -> Flow {
-        self.budget.clear_finish_reserve();
+        self.budget.begin_finish();
         let construction_before = self.budget.stats().construction_work;
         let pending_bytes = QUEUE_BYTES.saturating_mul(self.pending.len() as u64);
         self.pending = BTreeSet::new();
@@ -1449,6 +1456,7 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
         self.rejected = BTreeSet::new();
         self.structures = StructureState::default();
         self.temp_release(self.temp_bytes);
+        self.budget.end_finish();
         flow
     }
 
