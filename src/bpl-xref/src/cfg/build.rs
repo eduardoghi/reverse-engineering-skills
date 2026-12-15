@@ -1746,6 +1746,23 @@ fn reserve_temp_accounted(
     Ok(())
 }
 
+/// Bytes of the buffer of `grown`. Tests can add a pretended excess, to
+/// exercise the refusal of its charge.
+fn grown_bytes<T>(grown: &Vec<T>) -> u64 {
+    let bytes = grown.capacity() as u64 * size_of::<T>() as u64;
+    #[cfg(test)]
+    let bytes = bytes + PRETENDED_EXCESS.with(std::cell::Cell::get);
+    bytes
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Capacity excess that `grown_bytes` reports on top of the real one.
+    pub(crate) static PRETENDED_EXCESS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Vectors grown by `push_accounted`, with old and new buffer live.
+    pub(crate) static GROWTHS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 /// Releases `bytes` of the temporary memory that a builder holds, after the
 /// memory they covered was destroyed. More than it holds is an accounting
 /// defect, and only what it holds is released.
@@ -1759,9 +1776,9 @@ fn release_temp_accounted(budget: &mut CfgBudget<'_>, temp_bytes: &mut u64, byte
     *temp_bytes -= released;
 }
 
-/// Charges the capacity growth of `vec` before the push. While the buffer
-/// grows, the old and the new buffer are both live, so the old capacity is
-/// charged too until the push returns.
+/// Charges the capacity growth of `vec` before the push. The elements move to
+/// a new buffer while the old one is still live, so the old capacity is
+/// charged too until it is freed.
 #[cfg_attr(test, track_caller)]
 fn push_accounted<T>(
     vec: &mut Vec<T>,
@@ -1788,24 +1805,33 @@ fn push_accounted<T>(
     };
     let extra = new_cap.saturating_sub(current) as u64 * size_of::<T>() as u64;
     let old = current as u64 * size_of::<T>() as u64;
-    budget.reserve_temp(extra.saturating_add(old))?;
-    if vec.try_reserve_exact(new_cap - vec.len()).is_err() {
-        budget.release_temp(extra.saturating_add(old));
+    let transient = extra.saturating_add(old);
+    budget.reserve_temp(transient)?;
+    // The new buffer is allocated apart from `vec`, so a refusal below only
+    // drops it, and `vec` keeps its buffer untouched.
+    let mut grown: Vec<T> = Vec::new();
+    if grown.try_reserve_exact(new_cap).is_err() {
+        budget.release_temp(transient);
         return Err(CfgStop::Resource(CfgResource::TempMemory));
     }
-    // The allocator may give more than asked. The excess is charged, or the
-    // buffer goes back to its old capacity.
-    let real = vec.capacity() as u64 * size_of::<T>() as u64;
+    // `try_reserve_exact` may give more capacity than asked. The excess is
+    // charged before the buffer is used, or the new buffer is dropped.
+    let real = grown_bytes(&grown);
     let mut added = extra;
-    if real > old + extra {
-        if let Err(stop) = budget.reserve_temp(real - old - extra) {
-            vec.shrink_to(current);
-            budget.release_temp(extra.saturating_add(old));
+    if real > transient {
+        if let Err(stop) = budget.reserve_temp(real - transient) {
+            drop(grown);
+            budget.release_temp(transient);
             return Err(stop);
         }
         added = real - old;
     }
-    vec.push(value);
+    #[cfg(test)]
+    GROWTHS.with(|growths| growths.set(growths.get() + 1));
+    grown.append(vec);
+    grown.push(value);
+    // The old buffer, now empty, is freed before its bytes are released.
+    *vec = grown;
     budget.release_temp(old);
     *temp_bytes = temp_bytes.saturating_add(added);
     Ok(())
@@ -2141,6 +2167,51 @@ mod tests {
                 "order {order}: {report:?}, node bound {root}, entry {entry}"
             );
         }
+    }
+
+    /// A refused charge for the capacity excess of a growing vector drops
+    /// the new buffer, keeps the old one and its elements, and leaves the
+    /// counters as they were. An accepted one charges the excess.
+    #[test]
+    fn a_refused_capacity_excess_keeps_the_old_buffer() {
+        use crate::Budget;
+        let mut parent = Budget::default();
+        let limits = CfgLimits {
+            temp_live_bytes: 64,
+            ..CfgLimits::default()
+        };
+        let mut budget = CfgBudget::new(&mut parent, limits);
+        let mut held = 0u64;
+        let mut vec: Vec<u32> = Vec::new();
+        for value in 0..4 {
+            push_accounted(&mut vec, value, &mut budget, &mut held).unwrap();
+        }
+        assert_eq!((vec.capacity(), held, budget.temp_bytes()), (4, 16, 16));
+        // Growing to 8 needs 16 more bytes and keeps the old 16 live, so 48
+        // fit the 64-byte quota, but a pretended excess of 100 does not.
+        PRETENDED_EXCESS.with(|excess| excess.set(100));
+        crate::test_alloc::start();
+        let refused = push_accounted(&mut vec, 4, &mut budget, &mut held);
+        let report = crate::test_alloc::stop();
+        assert!(matches!(
+            refused,
+            Err(CfgStop::Resource(CfgResource::TempMemory))
+        ));
+        assert_eq!(vec, [0, 1, 2, 3]);
+        assert_eq!((vec.capacity(), held, budget.temp_bytes()), (4, 16, 16));
+        assert!(report.worst_excess <= 0, "{report:?}");
+        assert!(budget.accounting_consistent());
+        // With room for it, the excess is charged with the growth.
+        PRETENDED_EXCESS.with(|excess| excess.set(8));
+        crate::test_alloc::start();
+        push_accounted(&mut vec, 4, &mut budget, &mut held).unwrap();
+        let report = crate::test_alloc::stop();
+        PRETENDED_EXCESS.with(|excess| excess.set(0));
+        assert_eq!(vec, [0, 1, 2, 3, 4]);
+        assert_eq!((vec.capacity(), held, budget.temp_bytes()), (8, 40, 40));
+        assert!(report.worst_excess <= 0, "{report:?}");
+        // The growth allocates a new buffer and never reallocates the old one.
+        assert_eq!(report.reallocs, 0);
     }
 
     /// The README quotes these values for 64-bit targets.

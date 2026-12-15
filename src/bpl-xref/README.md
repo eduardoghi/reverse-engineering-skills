@@ -395,9 +395,11 @@ scratch through a loan that gives it back when dropped, also while unwinding
 from a panic in a consumer's visitor, so the session neither loses it nor
 reserves it again.
 
-Vector growth is charged as the capacity it adds. While a vector grows, the old
-buffer coexists with the new one, so the old capacity is also charged until the
-push returns. B-tree entries are charged from the node layout of the standard
+Vector growth is charged as the capacity it adds. A growing vector moves its
+elements to a new buffer allocated apart, and the old capacity is also charged
+until the old buffer is freed. If the allocator gives more capacity than asked
+and that excess cannot be charged, the new buffer is dropped and the vector
+keeps its old one. B-tree entries are charged from the node layout of the standard
 library. A node holds up to 11 entries, an internal node adds 12 child pointers,
 and every node except the root keeps at least 5 entries. Each entry is charged a
 fifth of an internal node, and each tree charges one root node before its first

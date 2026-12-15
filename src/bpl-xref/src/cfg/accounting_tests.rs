@@ -323,17 +323,16 @@ fn assert_conserved(budget: &CfgBudget<'_>, leases: &[FlowLease], cache: &FlowCa
 #[test]
 fn every_construction_event_is_covered_by_the_charge() {
     warm_up();
-    let mut reallocs = 0;
+    let growths = super::build::GROWTHS.with(std::cell::Cell::get);
     for case in cases() {
         for options in all_options() {
             let report = probe_builds(&case, options);
             assert!(report.peak_real > 0);
-            reallocs += report.reallocs;
             assert_covered(&format!("{} {options:?}", case.name), report);
         }
     }
     // Vector growth, with the old and the new buffer live, was exercised.
-    assert!(reallocs > 0);
+    assert!(super::build::GROWTHS.with(std::cell::Cell::get) > growths);
 }
 
 /// Exported functions of increasing size with branches over one `nop`, more
