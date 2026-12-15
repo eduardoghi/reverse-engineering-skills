@@ -8,13 +8,15 @@
 //!
 //! Only file-backed code reaches the flows. Every other address, and an
 //! address of the executable extent that metadata proves to be data, is
-//! answered by `place` without building a flow. For code, the candidates are at most
-//! [`MAX_CANDIDATES`] index starts at or before the address, in the same
-//! section and less than `FlowOptions::LOCATE.max_span` bytes before it. Each
-//! candidate flow is built with `FlowOptions::LOCATE`, and the block that
-//! covers the address is decoded again under the CFG budget. Every candidate
-//! is examined, so the answer for an address depends only on the address,
-//! never on the cache, on the order of a batch or on the other addresses of a
+//! answered by `place` without building a flow. For code, the candidates are
+//! at most [`MAX_CANDIDATES`] index starts at or before the address, in the
+//! same section and less than `FlowOptions::LOCATE.max_span` bytes before it.
+//! Each candidate flow is built with `FlowOptions::LOCATE`, which recovers
+//! exception handlers and jump tables, and the block that covers the address
+//! is decoded again under the CFG budget. An address in the table data that a
+//! flow recognized is covered as data by that flow. Every candidate is
+//! examined, so the answer for an address depends only on the address, never
+//! on the cache, on the order of a batch or on the other addresses of a
 //! batch. A batch shares flows and block walks between addresses and so only
 //! reduces work. When a quota stops any part of the work for an address, the
 //! answer is `Budget` for that address and never another interpretation. The
@@ -28,19 +30,30 @@
 //! flow work, single-flow memory, recovery rounds or exception nesting) is
 //! reliable only when its start has strong metadata (an exported function
 //! name or a published method). A flow with an invalid instruction or a
-//! structural conflict, in its status or in any of its unresolved references,
-//! is never reliable alone. A flow stopped by a
-//! quota shared with the rest of the session (session or parent work, parent,
-//! temporary, retained or live memory, or the re-decode quota) depends on the
-//! work done before it, so it turns the answer into `Budget`. Strong metadata
-//! at the start does not make every boundary of a flow reliable. The status
-//! and the references of the flow decide.
+//! structural conflict, in its status or in any of its unresolved
+//! references, is never reliable alone. A flow stopped by a quota shared with
+//! the rest of the session (session or parent work, parent, temporary,
+//! retained or live memory, or the re-decode quota) depends on the work done
+//! before it, so it turns the answer into `Budget`. Strong metadata at the
+//! start does not make every boundary of a flow reliable. The status and the
+//! references of the flow decide.
+//!
+//! A negative answer is about the examined flows only. `DecodedAt::Absent`
+//! needs the candidates to be every index start of the section within the
+//! span, every candidate to be reliable and exhaustive and none of them to
+//! leave the address in code it knows of but does not explore, the gap after
+//! a call that does not return, an unreached finally continuation or the
+//! stub of a recognized frame, which only the RTL enters. Even then it does
+//! not prove that the address is data, that a function whose start is not a
+//! candidate does not hold it, or that it is dead, and `owner_of` never names
+//! an owner from it.
 
 use std::mem::size_of;
 
 use crate::cfg::{
-    BasicBlock, CfgBudget, CfgError, CfgResource, Flow, FlowCache, FlowKey, FlowOptions,
-    FlowStatus, InstructionAt, PartialReason, RedecodeKind, UnresolvedReason, WorkKind,
+    BLOCK_NORETURN_CALL, BasicBlock, CfgBudget, CfgError, CfgResource, DataKind, ExceptionFrame,
+    FRAME_CONT_UNREACHED, Flow, FlowCache, FlowKey, FlowOptions, FlowStatus, InstructionAt,
+    PartialReason, RedecodeKind, UnresolvedReason, WorkKind, search_work,
 };
 use crate::code_index::{CodeIndex, ExportFunction, FunctionStart, StartEvidence};
 use crate::rtti::ClassEntry;
@@ -60,7 +73,8 @@ const PLAN_WORK: u64 = 16;
 /// VMTs and import slots), prepaid twice per address of a batch, once to plan
 /// it and once to answer it from its place alone.
 const PLACE_WORK: u64 = 16;
-/// Finding the block of one address in a flow.
+/// Least work of finding the block of one address in a flow, before the
+/// binary search over its blocks counts.
 const MEMBER_WORK: u64 = 4;
 
 /// Where an address lies in the image, without building any flow.
@@ -189,6 +203,10 @@ pub enum Coverage {
     /// The address lies inside the instruction of the flow that starts at
     /// `start`.
     Inside { start: Va, len: u8 },
+    /// The address lies in table data that the flow recognized, a jump table,
+    /// the index table of a two-level jump table or an `on` table, which
+    /// starts at `start` and has `len` bytes.
+    Data { start: Va, len: u32, kind: DataKind },
 }
 
 /// One flow that covers an address, and how.
@@ -217,18 +235,31 @@ pub enum DecodedAt {
     /// The address lies inside an instruction of a reliable flow, and no
     /// candidate flow disagrees.
     Inside { start: Va, len: u8, via: Via },
-    /// No candidate flow covers the address, and every one is reliable and
-    /// exhaustive. This is never produced while no flow is exhaustive, and
-    /// even then it would not prove that the address is data or that no other
-    /// function holds it.
+    /// The address lies in table data recognized by a reliable flow, and no
+    /// candidate flow disagrees. It is data for that flow only, not a proof
+    /// like `Place::KnownData`.
+    Data {
+        start: Va,
+        len: u32,
+        kind: DataKind,
+        via: Via,
+    },
+    /// No candidate flow covers the address, every one is reliable and
+    /// exhaustive, and in none of them the address lies after a call that
+    /// does not return, at an unreached finally continuation or in the stub of
+    /// a recognized frame. No index start of the section within the span was
+    /// left out of the candidates. `via` is the nearest candidate. It is an answer about the examined flows only. It
+    /// does not prove that the address is data, that a function whose start
+    /// is not a candidate does not hold it, or that the address is dead.
     Absent { via: Via },
-    /// No candidate flow covers the address. `candidates` is the number of
-    /// starts examined, zero when no start precedes the address within the
-    /// span of its section.
+    /// No candidate flow covers the address, and the candidates do not
+    /// allow `Absent`. `candidates` is the number of starts examined, zero
+    /// when no start precedes the address within the span of its section.
     NotRecovered { candidates: u8 },
     /// Only flows that are not reliable cover the address, and they agree.
     Insufficient(Observation),
-    /// Two candidate flows disagree about the instruction at the address.
+    /// Two candidate flows disagree about the instruction at the address, or
+    /// one holds it as table data and another as an instruction.
     Conflict {
         first: Observation,
         second: Observation,
@@ -242,13 +273,14 @@ pub enum DecodedAt {
 /// The function that holds an address.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Owner {
-    /// A reliable flow covers the address. Among reliable covering flows, the
-    /// strongest evidence wins before distance, so a weak start never beats
-    /// a stronger one that covers the address. Within the winning strength,
-    /// the nearest start wins when all agree.
+    /// A reliable flow covers the address with an instruction or with table
+    /// data it recognized. Among reliable covering flows, the strongest
+    /// evidence wins before distance, so a weak start never beats a stronger
+    /// one that covers the address. Within the winning strength, the nearest
+    /// start wins when all agree.
     Verified { via: Via },
     /// Two reliable flows of the winning strength cover the address and
-    /// disagree about its instruction.
+    /// disagree about its instruction or about whether it is table data.
     Ambiguous {
         first: Observation,
         second: Observation,
@@ -256,8 +288,9 @@ pub enum Owner {
     /// Only flows that are not reliable cover the address. The nearest one is
     /// given.
     Insufficient(Observation),
-    /// No candidate flow covers the address. `nearest` is the nearest
-    /// candidate start, not checked to reach the address.
+    /// No candidate flow covers the address, even when every candidate is
+    /// exhaustive. `nearest` is the nearest candidate start, not checked to
+    /// reach the address.
     NotRecovered { nearest: Option<FunctionStart> },
     /// A quota stopped the work for the address.
     Budget(Exhaustion),
@@ -285,6 +318,10 @@ enum Fact {
     Pending,
     Covered(Coverage),
     NotCovered,
+    /// Not covered, in code the flow knows of but does not explore, the gap
+    /// after a call that does not return, an unreached finally continuation
+    /// or the stub of a recognized frame.
+    Unreached,
     Exhausted(CfgResource),
 }
 
@@ -316,6 +353,9 @@ struct Planned {
     place: Place,
     refused: Option<Exhaustion>,
     count: u8,
+    /// Another index start of the section lies within the span before the
+    /// candidates, so the window left a possible owner out.
+    cut: bool,
     seen: [Seen; MAX_CANDIDATES],
 }
 
@@ -655,7 +695,9 @@ impl<'a> Locator<'a> {
     }
 
     /// Candidate start positions of a code address, nearest first.
-    fn candidates(&self, va: Va, section: usize) -> ([u32; MAX_CANDIDATES], u8) {
+    /// The nearest index starts at or before `va` in its section and within
+    /// the span, and whether a farther one that qualifies was left out.
+    fn candidates(&self, va: Va, section: usize) -> ([u32; MAX_CANDIDATES], u8, bool) {
         let starts = self.index.starts();
         let span = u64::from(FlowOptions::LOCATE.max_span);
         let section_start = self
@@ -667,25 +709,30 @@ impl<'a> Locator<'a> {
         let mut positions = [0u32; MAX_CANDIDATES];
         let mut count = 0u8;
         let end = starts.partition_point(|start| start.va <= va);
-        for position in (0..end).rev().take(MAX_CANDIDATES) {
+        let fits = |position: usize| {
             let start = starts[position].va;
-            if start < section_start || va.0 - start.0 >= span {
+            start >= section_start && va.0 - start.0 < span
+        };
+        for position in (0..end).rev().take(MAX_CANDIDATES) {
+            if !fits(position) {
                 break;
             }
             positions[usize::from(count)] = position as u32;
             count += 1;
         }
-        (positions, count)
+        let cut = usize::from(count) == MAX_CANDIDATES
+            && end.checked_sub(MAX_CANDIDATES + 1).is_some_and(fits);
+        (positions, count, cut)
     }
 
     /// Charges the answers to the parent, reserves the working memory of the
     /// batch, observes every address and answers each one while the
     /// reservations hold. Memory per requested address covers only its order
     /// and slot. Planning memory is reserved per distinct address, so a batch
-    /// of repeated addresses plans each one once. Every working buffer is dropped before the
-    /// reservation is released. When the reservation or the sorting work does
-    /// not fit, each address is answered from its place alone, with the
-    /// placement work already paid.
+    /// of repeated addresses plans each one once. Every working buffer is
+    /// dropped before the reservation is released. When the reservation or
+    /// the sorting work does not fit, each address is answered from its place
+    /// alone, with the placement work already paid.
     fn answer_many<T>(
         &self,
         cache: &mut FlowCache,
@@ -770,6 +817,7 @@ impl<'a> Locator<'a> {
                     place: Place::OutsideImage,
                     refused: None,
                     count: 0,
+                    cut: false,
                     seen: [unseen(); MAX_CANDIDATES],
                 });
             }
@@ -797,7 +845,7 @@ impl<'a> Locator<'a> {
             let Place::Code { section, .. } = item.place else {
                 continue;
             };
-            let (positions, count) = self.candidates(item.va, section);
+            let (positions, count, cut) = self.candidates(item.va, section);
             let new = positions[..usize::from(count)]
                 .iter()
                 .filter(|&&position| highest.is_none_or(|highest| position > highest))
@@ -808,6 +856,7 @@ impl<'a> Locator<'a> {
             }
             distinct += new;
             item.count = count;
+            item.cut = cut;
             for (slot, &position) in positions[..usize::from(count)].iter().enumerate() {
                 highest = Some(highest.map_or(position, |highest| highest.max(position)));
                 item.seen[slot].start = self.index.starts()[position as usize];
@@ -867,11 +916,19 @@ impl<'a> Locator<'a> {
             FlowOptions::LOCATE,
             budget,
         )?;
+        // The reliability, the exhaustiveness and the block search of every
+        // member are paid before any of them runs.
+        let work = (flow.unresolved.len() as u64)
+            .saturating_add(flow.exhaustive_work())
+            .saturating_add((members.len() as u64).saturating_mul(member_work(flow)));
+        let charged = budget
+            .charge_work(work, WorkKind::Query)
+            .map_err(|stop| stop.resource());
         let via = Via {
             flow: flow.key,
             evidence: start.evidence,
             status: flow.status,
-            exhaustive: flow.exhaustive(),
+            exhaustive: charged.is_ok() && flow.exhaustive(),
         };
         let record = |planned: &mut [Planned], member: &Member, reliability, fact| {
             let seen = &mut planned[member.planned as usize].seen[usize::from(member.slot)];
@@ -879,13 +936,7 @@ impl<'a> Locator<'a> {
             seen.reliability = reliability;
             seen.fact = fact;
         };
-        let work = (flow.unresolved.len() as u64)
-            .saturating_add((members.len() as u64).saturating_mul(MEMBER_WORK));
-        let reliability = match budget
-            .charge_work(work, WorkKind::Query)
-            .map_err(|stop| stop.resource())
-            .and_then(|()| flow_reliability(flow, start.evidence))
-        {
+        let reliability = match charged.and_then(|()| flow_reliability(flow, start.evidence)) {
             Ok(reliability) => reliability,
             Err(resource) => {
                 for member in members {
@@ -903,8 +954,16 @@ impl<'a> Locator<'a> {
         let mut at = 0usize;
         while at < members.len() {
             let va = planned[members[at].planned as usize].va;
-            let Some(block) = flow.block_at(Rva((va.0 - base) as u32)).copied() else {
-                record(planned, &members[at], reliability, Fact::NotCovered);
+            let rva = (va.0 - base) as u32;
+            let Some(block) = flow.block_at(Rva(rva)).copied() else {
+                let fact = match budget
+                    .charge_work(outside_work(flow), WorkKind::Query)
+                    .map_err(|stop| stop.resource())
+                {
+                    Ok(()) => outside_blocks(flow, base, rva),
+                    Err(resource) => Fact::Exhausted(resource),
+                };
+                record(planned, &members[at], reliability, fact);
                 at += 1;
                 continue;
             };
@@ -992,6 +1051,64 @@ fn sort_work(entries: usize) -> u64 {
 
 fn block_covers(block: &BasicBlock, rva: u32) -> bool {
     rva >= block.start_rva && rva - block.start_rva < u32::from(block.len)
+}
+
+/// Work of finding the block of one address in `flow`, one binary search over
+/// its blocks.
+fn member_work(flow: &Flow) -> u64 {
+    MEMBER_WORK.max(search_work(flow.block_starts().len()))
+}
+
+/// Work of `outside_blocks`, one binary search over the data ranges, one over
+/// the blocks and one pass over the exception frames.
+fn outside_work(flow: &Flow) -> u64 {
+    search_work(flow.data_ranges.len())
+        .saturating_add(search_work(flow.block_starts().len()))
+        .saturating_add(flow.exception_frames.len() as u64)
+}
+
+/// What `flow` says about an address that no block of it covers.
+fn outside_blocks(flow: &Flow, base: u64, rva: u32) -> Fact {
+    let ranges = &flow.data_ranges;
+    let at = ranges.partition_point(|range| range.start_rva <= rva);
+    if let Some(range) = at.checked_sub(1).map(|at| ranges[at])
+        && rva - range.start_rva < range.len
+    {
+        return Fact::Covered(Coverage::Data {
+            start: Va(base + u64::from(range.start_rva)),
+            len: range.len,
+            kind: range.kind,
+        });
+    }
+    // The gap that holds the address starts after the last block before it.
+    let starts = flow.block_starts();
+    let previous = starts
+        .partition_point(|&start| start <= rva)
+        .checked_sub(1)
+        .map(|at| flow.blocks[at]);
+    if previous.is_some_and(|block| block.flags & BLOCK_NORETURN_CALL != 0) {
+        return Fact::Unreached;
+    }
+    let gap = previous.map_or(0, |block| block.start_rva + u32::from(block.len));
+    if flow.exception_frames.iter().any(|frame| {
+        (frame.flags & FRAME_CONT_UNREACHED != 0 && gap <= frame.cont_rva && frame.cont_rva <= rva)
+            || (frame.handler_rva..stub_end(frame)).contains(&rva)
+    }) {
+        return Fact::Unreached;
+    }
+    Fact::NotCovered
+}
+
+/// End of the stub of a frame, `jmp` to the RTL handler and, for a finally
+/// frame, the `jmp` back to its body. The body of an except or safecall frame
+/// and the `on` table follow the stub. A finally stub holds two jumps of at
+/// most five bytes each.
+fn stub_end(frame: &ExceptionFrame) -> u32 {
+    if frame.body_rva > frame.handler_rva {
+        frame.body_rva
+    } else {
+        frame.handler_rva.saturating_add(10)
+    }
 }
 
 /// Quotas whose state depends on the work done before a flow was built.
@@ -1109,6 +1226,12 @@ fn decide(planned: &Planned) -> DecodedAt {
                 len,
                 via: seen.via,
             },
+            Coverage::Data { start, len, kind } => DecodedAt::Data {
+                start,
+                len,
+                kind,
+                via: seen.via,
+            },
         };
     }
     if let Some((seen, _)) = covering(planned).next() {
@@ -1116,8 +1239,11 @@ fn decide(planned: &Planned) -> DecodedAt {
     }
     let seen = planned.seen();
     if let Some(nearest) = seen.first().and_then(|seen| seen.via)
+        && !planned.cut
         && seen.iter().all(|seen| {
-            seen.reliability == Reliability::Reliable && seen.via.is_some_and(|via| via.exhaustive)
+            seen.fact == Fact::NotCovered
+                && seen.reliability == Reliability::Reliable
+                && seen.via.is_some_and(|via| via.exhaustive)
         })
     {
         return DecodedAt::Absent { via: nearest };
@@ -1212,6 +1338,7 @@ mod tests {
             },
             refused: None,
             count: seen.len() as u8,
+            cut: false,
             seen: [empty; MAX_CANDIDATES],
         };
         for (slot, &(via, reliability, fact)) in seen.iter().enumerate() {

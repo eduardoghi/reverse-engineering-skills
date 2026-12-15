@@ -4,6 +4,7 @@
 //! images. RTL routines are identified by the byte signatures of Delphi 2009
 //! to 12 placed in `.text`, or by decorated import names behind thunks.
 
+use bpl_xref::cfg::FlowCache;
 use bpl_xref::cfg::{
     BLOCK_DONE_EXCEPT, BLOCK_FINALLY_ENTRY, BLOCK_FINALLY_RETURN, BLOCK_FRAME_OPEN,
     BLOCK_HANDLER_ENTRY, BLOCK_NORETURN_CALL, BLOCK_TRY_FINALLY_EXIT, BasicBlock, BuildKind,
@@ -15,7 +16,8 @@ use bpl_xref::cfg::{
     MAX_FRAME_DEPTH, MAX_ON_ENTRIES, NO_PARENT, OnEntry, PartialReason, UnresolvedEdge,
     UnresolvedReason,
 };
-use bpl_xref::x86::{Decoder, FlowControl, OperandKind};
+use bpl_xref::locate::{Coverage, DecodedAt, Exhaustion, Locator, Owner};
+use bpl_xref::x86::{Decoder, FlowControl, OpAccess, OperandKind, Register};
 use bpl_xref::{Budget, ClassIndex, CodeIndex, ExportTable, ImportTable, PeView, Va};
 
 const BASE: u32 = 0x40_0000;
@@ -470,6 +472,9 @@ fn image(code: &Code, relocations: Option<&[u32]>) -> Vec<u8> {
 
 #[derive(Debug)]
 struct Out {
+    start: u32,
+    exhaustive: bool,
+    call_sites: Vec<u32>,
     status: FlowStatus,
     blocks: Vec<BasicBlock>,
     edges: Vec<Edge>,
@@ -544,7 +549,7 @@ impl Out {
         let starts = self.block_starts();
         assert!(starts.windows(2).all(|pair| pair[0] < pair[1]));
         let mut reachable = std::collections::BTreeSet::new();
-        let mut stack = vec![TEXT_RVA];
+        let mut stack = vec![self.start];
         while let Some(start) = stack.pop() {
             if !reachable.insert(start) {
                 continue;
@@ -696,10 +701,68 @@ impl Out {
                 assert!(!(start < end && range.start_rva < start + len));
             }
         }
+        if self.exhaustive {
+            self.check_exhaustive(view);
+        }
+    }
+
+    /// An exhaustive flow is complete, its only unresolved references are
+    /// calls and jumps to other functions, every frame continuation is an
+    /// edge or marked unreached, and, decoded again here, it holds no trap
+    /// and no write through `fs` outside the opening and stub of a frame.
+    fn check_exhaustive(&self, view: &PeView<'_>) {
+        assert_eq!(self.status, FlowStatus::Complete);
+        assert_eq!((self.metrics.frame_orphans, self.metrics.traps), (0, 0));
+        for edge in &self.unresolved {
+            assert!(
+                edge.reason == UnresolvedReason::TargetFunction
+                    || self.call_sites.contains(&edge.site_rva),
+                "{edge:?}"
+            );
+        }
+        for frame in &self.frames {
+            if frame.kind == FrameKind::Finally && frame.flags & FRAME_CONT_UNREACHED == 0 {
+                assert_eq!(
+                    self.targets(frame.terminal_rva, EDGE_EXC_RETURN),
+                    vec![frame.cont_rva]
+                );
+            }
+        }
+        let base = view.image_base().0;
+        let mut budget = Budget::default();
+        let mut decoder = Decoder::new(view, &mut budget).unwrap();
+        for &(start, _) in &self.instructions {
+            let instruction = decoder
+                .decode(Va(base + u64::from(start)), &mut budget)
+                .unwrap();
+            assert!(
+                !matches!(
+                    instruction.flow,
+                    FlowControl::Interrupt | FlowControl::Exception
+                ),
+                "trap at {start:#x}"
+            );
+            let fs_write = instruction.operands().iter().any(|operand| {
+                matches!(operand.kind, OperandKind::Memory(memory) if memory.segment == Register::FS)
+                    && !matches!(operand.access, OpAccess::Read | OpAccess::CondRead)
+            });
+            if fs_write {
+                assert!(
+                    self.frames
+                        .iter()
+                        .any(|frame| frame.open_rva <= start && start < frame.handler_rva),
+                    "frame link at {start:#x} outside every frame"
+                );
+            }
+        }
     }
 }
 
 fn build_with(data: &[u8], options: FlowOptions, limits: Option<CfgLimits>) -> Out {
+    build_at(data, TEXT_RVA, options, limits)
+}
+
+fn build_at(data: &[u8], start: u32, options: FlowOptions, limits: Option<CfgLimits>) -> Out {
     let mut parent = Budget::default();
     let view = PeView::parse(data, &mut parent).unwrap();
     let exports = ExportTable::parse(&view, &mut parent).unwrap();
@@ -713,7 +776,7 @@ fn build_with(data: &[u8], options: FlowOptions, limits: Option<CfgLimits>) -> O
             &view,
             &index,
             &imports,
-            Va(u64::from(BASE + TEXT_RVA)),
+            Va(u64::from(BASE + start)),
             options,
             BuildKind::InitialDecode,
         )
@@ -732,6 +795,9 @@ fn build_with(data: &[u8], options: FlowOptions, limits: Option<CfgLimits>) -> O
         }
     }
     let out = Out {
+        start,
+        exhaustive: lease.exhaustive(),
+        call_sites: lease.calls.iter().map(|call| call.site_rva).collect(),
         status: lease.status,
         blocks: lease.blocks.clone(),
         edges: lease.edges.clone(),
@@ -1729,4 +1795,803 @@ fn handler_stub_before_the_opening_is_rejected() {
         "{flow:?}"
     );
     assert!(flow.frames.is_empty());
+}
+
+/// A `case` dispatch of two targets that both continue at the returned end.
+fn case(code: &mut Code, pc: u32) -> u32 {
+    let pc = code.at(pc, &[0x83, 0xf8, 0x01]);
+    let ja = pc;
+    let site = ja + 2;
+    let table = site + 7;
+    let first = table + 8;
+    let next = first + 4;
+    code.short(ja, 0x77, next);
+    let mut jump = vec![0xff, 0x24, 0x85];
+    jump.extend_from_slice(&(BASE + table).to_le_bytes());
+    code.at(site, &jump);
+    code.dword(table, BASE + first);
+    code.dword(table + 4, BASE + first + 2);
+    code.short(first, 0xeb, next);
+    code.short(first + 2, 0xeb, next);
+    next
+}
+
+/// Every frame kind together with jump tables in protected bodies, in
+/// handlers and in `on` clauses, a raise and an exit through
+/// `TryFinallyExit`. Returns the code and the frames in opening order.
+fn structured_code() -> (Code, Vec<Layout>) {
+    let mut code = Code::new(Mode::Signature);
+    let mut inner = None;
+    let first = finally(&mut code, TEXT_RVA, Terminal::Ret, |code, pc| {
+        let layout = except(code, pc, Rtl::HandleAnyException, case, case);
+        inner = Some(layout);
+        layout.cont
+    });
+    let (second, _) = on_clauses_with(&mut code, first.cont, &[(0x1800, 2), (0, 1)], case);
+    let third = finally(
+        &mut code,
+        second.cont,
+        Terminal::PopEaxJmpEax,
+        |code, pc| {
+            let pc = case(code, pc);
+            // `test eax, eax; je` over an exit through `call TryFinallyExit;
+            // ret`, then `test eax, eax; jne` over `call RaiseExcept`.
+            let pc = code.at(pc, &[0x85, 0xc0, 0x74, 6]);
+            let pc = code.call_rtl(pc, Rtl::TryFinallyExit);
+            let pc = code.at(pc, &[0xc3, 0x85, 0xc0, 0x75, 5]);
+            code.call_rtl(pc, Rtl::RaiseExcept)
+        },
+    );
+    code.at(third.cont, &[0xc3]);
+    (code, vec![first, inner.unwrap(), second, third])
+}
+
+fn locate_options() -> FlowOptions {
+    FlowOptions::LOCATE
+}
+
+#[test]
+fn exhaustive_needs_both_structure_families_and_a_complete_flow() {
+    let (code, _) = structured_code();
+    let data = image(&code, None);
+    let mut seen = Vec::new();
+    for (tables, exceptions) in [(false, false), (true, false), (false, true), (true, true)] {
+        let options = FlowOptions {
+            include_jump_tables: tables,
+            include_exceptions: exceptions,
+            ..FlowOptions::default()
+        };
+        let flow = build_with(&data, options, None);
+        assert_eq!(flow.status, FlowStatus::Complete, "{options:?} {flow:?}");
+        assert_eq!(flow.exhaustive, tables && exceptions, "{options:?}");
+        assert_eq!(flow.metrics.frame_orphans, 0);
+        seen.push(flow);
+    }
+    let both = &seen[3];
+    assert_eq!(both.frames.len(), 4);
+    assert_eq!(both.jump_tables.len(), 4);
+    assert_eq!(both, &build_with(&data, locate_options(), None));
+    // Each family alone leaves something out that the other recovers.
+    assert!(seen[1].instructions.len() < both.instructions.len());
+    assert!(seen[2].instructions.len() < both.instructions.len());
+    assert!(seen[0].instructions.len() < seen[1].instructions.len());
+}
+
+impl PartialEq for Out {
+    fn eq(&self, other: &Self) -> bool {
+        (
+            self.status,
+            self.exhaustive,
+            &self.blocks,
+            &self.edges,
+            &self.unresolved,
+            &self.jump_tables,
+            &self.data_ranges,
+            &self.frames,
+            &self.entries,
+            &self.instructions,
+        ) == (
+            other.status,
+            other.exhaustive,
+            &other.blocks,
+            &other.edges,
+            &other.unresolved,
+            &other.jump_tables,
+            &other.data_ranges,
+            &other.frames,
+            &other.entries,
+            &other.instructions,
+        )
+    }
+}
+
+#[test]
+fn unresolved_transfers_decide_exhaustiveness_by_kind() {
+    let both = locate_options();
+    let flow_of = |bytes: &[u8]| {
+        let mut code = Code::new(Mode::Signature);
+        code.at(TEXT_RVA, bytes);
+        build_with(&image(&code, None), both, None)
+    };
+    // call eax; ret. An unresolved call returns.
+    let flow = flow_of(&[0xff, 0xd0, 0xc3]);
+    assert_eq!(flow.reasons(), vec![UnresolvedReason::Indirect]);
+    assert!(flow.exhaustive);
+    // jmp eax, complete but with an unknown successor.
+    let flow = flow_of(&[0xff, 0xe0]);
+    assert_eq!(flow.status, FlowStatus::Complete);
+    assert_eq!(flow.reasons(), vec![UnresolvedReason::IndirectBranch]);
+    assert!(!flow.exhaustive);
+    // jmp far 0x1b:0x401000, complete but leaving the modeled flow.
+    let flow = flow_of(&[0xea, 0x00, 0x10, 0x40, 0x00, 0x1b, 0x00]);
+    assert_eq!(flow.status, FlowStatus::Complete);
+    assert_eq!(flow.reasons(), vec![UnresolvedReason::FarBranch]);
+    assert!(!flow.exhaustive);
+    // jz to before the entry, outside the span.
+    let mut code = Code::new(Mode::Signature);
+    code.at(TEXT_RVA + 0x10, &[0x74, 0xee, 0xc3]);
+    let flow = build_at(&image(&code, None), TEXT_RVA + 0x10, both, None);
+    assert_eq!(flow.reasons(), vec![UnresolvedReason::OutsideSpan]);
+    assert!(!flow.exhaustive);
+    // A trap ends its path without a modeled successor.
+    let flow = flow_of(&[0x85, 0xc0, 0x74, 0x01, 0xcc, 0xc3]);
+    assert_eq!(flow.status, FlowStatus::Complete);
+    assert_eq!(flow.metrics.traps, 1);
+    assert!(!flow.exhaustive);
+    // A jump table without a bound.
+    let flow = flow_of(&[0xff, 0x24, 0x85, 0x00, 0x18, 0x40, 0x00]);
+    assert_eq!(flow.reasons(), vec![UnresolvedReason::JumpTableNoBound]);
+    assert!(!flow.exhaustive);
+    // A frame whose stub reaches no identified handler.
+    let mut code = Code::new(Mode::Signature);
+    let pc = code.open(TEXT_RVA);
+    let pc = code.close(pc);
+    code.at(pc, &[0xc3]);
+    code.jmp(pc + 1, 0x1e00);
+    code.set_handler(TEXT_RVA, pc + 1);
+    let flow = build_with(&image(&code, None), both, None);
+    assert_eq!(flow.reasons(), vec![UnresolvedReason::ExceptionStub]);
+    assert!(!flow.exhaustive);
+}
+
+#[test]
+fn entries_inside_frames_are_not_exhaustive_when_they_reach_a_frame_transition() {
+    let (code, _) = structured_code();
+    let data = image(&code, None);
+    let whole = build_with(&data, locate_options(), None);
+    assert!(whole.exhaustive, "{whole:?}");
+    let mut residual = 0;
+    let mut inside = 0;
+    for &(entry, _) in &whole.instructions {
+        let flow = build_at(&data, entry, locate_options(), None);
+        // Frames of the whole function whose protected body (up to its
+        // closing) or finally body (up to its terminal) holds the entry.
+        let enclosing: Vec<&ExceptionFrame> = whole
+            .frames
+            .iter()
+            .filter(|frame| {
+                (frame.open_rva < entry && entry <= frame.region_end)
+                    || (frame.kind == FrameKind::Finally
+                        && frame.body_rva <= entry
+                        && entry <= frame.terminal_rva)
+            })
+            .collect();
+        if enclosing.is_empty() {
+            continue;
+        }
+        inside += 1;
+        let transition = enclosing.iter().any(|frame| {
+            flow.has_instruction(frame.region_end) || flow.has_instruction(frame.terminal_rva)
+        });
+        if transition {
+            assert!(!flow.exhaustive, "entry {entry:#x} {flow:?}");
+        } else if flow.exhaustive {
+            // The documented residual case. No path from the entry leaves
+            // the protected body normally, so no transition shows the frame.
+            // An exit through `TryFinallyExit` has already left the frame.
+            residual += 1;
+            let after_exit = whole.blocks.iter().any(|block| {
+                block.flags & BLOCK_TRY_FINALLY_EXIT != 0
+                    && block.start_rva + u32::from(block.len) > entry
+                    && block.start_rva < entry
+            });
+            assert!(
+                after_exit
+                    || flow.blocks.iter().any(|block| {
+                        block.flags & (BLOCK_NORETURN_CALL | BLOCK_TRY_FINALLY_EXIT) != 0
+                    }),
+                "entry {entry:#x} {flow:?}"
+            );
+        }
+    }
+    assert!(inside > 20 && residual > 0, "{inside} {residual}");
+}
+
+#[test]
+fn entry_inside_a_finally_body_reaches_an_orphan_terminal() {
+    let (code, layout) = simple_finally(Mode::Signature, Terminal::Ret);
+    let data = image(&code, None);
+    let flow = build_at(&data, layout.body, locate_options(), None);
+    assert_eq!(flow.status, FlowStatus::Complete);
+    assert!(flow.has_instruction(layout.terminal));
+    assert_eq!(flow.metrics.frame_orphans, 1);
+    assert!(!flow.exhaustive);
+}
+
+#[test]
+fn try_finally_exit_outside_a_held_frame_is_an_orphan() {
+    let mut code = Code::new(Mode::Signature);
+    let mut exit_call = 0;
+    let layout = finally(&mut code, TEXT_RVA, Terminal::Ret, |code, pc| {
+        let pc = code.at(pc, &[0x85, 0xc0, 0x74, 6]);
+        exit_call = pc;
+        let pc = code.call_rtl(pc, Rtl::TryFinallyExit);
+        code.at(pc, &[0xc3])
+    });
+    code.at(layout.cont, &[0xc3]);
+    let data = image(&code, None);
+    let flow = build_at(&data, exit_call, locate_options(), None);
+    assert_eq!(flow.status, FlowStatus::Complete);
+    assert_eq!(flow.metrics.frame_orphans, 1);
+    assert!(!flow.exhaustive);
+    let whole = build_with(&data, locate_options(), None);
+    assert!(whole.exhaustive, "{whole:?}");
+}
+
+/// Answers of the location queries for `vas` (RVAs), in one batch, in the
+/// reversed batch, and one by one with a cold and with a warm cache, which
+/// must all agree.
+fn locate_all(data: &[u8], vas: &[u32]) -> (Vec<DecodedAt>, Vec<Owner>) {
+    let mut parent = Budget::default();
+    let view = PeView::parse(data, &mut parent).unwrap();
+    let exports = ExportTable::parse(&view, &mut parent).unwrap();
+    let imports = ImportTable::parse(&view, &mut parent).unwrap();
+    let classes = ClassIndex::discover(&view, &mut parent).unwrap();
+    let index = CodeIndex::build(&view, &exports, &imports, &classes, &mut parent).unwrap();
+    let locator = Locator::new(&view, &exports, &imports, &classes, &index, &mut parent).unwrap();
+    let vas: Vec<Va> = vas.iter().map(|&rva| Va(u64::from(BASE + rva))).collect();
+    let limits = CfgLimits::for_budget(&parent, TEXT_RAW as u64);
+    let mut budget = CfgBudget::new(&mut parent, limits);
+    let mut cache = FlowCache::new();
+    let decoded = locator
+        .decoded_at_many(&mut cache, &mut budget, &vas)
+        .unwrap();
+    let owners = locator
+        .owner_of_many(&mut cache, &mut budget, &vas)
+        .unwrap();
+    let reversed: Vec<Va> = vas.iter().rev().copied().collect();
+    let mut cold = FlowCache::new();
+    let mut backward = locator
+        .decoded_at_many(&mut cold, &mut budget, &reversed)
+        .unwrap();
+    backward.reverse();
+    assert_eq!(backward, decoded);
+    for (at, &va) in vas.iter().enumerate() {
+        assert_eq!(
+            locator.decoded_at(&mut cache, &mut budget, va).unwrap(),
+            decoded[at]
+        );
+        let mut alone = FlowCache::new();
+        assert_eq!(
+            locator.owner_of(&mut alone, &mut budget, va).unwrap(),
+            owners[at]
+        );
+    }
+    assert_eq!(budget.temp_bytes(), 0);
+    (decoded, owners)
+}
+
+fn start_of(answer: &DecodedAt) -> Option<u32> {
+    match answer {
+        DecodedAt::Start { via, .. }
+        | DecodedAt::Inside { via, .. }
+        | DecodedAt::Data { via, .. }
+        | DecodedAt::Absent { via } => Some((via.flow.start.0 - u64::from(BASE)) as u32),
+        _ => None,
+    }
+}
+
+#[test]
+fn locate_answers_inside_handlers_tables_and_their_data() {
+    let (mut code, layouts) = structured_code();
+    // A call elsewhere makes the entry an index start.
+    code.call(0x1b80, TEXT_RVA);
+    let data = image(&code, None);
+    let whole = build_with(&data, locate_options(), None);
+    let [finally_one, except_one, on_one, finally_two] = layouts[..] else {
+        unreachable!()
+    };
+    let table = whole.jump_tables[0];
+    let case_target = whole
+        .targets(table.site_rva, EDGE_TABLE_CASE)
+        .last()
+        .copied()
+        .unwrap();
+    let on_handler = whole.entries[0].handler_rva;
+    let vas = [
+        except_one.body,
+        on_handler,
+        finally_one.body,
+        finally_two.body,
+        case_target,
+        table.table_rva + 2,
+        on_one.body + 4,
+        except_one.handler,
+        except_one.handler + 2,
+    ];
+    let (decoded, owners) = locate_all(&data, &vas);
+    for answer in &decoded[..5] {
+        assert!(
+            matches!(answer, DecodedAt::Start { via, .. } if via.exhaustive),
+            "{answer:?}"
+        );
+    }
+    assert!(matches!(
+        decoded[5],
+        DecodedAt::Data {
+            kind: DataKind::AddressTable,
+            len: 8,
+            ..
+        }
+    ));
+    assert!(matches!(
+        decoded[6],
+        DecodedAt::Data {
+            kind: DataKind::ExceptionTable,
+            ..
+        }
+    ));
+    // Only the RTL enters the stub, so no flow explores it and no answer
+    // claims its absence.
+    for answer in &decoded[7..] {
+        assert!(
+            matches!(answer, DecodedAt::NotRecovered { candidates } if *candidates > 0),
+            "{answer:?}"
+        );
+    }
+    for (answer, owner) in decoded.iter().zip(&owners).take(7) {
+        assert_eq!(start_of(answer), Some(TEXT_RVA));
+        assert!(
+            matches!(owner, Owner::Verified { via } if via.flow.start.0 == u64::from(BASE + TEXT_RVA))
+        );
+    }
+    for owner in &owners[7..] {
+        assert!(matches!(owner, Owner::NotRecovered { .. }), "{owner:?}");
+    }
+}
+
+#[test]
+fn locate_never_proves_absence_after_a_dead_fallthrough() {
+    // A try body with `test eax, eax; jne` over `call RaiseExcept` and two
+    // dead `nop`. The normal exit is reachable, so the frame is complete,
+    // and the bytes after the raise are a gap.
+    let mut code = Code::new(Mode::Signature);
+    let mut dead = 0;
+    let layout = finally(&mut code, TEXT_RVA, Terminal::Ret, |code, pc| {
+        let pc = code.at(pc, &[0x85, 0xc0, 0x75, 7]);
+        let pc = code.call_rtl(pc, Rtl::RaiseExcept);
+        dead = pc;
+        code.at(pc, &[0x90, 0x90])
+    });
+    code.at(layout.cont, &[0xc3]);
+    // A finally whose protected body always raises, so its continuation is
+    // never reached.
+    let second_start = (layout.cont + 0x40) & !3;
+    let unreached = finally(&mut code, second_start, Terminal::Ret, |code, pc| {
+        code.call_rtl(pc, Rtl::RaiseExcept)
+    });
+    code.at(unreached.cont, &[0x90, 0xc3]);
+    // Calls elsewhere make both functions index starts.
+    code.call(0x1b00, second_start);
+    code.call(0x1b80, TEXT_RVA);
+    let data = image(&code, None);
+    let whole = build_with(&data, locate_options(), None);
+    assert!(whole.exhaustive, "{whole:?}");
+    assert!(!whole.has_instruction(dead));
+    let second = build_at(&data, second_start, locate_options(), None);
+    assert!(second.exhaustive, "{second:?}");
+    assert!(second.frames[0].flags & FRAME_CONT_UNREACHED != 0);
+    let (decoded, _) = locate_all(&data, &[dead, dead + 1, unreached.cont, unreached.cont + 1]);
+    for answer in decoded {
+        assert!(
+            matches!(answer, DecodedAt::NotRecovered { candidates } if candidates > 0),
+            "{answer:?}"
+        );
+    }
+}
+
+#[test]
+fn recognized_table_data_conflicts_with_a_heuristic_start_inside_it() {
+    let mut code = Code::new(Mode::Signature);
+    let end = case(&mut code, TEXT_RVA);
+    code.at(end, &[0xc3]);
+    let table = TEXT_RVA + 12;
+    // Calls elsewhere make the function and the second entry weak starts.
+    code.call(0x1b00, table + 4);
+    code.call(0x1b80, TEXT_RVA);
+    let data = image(&code, None);
+    let (decoded, owners) = locate_all(&data, &[table, table + 4, table + 5]);
+    assert!(
+        matches!(decoded[0], DecodedAt::Data { start, .. } if start.0 == u64::from(BASE + table))
+    );
+    for answer in &decoded[1..] {
+        match answer {
+            DecodedAt::Conflict { first, second } => {
+                assert!(matches!(
+                    first.coverage,
+                    Coverage::Start { .. } | Coverage::Inside { .. }
+                ));
+                assert!(matches!(second.coverage, Coverage::Data { .. }));
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    assert!(
+        matches!(owners[1], Owner::Ambiguous { .. } | Owner::Insufficient(_)),
+        "{:?}",
+        owners[1]
+    );
+}
+
+/// A finally frame whose body ends with a `ret` that is not right before the
+/// stub at `handler`, with one `nop` between them. Returns the continuation.
+fn finally_with_padded_terminal(code: &mut Code, open: u32) -> u32 {
+    let pc = code.open(open);
+    let pc = nop(code, pc);
+    let push = code.close(pc);
+    let body = push + 5;
+    let handler = body + 3;
+    let cont = handler + 7;
+    code.push(push, cont);
+    code.at(body, &[0x90, 0xc3, 0x90]);
+    code.stub(handler, Rtl::HandleFinally);
+    code.short(handler + 5, 0xeb, body);
+    code.set_handler(open, handler);
+    cont
+}
+
+#[test]
+fn finally_body_without_a_terminal_form_leaves_its_continuation_unknown() {
+    let mut code = Code::new(Mode::Signature);
+    let cont = finally_with_padded_terminal(&mut code, TEXT_RVA);
+    code.at(cont, &[0x90, 0x90, 0x90, 0xc3]);
+    let data = image(&code, None);
+    let flow = build_with(&data, FlowOptions::LOCATE, None);
+    assert_eq!(
+        flow.status,
+        FlowStatus::Partial(PartialReason::UnresolvedTarget)
+    );
+    assert!(!flow.exhaustive);
+    assert!(
+        flow.unresolved
+            .iter()
+            .any(|edge| edge.reason == UnresolvedReason::FinallyContinuation),
+        "{:?}",
+        flow.unresolved
+    );
+}
+
+#[test]
+fn code_behind_an_unknown_finally_continuation_is_never_absent() {
+    let mut code = Code::new(Mode::Signature);
+    let side = TEXT_RVA + 0x100;
+    let far = TEXT_RVA + 0x200;
+    // test eax, eax; jne side, then the frame, whose continuation jumps over
+    // the side block to far.
+    code.at(TEXT_RVA, &[0x85, 0xc0, 0x0f, 0x85]);
+    code.dword(TEXT_RVA + 4, side - (TEXT_RVA + 8));
+    let cont = finally_with_padded_terminal(&mut code, TEXT_RVA + 8);
+    code.jmp(cont, far);
+    code.at(side, &[0x90, 0xc3]);
+    code.at(far, &[0x90, 0x90, 0xc3]);
+    code.call(0x1b00, TEXT_RVA);
+    let data = image(&code, None);
+    let whole = build_with(&data, locate_options(), None);
+    assert!(!whole.exhaustive);
+    let (decoded, _) = locate_all(&data, &[cont, far]);
+    for answer in &decoded {
+        assert!(
+            matches!(answer, DecodedAt::NotRecovered { .. }),
+            "{answer:?}"
+        );
+    }
+}
+
+#[test]
+fn an_unrecognized_frame_nested_in_a_recognized_one_is_an_orphan() {
+    let mut code = Code::new(Mode::Signature);
+    let hidden = 0x1a00;
+    let layout = finally(&mut code, TEXT_RVA, Terminal::Ret, |code, pc| {
+        // push ebp; mov eax, H; push eax; push fs:[0]; mov fs:[0], esp, a
+        // form the recognizer does not accept, then pop fs:[0]; add esp, 8.
+        let mut bytes = vec![0x55, 0xb8];
+        bytes.extend_from_slice(&(BASE + hidden).to_le_bytes());
+        bytes.extend_from_slice(&[0x50, 0x64, 0xff, 0x35, 0, 0, 0, 0]);
+        bytes.extend_from_slice(&[0x64, 0x89, 0x25, 0, 0, 0, 0]);
+        let pc = code.at(pc, &bytes);
+        code.at(pc, &[0x64, 0x8f, 0x05, 0, 0, 0, 0, 0x83, 0xc4, 0x08])
+    });
+    code.at(layout.cont, &[0xc3]);
+    code.at(hidden, &[0x90, 0x90, 0xc3]);
+    let data = image(&code, None);
+    let flow = build_with(&data, FlowOptions::LOCATE, None);
+    assert_eq!(flow.frames.len(), 1);
+    // The link of the hidden frame is not explained by the outer frame. Its
+    // closing write lies inside the outer frame and is.
+    assert_eq!(flow.metrics.frame_orphans, 1);
+    assert!(!flow.exhaustive);
+}
+
+#[test]
+fn a_transaction_fallback_is_a_trap() {
+    let mut code = Code::new(Mode::Signature);
+    // xbegin +2; ret; nop; nop; ret
+    code.at(
+        TEXT_RVA,
+        &[0xc7, 0xf8, 0x02, 0, 0, 0, 0xc3, 0x90, 0x90, 0xc3],
+    );
+    let data = image(&code, None);
+    let flow = build_with(&data, FlowOptions::LOCATE, None);
+    assert_eq!(flow.metrics.traps, 1);
+    assert!(!flow.exhaustive);
+}
+
+#[test]
+fn frame_transition_checks_grow_linearly_with_the_frames() {
+    let work = |frames: u32| {
+        let mut code = Code::new(Mode::Signature);
+        let mut pc = TEXT_RVA;
+        for _ in 0..frames {
+            pc = except(&mut code, pc, Rtl::HandleAnyException, nop, nop).cont;
+        }
+        code.at(pc, &[0xc3]);
+        let data = image(&code, None);
+        let flow = build_with(&data, FlowOptions::LOCATE, None);
+        assert_eq!(flow.status, FlowStatus::Complete);
+        assert_eq!(flow.frames.len(), frames as usize);
+        assert!(flow.exhaustive);
+        flow.metrics.construction_work
+    };
+    let (small, middle, large) = (work(16), work(32), work(64));
+    // Twice the frames cost about twice the extra work, not four times.
+    assert!(
+        (large - middle) * 2 < (middle - small) * 5,
+        "{small} {middle} {large}"
+    );
+}
+
+#[test]
+fn absent_needs_every_start_within_the_span_among_the_candidates() {
+    let mut code = Code::new(Mode::Signature);
+    let target = TEXT_RVA + 0x100;
+    code.jmp(TEXT_RVA, target);
+    let weak: Vec<u32> = (0..4).map(|n| TEXT_RVA + 0x10 + 4 * n).collect();
+    for &start in &weak {
+        code.at(start, &[0x90, 0xc3]);
+    }
+    code.at(target, &[0x90, 0x90, 0xc3]);
+    code.call(0x1b00, TEXT_RVA);
+    for (n, &start) in weak.iter().enumerate() {
+        code.call(0x1b10 + 5 * n as u32, start);
+    }
+    let data = image(&code, None);
+    let whole = build_with(&data, locate_options(), None);
+    assert!(whole.exhaustive && whole.has_instruction(target));
+    // The four nearest starts leave the address out, the fifth holds it.
+    let (decoded, _) = locate_all(&data, &[target]);
+    assert!(
+        matches!(decoded[0], DecodedAt::NotRecovered { candidates: 4 }),
+        "{:?}",
+        decoded[0]
+    );
+}
+
+/// Sizes of the flow at `start` that the work of a location query depends on.
+#[derive(Debug)]
+struct Sizes {
+    unresolved: usize,
+    calls: usize,
+    exhaustive_work: u64,
+    ranges: usize,
+    blocks: usize,
+    frames: usize,
+}
+
+/// One single query.
+struct Query {
+    answer: DecodedAt,
+    query_work: u64,
+    session_work: u64,
+}
+
+/// Answers `rvas` one by one in one session and one cache, with the query
+/// work and the session work each one charged, the flow builds and the sizes
+/// of the flow at `start`. `session_work` replaces the session quota.
+fn single_queries(
+    data: &[u8],
+    start: u32,
+    rvas: &[u32],
+    session_work: Option<u64>,
+) -> (Vec<Query>, u64, Sizes) {
+    let mut parent = Budget::default();
+    let view = PeView::parse(data, &mut parent).unwrap();
+    let exports = ExportTable::parse(&view, &mut parent).unwrap();
+    let imports = ImportTable::parse(&view, &mut parent).unwrap();
+    let classes = ClassIndex::discover(&view, &mut parent).unwrap();
+    let index = CodeIndex::build(&view, &exports, &imports, &classes, &mut parent).unwrap();
+    let locator = Locator::new(&view, &exports, &imports, &classes, &index, &mut parent).unwrap();
+    let mut limits = CfgLimits::for_budget(&parent, TEXT_RAW as u64);
+    if let Some(work) = session_work {
+        limits.session_work = work;
+    }
+    let mut budget = CfgBudget::new(&mut parent, limits);
+    let mut cache = FlowCache::new();
+    let mut queries = Vec::new();
+    for &rva in rvas {
+        let (query, session) = (budget.stats().query_work, budget.session_work());
+        let answer = locator
+            .decoded_at(&mut cache, &mut budget, Va(u64::from(BASE + rva)))
+            .unwrap();
+        queries.push(Query {
+            answer,
+            query_work: budget.stats().query_work - query,
+            session_work: budget.session_work() - session,
+        });
+    }
+    let misses = cache.stats.misses;
+    let mut fresh = Budget::default();
+    let limits = CfgLimits::for_budget(&fresh, TEXT_RAW as u64);
+    let mut budget = CfgBudget::new(&mut fresh, limits);
+    let mut cache = FlowCache::new();
+    let flow = cache
+        .get(
+            &view,
+            &index,
+            &imports,
+            Va(u64::from(BASE + start)),
+            FlowOptions::LOCATE,
+            &mut budget,
+        )
+        .unwrap();
+    let sizes = Sizes {
+        unresolved: flow.unresolved.len(),
+        calls: flow.calls.len(),
+        exhaustive_work: flow.exhaustive_work(),
+        ranges: flow.data_ranges.len(),
+        blocks: flow.block_starts().len(),
+        frames: flow.exception_frames.len(),
+    };
+    (queries, misses, sizes)
+}
+
+/// Work charged for one binary search over `len` items.
+fn search(len: usize) -> u64 {
+    u64::from(usize::BITS - len.leading_zeros()) + 1
+}
+
+/// A function of `count` unresolved `call eax` sites and a `ret`, made an
+/// index start by a call from a later function. Returns the image and the
+/// address right after the `ret`, which no flow covers.
+fn unresolved_calls(count: u32) -> (Vec<u8>, u32) {
+    let mut code = Code::new(Mode::Signature);
+    let mut pc = TEXT_RVA;
+    for _ in 0..count {
+        pc = code.at(pc, &[0xff, 0xd0]);
+    }
+    let gap = code.at(pc, &[0xc3]);
+    code.call(0x1f00, TEXT_RVA);
+    (image(&code, None), gap)
+}
+
+#[test]
+fn exhaustiveness_is_charged_by_the_unresolved_calls_on_every_query() {
+    let mut warm = Vec::new();
+    for count in [4u32, 64, 512] {
+        let (data, gap) = unresolved_calls(count);
+        let (queries, misses, sizes) = single_queries(&data, TEXT_RVA, &[gap, gap, gap], None);
+        assert_eq!(
+            (sizes.unresolved, sizes.calls),
+            (count as usize, count as usize)
+        );
+        assert_eq!(
+            sizes.exhaustive_work,
+            u64::from(count) * search(count as usize)
+        );
+        for query in &queries {
+            assert!(
+                matches!(query.answer, DecodedAt::Absent { via } if via.exhaustive),
+                "{:?}",
+                query.answer
+            );
+        }
+        // The flow is built once, and every query on the cached flow pays the
+        // same work again.
+        assert_eq!(misses, 1);
+        assert_eq!(queries[1].query_work, queries[2].query_work);
+        assert_eq!(queries[1].session_work, queries[2].session_work);
+        warm.push((
+            queries[1].query_work,
+            sizes.unresolved as u64 + sizes.exhaustive_work,
+        ));
+    }
+    // The query work grows by exactly the reliability pass and the
+    // exhaustiveness bound, everything else is the same.
+    for pair in warm.windows(2) {
+        assert_eq!(pair[1].0 - pair[0].0, pair[1].1 - pair[0].1, "{warm:?}");
+    }
+}
+
+#[test]
+fn exhaustiveness_short_of_work_answers_budget() {
+    let (data, gap) = unresolved_calls(512);
+    // Building the flow needs headroom above the work it uses, so enough
+    // repeated queries make the last one the first to run out.
+    let rvas = [gap; 64];
+    let all = |quota| single_queries(&data, TEXT_RVA, &rvas, quota).0;
+    let queries = all(None);
+    let warm = queries[1].session_work;
+    let used: u64 = queries.iter().map(|query| query.session_work).sum();
+    let short = all(Some(used - 1));
+    let (last, earlier) = short.split_last().unwrap();
+    for (query, expected) in earlier.iter().zip(&queries) {
+        assert_eq!(query.answer, expected.answer);
+        assert_eq!(query.session_work, expected.session_work);
+    }
+    // The last query, on the cached flow, stops before it decides anything.
+    assert_eq!(
+        last.answer,
+        DecodedAt::Budget(Exhaustion::Cfg(CfgResource::SessionWork))
+    );
+    assert!(last.session_work < warm);
+    let enough = all(Some(used));
+    assert_eq!(enough.last().unwrap().answer, queries[1].answer);
+    assert_eq!(enough.last().unwrap().session_work, warm);
+}
+
+#[test]
+fn an_address_outside_the_blocks_is_charged_by_the_ranges_blocks_and_frames() {
+    let mut seen = Vec::new();
+    for (cases, framed) in [(1u32, false), (8, false), (64, false), (8, true)] {
+        let mut code = Code::new(Mode::Signature);
+        let mut pc = TEXT_RVA;
+        if framed {
+            let layout = except(&mut code, pc, Rtl::HandleAnyException, nop, nop);
+            pc = layout.cont;
+        }
+        for _ in 0..cases {
+            pc = case(&mut code, pc);
+        }
+        // The `ret` is covered, the address after it is not.
+        let inside = pc;
+        let gap = code.at(pc, &[0xc3]);
+        code.call(0x1f00, TEXT_RVA);
+        let data = image(&code, None);
+        let (queries, _, sizes) = single_queries(&data, TEXT_RVA, &[inside, inside, gap], None);
+        assert!(
+            matches!(queries[1].answer, DecodedAt::Start { .. }),
+            "{:?}",
+            queries[1].answer
+        );
+        assert!(
+            matches!(queries[2].answer, DecodedAt::Absent { .. }),
+            "{:?}",
+            queries[2].answer
+        );
+        assert_eq!(sizes.ranges, cases as usize);
+        assert_eq!(sizes.frames, usize::from(framed));
+        // Both queries find the flow in the cache and pay the same for it.
+        // The block walk of the covered address is not query work, so the
+        // difference is the search outside the blocks.
+        let outside = search(sizes.ranges) + search(sizes.blocks) + sizes.frames as u64;
+        assert_eq!(
+            queries[2].query_work - queries[1].query_work,
+            outside,
+            "{sizes:?}"
+        );
+        seen.push(outside);
+    }
+    assert!(
+        seen[0] < seen[1] && seen[1] < seen[2] && seen[1] < seen[3],
+        "{seen:?}"
+    );
 }

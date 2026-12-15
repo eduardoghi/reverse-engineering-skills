@@ -648,8 +648,17 @@ fn range_above_the_instruction_cap_is_refused_before_any_charge() {
 }
 
 #[test]
-fn locate_profile_equals_the_default_and_no_flow_is_exhaustive() {
-    assert_eq!(FlowOptions::LOCATE, FlowOptions::default());
+fn locate_profile_recovers_structures_and_only_it_is_exhaustive() {
+    let default = FlowOptions::default();
+    assert!(!default.include_exceptions && !default.include_jump_tables);
+    assert_eq!(
+        FlowOptions::LOCATE,
+        FlowOptions {
+            include_exceptions: true,
+            include_jump_tables: true,
+            ..default
+        }
+    );
     let mut pe = Pe::new();
     pe.code(TEXT_RVA, &[0x90, 0xc3]);
     let data = pe.build();
@@ -670,7 +679,31 @@ fn locate_profile_equals_the_default_and_no_flow_is_exhaustive() {
         .unwrap();
     assert_eq!(flow.status, FlowStatus::Complete);
     assert!(flow.unresolved.is_empty());
-    assert!(!flow.exhaustive());
+    assert!(flow.exhaustive());
+    for options in [
+        default,
+        FlowOptions {
+            include_jump_tables: true,
+            ..default
+        },
+        FlowOptions {
+            include_exceptions: true,
+            ..default
+        },
+    ] {
+        let flow = cache
+            .get(
+                &indexes.view,
+                &index,
+                &indexes.imports,
+                va(TEXT_RVA),
+                options,
+                &mut budget,
+            )
+            .unwrap();
+        assert_eq!(flow.status, FlowStatus::Complete);
+        assert!(!flow.exhaustive(), "{options:?}");
+    }
 }
 
 const REAL: u32 = 0x1010;
@@ -898,7 +931,7 @@ fn false_prologue_inside_an_operand_is_a_conflict_not_a_boundary() {
             assert_eq!((start, len), (va(REAL + 6), 5));
             assert_eq!(via.flow.start, va(REAL));
             assert_eq!(via.status, FlowStatus::Complete);
-            assert!(!via.exhaustive);
+            assert!(via.exhaustive);
         }
         other => panic!("{other:?}"),
     }
@@ -968,7 +1001,7 @@ fn weak_start_never_owns_an_address_that_a_stronger_unreliable_flow_covers() {
 }
 
 #[test]
-fn code_after_a_tail_jump_is_not_recovered() {
+fn code_after_a_tail_jump_is_absent_only_from_the_examined_flows() {
     let data = sample().build();
     let (indexes, parent) = parse(&data);
     let session = session(&indexes, parent);
@@ -981,10 +1014,15 @@ fn code_after_a_tail_jump_is_not_recovered() {
         let answer = locator
             .decoded_at(&mut cache, &mut budget, va(rva))
             .unwrap();
-        assert!(
-            matches!(answer, DecodedAt::NotRecovered { candidates } if candidates > 0),
-            "{answer:?}"
-        );
+        // Every candidate flow is exhaustive and none holds the address.
+        match answer {
+            DecodedAt::Absent { via } => {
+                assert_eq!(via.flow.start, va(TAIL));
+                assert!(via.exhaustive);
+            }
+            other => panic!("{other:?}"),
+        }
+        // The negative answer names no owner.
         match locator.owner_of(&mut cache, &mut budget, va(rva)).unwrap() {
             Owner::NotRecovered {
                 nearest: Some(nearest),
@@ -1539,7 +1577,17 @@ fn generated_images_keep_answers_coherent_and_order_independent() {
                 DecodedAt::NotRecovered { .. } => 4,
                 DecodedAt::Budget(_) => panic!("budget for {address:?}"),
                 DecodedAt::NotCode(_) => 5,
-                DecodedAt::Absent { .. } => panic!("absent for {address:?}"),
+                DecodedAt::Absent { via } => {
+                    assert!(via.exhaustive && via.flow.start <= address);
+                    6
+                }
+                DecodedAt::Data {
+                    start, len, via, ..
+                } => {
+                    assert!(*start <= address && address.0 < start.0 + u64::from(*len));
+                    assert!(via.flow.start <= *start);
+                    7
+                }
             };
             kinds[slot] += 1;
         }
@@ -1784,12 +1832,16 @@ fn proven_data_in_code_answers_from_its_place_without_flows() {
         let mut parent = Budget::default();
         let mut budget = CfgBudget::new(&mut parent, limits());
         let mut cache = FlowCache::new();
-        assert!(matches!(
-            locator
-                .decoded_at(&mut cache, &mut budget, address)
-                .unwrap(),
-            DecodedAt::NotRecovered { .. }
-        ));
+        let answer = locator
+            .decoded_at(&mut cache, &mut budget, address)
+            .unwrap();
+        assert!(
+            matches!(
+                answer,
+                DecodedAt::NotRecovered { .. } | DecodedAt::Absent { .. }
+            ),
+            "{answer:?}"
+        );
         assert!(budget.stats().initial_decodes > 0);
     }
     let vas = [va(RESOURCE), va(REAL), va(IAT), va(RESOURCE + 2)];

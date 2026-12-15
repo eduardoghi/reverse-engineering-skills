@@ -6,7 +6,11 @@
 //! address in the flow behind the answer. Each chunk of addresses (200 by
 //! default) runs in a new session and is answered by `decoded_at_many` and
 //! `owner_of_many`. `bench FILE ADDRESSES` prints operation counts of a batch
-//! and of single queries for growing prefixes of the address list.
+//! and of single queries for growing prefixes of the address list. `session
+//! FILE ADDRESSES` answers single `decoded_at` queries in order in one
+//! session and prints a summary with the answers by kind, the position of the
+//! first `Budget` answer and of the first refusal by the parent budget, and
+//! the session counters.
 //! `BPL_XREF_WORK_LIMIT` and `BPL_XREF_MEMORY_LIMIT` replace the parent work
 //! and memory limits, and `BPL_XREF_SESSION_WORK` the CFG session work of
 //! each session. A batch whose answers the parent refuses is reported with
@@ -72,6 +76,12 @@ fn observation_json(observation: &Observation) -> String {
         Coverage::Inside { start, len } => {
             format!("\"inside\",\"insn\":{},\"len\":{len}", start.0)
         }
+        Coverage::Data { start, len, kind } => {
+            format!(
+                "\"data\",\"range\":{},\"len\":{len},\"data\":\"{kind:?}\"",
+                start.0
+            )
+        }
     };
     format!(
         "{{\"kind\":{coverage},\"via\":{}}}",
@@ -89,6 +99,16 @@ fn decoded_json(answer: &DecodedAt) -> String {
         }
         DecodedAt::Inside { start, len, via } => format!(
             "{{\"kind\":\"inside\",\"insn\":{},\"len\":{len},\"via\":{}}}",
+            start.0,
+            via_json(via)
+        ),
+        DecodedAt::Data {
+            start,
+            len,
+            kind,
+            via,
+        } => format!(
+            "{{\"kind\":\"data\",\"range\":{},\"len\":{len},\"data\":\"{kind:?}\",\"via\":{}}}",
             start.0,
             via_json(via)
         ),
@@ -182,7 +202,7 @@ fn main() {
     let mut args = env::args().skip(1);
     let mode = args.next().unwrap_or_default();
     let (Some(path), Some(list)) = (args.next(), args.next()) else {
-        eprintln!("usage: locate_probe query|bench FILE ADDRESSES [CHUNK]");
+        eprintln!("usage: locate_probe query|bench|session FILE ADDRESSES [CHUNK]");
         std::process::exit(2);
     };
     let chunk: usize = args
@@ -223,6 +243,57 @@ fn main() {
         }
         cfg
     };
+    if mode == "session" {
+        let mut parent = Budget::new(limits);
+        let cfg_limits = session_limits(&parent);
+        let mut cfg = CfgBudget::new(&mut parent, cfg_limits);
+        let mut cache = FlowCache::new();
+        let mut kinds = std::collections::BTreeMap::<String, usize>::new();
+        let mut first_budget = None;
+        let mut first_parent = None;
+        for (position, &va) in addresses.iter().enumerate() {
+            let kind = match locator.decoded_at(&mut cache, &mut cfg, va) {
+                Ok(answer) => {
+                    let json = decoded_json(&answer);
+                    let kind = json.split('"').nth(3).unwrap_or_default().to_owned();
+                    if let DecodedAt::Budget(exhaustion) = answer {
+                        first_budget.get_or_insert(position);
+                        if matches!(
+                            exhaustion,
+                            Exhaustion::Cfg(
+                                bpl_xref::cfg::CfgResource::ParentWork
+                                    | bpl_xref::cfg::CfgResource::ParentMemory
+                            )
+                        ) {
+                            first_parent.get_or_insert(position);
+                        }
+                        format!("budget:{exhaustion:?}")
+                    } else {
+                        kind
+                    }
+                }
+                Err(error) => {
+                    first_budget.get_or_insert(position);
+                    first_parent.get_or_insert(position);
+                    format!("refused:{error:?}")
+                }
+            };
+            *kinds.entry(kind).or_default() += 1;
+        }
+        let kinds: Vec<String> = kinds
+            .iter()
+            .map(|(kind, count)| format!("\"{kind}\":{count}"))
+            .collect();
+        println!(
+            "{{\"queries\":{},\"kinds\":{{{}}},\"first_budget\":{},\"first_parent\":{},\"stats\":{}}}",
+            addresses.len(),
+            kinds.join(","),
+            first_budget.map_or_else(|| "null".to_owned(), |at| at.to_string()),
+            first_parent.map_or_else(|| "null".to_owned(), |at| at.to_string()),
+            stats_json(cfg.stats(), &cfg, &cache)
+        );
+        return;
+    }
     if mode == "bench" {
         for size in [1usize, 10, 100, 250, 1000] {
             let sample = &addresses[..size.min(addresses.len())];

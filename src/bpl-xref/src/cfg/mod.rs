@@ -118,17 +118,17 @@ impl FlowOptions {
     }
 
     /// Profile shared by every location query (`decoded_at`, `owner_of` and
-    /// `describe`), so they reuse the same cached flows. It equals the
-    /// default options while exception handlers and jump tables are not
-    /// recovered.
+    /// `describe`), so they reuse the same cached flows. It has the default
+    /// limits and recovers exception handlers and jump tables, the only
+    /// options under which a flow can be exhaustive.
     pub const LOCATE: Self = Self {
         max_span: FLOW_LIMIT,
         max_instructions: MAX_FLOW_INSTRUCTIONS,
         max_blocks: MAX_FLOW_BLOCKS,
         max_edges: MAX_FLOW_EDGES,
         confirm_calls: true,
-        include_exceptions: false,
-        include_jump_tables: false,
+        include_exceptions: true,
+        include_jump_tables: true,
     };
 }
 
@@ -183,6 +183,21 @@ pub struct FlowMetrics {
     pub frame_sites: u32,
     /// Exception frames recognized in the flow.
     pub exception_frames: u32,
+    /// Kept instructions, counted with `include_exceptions`, that link or
+    /// unlink an exception frame the flow does not hold. They are writes
+    /// through `fs` that are neither the link of a recognized frame nor a
+    /// closing write (`mov fs:[r1], r2` or `pop fs:[0]`) between the opening
+    /// and the stub of one, `ret` instructions before a `HandleFinally` stub
+    /// that are not the terminal of a recognized frame, and calls to
+    /// `TryFinallyExit` outside every recognized finally frame. A flow whose
+    /// entry lies inside a protected region, or that holds a frame of another
+    /// form, has some. So has a Delphi constructor that unlinks the frame
+    /// `ClassCreate` opened.
+    pub frame_orphans: u16,
+    /// Kept interrupt and trap instructions (`int`, `int3`, `ud2` and the
+    /// like) and transaction starts (`xbegin`), whose successor is not
+    /// modeled.
+    pub traps: u16,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -453,6 +468,14 @@ pub struct Flow {
     pub metrics: FlowMetrics,
 }
 
+/// Upper bound of the comparisons of one binary search over `len` items.
+/// The standard library halves the remaining size rounding up, which takes
+/// `ceil(log2(len))` comparisons, and compares once more at the end. The bit
+/// length of `len` plus one bounds that for every `len`, zero included.
+pub(crate) fn search_work(len: usize) -> u64 {
+    u64::from(usize::BITS - len.leading_zeros()) + 1
+}
+
 impl Flow {
     pub fn block_at(&self, rva: Rva) -> Option<&BasicBlock> {
         let index = self.block_index.partition_point(|&start| start <= rva.0);
@@ -465,16 +488,53 @@ impl Flow {
         &self.block_index
     }
 
-    /// Whether the absence of an address from this flow is an answer, that
-    /// is, whether recovery from the entry left no successor pending under
-    /// the enabled options. It would require a `Complete` status, exception
-    /// handlers and jump tables both recovered, and no `IndirectBranch`,
-    /// `Deferred` or `OutsideSpan` reference. Construction recovers neither
-    /// handlers nor tables, so no flow is exhaustive. Even an exhaustive flow
-    /// would not prove that an absent address is data or that it belongs to
-    /// no other function.
+    /// Whether recovery from the entry of this flow left no successor
+    /// pending, under the hypotheses the CFG models. Then an address the
+    /// flow does not hold is not reached from this entry by the modeled
+    /// transfers. It does not prove that the address is data, that no other
+    /// function holds it, that every function of the image was recovered, or
+    /// that exceptional execution is fully described.
+    ///
+    /// It requires both structure families (`include_exceptions` and
+    /// `include_jump_tables`), a `Complete` status, no frame transition of a
+    /// frame the flow does not hold (`FlowMetrics::frame_orphans`), no trap
+    /// (`FlowMetrics::traps`), and no unresolved reference other than an
+    /// unresolved call or a direct jump to another function
+    /// (`UnresolvedReason::TargetFunction`). Any other unresolved reference
+    /// (an indirect or far branch, a target outside the span or the code, a
+    /// deferred or overlapping target, a rejected jump table or exception
+    /// frame) leaves a successor unknown.
+    ///
+    /// The hypotheses are that calls return unless they call `RaiseExcept`
+    /// or `RaiseAgain`, that a direct jump to a start with strong metadata
+    /// leaves the function, that the exceptional exit of a finally body and
+    /// the propagation of an exception leave the function through the RTL,
+    /// and that the entry is not inside the protected region of a frame
+    /// opened before it. That last one is checked only through the frame
+    /// transitions the flow reaches, so a flow whose paths never leave such a
+    /// region normally is not told apart. A frame opened by a called routine
+    /// counts as one the flow does not hold, so a Delphi constructor that
+    /// unlinks the frame of `ClassCreate` is never exhaustive.
     pub fn exhaustive(&self) -> bool {
-        false
+        let options = self.key.options;
+        options.include_exceptions
+            && options.include_jump_tables
+            && self.status == FlowStatus::Complete
+            && self.metrics.frame_orphans == 0
+            && self.metrics.traps == 0
+            && self.unresolved.iter().all(|edge| {
+                edge.reason == UnresolvedReason::TargetFunction
+                    || self
+                        .calls
+                        .binary_search_by_key(&edge.site_rva, |call| call.site_rva)
+                        .is_ok_and(|at| self.calls[at].kind == CallKind::Unresolved(edge.reason))
+            })
+    }
+
+    /// Upper bound of the work of `exhaustive`, one binary search over the
+    /// calls for every unresolved reference, charged before it runs.
+    pub fn exhaustive_work(&self) -> u64 {
+        (self.unresolved.len() as u64).saturating_mul(search_work(self.calls.len()))
     }
 
     pub(crate) fn empty(key: FlowKey, status: FlowStatus) -> Self {
@@ -493,5 +553,56 @@ impl Flow {
             live_bytes: 0,
             metrics: FlowMetrics::default(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::search_work;
+    use std::cell::Cell;
+
+    /// Most comparator and predicate calls of `binary_search_by_key` and
+    /// `partition_point` over `len` sorted items, for every key below, at and
+    /// above each item.
+    fn most_comparisons(len: usize) -> u64 {
+        let items: Vec<u64> = (0..len as u64).map(|item| 2 * item + 1).collect();
+        let calls = Cell::new(0u64);
+        let mut most = 0;
+        for key in 0..=2 * len as u64 + 1 {
+            calls.set(0);
+            let _ = items.binary_search_by_key(&key, |&item| {
+                calls.set(calls.get() + 1);
+                item
+            });
+            most = most.max(calls.get());
+            calls.set(0);
+            let _ = items.partition_point(|&item| {
+                calls.set(calls.get() + 1);
+                item <= key
+            });
+            most = most.max(calls.get());
+        }
+        most
+    }
+
+    #[test]
+    fn search_work_bounds_the_comparisons_of_the_standard_searches() {
+        let sizes = [
+            0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 63, 64, 65, 127, 1000, 1025,
+        ];
+        for len in sizes.into_iter().chain(0..300) {
+            let most = most_comparisons(len);
+            assert!(most <= search_work(len), "{len} items, {most} comparisons");
+        }
+        // Sizes that are not powers of two need one comparison more than the
+        // bit length, which the bound covers.
+        for len in [3, 5, 7, 9, 63, 65] {
+            assert_eq!(
+                most_comparisons(len),
+                u64::from(usize::BITS - len.leading_zeros()) + 1
+            );
+        }
+        assert!(most_comparisons(0) <= search_work(0));
+        assert_eq!(search_work(usize::MAX), u64::from(usize::BITS) + 1);
     }
 }
