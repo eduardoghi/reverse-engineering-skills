@@ -263,6 +263,7 @@ fn probe_builds(case: &Case, options: FlowOptions) -> Report {
             )
             .unwrap();
         leases.push(lease);
+        assert_conserved(&budget, &leases, &cache);
         cache
             .get(
                 &indexes.view,
@@ -273,11 +274,25 @@ fn probe_builds(case: &Case, options: FlowOptions) -> Report {
                 &mut budget,
             )
             .unwrap();
+        assert_conserved(&budget, &leases, &cache);
     }
     drop(leases);
     drop(cache);
+    assert!(budget.accounting_consistent());
     drop(budget);
     test_alloc::stop()
+}
+
+/// Temporary memory ends with each build, retained memory is what leases
+/// and the cache hold, and live memory is the sum of the three pools.
+fn assert_conserved(budget: &CfgBudget<'_>, leases: &[FlowLease], cache: &FlowCache) {
+    assert_eq!(budget.temp_bytes(), 0);
+    let leased: u64 = leases.iter().map(|lease| lease.live_bytes).sum();
+    assert_eq!(budget.retained_bytes(), leased + cache.retained_bytes());
+    assert_eq!(
+        budget.live_bytes(),
+        budget.temp_bytes() + budget.retained_bytes() + budget.session_bytes()
+    );
 }
 
 #[test]
@@ -380,4 +395,75 @@ fn every_locator_event_is_covered_by_the_charge() {
         "{built} owners, {evictions} evictions"
     );
     assert_covered("locator", report);
+}
+
+#[test]
+fn release_before_destruction_is_detected_by_the_probe() {
+    let mut parent = Budget::default();
+    let mut budget = CfgBudget::new(&mut parent, CfgLimits::default());
+    test_alloc::start();
+    budget.reserve_temp(64).unwrap();
+    let buffer: Vec<u8> = Vec::with_capacity(64);
+    budget.release_temp(64);
+    drop(buffer);
+    let report = test_alloc::stop();
+    assert_eq!(report.worst_excess, 64, "{report:?}");
+}
+
+#[test]
+fn refused_reservations_leave_the_counters_unchanged() {
+    let mut parent = Budget::new(crate::Limits {
+        memory_bytes: 1000,
+        ..crate::Limits::default()
+    });
+    let limits = CfgLimits {
+        temp_live_bytes: 600,
+        ..CfgLimits::default()
+    };
+    let mut budget = CfgBudget::new(&mut parent, limits);
+    budget.reserve_temp(500).unwrap();
+    let snapshot = |budget: &CfgBudget<'_>| {
+        (
+            budget.temp_bytes(),
+            budget.live_bytes(),
+            budget.peak_live_bytes(),
+            budget.cumulative_bytes(),
+            budget.parent_used_memory(),
+        )
+    };
+    let before = snapshot(&budget);
+    assert!(matches!(
+        budget.reserve_temp(101),
+        Err(CfgStop::Resource(CfgResource::TempMemory))
+    ));
+    assert_eq!(snapshot(&budget), before);
+    budget.limits.temp_live_bytes = 10_000;
+    assert!(matches!(budget.reserve_temp(501), Err(CfgStop::Budget(_))));
+    assert_eq!(snapshot(&budget), before);
+    assert!(budget.accounting_consistent());
+}
+
+#[test]
+fn an_inconsistent_release_frees_only_what_the_pool_holds() {
+    super::budget::TOLERATE_INCONSISTENCY.with(|tolerate| tolerate.set(true));
+    let mut parent = Budget::default();
+    let mut budget = CfgBudget::new(&mut parent, CfgLimits::default());
+    budget.reserve_temp(100).unwrap();
+    budget.reserve_retained(40).unwrap();
+    budget.release_temp(150);
+    assert_eq!(budget.temp_bytes(), 0);
+    assert_eq!(budget.retained_bytes(), 40);
+    assert_eq!(budget.live_bytes(), 40);
+    assert!(!budget.accounting_consistent());
+    super::budget::TOLERATE_INCONSISTENCY.with(|tolerate| tolerate.set(false));
+}
+
+#[test]
+#[cfg(debug_assertions)]
+#[should_panic(expected = "a release exceeds the bytes held by its pool")]
+fn an_inconsistent_release_stops_debug_builds() {
+    let mut parent = Budget::default();
+    let mut budget = CfgBudget::new(&mut parent, CfgLimits::default());
+    budget.reserve_retained(10).unwrap();
+    budget.release_retained(11);
 }

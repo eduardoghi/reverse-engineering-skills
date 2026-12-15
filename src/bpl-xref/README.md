@@ -364,8 +364,13 @@ work spent re-decoding. The limits are `temp_live_bytes`, `cache_live_bytes`
 remaining parent budget. Collections charge their added capacity before they
 grow, including blocks, edges, calls, unresolved references, the decode map, the
 pending queue, the leader set, the sets of failed and rejected candidates, the
-overlap-resolution arrays and the cache's administrative vectors. Releasing
-temporary or retained memory lowers live bytes only. Cumulative allocations and
+overlap-resolution arrays and the cache's administrative vectors. Memory is
+released only after the buffers it covered are destroyed, including leases,
+evicted and replaced cache entries and the relocation index of another image.
+Releasing more than a pool or a builder holds is an accounting defect. Debug
+builds assert, and release builds free only what is held and mark the session
+inconsistent (`CfgBudget::accounting_consistent`). Releasing temporary or
+retained memory lowers live bytes only. Cumulative allocations and
 work are never restored, so eviction cannot make room by forgetting what was
 already spent.
 

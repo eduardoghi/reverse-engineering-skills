@@ -230,7 +230,55 @@ struct Shared {
     session_bytes: u64,
     reserved_work: u64,
     reserved_temp: u64,
+    /// A release exceeded the bytes held by its pool or by its builder.
+    inconsistent: bool,
     stats: CfgStats,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Lets a unit test exercise the release-build handling of an
+    /// inconsistent release, which debug builds assert against.
+    pub(crate) static TOLERATE_INCONSISTENCY: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+/// Reports a release that exceeds what was reserved. Debug builds stop
+/// there, unless the thread is already unwinding. Release builds keep the
+/// conservative state set by the caller.
+fn report_inconsistency() {
+    #[cfg(test)]
+    if TOLERATE_INCONSISTENCY.with(std::cell::Cell::get) {
+        return;
+    }
+    debug_assert!(
+        std::thread::panicking(),
+        "a release exceeds the bytes held by its pool"
+    );
+}
+
+impl Shared {
+    /// Lowers `pool` by `bytes`, after the memory they covered was destroyed.
+    /// Releasing more than the pool holds releases only what it holds and
+    /// marks the session inconsistent, so no capacity that was not charged
+    /// becomes reusable.
+    #[cfg_attr(test, track_caller)]
+    fn release(&mut self, pool: Pool, bytes: u64) {
+        let held = match pool {
+            Pool::Temp => &mut self.temp_bytes,
+            Pool::Retained => &mut self.retained_bytes,
+            Pool::Session => &mut self.session_bytes,
+        };
+        let released = bytes.min(*held);
+        *held -= released;
+        if released < bytes {
+            self.inconsistent = true;
+            report_inconsistency();
+        }
+        self.live_bytes = self.temp_bytes + self.retained_bytes + self.session_bytes;
+        #[cfg(test)]
+        crate::test_alloc::charge(-(released as i64));
+    }
 }
 
 /// Session-local child budget. Decoder work is observed from the parent after
@@ -265,8 +313,9 @@ impl CfgSessionHandle {
         self.session_id
     }
 
+    #[cfg_attr(test, track_caller)]
     pub(crate) fn release_retained(&self, bytes: u64) {
-        CfgBudget::release_retained_shared(&self.shared, bytes);
+        self.shared.borrow_mut().release(Pool::Retained, bytes);
     }
 }
 
@@ -440,7 +489,9 @@ impl<'a> CfgBudget<'a> {
             if index.image_id() == image.id() {
                 return Ok(index);
             }
-            self.release_session(index.bytes());
+            let bytes = index.bytes();
+            drop(index);
+            self.release_session(bytes);
         }
         let bound = RelocationIndex::reserve_bound(image);
         self.reserve_bytes(bound, Pool::Session)?;
@@ -456,7 +507,9 @@ impl<'a> CfgBudget<'a> {
         };
         self.release_session(bound.saturating_sub(index.bytes()));
         if let Err(stop) = observed {
-            self.release_session(index.bytes());
+            let bytes = index.bytes();
+            drop(index);
+            self.release_session(bytes);
             return Err(stop);
         }
         Ok(index)
@@ -466,13 +519,23 @@ impl<'a> CfgBudget<'a> {
         self.relocations = Some(index);
     }
 
+    #[cfg_attr(test, track_caller)]
     fn release_session(&mut self, bytes: u64) {
-        let mut shared = self.shared.borrow_mut();
-        let bytes = bytes.min(shared.session_bytes);
-        shared.session_bytes -= bytes;
-        shared.live_bytes = shared.live_bytes.saturating_sub(bytes);
-        #[cfg(test)]
-        crate::test_alloc::charge(-(bytes as i64));
+        self.shared.borrow_mut().release(Pool::Session, bytes);
+    }
+
+    /// Marks the session inconsistent after a builder released more than it
+    /// held. Later reservations are then charged in full.
+    pub(crate) fn note_inconsistency(&mut self) {
+        self.shared.borrow_mut().inconsistent = true;
+        report_inconsistency();
+    }
+
+    /// Whether every release so far matched a reservation. After a release
+    /// that exceeded its pool, the session no longer reuses released
+    /// capacity and charges every later reservation to the parent in full.
+    pub fn accounting_consistent(&self) -> bool {
+        !self.shared.borrow().inconsistent
     }
 
     /// Charges construction work before `finish`, keeping the finish reserve
@@ -599,13 +662,9 @@ impl<'a> CfgBudget<'a> {
         self.reserve_bytes(bytes, Pool::Temp)
     }
 
+    #[cfg_attr(test, track_caller)]
     pub(crate) fn release_temp(&mut self, bytes: u64) {
-        let mut shared = self.shared.borrow_mut();
-        let bytes = bytes.min(shared.temp_bytes);
-        shared.temp_bytes -= bytes;
-        shared.live_bytes = shared.live_bytes.saturating_sub(bytes);
-        #[cfg(test)]
-        crate::test_alloc::charge(-(bytes as i64));
+        self.shared.borrow_mut().release(Pool::Temp, bytes);
     }
 
     /// Reserve memory whose lifetime outlives construction. It is capped by
@@ -629,17 +688,9 @@ impl<'a> CfgBudget<'a> {
         self.reserve_bytes(bytes, Pool::Retained)
     }
 
+    #[cfg_attr(test, track_caller)]
     pub(crate) fn release_retained(&mut self, bytes: u64) {
-        Self::release_retained_shared(&self.shared, bytes);
-    }
-
-    fn release_retained_shared(shared: &Rc<RefCell<Shared>>, bytes: u64) {
-        let mut shared = shared.borrow_mut();
-        let bytes = bytes.min(shared.retained_bytes);
-        shared.retained_bytes -= bytes;
-        shared.live_bytes = shared.live_bytes.saturating_sub(bytes);
-        #[cfg(test)]
-        crate::test_alloc::charge(-(bytes as i64));
+        self.shared.borrow_mut().release(Pool::Retained, bytes);
     }
 
     /// Move accounted temporary memory to retained memory without charging
@@ -707,10 +758,7 @@ impl Drop for CfgBudget<'_> {
         self.relocations = None;
         let mut shared = self.shared.borrow_mut();
         let bytes = shared.session_bytes;
-        shared.session_bytes = 0;
-        shared.live_bytes = shared.live_bytes.saturating_sub(bytes);
-        #[cfg(test)]
-        crate::test_alloc::charge(-(bytes as i64));
+        shared.release(Pool::Session, bytes);
     }
 }
 
@@ -735,8 +783,12 @@ impl std::ops::Deref for FlowLease {
 }
 
 impl Drop for FlowLease {
+    /// The vectors are destroyed before their bytes are released.
     fn drop(&mut self) {
-        CfgBudget::release_retained_shared(&self.shared, self.flow.live_bytes);
+        let bytes = self.flow.live_bytes;
+        let empty = Flow::empty(self.flow.key, self.flow.status);
+        drop(std::mem::replace(&mut self.flow, empty));
+        self.shared.borrow_mut().release(Pool::Retained, bytes);
     }
 }
 

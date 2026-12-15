@@ -348,10 +348,9 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
         Ok(())
     }
 
+    #[cfg_attr(test, track_caller)]
     fn temp_release(&mut self, bytes: u64) {
-        let bytes = bytes.min(self.temp_bytes);
-        self.budget.release_temp(bytes);
-        self.temp_bytes -= bytes;
+        release_temp_accounted(self.budget, &mut self.temp_bytes, bytes);
     }
 
     fn sync_finish_reserve(&mut self) {
@@ -1734,6 +1733,19 @@ fn reserve_temp_accounted(
     Ok(())
 }
 
+/// Releases `bytes` of the temporary memory that a builder holds, after the
+/// memory they covered was destroyed. More than it holds is an accounting
+/// defect, and only what it holds is released.
+#[cfg_attr(test, track_caller)]
+fn release_temp_accounted(budget: &mut CfgBudget<'_>, temp_bytes: &mut u64, bytes: u64) {
+    let released = bytes.min(*temp_bytes);
+    if released < bytes {
+        budget.note_inconsistency();
+    }
+    budget.release_temp(released);
+    *temp_bytes -= released;
+}
+
 /// Charges the capacity growth of `vec` before the push. While the buffer
 /// grows, the old and the new buffer are both live, so the old capacity is
 /// charged too until the push returns.
@@ -1904,8 +1916,7 @@ fn normalize_flow_in_place(
         }
     }
     drop(reachable);
-    budget.release_temp(reachable_bytes);
-    *temp_bytes = temp_bytes.saturating_sub(reachable_bytes);
+    release_temp_accounted(budget, temp_bytes, reachable_bytes);
     Ok(Normalized { dropped, deferred })
 }
 

@@ -2,7 +2,9 @@
 //! reallocation of the current thread, the heap requested since a probe
 //! started with the bytes the budgets had charged for live memory by then.
 //!
-//! The library mirrors its charges with [`charge`] in test builds. A
+//! The library mirrors its charges with [`charge`] in test builds, and every
+//! release is also an event, so a release before the destruction of the
+//! memory it covered shows as heap above the charge. A
 //! reallocation counts the old and the new buffer together, since both are
 //! live while the contents are copied. Sizes are the requested layouts, so
 //! allocator rounding is outside the comparison.
@@ -34,6 +36,10 @@ thread_local! {
 }
 
 fn observe(requested: i64) {
+    observe_at(requested, None);
+}
+
+fn observe_at(requested: i64, site: Option<&'static Location<'static>>) {
     let _ = ACTIVE.try_with(|active| {
         if !active.get() {
             return;
@@ -45,7 +51,7 @@ fn observe(requested: i64) {
         if real - charged > WORST.get() {
             WORST.set(real - charged);
             WORST_SIZE.set(requested);
-            WORST_SITE.set(LAST_SITE.get());
+            WORST_SITE.set(site.or(LAST_SITE.get()));
         }
     });
 }
@@ -93,9 +99,13 @@ unsafe impl GlobalAlloc for Counting {
 #[track_caller]
 pub(crate) fn charge(bytes: i64) {
     let _ = CHARGED.try_with(|charged| charged.set(charged.get() + bytes));
+    let caller = Location::caller();
     if bytes > 0 {
-        let caller = Location::caller();
         let _ = LAST_SITE.try_with(|site| site.set(Some(caller)));
+    } else {
+        // A release must follow the destruction of what it covered, so the
+        // heap still fits the lowered charge.
+        observe_at(0, Some(caller));
     }
 }
 
