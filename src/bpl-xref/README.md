@@ -602,9 +602,9 @@ construction is the single exploration and resolution described above.
 
 A site is `jmp dword ptr [index*4 + disp32]` without a base register, with an
 index other than `esp`. Its bound must dominate it on a linear chain of at most
-`MAX_BOUND_CHAIN` kept instructions linked by fallthrough, the jump included. No instruction of the
-chain after the comparison may be the target of a kept branch, of a structure,
-or the entry. The accepted bounds are these:
+`MAX_BOUND_CHAIN` kept instructions linked by fallthrough, the jump included.
+No instruction of the chain after the comparison may be the target of a kept
+branch, of a structure, or the entry. The accepted bounds are these:
 
 - `cmp selector, imm` followed by `ja` (count `imm + 1`) or `jae` (count `imm`),
   with no flag write between them and the fallthrough leading to the jump;
@@ -673,15 +673,15 @@ An opening is `push ebp; push H; push fs:[r]; mov fs:[r], esp` with the same
 base register in both `fs` instructions, or the same sequence with absolute
 `fs:[0]` operands, and all four instructions must be kept. A kept `push ebp`
 that starts the bytes of an opening whose other instructions are not kept is
-`ExceptionOpening`. `H` is a stub
-`jmp rel32` to the routine or to an import thunk `jmp dword [slot]` of it, the
-only stub form found in the Inno Setup binaries and packages A, B and C. Parts
-of the frame placed after the stub start at the end of that instruction. The
-routine is identified by its export name, by the name of the import behind the
-thunk, or by the byte signature of the Delphi 2009 to 12 RTL. Names must be decorated
+`ExceptionOpening`. `H` is a stub `jmp rel32` to the routine or to an import
+thunk `jmp dword [slot]` of it, the only stub form found in the Inno Setup
+binaries and packages A, B and C. Parts of the frame placed after the stub
+start at the end of that instruction. The routine is identified by its export
+name, by the name of the import behind the thunk, or by the byte signature of
+the Delphi 2009 to 12 RTL. Names must be decorated
 (`@System@@HandleFinally$qqrv` and the like). A signature is accepted only for
-the complete frame shape below, and an unknown routine is
-`ExceptionStub`. The routine gives the kind.
+the complete frame shape below, and an unknown routine is `ExceptionStub`. The
+routine gives the kind.
 
 - `HandleFinally` (finally). The stub is followed by `jmp L` with `L` before
   `H` and after the opening. The finally body starts at `L` and ends with
@@ -751,17 +751,43 @@ frames than `MAX_RECOVERY_ROUNDS` ends with `RecoveryRounds`.
 `Complete` means complete within the enabled scope. Exception handlers when
 `include_exceptions` is off, jump tables when `include_jump_tables` is off and
 the final `stack_pointer_increment` model are not implemented, so a flow that
-reaches only ordinary code is still complete. An unresolved indirect call or indirect branch does not make the
-intraprocedural flow incomplete.
+reaches only ordinary code is still complete. An unresolved indirect call or
+indirect branch does not make the intraprocedural flow incomplete.
 
 `Complete` therefore does not mean that an address missing from the flow is not
-code of the function. `Flow::exhaustive()` answers that question and is false
-for every flow, because it requires handlers and jump tables to be recovered,
-a `Complete` status and no `IndirectBranch`, `Deferred` or `OutsideSpan`
-reference. Even an exhaustive flow would not prove that an absent address is
-data or that it belongs to no other function. `FlowOptions::LOCATE` is the
-profile of the location queries, shared so they reuse the same cached flows. It
-equals the default options.
+code of the function. `Flow::exhaustive()` says whether recovery from the entry
+left no successor pending under the hypotheses the CFG models. It requires
+both structure families, a `Complete` status, no trap
+(`FlowMetrics::traps`, a kept `int`, `int3`, `ud2` or the like), no frame
+transition of a frame the flow does not hold (`FlowMetrics::frame_orphans`),
+and no unresolved reference other than an unresolved call or a direct jump to
+another function (`TargetFunction`). An indirect or far branch, a target
+outside the span or the code, a deferred or overlapping target and a rejected
+jump table or exception frame leave a successor unknown.
+
+The hypotheses are these:
+
+- a call returns unless it calls `RaiseExcept` or `RaiseAgain`, so an unknown
+  routine that does not return makes the flow larger, never smaller;
+- a direct jump to a start with strong metadata leaves the function;
+- the exceptional exit of a finally body, the propagation of an exception and
+  the entry of a handler stub go through the RTL, which the CFG does not model;
+- the entry is not inside the protected region of a frame opened before it.
+
+The last one is checked through the frame transitions that the flow reaches. A
+write through `fs` outside the opening and stub of every recognized frame, a
+`ret` before a `HandleFinally` stub that is not the terminal of a recognized
+frame, and a call to `TryFinallyExit` outside every recognized finally frame
+count as frame orphans. An entry whose paths never leave such a region
+normally, because they all raise or exit through `TryFinallyExit`, shows no
+transition and is not told apart. An exhaustive flow therefore says nothing
+about other functions. It does not prove that an absent address is data, that
+no other function holds it, that every function of the image was recovered, or
+that exceptional execution is fully described.
+
+`FlowOptions::LOCATE` is the profile of the location queries, shared so they
+reuse the same cached flows. It has the default limits and recovers exception
+handlers and jump tables. `FlowOptions::default()` keeps both families off.
 
 `Partial` carries a reason, either a resource or a structural cause. Resources
 keep the CFG's own quotas apart from the parent's. `SessionWork`, `FlowWork`,
@@ -839,37 +865,52 @@ released after every working buffer is dropped.
 A flow answers for its instructions only as far as its status allows. A flow
 that is `Complete` or partial by `UnresolvedTarget` is reliable. A flow stopped
 by a quota of its own (`Instructions`, `Blocks`, `Edges`, `Span`, `FlowWork`,
-`SingleFlow`, `RecoveryRounds`, `ExceptionDepth`) is reliable only when its start has strong metadata (an exported
-function name or a published method). A flow with an invalid instruction or a
-structural conflict, in its status or in any unresolved reference, is not
-reliable alone, because the status keeps only the first cause. Strong metadata
-at the start does not make the other boundaries of such a flow reliable. A flow
-stopped by a quota shared with the rest of the session (session or parent work,
-parent, temporary, retained or live memory, or `Redecode`) depends on what ran
-before it, so it turns the answer into `Budget`, as does a re-decode or a query
-charge that does not fit. Exhaustion is never reported as another answer.
-The cache can change which addresses get `Budget` in one case. `FlowCache::get`
-builds a missing flow before it evicts older entries, so with a full cache a
-build may stop at the retained memory quota where an empty cache would let it
-finish. The answer is then `Budget(Cfg(RetainedMemory))`, never another one.
+`SingleFlow`, `RecoveryRounds`, `ExceptionDepth`) is reliable only when its
+start has strong metadata (an exported function name or a published method). A
+flow with an invalid instruction or a structural conflict, in its status or in
+any unresolved reference, is not reliable alone, because the status keeps only
+the first cause. Strong metadata at the start does not make the other boundaries
+of such a flow reliable. A flow stopped by a quota shared with the rest of the
+session (session or parent work, parent, temporary, retained or live memory, or
+`Redecode`) depends on what ran before it, so it turns the answer into `Budget`,
+as does a re-decode or a query charge that does not fit. Exhaustion is never
+reported as another answer. The cache can change which addresses get `Budget` in
+one case. `FlowCache::get` builds a missing flow before it evicts older entries,
+so with a full cache a build may stop at the retained memory quota where an
+empty cache would let it finish. The answer is then
+`Budget(Cfg(RetainedMemory))`, never another one.
+
+The candidate flows recover exception handlers and jump tables, so handler
+bodies, finally bodies, `on` handlers and case targets are covered like any
+other instruction. An address in the table data that a flow recognized (an
+address table, the index table of a two-level table or an `on` table) is
+covered by that flow as data.
 
 `decoded_at` answers `Start` or `Inside` from the nearest reliable covering
-flow when no candidate disagrees, `Conflict` with the first two disagreeing
-observations (a start in one flow and an interior or another instruction in
-another, reliable or not), `Insufficient` when only unreliable flows cover the
-address, `NotRecovered` when no candidate covers it, `Budget` and `NotCode`.
-`Absent` is reserved for addresses that no reliable and exhaustive candidate
-covers, and is never produced while no flow is exhaustive. Every positive
-answer carries the `FlowKey`, the start evidence, the status and the
-exhaustiveness of the flow behind it. `owner_of` ranks reliable covering flows
-by the strength of their start (exported function or published method, then VMT
-slot or unclassified export, then call target, prologue or section start)
-before distance, so a weak start never wins over a stronger one that covers the
-address. When the strongest covering flow is not reliable, the answer is
-`Insufficient` with its observation, even if a weaker reliable flow covers the
-address. Within the winning strength, the nearest start wins when all agree
-and the answer is `Ambiguous` otherwise. `NotRecovered` names the nearest
-candidate start, which is not checked to reach the address.
+flow when no candidate disagrees, `Data` when that flow holds the address in
+table data it recognized, `Conflict` with the first two disagreeing
+observations (a start in one flow and an interior, another instruction or
+table data in another, reliable or not), `Insufficient` when only unreliable
+flows cover the address, `Budget` and `NotCode`. When no candidate covers the
+address, the answer is `Absent` only if every candidate is reliable and
+exhaustive and none of them leaves the address in code it knows of but does
+not explore (the gap after a call that does not return, an unreached finally
+continuation or the stub of a recognized frame, which only the RTL enters).
+Otherwise it is `NotRecovered`. `Absent` is an answer about the examined flows.
+It does not prove that the address is data, that a function whose start is not
+one of the candidates does not hold it, or that the address is dead, and
+`owner_of` never names an owner from it. `Data` is data for that flow only,
+not a proof like `Place::KnownData`. Every positive answer carries the
+`FlowKey`, the start evidence, the status and the exhaustiveness of the flow
+behind it. `owner_of` counts table data as covered and ranks reliable covering
+flows by the strength of their start (exported function or published method,
+then VMT slot or unclassified export, then call target, prologue or section
+start) before distance, so a weak start never wins over a stronger one that
+covers the address. When the strongest covering flow is not reliable, the
+answer is `Insufficient` with its observation, even if a weaker reliable flow
+covers the address. Within the winning strength, the nearest start wins when
+all agree and the answer is `Ambiguous` otherwise. `NotRecovered` names the
+nearest candidate start, which is not checked to reach the address.
 
 ### Measurements
 
@@ -882,12 +923,16 @@ cargo run --release --example cfg_probe -- dump FILE 0 0xSTART,0xSTART
 BPL_XREF_CFG_TABLES=1 cargo run --release --example cfg_probe -- tables FILE 1000000
 BPL_XREF_CFG_TABLES=1 cargo run --release --example cfg_probe -- cover FILE 0 0xADDRESS
 BPL_XREF_CFG_EXCEPTIONS=1 cargo run --release --example cfg_probe -- frames FILE 1000000
+BPL_XREF_CFG_LOCATE=1 cargo run --release --example cfg_probe -- exhaustive FILE 1000000
 ```
 
 `BPL_XREF_CFG_TABLES=1` enables `include_jump_tables`, `tables` prints one line
 per table site, `BPL_XREF_CFG_EXCEPTIONS=1` enables `include_exceptions`,
-`frames` prints one line per recognized frame and per rejected opening, and `cover` builds the flow of the closest indexed start below
-each address. `BPL_XREF_CFG_ALL_STARTS=1` uses every indexed start instead of the
+`frames` prints one line per recognized frame and per rejected opening, and
+`cover` builds the flow of the closest indexed start below each address.
+`BPL_XREF_CFG_LOCATE=1` builds with `FlowOptions::LOCATE`, and `exhaustive`
+prints whether each flow is exhaustive and every cause that keeps it from
+being so. `BPL_XREF_CFG_ALL_STARTS=1` uses every indexed start instead of the
 metadata starts, and `BPL_XREF_CFG_SESSION_WORK` raises the session quota for
 whole-image sweeps.
 
@@ -899,23 +944,29 @@ memory and 2.9 MiB cumulative allocations. Package A took 3.4 ms,
 corpora, not proven ceilings.
 
 The location probe prints the answers for a list of hexadecimal addresses, one
-session per chunk, and counts the work of batches against single queries:
+session per chunk, counts the work of batches against single queries, and
+answers single queries in order in one session:
 
 ```sh
 cargo run --release --example locate_probe -- query FILE ADDRESSES 200
 cargo run --release --example locate_probe -- bench FILE ADDRESSES
+cargo run --release --example locate_probe -- session FILE ADDRESSES
 ```
 
 The cost of a location query is the construction of its candidate flows, not
-the re-decoding. On the Inno Setup 6.4.3 compiler DLL, 250 random code addresses
-cost 10.3 M work units and 735 flow builds as one batch, against 14.1 M and 853
-builds as single queries sharing one cache, with the same 1 274 re-decoded
-instructions. With the default limits, single queries of 1 000 addresses in one
-session answer `Budget` for 861 of them. A candidate start that falls in data
-inside the code section can cost millions of units by itself (one flow of that
-DLL costs 6.6 M), so a consumer that locates many addresses must split them over
-sessions, as for full sweeps. With every candidate flow already in the cache, a
-single query costs 64 work units per re-decoded instruction plus 66 to 160
-units for the plan and the cache lookups (194 to 2 690 units in all on the
-synthetic image of the tests) and 632 cumulative bytes of the parent budget for
-its working memory and answer.
+the re-decoding. On the Inno Setup 6.4.3 compiler DLL, with enlarged limits,
+250 random code addresses cost 11.3 M work units and 735 flow builds as one
+batch, against 21.6 M and 884 builds as single queries sharing one cache, with
+the same 1 321 re-decoded instructions. Recovering handlers and jump tables
+raised these from 10.3 M and 14.1 M. With the default limits, single queries of
+1 000 addresses in one session answer `Budget` for 884 of them. In one session
+of single queries with the default limits, the parent memory refuses the
+answers after 729 of 1 009 addresses of Inno Setup 5.5.8 and 780 of 1 012 of
+ISCC 7.1.1, where the profile without structures answered all of them. A
+candidate start that falls in data inside the code section can cost millions
+of units by itself (one flow of that DLL costs 6.6 M), so a consumer that
+locates many addresses must split them over sessions, as for full sweeps. With
+every candidate flow already in the cache, a single query costs 64 work units
+per re-decoded instruction plus 66 to 160 units for the plan and the cache
+lookups (194 to 2 690 units in all on the synthetic image of the tests) and 632
+cumulative bytes of the parent budget for its working memory and answer.
