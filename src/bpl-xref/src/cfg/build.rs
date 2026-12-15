@@ -12,7 +12,7 @@ use std::mem::size_of;
 
 use iced_x86::{ConditionCode, FlowControl};
 
-use super::budget::parent_resource;
+use super::budget::{LoanError, parent_resource};
 use super::*;
 use crate::code_index::{CodeIndex, StartEvidence};
 use crate::symbols::{ImportSlot, ImportTable};
@@ -262,19 +262,13 @@ pub(crate) fn build_flow_accounted<'a, 'b, 'c>(
         return Ok(builder.finish(key));
     }
     builder.enqueue(start_rva.0);
-    let factory = match builder.budget.take_factory() {
-        Ok(factory) => factory,
-        Err(stop) => {
+    let mut decoder = match builder.budget.lend_decoder(image) {
+        Ok(decoder) => decoder,
+        Err(LoanError::Stop(stop)) => {
             builder.stop(stop);
             return Ok(builder.finish(key));
         }
-    };
-    let mut decoder = match Decoder::with_factory(image, factory) {
-        Ok(decoder) => decoder,
-        Err((_, factory)) => {
-            builder.budget.return_factory(factory);
-            return Ok(builder.finish(key));
-        }
+        Err(LoanError::Image) => return Ok(builder.finish(key)),
     };
     let work_before = builder.budget.session_work();
     if options.recovers_structures() {
@@ -282,7 +276,7 @@ pub(crate) fn build_flow_accounted<'a, 'b, 'c>(
     } else {
         builder.decode(&mut decoder, decode_kind);
     }
-    builder.budget.return_factory(decoder.into_factory());
+    drop(decoder);
     let decode_work = builder.budget.session_work().saturating_sub(work_before);
     match build_kind {
         BuildKind::Reconstruction => builder.metrics.reconstruction_work = decode_work,
@@ -2235,16 +2229,15 @@ mod tests {
         );
         builder.reverse_pending = reverse;
         builder.enqueue(0x1000);
-        let factory = builder.budget.take_factory().unwrap();
-        let mut decoder = Decoder::with_factory(&view, factory)
-            .map_err(|(e, _)| e)
-            .unwrap();
+        let Ok(mut decoder) = builder.budget.lend_decoder(&view) else {
+            panic!("the decoder is lent");
+        };
         if options.recovers_structures() {
             builder.recover_structures(&mut decoder, WorkKind::InitialDecode);
         } else {
             builder.decode(&mut decoder, WorkKind::InitialDecode);
         }
-        builder.budget.return_factory(decoder.into_factory());
+        drop(decoder);
         let key = FlowKey {
             image_id: view.id(),
             start: Va(0x40_1000),
@@ -2875,12 +2868,11 @@ mod tests {
             &mut budget,
         );
         builder.enqueue(0x1000);
-        let factory = builder.budget.take_factory().unwrap();
-        let mut decoder = Decoder::with_factory(&view, factory)
-            .map_err(|(e, _)| e)
-            .unwrap();
+        let Ok(mut decoder) = builder.budget.lend_decoder(&view) else {
+            panic!("the decoder is lent");
+        };
         builder.recover_structures(&mut decoder, WorkKind::InitialDecode);
-        builder.budget.return_factory(decoder.into_factory());
+        drop(decoder);
         let probes = builder.continuation_probes;
         let key = FlowKey {
             image_id: view.id(),
@@ -2935,12 +2927,11 @@ mod tests {
             &mut budget,
         );
         builder.enqueue(0x1000);
-        let factory = builder.budget.take_factory().unwrap();
-        let mut decoder = Decoder::with_factory(&view, factory)
-            .map_err(|(e, _)| e)
-            .unwrap();
+        let Ok(mut decoder) = builder.budget.lend_decoder(&view) else {
+            panic!("the decoder is lent");
+        };
         builder.decode(&mut decoder, WorkKind::InitialDecode);
-        builder.budget.return_factory(decoder.into_factory());
+        drop(decoder);
         let structure = builder.structure(&StructureState::default()).unwrap();
         let mut resolution = builder.resolve_kept(&structure).unwrap();
         builder.release_structure(structure);

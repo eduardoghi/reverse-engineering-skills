@@ -467,3 +467,65 @@ fn an_inconsistent_release_stops_debug_builds() {
     budget.reserve_retained(10).unwrap();
     budget.release_retained(11);
 }
+
+#[test]
+fn a_panic_in_a_visitor_returns_the_decoder_to_its_session() {
+    warm_up();
+    let case = linear();
+    let mut parent = Budget::default();
+    let indexes = indexes(&case.data, &mut parent);
+    let index = CodeIndex::build(
+        &indexes.view,
+        &indexes.exports,
+        &indexes.imports,
+        &indexes.classes,
+        &mut parent,
+    )
+    .unwrap();
+    let mut budget = CfgBudget::new(&mut parent, CfgLimits::default());
+    let lease = budget
+        .build_flow(
+            &indexes.view,
+            &index,
+            &indexes.imports,
+            Va(BASE + 0x1000),
+            options(false, false),
+            BuildKind::InitialDecode,
+        )
+        .unwrap();
+    let block = lease.blocks[0];
+    let session = budget.session_bytes();
+    let parent_memory = budget.parent_used_memory();
+    for _ in 0..3 {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            budget.visit_block(
+                &indexes.view,
+                &lease,
+                &block,
+                RedecodeKind::Semantic,
+                |_| panic!("visitor failed"),
+            )
+        }));
+        assert!(result.is_err());
+        assert_eq!(budget.session_bytes(), session);
+        assert_eq!(budget.parent_used_memory(), parent_memory);
+    }
+    // The panic payloads belong to the test, so the probe starts after them.
+    test_alloc::start();
+    let walk = budget
+        .visit_block(
+            &indexes.view,
+            &lease,
+            &block,
+            RedecodeKind::Semantic,
+            |_| Visit::Continue,
+        )
+        .unwrap();
+    assert_eq!(walk.decoded, u32::from(block.instruction_count));
+    assert_eq!(budget.session_bytes(), session);
+    assert_eq!(budget.parent_used_memory(), parent_memory);
+    assert!(budget.accounting_consistent());
+    // The scratch came back, so the visit allocates nothing.
+    let report = test_alloc::stop();
+    assert_eq!(report.events, 0, "{report:?}");
+}

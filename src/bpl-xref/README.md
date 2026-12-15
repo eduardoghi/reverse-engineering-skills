@@ -379,7 +379,10 @@ flow reserves it as session memory, and every later flow of the same
 `CfgBudget` reuses it without a new charge. It holds no image state and iced
 clears it before each instruction, so reuse does not leak data between flows or
 images. Each flow still validates its own image before decoding. Session memory
-stays live until the `CfgBudget` is dropped.
+stays live until the `CfgBudget` is dropped. A build or a re-decode borrows the
+scratch through a loan that gives it back when dropped, also while unwinding
+from a panic in a consumer's visitor, so the session neither loses it nor
+reserves it again.
 
 Vector growth is charged as the capacity it adds. While a vector grows, the old
 buffer coexists with the new one, so the old capacity is also charged until the

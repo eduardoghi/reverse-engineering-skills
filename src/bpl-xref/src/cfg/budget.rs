@@ -232,6 +232,12 @@ struct Shared {
     reserved_temp: u64,
     /// A release exceeded the bytes held by its pool or by its builder.
     inconsistent: bool,
+    /// The `CfgBudget` was dropped, so nothing is kept for later use.
+    closed: bool,
+    /// Decoder scratch reused by every flow of the session, charged once as
+    /// session memory. It holds no image state, and iced clears it before
+    /// each instruction. It is absent while lent.
+    factory: Option<InstructionInfoFactory>,
     stats: CfgStats,
 }
 
@@ -288,9 +294,6 @@ pub struct CfgBudget<'a> {
     pub limits: CfgLimits,
     session_id: u64,
     shared: Rc<RefCell<Shared>>,
-    /// Decoder scratch reused by every flow of the session. It holds no image
-    /// state, and iced clears it before each instruction.
-    factory: Option<InstructionInfoFactory>,
     /// Relocation index of the image whose jump tables were last checked.
     relocations: Option<RelocationIndex>,
 }
@@ -337,7 +340,6 @@ impl<'a> CfgBudget<'a> {
             limits,
             session_id: NEXT_SESSION.fetch_add(1, Ordering::Relaxed),
             shared: Rc::new(RefCell::new(Shared::default())),
-            factory: None,
             relocations: None,
         }
     }
@@ -463,18 +465,38 @@ impl<'a> CfgBudget<'a> {
         self.record_work(units, kind)
     }
 
-    /// Lends the session decoder scratch. The first call reserves its memory
-    /// as session-owned live bytes. Later flows reuse it without a new charge.
-    pub(crate) fn take_factory(&mut self) -> Result<InstructionInfoFactory, CfgStop> {
-        if let Some(factory) = self.factory.take() {
-            return Ok(factory);
+    /// Lends the session decoder for `image`. The first loan reserves the
+    /// decoder scratch as session-owned live bytes, and later loans reuse it
+    /// without a new charge. The scratch goes back to the session when the
+    /// loan is dropped, also while unwinding from a panic in a consumer
+    /// callback, so a panic never makes the session reserve it again.
+    pub(crate) fn lend_decoder<'i>(
+        &mut self,
+        image: &'i PeView<'i>,
+    ) -> Result<DecoderLoan<'i>, LoanError> {
+        let stored = self.shared.borrow_mut().factory.take();
+        let factory = match stored {
+            Some(factory) => factory,
+            None => {
+                self.reserve_bytes(Decoder::factory_bytes() as u64, Pool::Session)
+                    .map_err(LoanError::Stop)?;
+                InstructionInfoFactory::new()
+            }
+        };
+        let mut loan = DecoderLoan {
+            decoder: None,
+            shared: Rc::clone(&self.shared),
+        };
+        match Decoder::with_factory(image, factory) {
+            Ok(decoder) => {
+                loan.decoder = Some(decoder);
+                Ok(loan)
+            }
+            Err((_, factory)) => {
+                loan.store(factory);
+                Err(LoanError::Image)
+            }
         }
-        self.reserve_bytes(Decoder::factory_bytes() as u64, Pool::Session)?;
-        Ok(InstructionInfoFactory::new())
-    }
-
-    pub(crate) fn return_factory(&mut self, factory: InstructionInfoFactory) {
-        self.factory = Some(factory);
     }
 
     /// Lends the relocation index of `image`, building it once per image as
@@ -754,11 +776,67 @@ impl Drop for CfgBudget<'_> {
     /// Session-owned bytes stop being live. The parent keeps its cumulative
     /// charge, as for every other release.
     fn drop(&mut self) {
-        self.factory = None;
         self.relocations = None;
         let mut shared = self.shared.borrow_mut();
+        shared.closed = true;
+        shared.factory = None;
         let bytes = shared.session_bytes;
         shared.release(Pool::Session, bytes);
+    }
+}
+
+/// Why the session decoder could not be lent.
+pub(crate) enum LoanError {
+    /// Reserving the decoder scratch was refused.
+    Stop(CfgStop),
+    /// The image is not a 32-bit PE image.
+    Image,
+}
+
+/// Session decoder lent to one build or one re-decode.
+pub(crate) struct DecoderLoan<'i> {
+    decoder: Option<Decoder<'i>>,
+    shared: Rc<RefCell<Shared>>,
+}
+
+impl DecoderLoan<'_> {
+    /// Gives the scratch back to an open session. A closed session already
+    /// released its bytes, so the scratch is destroyed instead. While the
+    /// counters are borrowed, which only an unwinding panic can cause, it is
+    /// destroyed too and the next loan reserves a new one.
+    fn store(&self, factory: InstructionInfoFactory) {
+        if let Ok(mut shared) = self.shared.try_borrow_mut()
+            && !shared.closed
+            && shared.factory.is_none()
+        {
+            shared.factory = Some(factory);
+        }
+    }
+}
+
+impl<'i> std::ops::Deref for DecoderLoan<'i> {
+    type Target = Decoder<'i>;
+
+    fn deref(&self) -> &Decoder<'i> {
+        self.decoder
+            .as_ref()
+            .expect("a loan holds its decoder until dropped")
+    }
+}
+
+impl std::ops::DerefMut for DecoderLoan<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.decoder
+            .as_mut()
+            .expect("a loan holds its decoder until dropped")
+    }
+}
+
+impl Drop for DecoderLoan<'_> {
+    fn drop(&mut self) {
+        if let Some(decoder) = self.decoder.take() {
+            self.store(decoder.into_factory());
+        }
     }
 }
 

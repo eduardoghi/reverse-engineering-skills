@@ -8,8 +8,9 @@
 //! `CfgError::Exhausted` before decoding anything. Nothing is retained after
 //! the call.
 
+use super::budget::{DecoderLoan, LoanError};
 use super::*;
-use crate::x86::{Decoder, Instruction};
+use crate::x86::Instruction;
 use crate::{Budget, Limits, PeView};
 
 /// Purpose of a re-decode, charged as `WorkKind::BoundaryQuery` or
@@ -76,7 +77,7 @@ const MISMATCH: &str = "re-decoded block does not match the flow";
 /// own work to `allowance`, which holds exactly the prepaid units, so it can
 /// never spend more than was charged to the session.
 struct Prepaid<'a> {
-    decoder: Decoder<'a>,
+    decoder: DecoderLoan<'a>,
     allowance: Budget,
 }
 
@@ -89,18 +90,12 @@ impl<'a> CfgBudget<'_> {
         kind: RedecodeKind,
     ) -> Result<Prepaid<'a>, CfgError> {
         let units = instructions.saturating_mul(DECODE_WORK);
-        let factory = self.take_factory()?;
-        if let Err(stop) = self.charge_work(units, kind.into()) {
-            self.return_factory(factory);
-            return Err(stop.into());
-        }
-        let decoder = match Decoder::with_factory(image, factory) {
+        let decoder = match self.lend_decoder(image) {
             Ok(decoder) => decoder,
-            Err((_, factory)) => {
-                self.return_factory(factory);
-                return Err(CfgError::Internal(MISMATCH));
-            }
+            Err(LoanError::Stop(stop)) => return Err(stop.into()),
+            Err(LoanError::Image) => return Err(CfgError::Internal(MISMATCH)),
         };
+        self.charge_work(units, kind.into())?;
         let allowance = Budget::new(Limits {
             file_bytes: 0,
             read_bytes: 0,
@@ -111,7 +106,7 @@ impl<'a> CfgBudget<'_> {
     }
 
     fn finish_prepaid(&mut self, prepaid: Prepaid<'_>, decoded: u64) {
-        self.return_factory(prepaid.decoder.into_factory());
+        drop(prepaid);
         self.record_redecoded(decoded);
     }
 
