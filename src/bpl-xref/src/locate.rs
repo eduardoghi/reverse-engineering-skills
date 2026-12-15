@@ -39,7 +39,8 @@
 //! references of the flow decide.
 //!
 //! A negative answer is about the examined flows only. `DecodedAt::Absent`
-//! needs every candidate to be reliable and exhaustive and none of them to
+//! needs the candidates to be every index start of the section within the
+//! span, every candidate to be reliable and exhaustive and none of them to
 //! leave the address in code it knows of but does not explore, the gap after
 //! a call that does not return, an unreached finally continuation or the
 //! stub of a recognized frame, which only the RTL enters. Even then it does
@@ -245,7 +246,8 @@ pub enum DecodedAt {
     /// No candidate flow covers the address, every one is reliable and
     /// exhaustive, and in none of them the address lies after a call that
     /// does not return, at an unreached finally continuation or in the stub of
-    /// a recognized frame. `via` is the nearest candidate. It is an answer about the examined flows only. It
+    /// a recognized frame. No index start of the section within the span was
+    /// left out of the candidates. `via` is the nearest candidate. It is an answer about the examined flows only. It
     /// does not prove that the address is data, that a function whose start
     /// is not a candidate does not hold it, or that the address is dead.
     Absent { via: Via },
@@ -350,6 +352,9 @@ struct Planned {
     place: Place,
     refused: Option<Exhaustion>,
     count: u8,
+    /// Another index start of the section lies within the span before the
+    /// candidates, so the window left a possible owner out.
+    cut: bool,
     seen: [Seen; MAX_CANDIDATES],
 }
 
@@ -689,7 +694,9 @@ impl<'a> Locator<'a> {
     }
 
     /// Candidate start positions of a code address, nearest first.
-    fn candidates(&self, va: Va, section: usize) -> ([u32; MAX_CANDIDATES], u8) {
+    /// The nearest index starts at or before `va` in its section and within
+    /// the span, and whether a farther one that qualifies was left out.
+    fn candidates(&self, va: Va, section: usize) -> ([u32; MAX_CANDIDATES], u8, bool) {
         let starts = self.index.starts();
         let span = u64::from(FlowOptions::LOCATE.max_span);
         let section_start = self
@@ -701,15 +708,20 @@ impl<'a> Locator<'a> {
         let mut positions = [0u32; MAX_CANDIDATES];
         let mut count = 0u8;
         let end = starts.partition_point(|start| start.va <= va);
-        for position in (0..end).rev().take(MAX_CANDIDATES) {
+        let fits = |position: usize| {
             let start = starts[position].va;
-            if start < section_start || va.0 - start.0 >= span {
+            start >= section_start && va.0 - start.0 < span
+        };
+        for position in (0..end).rev().take(MAX_CANDIDATES) {
+            if !fits(position) {
                 break;
             }
             positions[usize::from(count)] = position as u32;
             count += 1;
         }
-        (positions, count)
+        let cut = usize::from(count) == MAX_CANDIDATES
+            && end.checked_sub(MAX_CANDIDATES + 1).is_some_and(fits);
+        (positions, count, cut)
     }
 
     /// Charges the answers to the parent, reserves the working memory of the
@@ -804,6 +816,7 @@ impl<'a> Locator<'a> {
                     place: Place::OutsideImage,
                     refused: None,
                     count: 0,
+                    cut: false,
                     seen: [unseen(); MAX_CANDIDATES],
                 });
             }
@@ -831,7 +844,7 @@ impl<'a> Locator<'a> {
             let Place::Code { section, .. } = item.place else {
                 continue;
             };
-            let (positions, count) = self.candidates(item.va, section);
+            let (positions, count, cut) = self.candidates(item.va, section);
             let new = positions[..usize::from(count)]
                 .iter()
                 .filter(|&&position| highest.is_none_or(|highest| position > highest))
@@ -842,6 +855,7 @@ impl<'a> Locator<'a> {
             }
             distinct += new;
             item.count = count;
+            item.cut = cut;
             for (slot, &position) in positions[..usize::from(count)].iter().enumerate() {
                 highest = Some(highest.map_or(position, |highest| highest.max(position)));
                 item.seen[slot].start = self.index.starts()[position as usize];
@@ -1214,6 +1228,7 @@ fn decide(planned: &Planned) -> DecodedAt {
     }
     let seen = planned.seen();
     if let Some(nearest) = seen.first().and_then(|seen| seen.via)
+        && !planned.cut
         && seen.iter().all(|seen| {
             seen.fact == Fact::NotCovered
                 && seen.reliability == Reliability::Reliable
@@ -1312,6 +1327,7 @@ mod tests {
             },
             refused: None,
             count: seen.len() as u8,
+            cut: false,
             seen: [empty; MAX_CANDIDATES],
         };
         for (slot, &(via, reliability, fact)) in seen.iter().enumerate() {

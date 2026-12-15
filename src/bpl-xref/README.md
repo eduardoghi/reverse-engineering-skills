@@ -892,9 +892,9 @@ table data it recognized, `Conflict` with the first two disagreeing
 observations (a start in one flow and an interior, another instruction or
 table data in another, reliable or not), `Insufficient` when only unreliable
 flows cover the address, `Budget` and `NotCode`. When no candidate covers the
-address, the answer is `Absent` only if every candidate is reliable and
-exhaustive and none of them leaves the address in code it knows of but does
-not explore (the gap after a call that does not return, an unreached finally
+address, the answer is `Absent` only if the candidates are every index start
+of the section within the span, every candidate is reliable and exhaustive and
+none of them leaves the address in code it knows of but does not explore (the gap after a call that does not return, an unreached finally
 continuation or the stub of a recognized frame, which only the RTL enters).
 Otherwise it is `NotRecovered`. `Absent` is an answer about the examined flows.
 It does not prove that the address is data, that a function whose start is not

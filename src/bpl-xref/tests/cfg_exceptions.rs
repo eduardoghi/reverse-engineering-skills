@@ -2232,3 +2232,29 @@ fn recognized_table_data_conflicts_with_a_heuristic_start_inside_it() {
         owners[1]
     );
 }
+
+#[test]
+fn absent_needs_every_start_within_the_span_among_the_candidates() {
+    let mut code = Code::new(Mode::Signature);
+    let target = TEXT_RVA + 0x100;
+    code.jmp(TEXT_RVA, target);
+    let weak: Vec<u32> = (0..4).map(|n| TEXT_RVA + 0x10 + 4 * n).collect();
+    for &start in &weak {
+        code.at(start, &[0x90, 0xc3]);
+    }
+    code.at(target, &[0x90, 0x90, 0xc3]);
+    code.call(0x1b00, TEXT_RVA);
+    for (n, &start) in weak.iter().enumerate() {
+        code.call(0x1b10 + 5 * n as u32, start);
+    }
+    let data = image(&code, None);
+    let whole = build_with(&data, locate_options(), None);
+    assert!(whole.exhaustive && whole.has_instruction(target));
+    // The four nearest starts leave the address out, the fifth holds it.
+    let (decoded, _) = locate_all(&data, &[target]);
+    assert!(
+        matches!(decoded[0], DecodedAt::NotRecovered { candidates: 4 }),
+        "{:?}",
+        decoded[0]
+    );
+}
