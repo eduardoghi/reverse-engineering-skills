@@ -423,8 +423,11 @@ Decoding keeps aside construction work and temporary bytes for finishing the
 decoded prefix. The bytes are charged as temporary memory while decoding grows,
 so nothing else can take them before `finish`, which then draws on them before
 charging anything more. A flow whose decoding started is therefore never
-emptied by a lack of memory in `finish` (a sweep of the parent memory checks
-it). Work cannot be given back once charged, so the work reserve is only kept
+emptied by a lack of memory in `finish`. A byte-by-byte sweep of the parent
+memory checks it on small flows, and flows of more than 1 000 instructions
+(linear, branching, behind a jump table and inside exception frames) are
+checked around the smallest parent memory that completes them, with the
+counting allocator at the threshold. Work cannot be given back once charged, so the work reserve is only kept
 out of the CFG quotas and out of the parent's remaining work until `finish`
 starts. A refused increase of either reserve stops decoding before the
 instruction that needed it.

@@ -595,6 +595,19 @@ fn build_on_parent(
     options: FlowOptions,
     memory: u64,
 ) -> (FlowStatus, FlowMetrics) {
+    build_on_parent_probed(case, start, options, memory, false).0
+}
+
+/// Builds `start` on a parent with `memory` bytes left after the indexes,
+/// checks that `finish` emptied nothing it had built and, with `probe`,
+/// returns the counting allocator report of the session.
+fn build_on_parent_probed(
+    case: &Case,
+    start: u32,
+    options: FlowOptions,
+    memory: u64,
+    probe: bool,
+) -> ((FlowStatus, FlowMetrics), Option<Report>) {
     let mut parent = Budget::default();
     let indexes = indexes(&case.data, &mut parent);
     let index = CodeIndex::build(
@@ -612,6 +625,10 @@ fn build_on_parent(
     });
     parent.reserve(used.memory_bytes).unwrap();
     let mut budget = CfgBudget::new(&mut parent, CfgLimits::default());
+    let emptied = super::build::FINISH_EMPTIED.with(std::cell::Cell::get);
+    if probe {
+        test_alloc::start();
+    }
     let lease = budget
         .build_flow(
             &indexes.view,
@@ -622,10 +639,19 @@ fn build_on_parent(
             BuildKind::InitialDecode,
         )
         .unwrap();
+    let outcome = (lease.status, lease.metrics);
+    drop(lease);
+    let report = probe.then(test_alloc::stop);
+    assert_eq!(
+        super::build::FINISH_EMPTIED.with(std::cell::Cell::get),
+        emptied,
+        "{} {options:?} with {memory} bytes: {outcome:?}",
+        case.name
+    );
     assert_eq!(budget.temp_bytes(), 0);
     assert!(budget.accounting_consistent());
     assert!(budget.parent_used_memory() <= used.memory_bytes + memory);
-    (lease.status, lease.metrics)
+    (outcome, report)
 }
 
 /// Sweeps the parent memory left for the CFG and checks that a flow with
@@ -637,14 +663,7 @@ fn finish_never_runs_out_of_parent_memory_after_decoding() {
         for options in all_options() {
             let mut previous: Option<u32> = None;
             for memory in (0..60_000u64).step_by(step) {
-                let emptied = super::build::FINISH_EMPTIED.with(std::cell::Cell::get);
                 let (status, metrics) = build_on_parent(&case, case.starts[0], options, memory);
-                assert_eq!(
-                    super::build::FINISH_EMPTIED.with(std::cell::Cell::get),
-                    emptied,
-                    "{} {options:?} with {memory} bytes: {status:?} {metrics:?}",
-                    case.name
-                );
                 // More parent memory never yields fewer instructions.
                 let instructions = metrics.instructions;
                 assert!(previous.is_none_or(|previous| instructions >= previous));
@@ -933,4 +952,103 @@ fn the_relocation_index_is_built_within_its_reservation() {
     let report = test_alloc::stop();
     assert!(report.events > 0);
     assert!(report.worst_excess <= 0, "{report:?}");
+}
+
+/// A long jump table whose case bodies are runs of `nop`, over 1 000
+/// instructions in all.
+fn large_jump_table() -> Case {
+    let cases = 200u32;
+    let mut text = tab::Text::new();
+    text.at(0x1000, &[0x3d]);
+    text.dword(0x1001, cases - 1);
+    text.short(0x1005, 0x77, 0x1078);
+    text.table_jump(0x1007, 0x85, 0x1100);
+    let bodies: Vec<u32> = (0..cases).map(|case| 0x1500 + 10 * case).collect();
+    text.table(0x1100, &bodies);
+    for &body in &bodies {
+        text.at(body, &[0x90; 9]);
+        text.at(body + 9, &[0xc3]);
+    }
+    text.at(0x1078, &[0xc3]);
+    text_case("large jump table", text, vec![0x1000])
+}
+
+/// Eight nested `except` frames around 1 200 `nop`.
+fn large_exception_case() -> Case {
+    fn nested_long(code: &mut exc::Code, rva: u32, depth: u32) -> exc::Layout {
+        exc::except(
+            code,
+            rva,
+            exc::Rtl::HandleAnyException,
+            |code, pc| {
+                if depth > 1 {
+                    nested_long(code, pc, depth - 1).cont
+                } else {
+                    code.at(pc, &[0x90; 1200])
+                }
+            },
+            exc::nop,
+        )
+    }
+    exception_case("large nested excepts", |code| {
+        nested_long(code, exc::TEXT_RVA, 8).cont
+    })
+}
+
+/// Flows of more than 1 000 instructions, linear, branching, behind a jump
+/// table and inside exception frames, built on parents around the smallest
+/// memory that completes them. `finish` grows its block, edge and index
+/// vectors there, never empties a flow it built, and every allocation is
+/// covered by the charge.
+#[test]
+fn large_flows_finish_near_their_memory_thresholds() {
+    warm_up();
+    let cases = [
+        (linear(), options(true, true)),
+        (branches(), options(true, true)),
+        (branches(), options(false, false)),
+        (large_jump_table(), options(true, false)),
+        (large_exception_case(), options(false, true)),
+    ];
+    for (case, options) in cases {
+        let start = case.starts[0];
+        let ((status, metrics), _) = build_on_parent_probed(&case, start, options, 64 << 20, false);
+        assert_eq!(status, FlowStatus::Complete, "{}", case.name);
+        assert!(metrics.instructions > 1_000, "{}: {metrics:?}", case.name);
+        if options.include_jump_tables && case.name == "large jump table" {
+            assert_eq!(metrics.jump_tables, 1);
+        }
+        if options.include_exceptions && case.name == "large nested excepts" {
+            assert_eq!(metrics.exception_frames, 8);
+        }
+        // Smallest parent memory that completes the flow.
+        let (mut low, mut high) = (0u64, 64u64 << 20);
+        while low + 1 < high {
+            let middle = (low + high) / 2;
+            if build_on_parent(&case, start, options, middle).0 == FlowStatus::Complete {
+                high = middle;
+            } else {
+                low = middle;
+            }
+        }
+        let threshold = high;
+        // Around the threshold, where finish runs with the least room, and
+        // a coarse pass below it, where decoding stops at every size.
+        let near = (threshold.saturating_sub(4_096)..threshold + 64).step_by(61);
+        let coarse = (0..threshold).step_by((threshold / 48).max(1) as usize);
+        for memory in near.chain(coarse) {
+            let (status, _) = build_on_parent(&case, start, options, memory);
+            assert_eq!(status == FlowStatus::Complete, memory >= threshold);
+        }
+        let growths = super::build::GROWTHS.with(std::cell::Cell::get);
+        for memory in [threshold - 1, threshold] {
+            let (outcome, report) = build_on_parent_probed(&case, start, options, memory, true);
+            assert_covered(
+                &format!("{} with {memory} bytes: {outcome:?}", case.name),
+                report.unwrap(),
+            );
+        }
+        // The block, edge and index vectors grew while finishing.
+        assert!(super::build::GROWTHS.with(std::cell::Cell::get) > growths);
+    }
 }

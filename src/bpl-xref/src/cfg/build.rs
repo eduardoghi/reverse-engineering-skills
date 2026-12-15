@@ -136,8 +136,16 @@ enum Failure {
 
 #[cfg(test)]
 thread_local! {
-    /// Flows with decoded instructions that `finish` emptied.
+    /// Flows with decoded instructions that `finish` emptied, in
+    /// `empty_result` or when the blocks it built could not be kept.
     pub(crate) static FINISH_EMPTIED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn note_finish_emptied(flow: &Flow) {
+    if !flow.blocks.is_empty() {
+        FINISH_EMPTIED.with(|count| count.set(count.get() + 1));
+    }
 }
 
 /// Heap bound of one node of a standard library B-tree with keys `K` and
@@ -1435,11 +1443,17 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
             let extra = final_live - self.temp_bytes;
             match self.budget.reserve_temp(extra) {
                 Ok(()) => self.temp_bytes = self.temp_bytes.saturating_add(extra),
-                Err(stop) => clear_to_empty(&mut flow, resource_reason(stop)),
+                Err(stop) => {
+                    #[cfg(test)]
+                    note_finish_emptied(&flow);
+                    clear_to_empty(&mut flow, resource_reason(stop));
+                }
             }
         }
         let final_live = flow_retained_bytes(&flow);
         if let Err(stop) = self.budget.transfer_temp_to_retained(final_live) {
+            #[cfg(test)]
+            note_finish_emptied(&flow);
             clear_to_empty(&mut flow, resource_reason(stop));
         } else {
             // The transferred bytes are no longer temporary for this builder.
