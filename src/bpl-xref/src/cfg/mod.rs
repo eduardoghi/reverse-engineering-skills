@@ -468,10 +468,12 @@ pub struct Flow {
     pub metrics: FlowMetrics,
 }
 
-/// Upper bound of the comparisons of one binary search over `len` items, at
-/// least one.
+/// Upper bound of the comparisons of one binary search over `len` items.
+/// The standard library halves the remaining size rounding up, which takes
+/// `ceil(log2(len))` comparisons, and compares once more at the end. The bit
+/// length of `len` plus one bounds that for every `len`, zero included.
 pub(crate) fn search_work(len: usize) -> u64 {
-    u64::from(usize::BITS - len.leading_zeros()).max(1)
+    u64::from(usize::BITS - len.leading_zeros()) + 1
 }
 
 impl Flow {
@@ -551,5 +553,56 @@ impl Flow {
             live_bytes: 0,
             metrics: FlowMetrics::default(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::search_work;
+    use std::cell::Cell;
+
+    /// Most comparator and predicate calls of `binary_search_by_key` and
+    /// `partition_point` over `len` sorted items, for every key below, at and
+    /// above each item.
+    fn most_comparisons(len: usize) -> u64 {
+        let items: Vec<u64> = (0..len as u64).map(|item| 2 * item + 1).collect();
+        let calls = Cell::new(0u64);
+        let mut most = 0;
+        for key in 0..=2 * len as u64 + 1 {
+            calls.set(0);
+            let _ = items.binary_search_by_key(&key, |&item| {
+                calls.set(calls.get() + 1);
+                item
+            });
+            most = most.max(calls.get());
+            calls.set(0);
+            let _ = items.partition_point(|&item| {
+                calls.set(calls.get() + 1);
+                item <= key
+            });
+            most = most.max(calls.get());
+        }
+        most
+    }
+
+    #[test]
+    fn search_work_bounds_the_comparisons_of_the_standard_searches() {
+        let sizes = [
+            0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 63, 64, 65, 127, 1000, 1025,
+        ];
+        for len in sizes.into_iter().chain(0..300) {
+            let most = most_comparisons(len);
+            assert!(most <= search_work(len), "{len} items, {most} comparisons");
+        }
+        // Sizes that are not powers of two need one comparison more than the
+        // bit length, which the bound covers.
+        for len in [3, 5, 7, 9, 63, 65] {
+            assert_eq!(
+                most_comparisons(len),
+                u64::from(usize::BITS - len.leading_zeros()) + 1
+            );
+        }
+        assert!(most_comparisons(0) <= search_work(0));
+        assert_eq!(search_work(usize::MAX), u64::from(usize::BITS) + 1);
     }
 }

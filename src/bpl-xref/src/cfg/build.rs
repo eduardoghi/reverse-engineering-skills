@@ -1437,7 +1437,7 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
         points: &FramePoints,
     ) -> Result<bool, CfgStop> {
         // Two binary searches over the frame points and spans.
-        let work = 1 + 2 * u64::from(usize::BITS - points.len().leading_zeros());
+        let work = 2 * search_work(points.len());
         self.budget.charge_work(work, WorkKind::Construction)?;
         Ok(match mark {
             Mark::FinallyReturn => points.has(site, PointRole::Terminal),

@@ -73,7 +73,8 @@ const PLAN_WORK: u64 = 16;
 /// VMTs and import slots), prepaid twice per address of a batch, once to plan
 /// it and once to answer it from its place alone.
 const PLACE_WORK: u64 = 16;
-/// Finding the block of one address in a flow.
+/// Least work of finding the block of one address in a flow, before the
+/// binary search over its blocks counts.
 const MEMBER_WORK: u64 = 4;
 
 /// Where an address lies in the image, without building any flow.
@@ -919,7 +920,7 @@ impl<'a> Locator<'a> {
         // member are paid before any of them runs.
         let work = (flow.unresolved.len() as u64)
             .saturating_add(flow.exhaustive_work())
-            .saturating_add((members.len() as u64).saturating_mul(MEMBER_WORK));
+            .saturating_add((members.len() as u64).saturating_mul(member_work(flow)));
         let charged = budget
             .charge_work(work, WorkKind::Query)
             .map_err(|stop| stop.resource());
@@ -1050,6 +1051,12 @@ fn sort_work(entries: usize) -> u64 {
 
 fn block_covers(block: &BasicBlock, rva: u32) -> bool {
     rva >= block.start_rva && rva - block.start_rva < u32::from(block.len)
+}
+
+/// Work of finding the block of one address in `flow`, one binary search over
+/// its blocks.
+fn member_work(flow: &Flow) -> u64 {
+    MEMBER_WORK.max(search_work(flow.block_starts().len()))
 }
 
 /// Work of `outside_blocks`, one binary search over the data ranges, one over

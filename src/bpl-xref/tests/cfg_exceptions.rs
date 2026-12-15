@@ -2464,9 +2464,9 @@ fn single_queries(
     (queries, misses, sizes)
 }
 
-/// Comparisons of one binary search over `len` items, at least one.
+/// Work charged for one binary search over `len` items.
 fn search(len: usize) -> u64 {
-    u64::from(usize::BITS - len.leading_zeros()).max(1)
+    u64::from(usize::BITS - len.leading_zeros()) + 1
 }
 
 /// A function of `count` unresolved `call eax` sites and a `ret`, made an
