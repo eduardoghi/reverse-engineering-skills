@@ -9,14 +9,14 @@
 //! and of single queries for growing prefixes of the address list.
 //! `BPL_XREF_WORK_LIMIT` and `BPL_XREF_MEMORY_LIMIT` replace the parent work
 //! and memory limits, and `BPL_XREF_SESSION_WORK` the CFG session work of
-//! each session. A batch refused for its working memory is reported with
+//! each session. A batch whose answers the parent refuses is reported with
 //! `"refused"` and its error.
 
 use std::env;
 use std::fmt::Write as _;
 use std::path::Path;
 
-use bpl_xref::cfg::{CfgBudget, CfgLimits, CfgStats, FlowCache, FlowOptions};
+use bpl_xref::cfg::{CfgBudget, CfgError, CfgLimits, CfgStats, FlowCache, FlowOptions};
 use bpl_xref::code_index::{CodeIndex, ExportFunction};
 use bpl_xref::locate::{Coverage, DecodedAt, Exhaustion, Locator, Observation, Owner, Place, Via};
 use bpl_xref::{Budget, ClassIndex, ExportTable, ImageBytes, ImportTable, Limits, PeView, Rva, Va};
@@ -231,14 +231,28 @@ fn main() {
                 let cfg_limits = session_limits(&parent);
                 let mut cfg = CfgBudget::new(&mut parent, cfg_limits);
                 let mut cache = FlowCache::new();
+                // A query whose answers the parent refuses counts as refused.
+                let mut refused = 0usize;
                 let answers: Vec<DecodedAt> = if batch {
-                    locator
-                        .decoded_at_many(&mut cache, &mut cfg, sample)
-                        .unwrap()
+                    match locator.decoded_at_many(&mut cache, &mut cfg, sample) {
+                        Ok(answers) => answers,
+                        Err(CfgError::Exhausted(_)) => {
+                            refused = sample.len();
+                            Vec::new()
+                        }
+                        Err(error) => panic!("{error:?}"),
+                    }
                 } else {
                     sample
                         .iter()
-                        .map(|&va| locator.decoded_at(&mut cache, &mut cfg, va).unwrap())
+                        .filter_map(|&va| match locator.decoded_at(&mut cache, &mut cfg, va) {
+                            Ok(answer) => Some(answer),
+                            Err(CfgError::Exhausted(_)) => {
+                                refused += 1;
+                                None
+                            }
+                            Err(error) => panic!("{error:?}"),
+                        })
                         .collect()
                 };
                 let count = |batch_flows: bool| {
@@ -254,12 +268,13 @@ fn main() {
                 println!(
                     concat!(
                         "{{\"addresses\":{},\"mode\":\"{}\",\"budget_answers\":{},",
-                        "\"batch_flow_answers\":{},\"stats\":{}}}"
+                        "\"batch_flow_answers\":{},\"refused\":{},\"stats\":{}}}"
                     ),
                     sample.len(),
                     if batch { "batch" } else { "single" },
                     count(false),
                     count(true),
+                    refused,
                     stats_json(cfg.stats(), &cfg, &cache)
                 );
             }
