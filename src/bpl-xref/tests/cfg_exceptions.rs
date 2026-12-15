@@ -2233,6 +2233,133 @@ fn recognized_table_data_conflicts_with_a_heuristic_start_inside_it() {
     );
 }
 
+/// A finally frame whose body ends with a `ret` that is not right before the
+/// stub at `handler`, with one `nop` between them. Returns the continuation.
+fn finally_with_padded_terminal(code: &mut Code, open: u32) -> u32 {
+    let pc = code.open(open);
+    let pc = nop(code, pc);
+    let push = code.close(pc);
+    let body = push + 5;
+    let handler = body + 3;
+    let cont = handler + 7;
+    code.push(push, cont);
+    code.at(body, &[0x90, 0xc3, 0x90]);
+    code.stub(handler, Rtl::HandleFinally);
+    code.short(handler + 5, 0xeb, body);
+    code.set_handler(open, handler);
+    cont
+}
+
+#[test]
+fn finally_body_without_a_terminal_form_leaves_its_continuation_unknown() {
+    let mut code = Code::new(Mode::Signature);
+    let cont = finally_with_padded_terminal(&mut code, TEXT_RVA);
+    code.at(cont, &[0x90, 0x90, 0x90, 0xc3]);
+    let data = image(&code, None);
+    let flow = build_with(&data, FlowOptions::LOCATE, None);
+    assert_eq!(
+        flow.status,
+        FlowStatus::Partial(PartialReason::UnresolvedTarget)
+    );
+    assert!(!flow.exhaustive);
+    assert!(
+        flow.unresolved
+            .iter()
+            .any(|edge| edge.reason == UnresolvedReason::FinallyContinuation),
+        "{:?}",
+        flow.unresolved
+    );
+}
+
+#[test]
+fn code_behind_an_unknown_finally_continuation_is_never_absent() {
+    let mut code = Code::new(Mode::Signature);
+    let side = TEXT_RVA + 0x100;
+    let far = TEXT_RVA + 0x200;
+    // test eax, eax; jne side, then the frame, whose continuation jumps over
+    // the side block to far.
+    code.at(TEXT_RVA, &[0x85, 0xc0, 0x0f, 0x85]);
+    code.dword(TEXT_RVA + 4, side - (TEXT_RVA + 8));
+    let cont = finally_with_padded_terminal(&mut code, TEXT_RVA + 8);
+    code.jmp(cont, far);
+    code.at(side, &[0x90, 0xc3]);
+    code.at(far, &[0x90, 0x90, 0xc3]);
+    code.call(0x1b00, TEXT_RVA);
+    let data = image(&code, None);
+    let whole = build_with(&data, locate_options(), None);
+    assert!(!whole.exhaustive);
+    let (decoded, _) = locate_all(&data, &[cont, far]);
+    for answer in &decoded {
+        assert!(
+            matches!(answer, DecodedAt::NotRecovered { .. }),
+            "{answer:?}"
+        );
+    }
+}
+
+#[test]
+fn an_unrecognized_frame_nested_in_a_recognized_one_is_an_orphan() {
+    let mut code = Code::new(Mode::Signature);
+    let hidden = 0x1a00;
+    let layout = finally(&mut code, TEXT_RVA, Terminal::Ret, |code, pc| {
+        // push ebp; mov eax, H; push eax; push fs:[0]; mov fs:[0], esp, a
+        // form the recognizer does not accept, then pop fs:[0]; add esp, 8.
+        let mut bytes = vec![0x55, 0xb8];
+        bytes.extend_from_slice(&(BASE + hidden).to_le_bytes());
+        bytes.extend_from_slice(&[0x50, 0x64, 0xff, 0x35, 0, 0, 0, 0]);
+        bytes.extend_from_slice(&[0x64, 0x89, 0x25, 0, 0, 0, 0]);
+        let pc = code.at(pc, &bytes);
+        code.at(pc, &[0x64, 0x8f, 0x05, 0, 0, 0, 0, 0x83, 0xc4, 0x08])
+    });
+    code.at(layout.cont, &[0xc3]);
+    code.at(hidden, &[0x90, 0x90, 0xc3]);
+    let data = image(&code, None);
+    let flow = build_with(&data, FlowOptions::LOCATE, None);
+    assert_eq!(flow.frames.len(), 1);
+    // The link of the hidden frame is not explained by the outer frame. Its
+    // closing write lies inside the outer frame and is.
+    assert_eq!(flow.metrics.frame_orphans, 1);
+    assert!(!flow.exhaustive);
+}
+
+#[test]
+fn a_transaction_fallback_is_a_trap() {
+    let mut code = Code::new(Mode::Signature);
+    // xbegin +2; ret; nop; nop; ret
+    code.at(
+        TEXT_RVA,
+        &[0xc7, 0xf8, 0x02, 0, 0, 0, 0xc3, 0x90, 0x90, 0xc3],
+    );
+    let data = image(&code, None);
+    let flow = build_with(&data, FlowOptions::LOCATE, None);
+    assert_eq!(flow.metrics.traps, 1);
+    assert!(!flow.exhaustive);
+}
+
+#[test]
+fn frame_transition_checks_grow_linearly_with_the_frames() {
+    let work = |frames: u32| {
+        let mut code = Code::new(Mode::Signature);
+        let mut pc = TEXT_RVA;
+        for _ in 0..frames {
+            pc = except(&mut code, pc, Rtl::HandleAnyException, nop, nop).cont;
+        }
+        code.at(pc, &[0xc3]);
+        let data = image(&code, None);
+        let flow = build_with(&data, FlowOptions::LOCATE, None);
+        assert_eq!(flow.status, FlowStatus::Complete);
+        assert_eq!(flow.frames.len(), frames as usize);
+        assert!(flow.exhaustive);
+        flow.metrics.construction_work
+    };
+    let (small, middle, large) = (work(16), work(32), work(64));
+    // Twice the frames cost about twice the extra work, not four times.
+    assert!(
+        (large - middle) * 2 < (middle - small) * 5,
+        "{small} {middle} {large}"
+    );
+}
+
 #[test]
 fn absent_needs_every_start_within_the_span_among_the_candidates() {
     let mut code = Code::new(Mode::Signature);

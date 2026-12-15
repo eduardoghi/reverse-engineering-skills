@@ -288,6 +288,24 @@ fn closing_move(bytes: &[u8]) -> bool {
 /// `pop dword fs:[0]; add esp, 8`.
 const CLOSING_POP: [u8; 10] = [0x64, 0x8f, 0x05, 0, 0, 0, 0, 0x83, 0xc4, 0x08];
 
+/// Whether `bytes` start with the closing write of a frame, `mov fs:[r1], r2`
+/// or `pop dword fs:[0]`.
+pub(super) fn closing_write(bytes: &[u8]) -> bool {
+    closing_move(bytes) || bytes.starts_with(&CLOSING_POP[..7])
+}
+
+/// Whether the bytes before the stub at `handler` hold a finally terminal,
+/// `ret` or `pop reg; jmp reg`, kept or not.
+fn terminal_form(builder: &Builder<'_, '_, '_>, handler: u32) -> bool {
+    let ret = handler.checked_sub(1).map(|at| builder.bytes_at(at));
+    let pop = handler.checked_sub(3).map(|at| builder.bytes_at(at));
+    ret.is_some_and(|bytes| bytes.first() == Some(&0xc3))
+        || pop.is_some_and(|bytes| {
+            matches!(*bytes, [pop_byte, 0xff, modrm, ..]
+                if modrm & 0xf8 == 0xe0 && modrm & 7 != 4 && pop_byte == 0x58 | (modrm & 7))
+        })
+}
+
 impl<'a> Builder<'a, '_, '_> {
     pub(super) fn bytes_at(&self, rva: u32) -> &'a [u8] {
         self.image.tail(Rva(rva)).unwrap_or(&[])
@@ -503,7 +521,11 @@ impl<'a> Builder<'a, '_, '_> {
                     Continuation::Kept { cont, closing } => {
                         record.cont = cont;
                         record.region_end = closing;
-                        if record.terminal == 0 {
+                        // Without a terminal form before the stub, the end of
+                        // the body is unknown, which is not an unreached exit.
+                        if record.terminal == 0 && !terminal_form(self, record.handler) {
+                            record.cont_issue = true;
+                        } else if record.terminal == 0 {
                             record.flags |= FRAME_CONT_UNREACHED;
                         }
                     }
@@ -1152,6 +1174,10 @@ pub(super) enum PointRole {
 /// position of their record.
 pub(super) struct FramePoints {
     points: Vec<(u32, PointRole, u32)>,
+    /// `(opening, largest stub, largest finally stub)` of the active frames
+    /// in opening order, the largest stubs among the frames opened at or
+    /// before that opening.
+    spans: Vec<(u32, u32, u32)>,
     bytes: u64,
 }
 
@@ -1159,8 +1185,24 @@ impl FramePoints {
     pub fn empty() -> Self {
         Self {
             points: Vec::new(),
+            spans: Vec::new(),
             bytes: 0,
         }
+    }
+
+    /// Number of points and spans.
+    pub fn len(&self) -> usize {
+        self.points.len() + self.spans.len()
+    }
+
+    /// Whether `rva` lies between the opening and the stub of an active
+    /// frame, of a finally frame when `finally`.
+    pub fn inside_frame(&self, rva: u32, finally: bool) -> bool {
+        let at = self.spans.partition_point(|&(site, _, _)| site <= rva);
+        at.checked_sub(1).is_some_and(|at| {
+            let (_, any, finally_stub) = self.spans[at];
+            rva < if finally { finally_stub } else { any }
+        })
     }
 
     /// Roles and record positions at `rva`.
@@ -1189,7 +1231,9 @@ impl Builder<'_, '_, '_> {
         if count == 0 {
             return Ok(FramePoints::empty());
         }
-        let bytes = (count * size_of::<(u32, PointRole, u32)>()) as u64;
+        let active = frames.active().count();
+        let bytes = (count * size_of::<(u32, PointRole, u32)>()
+            + active * size_of::<(u32, u32, u32)>()) as u64;
         self.budget
             .charge_work(count as u64, WorkKind::Construction)?;
         self.temp_reserve(bytes)?;
@@ -1214,7 +1258,21 @@ impl Builder<'_, '_, '_> {
             }
         }
         points.sort_unstable();
-        Ok(FramePoints { points, bytes })
+        // Records are in opening order.
+        let mut spans = Vec::with_capacity(active);
+        let (mut any, mut finally) = (0, 0);
+        for record in frames.active() {
+            any = record.handler.max(any);
+            if record.kind == Some(FrameKind::Finally) {
+                finally = record.handler.max(finally);
+            }
+            spans.push((record.site, any, finally));
+        }
+        Ok(FramePoints {
+            points,
+            spans,
+            bytes,
+        })
     }
 
     pub(super) fn release_points(&mut self, points: FramePoints) {

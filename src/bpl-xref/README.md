@@ -756,14 +756,14 @@ indirect branch does not make the intraprocedural flow incomplete.
 
 `Complete` therefore does not mean that an address missing from the flow is not
 code of the function. `Flow::exhaustive()` says whether recovery from the entry
-left no successor pending under the hypotheses the CFG models. It requires
-both structure families, a `Complete` status, no trap
-(`FlowMetrics::traps`, a kept `int`, `int3`, `ud2` or the like), no frame
-transition of a frame the flow does not hold (`FlowMetrics::frame_orphans`),
-and no unresolved reference other than an unresolved call or a direct jump to
-another function (`TargetFunction`). An indirect or far branch, a target
-outside the span or the code, a deferred or overlapping target and a rejected
-jump table or exception frame leave a successor unknown.
+left no successor pending under the hypotheses the CFG models. It requires both
+structure families, a `Complete` status, no trap (`FlowMetrics::traps`, a kept
+`int`, `int3`, `ud2`, `xbegin` or the like), no frame transition of a frame the
+flow does not hold (`FlowMetrics::frame_orphans`), and no unresolved reference
+other than an unresolved call or a direct jump to another function
+(`TargetFunction`). An indirect or far branch, a target outside the span or the
+code, a deferred or overlapping target and a rejected jump table or exception
+frame leave a successor unknown.
 
 The hypotheses are these:
 
@@ -775,19 +775,27 @@ The hypotheses are these:
 - the entry is not inside the protected region of a frame opened before it.
 
 The last one is checked through the frame transitions that the flow reaches. A
-write through `fs` outside the opening and stub of every recognized frame, a
-`ret` before a `HandleFinally` stub that is not the terminal of a recognized
-frame, and a call to `TryFinallyExit` outside every recognized finally frame
-count as frame orphans. An entry whose paths never leave such a region
-normally, because they all raise or exit through `TryFinallyExit`, shows no
-transition and is not told apart. An exhaustive flow therefore says nothing
-about other functions. It does not prove that an absent address is data, that
-no other function holds it, that every function of the image was recovered, or
-that exceptional execution is fully described.
+write through `fs` that is neither the link of a recognized frame nor a closing
+write (`mov fs:[r1], r2` or `pop fs:[0]`) between the opening and the stub of
+one, a `ret` before a `HandleFinally` stub that is not the terminal of a
+recognized frame, and a call to `TryFinallyExit` outside every recognized
+finally frame count as frame orphans. An entry whose paths never leave such a
+region normally, because they all raise or exit through `TryFinallyExit`, shows
+no transition and is not told apart. A frame opened by a called routine counts
+as one the flow does not hold, so a Delphi constructor that unlinks the frame of
+`ClassCreate` with `pop fs:[0]` is never exhaustive. A finally body with no
+`ret` or `pop r; jmp r` right before its stub leaves the continuation unknown
+(`FinallyContinuation`), which is not the unreached continuation of a body that
+always raises. An exhaustive flow therefore says nothing about other functions.
+It does not prove that an absent address is data, that no other function holds
+it, that every function of the image was recovered, or that exceptional
+execution is fully described.
 
 `FlowOptions::LOCATE` is the profile of the location queries, shared so they
 reuse the same cached flows. It has the default limits and recovers exception
-handlers and jump tables. `FlowOptions::default()` keeps both families off.
+handlers and jump tables. A function with more sequential finally frames than
+`MAX_RECOVERY_ROUNDS` is therefore partial in this profile and complete
+without it. `FlowOptions::default()` keeps both families off.
 
 `Partial` carries a reason, either a resource or a structural cause. Resources
 keep the CFG's own quotas apart from the parent's. `SessionWork`, `FlowWork`,

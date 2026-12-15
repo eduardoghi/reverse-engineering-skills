@@ -967,7 +967,7 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
                 }
                 if matches!(
                     decoded.flow,
-                    FlowControl::Interrupt | FlowControl::Exception
+                    FlowControl::Interrupt | FlowControl::Exception | FlowControl::XbeginXabortXend
                 ) {
                     self.metrics.traps = self.metrics.traps.saturating_add(1);
                 }
@@ -1424,32 +1424,29 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
     }
 
     /// Whether a kept frame transition at `site` belongs to an active frame
-    /// of the flow. A write through `fs` must lie between the opening and the
-    /// stub of a frame, a `ret` before a `HandleFinally` stub must be the
-    /// terminal of a frame, and a call to `TryFinallyExit` must lie between
-    /// the opening and the stub of a finally frame. Anything else belongs to
-    /// a frame opened outside the flow or of another form.
+    /// of the flow. A write through `fs` must be the link of a frame or a
+    /// closing write between the opening and the stub of a frame, a `ret`
+    /// before a `HandleFinally` stub must be the terminal of a frame, and a
+    /// call to `TryFinallyExit` must lie between the opening and the stub of
+    /// a finally frame. Anything else belongs to a frame opened outside the
+    /// flow or of another form.
     fn frame_holds(
         &mut self,
         site: u32,
         mark: Mark,
         points: &FramePoints,
     ) -> Result<bool, CfgStop> {
-        let frames = &self.structures.frames;
-        let count = frames.records.len() as u64;
-        self.budget
-            .charge_work(count.max(1), WorkKind::Construction)?;
-        let frames = &self.structures.frames;
+        // Two binary searches over the frame points and spans.
+        let work = 1 + 2 * u64::from(usize::BITS - points.len().leading_zeros());
+        self.budget.charge_work(work, WorkKind::Construction)?;
         Ok(match mark {
             Mark::FinallyReturn => points.has(site, PointRole::Terminal),
-            Mark::FrameLink => frames
-                .active()
-                .any(|record| record.site <= site && site < record.handler),
-            Mark::TryFinallyExit => frames.active().any(|record| {
-                record.kind == Some(FrameKind::Finally)
-                    && record.site < site
-                    && site < record.handler
-            }),
+            Mark::FrameLink => {
+                points.has(site, PointRole::Link)
+                    || (exceptions::closing_write(self.bytes_at(site))
+                        && points.inside_frame(site, false))
+            }
+            Mark::TryFinallyExit => points.inside_frame(site, true),
             _ => true,
         })
     }

@@ -185,14 +185,18 @@ pub struct FlowMetrics {
     pub exception_frames: u32,
     /// Kept instructions, counted with `include_exceptions`, that link or
     /// unlink an exception frame the flow does not hold. They are writes
-    /// through `fs` outside the opening and stub of every recognized frame,
-    /// `ret` instructions before a `HandleFinally` stub that are not the
-    /// terminal of a recognized frame, and calls to `TryFinallyExit` outside
-    /// every recognized finally frame. A flow whose entry lies inside a
-    /// protected region, or that holds a frame of another form, has some.
+    /// through `fs` that are neither the link of a recognized frame nor a
+    /// closing write (`mov fs:[r1], r2` or `pop fs:[0]`) between the opening
+    /// and the stub of one, `ret` instructions before a `HandleFinally` stub
+    /// that are not the terminal of a recognized frame, and calls to
+    /// `TryFinallyExit` outside every recognized finally frame. A flow whose
+    /// entry lies inside a protected region, or that holds a frame of another
+    /// form, has some. So has a Delphi constructor that unlinks the frame
+    /// `ClassCreate` opened.
     pub frame_orphans: u16,
     /// Kept interrupt and trap instructions (`int`, `int3`, `ud2` and the
-    /// like), which end their path without a modeled successor.
+    /// like) and transaction starts (`xbegin`), whose successor is not
+    /// modeled.
     pub traps: u16,
 }
 
@@ -500,7 +504,9 @@ impl Flow {
     /// and that the entry is not inside the protected region of a frame
     /// opened before it. That last one is checked only through the frame
     /// transitions the flow reaches, so a flow whose paths never leave such a
-    /// region normally is not told apart.
+    /// region normally is not told apart. A frame opened by a called routine
+    /// counts as one the flow does not hold, so a Delphi constructor that
+    /// unlinks the frame of `ClassCreate` is never exhaustive.
     pub fn exhaustive(&self) -> bool {
         let options = self.key.options;
         options.include_exceptions
@@ -513,7 +519,7 @@ impl Flow {
                     || self
                         .calls
                         .binary_search_by_key(&edge.site_rva, |call| call.site_rva)
-                        .is_ok()
+                        .is_ok_and(|at| self.calls[at].kind == CallKind::Unresolved(edge.reason))
             })
     }
 
