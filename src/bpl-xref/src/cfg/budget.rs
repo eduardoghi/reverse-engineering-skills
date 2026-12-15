@@ -90,6 +90,8 @@ pub enum CfgResource {
     SingleFlow,
     /// Structural recovery rounds of one flow (`MAX_RECOVERY_ROUNDS`).
     RecoveryRounds,
+    /// Nesting of exception frames in one flow (`MAX_FRAME_DEPTH`).
+    ExceptionDepth,
 }
 
 /// Decoding that starts a flow. Only these kinds can build one, so a build

@@ -21,10 +21,16 @@ use crate::x86::{
 };
 use crate::{PeView, Rva, Va};
 
+mod exceptions;
+mod rounds;
+mod rtl;
 mod tables;
 
+use exceptions::{FramePoints, PointRole};
+use rounds::StructureState;
+use rtl::Mark;
 pub(crate) use tables::RelocationIndex;
-use tables::{TableSet, table_form};
+use tables::table_form;
 
 const STRONG_TRANSFER_EVIDENCE: u8 =
     StartEvidence::EXPORT | StartEvidence::PUBLISHED_METHOD | StartEvidence::VMT_SLOT;
@@ -55,6 +61,9 @@ struct Decoded {
     call: CallClass,
     /// Index register of a `jmp [index*4+disp32]`, `Register::None` otherwise.
     table_index: Register,
+    /// Role of the instruction in exception handling, set only with
+    /// `include_exceptions`.
+    mark: Mark,
 }
 
 impl Decoded {
@@ -62,15 +71,18 @@ impl Decoded {
         start.saturating_add(u32::from(self.len))
     }
 
+    /// Whether the next instruction is a normal successor. A call that does
+    /// not return has a dead fallthrough.
     fn falls_through(&self) -> bool {
-        matches!(
-            self.flow,
-            FlowControl::ConditionalBranch
-                | FlowControl::Call
-                | FlowControl::IndirectCall
-                | FlowControl::Next
-                | FlowControl::XbeginXabortXend
-        )
+        self.mark != Mark::NoReturn
+            && matches!(
+                self.flow,
+                FlowControl::ConditionalBranch
+                    | FlowControl::Call
+                    | FlowControl::IndirectCall
+                    | FlowControl::Next
+                    | FlowControl::XbeginXabortXend
+            )
     }
 
     /// Branch target that exploration follows.
@@ -140,9 +152,9 @@ struct Builder<'a, 'b, 'c> {
     finish_work: u64,
     finish_temp: u64,
     /// Structures of the settled recovery state.
-    tables: TableSet,
-    /// Finish work and bytes kept aside for the tables of the current state.
-    table_finish: (u64, u64),
+    structures: StructureState,
+    /// Finish work and bytes kept aside for the structures of the current state.
+    structure_finish: (u64, u64),
     /// Recovery did not settle every recognized structure.
     unsettled: bool,
     /// Recovery already applied the final resolution.
@@ -152,6 +164,9 @@ struct Builder<'a, 'b, 'c> {
     structural_roots: bool,
     #[cfg(test)]
     reverse_pending: bool,
+    /// Push candidates examined for finally continuations.
+    #[cfg(test)]
+    continuation_probes: u64,
     budget: &'b mut CfgBudget<'c>,
 }
 
@@ -251,13 +266,15 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
             temp_bytes: 0,
             finish_work: 0,
             finish_temp: 0,
-            tables: TableSet::default(),
-            table_finish: (0, 0),
+            structures: StructureState::default(),
+            structure_finish: (0, 0),
             unsettled: false,
             resolved: false,
             structural_roots: false,
             #[cfg(test)]
             reverse_pending: false,
+            #[cfg(test)]
+            continuation_probes: 0,
             budget,
         }
     }
@@ -286,8 +303,8 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
 
     fn sync_finish_reserve(&mut self) {
         self.budget.set_finish_reserve(
-            self.finish_work.saturating_add(self.table_finish.0),
-            self.finish_temp.saturating_add(self.table_finish.1),
+            self.finish_work.saturating_add(self.structure_finish.0),
+            self.finish_temp.saturating_add(self.structure_finish.1),
         );
     }
 
@@ -379,13 +396,14 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
                         issue: None,
                         call: CallClass::None,
                         table_index: form.index(),
+                        mark: Mark::None,
                     };
                 }
                 None => (None, None, CallClass::None),
             },
             _ => (None, None, CallClass::None),
         };
-        Decoded {
+        let mut decoded = Decoded {
             len: instruction.len,
             flow: instruction.flow,
             condition: instruction.condition,
@@ -393,6 +411,40 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
             issue,
             call,
             table_index: Register::None,
+            mark: Mark::None,
+        };
+        if self.options.include_exceptions {
+            decoded.mark = self.mark(instruction, &decoded);
+        }
+        decoded
+    }
+
+    /// Role of an instruction in exception handling. A `push ebp` that
+    /// starts the byte form of a frame opening, or a call to an RTL routine
+    /// with a known effect on the flow.
+    fn mark(&self, instruction: &Instruction, decoded: &Decoded) -> Mark {
+        match decoded.call_kind() {
+            Some(kind) => {
+                rtl::call_mark(self.image, self.index, self.imports, kind, decoded.target)
+            }
+            None if instruction.code == iced_x86::Code::Push_r32
+                && instruction.len == 1
+                && matches!(
+                    instruction.operands().first().map(|operand| operand.kind),
+                    Some(OperandKind::Register(Register::EBP))
+                ) =>
+            {
+                let rva = instruction
+                    .address
+                    .0
+                    .wrapping_sub(self.image.image_base().0) as u32;
+                if exceptions::opening(self.image, rva).is_some() {
+                    Mark::FrameOpen
+                } else {
+                    Mark::None
+                }
+            }
+            None => Mark::None,
         }
     }
 
@@ -466,6 +518,18 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
                 restore(self);
                 self.mark_failed(pc, Failure::Crosses);
                 continue;
+            }
+            // The identity of a call target is read before the record.
+            if self.options.include_exceptions
+                && matches!(
+                    instruction.flow,
+                    FlowControl::Call | FlowControl::IndirectCall
+                )
+                && let Err(stop) = self.budget.charge_reserved_work(RTL_CALL_WORK)
+            {
+                restore(self);
+                self.stop(stop);
+                return;
             }
             if let Err(stop) = self.temp_reserve(TEMP_INSTRUCTION_BYTES) {
                 restore(self);
@@ -727,10 +791,10 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
                 self.metrics.table_sites = self.metrics.table_sites.saturating_add(1);
             }
             if decoded.table().is_some()
-                && let Some(record) = self.tables.record(start)
+                && let Some(record) = self.structures.tables.record(start)
                 && record.reason.is_none()
             {
-                for &target in self.tables.targets(record) {
+                for &target in self.structures.tables.targets(record) {
                     if self.decoded.contains_key(&target) {
                         add_leader(target, &mut leaders, &mut leaders_bytes);
                     }
@@ -740,6 +804,30 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
                 let next = decoded.end(start);
                 if self.decoded.contains_key(&next) {
                     add_leader(next, &mut leaders, &mut leaders_bytes);
+                }
+            }
+            if decoded.len == 1 && exceptions::opening(self.image, start).is_some() {
+                self.metrics.frame_sites = self.metrics.frame_sites.saturating_add(1);
+            }
+            // The opening ends its block, and every handler body and normal
+            // continuation starts one.
+            if decoded.mark == Mark::FrameOpen
+                && let Some(record) = self.structures.frames.record(start)
+                && record.reason.is_none()
+            {
+                let continuation = record.continuation().map(|(_, cont)| cont);
+                let leaders_of_frame = self
+                    .structures
+                    .frames
+                    .targets(record)
+                    .iter()
+                    .copied()
+                    .chain([record.link_end])
+                    .chain(continuation);
+                for leader in leaders_of_frame {
+                    if self.decoded.contains_key(&leader) {
+                        add_leader(leader, &mut leaders, &mut leaders_bytes);
+                    }
                 }
             }
         }
@@ -801,6 +889,13 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
         }
         drop(leaders);
         self.temp_release(leaders_bytes);
+        let points = match self.frame_points() {
+            Ok(points) => points,
+            Err(stop) => {
+                drop((blocks, block_index));
+                return self.empty_result(key, resource_reason(stop));
+            }
+        };
 
         let mut out_edges: Vec<Edge> = Vec::new();
         let mut calls: Vec<CallRef> = Vec::new();
@@ -850,8 +945,22 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
                         }
                     }
                 }
+                match decoded.mark {
+                    Mark::DoneExcept => block.flags |= BLOCK_DONE_EXCEPT,
+                    Mark::TryFinallyExit => block.flags |= BLOCK_TRY_FINALLY_EXIT,
+                    Mark::FrameOpen => {
+                        if let Some((edge, partial)) = self.frame_issue(site) {
+                            if let Err(stop) = self.push_unresolved(&mut unresolved, edge) {
+                                edge_failure = Some(resource_reason(stop));
+                                break 'blocks;
+                            }
+                            mark_partial(&mut status, partial);
+                        }
+                    }
+                    Mark::NoReturn | Mark::None => {}
+                }
                 if decoded.flow == FlowControl::IndirectBranch {
-                    let reason = self.indirect_reason(site, &decoded);
+                    let reason = self.indirect_reason(site, &decoded, &points);
                     if let Some((reason, partial)) = reason {
                         let edge = UnresolvedEdge {
                             site_rva: site,
@@ -920,7 +1029,11 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
                 FlowControl::Call
                 | FlowControl::IndirectCall
                 | FlowControl::Next
-                | FlowControl::XbeginXabortXend => add_spec(next, EDGE_NEXT, 0),
+                | FlowControl::XbeginXabortXend => {
+                    if last.falls_through() {
+                        add_spec(next, EDGE_NEXT, 0);
+                    }
+                }
                 FlowControl::Return
                 | FlowControl::IndirectBranch
                 | FlowControl::Interrupt
@@ -966,7 +1079,7 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
             let table_targets = self.table_targets(last_start, &last);
             let mut table_edges = 0usize;
             for position in table_targets.clone() {
-                let target = self.tables.targets[position];
+                let target = self.structures.tables.targets[position];
                 if block_index.binary_search(&target).is_ok() {
                     table_edges += 1;
                     continue;
@@ -984,7 +1097,65 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
                 }
                 mark_partial(&mut status, partial);
             }
-            let all_edges = local_edges.len().saturating_add(table_edges);
+            if last.mark == Mark::NoReturn {
+                block.flags |= BLOCK_NORETURN_CALL;
+            }
+            for (role, _) in points.at(start) {
+                block.flags |= match role {
+                    PointRole::FinallyEntry => BLOCK_FINALLY_ENTRY,
+                    PointRole::HandlerEntry => BLOCK_HANDLER_ENTRY,
+                    PointRole::Link | PointRole::Terminal => 0,
+                };
+            }
+            // Exceptional edges of an opening and the normal exit of a
+            // finally terminal. Targets that are not blocks are unresolved.
+            let mut frame_edges = 0usize;
+            for (role, position) in points.at(last_start) {
+                let record = self.structures.frames.records[position];
+                let (first, count) = match role {
+                    PointRole::Link => {
+                        block.flags |= BLOCK_FRAME_OPEN;
+                        (record.first as usize, record.count as usize)
+                    }
+                    PointRole::Terminal => {
+                        block.flags |= BLOCK_FINALLY_RETURN;
+                        (0, 0)
+                    }
+                    PointRole::FinallyEntry | PointRole::HandlerEntry => continue,
+                };
+                let continuation = (role == PointRole::Terminal)
+                    .then(|| record.continuation().map(|(_, cont)| cont))
+                    .flatten();
+                for offset in 0..=count {
+                    let target = if offset < count {
+                        self.structures.frames.targets[first + offset]
+                    } else if let Some(cont) = continuation {
+                        cont
+                    } else {
+                        continue;
+                    };
+                    if block_index.binary_search(&target).is_ok() {
+                        frame_edges += 1;
+                        continue;
+                    }
+                    let (reason, partial) = self.missing_successor(target);
+                    let edge = UnresolvedEdge {
+                        site_rva: last_start,
+                        target_rva: target,
+                        target_known: true,
+                        reason,
+                    };
+                    if let Err(stop) = self.push_unresolved(&mut unresolved, edge) {
+                        edge_failure = Some(resource_reason(stop));
+                        break 'blocks;
+                    }
+                    mark_partial(&mut status, partial);
+                }
+            }
+            let all_edges = local_edges
+                .len()
+                .saturating_add(table_edges)
+                .saturating_add(frame_edges);
             if out_edges.len().saturating_add(all_edges) > self.options.max_edges as usize {
                 edge_failure = Some(PartialReason::Resource(CfgResource::Edges));
                 break;
@@ -1009,7 +1180,7 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
                 }
             }
             for position in table_targets {
-                let target = self.tables.targets[position];
+                let target = self.structures.tables.targets[position];
                 if block_index.binary_search(&target).is_err() {
                     continue;
                 }
@@ -1026,9 +1197,50 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
                     break 'blocks;
                 }
             }
+            for (role, position) in points.at(last_start) {
+                let record = self.structures.frames.records[position];
+                let (kind, flags, first, count) = match role {
+                    PointRole::Link => (
+                        EDGE_EXC_HANDLER,
+                        EDGE_FLAG_REGION_SUMMARY,
+                        record.first as usize,
+                        record.count as usize,
+                    ),
+                    PointRole::Terminal => (EDGE_EXC_RETURN, 0, 0, 0),
+                    PointRole::FinallyEntry | PointRole::HandlerEntry => continue,
+                };
+                let continuation = (role == PointRole::Terminal)
+                    .then(|| record.continuation().map(|(_, cont)| cont))
+                    .flatten();
+                for offset in 0..=count {
+                    let target = if offset < count {
+                        self.structures.frames.targets[first + offset]
+                    } else if let Some(cont) = continuation {
+                        cont
+                    } else {
+                        continue;
+                    };
+                    if block_index.binary_search(&target).is_err() {
+                        continue;
+                    }
+                    let edge = Edge {
+                        target_rva: target,
+                        kind,
+                        condition: 0,
+                        flags,
+                    };
+                    if let Err(stop) =
+                        push_accounted(&mut out_edges, edge, self.budget, &mut self.temp_bytes)
+                    {
+                        edge_failure = Some(resource_reason(stop));
+                        break 'blocks;
+                    }
+                }
+            }
             block.edge_first = edge_first;
             block.edge_count = edge_count;
         }
+        self.release_points(points);
         if let Some(reason) = edge_failure {
             // Blocks after the failure point have no successors recorded, so
             // no block list is coherent. The flow is returned empty.
@@ -1073,13 +1285,25 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
             mark_partial(&mut status, PartialReason::Resource(CfgResource::Blocks));
         }
 
-        let (jump_tables, data_ranges) = match self.table_descriptors(&blocks, &block_index) {
+        let descriptors = self.table_descriptors(&blocks, &block_index).and_then(
+            |(jump_tables, mut data_ranges)| {
+                let frames = self.frame_descriptors(&blocks, &block_index, &mut data_ranges);
+                Ok((jump_tables, data_ranges, frames?))
+            },
+        );
+        let (jump_tables, mut data_ranges, (exception_frames, on_entries)) = match descriptors {
             Ok(descriptors) => descriptors,
             Err(stop) => {
                 drop((blocks, block_index, out_edges, calls, unresolved));
                 return self.empty_result(key, resource_reason(stop));
             }
         };
+        // A table shared by several sites keeps one range with the largest
+        // extent.
+        data_ranges.sort_unstable_by_key(|range| {
+            (range.start_rva, range.kind as u8, u32::MAX - range.len)
+        });
+        data_ranges.dedup_by_key(|range| (range.start_rva, range.kind as u8));
         let mut flow = Flow {
             key,
             status,
@@ -1090,6 +1314,8 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
             block_index,
             jump_tables,
             data_ranges,
+            exception_frames,
+            on_entries,
             live_bytes: 0,
             metrics: self.metrics,
         };
@@ -1122,6 +1348,8 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
         flow.metrics.decoded_bytes = flow.blocks.iter().map(|block| u32::from(block.len)).sum();
         flow.metrics.unresolved_targets = u32::try_from(flow.unresolved.len()).unwrap_or(u32::MAX);
         flow.metrics.jump_tables = u32::try_from(flow.jump_tables.len()).unwrap_or(u32::MAX);
+        flow.metrics.exception_frames =
+            u32::try_from(flow.exception_frames.len()).unwrap_or(u32::MAX);
         flow.metrics.construction_work = self
             .budget
             .stats()
@@ -1131,7 +1359,7 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
         self.decoded = BTreeMap::new();
         self.failed = BTreeMap::new();
         self.rejected = BTreeSet::new();
-        self.tables = TableSet::default();
+        self.structures = StructureState::default();
         self.temp_release(self.temp_bytes);
         flow
     }
@@ -1147,7 +1375,7 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
         if !self.structural_roots {
             return self.resolve_overlaps();
         }
-        let structure = self.structure(&TableSet::default())?;
+        let structure = self.structure(&StructureState::default())?;
         let resolution = self.resolve_kept(&structure);
         self.release_structure(structure);
         self.apply_resolution(resolution?)
@@ -1159,11 +1387,15 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
         &self,
         site: u32,
         decoded: &Decoded,
+        points: &FramePoints,
     ) -> Option<(UnresolvedReason, Option<PartialReason>)> {
-        if decoded.table().is_none() || !self.options.recovers_structures() {
+        if points.has(site, PointRole::Terminal) {
+            return None;
+        }
+        if decoded.table().is_none() || !self.options.include_jump_tables {
             return Some((UnresolvedReason::IndirectBranch, None));
         }
-        match self.tables.record(site) {
+        match self.structures.tables.record(site) {
             Some(record) => match record.reason {
                 None => None,
                 Some(UnresolvedReason::JumpTableOverlap) => Some((
@@ -1183,12 +1415,12 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
         }
     }
 
-    /// Positions of the table targets of `site` in `self.tables.targets`.
+    /// Positions of the table targets of `site` in `self.structures.tables.targets`.
     fn table_targets(&self, site: u32, decoded: &Decoded) -> std::ops::Range<usize> {
         if decoded.flow != FlowControl::IndirectBranch || decoded.table().is_none() {
             return 0..0;
         }
-        match self.tables.record(site) {
+        match self.structures.tables.record(site) {
             Some(record) if record.reason.is_none() => {
                 let first = record.first as usize;
                 first..first + record.count as usize
@@ -1198,8 +1430,7 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
     }
 
     /// Descriptors and table bytes of the confirmed tables whose site
-    /// survived normalization. A table shared by several sites has one range,
-    /// with the largest extent.
+    /// survived normalization. The ranges are sorted and merged by `finish`.
     fn table_descriptors(
         &mut self,
         blocks: &[BasicBlock],
@@ -1207,8 +1438,8 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
     ) -> Result<(Vec<JumpTable>, Vec<DataRange>), CfgStop> {
         let mut jump_tables = Vec::new();
         let mut data_ranges: Vec<DataRange> = Vec::new();
-        for position in 0..self.tables.records.len() {
-            let record = self.tables.records[position];
+        for position in 0..self.structures.tables.records.len() {
+            let record = self.structures.tables.records[position];
             if record.reason.is_some() {
                 continue;
             }
@@ -1250,12 +1481,6 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
                 push_accounted(&mut data_ranges, range, self.budget, &mut self.temp_bytes)?;
             }
         }
-        // A table shared by several sites keeps one range with the largest
-        // extent.
-        data_ranges.sort_unstable_by_key(|range| {
-            (range.start_rva, range.kind as u8, u32::MAX - range.len)
-        });
-        data_ranges.dedup_by_key(|range| (range.start_rva, range.kind as u8));
         Ok((jump_tables, data_ranges))
     }
 
@@ -1426,6 +1651,8 @@ fn flow_retained_bytes(flow: &Flow) -> u64 {
         + flow.block_index.capacity() as u64 * size_of::<u32>() as u64
         + flow.jump_tables.capacity() as u64 * size_of::<JumpTable>() as u64
         + flow.data_ranges.capacity() as u64 * size_of::<DataRange>() as u64
+        + flow.exception_frames.capacity() as u64 * size_of::<ExceptionFrame>() as u64
+        + flow.on_entries.capacity() as u64 * size_of::<OnEntry>() as u64
 }
 
 fn block_index_find(block_index: &[u32], target: u32) -> Option<usize> {
@@ -1571,6 +1798,8 @@ fn clear_to_empty_vectors(flow: &mut Flow) {
     flow.block_index = Vec::new();
     flow.jump_tables = Vec::new();
     flow.data_ranges = Vec::new();
+    flow.exception_frames = Vec::new();
+    flow.on_entries = Vec::new();
 }
 
 /// Empties a finished flow. Its status becomes the reason that emptied it.
@@ -1678,6 +1907,7 @@ fn classify_direct(image: &PeView<'_>, rva: Rva, target_va: u32) -> (Option<u32>
 mod tests {
     use super::*;
     use crate::{Budget, ClassIndex, ExportTable, ImportTable};
+    use exceptions::FrameSet;
 
     fn put16(data: &mut [u8], offset: usize, value: u16) {
         data[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
@@ -1689,7 +1919,7 @@ mod tests {
 
     fn fixture(text: &[u8]) -> Vec<u8> {
         let headers = 0x400usize;
-        let raw = 0x200usize;
+        let raw = text.len().next_multiple_of(0x200).max(0x200);
         let mut data = vec![0u8; headers + raw];
         data[..2].copy_from_slice(b"MZ");
         put32(&mut data, 0x3c, 0x80);
@@ -1793,6 +2023,7 @@ mod tests {
                     issue: None,
                     call: CallClass::None,
                     table_index: Register::None,
+                    mark: Mark::None,
                 },
             ),
             (
@@ -1805,6 +2036,7 @@ mod tests {
                     issue: None,
                     call: CallClass::None,
                     table_index: Register::None,
+                    mark: Mark::None,
                 },
             ),
             (
@@ -1817,6 +2049,7 @@ mod tests {
                     issue: None,
                     call: CallClass::None,
                     table_index: Register::None,
+                    mark: Mark::None,
                 },
             ),
             (
@@ -1829,6 +2062,7 @@ mod tests {
                     issue: None,
                     call: CallClass::None,
                     table_index: Register::None,
+                    mark: Mark::None,
                 },
             ),
         ]);
@@ -1926,6 +2160,7 @@ mod tests {
                 issue: None,
                 call: CallClass::None,
                 table_index: Register::None,
+                mark: Mark::None,
             },
         )]);
         let mut blocks = vec![BasicBlock {
@@ -2115,6 +2350,356 @@ mod tests {
             "table order check {compared} flows, {with_tables} with tables, {unsettled} unsettled"
         );
         assert!(with_tables > 300, "only {with_tables} flows with tables");
+    }
+
+    /// Code with exception frames of every kind, raises and noise, followed by
+    /// the RTL routines at `RTL`. Some frames get one corrupted byte.
+    fn generated_text_with_frames(state: &mut u64) -> Vec<u8> {
+        const RTL: u32 = 0x1600;
+        let mut next = || {
+            *state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (*state >> 33) as u32
+        };
+        let routine = |routine: rtl::Routine| RTL + 0x40 * routine as u32;
+        let rel32 = |from: u32, to: u32| to.wrapping_sub(from + 5).to_le_bytes();
+        let mut text: Vec<u8> = Vec::with_capacity(0x1000);
+        let pc = |text: &Vec<u8>| 0x1000 + text.len() as u32;
+        while text.len() < 0x1a0 {
+            match next() % 12 {
+                0..=2 => {
+                    // try/finally or try/except, with a short protected body.
+                    let finally = next() % 2 == 0;
+                    let open = text.len();
+                    text.extend_from_slice(&[0x55, 0x68, 0, 0, 0, 0, 0x64, 0xff, 0x30]);
+                    text.extend_from_slice(&[0x64, 0x89, 0x20]);
+                    for _ in 0..next() % 3 {
+                        match next() % 4 {
+                            0 => {
+                                let site = pc(&text);
+                                text.push(0xe8);
+                                text.extend_from_slice(&rel32(
+                                    site,
+                                    routine(rtl::Routine::RaiseExcept),
+                                ));
+                            }
+                            1 => text.extend_from_slice(&[0x74, (next() % 24) as u8]),
+                            _ => text.push(0x90),
+                        }
+                    }
+                    text.extend_from_slice(&[0x33, 0xc0, 0x5a, 0x59, 0x59, 0x64, 0x89, 0x10]);
+                    let handler;
+                    if finally {
+                        let push = pc(&text);
+                        let l = push + 5;
+                        let indirect = next() % 2 == 0;
+                        handler = l + 1 + if indirect { 3 } else { 1 };
+                        let cont = handler + 7;
+                        text.push(0x68);
+                        text.extend_from_slice(&(0x40_0000 + cont).to_le_bytes());
+                        text.push(0x90);
+                        if indirect {
+                            text.extend_from_slice(&[0x58, 0xff, 0xe0]);
+                        } else {
+                            text.push(0xc3);
+                        }
+                        text.push(0xe9);
+                        text.extend_from_slice(&rel32(
+                            handler,
+                            routine(rtl::Routine::HandleFinally),
+                        ));
+                        text.extend_from_slice(&[0xeb, (l.wrapping_sub(handler + 7)) as u8]);
+                    } else if next() % 2 == 0 {
+                        // `on` with one or two clauses, the last one possibly
+                        // `else`. A handler may jump back into the table.
+                        let jump = pc(&text);
+                        handler = jump + 5;
+                        let entries = 1 + next() % 2;
+                        let table = handler + 5;
+                        let table_end = table + 4 + 8 * entries;
+                        let done = table_end + 2 * entries;
+                        text.push(0xe9);
+                        text.extend_from_slice(&rel32(jump, done + 5));
+                        text.push(0xe9);
+                        text.extend_from_slice(&rel32(
+                            handler,
+                            routine(rtl::Routine::HandleOnException),
+                        ));
+                        text.extend_from_slice(&entries.to_le_bytes());
+                        for entry in 0..entries {
+                            let cell = if entry + 1 == entries && next() % 2 == 0 {
+                                0
+                            } else {
+                                0x40_1600
+                            };
+                            text.extend_from_slice(&u32::to_le_bytes(cell));
+                            text.extend_from_slice(
+                                &(0x40_0000 + table_end + 2 * entry).to_le_bytes(),
+                            );
+                        }
+                        for entry in 0..entries {
+                            if next() % 4 == 0 {
+                                let from = table_end + 2 * entry + 2;
+                                let back = table + next() % (4 + 8 * entries);
+                                text.extend_from_slice(&[0xeb, back.wrapping_sub(from) as u8]);
+                            } else {
+                                text.extend_from_slice(&[0x90, 0x90]);
+                            }
+                        }
+                        text.push(0xe8);
+                        text.extend_from_slice(&rel32(done, routine(rtl::Routine::DoneExcept)));
+                    } else {
+                        let jump = pc(&text);
+                        handler = jump + 5;
+                        let end = handler + 5 + 1 + 5;
+                        text.push(0xe9);
+                        text.extend_from_slice(&rel32(jump, end));
+                        text.push(0xe9);
+                        text.extend_from_slice(&rel32(
+                            handler,
+                            routine(rtl::Routine::HandleAnyException),
+                        ));
+                        text.push(0x90);
+                        let done = pc(&text);
+                        text.push(0xe8);
+                        text.extend_from_slice(&rel32(done, routine(rtl::Routine::DoneExcept)));
+                    }
+                    text[open + 2..open + 6].copy_from_slice(&(0x40_0000 + handler).to_le_bytes());
+                    if next() % 8 == 0 {
+                        let position = open + (next() as usize % (text.len() - open));
+                        text[position] = next() as u8;
+                    }
+                }
+                3 => text.push(0xc3),
+                4 => text.extend_from_slice(&[0xeb, (next() % 64) as u8 ^ 0xe0]),
+                5 | 6 => text
+                    .extend_from_slice(&[0x70 + (next() % 16) as u8, (next() % 48) as u8 ^ 0xf0]),
+                7 => {
+                    let site = pc(&text);
+                    text.push(0xe8);
+                    text.extend_from_slice(&rel32(site, routine(rtl::Routine::RaiseAgain)));
+                }
+                8 => text.extend_from_slice(&[0xb8, next() as u8, next() as u8, 0, 0]),
+                _ => text.push(next() as u8),
+            }
+        }
+        text.truncate(0x1f0);
+        text.resize(0x1000, 0xcc);
+        for (routine, bytes) in rtl::signatures() {
+            let start = (routine - 0x1000) as usize;
+            text[start..start + bytes.len()].copy_from_slice(bytes);
+        }
+        text
+    }
+
+    #[test]
+    fn frame_recovery_is_independent_of_discovery_order() {
+        let options = FlowOptions {
+            include_exceptions: true,
+            ..FlowOptions::default()
+        };
+        let both = FlowOptions {
+            include_jump_tables: true,
+            ..options
+        };
+        let mut state = 0x00e5_ce97_u64;
+        let mut with_frames = 0;
+        let mut with_on = 0;
+        let mut rejected = 0;
+        for round in 0..3_000 {
+            let text = generated_text_with_frames(&mut state);
+            let options = if round % 3 == 0 { both } else { options };
+            let forward = build_with_order_options(&text, false, None, options);
+            let reverse = build_with_order_options(&text, true, None, options);
+            if !forward.exception_frames.is_empty() {
+                with_frames += 1;
+            }
+            if !forward.on_entries.is_empty() {
+                with_on += 1;
+            }
+            if forward
+                .unresolved
+                .iter()
+                .any(|edge| edge.reason == UnresolvedReason::ExceptionStub)
+            {
+                rejected += 1;
+            }
+            assert!(
+                same_result(&forward, &reverse)
+                    && forward.exception_frames == reverse.exception_frames
+                    && forward.on_entries == reverse.on_entries
+                    && forward.metrics.recovery_rounds == reverse.metrics.recovery_rounds,
+                "order dependence for {text:02x?}\nforward {forward:?}\nreverse {reverse:?}"
+            );
+            for frame in &forward.exception_frames {
+                assert!(forward.block_at(Rva(frame.open_rva)).is_some());
+            }
+            for range in &forward.data_ranges {
+                let end = range.start_rva + range.len;
+                assert!(
+                    forward.blocks.iter().all(|block| {
+                        let block_end = block.start_rva + u32::from(block.len);
+                        !(block.start_rva < end && range.start_rva < block_end)
+                    }),
+                    "block inside {range:?} for {text:02x?}"
+                );
+            }
+        }
+        eprintln!(
+            "frame order check 3000 flows, {with_frames} with frames, {with_on} with on tables, {rejected} with a rejected stub"
+        );
+        assert!(with_frames > 1_000, "only {with_frames} flows with frames");
+        assert!(with_on > 300, "only {with_on} flows with on tables");
+        assert!(rejected > 50, "only {rejected} flows with a rejected stub");
+    }
+
+    /// `frames` finally openings that share one body `L`, and `jumps` kept
+    /// `jmp L` sites, each behind a `jz` over it. Every stub is `jmp
+    /// HandleFinally; jmp L` with 32-bit displacements.
+    fn shared_finally_text(frames: u32, jumps: u32) -> Vec<u8> {
+        let mut text = Vec::new();
+        let rel32 = |from: u32, to: u32| to.wrapping_sub(from + 5).to_le_bytes();
+        let body = 0x1000 + 12 * frames + 7 * jumps;
+        let stubs = body + 1;
+        for frame in 0..frames {
+            text.extend_from_slice(&[0x55, 0x68]);
+            text.extend_from_slice(&(0x40_0000 + stubs + 10 * frame).to_le_bytes());
+            text.extend_from_slice(&[0x64, 0xff, 0x30, 0x64, 0x89, 0x20]);
+        }
+        for _ in 0..jumps {
+            let jump = 0x1000 + text.len() as u32 + 2;
+            text.extend_from_slice(&[0x74, 0x05, 0xe9]);
+            text.extend_from_slice(&rel32(jump, body));
+        }
+        text.push(0xc3);
+        for _ in 0..frames {
+            let stub = 0x1000 + text.len() as u32;
+            text.push(0xe9);
+            text.extend_from_slice(&rel32(
+                stub,
+                0x1600 + 0x40 * rtl::Routine::HandleFinally as u32,
+            ));
+            text.push(0xe9);
+            text.extend_from_slice(&rel32(stub + 5, body));
+        }
+        assert!(text.len() <= 0x600);
+        text.resize(0x1000, 0xcc);
+        for (routine, bytes) in rtl::signatures() {
+            let start = (routine - 0x1000) as usize;
+            text[start..start + bytes.len()].copy_from_slice(bytes);
+        }
+        text
+    }
+
+    /// Push candidates examined for finally continuations.
+    fn continuation_probes(text: &[u8]) -> (u64, Flow) {
+        let data = fixture(text);
+        let mut parent = Budget::default();
+        let view = PeView::parse(&data, &mut parent).unwrap();
+        let exports = ExportTable::parse(&view, &mut parent).unwrap();
+        let imports = ImportTable::parse(&view, &mut parent).unwrap();
+        let classes = ClassIndex::discover(&view, &mut parent).unwrap();
+        let index = CodeIndex::build(&view, &exports, &imports, &classes, &mut parent).unwrap();
+        let limits = CfgLimits::for_budget(&parent, 0x1000);
+        let mut budget = CfgBudget::new(&mut parent, limits);
+        budget.reset_flow_work();
+        let options = FlowOptions {
+            include_exceptions: true,
+            ..FlowOptions::default()
+        };
+        let mut builder = Builder::new(
+            &view,
+            &index,
+            &imports,
+            options,
+            0x1000,
+            0x2000,
+            &mut budget,
+        );
+        builder.enqueue(0x1000);
+        let factory = builder.budget.take_factory().unwrap();
+        let mut decoder = Decoder::with_factory(&view, factory)
+            .map_err(|(e, _)| e)
+            .unwrap();
+        builder.recover_structures(&mut decoder, WorkKind::InitialDecode);
+        builder.budget.return_factory(decoder.into_factory());
+        let probes = builder.continuation_probes;
+        let key = FlowKey {
+            image_id: view.id(),
+            start: Va(0x40_1000),
+            options,
+        };
+        (probes, builder.finish(key))
+    }
+
+    #[test]
+    fn finally_continuations_are_read_once_per_body() {
+        for (frames, jumps) in [(8u32, 20u32), (16, 40), (32, 80)] {
+            let (probes, flow) = continuation_probes(&shared_finally_text(frames, jumps));
+            assert_eq!(flow.exception_frames.len(), frames as usize, "{flow:?}");
+            // `L - 5` and the site before each `jmp L`, once per round for
+            // the body shared by every frame.
+            let rounds = u64::from(flow.metrics.recovery_rounds);
+            assert_eq!(
+                probes,
+                rounds * (u64::from(jumps) + 1),
+                "{frames} frames and {jumps} jumps"
+            );
+        }
+    }
+
+    #[test]
+    fn kept_opening_with_a_lost_instruction_has_a_reason() {
+        // xor eax, eax; push ebp; push H; push fs:[eax]; mov fs:[eax], esp; ret
+        let mut text = vec![0x31, 0xc0, 0x55, 0x68, 0x40, 0x10, 0x40, 0x00];
+        text.extend_from_slice(&[0x64, 0xff, 0x30, 0x64, 0x89, 0x20, 0xc3]);
+        let data = fixture(&text);
+        let mut parent = Budget::default();
+        let view = PeView::parse(&data, &mut parent).unwrap();
+        let exports = ExportTable::parse(&view, &mut parent).unwrap();
+        let imports = ImportTable::parse(&view, &mut parent).unwrap();
+        let classes = ClassIndex::discover(&view, &mut parent).unwrap();
+        let index = CodeIndex::build(&view, &exports, &imports, &classes, &mut parent).unwrap();
+        let limits = CfgLimits::for_budget(&parent, 0x200);
+        let mut budget = CfgBudget::new(&mut parent, limits);
+        budget.reset_flow_work();
+        let options = FlowOptions {
+            include_exceptions: true,
+            ..FlowOptions::default()
+        };
+        let mut builder = Builder::new(
+            &view,
+            &index,
+            &imports,
+            options,
+            0x1000,
+            0x1200,
+            &mut budget,
+        );
+        builder.enqueue(0x1000);
+        let factory = builder.budget.take_factory().unwrap();
+        let mut decoder = Decoder::with_factory(&view, factory)
+            .map_err(|(e, _)| e)
+            .unwrap();
+        builder.decode(&mut decoder, WorkKind::InitialDecode);
+        builder.budget.return_factory(decoder.into_factory());
+        let structure = builder.structure(&StructureState::default()).unwrap();
+        let mut resolution = builder.resolve_kept(&structure).unwrap();
+        builder.release_structure(structure);
+        // The `push H` lost an overlap, the other three instructions stay.
+        let push = resolution.keys.binary_search(&0x1003).unwrap();
+        resolution.kept[push] = false;
+        let set = builder
+            .recognize_frames(&resolution, &FrameSet::default())
+            .unwrap();
+        let record = set.record(0x1002).copied();
+        builder.drop_frame_set(set);
+        builder.release_resolution(resolution);
+        let record = record.expect("a record for the kept push ebp");
+        assert_eq!(record.reason, Some(UnresolvedReason::ExceptionOpening));
+        assert_eq!(record.handler, 0x1040);
+        assert_eq!(record.kind, None);
     }
 
     fn same_result(left: &Flow, right: &Flow) -> bool {

@@ -25,11 +25,11 @@
 //! A flow answers for its instructions only as far as its status allows. A
 //! flow that is `Complete` or partial only by `UnresolvedTarget` is reliable.
 //! A flow stopped by a quota of its own (instructions, blocks, edges, span,
-//! flow work, single-flow memory or recovery rounds) is reliable only when its
-//! start has strong metadata (an exported function name or a published
-//! method). A flow with an
-//! invalid instruction or a structural conflict, in its status or in any of
-//! its unresolved references, is never reliable alone. A flow stopped by a
+//! flow work, single-flow memory, recovery rounds or exception nesting) is
+//! reliable only when its start has strong metadata (an exported function
+//! name or a published method). A flow with an invalid instruction or a
+//! structural conflict, in its status or in any of its unresolved references,
+//! is never reliable alone. A flow stopped by a
 //! quota shared with the rest of the session (session or parent work, parent,
 //! temporary, retained or live memory, or the re-decode quota) depends on the
 //! work done before it, so it turns the answer into `Budget`. Strong metadata
@@ -1010,7 +1010,8 @@ fn shared_quota(resource: CfgResource) -> bool {
         | CfgResource::Edges
         | CfgResource::Span
         | CfgResource::SingleFlow
-        | CfgResource::RecoveryRounds => false,
+        | CfgResource::RecoveryRounds
+        | CfgResource::ExceptionDepth => false,
     }
 }
 

@@ -661,12 +661,97 @@ state comparison and every temporary vector. The finish reserve grows with the
 tables of the state. The first round without a table site keeps the resolution
 without structures.
 
+### Exception frames
+
+With `include_exceptions`, Delphi exception frames are a second family of
+structures in the same recovery rounds. The round state holds both families,
+convergence compares the whole state, and the monotonic reduction runs over the
+records of both. Turning the option off leaves construction as without it,
+with no handler recovered and no RTL call marked.
+
+An opening is `push ebp; push H; push fs:[r]; mov fs:[r], esp` with the same
+base register in both `fs` instructions, or the same sequence with absolute
+`fs:[0]` operands, and all four instructions must be kept. A kept `push ebp`
+that starts the bytes of an opening whose other instructions are not kept is
+`ExceptionOpening`. `H` is a stub
+`jmp rel32` to the routine or to an import thunk `jmp dword [slot]` of it, the
+only stub form found in the Inno Setup binaries and packages A, B and C. Parts
+of the frame placed after the stub start at the end of that instruction. The
+routine is identified by its export name, by the name of the import behind the
+thunk, or by the byte signature of the Delphi 2009 to 12 RTL. Names must be decorated
+(`@System@@HandleFinally$qqrv` and the like). A signature is accepted only for
+the complete frame shape below, and an unknown routine is
+`ExceptionStub`. The routine gives the kind.
+
+- `HandleFinally` (finally). The stub is followed by `jmp L` with `L` before
+  `H` and after the opening. The finally body starts at `L` and ends with
+  `ret` at `H - 1` or `pop r; jmp r` at `H - 3`, the terminal. The normal
+  continuation `CONT` is the value of a kept `push CONT` at `L - 5`, or before
+  a kept `jmp L`, preceded by a kept closing (`xor eax, eax; pop edx; pop ecx;
+  pop ecx; mov fs:[eax], edx` or `pop fs:[0]; add esp, 8`). Several values, or
+  none while some candidate is kept, are `FinallyContinuation`. When no
+  candidate is kept because the protected body never reaches its end, the frame
+  keeps the value read at `L - 5` with `FRAME_CONT_UNREACHED` and gets no
+  continuation edge.
+- `HandleAnyException` (except) and `HandleAutoException` (safecall). The
+  handler body starts right after the stub and may not begin with a direct
+  jump back before `H`, which is the shape of a finally stub.
+- `HandleOnException` (`on`). The stub is followed by a count between 1 and
+  `MAX_ON_ENTRIES` and that many pairs of class cell and handler. A zero cell is
+  `else` and is accepted only in the last pair. The table must be file-backed
+  bytes of the stub's section, with every handler in code after the table, and
+  with relocations on every address when the image has a relocation directory.
+  A failure is `ExceptionTable`. The table becomes a `DataKind::ExceptionTable`
+  range.
+
+For every kind the stub comes after the opening, as the finally body does.
+Requiring also the closing and the `jmp` past the handler right before the
+stub was measured on the Inno Setup binaries and packages A, B and C and would
+reject real frames (24 except, 20 `on` and all 50 safecall frames have other
+code there, such as a closing in dead code after the `jmp` or `pop eax; xor
+ebx, ebx` before it), so it is not required.
+
+An `on` table is a data range of the resolution, under the rule of jump
+tables. A kept instruction that intersects it loses unless the opening is
+reachable only through it. Then the frame is rejected with `ExceptionTable` and
+`StructuralConflict` in the next recognition. An `on` table that intersects a
+jump table, or another `on` table with other bytes, rejects both structures. A
+handler or table target inside an `on` table, or a handler target inside a jump
+table, rejects its structure the same way.
+
+Each frame adds one `EDGE_EXC_HANDLER` edge, flagged
+`EDGE_FLAG_REGION_SUMMARY`, from the block that ends with the opening to each
+handler body. The edge summarizes the protected region, whose bounds in
+`ExceptionFrame` are approximate (`FRAME_REGION_APPROX`), as is the parent,
+which comes from the nesting of the regions by address. A finally terminal
+with a continuation gets one `EDGE_EXC_RETURN` edge to `CONT` and is not an
+unresolved indirect branch. The exceptional continuation of a finally body,
+re-raising through the RTL, gets no edge and is never taken as `CONT`. A
+handler target outside the flow or inside a kept instruction becomes an
+unresolved reference of the opening. Frames nested deeper than
+`MAX_FRAME_DEPTH` are rejected with `ExceptionDepth`, which makes the flow
+partial with the resource of the same name.
+
+Calls to `RaiseExcept` and `RaiseAgain` do not return, so their fallthrough is
+not explored and their block carries `BLOCK_NORETURN_CALL`. Calls to
+`DoneExcept` and `TryFinallyExit` only mark their block. Block flags also mark
+openings, handler and finally entries and finally terminals. `FlowMetrics`
+counts opening sites (also with the option off) and recognized frames. Frame
+recognition charges each opening, each `on` entry, each identified call and
+each continuation candidate in advance, and the finish reserve grows with the
+frames of the state. The continuation is read once per finally body, so frames
+that share a body do not multiply the jumps that lead into it.
+
+One finally that follows another costs one more round when the first
+continuation reaches the second opening, so a function with more sequential
+frames than `MAX_RECOVERY_ROUNDS` ends with `RecoveryRounds`.
+
 ### States
 
-`Complete` means complete within the enabled scope. Exception handlers, jump
-tables when `include_jump_tables` is off and the final `stack_pointer_increment`
-model are not implemented, so a flow that reaches only ordinary code is still
-complete. An unresolved indirect call or indirect branch does not make the
+`Complete` means complete within the enabled scope. Exception handlers when
+`include_exceptions` is off, jump tables when `include_jump_tables` is off and
+the final `stack_pointer_increment` model are not implemented, so a flow that
+reaches only ordinary code is still complete. An unresolved indirect call or indirect branch does not make the
 intraprocedural flow incomplete.
 
 `Complete` therefore does not mean that an address missing from the flow is not
@@ -754,7 +839,7 @@ released after every working buffer is dropped.
 A flow answers for its instructions only as far as its status allows. A flow
 that is `Complete` or partial by `UnresolvedTarget` is reliable. A flow stopped
 by a quota of its own (`Instructions`, `Blocks`, `Edges`, `Span`, `FlowWork`,
-`SingleFlow`, `RecoveryRounds`) is reliable only when its start has strong metadata (an exported
+`SingleFlow`, `RecoveryRounds`, `ExceptionDepth`) is reliable only when its start has strong metadata (an exported
 function name or a published method). A flow with an invalid instruction or a
 structural conflict, in its status or in any unresolved reference, is not
 reliable alone, because the status keeps only the first cause. Strong metadata
@@ -796,10 +881,12 @@ cargo run --release --example cfg_probe -- alternate FILE 40 4
 cargo run --release --example cfg_probe -- dump FILE 0 0xSTART,0xSTART
 BPL_XREF_CFG_TABLES=1 cargo run --release --example cfg_probe -- tables FILE 1000000
 BPL_XREF_CFG_TABLES=1 cargo run --release --example cfg_probe -- cover FILE 0 0xADDRESS
+BPL_XREF_CFG_EXCEPTIONS=1 cargo run --release --example cfg_probe -- frames FILE 1000000
 ```
 
 `BPL_XREF_CFG_TABLES=1` enables `include_jump_tables`, `tables` prints one line
-per table site, and `cover` builds the flow of the closest indexed start below
+per table site, `BPL_XREF_CFG_EXCEPTIONS=1` enables `include_exceptions`,
+`frames` prints one line per recognized frame and per rejected opening, and `cover` builds the flow of the closest indexed start below
 each address. `BPL_XREF_CFG_ALL_STARTS=1` uses every indexed start instead of the
 metadata starts, and `BPL_XREF_CFG_SESSION_WORK` raises the session quota for
 whole-image sweeps.
