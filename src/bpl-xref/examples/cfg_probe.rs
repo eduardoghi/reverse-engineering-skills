@@ -16,6 +16,13 @@
 //! prints block and edge flags, exception frames and `on` entries. `frames
 //! FILE [LIMIT]` prints one line per recognized frame and per frame site with
 //! a reason, then one summary line per flow.
+//!
+//! `exhaustive FILE [LIMIT]` prints one line per flow with its status,
+//! whether it is exhaustive, and every cause that prevents it (options,
+//! status, frame transitions of frames the flow does not hold, traps, and the
+//! unresolved references that are neither calls nor jumps to another
+//! function, by reason). `BPL_XREF_CFG_LOCATE=1` builds with
+//! `FlowOptions::LOCATE` in every mode.
 
 use std::env;
 use std::path::Path;
@@ -38,7 +45,7 @@ fn main() {
     let mode = args.next().unwrap_or_else(|| "build".to_owned());
     let path = args.next().unwrap_or_else(|| {
         eprintln!(
-            "usage: cfg_probe build|alternate|dump|tables|frames|cover FILE [COUNT] [ROUNDS|LIST]"
+            "usage: cfg_probe build|alternate|dump|tables|frames|exhaustive|cover FILE [COUNT] [ROUNDS|LIST]"
         );
         std::process::exit(2);
     });
@@ -75,10 +82,14 @@ fn main() {
     let mut cache = FlowCache::new();
     let tables = env::var("BPL_XREF_CFG_TABLES").is_ok_and(|value| value == "1");
     let exceptions = env::var("BPL_XREF_CFG_EXCEPTIONS").is_ok_and(|value| value == "1");
-    let options = FlowOptions {
-        include_jump_tables: tables,
-        include_exceptions: exceptions,
-        ..FlowOptions::default()
+    let options = if env::var("BPL_XREF_CFG_LOCATE").is_ok_and(|value| value == "1") {
+        FlowOptions::LOCATE
+    } else {
+        FlowOptions {
+            include_jump_tables: tables,
+            include_exceptions: exceptions,
+            ..FlowOptions::default()
+        }
     };
     let started = Instant::now();
     if mode == "cover" {
@@ -345,7 +356,23 @@ fn main() {
             .map(|start| start.va)
             .collect();
     }
-    if mode == "frames" {
+    if mode == "exhaustive" {
+        for &start in &starts {
+            let flow = cache
+                .get(&image, &index, &imports, start, options, &mut cfg)
+                .unwrap();
+            println!(
+                "{{\"start\":{},\"status\":\"{:?}\",\"exhaustive\":{},\"causes\":[{}],\"instructions\":{},\"frames\":{},\"tables\":{}}}",
+                start.0,
+                flow.status,
+                flow.exhaustive(),
+                exhaustive_causes(flow).join(","),
+                flow.metrics.instructions,
+                flow.metrics.exception_frames,
+                flow.metrics.jump_tables
+            );
+        }
+    } else if mode == "frames" {
         // One line per recognized frame, one per frame site with a reason,
         // then one summary line per flow.
         for &start in &starts {
@@ -545,6 +572,41 @@ fn main() {
     );
     let _ = FlowStatus::Complete;
     let _ = WorkKind::InitialDecode;
+}
+
+/// Every cause that keeps a flow from being exhaustive, as JSON strings.
+/// Unresolved references are counted by reason.
+fn exhaustive_causes(flow: &Flow) -> Vec<String> {
+    let mut causes = Vec::new();
+    let options = flow.key.options;
+    if !(options.include_exceptions && options.include_jump_tables) {
+        causes.push("\"options\"".to_owned());
+    }
+    if flow.status != FlowStatus::Complete {
+        causes.push(format!("\"status:{:?}\"", flow.status));
+    }
+    if flow.metrics.frame_orphans != 0 {
+        causes.push("\"frame_orphans\"".to_owned());
+    }
+    if flow.metrics.traps != 0 {
+        causes.push("\"traps\"".to_owned());
+    }
+    let mut reasons: Vec<String> = flow
+        .unresolved
+        .iter()
+        .filter(|edge| {
+            edge.reason != UnresolvedReason::TargetFunction
+                && flow
+                    .calls
+                    .binary_search_by_key(&edge.site_rva, |call| call.site_rva)
+                    .is_err()
+        })
+        .map(|edge| format!("\"reason:{:?}\"", edge.reason))
+        .collect();
+    reasons.sort();
+    reasons.dedup();
+    causes.extend(reasons);
+    causes
 }
 
 /// JSON objects of the exception frames of a flow.
