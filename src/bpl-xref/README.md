@@ -619,9 +619,17 @@ identity mismatch")` if any of them comes from another image. It derives once,
 under the session `Budget`, the list of exports that may name code.
 
 - `place` classifies an address as outside the image, in the headers, in no
-  section, in data, or in code with or without file bytes, with a few binary
-  searches and no flow. Only file-backed code goes further, so an address in
-  data, in the headers or without file bytes never builds a flow.
+  section, in data, in code with or without file bytes, or as known data in
+  the executable extent, with a few binary searches and no flow. Only
+  file-backed code goes further, so an address in data, in the headers,
+  without file bytes or proven to be data never builds a flow.
+- Known data (`Place::KnownData`) needs metadata that delimits it. Every
+  export at the address classified as data (resourcestrings, VMTs, RTTI) and
+  a VMT start prove their own address, never the bytes after it, whose extent
+  no metadata gives. An import slot proves its four bytes. Code evidence at
+  the same address, an index start (call target, prologue, VMT slot or code
+  export) or an export not classified as data, conflicts with the proof, and
+  the address stays code for the flows to answer.
 - `exports_around` gives the nearest exports before and after an address,
   leaving out exports classified as data (resourcestrings, VMTs, RTTI) and
   exports outside the executable extent.

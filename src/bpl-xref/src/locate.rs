@@ -6,8 +6,9 @@
 //! ([`Locator::owner_of`]) and whether an instruction starts at it
 //! ([`Locator::decoded_at`]).
 //!
-//! Only file-backed code reaches the flows. Every other address is answered
-//! by `place` without building a flow. For code, the candidates are at most
+//! Only file-backed code reaches the flows. Every other address, and an
+//! address of the executable extent that metadata proves to be data, is
+//! answered by `place` without building a flow. For code, the candidates are at most
 //! [`MAX_CANDIDATES`] index starts at or before the address, in the same
 //! section and less than `FlowOptions::LOCATE.max_span` bytes before it. Each
 //! candidate flow is built with `FlowOptions::LOCATE`, and the block that
@@ -54,9 +55,10 @@ pub const MAX_BATCH_FLOWS: usize = 1024;
 
 /// Placing one address and searching its candidates (a few binary searches).
 const PLAN_WORK: u64 = 16;
-/// Placing one address (a few binary searches), prepaid twice per address of
-/// a batch, once to plan it and once to answer it from its place alone.
-const PLACE_WORK: u64 = 8;
+/// Placing one address (a few binary searches over sections, exports, starts,
+/// VMTs and import slots), prepaid twice per address of a batch, once to plan
+/// it and once to answer it from its place alone.
+const PLACE_WORK: u64 = 16;
 /// Finding the block of one address in a flow.
 const MEMBER_WORK: u64 = 4;
 
@@ -79,6 +81,27 @@ pub enum Place {
         name: [u8; 8],
         backed: bool,
     },
+    /// In the executable extent of a section, at an address that metadata
+    /// proves to be data and that no code evidence claims.
+    KnownData {
+        section: usize,
+        name: [u8; 8],
+        evidence: DataEvidence,
+    },
+}
+
+/// Metadata that proves an address of the executable extent to be data. Each
+/// proof covers only what the metadata delimits. An export or a VMT proves
+/// its own address, never an extent after it, and an import slot proves the
+/// bytes of the slot.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DataEvidence {
+    /// Every export at the address is classified as data by its name.
+    DataExport,
+    /// A class VMT starts at the address.
+    Vmt,
+    /// The address lies in one or more import slots.
+    ImportSlot,
 }
 
 impl Place {
@@ -378,21 +401,51 @@ impl<'a> Locator<'a> {
             .partition_point(|candidate| candidate.rva <= rva)
             .saturating_sub(1);
         let name = section.name;
-        match self.image.code_class(va) {
-            CodeClass::Code => Place::Code {
+        let backed = match self.image.code_class(va) {
+            CodeClass::Code => true,
+            CodeClass::Unbacked => false,
+            CodeClass::Outside => {
+                return Place::Data {
+                    section: index,
+                    name,
+                };
+            }
+        };
+        match self.data_evidence(va, rva) {
+            Some(evidence) => Place::KnownData {
                 section: index,
                 name,
-                backed: true,
+                evidence,
             },
-            CodeClass::Unbacked => Place::Code {
+            None => Place::Code {
                 section: index,
                 name,
-                backed: false,
+                backed,
             },
-            CodeClass::Outside => Place::Data {
-                section: index,
-                name,
-            },
+        }
+    }
+
+    /// Data proof for an address of the executable extent. Any code evidence
+    /// at the address (an index start or an export not classified as data)
+    /// conflicts with it, and the address stays code for the flows to
+    /// answer.
+    fn data_evidence(&self, va: Va, rva: Rva) -> Option<DataEvidence> {
+        if self.index.start(va).is_some() {
+            return None;
+        }
+        let exports = self.exports_at(va);
+        if exports.iter().any(|export| export.kind != ExportKind::Data) {
+            return None;
+        }
+        if !exports.is_empty() {
+            return Some(DataEvidence::DataExport);
+        }
+        if self.classes.class(va).is_some() {
+            return Some(DataEvidence::Vmt);
+        }
+        match self.imports.slot_at(rva) {
+            ImportSlot::NotImport => None,
+            ImportSlot::Unambiguous(..) | ImportSlot::Ambiguous => Some(DataEvidence::ImportSlot),
         }
     }
 

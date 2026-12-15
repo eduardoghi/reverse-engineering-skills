@@ -45,6 +45,10 @@ fn place_json(place: Place) -> String {
             "{{\"kind\":\"data\",\"section\":\"{}\"}}",
             safe(name.split(|&byte| byte == 0).next().unwrap_or_default())
         ),
+        Place::KnownData { name, evidence, .. } => format!(
+            "{{\"kind\":\"known_data\",\"section\":\"{}\",\"evidence\":\"{evidence:?}\"}}",
+            safe(name.split(|&byte| byte == 0).next().unwrap_or_default())
+        ),
         Place::Code { name, backed, .. } => format!(
             "{{\"kind\":\"code\",\"section\":\"{}\",\"backed\":{backed}}}",
             safe(name.split(|&byte| byte == 0).next().unwrap_or_default())
