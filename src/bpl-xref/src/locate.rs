@@ -16,7 +16,10 @@
 //! never on the cache, on the order of a batch or on the other addresses of a
 //! batch. A batch shares flows and block walks between addresses and so only
 //! reduces work. When a quota stops any part of the work for an address, the
-//! answer is `Budget` for that address and never another interpretation.
+//! answer is `Budget` for that address and never another interpretation. The
+//! only failure of a query or batch for lack of resources is the parent budget
+//! refusing the answers themselves and the placement of the addresses, which
+//! are charged before any other work.
 //!
 //! A flow answers for its instructions only as far as its status allows. A
 //! flow that is `Complete` or partial only by `UnresolvedTarget` is reliable.
@@ -51,6 +54,9 @@ pub const MAX_BATCH_FLOWS: usize = 1024;
 
 /// Placing one address and searching its candidates (a few binary searches).
 const PLAN_WORK: u64 = 16;
+/// Placing one address (a few binary searches), prepaid twice per address of
+/// a batch, once to plan it and once to answer it from its place alone.
+const PLACE_WORK: u64 = 8;
 /// Finding the block of one address in a flow.
 const MEMBER_WORK: u64 = 4;
 
@@ -513,9 +519,15 @@ impl<'a> Locator<'a> {
     /// that a quota may stop the work at a different point and turn other
     /// addresses into `Budget`. Each distinct candidate flow is fetched once
     /// and each block is decoded once per flow for all the addresses it
-    /// covers. Quotas never fail the batch. When its working memory or its
-    /// sorting work does not fit, every code address is answered `Budget`
-    /// and every other address `NotCode`.
+    /// covers.
+    ///
+    /// The answers belong to the caller. Their memory and the placement of
+    /// every address are charged to the parent budget before any other work,
+    /// and when they do not fit the batch fails with
+    /// `CfgError::Exhausted(ParentMemory)` or `Exhausted(ParentWork)` without
+    /// answering. Past that point quotas never fail the batch. When its
+    /// working memory or its sorting work does not fit, every code address is
+    /// answered `Budget` and every other address `NotCode`.
     pub fn decoded_at_many(
         &self,
         cache: &mut FlowCache,
@@ -599,12 +611,14 @@ impl<'a> Locator<'a> {
         (positions, count)
     }
 
-    /// Reserves the working memory of a batch and its answers, observes every
-    /// address and answers each one while the reservation holds. Every
-    /// working buffer is dropped before the reservation is released. When
-    /// the reservation or the sorting work does not fit, each address is
-    /// answered from its place alone, and those answers are not reserved,
-    /// like the answer of a single query.
+    /// Charges the answers to the parent, reserves the working memory of the
+    /// batch, observes every address and answers each one while the
+    /// reservations hold. Memory per requested address covers only its order
+    /// and slot. Planning memory is reserved per distinct address, so a batch
+    /// of repeated addresses plans each one once. Every working buffer is dropped before the
+    /// reservation is released. When the reservation or the sorting work does
+    /// not fit, each address is answered from its place alone, with the
+    /// placement work already paid.
     fn answer_many<T>(
         &self,
         cache: &mut FlowCache,
@@ -613,56 +627,75 @@ impl<'a> Locator<'a> {
         decide: fn(&Planned) -> T,
         refused: impl Fn(Place, CfgResource) -> T,
     ) -> std::result::Result<Vec<T>, CfgError> {
-        let refuse = |resource| {
-            vas.iter()
-                .map(|&va| refused(self.place(va), resource))
-                .collect()
+        let charges = BatchCharges::of::<T>(vas.len());
+        let parent = budget.parent_mut();
+        parent
+            .work(charges.place_work)
+            .map_err(|_| CfgError::Exhausted(CfgResource::ParentWork))?;
+        parent
+            .reserve(charges.answer_bytes)
+            .map_err(|_| CfgError::Exhausted(CfgResource::ParentMemory))?;
+        let mut answers = Vec::new();
+        answers
+            .try_reserve_exact(vas.len())
+            .map_err(|_| CfgError::Internal("location answers could not be allocated"))?;
+        let refuse = |answers: &mut Vec<T>, resource| {
+            answers.clear();
+            answers.extend(vas.iter().map(|&va| refused(self.place(va), resource)));
         };
-        let bytes = (vas.len() as u64).saturating_mul(
-            (size_of::<T>()
-                + size_of::<Planned>()
-                + size_of::<u32>() * 2
-                + size_of::<usize>()
-                + size_of::<Member>() * MAX_CANDIDATES) as u64,
-        );
-        if let Err(stop) = budget.reserve_temp(bytes) {
-            return Ok(refuse(stop.resource()));
+        if let Err(stop) = budget.reserve_temp(charges.working_bytes) {
+            refuse(&mut answers, stop.resource());
+            return Ok(answers);
         }
+        let mut distinct_bytes = 0;
         let result = self
-            .observe_reserved(cache, budget, vas)
+            .observe_reserved(cache, budget, vas, &mut distinct_bytes)
             .map(|(planned, slots)| {
-                slots
-                    .iter()
-                    .map(|&slot| decide(&planned[slot as usize]))
-                    .collect()
+                answers.extend(slots.iter().map(|&slot| decide(&planned[slot as usize])));
             });
-        budget.release_temp(bytes);
+        budget.release_temp(charges.working_bytes.saturating_add(distinct_bytes));
         match result {
-            Err(CfgError::Exhausted(resource)) => Ok(refuse(resource)),
-            other => other,
+            Ok(()) => Ok(answers),
+            Err(CfgError::Exhausted(resource)) => {
+                refuse(&mut answers, resource);
+                Ok(answers)
+            }
+            Err(error) => Err(error),
         }
     }
 
+    /// Plans and observes every distinct address of `vas`. The planning
+    /// memory it reserves is added to `distinct_bytes`, which the caller
+    /// releases with the rest of the batch.
     fn observe_reserved(
         &self,
         cache: &mut FlowCache,
         budget: &mut CfgBudget<'_>,
         vas: &[Va],
+        distinct_bytes: &mut u64,
     ) -> std::result::Result<(Vec<Planned>, Vec<u32>), CfgError> {
-        if u32::try_from(vas.len()).is_err() {
+        let Ok(len) = u32::try_from(vas.len()) else {
             return Err(CfgError::Exhausted(CfgResource::TempMemory));
-        }
-        let levels = u64::from(vas.len().max(1).ilog2() + 1);
+        };
         // Without the sorting work, every address is answered from its place.
-        budget.charge_work((vas.len() as u64).saturating_mul(levels), WorkKind::Query)?;
+        budget.charge_work(sort_work(vas.len()), WorkKind::Query)?;
         // Unstable sorts work in place, so the reservation covers them. The
         // order among equal addresses does not matter, since they share one
         // planned entry.
-        let mut order: Vec<usize> = (0..vas.len()).collect();
-        order.sort_unstable_by_key(|&at| vas[at].0);
-        let mut planned: Vec<Planned> = Vec::with_capacity(vas.len());
+        let mut order: Vec<u32> = (0..len).collect();
+        order.sort_unstable_by_key(|&at| vas[at as usize].0);
+        let addresses = usize::from(!order.is_empty())
+            + order
+                .windows(2)
+                .filter(|pair| vas[pair[0] as usize] != vas[pair[1] as usize])
+                .count();
+        let bytes = BatchCharges::distinct_bytes(addresses);
+        budget.reserve_temp(bytes)?;
+        *distinct_bytes = bytes;
+        let mut planned: Vec<Planned> = Vec::with_capacity(addresses);
         let mut slots = vec![0u32; vas.len()];
         for &at in &order {
+            let at = at as usize;
             let va = vas[at];
             if planned.last().is_none_or(|last| last.va != va) {
                 planned.push(Planned {
@@ -683,7 +716,8 @@ impl<'a> Locator<'a> {
         // address that needs fewer new flows, or none, still goes ahead.
         let mut distinct = 0usize;
         let mut highest: Option<u32> = None;
-        let mut members: Vec<Member> = Vec::with_capacity(vas.len() * MAX_CANDIDATES);
+        drop(order);
+        let mut members: Vec<Member> = Vec::with_capacity(addresses * MAX_CANDIDATES);
         for (number, item) in planned.iter_mut().enumerate() {
             item.place = self.place(item.va);
             if !item.place.is_backed_code() {
@@ -718,9 +752,10 @@ impl<'a> Locator<'a> {
             }
         }
         // Each address has distinct candidate positions, so the key is unique.
+        budget.charge_work(sort_work(members.len()), WorkKind::Query)?;
         members.sort_unstable_by_key(|member| (member.position, member.planned));
 
-        let mut offsets: Vec<u32> = Vec::with_capacity(vas.len());
+        let mut offsets: Vec<u32> = Vec::with_capacity(addresses);
         let mut group = 0usize;
         while group < members.len() {
             let position = members[group].position;
@@ -848,6 +883,44 @@ impl<'a> Locator<'a> {
         }
         Ok(())
     }
+}
+
+/// What a batch of `len` addresses charges before any flow. Overflowing
+/// products saturate, so they exceed every quota instead of wrapping.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct BatchCharges {
+    /// The answers, charged to the parent memory and kept by the caller.
+    answer_bytes: u64,
+    /// Two placements per address, charged to the parent work.
+    place_work: u64,
+    /// The order and the slot of each address, reserved as temporary
+    /// memory.
+    working_bytes: u64,
+}
+
+impl BatchCharges {
+    fn of<T>(len: usize) -> Self {
+        let len = len as u64;
+        Self {
+            answer_bytes: len.saturating_mul(size_of::<T>() as u64),
+            place_work: len.saturating_mul(2 * PLACE_WORK),
+            working_bytes: len.saturating_mul(2 * size_of::<u32>() as u64),
+        }
+    }
+
+    /// The planned entry, the candidates and the block offset of each
+    /// distinct address, reserved as temporary memory once the batch is
+    /// sorted.
+    fn distinct_bytes(distinct: usize) -> u64 {
+        let each = size_of::<Planned>() + MAX_CANDIDATES * size_of::<Member>() + size_of::<u32>();
+        (distinct as u64).saturating_mul(each as u64)
+    }
+}
+
+/// Comparisons of an unstable sort of `entries` keys.
+fn sort_work(entries: usize) -> u64 {
+    let levels = u64::from(entries.max(1).ilog2() + 1);
+    (entries as u64).saturating_mul(levels)
 }
 
 fn block_covers(block: &BasicBlock, rva: u32) -> bool {
@@ -1092,6 +1165,34 @@ mod tests {
         start: Va(0x40_100e),
         len: 5,
     });
+
+    #[test]
+    fn batch_charges_grow_with_the_batch_and_saturate() {
+        let one = BatchCharges::of::<DecodedAt>(1);
+        assert_eq!(one.answer_bytes, size_of::<DecodedAt>() as u64);
+        assert_eq!(one.place_work, 2 * PLACE_WORK);
+        assert_eq!(one.working_bytes, 8);
+        assert!(
+            BatchCharges::distinct_bytes(1)
+                >= (size_of::<Planned>() + 4 * size_of::<Member>()) as u64
+        );
+        let many = BatchCharges::of::<Owner>(1000);
+        assert_eq!(many.answer_bytes, 1000 * size_of::<Owner>() as u64);
+        assert_eq!(many.working_bytes, 1000 * one.working_bytes);
+        if usize::BITS == 64 {
+            let huge = BatchCharges::of::<Owner>(usize::MAX);
+            assert_eq!(huge.answer_bytes, u64::MAX);
+            assert_eq!(huge.place_work, u64::MAX);
+            assert_eq!(huge.working_bytes, u64::MAX);
+        }
+        assert_eq!(BatchCharges::of::<DecodedAt>(0).answer_bytes, 0);
+        assert_eq!(sort_work(0), 0);
+        assert_eq!(sort_work(1), 1);
+        assert_eq!(sort_work(1024), 1024 * 11);
+        if usize::BITS == 64 {
+            assert_eq!(sort_work(usize::MAX), u64::MAX);
+        }
+    }
 
     #[test]
     fn absent_needs_every_candidate_reliable_and_exhaustive() {

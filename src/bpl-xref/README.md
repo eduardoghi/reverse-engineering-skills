@@ -645,13 +645,22 @@ so it only reduces work. A batch needs at most `MAX_BATCH_FLOWS` (1 024)
 distinct candidate flows. In ascending address order, an address whose new
 candidate flows would pass the ceiling is answered `Budget(BatchFlows)` before
 any flow is built, and a later address that needs fewer new flows, or none,
-still goes ahead. The working memory
-of a batch and its answers are reserved before it starts and released after
-every working buffer is dropped. A batch never fails for a quota. When its
-working memory or its sorting work does not fit, every code address is answered
-`Budget` and every other address `NotCode`, as a single query with the same
-quota would answer. Those answers are built without a reservation, like the
-answer of a single query.
+still goes ahead.
+
+The answers belong to the caller. Before any other work, their memory is
+charged to the parent `Budget`, with the work of placing every address twice
+(once to plan it and once to answer it from its place alone). When the parent
+refuses either charge, the query or batch fails with
+`CfgError::Exhausted(ParentMemory)` or `Exhausted(ParentWork)` and answers
+nothing, and a single query, which is a batch of one, fails the same way. Past
+that point a batch never fails for a quota. Its working memory is reserved as
+temporary CFG memory in two parts, the order and slot of every requested
+address (8 bytes each) and, once the batch is sorted, the planning of every
+distinct address, so repeated addresses are planned once. Both sorts are
+charged before they run. When a reservation or a sort charge does not fit,
+every code address is answered `Budget` and every other address `NotCode`, as
+a single query with the same quota would answer, and the working memory is
+released after every working buffer is dropped.
 
 A flow answers for its instructions only as far as its status allows. A flow
 that is `Complete` or partial by `UnresolvedTarget` is reliable. A flow stopped
