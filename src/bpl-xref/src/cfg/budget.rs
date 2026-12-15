@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use iced_x86::InstructionInfoFactory;
 
+use super::build::RelocationIndex;
 use super::*;
 use crate::code_index::CodeIndex;
 use crate::symbols::ImportTable;
@@ -87,6 +88,8 @@ pub enum CfgResource {
     Edges,
     Span,
     SingleFlow,
+    /// Structural recovery rounds of one flow (`MAX_RECOVERY_ROUNDS`).
+    RecoveryRounds,
 }
 
 /// Decoding that starts a flow. Only these kinds can build one, so a build
@@ -150,6 +153,10 @@ pub enum WorkKind {
     BoundaryQuery,
     SemanticRedecode,
     Query,
+    /// Session-owned indexes built once for an image, such as the relocation
+    /// index of jump tables. Charged to the session, not to the flow that
+    /// happened to need it first.
+    SessionIndex,
 }
 
 #[derive(Debug)]
@@ -201,6 +208,7 @@ pub struct CfgStats {
     pub semantic_redecodes: u64,
     pub construction_work: u64,
     pub query_work: u64,
+    pub session_index_work: u64,
     /// Instructions decoded again by boundary and semantic re-decodes.
     pub redecoded_instructions: u64,
 }
@@ -233,6 +241,8 @@ pub struct CfgBudget<'a> {
     /// Decoder scratch reused by every flow of the session. It holds no image
     /// state, and iced clears it before each instruction.
     factory: Option<InstructionInfoFactory>,
+    /// Relocation index of the image whose jump tables were last checked.
+    relocations: Option<RelocationIndex>,
 }
 
 #[derive(Clone, Copy)]
@@ -259,8 +269,9 @@ impl CfgSessionHandle {
 }
 
 /// Whether `kind` is construction work of the current flow. Cache queries,
-/// evictions and re-decodes are session work only, so they neither inherit
-/// the flow quota of the previous build nor consume the quota of the next one.
+/// evictions, re-decodes and session indexes such as the relocation index
+/// are session work only, so they neither inherit the flow quota of the
+/// previous build nor consume the quota of the next one.
 fn counts_for_flow(kind: WorkKind) -> bool {
     matches!(
         kind,
@@ -276,6 +287,7 @@ impl<'a> CfgBudget<'a> {
             session_id: NEXT_SESSION.fetch_add(1, Ordering::Relaxed),
             shared: Rc::new(RefCell::new(Shared::default())),
             factory: None,
+            relocations: None,
         }
     }
 
@@ -371,7 +383,10 @@ impl<'a> CfgBudget<'a> {
 
     pub(crate) fn ensure_decode_budget(&self, kind: WorkKind) -> Result<(), CfgStop> {
         let shared = self.shared.borrow();
-        let reserve = if matches!(kind, WorkKind::InitialDecode | WorkKind::Reconstruction) {
+        let reserve = if matches!(
+            kind,
+            WorkKind::InitialDecode | WorkKind::Reconstruction | WorkKind::Construction
+        ) {
             shared.reserved_work
         } else {
             0
@@ -409,6 +424,66 @@ impl<'a> CfgBudget<'a> {
 
     pub(crate) fn return_factory(&mut self, factory: InstructionInfoFactory) {
         self.factory = Some(factory);
+    }
+
+    /// Lends the relocation index of `image`, building it once per image as
+    /// session memory. An index of another image is released first. Its
+    /// memory is reserved from the directory size before the scan, and the
+    /// excess is released once the real size is known.
+    pub(crate) fn take_relocations(
+        &mut self,
+        image: &PeView<'_>,
+    ) -> Result<RelocationIndex, CfgStop> {
+        if let Some(index) = self.relocations.take() {
+            if index.image_id() == image.id() {
+                return Ok(index);
+            }
+            self.release_session(index.bytes());
+        }
+        let bound = RelocationIndex::reserve_bound(image);
+        self.reserve_bytes(bound, Pool::Session)?;
+        let before = self.parent.used().work;
+        let built = RelocationIndex::build(image, self.parent);
+        let observed = self.observe_decoder_work(before, WorkKind::SessionIndex);
+        let index = match built {
+            Ok(index) => index,
+            Err(error) => {
+                self.release_session(bound);
+                return Err(CfgStop::Resource(parent_resource(&error)));
+            }
+        };
+        self.release_session(bound.saturating_sub(index.bytes()));
+        if let Err(stop) = observed {
+            self.release_session(index.bytes());
+            return Err(stop);
+        }
+        Ok(index)
+    }
+
+    pub(crate) fn return_relocations(&mut self, index: RelocationIndex) {
+        self.relocations = Some(index);
+    }
+
+    fn release_session(&mut self, bytes: u64) {
+        let mut shared = self.shared.borrow_mut();
+        let bytes = bytes.min(shared.session_bytes);
+        shared.session_bytes -= bytes;
+        shared.live_bytes = shared.live_bytes.saturating_sub(bytes);
+    }
+
+    /// Charges construction work before `finish`, keeping the finish reserve
+    /// aside in the CFG quotas and in the parent.
+    pub(crate) fn charge_reserved_work(&mut self, units: u64) -> Result<(), CfgStop> {
+        {
+            let shared = self.shared.borrow();
+            let reserve = shared.reserved_work;
+            self.check_work(&shared, units, WorkKind::Construction, reserve)?;
+            if self.parent.remaining_work() < units.saturating_add(reserve) {
+                return Err(CfgStop::Resource(CfgResource::ParentWork));
+            }
+        }
+        self.parent.work(units).map_err(CfgStop::Budget)?;
+        self.record_work(units, WorkKind::Construction)
     }
 
     pub(crate) fn record_redecoded(&mut self, instructions: u64) {
@@ -487,6 +562,7 @@ impl<'a> CfgBudget<'a> {
             WorkKind::BoundaryQuery => shared.stats.boundary_queries += 1,
             WorkKind::SemanticRedecode => shared.stats.semantic_redecodes += 1,
             WorkKind::Query => shared.stats.query_work += units,
+            WorkKind::SessionIndex => shared.stats.session_index_work += units,
             WorkKind::Construction => shared.stats.construction_work += units,
         }
         if shared.session_work > self.limits.session_work {
@@ -615,6 +691,7 @@ impl Drop for CfgBudget<'_> {
     /// charge, as for every other release.
     fn drop(&mut self) {
         self.factory = None;
+        self.relocations = None;
         let mut shared = self.shared.borrow_mut();
         let bytes = shared.session_bytes;
         shared.session_bytes = 0;

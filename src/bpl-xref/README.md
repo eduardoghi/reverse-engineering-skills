@@ -581,12 +581,93 @@ reference and do not make the intraprocedural flow partial. `Near16` keeps the
 effective 16-bit target produced by the decoder and is rejected only when that
 value does not map into the image.
 
+### Jump tables
+
+With `include_jump_tables`, construction runs in recovery rounds. Each round
+explores the closure of the entry and of the targets of the current structures,
+resolves overlaps with the structural successors and table bytes of that state,
+and recognizes the tables again from the kept instructions. No recognizer
+result of an earlier round is reused. The previous state only tells the
+recognizer which tables were exclusion zones of this resolution, for the
+dependency rule below. The explored set only grows. Rounds converge when the
+recognized state (sites, descriptors, targets, reasons and confirmation) equals
+the state used for the resolution and every table in it is confirmed. A table
+is confirmed when every distinct target inside the span is the start of a kept
+instruction. An unconfirmed table at that point is rejected, which changes the
+state and runs another round. A repeated state or `MAX_RECOVERY_ROUNDS` starts
+a monotonic reduction that keeps only records equal in consecutive states, and
+the sites left out of it are `StructureUnsettled` with `RecoveryRounds`. The kept
+set of the final state is applied once, at the end. With the option off,
+construction is the single exploration and resolution described above.
+
+A site is `jmp dword ptr [index*4 + disp32]` without a base register, with an
+index other than `esp`. Its bound must dominate it on a linear chain of at most
+`MAX_BOUND_CHAIN` kept instructions linked by fallthrough, the jump included. No instruction of the
+chain after the comparison may be the target of a kept branch, of a structure,
+or the entry. The accepted bounds are these:
+
+- `cmp selector, imm` followed by `ja` (count `imm + 1`) or `jae` (count `imm`),
+  with no flag write between them and the fallthrough leading to the jump;
+- `and selector, 2^k - 1`, count `2^k`.
+
+Between the comparison and the jump, the selector may only be copied with a
+32-bit `mov`, zero-extended with `movzx` from an 8-bit or 16-bit register, or
+replaced by one byte read from an index table (`movzx r32, byte [r + disp32]`, or
+`mov r8, [r32 + disp32]` into the low byte of the register that addresses it). A
+comparison of a narrow register is accepted only when the jump uses its zero
+extension. Adjustments before the comparison do not matter, because the
+unsigned comparison tests the adjusted value. Signed or reversed conditions,
+other masks and any other write to the selector make the site
+`JumpTableAmbiguousBound` when the chain holds evidence of a bound for the
+selector, which is a conditional branch, a `cmp` or `test` of the selector or
+an `and` of it with an immediate. Without such evidence, as when a call, an
+arithmetic write or a junction stops the chain before any branch, the site is
+`JumpTableNoBound`. A count of zero is ambiguous, and a count above
+`MAX_TABLE_ENTRIES` is `JumpTableTooLarge`.
+
+The address table has `count` entries, or `max(index byte) + 1` entries behind
+an index table of `count` bytes. Both tables must be file-backed bytes of the
+jump's section (`JumpTableUnbacked`, `JumpTableTruncated`). When the image has a
+relocation directory, the displacement of the jump, the displacement of the
+index load and every address entry must carry a HIGHLOW relocation, and a
+damaged directory rejects every table (`JumpTableUnrelocated`). The relocation
+index is built once per session and image as session memory. Every entry must
+point into executable code, and no target inside the span may start inside a
+kept instruction, at a failed decode or inside table data
+(`JumpTableTargetInvalid`).
+
+Table bytes become `DataRange`s of the state. In resolution, a kept instruction
+that intersects a range loses unless the table's site is reachable only through
+it, in which case the table is rejected with `JumpTableOverlap` in the next
+recognition. A table that covers its own chain or jump is rejected. Sites that
+share a table base and kind share one range with the largest extent. Any other
+intersecting ranges, including an index table and an address table at the same
+start, reject both tables. A range exists only while its
+table is in the current state.
+
+A confirmed table adds one `EDGE_TABLE_CASE` edge per distinct target in the
+flow, and targets outside the flow become unresolved references of the site. The
+flow keeps a `JumpTable` descriptor per table (site, table, index table, count,
+entries and default target) and its `DataRange`s, but not the value-to-target
+map, which is read again from the image when a consumer needs it. A rejected
+site keeps its reason as an unresolved reference and makes the flow partial
+with `UnresolvedTarget`, or `StructuralConflict` for `JumpTableOverlap`.
+`FlowMetrics` counts kept table sites (also with the option off), confirmed
+tables and recovery rounds.
+
+Rounds charge exploration as usual and charge in advance the resolution arrays,
+the recognizer scan, every re-decoded chain instruction, every table entry, the
+state comparison and every temporary vector. The finish reserve grows with the
+tables of the state. The first round without a table site keeps the resolution
+without structures.
+
 ### States
 
 `Complete` means complete within the enabled scope. Exception handlers, jump
-tables and the final `stack_pointer_increment` model are not implemented, so a
-flow that reaches only ordinary code is still complete. An unresolved indirect
-call or indirect branch does not make the intraprocedural flow incomplete.
+tables when `include_jump_tables` is off and the final `stack_pointer_increment`
+model are not implemented, so a flow that reaches only ordinary code is still
+complete. An unresolved indirect call or indirect branch does not make the
+intraprocedural flow incomplete.
 
 `Complete` therefore does not mean that an address missing from the flow is not
 code of the function. `Flow::exhaustive()` answers that question and is false
@@ -673,7 +754,7 @@ released after every working buffer is dropped.
 A flow answers for its instructions only as far as its status allows. A flow
 that is `Complete` or partial by `UnresolvedTarget` is reliable. A flow stopped
 by a quota of its own (`Instructions`, `Blocks`, `Edges`, `Span`, `FlowWork`,
-`SingleFlow`) is reliable only when its start has strong metadata (an exported
+`SingleFlow`, `RecoveryRounds`) is reliable only when its start has strong metadata (an exported
 function name or a published method). A flow with an invalid instruction or a
 structural conflict, in its status or in any unresolved reference, is not
 reliable alone, because the status keeps only the first cause. Strong metadata
@@ -712,8 +793,16 @@ The probe builds real flows and reports budget and cache counters:
 ```sh
 cargo run --release --example cfg_probe -- build FILE 200
 cargo run --release --example cfg_probe -- alternate FILE 40 4
-cargo run --release --example cfg_probe -- dump FILE 0xSTART,0xSTART
+cargo run --release --example cfg_probe -- dump FILE 0 0xSTART,0xSTART
+BPL_XREF_CFG_TABLES=1 cargo run --release --example cfg_probe -- tables FILE 1000000
+BPL_XREF_CFG_TABLES=1 cargo run --release --example cfg_probe -- cover FILE 0 0xADDRESS
 ```
+
+`BPL_XREF_CFG_TABLES=1` enables `include_jump_tables`, `tables` prints one line
+per table site, and `cover` builds the flow of the closest indexed start below
+each address. `BPL_XREF_CFG_ALL_STARTS=1` uses every indexed start instead of the
+metadata starts, and `BPL_XREF_CFG_SESSION_WORK` raises the session quota for
+whole-image sweeps.
 
 On package B, 200 metadata flows took 10.1 ms, 328 KiB peak live
 memory and 2.9 MiB cumulative allocations. Package A took 3.4 ms,

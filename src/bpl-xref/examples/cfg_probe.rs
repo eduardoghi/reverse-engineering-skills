@@ -2,15 +2,23 @@
 //!
 //! `build FILE [LIMIT]` builds metadata flows through the cache and prints one
 //! JSON line per flow plus a session summary. `alternate FILE [FLOWS] [ROUNDS]`
-//! repeats the same flows to expose cache reconstructions. `dump FILE
-//! START,START,...` prints detailed blocks, edges, calls, unresolved targets
+//! repeats the same flows to expose cache reconstructions. `dump FILE COUNT
+//! [START,START,...]` prints detailed blocks, edges, calls, unresolved targets
 //! and instruction boundaries for differential comparison.
+//!
+//! `BPL_XREF_CFG_TABLES=1` enables `include_jump_tables`. `dump` then also
+//! prints the jump tables and data ranges of each flow. `tables FILE [LIMIT]`
+//! prints one line per table site with its table or reason, and `cover FILE
+//! COUNT ADDRESS,...` builds the flow of the closest indexed start below each
+//! address and prints its tables and case targets.
 
 use std::env;
 use std::path::Path;
 use std::time::Instant;
 
-use bpl_xref::cfg::{CfgBudget, CfgLimits, FlowCache, FlowOptions, FlowStatus, WorkKind};
+use bpl_xref::cfg::{
+    CfgBudget, CfgLimits, FlowCache, FlowOptions, FlowStatus, UnresolvedReason, WorkKind,
+};
 use bpl_xref::code_index::CodeIndex;
 use bpl_xref::x86::Decoder;
 use bpl_xref::{Budget, ClassIndex, ExportTable, ImageBytes, ImportTable, PeView, Va};
@@ -23,7 +31,7 @@ fn main() {
     let mut args = env::args().skip(1);
     let mode = args.next().unwrap_or_else(|| "build".to_owned());
     let path = args.next().unwrap_or_else(|| {
-        eprintln!("usage: cfg_probe build|alternate|dump FILE [COUNT] [ROUNDS]");
+        eprintln!("usage: cfg_probe build|alternate|dump|tables|cover FILE [COUNT] [ROUNDS|LIST]");
         std::process::exit(2);
     });
     let count: usize = args
@@ -50,10 +58,80 @@ fn main() {
     let imports = ImportTable::parse(&image, &mut budget).unwrap();
     let classes = ClassIndex::discover(&image, &mut budget).unwrap();
     let index = CodeIndex::build(&image, &exports, &imports, &classes, &mut budget).unwrap();
-    let cfg_limits = CfgLimits::for_budget(&budget, u64::from(image.image_size()));
+    let mut cfg_limits = CfgLimits::for_budget(&budget, u64::from(image.image_size()));
+    // Whole-image sweeps exceed the session quota sized for one command.
+    if let Ok(value) = std::env::var("BPL_XREF_CFG_SESSION_WORK") {
+        cfg_limits.session_work = value.parse().unwrap();
+    }
     let mut cfg = CfgBudget::new(&mut budget, cfg_limits);
     let mut cache = FlowCache::new();
+    let tables = env::var("BPL_XREF_CFG_TABLES").is_ok_and(|value| value == "1");
+    let options = FlowOptions {
+        include_jump_tables: tables,
+        ..FlowOptions::default()
+    };
     let started = Instant::now();
+    if mode == "cover" {
+        // For each requested address, the flow of the closest indexed start
+        // at or below it, and the tables of that flow.
+        let requested: Vec<u64> = env::args()
+            .nth(4)
+            .map(|list| {
+                list.split(',')
+                    .filter_map(|item| u64::from_str_radix(item.trim_start_matches("0x"), 16).ok())
+                    .collect()
+            })
+            .unwrap_or_default();
+        for address in requested {
+            let Some(start) = index
+                .starts()
+                .iter()
+                .map(|start| start.va)
+                .filter(|va| va.0 <= address)
+                .max_by_key(|va| va.0)
+            else {
+                continue;
+            };
+            let flow = cache
+                .get(&image, &index, &imports, start, options, &mut cfg)
+                .unwrap();
+            let base = image.image_base().0;
+            let tables: Vec<String> = flow
+                .jump_tables
+                .iter()
+                .map(|table| {
+                    format!(
+                        "{{\"site\":\"{:#x}\",\"table\":\"{:#x}\",\"index\":\"{:#x}\",\"bound\":{},\"entries\":{},\"default\":\"{:#x}\"}}",
+                        base + u64::from(table.site_rva),
+                        base + u64::from(table.table_rva),
+                        if table.index_table_rva == 0 { 0 } else { base + u64::from(table.index_table_rva) },
+                        table.bound,
+                        table.entries,
+                        if table.default_rva == 0 { 0 } else { base + u64::from(table.default_rva) }
+                    )
+                })
+                .collect();
+            let targets: Vec<String> = flow
+                .blocks
+                .iter()
+                .flat_map(|block| {
+                    let first = block.edge_first as usize;
+                    flow.edges[first..first + usize::from(block.edge_count)]
+                        .iter()
+                        .filter(|edge| edge.kind == bpl_xref::cfg::EDGE_TABLE_CASE)
+                        .map(|edge| format!("\"{:#x}\"", base + u64::from(edge.target_rva)))
+                })
+                .collect();
+            println!(
+                "{{\"address\":\"{address:#x}\",\"start\":\"{:#x}\",\"status\":\"{:?}\",\"tables\":[{}],\"case_targets\":[{}]}}",
+                start.0,
+                flow.status,
+                tables.join(","),
+                targets.join(",")
+            );
+        }
+        return;
+    }
     if mode == "dump" {
         let requested = env::args()
             .nth(4)
@@ -74,14 +152,7 @@ fn main() {
         };
         for start in starts {
             let flow = cache
-                .get(
-                    &image,
-                    &index,
-                    &imports,
-                    start,
-                    FlowOptions::default(),
-                    &mut cfg,
-                )
+                .get(&image, &index, &imports, start, options, &mut cfg)
                 .unwrap();
             let status = format!("{:?}", flow.status);
             let mut blocks = Vec::new();
@@ -149,15 +220,51 @@ fn main() {
                     )
                 })
                 .collect();
+            let structures = if tables {
+                let jump_tables: Vec<String> = flow
+                    .jump_tables
+                    .iter()
+                    .map(|table| {
+                        format!(
+                            "{{\"site\":{},\"table\":{},\"index\":{},\"bound\":{},\"entries\":{},\"default\":{}}}",
+                            table.site_rva,
+                            table.table_rva,
+                            table.index_table_rva,
+                            table.bound,
+                            table.entries,
+                            table.default_rva
+                        )
+                    })
+                    .collect();
+                let ranges: Vec<String> = flow
+                    .data_ranges
+                    .iter()
+                    .map(|range| {
+                        format!(
+                            "{{\"start\":{},\"len\":{},\"kind\":\"{:?}\"}}",
+                            range.start_rva, range.len, range.kind
+                        )
+                    })
+                    .collect();
+                format!(
+                    ",\"jump_tables\":[{}],\"data_ranges\":[{}],\"rounds\":{}",
+                    jump_tables.join(","),
+                    ranges.join(","),
+                    flow.metrics.recovery_rounds
+                )
+            } else {
+                String::new()
+            };
             println!(
-                "{{\"start\":{},\"status\":\"{}\",\"blocks\":[{}],\"instructions\":[{}],\"calls\":[{}],\"unresolved\":[{}],\"live_bytes\":{}}}",
+                "{{\"start\":{},\"status\":\"{}\",\"blocks\":[{}],\"instructions\":[{}],\"calls\":[{}],\"unresolved\":[{}],\"live_bytes\":{}{}}}",
                 start.0,
                 status,
                 blocks.join(","),
                 instructions.join(","),
                 calls.join(","),
                 unresolved.join(","),
-                flow.live_bytes
+                flow.live_bytes,
+                structures
             );
         }
         return;
@@ -167,7 +274,9 @@ fn main() {
         .map(|start| start.va)
         .take(count)
         .collect();
-    if starts.is_empty() {
+    // `BPL_XREF_CFG_ALL_STARTS=1` uses every indexed start, not only the
+    // metadata starts.
+    if starts.is_empty() || env::var("BPL_XREF_CFG_ALL_STARTS").is_ok_and(|value| value == "1") {
         starts = index
             .starts()
             .iter()
@@ -175,18 +284,76 @@ fn main() {
             .map(|start| start.va)
             .collect();
     }
-    if mode == "alternate" {
+    if mode == "tables" {
+        // One line per kept table site with a table or a reason, then one
+        // summary line per flow.
+        for &start in &starts {
+            let flow = cache
+                .get(&image, &index, &imports, start, options, &mut cfg)
+                .unwrap();
+            for table in &flow.jump_tables {
+                // Distinct targets as the flow carries them, edges of the
+                // site's block and unresolved targets of the site.
+                let mut targets: Vec<u32> = flow
+                    .unresolved
+                    .iter()
+                    .filter(|edge| edge.site_rva == table.site_rva)
+                    .filter_map(|edge| edge.target())
+                    .collect();
+                if let Some(block) = flow.blocks.iter().find(|block| {
+                    block.start_rva <= table.site_rva
+                        && table.site_rva < block.start_rva + u32::from(block.len)
+                }) {
+                    let first = block.edge_first as usize;
+                    targets.extend(
+                        flow.edges[first..first + usize::from(block.edge_count)]
+                            .iter()
+                            .filter(|edge| edge.kind == bpl_xref::cfg::EDGE_TABLE_CASE)
+                            .map(|edge| edge.target_rva),
+                    );
+                }
+                targets.sort_unstable();
+                let targets: Vec<String> = targets.iter().map(u32::to_string).collect();
+                println!(
+                    "{{\"start\":{},\"site\":{},\"outcome\":\"table\",\"table\":{},\"index\":{},\"entries\":{},\"bound\":{},\"default\":{},\"two_level\":{},\"rounds\":{},\"targets\":[{}]}}",
+                    start.0,
+                    table.site_rva,
+                    table.table_rva,
+                    table.index_table_rva,
+                    table.entries,
+                    table.bound,
+                    table.default_rva,
+                    table.index_table_rva != 0,
+                    flow.metrics.recovery_rounds,
+                    targets.join(",")
+                );
+            }
+            for edge in &flow.unresolved {
+                if edge.target().is_none() && edge.reason != UnresolvedReason::Indirect {
+                    println!(
+                        "{{\"start\":{},\"site\":{},\"outcome\":\"{:?}\",\"status\":\"{:?}\",\"rounds\":{}}}",
+                        start.0,
+                        edge.site_rva,
+                        edge.reason,
+                        flow.status,
+                        flow.metrics.recovery_rounds
+                    );
+                }
+            }
+            println!(
+                "{{\"start\":{},\"flow\":\"{:?}\",\"table_sites\":{},\"tables\":{},\"rounds\":{}}}",
+                start.0,
+                flow.status,
+                flow.metrics.table_sites,
+                flow.metrics.jump_tables,
+                flow.metrics.recovery_rounds
+            );
+        }
+    } else if mode == "alternate" {
         for round in 0..rounds {
             for &start in &starts {
                 let flow = cache
-                    .get(
-                        &image,
-                        &index,
-                        &imports,
-                        start,
-                        FlowOptions::default(),
-                        &mut cfg,
-                    )
+                    .get(&image, &index, &imports, start, options, &mut cfg)
                     .unwrap();
                 let _ = flow.metrics.instructions;
             }
@@ -197,14 +364,7 @@ fn main() {
     } else {
         for &start in &starts {
             let flow = cache
-                .get(
-                    &image,
-                    &index,
-                    &imports,
-                    start,
-                    FlowOptions::default(),
-                    &mut cfg,
-                )
+                .get(&image, &index, &imports, start, options, &mut cfg)
                 .unwrap();
             let status = format!("{:?}", flow.status);
             println!(
