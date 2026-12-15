@@ -29,7 +29,6 @@ pub const MAX_BLOCK_BYTES: u32 = u16::MAX as u32;
 pub const MAX_BLOCK_INSTRUCTIONS: u32 = 4_096;
 
 const DECODE_WORK: u64 = 64;
-const DECODE_TEMP_MARGIN: u64 = 512;
 const BLOCK_WORK: u64 = 32;
 const EDGE_WORK: u64 = 8;
 const CALL_WORK: u64 = 8;

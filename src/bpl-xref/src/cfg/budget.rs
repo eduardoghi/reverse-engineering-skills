@@ -73,7 +73,8 @@ pub enum CfgResource {
     FlowWork,
     /// Cumulative work of the parent [`Budget`].
     ParentWork,
-    /// Cumulative memory of the parent [`Budget`].
+    /// Memory of the parent [`Budget`]. The session's peak live memory, plus
+    /// what the parent already holds, does not fit its limit.
     ParentMemory,
     /// Temporary construction memory (`CfgLimits::temp_live_bytes`).
     TempMemory,
@@ -225,6 +226,9 @@ struct Shared {
     live_bytes: u64,
     peak_live_bytes: u64,
     cumulative_bytes: u64,
+    /// Memory charged to the parent, the highest live memory of the session
+    /// so far. It never decreases, and nothing is given back to the parent.
+    parent_charged: u64,
     temp_bytes: u64,
     retained_bytes: u64,
     session_bytes: u64,
@@ -405,8 +409,29 @@ impl<'a> CfgBudget<'a> {
         self.shared.borrow().peak_live_bytes
     }
 
+    /// Volume of every reservation of the session. It is a cost statistic,
+    /// not a limit, and grows with released and reused memory too.
     pub fn cumulative_bytes(&self) -> u64 {
         self.shared.borrow().cumulative_bytes
+    }
+
+    /// Memory this session charged to the parent. While every release
+    /// matches a reservation, it is the session's peak live memory, since
+    /// released memory is reused before the parent is charged again.
+    pub fn parent_charged_bytes(&self) -> u64 {
+        self.shared.borrow().parent_charged
+    }
+
+    /// Memory charged to the parent and not live now, which later
+    /// reservations of this session use first. Zero after an inconsistent
+    /// release.
+    pub fn reusable_bytes(&self) -> u64 {
+        let shared = self.shared.borrow();
+        if shared.inconsistent {
+            0
+        } else {
+            shared.parent_charged.saturating_sub(shared.live_bytes)
+        }
     }
 
     pub fn stats(&self) -> CfgStats {
@@ -478,9 +503,10 @@ impl<'a> CfgBudget<'a> {
         if self.parent.remaining_work() < DECODE_WORK.saturating_add(reserve) {
             return Err(CfgStop::Resource(CfgResource::ParentWork));
         }
-        if self.parent.remaining_memory() < DECODE_TEMP_MARGIN {
-            return Err(CfgStop::Resource(CfgResource::ParentMemory));
-        }
+        // Memory is checked by each reservation, and the bytes for finishing
+        // are already held, so no headroom is asked for here. A headroom
+        // above live memory would also refuse to rebuild a flow within the
+        // peak that the parent already paid for.
         Ok(())
     }
 
@@ -798,8 +824,22 @@ impl<'a> CfgBudget<'a> {
                 return Err(CfgStop::Resource(CfgResource::LiveMemory));
             }
         }
-        self.parent.reserve(bytes).map_err(CfgStop::Budget)?;
+        // The parent pays only the growth above the highest live memory it
+        // was charged for. After an inconsistent release the live counter
+        // may be low, so every reservation is then charged in full.
+        let charged = {
+            let shared = self.shared.borrow();
+            if shared.inconsistent {
+                bytes
+            } else {
+                (shared.live_bytes + bytes).saturating_sub(shared.parent_charged)
+            }
+        };
+        if charged > 0 {
+            self.parent.reserve(charged).map_err(CfgStop::Budget)?;
+        }
         let mut shared = self.shared.borrow_mut();
+        shared.parent_charged += charged;
         shared.cumulative_bytes = shared.cumulative_bytes.saturating_add(bytes);
         match pool {
             Pool::Temp => shared.temp_bytes = shared.temp_bytes.saturating_add(bytes),
@@ -811,6 +851,7 @@ impl<'a> CfgBudget<'a> {
             .saturating_add(shared.retained_bytes)
             .saturating_add(shared.session_bytes);
         Self::touch_live(&mut shared);
+        debug_assert!(shared.inconsistent || shared.live_bytes <= shared.parent_charged);
         #[cfg(test)]
         crate::test_alloc::charge(bytes as i64);
         Ok(())
@@ -818,7 +859,7 @@ impl<'a> CfgBudget<'a> {
 }
 
 impl Drop for CfgBudget<'_> {
-    /// Session-owned bytes stop being live. The parent keeps its cumulative
+    /// Session-owned bytes stop being live. The parent keeps the session's
     /// charge, as for every other release.
     fn drop(&mut self) {
         self.relocations = None;

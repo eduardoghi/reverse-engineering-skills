@@ -134,6 +134,12 @@ enum Failure {
     Crosses,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Flows with decoded instructions that `finish` emptied.
+    pub(crate) static FINISH_EMPTIED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 /// Heap bound of one node of a standard library B-tree with keys `K` and
 /// values `V`. A leaf holds a parent pointer, its index in the parent, its
 /// length and up to 11 keys and 11 values. An internal node adds 12 child
@@ -795,6 +801,10 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
     /// An empty flow reports the reason that emptied it, which replaces an
     /// earlier partial reason.
     fn empty_result(mut self, key: FlowKey, reason: PartialReason) -> Flow {
+        #[cfg(test)]
+        if !self.decoded.is_empty() {
+            FINISH_EMPTIED.with(|count| count.set(count.get() + 1));
+        }
         let mut flow = Flow::empty(key, FlowStatus::Partial(reason));
         flow.metrics = self.metrics;
         self.decoded = BTreeMap::new();

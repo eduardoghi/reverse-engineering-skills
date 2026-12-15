@@ -358,8 +358,9 @@ CFG observes the parent's work counter before and after the call and attributes
 the difference to initial decoding or reconstruction without charging it twice.
 
 The budget tracks temporary memory, retained memory, session memory, total live
-memory, peak live memory, cumulative allocations, session work, per-flow work and
-work spent re-decoding. The limits are `temp_live_bytes`, `cache_live_bytes`
+memory, peak live memory, the memory charged to the parent, the volume of every
+reservation (`cumulative_bytes`, a cost statistic), session work, per-flow work
+and work spent re-decoding. The limits are `temp_live_bytes`, `cache_live_bytes`
 (memory retained by leases and the cache) and `total_live_bytes`, all below the
 remaining parent budget. Collections charge their added capacity before they
 grow, including blocks, edges, calls, unresolved references, the decode map, the
@@ -369,10 +370,20 @@ released only after the buffers it covered are destroyed, including leases,
 evicted and replaced cache entries and the relocation index of another image.
 Releasing more than a pool or a builder holds is an accounting defect. Debug
 builds assert, and release builds free only what is held and mark the session
-inconsistent (`CfgBudget::accounting_consistent`). Releasing temporary or
-retained memory lowers live bytes only. Cumulative allocations and
-work are never restored, so eviction cannot make room by forgetting what was
-already spent.
+inconsistent (`CfgBudget::accounting_consistent`). Work is never restored, so
+eviction cannot make room by forgetting work already spent.
+
+The parent is charged by the session's high-water mark. A reservation charges
+the parent only for the part of the new live total above the highest live
+total already charged (`parent_charged_bytes`). Released memory is therefore
+reused by later reservations of the same session without a new charge
+(`reusable_bytes`), and nothing is ever given back to the parent, which stays
+cumulative. Each session leaves its own peak in the parent, so several
+sessions over one parent pay the sum of their peaks. Leases and caches that
+outlive their session release into its counters and never credit the parent.
+After an inconsistent release the session stops reusing memory and charges
+every later reservation in full. Locator answers belong to the consumer and are
+charged directly to the parent for each batch.
 
 The decoder scratch (`InstructionInfoFactory`) belongs to the session. The first
 flow reserves it as session memory, and every later flow of the same
@@ -443,23 +454,15 @@ again. Leases and the cache share the retained limit.
 
 ### Session ceiling
 
-The parent `Budget` is cumulative by design, and the CFG charges it for every
-temporary reservation of every flow. A session can therefore build only as many
-flows as its parent memory allows, whatever the live memory is. With the decoder
-scratch reused, building every metadata flow in one session costs between 4 and
-11 KB of parent memory per flow on the measured BPLs, and the scratch itself is
-charged once per session. On three private Delphi packages, the parent budget
-allows 16 622 complete flows of 53 417 on package A, 7 922 of 24 521 on package
-B and 6 633 of 29 936 on package C. Later flows are empty partial flows
-with `ParentMemory`. Small files such as `ISCC.exe` (3 632 flows) are almost
-entirely covered.
-
-This is the current contract, not a bug. Consumers that walk a whole binary
-(calls, fingerprints, interprocedural analysis) must split the work into
-several parent budgets or wait for the proposed pool model, in which the CFG
-reserves its total live quota from the parent once and accounts temporary and
-retained memory inside that pool, so the parent charge follows peak live memory
-instead of every construction.
+The parent pays the peak live memory of a session, not every construction, so a
+session that builds and drops flows one after another keeps the same parent
+charge once it has seen its largest flow. What bounds a long session is then
+its explicit work quota (`session_work`, eight times the executable bytes
+between 4 and 256 MiB) and the per-flow quotas, not the parent's memory.
+Consumers that walk a whole binary (calls, fingerprints, interprocedural
+analysis) can stay in one session as far as memory goes. Work is still
+cumulative, so very large binaries may still need several sessions or a work
+policy of their own.
 
 ### Cache
 
@@ -1003,8 +1006,9 @@ that falls in data inside the code section can cost millions of units by itself
 must split them over sessions, as for full sweeps. With every candidate flow
 already in the cache, a single query costs 64 work units per re-decoded
 instruction plus 66 to 160 units for the plan and the cache lookups (194 to
-2 690 units in all on the synthetic image of the tests) and 632 cumulative bytes
-of the parent budget for its working memory and answer. Each candidate flow also
+2 690 units in all on the synthetic image of the tests). Its answer (144 bytes)
+belongs to the consumer and is charged to the parent each time, while its
+working memory (about 480 bytes) reuses the charge the session already paid. Each candidate flow also
 costs one unit per unresolved reference for its reliability and, before
 `Flow::exhaustive` runs, `Flow::exhaustive_work`, one binary search over its
 calls per unresolved reference. An address outside the blocks of a flow costs a

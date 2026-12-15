@@ -534,25 +534,32 @@ fn a_panic_in_a_visitor_returns_the_decoder_to_its_session() {
 fn finish_draws_on_the_held_bytes_without_a_second_charge() {
     let mut parent = Budget::default();
     let mut budget = CfgBudget::new(&mut parent, CfgLimits::default());
+    let base = budget.parent_used_memory();
     budget.set_finish_reserve(10, 1000).unwrap();
     assert_eq!(budget.temp_bytes(), 1000);
-    let charged = budget.parent_used_memory();
-    // Raising and lowering the reserve charges and releases only the change.
+    assert_eq!(budget.cumulative_bytes(), 1000);
+    // Raising and lowering the reserve reserves and releases only the change.
     budget.set_finish_reserve(10, 1200).unwrap();
-    assert_eq!(budget.parent_used_memory(), charged + 200);
+    assert_eq!(budget.cumulative_bytes(), 1200);
     budget.set_finish_reserve(10, 1000).unwrap();
     assert_eq!(budget.temp_bytes(), 1000);
-    let charged = budget.parent_used_memory();
+    assert_eq!(budget.parent_used_memory(), base + 1200);
     budget.begin_finish();
     budget.reserve_temp(600).unwrap();
-    assert_eq!(budget.parent_used_memory(), charged);
+    assert_eq!(budget.cumulative_bytes(), 1200);
+    // 400 held bytes are left, so only 200 are reserved, and they fit the
+    // charge of the earlier peak.
     budget.reserve_temp(600).unwrap();
-    assert_eq!(budget.parent_used_memory(), charged + 200);
+    assert_eq!(budget.cumulative_bytes(), 1400);
     assert_eq!(budget.temp_bytes(), 1200);
+    assert_eq!(budget.parent_used_memory(), base + 1200);
+    budget.reserve_temp(100).unwrap();
+    assert_eq!(budget.parent_used_memory(), base + 1300);
     budget.end_finish();
-    assert_eq!(budget.temp_bytes(), 1200);
-    budget.release_temp(1200);
+    assert_eq!(budget.temp_bytes(), 1300);
+    budget.release_temp(1300);
     assert_eq!(budget.live_bytes(), 0);
+    assert_eq!(budget.reusable_bytes(), 1300);
     assert!(budget.accounting_consistent());
 }
 
@@ -563,7 +570,7 @@ fn build_on_parent(
     start: u32,
     options: FlowOptions,
     memory: u64,
-) -> (FlowStatus, bool, FlowMetrics) {
+) -> (FlowStatus, FlowMetrics) {
     let mut parent = Budget::default();
     let indexes = indexes(&case.data, &mut parent);
     let index = CodeIndex::build(
@@ -594,32 +601,23 @@ fn build_on_parent(
     assert_eq!(budget.temp_bytes(), 0);
     assert!(budget.accounting_consistent());
     assert!(budget.parent_used_memory() <= used.memory_bytes + memory);
-    (lease.status, lease.blocks.is_empty(), lease.metrics)
+    (lease.status, lease.metrics)
 }
 
-/// Sweeps the parent memory left for the CFG and checks that a flow whose
-/// decoding started is never emptied by `finish`: the bytes held for it
-/// were charged while decoding.
+/// Sweeps the parent memory left for the CFG and checks that a flow with
+/// decoded instructions is never emptied by `finish`, since the bytes held
+/// for it were charged while decoding.
 #[test]
 fn finish_never_runs_out_of_parent_memory_after_decoding() {
     for (case, step) in [(minimal(), 1), (branches(), 61), (jump_table(16), 7)] {
         for options in all_options() {
             let mut previous: Option<u32> = None;
             for memory in (0..60_000u64).step_by(step) {
-                let (status, empty, metrics) =
-                    build_on_parent(&case, case.starts[0], options, memory);
-                let decoded = metrics.initial_decode_work > 0;
-                let emptied = empty
-                    && matches!(
-                        status,
-                        FlowStatus::Partial(PartialReason::Resource(
-                            CfgResource::ParentMemory
-                                | CfgResource::TempMemory
-                                | CfgResource::LiveMemory
-                        ))
-                    );
-                assert!(
-                    !(decoded && emptied),
+                let emptied = super::build::FINISH_EMPTIED.with(std::cell::Cell::get);
+                let (status, metrics) = build_on_parent(&case, case.starts[0], options, memory);
+                assert_eq!(
+                    super::build::FINISH_EMPTIED.with(std::cell::Cell::get),
+                    emptied,
                     "{} {options:?} with {memory} bytes: {status:?} {metrics:?}",
                     case.name
                 );
@@ -633,4 +631,236 @@ fn finish_never_runs_out_of_parent_memory_after_decoding() {
             }
         }
     }
+}
+
+/// Prepared image of one case, for the session tests.
+struct Prepared<'a> {
+    indexes: Indexes<'a>,
+    index: CodeIndex<'a>,
+}
+
+fn prepare<'a>(data: &'a [u8], parent: &mut Budget) -> Prepared<'a> {
+    let indexes = indexes(data, parent);
+    let index = CodeIndex::build(
+        &indexes.view,
+        &indexes.exports,
+        &indexes.imports,
+        &indexes.classes,
+        parent,
+    )
+    .unwrap();
+    Prepared { indexes, index }
+}
+
+fn lease(budget: &mut CfgBudget<'_>, prepared: &Prepared<'_>, start: u32) -> FlowLease {
+    budget
+        .build_flow(
+            &prepared.indexes.view,
+            &prepared.index,
+            &prepared.indexes.imports,
+            Va(BASE + u64::from(start)),
+            options(true, true),
+            BuildKind::InitialDecode,
+        )
+        .unwrap()
+}
+
+/// A parent with `memory` bytes left after preparing `data`.
+fn parent_with(data: &[u8], memory: u64) -> Budget {
+    let mut parent = Budget::default();
+    drop(prepare(data, &mut parent));
+    let prepared = parent.used().memory_bytes;
+    Budget::new(crate::Limits {
+        memory_bytes: prepared + memory,
+        ..crate::Limits::default()
+    })
+}
+
+#[test]
+fn the_parent_charge_is_the_monotonic_peak_of_live_memory() {
+    let mut parent = Budget::default();
+    let base = parent.used().memory_bytes;
+    let mut budget = CfgBudget::new(&mut parent, CfgLimits::default());
+    let mut state = 0x2545_f491_u64;
+    let mut live = Vec::new();
+    let mut peak = 0u64;
+    let mut charged = 0u64;
+    for _ in 0..5_000 {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        if !state.is_multiple_of(3) || live.is_empty() {
+            let bytes = 1 + state % 4096;
+            budget.reserve_temp(bytes).unwrap();
+            live.push(bytes);
+        } else {
+            let bytes = live.swap_remove((state as usize / 3) % live.len());
+            budget.release_temp(bytes);
+        }
+        peak = peak.max(live.iter().sum());
+        assert!(budget.parent_charged_bytes() >= charged);
+        charged = budget.parent_charged_bytes();
+        assert_eq!(charged, peak);
+        assert_eq!(budget.parent_used_memory() - base, peak);
+        assert_eq!(budget.reusable_bytes(), peak - budget.live_bytes());
+    }
+}
+
+#[test]
+fn after_an_inconsistent_release_every_reservation_is_charged_in_full() {
+    super::budget::TOLERATE_INCONSISTENCY.with(|tolerate| tolerate.set(true));
+    let mut parent = Budget::default();
+    let mut budget = CfgBudget::new(&mut parent, CfgLimits::default());
+    budget.reserve_temp(1000).unwrap();
+    budget.release_temp(1000);
+    budget.reserve_temp(500).unwrap();
+    let charged = budget.parent_used_memory();
+    budget.release_temp(600);
+    assert!(!budget.accounting_consistent());
+    assert_eq!(budget.reusable_bytes(), 0);
+    budget.reserve_temp(300).unwrap();
+    assert_eq!(budget.parent_used_memory(), charged + 300);
+    super::budget::TOLERATE_INCONSISTENCY.with(|tolerate| tolerate.set(false));
+}
+
+#[test]
+fn successive_sessions_on_one_parent_each_pay_their_own_peak() {
+    let case = branches();
+    let mut parent = Budget::default();
+    let prepared = prepare(&case.data, &mut parent);
+    let base = parent.used().memory_bytes;
+    let (first_peak, kept) = {
+        let mut budget = CfgBudget::new(&mut parent, CfgLimits::default());
+        let kept = lease(&mut budget, &prepared, case.starts[0]);
+        drop(lease(&mut budget, &prepared, case.starts[1]));
+        (budget.parent_charged_bytes(), kept)
+    };
+    assert_eq!(parent.used().memory_bytes, base + first_peak);
+    // A lease that outlives its session keeps its flow, and dropping it
+    // later charges nothing and credits nothing.
+    assert_eq!(kept.status, FlowStatus::Complete);
+    let second_peak = {
+        let mut budget = CfgBudget::new(&mut parent, CfgLimits::default());
+        let mut cache = FlowCache::new();
+        for &start in &case.starts {
+            cache
+                .get(
+                    &prepared.indexes.view,
+                    &prepared.index,
+                    &prepared.indexes.imports,
+                    Va(BASE + u64::from(start)),
+                    options(true, true),
+                    &mut budget,
+                )
+                .unwrap();
+        }
+        let peak = budget.parent_charged_bytes();
+        drop(budget);
+        // The cache outlives the session too.
+        drop(cache);
+        peak
+    };
+    drop(kept);
+    assert_eq!(parent.used().memory_bytes, base + first_peak + second_peak);
+}
+
+#[test]
+fn small_flows_after_a_large_one_reuse_its_charge() {
+    let large = linear();
+    let small = minimal();
+    // Both cases share the image layout, so one parent fits the large flow.
+    let mut parent = Budget::default();
+    let probe = prepare(&large.data, &mut parent);
+    let mut budget = CfgBudget::new(&mut parent, CfgLimits::default());
+    drop(lease(&mut budget, &probe, large.starts[0]));
+    let peak = budget.parent_charged_bytes();
+    drop(budget);
+    drop(probe);
+    let mut parent = parent_with(&large.data, peak);
+    let large_prepared = prepare(&large.data, &mut parent);
+    let small_prepared = prepare(&small.data, &mut Budget::default());
+    let mut budget = CfgBudget::new(&mut parent, CfgLimits::default());
+    let flow = lease(&mut budget, &large_prepared, large.starts[0]);
+    assert_eq!(flow.status, FlowStatus::Complete);
+    drop(flow);
+    for round in 0..20_000 {
+        let start = small.starts[round % small.starts.len()];
+        let flow = lease(&mut budget, &small_prepared, start);
+        assert!(
+            !matches!(
+                flow.status,
+                FlowStatus::Partial(PartialReason::Resource(
+                    CfgResource::ParentMemory | CfgResource::LiveMemory | CfgResource::TempMemory
+                ))
+            ),
+            "round {round}: {:?}",
+            flow.status
+        );
+    }
+    assert_eq!(budget.parent_charged_bytes(), peak);
+}
+
+#[test]
+fn alternating_large_and_small_flows_and_frequent_evictions_keep_the_peak() {
+    let case = branches();
+    let mut parent = Budget::default();
+    let prepared = prepare(&case.data, &mut parent);
+    let mut budget = CfgBudget::new(&mut parent, CfgLimits::default());
+    let mut cache = FlowCache::new();
+    let mut starts = Vec::new();
+    for step in 0..400u32 {
+        // Alternate the long flow at the start with short flows near the end.
+        starts.push(if step % 2 == 0 {
+            0x1000
+        } else {
+            0x1e00 + 3 * (step % 64)
+        });
+    }
+    let mut charged = Vec::new();
+    for (round, &start) in starts.iter().enumerate() {
+        cache
+            .get(
+                &prepared.indexes.view,
+                &prepared.index,
+                &prepared.indexes.imports,
+                Va(BASE + u64::from(start)),
+                options(true, true),
+                &mut budget,
+            )
+            .unwrap();
+        assert_eq!(budget.temp_bytes(), 0);
+        if round >= 100 {
+            charged.push(budget.parent_charged_bytes());
+        }
+    }
+    assert!(cache.stats.evictions > 0);
+    // Once the working set was seen, the charge stays flat.
+    assert!(charged.windows(2).all(|pair| pair[0] == pair[1]));
+    assert_eq!(budget.parent_charged_bytes(), budget.peak_live_bytes());
+}
+
+#[test]
+fn a_consumer_of_the_same_parent_between_builds_cannot_take_held_bytes() {
+    let case = branches();
+    let mut parent = parent_with(&case.data, 2_000_000);
+    let prepared = prepare(&case.data, &mut parent);
+    let mut budget = CfgBudget::new(&mut parent, CfgLimits::default());
+    let first = lease(&mut budget, &prepared, case.starts[0]);
+    assert_eq!(first.status, FlowStatus::Complete);
+    drop(first);
+    // Another consumer of the parent takes everything that is left.
+    let left = budget.parent_mut().remaining_memory();
+    budget.parent_mut().reserve(left).unwrap();
+    // The session still builds within the charge of its peak.
+    for &start in &case.starts {
+        let flow = lease(&mut budget, &prepared, start);
+        assert_eq!(flow.status, FlowStatus::Complete, "{start:#x}");
+    }
+    // A flow larger than the peak stops on the parent, coherently.
+    let larger = linear();
+    let larger_prepared = prepare(&larger.data, &mut Budget::default());
+    let flow = lease(&mut budget, &larger_prepared, larger.starts[0]);
+    assert!(matches!(flow.status, FlowStatus::Partial(_)));
+    assert_eq!(budget.temp_bytes(), 0);
+    assert!(budget.accounting_consistent());
 }
