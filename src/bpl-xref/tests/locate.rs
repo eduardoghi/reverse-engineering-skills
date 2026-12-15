@@ -9,7 +9,7 @@ use bpl_xref::cfg::{
     MAX_BLOCK_INSTRUCTIONS, RedecodeKind, Visit,
 };
 use bpl_xref::locate::{
-    Coverage, DecodedAt, Exhaustion, Locator, MAX_BATCH_FLOWS, Owner, Place, Symbol,
+    Coverage, DataEvidence, DecodedAt, Exhaustion, Locator, MAX_BATCH_FLOWS, Owner, Place, Symbol,
 };
 use bpl_xref::{
     Budget, ClassIndex, CodeIndex, ExportKind, ExportTable, ImportTable, ImportTarget, Limits,
@@ -1733,4 +1733,101 @@ fn parent_work_short_of_the_placements_fails_and_short_of_sorting_answers_budget
         DecodedAt::Budget(Exhaustion::Cfg(CfgResource::SessionWork))
     );
     assert_eq!(answers[1], expected[1]);
+}
+
+#[test]
+fn proven_data_in_code_answers_from_its_place_without_flows() {
+    let data = sample().build();
+    let (indexes, parent) = parse(&data);
+    let session = session(&indexes, parent);
+    let mut scratch = Budget::default();
+    let locator = session.locator(&mut scratch);
+    let text = *b".text\0\0\0";
+    let known = |evidence| Place::KnownData {
+        section: 0,
+        name: text,
+        evidence,
+    };
+    let cases = [
+        (va(RESOURCE), known(DataEvidence::DataExport)),
+        (va(IAT), known(DataEvidence::ImportSlot)),
+        (va(IAT + 3), known(DataEvidence::ImportSlot)),
+    ];
+    for (address, place) in cases {
+        assert_eq!(locator.place(address), place);
+        let mut parent = Budget::default();
+        let mut budget = CfgBudget::new(&mut parent, limits());
+        let mut cache = FlowCache::new();
+        assert_eq!(
+            locator
+                .decoded_at(&mut cache, &mut budget, address)
+                .unwrap(),
+            DecodedAt::NotCode(place)
+        );
+        assert_eq!(
+            locator.owner_of(&mut cache, &mut budget, address).unwrap(),
+            Owner::NotCode(place)
+        );
+        let description = locator.describe(&mut cache, &mut budget, address).unwrap();
+        assert_eq!(description.place, place);
+        assert_eq!(description.owner, Owner::NotCode(place));
+        assert_eq!(description.exports, locator.exports_around(address));
+        assert_eq!(cache.stats.misses + cache.stats.hits, 0);
+        assert_eq!(budget.stats().initial_decodes, 0);
+        assert_eq!(budget.stats().construction_work, 0);
+        assert_eq!(budget.stats().redecoded_instructions, 0);
+    }
+    // The proof covers the export address and the four bytes of the slot,
+    // never an extent after them.
+    for address in [va(RESOURCE + 2), va(IAT + 4)] {
+        assert!(locator.place(address).is_backed_code(), "{address:?}");
+        let mut parent = Budget::default();
+        let mut budget = CfgBudget::new(&mut parent, limits());
+        let mut cache = FlowCache::new();
+        assert!(matches!(
+            locator
+                .decoded_at(&mut cache, &mut budget, address)
+                .unwrap(),
+            DecodedAt::NotRecovered { .. }
+        ));
+        assert!(budget.stats().initial_decodes > 0);
+    }
+    let vas = [va(RESOURCE), va(REAL), va(IAT), va(RESOURCE + 2)];
+    let mut parent = Budget::default();
+    let mut budget = CfgBudget::new(&mut parent, limits());
+    let mut cache = FlowCache::new();
+    assert_eq!(
+        locator
+            .decoded_at_many(&mut cache, &mut budget, &vas)
+            .unwrap(),
+        alone(&locator, &vas)
+    );
+}
+
+#[test]
+fn code_evidence_at_a_data_address_keeps_it_code() {
+    // A data export with a function alias at the same address, and a data
+    // export on a prologue that the index takes as a start.
+    const PROLOGUE: u32 = 0x10c0;
+    let mut pe = sample();
+    pe.code(PROLOGUE, &[0x55, 0x8b, 0xec, 0x5d, 0xc3]);
+    pe.export("@Unit@Alias$qqrv", RESOURCE)
+        .export("@Unit@_ResOther", PROLOGUE);
+    let data = pe.build();
+    let (indexes, parent) = parse(&data);
+    let session = session(&indexes, parent);
+    assert!(session.index.start(va(PROLOGUE)).is_some());
+    let mut scratch = Budget::default();
+    let locator = session.locator(&mut scratch);
+    for address in [va(RESOURCE), va(PROLOGUE)] {
+        assert!(locator.place(address).is_backed_code(), "{address:?}");
+        let mut parent = Budget::default();
+        let mut budget = CfgBudget::new(&mut parent, limits());
+        let mut cache = FlowCache::new();
+        let answer = locator
+            .decoded_at(&mut cache, &mut budget, address)
+            .unwrap();
+        assert!(!matches!(answer, DecodedAt::NotCode(_)), "{answer:?}");
+        assert!(budget.stats().initial_decodes > 0);
+    }
 }
