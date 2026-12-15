@@ -363,6 +363,9 @@ impl<'a> CfgBudget<'a> {
         }
     }
 
+    /// The parent budget, for charges that belong to the consumer, such as
+    /// the answers of the Locator. Memory of the CFG itself is never reserved
+    /// through it, since the session would not account for it.
     pub fn parent_mut(&mut self) -> &mut Budget {
         self.parent
     }

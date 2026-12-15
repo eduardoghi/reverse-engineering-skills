@@ -94,7 +94,8 @@ impl RelocationIndex {
         })?;
         targets.sort_unstable();
         targets.dedup();
-        targets.shrink_to_fit();
+        // The capacity stays at the reserved bound. Shrinking would copy the
+        // index while both buffers are live.
         Ok(Self {
             image_id: image.id(),
             state: status.state(),

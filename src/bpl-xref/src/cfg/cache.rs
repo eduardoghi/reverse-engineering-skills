@@ -335,6 +335,7 @@ impl Drop for FlowCache {
         };
         let bytes = self.retained_bytes();
         self.entries = Vec::new();
+        self.recent_evictions = VecDeque::new();
         self.scratch = None;
         self.scratch_bytes = 0;
         self.admin_bytes = 0;

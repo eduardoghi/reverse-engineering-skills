@@ -124,6 +124,29 @@ fn jump_table(cases: u32) -> Case {
     text_case("jump table", text, vec![0x1000])
 }
 
+/// A jump table whose entries carry relocations, so recognition builds the
+/// relocation index of the session.
+fn relocated_jump_table() -> Case {
+    let mut case = jump_table(16);
+    let mut text = tab::Text::new();
+    let start = tab::HEADERS;
+    text.bytes
+        .copy_from_slice(&case.data[start..start + tab::TEXT_RAW]);
+    let relocations: Vec<u32> = (0..16).map(|entry| 0x100c + 4 * entry).collect();
+    case.data = tab::image(&text, Some(&relocations));
+    case.name = "relocated jump table";
+    case
+}
+
+/// More starts than the cache holds, so entries are evicted and the cache is
+/// dropped with its eviction history.
+fn many_starts() -> Case {
+    let mut case = branches();
+    case.name = "many starts";
+    case.starts = (0..48).map(|step| 0x1e00 + 3 * step).collect();
+    case
+}
+
 fn exception_case(name: &'static str, build: impl FnOnce(&mut exc::Code) -> u32) -> Case {
     let mut code = exc::Code::new(exc::Mode::Signature);
     let cont = build(&mut code);
@@ -160,6 +183,8 @@ fn cases() -> Vec<Case> {
         calls(),
         jump_table(4),
         jump_table(64),
+        relocated_jump_table(),
+        many_starts(),
         exception_case("finally", |code| {
             exc::finally(code, exc::TEXT_RVA, exc::Terminal::Ret, exc::nop).cont
         }),
@@ -863,4 +888,50 @@ fn a_consumer_of_the_same_parent_between_builds_cannot_take_held_bytes() {
     assert!(matches!(flow.status, FlowStatus::Partial(_)));
     assert_eq!(budget.temp_bytes(), 0);
     assert!(budget.accounting_consistent());
+}
+
+#[test]
+fn dropping_a_cache_with_eviction_history_releases_after_destruction() {
+    let case = many_starts();
+    let mut parent = Budget::default();
+    let prepared = prepare(&case.data, &mut parent);
+    let mut budget = CfgBudget::new(&mut parent, CfgLimits::default());
+    let mut cache = FlowCache::new();
+    for &start in &case.starts {
+        cache
+            .get(
+                &prepared.indexes.view,
+                &prepared.index,
+                &prepared.indexes.imports,
+                Va(BASE + u64::from(start)),
+                options(false, false),
+                &mut budget,
+            )
+            .unwrap();
+    }
+    assert!(cache.stats.evictions > 0);
+    test_alloc::start();
+    drop(cache);
+    let report = test_alloc::stop();
+    assert!(report.worst_excess <= 0, "{report:?}");
+    assert_eq!(budget.retained_bytes(), 0);
+}
+
+#[test]
+fn the_relocation_index_is_built_within_its_reservation() {
+    let mut text = tab::Text::new();
+    text.at(0x1000, &[0xc3]);
+    let relocations: Vec<u32> = (0..150).map(|entry| 0x1100 + 4 * (entry % 110)).collect();
+    let data = tab::image(&text, Some(&relocations));
+    let mut parent = Budget::default();
+    let view = PeView::parse(&data, &mut parent).unwrap();
+    let mut budget = CfgBudget::new(&mut parent, CfgLimits::default());
+    test_alloc::start();
+    let index = budget.take_relocations(&view).unwrap();
+    assert!(index.bytes() > 0);
+    budget.return_relocations(index);
+    drop(budget);
+    let report = test_alloc::stop();
+    assert!(report.events > 0);
+    assert!(report.worst_excess <= 0, "{report:?}");
 }

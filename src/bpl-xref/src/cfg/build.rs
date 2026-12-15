@@ -810,6 +810,7 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
         self.decoded = BTreeMap::new();
         self.failed = BTreeMap::new();
         self.rejected = BTreeSet::new();
+        self.structures = StructureState::default();
         self.temp_release(self.temp_bytes);
         self.budget.end_finish();
         flow
@@ -1788,10 +1789,25 @@ fn push_accounted<T>(
     let extra = new_cap.saturating_sub(current) as u64 * size_of::<T>() as u64;
     let old = current as u64 * size_of::<T>() as u64;
     budget.reserve_temp(extra.saturating_add(old))?;
+    if vec.try_reserve_exact(new_cap - vec.len()).is_err() {
+        budget.release_temp(extra.saturating_add(old));
+        return Err(CfgStop::Resource(CfgResource::TempMemory));
+    }
+    // The allocator may give more than asked. The excess is charged, or the
+    // buffer goes back to its old capacity.
+    let real = vec.capacity() as u64 * size_of::<T>() as u64;
+    let mut added = extra;
+    if real > old + extra {
+        if let Err(stop) = budget.reserve_temp(real - old - extra) {
+            vec.shrink_to(current);
+            budget.release_temp(extra.saturating_add(old));
+            return Err(stop);
+        }
+        added = real - old;
+    }
     vec.push(value);
     budget.release_temp(old);
-    *temp_bytes = temp_bytes.saturating_add(extra);
-    debug_assert!(vec.capacity() as u64 * size_of::<T>() as u64 <= old + extra);
+    *temp_bytes = temp_bytes.saturating_add(added);
     Ok(())
 }
 
