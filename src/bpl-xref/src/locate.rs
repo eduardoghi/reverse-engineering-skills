@@ -915,11 +915,19 @@ impl<'a> Locator<'a> {
             FlowOptions::LOCATE,
             budget,
         )?;
+        // The reliability, the exhaustiveness and the block search of every
+        // member are paid before any of them runs.
+        let work = (flow.unresolved.len() as u64)
+            .saturating_add(flow.exhaustive_work())
+            .saturating_add((members.len() as u64).saturating_mul(MEMBER_WORK));
+        let charged = budget
+            .charge_work(work, WorkKind::Query)
+            .map_err(|stop| stop.resource());
         let via = Via {
             flow: flow.key,
             evidence: start.evidence,
             status: flow.status,
-            exhaustive: flow.exhaustive(),
+            exhaustive: charged.is_ok() && flow.exhaustive(),
         };
         let record = |planned: &mut [Planned], member: &Member, reliability, fact| {
             let seen = &mut planned[member.planned as usize].seen[usize::from(member.slot)];
@@ -927,13 +935,7 @@ impl<'a> Locator<'a> {
             seen.reliability = reliability;
             seen.fact = fact;
         };
-        let work = (flow.unresolved.len() as u64)
-            .saturating_add((members.len() as u64).saturating_mul(MEMBER_WORK));
-        let reliability = match budget
-            .charge_work(work, WorkKind::Query)
-            .map_err(|stop| stop.resource())
-            .and_then(|()| flow_reliability(flow, start.evidence))
-        {
+        let reliability = match charged.and_then(|()| flow_reliability(flow, start.evidence)) {
             Ok(reliability) => reliability,
             Err(resource) => {
                 for member in members {

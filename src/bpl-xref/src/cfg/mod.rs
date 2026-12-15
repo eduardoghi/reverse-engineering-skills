@@ -468,6 +468,12 @@ pub struct Flow {
     pub metrics: FlowMetrics,
 }
 
+/// Upper bound of the comparisons of one binary search over `len` items, at
+/// least one.
+pub(crate) fn search_work(len: usize) -> u64 {
+    u64::from(usize::BITS - len.leading_zeros()).max(1)
+}
+
 impl Flow {
     pub fn block_at(&self, rva: Rva) -> Option<&BasicBlock> {
         let index = self.block_index.partition_point(|&start| start <= rva.0);
@@ -521,6 +527,12 @@ impl Flow {
                         .binary_search_by_key(&edge.site_rva, |call| call.site_rva)
                         .is_ok_and(|at| self.calls[at].kind == CallKind::Unresolved(edge.reason))
             })
+    }
+
+    /// Upper bound of the work of `exhaustive`, one binary search over the
+    /// calls for every unresolved reference, charged before it runs.
+    pub fn exhaustive_work(&self) -> u64 {
+        (self.unresolved.len() as u64).saturating_mul(search_work(self.calls.len()))
     }
 
     pub(crate) fn empty(key: FlowKey, status: FlowStatus) -> Self {

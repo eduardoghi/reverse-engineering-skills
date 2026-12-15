@@ -16,7 +16,7 @@ use bpl_xref::cfg::{
     MAX_FRAME_DEPTH, MAX_ON_ENTRIES, NO_PARENT, OnEntry, PartialReason, UnresolvedEdge,
     UnresolvedReason,
 };
-use bpl_xref::locate::{Coverage, DecodedAt, Locator, Owner};
+use bpl_xref::locate::{Coverage, DecodedAt, Exhaustion, Locator, Owner};
 use bpl_xref::x86::{Decoder, FlowControl, OpAccess, OperandKind, Register};
 use bpl_xref::{Budget, ClassIndex, CodeIndex, ExportTable, ImportTable, PeView, Va};
 
@@ -2384,4 +2384,160 @@ fn absent_needs_every_start_within_the_span_among_the_candidates() {
         "{:?}",
         decoded[0]
     );
+}
+
+/// Sizes of the flow at `start` that the work of a location query depends on.
+#[derive(Debug)]
+struct Sizes {
+    unresolved: usize,
+    calls: usize,
+    exhaustive_work: u64,
+}
+
+/// One single query.
+struct Query {
+    answer: DecodedAt,
+    query_work: u64,
+    session_work: u64,
+}
+
+/// Answers `rvas` one by one in one session and one cache, with the query
+/// work and the session work each one charged, the flow builds and the sizes
+/// of the flow at `start`. `session_work` replaces the session quota.
+fn single_queries(
+    data: &[u8],
+    start: u32,
+    rvas: &[u32],
+    session_work: Option<u64>,
+) -> (Vec<Query>, u64, Sizes) {
+    let mut parent = Budget::default();
+    let view = PeView::parse(data, &mut parent).unwrap();
+    let exports = ExportTable::parse(&view, &mut parent).unwrap();
+    let imports = ImportTable::parse(&view, &mut parent).unwrap();
+    let classes = ClassIndex::discover(&view, &mut parent).unwrap();
+    let index = CodeIndex::build(&view, &exports, &imports, &classes, &mut parent).unwrap();
+    let locator = Locator::new(&view, &exports, &imports, &classes, &index, &mut parent).unwrap();
+    let mut limits = CfgLimits::for_budget(&parent, TEXT_RAW as u64);
+    if let Some(work) = session_work {
+        limits.session_work = work;
+    }
+    let mut budget = CfgBudget::new(&mut parent, limits);
+    let mut cache = FlowCache::new();
+    let mut queries = Vec::new();
+    for &rva in rvas {
+        let (query, session) = (budget.stats().query_work, budget.session_work());
+        let answer = locator
+            .decoded_at(&mut cache, &mut budget, Va(u64::from(BASE + rva)))
+            .unwrap();
+        queries.push(Query {
+            answer,
+            query_work: budget.stats().query_work - query,
+            session_work: budget.session_work() - session,
+        });
+    }
+    let misses = cache.stats.misses;
+    let mut fresh = Budget::default();
+    let limits = CfgLimits::for_budget(&fresh, TEXT_RAW as u64);
+    let mut budget = CfgBudget::new(&mut fresh, limits);
+    let mut cache = FlowCache::new();
+    let flow = cache
+        .get(
+            &view,
+            &index,
+            &imports,
+            Va(u64::from(BASE + start)),
+            FlowOptions::LOCATE,
+            &mut budget,
+        )
+        .unwrap();
+    let sizes = Sizes {
+        unresolved: flow.unresolved.len(),
+        calls: flow.calls.len(),
+        exhaustive_work: flow.exhaustive_work(),
+    };
+    (queries, misses, sizes)
+}
+
+/// Comparisons of one binary search over `len` items, at least one.
+fn search(len: usize) -> u64 {
+    u64::from(usize::BITS - len.leading_zeros()).max(1)
+}
+
+/// A function of `count` unresolved `call eax` sites and a `ret`, made an
+/// index start by a call from a later function. Returns the image and the
+/// address right after the `ret`, which no flow covers.
+fn unresolved_calls(count: u32) -> (Vec<u8>, u32) {
+    let mut code = Code::new(Mode::Signature);
+    let mut pc = TEXT_RVA;
+    for _ in 0..count {
+        pc = code.at(pc, &[0xff, 0xd0]);
+    }
+    let gap = code.at(pc, &[0xc3]);
+    code.call(0x1f00, TEXT_RVA);
+    (image(&code, None), gap)
+}
+
+#[test]
+fn exhaustiveness_is_charged_by_the_unresolved_calls_on_every_query() {
+    let mut warm = Vec::new();
+    for count in [4u32, 64, 512] {
+        let (data, gap) = unresolved_calls(count);
+        let (queries, misses, sizes) = single_queries(&data, TEXT_RVA, &[gap, gap, gap], None);
+        assert_eq!(
+            (sizes.unresolved, sizes.calls),
+            (count as usize, count as usize)
+        );
+        assert_eq!(
+            sizes.exhaustive_work,
+            u64::from(count) * search(count as usize)
+        );
+        for query in &queries {
+            assert!(
+                matches!(query.answer, DecodedAt::Absent { via } if via.exhaustive),
+                "{:?}",
+                query.answer
+            );
+        }
+        // The flow is built once, and every query on the cached flow pays the
+        // same work again.
+        assert_eq!(misses, 1);
+        assert_eq!(queries[1].query_work, queries[2].query_work);
+        assert_eq!(queries[1].session_work, queries[2].session_work);
+        warm.push((
+            queries[1].query_work,
+            sizes.unresolved as u64 + sizes.exhaustive_work,
+        ));
+    }
+    // The query work grows by exactly the reliability pass and the
+    // exhaustiveness bound, everything else is the same.
+    for pair in warm.windows(2) {
+        assert_eq!(pair[1].0 - pair[0].0, pair[1].1 - pair[0].1, "{warm:?}");
+    }
+}
+
+#[test]
+fn exhaustiveness_short_of_work_answers_budget() {
+    let (data, gap) = unresolved_calls(512);
+    // Building the flow needs headroom above the work it uses, so enough
+    // repeated queries make the last one the first to run out.
+    let rvas = [gap; 64];
+    let all = |quota| single_queries(&data, TEXT_RVA, &rvas, quota).0;
+    let queries = all(None);
+    let warm = queries[1].session_work;
+    let used: u64 = queries.iter().map(|query| query.session_work).sum();
+    let short = all(Some(used - 1));
+    let (last, earlier) = short.split_last().unwrap();
+    for (query, expected) in earlier.iter().zip(&queries) {
+        assert_eq!(query.answer, expected.answer);
+        assert_eq!(query.session_work, expected.session_work);
+    }
+    // The last query, on the cached flow, stops before it decides anything.
+    assert_eq!(
+        last.answer,
+        DecodedAt::Budget(Exhaustion::Cfg(CfgResource::SessionWork))
+    );
+    assert!(last.session_work < warm);
+    let enough = all(Some(used));
+    assert_eq!(enough.last().unwrap().answer, queries[1].answer);
+    assert_eq!(enough.last().unwrap().session_work, warm);
 }
