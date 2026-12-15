@@ -7,12 +7,14 @@
 mod budget;
 mod build;
 mod cache;
+mod redecode;
 
 pub use budget::{
     BuildKind, CfgBudget, CfgError, CfgLimits, CfgResource, CfgStats, CfgStop, FlowLease, WorkKind,
 };
 pub(crate) use build::build_flow_accounted;
 pub use cache::{CacheStats, FlowCache};
+pub use redecode::{BlockWalk, InstructionAt, RangeWalk, RedecodeKind, Visit};
 
 use crate::{ImageId, Rva, Va};
 
@@ -96,6 +98,20 @@ impl FlowOptions {
     pub(crate) fn recovers_structures(&self) -> bool {
         self.include_jump_tables
     }
+
+    /// Profile shared by every location query (`decoded_at`, `owner_of` and
+    /// `describe`), so they reuse the same cached flows. It equals the
+    /// default options while exception handlers and jump tables are not
+    /// recovered.
+    pub const LOCATE: Self = Self {
+        max_span: FLOW_LIMIT,
+        max_instructions: MAX_FLOW_INSTRUCTIONS,
+        max_blocks: MAX_FLOW_BLOCKS,
+        max_edges: MAX_FLOW_EDGES,
+        confirm_calls: true,
+        include_exceptions: false,
+        include_jump_tables: false,
+    };
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -308,7 +324,19 @@ impl Flow {
         &self.block_index
     }
 
-    fn empty(key: FlowKey, status: FlowStatus) -> Self {
+    /// Whether the absence of an address from this flow is an answer, that
+    /// is, whether recovery from the entry left no successor pending under
+    /// the enabled options. It would require a `Complete` status, exception
+    /// handlers and jump tables both recovered, and no `IndirectBranch`,
+    /// `Deferred` or `OutsideSpan` reference. Construction recovers neither
+    /// handlers nor tables, so no flow is exhaustive. Even an exhaustive flow
+    /// would not prove that an absent address is data or that it belongs to
+    /// no other function.
+    pub fn exhaustive(&self) -> bool {
+        false
+    }
+
+    pub(crate) fn empty(key: FlowKey, status: FlowStatus) -> Self {
         Self {
             key,
             status,

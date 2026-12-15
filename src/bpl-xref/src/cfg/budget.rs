@@ -202,11 +202,15 @@ pub enum CfgError {
 pub struct CfgStats {
     pub initial_decodes: u64,
     pub reconstructions: u64,
+    /// Prepaid boundary re-decodes, one per charge.
     pub boundary_queries: u64,
+    /// Prepaid semantic re-decodes, one per charge.
     pub semantic_redecodes: u64,
     pub construction_work: u64,
     pub query_work: u64,
     pub session_index_work: u64,
+    /// Instructions decoded again by boundary and semantic re-decodes.
+    pub redecoded_instructions: u64,
 }
 
 static NEXT_SESSION: AtomicU64 = AtomicU64::new(1);
@@ -264,11 +268,15 @@ impl CfgSessionHandle {
     }
 }
 
-/// Whether `kind` is construction work of the current flow. Cache queries
-/// and evictions are session work only, so they neither inherit the flow
-/// quota of the previous build nor consume the quota of the next one.
+/// Whether `kind` is construction work of the current flow. Cache queries,
+/// evictions, re-decodes and session indexes such as the relocation index
+/// are session work only, so they neither inherit the flow quota of the
+/// previous build nor consume the quota of the next one.
 fn counts_for_flow(kind: WorkKind) -> bool {
-    !matches!(kind, WorkKind::Query | WorkKind::SessionIndex)
+    matches!(
+        kind,
+        WorkKind::InitialDecode | WorkKind::Reconstruction | WorkKind::Construction
+    )
 }
 
 impl<'a> CfgBudget<'a> {
@@ -476,6 +484,14 @@ impl<'a> CfgBudget<'a> {
         }
         self.parent.work(units).map_err(CfgStop::Budget)?;
         self.record_work(units, WorkKind::Construction)
+    }
+
+    pub(crate) fn record_redecoded(&mut self, instructions: u64) {
+        let mut shared = self.shared.borrow_mut();
+        shared.stats.redecoded_instructions = shared
+            .stats
+            .redecoded_instructions
+            .saturating_add(instructions);
     }
 
     pub(crate) fn charge_work(&mut self, units: u64, kind: WorkKind) -> Result<(), CfgStop> {
