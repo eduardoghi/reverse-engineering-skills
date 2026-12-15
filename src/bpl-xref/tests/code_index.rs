@@ -725,3 +725,40 @@ fn budget_exhaustion_is_reported() {
     let classes = ClassIndex::discover(&view, &mut budget).unwrap();
     assert!(CodeIndex::build(&view, &exports, &imports, &classes, &mut budget).is_err());
 }
+
+#[test]
+fn vmt_in_an_executable_section_is_known_data_for_location() {
+    use bpl_xref::cfg::{CfgBudget, CfgLimits, FlowCache};
+    use bpl_xref::locate::{DataEvidence, DecodedAt, Locator, Place};
+
+    let mut data = Fixture::new(0x1000).finish();
+    let table = OPTIONAL + 96 + 16 * 8;
+    put_u32(&mut data, table + 40 + 36, 0x6000_0020);
+    let (view, mut budget) = parse(&data);
+    let exports = ExportTable::parse(&view, &mut budget).unwrap();
+    let imports = ImportTable::parse(&view, &mut budget).unwrap();
+    let classes = ClassIndex::discover(&view, &mut budget).unwrap();
+    let index = CodeIndex::build(&view, &exports, &imports, &classes, &mut budget).unwrap();
+    let vmt = Va(BASE + u64::from(VMT_RVA));
+    assert!(classes.class(vmt).is_some());
+    let locator = Locator::new(&view, &exports, &imports, &classes, &index, &mut budget).unwrap();
+    let place = Place::KnownData {
+        section: 1,
+        name: *b".data\0\0\0",
+        evidence: DataEvidence::Vmt,
+    };
+    assert_eq!(locator.place(vmt), place);
+    let mut parent = Budget::default();
+    let mut cfg = CfgBudget::new(
+        &mut parent,
+        CfgLimits::for_budget(&Budget::default(), 0x2000),
+    );
+    let mut cache = FlowCache::new();
+    assert_eq!(
+        locator.decoded_at(&mut cache, &mut cfg, vmt).unwrap(),
+        DecodedAt::NotCode(place)
+    );
+    assert_eq!(cfg.stats().initial_decodes, 0);
+    // A VMT proves its own address only.
+    assert!(locator.place(Va(vmt.0 + 4)).is_backed_code());
+}

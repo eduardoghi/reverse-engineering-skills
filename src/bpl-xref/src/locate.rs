@@ -1,0 +1,1447 @@
+//! Location queries over on-demand flows.
+//!
+//! [`Locator`] groups the indexes of one image, checked once to come from the
+//! same image, and answers where an address lies ([`Locator::place`]), which
+//! exports surround it, which symbols sit at it, which function holds it
+//! ([`Locator::owner_of`]) and whether an instruction starts at it
+//! ([`Locator::decoded_at`]).
+//!
+//! Only file-backed code reaches the flows. Every other address, and an
+//! address of the executable extent that metadata proves to be data, is
+//! answered by `place` without building a flow. For code, the candidates are at most
+//! [`MAX_CANDIDATES`] index starts at or before the address, in the same
+//! section and less than `FlowOptions::LOCATE.max_span` bytes before it. Each
+//! candidate flow is built with `FlowOptions::LOCATE`, and the block that
+//! covers the address is decoded again under the CFG budget. Every candidate
+//! is examined, so the answer for an address depends only on the address,
+//! never on the cache, on the order of a batch or on the other addresses of a
+//! batch. A batch shares flows and block walks between addresses and so only
+//! reduces work. When a quota stops any part of the work for an address, the
+//! answer is `Budget` for that address and never another interpretation. The
+//! only failure of a query or batch for lack of resources is the parent budget
+//! refusing the answers themselves and the placement of the addresses, which
+//! are charged before any other work.
+//!
+//! A flow answers for its instructions only as far as its status allows. A
+//! flow that is `Complete` or partial only by `UnresolvedTarget` is reliable.
+//! A flow stopped by a quota of its own (instructions, blocks, edges, span,
+//! flow work, single-flow memory, recovery rounds or exception nesting) is
+//! reliable only when its start has strong metadata (an exported function
+//! name or a published method). A flow with an invalid instruction or a
+//! structural conflict, in its status or in any of its unresolved references,
+//! is never reliable alone. A flow stopped by a
+//! quota shared with the rest of the session (session or parent work, parent,
+//! temporary, retained or live memory, or the re-decode quota) depends on the
+//! work done before it, so it turns the answer into `Budget`. Strong metadata
+//! at the start does not make every boundary of a flow reliable. The status
+//! and the references of the flow decide.
+
+use std::mem::size_of;
+
+use crate::cfg::{
+    BasicBlock, CfgBudget, CfgError, CfgResource, Flow, FlowCache, FlowKey, FlowOptions,
+    FlowStatus, InstructionAt, PartialReason, RedecodeKind, UnresolvedReason, WorkKind,
+};
+use crate::code_index::{CodeIndex, ExportFunction, FunctionStart, StartEvidence};
+use crate::rtti::ClassEntry;
+use crate::symbols::{ExportKind, ExportTable, ImportSlot, ImportTable, ImportTarget};
+use crate::{Budget, ClassIndex, CodeClass, Error, PeView, Result, Rva, Va};
+
+/// Index starts examined for one address, nearest first.
+pub const MAX_CANDIDATES: usize = 4;
+/// Distinct candidate flows that one batch may need. In ascending address
+/// order, an address whose new candidate flows would pass the ceiling is
+/// answered with `Exhaustion::BatchFlows` before any flow is built.
+pub const MAX_BATCH_FLOWS: usize = 1024;
+
+/// Placing one address and searching its candidates (a few binary searches).
+const PLAN_WORK: u64 = 16;
+/// Placing one address (a few binary searches over sections, exports, starts,
+/// VMTs and import slots), prepaid twice per address of a batch, once to plan
+/// it and once to answer it from its place alone.
+const PLACE_WORK: u64 = 16;
+/// Finding the block of one address in a flow.
+const MEMBER_WORK: u64 = 4;
+
+/// Where an address lies in the image, without building any flow.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Place {
+    /// Outside the image.
+    OutsideImage,
+    /// In the PE headers.
+    Headers,
+    /// Inside the image size but in no section.
+    Unmapped,
+    /// In a section, outside its executable extent (data, or the tail of an
+    /// executable section beyond its content).
+    Data { section: usize, name: [u8; 8] },
+    /// In the executable extent of a section. `backed` is false where the
+    /// file has no byte for the address.
+    Code {
+        section: usize,
+        name: [u8; 8],
+        backed: bool,
+    },
+    /// In the executable extent of a section, at an address that metadata
+    /// proves to be data and that no code evidence claims.
+    KnownData {
+        section: usize,
+        name: [u8; 8],
+        evidence: DataEvidence,
+    },
+}
+
+/// Metadata that proves an address of the executable extent to be data. Each
+/// proof covers only what the metadata delimits. An export or a VMT proves
+/// its own address, never an extent after it, and an import slot proves the
+/// bytes of the slot.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DataEvidence {
+    /// Every export at the address is classified as data by its name.
+    DataExport,
+    /// A class VMT starts at the address.
+    Vmt,
+    /// The address lies in one or more import slots.
+    ImportSlot,
+}
+
+impl Place {
+    /// Whether the address is file-backed code, the only place where flows
+    /// are built.
+    pub fn is_backed_code(&self) -> bool {
+        matches!(self, Place::Code { backed: true, .. })
+    }
+}
+
+/// Nearest exports around an address that may name code, excluding exports
+/// classified as data and exports outside the executable extent. Aliases at
+/// one address keep the (address, name) order of `CodeIndex::exports`, so
+/// `prev` is the last name at the greatest address at or before the address
+/// and `next` the first name at the smallest address after it.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ExportNeighbors<'a> {
+    pub prev: Option<ExportFunction<'a>>,
+    pub next: Option<ExportFunction<'a>>,
+}
+
+/// A symbol that sits exactly at an address.
+#[derive(Clone, Copy, Debug)]
+pub enum Symbol<'a> {
+    /// An export at the address, of any kind.
+    Export(ExportFunction<'a>),
+    /// `jmp dword [slot]` at the address, with an unambiguous import slot.
+    ImportThunk {
+        slot: Va,
+        module: &'a [u8],
+        target: ImportTarget<'a>,
+    },
+    /// The address lies in the import slot that starts at `slot`.
+    ImportSlot {
+        slot: Va,
+        module: &'a [u8],
+        target: ImportTarget<'a>,
+    },
+    /// The address lies in more than one import slot.
+    AmbiguousImportSlot,
+    /// A class VMT starts at the address.
+    Vmt(&'a ClassEntry),
+    /// A function start of the index, with its evidence.
+    Start(FunctionStart),
+}
+
+/// Strength of the evidence of a start, used to rank owners.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum Strength {
+    /// A raw call target, prologue or section start.
+    Weak,
+    /// A VMT slot or an export whose name does not classify it.
+    Medium,
+    /// An exported function name or a published method.
+    Strong,
+}
+
+impl Strength {
+    pub fn of(evidence: StartEvidence) -> Self {
+        if evidence.contains(StartEvidence::EXPORT | StartEvidence::PUBLISHED_METHOD) {
+            Strength::Strong
+        } else if evidence.contains(StartEvidence::VMT_SLOT | StartEvidence::EXPORT_UNKNOWN) {
+            Strength::Medium
+        } else {
+            Strength::Weak
+        }
+    }
+}
+
+/// The flow behind an answer.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Via {
+    pub flow: FlowKey,
+    pub evidence: StartEvidence,
+    pub status: FlowStatus,
+    pub exhaustive: bool,
+}
+
+/// How one flow covers an address.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Coverage {
+    /// An instruction of the flow starts at the address.
+    Start { len: u8 },
+    /// The address lies inside the instruction of the flow that starts at
+    /// `start`.
+    Inside { start: Va, len: u8 },
+}
+
+/// One flow that covers an address, and how.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Observation {
+    pub via: Via,
+    pub coverage: Coverage,
+}
+
+/// The limit that stopped the work for an address.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Exhaustion {
+    /// A CFG quota or the parent budget.
+    Cfg(CfgResource),
+    /// The address needs a flow beyond `MAX_BATCH_FLOWS` distinct flows of its
+    /// batch.
+    BatchFlows,
+}
+
+/// Whether an instruction starts at an address.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DecodedAt {
+    /// A reliable flow has an instruction that starts at the address, and no
+    /// candidate flow disagrees.
+    Start { len: u8, via: Via },
+    /// The address lies inside an instruction of a reliable flow, and no
+    /// candidate flow disagrees.
+    Inside { start: Va, len: u8, via: Via },
+    /// No candidate flow covers the address, and every one is reliable and
+    /// exhaustive. This is never produced while no flow is exhaustive, and
+    /// even then it would not prove that the address is data or that no other
+    /// function holds it.
+    Absent { via: Via },
+    /// No candidate flow covers the address. `candidates` is the number of
+    /// starts examined, zero when no start precedes the address within the
+    /// span of its section.
+    NotRecovered { candidates: u8 },
+    /// Only flows that are not reliable cover the address, and they agree.
+    Insufficient(Observation),
+    /// Two candidate flows disagree about the instruction at the address.
+    Conflict {
+        first: Observation,
+        second: Observation,
+    },
+    /// A quota stopped the work for the address.
+    Budget(Exhaustion),
+    /// The address is not file-backed code and builds no flow.
+    NotCode(Place),
+}
+
+/// The function that holds an address.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Owner {
+    /// A reliable flow covers the address. Among reliable covering flows, the
+    /// strongest evidence wins before distance, so a weak start never beats
+    /// a stronger one that covers the address. Within the winning strength,
+    /// the nearest start wins when all agree.
+    Verified { via: Via },
+    /// Two reliable flows of the winning strength cover the address and
+    /// disagree about its instruction.
+    Ambiguous {
+        first: Observation,
+        second: Observation,
+    },
+    /// Only flows that are not reliable cover the address. The nearest one is
+    /// given.
+    Insufficient(Observation),
+    /// No candidate flow covers the address. `nearest` is the nearest
+    /// candidate start, not checked to reach the address.
+    NotRecovered { nearest: Option<FunctionStart> },
+    /// A quota stopped the work for the address.
+    Budget(Exhaustion),
+    /// The address is not file-backed code and builds no flow.
+    NotCode(Place),
+}
+
+/// Typed description of an address, with its place, its owner and the
+/// surrounding exports.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Description<'a> {
+    pub place: Place,
+    pub owner: Owner,
+    pub exports: ExportNeighbors<'a>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Reliability {
+    Reliable,
+    Unreliable,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Fact {
+    Pending,
+    Covered(Coverage),
+    NotCovered,
+    Exhausted(CfgResource),
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Seen {
+    start: FunctionStart,
+    via: Option<Via>,
+    reliability: Reliability,
+    fact: Fact,
+}
+
+fn unseen() -> Seen {
+    Seen {
+        start: FunctionStart {
+            va: Va(0),
+            evidence: StartEvidence::empty(),
+            boundary: false,
+        },
+        via: None,
+        reliability: Reliability::Unreliable,
+        fact: Fact::Pending,
+    }
+}
+
+/// What a batch learned about one distinct address.
+#[derive(Clone, Copy, Debug)]
+struct Planned {
+    va: Va,
+    place: Place,
+    refused: Option<Exhaustion>,
+    count: u8,
+    seen: [Seen; MAX_CANDIDATES],
+}
+
+impl Planned {
+    fn seen(&self) -> &[Seen] {
+        &self.seen[..usize::from(self.count)]
+    }
+}
+
+/// One candidate of one address, grouped by start position.
+#[derive(Clone, Copy)]
+struct Member {
+    position: u32,
+    planned: u32,
+    slot: u8,
+}
+
+pub struct Locator<'a> {
+    image: &'a PeView<'a>,
+    imports: &'a ImportTable<'a>,
+    classes: &'a ClassIndex,
+    index: &'a CodeIndex<'a>,
+    /// Positions in `CodeIndex::exports` of the exports that may name code.
+    neighbors: Vec<u32>,
+    /// Addresses whose exports are all classified as data, ascending.
+    data_exports: Vec<Va>,
+}
+
+impl<'a> Locator<'a> {
+    /// Groups the indexes of one image. They must all come from `image`,
+    /// otherwise `Error::Malformed("image identity mismatch")`. The list of
+    /// exports used by `exports_around` and the addresses whose exports are
+    /// all data are derived once and charged to `budget`.
+    pub fn new(
+        image: &'a PeView<'a>,
+        exports: &ExportTable<'a>,
+        imports: &'a ImportTable<'a>,
+        classes: &'a ClassIndex,
+        index: &'a CodeIndex<'a>,
+        budget: &mut Budget,
+    ) -> Result<Self> {
+        let id = image.id();
+        if exports.image_id() != id
+            || imports.image_id() != id
+            || classes.image_id() != id
+            || index.image_id() != id
+        {
+            return Err(Error::Malformed("image identity mismatch"));
+        }
+        let all = index.exports();
+        budget.work(all.len() as u64)?;
+        let mut neighbors = Vec::new();
+        for (position, export) in all.iter().enumerate() {
+            if export.kind != ExportKind::Data && image.code_class(export.va) != CodeClass::Outside
+            {
+                let position = u32::try_from(position).map_err(|_| Error::Limit("exports"))?;
+                budget.push(&mut neighbors, position)?;
+            }
+        }
+        // Exports are ordered by address, so the aliases of one address are
+        // adjacent.
+        let mut data_exports = Vec::new();
+        for group in all.chunk_by(|first, second| first.va == second.va) {
+            if group.iter().all(|export| export.kind == ExportKind::Data) {
+                budget.push(&mut data_exports, group[0].va)?;
+            }
+        }
+        Ok(Self {
+            image,
+            imports,
+            classes,
+            index,
+            neighbors,
+            data_exports,
+        })
+    }
+
+    pub fn image_id(&self) -> crate::ImageId {
+        self.image.id()
+    }
+
+    /// Classifies an address with a few binary searches and no flow.
+    pub fn place(&self, va: Va) -> Place {
+        let Some(rva) = self.image.va_to_rva(va) else {
+            return Place::OutsideImage;
+        };
+        if rva.0 < self.image.headers_size() {
+            return Place::Headers;
+        }
+        let sections = self.image.sections();
+        let Some(section) = self.image.section_at(rva) else {
+            return Place::Unmapped;
+        };
+        let index = sections
+            .partition_point(|candidate| candidate.rva <= rva)
+            .saturating_sub(1);
+        let name = section.name;
+        let backed = match self.image.code_class(va) {
+            CodeClass::Code => true,
+            CodeClass::Unbacked => false,
+            CodeClass::Outside => {
+                return Place::Data {
+                    section: index,
+                    name,
+                };
+            }
+        };
+        match self.data_evidence(va, rva) {
+            Some(evidence) => Place::KnownData {
+                section: index,
+                name,
+                evidence,
+            },
+            None => Place::Code {
+                section: index,
+                name,
+                backed,
+            },
+        }
+    }
+
+    /// Data proof for an address of the executable extent. Any code evidence
+    /// at the address (an index start or an export not classified as data)
+    /// conflicts with it, and the address stays code for the flows to
+    /// answer.
+    fn data_evidence(&self, va: Va, rva: Rva) -> Option<DataEvidence> {
+        if self.index.start(va).is_some() {
+            return None;
+        }
+        if !self.exports_at(va).is_empty() {
+            // Any export not classified as data keeps the address out of
+            // `data_exports` and conflicts with the proof.
+            return self
+                .data_exports
+                .binary_search(&va)
+                .is_ok()
+                .then_some(DataEvidence::DataExport);
+        }
+        if self.classes.class(va).is_some() {
+            return Some(DataEvidence::Vmt);
+        }
+        match self.imports.slot_at(rva) {
+            ImportSlot::NotImport => None,
+            ImportSlot::Unambiguous(..) | ImportSlot::Ambiguous => Some(DataEvidence::ImportSlot),
+        }
+    }
+
+    /// Nearest exports around `va` that may name code.
+    pub fn exports_around(&self, va: Va) -> ExportNeighbors<'a> {
+        let exports = self.index.exports();
+        let split = self
+            .neighbors
+            .partition_point(|&position| exports[position as usize].va <= va);
+        ExportNeighbors {
+            prev: split
+                .checked_sub(1)
+                .map(|at| exports[self.neighbors[at] as usize]),
+            next: self
+                .neighbors
+                .get(split)
+                .map(|&position| exports[position as usize]),
+        }
+    }
+
+    /// Visits every symbol that sits exactly at `va`, which covers exports
+    /// of any kind, the index start, a VMT, the import slot that holds the
+    /// address and an import thunk read at the address.
+    pub fn symbols_at(
+        &self,
+        va: Va,
+        budget: &mut Budget,
+        mut visit: impl FnMut(Symbol<'a>),
+    ) -> Result<()> {
+        budget.work(PLAN_WORK)?;
+        for export in self.exports_at(va) {
+            budget.work(1)?;
+            visit(Symbol::Export(*export));
+        }
+        if let Some(start) = self.index.start(va) {
+            visit(Symbol::Start(*start));
+        }
+        if let Some(class) = self.classes.class(va) {
+            visit(Symbol::Vmt(class));
+        }
+        if let Some(rva) = self.image.va_to_rva(va) {
+            match self.imports.slot_at(rva) {
+                ImportSlot::NotImport => {}
+                ImportSlot::Unambiguous(module, import) => {
+                    if let Some(slot) = self.image.rva_to_va(import.slot) {
+                        visit(Symbol::ImportSlot {
+                            slot,
+                            module,
+                            target: import.target,
+                        });
+                    }
+                }
+                ImportSlot::Ambiguous => visit(Symbol::AmbiguousImportSlot),
+            }
+        }
+        if let Some(thunk) = self.import_thunk(va, budget)? {
+            visit(thunk);
+        }
+        Ok(())
+    }
+
+    /// Name of a call or jump target. The first export at the address, of
+    /// any kind, wins over an import thunk at the address.
+    pub fn call_target_name(&self, target: Va, budget: &mut Budget) -> Result<Option<Symbol<'a>>> {
+        budget.work(PLAN_WORK)?;
+        if let Some(export) = self.exports_at(target).first() {
+            return Ok(Some(Symbol::Export(*export)));
+        }
+        self.import_thunk(target, budget)
+    }
+
+    fn exports_at(&self, va: Va) -> &'a [ExportFunction<'a>] {
+        let exports = self.index.exports();
+        let first = exports.partition_point(|export| export.va < va);
+        let last = exports.partition_point(|export| export.va <= va);
+        &exports[first..last]
+    }
+
+    /// `FF 25 imm32` at `va` whose absolute slot is an unambiguous import.
+    fn import_thunk(&self, va: Va, budget: &mut Budget) -> Result<Option<Symbol<'a>>> {
+        if self.image.code_class(va) != CodeClass::Code {
+            return Ok(None);
+        }
+        let Some(rva) = self.image.va_to_rva(va) else {
+            return Ok(None);
+        };
+        let Ok(bytes) = self.image.read(rva, 6, budget) else {
+            return Ok(None);
+        };
+        if bytes[..2] != [0xff, 0x25] {
+            return Ok(None);
+        }
+        let slot = Va(u64::from(u32::from_le_bytes([
+            bytes[2], bytes[3], bytes[4], bytes[5],
+        ])));
+        let Some(slot_rva) = self.image.va_to_rva(slot) else {
+            return Ok(None);
+        };
+        Ok(self
+            .imports
+            .by_slot(slot_rva)
+            .map(|(module, import)| Symbol::ImportThunk {
+                slot,
+                module,
+                target: import.target,
+            }))
+    }
+
+    /// Whether an instruction starts at `va`. Equivalent to a batch of one
+    /// address.
+    pub fn decoded_at(
+        &self,
+        cache: &mut FlowCache,
+        budget: &mut CfgBudget<'_>,
+        va: Va,
+    ) -> std::result::Result<DecodedAt, CfgError> {
+        self.decoded_at_many(cache, budget, &[va])?
+            .pop()
+            .ok_or(CfgError::Internal("missing answer"))
+    }
+
+    /// Answers `decoded_at` for every address of `vas`, in the same order.
+    /// Each answer equals the answer of a query of that address alone, except
+    /// that a quota may stop the work at a different point and turn other
+    /// addresses into `Budget`. Each distinct candidate flow is fetched once
+    /// and each block is decoded once per flow for all the addresses it
+    /// covers.
+    ///
+    /// The answers belong to the caller. Their memory and the placement of
+    /// every address are charged to the parent budget before any other work,
+    /// and when they do not fit the batch fails with
+    /// `CfgError::Exhausted(ParentMemory)` or `Exhausted(ParentWork)` without
+    /// answering. Past that point quotas never fail the batch. When its
+    /// working memory or its sorting work does not fit, every code address is
+    /// answered `Budget` and every other address `NotCode`.
+    pub fn decoded_at_many(
+        &self,
+        cache: &mut FlowCache,
+        budget: &mut CfgBudget<'_>,
+        vas: &[Va],
+    ) -> std::result::Result<Vec<DecodedAt>, CfgError> {
+        self.answer_many(cache, budget, vas, decide, |place, resource| {
+            if place.is_backed_code() {
+                DecodedAt::Budget(Exhaustion::Cfg(resource))
+            } else {
+                DecodedAt::NotCode(place)
+            }
+        })
+    }
+
+    /// The function that holds `va`. Equivalent to a batch of one address.
+    pub fn owner_of(
+        &self,
+        cache: &mut FlowCache,
+        budget: &mut CfgBudget<'_>,
+        va: Va,
+    ) -> std::result::Result<Owner, CfgError> {
+        self.owner_of_many(cache, budget, &[va])?
+            .pop()
+            .ok_or(CfgError::Internal("missing answer"))
+    }
+
+    /// Answers `owner_of` for every address of `vas`, in the same order, with
+    /// the batch behavior of `decoded_at_many`.
+    pub fn owner_of_many(
+        &self,
+        cache: &mut FlowCache,
+        budget: &mut CfgBudget<'_>,
+        vas: &[Va],
+    ) -> std::result::Result<Vec<Owner>, CfgError> {
+        self.answer_many(cache, budget, vas, decide_owner, |place, resource| {
+            if place.is_backed_code() {
+                Owner::Budget(Exhaustion::Cfg(resource))
+            } else {
+                Owner::NotCode(place)
+            }
+        })
+    }
+
+    /// The place, owner and surrounding exports of `va`.
+    pub fn describe(
+        &self,
+        cache: &mut FlowCache,
+        budget: &mut CfgBudget<'_>,
+        va: Va,
+    ) -> std::result::Result<Description<'a>, CfgError> {
+        let owner = self.owner_of(cache, budget, va)?;
+        Ok(Description {
+            place: self.place(va),
+            owner,
+            exports: self.exports_around(va),
+        })
+    }
+
+    /// Candidate start positions of a code address, nearest first.
+    fn candidates(&self, va: Va, section: usize) -> ([u32; MAX_CANDIDATES], u8) {
+        let starts = self.index.starts();
+        let span = u64::from(FlowOptions::LOCATE.max_span);
+        let section_start = self
+            .image
+            .sections()
+            .get(section)
+            .and_then(|section| self.image.rva_to_va(section.rva))
+            .unwrap_or(va);
+        let mut positions = [0u32; MAX_CANDIDATES];
+        let mut count = 0u8;
+        let end = starts.partition_point(|start| start.va <= va);
+        for position in (0..end).rev().take(MAX_CANDIDATES) {
+            let start = starts[position].va;
+            if start < section_start || va.0 - start.0 >= span {
+                break;
+            }
+            positions[usize::from(count)] = position as u32;
+            count += 1;
+        }
+        (positions, count)
+    }
+
+    /// Charges the answers to the parent, reserves the working memory of the
+    /// batch, observes every address and answers each one while the
+    /// reservations hold. Memory per requested address covers only its order
+    /// and slot. Planning memory is reserved per distinct address, so a batch
+    /// of repeated addresses plans each one once. Every working buffer is dropped before the
+    /// reservation is released. When the reservation or the sorting work does
+    /// not fit, each address is answered from its place alone, with the
+    /// placement work already paid.
+    fn answer_many<T>(
+        &self,
+        cache: &mut FlowCache,
+        budget: &mut CfgBudget<'_>,
+        vas: &[Va],
+        decide: fn(&Planned) -> T,
+        refused: impl Fn(Place, CfgResource) -> T,
+    ) -> std::result::Result<Vec<T>, CfgError> {
+        let charges = BatchCharges::of::<T>(vas.len());
+        let parent = budget.parent_mut();
+        parent
+            .work(charges.place_work)
+            .map_err(|_| CfgError::Exhausted(CfgResource::ParentWork))?;
+        parent
+            .reserve(charges.answer_bytes)
+            .map_err(|_| CfgError::Exhausted(CfgResource::ParentMemory))?;
+        let mut answers = Vec::new();
+        answers
+            .try_reserve_exact(vas.len())
+            .map_err(|_| CfgError::Internal("location answers could not be allocated"))?;
+        let refuse = |answers: &mut Vec<T>, resource| {
+            answers.clear();
+            answers.extend(vas.iter().map(|&va| refused(self.place(va), resource)));
+        };
+        if let Err(stop) = budget.reserve_temp(charges.working_bytes) {
+            refuse(&mut answers, stop.resource());
+            return Ok(answers);
+        }
+        let mut distinct_bytes = 0;
+        let result = self
+            .observe_reserved(cache, budget, vas, &mut distinct_bytes)
+            .map(|(planned, slots)| {
+                answers.extend(slots.iter().map(|&slot| decide(&planned[slot as usize])));
+            });
+        budget.release_temp(charges.working_bytes.saturating_add(distinct_bytes));
+        match result {
+            Ok(()) => Ok(answers),
+            Err(CfgError::Exhausted(resource)) => {
+                refuse(&mut answers, resource);
+                Ok(answers)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Plans and observes every distinct address of `vas`. The planning
+    /// memory it reserves is added to `distinct_bytes`, which the caller
+    /// releases with the rest of the batch.
+    fn observe_reserved(
+        &self,
+        cache: &mut FlowCache,
+        budget: &mut CfgBudget<'_>,
+        vas: &[Va],
+        distinct_bytes: &mut u64,
+    ) -> std::result::Result<(Vec<Planned>, Vec<u32>), CfgError> {
+        let Ok(len) = u32::try_from(vas.len()) else {
+            return Err(CfgError::Exhausted(CfgResource::TempMemory));
+        };
+        // Without the sorting work, every address is answered from its place.
+        budget.charge_work(sort_work(vas.len()), WorkKind::Query)?;
+        // Unstable sorts work in place, so the reservation covers them. The
+        // order among equal addresses does not matter, since they share one
+        // planned entry.
+        let mut order: Vec<u32> = (0..len).collect();
+        order.sort_unstable_by_key(|&at| vas[at as usize].0);
+        let addresses = usize::from(!order.is_empty())
+            + order
+                .windows(2)
+                .filter(|pair| vas[pair[0] as usize] != vas[pair[1] as usize])
+                .count();
+        let bytes = BatchCharges::distinct_bytes(addresses);
+        budget.reserve_temp(bytes)?;
+        *distinct_bytes = bytes;
+        let mut planned: Vec<Planned> = Vec::with_capacity(addresses);
+        let mut slots = vec![0u32; vas.len()];
+        for &at in &order {
+            let at = at as usize;
+            let va = vas[at];
+            if planned.last().is_none_or(|last| last.va != va) {
+                planned.push(Planned {
+                    va,
+                    place: Place::OutsideImage,
+                    refused: None,
+                    count: 0,
+                    seen: [unseen(); MAX_CANDIDATES],
+                });
+            }
+            slots[at] = (planned.len() - 1) as u32;
+        }
+
+        // Places and candidates, in ascending address order. The candidate
+        // windows of ascending addresses never move back, so positions above
+        // the highest one seen so far are the new distinct flows. An address
+        // whose new flows do not fit under the ceiling is refused, and a later
+        // address that needs fewer new flows, or none, still goes ahead.
+        let mut distinct = 0usize;
+        let mut highest: Option<u32> = None;
+        drop(order);
+        let mut members: Vec<Member> = Vec::with_capacity(addresses * MAX_CANDIDATES);
+        for (number, item) in planned.iter_mut().enumerate() {
+            item.place = self.place(item.va);
+            if !item.place.is_backed_code() {
+                continue;
+            }
+            if let Err(stop) = budget.charge_work(PLAN_WORK, WorkKind::Query) {
+                item.refused = Some(Exhaustion::Cfg(stop.resource()));
+                continue;
+            }
+            let Place::Code { section, .. } = item.place else {
+                continue;
+            };
+            let (positions, count) = self.candidates(item.va, section);
+            let new = positions[..usize::from(count)]
+                .iter()
+                .filter(|&&position| highest.is_none_or(|highest| position > highest))
+                .count();
+            if distinct + new > MAX_BATCH_FLOWS {
+                item.refused = Some(Exhaustion::BatchFlows);
+                continue;
+            }
+            distinct += new;
+            item.count = count;
+            for (slot, &position) in positions[..usize::from(count)].iter().enumerate() {
+                highest = Some(highest.map_or(position, |highest| highest.max(position)));
+                item.seen[slot].start = self.index.starts()[position as usize];
+                members.push(Member {
+                    position,
+                    planned: number as u32,
+                    slot: slot as u8,
+                });
+            }
+        }
+        // Each address has distinct candidate positions, so the key is unique.
+        budget.charge_work(sort_work(members.len()), WorkKind::Query)?;
+        members.sort_unstable_by_key(|member| (member.position, member.planned));
+
+        let mut offsets: Vec<u32> = Vec::with_capacity(addresses);
+        let mut group = 0usize;
+        while group < members.len() {
+            let position = members[group].position;
+            let end = group
+                + members[group..]
+                    .iter()
+                    .take_while(|member| member.position == position)
+                    .count();
+            self.observe_flow(
+                cache,
+                budget,
+                &mut planned,
+                &members[group..end],
+                &mut offsets,
+            )?;
+            group = end;
+        }
+        if planned.iter().any(|item| {
+            item.refused.is_none() && item.seen().iter().any(|seen| seen.fact == Fact::Pending)
+        }) {
+            return Err(CfgError::Internal("location left an address unanswered"));
+        }
+        Ok((planned, slots))
+    }
+
+    /// Fetches the flow of one candidate start and records what it says
+    /// about every address of `members`, which are in ascending address order.
+    fn observe_flow(
+        &self,
+        cache: &mut FlowCache,
+        budget: &mut CfgBudget<'_>,
+        planned: &mut [Planned],
+        members: &[Member],
+        offsets: &mut Vec<u32>,
+    ) -> std::result::Result<(), CfgError> {
+        let start = self.index.starts()[members[0].position as usize];
+        let flow = cache.get(
+            self.image,
+            self.index,
+            self.imports,
+            start.va,
+            FlowOptions::LOCATE,
+            budget,
+        )?;
+        let via = Via {
+            flow: flow.key,
+            evidence: start.evidence,
+            status: flow.status,
+            exhaustive: flow.exhaustive(),
+        };
+        let record = |planned: &mut [Planned], member: &Member, reliability, fact| {
+            let seen = &mut planned[member.planned as usize].seen[usize::from(member.slot)];
+            seen.via = Some(via);
+            seen.reliability = reliability;
+            seen.fact = fact;
+        };
+        let work = (flow.unresolved.len() as u64)
+            .saturating_add((members.len() as u64).saturating_mul(MEMBER_WORK));
+        let reliability = match budget
+            .charge_work(work, WorkKind::Query)
+            .map_err(|stop| stop.resource())
+            .and_then(|()| flow_reliability(flow, start.evidence))
+        {
+            Ok(reliability) => reliability,
+            Err(resource) => {
+                for member in members {
+                    record(
+                        planned,
+                        member,
+                        Reliability::Unreliable,
+                        Fact::Exhausted(resource),
+                    );
+                }
+                return Ok(());
+            }
+        };
+        let base = self.image.image_base().0;
+        let mut at = 0usize;
+        while at < members.len() {
+            let va = planned[members[at].planned as usize].va;
+            let Some(block) = flow.block_at(Rva((va.0 - base) as u32)).copied() else {
+                record(planned, &members[at], reliability, Fact::NotCovered);
+                at += 1;
+                continue;
+            };
+            let end = at
+                + members[at..]
+                    .iter()
+                    .take_while(|member| {
+                        let va = planned[member.planned as usize].va;
+                        block_covers(&block, (va.0 - base) as u32)
+                    })
+                    .count();
+            offsets.clear();
+            offsets.extend(members[at..end].iter().map(|member| {
+                (planned[member.planned as usize].va.0 - base) as u32 - block.start_rva
+            }));
+            let walk = budget.locate_in_block(
+                self.image,
+                &block,
+                offsets,
+                RedecodeKind::Boundary,
+                |index, found| {
+                    let coverage = match found {
+                        InstructionAt::Start { len } => Some(Coverage::Start { len }),
+                        InstructionAt::Inside { start, len } => {
+                            Some(Coverage::Inside { start, len })
+                        }
+                        InstructionAt::NotInBlock => None,
+                    };
+                    let fact = coverage.map_or(Fact::NotCovered, Fact::Covered);
+                    record(planned, &members[at + index], reliability, fact);
+                },
+            );
+            match walk {
+                Ok(_) => {}
+                Err(CfgError::Exhausted(resource)) => {
+                    for member in &members[at..end] {
+                        record(planned, member, reliability, Fact::Exhausted(resource));
+                    }
+                }
+                Err(error) => return Err(error),
+            }
+            at = end;
+        }
+        Ok(())
+    }
+}
+
+/// What a batch of `len` addresses charges before any flow. Overflowing
+/// products saturate, so they exceed every quota instead of wrapping.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct BatchCharges {
+    /// The answers, charged to the parent memory and kept by the caller.
+    answer_bytes: u64,
+    /// Two placements per address, charged to the parent work.
+    place_work: u64,
+    /// The order and the slot of each address, reserved as temporary
+    /// memory.
+    working_bytes: u64,
+}
+
+impl BatchCharges {
+    fn of<T>(len: usize) -> Self {
+        let len = len as u64;
+        Self {
+            answer_bytes: len.saturating_mul(size_of::<T>() as u64),
+            place_work: len.saturating_mul(2 * PLACE_WORK),
+            working_bytes: len.saturating_mul(2 * size_of::<u32>() as u64),
+        }
+    }
+
+    /// The planned entry, the candidates and the block offset of each
+    /// distinct address, reserved as temporary memory once the batch is
+    /// sorted.
+    fn distinct_bytes(distinct: usize) -> u64 {
+        let each = size_of::<Planned>() + MAX_CANDIDATES * size_of::<Member>() + size_of::<u32>();
+        (distinct as u64).saturating_mul(each as u64)
+    }
+}
+
+/// Comparisons of an unstable sort of `entries` keys.
+fn sort_work(entries: usize) -> u64 {
+    let levels = u64::from(entries.max(1).ilog2() + 1);
+    (entries as u64).saturating_mul(levels)
+}
+
+fn block_covers(block: &BasicBlock, rva: u32) -> bool {
+    rva >= block.start_rva && rva - block.start_rva < u32::from(block.len)
+}
+
+/// Quotas whose state depends on the work done before a flow was built.
+fn shared_quota(resource: CfgResource) -> bool {
+    match resource {
+        CfgResource::SessionWork
+        | CfgResource::ParentWork
+        | CfgResource::ParentMemory
+        | CfgResource::TempMemory
+        | CfgResource::RetainedMemory
+        | CfgResource::LiveMemory
+        | CfgResource::Redecode => true,
+        CfgResource::FlowWork
+        | CfgResource::Instructions
+        | CfgResource::Blocks
+        | CfgResource::Edges
+        | CfgResource::Span
+        | CfgResource::SingleFlow
+        | CfgResource::RecoveryRounds
+        | CfgResource::ExceptionDepth => false,
+    }
+}
+
+/// Whether the boundaries of `flow` can answer alone, or the shared quota
+/// that stopped it.
+fn flow_reliability(
+    flow: &Flow,
+    evidence: StartEvidence,
+) -> std::result::Result<Reliability, CfgResource> {
+    let own_quota = match flow.status {
+        FlowStatus::Complete | FlowStatus::Partial(PartialReason::UnresolvedTarget) => false,
+        FlowStatus::Partial(PartialReason::Resource(resource)) if shared_quota(resource) => {
+            return Err(resource);
+        }
+        FlowStatus::Partial(PartialReason::Resource(_)) => true,
+        FlowStatus::Partial(
+            PartialReason::InvalidInstruction
+            | PartialReason::StructuralConflict
+            | PartialReason::CacheThrash,
+        )
+        | FlowStatus::Failed(_) => return Ok(Reliability::Unreliable),
+    };
+    // The status keeps only the first cause, so later structural causes are
+    // read from the references.
+    if flow.unresolved.iter().any(|edge| {
+        matches!(
+            edge.reason,
+            UnresolvedReason::InsideInstruction
+                | UnresolvedReason::Overlap
+                | UnresolvedReason::InvalidInstruction
+        )
+    }) {
+        return Ok(Reliability::Unreliable);
+    }
+    if own_quota && Strength::of(evidence) != Strength::Strong {
+        return Ok(Reliability::Unreliable);
+    }
+    Ok(Reliability::Reliable)
+}
+
+/// Observations of the candidates that cover the address, nearest first.
+fn covering(planned: &Planned) -> impl Iterator<Item = (Observation, Reliability)> + '_ {
+    planned
+        .seen()
+        .iter()
+        .filter_map(|seen| match (seen.fact, seen.via) {
+            (Fact::Covered(coverage), Some(via)) => {
+                Some((Observation { via, coverage }, seen.reliability))
+            }
+            _ => None,
+        })
+}
+
+/// The answer that applies before any flow is read, when the address is not
+/// code, was refused, or one of its candidates was stopped by a quota.
+fn settled(planned: &Planned) -> Option<std::result::Result<Place, Exhaustion>> {
+    if !planned.place.is_backed_code() {
+        return Some(Ok(planned.place));
+    }
+    if let Some(exhaustion) = planned.refused {
+        return Some(Err(exhaustion));
+    }
+    planned.seen().iter().find_map(|seen| match seen.fact {
+        Fact::Exhausted(resource) => Some(Err(Exhaustion::Cfg(resource))),
+        _ => None,
+    })
+}
+
+/// The first observation and the first later one that differs from it.
+fn disagreement(
+    mut observations: impl Iterator<Item = Observation>,
+) -> Option<(Observation, Observation)> {
+    let first = observations.next()?;
+    observations
+        .find(|other| other.coverage != first.coverage)
+        .map(|second| (first, second))
+}
+
+fn decide(planned: &Planned) -> DecodedAt {
+    match settled(planned) {
+        Some(Ok(place)) => return DecodedAt::NotCode(place),
+        Some(Err(exhaustion)) => return DecodedAt::Budget(exhaustion),
+        None => {}
+    }
+    if let Some((first, second)) = disagreement(covering(planned).map(|(seen, _)| seen)) {
+        return DecodedAt::Conflict { first, second };
+    }
+    if let Some((seen, _)) =
+        covering(planned).find(|&(_, reliability)| reliability == Reliability::Reliable)
+    {
+        return match seen.coverage {
+            Coverage::Start { len } => DecodedAt::Start { len, via: seen.via },
+            Coverage::Inside { start, len } => DecodedAt::Inside {
+                start,
+                len,
+                via: seen.via,
+            },
+        };
+    }
+    if let Some((seen, _)) = covering(planned).next() {
+        return DecodedAt::Insufficient(seen);
+    }
+    let seen = planned.seen();
+    if let Some(nearest) = seen.first().and_then(|seen| seen.via)
+        && seen.iter().all(|seen| {
+            seen.reliability == Reliability::Reliable && seen.via.is_some_and(|via| via.exhaustive)
+        })
+    {
+        return DecodedAt::Absent { via: nearest };
+    }
+    DecodedAt::NotRecovered {
+        candidates: planned.count,
+    }
+}
+
+fn decide_owner(planned: &Planned) -> Owner {
+    match settled(planned) {
+        Some(Ok(place)) => return Owner::NotCode(place),
+        Some(Err(exhaustion)) => return Owner::Budget(exhaustion),
+        None => {}
+    }
+    let reliable = || {
+        covering(planned)
+            .filter(|&(_, reliability)| reliability == Reliability::Reliable)
+            .map(|(seen, _)| seen)
+    };
+    // A weaker start never wins over a stronger one that covers the address,
+    // even when the stronger flow is not reliable enough to answer alone.
+    let strongest = covering(planned)
+        .map(|(seen, _)| Strength::of(seen.via.evidence))
+        .max();
+    let strength = reliable().map(|seen| Strength::of(seen.via.evidence)).max();
+    if let Some(top) = strongest
+        && strength.is_none_or(|strength| strength < top)
+        && let Some((seen, _)) =
+            covering(planned).find(|(seen, _)| Strength::of(seen.via.evidence) == top)
+    {
+        return Owner::Insufficient(seen);
+    }
+    if let Some(strength) = strength {
+        let winners = || reliable().filter(move |seen| Strength::of(seen.via.evidence) == strength);
+        if let Some((first, second)) = disagreement(winners()) {
+            return Owner::Ambiguous { first, second };
+        }
+        if let Some(seen) = winners().next() {
+            return Owner::Verified { via: seen.via };
+        }
+    }
+    if let Some((seen, _)) = covering(planned).next() {
+        return Owner::Insufficient(seen);
+    }
+    Owner::NotRecovered {
+        nearest: planned.seen().first().map(|seen| seen.start),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ImageId;
+
+    fn evidence(bits: u8) -> StartEvidence {
+        let mut evidence = StartEvidence::empty();
+        evidence.insert(bits);
+        evidence
+    }
+
+    fn via(start: u64, bits: u8, status: FlowStatus, exhaustive: bool) -> Via {
+        Via {
+            flow: FlowKey {
+                image_id: ImageId::of(b"locate"),
+                start: Va(start),
+                options: FlowOptions::LOCATE,
+            },
+            evidence: evidence(bits),
+            status,
+            exhaustive,
+        }
+    }
+
+    fn planned(seen: &[(Via, Reliability, Fact)]) -> Planned {
+        let empty = Seen {
+            start: FunctionStart {
+                va: Va(0),
+                evidence: StartEvidence::empty(),
+                boundary: false,
+            },
+            via: None,
+            reliability: Reliability::Unreliable,
+            fact: Fact::Pending,
+        };
+        let mut item = Planned {
+            va: Va(0x40_1010),
+            place: Place::Code {
+                section: 0,
+                name: *b".text\0\0\0",
+                backed: true,
+            },
+            refused: None,
+            count: seen.len() as u8,
+            seen: [empty; MAX_CANDIDATES],
+        };
+        for (slot, &(via, reliability, fact)) in seen.iter().enumerate() {
+            item.seen[slot] = Seen {
+                start: FunctionStart {
+                    va: via.flow.start,
+                    evidence: via.evidence,
+                    boundary: true,
+                },
+                via: Some(via),
+                reliability,
+                fact,
+            };
+        }
+        item
+    }
+
+    const START: Fact = Fact::Covered(Coverage::Start { len: 2 });
+    const INSIDE: Fact = Fact::Covered(Coverage::Inside {
+        start: Va(0x40_100e),
+        len: 5,
+    });
+
+    #[test]
+    fn batch_charges_grow_with_the_batch_and_saturate() {
+        let one = BatchCharges::of::<DecodedAt>(1);
+        assert_eq!(one.answer_bytes, size_of::<DecodedAt>() as u64);
+        assert_eq!(one.place_work, 2 * PLACE_WORK);
+        assert_eq!(one.working_bytes, 8);
+        assert!(
+            BatchCharges::distinct_bytes(1)
+                >= (size_of::<Planned>() + 4 * size_of::<Member>()) as u64
+        );
+        let many = BatchCharges::of::<Owner>(1000);
+        assert_eq!(many.answer_bytes, 1000 * size_of::<Owner>() as u64);
+        assert_eq!(many.working_bytes, 1000 * one.working_bytes);
+        if usize::BITS == 64 {
+            let huge = BatchCharges::of::<Owner>(usize::MAX);
+            assert_eq!(huge.answer_bytes, u64::MAX);
+            assert_eq!(huge.place_work, u64::MAX);
+            assert_eq!(huge.working_bytes, u64::MAX);
+        }
+        assert_eq!(BatchCharges::of::<DecodedAt>(0).answer_bytes, 0);
+        assert_eq!(sort_work(0), 0);
+        assert_eq!(sort_work(1), 1);
+        assert_eq!(sort_work(1024), 1024 * 11);
+        if usize::BITS == 64 {
+            assert_eq!(sort_work(usize::MAX), u64::MAX);
+        }
+    }
+
+    #[test]
+    fn absent_needs_every_candidate_reliable_and_exhaustive() {
+        use Reliability::*;
+        let exhaustive = via(0x40_1000, StartEvidence::EXPORT, FlowStatus::Complete, true);
+        let not = via(
+            0x40_0f00,
+            StartEvidence::EXPORT,
+            FlowStatus::Complete,
+            false,
+        );
+        assert_eq!(
+            decide(&planned(&[(exhaustive, Reliable, Fact::NotCovered)])),
+            DecodedAt::Absent { via: exhaustive }
+        );
+        assert_eq!(
+            decide(&planned(&[
+                (exhaustive, Reliable, Fact::NotCovered),
+                (not, Reliable, Fact::NotCovered)
+            ])),
+            DecodedAt::NotRecovered { candidates: 2 }
+        );
+        assert_eq!(
+            decide(&planned(&[(exhaustive, Unreliable, Fact::NotCovered)])),
+            DecodedAt::NotRecovered { candidates: 1 }
+        );
+        assert_eq!(
+            decide(&planned(&[])),
+            DecodedAt::NotRecovered { candidates: 0 }
+        );
+    }
+
+    #[test]
+    fn exhausted_candidate_hides_every_other_answer() {
+        use Reliability::*;
+        let strong = via(
+            0x40_1000,
+            StartEvidence::EXPORT,
+            FlowStatus::Complete,
+            false,
+        );
+        let weak = via(
+            0x40_0f00,
+            StartEvidence::PROLOGUE,
+            FlowStatus::Complete,
+            false,
+        );
+        let item = planned(&[
+            (strong, Reliable, START),
+            (weak, Unreliable, Fact::Exhausted(CfgResource::ParentWork)),
+        ]);
+        assert_eq!(
+            decide(&item),
+            DecodedAt::Budget(Exhaustion::Cfg(CfgResource::ParentWork))
+        );
+        assert_eq!(
+            decide_owner(&item),
+            Owner::Budget(Exhaustion::Cfg(CfgResource::ParentWork))
+        );
+    }
+
+    #[test]
+    fn unreliable_flows_never_answer_alone_but_can_conflict() {
+        use Reliability::*;
+        let conflict = FlowStatus::Partial(PartialReason::StructuralConflict);
+        let shaky = via(0x40_1008, StartEvidence::DIRECT_CALL, conflict, false);
+        let solid = via(
+            0x40_1000,
+            StartEvidence::PROLOGUE,
+            FlowStatus::Complete,
+            false,
+        );
+        let alone = planned(&[(shaky, Unreliable, START)]);
+        assert_eq!(
+            decide(&alone),
+            DecodedAt::Insufficient(Observation {
+                via: shaky,
+                coverage: Coverage::Start { len: 2 }
+            })
+        );
+        assert!(matches!(decide_owner(&alone), Owner::Insufficient(_)));
+        let disputed = planned(&[(shaky, Unreliable, START), (solid, Reliable, INSIDE)]);
+        assert!(matches!(decide(&disputed), DecodedAt::Conflict { .. }));
+        // The owner rests on reliable flows only.
+        assert_eq!(decide_owner(&disputed), Owner::Verified { via: solid });
+        let agreed = planned(&[(shaky, Unreliable, INSIDE), (solid, Reliable, INSIDE)]);
+        assert!(matches!(decide(&agreed), DecodedAt::Inside { via, .. } if via == solid));
+    }
+
+    #[test]
+    fn stronger_owner_wins_before_distance_and_equals_disagree() {
+        use Reliability::*;
+        let weak = via(
+            0x40_1008,
+            StartEvidence::PROLOGUE,
+            FlowStatus::Complete,
+            false,
+        );
+        let medium = via(
+            0x40_1004,
+            StartEvidence::VMT_SLOT,
+            FlowStatus::Complete,
+            false,
+        );
+        let strong = via(
+            0x40_1000,
+            StartEvidence::EXPORT,
+            FlowStatus::Complete,
+            false,
+        );
+        let other = via(
+            0x40_0f00,
+            StartEvidence::EXPORT,
+            FlowStatus::Complete,
+            false,
+        );
+        let item = planned(&[
+            (weak, Reliable, START),
+            (medium, Reliable, INSIDE),
+            (strong, Reliable, INSIDE),
+        ]);
+        assert_eq!(decide_owner(&item), Owner::Verified { via: strong });
+        assert!(matches!(decide(&item), DecodedAt::Conflict { .. }));
+        let tie = planned(&[(strong, Reliable, START), (other, Reliable, INSIDE)]);
+        assert!(
+            matches!(decide_owner(&tie), Owner::Ambiguous { first, .. } if first.via == strong)
+        );
+        let same = planned(&[(strong, Reliable, INSIDE), (other, Reliable, INSIDE)]);
+        assert_eq!(decide_owner(&same), Owner::Verified { via: strong });
+        // A stronger covering flow that is not reliable keeps a weaker
+        // reliable one from owning the address.
+        let shaky = via(
+            0x40_0f00,
+            StartEvidence::EXPORT,
+            FlowStatus::Partial(PartialReason::StructuralConflict),
+            false,
+        );
+        let item = planned(&[(weak, Reliable, START), (shaky, Unreliable, INSIDE)]);
+        assert_eq!(
+            decide_owner(&item),
+            Owner::Insufficient(Observation {
+                via: shaky,
+                coverage: Coverage::Inside {
+                    start: Va(0x40_100e),
+                    len: 5,
+                },
+            })
+        );
+        let item = planned(&[(weak, Reliable, START), (medium, Unreliable, START)]);
+        assert!(matches!(decide_owner(&item), Owner::Insufficient(seen) if seen.via == medium));
+    }
+
+    #[test]
+    fn own_quota_counts_only_with_strong_metadata_and_shared_quota_is_budget() {
+        let mut flow = Flow::empty(
+            FlowKey {
+                image_id: ImageId::of(b"locate"),
+                start: Va(0x40_1000),
+                options: FlowOptions::LOCATE,
+            },
+            FlowStatus::Partial(PartialReason::Resource(CfgResource::Instructions)),
+        );
+        let strong = evidence(StartEvidence::EXPORT);
+        let medium = evidence(StartEvidence::EXPORT_UNKNOWN);
+        assert_eq!(flow_reliability(&flow, strong), Ok(Reliability::Reliable));
+        assert_eq!(flow_reliability(&flow, medium), Ok(Reliability::Unreliable));
+        flow.status = FlowStatus::Partial(PartialReason::Resource(CfgResource::LiveMemory));
+        assert_eq!(
+            flow_reliability(&flow, strong),
+            Err(CfgResource::LiveMemory)
+        );
+        flow.status = FlowStatus::Partial(PartialReason::UnresolvedTarget);
+        assert_eq!(flow_reliability(&flow, medium), Ok(Reliability::Reliable));
+        // A later structural cause hides behind the first status.
+        flow.unresolved.push(crate::cfg::UnresolvedEdge {
+            site_rva: 0x1000,
+            target_rva: 0x1003,
+            target_known: true,
+            reason: UnresolvedReason::InsideInstruction,
+        });
+        assert_eq!(flow_reliability(&flow, strong), Ok(Reliability::Unreliable));
+    }
+}
