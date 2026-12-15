@@ -53,7 +53,7 @@ use std::mem::size_of;
 use crate::cfg::{
     BLOCK_NORETURN_CALL, BasicBlock, CfgBudget, CfgError, CfgResource, DataKind, ExceptionFrame,
     FRAME_CONT_UNREACHED, Flow, FlowCache, FlowKey, FlowOptions, FlowStatus, InstructionAt,
-    PartialReason, RedecodeKind, UnresolvedReason, WorkKind,
+    PartialReason, RedecodeKind, UnresolvedReason, WorkKind, search_work,
 };
 use crate::code_index::{CodeIndex, ExportFunction, FunctionStart, StartEvidence};
 use crate::rtti::ClassEntry;
@@ -1052,10 +1052,12 @@ fn block_covers(block: &BasicBlock, rva: u32) -> bool {
     rva >= block.start_rva && rva - block.start_rva < u32::from(block.len)
 }
 
-/// Work of `outside_blocks`, one binary search over the data ranges and the
-/// blocks and one pass over the exception frames.
+/// Work of `outside_blocks`, one binary search over the data ranges, one over
+/// the blocks and one pass over the exception frames.
 fn outside_work(flow: &Flow) -> u64 {
-    MEMBER_WORK.saturating_add(flow.exception_frames.len() as u64)
+    search_work(flow.data_ranges.len())
+        .saturating_add(search_work(flow.block_starts().len()))
+        .saturating_add(flow.exception_frames.len() as u64)
 }
 
 /// What `flow` says about an address that no block of it covers.

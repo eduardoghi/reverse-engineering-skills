@@ -2392,6 +2392,9 @@ struct Sizes {
     unresolved: usize,
     calls: usize,
     exhaustive_work: u64,
+    ranges: usize,
+    blocks: usize,
+    frames: usize,
 }
 
 /// One single query.
@@ -2454,6 +2457,9 @@ fn single_queries(
         unresolved: flow.unresolved.len(),
         calls: flow.calls.len(),
         exhaustive_work: flow.exhaustive_work(),
+        ranges: flow.data_ranges.len(),
+        blocks: flow.block_starts().len(),
+        frames: flow.exception_frames.len(),
     };
     (queries, misses, sizes)
 }
@@ -2540,4 +2546,52 @@ fn exhaustiveness_short_of_work_answers_budget() {
     let enough = all(Some(used));
     assert_eq!(enough.last().unwrap().answer, queries[1].answer);
     assert_eq!(enough.last().unwrap().session_work, warm);
+}
+
+#[test]
+fn an_address_outside_the_blocks_is_charged_by_the_ranges_blocks_and_frames() {
+    let mut seen = Vec::new();
+    for (cases, framed) in [(1u32, false), (8, false), (64, false), (8, true)] {
+        let mut code = Code::new(Mode::Signature);
+        let mut pc = TEXT_RVA;
+        if framed {
+            let layout = except(&mut code, pc, Rtl::HandleAnyException, nop, nop);
+            pc = layout.cont;
+        }
+        for _ in 0..cases {
+            pc = case(&mut code, pc);
+        }
+        // The `ret` is covered, the address after it is not.
+        let inside = pc;
+        let gap = code.at(pc, &[0xc3]);
+        code.call(0x1f00, TEXT_RVA);
+        let data = image(&code, None);
+        let (queries, _, sizes) = single_queries(&data, TEXT_RVA, &[inside, inside, gap], None);
+        assert!(
+            matches!(queries[1].answer, DecodedAt::Start { .. }),
+            "{:?}",
+            queries[1].answer
+        );
+        assert!(
+            matches!(queries[2].answer, DecodedAt::Absent { .. }),
+            "{:?}",
+            queries[2].answer
+        );
+        assert_eq!(sizes.ranges, cases as usize);
+        assert_eq!(sizes.frames, usize::from(framed));
+        // Both queries find the flow in the cache and pay the same for it.
+        // The block walk of the covered address is not query work, so the
+        // difference is the search outside the blocks.
+        let outside = search(sizes.ranges) + search(sizes.blocks) + sizes.frames as u64;
+        assert_eq!(
+            queries[2].query_work - queries[1].query_work,
+            outside,
+            "{sizes:?}"
+        );
+        seen.push(outside);
+    }
+    assert!(
+        seen[0] < seen[1] && seen[1] < seen[2] && seen[1] < seen[3],
+        "{seen:?}"
+    );
 }

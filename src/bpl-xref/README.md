@@ -961,20 +961,25 @@ cargo run --release --example locate_probe -- bench FILE ADDRESSES
 cargo run --release --example locate_probe -- session FILE ADDRESSES
 ```
 
-The cost of a location query is the construction of its candidate flows, not
-the re-decoding. On the Inno Setup 6.4.3 compiler DLL, with enlarged limits,
-250 random code addresses cost 11.3 M work units and 735 flow builds as one
-batch, against 21.6 M and 884 builds as single queries sharing one cache, with
-the same 1 321 re-decoded instructions. Recovering handlers and jump tables
-raised these from 10.3 M and 14.1 M. With the default limits, single queries of
-1 000 addresses in one session answer `Budget` for 884 of them. In one session
-of single queries with the default limits, the parent memory refuses the
-answers after 729 of 1 009 addresses of Inno Setup 5.5.8 and 780 of 1 012 of
-ISCC 7.1.1, where the profile without structures answered all of them. A
-candidate start that falls in data inside the code section can cost millions
-of units by itself (one flow of that DLL costs 6.6 M), so a consumer that
-locates many addresses must split them over sessions, as for full sweeps. With
-every candidate flow already in the cache, a single query costs 64 work units
-per re-decoded instruction plus 66 to 160 units for the plan and the cache
-lookups (194 to 2 690 units in all on the synthetic image of the tests) and 632
-cumulative bytes of the parent budget for its working memory and answer.
+The cost of a location query is the construction of its candidate flows, not the
+re-decoding. On the Inno Setup 6.4.3 compiler DLL, with enlarged limits, 250
+random code addresses cost 11.3 M work units and 735 flow builds as one batch,
+against 21.6 M and 884 builds as single queries sharing one cache, with the same
+1 321 re-decoded instructions. Recovering handlers and jump tables raised these
+from 10.3 M and 14.1 M. With the default limits, single queries of 1 000
+addresses in one session answer `Budget` for 884 of them. In one session of
+single queries with the default limits, the parent memory refuses the answers
+after 729 of 1 009 addresses of Inno Setup 5.5.8 and 780 of 1 012 of ISCC 7.1.1,
+where the profile without structures answered all of them. A candidate start
+that falls in data inside the code section can cost millions of units by itself
+(one flow of that DLL costs 6.6 M), so a consumer that locates many addresses
+must split them over sessions, as for full sweeps. With every candidate flow
+already in the cache, a single query costs 64 work units per re-decoded
+instruction plus 66 to 160 units for the plan and the cache lookups (194 to
+2 690 units in all on the synthetic image of the tests) and 632 cumulative bytes
+of the parent budget for its working memory and answer. Each candidate flow also
+costs one unit per unresolved reference for its reliability and, before
+`Flow::exhaustive` runs, `Flow::exhaustive_work`, one binary search over its
+calls per unresolved reference. An address outside the blocks of a flow costs a
+binary search over its data ranges, one over its blocks and one unit per
+exception frame, charged before they run.
