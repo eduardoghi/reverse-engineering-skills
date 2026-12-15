@@ -941,3 +941,63 @@ fn bound_chain_holds_at_most_max_bound_chain_instructions() {
         vec![UnresolvedReason::JumpTableNoBound]
     );
 }
+
+#[test]
+fn chain_stopped_without_bound_evidence_has_no_bound() {
+    let reason = |prefix: &[u8]| {
+        let mut text = Text::new();
+        text.at(0x1000, prefix);
+        let jump = 0x1000 + prefix.len() as u32;
+        text.table_jump(jump, 0x85, jump + 7);
+        text.table(jump + 7, &[0x1080, 0x1081]);
+        text.at(0x1078, &[0xc3]);
+        text.at(0x1080, &[0xc3; 2]);
+        build(&image(&text, None), true).reasons()
+    };
+    let call = [0xe8, 0x73, 0x00, 0x00, 0x00];
+    // call; movzx eax, byte [ebx+4]
+    let mut loaded = call.to_vec();
+    loaded.extend_from_slice(&[0x0f, 0xb6, 0x43, 0x04]);
+    assert_eq!(reason(&loaded), vec![UnresolvedReason::JumpTableNoBound]);
+    // add eax, edx
+    assert_eq!(
+        reason(&[0x01, 0xd0]),
+        vec![UnresolvedReason::JumpTableNoBound]
+    );
+    // xor eax, eax; mov al, [esi+4]
+    assert_eq!(
+        reason(&[0x31, 0xc0, 0x8a, 0x46, 0x04]),
+        vec![UnresolvedReason::JumpTableNoBound]
+    );
+}
+
+#[test]
+fn chain_stopped_after_bound_evidence_is_ambiguous() {
+    let reason = |prefix: &[u8]| {
+        let mut text = Text::new();
+        text.at(0x1000, prefix);
+        let jump = 0x1000 + prefix.len() as u32;
+        text.table_jump(jump, 0x85, jump + 7);
+        text.table(jump + 7, &[0x1080, 0x1081]);
+        text.at(0x1078, &[0xc3]);
+        text.at(0x1080, &[0xc3; 2]);
+        build(&image(&text, None), true).reasons()
+    };
+    // cmp ebx, 3; call; movzx eax, byte [ebx+4]
+    assert_eq!(
+        reason(&[
+            0x83, 0xfb, 0x03, 0xe8, 0x70, 0x00, 0x00, 0x00, 0x0f, 0xb6, 0x43, 0x04
+        ]),
+        vec![UnresolvedReason::JumpTableAmbiguousBound]
+    );
+    // test eax, eax; add eax, edx
+    assert_eq!(
+        reason(&[0x85, 0xc0, 0x01, 0xd0]),
+        vec![UnresolvedReason::JumpTableAmbiguousBound]
+    );
+    // cmp eax, 0x20; jg +0; shr eax, 1
+    assert_eq!(
+        reason(&[0x83, 0xf8, 0x20, 0x7f, 0x00, 0xd1, 0xe8]),
+        vec![UnresolvedReason::JumpTableAmbiguousBound]
+    );
+}
