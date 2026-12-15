@@ -464,6 +464,16 @@ analysis) can stay in one session as far as memory goes. Work is still
 cumulative, so very large binaries may still need several sessions or a work
 policy of their own.
 
+Building every indexed start with `FlowOptions::LOCATE` in one session with
+the default limits completes 42 430 of 63 063 flows on private package A, 29 074
+of 29 173 on package B and 34 236 of 35 261 on package C, stopped by
+`SessionWork` (and `FlowWork` for a few flows of B). The CFG leaves 19.9, 19.6
+and 2.9 MB in the parent, its peak live memory, where every reservation used to
+leave 130.8, 88.7 and 29.7 MB after 12 980, 7 805 and 5 515 flows. The peak is
+dominated by the bytes held for finishing the largest flows (256 per decoded
+instruction), so it is above the real heap of construction, which stayed
+within 7 MB above the indexes. The heap peak and the RSS did not change.
+
 ### Cache
 
 `FlowKey` contains the full `ImageId`, the start VA and the complete
