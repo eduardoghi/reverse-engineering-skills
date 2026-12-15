@@ -339,13 +339,15 @@ pub struct Locator<'a> {
     index: &'a CodeIndex<'a>,
     /// Positions in `CodeIndex::exports` of the exports that may name code.
     neighbors: Vec<u32>,
+    /// Addresses whose exports are all classified as data, ascending.
+    data_exports: Vec<Va>,
 }
 
 impl<'a> Locator<'a> {
     /// Groups the indexes of one image. They must all come from `image`,
     /// otherwise `Error::Malformed("image identity mismatch")`. The list of
-    /// exports used by `exports_around` is derived once and charged to
-    /// `budget`.
+    /// exports used by `exports_around` and the addresses whose exports are
+    /// all data are derived once and charged to `budget`.
     pub fn new(
         image: &'a PeView<'a>,
         exports: &ExportTable<'a>,
@@ -372,12 +374,21 @@ impl<'a> Locator<'a> {
                 budget.push(&mut neighbors, position)?;
             }
         }
+        // Exports are ordered by address, so the aliases of one address are
+        // adjacent.
+        let mut data_exports = Vec::new();
+        for group in all.chunk_by(|first, second| first.va == second.va) {
+            if group.iter().all(|export| export.kind == ExportKind::Data) {
+                budget.push(&mut data_exports, group[0].va)?;
+            }
+        }
         Ok(Self {
             image,
             imports,
             classes,
             index,
             neighbors,
+            data_exports,
         })
     }
 
@@ -433,12 +444,14 @@ impl<'a> Locator<'a> {
         if self.index.start(va).is_some() {
             return None;
         }
-        let exports = self.exports_at(va);
-        if exports.iter().any(|export| export.kind != ExportKind::Data) {
-            return None;
-        }
-        if !exports.is_empty() {
-            return Some(DataEvidence::DataExport);
+        if !self.exports_at(va).is_empty() {
+            // Any export not classified as data keeps the address out of
+            // `data_exports` and conflicts with the proof.
+            return self
+                .data_exports
+                .binary_search(&va)
+                .is_ok()
+                .then_some(DataEvidence::DataExport);
         }
         if self.classes.class(va).is_some() {
             return Some(DataEvidence::Vmt);
