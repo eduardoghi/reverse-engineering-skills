@@ -2,6 +2,8 @@
 
 //! Accounted re-decoding of flow blocks and location queries.
 
+use std::mem::size_of;
+
 use bpl_xref::cfg::{
     CfgBudget, CfgError, CfgLimits, CfgResource, FlowCache, FlowOptions, FlowStatus, InstructionAt,
     MAX_BLOCK_INSTRUCTIONS, RedecodeKind, Visit,
@@ -10,7 +12,8 @@ use bpl_xref::locate::{
     Coverage, DecodedAt, Exhaustion, Locator, MAX_BATCH_FLOWS, Owner, Place, Symbol,
 };
 use bpl_xref::{
-    Budget, ClassIndex, CodeIndex, ExportKind, ExportTable, ImportTable, ImportTarget, PeView, Va,
+    Budget, ClassIndex, CodeIndex, ExportKind, ExportTable, ImportTable, ImportTarget, Limits,
+    PeView, Va,
 };
 
 const BASE: u64 = 0x40_0000;
@@ -1553,4 +1556,181 @@ fn generated_images_keep_answers_coherent_and_order_independent() {
     eprintln!("answer kinds {kinds:?}");
     assert!(kinds[0] > 500 && kinds[1] > 200, "{kinds:?}");
     assert!(kinds[2] > 0 && kinds[3] > 0 && kinds[4] > 0, "{kinds:?}");
+}
+
+#[test]
+fn large_batch_of_repeated_addresses_shares_flows_and_charges_its_answers() {
+    let data = sample().build();
+    let (indexes, parent) = parse(&data);
+    let session = session(&indexes, parent);
+    let mut scratch = Budget::default();
+    let locator = session.locator(&mut scratch);
+    let pair = [va(REAL), va(TARGET + 1)];
+    let expected = alone(&locator, &pair);
+    let mut parent = Budget::default();
+    let mut budget = CfgBudget::new(&mut parent, limits());
+    let mut cache = FlowCache::new();
+    locator
+        .decoded_at_many(&mut cache, &mut budget, &pair)
+        .unwrap();
+    let pair_misses = cache.stats.misses;
+    let pair_redecoded = budget.stats().redecoded_instructions;
+    let pair_peak = budget.peak_live_bytes();
+    drop(budget);
+    let pair_memory = parent.used().memory_bytes;
+
+    let vas: Vec<Va> = (0..100_000).map(|at| pair[at % 2]).collect();
+    let mut parent = Budget::default();
+    let mut budget = CfgBudget::new(&mut parent, limits());
+    let mut cache = FlowCache::new();
+    let answers = locator
+        .decoded_at_many(&mut cache, &mut budget, &vas)
+        .unwrap();
+    for (at, answer) in answers.iter().enumerate() {
+        assert_eq!(answer, &expected[at % 2]);
+    }
+    assert_eq!(cache.stats.misses, pair_misses);
+    assert_eq!(budget.stats().redecoded_instructions, pair_redecoded);
+    assert_eq!(budget.temp_bytes(), 0);
+    let peak = budget.peak_live_bytes();
+    drop(budget);
+    let answer_bytes = (vas.len() * size_of::<DecodedAt>()) as u64;
+    assert!(parent.used().memory_bytes >= pair_memory + answer_bytes);
+    // Requested addresses cost their order and slot, and the two distinct
+    // ones are planned once.
+    assert!(peak >= (vas.len() * 8) as u64, "{peak}");
+    assert!(peak < (vas.len() * 16) as u64 + pair_peak, "{peak}");
+}
+
+/// Addresses of every kind for the resource sweeps, with their answers when
+/// nothing is short.
+fn sweep_addresses(locator: &Locator<'_>) -> (Vec<Va>, Vec<DecodedAt>) {
+    let vas = vec![va(REAL), va(0x4010), va(TARGET + 1), va(0x10), va(REAL)];
+    let expected = alone(locator, &vas);
+    (vas, expected)
+}
+
+#[test]
+fn parent_memory_short_of_the_answers_fails_the_batch_before_any_flow() {
+    let data = sample().build();
+    let (indexes, parent) = parse(&data);
+    let session = session(&indexes, parent);
+    let mut scratch = Budget::default();
+    let locator = session.locator(&mut scratch);
+    let (vas, expected) = sweep_addresses(&locator);
+    let answer_bytes = (vas.len() * size_of::<DecodedAt>()) as u64;
+    let mut planning_short = 0;
+    let mut first_ok = None;
+    for memory in (0..answer_bytes + 64 * 1024).step_by(16) {
+        let mut parent = Budget::new(Limits {
+            memory_bytes: memory,
+            ..Limits::default()
+        });
+        let mut budget = CfgBudget::new(&mut parent, limits());
+        let mut cache = FlowCache::new();
+        match locator.decoded_at_many(&mut cache, &mut budget, &vas) {
+            Err(CfgError::Exhausted(CfgResource::ParentMemory)) => {
+                assert!(memory < answer_bytes, "{memory}");
+                assert_eq!(cache.stats.misses, 0);
+                assert_eq!(budget.stats().initial_decodes, 0);
+            }
+            Ok(answers) => {
+                assert!(memory >= answer_bytes);
+                first_ok.get_or_insert(memory);
+                for (answer, expected) in answers.iter().zip(&expected) {
+                    match answer {
+                        DecodedAt::Budget(Exhaustion::Cfg(_)) => {
+                            assert!(!matches!(expected, DecodedAt::NotCode(_)));
+                        }
+                        other => assert_eq!(other, expected),
+                    }
+                }
+                if answers.iter().any(|answer| {
+                    *answer == DecodedAt::Budget(Exhaustion::Cfg(CfgResource::ParentMemory))
+                }) {
+                    planning_short += 1;
+                }
+                assert_eq!(budget.temp_bytes(), 0);
+            }
+            Err(error) => panic!("{error:?}"),
+        }
+    }
+    // Memory for the answers but not for planning answers each address.
+    assert_eq!(first_ok, Some(answer_bytes.next_multiple_of(16)));
+    assert!(planning_short > 0);
+    // A single query is a batch of one.
+    let mut parent = Budget::new(Limits {
+        memory_bytes: 0,
+        ..Limits::default()
+    });
+    let mut budget = CfgBudget::new(&mut parent, limits());
+    let mut cache = FlowCache::new();
+    assert!(matches!(
+        locator.owner_of(&mut cache, &mut budget, va(0x4010)),
+        Err(CfgError::Exhausted(CfgResource::ParentMemory))
+    ));
+}
+
+#[test]
+fn parent_work_short_of_the_placements_fails_and_short_of_sorting_answers_budget() {
+    let data = sample().build();
+    let (indexes, parent) = parse(&data);
+    let session = session(&indexes, parent);
+    let mut scratch = Budget::default();
+    let locator = session.locator(&mut scratch);
+    let (vas, expected) = sweep_addresses(&locator);
+    let mut failed = 0;
+    let mut refused = 0;
+    let mut complete = 0;
+    for work in 0..4_000u64 {
+        let mut parent = Budget::new(Limits {
+            work,
+            ..Limits::default()
+        });
+        let mut budget = CfgBudget::new(&mut parent, limits());
+        let mut cache = FlowCache::new();
+        match locator.decoded_at_many(&mut cache, &mut budget, &vas) {
+            Err(CfgError::Exhausted(CfgResource::ParentWork)) => {
+                assert_eq!(refused + complete, 0, "failure after answers at {work}");
+                assert_eq!(cache.stats.misses, 0);
+                failed += 1;
+            }
+            Ok(answers) => {
+                let mut short = false;
+                for (answer, expected) in answers.iter().zip(&expected) {
+                    match answer {
+                        DecodedAt::Budget(Exhaustion::Cfg(_)) => short = true,
+                        other => assert_eq!(other, expected),
+                    }
+                }
+                if short {
+                    refused += 1;
+                } else {
+                    complete += 1;
+                }
+                assert_eq!(budget.temp_bytes(), 0);
+            }
+            Err(error) => panic!("{error:?}"),
+        }
+    }
+    assert!(
+        failed > 0 && refused > 0 && complete > 0,
+        "{failed} {refused} {complete}"
+    );
+    // CFG work quotas never fail a batch.
+    let mut parent = Budget::default();
+    let exhausted = CfgLimits {
+        session_work: 0,
+        ..limits()
+    };
+    let mut budget = CfgBudget::new(&mut parent, exhausted);
+    let mut cache = FlowCache::new();
+    let answers = locator
+        .decoded_at_many(&mut cache, &mut budget, &vas)
+        .unwrap();
+    assert_eq!(
+        answers[0],
+        DecodedAt::Budget(Exhaustion::Cfg(CfgResource::SessionWork))
+    );
+    assert_eq!(answers[1], expected[1]);
 }
