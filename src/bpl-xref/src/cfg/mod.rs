@@ -118,17 +118,17 @@ impl FlowOptions {
     }
 
     /// Profile shared by every location query (`decoded_at`, `owner_of` and
-    /// `describe`), so they reuse the same cached flows. It equals the
-    /// default options while exception handlers and jump tables are not
-    /// recovered.
+    /// `describe`), so they reuse the same cached flows. It has the default
+    /// limits and recovers exception handlers and jump tables, the only
+    /// options under which a flow can be exhaustive.
     pub const LOCATE: Self = Self {
         max_span: FLOW_LIMIT,
         max_instructions: MAX_FLOW_INSTRUCTIONS,
         max_blocks: MAX_FLOW_BLOCKS,
         max_edges: MAX_FLOW_EDGES,
         confirm_calls: true,
-        include_exceptions: false,
-        include_jump_tables: false,
+        include_exceptions: true,
+        include_jump_tables: true,
     };
 }
 

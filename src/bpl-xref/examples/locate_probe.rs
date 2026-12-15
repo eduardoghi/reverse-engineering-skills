@@ -72,6 +72,12 @@ fn observation_json(observation: &Observation) -> String {
         Coverage::Inside { start, len } => {
             format!("\"inside\",\"insn\":{},\"len\":{len}", start.0)
         }
+        Coverage::Data { start, len, kind } => {
+            format!(
+                "\"data\",\"range\":{},\"len\":{len},\"data\":\"{kind:?}\"",
+                start.0
+            )
+        }
     };
     format!(
         "{{\"kind\":{coverage},\"via\":{}}}",
@@ -89,6 +95,16 @@ fn decoded_json(answer: &DecodedAt) -> String {
         }
         DecodedAt::Inside { start, len, via } => format!(
             "{{\"kind\":\"inside\",\"insn\":{},\"len\":{len},\"via\":{}}}",
+            start.0,
+            via_json(via)
+        ),
+        DecodedAt::Data {
+            start,
+            len,
+            kind,
+            via,
+        } => format!(
+            "{{\"kind\":\"data\",\"range\":{},\"len\":{len},\"data\":\"{kind:?}\",\"via\":{}}}",
             start.0,
             via_json(via)
         ),
