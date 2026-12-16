@@ -95,8 +95,15 @@ impl FlowCache {
     }
 
     fn admin_capacity_bytes(&self) -> u64 {
-        self.entries.capacity() as u64 * FLOW_SLOT_BYTES
-            + self.recent_evictions.capacity() as u64 * KEY_SLOT_BYTES
+        let history = self.recent_evictions.capacity() as u64 * KEY_SLOT_BYTES;
+        // Tests pretend the allocator gave the history more than asked.
+        #[cfg(test)]
+        let history = if history > 0 {
+            history + PRETENDED_HISTORY_EXCESS.with(std::cell::Cell::get)
+        } else {
+            0
+        };
+        self.entries.capacity() as u64 * FLOW_SLOT_BYTES + history
     }
 
     fn bind_or_check(&mut self, budget: &CfgBudget<'_>) -> Result<(), CfgError> {
@@ -155,7 +162,12 @@ impl FlowCache {
     /// only while empty. If the allocator returns more capacity than charged
     /// and the excess does not fit the retained quota, the allocation is
     /// undone, so the charge never falls below the real capacity.
-    fn reserve_admin(&mut self, budget: &mut CfgBudget<'_>, which: AdminVec) -> bool {
+    fn reserve_admin(
+        &mut self,
+        budget: &mut CfgBudget<'_>,
+        which: AdminVec,
+        headroom: u64,
+    ) -> bool {
         let (capacity, empty, slots, slot_bytes) = match which {
             AdminVec::Entries => (
                 self.entries.capacity(),
@@ -177,7 +189,14 @@ impl FlowCache {
             return false;
         }
         let charged = (slots - capacity) as u64 * slot_bytes;
-        if budget.reserve_retained(charged).is_err() {
+        let leaves_headroom = |budget: &CfgBudget<'_>, bytes: u64| {
+            budget
+                .retained_bytes()
+                .saturating_add(bytes)
+                .saturating_add(headroom)
+                <= budget.limits.cache_live_bytes
+        };
+        if !leaves_headroom(budget, charged) || budget.reserve_retained(charged).is_err() {
             return false;
         }
         let allocated = match which {
@@ -186,7 +205,11 @@ impl FlowCache {
         };
         let expected = self.admin_bytes.saturating_add(charged);
         let real = self.admin_capacity_bytes();
-        if allocated && (real <= expected || budget.reserve_retained(real - expected).is_ok()) {
+        if allocated
+            && (real <= expected
+                || (leaves_headroom(budget, real - expected)
+                    && budget.reserve_retained(real - expected).is_ok()))
+        {
             if real < expected {
                 budget.release_retained(expected - real, FaultSite::CacheAdminExcess);
             }
@@ -247,19 +270,26 @@ impl FlowCache {
         // retained bytes cannot be what refuses the new flow.
         self.release_scratch(budget);
         let reconstructed = self.recent_evictions.contains(&key);
-        let flow = build_flow_accounted(
-            image,
-            index,
-            imports,
-            start,
-            options,
-            budget,
-            if reconstructed {
-                BuildKind::Reconstruction
-            } else {
-                BuildKind::InitialDecode
-            },
-        )?;
+        let kind = if reconstructed {
+            BuildKind::Reconstruction
+        } else {
+            BuildKind::InitialDecode
+        };
+        let flow = {
+            let mut room = |budget: &mut CfgBudget<'_>, status: FlowStatus, needed: u64| {
+                self.make_room(budget, status, needed)
+            };
+            build_flow_accounted(
+                image,
+                index,
+                imports,
+                start,
+                options,
+                budget,
+                kind,
+                Some(&mut room),
+            )?
+        };
         if reconstructed {
             self.stats.reconstructions += 1;
         }
@@ -280,9 +310,10 @@ impl FlowCache {
             if budget.charge_work(EVICT_WORK, WorkKind::Query).is_err() {
                 break;
             }
-            self.evict_one(budget);
+            self.evict_one(budget, 0);
         }
-        if !self.can_insert(budget, admin_need) || !self.reserve_admin(budget, AdminVec::Entries) {
+        if !self.can_insert(budget, admin_need) || !self.reserve_admin(budget, AdminVec::Entries, 0)
+        {
             self.stats.uncached += 1;
             self.scratch_bytes = flow.live_bytes;
             self.scratch = Some(flow);
@@ -294,7 +325,43 @@ impl FlowCache {
         Ok(self.entries.last().unwrap())
     }
 
-    fn evict_one(&mut self, budget: &mut CfgBudget<'_>) {
+    /// Called by the builder when the transfer of a finished flow of `needed`
+    /// bytes to the retained pool is refused. Evicts the least recently used
+    /// entries that make the flow fit, all or none. Nothing is evicted for a
+    /// flow stopped by a resource, which is already truncated, when even an
+    /// empty cache would not leave room, or when the eviction work is
+    /// refused.
+    fn make_room(&mut self, budget: &mut CfgBudget<'_>, status: FlowStatus, needed: u64) -> bool {
+        if matches!(status, FlowStatus::Partial(PartialReason::Resource(_))) {
+            return false;
+        }
+        let limit = budget.limits.cache_live_bytes;
+        let mut retained = budget.retained_bytes();
+        let mut victims = 0;
+        for flow in &self.entries {
+            if retained.saturating_add(needed) <= limit {
+                break;
+            }
+            retained = retained.saturating_sub(flow.live_bytes);
+            victims += 1;
+        }
+        if retained.saturating_add(needed) > limit
+            || budget
+                .charge_work(EVICT_WORK.saturating_mul(victims), WorkKind::Query)
+                .is_err()
+        {
+            return false;
+        }
+        for _ in 0..victims {
+            self.evict_one(budget, needed);
+        }
+        budget.retained_bytes().saturating_add(needed) <= limit
+    }
+
+    /// Evicts the least recently used entry. The history of evicted keys is
+    /// allocated only if it leaves `headroom` bytes of the retained quota for
+    /// a flow waiting for the room.
+    fn evict_one(&mut self, budget: &mut CfgBudget<'_>, headroom: u64) {
         if self.entries.is_empty() {
             return;
         }
@@ -303,7 +370,7 @@ impl FlowCache {
         drop(flow);
         budget.release_retained(bytes, FaultSite::CacheEvict);
         self.stats.evictions += 1;
-        if !self.reserve_admin(budget, AdminVec::History) {
+        if !self.reserve_admin(budget, AdminVec::History, headroom) {
             // Without history the miss is classified as an initial build.
             return;
         }
@@ -321,6 +388,13 @@ impl FlowCache {
             self.stats.scratch_replacements += 1;
         }
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Capacity excess that tests pretend the allocator gave the history.
+    pub(crate) static PRETENDED_HISTORY_EXCESS: std::cell::Cell<u64> =
+        const { std::cell::Cell::new(0) };
 }
 
 impl Default for FlowCache {

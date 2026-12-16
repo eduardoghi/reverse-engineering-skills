@@ -195,6 +195,12 @@ const LEADER_TREE_BYTES: u64 = btree_node_bytes::<u32, ()>();
 const RESOLVE_TEMP_PER_CANDIDATE: u64 =
     (3 * size_of::<u32>() + size_of::<Decoded>() + 3 * size_of::<bool>()) as u64;
 
+/// Asked by `finish` when the transfer of a flow of the given status and size
+/// to the retained pool is refused. It may evict cached flows and returns
+/// whether the flow fits the retained quota now.
+pub(crate) type MakeRoom<'r> =
+    &'r mut dyn for<'q> FnMut(&mut CfgBudget<'q>, FlowStatus, u64) -> bool;
+
 struct Builder<'a, 'b, 'c> {
     image: &'a PeView<'a>,
     index: &'a CodeIndex<'a>,
@@ -229,9 +235,14 @@ struct Builder<'a, 'b, 'c> {
     /// Push candidates examined for finally continuations.
     #[cfg(test)]
     continuation_probes: u64,
+    /// Asked to make room when the final transfer is refused.
+    make_room: Option<MakeRoom<'b>>,
     budget: &'b mut CfgBudget<'c>,
 }
 
+/// Builds the flow of `start`. `make_room`, given by the cache, can evict
+/// cached flows when the finished flow does not fit the retained quota.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn build_flow_accounted<'a, 'b, 'c>(
     image: &'a PeView<'a>,
     index: &'a CodeIndex<'a>,
@@ -240,6 +251,7 @@ pub(crate) fn build_flow_accounted<'a, 'b, 'c>(
     options: FlowOptions,
     budget: &'b mut CfgBudget<'c>,
     build_kind: BuildKind,
+    make_room: Option<MakeRoom<'b>>,
 ) -> Result<Flow, CfgError> {
     let decode_kind = WorkKind::from(build_kind);
     if image.id() != index.image_id() || image.id() != imports.image_id() {
@@ -271,6 +283,7 @@ pub(crate) fn build_flow_accounted<'a, 'b, 'c>(
     budget.reset_flow_work();
     let mut builder = Builder::new(image, index, imports, options, start_rva.0, end_rva, budget);
     builder.span_limited = span_end <= section_end;
+    builder.make_room = make_room;
     if let Err(stop) = builder.temp_reserve(FLOW_TREE_BYTES) {
         builder.stop(stop);
         return Ok(builder.finish(key));
@@ -335,6 +348,7 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
             reverse_pending: false,
             #[cfg(test)]
             continuation_probes: 0,
+            make_room: None,
             budget,
         }
     }
@@ -1456,7 +1470,16 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
             }
         }
         let final_live = flow_retained_bytes(&flow);
-        if let Err(stop) = self.budget.transfer_temp_to_retained(final_live) {
+        let mut transferred = self.budget.transfer_temp_to_retained(final_live);
+        if matches!(
+            transferred,
+            Err(CfgStop::Resource(CfgResource::RetainedMemory))
+        ) && let Some(make_room) = self.make_room.as_mut()
+            && make_room(&mut *self.budget, flow.status, final_live)
+        {
+            transferred = self.budget.transfer_temp_to_retained(final_live);
+        }
+        if let Err(stop) = transferred {
             #[cfg(test)]
             note_finish_emptied(&flow);
             clear_to_empty(&mut flow, resource_reason(stop));

@@ -1206,7 +1206,8 @@ impl<'a> CfgBudget<'a> {
         options: FlowOptions,
         kind: BuildKind,
     ) -> Result<FlowLease, CfgError> {
-        let flow = build::build_flow_accounted(image, index, imports, start, options, self, kind)?;
+        let flow =
+            build::build_flow_accounted(image, index, imports, start, options, self, kind, None)?;
         Ok(FlowLease::new(flow, Rc::clone(&self.shared)))
     }
 }

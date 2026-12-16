@@ -512,7 +512,28 @@ needed, and the charge equals their real capacity. If the allocator returns
 more capacity than charged and the excess does not fit the retained quota, the
 allocation is undone and the cache works without that collection. They never grow afterwards,
 so a full cache that evicts to make room is never charged again for growth.
-Administrative bytes are released when the cache is cleared or dropped.
+Administrative bytes are released when the cache is cleared or dropped, and
+an allocated administration stays charged until then, so a quota that holds a
+flow alone may not hold it beside the administration.
+
+When the transfer of a finished flow to the retained pool is refused, the build
+asks the cache for room. The cache counts the least recently used entries whose
+eviction makes the flow fit, charges the eviction work of all of them at once
+as query work, and only then evicts them, so it evicts all of them or none.
+Nothing is evicted when even an empty cache would not leave room (leases and
+the administration stay), when the eviction work is refused, or for a flow
+stopped by a resource, which is already truncated. A complete flow and a flow
+that is partial for a structural reason (the final answer for its start) can
+evict. The history of evicted keys is allocated only if it leaves the room of
+the waiting flow, including any capacity the allocator gives above the charge.
+Without it, a later miss of an evicted key is an initial build, which the
+`redecode_work` quota does not bound and only the session quotas do. While the
+cache evicts, the new flow is held as temporary memory and every victim is
+destroyed before its bytes are released, so the live total never rises above
+the peak of the build. A budget that is large enough never reaches this path.
+A lease does not evict, so with a full cache `CfgBudget::build_flow` can come
+out partial where `FlowCache::get` completes, and one cache never evicts the
+entries of another cache of the same session.
 
 A query charges its lookup and LRU work before it runs. If that charge fails,
 the query returns an empty partial flow with the exhausted resource through the
@@ -942,11 +963,11 @@ of such a flow reliable. A flow stopped by a quota shared with the rest of the
 session (session or parent work, parent, temporary, retained or live memory, or
 `Redecode`) depends on what ran before it, so it turns the answer into `Budget`,
 as does a re-decode or a query charge that does not fit. Exhaustion is never
-reported as another answer. The cache can change which addresses get `Budget` in
-one case. `FlowCache::get` builds a missing flow before it evicts older entries,
-so with a full cache a build may stop at the retained memory quota where an
-empty cache would let it finish. The answer is then
-`Budget(Cfg(RetainedMemory))`, never another one.
+reported as another answer. A full cache evicts older entries when a finished
+candidate flow does not fit the retained quota, so the cache content does not
+change the answer while the quota holds the administration already allocated
+and the flow. Below that, or when leases or the eviction work leave no room,
+the answer is `Budget(Cfg(RetainedMemory))`, never another one.
 
 The candidate flows recover exception handlers and jump tables, so handler
 bodies, finally bodies, `on` handlers and case targets are covered like any
