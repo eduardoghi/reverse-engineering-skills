@@ -1775,6 +1775,11 @@ thread_local! {
     pub(crate) static PRETENDED_EXCESS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// Vectors grown by `push_accounted`, with old and new buffer live.
     pub(crate) static GROWTHS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Element types of the vectors that `push_accounted` grew from a
+    /// nonzero capacity while `finish` ran, in first-growth order. A fixed
+    /// array, so recording allocates nothing under the counting allocator.
+    pub(crate) static FINISH_GROWN: std::cell::Cell<[Option<&'static str>; 16]> =
+        const { std::cell::Cell::new([None; 16]) };
 }
 
 /// Releases `bytes` of the temporary memory that a builder holds, after the
@@ -1842,6 +1847,19 @@ fn push_accounted<T>(
     }
     #[cfg(test)]
     GROWTHS.with(|growths| growths.set(growths.get() + 1));
+    #[cfg(test)]
+    if current > 0 && budget.finishing() {
+        let name = std::any::type_name::<T>();
+        FINISH_GROWN.with(|grown| {
+            let mut names = grown.get();
+            if !names.contains(&Some(name))
+                && let Some(slot) = names.iter_mut().find(|slot| slot.is_none())
+            {
+                *slot = Some(name);
+            }
+            grown.set(names);
+        });
+    }
     grown.append(vec);
     grown.push(value);
     // The old buffer, now empty, is freed before its bytes are released.

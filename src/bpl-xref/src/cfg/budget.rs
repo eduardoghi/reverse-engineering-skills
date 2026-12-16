@@ -476,6 +476,12 @@ impl<'a> CfgBudget<'a> {
         shared.finishing = true;
     }
 
+    /// Whether `finish` runs, for the tests of its vector growth.
+    #[cfg(test)]
+    pub(crate) fn finishing(&self) -> bool {
+        self.shared.borrow().finishing
+    }
+
     /// Ends `finish` and releases the held bytes it did not use.
     pub(crate) fn end_finish(&mut self) {
         let held = {

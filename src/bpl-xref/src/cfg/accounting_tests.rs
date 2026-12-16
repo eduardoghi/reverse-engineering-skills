@@ -997,20 +997,26 @@ fn large_exception_case() -> Case {
 
 /// Flows of more than 1 000 instructions, linear, branching, behind a jump
 /// table and inside exception frames, built on parents around the smallest
-/// memory that completes them. `finish` grows its block, edge and index
-/// vectors there, never empties a flow it built, and every allocation is
-/// covered by the charge.
+/// memory that completes them. `finish` never empties a flow it built, and at
+/// the threshold it grows its block, index and edge vectors, and the frame
+/// vector of the exception case, from a nonzero capacity, with every
+/// allocation covered by the charge.
 #[test]
 fn large_flows_finish_near_their_memory_thresholds() {
     warm_up();
+    // Element types of the vectors that must grow from a nonzero capacity
+    // while `finish` runs, at the threshold. The linear flow is one block
+    // without edges, so nothing grows there.
+    let block_vectors: &[&str] = &["BasicBlock", "u32", "Edge"];
+    let frame_vectors: &[&str] = &["BasicBlock", "u32", "Edge", "ExceptionFrame"];
     let cases = [
-        (linear(), options(true, true)),
-        (branches(), options(true, true)),
-        (branches(), options(false, false)),
-        (large_jump_table(), options(true, false)),
-        (large_exception_case(), options(false, true)),
+        (linear(), options(true, true), &[][..]),
+        (branches(), options(true, true), block_vectors),
+        (branches(), options(false, false), block_vectors),
+        (large_jump_table(), options(true, false), block_vectors),
+        (large_exception_case(), options(false, true), frame_vectors),
     ];
-    for (case, options) in cases {
+    for (case, options, expected) in cases {
         let start = case.starts[0];
         let ((status, metrics), _) = build_on_parent_probed(&case, start, options, 64 << 20, false);
         assert_eq!(status, FlowStatus::Complete, "{}", case.name);
@@ -1040,15 +1046,24 @@ fn large_flows_finish_near_their_memory_thresholds() {
             let (status, _) = build_on_parent(&case, start, options, memory);
             assert_eq!(status == FlowStatus::Complete, memory >= threshold);
         }
-        let growths = super::build::GROWTHS.with(std::cell::Cell::get);
         for memory in [threshold - 1, threshold] {
+            super::build::FINISH_GROWN.with(|grown| grown.set([None; 16]));
             let (outcome, report) = build_on_parent_probed(&case, start, options, memory, true);
             assert_covered(
                 &format!("{} with {memory} bytes: {outcome:?}", case.name),
                 report.unwrap(),
             );
+            let grown: Vec<&str> = super::build::FINISH_GROWN
+                .with(std::cell::Cell::get)
+                .iter()
+                .flatten()
+                .map(|name| name.rsplit("::").next().unwrap())
+                .collect();
+            if memory == threshold {
+                for name in expected {
+                    assert!(grown.contains(name), "{}: {grown:?}", case.name);
+                }
+            }
         }
-        // The block, edge and index vectors grew while finishing.
-        assert!(super::build::GROWTHS.with(std::cell::Cell::get) > growths);
     }
 }
