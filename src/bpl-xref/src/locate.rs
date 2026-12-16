@@ -749,10 +749,26 @@ impl<'a> Locator<'a> {
         parent
             .reserve(charges.answer_bytes)
             .map_err(|_| CfgError::Exhausted(CfgResource::ParentMemory))?;
+        #[cfg(test)]
+        crate::test_alloc::charge(charges.answer_bytes as i64);
         let mut answers = Vec::new();
         answers
             .try_reserve_exact(vas.len())
             .map_err(|_| CfgError::Internal("location answers could not be allocated"))?;
+        // `try_reserve_exact` may give more capacity than asked, which is
+        // charged before any answer is written, or released.
+        let capacity = (answers.capacity() as u64).saturating_mul(size_of::<T>() as u64);
+        if capacity > charges.answer_bytes {
+            if budget
+                .parent_mut()
+                .reserve(capacity - charges.answer_bytes)
+                .is_err()
+            {
+                return Err(CfgError::Exhausted(CfgResource::ParentMemory));
+            }
+            #[cfg(test)]
+            crate::test_alloc::charge((capacity - charges.answer_bytes) as i64);
+        }
         let refuse = |answers: &mut Vec<T>, resource| {
             answers.clear();
             answers.extend(vas.iter().map(|&va| refused(self.place(va), resource)));

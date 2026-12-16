@@ -2134,6 +2134,9 @@ fn parent_exhaustion_reports_parent_memory_or_parent_work() {
         // CFG quotas larger than the parent, so the parent refuses first.
         let mut budget = CfgBudget::new(&mut parent, CfgLimits::default());
         let mut status = FlowStatus::Complete;
+        // The parent pays for live memory, so the leases are kept until the
+        // retained flows no longer fit.
+        let mut leases = Vec::new();
         for _ in 0..100_000 {
             let lease = lease_for(&mut budget, &view, &index, &imports, TEXT_RVA);
             check_snapshot(&view, &lease);
@@ -2141,6 +2144,7 @@ fn parent_exhaustion_reports_parent_memory_or_parent_work() {
                 status = lease.status;
                 break;
             }
+            leases.push(lease);
         }
         assert_eq!(
             status,
@@ -2148,6 +2152,36 @@ fn parent_exhaustion_reports_parent_memory_or_parent_work() {
         );
         assert!(budget.session_work() < budget.limits.session_work);
     }
+}
+
+/// Released memory is reused before the parent is charged again, so a
+/// session that drops each flow builds without growing the parent charge.
+#[test]
+fn repeated_builds_reuse_the_parent_charge() {
+    let data = image(&[0x90, 0xc3]);
+    let (view, _exports, imports, _classes, index) = indexes(&data);
+    let mut parent = Budget::new(Limits {
+        memory_bytes: 64 << 10,
+        ..Limits::default()
+    });
+    let before = parent.used().memory_bytes;
+    let mut budget = CfgBudget::new(&mut parent, CfgLimits::default());
+    let first = lease_for(&mut budget, &view, &index, &imports, TEXT_RVA);
+    drop(first);
+    let charged = budget.parent_used_memory();
+    assert_eq!(charged - before, budget.parent_charged_bytes());
+    assert_eq!(budget.parent_charged_bytes(), budget.peak_live_bytes());
+    for _ in 0..20_000 {
+        let lease = lease_for(&mut budget, &view, &index, &imports, TEXT_RVA);
+        assert_eq!(lease.status, FlowStatus::Complete);
+    }
+    assert_eq!(budget.parent_used_memory(), charged);
+    // Reservations keep their volume even though the parent pays the peak.
+    assert!(budget.cumulative_bytes() > 100 * budget.parent_charged_bytes());
+    assert_eq!(
+        budget.reusable_bytes(),
+        budget.parent_charged_bytes() - budget.live_bytes()
+    );
 }
 
 // A hit with the parent exhausted returns an empty

@@ -4,6 +4,8 @@
 //! original `PeView` when a query needs them; the complete [`Instruction`] IR is
 //! never retained by the CFG.
 
+#[cfg(test)]
+mod accounting_tests;
 mod budget;
 mod build;
 mod cache;
@@ -27,22 +29,13 @@ pub const MAX_BLOCK_BYTES: u32 = u16::MAX as u32;
 pub const MAX_BLOCK_INSTRUCTIONS: u32 = 4_096;
 
 const DECODE_WORK: u64 = 64;
-const DECODE_TEMP_MARGIN: u64 = 512;
 const BLOCK_WORK: u64 = 32;
 const EDGE_WORK: u64 = 8;
 const CALL_WORK: u64 = 8;
 const QUERY_WORK: u64 = 4;
-const TEMP_INSTRUCTION_BYTES: u64 = 64;
 const RECENT_EVICTIONS: usize = 128;
-const QUEUE_BYTES: u64 = 48;
-const TEMP_LEADER_BYTES: u64 = 48;
-/// Failed and rejected candidates are kept in ordered sets.
-const FAILED_BYTES: u64 = 48;
-const REJECTED_BYTES: u64 = 48;
 /// One reachability pass of overlap resolution, per candidate.
 const RESOLVE_WORK: u64 = 2;
-/// Index arrays of overlap resolution (key, record, three flags, cover and stack).
-const RESOLVE_TEMP_PER_CANDIDATE: u64 = 32;
 const FINISH_WORK_PER_INSTRUCTION: u64 = 96;
 const FINISH_TEMP_PER_INSTRUCTION: u64 = 256;
 const SINGLE_FLOW_PER_INSTRUCTION: u64 = 12;

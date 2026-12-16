@@ -94,7 +94,8 @@ impl RelocationIndex {
         })?;
         targets.sort_unstable();
         targets.dedup();
-        targets.shrink_to_fit();
+        // The capacity stays at the reserved bound. Shrinking would copy the
+        // index while both buffers are live.
         Ok(Self {
             image_id: image.id(),
             state: status.state(),
@@ -381,6 +382,7 @@ impl Builder<'_, '_, '_> {
         let relocations = match self.budget.take_relocations(self.image) {
             Ok(relocations) => relocations,
             Err(stop) => {
+                drop(incoming.0);
                 self.temp_release(incoming.1);
                 return Err(stop);
             }
@@ -420,6 +422,7 @@ impl Builder<'_, '_, '_> {
             }
         }
         self.budget.return_relocations(relocations);
+        drop(incoming.0);
         self.temp_release(incoming.1);
         set.bytes = set.data_bytes();
         if let Err(stop) =

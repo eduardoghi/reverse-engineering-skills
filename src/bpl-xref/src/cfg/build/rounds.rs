@@ -187,7 +187,10 @@ impl Builder<'_, '_, '_> {
             }
             history.push(current.summary());
             self.drop_state(current);
-            self.set_structure_reserve(&next);
+            if let Err(stop) = self.set_structure_reserve(&next) {
+                self.stop(stop);
+                return self.abandon(next);
+            }
             current = next;
         }
     }
@@ -208,7 +211,9 @@ impl Builder<'_, '_, '_> {
             self.unsettled = true;
         }
         self.drop_state(current);
-        self.set_structure_reserve(&StructureState::default());
+        // An empty state only lowers the reserve.
+        let lowered = self.set_structure_reserve(&StructureState::default());
+        debug_assert!(lowered.is_ok());
     }
 
     fn settle_final(&mut self, state: StructureState, resolution: Resolution) {
@@ -246,7 +251,10 @@ impl Builder<'_, '_, '_> {
         };
         reduced.drop_unconfirmed();
         for _ in 0..=reduced.records() {
-            self.set_structure_reserve(&reduced);
+            if let Err(stop) = self.set_structure_reserve(&reduced) {
+                self.stop(stop);
+                return self.abandon(reduced);
+            }
             let (recognized, resolution) = match self.recognize_round(&reduced, decoder) {
                 Ok(round) => round,
                 Err(stop) => {
@@ -444,7 +452,7 @@ impl Builder<'_, '_, '_> {
 
     /// Finish work and bytes for the structures of `state`, kept aside like
     /// the per-instruction finish reserve.
-    fn set_structure_reserve(&mut self, state: &StructureState) {
+    fn set_structure_reserve(&mut self, state: &StructureState) -> Result<(), CfgStop> {
         let mut work = 0u64;
         let mut temp = 0u64;
         for record in state.tables.active() {
@@ -466,11 +474,12 @@ impl Builder<'_, '_, '_> {
                 .saturating_add(FINISH_TEMP_PER_FRAME_TARGET.saturating_mul(targets))
                 .saturating_add(8 * u64::from(record.entry_count));
         }
-        self.structure_finish = (work, temp);
         self.budget.set_finish_reserve(
             self.finish_work.saturating_add(work),
             self.finish_temp.saturating_add(temp),
-        );
+        )?;
+        self.structure_finish = (work, temp);
+        Ok(())
     }
 
     /// Resolution over the whole explored set, with the structural successors

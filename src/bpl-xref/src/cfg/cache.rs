@@ -298,10 +298,10 @@ impl FlowCache {
             return;
         }
         let flow = self.entries.remove(0);
-        budget.release_retained(flow.live_bytes);
-        self.stats.evictions += 1;
-        let key = flow.key;
+        let (key, bytes) = (flow.key, flow.live_bytes);
         drop(flow);
+        budget.release_retained(bytes);
+        self.stats.evictions += 1;
         if !self.reserve_admin(budget, AdminVec::History) {
             // Without history the miss is classified as an initial build.
             return;
@@ -335,6 +335,7 @@ impl Drop for FlowCache {
         };
         let bytes = self.retained_bytes();
         self.entries = Vec::new();
+        self.recent_evictions = VecDeque::new();
         self.scratch = None;
         self.scratch_bytes = 0;
         self.admin_bytes = 0;

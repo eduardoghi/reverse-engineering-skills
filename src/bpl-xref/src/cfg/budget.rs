@@ -73,7 +73,8 @@ pub enum CfgResource {
     FlowWork,
     /// Cumulative work of the parent [`Budget`].
     ParentWork,
-    /// Cumulative memory of the parent [`Budget`].
+    /// Memory of the parent [`Budget`]. The session's peak live memory, plus
+    /// what the parent already holds, does not fit its limit.
     ParentMemory,
     /// Temporary construction memory (`CfgLimits::temp_live_bytes`).
     TempMemory,
@@ -225,12 +226,73 @@ struct Shared {
     live_bytes: u64,
     peak_live_bytes: u64,
     cumulative_bytes: u64,
+    /// Memory charged to the parent, the highest live memory of the session
+    /// so far. It never decreases, and nothing is given back to the parent.
+    parent_charged: u64,
     temp_bytes: u64,
     retained_bytes: u64,
     session_bytes: u64,
     reserved_work: u64,
-    reserved_temp: u64,
+    /// Temporary bytes charged for finishing the decoded prefix and not
+    /// yet used. They are part of `temp_bytes`.
+    held_temp: u64,
+    /// `finish` runs, so temporary reservations draw on `held_temp` first.
+    finishing: bool,
+    /// A release exceeded the bytes held by its pool or by its builder.
+    inconsistent: bool,
+    /// The `CfgBudget` was dropped, so nothing is kept for later use.
+    closed: bool,
+    /// Decoder scratch reused by every flow of the session, charged once as
+    /// session memory. It holds no image state, and iced clears it before
+    /// each instruction. It is absent while lent.
+    factory: Option<InstructionInfoFactory>,
     stats: CfgStats,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Lets a unit test exercise the release-build handling of an
+    /// inconsistent release, which debug builds assert against.
+    pub(crate) static TOLERATE_INCONSISTENCY: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+/// Reports a release that exceeds what was reserved. Debug builds stop
+/// there, unless the thread is already unwinding. Release builds keep the
+/// conservative state set by the caller.
+fn report_inconsistency() {
+    #[cfg(test)]
+    if TOLERATE_INCONSISTENCY.with(std::cell::Cell::get) {
+        return;
+    }
+    debug_assert!(
+        std::thread::panicking(),
+        "a release exceeds the bytes held by its pool"
+    );
+}
+
+impl Shared {
+    /// Lowers `pool` by `bytes`, after the memory they covered was destroyed.
+    /// Releasing more than the pool holds releases only what it holds and
+    /// marks the session inconsistent, so no capacity that was not charged
+    /// becomes reusable.
+    #[cfg_attr(test, track_caller)]
+    fn release(&mut self, pool: Pool, bytes: u64) {
+        let held = match pool {
+            Pool::Temp => &mut self.temp_bytes,
+            Pool::Retained => &mut self.retained_bytes,
+            Pool::Session => &mut self.session_bytes,
+        };
+        let released = bytes.min(*held);
+        *held -= released;
+        if released < bytes {
+            self.inconsistent = true;
+            report_inconsistency();
+        }
+        self.live_bytes = self.temp_bytes + self.retained_bytes + self.session_bytes;
+        #[cfg(test)]
+        crate::test_alloc::charge(-(released as i64));
+    }
 }
 
 /// Session-local child budget. Decoder work is observed from the parent after
@@ -240,9 +302,6 @@ pub struct CfgBudget<'a> {
     pub limits: CfgLimits,
     session_id: u64,
     shared: Rc<RefCell<Shared>>,
-    /// Decoder scratch reused by every flow of the session. It holds no image
-    /// state, and iced clears it before each instruction.
-    factory: Option<InstructionInfoFactory>,
     /// Relocation index of the image whose jump tables were last checked.
     relocations: Option<RelocationIndex>,
 }
@@ -265,8 +324,9 @@ impl CfgSessionHandle {
         self.session_id
     }
 
+    #[cfg_attr(test, track_caller)]
     pub(crate) fn release_retained(&self, bytes: u64) {
-        CfgBudget::release_retained_shared(&self.shared, bytes);
+        self.shared.borrow_mut().release(Pool::Retained, bytes);
     }
 }
 
@@ -288,7 +348,6 @@ impl<'a> CfgBudget<'a> {
             limits,
             session_id: NEXT_SESSION.fetch_add(1, Ordering::Relaxed),
             shared: Rc::new(RefCell::new(Shared::default())),
-            factory: None,
             relocations: None,
         }
     }
@@ -304,6 +363,9 @@ impl<'a> CfgBudget<'a> {
         }
     }
 
+    /// The parent budget, for charges that belong to the consumer, such as
+    /// the answers of the Locator. Memory of the CFG itself is never reserved
+    /// through it, since the session would not account for it.
     pub fn parent_mut(&mut self) -> &mut Budget {
         self.parent
     }
@@ -350,8 +412,29 @@ impl<'a> CfgBudget<'a> {
         self.shared.borrow().peak_live_bytes
     }
 
+    /// Volume of every reservation of the session. It is a cost statistic,
+    /// not a limit, and grows with released and reused memory too.
     pub fn cumulative_bytes(&self) -> u64 {
         self.shared.borrow().cumulative_bytes
+    }
+
+    /// Memory this session charged to the parent. While every release
+    /// matches a reservation, it is the session's peak live memory, since
+    /// released memory is reused before the parent is charged again.
+    pub fn parent_charged_bytes(&self) -> u64 {
+        self.shared.borrow().parent_charged
+    }
+
+    /// Memory charged to the parent and not live now, which later
+    /// reservations of this session use first. Zero after an inconsistent
+    /// release.
+    pub fn reusable_bytes(&self) -> u64 {
+        let shared = self.shared.borrow();
+        if shared.inconsistent {
+            0
+        } else {
+            shared.parent_charged.saturating_sub(shared.live_bytes)
+        }
     }
 
     pub fn stats(&self) -> CfgStats {
@@ -359,24 +442,56 @@ impl<'a> CfgBudget<'a> {
     }
 
     pub(crate) fn reset_flow_work(&mut self) {
+        self.end_finish();
         let mut shared = self.shared.borrow_mut();
         shared.flow_work = 0;
         shared.reserved_work = 0;
-        shared.reserved_temp = 0;
     }
 
-    /// Work and temporary bytes kept aside so finishing blocks and edges can
-    /// always run after decoding stops on a quota.
-    pub(crate) fn set_finish_reserve(&mut self, work: u64, temp: u64) {
-        let mut shared = self.shared.borrow_mut();
-        shared.reserved_work = work;
-        shared.reserved_temp = temp;
+    /// Keeps aside the work and temporary bytes that finishing blocks and
+    /// edges needs, so `finish` can always run after decoding stops on a
+    /// quota. The bytes are charged now, as temporary memory held for
+    /// `finish`. Work cannot be given back once charged, so it is only kept
+    /// out of the quotas and of the parent's remaining work. A refused
+    /// increase leaves both reserves unchanged.
+    pub(crate) fn set_finish_reserve(&mut self, work: u64, temp: u64) -> Result<(), CfgStop> {
+        let held = self.shared.borrow().held_temp;
+        if temp > held {
+            self.reserve_temp(temp - held)?;
+            self.shared.borrow_mut().held_temp = temp;
+        } else if temp < held {
+            self.shared.borrow_mut().held_temp = temp;
+            self.release_temp(held - temp);
+        }
+        self.shared.borrow_mut().reserved_work = work;
+        Ok(())
     }
 
-    pub(crate) fn clear_finish_reserve(&mut self) {
+    /// Starts `finish`. The work reserve returns to the quotas, and the held
+    /// bytes serve the temporary reservations of `finish` without a second
+    /// charge.
+    pub(crate) fn begin_finish(&mut self) {
         let mut shared = self.shared.borrow_mut();
         shared.reserved_work = 0;
-        shared.reserved_temp = 0;
+        shared.finishing = true;
+    }
+
+    /// Whether `finish` runs, for the tests of its vector growth.
+    #[cfg(test)]
+    pub(crate) fn finishing(&self) -> bool {
+        self.shared.borrow().finishing
+    }
+
+    /// Ends `finish` and releases the held bytes it did not use.
+    pub(crate) fn end_finish(&mut self) {
+        let held = {
+            let mut shared = self.shared.borrow_mut();
+            shared.finishing = false;
+            std::mem::take(&mut shared.held_temp)
+        };
+        if held > 0 {
+            self.release_temp(held);
+        }
     }
 
     fn touch_live(shared: &mut Shared) {
@@ -397,10 +512,10 @@ impl<'a> CfgBudget<'a> {
         if self.parent.remaining_work() < DECODE_WORK.saturating_add(reserve) {
             return Err(CfgStop::Resource(CfgResource::ParentWork));
         }
-        if self.parent.remaining_memory() < shared.reserved_temp.saturating_add(DECODE_TEMP_MARGIN)
-        {
-            return Err(CfgStop::Resource(CfgResource::ParentMemory));
-        }
+        // Memory is checked by each reservation, and the bytes for finishing
+        // are already held, so no headroom is asked for here. A headroom
+        // above live memory would also refuse to rebuild a flow within the
+        // peak that the parent already paid for.
         Ok(())
     }
 
@@ -414,18 +529,38 @@ impl<'a> CfgBudget<'a> {
         self.record_work(units, kind)
     }
 
-    /// Lends the session decoder scratch. The first call reserves its memory
-    /// as session-owned live bytes. Later flows reuse it without a new charge.
-    pub(crate) fn take_factory(&mut self) -> Result<InstructionInfoFactory, CfgStop> {
-        if let Some(factory) = self.factory.take() {
-            return Ok(factory);
+    /// Lends the session decoder for `image`. The first loan reserves the
+    /// decoder scratch as session-owned live bytes, and later loans reuse it
+    /// without a new charge. The scratch goes back to the session when the
+    /// loan is dropped, also while unwinding from a panic in a consumer
+    /// callback, so a panic never makes the session reserve it again.
+    pub(crate) fn lend_decoder<'i>(
+        &mut self,
+        image: &'i PeView<'i>,
+    ) -> Result<DecoderLoan<'i>, LoanError> {
+        let stored = self.shared.borrow_mut().factory.take();
+        let factory = match stored {
+            Some(factory) => factory,
+            None => {
+                self.reserve_bytes(Decoder::factory_bytes() as u64, Pool::Session)
+                    .map_err(LoanError::Stop)?;
+                InstructionInfoFactory::new()
+            }
+        };
+        let mut loan = DecoderLoan {
+            decoder: None,
+            shared: Rc::clone(&self.shared),
+        };
+        match Decoder::with_factory(image, factory) {
+            Ok(decoder) => {
+                loan.decoder = Some(decoder);
+                Ok(loan)
+            }
+            Err((_, factory)) => {
+                loan.store(factory);
+                Err(LoanError::Image)
+            }
         }
-        self.reserve_bytes(Decoder::factory_bytes() as u64, Pool::Session)?;
-        Ok(InstructionInfoFactory::new())
-    }
-
-    pub(crate) fn return_factory(&mut self, factory: InstructionInfoFactory) {
-        self.factory = Some(factory);
     }
 
     /// Lends the relocation index of `image`, building it once per image as
@@ -440,7 +575,9 @@ impl<'a> CfgBudget<'a> {
             if index.image_id() == image.id() {
                 return Ok(index);
             }
-            self.release_session(index.bytes());
+            let bytes = index.bytes();
+            drop(index);
+            self.release_session(bytes);
         }
         let bound = RelocationIndex::reserve_bound(image);
         self.reserve_bytes(bound, Pool::Session)?;
@@ -456,7 +593,9 @@ impl<'a> CfgBudget<'a> {
         };
         self.release_session(bound.saturating_sub(index.bytes()));
         if let Err(stop) = observed {
-            self.release_session(index.bytes());
+            let bytes = index.bytes();
+            drop(index);
+            self.release_session(bytes);
             return Err(stop);
         }
         Ok(index)
@@ -466,11 +605,23 @@ impl<'a> CfgBudget<'a> {
         self.relocations = Some(index);
     }
 
+    #[cfg_attr(test, track_caller)]
     fn release_session(&mut self, bytes: u64) {
-        let mut shared = self.shared.borrow_mut();
-        let bytes = bytes.min(shared.session_bytes);
-        shared.session_bytes -= bytes;
-        shared.live_bytes = shared.live_bytes.saturating_sub(bytes);
+        self.shared.borrow_mut().release(Pool::Session, bytes);
+    }
+
+    /// Marks the session inconsistent after a builder released more than it
+    /// held. Later reservations are then charged in full.
+    pub(crate) fn note_inconsistency(&mut self) {
+        self.shared.borrow_mut().inconsistent = true;
+        report_inconsistency();
+    }
+
+    /// Whether every release so far matched a reservation. After a release
+    /// that exceeded its pool, the session no longer reuses released
+    /// capacity and charges every later reservation to the parent in full.
+    pub fn accounting_consistent(&self) -> bool {
+        !self.shared.borrow().inconsistent
     }
 
     /// Charges construction work before `finish`, keeping the finish reserve
@@ -579,32 +730,48 @@ impl<'a> CfgBudget<'a> {
         Ok(())
     }
 
+    /// Reserves temporary memory. During `finish`, the bytes held for it
+    /// are used first, and only the rest is charged.
+    #[cfg_attr(test, track_caller)]
     pub(crate) fn reserve_temp(&mut self, bytes: u64) -> Result<(), CfgStop> {
         if bytes > u64::from(u32::MAX) {
             return Err(CfgStop::Resource(CfgResource::TempMemory));
         }
-        {
+        let held = {
             let shared = self.shared.borrow();
-            let temp_limit = self
-                .limits
-                .temp_live_bytes
-                .saturating_sub(shared.reserved_temp);
-            if bytes > temp_limit.saturating_sub(shared.temp_bytes) {
-                return Err(CfgStop::Resource(CfgResource::TempMemory));
+            if shared.finishing {
+                shared.held_temp.min(bytes)
+            } else {
+                0
             }
+        };
+        let charged = bytes - held;
+        if charged > 0 {
+            {
+                let shared = self.shared.borrow();
+                if charged
+                    > self
+                        .limits
+                        .temp_live_bytes
+                        .saturating_sub(shared.temp_bytes)
+                {
+                    return Err(CfgStop::Resource(CfgResource::TempMemory));
+                }
+            }
+            self.reserve_bytes(charged, Pool::Temp)?;
         }
-        self.reserve_bytes(bytes, Pool::Temp)
+        self.shared.borrow_mut().held_temp -= held;
+        Ok(())
     }
 
+    #[cfg_attr(test, track_caller)]
     pub(crate) fn release_temp(&mut self, bytes: u64) {
-        let mut shared = self.shared.borrow_mut();
-        let bytes = bytes.min(shared.temp_bytes);
-        shared.temp_bytes -= bytes;
-        shared.live_bytes = shared.live_bytes.saturating_sub(bytes);
+        self.shared.borrow_mut().release(Pool::Temp, bytes);
     }
 
     /// Reserve memory whose lifetime outlives construction. It is capped by
     /// the retained-memory limit and by the total live-memory limit.
+    #[cfg_attr(test, track_caller)]
     pub(crate) fn reserve_retained(&mut self, bytes: u64) -> Result<(), CfgStop> {
         if bytes > u64::from(u32::MAX) {
             return Err(CfgStop::Resource(CfgResource::RetainedMemory));
@@ -623,15 +790,9 @@ impl<'a> CfgBudget<'a> {
         self.reserve_bytes(bytes, Pool::Retained)
     }
 
+    #[cfg_attr(test, track_caller)]
     pub(crate) fn release_retained(&mut self, bytes: u64) {
-        Self::release_retained_shared(&self.shared, bytes);
-    }
-
-    fn release_retained_shared(shared: &Rc<RefCell<Shared>>, bytes: u64) {
-        let mut shared = shared.borrow_mut();
-        let bytes = bytes.min(shared.retained_bytes);
-        shared.retained_bytes -= bytes;
-        shared.live_bytes = shared.live_bytes.saturating_sub(bytes);
+        self.shared.borrow_mut().release(Pool::Retained, bytes);
     }
 
     /// Move accounted temporary memory to retained memory without charging
@@ -659,6 +820,7 @@ impl<'a> CfgBudget<'a> {
         Ok(())
     }
 
+    #[cfg_attr(test, track_caller)]
     fn reserve_bytes(&mut self, bytes: u64, pool: Pool) -> Result<(), CfgStop> {
         {
             let shared = self.shared.borrow();
@@ -671,8 +833,22 @@ impl<'a> CfgBudget<'a> {
                 return Err(CfgStop::Resource(CfgResource::LiveMemory));
             }
         }
-        self.parent.reserve(bytes).map_err(CfgStop::Budget)?;
+        // The parent pays only the growth above the highest live memory it
+        // was charged for. After an inconsistent release the live counter
+        // may be low, so every reservation is then charged in full.
+        let charged = {
+            let shared = self.shared.borrow();
+            if shared.inconsistent {
+                bytes
+            } else {
+                (shared.live_bytes + bytes).saturating_sub(shared.parent_charged)
+            }
+        };
+        if charged > 0 {
+            self.parent.reserve(charged).map_err(CfgStop::Budget)?;
+        }
         let mut shared = self.shared.borrow_mut();
+        shared.parent_charged += charged;
         shared.cumulative_bytes = shared.cumulative_bytes.saturating_add(bytes);
         match pool {
             Pool::Temp => shared.temp_bytes = shared.temp_bytes.saturating_add(bytes),
@@ -684,20 +860,78 @@ impl<'a> CfgBudget<'a> {
             .saturating_add(shared.retained_bytes)
             .saturating_add(shared.session_bytes);
         Self::touch_live(&mut shared);
+        debug_assert!(shared.inconsistent || shared.live_bytes <= shared.parent_charged);
+        #[cfg(test)]
+        crate::test_alloc::charge(bytes as i64);
         Ok(())
     }
 }
 
 impl Drop for CfgBudget<'_> {
-    /// Session-owned bytes stop being live. The parent keeps its cumulative
+    /// Session-owned bytes stop being live. The parent keeps the session's
     /// charge, as for every other release.
     fn drop(&mut self) {
-        self.factory = None;
         self.relocations = None;
         let mut shared = self.shared.borrow_mut();
+        shared.closed = true;
+        shared.factory = None;
         let bytes = shared.session_bytes;
-        shared.session_bytes = 0;
-        shared.live_bytes = shared.live_bytes.saturating_sub(bytes);
+        shared.release(Pool::Session, bytes);
+    }
+}
+
+/// Why the session decoder could not be lent.
+pub(crate) enum LoanError {
+    /// Reserving the decoder scratch was refused.
+    Stop(CfgStop),
+    /// The image is not a 32-bit PE image.
+    Image,
+}
+
+/// Session decoder lent to one build or one re-decode.
+pub(crate) struct DecoderLoan<'i> {
+    decoder: Option<Decoder<'i>>,
+    shared: Rc<RefCell<Shared>>,
+}
+
+impl DecoderLoan<'_> {
+    /// Gives the scratch back to an open session. A closed session already
+    /// released its bytes, so the scratch is destroyed instead. While the
+    /// counters are borrowed, which only an unwinding panic can cause, it is
+    /// destroyed too and the next loan reserves a new one.
+    fn store(&self, factory: InstructionInfoFactory) {
+        if let Ok(mut shared) = self.shared.try_borrow_mut()
+            && !shared.closed
+            && shared.factory.is_none()
+        {
+            shared.factory = Some(factory);
+        }
+    }
+}
+
+impl<'i> std::ops::Deref for DecoderLoan<'i> {
+    type Target = Decoder<'i>;
+
+    fn deref(&self) -> &Decoder<'i> {
+        self.decoder
+            .as_ref()
+            .expect("a loan holds its decoder until dropped")
+    }
+}
+
+impl std::ops::DerefMut for DecoderLoan<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.decoder
+            .as_mut()
+            .expect("a loan holds its decoder until dropped")
+    }
+}
+
+impl Drop for DecoderLoan<'_> {
+    fn drop(&mut self) {
+        if let Some(decoder) = self.decoder.take() {
+            self.store(decoder.into_factory());
+        }
     }
 }
 
@@ -722,8 +956,12 @@ impl std::ops::Deref for FlowLease {
 }
 
 impl Drop for FlowLease {
+    /// The vectors are destroyed before their bytes are released.
     fn drop(&mut self) {
-        CfgBudget::release_retained_shared(&self.shared, self.flow.live_bytes);
+        let bytes = self.flow.live_bytes;
+        let empty = Flow::empty(self.flow.key, self.flow.status);
+        drop(std::mem::replace(&mut self.flow, empty));
+        self.shared.borrow_mut().release(Pool::Retained, bytes);
     }
 }
 
