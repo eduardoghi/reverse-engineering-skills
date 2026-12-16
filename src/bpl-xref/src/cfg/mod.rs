@@ -43,16 +43,34 @@ const RESOLVE_WORK: u64 = 2;
 /// times conflicts, so no reserve per instruction bounds it, and it may only
 /// use the work above the reserve.
 const FINISH_WORK_PER_INSTRUCTION: u64 = 96;
-/// Finish work kept aside per decoded instruction, and once more per flow,
-/// from the first time two decoded candidates overlap. The overlap
-/// resolution of `finish` cannot take it.
+/// Finish work kept aside per candidate for the greedy fallback while the
+/// candidates fit in 17 bits, and the least per candidate at any size.
 const FINISH_WORK_PER_OVERLAPPING_INSTRUCTION: u64 = 117;
-/// Candidates below which the overlap share covers the fallback. It counts
-/// 17 levels of the queue of the fallback and 18 steps of a binary search.
-/// A flow with more, which only options above `MAX_FLOW_INSTRUCTIONS` allow,
-/// does not fall back.
-const FALLBACK_CANDIDATES: usize = 1 << 17;
-const _: () = assert!((MAX_FLOW_INSTRUCTIONS as usize) < FALLBACK_CANDIDATES);
+/// Bits of a candidate count that `FINISH_WORK_PER_OVERLAPPING_INSTRUCTION`
+/// covers.
+const FALLBACK_BASE_BITS: u64 = 17;
+const _: () = assert!(MAX_FLOW_INSTRUCTIONS < 1 << FALLBACK_BASE_BITS);
+
+/// Finish work kept aside for the greedy fallback of `count` decoded
+/// candidates, per candidate and once more, from the first time two of them
+/// overlap. The overlap resolution of `finish` cannot take it, and the
+/// fallback is charged the same amount.
+///
+/// With `s = search_work(count)`, the queue holds at most `count` entries,
+/// so its levels below the root are at most `s - 2`. Per candidate the
+/// fallback makes at most `3 (s - 2)` comparisons in the queue (one level
+/// each to push, two to pop), `s` in the binary search of a branch target,
+/// 30 window steps and 14 more for its arrays, marks and map operations,
+/// `4 s + 38` in all. Once per flow, the search of the entry and its push
+/// take `s + 1`. Each bit above 17 adds 4 to the 117 units, which keeps
+/// them at least 7 above that bound at every size.
+pub(crate) fn fallback_work(count: usize) -> u64 {
+    let extra_bits = search_work(count).saturating_sub(FALLBACK_BASE_BITS + 1);
+    FINISH_WORK_PER_OVERLAPPING_INSTRUCTION
+        .saturating_add(4 * extra_bits)
+        .saturating_mul((count as u64).saturating_add(1))
+}
+
 /// Finish bytes kept aside per decoded instruction, the bound below rounded
 /// up to 16 bytes.
 const FINISH_TEMP_PER_INSTRUCTION: u64 = finish_bytes_per_instruction().next_multiple_of(16);
@@ -602,7 +620,7 @@ impl Flow {
 
 #[cfg(test)]
 mod tests {
-    use super::search_work;
+    use super::{FINISH_WORK_PER_OVERLAPPING_INSTRUCTION, fallback_work, search_work};
     use std::cell::Cell;
 
     /// Most comparator and predicate calls of `binary_search_by_key` and
@@ -648,5 +666,51 @@ mod tests {
         }
         assert!(most_comparisons(0) <= search_work(0));
         assert_eq!(search_work(usize::MAX), u64::from(usize::BITS) + 1);
+    }
+
+    /// Below 131,072 candidates the reserve of the fallback is 117 units per
+    /// candidate and once more. From there each bit of the count adds 4 units
+    /// per candidate, so the increase for one candidate more is the whole
+    /// difference at a power of two. Per candidate it stays above the bound
+    /// of the fallback, `4 s + 38`, and above the `s + 1` paid once per flow,
+    /// and it saturates instead of overflowing.
+    #[test]
+    fn the_fallback_reserve_grows_with_the_bits_of_the_candidate_count() {
+        for count in 0..1 << 17 {
+            assert_eq!(fallback_work(count), 117 * (count as u64 + 1), "{count}");
+        }
+        assert_eq!(FINISH_WORK_PER_OVERLAPPING_INSTRUCTION, 117);
+        let per = |count: usize| fallback_work(count) / (count as u64 + 1);
+        assert_eq!(per(131_071), 117);
+        assert_eq!(per(131_072), 121);
+        assert_eq!(per(131_073), 121);
+        assert_eq!(fallback_work(131_072) - fallback_work(131_071), 524_409);
+        assert_eq!(fallback_work(131_073) - fallback_work(131_072), 121);
+        assert_eq!(per(262_143), 121);
+        assert_eq!(per(262_144), 125);
+        assert_eq!(per(1 << 20), 133);
+        let largest = u32::MAX as usize;
+        assert_eq!(per(largest), 117 + 4 * 15);
+        assert_eq!(fallback_work(largest), 177 * (1 << 32));
+        assert_eq!(fallback_work(usize::MAX), u64::MAX);
+        let mut sizes: Vec<usize> = (0..usize::BITS)
+            .flat_map(|bit| {
+                let power = 1usize << bit;
+                [power - 1, power, power + 1]
+            })
+            .collect();
+        sizes.push(usize::MAX - 1);
+        sizes.sort_unstable();
+        for pair in sizes.windows(2) {
+            assert!(fallback_work(pair[0]) <= fallback_work(pair[1]), "{pair:?}");
+        }
+        for count in sizes.into_iter().filter(|&count| count <= largest) {
+            let search = search_work(count);
+            assert!(per(count) >= 4 * search + 38, "{count}");
+            assert!(per(count) > search, "{count}");
+            if search >= 18 {
+                assert_eq!(per(count), 4 * search + 38 + 7, "{count}");
+            }
+        }
     }
 }

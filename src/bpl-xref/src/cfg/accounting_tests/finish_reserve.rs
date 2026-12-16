@@ -14,6 +14,7 @@ use super::super::build::{FINISH_LOSSES, FinishLoss, take_meter, with_ceiling};
 use super::*;
 
 mod exhaustion;
+mod large_flows;
 
 const TEXT_RVA: u32 = 0x1000;
 
@@ -1196,7 +1197,7 @@ fn the_overlap_share_of_the_reserve_fits_the_quotas() {
                     with += 1;
                     assert_eq!(
                         r.probe.work_reserve,
-                        linear + FINISH_WORK_PER_OVERLAPPING_INSTRUCTION * (decoded + 1),
+                        linear + fallback_work(decoded as usize),
                         "tail {tail}, flow {flow}: {r:?}"
                     );
                 }

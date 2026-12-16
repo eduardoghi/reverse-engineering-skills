@@ -260,7 +260,7 @@ struct Builder<'a, 'b, 'c> {
     finish_work: u64,
     finish_temp: u64,
     /// Two decoded candidates overlap, so `finish_work` holds
-    /// `FINISH_WORK_PER_OVERLAPPING_INSTRUCTION` per candidate and once more.
+    /// `fallback_work` of the candidates.
     overlap_seen: bool,
     /// Structures of the settled recovery state.
     structures: StructureState,
@@ -629,8 +629,11 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
             } else {
                 0
             };
+            // The share per candidate grows with the bits of the count, so
+            // the increase is the whole difference.
+            let candidates = self.decoded.len();
             let overlapping = if self.overlap_seen {
-                FINISH_WORK_PER_OVERLAPPING_INSTRUCTION
+                fallback_work(candidates + 1).saturating_sub(fallback_work(candidates))
             } else {
                 0
             };
@@ -701,10 +704,9 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
             // checked against what is left of the quotas.
             if !self.overlap_seen && self.overlaps_decoded(pc, len) {
                 self.overlap_seen = true;
-                self.finish_work = self.finish_work.saturating_add(
-                    FINISH_WORK_PER_OVERLAPPING_INSTRUCTION
-                        .saturating_mul(self.decoded.len() as u64 + 2),
-                );
+                self.finish_work = self
+                    .finish_work
+                    .saturating_add(fallback_work(self.decoded.len() + 1));
                 if let Err(stop) = self.sync_finish_reserve() {
                     restore(self);
                     self.stop(stop);
@@ -1601,11 +1603,7 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
             Ok(()) => Ok(None),
             // Without an overlap the first pass ends the resolution and is
             // paid by the linear reserve, so this refusal needs one.
-            Err(stop)
-                if self.overlap_seen
-                    && is_work_stop(&stop)
-                    && self.decoded.len() < FALLBACK_CANDIDATES =>
-            {
+            Err(stop) if self.overlap_seen && is_work_stop(&stop) => {
                 self.budget.release_work_reserve();
                 self.resolve_greedy()?;
                 Ok(Some(resource_reason(stop)))
@@ -1625,9 +1623,9 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
     }
 
     /// Fallback of the final resolution, paid by the overlap share of the
-    /// reserve, `FINISH_WORK_PER_OVERLAPPING_INSTRUCTION` per candidate and
-    /// once more, before it runs. It starts from the decoded set, not from
-    /// the state of the refused resolution, whose arrays are already gone.
+    /// reserve, `fallback_work` of the candidates, before it runs. It starts
+    /// from the decoded set, not from the state of the refused resolution,
+    /// whose arrays are already gone.
     ///
     /// Like the exact resolution of `finish`, which resolves against
     /// `StructureState::default()`, it has no structural successors and no
@@ -1637,7 +1635,7 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
         if count == 0 {
             return Ok(());
         }
-        let units = FINISH_WORK_PER_OVERLAPPING_INSTRUCTION.saturating_mul(count as u64 + 1);
+        let units = fallback_work(count);
         self.budget.charge_work(units, WorkKind::Construction)?;
         let bytes = overlap::greedy_bytes(count as u64);
         self.temp_reserve(bytes)?;

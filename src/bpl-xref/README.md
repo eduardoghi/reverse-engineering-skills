@@ -468,8 +468,9 @@ reserve stops decoding before the instruction that needed it. The reserve holds
 96 units per decoded instruction for the linear part of `finish`, which
 includes finding the overlaps and the first pass of the resolution. From the
 first time two decoded candidates overlap, it also holds 117 units per
-candidate and once more for a greedy fallback. The rest of the exact
-resolution only uses the work above the reserve.
+candidate and once more for a greedy fallback, more past 131 071 candidates as
+described below. The rest of the exact resolution only uses the work above the
+reserve.
 
 When the exact resolution of `finish` is refused by `FlowWork`, `SessionWork`
 or `ParentWork`, its arrays are released, and the fallback, paid by its share
@@ -489,9 +490,13 @@ makes at most 48 comparisons in its priority queue, 30 steps in the windows of
 14 candidates on each side, 18 in the binary search of a branch target and 14
 more for its arrays, marks and map operations. A map insertion or removal
 counts as one unit, as elsewhere in the CFG work. The tests count each of these
-operations, and the shapes they build need at most 55 per candidate. A flow
-built with a larger `max_instructions` that reaches 131 072 candidates has no
-fallback and is emptied when the exact resolution is refused.
+operations, and below 131 072 candidates the shapes they build need at most 55
+per candidate. A flow built with a larger `max_instructions` holds 4 units more
+per candidate for each bit of its candidate count above 17, for the three
+comparisons of a deeper queue level and the one of a longer search, so 121
+units from 131 072 candidates and 125 from 262 144. Decoding holds and the
+fallback is charged the same function of the candidate count, and the increase
+at a power of two is checked against the quotas like any other.
 
 The share of the fallback is a cost in capacity. With the default limits, a
 flow with one overlap at its start keeps the exact result up to about 30 400
