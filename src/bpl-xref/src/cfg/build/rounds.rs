@@ -521,7 +521,6 @@ impl Builder<'_, '_, '_> {
         let mut host = ResolveHost {
             budget: self.budget,
             temp_bytes: &mut self.temp_bytes,
-            reserved: true,
         };
         overlap::resolve(
             &input,

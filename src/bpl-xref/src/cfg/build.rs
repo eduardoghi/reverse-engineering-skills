@@ -259,6 +259,9 @@ struct Builder<'a, 'b, 'c> {
     temp_bytes: u64,
     finish_work: u64,
     finish_temp: u64,
+    /// Two decoded candidates overlap, so `finish_work` holds
+    /// `FINISH_WORK_PER_OVERLAPPING_INSTRUCTION` per candidate and once more.
+    overlap_seen: bool,
     /// Structures of the settled recovery state.
     structures: StructureState,
     /// Finish work and bytes kept aside for the structures of the current state.
@@ -379,6 +382,7 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
             temp_bytes: 0,
             finish_work: 0,
             finish_temp: 0,
+            overlap_seen: false,
             structures: StructureState::default(),
             structure_finish: (0, 0),
             unsettled: false,
@@ -585,6 +589,16 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
         }
     }
 
+    /// Whether the instruction of `len` bytes at `pc` overlaps a decoded
+    /// candidate. An instruction has at most 15 bytes, so only candidates
+    /// that start up to 14 bytes before `pc` or inside it can overlap it.
+    fn overlaps_decoded(&self, pc: u32, len: u32) -> bool {
+        let end = pc.saturating_add(len);
+        self.decoded
+            .range(pc.saturating_sub(rounds::MAX_INSTRUCTION_BYTES - 1)..end)
+            .any(|(&start, decoded)| start != pc && decoded.end(start) > pc)
+    }
+
     /// Exploration. Every candidate is decoded on its own. A failed decode
     /// ends only its own path, and a quota stop ends exploration.
     fn decode(&mut self, decoder: &mut Decoder<'_>, kind: WorkKind) {
@@ -609,20 +623,32 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
                 self.stop_with(PartialReason::Resource(CfgResource::SingleFlow));
                 return;
             }
-            let previous = (self.finish_work, self.finish_temp);
+            let previous = (self.finish_work, self.finish_temp, self.overlap_seen);
             let per_flow = if self.decoded.is_empty() {
                 FINISH_TEMP_PER_FLOW
             } else {
                 0
             };
-            self.finish_work = self.finish_work.saturating_add(FINISH_WORK_PER_INSTRUCTION);
+            let overlapping = if self.overlap_seen {
+                FINISH_WORK_PER_OVERLAPPING_INSTRUCTION
+            } else {
+                0
+            };
+            self.finish_work = self
+                .finish_work
+                .saturating_add(FINISH_WORK_PER_INSTRUCTION)
+                .saturating_add(overlapping);
             self.finish_temp = self
                 .finish_temp
                 .saturating_add(FINISH_TEMP_PER_INSTRUCTION)
                 .saturating_add(per_flow);
             // Restoring a smaller reserve only releases bytes.
             let restore = |builder: &mut Self| {
-                (builder.finish_work, builder.finish_temp) = previous;
+                (
+                    builder.finish_work,
+                    builder.finish_temp,
+                    builder.overlap_seen,
+                ) = previous;
                 let restored = builder.sync_finish_reserve();
                 debug_assert!(restored.is_ok());
             };
@@ -669,6 +695,21 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
                 restore(self);
                 self.mark_failed(pc, Failure::Crosses);
                 continue;
+            }
+            // The first overlap keeps aside its share for every candidate,
+            // this one included, and once more per flow. The increase is
+            // checked against what is left of the quotas.
+            if !self.overlap_seen && self.overlaps_decoded(pc, len) {
+                self.overlap_seen = true;
+                self.finish_work = self.finish_work.saturating_add(
+                    FINISH_WORK_PER_OVERLAPPING_INSTRUCTION
+                        .saturating_mul(self.decoded.len() as u64 + 2),
+                );
+                if let Err(stop) = self.sync_finish_reserve() {
+                    restore(self);
+                    self.stop(stop);
+                    return;
+                }
             }
             // The identity of a call target, or of the stub after a `ret`,
             // is read before the record.
@@ -750,7 +791,6 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
         let mut host = ResolveHost {
             budget: self.budget,
             temp_bytes: &mut self.temp_bytes,
-            reserved: false,
         };
         overlap::resolve(&input, &mut excluded, &mut reach, &mut host)?;
         let rejected = excluded.iter().filter(|&&value| value).count() as u64;
@@ -843,7 +883,9 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
             Some(reason) => FlowStatus::Partial(reason),
             None => FlowStatus::Complete,
         };
-        if let Err(stop) = self.resolve_final() {
+        let resolved = self.resolve_final();
+        self.budget.release_work_reserve();
+        if let Err(stop) = resolved {
             return self.empty_result(key, resource_reason(stop));
         }
         if self.unsettled {
@@ -1519,6 +1561,21 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
         if self.resolved {
             return Ok(());
         }
+        // A conflict needs two overlapping candidates, and decoding kept the
+        // overlap share of the reserve at the first of them.
+        #[cfg(test)]
+        {
+            let mut max_end = 0u32;
+            let overlap = self.decoded.iter().any(|(&start, decoded)| {
+                let inside = start < max_end;
+                max_end = max_end.max(decoded.end(start));
+                inside
+            });
+            assert!(
+                !overlap || self.overlap_seen,
+                "overlap not seen while decoding"
+            );
+        }
         if !self.structural_roots {
             return self.resolve_overlaps();
         }
@@ -1715,20 +1772,21 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
     }
 }
 
-/// Charges and reservations of one overlap resolution.
+/// Charges and reservations of one overlap resolution. In `finish`, the
+/// first pass is part of the linear work held for it and draws on the
+/// reserve. The rest, and every pass of the recovery rounds, keeps the
+/// reserve aside.
 struct ResolveHost<'x, 'c> {
     budget: &'x mut CfgBudget<'c>,
     temp_bytes: &'x mut u64,
-    /// The work keeps the finish reserve aside, as in the recovery rounds.
-    reserved: bool,
 }
 
 impl overlap::Host for ResolveHost<'_, '_> {
-    fn pay(&mut self, units: u64) -> Result<(), CfgStop> {
-        if self.reserved {
-            self.budget.charge_reserved_work(units)
-        } else {
+    fn pay(&mut self, units: u64, charge: overlap::Charge) -> Result<(), CfgStop> {
+        if charge == overlap::Charge::Linear && self.budget.finishing() {
             self.budget.charge_work(units, WorkKind::Construction)
+        } else {
+            self.budget.charge_reserved_work(units)
         }
     }
 

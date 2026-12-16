@@ -38,10 +38,15 @@ const RECENT_EVICTIONS: usize = 128;
 /// One reachability pass of overlap resolution, per candidate.
 const RESOLVE_WORK: u64 = 2;
 /// Finish work kept aside per decoded instruction. It covers the linear
-/// part of `finish` only. Overlap resolution grows with candidates times
-/// conflicts, so no reserve per instruction bounds it, and a flow whose
-/// resolution exceeds the flow or session work is emptied in `finish`.
+/// part of `finish`, including the detection of overlaps and the first pass
+/// of their resolution. The rest of the resolution grows with candidates
+/// times conflicts, so no reserve per instruction bounds it, and it may only
+/// use the work above the reserve.
 const FINISH_WORK_PER_INSTRUCTION: u64 = 96;
+/// Finish work kept aside per decoded instruction, and once more per flow,
+/// from the first time two decoded candidates overlap. The overlap
+/// resolution of `finish` cannot take it.
+const FINISH_WORK_PER_OVERLAPPING_INSTRUCTION: u64 = 117;
 /// Finish bytes kept aside per decoded instruction, the bound below rounded
 /// up to 16 bytes.
 const FINISH_TEMP_PER_INSTRUCTION: u64 = finish_bytes_per_instruction().next_multiple_of(16);

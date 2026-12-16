@@ -577,7 +577,6 @@ fn finish_peak_fits_the_held_bytes_when_the_tree_resolves() {
             let run =
                 super::super::build::with_ceiling(Some(0), || roomy(&data, TEXT_RVA, options));
             run.assert_reserve_was_enough(&format!("overlap({n})"));
-            assert_eq!(run.losses, [0; 5], "overlap({n}): {run:?}");
         }
     }
     for (name, data, options) in structure_cases() {
@@ -828,6 +827,60 @@ fn overlap_resolution_can_empty_a_decoded_flow_for_lack_of_work() {
         }
     }
     assert!(emptied > 0, "no overlap shape ran out of work in finish");
+}
+
+/// Branches to the next instruction, then a branch into the immediate of a
+/// `mov` whose bytes hold a `ret`, so two candidates overlap, and `tail`
+/// more branches.
+fn late_overlap(head: usize, tail: usize) -> Vec<u8> {
+    let mut text = [0x74, 0x00].repeat(head);
+    text.extend_from_slice(&[0x74, 0x01, 0xb8, 0xc3, 0x90, 0x90, 0x90]);
+    text.extend([0x74, 0x00].repeat(tail));
+    text.push(0xc3);
+    text
+}
+
+/// From the first overlap on, decoding keeps aside the overlap share of the
+/// reserve for every candidate and once more. The increase is checked
+/// against what is left of the session and the flow, so the instruction that
+/// reveals the overlap is refused when they cannot pay it, and `finish`
+/// always starts with the whole reserve, which `arm_finish_probe` checks
+/// against the quotas in every test.
+#[test]
+fn the_overlap_share_of_the_reserve_fits_the_quotas() {
+    warm_up();
+    let options = options(false, false);
+    let (mut with, mut without) = (0, 0);
+    for tail in [0usize, 1, 5, 40] {
+        let data = big_image(&late_overlap(500, tail));
+        for flow in (30_000u64..=170_000).step_by(1_000) {
+            for session in [flow, 1 << 40] {
+                let limits = CfgLimits {
+                    flow_work: flow,
+                    session_work: session,
+                    ..CfgLimits::default()
+                };
+                let r = run(&data, TEXT_RVA, options, None, limits);
+                let decoded = r.probe.decoded as u64;
+                let linear = FINISH_WORK_PER_INSTRUCTION * decoded;
+                if r.probe.work_reserve == linear {
+                    without += 1;
+                } else {
+                    with += 1;
+                    assert_eq!(
+                        r.probe.work_reserve,
+                        linear + FINISH_WORK_PER_OVERLAPPING_INSTRUCTION * (decoded + 1),
+                        "tail {tail}, flow {flow}: {r:?}"
+                    );
+                }
+                assert!(r.probe.work_reserve <= r.probe.work_room);
+            }
+        }
+    }
+    assert!(
+        with > 100 && without > 100,
+        "{with} with, {without} without"
+    );
 }
 
 /// Held bytes against the peak of `finish` on every shape, for the

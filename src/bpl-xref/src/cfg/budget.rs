@@ -369,6 +369,10 @@ pub(crate) struct FinishProbe {
     /// Real heap peak above the heap when the check started.
     pub real_peak: i64,
     pub armed: bool,
+    /// Work reserve when the check started.
+    pub work_reserve: u64,
+    /// Work left in the session, the flow and the parent then, the smallest.
+    pub work_room: u64,
 }
 
 #[cfg(test)]
@@ -709,13 +713,19 @@ impl<'a> CfgBudget<'a> {
         Ok(())
     }
 
-    /// Starts `finish`. The work reserve returns to the quotas, and the held
-    /// bytes serve the temporary reservations of `finish` without a second
-    /// charge.
+    /// Starts `finish`. The held bytes serve the temporary reservations of
+    /// `finish` without a second charge. The work reserve stays aside until
+    /// `release_work_reserve`, so that work charged with
+    /// `charge_reserved_work` before it cannot take it.
     pub(crate) fn begin_finish(&mut self) {
         let mut shared = self.shared.borrow_mut();
-        shared.reserved_work = 0;
         shared.finishing = true;
+    }
+
+    /// Returns the work reserve to the quotas, for the stages of `finish`
+    /// that it was kept for.
+    pub(crate) fn release_work_reserve(&mut self) {
+        self.shared.borrow_mut().reserved_work = 0;
     }
 
     /// Starts the check of one `finish` built by `Builder::finish`, once the
@@ -724,15 +734,29 @@ impl<'a> CfgBudget<'a> {
     /// flow could lack memory with nothing left to charge.
     #[cfg(test)]
     pub(crate) fn arm_finish_probe(&self, decoded: usize) {
-        let held = self.shared.borrow().held_temp;
+        let shared = self.shared.borrow();
+        let held = shared.held_temp;
+        let work_room = (self.limits.session_work.saturating_sub(shared.session_work))
+            .min(self.limits.flow_work.saturating_sub(shared.flow_work))
+            .min(self.parent.remaining_work());
+        // Every increase of the reserve was checked against the quotas.
+        assert!(
+            shared.reserved_work <= work_room,
+            "finish starts with a work reserve of {} and {} left",
+            shared.reserved_work,
+            work_room
+        );
         FINISH_PROBE.with(|probe| {
             probe.set(FinishProbe {
                 held,
                 decoded,
                 armed: true,
+                work_reserve: shared.reserved_work,
+                work_room,
                 ..FinishProbe::default()
             });
         });
+        drop(shared);
         crate::test_alloc::finish_begin();
     }
 
@@ -753,8 +777,7 @@ impl<'a> CfgBudget<'a> {
         self.shared.borrow().reserved_work
     }
 
-    /// Whether `finish` runs, for the tests of its vector growth.
-    #[cfg(test)]
+    /// Whether `finish` runs.
     pub(crate) fn finishing(&self) -> bool {
         self.shared.borrow().finishing
     }
@@ -780,6 +803,7 @@ impl<'a> CfgBudget<'a> {
         let held = {
             let mut shared = self.shared.borrow_mut();
             shared.finishing = false;
+            shared.reserved_work = 0;
             std::mem::take(&mut shared.held_temp)
         };
         if held > 0 {

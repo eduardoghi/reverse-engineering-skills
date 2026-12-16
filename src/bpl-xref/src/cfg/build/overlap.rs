@@ -48,10 +48,20 @@ pub(super) struct Input<'a> {
     pub ranges: &'a [(u32, u32, u32)],
 }
 
+/// Which work a payment is for.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Charge {
+    /// The first pass of the classic loop, which the linear work held for
+    /// `finish` covers.
+    Linear,
+    /// Everything else, above the work held for `finish`.
+    Above,
+}
+
 /// What a resolution charges and reserves through.
 pub(super) trait Host {
     /// Pays `units` of work before they run.
-    fn pay(&mut self, units: u64) -> Result<(), CfgStop>;
+    fn pay(&mut self, units: u64, charge: Charge) -> Result<(), CfgStop>;
     /// Reserves temporary bytes before they are allocated.
     fn reserve(&mut self, bytes: u64) -> Result<(), CfgStop>;
     /// Releases temporary bytes after they were freed.
@@ -213,7 +223,12 @@ fn classic(
         if spent.saturating_add(pass) > ceiling {
             return Ok(false);
         }
-        host.pay(pass)?;
+        let charge = if spent == 0 {
+            Charge::Linear
+        } else {
+            Charge::Above
+        };
+        host.pay(pass, charge)?;
         spent += pass;
         #[cfg(test)]
         METER.with(|meter| {
@@ -477,7 +492,10 @@ impl<'a, 'h> Tree<'a, 'h> {
         host: &'h mut dyn Host,
     ) -> Result<(), CfgStop> {
         let costs = Costs::new(inp);
-        host.pay((costs.setup() + costs.adjacency()) * TOUCH_WORK)?;
+        host.pay(
+            (costs.setup() + costs.adjacency()) * TOUCH_WORK,
+            Charge::Above,
+        )?;
         let n = inp.keys.len();
         let edges = costs.edges as usize;
         let Scratch {
@@ -532,7 +550,7 @@ impl<'a, 'h> Tree<'a, 'h> {
     }
 
     fn paid(&mut self, units: u64) -> Result<(), CfgStop> {
-        self.host.pay(units * TOUCH_WORK)?;
+        self.host.pay(units * TOUCH_WORK, Charge::Above)?;
         #[cfg(test)]
         {
             self.meter.0 += units;
@@ -1224,7 +1242,7 @@ pub(super) mod tests {
     }
 
     impl Host for TestHost {
-        fn pay(&mut self, units: u64) -> Result<(), CfgStop> {
+        fn pay(&mut self, units: u64, _: Charge) -> Result<(), CfgStop> {
             self.payments += 1;
             if self.refuse == Some(self.payments) {
                 return Err(CfgStop::Resource(CfgResource::FlowWork));
