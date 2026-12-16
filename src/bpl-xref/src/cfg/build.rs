@@ -23,6 +23,7 @@ use crate::x86::{
 use crate::{PeView, Rva, Va};
 
 mod exceptions;
+mod overlap;
 mod rounds;
 mod rtl;
 mod tables;
@@ -231,10 +232,6 @@ const FLOW_TREE_BYTES: u64 = btree_node_bytes::<u32, Decoded>()
     + 2 * btree_node_bytes::<u32, ()>();
 /// Root of the leader tree of `finish`.
 const LEADER_TREE_BYTES: u64 = btree_node_bytes::<u32, ()>();
-/// Index arrays of overlap resolution (key, record, three flags, cover and
-/// stack).
-const RESOLVE_TEMP_PER_CANDIDATE: u64 =
-    (3 * size_of::<u32>() + size_of::<Decoded>() + 3 * size_of::<bool>()) as u64;
 
 /// Asked by `finish` when the transfer of a flow of the given status and size
 /// to the retained pool is refused. It may evict cached flows and returns
@@ -728,7 +725,7 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
             // them are reachable when nothing is rejected.
             return Ok(());
         }
-        let bytes = (count as u64).saturating_mul(RESOLVE_TEMP_PER_CANDIDATE);
+        let bytes = overlap::temp_bytes(count as u64, 0);
         self.temp_reserve(bytes)?;
         let result = self.resolve_with_arrays(count);
         self.temp_release(bytes);
@@ -738,84 +735,20 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
     fn resolve_with_arrays(&mut self, count: usize) -> Result<(), CfgStop> {
         let keys: Vec<u32> = self.decoded.keys().copied().collect();
         let records: Vec<Decoded> = self.decoded.values().copied().collect();
-        let graph = CandidateGraph {
+        let input = overlap::Input {
             keys: &keys,
             records: &records,
             end_rva: self.end_rva,
             start: keys.binary_search(&self.start_rva).ok(),
             structural: &[],
+            ranges: &[],
         };
         let mut excluded = vec![false; count];
         let mut reach = vec![false; count];
-        let mut probe = vec![false; count];
-        let mut cover = vec![0u32; count];
-        let mut stack: Vec<u32> = Vec::with_capacity(count);
-        let mut repairs = 0u32;
-        loop {
-            self.budget
-                .charge_work(count as u64 * RESOLVE_WORK, WorkKind::Construction)?;
-            graph.reach(&excluded, &mut reach, &mut stack);
-            // First reachable candidate that starts inside a lower reachable
-            // candidate, and the lower candidate that covers it.
-            let mut max_end = 0u32;
-            let mut coverer = 0usize;
-            let mut conflict = None;
-            for index in 0..count {
-                if !reach[index] {
-                    continue;
-                }
-                if keys[index] < max_end {
-                    conflict = Some((coverer, index));
-                    break;
-                }
-                let end = records[index].end(keys[index]);
-                if end > max_end {
-                    max_end = end;
-                    coverer = index;
-                }
-            }
-            if let Some((lower, higher)) = conflict {
-                // The lower start wins only if it stays reachable without the
-                // higher one. A lower candidate reached only through the
-                // higher one cannot invalidate its own predecessor, so it is
-                // the one rejected. This keeps resolution from oscillating.
-                self.budget
-                    .charge_work(count as u64 * RESOLVE_WORK, WorkKind::Construction)?;
-                excluded[higher] = true;
-                graph.reach(&excluded, &mut probe, &mut stack);
-                if !probe[lower] {
-                    excluded[higher] = false;
-                    excluded[lower] = true;
-                }
-                continue;
-            }
-            if repairs >= MAX_REPAIR_ROUNDS {
-                break;
-            }
-            let mut running = 0u32;
-            for index in 0..count {
-                cover[index] = running;
-                if reach[index] {
-                    running = running.max(records[index].end(keys[index]));
-                }
-            }
-            let mut repaired = false;
-            for index in (0..count).filter(|&index| reach[index]) {
-                for successor in graph.successors(index) {
-                    if let Ok(next) = keys.binary_search(&successor)
-                        && excluded[next]
-                        && cover[next] <= keys[next]
-                    {
-                        excluded[next] = false;
-                        repaired = true;
-                    }
-                }
-            }
-            if !repaired {
-                break;
-            }
-            repairs += 1;
-        }
+        let budget = &mut *self.budget;
+        overlap::resolve(&input, &mut excluded, &mut reach, &mut |units| {
+            budget.charge_work(units, WorkKind::Construction)
+        })?;
         let rejected = excluded.iter().filter(|&&value| value).count() as u64;
         self.temp_reserve(rejected.saturating_mul(REJECTED_BYTES))?;
         for index in 0..count {
@@ -1778,56 +1711,6 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
     }
 }
 
-/// Candidate instructions in address order, for overlap resolution.
-struct CandidateGraph<'a> {
-    keys: &'a [u32],
-    records: &'a [Decoded],
-    end_rva: u32,
-    start: Option<usize>,
-    /// Structural successors `(site, target)` of the current state, sorted.
-    structural: &'a [(u32, u32)],
-}
-
-impl CandidateGraph<'_> {
-    fn successors(&self, index: usize) -> impl Iterator<Item = u32> + '_ {
-        let site = self.keys[index];
-        let first = self.structural.partition_point(|&(from, _)| from < site);
-        let structural = self.structural[first..]
-            .iter()
-            .take_while(move |&&(from, _)| from == site)
-            .map(|&(_, target)| target);
-        self.records[index]
-            .successors(site, self.end_rva)
-            .into_iter()
-            .flatten()
-            .chain(structural)
-    }
-
-    /// Marks the candidates reachable from the entry without passing through
-    /// an excluded candidate.
-    fn reach(&self, excluded: &[bool], reach: &mut [bool], stack: &mut Vec<u32>) {
-        reach.fill(false);
-        stack.clear();
-        if let Some(index) = self.start
-            && !excluded[index]
-        {
-            reach[index] = true;
-            stack.push(index as u32);
-        }
-        while let Some(index) = stack.pop() {
-            for successor in self.successors(index as usize) {
-                if let Ok(next) = self.keys.binary_search(&successor)
-                    && !excluded[next]
-                    && !reach[next]
-                {
-                    reach[next] = true;
-                    stack.push(next as u32);
-                }
-            }
-        }
-    }
-}
-
 fn mark_partial(status: &mut FlowStatus, reason: PartialReason) {
     if *status == FlowStatus::Complete {
         *status = FlowStatus::Partial(reason);
@@ -2364,7 +2247,7 @@ mod tests {
         assert_eq!(QUEUE_BYTES, 31);
         assert_eq!(FAILED_BYTES, 34);
         assert_eq!(FLOW_TREE_BYTES, 800);
-        assert_eq!(RESOLVE_TEMP_PER_CANDIDATE, 31);
+        assert_eq!(overlap::temp_bytes(1, 0), 31);
     }
 
     #[test]

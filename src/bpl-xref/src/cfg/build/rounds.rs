@@ -9,6 +9,7 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::Hasher;
 
 use super::exceptions::FrameSet;
+use super::overlap;
 use super::rtl::Mark;
 use super::tables::TableSet;
 use super::*;
@@ -486,11 +487,7 @@ impl Builder<'_, '_, '_> {
     /// and data ranges of one state. Nothing is removed from the explored set.
     pub(super) fn resolve_kept(&mut self, structure: &Structure) -> Result<Resolution, CfgStop> {
         let count = self.decoded.len();
-        // Keys, records, kept and excluded flags, probe, cover and stack.
-        let per_candidate = 4 + size_of::<Decoded>() as u64 + 2 + 1 + 4 + 4;
-        let bytes = (count as u64)
-            .saturating_mul(per_candidate)
-            .saturating_add(structure.ranges.len() as u64);
+        let bytes = overlap::temp_bytes(count as u64, structure.ranges.len() as u64);
         self.temp_reserve(bytes)?;
         let keys: Vec<u32> = self.decoded.keys().copied().collect();
         let records: Vec<Decoded> = self.decoded.values().copied().collect();
@@ -508,128 +505,26 @@ impl Builder<'_, '_, '_> {
         Ok(resolution)
     }
 
-    #[allow(clippy::needless_range_loop)]
     fn settle(
         &mut self,
         resolution: &mut Resolution,
         structure: &Structure,
     ) -> Result<(), CfgStop> {
-        let count = resolution.keys.len();
-        let graph = CandidateGraph {
+        let input = overlap::Input {
             keys: &resolution.keys,
             records: &resolution.records,
             end_rva: self.end_rva,
             start: resolution.keys.binary_search(&self.start_rva).ok(),
             structural: &structure.successors,
+            ranges: &structure.ranges,
         };
-        let excluded = &mut resolution.excluded;
-        let reach = &mut resolution.kept;
-        let mut probe = vec![false; count];
-        let mut cover = vec![0u32; count];
-        let mut dropped_ranges = vec![false; structure.ranges.len()];
-        let mut stack: Vec<u32> = Vec::with_capacity(count);
-        let mut repairs = 0u32;
-        // Each pass visits every candidate, structural edge and range.
-        let pass = (count as u64)
-            .saturating_add(structure.successors.len() as u64)
-            .saturating_add(structure.ranges.len() as u64)
-            .saturating_mul(RESOLVE_WORK);
-        loop {
-            self.budget.charge_reserved_work(pass)?;
-            graph.reach(excluded, reach, &mut stack);
-            let mut max_end = 0u32;
-            let mut coverer = 0usize;
-            let mut conflict = None;
-            for index in 0..count {
-                if !reach[index] {
-                    continue;
-                }
-                if graph.keys[index] < max_end {
-                    conflict = Some((coverer, index));
-                    break;
-                }
-                let end = graph.records[index].end(graph.keys[index]);
-                if end > max_end {
-                    max_end = end;
-                    coverer = index;
-                }
-            }
-            if let Some((lower, higher)) = conflict {
-                self.budget.charge_reserved_work(pass)?;
-                excluded[higher] = true;
-                graph.reach(excluded, &mut probe, &mut stack);
-                if !probe[lower] {
-                    excluded[higher] = false;
-                    excluded[lower] = true;
-                }
-                continue;
-            }
-            // A kept instruction that intersects a data range loses unless
-            // the structure's site is reachable only through it, as for
-            // overlapping instructions. Then the range is dropped for this
-            // resolution.
-            let mut range_conflict = None;
-            for (range, &(start, end, site)) in structure.ranges.iter().enumerate() {
-                if dropped_ranges[range] {
-                    continue;
-                }
-                let first = graph
-                    .keys
-                    .partition_point(|&key| key < start.saturating_sub(MAX_INSTRUCTION_BYTES))
-                    .saturating_sub(1);
-                let hit = (first..count)
-                    .take_while(|&index| graph.keys[index] < end)
-                    .find(|&index| {
-                        reach[index] && graph.records[index].end(graph.keys[index]) > start
-                    });
-                if let Some(index) = hit {
-                    range_conflict = Some((range, index, site));
-                    break;
-                }
-            }
-            if let Some((range, index, site)) = range_conflict {
-                self.budget.charge_reserved_work(pass)?;
-                excluded[index] = true;
-                graph.reach(excluded, &mut probe, &mut stack);
-                let site_kept = graph
-                    .keys
-                    .binary_search(&site)
-                    .is_ok_and(|site| probe[site]);
-                if !site_kept {
-                    excluded[index] = false;
-                    dropped_ranges[range] = true;
-                }
-                continue;
-            }
-            if repairs >= MAX_REPAIR_ROUNDS {
-                break;
-            }
-            let mut running = 0u32;
-            for index in 0..count {
-                cover[index] = running;
-                if reach[index] {
-                    running = running.max(graph.records[index].end(graph.keys[index]));
-                }
-            }
-            let mut repaired = false;
-            for index in (0..count).filter(|&index| reach[index]) {
-                for successor in graph.successors(index) {
-                    if let Ok(next) = graph.keys.binary_search(&successor)
-                        && excluded[next]
-                        && cover[next] <= graph.keys[next]
-                        && !inside_range(structure, &dropped_ranges, graph.keys[next])
-                    {
-                        excluded[next] = false;
-                        repaired = true;
-                    }
-                }
-            }
-            if !repaired {
-                break;
-            }
-            repairs += 1;
-        }
-        Ok(())
+        let budget = &mut *self.budget;
+        overlap::resolve(
+            &input,
+            &mut resolution.excluded,
+            &mut resolution.kept,
+            &mut |units| budget.charge_reserved_work(units),
+        )
     }
 
     /// Removes unreachable candidates and records rejected ones, as the
@@ -656,12 +551,4 @@ impl Builder<'_, '_, '_> {
         self.release_resolution(resolution);
         result
     }
-}
-
-fn inside_range(structure: &Structure, dropped: &[bool], rva: u32) -> bool {
-    structure
-        .ranges
-        .iter()
-        .zip(dropped)
-        .any(|(&(start, end, _), &dropped)| !dropped && start <= rva && rva < end)
 }
