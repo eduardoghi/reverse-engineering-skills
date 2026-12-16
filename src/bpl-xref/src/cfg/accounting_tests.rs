@@ -2,6 +2,7 @@
 //! leases and the Locator, checked at every allocation event by the counting
 //! allocator of the unit tests.
 
+use super::budget::FaultSite;
 use super::*;
 use crate::locate::Locator;
 use crate::test_alloc::{self, Report};
@@ -428,7 +429,7 @@ fn release_before_destruction_is_detected_by_the_probe() {
     test_alloc::start();
     budget.reserve_temp(64).unwrap();
     let buffer: Vec<u8> = Vec::with_capacity(64);
-    budget.release_temp(64);
+    budget.release_temp(64, FaultSite::Unit);
     drop(buffer);
     let report = test_alloc::stop();
     assert_eq!(report.worst_excess, 64, "{report:?}");
@@ -474,7 +475,7 @@ fn an_inconsistent_release_frees_only_what_the_pool_holds() {
     let mut budget = CfgBudget::new(&mut parent, CfgLimits::default());
     budget.reserve_temp(100).unwrap();
     budget.reserve_retained(40).unwrap();
-    budget.release_temp(150);
+    budget.release_temp(150, FaultSite::Unit);
     assert_eq!(budget.temp_bytes(), 0);
     assert_eq!(budget.retained_bytes(), 40);
     assert_eq!(budget.live_bytes(), 40);
@@ -489,7 +490,7 @@ fn an_inconsistent_release_stops_debug_builds() {
     let mut parent = Budget::default();
     let mut budget = CfgBudget::new(&mut parent, CfgLimits::default());
     budget.reserve_retained(10).unwrap();
-    budget.release_retained(11);
+    budget.release_retained(11, FaultSite::Unit);
 }
 
 #[test]
@@ -581,7 +582,7 @@ fn finish_draws_on_the_held_bytes_without_a_second_charge() {
     assert_eq!(budget.parent_used_memory(), base + 1300);
     budget.end_finish();
     assert_eq!(budget.temp_bytes(), 1300);
-    budget.release_temp(1300);
+    budget.release_temp(1300, FaultSite::Unit);
     assert_eq!(budget.live_bytes(), 0);
     assert_eq!(budget.reusable_bytes(), 1300);
     assert!(budget.accounting_consistent());
@@ -625,7 +626,7 @@ fn build_on_parent_probed(
     });
     parent.reserve(used.memory_bytes).unwrap();
     let mut budget = CfgBudget::new(&mut parent, CfgLimits::default());
-    let emptied = super::build::FINISH_EMPTIED.with(std::cell::Cell::get);
+    let losses = super::build::FINISH_LOSSES.with(std::cell::Cell::get);
     if probe {
         test_alloc::start();
     }
@@ -642,16 +643,25 @@ fn build_on_parent_probed(
     let outcome = (lease.status, lease.metrics);
     drop(lease);
     let report = probe.then(test_alloc::stop);
-    assert_eq!(
-        super::build::FINISH_EMPTIED.with(std::cell::Cell::get),
-        emptied,
-        "{} {options:?} with {memory} bytes: {outcome:?}",
-        case.name
+    assert_finish_lost_nothing(
+        losses,
+        &format!("{} {options:?} with {memory} bytes: {outcome:?}", case.name),
     );
     assert_eq!(budget.temp_bytes(), 0);
     assert!(budget.accounting_consistent());
     assert!(budget.parent_used_memory() <= used.memory_bytes + memory);
     (outcome, report)
+}
+
+/// Checks that `finish` lost no decoded instruction since `before`, of any
+/// kind. With the default quotas of these builds, nothing that decoding
+/// accepted is dropped in `finish`.
+fn assert_finish_lost_nothing(before: [u64; 5], context: &str) {
+    let after = super::build::FINISH_LOSSES.with(std::cell::Cell::get);
+    assert_eq!(
+        after, before,
+        "loss in finish by kind (Reserve, Retained, SingleFlow, Work, Quota), {context}"
+    );
 }
 
 /// Sweeps the parent memory left for the CFG and checks that a flow with
@@ -738,7 +748,7 @@ fn the_parent_charge_is_the_monotonic_peak_of_live_memory() {
             live.push(bytes);
         } else {
             let bytes = live.swap_remove((state as usize / 3) % live.len());
-            budget.release_temp(bytes);
+            budget.release_temp(bytes, FaultSite::Unit);
         }
         peak = peak.max(live.iter().sum());
         assert!(budget.parent_charged_bytes() >= charged);
@@ -755,15 +765,228 @@ fn after_an_inconsistent_release_every_reservation_is_charged_in_full() {
     let mut parent = Budget::default();
     let mut budget = CfgBudget::new(&mut parent, CfgLimits::default());
     budget.reserve_temp(1000).unwrap();
-    budget.release_temp(1000);
+    budget.release_temp(1000, FaultSite::Unit);
     budget.reserve_temp(500).unwrap();
     let charged = budget.parent_used_memory();
-    budget.release_temp(600);
+    budget.release_temp(600, FaultSite::Unit);
     assert!(!budget.accounting_consistent());
     assert_eq!(budget.reusable_bytes(), 0);
     budget.reserve_temp(300).unwrap();
     assert_eq!(budget.parent_used_memory(), charged + 300);
     super::budget::TOLERATE_INCONSISTENCY.with(|tolerate| tolerate.set(false));
+}
+
+/// Runs `body` with the debug assertion of an inconsistent release off, as in
+/// a release build, and restores the default afterwards.
+fn tolerating(body: impl FnOnce()) {
+    super::budget::TOLERATE_INCONSISTENCY.with(|tolerate| tolerate.set(true));
+    body();
+    super::budget::TOLERATE_INCONSISTENCY.with(|tolerate| tolerate.set(false));
+}
+
+/// A release build has no assertion to tolerate, so the fault only shows in
+/// the diagnostic.
+#[test]
+#[cfg(not(debug_assertions))]
+fn a_release_build_reports_the_fault_without_stopping() {
+    let mut parent = Budget::default();
+    let mut budget = CfgBudget::new(&mut parent, CfgLimits::default());
+    budget.reserve_temp(10).unwrap();
+    budget.release_temp(11, FaultSite::Unit);
+    assert_eq!(budget.accounting_fault().map(|fault| fault.count), Some(1));
+}
+
+#[test]
+#[cfg(debug_assertions)]
+#[should_panic(expected = "a release exceeds the bytes held by its pool")]
+fn a_refused_transfer_stops_debug_builds() {
+    let mut parent = Budget::default();
+    let mut budget = CfgBudget::new(&mut parent, CfgLimits::default());
+    budget.reserve_temp(10).unwrap();
+    let _ = budget.transfer_temp_to_retained(11);
+}
+
+#[test]
+fn a_consistent_session_reports_no_fault() {
+    let mut parent = Budget::default();
+    let mut budget = CfgBudget::new(&mut parent, CfgLimits::default());
+    budget.reserve_temp(100).unwrap();
+    budget.release_temp(100, FaultSite::Unit);
+    assert_eq!(budget.accounting_fault(), None);
+}
+
+#[test]
+fn the_first_fault_is_kept_and_later_ones_are_counted() {
+    tolerating(|| {
+        let mut parent = Budget::default();
+        let mut budget = CfgBudget::new(&mut parent, CfgLimits::default());
+        budget.reserve_temp(100).unwrap();
+        budget.reserve_retained(40).unwrap();
+        budget.release_temp(150, FaultSite::GrowthOldBuffer);
+        budget.release_retained(41, FaultSite::CacheEvict);
+        let fault = budget.accounting_fault().unwrap();
+        assert_eq!(fault.pool, FaultPool::Temp);
+        assert_eq!(fault.site, FaultSite::GrowthOldBuffer);
+        assert_eq!((fault.requested, fault.held), (150, 100));
+        assert!(!fault.after_close);
+        assert_eq!(fault.count, 2);
+        assert_eq!(
+            fault.warning_line(),
+            "bpl-xref: cfg: accounting inconsistent, memory charged in full (temp pool, site growth-old-buffer, released 150 of 100 held, 2 occurrences)"
+        );
+        assert!(!budget.accounting_consistent());
+    });
+}
+
+#[test]
+fn a_builder_that_releases_more_than_it_holds_reports_its_own_site() {
+    tolerating(|| {
+        let mut parent = Budget::default();
+        let mut budget = CfgBudget::new(&mut parent, CfgLimits::default());
+        budget.reserve_temp(64).unwrap();
+        let mut held = 64;
+        build::release_temp_accounted_for_tests(&mut budget, &mut held, 80);
+        let fault = budget.accounting_fault().unwrap();
+        assert_eq!(fault.pool, FaultPool::Builder);
+        assert_eq!(fault.site, FaultSite::BuilderTemp);
+        assert_eq!((fault.requested, fault.held), (80, 64));
+        assert_eq!(fault.count, 1, "one defect, one fault");
+        assert_eq!(budget.temp_bytes(), 0);
+    });
+}
+
+#[test]
+fn a_refused_transfer_is_recorded_and_still_refused() {
+    tolerating(|| {
+        let mut parent = Budget::default();
+        let mut budget = CfgBudget::new(&mut parent, CfgLimits::default());
+        budget.reserve_temp(10).unwrap();
+        assert!(budget.transfer_temp_to_retained(11).is_err());
+        let fault = budget.accounting_fault().unwrap();
+        assert_eq!(fault.site, FaultSite::TransferTempToRetained);
+        assert_eq!((fault.requested, fault.held), (11, 10));
+        assert_eq!(budget.temp_bytes(), 10);
+        assert_eq!(budget.retained_bytes(), 0);
+    });
+}
+
+#[test]
+fn the_monitor_reads_faults_reported_after_the_session_closed() {
+    tolerating(|| {
+        let case = minimal();
+        let mut parent = Budget::default();
+        let indexes = indexes(&case.data, &mut parent);
+        let index = CodeIndex::build(
+            &indexes.view,
+            &indexes.exports,
+            &indexes.imports,
+            &indexes.classes,
+            &mut parent,
+        )
+        .unwrap();
+        let mut budget = CfgBudget::new(&mut parent, CfgLimits::default());
+        let monitor = budget.accounting_monitor();
+        let lease = budget
+            .build_flow(
+                &indexes.view,
+                &index,
+                &indexes.imports,
+                Va(BASE + 0x1003),
+                options(false, false),
+                BuildKind::InitialDecode,
+            )
+            .unwrap();
+        let mut cache = FlowCache::new();
+        cache
+            .get(
+                &indexes.view,
+                &index,
+                &indexes.imports,
+                Va(BASE + 0x1000),
+                options(false, false),
+                &mut budget,
+            )
+            .unwrap();
+        let handle = budget.session_handle();
+        drop(budget);
+        // Closing a consistent session reports nothing, and the release of
+        // the session bytes in `Drop` does not count as after the close.
+        assert_eq!(monitor.fault(), None);
+        drop(cache);
+        assert_eq!(monitor.fault(), None);
+        // The retained pool now holds only the lease, which a defect frees
+        // twice, once here and once when the lease drops.
+        handle.release_retained(lease.live_bytes, FaultSite::LeaseDropped);
+        assert_eq!(monitor.fault(), None);
+        let bytes = lease.live_bytes;
+        drop(lease);
+        let fault = monitor.fault().unwrap();
+        assert_eq!(fault.pool, FaultPool::Retained);
+        assert_eq!(fault.site, FaultSite::LeaseDropped);
+        assert_eq!((fault.requested, fault.held), (bytes, 0));
+        assert!(fault.after_close);
+        assert_eq!(fault.count, 1);
+    });
+}
+
+#[test]
+fn the_monitor_keeps_the_fault_after_the_cache_is_cleared_or_dropped() {
+    tolerating(|| {
+        let case = minimal();
+        let mut parent = Budget::default();
+        let indexes = indexes(&case.data, &mut parent);
+        let index = CodeIndex::build(
+            &indexes.view,
+            &indexes.exports,
+            &indexes.imports,
+            &indexes.classes,
+            &mut parent,
+        )
+        .unwrap();
+        let mut budget = CfgBudget::new(&mut parent, CfgLimits::default());
+        let monitor = budget.accounting_monitor();
+        let mut cache = FlowCache::new();
+        cache
+            .get(
+                &indexes.view,
+                &index,
+                &indexes.imports,
+                Va(BASE + 0x1000),
+                options(false, false),
+                &mut budget,
+            )
+            .unwrap();
+        let retained = budget.retained_bytes();
+        budget.release_retained(retained + 1, FaultSite::CacheEvict);
+        cache.clear(&mut budget).unwrap();
+        let fault = monitor.fault().unwrap();
+        assert_eq!(fault.site, FaultSite::CacheEvict);
+        assert!(!fault.after_close);
+        assert_eq!(fault.count, 2, "the clear finds nothing left to release");
+        drop(cache);
+        drop(budget);
+        assert_eq!(monitor.fault().unwrap().count, 2);
+    });
+}
+
+#[test]
+fn every_warning_names_what_its_amounts_mean() {
+    let fault = |pool, site| AccountingFault {
+        pool,
+        site,
+        requested: 9,
+        held: 4,
+        after_close: true,
+        count: 1,
+    };
+    assert_eq!(
+        fault(FaultPool::Charge, FaultSite::ParentCharge).warning_line(),
+        "bpl-xref: cfg: accounting inconsistent, memory charged in full (charge pool, site parent-charge, 9 live above 4 charged, after close, 1 occurrence)"
+    );
+    assert_eq!(
+        fault(FaultPool::Temp, FaultSite::TransferTempToRetained).warning_line(),
+        "bpl-xref: cfg: accounting inconsistent, memory charged in full (temp pool, site transfer-temp-to-retained, transfer of 9 above 4 held, after close, 1 occurrence)"
+    );
 }
 
 #[test]
@@ -1067,3 +1290,6 @@ fn large_flows_finish_near_their_memory_thresholds() {
         }
     }
 }
+
+mod cache_policy;
+mod finish_reserve;

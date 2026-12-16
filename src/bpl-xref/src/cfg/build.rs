@@ -12,7 +12,7 @@ use std::mem::size_of;
 
 use iced_x86::{ConditionCode, FlowControl};
 
-use super::budget::{LoanError, parent_resource};
+use super::budget::{FaultSite, LoanError, parent_resource};
 use super::*;
 use crate::code_index::{CodeIndex, StartEvidence};
 use crate::symbols::{ImportSlot, ImportTable};
@@ -134,18 +134,59 @@ enum Failure {
     Crosses,
 }
 
+/// Why `finish` lost decoded instructions of a flow, emptying it or
+/// stopping its blocks early. Only `Reserve` means that the bytes held for
+/// `finish` did not cover it. The other kinds are quotas that `finish`
+/// checks on purpose.
 #[cfg(test)]
-thread_local! {
-    /// Flows with decoded instructions that `finish` emptied, in
-    /// `empty_result` or when the blocks it built could not be kept.
-    pub(crate) static FINISH_EMPTIED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum FinishLoss {
+    /// Temporary, live or parent memory refused while finishing.
+    Reserve,
+    /// The finished flow does not fit the retained quota.
+    Retained,
+    /// The finished flow exceeds `single_flow_bytes`.
+    SingleFlow,
+    /// Flow, session or parent work, which the work reserve does not bound.
+    Work,
+    /// Count quotas such as blocks and edges, and structural conflicts.
+    Quota,
 }
 
 #[cfg(test)]
-fn note_finish_emptied(flow: &Flow) {
-    if !flow.blocks.is_empty() {
-        FINISH_EMPTIED.with(|count| count.set(count.get() + 1));
+impl FinishLoss {
+    fn of(reason: PartialReason) -> Self {
+        match reason {
+            PartialReason::Resource(
+                CfgResource::TempMemory | CfgResource::LiveMemory | CfgResource::ParentMemory,
+            ) => Self::Reserve,
+            PartialReason::Resource(CfgResource::RetainedMemory) => Self::Retained,
+            PartialReason::Resource(CfgResource::SingleFlow) => Self::SingleFlow,
+            PartialReason::Resource(
+                CfgResource::FlowWork
+                | CfgResource::SessionWork
+                | CfgResource::ParentWork
+                | CfgResource::Redecode,
+            ) => Self::Work,
+            _ => Self::Quota,
+        }
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Flows whose decoded instructions `finish` lost, by kind of loss.
+    pub(crate) static FINISH_LOSSES: std::cell::Cell<[u64; 5]> =
+        const { std::cell::Cell::new([0; 5]) };
+}
+
+#[cfg(test)]
+fn note_finish_loss(reason: PartialReason) {
+    FINISH_LOSSES.with(|losses| {
+        let mut counts = losses.get();
+        counts[FinishLoss::of(reason) as usize] += 1;
+        losses.set(counts);
+    });
 }
 
 /// Heap bound of one node of a standard library B-tree with keys `K` and
@@ -195,6 +236,12 @@ const LEADER_TREE_BYTES: u64 = btree_node_bytes::<u32, ()>();
 const RESOLVE_TEMP_PER_CANDIDATE: u64 =
     (3 * size_of::<u32>() + size_of::<Decoded>() + 3 * size_of::<bool>()) as u64;
 
+/// Asked by `finish` when the transfer of a flow of the given status and size
+/// to the retained pool is refused. It may evict cached flows and returns
+/// whether the flow fits the retained quota now.
+pub(crate) type MakeRoom<'r> =
+    &'r mut dyn for<'q> FnMut(&mut CfgBudget<'q>, FlowStatus, u64) -> bool;
+
 struct Builder<'a, 'b, 'c> {
     image: &'a PeView<'a>,
     index: &'a CodeIndex<'a>,
@@ -229,9 +276,14 @@ struct Builder<'a, 'b, 'c> {
     /// Push candidates examined for finally continuations.
     #[cfg(test)]
     continuation_probes: u64,
+    /// Asked to make room when the final transfer is refused.
+    make_room: Option<MakeRoom<'b>>,
     budget: &'b mut CfgBudget<'c>,
 }
 
+/// Builds the flow of `start`. `make_room`, given by the cache, can evict
+/// cached flows when the finished flow does not fit the retained quota.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn build_flow_accounted<'a, 'b, 'c>(
     image: &'a PeView<'a>,
     index: &'a CodeIndex<'a>,
@@ -240,6 +292,7 @@ pub(crate) fn build_flow_accounted<'a, 'b, 'c>(
     options: FlowOptions,
     budget: &'b mut CfgBudget<'c>,
     build_kind: BuildKind,
+    make_room: Option<MakeRoom<'b>>,
 ) -> Result<Flow, CfgError> {
     let decode_kind = WorkKind::from(build_kind);
     if image.id() != index.image_id() || image.id() != imports.image_id() {
@@ -271,6 +324,7 @@ pub(crate) fn build_flow_accounted<'a, 'b, 'c>(
     budget.reset_flow_work();
     let mut builder = Builder::new(image, index, imports, options, start_rva.0, end_rva, budget);
     builder.span_limited = span_end <= section_end;
+    builder.make_room = make_room;
     if let Err(stop) = builder.temp_reserve(FLOW_TREE_BYTES) {
         builder.stop(stop);
         return Ok(builder.finish(key));
@@ -335,6 +389,7 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
             reverse_pending: false,
             #[cfg(test)]
             continuation_probes: 0,
+            make_room: None,
             budget,
         }
     }
@@ -358,7 +413,12 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
 
     #[cfg_attr(test, track_caller)]
     fn temp_release(&mut self, bytes: u64) {
-        release_temp_accounted(self.budget, &mut self.temp_bytes, bytes);
+        release_temp_accounted(
+            self.budget,
+            &mut self.temp_bytes,
+            bytes,
+            FaultSite::BuilderTemp,
+        );
     }
 
     fn sync_finish_reserve(&mut self) -> Result<(), CfgStop> {
@@ -551,8 +611,16 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
                 return;
             }
             let previous = (self.finish_work, self.finish_temp);
+            let per_flow = if self.decoded.is_empty() {
+                FINISH_TEMP_PER_FLOW
+            } else {
+                0
+            };
             self.finish_work = self.finish_work.saturating_add(FINISH_WORK_PER_INSTRUCTION);
-            self.finish_temp = self.finish_temp.saturating_add(FINISH_TEMP_PER_INSTRUCTION);
+            self.finish_temp = self
+                .finish_temp
+                .saturating_add(FINISH_TEMP_PER_INSTRUCTION)
+                .saturating_add(per_flow);
             // Restoring a smaller reserve only releases bytes.
             let restore = |builder: &mut Self| {
                 (builder.finish_work, builder.finish_temp) = previous;
@@ -811,7 +879,7 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
     fn empty_result(mut self, key: FlowKey, reason: PartialReason) -> Flow {
         #[cfg(test)]
         if !self.decoded.is_empty() {
-            FINISH_EMPTIED.with(|count| count.set(count.get() + 1));
+            note_finish_loss(reason);
         }
         let mut flow = Flow::empty(key, FlowStatus::Partial(reason));
         flow.metrics = self.metrics;
@@ -830,6 +898,10 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
         let pending_bytes = QUEUE_BYTES.saturating_mul(self.pending.len() as u64);
         self.pending = BTreeSet::new();
         self.temp_release(pending_bytes);
+        #[cfg(test)]
+        if !self.decoded.is_empty() {
+            self.budget.arm_finish_probe(self.decoded.len());
+        }
         let mut status = match self.stop {
             Some(reason) => FlowStatus::Partial(reason),
             None => FlowStatus::Complete,
@@ -972,6 +1044,10 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
         {
             truncated_blocks = true;
             block_failure = Some(reason);
+        }
+        #[cfg(test)]
+        if let Some(reason) = block_failure {
+            note_finish_loss(reason);
         }
         if truncated_blocks {
             mark_partial(
@@ -1436,6 +1512,8 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
         if flow.blocks.is_empty() {
             clear_to_empty_vectors(&mut flow);
         } else if flow_retained_bytes(&flow) > self.budget.limits.single_flow_bytes {
+            #[cfg(test)]
+            note_finish_loss(PartialReason::Resource(CfgResource::SingleFlow));
             clear_to_empty(&mut flow, PartialReason::Resource(CfgResource::SingleFlow));
         }
         let final_live = flow_retained_bytes(&flow);
@@ -1444,17 +1522,28 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
             match self.budget.reserve_temp(extra) {
                 Ok(()) => self.temp_bytes = self.temp_bytes.saturating_add(extra),
                 Err(stop) => {
+                    let reason = resource_reason(stop);
                     #[cfg(test)]
-                    note_finish_emptied(&flow);
-                    clear_to_empty(&mut flow, resource_reason(stop));
+                    note_finish_loss(reason);
+                    clear_to_empty(&mut flow, reason);
                 }
             }
         }
         let final_live = flow_retained_bytes(&flow);
-        if let Err(stop) = self.budget.transfer_temp_to_retained(final_live) {
+        let mut transferred = self.budget.transfer_temp_to_retained(final_live);
+        if matches!(
+            transferred,
+            Err(CfgStop::Resource(CfgResource::RetainedMemory))
+        ) && let Some(make_room) = self.make_room.as_mut()
+            && make_room(&mut *self.budget, flow.status, final_live)
+        {
+            transferred = self.budget.transfer_temp_to_retained(final_live);
+        }
+        if let Err(stop) = transferred {
+            let reason = resource_reason(stop);
             #[cfg(test)]
-            note_finish_emptied(&flow);
-            clear_to_empty(&mut flow, resource_reason(stop));
+            note_finish_loss(reason);
+            clear_to_empty(&mut flow, reason);
         } else {
             // The transferred bytes are no longer temporary for this builder.
             self.temp_bytes -= final_live.min(self.temp_bytes);
@@ -1786,13 +1875,28 @@ thread_local! {
 /// memory they covered was destroyed. More than it holds is an accounting
 /// defect, and only what it holds is released.
 #[cfg_attr(test, track_caller)]
-fn release_temp_accounted(budget: &mut CfgBudget<'_>, temp_bytes: &mut u64, bytes: u64) {
+fn release_temp_accounted(
+    budget: &mut CfgBudget<'_>,
+    temp_bytes: &mut u64,
+    bytes: u64,
+    site: FaultSite,
+) {
     let released = bytes.min(*temp_bytes);
     if released < bytes {
-        budget.note_inconsistency();
+        budget.note_inconsistency(site, bytes, *temp_bytes);
     }
-    budget.release_temp(released);
+    budget.release_temp(released, site);
     *temp_bytes -= released;
+}
+
+/// Lets the accounting tests reach the builder's release.
+#[cfg(test)]
+pub(crate) fn release_temp_accounted_for_tests(
+    budget: &mut CfgBudget<'_>,
+    temp_bytes: &mut u64,
+    bytes: u64,
+) {
+    release_temp_accounted(budget, temp_bytes, bytes, FaultSite::BuilderTemp);
 }
 
 /// Charges the capacity growth of `vec` before the push. The elements move to
@@ -1830,7 +1934,7 @@ fn push_accounted<T>(
     // drops it, and `vec` keeps its buffer untouched.
     let mut grown: Vec<T> = Vec::new();
     if grown.try_reserve_exact(new_cap).is_err() {
-        budget.release_temp(transient);
+        budget.release_temp(transient, FaultSite::GrowthRefused);
         return Err(CfgStop::Resource(CfgResource::TempMemory));
     }
     // `try_reserve_exact` may give more capacity than asked. The excess is
@@ -1840,7 +1944,7 @@ fn push_accounted<T>(
     if real > transient {
         if let Err(stop) = budget.reserve_temp(real - transient) {
             drop(grown);
-            budget.release_temp(transient);
+            budget.release_temp(transient, FaultSite::GrowthExcessRefused);
             return Err(stop);
         }
         added = real - old;
@@ -1864,7 +1968,7 @@ fn push_accounted<T>(
     grown.push(value);
     // The old buffer, now empty, is freed before its bytes are released.
     *vec = grown;
-    budget.release_temp(old);
+    budget.release_temp(old, FaultSite::GrowthOldBuffer);
     *temp_bytes = temp_bytes.saturating_add(added);
     Ok(())
 }
@@ -2002,7 +2106,12 @@ fn normalize_flow_in_place(
         }
     }
     drop(reachable);
-    release_temp_accounted(budget, temp_bytes, reachable_bytes);
+    release_temp_accounted(
+        budget,
+        temp_bytes,
+        reachable_bytes,
+        FaultSite::BuilderReachable,
+    );
     Ok(Normalized { dropped, deferred })
 }
 

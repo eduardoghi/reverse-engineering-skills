@@ -33,6 +33,23 @@ thread_local! {
     static WORST_SIZE: Cell<i64> = const { Cell::new(0) };
     static WORST_SITE: Cell<Option<&'static Location<'static>>> = const { Cell::new(None) };
     static LAST_SITE: Cell<Option<&'static Location<'static>>> = const { Cell::new(None) };
+    static FINISH_ACTIVE: Cell<bool> = const { Cell::new(false) };
+    static FINISH_BASE: Cell<i64> = const { Cell::new(0) };
+    static FINISH_PEAK: Cell<i64> = const { Cell::new(0) };
+}
+
+/// Starts measuring the real heap peak of one `finish` above the heap at its
+/// start, independently of a probe.
+pub(crate) fn finish_begin() {
+    FINISH_BASE.set(LIVE.get());
+    FINISH_PEAK.set(0);
+    FINISH_ACTIVE.set(true);
+}
+
+/// Ends the measurement of `finish_begin` and returns the peak.
+pub(crate) fn finish_end() -> i64 {
+    FINISH_ACTIVE.set(false);
+    FINISH_PEAK.get()
 }
 
 fn observe(requested: i64) {
@@ -40,6 +57,12 @@ fn observe(requested: i64) {
 }
 
 fn observe_at(requested: i64, site: Option<&'static Location<'static>>) {
+    let _ = FINISH_ACTIVE.try_with(|active| {
+        if active.get() {
+            let real = LIVE.get() - FINISH_BASE.get() + requested;
+            FINISH_PEAK.set(FINISH_PEAK.get().max(real));
+        }
+    });
     let _ = ACTIVE.try_with(|active| {
         if !active.get() {
             return;

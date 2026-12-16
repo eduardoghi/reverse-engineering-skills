@@ -370,8 +370,20 @@ released only after the buffers it covered are destroyed, including leases,
 evicted and replaced cache entries and the relocation index of another image.
 Releasing more than a pool or a builder holds is an accounting defect. Debug
 builds assert, and release builds free only what is held and mark the session
-inconsistent (`CfgBudget::accounting_consistent`). Work is never restored, so
-eviction cannot make room by forgetting work already spent.
+inconsistent (`CfgBudget::accounting_consistent`). Two other defects are
+recorded the same way, a transfer to retained memory of more temporary bytes
+than are held and a live total above the parent charge. The session keeps the
+first fault and counts the later ones (`AccountingFault`, with the pool, a
+stable site name, the amounts and whether the session was already closed).
+`CfgBudget::accounting_fault` reads it during the session, and an
+`AccountingMonitor` taken from the session also reads it after the session,
+its caches and its leases were dropped, since they release into the session's
+counters when they drop. The record holds counts and static names only.
+`AccountingFault::warning_line` gives one line for stderr. An inconsistent
+session keeps its answers, which stay correct, and only loses the reuse of
+memory. Leaks, releases smaller than the reservation, are not detected. Work
+is never restored, so eviction cannot make room by forgetting work already
+spent.
 
 The parent is charged by the session's high-water mark. A reservation charges
 the parent only for the part of the new live total above the highest live
@@ -422,15 +434,39 @@ of a `CfgBudget` are allocated by its infallible constructor before any charge.
 Decoding keeps aside construction work and temporary bytes for finishing the
 decoded prefix. The bytes are charged as temporary memory while decoding grows,
 so nothing else can take them before `finish`, which then draws on them before
-charging anything more. A flow whose decoding started is therefore never
-emptied by a lack of memory in `finish`. A byte-by-byte sweep of the parent
-memory checks it on small flows, and flows of more than 1 000 instructions
-(linear, branching, behind a jump table and inside exception frames) are
-checked around the smallest parent memory that completes them, with the
-counting allocator at the threshold. Work cannot be given back once charged, so the work reserve is only kept
-out of the CFG quotas and out of the parent's remaining work until `finish`
-starts. A refused increase of either reserve stops decoding before the
-instruction that needed it.
+charging anything more. They are 144 per decoded instruction, 208 per flow and,
+per recognized table or frame, 128 plus 48 per distinct target. The amounts per
+instruction, per flow and per target follow from the element sizes. One instruction adds at most one block with its
+index entry, one call reference and two unresolved references, a vector's
+capacity reaches twice its length, and the vector that grows keeps its old
+buffer until the copy ends, which is 136 bytes rounded up to 144. The first
+growth of the five vectors that grow per instruction allocates four elements
+each, which is the part per flow. A table or frame target outside the span is
+one unresolved reference with no decoded instruction behind it, so its share
+covers that reference twice plus its capacity, and one edge. It needs about 36
+bytes on the tables measured with every target beyond the span. The 128 per
+table or frame is a fixed amount, not derived from the sizes. The first growth
+of the table, range and frame vectors is covered by it together with the margin
+of the instructions of the site, which the tests check on the first table
+or frame of a flow. A flow whose
+decoding started is therefore never emptied by a lack of memory in `finish`.
+In the unit tests, every `finish` checks that the bytes it reserved minus the
+ones it released never exceeded what it held, and the tests build the shapes
+that need the most per instruction, per flow and per target, including tables
+whose targets are all beyond the span, at sizes just above every doubling of
+the vectors and on parents swept around the smallest memory that completes the
+flow. Across every indexed start of the 21 binaries of the corpus, in both
+option profiles and with ample limits, `finish` used at most 75% of the held
+bytes and lost nothing. The retained quota and `single_flow_bytes` still refuse a finished flow
+on purpose, as described below.
+
+Work cannot be given back once charged, so the work reserve is only kept out of
+the CFG quotas and out of the parent's remaining work until `finish` starts. It
+covers the linear part of `finish`. Overlap resolution grows with candidates
+times conflicts, which no amount per instruction bounds, so a flow of
+overlapping candidates can decode within its work and still be emptied by
+`FlowWork` or `SessionWork` in `finish`. A refused increase of either reserve
+stops decoding before the instruction that needed it.
 Leader and block collections, edge capacity, reachability arrays and in-place
 normalization are charged before the operation. Normalization compacts blocks,
 edges and calls without changing the ordered block index until all reachability
@@ -472,12 +508,11 @@ policy of their own.
 Building every indexed start with `FlowOptions::LOCATE` in one session with
 the default limits completes 42 430 of 63 063 flows on private package A, 29 074
 of 29 173 on package B and 34 236 of 35 261 on package C, stopped by
-`SessionWork` (and `FlowWork` for a few flows of B). The CFG leaves 19.9, 19.6
-and 2.9 MB in the parent, its peak live memory, where every reservation used to
+`SessionWork` (and `FlowWork` for a few flows of B). The CFG leaves 14.7, 13.3
+and 2.3 MB in the parent, its peak live memory, where every reservation used to
 leave 130.8, 88.7 and 29.7 MB after 12 980, 7 805 and 5 515 flows. The peak is
-dominated by the bytes held for finishing the largest flows (256 per decoded
-instruction), so it is above the real heap of construction, which stayed
-within 7 MB above the indexes. The heap peak and the RSS did not change.
+dominated by the bytes held for finishing the largest flows, so it is above the
+real heap of construction, which stayed within 7 MB above the indexes.
 
 ### Cache
 
@@ -500,7 +535,29 @@ needed, and the charge equals their real capacity. If the allocator returns
 more capacity than charged and the excess does not fit the retained quota, the
 allocation is undone and the cache works without that collection. They never grow afterwards,
 so a full cache that evicts to make room is never charged again for growth.
-Administrative bytes are released when the cache is cleared or dropped.
+Administrative bytes are released when the cache is cleared or dropped, and
+an allocated administration stays charged until then, so a quota that holds a
+flow alone may not hold it beside the administration.
+
+When the transfer of a finished flow to the retained pool is refused, the build
+asks the cache for room. The cache counts the least recently used entries whose
+eviction makes the flow fit, charges the eviction work of all of them at once
+as query work, and only then evicts them, so it evicts all of them or none.
+Nothing is evicted when even an empty cache would not leave room (leases and
+the administration stay), when the eviction work is refused, or for a flow
+stopped by a resource, which is already truncated. A complete flow and a flow
+that is partial for a structural reason (the final answer for its start) can
+evict. A partial flow is not cached, so after it evicts, it stays in the
+scratch slot and the victims are rebuilt when they are asked for again. The history of evicted keys is allocated only if it leaves the room of
+the waiting flow, including any capacity the allocator gives above the charge.
+Without it, a later miss of an evicted key is an initial build, which the
+`redecode_work` quota does not bound and only the session quotas do. While the
+cache evicts, the new flow is held as temporary memory and every victim is
+destroyed before its bytes are released, so the live total never rises above
+the peak of the build. A budget that is large enough never reaches this path.
+A lease does not evict, so with a full cache `CfgBudget::build_flow` can come
+out partial where `FlowCache::get` completes, and one cache never evicts the
+entries of another cache of the same session.
 
 A query charges its lookup and LRU work before it runs. If that charge fails,
 the query returns an empty partial flow with the exhausted resource through the
@@ -509,7 +566,10 @@ eviction work counts toward the session and the parent but not toward
 `flow_work`, which bounds the construction of one flow, so a query neither
 inherits the work of the previous build nor consumes the quota of the next. A
 `Complete` flow is reusable. Partial flows are returned through the scratch slot
-and are not inserted. Eviction does not try to finish a partial flow in place.
+and are not inserted. The scratch flow of the previous query is released at
+the start of every miss, before the build, so its retained bytes never decide
+the status of the next flow. A hit keeps it. Eviction does not try to finish a
+partial flow in place.
 The reference returned by `FlowCache::get` borrows the cache, so a consumer
 cannot retain a flow across eviction. It does not borrow the budget, so a
 consumer can hold the flow and charge more work, such as re-decoding one of its
@@ -927,11 +987,14 @@ of such a flow reliable. A flow stopped by a quota shared with the rest of the
 session (session or parent work, parent, temporary, retained or live memory, or
 `Redecode`) depends on what ran before it, so it turns the answer into `Budget`,
 as does a re-decode or a query charge that does not fit. Exhaustion is never
-reported as another answer. The cache can change which addresses get `Budget` in
-one case. `FlowCache::get` builds a missing flow before it evicts older entries,
-so with a full cache a build may stop at the retained memory quota where an
-empty cache would let it finish. The answer is then
-`Budget(Cfg(RetainedMemory))`, never another one.
+reported as another answer. A full cache evicts older entries when a finished
+candidate flow does not fit the retained quota, so for a flow that completes or
+is partial for a structural reason, the cache content does not change the
+answer while the quota holds the administration already allocated and the
+flow. Below that, or when leases or the eviction work leave no room, the answer
+is `Budget(Cfg(RetainedMemory))`, never another one. A flow stopped by one of
+its own quotas (blocks, instructions, edges, recovery rounds or `FlowWork`)
+does not evict, so with a full cache it also becomes that answer.
 
 The candidate flows recover exception handlers and jump tables, so handler
 bodies, finally bodies, `on` handlers and case targets are covered like any

@@ -52,8 +52,8 @@ use std::mem::size_of;
 
 use crate::cfg::{
     BLOCK_NORETURN_CALL, BasicBlock, CfgBudget, CfgError, CfgResource, DataKind, ExceptionFrame,
-    FRAME_CONT_UNREACHED, Flow, FlowCache, FlowKey, FlowOptions, FlowStatus, InstructionAt,
-    PartialReason, RedecodeKind, UnresolvedReason, WorkKind, search_work,
+    FRAME_CONT_UNREACHED, FaultSite, Flow, FlowCache, FlowKey, FlowOptions, FlowStatus,
+    InstructionAt, PartialReason, RedecodeKind, UnresolvedReason, WorkKind, search_work,
 };
 use crate::code_index::{CodeIndex, ExportFunction, FunctionStart, StartEvidence};
 use crate::rtti::ClassEntry;
@@ -783,7 +783,10 @@ impl<'a> Locator<'a> {
             .map(|(planned, slots)| {
                 answers.extend(slots.iter().map(|&slot| decide(&planned[slot as usize])));
             });
-        budget.release_temp(charges.working_bytes.saturating_add(distinct_bytes));
+        budget.release_temp(
+            charges.working_bytes.saturating_add(distinct_bytes),
+            FaultSite::LocatorBatch,
+        );
         match result {
             Ok(()) => Ok(answers),
             Err(CfgError::Exhausted(resource)) => {
