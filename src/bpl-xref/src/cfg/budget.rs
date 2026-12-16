@@ -355,6 +355,30 @@ impl AccountingFault {
     }
 }
 
+/// The check of the last `finish` that `Builder::finish` armed.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct FinishProbe {
+    /// Bytes held when the check started.
+    pub held: u64,
+    /// Instructions decoded by the flow.
+    pub decoded: usize,
+    /// Bytes reserved minus bytes released since then.
+    pub net: i64,
+    pub peak_net: i64,
+    /// Real heap peak above the heap when the check started.
+    pub real_peak: i64,
+    pub armed: bool,
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static FINISH_PROBE: std::cell::Cell<FinishProbe> =
+        std::cell::Cell::new(FinishProbe::default());
+    pub(crate) static LAST_FINISH: std::cell::Cell<FinishProbe> =
+        std::cell::Cell::new(FinishProbe::default());
+}
+
 static NEXT_SESSION: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Default)]
@@ -671,6 +695,36 @@ impl<'a> CfgBudget<'a> {
         shared.finishing = true;
     }
 
+    /// Starts the check of one `finish` built by `Builder::finish`, once the
+    /// pending queue is gone. From here on, the bytes that `finish` reserves
+    /// minus the ones it releases must never exceed the held bytes, or a
+    /// flow could lack memory with nothing left to charge.
+    #[cfg(test)]
+    pub(crate) fn arm_finish_probe(&self, decoded: usize) {
+        let held = self.shared.borrow().held_temp;
+        FINISH_PROBE.with(|probe| {
+            probe.set(FinishProbe {
+                held,
+                decoded,
+                armed: true,
+                ..FinishProbe::default()
+            });
+        });
+        crate::test_alloc::finish_begin();
+    }
+
+    #[cfg(test)]
+    fn note_finish_probe(delta: i64) {
+        FINISH_PROBE.with(|cell| {
+            let mut probe = cell.get();
+            if probe.armed {
+                probe.net += delta;
+                probe.peak_net = probe.peak_net.max(probe.net);
+                cell.set(probe);
+            }
+        });
+    }
+
     /// Whether `finish` runs, for the tests of its vector growth.
     #[cfg(test)]
     pub(crate) fn finishing(&self) -> bool {
@@ -679,6 +733,22 @@ impl<'a> CfgBudget<'a> {
 
     /// Ends `finish` and releases the held bytes it did not use.
     pub(crate) fn end_finish(&mut self) {
+        #[cfg(test)]
+        {
+            let mut probe = FINISH_PROBE.with(std::cell::Cell::get);
+            if probe.armed {
+                probe.armed = false;
+                probe.real_peak = crate::test_alloc::finish_end();
+                FINISH_PROBE.with(|cell| cell.set(probe));
+                LAST_FINISH.with(|last| last.set(probe));
+                assert!(
+                    probe.peak_net <= probe.held as i64 || std::thread::panicking(),
+                    "finish needed {} bytes at once and held {}",
+                    probe.peak_net,
+                    probe.held
+                );
+            }
+        }
         let held = {
             let mut shared = self.shared.borrow_mut();
             shared.finishing = false;
@@ -976,11 +1046,15 @@ impl<'a> CfgBudget<'a> {
             self.reserve_bytes(charged, Pool::Temp)?;
         }
         self.shared.borrow_mut().held_temp -= held;
+        #[cfg(test)]
+        Self::note_finish_probe(bytes as i64);
         Ok(())
     }
 
     #[cfg_attr(test, track_caller)]
     pub(crate) fn release_temp(&mut self, bytes: u64, site: FaultSite) {
+        #[cfg(test)]
+        Self::note_finish_probe(-(bytes as i64));
         self.shared.borrow_mut().release(Pool::Temp, bytes, site);
     }
 

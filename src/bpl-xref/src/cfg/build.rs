@@ -134,18 +134,59 @@ enum Failure {
     Crosses,
 }
 
+/// Why `finish` lost decoded instructions of a flow, emptying it or
+/// stopping its blocks early. Only `Reserve` means that the bytes held for
+/// `finish` did not cover it. The other kinds are quotas that `finish`
+/// checks on purpose.
 #[cfg(test)]
-thread_local! {
-    /// Flows with decoded instructions that `finish` emptied, in
-    /// `empty_result` or when the blocks it built could not be kept.
-    pub(crate) static FINISH_EMPTIED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum FinishLoss {
+    /// Temporary, live or parent memory refused while finishing.
+    Reserve,
+    /// The finished flow does not fit the retained quota.
+    Retained,
+    /// The finished flow exceeds `single_flow_bytes`.
+    SingleFlow,
+    /// Flow, session or parent work, which the work reserve does not bound.
+    Work,
+    /// Count quotas such as blocks and edges, and structural conflicts.
+    Quota,
 }
 
 #[cfg(test)]
-fn note_finish_emptied(flow: &Flow) {
-    if !flow.blocks.is_empty() {
-        FINISH_EMPTIED.with(|count| count.set(count.get() + 1));
+impl FinishLoss {
+    fn of(reason: PartialReason) -> Self {
+        match reason {
+            PartialReason::Resource(
+                CfgResource::TempMemory | CfgResource::LiveMemory | CfgResource::ParentMemory,
+            ) => Self::Reserve,
+            PartialReason::Resource(CfgResource::RetainedMemory) => Self::Retained,
+            PartialReason::Resource(CfgResource::SingleFlow) => Self::SingleFlow,
+            PartialReason::Resource(
+                CfgResource::FlowWork
+                | CfgResource::SessionWork
+                | CfgResource::ParentWork
+                | CfgResource::Redecode,
+            ) => Self::Work,
+            _ => Self::Quota,
+        }
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Flows whose decoded instructions `finish` lost, by kind of loss.
+    pub(crate) static FINISH_LOSSES: std::cell::Cell<[u64; 5]> =
+        const { std::cell::Cell::new([0; 5]) };
+}
+
+#[cfg(test)]
+fn note_finish_loss(reason: PartialReason) {
+    FINISH_LOSSES.with(|losses| {
+        let mut counts = losses.get();
+        counts[FinishLoss::of(reason) as usize] += 1;
+        losses.set(counts);
+    });
 }
 
 /// Heap bound of one node of a standard library B-tree with keys `K` and
@@ -570,8 +611,16 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
                 return;
             }
             let previous = (self.finish_work, self.finish_temp);
+            let per_flow = if self.decoded.is_empty() {
+                FINISH_TEMP_PER_FLOW
+            } else {
+                0
+            };
             self.finish_work = self.finish_work.saturating_add(FINISH_WORK_PER_INSTRUCTION);
-            self.finish_temp = self.finish_temp.saturating_add(FINISH_TEMP_PER_INSTRUCTION);
+            self.finish_temp = self
+                .finish_temp
+                .saturating_add(FINISH_TEMP_PER_INSTRUCTION)
+                .saturating_add(per_flow);
             // Restoring a smaller reserve only releases bytes.
             let restore = |builder: &mut Self| {
                 (builder.finish_work, builder.finish_temp) = previous;
@@ -830,7 +879,7 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
     fn empty_result(mut self, key: FlowKey, reason: PartialReason) -> Flow {
         #[cfg(test)]
         if !self.decoded.is_empty() {
-            FINISH_EMPTIED.with(|count| count.set(count.get() + 1));
+            note_finish_loss(reason);
         }
         let mut flow = Flow::empty(key, FlowStatus::Partial(reason));
         flow.metrics = self.metrics;
@@ -849,6 +898,10 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
         let pending_bytes = QUEUE_BYTES.saturating_mul(self.pending.len() as u64);
         self.pending = BTreeSet::new();
         self.temp_release(pending_bytes);
+        #[cfg(test)]
+        if !self.decoded.is_empty() {
+            self.budget.arm_finish_probe(self.decoded.len());
+        }
         let mut status = match self.stop {
             Some(reason) => FlowStatus::Partial(reason),
             None => FlowStatus::Complete,
@@ -991,6 +1044,10 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
         {
             truncated_blocks = true;
             block_failure = Some(reason);
+        }
+        #[cfg(test)]
+        if let Some(reason) = block_failure {
+            note_finish_loss(reason);
         }
         if truncated_blocks {
             mark_partial(
@@ -1455,6 +1512,8 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
         if flow.blocks.is_empty() {
             clear_to_empty_vectors(&mut flow);
         } else if flow_retained_bytes(&flow) > self.budget.limits.single_flow_bytes {
+            #[cfg(test)]
+            note_finish_loss(PartialReason::Resource(CfgResource::SingleFlow));
             clear_to_empty(&mut flow, PartialReason::Resource(CfgResource::SingleFlow));
         }
         let final_live = flow_retained_bytes(&flow);
@@ -1463,9 +1522,10 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
             match self.budget.reserve_temp(extra) {
                 Ok(()) => self.temp_bytes = self.temp_bytes.saturating_add(extra),
                 Err(stop) => {
+                    let reason = resource_reason(stop);
                     #[cfg(test)]
-                    note_finish_emptied(&flow);
-                    clear_to_empty(&mut flow, resource_reason(stop));
+                    note_finish_loss(reason);
+                    clear_to_empty(&mut flow, reason);
                 }
             }
         }
@@ -1480,9 +1540,10 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
             transferred = self.budget.transfer_temp_to_retained(final_live);
         }
         if let Err(stop) = transferred {
+            let reason = resource_reason(stop);
             #[cfg(test)]
-            note_finish_emptied(&flow);
-            clear_to_empty(&mut flow, resource_reason(stop));
+            note_finish_loss(reason);
+            clear_to_empty(&mut flow, reason);
         } else {
             // The transferred bytes are no longer temporary for this builder.
             self.temp_bytes -= final_live.min(self.temp_bytes);

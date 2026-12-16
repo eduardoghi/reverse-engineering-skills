@@ -434,15 +434,32 @@ of a `CfgBudget` are allocated by its infallible constructor before any charge.
 Decoding keeps aside construction work and temporary bytes for finishing the
 decoded prefix. The bytes are charged as temporary memory while decoding grows,
 so nothing else can take them before `finish`, which then draws on them before
-charging anything more. A flow whose decoding started is therefore never
-emptied by a lack of memory in `finish`. A byte-by-byte sweep of the parent
-memory checks it on small flows, and flows of more than 1 000 instructions
-(linear, branching, behind a jump table and inside exception frames) are
-checked around the smallest parent memory that completes them, with the
-counting allocator at the threshold. Work cannot be given back once charged, so the work reserve is only kept
-out of the CFG quotas and out of the parent's remaining work until `finish`
-starts. A refused increase of either reserve stops decoding before the
-instruction that needed it.
+charging anything more. They are 144 per decoded instruction, 208 per flow and,
+per recognized table or frame, 128 plus 48 per distinct target. The amounts
+follow from the element sizes. One instruction adds at most one block with its
+index entry, one call reference and two unresolved references, a vector's
+capacity reaches twice its length, and the vector that grows keeps its old
+buffer until the copy ends, which is 136 bytes rounded up to 144. The first
+growth of the five vectors that grow per instruction allocates four elements
+each, which is the part per flow. A table or frame target outside the span is
+one unresolved reference with no decoded instruction behind it, so its share
+covers that reference twice plus its capacity, and one edge. A flow whose
+decoding started is therefore never emptied by a lack of memory in `finish`.
+In the unit tests, every `finish` checks that the bytes it reserved minus the
+ones it released never exceeded what it held, and the tests build the shapes
+that need the most per instruction, per flow and per target, including tables
+whose targets are all beyond the span, at sizes just above every doubling of
+the vectors and on parents swept around the smallest memory that completes the
+flow. The retained quota and `single_flow_bytes` still refuse a finished flow
+on purpose, as described below.
+
+Work cannot be given back once charged, so the work reserve is only kept out of
+the CFG quotas and out of the parent's remaining work until `finish` starts. It
+covers the linear part of `finish`. Overlap resolution grows with candidates
+times conflicts, which no amount per instruction bounds, so a flow of
+overlapping candidates can decode within its work and still be emptied by
+`FlowWork` or `SessionWork` in `finish`. A refused increase of either reserve
+stops decoding before the instruction that needed it.
 Leader and block collections, edge capacity, reachability arrays and in-place
 normalization are charged before the operation. Normalization compacts blocks,
 edges and calls without changing the ordered block index until all reachability
@@ -487,7 +504,7 @@ of 29 173 on package B and 34 236 of 35 261 on package C, stopped by
 `SessionWork` (and `FlowWork` for a few flows of B). The CFG leaves 19.9, 19.6
 and 2.9 MB in the parent, its peak live memory, where every reservation used to
 leave 130.8, 88.7 and 29.7 MB after 12 980, 7 805 and 5 515 flows. The peak is
-dominated by the bytes held for finishing the largest flows (256 per decoded
+dominated by the bytes held for finishing the largest flows (144 per decoded
 instruction), so it is above the real heap of construction, which stayed
 within 7 MB above the indexes. The heap peak and the RSS did not change.
 

@@ -626,7 +626,7 @@ fn build_on_parent_probed(
     });
     parent.reserve(used.memory_bytes).unwrap();
     let mut budget = CfgBudget::new(&mut parent, CfgLimits::default());
-    let emptied = super::build::FINISH_EMPTIED.with(std::cell::Cell::get);
+    let losses = super::build::FINISH_LOSSES.with(std::cell::Cell::get);
     if probe {
         test_alloc::start();
     }
@@ -643,16 +643,25 @@ fn build_on_parent_probed(
     let outcome = (lease.status, lease.metrics);
     drop(lease);
     let report = probe.then(test_alloc::stop);
-    assert_eq!(
-        super::build::FINISH_EMPTIED.with(std::cell::Cell::get),
-        emptied,
-        "{} {options:?} with {memory} bytes: {outcome:?}",
-        case.name
+    assert_finish_lost_nothing(
+        losses,
+        &format!("{} {options:?} with {memory} bytes: {outcome:?}", case.name),
     );
     assert_eq!(budget.temp_bytes(), 0);
     assert!(budget.accounting_consistent());
     assert!(budget.parent_used_memory() <= used.memory_bytes + memory);
     (outcome, report)
+}
+
+/// Checks that `finish` lost no decoded instruction since `before`, of any
+/// kind. With the default quotas of these builds, nothing that decoding
+/// accepted is dropped in `finish`.
+fn assert_finish_lost_nothing(before: [u64; 5], context: &str) {
+    let after = super::build::FINISH_LOSSES.with(std::cell::Cell::get);
+    assert_eq!(
+        after, before,
+        "loss in finish by kind (Reserve, Retained, SingleFlow, Work, Quota), {context}"
+    );
 }
 
 /// Sweeps the parent memory left for the CFG and checks that a flow with
@@ -1283,3 +1292,4 @@ fn large_flows_finish_near_their_memory_thresholds() {
 }
 
 mod cache_policy;
+mod finish_reserve;

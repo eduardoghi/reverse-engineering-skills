@@ -37,9 +37,48 @@ const QUERY_WORK: u64 = 4;
 const RECENT_EVICTIONS: usize = 128;
 /// One reachability pass of overlap resolution, per candidate.
 const RESOLVE_WORK: u64 = 2;
+/// Finish work kept aside per decoded instruction. It covers the linear
+/// part of `finish` only. Overlap resolution grows with candidates times
+/// conflicts, so no reserve per instruction bounds it, and a flow whose
+/// resolution exceeds the flow or session work is emptied in `finish`.
 const FINISH_WORK_PER_INSTRUCTION: u64 = 96;
-const FINISH_TEMP_PER_INSTRUCTION: u64 = 256;
+/// Finish bytes kept aside per decoded instruction, the bound below rounded
+/// up to 16 bytes.
+const FINISH_TEMP_PER_INSTRUCTION: u64 = finish_bytes_per_instruction().next_multiple_of(16);
+/// Finish bytes kept aside once per flow, with its first decoded
+/// instruction. The first growth of each of the five vectors that grow per
+/// instruction allocates four elements, whatever the flow size.
+const FINISH_TEMP_PER_FLOW: u64 = 4
+    * (size_of::<BasicBlock>()
+        + size_of::<u32>()
+        + size_of::<Edge>()
+        + size_of::<CallRef>()
+        + size_of::<UnresolvedEdge>()) as u64;
 const SINGLE_FLOW_PER_INSTRUCTION: u64 = 12;
+
+/// Largest number of bytes that `finish` holds at once per decoded
+/// instruction, from the element sizes. One instruction ends at most one
+/// block, with its index entry, and adds at most one call reference and two
+/// unresolved references (a call whose target and return are both
+/// unresolved), or one unresolved successor. Edges between local blocks are
+/// at most two per block, which the two unresolved references cover. A
+/// vector's capacity reaches twice its length, and the vector that grows
+/// keeps its old buffer until the new one is filled, which adds at most two
+/// unresolved references more. Table and frame edges are covered per target.
+const fn finish_bytes_per_instruction() -> u64 {
+    let per_instruction = size_of::<BasicBlock>()
+        + size_of::<u32>()
+        + size_of::<CallRef>()
+        + 2 * size_of::<UnresolvedEdge>();
+    (2 * per_instruction + 2 * size_of::<UnresolvedEdge>()) as u64
+}
+
+/// Finish bytes kept aside per distinct target of a table or a frame. A
+/// target outside the span is one unresolved reference, live in the old and
+/// the doubled buffer while its vector grows, and a target inside it adds one
+/// edge. The sum is rounded up to 16 bytes.
+const FINISH_TEMP_PER_STRUCTURE_TARGET: u64 =
+    ((3 * size_of::<UnresolvedEdge>() + size_of::<Edge>()) as u64).next_multiple_of(16);
 
 /// Recovery rounds of structural recognition (jump tables) per flow.
 pub const MAX_RECOVERY_ROUNDS: u32 = 16;
@@ -60,7 +99,7 @@ const STATE_COMPARE_WORK: u64 = 1;
 const FINISH_WORK_PER_TABLE: u64 = 64;
 /// Finish bytes kept aside per recognized table and per table target.
 const FINISH_TEMP_PER_TABLE: u64 = 128;
-const FINISH_TEMP_PER_TABLE_TARGET: u64 = 32;
+const FINISH_TEMP_PER_TABLE_TARGET: u64 = FINISH_TEMP_PER_STRUCTURE_TARGET;
 /// Deepest nesting of exception frames accepted in one flow. The deepest
 /// nesting measured in Delphi binaries is 9.
 pub const MAX_FRAME_DEPTH: u32 = 32;
@@ -78,7 +117,7 @@ const RTL_CALL_WORK: u64 = 8;
 const FINISH_WORK_PER_FRAME: u64 = 64;
 /// Finish bytes kept aside per recognized frame and per frame target.
 const FINISH_TEMP_PER_FRAME: u64 = 128;
-const FINISH_TEMP_PER_FRAME_TARGET: u64 = 32;
+const FINISH_TEMP_PER_FRAME_TARGET: u64 = FINISH_TEMP_PER_STRUCTURE_TARGET;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct FlowOptions {

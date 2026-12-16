@@ -810,6 +810,10 @@ fn eviction_inside_the_build_keeps_the_accounting_model() {
     let (_, y) = size_of_flow(&data, MID2);
     let limit = ENTRIES_ADMIN + HISTORY_ADMIN + y;
     assert!(ENTRIES_ADMIN + x + y > limit);
+    let build_peak = session(&data, limit, |prepared, budget, _| {
+        drop(lease(budget, prepared, MID2));
+        budget.peak_live_bytes()
+    });
     let mut parent = Budget::default();
     let prepared = prepare(&data, &mut parent);
     let limits = CfgLimits {
@@ -836,7 +840,9 @@ fn eviction_inside_the_build_keeps_the_accounting_model() {
         QUERY_CHARGE_FOR_TEST + 8
     );
     assert_eq!(budget.parent_charged_bytes(), budget.peak_live_bytes());
-    assert!(budget.peak_live_bytes() <= peak_before.max(ENTRIES_ADMIN + HISTORY_ADMIN + x + y));
+    // Building MID2 next to the cache administration and the cached BIG,
+    // then evicting BIG inside the build, holds no more than the three.
+    assert!(budget.peak_live_bytes() <= peak_before.max(ENTRIES_ADMIN + x + build_peak));
     // A second eviction, then clear, then a drop of a cache that evicted.
     get(&prepared, &mut budget, &mut cache, BIG);
     cache.clear(&mut budget).unwrap();
