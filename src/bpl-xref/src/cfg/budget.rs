@@ -373,6 +373,11 @@ pub(crate) struct FinishProbe {
     pub work_reserve: u64,
     /// Work left in the session, the flow and the parent then, the smallest.
     pub work_room: u64,
+    /// Construction work that `finish` charged on the reserve, everything
+    /// but the work charged above it.
+    pub linear_work: u64,
+    /// Work that `finish` charged above the reserve.
+    pub above_work: u64,
 }
 
 #[cfg(test)]
@@ -798,6 +803,13 @@ impl<'a> CfgBudget<'a> {
                     probe.peak_net,
                     probe.held
                 );
+                // The fallback and the linear stages fit the work reserve.
+                assert!(
+                    probe.linear_work <= probe.work_reserve || std::thread::panicking(),
+                    "finish charged {} units on a reserve of {}",
+                    probe.linear_work,
+                    probe.work_reserve
+                );
             }
         }
         let held = {
@@ -964,6 +976,8 @@ impl<'a> CfgBudget<'a> {
     /// Charges construction work before `finish`, keeping the finish reserve
     /// aside in the CFG quotas and in the parent.
     pub(crate) fn charge_reserved_work(&mut self, units: u64) -> Result<(), CfgStop> {
+        #[cfg(test)]
+        let finishing = self.shared.borrow().finishing;
         {
             let shared = self.shared.borrow();
             let reserve = shared.reserved_work;
@@ -973,7 +987,23 @@ impl<'a> CfgBudget<'a> {
             }
         }
         self.parent.work(units).map_err(CfgStop::Budget)?;
+        #[cfg(test)]
+        if finishing {
+            Self::note_finish_work(0, units);
+        }
         self.record_work(units, WorkKind::Construction)
+    }
+
+    #[cfg(test)]
+    fn note_finish_work(linear: u64, above: u64) {
+        FINISH_PROBE.with(|cell| {
+            let mut probe = cell.get();
+            if probe.armed {
+                probe.linear_work += linear;
+                probe.above_work += above;
+                cell.set(probe);
+            }
+        });
     }
 
     pub(crate) fn record_redecoded(&mut self, instructions: u64) {
@@ -988,6 +1018,10 @@ impl<'a> CfgBudget<'a> {
         {
             let shared = self.shared.borrow();
             self.check_work(&shared, units, kind, 0)?;
+            #[cfg(test)]
+            if shared.finishing && kind == WorkKind::Construction {
+                Self::note_finish_work(units, 0);
+            }
         }
         self.parent.work(units).map_err(CfgStop::Budget)?;
         self.record_work(units, kind)

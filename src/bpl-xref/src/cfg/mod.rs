@@ -47,6 +47,12 @@ const FINISH_WORK_PER_INSTRUCTION: u64 = 96;
 /// from the first time two decoded candidates overlap. The overlap
 /// resolution of `finish` cannot take it.
 const FINISH_WORK_PER_OVERLAPPING_INSTRUCTION: u64 = 117;
+/// Candidates below which the overlap share covers the fallback. It counts
+/// 17 levels of the queue of the fallback and 18 steps of a binary search.
+/// A flow with more, which only options above `MAX_FLOW_INSTRUCTIONS` allow,
+/// does not fall back.
+const FALLBACK_CANDIDATES: usize = 1 << 17;
+const _: () = assert!((MAX_FLOW_INSTRUCTIONS as usize) < FALLBACK_CANDIDATES);
 /// Finish bytes kept aside per decoded instruction, the bound below rounded
 /// up to 16 bytes.
 const FINISH_TEMP_PER_INSTRUCTION: u64 = finish_bytes_per_instruction().next_multiple_of(16);

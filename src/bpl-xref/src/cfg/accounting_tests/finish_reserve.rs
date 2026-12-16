@@ -73,6 +73,8 @@ struct Run {
     probe: FinishProbe,
     /// Losses of `finish` in this build, by `FinishLoss`.
     losses: [u64; 5],
+    /// The result of `coherent`.
+    coherent: bool,
 }
 
 impl Run {
@@ -104,10 +106,20 @@ fn run(
     memory: Option<u64>,
     limits: CfgLimits,
 ) -> Run {
-    let mut parent = match memory {
-        Some(memory) => parent_with(data, memory),
-        None => Budget::default(),
-    };
+    let parent = memory.map(|memory| parent_with(data, memory));
+    run_on(data, start, options, parent, limits)
+}
+
+/// Builds the flow at `start` with `limits` on `parent`, or on a default
+/// parent.
+fn run_on(
+    data: &[u8],
+    start: u32,
+    options: FlowOptions,
+    parent: Option<Budget>,
+    limits: CfgLimits,
+) -> Run {
+    let mut parent = parent.unwrap_or_default();
     let prepared = prepare(data, &mut parent);
     let mut budget = CfgBudget::new(&mut parent, limits);
     LAST_FINISH.with(|last| last.set(FinishProbe::default()));
@@ -131,6 +143,7 @@ fn run(
         frames: lease.exception_frames.len(),
         probe: LAST_FINISH.with(std::cell::Cell::get),
         losses: std::array::from_fn(|kind| after[kind] - before[kind]),
+        coherent: coherent(&lease, start),
     };
     drop(lease);
     assert!(budget.accounting_consistent());
@@ -780,53 +793,365 @@ fn quota_refusals_in_finish_are_not_reserve_losses() {
     }
 }
 
-/// The work held for `finish` covers its linear part only. Overlap
-/// resolution costs more than that per candidate once it has conflicts, so
-/// a flow that decoded within its work can still be emptied by `finish`.
-/// The flow work leaves a little more than decoding and the reserve need.
-/// This test fixes the current behavior until that work is bounded before
-/// decoding ends.
-#[test]
-fn overlap_resolution_can_empty_a_decoded_flow_for_lack_of_work() {
-    warm_up();
-    let options = options(false, false);
-    let wide = CfgLimits {
+/// Whether `flow` is coherent. Its blocks do not overlap, the entry starts
+/// one, every edge ends at a block start and every block is reached from
+/// the entry through edges.
+fn coherent(flow: &Flow, entry: u32) -> bool {
+    let blocks = &flow.blocks;
+    let disjoint = blocks
+        .windows(2)
+        .all(|pair| pair[0].start_rva + u32::from(pair[0].len) <= pair[1].start_rva);
+    let at = |rva: u32| {
+        blocks
+            .binary_search_by_key(&rva, |block| block.start_rva)
+            .ok()
+    };
+    if blocks.is_empty() {
+        return true;
+    }
+    let Some(first) = at(entry) else {
+        return false;
+    };
+    let mut seen = vec![false; blocks.len()];
+    let mut stack = vec![first];
+    seen[first] = true;
+    while let Some(index) = stack.pop() {
+        let block = &blocks[index];
+        let edges = &flow.edges[block.edge_first as usize..][..usize::from(block.edge_count)];
+        for edge in edges {
+            let Some(next) = at(edge.target_rva) else {
+                return false;
+            };
+            if !seen[next] {
+                seen[next] = true;
+                stack.push(next);
+            }
+        }
+    }
+    disjoint && seen.iter().all(|&seen| seen)
+}
+
+/// Builds like `run` and records the starts of the kept instructions and
+/// whether the flow is coherent.
+fn run_kept(
+    data: &[u8],
+    options: FlowOptions,
+    parent: Option<Budget>,
+    limits: CfgLimits,
+) -> (Run, Vec<u32>) {
+    use super::super::build::KEPT;
+    KEPT.with(|kept| *kept.borrow_mut() = Some(Vec::new()));
+    let run = run_on(data, TEXT_RVA, options, parent, limits);
+    let kept = KEPT
+        .with(|kept| kept.borrow_mut().take())
+        .unwrap_or_default();
+    (run, kept)
+}
+
+fn wide() -> CfgLimits {
+    CfgLimits {
         session_work: 1 << 40,
         flow_work: 1 << 40,
         redecode_work: 1 << 40,
         ..CfgLimits::default()
-    };
-    let mut emptied = 0;
-    for groups in [100u32, 400, 800] {
+    }
+}
+
+fn fallback_meter() -> super::super::build::FallbackMeter {
+    super::super::build::FALLBACK.with(|meter| meter.replace(Default::default()))
+}
+
+/// Runs `body` with `finish` going straight to the fallback.
+fn skipping_exact<T>(body: impl FnOnce() -> T) -> T {
+    use super::super::build::SKIP_EXACT;
+    SKIP_EXACT.with(|skip| skip.set(true));
+    let result = body();
+    SKIP_EXACT.with(|skip| skip.set(false));
+    result
+}
+
+/// A flow that decoded within its work is never emptied for lack of work in
+/// `finish`. With the work above the reserve the exact resolution runs, and
+/// when that is refused the fallback keeps a coherent set. Every flow work
+/// from decoding and the linear reserve to the exact result is tried.
+#[test]
+fn overlap_resolution_never_empties_a_decoded_flow_for_lack_of_work() {
+    warm_up();
+    let options = options(false, false);
+    fallback_meter();
+    for groups in [100u32, 400, 800, 2048] {
         let data = big_image(&overlap(groups));
-        let ample = run(&data, TEXT_RVA, options, None, wide);
-        assert!(
-            !stopped_by_a_resource(ample.status),
-            "{groups} groups: {ample:?}"
-        );
-        assert_eq!(ample.losses, [0; 5]);
+        let (ample, exact) = run_kept(&data, options, None, wide());
+        assert!(!stopped_by_a_resource(ample.status), "{ample:?}");
         let candidates = 6 * u64::from(groups) + 1;
+        for per in (160u64..=420).step_by(4) {
+            let limits = CfgLimits {
+                flow_work: per * candidates,
+                ..CfgLimits::default()
+            };
+            let (r, kept) = run_kept(&data, options, None, limits);
+            assert_eq!(r.lost(FinishLoss::Work), 0, "{groups} {per}: {r:?}");
+            r.assert_reserve_was_enough(&format!("{groups} {per}"));
+            assert!(r.blocks > 0 && r.coherent, "{groups} {per}: {r:?}");
+            if r.probe.decoded as u64 == candidates && !stopped_by_a_resource(r.status) {
+                assert_eq!(kept, exact, "{groups} {per}");
+            }
+        }
+        let r = roomy(&data, TEXT_RVA, options);
+        assert_eq!(r.lost(FinishLoss::Work), 0, "{groups}: {r:?}");
+        assert!(r.blocks > 0 && r.coherent, "{groups}: {r:?}");
+    }
+    let meter = fallback_meter();
+    assert!(meter.runs > 20, "{meter:?}");
+    assert!(meter.operations <= meter.paid, "{meter:?}");
+}
+
+/// The text of the review where the fallback keeps another instruction
+/// than the exact resolution. `je` at 0 skips to the `ret` at 8, inside the
+/// `mov` at 5, which only the long chain from the `jmp` at 36 reaches. The
+/// exact resolution keeps the `mov` at 5, the lower start that stays
+/// reachable without the `ret`. The fallback takes candidates by address
+/// as it reaches them, keeps the `ret` before it reaches the `mov`, and
+/// rejects the `mov`.
+fn fallback_counterexample() -> Vec<u8> {
+    let mut text = vec![0xccu8; 40];
+    text[0..4].copy_from_slice(&[0x74, 0x06, 0xeb, 0x20]);
+    text[5..10].copy_from_slice(&[0xb8, 0x90, 0x90, 0xc3, 0x90]);
+    text[36..38].copy_from_slice(&[0xeb, 0xdf]);
+    text
+}
+
+/// The fallback is coherent but not a subset of the exact resolution. The
+/// sets of kept instructions differ, while the bytes they cover do not
+/// show it, since the `ret` lies inside the `mov`.
+#[test]
+fn the_fallback_is_coherent_but_not_a_subset_of_the_exact_resolution() {
+    warm_up();
+    let options = options(false, false);
+    let data = big_image(&fallback_counterexample());
+    let (ample, exact) = run_kept(&data, options, None, wide());
+    let (fallback, greedy) =
+        skipping_exact(|| run_kept(&data, options, None, CfgLimits::default()));
+    let at = |offset: u32| TEXT_RVA + offset;
+    assert!(
+        exact.contains(&at(5)) && !exact.contains(&at(8)),
+        "{exact:x?}"
+    );
+    assert!(
+        greedy.contains(&at(8)) && !greedy.contains(&at(5)),
+        "{greedy:x?}"
+    );
+    assert!(ample.coherent && fallback.coherent);
+    assert_eq!(
+        fallback.status,
+        FlowStatus::Partial(PartialReason::Resource(CfgResource::FlowWork))
+    );
+    // The same happens on real exhaustion, for some flow work below the
+    // exact cost and above decoding.
+    let mut diverged = 0;
+    for work in (1_100u64..=1_900).step_by(10) {
         let limits = CfgLimits {
-            flow_work: 170 * candidates,
+            flow_work: work,
+            session_work: work,
             ..CfgLimits::default()
         };
-        let default = run(&data, TEXT_RVA, options, None, limits);
-        assert_eq!(default.lost(FinishLoss::Reserve), 0);
-        if default.lost(FinishLoss::Work) > 0 {
-            emptied += 1;
-            assert_eq!(default.blocks, 0, "{groups} groups");
+        let (r, kept) = run_kept(&data, options, None, limits);
+        assert_eq!(r.lost(FinishLoss::Work), 0, "{work}: {r:?}");
+        assert!(r.coherent, "{work}: {r:?}");
+        if kept == greedy && kept != exact {
+            diverged += 1;
+        }
+    }
+    assert!(diverged > 0);
+}
+
+/// A refusal at any payment of the exact resolution in `finish`, by any of
+/// the three work quotas, ends in the fallback computed from the decoded
+/// set, the same as without running the exact resolution at all, with the
+/// peak of `finish` within the held bytes. With the tree algorithm forced,
+/// every payment of the tree is refused once too.
+#[test]
+fn a_refusal_at_any_payment_ends_in_the_clean_fallback() {
+    use super::super::build::REFUSE_PAYMENT;
+    warm_up();
+    let options = options(false, false);
+    let resources = [
+        CfgResource::FlowWork,
+        CfgResource::SessionWork,
+        CfgResource::ParentWork,
+    ];
+    let texts = [
+        overlap(40),
+        fallback_counterexample(),
+        late_overlap(60, 5),
+        [0x74, 0x01].repeat(300),
+    ];
+    let mut refused = 0;
+    for text in &texts {
+        let data = big_image(text);
+        let (clean, clean_kept) = skipping_exact(|| run_kept(&data, options, None, wide()));
+        assert!(clean.coherent);
+        for ceiling in [None, Some(0)] {
+            REFUSE_PAYMENT.with(|cell| cell.set((None, CfgResource::FlowWork, 0)));
+            super::super::build::with_ceiling(ceiling, || {
+                run(&data, TEXT_RVA, options, None, wide())
+            });
+            let payments = REFUSE_PAYMENT.with(std::cell::Cell::get).2;
+            assert!(payments > 0);
+            for k in 1..=payments {
+                let resource = resources[k as usize % 3];
+                REFUSE_PAYMENT.with(|cell| cell.set((Some(k), resource, 0)));
+                let (r, kept) = super::super::build::with_ceiling(ceiling, || {
+                    run_kept(&data, options, None, wide())
+                });
+                assert_eq!(kept, clean_kept, "payment {k} of {payments}");
+                assert_eq!(r.blocks, clean.blocks);
+                assert_eq!(
+                    r.status,
+                    FlowStatus::Partial(PartialReason::Resource(resource)),
+                    "payment {k}"
+                );
+                r.assert_reserve_was_enough(&format!("payment {k}"));
+                assert_eq!(r.losses, [0; 5]);
+                refused += 1;
+            }
+        }
+    }
+    REFUSE_PAYMENT.with(|cell| cell.set((None, CfgResource::FlowWork, 0)));
+    assert!(refused > 200, "{refused}");
+}
+
+/// Each of the three work quotas can refuse the exact resolution, and each
+/// ends in the fallback with its own reason and nothing lost.
+#[test]
+fn every_work_quota_ends_in_the_fallback() {
+    warm_up();
+    let options = options(false, false);
+    let data = big_image(&overlap(2048));
+    let candidates = 6 * 2048 + 1;
+    let tight = 280 * candidates;
+    let cases = [
+        (
+            None,
+            CfgLimits {
+                flow_work: tight,
+                ..CfgLimits::default()
+            },
+            CfgResource::FlowWork,
+        ),
+        (
+            None,
+            CfgLimits {
+                session_work: tight,
+                flow_work: 1 << 40,
+                ..CfgLimits::default()
+            },
+            CfgResource::SessionWork,
+        ),
+        (
+            Some(parent_working(&data, tight)),
+            wide(),
+            CfgResource::ParentWork,
+        ),
+    ];
+    for (parent, limits, resource) in cases {
+        fallback_meter();
+        let (r, _) = run_kept(&data, options, parent, limits);
+        assert_eq!(
+            r.status,
+            FlowStatus::Partial(PartialReason::Resource(resource))
+        );
+        assert_eq!(r.probe.decoded as u64, candidates, "{resource:?}: {r:?}");
+        assert_eq!(r.losses, [0; 5], "{resource:?}: {r:?}");
+        assert!(r.blocks > 0 && r.coherent, "{resource:?}: {r:?}");
+        assert_eq!(fallback_meter().runs, 1, "{resource:?}");
+    }
+}
+
+/// Groups of 13 conditional branches, each to its own offset inside the
+/// next 14 bytes, 13 `66` prefixes and a `nop`. There is a candidate at
+/// every byte of the prefixes, so the windows of the fallback are full.
+fn dense(groups: usize) -> Vec<u8> {
+    let mut group = Vec::new();
+    for branch in 0..13u8 {
+        group.extend([0x74, 24 - branch]);
+    }
+    group.extend([0x66; 13]);
+    group.push(0x90);
+    let mut text = group.repeat(groups);
+    text.push(0xc3);
+    text
+}
+
+/// An overlap, then `count` conditional branches, each to its own `ret`
+/// after them, the first one to the last `ret`, so the queue of the
+/// fallback holds every target at once.
+fn fan(count: usize) -> Vec<u8> {
+    let mut text = vec![0x74, 0x01, 0xb8, 0xc3, 0x90, 0x90, 0x90];
+    for branch in 0..count {
+        let target = 6 * count + (count - 1 - branch);
+        let rel = (target - 6 * (branch + 1)) as u32;
+        text.extend([0x0f, 0x84]);
+        text.extend(rel.to_le_bytes());
+    }
+    text.extend(std::iter::repeat_n(0xc3, count));
+    text
+}
+
+/// The operations of the fallback per candidate and once more, counted at
+/// every comparison of its queue, binary search and windows and at every
+/// map operation, stay within `FINISH_WORK_PER_OVERLAPPING_INSTRUCTION`
+/// up to the largest flow. The bound per candidate is 48 comparisons for a
+/// queue entry and removal, 30 window steps, 18 for the search of a branch
+/// target and 14 more, 110 in all. The fan fills the queue, and the dense
+/// shape fills the windows.
+#[test]
+fn the_fallback_runs_within_its_share_of_the_reserve() {
+    warm_up();
+    let options = options(false, false);
+    type Sized = (&'static str, fn(usize) -> Vec<u8>, &'static [usize]);
+    let shapes: [Sized; 5] = [
+        ("dense", dense, &[1, 10, 300, 2_520]),
+        ("overlap", |n| overlap(n as u32), &[1, 100, 5_000, 10_922]),
+        ("late", |n| late_overlap(n, 3), &[1, 1_000, 65_520]),
+        ("fan", fan, &[1, 100, 32_760]),
+        ("counterexample", |_| fallback_counterexample(), &[1]),
+    ];
+    let mut worst = 0;
+    for (name, shape, sizes) in shapes {
+        for &size in sizes {
+            let data = big_image(&shape(size));
+            fallback_meter();
+            let (r, _) = skipping_exact(|| run_kept(&data, options, None, wide()));
+            let meter = fallback_meter();
+            assert_eq!(meter.runs, 1, "{name} {size}: {r:?}");
+            assert!(r.coherent && r.blocks > 0, "{name} {size}: {r:?}");
             assert!(
-                matches!(
-                    default.status,
-                    FlowStatus::Partial(PartialReason::Resource(
-                        CfgResource::FlowWork | CfgResource::SessionWork
-                    ))
-                ),
-                "{groups} groups: {default:?}"
+                meter.worst <= FINISH_WORK_PER_OVERLAPPING_INSTRUCTION,
+                "{name} {size}: {meter:?}"
+            );
+            if size == sizes[sizes.len() - 1] && name != "counterexample" {
+                assert!(r.probe.decoded > 65_000, "{name}: {}", r.probe.decoded);
+            }
+            worst = worst.max(meter.worst);
+            eprintln!(
+                "{name} {size}: {} candidates, {} operations per share",
+                meter.candidates, meter.worst
             );
         }
     }
-    assert!(emptied > 0, "no overlap shape ran out of work in finish");
+    eprintln!("most operations per share {worst}");
+}
+
+/// A parent with `work` units left after preparing `data`.
+fn parent_working(data: &[u8], work: u64) -> Budget {
+    let mut parent = Budget::default();
+    drop(prepare(data, &mut parent));
+    let prepared = parent.used().work;
+    Budget::new(crate::Limits {
+        work: prepared + work,
+        ..crate::Limits::default()
+    })
 }
 
 /// Branches to the next instruction, then a branch into the immediate of a

@@ -461,12 +461,14 @@ bytes and lost nothing. The retained quota and `single_flow_bytes` still refuse 
 on purpose, as described below.
 
 Work cannot be given back once charged, so the work reserve is only kept out of
-the CFG quotas and out of the parent's remaining work until `finish` starts. It
-covers the linear part of `finish`. Overlap resolution grows with candidates
-times conflicts, which no amount per instruction bounds, so a flow of
-overlapping candidates can decode within its work and still be emptied by
-`FlowWork` or `SessionWork` in `finish`. A refused increase of either reserve
-stops decoding before the instruction that needed it.
+the CFG quotas and out of the parent's remaining work until the overlap
+resolution of `finish` ends. It covers the linear part of `finish` and, from
+the first overlap between decoded candidates, a greedy fallback. The exact
+resolution only uses the work above the reserve. When it is refused by
+`FlowWork`, `SessionWork` or `ParentWork`, the fallback keeps a coherent set of
+instructions taken by lowest address from the entry, and the flow becomes
+partial with that resource instead of empty. A refused increase of either
+reserve stops decoding before the instruction that needed it.
 Leader and block collections, edge capacity, reachability arrays and in-place
 normalization are charged before the operation. Normalization compacts blocks,
 edges and calls without changing the ordered block index until all reachability

@@ -885,9 +885,18 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
         };
         let resolved = self.resolve_final();
         self.budget.release_work_reserve();
-        if let Err(stop) = resolved {
-            return self.empty_result(key, resource_reason(stop));
+        match resolved {
+            Ok(Some(reason)) => mark_partial(&mut status, reason),
+            Ok(None) => {}
+            Err(stop) => return self.empty_result(key, resource_reason(stop)),
         }
+        #[cfg(test)]
+        KEPT.with(|kept| {
+            if let Some(kept) = kept.borrow_mut().as_mut() {
+                kept.clear();
+                kept.extend(self.decoded.keys());
+            }
+        });
         if self.unsettled {
             mark_partial(
                 &mut status,
@@ -1557,9 +1566,13 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
     /// started only from the entry, it is the resolution without structures.
     /// Otherwise the explored set may hold candidates reached only through
     /// structures that did not settle, so reachability is always computed.
-    fn resolve_final(&mut self) -> Result<(), CfgStop> {
+    ///
+    /// The exact resolution only uses the work above the reserve. When it is
+    /// refused for lack of work, the reserve pays for the greedy fallback,
+    /// whose reason is returned for the status.
+    fn resolve_final(&mut self) -> Result<Option<PartialReason>, CfgStop> {
         if self.resolved {
-            return Ok(());
+            return Ok(None);
         }
         // A conflict needs two overlapping candidates, and decoding kept the
         // overlap share of the reserve at the first of them.
@@ -1576,6 +1589,32 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
                 "overlap not seen while decoding"
             );
         }
+        #[cfg(test)]
+        let exact = if SKIP_EXACT.with(std::cell::Cell::get) {
+            Err(CfgStop::Resource(CfgResource::FlowWork))
+        } else {
+            self.resolve_exact()
+        };
+        #[cfg(not(test))]
+        let exact = self.resolve_exact();
+        match exact {
+            Ok(()) => Ok(None),
+            // Without an overlap the first pass ends the resolution and is
+            // paid by the linear reserve, so this refusal needs one.
+            Err(stop)
+                if self.overlap_seen
+                    && is_work_stop(&stop)
+                    && self.decoded.len() < FALLBACK_CANDIDATES =>
+            {
+                self.budget.release_work_reserve();
+                self.resolve_greedy()?;
+                Ok(Some(resource_reason(stop)))
+            }
+            Err(stop) => Err(stop),
+        }
+    }
+
+    fn resolve_exact(&mut self) -> Result<(), CfgStop> {
         if !self.structural_roots {
             return self.resolve_overlaps();
         }
@@ -1583,6 +1622,99 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
         let resolution = self.resolve_kept(&structure);
         self.release_structure(structure);
         self.apply_resolution(resolution?)
+    }
+
+    /// Fallback of the final resolution, paid by the overlap share of the
+    /// reserve, `FINISH_WORK_PER_OVERLAPPING_INSTRUCTION` per candidate and
+    /// once more, before it runs. It starts from the decoded set, not from
+    /// the state of the refused resolution, whose arrays are already gone.
+    ///
+    /// Like the exact resolution of `finish`, which resolves against
+    /// `StructureState::default()`, it has no structural successors and no
+    /// data ranges.
+    fn resolve_greedy(&mut self) -> Result<(), CfgStop> {
+        let count = self.decoded.len();
+        if count == 0 {
+            return Ok(());
+        }
+        let units = FINISH_WORK_PER_OVERLAPPING_INSTRUCTION.saturating_mul(count as u64 + 1);
+        self.budget.charge_work(units, WorkKind::Construction)?;
+        let bytes = overlap::greedy_bytes(count as u64);
+        self.temp_reserve(bytes)?;
+        let result = self.greedy_with_arrays(count, units);
+        self.temp_release(bytes);
+        result
+    }
+
+    fn greedy_with_arrays(&mut self, count: usize, _units: u64) -> Result<(), CfgStop> {
+        let keys: Vec<u32> = self.decoded.keys().copied().collect();
+        let records: Vec<Decoded> = self.decoded.values().copied().collect();
+        let mut kept = vec![false; count];
+        let mut rejected = vec![false; count];
+        let mut queued = vec![false; count];
+        let mut queue = std::collections::BinaryHeap::with_capacity(count);
+        // Building the five arrays.
+        let mut operations = 5 * count as u64;
+        let mut comparisons = 0u64;
+        let start = keys
+            .binary_search_by(|key| {
+                comparisons += 1;
+                key.cmp(&self.start_rva)
+            })
+            .ok();
+        operations += comparisons;
+        let input = overlap::Input {
+            keys: &keys,
+            records: &records,
+            end_rva: self.end_rva,
+            start,
+            structural: &[],
+            ranges: &[],
+        };
+        operations += overlap::greedy(
+            &input,
+            overlap::Greedy {
+                kept: &mut kept,
+                rejected: &mut rejected,
+                queued: &mut queued,
+                queue: &mut queue,
+            },
+        );
+        debug_assert_eq!(queue.capacity(), count);
+        let count_rejected = rejected.iter().filter(|&&value| value).count() as u64;
+        self.temp_reserve(count_rejected.saturating_mul(REJECTED_BYTES))?;
+        // Counting the rejected, the scan, and one map operation for each
+        // rejected candidate and each one left out.
+        operations += 2 * count as u64;
+        for index in 0..count {
+            if rejected[index] {
+                self.rejected.insert(keys[index]);
+                operations += 1;
+            }
+            if !kept[index] {
+                self.decoded.remove(&keys[index]);
+                operations += 1;
+            }
+        }
+        self.metrics.overlap_conflicts = u32::try_from(count_rejected).unwrap_or(u32::MAX);
+        #[cfg(test)]
+        {
+            assert!(
+                operations <= _units,
+                "the fallback ran {operations} operations with {_units} units paid"
+            );
+            FALLBACK.with(|meter| {
+                let mut value = meter.get();
+                value.runs += 1;
+                value.candidates += count as u64;
+                value.operations += operations;
+                value.paid += _units;
+                value.worst = value.worst.max(operations.div_ceil(count as u64 + 1));
+                meter.set(value);
+            });
+        }
+        let _ = operations;
+        Ok(())
     }
 
     /// Whether a kept frame transition at `site` belongs to an active frame
@@ -1783,6 +1915,14 @@ struct ResolveHost<'x, 'c> {
 
 impl overlap::Host for ResolveHost<'_, '_> {
     fn pay(&mut self, units: u64, charge: overlap::Charge) -> Result<(), CfgStop> {
+        #[cfg(test)]
+        if self.budget.finishing() {
+            let (refuse, resource, payments) = REFUSE_PAYMENT.with(std::cell::Cell::get);
+            REFUSE_PAYMENT.with(|cell| cell.set((refuse, resource, payments + 1)));
+            if refuse == Some(payments + 1) {
+                return Err(CfgStop::Resource(resource));
+            }
+        }
         if charge == overlap::Charge::Linear && self.budget.finishing() {
             self.budget.charge_work(units, WorkKind::Construction)
         } else {
@@ -1797,6 +1937,42 @@ impl overlap::Host for ResolveHost<'_, '_> {
     fn release(&mut self, bytes: u64) {
         release_temp_accounted(self.budget, self.temp_bytes, bytes, FaultSite::BuilderTemp);
     }
+}
+
+/// A refusal for lack of work, which the reserve of `finish` answers.
+fn is_work_stop(stop: &CfgStop) -> bool {
+    matches!(
+        stop.resource(),
+        CfgResource::FlowWork | CfgResource::SessionWork | CfgResource::ParentWork
+    )
+}
+
+/// Operations and paid units of the greedy fallback, for the tests.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct FallbackMeter {
+    pub runs: u64,
+    pub candidates: u64,
+    pub operations: u64,
+    pub paid: u64,
+    /// Most operations per paid share, rounded up, of one run.
+    pub worst: u64,
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static FALLBACK: std::cell::Cell<FallbackMeter> =
+        std::cell::Cell::new(FallbackMeter::default());
+    /// Starts of the instructions that the resolution kept, recorded only
+    /// when it is `Some`.
+    pub(crate) static KEPT: std::cell::RefCell<Option<Vec<u32>>> =
+        const { std::cell::RefCell::new(None) };
+    /// `finish` goes to the fallback without running the exact resolution.
+    pub(crate) static SKIP_EXACT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Refuses the payment of the final resolution with this number, by this
+    /// resource, and counts the payments.
+    pub(crate) static REFUSE_PAYMENT: std::cell::Cell<(Option<u64>, CfgResource, u64)> =
+        const { std::cell::Cell::new((None, CfgResource::FlowWork, 0)) };
 }
 
 fn mark_partial(status: &mut FlowStatus, reason: PartialReason) {

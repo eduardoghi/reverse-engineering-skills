@@ -998,6 +998,140 @@ impl<'a, 'h> Tree<'a, 'h> {
     }
 }
 
+/// Bytes of the greedy fallback per candidate, the key, the record, the
+/// kept, rejected and queued flags and a queue entry.
+pub(super) fn greedy_bytes(count: u64) -> u64 {
+    let per_candidate =
+        size_of::<u32>() + size_of::<Decoded>() + 3 * size_of::<bool>() + size_of::<Pending>();
+    count.saturating_mul(per_candidate as u64)
+}
+
+/// A queued candidate. The queue returns the lowest index first.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct Pending(u32);
+
+impl Ord for Pending {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        #[cfg(test)]
+        QUEUE_COMPARISONS.with(|count| count.set(count.get() + 1));
+        other.0.cmp(&self.0)
+    }
+}
+
+impl PartialOrd for Pending {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Comparisons made by the queue of the greedy fallback.
+    static QUEUE_COMPARISONS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Arrays of the greedy fallback, all false and empty.
+pub(super) struct Greedy<'a> {
+    pub kept: &'a mut [bool],
+    pub rejected: &'a mut [bool],
+    pub queued: &'a mut [bool],
+    pub queue: &'a mut std::collections::BinaryHeap<Pending>,
+}
+
+/// Coherent set for a resolution refused for lack of work, without data
+/// ranges or structural successors. Candidates are taken by lowest address
+/// from the entry. One is kept unless a kept candidate overlaps it, and only
+/// the successors of kept candidates are queued. The set has no overlap,
+/// every kept candidate is reachable from the entry through kept ones, the
+/// entry is kept and the result does not depend on the discovery order. It
+/// can differ from the exact resolution, which may keep a lower candidate
+/// discovered later.
+///
+/// Returns the operations it ran, with the comparisons of the queue only in
+/// the tests. Per candidate, it runs at most its queue entry and removal, a
+/// window of 14 candidates on each side and the check that ends it, one
+/// binary search for a branch target, the fallthrough found by the window,
+/// and its marks.
+pub(super) fn greedy(inp: &Input<'_>, arrays: Greedy<'_>) -> u64 {
+    debug_assert!(inp.structural.is_empty() && inp.ranges.is_empty());
+    let Greedy {
+        kept,
+        rejected,
+        queued,
+        queue,
+    } = arrays;
+    let keys = inp.keys;
+    let count = keys.len();
+    let mut operations = 0u64;
+    #[cfg(test)]
+    let comparisons = QUEUE_COMPARISONS.with(std::cell::Cell::get);
+    if let Some(entry) = inp.start {
+        queued[entry] = true;
+        queue.push(Pending(entry as u32));
+        operations += 1;
+    }
+    while let Some(Pending(index)) = queue.pop() {
+        operations += 1;
+        let index = index as usize;
+        let start = keys[index];
+        let end = inp.records[index].end(start);
+        let floor = start.saturating_sub(MAX_INSTRUCTION_BYTES - 1);
+        let mut clash = false;
+        let mut back = index;
+        loop {
+            operations += 1;
+            if back == 0 || keys[back - 1] < floor {
+                break;
+            }
+            back -= 1;
+            clash |= kept[back] && inp.records[back].end(keys[back]) > start;
+        }
+        let mut ahead = index + 1;
+        loop {
+            operations += 1;
+            if ahead >= count || keys[ahead] >= end {
+                break;
+            }
+            clash |= kept[ahead];
+            ahead += 1;
+        }
+        operations += 1;
+        if clash {
+            rejected[index] = true;
+            continue;
+        }
+        kept[index] = true;
+        for target in inp.records[index]
+            .successors(start, inp.end_rva)
+            .into_iter()
+            .flatten()
+        {
+            // The window stopped at the first candidate at or after the end.
+            let next = if target == end {
+                (ahead < count && keys[ahead] == end).then_some(ahead)
+            } else {
+                keys.binary_search_by(|key| {
+                    operations += 1;
+                    key.cmp(&target)
+                })
+                .ok()
+            };
+            operations += 1;
+            if let Some(next) = next
+                && !queued[next]
+            {
+                queued[next] = true;
+                queue.push(Pending(next as u32));
+            }
+        }
+    }
+    #[cfg(test)]
+    {
+        operations += QUEUE_COMPARISONS.with(std::cell::Cell::get) - comparisons;
+    }
+    operations
+}
+
 /// Rescue policy among the reachable predecessors of a suspect. A fixed
 /// mix of the address picks one, so the choice does not depend on the
 /// discovery order.
