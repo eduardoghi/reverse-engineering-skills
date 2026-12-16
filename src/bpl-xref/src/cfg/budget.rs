@@ -671,9 +671,12 @@ impl<'a> CfgBudget<'a> {
     /// edges needs, so `finish` can always run after decoding stops on a
     /// quota. The bytes are charged now, as temporary memory held for
     /// `finish`. Work cannot be given back once charged, so it is only kept
-    /// out of the quotas and of the parent's remaining work. A refused
-    /// increase leaves both reserves unchanged.
+    /// out of the quotas and of the parent's remaining work. A larger work
+    /// reserve must fit what is left of the session, the flow and the parent,
+    /// so that `finish` always has it. A refused increase leaves both
+    /// reserves unchanged.
     pub(crate) fn set_finish_reserve(&mut self, work: u64, temp: u64) -> Result<(), CfgStop> {
+        self.check_work_reserve(work)?;
         let held = self.shared.borrow().held_temp;
         if temp > held {
             self.reserve_temp(temp - held)?;
@@ -683,6 +686,26 @@ impl<'a> CfgBudget<'a> {
             self.release_temp(held - temp, FaultSite::FinishReserveLowered);
         }
         self.shared.borrow_mut().reserved_work = work;
+        Ok(())
+    }
+
+    /// Refuses a work reserve above the current one that exceeds what is
+    /// left of the session, the flow or the parent, in the precedence of
+    /// `check_work`.
+    fn check_work_reserve(&self, work: u64) -> Result<(), CfgStop> {
+        let shared = self.shared.borrow();
+        if work <= shared.reserved_work {
+            return Ok(());
+        }
+        if work > self.limits.session_work.saturating_sub(shared.session_work) {
+            return Err(CfgStop::Resource(CfgResource::SessionWork));
+        }
+        if work > self.limits.flow_work.saturating_sub(shared.flow_work) {
+            return Err(CfgStop::Resource(CfgResource::FlowWork));
+        }
+        if self.parent.remaining_work() < work {
+            return Err(CfgStop::Resource(CfgResource::ParentWork));
+        }
         Ok(())
     }
 
@@ -723,6 +746,11 @@ impl<'a> CfgBudget<'a> {
                 cell.set(probe);
             }
         });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reserved_work(&self) -> u64 {
+        self.shared.borrow().reserved_work
     }
 
     /// Whether `finish` runs, for the tests of its vector growth.

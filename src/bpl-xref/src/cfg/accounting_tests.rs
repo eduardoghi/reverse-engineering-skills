@@ -588,6 +588,52 @@ fn finish_draws_on_the_held_bytes_without_a_second_charge() {
     assert!(budget.accounting_consistent());
 }
 
+/// A larger work reserve must fit what is left of the session, the flow and
+/// the parent. A refused increase leaves the work and the held bytes as they
+/// were, and a reserve that does not grow is not checked.
+#[test]
+fn a_work_reserve_increase_must_fit_every_remaining_quota() {
+    let limits = CfgLimits {
+        session_work: 1_000,
+        flow_work: 800,
+        ..CfgLimits::default()
+    };
+    let refused = |budget: &mut CfgBudget<'_>, work: u64, resource: CfgResource| {
+        let (reserve, temp) = (budget.reserved_work(), budget.temp_bytes());
+        let stop = budget.set_finish_reserve(work, temp + 64).unwrap_err();
+        assert_eq!(stop.resource(), resource);
+        assert_eq!(budget.reserved_work(), reserve);
+        assert_eq!(budget.temp_bytes(), temp);
+    };
+    let mut parent = Budget::default();
+    let mut budget = CfgBudget::new(&mut parent, limits);
+    refused(&mut budget, 801, CfgResource::FlowWork);
+    refused(&mut budget, 1_001, CfgResource::SessionWork);
+    budget.set_finish_reserve(800, 64).unwrap();
+    assert_eq!(budget.reserved_work(), 800);
+    // Work charged above the reserve leaves less room for a larger one.
+    budget.reset_flow_work();
+    budget.set_finish_reserve(300, 64).unwrap();
+    budget.charge_reserved_work(400).unwrap();
+    refused(&mut budget, 401, CfgResource::FlowWork);
+    budget.set_finish_reserve(400, 64).unwrap();
+    // A reserve that does not grow is accepted even if the quotas could no
+    // longer pay a larger one.
+    budget.set_finish_reserve(400, 0).unwrap();
+    budget.set_finish_reserve(10, 0).unwrap();
+    assert!(budget.accounting_consistent());
+    drop(budget);
+
+    let mut parent = Budget::new(crate::Limits {
+        work: 500,
+        ..crate::Limits::default()
+    });
+    let mut budget = CfgBudget::new(&mut parent, limits);
+    refused(&mut budget, 501, CfgResource::ParentWork);
+    budget.set_finish_reserve(500, 0).unwrap();
+    assert!(budget.accounting_consistent());
+}
+
 /// Outcome of one build on a parent of `memory` bytes left after the
 /// indexes.
 fn build_on_parent(
