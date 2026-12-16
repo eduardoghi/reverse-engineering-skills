@@ -435,22 +435,29 @@ Decoding keeps aside construction work and temporary bytes for finishing the
 decoded prefix. The bytes are charged as temporary memory while decoding grows,
 so nothing else can take them before `finish`, which then draws on them before
 charging anything more. They are 144 per decoded instruction, 208 per flow and,
-per recognized table or frame, 128 plus 48 per distinct target. The amounts
-follow from the element sizes. One instruction adds at most one block with its
+per recognized table or frame, 128 plus 48 per distinct target. The amounts per
+instruction, per flow and per target follow from the element sizes. One instruction adds at most one block with its
 index entry, one call reference and two unresolved references, a vector's
 capacity reaches twice its length, and the vector that grows keeps its old
 buffer until the copy ends, which is 136 bytes rounded up to 144. The first
 growth of the five vectors that grow per instruction allocates four elements
 each, which is the part per flow. A table or frame target outside the span is
 one unresolved reference with no decoded instruction behind it, so its share
-covers that reference twice plus its capacity, and one edge. A flow whose
+covers that reference twice plus its capacity, and one edge. It needs about 36
+bytes on the tables measured with every target beyond the span. The 128 per
+table or frame is a fixed amount, not derived from the sizes. The first growth
+of the table, range and frame vectors is covered by it together with the margin
+of the instructions of the site, which the tests check on the first table
+or frame of a flow. A flow whose
 decoding started is therefore never emptied by a lack of memory in `finish`.
 In the unit tests, every `finish` checks that the bytes it reserved minus the
 ones it released never exceeded what it held, and the tests build the shapes
 that need the most per instruction, per flow and per target, including tables
 whose targets are all beyond the span, at sizes just above every doubling of
 the vectors and on parents swept around the smallest memory that completes the
-flow. The retained quota and `single_flow_bytes` still refuse a finished flow
+flow. Across every indexed start of the 21 binaries of the corpus, in both
+option profiles and with ample limits, `finish` used at most 75% of the held
+bytes and lost nothing. The retained quota and `single_flow_bytes` still refuse a finished flow
 on purpose, as described below.
 
 Work cannot be given back once charged, so the work reserve is only kept out of
@@ -501,12 +508,11 @@ policy of their own.
 Building every indexed start with `FlowOptions::LOCATE` in one session with
 the default limits completes 42 430 of 63 063 flows on private package A, 29 074
 of 29 173 on package B and 34 236 of 35 261 on package C, stopped by
-`SessionWork` (and `FlowWork` for a few flows of B). The CFG leaves 19.9, 19.6
-and 2.9 MB in the parent, its peak live memory, where every reservation used to
+`SessionWork` (and `FlowWork` for a few flows of B). The CFG leaves 14.7, 13.3
+and 2.3 MB in the parent, its peak live memory, where every reservation used to
 leave 130.8, 88.7 and 29.7 MB after 12 980, 7 805 and 5 515 flows. The peak is
-dominated by the bytes held for finishing the largest flows (144 per decoded
-instruction), so it is above the real heap of construction, which stayed
-within 7 MB above the indexes. The heap peak and the RSS did not change.
+dominated by the bytes held for finishing the largest flows, so it is above the
+real heap of construction, which stayed within 7 MB above the indexes.
 
 ### Cache
 
@@ -541,7 +547,8 @@ Nothing is evicted when even an empty cache would not leave room (leases and
 the administration stay), when the eviction work is refused, or for a flow
 stopped by a resource, which is already truncated. A complete flow and a flow
 that is partial for a structural reason (the final answer for its start) can
-evict. The history of evicted keys is allocated only if it leaves the room of
+evict. A partial flow is not cached, so after it evicts, it stays in the
+scratch slot and the victims are rebuilt when they are asked for again. The history of evicted keys is allocated only if it leaves the room of
 the waiting flow, including any capacity the allocator gives above the charge.
 Without it, a later miss of an evicted key is an initial build, which the
 `redecode_work` quota does not bound and only the session quotas do. While the
@@ -981,10 +988,13 @@ session (session or parent work, parent, temporary, retained or live memory, or
 `Redecode`) depends on what ran before it, so it turns the answer into `Budget`,
 as does a re-decode or a query charge that does not fit. Exhaustion is never
 reported as another answer. A full cache evicts older entries when a finished
-candidate flow does not fit the retained quota, so the cache content does not
-change the answer while the quota holds the administration already allocated
-and the flow. Below that, or when leases or the eviction work leave no room,
-the answer is `Budget(Cfg(RetainedMemory))`, never another one.
+candidate flow does not fit the retained quota, so for a flow that completes or
+is partial for a structural reason, the cache content does not change the
+answer while the quota holds the administration already allocated and the
+flow. Below that, or when leases or the eviction work leave no room, the answer
+is `Budget(Cfg(RetainedMemory))`, never another one. A flow stopped by one of
+its own quotas (blocks, instructions, edges, recovery rounds or `FlowWork`)
+does not evict, so with a full cache it also becomes that answer.
 
 The candidate flows recover exception handlers and jump tables, so handler
 bodies, finally bodies, `on` handlers and case targets are covered like any
