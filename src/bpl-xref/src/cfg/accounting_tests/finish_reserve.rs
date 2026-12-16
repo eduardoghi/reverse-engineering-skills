@@ -562,6 +562,32 @@ fn finish_peak_fits_the_held_bytes_on_tables_and_frames() {
 /// A table whose 4 096 targets are all beyond the span holds bytes for them
 /// only in its share per target, and finishes on a parent swept around the
 /// smallest memory that completes it.
+/// The tree algorithm adds its arrays to those of the classic loop only in
+/// a flow that passes the ceiling. Forced from the start of every
+/// resolution, the peak of `finish` still fits the held bytes, on
+/// overlapping candidates of every small size and above each doubling, and
+/// on the tables and frames, whose rounds also resolve.
+#[test]
+fn finish_peak_fits_the_held_bytes_when_the_tree_resolves() {
+    warm_up();
+    super::super::build::take_meter();
+    for n in sizes() {
+        let data = big_image(&overlap(n));
+        for options in [options(false, false), options(true, true)] {
+            let run =
+                super::super::build::with_ceiling(Some(0), || roomy(&data, TEXT_RVA, options));
+            run.assert_reserve_was_enough(&format!("overlap({n})"));
+            assert_eq!(run.losses, [0; 5], "overlap({n}): {run:?}");
+        }
+    }
+    for (name, data, options) in structure_cases() {
+        let run = super::super::build::with_ceiling(Some(0), || roomy(&data, TEXT_RVA, options));
+        run.assert_reserve_was_enough(&name);
+    }
+    let meter = super::super::build::take_meter();
+    assert!(meter.switches > 0, "{meter:?}");
+}
+
 #[test]
 fn a_table_of_unresolved_targets_finishes_at_its_memory_threshold() {
     warm_up();
@@ -756,9 +782,11 @@ fn quota_refusals_in_finish_are_not_reserve_losses() {
 }
 
 /// The work held for `finish` covers its linear part only. Overlap
-/// resolution grows with candidates times conflicts, so a flow that decoded
-/// within its work can still be emptied by `finish`. This test fixes the
-/// current behavior until that work is bounded before decoding ends.
+/// resolution costs more than that per candidate once it has conflicts, so
+/// a flow that decoded within its work can still be emptied by `finish`.
+/// The flow work leaves a little more than decoding and the reserve need.
+/// This test fixes the current behavior until that work is bounded before
+/// decoding ends.
 #[test]
 fn overlap_resolution_can_empty_a_decoded_flow_for_lack_of_work() {
     warm_up();
@@ -778,7 +806,12 @@ fn overlap_resolution_can_empty_a_decoded_flow_for_lack_of_work() {
             "{groups} groups: {ample:?}"
         );
         assert_eq!(ample.losses, [0; 5]);
-        let default = roomy(&data, TEXT_RVA, options);
+        let candidates = 6 * u64::from(groups) + 1;
+        let limits = CfgLimits {
+            flow_work: 170 * candidates,
+            ..CfgLimits::default()
+        };
+        let default = run(&data, TEXT_RVA, options, None, limits);
         assert_eq!(default.lost(FinishLoss::Reserve), 0);
         if default.lost(FinishLoss::Work) > 0 {
             emptied += 1;

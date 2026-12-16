@@ -1,14 +1,40 @@
 //! Overlap resolution over the explored candidates, shared by the
 //! resolution without structures and by the recovery rounds.
 //!
-//! The rule is the one documented in `Builder::resolve_overlaps`. Every pass
-//! computes reachability from the entry without the excluded candidates and
-//! settles the first conflict in address order, first between instructions,
-//! then with data ranges. Without conflicts, a bounded number of repair
-//! rounds restores rejected candidates that no kept instruction covers.
+//! The rule is the one documented in `Builder::resolve_overlaps`. Two
+//! algorithms compute it, with the same result.
+//!
+//! * The classic loop. Every pass computes reachability from the entry
+//!   without the excluded candidates and settles the first conflict in
+//!   address order, first between instructions, then with data ranges.
+//!   Without conflicts, a bounded number of repair rounds restores rejected
+//!   candidates that no kept instruction covers. A pass costs
+//!   `RESOLVE_WORK` per candidate, structural edge and range, and a conflict
+//!   costs two passes.
+//! * The tree algorithm. It keeps a spanning tree of the reachable
+//!   candidates, so that rejecting a candidate only revisits what hangs below
+//!   it. A sweep in address order finds the conflicts, and only the
+//!   candidates that start in the last 14 bytes before the swept one can
+//!   cover it. A suspect with a reachable, unsuspected predecessor is
+//!   reattached to it, and what stays suspect is no longer reachable. It
+//!   pays `TOUCH_WORK` per element it reads or writes, comparisons of the
+//!   binary searches included, before it runs them.
+//!
+//! The classic loop runs first, up to the fixed cost of the tree algorithm.
+//! A flow without conflicts, or with few, ends there with the work and the
+//! memory it always cost. Otherwise the loop's arrays are reused, the tree
+//! algorithm's own arrays are reserved and allocated, and it runs from
+//! scratch. The worst case of the tree algorithm is still not bounded below
+//! one pass per conflict. The work of both is bounded only by the quotas,
+//! since every unit is paid before it runs.
 
 use super::rounds::MAX_INSTRUCTION_BYTES;
 use super::*;
+
+/// Work per element that the tree algorithm reads or writes.
+const TOUCH_WORK: u64 = 1;
+/// Marks a candidate without a tree parent.
+const NONE: u32 = u32::MAX;
 
 /// Candidates of one resolution, in address order.
 pub(super) struct Input<'a> {
@@ -22,8 +48,15 @@ pub(super) struct Input<'a> {
     pub ranges: &'a [(u32, u32, u32)],
 }
 
-/// Pays `units` of work before they run.
-pub(super) type Pay<'p> = &'p mut dyn FnMut(u64) -> Result<(), CfgStop>;
+/// What a resolution charges and reserves through.
+pub(super) trait Host {
+    /// Pays `units` of work before they run.
+    fn pay(&mut self, units: u64) -> Result<(), CfgStop>;
+    /// Reserves temporary bytes before they are allocated.
+    fn reserve(&mut self, bytes: u64) -> Result<(), CfgStop>;
+    /// Releases temporary bytes after they were freed.
+    fn release(&mut self, bytes: u64);
+}
 
 impl Input<'_> {
     fn successors(&self, index: usize) -> impl Iterator<Item = u32> + '_ {
@@ -70,11 +103,20 @@ impl Input<'_> {
             .zip(dropped)
             .any(|(&(start, end, _), &dropped)| !dropped && start <= rva && rva < end)
     }
+
+    /// Most edges, two local successors per candidate and the structural
+    /// ones.
+    fn edge_bound(&self) -> u64 {
+        (self.keys.len() as u64)
+            .saturating_mul(2)
+            .saturating_add(self.structural.len() as u64)
+    }
 }
 
-/// Bytes of one resolution. Per candidate, the key, the record and the two
+/// Bytes of the classic loop. Per candidate, the key, the record and the two
 /// flags that the caller holds, and the probe flag, cover and stack entry of
-/// `resolve`. Per data range, its dropped flag.
+/// `resolve`. Per data range, its dropped flag. The tree algorithm reuses
+/// all of them.
 pub(super) fn temp_bytes(count: u64, ranges: u64) -> u64 {
     let per_candidate = size_of::<u32>()
         + size_of::<Decoded>()
@@ -86,30 +128,106 @@ pub(super) fn temp_bytes(count: u64, ranges: u64) -> u64 {
         .saturating_add(ranges)
 }
 
+/// Bytes that the tree algorithm adds to `temp_bytes`, reserved only when it
+/// runs. Per candidate, the tree parent, the risk flag, the suspects and the
+/// lost candidates, and the offsets of both adjacencies, which hold one more
+/// entry each. Per edge of `edges`, one entry in each adjacency.
+pub(super) fn tree_bytes(count: u64, edges: u64) -> u64 {
+    let per_candidate = 4 * size_of::<u32>() + size_of::<bool>() + size_of::<u32>();
+    count
+        .saturating_mul(per_candidate as u64)
+        .saturating_add(edges.saturating_mul(2 * size_of::<u32>() as u64))
+        .saturating_add(2 * size_of::<u32>() as u64)
+}
+
 /// Resolves the overlaps of `inp` into `excluded` and `reach`, which start
-/// all false. Each pass over every candidate, structural edge and range is
-/// paid before it runs. The caller reserved `temp_bytes` before it built the
-/// keys and records.
-#[allow(clippy::needless_range_loop)]
+/// all false. The caller reserved `temp_bytes` before it built the keys and
+/// records. The tree algorithm reserves its own bytes through `host` and
+/// releases them before it returns.
 pub(super) fn resolve(
     inp: &Input<'_>,
     excluded: &mut [bool],
     reach: &mut [bool],
-    pay: Pay<'_>,
+    host: &mut dyn Host,
 ) -> Result<(), CfgStop> {
     let count = inp.keys.len();
-    let mut probe = vec![false; count];
-    let mut cover = vec![0u32; count];
-    let mut dropped_ranges = vec![false; inp.ranges.len()];
-    let mut stack: Vec<u32> = Vec::with_capacity(count);
+    let mut scratch = Scratch {
+        probe: vec![false; count],
+        cover: vec![0u32; count],
+        dropped: vec![false; inp.ranges.len()],
+        stack: Vec::with_capacity(count),
+    };
+    let ceiling = Costs::new(inp).fixed();
+    #[cfg(test)]
+    let ceiling = CEILING.with(std::cell::Cell::get).unwrap_or(ceiling);
+    if classic(inp, excluded, reach, &mut scratch, host, ceiling)? {
+        return Ok(());
+    }
+    #[cfg(test)]
+    METER.with(|meter| {
+        let mut value = meter.get();
+        value.switches += 1;
+        meter.set(value);
+    });
+    let bytes = tree_bytes(count as u64, inp.edge_bound());
+    host.reserve(bytes)?;
+    let result = Tree::run(inp, excluded, reach, scratch, host);
+    host.release(bytes);
+    result
+}
+
+/// Arrays of the classic loop, reused by the tree algorithm.
+struct Scratch {
+    probe: Vec<bool>,
+    cover: Vec<u32>,
+    dropped: Vec<bool>,
+    stack: Vec<u32>,
+}
+
+/// The classic loop, while its spent work stays within `ceiling`. False when
+/// the next pass would pass it, which leaves the state for the tree
+/// algorithm to discard.
+#[allow(clippy::needless_range_loop)]
+fn classic(
+    inp: &Input<'_>,
+    excluded: &mut [bool],
+    reach: &mut [bool],
+    scratch: &mut Scratch,
+    host: &mut dyn Host,
+    ceiling: u64,
+) -> Result<bool, CfgStop> {
+    let count = inp.keys.len();
+    let Scratch {
+        probe,
+        cover,
+        dropped: dropped_ranges,
+        stack,
+    } = scratch;
     let mut repairs = 0u32;
+    let mut spent = 0u64;
     let pass = (count as u64)
         .saturating_add(inp.structural.len() as u64)
         .saturating_add(inp.ranges.len() as u64)
         .saturating_mul(RESOLVE_WORK);
+    let mut pay = |host: &mut dyn Host| -> Result<bool, CfgStop> {
+        if spent.saturating_add(pass) > ceiling {
+            return Ok(false);
+        }
+        host.pay(pass)?;
+        spent += pass;
+        #[cfg(test)]
+        METER.with(|meter| {
+            let mut value = meter.get();
+            value.passes += 1;
+            meter.set(value);
+        });
+        Ok(true)
+    };
     loop {
-        pay(pass)?;
-        inp.reach(excluded, reach, &mut stack);
+        if !pay(host)? {
+            return Ok(false);
+        }
+        inp.reach(excluded, reach, stack);
         // First reachable candidate that starts inside a lower reachable
         // candidate, and the lower candidate that covers it.
         let mut max_end = 0u32;
@@ -134,9 +252,11 @@ pub(super) fn resolve(
             // higher one. A lower candidate reached only through the higher
             // one cannot invalidate its own predecessor, so it is the one
             // rejected. This keeps resolution from oscillating.
-            pay(pass)?;
+            if !pay(host)? {
+                return Ok(false);
+            }
             excluded[higher] = true;
-            inp.reach(excluded, &mut probe, &mut stack);
+            inp.reach(excluded, probe, stack);
             if !probe[lower] {
                 excluded[higher] = false;
                 excluded[lower] = true;
@@ -164,9 +284,11 @@ pub(super) fn resolve(
             }
         }
         if let Some((range, index, site)) = range_conflict {
-            pay(pass)?;
+            if !pay(host)? {
+                return Ok(false);
+            }
             excluded[index] = true;
-            inp.reach(excluded, &mut probe, &mut stack);
+            inp.reach(excluded, probe, stack);
             let site_kept = inp.keys.binary_search(&site).is_ok_and(|site| probe[site]);
             if !site_kept {
                 excluded[index] = false;
@@ -190,7 +312,7 @@ pub(super) fn resolve(
                 if let Ok(next) = inp.keys.binary_search(&successor)
                     && excluded[next]
                     && cover[next] <= inp.keys[next]
-                    && !inp.inside_range(&dropped_ranges, inp.keys[next])
+                    && !inp.inside_range(dropped_ranges, inp.keys[next])
                 {
                     excluded[next] = false;
                     repaired = true;
@@ -202,7 +324,671 @@ pub(super) fn resolve(
         }
         repairs += 1;
     }
-    Ok(())
+    Ok(true)
+}
+
+/// Units that the tree algorithm pays for each of its fixed steps, from the
+/// operations that each step runs. `search` bounds the comparisons of one
+/// binary search over the candidates.
+struct Costs {
+    count: u64,
+    structural: u64,
+    ranges: u64,
+    edges: u64,
+    search: u64,
+}
+
+impl Costs {
+    fn new(inp: &Input<'_>) -> Self {
+        Self {
+            count: inp.keys.len() as u64,
+            structural: inp.structural.len() as u64,
+            ranges: inp.ranges.len() as u64,
+            edges: inp.edge_bound(),
+            search: search_work(inp.keys.len()),
+        }
+    }
+
+    /// Clearing the reused arrays and filling the new ones. Per candidate,
+    /// the parent, the risk flag, the excluded, kept and suspect flags and an
+    /// offset of the incoming adjacency, which holds one more. Per edge, its
+    /// incoming entry, and per range, its flag.
+    fn setup(&self) -> u64 {
+        6 * self.count + 1 + self.edges + self.ranges
+    }
+
+    /// Both adjacencies. Per candidate, its visit, the two checks that end
+    /// the structural cursors and its outgoing offset, and the counting,
+    /// prefix, cursor and fill loops. Per successor, a binary search and the
+    /// edge. Per structural successor, the cursor step and its match.
+    fn adjacency(&self) -> u64 {
+        let n = self.count;
+        let per_successor = self.search + 1;
+        4 * n
+            + 1
+            + (2 * n) * per_successor
+            + self.structural * (per_successor + 2)
+            + 2 * self.edges
+            + 3 * n
+    }
+
+    /// Spanning tree with `edges` edges. Per candidate, the risk flag, the
+    /// level reset, the settled flag reset, at most two queue entries and at
+    /// most one level. Per edge, its relaxation.
+    fn tree(&self, edges: u64) -> u64 {
+        6 * self.count + edges + 3
+    }
+
+    /// One sweep over the candidates and the ranges.
+    fn sweep(&self) -> u64 {
+        self.count + self.ranges
+    }
+
+    /// The fixed part of one repair round with `edges` edges.
+    fn repair(&self, edges: u64) -> u64 {
+        2 * self.count + edges
+    }
+
+    /// Setup, adjacency, tree, one sweep and one repair round, with the
+    /// largest edge count. It is also the ceiling of the classic loop.
+    fn fixed(&self) -> u64 {
+        (self.setup()
+            + self.adjacency()
+            + self.tree(self.edges)
+            + self.sweep()
+            + self.repair(self.edges))
+            * TOUCH_WORK
+    }
+}
+
+/// Paid units and run operations of the tree algorithm, and how often each
+/// algorithm ran, for the tests.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Meter {
+    /// Units paid by the tree algorithm.
+    pub paid: u64,
+    /// Elements read or written and comparisons made by it.
+    pub touched: u64,
+    /// Passes of the classic loop, each paid before it ran.
+    pub passes: u64,
+    /// Resolutions that went on with the tree algorithm.
+    pub switches: u64,
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static METER: std::cell::Cell<Meter> = std::cell::Cell::new(Meter::default());
+    /// Ceiling of the classic loop instead of the fixed cost of the tree
+    /// algorithm, to run either branch on any input.
+    pub(crate) static CEILING: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `body` with `ceiling` for the classic loop.
+#[cfg(test)]
+pub(crate) fn with_ceiling<T>(ceiling: Option<u64>, body: impl FnOnce() -> T) -> T {
+    CEILING.with(|cell| cell.set(ceiling));
+    let result = body();
+    CEILING.with(|cell| cell.set(None));
+    result
+}
+
+/// The meter since the last call.
+#[cfg(test)]
+pub(crate) fn take_meter() -> Meter {
+    METER.with(|meter| meter.replace(Meter::default()))
+}
+
+/// The tree algorithm over the arrays of the classic loop and its own.
+struct Tree<'a, 'h> {
+    inp: &'a Input<'a>,
+    host: &'h mut dyn Host,
+    costs: Costs,
+    excluded: &'a mut [bool],
+    reach: &'a mut [bool],
+    /// Settled flag while the tree is built, suspect flag afterwards.
+    susp: Vec<bool>,
+    /// Level while the tree is built, covering end during repairs.
+    cover: Vec<u32>,
+    dropped: Vec<bool>,
+    work: Vec<u32>,
+    parent: Vec<u32>,
+    /// Starts inside the span of a lower candidate, so it can lose a
+    /// conflict.
+    risk: Vec<bool>,
+    sus: Vec<u32>,
+    lost: Vec<u32>,
+    out_off: Vec<u32>,
+    out: Vec<u32>,
+    in_off: Vec<u32>,
+    inn: Vec<u32>,
+    /// Units paid and operations run, checked at every operation.
+    #[cfg(test)]
+    meter: (u64, u64),
+}
+
+#[allow(clippy::needless_range_loop)]
+impl<'a, 'h> Tree<'a, 'h> {
+    fn run(
+        inp: &'a Input<'a>,
+        excluded: &'a mut [bool],
+        reach: &'a mut [bool],
+        scratch: Scratch,
+        host: &'h mut dyn Host,
+    ) -> Result<(), CfgStop> {
+        let costs = Costs::new(inp);
+        host.pay((costs.setup() + costs.adjacency()) * TOUCH_WORK)?;
+        let n = inp.keys.len();
+        let edges = costs.edges as usize;
+        let Scratch {
+            mut probe,
+            cover,
+            mut dropped,
+            stack,
+        } = scratch;
+        excluded.fill(false);
+        reach.fill(false);
+        probe.fill(false);
+        dropped.fill(false);
+        let mut tree = Tree {
+            inp,
+            host,
+            excluded,
+            reach,
+            susp: probe,
+            cover,
+            dropped,
+            work: stack,
+            parent: vec![NONE; n],
+            risk: vec![false; n],
+            sus: Vec::with_capacity(n),
+            lost: Vec::with_capacity(n),
+            out_off: Vec::with_capacity(n + 1),
+            out: Vec::with_capacity(edges),
+            in_off: vec![0; n + 1],
+            inn: vec![0; edges],
+            #[cfg(test)]
+            meter: (costs.setup() + costs.adjacency(), 0),
+            costs,
+        };
+        tree.touch(tree.costs.setup());
+        tree.adjacency();
+        let result = tree.resolve();
+        #[cfg(test)]
+        {
+            assert_eq!(tree.work.capacity(), n, "the stack grew");
+            assert_eq!(tree.sus.capacity(), n, "the suspects grew");
+            assert_eq!(tree.lost.capacity(), n, "the lost candidates grew");
+            assert_eq!(tree.out.capacity(), edges, "the adjacency grew");
+            let (paid, touched) = tree.meter;
+            METER.with(|meter| {
+                let mut value = meter.get();
+                value.paid += paid;
+                value.touched += touched;
+                meter.set(value);
+            });
+        }
+        result
+    }
+
+    fn paid(&mut self, units: u64) -> Result<(), CfgStop> {
+        self.host.pay(units * TOUCH_WORK)?;
+        #[cfg(test)]
+        {
+            self.meter.0 += units;
+        }
+        Ok(())
+    }
+
+    /// Counts operations that already ran, and checks in the tests that
+    /// they were paid before.
+    #[inline]
+    fn touch(&mut self, operations: u64) {
+        #[cfg(test)]
+        {
+            self.meter.1 += operations;
+            assert!(
+                self.meter.1 <= self.meter.0,
+                "{} operations ran with {} units paid",
+                self.meter.1,
+                self.meter.0
+            );
+        }
+        let _ = operations;
+    }
+
+    /// Binary search of `target` among the candidates, counting each
+    /// comparison.
+    fn find(&mut self, target: u32) -> Option<usize> {
+        let keys = self.inp.keys;
+        let mut comparisons = 0u64;
+        let found = keys.binary_search_by(|key| {
+            comparisons += 1;
+            key.cmp(&target)
+        });
+        self.touch(comparisons);
+        found.ok()
+    }
+
+    /// Outgoing and incoming adjacency, paid with the setup.
+    fn adjacency(&mut self) {
+        let inp = self.inp;
+        let n = inp.keys.len();
+        let mut at = 0usize;
+        self.out_off.push(0);
+        self.touch(1);
+        for index in 0..n {
+            self.touch(1);
+            let site = inp.keys[index];
+            for target in inp.records[index]
+                .successors(site, inp.end_rva)
+                .into_iter()
+                .flatten()
+            {
+                if let Some(next) = self.find(target) {
+                    self.out.push(next as u32);
+                }
+                self.touch(1);
+            }
+            while at < inp.structural.len() && inp.structural[at].0 < site {
+                at += 1;
+                self.touch(1);
+            }
+            let mut cursor = at;
+            while cursor < inp.structural.len() && inp.structural[cursor].0 == site {
+                if let Some(next) = self.find(inp.structural[cursor].1) {
+                    self.out.push(next as u32);
+                }
+                cursor += 1;
+                self.touch(2);
+            }
+            // The two checks that ended the cursors, and the offset.
+            self.out_off.push(self.out.len() as u32);
+            self.touch(3);
+        }
+        for k in 0..self.out.len() {
+            self.in_off[self.out[k] as usize + 1] += 1;
+            self.touch(1);
+        }
+        for index in 0..n {
+            self.in_off[index + 1] += self.in_off[index];
+            self.touch(1);
+        }
+        self.inn.truncate(self.out.len());
+        // A fill cursor per target, in `cover` before the tree needs it.
+        for index in 0..n {
+            self.cover[index] = self.in_off[index];
+            self.touch(1);
+        }
+        for index in 0..n {
+            self.touch(1);
+            for k in self.out_off[index]..self.out_off[index + 1] {
+                let next = self.out[k as usize] as usize;
+                self.inn[self.cover[next] as usize] = index as u32;
+                self.cover[next] += 1;
+                self.touch(1);
+            }
+        }
+    }
+
+    fn edges(&self) -> u64 {
+        self.out.len() as u64
+    }
+
+    /// Spanning tree and reachability of the entry from scratch.
+    fn build_tree(&mut self) -> Result<(), CfgStop> {
+        let n = self.inp.keys.len();
+        self.paid(self.costs.tree(self.edges()))?;
+        self.touch(1);
+        let Some(start) = self.inp.start else {
+            return Ok(());
+        };
+        // Tree that minimizes the candidates at risk along each path, so
+        // that a candidate that may lose a conflict hangs over as little as
+        // possible. Levels are the number of risky candidates before a
+        // candidate. `cover` holds the level and `susp` the settled flag.
+        let mut max_end = 0u32;
+        for index in 0..n {
+            self.risk[index] = self.inp.keys[index] < max_end;
+            max_end = max_end.max(self.inp.records[index].end(self.inp.keys[index]));
+        }
+        self.touch(n as u64);
+        self.cover.fill(u32::MAX);
+        self.touch(n as u64);
+        self.cover[start] = 0;
+        self.work.clear();
+        self.lost.clear();
+        self.work.push(start as u32);
+        let mut level = 0u32;
+        loop {
+            self.touch(1);
+            while let Some(u) = self.work.pop() {
+                self.touch(1);
+                let u = u as usize;
+                if self.susp[u] {
+                    continue;
+                }
+                self.susp[u] = true;
+                self.reach[u] = true;
+                let step = u32::from(self.risk[u]);
+                for k in self.out_off[u]..self.out_off[u + 1] {
+                    self.touch(1);
+                    let x = self.out[k as usize] as usize;
+                    if self.excluded[x] || self.susp[x] || level + step >= self.cover[x] {
+                        continue;
+                    }
+                    self.cover[x] = level + step;
+                    self.parent[x] = u as u32;
+                    if step == 0 {
+                        self.work.push(x as u32);
+                    } else {
+                        self.lost.push(x as u32);
+                    }
+                }
+            }
+            if self.lost.is_empty() {
+                break;
+            }
+            level += 1;
+            std::mem::swap(&mut self.work, &mut self.lost);
+            self.lost.clear();
+        }
+        self.susp.fill(false);
+        self.touch(n as u64);
+        Ok(())
+    }
+
+    /// Rejects `v`, which is reachable. `lost` receives `v` and every
+    /// candidate that stops being reachable.
+    fn delete(&mut self, v: usize) -> Result<(), CfgStop> {
+        self.paid(1)?;
+        self.touch(1);
+        self.excluded[v] = true;
+        self.reach[v] = false;
+        self.lost.clear();
+        self.lost.push(v as u32);
+        self.sus.clear();
+        self.work.clear();
+        self.work.push(v as u32);
+        // The descendants of `v` in the tree become suspects.
+        while let Some(u) = self.work.pop() {
+            let u = u as usize;
+            let (first, last) = (self.out_off[u], self.out_off[u + 1]);
+            self.paid(1 + u64::from(last - first))?;
+            self.touch(1);
+            for k in first..last {
+                self.touch(1);
+                let w = self.out[k as usize] as usize;
+                if self.reach[w] && self.parent[w] == u as u32 && !self.susp[w] {
+                    self.susp[w] = true;
+                    self.sus.push(w as u32);
+                    self.work.push(w as u32);
+                }
+            }
+        }
+        // A suspect with a reachable, unsuspected predecessor hangs from it.
+        // Each suspect also pays its visit of the last loop.
+        self.work.clear();
+        for idx in 0..self.sus.len() {
+            let w = self.sus[idx] as usize;
+            let (first, last) = (self.in_off[w], self.in_off[w + 1]);
+            self.paid(2 + u64::from(last - first))?;
+            self.touch(1);
+            let mut best: Option<u32> = None;
+            for k in first..last {
+                self.touch(1);
+                let p = self.inn[k as usize];
+                if self.reach[p as usize] && !self.susp[p as usize] {
+                    best = match best {
+                        Some(b)
+                            if mix(u64::from(self.inp.keys[b as usize]))
+                                >= mix(u64::from(self.inp.keys[p as usize])) =>
+                        {
+                            Some(b)
+                        }
+                        _ => Some(p),
+                    };
+                }
+            }
+            if let Some(p) = best {
+                self.parent[w] = p;
+                self.susp[w] = false;
+                self.work.push(w as u32);
+            }
+        }
+        // The reattachment spreads along the successors.
+        while let Some(u) = self.work.pop() {
+            let u = u as usize;
+            let (first, last) = (self.out_off[u], self.out_off[u + 1]);
+            self.paid(1 + u64::from(last - first))?;
+            self.touch(1);
+            for k in first..last {
+                self.touch(1);
+                let x = self.out[k as usize] as usize;
+                if self.susp[x] {
+                    self.susp[x] = false;
+                    self.parent[x] = u as u32;
+                    self.work.push(x as u32);
+                }
+            }
+        }
+        // What stays suspect is no longer reachable.
+        for idx in 0..self.sus.len() {
+            self.touch(1);
+            let w = self.sus[idx] as usize;
+            if self.susp[w] {
+                self.susp[w] = false;
+                self.reach[w] = false;
+                self.lost.push(w as u32);
+            }
+        }
+        Ok(())
+    }
+
+    /// Takes back the rejection of `v` that `delete` just made.
+    fn undo(&mut self, v: usize) -> Result<(), CfgStop> {
+        self.paid(1 + self.lost.len() as u64)?;
+        self.touch(1);
+        self.excluded[v] = false;
+        for idx in 0..self.lost.len() {
+            self.touch(1);
+            self.reach[self.lost[idx] as usize] = true;
+        }
+        self.lost.clear();
+        Ok(())
+    }
+
+    /// Largest end and first candidate that reaches it among the reachable
+    /// candidates before `p` that can still cover it. It also pays the
+    /// sweep's second visit of `p`.
+    fn window(&mut self, p: usize) -> Result<(u32, usize), CfgStop> {
+        self.paid(2 * u64::from(MAX_INSTRUCTION_BYTES))?;
+        let keys = self.inp.keys;
+        let mut lo = p;
+        loop {
+            self.touch(1);
+            if lo == 0 || keys[lo - 1].saturating_add(MAX_INSTRUCTION_BYTES) <= keys[p] {
+                break;
+            }
+            lo -= 1;
+        }
+        let (mut max_end, mut coverer) = (0u32, 0usize);
+        for q in lo..p {
+            self.touch(1);
+            let end = self.inp.records[q].end(keys[q]);
+            if self.reach[q] && end > max_end {
+                max_end = end;
+                coverer = q;
+            }
+        }
+        Ok((max_end, coverer))
+    }
+
+    /// The first reachable candidate that intersects `range`. The two
+    /// searches are paid before they run, and the scan once its length is
+    /// known.
+    fn range_hit(&mut self, range: usize) -> Result<Option<usize>, CfgStop> {
+        let (start, end, _) = self.inp.ranges[range];
+        let keys = self.inp.keys;
+        self.paid(2 * self.costs.search)?;
+        let mut comparisons = 0u64;
+        let floor = start.saturating_sub(MAX_INSTRUCTION_BYTES);
+        let first = keys
+            .partition_point(|&key| {
+                comparisons += 1;
+                key < floor
+            })
+            .saturating_sub(1);
+        let last = keys
+            .partition_point(|&key| {
+                comparisons += 1;
+                key < end
+            })
+            .max(first);
+        self.touch(comparisons);
+        self.paid((last - first) as u64)?;
+        for index in first..last {
+            self.touch(1);
+            if self.reach[index] && self.inp.records[index].end(keys[index]) > start {
+                return Ok(Some(index));
+            }
+        }
+        Ok(None)
+    }
+
+    fn resolve(&mut self) -> Result<(), CfgStop> {
+        let inp = self.inp;
+        let n = inp.keys.len();
+        let mut repairs = 0u32;
+        self.build_tree()?;
+        loop {
+            // Conflicts between instructions, in address order. A conflict
+            // visits `p` again, which `window` pays.
+            self.paid(n as u64)?;
+            let (mut p, mut max_end, mut coverer) = (0usize, 0u32, 0usize);
+            while p < n {
+                self.touch(1);
+                if !self.reach[p] {
+                    p += 1;
+                    continue;
+                }
+                if inp.keys[p] < max_end {
+                    let (lower, higher) = (coverer, p);
+                    self.delete(higher)?;
+                    if !self.reach[lower] {
+                        self.undo(higher)?;
+                        self.delete(lower)?;
+                    }
+                    (max_end, coverer) = self.window(p)?;
+                    continue;
+                }
+                let end = inp.records[p].end(inp.keys[p]);
+                if end > max_end {
+                    max_end = end;
+                    coverer = p;
+                }
+                p += 1;
+            }
+            // Conflicts with data ranges, in order. A conflict visits its
+            // range again, which the search of the site pays.
+            self.paid(inp.ranges.len() as u64)?;
+            let mut range = 0usize;
+            while range < inp.ranges.len() {
+                self.touch(1);
+                if self.dropped[range] {
+                    range += 1;
+                    continue;
+                }
+                let Some(index) = self.range_hit(range)? else {
+                    range += 1;
+                    continue;
+                };
+                let site = inp.ranges[range].2;
+                self.delete(index)?;
+                self.paid(self.costs.search + 1)?;
+                let kept = self.find(site).is_some_and(|site| self.reach[site]);
+                if !kept {
+                    self.undo(index)?;
+                    self.dropped[range] = true;
+                }
+            }
+            if repairs >= MAX_REPAIR_ROUNDS {
+                break;
+            }
+            self.paid(self.costs.repair(self.edges()))?;
+            let mut running = 0u32;
+            for index in 0..n {
+                self.cover[index] = running;
+                if self.reach[index] {
+                    running = running.max(inp.records[index].end(inp.keys[index]));
+                }
+            }
+            self.touch(n as u64);
+            self.work.clear();
+            for index in 0..n {
+                self.touch(1);
+                if !self.reach[index] {
+                    continue;
+                }
+                for k in self.out_off[index]..self.out_off[index + 1] {
+                    self.touch(1);
+                    let next = self.out[k as usize] as usize;
+                    if self.excluded[next] && self.cover[next] <= inp.keys[next] {
+                        // The range test, and the restoration.
+                        self.paid(inp.ranges.len() as u64 + 1)?;
+                        self.touch(inp.ranges.len() as u64 + 1);
+                        if inp.inside_range(&self.dropped, inp.keys[next]) {
+                            continue;
+                        }
+                        self.excluded[next] = false;
+                        self.parent[next] = index as u32;
+                        self.work.push(next as u32);
+                    }
+                }
+            }
+            if self.work.is_empty() {
+                break;
+            }
+            repairs += 1;
+            self.paid(self.work.len() as u64)?;
+            for idx in 0..self.work.len() {
+                self.touch(1);
+                let next = self.work[idx] as usize;
+                self.reach[next] = true;
+            }
+            let mut head = 0;
+            while head < self.work.len() {
+                let u = self.work[head] as usize;
+                head += 1;
+                let (first, last) = (self.out_off[u], self.out_off[u + 1]);
+                self.paid(1 + u64::from(last - first))?;
+                self.touch(1);
+                for k in first..last {
+                    self.touch(1);
+                    let x = self.out[k as usize] as usize;
+                    if !self.excluded[x] && !self.reach[x] {
+                        self.reach[x] = true;
+                        self.parent[x] = u as u32;
+                        // `work` holds every candidate at most once, since
+                        // a candidate is pushed when it becomes reachable.
+                        self.work.push(x as u32);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Rescue policy among the reachable predecessors of a suspect. A fixed
+/// mix of the address picks one, so the choice does not depend on the
+/// discovery order.
+fn mix(mut x: u64) -> u64 {
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x ^= x >> 27;
+    x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
 }
 
 #[cfg(test)]
@@ -273,8 +1059,15 @@ pub(super) mod tests {
         }
         let end_rva = at + 16;
         let records = (0..count)
-            .map(|_| {
-                let len = 1 + rng.below(8) as u8;
+            .map(|index| {
+                // Mostly a length that ends on a later candidate, so that
+                // fallthroughs skip over candidates that branches reach.
+                let len = if rng.below(4) == 0 || index + 1 == count {
+                    1 + rng.below(8) as u8
+                } else {
+                    let ahead = (index + 1 + rng.below(3) as usize).min(count - 1);
+                    (keys[ahead] - keys[index]).clamp(1, 15) as u8
+                };
                 let target = if rng.below(8) == 0 {
                     Some(0x1000 + rng.below(u64::from(end_rva - 0x1000)) as u32)
                 } else {
@@ -419,25 +1212,127 @@ pub(super) mod tests {
         (excluded, reach, passes)
     }
 
+    /// Pays and reserves without limits, or refuses the payment number
+    /// `refuse`, counting both.
+    #[derive(Default)]
+    pub(crate) struct TestHost {
+        pub paid: u64,
+        pub payments: u64,
+        pub refuse: Option<u64>,
+        pub live: u64,
+        pub peak: u64,
+    }
+
+    impl Host for TestHost {
+        fn pay(&mut self, units: u64) -> Result<(), CfgStop> {
+            self.payments += 1;
+            if self.refuse == Some(self.payments) {
+                return Err(CfgStop::Resource(CfgResource::FlowWork));
+            }
+            self.paid += units;
+            Ok(())
+        }
+
+        fn reserve(&mut self, bytes: u64) -> Result<(), CfgStop> {
+            self.live += bytes;
+            self.peak = self.peak.max(self.live);
+            Ok(())
+        }
+
+        fn release(&mut self, bytes: u64) {
+            self.live -= bytes;
+        }
+    }
+
+    fn run(graph: &Graph, ceiling: Option<u64>) -> (Vec<bool>, Vec<bool>, TestHost, Meter) {
+        let count = graph.keys.len();
+        let mut got = (vec![false; count], vec![false; count]);
+        let mut host = TestHost::default();
+        take_meter();
+        with_ceiling(ceiling, || {
+            resolve(&graph.input(), &mut got.0, &mut got.1, &mut host).unwrap();
+        });
+        assert_eq!(host.live, 0);
+        (got.0, got.1, host, take_meter())
+    }
+
+    /// Both algorithms against the oracle on random graphs. The classic loop
+    /// alone pays exactly the passes of the oracle, the tree algorithm pays
+    /// every operation before it runs, and the hybrid takes the tree only
+    /// above its fixed cost.
     #[test]
-    fn the_shared_resolution_matches_the_oracle_and_pays_every_pass_first() {
+    fn both_algorithms_match_the_oracle_on_random_graphs() {
         let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
-        for case in 0..3000 {
-            let count = 1 + rng.below(if case % 10 == 0 { 400 } else { 40 }) as usize;
+        let (mut switched, mut rejecting) = (0, 0);
+        for case in 0..4000 {
+            let count = 1 + rng.below(match case % 20 {
+                0 => 2000,
+                1..=4 => 300,
+                _ => 40,
+            }) as usize;
             let graph = random_graph(&mut rng, count, case % 2 == 0);
             let input = graph.input();
             let (excluded, reach, passes) = oracle(&input);
-            let mut got = (vec![false; count], vec![false; count]);
+            rejecting += usize::from(excluded.contains(&true));
             let pass = (count + graph.structural.len() + graph.ranges.len()) as u64 * RESOLVE_WORK;
-            let mut paid = 0u64;
-            resolve(&input, &mut got.0, &mut got.1, &mut |units| {
-                assert_eq!(units, pass);
-                paid += units;
-                Ok(())
-            })
-            .unwrap();
-            assert_eq!((excluded, reach), got, "case {case}");
-            assert_eq!(paid, passes * pass, "case {case}");
+            let classic = run(&graph, Some(u64::MAX));
+            assert_eq!((&classic.0, &classic.1), (&excluded, &reach), "case {case}");
+            assert_eq!(classic.2.paid, passes * pass, "case {case}");
+            assert_eq!(classic.3.switches, 0);
+            let tree = run(&graph, Some(0));
+            assert_eq!((&tree.0, &tree.1), (&excluded, &reach), "tree, case {case}");
+            assert_eq!(tree.3.switches, 1);
+            assert!(tree.3.touched <= tree.3.paid && tree.3.paid == tree.2.paid);
+            assert_eq!(
+                tree.2.peak,
+                tree_bytes(count as u64, input.edge_bound()),
+                "case {case}"
+            );
+            let hybrid = run(&graph, None);
+            assert_eq!(
+                (&hybrid.0, &hybrid.1),
+                (&excluded, &reach),
+                "hybrid, case {case}"
+            );
+            let fixed = Costs::new(&input).fixed();
+            if passes * pass <= fixed {
+                assert_eq!(hybrid.2.paid, passes * pass, "case {case}");
+                assert_eq!(hybrid.3.switches, 0);
+            } else {
+                switched += 1;
+                assert_eq!(hybrid.3.switches, 1);
+                assert!(hybrid.2.paid <= fixed + tree.2.paid, "case {case}");
+            }
+        }
+        assert!(switched > 400, "{switched} switched");
+        eprintln!("{switched} switched, {rejecting} rejected something");
+        assert!(rejecting > 1500, "{rejecting} rejected something");
+    }
+
+    /// A refusal of any payment of the tree algorithm returns it without
+    /// running anything unpaid, and with its bytes released.
+    #[test]
+    fn a_refused_payment_of_the_tree_leaves_nothing_unpaid() {
+        let mut rng = Rng(0x2545_f491_4f6c_dd1d);
+        for case in 0..60 {
+            let count = 1 + rng.below(120) as usize;
+            let graph = random_graph(&mut rng, count, case % 2 == 0);
+            let (_, _, full, _) = run(&graph, Some(0));
+            for refuse in 1..=full.payments {
+                let mut got = (vec![false; count], vec![false; count]);
+                let mut host = TestHost {
+                    refuse: Some(refuse),
+                    ..TestHost::default()
+                };
+                take_meter();
+                let result = with_ceiling(Some(0), || {
+                    resolve(&graph.input(), &mut got.0, &mut got.1, &mut host)
+                });
+                assert!(result.is_err(), "case {case}, payment {refuse}");
+                assert_eq!(host.live, 0);
+                let meter = take_meter();
+                assert!(meter.touched <= meter.paid && meter.paid == host.paid);
+            }
         }
     }
 }

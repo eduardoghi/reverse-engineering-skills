@@ -24,6 +24,8 @@ use crate::{PeView, Rva, Va};
 
 mod exceptions;
 mod overlap;
+#[cfg(test)]
+pub(crate) use overlap::{take_meter, with_ceiling};
 mod rounds;
 mod rtl;
 mod tables;
@@ -745,10 +747,12 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
         };
         let mut excluded = vec![false; count];
         let mut reach = vec![false; count];
-        let budget = &mut *self.budget;
-        overlap::resolve(&input, &mut excluded, &mut reach, &mut |units| {
-            budget.charge_work(units, WorkKind::Construction)
-        })?;
+        let mut host = ResolveHost {
+            budget: self.budget,
+            temp_bytes: &mut self.temp_bytes,
+            reserved: false,
+        };
+        overlap::resolve(&input, &mut excluded, &mut reach, &mut host)?;
         let rejected = excluded.iter().filter(|&&value| value).count() as u64;
         self.temp_reserve(rejected.saturating_mul(REJECTED_BYTES))?;
         for index in 0..count {
@@ -1711,6 +1715,32 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
     }
 }
 
+/// Charges and reservations of one overlap resolution.
+struct ResolveHost<'x, 'c> {
+    budget: &'x mut CfgBudget<'c>,
+    temp_bytes: &'x mut u64,
+    /// The work keeps the finish reserve aside, as in the recovery rounds.
+    reserved: bool,
+}
+
+impl overlap::Host for ResolveHost<'_, '_> {
+    fn pay(&mut self, units: u64) -> Result<(), CfgStop> {
+        if self.reserved {
+            self.budget.charge_reserved_work(units)
+        } else {
+            self.budget.charge_work(units, WorkKind::Construction)
+        }
+    }
+
+    fn reserve(&mut self, bytes: u64) -> Result<(), CfgStop> {
+        reserve_temp_accounted(self.budget, self.temp_bytes, bytes)
+    }
+
+    fn release(&mut self, bytes: u64) {
+        release_temp_accounted(self.budget, self.temp_bytes, bytes, FaultSite::BuilderTemp);
+    }
+}
+
 fn mark_partial(status: &mut FlowStatus, reason: PartialReason) {
     if *status == FlowStatus::Complete {
         *status = FlowStatus::Partial(reason);
@@ -2248,6 +2278,21 @@ mod tests {
         assert_eq!(FAILED_BYTES, 34);
         assert_eq!(FLOW_TREE_BYTES, 800);
         assert_eq!(overlap::temp_bytes(1, 0), 31);
+        assert_eq!(overlap::tree_bytes(1, 2) - overlap::tree_bytes(0, 0), 37);
+    }
+
+    /// `finish` resolves overlaps before it builds blocks, so the bytes held
+    /// per instruction also cover the resolution. With the tree algorithm it
+    /// holds the classic arrays and its own, with at most two edges per
+    /// candidate, and then the rejected entries with the classic arrays.
+    #[test]
+    fn the_held_bytes_cover_the_resolution_of_finish() {
+        for count in [1u64, 2, 3, 15, 16, 100, 4_097, 65_536] {
+            let tree = overlap::temp_bytes(count, 0) + overlap::tree_bytes(count, 2 * count);
+            let apply = overlap::temp_bytes(count, 0) + count * REJECTED_BYTES;
+            let held = count * FINISH_TEMP_PER_INSTRUCTION + FINISH_TEMP_PER_FLOW;
+            assert!(tree.max(apply) <= held, "{count}: {tree} {apply} {held}");
+        }
     }
 
     #[test]
@@ -3088,6 +3133,64 @@ mod tests {
             && left.block_starts() == right.block_starts()
             && left.metrics.instructions == right.metrics.instructions
             && left.metrics.overlap_conflicts == right.metrics.overlap_conflicts
+    }
+
+    fn same_flow(left: &Flow, right: &Flow) -> bool {
+        same_result(left, right)
+            && left.jump_tables == right.jump_tables
+            && left.data_ranges == right.data_ranges
+            && left.exception_frames == right.exception_frames
+            && left.on_entries == right.on_entries
+            && left.metrics.recovery_rounds == right.metrics.recovery_rounds
+    }
+
+    /// The classic loop alone, the tree algorithm from the start and the
+    /// hybrid build the same flows, without structures, with tables and with
+    /// frames and tables. The tree algorithm checks at every operation that
+    /// it was paid before.
+    #[test]
+    fn the_tree_resolution_builds_the_same_flows_as_the_classic_loop() {
+        let tables = FlowOptions {
+            include_jump_tables: true,
+            ..FlowOptions::default()
+        };
+        let both = FlowOptions {
+            include_jump_tables: true,
+            include_exceptions: true,
+            ..FlowOptions::default()
+        };
+        let mut states = [0x5eed_0002u64, 0x007a_b1e6, 0x00e5_ce98];
+        let mut switched = [0u64; 3];
+        let mut rejected = [0u64; 3];
+        for _ in 0..1_000 {
+            let cases = [
+                (generated_text(&mut states[0]), FlowOptions::default()),
+                (generated_text_with_tables(&mut states[1]), tables),
+                (generated_text_with_frames(&mut states[2]), both),
+            ];
+            for (kind, (text, options)) in cases.into_iter().enumerate() {
+                let build = |ceiling| {
+                    overlap::with_ceiling(ceiling, || {
+                        build_with_order_options(&text, false, None, options)
+                    })
+                };
+                let classic = build(Some(u64::MAX));
+                overlap::take_meter();
+                let tree = build(Some(0));
+                let meter = overlap::take_meter();
+                let hybrid = build(None);
+                assert!(
+                    same_flow(&classic, &tree) && same_flow(&classic, &hybrid),
+                    "{text:02x?}\nclassic {classic:?}\ntree {tree:?}\nhybrid {hybrid:?}"
+                );
+                assert!(meter.touched <= meter.paid);
+                switched[kind] += meter.switches;
+                rejected[kind] += u64::from(classic.metrics.overlap_conflicts > 0);
+            }
+        }
+        eprintln!("tree check, {switched:?} tree runs, {rejected:?} flows with rejections");
+        assert!(switched.iter().all(|&runs| runs > 150), "{switched:?}");
+        assert!(rejected.iter().all(|&flows| flows > 100), "{rejected:?}");
     }
 
     #[test]

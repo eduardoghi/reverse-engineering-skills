@@ -336,6 +336,24 @@ fn every_construction_event_is_covered_by_the_charge() {
     assert!(super::build::GROWTHS.with(std::cell::Cell::get) > growths);
 }
 
+/// The same builds with the tree algorithm from the start of every overlap
+/// resolution. It reserves its own arrays when it starts, and each of its
+/// allocations stays within the charge.
+#[test]
+fn every_tree_resolution_event_is_covered_by_the_charge() {
+    warm_up();
+    super::build::take_meter();
+    for case in cases() {
+        for options in all_options() {
+            let report = super::build::with_ceiling(Some(0), || probe_builds(&case, options));
+            assert_covered(&format!("{} {options:?}", case.name), report);
+        }
+    }
+    let meter = super::build::take_meter();
+    assert!(meter.switches > 0, "{meter:?}");
+    assert!(meter.touched <= meter.paid, "{meter:?}");
+}
+
 /// Exported functions of increasing size with branches over one `nop`, more
 /// than the cache holds. Every fifth one also branches into an immediate, so
 /// its flow is partial and stays in the scratch slot.

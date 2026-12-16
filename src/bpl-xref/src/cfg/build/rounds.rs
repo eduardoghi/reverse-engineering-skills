@@ -518,12 +518,16 @@ impl Builder<'_, '_, '_> {
             structural: &structure.successors,
             ranges: &structure.ranges,
         };
-        let budget = &mut *self.budget;
+        let mut host = ResolveHost {
+            budget: self.budget,
+            temp_bytes: &mut self.temp_bytes,
+            reserved: true,
+        };
         overlap::resolve(
             &input,
             &mut resolution.excluded,
             &mut resolution.kept,
-            &mut |units| budget.charge_reserved_work(units),
+            &mut host,
         )
     }
 
