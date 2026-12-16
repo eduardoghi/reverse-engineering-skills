@@ -12,7 +12,7 @@ use std::mem::size_of;
 
 use iced_x86::{ConditionCode, FlowControl};
 
-use super::budget::{LoanError, parent_resource};
+use super::budget::{FaultSite, LoanError, parent_resource};
 use super::*;
 use crate::code_index::{CodeIndex, StartEvidence};
 use crate::symbols::{ImportSlot, ImportTable};
@@ -358,7 +358,12 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
 
     #[cfg_attr(test, track_caller)]
     fn temp_release(&mut self, bytes: u64) {
-        release_temp_accounted(self.budget, &mut self.temp_bytes, bytes);
+        release_temp_accounted(
+            self.budget,
+            &mut self.temp_bytes,
+            bytes,
+            FaultSite::BuilderTemp,
+        );
     }
 
     fn sync_finish_reserve(&mut self) -> Result<(), CfgStop> {
@@ -1786,13 +1791,28 @@ thread_local! {
 /// memory they covered was destroyed. More than it holds is an accounting
 /// defect, and only what it holds is released.
 #[cfg_attr(test, track_caller)]
-fn release_temp_accounted(budget: &mut CfgBudget<'_>, temp_bytes: &mut u64, bytes: u64) {
+fn release_temp_accounted(
+    budget: &mut CfgBudget<'_>,
+    temp_bytes: &mut u64,
+    bytes: u64,
+    site: FaultSite,
+) {
     let released = bytes.min(*temp_bytes);
     if released < bytes {
-        budget.note_inconsistency();
+        budget.note_inconsistency(site, bytes, *temp_bytes);
     }
-    budget.release_temp(released);
+    budget.release_temp(released, site);
     *temp_bytes -= released;
+}
+
+/// Lets the accounting tests reach the builder's release.
+#[cfg(test)]
+pub(crate) fn release_temp_accounted_for_tests(
+    budget: &mut CfgBudget<'_>,
+    temp_bytes: &mut u64,
+    bytes: u64,
+) {
+    release_temp_accounted(budget, temp_bytes, bytes, FaultSite::BuilderTemp);
 }
 
 /// Charges the capacity growth of `vec` before the push. The elements move to
@@ -1830,7 +1850,7 @@ fn push_accounted<T>(
     // drops it, and `vec` keeps its buffer untouched.
     let mut grown: Vec<T> = Vec::new();
     if grown.try_reserve_exact(new_cap).is_err() {
-        budget.release_temp(transient);
+        budget.release_temp(transient, FaultSite::GrowthRefused);
         return Err(CfgStop::Resource(CfgResource::TempMemory));
     }
     // `try_reserve_exact` may give more capacity than asked. The excess is
@@ -1840,7 +1860,7 @@ fn push_accounted<T>(
     if real > transient {
         if let Err(stop) = budget.reserve_temp(real - transient) {
             drop(grown);
-            budget.release_temp(transient);
+            budget.release_temp(transient, FaultSite::GrowthExcessRefused);
             return Err(stop);
         }
         added = real - old;
@@ -1864,7 +1884,7 @@ fn push_accounted<T>(
     grown.push(value);
     // The old buffer, now empty, is freed before its bytes are released.
     *vec = grown;
-    budget.release_temp(old);
+    budget.release_temp(old, FaultSite::GrowthOldBuffer);
     *temp_bytes = temp_bytes.saturating_add(added);
     Ok(())
 }
@@ -2002,7 +2022,12 @@ fn normalize_flow_in_place(
         }
     }
     drop(reachable);
-    release_temp_accounted(budget, temp_bytes, reachable_bytes);
+    release_temp_accounted(
+        budget,
+        temp_bytes,
+        reachable_bytes,
+        FaultSite::BuilderReachable,
+    );
     Ok(Normalized { dropped, deferred })
 }
 

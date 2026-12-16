@@ -370,8 +370,20 @@ released only after the buffers it covered are destroyed, including leases,
 evicted and replaced cache entries and the relocation index of another image.
 Releasing more than a pool or a builder holds is an accounting defect. Debug
 builds assert, and release builds free only what is held and mark the session
-inconsistent (`CfgBudget::accounting_consistent`). Work is never restored, so
-eviction cannot make room by forgetting work already spent.
+inconsistent (`CfgBudget::accounting_consistent`). Two other defects are
+recorded the same way, a transfer to retained memory of more temporary bytes
+than are held and a live total above the parent charge. The session keeps the
+first fault and counts the later ones (`AccountingFault`, with the pool, a
+stable site name, the amounts and whether the session was already closed).
+`CfgBudget::accounting_fault` reads it during the session, and an
+`AccountingMonitor` taken from the session also reads it after the session,
+its caches and its leases were dropped, since they release into the session's
+counters when they drop. The record holds counts and static names only.
+`AccountingFault::warning_line` gives one line for stderr. An inconsistent
+session keeps its answers, which stay correct, and only loses the reuse of
+memory. Leaks, releases smaller than the reservation, are not detected. Work
+is never restored, so eviction cannot make room by forgetting work already
+spent.
 
 The parent is charged by the session's high-water mark. A reservation charges
 the parent only for the part of the new live total above the highest live

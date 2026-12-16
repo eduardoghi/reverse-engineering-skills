@@ -464,7 +464,7 @@ impl Builder<'_, '_, '_> {
         }
         if let Err(stop) = result {
             drop(targets);
-            self.budget.release_temp(bytes);
+            self.budget.release_temp(bytes, FaultSite::JumpTables);
             return Err(stop);
         }
         self.temp_bytes = self.temp_bytes.saturating_add(bytes);

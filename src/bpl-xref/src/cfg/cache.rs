@@ -8,7 +8,7 @@
 use std::collections::VecDeque;
 use std::mem::size_of;
 
-use super::budget::CfgSessionHandle;
+use super::budget::{CfgSessionHandle, FaultSite};
 use super::*;
 use crate::code_index::CodeIndex;
 use crate::symbols::ImportTable;
@@ -127,7 +127,7 @@ impl FlowCache {
         self.recent_evictions = VecDeque::new();
         self.admin_bytes = 0;
         self.handle = None;
-        budget.release_retained(bytes);
+        budget.release_retained(bytes, FaultSite::CacheClear);
         Ok(())
     }
 
@@ -188,7 +188,7 @@ impl FlowCache {
         let real = self.admin_capacity_bytes();
         if allocated && (real <= expected || budget.reserve_retained(real - expected).is_ok()) {
             if real < expected {
-                budget.release_retained(expected - real);
+                budget.release_retained(expected - real, FaultSite::CacheAdminExcess);
             }
             self.admin_bytes = real;
             return true;
@@ -197,7 +197,7 @@ impl FlowCache {
             AdminVec::Entries => self.entries = Vec::new(),
             AdminVec::History => self.recent_evictions = VecDeque::new(),
         }
-        budget.release_retained(charged);
+        budget.release_retained(charged, FaultSite::CacheAdminRefused);
         false
     }
 
@@ -300,7 +300,7 @@ impl FlowCache {
         let flow = self.entries.remove(0);
         let (key, bytes) = (flow.key, flow.live_bytes);
         drop(flow);
-        budget.release_retained(bytes);
+        budget.release_retained(bytes, FaultSite::CacheEvict);
         self.stats.evictions += 1;
         if !self.reserve_admin(budget, AdminVec::History) {
             // Without history the miss is classified as an initial build.
@@ -315,7 +315,7 @@ impl FlowCache {
 
     fn release_scratch(&mut self, budget: &mut CfgBudget<'_>) {
         if self.scratch.take().is_some() {
-            budget.release_retained(self.scratch_bytes);
+            budget.release_retained(self.scratch_bytes, FaultSite::CacheScratch);
             self.scratch_bytes = 0;
             self.stats.scratch_replacements += 1;
         }
@@ -339,7 +339,7 @@ impl Drop for FlowCache {
         self.scratch = None;
         self.scratch_bytes = 0;
         self.admin_bytes = 0;
-        handle.release_retained(bytes);
+        handle.release_retained(bytes, FaultSite::CacheDropped);
     }
 }
 
