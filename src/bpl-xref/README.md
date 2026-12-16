@@ -521,7 +521,10 @@ eviction work counts toward the session and the parent but not toward
 `flow_work`, which bounds the construction of one flow, so a query neither
 inherits the work of the previous build nor consumes the quota of the next. A
 `Complete` flow is reusable. Partial flows are returned through the scratch slot
-and are not inserted. Eviction does not try to finish a partial flow in place.
+and are not inserted. The scratch flow of the previous query is released at
+the start of every miss, before the build, so its retained bytes never decide
+the status of the next flow. A hit keeps it. Eviction does not try to finish a
+partial flow in place.
 The reference returned by `FlowCache::get` borrows the cache, so a consumer
 cannot retain a flow across eviction. It does not borrow the budget, so a
 consumer can hold the flow and charge more work, such as re-decoding one of its

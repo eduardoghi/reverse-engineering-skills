@@ -243,6 +243,9 @@ impl FlowCache {
             return Ok(self.entries.last().unwrap());
         }
         self.stats.misses += 1;
+        // The previous scratch flow is released before the build, so its
+        // retained bytes cannot be what refuses the new flow.
+        self.release_scratch(budget);
         let reconstructed = self.recent_evictions.contains(&key);
         let flow = build_flow_accounted(
             image,
@@ -265,12 +268,10 @@ impl FlowCache {
             || flow.live_bytes > budget.limits.single_flow_bytes
         {
             self.stats.uncached += 1;
-            self.release_scratch(budget);
             self.scratch_bytes = flow.live_bytes;
             self.scratch = Some(flow);
             return Ok(self.scratch.as_ref().unwrap());
         }
-        self.release_scratch(budget);
         let admin_need = self.insert_admin_need();
         while self.entries.len() >= FLOW_CACHE_ENTRIES
             || (budget.retained_bytes().saturating_add(admin_need) > budget.limits.cache_live_bytes
