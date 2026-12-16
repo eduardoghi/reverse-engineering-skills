@@ -3462,6 +3462,32 @@ mod tests {
         );
     }
 
+    /// The fallback of the final resolution depends only on the decoded
+    /// set, like the exact resolution.
+    #[test]
+    fn the_fallback_is_independent_of_discovery_order_on_generated_code() {
+        let mut state = 0x5eed_0002u64;
+        let mut fallbacks = 0;
+        SKIP_EXACT.with(|skip| skip.set(true));
+        for _ in 0..6_000 {
+            let text = generated_text(&mut state);
+            FALLBACK.with(|meter| meter.take());
+            let forward = build_with_order(&text, false);
+            let reverse = build_with_order(&text, true);
+            let runs = FALLBACK.with(|meter| meter.take()).runs;
+            assert!(
+                same_result(&forward, &reverse),
+                "order dependence for {text:02x?}\nforward {forward:?}\nreverse {reverse:?}"
+            );
+            if runs == 2 {
+                fallbacks += 1;
+            }
+        }
+        SKIP_EXACT.with(|skip| skip.set(false));
+        eprintln!("order check compared {fallbacks} fallbacks");
+        assert!(fallbacks > 800, "only {fallbacks} fallbacks");
+    }
+
     #[test]
     fn stale_pending_target_of_a_rejected_instruction_does_not_block_reachable_code() {
         // jz 0x1020; jmp 0x1006; L = mov eax, imm32 at 0x1005 covers H = jmp

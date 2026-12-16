@@ -10,8 +10,10 @@
 //! are refusals that `finish` makes on purpose.
 
 use super::super::budget::{FinishProbe, LAST_FINISH};
-use super::super::build::{FINISH_LOSSES, FinishLoss};
+use super::super::build::{FINISH_LOSSES, FinishLoss, take_meter, with_ceiling};
 use super::*;
+
+mod exhaustion;
 
 const TEXT_RVA: u32 = 0x1000;
 

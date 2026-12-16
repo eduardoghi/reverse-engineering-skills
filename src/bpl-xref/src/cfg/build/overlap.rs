@@ -1461,6 +1461,93 @@ pub(super) mod tests {
         assert!(rejecting > 1500, "{rejecting} rejected something");
     }
 
+    /// `rejected` pairs of a lower `ret` of 2 bytes and a branch inside it
+    /// to the head of a chain of `chain` candidates, all reached from the
+    /// entry. Each branch loses its conflict and they are rejected by
+    /// address. The rescue of the chain takes the branch with the largest
+    /// `mix` of its address. With `adversary`, the addresses make it the
+    /// next branch to be rejected, so every rejection moves the whole chain.
+    fn rescue_ladder(rejected: usize, chain: usize, adversary: bool) -> Graph {
+        let mut keys = Vec::new();
+        let mut records = Vec::new();
+        let head = 0x10_0000u32;
+        let mut at = 0x1000 + 4 * rejected as u32 + 16;
+        let mut pairs = Vec::new();
+        for band in 0..rejected as u64 {
+            let band = if adversary {
+                rejected as u64 - 1 - band
+            } else {
+                band
+            };
+            let width = u64::MAX / rejected as u64;
+            at += 2;
+            while mix(u64::from(at)) / width != band.min(rejected as u64 - 1) {
+                at += 1;
+            }
+            pairs.push(at);
+        }
+        // The search that builds the tree goes deep first, so the deepest
+        // test reaches the first branch to be rejected, which then holds
+        // the chain.
+        for (index, &branch) in pairs.iter().rev().enumerate() {
+            let jcc = |target| record(2, FlowControl::ConditionalBranch, Some(target));
+            keys.extend([0x1000 + 4 * index as u32, 0x1002 + 4 * index as u32]);
+            records.extend([jcc(branch - 1), jcc(branch)]);
+        }
+        keys.push(0x1000 + 4 * rejected as u32);
+        records.push(record(1, FlowControl::Return, None));
+        for &branch in &pairs {
+            keys.extend([branch - 1, branch]);
+            records.extend([
+                record(2, FlowControl::Return, None),
+                record(1, FlowControl::UnconditionalBranch, Some(head)),
+            ]);
+        }
+        for index in 0..chain as u32 {
+            keys.push(head + index);
+            let last = index + 1 == chain as u32;
+            let flow = if last {
+                FlowControl::Return
+            } else {
+                FlowControl::Next
+            };
+            records.push(record(1, flow, None));
+        }
+        Graph {
+            keys,
+            records,
+            end_rva: head + chain as u32 + 16,
+            start: Some(0),
+            structural: Vec::new(),
+            ranges: Vec::new(),
+        }
+    }
+
+    /// The rescue by `mix` has no worst case bound. Addresses chosen against
+    /// it make every rejection move the whole chain, so the operations grow
+    /// with rejections times chain length, while other addresses keep them
+    /// linear. The result stays exact and every operation is paid first.
+    #[test]
+    fn addresses_against_the_rescue_hash_cost_rejections_times_chain() {
+        let mut ratios = Vec::new();
+        for rejected in [8usize, 32, 128] {
+            let mut touched = [0u64; 2];
+            for (slot, adversary) in [(0, false), (1, true)] {
+                let graph = rescue_ladder(rejected, 4 * rejected, adversary);
+                let (excluded, reach, _) = oracle(&graph.input());
+                let tree = run(&graph, Some(0));
+                assert_eq!((&tree.0, &tree.1), (&excluded, &reach));
+                let branches = (0..rejected).map(|pair| 2 * rejected + 1 + 2 * pair + 1);
+                assert!(branches.into_iter().all(|index| excluded[index]));
+                assert!(tree.3.touched <= tree.3.paid);
+                touched[slot] = tree.3.touched;
+            }
+            ratios.push(touched[1] as f64 / touched[0] as f64);
+        }
+        eprintln!("adversarial over benign operations {ratios:?}");
+        assert!(ratios[2] > 2.0 * ratios[0], "{ratios:?}");
+    }
+
     /// A refusal of any payment of the tree algorithm returns it without
     /// running anything unpaid, and with its bytes released.
     #[test]
