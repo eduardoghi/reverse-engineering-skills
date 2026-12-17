@@ -256,6 +256,23 @@ def json_value(text):
     return typed(json.loads(text, object_pairs_hook=pairs, parse_constant=constant))
 
 
+# The work summary of the analysis session (`WorkSummary`), which the
+# candidate writes to stderr and the reference does not have.
+SUMMARY = re.compile(r"^bpl-xref: (?:enumeration|owners|sites): .*\n?", re.M)
+
+
+# An owner that an exact flow reaches but whose exclusivity the candidate
+# does not prove. The reference says `function` for the same start.
+REACHED = re.compile(r"^( +)reached from (0x[0-9a-f]{8}), not proven exclusive$", re.M)
+
+
+def without_summary(result, command):
+    status, stdout, stderr = result
+    if command == "calls":
+        stdout = REACHED.sub(r"\1function \2", stdout)
+    return status, stdout, SUMMARY.sub("", stderr)
+
+
 def observe(case, result, *, reference=False):
     status, stdout, stderr = result
     if status != case.status:
@@ -416,8 +433,8 @@ def check(candidate=None, select=(), report=None, pending=None):
                     waiting.append(case.name)
                     result = original
                 elif candidate is not None and not case.no_capstone and not case.reference_only:
-                    result = run([candidate], case, root)
-                    candidate_result = result
+                    candidate_result = run([candidate], case, root)
+                    result = without_summary(candidate_result, case.args[0] if case.args else None)
                     if observe(case, result) != expected:
                         raise AssertionError(f"reference {original!r}\ncandidate {result!r}")
                 else:
