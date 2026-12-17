@@ -397,16 +397,10 @@ fn vmt(mut args: Vec<OsString>) -> ExitCode {
             names = true;
             continue;
         }
-        // As argparse, which takes an argument that looks like a negative
-        // number (`-` and a digit, or `-.` and a digit) as a positional.
         if !literal
-            && arg.to_str().is_some_and(|value| {
-                let rest = value.strip_prefix('-');
-                rest.is_some_and(|rest| {
-                    let number = rest.strip_prefix('.').unwrap_or(rest);
-                    !rest.is_empty() && !number.starts_with(|c: char| c.is_ascii_digit())
-                })
-            })
+            && arg
+                .to_str()
+                .is_some_and(|value| value.starts_with('-') && value != "-")
         {
             eprintln!(
                 "usage: bpl-xref vmt [-h] [--names] file [class ...]\nbpl-xref: error: unrecognized arguments: {}",
@@ -453,16 +447,10 @@ fn enumerated(mut args: Vec<OsString>) -> ExitCode {
             print!("{ENUM_HELP}");
             return ExitCode::SUCCESS;
         }
-        // As argparse, which takes an argument that looks like a negative
-        // number (`-` and a digit, or `-.` and a digit) as a positional.
         if !literal
-            && arg.to_str().is_some_and(|value| {
-                let rest = value.strip_prefix('-');
-                rest.is_some_and(|rest| {
-                    let number = rest.strip_prefix('.').unwrap_or(rest);
-                    !rest.is_empty() && !number.starts_with(|c: char| c.is_ascii_digit())
-                })
-            })
+            && arg
+                .to_str()
+                .is_some_and(|value| value.starts_with('-') && value != "-")
         {
             eprintln!(
                 "usage: bpl-xref enum [-h] file type [type ...]\nbpl-xref: error: unrecognized arguments: {}",
