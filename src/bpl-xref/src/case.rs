@@ -410,6 +410,16 @@ enum Prepared {
     },
 }
 
+/// Whether `jump` is a far `jmp`, which the Python reference (Capstone)
+/// calls `ljmp` and answers with `no jump at`.
+fn is_far(jump: &Instruction) -> bool {
+    jump.operands().iter().any(|operand| match operand.kind {
+        OperandKind::FarBranch { .. } => true,
+        OperandKind::Memory(memory) => memory.size.size() == 6,
+        _ => false,
+    })
+}
+
 /// The answer of a site that its claim and its bytes give, or the flow
 /// that answers it.
 fn prepare(
@@ -475,6 +485,12 @@ fn prepare(
         return Ok(Done(CaseOutcome::NoJump));
     }
     if table_form(&jump).is_none() {
+        // Only an exact flow that starts an instruction here shows that the
+        // bytes are code. Elsewhere a far jump, which is never a table jump,
+        // is not presented as an instruction, and the line is the Python one.
+        if is_far(&jump) && !claim.site.is_confirmed() {
+            return Ok(Done(CaseOutcome::NoJump));
+        }
         return Ok(Done(CaseOutcome::NotThroughTable {
             jump: format_instruction(&jump),
         }));

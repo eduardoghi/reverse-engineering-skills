@@ -701,3 +701,27 @@ fn a_reached_owner_with_known_evidence_against_it_says_so() {
         }
     );
 }
+
+#[test]
+fn a_far_jump_that_no_exact_flow_starts_is_not_presented_as_code() {
+    // jmp 0x10:0x401150 (EA), reached by nothing, as data in a code section
+    // decodes it.
+    let mut pe = Pe::new();
+    pe.code(0x1200, &[0xea, 0x50, 0x11, 0x40, 0x00, 0x10, 0x00]);
+    assert_eq!(
+        printed(&pe.build(), &[0x1200], None),
+        "401200: no jump at 0x00401200\n"
+    );
+    // The same jump where an exact flow starts it.
+    let mut pe = Pe::new();
+    pe.export("Far", 0x1100);
+    pe.code(
+        0x1100,
+        &[0x55, 0x8b, 0xec, 0xea, 0x50, 0x11, 0x40, 0x00, 0x10, 0x00],
+    );
+    let text = printed(&pe.build(), &[0x1103], None);
+    assert_eq!(
+        text, "401103: not a jump through a table: jmp 0x10:0x401150\n",
+        "{text}"
+    );
+}

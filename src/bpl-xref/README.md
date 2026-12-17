@@ -1317,7 +1317,10 @@ the flow of one (`AddressClaim::weakened`), it is `not analyzed (work
 budget)`, so a smaller quota of any kind only turns answers into that line. A quota leaves every later address `not analyzed
 (work budget)` and writes one summary line on stderr. A malformed address is
 a usage error with exit 2, where the Python reference ends with a traceback.
-A hexadecimal address is always read as an address.
+A hexadecimal address is always read as an address. A far `jmp` (which Capstone
+names `ljmp`) prints the `no jump at` line of the Python reference unless an
+exact flow starts an instruction there, since nothing else shows that its
+bytes are code.
 
 ### Measurements
 
