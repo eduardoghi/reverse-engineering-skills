@@ -3,8 +3,9 @@
 //! The `calls` command over generated images, with the scan, the claims that
 //! keep, mark or drop each site, and the budget.
 
-use bpl_xref::analysis::Enumeration;
+use bpl_xref::analysis::{Analysis, BranchSite, Enumeration};
 use bpl_xref::cfg::CfgLimits;
+use bpl_xref::claim::SiteClaim;
 use bpl_xref::sites::{BranchForm, DirectSite, SCAN_BLOCK, SCAN_UNITS_PER_BYTE, scan_direct_sites};
 use bpl_xref::{
     Budget, CallsError, CallsOptions, CallsReport, Limits, PeView, StoppedScan, Va, calls_command,
@@ -270,6 +271,164 @@ fn a_pointer_is_marked_unless_an_instruction_reads_it() {
     assert_eq!(
         (sites.confirmed.total(), sites.unverified, sites.omitted),
         (1, 1, 0)
+    );
+}
+
+/// Sites at the edges of the scan. A `jmp` in the padding after a `ret`,
+/// a `jcc rel32` that ends at the last byte of the section (which the
+/// Python scan misses) and a `call` in its last five bytes are kept and
+/// marked. A `call` out of the image is found by its 32-bit target, and a
+/// target above 32 bits has no site.
+#[test]
+fn the_edges_of_the_scan_keep_their_sites() {
+    let end = TEXT_RVA + TEXT_RAW as u32;
+    let outside = 0xffff_0000u32;
+    let mut pe = callee();
+    pe.code(START, &[0x55, 0x8b, 0xec, 0x5d, 0xc3]);
+    pe.code(
+        START + 5,
+        &rel32(&[0xe9], va(START + 5).0 as u32, va(CALLEE).0 as u32),
+    );
+    pe.code(0x1200, &[0x55, 0x8b, 0xec]);
+    pe.code(0x1203, &rel32(&[0xe8], va(0x1203).0 as u32, outside));
+    pe.code(0x1208, &[0x5d, 0xc3]);
+    pe.code(
+        end - 11,
+        &rel32(&[0x0f, 0x84], va(end - 11).0 as u32, va(CALLEE).0 as u32),
+    );
+    pe.code(
+        end - 5,
+        &rel32(&[0xe8], va(end - 5).0 as u32, va(CALLEE).0 as u32),
+    );
+    let args = [
+        hex(va(CALLEE)),
+        format!("{outside:x}"),
+        format!("1{outside:08x}"),
+    ];
+    let nearest = |start: u32| {
+        format!(
+            "        nearest prologue 0x{:08x}, not checked to reach it\n",
+            va(start).0
+        )
+    };
+    assert_eq!(
+        output(&pe.build(), &args),
+        format!(
+            "{NO_RELOCATIONS}0x{:08x}\n    jmp? 0x{:08x}\n{}    je? 0x{:08x}\n{}    call? 0x{:08x}\n{}\
+             0x{outside:08x}\n    call 0x{:08x}\n        function 0x{:08x}\n\
+             0x1{outside:08x}\n    no references (it may only be reached through a register or a table built at run time)\n\
+             {MARKED}",
+            va(CALLEE).0,
+            va(START + 5).0,
+            nearest(START),
+            va(end - 11).0,
+            nearest(0x1200),
+            va(end - 5).0,
+            nearest(0x1200),
+            va(0x1203).0,
+            va(0x1200).0,
+        )
+    );
+}
+
+/// Each executable section is scanned, and its code has flows of its own.
+#[test]
+fn every_executable_section_is_scanned() {
+    let site = DATA_RVA + 0x13;
+    let mut pe = callee();
+    pe.data[0x10..0x13].copy_from_slice(&[0x55, 0x8b, 0xec]);
+    pe.data[0x13..0x18].copy_from_slice(&rel32(&[0xe8], va(site).0 as u32, va(CALLEE).0 as u32));
+    pe.data[0x18..0x1a].copy_from_slice(&[0x5d, 0xc3]);
+    let mut data = pe.build();
+    // The second section header, executable like the first.
+    put32(&mut data, OPTIONAL + 96 + 16 * 8 + 40 + 36, 0x6000_0020);
+    assert_eq!(
+        output(&data, &[hex(va(CALLEE))]),
+        format!(
+            "{NO_RELOCATIONS}0x{:08x}\n    call 0x{:08x}\n        function 0x{:08x}\n",
+            va(CALLEE).0,
+            va(site).0,
+            va(DATA_RVA + 0x10).0,
+        )
+    );
+}
+
+/// An `E8` in the jump table of a function, proven to lie in table data, is
+/// left out, and the target says it has no references.
+#[test]
+fn a_site_in_a_jump_table_is_dropped_as_table_data() {
+    const TABLE: u32 = 0x1210;
+    let mut pe = callee();
+    // `cmp eax, 3; ja default; jmp [eax*4+TABLE]`.
+    pe.code(0x1200, &[0x55, 0x8b, 0xec, 0x83, 0xf8, 0x03, 0x77, 0x58]);
+    let mut jump = vec![0xff, 0x24, 0x85];
+    jump.extend_from_slice(&(va(TABLE).0 as u32).to_le_bytes());
+    pe.code(0x1208, &jump);
+    // The first entry starts with `E8`.
+    for (case, body) in [0x12e8u32, 0x1250, 0x1254, 0x1258].into_iter().enumerate() {
+        pe.code(TABLE + 4 * case as u32, &(va(body).0 as u32).to_le_bytes());
+        pe.code(body, &[0x5d, 0xc3]);
+    }
+    pe.code(0x1260, &[0x5d, 0xc3]);
+    let data = pe.build();
+    let at = HEADERS + (TABLE - TEXT_RVA) as usize;
+    assert_eq!(data[at], 0xe8);
+    let relative = i32::from_le_bytes(data[at + 1..at + 5].try_into().unwrap());
+    let target = Va(u64::from(
+        (va(TABLE + 5).0 as u32).wrapping_add(relative as u32),
+    ));
+
+    let mut budget = Budget::default();
+    let view = PeView::parse(&data, &mut budget).unwrap();
+    let mut analysis = Analysis::new(&view, &mut budget);
+    let claims = analysis
+        .branch_claims(&[BranchSite {
+            site: va(TABLE),
+            target,
+        }])
+        .unwrap();
+    assert!(
+        matches!(claims.claims[0].site, SiteClaim::InsideData { start, .. } if start == va(TABLE)),
+        "{:?}",
+        claims.claims[0]
+    );
+
+    let (out, report) = run(
+        &data,
+        &[hex(target)],
+        CallsOptions::default(),
+        Limits::default(),
+    );
+    assert_eq!(
+        out,
+        format!(
+            "{NO_RELOCATIONS}0x{:08x}\n    no references (it may only be reached through a register or a table built at run time)\n",
+            target.0
+        )
+    );
+    let sites = report.unwrap().summary.attribution.sites;
+    assert_eq!((sites.omitted, sites.unverified), (1, 0));
+}
+
+/// An export and the hex forms of its address are one target.
+#[test]
+fn an_export_and_its_address_are_one_target() {
+    let mut pe = callee();
+    caller(&mut pe, START, &[0x5d, 0xc3]);
+    pe.export("Callee", CALLEE);
+    let data = pe.build();
+    let block = output(&data, &["Callee".to_owned()]);
+    let args = [
+        hex(va(CALLEE)),
+        "Callee".to_owned(),
+        format!("0x{}", hex(va(CALLEE))),
+    ];
+    assert_eq!(output(&data, &args), block);
+    let targets = block.lines().filter(|line| line.starts_with("0x")).count();
+    assert_eq!(targets, 1, "{block}");
+    assert!(
+        block.contains(&format!("    call 0x{:08x}\n", va(START + 3).0)),
+        "{block}"
     );
 }
 
