@@ -68,12 +68,17 @@ impl Function {
 
 /// An AnsiString literal at `rva` of the data section; returns its address.
 fn literal(pe: &mut Pe, rva: u32, text: &str) -> u64 {
+    literal_at(pe, BASE, rva, text)
+}
+
+/// [`literal`] in an image loaded at `base`.
+fn literal_at(pe: &mut Pe, base: u64, rva: u32, text: &str) -> u64 {
     let at = (rva - DATA_RVA) as usize;
     pe.data[at..at + 4].copy_from_slice(&[0xff; 4]);
     pe.data[at + 4..at + 8].copy_from_slice(&(text.len() as u32).to_le_bytes());
     pe.data[at + 8..at + 8 + text.len()].copy_from_slice(text.as_bytes());
     pe.data[at + 8 + text.len()] = 0;
-    va(rva + 8)
+    base + u64::from(rva + 8)
 }
 
 fn budget() -> Budget {
@@ -87,6 +92,11 @@ fn budget() -> Budget {
 /// The result and the canonical lines of each of `starts`, from one
 /// fingerprinter.
 fn lines_of(file: &[u8], depth: u32, starts: &[u32]) -> Vec<(Fingerprint, Vec<String>)> {
+    lines_at(file, BASE, depth, starts)
+}
+
+/// [`lines_of`] for an image loaded at `base`.
+fn lines_at(file: &[u8], base: u64, depth: u32, starts: &[u32]) -> Vec<(Fingerprint, Vec<String>)> {
     let mut budget = budget();
     let image = PeView::parse(file, &mut budget).unwrap();
     let mut analysis = Analysis::new(&image, &mut budget);
@@ -96,7 +106,7 @@ fn lines_of(file: &[u8], depth: u32, starts: &[u32]) -> Vec<(Fingerprint, Vec<St
         .map(|&rva| {
             let mut lines = Vec::new();
             let result = fingerprinter
-                .lines(&mut analysis, Va(va(rva)), |_, line| {
+                .lines(&mut analysis, Va(base + u64::from(rva)), |_, line| {
                     lines.push(line.to_owned())
                 })
                 .unwrap();
@@ -126,13 +136,22 @@ fn digest(result: Fingerprint) -> [u8; 32] {
 /// A function that touches an import, an export, a literal, a data address,
 /// an internal branch, a value outside the image and a byte table.
 fn sample(shift: u32, mutate: impl FnOnce(&mut Pe, &mut Function, &Layout)) -> (Vec<u8>, u32) {
+    sample_at(BASE, shift, mutate)
+}
+
+/// [`sample`] in an image whose `ImageBase` is `base`.
+fn sample_at(
+    base: u64,
+    shift: u32,
+    mutate: impl FnOnce(&mut Pe, &mut Function, &Layout),
+) -> (Vec<u8>, u32) {
     let mut pe = Pe::new();
     let layout = Layout {
         helper: 0x1040 + shift,
         named: 0x1060 + shift,
-        literal: literal(&mut pe, 0x4400 + shift, "C:\\build\\src\\Unit1.pas"),
-        other_literal: literal(&mut pe, 0x4440 + shift, "Other text"),
-        data: va(0x4600 + shift),
+        literal: literal_at(&mut pe, base, 0x4400 + shift, "C:\\build\\src\\Unit1.pas"),
+        other_literal: literal_at(&mut pe, base, 0x4440 + shift, "Other text"),
+        data: base + u64::from(0x4600 + shift),
         slot: 0x4700 + shift,
     };
     pe.import = Some(("GetTickCount".to_owned(), layout.slot));
@@ -144,7 +163,7 @@ fn sample(shift: u32, mutate: impl FnOnce(&mut Pe, &mut Function, &Layout)) -> (
     function
         .with_abs(&[0xa1], layout.data)
         .with_abs(&[0xb8], layout.literal)
-        .with_abs(&[0xff, 0x15], va(layout.slot))
+        .with_abs(&[0xff, 0x15], base + u64::from(layout.slot))
         .call(layout.named)
         .raw(&[0x3d, 0x00, 0x00, 0x00, 0x10]);
     mutate(&mut pe, &mut function, &layout);
@@ -153,7 +172,9 @@ fn sample(shift: u32, mutate: impl FnOnce(&mut Pe, &mut Function, &Layout)) -> (
     function.end().put(&mut pe);
     // An unnamed function after the sample, the callee of the depth tests.
     Function::new(layout.helper).end().put(&mut pe);
-    (pe.build(), start)
+    let mut file = pe.build();
+    put32(&mut file, OPTIONAL + 28, base as u32);
+    (file, start)
 }
 
 struct Layout {
@@ -293,6 +314,91 @@ fn semantically_relevant_changes_change_the_digest() {
             digest(digest_of(&changed, 0, changed_start)),
             "{name}"
         );
+    }
+}
+
+#[test]
+fn rebasing_the_image_keeps_the_digest() {
+    let calls_helper: Change = |_, f, l| {
+        f.call(l.helper);
+    };
+    let (file, start) = sample(0, calls_helper);
+    // Above the `cmp eax, 0x10000000` of the sample, which would otherwise
+    // fall inside the image and become `address`.
+    for base in [0x80_0000, 0x2000_0000] {
+        let (rebased, rebased_start) = sample_at(base, 0, calls_helper);
+        assert_eq!(rebased_start, start);
+        for depth in 0..3 {
+            let [(result, lines)] = lines_of(&file, depth, &[start]).try_into().unwrap();
+            let [(rebased_result, rebased_lines)] = lines_at(&rebased, base, depth, &[start])
+                .try_into()
+                .unwrap();
+            assert_eq!(rebased_lines, lines, "{base:#x} {depth}");
+            assert_eq!(digest(rebased_result), digest(result), "{base:#x} {depth}");
+        }
+    }
+}
+
+#[test]
+fn changes_of_the_structure_change_the_digest() {
+    // The sample ends with `je` over `add eax, ebx`, then `pop ebp; ret`.
+    let (reference, start) = sample(0, |_, f, _| {
+        f.raw(&[0x01, 0xc8, 0x29, 0xd0]);
+    });
+    let reference = digest(digest_of(&reference, 0, start));
+    let structural: [(&str, Change); 4] = [
+        ("an inserted instruction", |_, f, _| {
+            f.raw(&[0x01, 0xc8, 0x90, 0x29, 0xd0]);
+        }),
+        ("a removed instruction", |_, f, _| {
+            f.raw(&[0x01, 0xc8]);
+        }),
+        ("another internal branch target", |_, f, _| {
+            // `jne` over the next instruction, one more block.
+            f.raw(&[0x01, 0xc8, 0x75, 0x02, 0x29, 0xd0]);
+        }),
+        ("an unconditional branch over a block", |_, f, _| {
+            // `jmp` over `sub eax, edx`, which leaves the flow.
+            f.raw(&[0x01, 0xc8, 0xeb, 0x02, 0x29, 0xd0]);
+        }),
+    ];
+    for (name, change) in structural {
+        let (changed, changed_start) = sample(0, change);
+        assert_ne!(
+            reference,
+            digest(digest_of(&changed, 0, changed_start)),
+            "{name}"
+        );
+    }
+}
+
+/// A queried function that calls the unnamed function at `callee`, whose
+/// body after the prologue is `body`.
+fn caller_of(callee: u32, body: &[u8]) -> Vec<u8> {
+    let mut pe = Pe::new();
+    pe.export("Caller", FIRST);
+    Function::new(FIRST).call(callee).end().put(&mut pe);
+    Function::new(callee).raw(body).end().put(&mut pe);
+    pe.build()
+}
+
+#[test]
+fn the_body_of_an_unnamed_callee_counts_only_with_depth() {
+    let zero = [0x31, 0xc0];
+    let one = [0xb8, 0x01, 0x00, 0x00, 0x00];
+    let reference = caller_of(0x1200, &zero);
+    let cases = [
+        ("another body", caller_of(0x1200, &one), false),
+        ("another callee", caller_of(0x1300, &one), false),
+        ("the same body elsewhere", caller_of(0x1300, &zero), true),
+    ];
+    for (name, changed, same) in cases {
+        for depth in 0..3 {
+            let before = digest(digest_of(&reference, depth, FIRST));
+            let after = digest(digest_of(&changed, depth, FIRST));
+            // Without depth the call is only `call address`.
+            assert_eq!(before == after, same || depth == 0, "{name} {depth}");
+        }
     }
 }
 
