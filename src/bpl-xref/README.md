@@ -1259,7 +1259,45 @@ The existing commands do not use `Analysis`. `str` locates the function
 around a literal through the nearest structural prologue and the exports
 (`DescribeContext`), which needs neither the code index nor the classes, and
 an `Analysis` answer would come from the Locator instead and change the
-output. The commands that need flows start on the session.
+output. The commands that need flows start on the session, and `case` is the
+first.
+
+### case
+
+`case FILE ADDR...` prints the value to target map of each `jmp dword
+[reg*4 + table]`, in the format of the Python reference. One `Analysis` asks
+the claims of the distinct addresses together, then reads them in ascending
+order and fetches the flow of each owner once for all its addresses, so the
+answers depend on the set of addresses and the budget, not on their order.
+
+- An owner that reaches the jump with an exact flow gives the table that its
+  flow recognized (`Flow::jump_tables`, with `chain_rva` and `selector`),
+  printed without a qualifier. A weak owner (partial, greedy, unreliable or
+  with a path left open) gives its table under `evidence: flow is partial`.
+- A table that the flow refuses prints its reason and no target. `NoBound`
+  uses the line of the Python reference. A selector changed after its bound
+  (`FillChar` and `Move` in the RTL) is refused, where the Python reference
+  prints a map that the jump does not follow.
+- Without a recovered flow, or with two owners of the same strength, straight
+  runs decoded from 1 to 0x40 bytes before the jump give the map only when the
+  nearest run with a bound is not contradicted by another run that decodes the
+  same comparison, and its tables pass the checks of a recognized table. The
+  map is labelled `evidence: unanchored`, and the arithmetic keeps the
+  qualifier of the Python reference.
+- The arithmetic on the selector is read from the block of the comparison.
+  When the comparison starts a block that a step on the selector falls into,
+  it is unknown. When the steps are all `add reg, imm` on a 32-bit selector
+  right after a load of the selector in the same block, the Pascal labels are
+  printed with the slot in parentheses.
+- A target that the flow keeps outside its span is marked `(outside the flow
+  span)`. A mask bound prints the mask and no default.
+
+Each address gets one answer and the exit status stays 0. An address outside
+file-backed code, inside an instruction or table data of a flow, or stopped by
+a quota has its own line. A quota leaves every later address `not analyzed
+(work budget)` and writes one summary line on stderr. A malformed address is
+a usage error with exit 2, where the Python reference ends with a traceback.
+A hexadecimal address is always read as an address.
 
 ### Measurements
 
