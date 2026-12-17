@@ -57,7 +57,7 @@ use crate::cfg::{
     InstructionAt, OverlapResolution, PartialReason, RedecodeKind, UnresolvedReason, WorkKind,
     search_work,
 };
-use crate::claim::{self, Candidates, Examined, OwnerClaim, SiteClaim};
+use crate::claim::{self, AddressClaim, Candidate, Evidence, Says, StubStart};
 use crate::code_index::{CodeIndex, ExportFunction, FunctionStart, StartEvidence};
 use crate::rtti::ClassEntry;
 use crate::symbols::{ExportKind, ExportTable, ImportSlot, ImportTable, ImportTarget};
@@ -324,9 +324,16 @@ enum Fact {
     Covered(Coverage),
     NotCovered,
     /// Not covered, in code the flow knows of but does not explore, the gap
-    /// after a call that does not return, an unreached finally continuation
-    /// or the stub of a recognized frame.
+    /// after a call that does not return or an unreached finally
+    /// continuation.
     Unreached,
+    /// Not covered, in the stub of a frame that the flow recognized, which
+    /// starts at the RVA `handler` and which only the RTL enters. At the stub
+    /// start, `start` is the instruction decoded there.
+    Stub {
+        handler: u32,
+        start: StubStart,
+    },
     Exhausted(CfgResource),
 }
 
@@ -744,43 +751,25 @@ impl<'a> Locator<'a> {
         })
     }
 
-    /// The claim that a command may present about the owner of each address
-    /// of `vas`, in the same order, with the batch behavior of
-    /// `decoded_at_many`. It applies the policy of [`crate::claim`] to what
-    /// `owner_of_many` would answer and to every candidate examined for the
-    /// address. A claim is charged to the parent as an answer, and it is
-    /// smaller than an `Owner`.
-    pub fn owner_claims_many(
+    /// The claims that a command may present about each address of `vas`,
+    /// on both axes, in the same order, with the batch behavior of
+    /// `decoded_at_many`. Each one applies the policy of [`crate::claim`] to
+    /// what every candidate examined for the address says about it. At the
+    /// start of an exception stub that a candidate recognized, the first
+    /// instruction of the stub is decoded too, under the re-decode quota.
+    pub fn claims_many(
         &self,
         cache: &mut FlowCache,
         budget: &mut CfgBudget<'_>,
         vas: &[Va],
-    ) -> std::result::Result<Vec<OwnerClaim>, CfgError> {
-        self.answer_many(cache, budget, vas, decide_owner_claim, |place, resource| {
+    ) -> std::result::Result<Vec<AddressClaim>, CfgError> {
+        let base = self.image.image_base().0;
+        let decide = move |planned: &Planned| decide_claim(planned, base);
+        self.answer_many(cache, budget, vas, decide, |place, resource| {
             if place.is_backed_code() {
-                OwnerClaim::NotAnalyzed(Exhaustion::Cfg(resource))
+                AddressClaim::not_analyzed(Exhaustion::Cfg(resource))
             } else {
-                OwnerClaim::NotCode(place)
-            }
-        })
-    }
-
-    /// The claim that a command may present about each site of `vas` found
-    /// by a byte scan, whether an instruction starts at it, in the same
-    /// order, with the batch behavior of `decoded_at_many`. It applies the
-    /// policy of [`crate::claim`] to what `decoded_at_many` would answer and
-    /// to every candidate examined for the site.
-    pub fn site_claims_many(
-        &self,
-        cache: &mut FlowCache,
-        budget: &mut CfgBudget<'_>,
-        vas: &[Va],
-    ) -> std::result::Result<Vec<SiteClaim>, CfgError> {
-        self.answer_many(cache, budget, vas, decide_site_claim, |place, resource| {
-            if place.is_backed_code() {
-                SiteClaim::NotAnalyzed(Exhaustion::Cfg(resource))
-            } else {
-                SiteClaim::NotCode(place)
+                AddressClaim::not_code(place)
             }
         })
     }
@@ -844,7 +833,7 @@ impl<'a> Locator<'a> {
         cache: &mut FlowCache,
         budget: &mut CfgBudget<'_>,
         vas: &[Va],
-        decide: fn(&Planned) -> T,
+        decide: impl Fn(&Planned) -> T,
         refused: impl Fn(Place, CfgResource) -> T,
     ) -> std::result::Result<Vec<T>, CfgError> {
         let charges = BatchCharges::of::<T>(vas.len());
@@ -1096,7 +1085,19 @@ impl<'a> Locator<'a> {
                     .charge_work(outside_work(flow), WorkKind::Query)
                     .map_err(|stop| stop.resource())
                 {
-                    Ok(()) => outside_blocks(flow, base, rva),
+                    Ok(()) => match outside_blocks(flow, base, rva) {
+                        Fact::Stub { handler, .. } if handler == rva => {
+                            match budget.decode_one(self.image, va, RedecodeKind::Semantic) {
+                                Ok(decoded) => Fact::Stub {
+                                    handler,
+                                    start: stub_start(decoded.as_ref()),
+                                },
+                                Err(CfgError::Exhausted(resource)) => Fact::Exhausted(resource),
+                                Err(error) => return Err(error),
+                            }
+                        }
+                        fact => fact,
+                    },
                     Err(resource) => Fact::Exhausted(resource),
                 };
                 record(planned, &members[at], reliability, fact);
@@ -1216,6 +1217,17 @@ fn outside_blocks(flow: &Flow, base: u64, rva: u32) -> Fact {
             kind: range.kind,
         });
     }
+    // The stub is known code of the frame, whatever precedes it.
+    if let Some(frame) = flow
+        .exception_frames
+        .iter()
+        .find(|frame| (frame.handler_rva..stub_end(frame)).contains(&rva))
+    {
+        return Fact::Stub {
+            handler: frame.handler_rva,
+            start: StubStart::NotStart,
+        };
+    }
     // The gap that holds the address starts after the last block before it.
     let starts = flow.block_starts();
     let previous = starts
@@ -1227,12 +1239,32 @@ fn outside_blocks(flow: &Flow, base: u64, rva: u32) -> Fact {
     }
     let gap = previous.map_or(0, |block| block.start_rva + u32::from(block.len));
     if flow.exception_frames.iter().any(|frame| {
-        (frame.flags & FRAME_CONT_UNREACHED != 0 && gap <= frame.cont_rva && frame.cont_rva <= rva)
-            || (frame.handler_rva..stub_end(frame)).contains(&rva)
+        frame.flags & FRAME_CONT_UNREACHED != 0 && gap <= frame.cont_rva && frame.cont_rva <= rva
     }) {
         return Fact::Unreached;
     }
     Fact::NotCovered
+}
+
+/// The first instruction of a stub, a direct near `jmp` or `call` when the
+/// stub is what the frame says it is.
+fn stub_start(decoded: Option<&crate::x86::Instruction>) -> StubStart {
+    use crate::x86::OperandKind;
+    use iced_x86::FlowControl;
+    let Some(instruction) = decoded else {
+        return StubStart::Other;
+    };
+    let branch = matches!(
+        instruction.flow,
+        FlowControl::UnconditionalBranch | FlowControl::Call
+    );
+    match instruction.operands().first().map(|operand| operand.kind) {
+        Some(OperandKind::NearBranch { target, .. }) if branch => StubStart::Branch {
+            len: instruction.len,
+            target,
+        },
+        _ => StubStart::Other,
+    }
 }
 
 /// End of the stub of a frame, `jmp` to the RTL handler and, for a finally
@@ -1389,43 +1421,50 @@ fn decide(planned: &Planned) -> DecodedAt {
     }
 }
 
-/// The candidates of an address that a flow answered, nearest first.
-fn examined(planned: &Planned) -> ([Examined; MAX_CANDIDATES], usize) {
-    let mut examined = [Examined {
+/// The claim of an address from what every examined candidate says.
+fn decide_claim(planned: &Planned, base: u64) -> AddressClaim {
+    fn evidence<'c>(planned: &Planned, base: u64, candidates: &'c [Candidate]) -> Evidence<'c> {
+        Evidence {
+            va: planned.va,
+            base,
+            place: planned.place,
+            refused: planned.refused,
+            cut: planned.cut,
+            candidates,
+        }
+    }
+    // Every examined candidate has a flow, and the slots past them are
+    // never read.
+    let Some(filler) = planned.seen().iter().find_map(|seen| seen.via) else {
+        return claim::decide(&evidence(planned, base, &[]));
+    };
+    let mut candidates = [Candidate {
         start: unseen().start,
-        unsettled: None,
-        covers: false,
+        via: filler,
+        reliable: false,
+        open: None,
+        says: Says::NotCovered,
     }; MAX_CANDIDATES];
     let mut count = 0;
     for seen in planned.seen() {
-        if let Some(via) = seen.via {
-            examined[count] = Examined {
-                start: seen.start,
-                unsettled: claim::Unsettled::of(&via, seen.open),
-                covers: matches!(seen.fact, Fact::Covered(_)),
-            };
-            count += 1;
-        }
+        let Some(via) = seen.via else { continue };
+        let says = match seen.fact {
+            Fact::Covered(coverage) => Says::Covered(coverage),
+            Fact::Unreached => Says::Unreached,
+            Fact::Stub { handler, start } => Says::Stub { handler, start },
+            Fact::Exhausted(resource) => Says::Exhausted(resource),
+            Fact::NotCovered | Fact::Pending => Says::NotCovered,
+        };
+        candidates[count] = Candidate {
+            start: seen.start,
+            via,
+            reliable: seen.reliability == Reliability::Reliable,
+            open: seen.open,
+            says,
+        };
+        count += 1;
     }
-    (examined, count)
-}
-
-fn decide_owner_claim(planned: &Planned) -> OwnerClaim {
-    let (examined, count) = examined(planned);
-    let candidates = Candidates {
-        examined: &examined[..count],
-        cut: planned.cut,
-    };
-    claim::owner_claim(decide_owner(planned), candidates)
-}
-
-fn decide_site_claim(planned: &Planned) -> SiteClaim {
-    let (examined, count) = examined(planned);
-    let candidates = Candidates {
-        examined: &examined[..count],
-        cut: planned.cut,
-    };
-    claim::site_claim(decide(planned), candidates)
+    claim::decide(&evidence(planned, base, &candidates[..count]))
 }
 
 fn decide_owner(planned: &Planned) -> Owner {
@@ -1549,8 +1588,10 @@ mod tests {
         assert_eq!(size_of::<Via>(), 56);
         assert_eq!(size_of::<Owner>(), 144);
         assert_eq!(size_of::<DecodedAt>(), 144);
-        assert!(size_of::<OwnerClaim>() <= size_of::<Owner>());
-        assert!(size_of::<SiteClaim>() <= size_of::<DecodedAt>());
+        assert!(size_of::<AddressClaim>() <= size_of::<DecodedAt>());
+        // The stub of a frame fits in the planning entry.
+        assert_eq!(size_of::<Seen>(), 96);
+        assert_eq!(size_of::<Planned>(), 424);
     }
 
     #[test]

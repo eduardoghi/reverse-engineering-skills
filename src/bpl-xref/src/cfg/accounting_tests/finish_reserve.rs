@@ -1272,13 +1272,13 @@ fn measure_finish_margins() {
 
 /// No claim rests on a flow of the greedy fallback. In the counterexample
 /// under an export, the exact flow holds the `ret` at 8 inside the `mov` at
-/// 5 and is partial by the structural conflict of the `je` into the `mov`,
-/// so the site is neither dropped nor confirmed. The greedy flow keeps the
-/// `ret` instead, and the claims name the fallback as the reason.
+/// 5 and leaves the `je` into the `mov` open, so the site is neither dropped
+/// nor confirmed. The greedy flow keeps the `ret` instead, and the claims
+/// name the fallback as the weakness.
 #[test]
 fn no_claim_rests_on_a_flow_of_the_greedy_fallback() {
     use super::locate_images::Pe;
-    use crate::claim::{HeuristicReason, OwnerClaim, SiteClaim};
+    use crate::claim::{OwnerClaim, SiteClaim, SiteDoubt, Stop, Weakness};
     use crate::locate::{Coverage, DecodedAt, Locator, Owner};
     warm_up();
     const START: u32 = 0x1100;
@@ -1304,13 +1304,10 @@ fn no_claim_rests_on_a_flow_of_the_greedy_fallback() {
         let mut cache = FlowCache::new();
         let decoded = locator.decoded_at(&mut cache, &mut budget, site).unwrap();
         let owner = locator.owner_of(&mut cache, &mut budget, site).unwrap();
-        let sites = locator
-            .site_claims_many(&mut cache, &mut budget, &[site])
+        let claims = locator
+            .claims_many(&mut cache, &mut budget, &[site])
             .unwrap();
-        let owners = locator
-            .owner_claims_many(&mut cache, &mut budget, &[site])
-            .unwrap();
-        (decoded, owner, sites[0], owners[0])
+        (decoded, owner, claims[0].site, claims[0].owner)
     };
     let (decoded, owner, site_claim, owner_claim) = answers();
     let DecodedAt::Insufficient(seen) = decoded else {
@@ -1319,16 +1316,29 @@ fn no_claim_rests_on_a_flow_of_the_greedy_fallback() {
     let mov = Va(BASE + u64::from(START + 5));
     assert_eq!(seen.coverage, Coverage::Inside { start: mov, len: 5 });
     assert_eq!(seen.via.overlap_resolution, OverlapResolution::Exact);
-    let conflict = HeuristicReason::PartialFlow {
-        status: FlowStatus::Partial(PartialReason::StructuralConflict),
+    assert_eq!(
+        seen.via.status,
+        FlowStatus::Partial(PartialReason::StructuralConflict)
+    );
+    let open = Weakness::OpenPath {
+        edge: Some(UnresolvedReason::InsideInstruction),
     };
     assert_eq!(owner, Owner::Insufficient(seen));
-    assert_eq!(site_claim, SiteClaim::Unverified { reason: conflict });
+    assert_eq!(
+        site_claim,
+        SiteClaim::Unverified(SiteDoubt::WeakOnly {
+            by: seen.via.flow.start,
+            weakness: open,
+            start: false,
+        })
+    );
     assert_eq!(
         owner_claim,
-        OwnerClaim::Heuristic {
-            start: Some(seen.via.flow.start),
-            reason: conflict,
+        OwnerClaim::Probable {
+            start: seen.via.flow.start,
+            weakness: open,
+            examined: 1,
+            stop: Stop::Span,
         }
     );
     let (decoded, _, site_claim, owner_claim) = skipping_exact(answers);
@@ -1337,28 +1347,39 @@ fn no_claim_rests_on_a_flow_of_the_greedy_fallback() {
     };
     assert_eq!(seen.coverage, Coverage::Start { len: 1 });
     assert_eq!(seen.via.overlap_resolution, OverlapResolution::Greedy);
-    let greedy = HeuristicReason::GreedyFlow;
-    assert_eq!(site_claim, SiteClaim::Unverified { reason: greedy });
+    assert_eq!(
+        site_claim,
+        SiteClaim::Unverified(SiteDoubt::WeakOnly {
+            by: seen.via.flow.start,
+            weakness: Weakness::Greedy,
+            start: true,
+        })
+    );
     assert_eq!(
         owner_claim,
-        OwnerClaim::Heuristic {
-            start: Some(seen.via.flow.start),
-            reason: greedy,
+        OwnerClaim::Probable {
+            start: seen.via.flow.start,
+            weakness: Weakness::Greedy,
+            examined: 1,
+            stop: Stop::Span,
         }
     );
 }
 
-/// A competitor of the greedy fallback keeps a claim heuristic through the
-/// Locator. The counterexample under an export ends before a second export
-/// that returns, and both are strong. Its exact flow leaves the `je` into
-/// the `mov` open, and its greedy flow is not settled either, so the owner
-/// of the second function is never verified on them. Skipping the exact
-/// resolution empties every flow, so the second flow is cached before.
+/// A competitor of the greedy fallback keeps exclusivity unknown through
+/// the Locator, never the reach. The counterexample under an export ends
+/// before a second export that returns, and both are strong. Its exact flow
+/// leaves the `je` into the `mov` open, and its greedy flow is not settled
+/// either, so the owner of the second function is reached but never proven
+/// exclusive on them, and the instruction that its exact flow starts at the
+/// site stays confirmed. Skipping the exact resolution empties every flow,
+/// so the second flow is cached before.
 #[test]
-fn a_greedy_competitor_keeps_the_claims_heuristic() {
+fn a_greedy_competitor_keeps_exclusivity_unknown() {
     use super::super::build::SKIP_EXACT;
     use super::locate_images::Pe;
-    use crate::claim::{HeuristicReason, OwnerClaim, SiteClaim, Unsettled};
+    use crate::claim::{Gap, Link, OwnerClaim, SiteClaim, SiteProof, Unsettled};
+    use crate::locate::Strength;
     use crate::locate::{Locator, Owner};
     warm_up();
     const FIRST: u32 = 0x1100;
@@ -1401,14 +1422,11 @@ fn a_greedy_competitor_keeps_the_claims_heuristic() {
         assert_eq!(flow.status, FlowStatus::Complete);
         SKIP_EXACT.with(|flag| flag.set(skip));
         let owner = locator.owner_of(&mut cache, &mut budget, site).unwrap();
-        let owners = locator
-            .owner_claims_many(&mut cache, &mut budget, &[site])
-            .unwrap();
-        let sites = locator
-            .site_claims_many(&mut cache, &mut budget, &[site])
+        let claims = locator
+            .claims_many(&mut cache, &mut budget, &[site])
             .unwrap();
         SKIP_EXACT.with(|flag| flag.set(false));
-        (owner, owners[0], sites[0])
+        (owner, claims[0].owner, claims[0].site)
     };
     let competitor = Va(BASE + u64::from(FIRST));
     for (skip, cause) in [
@@ -1426,14 +1444,23 @@ fn a_greedy_competitor_keeps_the_claims_heuristic() {
         };
         assert_eq!(via.flow.start, Va(BASE + u64::from(SECOND)));
         assert_eq!(via.overlap_resolution, OverlapResolution::Exact);
-        let reason = HeuristicReason::UnsettledCompetitor { competitor, cause };
         assert_eq!(
             owner_claim,
-            OwnerClaim::Heuristic {
-                start: Some(via.flow.start),
-                reason,
+            OwnerClaim::Reached {
+                start: via.flow.start,
+                strength: Strength::Strong,
+                link: Link::Flow,
+                gap: Gap::UnsettledCompetitor { competitor, cause },
             }
         );
-        assert_eq!(site_claim, SiteClaim::Unverified { reason });
+        assert_eq!(
+            site_claim,
+            SiteClaim::Confirmed {
+                len: 1,
+                by: via.flow.start,
+                proof: SiteProof::Flow,
+                contested_by: None,
+            }
+        );
     }
 }

@@ -4,10 +4,11 @@
 //! the batch policy of whole-binary consumers.
 
 use bpl_xref::analysis::{
-    Analysis, AnalysisError, Attribution, Builds, CLAIM_BATCH, Enumeration, Refusal, WorkSummary,
+    Analysis, AnalysisError, Attribution, Builds, CLAIM_BATCH, Enumeration, OwnerCounts, Refusal,
+    SiteCounts, WorkSummary,
 };
 use bpl_xref::cfg::{CfgBudget, CfgLimits, CfgResource, FlowCache};
-use bpl_xref::claim::{OwnerClaim, SiteClaim};
+use bpl_xref::claim::{AddressClaim, OwnerClaim, SiteClaim};
 use bpl_xref::locate::{Exhaustion, Locator};
 use bpl_xref::{
     Budget, ClassIndex, CodeIndex, ExportTable, ImportTable, Limits, PeView, ReferenceIndex, Va,
@@ -117,7 +118,7 @@ fn claims_build_the_locator_once_and_share_one_session() {
     let sites = sites();
     let owners = analysis.owner_claims(&sites).unwrap();
     let (_, after_owners) = analysis.session_stats().unwrap();
-    let checked = analysis.site_claims(&sites).unwrap();
+    let checked = analysis.claims(&sites).unwrap();
     assert_eq!(
         analysis.builds(),
         Builds {
@@ -130,17 +131,37 @@ fn claims_build_the_locator_once_and_share_one_session() {
     assert!(after_sites.hits > after_owners.hits);
     assert_eq!(owners.claims.len(), sites.len());
     assert_eq!(owners.attribution.first_refusal, None);
-    assert_eq!(owners.attribution.not_analyzed, 0);
-    assert!(owners.attribution.verified > 0);
+    assert_eq!(owners.attribution.owners.not_analyzed, 0);
+    // Every start is four starts or more after the farthest one examined,
+    // so the window cuts and no owner is exclusive, but each is reached.
+    assert!(owners.attribution.owners.reached > 0);
     assert_eq!(checked.attribution.first_refusal, None);
-    let total = |attribution: &Attribution| {
-        attribution.verified
-            + attribution.heuristic
-            + attribution.not_analyzed
-            + attribution.not_code
+    // The owner query is the owner axis of the full one.
+    let projected: Vec<OwnerClaim> = checked.claims.iter().map(|claim| claim.owner).collect();
+    assert_eq!(owners.claims, projected);
+    assert_eq!(owners.attribution, checked.attribution);
+    let owners_total = |counts: &OwnerCounts| {
+        counts.exclusive
+            + counts.reached
+            + counts.conflict
+            + counts.probable
+            + counts.not_recovered
+            + counts.not_analyzed
+            + counts.not_code
     };
-    assert_eq!(total(&owners.attribution), sites.len() as u64);
-    assert_eq!(total(&checked.attribution), sites.len() as u64);
+    let sites_total = |counts: &SiteCounts| {
+        counts.confirmed
+            + counts.omitted
+            + counts.unverified
+            + counts.not_analyzed
+            + counts.not_code
+    };
+    assert_eq!(
+        owners_total(&checked.attribution.owners),
+        sites.len() as u64
+    );
+    assert_eq!(sites_total(&checked.attribution.sites), sites.len() as u64);
+    assert!(checked.attribution.sites.confirmed > 0);
 }
 
 /// The session answers what the same batches answer by hand, with the
@@ -169,8 +190,10 @@ fn claims_equal_the_batches_of_the_locator_by_hand() {
     for batch in sites.chunks(CLAIM_BATCH) {
         by_hand.extend(
             locator
-                .owner_claims_many(&mut cache, &mut cfg, batch)
-                .unwrap(),
+                .claims_many(&mut cache, &mut cfg, batch)
+                .unwrap()
+                .into_iter()
+                .map(|claim| claim.owner),
         );
     }
     assert_eq!(owners.claims, by_hand);
@@ -232,21 +255,24 @@ fn the_first_refusal_stops_the_batches_whatever_the_order() {
     for (at, claim) in ordered.claims.iter().enumerate() {
         if at < position {
             assert!(
-                !matches!(claim, OwnerClaim::NotAnalyzed(_)),
+                !matches!(claim, OwnerClaim::NotAnalyzed { .. }),
                 "{at} {claim:?}"
             );
         }
         if at >= batch_end {
             match claim {
-                OwnerClaim::NotAnalyzed(stop) => assert_eq!(*stop, cause),
+                OwnerClaim::NotAnalyzed {
+                    cause: stop,
+                    covered_by: None,
+                } => assert_eq!(*stop, cause),
                 OwnerClaim::NotCode(_) => assert_eq!(sites[at], va(DATA_RVA)),
                 other => panic!("{at} {other:?}"),
             }
         }
     }
-    assert!(ordered.attribution.verified > 0);
-    assert!(ordered.attribution.not_analyzed > 0);
-    assert_eq!(ordered.attribution.not_code, 1);
+    assert!(ordered.attribution.owners.reached > 0);
+    assert!(ordered.attribution.owners.not_analyzed > 0);
+    assert_eq!(ordered.attribution.owners.not_code, 1);
     let mixed = shuffled(&sites);
     let other = run(&mixed);
     assert_eq!(other.attribution, ordered.attribution);
@@ -271,6 +297,7 @@ fn a_batch_refused_by_the_parent_memory_is_not_analyzed() {
     // the batch do not.
     let caller =
         (sites.len() * (2 * size_of::<OwnerClaim>() + size_of::<u32>() + size_of::<Va>())) as u64;
+    assert!(size_of::<AddressClaim>() > size_of::<OwnerClaim>());
     let limits = Limits {
         memory_bytes: prepared + caller + 16,
         ..Limits::default()
@@ -291,7 +318,7 @@ fn a_batch_refused_by_the_parent_memory_is_not_analyzed() {
         claims
             .claims
             .iter()
-            .all(|claim| *claim == OwnerClaim::NotAnalyzed(cause))
+            .all(|claim| *claim == AddressClaim::not_analyzed(cause).owner)
     );
     // Without room for its own claims, the query fails before any flow.
     let limits = Limits {
@@ -309,32 +336,89 @@ fn a_batch_refused_by_the_parent_memory_is_not_analyzed() {
 }
 
 #[test]
-fn site_claims_count_dropped_and_confirmed_sites_as_facts() {
+fn claims_count_both_axes_by_level() {
     let data = image();
     let mut budget = Budget::default();
     let view = PeView::parse(&data, &mut budget).unwrap();
     let mut analysis = Analysis::new(&view, &mut budget);
-    // The `push ebp` starts an instruction, its next byte lies inside
-    // `mov ebp, esp`, and the pointer in the data section is not code.
+    // The `mov ebp, esp` of the first start is an instruction, its next
+    // byte lies inside it, and the pointer in the data section is not code.
+    // The first start has no start before it, so it is exclusive.
     let vas = [va(FIRST + 1), va(FIRST + 2), va(DATA_RVA)];
-    let claims = analysis.site_claims(&vas).unwrap();
+    let claims = analysis.claims(&vas).unwrap();
     assert!(matches!(
-        claims.claims[0],
+        claims.claims[0].site,
         SiteClaim::Confirmed { len: 2, .. }
     ));
-    assert!(claims.claims[1].is_omitted());
-    assert!(matches!(claims.claims[2], SiteClaim::NotCode(_)));
-    assert_eq!(claims.attribution.verified, 2);
-    assert_eq!(claims.attribution.not_code, 1);
+    assert!(claims.claims[1].site.is_omitted());
+    assert!(matches!(claims.claims[2].site, SiteClaim::NotCode(_)));
+    assert_eq!(
+        claims.attribution.sites,
+        SiteCounts {
+            confirmed: 1,
+            omitted: 1,
+            not_code: 1,
+            ..SiteCounts::default()
+        }
+    );
+    assert_eq!(
+        claims.attribution.owners,
+        OwnerCounts {
+            exclusive: 2,
+            not_code: 1,
+            ..OwnerCounts::default()
+        }
+    );
+}
+
+/// The session hands out location queries without the raw Locator, and
+/// the commands never read the raw owner or instruction answers.
+#[test]
+fn location_queries_go_through_the_session_and_commands_through_the_claims() {
+    let data = image();
+    let mut budget = Budget::default();
+    let view = PeView::parse(&data, &mut budget).unwrap();
+    let mut analysis = Analysis::new(&view, &mut budget);
+    assert!(analysis.place(va(FIRST)).unwrap().is_backed_code());
+    assert!(!analysis.place(va(DATA_RVA)).unwrap().is_backed_code());
+    assert!(analysis.exports_around(va(FIRST)).unwrap().prev.is_none());
+    let mut symbols = 0;
+    analysis.symbols_at(va(FIRST), |_| symbols += 1).unwrap();
+    assert_eq!(symbols, 1);
+    assert!(analysis.call_target_name(va(FIRST)).unwrap().is_none());
+    assert!(analysis.session_stats().is_none());
+    let commands = include_str!("../src/commands.rs");
+    for raw in [
+        "Owner::",
+        "DecodedAt::",
+        "owner_of",
+        "decoded_at",
+        "with_locator",
+        "Locator::",
+    ] {
+        assert!(!commands.contains(raw), "commands.rs uses {raw}");
+    }
 }
 
 #[test]
 fn the_summary_never_reads_an_interrupted_enumeration_as_complete() {
     let attribution = Attribution {
-        verified: 12,
-        heuristic: 3,
-        not_analyzed: 40,
-        not_code: 0,
+        owners: OwnerCounts {
+            exclusive: 2,
+            reached: 10,
+            conflict: 1,
+            probable: 1,
+            not_recovered: 1,
+            not_analyzed: 40,
+            not_code: 0,
+        },
+        sites: SiteCounts {
+            confirmed: 11,
+            omitted: 1,
+            unverified: 3,
+            not_analyzed: 40,
+            not_code: 0,
+        },
         first_refusal: Some(Refusal {
             site: Va(0x0040_1234),
             cause: Exhaustion::Cfg(CfgResource::Redecode),
@@ -343,11 +427,23 @@ fn the_summary_never_reads_an_interrupted_enumeration_as_complete() {
     let complete = WorkSummary {
         enumeration: Enumeration::Complete { sites: 55 },
         attribution,
+        sites: false,
     };
     assert_eq!(
         complete.to_string(),
-        "bpl-xref: attribution: 12 verified, 3 heuristic, 40 not analyzed \
-         (budget Redecode, first at site 0x00401234)"
+        "bpl-xref: owners: 2 exclusive, 10 reached but not proven exclusive, 1 in conflict, \
+         1 probable, 1 not recovered, 40 not analyzed (budget Redecode, first at site 0x00401234)"
+    );
+    let with_sites = WorkSummary {
+        sites: true,
+        ..complete
+    };
+    assert_eq!(
+        with_sites.to_string(),
+        "bpl-xref: owners: 2 exclusive, 10 reached but not proven exclusive, 1 in conflict, \
+         1 probable, 1 not recovered, 40 not analyzed (budget Redecode, first at site 0x00401234)\n\
+         bpl-xref: sites: 11 confirmed, 1 inside another instruction, 3 unverified, \
+         40 not analyzed"
     );
     let interrupted = WorkSummary {
         enumeration: Enumeration::Interrupted {
@@ -357,17 +453,27 @@ fn the_summary_never_reads_an_interrupted_enumeration_as_complete() {
         },
         attribution: Attribution {
             first_refusal: None,
-            not_analyzed: 0,
-            not_code: 2,
-            ..attribution
+            owners: OwnerCounts {
+                not_analyzed: 0,
+                not_code: 2,
+                ..attribution.owners
+            },
+            sites: SiteCounts {
+                not_analyzed: 0,
+                not_code: 2,
+                ..attribution.sites
+            },
         },
+        sites: true,
     };
     assert_eq!(
         interrupted.to_string(),
         "bpl-xref: enumeration: incomplete, the scan stopped after 0x00410000 \
          (budget ParentWork), 55 sites found and more may exist\n\
-         bpl-xref: attribution: 12 verified, 3 heuristic, 0 not analyzed, \
-         2 outside code, of the sites found"
+         bpl-xref: owners: 2 exclusive, 10 reached but not proven exclusive, 1 in conflict, \
+         1 probable, 1 not recovered, 0 not analyzed, 2 outside code, of the sites found\n\
+         bpl-xref: sites: 11 confirmed, 1 inside another instruction, 3 unverified, \
+         0 not analyzed, 2 outside code, of the sites found"
     );
     let refused = WorkSummary {
         enumeration: Enumeration::Interrupted {
@@ -376,12 +482,14 @@ fn the_summary_never_reads_an_interrupted_enumeration_as_complete() {
             cause: Exhaustion::Cfg(CfgResource::ParentWork),
         },
         attribution: Attribution::default(),
+        sites: false,
     };
     assert_eq!(
         refused.to_string(),
         "bpl-xref: enumeration: incomplete, the scan stopped before its first address \
          (budget ParentWork), 0 sites found and more may exist\n\
-         bpl-xref: attribution: 0 verified, 0 heuristic, 0 not analyzed, of the sites found"
+         bpl-xref: owners: 0 exclusive, 0 reached but not proven exclusive, 0 in conflict, \
+         0 probable, 0 not recovered, 0 not analyzed, of the sites found"
     );
 }
 
@@ -393,7 +501,7 @@ fn an_empty_query_builds_and_charges_nothing() {
     let before = budget.used();
     let mut analysis = Analysis::new(&view, &mut budget);
     let owners = analysis.owner_claims(&[]).unwrap();
-    let sites = analysis.site_claims(&[]).unwrap();
+    let sites = analysis.claims(&[]).unwrap();
     assert!(owners.claims.is_empty() && sites.claims.is_empty());
     assert_eq!(owners.attribution, Attribution::default());
     assert_eq!(sites.attribution, Attribution::default());
@@ -432,7 +540,7 @@ fn the_passes_over_the_addresses_are_charged_before_any_flow() {
     let (exact, opened) = run(prelude);
     let attribution = exact.unwrap();
     assert!(opened);
-    assert_eq!(attribution.not_analyzed, n);
+    assert_eq!(attribution.owners.not_analyzed, n);
 }
 
 /// Session limits where only `session_work` or only `redecode_work` is
@@ -477,14 +585,15 @@ fn the_session_work_and_the_redecode_quota_stop_the_batches_alone() {
         let cause = Exhaustion::Cfg(resource);
         let refusal = claims.attribution.first_refusal.expect("a refusal");
         assert_eq!(refusal.cause, cause);
-        assert!(claims.attribution.verified > 0);
+        let owners = claims.attribution.owners;
+        assert!(owners.exclusive + owners.reached > 0, "{owners:?}");
         let position = sites().iter().position(|&at| at == refusal.site).unwrap();
         let batch_end = (position / CLAIM_BATCH + 1) * CLAIM_BATCH;
         assert!(batch_end < sites().len());
         assert!(
             claims.claims[batch_end..]
                 .iter()
-                .all(|claim| *claim == OwnerClaim::NotAnalyzed(cause))
+                .all(|claim| *claim == AddressClaim::not_analyzed(cause).owner)
         );
     }
 }
@@ -504,7 +613,7 @@ fn unasked_batches_without_parent_work_are_not_analyzed_by_it() {
     let unasked = (sites().len() - batch_end) as u64;
     let (claims, _) = claims_under(limits, Some(used - unasked));
     assert_eq!(claims.attribution.first_refusal, Some(refusal));
-    let parent = OwnerClaim::NotAnalyzed(Exhaustion::Cfg(CfgResource::ParentWork));
+    let parent = AddressClaim::not_analyzed(Exhaustion::Cfg(CfgResource::ParentWork)).owner;
     assert!(
         claims.claims[batch_end..]
             .iter()

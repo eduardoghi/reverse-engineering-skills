@@ -6,24 +6,31 @@
 //! or the CFG session. The image itself is borrowed, since every index
 //! borrows its bytes.
 //!
-//! Claims about many addresses go through [`Analysis::owner_claims`] and
-//! [`Analysis::site_claims`], which apply the work policy of whole-binary
-//! consumers. The addresses are deduplicated and sorted, asked in batches of
-//! [`CLAIM_BATCH`] in ascending order in one CFG session and one flow cache,
-//! and the first batch with an address that a quota stopped is the last one
-//! asked. Its answers are kept. Every later address is answered from its
-//! place alone, `NotCode` outside file-backed code and `NotAnalyzed` with
-//! the quota that stopped the batches otherwise. A batch that the parent
-//! budget refuses is treated the same way, from its first address. So the
-//! claims depend on the set of addresses, the budget and the batch size,
-//! never on their order or repetition.
+//! Claims about many addresses go through [`Analysis::claims`],
+//! [`Analysis::owner_claims`] and [`Analysis::branch_claims`], which apply the
+//! work policy of whole-binary consumers. The queries are deduplicated and
+//! sorted, asked in batches of [`CLAIM_BATCH`] in ascending order in one CFG
+//! session and one flow cache, and the first batch with a query that a quota
+//! refused, alone or through one of its candidates, is the last one asked.
+//! Its answers are kept, with the evidence they had before the refusal.
+//! Every later query is answered from its place alone, `NotCode` outside
+//! file-backed code and `NotAnalyzed` with the quota that stopped the batches
+//! otherwise. A batch that the parent budget refuses is treated the same way,
+//! from its first query. So the claims depend on the set of queries, the
+//! budget and the batch size, never on their order or repetition.
+//!
+//! The session hands out claims and the location queries that state nothing
+//! about owners or instructions ([`Analysis::place`],
+//! [`Analysis::exports_around`], [`Analysis::symbols_at`],
+//! [`Analysis::call_target_name`]), never the raw answers of the Locator, so
+//! every consumer goes through the policy of [`crate::claim`].
 
 use std::fmt;
 
 use crate::cfg::{CacheStats, CfgBudget, CfgError, CfgLimits, CfgResource, CfgStats, FlowCache};
-use crate::claim::{OwnerClaim, SiteClaim};
+use crate::claim::{AddressClaim, OwnerClaim, SiteClaim};
 use crate::code_index::CodeIndex;
-use crate::locate::{Exhaustion, Locator, LocatorTables, Place};
+use crate::locate::{Exhaustion, ExportNeighbors, Locator, LocatorTables, Place, Symbol};
 use crate::strings::{StringCatalog, catalog};
 use crate::symbols::{ExportTable, ImportTable};
 use crate::xref::ReferenceIndex;
@@ -305,7 +312,7 @@ impl<'a, 'p> Analysis<'a, 'p> {
     /// Runs `query` with the Locator, the flow cache and the CFG session,
     /// building what is missing first. Every flow query of the session goes
     /// through it, so all of them share one cache with `FlowOptions::LOCATE`.
-    pub fn with_locator<R>(
+    pub(crate) fn with_locator<R>(
         &mut self,
         query: impl FnOnce(&Locator<'_>, &mut FlowCache, &mut CfgBudget<'p>) -> R,
     ) -> Result<R, Error> {
@@ -324,112 +331,189 @@ impl<'a, 'p> Analysis<'a, 'p> {
         Ok(query(&locator, cache, cfg))
     }
 
+    /// The Locator over the prepared indexes, borrowing only them.
+    fn locator(&self) -> Result<Locator<'_>, Error> {
+        Locator::from_tables(
+            self.image,
+            self.imports.as_ref().unwrap(),
+            self.classes.as_ref().unwrap(),
+            self.code_index.as_ref().unwrap(),
+            self.tables.as_ref().unwrap(),
+        )
+    }
+
+    /// Where `va` lies in the image, without building any flow.
+    pub fn place(&mut self, va: Va) -> Result<Place, Error> {
+        self.prepare_locator()?;
+        Ok(self.locator()?.place(va))
+    }
+
+    /// Nearest exports around `va` that may name code.
+    pub fn exports_around(&mut self, va: Va) -> Result<ExportNeighbors<'_>, Error> {
+        self.prepare_locator()?;
+        let locator = self.locator()?;
+        Ok(locator.exports_around(va))
+    }
+
+    /// Visits every symbol that sits exactly at `va`, charged to the parent.
+    pub fn symbols_at(&mut self, va: Va, visit: impl FnMut(Symbol<'_>)) -> Result<(), Error> {
+        self.prepare_locator()?;
+        let locator = Locator::from_tables(
+            self.image,
+            self.imports.as_ref().unwrap(),
+            self.classes.as_ref().unwrap(),
+            self.code_index.as_ref().unwrap(),
+            self.tables.as_ref().unwrap(),
+        )?;
+        locator.symbols_at(va, self.funds.budget(), visit)
+    }
+
+    /// Name of a call or jump target, charged to the parent.
+    pub fn call_target_name(&mut self, target: Va) -> Result<Option<Symbol<'_>>, Error> {
+        self.prepare_locator()?;
+        let locator = Locator::from_tables(
+            self.image,
+            self.imports.as_ref().unwrap(),
+            self.classes.as_ref().unwrap(),
+            self.code_index.as_ref().unwrap(),
+            self.tables.as_ref().unwrap(),
+        )?;
+        locator.call_target_name(target, self.funds.budget())
+    }
+
+    /// Claims of `vas` on both axes, in the same order, under the batch
+    /// policy of the session.
+    pub fn claims(&mut self, vas: &[Va]) -> Result<Claims<AddressClaim>, AnalysisError> {
+        self.run(vas, |&va| va, |_, claim| claim, |claim| claim)
+    }
+
     /// Owner claims of `vas`, in the same order, under the batch policy of
-    /// the session.
+    /// the session. Each claim is the owner axis of [`Analysis::claims`],
+    /// kept alone so that a query of many addresses pays for less memory.
     pub fn owner_claims(&mut self, vas: &[Va]) -> Result<Claims<OwnerClaim>, AnalysisError> {
-        self.claims(vas, |locator, cache, cfg, batch| {
-            locator.owner_claims_many(cache, cfg, batch)
-        })
+        self.run(vas, |&va| va, |_, claim| claim, |claim| claim.owner)
     }
 
-    /// Site claims of `vas`, in the same order, under the batch policy of
-    /// the session.
-    pub fn site_claims(&mut self, vas: &[Va]) -> Result<Claims<SiteClaim>, AnalysisError> {
-        self.claims(vas, |locator, cache, cfg, batch| {
-            locator.site_claims_many(cache, cfg, batch)
-        })
-    }
-
-    fn claims<T: Claim>(
+    /// Claims of sites found by a branch scan, in the same order, with the
+    /// branch target of a site that only a stub confirms checked against the
+    /// target that the scan read ([`AddressClaim::expect_branch`]).
+    pub fn branch_claims(
         &mut self,
-        vas: &[Va],
-        ask: impl Fn(
-            &Locator<'_>,
-            &mut FlowCache,
-            &mut CfgBudget<'p>,
-            &[Va],
-        ) -> Result<Vec<T>, CfgError>,
+        sites: &[BranchSite],
+    ) -> Result<Claims<AddressClaim>, AnalysisError> {
+        self.run(
+            sites,
+            |site| site.site,
+            |site, claim| claim.expect_branch(site.target),
+            |claim| claim,
+        )
+    }
+
+    fn run<K: Copy + Ord, T: Copy>(
+        &mut self,
+        keys: &[K],
+        address: impl Fn(&K) -> Va,
+        check: impl Fn(&K, AddressClaim) -> AddressClaim,
+        project: impl Fn(AddressClaim) -> T,
     ) -> Result<Claims<T>, AnalysisError> {
         // Nothing to place, so nothing is built.
-        if vas.is_empty() {
+        if keys.is_empty() {
             return Ok(Claims {
                 claims: Vec::new(),
                 attribution: Attribution::default(),
             });
         }
         self.prepare_locator()?;
-        // The claims, the order and the distinct addresses belong to the
+        // The claims, the order and the distinct queries belong to the
         // caller and are charged before any flow.
         let budget = self.funds.budget();
         let mut order: Vec<u32> = Vec::new();
-        budget.allocate(&mut order, vas.len())?;
-        // Once to sort, once to map each address back by binary search, and
+        budget.allocate(&mut order, keys.len())?;
+        // Once to sort, once to map each query back by binary search, and
         // the linear passes that fill the order, count and list the distinct
-        // addresses and count their claims.
-        budget.sort(vas.len())?;
-        budget.sort(vas.len())?;
-        budget.work((vas.len() as u64).saturating_mul(LINEAR_PASSES))?;
-        order.extend(0..u32::try_from(vas.len()).map_err(|_| Error::Limit("addresses"))?);
-        order.sort_unstable_by_key(|&at| vas[at as usize]);
+        // queries and count their claims.
+        budget.sort(keys.len())?;
+        budget.sort(keys.len())?;
+        budget.work((keys.len() as u64).saturating_mul(LINEAR_PASSES))?;
+        order.extend(0..u32::try_from(keys.len()).map_err(|_| Error::Limit("addresses"))?);
+        order.sort_unstable_by_key(|&at| keys[at as usize]);
         let distinct = usize::from(!order.is_empty())
             + order
                 .windows(2)
-                .filter(|pair| vas[pair[0] as usize] != vas[pair[1] as usize])
+                .filter(|pair| keys[pair[0] as usize] != keys[pair[1] as usize])
                 .count();
-        let mut sites: Vec<Va> = Vec::new();
+        let mut sites: Vec<K> = Vec::new();
         budget.allocate(&mut sites, distinct)?;
         let mut per_site: Vec<T> = Vec::new();
         budget.allocate(&mut per_site, distinct)?;
         let mut claims: Vec<T> = Vec::new();
-        budget.allocate(&mut claims, vas.len())?;
+        budget.allocate(&mut claims, keys.len())?;
         for &at in &order {
-            let va = vas[at as usize];
-            if sites.last() != Some(&va) {
-                sites.push(va);
+            let key = keys[at as usize];
+            if sites.last() != Some(&key) {
+                sites.push(key);
             }
         }
         drop(order);
 
+        let mut attribution = Attribution::default();
         let mut stop: Option<Refusal> = None;
+        let mut vas = [Va(0); CLAIM_BATCH];
         for batch in sites.chunks(CLAIM_BATCH) {
-            if let Some(refusal) = stop {
-                self.unasked(batch, refusal.cause, &mut per_site)?;
-                continue;
+            for (slot, key) in vas.iter_mut().zip(batch) {
+                *slot = address(key);
             }
-            let answers =
-                self.with_locator(|locator, cache, cfg| ask(locator, cache, cfg, batch))?;
-            match answers {
-                Ok(answers) => {
-                    stop = batch.iter().zip(&answers).find_map(|(&site, claim)| {
-                        claim.exhaustion().map(|cause| Refusal { site, cause })
-                    });
-                    per_site.extend(answers);
+            let vas = &vas[..batch.len()];
+            // The answers of an asked batch, or whether the parent paid for
+            // placing a batch that is not asked and the quota of its claims.
+            let mut refused = stop.map(|refusal| refusal.cause);
+            let mut answers = Vec::new();
+            if refused.is_none() {
+                let asked =
+                    self.with_locator(|locator, cache, cfg| locator.claims_many(cache, cfg, vas))?;
+                match asked {
+                    Ok(asked) => answers = asked,
+                    Err(CfgError::Exhausted(resource)) => {
+                        let cause = Exhaustion::Cfg(resource);
+                        stop = Some(Refusal {
+                            site: vas[0],
+                            cause,
+                        });
+                        refused = Some(cause);
+                    }
+                    Err(error) => return Err(AnalysisError::Flow(error)),
                 }
-                Err(CfgError::Exhausted(resource)) => {
-                    let cause = Exhaustion::Cfg(resource);
+            }
+            let unasked = refused.map(|cause| self.unasked(vas.len(), cause));
+            let locator = self.locator()?;
+            for (at, key) in batch.iter().enumerate() {
+                let claim = match unasked {
+                    None => answers[at],
+                    Some((placed, cause)) => {
+                        let place = locator.place(vas[at]);
+                        if placed && !place.is_backed_code() {
+                            AddressClaim::not_code(place)
+                        } else {
+                            AddressClaim::not_analyzed(cause)
+                        }
+                    }
+                };
+                let claim = check(key, claim);
+                if stop.is_none()
+                    && let Some(cause) = claim.refusal
+                {
                     stop = Some(Refusal {
-                        site: batch[0],
+                        site: address(key),
                         cause,
                     });
-                    self.unasked(batch, cause, &mut per_site)?;
                 }
-                Err(error) => return Err(AnalysisError::Flow(error)),
+                attribution.count(&claim);
+                per_site.push(project(claim));
             }
         }
-        let mut attribution = Attribution {
-            first_refusal: stop,
-            ..Attribution::default()
-        };
-        for claim in &per_site {
-            match claim.class() {
-                Class::Fact => attribution.verified += 1,
-                Class::Heuristic => attribution.heuristic += 1,
-                Class::NotAnalyzed => attribution.not_analyzed += 1,
-                Class::NotCode => attribution.not_code += 1,
-            }
-        }
-        for &va in vas {
-            let at = sites.partition_point(|&site| site < va);
+        attribution.first_refusal = stop;
+        for key in keys {
+            let at = sites.partition_point(|site| site < key);
             claims.push(per_site[at]);
         }
         Ok(Claims {
@@ -438,38 +522,24 @@ impl<'a, 'p> Analysis<'a, 'p> {
         })
     }
 
-    /// Answers the addresses of a batch that is not asked, from their place
-    /// alone, at one unit of parent work each. Without that work every one
-    /// is `NotAnalyzed`.
-    fn unasked<T: Claim>(
-        &mut self,
-        batch: &[Va],
-        cause: Exhaustion,
-        out: &mut Vec<T>,
-    ) -> Result<(), Error> {
-        let placed = self.funds.budget().work(batch.len() as u64).is_ok();
-        let locator = Locator::from_tables(
-            self.image,
-            self.imports.as_ref().unwrap(),
-            self.classes.as_ref().unwrap(),
-            self.code_index.as_ref().unwrap(),
-            self.tables.as_ref().unwrap(),
-        )?;
-        let cause = if placed {
-            cause
+    /// Charges the placement of the `len` addresses of a batch that is not
+    /// asked, at one unit of parent work each, and the quota they are
+    /// answered with. Placed, each one is answered from its place alone.
+    /// Without that work every one is `NotAnalyzed` by it.
+    fn unasked(&mut self, len: usize, cause: Exhaustion) -> (bool, Exhaustion) {
+        if self.funds.budget().work(len as u64).is_ok() {
+            (true, cause)
         } else {
-            Exhaustion::Cfg(CfgResource::ParentWork)
-        };
-        out.extend(batch.iter().map(|&va| {
-            let place = locator.place(va);
-            if placed && !place.is_backed_code() {
-                T::not_code(place)
-            } else {
-                T::not_analyzed(cause)
-            }
-        }));
-        Ok(())
+            (false, Exhaustion::Cfg(CfgResource::ParentWork))
+        }
     }
+}
+
+/// A site found by a branch scan and the target that the scan read there.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct BranchSite {
+    pub site: Va,
+    pub target: Va,
 }
 
 /// Claims of a query, in the order of its addresses, and the attribution
@@ -488,15 +558,61 @@ pub struct Refusal {
     pub cause: Exhaustion,
 }
 
-/// Counts of the claims of the distinct addresses of a query. `verified`
-/// counts verified owners, and confirmed or dropped sites.
+/// Owner claims of the distinct queries, by level.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct Attribution {
-    pub verified: u64,
-    pub heuristic: u64,
+pub struct OwnerCounts {
+    pub exclusive: u64,
+    pub reached: u64,
+    pub conflict: u64,
+    pub probable: u64,
+    pub not_recovered: u64,
     pub not_analyzed: u64,
     pub not_code: u64,
+}
+
+/// Site claims of the distinct queries, by level. `omitted` counts the
+/// sites proven inside another instruction or table.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct SiteCounts {
+    pub confirmed: u64,
+    pub omitted: u64,
+    pub unverified: u64,
+    pub not_analyzed: u64,
+    pub not_code: u64,
+}
+
+/// Counts of the claims of the distinct queries on both axes, and the first
+/// refusal.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Attribution {
+    pub owners: OwnerCounts,
+    pub sites: SiteCounts,
     pub first_refusal: Option<Refusal>,
+}
+
+impl Attribution {
+    fn count(&mut self, claim: &AddressClaim) {
+        let owners = &mut self.owners;
+        *match claim.owner {
+            OwnerClaim::Exclusive { .. } => &mut owners.exclusive,
+            OwnerClaim::Reached { .. } => &mut owners.reached,
+            OwnerClaim::Conflict { .. } => &mut owners.conflict,
+            OwnerClaim::Probable { .. } => &mut owners.probable,
+            OwnerClaim::NotRecovered { .. } => &mut owners.not_recovered,
+            OwnerClaim::NotAnalyzed { .. } => &mut owners.not_analyzed,
+            OwnerClaim::NotCode(_) => &mut owners.not_code,
+        } += 1;
+        let sites = &mut self.sites;
+        *match claim.site {
+            SiteClaim::Confirmed { .. } => &mut sites.confirmed,
+            SiteClaim::InsideInstruction { .. } | SiteClaim::InsideData { .. } => {
+                &mut sites.omitted
+            }
+            SiteClaim::Unverified(_) => &mut sites.unverified,
+            SiteClaim::NotAnalyzed { .. } => &mut sites.not_analyzed,
+            SiteClaim::NotCode(_) => &mut sites.not_code,
+        } += 1;
+    }
 }
 
 /// How the enumeration of the sites of a command ended, before any of them
@@ -519,11 +635,13 @@ pub enum Enumeration {
 /// Work summary of one command over many sites, for stderr. Exhaustion while
 /// the sites are enumerated and exhaustion while they are attributed are
 /// reported apart, and an interrupted enumeration never reads as a complete
-/// one.
+/// one. The owner line is always written, the site line only when `sites`
+/// is set, for a command that confirms or drops scan candidates.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct WorkSummary {
     pub enumeration: Enumeration,
     pub attribution: Attribution,
+    pub sites: bool,
 }
 
 fn exhaustion_name(cause: Exhaustion) -> String {
@@ -536,6 +654,7 @@ fn exhaustion_name(cause: Exhaustion) -> String {
 impl fmt::Display for WorkSummary {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let attribution = &self.attribution;
+        let interrupted = matches!(self.enumeration, Enumeration::Interrupted { .. });
         if let Enumeration::Interrupted {
             sites,
             reached,
@@ -552,14 +671,27 @@ impl fmt::Display for WorkSummary {
                 exhaustion_name(cause)
             )?;
         }
+        let tail = |f: &mut fmt::Formatter<'_>, not_code: u64| {
+            if not_code > 0 {
+                write!(f, ", {not_code} outside code")?;
+            }
+            if interrupted {
+                f.write_str(", of the sites found")?;
+            }
+            Ok(())
+        };
+        let owners = &attribution.owners;
         write!(
             f,
-            "bpl-xref: attribution: {} verified, {} heuristic, {} not analyzed",
-            attribution.verified, attribution.heuristic, attribution.not_analyzed
+            "bpl-xref: owners: {} exclusive, {} reached but not proven exclusive, {} in conflict, \
+             {} probable, {} not recovered, {} not analyzed",
+            owners.exclusive,
+            owners.reached,
+            owners.conflict,
+            owners.probable,
+            owners.not_recovered,
+            owners.not_analyzed
         )?;
-        if attribution.not_code > 0 {
-            write!(f, ", {} outside code", attribution.not_code)?;
-        }
         if let Some(refusal) = attribution.first_refusal {
             write!(
                 f,
@@ -568,79 +700,17 @@ impl fmt::Display for WorkSummary {
                 refusal.site.0
             )?;
         }
-        if matches!(self.enumeration, Enumeration::Interrupted { .. }) {
-            f.write_str(", of the sites found")?;
+        tail(f, owners.not_code)?;
+        if self.sites {
+            let sites = &attribution.sites;
+            write!(
+                f,
+                "\nbpl-xref: sites: {} confirmed, {} inside another instruction, {} unverified, \
+                 {} not analyzed",
+                sites.confirmed, sites.omitted, sites.unverified, sites.not_analyzed
+            )?;
+            tail(f, sites.not_code)?;
         }
         Ok(())
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Class {
-    Fact,
-    Heuristic,
-    NotAnalyzed,
-    NotCode,
-}
-
-/// A claim that the batch policy can produce and count.
-trait Claim: Copy {
-    fn class(&self) -> Class;
-    fn exhaustion(&self) -> Option<Exhaustion>;
-    fn not_analyzed(cause: Exhaustion) -> Self;
-    fn not_code(place: Place) -> Self;
-}
-
-impl Claim for OwnerClaim {
-    fn class(&self) -> Class {
-        match self {
-            OwnerClaim::Verified { .. } => Class::Fact,
-            OwnerClaim::Heuristic { .. } => Class::Heuristic,
-            OwnerClaim::NotAnalyzed(_) => Class::NotAnalyzed,
-            OwnerClaim::NotCode(_) => Class::NotCode,
-        }
-    }
-
-    fn exhaustion(&self) -> Option<Exhaustion> {
-        match self {
-            OwnerClaim::NotAnalyzed(cause) => Some(*cause),
-            _ => None,
-        }
-    }
-
-    fn not_analyzed(cause: Exhaustion) -> Self {
-        OwnerClaim::NotAnalyzed(cause)
-    }
-
-    fn not_code(place: Place) -> Self {
-        OwnerClaim::NotCode(place)
-    }
-}
-
-impl Claim for SiteClaim {
-    fn class(&self) -> Class {
-        match self {
-            SiteClaim::Confirmed { .. }
-            | SiteClaim::InsideInstruction { .. }
-            | SiteClaim::InsideData { .. } => Class::Fact,
-            SiteClaim::Unverified { .. } => Class::Heuristic,
-            SiteClaim::NotAnalyzed(_) => Class::NotAnalyzed,
-            SiteClaim::NotCode(_) => Class::NotCode,
-        }
-    }
-
-    fn exhaustion(&self) -> Option<Exhaustion> {
-        match self {
-            SiteClaim::NotAnalyzed(cause) => Some(*cause),
-            _ => None,
-        }
-    }
-
-    fn not_analyzed(cause: Exhaustion) -> Self {
-        SiteClaim::NotAnalyzed(cause)
-    }
-
-    fn not_code(place: Place) -> Self {
-        SiteClaim::NotCode(place)
     }
 }

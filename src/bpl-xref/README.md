@@ -1095,45 +1095,91 @@ work, so a session builds that part once.
 
 ### Claims
 
-`claim::OwnerClaim` and `claim::SiteClaim` are what a command may present
-about an address, and the `claim` module is the only place that decides when
-an answer of the Locator becomes a fact. `Locator::owner_claims_many` and
-`Locator::site_claims_many` answer them in batches, like `owner_of_many` and
-`decoded_at_many`, from the same planned candidates.
+`claim::AddressClaim` is what a command may present about an address, and the
+`claim` module is the only place that decides what the evidence of the
+Locator allows. `Locator::claims_many` answers it in batches, like
+`owner_of_many` and `decoded_at_many`, from the same planned candidates. A
+claim has two independent axes. `SiteClaim` says whether an instruction
+starts at the address, `OwnerClaim` which start holds it and how strongly
+that start is the function. A positive answer on one axis never waits for
+the other, and not proving that an owner is exclusive never erases the
+evidence that it reaches the address.
 
-An owner is `Verified` only when the Locator verified it, its flow is
-`Complete` with an `Exact` overlap resolution, and every competing candidate
-was settled without covering the address. The competitors are the other
-examined candidates whose start evidence is at least as strong. A competitor
-that also covers the address makes the claim heuristic with
-`ConflictingCandidates`, whatever the reliability of its flow, since its flow
-reaching the address proves reachability, not which start is the function. A
-competitor is settled only when its flow followed every path it took, so not
-reaching the address excludes it. A quota of its own, the greedy fallback,
-cache thrash, a failure other than an invalid start, or a path left open (an
-unresolved jump with an unknown target, a branch into another instruction or
-a rejected overlap, an unsettled structure, `claim::opens`) leaves it
-unsettled, and the claim is heuristic with `UnsettledCompetitor`. Only a tail
-jump to another function, a far branch, a target outside file-backed code or
-outside the image and an invalid instruction end a path, and an unresolved
-call, which returns to the next instruction, leaves none open. When the window of `MAX_CANDIDATES` starts
-left another start of the section out within the span, the flow of that start
-could reach the address and no cheap check rules it out, so the claim is
-heuristic with `SearchWindow`, whatever the examined candidates say and
-whatever the strength of the start left out. Since the span is
-`FlowOptions::LOCATE.max_span` (256 KiB), only an address with at most
-`MAX_CANDIDATES` index starts of its section before it within the span can be
-verified. Every other answer keeps its state, `PartialFlow` or `GreedyFlow`
-for an owner that only such flows reach, `ConflictingCandidates` for
-`Ambiguous`, `NoCoverage` with the nearest start, `NotAnalyzed` for a quota
-and `NotCode` for a place.
+Only an exact flow gives positive evidence. It is `Complete`, with an
+`Exact` overlap resolution, reliable for the Locator, and with every path it took
+followed. A flow stopped by a quota of its own or by recovery rounds, a flow
+of the greedy fallback, a failed flow, a flow with a structural conflict or an
+invalid instruction, and a flow with a path left open (an unresolved jump
+with an unknown target, a branch into another instruction or a rejected
+overlap, an unsettled structure, `claim::opens`) are weak. A weak flow never
+reaches an owner, confirms a site or drops one, but it counts against a claim.
+Only a tail jump to another function, a far branch, a target outside
+file-backed code or outside the image and an invalid instruction end a path,
+and an unresolved call, which returns to the next instruction, leaves none
+open.
 
-A site found by a byte scan is `Confirmed` or dropped (`InsideInstruction`,
-`InsideData`) only from a `Complete`, `Exact` flow with every other examined
-candidate settled, whatever its strength, since any flow can disagree about
-the instruction at the site, and with no start left out of the window. Every
-other site stays `Unverified` with its reason, so a candidate that no flow
-recovers is kept and marked rather than dropped or stated.
+What every examined candidate says about the address is gathered first and
+decided together. A candidate holds the address in a block, in table data it
+recognized, or in the stub of an exception frame it recognized. A stub is
+structural evidence, not reach, since the flow pushes the stub start as a handler
+address and does not decode the stub. The owner of an address in the stub
+is linked to the frame (`Link::FrameStub`, against `Link::Flow` for an
+address that a block or table of the flow holds). At the stub start, the
+Locator decodes the first instruction under the re-decode quota, and the site
+is confirmed (`SiteProof::FrameStub`, against `SiteProof::Flow`) only when
+an exact flow recognized the frame and a direct near `jmp` or `call` decodes
+there. `Analysis::branch_claims` also checks its target against the one that
+a branch scan read (`AddressClaim::expect_branch`). No other address of a
+stub is confirmed by it.
+
+Owner levels. `Exclusive` when the strongest start whose exact flow holds the
+address has no examined competitor of at least its strength that holds the
+address, was stopped by a quota or is unsettled, and the window left no start
+out. `Reached` when the start holds the address with exact evidence but
+exclusivity is unknown, with the first `Gap` (a competitor not analyzed, an
+unsettled competitor, the window, or a stronger start that holds the address
+with a weak flow). `Conflict` when two candidates of the winning strength hold
+the address, with how many of the two hold it with exact evidence, since a
+broken flow that reaches the address is no less a sign of another owner.
+`Probable` when only weak flows hold it, with the weakness, the candidates
+examined and why the search stopped. `NotRecovered` when no candidate holds
+it, with the nearest start, not checked to reach it. `NotAnalyzed` when a
+quota stopped the work before any exact evidence, and `NotCode` outside
+file-backed code.
+
+Exclusivity is relative. The competitors are the starts of the `CodeIndex`
+before the address in its section within `FlowOptions::LOCATE.max_span`
+(256 KiB), the farthest a flow reaches. A function whose start is not in the
+index is never excluded. The Locator examines the nearest `MAX_CANDIDATES`
+starts, so whenever the window left a start of the section out within the
+span, exclusivity stays unknown, whatever the strength of that start, since
+its flow could jump over the examined ones. Only starts with evidence at
+least as strong as the owner compete (`Strength`), and a competitor is
+excluded only when its flow is settled and does not hold the address. No
+contiguity of functions is assumed. `OwnerClaim::exclusion_request` and
+`SiteClaim::exclusion_request` describe what an on-demand proof would have to
+examine when only unexamined or unsettled starts keep a claim unproven, and
+`Exclusion::OnDemand` is reserved for that proof. No claim produces it yet.
+
+Site levels. `Confirmed` when an exact flow starts an instruction there, or
+the checked stub start, and no exact flow holds it inside an instruction or
+table, with the candidate whose weak flow disagrees, if any. Dropping needs
+more. `InsideInstruction` and `InsideData`, the only states that may drop a
+scan candidate, need an exact flow that holds the site inside an instruction
+or table, every examined candidate of any strength exact where it holds the
+site, settled and analyzed, no flow of any quality that starts an instruction
+there, holds the site in a recognized stub or knows of code there that it
+does not explore, and no start left out of the window. Every other site is
+kept as `Unverified` with its `SiteDoubt`. The doubt is a site probably
+inside, with the gap that kept the omission unproven, a conflict between a
+start reading (a flow or a stub start, of any quality) and an exact inside
+reading or between two exact instructions, only weak flows, a stub that does
+not confirm it (`StubCheck`), or no coverage. `NotAnalyzed` and `NotCode` as for owners.
+
+A quota that refused the address or any of its candidates is kept in
+`AddressClaim::refusal`, whatever the axes say, and the batches stop there.
+Positive evidence that the address already had stays in the claim, with the
+refusal as the gap that kept the rest unproven.
 
 ### Analysis session
 
@@ -1145,27 +1191,31 @@ first time a query needs it, at the same charge as building it by hand.
 nothing it does not use. The CFG session opens at the first flow query with
 `CfgLimits::for_budget` of what the parent has left, unless the session was
 created with explicit limits, and every flow query of the analysis shares its
-cache through `with_locator`.
+cache. The session never hands out the raw Locator. Besides the claims, it
+answers `place`, `exports_around`, `symbols_at` and `call_target_name`, which
+state nothing about owners or instructions, and a test fails if
+`commands.rs` reads the raw `Owner` or `DecodedAt` answers.
 
-`owner_claims` and `site_claims` apply the batch policy of whole-binary
+`claims`, `owner_claims` (the owner axis alone, which keeps less memory per
+address) and `branch_claims` apply the batch policy of whole-binary
 consumers. An empty query builds and charges nothing. Otherwise the two sorts
-and the linear passes over the addresses are charged with the memory of the
-claims before any flow, and the addresses are deduplicated and sorted, then
+and the linear passes over the queries are charged with the memory of the
+claims before any flow, and the queries are deduplicated and sorted, then
 asked in batches of `CLAIM_BATCH` (128) in ascending order. The first batch
-with an address that a quota stopped, or that the parent refused as a whole,
-is the last one asked, its answers are kept, and every later address is
+with a query whose claim has a refusal, or that the parent refused as a
+whole, is the last one asked, its answers are kept, and every later query is
 `NotAnalyzed` with that quota, or `NotCode` outside file-backed code. When
 the parent cannot pay for placing the addresses of a batch that is not asked,
 they are `NotAnalyzed` by `ParentWork`, and the first refusal keeps the quota
-that stopped the batches. The claims return in the
-order of the input, so they depend on the set of addresses, the budget and
-the batch size, never on order or repetition. `Attribution` counts the claims
-of the distinct addresses (verified owners and confirmed or dropped sites
-count as verified) and keeps the first refusal. `WorkSummary` joins it with
-an `Enumeration`, which tells a complete scan for sites from one that a quota
-stopped, after its last examined address or before its first one, so the
-stderr summary of a command never reads an interrupted enumeration as
-complete.
+that stopped the batches. The claims return in the order of the input, so
+they depend on the set of queries, the budget and the batch size, never on
+order or repetition. `Attribution` counts the claims of the distinct queries
+on both axes by level and keeps the first refusal. `WorkSummary` joins it
+with an `Enumeration`, which tells a complete scan for sites from one that a
+quota stopped, after its last examined address or before its first one, so
+the stderr summary of a command never reads an interrupted enumeration as
+complete. It writes the owner line and, for a command that confirms or drops
+scan candidates, the site line.
 
 The existing commands do not use `Analysis`. `str` locates the function
 around a literal through the nearest structural prologue and the exports

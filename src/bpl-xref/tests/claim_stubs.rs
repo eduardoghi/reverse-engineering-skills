@@ -1,0 +1,225 @@
+#![forbid(unsafe_code)]
+
+//! Claims at and around the stubs of exception frames, over real flows.
+
+use bpl_xref::analysis::{Analysis, BranchSite};
+use bpl_xref::claim::{AddressClaim, Link, OwnerClaim, SiteClaim, SiteDoubt, SiteProof, StubCheck};
+use bpl_xref::{Budget, PeView, Va};
+
+#[path = "support/exception_images.rs"]
+mod exception_images;
+use exception_images::*;
+
+fn va(rva: u32) -> Va {
+    Va(u64::from(BASE + rva))
+}
+
+/// Function with a try/finally.
+const FRAME: u32 = 0x1200;
+/// Where the stub of the frame starts.
+const HANDLER: u32 = 0x1226;
+
+/// A function at `FRAME` with a prologue and a try/finally whose protected
+/// body is `protected`. The finally body is `mov al, 0xb8; nop`, then the
+/// terminal `ret` and the stub, which jumps to `@HandleFinally` and back to
+/// the finally body. From its second byte, the finally body decodes as
+/// `mov eax, imm32` over the terminal and the stub start, and the bytes
+/// after it run to the `pop ebp; ret` of the continuation.
+fn frame(code: &mut Code, protected: &[u8]) {
+    code.at(FRAME, &[0x55, 0x8b, 0xec]);
+    let pc = code.open(FRAME + 3);
+    let pc = code.at(pc, protected);
+    let push = code.close(pc);
+    let body = push + 5;
+    let terminal = code.at(body, &[0xb0, 0xb8, 0x90]);
+    assert_eq!(terminal + 1, HANDLER, "{terminal:#x}");
+    code.at(terminal, &[0xc3]);
+    code.stub(HANDLER, Rtl::HandleFinally);
+    let cont = code.short(HANDLER + 5, 0xeb, body);
+    code.push(push, cont);
+    code.at(cont, &[0x5d, 0xc3]);
+    code.set_handler(FRAME + 3, HANDLER);
+}
+
+/// The protected body of the frames, which pads them to put the stub at
+/// `HANDLER`.
+const PROTECTED: [u8; 4] = [0x90; 4];
+
+/// `je` over `jmp eax`, a path that no flow can follow.
+const OPEN: [u8; 4] = [0x74, 0x02, 0xff, 0xe0];
+
+/// Where the reading of another start enters the finally body.
+const INTO: u32 = HANDLER - 3;
+
+fn claims(data: &[u8], vas: &[Va]) -> Vec<AddressClaim> {
+    let mut budget = Budget::default();
+    let view = PeView::parse(data, &mut budget).unwrap();
+    let mut analysis = Analysis::new(&view, &mut budget);
+    analysis.claims(vas).unwrap().claims
+}
+
+fn handler_target(code: &Code) -> Va {
+    va(code.rtl(Rtl::HandleFinally))
+}
+
+#[test]
+fn an_exact_frame_confirms_its_stub_start_and_holds_the_stub() {
+    let mut code = Code::new(Mode::Signature);
+    frame(&mut code, &PROTECTED);
+    let data = image(&code, None);
+    let [at_start, inside_jump, second] =
+        claims(&data, &[va(HANDLER), va(HANDLER + 1), va(HANDLER + 5)])[..]
+    else {
+        unreachable!()
+    };
+    let target = handler_target(&code);
+    assert_eq!(
+        at_start.site,
+        SiteClaim::Confirmed {
+            len: 5,
+            by: va(FRAME),
+            proof: SiteProof::FrameStub {
+                handler: va(HANDLER),
+                target,
+            },
+            contested_by: None,
+        },
+        "{at_start:?}"
+    );
+    let link = Link::FrameStub {
+        handler: va(HANDLER),
+    };
+    assert_eq!(at_start.owner.reached(), Some((va(FRAME), link)));
+    // The stub belongs to the frame, but only its start is confirmed.
+    for claim in [inside_jump, second] {
+        assert_eq!(claim.owner.reached(), Some((va(FRAME), link)));
+        assert_eq!(
+            claim.site,
+            SiteClaim::Unverified(SiteDoubt::Stub {
+                handler: va(HANDLER),
+                by: va(FRAME),
+                check: StubCheck::NotStubStart,
+            })
+        );
+    }
+}
+
+#[test]
+fn a_branch_scan_checks_the_target_of_a_stub_start() {
+    let mut code = Code::new(Mode::Signature);
+    frame(&mut code, &PROTECTED);
+    let data = image(&code, None);
+    let target = handler_target(&code);
+    let mut budget = Budget::default();
+    let view = PeView::parse(&data, &mut budget).unwrap();
+    let mut analysis = Analysis::new(&view, &mut budget);
+    let wrong = va(code.rtl(Rtl::HandleAnyException));
+    let sites = [
+        BranchSite {
+            site: va(HANDLER),
+            target,
+        },
+        BranchSite {
+            site: va(HANDLER),
+            target: wrong,
+        },
+    ];
+    let claims = analysis.branch_claims(&sites).unwrap();
+    assert!(
+        claims.claims[0].site.is_confirmed(),
+        "{:?}",
+        claims.claims[0]
+    );
+    assert_eq!(
+        claims.claims[1].site,
+        SiteClaim::Unverified(SiteDoubt::Stub {
+            handler: va(HANDLER),
+            by: va(FRAME),
+            check: StubCheck::TargetMismatch { target },
+        })
+    );
+    assert_eq!(claims.attribution.sites.confirmed, 1);
+    assert_eq!(claims.attribution.sites.unverified, 1);
+}
+
+/// Another start jumps into the finally body, where `mov eax, imm32` takes
+/// the terminal and the stub start as its immediate. Its exact flow holds
+/// the stub start inside an instruction, while the frame pushes it as code.
+/// The site is kept, as a conflict.
+#[test]
+fn a_stub_start_inside_an_instruction_of_another_exact_flow_is_a_conflict() {
+    let mut code = Code::new(Mode::Signature);
+    frame(&mut code, &PROTECTED);
+    code.at(0x1100, &[0x55, 0x8b, 0xec]);
+    code.jmp(0x1103, INTO);
+    let data = image(&code, None);
+    let [claim] = claims(&data, &[va(HANDLER)])[..] else {
+        unreachable!()
+    };
+    assert_eq!(
+        claim.site,
+        SiteClaim::Unverified(SiteDoubt::Conflict {
+            first: va(FRAME),
+            second: va(0x1100),
+        }),
+        "{claim:?}"
+    );
+    assert!(!claim.site.is_omitted());
+}
+
+/// The same reading of the finally body, from a start that also takes
+/// `jmp eax`, a path it cannot follow. Its weak flow contests the stub start
+/// without undoing it.
+#[test]
+fn a_weak_flow_that_holds_the_stub_start_inside_contests_it() {
+    let mut code = Code::new(Mode::Signature);
+    frame(&mut code, &PROTECTED);
+    code.at(
+        0x1100,
+        &[0x55, 0x8b, 0xec, 0x85, 0xc0, 0x74, 0x02, 0xff, 0xe0],
+    );
+    code.jmp(0x1109, INTO);
+    let data = image(&code, None);
+    let [claim] = claims(&data, &[va(HANDLER)])[..] else {
+        unreachable!()
+    };
+    assert_eq!(
+        claim.site,
+        SiteClaim::Confirmed {
+            len: 5,
+            by: va(FRAME),
+            proof: SiteProof::FrameStub {
+                handler: va(HANDLER),
+                target: handler_target(&code),
+            },
+            contested_by: Some(va(0x1100)),
+        },
+        "{claim:?}"
+    );
+}
+
+/// A frame whose own flow leaves `jmp eax` open recognizes the stub, but a
+/// weak flow confirms nothing.
+#[test]
+fn a_stub_that_no_exact_flow_recognized_is_not_confirmed() {
+    let mut code = Code::new(Mode::Signature);
+    frame(&mut code, &OPEN);
+    let data = image(&code, None);
+    let [claim] = claims(&data, &[va(HANDLER)])[..] else {
+        unreachable!()
+    };
+    assert!(
+        matches!(
+            claim.site,
+            SiteClaim::Unverified(SiteDoubt::Stub {
+                check: StubCheck::WeakFlow(_),
+                ..
+            })
+        ),
+        "{claim:?}"
+    );
+    assert!(
+        matches!(claim.owner, OwnerClaim::Probable { .. }),
+        "{claim:?}"
+    );
+}

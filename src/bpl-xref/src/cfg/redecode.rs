@@ -154,6 +154,23 @@ impl<'a> CfgBudget<'_> {
         Ok(found)
     }
 
+    /// Decodes the one instruction at `va`, which no block of a flow needs
+    /// to hold, such as the first instruction of an exception stub that the
+    /// flow recognized but does not decode. The work of one decode is
+    /// charged before decoding. `None` when no valid instruction of
+    /// file-backed code decodes there.
+    pub(crate) fn decode_one(
+        &mut self,
+        image: &'a PeView<'a>,
+        va: Va,
+        kind: RedecodeKind,
+    ) -> Result<Option<Instruction>, CfgError> {
+        let mut prepaid = self.prepay(image, 1, kind)?;
+        let decoded = prepaid.decoder.decode(va, &mut prepaid.allowance).ok();
+        self.finish_prepaid(prepaid, 1);
+        Ok(decoded)
+    }
+
     /// Answers each block offset of `offsets`, sorted in ascending order,
     /// with one walk over the block. Work is charged for the instructions up
     /// to the last offset. Offsets must lie inside the block.

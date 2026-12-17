@@ -3,9 +3,13 @@
 //! Owner and site claims over real flows of generated images.
 
 use bpl_xref::cfg::{
-    CfgBudget, CfgLimits, CfgResource, FlowCache, FlowOptions, FlowStatus, OverlapResolution,
+    CfgBudget, CfgLimits, CfgResource, FlowCache, FlowOptions, FlowStatus, InstructionAt,
+    RedecodeKind,
 };
-use bpl_xref::claim::{HeuristicReason, OwnerClaim, SiteClaim, Unsettled};
+use bpl_xref::claim::{
+    AddressClaim, Exclusion, Gap, Link, OwnerClaim, SiteClaim, SiteDoubt, SiteProof, Stop,
+    Unsettled,
+};
 use bpl_xref::locate::{Exhaustion, Locator, LocatorTables, MAX_CANDIDATES, Owner, Strength};
 use bpl_xref::{Budget, ClassIndex, CodeIndex, ExportTable, ImportTable, PeView, Va};
 
@@ -17,9 +21,9 @@ fn va(rva: u32) -> Va {
     Va(BASE + u64::from(rva))
 }
 
-/// Owner, owner claim and site claim of each address, in one session with
-/// `flow_work` as the work of one flow.
-fn claims(data: &[u8], vas: &[Va], flow_work: Option<u64>) -> Vec<(Owner, OwnerClaim, SiteClaim)> {
+/// Owner and claim of each address, in one session with `flow_work` as the
+/// work of one flow.
+fn claims(data: &[u8], vas: &[Va], flow_work: Option<u64>) -> Vec<(Owner, AddressClaim)> {
     claims_with(data, vas, |limits| {
         if let Some(work) = flow_work {
             limits.flow_work = work;
@@ -31,7 +35,7 @@ fn claims_with(
     data: &[u8],
     vas: &[Va],
     adjust: impl Fn(&mut CfgLimits),
-) -> Vec<(Owner, OwnerClaim, SiteClaim)> {
+) -> Vec<(Owner, AddressClaim)> {
     let mut parent = Budget::default();
     let view = PeView::parse(data, &mut parent).unwrap();
     let exports = ExportTable::parse(&view, &mut parent).unwrap();
@@ -44,48 +48,67 @@ fn claims_with(
     let mut budget = CfgBudget::new(&mut parent, limits);
     let mut cache = FlowCache::new();
     let owners = locator.owner_of_many(&mut cache, &mut budget, vas).unwrap();
-    let claims = locator
-        .owner_claims_many(&mut cache, &mut budget, vas)
-        .unwrap();
-    let sites = locator
-        .site_claims_many(&mut cache, &mut budget, vas)
-        .unwrap();
-    owners
-        .into_iter()
-        .zip(claims)
-        .zip(sites)
-        .map(|((owner, claim), site)| (owner, claim, site))
-        .collect()
+    let claims = locator.claims_many(&mut cache, &mut budget, vas).unwrap();
+    owners.into_iter().zip(claims).collect()
+}
+
+/// The claim of a site confirmed by the flow of `by`.
+fn confirmed(len: u8, by: Va) -> SiteClaim {
+    SiteClaim::Confirmed {
+        len,
+        by,
+        proof: SiteProof::Flow,
+        contested_by: None,
+    }
+}
+
+fn reached(start: Va, strength: Strength, gap: Gap) -> OwnerClaim {
+    OwnerClaim::Reached {
+        start,
+        strength,
+        link: Link::Flow,
+        gap,
+    }
+}
+
+fn exclusive(start: Va, strength: Strength) -> OwnerClaim {
+    OwnerClaim::Exclusive {
+        start,
+        strength,
+        link: Link::Flow,
+        by: Exclusion::Window,
+    }
 }
 
 const PROLOGUE_NOP: [u8; 4] = [0x55, 0x8b, 0xec, 0x90];
 const POP_RET: [u8; 2] = [0x5d, 0xc3];
 
 #[test]
-fn a_lone_complete_weak_start_is_verified() {
+fn a_lone_complete_weak_start_is_exclusive() {
     const START: u32 = 0x1100;
     let mut pe = Pe::new();
     pe.code(START, &PROLOGUE_NOP).code(START + 4, &POP_RET);
     let data = pe.build();
-    let [(owner, claim, site)] = claims(&data, &[va(START + 4)], None)[..] else {
+    let [(owner, claim)] = claims(&data, &[va(START + 4)], None)[..] else {
         unreachable!()
     };
     let Owner::Verified { via } = owner else {
         panic!("{owner:?}")
     };
     assert_eq!(via.flow.start, va(START));
-    assert_eq!(claim, OwnerClaim::Verified { via });
-    assert_eq!(site, SiteClaim::Confirmed { len: 1, via });
+    assert_eq!(claim.owner, exclusive(va(START), Strength::Weak));
+    assert_eq!(claim.site, confirmed(1, va(START)));
+    assert_eq!(claim.refusal, None);
     // Inside `mov ebp, esp` the site is dropped, with the same flow.
-    let [(_, _, inside)] = claims(&data, &[va(START + 2)], None)[..] else {
+    let [(_, inside)] = claims(&data, &[va(START + 2)], None)[..] else {
         unreachable!()
     };
     assert_eq!(
-        inside,
+        inside.site,
         SiteClaim::InsideInstruction {
             start: va(START + 1),
             len: 2,
-            via
+            by: va(START),
         }
     );
 }
@@ -93,7 +116,7 @@ fn a_lone_complete_weak_start_is_verified() {
 /// Two weak starts whose complete flows both reach the address. The
 /// Locator names the nearest, and the claim does not choose (D14).
 #[test]
-fn a_competitor_of_the_same_strength_that_covers_the_address_keeps_it_heuristic() {
+fn a_competitor_of_the_same_strength_that_covers_the_address_conflicts() {
     const OUTER: u32 = 0x1100;
     const INNER: u32 = 0x1104;
     let mut pe = Pe::new();
@@ -101,19 +124,20 @@ fn a_competitor_of_the_same_strength_that_covers_the_address_keeps_it_heuristic(
         .code(INNER, &PROLOGUE_NOP)
         .code(INNER + 4, &POP_RET);
     let data = pe.build();
-    let [(owner, claim, site)] = claims(&data, &[va(INNER + 4)], None)[..] else {
+    let [(owner, claim)] = claims(&data, &[va(INNER + 4)], None)[..] else {
         unreachable!()
     };
     assert!(matches!(owner, Owner::Verified { via } if via.flow.start == va(INNER)));
     assert_eq!(
-        claim,
-        OwnerClaim::Heuristic {
-            start: Some(va(INNER)),
-            reason: HeuristicReason::ConflictingCandidates { other: va(OUTER) },
+        claim.owner,
+        OwnerClaim::Conflict {
+            first: va(INNER),
+            second: va(OUTER),
+            reached: 2,
         }
     );
     // Both flows agree that an instruction starts there.
-    assert!(matches!(site, SiteClaim::Confirmed { len: 1, .. }));
+    assert_eq!(claim.site, confirmed(1, va(INNER)));
 }
 
 /// An export wins over the weak starts that also reach the address, which
@@ -128,21 +152,22 @@ fn weaker_candidates_that_cover_the_address_do_not_compete() {
         .code(EXPORT + 4, &POP_RET)
         .export("@Unit@Owner$qqrv", EXPORT);
     let data = pe.build();
-    let [(owner, claim, _)] = claims(&data, &[va(EXPORT + 4)], None)[..] else {
+    let [(owner, claim)] = claims(&data, &[va(EXPORT + 4)], None)[..] else {
         unreachable!()
     };
     let Owner::Verified { via } = owner else {
         panic!("{owner:?}")
     };
     assert_eq!(via.flow.start, va(EXPORT));
-    assert_eq!(claim, OwnerClaim::Verified { via });
+    assert_eq!(claim.owner, exclusive(va(EXPORT), Strength::Strong));
 }
 
 /// The farther weak start jumps to a long body that its flow work does not
 /// cover. Its flow stops by `FlowWork` without reaching the address, so it
-/// could reach it with more work.
+/// could reach it with more work. The nearer start still reaches it, and
+/// the instruction there stays confirmed.
 #[test]
-fn a_competitor_stopped_by_its_flow_work_keeps_the_owner_heuristic() {
+fn a_competitor_stopped_by_its_flow_work_keeps_exclusivity_unknown() {
     const FAR: u32 = 0x1100;
     const NEAR: u32 = 0x1108;
     const BODY: u32 = 0x1800;
@@ -155,7 +180,7 @@ fn a_competitor_stopped_by_its_flow_work_keeps_the_owner_heuristic() {
         .code(BODY + 3000, &[0xc3]);
     let data = pe.build();
     let site = va(NEAR + 3);
-    let [(owner, claim, site_claim)] = claims(&data, &[site], Some(40_000))[..] else {
+    let [(owner, claim)] = claims(&data, &[site], Some(40_000))[..] else {
         unreachable!()
     };
     let Owner::Verified { via } = owner else {
@@ -164,97 +189,90 @@ fn a_competitor_stopped_by_its_flow_work_keeps_the_owner_heuristic() {
     assert_eq!(via.flow.start, va(NEAR));
     assert_eq!(via.status, FlowStatus::Complete);
     let cause = Unsettled::Quota(CfgResource::FlowWork);
+    let gap = Gap::UnsettledCompetitor {
+        competitor: va(FAR),
+        cause,
+    };
+    assert_eq!(claim.owner, reached(va(NEAR), Strength::Weak, gap));
+    assert_eq!(claim.site, confirmed(1, va(NEAR)));
+    // The stopped flow could also start an instruction around it, so a
+    // site inside an instruction is kept.
+    let [(_, inside)] = claims(&data, &[va(NEAR + 2)], Some(40_000))[..] else {
+        unreachable!()
+    };
     assert_eq!(
-        claim,
-        OwnerClaim::Heuristic {
-            start: Some(va(NEAR)),
-            reason: HeuristicReason::UnsettledCompetitor {
-                competitor: va(FAR),
-                cause,
-            },
-        }
-    );
-    // The stopped flow could also disagree about the instruction.
-    assert_eq!(
-        site_claim,
-        SiteClaim::Unverified {
-            reason: HeuristicReason::UnsettledCompetitor {
-                competitor: va(FAR),
-                cause,
-            },
-        }
+        inside.site,
+        SiteClaim::Unverified(SiteDoubt::ProbablyInside { by: va(NEAR), gap })
     );
     // With the default flow work both flows complete, and the far one
     // does not reach the address.
-    let [(_, claim, _)] = claims(&data, &[site], None)[..] else {
+    let [(_, claim)] = claims(&data, &[site], None)[..] else {
         unreachable!()
     };
-    assert!(claim.is_verified(), "{claim:?}");
+    assert!(claim.owner.is_exclusive(), "{claim:?}");
 }
 
 /// A weak start whose `jmp [eax*4+table]` reads a table in the data
 /// section that does not resolve, and a weak start after it that returns.
 /// The flow of the first is partial by the unresolved target, and the jump
-/// could lead into the body of the second, so the claims stay heuristic.
+/// could lead into the body of the second, so the owner is not exclusive.
 #[test]
-fn a_competitor_with_an_unresolved_jump_keeps_the_claims_heuristic() {
+fn a_competitor_with_an_unresolved_jump_keeps_exclusivity_unknown() {
     let mut pe = Pe::new();
     let mut first = vec![0x55, 0x8b, 0xec, 0xff, 0x24, 0x85];
     first.extend_from_slice(&(va(DATA_RVA + 0x40).0 as u32).to_le_bytes());
     pe.code(0x1100, &first)
         .code(0x1110, &[0x55, 0x8b, 0xec, 0x5d, 0xc3]);
     let data = pe.build();
-    let [(owner, claim, site)] = claims(&data, &[va(0x1113)], None)[..] else {
+    let [(owner, claim)] = claims(&data, &[va(0x1113)], None)[..] else {
         unreachable!()
     };
     let Owner::Verified { via } = owner else {
         panic!("{owner:?}")
     };
     assert_eq!(via.flow.start, va(0x1110));
-    let OwnerClaim::Heuristic {
-        start: Some(start),
-        reason:
-            reason @ HeuristicReason::UnsettledCompetitor {
+    let OwnerClaim::Reached {
+        start,
+        gap:
+            Gap::UnsettledCompetitor {
                 competitor,
                 cause: Unsettled::OpenPath { edge: Some(edge) },
             },
-    } = claim
+        ..
+    } = claim.owner
     else {
         panic!("{claim:?}")
     };
     assert_eq!((start, competitor), (va(0x1110), va(0x1100)));
     assert!(bpl_xref::claim::opens(edge), "{edge:?}");
-    assert_eq!(site, SiteClaim::Unverified { reason });
+    assert_eq!(claim.site, confirmed(1, va(0x1110)));
 }
 
 /// An unresolved call returns to the next instruction, so a competitor
 /// whose only unresolved reference is `call eax` is settled, and the owner
-/// after it is verified.
+/// after it is exclusive.
 #[test]
 fn a_competitor_with_an_unresolved_call_is_settled() {
     let mut pe = Pe::new();
     pe.code(0x1100, &[0x55, 0x8b, 0xec, 0xff, 0xd0, 0x5d, 0xc3])
         .code(0x1110, &[0x55, 0x8b, 0xec, 0x5d, 0xc3]);
     let data = pe.build();
-    let [(owner, claim, site)] = claims(&data, &[va(0x1113)], None)[..] else {
+    let [(owner, claim)] = claims(&data, &[va(0x1113)], None)[..] else {
         unreachable!()
     };
     let Owner::Verified { via } = owner else {
         panic!("{owner:?}")
     };
-    assert_eq!(claim, OwnerClaim::Verified { via });
-    assert!(
-        matches!(site, SiteClaim::Confirmed { len: 1, .. }),
-        "{site:?}"
-    );
+    assert_eq!(claim.owner, exclusive(via.flow.start, Strength::Weak));
+    assert_eq!(claim.site, confirmed(1, via.flow.start));
 }
 
 /// A weak start whose flow reaches the address and also runs into an
 /// invalid instruction is not reliable, so the Locator verifies the nearer
 /// start alone. Its flow still reaches the address, so the owner claim
-/// names it as a conflict.
+/// names it as a conflict in which one of the two reaches it exactly.
 #[test]
-fn a_broken_competitor_that_covers_the_address_keeps_the_owner_heuristic() {
+fn a_broken_competitor_that_covers_the_address_conflicts() {
     let mut pe = Pe::new();
     // `je` to invalid bytes, then `jmp` into the body of the second start.
     pe.code(
@@ -263,7 +281,7 @@ fn a_broken_competitor_that_covers_the_address_keeps_the_owner_heuristic() {
     )
     .code(0x1110, &[0x55, 0x8b, 0xec, 0x5d, 0xc3]);
     let data = pe.build();
-    let [(owner, claim, site)] = claims(&data, &[va(0x1113)], None)[..] else {
+    let [(owner, claim)] = claims(&data, &[va(0x1113)], None)[..] else {
         unreachable!()
     };
     let Owner::Verified { via } = owner else {
@@ -271,18 +289,16 @@ fn a_broken_competitor_that_covers_the_address_keeps_the_owner_heuristic() {
     };
     assert_eq!(via.flow.start, va(0x1110));
     assert_eq!(
-        claim,
-        OwnerClaim::Heuristic {
-            start: Some(va(0x1110)),
-            reason: HeuristicReason::ConflictingCandidates { other: va(0x1100) },
+        claim.owner,
+        OwnerClaim::Conflict {
+            first: va(0x1110),
+            second: va(0x1100),
+            reached: 1,
         }
     );
-    // Both flows start an instruction there, and the invalid path of the
-    // first one ends without another.
-    assert!(
-        matches!(site, SiteClaim::Confirmed { len: 1, .. }),
-        "{site:?}"
-    );
+    // Both flows start an instruction there, so the weak one does not
+    // contest it.
+    assert_eq!(claim.site, confirmed(1, va(0x1110)));
 }
 
 /// Weak starts every 0x10 bytes from 0x1100 to 0x1140, and a tail
@@ -306,45 +322,45 @@ fn chain_image(middle: &[u32]) -> Vec<u8> {
 /// With three starts in the middle, the window of four leaves the first
 /// start out, and its complete flow reaches the tail too. The farthest
 /// examined start returns before the tail, which proves nothing about the
-/// start beyond it, so the claims stay heuristic.
+/// start beyond it, so the owner is reached but not exclusive, and the
+/// instruction is still confirmed.
 #[test]
-fn a_start_left_out_of_the_window_keeps_the_claims_heuristic() {
+fn a_start_left_out_of_the_window_keeps_exclusivity_unknown() {
     let data = chain_image(&[0x1110, 0x1120, 0x1130]);
-    let [(owner, claim, site)] = claims(&data, &[va(0x1150)], None)[..] else {
+    let [(owner, claim)] = claims(&data, &[va(0x1150)], None)[..] else {
         unreachable!()
     };
     let Owner::Verified { via } = owner else {
         panic!("{owner:?}")
     };
     assert_eq!(via.flow.start, va(0x1140));
-    let reason = HeuristicReason::SearchWindow {
+    let gap = Gap::Window {
         farthest: va(0x1110),
     };
+    assert_eq!(claim.owner, reached(va(0x1140), Strength::Weak, gap));
+    assert_eq!(claim.site, confirmed(1, va(0x1140)));
     assert_eq!(
-        claim,
-        OwnerClaim::Heuristic {
-            start: Some(va(0x1140)),
-            reason,
-        }
+        claim
+            .owner
+            .exclusion_request(va(0x1150))
+            .map(|request| request.floor),
+        Some(Some(Strength::Weak))
     );
-    assert_eq!(site, SiteClaim::Unverified { reason });
     // With the first start inside the window, its flow is examined and
     // competes.
     let data = chain_image(&[0x1120, 0x1130]);
-    let [(_, claim, site)] = claims(&data, &[va(0x1150)], None)[..] else {
+    let [(_, claim)] = claims(&data, &[va(0x1150)], None)[..] else {
         unreachable!()
     };
     assert_eq!(
-        claim,
-        OwnerClaim::Heuristic {
-            start: Some(va(0x1140)),
-            reason: HeuristicReason::ConflictingCandidates { other: va(0x1100) },
+        claim.owner,
+        OwnerClaim::Conflict {
+            first: va(0x1140),
+            second: va(0x1100),
+            reached: 2,
         }
     );
-    assert!(
-        matches!(site, SiteClaim::Confirmed { len: 1, .. }),
-        "{site:?}"
-    );
+    assert_eq!(claim.site, confirmed(1, va(0x1140)));
 }
 
 #[test]
@@ -354,33 +370,35 @@ fn quotas_and_places_keep_their_own_states() {
     pe.code(START, &PROLOGUE_NOP).code(START + 4, &POP_RET);
     let data = pe.build();
     let data_va = va(DATA_RVA);
-    let [(_, claim, site)] = claims(&data, &[data_va], None)[..] else {
+    let [(_, claim)] = claims(&data, &[data_va], None)[..] else {
         unreachable!()
     };
-    assert!(matches!(claim, OwnerClaim::NotCode(_)), "{claim:?}");
-    assert!(matches!(site, SiteClaim::NotCode(_)), "{site:?}");
+    assert!(matches!(claim.owner, OwnerClaim::NotCode(_)), "{claim:?}");
+    assert!(matches!(claim.site, SiteClaim::NotCode(_)), "{claim:?}");
     // A flow work below the first instruction stops every flow by a quota
     // of its own, which is not exhaustion of the session, and no flow
     // answers.
-    let [(owner, claim, site)] = claims(&data, &[va(START + 4)], Some(1))[..] else {
+    let [(owner, claim)] = claims(&data, &[va(START + 4)], Some(1))[..] else {
         unreachable!()
     };
     assert!(matches!(owner, Owner::NotRecovered { .. }), "{owner:?}");
     assert_eq!(
-        claim,
-        OwnerClaim::Heuristic {
-            start: Some(va(START)),
-            reason: HeuristicReason::NoCoverage
+        claim.owner,
+        OwnerClaim::NotRecovered {
+            nearest: Some(va(START)),
+            examined: 1,
+            stop: Stop::Span,
         }
     );
     assert_eq!(
-        site,
-        SiteClaim::Unverified {
-            reason: HeuristicReason::NoCoverage
-        }
+        claim.site,
+        SiteClaim::Unverified(SiteDoubt::NoCoverage {
+            examined: 1,
+            stop: Stop::Span,
+        })
     );
     // A session quota is exhaustion, never another answer.
-    let [(owner, claim, site)] = claims_with(&data, &[va(START + 4)], |limits| {
+    let [(owner, claim)] = claims_with(&data, &[va(START + 4)], |limits| {
         limits.session_work = 1;
         limits.flow_work = 1;
     })[..] else {
@@ -393,8 +411,7 @@ fn quotas_and_places_keep_their_own_states() {
         exhaustion,
         Exhaustion::Cfg(CfgResource::SessionWork)
     ));
-    assert_eq!(claim, OwnerClaim::NotAnalyzed(exhaustion));
-    assert_eq!(site, SiteClaim::NotAnalyzed(exhaustion));
+    assert_eq!(claim, AddressClaim::not_analyzed(exhaustion));
 }
 
 #[test]
@@ -523,18 +540,47 @@ fn flow_holds(
             .any(|range| rva.0.wrapping_sub(range.start_rva) < range.len)
 }
 
+/// Whether the flow of `start` decodes an instruction that starts at
+/// `address`.
+fn flow_starts(
+    cache: &mut FlowCache,
+    budget: &mut CfgBudget<'_>,
+    parts: (&PeView<'_>, &CodeIndex<'_>, &ImportTable<'_>),
+    start: Va,
+    address: Va,
+) -> bool {
+    let (view, index, imports) = parts;
+    let flow = cache
+        .get(view, index, imports, start, FlowOptions::LOCATE, budget)
+        .unwrap();
+    let rva = view.va_to_rva(address).unwrap();
+    let Some(block) = flow.block_at(rva).copied() else {
+        return false;
+    };
+    let flow = cache
+        .get(view, index, imports, start, FlowOptions::LOCATE, budget)
+        .unwrap();
+    matches!(
+        budget
+            .instruction_in_block(view, flow, &block, address, RedecodeKind::Boundary)
+            .unwrap(),
+        InstructionAt::Start { .. }
+    )
+}
+
 /// Claims of a batch equal the claims of single queries in any order. Every
-/// verified owner, confirmed site and dropped site has a complete, exact
-/// flow that holds the address. Against every start of the section within
-/// the span, not only the window of the Locator, no other start at least as
-/// strong as a verified owner holds its address, and a fact never has more
+/// exact or reached owner, confirmed site and dropped site has a complete,
+/// exact flow that holds the address. Against every start of the section
+/// within the span, not only the window of the Locator, no other start at
+/// least as strong as an exclusive owner holds its address, no start of any
+/// strength starts an instruction at a dropped site, and neither has more
 /// starts before it than the window examines. Some images export a part of
 /// their prologues and some run with a flow work that stops the longer
 /// flows, so conflicts, unsettled competitors and the window all occur.
 #[test]
 fn claims_are_order_independent_and_facts_rest_on_flows_that_hold_the_address() {
     let mut state = 0xc1a1_5eedu64;
-    let (mut verified, mut confirmed, mut omitted, mut heuristic) = (0, 0, 0, 0);
+    let (mut exclusive, mut reached, mut confirmed, mut omitted) = (0, 0, 0, 0);
     let (mut conflicts, mut unsettled, mut windows) = (0, 0, 0);
     let span = u64::from(FlowOptions::LOCATE.max_span);
     for image in 0..90 {
@@ -566,23 +612,15 @@ fn claims_are_order_independent_and_facts_rest_on_flows_that_hold_the_address() 
             let mut parent = Budget::default();
             let mut budget = CfgBudget::new(&mut parent, limits);
             let mut cache = FlowCache::new();
-            let owners = locator
-                .owner_claims_many(&mut cache, &mut budget, vas)
-                .unwrap();
-            let sites = locator
-                .site_claims_many(&mut cache, &mut budget, vas)
-                .unwrap();
-            (owners, sites)
+            locator.claims_many(&mut cache, &mut budget, vas).unwrap()
         };
-        let (owners, sites) = batch(&vas);
+        let claims = batch(&vas);
         let reversed: Vec<Va> = vas.iter().rev().copied().collect();
-        let (mut back_owners, mut back_sites) = batch(&reversed);
-        back_owners.reverse();
-        back_sites.reverse();
-        assert_eq!(owners, back_owners);
-        assert_eq!(sites, back_sites);
+        let mut back = batch(&reversed);
+        back.reverse();
+        assert_eq!(claims, back);
         for (at, &address) in vas.iter().enumerate().step_by(7) {
-            assert_eq!(batch(&[address]), (vec![owners[at]], vec![sites[at]]));
+            assert_eq!(batch(&[address]), vec![claims[at]]);
         }
         let mut parent = Budget::default();
         let mut budget = CfgBudget::new(&mut parent, limits);
@@ -596,30 +634,35 @@ fn claims_are_order_independent_and_facts_rest_on_flows_that_hold_the_address() 
                 .iter()
                 .filter(move |start| start.va <= address && address.0 - start.va.0 < span)
         };
-        let mut fact = |via: bpl_xref::locate::Via, address: Va| {
-            assert_eq!(via.status, FlowStatus::Complete);
-            assert_eq!(via.overlap_resolution, OverlapResolution::Exact);
-            assert!(before(address).count() <= MAX_CANDIDATES);
-            flow_holds(&mut cache, &mut budget, parts, via.flow.start, address)
-        };
+        let mut holds =
+            |start: Va, address: Va| flow_holds(&mut cache, &mut budget, parts, start, address);
+        // Flows of every start with the full flow work, for the checks
+        // against the whole span.
+        let mut wide_parent = Budget::default();
+        let mut wide = CfgBudget::new(
+            &mut wide_parent,
+            CfgLimits::for_budget(&Budget::default(), TEXT_RAW as u64),
+        );
+        let mut fresh = FlowCache::new();
         for (at, &address) in vas.iter().enumerate() {
-            match owners[at] {
-                OwnerClaim::Verified { via } => {
-                    verified += 1;
-                    assert!(fact(via, address));
-                    let strength = Strength::of(via.evidence);
+            let claim = claims[at];
+            assert_eq!(claim.refusal, None);
+            if let Some((start, link)) = claim.owner.reached() {
+                assert_eq!(link, Link::Flow);
+                assert!(holds(start, address));
+            }
+            match claim.owner {
+                OwnerClaim::Exclusive {
+                    start, strength, ..
+                } => {
+                    exclusive += 1;
+                    assert!(before(address).count() <= MAX_CANDIDATES);
                     let rivals: Vec<Va> = before(address)
-                        .filter(|start| {
-                            start.va != via.flow.start && Strength::of(start.evidence) >= strength
+                        .filter(|rival| {
+                            rival.va != start && Strength::of(rival.evidence) >= strength
                         })
-                        .map(|start| start.va)
+                        .map(|rival| rival.va)
                         .collect();
-                    let mut parent = Budget::default();
-                    let mut wide = CfgBudget::new(
-                        &mut parent,
-                        CfgLimits::for_budget(&Budget::default(), TEXT_RAW as u64),
-                    );
-                    let mut fresh = FlowCache::new();
                     for rival in rivals {
                         assert!(
                             !flow_holds(&mut fresh, &mut wide, parts, rival, address),
@@ -627,32 +670,42 @@ fn claims_are_order_independent_and_facts_rest_on_flows_that_hold_the_address() 
                         );
                     }
                 }
-                OwnerClaim::Heuristic { reason, .. } => {
-                    heuristic += 1;
-                    match reason {
-                        HeuristicReason::ConflictingCandidates { .. } => conflicts += 1,
-                        HeuristicReason::UnsettledCompetitor { .. } => unsettled += 1,
-                        HeuristicReason::SearchWindow { .. } => windows += 1,
+                OwnerClaim::Reached { gap, .. } => {
+                    reached += 1;
+                    match gap {
+                        Gap::UnsettledCompetitor { .. } => unsettled += 1,
+                        Gap::Window { .. } => windows += 1,
                         _ => {}
                     }
                 }
+                OwnerClaim::Conflict { .. } => conflicts += 1,
+                OwnerClaim::Probable { .. } | OwnerClaim::NotRecovered { .. } => {}
                 other => panic!("{other:?}"),
             }
-            match sites[at] {
-                SiteClaim::Confirmed { via, .. } => {
+            match claim.site {
+                SiteClaim::Confirmed { by, proof, .. } => {
                     confirmed += 1;
-                    assert!(fact(via, address));
+                    assert_eq!(proof, SiteProof::Flow);
+                    assert!(holds(by, address));
                 }
-                SiteClaim::InsideInstruction { via, .. } | SiteClaim::InsideData { via, .. } => {
+                SiteClaim::InsideInstruction { by, .. } | SiteClaim::InsideData { by, .. } => {
                     omitted += 1;
-                    assert!(fact(via, address));
+                    assert!(holds(by, address));
+                    assert!(before(address).count() <= MAX_CANDIDATES);
+                    let starts: Vec<Va> = before(address).map(|start| start.va).collect();
+                    for start in starts {
+                        assert!(
+                            !flow_starts(&mut fresh, &mut wide, parts, start, address),
+                            "{start:?} starts an instruction at dropped {address:?}"
+                        );
+                    }
                 }
-                SiteClaim::Unverified { .. } => {}
+                SiteClaim::Unverified(_) => {}
                 other => panic!("{other:?}"),
             }
         }
     }
-    assert!(verified > 500 && heuristic > 100, "{verified} {heuristic}");
+    assert!(exclusive > 500 && reached > 100, "{exclusive} {reached}");
     assert!(confirmed > 500 && omitted > 500, "{confirmed} {omitted}");
     assert!(
         conflicts > 50 && unsettled > 50 && windows > 50,
