@@ -1287,7 +1287,10 @@ answers depend on the set of addresses and the budget, not on their order.
   window, an unsettled competitor) says nothing against the reach. A weak owner (partial, greedy, unreliable or
   with a path left open) gives its table under `evidence: flow is partial`.
 - A table that the flow refuses prints its reason and no target. `NoBound`
-  uses the line of the Python reference. A selector changed after its bound
+  uses the line of the Python reference. A weak flow proves no refusal
+  either, so its refusal keeps the line `evidence: flow is partial`. Every
+  refused table leaves its targets unfollowed, so the flow that holds it is
+  weak at least by that open path, and the line names it. A selector changed after its bound
   (`FillChar` and `Move` in the RTL) is refused, where the Python reference
   prints a map that the jump does not follow.
 - Two owners of the same strength print `owners disagree (0x... or 0x...)`,
@@ -1308,7 +1311,10 @@ answers depend on the set of addresses and the budget, not on their order.
 
 Each address gets one answer and the exit status stays 0. An address outside
 file-backed code, inside an instruction or table data of a flow, or stopped by
-a quota has its own line. A quota leaves every later address `not analyzed
+a quota has its own line. The budget never decides an answer. When a quota
+stopped the work for an address, refused one of its candidates or weakened
+the flow of one (`AddressClaim::weakened`), it is `not analyzed (work
+budget)`, so a smaller quota of any kind only turns answers into that line. A quota leaves every later address `not analyzed
 (work budget)` and writes one summary line on stderr. A malformed address is
 a usage error with exit 2, where the Python reference ends with a traceback.
 A hexadecimal address is always read as an address.

@@ -7,8 +7,9 @@ use bpl_xref::analysis::Analysis;
 use bpl_xref::case::{
     Arithmetic, CaseEvidence, CaseOutcome, UnknownArithmetic, case_maps, parse_site, run_case,
 };
-use bpl_xref::cfg::{CfgLimits, UnresolvedReason};
-use bpl_xref::claim::Gap;
+use bpl_xref::cfg::{CfgLimits, CfgResource, UnresolvedReason};
+use bpl_xref::claim::{Gap, Weakness};
+use bpl_xref::locate::Exhaustion;
 use bpl_xref::{Budget, PeView, Va};
 
 #[path = "support/locate_images.rs"]
@@ -180,13 +181,19 @@ fn a_selector_changed_after_the_bound_refuses_the_table() {
     assert_eq!(
         printed(&data, &[0x110b], None),
         "40110b: jump table refused: a bound check exists, but it is not proven to bound the \
-         selector at the jump\n"
+         selector at the jump\n    evidence: flow is partial (path left open at \
+         JumpTableAmbiguousBound), from the flow of 0x00401100\n"
     );
+    // A refused table leaves its targets unfollowed, so the flow that holds
+    // it is weak and the claim says why.
     assert_eq!(
         outcomes(&data, &[va(0x110b)]),
         vec![CaseOutcome::Refused {
             reason: UnresolvedReason::JumpTableAmbiguousBound,
             start: va(0x1100),
+            weakness: Some(Weakness::OpenPath {
+                edge: Some(UnresolvedReason::JumpTableAmbiguousBound)
+            }),
         }]
     );
 }
@@ -459,51 +466,127 @@ fn the_answers_do_not_depend_on_the_order_or_repetition_of_the_sites() {
     );
 }
 
-#[test]
-fn a_quota_only_takes_answers_away() {
-    let (pe, site) = unanchored(&[0x83, 0xc0, 0xde]);
-    let mut pe = pe;
-    pe.export("Dispatch", 0x1100);
+/// Sites of every kind of answer, a structural map with labels, a mask, a
+/// map read from the bytes, two owners that disagree, an address that
+/// starts no jump, an address in table data and one past the code.
+fn every_kind() -> (Vec<u8>, Vec<Va>) {
+    let (mut pe, site) = exported(&[0x83, 0xc0, 0xde]);
+    pe.export("F1", 0x1300);
+    pe.export("F2", 0x1280);
     pe.code(
-        0x1100,
+        0x1300,
+        &[0x55, 0x8b, 0xec, 0x8b, 0x45, 0x08, 0x83, 0xf8, 0x02],
+    );
+    short(&mut pe, 0x1309, 0x77, 0x1370);
+    table_jump(&mut pe, 0x130b, 0x85, 0x1340);
+    table(&mut pe, 0x1340, &[0x1350, 0x1360, 0x1350]);
+    returns(&mut pe, &[0x1350, 0x1360, 0x1370]);
+    pe.code(
+        0x1280,
+        &[0x55, 0x8b, 0xec, 0x8b, 0x45, 0x08, 0x85, 0xc0, 0x0f, 0x84],
+    );
+    pe.code(0x128a, &(0x130b_i32 - 0x128e).to_le_bytes());
+    pe.code(0x128e, &[0x5d, 0xc3]);
+    pe.export("Mask", 0x1400);
+    pe.code(
+        0x1400,
         &[0x55, 0x8b, 0xec, 0x8b, 0x45, 0x08, 0x83, 0xe0, 0x01],
     );
-    table_jump(&mut pe, 0x1109, 0x85, 0x1140);
-    table(&mut pe, 0x1140, &[0x1150, 0x1160]);
-    returns(&mut pe, &[0x1150, 0x1160]);
-    let data = pe.build();
-    let sites = [va(0x1100), va(0x1109), va(site), va(0x1150), va(0x1fff)];
-    let full = outcomes(&data, &sites);
+    table_jump(&mut pe, 0x1409, 0x85, 0x1440);
+    table(&mut pe, 0x1440, &[0x1450, 0x1460]);
+    returns(&mut pe, &[0x1450, 0x1460]);
+    pe.code(0x1600, &[0x0f, 0xb6, 0x06, 0x83, 0xf8, 0x01]);
+    short(&mut pe, 0x1606, 0x77, 0x1670);
+    table_jump(&mut pe, 0x1608, 0x85, 0x1640);
+    table(&mut pe, 0x1640, &[0x1650, 0x1660]);
+    returns(&mut pe, &[0x1650, 0x1660, 0x1670]);
+    let sites = [site, 0x130b, 0x1409, 0x1608, 0x1100, 0x1140, 0x1fff, 0x1700];
+    (pe.build(), sites.iter().map(|&rva| va(rva)).collect())
+}
+
+fn outcomes_under(data: &[u8], sites: &[Va], set: impl Fn(&mut CfgLimits)) -> Vec<CaseOutcome> {
+    let mut budget = Budget::default();
+    let view = PeView::parse(data, &mut budget).unwrap();
+    let mut limits = CfgLimits::for_budget(&budget, u64::from(view.image_size()));
+    set(&mut limits);
+    let mut analysis = Analysis::with_session_limits(&view, &mut budget, limits);
+    let report = case_maps(&mut analysis, sites).unwrap();
+    let missing = report
+        .outcomes
+        .iter()
+        .filter(|outcome| matches!(outcome, CaseOutcome::NotAnalyzed(_)))
+        .count() as u64;
+    assert_eq!(missing, report.not_analyzed, "{report:?}");
+    assert_eq!(missing > 0, report.stopped_at.is_some(), "{report:?}");
+    report.outcomes
+}
+
+/// Sets one quota of the session limits.
+type Knob = fn(&mut CfgLimits, u64);
+
+#[test]
+fn a_smaller_quota_only_turns_answers_into_not_analyzed() {
+    let (data, sites) = every_kind();
+    let full = outcomes_under(&data, &sites, |_| {});
+    let count = |pattern: fn(&CaseOutcome) -> bool| full.iter().filter(|o| pattern(o)).count();
+    assert_eq!(count(|o| matches!(o, CaseOutcome::Map(_))), 3, "{full:?}");
     assert_eq!(
-        full.iter()
-            .filter(|outcome| matches!(outcome, CaseOutcome::Map(_)))
-            .count(),
-        2
+        count(|o| matches!(o, CaseOutcome::OwnersDisagree { .. })),
+        1,
+        "{full:?}"
     );
-    let mut stopped = 0;
-    for session_work in (0..24).map(|shift| (1u64 << shift) - 1) {
-        let mut budget = Budget::default();
-        let view = PeView::parse(&data, &mut budget).unwrap();
-        let mut limits = CfgLimits::for_budget(&budget, u64::from(view.image_size()));
-        limits.session_work = session_work;
-        let mut analysis = Analysis::with_session_limits(&view, &mut budget, limits);
-        let report = case_maps(&mut analysis, &sites).unwrap();
-        let missing = report
-            .outcomes
-            .iter()
-            .filter(|outcome| matches!(outcome, CaseOutcome::NotAnalyzed(_)))
-            .count() as u64;
-        assert_eq!(missing, report.not_analyzed, "{report:?}");
-        assert_eq!(missing > 0, report.stopped_at.is_some(), "{report:?}");
-        stopped += u64::from(missing > 0);
-        for (outcome, whole) in report.outcomes.iter().zip(&full) {
-            assert!(
-                outcome == whole || matches!(outcome, CaseOutcome::NotAnalyzed(_)),
-                "{session_work} {outcome:?} {whole:?}"
-            );
+    let knobs: [(&str, Knob); 7] = [
+        ("session_work", |limits, value| limits.session_work = value),
+        ("flow_work", |limits, value| limits.flow_work = value),
+        ("redecode_work", |limits, value| {
+            limits.redecode_work = value
+        }),
+        ("temp_live_bytes", |limits, value| {
+            limits.temp_live_bytes = value
+        }),
+        ("total_live_bytes", |limits, value| {
+            limits.total_live_bytes = value
+        }),
+        ("cache_live_bytes", |limits, value| {
+            limits.cache_live_bytes = value
+        }),
+        ("single_flow_bytes", |limits, value| {
+            limits.single_flow_bytes = value
+        }),
+    ];
+    // Fine steps where the flows of this image stop, coarse ones above.
+    let values = (0..2_000u64)
+        .step_by(7)
+        .chain((2_000..400_000).step_by(1_009));
+    for (name, knob) in knobs {
+        let mut stopped = 0;
+        for value in values.clone() {
+            let outcomes = outcomes_under(&data, &sites, |limits| knob(limits, value));
+            stopped += usize::from(outcomes != full);
+            for (outcome, whole) in outcomes.iter().zip(&full) {
+                assert!(
+                    outcome == whole || matches!(outcome, CaseOutcome::NotAnalyzed(_)),
+                    "{name} = {value}: {outcome:?} where the full budget gives {whole:?}"
+                );
+            }
         }
+        assert!(stopped > 0, "{name} never stopped anything");
     }
-    assert!(stopped > 0);
+}
+
+#[test]
+fn a_flow_cut_by_its_own_quota_refuses_nothing() {
+    // Under 161 bytes for one flow, the flow of F1 stops before the bound,
+    // and only F2, which jumps past it, holds the jump.
+    let (data, sites) = every_kind();
+    let set = |limits: &mut CfgLimits| limits.single_flow_bytes = 161;
+    let site = [sites[1]];
+    assert_eq!(
+        outcomes_under(&data, &site, set),
+        vec![CaseOutcome::NotAnalyzed(Exhaustion::Cfg(
+            CfgResource::SingleFlow
+        ))]
+    );
 }
 
 #[test]

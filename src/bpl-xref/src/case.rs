@@ -34,10 +34,16 @@
 //!
 //! A refused table (`NoBound`, `AmbiguousBound`, `Truncated`,
 //! `TargetInvalid` and the other reasons of the recognizer) prints its reason
-//! and no target, `NoBound` with the line of the Python reference. Two
-//! owners of the same strength print `owners disagree`, since the claim
-//! does not resolve a conflict. A quota and an address outside code each
-//! have their own line.
+//! and no target, `NoBound` with the line of the Python reference. A weak
+//! flow proves no refusal either, so its refusal keeps the line
+//! `evidence: flow is partial`. Two owners of the same strength print
+//! `owners disagree`, since the claim does not resolve a conflict. An
+//! address outside code has its own line.
+//!
+//! The budget never decides an answer. When a quota stopped the work for a
+//! site, refused one of its candidates or weakened the flow of one
+//! ([`AddressClaim::weakened`]), the site is `not analyzed (work budget)`,
+//! so a smaller budget only turns answers into that line.
 //!
 //! The arithmetic on the selector right before the comparison is listed as
 //! the Python reference lists it. In a flow it is read from the block of the
@@ -55,7 +61,7 @@ use crate::cfg::{
     PartialReason, RedecodeKind, RunBound, UnresolvedReason, Visit, WorkKind, run_bound, run_table,
     table_form,
 };
-use crate::claim::{AddressClaim, Gap, OwnerClaim, SiteClaim, SiteDoubt, Weakness};
+use crate::claim::{AddressClaim, Gap, OwnerClaim, SiteClaim, SiteDoubt, Weakness, budget_cause};
 use crate::locate::{Coverage, Exhaustion, Place, Symbol};
 use crate::strings::safe_bytes;
 use crate::x86::{Instruction, Mnemonic, OperandKind, Register, format_instruction};
@@ -166,10 +172,12 @@ pub enum CaseOutcome {
     NotThroughTable {
         jump: String,
     },
-    /// The flow of `start` recognizes no table at the jump.
+    /// The flow of `start` recognizes no table at the jump. `weakness` is
+    /// why that flow proves nothing alone, `None` when it is exact.
     Refused {
         reason: UnresolvedReason,
         start: Va,
+        weakness: Option<Weakness>,
     },
     /// No recovered flow covers the jump, and the bytes before it hold no
     /// bound evidence.
@@ -201,7 +209,9 @@ pub enum CaseOutcome {
     NotRecovered {
         nearest: Option<Va>,
     },
-    /// A quota stopped the work for the address.
+    /// A quota stopped the work for the address, refused a candidate or
+    /// weakened the flow of one ([`AddressClaim::weakened`]), so a larger
+    /// budget could give another answer.
     NotAnalyzed(Exhaustion),
     /// The address is in no executable code with file bytes.
     NotCode(Place),
@@ -414,6 +424,12 @@ fn prepare(
         OwnerClaim::NotAnalyzed { cause, .. } => return Ok(Done(CaseOutcome::NotAnalyzed(cause))),
         _ => {}
     }
+    // Every answer below depends on what the candidates say. When a quota
+    // refused one of them or weakened its flow, a larger budget could make
+    // it say something else, so the budget would decide the answer.
+    if let Some(cause) = claim.refusal.or(claim.weakened) {
+        return Ok(Done(CaseOutcome::NotAnalyzed(cause)));
+    }
     // A flow that holds the address inside an instruction or table data
     // never runs what its bytes decode to. It may only be the nearest flow,
     // and the line says which flow it is.
@@ -501,25 +517,18 @@ fn with_flow(
     hold: Hold,
     claim: &AddressClaim,
 ) -> Result<CaseOutcome, CfgError> {
-    let hold = match hold {
-        Hold::Weak(_) => hold,
-        // The claim saw the flow exact. Built again under a spent quota it
-        // may not be, and then nothing is analyzed.
-        _ if flow.status == FlowStatus::Complete
-            && flow.overlap_resolution == OverlapResolution::Exact =>
-        {
-            hold
-        }
-        _ => match flow.status {
-            FlowStatus::Partial(PartialReason::Resource(resource)) => {
-                return Ok(CaseOutcome::NotAnalyzed(Exhaustion::Cfg(resource)));
-            }
-            _ if flow.overlap_resolution == OverlapResolution::Greedy => {
-                Hold::Weak(Weakness::Greedy)
-            }
-            status => Hold::Weak(Weakness::Partial { status }),
-        },
-    };
+    // The claim saw no flow that the budget weakened. Built again under a
+    // spent quota this one may be, and then nothing is analyzed.
+    if let Some(cause) = budget_cause(flow.status, flow.overlap_resolution) {
+        return Ok(CaseOutcome::NotAnalyzed(cause));
+    }
+    let exact =
+        flow.status == FlowStatus::Complete && flow.overlap_resolution == OverlapResolution::Exact;
+    if !exact && !matches!(hold, Hold::Weak(_)) {
+        return Err(CfgError::Internal(
+            "the flow of an exact claim is not exact when built again",
+        ));
+    }
     from_flow(image, flow, cfg, site, start, hold, claim)
 }
 
@@ -552,9 +561,15 @@ fn from_flow(
         .iter()
         .find(|edge| edge.site_rva == rva && is_table_refusal(edge.reason))
     {
+        // The refusal of an exact flow holds whoever else reaches the jump.
+        // A weak flow proves no refusal, so it keeps its weakness.
         return Ok(CaseOutcome::Refused {
             reason: edge.reason,
             start,
+            weakness: match hold {
+                Hold::Weak(weakness) => Some(weakness),
+                Hold::Exact | Hold::NotExclusive(_) => None,
+            },
         });
     }
     // The flow does not start an instruction at the jump. The site axis of
@@ -1224,17 +1239,29 @@ fn write_outcome<W: Write>(
         CaseOutcome::NotThroughTable { jump } => {
             writeln!(out, "{argument}: not a jump through a table: {jump}")?;
         }
-        CaseOutcome::NoBound
-        | CaseOutcome::Refused {
-            reason: UnresolvedReason::JumpTableNoBound,
-            ..
-        } => writeln!(out, "{argument}: {NO_BOUND}")?,
-        CaseOutcome::Refused { reason, .. } => {
-            writeln!(
-                out,
-                "{argument}: jump table refused: {}",
-                refusal_text(*reason)
-            )?;
+        CaseOutcome::NoBound => writeln!(out, "{argument}: {NO_BOUND}")?,
+        CaseOutcome::Refused {
+            reason,
+            start,
+            weakness,
+        } => {
+            if *reason == UnresolvedReason::JumpTableNoBound {
+                writeln!(out, "{argument}: {NO_BOUND}")?;
+            } else {
+                writeln!(
+                    out,
+                    "{argument}: jump table refused: {}",
+                    refusal_text(*reason)
+                )?;
+            }
+            if let Some(weakness) = weakness {
+                writeln!(
+                    out,
+                    "    evidence: flow is partial ({}), from the flow of {}",
+                    weakness_text(*weakness),
+                    site(*start)
+                )?;
+            }
         }
         CaseOutcome::Inside { start, at, data } => {
             let what = if *data {
