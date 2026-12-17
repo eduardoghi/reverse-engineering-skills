@@ -1269,3 +1269,81 @@ fn measure_finish_margins() {
         );
     }
 }
+
+/// No claim rests on a flow of the greedy fallback. In the counterexample
+/// under an export, the exact flow holds the `ret` at 8 inside the `mov` at
+/// 5 and is partial by the structural conflict of the `je` into the `mov`,
+/// so the site is neither dropped nor confirmed. The greedy flow keeps the
+/// `ret` instead, and the claims name the fallback as the reason.
+#[test]
+fn no_claim_rests_on_a_flow_of_the_greedy_fallback() {
+    use super::locate_images::Pe;
+    use crate::claim::{HeuristicReason, OwnerClaim, SiteClaim};
+    use crate::locate::{Coverage, DecodedAt, Locator, Owner};
+    warm_up();
+    const START: u32 = 0x1100;
+    let mut pe = Pe::new();
+    pe.code(START, &fallback_counterexample())
+        .export("@Unit@Counter$qqrv", START);
+    let data = pe.build();
+    let site = Va(BASE + u64::from(START + 8));
+    let answers = || {
+        let mut parent = Budget::default();
+        let prepared = prepare(&data, &mut parent);
+        let locator = Locator::new(
+            &prepared.indexes.view,
+            &prepared.indexes.exports,
+            &prepared.indexes.imports,
+            &prepared.indexes.classes,
+            &prepared.index,
+            &mut parent,
+        )
+        .unwrap();
+        let limits = CfgLimits::for_budget(&parent, 0x2000);
+        let mut budget = CfgBudget::new(&mut parent, limits);
+        let mut cache = FlowCache::new();
+        let decoded = locator.decoded_at(&mut cache, &mut budget, site).unwrap();
+        let owner = locator.owner_of(&mut cache, &mut budget, site).unwrap();
+        let sites = locator
+            .site_claims_many(&mut cache, &mut budget, &[site])
+            .unwrap();
+        let owners = locator
+            .owner_claims_many(&mut cache, &mut budget, &[site])
+            .unwrap();
+        (decoded, owner, sites[0], owners[0])
+    };
+    let (decoded, owner, site_claim, owner_claim) = answers();
+    let DecodedAt::Insufficient(seen) = decoded else {
+        panic!("{decoded:?}")
+    };
+    let mov = Va(BASE + u64::from(START + 5));
+    assert_eq!(seen.coverage, Coverage::Inside { start: mov, len: 5 });
+    assert_eq!(seen.via.overlap_resolution, OverlapResolution::Exact);
+    let conflict = HeuristicReason::PartialFlow {
+        status: FlowStatus::Partial(PartialReason::StructuralConflict),
+    };
+    assert_eq!(owner, Owner::Insufficient(seen));
+    assert_eq!(site_claim, SiteClaim::Unverified { reason: conflict });
+    assert_eq!(
+        owner_claim,
+        OwnerClaim::Heuristic {
+            start: Some(seen.via.flow.start),
+            reason: conflict,
+        }
+    );
+    let (decoded, _, site_claim, owner_claim) = skipping_exact(answers);
+    let DecodedAt::Insufficient(seen) = decoded else {
+        panic!("{decoded:?}")
+    };
+    assert_eq!(seen.coverage, Coverage::Start { len: 1 });
+    assert_eq!(seen.via.overlap_resolution, OverlapResolution::Greedy);
+    let greedy = HeuristicReason::GreedyFlow;
+    assert_eq!(site_claim, SiteClaim::Unverified { reason: greedy });
+    assert_eq!(
+        owner_claim,
+        OwnerClaim::Heuristic {
+            start: Some(seen.via.flow.start),
+            reason: greedy,
+        }
+    );
+}

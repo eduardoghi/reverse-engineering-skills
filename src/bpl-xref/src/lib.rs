@@ -5,6 +5,7 @@
 
 mod address;
 pub mod cfg;
+pub mod claim;
 pub mod code_index;
 mod commands;
 mod dfm;

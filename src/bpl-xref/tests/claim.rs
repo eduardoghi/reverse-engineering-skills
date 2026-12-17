@@ -1,0 +1,484 @@
+#![forbid(unsafe_code)]
+
+//! Owner and site claims over real flows of generated images.
+
+use bpl_xref::cfg::{CfgBudget, CfgLimits, CfgResource, FlowCache, FlowStatus};
+use bpl_xref::claim::{HeuristicReason, OwnerClaim, SiteClaim, Unsettled};
+use bpl_xref::locate::{Exhaustion, Locator, LocatorTables, Owner};
+use bpl_xref::{Budget, ClassIndex, CodeIndex, ExportTable, ImportTable, PeView, Va};
+
+#[path = "support/locate_images.rs"]
+mod locate_images;
+use locate_images::*;
+
+fn va(rva: u32) -> Va {
+    Va(BASE + u64::from(rva))
+}
+
+/// Owner, owner claim and site claim of each address, in one session with
+/// `flow_work` as the work of one flow.
+fn claims(data: &[u8], vas: &[Va], flow_work: Option<u64>) -> Vec<(Owner, OwnerClaim, SiteClaim)> {
+    claims_with(data, vas, |limits| {
+        if let Some(work) = flow_work {
+            limits.flow_work = work;
+        }
+    })
+}
+
+fn claims_with(
+    data: &[u8],
+    vas: &[Va],
+    adjust: impl Fn(&mut CfgLimits),
+) -> Vec<(Owner, OwnerClaim, SiteClaim)> {
+    let mut parent = Budget::default();
+    let view = PeView::parse(data, &mut parent).unwrap();
+    let exports = ExportTable::parse(&view, &mut parent).unwrap();
+    let imports = ImportTable::parse(&view, &mut parent).unwrap();
+    let classes = ClassIndex::discover(&view, &mut parent).unwrap();
+    let index = CodeIndex::build(&view, &exports, &imports, &classes, &mut parent).unwrap();
+    let locator = Locator::new(&view, &exports, &imports, &classes, &index, &mut parent).unwrap();
+    let mut limits = CfgLimits::for_budget(&parent, TEXT_RAW as u64);
+    adjust(&mut limits);
+    let mut budget = CfgBudget::new(&mut parent, limits);
+    let mut cache = FlowCache::new();
+    let owners = locator.owner_of_many(&mut cache, &mut budget, vas).unwrap();
+    let claims = locator
+        .owner_claims_many(&mut cache, &mut budget, vas)
+        .unwrap();
+    let sites = locator
+        .site_claims_many(&mut cache, &mut budget, vas)
+        .unwrap();
+    owners
+        .into_iter()
+        .zip(claims)
+        .zip(sites)
+        .map(|((owner, claim), site)| (owner, claim, site))
+        .collect()
+}
+
+const PROLOGUE_NOP: [u8; 4] = [0x55, 0x8b, 0xec, 0x90];
+const POP_RET: [u8; 2] = [0x5d, 0xc3];
+
+#[test]
+fn a_lone_complete_weak_start_is_verified() {
+    const START: u32 = 0x1100;
+    let mut pe = Pe::new();
+    pe.code(START, &PROLOGUE_NOP).code(START + 4, &POP_RET);
+    let data = pe.build();
+    let [(owner, claim, site)] = claims(&data, &[va(START + 4)], None)[..] else {
+        unreachable!()
+    };
+    let Owner::Verified { via } = owner else {
+        panic!("{owner:?}")
+    };
+    assert_eq!(via.flow.start, va(START));
+    assert_eq!(claim, OwnerClaim::Verified { via });
+    assert_eq!(site, SiteClaim::Confirmed { len: 1, via });
+    // Inside `mov ebp, esp` the site is dropped, with the same flow.
+    let [(_, _, inside)] = claims(&data, &[va(START + 2)], None)[..] else {
+        unreachable!()
+    };
+    assert_eq!(
+        inside,
+        SiteClaim::InsideInstruction {
+            start: va(START + 1),
+            len: 2,
+            via
+        }
+    );
+}
+
+/// Two weak starts whose complete flows both reach the address. The
+/// Locator names the nearest, and the claim does not choose (D14).
+#[test]
+fn a_competitor_of_the_same_strength_that_covers_the_address_keeps_it_heuristic() {
+    const OUTER: u32 = 0x1100;
+    const INNER: u32 = 0x1104;
+    let mut pe = Pe::new();
+    pe.code(OUTER, &PROLOGUE_NOP)
+        .code(INNER, &PROLOGUE_NOP)
+        .code(INNER + 4, &POP_RET);
+    let data = pe.build();
+    let [(owner, claim, site)] = claims(&data, &[va(INNER + 4)], None)[..] else {
+        unreachable!()
+    };
+    assert!(matches!(owner, Owner::Verified { via } if via.flow.start == va(INNER)));
+    assert_eq!(
+        claim,
+        OwnerClaim::Heuristic {
+            start: Some(va(INNER)),
+            reason: HeuristicReason::ConflictingCandidates { other: va(OUTER) },
+        }
+    );
+    // Both flows agree that an instruction starts there.
+    assert!(matches!(site, SiteClaim::Confirmed { len: 1, .. }));
+}
+
+/// An export wins over the weak starts that also reach the address, which
+/// are weaker and not competitors.
+#[test]
+fn weaker_candidates_that_cover_the_address_do_not_compete() {
+    const WEAK: u32 = 0x1100;
+    const EXPORT: u32 = 0x1104;
+    let mut pe = Pe::new();
+    pe.code(WEAK, &PROLOGUE_NOP)
+        .code(EXPORT, &PROLOGUE_NOP)
+        .code(EXPORT + 4, &POP_RET)
+        .export("@Unit@Owner$qqrv", EXPORT);
+    let data = pe.build();
+    let [(owner, claim, _)] = claims(&data, &[va(EXPORT + 4)], None)[..] else {
+        unreachable!()
+    };
+    let Owner::Verified { via } = owner else {
+        panic!("{owner:?}")
+    };
+    assert_eq!(via.flow.start, va(EXPORT));
+    assert_eq!(claim, OwnerClaim::Verified { via });
+}
+
+/// The farther weak start jumps to a long body that its flow work does not
+/// cover. Its flow stops by `FlowWork` without reaching the address, so it
+/// could reach it with more work.
+#[test]
+fn a_competitor_stopped_by_its_flow_work_keeps_the_owner_heuristic() {
+    const FAR: u32 = 0x1100;
+    const NEAR: u32 = 0x1108;
+    const BODY: u32 = 0x1800;
+    let mut pe = Pe::new();
+    let mut far = vec![0x55, 0x8b, 0xec, 0xe9];
+    far.extend_from_slice(&(BODY - (FAR + 8)).to_le_bytes());
+    pe.code(FAR, &far)
+        .code(NEAR, &[0x55, 0x8b, 0xec, 0x5d, 0xc3])
+        .code(BODY, &[0x90; 3000])
+        .code(BODY + 3000, &[0xc3]);
+    let data = pe.build();
+    let site = va(NEAR + 3);
+    let [(owner, claim, site_claim)] = claims(&data, &[site], Some(40_000))[..] else {
+        unreachable!()
+    };
+    let Owner::Verified { via } = owner else {
+        panic!("{owner:?}")
+    };
+    assert_eq!(via.flow.start, va(NEAR));
+    assert_eq!(via.status, FlowStatus::Complete);
+    let cause = Unsettled::Quota(CfgResource::FlowWork);
+    assert_eq!(
+        claim,
+        OwnerClaim::Heuristic {
+            start: Some(va(NEAR)),
+            reason: HeuristicReason::CompetitorBudget {
+                competitor: va(FAR),
+                cause,
+            },
+        }
+    );
+    // The stopped flow could also disagree about the instruction.
+    assert_eq!(
+        site_claim,
+        SiteClaim::Unverified {
+            reason: HeuristicReason::CompetitorBudget {
+                competitor: va(FAR),
+                cause,
+            },
+        }
+    );
+    // With the default flow work both flows complete, and the far one
+    // does not reach the address.
+    let [(_, claim, _)] = claims(&data, &[site], None)[..] else {
+        unreachable!()
+    };
+    assert!(claim.is_verified(), "{claim:?}");
+}
+
+/// Weak starts W1 to W4 and an export E before the address. The window
+/// holds E, W4, W3 and W2 and leaves W1 out.
+fn window_image(farthest_returns: bool) -> Vec<u8> {
+    let mut pe = Pe::new();
+    for rva in [0x1100, 0x1104, 0x1108, 0x110c, 0x1110] {
+        pe.code(rva, &PROLOGUE_NOP);
+    }
+    if farthest_returns {
+        pe.code(0x1104, &[0x55, 0x8b, 0xec, 0xc3]);
+    }
+    pe.code(0x1114, &POP_RET).export("@Unit@Owner$qqrv", 0x1110);
+    pe.build()
+}
+
+#[test]
+fn the_window_keeps_the_owner_heuristic_when_its_farthest_candidate_covers_the_address() {
+    let data = window_image(false);
+    let [(owner, claim, site)] = claims(&data, &[va(0x1114)], None)[..] else {
+        unreachable!()
+    };
+    assert!(matches!(owner, Owner::Verified { via } if via.flow.start == va(0x1110)));
+    let reason = HeuristicReason::SearchWindow {
+        farthest: va(0x1104),
+    };
+    assert_eq!(
+        claim,
+        OwnerClaim::Heuristic {
+            start: Some(va(0x1110)),
+            reason,
+        }
+    );
+    assert_eq!(site, SiteClaim::Unverified { reason });
+    // When the farthest candidate returns before the address, a start
+    // beyond it would have to pass over its code.
+    let data = window_image(true);
+    let [(_, claim, site)] = claims(&data, &[va(0x1114)], None)[..] else {
+        unreachable!()
+    };
+    assert!(claim.is_verified(), "{claim:?}");
+    assert!(matches!(site, SiteClaim::Confirmed { .. }), "{site:?}");
+}
+
+#[test]
+fn quotas_and_places_keep_their_own_states() {
+    const START: u32 = 0x1100;
+    let mut pe = Pe::new();
+    pe.code(START, &PROLOGUE_NOP).code(START + 4, &POP_RET);
+    let data = pe.build();
+    let data_va = va(DATA_RVA);
+    let [(_, claim, site)] = claims(&data, &[data_va], None)[..] else {
+        unreachable!()
+    };
+    assert!(matches!(claim, OwnerClaim::NotCode(_)), "{claim:?}");
+    assert!(matches!(site, SiteClaim::NotCode(_)), "{site:?}");
+    // A flow work below the first instruction stops every flow by a quota
+    // of its own, which is not exhaustion of the session, and no flow
+    // answers.
+    let [(owner, claim, site)] = claims(&data, &[va(START + 4)], Some(1))[..] else {
+        unreachable!()
+    };
+    assert!(matches!(owner, Owner::NotRecovered { .. }), "{owner:?}");
+    assert_eq!(
+        claim,
+        OwnerClaim::Heuristic {
+            start: Some(va(START)),
+            reason: HeuristicReason::NoCoverage
+        }
+    );
+    assert_eq!(
+        site,
+        SiteClaim::Unverified {
+            reason: HeuristicReason::NoCoverage
+        }
+    );
+    // A session quota is exhaustion, never another answer.
+    let [(owner, claim, site)] = claims_with(&data, &[va(START + 4)], |limits| {
+        limits.session_work = 1;
+        limits.flow_work = 1;
+    })[..] else {
+        unreachable!()
+    };
+    let Owner::Budget(exhaustion) = owner else {
+        panic!("{owner:?}")
+    };
+    assert!(matches!(
+        exhaustion,
+        Exhaustion::Cfg(CfgResource::SessionWork)
+    ));
+    assert_eq!(claim, OwnerClaim::NotAnalyzed(exhaustion));
+    assert_eq!(site, SiteClaim::NotAnalyzed(exhaustion));
+}
+
+#[test]
+fn a_locator_from_kept_tables_answers_the_same_without_work() {
+    const START: u32 = 0x1100;
+    let mut pe = Pe::new();
+    pe.code(START, &PROLOGUE_NOP)
+        .code(START + 4, &POP_RET)
+        .export("@Unit@Owner$qqrv", START)
+        .export("@Unit@Next$qqrv", START + 0x10);
+    let data = pe.build();
+    let mut parent = Budget::default();
+    let view = PeView::parse(&data, &mut parent).unwrap();
+    let exports = ExportTable::parse(&view, &mut parent).unwrap();
+    let imports = ImportTable::parse(&view, &mut parent).unwrap();
+    let classes = ClassIndex::discover(&view, &mut parent).unwrap();
+    let index = CodeIndex::build(&view, &exports, &imports, &classes, &mut parent).unwrap();
+    let before = parent.used();
+    let owned = Locator::new(&view, &exports, &imports, &classes, &index, &mut parent).unwrap();
+    let after_new = parent.used();
+    let tables =
+        LocatorTables::build(&view, &exports, &imports, &classes, &index, &mut parent).unwrap();
+    let after_tables = parent.used();
+    // The tables cost what `new` costs, and a locator from them nothing.
+    assert_eq!(
+        after_new.work - before.work,
+        after_tables.work - after_new.work
+    );
+    assert_eq!(
+        after_new.memory_bytes - before.memory_bytes,
+        after_tables.memory_bytes - after_new.memory_bytes
+    );
+    let borrowed = Locator::from_tables(&view, &imports, &classes, &index, &tables).unwrap();
+    assert_eq!(parent.used(), after_tables);
+    for rva in [START, START + 4, START + 0x10, DATA_RVA] {
+        let at = va(rva);
+        assert_eq!(owned.place(at), borrowed.place(at));
+        assert_eq!(owned.exports_around(at), borrowed.exports_around(at));
+    }
+    // Tables of another image are refused.
+    let mut other = Pe::new();
+    other.code(START, &POP_RET);
+    let other = other.build();
+    let mut scratch = Budget::default();
+    let other_view = PeView::parse(&other, &mut scratch).unwrap();
+    let other_exports = ExportTable::parse(&other_view, &mut scratch).unwrap();
+    let other_imports = ImportTable::parse(&other_view, &mut scratch).unwrap();
+    let other_classes = ClassIndex::discover(&other_view, &mut scratch).unwrap();
+    let other_index = CodeIndex::build(
+        &other_view,
+        &other_exports,
+        &other_imports,
+        &other_classes,
+        &mut scratch,
+    )
+    .unwrap();
+    assert!(
+        Locator::from_tables(
+            &other_view,
+            &other_imports,
+            &other_classes,
+            &other_index,
+            &tables
+        )
+        .is_err()
+    );
+}
+
+/// Generated straight-line and branching code with prologues, for property
+/// checks.
+fn generated(state: &mut u64) -> Vec<u8> {
+    let mut next = || {
+        *state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (*state >> 33) as u32
+    };
+    let mut text = Vec::new();
+    while text.len() < 0x180 {
+        match next() % 12 {
+            0 => text.push(0x90),
+            1 => text.extend_from_slice(&[0x8b, 0xc3]),
+            2 => text.extend_from_slice(&[0xb8, next() as u8, next() as u8, 0, 0]),
+            3 => text.extend_from_slice(&[0x74, (next() % 24) as u8]),
+            4 => text.extend_from_slice(&[0x0f, 0x85, (next() % 64) as u8, 0, 0, 0]),
+            5 => text.extend_from_slice(&[0xe8, (next() % 32) as u8, 0, 0, 0]),
+            6 => text.extend_from_slice(&[0xc3, 0x90, 0x90, 0x90]),
+            7 => {
+                while text.len() % 4 != 3 {
+                    text.push(0x90);
+                }
+                text.extend_from_slice(&[0xc3, 0x55, 0x8b, 0xec]);
+            }
+            8 => text.extend_from_slice(&[0x66, 0x89, 0x45, next() as u8]),
+            _ => text.push(0x50 + (next() % 8) as u8),
+        }
+    }
+    text.push(0xc3);
+    text
+}
+
+/// Claims of a batch equal the claims of single queries in any order, and
+/// every verified owner, confirmed site and dropped site has a complete,
+/// exact flow that holds the address.
+#[test]
+fn claims_are_order_independent_and_facts_rest_on_flows_that_hold_the_address() {
+    let mut state = 0xc1a1_5eedu64;
+    let (mut verified, mut confirmed, mut omitted, mut heuristic) = (0, 0, 0, 0);
+    for _ in 0..60 {
+        let text = generated(&mut state);
+        let mut pe = Pe::new();
+        pe.code(TEXT_RVA + 0x100, &text);
+        let data = pe.build();
+        let mut parent = Budget::default();
+        let view = PeView::parse(&data, &mut parent).unwrap();
+        let exports = ExportTable::parse(&view, &mut parent).unwrap();
+        let imports = ImportTable::parse(&view, &mut parent).unwrap();
+        let classes = ClassIndex::discover(&view, &mut parent).unwrap();
+        let index = CodeIndex::build(&view, &exports, &imports, &classes, &mut parent).unwrap();
+        let locator =
+            Locator::new(&view, &exports, &imports, &classes, &index, &mut parent).unwrap();
+        let vas: Vec<Va> = (0..text.len() as u32)
+            .map(|offset| va(TEXT_RVA + 0x100 + offset))
+            .collect();
+        let limits = CfgLimits::for_budget(&Budget::default(), TEXT_RAW as u64);
+        let batch = |vas: &[Va]| {
+            let mut parent = Budget::default();
+            let mut budget = CfgBudget::new(&mut parent, limits);
+            let mut cache = FlowCache::new();
+            let owners = locator
+                .owner_claims_many(&mut cache, &mut budget, vas)
+                .unwrap();
+            let sites = locator
+                .site_claims_many(&mut cache, &mut budget, vas)
+                .unwrap();
+            (owners, sites)
+        };
+        let (owners, sites) = batch(&vas);
+        let reversed: Vec<Va> = vas.iter().rev().copied().collect();
+        let (mut back_owners, mut back_sites) = batch(&reversed);
+        back_owners.reverse();
+        back_sites.reverse();
+        assert_eq!(owners, back_owners);
+        assert_eq!(sites, back_sites);
+        for (at, &address) in vas.iter().enumerate().step_by(7) {
+            assert_eq!(batch(&[address]), (vec![owners[at]], vec![sites[at]]));
+        }
+        let mut parent = Budget::default();
+        let mut budget = CfgBudget::new(&mut parent, limits);
+        let mut cache = FlowCache::new();
+        let mut holds = |via: bpl_xref::locate::Via, address: Va| {
+            let flow = cache
+                .get(
+                    &view,
+                    &index,
+                    &imports,
+                    via.flow.start,
+                    via.flow.options,
+                    &mut budget,
+                )
+                .unwrap();
+            assert_eq!(flow.status, FlowStatus::Complete);
+            assert_eq!(flow.overlap_resolution, via.overlap_resolution);
+            let rva = view.va_to_rva(address).unwrap();
+            flow.block_at(rva).is_some()
+                || flow
+                    .data_ranges
+                    .iter()
+                    .any(|range| rva.0.wrapping_sub(range.start_rva) < range.len)
+        };
+        for (at, &address) in vas.iter().enumerate() {
+            match owners[at] {
+                OwnerClaim::Verified { via } => {
+                    verified += 1;
+                    assert!(holds(via, address));
+                }
+                OwnerClaim::Heuristic { .. } => heuristic += 1,
+                other => panic!("{other:?}"),
+            }
+            match sites[at] {
+                SiteClaim::Confirmed { via, .. } => {
+                    confirmed += 1;
+                    assert!(holds(via, address));
+                }
+                SiteClaim::InsideInstruction { via, .. } | SiteClaim::InsideData { via, .. } => {
+                    omitted += 1;
+                    assert!(holds(via, address));
+                }
+                SiteClaim::Unverified { .. } => {}
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+    assert!(
+        verified > 1_000 && heuristic > 100,
+        "{verified} {heuristic}"
+    );
+    assert!(
+        confirmed > 1_000 && omitted > 1_000,
+        "{confirmed} {omitted}"
+    );
+}

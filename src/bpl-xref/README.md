@@ -1088,6 +1088,47 @@ covers the address. Within the winning strength, the nearest start wins when
 all agree and the answer is `Ambiguous` otherwise. `NotRecovered` names the
 nearest candidate start, which is not checked to reach the address.
 
+Every positive answer also carries `Via::overlap_resolution`. `LocatorTables`
+holds what `Locator::new` derives from the exports, and `Locator::from_tables`
+groups the indexes of an image with tables already derived for it, without
+work, so a session builds that part once.
+
+### Claims
+
+`claim::OwnerClaim` and `claim::SiteClaim` are what a command may present
+about an address, and the `claim` module is the only place that decides when
+an answer of the Locator becomes a fact. `Locator::owner_claims_many` and
+`Locator::site_claims_many` answer them in batches, like `owner_of_many` and
+`decoded_at_many`, from the same planned candidates.
+
+An owner is `Verified` only when the Locator verified it, its flow is
+`Complete` with an `Exact` overlap resolution, and every competing candidate
+was settled without covering the address. The competitors are the other
+examined candidates whose start evidence is at least as strong. A reliable
+competitor that also covers the address makes the claim heuristic with
+`ConflictingCandidates`, since both flows reaching the address prove
+reachability, not which start is the function. A competitor stopped by a
+quota of its own, chosen by the greedy fallback or hit by cache thrash may
+reach the address with more work, so the claim is heuristic with
+`CompetitorBudget`. A competitor stopped by an invalid instruction or a
+structural conflict is settled. When the window of `MAX_CANDIDATES` starts
+left another start of the section out and the farthest examined candidate
+covers the address or is not settled, the chain of starts that reach the
+address may continue past the window, and the claim is heuristic with
+`SearchWindow`. A farthest candidate that is settled and does not cover the
+address closes the window, which assumes that a function does not pass over
+the code of another, as Delphi functions do not. Every other answer keeps its
+state, `PartialFlow` or `GreedyFlow` for an owner that only such flows reach,
+`ConflictingCandidates` for `Ambiguous`, `NoCoverage` with the nearest start,
+`NotAnalyzed` for a quota and `NotCode` for a place.
+
+A site found by a byte scan is `Confirmed` or dropped (`InsideInstruction`,
+`InsideData`) only from a `Complete`, `Exact` flow with every other examined
+candidate settled, whatever its strength, since any flow can disagree about
+the instruction at the site. The same window rule applies. Every other site
+stays `Unverified` with its reason, so a candidate that no flow recovers is
+kept and marked rather than dropped or stated.
+
 ### Measurements
 
 The probe builds real flows and reports budget and cache counters:

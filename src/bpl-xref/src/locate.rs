@@ -48,13 +48,16 @@
 //! candidate does not hold it, or that it is dead, and `owner_of` never names
 //! an owner from it.
 
+use std::borrow::Cow;
 use std::mem::size_of;
 
 use crate::cfg::{
     BLOCK_NORETURN_CALL, BasicBlock, CfgBudget, CfgError, CfgResource, DataKind, ExceptionFrame,
     FRAME_CONT_UNREACHED, FaultSite, Flow, FlowCache, FlowKey, FlowOptions, FlowStatus,
-    InstructionAt, PartialReason, RedecodeKind, UnresolvedReason, WorkKind, search_work,
+    InstructionAt, OverlapResolution, PartialReason, RedecodeKind, UnresolvedReason, WorkKind,
+    search_work,
 };
+use crate::claim::{self, Candidates, Examined, OwnerClaim, SiteClaim};
 use crate::code_index::{CodeIndex, ExportFunction, FunctionStart, StartEvidence};
 use crate::rtti::ClassEntry;
 use crate::symbols::{ExportKind, ExportTable, ImportSlot, ImportTable, ImportTarget};
@@ -193,6 +196,8 @@ pub struct Via {
     pub evidence: StartEvidence,
     pub status: FlowStatus,
     pub exhaustive: bool,
+    /// Whether the greedy fallback chose the instructions of the flow.
+    pub overlap_resolution: OverlapResolution,
 }
 
 /// How one flow covers an address.
@@ -378,23 +383,32 @@ pub struct Locator<'a> {
     imports: &'a ImportTable<'a>,
     classes: &'a ClassIndex,
     index: &'a CodeIndex<'a>,
+    tables: Cow<'a, LocatorTables>,
+}
+
+/// What a [`Locator`] derives once from the exports of an image. A session
+/// that keeps it builds a `Locator` again with [`Locator::from_tables`]
+/// without deriving it twice.
+#[derive(Clone, Debug)]
+pub struct LocatorTables {
+    image_id: crate::ImageId,
     /// Positions in `CodeIndex::exports` of the exports that may name code.
     neighbors: Vec<u32>,
     /// Addresses whose exports are all classified as data, ascending.
     data_exports: Vec<Va>,
 }
 
-impl<'a> Locator<'a> {
-    /// Groups the indexes of one image. They must all come from `image`,
-    /// otherwise `Error::Malformed("image identity mismatch")`. The list of
-    /// exports used by `exports_around` and the addresses whose exports are
-    /// all data are derived once and charged to `budget`.
-    pub fn new(
-        image: &'a PeView<'a>,
-        exports: &ExportTable<'a>,
-        imports: &'a ImportTable<'a>,
-        classes: &'a ClassIndex,
-        index: &'a CodeIndex<'a>,
+impl LocatorTables {
+    /// Derives the list of exports used by `exports_around` and the
+    /// addresses whose exports are all data, charged to `budget`. The indexes
+    /// must all come from `image`, otherwise `Error::Malformed("image
+    /// identity mismatch")`.
+    pub fn build(
+        image: &PeView<'_>,
+        exports: &ExportTable<'_>,
+        imports: &ImportTable<'_>,
+        classes: &ClassIndex,
+        index: &CodeIndex<'_>,
         budget: &mut Budget,
     ) -> Result<Self> {
         let id = image.id();
@@ -424,12 +438,60 @@ impl<'a> Locator<'a> {
             }
         }
         Ok(Self {
+            image_id: id,
+            neighbors,
+            data_exports,
+        })
+    }
+}
+
+impl<'a> Locator<'a> {
+    /// Groups the indexes of one image. They must all come from `image`,
+    /// otherwise `Error::Malformed("image identity mismatch")`. The list of
+    /// exports used by `exports_around` and the addresses whose exports are
+    /// all data are derived once and charged to `budget`.
+    pub fn new(
+        image: &'a PeView<'a>,
+        exports: &ExportTable<'a>,
+        imports: &'a ImportTable<'a>,
+        classes: &'a ClassIndex,
+        index: &'a CodeIndex<'a>,
+        budget: &mut Budget,
+    ) -> Result<Self> {
+        let tables = LocatorTables::build(image, exports, imports, classes, index, budget)?;
+        Ok(Self {
             image,
             imports,
             classes,
             index,
-            neighbors,
-            data_exports,
+            tables: Cow::Owned(tables),
+        })
+    }
+
+    /// Groups the indexes of one image with tables already derived for it,
+    /// without work. Fails with `Error::Malformed("image identity mismatch")`
+    /// when any of them comes from another image.
+    pub fn from_tables(
+        image: &'a PeView<'a>,
+        imports: &'a ImportTable<'a>,
+        classes: &'a ClassIndex,
+        index: &'a CodeIndex<'a>,
+        tables: &'a LocatorTables,
+    ) -> Result<Self> {
+        let id = image.id();
+        if imports.image_id() != id
+            || classes.image_id() != id
+            || index.image_id() != id
+            || tables.image_id != id
+        {
+            return Err(Error::Malformed("image identity mismatch"));
+        }
+        Ok(Self {
+            image,
+            imports,
+            classes,
+            index,
+            tables: Cow::Borrowed(tables),
         })
     }
 
@@ -489,6 +551,7 @@ impl<'a> Locator<'a> {
             // Any export not classified as data keeps the address out of
             // `data_exports` and conflicts with the proof.
             return self
+                .tables
                 .data_exports
                 .binary_search(&va)
                 .is_ok()
@@ -506,15 +569,13 @@ impl<'a> Locator<'a> {
     /// Nearest exports around `va` that may name code.
     pub fn exports_around(&self, va: Va) -> ExportNeighbors<'a> {
         let exports = self.index.exports();
-        let split = self
-            .neighbors
-            .partition_point(|&position| exports[position as usize].va <= va);
+        let neighbors = &self.tables.neighbors;
+        let split = neighbors.partition_point(|&position| exports[position as usize].va <= va);
         ExportNeighbors {
             prev: split
                 .checked_sub(1)
-                .map(|at| exports[self.neighbors[at] as usize]),
-            next: self
-                .neighbors
+                .map(|at| exports[neighbors[at] as usize]),
+            next: neighbors
                 .get(split)
                 .map(|&position| exports[position as usize]),
         }
@@ -675,6 +736,47 @@ impl<'a> Locator<'a> {
                 Owner::Budget(Exhaustion::Cfg(resource))
             } else {
                 Owner::NotCode(place)
+            }
+        })
+    }
+
+    /// The claim that a command may present about the owner of each address
+    /// of `vas`, in the same order, with the batch behavior of
+    /// `decoded_at_many`. It applies the policy of [`crate::claim`] to what
+    /// `owner_of_many` would answer and to every candidate examined for the
+    /// address. A claim is charged to the parent as an answer, and it is
+    /// smaller than an `Owner`.
+    pub fn owner_claims_many(
+        &self,
+        cache: &mut FlowCache,
+        budget: &mut CfgBudget<'_>,
+        vas: &[Va],
+    ) -> std::result::Result<Vec<OwnerClaim>, CfgError> {
+        self.answer_many(cache, budget, vas, decide_owner_claim, |place, resource| {
+            if place.is_backed_code() {
+                OwnerClaim::NotAnalyzed(Exhaustion::Cfg(resource))
+            } else {
+                OwnerClaim::NotCode(place)
+            }
+        })
+    }
+
+    /// The claim that a command may present about each site of `vas` found
+    /// by a byte scan, whether an instruction starts at it, in the same
+    /// order, with the batch behavior of `decoded_at_many`. It applies the
+    /// policy of [`crate::claim`] to what `decoded_at_many` would answer and
+    /// to every candidate examined for the site.
+    pub fn site_claims_many(
+        &self,
+        cache: &mut FlowCache,
+        budget: &mut CfgBudget<'_>,
+        vas: &[Va],
+    ) -> std::result::Result<Vec<SiteClaim>, CfgError> {
+        self.answer_many(cache, budget, vas, decide_site_claim, |place, resource| {
+            if place.is_backed_code() {
+                SiteClaim::NotAnalyzed(Exhaustion::Cfg(resource))
+            } else {
+                SiteClaim::NotCode(place)
             }
         })
     }
@@ -948,6 +1050,7 @@ impl<'a> Locator<'a> {
             evidence: start.evidence,
             status: flow.status,
             exhaustive: charged.is_ok() && flow.exhaustive(),
+            overlap_resolution: flow.overlap_resolution,
         };
         let record = |planned: &mut [Planned], member: &Member, reliability, fact| {
             let seen = &mut planned[member.planned as usize].seen[usize::from(member.slot)];
@@ -1272,6 +1375,57 @@ fn decide(planned: &Planned) -> DecodedAt {
     }
 }
 
+/// The candidates of an address that a flow answered, nearest first.
+fn examined(planned: &Planned) -> ([Examined; MAX_CANDIDATES], usize) {
+    let mut examined = [Examined {
+        start: unseen().start,
+        via: Via {
+            flow: FlowKey {
+                image_id: crate::ImageId::of(b""),
+                start: Va(0),
+                options: FlowOptions::LOCATE,
+            },
+            evidence: StartEvidence::empty(),
+            status: FlowStatus::Complete,
+            exhaustive: false,
+            overlap_resolution: OverlapResolution::Exact,
+        },
+        reliable: false,
+        covers: false,
+    }; MAX_CANDIDATES];
+    let mut count = 0;
+    for seen in planned.seen() {
+        if let Some(via) = seen.via {
+            examined[count] = Examined {
+                start: seen.start,
+                via,
+                reliable: seen.reliability == Reliability::Reliable,
+                covers: matches!(seen.fact, Fact::Covered(_)),
+            };
+            count += 1;
+        }
+    }
+    (examined, count)
+}
+
+fn decide_owner_claim(planned: &Planned) -> OwnerClaim {
+    let (examined, count) = examined(planned);
+    let candidates = Candidates {
+        examined: &examined[..count],
+        cut: planned.cut,
+    };
+    claim::owner_claim(decide_owner(planned), candidates)
+}
+
+fn decide_site_claim(planned: &Planned) -> SiteClaim {
+    let (examined, count) = examined(planned);
+    let candidates = Candidates {
+        examined: &examined[..count],
+        cut: planned.cut,
+    };
+    claim::site_claim(decide(planned), candidates)
+}
+
 fn decide_owner(planned: &Planned) -> Owner {
     match settled(planned) {
         Some(Ok(place)) => return Owner::NotCode(place),
@@ -1334,6 +1488,7 @@ mod tests {
             evidence: evidence(bits),
             status,
             exhaustive,
+            overlap_resolution: OverlapResolution::Exact,
         }
     }
 
@@ -1380,6 +1535,19 @@ mod tests {
         start: Va(0x40_100e),
         len: 5,
     });
+
+    /// The overlap resolution of `Via` fits in its padding, so the answers
+    /// that the parent pays per address did not grow, and a claim costs no
+    /// more than the answer it comes from.
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn answers_keep_their_size_and_claims_are_not_larger() {
+        assert_eq!(size_of::<Via>(), 56);
+        assert_eq!(size_of::<Owner>(), 144);
+        assert_eq!(size_of::<DecodedAt>(), 144);
+        assert!(size_of::<OwnerClaim>() <= size_of::<Owner>());
+        assert!(size_of::<SiteClaim>() <= size_of::<DecodedAt>());
+    }
 
     #[test]
     fn batch_charges_grow_with_the_batch_and_saturate() {
