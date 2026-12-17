@@ -58,8 +58,8 @@ use crate::cfg::{
     search_work,
 };
 use crate::claim::{
-    self, AddressClaim, BranchSite, Candidate, Encoded, Evidence, OperandClaim, OperandField,
-    OperandSite, Says, StubStart,
+    self, AddressClaim, BranchSite, Candidate, ClaimQuery, Encoded, Evidence, OperandClaim,
+    OperandField, OperandSite, Says, StubStart,
 };
 use crate::code_index::{CodeIndex, ExportFunction, FunctionStart, StartEvidence};
 use crate::rtti::ClassEntry;
@@ -789,11 +789,7 @@ impl<'a> Locator<'a> {
         budget: &mut CfgBudget<'_>,
         vas: &[Va],
     ) -> std::result::Result<Vec<AddressClaim>, CfgError> {
-        let base = self.image.image_base().0;
-        let decide = move |planned: &Planned, _: &Va| {
-            with_evidence(planned, base, |evidence| claim::decide(evidence, None))
-        };
-        self.answer_many(cache, budget, vas, |&va| va, decide, refused_claim)
+        self.claims_of(cache, budget, vas)
     }
 
     /// Like `claims_many`, for sites where a branch scan read a direct branch
@@ -805,20 +801,7 @@ impl<'a> Locator<'a> {
         budget: &mut CfgBudget<'_>,
         sites: &[BranchSite],
     ) -> std::result::Result<Vec<AddressClaim>, CfgError> {
-        let base = self.image.image_base().0;
-        let decide = move |planned: &Planned, site: &BranchSite| {
-            with_evidence(planned, base, |evidence| {
-                claim::decide(evidence, Some(site.target))
-            })
-        };
-        self.answer_many(
-            cache,
-            budget,
-            sites,
-            |site| site.site,
-            decide,
-            refused_claim,
-        )
+        self.claims_of(cache, budget, sites)
     }
 
     /// Like `claims_many`, for the operand sites of references to data, each
@@ -830,19 +813,45 @@ impl<'a> Locator<'a> {
         budget: &mut CfgBudget<'_>,
         sites: &[OperandSite],
     ) -> std::result::Result<Vec<AddressClaim<OperandClaim>>, CfgError> {
+        self.claims_of(cache, budget, sites)
+    }
+
+    fn claims_of<Q: ClaimQuery>(
+        &self,
+        cache: &mut FlowCache,
+        budget: &mut CfgBudget<'_>,
+        queries: &[Q],
+    ) -> std::result::Result<Vec<AddressClaim<Q::Site>>, CfgError> {
         let base = self.image.image_base().0;
-        let decide = move |planned: &Planned, site: &OperandSite| {
-            with_evidence(planned, base, |evidence| {
-                claim::decide_operand(evidence, site.target)
-            })
+        let decide = move |planned: &Planned, query: &Q| {
+            with_evidence(planned, base, |evidence| query.decide(evidence))
         };
-        self.answer_many(
+        self.answer_many(cache, budget, queries, Q::va, decide, refused_claim)
+    }
+
+    /// The claims of `queries` into `answers`, a buffer that the caller
+    /// owns, already paid for and keeps empty with room for every query
+    /// (`answer_into`), so that a session asking many batches pays for one
+    /// buffer.
+    pub(crate) fn claims_into<Q: ClaimQuery>(
+        &self,
+        cache: &mut FlowCache,
+        budget: &mut CfgBudget<'_>,
+        queries: &[Q],
+        answers: &mut Vec<AddressClaim<Q::Site>>,
+    ) -> std::result::Result<(), CfgError> {
+        let base = self.image.image_base().0;
+        let decide = move |planned: &Planned, query: &Q| {
+            with_evidence(planned, base, |evidence| query.decide(evidence))
+        };
+        self.answer_into(
             cache,
             budget,
-            sites,
-            |site| site.site,
+            queries,
+            Q::va,
             decide,
             refused_claim,
+            answers,
         )
     }
 
@@ -937,6 +946,51 @@ impl<'a> Locator<'a> {
             #[cfg(test)]
             crate::test_alloc::charge((capacity - charges.answer_bytes) as i64);
         }
+        self.fill(cache, budget, keys, address, decide, refused, &mut answers)?;
+        Ok(answers)
+    }
+
+    /// Answers into `answers`, which the caller owns and already paid for,
+    /// with the batch behavior of `answer_many` and the placement work
+    /// charged the same way. It must be empty with room for every key, so
+    /// it is never reallocated. A caller that asks many batches reuses one
+    /// buffer instead of paying for the answers of every batch.
+    #[allow(clippy::too_many_arguments)]
+    fn answer_into<K, T>(
+        &self,
+        cache: &mut FlowCache,
+        budget: &mut CfgBudget<'_>,
+        keys: &[K],
+        address: impl Fn(&K) -> Va,
+        decide: impl Fn(&Planned, &K) -> T,
+        refused: impl Fn(Place, CfgResource) -> T,
+        answers: &mut Vec<T>,
+    ) -> std::result::Result<(), CfgError> {
+        if !answers.is_empty() || answers.capacity() < keys.len() {
+            return Err(CfgError::Internal("the answer buffer is too small"));
+        }
+        let charges = BatchCharges::of::<T>(keys.len());
+        budget
+            .parent_mut()
+            .work(charges.place_work)
+            .map_err(|_| CfgError::Exhausted(CfgResource::ParentWork))?;
+        self.fill(cache, budget, keys, address, decide, refused, answers)
+    }
+
+    /// Observes every key and writes its answer, the part of a batch after
+    /// the answers were paid for.
+    #[allow(clippy::too_many_arguments)]
+    fn fill<K, T>(
+        &self,
+        cache: &mut FlowCache,
+        budget: &mut CfgBudget<'_>,
+        keys: &[K],
+        address: impl Fn(&K) -> Va,
+        decide: impl Fn(&Planned, &K) -> T,
+        refused: impl Fn(Place, CfgResource) -> T,
+        answers: &mut Vec<T>,
+    ) -> std::result::Result<(), CfgError> {
+        let charges = BatchCharges::of::<T>(keys.len());
         let refuse = |answers: &mut Vec<T>, resource| {
             answers.clear();
             answers.extend(
@@ -945,8 +999,8 @@ impl<'a> Locator<'a> {
             );
         };
         if let Err(stop) = budget.reserve_temp(charges.working_bytes) {
-            refuse(&mut answers, stop.resource());
-            return Ok(answers);
+            refuse(answers, stop.resource());
+            return Ok(());
         }
         let mut distinct_bytes = 0;
         let result = self
@@ -970,10 +1024,10 @@ impl<'a> Locator<'a> {
             FaultSite::LocatorBatch,
         );
         match result {
-            Ok(()) => Ok(answers),
+            Ok(()) => Ok(()),
             Err(CfgError::Exhausted(resource)) => {
-                refuse(&mut answers, resource);
-                Ok(answers)
+                refuse(answers, resource);
+                Ok(())
             }
             Err(error) => Err(error),
         }

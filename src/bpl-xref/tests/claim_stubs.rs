@@ -175,7 +175,9 @@ fn a_branch_scan_checks_the_target_of_a_stub_start() {
             check: StubCheck::TargetMismatch { target },
         })
     );
-    assert_eq!(claims.attribution.sites.confirmed, 1);
+    assert_eq!(claims.attribution.sites.confirmed.frame_stub, 1);
+    assert_eq!(claims.attribution.sites.confirmed.flow, 0);
+    assert_eq!(claims.attribution.owners.exclusive.frame_stub, 2);
     assert_eq!(claims.attribution.sites.unverified, 1);
     // Without a target, the stub start is only associated with the frame.
     let plain = analysis.claims(&[va(HANDLER)]).unwrap();

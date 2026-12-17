@@ -29,7 +29,7 @@
 use std::fmt;
 
 use crate::cfg::{CacheStats, CfgBudget, CfgError, CfgLimits, CfgResource, CfgStats, FlowCache};
-use crate::claim::{AddressClaim, OperandClaim, OwnerClaim, SiteAxis, SiteLevel};
+use crate::claim::{AddressClaim, ClaimQuery, Link, OperandClaim, OwnerClaim, SiteAxis, SiteLevel};
 pub use crate::claim::{BranchSite, OperandSite};
 use crate::code_index::CodeIndex;
 use crate::locate::{Exhaustion, ExportNeighbors, Locator, LocatorTables, Place, Symbol};
@@ -389,24 +389,14 @@ impl<'a, 'p> Analysis<'a, 'p> {
     /// of an exception stub is never confirmed (`StubCheck::TargetUnchecked`),
     /// so a branch scan asks [`Analysis::branch_claims`] instead.
     pub fn claims(&mut self, vas: &[Va]) -> Result<Claims<AddressClaim>, AnalysisError> {
-        self.run(
-            vas,
-            |&va| va,
-            |locator, cache, cfg, batch| locator.claims_many(cache, cfg, batch),
-            |claim| claim,
-        )
+        self.run(vas, |claim| claim)
     }
 
     /// Owner claims of `vas`, in the same order, under the batch policy of
     /// the session. Each claim is the owner axis of [`Analysis::claims`],
     /// kept alone so that a query of many addresses pays for less memory.
     pub fn owner_claims(&mut self, vas: &[Va]) -> Result<Claims<OwnerClaim>, AnalysisError> {
-        self.run(
-            vas,
-            |&va| va,
-            |locator, cache, cfg, batch| locator.claims_many(cache, cfg, batch),
-            |claim| claim.owner,
-        )
+        self.run(vas, |claim| claim.owner)
     }
 
     /// Claims of sites found by a branch scan, in the same order. A site
@@ -416,12 +406,7 @@ impl<'a, 'p> Analysis<'a, 'p> {
         &mut self,
         sites: &[BranchSite],
     ) -> Result<Claims<AddressClaim>, AnalysisError> {
-        self.run(
-            sites,
-            |site| site.site,
-            |locator, cache, cfg, batch| locator.branch_claims_many(cache, cfg, batch),
-            |claim| claim,
-        )
+        self.run(sites, |claim| claim)
     }
 
     /// Claims of the operand sites of references to data, in the same order,
@@ -432,26 +417,15 @@ impl<'a, 'p> Analysis<'a, 'p> {
         &mut self,
         sites: &[OperandSite],
     ) -> Result<Claims<AddressClaim<OperandClaim>>, AnalysisError> {
-        self.run(
-            sites,
-            |site| site.site,
-            |locator, cache, cfg, batch| locator.operand_claims_many(cache, cfg, batch),
-            |claim| claim,
-        )
+        self.run(sites, |claim| claim)
     }
 
-    fn run<K: Copy + Ord, S: SiteAxis, T: Copy>(
+    fn run<K: ClaimQuery + Ord, T: Copy>(
         &mut self,
         keys: &[K],
-        address: impl Fn(&K) -> Va,
-        ask: impl Fn(
-            &Locator<'_>,
-            &mut FlowCache,
-            &mut CfgBudget<'p>,
-            &[K],
-        ) -> Result<Vec<AddressClaim<S>>, CfgError>,
-        project: impl Fn(AddressClaim<S>) -> T,
+        project: impl Fn(AddressClaim<K::Site>) -> T,
     ) -> Result<Claims<T>, AnalysisError> {
+        let address = K::va;
         // Nothing to place, so nothing is built.
         if keys.is_empty() {
             return Ok(Claims {
@@ -484,6 +458,9 @@ impl<'a, 'p> Analysis<'a, 'p> {
         budget.allocate(&mut per_site, distinct)?;
         let mut claims: Vec<T> = Vec::new();
         budget.allocate(&mut claims, keys.len())?;
+        // One answer buffer serves every batch, paid for once.
+        let mut answers: Vec<AddressClaim<K::Site>> = Vec::new();
+        budget.allocate(&mut answers, distinct.min(CLAIM_BATCH))?;
         for &at in &order {
             let key = keys[at as usize];
             if sites.last() != Some(&key) {
@@ -498,12 +475,13 @@ impl<'a, 'p> Analysis<'a, 'p> {
             // The answers of an asked batch, or whether the parent paid for
             // placing a batch that is not asked and the quota of its claims.
             let mut refused = stop.map(|refusal| refusal.cause);
-            let mut answers = Vec::new();
+            answers.clear();
             if refused.is_none() {
-                let asked =
-                    self.with_locator(|locator, cache, cfg| ask(locator, cache, cfg, batch))?;
+                let asked = self.with_locator(|locator, cache, cfg| {
+                    locator.claims_into(cache, cfg, batch, &mut answers)
+                })?;
                 match asked {
-                    Ok(asked) => answers = asked,
+                    Ok(()) => {}
                     Err(CfgError::Exhausted(resource)) => {
                         let cause = Exhaustion::Cfg(resource);
                         stop = Some(Refusal {
@@ -581,11 +559,36 @@ pub struct Refusal {
     pub cause: Exhaustion,
 }
 
+/// Claims of one positive level, apart by how the evidence holds the
+/// address. `flow` counts the ones that the CFG reaches, `frame_stub` the
+/// ones that only the stub of an exception frame associates with the frame
+/// (`Link::FrameStub`, `SiteProof::FrameStub`), a structural association
+/// rather than reach.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ByLink {
+    pub flow: u64,
+    pub frame_stub: u64,
+}
+
+impl ByLink {
+    pub fn total(&self) -> u64 {
+        self.flow + self.frame_stub
+    }
+
+    fn add(&mut self, frame_stub: bool) {
+        if frame_stub {
+            self.frame_stub += 1;
+        } else {
+            self.flow += 1;
+        }
+    }
+}
+
 /// Owner claims of the distinct queries, by level.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct OwnerCounts {
-    pub exclusive: u64,
-    pub reached: u64,
+    pub exclusive: ByLink,
+    pub reached: ByLink,
     pub conflict: u64,
     pub probable: u64,
     pub not_recovered: u64,
@@ -597,7 +600,7 @@ pub struct OwnerCounts {
 /// sites proven inside another instruction or table.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct SiteCounts {
-    pub confirmed: u64,
+    pub confirmed: ByLink,
     pub omitted: u64,
     pub unverified: u64,
     pub not_analyzed: u64,
@@ -616,23 +619,24 @@ pub struct Attribution {
 impl Attribution {
     fn count<S: SiteAxis>(&mut self, claim: &AddressClaim<S>) {
         let owners = &mut self.owners;
-        *match claim.owner {
-            OwnerClaim::Exclusive { .. } => &mut owners.exclusive,
-            OwnerClaim::Reached { .. } => &mut owners.reached,
-            OwnerClaim::Conflict { .. } => &mut owners.conflict,
-            OwnerClaim::Probable { .. } => &mut owners.probable,
-            OwnerClaim::NotRecovered { .. } => &mut owners.not_recovered,
-            OwnerClaim::NotAnalyzed { .. } => &mut owners.not_analyzed,
-            OwnerClaim::NotCode(_) => &mut owners.not_code,
-        } += 1;
+        let by_stub = |link: Link| matches!(link, Link::FrameStub { .. });
+        match claim.owner {
+            OwnerClaim::Exclusive { link, .. } => owners.exclusive.add(by_stub(link)),
+            OwnerClaim::Reached { link, .. } => owners.reached.add(by_stub(link)),
+            OwnerClaim::Conflict { .. } => owners.conflict += 1,
+            OwnerClaim::Probable { .. } => owners.probable += 1,
+            OwnerClaim::NotRecovered { .. } => owners.not_recovered += 1,
+            OwnerClaim::NotAnalyzed { .. } => owners.not_analyzed += 1,
+            OwnerClaim::NotCode(_) => owners.not_code += 1,
+        }
         let sites = &mut self.sites;
-        *match claim.site.level() {
-            SiteLevel::Confirmed { .. } => &mut sites.confirmed,
-            SiteLevel::Omitted => &mut sites.omitted,
-            SiteLevel::Unverified => &mut sites.unverified,
-            SiteLevel::NotAnalyzed => &mut sites.not_analyzed,
-            SiteLevel::NotCode => &mut sites.not_code,
-        } += 1;
+        match claim.site.level() {
+            SiteLevel::Confirmed { by_stub } => sites.confirmed.add(by_stub),
+            SiteLevel::Omitted => sites.omitted += 1,
+            SiteLevel::Unverified => sites.unverified += 1,
+            SiteLevel::NotAnalyzed => sites.not_analyzed += 1,
+            SiteLevel::NotCode => sites.not_code += 1,
+        }
     }
 }
 
@@ -702,12 +706,22 @@ impl fmt::Display for WorkSummary {
             Ok(())
         };
         let owners = &attribution.owners;
+        // Only the stub of a frame links some owners, which is not reach.
+        let stub = |count: ByLink, what: &str| {
+            if count.frame_stub > 0 {
+                format!(" ({} {what})", count.frame_stub)
+            } else {
+                String::new()
+            }
+        };
         write!(
             f,
-            "bpl-xref: owners: {} exclusive, {} reached but not proven exclusive, {} in conflict, \
-             {} probable, {} not recovered, {} not analyzed",
-            owners.exclusive,
-            owners.reached,
+            "bpl-xref: owners: {} exclusive{}, {} reached but not proven exclusive{}, \
+             {} in conflict, {} probable, {} not recovered, {} not analyzed",
+            owners.exclusive.total(),
+            stub(owners.exclusive, "only through a frame stub"),
+            owners.reached.total(),
+            stub(owners.reached, "only through a frame stub"),
             owners.conflict,
             owners.probable,
             owners.not_recovered,
@@ -726,9 +740,13 @@ impl fmt::Display for WorkSummary {
             let sites = &attribution.sites;
             write!(
                 f,
-                "\nbpl-xref: sites: {} confirmed, {} inside another instruction, {} unverified, \
+                "\nbpl-xref: sites: {} confirmed{}, {} inside another instruction, {} unverified, \
                  {} not analyzed",
-                sites.confirmed, sites.omitted, sites.unverified, sites.not_analyzed
+                sites.confirmed.total(),
+                stub(sites.confirmed, "by the start of a frame stub"),
+                sites.omitted,
+                sites.unverified,
+                sites.not_analyzed
             )?;
             tail(f, sites.not_code)?;
         }

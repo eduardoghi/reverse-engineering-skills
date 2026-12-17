@@ -1226,10 +1226,14 @@ state nothing about owners or instructions, and a test fails if
 
 `claims`, `branch_claims`, `operand_claims` and `owner_claims` (the owner
 axis alone, which keeps less memory per address) apply the batch policy of
-whole-binary
-consumers. An empty query builds and charges nothing. Otherwise the two sorts
-and the linear passes over the queries are charged with the memory of the
-claims before any flow, and the queries are deduplicated and sorted, then
+whole-binary consumers. An empty query builds and charges nothing. Otherwise
+the two sorts and the linear passes over the queries are charged before any
+flow, with the memory that the query keeps, the claims in the order of the
+input, the order, the distinct queries with their claims and one buffer of at
+most `CLAIM_BATCH` answers that every batch reuses. Per query that is the size
+of two claims plus 12 bytes for an address (236 bytes for `claims`, 108 for
+`owner_claims` on 64-bit targets), and the buffer is fixed (14 KiB). The
+queries are deduplicated and sorted, then
 asked in batches of `CLAIM_BATCH` (128) in ascending order. The first batch
 with a query whose claim has a refusal, or that the parent refused as a
 whole, is the last one asked, its answers are kept, and every later query is
@@ -1239,7 +1243,9 @@ they are `NotAnalyzed` by `ParentWork`, and the first refusal keeps the quota
 that stopped the batches. The claims return in the order of the input, so
 they depend on the set of queries, the budget and the batch size, never on
 order or repetition. `Attribution` counts the claims of the distinct queries
-on both axes by level and keeps the first refusal. `WorkSummary` joins it
+on both axes by level, with exclusive and reached owners and confirmed sites
+apart by link (`ByLink`, the CFG against only the stub of a frame), and keeps
+the first refusal. `WorkSummary` joins it
 with an `Enumeration`, which tells a complete scan for sites from one that a
 quota stopped, after its last examined address or before its first one, so
 the stderr summary of a command never reads an interrupted enumeration as

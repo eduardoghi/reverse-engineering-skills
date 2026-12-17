@@ -669,6 +669,51 @@ pub struct OperandSite {
     pub target: Va,
 }
 
+/// A claim query, the address and what a scan read there, which picks the
+/// site axis and how the evidence decides it.
+pub(crate) trait ClaimQuery: Copy {
+    type Site: SiteAxis;
+    fn va(&self) -> Va;
+    fn decide(&self, evidence: &Evidence<'_>) -> AddressClaim<Self::Site>;
+}
+
+/// A site where an instruction must start, with no branch target.
+impl ClaimQuery for Va {
+    type Site = SiteClaim;
+
+    fn va(&self) -> Va {
+        *self
+    }
+
+    fn decide(&self, evidence: &Evidence<'_>) -> AddressClaim {
+        decide(evidence, None)
+    }
+}
+
+impl ClaimQuery for BranchSite {
+    type Site = SiteClaim;
+
+    fn va(&self) -> Va {
+        self.site
+    }
+
+    fn decide(&self, evidence: &Evidence<'_>) -> AddressClaim {
+        decide(evidence, Some(self.target))
+    }
+}
+
+impl ClaimQuery for OperandSite {
+    type Site = OperandClaim;
+
+    fn va(&self) -> Va {
+        self.site
+    }
+
+    fn decide(&self, evidence: &Evidence<'_>) -> AddressClaim<OperandClaim> {
+        decide_operand(evidence, self.target)
+    }
+}
+
 /// The operand field of an instruction that starts at an address, and the
 /// value it encodes.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
