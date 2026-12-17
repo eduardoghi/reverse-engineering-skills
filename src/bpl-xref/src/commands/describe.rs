@@ -27,6 +27,7 @@
 
 use std::fmt;
 use std::io::Write;
+use std::mem::size_of;
 
 use super::{PROLOGUE, budgeted_format, budgeted_safe_bytes, write_line};
 use crate::analysis::{Analysis, AnalysisError, Attribution, Enumeration, Refusal, WorkSummary};
@@ -97,13 +98,19 @@ impl Plan {
     }
 }
 
-/// Upper bound of the capacity of an owner line.
-const OWNER_LINE: u64 = 96;
+/// The most lines below the `ref` line of a reference in code, an owner
+/// line, the nearest prologue and two exports. The vector that holds them
+/// gets this capacity at once, so it never grows.
+const DETAIL_LINES: usize = 4;
 /// What the owner line and the `?` mark may add to the lines of one reference
-/// in code. Work for the line, its indented copy and its write, and one byte
-/// of mark. Memory for the line and its indented copy.
-const OWNER_WORK: u64 = 3 * OWNER_LINE + 2 * 8 + 1;
-const OWNER_MEMORY: u64 = 2 * OWNER_LINE + 8;
+/// in code. Work for the line, its indented copy, its write and one byte of
+/// mark. Memory for the line, its indented copy and, when the reference has
+/// no structural line, the vector of its lines.
+const OWNER_WORK: u64 = 3 * OwnerLine::MAX_CAPACITY + 2 * INDENT + 1;
+const OWNER_MEMORY: u64 =
+    2 * OwnerLine::MAX_CAPACITY + INDENT + (DETAIL_LINES * size_of::<String>()) as u64;
+/// The indentation of the lines below a `ref` line.
+const INDENT: u64 = 8;
 
 /// The lines of a plan, paid before the claims are asked.
 ///
@@ -261,8 +268,9 @@ fn not_analyzed(
 }
 
 /// Writes the plan, with the claims of its references in code. The lines were
-/// paid by [`prepay`], so they are counted on a budget of their own, which
-/// never exceeds what was paid.
+/// paid by [`prepay`], so they are counted on a budget of their own whose
+/// limits are what was paid. A line that costs more than its bound is
+/// refused there instead of going uncharged.
 pub(super) fn render<W: Write>(
     out: &mut W,
     image: &PeView<'_>,
@@ -274,8 +282,8 @@ pub(super) fn render<W: Write>(
     let mut paid = Budget::new(Limits {
         file_bytes: u64::MAX,
         read_bytes: u64::MAX,
-        memory_bytes: u64::MAX,
-        work: u64::MAX,
+        memory_bytes: prepaid.paid.memory_bytes,
+        work: prepaid.paid.work,
     });
     write_lines(
         out,
@@ -285,14 +293,7 @@ pub(super) fn render<W: Write>(
         claimed.claims.as_deref(),
         &mut prepaid.describer,
         &mut paid,
-    )?;
-    let used = paid.used();
-    debug_assert!(
-        used.work <= prepaid.paid.work && used.memory_bytes <= prepaid.paid.memory_bytes,
-        "printed {used:?}, paid {:?}",
-        prepaid.paid
-    );
-    Ok(())
+    )
 }
 
 /// Writes the plan. With `claims`, one per reference in code in print order,
@@ -330,16 +331,20 @@ fn write_lines<W: Write>(
                     })?;
                     write_line(out, budget, &line)?;
                     for line in describer.describe(image, catalog, reference.site, claim, budget)? {
-                        let capacity = line.len().saturating_add(8);
-                        let rendered =
-                            budgeted_format(budget, capacity, || format!("        {line}"))?;
-                        write_line(out, budget, &rendered)?;
+                        write_detail(out, budget, &line)?;
                     }
                 }
             }
         }
     }
     Ok(())
+}
+
+/// Writes a line below a `ref` or `ptr` line, indented.
+fn write_detail<W: Write>(out: &mut W, budget: &mut Budget, line: &str) -> Result<()> {
+    let capacity = line.len().saturating_add(INDENT as usize);
+    let rendered = budgeted_format(budget, capacity, || format!("        {line}"))?;
+    write_line(out, budget, &rendered)
 }
 
 /// The stderr summary of the references in code. The owner line of
@@ -426,8 +431,7 @@ impl Describer {
         let mut lines = Vec::new();
         let owner = claim.map(|claim| claim.owner);
         if let Some(line) = owner.and_then(owner_line) {
-            let line = line.render(budget)?;
-            budget.push(&mut lines, line)?;
+            push_detail(&mut lines, line.render(budget)?, budget)?;
         }
         let structural = !matches!(
             owner,
@@ -445,7 +449,7 @@ impl Describer {
                     prologue.0
                 )
             })?;
-            budget.push(&mut lines, line)?;
+            push_detail(&mut lines, line, budget)?;
         }
         let functions = self.functions(image, catalog, budget)?;
         let lookup = u64::from((functions.len().max(1) as u64).ilog2() + 1);
@@ -460,7 +464,7 @@ impl Describer {
             let line = budgeted_format(budget, capacity, || {
                 format!("{which} export 0x{:08x} {rendered}", addr.0)
             })?;
-            budget.push(&mut lines, line)?;
+            push_detail(&mut lines, line, budget)?;
         }
         Ok(lines)
     }
@@ -499,6 +503,14 @@ impl Describer {
         }
         Ok(self.functions.as_deref().unwrap())
     }
+}
+
+/// Adds a line below a reference, the first one with room for all.
+fn push_detail(lines: &mut Vec<String>, line: String, budget: &mut Budget) -> Result<()> {
+    debug_assert!(lines.len() < DETAIL_LINES);
+    budget.allocate(lines, DETAIL_LINES)?;
+    lines.push(line);
+    Ok(())
 }
 
 /// The last prologue that ends at or before `delta` bytes into its section.
@@ -603,49 +615,67 @@ fn owner_line(owner: OwnerClaim) -> Option<OwnerLine> {
 }
 
 impl OwnerLine {
+    /// The largest [`Self::capacity`].
+    const MAX_CAPACITY: u64 = 96;
+
+    /// The capacity charged for the line, at least its length.
+    fn capacity(&self) -> usize {
+        match self {
+            OwnerLine::Function { stub: None, .. } => 24,
+            OwnerLine::Function { stub: Some(_), .. } => 72,
+            OwnerLine::Reached { stub: None, .. } => 48,
+            OwnerLine::Reached { stub: Some(_), .. } => 96,
+            OwnerLine::Disagree { .. } => 48,
+            OwnerLine::Probable { .. } => 64,
+            OwnerLine::NotDetermined => 40,
+        }
+    }
+
     fn render(&self, budget: &mut Budget) -> Result<String> {
+        budgeted_format(budget, self.capacity(), || self.to_string())
+    }
+}
+
+impl fmt::Display for OwnerLine {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
-            OwnerLine::Function { start, stub: None } => {
-                budgeted_format(budget, 24, || format!("function 0x{:08x}", start.0))
-            }
+            OwnerLine::Function { start, stub: None } => write!(f, "function 0x{:08x}", start.0),
             OwnerLine::Function {
                 start,
                 stub: Some(handler),
-            } => budgeted_format(budget, 72, || {
-                format!(
-                    "function 0x{:08x}, in the stub of its exception frame at 0x{:08x}",
-                    start.0, handler.0
-                )
-            }),
-            OwnerLine::Reached { start, stub: None } => budgeted_format(budget, 48, || {
-                format!("reached from 0x{:08x}, not proven exclusive", start.0)
-            }),
+            } => write!(
+                f,
+                "function 0x{:08x}, in the stub of its exception frame at 0x{:08x}",
+                start.0, handler.0
+            ),
+            OwnerLine::Reached { start, stub: None } => {
+                write!(f, "reached from 0x{:08x}, not proven exclusive", start.0)
+            }
             OwnerLine::Reached {
                 start,
                 stub: Some(handler),
-            } => budgeted_format(budget, 96, || {
-                format!(
-                    "in the stub of an exception frame of 0x{:08x} at 0x{:08x}, not proven exclusive",
-                    start.0, handler.0
-                )
-            }),
-            OwnerLine::Disagree { first, second } => budgeted_format(budget, 48, || {
-                format!("owners disagree (0x{:08x} or 0x{:08x})", first.0, second.0)
-            }),
-            OwnerLine::Probable { start, flow } => budgeted_format(budget, 64, || {
-                format!("probably in 0x{:08x} ({flow}, not verified)", start.0)
-            }),
-            OwnerLine::NotDetermined => budgeted_format(budget, 40, || {
-                "owner not determined (work budget)".to_owned()
-            }),
+            } => write!(
+                f,
+                "in the stub of an exception frame of 0x{:08x} at 0x{:08x}, not proven exclusive",
+                start.0, handler.0
+            ),
+            OwnerLine::Disagree { first, second } => write!(
+                f,
+                "owners disagree (0x{:08x} or 0x{:08x})",
+                first.0, second.0
+            ),
+            OwnerLine::Probable { start, flow } => {
+                write!(f, "probably in 0x{:08x} ({flow}, not verified)", start.0)
+            }
+            OwnerLine::NotDetermined => f.write_str("owner not determined (work budget)"),
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::prologue_before;
-    use crate::Va;
+    use super::{OWNER_MEMORY, OWNER_WORK, OwnerLine, prologue_before, push_detail, write_detail};
+    use crate::{Budget, Va};
 
     #[test]
     fn prologue_must_end_before_the_queried_address() {
@@ -653,5 +683,74 @@ mod tests {
         assert_eq!(prologue_before(&prologues, 0x100), Some(Va(0x4010fd)));
         assert_eq!(prologue_before(&prologues, 0x101), Some(Va(0x4010fe)));
         assert_eq!(prologue_before(&prologues, 0xff), None);
+    }
+
+    const FLOWS: [&str; 4] = [
+        "greedy flow",
+        "partial flow",
+        "flow with an open path",
+        "unreliable flow",
+    ];
+
+    /// Every owner line, with `start` and `other` as its addresses.
+    fn owner_lines(start: Va, other: Va) -> Vec<OwnerLine> {
+        let mut lines = vec![
+            OwnerLine::Function { start, stub: None },
+            OwnerLine::Function {
+                start,
+                stub: Some(other),
+            },
+            OwnerLine::Reached { start, stub: None },
+            OwnerLine::Reached {
+                start,
+                stub: Some(other),
+            },
+            OwnerLine::Disagree {
+                first: start,
+                second: other,
+            },
+            OwnerLine::NotDetermined,
+        ];
+        lines.extend(FLOWS.map(|flow| OwnerLine::Probable { start, flow }));
+        lines
+    }
+
+    /// What one owner line and the mark cost when the reference has no other
+    /// line, so the owner line also pays for the vector of lines.
+    fn cost(line: &OwnerLine) -> (u64, u64) {
+        let mut budget = Budget::default();
+        let mut lines = Vec::new();
+        let rendered = line.render(&mut budget).unwrap();
+        assert!(rendered.len() <= line.capacity(), "{rendered}");
+        assert!(line.capacity() as u64 <= OwnerLine::MAX_CAPACITY);
+        push_detail(&mut lines, rendered, &mut budget).unwrap();
+        let mut out = Vec::new();
+        write_detail(&mut out, &mut budget, &lines[0]).unwrap();
+        budget.work(1).unwrap();
+        let used = budget.used();
+        (used.work, used.memory_bytes)
+    }
+
+    #[test]
+    fn every_owner_line_costs_no_more_than_its_bound() {
+        // The widest addresses, the narrowest, and a deterministic spread of
+        // others in between.
+        let mut seed = 0x9e37_79b9_u32;
+        let mut pairs = vec![(0, 0), (u32::MAX, u32::MAX), (0x0040_1000, u32::MAX)];
+        for _ in 0..256 {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            pairs.push((seed, seed.rotate_left(16)));
+        }
+        for (start, other) in pairs {
+            for line in owner_lines(Va(u64::from(start)), Va(u64::from(other))) {
+                let (work, memory) = cost(&line);
+                assert!(
+                    work <= OWNER_WORK && memory <= OWNER_MEMORY,
+                    "{line} costs {work} work and {memory} bytes"
+                );
+            }
+        }
     }
 }

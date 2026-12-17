@@ -328,3 +328,43 @@ fn the_reference_lines_go_through_the_claims() {
         assert!(!describe.contains(raw), "describe.rs uses {raw}");
     }
 }
+
+/// `count` functions without a prologue, each `mov eax, imm32; jmp eax`
+/// reading the literal, called by one function after them, in an image
+/// without exports. No reference has a structural line, so its owner line
+/// alone pays for the vector of its lines.
+fn without_structural_lines(count: u32) -> Vec<u8> {
+    let mut pe = Pe::new();
+    literal(&mut pe, LITERAL, b"Hello");
+    let mut caller = vec![0x55, 0x8b, 0xec];
+    for function in 0..count {
+        let at = 0x1000 + 8 * function;
+        let mut body = vec![0xb8];
+        body.extend_from_slice(&va(LITERAL).to_le_bytes());
+        body.extend_from_slice(&[0xff, 0xe0]);
+        pe.code(at, &body);
+        let next = 0x2000 + 3 + 5 * (function + 1);
+        caller.push(0xe8);
+        caller.extend_from_slice(&at.wrapping_sub(next).to_le_bytes());
+    }
+    caller.extend_from_slice(&[0x5d, 0xc3]);
+    pe.code(0x2000, &caller);
+    pe.build()
+}
+
+#[test]
+fn owner_lines_without_structural_lines_fit_what_was_paid() {
+    // Printing runs on a budget limited to what was paid, so a line that
+    // costs more than its bound fails the command here, in every profile.
+    for count in [1, 2, 5, 64, 300] {
+        let run = run(&without_structural_lines(count), &["Hello"], None);
+        assert_eq!(
+            run.stdout.matches("probably in 0x").count(),
+            count as usize,
+            "{}",
+            run.stdout
+        );
+        assert!(!run.stdout.contains("nearest prologue"), "{}", run.stdout);
+        assert!(!run.stdout.contains("export"), "{}", run.stdout);
+    }
+}
