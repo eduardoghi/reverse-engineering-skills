@@ -130,7 +130,8 @@ operands, register and memory access, conditional access, flags, segment
 prefixes, absolute and relative targets, stack effects and implicit memory.
 General registers are stored as masks, partial writes retain their 8, 16 or 32
 bit width, and memory operands retain base, index, scale, displacement, size,
-address width and effective segment. Sixteen-bit forms use SI/DI, thirty-two-bit
+address width and effective segment. `fields` keeps the offset and size of the
+displacement and of the first immediate, as the decoder read them. Sixteen-bit forms use SI/DI, thirty-two-bit
 forms use ESI/EDI, and string destinations keep ES while source overrides such
 as FS remain visible. Repeated string accesses keep their element width and
 conditional access, and an implicit memory access equal to an explicit operand
@@ -1180,9 +1181,10 @@ instruction that reads it by construction, so `Analysis::operand_claims` gives
 an `OperandClaim` instead. It is `Confirmed` with the start, length and field
 (`OperandField::Immediate` or `Displacement`) of the instruction of an exact
 flow whose field at the site encodes the target of the query, and no exact
-flow reading the site otherwise. The immediates are the last fields of an
-encoding and the displacement comes right before them, so the field follows
-from the length of the instruction and its immediates. Otherwise it is
+flow reading the site otherwise. The field is the one whose offset and size
+the decoder read (`Instruction::fields`), so a byte after the displacement
+that is not an immediate operand (the 3DNow! suffix, the VEX `is4` register)
+or a displacement shorter than four bytes never moves it. Otherwise it is
 `Unverified` with an `OperandDoubt` (a reading that does not encode the
 target, a conflict, only weak flows, a stub or no coverage), and an operand
 site is never dropped.
