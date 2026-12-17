@@ -506,6 +506,13 @@ pub struct JumpTable {
     pub entries: u32,
     /// Target of the bound check, 0 for a mask bound.
     pub default_rva: u32,
+    /// First instruction of the bound chain, the comparison of the selector
+    /// or, for a mask bound, the `and`. The chain from there to the site
+    /// dominates the jump within the flow.
+    pub chain_rva: u32,
+    /// Register that the comparison or the mask bounds, as written there
+    /// (`cl` for `cmp cl, n` widened before the jump).
+    pub selector: crate::x86::Register,
 }
 
 /// How the final overlap resolution of a flow chose its instructions.
@@ -671,6 +678,15 @@ mod tests {
     #[test]
     fn the_overlap_resolution_keeps_the_size_of_a_flow() {
         assert_eq!(size_of::<super::Flow>(), 344);
+    }
+
+    /// The chain and the selector of a jump table add 8 bytes to its
+    /// descriptor, and the selector fits the padding of the round record.
+    #[test]
+    fn the_bound_chain_grows_a_table_descriptor_by_eight_bytes() {
+        assert_eq!(size_of::<crate::x86::Register>(), 1);
+        assert_eq!(size_of::<super::JumpTable>(), 32);
+        assert_eq!(super::build::table_record_size(), 40);
     }
 
     #[test]

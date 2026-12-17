@@ -139,11 +139,20 @@ pub(super) struct TableRecord {
     pub default_rva: u32,
     /// First instruction of the bound chain.
     pub chain_rva: u32,
+    /// Register that the comparison or the mask of the chain bounds.
+    pub selector: Register,
     /// Distinct targets, `targets[first..first + count]`.
     pub first: u32,
     pub count: u32,
     /// Every target inside the span is a kept instruction start.
     pub confirmed: bool,
+}
+
+/// Size of the record of one table site in a round, which the rounds charge
+/// as temporary memory.
+#[cfg(test)]
+pub(crate) fn table_record_size() -> usize {
+    size_of::<TableRecord>()
 }
 
 impl TableRecord {
@@ -157,6 +166,7 @@ impl TableRecord {
             entries: 0,
             default_rva: 0,
             chain_rva: 0,
+            selector: Register::None,
             first: 0,
             count: 0,
             confirmed: false,
@@ -307,6 +317,8 @@ struct Bound {
     index: Option<(u32, u32)>,
     /// First instruction of the chain (the comparison or the mask).
     chain_start: u32,
+    /// Register that the comparison or the mask bounds, as written there.
+    selector: Register,
 }
 
 enum Phase {
@@ -609,6 +621,7 @@ impl Builder<'_, '_, '_> {
             entries,
             default_rva: bound.default_rva,
             chain_rva: bound.chain_start,
+            selector: bound.selector,
             first: 0,
             count: (write - first) as u32,
             confirmed: false,
@@ -726,6 +739,7 @@ impl Builder<'_, '_, '_> {
                                 default_rva: 0,
                                 index: None,
                                 chain_start: previous_rva,
+                                selector: needed,
                             }));
                         }
                         Transfer::Other => {
@@ -775,6 +789,7 @@ impl Builder<'_, '_, '_> {
                             default_rva,
                             index: index_table,
                             chain_start: previous_rva,
+                            selector: compared,
                         }));
                     }
                     if instruction.flow != FlowControl::Next

@@ -35,6 +35,8 @@ use rounds::StructureState;
 use rtl::Mark;
 pub(crate) use tables::RelocationIndex;
 use tables::table_form;
+#[cfg(test)]
+pub(crate) use tables::table_record_size;
 
 const STRONG_TRANSFER_EVIDENCE: u8 =
     StartEvidence::EXPORT | StartEvidence::PUBLISHED_METHOD | StartEvidence::VMT_SLOT;
@@ -1835,6 +1837,8 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
                 bound: record.bound,
                 entries: record.entries,
                 default_rva: record.default_rva,
+                chain_rva: record.chain_rva,
+                selector: record.selector,
             };
             push_accounted(&mut jump_tables, table, self.budget, &mut self.temp_bytes)?;
             let ranges = [

@@ -7,6 +7,7 @@ use bpl_xref::cfg::{
     Edge, FlowMetrics, FlowOptions, FlowStatus, JumpTable, PartialReason, UnresolvedEdge,
     UnresolvedReason,
 };
+use bpl_xref::x86::Register;
 use bpl_xref::{Budget, ClassIndex, CodeIndex, ExportTable, ImportTable, PeView, Va};
 
 #[path = "support/table_images.rs"]
@@ -164,6 +165,8 @@ fn dense_table_with_ja_bound_adds_one_edge_per_distinct_target() {
             bound: 4,
             entries: 4,
             default_rva: 0x1078,
+            chain_rva: 0x1000,
+            selector: Register::EAX,
         }]
     );
     assert_eq!(
@@ -288,6 +291,12 @@ fn copied_selector_and_preceding_adjustment_keep_the_bound() {
     let flow = build(&data, true);
     assert_eq!(flow.status, FlowStatus::Complete, "{flow:?}");
     assert_eq!(flow.jump_tables[0].entries, 4);
+    // The chain starts at the comparison, after the adjustment, and the
+    // selector is the compared register, not the copy that indexes the table.
+    assert_eq!(
+        (flow.jump_tables[0].chain_rva, flow.jump_tables[0].selector),
+        (0x1003, Register::EAX)
+    );
 }
 
 #[test]
@@ -343,6 +352,11 @@ fn narrow_compare_widened_after_the_branch_is_bounded() {
     let flow = build(&data, true);
     assert_eq!(flow.status, FlowStatus::Complete, "{flow:?}");
     assert_eq!(flow.jump_tables[0].bound, 4);
+    // The selector is the narrow register that the comparison bounds.
+    assert_eq!(
+        (flow.jump_tables[0].chain_rva, flow.jump_tables[0].selector),
+        (0x1000, Register::CL)
+    );
 }
 
 #[test]
@@ -422,6 +436,10 @@ fn mask_bound_covers_a_power_of_two() {
     assert_eq!(
         (flow.jump_tables[0].entries, flow.jump_tables[0].default_rva),
         (4, 0)
+    );
+    assert_eq!(
+        (flow.jump_tables[0].chain_rva, flow.jump_tables[0].selector),
+        (0x1000, Register::EAX)
     );
 }
 
