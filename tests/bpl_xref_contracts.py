@@ -152,6 +152,11 @@ def corpus(root):
             POINTER_NOTE,
         ))
     add("calls without decoder", "calls", audit, f"{a['after_je']:x}", no_capstone=True)
+    # int(x, 16) reads a sign and any size, and argparse takes a dash before a digit as a
+    # positional argument.
+    add("calls negative and wide values", "calls", orders, "-1", "-0", "1" + "0" * 16, "-0x_1f")
+    add("calls missing address", "calls", orders, mode="diagnostic", status=2,
+        evidence=("usage", "required", "addr"))
     add("calls missing export", "calls", orders, "NoSuchExport",
         mode="diagnostic", status=1, evidence=("NoSuchExport", "address", "export name"))
     add("flags whole", "flags", orders, evidence=(

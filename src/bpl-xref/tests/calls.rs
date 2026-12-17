@@ -9,7 +9,7 @@ use bpl_xref::claim::SiteClaim;
 use bpl_xref::sites::{BranchForm, DirectSite, SCAN_BLOCK, SCAN_UNITS_PER_BYTE, scan_direct_sites};
 use bpl_xref::{
     Budget, CallsError, CallsOptions, CallsReport, Limits, PeView, StoppedScan, Va, calls_command,
-    parse_hex_address,
+    parse_hex_address, parse_hex_int,
 };
 
 #[path = "support/locate_images.rs"]
@@ -589,6 +589,41 @@ fn hex_addresses_follow_python_int() {
     ] {
         assert_eq!(parse_hex_address(text), value, "{text:?}");
     }
+    // Negative and wide values keep the text of the reference, and only
+    // the ones that are not negative and fit in 64 bits are addresses.
+    for (text, python, address) in [
+        ("-1", "0x-0000001", None),
+        ("-0", "0x00000000", Some(0)),
+        ("-0x_1F", "0x-000001f", None),
+        (" -1_0 ", "0x-0000010", None),
+        ("0000401000", "0x00401000", Some(0x40_1000)),
+        ("123456789", "0x123456789", Some(0x1_2345_6789)),
+        ("ffffffffffffffff", "0xffffffffffffffff", Some(u64::MAX)),
+        ("10000000000000000", "0x10000000000000000", None),
+    ] {
+        let value = parse_hex_int(text).unwrap();
+        assert_eq!(value.python_text(), python, "{text:?}");
+        assert_eq!(value.address(), address, "{text:?}");
+    }
+    for text in ["--1", "+-1", "- 1", "-", "0x-1", "-g"] {
+        assert_eq!(parse_hex_int(text), None, "{text:?}");
+    }
+}
+
+/// A negative or wide value is a target with no site, as in the reference.
+#[test]
+fn a_value_beyond_64_bits_is_a_target_without_sites() {
+    let (data, _) = image();
+    let args = [
+        "-1".to_owned(),
+        "10000000000000000".to_owned(),
+        "-1".to_owned(),
+    ];
+    let no = "    no references (it may only be reached through a register or a table built at run time)\n";
+    assert_eq!(
+        output(&data, &args),
+        format!("{NO_RELOCATIONS}0x-0000001\n{no}0x10000000000000000\n{no}")
+    );
 }
 
 #[test]

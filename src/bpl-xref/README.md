@@ -62,7 +62,10 @@ small packages with large relocation tables still fit, while the absolute caps r
 
 `calls` lists the direct calls and jumps and the relocated pointers that lead to each
 target, a hex address or an exact export name (a hex reading wins, so `face` is
-0xface), in the order of the arguments and without repetition. `sites::scan_direct_sites`
+0xface), in the order of the arguments and without repetition. A hex value is read as
+Python `int(x, 16)` reads it, so a negative value or one above 64 bits is a target
+without sites, written as the reference writes it, and the arguments follow argparse,
+which takes a dash before a digit as a value. `sites::scan_direct_sites`
 finds the same sites as the Python scan, every `E8`/`E9`, `0F 8x` and `7x`/`EB` whose
 target is queried, in the file bytes of each executable section. It shares the loop
 over direct calls with the code index, charges three units per byte for each block of

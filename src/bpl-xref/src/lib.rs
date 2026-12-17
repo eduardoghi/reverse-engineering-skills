@@ -30,7 +30,7 @@ mod xref;
 
 pub use address::{FileOffset, Rva, Va};
 pub use calls::{
-    CallsError, CallsOptions, CallsReport, StoppedScan, parse_hex_address,
+    CallsError, CallsOptions, CallsReport, HexInt, StoppedScan, parse_hex_address, parse_hex_int,
     run_calls as calls_command,
 };
 pub use code_index::{

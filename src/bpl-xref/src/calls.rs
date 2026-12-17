@@ -82,11 +82,43 @@ impl From<Error> for CallsError {
     }
 }
 
-/// The value of `text` as Python `int(text, 16)` reads it, when it is not
-/// negative and fits in 64 bits.
-pub fn parse_hex_address(text: &str) -> Option<u64> {
+/// An integer as Python `int(text, 16)` reads it, of any size.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct HexInt {
+    pub negative: bool,
+    /// Lowercase hex digits without leading zeros, `0` for zero.
+    pub digits: String,
+}
+
+impl HexInt {
+    /// The value, when it is not negative and fits in 64 bits.
+    pub fn address(&self) -> Option<u64> {
+        if self.negative && self.digits != "0" || self.digits.len() > 16 {
+            return None;
+        }
+        u64::from_str_radix(&self.digits, 16).ok()
+    }
+
+    /// The value as Python `f"0x{value:08x}"` writes it, the sign inside the
+    /// zero padding.
+    pub fn python_text(&self) -> String {
+        if self.negative && self.digits != "0" {
+            format!("0x-{:0>7}", self.digits)
+        } else {
+            format!("0x{:0>8}", self.digits)
+        }
+    }
+}
+
+/// The value of `text` as Python `int(text, 16)` reads it. Surrounding
+/// whitespace, a sign, a `0x` prefix and single underscores between digits
+/// are allowed.
+pub fn parse_hex_int(text: &str) -> Option<HexInt> {
     let text = text.trim();
-    let text = text.strip_prefix('+').unwrap_or(text);
+    let (negative, text) = match text.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, text.strip_prefix('+').unwrap_or(text)),
+    };
     let text = text
         .strip_prefix("0x")
         .or_else(|| text.strip_prefix("0X"))
@@ -95,14 +127,39 @@ pub fn parse_hex_address(text: &str) -> Option<u64> {
     if text.is_empty() || text.starts_with('_') || text.ends_with('_') || text.contains("__") {
         return None;
     }
-    let mut value: u64 = 0;
-    for c in text.chars().filter(|&c| c != '_') {
-        value = value
-            .checked_mul(16)?
-            .checked_add(u64::from(c.to_digit(16)?))?;
+    if !text.chars().all(|c| c == '_' || c.is_ascii_hexdigit()) {
+        return None;
     }
-    Some(value)
+    let digits: String = text
+        .chars()
+        .filter(|&c| c != '_')
+        .skip_while(|&c| c == '0')
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    let digits = if digits.is_empty() {
+        "0".to_owned()
+    } else {
+        digits
+    };
+    Some(HexInt { negative, digits })
 }
+
+/// The value of `text` as Python `int(text, 16)` reads it, when it is not
+/// negative and fits in 64 bits.
+pub fn parse_hex_address(text: &str) -> Option<u64> {
+    parse_hex_int(text)?.address()
+}
+
+/// A target of the command. A hex value that is negative or above 64 bits
+/// has no site, and keeps the text of the reference.
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum Target {
+    Address(Va),
+    Beyond(String),
+}
+
+const NO_REFERENCES: &str =
+    "    no references (it may only be reached through a register or a table built at run time)";
 
 /// A site of one target and the claim that decides how it is printed.
 #[derive(Clone, Copy)]
@@ -129,12 +186,17 @@ pub fn run_calls<W: Write>(
     };
     // A hex address wins over an export of the same name, as in the Python
     // reference.
-    let mut targets: Vec<Va> = Vec::new();
+    let mut targets: Vec<Target> = Vec::new();
     for arg in args {
         let (exports, budget) = analysis.exports_with_budget()?;
         budget.work((arg.len() as u64).saturating_add(1))?;
-        let va = match parse_hex_address(arg) {
-            Some(value) => Va(value),
+        let target = match parse_hex_int(arg) {
+            Some(value) => match value.address() {
+                Some(address) => Target::Address(Va(address)),
+                None => Target::Beyond(budgeted_format(budget, arg.len() + 4, || {
+                    value.python_text()
+                })?),
+            },
             None => {
                 let rva = match exports.by_name(arg.as_bytes(), budget)? {
                     Some(name) => match exports.by_ordinal(name.ordinal) {
@@ -144,14 +206,14 @@ pub fn run_calls<W: Write>(
                     None => None,
                 };
                 match rva {
-                    Some(rva) => Va(image.image_base().0 + u64::from(rva.0)),
+                    Some(rva) => Target::Address(Va(image.image_base().0 + u64::from(rva.0))),
                     None => return Err(CallsError::Unknown(repr_with_budget(arg, budget)?)),
                 }
             }
         };
         budget.work(targets.len() as u64)?;
-        if !targets.contains(&va) {
-            budget.push(&mut targets, va)?;
+        if !targets.contains(&target) {
+            budget.push(&mut targets, target)?;
         }
     }
     let (exports, budget) = analysis.exports_with_budget()?;
@@ -160,7 +222,10 @@ pub fn run_calls<W: Write>(
     let export_names = export_names_by_rva(exports, budget)?;
     let mut sorted: Vec<Va> = Vec::new();
     budget.allocate(&mut sorted, targets.len())?;
-    sorted.extend_from_slice(&targets);
+    sorted.extend(targets.iter().filter_map(|target| match target {
+        Target::Address(va) => Some(*va),
+        Target::Beyond(_) => None,
+    }));
     budget.sort(sorted.len())?;
     sorted.sort_unstable();
 
@@ -277,7 +342,15 @@ pub fn run_calls<W: Write>(
             "no relocation table: pointers are matching values in code, some may be unrelated numbers",
         )?;
     }
-    for &target in &targets {
+    for target in &targets {
+        let target = match target {
+            Target::Address(va) => *va,
+            Target::Beyond(text) => {
+                write_line(out, budget, text)?;
+                write_line(out, budget, NO_REFERENCES)?;
+                continue;
+            }
+        };
         let line = budgeted_format(budget, 16, || format!("0x{:08x}", target.0))?;
         write_line(out, budget, &line)?;
         let first = references.partition_point(|reference| reference.target < target);
@@ -293,7 +366,7 @@ pub fn run_calls<W: Write>(
             let line = if stopped.is_some() {
                 "    no references found before a quota stopped the search (work budget)"
             } else {
-                "    no references (it may only be reached through a register or a table built at run time)"
+                NO_REFERENCES
             };
             write_line(out, budget, line)?;
         }

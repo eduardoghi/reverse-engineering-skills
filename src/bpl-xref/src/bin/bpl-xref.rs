@@ -243,32 +243,54 @@ fn str(mut args: Vec<OsString>) -> ExitCode {
 
 const CALLS_USAGE: &str = "usage: bpl-xref calls [-h] file addr [addr ...]";
 
-fn calls(mut args: Vec<OsString>) -> ExitCode {
+/// Whether argparse reads `arg` as an option of `calls`, which has none
+/// besides `-h`. A dash followed by a digit or by `.` and a digit reads as a
+/// negative number, and an argument with a space as a positional one.
+fn calls_option(arg: &str) -> bool {
+    let rest = arg.strip_prefix('-').unwrap_or("");
+    let number = rest.starts_with(|c: char| c.is_ascii_digit())
+        || rest
+            .strip_prefix('.')
+            .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()));
+    arg.len() > 1 && arg.starts_with('-') && !number && !arg.contains(' ')
+}
+
+fn calls(args: Vec<OsString>) -> ExitCode {
     let mut positional = Vec::new();
+    let mut unrecognized = Vec::new();
     let mut literal = false;
-    for arg in args.drain(..) {
-        if !literal && arg == OsStr::new("--") {
-            literal = true;
-        } else if !literal && (arg == OsStr::new("-h") || arg == OsStr::new("--help")) {
-            print!("{CALLS_HELP}");
-            return ExitCode::SUCCESS;
-        } else if !literal
-            && arg
-                .to_str()
-                .is_some_and(|value| value.starts_with('-') && value.len() > 1)
-        {
-            eprintln!(
-                "{CALLS_USAGE}\nbpl-xref calls: error: unrecognized arguments: {}",
-                arg.to_string_lossy()
-            );
-            return ExitCode::from(2);
-        } else {
+    for arg in args {
+        if literal {
             positional.push(arg);
+            continue;
+        }
+        match arg.to_str() {
+            Some("--") => literal = true,
+            // argparse takes an unambiguous prefix of a long option.
+            Some("-h" | "--help" | "--hel" | "--he" | "--h") => {
+                print!("{CALLS_HELP}");
+                return ExitCode::SUCCESS;
+            }
+            Some(text) if calls_option(text) => unrecognized.push(text.to_owned()),
+            _ => positional.push(arg),
         }
     }
-    if positional.len() < 2 {
+    let missing = match positional.len() {
+        0 => Some("file, addr"),
+        1 => Some("addr"),
+        _ => None,
+    };
+    if let Some(missing) = missing {
         eprintln!(
-            "{CALLS_USAGE}\nbpl-xref calls: error: the following arguments are required: file, addr"
+            "{CALLS_USAGE}\nbpl-xref calls: error: the following arguments are required: {missing}"
+        );
+        return ExitCode::from(2);
+    }
+    // argparse reports them from the main parser, after the required ones.
+    if !unrecognized.is_empty() {
+        eprintln!(
+            "usage: bpl-xref [-h] command ...\nbpl-xref: error: unrecognized arguments: {}",
+            unrecognized.join(" ")
         );
         return ExitCode::from(2);
     }
