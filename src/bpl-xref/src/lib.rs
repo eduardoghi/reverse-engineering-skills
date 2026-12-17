@@ -17,6 +17,7 @@ mod limits;
 pub mod locate;
 mod resources;
 mod rtti;
+pub mod sites;
 mod strings;
 mod symbols;
 #[cfg(test)]

@@ -11,6 +11,7 @@ use std::mem::size_of;
 use memchr::memchr_iter;
 
 use crate::rtti::{CandidateSource, ClassIndex, MethodTarget, method_target};
+use crate::sites::rel32_branches;
 use crate::strings::budgeted_sort;
 use crate::symbols::{
     ExportKind, ExportTable, ExportTarget, ImportTable, TableIssue, TableState,
@@ -566,19 +567,9 @@ fn scan_executable(
             .ok_or(Error::Overflow("code section address"))?;
 
         budget.work(u64::from(length).saturating_mul(2))?;
-        for position in memchr_iter(CALL_OPCODE, chunk) {
-            if position + 5 > chunk.len() {
-                continue;
-            }
+        // The same loop finds the direct sites of `calls` (`sites`).
+        for (_, target) in rel32_branches(chunk, base, 1, memchr_iter(CALL_OPCODE, chunk)) {
             candidates.direct_calls += 1;
-            let relative = i32::from_le_bytes([
-                chunk[position + 1],
-                chunk[position + 2],
-                chunk[position + 3],
-                chunk[position + 4],
-            ]);
-            let next = (base.0 + position as u64 + 5) & u64::from(u32::MAX);
-            let target = Va(next.wrapping_add_signed(i64::from(relative)) & u64::from(u32::MAX));
             consider_candidate(
                 image,
                 imports,
