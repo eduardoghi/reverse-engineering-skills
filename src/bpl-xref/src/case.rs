@@ -1470,11 +1470,16 @@ fn target_name(analysis: &mut Analysis<'_, '_>, target: Va) -> Result<Option<Str
 }
 
 /// A site address as the Python reference reads it with `int(text, 16)`,
-/// blanks around it, an optional `+` and `0x`, and hex digits with single
-/// underscores between them. A negative address is not accepted.
+/// blanks around it, an optional sign and `0x`, and hex digits with single
+/// underscores between them. A negative value is no address and is not
+/// accepted, where the Python reference prints it as `0x-0000040`. Minus
+/// zero is address zero.
 pub fn parse_site(text: &str) -> Option<u64> {
     let text = text.trim();
-    let text = text.strip_prefix('+').unwrap_or(text);
+    let (negative, text) = match text.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, text.strip_prefix('+').unwrap_or(text)),
+    };
     let digits = text
         .strip_prefix("0x")
         .or_else(|| text.strip_prefix("0X"))
@@ -1487,5 +1492,6 @@ pub fn parse_site(text: &str) -> Option<u64> {
     {
         return None;
     }
-    u64::from_str_radix(&digits.replace('_', ""), 16).ok()
+    let value = u64::from_str_radix(&digits.replace('_', ""), 16).ok()?;
+    (!negative || value == 0).then_some(value)
 }
