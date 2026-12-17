@@ -161,13 +161,20 @@ memory writes. The charge therefore covers 320 register entries, 256 memory
 entries and 40 work units per instruction, including the cumulative `Vec`
 growth from the default capacities 10 and 8.
 
-A separate compatibility renderer reproduces the initial Capstone text used by
-the Python command. It is not used for semantic decisions. The preserved probe
-corpus matches, with documented formatting differences. Capstone prints
-`0x411000` for `66 e9 fc ff` while iced, GNU objdump and ndisasm agree on
-`0x1000`. Capstone also formats a few negative logical immediates as hexadecimal
-while the renderer keeps the signed value, and it hides the implicit `xlatb`
-memory operand that the IR retains.
+A separate compatibility renderer reproduces the Capstone 5 text used by the
+Python command, and `fingerprint` hashes it. It is not used for semantic
+decisions. Like Capstone, it leaves `st(0)` implicit in the x87 register forms
+whose destination it is (`fxch st(1)`, `fmul st(0)` for `D8 C8`), prints F3
+before `cmps` and `scas` as `repe`, prints negative `and`, `or`, `xor` and
+`test` immediates as hexadecimal of the destination width (`and word ptr
+[eax + 0x20], 0xfffd`) and hides the implicit `xlatb` memory operand that the
+IR retains. It keeps the operand-size jump target that iced, GNU objdump and
+ndisasm agree on, `0x1000` for `66 e9 fc ff` where Capstone prints
+`0x411000`. Over the instructions of the corpus flows it matches Capstone
+token for token. Random byte sequences still differ in forms that compiled
+Delphi code does not use, such as far branches (`ljmp`), `arpl`, `enter` with
+a negative frame size, `bnd` and `notrack` prefixes and undocumented x87
+aliases.
 
 ## Code index
 
