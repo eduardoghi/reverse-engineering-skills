@@ -15,6 +15,9 @@ use bpl_xref::{
 mod locate_images;
 use locate_images::*;
 
+#[path = "support/exception_images.rs"]
+mod exception_images;
+
 fn va(rva: u32) -> Va {
     Va(BASE + u64::from(rva))
 }
@@ -128,6 +131,166 @@ fn a_second_start_keeps_the_inside_site_marked() {
         "{out}"
     );
     assert_eq!(report.summary.attribution.sites.omitted, 0);
+}
+
+/// `calls` of `args` over `data`, with the default budget.
+fn output(data: &[u8], args: &[String]) -> String {
+    let (out, report) = run(data, args, CallsOptions::default(), Limits::default());
+    report.unwrap();
+    out
+}
+
+const NO_RELOCATIONS: &str =
+    "no relocation table: pointers are matching values in code, some may be unrelated numbers\n";
+const MARKED: &str = "a call or jump marked ? was found in the bytes only, since no complete flow of its function confirms an instruction there, so it may be part of another instruction\n";
+
+/// `CALLEE` alone, for images that add their callers.
+fn callee() -> Pe {
+    let mut pe = Pe::new();
+    pe.code(CALLEE, &[0x55, 0x8b, 0xec, 0x5d, 0xc3]);
+    pe
+}
+
+/// A function at `at` with a prologue, a call to `CALLEE` and `tail`.
+fn caller(pe: &mut Pe, at: u32, tail: &[u8]) {
+    pe.code(at, &[0x55, 0x8b, 0xec]);
+    pe.code(
+        at + 3,
+        &rel32(&[0xe8], va(at + 3).0 as u32, va(CALLEE).0 as u32),
+    );
+    pe.code(at + 8, tail);
+}
+
+/// Each owner level gives its own line, and only an exclusive owner reads
+/// `function 0x...`.
+#[test]
+fn every_owner_level_has_its_own_line() {
+    let target = [hex(va(CALLEE))];
+    let block = |site: u32, mark: &str, owner: String| {
+        format!(
+            "{NO_RELOCATIONS}0x{:08x}\n    call{mark} 0x{:08x}\n        {owner}\n",
+            va(CALLEE).0,
+            va(site).0
+        )
+    };
+
+    // A start before the caller leaves `jmp eax` open, so it could reach the
+    // call too.
+    let mut pe = callee();
+    caller(&mut pe, START, &[0x5d, 0xc3]);
+    pe.code(START - 16, &[0x55, 0x8b, 0xec, 0xff, 0xe0]);
+    assert_eq!(
+        output(&pe.build(), &target),
+        block(
+            START + 3,
+            "",
+            format!("reached from 0x{:08x}, not proven exclusive", va(START).0)
+        )
+    );
+
+    // The caller itself leaves `jmp eax` open after the call, so its flow
+    // holds the call but proves nothing.
+    let mut pe = callee();
+    caller(
+        &mut pe,
+        START,
+        &[0x85, 0xc0, 0x74, 0x02, 0xff, 0xe0, 0x5d, 0xc3],
+    );
+    assert_eq!(
+        output(&pe.build(), &target),
+        block(
+            START + 3,
+            "?",
+            format!(
+                "probably 0x{:08x} (flow with an open path, not verified)",
+                va(START).0
+            )
+        ) + MARKED
+    );
+
+    // Another start jumps into the body of the caller, so two exact flows
+    // of the same strength hold the call.
+    let mut pe = callee();
+    pe.code(START - 16, &[0x55, 0x8b, 0xec, 0xeb, 0x0e]);
+    caller(&mut pe, START, &[0x5d, 0xc3]);
+    assert_eq!(
+        output(&pe.build(), &target),
+        block(
+            START + 3,
+            "",
+            format!(
+                "function 0x{:08x} or 0x{:08x} (candidates disagree)",
+                va(START).0,
+                va(START - 16).0
+            )
+        )
+    );
+}
+
+/// The function at `FRAME` of a stub image, with a try/finally whose stub
+/// starts at `HANDLER` with `jmp @HandleFinally`, followed by a short jump
+/// back to the finally body. Returns the finally body.
+fn frame(code: &mut exception_images::Code) -> u32 {
+    code.at(FRAME, &[0x55, 0x8b, 0xec]);
+    let pc = code.open(FRAME + 3);
+    let pc = code.at(pc, &[0x90; 4]);
+    let push = code.close(pc);
+    let body = push + 5;
+    let terminal = code.at(body, &[0xb0, 0xb8, 0x90]);
+    assert_eq!(terminal + 1, HANDLER);
+    code.at(terminal, &[0xc3]);
+    code.stub(HANDLER, exception_images::Rtl::HandleFinally);
+    let cont = code.short(HANDLER + 5, 0xeb, body);
+    code.push(push, cont);
+    code.at(cont, &[0x5d, 0xc3]);
+    code.set_handler(FRAME + 3, HANDLER);
+    body
+}
+
+const FRAME: u32 = 0x1200;
+const HANDLER: u32 = 0x1226;
+
+fn stub_va(rva: u32) -> Va {
+    Va(u64::from(exception_images::BASE + rva))
+}
+
+/// A site in the stub of an exception frame is linked to the frame, which
+/// is not reach. The stub start is confirmed by its jump to the target, the
+/// jump after it, to another destination, is not.
+#[test]
+fn a_stub_site_names_the_frame_and_says_it() {
+    use exception_images::{Code, Mode, Rtl, image};
+    let mut code = Code::new(Mode::Signature);
+    let body = frame(&mut code);
+    let handle = stub_va(code.rtl(Rtl::HandleFinally));
+    let args = [hex(handle), hex(stub_va(body))];
+    let expected = |owner: &str| {
+        format!(
+            "{NO_RELOCATIONS}0x{:08x}\n    jmp 0x{:08x}\n        {owner}\n\
+             0x{:08x}\n    jmp? 0x{:08x}\n        {owner}\n{MARKED}",
+            handle.0,
+            stub_va(HANDLER).0,
+            stub_va(body).0,
+            stub_va(HANDLER + 5).0,
+        )
+    };
+    assert_eq!(
+        output(&image(&code, None), &args),
+        expected(&format!(
+            "function 0x{:08x}, in the stub of its exception frame",
+            stub_va(FRAME).0
+        ))
+    );
+    // A start before the frame leaves a path open, so the frame is not
+    // proven the only one.
+    code.at(0x1100, &[0x55, 0x8b, 0xec, 0xff, 0xe0]);
+    assert_eq!(
+        output(&image(&code, None), &args),
+        expected(&format!(
+            "in the exception frame stub of 0x{:08x}, not proven exclusive",
+            stub_va(FRAME).0
+        ))
+    );
 }
 
 #[test]

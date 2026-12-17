@@ -139,13 +139,114 @@ mod tests {
         for line in lines {
             assert!(line.render().len() <= OwnerLine::CAPACITY, "{line:?}");
         }
+    }
+
+    /// The exact line of every level, so that a weaker level can never read
+    /// as `function 0x...`.
+    #[test]
+    fn every_level_has_its_own_line() {
+        use crate::cfg::{PartialReason, UnresolvedReason};
+        use crate::claim::{Exclusion, Gap, Stop};
+        use crate::locate::{Exhaustion, Place, Strength};
+
+        let start = Va(0x401000);
+        let other = Va(0x401200);
+        let handler = Va(0x401080);
+        let strength = Strength::of(crate::code_index::StartEvidence::empty());
+        let gap = Gap::Window { farthest: other };
+        let line = |claim: OwnerClaim| match owner_text(&claim) {
+            OwnerText::Line(line) => line.render(),
+            text => panic!("{claim:?} gives {text:?}"),
+        };
+        for by in [Exclusion::Window, Exclusion::OnDemand] {
+            let exclusive = |link| OwnerClaim::Exclusive {
+                start,
+                strength,
+                link,
+                by,
+            };
+            assert_eq!(line(exclusive(Link::Flow)), "function 0x00401000");
+            assert_eq!(
+                line(exclusive(Link::FrameStub { handler })),
+                "function 0x00401000, in the stub of its exception frame"
+            );
+        }
+        let reached = |link| OwnerClaim::Reached {
+            start,
+            strength,
+            link,
+            gap,
+        };
         assert_eq!(
-            OwnerLine::Exclusive {
-                start: Va(0x401000),
-                link: Link::Flow
-            }
-            .render(),
-            "function 0x00401000"
+            line(reached(Link::Flow)),
+            "reached from 0x00401000, not proven exclusive"
+        );
+        assert_eq!(
+            line(reached(Link::FrameStub { handler })),
+            "in the exception frame stub of 0x00401000, not proven exclusive"
+        );
+        for reached in 0..=2 {
+            assert_eq!(
+                line(OwnerClaim::Conflict {
+                    first: start,
+                    second: other,
+                    reached,
+                }),
+                "function 0x00401000 or 0x00401200 (candidates disagree)"
+            );
+        }
+        for (weakness, flow) in [
+            (Weakness::Greedy, "greedy flow"),
+            (
+                Weakness::Partial {
+                    status: FlowStatus::Partial(PartialReason::InvalidInstruction),
+                },
+                "partial flow",
+            ),
+            (
+                Weakness::OpenPath {
+                    edge: Some(UnresolvedReason::Indirect),
+                },
+                "flow with an open path",
+            ),
+            (Weakness::OpenPath { edge: None }, "flow with an open path"),
+            (
+                Weakness::Unreliable {
+                    status: FlowStatus::Complete,
+                },
+                "unreliable flow",
+            ),
+        ] {
+            assert_eq!(
+                line(OwnerClaim::Probable {
+                    start,
+                    weakness,
+                    examined: 4,
+                    stop: Stop::Window,
+                }),
+                format!("probably 0x00401000 ({flow}, not verified)")
+            );
+        }
+        // No line names a start without exact evidence.
+        let cause = Exhaustion::BatchFlows;
+        assert_eq!(
+            owner_text(&OwnerClaim::NotAnalyzed {
+                cause,
+                covered_by: Some(start),
+            }),
+            OwnerText::NotDetermined
+        );
+        assert_eq!(
+            owner_text(&OwnerClaim::NotRecovered {
+                nearest: Some(start),
+                examined: 1,
+                stop: Stop::Span,
+            }),
+            OwnerText::NearestPrologue
+        );
+        assert_eq!(
+            owner_text(&OwnerClaim::NotCode(Place::OutsideImage)),
+            OwnerText::NearestPrologue
         );
     }
 }

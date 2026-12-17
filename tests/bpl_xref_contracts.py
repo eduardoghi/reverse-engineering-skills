@@ -46,6 +46,9 @@ class Case:
     reference_only: bool = False
     reference_traceback: bool = False
     thunk_prefix: bool = False
+    # Exact lines of the candidate output that state less than the
+    # reference, each of which must appear (see `weaker`).
+    candidate: tuple[str, ...] = ()
 
 
 def pe32plus(source, output):
@@ -116,10 +119,10 @@ def corpus(root):
 
     def add(name, *args, mode="text", status=0, evidence=(), no_capstone=False,
             reference_no_capstone=False, reference_only=False, reference_traceback=False,
-            thunk_prefix=False):
+            thunk_prefix=False, candidate=()):
         cases.append(Case(name, tuple(map(str, args)), mode, status, evidence, no_capstone,
                           reference_no_capstone, reference_only, reference_traceback,
-                          thunk_prefix))
+                          thunk_prefix, tuple(candidate)))
 
     add("help", "--help", mode="help", evidence=COMMANDS)
     add("missing command", mode="diagnostic", status=2, evidence=("usage", "required", "command"))
@@ -137,7 +140,15 @@ def corpus(root):
     add("str without decoder", "str", audit, "Audit literal", reference_no_capstone=True)
     add("calls name and hex and duplicate", "calls", orders, "@Uorders@TOrder@Post$qqrv",
         f"0x{fixtures.VA_SAVE:08x}", f"{fixtures.VA_SAVE:x}")
-    add("calls conditional and short", "calls", audit, f"{a['after_je']:x}", f"{a['branchy']:x}")
+    add("calls conditional and short", "calls", audit, f"{a['after_je']:x}", f"{a['branchy']:x}",
+        candidate=(f"        reached from 0x{a['branchy']:08x}, not proven exclusive",))
+    # A call and a jump that an exact flow reaches, and the self pointer of a VMT in the code
+    # section.
+    add("calls owner levels and pointers", "calls", audit, f"{a['callee']:x}", f"{a['block']:x}",
+        f"{a['ta']:x}", candidate=(
+            f"        reached from 0x{a['caller']:08x}, not proven exclusive",
+            f"        reached from 0x{a['outer']:08x}, not proven exclusive",
+        ))
     add("calls without decoder", "calls", audit, f"{a['after_je']:x}", no_capstone=True)
     add("calls missing export", "calls", orders, "NoSuchExport",
         mode="diagnostic", status=1, evidence=("NoSuchExport", "address", "export name"))
@@ -261,15 +272,32 @@ def json_value(text):
 SUMMARY = re.compile(r"^bpl-xref: (?:enumeration|owners|sites): .*\n?", re.M)
 
 
-# An owner that an exact flow reaches but whose exclusivity the candidate
-# does not prove. The reference says `function` for the same start.
+# Lines where the candidate states less than the reference, an owner that an
+# exact flow reaches without proven exclusivity, which the reference names as
+# `function` with the same start.
 REACHED = re.compile(r"^( +)reached from (0x[0-9a-f]{8}), not proven exclusive$", re.M)
 
 
-def without_summary(result, command):
+def weaker(case, stdout):
+    """The output of the candidate as the reference states it.
+
+    Every weaker line must be one of `case.candidate`, and every line of
+    `case.candidate` must be in the output, so a candidate that names an
+    owner without proving it fails.
+    """
+    lines = stdout.splitlines()
+    found = [line for line in lines if REACHED.fullmatch(line)]
+    unexpected = [line for line in found if line not in case.candidate]
+    missing = [line for line in case.candidate if line not in lines]
+    if unexpected or missing:
+        raise AssertionError(f"weaker lines, unexpected {unexpected!r}, missing {missing!r}\n{stdout}")
+    return REACHED.sub(r"\1function \2", stdout)
+
+
+def without_summary(case, result):
     status, stdout, stderr = result
-    if command == "calls":
-        stdout = REACHED.sub(r"\1function \2", stdout)
+    if case.args and case.args[0] == "calls":
+        stdout = weaker(case, stdout)
     return status, stdout, SUMMARY.sub("", stderr)
 
 
@@ -434,7 +462,7 @@ def check(candidate=None, select=(), report=None, pending=None):
                     result = original
                 elif candidate is not None and not case.no_capstone and not case.reference_only:
                     candidate_result = run([candidate], case, root)
-                    result = without_summary(candidate_result, case.args[0] if case.args else None)
+                    result = without_summary(case, candidate_result)
                     if observe(case, result) != expected:
                         raise AssertionError(f"reference {original!r}\ncandidate {result!r}")
                 else:
