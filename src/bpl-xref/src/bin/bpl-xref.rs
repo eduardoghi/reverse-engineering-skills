@@ -108,8 +108,9 @@ relocated pointers (method tables, event handlers) that lead to each address.
 Use it for nested procedures and other functions without exports. The jumps
 come from a scan of the bytes. A call or jump is kept where a complete flow of
 its function starts an instruction, marked ? when nothing confirms that, and
-left out only when it is proven to lie inside another instruction. A summary
-of the sites and their owners goes to stderr.
+left out only when it is proven to lie inside another instruction. A pointer
+in code is marked ? when no complete flow confirms an instruction that reads
+it. A summary of the sites and their owners goes to stderr.
 
 positional arguments:
   file

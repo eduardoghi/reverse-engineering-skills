@@ -227,6 +227,52 @@ fn every_owner_level_has_its_own_line() {
     );
 }
 
+const MARKED_POINTER: &str = "a ptr marked ? lies in code where no complete flow confirms an instruction whose operand holds the address, so it may be data or part of another instruction\n";
+
+/// A pointer is plain when an exact flow confirms an instruction whose
+/// operand encodes the target, here `call [slot]` of an import, and marked
+/// when the value only matches, here the displacement of a `call` read as
+/// an absolute address. Both count in the site summary.
+#[test]
+fn a_pointer_is_marked_unless_an_instruction_reads_it() {
+    const SLOT: u32 = 0x4900;
+    const IMPORTER: u32 = 0x1300;
+    const LOOKALIKE: u32 = 0x1200;
+    let mut pe = callee();
+    pe.import = Some(("Sleep".to_owned(), SLOT));
+    pe.code(IMPORTER, &[0x55, 0x8b, 0xec, 0xff, 0x15]);
+    pe.code(IMPORTER + 5, &(va(SLOT).0 as u32).to_le_bytes());
+    pe.code(IMPORTER + 9, &[0x5d, 0xc3]);
+    // `call` whose displacement bytes are the address of `CALLEE`.
+    pe.code(LOOKALIKE, &[0x55, 0x8b, 0xec, 0xe8]);
+    pe.code(LOOKALIKE + 4, &(va(CALLEE).0 as u32).to_le_bytes());
+    pe.code(LOOKALIKE + 8, &[0x5d, 0xc3]);
+    let (out, report) = run(
+        &pe.build(),
+        &[hex(va(SLOT)), hex(va(CALLEE))],
+        CallsOptions::default(),
+        Limits::default(),
+    );
+    assert_eq!(
+        out,
+        format!(
+            "{NO_RELOCATIONS}0x{:08x}\n    ptr 0x{:08x}\n        function 0x{:08x}\n\
+             0x{:08x}\n    ptr? 0x{:08x}\n        function 0x{:08x}\n{MARKED_POINTER}",
+            va(SLOT).0,
+            va(IMPORTER + 5).0,
+            va(IMPORTER).0,
+            va(CALLEE).0,
+            va(LOOKALIKE + 4).0,
+            va(LOOKALIKE).0,
+        )
+    );
+    let sites = report.unwrap().summary.attribution.sites;
+    assert_eq!(
+        (sites.confirmed.total(), sites.unverified, sites.omitted),
+        (1, 1, 0)
+    );
+}
+
 /// The function at `FRAME` of a stub image, with a try/finally whose stub
 /// starts at `HANDLER` with `jmp @HandleFinally`, followed by a short jump
 /// back to the finally body. Returns the finally body.

@@ -76,7 +76,12 @@ Every site of every target is claimed in one analysis session, the branches with
 claims depend only on the set of sites. A branch site is printed plain when an exact
 flow confirms an instruction start there (or the checked start of an exception stub),
 marked `?` otherwise, calls included, and left out only when the claim proves it inside
-another instruction or table. The owner line follows the owner axis, `function 0x...`
+another instruction or table. A pointer in code is printed plain when an exact flow
+confirms an instruction whose operand field at the site encodes the target, and marked
+`ptr?` otherwise, such as a matching value inside another instruction or a pointer in data
+that no metadata recognizes, like the self pointer of a VMT. It is never left out. A
+pointer outside code stays plain, with its section line. The Python reference marks no
+pointer. The owner line follows the owner axis, `function 0x...`
 for an exclusive owner, `reached from 0x..., not proven exclusive` when an exact flow
 reaches the site without proven exclusivity, `in the exception frame stub of 0x..., not
 proven exclusive` when only a recognized stub links it, `function 0x... or 0x...
@@ -85,8 +90,8 @@ for weak flows, the structural `nearest prologue` line when no flow holds the si
 `owner not determined (work budget)` when a quota stopped the work. The `prev export`
 and `next export` lines and `in section NAME` are those of `str`.
 
-stderr gets the work summary of the session. The owner counts cover every site, the
-site counts the branch sites, and an enumeration that a quota stopped is reported as
+stderr gets the work summary of the session. The owner and site counts cover every
+site, branches and pointers, and an enumeration that a quota stopped is reported as
 incomplete, with a target without sites saying that the search stopped instead of
 claiming that it has no references. Exit 0 for a partial result, 1 for an unknown name
 or a data error, 2 for a usage error.

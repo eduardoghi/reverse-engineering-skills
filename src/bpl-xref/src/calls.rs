@@ -9,8 +9,11 @@
 //! plain when an exact flow confirms that it starts an instruction, marked
 //! `?` when nothing confirms it, and left out only when the claim proves it
 //! inside another instruction or table
-//! ([`crate::claim::SiteClaim::is_omitted`]). The owner
-//! line follows the owner axis ([`crate::owner_text`]).
+//! ([`crate::claim::SiteClaim::is_omitted`]). A pointer in code is printed
+//! plain when an exact flow confirms an instruction whose operand field at
+//! the site encodes the target ([`crate::claim::OperandClaim`]), marked `?`
+//! otherwise, and never left out. A pointer outside code stays plain. The
+//! owner line follows the owner axis ([`crate::owner_text`]).
 //!
 //! The scan, the pointer lookup and the attribution are charged to the
 //! parent budget of the session. A quota that stops the enumeration and one
@@ -54,9 +57,8 @@ pub enum StoppedScan {
 /// What `calls` reports besides its output.
 #[derive(Clone, Debug)]
 pub struct CallsReport {
-    /// The enumeration and the attribution of the distinct sites. The site
-    /// counts are those of the branch sites, the owner counts those of every
-    /// site, pointers included.
+    /// The enumeration and the attribution of the distinct sites, branches
+    /// and pointers, on both axes.
     pub summary: WorkSummary,
     pub stopped_scan: Option<StoppedScan>,
     pub relocations: Option<(TableState, Vec<(TableIssue, u64)>)>,
@@ -260,6 +262,7 @@ pub fn run_calls<W: Write>(
         branch_claims: &branch_claims.claims,
         operand_claims: &operand_claims.claims,
         marked: false,
+        marked_pointer: false,
     };
     if no_relocations {
         write_line(
@@ -294,6 +297,13 @@ pub fn run_calls<W: Write>(
             out,
             budget,
             "a call or jump marked ? was found in the bytes only, since no complete flow of its function confirms an instruction there, so it may be part of another instruction",
+        )?;
+    }
+    if printer.marked_pointer {
+        write_line(
+            out,
+            budget,
+            "a ptr marked ? lies in code where no complete flow confirms an instruction whose operand holds the address, so it may be data or part of another instruction",
         )?;
     }
     Ok(CallsReport {
@@ -347,8 +357,9 @@ impl From<OperandSite> for Va {
     }
 }
 
-/// The owner counts of both queries and the site counts of the branches,
-/// with the first refusal in ascending order of address.
+/// The counts of both queries on both axes, with the first refusal in
+/// ascending order of address. A pointer is never omitted, so the omitted
+/// sites are branches only.
 fn join(branches: &Attribution, pointers: &Attribution) -> Attribution {
     let (a, b) = (&branches.owners, &pointers.owners);
     let mut owners = *a;
@@ -361,13 +372,21 @@ fn join(branches: &Attribution, pointers: &Attribution) -> Attribution {
     owners.not_recovered += b.not_recovered;
     owners.not_analyzed += b.not_analyzed;
     owners.not_code += b.not_code;
+    let (a, b) = (&branches.sites, &pointers.sites);
+    let mut sites = *a;
+    sites.confirmed.flow += b.confirmed.flow;
+    sites.confirmed.frame_stub += b.confirmed.frame_stub;
+    sites.omitted += b.omitted;
+    sites.unverified += b.unverified;
+    sites.not_analyzed += b.not_analyzed;
+    sites.not_code += b.not_code;
     let first_refusal = match (branches.first_refusal, pointers.first_refusal) {
         (Some(x), Some(y)) => Some(if y.site < x.site { y } else { x }),
         (x, y) => x.or(y),
     };
     Attribution {
         owners,
-        sites: branches.sites,
+        sites,
         first_refusal,
     }
 }
@@ -378,8 +397,10 @@ struct Printer<'p, 'i> {
     sites: &'p [DirectSite],
     branch_claims: &'p [AddressClaim],
     operand_claims: &'p [AddressClaim<OperandClaim>],
-    /// Whether a site is marked.
+    /// Whether a branch site is marked.
     marked: bool,
+    /// Whether a pointer is marked.
+    marked_pointer: bool,
 }
 
 impl Printer<'_, '_> {
@@ -397,7 +418,17 @@ impl Printer<'_, '_> {
                 self.marked |= marked;
                 (form.mnemonic(), if marked { "?" } else { "" }, claim.owner)
             }
-            None => ("ptr", "", self.operand_claims[reference.claim].owner),
+            None => {
+                let claim = &self.operand_claims[reference.claim];
+                // A pointer outside code is data that the relocation or the
+                // matching value shows, with no instruction to confirm.
+                let marked = !matches!(
+                    claim.site.level(),
+                    SiteLevel::Confirmed { .. } | SiteLevel::NotCode
+                );
+                self.marked_pointer |= marked;
+                ("ptr", if marked { "?" } else { "" }, claim.owner)
+            }
         };
         let line = budgeted_format(budget, 32, || {
             format!("    {kind}{mark} 0x{:08x}", reference.site.0)

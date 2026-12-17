@@ -143,11 +143,13 @@ def corpus(root):
     add("calls conditional and short", "calls", audit, f"{a['after_je']:x}", f"{a['branchy']:x}",
         candidate=(f"        reached from 0x{a['branchy']:08x}, not proven exclusive",))
     # A call and a jump that an exact flow reaches, and the self pointer of a VMT in the code
-    # section.
+    # section, which no instruction reads.
     add("calls owner levels and pointers", "calls", audit, f"{a['callee']:x}", f"{a['block']:x}",
         f"{a['ta']:x}", candidate=(
             f"        reached from 0x{a['caller']:08x}, not proven exclusive",
             f"        reached from 0x{a['outer']:08x}, not proven exclusive",
+            f"    ptr? 0x{a['ta'] - 0x4c:08x}",
+            POINTER_NOTE,
         ))
     add("calls without decoder", "calls", audit, f"{a['after_je']:x}", no_capstone=True)
     add("calls missing export", "calls", orders, "NoSuchExport",
@@ -272,10 +274,14 @@ def json_value(text):
 SUMMARY = re.compile(r"^bpl-xref: (?:enumeration|owners|sites): .*\n?", re.M)
 
 
-# Lines where the candidate states less than the reference, an owner that an
+# Lines where the candidate states less than the reference. An owner that an
 # exact flow reaches without proven exclusivity, which the reference names as
-# `function` with the same start.
+# `function` with the same start, and a pointer in code that no exact flow
+# confirms as an operand, which the reference prints unmarked, with its note.
 REACHED = re.compile(r"^( +)reached from (0x[0-9a-f]{8}), not proven exclusive$", re.M)
+MARKED_POINTER = re.compile(r"^(    )ptr\? (0x[0-9a-f]{8})$", re.M)
+POINTER_NOTE = ("a ptr marked ? lies in code where no complete flow confirms an instruction whose "
+                "operand holds the address, so it may be data or part of another instruction")
 
 
 def weaker(case, stdout):
@@ -283,15 +289,18 @@ def weaker(case, stdout):
 
     Every weaker line must be one of `case.candidate`, and every line of
     `case.candidate` must be in the output, so a candidate that names an
-    owner without proving it fails.
+    owner without proving it, or that drops a mark, fails.
     """
     lines = stdout.splitlines()
-    found = [line for line in lines if REACHED.fullmatch(line)]
+    found = [line for line in lines
+             if REACHED.fullmatch(line) or MARKED_POINTER.fullmatch(line) or line == POINTER_NOTE]
     unexpected = [line for line in found if line not in case.candidate]
     missing = [line for line in case.candidate if line not in lines]
     if unexpected or missing:
         raise AssertionError(f"weaker lines, unexpected {unexpected!r}, missing {missing!r}\n{stdout}")
-    return REACHED.sub(r"\1function \2", stdout)
+    stdout = REACHED.sub(r"\1function \2", stdout)
+    stdout = MARKED_POINTER.sub(r"\1ptr \2", stdout)
+    return stdout.replace(POINTER_NOTE + "\n", "")
 
 
 def without_summary(case, result):
