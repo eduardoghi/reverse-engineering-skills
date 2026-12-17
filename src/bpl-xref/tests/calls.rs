@@ -670,6 +670,7 @@ fn every_work_limit_keeps_the_output_honest() {
     let _ = calls_command(&mut out, &view, &args, CallsOptions::default(), &mut probe);
     let needed = probe.used().work;
     let mut seen_interrupted = false;
+    let mut seen_partial = false;
     let mut seen_refused = false;
     let mut step = 1;
     let mut work = 0;
@@ -692,6 +693,17 @@ fn every_work_limit_keeps_the_output_honest() {
                 seen_interrupted = true;
                 assert!(report.stopped_scan.is_some());
                 assert!(!out.contains("no references (it may"), "{out}");
+                // Every listed target says that its list may be partial.
+                let listed = out
+                    .lines()
+                    .filter(|line| line.starts_with("    call"))
+                    .count();
+                let partial = out
+                    .lines()
+                    .filter(|line| line.starts_with("    more references may exist"))
+                    .count();
+                assert_eq!(listed, partial, "{out}");
+                seen_partial |= listed > 0;
             }
             if report.summary.attribution.first_refusal.is_some() {
                 seen_refused = true;
@@ -710,7 +722,7 @@ fn every_work_limit_keeps_the_output_honest() {
         work += step;
         step = (step * 2).min(997);
     }
-    assert!(seen_interrupted && seen_refused);
+    assert!(seen_interrupted && seen_partial && seen_refused);
 }
 
 /// Under every parent work and memory limit that lets the command finish

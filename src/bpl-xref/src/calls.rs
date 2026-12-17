@@ -158,6 +158,9 @@ enum Target {
     Beyond(String),
 }
 
+/// After the sites of a target, when a quota stopped the enumeration.
+const PARTIAL: &str = "    more references may exist, a quota stopped the search (work budget)";
+
 const NO_REFERENCES: &str =
     "    no references (it may only be reached through a register or a table built at run time)";
 
@@ -361,6 +364,9 @@ pub fn run_calls<W: Write>(
         for reference in mine {
             any = true;
             printer.reference(out, budget, reference)?;
+        }
+        if any && stopped.is_some() {
+            write_line(out, budget, PARTIAL)?;
         }
         if !any {
             let line = if stopped.is_some() {

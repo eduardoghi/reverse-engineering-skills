@@ -95,8 +95,12 @@ and `next export` lines and `in section NAME` are those of `str`.
 
 stderr gets the work summary of the session. The owner and site counts cover every
 site, branches and pointers, and an enumeration that a quota stopped is reported as
-incomplete, with a target without sites saying that the search stopped instead of
-claiming that it has no references. Exit 0 for a partial result, 1 for an unknown name
+incomplete. A target without sites then says that the search stopped instead of
+claiming that it has no references, and a target with sites ends with a line saying
+that more may exist. The sites left out as inside another instruction or table are
+counted only in stderr. A target whose every site was left out says that it has no
+references, as the reference does for the jumps it drops, so stdout keeps the text
+of the reference where both agree. Exit 0 for a partial result, 1 for an unknown name
 or a data error, 2 for a usage error.
 
 ## DFM forms
