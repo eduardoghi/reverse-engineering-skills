@@ -270,6 +270,8 @@ struct Builder<'a, 'b, 'c> {
     unsettled: bool,
     /// Recovery already applied the final resolution.
     resolved: bool,
+    /// The final resolution fell back to the greedy one.
+    greedy: bool,
     /// Exploration started from a structure target, so the explored set may
     /// hold candidates that only an abandoned structure reaches.
     structural_roots: bool,
@@ -383,6 +385,7 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
             finish_work: 0,
             finish_temp: 0,
             overlap_seen: false,
+            greedy: false,
             structures: StructureState::default(),
             structure_finish: (0, 0),
             unsettled: false,
@@ -862,6 +865,7 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
         }
         let mut flow = Flow::empty(key, FlowStatus::Partial(reason));
         flow.metrics = self.metrics;
+        flow.overlap_resolution = self.overlap_resolution();
         self.decoded = BTreeMap::new();
         self.failed = BTreeMap::new();
         self.rejected = BTreeSet::new();
@@ -1498,6 +1502,7 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
             on_entries,
             live_bytes: 0,
             metrics: self.metrics,
+            overlap_resolution: self.overlap_resolution(),
         };
         if flow.blocks.is_empty() {
             clear_to_empty_vectors(&mut flow);
@@ -1641,7 +1646,16 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
         self.temp_reserve(bytes)?;
         let result = self.greedy_with_arrays(count, units);
         self.temp_release(bytes);
+        self.greedy = result.is_ok();
         result
+    }
+
+    fn overlap_resolution(&self) -> OverlapResolution {
+        if self.greedy {
+            OverlapResolution::Greedy
+        } else {
+            OverlapResolution::Exact
+        }
     }
 
     fn greedy_with_arrays(&mut self, count: usize, _units: u64) -> Result<(), CfgStop> {

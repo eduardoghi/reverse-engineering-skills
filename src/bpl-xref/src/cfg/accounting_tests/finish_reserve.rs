@@ -78,6 +78,9 @@ struct Run {
     losses: [u64; 5],
     /// The result of `coherent`.
     coherent: bool,
+    overlap_resolution: OverlapResolution,
+    /// Successful runs of the greedy fallback during the build.
+    fallbacks: u64,
 }
 
 impl Run {
@@ -127,6 +130,7 @@ fn run_on(
     let mut budget = CfgBudget::new(&mut parent, limits);
     LAST_FINISH.with(|last| last.set(FinishProbe::default()));
     let before = FINISH_LOSSES.with(std::cell::Cell::get);
+    let fallbacks = super::super::build::FALLBACK.with(|meter| meter.get().runs);
     let lease = budget
         .build_flow(
             &prepared.indexes.view,
@@ -147,7 +151,20 @@ fn run_on(
         probe: LAST_FINISH.with(std::cell::Cell::get),
         losses: std::array::from_fn(|kind| after[kind] - before[kind]),
         coherent: coherent(&lease, start),
+        overlap_resolution: lease.overlap_resolution,
+        fallbacks: super::super::build::FALLBACK.with(|meter| meter.get().runs) - fallbacks,
     };
+    // The flow tells whether the greedy fallback chose its instructions,
+    // and such a flow is never complete.
+    assert_eq!(
+        run.overlap_resolution == OverlapResolution::Greedy,
+        run.fallbacks == 1,
+        "{run:?}"
+    );
+    assert!(
+        run.overlap_resolution == OverlapResolution::Exact || run.status != FlowStatus::Complete,
+        "{run:?}"
+    );
     drop(lease);
     assert!(budget.accounting_consistent());
     run
@@ -949,9 +966,12 @@ fn the_fallback_is_coherent_but_not_a_subset_of_the_exact_resolution() {
         fallback.status,
         FlowStatus::Partial(PartialReason::Resource(CfgResource::FlowWork))
     );
+    assert_eq!(ample.overlap_resolution, OverlapResolution::Exact);
+    assert_eq!(fallback.overlap_resolution, OverlapResolution::Greedy);
     // The same happens on real exhaustion, for some flow work below the
     // exact cost and above decoding.
     let mut diverged = 0;
+    let mut fell_back = 0;
     for work in (1_100u64..=1_900).step_by(10) {
         let limits = CfgLimits {
             flow_work: work,
@@ -964,8 +984,13 @@ fn the_fallback_is_coherent_but_not_a_subset_of_the_exact_resolution() {
         if kept == greedy && kept != exact {
             diverged += 1;
         }
+        if r.overlap_resolution == OverlapResolution::Greedy {
+            fell_back += 1;
+        }
     }
     assert!(diverged > 0);
+    // Real exhaustion marks the flow too.
+    assert!(fell_back > 0);
 }
 
 /// A refusal at any payment of the exact resolution in `finish`, by any of
@@ -1241,6 +1266,201 @@ fn measure_finish_margins() {
             run.probe.held,
             run.probe.peak_net,
             run.probe.real_peak
+        );
+    }
+}
+
+/// No claim rests on a flow of the greedy fallback. In the counterexample
+/// under an export, the exact flow holds the `ret` at 8 inside the `mov` at
+/// 5 and leaves the `je` into the `mov` open, so the site is neither dropped
+/// nor confirmed. The greedy flow keeps the `ret` instead, and the claims
+/// name the fallback as the weakness.
+#[test]
+fn no_claim_rests_on_a_flow_of_the_greedy_fallback() {
+    use super::locate_images::Pe;
+    use crate::claim::{OwnerClaim, SiteClaim, SiteDoubt, Stop, Weakness};
+    use crate::locate::{Coverage, DecodedAt, Locator, Owner};
+    warm_up();
+    const START: u32 = 0x1100;
+    let mut pe = Pe::new();
+    pe.code(START, &fallback_counterexample())
+        .export("@Unit@Counter$qqrv", START);
+    let data = pe.build();
+    let site = Va(BASE + u64::from(START + 8));
+    let answers = || {
+        let mut parent = Budget::default();
+        let prepared = prepare(&data, &mut parent);
+        let locator = Locator::new(
+            &prepared.indexes.view,
+            &prepared.indexes.exports,
+            &prepared.indexes.imports,
+            &prepared.indexes.classes,
+            &prepared.index,
+            &mut parent,
+        )
+        .unwrap();
+        let limits = CfgLimits::for_budget(&parent, 0x2000);
+        let mut budget = CfgBudget::new(&mut parent, limits);
+        let mut cache = FlowCache::new();
+        let decoded = locator.decoded_at(&mut cache, &mut budget, site).unwrap();
+        let owner = locator.owner_of(&mut cache, &mut budget, site).unwrap();
+        let claims = locator
+            .claims_many(&mut cache, &mut budget, &[site])
+            .unwrap();
+        (decoded, owner, claims[0].site, claims[0].owner)
+    };
+    let (decoded, owner, site_claim, owner_claim) = answers();
+    let DecodedAt::Insufficient(seen) = decoded else {
+        panic!("{decoded:?}")
+    };
+    let mov = Va(BASE + u64::from(START + 5));
+    assert_eq!(seen.coverage, Coverage::Inside { start: mov, len: 5 });
+    assert_eq!(seen.via.overlap_resolution, OverlapResolution::Exact);
+    assert_eq!(
+        seen.via.status,
+        FlowStatus::Partial(PartialReason::StructuralConflict)
+    );
+    let open = Weakness::OpenPath {
+        edge: Some(UnresolvedReason::InsideInstruction),
+    };
+    assert_eq!(owner, Owner::Insufficient(seen));
+    assert_eq!(
+        site_claim,
+        SiteClaim::Unverified(SiteDoubt::WeakOnly {
+            by: seen.via.flow.start,
+            weakness: open,
+            start: false,
+        })
+    );
+    assert_eq!(
+        owner_claim,
+        OwnerClaim::Probable {
+            start: seen.via.flow.start,
+            weakness: open,
+            examined: 1,
+            stop: Stop::Span,
+        }
+    );
+    let (decoded, _, site_claim, owner_claim) = skipping_exact(answers);
+    let DecodedAt::Insufficient(seen) = decoded else {
+        panic!("{decoded:?}")
+    };
+    assert_eq!(seen.coverage, Coverage::Start { len: 1 });
+    assert_eq!(seen.via.overlap_resolution, OverlapResolution::Greedy);
+    assert_eq!(
+        site_claim,
+        SiteClaim::Unverified(SiteDoubt::WeakOnly {
+            by: seen.via.flow.start,
+            weakness: Weakness::Greedy,
+            start: true,
+        })
+    );
+    assert_eq!(
+        owner_claim,
+        OwnerClaim::Probable {
+            start: seen.via.flow.start,
+            weakness: Weakness::Greedy,
+            examined: 1,
+            stop: Stop::Span,
+        }
+    );
+}
+
+/// A competitor of the greedy fallback keeps exclusivity unknown through
+/// the Locator, never the reach. The counterexample under an export ends
+/// before a second export that returns, and both are strong. Its exact flow
+/// leaves the `je` into the `mov` open, and its greedy flow is not settled
+/// either, so the owner of the second function is reached but never proven
+/// exclusive on them, and the instruction that its exact flow starts at the
+/// site stays confirmed. Skipping the exact resolution empties every flow,
+/// so the second flow is cached before.
+#[test]
+fn a_greedy_competitor_keeps_exclusivity_unknown() {
+    use super::super::build::SKIP_EXACT;
+    use super::locate_images::Pe;
+    use crate::claim::{Gap, Link, OwnerClaim, SiteClaim, SiteProof, Unsettled};
+    use crate::locate::Strength;
+    use crate::locate::{Locator, Owner};
+    warm_up();
+    const FIRST: u32 = 0x1100;
+    const SECOND: u32 = FIRST + 40;
+    let mut pe = Pe::new();
+    pe.code(FIRST, &fallback_counterexample())
+        .code(SECOND, &[0x55, 0x8b, 0xec, 0x5d, 0xc3])
+        .export("@Unit@Counter$qqrv", FIRST)
+        .export("@Unit@Next$qqrv", SECOND);
+    let data = pe.build();
+    let site = Va(BASE + u64::from(SECOND + 3));
+    let answers = |skip: bool| {
+        let mut parent = Budget::default();
+        let prepared = prepare(&data, &mut parent);
+        let view = &prepared.indexes.view;
+        let locator = Locator::new(
+            view,
+            &prepared.indexes.exports,
+            &prepared.indexes.imports,
+            &prepared.indexes.classes,
+            &prepared.index,
+            &mut parent,
+        )
+        .unwrap();
+        let limits = CfgLimits::for_budget(&parent, 0x2000);
+        let mut budget = CfgBudget::new(&mut parent, limits);
+        let mut cache = FlowCache::new();
+        let second = Va(BASE + u64::from(SECOND));
+        let imports = &prepared.indexes.imports;
+        let flow = cache
+            .get(
+                view,
+                &prepared.index,
+                imports,
+                second,
+                FlowOptions::LOCATE,
+                &mut budget,
+            )
+            .unwrap();
+        assert_eq!(flow.status, FlowStatus::Complete);
+        SKIP_EXACT.with(|flag| flag.set(skip));
+        let owner = locator.owner_of(&mut cache, &mut budget, site).unwrap();
+        let claims = locator
+            .claims_many(&mut cache, &mut budget, &[site])
+            .unwrap();
+        SKIP_EXACT.with(|flag| flag.set(false));
+        (owner, claims[0].owner, claims[0].site)
+    };
+    let competitor = Va(BASE + u64::from(FIRST));
+    for (skip, cause) in [
+        (
+            false,
+            Unsettled::OpenPath {
+                edge: Some(UnresolvedReason::InsideInstruction),
+            },
+        ),
+        (true, Unsettled::Greedy),
+    ] {
+        let (owner, owner_claim, site_claim) = answers(skip);
+        let Owner::Verified { via } = owner else {
+            panic!("{owner:?}")
+        };
+        assert_eq!(via.flow.start, Va(BASE + u64::from(SECOND)));
+        assert_eq!(via.overlap_resolution, OverlapResolution::Exact);
+        assert_eq!(
+            owner_claim,
+            OwnerClaim::Reached {
+                start: via.flow.start,
+                strength: Strength::Strong,
+                link: Link::Flow,
+                gap: Gap::UnsettledCompetitor { competitor, cause },
+            }
+        );
+        assert_eq!(
+            site_claim,
+            SiteClaim::Confirmed {
+                len: 1,
+                by: via.flow.start,
+                proof: SiteProof::Flow,
+                contested_by: None,
+            }
         );
     }
 }

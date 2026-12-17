@@ -48,12 +48,18 @@
 //! candidate does not hold it, or that it is dead, and `owner_of` never names
 //! an owner from it.
 
+use std::borrow::Cow;
 use std::mem::size_of;
 
 use crate::cfg::{
     BLOCK_NORETURN_CALL, BasicBlock, CfgBudget, CfgError, CfgResource, DataKind, ExceptionFrame,
     FRAME_CONT_UNREACHED, FaultSite, Flow, FlowCache, FlowKey, FlowOptions, FlowStatus,
-    InstructionAt, PartialReason, RedecodeKind, UnresolvedReason, WorkKind, search_work,
+    InstructionAt, OverlapResolution, PartialReason, RedecodeKind, UnresolvedReason, WorkKind,
+    search_work,
+};
+use crate::claim::{
+    self, AddressClaim, BranchSite, Candidate, ClaimQuery, Encoded, Evidence, OperandClaim,
+    OperandField, OperandSite, Says, StubStart,
 };
 use crate::code_index::{CodeIndex, ExportFunction, FunctionStart, StartEvidence};
 use crate::rtti::ClassEntry;
@@ -193,6 +199,8 @@ pub struct Via {
     pub evidence: StartEvidence,
     pub status: FlowStatus,
     pub exhaustive: bool,
+    /// Whether the greedy fallback chose the instructions of the flow.
+    pub overlap_resolution: OverlapResolution,
 }
 
 /// How one flow covers an address.
@@ -319,9 +327,16 @@ enum Fact {
     Covered(Coverage),
     NotCovered,
     /// Not covered, in code the flow knows of but does not explore, the gap
-    /// after a call that does not return, an unreached finally continuation
-    /// or the stub of a recognized frame.
+    /// after a call that does not return or an unreached finally
+    /// continuation.
     Unreached,
+    /// Not covered, in the stub of a frame that the flow recognized, which
+    /// starts at the RVA `handler` and which only the RTL enters. At the stub
+    /// start, `start` is the instruction decoded there.
+    Stub {
+        handler: u32,
+        start: StubStart,
+    },
     Exhausted(CfgResource),
 }
 
@@ -330,7 +345,13 @@ struct Seen {
     start: FunctionStart,
     via: Option<Via>,
     reliability: Reliability,
+    /// Reason of the first reference of the flow that leaves a path open,
+    /// for the claims.
+    open: Option<UnresolvedReason>,
     fact: Fact,
+    /// The operand field that starts at the address inside the instruction
+    /// that holds it, for the claims of operand sites.
+    operand: Option<Encoded>,
 }
 
 fn unseen() -> Seen {
@@ -342,7 +363,9 @@ fn unseen() -> Seen {
         },
         via: None,
         reliability: Reliability::Unreliable,
+        open: None,
         fact: Fact::Pending,
+        operand: None,
     }
 }
 
@@ -378,23 +401,32 @@ pub struct Locator<'a> {
     imports: &'a ImportTable<'a>,
     classes: &'a ClassIndex,
     index: &'a CodeIndex<'a>,
+    tables: Cow<'a, LocatorTables>,
+}
+
+/// What a [`Locator`] derives once from the exports of an image. A session
+/// that keeps it builds a `Locator` again with [`Locator::from_tables`]
+/// without deriving it twice.
+#[derive(Clone, Debug)]
+pub struct LocatorTables {
+    image_id: crate::ImageId,
     /// Positions in `CodeIndex::exports` of the exports that may name code.
     neighbors: Vec<u32>,
     /// Addresses whose exports are all classified as data, ascending.
     data_exports: Vec<Va>,
 }
 
-impl<'a> Locator<'a> {
-    /// Groups the indexes of one image. They must all come from `image`,
-    /// otherwise `Error::Malformed("image identity mismatch")`. The list of
-    /// exports used by `exports_around` and the addresses whose exports are
-    /// all data are derived once and charged to `budget`.
-    pub fn new(
-        image: &'a PeView<'a>,
-        exports: &ExportTable<'a>,
-        imports: &'a ImportTable<'a>,
-        classes: &'a ClassIndex,
-        index: &'a CodeIndex<'a>,
+impl LocatorTables {
+    /// Derives the list of exports used by `exports_around` and the
+    /// addresses whose exports are all data, charged to `budget`. The indexes
+    /// must all come from `image`, otherwise `Error::Malformed("image
+    /// identity mismatch")`.
+    pub fn build(
+        image: &PeView<'_>,
+        exports: &ExportTable<'_>,
+        imports: &ImportTable<'_>,
+        classes: &ClassIndex,
+        index: &CodeIndex<'_>,
         budget: &mut Budget,
     ) -> Result<Self> {
         let id = image.id();
@@ -424,12 +456,60 @@ impl<'a> Locator<'a> {
             }
         }
         Ok(Self {
+            image_id: id,
+            neighbors,
+            data_exports,
+        })
+    }
+}
+
+impl<'a> Locator<'a> {
+    /// Groups the indexes of one image. They must all come from `image`,
+    /// otherwise `Error::Malformed("image identity mismatch")`. The list of
+    /// exports used by `exports_around` and the addresses whose exports are
+    /// all data are derived once and charged to `budget`.
+    pub fn new(
+        image: &'a PeView<'a>,
+        exports: &ExportTable<'a>,
+        imports: &'a ImportTable<'a>,
+        classes: &'a ClassIndex,
+        index: &'a CodeIndex<'a>,
+        budget: &mut Budget,
+    ) -> Result<Self> {
+        let tables = LocatorTables::build(image, exports, imports, classes, index, budget)?;
+        Ok(Self {
             image,
             imports,
             classes,
             index,
-            neighbors,
-            data_exports,
+            tables: Cow::Owned(tables),
+        })
+    }
+
+    /// Groups the indexes of one image with tables already derived for it,
+    /// without work. Fails with `Error::Malformed("image identity mismatch")`
+    /// when any of them comes from another image.
+    pub fn from_tables(
+        image: &'a PeView<'a>,
+        imports: &'a ImportTable<'a>,
+        classes: &'a ClassIndex,
+        index: &'a CodeIndex<'a>,
+        tables: &'a LocatorTables,
+    ) -> Result<Self> {
+        let id = image.id();
+        if imports.image_id() != id
+            || classes.image_id() != id
+            || index.image_id() != id
+            || tables.image_id != id
+        {
+            return Err(Error::Malformed("image identity mismatch"));
+        }
+        Ok(Self {
+            image,
+            imports,
+            classes,
+            index,
+            tables: Cow::Borrowed(tables),
         })
     }
 
@@ -489,6 +569,7 @@ impl<'a> Locator<'a> {
             // Any export not classified as data keeps the address out of
             // `data_exports` and conflicts with the proof.
             return self
+                .tables
                 .data_exports
                 .binary_search(&va)
                 .is_ok()
@@ -506,15 +587,13 @@ impl<'a> Locator<'a> {
     /// Nearest exports around `va` that may name code.
     pub fn exports_around(&self, va: Va) -> ExportNeighbors<'a> {
         let exports = self.index.exports();
-        let split = self
-            .neighbors
-            .partition_point(|&position| exports[position as usize].va <= va);
+        let neighbors = &self.tables.neighbors;
+        let split = neighbors.partition_point(|&position| exports[position as usize].va <= va);
         ExportNeighbors {
             prev: split
                 .checked_sub(1)
-                .map(|at| exports[self.neighbors[at] as usize]),
-            next: self
-                .neighbors
+                .map(|at| exports[neighbors[at] as usize]),
+            next: neighbors
                 .get(split)
                 .map(|&position| exports[position as usize]),
         }
@@ -641,13 +720,21 @@ impl<'a> Locator<'a> {
         budget: &mut CfgBudget<'_>,
         vas: &[Va],
     ) -> std::result::Result<Vec<DecodedAt>, CfgError> {
-        self.answer_many(cache, budget, vas, decide, |place, resource| {
-            if place.is_backed_code() {
-                DecodedAt::Budget(Exhaustion::Cfg(resource))
-            } else {
-                DecodedAt::NotCode(place)
-            }
-        })
+        let decide = |planned: &Planned, _: &Va| decide(planned);
+        self.answer_many(
+            cache,
+            budget,
+            vas,
+            |&va| va,
+            decide,
+            |place, resource| {
+                if place.is_backed_code() {
+                    DecodedAt::Budget(Exhaustion::Cfg(resource))
+                } else {
+                    DecodedAt::NotCode(place)
+                }
+            },
+        )
     }
 
     /// The function that holds `va`. Equivalent to a batch of one address.
@@ -670,13 +757,102 @@ impl<'a> Locator<'a> {
         budget: &mut CfgBudget<'_>,
         vas: &[Va],
     ) -> std::result::Result<Vec<Owner>, CfgError> {
-        self.answer_many(cache, budget, vas, decide_owner, |place, resource| {
-            if place.is_backed_code() {
-                Owner::Budget(Exhaustion::Cfg(resource))
-            } else {
-                Owner::NotCode(place)
-            }
-        })
+        let decide = |planned: &Planned, _: &Va| decide_owner(planned);
+        self.answer_many(
+            cache,
+            budget,
+            vas,
+            |&va| va,
+            decide,
+            |place, resource| {
+                if place.is_backed_code() {
+                    Owner::Budget(Exhaustion::Cfg(resource))
+                } else {
+                    Owner::NotCode(place)
+                }
+            },
+        )
+    }
+
+    /// The claims that a command may present about each address of `vas`,
+    /// a site where an instruction must start and whose branch target, if
+    /// any, is unknown, on both axes, in the same order, with the batch
+    /// behavior of `decoded_at_many`. Each one applies the policy of
+    /// [`crate::claim`] to what every candidate examined for the address
+    /// says about it. At the start of an exception stub that a candidate
+    /// recognized, the first instruction of the stub is decoded too, under
+    /// the re-decode quota, and without a target to check it confirms
+    /// nothing.
+    pub fn claims_many(
+        &self,
+        cache: &mut FlowCache,
+        budget: &mut CfgBudget<'_>,
+        vas: &[Va],
+    ) -> std::result::Result<Vec<AddressClaim>, CfgError> {
+        self.claims_of(cache, budget, vas)
+    }
+
+    /// Like `claims_many`, for sites where a branch scan read a direct branch
+    /// to `target`. A stub start confirms the site only when the branch
+    /// decoded there goes to that target.
+    pub fn branch_claims_many(
+        &self,
+        cache: &mut FlowCache,
+        budget: &mut CfgBudget<'_>,
+        sites: &[BranchSite],
+    ) -> std::result::Result<Vec<AddressClaim>, CfgError> {
+        self.claims_of(cache, budget, sites)
+    }
+
+    /// Like `claims_many`, for the operand sites of references to data, each
+    /// with the target that its bytes encode. The operand axis confirms the
+    /// instruction that holds the site and the field that encodes the target.
+    pub fn operand_claims_many(
+        &self,
+        cache: &mut FlowCache,
+        budget: &mut CfgBudget<'_>,
+        sites: &[OperandSite],
+    ) -> std::result::Result<Vec<AddressClaim<OperandClaim>>, CfgError> {
+        self.claims_of(cache, budget, sites)
+    }
+
+    fn claims_of<Q: ClaimQuery>(
+        &self,
+        cache: &mut FlowCache,
+        budget: &mut CfgBudget<'_>,
+        queries: &[Q],
+    ) -> std::result::Result<Vec<AddressClaim<Q::Site>>, CfgError> {
+        let base = self.image.image_base().0;
+        let decide = move |planned: &Planned, query: &Q| {
+            with_evidence(planned, base, |evidence| query.decide(evidence))
+        };
+        self.answer_many(cache, budget, queries, Q::va, decide, refused_claim)
+    }
+
+    /// The claims of `queries` into `answers`, a buffer that the caller
+    /// owns, already paid for and keeps empty with room for every query
+    /// (`answer_into`), so that a session asking many batches pays for one
+    /// buffer.
+    pub(crate) fn claims_into<Q: ClaimQuery>(
+        &self,
+        cache: &mut FlowCache,
+        budget: &mut CfgBudget<'_>,
+        queries: &[Q],
+        answers: &mut Vec<AddressClaim<Q::Site>>,
+    ) -> std::result::Result<(), CfgError> {
+        let base = self.image.image_base().0;
+        let decide = move |planned: &Planned, query: &Q| {
+            with_evidence(planned, base, |evidence| query.decide(evidence))
+        };
+        self.answer_into(
+            cache,
+            budget,
+            queries,
+            Q::va,
+            decide,
+            refused_claim,
+            answers,
+        )
     }
 
     /// The place, owner and surrounding exports of `va`.
@@ -733,15 +909,16 @@ impl<'a> Locator<'a> {
     /// dropped before the reservation is released. When the reservation or
     /// the sorting work does not fit, each address is answered from its place
     /// alone, with the placement work already paid.
-    fn answer_many<T>(
+    fn answer_many<K, T>(
         &self,
         cache: &mut FlowCache,
         budget: &mut CfgBudget<'_>,
-        vas: &[Va],
-        decide: fn(&Planned) -> T,
+        keys: &[K],
+        address: impl Fn(&K) -> Va,
+        decide: impl Fn(&Planned, &K) -> T,
         refused: impl Fn(Place, CfgResource) -> T,
     ) -> std::result::Result<Vec<T>, CfgError> {
-        let charges = BatchCharges::of::<T>(vas.len());
+        let charges = BatchCharges::of::<T>(keys.len());
         let parent = budget.parent_mut();
         parent
             .work(charges.place_work)
@@ -753,7 +930,7 @@ impl<'a> Locator<'a> {
         crate::test_alloc::charge(charges.answer_bytes as i64);
         let mut answers = Vec::new();
         answers
-            .try_reserve_exact(vas.len())
+            .try_reserve_exact(keys.len())
             .map_err(|_| CfgError::Internal("location answers could not be allocated"))?;
         // `try_reserve_exact` may give more capacity than asked, which is
         // charged before any answer is written, or released.
@@ -769,67 +946,128 @@ impl<'a> Locator<'a> {
             #[cfg(test)]
             crate::test_alloc::charge((capacity - charges.answer_bytes) as i64);
         }
+        self.fill(cache, budget, keys, address, decide, refused, &mut answers)?;
+        Ok(answers)
+    }
+
+    /// Answers into `answers`, which the caller owns and already paid for,
+    /// with the batch behavior of `answer_many` and the placement work
+    /// charged the same way. It must be empty with room for every key, so
+    /// it is never reallocated. A caller that asks many batches reuses one
+    /// buffer instead of paying for the answers of every batch.
+    #[allow(clippy::too_many_arguments)]
+    fn answer_into<K, T>(
+        &self,
+        cache: &mut FlowCache,
+        budget: &mut CfgBudget<'_>,
+        keys: &[K],
+        address: impl Fn(&K) -> Va,
+        decide: impl Fn(&Planned, &K) -> T,
+        refused: impl Fn(Place, CfgResource) -> T,
+        answers: &mut Vec<T>,
+    ) -> std::result::Result<(), CfgError> {
+        if !answers.is_empty() || answers.capacity() < keys.len() {
+            return Err(CfgError::Internal("the answer buffer is too small"));
+        }
+        let charges = BatchCharges::of::<T>(keys.len());
+        budget
+            .parent_mut()
+            .work(charges.place_work)
+            .map_err(|_| CfgError::Exhausted(CfgResource::ParentWork))?;
+        self.fill(cache, budget, keys, address, decide, refused, answers)
+    }
+
+    /// Observes every key and writes its answer, the part of a batch after
+    /// the answers were paid for.
+    #[allow(clippy::too_many_arguments)]
+    fn fill<K, T>(
+        &self,
+        cache: &mut FlowCache,
+        budget: &mut CfgBudget<'_>,
+        keys: &[K],
+        address: impl Fn(&K) -> Va,
+        decide: impl Fn(&Planned, &K) -> T,
+        refused: impl Fn(Place, CfgResource) -> T,
+        answers: &mut Vec<T>,
+    ) -> std::result::Result<(), CfgError> {
+        let charges = BatchCharges::of::<T>(keys.len());
         let refuse = |answers: &mut Vec<T>, resource| {
             answers.clear();
-            answers.extend(vas.iter().map(|&va| refused(self.place(va), resource)));
+            answers.extend(
+                keys.iter()
+                    .map(|key| refused(self.place(address(key)), resource)),
+            );
         };
         if let Err(stop) = budget.reserve_temp(charges.working_bytes) {
-            refuse(&mut answers, stop.resource());
-            return Ok(answers);
+            refuse(answers, stop.resource());
+            return Ok(());
         }
         let mut distinct_bytes = 0;
         let result = self
-            .observe_reserved(cache, budget, vas, &mut distinct_bytes)
+            .observe_reserved(
+                cache,
+                budget,
+                keys.len(),
+                |at| address(&keys[at]),
+                &mut distinct_bytes,
+            )
             .map(|(planned, slots)| {
-                answers.extend(slots.iter().map(|&slot| decide(&planned[slot as usize])));
+                answers.extend(
+                    slots
+                        .iter()
+                        .zip(keys)
+                        .map(|(&slot, key)| decide(&planned[slot as usize], key)),
+                );
             });
         budget.release_temp(
             charges.working_bytes.saturating_add(distinct_bytes),
             FaultSite::LocatorBatch,
         );
         match result {
-            Ok(()) => Ok(answers),
+            Ok(()) => Ok(()),
             Err(CfgError::Exhausted(resource)) => {
-                refuse(&mut answers, resource);
-                Ok(answers)
+                refuse(answers, resource);
+                Ok(())
             }
             Err(error) => Err(error),
         }
     }
 
-    /// Plans and observes every distinct address of `vas`. The planning
-    /// memory it reserves is added to `distinct_bytes`, which the caller
-    /// releases with the rest of the batch.
+    /// Plans and observes every distinct address of the `count` addresses
+    /// that `va_at` gives. The planning memory it reserves is added to
+    /// `distinct_bytes`, which the caller releases with the rest of the
+    /// batch.
     fn observe_reserved(
         &self,
         cache: &mut FlowCache,
         budget: &mut CfgBudget<'_>,
-        vas: &[Va],
+        count: usize,
+        va_at: impl Fn(usize) -> Va,
         distinct_bytes: &mut u64,
     ) -> std::result::Result<(Vec<Planned>, Vec<u32>), CfgError> {
-        let Ok(len) = u32::try_from(vas.len()) else {
+        let Ok(len) = u32::try_from(count) else {
             return Err(CfgError::Exhausted(CfgResource::TempMemory));
         };
         // Without the sorting work, every address is answered from its place.
-        budget.charge_work(sort_work(vas.len()), WorkKind::Query)?;
+        budget.charge_work(sort_work(count), WorkKind::Query)?;
         // Unstable sorts work in place, so the reservation covers them. The
         // order among equal addresses does not matter, since they share one
         // planned entry.
         let mut order: Vec<u32> = (0..len).collect();
-        order.sort_unstable_by_key(|&at| vas[at as usize].0);
+        order.sort_unstable_by_key(|&at| va_at(at as usize).0);
         let addresses = usize::from(!order.is_empty())
             + order
                 .windows(2)
-                .filter(|pair| vas[pair[0] as usize] != vas[pair[1] as usize])
+                .filter(|pair| va_at(pair[0] as usize) != va_at(pair[1] as usize))
                 .count();
         let bytes = BatchCharges::distinct_bytes(addresses);
         budget.reserve_temp(bytes)?;
         *distinct_bytes = bytes;
         let mut planned: Vec<Planned> = Vec::with_capacity(addresses);
-        let mut slots = vec![0u32; vas.len()];
+        let mut slots = vec![0u32; count];
         for &at in &order {
             let at = at as usize;
-            let va = vas[at];
+            let va = va_at(at);
             if planned.last().is_none_or(|last| last.va != va) {
                 planned.push(Planned {
                     va,
@@ -948,12 +1186,24 @@ impl<'a> Locator<'a> {
             evidence: start.evidence,
             status: flow.status,
             exhaustive: charged.is_ok() && flow.exhaustive(),
+            overlap_resolution: flow.overlap_resolution,
         };
-        let record = |planned: &mut [Planned], member: &Member, reliability, fact| {
+        // Read with the references that the reliability already paid for.
+        let open = if charged.is_ok() {
+            flow.unresolved
+                .iter()
+                .map(|edge| edge.reason)
+                .find(|&reason| claim::opens(reason))
+        } else {
+            None
+        };
+        let record = |planned: &mut [Planned], member: &Member, reliability, fact, operand| {
             let seen = &mut planned[member.planned as usize].seen[usize::from(member.slot)];
             seen.via = Some(via);
             seen.reliability = reliability;
+            seen.open = open;
             seen.fact = fact;
+            seen.operand = operand;
         };
         let reliability = match charged.and_then(|()| flow_reliability(flow, start.evidence)) {
             Ok(reliability) => reliability,
@@ -964,6 +1214,7 @@ impl<'a> Locator<'a> {
                         member,
                         Reliability::Unreliable,
                         Fact::Exhausted(resource),
+                        None,
                     );
                 }
                 return Ok(());
@@ -979,10 +1230,27 @@ impl<'a> Locator<'a> {
                     .charge_work(outside_work(flow), WorkKind::Query)
                     .map_err(|stop| stop.resource())
                 {
-                    Ok(()) => outside_blocks(flow, base, rva),
+                    Ok(()) => match outside_blocks(flow, base, rva) {
+                        Fact::Stub { handler, .. } if handler == rva => {
+                            match budget.decode_one(self.image, va, RedecodeKind::Semantic) {
+                                Ok(decoded) => Fact::Stub {
+                                    handler,
+                                    start: stub_start(decoded.as_ref()),
+                                },
+                                // The frame still holds the stub, so only the
+                                // instruction stays unknown.
+                                Err(CfgError::Exhausted(resource)) => Fact::Stub {
+                                    handler,
+                                    start: StubStart::Undecoded(resource),
+                                },
+                                Err(error) => return Err(error),
+                            }
+                        }
+                        fact => fact,
+                    },
                     Err(resource) => Fact::Exhausted(resource),
                 };
-                record(planned, &members[at], reliability, fact);
+                record(planned, &members[at], reliability, fact, None);
                 at += 1;
                 continue;
             };
@@ -1003,23 +1271,34 @@ impl<'a> Locator<'a> {
                 &block,
                 offsets,
                 RedecodeKind::Boundary,
-                |index, found| {
-                    let coverage = match found {
-                        InstructionAt::Start { len } => Some(Coverage::Start { len }),
+                |index, found, instruction| {
+                    let (coverage, operand) = match found {
+                        InstructionAt::Start { len } => (Some(Coverage::Start { len }), None),
                         InstructionAt::Inside { start, len } => {
-                            Some(Coverage::Inside { start, len })
+                            let va = planned[members[at + index].planned as usize].va;
+                            let offset = (va.0 - start.0) as u8;
+                            (
+                                Some(Coverage::Inside { start, len }),
+                                operand_at(instruction, offset),
+                            )
                         }
-                        InstructionAt::NotInBlock => None,
+                        InstructionAt::NotInBlock => (None, None),
                     };
                     let fact = coverage.map_or(Fact::NotCovered, Fact::Covered);
-                    record(planned, &members[at + index], reliability, fact);
+                    record(planned, &members[at + index], reliability, fact, operand);
                 },
             );
             match walk {
                 Ok(_) => {}
                 Err(CfgError::Exhausted(resource)) => {
                     for member in &members[at..end] {
-                        record(planned, member, reliability, Fact::Exhausted(resource));
+                        record(
+                            planned,
+                            member,
+                            reliability,
+                            Fact::Exhausted(resource),
+                            None,
+                        );
                     }
                 }
                 Err(error) => return Err(error),
@@ -1099,6 +1378,17 @@ fn outside_blocks(flow: &Flow, base: u64, rva: u32) -> Fact {
             kind: range.kind,
         });
     }
+    // The stub is known code of the frame, whatever precedes it.
+    if let Some(frame) = flow
+        .exception_frames
+        .iter()
+        .find(|frame| (frame.handler_rva..stub_end(frame)).contains(&rva))
+    {
+        return Fact::Stub {
+            handler: frame.handler_rva,
+            start: StubStart::NotStart,
+        };
+    }
     // The gap that holds the address starts after the last block before it.
     let starts = flow.block_starts();
     let previous = starts
@@ -1110,12 +1400,72 @@ fn outside_blocks(flow: &Flow, base: u64, rva: u32) -> Fact {
     }
     let gap = previous.map_or(0, |block| block.start_rva + u32::from(block.len));
     if flow.exception_frames.iter().any(|frame| {
-        (frame.flags & FRAME_CONT_UNREACHED != 0 && gap <= frame.cont_rva && frame.cont_rva <= rva)
-            || (frame.handler_rva..stub_end(frame)).contains(&rva)
+        frame.flags & FRAME_CONT_UNREACHED != 0 && gap <= frame.cont_rva && frame.cont_rva <= rva
     }) {
         return Fact::Unreached;
     }
     Fact::NotCovered
+}
+
+/// The first instruction of a stub, a direct near `jmp` or `call` when the
+/// stub is what the frame says it is.
+fn stub_start(decoded: Option<&crate::x86::Instruction>) -> StubStart {
+    use crate::x86::OperandKind;
+    use iced_x86::FlowControl;
+    let Some(instruction) = decoded else {
+        return StubStart::Other;
+    };
+    let branch = matches!(
+        instruction.flow,
+        FlowControl::UnconditionalBranch | FlowControl::Call
+    );
+    match instruction.operands().first().map(|operand| operand.kind) {
+        Some(OperandKind::NearBranch { target, .. }) if branch => StubStart::Branch {
+            len: instruction.len,
+            target,
+        },
+        _ => StubStart::Other,
+    }
+}
+
+/// The operand field of `instruction` that starts `offset` bytes into it, a
+/// 32-bit immediate or a 32-bit memory displacement, and the value it
+/// encodes. In every encoding the immediates are the last fields and the
+/// displacement comes right before them, so the position of a field follows
+/// from the length of the instruction and the sizes of its immediates. A
+/// form whose layout differs (a 3DNow! suffix) finds no field, which only
+/// leaves a site unconfirmed.
+fn operand_at(instruction: &crate::x86::Instruction, offset: u8) -> Option<Encoded> {
+    use crate::x86::OperandKind;
+    let immediates: u8 = instruction
+        .operands()
+        .iter()
+        .map(|operand| match operand.kind {
+            OperandKind::Immediate { size, .. } => size,
+            _ => 0,
+        })
+        .sum();
+    let end = u16::from(instruction.len);
+    let at = u16::from(offset) + 4;
+    instruction
+        .operands()
+        .iter()
+        .find_map(|operand| match operand.kind {
+            OperandKind::Immediate { value, size: 4, .. } if at == end => Some(Encoded {
+                field: OperandField::Immediate,
+                value,
+            }),
+            OperandKind::Memory(memory)
+                if memory.address_size == iced_x86::CodeSize::Code32
+                    && at + u16::from(immediates) == end =>
+            {
+                Some(Encoded {
+                    field: OperandField::Displacement,
+                    value: memory.displacement,
+                })
+            }
+            _ => None,
+        })
 }
 
 /// End of the stub of a frame, `jmp` to the RTL handler and, for a finally
@@ -1210,8 +1560,15 @@ fn settled(planned: &Planned) -> Option<std::result::Result<Place, Exhaustion>> 
     if let Some(exhaustion) = planned.refused {
         return Some(Err(exhaustion));
     }
+    // A refused stub start is a quota that stopped part of the work for the
+    // address, so these answers turn it into `Budget`. The claims keep what
+    // the frame says instead.
     planned.seen().iter().find_map(|seen| match seen.fact {
-        Fact::Exhausted(resource) => Some(Err(Exhaustion::Cfg(resource))),
+        Fact::Exhausted(resource)
+        | Fact::Stub {
+            start: StubStart::Undecoded(resource),
+            ..
+        } => Some(Err(Exhaustion::Cfg(resource))),
         _ => None,
     })
 }
@@ -1270,6 +1627,64 @@ fn decide(planned: &Planned) -> DecodedAt {
     DecodedAt::NotRecovered {
         candidates: planned.count,
     }
+}
+
+/// The claim of an address refused by `resource` before any flow.
+fn refused_claim<S: claim::SiteAxis>(place: Place, resource: CfgResource) -> AddressClaim<S> {
+    if place.is_backed_code() {
+        AddressClaim::not_analyzed(Exhaustion::Cfg(resource))
+    } else {
+        AddressClaim::not_code(place)
+    }
+}
+
+/// The claim that `decide` makes from what every examined candidate says
+/// about an address.
+fn with_evidence<T>(planned: &Planned, base: u64, decide: impl Fn(&Evidence<'_>) -> T) -> T {
+    fn evidence<'c>(planned: &Planned, base: u64, candidates: &'c [Candidate]) -> Evidence<'c> {
+        Evidence {
+            va: planned.va,
+            base,
+            place: planned.place,
+            refused: planned.refused,
+            cut: planned.cut,
+            candidates,
+        }
+    }
+    // Every examined candidate has a flow, and the slots past them are
+    // never read.
+    let Some(filler) = planned.seen().iter().find_map(|seen| seen.via) else {
+        return decide(&evidence(planned, base, &[]));
+    };
+    let mut candidates = [Candidate {
+        start: unseen().start,
+        via: filler,
+        reliable: false,
+        open: None,
+        says: Says::NotCovered,
+        operand: None,
+    }; MAX_CANDIDATES];
+    let mut count = 0;
+    for seen in planned.seen() {
+        let Some(via) = seen.via else { continue };
+        let says = match seen.fact {
+            Fact::Covered(coverage) => Says::Covered(coverage),
+            Fact::Unreached => Says::Unreached,
+            Fact::Stub { handler, start } => Says::Stub { handler, start },
+            Fact::Exhausted(resource) => Says::Exhausted(resource),
+            Fact::NotCovered | Fact::Pending => Says::NotCovered,
+        };
+        candidates[count] = Candidate {
+            start: seen.start,
+            via,
+            reliable: seen.reliability == Reliability::Reliable,
+            open: seen.open,
+            says,
+            operand: seen.operand,
+        };
+        count += 1;
+    }
+    decide(&evidence(planned, base, &candidates[..count]))
 }
 
 fn decide_owner(planned: &Planned) -> Owner {
@@ -1334,6 +1749,7 @@ mod tests {
             evidence: evidence(bits),
             status,
             exhaustive,
+            overlap_resolution: OverlapResolution::Exact,
         }
     }
 
@@ -1346,7 +1762,9 @@ mod tests {
             },
             via: None,
             reliability: Reliability::Unreliable,
+            open: None,
             fact: Fact::Pending,
+            operand: None,
         };
         let mut item = Planned {
             va: Va(0x40_1010),
@@ -1369,7 +1787,9 @@ mod tests {
                 },
                 via: Some(via),
                 reliability,
+                open: None,
                 fact,
+                operand: None,
             };
         }
         item
@@ -1380,6 +1800,23 @@ mod tests {
         start: Va(0x40_100e),
         len: 5,
     });
+
+    /// The overlap resolution of `Via` fits in its padding, so the answers
+    /// that the parent pays per address did not grow, and a claim costs no
+    /// more than the answer it comes from.
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn answers_keep_their_size_and_claims_are_not_larger() {
+        assert_eq!(size_of::<Via>(), 56);
+        assert_eq!(size_of::<Owner>(), 144);
+        assert_eq!(size_of::<DecodedAt>(), 144);
+        assert!(size_of::<AddressClaim>() <= size_of::<DecodedAt>());
+        assert!(size_of::<AddressClaim<OperandClaim>>() <= size_of::<DecodedAt>());
+        // The stub of a frame fits in the planning entry, and the operand
+        // field adds one word per candidate.
+        assert_eq!(size_of::<Seen>(), 104);
+        assert_eq!(size_of::<Planned>(), 456);
+    }
 
     #[test]
     fn batch_charges_grow_with_the_batch_and_saturate() {

@@ -1,6 +1,10 @@
 """Exercise the migration contracts in the current Python CI matrix."""
 
+import sys
+import tempfile
+import textwrap
 import unittest
+from pathlib import Path
 
 from bpl_xref_contracts import check
 
@@ -25,3 +29,28 @@ class BplXrefContractsTest(unittest.TestCase):
         self.assertEqual(observe(case, observed, reference=True), 1)
         with self.assertRaises(AssertionError):
             observe(case, observed)
+
+    def test_only_an_unknown_command_is_pending(self):
+        from bpl_xref_contracts import supports
+
+        script = textwrap.dedent("""
+            import sys
+            command = sys.argv[1]
+            if command == "calls":
+                print("usage: bpl-xref calls FILE")
+            elif command == "case":
+                print("usage: bpl-xref COMMAND ...", file=sys.stderr)
+                print("bpl-xref: error: unknown command 'case'", file=sys.stderr)
+                sys.exit(2)
+            else:
+                sys.exit(3)
+        """)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            fake = root / "fake.py"
+            fake.write_text(script, encoding="utf-8")
+            prefix = [sys.executable, str(fake)]
+            self.assertTrue(supports(prefix, "calls", root))
+            self.assertFalse(supports(prefix, "case", root))
+            # A crash is not pending, so its cases still fail.
+            self.assertTrue(supports(prefix, "fingerprint", root))

@@ -10,7 +10,10 @@ python tests/bpl_xref_contracts.py --candidate /path/to/bpl-xref --report /tmp/b
 
 The default CI discovery runs the reference checks on generated fixtures. The original
 `test_bpl_xref.py` remains the reference suite. `--candidate` adds an executable to compare.
-Repeat `--select` for commands implemented so far. `--report` includes versions, fixture hashes,
+Repeat `--select` for the commands to compare. A selected `calls`, `case` or `fingerprint`
+that the candidate rejects with a usage error naming an unknown command is pending, its cases
+run only on the reference and are counted and listed in the report as pending. Any other
+failure of the candidate in those commands still fails the run. `--report` includes versions, fixture hashes,
 arguments, and captured process observations. Keep reports from local corpora outside Git.
 
 - Text contracts compare stdout and stderr separately after normalizing CRLF. This preserves
@@ -22,6 +25,9 @@ arguments, and captured process observations. Keep reports from local corpora ou
 - Independent assertions use fixture addresses and values for the nested case table,
   published method names, DFM collections and events, and the fingerprint of a fixture moved
   to another address. The test cases reproduce the patterns found during prior audits.
+- The `str` cases compare the candidate with the reference without Capstone, which names the
+  function by the nearest prologue. The report also records the reference with Capstone, whose
+  attribution the candidate does not do yet.
 - The reference-only decoder-blocked checks verify Python's documented fallback. The Rust
   executable will carry its decoder, so those invocations don't impose an optional Python
   dependency on the candidate.

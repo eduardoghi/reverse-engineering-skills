@@ -4,7 +4,9 @@
 #![cfg_attr(test, deny(unsafe_code))]
 
 mod address;
+pub mod analysis;
 pub mod cfg;
+pub mod claim;
 pub mod code_index;
 mod commands;
 mod dfm;
