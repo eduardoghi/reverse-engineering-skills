@@ -5,12 +5,17 @@
 //! consumer (`str`, `calls`, `case`) reads an [`AddressClaim`] and never the
 //! raw `Owner` or `DecodedAt` to decide what to assert or to drop.
 //!
-//! A claim has two independent axes. The site axis ([`SiteClaim`]) says
-//! whether an instruction starts at the address. The owner axis
-//! ([`OwnerClaim`]) says which start holds it and how strongly that start is
-//! the function. A positive answer on one axis never waits for the other, and
-//! not proving that an owner is exclusive never erases the evidence that it
-//! reaches the address.
+//! A claim has two independent axes. The site axis depends on what a scan
+//! found at the address. For a branch or any other site where an instruction
+//! must start, [`SiteClaim`] says whether one starts there, and lying inside
+//! another instruction is what may drop the site. For the operand of a
+//! reference to data, the address lies inside the instruction that reads it
+//! by construction, so [`OperandClaim`] confirms that instruction (its start,
+//! length and the field at the address that encodes the target) and never
+//! drops the site. The owner axis ([`OwnerClaim`]) says which start holds the
+//! address and how strongly that start is the function. A positive answer on
+//! one axis never waits for the other, and not proving that an owner is
+//! exclusive never erases the evidence that it reaches the address.
 //!
 //! # Evidence
 //!
@@ -33,9 +38,16 @@
 //! part of its function ([`Link::FrameStub`]), and the stub start is an
 //! instruction start, since the opening pushes it as code. A site at the stub
 //! start is confirmed only when the instruction decoded there is a direct
-//! near `jmp` or `call` ([`SiteProof::FrameStub`] keeps its target), and
-//! [`AddressClaim::expect_branch`] also checks that target against the one
-//! that a branch scan read. Being in a stub confirms no other address of it.
+//! near `jmp` or `call` whose target is the target that a branch scan read
+//! at the site ([`SiteProof::FrameStub`] keeps it). The check compares the
+//! decoding of the stub start with the target of the query. Since both read
+//! the same bytes, it fails only when the query took its target from
+//! elsewhere, and it proves that a direct branch to that target is the
+//! instruction there, not that a path reaches it. A query without a target
+//! confirms no stub start ([`StubCheck::TargetUnchecked`]). An exact flow
+//! that starts an instruction at a branch site decoded the bytes that the
+//! scan read, so that instruction needs no such check. Being in a stub
+//! confirms no other address of it.
 //!
 //! # Exclusivity
 //!
@@ -362,14 +374,18 @@ pub enum StubCheck {
     /// The branch at the stub start goes to `target`, not to the target that
     /// the scan read.
     TargetMismatch { target: Va },
+    /// A direct branch to `target` decodes at the stub start, but the query
+    /// gave no target to check it against.
+    TargetUnchecked { target: Va },
 }
 
 /// Why a site is kept but not confirmed.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SiteDoubt {
-    /// The exact flow of `by` holds the site inside an instruction or table,
-    /// and `gap` keeps the omission unproven.
-    ProbablyInside { by: Va, gap: Gap },
+    /// The exact flow of `by` holds the site inside `within`, an
+    /// instruction (`Coverage::Inside`) or table data (`Coverage::Data`), and
+    /// `gap` keeps the omission unproven.
+    ProbablyInside { by: Va, within: Coverage, gap: Gap },
     /// The evidence disagrees. An instruction starts at the site in one
     /// reading (a flow or a stub start, of any quality) and an exact flow
     /// holds it inside an instruction or table, or two exact flows hold
@@ -447,7 +463,7 @@ impl SiteClaim {
     /// starts keep it unproven.
     pub fn exclusion_request(&self, site: Va) -> Option<ExclusionRequest> {
         match *self {
-            Self::Unverified(SiteDoubt::ProbablyInside { by, gap }) if gap.is_excludable() => {
+            Self::Unverified(SiteDoubt::ProbablyInside { by, gap, .. }) if gap.is_excludable() => {
                 Some(ExclusionRequest {
                     site,
                     winner: by,
@@ -459,17 +475,164 @@ impl SiteClaim {
     }
 }
 
-/// Both axes of one address, and the quota that refused any of its work.
+/// What an operand site holds, as a command may present it. An operand site
+/// is the address of a field inside an instruction, such as the absolute
+/// address of a literal that `mov eax, imm32` or `push imm32` loads, so
+/// lying inside an instruction is what confirms it, and it is never dropped.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct AddressClaim {
+pub enum OperandClaim {
+    /// The exact flow of `by` holds the instruction at `start`, of `len`
+    /// bytes, whose `field` starts at the site and encodes the target of the
+    /// query, and no exact flow reads the site otherwise. `contested_by` is
+    /// a candidate whose weak flow reads it otherwise, or whose stub holds
+    /// it.
+    Confirmed {
+        start: Va,
+        len: u8,
+        field: OperandField,
+        by: Va,
+        contested_by: Option<Va>,
+    },
+    /// The site is kept and marked.
+    Unverified(OperandDoubt),
+    /// A quota stopped the work for the site before any exact evidence.
+    /// `covered_by` is a candidate whose weak flow held it before.
+    NotAnalyzed {
+        cause: Exhaustion,
+        covered_by: Option<Va>,
+    },
+    /// The site is not file-backed code.
+    NotCode(Place),
+}
+
+/// The operand field of an instruction that holds a 32-bit absolute value.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OperandField {
+    /// A 32-bit immediate, the last field of the encoding.
+    Immediate,
+    /// A 32-bit memory displacement, or the offset of a `moffs` form, which
+    /// comes right before the immediates.
+    Displacement,
+}
+
+/// Why an operand site is kept but not confirmed.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OperandDoubt {
+    /// The exact flow of `by` reads the site as `at`, an instruction that
+    /// starts there, an instruction with no field at the site that encodes
+    /// the target, or table data.
+    NotEncoded { by: Va, at: Coverage },
+    /// Two exact flows read the site differently, or an exact flow holds it
+    /// inside an instruction and a stub of another frame starts there.
+    Conflict { first: Va, second: Va },
+    /// Only weak flows hold the site. `at` is how the strongest, nearest one
+    /// reads it, and `encodes` whether its instruction has a field at the
+    /// site that encodes the target.
+    WeakOnly {
+        by: Va,
+        weakness: Weakness,
+        at: Coverage,
+        encodes: bool,
+    },
+    /// The site lies in the stub of a frame that `by` recognized, which
+    /// starts at `handler` and which no flow decodes.
+    Stub { handler: Va, by: Va },
+    /// No examined candidate holds the site.
+    NoCoverage { examined: u8, stop: Stop },
+}
+
+impl OperandClaim {
+    pub fn is_confirmed(&self) -> bool {
+        matches!(self, Self::Confirmed { .. })
+    }
+}
+
+/// How a site claim counts in a summary.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SiteLevel {
+    /// Confirmed. `by_stub` when only the stub start of a frame confirms it,
+    /// a structural association rather than reach.
+    Confirmed {
+        by_stub: bool,
+    },
+    /// Proven inside another instruction or table, so it may be dropped.
+    Omitted,
+    Unverified,
+    NotAnalyzed,
+    NotCode,
+}
+
+/// The site axis of a claim, for an instruction start ([`SiteClaim`]) or an
+/// operand ([`OperandClaim`]).
+pub trait SiteAxis: Copy {
+    /// A site that a quota stopped before any work.
+    fn refused(cause: Exhaustion) -> Self;
+    /// A site outside file-backed code.
+    fn outside(place: Place) -> Self;
+    fn level(&self) -> SiteLevel;
+}
+
+impl SiteAxis for SiteClaim {
+    fn refused(cause: Exhaustion) -> Self {
+        Self::NotAnalyzed {
+            cause,
+            covered_by: None,
+        }
+    }
+
+    fn outside(place: Place) -> Self {
+        Self::NotCode(place)
+    }
+
+    fn level(&self) -> SiteLevel {
+        match self {
+            Self::Confirmed { proof, .. } => SiteLevel::Confirmed {
+                by_stub: matches!(proof, SiteProof::FrameStub { .. }),
+            },
+            Self::InsideInstruction { .. } | Self::InsideData { .. } => SiteLevel::Omitted,
+            Self::Unverified(_) => SiteLevel::Unverified,
+            Self::NotAnalyzed { .. } => SiteLevel::NotAnalyzed,
+            Self::NotCode(_) => SiteLevel::NotCode,
+        }
+    }
+}
+
+impl SiteAxis for OperandClaim {
+    fn refused(cause: Exhaustion) -> Self {
+        Self::NotAnalyzed {
+            cause,
+            covered_by: None,
+        }
+    }
+
+    fn outside(place: Place) -> Self {
+        Self::NotCode(place)
+    }
+
+    fn level(&self) -> SiteLevel {
+        match self {
+            Self::Confirmed { .. } => SiteLevel::Confirmed { by_stub: false },
+            Self::Unverified(_) => SiteLevel::Unverified,
+            Self::NotAnalyzed { .. } => SiteLevel::NotAnalyzed,
+            Self::NotCode(_) => SiteLevel::NotCode,
+        }
+    }
+}
+
+/// Both axes of one address, and the quota that refused any of its work.
+/// The site axis is [`SiteClaim`] for a site where an instruction must
+/// start, a branch found by a scan among them, and [`OperandClaim`] for the
+/// operand of a reference to data.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct AddressClaim<S = SiteClaim> {
     pub owner: OwnerClaim,
-    pub site: SiteClaim,
+    pub site: S,
     /// The quota that refused the address or one of its candidates, even
     /// when the axes keep evidence obtained before it.
     pub refusal: Option<Exhaustion>,
 }
 
-impl AddressClaim {
+impl<S: SiteAxis> AddressClaim<S> {
     /// An address that a quota stopped before any work.
     pub fn not_analyzed(cause: Exhaustion) -> Self {
         Self {
@@ -477,10 +640,7 @@ impl AddressClaim {
                 cause,
                 covered_by: None,
             },
-            site: SiteClaim::NotAnalyzed {
-                cause,
-                covered_by: None,
-            },
+            site: S::refused(cause),
             refusal: Some(cause),
         }
     }
@@ -488,41 +648,33 @@ impl AddressClaim {
     pub fn not_code(place: Place) -> Self {
         Self {
             owner: OwnerClaim::NotCode(place),
-            site: SiteClaim::NotCode(place),
+            site: S::outside(place),
             refusal: None,
         }
     }
+}
 
-    /// The claim of a site where a branch scan read a direct `jmp`, `call`
-    /// or `jcc` to `target`. An exact flow that starts an instruction at the
-    /// site decoded the same bytes as the scan, so only a site that the stub
-    /// of a frame confirms has its branch target checked here, and a target
-    /// other than `target` leaves the site unverified.
-    pub fn expect_branch(self, target: Va) -> Self {
-        let SiteClaim::Confirmed {
-            by,
-            proof:
-                SiteProof::FrameStub {
-                    handler,
-                    target: decoded,
-                },
-            ..
-        } = self.site
-        else {
-            return self;
-        };
-        if decoded == target {
-            return self;
-        }
-        Self {
-            site: SiteClaim::Unverified(SiteDoubt::Stub {
-                handler,
-                by,
-                check: StubCheck::TargetMismatch { target: decoded },
-            }),
-            ..self
-        }
-    }
+/// A site found by a branch scan and the target that the scan read there.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct BranchSite {
+    pub site: Va,
+    pub target: Va,
+}
+
+/// The address of an operand that a reference scan found, and the target
+/// that its bytes encode.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct OperandSite {
+    pub site: Va,
+    pub target: Va,
+}
+
+/// The operand field of an instruction that starts at an address, and the
+/// value it encodes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct Encoded {
+    pub field: OperandField,
+    pub value: u32,
 }
 
 /// The first instruction of an exception stub, decoded for an address at
@@ -566,6 +718,9 @@ pub(crate) struct Candidate {
     /// Reason of the first reference of its flow that leaves a path open.
     pub open: Option<UnresolvedReason>,
     pub says: Says,
+    /// The operand field of the instruction that holds the address inside
+    /// it (`Coverage::Inside`) when that field starts at the address.
+    pub operand: Option<Encoded>,
 }
 
 /// Everything known about one address, the candidates nearest first.
@@ -809,18 +964,23 @@ impl Evidence<'_> {
     }
 
     /// The instruction that `candidate` starts at the site, with its proof,
-    /// from any flow.
-    fn start_at(&self, candidate: &Candidate) -> Option<(u8, SiteProof)> {
+    /// from any flow. A stub start proves one only when the branch decoded
+    /// there goes to `target`, the target that a scan read at the site.
+    fn start_at(&self, candidate: &Candidate, target: Option<Va>) -> Option<(u8, SiteProof)> {
         match candidate.says {
             Says::Covered(Coverage::Start { len }) => Some((len, SiteProof::Flow)),
             Says::Stub {
                 handler,
-                start: StubStart::Branch { len, target },
-            } => Some((
+                start:
+                    StubStart::Branch {
+                        len,
+                        target: decoded,
+                    },
+            } if target == Some(Va(u64::from(decoded))) => Some((
                 len,
                 SiteProof::FrameStub {
                     handler: self.handler(handler),
-                    target: Va(u64::from(target)),
+                    target: Va(u64::from(decoded)),
                 },
             )),
             _ => None,
@@ -855,7 +1015,9 @@ impl Evidence<'_> {
         }
     }
 
-    fn site(&self) -> SiteClaim {
+    /// The site axis of an address where an instruction must start, with
+    /// `target`, when known, the branch target that a scan read there.
+    fn site(&self, target: Option<Va>) -> SiteClaim {
         if let Some(cause) = self.refused {
             return SiteClaim::NotAnalyzed {
                 cause,
@@ -866,7 +1028,10 @@ impl Evidence<'_> {
             self.candidates
                 .iter()
                 .filter(|candidate| exact(candidate))
-                .filter_map(|candidate| self.start_at(candidate).map(|found| (candidate, found)))
+                .filter_map(|candidate| {
+                    self.start_at(candidate, target)
+                        .map(|found| (candidate, found))
+                })
         };
         let exact_inside = || {
             self.candidates
@@ -900,7 +1065,7 @@ impl Evidence<'_> {
                 .filter(|candidate| !exact(candidate))
                 .find(|candidate| {
                     Self::inside(candidate).is_some()
-                        || matches!(self.start_at(candidate), Some((other, _)) if other != len)
+                        || matches!(self.start_at(candidate, target), Some((other, _)) if other != len)
                 })
                 .map(|candidate| candidate.start.va);
             return SiteClaim::Confirmed {
@@ -945,8 +1110,11 @@ impl Evidence<'_> {
                 });
             }
             let by = first.start.va;
+            let Says::Covered(within) = first.says else {
+                unreachable!("an inside reading is a coverage")
+            };
             return match self.omission_gap(by) {
-                Some(gap) => SiteClaim::Unverified(SiteDoubt::ProbablyInside { by, gap }),
+                Some(gap) => SiteClaim::Unverified(SiteDoubt::ProbablyInside { by, within, gap }),
                 None => dropped,
             };
         }
@@ -980,7 +1148,19 @@ impl Evidence<'_> {
                 (None, StubStart::Undecoded(resource)) => {
                     StubCheck::Undecoded(Exhaustion::Cfg(resource))
                 }
-                (None, _) => StubCheck::NotDirectBranch,
+                (
+                    None,
+                    StubStart::Branch {
+                        target: decoded, ..
+                    },
+                ) => {
+                    let decoded = Va(u64::from(decoded));
+                    match target {
+                        None => StubCheck::TargetUnchecked { target: decoded },
+                        Some(_) => StubCheck::TargetMismatch { target: decoded },
+                    }
+                }
+                (None, StubStart::NotStart | StubStart::Other) => StubCheck::NotDirectBranch,
             };
             return SiteClaim::Unverified(SiteDoubt::Stub {
                 handler,
@@ -1005,6 +1185,117 @@ impl Evidence<'_> {
             });
         }
         SiteClaim::Unverified(SiteDoubt::NoCoverage {
+            examined: self.examined(),
+            stop: self.stop(),
+        })
+    }
+
+    /// The operand axis of an address whose bytes encode `target`.
+    fn operand(&self, target: Va) -> OperandClaim {
+        if let Some(cause) = self.refused {
+            return OperandClaim::NotAnalyzed {
+                cause,
+                covered_by: None,
+            };
+        }
+        let encodes = |candidate: &Candidate| {
+            matches!(candidate.says, Says::Covered(Coverage::Inside { .. }))
+                && candidate
+                    .operand
+                    .is_some_and(|encoded| u64::from(encoded.value) == target.0)
+        };
+        let starts_here = |candidate: &Candidate| matches!(candidate.says, Says::Stub { handler, .. } if self.handler(handler) == self.va);
+        let exact_readings = || {
+            self.candidates
+                .iter()
+                .filter(|candidate| exact(candidate))
+                .filter_map(|candidate| match candidate.says {
+                    Says::Covered(at) => Some((candidate, at)),
+                    _ => None,
+                })
+        };
+        let best = exact_readings()
+            .find(|(candidate, _)| encodes(candidate))
+            .or_else(|| exact_readings().next());
+        if let Some((first, at)) = best {
+            let other = exact_readings()
+                .find(|(_, other)| *other != at)
+                .map(|(candidate, _)| candidate)
+                .or_else(|| {
+                    self.candidates
+                        .iter()
+                        .find(|candidate| exact(candidate) && starts_here(candidate))
+                });
+            if let Some(other) = other {
+                return OperandClaim::Unverified(OperandDoubt::Conflict {
+                    first: first.start.va,
+                    second: other.start.va,
+                });
+            }
+            let Coverage::Inside { start, len } = at else {
+                return OperandClaim::Unverified(OperandDoubt::NotEncoded {
+                    by: first.start.va,
+                    at,
+                });
+            };
+            let Some(field) = first.operand.filter(|_| encodes(first)) else {
+                return OperandClaim::Unverified(OperandDoubt::NotEncoded {
+                    by: first.start.va,
+                    at,
+                });
+            };
+            let contested_by = self
+                .candidates
+                .iter()
+                .find(|candidate| match candidate.says {
+                    Says::Covered(other) => !exact(candidate) && other != at,
+                    Says::Stub { .. } => true,
+                    _ => false,
+                })
+                .map(|candidate| candidate.start.va);
+            return OperandClaim::Confirmed {
+                start,
+                len,
+                field: field.field,
+                by: first.start.va,
+                contested_by,
+            };
+        }
+        let covering = self
+            .candidates
+            .iter()
+            .find_map(|candidate| match candidate.says {
+                Says::Covered(at) => Some((candidate, at)),
+                _ => None,
+            });
+        if let Some((_, cause)) = self.exhausted() {
+            return OperandClaim::NotAnalyzed {
+                cause,
+                covered_by: covering.map(|(candidate, _)| candidate.start.va),
+            };
+        }
+        if let Some((candidate, at)) = covering {
+            return OperandClaim::Unverified(OperandDoubt::WeakOnly {
+                by: candidate.start.va,
+                weakness: weakness(candidate).expect("only weak flows hold the site"),
+                at,
+                encodes: encodes(candidate),
+            });
+        }
+        if let Some((candidate, handler)) =
+            self.candidates
+                .iter()
+                .find_map(|candidate| match candidate.says {
+                    Says::Stub { handler, .. } => Some((candidate, self.handler(handler))),
+                    _ => None,
+                })
+        {
+            return OperandClaim::Unverified(OperandDoubt::Stub {
+                handler,
+                by: candidate.start.va,
+            });
+        }
+        OperandClaim::Unverified(OperandDoubt::NoCoverage {
             examined: self.examined(),
             stop: self.stop(),
         })
@@ -1042,14 +1333,29 @@ impl Evidence<'_> {
     }
 }
 
-/// The claim that the evidence of one address allows.
-pub(crate) fn decide(evidence: &Evidence<'_>) -> AddressClaim {
+/// The claim that the evidence of one address allows, for a site where an
+/// instruction must start. `target` is the branch target that a scan read
+/// there, `None` when the query has none.
+pub(crate) fn decide(evidence: &Evidence<'_>, target: Option<Va>) -> AddressClaim {
     if !evidence.place.is_backed_code() {
         return AddressClaim::not_code(evidence.place);
     }
     AddressClaim {
         owner: evidence.owner(),
-        site: evidence.site(),
+        site: evidence.site(target),
+        refusal: evidence.refusal(),
+    }
+}
+
+/// The claim that the evidence of one address allows, for the operand of a
+/// reference whose bytes encode `target`.
+pub(crate) fn decide_operand(evidence: &Evidence<'_>, target: Va) -> AddressClaim<OperandClaim> {
+    if !evidence.place.is_backed_code() {
+        return AddressClaim::not_code(evidence.place);
+    }
+    AddressClaim {
+        owner: evidence.owner(),
+        site: evidence.operand(target),
         refusal: evidence.refusal(),
     }
 }

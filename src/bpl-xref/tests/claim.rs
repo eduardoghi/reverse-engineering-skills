@@ -7,10 +7,12 @@ use bpl_xref::cfg::{
     RedecodeKind,
 };
 use bpl_xref::claim::{
-    AddressClaim, Exclusion, Gap, Link, OwnerClaim, SiteClaim, SiteDoubt, SiteProof, Stop,
-    Unsettled,
+    AddressClaim, Exclusion, Gap, Link, OperandClaim, OperandDoubt, OperandField, OperandSite,
+    OwnerClaim, SiteClaim, SiteDoubt, SiteProof, Stop, Unsettled,
 };
-use bpl_xref::locate::{Exhaustion, Locator, LocatorTables, MAX_CANDIDATES, Owner, Strength};
+use bpl_xref::locate::{
+    Coverage, Exhaustion, Locator, LocatorTables, MAX_CANDIDATES, Owner, Strength,
+};
 use bpl_xref::{Budget, ClassIndex, CodeIndex, ExportTable, ImportTable, PeView, Va};
 
 #[path = "support/locate_images.rs"]
@@ -113,6 +115,149 @@ fn a_lone_complete_weak_start_is_exclusive() {
     );
 }
 
+/// Operand claims of `sites`, in one session.
+fn operands(
+    data: &[u8],
+    sites: &[OperandSite],
+    flow_work: Option<u64>,
+) -> Vec<AddressClaim<OperandClaim>> {
+    let mut parent = Budget::default();
+    let view = PeView::parse(data, &mut parent).unwrap();
+    let exports = ExportTable::parse(&view, &mut parent).unwrap();
+    let imports = ImportTable::parse(&view, &mut parent).unwrap();
+    let classes = ClassIndex::discover(&view, &mut parent).unwrap();
+    let index = CodeIndex::build(&view, &exports, &imports, &classes, &mut parent).unwrap();
+    let locator = Locator::new(&view, &exports, &imports, &classes, &index, &mut parent).unwrap();
+    let mut limits = CfgLimits::for_budget(&parent, TEXT_RAW as u64);
+    if let Some(work) = flow_work {
+        limits.flow_work = work;
+    }
+    let mut budget = CfgBudget::new(&mut parent, limits);
+    let mut cache = FlowCache::new();
+    locator
+        .operand_claims_many(&mut cache, &mut budget, sites)
+        .unwrap()
+}
+
+/// An operand site lies inside the instruction that reads it. The claim
+/// confirms that instruction, its start, length and the field at the site,
+/// and only when that field encodes the target of the query. A site where
+/// an instruction starts, or whose field encodes another value, stays
+/// unverified, and none is ever dropped.
+#[test]
+fn operand_sites_confirm_the_instruction_and_the_field_that_encodes_the_target() {
+    const START: u32 = 0x1100;
+    let literal = BASE as u32 + DATA_RVA + 0x10;
+    let other = BASE as u32 + DATA_RVA + 0x20;
+    let l = literal.to_le_bytes();
+    let o = other.to_le_bytes();
+    let mut code = vec![0x55, 0x8b, 0xec];
+    // mov eax, imm32
+    code.extend_from_slice(&[0xb8, l[0], l[1], l[2], l[3]]);
+    // push imm32
+    code.extend_from_slice(&[0x68, l[0], l[1], l[2], l[3]]);
+    // mov eax, [moffs32]
+    code.extend_from_slice(&[0xa1, l[0], l[1], l[2], l[3]]);
+    // mov dword [disp32], imm32, with the literal as the immediate
+    code.extend_from_slice(&[0xc7, 0x05, o[0], o[1], o[2], o[3], l[0], l[1], l[2], l[3]]);
+    code.extend_from_slice(&[0x5d, 0xc3]);
+    let mut pe = Pe::new();
+    pe.code(START, &code);
+    let data = pe.build();
+    let at = |offset: u32| va(START + offset);
+    let site = |offset: u32, target: u32| OperandSite {
+        site: at(offset),
+        target: Va(u64::from(target)),
+    };
+    let sites = [
+        site(4, literal),
+        site(9, literal),
+        site(14, literal),
+        site(20, other),
+        site(24, literal),
+        site(4, other),
+        site(3, literal),
+        site(5, literal),
+    ];
+    let claims = operands(&data, &sites, None);
+    let confirmed = |start: u32, len: u8, field: OperandField| OperandClaim::Confirmed {
+        start: at(start),
+        len,
+        field,
+        by: at(0),
+        contested_by: None,
+    };
+    assert_eq!(claims[0].site, confirmed(3, 5, OperandField::Immediate));
+    assert_eq!(claims[1].site, confirmed(8, 5, OperandField::Immediate));
+    assert_eq!(claims[2].site, confirmed(13, 5, OperandField::Displacement));
+    assert_eq!(
+        claims[3].site,
+        confirmed(18, 10, OperandField::Displacement)
+    );
+    assert_eq!(claims[4].site, confirmed(18, 10, OperandField::Immediate));
+    let not_encoded =
+        |at: Coverage| OperandClaim::Unverified(OperandDoubt::NotEncoded { by: va(START), at });
+    // The field at the site encodes another value.
+    assert_eq!(
+        claims[5].site,
+        not_encoded(Coverage::Inside {
+            start: at(3),
+            len: 5
+        })
+    );
+    // An instruction starts at the site.
+    assert_eq!(claims[6].site, not_encoded(Coverage::Start { len: 5 }));
+    // No field starts at the site.
+    assert_eq!(
+        claims[7].site,
+        not_encoded(Coverage::Inside {
+            start: at(3),
+            len: 5
+        })
+    );
+    for claim in &claims {
+        assert_eq!(claim.owner.reached().map(|(start, _)| start), Some(at(0)));
+    }
+}
+
+/// A flow stopped by its own quota reads the operand without proving it.
+#[test]
+fn a_weak_flow_reads_an_operand_without_confirming_it() {
+    const START: u32 = 0x1100;
+    const BODY: u32 = 0x1800;
+    let literal = BASE as u32 + DATA_RVA + 0x10;
+    let l = literal.to_le_bytes();
+    let mut code = vec![0x55, 0x8b, 0xec, 0xb8, l[0], l[1], l[2], l[3], 0xe9];
+    code.extend_from_slice(&(BODY - (START + 13)).to_le_bytes());
+    let mut pe = Pe::new();
+    pe.code(START, &code)
+        .code(BODY, &[0x90; 3000])
+        .code(BODY + 3000, &[0xc3]);
+    let data = pe.build();
+    let target = Va(u64::from(literal));
+    let [claim] = operands(
+        &data,
+        &[OperandSite {
+            site: va(START + 4),
+            target,
+        }],
+        Some(3_000),
+    )[..] else {
+        unreachable!()
+    };
+    assert!(
+        matches!(
+            claim.site,
+            OperandClaim::Unverified(OperandDoubt::WeakOnly {
+                encodes: true,
+                at: Coverage::Inside { .. },
+                ..
+            })
+        ),
+        "{claim:?}"
+    );
+}
+
 /// Two weak starts whose complete flows both reach the address. The
 /// Locator names the nearest, and the claim does not choose (D14).
 #[test]
@@ -202,7 +347,14 @@ fn a_competitor_stopped_by_its_flow_work_keeps_exclusivity_unknown() {
     };
     assert_eq!(
         inside.site,
-        SiteClaim::Unverified(SiteDoubt::ProbablyInside { by: va(NEAR), gap })
+        SiteClaim::Unverified(SiteDoubt::ProbablyInside {
+            by: va(NEAR),
+            within: Coverage::Inside {
+                start: va(NEAR + 1),
+                len: 2,
+            },
+            gap,
+        })
     );
     // With the default flow work both flows complete, and the far one
     // does not reach the address.
@@ -305,6 +457,10 @@ fn a_competitor_with_a_trap_is_not_exhaustive_and_excludes_nothing() {
         claim.site,
         SiteClaim::Unverified(SiteDoubt::ProbablyInside {
             by: va(JUMPER),
+            within: Coverage::Inside {
+                start: va(TRAPPED + 4),
+                len: 2,
+            },
             gap,
         })
     );

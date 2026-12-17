@@ -1097,10 +1097,11 @@ work, so a session builds that part once.
 
 `claim::AddressClaim` is what a command may present about an address, and the
 `claim` module is the only place that decides what the evidence of the
-Locator allows. `Locator::claims_many` answers it in batches, like
-`owner_of_many` and `decoded_at_many`, from the same planned candidates. A
-claim has two independent axes. `SiteClaim` says whether an instruction
-starts at the address, `OwnerClaim` which start holds it and how strongly
+Locator allows. `Locator::claims_many`, `branch_claims_many` and
+`operand_claims_many` answer it in batches, like `owner_of_many` and
+`decoded_at_many`, from the same planned candidates. A claim has two
+independent axes. The site axis (`SiteClaim` or `OperandClaim`, below) says
+what lies at the address, `OwnerClaim` which start holds it and how strongly
 that start is the function. A positive answer on one axis never waits for
 the other, and not proving that an owner is exclusive never erases the
 evidence that it reaches the address.
@@ -1128,9 +1129,12 @@ address that a block or table of the flow holds). At the stub start, the
 Locator decodes the first instruction under the re-decode quota, and the site
 is confirmed (`SiteProof::FrameStub`, against `SiteProof::Flow`) only when
 an exact flow recognized the frame and a direct near `jmp` or `call` decodes
-there. `Analysis::branch_claims` also checks its target against the one that
-a branch scan read (`AddressClaim::expect_branch`). No other address of a
-stub is confirmed by it. When the quota refuses that decoding, the owner keeps
+there to the target that a branch scan read (`Analysis::branch_claims`).
+That check compares the decoding with the target of the query, which read
+the same bytes, so it proves that the instruction at the stub start is that
+branch, not that a path reaches it. `Analysis::claims`, which has no target,
+never confirms a stub start (`StubCheck::TargetUnchecked`). No other address
+of a stub is confirmed by it. When the quota refuses that decoding, the owner keeps
 its link to the frame, the site stays unverified (`StubCheck::Undecoded`) and
 the claim keeps the refusal, while `owner_of` and `decoded_at` answer `Budget`.
 
@@ -1169,6 +1173,20 @@ contiguity of functions is assumed. `OwnerClaim::exclusion_request` and
 examine when only unexamined or unsettled starts keep a claim unproven, and
 `Exclusion::OnDemand` is reserved for that proof. No claim produces it yet.
 
+The site axis depends on what a scan found. A branch, or any site where an
+instruction must start, gets a `SiteClaim`. The operand of a reference to data
+(the address of a literal inside `mov eax, imm32`, for one) lies inside the
+instruction that reads it by construction, so `Analysis::operand_claims` gives
+an `OperandClaim` instead. It is `Confirmed` with the start, length and field
+(`OperandField::Immediate` or `Displacement`) of the instruction of an exact
+flow whose field at the site encodes the target of the query, and no exact
+flow reading the site otherwise. The immediates are the last fields of an
+encoding and the displacement comes right before them, so the field follows
+from the length of the instruction and its immediates. Otherwise it is
+`Unverified` with an `OperandDoubt` (a reading that does not encode the
+target, a conflict, only weak flows, a stub or no coverage), and an operand
+site is never dropped.
+
 Site levels. `Confirmed` when an exact flow starts an instruction there, or
 the checked stub start, and no exact flow holds it inside an instruction or
 table, with the candidate whose weak flow disagrees, if any. Dropping needs
@@ -1180,7 +1198,8 @@ analyzed, no flow of any quality that starts an instruction
 there, holds the site in a recognized stub or knows of code there that it
 does not explore, and no start left out of the window. Every other site is
 kept as `Unverified` with its `SiteDoubt`. The doubt is a site probably
-inside, with the gap that kept the omission unproven, a conflict between a
+inside, with the instruction or table that holds it (`within`) and the gap
+that kept the omission unproven, a conflict between a
 start reading (a flow or a stub start, of any quality) and an exact inside
 reading or between two exact instructions, only weak flows, a stub that does
 not confirm it (`StubCheck`), or no coverage. `NotAnalyzed` and `NotCode` as for owners.
@@ -1205,8 +1224,9 @@ answers `place`, `exports_around`, `symbols_at` and `call_target_name`, which
 state nothing about owners or instructions, and a test fails if
 `commands.rs` reads the raw `Owner` or `DecodedAt` answers.
 
-`claims`, `owner_claims` (the owner axis alone, which keeps less memory per
-address) and `branch_claims` apply the batch policy of whole-binary
+`claims`, `branch_claims`, `operand_claims` and `owner_claims` (the owner
+axis alone, which keeps less memory per address) apply the batch policy of
+whole-binary
 consumers. An empty query builds and charges nothing. Otherwise the two sorts
 and the linear passes over the queries are charged with the memory of the
 claims before any flow, and the queries are deduplicated and sorted, then

@@ -318,7 +318,7 @@ fn a_batch_refused_by_the_parent_memory_is_not_analyzed() {
         claims
             .claims
             .iter()
-            .all(|claim| *claim == AddressClaim::not_analyzed(cause).owner)
+            .all(|claim| *claim == AddressClaim::<SiteClaim>::not_analyzed(cause).owner)
     );
     // Without room for its own claims, the query fails before any flow.
     let limits = Limits {
@@ -593,7 +593,7 @@ fn the_session_work_and_the_redecode_quota_stop_the_batches_alone() {
         assert!(
             claims.claims[batch_end..]
                 .iter()
-                .all(|claim| *claim == AddressClaim::not_analyzed(cause).owner)
+                .all(|claim| *claim == AddressClaim::<SiteClaim>::not_analyzed(cause).owner)
         );
     }
 }
@@ -613,7 +613,8 @@ fn unasked_batches_without_parent_work_are_not_analyzed_by_it() {
     let unasked = (sites().len() - batch_end) as u64;
     let (claims, _) = claims_under(limits, Some(used - unasked));
     assert_eq!(claims.attribution.first_refusal, Some(refusal));
-    let parent = AddressClaim::not_analyzed(Exhaustion::Cfg(CfgResource::ParentWork)).owner;
+    let parent =
+        AddressClaim::<SiteClaim>::not_analyzed(Exhaustion::Cfg(CfgResource::ParentWork)).owner;
     assert!(
         claims.claims[batch_end..]
             .iter()

@@ -147,7 +147,7 @@ impl<'a> CfgBudget<'_> {
             return Ok(InstructionAt::NotInBlock);
         };
         let mut found = InstructionAt::NotInBlock;
-        let walk = self.locate_in_block(image, block, &[offset], kind, |_, at| found = at)?;
+        let walk = self.locate_in_block(image, block, &[offset], kind, |_, at, _| found = at)?;
         if found == InstructionAt::NotInBlock || walk.decoded == 0 {
             return Err(CfgError::Internal(MISMATCH));
         }
@@ -172,15 +172,16 @@ impl<'a> CfgBudget<'_> {
     }
 
     /// Answers each block offset of `offsets`, sorted in ascending order,
-    /// with one walk over the block. Work is charged for the instructions up
-    /// to the last offset. Offsets must lie inside the block.
+    /// with one walk over the block, together with the instruction that
+    /// holds it. Work is charged for the instructions up to the last offset.
+    /// Offsets must lie inside the block.
     pub(crate) fn locate_in_block(
         &mut self,
         image: &'a PeView<'a>,
         block: &BasicBlock,
         offsets: &[u32],
         kind: RedecodeKind,
-        mut answer: impl FnMut(usize, InstructionAt),
+        mut answer: impl FnMut(usize, InstructionAt, &Instruction),
     ) -> Result<BlockWalk, CfgError> {
         let Some(&last) = offsets.last() else {
             return Ok(BlockWalk::default());
@@ -213,7 +214,7 @@ impl<'a> CfgBudget<'_> {
                         len: instruction.len,
                     }
                 };
-                answer(next, at);
+                answer(next, at, instruction);
                 next += 1;
             }
             if next == offsets.len() {

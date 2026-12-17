@@ -7,7 +7,7 @@ use bpl_xref::cfg::{CfgBudget, CfgLimits, CfgResource, FlowCache, FlowOptions, F
 use bpl_xref::claim::{
     AddressClaim, Gap, Link, OwnerClaim, SiteClaim, SiteDoubt, SiteProof, StubCheck,
 };
-use bpl_xref::locate::Exhaustion;
+use bpl_xref::locate::{Coverage, Exhaustion};
 use bpl_xref::{Budget, ClassIndex, CodeIndex, ExportTable, ImportTable, PeView, Va};
 
 #[path = "support/exception_images.rs"]
@@ -55,11 +55,18 @@ const OPEN: [u8; 4] = [0x74, 0x02, 0xff, 0xe0];
 /// Where the reading of another start enters the finally body.
 const INTO: u32 = HANDLER - 3;
 
-fn claims(data: &[u8], vas: &[Va]) -> Vec<AddressClaim> {
+/// Claims of `vas` as sites of a branch scan that read a jump to
+/// `@HandleFinally` at each of them.
+fn claims(data: &[u8], code: &Code, vas: &[Va]) -> Vec<AddressClaim> {
     let mut budget = Budget::default();
     let view = PeView::parse(data, &mut budget).unwrap();
     let mut analysis = Analysis::new(&view, &mut budget);
-    analysis.claims(vas).unwrap().claims
+    let target = handler_target(code);
+    let sites: Vec<BranchSite> = vas
+        .iter()
+        .map(|&site| BranchSite { site, target })
+        .collect();
+    analysis.branch_claims(&sites).unwrap().claims
 }
 
 /// Status, frame orphans and traps of the flow of `start`.
@@ -95,9 +102,11 @@ fn an_exact_frame_confirms_its_stub_start_and_holds_the_stub() {
     let mut code = Code::new(Mode::Signature);
     frame(&mut code, &PROTECTED);
     let data = image(&code, None);
-    let [at_start, inside_jump, second] =
-        claims(&data, &[va(HANDLER), va(HANDLER + 1), va(HANDLER + 5)])[..]
-    else {
+    let [at_start, inside_jump, second] = claims(
+        &data,
+        &code,
+        &[va(HANDLER), va(HANDLER + 1), va(HANDLER + 5)],
+    )[..] else {
         unreachable!()
     };
     let target = handler_target(&code);
@@ -168,6 +177,20 @@ fn a_branch_scan_checks_the_target_of_a_stub_start() {
     );
     assert_eq!(claims.attribution.sites.confirmed, 1);
     assert_eq!(claims.attribution.sites.unverified, 1);
+    // Without a target, the stub start is only associated with the frame.
+    let plain = analysis.claims(&[va(HANDLER)]).unwrap();
+    let link = Link::FrameStub {
+        handler: va(HANDLER),
+    };
+    assert_eq!(plain.claims[0].owner.reached(), Some((va(FRAME), link)));
+    assert_eq!(
+        plain.claims[0].site,
+        SiteClaim::Unverified(SiteDoubt::Stub {
+            handler: va(HANDLER),
+            by: va(FRAME),
+            check: StubCheck::TargetUnchecked { target },
+        })
+    );
 }
 
 /// Another start jumps into the finally body, where `mov eax, imm32` takes
@@ -181,7 +204,7 @@ fn a_stub_start_inside_an_instruction_of_another_exact_flow_is_a_conflict() {
     code.at(0x1100, &[0x55, 0x8b, 0xec]);
     code.jmp(0x1103, INTO);
     let data = image(&code, None);
-    let [claim] = claims(&data, &[va(HANDLER)])[..] else {
+    let [claim] = claims(&data, &code, &[va(HANDLER)])[..] else {
         unreachable!()
     };
     assert_eq!(
@@ -208,7 +231,7 @@ fn a_weak_flow_that_holds_the_stub_start_inside_contests_it() {
     );
     code.jmp(0x1109, INTO);
     let data = image(&code, None);
-    let [claim] = claims(&data, &[va(HANDLER)])[..] else {
+    let [claim] = claims(&data, &code, &[va(HANDLER)])[..] else {
         unreachable!()
     };
     assert_eq!(
@@ -233,7 +256,7 @@ fn a_stub_that_no_exact_flow_recognized_is_not_confirmed() {
     let mut code = Code::new(Mode::Signature);
     frame(&mut code, &OPEN);
     let data = image(&code, None);
-    let [claim] = claims(&data, &[va(HANDLER)])[..] else {
+    let [claim] = claims(&data, &code, &[va(HANDLER)])[..] else {
         unreachable!()
     };
     assert!(
@@ -278,7 +301,7 @@ fn a_competitor_with_an_orphan_frame_transition_excludes_nothing() {
         (metrics.0, metrics.1, metrics.2),
         (FlowStatus::Complete, 1, 0)
     );
-    let [claim] = claims(&data, &[va(cont + 1)])[..] else {
+    let [claim] = claims(&data, &code, &[va(cont + 1)])[..] else {
         unreachable!()
     };
     let gap = Gap::NotExhaustive {
@@ -286,7 +309,14 @@ fn a_competitor_with_an_orphan_frame_transition_excludes_nothing() {
     };
     assert_eq!(
         claim.site,
-        SiteClaim::Unverified(SiteDoubt::ProbablyInside { by: va(FRAME), gap }),
+        SiteClaim::Unverified(SiteDoubt::ProbablyInside {
+            by: va(FRAME),
+            within: Coverage::Inside {
+                start: va(cont),
+                len: 5,
+            },
+            gap,
+        }),
         "{claim:?}"
     );
     assert!(
@@ -314,7 +344,11 @@ fn a_refused_stub_decode_keeps_the_frame_and_the_refusal() {
         let mut limits = CfgLimits::for_budget(&budget, TEXT_RAW as u64);
         limits.redecode_work = redecode_work;
         let mut analysis = Analysis::with_session_limits(&view, &mut budget, limits);
-        let found = analysis.claims(&[va(HANDLER)]).unwrap();
+        let site = BranchSite {
+            site: va(HANDLER),
+            target: handler_target(&code),
+        };
+        let found = analysis.branch_claims(&[site]).unwrap();
         let [claim] = found.claims[..] else {
             unreachable!()
         };

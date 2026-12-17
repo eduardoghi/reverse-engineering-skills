@@ -12,10 +12,11 @@ const MEDIUM: u8 = StartEvidence::VMT_SLOT;
 const STRONG: u8 = StartEvidence::EXPORT;
 const FLOW_WORK: FlowStatus = FlowStatus::Partial(PartialReason::Resource(CfgResource::FlowWork));
 const START: Says = Says::Covered(Coverage::Start { len: 5 });
-const INSIDE: Says = Says::Covered(Coverage::Inside {
+const INSIDE_AT: Coverage = Coverage::Inside {
     start: Va(SITE - 1),
     len: 5,
-});
+};
+const INSIDE: Says = Says::Covered(INSIDE_AT);
 const CODE: Place = Place::Code {
     section: 0,
     name: *b".text\0\0\0",
@@ -49,6 +50,7 @@ fn candidate(via: Via, reliable: bool, open: Option<UnresolvedReason>, says: Say
         reliable,
         open,
         says,
+        operand: None,
     }
 }
 
@@ -88,15 +90,24 @@ fn broken(start: u64, bits: u8, says: Says) -> Candidate {
     )
 }
 
-fn decide_at(va: u64, candidates: &[Candidate], cut: bool) -> AddressClaim {
-    decide(&Evidence {
+/// The target of the branch at the stub starts, which the branch queries
+/// of these tests read at the site.
+const TARGET: Va = Va(0x40_1c00);
+
+fn evidence(va: u64, candidates: &[Candidate], cut: bool) -> Evidence<'_> {
+    Evidence {
         va: Va(va),
         base: BASE,
         place: CODE,
         refused: None,
         cut,
         candidates,
-    })
+    }
+}
+
+/// The claim of a branch site at `va` whose scan read `TARGET`.
+fn decide_at(va: u64, candidates: &[Candidate], cut: bool) -> AddressClaim {
+    decide(&evidence(va, candidates, cut), Some(TARGET))
 }
 
 fn claim(candidates: &[Candidate], cut: bool) -> AddressClaim {
@@ -221,6 +232,7 @@ fn a_budget_refusal_after_positive_evidence_keeps_both() {
         inside.site,
         SiteClaim::Unverified(SiteDoubt::ProbablyInside {
             by: Va(0x40_1008),
+            within: INSIDE_AT,
             gap: Gap::CompetitorNotAnalyzed {
                 competitor: Va(0x40_1000),
                 cause,
@@ -420,7 +432,8 @@ fn a_site_is_dropped_only_under_the_strict_rule() {
         let mut all = vec![inside];
         all.extend_from_slice(others);
         match claim(&all, cut).site {
-            SiteClaim::Unverified(SiteDoubt::ProbablyInside { by, gap }) => {
+            SiteClaim::Unverified(SiteDoubt::ProbablyInside { by, within, gap }) => {
+                assert_eq!(within, INSIDE_AT);
                 assert_eq!(by, Va(0x40_1008));
                 Some(gap)
             }
@@ -501,6 +514,7 @@ fn a_competitor_that_is_not_exhaustive_excludes_nothing() {
         both.site,
         SiteClaim::Unverified(SiteDoubt::ProbablyInside {
             by: Va(0x40_1008),
+            within: INSIDE_AT,
             gap,
         })
     );
@@ -589,18 +603,25 @@ fn a_checked_stub_start_confirms_the_site_and_links_the_frame() {
             by: Exclusion::Window,
         }
     );
-    // The scan read the same target, or another one.
-    assert_eq!(both.expect_branch(Va(0x40_1c00)), both);
-    assert_eq!(
-        both.expect_branch(Va(0x40_1d00)).site,
-        SiteClaim::Unverified(SiteDoubt::Stub {
-            handler: Va(SITE),
-            by: Va(0x40_1000),
-            check: StubCheck::TargetMismatch {
-                target: Va(0x40_1c00)
-            },
-        })
+    // A scan that read another target, or a query without one, confirms
+    // nothing, and the frame keeps the stub.
+    let unchecked = |target: Option<Va>, check: StubCheck| {
+        let other = decide(&evidence(SITE, &[frame], false), target);
+        assert_eq!(other.owner, both.owner);
+        assert_eq!(
+            other.site,
+            SiteClaim::Unverified(SiteDoubt::Stub {
+                handler: Va(SITE),
+                by: Va(0x40_1000),
+                check,
+            })
+        );
+    };
+    unchecked(
+        Some(Va(0x40_1d00)),
+        StubCheck::TargetMismatch { target: TARGET },
     );
+    unchecked(None, StubCheck::TargetUnchecked { target: TARGET });
     // The rest of the stub belongs to the frame, but no site there is
     // confirmed by it.
     let past = decide_at(
@@ -747,24 +768,30 @@ fn places_refusals_and_empty_windows_keep_their_states() {
         section: 1,
         name: *b".data\0\0\0",
     };
-    let not_code = decide(&Evidence {
-        va: Va(SITE),
-        base: BASE,
-        place: data,
-        refused: None,
-        cut: false,
-        candidates: &[],
-    });
+    let not_code = decide(
+        &Evidence {
+            va: Va(SITE),
+            base: BASE,
+            place: data,
+            refused: None,
+            cut: false,
+            candidates: &[],
+        },
+        None,
+    );
     assert_eq!(not_code, AddressClaim::not_code(data));
     let cause = Exhaustion::BatchFlows;
-    let refused = decide(&Evidence {
-        va: Va(SITE),
-        base: BASE,
-        place: CODE,
-        refused: Some(cause),
-        cut: false,
-        candidates: &[],
-    });
+    let refused = decide(
+        &Evidence {
+            va: Va(SITE),
+            base: BASE,
+            place: CODE,
+            refused: Some(cause),
+            cut: false,
+            candidates: &[],
+        },
+        None,
+    );
     assert_eq!(refused, AddressClaim::not_analyzed(cause));
     let none = claim(&[], false);
     assert_eq!(
@@ -926,4 +953,92 @@ fn claims_rest_on_their_evidence_over_generated_candidates() {
         exclusive > 500 && reached > 500 && confirmed > 500 && omitted > 100 && by_stub > 100,
         "{exclusive} {reached} {confirmed} {omitted} {by_stub}"
     );
+}
+
+/// The operand of `target` in the instruction `INSIDE_AT`.
+fn operand(mut candidate: Candidate, value: u32) -> Candidate {
+    candidate.operand = Some(Encoded {
+        field: OperandField::Immediate,
+        value,
+    });
+    candidate
+}
+
+fn operand_claim(candidates: &[Candidate]) -> AddressClaim<OperandClaim> {
+    decide_operand(&evidence(SITE, candidates, true), TARGET)
+}
+
+/// The operand axis confirms the instruction and field that an exact flow
+/// reads at the site, never drops it, and keeps every disagreement.
+#[test]
+fn operand_sites_need_an_exact_field_that_encodes_the_target() {
+    let reader = operand(exact(0x40_1008, WEAK, INSIDE), TARGET.0 as u32);
+    let confirmed = OperandClaim::Confirmed {
+        start: Va(SITE - 1),
+        len: 5,
+        field: OperandField::Immediate,
+        by: Va(0x40_1008),
+        contested_by: None,
+    };
+    // The window does not matter for a positive reading.
+    assert_eq!(operand_claim(&[reader]).site, confirmed);
+    // Another value is not this reference.
+    let wrong = operand(exact(0x40_1008, WEAK, INSIDE), 0x40_1d00);
+    assert_eq!(
+        operand_claim(&[wrong]).site,
+        OperandClaim::Unverified(OperandDoubt::NotEncoded {
+            by: Va(0x40_1008),
+            at: INSIDE_AT,
+        })
+    );
+    // An exact flow that reads the site otherwise, or a stub that starts
+    // there, conflicts.
+    for other in [
+        exact(0x40_1000, WEAK, START),
+        exact(0x40_1000, WEAK, stub(SITE, BRANCH)),
+        exact(
+            0x40_1000,
+            WEAK,
+            Says::Covered(Coverage::Inside {
+                start: Va(SITE - 2),
+                len: 4,
+            }),
+        ),
+    ] {
+        assert!(
+            matches!(
+                operand_claim(&[reader, other]).site,
+                OperandClaim::Unverified(OperandDoubt::Conflict { .. })
+            ),
+            "{other:?}"
+        );
+    }
+    // A weak reading, or a stub past its start, only contests it.
+    for other in [
+        open(0x40_1000, WEAK, START),
+        exact(0x40_1000, WEAK, stub(SITE - 5, StubStart::NotStart)),
+    ] {
+        assert!(
+            matches!(
+                operand_claim(&[reader, other]).site,
+                OperandClaim::Confirmed {
+                    contested_by: Some(Va(0x40_1000)),
+                    ..
+                }
+            ),
+            "{other:?}"
+        );
+    }
+    // A quota that refused a competitor keeps the confirmation and the
+    // refusal.
+    let refused = exact(0x40_1000, WEAK, Says::Exhausted(CfgResource::Redecode));
+    let both = operand_claim(&[reader, refused]);
+    assert_eq!(both.site, confirmed);
+    assert_eq!(both.refusal, Some(Exhaustion::Cfg(CfgResource::Redecode)));
+    // Only weak flows.
+    let weak = operand(open(0x40_1008, WEAK, INSIDE), TARGET.0 as u32);
+    assert!(matches!(
+        operand_claim(&[weak]).site,
+        OperandClaim::Unverified(OperandDoubt::WeakOnly { encodes: true, .. })
+    ));
 }
