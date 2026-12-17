@@ -4,11 +4,11 @@
 //! the batch policy of whole-binary consumers.
 
 use bpl_xref::analysis::{
-    Analysis, AnalysisError, Attribution, Builds, ByLink, CLAIM_BATCH, Enumeration, OwnerCounts,
-    Refusal, SiteCounts, WorkSummary,
+    Analysis, AnalysisError, Attribution, BranchSite, Builds, ByLink, CLAIM_BATCH, Enumeration,
+    OperandSite, OwnerCounts, Refusal, SiteCounts, WorkSummary,
 };
 use bpl_xref::cfg::{CfgBudget, CfgLimits, CfgResource, FlowCache};
-use bpl_xref::claim::{AddressClaim, OwnerClaim, SiteClaim};
+use bpl_xref::claim::{AddressClaim, OperandClaim, OwnerClaim, SiteClaim};
 use bpl_xref::locate::{Exhaustion, Locator};
 use bpl_xref::{
     Budget, ClassIndex, CodeIndex, ExportTable, ImportTable, Limits, PeView, ReferenceIndex, Va,
@@ -312,6 +312,39 @@ fn the_parent_pays_for_the_claims_and_one_answer_buffer() {
         let caller = sites.len() * (2 * claim + size_of::<u32>() + size_of::<Va>());
         assert_eq!(used, (caller + buffer) as u64, "{} {owners}", sites.len());
     }
+    // A branch or operand site keeps its target next to the address, and an
+    // operand claim is smaller than a branch one.
+    let branches: Vec<BranchSite> = all
+        .iter()
+        .map(|&site| BranchSite {
+            site,
+            target: Va(0),
+        })
+        .collect();
+    let operands: Vec<OperandSite> = all
+        .iter()
+        .map(|&site| OperandSite {
+            site,
+            target: Va(0),
+        })
+        .collect();
+    let mut budget = Budget::default();
+    let view = PeView::parse(&data, &mut budget).unwrap();
+    let mut analysis = Analysis::new(&view, &mut budget);
+    analysis.claims(&all).unwrap();
+    let buffered = all.len().min(CLAIM_BATCH);
+    let before = analysis.budget().used().memory_bytes;
+    analysis.branch_claims(&branches).unwrap();
+    let claim = size_of::<AddressClaim>();
+    let expected = all.len() * (2 * claim + size_of::<u32>() + size_of::<BranchSite>());
+    let used = analysis.budget().used().memory_bytes - before;
+    assert_eq!(used, (expected + buffered * claim) as u64);
+    let before = analysis.budget().used().memory_bytes;
+    analysis.operand_claims(&operands).unwrap();
+    let claim = size_of::<AddressClaim<OperandClaim>>();
+    let expected = all.len() * (2 * claim + size_of::<u32>() + size_of::<OperandSite>());
+    let used = analysis.budget().used().memory_bytes - before;
+    assert_eq!(used, (expected + buffered * claim) as u64);
     let sites = &all[..10];
     let mut probe = Budget::default();
     let view = PeView::parse(&data, &mut probe).unwrap();

@@ -1231,8 +1231,11 @@ the two sorts and the linear passes over the queries are charged before any
 flow, with the memory that the query keeps, the claims in the order of the
 input, the order, the distinct queries with their claims and one buffer of at
 most `CLAIM_BATCH` answers that every batch reuses. Per query that is the size
-of two claims plus 12 bytes for an address (236 bytes for `claims`, 108 for
-`owner_claims` on 64-bit targets), and the buffer is fixed (14 KiB). The
+of two claims, 4 bytes of order and the query itself (8 bytes for an address,
+16 for a branch or operand site). On 64-bit targets that is 236 bytes for
+`claims`, 244 for `branch_claims`, 212 for `operand_claims` and 108 for
+`owner_claims`, and the buffer is fixed at 128 answers (14 KiB, or 12 KiB for
+`operand_claims`). The
 queries are deduplicated and sorted, then
 asked in batches of `CLAIM_BATCH` (128) in ascending order. The first batch
 with a query whose claim has a refusal, or that the parent refused as a
