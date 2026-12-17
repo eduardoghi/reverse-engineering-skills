@@ -102,11 +102,11 @@ impl Plan {
 /// line, the nearest prologue and two exports. The vector that holds them
 /// gets this capacity at once, so it never grows.
 const DETAIL_LINES: usize = 4;
-/// What the owner line and the `?` mark may add to the lines of one reference
-/// in code. Work for the line, its indented copy, its write and one byte of
-/// mark. Memory for the line, its indented copy and, when the reference has
-/// no structural line, the vector of its lines.
-const OWNER_WORK: u64 = 3 * OwnerLine::MAX_CAPACITY + 2 * INDENT + 1;
+/// What the owner line may add to the lines of one reference in code. Work
+/// for the line, its indented copy and its write. Memory for the line, its
+/// indented copy and, when the reference has no structural line, the vector
+/// of its lines. The `?` mark is already in the lines without attribution.
+const OWNER_WORK: u64 = 3 * OwnerLine::MAX_CAPACITY + 2 * INDENT;
 const OWNER_MEMORY: u64 =
     2 * OwnerLine::MAX_CAPACITY + INDENT + (DETAIL_LINES * size_of::<String>()) as u64;
 /// The indentation of the lines below a `ref` line.
@@ -115,8 +115,8 @@ const INDENT: u64 = 8;
 /// The lines of a plan, paid before the claims are asked.
 ///
 /// The lines that a `str` without attribution prints are paid first, with the
-/// charges of printing them, and then the owner lines and marks of the
-/// references in code. The claims get only what is left, so a quota they reach
+/// charges of printing them and every reference in code marked, and then the
+/// owner lines of the references in code. The claims get only what is left, so a quota they reach
 /// leaves sites not analyzed and never stops the printing of the lines.
 pub(super) struct Prepaid {
     describer: Describer,
@@ -298,7 +298,8 @@ pub(super) fn render<W: Write>(
 
 /// Writes the plan. With `claims`, one per reference in code in print order,
 /// each such reference gets its owner line and, when no exact flow confirms
-/// its operand, the `?` mark.
+/// its operand, the `?` mark. Without them nothing confirms an operand, so
+/// every reference in code is marked.
 fn write_lines<W: Write>(
     out: &mut W,
     image: &PeView<'_>,
@@ -321,7 +322,8 @@ fn write_lines<W: Write>(
                         _ => None,
                     };
                     let kind = if reference.code { "ref" } else { "ptr" };
-                    let mark = if claim.is_some_and(|claim| !claim.site.is_confirmed()) {
+                    let confirmed = claim.is_some_and(|claim| claim.site.is_confirmed());
+                    let mark = if reference.code && !confirmed {
                         "?"
                     } else {
                         ""
@@ -366,7 +368,7 @@ impl fmt::Display for ReferenceSummary {
                     f,
                     "bpl-xref: owners: not determined for {references} references in code, the \
                      budget left after their lines does not pay for the claims, so no owner line \
-                     is printed and no ref is marked"
+                     is printed and every ref is marked ?, unconfirmed"
                 );
             }
         };
@@ -715,8 +717,8 @@ mod tests {
         lines
     }
 
-    /// What one owner line and the mark cost when the reference has no other
-    /// line, so the owner line also pays for the vector of lines.
+    /// What one owner line costs when the reference has no other line, so the
+    /// owner line also pays for the vector of lines.
     fn cost(line: &OwnerLine) -> (u64, u64) {
         let mut budget = Budget::default();
         let mut lines = Vec::new();
@@ -726,7 +728,6 @@ mod tests {
         push_detail(&mut lines, rendered, &mut budget).unwrap();
         let mut out = Vec::new();
         write_detail(&mut out, &mut budget, &lines[0]).unwrap();
-        budget.work(1).unwrap();
         let used = budget.used();
         (used.work, used.memory_bytes)
     }

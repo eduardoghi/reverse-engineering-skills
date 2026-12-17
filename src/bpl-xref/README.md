@@ -75,9 +75,9 @@ site are structural, built from the literal catalog, so a query without
 references in code builds neither the code index nor the CFG session.
 
 The lines are paid before the claims are asked. `str` first charges the lines
-as they print without attribution (the nearest prologue for every reference in
-code, as the Python reference without Capstone prints it), then a bound on the
-owner line and mark of each reference in code, and the indexes and the session
+as they print without attribution (every reference in code marked `?` and its
+nearest prologue, as the Python reference without Capstone prints it), then a
+bound on the owner line of each reference in code, and the indexes and the session
 get what is left. The bound is the worst owner line with its indented copy and,
 for a reference without a structural line, the vector of its lines. A quota that
 stops the indexes of the Locator leaves every site not analyzed, as one that
@@ -86,8 +86,9 @@ it never runs out after the claims, and a line that cost more than its bound
 would be refused rather than charged to nobody. stderr ends with the owner line of
 `WorkSummary`, an operand line and, when a reference has `?`, a note on the
 mark. A budget that pays the lines but not the owner bound, or a quota that
-stops the query itself, prints the lines without owner lines or marks and says
-so on stderr. A partial attribution exits 0.
+stops the query itself, prints the lines without owner lines and with every
+reference in code marked `?`, since no flow confirmed any operand, and says so
+on stderr. A partial attribution exits 0.
 
 `flags` prints no reference lines, as in the Python reference, so it does not
 use the claims. It reproduces the Rizin flag names, import thunks, literal sanitization, collision suffixes, range mode and

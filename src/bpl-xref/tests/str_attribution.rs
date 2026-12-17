@@ -238,7 +238,8 @@ fn run_with_work(data: &[u8], work: u64) -> Option<Run> {
 #[test]
 fn the_lines_are_paid_before_the_claims() {
     // The smallest parent budget that prints the lines does not pay for the
-    // claims, and the lines come without attribution. From there on, every
+    // claims, and the lines come without owners, every reference in code
+    // marked. From there on, every
     // larger budget prints them too, with the owners that it pays.
     let mut pe = Pe::new();
     literal(&mut pe, LITERAL, b"Hello");
@@ -275,7 +276,14 @@ fn the_lines_are_paid_before_the_claims() {
         "{:?}",
         least.summary
     );
-    assert!(!least.stdout.contains('?'), "{}", least.stdout);
+    // No operand was confirmed, so no reference in code reads as one.
+    assert_eq!(
+        least.stdout.matches("    ref? 0x").count(),
+        20,
+        "{}",
+        least.stdout
+    );
+    assert!(!least.stdout.contains("    ref 0x"), "{}", least.stdout);
     assert_eq!(least.stdout.matches("nearest prologue").count(), 20);
     for owner in [
         "function",
