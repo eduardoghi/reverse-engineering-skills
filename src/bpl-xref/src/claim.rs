@@ -3,7 +3,9 @@
 //! This module is the only place that decides what the evidence of the
 //! [`Locator`](crate::locate::Locator) allows a command to state. Every
 //! consumer (`str`, `calls`, `case`) reads an [`AddressClaim`] and never the
-//! raw `Owner` or `DecodedAt` to decide what to assert or to drop.
+//! raw `Owner` or `DecodedAt` to decide what to assert or to drop. A consumer
+//! of whole flows, such as `fingerprint`, reads [`flow_doubt`], the same rule
+//! applied to one flow without the evidence of a start.
 //!
 //! A claim has two independent axes. The site axis depends on what a scan
 //! found at the address. For a branch or any other site where an instruction
@@ -90,11 +92,11 @@
 
 use crate::Va;
 use crate::cfg::{
-    CfgResource, DataKind, FlowFailure, FlowStatus, OverlapResolution, PartialReason,
+    CfgResource, DataKind, Flow, FlowFailure, FlowStatus, OverlapResolution, PartialReason,
     UnresolvedReason,
 };
-use crate::code_index::FunctionStart;
-use crate::locate::{Coverage, Exhaustion, Place, Strength, Via};
+use crate::code_index::{FunctionStart, StartEvidence};
+use crate::locate::{self, Coverage, Exhaustion, Place, Strength, Via};
 
 /// Whether an unresolved reference leaves a path whose code the flow did
 /// not follow. A tail jump to another function, a far branch, a target
@@ -784,8 +786,14 @@ pub(crate) struct Evidence<'c> {
 /// Why `candidate` gives no positive evidence, `None` when its flow is
 /// exact.
 fn weakness(candidate: &Candidate) -> Option<Weakness> {
-    let via = &candidate.via;
-    match Unsettled::of(via, candidate.open) {
+    weakness_of(&candidate.via, candidate.open, candidate.reliable)
+}
+
+/// Why the flow behind `via`, with `open` the reason of its first reference
+/// that leaves a path open and `reliable` what the Locator holds of it, gives
+/// no positive evidence, `None` when it is exact.
+fn weakness_of(via: &Via, open: Option<UnresolvedReason>, reliable: bool) -> Option<Weakness> {
+    match Unsettled::of(via, open) {
         Some(Unsettled::Greedy) => Some(Weakness::Greedy),
         Some(Unsettled::OpenPath { edge }) => Some(Weakness::OpenPath { edge }),
         Some(Unsettled::Quota(_) | Unsettled::CacheThrash | Unsettled::Failed(_)) => {
@@ -794,9 +802,44 @@ fn weakness(candidate: &Candidate) -> Option<Weakness> {
         None if via.status != FlowStatus::Complete => {
             Some(Weakness::Partial { status: via.status })
         }
-        None if !candidate.reliable => Some(Weakness::Unreliable { status: via.status }),
+        None if !reliable => Some(Weakness::Unreliable { status: via.status }),
         None => None,
     }
+}
+
+/// Why a whole flow, read alone, does not prove what it holds.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FlowDoubt {
+    /// A quota shared with the rest of the session stopped the flow, so what
+    /// it holds depends on the work done before it.
+    Budget(CfgResource),
+    /// The flow is weak under the rule of every claim.
+    Weak(Weakness),
+}
+
+/// Whether `flow` proves its own instructions, for a consumer that reads a
+/// whole flow rather than one address, such as a fingerprint. The rule is
+/// the one of a candidate, so the flow is exact only when it is `Complete`,
+/// its overlap resolution is `Exact`, the Locator would hold it reliable and
+/// it followed every path it took. `None` when it is exact.
+pub fn flow_doubt(flow: &Flow) -> Option<FlowDoubt> {
+    let reliable = match locate::reliable_alone(flow) {
+        Ok(reliable) => reliable,
+        Err(resource) => return Some(FlowDoubt::Budget(resource)),
+    };
+    let via = Via {
+        flow: flow.key,
+        evidence: StartEvidence::empty(),
+        status: flow.status,
+        exhaustive: false,
+        overlap_resolution: flow.overlap_resolution,
+    };
+    let open = flow
+        .unresolved
+        .iter()
+        .map(|edge| edge.reason)
+        .find(|&reason| opens(reason));
+    weakness_of(&via, open, reliable).map(FlowDoubt::Weak)
 }
 
 fn exact(candidate: &Candidate) -> bool {

@@ -959,3 +959,56 @@ fn claims_are_order_independent_and_facts_rest_on_flows_that_hold_the_address() 
     );
     assert!(unmodeled > 20, "{unmodeled}");
 }
+
+#[test]
+fn flow_doubt_reads_a_whole_flow_by_the_rule_of_the_claims() {
+    use bpl_xref::claim::{FlowDoubt, Weakness, flow_doubt};
+
+    let mut pe = Pe::new();
+    // push ebp; mov ebp, esp; 64 x nop; pop ebp; ret
+    let mut exact = vec![0x55, 0x8b, 0xec];
+    exact.extend([0x90; 64]);
+    exact.extend([0x5d, 0xc3]);
+    pe.code(0x1100, &exact);
+    // push ebp; mov ebp, esp; jmp eax
+    pe.code(0x1200, &[0x55, 0x8b, 0xec, 0xff, 0xe0]);
+    let data = pe.build();
+    let doubt = |rva: u32, adjust: &dyn Fn(&mut CfgLimits)| {
+        let mut parent = Budget::default();
+        let view = PeView::parse(&data, &mut parent).unwrap();
+        let exports = ExportTable::parse(&view, &mut parent).unwrap();
+        let imports = ImportTable::parse(&view, &mut parent).unwrap();
+        let classes = ClassIndex::discover(&view, &mut parent).unwrap();
+        let index = CodeIndex::build(&view, &exports, &imports, &classes, &mut parent).unwrap();
+        let mut limits = CfgLimits::for_budget(&parent, TEXT_RAW as u64);
+        adjust(&mut limits);
+        let mut budget = CfgBudget::new(&mut parent, limits);
+        let mut cache = FlowCache::new();
+        let flow = cache
+            .get(
+                &view,
+                &index,
+                &imports,
+                va(rva),
+                FlowOptions::LOCATE,
+                &mut budget,
+            )
+            .unwrap();
+        flow_doubt(flow)
+    };
+    assert_eq!(doubt(0x1100, &|_| {}), None);
+    assert!(matches!(
+        doubt(0x1200, &|_| {}),
+        Some(FlowDoubt::Weak(Weakness::OpenPath { .. }))
+    ));
+    // A quota of the flow itself makes it weak, a shared one leaves it to
+    // the budget.
+    assert!(matches!(
+        doubt(0x1100, &|limits| limits.flow_work = 100),
+        Some(FlowDoubt::Weak(Weakness::Partial { .. }))
+    ));
+    assert!(matches!(
+        doubt(0x1100, &|limits| limits.session_work = 100),
+        Some(FlowDoubt::Budget(_))
+    ));
+}
