@@ -26,7 +26,7 @@ use std::io::Write;
 use crate::analysis::{
     Analysis, AnalysisError, Attribution, BranchSite, Enumeration, OperandSite, WorkSummary,
 };
-use crate::cfg::{CfgError, CfgLimits};
+use crate::cfg::{CfgError, CfgLimits, CfgResource};
 use crate::claim::{AddressClaim, OperandClaim, SiteAxis, SiteLevel};
 use crate::commands::{DescribeContext, budgeted_format, write_line};
 use crate::locate::Exhaustion;
@@ -158,8 +158,29 @@ enum Target {
     Beyond(String),
 }
 
-/// After the sites of a target, when a quota stopped the enumeration.
-const PARTIAL: &str = "    more references may exist, a quota stopped the search (work budget)";
+/// The line after the sites of a target (`listed`) or in place of them when
+/// a quota stopped the enumeration, naming the quota as the enumeration line
+/// of the work summary does. The scan and the index stop only on the parent
+/// work or memory.
+fn stopped_line(listed: bool, cause: Exhaustion) -> &'static str {
+    use CfgResource::{ParentMemory, ParentWork};
+    match (listed, cause) {
+        (true, Exhaustion::Cfg(ParentWork)) => {
+            "    more references may exist, a quota stopped the search (work budget)"
+        }
+        (true, Exhaustion::Cfg(ParentMemory)) => {
+            "    more references may exist, a quota stopped the search (memory budget)"
+        }
+        (true, _) => "    more references may exist, a quota stopped the search",
+        (false, Exhaustion::Cfg(ParentWork)) => {
+            "    no references found before a quota stopped the search (work budget)"
+        }
+        (false, Exhaustion::Cfg(ParentMemory)) => {
+            "    no references found before a quota stopped the search (memory budget)"
+        }
+        (false, _) => "    no references found before a quota stopped the search",
+    }
+}
 
 const NO_REFERENCES: &str =
     "    no references (it may only be reached through a register or a table built at run time)";
@@ -365,16 +386,10 @@ pub fn run_calls<W: Write>(
             any = true;
             printer.reference(out, budget, reference)?;
         }
-        if any && stopped.is_some() {
-            write_line(out, budget, PARTIAL)?;
-        }
-        if !any {
-            let line = if stopped.is_some() {
-                "    no references found before a quota stopped the search (work budget)"
-            } else {
-                NO_REFERENCES
-            };
-            write_line(out, budget, line)?;
+        match stopped {
+            Some((_, _, cause)) => write_line(out, budget, stopped_line(any, cause))?,
+            None if !any => write_line(out, budget, NO_REFERENCES)?,
+            None => {}
         }
     }
     if printer.marked {
@@ -535,5 +550,30 @@ impl Printer<'_, '_> {
         let rendered = budgeted_format(budget, capacity, || format!("        {line}"))?;
         write_line(out, budget, &rendered)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The memory budget can stop the generated images only before any site
+    /// is listed, so the line after listed sites is checked here for both
+    /// quotas.
+    #[test]
+    fn a_stopped_line_names_its_quota() {
+        let work = Exhaustion::Cfg(CfgResource::ParentWork);
+        let memory = Exhaustion::Cfg(CfgResource::ParentMemory);
+        for (listed, cause, quota) in [
+            (true, work, "(work budget)"),
+            (true, memory, "(memory budget)"),
+            (false, work, "(work budget)"),
+            (false, memory, "(memory budget)"),
+        ] {
+            let line = stopped_line(listed, cause);
+            assert!(line.ends_with(quota), "{line}");
+            assert_eq!(line.starts_with("    more references may exist"), listed);
+        }
+        assert!(!stopped_line(true, Exhaustion::BatchFlows).contains("budget"));
     }
 }
