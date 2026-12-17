@@ -14,6 +14,7 @@ use locate_images::*;
 
 const LITERAL: u32 = DATA_RVA + 0x10;
 const OTHER: u32 = DATA_RVA + 0x40;
+const POINTER: u32 = DATA_RVA + 0x80;
 
 fn va(rva: u32) -> u32 {
     (BASE + u64::from(rva)) as u32
@@ -219,6 +220,34 @@ fn the_claims_do_not_depend_on_the_order_of_the_needles() {
     assert!(!wide.stdout.contains("owner not determined"));
 }
 
+/// Adds a base relocation directory in the data section with one HIGHLOW
+/// entry per RVA in `rvas`, which must be sorted.
+fn relocate(data: &mut [u8], rvas: &[u32]) {
+    const DIRECTORY: u32 = DATA_RVA + 0x600;
+    let mut directory = Vec::new();
+    let mut pages: Vec<u32> = rvas.iter().map(|rva| rva & !0xfff).collect();
+    pages.dedup();
+    for page in pages {
+        let mut words: Vec<u16> = rvas
+            .iter()
+            .filter(|rva| *rva & !0xfff == page)
+            .map(|rva| 0x3000 | (rva & 0xfff) as u16)
+            .collect();
+        if words.len() % 2 == 1 {
+            words.push(0);
+        }
+        directory.extend_from_slice(&page.to_le_bytes());
+        directory.extend_from_slice(&(8 + 2 * words.len() as u32).to_le_bytes());
+        for word in words {
+            directory.extend_from_slice(&word.to_le_bytes());
+        }
+    }
+    let at = HEADERS + TEXT_RAW + (DIRECTORY - DATA_RVA) as usize;
+    data[at..at + directory.len()].copy_from_slice(&directory);
+    put32(data, OPTIONAL + 96 + 5 * 8, DIRECTORY);
+    put32(data, OPTIONAL + 96 + 5 * 8 + 4, directory.len() as u32);
+}
+
 /// `str` with a parent budget of `work` units, or `None` when a quota stops it.
 fn run_with_work(data: &[u8], work: u64) -> Option<Run> {
     let mut budget = Budget::new(Limits {
@@ -240,16 +269,29 @@ fn run_with_work(data: &[u8], work: u64) -> Option<Run> {
 fn the_lines_are_paid_before_the_claims() {
     // The smallest parent budget that prints the lines does not pay for the
     // claims, and the lines come without owners, every reference in code
-    // marked. From there on, every
+    // marked and the pointer in data not. From there on, every
     // larger budget prints them too, with the owners that it pays.
     let mut pe = Pe::new();
     literal(&mut pe, LITERAL, b"Hello");
+    let mut sites = Vec::new();
     for function in 0..20u32 {
         pe.code(0x1100 + 0x10 * function, &reader(va(LITERAL)));
+        sites.push(0x1104 + 0x10 * function);
     }
     pe.export("Reader", 0x1100);
-    let data = pe.build();
+    put32(&mut pe.data, (POINTER - DATA_RVA) as usize, va(LITERAL));
+    sites.push(POINTER);
+    let mut data = pe.build();
+    relocate(&mut data, &sites);
+    let pointer = format!("    ptr 0x{:08x}\n", va(POINTER));
     let wide = run_with_work(&data, Limits::default().work).unwrap();
+    assert_eq!(wide.stdout.matches(&pointer).count(), 1, "{}", wide.stdout);
+    assert_eq!(
+        wide.stdout.matches("    ref 0x").count(),
+        20,
+        "{}",
+        wide.stdout
+    );
     assert!(
         !wide
             .summary
@@ -285,6 +327,14 @@ fn the_lines_are_paid_before_the_claims() {
         least.stdout
     );
     assert!(!least.stdout.contains("    ref 0x"), "{}", least.stdout);
+    // Nor is a pointer in data, whose mark only a reference in code takes.
+    assert_eq!(
+        least.stdout.matches(&pointer).count(),
+        1,
+        "{}",
+        least.stdout
+    );
+    assert!(!least.stdout.contains("ptr?"), "{}", least.stdout);
     assert_eq!(least.stdout.matches("nearest prologue").count(), 20);
     for owner in [
         "function",
