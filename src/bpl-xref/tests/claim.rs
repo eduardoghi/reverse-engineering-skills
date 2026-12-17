@@ -190,46 +190,66 @@ fn a_competitor_stopped_by_its_flow_work_keeps_the_owner_heuristic() {
     assert!(claim.is_verified(), "{claim:?}");
 }
 
-/// Weak starts W1 to W4 and an export E before the address. The window
-/// holds E, W4, W3 and W2 and leaves W1 out.
-fn window_image(farthest_returns: bool) -> Vec<u8> {
+/// Weak starts every 0x10 bytes from 0x1100 to 0x1140, and a tail
+/// `pop ebp; ret` at 0x1150. The first start jumps to the tail, the ones in
+/// `middle` return at once and the last one runs `nop` into the tail.
+fn chain_image(middle: &[u32]) -> Vec<u8> {
+    const TAIL: u32 = 0x1150;
     let mut pe = Pe::new();
-    for rva in [0x1100, 0x1104, 0x1108, 0x110c, 0x1110] {
-        pe.code(rva, &PROLOGUE_NOP);
+    let mut first = vec![0x55, 0x8b, 0xec, 0xe9];
+    first.extend_from_slice(&(TAIL - 0x1108).to_le_bytes());
+    pe.code(0x1100, &first);
+    for &rva in middle {
+        pe.code(rva, &[0x55, 0x8b, 0xec, 0xc3]);
     }
-    if farthest_returns {
-        pe.code(0x1104, &[0x55, 0x8b, 0xec, 0xc3]);
-    }
-    pe.code(0x1114, &POP_RET).export("@Unit@Owner$qqrv", 0x1110);
+    let mut last = vec![0x55, 0x8b, 0xec];
+    last.extend_from_slice(&[0x90; 13]);
+    pe.code(0x1140, &last).code(TAIL, &POP_RET);
     pe.build()
 }
 
+/// With three starts in the middle, the window of four leaves the first
+/// start out, and its complete flow reaches the tail too. The farthest
+/// examined start returns before the tail, which proves nothing about the
+/// start beyond it, so the claims stay heuristic.
 #[test]
-fn the_window_keeps_the_owner_heuristic_when_its_farthest_candidate_covers_the_address() {
-    let data = window_image(false);
-    let [(owner, claim, site)] = claims(&data, &[va(0x1114)], None)[..] else {
+fn a_start_left_out_of_the_window_keeps_the_claims_heuristic() {
+    let data = chain_image(&[0x1110, 0x1120, 0x1130]);
+    let [(owner, claim, site)] = claims(&data, &[va(0x1150)], None)[..] else {
         unreachable!()
     };
-    assert!(matches!(owner, Owner::Verified { via } if via.flow.start == va(0x1110)));
+    let Owner::Verified { via } = owner else {
+        panic!("{owner:?}")
+    };
+    assert_eq!(via.flow.start, va(0x1140));
     let reason = HeuristicReason::SearchWindow {
-        farthest: va(0x1104),
+        farthest: va(0x1110),
     };
     assert_eq!(
         claim,
         OwnerClaim::Heuristic {
-            start: Some(va(0x1110)),
+            start: Some(va(0x1140)),
             reason,
         }
     );
     assert_eq!(site, SiteClaim::Unverified { reason });
-    // When the farthest candidate returns before the address, a start
-    // beyond it would have to pass over its code.
-    let data = window_image(true);
-    let [(_, claim, site)] = claims(&data, &[va(0x1114)], None)[..] else {
+    // With the first start inside the window, its flow is examined and
+    // competes.
+    let data = chain_image(&[0x1120, 0x1130]);
+    let [(_, claim, site)] = claims(&data, &[va(0x1150)], None)[..] else {
         unreachable!()
     };
-    assert!(claim.is_verified(), "{claim:?}");
-    assert!(matches!(site, SiteClaim::Confirmed { .. }), "{site:?}");
+    assert_eq!(
+        claim,
+        OwnerClaim::Heuristic {
+            start: Some(va(0x1140)),
+            reason: HeuristicReason::ConflictingCandidates { other: va(0x1100) },
+        }
+    );
+    assert!(
+        matches!(site, SiteClaim::Confirmed { len: 1, .. }),
+        "{site:?}"
+    );
 }
 
 #[test]

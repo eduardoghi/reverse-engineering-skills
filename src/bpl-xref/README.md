@@ -1112,22 +1112,23 @@ quota of its own, chosen by the greedy fallback or hit by cache thrash may
 reach the address with more work, so the claim is heuristic with
 `CompetitorBudget`. A competitor stopped by an invalid instruction or a
 structural conflict is settled. When the window of `MAX_CANDIDATES` starts
-left another start of the section out and the farthest examined candidate
-covers the address or is not settled, the chain of starts that reach the
-address may continue past the window, and the claim is heuristic with
-`SearchWindow`. A farthest candidate that is settled and does not cover the
-address closes the window, which assumes that a function does not pass over
-the code of another, as Delphi functions do not. Every other answer keeps its
-state, `PartialFlow` or `GreedyFlow` for an owner that only such flows reach,
-`ConflictingCandidates` for `Ambiguous`, `NoCoverage` with the nearest start,
-`NotAnalyzed` for a quota and `NotCode` for a place.
+left another start of the section out within the span, the flow of that start
+could reach the address and no cheap check rules it out, so the claim is
+heuristic with `SearchWindow`, whatever the examined candidates say and
+whatever the strength of the start left out. Since the span is
+`FlowOptions::LOCATE.max_span` (256 KiB), only an address with at most
+`MAX_CANDIDATES` index starts of its section before it within the span can be
+verified. Every other answer keeps its state, `PartialFlow` or `GreedyFlow`
+for an owner that only such flows reach, `ConflictingCandidates` for
+`Ambiguous`, `NoCoverage` with the nearest start, `NotAnalyzed` for a quota
+and `NotCode` for a place.
 
 A site found by a byte scan is `Confirmed` or dropped (`InsideInstruction`,
 `InsideData`) only from a `Complete`, `Exact` flow with every other examined
 candidate settled, whatever its strength, since any flow can disagree about
-the instruction at the site. The same window rule applies. Every other site
-stays `Unverified` with its reason, so a candidate that no flow recovers is
-kept and marked rather than dropped or stated.
+the instruction at the site, and with no start left out of the window. Every
+other site stays `Unverified` with its reason, so a candidate that no flow
+recovers is kept and marked rather than dropped or stated.
 
 ### Analysis session
 

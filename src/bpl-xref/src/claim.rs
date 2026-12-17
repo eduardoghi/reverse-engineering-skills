@@ -25,16 +25,12 @@
 //!   address with a reliable flow. Its flow reaching the address too means
 //!   that the evidence proves reachability, not which of the two starts is
 //!   the function.
-//! - The search window did not cut a possible competitor. The Locator
-//!   examines the nearest `MAX_CANDIDATES` starts. When another start of the
-//!   section lies within the span beyond them, and the farthest examined
-//!   candidate covers the address or was not settled, the chain of starts
-//!   that reach the address may continue past the window, so the answer is
-//!   heuristic. When the farthest examined candidate is settled and does not
-//!   cover the address, a start beyond it reaches the address only by
-//!   passing over code that is not its own, which Delphi functions do not
-//!   do, and the window is not taken as a cut. That condition is a model of
-//!   the compiler, not a proof.
+//! - The search window did not leave a start out. The Locator examines the
+//!   nearest `MAX_CANDIDATES` starts. When another start of the section lies
+//!   within the span beyond them, its flow could reach the address, and no
+//!   cheap check proves that it does not, so the answer is heuristic. The
+//!   window ends the same way whatever the strength of the starts it left
+//!   out, which is stricter than the competitors of an owner require.
 //!
 //! A quota that stops the work for the address itself, or a batch that the
 //! parent budget refuses, gives `NotAnalyzed`, never another state.
@@ -88,8 +84,9 @@ pub enum HeuristicReason {
     /// A competing candidate was not settled for lack of resources, so it
     /// could cover the address too.
     CompetitorBudget { competitor: Va, cause: Unsettled },
-    /// The search window may have left out a competing start. `farthest` is
-    /// the farthest examined candidate.
+    /// The search window left out another start of the section within the
+    /// span, whose flow could reach the address. `farthest` is the farthest
+    /// examined candidate, where the window ends.
     SearchWindow { farthest: Va },
     /// No candidate flow covers the address.
     NoCoverage,
@@ -210,11 +207,11 @@ impl Candidates<'_> {
         if budget.is_some() {
             return budget;
         }
-        let farthest = self.examined.last()?;
-        let open = farthest.covers || Unsettled::of(&farthest.via).is_some();
-        (self.cut && open).then_some(HeuristicReason::SearchWindow {
-            farthest: farthest.start.va,
-        })
+        // A start left out of the window could reach the address, whatever
+        // the examined candidates say.
+        let farthest = self.examined.last().map_or(winner, |far| far.start.va);
+        self.cut
+            .then_some(HeuristicReason::SearchWindow { farthest })
     }
 }
 
@@ -503,29 +500,32 @@ mod tests {
     }
 
     #[test]
-    fn the_window_cuts_only_when_its_farthest_candidate_is_open() {
+    fn a_window_that_left_a_start_out_keeps_the_claim_heuristic() {
         let winner = complete(0x40_100c, STRONG);
-        let covering = complete(0x40_1000, WEAK);
-        let returning = complete(0x40_1000, WEAK);
         let window = HeuristicReason::SearchWindow {
             farthest: Va(0x40_1000),
         };
-        assert_eq!(
-            owner(winner, &[examined(covering, true, true)], true),
-            OwnerClaim::Heuristic {
-                start: Some(Va(0x40_100c)),
-                reason: window,
-            }
-        );
-        assert!(owner(winner, &[examined(covering, true, true)], false).is_verified());
-        assert!(owner(winner, &[examined(returning, true, false)], true).is_verified());
+        // Whether the farthest candidate covers the address, returns before
+        // it or stopped, and whatever its strength.
+        let covering = complete(0x40_1000, WEAK);
         let stopped = via(0x40_1000, WEAK, FLOW_WORK, OverlapResolution::Exact);
+        for (farthest, covers) in [(covering, true), (covering, false), (stopped, false)] {
+            assert_eq!(
+                owner(winner, &[examined(farthest, false, covers)], true),
+                OwnerClaim::Heuristic {
+                    start: Some(Va(0x40_100c)),
+                    reason: window,
+                }
+            );
+        }
+        assert!(owner(winner, &[examined(covering, true, false)], false).is_verified());
+        let start = DecodedAt::Start {
+            len: 1,
+            via: winner,
+        };
         assert_eq!(
-            owner(winner, &[examined(stopped, false, false)], true),
-            OwnerClaim::Heuristic {
-                start: Some(Va(0x40_100c)),
-                reason: window,
-            }
+            site(start, &[examined(covering, true, false)], true),
+            SiteClaim::Unverified { reason: window }
         );
         // The winner alone at the edge of the window.
         let alone = complete(0x40_1000, WEAK);
@@ -826,8 +826,7 @@ mod tests {
                         assert!(!(other.covers && other.reliable));
                     }
                 }
-                let farthest = all.last().unwrap();
-                assert!(!cut || (!farthest.covers && Unsettled::of(&farthest.via).is_none()));
+                assert!(!cut);
             }
             let answer = if next(2) == 0 {
                 DecodedAt::Start {
@@ -850,6 +849,7 @@ mod tests {
                     }
                     assert_eq!(via.status, FlowStatus::Complete);
                     assert_eq!(via.overlap_resolution, OverlapResolution::Exact);
+                    assert!(!cut);
                     for other in all.iter().filter(|other| other.start.va != via.flow.start) {
                         assert!(Unsettled::of(&other.via).is_none());
                     }
