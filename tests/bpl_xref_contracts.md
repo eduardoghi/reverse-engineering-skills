@@ -27,14 +27,18 @@ arguments, and captured process observations. Keep reports from local corpora ou
   to another address. The test cases reproduce the patterns found during prior audits.
 - The `str` cases compare the candidate with the reference with Capstone. Three differences
   are caveats, rewritten to the reference form before the comparison and listed per case in
-  the report under `caveats`. Any other difference fails.
+  the report under `caveats`. Each case lists the exact lines that the first two caveats
+  rewrite, so a line marked or demoted outside that list, or one of the list that is missing,
+  fails, and so does any other difference.
   - `unverified operand`. The candidate writes `ref?` for a pointer that no exact flow confirms
     as the operand of an instruction. The reference does not check the operand.
   - `reached, not proven exclusive`. The candidate writes `reached from 0xX, not proven exclusive`
     where only the window of the claims keeps other starts from being excluded. The reference
     writes `function 0xX` for the nearest start whose flow reaches the site, which proves reach
     and not ownership.
-  - `attribution summary`. The candidate ends stderr with its owner and operand counts.
+  - `attribution summary`. The candidate ends stderr with its owner and operand counts, exactly
+    when a reference in code is listed. The line that says no owner was determined is not part
+    of it, and fails the comparison.
   `str without decoder` stays a reference-only check of the nearest prologue line.
 - The reference-only decoder-blocked checks verify Python's documented fallback. The Rust
   executable will carry its decoder, so those invocations don't impose an optional Python
