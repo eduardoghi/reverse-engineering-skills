@@ -478,6 +478,92 @@ fn a_site_is_dropped_only_under_the_strict_rule() {
 
 /// The start of a stub that an exact flow recognized is confirmed when a
 /// direct branch decodes there, and the frame holds the stub structurally.
+/// A complete, settled and reliable flow that does not hold the site, and
+/// is not exhaustive (a trap or a frame transition of a frame it does not
+/// hold left a successor unmodeled).
+fn unmodeled(start: u64, bits: u8) -> Candidate {
+    let mut flow = via(start, bits, FlowStatus::Complete, OverlapResolution::Exact);
+    flow.exhaustive = false;
+    candidate(flow, true, None, Says::NotCovered)
+}
+
+/// A competitor excludes itself only as `DecodedAt::Absent` requires it,
+/// exhaustive and reliable, so a trap or an orphan frame transition keeps
+/// both the omission and the exclusivity unproven.
+#[test]
+fn a_competitor_that_is_not_exhaustive_excludes_nothing() {
+    let inside = exact(0x40_1008, WEAK, INSIDE);
+    let gap = Gap::NotExhaustive {
+        competitor: Va(0x40_1000),
+    };
+    let both = claim(&[inside, unmodeled(0x40_1000, WEAK)], false);
+    assert_eq!(
+        both.site,
+        SiteClaim::Unverified(SiteDoubt::ProbablyInside {
+            by: Va(0x40_1008),
+            gap,
+        })
+    );
+    assert_eq!(
+        both.owner,
+        OwnerClaim::Reached {
+            start: Va(0x40_1008),
+            strength: Strength::Weak,
+            link: Link::Flow,
+            gap,
+        }
+    );
+    assert_eq!(both.owner.exclusion_request(Va(SITE)), None);
+    assert_eq!(both.site.exclusion_request(Va(SITE)), None);
+    // Unreliable without being partial, the same.
+    let mut unreliable = exact(0x40_1000, WEAK, Says::NotCovered);
+    unreliable.reliable = false;
+    let both = claim(&[inside, unreliable], false);
+    assert!(
+        !both.site.is_omitted() && !both.owner.is_exclusive(),
+        "{both:?}"
+    );
+    // A start that decodes nothing holds nothing and leads nowhere.
+    let invalid = candidate(
+        via(
+            0x40_1000,
+            WEAK,
+            FlowStatus::Failed(FlowFailure::InvalidStart),
+            OverlapResolution::Exact,
+        ),
+        false,
+        None,
+        Says::NotCovered,
+    );
+    let both = claim(&[inside, invalid], false);
+    assert!(
+        both.site.is_omitted() && both.owner.is_exclusive(),
+        "{both:?}"
+    );
+    // A competitor that knows of code there without exploring it keeps the
+    // owner unproven too.
+    let both = claim(&[inside, exact(0x40_1000, WEAK, Says::Unreached)], false);
+    assert_eq!(
+        both.owner,
+        OwnerClaim::Reached {
+            start: Va(0x40_1008),
+            strength: Strength::Weak,
+            link: Link::Flow,
+            gap: Gap::Unexplored {
+                other: Va(0x40_1000)
+            },
+        }
+    );
+    // A weaker competitor does not compete for the owner, but still keeps
+    // the site.
+    let both = claim(
+        &[exact(0x40_1008, STRONG, INSIDE), unmodeled(0x40_1000, WEAK)],
+        false,
+    );
+    assert!(both.owner.is_exclusive(), "{both:?}");
+    assert!(!both.site.is_omitted(), "{both:?}");
+}
+
 #[test]
 fn a_checked_stub_start_confirms_the_site_and_links_the_frame() {
     let frame = exact(0x40_1000, WEAK, stub(SITE, BRANCH));

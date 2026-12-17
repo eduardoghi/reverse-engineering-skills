@@ -1133,12 +1133,12 @@ a branch scan read (`AddressClaim::expect_branch`). No other address of a
 stub is confirmed by it.
 
 Owner levels. `Exclusive` when the strongest start whose exact flow holds the
-address has no examined competitor of at least its strength that holds the
-address, was stopped by a quota or is unsettled, and the window left no start
-out. `Reached` when the start holds the address with exact evidence but
-exclusivity is unknown, with the first `Gap` (a competitor not analyzed, an
-unsettled competitor, the window, or a stronger start that holds the address
-with a weak flow). `Conflict` when two candidates of the winning strength hold
+address has every examined competitor of at least its strength excluded, and
+the window left no start out. `Reached` when the start holds the address with
+exact evidence but exclusivity is unknown, with the first `Gap` (a competitor
+not analyzed, an unsettled competitor, a competitor that is not exhaustive or
+knows of code there that it does not explore, the window, or a stronger start
+that holds the address with a weak flow). `Conflict` when two candidates of the winning strength hold
 the address, with how many of the two hold it with exact evidence, since a
 broken flow that reaches the address is no less a sign of another owner.
 `Probable` when only weak flows hold it, with the weakness, the candidates
@@ -1155,7 +1155,13 @@ starts, so whenever the window left a start of the section out within the
 span, exclusivity stays unknown, whatever the strength of that start, since
 its flow could jump over the examined ones. Only starts with evidence at
 least as strong as the owner compete (`Strength`), and a competitor is
-excluded only when its flow is settled and does not hold the address. No
+excluded only when its flow does not hold the address and is settled,
+reliable and exhaustive (`Flow::exhaustive`, the same requirement as
+`DecodedAt::Absent`), or when its start decodes nothing. A trap, a frame
+transition of a frame the flow does not hold and a branch left unresolved
+other than a call or a tail jump leave a successor unmodeled, so such a flow
+excludes nothing (`Gap::NotExhaustive`), and neither does a flow that knows
+of code at the address without exploring it (`Gap::Unexplored`). No
 contiguity of functions is assumed. `OwnerClaim::exclusion_request` and
 `SiteClaim::exclusion_request` describe what an on-demand proof would have to
 examine when only unexamined or unsettled starts keep a claim unproven, and
@@ -1166,8 +1172,9 @@ the checked stub start, and no exact flow holds it inside an instruction or
 table, with the candidate whose weak flow disagrees, if any. Dropping needs
 more. `InsideInstruction` and `InsideData`, the only states that may drop a
 scan candidate, need an exact flow that holds the site inside an instruction
-or table, every examined candidate of any strength exact where it holds the
-site, settled and analyzed, no flow of any quality that starts an instruction
+or table, every other examined candidate of any strength either holding the
+site the same way with an exact flow or excluded as for owners, every one
+analyzed, no flow of any quality that starts an instruction
 there, holds the site in a recognized stub or knows of code there that it
 does not explore, and no start left out of the window. Every other site is
 kept as `Unverified` with its `SiteDoubt`. The doubt is a site probably

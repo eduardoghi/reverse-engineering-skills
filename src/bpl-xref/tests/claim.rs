@@ -248,6 +248,69 @@ fn a_competitor_with_an_unresolved_jump_keeps_exclusivity_unknown() {
     assert_eq!(claim.site, confirmed(1, va(0x1110)));
 }
 
+/// A complete competitor whose `ud2` ends a path is not exhaustive, since
+/// the successor of the trap is not modeled. The reading of another start
+/// inside an instruction there is kept and the owner stays reached.
+#[test]
+fn a_competitor_with_a_trap_is_not_exhaustive_and_excludes_nothing() {
+    const JUMPER: u32 = 0x1100;
+    const TRAPPED: u32 = 0x1200;
+    let mut pe = Pe::new();
+    // `jmp` into the second byte of the `ud2` of the other start, which
+    // reads `or ebp, ecx; ret` from there.
+    let mut jumper = vec![0x55, 0x8b, 0xec, 0xe9];
+    jumper.extend_from_slice(&(TRAPPED + 4 - (JUMPER + 8)).to_le_bytes());
+    pe.code(JUMPER, &jumper).code(
+        TRAPPED,
+        &[0x55, 0x8b, 0xec, 0x0f, 0x0b, 0xe9, 0xc3, 0x90, 0x90, 0x90],
+    );
+    let data = pe.build();
+    let site = va(TRAPPED + 5);
+    let mut parent = Budget::default();
+    let view = PeView::parse(&data, &mut parent).unwrap();
+    let exports = ExportTable::parse(&view, &mut parent).unwrap();
+    let imports = ImportTable::parse(&view, &mut parent).unwrap();
+    let classes = ClassIndex::discover(&view, &mut parent).unwrap();
+    let index = CodeIndex::build(&view, &exports, &imports, &classes, &mut parent).unwrap();
+    let mut budget = CfgBudget::new(
+        &mut parent,
+        CfgLimits::for_budget(&Budget::default(), TEXT_RAW as u64),
+    );
+    let mut cache = FlowCache::new();
+    let trapped = cache
+        .get(
+            &view,
+            &index,
+            &imports,
+            va(TRAPPED),
+            FlowOptions::LOCATE,
+            &mut budget,
+        )
+        .unwrap();
+    assert_eq!(trapped.status, FlowStatus::Complete);
+    assert_eq!(trapped.metrics.traps, 1);
+    assert!(!trapped.exhaustive());
+    let [(owner, claim)] = claims(&data, &[site], None)[..] else {
+        unreachable!()
+    };
+    assert!(
+        matches!(owner, Owner::Verified { via } if via.flow.start == va(JUMPER)),
+        "{owner:?}"
+    );
+    let gap = Gap::NotExhaustive {
+        competitor: va(TRAPPED),
+    };
+    assert_eq!(claim.owner, reached(va(JUMPER), Strength::Weak, gap));
+    assert_eq!(
+        claim.site,
+        SiteClaim::Unverified(SiteDoubt::ProbablyInside {
+            by: va(JUMPER),
+            gap,
+        })
+    );
+    assert!(!claim.site.is_omitted() && !claim.owner.is_exclusive());
+}
+
 /// An unresolved call returns to the next instruction, so a competitor
 /// whose only unresolved reference is `call eax` is settled, and the owner
 /// after it is exclusive.

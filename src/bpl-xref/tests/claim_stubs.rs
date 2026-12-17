@@ -3,8 +3,11 @@
 //! Claims at and around the stubs of exception frames, over real flows.
 
 use bpl_xref::analysis::{Analysis, BranchSite};
-use bpl_xref::claim::{AddressClaim, Link, OwnerClaim, SiteClaim, SiteDoubt, SiteProof, StubCheck};
-use bpl_xref::{Budget, PeView, Va};
+use bpl_xref::cfg::{CfgBudget, CfgLimits, FlowCache, FlowOptions, FlowStatus};
+use bpl_xref::claim::{
+    AddressClaim, Gap, Link, OwnerClaim, SiteClaim, SiteDoubt, SiteProof, StubCheck,
+};
+use bpl_xref::{Budget, ClassIndex, CodeIndex, ExportTable, ImportTable, PeView, Va};
 
 #[path = "support/exception_images.rs"]
 mod exception_images;
@@ -56,6 +59,30 @@ fn claims(data: &[u8], vas: &[Va]) -> Vec<AddressClaim> {
     let view = PeView::parse(data, &mut budget).unwrap();
     let mut analysis = Analysis::new(&view, &mut budget);
     analysis.claims(vas).unwrap().claims
+}
+
+/// Status, frame orphans and traps of the flow of `start`.
+fn flow_metrics(data: &[u8], start: Va) -> (FlowStatus, u16, u16) {
+    let mut parent = Budget::default();
+    let view = PeView::parse(data, &mut parent).unwrap();
+    let exports = ExportTable::parse(&view, &mut parent).unwrap();
+    let imports = ImportTable::parse(&view, &mut parent).unwrap();
+    let classes = ClassIndex::discover(&view, &mut parent).unwrap();
+    let index = CodeIndex::build(&view, &exports, &imports, &classes, &mut parent).unwrap();
+    let limits = CfgLimits::for_budget(&parent, TEXT_RAW as u64);
+    let mut budget = CfgBudget::new(&mut parent, limits);
+    let mut cache = FlowCache::new();
+    let flow = cache
+        .get(
+            &view,
+            &index,
+            &imports,
+            start,
+            FlowOptions::LOCATE,
+            &mut budget,
+        )
+        .unwrap();
+    (flow.status, flow.metrics.frame_orphans, flow.metrics.traps)
 }
 
 fn handler_target(code: &Code) -> Va {
@@ -220,6 +247,50 @@ fn a_stub_that_no_exact_flow_recognized_is_not_confirmed() {
     );
     assert!(
         matches!(claim.owner, OwnerClaim::Probable { .. }),
+        "{claim:?}"
+    );
+}
+
+/// A frame whose finally body starts with an aligned prologue, so the index
+/// holds a start inside it. That start reaches the terminal `ret` of a frame it does
+/// not hold. Its flow is complete and does not hold the continuation, but it
+/// is not exhaustive, so the reading of the frame inside an instruction of
+/// the continuation is kept and its owner is not exclusive.
+#[test]
+fn a_competitor_with_an_orphan_frame_transition_excludes_nothing() {
+    let mut code = Code::new(Mode::Signature);
+    code.at(FRAME, &[0x55, 0x8b, 0xec]);
+    let pc = code.open(FRAME + 3);
+    let pc = code.at(pc, &[0x90; 2]);
+    let push = code.close(pc);
+    let body = push + 5;
+    let terminal = code.at(body, &[0x55, 0x8b, 0xec, 0x5d]);
+    let handler = code.at(terminal, &[0xc3]);
+    code.stub(handler, Rtl::HandleFinally);
+    let cont = code.short(handler + 5, 0xeb, body);
+    code.push(push, cont);
+    code.at(cont, &[0xb8, 0x01, 0x00, 0x00, 0x00, 0x5d, 0xc3]);
+    code.set_handler(FRAME + 3, handler);
+    let data = image(&code, None);
+    let metrics = flow_metrics(&data, va(body));
+    assert_eq!(
+        (metrics.0, metrics.1, metrics.2),
+        (FlowStatus::Complete, 1, 0)
+    );
+    let [claim] = claims(&data, &[va(cont + 1)])[..] else {
+        unreachable!()
+    };
+    let gap = Gap::NotExhaustive {
+        competitor: va(body),
+    };
+    assert_eq!(
+        claim.site,
+        SiteClaim::Unverified(SiteDoubt::ProbablyInside { by: va(FRAME), gap }),
+        "{claim:?}"
+    );
+    assert!(
+        matches!(claim.owner, OwnerClaim::Reached { start, gap: found, .. }
+            if start == va(FRAME) && found == gap),
         "{claim:?}"
     );
 }

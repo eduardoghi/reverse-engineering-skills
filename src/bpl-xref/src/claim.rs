@@ -47,7 +47,12 @@
 //! start left out of that window keeps exclusivity unknown, whatever its
 //! strength. Among the examined ones, only starts with evidence at least as
 //! strong as the owner compete ([`Strength`]), and a competitor is excluded
-//! only when its flow is settled and does not hold the address. When
+//! only when its flow does not hold the address and is settled, reliable and
+//! exhaustive (`Flow::exhaustive`, no trap, no frame transition of a frame it
+//! does not hold and no branch left unresolved other than a call or a tail
+//! jump), as `DecodedAt::Absent` requires, or when its start decodes no
+//! instruction at all. A flow that knows of code at the address that it does
+//! not explore does not exclude itself either. When
 //! exclusivity is not proven, the owner stays [`OwnerClaim::Reached`] with the
 //! first [`Gap`] that kept it unproven.
 //!
@@ -56,8 +61,10 @@
 //! Dropping a site found by a byte scan needs more than confirming one. A
 //! site is dropped ([`SiteClaim::InsideInstruction`], [`SiteClaim::InsideData`])
 //! only when an exact flow holds it inside an instruction or table, every
-//! examined candidate of any strength is exact or does not hold the address,
-//! is settled and was analyzed, no flow of any quality starts an instruction
+//! other examined candidate of any strength either holds it the same way
+//! with an exact flow or is excluded as above (settled, reliable, exhaustive
+//! and not holding it), every one was analyzed, no flow of any quality starts
+//! an instruction
 //! there, holds the address in a recognized stub or knows of code there that
 //! it does not explore, and the window left no start out. Any doubt keeps
 //! the site, marked as unverified with its reason.
@@ -191,9 +198,10 @@ pub enum Exclusion {
 }
 
 /// Why exclusivity, or the exclusion of every other reading of a site, is
-/// not proven. A reason that is not about the window or a competitor's
-/// flow (`StrongerCovers`, `WeakCover`, `Unexplored`) is known evidence
-/// against the claim, which no exclusion can remove.
+/// not proven. Only the window, an unsettled competitor and a competitor
+/// that a quota stopped can be closed by examining more flows. Every other
+/// reason (`NotExhaustive`, `StrongerCovers`, `WeakCover`, `Unexplored`) is
+/// known evidence against the claim, which no exclusion can remove.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Gap {
     /// A quota stopped the work for a competing candidate, so what it says
@@ -206,13 +214,19 @@ pub enum Gap {
     /// whose flow could reach the address. `farthest` is the farthest
     /// examined candidate, where the window ends.
     Window { farthest: Va },
+    /// The flow of a competing candidate is settled and does not hold the
+    /// address, but it is not exhaustive (a trap, a frame transition of a
+    /// frame it does not hold, a branch left unresolved other than a call or
+    /// a tail jump, or a reference the Locator does not hold reliable), so a
+    /// successor it did not model could reach the address.
+    NotExhaustive { competitor: Va },
     /// A stronger candidate holds the address with a weak flow. Owners only.
     StrongerCovers { other: Va },
     /// Another candidate holds the site with a weak flow. Sites only.
     WeakCover { other: Va },
-    /// Another candidate knows of code at the site that it does not explore,
-    /// after a call that does not return, at an unreached continuation or in
-    /// a recognized stub. Sites only.
+    /// Another candidate knows of code at the address that it does not
+    /// explore, after a call that does not return, at an unreached
+    /// continuation or, for a site, in a recognized stub.
     Unexplored { other: Va },
 }
 
@@ -583,6 +597,33 @@ fn exact(candidate: &Candidate) -> bool {
     weakness(candidate).is_none()
 }
 
+/// Whether `candidate` shows that no path it models from its start reaches
+/// the address. It does not hold the address, and its flow is settled,
+/// reliable and exhaustive, or its start decodes nothing.
+fn excludes(candidate: &Candidate) -> bool {
+    let via = &candidate.via;
+    candidate.says == Says::NotCovered
+        && (via.status == FlowStatus::Failed(FlowFailure::InvalidStart)
+            || (via.exhaustive
+                && candidate.reliable
+                && Unsettled::of(via, candidate.open).is_none()))
+}
+
+/// The gap that a competitor which holds no reading of the address leaves,
+/// when it does not exclude itself. A quota that stopped it is reported
+/// apart.
+fn open_competitor(candidate: &Candidate) -> Option<Gap> {
+    let competitor = candidate.start.va;
+    if let Some(cause) = Unsettled::of(&candidate.via, candidate.open) {
+        return Some(Gap::UnsettledCompetitor { competitor, cause });
+    }
+    match candidate.says {
+        Says::Unreached => Some(Gap::Unexplored { other: competitor }),
+        Says::NotCovered if !excludes(candidate) => Some(Gap::NotExhaustive { competitor }),
+        _ => None,
+    }
+}
+
 fn strength(candidate: &Candidate) -> Strength {
     Strength::of(candidate.start.evidence)
 }
@@ -636,7 +677,7 @@ impl Evidence<'_> {
             .candidates
             .iter()
             .filter(|candidate| candidate.start.va != winner && strength(candidate) >= floor);
-        let mut unsettled = None;
+        let mut open = None;
         for candidate in competitors {
             if let Says::Exhausted(resource) = candidate.says {
                 return Some(Gap::CompetitorNotAnalyzed {
@@ -644,14 +685,11 @@ impl Evidence<'_> {
                     cause: Exhaustion::Cfg(resource),
                 });
             }
-            if let Some(cause) = Unsettled::of(&candidate.via, candidate.open) {
-                unsettled.get_or_insert(Gap::UnsettledCompetitor {
-                    competitor: candidate.start.va,
-                    cause,
-                });
+            if open.is_none() {
+                open = open_competitor(candidate);
             }
         }
-        unsettled.or_else(|| self.window(winner))
+        open.or_else(|| self.window(winner))
     }
 
     fn window(&self, winner: Va) -> Option<Gap> {
@@ -975,14 +1013,7 @@ impl Evidence<'_> {
             }
         }
         others()
-            .find_map(|candidate| {
-                Unsettled::of(&candidate.via, candidate.open).map(|cause| {
-                    Gap::UnsettledCompetitor {
-                        competitor: candidate.start.va,
-                        cause,
-                    }
-                })
-            })
+            .find_map(open_competitor)
             .or_else(|| self.window(by))
     }
 }
