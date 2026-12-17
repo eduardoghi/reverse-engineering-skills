@@ -16,15 +16,18 @@
 //!   owner, the competitors are the other candidates whose start evidence is
 //!   at least as strong as the winner's. For a site, they are all the other
 //!   candidates, since any flow that reaches the address can disagree about
-//!   its instruction. A competitor is not settled when a quota stopped its
-//!   flow, when its flow comes from the greedy fallback or when the cache
-//!   thrashed, because its full flow could reach the address. A competitor
-//!   stopped by an invalid instruction or a structural conflict is settled,
-//!   since its flow cannot go further.
+//!   its instruction. A competitor is settled only when its flow followed
+//!   every path it took, so not reaching the address excludes it. A quota
+//!   that stopped the flow, the greedy fallback, cache thrash, a failure
+//!   other than an invalid start, or a path left open (an unresolved jump, a
+//!   branch into another instruction, an unsettled structure, see
+//!   [`opens`]) leaves it unsettled, since its full flow could reach the
+//!   address.
 //! - For an owner, no competitor of the same strength also covers the
-//!   address with a reliable flow. Its flow reaching the address too means
-//!   that the evidence proves reachability, not which of the two starts is
-//!   the function.
+//!   address, whatever the reliability of its flow. Its flow reaching the
+//!   address too means that the evidence proves reachability, not which of
+//!   the two starts is the function, and a broken flow that reaches it is
+//!   no less a sign of another owner.
 //! - The search window did not leave a start out. The Locator examines the
 //!   nearest `MAX_CANDIDATES` starts. When another start of the section lies
 //!   within the span beyond them, its flow could reach the address, and no
@@ -36,9 +39,31 @@
 //! parent budget refuses, gives `NotAnalyzed`, never another state.
 
 use crate::Va;
-use crate::cfg::{CfgResource, DataKind, FlowStatus, OverlapResolution, PartialReason};
+use crate::cfg::{
+    CfgResource, DataKind, FlowFailure, FlowStatus, OverlapResolution, PartialReason,
+    UnresolvedReason,
+};
 use crate::code_index::FunctionStart;
 use crate::locate::{DecodedAt, Exhaustion, Owner, Place, Strength, Via};
+
+/// Whether an unresolved reference leaves a path whose code the flow did
+/// not follow. A tail jump to another function, a far branch, a target
+/// outside file-backed code or outside the image (`Near16`) and an invalid
+/// instruction end their path. The references also hold unresolved calls,
+/// `Indirect` among them, which return to the next instruction. Every other
+/// reason, an unknown or rejected target, may lead on.
+pub fn opens(reason: UnresolvedReason) -> bool {
+    !matches!(
+        reason,
+        UnresolvedReason::TargetFunction
+            | UnresolvedReason::FarBranch
+            | UnresolvedReason::OutsideCode
+            | UnresolvedReason::Unbacked
+            | UnresolvedReason::Near16
+            | UnresolvedReason::Indirect
+            | UnresolvedReason::InvalidInstruction
+    )
+}
 
 /// Why a flow did not settle what it would say about an address.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -50,19 +75,34 @@ pub enum Unsettled {
     Greedy,
     /// The flow cache evicted entries faster than they were used.
     CacheThrash,
+    /// The flow left a path it did not follow. `edge` is the reason of its
+    /// first open reference, `None` when only the status shows the path.
+    OpenPath { edge: Option<UnresolvedReason> },
+    /// The flow failed for a reason other than an invalid start.
+    Failed(FlowFailure),
 }
 
 impl Unsettled {
-    /// Whether the flow behind `via` left the address undecided for lack of
-    /// resources.
-    pub fn of(via: &Via) -> Option<Self> {
+    /// Whether the flow behind `via`, whose first open reference has the
+    /// reason `open`, left the address undecided.
+    pub fn of(via: &Via, open: Option<UnresolvedReason>) -> Option<Self> {
         if via.overlap_resolution == OverlapResolution::Greedy {
             return Some(Self::Greedy);
         }
         match via.status {
             FlowStatus::Partial(PartialReason::Resource(resource)) => Some(Self::Quota(resource)),
             FlowStatus::Partial(PartialReason::CacheThrash) => Some(Self::CacheThrash),
-            _ => None,
+            // An invalid start decodes nothing, so its flow covers nothing.
+            FlowStatus::Failed(FlowFailure::InvalidStart) => None,
+            FlowStatus::Failed(failure) => Some(Self::Failed(failure)),
+            // The status keeps only the first cause, so an open path may
+            // show only in the references.
+            FlowStatus::Partial(
+                PartialReason::UnresolvedTarget | PartialReason::StructuralConflict,
+            ) => Some(Self::OpenPath { edge: open }),
+            FlowStatus::Complete | FlowStatus::Partial(PartialReason::InvalidInstruction) => {
+                open.map(|edge| Self::OpenPath { edge: Some(edge) })
+            }
         }
     }
 }
@@ -77,13 +117,13 @@ pub enum HeuristicReason {
     /// The flow that reaches the address comes from the greedy fallback of
     /// the overlap resolution.
     GreedyFlow,
-    /// Another candidate covers the address too. For an owner it has the
-    /// same strength and a reliable flow, and for a site its flow disagrees
-    /// about the instruction or the data at the address.
+    /// Another candidate covers the address too. For an owner it is at
+    /// least as strong, whatever the reliability of its flow, and for a site
+    /// its flow disagrees about the instruction or the data at the address.
     ConflictingCandidates { other: Va },
-    /// A competing candidate was not settled for lack of resources, so it
-    /// could cover the address too.
-    CompetitorBudget { competitor: Va, cause: Unsettled },
+    /// The flow of a competing candidate was not settled, so it could cover
+    /// the address too.
+    UnsettledCompetitor { competitor: Va, cause: Unsettled },
     /// The search window left out another start of the section within the
     /// span, whose flow could reach the address. `farthest` is the farthest
     /// examined candidate, where the window ends.
@@ -161,8 +201,7 @@ impl SiteClaim {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Examined {
     pub start: FunctionStart,
-    pub via: Via,
-    pub reliable: bool,
+    pub unsettled: Option<Unsettled>,
     pub covers: bool,
 }
 
@@ -177,8 +216,8 @@ pub(crate) struct Candidates<'c> {
 impl Candidates<'_> {
     /// The first obstacle among the competitors of `winner` that keeps an
     /// answer heuristic. `strength` limits the competitors to candidates at
-    /// least that strong, and `covering_conflicts` makes a reliable
-    /// competitor that covers the address a conflict.
+    /// least that strong, and `covering_conflicts` makes a competitor that
+    /// covers the address a conflict.
     fn obstacle(
         &self,
         winner: Va,
@@ -190,22 +229,22 @@ impl Candidates<'_> {
                 && strength
                     .is_none_or(|strength| Strength::of(candidate.start.evidence) >= strength)
         });
-        let mut budget = None;
+        let mut unsettled = None;
         for candidate in competitors {
-            if candidate.covers && candidate.reliable && covering_conflicts {
+            if candidate.covers && covering_conflicts {
                 return Some(HeuristicReason::ConflictingCandidates {
                     other: candidate.start.va,
                 });
             }
-            if let Some(cause) = Unsettled::of(&candidate.via) {
-                budget.get_or_insert(HeuristicReason::CompetitorBudget {
+            if let Some(cause) = candidate.unsettled {
+                unsettled.get_or_insert(HeuristicReason::UnsettledCompetitor {
                     competitor: candidate.start.va,
                     cause,
                 });
             }
         }
-        if budget.is_some() {
-            return budget;
+        if unsettled.is_some() {
+            return unsettled;
         }
         // A start left out of the window could reach the address, whatever
         // the examined candidates say.
@@ -336,21 +375,25 @@ mod tests {
         via(start, bits, FlowStatus::Complete, OverlapResolution::Exact)
     }
 
-    fn examined(via: Via, reliable: bool, covers: bool) -> Examined {
+    fn examined(via: Via, covers: bool) -> Examined {
+        examined_open(via, None, covers)
+    }
+
+    /// A candidate whose first open reference has the reason `open`.
+    fn examined_open(via: Via, open: Option<UnresolvedReason>, covers: bool) -> Examined {
         Examined {
             start: FunctionStart {
                 va: via.flow.start,
                 evidence: via.evidence,
                 boundary: true,
             },
-            via,
-            reliable,
+            unsettled: Unsettled::of(&via, open),
             covers,
         }
     }
 
     fn owner(winner: Via, others: &[Examined], cut: bool) -> OwnerClaim {
-        let mut all = vec![examined(winner, true, true)];
+        let mut all = vec![examined(winner, true)];
         all.extend_from_slice(others);
         owner_claim(
             Owner::Verified { via: winner },
@@ -408,7 +451,7 @@ mod tests {
         let winner = complete(0x40_1008, WEAK);
         let same = complete(0x40_1000, WEAK);
         assert_eq!(
-            owner(winner, &[examined(same, true, true)], false),
+            owner(winner, &[examined(same, true)], false),
             OwnerClaim::Heuristic {
                 start: Some(Va(0x40_1008)),
                 reason: HeuristicReason::ConflictingCandidates {
@@ -416,37 +459,115 @@ mod tests {
                 },
             }
         );
-        assert!(owner(winner, &[examined(same, true, false)], false).is_verified());
-        // A covering competitor that is not reliable for a structural cause
-        // was settled and does not compete.
+        assert!(owner(winner, &[examined(same, false)], false).is_verified());
+        // A broken flow that covers the address still names another owner.
         let broken = via(
             0x40_1000,
             WEAK,
             FlowStatus::Partial(PartialReason::InvalidInstruction),
             OverlapResolution::Exact,
         );
-        assert!(owner(winner, &[examined(broken, false, true)], false).is_verified());
-        // Stopped by a quota of its own, it could cover the address.
+        let conflict = OwnerClaim::Heuristic {
+            start: Some(Va(0x40_1008)),
+            reason: HeuristicReason::ConflictingCandidates {
+                other: Va(0x40_1000),
+            },
+        };
+        assert_eq!(owner(winner, &[examined(broken, true)], false), conflict);
+        // Its invalid paths end there, so without covering it is settled.
+        assert!(owner(winner, &[examined(broken, false)], false).is_verified());
+        // A path left open could lead to the address, whatever the status
+        // that shows it.
+        let unresolved = via(
+            0x40_1000,
+            WEAK,
+            FlowStatus::Partial(PartialReason::UnresolvedTarget),
+            OverlapResolution::Exact,
+        );
+        let structural = via(
+            0x40_1000,
+            WEAK,
+            FlowStatus::Partial(PartialReason::StructuralConflict),
+            OverlapResolution::Exact,
+        );
+        let open = |edge| OwnerClaim::Heuristic {
+            start: Some(Va(0x40_1008)),
+            reason: HeuristicReason::UnsettledCompetitor {
+                competitor: Va(0x40_1000),
+                cause: Unsettled::OpenPath { edge },
+            },
+        };
+        let table = Some(UnresolvedReason::JumpTableNoBound);
+        let inside = Some(UnresolvedReason::InsideInstruction);
+        assert_eq!(
+            owner(winner, &[examined_open(unresolved, table, false)], false),
+            open(table)
+        );
+        assert_eq!(
+            owner(winner, &[examined(unresolved, false)], false),
+            open(None)
+        );
+        assert_eq!(
+            owner(winner, &[examined_open(structural, inside, false)], false),
+            open(inside)
+        );
+        assert_eq!(
+            owner(winner, &[examined_open(broken, inside, false)], false),
+            open(inside)
+        );
+        // Only references that end their path leave a complete flow settled.
+        for closed in [
+            UnresolvedReason::TargetFunction,
+            UnresolvedReason::FarBranch,
+            UnresolvedReason::OutsideCode,
+            UnresolvedReason::Unbacked,
+            UnresolvedReason::Near16,
+            UnresolvedReason::Indirect,
+            UnresolvedReason::InvalidInstruction,
+        ] {
+            assert!(!opens(closed));
+        }
+        assert_eq!(
+            Unsettled::of(&same, Some(UnresolvedReason::IndirectBranch)),
+            Some(Unsettled::OpenPath {
+                edge: Some(UnresolvedReason::IndirectBranch)
+            })
+        );
+        let invalid_start = via(
+            0x40_1000,
+            WEAK,
+            FlowStatus::Failed(FlowFailure::InvalidStart),
+            OverlapResolution::Exact,
+        );
+        assert!(owner(winner, &[examined(invalid_start, false)], false).is_verified());
+        let internal = via(
+            0x40_1000,
+            WEAK,
+            FlowStatus::Failed(FlowFailure::Internal),
+            OverlapResolution::Exact,
+        );
+        assert!(!owner(winner, &[examined(internal, false)], false).is_verified());
+        // Stopped by a quota of its own, it could cover the address, and a
+        // covering one conflicts first.
         let stopped = via(0x40_1000, WEAK, FLOW_WORK, OverlapResolution::Exact);
-        let budget = HeuristicReason::CompetitorBudget {
+        let budget = HeuristicReason::UnsettledCompetitor {
             competitor: Va(0x40_1000),
             cause: Unsettled::Quota(CfgResource::FlowWork),
         };
-        for covers in [false, true] {
-            assert_eq!(
-                owner(winner, &[examined(stopped, false, covers)], false),
-                OwnerClaim::Heuristic {
-                    start: Some(Va(0x40_1008)),
-                    reason: budget,
-                }
-            );
-        }
-        let greedy = via(0x40_1000, MEDIUM, FLOW_WORK, OverlapResolution::Greedy);
         assert_eq!(
-            owner(winner, &[examined(greedy, true, false)], false),
+            owner(winner, &[examined(stopped, false)], false),
             OwnerClaim::Heuristic {
                 start: Some(Va(0x40_1008)),
-                reason: HeuristicReason::CompetitorBudget {
+                reason: budget,
+            }
+        );
+        assert_eq!(owner(winner, &[examined(stopped, true)], false), conflict);
+        let greedy = via(0x40_1000, MEDIUM, FLOW_WORK, OverlapResolution::Greedy);
+        assert_eq!(
+            owner(winner, &[examined(greedy, false)], false),
+            OwnerClaim::Heuristic {
+                start: Some(Va(0x40_1008)),
+                reason: HeuristicReason::UnsettledCompetitor {
                     competitor: Va(0x40_1000),
                     cause: Unsettled::Greedy,
                 },
@@ -459,9 +580,9 @@ mod tests {
             OverlapResolution::Exact,
         );
         assert!(matches!(
-            owner(winner, &[examined(thrash, false, false)], false),
+            owner(winner, &[examined(thrash, false)], false),
             OwnerClaim::Heuristic {
-                reason: HeuristicReason::CompetitorBudget {
+                reason: HeuristicReason::UnsettledCompetitor {
                     cause: Unsettled::CacheThrash,
                     ..
                 },
@@ -475,10 +596,7 @@ mod tests {
         assert!(
             owner(
                 strong,
-                &[
-                    examined(weak_covering, true, true),
-                    examined(weak_stopped, false, false)
-                ],
+                &[examined(weak_covering, true), examined(weak_stopped, false)],
                 false
             )
             .is_verified()
@@ -487,7 +605,7 @@ mod tests {
         assert_eq!(
             owner(
                 winner,
-                &[examined(stopped, false, false), examined(same, true, true)],
+                &[examined(stopped, false), examined(same, true)],
                 false
             ),
             OwnerClaim::Heuristic {
@@ -511,20 +629,20 @@ mod tests {
         let stopped = via(0x40_1000, WEAK, FLOW_WORK, OverlapResolution::Exact);
         for (farthest, covers) in [(covering, true), (covering, false), (stopped, false)] {
             assert_eq!(
-                owner(winner, &[examined(farthest, false, covers)], true),
+                owner(winner, &[examined(farthest, covers)], true),
                 OwnerClaim::Heuristic {
                     start: Some(Va(0x40_100c)),
                     reason: window,
                 }
             );
         }
-        assert!(owner(winner, &[examined(covering, true, false)], false).is_verified());
+        assert!(owner(winner, &[examined(covering, false)], false).is_verified());
         let start = DecodedAt::Start {
             len: 1,
             via: winner,
         };
         assert_eq!(
-            site(start, &[examined(covering, true, false)], true),
+            site(start, &[examined(covering, false)], true),
             SiteClaim::Unverified { reason: window }
         );
         // The winner alone at the edge of the window.
@@ -618,7 +736,7 @@ mod tests {
         | DecodedAt::Inside { via, .. }
         | DecodedAt::Data { via, .. } = answer
         {
-            all.push(examined(via, true, true));
+            all.push(examined(via, true));
         }
         all.extend_from_slice(others);
         site_claim(
@@ -705,11 +823,11 @@ mod tests {
                     len: 5,
                     via: strong
                 },
-                &[examined(stopped, false, false)],
+                &[examined(stopped, false)],
                 false
             ),
             SiteClaim::Unverified {
-                reason: HeuristicReason::CompetitorBudget {
+                reason: HeuristicReason::UnsettledCompetitor {
                     competitor: Va(0x40_0f00),
                     cause: Unsettled::Quota(CfgResource::FlowWork),
                 }
@@ -787,12 +905,13 @@ mod tests {
             FlowStatus::Partial(PartialReason::UnresolvedTarget),
             FlowStatus::Partial(PartialReason::InvalidInstruction),
             FlowStatus::Partial(PartialReason::CacheThrash),
+            FlowStatus::Partial(PartialReason::StructuralConflict),
         ];
         let strengths = [WEAK, MEDIUM, STRONG];
         let (mut verified, mut confirmed, mut omitted) = (0, 0, 0);
         for _ in 0..20_000 {
             let count = 1 + next(4) as usize;
-            let mut all = Vec::new();
+            let (mut all, mut vias) = (Vec::new(), Vec::new());
             for slot in 0..count {
                 let status = statuses[next(statuses.len() as u64) as usize];
                 let resolution = if status == FLOW_WORK && next(2) == 0 {
@@ -806,15 +925,23 @@ mod tests {
                     status,
                     resolution,
                 );
-                all.push(examined(v, next(3) != 0, next(2) == 0));
+                let open = [
+                    None,
+                    None,
+                    Some(UnresolvedReason::IndirectBranch),
+                    Some(UnresolvedReason::TargetFunction),
+                ][next(4) as usize]
+                    .filter(|&edge| opens(edge));
+                all.push(examined_open(v, open, next(2) == 0));
+                vias.push(v);
             }
             let cut = next(2) == 0;
-            let winner = all[next(count as u64) as usize];
+            let winner = vias[next(count as u64) as usize];
             let candidates = Candidates {
                 examined: &all,
                 cut,
             };
-            let claim = owner_claim(Owner::Verified { via: winner.via }, candidates);
+            let claim = owner_claim(Owner::Verified { via: winner }, candidates);
             if let OwnerClaim::Verified { via } = claim {
                 verified += 1;
                 assert_eq!(via.status, FlowStatus::Complete);
@@ -822,8 +949,8 @@ mod tests {
                 let strength = Strength::of(via.evidence);
                 for other in all.iter().filter(|other| other.start.va != via.flow.start) {
                     if Strength::of(other.start.evidence) >= strength {
-                        assert!(Unsettled::of(&other.via).is_none());
-                        assert!(!(other.covers && other.reliable));
+                        assert!(other.unsettled.is_none());
+                        assert!(!other.covers);
                     }
                 }
                 assert!(!cut);
@@ -831,13 +958,13 @@ mod tests {
             let answer = if next(2) == 0 {
                 DecodedAt::Start {
                     len: 1,
-                    via: winner.via,
+                    via: winner,
                 }
             } else {
                 DecodedAt::Inside {
                     start: Va(SITE - 1),
                     len: 2,
-                    via: winner.via,
+                    via: winner,
                 }
             };
             match site_claim(answer, candidates) {
@@ -851,7 +978,7 @@ mod tests {
                     assert_eq!(via.overlap_resolution, OverlapResolution::Exact);
                     assert!(!cut);
                     for other in all.iter().filter(|other| other.start.va != via.flow.start) {
-                        assert!(Unsettled::of(&other.via).is_none());
+                        assert!(other.unsettled.is_none());
                     }
                 }
                 SiteClaim::Unverified { .. } => {}

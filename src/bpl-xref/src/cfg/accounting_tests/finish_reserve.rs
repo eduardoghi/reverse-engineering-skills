@@ -1347,3 +1347,93 @@ fn no_claim_rests_on_a_flow_of_the_greedy_fallback() {
         }
     );
 }
+
+/// A competitor of the greedy fallback keeps a claim heuristic through the
+/// Locator. The counterexample under an export ends before a second export
+/// that returns, and both are strong. Its exact flow leaves the `je` into
+/// the `mov` open, and its greedy flow is not settled either, so the owner
+/// of the second function is never verified on them. Skipping the exact
+/// resolution empties every flow, so the second flow is cached before.
+#[test]
+fn a_greedy_competitor_keeps_the_claims_heuristic() {
+    use super::super::build::SKIP_EXACT;
+    use super::locate_images::Pe;
+    use crate::claim::{HeuristicReason, OwnerClaim, SiteClaim, Unsettled};
+    use crate::locate::{Locator, Owner};
+    warm_up();
+    const FIRST: u32 = 0x1100;
+    const SECOND: u32 = FIRST + 40;
+    let mut pe = Pe::new();
+    pe.code(FIRST, &fallback_counterexample())
+        .code(SECOND, &[0x55, 0x8b, 0xec, 0x5d, 0xc3])
+        .export("@Unit@Counter$qqrv", FIRST)
+        .export("@Unit@Next$qqrv", SECOND);
+    let data = pe.build();
+    let site = Va(BASE + u64::from(SECOND + 3));
+    let answers = |skip: bool| {
+        let mut parent = Budget::default();
+        let prepared = prepare(&data, &mut parent);
+        let view = &prepared.indexes.view;
+        let locator = Locator::new(
+            view,
+            &prepared.indexes.exports,
+            &prepared.indexes.imports,
+            &prepared.indexes.classes,
+            &prepared.index,
+            &mut parent,
+        )
+        .unwrap();
+        let limits = CfgLimits::for_budget(&parent, 0x2000);
+        let mut budget = CfgBudget::new(&mut parent, limits);
+        let mut cache = FlowCache::new();
+        let second = Va(BASE + u64::from(SECOND));
+        let imports = &prepared.indexes.imports;
+        let flow = cache
+            .get(
+                view,
+                &prepared.index,
+                imports,
+                second,
+                FlowOptions::LOCATE,
+                &mut budget,
+            )
+            .unwrap();
+        assert_eq!(flow.status, FlowStatus::Complete);
+        SKIP_EXACT.with(|flag| flag.set(skip));
+        let owner = locator.owner_of(&mut cache, &mut budget, site).unwrap();
+        let owners = locator
+            .owner_claims_many(&mut cache, &mut budget, &[site])
+            .unwrap();
+        let sites = locator
+            .site_claims_many(&mut cache, &mut budget, &[site])
+            .unwrap();
+        SKIP_EXACT.with(|flag| flag.set(false));
+        (owner, owners[0], sites[0])
+    };
+    let competitor = Va(BASE + u64::from(FIRST));
+    for (skip, cause) in [
+        (
+            false,
+            Unsettled::OpenPath {
+                edge: Some(UnresolvedReason::InsideInstruction),
+            },
+        ),
+        (true, Unsettled::Greedy),
+    ] {
+        let (owner, owner_claim, site_claim) = answers(skip);
+        let Owner::Verified { via } = owner else {
+            panic!("{owner:?}")
+        };
+        assert_eq!(via.flow.start, Va(BASE + u64::from(SECOND)));
+        assert_eq!(via.overlap_resolution, OverlapResolution::Exact);
+        let reason = HeuristicReason::UnsettledCompetitor { competitor, cause };
+        assert_eq!(
+            owner_claim,
+            OwnerClaim::Heuristic {
+                start: Some(via.flow.start),
+                reason,
+            }
+        );
+        assert_eq!(site_claim, SiteClaim::Unverified { reason });
+    }
+}

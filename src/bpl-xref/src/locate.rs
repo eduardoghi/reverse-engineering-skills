@@ -335,6 +335,9 @@ struct Seen {
     start: FunctionStart,
     via: Option<Via>,
     reliability: Reliability,
+    /// Reason of the first reference of the flow that leaves a path open,
+    /// for the claims.
+    open: Option<UnresolvedReason>,
     fact: Fact,
 }
 
@@ -347,6 +350,7 @@ fn unseen() -> Seen {
         },
         via: None,
         reliability: Reliability::Unreliable,
+        open: None,
         fact: Fact::Pending,
     }
 }
@@ -1052,10 +1056,20 @@ impl<'a> Locator<'a> {
             exhaustive: charged.is_ok() && flow.exhaustive(),
             overlap_resolution: flow.overlap_resolution,
         };
+        // Read with the references that the reliability already paid for.
+        let open = if charged.is_ok() {
+            flow.unresolved
+                .iter()
+                .map(|edge| edge.reason)
+                .find(|&reason| claim::opens(reason))
+        } else {
+            None
+        };
         let record = |planned: &mut [Planned], member: &Member, reliability, fact| {
             let seen = &mut planned[member.planned as usize].seen[usize::from(member.slot)];
             seen.via = Some(via);
             seen.reliability = reliability;
+            seen.open = open;
             seen.fact = fact;
         };
         let reliability = match charged.and_then(|()| flow_reliability(flow, start.evidence)) {
@@ -1379,18 +1393,7 @@ fn decide(planned: &Planned) -> DecodedAt {
 fn examined(planned: &Planned) -> ([Examined; MAX_CANDIDATES], usize) {
     let mut examined = [Examined {
         start: unseen().start,
-        via: Via {
-            flow: FlowKey {
-                image_id: crate::ImageId::of(b""),
-                start: Va(0),
-                options: FlowOptions::LOCATE,
-            },
-            evidence: StartEvidence::empty(),
-            status: FlowStatus::Complete,
-            exhaustive: false,
-            overlap_resolution: OverlapResolution::Exact,
-        },
-        reliable: false,
+        unsettled: None,
         covers: false,
     }; MAX_CANDIDATES];
     let mut count = 0;
@@ -1398,8 +1401,7 @@ fn examined(planned: &Planned) -> ([Examined; MAX_CANDIDATES], usize) {
         if let Some(via) = seen.via {
             examined[count] = Examined {
                 start: seen.start,
-                via,
-                reliable: seen.reliability == Reliability::Reliable,
+                unsettled: claim::Unsettled::of(&via, seen.open),
                 covers: matches!(seen.fact, Fact::Covered(_)),
             };
             count += 1;
@@ -1501,6 +1503,7 @@ mod tests {
             },
             via: None,
             reliability: Reliability::Unreliable,
+            open: None,
             fact: Fact::Pending,
         };
         let mut item = Planned {
@@ -1524,6 +1527,7 @@ mod tests {
                 },
                 via: Some(via),
                 reliability,
+                open: None,
                 fact,
             };
         }

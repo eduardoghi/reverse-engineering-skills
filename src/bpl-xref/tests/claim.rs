@@ -166,7 +166,7 @@ fn a_competitor_stopped_by_its_flow_work_keeps_the_owner_heuristic() {
         claim,
         OwnerClaim::Heuristic {
             start: Some(va(NEAR)),
-            reason: HeuristicReason::CompetitorBudget {
+            reason: HeuristicReason::UnsettledCompetitor {
                 competitor: va(FAR),
                 cause,
             },
@@ -176,7 +176,7 @@ fn a_competitor_stopped_by_its_flow_work_keeps_the_owner_heuristic() {
     assert_eq!(
         site_claim,
         SiteClaim::Unverified {
-            reason: HeuristicReason::CompetitorBudget {
+            reason: HeuristicReason::UnsettledCompetitor {
                 competitor: va(FAR),
                 cause,
             },
@@ -188,6 +188,99 @@ fn a_competitor_stopped_by_its_flow_work_keeps_the_owner_heuristic() {
         unreachable!()
     };
     assert!(claim.is_verified(), "{claim:?}");
+}
+
+/// A weak start whose `jmp [eax*4+table]` reads a table in the data
+/// section that does not resolve, and a weak start after it that returns.
+/// The flow of the first is partial by the unresolved target, and the jump
+/// could lead into the body of the second, so the claims stay heuristic.
+#[test]
+fn a_competitor_with_an_unresolved_jump_keeps_the_claims_heuristic() {
+    let mut pe = Pe::new();
+    let mut first = vec![0x55, 0x8b, 0xec, 0xff, 0x24, 0x85];
+    first.extend_from_slice(&(va(DATA_RVA + 0x40).0 as u32).to_le_bytes());
+    pe.code(0x1100, &first)
+        .code(0x1110, &[0x55, 0x8b, 0xec, 0x5d, 0xc3]);
+    let data = pe.build();
+    let [(owner, claim, site)] = claims(&data, &[va(0x1113)], None)[..] else {
+        unreachable!()
+    };
+    let Owner::Verified { via } = owner else {
+        panic!("{owner:?}")
+    };
+    assert_eq!(via.flow.start, va(0x1110));
+    let OwnerClaim::Heuristic {
+        start: Some(start),
+        reason:
+            reason @ HeuristicReason::UnsettledCompetitor {
+                competitor,
+                cause: Unsettled::OpenPath { edge: Some(edge) },
+            },
+    } = claim
+    else {
+        panic!("{claim:?}")
+    };
+    assert_eq!((start, competitor), (va(0x1110), va(0x1100)));
+    assert!(bpl_xref::claim::opens(edge), "{edge:?}");
+    assert_eq!(site, SiteClaim::Unverified { reason });
+}
+
+/// An unresolved call returns to the next instruction, so a competitor
+/// whose only unresolved reference is `call eax` is settled, and the owner
+/// after it is verified.
+#[test]
+fn a_competitor_with_an_unresolved_call_is_settled() {
+    let mut pe = Pe::new();
+    pe.code(0x1100, &[0x55, 0x8b, 0xec, 0xff, 0xd0, 0x5d, 0xc3])
+        .code(0x1110, &[0x55, 0x8b, 0xec, 0x5d, 0xc3]);
+    let data = pe.build();
+    let [(owner, claim, site)] = claims(&data, &[va(0x1113)], None)[..] else {
+        unreachable!()
+    };
+    let Owner::Verified { via } = owner else {
+        panic!("{owner:?}")
+    };
+    assert_eq!(claim, OwnerClaim::Verified { via });
+    assert!(
+        matches!(site, SiteClaim::Confirmed { len: 1, .. }),
+        "{site:?}"
+    );
+}
+
+/// A weak start whose flow reaches the address and also runs into an
+/// invalid instruction is not reliable, so the Locator verifies the nearer
+/// start alone. Its flow still reaches the address, so the owner claim
+/// names it as a conflict.
+#[test]
+fn a_broken_competitor_that_covers_the_address_keeps_the_owner_heuristic() {
+    let mut pe = Pe::new();
+    // `je` to invalid bytes, then `jmp` into the body of the second start.
+    pe.code(
+        0x1100,
+        &[0x55, 0x8b, 0xec, 0x74, 0x02, 0xeb, 0x0c, 0x0f, 0x04],
+    )
+    .code(0x1110, &[0x55, 0x8b, 0xec, 0x5d, 0xc3]);
+    let data = pe.build();
+    let [(owner, claim, site)] = claims(&data, &[va(0x1113)], None)[..] else {
+        unreachable!()
+    };
+    let Owner::Verified { via } = owner else {
+        panic!("{owner:?}")
+    };
+    assert_eq!(via.flow.start, va(0x1110));
+    assert_eq!(
+        claim,
+        OwnerClaim::Heuristic {
+            start: Some(va(0x1110)),
+            reason: HeuristicReason::ConflictingCandidates { other: va(0x1100) },
+        }
+    );
+    // Both flows start an instruction there, and the invalid path of the
+    // first one ends without another.
+    assert!(
+        matches!(site, SiteClaim::Confirmed { len: 1, .. }),
+        "{site:?}"
+    );
 }
 
 /// Weak starts every 0x10 bytes from 0x1100 to 0x1140, and a tail
@@ -493,12 +586,6 @@ fn claims_are_order_independent_and_facts_rest_on_flows_that_hold_the_address() 
             }
         }
     }
-    assert!(
-        verified > 1_000 && heuristic > 100,
-        "{verified} {heuristic}"
-    );
-    assert!(
-        confirmed > 1_000 && omitted > 1_000,
-        "{confirmed} {omitted}"
-    );
+    assert!(verified > 500 && heuristic > 100, "{verified} {heuristic}");
+    assert!(confirmed > 500 && omitted > 500, "{confirmed} {omitted}");
 }

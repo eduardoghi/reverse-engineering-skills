@@ -1104,14 +1104,19 @@ an answer of the Locator becomes a fact. `Locator::owner_claims_many` and
 An owner is `Verified` only when the Locator verified it, its flow is
 `Complete` with an `Exact` overlap resolution, and every competing candidate
 was settled without covering the address. The competitors are the other
-examined candidates whose start evidence is at least as strong. A reliable
-competitor that also covers the address makes the claim heuristic with
-`ConflictingCandidates`, since both flows reaching the address prove
-reachability, not which start is the function. A competitor stopped by a
-quota of its own, chosen by the greedy fallback or hit by cache thrash may
-reach the address with more work, so the claim is heuristic with
-`CompetitorBudget`. A competitor stopped by an invalid instruction or a
-structural conflict is settled. When the window of `MAX_CANDIDATES` starts
+examined candidates whose start evidence is at least as strong. A competitor
+that also covers the address makes the claim heuristic with
+`ConflictingCandidates`, whatever the reliability of its flow, since its flow
+reaching the address proves reachability, not which start is the function. A
+competitor is settled only when its flow followed every path it took, so not
+reaching the address excludes it. A quota of its own, the greedy fallback,
+cache thrash, a failure other than an invalid start, or a path left open (an
+unresolved jump with an unknown target, a branch into another instruction or
+a rejected overlap, an unsettled structure, `claim::opens`) leaves it
+unsettled, and the claim is heuristic with `UnsettledCompetitor`. Only a tail
+jump to another function, a far branch, a target outside file-backed code or
+outside the image and an invalid instruction end a path, and an unresolved
+call, which returns to the next instruction, leaves none open. When the window of `MAX_CANDIDATES` starts
 left another start of the section out within the span, the flow of that start
 could reach the address and no cheap check rules it out, so the claim is
 heuristic with `SearchWindow`, whatever the examined candidates say and
