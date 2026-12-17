@@ -483,7 +483,11 @@ discovery order. It is not a subset of the exact result, since in an overlap it
 can keep the higher candidate that the exact resolution rejects. The flow
 becomes partial with the resource that refused the exact resolution and keeps
 its blocks, so a flow whose decoding started is never emptied by a lack of work
-in `finish`. Such a flow can still be refused by the retained quota or
+in `finish`. `Flow::overlap_resolution` is `Greedy` for such a flow and `Exact`
+for every other one, so a consumer reads the fallback from the flow instead of
+inferring it from a partial status and overlap conflicts. The field fits in the
+padding of `Flow`, so the slot that the cache charges per entry is unchanged.
+Such a flow can still be refused by the retained quota or
 `single_flow_bytes` like any other. The 117 units bound the fallback below
 131 072 candidates, which covers `MAX_FLOW_INSTRUCTIONS`. Per candidate it
 makes at most 48 comparisons in its priority queue, 30 steps in the windows of

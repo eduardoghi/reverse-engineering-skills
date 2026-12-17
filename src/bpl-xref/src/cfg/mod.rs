@@ -508,6 +508,20 @@ pub struct JumpTable {
     pub default_rva: u32,
 }
 
+/// How the final overlap resolution of a flow chose its instructions.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+pub enum OverlapResolution {
+    /// The exact resolution chose them, or no candidates overlapped.
+    #[default]
+    Exact,
+    /// The exact resolution ran out of work, and the greedy fallback kept a
+    /// coherent subset of lower addresses first. The subset is free of
+    /// overlaps, but it is not the subset of the exact resolution, so the
+    /// flow is evidence of what it holds and never of what it left out. Such
+    /// a flow is always `Partial`.
+    Greedy,
+}
+
 #[derive(Debug)]
 pub struct Flow {
     pub key: FlowKey,
@@ -528,6 +542,9 @@ pub struct Flow {
     pub on_entries: Vec<OnEntry>,
     pub live_bytes: u64,
     pub metrics: FlowMetrics,
+    /// Whether the instructions come from the exact overlap resolution or
+    /// from its greedy fallback.
+    pub overlap_resolution: OverlapResolution,
 }
 
 /// Upper bound of the comparisons of one binary search over `len` items.
@@ -614,6 +631,7 @@ impl Flow {
             on_entries: Vec::new(),
             live_bytes: 0,
             metrics: FlowMetrics::default(),
+            overlap_resolution: OverlapResolution::Exact,
         }
     }
 }
@@ -645,6 +663,14 @@ mod tests {
             most = most.max(calls.get());
         }
         most
+    }
+
+    /// `OverlapResolution` sits in the padding of `Flow`, so the slot that
+    /// the cache charges per entry did not grow with it.
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn the_overlap_resolution_keeps_the_size_of_a_flow() {
+        assert_eq!(size_of::<super::Flow>(), 344);
     }
 
     #[test]

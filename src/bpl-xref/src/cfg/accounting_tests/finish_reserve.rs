@@ -78,6 +78,9 @@ struct Run {
     losses: [u64; 5],
     /// The result of `coherent`.
     coherent: bool,
+    overlap_resolution: OverlapResolution,
+    /// Successful runs of the greedy fallback during the build.
+    fallbacks: u64,
 }
 
 impl Run {
@@ -127,6 +130,7 @@ fn run_on(
     let mut budget = CfgBudget::new(&mut parent, limits);
     LAST_FINISH.with(|last| last.set(FinishProbe::default()));
     let before = FINISH_LOSSES.with(std::cell::Cell::get);
+    let fallbacks = super::super::build::FALLBACK.with(|meter| meter.get().runs);
     let lease = budget
         .build_flow(
             &prepared.indexes.view,
@@ -147,7 +151,20 @@ fn run_on(
         probe: LAST_FINISH.with(std::cell::Cell::get),
         losses: std::array::from_fn(|kind| after[kind] - before[kind]),
         coherent: coherent(&lease, start),
+        overlap_resolution: lease.overlap_resolution,
+        fallbacks: super::super::build::FALLBACK.with(|meter| meter.get().runs) - fallbacks,
     };
+    // The flow tells whether the greedy fallback chose its instructions,
+    // and such a flow is never complete.
+    assert_eq!(
+        run.overlap_resolution == OverlapResolution::Greedy,
+        run.fallbacks == 1,
+        "{run:?}"
+    );
+    assert!(
+        run.overlap_resolution == OverlapResolution::Exact || run.status != FlowStatus::Complete,
+        "{run:?}"
+    );
     drop(lease);
     assert!(budget.accounting_consistent());
     run
@@ -949,9 +966,12 @@ fn the_fallback_is_coherent_but_not_a_subset_of_the_exact_resolution() {
         fallback.status,
         FlowStatus::Partial(PartialReason::Resource(CfgResource::FlowWork))
     );
+    assert_eq!(ample.overlap_resolution, OverlapResolution::Exact);
+    assert_eq!(fallback.overlap_resolution, OverlapResolution::Greedy);
     // The same happens on real exhaustion, for some flow work below the
     // exact cost and above decoding.
     let mut diverged = 0;
+    let mut fell_back = 0;
     for work in (1_100u64..=1_900).step_by(10) {
         let limits = CfgLimits {
             flow_work: work,
@@ -964,8 +984,13 @@ fn the_fallback_is_coherent_but_not_a_subset_of_the_exact_resolution() {
         if kept == greedy && kept != exact {
             diverged += 1;
         }
+        if r.overlap_resolution == OverlapResolution::Greedy {
+            fell_back += 1;
+        }
     }
     assert!(diverged > 0);
+    // Real exhaustion marks the flow too.
+    assert!(fell_back > 0);
 }
 
 /// A refusal at any payment of the exact resolution in `finish`, by any of
