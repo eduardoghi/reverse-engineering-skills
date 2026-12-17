@@ -1129,6 +1129,38 @@ the instruction at the site. The same window rule applies. Every other site
 stays `Unverified` with its reason, so a candidate that no flow recovers is
 kept and marked rather than dropped or stated.
 
+### Analysis session
+
+`analysis::Analysis` holds what the commands of one image share, the
+exports, imports, classes, code index, reference index, string literal
+catalog, Locator tables, CFG session and flow cache, and builds each part the
+first time a query needs it, at the same charge as building it by hand.
+`Analysis::builds` counts the builds, so a test can show that a query built
+nothing it does not use. The CFG session opens at the first flow query with
+`CfgLimits::for_budget` of what the parent has left, unless the session was
+created with explicit limits, and every flow query of the analysis shares its
+cache through `with_locator`.
+
+`owner_claims` and `site_claims` apply the batch policy of whole-binary
+consumers. The addresses are deduplicated and sorted, then asked in batches
+of `CLAIM_BATCH` (128) in ascending order. The first batch with an address
+that a quota stopped, or that the parent refused as a whole, is the last one
+asked, its answers are kept, and every later address is `NotAnalyzed` with
+that quota, or `NotCode` outside file-backed code. The claims return in the
+order of the input, so they depend on the set of addresses, the budget and
+the batch size, never on order or repetition. `Attribution` counts the claims
+of the distinct addresses (verified owners and confirmed or dropped sites
+count as verified) and keeps the first refusal. `WorkSummary` joins it with
+an `Enumeration`, which tells a complete scan for sites from one that a quota
+stopped, so the stderr summary of a command never reads an interrupted
+enumeration as complete.
+
+The existing commands do not use `Analysis`. `str` locates the function
+around a literal through the nearest structural prologue and the exports
+(`DescribeContext`), which needs neither the code index nor the classes, and
+an `Analysis` answer would come from the Locator instead and change the
+output. The commands that need flows start on the session.
+
 ### Measurements
 
 The probe builds real flows and reports budget and cache counters:
