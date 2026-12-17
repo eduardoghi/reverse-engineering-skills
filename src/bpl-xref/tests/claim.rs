@@ -2,9 +2,11 @@
 
 //! Owner and site claims over real flows of generated images.
 
-use bpl_xref::cfg::{CfgBudget, CfgLimits, CfgResource, FlowCache, FlowStatus};
+use bpl_xref::cfg::{
+    CfgBudget, CfgLimits, CfgResource, FlowCache, FlowOptions, FlowStatus, OverlapResolution,
+};
 use bpl_xref::claim::{HeuristicReason, OwnerClaim, SiteClaim, Unsettled};
-use bpl_xref::locate::{Exhaustion, Locator, LocatorTables, Owner};
+use bpl_xref::locate::{Exhaustion, Locator, LocatorTables, MAX_CANDIDATES, Owner, Strength};
 use bpl_xref::{Budget, ClassIndex, CodeIndex, ExportTable, ImportTable, PeView, Va};
 
 #[path = "support/locate_images.rs"]
@@ -462,8 +464,8 @@ fn a_locator_from_kept_tables_answers_the_same_without_work() {
 }
 
 /// Generated straight-line and branching code with prologues, for property
-/// checks.
-fn generated(state: &mut u64) -> Vec<u8> {
+/// checks, and the offsets of the prologues after a `ret`.
+fn generated(state: &mut u64) -> (Vec<u8>, Vec<u32>) {
     let mut next = || {
         *state = state
             .wrapping_mul(6364136223846793005)
@@ -471,8 +473,9 @@ fn generated(state: &mut u64) -> Vec<u8> {
         (*state >> 33) as u32
     };
     let mut text = Vec::new();
+    let mut prologues = Vec::new();
     while text.len() < 0x180 {
-        match next() % 12 {
+        match next() % 13 {
             0 => text.push(0x90),
             1 => text.extend_from_slice(&[0x8b, 0xc3]),
             2 => text.extend_from_slice(&[0xb8, next() as u8, next() as u8, 0, 0]),
@@ -484,27 +487,65 @@ fn generated(state: &mut u64) -> Vec<u8> {
                 while text.len() % 4 != 3 {
                     text.push(0x90);
                 }
-                text.extend_from_slice(&[0xc3, 0x55, 0x8b, 0xec]);
+                text.push(0xc3);
+                prologues.push(text.len() as u32);
+                text.extend_from_slice(&[0x55, 0x8b, 0xec]);
             }
             8 => text.extend_from_slice(&[0x66, 0x89, 0x45, next() as u8]),
+            // `jmp eax`, a path that no flow can follow.
+            9 if next() % 4 == 0 => text.extend_from_slice(&[0xff, 0xe0]),
+            // `call eax`, which returns.
+            10 => text.extend_from_slice(&[0xff, 0xd0]),
             _ => text.push(0x50 + (next() % 8) as u8),
         }
     }
     text.push(0xc3);
-    text
+    (text, prologues)
 }
 
-/// Claims of a batch equal the claims of single queries in any order, and
-/// every verified owner, confirmed site and dropped site has a complete,
-/// exact flow that holds the address.
+/// Whether the flow of `start` holds `address`, in a block or in table data.
+fn flow_holds(
+    cache: &mut FlowCache,
+    budget: &mut CfgBudget<'_>,
+    parts: (&PeView<'_>, &CodeIndex<'_>, &ImportTable<'_>),
+    start: Va,
+    address: Va,
+) -> bool {
+    let (view, index, imports) = parts;
+    let flow = cache
+        .get(view, index, imports, start, FlowOptions::LOCATE, budget)
+        .unwrap();
+    let rva = view.va_to_rva(address).unwrap();
+    flow.block_at(rva).is_some()
+        || flow
+            .data_ranges
+            .iter()
+            .any(|range| rva.0.wrapping_sub(range.start_rva) < range.len)
+}
+
+/// Claims of a batch equal the claims of single queries in any order. Every
+/// verified owner, confirmed site and dropped site has a complete, exact
+/// flow that holds the address. Against every start of the section within
+/// the span, not only the window of the Locator, no other start at least as
+/// strong as a verified owner holds its address, and a fact never has more
+/// starts before it than the window examines. Some images export a part of
+/// their prologues and some run with a flow work that stops the longer
+/// flows, so conflicts, unsettled competitors and the window all occur.
 #[test]
 fn claims_are_order_independent_and_facts_rest_on_flows_that_hold_the_address() {
     let mut state = 0xc1a1_5eedu64;
     let (mut verified, mut confirmed, mut omitted, mut heuristic) = (0, 0, 0, 0);
-    for _ in 0..60 {
-        let text = generated(&mut state);
+    let (mut conflicts, mut unsettled, mut windows) = (0, 0, 0);
+    let span = u64::from(FlowOptions::LOCATE.max_span);
+    for image in 0..90 {
+        let (text, prologues) = generated(&mut state);
         let mut pe = Pe::new();
         pe.code(TEXT_RVA + 0x100, &text);
+        if image % 3 != 0 {
+            for (number, &offset) in prologues.iter().enumerate().step_by(2) {
+                pe.export(&format!("@Unit@F{number}$qqrv"), TEXT_RVA + 0x100 + offset);
+            }
+        }
         let data = pe.build();
         let mut parent = Budget::default();
         let view = PeView::parse(&data, &mut parent).unwrap();
@@ -517,7 +558,10 @@ fn claims_are_order_independent_and_facts_rest_on_flows_that_hold_the_address() 
         let vas: Vec<Va> = (0..text.len() as u32)
             .map(|offset| va(TEXT_RVA + 0x100 + offset))
             .collect();
-        let limits = CfgLimits::for_budget(&Budget::default(), TEXT_RAW as u64);
+        let mut limits = CfgLimits::for_budget(&Budget::default(), TEXT_RAW as u64);
+        if image % 5 == 4 {
+            limits.flow_work = 3_000;
+        }
         let batch = |vas: &[Va]| {
             let mut parent = Budget::default();
             let mut budget = CfgBudget::new(&mut parent, limits);
@@ -543,43 +587,65 @@ fn claims_are_order_independent_and_facts_rest_on_flows_that_hold_the_address() 
         let mut parent = Budget::default();
         let mut budget = CfgBudget::new(&mut parent, limits);
         let mut cache = FlowCache::new();
-        let mut holds = |via: bpl_xref::locate::Via, address: Va| {
-            let flow = cache
-                .get(
-                    &view,
-                    &index,
-                    &imports,
-                    via.flow.start,
-                    via.flow.options,
-                    &mut budget,
-                )
-                .unwrap();
-            assert_eq!(flow.status, FlowStatus::Complete);
-            assert_eq!(flow.overlap_resolution, via.overlap_resolution);
-            let rva = view.va_to_rva(address).unwrap();
-            flow.block_at(rva).is_some()
-                || flow
-                    .data_ranges
-                    .iter()
-                    .any(|range| rva.0.wrapping_sub(range.start_rva) < range.len)
+        let parts = (&view, &index, &imports);
+        // The starts within the span before an address, all in the one
+        // section.
+        let before = |address: Va| {
+            index
+                .starts()
+                .iter()
+                .filter(move |start| start.va <= address && address.0 - start.va.0 < span)
+        };
+        let mut fact = |via: bpl_xref::locate::Via, address: Va| {
+            assert_eq!(via.status, FlowStatus::Complete);
+            assert_eq!(via.overlap_resolution, OverlapResolution::Exact);
+            assert!(before(address).count() <= MAX_CANDIDATES);
+            flow_holds(&mut cache, &mut budget, parts, via.flow.start, address)
         };
         for (at, &address) in vas.iter().enumerate() {
             match owners[at] {
                 OwnerClaim::Verified { via } => {
                     verified += 1;
-                    assert!(holds(via, address));
+                    assert!(fact(via, address));
+                    let strength = Strength::of(via.evidence);
+                    let rivals: Vec<Va> = before(address)
+                        .filter(|start| {
+                            start.va != via.flow.start && Strength::of(start.evidence) >= strength
+                        })
+                        .map(|start| start.va)
+                        .collect();
+                    let mut parent = Budget::default();
+                    let mut wide = CfgBudget::new(
+                        &mut parent,
+                        CfgLimits::for_budget(&Budget::default(), TEXT_RAW as u64),
+                    );
+                    let mut fresh = FlowCache::new();
+                    for rival in rivals {
+                        assert!(
+                            !flow_holds(&mut fresh, &mut wide, parts, rival, address),
+                            "{rival:?} also holds {address:?}"
+                        );
+                    }
                 }
-                OwnerClaim::Heuristic { .. } => heuristic += 1,
+                OwnerClaim::Heuristic { reason, .. } => {
+                    heuristic += 1;
+                    match reason {
+                        HeuristicReason::ConflictingCandidates { .. } => conflicts += 1,
+                        HeuristicReason::UnsettledCompetitor { .. } => unsettled += 1,
+                        HeuristicReason::SearchWindow { .. } => windows += 1,
+                        _ => {}
+                    }
+                }
                 other => panic!("{other:?}"),
             }
             match sites[at] {
                 SiteClaim::Confirmed { via, .. } => {
                     confirmed += 1;
-                    assert!(holds(via, address));
+                    assert!(fact(via, address));
                 }
                 SiteClaim::InsideInstruction { via, .. } | SiteClaim::InsideData { via, .. } => {
                     omitted += 1;
-                    assert!(holds(via, address));
+                    assert!(fact(via, address));
                 }
                 SiteClaim::Unverified { .. } => {}
                 other => panic!("{other:?}"),
@@ -588,4 +654,8 @@ fn claims_are_order_independent_and_facts_rest_on_flows_that_hold_the_address() 
     }
     assert!(verified > 500 && heuristic > 100, "{verified} {heuristic}");
     assert!(confirmed > 500 && omitted > 500, "{confirmed} {omitted}");
+    assert!(
+        conflicts > 50 && unsettled > 50 && windows > 50,
+        "{conflicts} {unsettled} {windows}"
+    );
 }
