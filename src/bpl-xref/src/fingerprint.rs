@@ -25,8 +25,8 @@ use std::io;
 
 use crate::analysis::{Analysis, AnalysisError, FlowRefusal, FlowTables};
 use crate::cfg::{
-    CfgBudget, CfgError, CfgResource, DataRange, Flow, FlowFailure, FlowStatus, PartialReason,
-    RedecodeKind, Visit,
+    CallKind, CallRef, CfgBudget, CfgError, CfgResource, DataRange, Flow, FlowFailure, FlowStatus,
+    PartialReason, RedecodeKind, Visit,
 };
 use crate::claim::{FlowDoubt, Weakness};
 use crate::sha256::Sha256;
@@ -43,6 +43,8 @@ pub const DOMAIN: &str = "bpl-xref fingerprint v2";
 const PROLOGUE: &[u8] = &[0x55, 0x8b, 0xec];
 /// Rendering one instruction and scanning its operands.
 const LINE_WORK: u64 = 16;
+/// Reading one call of a flow or one stub for the unnamed callees.
+const CALL_WORK: u64 = 1;
 /// Hashing, per this many bytes of text.
 const HASH_BYTES_PER_WORK: u64 = 16;
 /// Bytes of the table that `bytes HEX` shows.
@@ -168,13 +170,11 @@ struct Scratch {
     literal: String,
 }
 
-/// What one pass does with the canonical lines.
+/// What the hashing pass does with the canonical lines.
 struct Sink<'m, 'v> {
     /// The depth of the function is above 0, so unnamed calls and byte
     /// tables are replaced.
     substitute: bool,
-    /// Only the unnamed callees are collected, nothing is hashed.
-    collect: Option<&'m mut Vec<Va>>,
     /// Tokens of the unnamed callees, by address.
     tokens: &'m [(Va, Token)],
     hasher: Sha256,
@@ -459,14 +459,12 @@ impl<'a> Fingerprinter<'a> {
             });
         }
         let mut callees = Vec::new();
-        let sink = Sink {
-            substitute: true,
-            collect: Some(&mut callees),
-            tokens: &[],
-            hasher: Sha256::new(),
-            visit: None,
-        };
-        let (cause, _) = self.pass(analysis, start, sink)?;
+        let exports = self.exports.as_deref().unwrap_or_default();
+        let scratch = &mut self.scratch;
+        let cause = analysis.with_exact_flow(start, |tables, verdict, cfg| match verdict {
+            Ok(flow) => collect(tables, exports, flow, cfg, scratch, start, &mut callees),
+            Err(refusal) => refusal_cause(refusal).map(Some),
+        })??;
         // Each callee once, in the order of its first call.
         let mut seen = HashSet::new();
         callees.retain(|&callee| seen.insert(callee));
@@ -550,7 +548,6 @@ impl<'a> Fingerprinter<'a> {
         hasher.update(DOMAIN.as_bytes());
         let sink = Sink {
             substitute: key.depth > 0,
-            collect: None,
             tokens,
             hasher,
             visit,
@@ -565,7 +562,7 @@ impl<'a> Fingerprinter<'a> {
         })
     }
 
-    /// One pass over the instructions of the function at `start`.
+    /// The hashing pass over the instructions of the function at `start`.
     fn pass(
         &mut self,
         analysis: &mut Analysis<'a, '_>,
@@ -692,6 +689,116 @@ fn walk<'a>(
         Ok(()) => Ok(None),
         Err(Stop::Refused(cause)) => Ok(Some(cause)),
         Err(Stop::Fatal(error)) => Err(error),
+    }
+}
+
+/// Collects into `callees` the unnamed callees of the function at `start`,
+/// whose flow `flow` is exact, in the address order of their calls. The
+/// calls of the flow and the stubs of its frames are those that
+/// [`walk`] renders, so the rule of [`callee`] gives the same callees
+/// without decoding the blocks again.
+fn collect<'a>(
+    tables: &FlowTables<'_, 'a>,
+    exports: &[(Rva, usize, &'a [u8])],
+    flow: &Flow,
+    cfg: &mut CfgBudget<'_>,
+    scratch: &mut Scratch,
+    start: Va,
+    callees: &mut Vec<Va>,
+) -> Result<Option<Cause>, AnalysisError> {
+    let image = tables.image;
+    match read_flow(image, flow, cfg, scratch) {
+        Ok(()) => {}
+        Err(Stop::Refused(cause)) => return Ok(Some(cause)),
+        Err(Stop::Fatal(error)) => return Err(error),
+    }
+    let names = Names {
+        image,
+        exports,
+        imports: tables.imports,
+        base: image.image_base().0,
+        end: image.image_base().0 + u64::from(image.declared_image_size()),
+        low: start.0,
+        high: flow_end(image, flow, &scratch.stubs),
+    };
+    let Scratch { stubs, literal, .. } = scratch;
+    let budget = cfg.parent_mut();
+    let mut result = Ok(());
+    let mut next_stub = 0usize;
+    for call in &flow.calls {
+        let site = names.base + u64::from(call.site_rva);
+        while let Some(stub) = stubs.get(next_stub)
+            && stub.address.0 < site
+        {
+            result = collect_call(&names, near_call(stub), literal, budget, callees);
+            if result.is_err() {
+                break;
+            }
+            next_stub += 1;
+        }
+        if result.is_err() {
+            break;
+        }
+        let target = direct_target(call).map(|rva| names.base + u64::from(rva));
+        result = collect_call(&names, target, literal, budget, callees);
+        if result.is_err() {
+            break;
+        }
+    }
+    if result.is_ok() {
+        for stub in &stubs[next_stub..] {
+            result = collect_call(&names, near_call(stub), literal, budget, callees);
+            if result.is_err() {
+                break;
+            }
+        }
+    }
+    stubs.clear();
+    match result {
+        Ok(()) => Ok(None),
+        Err(Stop::Refused(cause)) => Ok(Some(cause)),
+        Err(Stop::Fatal(error)) => Err(error),
+    }
+}
+
+/// The target of a call of a flow when it is a direct near call. The CFG
+/// knows the target of an indirect call only when it reads an import slot,
+/// and then classifies it as an import, which a direct call never is.
+fn direct_target(call: &CallRef) -> Option<u32> {
+    call.target().filter(|_| {
+        !matches!(
+            call.kind,
+            CallKind::ImportUnambiguous | CallKind::ImportAmbiguous
+        )
+    })
+}
+
+/// Adds `target`, the target of a direct near call, to `callees` when it is
+/// an unnamed callee.
+fn collect_call(
+    names: &Names<'_, '_>,
+    target: Option<u64>,
+    literal: &mut String,
+    budget: &mut Budget,
+    callees: &mut Vec<Va>,
+) -> Result<(), Stop> {
+    budget.work(CALL_WORK)?;
+    if let Some(value) = target
+        && callee(names, value, literal, budget)?
+    {
+        budget.push(callees, Va(value))?;
+    }
+    Ok(())
+}
+
+/// The target of `instruction` when it is a direct near call, the only call
+/// that depth replaces.
+fn near_call(instruction: &Instruction) -> Option<u64> {
+    match instruction.operands().first().map(|operand| operand.kind) {
+        Some(OperandKind::NearBranch { target, .. }) if instruction.mnemonic == Mnemonic::Call => {
+            Some(u64::from(target))
+        }
+        _ => None,
     }
 }
 
@@ -871,8 +978,7 @@ fn emit_flow<'i>(
     result
 }
 
-/// Replaces the values of one instruction and gives its line to `sink`, or
-/// only collects its unnamed callee when the sink collects.
+/// Replaces the values of one instruction and gives its line to `sink`.
 fn canonical(
     names: &Names<'_, '_>,
     scratch: &mut Scratch,
@@ -881,21 +987,7 @@ fn canonical(
     sink: &mut Sink<'_, '_>,
 ) -> Result<(), Stop> {
     budget.work(LINE_WORK)?;
-    // The target of a direct near call, the only call that depth replaces.
-    let call = match instruction.operands().first().map(|operand| operand.kind) {
-        Some(OperandKind::NearBranch { target, .. }) if instruction.mnemonic == Mnemonic::Call => {
-            Some(u64::from(target))
-        }
-        _ => None,
-    };
-    if let Some(callees) = sink.collect.as_deref_mut() {
-        if let Some(value) = call
-            && callee(names, value, &mut scratch.literal, budget)?
-        {
-            budget.push(callees, Va(value))?;
-        }
-        return Ok(());
-    }
+    let call = near_call(instruction);
     let Scratch {
         rendered,
         line,

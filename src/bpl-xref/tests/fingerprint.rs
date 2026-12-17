@@ -697,6 +697,37 @@ fn the_work_grows_with_the_functions_reached_not_with_the_paths() {
     assert!(large < 3 * small, "{small} {large}");
 }
 
+#[test]
+fn depth_decodes_each_function_once() {
+    // 0 calls 1 to 5, each of them calls 5 more, and those call 125 leaves.
+    let calls: Vec<Vec<usize>> = (0..156)
+        .map(|f| match f {
+            0 => (1..=5).collect(),
+            1..31 => (0..5).map(|k| 6 + (f - 1) * 5 + k).collect(),
+            _ => Vec::new(),
+        })
+        .collect();
+    let graph = Graph {
+        calls,
+        broken: vec![false; 156],
+    };
+    let file = graph.image();
+    // The prologue, one call per edge and `pop ebp; ret`.
+    let instructions = |f: usize| 4 + graph.calls[f].len() as u64;
+    for (depth, reached) in [(0u32, 1usize), (1, 6), (2, 31), (3, 156)] {
+        let mut budget = budget();
+        let image = PeView::parse(&file, &mut budget).unwrap();
+        let mut analysis = Analysis::new(&image, &mut budget);
+        let result = Fingerprinter::new(depth)
+            .fingerprint(&mut analysis, Va(va(Graph::rva(0))))
+            .unwrap();
+        assert!(matches!(result, Fingerprint::Digest(_)), "{result:?}");
+        let (stats, _) = analysis.session_stats().unwrap();
+        let once: u64 = (0..reached).map(instructions).sum();
+        assert_eq!(stats.redecoded_instructions, once, "depth {depth}");
+    }
+}
+
 fn oracle_digest(lines: &[String]) -> [u8; 32] {
     let mut text = DOMAIN.to_owned();
     for line in lines {
