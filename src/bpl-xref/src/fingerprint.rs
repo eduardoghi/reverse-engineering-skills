@@ -181,13 +181,18 @@ struct Sink<'m, 'v> {
     visit: Option<LineVisitor<'v>>,
 }
 
-/// One frame of the evaluation at depth above 0.
+/// One frame of the evaluation at depth above 0. Its callees are those of
+/// the summary of `key.start`.
 struct Frame {
     key: Key,
-    callees: Vec<Va>,
     next: usize,
     tokens: Vec<(Va, Token)>,
 }
+
+/// One frame on the stack and its start in the chain. Each open frame
+/// charges twice as much, which bounds the capacity of the two vectors,
+/// since doubling never takes it above twice their longest length.
+const FRAME_BYTES: u64 = (size_of::<Frame>() + size_of::<Va>()) as u64;
 
 enum Opened {
     Done(Outcome),
@@ -316,47 +321,57 @@ impl<'a> Fingerprinter<'a> {
         let mut delivered: Option<(Va, Outcome)> = None;
         loop {
             let top = stack.last_mut().expect("a frame is open");
+            let mut failed = None;
             if let Some((callee, outcome)) = delivered.take() {
                 match outcome {
                     Ok(digest) => top.tokens.push((callee, Token::Digest(digest))),
                     Err(partial) => {
-                        let partial = Partial {
+                        failed = Some(Partial {
                             callee: Some(partial.callee.unwrap_or(callee)),
                             cause: partial.cause,
-                        };
-                        let frame = stack.pop().expect("a frame is open");
-                        let start = chain.pop().expect("a frame is in the chain");
-                        self.remember(analysis, frame.key, Err(partial))?;
-                        if stack.is_empty() {
-                            return Ok(Err(partial));
-                        }
-                        delivered = Some((start, Err(partial)));
-                        continue;
+                        });
                     }
                 }
             }
-            if top.next < top.callees.len() {
-                let callee = top.callees[top.next];
+            let callees = &self.summaries[&top.key.start].callees;
+            if failed.is_none() && top.next < callees.len() {
+                let callee = callees[top.next];
                 top.next += 1;
-                if let Some(position) = chain.iter().position(|&start| start == callee) {
-                    top.tokens.push((callee, Token::Recursion(position as u32)));
-                    continue;
-                }
-                let depth = top.key.depth - 1;
-                match self.open(analysis, callee, depth, &chain, false)? {
-                    Opened::Done(outcome) => delivered = Some((callee, outcome)),
-                    Opened::Frame(frame) => {
-                        chain.push(callee);
-                        stack.push(frame);
+                // The scan of the chain for a recursion.
+                match analysis.budget().work(chain.len() as u64 + 1) {
+                    Ok(()) => {
+                        if let Some(position) = chain.iter().position(|&start| start == callee) {
+                            top.tokens.push((callee, Token::Recursion(position as u32)));
+                            continue;
+                        }
+                        let depth = top.key.depth - 1;
+                        match self.open(analysis, callee, depth, &chain, false)? {
+                            Opened::Done(outcome) => delivered = Some((callee, outcome)),
+                            Opened::Frame(frame) => {
+                                chain.push(callee);
+                                stack.push(frame);
+                            }
+                        }
+                        continue;
+                    }
+                    Err(error) => {
+                        failed = Some(Partial {
+                            callee: None,
+                            cause: budget_cause(&error)?,
+                        });
                     }
                 }
-                continue;
             }
             let mut frame = stack.pop().expect("a frame is open");
             let start = chain.pop().expect("a frame is in the chain");
-            frame.tokens.sort_unstable_by_key(|&(callee, _)| callee);
-            let visit = if stack.is_empty() { visit.take() } else { None };
-            let outcome = self.final_pass(analysis, &frame.key, &frame.tokens, visit)?;
+            let outcome = match failed {
+                Some(partial) => Err(partial),
+                None => {
+                    frame.tokens.sort_unstable_by_key(|&(callee, _)| callee);
+                    let visit = if stack.is_empty() { visit.take() } else { None };
+                    self.final_pass(analysis, &frame.key, &frame.tokens, visit)?
+                }
+            };
             self.remember(analysis, frame.key, outcome)?;
             if stack.is_empty() {
                 return Ok(outcome);
@@ -375,6 +390,12 @@ impl<'a> Fingerprinter<'a> {
         chain: &[Va],
         forced: bool,
     ) -> Result<Opened, AnalysisError> {
+        let refused = |cause| {
+            Ok(Opened::Done(Err(Partial {
+                callee: None,
+                cause,
+            })))
+        };
         if depth == 0 {
             let key = Key {
                 start,
@@ -388,33 +409,31 @@ impl<'a> Fingerprinter<'a> {
             self.remember(analysis, key, outcome)?;
             return Ok(Opened::Done(outcome));
         }
-        let summary = match self.summary(analysis, start)? {
-            Ok(summary) => summary,
-            Err(cause) => {
-                return Ok(Opened::Done(Err(Partial {
-                    callee: None,
-                    cause,
-                })));
+        if let Err(cause) = self.summary(analysis, start)? {
+            return refused(cause);
+        }
+        let mut ancestors = Vec::new();
+        if !chain.is_empty() {
+            if let Err(cause) = self.reach(analysis, start, depth)? {
+                return refused(cause);
             }
-        };
-        let ancestors = if chain.is_empty() {
-            Vec::new()
-        } else {
-            match self.reach(analysis, start, depth)? {
-                Ok(reach) => chain
+            let reach = &self.reach[&(start, depth)];
+            // One search of the reach set per ancestor, and the vector.
+            let charged = analysis
+                .budget()
+                .work((chain.len() as u64).saturating_mul(crate::cfg::search_work(reach.len())))
+                .and_then(|()| analysis.budget().allocate(&mut ancestors, chain.len()));
+            if let Err(error) = charged {
+                return refused(budget_cause(&error)?);
+            }
+            ancestors.extend(
+                chain
                     .iter()
                     .enumerate()
                     .filter(|(_, ancestor)| reach.binary_search(ancestor).is_ok())
-                    .map(|(position, &ancestor)| (position as u32, ancestor))
-                    .collect(),
-                Err(cause) => {
-                    return Ok(Opened::Done(Err(Partial {
-                        callee: None,
-                        cause,
-                    })));
-                }
-            }
-        };
+                    .map(|(position, &ancestor)| (position as u32, ancestor)),
+            );
+        }
         let key = Key {
             start,
             depth,
@@ -423,11 +442,19 @@ impl<'a> Fingerprinter<'a> {
         if !forced && let Some(&outcome) = self.memo.get(&key) {
             return Ok(Opened::Done(outcome));
         }
+        let mut tokens = Vec::new();
+        let callees = self.summaries[&start].callees.len();
+        let charged = analysis
+            .budget()
+            .reserve(2 * FRAME_BYTES)
+            .and_then(|()| analysis.budget().allocate(&mut tokens, callees));
+        if let Err(error) = charged {
+            return refused(budget_cause(&error)?);
+        }
         Ok(Opened::Frame(Frame {
             key,
-            callees: summary,
             next: 0,
-            tokens: Vec::new(),
+            tokens,
         }))
     }
 
@@ -446,17 +473,15 @@ impl<'a> Fingerprinter<'a> {
         Ok(())
     }
 
-    /// The unnamed callees of `start`, or why its flow gives none.
+    /// Builds the summary of `start`, its unnamed callees, or tells why its
+    /// flow gives none. The callees stay in `summaries`.
     fn summary(
         &mut self,
         analysis: &mut Analysis<'a, '_>,
         start: Va,
-    ) -> Result<Result<Vec<Va>, Cause>, AnalysisError> {
+    ) -> Result<Result<(), Cause>, AnalysisError> {
         if let Some(summary) = self.summaries.get(&start) {
-            return Ok(match summary.cause {
-                Some(cause) => Err(cause),
-                None => Ok(summary.callees.clone()),
-            });
+            return Ok(summary.cause.map_or(Ok(()), Err));
         }
         let mut callees = Vec::new();
         let exports = self.exports.as_deref().unwrap_or_default();
@@ -478,25 +503,22 @@ impl<'a> Fingerprinter<'a> {
             cause,
             callees: if cause.is_some() { Vec::new() } else { callees },
         };
-        let answer = match summary.cause {
-            Some(cause) => Err(cause),
-            None => Ok(summary.callees.clone()),
-        };
         self.summaries.insert(start, summary);
-        Ok(answer)
+        Ok(cause.map_or(Ok(()), Err))
     }
 
-    /// `R(start, depth)`, the functions reachable from `start` in at most
-    /// `depth` unnamed calls, sorted. A function without an exact flow adds
-    /// no callees, since no expansion examines its calls.
+    /// Builds `R(start, depth)`, the functions reachable from `start` in at
+    /// most `depth` unnamed calls, sorted and kept in `reach`. A function
+    /// without an exact flow adds no callees, since no expansion examines
+    /// its calls.
     fn reach(
         &mut self,
         analysis: &mut Analysis<'a, '_>,
         start: Va,
         depth: u32,
-    ) -> Result<Result<Vec<Va>, Cause>, AnalysisError> {
-        if let Some(reach) = self.reach.get(&(start, depth)) {
-            return Ok(Ok(reach.clone()));
+    ) -> Result<Result<(), Cause>, AnalysisError> {
+        if self.reach.contains_key(&(start, depth)) {
+            return Ok(Ok(()));
         }
         let mut seen: HashSet<Va> = HashSet::new();
         let mut found: Vec<Va> = Vec::new();
@@ -504,15 +526,16 @@ impl<'a> Fingerprinter<'a> {
         for _ in 0..depth {
             let mut next = Vec::new();
             for &function in &level {
-                let callees = match self.summary(analysis, function)? {
-                    Ok(callees) => callees,
+                match self.summary(analysis, function)? {
+                    Ok(()) => {}
                     Err(cause @ (Cause::Budget(_) | Cause::Limit(_))) => return Ok(Err(cause)),
                     Err(Cause::Flow(_)) => continue,
-                };
+                }
+                let callees = &self.summaries[&function].callees;
                 if let Err(error) = analysis.budget().work(1 + callees.len() as u64) {
                     return Ok(Err(budget_cause(&error)?));
                 }
-                for callee in callees {
+                for &callee in callees {
                     if seen.insert(callee) {
                         found.push(callee);
                         next.push(callee);
@@ -532,8 +555,8 @@ impl<'a> Fingerprinter<'a> {
             return Ok(Err(budget_cause(&error)?));
         }
         found.sort_unstable();
-        self.reach.insert((start, depth), found.clone());
-        Ok(Ok(found))
+        self.reach.insert((start, depth), found);
+        Ok(Ok(()))
     }
 
     /// The hashing pass of `key`, with the tokens of its callees.

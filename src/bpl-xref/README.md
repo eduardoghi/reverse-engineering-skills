@@ -1315,7 +1315,11 @@ the positions of those ancestors, and the answer does not depend on the order
 of the queries. The evaluation uses an explicit stack. Its work grows with the
 distinct functions and keys reached, not with the paths, and the parent pays
 for the summaries, the reach sets and the memo, about 100 bytes per entry plus
-8 to 24 per address it keeps.
+8 to 24 per address it keeps, and for each open frame, its stack entry and
+the tokens of its callees. The scan of the chain for a recursion and the
+search of the ancestors in a reach set are charged by the length of the
+chain before they run. The summary of a function reads the calls that its
+flow keeps, so every function is decoded once, by the hashing pass.
 
 ### Measurements
 

@@ -7,7 +7,7 @@
 use std::collections::BTreeMap;
 
 use bpl_xref::analysis::Analysis;
-use bpl_xref::cfg::CfgLimits;
+use bpl_xref::cfg::{CfgLimits, CfgResource};
 use bpl_xref::fingerprint::{self, Cause, Fingerprint, Fingerprinter, Partial};
 use bpl_xref::{Budget, Limits, PeView, Va};
 
@@ -655,6 +655,65 @@ fn a_long_chain_needs_no_native_recursion() {
         .join()
         .unwrap();
     assert!(matches!(results[0], Fingerprint::Digest(_)));
+}
+
+#[test]
+fn a_parent_refusal_inside_a_deep_chain_never_gives_a_digest() {
+    // 0 calls 1 calls 2 ... and the last calls 0 and 1, so every frame scans
+    // a long chain and every key has ancestors.
+    let count = 48;
+    let graph = Graph {
+        calls: (0..count)
+            .map(|f| {
+                if f + 1 < count {
+                    vec![f + 1]
+                } else {
+                    vec![0, 1]
+                }
+            })
+            .collect(),
+        broken: vec![false; count],
+    };
+    let file = graph.image();
+    let depth = count as u32;
+    let run = |memory: u64, work: u64| {
+        let mut budget = budget();
+        let image = PeView::parse(&file, &mut budget).unwrap();
+        let mut parent = Budget::new(Limits {
+            memory_bytes: memory,
+            work,
+            ..Limits::default()
+        });
+        let mut analysis = Analysis::new(&image, &mut parent);
+        let result = Fingerprinter::new(depth).fingerprint(&mut analysis, Va(va(Graph::rva(0))));
+        (result, analysis.budget().used())
+    };
+    let (full, used) = run(256 << 20, 512 << 20);
+    let full = digest(full.unwrap());
+    let (mut works, mut memories) = (0, 0);
+    let limits = (0..=200).flat_map(|step| {
+        [
+            (256 << 20, used.work * step / 200),
+            (used.memory_bytes * step / 200, 512 << 20),
+        ]
+    });
+    for (memory, work) in limits {
+        match run(memory, work).0 {
+            Ok(Fingerprint::Digest(digest)) => assert_eq!(digest, full),
+            Ok(Fingerprint::Partial(Partial {
+                cause: Cause::Budget(resource),
+                ..
+            })) => match resource {
+                CfgResource::ParentWork => works += 1,
+                CfgResource::ParentMemory => memories += 1,
+                _ => {}
+            },
+            Ok(other) => panic!("{memory} {work}: {other:?}"),
+            Err(_) => {}
+        }
+    }
+    // Both counters refuse inside the evaluation.
+    assert!(works > 10 && memories > 10, "{works} {memories}");
 }
 
 /// Parent work of one query of the first function of a lattice of `layers`
