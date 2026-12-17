@@ -728,3 +728,194 @@ fn a_far_jump_that_no_exact_flow_starts_is_not_presented_as_code() {
         "{text}"
     );
 }
+
+#[test]
+fn addresses_outside_code_name_their_place() {
+    let mut pe = Pe::new();
+    // ff 24 85 in the data section and eb in the headers may start a jump.
+    pe.data[0x10..0x13].copy_from_slice(&[0xff, 0x24, 0x85]);
+    let mut data = pe.build();
+    data[0x300] = 0xeb;
+    assert_eq!(
+        printed(&data, &[0x4010, 0x4020, 0x300], None),
+        "404010: in section .data\n\
+         404020: no jump at 0x00404020\n\
+         400300: in the PE headers\n"
+    );
+}
+
+#[test]
+fn a_bound_of_one_and_a_jae_bound_give_their_maps() {
+    // cmp eax, 0; ja, so one entry.
+    let mut pe = Pe::new();
+    pe.export("One", 0x1100);
+    pe.code(
+        0x1100,
+        &[0x55, 0x8b, 0xec, 0x8b, 0x45, 0x08, 0x83, 0xf8, 0x00],
+    );
+    short(&mut pe, 0x1109, 0x77, 0x1170);
+    table_jump(&mut pe, 0x110b, 0x85, 0x1140);
+    table(&mut pe, 0x1140, &[0x1150]);
+    returns(&mut pe, &[0x1150, 0x1170]);
+    // cmp eax, 3; jae, so three entries.
+    pe.export("Above", 0x1200);
+    pe.code(
+        0x1200,
+        &[0x55, 0x8b, 0xec, 0x8b, 0x45, 0x08, 0x83, 0xf8, 0x03],
+    );
+    short(&mut pe, 0x1209, 0x73, 0x1270);
+    table_jump(&mut pe, 0x120b, 0x85, 0x1240);
+    table(&mut pe, 0x1240, &[0x1250, 0x1260, 0x1250]);
+    returns(&mut pe, &[0x1250, 0x1260, 0x1270]);
+    assert_eq!(
+        printed(&pe.build(), &[0x110b, 0x120b], None),
+        "0x0040110b case on eax (0..0), jump table 0x00401140\n\
+         \x20   0 -> 0x00401150\n\
+         \x20   above 0 -> 0x00401170 (default)\n\
+         0x0040120b case on eax (0..2), jump table 0x00401240\n\
+         \x20   0, 2 -> 0x00401250\n\
+         \x20   1 -> 0x00401260\n\
+         \x20   above 2 -> 0x00401270 (default)\n"
+    );
+}
+
+#[test]
+fn sub_and_dec_after_the_load_are_listed_without_labels() {
+    for (steps, listed) in [
+        (&[0x83, 0xe8, 0x05][..], "sub eax, 5"),
+        (&[0x48, 0x83, 0xc0, 0x02][..], "dec eax; add eax, 2"),
+        (
+            &[0x83, 0xc0, 0x02, 0x83, 0xe8, 0x01][..],
+            "add eax, 2; sub eax, 1",
+        ),
+    ] {
+        let (pe, site) = exported(steps);
+        let text = printed(&pe.build(), &[site], None);
+        assert!(
+            text.contains(&format!("\n    selector after {listed}\n")),
+            "{text}"
+        );
+        assert!(!text.contains("labels"), "{text}");
+        assert!(!text.contains("evidence"), "{text}");
+    }
+}
+
+#[test]
+fn a_target_before_the_start_is_outside_the_flow_span() {
+    // Dispatch at 0x1100, whose table sends 1 to code at 0x1050, before it.
+    let (mut pe, site) = exported(&[]);
+    table(&mut pe, 0x1140, &[0x1150, 0x1050, 0x1150]);
+    returns(&mut pe, &[0x1050]);
+    let data = pe.build();
+    let text = printed(&data, &[site], None);
+    assert!(
+        text.contains("\n    1 -> 0x00401050 (outside the flow span)\n"),
+        "{text}"
+    );
+    let [CaseOutcome::Map(map)] = &outcomes(&data, &[va(site)])[..] else {
+        panic!("no map {text}");
+    };
+    assert_eq!(
+        map.slots
+            .iter()
+            .map(|slot| slot.outside_span)
+            .collect::<Vec<_>>(),
+        vec![false, true, false]
+    );
+}
+
+/// A small generator of the property test, independent of the image.
+struct Xorshift(u64);
+
+impl Xorshift {
+    fn next(&mut self, below: u32) -> u32 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 % u64::from(below)) as u32
+    }
+}
+
+#[test]
+fn generated_maps_match_what_their_code_was_written_to_do() {
+    // Each case writes a function with a random bound, a random step after
+    // the load (none, add or sub) and a random table over four targets, and
+    // the expected text is spelled from those choices alone.
+    let mut random = Xorshift(0x9e37_79b9_7f4a_7c15);
+    for _ in 0..64 {
+        let bound = 1 + random.next(12);
+        let step = random.next(3);
+        let immediate = 1 + random.next(0x7e);
+        let mut pe = Pe::new();
+        pe.export("Generated", 0x1100);
+        // push ebp; mov ebp, esp; movzx eax, byte [ebp+8]
+        pe.code(0x1100, &[0x55, 0x8b, 0xec, 0x0f, 0xb6, 0x45, 0x08]);
+        let (steps, listed, offset): (Vec<u8>, Option<String>, Option<i64>) = match step {
+            0 => (vec![], None, None),
+            1 => (
+                vec![0x83, 0xc0, immediate as u8],
+                Some(format!("add eax, 0x{immediate:x}")),
+                Some(i64::from(immediate)),
+            ),
+            _ => (
+                vec![0x83, 0xe8, immediate as u8],
+                Some(format!("sub eax, 0x{immediate:x}")),
+                None,
+            ),
+        };
+        pe.code(0x1107, &steps);
+        let cmp = 0x1107 + steps.len() as u32;
+        pe.code(cmp, &[0x83, 0xf8, (bound - 1) as u8]);
+        short(&mut pe, cmp + 3, 0x77, 0x1170);
+        let site = cmp + 5;
+        table_jump(&mut pe, site, 0x85, 0x1200);
+        let targets = [0x1180u32, 0x1190, 0x11a0, 0x11b0];
+        let chosen: Vec<u32> = (0..bound)
+            .map(|_| targets[random.next(4) as usize])
+            .collect();
+        table(&mut pe, 0x1200, &chosen);
+        returns(&mut pe, &targets);
+        returns(&mut pe, &[0x1170]);
+        let mut expected = format!(
+            "0x{:08x} case on eax (0..{}), jump table 0x00401200\n",
+            va(site).0,
+            bound - 1
+        );
+        let small = |value: u32| value < 10;
+        if let Some(listed) = &listed {
+            // The renderer writes small immediates in decimal.
+            let listed = match step {
+                1 | 2 if small(immediate) => {
+                    listed.replace(&format!("0x{immediate:x}"), &immediate.to_string())
+                }
+                _ => listed.clone(),
+            };
+            expected += &format!("    selector after {listed}\n");
+        }
+        if let Some(offset) = offset {
+            expected += &format!("    labels derived as slot - {offset}, slot in parentheses\n");
+        }
+        let mut order: Vec<u32> = Vec::new();
+        for &target in &chosen {
+            if !order.contains(&target) {
+                order.push(target);
+            }
+        }
+        for target in order {
+            let values: Vec<String> = (0..bound)
+                .filter(|&value| chosen[value as usize] == target)
+                .map(|value| match offset {
+                    Some(offset) => format!("{} ({value})", i64::from(value) - offset),
+                    None => value.to_string(),
+                })
+                .collect();
+            expected += &format!(
+                "    {} -> 0x{:08x}\n",
+                values.join(", "),
+                BASE as u32 + target
+            );
+        }
+        expected += &format!("    above {} -> 0x00401170 (default)\n", bound - 1);
+        assert_eq!(printed(&pe.build(), &[site], None), expected);
+    }
+}
