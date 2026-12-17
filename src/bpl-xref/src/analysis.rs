@@ -24,12 +24,18 @@
 //! about owners or instructions ([`Analysis::place`],
 //! [`Analysis::exports_around`], [`Analysis::symbols_at`],
 //! [`Analysis::call_target_name`]), never the raw answers of the Locator, so
-//! every consumer goes through the policy of [`crate::claim`].
+//! every consumer goes through the policy of [`crate::claim`]. A consumer of
+//! whole flows reads a flow only through `Analysis::with_exact_flow`, which
+//! lends it once [`crate::claim::flow_doubt`] finds it exact.
 
 use std::fmt;
 
-use crate::cfg::{CacheStats, CfgBudget, CfgError, CfgLimits, CfgResource, CfgStats, FlowCache};
-use crate::claim::{AddressClaim, ClaimQuery, Link, OperandClaim, OwnerClaim, SiteAxis, SiteLevel};
+use crate::cfg::{
+    CacheStats, CfgBudget, CfgError, CfgLimits, CfgResource, CfgStats, Flow, FlowCache, FlowOptions,
+};
+use crate::claim::{
+    self, AddressClaim, ClaimQuery, FlowDoubt, Link, OperandClaim, OwnerClaim, SiteAxis, SiteLevel,
+};
 pub use crate::claim::{BranchSite, OperandSite};
 use crate::code_index::CodeIndex;
 use crate::locate::{Exhaustion, ExportNeighbors, Locator, LocatorTables, Place, Symbol};
@@ -108,12 +114,23 @@ impl Funds<'_> {
     }
 }
 
-/// The tables that [`Analysis::with_flows`] lends with the flows.
+/// The tables that [`Analysis::with_tables`] and
+/// [`Analysis::with_exact_flow`] lend.
 pub(crate) struct FlowTables<'s, 'a> {
     pub image: &'a PeView<'a>,
     pub exports: &'s ExportTable<'a>,
     pub imports: &'s ImportTable<'a>,
     pub index: &'s CodeIndex<'a>,
+}
+
+/// Why [`Analysis::with_exact_flow`] lends no flow.
+pub(crate) enum FlowRefusal {
+    /// A quota refused the construction of the flow.
+    Exhausted(CfgResource),
+    /// The flow does not prove its own instructions.
+    Doubt(FlowDoubt),
+    /// The parent budget refused the work of the verdict.
+    Parent(Error),
 }
 
 /// Shared indexes and flow session of one image, built on demand.
@@ -341,15 +358,37 @@ impl<'a, 'p> Analysis<'a, 'p> {
         Ok(query(&locator, cache, cfg))
     }
 
-    /// Runs `query` with the code index, the symbol tables, the flow cache
-    /// and the CFG session, building what is missing first. It does not build
-    /// the Locator tables, and it shares the cache and the session of the
-    /// claims, so a consumer of whole flows, such as `fingerprint`, reads the
-    /// same `FlowOptions::LOCATE` flows.
-    pub(crate) fn with_flows<R>(
+    /// Runs `query` with the code index, the symbol tables and the parent
+    /// budget inside the CFG session, building what is missing first. It
+    /// lends no flow and does not build the Locator tables.
+    pub(crate) fn with_tables<R>(
         &mut self,
-        query: impl FnOnce(&FlowTables<'_, 'a>, &mut FlowCache, &mut CfgBudget<'p>) -> R,
+        query: impl FnOnce(&FlowTables<'_, 'a>, &mut Budget) -> R,
     ) -> Result<R, Error> {
+        self.ensure_code_index()?;
+        self.ensure_session();
+        let Funds::Session { cfg, .. } = &mut self.funds else {
+            unreachable!("the session was just opened")
+        };
+        let tables = FlowTables {
+            image: self.image,
+            exports: self.exports.as_ref().unwrap(),
+            imports: self.imports.as_ref().unwrap(),
+            index: self.code_index.as_ref().unwrap(),
+        };
+        Ok(query(&tables, cfg.parent_mut()))
+    }
+
+    /// Runs `query` with the `FlowOptions::LOCATE` flow of `start` once
+    /// [`claim::flow_doubt`] finds it exact, or with why it does not, so a
+    /// consumer of whole flows, such as `fingerprint`, never reads a flow
+    /// that the claims would not trust. The flow comes from the cache and the
+    /// session of the claims. A flow error other than a quota is returned.
+    pub(crate) fn with_exact_flow<R>(
+        &mut self,
+        start: Va,
+        query: impl FnOnce(&FlowTables<'_, 'a>, Result<&Flow, FlowRefusal>, &mut CfgBudget<'p>) -> R,
+    ) -> Result<R, AnalysisError> {
         self.ensure_code_index()?;
         self.ensure_session();
         let Funds::Session { cache, cfg } = &mut self.funds else {
@@ -361,7 +400,27 @@ impl<'a, 'p> Analysis<'a, 'p> {
             imports: self.imports.as_ref().unwrap(),
             index: self.code_index.as_ref().unwrap(),
         };
-        Ok(query(&tables, cache, cfg))
+        let built = cache.get(
+            tables.image,
+            tables.index,
+            tables.imports,
+            start,
+            FlowOptions::LOCATE,
+            cfg,
+        );
+        let verdict = match built {
+            // The verdict reads every unresolved reference once.
+            Ok(flow) => match cfg.parent_mut().work(flow.unresolved.len() as u64 + 1) {
+                Err(error) => Err(FlowRefusal::Parent(error)),
+                Ok(()) => match claim::flow_doubt(flow) {
+                    Some(doubt) => Err(FlowRefusal::Doubt(doubt)),
+                    None => Ok(flow),
+                },
+            },
+            Err(CfgError::Exhausted(resource)) => Err(FlowRefusal::Exhausted(resource)),
+            Err(error) => return Err(AnalysisError::Flow(error)),
+        };
+        Ok(query(&tables, verdict, cfg))
     }
 
     /// The Locator over the prepared indexes, borrowing only them.

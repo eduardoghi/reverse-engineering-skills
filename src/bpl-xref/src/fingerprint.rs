@@ -23,12 +23,12 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::io;
 
-use crate::analysis::{Analysis, AnalysisError, FlowTables};
+use crate::analysis::{Analysis, AnalysisError, FlowRefusal, FlowTables};
 use crate::cfg::{
-    CfgBudget, CfgError, CfgResource, DataRange, Flow, FlowCache, FlowFailure, FlowOptions,
-    FlowStatus, PartialReason, RedecodeKind, Visit,
+    CfgBudget, CfgError, CfgResource, DataRange, Flow, FlowFailure, FlowStatus, PartialReason,
+    RedecodeKind, Visit,
 };
-use crate::claim::{self, FlowDoubt, Weakness};
+use crate::claim::{FlowDoubt, Weakness};
 use crate::sha256::Sha256;
 use crate::strings::{self, LiteralSpan};
 use crate::symbols::ImportTarget;
@@ -272,8 +272,8 @@ impl<'a> Fingerprinter<'a> {
 
     fn ensure_exports(&mut self, analysis: &mut Analysis<'a, '_>) -> Result<(), AnalysisError> {
         if self.exports.is_none() {
-            let built = analysis.with_flows(|tables, _, cfg| {
-                strings::export_names_by_rva(tables.exports, cfg.parent_mut())
+            let built = analysis.with_tables(|tables, budget| {
+                strings::export_names_by_rva(tables.exports, budget)
             })??;
             self.exports = Some(built);
         }
@@ -574,8 +574,9 @@ impl<'a> Fingerprinter<'a> {
     ) -> Result<(Option<Cause>, Sha256), AnalysisError> {
         let exports = self.exports.as_deref().unwrap_or_default();
         let scratch = &mut self.scratch;
-        let cause = analysis.with_flows(|tables, cache, cfg| {
-            walk(tables, exports, cache, cfg, scratch, start, &mut sink)
+        let cause = analysis.with_exact_flow(start, |tables, verdict, cfg| match verdict {
+            Ok(flow) => walk(tables, exports, flow, cfg, scratch, start, &mut sink),
+            Err(refusal) => refusal_cause(refusal).map(Some),
         })??;
         Ok((cause, sink.hasher))
     }
@@ -646,37 +647,29 @@ fn push(buffer: &mut String, text: &str, budget: &mut Budget) -> Result<(), Erro
     Ok(())
 }
 
-/// The canonical lines of one function, given to `sink`.
+/// Why a function whose flow was refused has no digest.
+fn refusal_cause(refusal: FlowRefusal) -> Result<Cause, AnalysisError> {
+    match refusal {
+        FlowRefusal::Exhausted(resource) | FlowRefusal::Doubt(FlowDoubt::Budget(resource)) => {
+            Ok(Cause::Budget(resource))
+        }
+        FlowRefusal::Doubt(FlowDoubt::Weak(weakness)) => Ok(Cause::Flow(weakness)),
+        FlowRefusal::Parent(error) => budget_cause(&error),
+    }
+}
+
+/// The canonical lines of the function at `start`, whose flow `flow` is
+/// exact, given to `sink`.
 fn walk<'a>(
     tables: &FlowTables<'_, 'a>,
     exports: &[(Rva, usize, &'a [u8])],
-    cache: &mut FlowCache,
+    flow: &Flow,
     cfg: &mut CfgBudget<'_>,
     scratch: &mut Scratch,
     start: Va,
     sink: &mut Sink<'_, '_>,
 ) -> Result<Option<Cause>, AnalysisError> {
     let image = tables.image;
-    let flow = match cache.get(
-        image,
-        tables.index,
-        tables.imports,
-        start,
-        FlowOptions::LOCATE,
-        cfg,
-    ) {
-        Ok(flow) => flow,
-        Err(CfgError::Exhausted(resource)) => return Ok(Some(Cause::Budget(resource))),
-        Err(error) => return Err(AnalysisError::Flow(error)),
-    };
-    if let Err(error) = cfg.parent_mut().work(flow.unresolved.len() as u64 + 1) {
-        return Ok(Some(budget_cause(&error)?));
-    }
-    match claim::flow_doubt(flow) {
-        Some(FlowDoubt::Budget(resource)) => return Ok(Some(Cause::Budget(resource))),
-        Some(FlowDoubt::Weak(weakness)) => return Ok(Some(Cause::Flow(weakness))),
-        None => {}
-    }
     match read_flow(image, flow, cfg, scratch) {
         Ok(()) => {}
         Err(Stop::Refused(cause)) => return Ok(Some(cause)),
@@ -1280,8 +1273,8 @@ fn export_address(analysis: &mut Analysis<'_, '_>, name: &str) -> Result<Option<
         return Ok(None);
     };
     let image = analysis.image();
-    let target = analysis.with_flows(|tables, _, cfg| {
-        let found = tables.exports.by_name(&bytes, cfg.parent_mut())?;
+    let target = analysis.with_tables(|tables, budget| {
+        let found = tables.exports.by_name(&bytes, budget)?;
         Ok::<_, Error>(found.and_then(|export| tables.exports.by_ordinal(export.ordinal)))
     })??;
     Ok(match target {
