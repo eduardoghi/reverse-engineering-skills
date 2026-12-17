@@ -461,12 +461,48 @@ bytes and lost nothing. The retained quota and `single_flow_bytes` still refuse 
 on purpose, as described below.
 
 Work cannot be given back once charged, so the work reserve is only kept out of
-the CFG quotas and out of the parent's remaining work until `finish` starts. It
-covers the linear part of `finish`. Overlap resolution grows with candidates
-times conflicts, which no amount per instruction bounds, so a flow of
-overlapping candidates can decode within its work and still be emptied by
-`FlowWork` or `SessionWork` in `finish`. A refused increase of either reserve
-stops decoding before the instruction that needed it.
+the CFG quotas and out of the parent's remaining work until the overlap
+resolution of `finish` ends. Every increase of it is checked against what is
+left of the session, the flow and the parent, and a refused increase of either
+reserve stops decoding before the instruction that needed it. The reserve holds
+96 units per decoded instruction for the linear part of `finish`, which
+includes finding the overlaps and the first pass of the resolution. From the
+first time two decoded candidates overlap, it also holds 117 units per
+candidate and once more for a greedy fallback, more past 131 071 candidates as
+described below. The rest of the exact resolution only uses the work above the
+reserve.
+
+When the exact resolution of `finish` is refused by `FlowWork`, `SessionWork`
+or `ParentWork`, its arrays are released, and the fallback, paid by its share
+of the reserve, runs from the decoded set on arrays of its own. It takes the
+candidates by lowest address from the entry, keeps one unless a kept candidate
+overlaps it, and follows only the successors of kept candidates, without
+structural successors or data ranges. The kept set has no overlap, keeps the
+entry, reaches every kept candidate from it and does not depend on the
+discovery order. It is not a subset of the exact result, since in an overlap it
+can keep the higher candidate that the exact resolution rejects. The flow
+becomes partial with the resource that refused the exact resolution and keeps
+its blocks, so a flow whose decoding started is never emptied by a lack of work
+in `finish`. Such a flow can still be refused by the retained quota or
+`single_flow_bytes` like any other. The 117 units bound the fallback below
+131 072 candidates, which covers `MAX_FLOW_INSTRUCTIONS`. Per candidate it
+makes at most 48 comparisons in its priority queue, 30 steps in the windows of
+14 candidates on each side, 18 in the binary search of a branch target and 14
+more for its arrays, marks and map operations. A map insertion or removal
+counts as one unit, as elsewhere in the CFG work. The tests count each of these
+operations, and below 131 072 candidates the shapes they build need at most 55
+per candidate. A flow built with a larger `max_instructions` holds 4 units more
+per candidate for each bit of its candidate count above 17, for the three
+comparisons of a deeper queue level and the one of a longer search, so 121
+units from 131 072 candidates and 125 from 262 144. Decoding holds and the
+fallback is charged the same function of the candidate count, and the increase
+at a power of two is checked against the quotas like any other.
+
+The share of the fallback is a cost in capacity. With the default limits, a
+flow with one overlap at its start keeps the exact result up to about 30 400
+candidates and ends in the fallback up to 31 300, where decoding stops and the
+fallback keeps that prefix. The tests fix these limits. Without the share, the
+same flow made of `nop` instructions decoded about 55 500 candidates.
 Leader and block collections, edge capacity, reachability arrays and in-place
 normalization are charged before the operation. Normalization compacts blocks,
 edges and calls without changing the ordered block index until all reachability
@@ -639,6 +675,26 @@ for at most 16 repair rounds. Blocks, edges, calls and unresolved references are
 derived only from the kept instructions, and every reference starts at a kept
 instruction inside a kept block. The result does not depend on discovery order
 when no quota stops construction.
+
+Resolution first runs the classic loop, which recomputes reachability over
+every candidate after each conflict, while its paid work stays within the fixed
+cost of a decremental algorithm. That cost covers building the adjacency of the
+candidates, a spanning tree that prefers paths through candidates that cannot
+lose a conflict, one sweep and one repair round, and is linear in candidates,
+structural successors and data ranges up to a binary search per edge. A flow
+with no conflict, or with few, therefore pays exactly what the loop pays. Past
+that cost the loop stops and the decremental algorithm runs from the start. It
+settles the conflicts in the same order with the same rule and the same repair
+rounds, and its result is the same set. When a rejection detaches part of the
+tree, the detached candidates hang again from a reachable predecessor chosen by
+a hash of its address, or are lost, and every operation of it is charged before
+it runs. Its cost is linear on the overlap shapes measured, real and synthetic,
+but it has no proven worst case. Addresses chosen against the hash make every
+rejection move the same detached part, and the tests build such a case. The
+work of a resolution is therefore the work of the loop when the loop ends within
+the fixed cost, and otherwise that cost plus the work of the decremental
+algorithm, with no bound relative to the loop. The quotas, not the algorithm,
+bound what one flow can spend.
 
 A branch to a kept instruction boundary splits the block, and blocks are never
 emitted with overlapping ranges. Blocks end at branch targets, after conditional

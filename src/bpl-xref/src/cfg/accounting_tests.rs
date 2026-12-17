@@ -336,6 +336,24 @@ fn every_construction_event_is_covered_by_the_charge() {
     assert!(super::build::GROWTHS.with(std::cell::Cell::get) > growths);
 }
 
+/// The same builds with the tree algorithm from the start of every overlap
+/// resolution. It reserves its own arrays when it starts, and each of its
+/// allocations stays within the charge.
+#[test]
+fn every_tree_resolution_event_is_covered_by_the_charge() {
+    warm_up();
+    super::build::take_meter();
+    for case in cases() {
+        for options in all_options() {
+            let report = super::build::with_ceiling(Some(0), || probe_builds(&case, options));
+            assert_covered(&format!("{} {options:?}", case.name), report);
+        }
+    }
+    let meter = super::build::take_meter();
+    assert!(meter.switches > 0, "{meter:?}");
+    assert!(meter.touched <= meter.paid, "{meter:?}");
+}
+
 /// Exported functions of increasing size with branches over one `nop`, more
 /// than the cache holds. Every fifth one also branches into an immediate, so
 /// its flow is partial and stays in the scratch slot.
@@ -585,6 +603,52 @@ fn finish_draws_on_the_held_bytes_without_a_second_charge() {
     budget.release_temp(1300, FaultSite::Unit);
     assert_eq!(budget.live_bytes(), 0);
     assert_eq!(budget.reusable_bytes(), 1300);
+    assert!(budget.accounting_consistent());
+}
+
+/// A larger work reserve must fit what is left of the session, the flow and
+/// the parent. A refused increase leaves the work and the held bytes as they
+/// were, and a reserve that does not grow is not checked.
+#[test]
+fn a_work_reserve_increase_must_fit_every_remaining_quota() {
+    let limits = CfgLimits {
+        session_work: 1_000,
+        flow_work: 800,
+        ..CfgLimits::default()
+    };
+    let refused = |budget: &mut CfgBudget<'_>, work: u64, resource: CfgResource| {
+        let (reserve, temp) = (budget.reserved_work(), budget.temp_bytes());
+        let stop = budget.set_finish_reserve(work, temp + 64).unwrap_err();
+        assert_eq!(stop.resource(), resource);
+        assert_eq!(budget.reserved_work(), reserve);
+        assert_eq!(budget.temp_bytes(), temp);
+    };
+    let mut parent = Budget::default();
+    let mut budget = CfgBudget::new(&mut parent, limits);
+    refused(&mut budget, 801, CfgResource::FlowWork);
+    refused(&mut budget, 1_001, CfgResource::SessionWork);
+    budget.set_finish_reserve(800, 64).unwrap();
+    assert_eq!(budget.reserved_work(), 800);
+    // Work charged above the reserve leaves less room for a larger one.
+    budget.reset_flow_work();
+    budget.set_finish_reserve(300, 64).unwrap();
+    budget.charge_reserved_work(400).unwrap();
+    refused(&mut budget, 401, CfgResource::FlowWork);
+    budget.set_finish_reserve(400, 64).unwrap();
+    // A reserve that does not grow is accepted even if the quotas could no
+    // longer pay a larger one.
+    budget.set_finish_reserve(400, 0).unwrap();
+    budget.set_finish_reserve(10, 0).unwrap();
+    assert!(budget.accounting_consistent());
+    drop(budget);
+
+    let mut parent = Budget::new(crate::Limits {
+        work: 500,
+        ..crate::Limits::default()
+    });
+    let mut budget = CfgBudget::new(&mut parent, limits);
+    refused(&mut budget, 501, CfgResource::ParentWork);
+    budget.set_finish_reserve(500, 0).unwrap();
     assert!(budget.accounting_consistent());
 }
 

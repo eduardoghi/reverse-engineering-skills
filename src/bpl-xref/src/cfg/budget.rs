@@ -369,6 +369,15 @@ pub(crate) struct FinishProbe {
     /// Real heap peak above the heap when the check started.
     pub real_peak: i64,
     pub armed: bool,
+    /// Work reserve when the check started.
+    pub work_reserve: u64,
+    /// Work left in the session, the flow and the parent then, the smallest.
+    pub work_room: u64,
+    /// Construction work that `finish` charged on the reserve, everything
+    /// but the work charged above it.
+    pub linear_work: u64,
+    /// Work that `finish` charged above the reserve.
+    pub above_work: u64,
 }
 
 #[cfg(test)]
@@ -671,9 +680,12 @@ impl<'a> CfgBudget<'a> {
     /// edges needs, so `finish` can always run after decoding stops on a
     /// quota. The bytes are charged now, as temporary memory held for
     /// `finish`. Work cannot be given back once charged, so it is only kept
-    /// out of the quotas and of the parent's remaining work. A refused
-    /// increase leaves both reserves unchanged.
+    /// out of the quotas and of the parent's remaining work. A larger work
+    /// reserve must fit what is left of the session, the flow and the parent,
+    /// so that `finish` always has it. A refused increase leaves both
+    /// reserves unchanged.
     pub(crate) fn set_finish_reserve(&mut self, work: u64, temp: u64) -> Result<(), CfgStop> {
+        self.check_work_reserve(work)?;
         let held = self.shared.borrow().held_temp;
         if temp > held {
             self.reserve_temp(temp - held)?;
@@ -686,13 +698,39 @@ impl<'a> CfgBudget<'a> {
         Ok(())
     }
 
-    /// Starts `finish`. The work reserve returns to the quotas, and the held
-    /// bytes serve the temporary reservations of `finish` without a second
-    /// charge.
+    /// Refuses a work reserve above the current one that exceeds what is
+    /// left of the session, the flow or the parent, in the precedence of
+    /// `check_work`.
+    fn check_work_reserve(&self, work: u64) -> Result<(), CfgStop> {
+        let shared = self.shared.borrow();
+        if work <= shared.reserved_work {
+            return Ok(());
+        }
+        if work > self.limits.session_work.saturating_sub(shared.session_work) {
+            return Err(CfgStop::Resource(CfgResource::SessionWork));
+        }
+        if work > self.limits.flow_work.saturating_sub(shared.flow_work) {
+            return Err(CfgStop::Resource(CfgResource::FlowWork));
+        }
+        if self.parent.remaining_work() < work {
+            return Err(CfgStop::Resource(CfgResource::ParentWork));
+        }
+        Ok(())
+    }
+
+    /// Starts `finish`. The held bytes serve the temporary reservations of
+    /// `finish` without a second charge. The work reserve stays aside until
+    /// `release_work_reserve`, so that work charged with
+    /// `charge_reserved_work` before it cannot take it.
     pub(crate) fn begin_finish(&mut self) {
         let mut shared = self.shared.borrow_mut();
-        shared.reserved_work = 0;
         shared.finishing = true;
+    }
+
+    /// Returns the work reserve to the quotas, for the stages of `finish`
+    /// that it was kept for.
+    pub(crate) fn release_work_reserve(&mut self) {
+        self.shared.borrow_mut().reserved_work = 0;
     }
 
     /// Starts the check of one `finish` built by `Builder::finish`, once the
@@ -701,15 +739,29 @@ impl<'a> CfgBudget<'a> {
     /// flow could lack memory with nothing left to charge.
     #[cfg(test)]
     pub(crate) fn arm_finish_probe(&self, decoded: usize) {
-        let held = self.shared.borrow().held_temp;
+        let shared = self.shared.borrow();
+        let held = shared.held_temp;
+        let work_room = (self.limits.session_work.saturating_sub(shared.session_work))
+            .min(self.limits.flow_work.saturating_sub(shared.flow_work))
+            .min(self.parent.remaining_work());
+        // Every increase of the reserve was checked against the quotas.
+        assert!(
+            shared.reserved_work <= work_room,
+            "finish starts with a work reserve of {} and {} left",
+            shared.reserved_work,
+            work_room
+        );
         FINISH_PROBE.with(|probe| {
             probe.set(FinishProbe {
                 held,
                 decoded,
                 armed: true,
+                work_reserve: shared.reserved_work,
+                work_room,
                 ..FinishProbe::default()
             });
         });
+        drop(shared);
         crate::test_alloc::finish_begin();
     }
 
@@ -725,8 +777,12 @@ impl<'a> CfgBudget<'a> {
         });
     }
 
-    /// Whether `finish` runs, for the tests of its vector growth.
     #[cfg(test)]
+    pub(crate) fn reserved_work(&self) -> u64 {
+        self.shared.borrow().reserved_work
+    }
+
+    /// Whether `finish` runs.
     pub(crate) fn finishing(&self) -> bool {
         self.shared.borrow().finishing
     }
@@ -747,11 +803,19 @@ impl<'a> CfgBudget<'a> {
                     probe.peak_net,
                     probe.held
                 );
+                // The fallback and the linear stages fit the work reserve.
+                assert!(
+                    probe.linear_work <= probe.work_reserve || std::thread::panicking(),
+                    "finish charged {} units on a reserve of {}",
+                    probe.linear_work,
+                    probe.work_reserve
+                );
             }
         }
         let held = {
             let mut shared = self.shared.borrow_mut();
             shared.finishing = false;
+            shared.reserved_work = 0;
             std::mem::take(&mut shared.held_temp)
         };
         if held > 0 {
@@ -912,6 +976,8 @@ impl<'a> CfgBudget<'a> {
     /// Charges construction work before `finish`, keeping the finish reserve
     /// aside in the CFG quotas and in the parent.
     pub(crate) fn charge_reserved_work(&mut self, units: u64) -> Result<(), CfgStop> {
+        #[cfg(test)]
+        let finishing = self.shared.borrow().finishing;
         {
             let shared = self.shared.borrow();
             let reserve = shared.reserved_work;
@@ -921,7 +987,23 @@ impl<'a> CfgBudget<'a> {
             }
         }
         self.parent.work(units).map_err(CfgStop::Budget)?;
+        #[cfg(test)]
+        if finishing {
+            Self::note_finish_work(0, units);
+        }
         self.record_work(units, WorkKind::Construction)
+    }
+
+    #[cfg(test)]
+    fn note_finish_work(linear: u64, above: u64) {
+        FINISH_PROBE.with(|cell| {
+            let mut probe = cell.get();
+            if probe.armed {
+                probe.linear_work += linear;
+                probe.above_work += above;
+                cell.set(probe);
+            }
+        });
     }
 
     pub(crate) fn record_redecoded(&mut self, instructions: u64) {
@@ -936,6 +1018,10 @@ impl<'a> CfgBudget<'a> {
         {
             let shared = self.shared.borrow();
             self.check_work(&shared, units, kind, 0)?;
+            #[cfg(test)]
+            if shared.finishing && kind == WorkKind::Construction {
+                Self::note_finish_work(units, 0);
+            }
         }
         self.parent.work(units).map_err(CfgStop::Budget)?;
         self.record_work(units, kind)

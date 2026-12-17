@@ -23,6 +23,9 @@ use crate::x86::{
 use crate::{PeView, Rva, Va};
 
 mod exceptions;
+mod overlap;
+#[cfg(test)]
+pub(crate) use overlap::{take_meter, with_ceiling};
 mod rounds;
 mod rtl;
 mod tables;
@@ -231,10 +234,6 @@ const FLOW_TREE_BYTES: u64 = btree_node_bytes::<u32, Decoded>()
     + 2 * btree_node_bytes::<u32, ()>();
 /// Root of the leader tree of `finish`.
 const LEADER_TREE_BYTES: u64 = btree_node_bytes::<u32, ()>();
-/// Index arrays of overlap resolution (key, record, three flags, cover and
-/// stack).
-const RESOLVE_TEMP_PER_CANDIDATE: u64 =
-    (3 * size_of::<u32>() + size_of::<Decoded>() + 3 * size_of::<bool>()) as u64;
 
 /// Asked by `finish` when the transfer of a flow of the given status and size
 /// to the retained pool is refused. It may evict cached flows and returns
@@ -260,6 +259,9 @@ struct Builder<'a, 'b, 'c> {
     temp_bytes: u64,
     finish_work: u64,
     finish_temp: u64,
+    /// Two decoded candidates overlap, so `finish_work` holds
+    /// `fallback_work` of the candidates.
+    overlap_seen: bool,
     /// Structures of the settled recovery state.
     structures: StructureState,
     /// Finish work and bytes kept aside for the structures of the current state.
@@ -380,6 +382,7 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
             temp_bytes: 0,
             finish_work: 0,
             finish_temp: 0,
+            overlap_seen: false,
             structures: StructureState::default(),
             structure_finish: (0, 0),
             unsettled: false,
@@ -586,6 +589,16 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
         }
     }
 
+    /// Whether the instruction of `len` bytes at `pc` overlaps a decoded
+    /// candidate. An instruction has at most 15 bytes, so only candidates
+    /// that start up to 14 bytes before `pc` or inside it can overlap it.
+    fn overlaps_decoded(&self, pc: u32, len: u32) -> bool {
+        let end = pc.saturating_add(len);
+        self.decoded
+            .range(pc.saturating_sub(rounds::MAX_INSTRUCTION_BYTES - 1)..end)
+            .any(|(&start, decoded)| start != pc && decoded.end(start) > pc)
+    }
+
     /// Exploration. Every candidate is decoded on its own. A failed decode
     /// ends only its own path, and a quota stop ends exploration.
     fn decode(&mut self, decoder: &mut Decoder<'_>, kind: WorkKind) {
@@ -610,20 +623,35 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
                 self.stop_with(PartialReason::Resource(CfgResource::SingleFlow));
                 return;
             }
-            let previous = (self.finish_work, self.finish_temp);
+            let previous = (self.finish_work, self.finish_temp, self.overlap_seen);
             let per_flow = if self.decoded.is_empty() {
                 FINISH_TEMP_PER_FLOW
             } else {
                 0
             };
-            self.finish_work = self.finish_work.saturating_add(FINISH_WORK_PER_INSTRUCTION);
+            // The share per candidate grows with the bits of the count, so
+            // the increase is the whole difference.
+            let candidates = self.decoded.len();
+            let overlapping = if self.overlap_seen {
+                fallback_work(candidates + 1).saturating_sub(fallback_work(candidates))
+            } else {
+                0
+            };
+            self.finish_work = self
+                .finish_work
+                .saturating_add(FINISH_WORK_PER_INSTRUCTION)
+                .saturating_add(overlapping);
             self.finish_temp = self
                 .finish_temp
                 .saturating_add(FINISH_TEMP_PER_INSTRUCTION)
                 .saturating_add(per_flow);
             // Restoring a smaller reserve only releases bytes.
             let restore = |builder: &mut Self| {
-                (builder.finish_work, builder.finish_temp) = previous;
+                (
+                    builder.finish_work,
+                    builder.finish_temp,
+                    builder.overlap_seen,
+                ) = previous;
                 let restored = builder.sync_finish_reserve();
                 debug_assert!(restored.is_ok());
             };
@@ -670,6 +698,20 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
                 restore(self);
                 self.mark_failed(pc, Failure::Crosses);
                 continue;
+            }
+            // The first overlap keeps aside its share for every candidate,
+            // this one included, and once more per flow. The increase is
+            // checked against what is left of the quotas.
+            if !self.overlap_seen && self.overlaps_decoded(pc, len) {
+                self.overlap_seen = true;
+                self.finish_work = self
+                    .finish_work
+                    .saturating_add(fallback_work(self.decoded.len() + 1));
+                if let Err(stop) = self.sync_finish_reserve() {
+                    restore(self);
+                    self.stop(stop);
+                    return;
+                }
             }
             // The identity of a call target, or of the stub after a `ret`,
             // is read before the record.
@@ -728,7 +770,7 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
             // them are reachable when nothing is rejected.
             return Ok(());
         }
-        let bytes = (count as u64).saturating_mul(RESOLVE_TEMP_PER_CANDIDATE);
+        let bytes = overlap::temp_bytes(count as u64, 0);
         self.temp_reserve(bytes)?;
         let result = self.resolve_with_arrays(count);
         self.temp_release(bytes);
@@ -738,84 +780,21 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
     fn resolve_with_arrays(&mut self, count: usize) -> Result<(), CfgStop> {
         let keys: Vec<u32> = self.decoded.keys().copied().collect();
         let records: Vec<Decoded> = self.decoded.values().copied().collect();
-        let graph = CandidateGraph {
+        let input = overlap::Input {
             keys: &keys,
             records: &records,
             end_rva: self.end_rva,
             start: keys.binary_search(&self.start_rva).ok(),
             structural: &[],
+            ranges: &[],
         };
         let mut excluded = vec![false; count];
         let mut reach = vec![false; count];
-        let mut probe = vec![false; count];
-        let mut cover = vec![0u32; count];
-        let mut stack: Vec<u32> = Vec::with_capacity(count);
-        let mut repairs = 0u32;
-        loop {
-            self.budget
-                .charge_work(count as u64 * RESOLVE_WORK, WorkKind::Construction)?;
-            graph.reach(&excluded, &mut reach, &mut stack);
-            // First reachable candidate that starts inside a lower reachable
-            // candidate, and the lower candidate that covers it.
-            let mut max_end = 0u32;
-            let mut coverer = 0usize;
-            let mut conflict = None;
-            for index in 0..count {
-                if !reach[index] {
-                    continue;
-                }
-                if keys[index] < max_end {
-                    conflict = Some((coverer, index));
-                    break;
-                }
-                let end = records[index].end(keys[index]);
-                if end > max_end {
-                    max_end = end;
-                    coverer = index;
-                }
-            }
-            if let Some((lower, higher)) = conflict {
-                // The lower start wins only if it stays reachable without the
-                // higher one. A lower candidate reached only through the
-                // higher one cannot invalidate its own predecessor, so it is
-                // the one rejected. This keeps resolution from oscillating.
-                self.budget
-                    .charge_work(count as u64 * RESOLVE_WORK, WorkKind::Construction)?;
-                excluded[higher] = true;
-                graph.reach(&excluded, &mut probe, &mut stack);
-                if !probe[lower] {
-                    excluded[higher] = false;
-                    excluded[lower] = true;
-                }
-                continue;
-            }
-            if repairs >= MAX_REPAIR_ROUNDS {
-                break;
-            }
-            let mut running = 0u32;
-            for index in 0..count {
-                cover[index] = running;
-                if reach[index] {
-                    running = running.max(records[index].end(keys[index]));
-                }
-            }
-            let mut repaired = false;
-            for index in (0..count).filter(|&index| reach[index]) {
-                for successor in graph.successors(index) {
-                    if let Ok(next) = keys.binary_search(&successor)
-                        && excluded[next]
-                        && cover[next] <= keys[next]
-                    {
-                        excluded[next] = false;
-                        repaired = true;
-                    }
-                }
-            }
-            if !repaired {
-                break;
-            }
-            repairs += 1;
-        }
+        let mut host = ResolveHost {
+            budget: self.budget,
+            temp_bytes: &mut self.temp_bytes,
+        };
+        overlap::resolve(&input, &mut excluded, &mut reach, &mut host)?;
         let rejected = excluded.iter().filter(|&&value| value).count() as u64;
         self.temp_reserve(rejected.saturating_mul(REJECTED_BYTES))?;
         for index in 0..count {
@@ -906,9 +885,20 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
             Some(reason) => FlowStatus::Partial(reason),
             None => FlowStatus::Complete,
         };
-        if let Err(stop) = self.resolve_final() {
-            return self.empty_result(key, resource_reason(stop));
+        let resolved = self.resolve_final();
+        self.budget.release_work_reserve();
+        match resolved {
+            Ok(Some(reason)) => mark_partial(&mut status, reason),
+            Ok(None) => {}
+            Err(stop) => return self.empty_result(key, resource_reason(stop)),
         }
+        #[cfg(test)]
+        KEPT.with(|kept| {
+            if let Some(kept) = kept.borrow_mut().as_mut() {
+                kept.clear();
+                kept.extend(self.decoded.keys());
+            }
+        });
         if self.unsettled {
             mark_partial(
                 &mut status,
@@ -1578,10 +1568,51 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
     /// started only from the entry, it is the resolution without structures.
     /// Otherwise the explored set may hold candidates reached only through
     /// structures that did not settle, so reachability is always computed.
-    fn resolve_final(&mut self) -> Result<(), CfgStop> {
+    ///
+    /// The exact resolution only uses the work above the reserve. When it is
+    /// refused for lack of work, the reserve pays for the greedy fallback,
+    /// whose reason is returned for the status.
+    fn resolve_final(&mut self) -> Result<Option<PartialReason>, CfgStop> {
         if self.resolved {
-            return Ok(());
+            return Ok(None);
         }
+        // A conflict needs two overlapping candidates, and decoding kept the
+        // overlap share of the reserve at the first of them.
+        #[cfg(test)]
+        {
+            let mut max_end = 0u32;
+            let overlap = self.decoded.iter().any(|(&start, decoded)| {
+                let inside = start < max_end;
+                max_end = max_end.max(decoded.end(start));
+                inside
+            });
+            assert!(
+                !overlap || self.overlap_seen,
+                "overlap not seen while decoding"
+            );
+        }
+        #[cfg(test)]
+        let exact = if SKIP_EXACT.with(std::cell::Cell::get) {
+            Err(CfgStop::Resource(CfgResource::FlowWork))
+        } else {
+            self.resolve_exact()
+        };
+        #[cfg(not(test))]
+        let exact = self.resolve_exact();
+        match exact {
+            Ok(()) => Ok(None),
+            // Without an overlap the first pass ends the resolution and is
+            // paid by the linear reserve, so this refusal needs one.
+            Err(stop) if self.overlap_seen && is_work_stop(&stop) => {
+                self.budget.release_work_reserve();
+                self.resolve_greedy()?;
+                Ok(Some(resource_reason(stop)))
+            }
+            Err(stop) => Err(stop),
+        }
+    }
+
+    fn resolve_exact(&mut self) -> Result<(), CfgStop> {
         if !self.structural_roots {
             return self.resolve_overlaps();
         }
@@ -1589,6 +1620,99 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
         let resolution = self.resolve_kept(&structure);
         self.release_structure(structure);
         self.apply_resolution(resolution?)
+    }
+
+    /// Fallback of the final resolution, paid by the overlap share of the
+    /// reserve, `fallback_work` of the candidates, before it runs. It starts
+    /// from the decoded set, not from the state of the refused resolution,
+    /// whose arrays are already gone.
+    ///
+    /// Like the exact resolution of `finish`, which resolves against
+    /// `StructureState::default()`, it has no structural successors and no
+    /// data ranges.
+    fn resolve_greedy(&mut self) -> Result<(), CfgStop> {
+        let count = self.decoded.len();
+        if count == 0 {
+            return Ok(());
+        }
+        let units = fallback_work(count);
+        self.budget.charge_work(units, WorkKind::Construction)?;
+        let bytes = overlap::greedy_bytes(count as u64);
+        self.temp_reserve(bytes)?;
+        let result = self.greedy_with_arrays(count, units);
+        self.temp_release(bytes);
+        result
+    }
+
+    fn greedy_with_arrays(&mut self, count: usize, _units: u64) -> Result<(), CfgStop> {
+        let keys: Vec<u32> = self.decoded.keys().copied().collect();
+        let records: Vec<Decoded> = self.decoded.values().copied().collect();
+        let mut kept = vec![false; count];
+        let mut rejected = vec![false; count];
+        let mut queued = vec![false; count];
+        let mut queue = std::collections::BinaryHeap::with_capacity(count);
+        // Building the five arrays.
+        let mut operations = 5 * count as u64;
+        let mut comparisons = 0u64;
+        let start = keys
+            .binary_search_by(|key| {
+                comparisons += 1;
+                key.cmp(&self.start_rva)
+            })
+            .ok();
+        operations += comparisons;
+        let input = overlap::Input {
+            keys: &keys,
+            records: &records,
+            end_rva: self.end_rva,
+            start,
+            structural: &[],
+            ranges: &[],
+        };
+        operations += overlap::greedy(
+            &input,
+            overlap::Greedy {
+                kept: &mut kept,
+                rejected: &mut rejected,
+                queued: &mut queued,
+                queue: &mut queue,
+            },
+        );
+        debug_assert_eq!(queue.capacity(), count);
+        let count_rejected = rejected.iter().filter(|&&value| value).count() as u64;
+        self.temp_reserve(count_rejected.saturating_mul(REJECTED_BYTES))?;
+        // Counting the rejected, the scan, and one map operation for each
+        // rejected candidate and each one left out.
+        operations += 2 * count as u64;
+        for index in 0..count {
+            if rejected[index] {
+                self.rejected.insert(keys[index]);
+                operations += 1;
+            }
+            if !kept[index] {
+                self.decoded.remove(&keys[index]);
+                operations += 1;
+            }
+        }
+        self.metrics.overlap_conflicts = u32::try_from(count_rejected).unwrap_or(u32::MAX);
+        #[cfg(test)]
+        {
+            assert!(
+                operations <= _units,
+                "the fallback ran {operations} operations with {_units} units paid"
+            );
+            FALLBACK.with(|meter| {
+                let mut value = meter.get();
+                value.runs += 1;
+                value.candidates += count as u64;
+                value.operations += operations;
+                value.paid += _units;
+                value.worst = value.worst.max(operations.div_ceil(count as u64 + 1));
+                meter.set(value);
+            });
+        }
+        let _ = operations;
+        Ok(())
     }
 
     /// Whether a kept frame transition at `site` belongs to an active frame
@@ -1778,54 +1902,75 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
     }
 }
 
-/// Candidate instructions in address order, for overlap resolution.
-struct CandidateGraph<'a> {
-    keys: &'a [u32],
-    records: &'a [Decoded],
-    end_rva: u32,
-    start: Option<usize>,
-    /// Structural successors `(site, target)` of the current state, sorted.
-    structural: &'a [(u32, u32)],
+/// Charges and reservations of one overlap resolution. In `finish`, the
+/// first pass is part of the linear work held for it and draws on the
+/// reserve. The rest, and every pass of the recovery rounds, keeps the
+/// reserve aside.
+struct ResolveHost<'x, 'c> {
+    budget: &'x mut CfgBudget<'c>,
+    temp_bytes: &'x mut u64,
 }
 
-impl CandidateGraph<'_> {
-    fn successors(&self, index: usize) -> impl Iterator<Item = u32> + '_ {
-        let site = self.keys[index];
-        let first = self.structural.partition_point(|&(from, _)| from < site);
-        let structural = self.structural[first..]
-            .iter()
-            .take_while(move |&&(from, _)| from == site)
-            .map(|&(_, target)| target);
-        self.records[index]
-            .successors(site, self.end_rva)
-            .into_iter()
-            .flatten()
-            .chain(structural)
-    }
-
-    /// Marks the candidates reachable from the entry without passing through
-    /// an excluded candidate.
-    fn reach(&self, excluded: &[bool], reach: &mut [bool], stack: &mut Vec<u32>) {
-        reach.fill(false);
-        stack.clear();
-        if let Some(index) = self.start
-            && !excluded[index]
-        {
-            reach[index] = true;
-            stack.push(index as u32);
-        }
-        while let Some(index) = stack.pop() {
-            for successor in self.successors(index as usize) {
-                if let Ok(next) = self.keys.binary_search(&successor)
-                    && !excluded[next]
-                    && !reach[next]
-                {
-                    reach[next] = true;
-                    stack.push(next as u32);
-                }
+impl overlap::Host for ResolveHost<'_, '_> {
+    fn pay(&mut self, units: u64, charge: overlap::Charge) -> Result<(), CfgStop> {
+        #[cfg(test)]
+        if self.budget.finishing() {
+            let (refuse, resource, payments) = REFUSE_PAYMENT.with(std::cell::Cell::get);
+            REFUSE_PAYMENT.with(|cell| cell.set((refuse, resource, payments + 1)));
+            if refuse == Some(payments + 1) {
+                return Err(CfgStop::Resource(resource));
             }
         }
+        if charge == overlap::Charge::Linear && self.budget.finishing() {
+            self.budget.charge_work(units, WorkKind::Construction)
+        } else {
+            self.budget.charge_reserved_work(units)
+        }
     }
+
+    fn reserve(&mut self, bytes: u64) -> Result<(), CfgStop> {
+        reserve_temp_accounted(self.budget, self.temp_bytes, bytes)
+    }
+
+    fn release(&mut self, bytes: u64) {
+        release_temp_accounted(self.budget, self.temp_bytes, bytes, FaultSite::BuilderTemp);
+    }
+}
+
+/// A refusal for lack of work, which the reserve of `finish` answers.
+fn is_work_stop(stop: &CfgStop) -> bool {
+    matches!(
+        stop.resource(),
+        CfgResource::FlowWork | CfgResource::SessionWork | CfgResource::ParentWork
+    )
+}
+
+/// Operations and paid units of the greedy fallback, for the tests.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct FallbackMeter {
+    pub runs: u64,
+    pub candidates: u64,
+    pub operations: u64,
+    pub paid: u64,
+    /// Most operations per paid share, rounded up, of one run.
+    pub worst: u64,
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static FALLBACK: std::cell::Cell<FallbackMeter> =
+        std::cell::Cell::new(FallbackMeter::default());
+    /// Starts of the instructions that the resolution kept, recorded only
+    /// when it is `Some`.
+    pub(crate) static KEPT: std::cell::RefCell<Option<Vec<u32>>> =
+        const { std::cell::RefCell::new(None) };
+    /// `finish` goes to the fallback without running the exact resolution.
+    pub(crate) static SKIP_EXACT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Refuses the payment of the final resolution with this number, by this
+    /// resource, and counts the payments.
+    pub(crate) static REFUSE_PAYMENT: std::cell::Cell<(Option<u64>, CfgResource, u64)> =
+        const { std::cell::Cell::new((None, CfgResource::FlowWork, 0)) };
 }
 
 fn mark_partial(status: &mut FlowStatus, reason: PartialReason) {
@@ -2364,7 +2509,22 @@ mod tests {
         assert_eq!(QUEUE_BYTES, 31);
         assert_eq!(FAILED_BYTES, 34);
         assert_eq!(FLOW_TREE_BYTES, 800);
-        assert_eq!(RESOLVE_TEMP_PER_CANDIDATE, 31);
+        assert_eq!(overlap::temp_bytes(1, 0), 31);
+        assert_eq!(overlap::tree_bytes(1, 2) - overlap::tree_bytes(0, 0), 37);
+    }
+
+    /// `finish` resolves overlaps before it builds blocks, so the bytes held
+    /// per instruction also cover the resolution. With the tree algorithm it
+    /// holds the classic arrays and its own, with at most two edges per
+    /// candidate, and then the rejected entries with the classic arrays.
+    #[test]
+    fn the_held_bytes_cover_the_resolution_of_finish() {
+        for count in [1u64, 2, 3, 15, 16, 100, 4_097, 65_536] {
+            let tree = overlap::temp_bytes(count, 0) + overlap::tree_bytes(count, 2 * count);
+            let apply = overlap::temp_bytes(count, 0) + count * REJECTED_BYTES;
+            let held = count * FINISH_TEMP_PER_INSTRUCTION + FINISH_TEMP_PER_FLOW;
+            assert!(tree.max(apply) <= held, "{count}: {tree} {apply} {held}");
+        }
     }
 
     #[test]
@@ -3207,6 +3367,64 @@ mod tests {
             && left.metrics.overlap_conflicts == right.metrics.overlap_conflicts
     }
 
+    fn same_flow(left: &Flow, right: &Flow) -> bool {
+        same_result(left, right)
+            && left.jump_tables == right.jump_tables
+            && left.data_ranges == right.data_ranges
+            && left.exception_frames == right.exception_frames
+            && left.on_entries == right.on_entries
+            && left.metrics.recovery_rounds == right.metrics.recovery_rounds
+    }
+
+    /// The classic loop alone, the tree algorithm from the start and the
+    /// hybrid build the same flows, without structures, with tables and with
+    /// frames and tables. The tree algorithm checks at every operation that
+    /// it was paid before.
+    #[test]
+    fn the_tree_resolution_builds_the_same_flows_as_the_classic_loop() {
+        let tables = FlowOptions {
+            include_jump_tables: true,
+            ..FlowOptions::default()
+        };
+        let both = FlowOptions {
+            include_jump_tables: true,
+            include_exceptions: true,
+            ..FlowOptions::default()
+        };
+        let mut states = [0x5eed_0002u64, 0x007a_b1e6, 0x00e5_ce98];
+        let mut switched = [0u64; 3];
+        let mut rejected = [0u64; 3];
+        for _ in 0..1_000 {
+            let cases = [
+                (generated_text(&mut states[0]), FlowOptions::default()),
+                (generated_text_with_tables(&mut states[1]), tables),
+                (generated_text_with_frames(&mut states[2]), both),
+            ];
+            for (kind, (text, options)) in cases.into_iter().enumerate() {
+                let build = |ceiling| {
+                    overlap::with_ceiling(ceiling, || {
+                        build_with_order_options(&text, false, None, options)
+                    })
+                };
+                let classic = build(Some(u64::MAX));
+                overlap::take_meter();
+                let tree = build(Some(0));
+                let meter = overlap::take_meter();
+                let hybrid = build(None);
+                assert!(
+                    same_flow(&classic, &tree) && same_flow(&classic, &hybrid),
+                    "{text:02x?}\nclassic {classic:?}\ntree {tree:?}\nhybrid {hybrid:?}"
+                );
+                assert!(meter.touched <= meter.paid);
+                switched[kind] += meter.switches;
+                rejected[kind] += u64::from(classic.metrics.overlap_conflicts > 0);
+            }
+        }
+        eprintln!("tree check, {switched:?} tree runs, {rejected:?} flows with rejections");
+        assert!(switched.iter().all(|&runs| runs > 150), "{switched:?}");
+        assert!(rejected.iter().all(|&flows| flows > 100), "{rejected:?}");
+    }
+
     #[test]
     fn construction_is_independent_of_discovery_order_on_generated_code() {
         let mut state = 0x5eed_0001u64;
@@ -3240,6 +3458,32 @@ mod tests {
             with_conflicts > 100,
             "only {with_conflicts} cases with overlaps"
         );
+    }
+
+    /// The fallback of the final resolution depends only on the decoded
+    /// set, like the exact resolution.
+    #[test]
+    fn the_fallback_is_independent_of_discovery_order_on_generated_code() {
+        let mut state = 0x5eed_0002u64;
+        let mut fallbacks = 0;
+        SKIP_EXACT.with(|skip| skip.set(true));
+        for _ in 0..6_000 {
+            let text = generated_text(&mut state);
+            FALLBACK.with(|meter| meter.take());
+            let forward = build_with_order(&text, false);
+            let reverse = build_with_order(&text, true);
+            let runs = FALLBACK.with(|meter| meter.take()).runs;
+            assert!(
+                same_result(&forward, &reverse),
+                "order dependence for {text:02x?}\nforward {forward:?}\nreverse {reverse:?}"
+            );
+            if runs == 2 {
+                fallbacks += 1;
+            }
+        }
+        SKIP_EXACT.with(|skip| skip.set(false));
+        eprintln!("order check compared {fallbacks} fallbacks");
+        assert!(fallbacks > 800, "only {fallbacks} fallbacks");
     }
 
     #[test]
