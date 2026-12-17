@@ -560,7 +560,9 @@ fn fingerprint(args: Vec<OsString>) -> ExitCode {
 }
 
 /// A depth as Python's `int` reads it, without a sign or with `+`. A
-/// negative depth has no meaning and is a usage error.
+/// negative depth has no meaning and is a usage error. A depth above
+/// `u32::MAX` reads as `u32::MAX`, with the same fingerprints, since a chain
+/// of distinct functions never gets that long in one image.
 fn parse_depth(text: &str) -> Option<u32> {
     let text = text.trim();
     let digits = text.strip_prefix('+').unwrap_or(text);
@@ -569,9 +571,8 @@ fn parse_depth(text: &str) -> Option<u32> {
         && !digits.ends_with('_')
         && !digits.contains("__")
         && digits.chars().all(|c| c.is_ascii_digit() || c == '_');
-    valid
-        .then(|| digits.replace('_', "").parse().ok())
-        .flatten()
+    // Only an overflow fails once the digits are checked.
+    valid.then(|| digits.replace('_', "").parse().unwrap_or(u32::MAX))
 }
 
 fn run_fingerprint(path: &Path, functions: &[String], depth: u32) -> Result<ExitCode, String> {
@@ -854,5 +855,27 @@ fn warn(name: &str, state: TableState, issues: &[(TableIssue, u64)]) {
     eprintln!("bpl-xref: {name}: {}", state.as_str());
     for (issue, count) in issues {
         eprintln!("bpl-xref: {name} {} ({count})", issue.as_str());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_depth;
+
+    #[test]
+    fn a_depth_reads_as_python_int_and_saturates() {
+        for (text, depth) in [
+            ("0", 0),
+            ("+3", 3),
+            (" 1_0 ", 10),
+            ("4294967295", u32::MAX),
+            ("5000000000", u32::MAX),
+            ("99999999999999999999999999", u32::MAX),
+        ] {
+            assert_eq!(parse_depth(text), Some(depth), "{text:?}");
+        }
+        for text in ["", "-1", "one", "1__0", "_1", "1_", "+", "0x10"] {
+            assert_eq!(parse_depth(text), None, "{text:?}");
+        }
     }
 }

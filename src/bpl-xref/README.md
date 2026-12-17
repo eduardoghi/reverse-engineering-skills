@@ -1308,7 +1308,10 @@ recursion K`, `K` the position in the chain, 0 for the queried function. A
 callee without a digest makes its callers partial, with
 `partial: callee 0xADDRESS REASON` for the deepest such function on the first
 failing path in address order, where Python writes `function ?` and still
-hashes. The value of a
+hashes. A depth above the longest chain of distinct unnamed callees gives
+the same fingerprints as any larger one, and a depth above `u32::MAX` reads
+as `u32::MAX`. A negative depth is a usage error, where Python never reaches
+depth 0 and so expands until a cycle, which a large `N` does too. The value of a
 function depends on its depth and on the ancestors that it can reach again
 within that depth, so the results are kept by `(f, d, chain ∩ R(f, d))`, with
 the positions of those ancestors, and the answer does not depend on the order

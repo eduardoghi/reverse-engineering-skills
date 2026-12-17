@@ -753,6 +753,19 @@ fn a_parent_refusal_inside_a_deep_chain_never_gives_a_digest() {
     assert!(works > 10 && memories > 10, "{works} {memories}");
 }
 
+#[test]
+fn a_depth_past_every_chain_gives_the_same_fingerprints() {
+    let graph = Graph::random(12, 7, false);
+    let file = graph.image();
+    let order: Vec<usize> = (0..12).collect();
+    let deep = actual(&file, 13, &order);
+    assert_eq!(actual(&file, u32::MAX, &order), deep);
+    assert!(
+        deep.iter()
+            .all(|result| matches!(result, Fingerprint::Digest(_)))
+    );
+}
+
 /// Parent work of one query of the first function of a lattice of `layers`
 /// layers of two functions, each calling both of the next layer.
 fn lattice_work(layers: usize) -> u64 {
