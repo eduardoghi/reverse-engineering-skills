@@ -32,6 +32,9 @@ use crate::{Budget, ClassIndex, Error, PeView, Va};
 /// Addresses asked of the Locator at once. Fixed, since the address where a
 /// quota stops the batches depends on it.
 pub const CLAIM_BATCH: usize = 128;
+/// Linear passes of a claim query over its addresses, charged with its
+/// sorts.
+const LINEAR_PASSES: u64 = 4;
 
 /// How many times each part of the session was built.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -347,16 +350,26 @@ impl<'a, 'p> Analysis<'a, 'p> {
             &[Va],
         ) -> Result<Vec<T>, CfgError>,
     ) -> Result<Claims<T>, AnalysisError> {
+        // Nothing to place, so nothing is built.
+        if vas.is_empty() {
+            return Ok(Claims {
+                claims: Vec::new(),
+                attribution: Attribution::default(),
+            });
+        }
         self.prepare_locator()?;
         // The claims, the order and the distinct addresses belong to the
         // caller and are charged before any flow.
         let budget = self.funds.budget();
         let mut order: Vec<u32> = Vec::new();
         budget.allocate(&mut order, vas.len())?;
+        // Once to sort, once to map each address back by binary search, and
+        // the linear passes that fill the order, count and list the distinct
+        // addresses and count their claims.
+        budget.sort(vas.len())?;
+        budget.sort(vas.len())?;
+        budget.work((vas.len() as u64).saturating_mul(LINEAR_PASSES))?;
         order.extend(0..u32::try_from(vas.len()).map_err(|_| Error::Limit("addresses"))?);
-        // Once to sort, once to map each address back by binary search.
-        budget.sort(vas.len())?;
-        budget.sort(vas.len())?;
         order.sort_unstable_by_key(|&at| vas[at as usize]);
         let distinct = usize::from(!order.is_empty())
             + order
@@ -493,10 +506,12 @@ pub enum Enumeration {
     /// Every site of the scanned extent was found.
     Complete { sites: u64 },
     /// A quota stopped the scan after `reached`, the last address it
-    /// examined, so other sites may exist after it.
+    /// examined, or before its first address when `reached` is `None`, so
+    /// other sites may exist after it. A command with several scans reports
+    /// the one that stopped.
     Interrupted {
         sites: u64,
-        reached: Va,
+        reached: Option<Va>,
         cause: Exhaustion,
     },
 }
@@ -527,10 +542,13 @@ impl fmt::Display for WorkSummary {
             cause,
         } = self.enumeration
         {
+            let stopped = match reached {
+                Some(va) => format!("after 0x{:08x}", va.0),
+                None => "before its first address".to_owned(),
+            };
             writeln!(
                 f,
-                "bpl-xref: enumeration: incomplete, the scan stopped after 0x{:08x} (budget {}), {sites} sites found and more may exist",
-                reached.0,
+                "bpl-xref: enumeration: incomplete, the scan stopped {stopped} (budget {}), {sites} sites found and more may exist",
                 exhaustion_name(cause)
             )?;
         }

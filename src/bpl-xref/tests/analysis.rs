@@ -352,7 +352,7 @@ fn the_summary_never_reads_an_interrupted_enumeration_as_complete() {
     let interrupted = WorkSummary {
         enumeration: Enumeration::Interrupted {
             sites: 55,
-            reached: Va(0x0041_0000),
+            reached: Some(Va(0x0041_0000)),
             cause: Exhaustion::Cfg(CfgResource::ParentWork),
         },
         attribution: Attribution {
@@ -369,4 +369,146 @@ fn the_summary_never_reads_an_interrupted_enumeration_as_complete() {
          bpl-xref: attribution: 12 verified, 3 heuristic, 0 not analyzed, \
          2 outside code, of the sites found"
     );
+    let refused = WorkSummary {
+        enumeration: Enumeration::Interrupted {
+            sites: 0,
+            reached: None,
+            cause: Exhaustion::Cfg(CfgResource::ParentWork),
+        },
+        attribution: Attribution::default(),
+    };
+    assert_eq!(
+        refused.to_string(),
+        "bpl-xref: enumeration: incomplete, the scan stopped before its first address \
+         (budget ParentWork), 0 sites found and more may exist\n\
+         bpl-xref: attribution: 0 verified, 0 heuristic, 0 not analyzed, of the sites found"
+    );
+}
+
+#[test]
+fn an_empty_query_builds_and_charges_nothing() {
+    let data = image();
+    let mut budget = Budget::default();
+    let view = PeView::parse(&data, &mut budget).unwrap();
+    let before = budget.used();
+    let mut analysis = Analysis::new(&view, &mut budget);
+    let owners = analysis.owner_claims(&[]).unwrap();
+    let sites = analysis.site_claims(&[]).unwrap();
+    assert!(owners.claims.is_empty() && sites.claims.is_empty());
+    assert_eq!(owners.attribution, Attribution::default());
+    assert_eq!(sites.attribution, Attribution::default());
+    assert_eq!(analysis.builds(), Builds::default());
+    assert!(analysis.session_stats().is_none());
+    assert_eq!(analysis.budget().used(), before);
+}
+
+/// The sorts and the linear passes over the addresses are charged before
+/// any flow, so a parent without that work refuses the query before the
+/// session opens.
+#[test]
+fn the_passes_over_the_addresses_are_charged_before_any_flow() {
+    let data = image();
+    let sites = sites();
+    let n = sites.len() as u64;
+    let prelude = 2 * n * u64::from(n.ilog2() + 1) + 4 * n;
+    // The parent keeps `left` work after the indexes are built.
+    let run = |left: u64| {
+        let mut budget = Budget::default();
+        let view = PeView::parse(&data, &mut budget).unwrap();
+        let mut analysis = Analysis::new(&view, &mut budget);
+        analysis.prepare_locator().unwrap();
+        let spare = analysis.budget().remaining_work() - left;
+        analysis.budget().work(spare).unwrap();
+        let result = analysis
+            .owner_claims(&sites)
+            .map(|claims| claims.attribution);
+        (result, analysis.session_stats().is_some())
+    };
+    let (short, opened) = run(prelude - 1);
+    assert!(matches!(short, Err(AnalysisError::Index(_))), "{short:?}");
+    assert!(!opened);
+    // With exactly that work the query goes on to the batches, and the
+    // parent refuses the first one.
+    let (exact, opened) = run(prelude);
+    let attribution = exact.unwrap();
+    assert!(opened);
+    assert_eq!(attribution.not_analyzed, n);
+}
+
+/// Session limits where only `session_work` or only `redecode_work` is
+/// tight.
+fn tight(session_work: u64, redecode_work: u64) -> CfgLimits {
+    CfgLimits {
+        session_work,
+        redecode_work,
+        ..CfgLimits::for_budget(&Budget::default(), TEXT_RAW as u64)
+    }
+}
+
+/// Claims of `sites()` under `limits`, and the work of the query. With
+/// `left`, the parent keeps only that work once the indexes are built,
+/// since the work of building them varies by a few units between runs.
+fn claims_under(
+    limits: CfgLimits,
+    left: Option<u64>,
+) -> (bpl_xref::analysis::Claims<OwnerClaim>, u64) {
+    let data = image();
+    let mut budget = Budget::default();
+    let view = PeView::parse(&data, &mut budget).unwrap();
+    let mut analysis = Analysis::with_session_limits(&view, &mut budget, limits);
+    analysis.prepare_locator().unwrap();
+    if let Some(left) = left {
+        let spare = analysis.budget().remaining_work() - left;
+        analysis.budget().work(spare).unwrap();
+    }
+    let before = analysis.budget().used().work;
+    let claims = analysis.owner_claims(&sites()).unwrap();
+    (claims, analysis.budget().used().work - before)
+}
+
+/// Each quota of the session stops the batches with its own cause.
+#[test]
+fn the_session_work_and_the_redecode_quota_stop_the_batches_alone() {
+    for (limits, resource) in [
+        (tight(150_000, 1 << 40), CfgResource::SessionWork),
+        (tight(1 << 40, 4_000), CfgResource::Redecode),
+    ] {
+        let (claims, _) = claims_under(limits, None);
+        let cause = Exhaustion::Cfg(resource);
+        let refusal = claims.attribution.first_refusal.expect("a refusal");
+        assert_eq!(refusal.cause, cause);
+        assert!(claims.attribution.verified > 0);
+        let position = sites().iter().position(|&at| at == refusal.site).unwrap();
+        let batch_end = (position / CLAIM_BATCH + 1) * CLAIM_BATCH;
+        assert!(batch_end < sites().len());
+        assert!(
+            claims.claims[batch_end..]
+                .iter()
+                .all(|claim| *claim == OwnerClaim::NotAnalyzed(cause))
+        );
+    }
+}
+
+/// When the parent cannot pay for placing the addresses of a batch that is
+/// not asked, they are `NotAnalyzed` by the parent work, and the first
+/// refusal keeps the quota that stopped the batches.
+#[test]
+fn unasked_batches_without_parent_work_are_not_analyzed_by_it() {
+    let limits = tight(150_000, 1 << 40);
+    let (wide, used) = claims_under(limits, None);
+    let refusal = wide.attribution.first_refusal.expect("a refusal");
+    // The work of the query with ample parent work, less the placement of
+    // the batches that were not asked, leaves the first of them without it.
+    let position = sites().iter().position(|&at| at == refusal.site).unwrap();
+    let batch_end = (position / CLAIM_BATCH + 1) * CLAIM_BATCH;
+    let unasked = (sites().len() - batch_end) as u64;
+    let (claims, _) = claims_under(limits, Some(used - unasked));
+    assert_eq!(claims.attribution.first_refusal, Some(refusal));
+    let parent = OwnerClaim::NotAnalyzed(Exhaustion::Cfg(CfgResource::ParentWork));
+    assert!(
+        claims.claims[batch_end..]
+            .iter()
+            .all(|claim| *claim == parent)
+    );
+    assert_eq!(claims.claims[..batch_end], wide.claims[..batch_end]);
 }

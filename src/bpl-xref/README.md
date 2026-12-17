@@ -1148,18 +1148,24 @@ created with explicit limits, and every flow query of the analysis shares its
 cache through `with_locator`.
 
 `owner_claims` and `site_claims` apply the batch policy of whole-binary
-consumers. The addresses are deduplicated and sorted, then asked in batches
-of `CLAIM_BATCH` (128) in ascending order. The first batch with an address
-that a quota stopped, or that the parent refused as a whole, is the last one
-asked, its answers are kept, and every later address is `NotAnalyzed` with
-that quota, or `NotCode` outside file-backed code. The claims return in the
+consumers. An empty query builds and charges nothing. Otherwise the two sorts
+and the linear passes over the addresses are charged with the memory of the
+claims before any flow, and the addresses are deduplicated and sorted, then
+asked in batches of `CLAIM_BATCH` (128) in ascending order. The first batch
+with an address that a quota stopped, or that the parent refused as a whole,
+is the last one asked, its answers are kept, and every later address is
+`NotAnalyzed` with that quota, or `NotCode` outside file-backed code. When
+the parent cannot pay for placing the addresses of a batch that is not asked,
+they are `NotAnalyzed` by `ParentWork`, and the first refusal keeps the quota
+that stopped the batches. The claims return in the
 order of the input, so they depend on the set of addresses, the budget and
 the batch size, never on order or repetition. `Attribution` counts the claims
 of the distinct addresses (verified owners and confirmed or dropped sites
 count as verified) and keeps the first refusal. `WorkSummary` joins it with
 an `Enumeration`, which tells a complete scan for sites from one that a quota
-stopped, so the stderr summary of a command never reads an interrupted
-enumeration as complete.
+stopped, after its last examined address or before its first one, so the
+stderr summary of a command never reads an interrupted enumeration as
+complete.
 
 The existing commands do not use `Analysis`. `str` locates the function
 around a literal through the nearest structural prologue and the exports
