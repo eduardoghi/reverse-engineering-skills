@@ -1276,16 +1276,17 @@ the claims of the distinct addresses together, then reads them in ascending
 order and fetches the flow of each owner once for all its addresses, so the
 answers depend on the set of addresses and the budget, not on their order.
 
-- An owner that reaches the jump with an exact flow gives the table that its
-  flow recognized (`Flow::jump_tables`, with `chain_rva` and `selector`),
-  printed without a qualifier. When the gap of a reached owner is known
-  evidence that another start may reach the jump, possibly past the bound
-  (`Gap::is_excludable` is false, because a stronger start holds it with a
-  weak flow, or a competitor is not exhaustive or knows of code there that
-  it does not explore), the map carries the line
-  `evidence: reached from 0x..., not proven exclusive, since ...`. A gap that only more flows could close (the search
-  window, an unsettled competitor) says nothing against the reach. A weak owner (partial, greedy, unreliable or
-  with a path left open) gives its table under `evidence: flow is partial`.
+- An owner that holds the jump with an exact flow gives the table that its
+  flow recognized (`Flow::jump_tables`, with `chain_rva` and `selector`).
+  Only an `Exclusive` owner prints it without a qualifier. A `Reached` owner
+  is not proven exclusive, so another start may reach the jump, possibly
+  past the bound, and the map carries the line
+  `evidence: reached from 0x..., not proven exclusive (...)` with the gap of
+  the claim, which is either evidence against the owner (a stronger start
+  holds it with a weak flow, a competitor is not exhaustive or knows of code
+  there that it does not explore) or a start that was not examined (the
+  search window, an unsettled competitor). A weak owner (partial, greedy, unreliable or with a
+  path left open) gives its table under `evidence: flow is partial`.
 - A table that the flow refuses prints its reason and no target. `NoBound`
   uses the line of the Python reference. A weak flow proves no refusal
   either, so its refusal keeps the line `evidence: flow is partial`. Every

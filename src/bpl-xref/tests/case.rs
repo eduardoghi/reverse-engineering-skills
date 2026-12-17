@@ -8,7 +8,7 @@ use bpl_xref::case::{
     Arithmetic, CaseEvidence, CaseOutcome, UnknownArithmetic, case_maps, parse_site, run_case,
 };
 use bpl_xref::cfg::{CfgLimits, CfgResource, UnresolvedReason};
-use bpl_xref::claim::{Gap, Weakness};
+use bpl_xref::claim::{Gap, OwnerClaim, Weakness};
 use bpl_xref::locate::Exhaustion;
 use bpl_xref::{Budget, PeView, Va};
 
@@ -687,8 +687,8 @@ fn a_reached_owner_with_known_evidence_against_it_says_so() {
     assert_eq!(
         printed(&data, &[0x110b], None),
         "0x0040110b case on eax (0..2), jump table 0x00401140\n\
-         \x20   evidence: reached from 0x00401100, not proven exclusive, since the stronger start \
-         0x00401000 holds it with a weak flow\n\
+         \x20   evidence: reached from 0x00401100, not proven exclusive (the stronger start \
+         0x00401000 holds it with a weak flow)\n\
          \x20   0, 2 -> 0x00401150\n\
          \x20   1 -> 0x00401160\n\
          \x20   above 2 -> 0x00401170 (default)\n"
@@ -703,6 +703,145 @@ fn a_reached_owner_with_known_evidence_against_it_says_so() {
             gap: Gap::StrongerCovers { other: va(0x1000) },
         }
     );
+}
+
+/// `F1` at 0x1380 bounds its selector with `cmp eax, 2; ja` and jumps
+/// through a table at 0x138b. Each of `starts` is a small exported function.
+/// With `bypass`, `F2` at 0x1000 runs `test eax, eax; je` straight to the
+/// jump, without the bound. Without `exported_f1`, `F1` is only a prologue.
+fn windowed(starts: &[u32], bypass: bool, exported_f1: bool) -> Pe {
+    let mut pe = Pe::new();
+    for &start in starts {
+        pe.export(&format!("S{start:x}"), start);
+        // push ebp; mov ebp, esp; pop ebp; ret
+        pe.code(start, &[0x55, 0x8b, 0xec, 0x5d, 0xc3]);
+    }
+    if exported_f1 {
+        pe.export("F1", 0x1380);
+    }
+    // push ebp; mov ebp, esp; mov eax, [ebp+8]; cmp eax, 2
+    pe.code(
+        0x1380,
+        &[0x55, 0x8b, 0xec, 0x8b, 0x45, 0x08, 0x83, 0xf8, 0x02],
+    );
+    short(&mut pe, 0x1389, 0x77, 0x13f0);
+    table_jump(&mut pe, 0x138b, 0x85, 0x13c0);
+    table(&mut pe, 0x13c0, &[0x13d0, 0x13e0, 0x13d0]);
+    returns(&mut pe, &[0x13d0, 0x13e0, 0x13f0]);
+    if bypass {
+        pe.export("F2", 0x1000);
+        // push ebp; mov ebp, esp; mov eax, [ebp+8]; test eax, eax; je 0x138b
+        pe.code(
+            0x1000,
+            &[0x55, 0x8b, 0xec, 0x8b, 0x45, 0x08, 0x85, 0xc0, 0x0f, 0x84],
+        );
+        pe.code(0x100a, &(0x138b_i32 - 0x100e).to_le_bytes());
+        pe.code(0x100e, &[0x5d, 0xc3]);
+    }
+    pe
+}
+
+#[test]
+fn a_reached_owner_whose_competitors_were_not_examined_is_not_proven_exclusive() {
+    // F2 enters the jump without the bound, but three starts lie between it
+    // and F1, so the search window leaves F2 out and F1 only reaches the
+    // jump. The map must not read as if the bound held for every entry.
+    let data = windowed(&[0x1100, 0x1200, 0x1300], true, true).build();
+    let [CaseOutcome::Map(map)] = &outcomes(&data, &[va(0x138b)])[..] else {
+        panic!("no map");
+    };
+    assert_eq!(
+        map.evidence,
+        CaseEvidence::NotExclusive {
+            start: va(0x1380),
+            gap: Gap::Window {
+                farthest: va(0x1100)
+            },
+        }
+    );
+    assert_eq!(
+        printed(&data, &[0x138b], None),
+        "0x0040138b case on eax (0..2), jump table 0x004013c0\n\
+         \x20   evidence: reached from 0x00401380, not proven exclusive (the search left out \
+         starts before 0x00401100)\n\
+         \x20   0, 2 -> 0x004013d0\n\
+         \x20   1 -> 0x004013e0\n\
+         \x20   above 2 -> 0x004013f0 (default)\n"
+    );
+    // Without F2 the same window excludes every start, and the map of the
+    // exclusive owner has no qualifier.
+    let data = windowed(&[0x1100, 0x1200, 0x1300], false, true).build();
+    assert_eq!(
+        printed(&data, &[0x138b], None),
+        "0x0040138b case on eax (0..2), jump table 0x004013c0\n\
+         \x20   0, 2 -> 0x004013d0\n\
+         \x20   1 -> 0x004013e0\n\
+         \x20   above 2 -> 0x004013f0 (default)\n"
+    );
+}
+
+#[test]
+fn only_an_exclusive_owner_gives_a_map_without_evidence() {
+    // Fixed images with every kind of owner, and random windows where a
+    // bypass enters the jump past a varying number of starts.
+    let (data, sites) = every_kind();
+    let mut images = vec![(data, sites)];
+    for exported_f1 in [true, false] {
+        images.push((bypassed(exported_f1).build(), vec![va(0x110b)]));
+    }
+    let mut random = Xorshift(0x2545_f491_4f6c_dd1d);
+    for _ in 0..48 {
+        let starts: Vec<u32> = [0x1100, 0x1180, 0x1200, 0x1280, 0x1300]
+            .into_iter()
+            .filter(|_| random.next(2) == 1)
+            .collect();
+        let pe = windowed(&starts, random.next(4) != 0, random.next(4) != 0);
+        images.push((pe.build(), vec![va(0x138b)]));
+    }
+    let (mut bare, mut qualified) = (0, 0);
+    for (data, sites) in images {
+        let claims = {
+            let mut budget = Budget::default();
+            let view = PeView::parse(&data, &mut budget).unwrap();
+            Analysis::new(&view, &mut budget)
+                .claims(&sites)
+                .unwrap()
+                .claims
+        };
+        for ((site, claim), outcome) in sites.iter().zip(&claims).zip(outcomes(&data, &sites)) {
+            let text = printed(&data, &[(site.0 - BASE) as u32], None);
+            let CaseOutcome::Map(map) = outcome else {
+                assert!(!text.contains(" case on "), "{text}");
+                continue;
+            };
+            let exclusive = matches!(claim.owner, OwnerClaim::Exclusive { .. });
+            assert_eq!(
+                text.lines().any(|line| line.starts_with("    evidence: ")),
+                !exclusive,
+                "{text}{claim:?}"
+            );
+            match map.evidence {
+                CaseEvidence::Flow { .. } => assert!(exclusive, "{claim:?}"),
+                CaseEvidence::NotExclusive { start, gap } => assert!(
+                    matches!(claim.owner, OwnerClaim::Reached { start: s, gap: g, .. } if s == start && g == gap),
+                    "{claim:?}"
+                ),
+                CaseEvidence::PartialFlow { .. } => {
+                    assert!(matches!(claim.owner, OwnerClaim::Probable { .. }))
+                }
+                CaseEvidence::Unanchored { .. } => {
+                    assert!(matches!(claim.owner, OwnerClaim::NotRecovered { .. }))
+                }
+            }
+            if exclusive {
+                bare += 1;
+            } else {
+                qualified += 1;
+            }
+        }
+    }
+    // Both kinds of map occur, so the check is not vacuous.
+    assert!(bare > 0 && qualified > 0, "{bare} {qualified}");
 }
 
 #[test]

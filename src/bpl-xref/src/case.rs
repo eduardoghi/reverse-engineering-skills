@@ -10,15 +10,16 @@
 //! The evidence of a map is one of three kinds, and the output never states
 //! more than it.
 //!
-//! - Structural ([`CaseEvidence::Flow`]). The owner reaches the site with an
-//!   exact flow (complete, exact overlap resolution, reliable and with every
-//!   path followed), and nothing known says that another start reaches it.
-//!   The map is printed as the Python reference prints it, without a
-//!   qualifier. When the gap of a reached owner is known evidence that
-//!   another start may reach it ([`CaseEvidence::NotExclusive`], a gap that
-//!   no exclusion can close), possibly past the bound, the line
-//!   `evidence: reached from 0x..., not proven exclusive, since ...` says
-//!   which.
+//! - Structural ([`CaseEvidence::Flow`]). The owner is exclusive and holds
+//!   the site with an exact flow (complete, exact overlap resolution,
+//!   reliable and with every path followed). The map is printed as the
+//!   Python reference prints it, without a qualifier.
+//! - Reached ([`CaseEvidence::NotExclusive`]). The owner reaches the site
+//!   with an exact flow, but the claim did not prove it exclusive, so
+//!   another start may reach the jump, possibly past the bound. The line
+//!   `evidence: reached from 0x..., not proven exclusive (...)` gives the
+//!   gap of the claim, whether it is evidence against the owner or only a
+//!   start that was not examined.
 //! - A weak flow ([`CaseEvidence::PartialFlow`]). Only a partial, greedy,
 //!   unreliable flow or one with a path left open holds the site. The map is
 //!   the one that flow recognized, and the line `evidence: flow is partial`
@@ -85,11 +86,11 @@ const STEPS: [Mnemonic; 5] = [
 /// How the map of a jump is known.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CaseEvidence {
-    /// A table of the exact flow of `start`, which reaches the site.
+    /// A table of the exact flow of `start`, the exclusive owner of the site.
     Flow { start: Va },
-    /// A table of the exact flow of `start`, which reaches the site, while
-    /// `gap` is known evidence that another start may reach it too
-    /// ([`Gap::is_excludable`] is false), maybe without the bound.
+    /// A table of the exact flow of `start`, which reaches the site without
+    /// being proven exclusive. `gap` is why, so another start may reach the
+    /// jump too, maybe without the bound.
     NotExclusive { start: Va, gap: Gap },
     /// A table of the weak flow of `start`, which proves nothing alone.
     PartialFlow { start: Va, weakness: Weakness },
@@ -391,10 +392,9 @@ fn not_code(image: &PeView<'_>, site: Va, place: Place) -> CaseOutcome {
 /// How the owner that answers a site holds it.
 #[derive(Clone, Copy)]
 enum Hold {
-    /// With an exact flow, and nothing known against its exclusivity.
+    /// With an exact flow, as the exclusive owner.
     Exact,
-    /// With an exact flow, and known evidence that another start may reach
-    /// the site too.
+    /// With an exact flow, not proven exclusive for the reason `gap`.
     NotExclusive(Gap),
     /// With a weak flow only.
     Weak(Weakness),
@@ -497,10 +497,9 @@ fn prepare(
     }
     let (start, hold) = match claim.owner {
         OwnerClaim::Exclusive { start, .. } => (start, Hold::Exact),
-        // A gap that more flows could close says nothing against the reach
-        // of the owner. Any other is evidence that another start may reach
-        // the jump, and the map says so.
-        OwnerClaim::Reached { start, gap, .. } if gap.is_excludable() => (start, Hold::Exact),
+        // A map states its bound, which holds only if no other start reaches
+        // the jump. Whatever the gap, a start not excluded may, so the map
+        // says that the owner is not proven exclusive, and why.
         OwnerClaim::Reached { start, gap, .. } => (start, Hold::NotExclusive(gap)),
         OwnerClaim::Probable {
             start, weakness, ..
@@ -1144,7 +1143,7 @@ pub fn weakness_text(weakness: Weakness) -> String {
     }
 }
 
-/// Why another start may reach a site that an exact flow reaches.
+/// Why the start whose exact flow reaches a site is not proven exclusive.
 pub fn gap_text(gap: Gap) -> String {
     let at = |va: Va| format!("0x{:08x}", va.0);
     match gap {
@@ -1366,7 +1365,7 @@ fn write_map<W: Write>(
         )?,
         CaseEvidence::NotExclusive { start, gap } => writeln!(
             out,
-            "    evidence: reached from 0x{:08x}, not proven exclusive, since {}",
+            "    evidence: reached from 0x{:08x}, not proven exclusive ({})",
             start.0,
             gap_text(gap)
         )?,
