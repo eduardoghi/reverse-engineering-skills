@@ -58,12 +58,16 @@ pub enum Cause {
     Flow(Weakness),
     /// A quota shared with the session or the parent budget refused work.
     Budget(CfgResource),
+    /// A limit of the parent budget other than work and memory, such as the
+    /// length of one read, refused the analysis.
+    Limit(&'static str),
 }
 
 impl fmt::Display for Cause {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
             Cause::Budget(resource) => write!(f, "not analyzed (work budget {resource:?})"),
+            Cause::Limit(what) => write!(f, "not analyzed (limit {what})"),
             Cause::Flow(Weakness::Greedy) => f.write_str("greedy overlap resolution"),
             Cause::Flow(Weakness::OpenPath { edge: Some(edge) }) => {
                 write!(f, "open path ({edge:?})")
@@ -504,7 +508,7 @@ impl<'a> Fingerprinter<'a> {
             for &function in &level {
                 let callees = match self.summary(analysis, function)? {
                     Ok(callees) => callees,
-                    Err(Cause::Budget(resource)) => return Ok(Err(Cause::Budget(resource))),
+                    Err(cause @ (Cause::Budget(_) | Cause::Limit(_))) => return Ok(Err(cause)),
                     Err(Cause::Flow(_)) => continue,
                 };
                 if let Err(error) = analysis.budget().work(1 + callees.len() as u64) {
@@ -598,12 +602,15 @@ fn file_bytes<'a>(image: &PeView<'a>, va: Va, len: usize) -> Option<&'a [u8]> {
     data.get(offset..end)
 }
 
-/// The quota that a parent refusal stands for, or the error itself when it
-/// is not a refusal.
+/// What a parent refusal stands for, or the error itself when it is not a
+/// refusal. The work and memory counters of [`Budget`] and a failed
+/// allocation are the parent quotas of the CFG; any other limit keeps its
+/// own name.
 fn budget_cause(error: &Error) -> Result<Cause, AnalysisError> {
     match error {
         Error::Limit("work") => Ok(Cause::Budget(CfgResource::ParentWork)),
-        Error::Limit(_) | Error::Allocation => Ok(Cause::Budget(CfgResource::ParentMemory)),
+        Error::Limit("memory") | Error::Allocation => Ok(Cause::Budget(CfgResource::ParentMemory)),
+        Error::Limit(what) => Ok(Cause::Limit(what)),
         _ => Err(AnalysisError::Index(clone_error(error))),
     }
 }
@@ -672,7 +679,7 @@ fn walk<'a>(
     }
     match read_flow(image, flow, cfg, scratch) {
         Ok(()) => {}
-        Err(Stop::Budget(resource)) => return Ok(Some(Cause::Budget(resource))),
+        Err(Stop::Refused(cause)) => return Ok(Some(cause)),
         Err(Stop::Fatal(error)) => return Err(error),
     }
     let names = Names {
@@ -690,21 +697,22 @@ fn walk<'a>(
     scratch.stubs = stubs;
     match result {
         Ok(()) => Ok(None),
-        Err(Stop::Budget(resource)) => Ok(Some(Cause::Budget(resource))),
+        Err(Stop::Refused(cause)) => Ok(Some(cause)),
         Err(Stop::Fatal(error)) => Err(error),
     }
 }
 
 enum Stop {
-    Budget(CfgResource),
+    /// A quota or a limit refused work, a [`Cause::Budget`] or a
+    /// [`Cause::Limit`].
+    Refused(Cause),
     Fatal(AnalysisError),
 }
 
 impl From<Error> for Stop {
     fn from(error: Error) -> Self {
         match budget_cause(&error) {
-            Ok(Cause::Budget(resource)) => Stop::Budget(resource),
-            Ok(Cause::Flow(_)) => unreachable!("a parent error is never a flow cause"),
+            Ok(cause) => Stop::Refused(cause),
             Err(error) => Stop::Fatal(error),
         }
     }
@@ -713,7 +721,7 @@ impl From<Error> for Stop {
 impl From<CfgError> for Stop {
     fn from(error: CfgError) -> Self {
         match error {
-            CfgError::Exhausted(resource) => Stop::Budget(resource),
+            CfgError::Exhausted(resource) => Stop::Refused(Cause::Budget(resource)),
             error => Stop::Fatal(AnalysisError::Flow(error)),
         }
     }
@@ -1335,6 +1343,25 @@ mod tests {
         ] {
             assert_eq!(python_hex(text), None, "{text:?}");
         }
+    }
+
+    #[test]
+    fn each_parent_limit_gives_its_own_reason() {
+        let cause = |error: Error| budget_cause(&error).ok();
+        assert_eq!(
+            cause(Error::Limit("work")),
+            Some(Cause::Budget(CfgResource::ParentWork))
+        );
+        for error in [Error::Limit("memory"), Error::Allocation] {
+            assert_eq!(cause(error), Some(Cause::Budget(CfgResource::ParentMemory)));
+        }
+        for what in ["file I/O", "read length", "addresses"] {
+            let reason = cause(Error::Limit(what)).unwrap();
+            assert_eq!(reason, Cause::Limit(what));
+            assert_eq!(reason.to_string(), format!("not analyzed (limit {what})"));
+        }
+        assert!(cause(Error::Malformed("header")).is_none());
+        assert!(cause(Error::Overflow("size")).is_none());
     }
 
     #[test]

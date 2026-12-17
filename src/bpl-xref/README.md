@@ -1295,7 +1295,9 @@ Only an exact flow gets a digest, under the rule of the claims
 (`claim::flow_doubt`). It is complete, from the exact overlap resolution,
 reliable and with every path followed. Any other flow prints
 `0xADDRESS: partial: REASON` instead of a digest, and a refused shared quota
-prints `partial: not analyzed (work budget RESOURCE)` as its reason. A digest
+prints `partial: not analyzed (work budget RESOURCE)` as its reason, with
+`ParentWork` and `ParentMemory` for the work and memory of the parent budget.
+Any other limit of the parent prints `partial: not analyzed (limit NAME)`. A digest
 therefore never depends on the budget, only whether there is one.
 
 With `--depth N`, a direct near call to a function in code without a name
