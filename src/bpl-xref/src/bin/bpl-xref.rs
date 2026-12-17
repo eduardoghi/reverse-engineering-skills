@@ -1,6 +1,6 @@
 //! Experimental Rust command line. The public wrapper still runs the Python
-//! implementation; this binary exposes `strings`, `str`, `flags`, `dfm`, `vmt`
-//! and `enum`.
+//! implementation; this binary exposes `strings`, `str`, `flags`, `dfm`, `vmt`,
+//! `enum` and `fingerprint`.
 
 #![forbid(unsafe_code)]
 
@@ -13,8 +13,8 @@ use std::process::ExitCode;
 use bpl_xref::{
     Budget, CommandError, DfmCommandError, DfmOptions, EnumCommandError, EventReport, ExportTable,
     ImageBytes, ImportTable, Limits, PeKind, PeView, TableIssue, TableState, VmtCommandError,
-    VmtOptions, dfm_command, enum_command, flags_command, str_command, string_analysis,
-    vmt_command,
+    VmtOptions, dfm_command, enum_command, fingerprint, flags_command, str_command,
+    string_analysis, vmt_command,
 };
 
 fn main() -> ExitCode {
@@ -26,6 +26,7 @@ fn main() -> ExitCode {
         Some(command) if command == OsStr::new("dfm") => dfm(args.collect()),
         Some(command) if command == OsStr::new("vmt") => vmt(args.collect()),
         Some(command) if command == OsStr::new("enum") => enumerated(args.collect()),
+        Some(command) if command == OsStr::new("fingerprint") => fingerprint(args.collect()),
         Some(command) if command == OsStr::new("-h") || command == OsStr::new("--help") => {
             print!("{HELP}");
             ExitCode::SUCCESS
@@ -53,6 +54,34 @@ commands:
   dfm        list form resources or print them as text or JSON
   vmt        list classes or print their published methods and fields
   enum       print the names of an enumerated type from its RTTI
+  fingerprint
+             hash a function so that two builds can be compared
+";
+
+const FINGERPRINT_USAGE: &str = "usage: bpl-xref fingerprint [-h] [--depth N] file addr [addr ...]";
+
+const FINGERPRINT_HELP: &str = "\
+usage: bpl-xref fingerprint [-h] [--depth N] file addr [addr ...]
+
+Print a SHA-256 of each function that doesn't depend on where the file was
+built: addresses inside the function become distances from its start, and
+addresses outside become the export, import or string literal they point at.
+The same function in two builds gives the same hash unless its code changed.
+With --depth N, functions it calls that have no name, such as nested
+procedures, and the byte tables it reads count too, down to N levels.
+
+The hash is version 2 (v2:), over the instructions of the function's flow.
+A function whose flow is not exact, or whose work the budget refused, gets
+`partial:` and the reason instead of a hash.
+
+positional arguments:
+  file
+  addr        hex address or exact export name
+
+options:
+  -h, --help  show this help message and exit
+  --depth N   also hash unnamed callees and byte tables, down to N levels
+              (default 0)
 ";
 
 const STRINGS_HELP: &str = "\
@@ -458,6 +487,107 @@ fn enumerated(mut args: Vec<OsString>) -> ExitCode {
             eprintln!("bpl-xref: {}: {message}", path.display());
             ExitCode::FAILURE
         }
+    }
+}
+
+fn fingerprint(args: Vec<OsString>) -> ExitCode {
+    let usage = |message: &str| {
+        eprintln!("{FINGERPRINT_USAGE}\nbpl-xref fingerprint: error: {message}");
+        ExitCode::from(2)
+    };
+    let mut positional = Vec::new();
+    let mut depth: Option<String> = None;
+    let mut literal = false;
+    let mut args = args.into_iter();
+    while let Some(arg) = args.next() {
+        let text = arg.to_string_lossy();
+        if literal || !text.starts_with('-') || text == "-" {
+            positional.push(arg);
+        } else if text == "--" {
+            literal = true;
+        } else if text == "-h" || text == "--help" {
+            print!("{FINGERPRINT_HELP}");
+            return ExitCode::SUCCESS;
+        } else if text == "--depth" {
+            match args.next() {
+                Some(value) => depth = Some(value.to_string_lossy().into_owned()),
+                None => return usage("argument --depth: expected one argument"),
+            }
+        } else if let Some(value) = text.strip_prefix("--depth=") {
+            depth = Some(value.to_owned());
+        } else {
+            eprintln!(
+                "usage: bpl-xref [-h] command ...\nbpl-xref: error: unrecognized arguments: {text}"
+            );
+            return ExitCode::from(2);
+        }
+    }
+    let depth = match depth {
+        None => 0,
+        Some(value) => match parse_depth(&value) {
+            Some(depth) => depth,
+            None if value
+                .trim()
+                .strip_prefix('-')
+                .and_then(parse_depth)
+                .is_some() =>
+            {
+                return usage("argument --depth: N must be 0 or more");
+            }
+            None => return usage(&format!("argument --depth: invalid int value: '{value}'")),
+        },
+    };
+    match positional.len() {
+        0 => return usage("the following arguments are required: file, addr"),
+        1 => return usage("the following arguments are required: addr"),
+        _ => {}
+    }
+    let path = PathBuf::from(positional.remove(0));
+    let mut functions = Vec::new();
+    for function in positional {
+        let Some(function) = function.to_str() else {
+            return usage("addr is not valid UTF-8");
+        };
+        functions.push(function.to_owned());
+    }
+    match run_fingerprint(&path, &functions, depth) {
+        Ok(code) => code,
+        Err(message) => {
+            eprintln!("bpl-xref: {}: {message}", path.display());
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// A depth as Python's `int` reads it, without a sign or with `+`. A
+/// negative depth has no meaning and is a usage error.
+fn parse_depth(text: &str) -> Option<u32> {
+    let text = text.trim();
+    let digits = text.strip_prefix('+').unwrap_or(text);
+    let valid = !digits.is_empty()
+        && !digits.starts_with('_')
+        && !digits.ends_with('_')
+        && !digits.contains("__")
+        && digits.chars().all(|c| c.is_ascii_digit() || c == '_');
+    valid
+        .then(|| digits.replace('_', "").parse().ok())
+        .flatten()
+}
+
+fn run_fingerprint(path: &Path, functions: &[String], depth: u32) -> Result<ExitCode, String> {
+    let mut file = None;
+    let mut budget = Budget::default();
+    let image = open_image(path, &mut budget, &mut file, 256 << 20, 512 << 20, false)?;
+    let mut out = BufWriter::new(io::stdout().lock());
+    let result = fingerprint::run(&mut out, &image, functions, depth, &mut budget);
+    out.flush().map_err(|err| err.to_string())?;
+    match result {
+        Ok(()) => Ok(ExitCode::SUCCESS),
+        Err(err @ fingerprint::CommandError::Unknown(_)) => {
+            eprintln!("bpl-xref: {err}");
+            Ok(ExitCode::FAILURE)
+        }
+        Err(err) => Err(err.to_string()),
     }
 }
 

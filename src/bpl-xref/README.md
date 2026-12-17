@@ -1268,6 +1268,53 @@ around a literal through the nearest structural prologue and the exports
 an `Analysis` answer would come from the Locator instead and change the
 output. The commands that need flows start on the session.
 
+### Fingerprints
+
+`bpl-xref fingerprint FILE ADDR...` prints `v2:DIGEST  0xADDRESS[ NAME]` for
+each function, from `fingerprint::Fingerprinter` over one `Analysis`. The
+digest is the SHA-256 of the line `bpl-xref fingerprint v2` followed by one
+line per instruction, joined by `\n`. The lines are the Capstone text of the
+compatibility renderer with each hexadecimal value inside the image replaced
+by the rules of the Python command, in this order. Inside the function it
+becomes the distance from the start (`+0x1c`), then the export or import
+name (`ord7` for an ordinal), then the `repr` of a string literal with an
+`Assert` source path cut to the file name, and otherwise `address`. The domain line keeps a version 2 digest apart from
+the Python digest (version 1); without it, the text of a function whose
+instructions are the same in both walkers hashes to the Python digest. The
+other output lines are those of the Python command, and an unknown name
+exits with status 1 after the lines before it.
+
+The instructions are those of the `FlowOptions::LOCATE` flow, read block by
+block with `visit_block`, plus the stub of each exception frame that the
+flow recognized (the `jmp` to the RTL handler and the direct `jmp` after it),
+in address order. Code after a call that does not return is not part of the
+flow, so two functions that differ only there have the same digest, where
+the Python walker, which decodes those bytes, separates them.
+
+Only an exact flow gets a digest, under the rule of the claims
+(`claim::flow_doubt`). It is complete, from the exact overlap resolution,
+reliable and with every path followed. Any other flow prints
+`0xADDRESS: partial: REASON` instead of a digest, and a refused shared quota
+prints `partial: not analyzed (work budget RESOURCE)` as its reason. A digest
+therefore never depends on the budget, only whether there is one.
+
+With `--depth N`, a direct near call to a function in code without a name
+becomes `function DIGEST`, the fingerprint of the callee at depth `N - 1`,
+and a byte read through `byte ptr [e..]` outside the code becomes `bytes HEX`,
+its first 64 bytes. A call back into the chain of callers is `function
+recursion K`, `K` the position in the chain, 0 for the queried function. A
+callee without a digest makes its callers partial, with
+`partial: callee 0xADDRESS REASON` for the deepest such function on the first
+failing path in address order, where Python writes `function ?` and still
+hashes. The value of a
+function depends on its depth and on the ancestors that it can reach again
+within that depth, so the results are kept by `(f, d, chain ∩ R(f, d))`, with
+the positions of those ancestors, and the answer does not depend on the order
+of the queries. The evaluation uses an explicit stack. Its work grows with the
+distinct functions and keys reached, not with the paths, and the parent pays
+for the summaries, the reach sets and the memo, about 100 bytes per entry plus
+8 to 24 per address it keeps.
+
 ### Measurements
 
 The probe builds real flows and reports budget and cache counters:

@@ -108,6 +108,14 @@ impl Funds<'_> {
     }
 }
 
+/// The tables that [`Analysis::with_flows`] lends with the flows.
+pub(crate) struct FlowTables<'s, 'a> {
+    pub image: &'a PeView<'a>,
+    pub exports: &'s ExportTable<'a>,
+    pub imports: &'s ImportTable<'a>,
+    pub index: &'s CodeIndex<'a>,
+}
+
 /// Shared indexes and flow session of one image, built on demand.
 pub struct Analysis<'a, 'p> {
     image: &'a PeView<'a>,
@@ -331,6 +339,29 @@ impl<'a, 'p> Analysis<'a, 'p> {
             self.tables.as_ref().unwrap(),
         )?;
         Ok(query(&locator, cache, cfg))
+    }
+
+    /// Runs `query` with the code index, the symbol tables, the flow cache
+    /// and the CFG session, building what is missing first. It does not build
+    /// the Locator tables, and it shares the cache and the session of the
+    /// claims, so a consumer of whole flows, such as `fingerprint`, reads the
+    /// same `FlowOptions::LOCATE` flows.
+    pub(crate) fn with_flows<R>(
+        &mut self,
+        query: impl FnOnce(&FlowTables<'_, 'a>, &mut FlowCache, &mut CfgBudget<'p>) -> R,
+    ) -> Result<R, Error> {
+        self.ensure_code_index()?;
+        self.ensure_session();
+        let Funds::Session { cache, cfg } = &mut self.funds else {
+            unreachable!("the session was just opened")
+        };
+        let tables = FlowTables {
+            image: self.image,
+            exports: self.exports.as_ref().unwrap(),
+            imports: self.imports.as_ref().unwrap(),
+            index: self.code_index.as_ref().unwrap(),
+        };
+        Ok(query(&tables, cache, cfg))
     }
 
     /// The Locator over the prepared indexes, borrowing only them.

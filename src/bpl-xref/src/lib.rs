@@ -12,11 +12,13 @@ mod commands;
 mod dfm;
 mod events;
 mod file_map;
+pub mod fingerprint;
 mod image;
 mod limits;
 pub mod locate;
 mod resources;
 mod rtti;
+mod sha256;
 mod strings;
 mod symbols;
 #[cfg(test)]
