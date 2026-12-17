@@ -1,0 +1,558 @@
+#![forbid(unsafe_code)]
+
+//! The `case` maps of synthetic jumps, structural, read from the bytes, and
+//! refused, with the text the command prints.
+
+use bpl_xref::analysis::Analysis;
+use bpl_xref::case::{
+    Arithmetic, CaseEvidence, CaseOutcome, UnknownArithmetic, case_maps, parse_site, run_case,
+};
+use bpl_xref::cfg::{CfgLimits, UnresolvedReason};
+use bpl_xref::{Budget, PeView, Va};
+
+#[path = "support/locate_images.rs"]
+mod locate_images;
+use locate_images::*;
+
+fn va(rva: u32) -> Va {
+    Va(BASE + u64::from(rva))
+}
+
+/// `ja` or another `jcc rel8` from `rva` to `target`.
+fn short(pe: &mut Pe, rva: u32, opcode: u8, target: u32) {
+    let delta = i64::from(target) - i64::from(rva + 2);
+    pe.code(rva, &[opcode, i8::try_from(delta).unwrap() as u8]);
+}
+
+/// `jmp [index*4 + table]`, 7 bytes, with its relocated displacement. `sib`
+/// selects the index (0x85 eax, 0x8d ecx).
+fn table_jump(pe: &mut Pe, rva: u32, sib: u8, table: u32) {
+    pe.code(rva, &[0xff, 0x24, sib]);
+    pe.pointer(rva + 3, table);
+}
+
+fn table(pe: &mut Pe, rva: u32, targets: &[u32]) {
+    for (position, &target) in targets.iter().enumerate() {
+        pe.pointer(rva + 4 * position as u32, target);
+    }
+}
+
+/// `pop ebp; ret` at each target.
+fn returns(pe: &mut Pe, targets: &[u32]) {
+    for &target in targets {
+        pe.code(target, &[0x5d, 0xc3]);
+    }
+}
+
+/// An exported function at 0x1100 that loads its selector, runs `steps` on
+/// it, bounds it with `cmp eax, 2; ja` and jumps through a table of three
+/// entries. Returns the image and the RVA of the jump.
+fn exported(steps: &[u8]) -> (Pe, u32) {
+    let mut pe = Pe::new();
+    pe.export("Dispatch", 0x1100);
+    // push ebp; mov ebp, esp; movzx eax, byte [ebp+8]
+    pe.code(0x1100, &[0x55, 0x8b, 0xec, 0x0f, 0xb6, 0x45, 0x08]);
+    pe.code(0x1107, steps);
+    let cmp = 0x1107 + steps.len() as u32;
+    pe.code(cmp, &[0x83, 0xf8, 0x02]);
+    short(&mut pe, cmp + 3, 0x77, 0x1170);
+    let site = cmp + 5;
+    table_jump(&mut pe, site, 0x85, 0x1140);
+    table(&mut pe, 0x1140, &[0x1150, 0x1160, 0x1150]);
+    returns(&mut pe, &[0x1150, 0x1160, 0x1170]);
+    (pe, site)
+}
+
+/// The text `case` prints for `sites` of `data`, under `limits` when given.
+fn printed(data: &[u8], sites: &[u32], limits: Option<CfgLimits>) -> String {
+    let mut budget = Budget::default();
+    let view = PeView::parse(data, &mut budget).unwrap();
+    let mut analysis = match limits {
+        Some(limits) => Analysis::with_session_limits(&view, &mut budget, limits),
+        None => Analysis::new(&view, &mut budget),
+    };
+    let sites: Vec<(String, Va)> = sites
+        .iter()
+        .map(|&rva| (format!("{:x}", va(rva).0), va(rva)))
+        .collect();
+    let mut out = Vec::new();
+    run_case(&mut out, &mut analysis, &sites).unwrap();
+    String::from_utf8(out).unwrap()
+}
+
+fn outcomes(data: &[u8], sites: &[Va]) -> Vec<CaseOutcome> {
+    let mut budget = Budget::default();
+    let view = PeView::parse(data, &mut budget).unwrap();
+    let mut analysis = Analysis::new(&view, &mut budget);
+    case_maps(&mut analysis, sites).unwrap().outcomes
+}
+
+#[test]
+fn an_exact_flow_gives_the_map_and_labels_from_the_add_after_the_load() {
+    // add eax, -0x22
+    let (pe, site) = exported(&[0x83, 0xc0, 0xde]);
+    let data = pe.build();
+    assert_eq!(
+        printed(&data, &[site], None),
+        "0x0040110f case on eax (0..2), jump table 0x00401140\n\
+         \x20   selector after add eax, -0x22\n\
+         \x20   labels derived as slot + 34, slot in parentheses\n\
+         \x20   34 (0), 36 (2) -> 0x00401150\n\
+         \x20   35 (1) -> 0x00401160\n\
+         \x20   above 2 -> 0x00401170 (default)\n"
+    );
+    let [CaseOutcome::Map(map)] = &outcomes(&data, &[va(site)])[..] else {
+        panic!("no map");
+    };
+    assert_eq!(map.evidence, CaseEvidence::Flow { start: va(0x1100) });
+    assert_eq!((map.chain, map.label_offset), (va(0x110a), Some(-0x22)));
+    assert_eq!(
+        map.slots.iter().map(|slot| slot.entry).collect::<Vec<_>>(),
+        vec![0, 1, 2]
+    );
+}
+
+#[test]
+fn other_steps_are_listed_without_labels() {
+    // dec eax, as the Python reference lists it
+    let (pe, site) = exported(&[0x48]);
+    let text = printed(&pe.build(), &[site], None);
+    assert!(text.contains("\n    selector after dec eax\n"), "{text}");
+    assert!(!text.contains("labels"), "{text}");
+    // add eax, 5; shl eax, 1
+    let (pe, site) = exported(&[0x83, 0xc0, 0x05, 0xd1, 0xe0]);
+    let text = printed(&pe.build(), &[site], None);
+    assert!(
+        text.contains("\n    selector after add eax, 5; shl eax, 1\n"),
+        "{text}"
+    );
+    assert!(!text.contains("labels"), "{text}");
+}
+
+#[test]
+fn an_add_without_a_load_in_its_block_gives_no_labels() {
+    // test eax, eax; je over a nop to the add, which starts a block
+    let (pe, site) = exported(&[0x85, 0xc0, 0x74, 0x01, 0x90, 0x83, 0xc0, 0xde]);
+    let text = printed(&pe.build(), &[site], None);
+    assert!(
+        text.contains("\n    selector after add eax, -0x22\n"),
+        "{text}"
+    );
+    assert!(!text.contains("labels"), "{text}");
+}
+
+#[test]
+fn arithmetic_skipped_by_a_branch_to_the_cmp_is_unknown() {
+    // test eax, eax; je cmp; add eax, -0x22
+    let (pe, site) = exported(&[0x85, 0xc0, 0x74, 0x03, 0x83, 0xc0, 0xde]);
+    let data = pe.build();
+    let text = printed(&data, &[site], None);
+    assert!(
+        text.contains(
+            "\n    the arithmetic on the selector before the cmp is unknown, since other paths \
+             reach the cmp\n"
+        ),
+        "{text}"
+    );
+    assert!(!text.contains("labels"), "{text}");
+    let [CaseOutcome::Map(map)] = &outcomes(&data, &[va(site)])[..] else {
+        panic!("no map");
+    };
+    assert_eq!(
+        map.arithmetic,
+        Arithmetic::Unknown(UnknownArithmetic::BranchTarget)
+    );
+}
+
+#[test]
+fn a_selector_changed_after_the_bound_refuses_the_table() {
+    // The FillChar shape (cmp ecx, 0x20; ja; sub ecx, 8; jmp [ecx*4+T])
+    let mut pe = Pe::new();
+    pe.export("Fill", 0x1100);
+    pe.code(0x1100, &[0x55, 0x8b, 0xec, 0x83, 0xf9, 0x20]);
+    short(&mut pe, 0x1106, 0x77, 0x1170);
+    pe.code(0x1108, &[0x83, 0xe9, 0x08]);
+    table_jump(&mut pe, 0x110b, 0x8d, 0x1140);
+    table(&mut pe, 0x1140, &[0x1150, 0x1160]);
+    returns(&mut pe, &[0x1150, 0x1160, 0x1170]);
+    let data = pe.build();
+    assert_eq!(
+        printed(&data, &[0x110b], None),
+        "40110b: jump table refused: a bound check exists, but it is not proven to bound the \
+         selector at the jump\n"
+    );
+    assert_eq!(
+        outcomes(&data, &[va(0x110b)]),
+        vec![CaseOutcome::Refused {
+            reason: UnresolvedReason::JumpTableAmbiguousBound,
+            start: va(0x1100),
+        }]
+    );
+}
+
+#[test]
+fn a_narrow_compare_names_the_narrow_register() {
+    // mov ecx, [ebp+8]; cmp cl, 2; ja; movzx ecx, cl; jmp [ecx*4+T]
+    let mut pe = Pe::new();
+    pe.export("Narrow", 0x1100);
+    pe.code(
+        0x1100,
+        &[0x55, 0x8b, 0xec, 0x8b, 0x4d, 0x08, 0x80, 0xf9, 0x02],
+    );
+    short(&mut pe, 0x1109, 0x77, 0x1170);
+    pe.code(0x110b, &[0x0f, 0xb6, 0xc9]);
+    table_jump(&mut pe, 0x110e, 0x8d, 0x1140);
+    table(&mut pe, 0x1140, &[0x1150, 0x1160, 0x1150]);
+    returns(&mut pe, &[0x1150, 0x1160, 0x1170]);
+    let text = printed(&pe.build(), &[0x110e], None);
+    assert!(
+        text.starts_with("0x0040110e case on cl (0..2), jump table 0x00401140\n"),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_mask_bound_has_no_default() {
+    // and eax, 3; jmp [eax*4+T]
+    let mut pe = Pe::new();
+    pe.export("Mask", 0x1100);
+    pe.code(
+        0x1100,
+        &[0x55, 0x8b, 0xec, 0x8b, 0x45, 0x08, 0x83, 0xe0, 0x03],
+    );
+    table_jump(&mut pe, 0x1109, 0x85, 0x1140);
+    table(&mut pe, 0x1140, &[0x1150, 0x1160, 0x1150, 0x1170]);
+    returns(&mut pe, &[0x1150, 0x1160, 0x1170]);
+    assert_eq!(
+        printed(&pe.build(), &[0x1109], None),
+        "0x00401109 case on eax (0..3), jump table 0x00401140\n\
+         \x20   selector bounded by and eax, 3, without a default\n\
+         \x20   0, 2 -> 0x00401150\n\
+         \x20   1 -> 0x00401160\n\
+         \x20   3 -> 0x00401170\n"
+    );
+}
+
+#[test]
+fn a_byte_table_is_read_through_both_tables() {
+    // cmp eax, 3; ja; movzx eax, byte [eax+B]; jmp [eax*4+T]
+    let mut pe = Pe::new();
+    pe.export("Bytes", 0x1100);
+    pe.code(
+        0x1100,
+        &[0x55, 0x8b, 0xec, 0x8b, 0x45, 0x08, 0x83, 0xf8, 0x03],
+    );
+    short(&mut pe, 0x1109, 0x77, 0x1170);
+    pe.code(0x110b, &[0x0f, 0xb6, 0x80]);
+    pe.pointer(0x110e, 0x1130);
+    table_jump(&mut pe, 0x1112, 0x85, 0x1140);
+    pe.code(0x1130, &[1, 0, 0, 1]);
+    table(&mut pe, 0x1140, &[0x1150, 0x1160]);
+    returns(&mut pe, &[0x1150, 0x1160, 0x1170]);
+    assert_eq!(
+        printed(&pe.build(), &[0x1112], None),
+        "0x00401112 case on eax (0..3), jump table 0x00401140, byte table 0x00401130\n\
+         \x20   0, 3 -> 0x00401160\n\
+         \x20   1, 2 -> 0x00401150\n\
+         \x20   above 3 -> 0x00401170 (default)\n"
+    );
+}
+
+#[test]
+fn a_table_past_the_file_bytes_is_refused_without_targets() {
+    let mut pe = Pe::new();
+    pe.text_virtual = TEXT_RAW as u32 + 0x1000;
+    pe.export("Tail", 0x1100);
+    pe.code(
+        0x1100,
+        &[0x55, 0x8b, 0xec, 0x8b, 0x45, 0x08, 0x83, 0xf8, 0x03],
+    );
+    short(&mut pe, 0x1109, 0x77, 0x1170);
+    let end = TEXT_RVA + TEXT_RAW as u32;
+    table_jump(&mut pe, 0x110b, 0x85, end - 8);
+    table(&mut pe, end - 8, &[0x1150, 0x1160]);
+    returns(&mut pe, &[0x1150, 0x1160, 0x1170]);
+    let text = printed(&pe.build(), &[0x110b], None);
+    assert!(text.starts_with("40110b: jump table refused: "), "{text}");
+    assert!(!text.contains("->"), "{text}");
+}
+
+#[test]
+fn addresses_that_start_no_jump_say_so() {
+    let (pe, site) = exported(&[0x83, 0xc0, 0xde]);
+    let data = pe.build();
+    let text = printed(&data, &[0x1100, site + 1, 0x1140, 0x1150], None);
+    assert_eq!(
+        text,
+        "401100: no jump at 0x00401100\n\
+         401110: no instruction starts here, it lies inside the instruction at 0x0040110f of \
+         the flow of 0x00401100\n\
+         401140: no instruction starts here, it lies inside table data at 0x00401140 of the \
+         flow of 0x00401100\n\
+         401150: no jump at 0x00401150\n"
+    );
+    // A jump that is not through a table (jmp eax)
+    let mut pe = Pe::new();
+    pe.export("Indirect", 0x1100);
+    pe.code(0x1100, &[0x55, 0x8b, 0xec, 0xff, 0xe0]);
+    assert_eq!(
+        printed(&pe.build(), &[0x1103], None),
+        "401103: not a jump through a table: jmp eax\n"
+    );
+}
+
+/// Code without a candidate start at 0x1200, reached by nothing, which runs
+/// `movzx eax, byte [esi]; steps; cmp eax, 2; ja; jmp [eax*4+T]`.
+fn unanchored(steps: &[u8]) -> (Pe, u32) {
+    let mut pe = Pe::new();
+    pe.code(0x1200, &[0x0f, 0xb6, 0x06]);
+    pe.code(0x1203, steps);
+    let cmp = 0x1203 + steps.len() as u32;
+    pe.code(cmp, &[0x83, 0xf8, 0x02]);
+    short(&mut pe, cmp + 3, 0x77, 0x1270);
+    let site = cmp + 5;
+    table_jump(&mut pe, site, 0x85, 0x1240);
+    table(&mut pe, 0x1240, &[0x1250, 0x1260, 0x1250]);
+    returns(&mut pe, &[0x1250, 0x1260, 0x1270]);
+    (pe, site)
+}
+
+#[test]
+fn bytes_no_flow_covers_give_an_unanchored_map_without_labels() {
+    let (pe, site) = unanchored(&[0x83, 0xc0, 0xde]);
+    let data = pe.build();
+    assert_eq!(
+        printed(&data, &[site], None),
+        "0x0040120b case on eax (0..2), jump table 0x00401240\n\
+         \x20   evidence: unanchored, read from the bytes before the jump, since no recovered \
+         code covers it\n\
+         \x20   selector after add eax, -0x22 (read from the bytes, since the function start or \
+         flow is unverified)\n\
+         \x20   0, 2 -> 0x00401250\n\
+         \x20   1 -> 0x00401260\n\
+         \x20   above 2 -> 0x00401270 (default)\n"
+    );
+    let [CaseOutcome::Map(map)] = &outcomes(&data, &[va(site)])[..] else {
+        panic!("no map");
+    };
+    assert_eq!(map.label_offset, None);
+    assert!(matches!(map.evidence, CaseEvidence::Unanchored { .. }));
+}
+
+#[test]
+fn bytes_that_change_the_selector_after_the_bound_give_no_map() {
+    // cmp eax, 2; ja; sub eax, 1; jmp [eax*4+T], reached by nothing
+    let mut pe = Pe::new();
+    pe.code(0x1200, &[0x0f, 0xb6, 0x06, 0x83, 0xf8, 0x02]);
+    short(&mut pe, 0x1206, 0x77, 0x1270);
+    pe.code(0x1208, &[0x83, 0xe8, 0x01]);
+    table_jump(&mut pe, 0x120b, 0x85, 0x1240);
+    table(&mut pe, 0x1240, &[0x1250, 0x1260, 0x1250]);
+    returns(&mut pe, &[0x1250, 0x1260, 0x1270]);
+    let data = pe.build();
+    let text = printed(&data, &[0x120b], None);
+    assert!(
+        text.starts_with("40120b: no recovered code covers this address"),
+        "{text}"
+    );
+    // Without any bound evidence, the line of the Python reference.
+    let mut pe = Pe::new();
+    pe.code(0x1200, &[0x0f, 0xb6, 0x06]);
+    table_jump(&mut pe, 0x1203, 0x85, 0x1240);
+    table(&mut pe, 0x1240, &[0x1250]);
+    returns(&mut pe, &[0x1250]);
+    assert_eq!(
+        printed(&pe.build(), &[0x1203], None),
+        "401203: no cmp and ja bounding the selector right before the jump\n"
+    );
+}
+
+#[test]
+fn an_unanchored_byte_table_and_mask_are_read_like_a_flow_table() {
+    let mut pe = Pe::new();
+    // movzx eax, byte [esi]; cmp eax, 3; ja; movzx eax, byte [eax+B]; jmp [eax*4+T]
+    pe.code(0x1200, &[0x0f, 0xb6, 0x06, 0x83, 0xf8, 0x03]);
+    short(&mut pe, 0x1206, 0x77, 0x1270);
+    pe.code(0x1208, &[0x0f, 0xb6, 0x80]);
+    pe.pointer(0x120b, 0x1230);
+    table_jump(&mut pe, 0x120f, 0x85, 0x1240);
+    pe.code(0x1230, &[1, 0, 0, 1]);
+    table(&mut pe, 0x1240, &[0x1250, 0x1260]);
+    returns(&mut pe, &[0x1250, 0x1260, 0x1270]);
+    // mov eax, [esi]; and eax, 1; jmp [eax*4+T]
+    pe.code(0x1300, &[0x8b, 0x06, 0x83, 0xe0, 0x01]);
+    table_jump(&mut pe, 0x1305, 0x85, 0x1340);
+    table(&mut pe, 0x1340, &[0x1350, 0x1360]);
+    returns(&mut pe, &[0x1350, 0x1360]);
+    let text = printed(&pe.build(), &[0x120f, 0x1305], None);
+    assert_eq!(
+        text,
+        "0x0040120f case on eax (0..3), jump table 0x00401240, byte table 0x00401230\n\
+         \x20   evidence: unanchored, read from the bytes before the jump, since no recovered \
+         code covers it\n\
+         \x20   0, 3 -> 0x00401260\n\
+         \x20   1, 2 -> 0x00401250\n\
+         \x20   above 3 -> 0x00401270 (default)\n\
+         0x00401305 case on eax (0..1), jump table 0x00401340\n\
+         \x20   evidence: unanchored, read from the bytes before the jump, since no recovered \
+         code covers it\n\
+         \x20   selector bounded by and eax, 1, without a default\n\
+         \x20   0 -> 0x00401350\n\
+         \x20   1 -> 0x00401360\n"
+    );
+}
+
+#[test]
+fn an_unrelocated_unanchored_table_gives_no_map() {
+    let (mut pe, site) = unanchored(&[]);
+    pe.relocations.retain(|&rva| rva != 0x1244);
+    pe.relocations.push(0x1300);
+    let text = printed(&pe.build(), &[site], None);
+    assert!(
+        text.starts_with("401208: no recovered code covers this address"),
+        "{text}"
+    );
+}
+
+#[test]
+fn the_answers_do_not_depend_on_the_order_or_repetition_of_the_sites() {
+    let (mut pe, site) = exported(&[0x83, 0xc0, 0xde]);
+    // A second function with a mask table, and a site read from the bytes.
+    pe.export("Mask", 0x1400);
+    pe.code(
+        0x1400,
+        &[0x55, 0x8b, 0xec, 0x8b, 0x45, 0x08, 0x83, 0xe0, 0x01],
+    );
+    table_jump(&mut pe, 0x1409, 0x85, 0x1440);
+    table(&mut pe, 0x1440, &[0x1450, 0x1460]);
+    returns(&mut pe, &[0x1450, 0x1460]);
+    pe.code(0x1600, &[0x0f, 0xb6, 0x06, 0x83, 0xf8, 0x01]);
+    short(&mut pe, 0x1606, 0x77, 0x1670);
+    table_jump(&mut pe, 0x1608, 0x85, 0x1640);
+    table(&mut pe, 0x1640, &[0x1650, 0x1660]);
+    returns(&mut pe, &[0x1650, 0x1660, 0x1670]);
+    let data = pe.build();
+    let sites = [site, 0x1409, 0x1608, 0x1100, 0x1fff, 0x1140];
+    let alone: Vec<CaseOutcome> = sites
+        .iter()
+        .map(|&rva| outcomes(&data, &[va(rva)]).remove(0))
+        .collect();
+    let forward: Vec<Va> = sites.iter().map(|&rva| va(rva)).collect();
+    assert_eq!(outcomes(&data, &forward), alone);
+    let mut backward = forward.clone();
+    backward.reverse();
+    let mut expected = alone.clone();
+    expected.reverse();
+    assert_eq!(outcomes(&data, &backward), expected);
+    let mut repeated = forward.clone();
+    repeated.extend_from_slice(&forward);
+    let mut twice = alone.clone();
+    twice.extend_from_slice(&alone);
+    assert_eq!(outcomes(&data, &repeated), twice);
+    assert!(
+        alone
+            .iter()
+            .filter(|outcome| matches!(outcome, CaseOutcome::Map(_)))
+            .count()
+            == 3
+    );
+}
+
+#[test]
+fn a_quota_only_takes_answers_away() {
+    let (pe, site) = unanchored(&[0x83, 0xc0, 0xde]);
+    let mut pe = pe;
+    pe.export("Dispatch", 0x1100);
+    pe.code(
+        0x1100,
+        &[0x55, 0x8b, 0xec, 0x8b, 0x45, 0x08, 0x83, 0xe0, 0x01],
+    );
+    table_jump(&mut pe, 0x1109, 0x85, 0x1140);
+    table(&mut pe, 0x1140, &[0x1150, 0x1160]);
+    returns(&mut pe, &[0x1150, 0x1160]);
+    let data = pe.build();
+    let sites = [va(0x1100), va(0x1109), va(site), va(0x1150), va(0x1fff)];
+    let full = outcomes(&data, &sites);
+    assert_eq!(
+        full.iter()
+            .filter(|outcome| matches!(outcome, CaseOutcome::Map(_)))
+            .count(),
+        2
+    );
+    let mut stopped = 0;
+    for session_work in (0..24).map(|shift| (1u64 << shift) - 1) {
+        let mut budget = Budget::default();
+        let view = PeView::parse(&data, &mut budget).unwrap();
+        let mut limits = CfgLimits::for_budget(&budget, u64::from(view.image_size()));
+        limits.session_work = session_work;
+        let mut analysis = Analysis::with_session_limits(&view, &mut budget, limits);
+        let report = case_maps(&mut analysis, &sites).unwrap();
+        let missing = report
+            .outcomes
+            .iter()
+            .filter(|outcome| matches!(outcome, CaseOutcome::NotAnalyzed(_)))
+            .count() as u64;
+        assert_eq!(missing, report.not_analyzed, "{report:?}");
+        assert_eq!(missing > 0, report.stopped_at.is_some(), "{report:?}");
+        stopped += u64::from(missing > 0);
+        for (outcome, whole) in report.outcomes.iter().zip(&full) {
+            assert!(
+                outcome == whole || matches!(outcome, CaseOutcome::NotAnalyzed(_)),
+                "{session_work} {outcome:?} {whole:?}"
+            );
+        }
+    }
+    assert!(stopped > 0);
+}
+
+#[test]
+fn the_work_grows_with_the_entries_of_the_map() {
+    let work = |entries: u32| {
+        let mut pe = Pe::new();
+        pe.export("Wide", 0x1100);
+        pe.code(0x1100, &[0x55, 0x8b, 0xec, 0x8b, 0x45, 0x08, 0x3d]);
+        pe.code(0x1107, &(entries - 1).to_le_bytes());
+        short(&mut pe, 0x110b, 0x77, 0x1170);
+        table_jump(&mut pe, 0x110d, 0x85, 0x1200);
+        let targets: Vec<u32> = (0..entries).map(|entry| 0x1150 + 4 * (entry % 4)).collect();
+        table(&mut pe, 0x1200, &targets);
+        returns(&mut pe, &[0x1150, 0x1154, 0x1158, 0x115c, 0x1170]);
+        let data = pe.build();
+        let mut budget = Budget::default();
+        let view = PeView::parse(&data, &mut budget).unwrap();
+        let mut analysis = Analysis::new(&view, &mut budget);
+        let report = case_maps(&mut analysis, &[va(0x110d)]).unwrap();
+        let CaseOutcome::Map(map) = &report.outcomes[0] else {
+            panic!("no map {report:?}");
+        };
+        assert_eq!(map.slots.len(), entries as usize);
+        drop(analysis);
+        budget.used().work
+    };
+    let (small, large) = (work(4), work(100));
+    // Each value costs at least its slot read, whatever else the flow costs.
+    assert!(large >= small + 96 * 4, "{small} {large}");
+}
+
+#[test]
+fn site_addresses_are_read_as_the_python_reference_reads_them() {
+    for (text, value) in [
+        ("401000", Some(0x40_1000)),
+        ("0x401000", Some(0x40_1000)),
+        ("0X40_10_00", Some(0x40_1000)),
+        ("0x_40", Some(0x40)),
+        (" 40\t", Some(0x40)),
+        ("_40", None),
+        ("40_", None),
+        ("4__0", None),
+        ("0x", None),
+        ("", None),
+        ("-40", None),
+        ("+0x40", Some(0x40)),
+        ("+-40", None),
+        ("Dispatch", None),
+        ("40g", None),
+    ] {
+        assert_eq!(parse_site(text), value, "{text:?}");
+    }
+}

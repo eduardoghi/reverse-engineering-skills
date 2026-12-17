@@ -33,10 +33,9 @@ mod tables;
 use exceptions::{FramePoints, PointRole};
 use rounds::StructureState;
 use rtl::Mark;
-pub(crate) use tables::RelocationIndex;
-use tables::table_form;
 #[cfg(test)]
 pub(crate) use tables::table_record_size;
+pub(crate) use tables::{RelocationIndex, RunBound, run_bound, run_table, table_form};
 
 const STRONG_TRANSFER_EVIDENCE: u8 =
     StartEvidence::EXPORT | StartEvidence::PUBLISHED_METHOD | StartEvidence::VMT_SLOT;

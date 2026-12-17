@@ -5,6 +5,7 @@
 
 mod address;
 pub mod analysis;
+pub mod case;
 pub mod cfg;
 pub mod claim;
 pub mod code_index;
