@@ -4,8 +4,9 @@
 //! keep, mark or drop each site, and the budget.
 
 use bpl_xref::analysis::{Analysis, BranchSite, Enumeration};
-use bpl_xref::cfg::CfgLimits;
+use bpl_xref::cfg::{CfgLimits, CfgResource};
 use bpl_xref::claim::SiteClaim;
+use bpl_xref::locate::Exhaustion;
 use bpl_xref::sites::{BranchForm, DirectSite, SCAN_BLOCK, SCAN_UNITS_PER_BYTE, scan_direct_sites};
 use bpl_xref::{
     Budget, CallsError, CallsOptions, CallsReport, Limits, PeView, StoppedScan, Va, calls_command,
@@ -655,55 +656,180 @@ fn a_refused_attribution_marks_every_site_and_states_no_owner() {
     );
 }
 
-/// Under every parent work limit, the command either fails or prints only
-/// what its evidence allows. An interrupted enumeration never reads as an
-/// absence of references, and a refused attribution never names an owner.
+/// Targets with every kind of site line, `CALLEE` with a `call`, a second
+/// callee with a `jcc` and a `jmp` only, an import slot with a `ptr` only,
+/// and one target without sites.
+fn mixed_image() -> (Vec<u8>, Vec<String>) {
+    const SLOT: u32 = 0x4900;
+    const IMPORTER: u32 = 0x1300;
+    const JUMPER: u32 = 0x1400;
+    const NOWHERE: u32 = 0x1500;
+    const SECOND: u32 = 0x1600;
+    let mut pe = callee();
+    caller(&mut pe, START, &[0x5d, 0xc3]);
+    pe.import = Some(("Sleep".to_owned(), SLOT));
+    pe.code(IMPORTER, &[0x55, 0x8b, 0xec, 0xff, 0x15]);
+    pe.code(IMPORTER + 5, &(va(SLOT).0 as u32).to_le_bytes());
+    pe.code(IMPORTER + 9, &[0x5d, 0xc3]);
+    // `test eax, eax; je SECOND; jmp SECOND`.
+    pe.code(JUMPER, &[0x55, 0x8b, 0xec, 0x85, 0xc0]);
+    pe.code(
+        JUMPER + 5,
+        &rel32(&[0x0f, 0x84], va(JUMPER + 5).0 as u32, va(SECOND).0 as u32),
+    );
+    pe.code(
+        JUMPER + 11,
+        &rel32(&[0xe9], va(JUMPER + 11).0 as u32, va(SECOND).0 as u32),
+    );
+    pe.code(NOWHERE, &[0x55, 0x8b, 0xec, 0x5d, 0xc3]);
+    pe.code(SECOND, &[0x55, 0x8b, 0xec, 0x5d, 0xc3]);
+    let args = vec![
+        hex(va(CALLEE)),
+        hex(va(SECOND)),
+        hex(va(SLOT)),
+        hex(va(NOWHERE)),
+    ];
+    (pe.build(), args)
+}
+
+/// A line of a site, as `run_calls` prints it, whatever its kind.
+fn is_site_line(line: &str) -> bool {
+    let Some(rest) = line.strip_prefix("    ") else {
+        return false;
+    };
+    let Some((kind, address)) = rest.split_once(' ') else {
+        return false;
+    };
+    let kind = kind.strip_suffix('?').unwrap_or(kind);
+    !kind.is_empty()
+        && kind.bytes().all(|byte| byte.is_ascii_lowercase())
+        && address.len() == 10
+        && address.starts_with("0x")
+        && address[2..].bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+/// The sites listed for each target, and the lines that close its list.
+fn blocks(out: &str) -> Vec<(String, usize, Vec<&str>)> {
+    let mut blocks: Vec<(String, usize, Vec<&str>)> = Vec::new();
+    for line in out.lines() {
+        if line.starts_with("0x") {
+            blocks.push((line.to_owned(), 0, Vec::new()));
+        } else if let Some(block) = blocks.last_mut() {
+            if is_site_line(line) {
+                block.1 += 1;
+            } else if line.starts_with("    ") && !line.starts_with("        ") {
+                block.2.push(line);
+            }
+        }
+    }
+    blocks
+}
+
+/// Under every parent work and memory limit, the command either fails or
+/// prints only what its evidence allows. An interrupted enumeration never
+/// reads as an absence of references, every target that lists sites says
+/// that its list may be partial, each naming the quota that stopped it, and
+/// a refused attribution never names an owner.
 #[test]
-fn every_work_limit_keeps_the_output_honest() {
-    let (data, inner) = image();
-    let args = [hex(va(CALLEE)), hex(inner)];
-    let (_, full) = run(&data, &args, CallsOptions::default(), Limits::default());
-    full.unwrap();
-    let mut probe = Budget::default();
-    let view = PeView::parse(&data, &mut probe).unwrap();
-    let mut out = Vec::new();
-    let _ = calls_command(&mut out, &view, &args, CallsOptions::default(), &mut probe);
-    let needed = probe.used().work;
-    let mut seen_interrupted = false;
-    let mut seen_partial = false;
+fn every_limit_keeps_the_output_honest() {
+    let (data, args) = mixed_image();
+    let (full, report) = run(&data, &args, CallsOptions::default(), Limits::default());
+    let report = report.unwrap();
+    // The full output lists every kind of site line, one per site kept.
+    let sites = report.summary.attribution.sites;
+    let kept = sites.confirmed.total() + sites.unverified + sites.not_analyzed + sites.not_code;
+    let listed: usize = blocks(&full).iter().map(|block| block.1).sum();
+    assert_eq!(listed as u64, kept, "{full}");
+    for kind in ["    call", "    jmp", "    je", "    ptr"] {
+        assert!(
+            full.contains(&format!("{kind} 0x")) || full.contains(&format!("{kind}? 0x")),
+            "{kind} in {full}"
+        );
+    }
+    assert_eq!(
+        blocks(&full)
+            .iter()
+            .map(|block| block.1)
+            .collect::<Vec<_>>(),
+        [1, 2, 1, 0],
+        "{full}"
+    );
+    let mut seen = std::collections::BTreeSet::new();
     let mut seen_refused = false;
-    let mut step = 1;
-    let mut work = 0;
-    while work <= needed {
-        let limits = Limits {
-            work,
-            ..Limits::default()
-        };
-        let mut budget = Budget::new(limits);
-        let Ok(view) = PeView::parse(&data, &mut budget) else {
-            work += step;
-            continue;
-        };
+    let mut most_partial = 0;
+    // The memory budget interrupts the enumeration of the first image only
+    // after a quota refuses everything else, so the image of one call and an
+    // inside site is swept too.
+    let (single, inner) = image();
+    let images = [(data, args), (single, vec![hex(va(CALLEE)), hex(inner)])];
+    for (data, args) in &images {
+        let (data, args) = (data.as_slice(), args.as_slice());
+        let mut probe = Budget::default();
+        let view = PeView::parse(data, &mut probe).unwrap();
         let mut out = Vec::new();
-        if let Ok(report) =
-            calls_command(&mut out, &view, &args, CallsOptions::default(), &mut budget)
-        {
+        calls_command(&mut out, &view, args, CallsOptions::default(), &mut probe).unwrap();
+        let used = probe.used();
+        let mut limits = Vec::new();
+        let mut step = 1;
+        let mut work = 0;
+        while work <= used.work {
+            limits.push(Limits {
+                work,
+                ..Limits::default()
+            });
+            work += step;
+            step = (step * 2).min(997);
+        }
+        limits.extend(
+            (0..=used.memory_bytes)
+                .step_by(13)
+                .map(|memory_bytes| Limits {
+                    memory_bytes,
+                    ..Limits::default()
+                }),
+        );
+        for limits in limits {
+            let mut budget = Budget::new(limits);
+            let Ok(view) = PeView::parse(data, &mut budget) else {
+                continue;
+            };
+            let mut out = Vec::new();
+            let Ok(report) =
+                calls_command(&mut out, &view, args, CallsOptions::default(), &mut budget)
+            else {
+                continue;
+            };
             let out = String::from_utf8(out).unwrap();
-            if let Enumeration::Interrupted { .. } = report.summary.enumeration {
-                seen_interrupted = true;
-                assert!(report.stopped_scan.is_some());
-                assert!(!out.contains("no references (it may"), "{out}");
-                // Every listed target says that its list may be partial.
-                let listed = out
-                    .lines()
-                    .filter(|line| line.starts_with("    call"))
-                    .count();
-                let partial = out
-                    .lines()
-                    .filter(|line| line.starts_with("    more references may exist"))
-                    .count();
-                assert_eq!(listed, partial, "{out}");
-                seen_partial |= listed > 0;
+            match report.summary.enumeration {
+                Enumeration::Interrupted { cause, .. } => {
+                    assert!(report.stopped_scan.is_some());
+                    assert!(!out.contains("no references (it may"), "{out}");
+                    let quota = match cause {
+                        Exhaustion::Cfg(CfgResource::ParentWork) => "(work budget)",
+                        Exhaustion::Cfg(CfgResource::ParentMemory) => "(memory budget)",
+                        other => panic!("{other:?}"),
+                    };
+                    // Each target, by itself, closes its list with one line.
+                    let blocks = blocks(&out);
+                    most_partial =
+                        most_partial.max(blocks.iter().filter(|block| block.1 > 0).count());
+                    for (target, listed, closing) in blocks {
+                        let expected = if listed > 0 {
+                            format!(
+                                "    more references may exist, a quota stopped the search {quota}"
+                            )
+                        } else {
+                            format!(
+                                "    no references found before a quota stopped the search {quota}"
+                            )
+                        };
+                        assert_eq!(closing, [expected.as_str()], "{target} in {out}");
+                        seen.insert((quota, listed > 0));
+                    }
+                }
+                Enumeration::Complete { .. } => {
+                    assert!(!out.contains("a quota stopped the search"), "{out}");
+                }
             }
             if report.summary.attribution.first_refusal.is_some() {
                 seen_refused = true;
@@ -719,10 +845,15 @@ fn every_work_limit_keeps_the_output_honest() {
                 );
             }
         }
-        work += step;
-        step = (step * 2).min(997);
     }
-    assert!(seen_interrupted && seen_partial && seen_refused);
+    assert!(seen.contains(&("(work budget)", true)));
+    // Some interrupted run lists the sites of more than one target.
+    assert!(most_partial >= 2, "{most_partial}");
+    assert!(seen.contains(&("(work budget)", false)));
+    // The memory budget stops these images only before any site is listed.
+    // A unit test of `calls` checks its line after listed sites.
+    assert!(seen.contains(&("(memory budget)", false)));
+    assert!(seen_refused);
 }
 
 /// Under every parent work and memory limit that lets the command finish
