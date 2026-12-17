@@ -377,3 +377,37 @@ fn a_refused_stub_decode_keeps_the_frame_and_the_refusal() {
         );
     }
 }
+
+/// A frame that only its weak flow recognizes, whose stub start another
+/// exact flow reads inside `mov eax, imm32`. The weak reading of the stub
+/// start still counts against the exact inside reading, so the site is kept
+/// as a conflict and nothing is dropped.
+#[test]
+fn a_stub_start_of_a_weak_frame_keeps_an_exact_inside_reading() {
+    let mut code = Code::new(Mode::Signature);
+    frame(&mut code, &OPEN);
+    code.at(0x1100, &[0x55, 0x8b, 0xec]);
+    code.jmp(0x1103, INTO);
+    let data = image(&code, None);
+    let [claim] = claims(&data, &code, &[va(HANDLER)])[..] else {
+        unreachable!()
+    };
+    assert_eq!(
+        claim.site,
+        SiteClaim::Unverified(SiteDoubt::Conflict {
+            first: va(0x1100),
+            second: va(FRAME),
+        }),
+        "{claim:?}"
+    );
+    assert!(!claim.site.is_omitted());
+    // The owner axis sees two holders of the same strength, one exact.
+    assert_eq!(
+        claim.owner,
+        OwnerClaim::Conflict {
+            first: va(0x1100),
+            second: va(FRAME),
+            reached: 1,
+        }
+    );
+}

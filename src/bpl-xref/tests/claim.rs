@@ -3,8 +3,8 @@
 //! Owner and site claims over real flows of generated images.
 
 use bpl_xref::cfg::{
-    CfgBudget, CfgLimits, CfgResource, FlowCache, FlowOptions, FlowStatus, InstructionAt,
-    RedecodeKind,
+    CfgBudget, CfgLimits, CfgResource, FlowCache, FlowFailure, FlowOptions, FlowStatus,
+    InstructionAt, RedecodeKind,
 };
 use bpl_xref::claim::{
     AddressClaim, Exclusion, Gap, Link, OperandClaim, OperandDoubt, OperandField, OperandSite,
@@ -732,6 +732,8 @@ fn generated(state: &mut u64) -> (Vec<u8>, Vec<u32>) {
             9 if next() % 4 == 0 => text.extend_from_slice(&[0xff, 0xe0]),
             // `call eax`, which returns.
             10 => text.extend_from_slice(&[0xff, 0xd0]),
+            // `ud2`, a trap whose successor no flow models.
+            11 if next() % 2 == 0 => text.extend_from_slice(&[0x0f, 0x0b]),
             _ => text.push(0x50 + (next() % 8) as u8),
         }
     }
@@ -757,6 +759,21 @@ fn flow_holds(
             .data_ranges
             .iter()
             .any(|range| rva.0.wrapping_sub(range.start_rva) < range.len)
+}
+
+/// Whether the flow of `start` shows that it reaches nothing it does not
+/// hold, exhaustive or with a start that decodes nothing.
+fn flow_excludes(
+    cache: &mut FlowCache,
+    budget: &mut CfgBudget<'_>,
+    parts: (&PeView<'_>, &CodeIndex<'_>, &ImportTable<'_>),
+    start: Va,
+) -> bool {
+    let (view, index, imports) = parts;
+    let flow = cache
+        .get(view, index, imports, start, FlowOptions::LOCATE, budget)
+        .unwrap();
+    flow.exhaustive() || flow.status == FlowStatus::Failed(FlowFailure::InvalidStart)
 }
 
 /// Whether the flow of `start` decodes an instruction that starts at
@@ -800,7 +817,7 @@ fn flow_starts(
 fn claims_are_order_independent_and_facts_rest_on_flows_that_hold_the_address() {
     let mut state = 0xc1a1_5eedu64;
     let (mut exclusive, mut reached, mut confirmed, mut omitted) = (0, 0, 0, 0);
-    let (mut conflicts, mut unsettled, mut windows) = (0, 0, 0);
+    let (mut conflicts, mut unsettled, mut windows, mut unmodeled) = (0, 0, 0, 0);
     let span = u64::from(FlowOptions::LOCATE.max_span);
     for image in 0..90 {
         let (text, prologues) = generated(&mut state);
@@ -887,6 +904,10 @@ fn claims_are_order_independent_and_facts_rest_on_flows_that_hold_the_address() 
                             !flow_holds(&mut fresh, &mut wide, parts, rival, address),
                             "{rival:?} also holds {address:?}"
                         );
+                        assert!(
+                            flow_excludes(&mut fresh, &mut wide, parts, rival),
+                            "{rival:?} is not exhaustive for exclusive {address:?}"
+                        );
                     }
                 }
                 OwnerClaim::Reached { gap, .. } => {
@@ -894,6 +915,7 @@ fn claims_are_order_independent_and_facts_rest_on_flows_that_hold_the_address() 
                     match gap {
                         Gap::UnsettledCompetitor { .. } => unsettled += 1,
                         Gap::Window { .. } => windows += 1,
+                        Gap::NotExhaustive { .. } => unmodeled += 1,
                         _ => {}
                     }
                 }
@@ -917,6 +939,11 @@ fn claims_are_order_independent_and_facts_rest_on_flows_that_hold_the_address() 
                             !flow_starts(&mut fresh, &mut wide, parts, start, address),
                             "{start:?} starts an instruction at dropped {address:?}"
                         );
+                        assert!(
+                            flow_holds(&mut fresh, &mut wide, parts, start, address)
+                                || flow_excludes(&mut fresh, &mut wide, parts, start),
+                            "{start:?} could reach dropped {address:?}"
+                        );
                     }
                 }
                 SiteClaim::Unverified(_) => {}
@@ -930,4 +957,5 @@ fn claims_are_order_independent_and_facts_rest_on_flows_that_hold_the_address() 
         conflicts > 50 && unsettled > 50 && windows > 50,
         "{conflicts} {unsettled} {windows}"
     );
+    assert!(unmodeled > 20, "{unmodeled}");
 }

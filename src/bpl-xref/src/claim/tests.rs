@@ -820,10 +820,76 @@ fn places_refusals_and_empty_windows_keep_their_states() {
     );
 }
 
-/// Over generated combinations, every positive or dropping claim rests on
-/// what the module documentation requires, and every refusal is kept.
+/// Exactness as the module documentation defines it, written apart from
+/// `Unsettled::of` and `exact`. Complete, an exact overlap resolution,
+/// reliable for the Locator and no reference that leaves a path open.
+fn spec_exact(candidate: &Candidate) -> bool {
+    candidate.via.status == FlowStatus::Complete
+        && candidate.via.overlap_resolution == OverlapResolution::Exact
+        && candidate.reliable
+        && candidate.open.is_none()
+}
+
+/// A competitor that shows that it does not reach the address, as
+/// `DecodedAt::Absent` requires. It holds nothing there, and its flow is
+/// exact and exhaustive, or its start decodes nothing.
+fn spec_excludes(candidate: &Candidate) -> bool {
+    candidate.says == Says::NotCovered
+        && (candidate.via.status == FlowStatus::Failed(FlowFailure::InvalidStart)
+            || (spec_exact(candidate) && candidate.via.exhaustive))
+}
+
+fn spec_holds(candidate: &Candidate) -> bool {
+    matches!(candidate.says, Says::Covered(_) | Says::Stub { .. })
+}
+
+/// Whether the documented rules make the owner exclusive. The strongest
+/// exact holder wins, every other candidate at least as strong excludes
+/// itself, and the window left no start out.
+fn spec_exclusive(all: &[Candidate], cut: bool) -> bool {
+    let Some(top) = all
+        .iter()
+        .filter(|c| spec_exact(c) && spec_holds(c))
+        .map(strength)
+        .max()
+    else {
+        return false;
+    };
+    let winner = all
+        .iter()
+        .find(|c| spec_exact(c) && spec_holds(c) && strength(c) == top)
+        .unwrap();
+    !cut && all
+        .iter()
+        .filter(|c| c.start.va != winner.start.va && strength(c) >= top)
+        .all(spec_excludes)
+}
+
+/// Whether the documented rules drop the site. One exact reading inside an
+/// instruction or table, every other candidate the same exact reading or
+/// excluded, and the window left no start out.
+fn spec_omitted(all: &[Candidate], cut: bool) -> bool {
+    let Some(inside) = all.iter().find_map(|c| match c.says {
+        Says::Covered(at @ (Coverage::Inside { .. } | Coverage::Data { .. })) if spec_exact(c) => {
+            Some(at)
+        }
+        _ => None,
+    }) else {
+        return false;
+    };
+    !cut && all
+        .iter()
+        .all(|c| (spec_exact(c) && c.says == Says::Covered(inside)) || spec_excludes(c))
+}
+
+/// Over generated combinations, the claims agree with an oracle written
+/// from the module documentation alone (`spec_exact`, `spec_excludes`), in
+/// both directions for exclusivity and omission, and every positive claim
+/// rests on exact evidence. The combinations include competitors that are
+/// settled but not exhaustive, invalid starts, refused stub decodes and stub
+/// starts whose branch goes elsewhere.
 #[test]
-fn claims_rest_on_their_evidence_over_generated_candidates() {
+fn claims_agree_with_an_independent_oracle_over_generated_candidates() {
     let mut state = 0x0c1a_1300u64;
     let mut next = |bound: u64| {
         state = state
@@ -840,61 +906,107 @@ fn claims_rest_on_their_evidence_over_generated_candidates() {
         }),
         Says::NotCovered,
         Says::NotCovered,
+        Says::NotCovered,
         Says::Unreached,
         stub(SITE, BRANCH),
+        stub(
+            SITE,
+            StubStart::Branch {
+                len: 5,
+                target: 0x40_1d00,
+            },
+        ),
         stub(SITE, StubStart::Other),
+        stub(SITE, StubStart::Undecoded(CfgResource::Redecode)),
         stub(SITE - 5, StubStart::NotStart),
         Says::Exhausted(CfgResource::Redecode),
     ];
-    let kinds: [fn(u64, u8, Says) -> Candidate; 6] = [exact, exact, exact, stopped, open, greedy];
+    let invalid = |start: u64, bits: u8, says: Says| {
+        let flow = via(
+            start,
+            bits,
+            FlowStatus::Failed(FlowFailure::InvalidStart),
+            OverlapResolution::Exact,
+        );
+        candidate(flow, false, None, says)
+    };
+    let unexhausted = |start: u64, bits: u8, says: Says| {
+        let mut flow = unmodeled(start, bits);
+        flow.says = says;
+        flow
+    };
     let strengths = [WEAK, MEDIUM, STRONG];
     let (mut exclusive, mut reached, mut confirmed, mut omitted, mut by_stub) = (0, 0, 0, 0, 0);
-    for _ in 0..40_000 {
+    let (mut operands, mut kept_by_open) = (0, 0);
+    for _ in 0..60_000 {
         let count = next(5) as usize;
         let all: Vec<Candidate> = (0..count)
             .map(|slot| {
-                let kind = if next(9) == 0 {
-                    broken
-                } else {
-                    kinds[next(6) as usize]
+                let start = 0x40_1000 - 8 * slot as u64;
+                let bits = strengths[next(3) as usize];
+                let said = says[next(says.len() as u64) as usize];
+                let mut made = match next(10) {
+                    0 => broken(start, bits, said),
+                    1 => stopped(start, bits, said),
+                    2 => open(start, bits, said),
+                    3 => greedy(start, bits, said),
+                    4 => unexhausted(start, bits, said),
+                    5 if said == Says::NotCovered => invalid(start, bits, said),
+                    _ => exact(start, bits, said),
                 };
-                kind(
-                    0x40_1000 - 8 * slot as u64,
-                    strengths[next(3) as usize],
-                    says[next(says.len() as u64) as usize],
-                )
+                if next(2) == 0 {
+                    made.operand = Some(Encoded {
+                        field: OperandField::Displacement,
+                        value: if next(4) == 0 {
+                            0x40_1d00
+                        } else {
+                            TARGET.0 as u32
+                        },
+                    });
+                }
+                made
             })
             .collect();
         let cut = next(3) == 0;
         let both = claim(&all, cut);
         let find = |start: Va| all.iter().find(|c| c.start.va == start).unwrap();
-        let any_exhausted = all.iter().any(|c| matches!(c.says, Says::Exhausted(_)));
-        assert_eq!(both.refusal.is_some(), any_exhausted, "{all:?}");
+        let any_refused = all.iter().any(|c| {
+            matches!(
+                c.says,
+                Says::Exhausted(_)
+                    | Says::Stub {
+                        start: StubStart::Undecoded(_),
+                        ..
+                    }
+            )
+        });
+        assert_eq!(both.refusal.is_some(), any_refused, "{all:?}");
+        assert_eq!(
+            both.owner.is_exclusive(),
+            spec_exclusive(&all, cut),
+            "{all:?} {cut} {both:?}"
+        );
+        assert_eq!(
+            both.site.is_omitted(),
+            spec_omitted(&all, cut),
+            "{all:?} {cut} {both:?}"
+        );
+        if !both.site.is_omitted()
+            && all
+                .iter()
+                .any(|c| c.says == Says::NotCovered && spec_exact(c) && !c.via.exhaustive)
+        {
+            kept_by_open += 1;
+        }
         if let Some((start, link)) = both.owner.reached() {
             let winner = find(start);
-            assert!(super::exact(winner));
+            assert!(spec_exact(winner));
             match link {
                 Link::Flow => assert!(matches!(winner.says, Says::Covered(_))),
                 Link::FrameStub { .. } => assert!(matches!(winner.says, Says::Stub { .. })),
             }
-            // No other candidate of the winner's strength holds the address.
-            for other in all.iter().filter(|c| c.start.va != start) {
-                if strength(other) == strength(winner) {
-                    assert!(!matches!(other.says, Says::Covered(_) | Says::Stub { .. }));
-                }
-            }
             if both.owner.is_exclusive() {
                 exclusive += 1;
-                assert!(!cut);
-                for other in all.iter().filter(|c| c.start.va != start) {
-                    if strength(other) >= strength(winner) {
-                        assert!(Unsettled::of(&other.via, other.open).is_none());
-                        assert!(!matches!(
-                            other.says,
-                            Says::Covered(_) | Says::Stub { .. } | Says::Exhausted(_)
-                        ));
-                    }
-                }
             } else {
                 reached += 1;
             }
@@ -903,55 +1015,59 @@ fn claims_rest_on_their_evidence_over_generated_candidates() {
             SiteClaim::Confirmed { by, proof, len, .. } => {
                 confirmed += 1;
                 let proven = find(by);
-                assert!(super::exact(proven));
+                assert!(spec_exact(proven));
                 match proof {
                     SiteProof::Flow => {
                         assert_eq!(proven.says, Says::Covered(Coverage::Start { len }))
                     }
-                    SiteProof::FrameStub { .. } => {
+                    SiteProof::FrameStub { target, .. } => {
                         by_stub += 1;
-                        assert!(matches!(
-                            proven.says,
-                            Says::Stub {
-                                start: StubStart::Branch { .. },
-                                ..
-                            }
-                        ));
+                        assert_eq!(target, TARGET);
+                        assert_eq!(proven.says, stub(SITE, BRANCH));
                     }
                 }
-                // No exact flow holds it inside an instruction.
-                for other in &all {
-                    if super::exact(other) {
-                        assert!(!matches!(
-                            other.says,
-                            Says::Covered(Coverage::Inside { .. } | Coverage::Data { .. })
-                        ));
-                    }
-                }
-            }
-            site if site.is_omitted() => {
-                omitted += 1;
-                assert!(!cut);
-                for other in &all {
-                    assert!(Unsettled::of(&other.via, other.open).is_none());
+                // No exact flow reads the site otherwise.
+                for other in all.iter().filter(|c| spec_exact(c)) {
                     assert!(!matches!(
                         other.says,
-                        Says::Covered(Coverage::Start { .. })
-                            | Says::Stub { .. }
-                            | Says::Unreached
-                            | Says::Exhausted(_)
+                        Says::Covered(Coverage::Inside { .. } | Coverage::Data { .. })
                     ));
-                    if matches!(other.says, Says::Covered(_)) {
-                        assert!(super::exact(other));
+                    if let Says::Covered(Coverage::Start { len: other }) = other.says {
+                        assert_eq!(other, len);
                     }
                 }
             }
+            site if site.is_omitted() => omitted += 1,
             _ => {}
+        }
+        // The operand axis never drops, and confirms only an exact field
+        // that encodes the target, with no exact reading against it.
+        let operand = decide_operand(&evidence(SITE, &all, cut), TARGET);
+        assert_eq!(operand.owner, both.owner);
+        if let OperandClaim::Confirmed { start, len, by, .. } = operand.site {
+            operands += 1;
+            let proven = find(by);
+            assert!(spec_exact(proven));
+            assert_eq!(proven.says, Says::Covered(Coverage::Inside { start, len }));
+            assert_eq!(proven.operand.map(|o| u64::from(o.value)), Some(TARGET.0));
+            for other in all.iter().filter(|c| spec_exact(c)) {
+                match other.says {
+                    Says::Covered(at) => assert_eq!(at, Coverage::Inside { start, len }),
+                    Says::Stub { handler, .. } => {
+                        assert_ne!(u64::from(handler) + BASE, SITE)
+                    }
+                    _ => {}
+                }
+            }
         }
     }
     assert!(
         exclusive > 500 && reached > 500 && confirmed > 500 && omitted > 100 && by_stub > 100,
         "{exclusive} {reached} {confirmed} {omitted} {by_stub}"
+    );
+    assert!(
+        operands > 500 && kept_by_open > 100,
+        "{operands} {kept_by_open}"
     );
 }
 
