@@ -136,6 +136,16 @@ type Outcome = Result<[u8; 32], Partial>;
 /// Receives each canonical line with the address of its instruction.
 type LineVisitor<'v> = &'v mut dyn FnMut(Va, &str);
 
+/// The canonical lines of the queried function, kept with a charge until
+/// its result is decided.
+#[derive(Default)]
+struct Lines {
+    text: String,
+    /// The address of the instruction of each line and the end of the line
+    /// in `text`.
+    ends: Vec<(Va, usize)>,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Token {
     Recursion(u32),
@@ -178,7 +188,8 @@ struct Sink<'m, 'v> {
     /// Tokens of the unnamed callees, by address.
     tokens: &'m [(Va, Token)],
     hasher: Sha256,
-    visit: Option<LineVisitor<'v>>,
+    /// Where the lines go when the queried function asked for them.
+    lines: Option<&'v mut Lines>,
 }
 
 /// One frame of the evaluation at depth above 0. Its callees are those of
@@ -237,8 +248,10 @@ impl<'a> Fingerprinter<'a> {
     }
 
     /// Like [`Fingerprinter::fingerprint`], and gives `visit` every
-    /// canonical line of the function as it is hashed, after the version
-    /// line, with the address of its instruction.
+    /// canonical line of the function that was hashed, after the version
+    /// line, with the address of its instruction. The lines are given only
+    /// with a digest, once it is complete, so a partial result or an error
+    /// gives none.
     pub fn lines(
         &mut self,
         analysis: &mut Analysis<'a, '_>,
@@ -269,8 +282,18 @@ impl<'a> Fingerprinter<'a> {
         if self.label(analysis, va)?.is_none() && !prologue(analysis.image(), va) {
             return Ok(Fingerprint::NotAStart);
         }
-        Ok(match self.evaluate(analysis, va, visit)? {
-            Ok(digest) => Fingerprint::Digest(digest),
+        let mut lines = visit.is_some().then(Lines::default);
+        Ok(match self.evaluate(analysis, va, lines.as_mut())? {
+            Ok(digest) => {
+                if let (Some(visit), Some(lines)) = (visit, &lines) {
+                    let mut from = 0;
+                    for &(at, end) in &lines.ends {
+                        visit(at, &lines.text[from..end]);
+                        from = end;
+                    }
+                }
+                Fingerprint::Digest(digest)
+            }
             Err(partial) => Fingerprint::Partial(partial),
         })
     }
@@ -292,10 +315,10 @@ impl<'a> Fingerprinter<'a> {
         &mut self,
         analysis: &mut Analysis<'a, '_>,
         root: Va,
-        mut visit: Option<LineVisitor<'_>>,
+        mut lines: Option<&mut Lines>,
     ) -> Result<Outcome, AnalysisError> {
         self.ensure_exports(analysis)?;
-        let forced = visit.is_some();
+        let forced = lines.is_some();
         if self.depth == 0 {
             let key = Key {
                 start: root,
@@ -305,7 +328,7 @@ impl<'a> Fingerprinter<'a> {
             if !forced && let Some(&outcome) = self.memo.get(&key) {
                 return Ok(outcome);
             }
-            let outcome = self.final_pass(analysis, &key, &[], visit)?;
+            let outcome = self.final_pass(analysis, &key, &[], lines)?;
             self.remember(analysis, key, outcome)?;
             return Ok(outcome);
         }
@@ -368,8 +391,8 @@ impl<'a> Fingerprinter<'a> {
                 Some(partial) => Err(partial),
                 None => {
                     frame.tokens.sort_unstable_by_key(|&(callee, _)| callee);
-                    let visit = if stack.is_empty() { visit.take() } else { None };
-                    self.final_pass(analysis, &frame.key, &frame.tokens, visit)?
+                    let lines = if stack.is_empty() { lines.take() } else { None };
+                    self.final_pass(analysis, &frame.key, &frame.tokens, lines)?
                 }
             };
             self.remember(analysis, frame.key, outcome)?;
@@ -565,7 +588,7 @@ impl<'a> Fingerprinter<'a> {
         analysis: &mut Analysis<'a, '_>,
         key: &Key,
         tokens: &[(Va, Token)],
-        visit: Option<LineVisitor<'_>>,
+        lines: Option<&mut Lines>,
     ) -> Result<Outcome, AnalysisError> {
         let mut hasher = Sha256::new();
         hasher.update(DOMAIN.as_bytes());
@@ -573,7 +596,7 @@ impl<'a> Fingerprinter<'a> {
             substitute: key.depth > 0,
             tokens,
             hasher,
-            visit,
+            lines,
         };
         let (cause, hasher) = self.pass(analysis, key.start, sink)?;
         Ok(match cause {
@@ -1062,8 +1085,9 @@ fn canonical(
     budget.work(line.len() as u64 / HASH_BYTES_PER_WORK + 1)?;
     sink.hasher.update(b"\n");
     sink.hasher.update(line.as_bytes());
-    if let Some(visit) = sink.visit.as_deref_mut() {
-        visit(instruction.address, line);
+    if let Some(lines) = sink.lines.as_deref_mut() {
+        push(&mut lines.text, line, budget)?;
+        budget.push(&mut lines.ends, (instruction.address, lines.text.len()))?;
     }
     Ok(())
 }

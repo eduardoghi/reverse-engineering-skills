@@ -378,6 +378,43 @@ fn a_parent_budget_that_runs_out_never_gives_a_digest() {
 }
 
 #[test]
+fn lines_come_only_with_a_complete_digest() {
+    let (file, start) = sample(0, |_, f, l| {
+        f.call(l.helper);
+    });
+    let [(_, all)] = lines_of(&file, 1, &[start]).try_into().unwrap();
+    let run = |work: u64| {
+        let mut budget = budget();
+        let image = PeView::parse(&file, &mut budget).unwrap();
+        let mut parent = Budget::new(Limits {
+            memory_bytes: 256 << 20,
+            work,
+            ..Limits::default()
+        });
+        let mut analysis = Analysis::new(&image, &mut parent);
+        let mut lines = Vec::new();
+        let result = Fingerprinter::new(1).lines(&mut analysis, Va(va(start)), |_, line| {
+            lines.push(line.to_owned())
+        });
+        (result, lines, analysis.budget().used().work)
+    };
+    let (_, _, needed) = run(512 << 20);
+    let mut refused = 0;
+    // Each work limit up to the one that completes, so some refusals come
+    // in the middle of the lines of the queried function.
+    for work in needed.saturating_sub(2_000)..=needed {
+        match run(work) {
+            (Ok(Fingerprint::Digest(_)), lines, _) => assert_eq!(lines, all, "{work}"),
+            (_, lines, _) => {
+                assert!(lines.is_empty(), "{work}: {lines:?}");
+                refused += 1;
+            }
+        }
+    }
+    assert!(refused > 0);
+}
+
+#[test]
 fn a_byte_table_counts_its_bytes_only_with_depth() {
     let mut pe = Pe::new();
     let start = 0x1100;
