@@ -8,6 +8,7 @@ use bpl_xref::case::{
     Arithmetic, CaseEvidence, CaseOutcome, UnknownArithmetic, case_maps, parse_site, run_case,
 };
 use bpl_xref::cfg::{CfgLimits, UnresolvedReason};
+use bpl_xref::claim::Gap;
 use bpl_xref::{Budget, PeView, Va};
 
 #[path = "support/locate_images.rs"]
@@ -555,4 +556,65 @@ fn site_addresses_are_read_as_the_python_reference_reads_them() {
     ] {
         assert_eq!(parse_site(text), value, "{text:?}");
     }
+}
+
+/// `F2`, exported at 0x1000, runs `test eax, eax; je` straight to the table
+/// jump at 0x110b, which `F1` bounds with `cmp eax, 2; ja` at 0x1100.
+/// `F1` is exported when `exported_f1`, or only a prologue otherwise.
+fn bypassed(exported_f1: bool) -> Pe {
+    let mut pe = Pe::new();
+    if exported_f1 {
+        pe.export("F1", 0x1100);
+    }
+    pe.export("F2", 0x1000);
+    // push ebp; mov ebp, esp; mov eax, [ebp+8]; cmp eax, 2
+    pe.code(
+        0x1100,
+        &[0x55, 0x8b, 0xec, 0x8b, 0x45, 0x08, 0x83, 0xf8, 0x02],
+    );
+    short(&mut pe, 0x1109, 0x77, 0x1170);
+    table_jump(&mut pe, 0x110b, 0x85, 0x1140);
+    table(&mut pe, 0x1140, &[0x1150, 0x1160, 0x1150]);
+    returns(&mut pe, &[0x1150, 0x1160, 0x1170]);
+    // push ebp; mov ebp, esp; mov eax, [ebp+8]; test eax, eax; je 0x110b
+    pe.code(
+        0x1000,
+        &[0x55, 0x8b, 0xec, 0x8b, 0x45, 0x08, 0x85, 0xc0, 0x0f, 0x84],
+    );
+    pe.code(0x100a, &(0x110b_i32 - 0x100e).to_le_bytes());
+    pe.code(0x100e, &[0x5d, 0xc3]);
+    pe
+}
+
+#[test]
+fn owners_that_conflict_disagree_and_no_window_reads_past_them() {
+    let data = bypassed(true).build();
+    assert_eq!(
+        printed(&data, &[0x110b], None),
+        "40110b: owners disagree (0x00401100 or 0x00401000)\n"
+    );
+}
+
+#[test]
+fn a_reached_owner_with_known_evidence_against_it_says_so() {
+    let data = bypassed(false).build();
+    assert_eq!(
+        printed(&data, &[0x110b], None),
+        "0x0040110b case on eax (0..2), jump table 0x00401140\n\
+         \x20   evidence: reached from 0x00401100, not proven exclusive, since the stronger start \
+         0x00401000 holds it with a weak flow\n\
+         \x20   0, 2 -> 0x00401150\n\
+         \x20   1 -> 0x00401160\n\
+         \x20   above 2 -> 0x00401170 (default)\n"
+    );
+    let [CaseOutcome::Map(map)] = &outcomes(&data, &[va(0x110b)])[..] else {
+        panic!("no map");
+    };
+    assert_eq!(
+        map.evidence,
+        CaseEvidence::NotExclusive {
+            start: va(0x1100),
+            gap: Gap::StrongerCovers { other: va(0x1000) },
+        }
+    );
 }

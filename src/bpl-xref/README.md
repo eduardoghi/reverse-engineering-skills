@@ -1278,14 +1278,22 @@ answers depend on the set of addresses and the budget, not on their order.
 
 - An owner that reaches the jump with an exact flow gives the table that its
   flow recognized (`Flow::jump_tables`, with `chain_rva` and `selector`),
-  printed without a qualifier. A weak owner (partial, greedy, unreliable or
+  printed without a qualifier. When the gap of a reached owner is known
+  evidence that another start may reach the jump, possibly past the bound
+  (`Gap::is_excludable` is false, because a stronger start holds it with a
+  weak flow, or a competitor is not exhaustive or knows of code there that
+  it does not explore), the map carries the line
+  `evidence: reached from 0x..., not proven exclusive, since ...`. A gap that only more flows could close (the search
+  window, an unsettled competitor) says nothing against the reach. A weak owner (partial, greedy, unreliable or
   with a path left open) gives its table under `evidence: flow is partial`.
 - A table that the flow refuses prints its reason and no target. `NoBound`
   uses the line of the Python reference. A selector changed after its bound
   (`FillChar` and `Move` in the RTL) is refused, where the Python reference
   prints a map that the jump does not follow.
-- Without a recovered flow, or with two owners of the same strength, straight
-  runs decoded from 1 to 0x40 bytes before the jump give the map only when the
+- Two owners of the same strength print `owners disagree (0x... or 0x...)`,
+  since the claim does not resolve a conflict and the bytes before the jump
+  cannot see the entry of either flow.
+- Without a recovered flow, straight runs decoded from 1 to 0x40 bytes before the jump give the map only when the
   nearest run with a bound is not contradicted by another run that decodes the
   same comparison, and its tables pass the checks of a recognized table. The
   map is labelled `evidence: unanchored`, and the arithmetic keeps the

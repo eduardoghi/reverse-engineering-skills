@@ -12,15 +12,19 @@
 //!
 //! - Structural ([`CaseEvidence::Flow`]). The owner reaches the site with an
 //!   exact flow (complete, exact overlap resolution, reliable and with every
-//!   path followed), exclusive or not. The map is printed as the Python
-//!   reference prints it, without a qualifier.
+//!   path followed), and nothing known says that another start reaches it.
+//!   The map is printed as the Python reference prints it, without a
+//!   qualifier. When the gap of a reached owner is known evidence that
+//!   another start may reach it ([`CaseEvidence::NotExclusive`], a gap that
+//!   no exclusion can close), possibly past the bound, the line
+//!   `evidence: reached from 0x..., not proven exclusive, since ...` says
+//!   which.
 //! - A weak flow ([`CaseEvidence::PartialFlow`]). Only a partial, greedy,
 //!   unreliable flow or one with a path left open holds the site. The map is
 //!   the one that flow recognized, and the line `evidence: flow is partial`
 //!   says why it proves nothing alone.
-//! - Unanchored ([`CaseEvidence::Unanchored`], [`CaseEvidence::OwnersDisagree`]).
-//!   No recovered flow covers the site, or two candidates of the same
-//!   strength claim it. Straight runs decoded from 1 to 0x40 bytes before
+//! - Unanchored ([`CaseEvidence::Unanchored`]). No recovered flow covers the
+//!   site. Straight runs decoded from 1 to 0x40 bytes before
 //!   the jump are read with the rules of the bound chain. The nearest run
 //!   that finds a bound gives the map, as in the Python reference, only when
 //!   no other run finds another bound or refuses the same comparison, and
@@ -30,8 +34,10 @@
 //!
 //! A refused table (`NoBound`, `AmbiguousBound`, `Truncated`,
 //! `TargetInvalid` and the other reasons of the recognizer) prints its reason
-//! and no target, `NoBound` with the line of the Python reference. Two owners of the same strength, a quota and an address
-//! outside code each have their own line.
+//! and no target, `NoBound` with the line of the Python reference. Two
+//! owners of the same strength print `owners disagree`, since the claim
+//! does not resolve a conflict. A quota and an address outside code each
+//! have their own line.
 //!
 //! The arithmetic on the selector right before the comparison is listed as
 //! the Python reference lists it. In a flow it is read from the block of the
@@ -49,7 +55,7 @@ use crate::cfg::{
     PartialReason, RedecodeKind, RunBound, UnresolvedReason, Visit, WorkKind, run_bound, run_table,
     table_form,
 };
-use crate::claim::{AddressClaim, OwnerClaim, SiteClaim, SiteDoubt, Weakness};
+use crate::claim::{AddressClaim, Gap, OwnerClaim, SiteClaim, SiteDoubt, Weakness};
 use crate::locate::{Coverage, Exhaustion, Place, Symbol};
 use crate::strings::safe_bytes;
 use crate::x86::{Instruction, Mnemonic, OperandKind, Register, format_instruction};
@@ -75,14 +81,15 @@ const STEPS: [Mnemonic; 5] = [
 pub enum CaseEvidence {
     /// A table of the exact flow of `start`, which reaches the site.
     Flow { start: Va },
+    /// A table of the exact flow of `start`, which reaches the site, while
+    /// `gap` is known evidence that another start may reach it too
+    /// ([`Gap::is_excludable`] is false), maybe without the bound.
+    NotExclusive { start: Va, gap: Gap },
     /// A table of the weak flow of `start`, which proves nothing alone.
     PartialFlow { start: Va, weakness: Weakness },
     /// Read from the bytes before the jump, which no recovered flow covers.
     /// `nearest` is the nearest candidate start, not checked to reach it.
     Unanchored { nearest: Option<Va> },
-    /// Read from the bytes before the jump, since two candidates of the same
-    /// strength claim it.
-    OwnersDisagree { first: Va, second: Va },
 }
 
 /// Why the arithmetic before the comparison is unknown.
@@ -235,8 +242,8 @@ pub fn case_maps(
     let mut distinct: Vec<Option<CaseOutcome>> = Vec::new();
     budget.allocate(&mut distinct, order.len())?;
     distinct.resize(order.len(), None);
-    // Sites that a flow answers, as (start, weakness, position in `order`).
-    let mut pending: Vec<(Va, Option<Weakness>, usize)> = Vec::new();
+    // Sites that a flow answers, as (start, hold, position in `order`).
+    let mut pending: Vec<(Va, Hold, usize)> = Vec::new();
     budget.allocate(&mut pending, order.len())?;
     budget.sort(order.len())?;
     let mut stopped_at = claims
@@ -257,8 +264,8 @@ pub fn case_maps(
                 Some(cause) => stopped(flows.image, site, claim, cause),
                 None => match prepare(flows, cfg, site, claim) {
                     Ok(Prepared::Done(outcome)) => outcome,
-                    Ok(Prepared::Flow { start, weakness }) => {
-                        pending.push((start, weakness, position));
+                    Ok(Prepared::Flow { start, hold }) => {
+                        pending.push((start, hold, position));
                         continue;
                     }
                     Err(CfgError::Exhausted(resource)) => {
@@ -283,11 +290,11 @@ pub fn case_maps(
                     Err(error) => return Err(error),
                 },
             };
-            for &(_, weakness, position) in group {
+            for &(_, hold, position) in group {
                 let (site, claim) = (sites[order[position]], &claims.claims[order[position]]);
                 let outcome = match (stop, flow) {
                     (None, Some(flow)) => {
-                        match with_flow(flows.image, flow, cfg, site, start, weakness, claim) {
+                        match with_flow(flows.image, flow, cfg, site, start, hold, claim) {
                             Ok(outcome) => Some(outcome),
                             Err(CfgError::Exhausted(resource)) => {
                                 halt(&mut stop, site, resource);
@@ -371,13 +378,25 @@ fn not_code(image: &PeView<'_>, site: Va, place: Place) -> CaseOutcome {
     }
 }
 
+/// How the owner that answers a site holds it.
+#[derive(Clone, Copy)]
+enum Hold {
+    /// With an exact flow, and nothing known against its exclusivity.
+    Exact,
+    /// With an exact flow, and known evidence that another start may reach
+    /// the site too.
+    NotExclusive(Gap),
+    /// With a weak flow only.
+    Weak(Weakness),
+}
+
 /// What a site needs to be answered.
 enum Prepared {
     Done(CaseOutcome),
-    /// The flow of `start` answers, exact when `weakness` is `None`.
+    /// The flow of `start` answers.
     Flow {
         start: Va,
-        weakness: Option<Weakness>,
+        hold: Hold,
     },
 }
 
@@ -444,19 +463,20 @@ fn prepare(
             jump: format_instruction(&jump),
         }));
     }
-    let (start, weakness) = match claim.owner {
-        OwnerClaim::Exclusive { start, .. } | OwnerClaim::Reached { start, .. } => (start, None),
+    let (start, hold) = match claim.owner {
+        OwnerClaim::Exclusive { start, .. } => (start, Hold::Exact),
+        // A gap that more flows could close says nothing against the reach
+        // of the owner. Any other is evidence that another start may reach
+        // the jump, and the map says so.
+        OwnerClaim::Reached { start, gap, .. } if gap.is_excludable() => (start, Hold::Exact),
+        OwnerClaim::Reached { start, gap, .. } => (start, Hold::NotExclusive(gap)),
         OwnerClaim::Probable {
             start, weakness, ..
-        } => (start, Some(weakness)),
-        // No flow answers alone, and the bytes before the jump may.
+        } => (start, Hold::Weak(weakness)),
+        // The claim does not resolve a conflict, and neither does a reading
+        // of the bytes, which cannot see the entry of either flow.
         OwnerClaim::Conflict { first, second, .. } => {
-            let evidence = CaseEvidence::OwnersDisagree { first, second };
-            return Ok(Done(match unanchored(image, cfg, site, evidence)? {
-                Unanchored::Map(map) => CaseOutcome::Map(map),
-                Unanchored::NoBound => CaseOutcome::NoBound,
-                Unanchored::Unsettled => CaseOutcome::OwnersDisagree { first, second },
-            }));
+            return Ok(Done(CaseOutcome::OwnersDisagree { first, second }));
         }
         OwnerClaim::NotRecovered { nearest, .. } => {
             let evidence = CaseEvidence::Unanchored { nearest };
@@ -468,7 +488,7 @@ fn prepare(
         }
         OwnerClaim::NotCode(_) | OwnerClaim::NotAnalyzed { .. } => unreachable!(),
     };
-    Ok(Prepared::Flow { start, weakness })
+    Ok(Prepared::Flow { start, hold })
 }
 
 /// The answer of a site from the flow of `start` that its claim names.
@@ -478,27 +498,29 @@ fn with_flow(
     cfg: &mut CfgBudget<'_>,
     site: Va,
     start: Va,
-    weakness: Option<Weakness>,
+    hold: Hold,
     claim: &AddressClaim,
 ) -> Result<CaseOutcome, CfgError> {
-    let weakness = match weakness {
-        Some(weakness) => weakness,
+    let hold = match hold {
+        Hold::Weak(_) => hold,
         // The claim saw the flow exact. Built again under a spent quota it
         // may not be, and then nothing is analyzed.
-        None if flow.status == FlowStatus::Complete
+        _ if flow.status == FlowStatus::Complete
             && flow.overlap_resolution == OverlapResolution::Exact =>
         {
-            return from_flow(image, flow, cfg, site, start, None, claim);
+            hold
         }
-        None => match flow.status {
+        _ => match flow.status {
             FlowStatus::Partial(PartialReason::Resource(resource)) => {
                 return Ok(CaseOutcome::NotAnalyzed(Exhaustion::Cfg(resource)));
             }
-            _ if flow.overlap_resolution == OverlapResolution::Greedy => Weakness::Greedy,
-            status => Weakness::Partial { status },
+            _ if flow.overlap_resolution == OverlapResolution::Greedy => {
+                Hold::Weak(Weakness::Greedy)
+            }
+            status => Hold::Weak(Weakness::Partial { status }),
         },
     };
-    from_flow(image, flow, cfg, site, start, Some(weakness), claim)
+    from_flow(image, flow, cfg, site, start, hold, claim)
 }
 
 /// The answer that the flow of `start` gives for the jump at `site`.
@@ -508,7 +530,7 @@ fn from_flow(
     cfg: &mut CfgBudget<'_>,
     site: Va,
     start: Va,
-    weakness: Option<Weakness>,
+    hold: Hold,
     claim: &AddressClaim,
 ) -> Result<CaseOutcome, CfgError> {
     let base = image.image_base().0;
@@ -517,9 +539,10 @@ fn from_flow(
         .jump_tables
         .binary_search_by_key(&rva, |table| table.site_rva)
     {
-        let evidence = match weakness {
-            None => CaseEvidence::Flow { start },
-            Some(weakness) => CaseEvidence::PartialFlow { start, weakness },
+        let evidence = match hold {
+            Hold::Exact => CaseEvidence::Flow { start },
+            Hold::NotExclusive(gap) => CaseEvidence::NotExclusive { start, gap },
+            Hold::Weak(weakness) => CaseEvidence::PartialFlow { start, weakness },
         };
         return flow_map(image, flow, cfg, site, flow.jump_tables[at], evidence)
             .map(CaseOutcome::Map);
@@ -1090,6 +1113,32 @@ pub fn weakness_text(weakness: Weakness) -> String {
     }
 }
 
+/// Why another start may reach a site that an exact flow reaches.
+pub fn gap_text(gap: Gap) -> String {
+    let at = |va: Va| format!("0x{:08x}", va.0);
+    match gap {
+        Gap::StrongerCovers { other } => {
+            format!("the stronger start {} holds it with a weak flow", at(other))
+        }
+        Gap::WeakCover { other } => format!("the weak flow of {} holds it", at(other)),
+        Gap::NotExhaustive { competitor } => format!(
+            "the flow of {} does not hold it but is not exhaustive",
+            at(competitor)
+        ),
+        Gap::Unexplored { other } => format!(
+            "the flow of {} knows of code here that it does not explore",
+            at(other)
+        ),
+        Gap::UnsettledCompetitor { competitor, .. } => {
+            format!("the flow of {} is not settled", at(competitor))
+        }
+        Gap::CompetitorNotAnalyzed { competitor, .. } => {
+            format!("a quota stopped the flow of {}", at(competitor))
+        }
+        Gap::Window { farthest } => format!("the search left out starts before {}", at(farthest)),
+    }
+}
+
 /// Name of the quota that stopped the work.
 pub fn exhaustion_text(cause: Exhaustion) -> String {
     match cause {
@@ -1272,11 +1321,11 @@ fn write_map<W: Write>(
             weakness_text(weakness),
             start.0
         )?,
-        CaseEvidence::OwnersDisagree { first, second } => writeln!(
+        CaseEvidence::NotExclusive { start, gap } => writeln!(
             out,
-            "    evidence: unanchored, read from the bytes before the jump, since two flows claim it \
-             (0x{:08x} or 0x{:08x})",
-            first.0, second.0
+            "    evidence: reached from 0x{:08x}, not proven exclusive, since {}",
+            start.0,
+            gap_text(gap)
         )?,
         CaseEvidence::Unanchored { nearest } => {
             write!(
