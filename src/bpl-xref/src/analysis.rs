@@ -182,6 +182,12 @@ impl<'a, 'p> Analysis<'a, 'p> {
         Ok(self.exports.as_ref().unwrap())
     }
 
+    /// The export table with the parent budget that its queries charge.
+    pub fn exports_with_budget(&mut self) -> Result<(&ExportTable<'a>, &mut Budget), Error> {
+        self.ensure_exports()?;
+        Ok((self.exports.as_ref().unwrap(), self.funds.budget()))
+    }
+
     pub fn imports(&mut self) -> Result<&ImportTable<'a>, Error> {
         self.ensure_imports()?;
         Ok(self.imports.as_ref().unwrap())

@@ -799,7 +799,7 @@ fn common_module(candidates: &[(i64, u32, Va)], budget: &mut Budget) -> Result<O
     Ok(best.map(|(module, _, _)| module))
 }
 
-fn export_names_by_rva<'a>(
+pub(crate) fn export_names_by_rva<'a>(
     exports: &ExportTable<'a>,
     budget: &mut Budget,
 ) -> Result<Vec<(Rva, usize, &'a [u8])>> {

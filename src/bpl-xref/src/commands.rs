@@ -215,7 +215,7 @@ pub fn run_str<W: Write>(
     budget: &mut Budget,
 ) -> Result<CommandReport> {
     let catalog = catalog(image, exports, budget)?;
-    let context = DescribeContext::new(image, &catalog, budget)?;
+    let context = DescribeContext::new(image, &catalog.export_names, budget)?;
     let mut index = ReferenceIndex::build(image, budget)?;
     let mut any_match = false;
     for needle in needles {
@@ -651,14 +651,23 @@ pub fn run_flags<W: Write>(
     })
 }
 
-struct DescribeContext {
+/// The structural description of an address, the nearest prologue and the
+/// exported functions around it, as the Python reference gives it without a
+/// decoder.
+pub(crate) struct DescribeContext {
     sections: Vec<(Rva, Vec<(u32, Va)>)>,
     funcs: Vec<(Va, Vec<u8>)>,
     func_addrs: Vec<Va>,
 }
 
 impl DescribeContext {
-    fn new(image: &PeView<'_>, catalog: &StringCatalog<'_>, budget: &mut Budget) -> Result<Self> {
+    /// `export_names` are the named exports by RVA, as the string catalog
+    /// keeps them.
+    pub(crate) fn new(
+        image: &PeView<'_>,
+        export_names: &[(Rva, usize, &[u8])],
+        budget: &mut Budget,
+    ) -> Result<Self> {
         let mut sections: Vec<(Rva, Vec<(u32, Va)>)> = Vec::new();
         for_each_section_bytes(image, true, budget, |budget, va, bytes| {
             budget.work(bytes.len() as u64)?;
@@ -682,7 +691,7 @@ impl DescribeContext {
         sections.sort_unstable_by_key(|&(rva, _)| rva);
 
         let mut funcs = Vec::new();
-        for &(rva, _, name) in &catalog.export_names {
+        for &(rva, _, name) in export_names {
             if classify_export_name(name) == ExportKind::Data {
                 continue;
             }
@@ -715,41 +724,83 @@ impl DescribeContext {
     }
 
     fn describe(&self, image: &PeView<'_>, va: Va, budget: &mut Budget) -> Result<Vec<String>> {
-        let Some(rva) = image.va_to_rva(va) else {
-            return Ok(vec!["in section ?".to_owned()]);
-        };
-        if !in_code(image, va) {
-            let name = if let Some(section) = image.section_at(rva) {
-                let end = section.name.iter().position(|&b| b == 0).unwrap_or(8);
-                budgeted_safe_bytes(&section.name[..end], budget)?
-            } else {
-                "?".to_owned()
-            };
-            let capacity = name.len().saturating_add(16);
-            return Ok(vec![budgeted_format(budget, capacity, || {
-                format!("in section {name}")
-            })?]);
+        if let Some(line) = Self::section_line(image, va, budget)? {
+            return Ok(vec![line]);
         }
-        let section = image.section_at(rva);
         let mut lines = Vec::new();
-        if let Some(section) = section {
-            let delta = rva.0 - section.rva.0;
-            let lookup = u64::from((self.sections.len().max(1) as u64).ilog2() + 1);
-            budget.work(lookup)?;
-            if let Ok(index) = self
-                .sections
-                .binary_search_by_key(&section.rva, |&(key, _)| key)
-                && let Some(prologue) = prologue_before(&self.sections[index].1, delta)
-            {
-                let line = budgeted_format(budget, 64, || {
-                    format!(
-                        "nearest prologue 0x{:08x}, not checked to reach it",
-                        prologue.0
-                    )
-                })?;
-                budget.push(&mut lines, line)?;
-            }
+        if let Some(line) = self.prologue_line(image, va, budget)? {
+            budget.push(&mut lines, line)?;
         }
+        self.export_lines(va, budget, &mut lines)?;
+        Ok(lines)
+    }
+
+    /// `in section NAME` for an address outside code, the whole description
+    /// of such an address.
+    pub(crate) fn section_line(
+        image: &PeView<'_>,
+        va: Va,
+        budget: &mut Budget,
+    ) -> Result<Option<String>> {
+        let Some(rva) = image.va_to_rva(va) else {
+            return Ok(Some("in section ?".to_owned()));
+        };
+        if in_code(image, va) {
+            return Ok(None);
+        }
+        let name = if let Some(section) = image.section_at(rva) {
+            let end = section.name.iter().position(|&b| b == 0).unwrap_or(8);
+            budgeted_safe_bytes(&section.name[..end], budget)?
+        } else {
+            "?".to_owned()
+        };
+        let capacity = name.len().saturating_add(16);
+        Ok(Some(budgeted_format(budget, capacity, || {
+            format!("in section {name}")
+        })?))
+    }
+
+    /// The nearest prologue that ends before `va` in its section, not
+    /// checked to reach it.
+    pub(crate) fn prologue_line(
+        &self,
+        image: &PeView<'_>,
+        va: Va,
+        budget: &mut Budget,
+    ) -> Result<Option<String>> {
+        let Some((rva, section)) = image
+            .va_to_rva(va)
+            .and_then(|rva| image.section_at(rva).map(|section| (rva, section)))
+        else {
+            return Ok(None);
+        };
+        let delta = rva.0 - section.rva.0;
+        let lookup = u64::from((self.sections.len().max(1) as u64).ilog2() + 1);
+        budget.work(lookup)?;
+        let Ok(index) = self
+            .sections
+            .binary_search_by_key(&section.rva, |&(key, _)| key)
+        else {
+            return Ok(None);
+        };
+        let Some(prologue) = prologue_before(&self.sections[index].1, delta) else {
+            return Ok(None);
+        };
+        Ok(Some(budgeted_format(budget, 64, || {
+            format!(
+                "nearest prologue 0x{:08x}, not checked to reach it",
+                prologue.0
+            )
+        })?))
+    }
+
+    /// `prev export` and `next export` around `va`.
+    pub(crate) fn export_lines(
+        &self,
+        va: Va,
+        budget: &mut Budget,
+        lines: &mut Vec<String>,
+    ) -> Result<()> {
         let lookup = u64::from((self.func_addrs.len().max(1) as u64).ilog2() + 1);
         budget.work(lookup)?;
         let index = self.func_addrs.partition_point(|&addr| addr <= va);
@@ -760,7 +811,7 @@ impl DescribeContext {
             let line = budgeted_format(budget, capacity, || {
                 format!("prev export 0x{:08x} {rendered}", addr.0)
             })?;
-            budget.push(&mut lines, line)?;
+            budget.push(lines, line)?;
         }
         if index < self.funcs.len() {
             let (addr, name) = &self.funcs[index];
@@ -769,9 +820,9 @@ impl DescribeContext {
             let line = budgeted_format(budget, capacity, || {
                 format!("next export 0x{:08x} {rendered}", addr.0)
             })?;
-            budget.push(&mut lines, line)?;
+            budget.push(lines, line)?;
         }
-        Ok(lines)
+        Ok(())
     }
 }
 
@@ -1095,7 +1146,7 @@ fn mapped_span_ok(
     }
 }
 
-fn budgeted_format(
+pub(crate) fn budgeted_format(
     budget: &mut Budget,
     capacity: usize,
     build: impl FnOnce() -> String,
@@ -1182,7 +1233,7 @@ fn for_each_overlap(
     Ok(())
 }
 
-fn write_line<W: Write>(out: &mut W, budget: &mut Budget, line: &str) -> Result<()> {
+pub(crate) fn write_line<W: Write>(out: &mut W, budget: &mut Budget, line: &str) -> Result<()> {
     budget.work(line.len() as u64)?;
     out.write_all(line.as_bytes())?;
     out.write_all(b"\n")?;
