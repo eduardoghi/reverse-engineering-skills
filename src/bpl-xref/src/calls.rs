@@ -24,12 +24,12 @@
 use std::io::Write;
 
 use crate::analysis::{
-    Analysis, AnalysisError, Attribution, BranchSite, Claims, Enumeration, OperandSite, Refusal,
-    WorkSummary,
+    Analysis, AnalysisError, Attribution, BranchSite, Enumeration, OperandSite, WorkSummary,
 };
 use crate::cfg::{CfgError, CfgLimits};
 use crate::claim::{AddressClaim, OperandClaim, SiteAxis, SiteLevel};
 use crate::commands::{DescribeContext, budgeted_format, write_line};
+use crate::locate::Exhaustion;
 use crate::owner_text::{NOT_DETERMINED, OwnerLine, OwnerText, owner_text};
 use crate::sites::{DirectSite, parent_exhaustion, scan_direct_sites};
 use crate::strings::{export_names_by_rva, repr_with_budget};
@@ -211,8 +211,14 @@ pub fn run_calls<W: Write>(
             .iter()
             .map(|&(site, target)| OperandSite { site, target }),
     );
-    let branch_claims = claims_or_refused(&branches, analysis.branch_claims(&branches))?;
-    let operand_claims = claims_or_refused(&operands, analysis.operand_claims(&operands))?;
+    let branch_claims = match analysis.branch_claims(&branches) {
+        Ok(claims) => claims,
+        Err(error) => analysis.refused(&branches, refusal(error)?)?,
+    };
+    let operand_claims = match analysis.operand_claims(&operands) {
+        Ok(claims) => claims,
+        Err(error) => analysis.refused(&operands, refusal(error)?)?,
+    };
     let attribution = join(&branch_claims.attribution, &operand_claims.attribution);
     drop((branches, operands));
 
@@ -319,41 +325,12 @@ pub fn run_calls<W: Write>(
     })
 }
 
-/// The claims of `sites`, or every one `NotAnalyzed` when the parent
-/// refused the query itself, before or between its batches.
-fn claims_or_refused<K: Copy + Ord + Into<Va>, S: SiteAxis>(
-    sites: &[K],
-    asked: Result<Claims<AddressClaim<S>>, AnalysisError>,
-) -> Result<Claims<AddressClaim<S>>, CallsError> {
-    let error = match asked {
-        Ok(claims) => return Ok(claims),
-        Err(AnalysisError::Flow(error)) => return Err(CallsError::Flow(error)),
-        Err(AnalysisError::Index(error)) => error,
-    };
-    let cause = parent_exhaustion(&error).ok_or(error)?;
-    let claim = AddressClaim::not_analyzed(cause);
-    let mut distinct: Vec<Va> = sites.iter().map(|&site| site.into()).collect();
-    distinct.sort_unstable();
-    distinct.dedup();
-    let mut attribution = Attribution::default();
-    attribution.owners.not_analyzed = distinct.len() as u64;
-    attribution.sites.not_analyzed = distinct.len() as u64;
-    attribution.first_refusal = distinct.first().map(|&site| Refusal { site, cause });
-    Ok(Claims {
-        claims: vec![claim; sites.len()],
-        attribution,
-    })
-}
-
-impl From<BranchSite> for Va {
-    fn from(site: BranchSite) -> Self {
-        site.site
-    }
-}
-
-impl From<OperandSite> for Va {
-    fn from(site: OperandSite) -> Self {
-        site.site
+/// The quota of a claim query that the parent refused before or between
+/// its batches, which leaves every site in place, unattributed.
+fn refusal(error: AnalysisError) -> Result<Exhaustion, CallsError> {
+    match error {
+        AnalysisError::Flow(error) => Err(CallsError::Flow(error)),
+        AnalysisError::Index(error) => Ok(parent_exhaustion(&error).ok_or(error)?),
     }
 }
 

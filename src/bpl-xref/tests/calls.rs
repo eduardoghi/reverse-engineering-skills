@@ -678,6 +678,71 @@ fn every_work_limit_keeps_the_output_honest() {
     assert!(seen_interrupted && seen_refused);
 }
 
+/// Under every parent work and memory limit that lets the command finish
+/// with every site refused, the sites stay in place, marked and with no
+/// owner named, whether the refusal came from the batches or from the
+/// charges of the query itself. A query whose claims the parent cannot hold
+/// is an error, never a partial answer.
+#[test]
+fn a_refused_claim_query_leaves_every_site_unattributed() {
+    let (data, inner) = image();
+    let args = [hex(va(CALLEE)), hex(inner)];
+    let mut probe = Budget::default();
+    let view = PeView::parse(&data, &mut probe).unwrap();
+    let mut out = Vec::new();
+    calls_command(&mut out, &view, &args, CallsOptions::default(), &mut probe).unwrap();
+    let used = probe.used();
+    let mut refused = 0;
+    let limits = (0..=used.work)
+        .step_by(7)
+        .map(|work| Limits {
+            work,
+            ..Limits::default()
+        })
+        .chain(
+            (0..=used.memory_bytes)
+                .step_by(61)
+                .map(|memory_bytes| Limits {
+                    memory_bytes,
+                    ..Limits::default()
+                }),
+        );
+    for limits in limits {
+        let mut budget = Budget::new(limits);
+        let Ok(view) = PeView::parse(&data, &mut budget) else {
+            continue;
+        };
+        let mut out = Vec::new();
+        match calls_command(&mut out, &view, &args, CallsOptions::default(), &mut budget) {
+            Ok(report) => {
+                let attribution = report.summary.attribution;
+                let sites = attribution.sites;
+                let all = sites.confirmed.total()
+                    + sites.omitted
+                    + sites.unverified
+                    + sites.not_analyzed
+                    + sites.not_code;
+                if all == 0 || sites.not_analyzed + sites.not_code != all {
+                    continue;
+                }
+                refused += 1;
+                let out = String::from_utf8(out).unwrap();
+                assert!(attribution.first_refusal.is_some(), "{out}");
+                assert!(
+                    !out.contains("function 0x") && !out.contains("reached from"),
+                    "{out}"
+                );
+                assert!(out.contains("    call? 0x"), "{out}");
+            }
+            Err(CallsError::Error(error)) => {
+                assert!(error.to_string().contains("limit"), "{error}");
+            }
+            Err(error) => panic!("{error:?}"),
+        }
+    }
+    assert!(refused > 0);
+}
+
 /// Every candidate of a naive scan, as the Python reference reads the
 /// bytes, except that a `jcc rel32` may end at the last byte of the section.
 fn naive(bytes: &[u8], base: u64, targets: &[Va]) -> Vec<DirectSite> {
