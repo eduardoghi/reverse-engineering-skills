@@ -5,6 +5,7 @@
 
 mod address;
 pub mod analysis;
+mod calls;
 pub mod cfg;
 pub mod claim;
 pub mod code_index;
@@ -15,6 +16,7 @@ mod file_map;
 mod image;
 mod limits;
 pub mod locate;
+mod owner_text;
 mod resources;
 mod rtti;
 pub mod sites;
@@ -27,6 +29,10 @@ pub mod x86;
 mod xref;
 
 pub use address::{FileOffset, Rva, Va};
+pub use calls::{
+    CallsError, CallsOptions, CallsReport, StoppedScan, parse_hex_address,
+    run_calls as calls_command,
+};
 pub use code_index::{
     CandidateCounts, CodeIndex, ExportFunction, FunctionStart, IndexState, ScanCounts,
     StartEvidence, StateCounts, boundary,

@@ -58,6 +58,39 @@ Rizin flag names, import thunks, literal sanitization, collision suffixes, range
 stderr counts. The experimental commands use a bounded memory and work floor so dense
 small packages with large relocation tables still fit, while the absolute caps remain.
 
+## calls
+
+`calls` lists the direct calls and jumps and the relocated pointers that lead to each
+target, a hex address or an exact export name (a hex reading wins, so `face` is
+0xface), in the order of the arguments and without repetition. `sites::scan_direct_sites`
+finds the same sites as the Python scan, every `E8`/`E9`, `0F 8x` and `7x`/`EB` whose
+target is queried, in the file bytes of each executable section. It shares the loop
+over direct calls with the code index, charges three units per byte for each block of
+4 KiB before reading it and one search per candidate, and keeps the last address of the
+last block scanned in full when a quota stops it. A `jcc rel32` that ends at the last
+byte of its section counts, which the Python scan misses by one byte. Pointers come from
+the reference index, as in `str`.
+
+Every site of every target is claimed in one analysis session, the branches with
+`Analysis::branch_claims` and the pointers with `Analysis::operand_claims`, so the
+claims depend only on the set of sites. A branch site is printed plain when an exact
+flow confirms an instruction start there (or the checked start of an exception stub),
+marked `?` otherwise, calls included, and left out only when the claim proves it inside
+another instruction or table. The owner line follows the owner axis, `function 0x...`
+for an exclusive owner, `reached from 0x..., not proven exclusive` when an exact flow
+reaches the site without proven exclusivity, `in the exception frame stub of 0x..., not
+proven exclusive` when only a recognized stub links it, `function 0x... or 0x...
+(candidates disagree)`, `probably 0x... (partial flow, not verified)` and its variants
+for weak flows, the structural `nearest prologue` line when no flow holds the site, and
+`owner not determined (work budget)` when a quota stopped the work. The `prev export`
+and `next export` lines and `in section NAME` are those of `str`.
+
+stderr gets the work summary of the session. The owner counts cover every site, the
+site counts the branch sites, and an enumeration that a quota stopped is reported as
+incomplete, with a target without sites saying that the search stopped instead of
+claiming that it has no references. Exit 0 for a partial result, 1 for an unknown name
+or a data error, 2 for a usage error.
+
 ## DFM forms
 
 `dfm` reads RCDATA resources whose payload starts with `TPF0`, using the same bounded
@@ -1255,11 +1288,11 @@ the stderr summary of a command never reads an interrupted enumeration as
 complete. It writes the owner line and, for a command that confirms or drops
 scan candidates, the site line.
 
-The existing commands do not use `Analysis`. `str` locates the function
-around a literal through the nearest structural prologue and the exports
-(`DescribeContext`), which needs neither the code index nor the classes, and
-an `Analysis` answer would come from the Locator instead and change the
-output. The commands that need flows start on the session.
+`calls` runs on one session. The older commands do not use `Analysis`. `str`
+locates the function around a literal through the nearest structural prologue
+and the exports (`DescribeContext`), which needs neither the code index nor the
+classes, and an `Analysis` answer would come from the Locator instead and change
+the output.
 
 ### Measurements
 

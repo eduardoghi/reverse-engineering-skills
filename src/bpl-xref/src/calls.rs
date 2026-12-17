@@ -1,0 +1,452 @@
+//! The `calls` command, the direct branches and relocated pointers that lead
+//! to each target.
+//!
+//! The sites come from the byte scan of [`crate::sites`] and from the
+//! reference index, the same set as the Python reference. Whether an
+//! instruction starts at a branch site and which function holds each site are
+//! claims of one [`Analysis`] session, asked once for the sites of every
+//! target, deduplicated and in ascending order. A branch site is printed
+//! plain when an exact flow confirms that it starts an instruction, marked
+//! `?` when nothing confirms it, and left out only when the claim proves it
+//! inside another instruction or table
+//! ([`crate::claim::SiteClaim::is_omitted`]). The owner
+//! line follows the owner axis ([`crate::owner_text`]).
+//!
+//! The scan, the pointer lookup and the attribution are charged to the
+//! parent budget of the session. A quota that stops the enumeration and one
+//! that stops the attribution are reported apart in [`CallsReport::summary`],
+//! and a site that a quota left unattributed is printed as such, never
+//! dropped.
+
+use std::io::Write;
+
+use crate::analysis::{
+    Analysis, AnalysisError, Attribution, BranchSite, Claims, Enumeration, OperandSite, Refusal,
+    WorkSummary,
+};
+use crate::cfg::{CfgError, CfgLimits};
+use crate::claim::{AddressClaim, OperandClaim, SiteAxis, SiteLevel};
+use crate::commands::{DescribeContext, budgeted_format, write_line};
+use crate::owner_text::{NOT_DETERMINED, OwnerLine, OwnerText, owner_text};
+use crate::sites::{DirectSite, parent_exhaustion, scan_direct_sites};
+use crate::strings::{export_names_by_rva, repr_with_budget};
+use crate::symbols::{ExportTarget, TableIssue, TableState};
+use crate::xref::ReferenceSource;
+use crate::{Budget, Error, PeView, Va};
+
+/// Options of [`run_calls`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CallsOptions {
+    /// Limits of the CFG session, `CfgLimits::for_budget` of what the
+    /// parent has left when `None`.
+    pub session_limits: Option<CfgLimits>,
+}
+
+/// Which enumeration of sites a quota stopped.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StoppedScan {
+    /// The byte scan for direct branches.
+    Branches,
+    /// The reference index or its lookup of the targets.
+    Pointers,
+}
+
+/// What `calls` reports besides its output.
+#[derive(Clone, Debug)]
+pub struct CallsReport {
+    /// The enumeration and the attribution of the distinct sites. The site
+    /// counts are those of the branch sites, the owner counts those of every
+    /// site, pointers included.
+    pub summary: WorkSummary,
+    pub stopped_scan: Option<StoppedScan>,
+    pub relocations: Option<(TableState, Vec<(TableIssue, u64)>)>,
+    pub exports: TableState,
+    pub export_issues: Vec<(TableIssue, u64)>,
+}
+
+#[derive(Debug)]
+pub enum CallsError {
+    /// An argument is neither a hex address nor an export name. The text is
+    /// the argument as Python `repr` writes it.
+    Unknown(String),
+    Error(Error),
+    /// A flow query failed for a reason other than a quota.
+    Flow(CfgError),
+}
+
+impl From<Error> for CallsError {
+    fn from(error: Error) -> Self {
+        Self::Error(error)
+    }
+}
+
+/// The value of `text` as Python `int(text, 16)` reads it, when it is not
+/// negative and fits in 64 bits.
+pub fn parse_hex_address(text: &str) -> Option<u64> {
+    let text = text.trim();
+    let text = text.strip_prefix('+').unwrap_or(text);
+    let text = text
+        .strip_prefix("0x")
+        .or_else(|| text.strip_prefix("0X"))
+        .map(|rest| rest.strip_prefix('_').unwrap_or(rest))
+        .unwrap_or(text);
+    if text.is_empty() || text.starts_with('_') || text.ends_with('_') || text.contains("__") {
+        return None;
+    }
+    let mut value: u64 = 0;
+    for c in text.chars().filter(|&c| c != '_') {
+        value = value
+            .checked_mul(16)?
+            .checked_add(u64::from(c.to_digit(16)?))?;
+    }
+    Some(value)
+}
+
+/// A site of one target and the claim that decides how it is printed.
+#[derive(Clone, Copy)]
+struct Reference {
+    target: Va,
+    site: Va,
+    /// The branch form, or `None` for a pointer.
+    branch: Option<usize>,
+    claim: usize,
+}
+
+/// Runs `calls` for the targets named by `args`, hex addresses or export
+/// names, in their order and without repetition.
+pub fn run_calls<W: Write>(
+    out: &mut W,
+    image: &PeView<'_>,
+    args: &[String],
+    options: CallsOptions,
+    budget: &mut Budget,
+) -> Result<CallsReport, CallsError> {
+    let mut analysis = match options.session_limits {
+        Some(limits) => Analysis::with_session_limits(image, budget, limits),
+        None => Analysis::new(image, budget),
+    };
+    // A hex address wins over an export of the same name, as in the Python
+    // reference.
+    let mut targets: Vec<Va> = Vec::new();
+    for arg in args {
+        let (exports, budget) = analysis.exports_with_budget()?;
+        budget.work((arg.len() as u64).saturating_add(1))?;
+        let va = match parse_hex_address(arg) {
+            Some(value) => Va(value),
+            None => {
+                let rva = match exports.by_name(arg.as_bytes(), budget)? {
+                    Some(name) => match exports.by_ordinal(name.ordinal) {
+                        Some(ExportTarget::Address(rva) | ExportTarget::Invalid(rva)) => Some(rva),
+                        _ => None,
+                    },
+                    None => None,
+                };
+                match rva {
+                    Some(rva) => Va(image.image_base().0 + u64::from(rva.0)),
+                    None => return Err(CallsError::Unknown(repr_with_budget(arg, budget)?)),
+                }
+            }
+        };
+        budget.work(targets.len() as u64)?;
+        if !targets.contains(&va) {
+            budget.push(&mut targets, va)?;
+        }
+    }
+    let (exports, budget) = analysis.exports_with_budget()?;
+    let export_state = exports.status().state();
+    let export_issues = exports.status().issues().collect::<Vec<_>>();
+    let export_names = export_names_by_rva(exports, budget)?;
+    let mut sorted: Vec<Va> = Vec::new();
+    budget.allocate(&mut sorted, targets.len())?;
+    sorted.extend_from_slice(&targets);
+    budget.sort(sorted.len())?;
+    sorted.sort_unstable();
+
+    // The structural lines come first, so that the output can still be
+    // written after a quota stops the enumeration.
+    let context = DescribeContext::new(image, &export_names, analysis.budget())?;
+    drop(export_names);
+
+    // The enumeration scans the branches, then looks up the pointers.
+    let scan = scan_direct_sites(image, &sorted, analysis.budget())?;
+    let mut stopped = scan
+        .stopped
+        .map(|stop| (StoppedScan::Branches, stop.reached, stop.cause));
+    let mut relocations = None;
+    let mut no_relocations = false;
+    let pointers = match analysis.references() {
+        Ok((index, budget)) => {
+            relocations = Some((
+                index.status().state(),
+                index.status().issues().collect::<Vec<_>>(),
+            ));
+            no_relocations = index.source() == ReferenceSource::CodeScan;
+            index.references(image, &sorted, budget)
+        }
+        Err(error) => Err(error),
+    };
+    let pointers = match pointers {
+        Ok(pointers) => pointers,
+        Err(error) => {
+            let cause = parent_exhaustion(&error).ok_or(error)?;
+            stopped.get_or_insert((StoppedScan::Pointers, None, cause));
+            Vec::new()
+        }
+    };
+
+    // Attribution, in one session for the sites of every target.
+    let budget = analysis.budget();
+    let mut branches: Vec<BranchSite> = Vec::new();
+    budget.allocate(&mut branches, scan.sites.len())?;
+    branches.extend(scan.sites.iter().map(|site| BranchSite {
+        site: site.site,
+        target: site.target,
+    }));
+    let mut operands: Vec<OperandSite> = Vec::new();
+    budget.allocate(&mut operands, pointers.len())?;
+    operands.extend(
+        pointers
+            .iter()
+            .map(|&(site, target)| OperandSite { site, target }),
+    );
+    let branch_claims = claims_or_refused(&branches, analysis.branch_claims(&branches))?;
+    let operand_claims = claims_or_refused(&operands, analysis.operand_claims(&operands))?;
+    let attribution = join(&branch_claims.attribution, &operand_claims.attribution);
+    drop((branches, operands));
+
+    // Each target with its sites in ascending order, a branch before a
+    // pointer at the same address, as the stable sort of the reference.
+    let budget = analysis.budget();
+    let mut references: Vec<Reference> = Vec::new();
+    budget.allocate(&mut references, scan.sites.len() + pointers.len())?;
+    for (at, site) in scan.sites.iter().enumerate() {
+        if branch_claims.claims[at].site.is_omitted() {
+            continue;
+        }
+        references.push(Reference {
+            target: site.target,
+            site: site.site,
+            branch: Some(at),
+            claim: at,
+        });
+    }
+    for (at, &(site, target)) in pointers.iter().enumerate() {
+        references.push(Reference {
+            target,
+            site,
+            branch: None,
+            claim: at,
+        });
+    }
+    budget.sort(references.len())?;
+    references.sort_unstable_by_key(|reference| {
+        (reference.target, reference.site, reference.branch.is_none())
+    });
+
+    let enumeration = match stopped {
+        Some((_, reached, cause)) => Enumeration::Interrupted {
+            sites: (scan.sites.len() + pointers.len()) as u64,
+            reached,
+            cause,
+        },
+        None => Enumeration::Complete {
+            sites: (scan.sites.len() + pointers.len()) as u64,
+        },
+    };
+    let mut printer = Printer {
+        image,
+        context: &context,
+        sites: &scan.sites,
+        branch_claims: &branch_claims.claims,
+        operand_claims: &operand_claims.claims,
+        marked: false,
+    };
+    if no_relocations {
+        write_line(
+            out,
+            budget,
+            "no relocation table: pointers are matching values in code, some may be unrelated numbers",
+        )?;
+    }
+    for &target in &targets {
+        let line = budgeted_format(budget, 16, || format!("0x{:08x}", target.0))?;
+        write_line(out, budget, &line)?;
+        let first = references.partition_point(|reference| reference.target < target);
+        let mine = references[first..]
+            .iter()
+            .take_while(|reference| reference.target == target);
+        let mut any = false;
+        for reference in mine {
+            any = true;
+            printer.reference(out, budget, reference)?;
+        }
+        if !any {
+            let line = if stopped.is_some() {
+                "    no references found before a quota stopped the search (work budget)"
+            } else {
+                "    no references (it may only be reached through a register or a table built at run time)"
+            };
+            write_line(out, budget, line)?;
+        }
+    }
+    if printer.marked {
+        write_line(
+            out,
+            budget,
+            "a call or jump marked ? was found in the bytes only, since no complete flow of its function confirms an instruction there, so it may be part of another instruction",
+        )?;
+    }
+    Ok(CallsReport {
+        summary: WorkSummary {
+            enumeration,
+            attribution,
+            sites: true,
+        },
+        stopped_scan: stopped.map(|(scan, _, _)| scan),
+        relocations,
+        exports: export_state,
+        export_issues,
+    })
+}
+
+/// The claims of `sites`, or every one `NotAnalyzed` when the parent
+/// refused the query itself, before or between its batches.
+fn claims_or_refused<K: Copy + Ord + Into<Va>, S: SiteAxis>(
+    sites: &[K],
+    asked: Result<Claims<AddressClaim<S>>, AnalysisError>,
+) -> Result<Claims<AddressClaim<S>>, CallsError> {
+    let error = match asked {
+        Ok(claims) => return Ok(claims),
+        Err(AnalysisError::Flow(error)) => return Err(CallsError::Flow(error)),
+        Err(AnalysisError::Index(error)) => error,
+    };
+    let cause = parent_exhaustion(&error).ok_or(error)?;
+    let claim = AddressClaim::not_analyzed(cause);
+    let mut distinct: Vec<Va> = sites.iter().map(|&site| site.into()).collect();
+    distinct.sort_unstable();
+    distinct.dedup();
+    let mut attribution = Attribution::default();
+    attribution.owners.not_analyzed = distinct.len() as u64;
+    attribution.sites.not_analyzed = distinct.len() as u64;
+    attribution.first_refusal = distinct.first().map(|&site| Refusal { site, cause });
+    Ok(Claims {
+        claims: vec![claim; sites.len()],
+        attribution,
+    })
+}
+
+impl From<BranchSite> for Va {
+    fn from(site: BranchSite) -> Self {
+        site.site
+    }
+}
+
+impl From<OperandSite> for Va {
+    fn from(site: OperandSite) -> Self {
+        site.site
+    }
+}
+
+/// The owner counts of both queries and the site counts of the branches,
+/// with the first refusal in ascending order of address.
+fn join(branches: &Attribution, pointers: &Attribution) -> Attribution {
+    let (a, b) = (&branches.owners, &pointers.owners);
+    let mut owners = *a;
+    owners.exclusive.flow += b.exclusive.flow;
+    owners.exclusive.frame_stub += b.exclusive.frame_stub;
+    owners.reached.flow += b.reached.flow;
+    owners.reached.frame_stub += b.reached.frame_stub;
+    owners.conflict += b.conflict;
+    owners.probable += b.probable;
+    owners.not_recovered += b.not_recovered;
+    owners.not_analyzed += b.not_analyzed;
+    owners.not_code += b.not_code;
+    let first_refusal = match (branches.first_refusal, pointers.first_refusal) {
+        (Some(x), Some(y)) => Some(if y.site < x.site { y } else { x }),
+        (x, y) => x.or(y),
+    };
+    Attribution {
+        owners,
+        sites: branches.sites,
+        first_refusal,
+    }
+}
+
+struct Printer<'p, 'i> {
+    image: &'p PeView<'i>,
+    context: &'p DescribeContext,
+    sites: &'p [DirectSite],
+    branch_claims: &'p [AddressClaim],
+    operand_claims: &'p [AddressClaim<OperandClaim>],
+    /// Whether a site is marked.
+    marked: bool,
+}
+
+impl Printer<'_, '_> {
+    fn reference<W: Write>(
+        &mut self,
+        out: &mut W,
+        budget: &mut Budget,
+        reference: &Reference,
+    ) -> Result<(), CallsError> {
+        let (kind, mark, owner) = match reference.branch {
+            Some(at) => {
+                let claim = &self.branch_claims[reference.claim];
+                let form = self.sites[at].form;
+                let marked = !matches!(claim.site.level(), SiteLevel::Confirmed { .. });
+                self.marked |= marked;
+                (form.mnemonic(), if marked { "?" } else { "" }, claim.owner)
+            }
+            None => ("ptr", "", self.operand_claims[reference.claim].owner),
+        };
+        let line = budgeted_format(budget, 32, || {
+            format!("    {kind}{mark} 0x{:08x}", reference.site.0)
+        })?;
+        write_line(out, budget, &line)?;
+        let site = reference.site;
+        if let Some(line) = DescribeContext::section_line(self.image, site, budget)? {
+            return self.detail(out, budget, &line);
+        }
+        match owner_text(&owner) {
+            OwnerText::Line(line) => {
+                let line = budgeted_format(budget, OwnerLine::CAPACITY, || line.render())?;
+                self.detail(out, budget, &line)?;
+            }
+            OwnerText::NotDetermined => {
+                self.detail(out, budget, NOT_DETERMINED)?;
+                self.prologue(out, budget, site)?;
+            }
+            OwnerText::NearestPrologue => self.prologue(out, budget, site)?,
+        }
+        let mut lines = Vec::new();
+        self.context.export_lines(site, budget, &mut lines)?;
+        for line in lines {
+            self.detail(out, budget, &line)?;
+        }
+        Ok(())
+    }
+
+    fn prologue<W: Write>(
+        &self,
+        out: &mut W,
+        budget: &mut Budget,
+        site: Va,
+    ) -> Result<(), CallsError> {
+        if let Some(line) = self.context.prologue_line(self.image, site, budget)? {
+            self.detail(out, budget, &line)?;
+        }
+        Ok(())
+    }
+
+    fn detail<W: Write>(
+        &self,
+        out: &mut W,
+        budget: &mut Budget,
+        line: &str,
+    ) -> Result<(), CallsError> {
+        let capacity = line.len().saturating_add(8);
+        let rendered = budgeted_format(budget, capacity, || format!("        {line}"))?;
+        write_line(out, budget, &rendered)?;
+        Ok(())
+    }
+}
