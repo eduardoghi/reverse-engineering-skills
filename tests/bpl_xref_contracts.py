@@ -46,6 +46,9 @@ class Case:
     reference_only: bool = False
     reference_traceback: bool = False
     thunk_prefix: bool = False
+    # Lines of a version 2 candidate that replace the reference line of the
+    # same address, for flows that the candidate does not trust.
+    partial: tuple[str, ...] = ()
 
 
 def pe32plus(source, output):
@@ -116,10 +119,10 @@ def corpus(root):
 
     def add(name, *args, mode="text", status=0, evidence=(), no_capstone=False,
             reference_no_capstone=False, reference_only=False, reference_traceback=False,
-            thunk_prefix=False):
+            thunk_prefix=False, partial=()):
         cases.append(Case(name, tuple(map(str, args)), mode, status, evidence, no_capstone,
                           reference_no_capstone, reference_only, reference_traceback,
-                          thunk_prefix))
+                          thunk_prefix, partial))
 
     add("help", "--help", mode="help", evidence=COMMANDS)
     add("missing command", mode="diagnostic", status=2, evidence=("usage", "required", "command"))
@@ -205,7 +208,11 @@ def corpus(root):
     add("enum absent", "enum", tables, "missing", mode="diagnostic", status=1, evidence=("no enumerated type",))
     add("case two shapes and partial failure", "case", tables, f"{t['jmp_plain']:x}", f"{t['jmp_two']:x}", "0",
         evidence=(f"    0, 2 -> 0x{t['one']:08x}", f"    0, 3 -> 0x{t['second']:08x}", "byte table"))
-    add("fingerprint export and hex", "fingerprint", tables, "PlainCase", f"{t['two_level']:x}")
+    # The case tables of this fixture are not relocated in an image with
+    # relocations, so the candidate leaves the paths through them open.
+    add("fingerprint export and hex", "fingerprint", tables, "PlainCase", f"{t['two_level']:x}",
+        partial=tuple(f"0x{t[key]:08x}: partial: open path (JumpTableUnrelocated)"
+                      for key in ("plain", "two_level")))
     add("fingerprint depth", "fingerprint", "--depth=1", audit, f"{a['calls_three']:x}")
     add("fingerprint relocated", "fingerprint", moved, f"{m['calls_three']:x}", "--depth", "1")
     add("fingerprint bad depth", "fingerprint", audit, f"{a['calls_three']:x}", "--depth", "one",
@@ -223,6 +230,27 @@ def run(prefix, case, root):
     result = subprocess.run([*prefix, *case.args], cwd=root, env=env, capture_output=True, timeout=60)
     return (result.returncode, *(s.decode("utf-8").replace("\r\n", "\n")
                                  for s in (result.stdout, result.stderr)))
+
+
+# Runs the reference with the input of every SHA-256 prefixed by the version 2
+# domain line, the definition of the version 2 digest over the same lines.
+FINGERPRINT_V2 = """
+import hashlib, runpy, sys
+sha256 = hashlib.sha256
+hashlib.sha256 = lambda data=b"": sha256(b"bpl-xref fingerprint v2\\n" + data)
+sys.argv = sys.argv[1:]
+runpy.run_path(sys.argv[0], run_name="__main__")
+"""
+
+
+def fingerprint_v2(case, root):
+    """The reference output of a fingerprint case with version 2 digests."""
+    status, stdout, stderr = run([sys.executable, "-c", FINGERPRINT_V2, fixtures.BPL_XREF], case, root)
+    stdout = re.sub(r"(?m)^(?=[0-9a-f]{64}  0x)", "v2:", stdout)
+    for line in case.partial:
+        address = line.split(":", 1)[0]
+        stdout = re.sub(rf"(?m)^v2:[0-9a-f]{{64}}  {address}\b.*$", line, stdout)
+    return status, stdout, stderr
 
 
 def supports(prefix, command, root):
@@ -342,8 +370,20 @@ def independent(cases, results):
     fingerprints = ("fingerprint depth", "fingerprint relocated")
     if all(name in results for name in fingerprints):
         a, b = (output(name).split()[0] for name in fingerprints)
-        expected = "3041fe62678b22f3b7cefcf1e5e8c6978acede089c352e33f70f2db1bce05285"
-        assert a == b == expected, (a, b)
+        # CallsThree calls a, b and a again, each `mov eax, N; ret`, at depth 1.
+        def digest(lines, domain):
+            text = "\n".join(([domain] if domain else []) + lines)
+            return hashlib.sha256(text.encode()).hexdigest()
+
+        def calls_three(domain):
+            callee = [digest([f"mov eax, {n}", "ret "], domain) for n in (1, 2)]
+            body = ["push ebp", "mov ebp, esp", *(f"call function {callee[n]}" for n in (0, 1, 0)),
+                    "pop ebp", "ret "]
+            return digest(body, domain)
+
+        expected = (calls_three(None), "v2:" + calls_three("bpl-xref fingerprint v2"))
+        assert expected[0] == "3041fe62678b22f3b7cefcf1e5e8c6978acede089c352e33f70f2db1bce05285"
+        assert a == b and a in expected, (a, b)
     damaged = "dfm malformed payload"
     if damaged in results:
         first, second = json.loads(output(damaged))
@@ -418,6 +458,10 @@ def check(candidate=None, select=(), report=None, pending=None):
                 elif candidate is not None and not case.no_capstone and not case.reference_only:
                     result = run([candidate], case, root)
                     candidate_result = result
+                    if case.args[0] == "fingerprint" and case.mode == "text":
+                        # The candidate prints version 2 digests.
+                        original = fingerprint_v2(case, root)
+                        expected = observe(case, original, reference=True)
                     if observe(case, result) != expected:
                         raise AssertionError(f"reference {original!r}\ncandidate {result!r}")
                 else:

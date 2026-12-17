@@ -20,11 +20,17 @@ arguments, and captured process observations. Keep reports from local corpora ou
   names that rizin and Ghidra read, the sort order for string diffs, DFM text, and hashes.
 - JSON contracts compare typed values. Key order and whitespace are presentation details.
   Array order, duplicate keys, scalar types, and the presence of fields affect the comparison.
+- The candidate prints version 2 fingerprints. Its text cases compare with the reference run
+  with the line `bpl-xref fingerprint v2` before the input of every SHA-256 and `v2:` before
+  each digest, which is the version 2 definition over the same lines. A case lists the lines
+  of the functions whose flow the candidate does not trust (`partial`), such as the case tables
+  that a fixture with relocations leaves unrelocated.
 - Usage and diagnostics compare the exit status, channel, and stable evidence. Exact help
   layout, platform-specific file errors, and Python traceback details are outside the contract.
 - Independent assertions use fixture addresses and values for the nested case table,
   published method names, DFM collections and events, and the fingerprint of a fixture moved
-  to another address. The test cases reproduce the patterns found during prior audits.
+  to another address, in version 1 for the reference and version 2 for the candidate, from the
+  canonical lines written in the test. The test cases reproduce the patterns found during prior audits.
 - The `str` cases compare the candidate with the reference without Capstone, which names the
   function by the nearest prologue. The report also records the reference with Capstone, whose
   attribution the candidate does not do yet.
