@@ -3,10 +3,11 @@
 //! Claims at and around the stubs of exception frames, over real flows.
 
 use bpl_xref::analysis::{Analysis, BranchSite};
-use bpl_xref::cfg::{CfgBudget, CfgLimits, FlowCache, FlowOptions, FlowStatus};
+use bpl_xref::cfg::{CfgBudget, CfgLimits, CfgResource, FlowCache, FlowOptions, FlowStatus};
 use bpl_xref::claim::{
     AddressClaim, Gap, Link, OwnerClaim, SiteClaim, SiteDoubt, SiteProof, StubCheck,
 };
+use bpl_xref::locate::Exhaustion;
 use bpl_xref::{Budget, ClassIndex, CodeIndex, ExportTable, ImportTable, PeView, Va};
 
 #[path = "support/exception_images.rs"]
@@ -293,4 +294,50 @@ fn a_competitor_with_an_orphan_frame_transition_excludes_nothing() {
             if start == va(FRAME) && found == gap),
         "{claim:?}"
     );
+}
+
+/// A re-decode quota too small for the stub start refuses only its
+/// instruction. The exact flow still recognized the frame, so the owner
+/// keeps the link to the stub, the site stays unverified with the refusal as
+/// its check, and the claim keeps the refusal that stops the batches.
+#[test]
+fn a_refused_stub_decode_keeps_the_frame_and_the_refusal() {
+    let mut code = Code::new(Mode::Signature);
+    frame(&mut code, &PROTECTED);
+    let data = image(&code, None);
+    let link = Link::FrameStub {
+        handler: va(HANDLER),
+    };
+    for redecode_work in [0, 1, 2, 1000] {
+        let mut budget = Budget::default();
+        let view = PeView::parse(&data, &mut budget).unwrap();
+        let mut limits = CfgLimits::for_budget(&budget, TEXT_RAW as u64);
+        limits.redecode_work = redecode_work;
+        let mut analysis = Analysis::with_session_limits(&view, &mut budget, limits);
+        let found = analysis.claims(&[va(HANDLER)]).unwrap();
+        let [claim] = found.claims[..] else {
+            unreachable!()
+        };
+        assert_eq!(claim.owner.reached(), Some((va(FRAME), link)), "{claim:?}");
+        if redecode_work == 1000 {
+            assert_eq!(claim.refusal, None);
+            assert!(claim.site.is_confirmed(), "{claim:?}");
+            continue;
+        }
+        let cause = Exhaustion::Cfg(CfgResource::Redecode);
+        assert_eq!(claim.refusal, Some(cause), "{redecode_work}");
+        assert_eq!(
+            claim.site,
+            SiteClaim::Unverified(SiteDoubt::Stub {
+                handler: va(HANDLER),
+                by: va(FRAME),
+                check: StubCheck::Undecoded(cause),
+            }),
+            "{redecode_work}"
+        );
+        assert_eq!(
+            found.attribution.first_refusal.map(|refusal| refusal.cause),
+            Some(cause)
+        );
+    }
 }

@@ -1092,7 +1092,12 @@ impl<'a> Locator<'a> {
                                     handler,
                                     start: stub_start(decoded.as_ref()),
                                 },
-                                Err(CfgError::Exhausted(resource)) => Fact::Exhausted(resource),
+                                // The frame still holds the stub, so only the
+                                // instruction stays unknown.
+                                Err(CfgError::Exhausted(resource)) => Fact::Stub {
+                                    handler,
+                                    start: StubStart::Undecoded(resource),
+                                },
                                 Err(error) => return Err(error),
                             }
                         }
@@ -1359,8 +1364,15 @@ fn settled(planned: &Planned) -> Option<std::result::Result<Place, Exhaustion>> 
     if let Some(exhaustion) = planned.refused {
         return Some(Err(exhaustion));
     }
+    // A refused stub start is a quota that stopped part of the work for the
+    // address, so these answers turn it into `Budget`. The claims keep what
+    // the frame says instead.
     planned.seen().iter().find_map(|seen| match seen.fact {
-        Fact::Exhausted(resource) => Some(Err(Exhaustion::Cfg(resource))),
+        Fact::Exhausted(resource)
+        | Fact::Stub {
+            start: StubStart::Undecoded(resource),
+            ..
+        } => Some(Err(Exhaustion::Cfg(resource))),
         _ => None,
     })
 }

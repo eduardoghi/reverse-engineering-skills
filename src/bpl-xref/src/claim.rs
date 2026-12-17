@@ -356,6 +356,9 @@ pub enum StubCheck {
     NotStubStart,
     /// No direct near `jmp` or `call` decodes at the stub start.
     NotDirectBranch,
+    /// A quota refused the decoding of the stub start, which the claim keeps
+    /// in its refusal too.
+    Undecoded(Exhaustion),
     /// The branch at the stub start goes to `target`, not to the target that
     /// the scan read.
     TargetMismatch { target: Va },
@@ -532,6 +535,9 @@ pub(crate) enum StubStart {
     Branch { len: u8, target: u32 },
     /// No direct near `jmp` or `call` decodes at the stub start.
     Other,
+    /// A quota refused the decoding of the stub start. The frame still holds
+    /// the stub.
+    Undecoded(CfgResource),
 }
 
 /// What the flow of one candidate says about an address.
@@ -651,9 +657,24 @@ impl Evidence<'_> {
             })
     }
 
+    /// The quota that refused the decoding of a stub start, which leaves
+    /// what the frame says about the address in place.
+    fn undecoded(&self) -> Option<Exhaustion> {
+        self.candidates
+            .iter()
+            .find_map(|candidate| match candidate.says {
+                Says::Stub {
+                    start: StubStart::Undecoded(resource),
+                    ..
+                } => Some(Exhaustion::Cfg(resource)),
+                _ => None,
+            })
+    }
+
     fn refusal(&self) -> Option<Exhaustion> {
         self.refused
             .or_else(|| self.exhausted().map(|(_, cause)| cause))
+            .or_else(|| self.undecoded())
     }
 
     /// How `candidate` holds the address, when its flow is exact.
@@ -951,12 +972,15 @@ impl Evidence<'_> {
                     _ => None,
                 })
         };
-        if let Some((candidate, handler, _)) = stub(true) {
+        if let Some((candidate, handler, start)) = stub(true) {
             // An exact flow whose stub start checked already confirmed the
             // site, so here the instruction did not.
-            let check = match weakness(candidate) {
-                Some(weakness) => StubCheck::WeakFlow(weakness),
-                None => StubCheck::NotDirectBranch,
+            let check = match (weakness(candidate), start) {
+                (Some(weakness), _) => StubCheck::WeakFlow(weakness),
+                (None, StubStart::Undecoded(resource)) => {
+                    StubCheck::Undecoded(Exhaustion::Cfg(resource))
+                }
+                (None, _) => StubCheck::NotDirectBranch,
             };
             return SiteClaim::Unverified(SiteDoubt::Stub {
                 handler,

@@ -1130,7 +1130,9 @@ is confirmed (`SiteProof::FrameStub`, against `SiteProof::Flow`) only when
 an exact flow recognized the frame and a direct near `jmp` or `call` decodes
 there. `Analysis::branch_claims` also checks its target against the one that
 a branch scan read (`AddressClaim::expect_branch`). No other address of a
-stub is confirmed by it.
+stub is confirmed by it. When the quota refuses that decoding, the owner keeps
+its link to the frame, the site stays unverified (`StubCheck::Undecoded`) and
+the claim keeps the refusal, while `owner_of` and `decoded_at` answer `Budget`.
 
 Owner levels. `Exclusive` when the strongest start whose exact flow holds the
 address has every examined competitor of at least its strength excluded, and

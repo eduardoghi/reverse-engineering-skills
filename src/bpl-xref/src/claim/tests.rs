@@ -638,6 +638,36 @@ fn a_checked_stub_start_confirms_the_site_and_links_the_frame() {
     );
 }
 
+/// A quota that refused the decoding of the stub start leaves the frame
+/// holding the stub, so the owner keeps its link and the site its doubt,
+/// with the refusal kept apart.
+#[test]
+fn a_refused_stub_start_keeps_the_frame_link() {
+    let resource = CfgResource::Redecode;
+    let frame = exact(0x40_1000, WEAK, stub(SITE, StubStart::Undecoded(resource)));
+    let both = claim(&[frame], false);
+    let link = Link::FrameStub { handler: Va(SITE) };
+    assert_eq!(both.owner.reached(), Some((Va(0x40_1000), link)));
+    assert!(both.owner.is_exclusive(), "{both:?}");
+    let cause = Exhaustion::Cfg(resource);
+    assert_eq!(
+        both.site,
+        SiteClaim::Unverified(SiteDoubt::Stub {
+            handler: Va(SITE),
+            by: Va(0x40_1000),
+            check: StubCheck::Undecoded(cause),
+        })
+    );
+    assert_eq!(both.refusal, Some(cause));
+    // Against an exact reading inside an instruction, the start of the stub
+    // still counts, so nothing is dropped.
+    let both = claim(&[exact(0x40_1008, WEAK, INSIDE), frame], false);
+    assert!(
+        matches!(both.site, SiteClaim::Unverified(SiteDoubt::Conflict { .. })),
+        "{both:?}"
+    );
+}
+
 #[test]
 fn a_stub_that_only_a_weak_flow_recognized_confirms_nothing() {
     let weak = open(0x40_1000, WEAK, stub(SITE, BRANCH));
