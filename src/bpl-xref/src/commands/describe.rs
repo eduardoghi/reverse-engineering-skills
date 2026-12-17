@@ -18,7 +18,8 @@
 //! - `nearest prologue 0x..., not checked to reach it`, the line of the
 //!   Python reference without a decoder, when no examined flow holds it.
 //! - `owner not determined (work budget)`, followed by that line, when a
-//!   quota stopped the work before any exact evidence.
+//!   quota stopped the work before any exact evidence. The parentheses name
+//!   the kind of quota, work, memory, re-decode, flow or batch.
 //!
 //! The nearest prologue and the exports around the site are the structural
 //! lines of the Python reference (`55 8b ec` anywhere before the site in its
@@ -582,7 +583,7 @@ enum OwnerLine {
     Reached { start: Va, stub: Option<Va> },
     Disagree { first: Va, second: Va },
     Probable { start: Va, flow: &'static str },
-    NotDetermined,
+    NotDetermined { quota: &'static str },
 }
 
 fn owner_line(owner: OwnerClaim) -> Option<OwnerLine> {
@@ -611,9 +612,37 @@ fn owner_line(owner: OwnerClaim) -> Option<OwnerLine> {
                 Weakness::Unreliable { .. } => "unreliable flow",
             },
         },
-        OwnerClaim::NotAnalyzed { .. } => OwnerLine::NotDetermined,
+        OwnerClaim::NotAnalyzed { cause, .. } => OwnerLine::NotDetermined {
+            quota: quota(cause),
+        },
         OwnerClaim::NotRecovered { .. } | OwnerClaim::NotCode(_) => return None,
     })
+}
+
+/// The kind of quota that refused the work for a site.
+fn quota(cause: Exhaustion) -> &'static str {
+    match cause {
+        Exhaustion::Cfg(
+            CfgResource::SessionWork | CfgResource::FlowWork | CfgResource::ParentWork,
+        ) => "work budget",
+        Exhaustion::Cfg(
+            CfgResource::ParentMemory
+            | CfgResource::TempMemory
+            | CfgResource::RetainedMemory
+            | CfgResource::LiveMemory,
+        ) => "memory budget",
+        Exhaustion::Cfg(CfgResource::Redecode) => "re-decode budget",
+        Exhaustion::Cfg(
+            CfgResource::Instructions
+            | CfgResource::Blocks
+            | CfgResource::Edges
+            | CfgResource::Span
+            | CfgResource::SingleFlow
+            | CfgResource::RecoveryRounds
+            | CfgResource::ExceptionDepth,
+        ) => "flow limit",
+        Exhaustion::BatchFlows => "batch limit",
+    }
 }
 
 impl OwnerLine {
@@ -629,7 +658,7 @@ impl OwnerLine {
             OwnerLine::Reached { stub: Some(_), .. } => 96,
             OwnerLine::Disagree { .. } => 48,
             OwnerLine::Probable { .. } => 64,
-            OwnerLine::NotDetermined => 40,
+            OwnerLine::NotDetermined { .. } => 48,
         }
     }
 
@@ -669,14 +698,19 @@ impl fmt::Display for OwnerLine {
             OwnerLine::Probable { start, flow } => {
                 write!(f, "probably in 0x{:08x} ({flow}, not verified)", start.0)
             }
-            OwnerLine::NotDetermined => f.write_str("owner not determined (work budget)"),
+            OwnerLine::NotDetermined { quota } => write!(f, "owner not determined ({quota})"),
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{OWNER_MEMORY, OWNER_WORK, OwnerLine, prologue_before, push_detail, write_detail};
+    use super::{
+        OWNER_MEMORY, OWNER_WORK, OwnerLine, owner_line, prologue_before, push_detail, write_detail,
+    };
+    use crate::cfg::CfgResource;
+    use crate::claim::OwnerClaim;
+    use crate::locate::Exhaustion;
     use crate::{Budget, Va};
 
     #[test]
@@ -711,10 +745,60 @@ mod tests {
                 first: start,
                 second: other,
             },
-            OwnerLine::NotDetermined,
         ];
         lines.extend(FLOWS.map(|flow| OwnerLine::Probable { start, flow }));
+        lines.extend(EXHAUSTIONS.map(|cause| {
+            owner_line(OwnerClaim::NotAnalyzed {
+                cause,
+                covered_by: Some(start),
+            })
+            .unwrap()
+        }));
         lines
+    }
+
+    const EXHAUSTIONS: [Exhaustion; 16] = [
+        Exhaustion::Cfg(CfgResource::SessionWork),
+        Exhaustion::Cfg(CfgResource::FlowWork),
+        Exhaustion::Cfg(CfgResource::ParentWork),
+        Exhaustion::Cfg(CfgResource::ParentMemory),
+        Exhaustion::Cfg(CfgResource::TempMemory),
+        Exhaustion::Cfg(CfgResource::RetainedMemory),
+        Exhaustion::Cfg(CfgResource::LiveMemory),
+        Exhaustion::Cfg(CfgResource::Redecode),
+        Exhaustion::Cfg(CfgResource::Instructions),
+        Exhaustion::Cfg(CfgResource::Blocks),
+        Exhaustion::Cfg(CfgResource::Edges),
+        Exhaustion::Cfg(CfgResource::Span),
+        Exhaustion::Cfg(CfgResource::SingleFlow),
+        Exhaustion::Cfg(CfgResource::RecoveryRounds),
+        Exhaustion::Cfg(CfgResource::ExceptionDepth),
+        Exhaustion::BatchFlows,
+    ];
+
+    #[test]
+    fn a_site_not_analyzed_names_the_kind_of_quota() {
+        let lines: Vec<String> = EXHAUSTIONS
+            .map(|cause| {
+                let claim = OwnerClaim::NotAnalyzed {
+                    cause,
+                    covered_by: None,
+                };
+                owner_line(claim).unwrap().to_string()
+            })
+            .into();
+        let quota = |at: usize| lines[at].strip_prefix("owner not determined (").unwrap();
+        for at in 0..3 {
+            assert_eq!(quota(at), "work budget)");
+        }
+        for at in 3..7 {
+            assert_eq!(quota(at), "memory budget)");
+        }
+        assert_eq!(quota(7), "re-decode budget)");
+        for at in 8..15 {
+            assert_eq!(quota(at), "flow limit)");
+        }
+        assert_eq!(quota(15), "batch limit)");
     }
 
     /// What one owner line costs when the reference has no other line, so the

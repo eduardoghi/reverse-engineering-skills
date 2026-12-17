@@ -67,7 +67,7 @@ The owner line says no more than the owner claim:
 | `Conflict` | `owners disagree (0x... or 0x...)` |
 | `Probable` | `probably in 0x... (partial flow, not verified)`, or a greedy, open or unreliable flow |
 | `NotRecovered` | `nearest prologue 0x..., not checked to reach it`, the line of the Python reference without Capstone |
-| `NotAnalyzed` | `owner not determined (work budget)`, then the nearest prologue line |
+| `NotAnalyzed` | `owner not determined (work budget)`, or memory, re-decode budget, flow or batch limit, then the nearest prologue line |
 
 A frame stub that links an owner adds where the stub starts. The nearest
 prologue (`55 8b ec` before the site in its section) and the exports around the
