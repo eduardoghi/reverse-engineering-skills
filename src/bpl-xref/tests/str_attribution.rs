@@ -1,0 +1,330 @@
+#![forbid(unsafe_code)]
+
+//! `str` names the function of a reference from the claims of the session,
+//! with the operand and the owner apart, and says no more than they do.
+
+use bpl_xref::analysis::Analysis;
+use bpl_xref::cfg::CfgLimits;
+use bpl_xref::{Budget, Limits, PeView, str_command};
+
+#[path = "support/locate_images.rs"]
+mod locate_images;
+use locate_images::*;
+
+const LITERAL: u32 = DATA_RVA + 0x10;
+const OTHER: u32 = DATA_RVA + 0x40;
+
+fn va(rva: u32) -> u32 {
+    (BASE + u64::from(rva)) as u32
+}
+
+/// An AnsiString literal (reference count -1, length, text) at `rva`.
+fn literal(pe: &mut Pe, rva: u32, text: &[u8]) {
+    let at = (rva - DATA_RVA) as usize;
+    pe.data[at - 8..at - 4].fill(0xff);
+    put32(&mut pe.data, at - 4, text.len() as u32);
+    pe.data[at..at + text.len()].copy_from_slice(text);
+}
+
+/// `push ebp; mov ebp, esp; mov eax, imm32; pop ebp; ret`, reading `target`.
+fn reader(target: u32) -> Vec<u8> {
+    let mut body = vec![0x55, 0x8b, 0xec, 0xb8];
+    body.extend_from_slice(&target.to_le_bytes());
+    body.extend_from_slice(&[0x5d, 0xc3]);
+    body
+}
+
+struct Run {
+    stdout: String,
+    summary: Option<String>,
+    code_index_builds: u32,
+}
+
+fn run(data: &[u8], needles: &[&str], limits: Option<CfgLimits>) -> Run {
+    let mut budget = Budget::default();
+    let view = PeView::parse(data, &mut budget).unwrap();
+    let mut analysis = match limits {
+        Some(limits) => Analysis::with_session_limits(&view, &mut budget, limits),
+        None => Analysis::new(&view, &mut budget),
+    };
+    let needles: Vec<String> = needles.iter().map(|&needle| needle.to_owned()).collect();
+    let mut out = Vec::new();
+    let report = str_command(&mut out, &mut analysis, &needles).unwrap();
+    assert!(report.matched);
+    Run {
+        stdout: String::from_utf8(out).unwrap(),
+        summary: report.references.map(|summary| summary.to_string()),
+        code_index_builds: analysis.builds().code_index,
+    }
+}
+
+#[test]
+fn an_exclusive_owner_reads_as_the_function() {
+    let mut pe = Pe::new();
+    literal(&mut pe, LITERAL, b"Hello");
+    pe.code(0x1100, &reader(va(LITERAL)));
+    pe.export("Reader", 0x1100);
+    let run = run(&pe.build(), &["Hello"], None);
+    assert_eq!(
+        run.stdout,
+        format!(
+            "'Hello' (cp1252, AnsiString literal) at 0x{:08x}\n    ref 0x{:08x}\n        function 0x{:08x}\n        prev export 0x{:08x} Reader\n",
+            va(LITERAL),
+            va(0x1104),
+            va(0x1100),
+            va(0x1100)
+        )
+    );
+    let summary = run.summary.unwrap();
+    assert!(
+        summary.contains("owners: 1 exclusive, 0 reached"),
+        "{summary}"
+    );
+    assert!(
+        summary.contains("operands: 1 read by an instruction"),
+        "{summary}"
+    );
+    assert!(!summary.contains("marked ?"), "{summary}");
+}
+
+#[test]
+fn a_reached_owner_is_not_called_the_function() {
+    // Five starts before the reader, so the window of four candidates
+    // leaves one out and exclusivity stays unknown.
+    let mut pe = Pe::new();
+    literal(&mut pe, LITERAL, b"Hello");
+    for function in 0..5 {
+        pe.code(0x1100 + 0x10 * function, &[0x55, 0x8b, 0xec, 0x5d, 0xc3]);
+    }
+    pe.code(0x1150, &reader(va(LITERAL)));
+    let run = run(&pe.build(), &["Hello"], None);
+    assert!(
+        run.stdout.contains(&format!(
+            "    ref 0x{:08x}\n        reached from 0x{:08x}, not proven exclusive\n",
+            va(0x1154),
+            va(0x1150)
+        )),
+        "{}",
+        run.stdout
+    );
+    assert!(!run.stdout.contains("function 0x"));
+    assert!(
+        run.summary
+            .unwrap()
+            .contains("owners: 0 exclusive, 1 reached but not proven exclusive")
+    );
+}
+
+#[test]
+fn a_pointer_no_flow_reads_stays_listed_with_its_mark() {
+    // The pointer sits in padding after the function, where no flow goes.
+    let mut pe = Pe::new();
+    literal(&mut pe, LITERAL, b"Hello");
+    pe.code(0x1100, &[0x55, 0x8b, 0xec, 0x5d, 0xc3]);
+    pe.code(0x1108, &va(LITERAL).to_le_bytes());
+    let run = run(&pe.build(), &["Hello"], None);
+    assert!(
+        run.stdout.contains(&format!(
+            "    ref? 0x{:08x}\n        nearest prologue 0x{:08x}, not checked to reach it\n",
+            va(0x1108),
+            va(0x1100)
+        )),
+        "{}",
+        run.stdout
+    );
+    let summary = run.summary.unwrap();
+    assert!(summary.contains("1 not recovered"), "{summary}");
+    assert!(summary.contains("1 unverified"), "{summary}");
+    assert!(summary.contains("a ref marked ?"), "{summary}");
+}
+
+#[test]
+fn a_refused_owner_keeps_the_structural_lines() {
+    let mut pe = Pe::new();
+    literal(&mut pe, LITERAL, b"Hello");
+    pe.code(0x1100, &reader(va(LITERAL)));
+    pe.export("Reader", 0x1100);
+    let limits = CfgLimits {
+        session_work: 1,
+        ..CfgLimits::default()
+    };
+    let run = run(&pe.build(), &["Hello"], Some(limits));
+    assert_eq!(
+        run.stdout,
+        format!(
+            "'Hello' (cp1252, AnsiString literal) at 0x{:08x}\n    ref? 0x{:08x}\n        owner not determined (work budget)\n        nearest prologue 0x{:08x}, not checked to reach it\n        prev export 0x{:08x} Reader\n",
+            va(LITERAL),
+            va(0x1104),
+            va(0x1100),
+            va(0x1100)
+        )
+    );
+    let summary = run.summary.unwrap();
+    assert!(
+        summary.contains("1 not analyzed (budget SessionWork, first at site"),
+        "{summary}"
+    );
+    assert!(!summary.contains("enumeration"), "{summary}");
+}
+
+#[test]
+fn the_claims_do_not_depend_on_the_order_of_the_needles() {
+    // Many readers of two literals, with a session quota that stops the
+    // batches partway, so both orders must stop at the same site.
+    let mut pe = Pe::new();
+    literal(&mut pe, LITERAL, b"Hello");
+    literal(&mut pe, OTHER, b"World");
+    for function in 0..200u32 {
+        let target = if function % 3 == 0 { OTHER } else { LITERAL };
+        pe.code(0x1100 + 0x10 * function, &reader(va(target)));
+    }
+    let data = pe.build();
+    let wide = run(&data, &["Hello", "World"], None);
+    let mut quota = 1;
+    let limits = loop {
+        let limits = CfgLimits {
+            session_work: quota,
+            ..CfgLimits::default()
+        };
+        let run = run(&data, &["Hello"], Some(limits));
+        if run.stdout.contains("reached from") {
+            break limits;
+        }
+        quota *= 2;
+    };
+    let blocks = |stdout: &str| {
+        let mut blocks: Vec<String> = Vec::new();
+        for line in stdout.lines() {
+            if !line.starts_with(' ') {
+                blocks.push(String::new());
+            }
+            let block = blocks.last_mut().unwrap();
+            block.push_str(line);
+            block.push('\n');
+        }
+        blocks.sort();
+        blocks
+    };
+    let forward = run(&data, &["Hello", "World"], Some(limits));
+    let backward = run(&data, &["World", "Hello"], Some(limits));
+    assert_eq!(blocks(&forward.stdout), blocks(&backward.stdout));
+    assert_eq!(forward.summary, backward.summary);
+    assert!(
+        forward
+            .stdout
+            .contains("owner not determined (work budget)")
+    );
+    assert!(forward.stdout.contains("reached from"));
+    assert!(!wide.stdout.contains("owner not determined"));
+}
+
+/// `str` with a parent budget of `work` units, or `None` when a quota stops it.
+fn run_with_work(data: &[u8], work: u64) -> Option<Run> {
+    let mut budget = Budget::new(Limits {
+        work,
+        ..Limits::default()
+    });
+    let view = PeView::parse(data, &mut budget).ok()?;
+    let mut analysis = Analysis::new(&view, &mut budget);
+    let mut out = Vec::new();
+    let report = str_command(&mut out, &mut analysis, &["Hello".to_owned()]).ok()?;
+    Some(Run {
+        stdout: String::from_utf8(out).unwrap(),
+        summary: report.references.map(|summary| summary.to_string()),
+        code_index_builds: analysis.builds().code_index,
+    })
+}
+
+#[test]
+fn the_lines_are_paid_before_the_claims() {
+    // The smallest parent budget that prints the lines does not pay for the
+    // claims, and the lines come without attribution. From there on, every
+    // larger budget prints them too, with the owners that it pays.
+    let mut pe = Pe::new();
+    literal(&mut pe, LITERAL, b"Hello");
+    for function in 0..20u32 {
+        pe.code(0x1100 + 0x10 * function, &reader(va(LITERAL)));
+    }
+    pe.export("Reader", 0x1100);
+    let data = pe.build();
+    let wide = run_with_work(&data, Limits::default().work).unwrap();
+    assert!(
+        !wide
+            .summary
+            .as_ref()
+            .unwrap()
+            .contains("not analyzed (budget")
+    );
+    let (mut low, mut high) = (0, Limits::default().work);
+    while low + 1 < high {
+        let mid = low + (high - low) / 2;
+        if run_with_work(&data, mid).is_some() {
+            high = mid;
+        } else {
+            low = mid;
+        }
+    }
+    let least = run_with_work(&data, high).unwrap();
+    assert_eq!(least.code_index_builds, 0);
+    assert!(
+        least
+            .summary
+            .as_ref()
+            .unwrap()
+            .starts_with("bpl-xref: owners: not determined for 20 references in code"),
+        "{:?}",
+        least.summary
+    );
+    assert!(!least.stdout.contains('?'), "{}", least.stdout);
+    assert_eq!(least.stdout.matches("nearest prologue").count(), 20);
+    for owner in [
+        "function",
+        "reached from",
+        "owner not determined",
+        "probably in",
+    ] {
+        assert!(!least.stdout.contains(owner), "{}", least.stdout);
+    }
+    let mut attributed = false;
+    let mut work = high;
+    while !attributed {
+        let run = run_with_work(&data, work).unwrap_or_else(|| panic!("failed at {work}"));
+        let summary = run.summary.unwrap();
+        attributed =
+            !summary.contains("not determined for") && !summary.contains("not analyzed (budget");
+        work += 61;
+    }
+    assert_eq!(run_with_work(&data, work).unwrap().stdout, wide.stdout);
+}
+
+#[test]
+fn a_literal_without_references_in_code_builds_no_code_index() {
+    // Without relocations only code is scanned for the pointer, and none
+    // holds it.
+    let mut pe = Pe::new();
+    literal(&mut pe, LITERAL, b"Hello");
+    pe.code(0x1100, &[0x55, 0x8b, 0xec, 0x5d, 0xc3]);
+    let run = run(&pe.build(), &["Hello"], None);
+    assert!(
+        run.stdout.ends_with("    no direct references\n"),
+        "{}",
+        run.stdout
+    );
+    assert_eq!(run.code_index_builds, 0);
+    assert!(run.summary.is_none());
+}
+
+#[test]
+fn the_reference_lines_go_through_the_claims() {
+    let describe = include_str!("../src/commands/describe.rs");
+    for raw in [
+        "Owner::",
+        "DecodedAt::",
+        "owner_of",
+        "decoded_at",
+        "with_locator",
+        "Locator::",
+    ] {
+        assert!(!describe.contains(raw), "describe.rs uses {raw}");
+    }
+}

@@ -10,6 +10,7 @@ use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use bpl_xref::analysis::Analysis;
 use bpl_xref::{
     Budget, CommandError, DfmCommandError, DfmOptions, EnumCommandError, EventReport, ExportTable,
     ImageBytes, ImportTable, Limits, PeKind, PeView, TableIssue, TableState, VmtCommandError,
@@ -647,14 +648,19 @@ fn run_str(path: &Path, needles: &[String]) -> Result<ExitCode, String> {
     let mut file = None;
     let mut budget = Budget::default();
     let image = open_image(path, &mut budget, &mut file, 256 << 20, 512 << 20, false)?;
-    let exports = ExportTable::parse(&image, &mut budget).map_err(|err| err.to_string())?;
+    let mut analysis = Analysis::new(&image, &mut budget);
+    analysis.exports().map_err(|err| err.to_string())?;
     let mut out = BufWriter::new(io::stdout().lock());
-    let report = str_command(&mut out, &image, &exports, needles, &mut budget)
-        .map_err(|err| err.to_string())?;
+    let report = str_command(&mut out, &mut analysis, needles).map_err(|err| err.to_string())?;
     out.flush().map_err(|err| err.to_string())?;
     warn("resources", report.resources, &report.resource_issues);
     warn("relocations", report.relocations, &report.relocation_issues);
     warn("exports", report.exports, &report.export_issues);
+    // A partial attribution is not an error, the summary tells what the
+    // budget left out.
+    if let Some(summary) = &report.references {
+        eprintln!("{summary}");
+    }
     if !report.matched {
         eprintln!("bpl-xref: no match");
         return Ok(ExitCode::FAILURE);

@@ -222,6 +222,20 @@ impl<'a, 'p> Analysis<'a, 'p> {
         Ok(self.catalog.as_ref().unwrap())
     }
 
+    /// The literal catalog, the reference index and the parent budget at
+    /// once, for a command that reads the catalog while it asks the index.
+    pub(crate) fn literals_and_references(
+        &mut self,
+    ) -> Result<(&StringCatalog<'a>, &mut ReferenceIndex, &mut Budget), Error> {
+        self.catalog()?;
+        self.references()?;
+        Ok((
+            self.catalog.as_ref().unwrap(),
+            self.references.as_mut().unwrap(),
+            self.funds.budget(),
+        ))
+    }
+
     /// Addresses of the string literals of the catalog, then of its PChar
     /// strings, each in catalog order.
     pub fn literal_vas(&mut self) -> Result<impl Iterator<Item = Va> + '_, Error> {

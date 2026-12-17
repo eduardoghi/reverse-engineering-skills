@@ -1,0 +1,657 @@
+//! The lines that locate a reference site, `print_refs` of the Python
+//! reference.
+//!
+//! A reference listed by `str` has two independent kinds of evidence, read
+//! from one [`AddressClaim`] of [`Analysis::operand_claims`]. The operand
+//! axis says whether an instruction of an exact flow reads the pointer at the
+//! site, and a reference that none confirms stays listed with `?` after its
+//! kind. The owner axis gives the line that names the function, which says no
+//! more than the claim:
+//!
+//! - `function 0x...`, the text of the Python reference, only for an
+//!   exclusive owner.
+//! - `reached from 0x..., not proven exclusive` when an exact flow from that
+//!   start holds the site and another start could hold it too.
+//! - `owners disagree (0x... or 0x...)` for two starts of the same strength.
+//! - `probably in 0x... (... flow, not verified)` when only weak flows hold
+//!   it.
+//! - `nearest prologue 0x..., not checked to reach it`, the line of the
+//!   Python reference without a decoder, when no examined flow holds it.
+//! - `owner not determined (work budget)`, followed by that line, when a
+//!   quota stopped the work before any exact evidence.
+//!
+//! The nearest prologue and the exports around the site are the structural
+//! lines of the Python reference (`55 8b ec` anywhere before the site in its
+//! section, and the exports that may name code), which need no index beyond
+//! the literal catalog. Each one is built the first time a site needs it.
+
+use std::fmt;
+use std::io::Write;
+
+use super::{PROLOGUE, budgeted_format, budgeted_safe_bytes, write_line};
+use crate::analysis::{Analysis, AnalysisError, Attribution, Enumeration, Refusal, WorkSummary};
+use crate::cfg::CfgResource;
+use crate::claim::{AddressClaim, Link, OperandClaim, OperandSite, OwnerClaim, Weakness};
+use crate::locate::Exhaustion;
+use crate::strings::{StringCatalog, budgeted_sort, for_each_section_bytes, in_code};
+use crate::symbols::{ExportKind, classify_export_name};
+use crate::{Budget, Counters, Error, Limits, PeView, Result, Rva, Va};
+
+/// One reference to print, and the target that its bytes encode.
+#[derive(Clone, Copy)]
+pub(super) struct Reference {
+    pub code: bool,
+    pub site: Va,
+    pub target: Va,
+}
+
+/// What `str` prints, in order. A group of references is printed after the
+/// claims of every reference in code are known, so that they are asked once,
+/// deduplicated and in ascending order, for the whole command.
+enum Piece {
+    Line(String),
+    References { start: usize, end: usize },
+}
+
+#[derive(Default)]
+pub(super) struct Plan {
+    pieces: Vec<Piece>,
+    references: Vec<Reference>,
+}
+
+impl Plan {
+    pub(super) fn line(&mut self, budget: &mut Budget, line: String) -> Result<()> {
+        budget.push(&mut self.pieces, Piece::Line(line))
+    }
+
+    /// A group of references, printed by ascending site.
+    pub(super) fn references(
+        &mut self,
+        budget: &mut Budget,
+        group: impl Iterator<Item = Reference>,
+    ) -> Result<()> {
+        let start = self.references.len();
+        for reference in group {
+            budget.push(&mut self.references, reference)?;
+        }
+        let end = self.references.len();
+        budget.sort(end - start)?;
+        self.references[start..end].sort_unstable_by_key(|reference| reference.site);
+        budget.push(&mut self.pieces, Piece::References { start, end })
+    }
+
+    /// The operand sites of the references in code, in print order.
+    fn operand_sites(&self, budget: &mut Budget) -> Result<Vec<OperandSite>> {
+        let mut sites = Vec::new();
+        budget.work(self.references.len() as u64)?;
+        for reference in self.references.iter().filter(|reference| reference.code) {
+            budget.push(
+                &mut sites,
+                OperandSite {
+                    site: reference.site,
+                    target: reference.target,
+                },
+            )?;
+        }
+        Ok(sites)
+    }
+}
+
+/// Upper bound of the capacity of an owner line.
+const OWNER_LINE: u64 = 96;
+/// What the owner line and the `?` mark may add to the lines of one reference
+/// in code. Work for the line, its indented copy and its write, and one byte
+/// of mark. Memory for the line and its indented copy.
+const OWNER_WORK: u64 = 3 * OWNER_LINE + 2 * 8 + 1;
+const OWNER_MEMORY: u64 = 2 * OWNER_LINE + 8;
+
+/// The lines of a plan, paid before the claims are asked.
+///
+/// The lines that a `str` without attribution prints are paid first, with the
+/// charges of printing them, and then the owner lines and marks of the
+/// references in code. The claims get only what is left, so a quota they reach
+/// leaves sites not analyzed and never stops the printing of the lines.
+pub(super) struct Prepaid {
+    describer: Describer,
+    /// References in code, and whether their owner lines are paid.
+    code: u64,
+    owners: bool,
+    /// What was charged for the lines, owner lines included when paid.
+    paid: Counters,
+}
+
+/// Pays the lines of `plan`. A budget that pays the lines but not the owner
+/// lines leaves the references without attribution.
+pub(super) fn prepay(
+    image: &PeView<'_>,
+    catalog: &StringCatalog<'_>,
+    plan: &Plan,
+    budget: &mut Budget,
+) -> Result<Prepaid> {
+    let before = budget.used();
+    let mut describer = Describer::default();
+    write_lines(
+        &mut std::io::sink(),
+        image,
+        catalog,
+        plan,
+        None,
+        &mut describer,
+        budget,
+    )?;
+    let code = plan
+        .references
+        .iter()
+        .filter(|reference| reference.code)
+        .count() as u64;
+    let work = code.saturating_mul(OWNER_WORK);
+    let memory = code.saturating_mul(OWNER_MEMORY);
+    let owners = code > 0 && budget.remaining_work() >= work && budget.remaining_memory() >= memory;
+    if owners {
+        budget.work(work)?;
+        budget.reserve(memory)?;
+    }
+    let after = budget.used();
+    Ok(Prepaid {
+        describer,
+        code,
+        owners,
+        paid: Counters {
+            read_bytes: 0,
+            memory_bytes: after.memory_bytes - before.memory_bytes,
+            work: after.work - before.work,
+        },
+    })
+}
+
+/// The claims of the references in code of a plan, in print order, and the
+/// summary of their attribution. `None` when no reference is in code, so
+/// nothing was asked.
+pub(super) struct Claimed {
+    claims: Option<Vec<AddressClaim<OperandClaim>>>,
+    pub summary: Option<ReferenceSummary>,
+}
+
+/// Asks the claims of every reference in code of `plan` in one query of the
+/// session, when their owner lines are paid. A quota that stops the indexes of
+/// the Locator leaves every site not analyzed, as a quota that stops the
+/// batches does. A quota that stops the query itself leaves the references
+/// without attribution. Either way the lines are still printed.
+pub(super) fn claim(
+    analysis: &mut Analysis<'_, '_>,
+    plan: &Plan,
+    prepaid: &Prepaid,
+) -> std::result::Result<Claimed, AnalysisError> {
+    if prepaid.code == 0 {
+        return Ok(Claimed {
+            claims: None,
+            summary: None,
+        });
+    }
+    let unpaid = Claimed {
+        claims: None,
+        summary: Some(ReferenceSummary::Unpaid {
+            references: prepaid.code,
+        }),
+    };
+    if !prepaid.owners {
+        return Ok(unpaid);
+    }
+    let (claims, attribution) = match ask(analysis, plan) {
+        Ok(asked) => asked,
+        Err(AnalysisError::Index(Error::Limit("memory" | "work"))) => return Ok(unpaid),
+        Err(error) => return Err(error),
+    };
+    let distinct = attribution.owners.not_code
+        + attribution.owners.not_analyzed
+        + attribution.owners.not_recovered
+        + attribution.owners.probable
+        + attribution.owners.conflict
+        + attribution.owners.reached.total()
+        + attribution.owners.exclusive.total();
+    Ok(Claimed {
+        claims: Some(claims),
+        summary: Some(ReferenceSummary::Attributed(WorkSummary {
+            enumeration: Enumeration::Complete { sites: distinct },
+            attribution,
+            sites: false,
+        })),
+    })
+}
+
+fn ask(
+    analysis: &mut Analysis<'_, '_>,
+    plan: &Plan,
+) -> std::result::Result<(Vec<AddressClaim<OperandClaim>>, Attribution), AnalysisError> {
+    let sites = plan.operand_sites(analysis.budget())?;
+    match analysis.operand_claims(&sites) {
+        Ok(claims) => Ok((claims.claims, claims.attribution)),
+        Err(AnalysisError::Index(Error::Limit(resource))) => {
+            let cause = match resource {
+                "memory" => Exhaustion::Cfg(CfgResource::ParentMemory),
+                "work" => Exhaustion::Cfg(CfgResource::ParentWork),
+                _ => return Err(Error::Limit(resource).into()),
+            };
+            Ok(not_analyzed(&sites, cause, analysis.budget())?)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Every site not analyzed by `cause`, counted as the session counts them.
+fn not_analyzed(
+    sites: &[OperandSite],
+    cause: Exhaustion,
+    budget: &mut Budget,
+) -> Result<(Vec<AddressClaim<OperandClaim>>, Attribution)> {
+    let mut claims = Vec::new();
+    budget.allocate(&mut claims, sites.len())?;
+    claims.resize(sites.len(), AddressClaim::not_analyzed(cause));
+    let mut distinct: Vec<Va> = Vec::new();
+    budget.allocate(&mut distinct, sites.len())?;
+    budget.sort(sites.len())?;
+    distinct.extend(sites.iter().map(|site| site.site));
+    distinct.sort_unstable();
+    distinct.dedup();
+    let mut attribution = Attribution::default();
+    attribution.owners.not_analyzed = distinct.len() as u64;
+    attribution.sites.not_analyzed = distinct.len() as u64;
+    attribution.first_refusal = distinct.first().map(|&site| Refusal { site, cause });
+    Ok((claims, attribution))
+}
+
+/// Writes the plan, with the claims of its references in code. The lines were
+/// paid by [`prepay`], so they are counted on a budget of their own, which
+/// never exceeds what was paid.
+pub(super) fn render<W: Write>(
+    out: &mut W,
+    image: &PeView<'_>,
+    catalog: &StringCatalog<'_>,
+    plan: &Plan,
+    claimed: &Claimed,
+    prepaid: &mut Prepaid,
+) -> Result<()> {
+    let mut paid = Budget::new(Limits {
+        file_bytes: u64::MAX,
+        read_bytes: u64::MAX,
+        memory_bytes: u64::MAX,
+        work: u64::MAX,
+    });
+    write_lines(
+        out,
+        image,
+        catalog,
+        plan,
+        claimed.claims.as_deref(),
+        &mut prepaid.describer,
+        &mut paid,
+    )?;
+    let used = paid.used();
+    debug_assert!(
+        used.work <= prepaid.paid.work && used.memory_bytes <= prepaid.paid.memory_bytes,
+        "printed {used:?}, paid {:?}",
+        prepaid.paid
+    );
+    Ok(())
+}
+
+/// Writes the plan. With `claims`, one per reference in code in print order,
+/// each such reference gets its owner line and, when no exact flow confirms
+/// its operand, the `?` mark.
+fn write_lines<W: Write>(
+    out: &mut W,
+    image: &PeView<'_>,
+    catalog: &StringCatalog<'_>,
+    plan: &Plan,
+    claims: Option<&[AddressClaim<OperandClaim>]>,
+    describer: &mut Describer,
+    budget: &mut Budget,
+) -> Result<()> {
+    let mut claims = claims.map(|claims| claims.iter());
+    for piece in &plan.pieces {
+        match *piece {
+            Piece::Line(ref line) => write_line(out, budget, line)?,
+            Piece::References { start, end } => {
+                for reference in &plan.references[start..end] {
+                    let claim = match claims.as_mut() {
+                        Some(claims) if reference.code => {
+                            Some(claims.next().expect("one claim per reference in code"))
+                        }
+                        _ => None,
+                    };
+                    let kind = if reference.code { "ref" } else { "ptr" };
+                    let mark = if claim.is_some_and(|claim| !claim.site.is_confirmed()) {
+                        "?"
+                    } else {
+                        ""
+                    };
+                    let line = budgeted_format(budget, 32, || {
+                        format!("    {kind}{mark} 0x{:08x}", reference.site.0)
+                    })?;
+                    write_line(out, budget, &line)?;
+                    for line in describer.describe(image, catalog, reference.site, claim, budget)? {
+                        let capacity = line.len().saturating_add(8);
+                        let rendered =
+                            budgeted_format(budget, capacity, || format!("        {line}"))?;
+                        write_line(out, budget, &rendered)?;
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The stderr summary of the references in code. The owner line of
+/// [`WorkSummary`], then the operand line, and a note on the `?` mark when
+/// some reference has it. `Unpaid` when the budget left after the lines did
+/// not pay for the claims, so none was asked or none came back.
+#[derive(Clone, Copy, Debug)]
+pub enum ReferenceSummary {
+    Attributed(WorkSummary),
+    Unpaid { references: u64 },
+}
+
+impl fmt::Display for ReferenceSummary {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let work = match self {
+            ReferenceSummary::Attributed(work) => work,
+            ReferenceSummary::Unpaid { references } => {
+                return write!(
+                    f,
+                    "bpl-xref: owners: not determined for {references} references in code, the \
+                     budget left after their lines does not pay for the claims, so no owner line \
+                     is printed and no ref is marked"
+                );
+            }
+        };
+        work.fmt(f)?;
+        let sites = &work.attribution.sites;
+        write!(
+            f,
+            "\nbpl-xref: operands: {} read by an instruction of an exact flow, {} unverified, \
+             {} not analyzed",
+            sites.confirmed.total(),
+            sites.unverified,
+            sites.not_analyzed
+        )?;
+        if sites.not_code > 0 {
+            write!(f, ", {} outside code", sites.not_code)?;
+        }
+        if sites.unverified + sites.not_analyzed + sites.not_code > 0 {
+            f.write_str(
+                "\nbpl-xref: a ref marked ? holds the pointer, but no exact flow confirms \
+                 an instruction that reads it",
+            )?;
+        }
+        Ok(())
+    }
+}
+
+/// Offsets of `55 8b ec` in each executable section, by section RVA.
+type Prologues = Vec<(Rva, Vec<(u32, Va)>)>;
+
+/// The structural indexes of the lines, each built on first use.
+#[derive(Default)]
+struct Describer {
+    prologues: Option<Prologues>,
+    /// Exports that may name code, by address and name.
+    functions: Option<Vec<(Va, Vec<u8>)>>,
+}
+
+impl Describer {
+    fn describe(
+        &mut self,
+        image: &PeView<'_>,
+        catalog: &StringCatalog<'_>,
+        va: Va,
+        claim: Option<&AddressClaim<OperandClaim>>,
+        budget: &mut Budget,
+    ) -> Result<Vec<String>> {
+        let Some(rva) = image.va_to_rva(va) else {
+            return Ok(vec!["in section ?".to_owned()]);
+        };
+        if !in_code(image, va) {
+            let name = if let Some(section) = image.section_at(rva) {
+                let end = section.name.iter().position(|&b| b == 0).unwrap_or(8);
+                budgeted_safe_bytes(&section.name[..end], budget)?
+            } else {
+                "?".to_owned()
+            };
+            let capacity = name.len().saturating_add(16);
+            return Ok(vec![budgeted_format(budget, capacity, || {
+                format!("in section {name}")
+            })?]);
+        }
+        let mut lines = Vec::new();
+        let owner = claim.map(|claim| claim.owner);
+        if let Some(line) = owner.and_then(owner_line) {
+            let line = line.render(budget)?;
+            budget.push(&mut lines, line)?;
+        }
+        let structural = !matches!(
+            owner,
+            Some(
+                OwnerClaim::Exclusive { .. }
+                    | OwnerClaim::Reached { .. }
+                    | OwnerClaim::Conflict { .. }
+                    | OwnerClaim::Probable { .. }
+            )
+        );
+        if structural && let Some(prologue) = self.nearest_prologue(image, rva, budget)? {
+            let line = budgeted_format(budget, 64, || {
+                format!(
+                    "nearest prologue 0x{:08x}, not checked to reach it",
+                    prologue.0
+                )
+            })?;
+            budget.push(&mut lines, line)?;
+        }
+        let functions = self.functions(image, catalog, budget)?;
+        let lookup = u64::from((functions.len().max(1) as u64).ilog2() + 1);
+        budget.work(lookup)?;
+        let index = functions.partition_point(|&(addr, _)| addr <= va);
+        for (which, at) in [("prev", index.checked_sub(1)), ("next", Some(index))] {
+            let Some((addr, name)) = at.and_then(|at| functions.get(at)) else {
+                continue;
+            };
+            let rendered = budgeted_safe_bytes(name, budget)?;
+            let capacity = rendered.len().saturating_add(32);
+            let line = budgeted_format(budget, capacity, || {
+                format!("{which} export 0x{:08x} {rendered}", addr.0)
+            })?;
+            budget.push(&mut lines, line)?;
+        }
+        Ok(lines)
+    }
+
+    /// The nearest `55 8b ec` that ends at or before `rva` in its section.
+    fn nearest_prologue(
+        &mut self,
+        image: &PeView<'_>,
+        rva: Rva,
+        budget: &mut Budget,
+    ) -> Result<Option<Va>> {
+        if self.prologues.is_none() {
+            self.prologues = Some(prologues(image, budget)?);
+        }
+        let sections = self.prologues.as_ref().unwrap();
+        let Some(section) = image.section_at(rva) else {
+            return Ok(None);
+        };
+        let delta = rva.0 - section.rva.0;
+        let lookup = u64::from((sections.len().max(1) as u64).ilog2() + 1);
+        budget.work(lookup)?;
+        let Ok(index) = sections.binary_search_by_key(&section.rva, |&(key, _)| key) else {
+            return Ok(None);
+        };
+        Ok(prologue_before(&sections[index].1, delta))
+    }
+
+    fn functions(
+        &mut self,
+        image: &PeView<'_>,
+        catalog: &StringCatalog<'_>,
+        budget: &mut Budget,
+    ) -> Result<&[(Va, Vec<u8>)]> {
+        if self.functions.is_none() {
+            self.functions = Some(functions(image, catalog, budget)?);
+        }
+        Ok(self.functions.as_deref().unwrap())
+    }
+}
+
+/// The last prologue that ends at or before `delta` bytes into its section.
+fn prologue_before(prologues: &[(u32, Va)], delta: u32) -> Option<Va> {
+    prologues
+        .partition_point(|&(offset, _)| {
+            (offset as usize).saturating_add(PROLOGUE.len()) <= delta as usize
+        })
+        .checked_sub(1)
+        .map(|at| prologues[at].1)
+}
+
+fn prologues(image: &PeView<'_>, budget: &mut Budget) -> Result<Prologues> {
+    let mut sections: Prologues = Vec::new();
+    for_each_section_bytes(image, true, budget, |budget, va, bytes| {
+        budget.work(bytes.len() as u64)?;
+        let Some(rva) = image.va_to_rva(va) else {
+            return Ok(());
+        };
+        let mut found = Vec::new();
+        for offset in memchr::memmem::find_iter(bytes, PROLOGUE) {
+            budget.push(&mut found, (offset as u32, Va(va.0 + offset as u64)))?;
+        }
+        if !found.is_empty() {
+            budget.push(&mut sections, (rva, found))?;
+        }
+        Ok(())
+    })?;
+    budget.sort(sections.len())?;
+    sections.sort_unstable_by_key(|&(rva, _)| rva);
+    Ok(sections)
+}
+
+fn functions(
+    image: &PeView<'_>,
+    catalog: &StringCatalog<'_>,
+    budget: &mut Budget,
+) -> Result<Vec<(Va, Vec<u8>)>> {
+    let mut functions = Vec::new();
+    for &(rva, _, name) in &catalog.export_names {
+        if classify_export_name(name) == ExportKind::Data {
+            continue;
+        }
+        let va = Va(image.image_base().0 + u64::from(rva.0));
+        if !in_code(image, va) {
+            continue;
+        }
+        budget.work(name.len() as u64)?;
+        budget.reserve(name.len() as u64)?;
+        budget.push(&mut functions, (va, name.to_vec()))?;
+    }
+    budget.sort(functions.len())?;
+    budgeted_sort(
+        &mut functions,
+        budget,
+        |left: &(Va, Vec<u8>), right: &(Va, Vec<u8>)| {
+            (left.1.len().min(right.1.len()) as u64).saturating_add(1)
+        },
+        |left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1)),
+    )?;
+    Ok(functions)
+}
+
+/// The owner line of a claim, before it is formatted.
+enum OwnerLine {
+    Function { start: Va, stub: Option<Va> },
+    Reached { start: Va, stub: Option<Va> },
+    Disagree { first: Va, second: Va },
+    Probable { start: Va, flow: &'static str },
+    NotDetermined,
+}
+
+fn owner_line(owner: OwnerClaim) -> Option<OwnerLine> {
+    let stub = |link: Link| match link {
+        Link::Flow => None,
+        Link::FrameStub { handler } => Some(handler),
+    };
+    Some(match owner {
+        OwnerClaim::Exclusive { start, link, .. } => OwnerLine::Function {
+            start,
+            stub: stub(link),
+        },
+        OwnerClaim::Reached { start, link, .. } => OwnerLine::Reached {
+            start,
+            stub: stub(link),
+        },
+        OwnerClaim::Conflict { first, second, .. } => OwnerLine::Disagree { first, second },
+        OwnerClaim::Probable {
+            start, weakness, ..
+        } => OwnerLine::Probable {
+            start,
+            flow: match weakness {
+                Weakness::Greedy => "greedy flow",
+                Weakness::Partial { .. } => "partial flow",
+                Weakness::OpenPath { .. } => "flow with an open path",
+                Weakness::Unreliable { .. } => "unreliable flow",
+            },
+        },
+        OwnerClaim::NotAnalyzed { .. } => OwnerLine::NotDetermined,
+        OwnerClaim::NotRecovered { .. } | OwnerClaim::NotCode(_) => return None,
+    })
+}
+
+impl OwnerLine {
+    fn render(&self, budget: &mut Budget) -> Result<String> {
+        match *self {
+            OwnerLine::Function { start, stub: None } => {
+                budgeted_format(budget, 24, || format!("function 0x{:08x}", start.0))
+            }
+            OwnerLine::Function {
+                start,
+                stub: Some(handler),
+            } => budgeted_format(budget, 72, || {
+                format!(
+                    "function 0x{:08x}, in the stub of its exception frame at 0x{:08x}",
+                    start.0, handler.0
+                )
+            }),
+            OwnerLine::Reached { start, stub: None } => budgeted_format(budget, 48, || {
+                format!("reached from 0x{:08x}, not proven exclusive", start.0)
+            }),
+            OwnerLine::Reached {
+                start,
+                stub: Some(handler),
+            } => budgeted_format(budget, 96, || {
+                format!(
+                    "in the stub of an exception frame of 0x{:08x} at 0x{:08x}, not proven exclusive",
+                    start.0, handler.0
+                )
+            }),
+            OwnerLine::Disagree { first, second } => budgeted_format(budget, 48, || {
+                format!("owners disagree (0x{:08x} or 0x{:08x})", first.0, second.0)
+            }),
+            OwnerLine::Probable { start, flow } => budgeted_format(budget, 64, || {
+                format!("probably in 0x{:08x} ({flow}, not verified)", start.0)
+            }),
+            OwnerLine::NotDetermined => budgeted_format(budget, 40, || {
+                "owner not determined (work budget)".to_owned()
+            }),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::prologue_before;
+    use crate::Va;
+
+    #[test]
+    fn prologue_must_end_before_the_queried_address() {
+        let prologues = [(0xfd, Va(0x4010fd)), (0xfe, Va(0x4010fe))];
+        assert_eq!(prologue_before(&prologues, 0x100), Some(Va(0x4010fd)));
+        assert_eq!(prologue_before(&prologues, 0x101), Some(Va(0x4010fe)));
+        assert_eq!(prologue_before(&prologues, 0xff), None);
+    }
+}
