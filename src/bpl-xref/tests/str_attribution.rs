@@ -5,7 +5,8 @@
 
 use bpl_xref::analysis::Analysis;
 use bpl_xref::cfg::CfgLimits;
-use bpl_xref::{Budget, Limits, PeView, str_command};
+use bpl_xref::claim::{AddressClaim, Link, OperandClaim, OperandSite, OwnerClaim};
+use bpl_xref::{Budget, Limits, PeView, Va, str_command};
 
 #[path = "support/locate_images.rs"]
 mod locate_images;
@@ -322,6 +323,8 @@ fn a_literal_without_references_in_code_builds_no_code_index() {
     assert!(run.summary.is_none());
 }
 
+/// A guard on the source of the renderer only.
+/// `each_reference_prints_the_evidence_of_its_claim` checks the behavior.
 #[test]
 fn the_reference_lines_go_through_the_claims() {
     let describe = include_str!("../src/commands/describe.rs");
@@ -374,5 +377,190 @@ fn owner_lines_without_structural_lines_fit_what_was_paid() {
         );
         assert!(!run.stdout.contains("nearest prologue"), "{}", run.stdout);
         assert!(!run.stdout.contains("export"), "{}", run.stdout);
+    }
+}
+
+/// Two weak starts whose flows both run into the reader, `push ebp; mov ebp,
+/// esp; nop` at 0x1100 and again at 0x1104, then `mov eax, imm32; pop ebp;
+/// ret` at 0x1108. Neither is stronger, so the owner is in conflict.
+fn conflict_image() -> Vec<u8> {
+    let mut pe = Pe::new();
+    literal(&mut pe, LITERAL, b"Hello");
+    let mut body = vec![0x55, 0x8b, 0xec, 0x90, 0x55, 0x8b, 0xec, 0x90, 0xb8];
+    body.extend_from_slice(&va(LITERAL).to_le_bytes());
+    body.extend_from_slice(&[0x5d, 0xc3]);
+    pe.code(0x1100, &body);
+    pe.build()
+}
+
+#[test]
+fn two_owners_of_the_same_strength_disagree() {
+    let run = run(&conflict_image(), &["Hello"], None);
+    assert!(
+        run.stdout.contains(&format!(
+            "    ref 0x{:08x}\n        owners disagree (0x{:08x} or 0x{:08x})\n",
+            va(0x1109),
+            va(0x1104),
+            va(0x1100)
+        )),
+        "{}",
+        run.stdout
+    );
+    assert!(!run.stdout.contains("function 0x"), "{}", run.stdout);
+    assert!(
+        run.summary.unwrap().contains(", 1 in conflict,"),
+        "{}",
+        run.stdout
+    );
+}
+
+#[test]
+fn a_flow_with_an_open_path_is_only_probable() {
+    let run = run(&without_structural_lines(1), &["Hello"], None);
+    assert_eq!(
+        run.stdout,
+        format!(
+            "'Hello' (cp1252, AnsiString literal) at 0x{:08x}\n    ref? 0x{:08x}\n        probably in 0x{:08x} (flow with an open path, not verified)\n",
+            va(LITERAL),
+            va(0x1001),
+            va(0x1000)
+        )
+    );
+    assert!(run.summary.unwrap().contains(", 1 probable,"));
+}
+
+/// A pointer to the literal after a lone `ret`, with no start and no
+/// prologue before it and no exports.
+fn not_recovered_image() -> Vec<u8> {
+    let mut pe = Pe::new();
+    literal(&mut pe, LITERAL, b"Hello");
+    pe.code(0x1100, &[0xc3, 0xcc, 0xcc, 0xcc]);
+    pe.code(0x1104, &va(LITERAL).to_le_bytes());
+    pe.build()
+}
+
+#[test]
+fn a_site_no_flow_holds_without_a_prologue_gets_no_owner_line() {
+    // The Python reference without a decoder prints no owner line there
+    // either, as no prologue comes before the site.
+    let run = run(&not_recovered_image(), &["Hello"], None);
+    assert_eq!(
+        run.stdout,
+        format!(
+            "'Hello' (cp1252, AnsiString literal) at 0x{:08x}\n    ref? 0x{:08x}\n",
+            va(LITERAL),
+            va(0x1104)
+        )
+    );
+    let summary = run.summary.unwrap();
+    assert!(summary.contains(", 1 not recovered,"), "{summary}");
+    assert!(summary.contains("1 unverified"), "{summary}");
+}
+
+/// The owner line that a claim gives, written apart from the renderer.
+fn expected_owner(claim: &AddressClaim<OperandClaim>) -> Option<String> {
+    let hex = |va: Va| format!("0x{:08x}", va.0);
+    Some(match claim.owner {
+        OwnerClaim::Exclusive {
+            start,
+            link: Link::Flow,
+            ..
+        } => format!("function {}", hex(start)),
+        OwnerClaim::Exclusive {
+            start,
+            link: Link::FrameStub { handler },
+            ..
+        } => format!(
+            "function {}, in the stub of its exception frame at {}",
+            hex(start),
+            hex(handler)
+        ),
+        OwnerClaim::Reached {
+            start,
+            link: Link::Flow,
+            ..
+        } => format!("reached from {}, not proven exclusive", hex(start)),
+        OwnerClaim::Reached {
+            start,
+            link: Link::FrameStub { handler },
+            ..
+        } => format!(
+            "in the stub of an exception frame of {} at {}, not proven exclusive",
+            hex(start),
+            hex(handler)
+        ),
+        OwnerClaim::Conflict { first, second, .. } => {
+            format!("owners disagree ({} or {})", hex(first), hex(second))
+        }
+        OwnerClaim::Probable { start, .. } => format!("probably in {} (", hex(start)),
+        OwnerClaim::NotAnalyzed { .. } => "owner not determined (".to_owned(),
+        OwnerClaim::NotRecovered { .. } | OwnerClaim::NotCode(_) => return None,
+    })
+}
+
+/// Checks that every reference in code of `str` prints the mark and the
+/// owner line of its claim, asked from a session of its own.
+fn assert_lines_follow_the_claims(data: &[u8]) {
+    let printed = run(data, &["Hello"], None).stdout;
+    let lines: Vec<&str> = printed.lines().collect();
+    let mut sites = Vec::new();
+    for (at, line) in lines.iter().enumerate() {
+        let Some(rest) = line.strip_prefix("    ref") else {
+            continue;
+        };
+        let (marked, address) = match rest.strip_prefix('?') {
+            Some(address) => (true, address),
+            None => (false, rest),
+        };
+        let site = u64::from_str_radix(address.trim_start_matches(" 0x"), 16).unwrap();
+        sites.push((Va(site), marked, lines.get(at + 1).copied().unwrap_or("")));
+    }
+    assert!(!sites.is_empty(), "{printed}");
+    let mut budget = Budget::default();
+    let view = PeView::parse(data, &mut budget).unwrap();
+    let mut analysis = Analysis::new(&view, &mut budget);
+    let target = Va(u64::from(va(LITERAL)));
+    let asked: Vec<OperandSite> = sites
+        .iter()
+        .map(|&(site, ..)| OperandSite { site, target })
+        .collect();
+    let claims = analysis.operand_claims(&asked).unwrap().claims;
+    for (&(site, marked, next), claim) in sites.iter().zip(&claims) {
+        assert_eq!(marked, !claim.site.is_confirmed(), "{site:?} {claim:?}");
+        let next = next.trim_start();
+        match expected_owner(claim) {
+            Some(owner) => assert!(next.starts_with(&owner), "{next} for {claim:?}"),
+            None => assert!(
+                next.is_empty()
+                    || next.starts_with("nearest prologue")
+                    || next.contains(" export "),
+                "{next} for {claim:?}"
+            ),
+        }
+    }
+}
+
+#[test]
+fn each_reference_prints_the_evidence_of_its_claim() {
+    let mut exclusive = Pe::new();
+    literal(&mut exclusive, LITERAL, b"Hello");
+    exclusive.code(0x1100, &reader(va(LITERAL)));
+    exclusive.export("Reader", 0x1100);
+    let mut reached = Pe::new();
+    literal(&mut reached, LITERAL, b"Hello");
+    for function in 0..5 {
+        reached.code(0x1100 + 0x10 * function, &[0x55, 0x8b, 0xec, 0x5d, 0xc3]);
+    }
+    reached.code(0x1150, &reader(va(LITERAL)));
+    reached.code(0x1160, &[0x55, 0x8b, 0xec, 0x5d, 0xc3]);
+    reached.code(0x1168, &va(LITERAL).to_le_bytes());
+    for data in [
+        exclusive.build(),
+        reached.build(),
+        conflict_image(),
+        not_recovered_image(),
+        without_structural_lines(3),
+    ] {
+        assert_lines_follow_the_claims(&data);
     }
 }

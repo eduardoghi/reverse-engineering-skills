@@ -708,9 +708,9 @@ mod tests {
     use super::{
         OWNER_MEMORY, OWNER_WORK, OwnerLine, owner_line, prologue_before, push_detail, write_detail,
     };
-    use crate::cfg::CfgResource;
-    use crate::claim::OwnerClaim;
-    use crate::locate::Exhaustion;
+    use crate::cfg::{CfgResource, FlowStatus, PartialReason};
+    use crate::claim::{Exclusion, Gap, Link, OwnerClaim, Stop, Weakness};
+    use crate::locate::{Exhaustion, Place, Strength};
     use crate::{Budget, Va};
 
     #[test]
@@ -837,5 +837,103 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The line of each owner claim, so that no level reads as another.
+    #[test]
+    fn every_owner_claim_has_its_own_line() {
+        let (start, other) = (Va(0x0040_1000), Va(0x0040_1080));
+        let stub = Link::FrameStub { handler: other };
+        let gap = Gap::Window { farthest: other };
+        let partial = FlowStatus::Partial(PartialReason::UnresolvedTarget);
+        let probable = |weakness| OwnerClaim::Probable {
+            start,
+            weakness,
+            examined: 1,
+            stop: Stop::Span,
+        };
+        let cases = [
+            (
+                OwnerClaim::Exclusive {
+                    start,
+                    strength: Strength::Weak,
+                    link: Link::Flow,
+                    by: Exclusion::Window,
+                },
+                "function 0x00401000",
+            ),
+            (
+                OwnerClaim::Exclusive {
+                    start,
+                    strength: Strength::Strong,
+                    link: stub,
+                    by: Exclusion::Window,
+                },
+                "function 0x00401000, in the stub of its exception frame at 0x00401080",
+            ),
+            (
+                OwnerClaim::Reached {
+                    start,
+                    strength: Strength::Weak,
+                    link: Link::Flow,
+                    gap,
+                },
+                "reached from 0x00401000, not proven exclusive",
+            ),
+            (
+                OwnerClaim::Reached {
+                    start,
+                    strength: Strength::Medium,
+                    link: stub,
+                    gap,
+                },
+                "in the stub of an exception frame of 0x00401000 at 0x00401080, not proven exclusive",
+            ),
+            (
+                OwnerClaim::Conflict {
+                    first: start,
+                    second: other,
+                    reached: 2,
+                },
+                "owners disagree (0x00401000 or 0x00401080)",
+            ),
+            (
+                probable(Weakness::Greedy),
+                "probably in 0x00401000 (greedy flow, not verified)",
+            ),
+            (
+                probable(Weakness::Partial { status: partial }),
+                "probably in 0x00401000 (partial flow, not verified)",
+            ),
+            (
+                probable(Weakness::OpenPath { edge: None }),
+                "probably in 0x00401000 (flow with an open path, not verified)",
+            ),
+            (
+                probable(Weakness::Unreliable {
+                    status: FlowStatus::Complete,
+                }),
+                "probably in 0x00401000 (unreliable flow, not verified)",
+            ),
+            (
+                OwnerClaim::NotAnalyzed {
+                    cause: Exhaustion::Cfg(CfgResource::SessionWork),
+                    covered_by: Some(start),
+                },
+                "owner not determined (work budget)",
+            ),
+        ];
+        for (claim, line) in cases {
+            assert_eq!(owner_line(claim).unwrap().to_string(), line, "{claim:?}");
+        }
+        // Without a holder the nearest prologue is the only line, as in the
+        // Python reference without a decoder.
+        let not_recovered = OwnerClaim::NotRecovered {
+            nearest: Some(start),
+            examined: 1,
+            stop: Stop::Span,
+        };
+        assert!(owner_line(not_recovered).is_none());
+        assert!(owner_line(OwnerClaim::NotCode(Place::OutsideImage)).is_none());
     }
 }
