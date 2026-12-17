@@ -2,6 +2,7 @@
 
 [![CI](https://github.com/eduardoghi/reverse-engineering-skills/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/eduardoghi/reverse-engineering-skills/actions/workflows/ci.yml)
 [![XERJ Corpus Hub contributor](https://hub.xerj.org/contributors/eduardoghi/badge.svg)](https://hub.xerj.org/contributors/eduardoghi)
+[![Listed in Awesome Delphi AI](https://img.shields.io/badge/Awesome%20Delphi%20AI-listed-fc60a8?logo=awesomelists&logoColor=white)](https://github.com/cihadkocasahan/Awesome-Delphi-AI#agent-skills-prompts--devex)
 
 Reverse engineering skills for Codex and Claude Code, with tools for inspecting binaries, installers,
 and game files. New skills get added as they're needed.
