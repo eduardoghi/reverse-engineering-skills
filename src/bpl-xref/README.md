@@ -1207,7 +1207,13 @@ not confirm it (`StubCheck`), or no coverage. `NotAnalyzed` and `NotCode` as for
 A quota that refused the address or any of its candidates is kept in
 `AddressClaim::refusal`, whatever the axes say, and the batches stop there.
 Positive evidence that the address already had stays in the claim, with the
-refusal as the gap that kept the rest unproven.
+refusal as the gap that kept the rest unproven. A quota that only weakened the
+flow of an examined candidate (`flow_work`, `single_flow_bytes`, or the greedy
+fallback after the exact resolution ran out of work) is kept apart in
+`AddressClaim::weakened`. That flow counts as any weak flow, and a command
+whose answer must not change with the budget reads the mark. The structural
+limits of a flow (instructions, blocks, edges, span, recovery rounds,
+exception depth) do not depend on the budget and leave no mark.
 
 ### Analysis session
 
