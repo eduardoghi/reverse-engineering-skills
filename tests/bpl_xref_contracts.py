@@ -2,7 +2,9 @@
 
 With --candidate EXECUTABLE, compare its output with the Python reference.
 Use --report FILE to save both observations and the input hashes.
-Use --select COMMAND for a partially implemented candidate.
+Use --select COMMAND for a partially implemented candidate. A selected command
+that the candidate rejects as unknown is pending, its cases are reported but not
+compared, so the selection can name commands before they are ported.
 """
 
 import argparse
@@ -22,6 +24,8 @@ import test_bpl_xref as fixtures
 
 
 COMMANDS = ("str", "calls", "flags", "strings", "dfm", "vmt", "vcall", "enum", "case", "fingerprint")
+# Commands that a candidate may still lack while the migration goes on.
+PORTABLE = ("calls", "case", "fingerprint")
 OPTIONS = {
     "dfm": ("--all", "--events", "--json", "--no-geometry"),
     "vmt": ("--names",),
@@ -221,6 +225,17 @@ def run(prefix, case, root):
                                  for s in (result.stdout, result.stderr)))
 
 
+def supports(prefix, command, root):
+    """Whether the candidate knows `command`, from its help.
+
+    Only a usage error that names the command as unknown marks it as pending,
+    so a command that crashes or prints a wrong help still fails its cases.
+    """
+    result = run(prefix, Case(f"{command} support", (command, "-h"), "help"), root)
+    status, _, stderr = result
+    return not (status == 2 and re.search(r"unknown command", stderr, re.I))
+
+
 def json_value(text):
     def pairs(items):
         result = dict(items)
@@ -375,35 +390,58 @@ def independent(cases, results):
             assert token in output(case.name)
 
 
-def check(candidate=None, select=(), report=None):
+def check(candidate=None, select=(), report=None, pending=None):
+    """Run the contracts and return how many passed.
+
+    `pending` receives the names of the cases of commands in PORTABLE that the
+    candidate does not have yet. Their reference still runs.
+    """
     reference = [sys.executable, fixtures.BPL_XREF]
     with tempfile.TemporaryDirectory(prefix="bpl-contract-") as directory:
         root = Path(directory)
         cases = [c for c in corpus(root) if not select or (c.args and c.args[0] in select)]
-        results, observations = {}, []
+        missing = set()
+        if candidate is not None:
+            missing = {cmd for cmd in PORTABLE if (not select or cmd in select)
+                       and not supports([candidate], cmd, root)}
+        results, observations, waiting = {}, [], []
         for case in cases:
             try:
                 original = run(reference, case, root)
                 expected = observe(case, original, reference=True)
                 candidate_result = None
-                if candidate is not None and not case.no_capstone and not case.reference_only:
+                capstone_result = None
+                is_pending = bool(case.args) and case.args[0] in missing
+                if is_pending:
+                    waiting.append(case.name)
+                    result = original
+                elif candidate is not None and not case.no_capstone and not case.reference_only:
                     result = run([candidate], case, root)
                     candidate_result = result
                     if observe(case, result) != expected:
                         raise AssertionError(f"reference {original!r}\ncandidate {result!r}")
                 else:
                     result = original
+                if case.reference_no_capstone and report is not None:
+                    # The decoder-based reference, kept for the attribution
+                    # that the Rust str does not do yet.
+                    capstone_result = run(reference, Case(case.name, case.args, case.mode), root)
                 results[case.name] = result
                 if report is not None:
                     observations.append({
                         "name": case.name, "mode": case.mode,
                         "args": [normalize_paths(a, root) for a in case.args],
                         "reference": (original[0], *(normalize_paths(v, root) for v in original[1:])),
+                        "reference_capstone": None if capstone_result is None else (
+                            capstone_result[0], *(normalize_paths(v, root) for v in capstone_result[1:])),
                         "candidate": None if candidate_result is None else (
                             candidate_result[0], *(normalize_paths(v, root) for v in candidate_result[1:])),
+                        "pending": is_pending,
                     })
             except (AssertionError, ValueError) as e:
                 raise AssertionError(f"{case.name} failed\n{e}") from e
+        if pending is not None:
+            pending.extend(waiting)
         independent(cases, results)
         if report is not None:
             versions = {}
@@ -422,9 +460,9 @@ def check(candidate=None, select=(), report=None):
             inputs = {p.name: hashlib.sha256(p.read_bytes()).hexdigest()
                       for p in sorted(root.iterdir()) if p.is_file()}
             data = {"python": sys.version, "distribution_versions": versions, "capstone_runtime": runtime,
-                    "inputs_sha256": inputs, "cases": observations}
+                    "inputs_sha256": inputs, "pending": waiting, "cases": observations}
             report.write_text(json.dumps(data, ensure_ascii=True, indent=2) + "\n", encoding="utf-8")
-        return len(cases)
+        return len(cases) - len(waiting)
 
 
 def main():
@@ -434,8 +472,11 @@ def main():
     parser.add_argument("--report", type=Path)
     args = parser.parse_args()
     candidate = args.candidate.resolve(strict=True) if args.candidate else None
-    count = check(candidate, args.select, args.report)
+    pending = []
+    count = check(candidate, args.select, args.report, pending)
     print(f"{count} bpl-xref CLI contracts passed")
+    if pending:
+        print(f"{len(pending)} bpl-xref CLI contracts pending in the candidate")
 
 
 if __name__ == "__main__":

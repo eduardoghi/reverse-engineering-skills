@@ -83,8 +83,12 @@ def main():
 
     import bpl_xref_contracts
 
-    count = bpl_xref_contracts.check(candidate, ("strings", "str", "flags", "dfm", "vmt", "enum"))
+    # calls, case and fingerprint stay pending until the candidate has them.
+    pending = []
+    selection = ("strings", "str", "flags", "dfm", "vmt", "enum", "calls", "case", "fingerprint")
+    count = bpl_xref_contracts.check(candidate, selection, pending=pending)
     print(f"{count} string, reference, form and RTTI contracts matched Python")
+    print(f"{len(pending)} calls, case and fingerprint contracts pending")
 
 
 if __name__ == "__main__":
