@@ -10,9 +10,11 @@
 //! Self), it is `Loc::Unknown`, and the stack the callee removes is a `Range` or `Unknown`.
 //! Effects of a call (registers destroyed or kept, memory, return) are not part of this module.
 
+mod body;
 mod demangle;
 mod signature;
 
+pub use body::{BodyFacts, BodyRefusal, SAVED, read_body};
 pub use demangle::{Grammar, MAX_DEPTH, MAX_PARAMS, TRUNCATION_FLOOR};
 pub use signature::{settle_self, signature};
 
