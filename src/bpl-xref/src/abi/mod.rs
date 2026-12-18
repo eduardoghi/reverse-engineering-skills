@@ -12,6 +12,7 @@
 
 mod body;
 mod demangle;
+pub mod rtl_table;
 mod signature;
 
 pub use body::{BodyFacts, BodyRefusal, SAVED, read_body};
