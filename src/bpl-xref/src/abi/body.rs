@@ -17,9 +17,10 @@
 //!   cannot give the entry value back. That is the case when no instruction writes the register
 //!   with a value read from memory (`pop`, `leave`, `popad`, a load), or when no instruction
 //!   reads the register at all, so the body never kept its value anywhere. It is evidence
-//!   against the convention. A register the body reads and later reloads counts as restorable
-//!   even when the reload does not bring the entry value back on every path, since telling
-//!   those apart needs the stack positions of the dataflow.
+//!   against the convention. A read and a reload are needed for a restore but prove none. The
+//!   reload may not bring the entry value back on every path, and telling that apart needs the
+//!   stack positions of the dataflow, so such a register is neither destroyed nor proven kept
+//!   here, and stays under the convention.
 
 use crate::PeView;
 use crate::cfg::{
@@ -183,7 +184,7 @@ pub(crate) fn read_facts<'a>(
         && facts.other_exits == 0;
     facts.written = GprMask(written);
     facts.incomplete_accesses = incomplete;
-    // a reload restores only a value the body read and so may have kept
+    // a reload may restore only a value the body read, and even then nothing is proven
     facts.unrestored = GprMask(written & !(restorable & read));
     Ok(Ok(facts))
 }
