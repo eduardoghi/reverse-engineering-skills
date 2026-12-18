@@ -24,6 +24,8 @@
 
 mod answer;
 mod query;
+#[cfg(test)]
+mod tests;
 
 pub use answer::{Evidence, NotAnalyzed, TopCause, Value, ValueAnswer};
 pub use query::{Location, Point, ValueQuery};

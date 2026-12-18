@@ -80,6 +80,8 @@ use crate::locate::Exhaustion;
 use crate::x86::Instruction;
 use crate::{PeView, Rva, Va};
 pub(crate) use solve::Program;
+#[cfg(test)]
+pub(crate) use solve::STEP_WORK;
 use solve::{Block, Meter, Succ};
 use transfer::{NO_SUMMARY, Op};
 
