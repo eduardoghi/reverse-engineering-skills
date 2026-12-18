@@ -93,6 +93,9 @@ pub enum CfgResource {
     RecoveryRounds,
     /// Nesting of exception frames in one flow (`MAX_FRAME_DEPTH`).
     ExceptionDepth,
+    /// Work or state memory of the local dataflow of one flow, whose ceilings
+    /// derive from the size of the flow (`crate::dataflow`).
+    Dataflow,
 }
 
 /// Decoding that starts a flow. Only these kinds can build one, so a build
@@ -160,6 +163,9 @@ pub enum WorkKind {
     /// index of jump tables. Charged to the session, not to the flow that
     /// happened to need it first.
     SessionIndex,
+    /// Transfer steps and joins of the local dataflow, charged to the
+    /// session. The ceiling of each flow is kept by `crate::dataflow`.
+    Dataflow,
 }
 
 #[derive(Debug)]
@@ -212,6 +218,8 @@ pub struct CfgStats {
     pub construction_work: u64,
     pub query_work: u64,
     pub session_index_work: u64,
+    /// Work of the local dataflow, its fixed points and state readings.
+    pub dataflow_work: u64,
     /// Instructions decoded again by boundary and semantic re-decodes.
     pub redecoded_instructions: u64,
 }
@@ -270,6 +278,10 @@ pub enum FaultSite {
     LeaseDropped,
     TransferTempToRetained,
     ParentCharge,
+    /// The temporary memory of a dataflow analysis or state reading.
+    DataflowTemp,
+    /// A dataflow solution, whose states were retained, was dropped.
+    DataflowDropped,
     /// Only for the tests that call the budget directly.
     #[cfg(test)]
     Unit,
@@ -301,6 +313,8 @@ impl FaultSite {
             Self::LeaseDropped => "lease-dropped",
             Self::TransferTempToRetained => "transfer-temp-to-retained",
             Self::ParentCharge => "parent-charge",
+            Self::DataflowTemp => "dataflow-temp",
+            Self::DataflowDropped => "dataflow-dropped",
             #[cfg(test)]
             Self::Unit => "unit",
         }
@@ -1087,6 +1101,7 @@ impl<'a> CfgBudget<'a> {
             WorkKind::SemanticRedecode => shared.stats.semantic_redecodes += 1,
             WorkKind::Query => shared.stats.query_work += units,
             WorkKind::SessionIndex => shared.stats.session_index_work += units,
+            WorkKind::Dataflow => shared.stats.dataflow_work += units,
             WorkKind::Construction => shared.stats.construction_work += units,
         }
         if shared.session_work > self.limits.session_work {

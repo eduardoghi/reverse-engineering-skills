@@ -158,7 +158,8 @@ fn is_budget(resource: CfgResource) -> bool {
         | CfgResource::RetainedMemory
         | CfgResource::LiveMemory
         | CfgResource::Redecode
-        | CfgResource::SingleFlow => true,
+        | CfgResource::SingleFlow
+        | CfgResource::Dataflow => true,
         CfgResource::Instructions
         | CfgResource::Blocks
         | CfgResource::Edges

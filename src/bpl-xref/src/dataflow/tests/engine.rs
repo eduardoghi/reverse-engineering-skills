@@ -1,0 +1,804 @@
+//! The analysis of flows built from small images. The evidence of each
+//! result, the facts at a point, and the quotas.
+
+use super::super::*;
+use crate::cfg::{BuildKind, CfgLimits, FlowLease, FlowOptions, search_work};
+use crate::test_alloc;
+use crate::{Budget, ClassIndex, CodeIndex, ExportTable, ImportTable};
+
+// The CFG accounting tests load the same images.
+#[allow(clippy::duplicate_mod)]
+#[path = "../../../tests/support/exception_images.rs"]
+mod exception_images;
+#[allow(clippy::duplicate_mod)]
+#[path = "../../../tests/support/table_images.rs"]
+mod table_images;
+
+use exception_images as exc;
+use table_images as tab;
+
+const BASE: u64 = 0x40_0000;
+
+fn options(tables: bool, exceptions: bool) -> FlowOptions {
+    FlowOptions {
+        include_jump_tables: tables,
+        include_exceptions: exceptions,
+        ..FlowOptions::default()
+    }
+}
+
+const FULL: DataflowOptions = DataflowOptions {
+    diagnostics: false,
+    order: VisitOrder::ReversePostorder,
+};
+
+const DIAGNOSTICS: DataflowOptions = DataflowOptions {
+    diagnostics: true,
+    order: VisitOrder::ReversePostorder,
+};
+
+fn text(code: &[(u32, &[u8])]) -> Vec<u8> {
+    let mut text = tab::Text::new();
+    for &(rva, bytes) in code {
+        text.at(rva, bytes);
+    }
+    tab::image(&text, None)
+}
+
+fn rel32(from: u32, opcode: &[u8], target: u32) -> Vec<u8> {
+    let end = from + opcode.len() as u32 + 4;
+    let mut bytes = opcode.to_vec();
+    bytes.extend_from_slice(&target.wrapping_sub(end).to_le_bytes());
+    bytes
+}
+
+/// A frame, an address in it, a call and the epilogue.
+fn framed() -> Vec<u8> {
+    text(&[
+        (0x1000, &[0x55]),             // push ebp
+        (0x1001, &[0x89, 0xe5]),       // mov ebp, esp
+        (0x1003, &[0x83, 0xec, 0x08]), // sub esp, 8
+        (0x1006, &[0x8d, 0x45, 0xf8]), // lea eax, [ebp-8]
+        (0x1009, &[0x53]),             // push ebx
+        (0x100a, &rel32(0x100a, &[0xe8], 0x1100)),
+        (0x100f, &[0x5b]),       // pop ebx
+        (0x1010, &[0x89, 0xec]), // mov esp, ebp
+        (0x1012, &[0x5d]),       // pop ebp
+        (0x1013, &[0xc3]),       // ret
+        (0x1100, &[0xc3]),
+    ])
+}
+
+/// `mov eax, 1` and a loop of `shl eax, 1` and `count` times `nop`, which
+/// loses one known bit of EAX per iteration.
+fn shifting_loop(count: u32) -> Vec<u8> {
+    let mut code = vec![0xb8, 1, 0, 0, 0, 0xd1, 0xe0];
+    code.extend(std::iter::repeat_n(0x90, count as usize));
+    let at = 0x1000 + code.len() as u32;
+    code.extend_from_slice(&rel32(at, &[0x0f, 0x85], 0x1005));
+    code.push(0xc3);
+    text(&[(0x1000, &code)])
+}
+
+/// A conditional branch over one `nop`, repeated, so each instruction is a
+/// block.
+fn branches() -> Vec<u8> {
+    let mut code = Vec::new();
+    for _ in 0..0x500 {
+        code.extend_from_slice(&[0x74, 0x01, 0x90]);
+    }
+    code.push(0xc3);
+    text(&[(0x1000, &code)])
+}
+
+fn finally() -> Vec<u8> {
+    let mut code = exc::Code::new(exc::Mode::Signature);
+    let layout = exc::finally(&mut code, exc::TEXT_RVA, exc::Terminal::Ret, exc::nop);
+    code.at(layout.cont, &[0xc3]);
+    exc::image(&code, None)
+}
+
+/// One image with its indexes.
+struct Setup<'a> {
+    view: PeView<'a>,
+    index: CodeIndex<'a>,
+    imports: ImportTable<'a>,
+}
+
+fn setup<'a>(data: &'a [u8], parent: &mut Budget) -> Setup<'a> {
+    let view = PeView::parse(data, parent).unwrap();
+    let exports = ExportTable::parse(&view, parent).unwrap();
+    let imports = ImportTable::parse(&view, parent).unwrap();
+    let classes = ClassIndex::discover(&view, parent).unwrap();
+    let index = CodeIndex::build(&view, &exports, &imports, &classes, parent).unwrap();
+    Setup {
+        view,
+        index,
+        imports,
+    }
+}
+
+fn build(setup: &Setup<'_>, budget: &mut CfgBudget<'_>, options: FlowOptions) -> FlowLease {
+    budget
+        .build_flow(
+            &setup.view,
+            &setup.index,
+            &setup.imports,
+            Va(BASE + 0x1000),
+            options,
+            BuildKind::InitialDecode,
+        )
+        .unwrap()
+}
+
+fn large() -> CfgLimits {
+    CfgLimits {
+        session_work: 1 << 40,
+        flow_work: 1 << 40,
+        redecode_work: 1 << 40,
+        ..CfgLimits::default()
+    }
+}
+
+/// Runs `check` on the flow of `data` at 0x1000, built with `options` in a
+/// session of its own, and analysed in a second session with `limits`.
+fn with_flow<R>(
+    data: &[u8],
+    options: FlowOptions,
+    limits: CfgLimits,
+    check: impl FnOnce(&Setup<'_>, &Flow, &mut CfgBudget<'_>) -> R,
+) -> R {
+    let mut parent = Budget::default();
+    let setup = setup(data, &mut parent);
+    let mut build_parent = Budget::default();
+    let mut builder = CfgBudget::new(&mut build_parent, large());
+    let lease = build(&setup, &mut builder, options);
+    let mut budget = CfgBudget::new(&mut parent, limits);
+    let result = check(&setup, &lease, &mut budget);
+    assert_eq!(budget.temp_bytes(), 0);
+    assert!(budget.accounting_consistent());
+    result
+}
+
+fn exact(result: &DataflowResult) -> &Solution {
+    match result {
+        DataflowResult::Exact(solution) => solution,
+        other => panic!("not exact: {other:?}"),
+    }
+}
+
+fn at(rva: u64) -> Va {
+    Va(BASE + rva)
+}
+
+fn value(kind: Kind, hypotheses: &[Hypothesis]) -> Value {
+    Value::new(
+        kind,
+        hypotheses
+            .iter()
+            .fold(HypothesisSet::EMPTY, |set, &hypothesis| {
+                set.with(hypothesis)
+            }),
+    )
+}
+
+#[test]
+fn a_framed_function_is_exact_with_its_hypotheses() {
+    with_flow(
+        &framed(),
+        options(true, true),
+        large(),
+        |setup, flow, budget| {
+            let result = analyse(budget, &setup.view, flow, &ConservativeEffects, FULL).unwrap();
+            let solution = exact(&result);
+            let state = |budget: &mut CfgBudget<'_>, rva| {
+                solution
+                    .state_before(budget, &setup.view, flow, at(rva))
+                    .unwrap()
+            };
+            let lea = state(budget, 0x1006);
+            assert_eq!(
+                lea.kind(EBP),
+                Kind::Entry {
+                    reg: ESP,
+                    delta: -4
+                }
+            );
+            assert_eq!(
+                lea.kind(ESP),
+                Kind::Entry {
+                    reg: ESP,
+                    delta: -12
+                }
+            );
+            assert!(lea.state().hypotheses().is_empty());
+            assert!(lea.is_fact() && !lea.needs_return());
+            let push = state(budget, 0x1009);
+            assert_eq!(push.reg(EAX), Value::entry(ESP, -12));
+            // After the call, every kept register lists the convention, and
+            // the point is reached only if the call returns.
+            let pop = state(budget, 0x100f);
+            let assumed = [Hypothesis::AbiAssumed];
+            assert!(pop.needs_return());
+            assert_eq!(
+                pop.reach_hypotheses(),
+                HypothesisSet::of(Hypothesis::Returns)
+            );
+            assert_eq!(pop.reg(EAX), Value::top_f(HypothesisSet::EMPTY));
+            assert_eq!(pop.reg(ESP), Value::top_f(HypothesisSet::EMPTY));
+            assert_eq!(
+                pop.reg(EBP),
+                value(
+                    Kind::Entry {
+                        reg: ESP,
+                        delta: -4
+                    },
+                    &assumed
+                )
+            );
+            assert_eq!(
+                pop.reg(EBX),
+                value(Kind::Entry { reg: EBX, delta: 0 }, &assumed)
+            );
+            assert_eq!(
+                pop.reg(ESI),
+                value(Kind::Entry { reg: ESI, delta: 0 }, &assumed)
+            );
+            let ret = state(budget, 0x1013);
+            assert_eq!(
+                ret.reg(ESP),
+                value(Kind::Entry { reg: ESP, delta: 0 }, &assumed)
+            );
+            // `pop ebp` loads through ESP, so the value lists what ESP lists.
+            assert_eq!(ret.reg(EBP), value(Kind::TopF, &assumed));
+            assert_eq!(solution.metrics().stack, StackCheck::default());
+            // The values inside the only block list the convention, which
+            // no block entry shows.
+            assert!(solution.entry_states()[0].hypotheses().is_empty());
+            let entry = solution.entry_view(0).unwrap();
+            assert!(entry.is_fact() && entry.reached() && !entry.needs_return());
+            assert!(solution.entry_view(flow.blocks.len()).is_none());
+            assert_eq!(
+                solution.hypotheses(),
+                HypothesisSet::of(Hypothesis::AbiAssumed)
+            );
+            assert!(solution.is_exact());
+            // An address inside an instruction or outside the flow has no state.
+            for rva in [0x1007, 0x1014, 0x1100] {
+                assert!(matches!(
+                    solution.state_before(budget, &setup.view, flow, at(rva)),
+                    Err(PointError::NotInstruction)
+                ));
+            }
+        },
+    );
+}
+
+/// Effects measured for the callee keep its registers with the measured
+/// hypothesis, and a stack that the callee leaves alone.
+struct Measured;
+
+impl CallEffects for Measured {
+    fn effect(&self, _: &crate::cfg::CallRef) -> CallSummary {
+        CallSummary {
+            preserved: [
+                (EBX, Preservation::Measured),
+                (ESI, Preservation::BodyProven),
+                (EDI, Preservation::BodyProvenUnderAbi),
+                (EBP, Preservation::Measured),
+            ],
+            stack: StackDelta::CalleePops(0),
+            flow: CallFlow::Returns,
+            stack_hypotheses: HypothesisSet::of(Hypothesis::RtlMeasured),
+            ..ConservativeEffects::SUMMARY
+        }
+    }
+}
+
+#[test]
+fn measured_effects_keep_the_stack_and_list_the_measure() {
+    with_flow(
+        &framed(),
+        options(true, true),
+        large(),
+        |setup, flow, budget| {
+            let result = analyse(budget, &setup.view, flow, &Measured, FULL).unwrap();
+            let solution = exact(&result);
+            let pop = solution
+                .state_before(budget, &setup.view, flow, at(0x100f))
+                .unwrap();
+            let measured = [Hypothesis::RtlMeasured];
+            assert_eq!(
+                pop.reg(ESP),
+                value(
+                    Kind::Entry {
+                        reg: ESP,
+                        delta: -16
+                    },
+                    &measured
+                )
+            );
+            assert_eq!(
+                pop.reg(EBX),
+                value(Kind::Entry { reg: EBX, delta: 0 }, &measured)
+            );
+            assert_eq!(pop.reg(ESI), Value::entry(ESI, 0));
+            assert_eq!(
+                pop.reg(EDI),
+                value(
+                    Kind::Entry { reg: EDI, delta: 0 },
+                    &[Hypothesis::AbiBodyUnderAbi]
+                )
+            );
+            assert_eq!(pop.reg(EAX), Value::top_f(HypothesisSet::EMPTY));
+        },
+    );
+}
+
+#[test]
+fn a_join_of_two_stack_depths_is_a_conflict() {
+    let join = text(&[
+        (0x1000, &[0x85, 0xc0]), // test eax, eax
+        (0x1002, &[0x74, 0x01]), // jz 0x1005
+        (0x1004, &[0x50]),       // push eax
+        (0x1005, &[0xc3]),
+    ]);
+    let unbalanced = text(&[(0x1000, &[0x50, 0xc3])]);
+    for (data, joins, returns) in [(join, 1, 0), (unbalanced, 0, 1)] {
+        with_flow(
+            &data,
+            options(true, true),
+            large(),
+            |setup, flow, budget| {
+                let result =
+                    analyse(budget, &setup.view, flow, &ConservativeEffects, FULL).unwrap();
+                assert!(matches!(
+                    result,
+                    DataflowResult::Degraded {
+                        cause: DegradeCause::StackConflict,
+                        diagnostic: None
+                    }
+                ));
+                let result =
+                    analyse(budget, &setup.view, flow, &ConservativeEffects, DIAGNOSTICS).unwrap();
+                let Some(solution) = result.solution() else {
+                    panic!("no diagnostic: {result:?}");
+                };
+                assert!(result.facts().is_none());
+                // A diagnostic tells itself apart, and so does every view.
+                assert!(!solution.is_exact());
+                let view = solution
+                    .state_before(budget, &setup.view, flow, at(0x1000))
+                    .unwrap();
+                assert!(!view.is_fact());
+                assert!(!solution.entry_view(0).unwrap().is_fact());
+                assert_eq!(solution.metrics().stack.conflicting_joins, joins);
+                assert_eq!(solution.metrics().stack.unbalanced_returns, returns);
+            },
+        );
+    }
+}
+
+#[test]
+fn weak_flows_degrade_with_their_cause() {
+    let open = text(&[(0x1000, &[0xff, 0xe0])]); // jmp eax
+    let trap = text(&[(0x1000, &[0x85, 0xc0, 0x74, 0x01, 0xcc, 0xc3])]);
+    let framed = framed();
+    type Expected = fn(DegradeCause) -> bool;
+    let cases: [(&[u8], FlowOptions, Expected); 5] = [
+        (&open, options(true, true), |cause| {
+            matches!(cause, DegradeCause::Flow(claim::Weakness::OpenPath { .. }))
+        }),
+        (&trap, options(true, true), |cause| {
+            cause == DegradeCause::Traps
+        }),
+        (&framed, options(false, true), |cause| {
+            cause == DegradeCause::Profile
+        }),
+        (&framed, options(true, false), |cause| {
+            cause == DegradeCause::Profile
+        }),
+        (&framed, options(false, false), |cause| {
+            cause == DegradeCause::Profile
+        }),
+    ];
+    for (data, options, expected) in cases {
+        with_flow(data, options, large(), |setup, flow, budget| {
+            for dataflow in [FULL, DIAGNOSTICS] {
+                let result =
+                    analyse(budget, &setup.view, flow, &ConservativeEffects, dataflow).unwrap();
+                let DataflowResult::Degraded { cause, diagnostic } = &result else {
+                    panic!("{result:?}");
+                };
+                assert!(expected(*cause), "{cause:?}");
+                assert_eq!(diagnostic.is_some(), dataflow.diagnostics);
+                assert!(result.facts().is_none());
+            }
+        });
+    }
+}
+
+#[test]
+fn a_flow_stopped_by_a_quota_is_incomplete() {
+    let mut parent = Budget::default();
+    let data = shifting_loop(400);
+    let setup = setup(&data, &mut parent);
+    let mut budget = CfgBudget::new(
+        &mut parent,
+        CfgLimits {
+            flow_work: 600,
+            ..large()
+        },
+    );
+    let lease = build(&setup, &mut budget, options(true, true));
+    assert!(matches!(flow_evidence(&lease), FlowEvidence::Incomplete(_)));
+    for dataflow in [FULL, DIAGNOSTICS] {
+        let result = analyse(
+            &mut budget,
+            &setup.view,
+            &lease,
+            &ConservativeEffects,
+            dataflow,
+        );
+        assert!(
+            matches!(result, Ok(DataflowResult::Incomplete(_))),
+            "{result:?}"
+        );
+    }
+}
+
+/// The handler of a try/finally starts with any value in every register,
+/// EBP included.
+#[test]
+fn exception_handlers_start_from_any_value() {
+    with_flow(
+        &finally(),
+        options(true, true),
+        large(),
+        |setup, flow, budget| {
+            assert_eq!(flow.metrics.frame_orphans, 0);
+            let result = analyse(budget, &setup.view, flow, &ConservativeEffects, FULL).unwrap();
+            let solution = exact(&result);
+            let handlers: Vec<usize> = flow
+                .edges
+                .iter()
+                .filter(|edge| edge.kind == crate::cfg::EDGE_EXC_HANDLER)
+                .map(|edge| flow.block_starts().binary_search(&edge.target_rva).unwrap())
+                .collect();
+            assert!(!handlers.is_empty());
+            for handler in handlers {
+                let state = solution.entry_states()[handler];
+                for reg in 0..GPRS as u8 {
+                    assert_eq!(state.reg(reg).kind(), Kind::TopF, "{reg}");
+                }
+            }
+        },
+    );
+}
+
+/// The work charged is the work the formula gives for the counts, and is
+/// both the dataflow work of the session and the work of the solution.
+#[test]
+fn the_work_charged_is_the_work_done() {
+    for data in [framed(), finally(), shifting_loop(8)] {
+        with_flow(
+            &data,
+            options(true, true),
+            large(),
+            |setup, flow, budget| {
+                let before = (budget.session_work(), budget.stats().dataflow_work);
+                let redecode = budget.redecode_work();
+                let result =
+                    analyse(budget, &setup.view, flow, &ConservativeEffects, FULL).unwrap();
+                let solution = exact(&result);
+                let metrics = *solution.metrics();
+                let blocks = flow.blocks.len() as u64;
+                let edges = flow.edges.len() as u64;
+                let evidence = flow.unresolved.len() as u64 + 1;
+                let setup_work =
+                    blocks + flow.calls.len() as u64 + edges * search_work(flow.blocks.len());
+                let solve = 8 * metrics.counts.steps + 8 * metrics.counts.joins;
+                assert_eq!(
+                    metrics.work,
+                    evidence + setup_work + 2 * (blocks + edges) + solve
+                );
+                assert_eq!(budget.stats().dataflow_work - before.1, metrics.work);
+                assert_eq!(metrics.decode_work, budget.redecode_work() - redecode);
+                assert_eq!(metrics.decode_work, 64 * metrics.instructions);
+                assert_eq!(
+                    budget.session_work() - before.0,
+                    metrics.work + metrics.decode_work
+                );
+                assert!(metrics.work <= work_ceiling(metrics.instructions));
+                assert_eq!(
+                    metrics.state_bytes,
+                    (size_of::<State>() + size_of::<Value>()) as u64 * blocks
+                );
+                // The solution holds its memory as retained memory until it is
+                // dropped.
+                assert!(budget.retained_bytes() > 0);
+                drop(result);
+                assert_eq!(budget.retained_bytes(), 0);
+            },
+        );
+    }
+}
+
+/// Every allocation of the analysis and of the reader is covered by memory
+/// charged before it.
+#[test]
+fn every_allocation_is_charged_before_it_happens() {
+    for data in [framed(), finally(), shifting_loop(40), shifting_loop(600)] {
+        with_flow(
+            &data,
+            options(true, true),
+            large(),
+            |setup, flow, budget| {
+                test_alloc::start();
+                let result = analyse(budget, &setup.view, flow, &ConservativeEffects, DIAGNOSTICS);
+                if let Ok(result) = &result
+                    && let Some(solution) = result.solution()
+                {
+                    let _ = solution.state_before(budget, &setup.view, flow, at(0x1000));
+                }
+                drop(result);
+                let _ = audit(budget, &setup.view, flow, &ConservativeEffects, 7);
+                let report = test_alloc::stop();
+                assert!(report.events > 0);
+                assert!(report.worst_excess <= 0, "{report:?}");
+            },
+        );
+    }
+}
+
+#[test]
+fn the_ceilings_of_the_flow_stop_the_analysis() {
+    // A loop that rises one bit per visit over 600 instructions needs about
+    // 32 visits of 8 units per instruction, above 64 per instruction.
+    with_flow(
+        &shifting_loop(600),
+        options(true, true),
+        large(),
+        |setup, flow, budget| {
+            let before = budget.stats().dataflow_work;
+            let result = analyse(budget, &setup.view, flow, &ConservativeEffects, DIAGNOSTICS);
+            assert!(matches!(
+                result,
+                Ok(DataflowResult::Incomplete(Exhaustion::Cfg(
+                    CfgResource::Dataflow
+                )))
+            ));
+            let instructions = flow
+                .blocks
+                .iter()
+                .map(|block| u64::from(block.instruction_count))
+                .sum();
+            assert!(budget.stats().dataflow_work - before <= work_ceiling(instructions));
+            assert_eq!(budget.retained_bytes(), 0);
+        },
+    );
+    // One block per instruction needs 108 state bytes per instruction,
+    // above 96.
+    with_flow(
+        &branches(),
+        options(true, true),
+        large(),
+        |setup, flow, budget| {
+            let result = analyse(budget, &setup.view, flow, &ConservativeEffects, FULL);
+            assert!(matches!(
+                result,
+                Ok(DataflowResult::Incomplete(Exhaustion::Cfg(
+                    CfgResource::Dataflow
+                )))
+            ));
+        },
+    );
+}
+
+/// Every session quota short of the exact need gives `Incomplete` with no
+/// state, and the need itself gives the same solution as no limit.
+#[test]
+fn a_session_quota_short_of_the_need_is_incomplete() {
+    for data in [framed(), finally(), shifting_loop(8)] {
+        let (need, reference) = with_flow(
+            &data,
+            options(true, true),
+            large(),
+            |setup, flow, budget| {
+                let result =
+                    analyse(budget, &setup.view, flow, &ConservativeEffects, FULL).unwrap();
+                let solution = exact(&result);
+                (budget.session_work(), solution.entry_states().to_vec())
+            },
+        );
+        for limit in (0..need).step_by(7).chain(need.saturating_sub(70)..=need) {
+            let limits = CfgLimits {
+                session_work: limit,
+                ..large()
+            };
+            with_flow(&data, options(true, true), limits, |setup, flow, budget| {
+                let result =
+                    analyse(budget, &setup.view, flow, &ConservativeEffects, DIAGNOSTICS).unwrap();
+                if limit < need {
+                    assert!(
+                        matches!(result, DataflowResult::Incomplete(Exhaustion::Cfg(_))),
+                        "{limit} {result:?}"
+                    );
+                    assert!(result.solution().is_none());
+                } else {
+                    assert_eq!(exact(&result).entry_states(), reference.as_slice());
+                }
+                drop(result);
+                assert_eq!(budget.retained_bytes(), 0);
+            });
+        }
+        // The same with the temporary memory.
+        for limit in (0..4096).step_by(64) {
+            let limits = CfgLimits {
+                temp_live_bytes: limit,
+                ..large()
+            };
+            with_flow(&data, options(true, true), limits, |setup, flow, budget| {
+                let result =
+                    analyse(budget, &setup.view, flow, &ConservativeEffects, FULL).unwrap();
+                match &result {
+                    DataflowResult::Exact(solution) => {
+                        assert_eq!(solution.entry_states(), reference.as_slice());
+                    }
+                    DataflowResult::Incomplete(Exhaustion::Cfg(_)) => {}
+                    other => panic!("{limit} {other:?}"),
+                }
+            });
+        }
+    }
+}
+
+/// For every image, profile, visit order and quota, `Exact` needs an exact
+/// flow and no stack conflict, `Degraded` never gives facts, and
+/// `Incomplete` gives no state.
+#[test]
+fn no_combination_turns_doubt_into_a_fact() {
+    let images = [
+        framed(),
+        finally(),
+        shifting_loop(8),
+        shifting_loop(600),
+        branches(),
+        text(&[(0x1000, &[0xff, 0xe0])]),
+        text(&[(0x1000, &[0x50, 0xc3])]),
+        text(&[(0x1000, &[0x85, 0xc0, 0x74, 0x01, 0xcc, 0xc3])]),
+    ];
+    let mut seen = [0u32; 3];
+    let orders = [
+        VisitOrder::ReversePostorder,
+        VisitOrder::Postorder,
+        VisitOrder::Shuffled(11),
+    ];
+    for data in &images {
+        for (tables, exceptions) in [(false, false), (false, true), (true, false), (true, true)] {
+            for diagnostics in [false, true] {
+                for order in orders {
+                    for session_work in [200, 2_000, 20_000, 1 << 40] {
+                        let limits = CfgLimits {
+                            session_work,
+                            ..large()
+                        };
+                        let options = options(tables, exceptions);
+                        let dataflow = DataflowOptions { diagnostics, order };
+                        with_flow(data, options, limits, |setup, flow, budget| {
+                            let evidence = flow_evidence(flow);
+                            let result =
+                                analyse(budget, &setup.view, flow, &ConservativeEffects, dataflow)
+                                    .unwrap();
+                            match &result {
+                                DataflowResult::Exact(solution) => {
+                                    seen[0] += 1;
+                                    assert_eq!(evidence, FlowEvidence::Exact);
+                                    assert!(!solution.metrics().stack.conflict());
+                                }
+                                DataflowResult::Degraded { cause, diagnostic } => {
+                                    seen[1] += 1;
+                                    assert!(result.facts().is_none());
+                                    assert!(diagnostic.is_none() || diagnostics);
+                                    match evidence {
+                                        FlowEvidence::Degraded(flow_cause) => {
+                                            assert_eq!(*cause, flow_cause)
+                                        }
+                                        FlowEvidence::Exact => {
+                                            assert_eq!(*cause, DegradeCause::StackConflict)
+                                        }
+                                        FlowEvidence::Incomplete(_) => panic!("{result:?}"),
+                                    }
+                                }
+                                DataflowResult::Incomplete(_) => {
+                                    seen[2] += 1;
+                                    assert!(result.solution().is_none());
+                                }
+                            }
+                            if let FlowEvidence::Incomplete(_) = evidence {
+                                assert!(matches!(result, DataflowResult::Incomplete(_)));
+                            }
+                            drop(result);
+                            assert_eq!(budget.retained_bytes(), 0);
+                        });
+                    }
+                }
+            }
+        }
+    }
+    assert!(seen.iter().all(|&count| count > 0), "{seen:?}");
+}
+
+#[test]
+fn the_reader_charges_its_steps_and_stops_on_a_quota() {
+    with_flow(
+        &framed(),
+        options(true, true),
+        large(),
+        |setup, flow, budget| {
+            let result = analyse(budget, &setup.view, flow, &ConservativeEffects, FULL).unwrap();
+            let solution = exact(&result);
+            let before = (budget.stats().dataflow_work, budget.redecode_work());
+            solution
+                .state_before(budget, &setup.view, flow, at(0x1013))
+                .unwrap();
+            // Nine operations before the `ret`, and the whole block decoded.
+            assert_eq!(budget.stats().dataflow_work - before.0, 9 * 8);
+            assert_eq!(budget.redecode_work() - before.1, 64 * 10);
+        },
+    );
+    let mut parent = Budget::default();
+    let data = framed();
+    let setup = setup(&data, &mut parent);
+    let mut budget = CfgBudget::new(&mut parent, large());
+    let lease = build(&setup, &mut budget, options(true, true));
+    let result = analyse(&mut budget, &setup.view, &lease, &ConservativeEffects, FULL).unwrap();
+    let mut other_parent = Budget::default();
+    let mut poor = CfgBudget::new(
+        &mut other_parent,
+        CfgLimits {
+            session_work: 0,
+            ..large()
+        },
+    );
+    assert!(matches!(
+        exact(&result).state_before(&mut poor, &setup.view, &lease, at(0x1006)),
+        Err(PointError::Exhausted(_))
+    ));
+    assert_eq!(poor.temp_bytes(), 0);
+}
+
+/// The audit charges its work to the session before it runs, releases its
+/// memory, and gives nothing when a quota stops it.
+#[test]
+fn the_audit_is_charged_and_stops_on_a_quota() {
+    for data in [framed(), finally(), shifting_loop(600)] {
+        let need = with_flow(
+            &data,
+            options(true, true),
+            large(),
+            |setup, flow, budget| {
+                let before = budget.stats().dataflow_work;
+                let audit = audit(budget, &setup.view, flow, &ConservativeEffects, 3)
+                    .unwrap()
+                    .expect("no quota");
+                assert_eq!(audit.order_divergences, 0);
+                assert!(audit.idempotent);
+                assert!(budget.stats().dataflow_work - before >= 8 * 4 * audit.counts.steps);
+                budget.session_work()
+            },
+        );
+        for limit in [0, need / 2, need - 1] {
+            let limits = CfgLimits {
+                session_work: limit,
+                ..large()
+            };
+            with_flow(&data, options(true, true), limits, |setup, flow, budget| {
+                assert_eq!(
+                    audit(budget, &setup.view, flow, &ConservativeEffects, 3).unwrap(),
+                    None
+                );
+            });
+        }
+    }
+}

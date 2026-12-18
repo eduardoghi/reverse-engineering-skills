@@ -1,0 +1,106 @@
+//! Compiler hypotheses that a value of the dataflow depends on.
+//!
+//! Every abstract value carries the set of hypotheses its derivation used.
+//! The join and every transfer unite the sets of their operands, so a fact
+//! never loses a hypothesis it depends on, and a consumer can refuse a fact
+//! that rests on one it does not accept.
+
+use std::fmt;
+
+/// One hypothesis. The bit order is fixed, since the sets are compared.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub enum Hypothesis {
+    /// A call without measured or proven preservation keeps EBX, ESI, EDI
+    /// and EBP, as the register convention documents (H-ABI).
+    AbiAssumed,
+    /// The body of the callee proves the preservation, assuming H-ABI for
+    /// the calls that the body makes.
+    AbiBodyUnderAbi,
+    /// The effect comes from the measured RTL table, valid only for the
+    /// routine bytes and the compiler version that were measured.
+    RtlMeasured,
+    /// A call that may not return returns to the next instruction
+    /// (H-RETORNA). Only claims that a point is reached depend on it, so no
+    /// value carries it (`State::reach_hypotheses`).
+    Returns,
+}
+
+impl Hypothesis {
+    pub const ALL: [Hypothesis; 4] = [
+        Hypothesis::AbiAssumed,
+        Hypothesis::AbiBodyUnderAbi,
+        Hypothesis::RtlMeasured,
+        Hypothesis::Returns,
+    ];
+
+    const fn bit(self) -> u8 {
+        1 << self as u8
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Hypothesis::AbiAssumed => "abi-assumed",
+            Hypothesis::AbiBodyUnderAbi => "abi-body-under-abi",
+            Hypothesis::RtlMeasured => "rtl-measured",
+            Hypothesis::Returns => "returns",
+        }
+    }
+}
+
+/// Set of hypotheses, ordered by inclusion. A larger set is a weaker fact.
+#[derive(Clone, Copy, Default, Eq, Hash, PartialEq)]
+pub struct HypothesisSet(u8);
+
+impl HypothesisSet {
+    pub const EMPTY: HypothesisSet = HypothesisSet(0);
+    /// Every hypothesis, the top of the order.
+    pub const ALL: HypothesisSet = HypothesisSet(0x0f);
+
+    pub const fn of(hypothesis: Hypothesis) -> Self {
+        HypothesisSet(hypothesis.bit())
+    }
+
+    pub const fn union(self, other: HypothesisSet) -> Self {
+        HypothesisSet(self.0 | other.0)
+    }
+
+    pub const fn with(self, hypothesis: Hypothesis) -> Self {
+        HypothesisSet(self.0 | hypothesis.bit())
+    }
+
+    pub const fn contains(self, hypothesis: Hypothesis) -> bool {
+        self.0 & hypothesis.bit() != 0
+    }
+
+    pub const fn is_subset(self, other: HypothesisSet) -> bool {
+        self.0 & !other.0 == 0
+    }
+
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    pub const fn len(self) -> u32 {
+        self.0.count_ones()
+    }
+
+    pub fn iter(self) -> impl Iterator<Item = Hypothesis> {
+        Hypothesis::ALL
+            .into_iter()
+            .filter(move |&hypothesis| self.contains(hypothesis))
+    }
+
+    pub(crate) const fn bits(self) -> u8 {
+        self.0
+    }
+
+    pub(crate) const fn from_bits(bits: u8) -> Self {
+        HypothesisSet(bits & Self::ALL.0)
+    }
+}
+
+impl fmt::Debug for HypothesisSet {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_set().entries(self.iter()).finish()
+    }
+}

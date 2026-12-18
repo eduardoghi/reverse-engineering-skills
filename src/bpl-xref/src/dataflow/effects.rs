@@ -1,0 +1,131 @@
+//! What a call does to the registers, the meeting point with the ABI.
+//!
+//! The dataflow never reads names. A [`CallEffects`] implementation tells,
+//! for each call site of a flow, which registers the call destroys, which it
+//! keeps and on what evidence, how much stack the callee removes and whether
+//! it returns. [`ConservativeEffects`] assumes only the register convention.
+//! A register that is in neither `clobbers` nor `preserved` is destroyed, and
+//! a register in both is destroyed too, so no missing or contradictory
+//! information ever keeps a value.
+
+use super::domain::{EBP, EBX, EDI, ESI, ESP, Gpr};
+use super::hypotheses::{Hypothesis, HypothesisSet};
+use crate::cfg::CallRef;
+use crate::x86::GprMask;
+
+/// Why a register keeps its value across a call.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum Preservation {
+    /// Measured in the RTL table, valid under its conditions (adds
+    /// `RtlMeasured`).
+    Measured,
+    /// Proven by the body of the callee, with no assumption about the calls
+    /// it makes (adds nothing).
+    BodyProven,
+    /// Proven by the body of the callee, assuming the convention for the
+    /// calls it makes (adds `AbiBodyUnderAbi`).
+    BodyProvenUnderAbi,
+    /// Only the register convention says so (adds `AbiAssumed`).
+    Assumed,
+}
+
+impl Preservation {
+    /// The hypothesis that a value kept on this evidence depends on.
+    pub fn hypotheses(self) -> HypothesisSet {
+        match self {
+            Preservation::Measured => HypothesisSet::of(Hypothesis::RtlMeasured),
+            Preservation::BodyProven => HypothesisSet::EMPTY,
+            Preservation::BodyProvenUnderAbi => HypothesisSet::of(Hypothesis::AbiBodyUnderAbi),
+            Preservation::Assumed => HypothesisSet::of(Hypothesis::AbiAssumed),
+        }
+    }
+}
+
+/// Bytes that the callee removes from the stack beyond the return address.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum StackDelta {
+    CalleePops(u16),
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum CallFlow {
+    Returns,
+    /// The call may not return. The next instruction stays a successor, the
+    /// values after it hold for the executions where it returns, and the
+    /// points after it are marked as reached only if it returns
+    /// (`State::needs_return`).
+    MayNotReturn,
+    /// Only the CFG cuts the successor of a call (`BLOCK_NORETURN_CALL`).
+    /// When a summary says so and the CFG still has the successor, the
+    /// dataflow treats it as `MayNotReturn`.
+    NoReturn,
+}
+
+/// The effect of one call on the registers and the stack.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CallSummary {
+    /// Registers whose value is undefined after the call, the results
+    /// included.
+    pub clobbers: GprMask,
+    /// Registers that hold a result. The 4B-1 domain has no origin atom, so
+    /// they are destroyed like the clobbers, with `TopF`.
+    pub result: GprMask,
+    /// EBX, ESI, EDI and EBP with the evidence of their preservation.
+    pub preserved: [(Gpr, Preservation); 4],
+    pub stack: StackDelta,
+    pub flow: CallFlow,
+    /// Hypotheses that the stack delta depends on, added to ESP after the
+    /// call. A delta measured in the RTL carries `RtlMeasured`, one proven by
+    /// the body is empty, one assumed or proven under the convention carries
+    /// `AbiAssumed` or `AbiBodyUnderAbi`. An unknown delta makes ESP `TopF`
+    /// and does not use the field, so `ConservativeEffects` leaves it empty.
+    pub stack_hypotheses: HypothesisSet,
+}
+
+/// Effects of the calls of a flow, asked once per call site.
+pub trait CallEffects {
+    fn effect(&self, site: &CallRef) -> CallSummary;
+}
+
+/// The default of the ABI without any measurement. EAX, ECX and EDX are
+/// destroyed, EAX holds the result, EBX, ESI, EDI and EBP are kept only
+/// under the convention, the stack delta is unknown and the call may not
+/// return.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ConservativeEffects;
+
+impl ConservativeEffects {
+    pub const SUMMARY: CallSummary = CallSummary {
+        clobbers: GprMask(0b1101),
+        result: GprMask(0b0001),
+        preserved: [
+            (EBX, Preservation::Assumed),
+            (ESI, Preservation::Assumed),
+            (EDI, Preservation::Assumed),
+            (EBP, Preservation::Assumed),
+        ],
+        stack: StackDelta::Unknown,
+        flow: CallFlow::MayNotReturn,
+        stack_hypotheses: HypothesisSet::EMPTY,
+    };
+}
+
+impl CallEffects for ConservativeEffects {
+    fn effect(&self, _site: &CallRef) -> CallSummary {
+        Self::SUMMARY
+    }
+}
+
+/// The summary of a call instruction that the flow has no reference for,
+/// which only a partial flow can hold. Every register is destroyed. Its
+/// `preserved` names only ESP, which the stack field governs, so it keeps
+/// nothing.
+pub(crate) const UNKNOWN_CALL: CallSummary = CallSummary {
+    clobbers: GprMask(0xff),
+    result: GprMask(0),
+    preserved: [(ESP, Preservation::Assumed); 4],
+    stack: StackDelta::Unknown,
+    flow: CallFlow::MayNotReturn,
+    stack_hypotheses: HypothesisSet::EMPTY,
+};

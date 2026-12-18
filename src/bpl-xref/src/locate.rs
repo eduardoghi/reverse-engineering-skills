@@ -1497,7 +1497,8 @@ fn shared_quota(resource: CfgResource) -> bool {
         | CfgResource::Span
         | CfgResource::SingleFlow
         | CfgResource::RecoveryRounds
-        | CfgResource::ExceptionDepth => false,
+        | CfgResource::ExceptionDepth
+        | CfgResource::Dataflow => false,
     }
 }
 
