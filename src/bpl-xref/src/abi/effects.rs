@@ -469,7 +469,16 @@ impl EffectCache {
         self.refused
     }
 
+    /// The image the cache was first prepared for, the only one it serves.
+    pub fn image(&self) -> Option<ImageId> {
+        self.image
+    }
+
     /// The effect of the calls of `call`, or the default when its target was not prepared.
+    /// A `CallRef` does not carry its image, so the entry is found by the RVA of the target
+    /// alone. The caller must pass only calls of flows of [`EffectCache::image`], which it can
+    /// compare with `PeView::id`. A call of another image would take the effect of whatever
+    /// target of this image has that RVA.
     pub fn effect_of(&self, call: &CallRef) -> CallEffect {
         let target = target_of(call);
         match key(target) {
@@ -721,6 +730,8 @@ impl EffectCache {
     }
 }
 
+/// Like [`EffectCache::effect_of`], the summary is found by the RVA of the target, so the
+/// dataflow must run over a flow of the image of the cache.
 impl CallEffects for EffectCache {
     fn effect(&self, site: &CallRef) -> CallSummary {
         key(target_of(site))

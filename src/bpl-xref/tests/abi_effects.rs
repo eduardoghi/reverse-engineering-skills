@@ -690,6 +690,7 @@ fn an_effect_cache_refuses_another_image() {
     let mut cfg = CfgBudget::new(&mut parent, session);
     let mut flows = FlowCache::new();
     let mut cache = EffectCache::new();
+    assert_eq!(cache.image(), None);
     let (image, imports, index) = &parts[0];
     // the parts of two images together are refused before the cache takes either
     assert!(matches!(
@@ -699,6 +700,8 @@ fn an_effect_cache_refuses_another_image() {
     cache
         .prepare(image, index, imports, &mut flows, &mut cfg, &calls[0])
         .unwrap();
+    assert_eq!(cache.image(), Some(image.id()));
+    assert_ne!(cache.image(), Some(parts[1].0.id()));
     let applied = cache.effect_of(&calls[0][0]);
     assert!(matches!(applied.table, TableInfo::Applied(_)));
     assert!(cache.version().is_some_and(|version| version.delphi5()));
@@ -710,6 +713,7 @@ fn an_effect_cache_refuses_another_image() {
         Err(CfgError::ImageMismatch)
     ));
     assert_eq!(cache.stats(), stats);
+    assert_eq!(cache.image(), Some(parts[0].0.id()));
     assert_eq!(cache.effect_of(&calls[0][0]), applied);
     // a cache of its own reads its own evidence
     let mut own = EffectCache::new();

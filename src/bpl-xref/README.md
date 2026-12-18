@@ -423,7 +423,9 @@ and may not return.
 `EffectCache::prepare` does the work of the callees before the dataflow asks, since
 `CallEffects::effect` takes no budget. A cache belongs to the image of its first
 preparation, and the evidence of the version with it, so it refuses another image
-(`CfgError::ImageMismatch`). Their flows (`FlowOptions::LOCATE`), the reading of
+(`CfgError::ImageMismatch`). A `CallRef` does not carry its image, so `effect_of` and
+`CallEffects::effect` find the effect by the RVA of the target, and the caller passes only
+calls of that image (`EffectCache::image`). Their flows (`FlowOptions::LOCATE`), the reading of
 their bodies and of their names and the bytes of the rows are charged to the session. The
 first quota of the session ends the preparation and every target not prepared keeps the
 default with that quota as its cause. A quota of one flow refuses that body only.
