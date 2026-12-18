@@ -393,8 +393,8 @@ and may not return.
 
 - The body (`abi::read_body`) is read only from an exact flow and at depth 1, so no fact
   depends on another routine. Its normal `ret N` give the bytes removed when they agree and
-  the body has no tail. The `ret` of a finally body goes to the pushed continuation and is
-  left out. The body proves `NoReturn` only when it has no `ret`, tail, unresolved call or
+  the body has no tail and no other exit, such as a far return. The `ret` of a finally body
+  goes to the pushed continuation and is left out. The body proves `NoReturn` only when it has no `ret`, tail, unresolved call or
   other exit. A callee-saved register it writes while it cannot give the entry value back
   (no load or `pop` writes it, or nothing in the body reads it) is destroyed.
 - A row of the table holds what the flow of an `@System@@` routine of a Delphi 5 package

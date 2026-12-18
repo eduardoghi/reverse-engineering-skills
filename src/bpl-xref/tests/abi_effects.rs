@@ -841,3 +841,31 @@ fn the_dataflow_knows_esp_after_a_call_with_a_known_count() {
     assert_eq!(kind, Kind::Entry { reg: ESP, delta: 0 });
     assert!(hypotheses.contains(Hypothesis::AbiAssumed));
 }
+
+// A far return is an exit the reader does not model, so no count stands and the call may not
+// return, while the `ret` still contradicts another count.
+#[test]
+fn a_far_return_leaves_the_stack_unknown() {
+    // test eax, eax; jz over a ret 8 to a retf 4
+    let mut pe = Pe::new();
+    pe.export("@Unit@Fn$qqrd", CALLEE);
+    let effect = one(
+        &mut pe,
+        CALLEE,
+        &[0x85, 0xc0, 0x74, 0x03, 0xc2, 0x08, 0x00, 0xca, 0x04, 0x00],
+    );
+    let BodyInfo::Facts(facts) = effect.body else {
+        panic!("{effect:?}");
+    };
+    assert_eq!(
+        (facts.other_exits, facts.pops, facts.ret_pops),
+        (1, None, Some(8))
+    );
+    assert_eq!(effect.fields.flow.value, CallFlow::MayNotReturn);
+    // the name agrees with the `ret`, so it still gives its count under the convention
+    assert_eq!(effect.fields.stack.value, pops(8));
+    assert_eq!(
+        effect.summary().stack_hypotheses,
+        HypothesisSet::of(Hypothesis::AbiAssumed)
+    );
+}

@@ -5,7 +5,7 @@
 //! of another routine and no cycle can arise.
 //!
 //! - `pops` is the immediate of the normal `ret` instructions when they all agree and the body
-//!   has no jump to another function. The terminal `ret` of a finally body
+//!   has no jump to another function and no other exit. The terminal `ret` of a finally body
 //!   (`BLOCK_FINALLY_RETURN`) returns to the continuation pushed before it, not to the caller,
 //!   and is left out. That every other `ret` returns to the caller is the hypothesis of the
 //!   flow itself, so the fact carries no hypothesis of the convention.
@@ -42,7 +42,7 @@ pub struct BodyFacts {
     /// Normal `ret` instructions.
     pub returns: u32,
     /// Bytes every normal `ret` removes besides the return address, when there is at least one,
-    /// they all agree and the body has no jump to another function.
+    /// they all agree and the body has no jump to another function and no other exit.
     pub pops: Option<u16>,
     /// The same count when the normal `ret` instructions agree, jumps to another function or
     /// not. Its paths are a part of the body, so a source that states another count is
@@ -173,7 +173,10 @@ pub(crate) fn read_facts<'a>(
         }
     }
     facts.ret_pops = pops.filter(|_| !facts.pops_conflict);
-    facts.pops = facts.ret_pops.filter(|_| facts.tails == 0);
+    // a far return or another exit may leave with another count
+    facts.pops = facts
+        .ret_pops
+        .filter(|_| facts.tails == 0 && facts.other_exits == 0);
     facts.no_return = facts.returns == 0
         && facts.tails == 0
         && facts.unresolved_calls == 0
