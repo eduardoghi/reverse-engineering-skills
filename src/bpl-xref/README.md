@@ -401,7 +401,8 @@ and may not return.
   (no load or `pop` writes it, or nothing in the body reads it) is destroyed.
 - A row of the table holds what the flow of an `@System@@` routine of a Delphi 5 package
   shows (the bytes removed, the callee-saved registers a leaf never writes, the ones it
-  destroys) with the SHA-256 of its bytes. It applies to a local export of that name whose
+  destroys) with the SHA-256 of its bytes. Only helpers that the public `System` unit of
+  Delphi 5 declares have a row. It applies to a local export of that name whose
   bytes have that digest in an image that shows Delphi 5 built it, and never to an import,
   whose bytes are not in the image. The same bytes exist in later versions, so the image
   must have the time stamp the Borland linker wrote before Delphi 2006, the exports that came

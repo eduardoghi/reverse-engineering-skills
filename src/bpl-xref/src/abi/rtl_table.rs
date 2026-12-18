@@ -1,8 +1,9 @@
 //! Effects of Delphi 5 RTL helpers measured on the runtime package of the corpus.
 //!
 //! The decorated name of a helper such as `@System@@LStrAsg$qqrv` says nothing about its
-//! registers or stack, so its effect comes from measurement. No public source of that RTL was
-//! available, so every field is empirical (`measured`, not `independent`).
+//! registers or stack, so its effect comes from measurement. Only the names of the rows were
+//! checked against a public copy of the Delphi 5 `System` unit. No public source of the code was
+//! used, so every field is empirical (`measured`, not `independent`).
 //!
 //! A row holds only facts that the bytes of the routine itself decide, and applies only where
 //! those bytes are the measured ones. It is looked up by the export name at the call target
@@ -53,8 +54,10 @@ pub struct RtlRow {
 }
 
 /// The measured rows, sorted by name. Measured on the Delphi 5 runtime package of the corpus
-/// (package C), one row per exported `@System@@` helper that the rules of this module accept. The
-/// digest is the only trace of the bytes.
+/// (package C), one row per exported `@System@@` helper that the rules of this module accept and
+/// that the public `System` unit of Delphi 5 declares. A helper of the package without that
+/// public counterpart may be a change of whoever built it, so it has no row. The digest is the
+/// only trace of the bytes.
 #[rustfmt::skip]
 pub static ROWS: &[RtlRow] = &[
     measured(b"@System@@AStrCmp$qqrv", 111, "75e423c4dbef6c4af6c3970cc2c2c2b3b3bd0b78e2e85435a1141b81419bd7eb", Some(0), 0xc, 0x0),
