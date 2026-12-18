@@ -1,0 +1,747 @@
+//! Local dataflow over the registers of one flow.
+//!
+//! The analysis consumes a [`Flow`] that the CFG already built, after its
+//! recovery rounds and never inside them. It decodes each block once into
+//! micro-operations, charged as a semantic re-decode, and computes the least
+//! fixed point of the register values at the entry of every block. The
+//! domain and the transfer rules are in `domain` and `transfer`, the
+//! iteration in `solve`.
+//!
+//! # Evidence
+//!
+//! The result is [`DataflowResult::Exact`] only when the flow is exact under
+//! the rule of every claim (`claim::flow_doubt` finds no doubt), it was built
+//! with exception frames and jump tables, it has no frame transition of a
+//! frame it does not hold (`frame_orphans`), since a handler without a
+//! modeled edge is a path the dataflow cannot see, and no trap, and when the
+//! final states have no stack conflict.
+//!
+//! - A flow weakened or refused by a quota (`claim::budget_cause`, or a
+//!   shared quota that stopped it) gives [`DataflowResult::Incomplete`] with
+//!   the quota, never `Degraded`.
+//! - Any other weak flow gives [`DataflowResult::Degraded`] with its cause.
+//!   The analysis then runs only when [`DataflowOptions::diagnostics`] asks
+//!   for it, and its states are a diagnostic, never evidence.
+//! - A quota that stops the analysis itself gives `Incomplete` with no state
+//!   at all, so an iteration that did not reach its fixed point is never
+//!   read.
+//!
+//! # Hypotheses
+//!
+//! Every value carries the hypotheses its derivation used, united by the
+//! join and by every transfer. A call keeps EBX, ESI, EDI and EBP only as the
+//! [`CallEffects`] implementation says, and a kept value gains the
+//! hypothesis of that evidence ([`Preservation::hypotheses`]). A call that may
+//! not return adds [`Hypothesis::Returns`] to every value after it. The union
+//! over the whole solution is [`Solution::hypotheses`].
+//!
+//! # Quotas
+//!
+//! The work of the analysis (transfer steps, join comparisons, ordering and
+//! checks) is charged before it is done, to the session work of the CFG
+//! budget and to a ceiling of the flow, `64 * instructions + 4096` units
+//! ([`work_ceiling`]). The entry states and the final stack pointers must fit
+//! `96 * instructions + 4096` bytes ([`memory_ceiling`]), and every temporary
+//! byte is reserved before it is allocated. Either ceiling gives
+//! `Incomplete(Cfg(CfgResource::Dataflow))`. No global limit changes.
+
+mod domain;
+mod effects;
+mod hypotheses;
+mod solve;
+mod state;
+mod transfer;
+
+pub use domain::{
+    EAX, EBP, EBX, ECX, EDI, EDX, ESI, ESP, GPRS, Gpr, Kind, Part, VALUE_HEIGHT, Value,
+};
+pub use effects::{
+    CallEffects, CallFlow, CallSummary, ConservativeEffects, Preservation, StackDelta,
+};
+pub use hypotheses::{Hypothesis, HypothesisSet};
+pub use solve::{Counts, STATE_HEIGHT, StackCheck, VisitOrder};
+pub use state::{State, StateView};
+
+use crate::cfg::{
+    BLOCK_FINALLY_RETURN, CfgBudget, CfgError, CfgResource, CfgSessionHandle, EDGE_EXC_HANDLER,
+    FaultSite, Flow, FlowKey, RedecodeKind, Visit, WorkKind, search_work,
+};
+use crate::claim::{self, FlowDoubt, Weakness};
+use crate::locate::Exhaustion;
+use crate::{PeView, Rva, Va};
+use solve::{Block, Meter, Program, Succ, Unmetered};
+use transfer::{NO_SUMMARY, Op};
+
+/// Work units of the flow ceiling per instruction, and once per flow.
+pub const WORK_PER_INSTRUCTION: u64 = 64;
+pub const WORK_PER_FLOW: u64 = 4096;
+/// State bytes of the flow ceiling per instruction, and once per flow.
+pub const STATE_BYTES_PER_INSTRUCTION: u64 = 96;
+pub const STATE_BYTES_PER_FLOW: u64 = 4096;
+/// Work of reading one unresolved reference for the verdict of the flow,
+/// of building one block or asking the effect of one call.
+const SETUP_WORK: u64 = 1;
+
+/// Ceiling of the dataflow work of a flow with `instructions` instructions.
+pub fn work_ceiling(instructions: u64) -> u64 {
+    instructions
+        .saturating_mul(WORK_PER_INSTRUCTION)
+        .saturating_add(WORK_PER_FLOW)
+}
+
+/// Ceiling of the state bytes of a flow with `instructions` instructions.
+pub fn memory_ceiling(instructions: u64) -> u64 {
+    instructions
+        .saturating_mul(STATE_BYTES_PER_INSTRUCTION)
+        .saturating_add(STATE_BYTES_PER_FLOW)
+}
+
+/// Why the result of a flow is not exact.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DegradeCause {
+    /// The flow is weak under the rule of every claim.
+    Flow(Weakness),
+    /// The flow was built without exception frames or without jump tables.
+    Profile,
+    /// The flow links or unlinks an exception frame it does not hold, so a
+    /// handler may run on a path without a modeled edge.
+    FrameOrphans,
+    /// The flow holds a trap, whose successor is not modeled.
+    Traps,
+    /// A return or a join of the final states has two different known stack
+    /// pointers.
+    StackConflict,
+}
+
+/// What the flow alone allows the dataflow to state.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FlowEvidence {
+    Exact,
+    Degraded(DegradeCause),
+    Incomplete(Exhaustion),
+}
+
+/// The evidence of `flow` for the dataflow, before any analysis.
+pub fn flow_evidence(flow: &Flow) -> FlowEvidence {
+    if let Some(cause) = claim::budget_cause(flow.status, flow.overlap_resolution) {
+        return FlowEvidence::Incomplete(cause);
+    }
+    match claim::flow_doubt(flow) {
+        Some(FlowDoubt::Budget(resource)) => {
+            return FlowEvidence::Incomplete(Exhaustion::Cfg(resource));
+        }
+        Some(FlowDoubt::Weak(weakness)) => {
+            return FlowEvidence::Degraded(DegradeCause::Flow(weakness));
+        }
+        None => {}
+    }
+    let options = flow.key.options;
+    if !options.include_exceptions || !options.include_jump_tables {
+        FlowEvidence::Degraded(DegradeCause::Profile)
+    } else if flow.metrics.frame_orphans > 0 {
+        FlowEvidence::Degraded(DegradeCause::FrameOrphans)
+    } else if flow.metrics.traps > 0 {
+        FlowEvidence::Degraded(DegradeCause::Traps)
+    } else {
+        FlowEvidence::Exact
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct DataflowOptions {
+    /// Analyse a degraded flow too, for a diagnostic.
+    pub diagnostics: bool,
+    pub order: VisitOrder,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct DataflowMetrics {
+    pub instructions: u64,
+    pub blocks: u64,
+    pub edges: u64,
+    pub counts: Counts,
+    pub stack: StackCheck,
+    /// Dataflow work charged, which is also the work done.
+    pub work: u64,
+    /// Re-decode work of the micro-operations.
+    pub decode_work: u64,
+    /// Bytes of the entry states and final stack pointers.
+    pub state_bytes: u64,
+    /// Temporary bytes reserved for the whole analysis.
+    pub temp_bytes: u64,
+    pub unreached_blocks: u64,
+}
+
+/// The fixed point of one flow. Its memory stays charged to the session as
+/// retained memory until it is dropped.
+pub struct Solution {
+    key: FlowKey,
+    states: Vec<State>,
+    summaries: Vec<CallSummary>,
+    hypotheses: HypothesisSet,
+    metrics: DataflowMetrics,
+    retained: u64,
+    session: Option<CfgSessionHandle>,
+}
+
+impl std::fmt::Debug for Solution {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Solution")
+            .field("key", &self.key)
+            .field("hypotheses", &self.hypotheses)
+            .field("metrics", &self.metrics)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for Solution {
+    /// The vectors are destroyed before their bytes are released.
+    fn drop(&mut self) {
+        drop(std::mem::take(&mut self.states));
+        drop(std::mem::take(&mut self.summaries));
+        if let Some(session) = self.session.take() {
+            session.release_retained(self.retained, FaultSite::DataflowDropped);
+        }
+    }
+}
+
+/// Why [`Solution::state_before`] has no state.
+#[derive(Debug)]
+pub enum PointError {
+    /// The flow is not the one the solution was computed for.
+    OtherFlow,
+    /// No instruction of the flow starts at the address.
+    NotInstruction,
+    Exhausted(Exhaustion),
+    Cfg(CfgError),
+}
+
+impl Solution {
+    pub fn key(&self) -> FlowKey {
+        self.key
+    }
+
+    /// Union of the hypotheses of every value of the solution.
+    pub fn hypotheses(&self) -> HypothesisSet {
+        self.hypotheses
+    }
+
+    pub fn metrics(&self) -> &DataflowMetrics {
+        &self.metrics
+    }
+
+    /// The entry states, in the order of `Flow::blocks`.
+    pub fn entry_states(&self) -> &[State] {
+        &self.states
+    }
+
+    /// The registers before the instruction at `va`. The block is decoded
+    /// again and its operations up to `va` replayed from its entry state.
+    /// The decoding is charged as a semantic re-decode and the steps as
+    /// dataflow work of the session, both before they run.
+    pub fn state_before(
+        &self,
+        budget: &mut CfgBudget<'_>,
+        image: &PeView<'_>,
+        flow: &Flow,
+        va: Va,
+    ) -> Result<StateView, PointError> {
+        if flow.key != self.key || flow.blocks.len() != self.states.len() {
+            return Err(PointError::OtherFlow);
+        }
+        let rva = image.va_to_rva(va).ok_or(PointError::NotInstruction)?;
+        let at = flow
+            .block_starts()
+            .partition_point(|&start| start <= rva.0)
+            .checked_sub(1)
+            .ok_or(PointError::NotInstruction)?;
+        let block = flow.blocks[at];
+        if rva.0 >= block.start_rva + u32::from(block.len) {
+            return Err(PointError::NotInstruction);
+        }
+        let bytes = u64::from(block.instruction_count) * size_of::<Op>() as u64;
+        budget
+            .reserve_temp(bytes)
+            .map_err(|stop| PointError::Exhausted(Exhaustion::Cfg(stop.resource())))?;
+        let mut ops = Vec::with_capacity(usize::from(block.instruction_count));
+        let mut found = false;
+        let base = image.image_base().0;
+        let walk = budget.visit_block(image, flow, &block, RedecodeKind::Semantic, |instruction| {
+            if instruction.address == va {
+                found = true;
+                return Visit::Stop;
+            }
+            ops.push(transfer::lower(instruction, || {
+                summary_index(flow, base, instruction.address)
+            }));
+            Visit::Continue
+        });
+        let view = match walk {
+            Err(CfgError::Exhausted(resource)) => {
+                Err(PointError::Exhausted(Exhaustion::Cfg(resource)))
+            }
+            Err(error) => Err(PointError::Cfg(error)),
+            Ok(_) if !found => Err(PointError::NotInstruction),
+            Ok(_) => budget
+                .charge_work(ops.len() as u64 * solve::STEP_WORK, WorkKind::Dataflow)
+                .map_err(|stop| PointError::Exhausted(Exhaustion::Cfg(stop.resource())))
+                .map(|()| {
+                    let mut state = self.states[at];
+                    if state.reached() {
+                        for op in &ops {
+                            transfer::apply(&mut state, op, &self.summaries);
+                        }
+                    }
+                    StateView { state }
+                }),
+        };
+        drop(ops);
+        budget.release_temp(bytes, FaultSite::DataflowTemp);
+        view
+    }
+}
+
+/// The result of the dataflow of one flow.
+#[derive(Debug)]
+pub enum DataflowResult {
+    /// The flow is exact and the final states have no stack conflict.
+    Exact(Solution),
+    /// The flow is weak or the final states conflict. The solution is a
+    /// diagnostic, present only when asked for.
+    Degraded {
+        cause: DegradeCause,
+        diagnostic: Option<Solution>,
+    },
+    /// A quota stopped the flow or the analysis. There is no state.
+    Incomplete(Exhaustion),
+}
+
+impl DataflowResult {
+    /// The solution that a consumer may state facts from.
+    pub fn facts(&self) -> Option<&Solution> {
+        match self {
+            DataflowResult::Exact(solution) => Some(solution),
+            _ => None,
+        }
+    }
+
+    /// Any solution, exact or diagnostic.
+    pub fn solution(&self) -> Option<&Solution> {
+        match self {
+            DataflowResult::Exact(solution) => Some(solution),
+            DataflowResult::Degraded { diagnostic, .. } => diagnostic.as_ref(),
+            DataflowResult::Incomplete(_) => None,
+        }
+    }
+}
+
+/// Charges the session and the ceiling of one flow.
+struct FlowMeter<'b, 'p> {
+    budget: &'b mut CfgBudget<'p>,
+    ceiling: u64,
+    spent: u64,
+}
+
+impl Meter for FlowMeter<'_, '_> {
+    fn charge(&mut self, units: u64) -> Result<(), Exhaustion> {
+        if units > self.ceiling - self.spent {
+            return Err(Exhaustion::Cfg(CfgResource::Dataflow));
+        }
+        self.budget
+            .charge_work(units, WorkKind::Dataflow)
+            .map_err(|stop| Exhaustion::Cfg(stop.resource()))?;
+        self.spent += units;
+        Ok(())
+    }
+}
+
+enum Stop {
+    Exhausted(Exhaustion),
+    Error(CfgError),
+}
+
+impl From<Exhaustion> for Stop {
+    fn from(exhaustion: Exhaustion) -> Self {
+        Stop::Exhausted(exhaustion)
+    }
+}
+
+fn summary_index(flow: &Flow, base: u64, address: Va) -> u32 {
+    let site = (address.0 - base) as u32;
+    flow.calls
+        .binary_search_by_key(&site, |call| call.site_rva)
+        .map_or(NO_SUMMARY, |index| index as u32)
+}
+
+/// Temporary bytes of the analysis of `flow`, an upper bound reserved
+/// before anything is allocated.
+fn temp_bytes(flow: &Flow, instructions: u64) -> u64 {
+    let blocks = flow.blocks.len() as u64;
+    let edges = flow.edges.len() as u64;
+    let calls = flow.calls.len() as u64;
+    instructions
+        .saturating_mul(size_of::<Op>() as u64)
+        .saturating_add(blocks.saturating_mul(size_of::<Block>() as u64))
+        .saturating_add(edges.saturating_mul(size_of::<Succ>() as u64))
+        .saturating_add(calls.saturating_mul(size_of::<CallSummary>() as u64))
+        .saturating_add(solve::solver_bytes(blocks))
+}
+
+/// Decodes the blocks of `flow` into a program, charging the decoding as a
+/// semantic re-decode and the setup to `meter`.
+fn program(
+    meter: &mut FlowMeter<'_, '_>,
+    image: &PeView<'_>,
+    flow: &Flow,
+    effects: &dyn CallEffects,
+    instructions: u64,
+) -> Result<Program, Stop> {
+    let blocks = flow.blocks.len() as u64;
+    let edges = flow.edges.len() as u64;
+    meter.charge(
+        SETUP_WORK * (blocks + flow.calls.len() as u64)
+            + edges.saturating_mul(search_work(flow.blocks.len())),
+    )?;
+    let mut program = Program {
+        blocks: Vec::with_capacity(flow.blocks.len()),
+        ops: Vec::with_capacity(instructions as usize),
+        succs: Vec::with_capacity(flow.edges.len()),
+        entry: 0,
+        summaries: Vec::with_capacity(flow.calls.len()),
+    };
+    program
+        .summaries
+        .extend(flow.calls.iter().map(|call| effects.effect(call)));
+    let base = image.image_base().0;
+    let starts = flow.block_starts();
+    for block in &flow.blocks {
+        let first_op = program.ops.len() as u32;
+        let ops = &mut program.ops;
+        let walk =
+            meter
+                .budget
+                .visit_block(image, flow, block, RedecodeKind::Semantic, |instruction| {
+                    ops.push(transfer::lower(instruction, || {
+                        summary_index(flow, base, instruction.address)
+                    }));
+                    Visit::Continue
+                });
+        match walk {
+            Ok(_) => {}
+            Err(CfgError::Exhausted(resource)) => {
+                return Err(Stop::Exhausted(Exhaustion::Cfg(resource)));
+            }
+            Err(error) => return Err(Stop::Error(error)),
+        }
+        let first_succ = program.succs.len() as u32;
+        let first = block.edge_first as usize;
+        for edge in &flow.edges[first..first + usize::from(block.edge_count)] {
+            let target = starts
+                .binary_search(&edge.target_rva)
+                .map_err(|_| Stop::Error(CfgError::Internal("edge to no block start")))?;
+            program.succs.push(Succ {
+                target: target as u32,
+                exceptional: edge.kind == EDGE_EXC_HANDLER,
+            });
+        }
+        let op_count = program.ops.len() as u32 - first_op;
+        let return_pop = match program.ops.last() {
+            Some(Op::Ret { pop }) if op_count > 0 && block.flags & BLOCK_FINALLY_RETURN == 0 => {
+                Some(*pop)
+            }
+            _ => None,
+        };
+        program.blocks.push(Block {
+            first_op,
+            ops: op_count,
+            first_succ,
+            succs: program.succs.len() as u32 - first_succ,
+            return_pop,
+        });
+    }
+    let entry = image
+        .va_to_rva(flow.key.start)
+        .and_then(|Rva(rva)| starts.binary_search(&rva).ok())
+        .ok_or(Stop::Error(CfgError::Internal(
+            "flow entry is no block start",
+        )))?;
+    program.entry = entry as u32;
+    Ok(program)
+}
+
+/// Analyses `flow`. `effects` gives the effect of each call. Errors other
+/// than quotas are inconsistencies between the flow and the image.
+pub fn analyse(
+    budget: &mut CfgBudget<'_>,
+    image: &PeView<'_>,
+    flow: &Flow,
+    effects: &dyn CallEffects,
+    options: DataflowOptions,
+) -> Result<DataflowResult, CfgError> {
+    if flow.key.image_id != image.id() {
+        return Err(CfgError::ImageMismatch);
+    }
+    let instructions: u64 = flow
+        .blocks
+        .iter()
+        .map(|block| u64::from(block.instruction_count))
+        .sum();
+    let mut meter = FlowMeter {
+        budget,
+        ceiling: work_ceiling(instructions),
+        spent: 0,
+    };
+    // The verdict reads every unresolved reference once.
+    if let Err(exhaustion) = meter.charge(SETUP_WORK * (flow.unresolved.len() as u64 + 1)) {
+        return Ok(DataflowResult::Incomplete(exhaustion));
+    }
+    let degraded = match flow_evidence(flow) {
+        FlowEvidence::Incomplete(exhaustion) => return Ok(DataflowResult::Incomplete(exhaustion)),
+        FlowEvidence::Degraded(cause) if !options.diagnostics || flow.blocks.is_empty() => {
+            return Ok(DataflowResult::Degraded {
+                cause,
+                diagnostic: None,
+            });
+        }
+        FlowEvidence::Degraded(cause) => Some(cause),
+        FlowEvidence::Exact if flow.blocks.is_empty() => {
+            return Err(CfgError::Internal("an exact flow without blocks"));
+        }
+        FlowEvidence::Exact => None,
+    };
+    let blocks = flow.blocks.len() as u64;
+    let state_bytes = solve::state_bytes(blocks);
+    if state_bytes > memory_ceiling(instructions) {
+        return Ok(DataflowResult::Incomplete(Exhaustion::Cfg(
+            CfgResource::Dataflow,
+        )));
+    }
+    let temp = temp_bytes(flow, instructions);
+    if let Err(stop) = meter.budget.reserve_temp(temp) {
+        return Ok(DataflowResult::Incomplete(Exhaustion::Cfg(stop.resource())));
+    }
+    let redecode_before = meter.budget.redecode_work();
+    let run = (|| -> Result<_, Stop> {
+        let program = program(&mut meter, image, flow, effects, instructions)?;
+        let fixpoint = solve::solve(&program, options.order, &mut meter)?;
+        let stack = solve::check_stack(&program, &fixpoint, &mut meter)?;
+        Ok((program.summaries, fixpoint, stack))
+    })();
+    let decode_work = meter.budget.redecode_work() - redecode_before;
+    let (summaries, fixpoint, stack) = match run {
+        Ok(run) => run,
+        Err(stop) => {
+            meter.budget.release_temp(temp, FaultSite::DataflowTemp);
+            return match stop {
+                Stop::Exhausted(exhaustion) => Ok(DataflowResult::Incomplete(exhaustion)),
+                Stop::Error(error) => Err(error),
+            };
+        }
+    };
+    let cause = match (degraded, stack.conflict()) {
+        (Some(cause), _) => Some(cause),
+        (None, true) => Some(DegradeCause::StackConflict),
+        (None, false) => None,
+    };
+    let solve::Fixpoint {
+        entry: states,
+        exit_esp,
+        counts,
+    } = fixpoint;
+    drop(exit_esp);
+    if cause.is_some() && !options.diagnostics {
+        drop((states, summaries));
+        meter.budget.release_temp(temp, FaultSite::DataflowTemp);
+        return Ok(DataflowResult::Degraded {
+            cause: cause.unwrap_or(DegradeCause::StackConflict),
+            diagnostic: None,
+        });
+    }
+    let retained = (states.capacity() * size_of::<State>()
+        + summaries.capacity() * size_of::<CallSummary>()) as u64;
+    meter
+        .budget
+        .release_temp(temp - retained, FaultSite::DataflowTemp);
+    if let Err(stop) = meter.budget.transfer_temp_to_retained(retained) {
+        drop((states, summaries));
+        meter.budget.release_temp(retained, FaultSite::DataflowTemp);
+        return Ok(DataflowResult::Incomplete(Exhaustion::Cfg(stop.resource())));
+    }
+    let hypotheses = states.iter().fold(HypothesisSet::EMPTY, |set, state| {
+        set.union(state.hypotheses())
+    });
+    let unreached_blocks = states.iter().filter(|state| !state.reached()).count() as u64;
+    let solution = Solution {
+        key: flow.key,
+        states,
+        summaries,
+        hypotheses,
+        metrics: DataflowMetrics {
+            instructions,
+            blocks,
+            edges: flow.edges.len() as u64,
+            counts,
+            stack,
+            work: meter.spent,
+            decode_work,
+            state_bytes,
+            temp_bytes: temp,
+            unreached_blocks,
+        },
+        retained,
+        session: Some(meter.budget.session_handle()),
+    };
+    Ok(match cause {
+        None => DataflowResult::Exact(solution),
+        Some(cause) => DataflowResult::Degraded {
+            cause,
+            diagnostic: Some(solution),
+        },
+    })
+}
+
+/// Properties of the fixed point of one flow, checked on the real flow.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Audit {
+    /// Other visit orders compared with the reverse postorder.
+    pub orders: u32,
+    /// Orders whose entry states differ from the reverse postorder.
+    pub order_divergences: u32,
+    /// Whether one more pass over the fixed point changed nothing.
+    pub idempotent: bool,
+    /// States compared step by step against a less precise one.
+    pub monotone_checks: u64,
+    /// Steps where the less precise input gave a more precise output.
+    pub monotone_violations: u64,
+    /// Counts of the reverse postorder without any ceiling.
+    pub counts: Counts,
+}
+
+/// Checks the order independence, the idempotence and the monotonicity of
+/// the transfer on `flow`, for measurements. The decoding is charged as
+/// usual, but the iterations and their memory are not, so it is not part of
+/// any command.
+#[doc(hidden)]
+pub fn audit(
+    budget: &mut CfgBudget<'_>,
+    image: &PeView<'_>,
+    flow: &Flow,
+    effects: &dyn CallEffects,
+    seed: u64,
+) -> Result<Option<Audit>, CfgError> {
+    if flow.blocks.is_empty() {
+        return Ok(None);
+    }
+    let instructions: u64 = flow
+        .blocks
+        .iter()
+        .map(|block| u64::from(block.instruction_count))
+        .sum();
+    let mut meter = FlowMeter {
+        budget,
+        ceiling: u64::MAX,
+        spent: 0,
+    };
+    let program = match program(&mut meter, image, flow, effects, instructions) {
+        Ok(program) => program,
+        Err(Stop::Exhausted(_)) => return Ok(None),
+        Err(Stop::Error(error)) => return Err(error),
+    };
+    Ok(audit_program(&program, seed))
+}
+
+pub(crate) fn audit_program(program: &Program, seed: u64) -> Option<Audit> {
+    let reference = solve::solve(program, VisitOrder::ReversePostorder, &mut Unmetered).ok()?;
+    let mut audit = Audit {
+        counts: reference.counts,
+        ..Audit::default()
+    };
+    for order in [
+        VisitOrder::Postorder,
+        VisitOrder::Shuffled(seed),
+        VisitOrder::Shuffled(seed.rotate_left(17) ^ 0x9e37_79b9_7f4a_7c15),
+    ] {
+        let other = solve::solve(program, order, &mut Unmetered).ok()?;
+        audit.orders += 1;
+        audit.order_divergences += u32::from(other.entry != reference.entry);
+    }
+    audit.idempotent = program.blocks.iter().enumerate().all(|(at, block)| {
+        let entry = &reference.entry[at];
+        if !entry.reached() {
+            return true;
+        }
+        let exit = program.exit(block, entry);
+        program.succs(block).iter().all(|succ| {
+            let incoming = if succ.exceptional {
+                State::havoc()
+            } else {
+                exit
+            };
+            let mut target = reference.entry[succ.target as usize];
+            !target.join_from(&incoming)
+        })
+    });
+    let mut random = seed | 1;
+    for (at, block) in program.blocks.iter().enumerate() {
+        let entry = reference.entry[at];
+        if !entry.reached() {
+            continue;
+        }
+        for _ in 0..3 {
+            let mut low = entry;
+            let mut high = sample::degrade(&entry, &mut random);
+            audit.monotone_checks += 1;
+            for op in program.ops(block) {
+                transfer::apply(&mut low, op, &program.summaries);
+                transfer::apply(&mut high, op, &program.summaries);
+                if !low.leq(&high) {
+                    audit.monotone_violations += 1;
+                    break;
+                }
+            }
+        }
+    }
+    Some(audit)
+}
+
+/// Random states for the audits and the tests.
+pub(crate) mod sample {
+    use super::domain::{GPRS, Gpr, Kind, Value};
+    use super::hypotheses::HypothesisSet;
+    use super::solve::xorshift;
+    use super::state::State;
+
+    /// A random reached value.
+    pub(crate) fn value(random: &mut u64) -> Value {
+        let hypotheses = HypothesisSet::from_bits((xorshift(random) >> 7) as u8 & 0x0f);
+        let small = (xorshift(random) % 6) as u32;
+        let kind = match xorshift(random) % 7 {
+            0 => Kind::Top,
+            1 => Kind::TopF,
+            2 => Kind::Const(small << (8 * (xorshift(random) % 4))),
+            3 => Kind::Entry {
+                reg: (xorshift(random) % GPRS as u64) as Gpr,
+                delta: 4 * small as i32 - 8,
+            },
+            4 => Kind::Bits {
+                mask: (xorshift(random) as u32) & (xorshift(random) as u32),
+                value: xorshift(random) as u32,
+            },
+            5 => Kind::Const(xorshift(random) as u32),
+            _ => Kind::Const(small),
+        };
+        Value::new(kind, hypotheses)
+    }
+
+    /// `state` joined with random values in some registers, so at least as
+    /// high.
+    pub(crate) fn degrade(state: &State, random: &mut u64) -> State {
+        let mut high = *state;
+        for reg in 0..GPRS {
+            if xorshift(random).is_multiple_of(3) {
+                high.regs[reg] = high.regs[reg].join(value(random));
+            }
+        }
+        high
+    }
+}

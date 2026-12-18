@@ -11,6 +11,7 @@ pub mod cfg;
 pub mod claim;
 pub mod code_index;
 mod commands;
+pub mod dataflow;
 mod dfm;
 mod events;
 mod file_map;

@@ -11,6 +11,7 @@ mod build;
 mod cache;
 mod redecode;
 
+pub(crate) use budget::CfgSessionHandle;
 pub use budget::{
     AccountingFault, AccountingMonitor, BuildKind, CfgBudget, CfgError, CfgLimits, CfgResource,
     CfgStats, CfgStop, FaultPool, FaultSite, FlowLease, WorkKind,
