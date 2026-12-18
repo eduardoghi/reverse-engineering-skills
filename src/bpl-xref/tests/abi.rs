@@ -4,7 +4,7 @@
 
 use bpl_xref::abi::{
     CallConv, Grammar, Loc, MAX_DEPTH, MAX_PARAMS, Marker, Mods, SelfKind, SelfRegister,
-    SigCompleteness, Signature, StackKnowledge, Stop, TRUNCATION_FLOOR, Ty, signature,
+    SigCompleteness, Signature, StackKnowledge, Stop, TRUNCATION_FLOOR, Ty, settle_self, signature,
 };
 use bpl_xref::{Budget, Limits};
 use iced_x86::Register;
@@ -427,6 +427,68 @@ fn enormous_names_cost_what_they_read() {
     let mut repeats = b"@Unit@Fn$qqri".to_vec();
     repeats.extend(std::iter::repeat_n(*b"t1", 2000).flatten());
     assert!(work(&repeats) <= 4 * repeats.len() as u64 + 64);
+}
+
+// A method pointer written `ynp` before its procedural type is passed by value, two dwords that
+// the callee removes, as the `ret 8` of such routines in Delphi 5 packages shows. Only `r` makes
+// it one pointer in a register.
+#[test]
+fn a_method_pointer_with_a_pointer_modifier_takes_two_stack_dwords() {
+    let s = sig(b"@Unit@Fn$qqrynpqqrp14System@TObject$v");
+    assert_eq!(s.params()[0].ty(), Ty::Proc { params: 1 });
+    assert_eq!(locs(&s), [stack(0, 2)]);
+    assert_eq!(s.stack(), StackKnowledge::Exact(2));
+    let s = sig(b"@Unit@TFoo@SetOnEvent$qqrynpqqrp14System@TObject$v");
+    assert_eq!(locs(&s), [stack(0, 2)]);
+    assert_eq!(s.stack(), StackKnowledge::Exact(2));
+    let s = sig(b"@Unit@Fn$qqrrynpqqrp14System@TObject$v");
+    assert_eq!(locs(&s), [EAX]);
+    assert_eq!(s.stack(), StackKnowledge::Exact(0));
+}
+
+// The three readings of Self, settled by the dwords the body removes.
+#[test]
+fn the_count_a_body_removes_settles_the_reading_of_self() {
+    let name = b"@Unit@TFoo@Bar$qqrp17System@TMetaClassiid";
+    let mut budget = Budget::default();
+    let parsed = signature(name, &mut budget).unwrap();
+    assert_eq!(parsed.self_kind(), SelfKind::Ambiguous);
+    // Self in EAX leaves 3 or 4 dwords on the stack, the metaclass in EAX 2 or 3
+    assert_eq!(parsed.stack(), StackKnowledge::Range { min: 2, max: 4 });
+    for (pops, kind) in [
+        (16, SelfKind::Instance),
+        (8, SelfKind::MetaclassFirstParam),
+        (12, SelfKind::Ambiguous),
+        (0, SelfKind::Ambiguous),
+        (10, SelfKind::Ambiguous),
+    ] {
+        assert_eq!(settle_self(&parsed, name, pops, &mut budget).unwrap(), kind);
+    }
+    // a name that is not ambiguous keeps its kind
+    let plain = b"@Unit@TFoo@Bar$qqri";
+    let parsed = signature(plain, &mut budget).unwrap();
+    assert_eq!(
+        settle_self(&parsed, plain, 0, &mut budget).unwrap(),
+        parsed.self_kind()
+    );
+}
+
+// Only `ynp` is measured. A const method pointer keeps the two dwords, and a pointer before `y`
+// or a second pointer after it is not read.
+#[test]
+fn only_the_measured_pointer_forms_of_a_method_pointer_are_read() {
+    let s = sig(b"@Unit@Fn$qqrxynpqqrp14System@TObject$v");
+    assert_eq!(s.completeness(), SigCompleteness::Complete);
+    assert_eq!(s.stack(), StackKnowledge::Exact(2));
+    for name in [
+        &b"@Unit@Fn$qqrpynpqqrp14System@TObject$v"[..],
+        b"@Unit@Fn$qqrppynpqqrp14System@TObject$v",
+        b"@Unit@Fn$qqrynppqqrp14System@TObject$v",
+    ] {
+        let s = sig(name);
+        assert_eq!(s.completeness(), SigCompleteness::Malformed, "{name:?}");
+        assert_eq!(s.stack(), StackKnowledge::Unknown);
+    }
 }
 
 #[test]

@@ -363,8 +363,11 @@ stage; call resolution is not implemented here.
 its parameters for the Delphi 32-bit conventions. No command uses it yet. It follows the grammar
 of Agner Fog's calling conventions manual (section 8.2) plus the forms measured in Delphi 5
 packages (`y` method pointers, `z`, procedural `q...$`, `a<N>$` arrays, `t<n>` repeats and
-`%...%` templates). The name never codes the return type, so the signature has no result
-location, and the constructor is the only routine said to return its object in EAX.
+`%...%` templates). A method pointer is two stack dwords even when written `ynp`, as the
+`ret N` of those routines shows, and one pointer only by reference (`r`). Other pointers
+around `y` were not measured and make the name malformed. The name never codes the return
+type, so the signature has no result location, and the constructor is the only routine
+said to return its object in EAX.
 
 Register parameters take EAX, EDX and ECX after Self and the constructor or destructor flag in
 DL. A location that depends on what the name does not say is `Loc::Unknown`. That covers named
@@ -380,6 +383,57 @@ Decoding charges the shared budget before it reads, at most `4 * bytes + 64` wor
 name, and an exhausted budget or the nesting and parameter bounds are a `Stop`, apart from a
 malformed name. Unit names with dots (Delphi 2009 and later) only have grammar tests, since no
 measured package uses them.
+
+## Call effects
+
+`abi::EffectCache` gives the dataflow the effect of each call (`dataflow::CallEffects`), with
+the source of every field (`abi::EffectEvidence`). No command uses it yet. The sources are the
+body of a local callee, the RTL table (`abi::rtl_table`), the decorated name and the register
+convention. Without a source the effect is the one of `ConservativeEffects`, which destroys
+EAX, ECX and EDX, keeps EBX, ESI, EDI and EBP under the convention, leaves the stack unknown
+and may not return.
+
+- The body (`abi::read_body`) is read only from an exact flow and at depth 1, so no fact
+  depends on another routine. Its normal `ret N` give the bytes removed when they agree and
+  the body has no tail and no other exit, such as a far return. The `ret` of a finally body
+  goes to the pushed continuation and is left out. The body proves `NoReturn` only when it has no `ret`, tail, unresolved call or
+  other exit. A callee-saved register it writes while it cannot give the entry value back
+  (no load or `pop` writes it, or nothing in the body reads it) is destroyed. A read and a
+  reload prove no restore, and without stack positions an instruction that reads the
+  register and loads from memory in one step, such as `add ebx, [eax]`, also leaves it
+  `Assumed`.
+- A row of the table holds what the flow of an `@System@@` routine of a Delphi 5 package
+  shows (the bytes removed, the callee-saved registers a leaf never writes, the ones it
+  destroys) with the SHA-256 of its bytes. Only helpers that the public `System` unit of
+  Delphi 5 declares have a row. It applies to a local export of that name whose
+  bytes have that digest in an image with the marks of a Delphi 5 runtime, and never to an
+  import, whose bytes are not in the image. The same bytes exist in later versions, so the
+  image must have the time stamp the Borland linker wrote before Delphi 2006, the exports that
+  came with the Delphi 5 runtime and none of a later one (`rtl_table::version_evidence`). The
+  marks are a heuristic checked against public sources and one runtime package, not a general
+  identification of the Delphi version. Without them the call keeps the conservative effect of
+  the table (`OtherVersion`).
+- Precedence per field. The body proves the stack, then the table, then an exact count of
+  the name. Two proofs that disagree, or returns of the body that disagree, leave it unknown
+  and count the conflict, and a name the body or the table contradicts is overruled. A count
+  from the table carries `RtlMeasured`, from the name `AbiAssumed`, from the body nothing.
+  `Returns` is never given, and the result is always EAX, since no source shows a routine
+  without one. The table gives `Measured` preservation unless the body disagrees with it on
+  the stack or its returns disagree, and the rest stays `Assumed`. The count the body removes also settles the
+  reading of Self of a member whose first parameter is a metaclass (`abi::settle_self`).
+
+`EffectCache::prepare` does the work of the callees before the dataflow asks, since
+`CallEffects::effect` takes no budget. A cache belongs to the image of its first
+preparation, and the evidence of the version with it, so it refuses another image
+(`CfgError::ImageMismatch`). A `CallRef` does not carry its image, so `effect_of` and
+`CallEffects::effect` find the effect by the RVA of the target, and the caller passes only
+calls of that image (`EffectCache::image`). Their flows (`FlowOptions::LOCATE`), the reading of
+their bodies and of their names and the bytes of the rows are charged to the session. The
+first quota of the session ends the preparation and every target not prepared keeps the
+default with that quota as its cause. A quota of one flow refuses that body only.
+`examples/effects_probe.rs FILE LABEL [table]` counts the sources and their costs per call
+site, and with `table` measures the rows of a package. `BPL_XREF_EFFECTS=abi` makes
+`examples/dataflow_probe.rs` use these effects.
 
 ## Reading policy
 
