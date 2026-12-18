@@ -40,6 +40,14 @@ arguments, and captured process observations. Keep reports from local corpora ou
     when a reference in code is listed. The line that says no owner was determined is not part
     of it, and fails the comparison.
   `str without decoder` stays a reference-only check of the nearest prologue line.
+- The `calls` cases compare the candidate with the reference with Capstone in the same way,
+  with their own caveats, each case listing the exact lines that the first two rewrite.
+  - `unverified operand`. The candidate writes `ptr?` for a pointer in code that no exact flow
+    confirms as the operand of an instruction, and ends stdout with a note that says so. The
+    note is one of the listed lines.
+  - `reached, not proven exclusive`, as for `str`.
+  - `work summary`. The candidate ends stderr with the enumeration, owner and site counts of
+    its analysis session.
 - The reference-only decoder-blocked checks verify Python's documented fallback. The Rust
   executable will carry its decoder, so those invocations don't impose an optional Python
   dependency on the candidate.

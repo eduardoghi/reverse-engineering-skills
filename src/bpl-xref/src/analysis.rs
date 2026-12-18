@@ -184,6 +184,12 @@ impl<'a, 'p> Analysis<'a, 'p> {
         Ok(self.exports.as_ref().unwrap())
     }
 
+    /// The export table with the parent budget that its queries charge.
+    pub fn exports_with_budget(&mut self) -> Result<(&ExportTable<'a>, &mut Budget), Error> {
+        self.ensure_exports()?;
+        Ok((self.exports.as_ref().unwrap(), self.funds.budget()))
+    }
+
     pub fn imports(&mut self) -> Result<&ImportTable<'a>, Error> {
         self.ensure_imports()?;
         Ok(self.imports.as_ref().unwrap())
@@ -561,6 +567,60 @@ impl<'a, 'p> Analysis<'a, 'p> {
         for key in keys {
             let at = sites.partition_point(|site| site < key);
             claims.push(per_site[at]);
+        }
+        Ok(Claims {
+            claims,
+            attribution,
+        })
+    }
+
+    /// Claims of `keys`, in the same order, for a query whose own charges
+    /// the parent refused with `cause`, as [`Analysis::run`] answers a batch
+    /// that is not asked. The claims and the distinct addresses are charged
+    /// to the parent first, and a refusal of them is the error. The first
+    /// refusal is the lowest address, since every one was refused at once.
+    pub(crate) fn refused<K: ClaimQuery + Ord>(
+        &mut self,
+        keys: &[K],
+        cause: Exhaustion,
+    ) -> Result<Claims<AddressClaim<K::Site>>, Error> {
+        let budget = self.funds.budget();
+        let mut claims: Vec<AddressClaim<K::Site>> = Vec::new();
+        budget.allocate(&mut claims, keys.len())?;
+        let mut distinct: Vec<Va> = Vec::new();
+        budget.allocate(&mut distinct, keys.len())?;
+        // Once to sort, once to map each query back by binary search, and
+        // the passes that list the distinct addresses.
+        budget.sort(keys.len())?;
+        budget.sort(keys.len())?;
+        budget.work((keys.len() as u64).saturating_mul(2))?;
+        distinct.extend(keys.iter().map(K::va));
+        distinct.sort_unstable();
+        distinct.dedup();
+        let mut per_site: Vec<AddressClaim<K::Site>> = Vec::new();
+        self.funds
+            .budget()
+            .allocate(&mut per_site, distinct.len())?;
+        let (placed, cause) = self.unasked(distinct.len(), cause);
+        let locator = match self.tables {
+            Some(_) if placed => Some(self.locator()?),
+            _ => None,
+        };
+        let mut attribution = Attribution::default();
+        for &va in &distinct {
+            let place = locator.as_ref().map(|locator| locator.place(va));
+            let claim = match place {
+                Some(place) if !place.is_backed_code() => AddressClaim::not_code(place),
+                _ => AddressClaim::not_analyzed(cause),
+            };
+            if attribution.first_refusal.is_none() && claim.refusal.is_some() {
+                attribution.first_refusal = Some(Refusal { site: va, cause });
+            }
+            attribution.count(&claim);
+            per_site.push(claim);
+        }
+        for key in keys {
+            claims.push(per_site[distinct.partition_point(|&va| va < key.va())]);
         }
         Ok(Claims {
             claims,

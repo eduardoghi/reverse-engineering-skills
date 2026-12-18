@@ -7,6 +7,7 @@ use memchr::{memchr_iter, memmem};
 mod describe;
 
 pub use self::describe::ReferenceSummary;
+pub(crate) use self::describe::{Describer, write_detail};
 use self::describe::{Plan, Reference};
 use crate::analysis::{Analysis, AnalysisError};
 use crate::dfm::{json_form, list_line, read_forms, safe_text, text_lines};
@@ -986,7 +987,7 @@ fn mapped_span_ok(
     }
 }
 
-fn budgeted_format(
+pub(crate) fn budgeted_format(
     budget: &mut Budget,
     capacity: usize,
     build: impl FnOnce() -> String,
@@ -1073,7 +1074,7 @@ fn for_each_overlap(
     Ok(())
 }
 
-fn write_line<W: Write>(out: &mut W, budget: &mut Budget, line: &str) -> Result<()> {
+pub(crate) fn write_line<W: Write>(out: &mut W, budget: &mut Budget, line: &str) -> Result<()> {
     budget.work(line.len() as u64)?;
     out.write_all(line.as_bytes())?;
     out.write_all(b"\n")?;

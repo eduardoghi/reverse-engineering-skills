@@ -95,6 +95,48 @@ use the claims. It reproduces the Rizin flag names, import thunks, literal sanit
 stderr counts. The experimental commands use a bounded memory and work floor so dense
 small packages with large relocation tables still fit, while the absolute caps remain.
 
+## calls
+
+`calls` lists the direct calls and jumps and the relocated pointers that lead to each
+target, a hex address or an exact export name (a hex reading wins, so `face` is
+0xface), in the order of the arguments and without repetition. A hex value is read as
+Python `int(x, 16)` reads it, so a negative value or one above 64 bits is a target
+without sites, written as the reference writes it, and the arguments follow argparse,
+which takes a dash before a digit as a value. `sites::scan_direct_sites`
+finds the same sites as the Python scan, every `E8`/`E9`, `0F 8x` and `7x`/`EB` whose
+target is queried, in the file bytes of each executable section. It shares the loop
+over direct calls with the code index, charges three units per byte for each block of
+4 KiB before reading it and one search per candidate, and keeps the last address of the
+last block scanned in full when a quota stops it. A `jcc rel32` that ends at the last
+byte of its section counts, which the Python scan misses by one byte. Pointers come from
+the reference index, as in `str`.
+
+Every site of every target is claimed in one analysis session, the branches with
+`Analysis::branch_claims` and the pointers with `Analysis::operand_claims`, so the
+claims depend only on the set of sites. A branch site is printed plain when an exact
+flow confirms an instruction start there (or the checked start of an exception stub),
+marked `?` otherwise, calls included, and left out only when the claim proves it inside
+another instruction or table. A pointer in code is printed plain when an exact flow
+confirms an instruction whose operand field at the site encodes the target, and marked
+`ptr?` otherwise, such as a matching value inside another instruction or a pointer in data
+that no metadata recognizes, like the self pointer of a VMT. It is never left out. A
+pointer outside code stays plain, with its section line. The Python reference marks no
+pointer. The lines below each site are those of `str`, from the same renderer
+(`commands::Describer`). That is `in section NAME` outside code, and otherwise the owner
+line of the table above, the nearest prologue when no flow names an owner, and the `prev
+export` and `next export` lines.
+
+stderr gets the work summary of the session. The owner and site counts cover every
+site, branches and pointers, and an enumeration that a quota stopped is reported as
+incomplete. A target without sites then says that the search stopped instead of
+claiming that it has no references, and a target with sites ends with a line saying
+that more may exist. Both lines name the quota that stopped the enumeration, `(work
+budget)` or `(memory budget)`, the cause of the enumeration line in stderr. The sites left out as inside another instruction or table are
+counted only in stderr. A target whose every site was left out says that it has no
+references, as the reference does for the jumps it drops, so stdout keeps the text
+of the reference where both agree. Exit 0 for a partial result, 1 for an unknown name
+or a data error, 2 for a usage error.
+
 ## DFM forms
 
 `dfm` reads RCDATA resources whose payload starts with `TPF0`, using the same bounded
@@ -1301,7 +1343,7 @@ complete. It writes the owner line and, for a command that confirms or drops
 scan candidates, the site line.
 
 `str` is the first command on the session (see "Reference index, str and
-flags"). The commands that need flows start on it, and `case` is one of them.
+flags"). The commands that need flows start on it, as `calls` and `case` do.
 
 ### case
 

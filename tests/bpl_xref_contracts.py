@@ -46,7 +46,7 @@ class Case:
     reference_traceback: bool = False
     thunk_prefix: bool = False
     # Exact lines of the candidate output that state less than the
-    # reference, each of which must appear (see `str_caveats`).
+    # reference, each of which must appear (see `str_caveats` and `calls_caveats`).
     candidate: tuple[str, ...] = ()
 
 
@@ -142,8 +142,23 @@ def corpus(root):
     add("str without decoder", "str", audit, "Audit literal", no_capstone=True)
     add("calls name and hex and duplicate", "calls", orders, "@Uorders@TOrder@Post$qqrv",
         f"0x{fixtures.VA_SAVE:08x}", f"{fixtures.VA_SAVE:x}")
-    add("calls conditional and short", "calls", audit, f"{a['after_je']:x}", f"{a['branchy']:x}")
+    add("calls conditional and short", "calls", audit, f"{a['after_je']:x}", f"{a['branchy']:x}",
+        candidate=(f"        reached from 0x{a['branchy']:08x}, not proven exclusive",))
+    # A call and a jump that an exact flow reaches, and the self pointer of a VMT in the code
+    # section, which no instruction reads.
+    add("calls owner levels and pointers", "calls", audit, f"{a['callee']:x}", f"{a['block']:x}",
+        f"{a['ta']:x}", candidate=(
+            f"        reached from 0x{a['caller']:08x}, not proven exclusive",
+            f"        reached from 0x{a['outer']:08x}, not proven exclusive",
+            f"    ptr? 0x{a['ta'] - 0x4c:08x}",
+            POINTER_NOTE,
+        ))
     add("calls without decoder", "calls", audit, f"{a['after_je']:x}", no_capstone=True)
+    # int(x, 16) reads a sign and any size, and argparse takes a dash before a digit as a
+    # positional argument.
+    add("calls negative and wide values", "calls", orders, "-1", "-0", "1" + "0" * 16, "-0x_1f")
+    add("calls missing address", "calls", orders, mode="diagnostic", status=2,
+        evidence=("usage", "required", "addr"))
     add("calls missing export", "calls", orders, "NoSuchExport",
         mode="diagnostic", status=1, evidence=("NoSuchExport", "address", "export name"))
     add("flags whole", "flags", orders, evidence=(
@@ -303,6 +318,50 @@ def json_value(text):
         return type(value), value
 
     return typed(json.loads(text, object_pairs_hook=pairs, parse_constant=constant))
+
+
+# What the candidate calls says that the reference with Capstone does not
+# distinguish, rewritten to the reference form before the comparison and
+# listed in the report. bpl_xref_contracts.md gives the reason for each.
+CALLS_CAVEATS = (
+    ("unverified operand", re.compile(r"^(    ptr)\? (0x[0-9a-f]{8})$", re.M), r"\1 \2"),
+    ("reached, not proven exclusive",
+     re.compile(r"^(        )reached from (0x[0-9a-f]{8}), not proven exclusive$", re.M), r"\1function \2"),
+)
+POINTER_NOTE = ("a ptr marked ? lies in code where no complete flow confirms an instruction whose "
+                "operand holds the address, so it may be data or part of another instruction")
+# The work summary of the analysis session (`WorkSummary`), which the
+# candidate writes to stderr and the reference does not have.
+CALLS_SUMMARY = re.compile(r"^bpl-xref: (?:enumeration|owners|sites): .*\n?", re.M)
+
+
+def calls_caveats(case, result):
+    """The candidate calls result in the reference form, and the caveats applied.
+
+    Every line that a caveat rewrites, and the note on marked pointers, must
+    be one of `case.candidate`, and every line of `case.candidate` must be in
+    the output, so a candidate that names an owner without proving it, or
+    that drops a mark, fails.
+    """
+    status, stdout, stderr = result
+    lines = stdout.splitlines()
+    found = [line for line in lines
+             if line == POINTER_NOTE or any(p.fullmatch(line) for _, p, _ in CALLS_CAVEATS)]
+    unexpected = [line for line in found if line not in case.candidate]
+    missing = [line for line in case.candidate if line not in lines]
+    if unexpected or missing:
+        raise AssertionError(f"caveat lines, unexpected {unexpected!r}, missing {missing!r}\n{stdout}")
+    applied = []
+    for name, pattern, replacement in CALLS_CAVEATS:
+        stdout, count = pattern.subn(replacement, stdout)
+        if count:
+            applied.append(name)
+    if POINTER_NOTE in lines:
+        stdout = stdout.replace(POINTER_NOTE + "\n", "")
+    stderr, count = CALLS_SUMMARY.subn("", stderr)
+    if count:
+        applied.append("work summary")
+    return (status, stdout, stderr), applied
 
 
 def observe(case, result, *, reference=False):
@@ -469,6 +528,8 @@ def check(candidate=None, select=(), report=None, pending=None):
                     candidate_result = result
                     if case.args[0] == "str":
                         result, caveats = str_caveats(case, result)
+                    elif case.args[0] == "calls":
+                        result, caveats = calls_caveats(case, result)
                     if observe(case, result) != expected:
                         raise AssertionError(f"reference {original!r}\ncandidate {result!r}")
                 else:

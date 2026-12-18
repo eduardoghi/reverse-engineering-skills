@@ -1,6 +1,6 @@
 //! Experimental Rust command line. The public wrapper still runs the Python
-//! implementation; this binary exposes `strings`, `str`, `flags`, `dfm`, `vmt`,
-//! `enum` and `case`.
+//! implementation; this binary exposes `strings`, `str`, `calls`, `flags`,
+//! `dfm`, `vmt`, `enum` and `case`.
 
 #![forbid(unsafe_code)]
 
@@ -13,10 +13,10 @@ use std::process::ExitCode;
 use bpl_xref::analysis::Analysis;
 use bpl_xref::case::{exhaustion_text, parse_site, run_case};
 use bpl_xref::{
-    Budget, CommandError, DfmCommandError, DfmOptions, EnumCommandError, EventReport, ExportTable,
-    ImageBytes, ImportTable, Limits, PeKind, PeView, TableIssue, TableState, VmtCommandError,
-    VmtOptions, dfm_command, enum_command, flags_command, str_command, string_analysis,
-    vmt_command,
+    Budget, CallsError, CallsOptions, CommandError, DfmCommandError, DfmOptions, EnumCommandError,
+    EventReport, ExportTable, ImageBytes, ImportTable, Limits, PeKind, PeView, TableIssue,
+    TableState, VmtCommandError, VmtOptions, calls_command, dfm_command, enum_command,
+    flags_command, str_command, string_analysis, vmt_command,
 };
 
 fn main() -> ExitCode {
@@ -24,6 +24,7 @@ fn main() -> ExitCode {
     match args.next().as_deref() {
         Some(command) if command == OsStr::new("strings") => strings(args.collect()),
         Some(command) if command == OsStr::new("str") => str(args.collect()),
+        Some(command) if command == OsStr::new("calls") => calls(args.collect()),
         Some(command) if command == OsStr::new("flags") => flags(args.collect()),
         Some(command) if command == OsStr::new("dfm") => dfm(args.collect()),
         Some(command) if command == OsStr::new("vmt") => vmt(args.collect()),
@@ -51,6 +52,7 @@ Cross-references for 32-bit PE files (BPL, DLL or EXE), tuned for Delphi.
 
 commands:
   str        find the code that references a string literal
+  calls      find the calls, jumps and pointers that lead to an address
   flags      print rizin flags for import thunks and string literals
   strings    print every literal and resourcestring, sorted for diff
   dfm        list form resources or print them as text or JSON
@@ -97,6 +99,26 @@ Print each match, where the text is, and the references to it.
 positional arguments:
   file        PE image to read
   string      text or fragment to find
+
+options:
+  -h, --help  show this help message and exit
+";
+
+const CALLS_HELP: &str = "\
+usage: bpl-xref calls [-h] file addr [addr ...]
+
+List direct calls and jumps, conditional and short ones included, and
+relocated pointers (method tables, event handlers) that lead to each address.
+Use it for nested procedures and other functions without exports. The jumps
+come from a scan of the bytes. A call or jump is kept where a complete flow of
+its function starts an instruction, marked ? when nothing confirms that, and
+left out only when it is proven to lie inside another instruction. A pointer
+in code is marked ? when no complete flow confirms an instruction that reads
+it. A summary of the sites and their owners goes to stderr.
+
+positional arguments:
+  file
+  addr        hex address or exact export name
 
 options:
   -h, --help  show this help message and exit
@@ -234,6 +256,77 @@ fn str(mut args: Vec<OsString>) -> ExitCode {
         needles.push(needle.to_owned());
     }
     match run_str(&path, &needles) {
+        Ok(code) => code,
+        Err(message) => {
+            eprintln!("bpl-xref: {}: {message}", path.display());
+            ExitCode::FAILURE
+        }
+    }
+}
+
+const CALLS_USAGE: &str = "usage: bpl-xref calls [-h] file addr [addr ...]";
+
+/// Whether argparse reads `arg` as an option of `calls`, which has none
+/// besides `-h`. A dash followed by a digit or by `.` and a digit reads as a
+/// negative number, and an argument with a space as a positional one.
+fn calls_option(arg: &str) -> bool {
+    let rest = arg.strip_prefix('-').unwrap_or("");
+    let number = rest.starts_with(|c: char| c.is_ascii_digit())
+        || rest
+            .strip_prefix('.')
+            .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()));
+    arg.len() > 1 && arg.starts_with('-') && !number && !arg.contains(' ')
+}
+
+fn calls(args: Vec<OsString>) -> ExitCode {
+    let mut positional = Vec::new();
+    let mut unrecognized = Vec::new();
+    let mut literal = false;
+    for arg in args {
+        if literal {
+            positional.push(arg);
+            continue;
+        }
+        match arg.to_str() {
+            Some("--") => literal = true,
+            // argparse takes an unambiguous prefix of a long option.
+            Some("-h" | "--help" | "--hel" | "--he" | "--h") => {
+                print!("{CALLS_HELP}");
+                return ExitCode::SUCCESS;
+            }
+            Some(text) if calls_option(text) => unrecognized.push(text.to_owned()),
+            _ => positional.push(arg),
+        }
+    }
+    let missing = match positional.len() {
+        0 => Some("file, addr"),
+        1 => Some("addr"),
+        _ => None,
+    };
+    if let Some(missing) = missing {
+        eprintln!(
+            "{CALLS_USAGE}\nbpl-xref calls: error: the following arguments are required: {missing}"
+        );
+        return ExitCode::from(2);
+    }
+    // argparse reports them from the main parser, after the required ones.
+    if !unrecognized.is_empty() {
+        eprintln!(
+            "usage: bpl-xref [-h] command ...\nbpl-xref: error: unrecognized arguments: {}",
+            unrecognized.join(" ")
+        );
+        return ExitCode::from(2);
+    }
+    let path = PathBuf::from(positional.remove(0));
+    let mut targets = Vec::new();
+    for target in positional {
+        let Some(target) = target.to_str() else {
+            eprintln!("bpl-xref: error: addr is not valid UTF-8");
+            return ExitCode::from(2);
+        };
+        targets.push(target.to_owned());
+    }
+    match run_calls(&path, &targets) {
         Ok(code) => code,
         Err(message) => {
             eprintln!("bpl-xref: {}: {message}", path.display());
@@ -771,6 +864,39 @@ fn run_str(path: &Path, needles: &[String]) -> Result<ExitCode, String> {
         eprintln!("bpl-xref: no match");
         return Ok(ExitCode::FAILURE);
     }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn run_calls(path: &Path, targets: &[String]) -> Result<ExitCode, String> {
+    let mut file = None;
+    let mut budget = Budget::default();
+    let image = open_image(path, &mut budget, &mut file, 256 << 20, 512 << 20, false)?;
+    let mut out = BufWriter::new(io::stdout().lock());
+    let result = calls_command(
+        &mut out,
+        &image,
+        targets,
+        CallsOptions::default(),
+        &mut budget,
+    );
+    out.flush().map_err(|err| err.to_string())?;
+    let report = match result {
+        Ok(report) => report,
+        Err(CallsError::Unknown(arg)) => {
+            eprintln!("bpl-xref: {arg} is neither a hex address nor an export name");
+            return Ok(ExitCode::FAILURE);
+        }
+        Err(CallsError::Error(err)) => return Err(err.to_string()),
+        Err(CallsError::Flow(err)) => return Err(format!("flow query failed ({err:?})")),
+    };
+    if let Some((state, issues)) = &report.relocations {
+        warn("relocations", *state, issues);
+    }
+    warn("exports", report.exports, &report.export_issues);
+    if report.stopped_scan == Some(bpl_xref::StoppedScan::Pointers) {
+        eprintln!("bpl-xref: calls: the pointer lookup stopped, the branch scan did not");
+    }
+    eprintln!("{}", report.summary);
     Ok(ExitCode::SUCCESS)
 }
 

@@ -333,7 +333,9 @@ fn write_lines<W: Write>(
                         format!("    {kind}{mark} 0x{:08x}", reference.site.0)
                     })?;
                     write_line(out, budget, &line)?;
-                    for line in describer.describe(image, catalog, reference.site, claim, budget)? {
+                    let owner = claim.map(|claim| claim.owner);
+                    let names = &catalog.export_names;
+                    for line in describer.describe(image, names, reference.site, owner, budget)? {
                         write_detail(out, budget, &line)?;
                     }
                 }
@@ -344,7 +346,7 @@ fn write_lines<W: Write>(
 }
 
 /// Writes a line below a `ref` or `ptr` line, indented.
-fn write_detail<W: Write>(out: &mut W, budget: &mut Budget, line: &str) -> Result<()> {
+pub(crate) fn write_detail<W: Write>(out: &mut W, budget: &mut Budget, line: &str) -> Result<()> {
     let capacity = line.len().saturating_add(INDENT as usize);
     let rendered = budgeted_format(budget, capacity, || format!("        {line}"))?;
     write_line(out, budget, &rendered)
@@ -399,21 +401,42 @@ impl fmt::Display for ReferenceSummary {
 /// Offsets of `55 8b ec` in each executable section, by section RVA.
 type Prologues = Vec<(Rva, Vec<(u32, Va)>)>;
 
-/// The structural indexes of the lines, each built on first use.
+/// The named exports by RVA, as the string catalog keeps them.
+pub(crate) type ExportNames<'a> = [(Rva, usize, &'a [u8])];
+
+/// The lines below a reference site, shared by `str` and `calls`, with the
+/// structural indexes that each built on first use.
 #[derive(Default)]
-struct Describer {
+pub(crate) struct Describer {
     prologues: Option<Prologues>,
     /// Exports that may name code, by address and name.
     functions: Option<Vec<(Va, Vec<u8>)>>,
 }
 
 impl Describer {
-    fn describe(
+    /// A describer with both indexes built now, so that `exports` need not
+    /// outlive it.
+    pub(crate) fn built(
+        image: &PeView<'_>,
+        exports: &ExportNames<'_>,
+        budget: &mut Budget,
+    ) -> Result<Self> {
+        Ok(Self {
+            prologues: Some(prologues(image, budget)?),
+            functions: Some(functions(image, exports, budget)?),
+        })
+    }
+
+    /// The section of `va` outside code, or else the owner line that `owner`
+    /// allows, the nearest prologue when no flow names an owner, and the
+    /// exports around `va`. `exports` is read only while the index of
+    /// functions is not built.
+    pub(crate) fn describe(
         &mut self,
         image: &PeView<'_>,
-        catalog: &StringCatalog<'_>,
+        exports: &ExportNames<'_>,
         va: Va,
-        claim: Option<&AddressClaim<OperandClaim>>,
+        owner: Option<OwnerClaim>,
         budget: &mut Budget,
     ) -> Result<Vec<String>> {
         let Some(rva) = image.va_to_rva(va) else {
@@ -432,7 +455,6 @@ impl Describer {
             })?]);
         }
         let mut lines = Vec::new();
-        let owner = claim.map(|claim| claim.owner);
         if let Some(line) = owner.and_then(owner_line) {
             push_detail(&mut lines, line.render(budget)?, budget)?;
         }
@@ -454,7 +476,7 @@ impl Describer {
             })?;
             push_detail(&mut lines, line, budget)?;
         }
-        let functions = self.functions(image, catalog, budget)?;
+        let functions = self.functions(image, exports, budget)?;
         let lookup = u64::from((functions.len().max(1) as u64).ilog2() + 1);
         budget.work(lookup)?;
         let index = functions.partition_point(|&(addr, _)| addr <= va);
@@ -498,11 +520,11 @@ impl Describer {
     fn functions(
         &mut self,
         image: &PeView<'_>,
-        catalog: &StringCatalog<'_>,
+        exports: &ExportNames<'_>,
         budget: &mut Budget,
     ) -> Result<&[(Va, Vec<u8>)]> {
         if self.functions.is_none() {
-            self.functions = Some(functions(image, catalog, budget)?);
+            self.functions = Some(functions(image, exports, budget)?);
         }
         Ok(self.functions.as_deref().unwrap())
     }
@@ -549,11 +571,11 @@ fn prologues(image: &PeView<'_>, budget: &mut Budget) -> Result<Prologues> {
 
 fn functions(
     image: &PeView<'_>,
-    catalog: &StringCatalog<'_>,
+    exports: &ExportNames<'_>,
     budget: &mut Budget,
 ) -> Result<Vec<(Va, Vec<u8>)>> {
     let mut functions = Vec::new();
-    for &(rva, _, name) in &catalog.export_names {
+    for &(rva, _, name) in exports {
         if classify_export_name(name) == ExportKind::Data {
             continue;
         }
