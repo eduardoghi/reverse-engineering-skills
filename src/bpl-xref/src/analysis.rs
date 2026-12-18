@@ -28,7 +28,9 @@
 
 use std::fmt;
 
-use crate::cfg::{CacheStats, CfgBudget, CfgError, CfgLimits, CfgResource, CfgStats, FlowCache};
+use crate::cfg::{
+    CacheStats, CfgBudget, CfgError, CfgLimits, CfgResource, CfgStats, Flow, FlowCache, FlowOptions,
+};
 use crate::claim::{AddressClaim, ClaimQuery, Link, OperandClaim, OwnerClaim, SiteAxis, SiteLevel};
 pub use crate::claim::{BranchSite, OperandSite};
 use crate::code_index::CodeIndex;
@@ -228,6 +230,20 @@ impl<'a, 'p> Analysis<'a, 'p> {
         Ok(self.catalog.as_ref().unwrap())
     }
 
+    /// The literal catalog, the reference index and the parent budget at
+    /// once, for a command that reads the catalog while it asks the index.
+    pub(crate) fn literals_and_references(
+        &mut self,
+    ) -> Result<(&StringCatalog<'a>, &mut ReferenceIndex, &mut Budget), Error> {
+        self.catalog()?;
+        self.references()?;
+        Ok((
+            self.catalog.as_ref().unwrap(),
+            self.references.as_mut().unwrap(),
+            self.funds.budget(),
+        ))
+    }
+
     /// Addresses of the string literals of the catalog, then of its PChar
     /// strings, each in catalog order.
     pub fn literal_vas(&mut self) -> Result<impl Iterator<Item = Va> + '_, Error> {
@@ -337,6 +353,28 @@ impl<'a, 'p> Analysis<'a, 'p> {
             self.tables.as_ref().unwrap(),
         )?;
         Ok(query(&locator, cache, cfg))
+    }
+
+    /// Runs `query` with the flow cache and the CFG session, building what is
+    /// missing first, so a consumer of a claim can read the flow of the start
+    /// that the claim names. [`Flows::get`] uses `FlowOptions::LOCATE`, the
+    /// profile of the claims, so both share the cached flows. What a flow
+    /// allows a command to state stays the claim's decision.
+    pub(crate) fn with_flows<R>(
+        &mut self,
+        query: impl FnOnce(&Flows<'_, 'a>, &mut FlowCache, &mut CfgBudget<'p>) -> R,
+    ) -> Result<R, Error> {
+        self.prepare_locator()?;
+        self.ensure_session();
+        let Funds::Session { cache, cfg } = &mut self.funds else {
+            unreachable!("the session was just opened")
+        };
+        let flows = Flows {
+            image: self.image,
+            index: self.code_index.as_ref().unwrap(),
+            imports: self.imports.as_ref().unwrap(),
+        };
+        Ok(query(&flows, cache, cfg))
     }
 
     /// The Locator over the prepared indexes, borrowing only them.
@@ -600,6 +638,33 @@ impl<'a, 'p> Analysis<'a, 'p> {
         } else {
             (false, Exhaustion::Cfg(CfgResource::ParentWork))
         }
+    }
+}
+
+/// The indexes that build a flow of the session.
+pub(crate) struct Flows<'s, 'a> {
+    pub image: &'a PeView<'a>,
+    index: &'s CodeIndex<'a>,
+    imports: &'s ImportTable<'a>,
+}
+
+impl Flows<'_, '_> {
+    /// The flow of `start` with `FlowOptions::LOCATE`, from the cache or
+    /// built now.
+    pub fn get<'c>(
+        &self,
+        cache: &'c mut FlowCache,
+        cfg: &mut CfgBudget<'_>,
+        start: Va,
+    ) -> Result<&'c Flow, CfgError> {
+        cache.get(
+            self.image,
+            self.index,
+            self.imports,
+            start,
+            FlowOptions::LOCATE,
+            cfg,
+        )
     }
 }
 

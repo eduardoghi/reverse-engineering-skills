@@ -1158,3 +1158,72 @@ fn operand_sites_need_an_exact_field_that_encodes_the_target() {
         OperandClaim::Unverified(OperandDoubt::WeakOnly { encodes: true, .. })
     ));
 }
+
+#[test]
+fn a_flow_that_a_budget_weakened_marks_the_claim_and_a_structural_limit_does_not() {
+    let winner = exact(0x40_1008, WEAK, START);
+    let flow_work = Some(Exhaustion::Cfg(CfgResource::FlowWork));
+    // A competitor that its own quota or the greedy fallback weakened marks
+    // the claim, whether it holds the address or not, and the owner stays
+    // reached.
+    for other in [
+        stopped(0x40_1000, WEAK, Says::NotCovered),
+        stopped(0x40_1000, STRONG, INSIDE),
+        greedy(0x40_1000, WEAK, Says::NotCovered),
+    ] {
+        let both = claim(&[winner, other], false);
+        assert_eq!(both.weakened, flow_work, "{other:?}");
+        assert_eq!(both.refusal, None);
+        assert!(
+            matches!(both.owner, OwnerClaim::Reached { .. }),
+            "{other:?}"
+        );
+    }
+    // The owner itself, when only its weak flow holds the address.
+    let single = candidate(
+        via(
+            0x40_1000,
+            WEAK,
+            FlowStatus::Partial(PartialReason::Resource(CfgResource::SingleFlow)),
+            OverlapResolution::Exact,
+        ),
+        false,
+        None,
+        START,
+    );
+    let alone = claim(&[single], false);
+    assert!(matches!(alone.owner, OwnerClaim::Probable { .. }));
+    assert_eq!(
+        alone.weakened,
+        Some(Exhaustion::Cfg(CfgResource::SingleFlow))
+    );
+    // A structural limit, an open path, an invalid instruction and an exact
+    // flow do not depend on the budget.
+    let rounds = candidate(
+        via(
+            0x40_1000,
+            WEAK,
+            FlowStatus::Partial(PartialReason::Resource(CfgResource::RecoveryRounds)),
+            OverlapResolution::Exact,
+        ),
+        false,
+        None,
+        Says::NotCovered,
+    );
+    for other in [
+        rounds,
+        open(0x40_1000, WEAK, Says::NotCovered),
+        broken(0x40_1000, WEAK, Says::NotCovered),
+        exact(0x40_1000, WEAK, Says::NotCovered),
+    ] {
+        assert_eq!(claim(&[winner, other], false).weakened, None, "{other:?}");
+    }
+    assert_eq!(
+        budget_cause(FlowStatus::Complete, OverlapResolution::Greedy),
+        flow_work
+    );
+    assert_eq!(
+        budget_cause(FlowStatus::Complete, OverlapResolution::Exact),
+        None
+    );
+}

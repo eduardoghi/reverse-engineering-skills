@@ -13,7 +13,8 @@
 //! plain when an exact flow confirms an instruction whose operand field at
 //! the site encodes the target ([`crate::claim::OperandClaim`]), marked `?`
 //! otherwise, and never left out. A pointer outside code stays plain. The
-//! owner line follows the owner axis ([`crate::owner_text`]).
+//! lines below a site are those of `str` ([`crate::commands::Describer`]),
+//! with the owner line that the owner axis of its claim allows.
 //!
 //! The scan, the pointer lookup and the attribution are charged to the
 //! parent budget of the session. A quota that stops the enumeration and one
@@ -28,9 +29,8 @@ use crate::analysis::{
 };
 use crate::cfg::{CfgError, CfgLimits, CfgResource};
 use crate::claim::{AddressClaim, OperandClaim, SiteAxis, SiteLevel};
-use crate::commands::{DescribeContext, budgeted_format, write_line};
+use crate::commands::{Describer, budgeted_format, write_line};
 use crate::locate::Exhaustion;
-use crate::owner_text::{NOT_DETERMINED, OwnerLine, OwnerText, owner_text};
 use crate::sites::{DirectSite, parent_exhaustion, scan_direct_sites};
 use crate::strings::{export_names_by_rva, repr_with_budget};
 use crate::symbols::{ExportTarget, TableIssue, TableState};
@@ -255,7 +255,7 @@ pub fn run_calls<W: Write>(
 
     // The structural lines come first, so that the output can still be
     // written after a quota stops the enumeration.
-    let context = DescribeContext::new(image, &export_names, analysis.budget())?;
+    let mut describer = Describer::built(image, &export_names, analysis.budget())?;
     drop(export_names);
 
     // The enumeration scans the branches, then looks up the pointers.
@@ -352,7 +352,7 @@ pub fn run_calls<W: Write>(
     };
     let mut printer = Printer {
         image,
-        context: &context,
+        describer: &mut describer,
         sites: &scan.sites,
         branch_claims: &branch_claims.claims,
         operand_claims: &operand_claims.claims,
@@ -464,7 +464,7 @@ fn join(branches: &Attribution, pointers: &Attribution) -> Attribution {
 
 struct Printer<'p, 'i> {
     image: &'p PeView<'i>,
-    context: &'p DescribeContext,
+    describer: &'p mut Describer,
     sites: &'p [DirectSite],
     branch_claims: &'p [AddressClaim],
     operand_claims: &'p [AddressClaim<OperandClaim>],
@@ -505,36 +505,11 @@ impl Printer<'_, '_> {
             format!("    {kind}{mark} 0x{:08x}", reference.site.0)
         })?;
         write_line(out, budget, &line)?;
-        let site = reference.site;
-        if let Some(line) = DescribeContext::section_line(self.image, site, budget)? {
-            return self.detail(out, budget, &line);
-        }
-        match owner_text(&owner) {
-            OwnerText::Line(line) => {
-                let line = budgeted_format(budget, OwnerLine::CAPACITY, || line.render())?;
-                self.detail(out, budget, &line)?;
-            }
-            OwnerText::NotDetermined => {
-                self.detail(out, budget, NOT_DETERMINED)?;
-                self.prologue(out, budget, site)?;
-            }
-            OwnerText::NearestPrologue => self.prologue(out, budget, site)?,
-        }
-        let mut lines = Vec::new();
-        self.context.export_lines(site, budget, &mut lines)?;
+        // Built with both indexes, so no export name is read again.
+        let lines =
+            self.describer
+                .describe(self.image, &[], reference.site, Some(owner), budget)?;
         for line in lines {
-            self.detail(out, budget, &line)?;
-        }
-        Ok(())
-    }
-
-    fn prologue<W: Write>(
-        &self,
-        out: &mut W,
-        budget: &mut Budget,
-        site: Va,
-    ) -> Result<(), CallsError> {
-        if let Some(line) = self.context.prologue_line(self.image, site, budget)? {
             self.detail(out, budget, &line)?;
         }
         Ok(())

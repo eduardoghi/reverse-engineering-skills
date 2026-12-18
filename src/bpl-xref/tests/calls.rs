@@ -204,7 +204,7 @@ fn every_owner_level_has_its_own_line() {
             START + 3,
             "?",
             format!(
-                "probably 0x{:08x} (flow with an open path, not verified)",
+                "probably in 0x{:08x} (flow with an open path, not verified)",
                 va(START).0
             )
         ) + MARKED
@@ -221,7 +221,7 @@ fn every_owner_level_has_its_own_line() {
             START + 3,
             "",
             format!(
-                "function 0x{:08x} or 0x{:08x} (candidates disagree)",
+                "owners disagree (0x{:08x} or 0x{:08x})",
                 va(START).0,
                 va(START - 16).0
             )
@@ -483,8 +483,9 @@ fn a_stub_site_names_the_frame_and_says_it() {
     assert_eq!(
         output(&image(&code, None), &args),
         expected(&format!(
-            "function 0x{:08x}, in the stub of its exception frame",
-            stub_va(FRAME).0
+            "function 0x{:08x}, in the stub of its exception frame at 0x{:08x}",
+            stub_va(FRAME).0,
+            stub_va(HANDLER).0
         ))
     );
     // A start before the frame leaves a path open, so the frame is not
@@ -493,8 +494,9 @@ fn a_stub_site_names_the_frame_and_says_it() {
     assert_eq!(
         output(&image(&code, None), &args),
         expected(&format!(
-            "in the exception frame stub of 0x{:08x}, not proven exclusive",
-            stub_va(FRAME).0
+            "in the stub of an exception frame of 0x{:08x} at 0x{:08x}, not proven exclusive",
+            stub_va(FRAME).0,
+            stub_va(HANDLER).0
         ))
     );
 }
@@ -1132,7 +1134,7 @@ fn a_stopped_scan_is_reported_as_an_incomplete_enumeration() {
 fn calls_reads_only_claims() {
     for (name, source) in [
         ("calls.rs", include_str!("../src/calls.rs")),
-        ("owner_text.rs", include_str!("../src/owner_text.rs")),
+        ("describe.rs", include_str!("../src/commands/describe.rs")),
     ] {
         for raw in [
             "Owner::",

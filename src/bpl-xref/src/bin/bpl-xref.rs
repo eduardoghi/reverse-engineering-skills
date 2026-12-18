@@ -1,6 +1,6 @@
 //! Experimental Rust command line. The public wrapper still runs the Python
 //! implementation; this binary exposes `strings`, `str`, `calls`, `flags`,
-//! `dfm`, `vmt` and `enum`.
+//! `dfm`, `vmt`, `enum` and `case`.
 
 #![forbid(unsafe_code)]
 
@@ -10,6 +10,8 @@ use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use bpl_xref::analysis::Analysis;
+use bpl_xref::case::{exhaustion_text, parse_site, run_case};
 use bpl_xref::{
     Budget, CallsError, CallsOptions, CommandError, DfmCommandError, DfmOptions, EnumCommandError,
     EventReport, ExportTable, ImageBytes, ImportTable, Limits, PeKind, PeView, TableIssue,
@@ -27,6 +29,7 @@ fn main() -> ExitCode {
         Some(command) if command == OsStr::new("dfm") => dfm(args.collect()),
         Some(command) if command == OsStr::new("vmt") => vmt(args.collect()),
         Some(command) if command == OsStr::new("enum") => enumerated(args.collect()),
+        Some(command) if command == OsStr::new("case") => case(args.collect()),
         Some(command) if command == OsStr::new("-h") || command == OsStr::new("--help") => {
             print!("{HELP}");
             ExitCode::SUCCESS
@@ -55,6 +58,7 @@ commands:
   dfm        list form resources or print them as text or JSON
   vmt        list classes or print their published methods and fields
   enum       print the names of an enumerated type from its RTTI
+  case       print the value -> target map of a case jump
 ";
 
 const STRINGS_HELP: &str = "\
@@ -160,6 +164,25 @@ positional arguments:
 options:
   -h, --help  show this help message and exit
 ";
+
+const CASE_HELP: &str = "\
+usage: bpl-xref case [-h] file addr [addr ...]
+
+For each `jmp dword [reg*4 + table]`, read the `cmp reg, n` and `ja` before it
+and print which values reach each target, grouped. A two-level case, which
+loads the table index from a byte table first (`mov al, byte [eax + bytes]`),
+is read through both tables. Arithmetic on the selector right before the cmp
+is shown, since the values are those after it.
+
+positional arguments:
+  file        PE image to read
+  addr        hex address of the jmp instruction
+
+options:
+  -h, --help  show this help message and exit
+";
+
+const CASE_USAGE: &str = "usage: bpl-xref case [-h] file addr [addr ...]";
 
 fn strings(mut args: Vec<OsString>) -> ExitCode {
     if args
@@ -554,6 +577,90 @@ fn enumerated(mut args: Vec<OsString>) -> ExitCode {
     }
 }
 
+fn case(mut args: Vec<OsString>) -> ExitCode {
+    let mut positional = Vec::new();
+    let mut literal = false;
+    for arg in args.drain(..) {
+        if !literal && arg == OsStr::new("--") {
+            literal = true;
+            continue;
+        }
+        if !literal && (arg == OsStr::new("-h") || arg == OsStr::new("--help")) {
+            print!("{CASE_HELP}");
+            return ExitCode::SUCCESS;
+        }
+        // As argparse, which takes an argument that looks like a negative
+        // number (`-` and a digit, or `-.` and a digit) as a positional.
+        if !literal
+            && arg.to_str().is_some_and(|value| {
+                let rest = value.strip_prefix('-');
+                rest.is_some_and(|rest| {
+                    let number = rest.strip_prefix('.').unwrap_or(rest);
+                    !rest.is_empty() && !number.starts_with(|c: char| c.is_ascii_digit())
+                })
+            })
+        {
+            eprintln!(
+                "{CASE_USAGE}\nbpl-xref: error: unrecognized arguments: {}",
+                arg.to_string_lossy()
+            );
+            return ExitCode::from(2);
+        }
+        positional.push(arg);
+    }
+    if positional.len() < 2 {
+        eprintln!(
+            "{CASE_USAGE}\nbpl-xref: error: the following arguments are required: file, addr"
+        );
+        return ExitCode::from(2);
+    }
+    let path = PathBuf::from(positional.remove(0));
+    let mut sites = Vec::new();
+    for site in positional {
+        // A hexadecimal address is always an address, as in the reference,
+        // even where an export has the same name.
+        let parsed = site
+            .to_str()
+            .and_then(|text| Some((text, parse_site(text)?)));
+        let Some((text, va)) = parsed else {
+            eprintln!(
+                "{CASE_USAGE}\nbpl-xref: error: argument addr: invalid hex address: '{}'",
+                site.to_string_lossy()
+            );
+            return ExitCode::from(2);
+        };
+        sites.push((text.to_owned(), bpl_xref::Va(va)));
+    }
+    match run_case_command(&path, &sites) {
+        Ok(code) => code,
+        Err(message) => {
+            eprintln!("bpl-xref: {}: {message}", path.display());
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_case_command(path: &Path, sites: &[(String, bpl_xref::Va)]) -> Result<ExitCode, String> {
+    let mut file = None;
+    let mut budget = Budget::default();
+    let image = open_image(path, &mut budget, &mut file, 256 << 20, 512 << 20, false)?;
+    let mut analysis = Analysis::new(&image, &mut budget);
+    let mut out = BufWriter::new(io::stdout().lock());
+    let report = run_case(&mut out, &mut analysis, sites);
+    out.flush().map_err(|err| err.to_string())?;
+    let report = report.map_err(|err| err.to_string())?;
+    if let Some((site, cause)) = report.stopped_at.filter(|_| report.not_analyzed > 0) {
+        eprintln!(
+            "bpl-xref: case: {} of {} sites not analyzed (budget {}, stopped at site 0x{:08x})",
+            report.not_analyzed,
+            report.distinct,
+            exhaustion_text(cause),
+            site.0
+        );
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
 fn run_vmt(path: &Path, options: &VmtOptions) -> Result<ExitCode, String> {
     let mut file = None;
     let mut budget = Budget::default();
@@ -740,14 +847,19 @@ fn run_str(path: &Path, needles: &[String]) -> Result<ExitCode, String> {
     let mut file = None;
     let mut budget = Budget::default();
     let image = open_image(path, &mut budget, &mut file, 256 << 20, 512 << 20, false)?;
-    let exports = ExportTable::parse(&image, &mut budget).map_err(|err| err.to_string())?;
+    let mut analysis = Analysis::new(&image, &mut budget);
+    analysis.exports().map_err(|err| err.to_string())?;
     let mut out = BufWriter::new(io::stdout().lock());
-    let report = str_command(&mut out, &image, &exports, needles, &mut budget)
-        .map_err(|err| err.to_string())?;
+    let report = str_command(&mut out, &mut analysis, needles).map_err(|err| err.to_string())?;
     out.flush().map_err(|err| err.to_string())?;
     warn("resources", report.resources, &report.resource_issues);
     warn("relocations", report.relocations, &report.relocation_issues);
     warn("exports", report.exports, &report.export_issues);
+    // A partial attribution is not an error, the summary tells what the
+    // budget left out.
+    if let Some(summary) = &report.references {
+        eprintln!("{summary}");
+    }
     if !report.matched {
         eprintln!("bpl-xref: no match");
         return Ok(ExitCode::FAILURE);

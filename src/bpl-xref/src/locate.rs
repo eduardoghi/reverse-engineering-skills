@@ -1430,42 +1430,42 @@ fn stub_start(decoded: Option<&crate::x86::Instruction>) -> StubStart {
 
 /// The operand field of `instruction` that starts `offset` bytes into it, a
 /// 32-bit immediate or a 32-bit memory displacement, and the value it
-/// encodes. In every encoding the immediates are the last fields and the
-/// displacement comes right before them, so the position of a field follows
-/// from the length of the instruction and the sizes of its immediates. A
-/// form whose layout differs (a 3DNow! suffix) finds no field, which only
-/// leaves a site unconfirmed.
+/// encodes. The offset and size of each field are the ones the decoder read,
+/// so a byte after the displacement that is not an immediate operand (the
+/// 3DNow! suffix, the VEX `is4` register) and a shorter displacement never
+/// move a field.
 fn operand_at(instruction: &crate::x86::Instruction, offset: u8) -> Option<Encoded> {
     use crate::x86::OperandKind;
-    let immediates: u8 = instruction
-        .operands()
-        .iter()
-        .map(|operand| match operand.kind {
-            OperandKind::Immediate { size, .. } => size,
-            _ => 0,
-        })
-        .sum();
-    let end = u16::from(instruction.len);
-    let at = u16::from(offset) + 4;
-    instruction
-        .operands()
-        .iter()
-        .find_map(|operand| match operand.kind {
-            OperandKind::Immediate { value, size: 4, .. } if at == end => Some(Encoded {
-                field: OperandField::Immediate,
-                value,
-            }),
-            OperandKind::Memory(memory)
-                if memory.address_size == iced_x86::CodeSize::Code32
-                    && at + u16::from(immediates) == end =>
-            {
-                Some(Encoded {
-                    field: OperandField::Displacement,
-                    value: memory.displacement,
-                })
-            }
-            _ => None,
-        })
+    let fields = &instruction.fields;
+    if fields.immediate.size == 4 && fields.immediate.offset == offset {
+        return instruction
+            .operands()
+            .iter()
+            .find_map(|operand| match operand.kind {
+                OperandKind::Immediate { value, size: 4, .. } => Some(Encoded {
+                    field: OperandField::Immediate,
+                    value,
+                }),
+                _ => None,
+            });
+    }
+    if fields.displacement.size == 4 && fields.displacement.offset == offset {
+        return instruction
+            .operands()
+            .iter()
+            .find_map(|operand| match operand.kind {
+                OperandKind::Memory(memory)
+                    if memory.address_size == iced_x86::CodeSize::Code32 =>
+                {
+                    Some(Encoded {
+                        field: OperandField::Displacement,
+                        value: memory.displacement,
+                    })
+                }
+                _ => None,
+            });
+    }
+    None
 }
 
 /// End of the stub of a frame, `jmp` to the RTL handler and, for a finally
@@ -2026,5 +2026,146 @@ mod tests {
             reason: UnresolvedReason::InsideInstruction,
         });
         assert_eq!(flow_reliability(&flow, strong), Ok(Reliability::Unreliable));
+    }
+    /// Real encodings and the offset of each 32-bit field that can hold an
+    /// absolute address, written by hand from the encoding, apart from the
+    /// decoder. Every other offset of the instruction must not confirm the
+    /// value that its four bytes read as.
+    #[test]
+    fn operand_at_confirms_only_the_field_that_starts_at_the_site() {
+        use crate::claim::OperandField::{Displacement, Immediate};
+        const D: u32 = 0x0040_2010;
+        let le = D.to_le_bytes();
+        type Case = (&'static str, Vec<u8>, Vec<(u8, OperandField)>);
+        let cases: Vec<Case> = vec![
+            (
+                "push imm32",
+                [&[0x68][..], &le].concat(),
+                vec![(1, Immediate)],
+            ),
+            (
+                "mov eax, imm32",
+                [&[0xb8][..], &le].concat(),
+                vec![(1, Immediate)],
+            ),
+            (
+                "mov eax, moffs32",
+                [&[0xa1][..], &le].concat(),
+                vec![(1, Displacement)],
+            ),
+            (
+                "mov moffs32, eax",
+                [&[0xa3][..], &le].concat(),
+                vec![(1, Displacement)],
+            ),
+            (
+                "fs: mov eax, moffs32",
+                [&[0x64, 0xa1][..], &le].concat(),
+                vec![(2, Displacement)],
+            ),
+            (
+                "mov dword [disp32], imm32",
+                [&[0xc7, 0x05][..], &le, &le].concat(),
+                vec![(2, Displacement), (6, Immediate)],
+            ),
+            (
+                "mov word [disp32], imm16",
+                [&[0x66, 0xc7, 0x05][..], &le, &[0x34, 0x12]].concat(),
+                vec![(3, Displacement)],
+            ),
+            (
+                "mov dword [esp+8], imm32, SIB and disp8",
+                [&[0xc7, 0x44, 0x24, 0x08][..], &le].concat(),
+                vec![(4, Immediate)],
+            ),
+            (
+                "mov dword [eax+0x10], imm32, disp8",
+                [&[0xc7, 0x40, 0x10][..], &le].concat(),
+                vec![(3, Immediate)],
+            ),
+            (
+                "mov dword [esp+disp32], imm32, SIB",
+                [&[0xc7, 0x84, 0x24][..], &le, &le].concat(),
+                vec![(3, Displacement), (7, Immediate)],
+            ),
+            (
+                "mov eax, [eax*4+disp32], SIB without base",
+                [&[0x8b, 0x04, 0x85][..], &le].concat(),
+                vec![(3, Displacement)],
+            ),
+            (
+                "cmp dword [disp32], imm32",
+                [&[0x81, 0x3d][..], &le, &le].concat(),
+                vec![(2, Displacement), (6, Immediate)],
+            ),
+            (
+                "cmp dword [disp32], imm8",
+                [&[0x83, 0x3d][..], &le, &[0x05]].concat(),
+                vec![(2, Displacement)],
+            ),
+            (
+                "imul eax, [disp32], imm8",
+                [&[0x6b, 0x05][..], &le, &[0x05]].concat(),
+                vec![(2, Displacement)],
+            ),
+            (
+                "imul eax, eax, imm32",
+                [&[0x69, 0xc0][..], &le].concat(),
+                vec![(2, Immediate)],
+            ),
+            (
+                "lea eax, [eax+disp32]",
+                [&[0x8d, 0x80][..], &le].concat(),
+                vec![(2, Displacement)],
+            ),
+            (
+                "movzx eax, byte [disp32]",
+                [&[0x0f, 0xb6, 0x05][..], &le].concat(),
+                vec![(3, Displacement)],
+            ),
+            (
+                "ds: mov dword [disp32], imm32 with a segment prefix",
+                [&[0x3e, 0xc7, 0x05][..], &le, &le].concat(),
+                vec![(3, Displacement), (7, Immediate)],
+            ),
+            (
+                "movdqa xmm0, [disp32]",
+                [&[0x66, 0x0f, 0x6f, 0x05][..], &le].concat(),
+                vec![(4, Displacement)],
+            ),
+            // A byte after the displacement that is not an immediate operand:
+            // the 3DNow! opcode suffix (0x9a, pfsub) and the VEX is4 register
+            // (0x30, xmm3). With every byte of the displacement equal to that
+            // byte, the four bytes one past the field read the same value.
+            (
+                "pfsub mm0, [disp32], 3DNow! suffix",
+                vec![0x0f, 0x0f, 0x05, 0x9a, 0x9a, 0x9a, 0x9a, 0x9a],
+                vec![(3, Displacement)],
+            ),
+            (
+                "vblendvps xmm0, xmm1, [disp32], xmm3, is4",
+                vec![0xc4, 0xe3, 0x71, 0x4a, 0x05, 0x30, 0x30, 0x30, 0x30, 0x30],
+                vec![(5, Displacement)],
+            ),
+        ];
+        for (name, bytes, fields) in cases {
+            let instruction = crate::x86::decode_bytes(&bytes, Va(0x0040_1000))
+                .unwrap_or_else(|error| panic!("{name}: {error:?}"));
+            assert_eq!(usize::from(instruction.len), bytes.len(), "{name}");
+            for offset in 1..instruction.len {
+                let at = usize::from(offset);
+                let read = bytes
+                    .get(at..at + 4)
+                    .map(|four| u32::from_le_bytes(four.try_into().unwrap()));
+                let confirmed = operand_at(&instruction, offset)
+                    .filter(|encoded| Some(encoded.value) == read)
+                    .map(|encoded| encoded.field);
+                let expected = fields
+                    .iter()
+                    .find(|&&(field_offset, _)| field_offset == offset)
+                    .map(|&(_, field)| field);
+                assert_eq!(confirmed, expected, "{name}, offset {offset}");
+            }
+        }
     }
 }

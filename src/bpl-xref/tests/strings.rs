@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+use bpl_xref::analysis::Analysis;
 use bpl_xref::{
     Budget, Error, ExportTable, Limits, PeView, StringReport, TableIssue, TableState,
     flags_command, str_command, string_analysis,
@@ -319,9 +320,9 @@ fn shared_physical_regions_keep_every_rva() {
     ansi_literal(&mut data, 0x1200, b"ABC");
     let mut budget = Budget::default();
     let view = PeView::parse(&data, &mut budget).unwrap();
-    let exports = ExportTable::parse(&view, &mut budget).unwrap();
+    let mut analysis = Analysis::new(&view, &mut budget);
     let mut out = Vec::new();
-    str_command(&mut out, &view, &exports, &["ABC".to_owned()], &mut budget).unwrap();
+    str_command(&mut out, &mut analysis, &["ABC".to_owned()]).unwrap();
     let text = String::from_utf8(out).unwrap();
     assert!(text.contains("'ABC' (cp1252, AnsiString literal) at 0x00401200"));
     assert!(text.contains("'ABC' (cp1252, AnsiString literal) at 0x00402200"));
@@ -358,9 +359,9 @@ fn str_groups_holder_targets_without_relocations() {
     ansi_literal(&mut data, 0x1300, b"DBC");
     let mut budget = Budget::default();
     let view = PeView::parse(&data, &mut budget).unwrap();
-    let exports = ExportTable::parse(&view, &mut budget).unwrap();
+    let mut analysis = Analysis::new(&view, &mut budget);
     let mut out = Vec::new();
-    let report = str_command(&mut out, &view, &exports, &["BC".to_owned()], &mut budget).unwrap();
+    let report = str_command(&mut out, &mut analysis, &["BC".to_owned()]).unwrap();
     assert!(report.matched);
     let text = String::from_utf8(out).unwrap();
     assert!(text.contains("'BC' in 'ABC' at 0x00401200"));
@@ -373,13 +374,14 @@ fn str_and_flags_use_the_shared_literal_catalog() {
     ansi_literal(&mut data, 0x1200, b"ABC");
     let mut budget = Budget::default();
     let view = PeView::parse(&data, &mut budget).unwrap();
-    let exports = ExportTable::parse(&view, &mut budget).unwrap();
+    let mut analysis = Analysis::new(&view, &mut budget);
     let mut out = Vec::new();
-    let report = str_command(&mut out, &view, &exports, &["ABC".to_owned()], &mut budget).unwrap();
+    let report = str_command(&mut out, &mut analysis, &["ABC".to_owned()]).unwrap();
     assert!(report.matched);
     let text = String::from_utf8(out).unwrap();
     assert!(text.contains("'ABC' (cp1252, AnsiString literal) at 0x00401200"));
     assert!(text.contains("no direct references"));
+    drop(analysis);
 
     let mut out = Vec::new();
     let report = flags_command(&mut out, &view, None, &mut budget).unwrap();

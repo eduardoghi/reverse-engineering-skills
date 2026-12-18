@@ -51,10 +51,47 @@ fallback scans code once for the requested targets and caches the result. Comple
 partial, invalid and absent relocation states remain distinct. A partial table only
 indexes validated slots, and an invalid table does not fall back to code scanning.
 
-`str` is structural until the decoder and CFG stages. It reproduces the Python
-no-Capstone path for `describe` and for raw CP1252 and UTF-16LE matches, with a
-precomputed prologue index and the exported-function neighbours. `flags` reproduces the
-Rizin flag names, import thunks, literal sanitization, collision suffixes, range mode and
+`str` runs on one `Analysis` session. It finds the raw CP1252 and UTF-16LE
+matches, the literals and resourcestrings and their references as the Python
+reference does, then asks `Analysis::operand_claims` once for every reference in
+code, with the value its bytes encode, so the claims depend on the set of
+references and never on the order of the needles. Each reference prints two
+kinds of evidence apart. `ref?` instead of `ref` marks a pointer that no exact
+flow confirms as the operand of an instruction, and the reference stays listed.
+The owner line says no more than the owner claim:
+
+| Owner claim | Line |
+| --- | --- |
+| `Exclusive` | `function 0x...`, the line of the Python reference |
+| `Reached` | `reached from 0x..., not proven exclusive` |
+| `Conflict` | `owners disagree (0x... or 0x...)` |
+| `Probable` | `probably in 0x... (partial flow, not verified)`, or a greedy, open or unreliable flow |
+| `NotRecovered` | `nearest prologue 0x..., not checked to reach it`, the line of the Python reference without Capstone |
+| `NotAnalyzed` | `owner not determined (work budget)`, or memory, re-decode budget, flow or batch limit, then the nearest prologue line |
+
+A frame stub that links an owner adds where the stub starts. The nearest
+prologue (`55 8b ec` before the site in its section) and the exports around the
+site are structural, built from the literal catalog, so a query without
+references in code builds neither the code index nor the CFG session.
+
+The lines are paid before the claims are asked. `str` first charges the lines
+as they print without attribution (every reference in code marked `?` and its
+nearest prologue, as the Python reference without Capstone prints it), then a
+bound on the owner line of each reference in code, and the indexes and the session
+get what is left. The bound is the worst owner line with its indented copy and,
+for a reference without a structural line, the vector of its lines. A quota that
+stops the indexes of the Locator leaves every site not analyzed, as one that
+stops the batches does. Printing runs on a budget limited to what was paid, so
+it never runs out after the claims, and a line that cost more than its bound
+would be refused rather than charged to nobody. stderr ends with the owner line of
+`WorkSummary`, an operand line and, when a reference has `?`, a note on the
+mark. A budget that pays the lines but not the owner bound, or a quota that
+stops the query itself, prints the lines without owner lines and with every
+reference in code marked `?`, since no flow confirmed any operand, and says so
+on stderr. A partial attribution exits 0.
+
+`flags` prints no reference lines, as in the Python reference, so it does not
+use the claims. It reproduces the Rizin flag names, import thunks, literal sanitization, collision suffixes, range mode and
 stderr counts. The experimental commands use a bounded memory and work floor so dense
 small packages with large relocation tables still fit, while the absolute caps remain.
 
@@ -84,14 +121,10 @@ confirms an instruction whose operand field at the site encodes the target, and 
 `ptr?` otherwise, such as a matching value inside another instruction or a pointer in data
 that no metadata recognizes, like the self pointer of a VMT. It is never left out. A
 pointer outside code stays plain, with its section line. The Python reference marks no
-pointer. The owner line follows the owner axis, `function 0x...`
-for an exclusive owner, `reached from 0x..., not proven exclusive` when an exact flow
-reaches the site without proven exclusivity, `in the exception frame stub of 0x..., not
-proven exclusive` when only a recognized stub links it, `function 0x... or 0x...
-(candidates disagree)`, `probably 0x... (partial flow, not verified)` and its variants
-for weak flows, the structural `nearest prologue` line when no flow holds the site, and
-`owner not determined (work budget)` when a quota stopped the work. The `prev export`
-and `next export` lines and `in section NAME` are those of `str`.
+pointer. The lines below each site are those of `str`, from the same renderer
+(`commands::Describer`). That is `in section NAME` outside code, and otherwise the owner
+line of the table above, the nearest prologue when no flow names an owner, and the `prev
+export` and `next export` lines.
 
 stderr gets the work summary of the session. The owner and site counts cover every
 site, branches and pointers, and an enumeration that a quota stopped is reported as
@@ -176,7 +209,8 @@ operands, register and memory access, conditional access, flags, segment
 prefixes, absolute and relative targets, stack effects and implicit memory.
 General registers are stored as masks, partial writes retain their 8, 16 or 32
 bit width, and memory operands retain base, index, scale, displacement, size,
-address width and effective segment. Sixteen-bit forms use SI/DI, thirty-two-bit
+address width and effective segment. `fields` keeps the offset and size of the
+displacement and of the first immediate, as the decoder read them. Sixteen-bit forms use SI/DI, thirty-two-bit
 forms use ESI/EDI, and string destinations keep ES while source overrides such
 as FS remain visible. Repeated string accesses keep their element width and
 conditional access, and an implicit memory access equal to an explicit operand
@@ -1226,9 +1260,10 @@ instruction that reads it by construction, so `Analysis::operand_claims` gives
 an `OperandClaim` instead. It is `Confirmed` with the start, length and field
 (`OperandField::Immediate` or `Displacement`) of the instruction of an exact
 flow whose field at the site encodes the target of the query, and no exact
-flow reading the site otherwise. The immediates are the last fields of an
-encoding and the displacement comes right before them, so the field follows
-from the length of the instruction and its immediates. Otherwise it is
+flow reading the site otherwise. The field is the one whose offset and size
+the decoder read (`Instruction::fields`), so a byte after the displacement
+that is not an immediate operand (the 3DNow! suffix, the VEX `is4` register)
+or a displacement shorter than four bytes never moves it. Otherwise it is
 `Unverified` with an `OperandDoubt` (a reading that does not encode the
 target, a conflict, only weak flows, a stub or no coverage), and an operand
 site is never dropped.
@@ -1253,7 +1288,13 @@ not confirm it (`StubCheck`), or no coverage. `NotAnalyzed` and `NotCode` as for
 A quota that refused the address or any of its candidates is kept in
 `AddressClaim::refusal`, whatever the axes say, and the batches stop there.
 Positive evidence that the address already had stays in the claim, with the
-refusal as the gap that kept the rest unproven.
+refusal as the gap that kept the rest unproven. A quota that only weakened the
+flow of an examined candidate (`flow_work`, `single_flow_bytes`, or the greedy
+fallback after the exact resolution ran out of work) is kept apart in
+`AddressClaim::weakened`. That flow counts as any weak flow, and a command
+whose answer must not change with the budget reads the mark. The structural
+limits of a flow (instructions, blocks, edges, span, recovery rounds,
+exception depth) do not depend on the budget and leave no mark.
 
 ### Analysis session
 
@@ -1301,11 +1342,63 @@ the stderr summary of a command never reads an interrupted enumeration as
 complete. It writes the owner line and, for a command that confirms or drops
 scan candidates, the site line.
 
-`calls` runs on one session. The older commands do not use `Analysis`. `str`
-locates the function around a literal through the nearest structural prologue
-and the exports (`DescribeContext`), which needs neither the code index nor the
-classes, and an `Analysis` answer would come from the Locator instead and change
-the output.
+`str` is the first command on the session (see "Reference index, str and
+flags"). The commands that need flows start on it, as `calls` and `case` do.
+
+### case
+
+`case FILE ADDR...` prints the value to target map of each `jmp dword
+[reg*4 + table]`, in the format of the Python reference. One `Analysis` asks
+the claims of the distinct addresses together, then reads them in ascending
+order and fetches the flow of each owner once for all its addresses, so the
+answers depend on the set of addresses and the budget, not on their order.
+
+- An owner that holds the jump with an exact flow gives the table that its
+  flow recognized (`Flow::jump_tables`, with `chain_rva` and `selector`).
+  Only an `Exclusive` owner prints it without a qualifier. A `Reached` owner
+  is not proven exclusive, so another start may reach the jump, possibly
+  past the bound, and the map carries the line
+  `evidence: reached from 0x..., not proven exclusive (...)` with the gap of
+  the claim, which is either evidence against the owner (a stronger start
+  holds it with a weak flow, a competitor is not exhaustive or knows of code
+  there that it does not explore) or a start that was not examined (the
+  search window, an unsettled competitor). A weak owner (partial, greedy, unreliable or with a
+  path left open) gives its table under `evidence: flow is partial`.
+- A table that the flow refuses prints its reason and no target. `NoBound`
+  uses the line of the Python reference. A weak flow proves no refusal
+  either, so its refusal keeps the line `evidence: flow is partial`. Every
+  refused table leaves its targets unfollowed, so the flow that holds it is
+  weak at least by that open path, and the line names it. A selector changed after its bound
+  (`FillChar` and `Move` in the RTL) is refused, where the Python reference
+  prints a map that the jump does not follow.
+- Two owners of the same strength print `owners disagree (0x... or 0x...)`,
+  since the claim does not resolve a conflict and the bytes before the jump
+  cannot see the entry of either flow.
+- Without a recovered flow, straight runs decoded from 1 to 0x40 bytes before the jump give the map only when the
+  nearest run with a bound is not contradicted by another run that decodes the
+  same comparison, and its tables pass the checks of a recognized table. The
+  map is labelled `evidence: unanchored`, and the arithmetic keeps the
+  qualifier of the Python reference.
+- The arithmetic on the selector is read from the block of the comparison.
+  When the comparison starts a block that a step on the selector falls into,
+  it is unknown. When the steps are all `add reg, imm` on a 32-bit selector
+  right after a load of the selector in the same block, the Pascal labels are
+  printed with the slot in parentheses.
+- A target that the flow keeps outside its span is marked `(outside the flow
+  span)`. A mask bound prints the mask and no default.
+
+Each address gets one answer and the exit status stays 0. An address outside
+file-backed code, inside an instruction or table data of a flow, or stopped by
+a quota has its own line. The budget never decides an answer. When a quota
+stopped the work for an address, refused one of its candidates or weakened
+the flow of one (`AddressClaim::weakened`), it is `not analyzed (work
+budget)`, so a smaller quota of any kind only turns answers into that line. A quota leaves every later address `not analyzed
+(work budget)` and writes one summary line on stderr. A malformed address is
+a usage error with exit 2, where the Python reference ends with a traceback.
+A hexadecimal address is always read as an address. A far `jmp` (which Capstone
+names `ljmp`) prints the `no jump at` line of the Python reference unless an
+exact flow starts an instruction there, since nothing else shows that its
+bytes are code.
 
 ### Measurements
 
