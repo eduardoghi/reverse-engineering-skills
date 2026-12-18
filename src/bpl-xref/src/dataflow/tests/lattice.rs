@@ -268,6 +268,14 @@ pub(super) fn catalog() -> Vec<Vec<u8>> {
         vec![0x0f, 0xb1, 0x0b],                // cmpxchg [ebx], ecx
         vec![0x8c, 0xd8],                      // mov eax, ds
         vec![0x0f, 0xa2],                      // cpuid
+        vec![0x66, 0x0f, 0x6e, 0xc4],          // movd xmm0, esp
+        vec![0x66, 0x0f, 0x7e, 0xc2],          // movd edx, xmm0
+        vec![0x0f, 0x7e, 0xc0],                // movd eax, mm0
+        vec![0x0f, 0x20, 0xc0],                // mov eax, cr0
+        vec![0xd3, 0xe8],                      // shr eax, cl
+        vec![0xd3, 0xf8],                      // sar eax, cl
+        vec![0x66, 0xd3, 0xe0],                // shl ax, cl
+        vec![0xd2, 0xe4],                      // shl ah, cl
     ];
     // Every register as the operand of the main forms.
     for reg in 0..8u8 {
@@ -686,4 +694,119 @@ fn calls_destroy_keep_and_mark_hypotheses() {
     }
     // Preservation adds its hypothesis and nothing else.
     assert!(Preservation::BodyProven.hypotheses().is_empty());
+}
+
+/// Values for the dependency test, without hypotheses, a few of each kind
+/// and the counts that decide shortcuts.
+fn plain(random: &mut u64) -> Value {
+    match xorshift(random) % 5 {
+        0 => Value::constant(0),
+        1 => Value::constant(1),
+        2 => Value::entry(ESP, -4 * (xorshift(random) % 4) as i32),
+        _ => {
+            let value = sample::value(random);
+            Value::new(value.kind(), HypothesisSet::EMPTY)
+        }
+    }
+}
+
+/// When the abstract value that one register holds before an instruction
+/// changes the abstract result in another, the result depends on it, and
+/// with that register marked by a hypothesis the result must list it, in
+/// both states. Every form of the catalog, with every summary, from random
+/// states, every register against every other.
+#[test]
+fn every_operand_that_decides_a_result_lists_its_hypothesis() {
+    let summaries = summaries();
+    let mark = HypothesisSet::of(Hypothesis::AbiBodyUnderAbi);
+    let mut random = 0x0123_4567_89ab_cdef;
+    let mut dependencies = 0u64;
+    for bytes in catalog() {
+        let instruction = decode_bytes(&bytes, Va(0x40_1000)).expect("valid instruction");
+        for summary in 0..=summaries.len() as u32 {
+            let op = transfer::lower(&instruction, || summary);
+            for _ in 0..40 {
+                let mut base = State::entry();
+                for reg in 0..GPRS {
+                    base.regs[reg] = plain(&mut random);
+                }
+                for reg in 0..GPRS as u8 {
+                    let mut other = base;
+                    other.regs[usize::from(reg)] = plain(&mut random);
+                    let (mut a, mut b) = (base, other);
+                    transfer::apply(&mut a, &op, &summaries);
+                    transfer::apply(&mut b, &op, &summaries);
+                    let mut marked = [base, other];
+                    for state in &mut marked {
+                        state.regs[usize::from(reg)] = state.reg(reg).assuming(mark);
+                        transfer::apply(state, &op, &summaries);
+                    }
+                    for out in 0..GPRS as u8 {
+                        if a.reg(out).kind() == b.reg(out).kind() {
+                            continue;
+                        }
+                        dependencies += 1;
+                        for state in &marked {
+                            assert!(
+                                state
+                                    .reg(out)
+                                    .hypotheses()
+                                    .contains(Hypothesis::AbiBodyUnderAbi),
+                                "{bytes:02x?} {op:?}: register {out} depends on {reg} \
+                                 ({:?} against {:?}) and lists {:?}",
+                                base.reg(reg),
+                                other.reg(reg),
+                                state.reg(out)
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(dependencies > 100_000, "{dependencies}");
+}
+
+/// A shift by a count of zero keeps the value, which then depends on the
+/// count being zero.
+#[test]
+fn a_shift_by_zero_lists_the_hypotheses_of_its_count() {
+    let assumed = HypothesisSet::of(Hypothesis::AbiAssumed);
+    let start = state(&[
+        (EAX, Value::constant(5)),
+        (ECX, Value::new(Kind::Const(0), assumed)),
+    ]);
+    for bytes in [
+        &[0xd3u8, 0xe0][..],
+        &[0xd3, 0xe8],
+        &[0xd2, 0xe4],
+        &[0x66, 0xd3, 0xe0],
+    ] {
+        let out = run(&[bytes], start);
+        assert_eq!(
+            out.reg(EAX),
+            Value::new(Kind::Const(5), assumed),
+            "{bytes:02x?}"
+        );
+    }
+}
+
+/// A value that passes through a register outside the general ones may be
+/// a frame address.
+#[test]
+fn registers_outside_the_general_ones_give_any_value() {
+    // movd xmm0, esp; movd edx, xmm0
+    let out = run(
+        &[&[0x66, 0x0f, 0x6e, 0xc4], &[0x66, 0x0f, 0x7e, 0xc2]],
+        State::entry(),
+    );
+    assert_eq!(out.reg(EDX).kind(), Kind::TopF);
+    for bytes in [
+        &[0x0f, 0x7e, 0xc0][..], // movd eax, mm0
+        &[0x8c, 0xd8],           // mov eax, ds
+        &[0x0f, 0x20, 0xc0],     // mov eax, cr0
+    ] {
+        let out = run(&[bytes], State::entry());
+        assert_eq!(out.reg(EAX).kind(), Kind::TopF, "{bytes:02x?}");
+    }
 }

@@ -13,7 +13,11 @@
 //! - Every operation not modeled exactly whose operand may be a frame address
 //!   gives `TopF`, never `Bits` nor `Top`.
 //! - Every load from memory gives `TopF`, since memory may hold a frame
-//!   address (a pushed and popped `esp`, a stored `lea`).
+//!   address (a pushed and popped `esp`, a stored `lea`). So does every read
+//!   of a register outside the general registers (XMM, MMX, x87, segment,
+//!   control), which the domain does not follow.
+//! - A shortcut that keeps or fixes a value because of what an operand holds
+//!   (a shift by zero) still unites the hypotheses of that operand.
 //! - A conditional write joins the old value with the new one.
 //! - A partial write keeps the knowledge of the bits it does not write. An
 //!   implicit write of 8 or 16 bits, whose exact register the access mask
@@ -69,14 +73,16 @@ pub(crate) enum UnOp {
 pub(crate) enum Op {
     /// Registers written from the accesses of the decoder. `writes` are the
     /// full writes, `partial` the writes of 8 or 16 bits, `conditional` the
-    /// writes that may not happen. `incomplete` when the decoder could not
+    /// writes that may not happen. `untracked` when the instruction reads
+    /// memory or a register outside the general registers, so a written
+    /// value may be a frame address. `incomplete` when the decoder could not
     /// list every access, which destroys every register.
     Generic {
         reads: u8,
         writes: u8,
         partial: u8,
         conditional: u8,
-        loads: bool,
+        untracked: bool,
         incomplete: bool,
     },
     Move {
@@ -229,6 +235,12 @@ fn generic(instruction: &Instruction) -> Op {
         .implicit_memory()
         .iter()
         .any(|memory| reads(memory.access));
+    let other_read = access.other().iter().any(|other| reads(other.access))
+        || access.read_segments.0 != 0
+        || instruction.operands().iter().any(|operand| {
+            matches!(operand.kind, OperandKind::Register(register) if gpr(register).is_none())
+                && reads(operand.access)
+        });
     let writes = access.write_gpr.0 as u8;
     let full = access.write_gpr32.0 as u8;
     Op::Generic {
@@ -236,7 +248,7 @@ fn generic(instruction: &Instruction) -> Op {
         writes: writes & full,
         partial: writes & !full,
         conditional: access.conditional_write_gpr.0 as u8,
-        loads: explicit_load || implicit_load,
+        untracked: explicit_load || implicit_load || other_read,
         incomplete: !access.is_complete(),
     }
 }
@@ -454,7 +466,7 @@ pub(crate) fn apply(state: &mut State, op: &Op, summaries: &[CallSummary]) {
             writes,
             partial,
             conditional,
-            loads,
+            untracked,
             incomplete,
         } => generic_apply(
             state,
@@ -462,7 +474,7 @@ pub(crate) fn apply(state: &mut State, op: &Op, summaries: &[CallSummary]) {
             writes,
             partial,
             conditional,
-            loads,
+            untracked,
             incomplete,
         ),
         Op::Move { dst, src } => {
@@ -623,7 +635,12 @@ fn shift(state: &mut State, op: ShiftOp, dst: View, count: Src) {
         _ => None,
     };
     let kind = match amount {
-        Some(0) => return,
+        // The value stays, and now depends on the count being zero.
+        Some(0) => {
+            let kept = state.reg(dst.reg);
+            state.regs[usize::from(dst.reg)] = kept.assuming(count_value.hypotheses());
+            return;
+        }
         Some(amount) => {
             let operand = match (op, dst.part) {
                 // An arithmetic shift of a field shifts its own sign in.
@@ -645,7 +662,7 @@ fn generic_apply(
     writes: u8,
     partial: u8,
     conditional: u8,
-    loads: bool,
+    untracked: bool,
     incomplete: bool,
 ) {
     if incomplete {
@@ -654,7 +671,7 @@ fn generic_apply(
         return;
     }
     let hypotheses = union_of(state, reads);
-    let frame = loads
+    let frame = untracked
         || (0..GPRS as u8)
             .filter(|reg| reads & (1 << reg) != 0)
             .any(|reg| state.reg(reg).may_be_frame());
