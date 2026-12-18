@@ -473,6 +473,24 @@ fn the_count_a_body_removes_settles_the_reading_of_self() {
     );
 }
 
+// Only `ynp` is measured. A const method pointer keeps the two dwords, and a pointer before `y`
+// or a second pointer after it is not read.
+#[test]
+fn only_the_measured_pointer_forms_of_a_method_pointer_are_read() {
+    let s = sig(b"@Unit@Fn$qqrxynpqqrp14System@TObject$v");
+    assert_eq!(s.completeness(), SigCompleteness::Complete);
+    assert_eq!(s.stack(), StackKnowledge::Exact(2));
+    for name in [
+        &b"@Unit@Fn$qqrpynpqqrp14System@TObject$v"[..],
+        b"@Unit@Fn$qqrppynpqqrp14System@TObject$v",
+        b"@Unit@Fn$qqrynppqqrp14System@TObject$v",
+    ] {
+        let s = sig(name);
+        assert_eq!(s.completeness(), SigCompleteness::Malformed, "{name:?}");
+        assert_eq!(s.stack(), StackKnowledge::Unknown);
+    }
+}
+
 #[test]
 fn mixed_conventions() {
     let s = sig(b"@Unit@TFoo@Bar$qqsi");

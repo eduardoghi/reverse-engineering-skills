@@ -364,8 +364,10 @@ its parameters for the Delphi 32-bit conventions. No command uses it yet. It fol
 of Agner Fog's calling conventions manual (section 8.2) plus the forms measured in Delphi 5
 packages (`y` method pointers, `z`, procedural `q...$`, `a<N>$` arrays, `t<n>` repeats and
 `%...%` templates). A method pointer is two stack dwords even when written `ynp`, as the
-`ret N` of those routines shows, and one pointer only by reference (`r`). The name never codes the return type, so the signature has no result
-location, and the constructor is the only routine said to return its object in EAX.
+`ret N` of those routines shows, and one pointer only by reference (`r`). Other pointers
+around `y` were not measured and make the name malformed. The name never codes the return
+type, so the signature has no result location, and the constructor is the only routine
+said to return its object in EAX.
 
 Register parameters take EAX, EDX and ECX after Self and the constructor or destructor flag in
 DL. A location that depends on what the name does not say is `Loc::Unknown`. That covers named

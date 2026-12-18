@@ -260,10 +260,19 @@ impl Parser<'_, '_> {
         }
         self.budget.work(1)?;
         let mut mods = 0u8;
+        // pointers before and after `y`, which the bits of `Mods` cannot count
+        let (mut outer_pointers, mut inner_pointers) = (0u8, 0u8);
         let byte = loop {
             let Some(byte) = self.peek(0) else {
                 return Err(Fail::End);
             };
+            if byte == b'p' {
+                if mods & Mods::CLOSURE == 0 {
+                    outer_pointers = outer_pointers.saturating_add(1);
+                } else {
+                    inner_pointers = inner_pointers.saturating_add(1);
+                }
+            }
             let bit = match byte {
                 b'p' => Mods::POINTER,
                 b'r' => Mods::REFERENCE,
@@ -280,6 +289,11 @@ impl Parser<'_, '_> {
         };
         // `y` marks a method pointer, so only a procedural type may follow it
         if mods & Mods::CLOSURE != 0 && byte != b'q' {
+            return Err(Fail::Invalid);
+        }
+        // only `ynp`, with one pointer after `y` and none before it, is measured, so a pointer
+        // to a method pointer or a repeated pointer is not read
+        if mods & Mods::CLOSURE != 0 && (outer_pointers > 0 || inner_pointers > 1) {
             return Err(Fail::Invalid);
         }
         let ty = match byte {
