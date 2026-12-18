@@ -969,6 +969,21 @@ fn a_truncated_or_malformed_name_gives_no_count() {
             list[0].name
         );
         assert_eq!(list[0].fields, Fields::CONSERVATIVE);
+
+        // the same name exported at a local callee whose body proves no count
+        let mut pe = Pe::new();
+        pe.export(name, CALLEE);
+        let effect = one(
+            &mut pe,
+            CALLEE,
+            &[0x85, 0xc0, 0x74, 0x01, 0xc3, 0xc2, 0x04, 0x00],
+        );
+        assert!(
+            matches!(effect.name, NameInfo::Signature { completeness: c, .. } if c == completeness),
+            "{:?}",
+            effect.name
+        );
+        assert_eq!(effect.fields.stack.value, StackDelta::Unknown);
     }
 }
 
