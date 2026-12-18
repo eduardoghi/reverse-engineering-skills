@@ -145,6 +145,14 @@ impl FlowCache {
     }
 
     /// Removes the fact at `position` with its flow.
+    /// The retained bytes of the solution kept with the entry at `position`.
+    fn fact_bytes_at(&self, position: usize) -> u64 {
+        self.facts
+            .get(position)
+            .and_then(Option::as_ref)
+            .map_or(0, Solution::retained_bytes)
+    }
+
     fn remove_fact(&mut self, position: usize) -> Option<Option<Solution>> {
         if self.facts.len() <= position {
             return None;
@@ -447,11 +455,14 @@ impl FlowCache {
         let limit = budget.limits.cache_live_bytes;
         let mut retained = budget.retained_bytes();
         let mut victims = 0;
-        for flow in &self.entries {
+        for (position, flow) in self.entries.iter().enumerate() {
             if retained.saturating_add(needed) <= limit {
                 break;
             }
-            retained = retained.saturating_sub(flow.live_bytes);
+            // An evicted entry also releases the solution kept with it.
+            retained = retained
+                .saturating_sub(flow.live_bytes)
+                .saturating_sub(self.fact_bytes_at(position));
             victims += 1;
         }
         if retained.saturating_add(needed) > limit
