@@ -37,8 +37,7 @@ pub enum SigCompleteness {
     Complete,
     /// The name has the length of the names the linker cut (`TRUNCATION_FLOOR` bytes or more)
     /// and is not RTTI. Parameters may be missing or altered, so none has a location and the
-    /// stack is unknown unless the convention alone fixes it. A shorter name that ends inside a
-    /// token is `Malformed`.
+    /// stack is unknown. A shorter name that ends inside a token is `Malformed`.
     Truncated,
     /// The bytes do not follow the Borland grammar, including names without the leading `@`.
     Malformed,
@@ -54,8 +53,9 @@ pub enum SelfKind {
     None,
     /// EAX holds the object instance.
     Instance,
-    /// EAX holds a class reference that the name lists as its first parameter. The name alone
-    /// never decides this reading, another source has to.
+    /// EAX holds a class reference that the name lists as its first parameter. `signature` never
+    /// gives it, since a class method and an instance method taking a `TClass` decorate alike
+    /// (`Ambiguous`). It is the reading another source, such as the callee body, may settle.
     MetaclassFirstParam,
     /// More than one role fits. A member whose first parameter is a metaclass is either a class
     /// method (EAX is that parameter) or an instance method that takes a class (EAX is Self).

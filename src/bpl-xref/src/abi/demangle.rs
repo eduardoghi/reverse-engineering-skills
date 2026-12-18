@@ -94,7 +94,12 @@ pub(super) fn decode(name: &[u8], budget: &mut Budget) -> Result<Decoded, Stop> 
         }
     }
     let Some(dollar) = dollar else {
-        out.grammar = Grammar::NoMarker;
+        // a template still open at the end breaks the grammar, a name without `$` is data
+        out.grammar = if template {
+            Grammar::Invalid
+        } else {
+            Grammar::NoMarker
+        };
         return Ok(out);
     };
     out.components = components;
@@ -193,22 +198,22 @@ impl Parser<'_, '_> {
             Some(_) => return Err(Fail::Invalid),
         }
         // a cut right after `q` may have taken the convention letters
-        match self.peek(0) {
+        let conv = match self.peek(0) {
             None => return Err(Fail::End),
             Some(b'q') => {
                 let Some(letter) = self.peek(1) else {
                     return Err(Fail::End);
                 };
-                out.conv = match letter {
+                self.pos += 2;
+                match letter {
                     b'r' => Some(CallConv::Register),
                     b's' => Some(CallConv::Stdcall),
                     _ => None,
-                };
-                self.pos += 2;
+                }
             }
-            Some(_) => out.conv = Some(CallConv::Cdecl),
-        }
-        match self.peek(0) {
+            Some(_) => Some(CallConv::Cdecl),
+        };
+        let result = match self.peek(0) {
             // a list needs at least `v`
             None => Err(Fail::End),
             Some(b'v') if self.peek(1).is_none() => {
@@ -216,7 +221,12 @@ impl Parser<'_, '_> {
                 Ok(())
             }
             Some(_) => self.list(0, true).map(|_| ()),
+        };
+        // the convention letters count only when a valid list follows them
+        if result.is_ok() || self.top_done > 0 {
+            out.conv = conv;
         }
+        result
     }
 
     /// Reads a list up to the end of the name, or up to the `$` that closes a procedural type.
@@ -233,7 +243,7 @@ impl Parser<'_, '_> {
             if self.params.len() - base >= MAX_PARAMS {
                 return Err(Fail::Bound);
             }
-            let param = self.one(depth, base)?;
+            let param = self.one(depth, base, false)?;
             self.budget.push(&mut self.params, param)?;
             if top {
                 self.top_done = self.params.len();
@@ -242,8 +252,9 @@ impl Parser<'_, '_> {
         Ok(base)
     }
 
-    /// Reads one type. `scope` is where the list that `t<n>` refers to starts.
-    fn one(&mut self, depth: u32, scope: usize) -> Result<Param, Fail> {
+    /// Reads one type. `scope` is where the list that `t<n>` refers to starts, and `result` says
+    /// the type is the result of a procedural type, the only place a bare `v` may stand.
+    fn one(&mut self, depth: u32, scope: usize, result: bool) -> Result<Param, Fail> {
         if depth > MAX_DEPTH {
             return Err(Fail::Bound);
         }
@@ -267,6 +278,10 @@ impl Parser<'_, '_> {
             mods |= bit;
             self.pos += 1;
         };
+        // `y` marks a method pointer, so only a procedural type may follow it
+        if mods & Mods::CLOSURE != 0 && byte != b'q' {
+            return Err(Fail::Invalid);
+        }
         let ty = match byte {
             b'0'..=b'9' => self.named()?,
             b't' => {
@@ -310,8 +325,8 @@ impl Parser<'_, '_> {
                     Some(b'$') => self.pos += 1,
                     Some(_) => return Err(Fail::Invalid),
                 }
-                let element = self.one(depth + 1, scope)?;
-                mods |= element.mods.0;
+                // the array keeps only its own modifiers, a pointer element is not a pointer array
+                self.one(depth + 1, scope, false)?;
                 Ty::Array { len }
             }
             b'q' => {
@@ -331,11 +346,15 @@ impl Parser<'_, '_> {
                 // `list` stops only at `$` here
                 self.pos += 1;
                 let count = self.params.len() - inner;
-                self.one(depth + 1, inner)?;
+                self.one(depth + 1, inner, true)?;
                 self.params.truncate(inner);
                 Ty::Proc {
                     params: count as u16,
                 }
+            }
+            // `v` alone is an empty list, and a void parameter needs a pointer or reference
+            b'v' if !result && mods & (Mods::POINTER | Mods::REFERENCE) == 0 => {
+                return Err(Fail::Invalid);
             }
             b'v' => {
                 self.pos += 1;
@@ -359,6 +378,10 @@ impl Parser<'_, '_> {
     }
 
     fn named(&mut self) -> Result<Ty, Fail> {
+        // no name is empty, and no length has a leading zero
+        if self.peek(0) == Some(b'0') {
+            return Err(Fail::Invalid);
+        }
         let digits = self.pos;
         let mut len = 0usize;
         while let Some(digit @ b'0'..=b'9') = self.peek(0) {

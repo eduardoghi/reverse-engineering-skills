@@ -124,7 +124,9 @@ pub fn signature(name: &[u8], budget: &mut Budget) -> Result<Signature, Stop> {
                 [Loc::Unknown; MAX_PARAMS],
                 stdcall_stack(classes, lead, complete),
             ),
-            Some(CallConv::Cdecl) => ([Loc::Unknown; MAX_PARAMS], StackKnowledge::Exact(0)),
+            Some(CallConv::Cdecl) if complete => {
+                ([Loc::Unknown; MAX_PARAMS], StackKnowledge::Exact(0))
+            }
             _ => ([Loc::Unknown; MAX_PARAMS], StackKnowledge::Unknown),
         };
         merged = Some(match merged {
@@ -185,6 +187,10 @@ fn register_layout(
     complete: bool,
 ) -> ([Loc; MAX_PARAMS], StackKnowledge) {
     let mut locs = [Loc::Unknown; MAX_PARAMS];
+    if !complete {
+        // a name of the length of a cut may have altered parameters, not only lost some
+        return (locs, StackKnowledge::Unknown);
+    }
     let mut sizes = [0u8; MAX_PARAMS];
     let mut registers = usize::from(lead);
     for (index, class) in classes.iter().enumerate() {
@@ -198,10 +204,6 @@ fn register_layout(
             // whether it takes a register is not known, so neither is anything after it
             Class::Unknown => return (locs, StackKnowledge::Unknown),
         }
-    }
-    if !complete {
-        // a name of the length of a cut may have altered parameters, not only lost some
-        return ([Loc::Unknown; MAX_PARAMS], StackKnowledge::Unknown);
     }
     let total: u16 = sizes[..classes.len()].iter().map(|&n| u16::from(n)).sum();
     if hidden && registers == ORDER.len() {
