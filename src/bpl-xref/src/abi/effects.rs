@@ -19,10 +19,12 @@
 //!   `AbiAssumed`.
 //! - flow. `NoReturn` only from the body (`body::BodyFacts::no_return`). Nothing here proves
 //!   that a call returns, so `Returns` is never given.
-//! - registers. EBX, ESI, EDI or EBP that the body or the table shows written without any
-//!   instruction that may restore them is destroyed. Otherwise a table row that measured it
-//!   kept gives `Preservation::Measured`, and the rest is `Assumed`. Preservation proven by the
-//!   body needs stack positions and is not given here.
+//! - registers. EBX, ESI, EDI or EBP that the body or the table shows written while the routine
+//!   cannot give its entry value back (`body::BodyFacts::unrestored`) is destroyed. Otherwise a
+//!   table row that measured it kept gives `Preservation::Measured`, unless the body and the
+//!   row disagree on the stack, which shows the flow in the image is not the measured one. The
+//!   rest is `Assumed`. Preservation proven by the body needs stack positions and is not given
+//!   here.
 //! - result. Always EAX. No source states that a routine has no result.
 //!
 //! The work of a callee (its flow, the reading of its body, its name, the bytes of a table row)
@@ -385,7 +387,11 @@ pub fn combine(
         conflicts |= Conflicts::BODY_REGISTERS;
     }
     let table_unrestored = table.map_or(0, |row| row.unrestored);
-    let kept = table.map_or(0, |row| row.kept);
+    // a body that disagrees with the row on the stack is not the routine the row measured
+    let kept = match table {
+        Some(row) if conflicts & Conflicts::TABLE_BODY == 0 => row.kept,
+        _ => 0,
+    };
     let mut clobber_source = EffectEvidence::AbiAssumed;
     for (at, field) in fields.preserved.iter_mut().enumerate() {
         let bit = 1u8 << at;

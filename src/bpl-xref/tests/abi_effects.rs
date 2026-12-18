@@ -239,6 +239,7 @@ fn every_combination_keeps_the_volatile_registers_and_the_hypotheses_of_its_stac
                     }
                     if fields.preserved[at].value == Some(Preservation::Measured) {
                         assert!(row.is_some_and(|row| row.kept & (1 << at) != 0));
+                        assert!(!conflicts.has(Conflicts::TABLE_BODY));
                     }
                 }
                 let expected = match (summary.stack, fields.stack.source) {
@@ -371,6 +372,27 @@ fn proofs_that_disagree_leave_the_stack_unknown() {
     let (fields, conflicts) = combine(Some(row), Some(&facts(Some(4))), None);
     assert_eq!(fields.stack.value, StackDelta::Unknown);
     assert!(conflicts.has(Conflicts::TABLE_BODY));
+    // a body that is not the measured routine takes the measured preservation away too
+    let kept = rtl_table::ROWS
+        .iter()
+        .find(|row| row.kept != 0 && row.pops.is_some())
+        .unwrap();
+    let other = facts(kept.pops.map(|pops| pops + 4));
+    let (fields, conflicts) = combine(Some(kept), Some(&other), None);
+    assert!(conflicts.has(Conflicts::TABLE_BODY));
+    assert!(
+        fields
+            .preserved
+            .iter()
+            .all(|field| field.value == Some(Preservation::Assumed))
+    );
+    let (fields, _) = combine(Some(kept), Some(&facts(kept.pops)), None);
+    assert!(
+        fields
+            .preserved
+            .iter()
+            .any(|field| field.value == Some(Preservation::Measured))
+    );
     // the table overrules the name
     let (fields, conflicts) = combine(Some(row), None, Some(StackKnowledge::Exact(0)));
     assert_eq!(fields.stack.value, pops(12));
