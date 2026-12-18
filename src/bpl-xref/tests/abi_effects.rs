@@ -241,6 +241,7 @@ fn every_combination_keeps_the_volatile_registers_and_the_hypotheses_of_its_stac
                     if fields.preserved[at].value == Some(Preservation::Measured) {
                         assert!(row.is_some_and(|row| row.kept & (1 << at) != 0));
                         assert!(!conflicts.has(Conflicts::TABLE_BODY));
+                        assert!(!conflicts.has(Conflicts::BODY_RETURNS));
                     }
                 }
                 let expected = match (summary.stack, fields.stack.source) {
@@ -397,6 +398,15 @@ fn proofs_that_disagree_leave_the_stack_unknown() {
     );
     assert_eq!(summary.preserved.len(), 4);
     assert_eq!(summary.stack_hypotheses, HypothesisSet::EMPTY);
+    // and so does a body whose returns disagree
+    let (fields, conflicts) = combine(Some(kept), Some(&disagree), None);
+    assert!(conflicts.has(Conflicts::BODY_RETURNS));
+    assert!(
+        fields
+            .preserved
+            .iter()
+            .all(|field| field.value == Some(Preservation::Assumed))
+    );
     let (fields, _) = combine(Some(kept), Some(&facts(kept.pops)), None);
     assert!(
         fields

@@ -414,7 +414,7 @@ and may not return.
   from the table carries `RtlMeasured`, from the name `AbiAssumed`, from the body nothing.
   `Returns` is never given, and the result is always EAX, since no source shows a routine
   without one. The table gives `Measured` preservation unless the body disagrees with it on
-  the stack, and the rest stays `Assumed`. The count the body removes also settles the
+  the stack or its returns disagree, and the rest stays `Assumed`. The count the body removes also settles the
   reading of Self of a member whose first parameter is a metaclass (`abi::settle_self`).
 
 `EffectCache::prepare` does the work of the callees before the dataflow asks, since

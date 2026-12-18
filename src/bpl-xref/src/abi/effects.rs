@@ -22,7 +22,8 @@
 //! - registers. EBX, ESI, EDI or EBP that the body or the table shows written while the routine
 //!   cannot give its entry value back (`body::BodyFacts::unrestored`) is destroyed. Otherwise a
 //!   table row that measured it kept gives `Preservation::Measured`, unless the body and the
-//!   row disagree on the stack, which shows the flow in the image is not the measured one. The
+//!   row disagree on the stack or the returns of the body disagree, which shows the flow in the
+//!   image is not the measured one. The
 //!   rest is `Assumed`. Preservation proven by the body needs stack positions and is not given
 //!   here.
 //! - result. Always EAX. No source states that a routine has no result.
@@ -390,9 +391,10 @@ pub fn combine(
         conflicts |= Conflicts::BODY_REGISTERS;
     }
     let table_unrestored = table.map_or(0, |row| row.unrestored);
-    // a body that disagrees with the row on the stack is not the routine the row measured
+    // a body that disagrees with the row on the stack, or whose returns disagree, is not the
+    // routine the row measured
     let kept = match table {
-        Some(row) if conflicts & Conflicts::TABLE_BODY == 0 => row.kept,
+        Some(row) if conflicts & (Conflicts::TABLE_BODY | Conflicts::BODY_RETURNS) == 0 => row.kept,
         _ => 0,
     };
     let mut clobber_source = EffectEvidence::AbiAssumed;
