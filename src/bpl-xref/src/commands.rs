@@ -4,6 +4,12 @@ use std::mem::size_of;
 
 use memchr::{memchr_iter, memmem};
 
+mod describe;
+
+pub use self::describe::ReferenceSummary;
+pub(crate) use self::describe::{Describer, write_detail};
+use self::describe::{Plan, Reference};
+use crate::analysis::{Analysis, AnalysisError};
 use crate::dfm::{json_form, list_line, read_forms, safe_text, text_lines};
 use crate::events::EventResolver;
 use crate::rtti::{
@@ -11,13 +17,12 @@ use crate::rtti::{
     identifier, imported_class, method_target,
 };
 use crate::strings::{
-    CatalogLiteral, StringCatalog, all_literals, budgeted_sort, catalog, export_name,
+    CatalogLiteral, StringCatalog, all_literals, budgeted_sort, export_name,
     for_each_section_bytes, in_code, literal_catalog_at, pchar_catalog_at, repr_with_budget,
     safe_bytes,
 };
 use crate::symbols::{
-    ExportKind, ExportTable, ImportTable, ImportTarget, Relocations, TableIssue, TableState,
-    TableStatus, classify_export_name,
+    ExportTable, ImportTable, ImportTarget, Relocations, TableIssue, TableState, TableStatus,
 };
 use crate::xref::ReferenceIndex;
 use crate::{Budget, Error, FileOffset, PeView, Result, Rva, Va};
@@ -30,6 +35,8 @@ pub struct CommandReport {
     pub relocation_issues: Vec<(TableIssue, u64)>,
     pub exports: TableState,
     pub export_issues: Vec<(TableIssue, u64)>,
+    /// Attribution of the references in code, `None` when there is none.
+    pub references: Option<ReferenceSummary>,
 }
 
 pub struct VmtOptions {
@@ -209,14 +216,56 @@ struct ResourcePlan<'a> {
 
 pub fn run_str<W: Write>(
     out: &mut W,
+    analysis: &mut Analysis<'_, '_>,
+    needles: &[String],
+) -> std::result::Result<CommandReport, AnalysisError> {
+    let image = analysis.image();
+    let mut plan = Plan::default();
+    let (any_match, tables) = {
+        let (catalog, index, budget) = analysis.literals_and_references()?;
+        let any_match = plan_str(&mut plan, image, catalog, index, needles, budget)?;
+        let tables = (
+            catalog.resource_state,
+            catalog.resource_issues.clone(),
+            catalog.relocation_state,
+            catalog.relocation_issues.clone(),
+        );
+        (any_match, tables)
+    };
+    let mut prepaid = {
+        let (catalog, _, budget) = analysis.literals_and_references()?;
+        describe::prepay(image, catalog, &plan, budget)?
+    };
+    let claimed = describe::claim(analysis, &plan, &prepaid)?;
+    {
+        let (catalog, _, _) = analysis.literals_and_references()?;
+        describe::render(out, image, catalog, &plan, &claimed, &mut prepaid)?;
+    }
+    let exports = analysis.exports()?;
+    let export_issues = exports.status().issues().collect::<Vec<_>>();
+    let (resources, resource_issues, relocations, relocation_issues) = tables;
+    Ok(CommandReport {
+        matched: any_match,
+        resources,
+        resource_issues,
+        relocations,
+        relocation_issues,
+        exports: exports.status().state(),
+        export_issues,
+        references: claimed.summary,
+    })
+}
+
+/// What `str` prints for `needles`, with the references of each match left
+/// for the claims. Whether anything matched.
+fn plan_str(
+    plan: &mut Plan,
     image: &PeView<'_>,
-    exports: &ExportTable<'_>,
+    catalog: &StringCatalog<'_>,
+    index: &mut ReferenceIndex,
     needles: &[String],
     budget: &mut Budget,
-) -> Result<CommandReport> {
-    let catalog = catalog(image, exports, budget)?;
-    let context = DescribeContext::new(image, &catalog, budget)?;
-    let mut index = ReferenceIndex::build(image, budget)?;
+) -> Result<bool> {
     let mut any_match = false;
     for needle in needles {
         let needle_repr = repr_with_budget(needle, budget)?;
@@ -272,7 +321,7 @@ pub fn run_str<W: Write>(
                 for_each_overlap(image.data(), &pattern, budget, &mut callback)?;
             }
         }
-        let (resource_matches, wanted) = resource_plan(&catalog, needle, budget)?;
+        let (resource_matches, wanted) = resource_plan(catalog, needle, budget)?;
         any_match |= !raw_matches.is_empty() || !holders.is_empty() || !resource_matches.is_empty();
         let mut targets = Vec::new();
         for raw in &raw_matches {
@@ -311,7 +360,7 @@ pub fn run_str<W: Write>(
                     raw.va.0
                 )
             })?;
-            write_line(out, budget, &line)?;
+            plan.line(budget, line)?;
             let mut raw_targets = Vec::new();
             budget.push(&mut raw_targets, raw.va)?;
             if raw.kind == Some("ShortString")
@@ -321,18 +370,18 @@ pub fn run_str<W: Write>(
                 let line = budgeted_format(budget, 48, || {
                     format!("    length byte at 0x{length_va:08x}")
                 })?;
-                write_line(out, budget, &line)?;
+                plan.line(budget, line)?;
             }
-            let refs = index.references_with_kind(image, &raw_targets, budget)?;
+            let refs = index.references(image, &raw_targets, budget)?;
             if refs.is_empty() {
-                write_line(out, budget, "    no direct references")?;
+                plan.line(budget, "    no direct references".to_owned())?;
             } else {
-                print_ref_sites(out, budget, image, &context, refs.iter().copied())?;
-                if refs.iter().any(|(is_ref, _)| !is_ref) {
-                    write_line(
-                        out,
+                plan.references(budget, references(image, refs.iter().copied()))?;
+                if refs.iter().any(|&(site, _)| !in_code(image, site)) {
+                    plan.line(
                         budget,
-                        "    (run `bpl-xref calls` on a ptr address to find the code that reads it)",
+                        "    (run `bpl-xref calls` on a ptr address to find the code that reads it)"
+                            .to_owned(),
                     )?;
                 }
             }
@@ -346,32 +395,36 @@ pub fn run_str<W: Write>(
             let line = budgeted_format(budget, capacity, || {
                 format!("{needle_repr} in {text} at 0x{:08x}", holder.va.0)
             })?;
-            write_line(out, budget, &line)?;
+            plan.line(budget, line)?;
             let targets = [holder.va];
-            let refs = index.references_with_kind(image, &targets, budget)?;
+            let refs = index.references(image, &targets, budget)?;
             if refs.is_empty() {
-                write_line(out, budget, "    no direct references")?;
+                plan.line(budget, "    no direct references".to_owned())?;
             } else {
-                print_ref_sites(out, budget, image, &context, refs.iter().copied())?;
+                plan.references(budget, references(image, refs.iter().copied()))?;
             }
         }
-        let plan = ResourcePlan {
+        let resources = ResourcePlan {
             needle,
             needle_repr: &needle_repr,
             matches: resource_matches,
             wanted,
         };
-        print_resstrings(out, image, &catalog, &mut index, &context, plan, budget)?;
+        plan_resstrings(plan, image, catalog, index, resources, budget)?;
     }
-    let export_issues = exports.status().issues().collect::<Vec<_>>();
-    Ok(CommandReport {
-        matched: any_match,
-        resources: catalog.resource_state,
-        resource_issues: catalog.resource_issues,
-        relocations: catalog.relocation_state,
-        relocation_issues: catalog.relocation_issues,
-        exports: exports.status().state(),
-        export_issues,
+    Ok(any_match)
+}
+
+/// The references of `(site, target)` pairs, `ref` in code and `ptr`
+/// elsewhere.
+fn references(
+    image: &PeView<'_>,
+    pairs: impl Iterator<Item = (Va, Va)>,
+) -> impl Iterator<Item = Reference> {
+    pairs.map(|(site, target)| Reference {
+        code: in_code(image, site),
+        site,
+        target,
     })
 }
 
@@ -651,171 +704,11 @@ pub fn run_flags<W: Write>(
     })
 }
 
-struct DescribeContext {
-    sections: Vec<(Rva, Vec<(u32, Va)>)>,
-    funcs: Vec<(Va, Vec<u8>)>,
-    func_addrs: Vec<Va>,
-}
-
-impl DescribeContext {
-    fn new(image: &PeView<'_>, catalog: &StringCatalog<'_>, budget: &mut Budget) -> Result<Self> {
-        let mut sections: Vec<(Rva, Vec<(u32, Va)>)> = Vec::new();
-        for_each_section_bytes(image, true, budget, |budget, va, bytes| {
-            budget.work(bytes.len() as u64)?;
-            let Some(rva) = image.va_to_rva(va) else {
-                return Ok(());
-            };
-            let mut prologues = Vec::new();
-            if bytes.len() >= PROLOGUE.len() {
-                for offset in 0..=bytes.len() - PROLOGUE.len() {
-                    if &bytes[offset..offset + PROLOGUE.len()] == PROLOGUE {
-                        budget.push(&mut prologues, (offset as u32, Va(va.0 + offset as u64)))?;
-                    }
-                }
-            }
-            if !prologues.is_empty() {
-                budget.push(&mut sections, (rva, prologues))?;
-            }
-            Ok(())
-        })?;
-        budget.sort(sections.len())?;
-        sections.sort_unstable_by_key(|&(rva, _)| rva);
-
-        let mut funcs = Vec::new();
-        for &(rva, _, name) in &catalog.export_names {
-            if classify_export_name(name) == ExportKind::Data {
-                continue;
-            }
-            let va = Va(image.image_base().0 + u64::from(rva.0));
-            if !in_code(image, va) {
-                continue;
-            }
-            budget.work(name.len() as u64)?;
-            budget.reserve(name.len() as u64)?;
-            budget.push(&mut funcs, (va, name.to_vec()))?;
-        }
-        budget.sort(funcs.len())?;
-        budgeted_sort(
-            &mut funcs,
-            budget,
-            |left: &(Va, Vec<u8>), right: &(Va, Vec<u8>)| {
-                (left.1.len().min(right.1.len()) as u64).saturating_add(1)
-            },
-            |left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1)),
-        )?;
-        let mut func_addrs = Vec::new();
-        for &(va, _) in &funcs {
-            budget.push(&mut func_addrs, va)?;
-        }
-        Ok(Self {
-            sections,
-            funcs,
-            func_addrs,
-        })
-    }
-
-    fn describe(&self, image: &PeView<'_>, va: Va, budget: &mut Budget) -> Result<Vec<String>> {
-        let Some(rva) = image.va_to_rva(va) else {
-            return Ok(vec!["in section ?".to_owned()]);
-        };
-        if !in_code(image, va) {
-            let name = if let Some(section) = image.section_at(rva) {
-                let end = section.name.iter().position(|&b| b == 0).unwrap_or(8);
-                budgeted_safe_bytes(&section.name[..end], budget)?
-            } else {
-                "?".to_owned()
-            };
-            let capacity = name.len().saturating_add(16);
-            return Ok(vec![budgeted_format(budget, capacity, || {
-                format!("in section {name}")
-            })?]);
-        }
-        let section = image.section_at(rva);
-        let mut lines = Vec::new();
-        if let Some(section) = section {
-            let delta = rva.0 - section.rva.0;
-            let lookup = u64::from((self.sections.len().max(1) as u64).ilog2() + 1);
-            budget.work(lookup)?;
-            if let Ok(index) = self
-                .sections
-                .binary_search_by_key(&section.rva, |&(key, _)| key)
-                && let Some(prologue) = prologue_before(&self.sections[index].1, delta)
-            {
-                let line = budgeted_format(budget, 64, || {
-                    format!(
-                        "nearest prologue 0x{:08x}, not checked to reach it",
-                        prologue.0
-                    )
-                })?;
-                budget.push(&mut lines, line)?;
-            }
-        }
-        let lookup = u64::from((self.func_addrs.len().max(1) as u64).ilog2() + 1);
-        budget.work(lookup)?;
-        let index = self.func_addrs.partition_point(|&addr| addr <= va);
-        if index > 0 {
-            let (addr, name) = &self.funcs[index - 1];
-            let rendered = budgeted_safe_bytes(name, budget)?;
-            let capacity = rendered.len().saturating_add(32);
-            let line = budgeted_format(budget, capacity, || {
-                format!("prev export 0x{:08x} {rendered}", addr.0)
-            })?;
-            budget.push(&mut lines, line)?;
-        }
-        if index < self.funcs.len() {
-            let (addr, name) = &self.funcs[index];
-            let rendered = budgeted_safe_bytes(name, budget)?;
-            let capacity = rendered.len().saturating_add(32);
-            let line = budgeted_format(budget, capacity, || {
-                format!("next export 0x{:08x} {rendered}", addr.0)
-            })?;
-            budget.push(&mut lines, line)?;
-        }
-        Ok(lines)
-    }
-}
-
-fn prologue_before(prologues: &[(u32, Va)], delta: u32) -> Option<Va> {
-    prologues
-        .partition_point(|&(offset, _)| {
-            (offset as usize).saturating_add(PROLOGUE.len()) <= delta as usize
-        })
-        .checked_sub(1)
-        .map(|at| prologues[at].1)
-}
-
-fn print_ref_sites<W: Write>(
-    out: &mut W,
-    budget: &mut Budget,
-    image: &PeView<'_>,
-    context: &DescribeContext,
-    sites: impl Iterator<Item = (bool, Va)>,
-) -> Result<()> {
-    let mut refs: Vec<(bool, Va)> = Vec::new();
-    for item in sites {
-        budget.push(&mut refs, item)?;
-    }
-    budget.sort(refs.len())?;
-    refs.sort_unstable_by_key(|&(_, site)| site);
-    for (is_ref, site) in refs {
-        let kind = if is_ref { "ref" } else { "ptr" };
-        let line = budgeted_format(budget, 32, || format!("    {kind} 0x{:08x}", site.0))?;
-        write_line(out, budget, &line)?;
-        for line in context.describe(image, site, budget)? {
-            let capacity = line.len().saturating_add(8);
-            let rendered = budgeted_format(budget, capacity, || format!("        {line}"))?;
-            write_line(out, budget, &rendered)?;
-        }
-    }
-    Ok(())
-}
-
-fn print_resstrings<W: Write>(
-    out: &mut W,
+fn plan_resstrings(
+    out: &mut Plan,
     image: &PeView<'_>,
     catalog: &StringCatalog<'_>,
     index: &mut ReferenceIndex,
-    context: &DescribeContext,
     plan: ResourcePlan<'_>,
     budget: &mut Budget,
 ) -> Result<()> {
@@ -860,14 +753,14 @@ fn print_resstrings<W: Write>(
                 plan.needle_repr, text.id
             )
         })?;
-        write_line(out, budget, &line)?;
+        out.line(budget, line)?;
         let rec_start = catalog.records.partition_point(|&(id, _)| id < text.id);
         let rec_end = catalog.records.partition_point(|&(id, _)| id <= text.id);
         if rec_start == rec_end {
-            write_line(
-                out,
+            out.line(
                 budget,
-                "    no resourcestring record, the string table may not come from Delphi code",
+                "    no resourcestring record, the string table may not come from Delphi code"
+                    .to_owned(),
             )?;
             continue;
         }
@@ -880,49 +773,48 @@ fn print_resstrings<W: Write>(
                 let line = budgeted_format(budget, capacity, || {
                     format!("    record 0x{:08x} {rendered}", record_va.0)
                 })?;
-                write_line(out, budget, &line)?;
+                out.line(budget, line)?;
             } else {
                 let line =
                     budgeted_format(budget, 32, || format!("    record 0x{:08x}", record_va.0))?;
-                write_line(out, budget, &line)?;
+                out.line(budget, line)?;
             }
             let lookup = u64::from((groups.len().max(1) as u64).ilog2() + 1);
             budget.work(lookup)?;
             let group = groups.binary_search_by_key(&record_va, |&(target, _)| target);
             if let Ok(index) = group {
-                print_ref_sites(out, budget, image, context, groups[index].1.iter().copied())?;
+                out.references(budget, groups[index].1.iter().copied())?;
             } else if name.is_some() {
-                write_line(
-                    out,
+                out.line(
                     budget,
-                    "    no references here, other packages load it through the export",
+                    "    no references here, other packages load it through the export".to_owned(),
                 )?;
             } else {
-                write_line(out, budget, "    no references")?;
+                out.line(budget, "    no references".to_owned())?;
             }
         }
     }
     Ok(())
 }
 
-type RefGroups = Vec<(Va, Vec<(bool, Va)>)>;
+type RefGroups = Vec<(Va, Vec<Reference>)>;
 
 fn group_refs(refs: Vec<(bool, Va, Va)>, budget: &mut Budget) -> Result<RefGroups> {
     let mut pairs = Vec::new();
-    for (is_ref, site, target) in refs {
-        budget.push(&mut pairs, (target, is_ref, site))?;
+    for (code, site, target) in refs {
+        budget.push(&mut pairs, (target, code, site))?;
     }
     budget.sort(pairs.len())?;
     pairs.sort_unstable_by_key(|&(target, _, site)| (target, site));
     budget.work(pairs.len() as u64)?;
     pairs.dedup();
-    let mut groups: Vec<(Va, Vec<(bool, Va)>)> = Vec::new();
-    for (target, is_ref, site) in pairs {
+    let mut groups: RefGroups = Vec::new();
+    for (target, code, site) in pairs {
         if groups.last().is_none_or(|&(last, _)| last != target) {
             budget.push(&mut groups, (target, Vec::new()))?;
         }
         let index = groups.len() - 1;
-        budget.push(&mut groups[index].1, (is_ref, site))?;
+        budget.push(&mut groups[index].1, Reference { code, site, target })?;
     }
     Ok(groups)
 }
@@ -1095,7 +987,7 @@ fn mapped_span_ok(
     }
 }
 
-fn budgeted_format(
+pub(crate) fn budgeted_format(
     budget: &mut Budget,
     capacity: usize,
     build: impl FnOnce() -> String,
@@ -1182,7 +1074,7 @@ fn for_each_overlap(
     Ok(())
 }
 
-fn write_line<W: Write>(out: &mut W, budget: &mut Budget, line: &str) -> Result<()> {
+pub(crate) fn write_line<W: Write>(out: &mut W, budget: &mut Budget, line: &str) -> Result<()> {
     budget.work(line.len() as u64)?;
     out.write_all(line.as_bytes())?;
     out.write_all(b"\n")?;
@@ -1746,14 +1638,6 @@ mod tests {
             names,
             ["same", "same_1", "same_2", "same_2_1", "same_1_1", "same_3"]
         );
-    }
-
-    #[test]
-    fn prologue_must_end_before_the_queried_address() {
-        let prologues = [(0xfd, Va(0x4010fd)), (0xfe, Va(0x4010fe))];
-        assert_eq!(prologue_before(&prologues, 0x100), Some(Va(0x4010fd)));
-        assert_eq!(prologue_before(&prologues, 0x101), Some(Va(0x4010fe)));
-        assert_eq!(prologue_before(&prologues, 0xff), None);
     }
 
     #[test]

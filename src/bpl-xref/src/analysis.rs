@@ -207,6 +207,12 @@ impl<'a, 'p> Analysis<'a, 'p> {
         Ok(self.exports.as_ref().unwrap())
     }
 
+    /// The export table with the parent budget that its queries charge.
+    pub fn exports_with_budget(&mut self) -> Result<(&ExportTable<'a>, &mut Budget), Error> {
+        self.ensure_exports()?;
+        Ok((self.exports.as_ref().unwrap(), self.funds.budget()))
+    }
+
     pub fn imports(&mut self) -> Result<&ImportTable<'a>, Error> {
         self.ensure_imports()?;
         Ok(self.imports.as_ref().unwrap())
@@ -245,6 +251,20 @@ impl<'a, 'p> Analysis<'a, 'p> {
             self.builds.catalog += 1;
         }
         Ok(self.catalog.as_ref().unwrap())
+    }
+
+    /// The literal catalog, the reference index and the parent budget at
+    /// once, for a command that reads the catalog while it asks the index.
+    pub(crate) fn literals_and_references(
+        &mut self,
+    ) -> Result<(&StringCatalog<'a>, &mut ReferenceIndex, &mut Budget), Error> {
+        self.catalog()?;
+        self.references()?;
+        Ok((
+            self.catalog.as_ref().unwrap(),
+            self.references.as_mut().unwrap(),
+            self.funds.budget(),
+        ))
     }
 
     /// Addresses of the string literals of the catalog, then of its PChar
@@ -421,6 +441,28 @@ impl<'a, 'p> Analysis<'a, 'p> {
             Err(error) => return Err(AnalysisError::Flow(error)),
         };
         Ok(query(&tables, verdict, cfg))
+    }
+
+    /// Runs `query` with the flow cache and the CFG session, building what is
+    /// missing first, so a consumer of a claim can read the flow of the start
+    /// that the claim names. [`Flows::get`] uses `FlowOptions::LOCATE`, the
+    /// profile of the claims, so both share the cached flows. What a flow
+    /// allows a command to state stays the claim's decision.
+    pub(crate) fn with_flows<R>(
+        &mut self,
+        query: impl FnOnce(&Flows<'_, 'a>, &mut FlowCache, &mut CfgBudget<'p>) -> R,
+    ) -> Result<R, Error> {
+        self.prepare_locator()?;
+        self.ensure_session();
+        let Funds::Session { cache, cfg } = &mut self.funds else {
+            unreachable!("the session was just opened")
+        };
+        let flows = Flows {
+            image: self.image,
+            index: self.code_index.as_ref().unwrap(),
+            imports: self.imports.as_ref().unwrap(),
+        };
+        Ok(query(&flows, cache, cfg))
     }
 
     /// The Locator over the prepared indexes, borrowing only them.
@@ -620,6 +662,60 @@ impl<'a, 'p> Analysis<'a, 'p> {
         })
     }
 
+    /// Claims of `keys`, in the same order, for a query whose own charges
+    /// the parent refused with `cause`, as [`Analysis::run`] answers a batch
+    /// that is not asked. The claims and the distinct addresses are charged
+    /// to the parent first, and a refusal of them is the error. The first
+    /// refusal is the lowest address, since every one was refused at once.
+    pub(crate) fn refused<K: ClaimQuery + Ord>(
+        &mut self,
+        keys: &[K],
+        cause: Exhaustion,
+    ) -> Result<Claims<AddressClaim<K::Site>>, Error> {
+        let budget = self.funds.budget();
+        let mut claims: Vec<AddressClaim<K::Site>> = Vec::new();
+        budget.allocate(&mut claims, keys.len())?;
+        let mut distinct: Vec<Va> = Vec::new();
+        budget.allocate(&mut distinct, keys.len())?;
+        // Once to sort, once to map each query back by binary search, and
+        // the passes that list the distinct addresses.
+        budget.sort(keys.len())?;
+        budget.sort(keys.len())?;
+        budget.work((keys.len() as u64).saturating_mul(2))?;
+        distinct.extend(keys.iter().map(K::va));
+        distinct.sort_unstable();
+        distinct.dedup();
+        let mut per_site: Vec<AddressClaim<K::Site>> = Vec::new();
+        self.funds
+            .budget()
+            .allocate(&mut per_site, distinct.len())?;
+        let (placed, cause) = self.unasked(distinct.len(), cause);
+        let locator = match self.tables {
+            Some(_) if placed => Some(self.locator()?),
+            _ => None,
+        };
+        let mut attribution = Attribution::default();
+        for &va in &distinct {
+            let place = locator.as_ref().map(|locator| locator.place(va));
+            let claim = match place {
+                Some(place) if !place.is_backed_code() => AddressClaim::not_code(place),
+                _ => AddressClaim::not_analyzed(cause),
+            };
+            if attribution.first_refusal.is_none() && claim.refusal.is_some() {
+                attribution.first_refusal = Some(Refusal { site: va, cause });
+            }
+            attribution.count(&claim);
+            per_site.push(claim);
+        }
+        for key in keys {
+            claims.push(per_site[distinct.partition_point(|&va| va < key.va())]);
+        }
+        Ok(Claims {
+            claims,
+            attribution,
+        })
+    }
+
     /// Charges the placement of the `len` addresses of a batch that is not
     /// asked, at one unit of parent work each, and the quota they are
     /// answered with. Placed, each one is answered from its place alone.
@@ -630,6 +726,33 @@ impl<'a, 'p> Analysis<'a, 'p> {
         } else {
             (false, Exhaustion::Cfg(CfgResource::ParentWork))
         }
+    }
+}
+
+/// The indexes that build a flow of the session.
+pub(crate) struct Flows<'s, 'a> {
+    pub image: &'a PeView<'a>,
+    index: &'s CodeIndex<'a>,
+    imports: &'s ImportTable<'a>,
+}
+
+impl Flows<'_, '_> {
+    /// The flow of `start` with `FlowOptions::LOCATE`, from the cache or
+    /// built now.
+    pub fn get<'c>(
+        &self,
+        cache: &'c mut FlowCache,
+        cfg: &mut CfgBudget<'_>,
+        start: Va,
+    ) -> Result<&'c Flow, CfgError> {
+        cache.get(
+            self.image,
+            self.index,
+            self.imports,
+            start,
+            FlowOptions::LOCATE,
+            cfg,
+        )
     }
 }
 

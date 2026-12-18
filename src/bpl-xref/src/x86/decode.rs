@@ -9,8 +9,8 @@ use iced_x86::{
 };
 
 use super::ir::{
-    Access, BranchKind, ImmediateKind, Instruction, MAX_OPERANDS, MemRef, MemoryOperand, Operand,
-    OperandKind, Prefixes, RegisterAccess, gpr_index, segment_index,
+    Access, BranchKind, Field, Fields, ImmediateKind, Instruction, MAX_OPERANDS, MemRef,
+    MemoryOperand, Operand, OperandKind, Prefixes, RegisterAccess, gpr_index, segment_index,
 };
 use crate::{AddressRegion, Budget, Error, PeKind, PeView, Va};
 
@@ -125,8 +125,8 @@ impl<'a> Decoder<'a> {
         va: Va,
         budget: &mut Budget,
     ) -> std::result::Result<Instruction, DecodeError> {
-        let raw = self.decode_raw(va, budget)?;
-        Ok(convert(&raw, va, self.info.info(&raw)))
+        let (raw, fields) = self.decode_raw(va, budget)?;
+        Ok(convert(&raw, va, self.info.info(&raw), fields))
     }
 
     /// Enumerates the exact register accesses of the instruction at `va`.
@@ -141,7 +141,7 @@ impl<'a> Decoder<'a> {
         budget: &mut Budget,
         mut visit: impl FnMut(Register, OpAccess),
     ) -> std::result::Result<(), DecodeError> {
-        let raw = self.decode_raw(va, budget)?;
+        let (raw, _) = self.decode_raw(va, budget)?;
         let info = self.info.info(&raw);
         for used in info.used_registers() {
             visit(used.register(), used.access());
@@ -154,7 +154,7 @@ impl<'a> Decoder<'a> {
         &mut self,
         va: Va,
         budget: &mut Budget,
-    ) -> std::result::Result<IcedInstruction, DecodeError> {
+    ) -> std::result::Result<(IcedInstruction, Fields), DecodeError> {
         let rva = self.image.va_to_rva(va).ok_or(DecodeError::Unmapped(va))?;
         let section = self
             .image
@@ -235,7 +235,8 @@ impl<'a> Decoder<'a> {
                 length: raw.len() as u8,
             });
         }
-        Ok(raw)
+        let fields = fields(&decoder, &raw);
+        Ok((raw, fields))
     }
 }
 
@@ -275,10 +276,31 @@ pub(crate) fn decode_bytes(
             length: raw.len() as u8,
         });
     }
-    Ok(convert(&raw, address, factory.info(&raw)))
+    let fields = fields(&decoder, &raw);
+    Ok(convert(&raw, address, factory.info(&raw), fields))
 }
 
-fn convert(raw: &IcedInstruction, address: Va, info: &iced_x86::InstructionInfo) -> Instruction {
+/// The constant fields of the instruction that `decoder` just decoded.
+fn fields(decoder: &IcedDecoder<'_>, raw: &IcedInstruction) -> Fields {
+    let offsets = decoder.get_constant_offsets(raw);
+    Fields {
+        displacement: Field {
+            offset: offsets.displacement_offset() as u8,
+            size: offsets.displacement_size() as u8,
+        },
+        immediate: Field {
+            offset: offsets.immediate_offset() as u8,
+            size: offsets.immediate_size() as u8,
+        },
+    }
+}
+
+fn convert(
+    raw: &IcedInstruction,
+    address: Va,
+    info: &iced_x86::InstructionInfo,
+    fields: Fields,
+) -> Instruction {
     let op_count = raw.op_count().min(MAX_OPERANDS as u32) as u8;
     let mut operands = [Operand {
         access: OpAccess::None,
@@ -364,6 +386,7 @@ fn convert(raw: &IcedInstruction, address: Va, info: &iced_x86::InstructionInfo)
         code_size: raw.code_size(),
         memory_size: raw.memory_size(),
         stack_pointer_increment: raw.stack_pointer_increment(),
+        fields,
     }
 }
 

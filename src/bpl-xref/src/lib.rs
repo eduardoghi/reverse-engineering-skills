@@ -5,6 +5,8 @@
 
 mod address;
 pub mod analysis;
+mod calls;
+pub mod case;
 pub mod cfg;
 pub mod claim;
 pub mod code_index;
@@ -19,6 +21,7 @@ pub mod locate;
 mod resources;
 mod rtti;
 mod sha256;
+pub mod sites;
 mod strings;
 mod symbols;
 #[cfg(test)]
@@ -28,14 +31,18 @@ pub mod x86;
 mod xref;
 
 pub use address::{FileOffset, Rva, Va};
+pub use calls::{
+    CallsError, CallsOptions, CallsReport, HexInt, StoppedScan, parse_hex_address, parse_hex_int,
+    run_calls as calls_command,
+};
 pub use code_index::{
     CandidateCounts, CodeIndex, ExportFunction, FunctionStart, IndexState, ScanCounts,
     StartEvidence, StateCounts, boundary,
 };
 pub use commands::{
     CommandError, CommandReport, DfmCommandError, DfmOptions, DfmReport, EnumCommandError,
-    EnumReport, FlagsReport, TableSummary, VmtCommandError, VmtOptions, VmtReport,
-    run_dfm as dfm_command, run_enum as enum_command, run_flags as flags_command,
+    EnumReport, FlagsReport, ReferenceSummary, TableSummary, VmtCommandError, VmtOptions,
+    VmtReport, run_dfm as dfm_command, run_enum as enum_command, run_flags as flags_command,
     run_str as str_command, run_vmt as vmt_command,
 };
 pub use events::{DfmEvent, EventReport};

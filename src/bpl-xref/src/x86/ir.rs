@@ -173,6 +173,24 @@ pub struct Operand {
     pub kind: OperandKind,
 }
 
+/// Where a constant field lies in the encoding, as the decoder read it.
+/// `size` is 0 when the instruction has no such field.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Field {
+    pub offset: u8,
+    pub size: u8,
+}
+
+/// The memory displacement and the first immediate of an encoding, the
+/// fields that can hold an absolute address. A byte that follows them and is
+/// not an operand (the 3DNow! opcode suffix, the VEX `is4` register) is in
+/// neither, so their offsets are not inferred from the length.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Fields {
+    pub displacement: Field,
+    pub immediate: Field,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Instruction {
     pub address: Va,
@@ -192,6 +210,7 @@ pub struct Instruction {
     /// such as `leave`, `add esp, eax`, `mov esp, ebp` or `xchg esp, eax`.
     /// Dataflow must not treat this field as a full stack model.
     pub stack_pointer_increment: i32,
+    pub fields: Fields,
 }
 
 impl Instruction {

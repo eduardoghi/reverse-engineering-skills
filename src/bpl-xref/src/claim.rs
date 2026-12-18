@@ -89,6 +89,16 @@
 //! in [`AddressClaim::refusal`], whatever the axes say, so the batches stop
 //! there. Positive evidence that the address already had stays in the claim
 //! with the refusal as the reason why nothing more is proven.
+//!
+//! A quota of the budget can also weaken the flow of a candidate without
+//! refusing it. A per-flow quota (`flow_work`, `single_flow_bytes`) leaves
+//! the flow partial, and a work quota during the overlap resolution leaves
+//! it to the greedy fallback. That flow is weak as any other, but under a
+//! larger budget it could be exact and say something else, so
+//! [`AddressClaim::weakened`] keeps the first such quota. The structural
+//! limits of a flow (instructions, blocks, edges, span, recovery rounds,
+//! exception depth) do not depend on the budget and do not count
+//! ([`budget_cause`]).
 
 use crate::Va;
 use crate::cfg::{
@@ -115,6 +125,47 @@ pub fn opens(reason: UnresolvedReason) -> bool {
             | UnresolvedReason::Indirect
             | UnresolvedReason::InvalidInstruction
     )
+}
+
+/// The quota of the budget that weakened a flow with this status and
+/// overlap resolution, `None` when the flow is exact or its weakness does
+/// not depend on the budget. The greedy fallback runs when the exact
+/// resolution runs out of work, which counts as the work of the flow.
+pub fn budget_cause(status: FlowStatus, resolution: OverlapResolution) -> Option<Exhaustion> {
+    match status {
+        FlowStatus::Partial(PartialReason::Resource(resource)) if is_budget(resource) => {
+            Some(Exhaustion::Cfg(resource))
+        }
+        FlowStatus::Partial(PartialReason::CacheThrash) => {
+            Some(Exhaustion::Cfg(CfgResource::RetainedMemory))
+        }
+        _ if resolution == OverlapResolution::Greedy => {
+            Some(Exhaustion::Cfg(CfgResource::FlowWork))
+        }
+        _ => None,
+    }
+}
+
+/// Whether `resource` is a quota of the budget ([`crate::cfg::CfgLimits`] or
+/// the parent budget) rather than a fixed structural limit of a flow.
+fn is_budget(resource: CfgResource) -> bool {
+    match resource {
+        CfgResource::SessionWork
+        | CfgResource::FlowWork
+        | CfgResource::ParentWork
+        | CfgResource::ParentMemory
+        | CfgResource::TempMemory
+        | CfgResource::RetainedMemory
+        | CfgResource::LiveMemory
+        | CfgResource::Redecode
+        | CfgResource::SingleFlow => true,
+        CfgResource::Instructions
+        | CfgResource::Blocks
+        | CfgResource::Edges
+        | CfgResource::Span
+        | CfgResource::RecoveryRounds
+        | CfgResource::ExceptionDepth => false,
+    }
 }
 
 /// Why a flow did not settle what it would say about an address.
@@ -632,6 +683,11 @@ pub struct AddressClaim<S = SiteClaim> {
     /// The quota that refused the address or one of its candidates, even
     /// when the axes keep evidence obtained before it.
     pub refusal: Option<Exhaustion>,
+    /// The first quota that weakened the flow of an examined candidate
+    /// without refusing it ([`budget_cause`]). The axes are decided as for
+    /// any weak flow, and a command that must not let the budget change its
+    /// answer reads this.
+    pub weakened: Option<Exhaustion>,
 }
 
 impl<S: SiteAxis> AddressClaim<S> {
@@ -644,6 +700,7 @@ impl<S: SiteAxis> AddressClaim<S> {
             },
             site: S::refused(cause),
             refusal: Some(cause),
+            weakened: None,
         }
     }
 
@@ -652,6 +709,7 @@ impl<S: SiteAxis> AddressClaim<S> {
             owner: OwnerClaim::NotCode(place),
             site: S::outside(place),
             refusal: None,
+            weakened: None,
         }
     }
 }
@@ -918,6 +976,13 @@ impl Evidence<'_> {
         self.refused
             .or_else(|| self.exhausted().map(|(_, cause)| cause))
             .or_else(|| self.undecoded())
+    }
+
+    /// The first quota that weakened the flow of a candidate.
+    fn weakened(&self) -> Option<Exhaustion> {
+        self.candidates.iter().find_map(|candidate| {
+            budget_cause(candidate.via.status, candidate.via.overlap_resolution)
+        })
     }
 
     /// How `candidate` holds the address, when its flow is exact.
@@ -1432,6 +1497,7 @@ pub(crate) fn decide(evidence: &Evidence<'_>, target: Option<Va>) -> AddressClai
         owner: evidence.owner(),
         site: evidence.site(target),
         refusal: evidence.refusal(),
+        weakened: evidence.weakened(),
     }
 }
 
@@ -1445,6 +1511,7 @@ pub(crate) fn decide_operand(evidence: &Evidence<'_>, target: Va) -> AddressClai
         owner: evidence.owner(),
         site: evidence.operand(target),
         refusal: evidence.refusal(),
+        weakened: evidence.weakened(),
     }
 }
 

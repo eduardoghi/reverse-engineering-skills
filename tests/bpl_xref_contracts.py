@@ -42,10 +42,12 @@ class Case:
     status: int = 0
     evidence: tuple[str | tuple[str, ...], ...] = ()
     no_capstone: bool = False
-    reference_no_capstone: bool = False
     reference_only: bool = False
     reference_traceback: bool = False
     thunk_prefix: bool = False
+    # Exact lines of the candidate output that state less than the
+    # reference, each of which must appear (see `str_caveats` and `calls_caveats`).
+    candidate: tuple[str, ...] = ()
     # Lines of a version 2 candidate that replace the reference line of the
     # same address, for flows that the candidate does not trust.
     partial: tuple[str, ...] = ()
@@ -118,11 +120,11 @@ def corpus(root):
     cases = []
 
     def add(name, *args, mode="text", status=0, evidence=(), no_capstone=False,
-            reference_no_capstone=False, reference_only=False, reference_traceback=False,
-            thunk_prefix=False, partial=()):
+            reference_only=False, reference_traceback=False, thunk_prefix=False, candidate=(),
+            partial=()):
         cases.append(Case(name, tuple(map(str, args)), mode, status, evidence, no_capstone,
-                          reference_no_capstone, reference_only, reference_traceback,
-                          thunk_prefix, partial))
+                          reference_only, reference_traceback, thunk_prefix, tuple(candidate),
+                          tuple(partial)))
 
     add("help", "--help", mode="help", evidence=COMMANDS)
     add("missing command", mode="diagnostic", status=2, evidence=("usage", "required", "command"))
@@ -130,18 +132,38 @@ def corpus(root):
     for cmd in COMMANDS:
         add(f"{cmd} help", cmd, "-h", mode="help", evidence=(cmd, *OPTIONS.get(cmd, ())))
         add(f"{cmd} missing file", cmd, mode="diagnostic", status=2, evidence=("usage", "required", "file"))
-    add("str literal and resource", "str", orders, fixtures.LITERAL, "Invalid order", "missing literal",
-        reference_no_capstone=True)
-    add("str without relocations", "str", exe, fixtures.LITERAL, reference_no_capstone=True)
+    add("str literal and resource", "str", orders, fixtures.LITERAL, "Invalid order", "missing literal")
+    add("str without relocations", "str", exe, fixtures.LITERAL)
     add("str fragment and option terminator", "str", audit, "--", "Audit\\Key",
-        reference_no_capstone=True)
+        candidate=(f"        reached from 0x{a['strings']:08x}, not proven exclusive",))
     add("str absent", "str", orders, "missing literal", mode="diagnostic", status=1,
-        evidence=("no match",), reference_no_capstone=True)
-    add("str without decoder", "str", audit, "Audit literal", reference_no_capstone=True)
+        evidence=("no match",))
+    add("str start reached by a call", "str", audit, "Audit literal",
+        candidate=(f"        reached from 0x{a['loads_literal']:08x}, not proven exclusive",))
+    # The class name field of a VMT in the code section, which no instruction reads. No flow
+    # holds it, so the owner is the nearest prologue line of the reference.
+    add("str class name in a VMT", "str", audit, "TBase",
+        candidate=(f"    ref? 0x{a['tbase'] - 0x2c:08x}",))
+    add("str without decoder", "str", audit, "Audit literal", no_capstone=True)
     add("calls name and hex and duplicate", "calls", orders, "@Uorders@TOrder@Post$qqrv",
         f"0x{fixtures.VA_SAVE:08x}", f"{fixtures.VA_SAVE:x}")
-    add("calls conditional and short", "calls", audit, f"{a['after_je']:x}", f"{a['branchy']:x}")
+    add("calls conditional and short", "calls", audit, f"{a['after_je']:x}", f"{a['branchy']:x}",
+        candidate=(f"        reached from 0x{a['branchy']:08x}, not proven exclusive",))
+    # A call and a jump that an exact flow reaches, and the self pointer of a VMT in the code
+    # section, which no instruction reads.
+    add("calls owner levels and pointers", "calls", audit, f"{a['callee']:x}", f"{a['block']:x}",
+        f"{a['ta']:x}", candidate=(
+            f"        reached from 0x{a['caller']:08x}, not proven exclusive",
+            f"        reached from 0x{a['outer']:08x}, not proven exclusive",
+            f"    ptr? 0x{a['ta'] - 0x4c:08x}",
+            POINTER_NOTE,
+        ))
     add("calls without decoder", "calls", audit, f"{a['after_je']:x}", no_capstone=True)
+    # int(x, 16) reads a sign and any size, and argparse takes a dash before a digit as a
+    # positional argument.
+    add("calls negative and wide values", "calls", orders, "-1", "-0", "1" + "0" * 16, "-0x_1f")
+    add("calls missing address", "calls", orders, mode="diagnostic", status=2,
+        evidence=("usage", "required", "addr"))
     add("calls missing export", "calls", orders, "NoSuchExport",
         mode="diagnostic", status=1, evidence=("NoSuchExport", "address", "export name"))
     add("flags whole", "flags", orders, evidence=(
@@ -208,11 +230,7 @@ def corpus(root):
     add("enum absent", "enum", tables, "missing", mode="diagnostic", status=1, evidence=("no enumerated type",))
     add("case two shapes and partial failure", "case", tables, f"{t['jmp_plain']:x}", f"{t['jmp_two']:x}", "0",
         evidence=(f"    0, 2 -> 0x{t['one']:08x}", f"    0, 3 -> 0x{t['second']:08x}", "byte table"))
-    # The case tables of this fixture are not relocated in an image with
-    # relocations, so the candidate leaves the paths through them open.
-    add("fingerprint export and hex", "fingerprint", tables, "PlainCase", f"{t['two_level']:x}",
-        partial=tuple(f"0x{t[key]:08x}: partial: open path (JumpTableUnrelocated)"
-                      for key in ("plain", "two_level")))
+    add("fingerprint export and hex", "fingerprint", tables, "PlainCase", f"{t['two_level']:x}")
     add("fingerprint depth", "fingerprint", "--depth=1", audit, f"{a['calls_three']:x}")
     add("fingerprint relocated", "fingerprint", moved, f"{m['calls_three']:x}", "--depth", "1")
     add("fingerprint bad depth", "fingerprint", audit, f"{a['calls_three']:x}", "--depth", "one",
@@ -223,9 +241,53 @@ def corpus(root):
     return cases
 
 
+# What the candidate str says that the reference with Capstone does not
+# distinguish, rewritten to the reference form before the comparison and
+# listed in the report. bpl_xref_contracts.md gives the reason for each.
+STR_CAVEATS = (
+    ("unverified operand", re.compile(r"^(    ref)\? (0x[0-9a-f]{8})$", re.M), r"\1 \2"),
+    ("reached, not proven exclusive",
+     re.compile(r"^(        )reached from (0x[0-9a-f]{8}), not proven exclusive$", re.M), r"\1function \2"),
+)
+# The attribution summary of the candidate. A line of another shape, such as
+# the one that says no owner was determined, is not part of it.
+STR_SUMMARY = re.compile(r"^bpl-xref: owners: \d+ exclusive, .*\n"
+                         r"bpl-xref: operands: \d+ read by an instruction of an exact flow, .*\n"
+                         r"(?:bpl-xref: a ref marked \? .*\n)?", re.M)
+STR_REFERENCE = re.compile(r"^    ref\?? 0x[0-9a-f]{8}$", re.M)
+
+
+def str_caveats(case, result):
+    """The candidate str result in the reference form, and the caveats applied.
+
+    Every line that a caveat rewrites must be one of `case.candidate`, and
+    every line of `case.candidate` must be in the output, so a candidate that
+    marks or demotes another line, or that drops one, fails. The summary
+    must be there exactly when a reference in code is.
+    """
+    status, stdout, stderr = result
+    lines = stdout.splitlines()
+    found = [line for line in lines if any(p.fullmatch(line) for _, p, _ in STR_CAVEATS)]
+    unexpected = [line for line in found if line not in case.candidate]
+    missing = [line for line in case.candidate if line not in lines]
+    if unexpected or missing:
+        raise AssertionError(f"caveat lines, unexpected {unexpected!r}, missing {missing!r}\n{stdout}")
+    applied = []
+    for name, pattern, replacement in STR_CAVEATS:
+        stdout, count = pattern.subn(replacement, stdout)
+        if count:
+            applied.append(name)
+    stderr, count = STR_SUMMARY.subn("", stderr)
+    if count != (1 if STR_REFERENCE.search(stdout) else 0):
+        raise AssertionError(f"{count} attribution summaries\n{result[2]}")
+    if count:
+        applied.append("attribution summary")
+    return (status, stdout, stderr), applied
+
+
 def run(prefix, case, root):
     env = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONHASHSEED="0", COLUMNS="80", NO_COLOR="1")
-    if case.no_capstone or case.reference_no_capstone:
+    if case.no_capstone:
         env["PYTHONPATH"] = str(root / "nocapstone")
     result = subprocess.run([*prefix, *case.args], cwd=root, env=env, capture_output=True, timeout=60)
     return (result.returncode, *(s.decode("utf-8").replace("\r\n", "\n")
@@ -282,6 +344,50 @@ def json_value(text):
         return type(value), value
 
     return typed(json.loads(text, object_pairs_hook=pairs, parse_constant=constant))
+
+
+# What the candidate calls says that the reference with Capstone does not
+# distinguish, rewritten to the reference form before the comparison and
+# listed in the report. bpl_xref_contracts.md gives the reason for each.
+CALLS_CAVEATS = (
+    ("unverified operand", re.compile(r"^(    ptr)\? (0x[0-9a-f]{8})$", re.M), r"\1 \2"),
+    ("reached, not proven exclusive",
+     re.compile(r"^(        )reached from (0x[0-9a-f]{8}), not proven exclusive$", re.M), r"\1function \2"),
+)
+POINTER_NOTE = ("a ptr marked ? lies in code where no complete flow confirms an instruction whose "
+                "operand holds the address, so it may be data or part of another instruction")
+# The work summary of the analysis session (`WorkSummary`), which the
+# candidate writes to stderr and the reference does not have.
+CALLS_SUMMARY = re.compile(r"^bpl-xref: (?:enumeration|owners|sites): .*\n?", re.M)
+
+
+def calls_caveats(case, result):
+    """The candidate calls result in the reference form, and the caveats applied.
+
+    Every line that a caveat rewrites, and the note on marked pointers, must
+    be one of `case.candidate`, and every line of `case.candidate` must be in
+    the output, so a candidate that names an owner without proving it, or
+    that drops a mark, fails.
+    """
+    status, stdout, stderr = result
+    lines = stdout.splitlines()
+    found = [line for line in lines
+             if line == POINTER_NOTE or any(p.fullmatch(line) for _, p, _ in CALLS_CAVEATS)]
+    unexpected = [line for line in found if line not in case.candidate]
+    missing = [line for line in case.candidate if line not in lines]
+    if unexpected or missing:
+        raise AssertionError(f"caveat lines, unexpected {unexpected!r}, missing {missing!r}\n{stdout}")
+    applied = []
+    for name, pattern, replacement in CALLS_CAVEATS:
+        stdout, count = pattern.subn(replacement, stdout)
+        if count:
+            applied.append(name)
+    if POINTER_NOTE in lines:
+        stdout = stdout.replace(POINTER_NOTE + "\n", "")
+    stderr, count = CALLS_SUMMARY.subn("", stderr)
+    if count:
+        applied.append("work summary")
+    return (status, stdout, stderr), applied
 
 
 def observe(case, result, *, reference=False):
@@ -450,7 +556,7 @@ def check(candidate=None, select=(), report=None, pending=None):
                 original = run(reference, case, root)
                 expected = observe(case, original, reference=True)
                 candidate_result = None
-                capstone_result = None
+                caveats = []
                 is_pending = bool(case.args) and case.args[0] in missing
                 if is_pending:
                     waiting.append(case.name)
@@ -462,24 +568,23 @@ def check(candidate=None, select=(), report=None, pending=None):
                         # The candidate prints version 2 digests.
                         original = fingerprint_v2(case, root)
                         expected = observe(case, original, reference=True)
+                    if case.args[0] == "str":
+                        result, caveats = str_caveats(case, result)
+                    elif case.args[0] == "calls":
+                        result, caveats = calls_caveats(case, result)
                     if observe(case, result) != expected:
                         raise AssertionError(f"reference {original!r}\ncandidate {result!r}")
                 else:
                     result = original
-                if case.reference_no_capstone and report is not None:
-                    # The decoder-based reference, kept for the attribution
-                    # that the Rust str does not do yet.
-                    capstone_result = run(reference, Case(case.name, case.args, case.mode), root)
                 results[case.name] = result
                 if report is not None:
                     observations.append({
                         "name": case.name, "mode": case.mode,
                         "args": [normalize_paths(a, root) for a in case.args],
                         "reference": (original[0], *(normalize_paths(v, root) for v in original[1:])),
-                        "reference_capstone": None if capstone_result is None else (
-                            capstone_result[0], *(normalize_paths(v, root) for v in capstone_result[1:])),
                         "candidate": None if candidate_result is None else (
                             candidate_result[0], *(normalize_paths(v, root) for v in candidate_result[1:])),
+                        "caveats": caveats,
                         "pending": is_pending,
                     })
             except (AssertionError, ValueError) as e:

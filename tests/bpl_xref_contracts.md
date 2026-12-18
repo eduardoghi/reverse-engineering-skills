@@ -22,18 +22,38 @@ arguments, and captured process observations. Keep reports from local corpora ou
   Array order, duplicate keys, scalar types, and the presence of fields affect the comparison.
 - The candidate prints version 2 fingerprints. Its text cases compare with the reference run
   with the line `bpl-xref fingerprint v2` before the input of every SHA-256 and `v2:` before
-  each digest, which is the version 2 definition over the same lines. A case lists the lines
-  of the functions whose flow the candidate does not trust (`partial`), such as the case tables
-  that a fixture with relocations leaves unrelocated.
+  each digest, which is the version 2 definition over the same lines. A case may list the
+  lines of the functions whose flow the candidate does not trust (`partial`). No case needs
+  one now, since the case tables of the fixtures are relocated.
 - Usage and diagnostics compare the exit status, channel, and stable evidence. Exact help
   layout, platform-specific file errors, and Python traceback details are outside the contract.
 - Independent assertions use fixture addresses and values for the nested case table,
   published method names, DFM collections and events, and the fingerprint of a fixture moved
   to another address, in version 1 for the reference and version 2 for the candidate, from the
   canonical lines written in the test. The test cases reproduce the patterns found during prior audits.
-- The `str` cases compare the candidate with the reference without Capstone, which names the
-  function by the nearest prologue. The report also records the reference with Capstone, whose
-  attribution the candidate does not do yet.
+- The `str` cases compare the candidate with the reference with Capstone. Three differences
+  are caveats, rewritten to the reference form before the comparison and listed per case in
+  the report under `caveats`. Each case lists the exact lines that the first two caveats
+  rewrite, so a line marked or demoted outside that list, or one of the list that is missing,
+  fails, and so does any other difference.
+  - `unverified operand`. The candidate writes `ref?` for a pointer that no exact flow confirms
+    as the operand of an instruction. The reference does not check the operand.
+  - `reached, not proven exclusive`. The candidate writes `reached from 0xX, not proven exclusive`
+    where only the window of the claims keeps other starts from being excluded. The reference
+    writes `function 0xX` for the nearest start whose flow reaches the site, which proves reach
+    and not ownership.
+  - `attribution summary`. The candidate ends stderr with its owner and operand counts, exactly
+    when a reference in code is listed. The line that says no owner was determined is not part
+    of it, and fails the comparison.
+  `str without decoder` stays a reference-only check of the nearest prologue line.
+- The `calls` cases compare the candidate with the reference with Capstone in the same way,
+  with their own caveats, each case listing the exact lines that the first two rewrite.
+  - `unverified operand`. The candidate writes `ptr?` for a pointer in code that no exact flow
+    confirms as the operand of an instruction, and ends stdout with a note that says so. The
+    note is one of the listed lines.
+  - `reached, not proven exclusive`, as for `str`.
+  - `work summary`. The candidate ends stderr with the enumeration, owner and site counts of
+    its analysis session.
 - The reference-only decoder-blocked checks verify Python's documented fallback. The Rust
   executable will carry its decoder, so those invocations don't impose an optional Python
   dependency on the candidate.
