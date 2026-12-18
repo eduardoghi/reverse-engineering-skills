@@ -1478,10 +1478,14 @@ register at the entry of every block, and `Solution::state_before` the
 values before one instruction. No command uses it yet. A value is a constant,
 the entry value of a register plus a delta (for ESP, a frame address), known
 bits, any value that is not a frame address (`Top`), or any value (`TopF`);
-partial writes keep the other bits, every memory load gives `TopF`, and an
-exception handler starts with `TopF` everywhere. Each value lists the
-hypotheses it used, from the `CallEffects` of each call (the convention, a
-measure of the RTL, or that the call returns). The result is `Exact` only for
+partial writes keep the other bits, every memory load and every register
+outside the general ones gives `TopF`, and an exception handler starts with
+`TopF` everywhere. Each value lists the hypotheses it used, from the
+`CallEffects` of each call (the convention, a proof by the body under the
+convention, or a measure of the RTL), and `Solution::hypotheses` unites them
+over every point. A call that may not return adds none; it marks the points
+reached only if it returns, whose reach depends on `Returns`. The result is
+`Exact` only for
 a flow that every claim may use (`claim::flow_doubt`), built with exception
 frames and jump tables, without frame orphans or traps, and whose final
 states agree on the stack pointer; a weak flow is `Degraded` with its cause,
@@ -1490,7 +1494,11 @@ session before it runs and is bounded per flow by `64 * instructions + 4096`
 units, and the entry states by `96 * instructions + 4096` bytes, both
 reported as `CfgResource::Dataflow`. `examples/dataflow_probe.rs FILE LABEL
 [SAMPLE]` measures the steps per instruction of every flow and checks the
-fixed point against other visit orders and less precise inputs.
+fixed point against other visit orders and less precise inputs with
+`dataflow::audit`, whose work is charged to the session like the analysis but
+without the ceilings of the flow. A solution of a degraded flow is a
+diagnostic, and it and its views say so (`Solution::is_exact`,
+`StateView::is_fact`).
 
 ### Measurements
 

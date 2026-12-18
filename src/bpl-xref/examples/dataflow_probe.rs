@@ -121,6 +121,7 @@ fn main() {
     let starts: Vec<Va> = index.starts().iter().map(|start| start.va).collect();
     let mut classes: BTreeMap<String, u64> = BTreeMap::new();
     let mut hypotheses = [0u64; 4];
+    let mut needs_return = 0u64;
     let mut flows = 0u64;
     let mut failed = 0u64;
     let mut order_divergences = 0u64;
@@ -184,6 +185,7 @@ fn main() {
             for (at, hypothesis) in Hypothesis::ALL.iter().enumerate() {
                 hypotheses[at] += u64::from(solution.hypotheses().contains(*hypothesis));
             }
+            needs_return += u64::from(solution.metrics().needs_return_blocks > 0);
         }
         // The audit runs on every flow the evidence lets the dataflow read,
         // and on the diagnostics, without ceilings.
@@ -250,7 +252,7 @@ fn main() {
          \"order_divergences\":{order_divergences},\"monotone_violations\":{monotone_violations},\
          \"not_idempotent\":{not_idempotent},\"sound_flows\":{sound_flows},\
          \"frame_orphan_flows\":{orphan_flows},\"trap_flows\":{trap_flows},\
-         \"hypotheses\":{{\"abi-assumed\":{},\"abi-body\":{},\"rtl-measured\":{},\"returns\":{}}},\
+         \"hypotheses\":{{\"abi-assumed\":{},\"abi-body\":{},\"rtl-measured\":{},\"returns\":{}}},\"needs_return\":{needs_return},\
          \"dataflow_work\":{dataflow_work},\"decode_work\":{decode_work},\
          \"construction_session_work\":{},\"session_limit\":{session_limit},\
          \"construction_work\":{}}}",
