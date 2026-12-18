@@ -1471,6 +1471,27 @@ search of the ancestors in a reach set are charged by the length of the
 chain before they run. The summary of a function reads the calls that its
 flow keeps, so every function is decoded once, by the hashing pass.
 
+### Local dataflow
+
+`dataflow::analyse` computes, for one flow already built, the value of each
+register at the entry of every block, and `Solution::state_before` the
+values before one instruction. No command uses it yet. A value is a constant,
+the entry value of a register plus a delta (for ESP, a frame address), known
+bits, any value that is not a frame address (`Top`), or any value (`TopF`);
+partial writes keep the other bits, every memory load gives `TopF`, and an
+exception handler starts with `TopF` everywhere. Each value lists the
+hypotheses it used, from the `CallEffects` of each call (the convention, a
+measure of the RTL, or that the call returns). The result is `Exact` only for
+a flow that every claim may use (`claim::flow_doubt`), built with exception
+frames and jump tables, without frame orphans or traps, and whose final
+states agree on the stack pointer; a weak flow is `Degraded` with its cause,
+and a quota gives `Incomplete` with no state. The work is charged to the
+session before it runs and is bounded per flow by `64 * instructions + 4096`
+units, and the entry states by `96 * instructions + 4096` bytes, both
+reported as `CfgResource::Dataflow`. `examples/dataflow_probe.rs FILE LABEL
+[SAMPLE]` measures the steps per instruction of every flow and checks the
+fixed point against other visit orders and less precise inputs.
+
 ### Measurements
 
 The probe builds real flows and reports budget and cache counters:
