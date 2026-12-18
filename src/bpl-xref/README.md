@@ -1590,6 +1590,53 @@ without the ceilings of the flow. A solution of a degraded flow is a
 diagnostic, and it and its views say so (`Solution::is_exact`,
 `StateView::is_fact`).
 
+### Value queries
+
+`Analysis::values` answers the value of a register before or after an
+instruction of a function (`values::ValueQuery`). No command uses it yet. The
+answer is read only through `ValueAnswer::assert`, which gives the value of a
+`Proven` answer alone, and `ValueAnswer::hint`, which gives any value with its
+evidence. In this version only a `Proven` answer has a value.
+
+- `Proven` comes from an exact flow and an exact dataflow that reached the
+  point. It carries the hypotheses of the value (none for the code alone,
+  `RtlMeasured`, `AbiBodyUnderAbi` or `AbiAssumed` from the calls crossed) and,
+  apart, the reach hypothesis `Returns` when the point is reached only if a
+  call returns.
+- `Degraded` gives the cause of a weak flow or of a stack conflict, without a
+  value.
+- `Incomplete` gives the quota that stopped the flow, the effect of one of its
+  calls, the analysis or the query, without a value.
+- `NotAnalyzed` is a start where no flow begins, a point outside the
+  instructions of the flow or inside one, `After` an instruction that does not
+  go on to the next one alone (a branch, a return), a point the dataflow does
+  not reach, or a location that is not a general register.
+
+Per function, the flow comes from the cache of the session, the targets of its
+calls not prepared yet are prepared with the same cache and session (the flow
+is asked again only when they did that), and one decoding of the flow serves
+the program of the dataflow, the placement of the points and the reading of
+the body of the function. The exact solution stays with its flow in the cache,
+so a later query of the function decodes only the blocks of its points. A
+quota that refused the effect of one of the calls of a function, before its
+target or while reading its body, makes every answer of the function
+`Incomplete`, since with more budget the call could have another effect. So a
+`Proven` answer never changes with the budget.
+
+The queries are deduplicated, sorted by function and by the address of the
+point, and asked in batches of `VALUE_BATCH` (128). The sorts and the linear
+passes are charged before any flow, with the answers in the order of the
+input, the order and the distinct queries with their answers. A function is
+analysed once, with all its queries, in the batch where they begin, and the
+buffers of its points are charged as they grow. The first batch with a query
+that a quota of the session refused is the last one asked, so the answers of
+its last function in later batches are replaced, and every later query of the
+session is `Incomplete` with that quota. A quota of one flow (`FlowWork`, the
+ceiling of the dataflow) refuses the queries of its function alone, since it
+does not depend on the work done before. `Analysis::value_stats` and
+`Analysis::effect_stats` count the work of each phase and the reuse of flows,
+solutions and bodies.
+
 ### Measurements
 
 The probe builds real flows and reports budget and cache counters:
