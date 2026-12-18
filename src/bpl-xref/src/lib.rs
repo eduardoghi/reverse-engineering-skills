@@ -3,6 +3,7 @@
 #![cfg_attr(not(test), forbid(unsafe_code))]
 #![cfg_attr(test, deny(unsafe_code))]
 
+pub mod abi;
 mod address;
 pub mod analysis;
 mod calls;
