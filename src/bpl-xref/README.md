@@ -796,6 +796,13 @@ scratch and administrative capacity in the bound session. The 32-entry and
 memory limits are both rechecked after eviction attempts, so a failed eviction
 charge never allows an extra entry to be inserted.
 
+An entry may also keep the exact solution of the dataflow of its flow, for the
+value queries. The fact is evicted, cleared and dropped with its flow, so it is
+never read for a flow that the cache rebuilt, and a solution of another session
+or of a flow the cache does not hold is not kept. Its slots are allocated with
+the first fact, once, like the other administrative vectors, and its retained
+bytes count toward the memory that makes the cache evict.
+
 ### Re-decoding and amplification
 
 A miss for a key among the last 128 evicted keys is a reconstruction. Its
