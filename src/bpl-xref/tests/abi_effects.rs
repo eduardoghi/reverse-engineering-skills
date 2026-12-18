@@ -8,12 +8,11 @@ use bpl_xref::abi::{
     NameInfo, SAVED, SelfKind, SigCompleteness, StackKnowledge, TableInfo, Target, VOLATILE,
     combine, rtl_table, signature,
 };
-use bpl_xref::cfg::{CallKind, CfgBudget, CfgError, CfgLimits, FlowCache, FlowOptions};
+use bpl_xref::cfg::{BuildKind, CfgBudget, CfgError, CfgLimits, FlowCache, FlowOptions};
 use bpl_xref::code_index::CodeIndex;
 use bpl_xref::dataflow::{
-    self, CallEffects, CallFlow, ConservativeEffects, DataflowOptions, DataflowResult, EAX, EBP,
-    EBX, ECX, EDI, EDX, ESI, ESP, Hypothesis, HypothesisSet, Kind, Preservation, StackDelta,
-    VisitOrder,
+    self, CallFlow, ConservativeEffects, DataflowOptions, DataflowResult, EAX, EBP, EBX, ECX, EDI,
+    EDX, ESI, ESP, Hypothesis, HypothesisSet, Kind, Preservation, StackDelta, VisitOrder,
 };
 use bpl_xref::locate::Exhaustion;
 use bpl_xref::x86::GprMask;
@@ -109,7 +108,10 @@ fn effects_with(
             &calls,
         )
         .unwrap();
-    let list = calls.iter().map(|call| effects.effect_of(call)).collect();
+    let list = calls
+        .iter()
+        .map(|call| effects.effect_of(flow, call).unwrap())
+        .collect();
     (list, effects.refused())
 }
 
@@ -669,21 +671,22 @@ fn an_effect_cache_refuses_another_image() {
         parts.push((image, imports, index));
     }
     let mut calls = Vec::new();
+    let mut caller_flows = Vec::new();
     for (image, imports, index) in &parts {
         let session = CfgLimits::for_budget(&budget, u64::from(image.image_size()));
         let mut cfg = CfgBudget::new(&mut budget, session);
-        let mut flows = FlowCache::new();
-        let flow = flows
-            .get(
+        let flow = cfg
+            .build_flow(
                 image,
                 index,
                 imports,
                 va(CALLER),
                 FlowOptions::LOCATE,
-                &mut cfg,
+                BuildKind::InitialDecode,
             )
             .unwrap();
         calls.push(flow.calls.clone());
+        caller_flows.push(flow);
     }
     let mut parent = Budget::default();
     let session = CfgLimits::for_budget(&parent, u64::from(parts[0].0.image_size()));
@@ -702,7 +705,7 @@ fn an_effect_cache_refuses_another_image() {
         .unwrap();
     assert_eq!(cache.image(), Some(image.id()));
     assert_ne!(cache.image(), Some(parts[1].0.id()));
-    let applied = cache.effect_of(&calls[0][0]);
+    let applied = cache.effect_of(&caller_flows[0], &calls[0][0]).unwrap();
     assert!(matches!(applied.table, TableInfo::Applied(_)));
     assert!(cache.version().is_some_and(|version| version.delphi5()));
     let stats = cache.stats();
@@ -714,13 +717,21 @@ fn an_effect_cache_refuses_another_image() {
     ));
     assert_eq!(cache.stats(), stats);
     assert_eq!(cache.image(), Some(parts[0].0.id()));
-    assert_eq!(cache.effect_of(&calls[0][0]), applied);
+    assert_eq!(
+        cache.effect_of(&caller_flows[0], &calls[0][0]).unwrap(),
+        applied
+    );
+    // the flow of the other image, whose call has the same RVAs, takes nothing from the cache
+    assert!(matches!(
+        cache.effect_of(&caller_flows[1], &calls[1][0]),
+        Err(CfgError::ImageMismatch)
+    ));
     // a cache of its own reads its own evidence
     let mut own = EffectCache::new();
     own.prepare(image, index, imports, &mut flows, &mut cfg, &calls[1])
         .unwrap();
     assert!(matches!(
-        own.effect_of(&calls[1][0]).table,
+        own.effect_of(&caller_flows[1], &calls[1][0]).unwrap().table,
         TableInfo::OtherVersion(_)
     ));
 }
@@ -1024,18 +1035,74 @@ fn an_exhausted_quota_leaves_the_default_with_its_cause() {
     assert!(per_flow > 0);
 }
 
-// The cache answers the dataflow with the default for a call it did not prepare.
+// The cache answers the dataflow with the default for a call it did not prepare, and a cache
+// that serves no image yet gives nothing.
 #[test]
 fn the_cache_gives_the_default_for_an_unprepared_call() {
-    let cache = EffectCache::new();
-    let call = bpl_xref::cfg::CallRef {
-        site_rva: CALLER,
-        target_rva: CALLEE,
-        target_known: true,
-        kind: CallKind::Local,
+    let mut pe = Pe::new();
+    pe.export("@Unit@Fn$qqrd", CALLEE);
+    pe.code(CALLEE, &[0xc2, 0x08, 0x00]);
+    caller(&mut pe, &[CALLEE]);
+    let data = pe.build();
+    let mut budget = Budget::default();
+    let image = PeView::parse(&data, &mut budget).unwrap();
+    let exports = ExportTable::parse(&image, &mut budget).unwrap();
+    let imports = ImportTable::parse(&image, &mut budget).unwrap();
+    let classes = ClassIndex::discover(&image, &mut budget).unwrap();
+    let index = CodeIndex::build(&image, &exports, &imports, &classes, &mut budget).unwrap();
+    let session = CfgLimits::for_budget(&budget, u64::from(image.image_size()));
+    let mut cfg = CfgBudget::new(&mut budget, session);
+    let mut flows = FlowCache::new();
+    let flow = flows
+        .get(
+            &image,
+            &index,
+            &imports,
+            va(CALLER),
+            FlowOptions::LOCATE,
+            &mut cfg,
+        )
+        .unwrap();
+    let options = DataflowOptions {
+        diagnostics: false,
+        order: VisitOrder::ReversePostorder,
     };
-    assert_eq!(cache.effect(&call), ConservativeEffects::SUMMARY);
-    assert_eq!(cache.effect_of(&call).fields, Fields::CONSERVATIVE);
+    let mut cache = EffectCache::new();
+    assert!(matches!(
+        cache.effect_of(flow, &flow.calls[0]),
+        Err(CfgError::ImageMismatch)
+    ));
+    assert!(matches!(
+        cache.analyse(&mut cfg, &image, flow, options),
+        Err(CfgError::ImageMismatch)
+    ));
+    let mut prepare_flows = FlowCache::new();
+    cache
+        .prepare(&image, &index, &imports, &mut prepare_flows, &mut cfg, &[])
+        .unwrap();
+    let effect = cache.effect_of(flow, &flow.calls[0]).unwrap();
+    assert_eq!(effect.fields, Fields::CONSERVATIVE);
+    assert_eq!(effect.summary(), ConservativeEffects::SUMMARY);
+    // a call that is not one of the flow is refused
+    let other = bpl_xref::cfg::CallRef {
+        site_rva: CALLER + 1,
+        ..flow.calls[0]
+    };
+    assert!(cache.effect_of(flow, &other).is_err());
+    let with_cache = cache.analyse(&mut cfg, &image, flow, options).unwrap();
+    let default = dataflow::analyse(&mut cfg, &image, flow, &ConservativeEffects, options).unwrap();
+    let (Some(with_cache), Some(default)) = (with_cache.facts(), default.facts()) else {
+        panic!("not exact");
+    };
+    for at in [CALLER, CALLER + 5] {
+        let a = with_cache
+            .state_before(&mut cfg, &image, flow, va(at))
+            .unwrap();
+        let b = default
+            .state_before(&mut cfg, &image, flow, va(at))
+            .unwrap();
+        assert_eq!(a, b);
+    }
 }
 
 // The count the body of a callee removes settles the reading of Self of its name.
@@ -1092,12 +1159,16 @@ fn esp_at_return(data: &[u8], abi: bool, at: u32) -> (Kind, HypothesisSet, bool)
             &flow.calls,
         )
         .unwrap();
-    let effects: &dyn CallEffects = if abi { &cache } else { &ConservativeEffects };
     let options = DataflowOptions {
         diagnostics: false,
         order: VisitOrder::ReversePostorder,
     };
-    let result = dataflow::analyse(&mut cfg, &image, flow, effects, options).unwrap();
+    let result = if abi {
+        cache.analyse(&mut cfg, &image, flow, options)
+    } else {
+        dataflow::analyse(&mut cfg, &image, flow, &ConservativeEffects, options)
+    }
+    .unwrap();
     let DataflowResult::Exact(solution) = &result else {
         panic!("{result:?}");
     };

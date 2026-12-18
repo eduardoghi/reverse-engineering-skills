@@ -35,6 +35,12 @@
 //! quota as its cause. A quota of one flow refuses that body only (`BodyRefusal::Exhausted`),
 //! and the target keeps what its name and the table give. An exhausted quota is never read as a
 //! fact or as an absence.
+//!
+//! Image. A `CallRef` does not name its image, and an entry is found by the RVA of its target.
+//! So the cache keeps to the image of its first preparation and gives its effects to the
+//! dataflow only through [`EffectCache::analyse`], which refuses a flow of another image before
+//! any call is read. The cache does not implement [`CallEffects`] itself, and
+//! [`EffectCache::effect_of`] takes the flow of the call with it.
 
 use std::collections::BTreeMap;
 
@@ -42,13 +48,13 @@ use super::body::{BodyFacts, BodyRefusal, SAVED, read_body};
 use super::rtl_table::{self, RtlRow, VersionEvidence, saved_bits};
 use super::{SelfKind, SigCompleteness, StackKnowledge, Stop, settle_self, signature};
 use crate::cfg::{
-    CallKind, CallRef, CfgBudget, CfgError, CfgResource, CfgStop, FlowCache, FlowOptions,
+    CallKind, CallRef, CfgBudget, CfgError, CfgResource, CfgStop, Flow, FlowCache, FlowOptions,
     UnresolvedReason,
 };
 use crate::code_index::CodeIndex;
 use crate::dataflow::{
-    CallEffects, CallFlow, CallSummary, ConservativeEffects, EAX, EBP, EBX, EDI, ESI, ESP,
-    Hypothesis, HypothesisSet, Preservation, StackDelta,
+    self, CallEffects, CallFlow, CallSummary, ConservativeEffects, DataflowOptions, DataflowResult,
+    EAX, EBP, EBX, EDI, ESI, ESP, Hypothesis, HypothesisSet, Preservation, StackDelta,
 };
 use crate::locate::Exhaustion;
 use crate::symbols::{ImportTable, ImportTarget};
@@ -474,12 +480,31 @@ impl EffectCache {
         self.image
     }
 
-    /// The effect of the calls of `call`, or the default when its target was not prepared.
-    /// A `CallRef` does not carry its image, so the entry is found by the RVA of the target
-    /// alone. The caller must pass only calls of flows of [`EffectCache::image`], which it can
-    /// compare with `PeView::id`. A call of another image would take the effect of whatever
-    /// target of this image has that RVA.
-    pub fn effect_of(&self, call: &CallRef) -> CallEffect {
+    /// The effect of `call`, a call of `flow`, or the default when its target was not prepared.
+    /// A flow of another image than the cache, or a call that is not one of the flow, is
+    /// refused, since the entry is found by the RVA of the target alone.
+    pub fn effect_of(&self, flow: &Flow, call: &CallRef) -> Result<CallEffect, CfgError> {
+        self.check(flow)?;
+        let found = flow
+            .calls
+            .binary_search_by_key(&call.site_rva, |own| own.site_rva)
+            .is_ok_and(|at| flow.calls[at] == *call);
+        if !found {
+            return Err(CfgError::Internal("the call is not one of the flow"));
+        }
+        Ok(self.lookup(call))
+    }
+
+    /// Refuses a flow of another image than the one the cache serves.
+    fn check(&self, flow: &Flow) -> Result<(), CfgError> {
+        if self.image == Some(flow.key.image_id) {
+            Ok(())
+        } else {
+            Err(CfgError::ImageMismatch)
+        }
+    }
+
+    fn lookup(&self, call: &CallRef) -> CallEffect {
         let target = target_of(call);
         match key(target) {
             None => CallEffect::conservative(target),
@@ -488,6 +513,36 @@ impl EffectCache {
                 ..CallEffect::conservative(target)
             }),
         }
+    }
+
+    /// The dataflow of `flow` with the effects of the cache. A flow of another image than the
+    /// cache, or than `image`, is refused with `CfgError::ImageMismatch` before any call is read,
+    /// so no call takes the effect of a target of another image.
+    pub fn analyse(
+        &self,
+        budget: &mut CfgBudget<'_>,
+        image: &PeView<'_>,
+        flow: &Flow,
+        options: DataflowOptions,
+    ) -> Result<DataflowResult, CfgError> {
+        self.check(flow)?;
+        dataflow::analyse(budget, image, flow, &Bound(self), options)
+    }
+
+    /// [`dataflow::audit`] of `flow` with the effects of the cache, refused as in
+    /// [`EffectCache::analyse`] for a flow of another image.
+    pub fn audit(
+        &self,
+        budget: &mut CfgBudget<'_>,
+        image: &PeView<'_>,
+        flow: &Flow,
+        seed: u64,
+    ) -> Result<Option<dataflow::Audit>, CfgError> {
+        self.check(flow)?;
+        if flow.key.image_id != image.id() {
+            return Err(CfgError::ImageMismatch);
+        }
+        dataflow::audit(budget, image, flow, &Bound(self), seed)
     }
 
     /// Prepares the targets of `calls` not prepared yet, in their order. Flows of local callees
@@ -730,12 +785,14 @@ impl EffectCache {
     }
 }
 
-/// Like [`EffectCache::effect_of`], the summary is found by the RVA of the target, so the
-/// dataflow must run over a flow of the image of the cache.
-impl CallEffects for EffectCache {
+/// The effects of a cache for the dataflow of a flow that [`EffectCache::analyse`] checked to be
+/// of the image of the cache. The summary is found by the RVA of the target.
+struct Bound<'c>(&'c EffectCache);
+
+impl CallEffects for Bound<'_> {
     fn effect(&self, site: &CallRef) -> CallSummary {
         key(target_of(site))
-            .and_then(|key| self.entries.get(&key))
+            .and_then(|key| self.0.entries.get(&key))
             .map_or(ConservativeEffects::SUMMARY, CallEffect::summary)
     }
 }

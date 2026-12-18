@@ -425,12 +425,14 @@ and may not return.
 `EffectCache::prepare` does the work of the callees before the dataflow asks, since
 `CallEffects::effect` takes no budget. A cache belongs to the image of its first
 preparation, and the evidence of the version with it, so it refuses another image
-(`CfgError::ImageMismatch`). A `CallRef` does not carry its image, so `effect_of` and
-`CallEffects::effect` find the effect by the RVA of the target, and the caller passes only
-calls of that image (`EffectCache::image`). Their flows (`FlowOptions::LOCATE`), the reading of
-their bodies and of their names and the bytes of the rows are charged to the session. The
-first quota of the session ends the preparation and every target not prepared keeps the
-default with that quota as its cause. A quota of one flow refuses that body only.
+(`CfgError::ImageMismatch`). A `CallRef` does not carry its image and the effect is found by
+the RVA of the target, so the cache does not implement `CallEffects` itself. The dataflow
+reads it only through `EffectCache::analyse` and `EffectCache::audit`, and `effect_of` takes
+the flow with its call, all of which refuse a flow of another image before reading any call.
+Their flows (`FlowOptions::LOCATE`), the reading of their bodies and of their names and the
+bytes of the rows are charged to the session. The first quota of the session ends the
+preparation and every target not prepared keeps the default with that quota as its cause. A
+quota of one flow refuses that body only.
 `examples/effects_probe.rs FILE LABEL [table]` counts the sources and their costs per call
 site, and with `table` measures the rows of a package. `BPL_XREF_EFFECTS=abi` makes
 `examples/dataflow_probe.rs` use these effects.
