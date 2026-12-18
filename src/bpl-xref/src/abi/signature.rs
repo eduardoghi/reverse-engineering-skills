@@ -158,6 +158,14 @@ fn is_metaclass(param: &Param, name: &[u8]) -> bool {
 
 fn class_of(param: &Param, name: &[u8]) -> Class {
     let mods = param.mods();
+    // A method pointer passed by value is written `ynp` before its procedural type, and the
+    // callee removes its two dwords. Only `r` makes it one pointer.
+    if mods.has(Mods::CLOSURE) && !mods.has(Mods::REFERENCE) {
+        return match param.ty() {
+            Ty::Proc { .. } => Class::Stack(2),
+            _ => Class::Unknown,
+        };
+    }
     if mods.has(Mods::POINTER) || mods.has(Mods::REFERENCE) {
         return Class::Word;
     }
@@ -166,7 +174,6 @@ fn class_of(param: &Param, name: &[u8]) -> Class {
         Ty::Prim(b'j' | b'd') => Class::Stack(2),
         Ty::Prim(b'f') => Class::Stack(1),
         Ty::Prim(b'g') => Class::Stack(3),
-        Ty::Proc { .. } if mods.has(Mods::CLOSURE) => Class::Stack(2),
         Ty::Named { .. } => match param.named(name) {
             Some(text) if POINTER_NAMED.contains(&text) || text.starts_with(INTERFACE_TEMPLATE) => {
                 Class::Word

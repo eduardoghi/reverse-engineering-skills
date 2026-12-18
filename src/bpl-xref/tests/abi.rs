@@ -429,6 +429,23 @@ fn enormous_names_cost_what_they_read() {
     assert!(work(&repeats) <= 4 * repeats.len() as u64 + 64);
 }
 
+// A method pointer written `ynp` before its procedural type is passed by value, two dwords that
+// the callee removes, as the `ret 8` of such routines in Delphi 5 packages shows. Only `r` makes
+// it one pointer in a register.
+#[test]
+fn a_method_pointer_with_a_pointer_modifier_takes_two_stack_dwords() {
+    let s = sig(b"@Unit@Fn$qqrynpqqrp14System@TObject$v");
+    assert_eq!(s.params()[0].ty(), Ty::Proc { params: 1 });
+    assert_eq!(locs(&s), [stack(0, 2)]);
+    assert_eq!(s.stack(), StackKnowledge::Exact(2));
+    let s = sig(b"@Unit@TFoo@SetOnEvent$qqrynpqqrp14System@TObject$v");
+    assert_eq!(locs(&s), [stack(0, 2)]);
+    assert_eq!(s.stack(), StackKnowledge::Exact(2));
+    let s = sig(b"@Unit@Fn$qqrrynpqqrp14System@TObject$v");
+    assert_eq!(locs(&s), [EAX]);
+    assert_eq!(s.stack(), StackKnowledge::Exact(0));
+}
+
 #[test]
 fn mixed_conventions() {
     let s = sig(b"@Unit@TFoo@Bar$qqsi");
