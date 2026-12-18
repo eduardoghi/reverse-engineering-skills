@@ -20,7 +20,9 @@
 //!   against the convention. A read and a reload are needed for a restore but prove none. The
 //!   reload may not bring the entry value back on every path, and telling that apart needs the
 //!   stack positions of the dataflow, so such a register is neither destroyed nor proven kept
-//!   here, and stays under the convention.
+//!   here, and stays under the convention. An instruction that reads the register and loads
+//!   from memory in one step, such as `add ebx, [eax]`, counts as both, so `add ebx, [eax]; ret`
+//!   leaves EBX under the convention too.
 
 use crate::PeView;
 use crate::cfg::{

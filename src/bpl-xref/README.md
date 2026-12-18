@@ -398,7 +398,10 @@ and may not return.
   the body has no tail and no other exit, such as a far return. The `ret` of a finally body
   goes to the pushed continuation and is left out. The body proves `NoReturn` only when it has no `ret`, tail, unresolved call or
   other exit. A callee-saved register it writes while it cannot give the entry value back
-  (no load or `pop` writes it, or nothing in the body reads it) is destroyed.
+  (no load or `pop` writes it, or nothing in the body reads it) is destroyed. A read and a
+  reload prove no restore, and without stack positions an instruction that reads the
+  register and loads from memory in one step, such as `add ebx, [eax]`, also leaves it
+  `Assumed`.
 - A row of the table holds what the flow of an `@System@@` routine of a Delphi 5 package
   shows (the bytes removed, the callee-saved registers a leaf never writes, the ones it
   destroys) with the SHA-256 of its bytes. Only helpers that the public `System` unit of
