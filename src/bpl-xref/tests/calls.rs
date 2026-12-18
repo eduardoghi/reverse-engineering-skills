@@ -642,8 +642,10 @@ fn a_refused_attribution_marks_every_site_and_states_no_owner() {
     let report = report.unwrap();
     assert!(
         out.contains(&format!(
-            "    call? 0x{:08x}\n        owner not determined (work budget)\n",
-            va(START + 3).0
+            "    call? 0x{:08x}\n        owner not determined (work budget)\n        \
+             nearest prologue 0x{:08x}, not checked to reach it\n",
+            va(START + 3).0,
+            va(START).0
         )),
         "{out}"
     );
