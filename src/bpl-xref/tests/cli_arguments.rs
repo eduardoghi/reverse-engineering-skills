@@ -56,8 +56,9 @@ fn a_negative_looking_argument_keeps_the_answer_of_every_existing_command() {
     let unrecognized = |usage: &str, rest: &str| {
         format!("usage: bpl-xref {usage}\nbpl-xref: error: unrecognized arguments: {rest}\n")
     };
-    let missing =
-        |value: &str| format!("bpl-xref: {value}: No such file or directory (os error 2)\n");
+    // Error 2 is a missing file on both Linux and Windows, each with its own text.
+    let not_found = std::io::Error::from_raw_os_error(2);
+    let missing = |value: &str| format!("bpl-xref: {value}: {not_found}\n");
     let flags_pair = "usage: bpl-xref flags [-h] file [start end]\n\
                       bpl-xref: error: flags needs both START and END, or neither\n";
     let flags_hex = "bpl-xref: error: flags: START and END must be hex addresses\n";
