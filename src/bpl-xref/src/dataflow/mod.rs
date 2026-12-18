@@ -52,6 +52,9 @@ mod solve;
 mod state;
 mod transfer;
 
+#[cfg(test)]
+mod tests;
+
 pub use domain::{
     EAX, EBP, EBX, ECX, EDI, EDX, ESI, ESP, GPRS, Gpr, Kind, Part, VALUE_HEIGHT, Value,
 };
