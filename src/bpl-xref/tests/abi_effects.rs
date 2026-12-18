@@ -1,0 +1,835 @@
+#![forbid(unsafe_code)]
+//! Call effects of `abi` over generated images. The sources of each field, their precedence, the
+//! quotas of the preparation and the dataflow reading the effects. Names are of the standard RTL
+//! or synthetic.
+
+use bpl_xref::abi::{
+    BodyFacts, BodyInfo, BodyRefusal, CallEffect, Conflicts, EffectCache, EffectEvidence, Fields,
+    NameInfo, SAVED, SelfKind, StackKnowledge, TableInfo, Target, VOLATILE, combine, rtl_table,
+};
+use bpl_xref::cfg::{CallKind, CfgBudget, CfgLimits, FlowCache, FlowOptions};
+use bpl_xref::code_index::CodeIndex;
+use bpl_xref::dataflow::{
+    self, CallEffects, CallFlow, ConservativeEffects, DataflowOptions, DataflowResult, EAX, EBP,
+    EBX, ECX, EDI, EDX, ESI, ESP, Hypothesis, HypothesisSet, Kind, Preservation, StackDelta,
+    VisitOrder,
+};
+use bpl_xref::locate::Exhaustion;
+use bpl_xref::x86::GprMask;
+use bpl_xref::{Budget, ClassIndex, ExportTable, ImportTable, Limits, PeView, Va};
+
+#[path = "support/locate_images.rs"]
+mod locate_images;
+use locate_images::*;
+
+#[path = "support/exception_images.rs"]
+mod exception_images;
+
+const CALLER: u32 = 0x1100;
+/// EBX and EDI in a mask of `bpl_xref::x86`.
+const X86_EBX: u16 = 1 << 1;
+const X86_EDI: u16 = 1 << 5;
+const SLOT: u32 = 0x4080;
+
+fn va(rva: u32) -> Va {
+    Va(BASE + u64::from(rva))
+}
+
+/// `call rel32` at `site` to `target`.
+fn call(site: u32, target: u32) -> Vec<u8> {
+    let end = va(site + 5).0 as u32;
+    let mut bytes = vec![0xe8];
+    bytes.extend_from_slice(&(va(target).0 as u32).wrapping_sub(end).to_le_bytes());
+    bytes
+}
+
+/// A caller at `CALLER` that calls each target in order and returns.
+fn caller(pe: &mut Pe, targets: &[u32]) {
+    let mut pc = CALLER;
+    for &target in targets {
+        pe.code(pc, &call(pc, target));
+        pc += 5;
+    }
+    pe.code(pc, &[0xc3]);
+}
+
+fn generous() -> (Limits, Option<CfgLimits>) {
+    (
+        Limits {
+            file_bytes: 1 << 20,
+            read_bytes: 1 << 20,
+            memory_bytes: 1 << 30,
+            work: 1 << 40,
+        },
+        None,
+    )
+}
+
+/// Effects of the calls of the flow at `CALLER`, prepared under `limits` (the session limits
+/// derived from the parent when `None`), with the stats and the quota that stopped them.
+fn effects_with(
+    data: &[u8],
+    limits: (Limits, Option<CfgLimits>),
+) -> (Vec<CallEffect>, Option<Exhaustion>) {
+    let mut budget = Budget::default();
+    let image = PeView::parse(data, &mut budget).unwrap();
+    let exports = ExportTable::parse(&image, &mut budget).unwrap();
+    let imports = ImportTable::parse(&image, &mut budget).unwrap();
+    let classes = ClassIndex::discover(&image, &mut budget).unwrap();
+    let index = CodeIndex::build(&image, &exports, &imports, &classes, &mut budget).unwrap();
+    let session = CfgLimits::for_budget(&budget, u64::from(image.image_size()));
+    let mut cfg = CfgBudget::new(&mut budget, session);
+    let mut flows = FlowCache::new();
+    let flow = flows
+        .get(
+            &image,
+            &index,
+            &imports,
+            va(CALLER),
+            FlowOptions::LOCATE,
+            &mut cfg,
+        )
+        .unwrap();
+    let calls = flow.calls.clone();
+    let mut parent = Budget::new(limits.0);
+    let session = limits
+        .1
+        .unwrap_or_else(|| CfgLimits::for_budget(&parent, u64::from(image.image_size())));
+    let mut effects_cfg = CfgBudget::new(&mut parent, session);
+    let mut effects_flows = FlowCache::new();
+    let mut effects = EffectCache::new();
+    effects
+        .prepare(
+            &image,
+            &index,
+            &imports,
+            &mut effects_flows,
+            &mut effects_cfg,
+            &calls,
+        )
+        .unwrap();
+    let list = calls.iter().map(|call| effects.effect_of(call)).collect();
+    (list, effects.refused())
+}
+
+fn effects(data: &[u8]) -> Vec<CallEffect> {
+    let (list, refused) = effects_with(data, generous());
+    assert_eq!(refused, None);
+    list
+}
+
+fn one(pe: &mut Pe, callee: u32, bytes: &[u8]) -> CallEffect {
+    pe.code(callee, bytes);
+    caller(pe, &[callee]);
+    let list = effects(&pe.build());
+    assert_eq!(list.len(), 1);
+    list[0]
+}
+
+fn pops(bytes: u16) -> StackDelta {
+    StackDelta::CalleePops(bytes)
+}
+
+fn facts(pops: Option<u16>) -> BodyFacts {
+    BodyFacts {
+        returns: u32::from(pops.is_some()),
+        pops,
+        ret_pops: pops,
+        ..BodyFacts::default()
+    }
+}
+
+// Field by field, an effect without a source is the default of the dataflow.
+#[test]
+fn an_effect_without_a_source_destroys_eax_ecx_and_edx_field_by_field() {
+    let fields = Fields::CONSERVATIVE;
+    for register in [EAX, ECX, EDX] {
+        assert!(fields.clobbers.value.0 & (1 << register) != 0);
+    }
+    assert_eq!(fields.clobbers.value, VOLATILE);
+    assert_eq!(fields.result.value, GprMask(1 << EAX));
+    for field in fields.preserved {
+        assert_eq!(field.value, Some(Preservation::Assumed));
+        assert_eq!(field.source, EffectEvidence::AbiAssumed);
+    }
+    assert_eq!(fields.stack.value, StackDelta::Unknown);
+    assert_eq!(fields.stack.source, EffectEvidence::Unknown);
+    assert_eq!(fields.flow.value, CallFlow::MayNotReturn);
+    assert_eq!(fields.summary(), ConservativeEffects::SUMMARY);
+    let (fields, conflicts) = combine(None, None, None);
+    assert_eq!(fields, Fields::CONSERVATIVE);
+    assert_eq!(conflicts, Conflicts(0));
+    let effect = CallEffect::conservative(Target::Local(0x1000));
+    assert_eq!(effect.summary(), ConservativeEffects::SUMMARY);
+}
+
+/// Bodies, rows and names that `combine` meets, for the properties.
+type Sources = (
+    Vec<Option<BodyFacts>>,
+    Vec<Option<&'static rtl_table::RtlRow>>,
+    Vec<Option<StackKnowledge>>,
+);
+
+fn sources() -> Sources {
+    let mut bodies = vec![None];
+    for pops in [None, Some(0), Some(4), Some(12)] {
+        for tails in [0, 1] {
+            for unrestored in [0u16, X86_EBX, X86_EBX | X86_EDI] {
+                for no_return in [false, true] {
+                    bodies.push(Some(BodyFacts {
+                        returns: u32::from(pops.is_some()),
+                        pops: pops.filter(|_| tails == 0),
+                        ret_pops: pops,
+                        tails,
+                        no_return: no_return && pops.is_none() && tails == 0,
+                        unrestored: GprMask(unrestored),
+                        written: GprMask(unrestored),
+                        ..BodyFacts::default()
+                    }));
+                }
+            }
+        }
+    }
+    bodies.push(Some(BodyFacts {
+        returns: 2,
+        pops_conflict: true,
+        ..BodyFacts::default()
+    }));
+    let mut rows = vec![None];
+    rows.extend(rtl_table::ROWS.iter().take(40).map(Some));
+    rows.push(rtl_table::row(b"@System@@TryFinallyExit$qqrv"));
+    rows.push(rtl_table::ROWS.iter().find(|row| row.unrestored != 0));
+    let names = vec![
+        None,
+        Some(StackKnowledge::Unknown),
+        Some(StackKnowledge::Exact(0)),
+        Some(StackKnowledge::Exact(1)),
+        Some(StackKnowledge::Exact(3)),
+        Some(StackKnowledge::Range { min: 1, max: 2 }),
+    ];
+    (bodies, rows, names)
+}
+
+// No combination of sources loses EAX, ECX or EDX, gives `Returns`, keeps a register the body or
+// the table shows destroyed, or drops the hypothesis its stack needs.
+#[test]
+fn every_combination_keeps_the_volatile_registers_and_the_hypotheses_of_its_stack() {
+    let (bodies, rows, names) = sources();
+    let mut seen = 0;
+    for body in &bodies {
+        for &row in &rows {
+            for &name in &names {
+                let (fields, conflicts) = combine(row, body.as_ref(), name);
+                let summary = fields.summary();
+                assert_eq!(summary.clobbers.0 & VOLATILE.0, VOLATILE.0);
+                assert_eq!(summary.result, GprMask(1 << EAX));
+                assert_ne!(summary.flow, CallFlow::Returns);
+                if summary.flow == CallFlow::NoReturn {
+                    assert!(body.is_some_and(|facts| facts.no_return));
+                    assert_eq!(fields.flow.source, EffectEvidence::BodyProven);
+                }
+                for (at, register) in SAVED.iter().enumerate() {
+                    let gone = body.is_some_and(|facts| facts.unrestored.contains(*register))
+                        || row.is_some_and(|row| row.unrestored & (1 << at) != 0);
+                    if gone {
+                        assert_eq!(fields.preserved[at].value, None);
+                        let dataflow = [EBX, ESI, EDI, EBP][at];
+                        assert!(summary.clobbers.0 & (1 << dataflow) != 0);
+                        assert!(summary.preserved.iter().all(|&(reg, _)| reg != dataflow));
+                    }
+                    if fields.preserved[at].value == Some(Preservation::Measured) {
+                        assert!(row.is_some_and(|row| row.kept & (1 << at) != 0));
+                    }
+                }
+                let expected = match (summary.stack, fields.stack.source) {
+                    (StackDelta::Unknown, _) => HypothesisSet::EMPTY,
+                    (_, EffectEvidence::RtlTable { .. }) => {
+                        HypothesisSet::of(Hypothesis::RtlMeasured)
+                    }
+                    (_, EffectEvidence::BodyProven) => HypothesisSet::EMPTY,
+                    (_, EffectEvidence::DecoratedName(_)) => {
+                        HypothesisSet::of(Hypothesis::AbiAssumed)
+                    }
+                    (stack, source) => panic!("{stack:?} from {source:?}"),
+                };
+                assert_eq!(summary.stack_hypotheses, expected);
+                // a count the body proves is never set aside for the table or the name
+                if let Some(proved) = body.and_then(|facts| facts.pops)
+                    && !conflicts.has(Conflicts::TABLE_BODY)
+                {
+                    assert_eq!(summary.stack, pops(proved));
+                }
+                // a body that contradicts a count never lets it through
+                if let StackDelta::CalleePops(count) = summary.stack
+                    && let Some(facts) = body
+                {
+                    assert!(!facts.pops_conflict);
+                    assert!(facts.ret_pops.is_none_or(|ret| ret == count));
+                }
+                seen += 1;
+            }
+        }
+    }
+    assert!(seen > 2000);
+}
+
+// The join is an upper bound of both sides, commutative and idempotent.
+#[test]
+fn the_join_of_two_effects_states_nothing_either_side_does_not() {
+    let (bodies, rows, names) = sources();
+    let mut all = Vec::new();
+    for body in bodies.iter().step_by(3) {
+        for &row in rows.iter().step_by(7) {
+            for &name in &names {
+                all.push(combine(row, body.as_ref(), name).0);
+            }
+        }
+    }
+    for a in &all {
+        assert_eq!(a.join(a), *a);
+        for b in all.iter().step_by(5) {
+            let joined = a.join(b);
+            assert!(a.le(&joined) && b.le(&joined), "{a:?} {b:?}");
+            assert_eq!(joined, b.join(a));
+        }
+    }
+}
+
+// A body `ret N` that contradicts the name wins, and the conflict is counted.
+#[test]
+fn the_body_overrules_the_name_and_the_conflict_is_counted() {
+    let (fields, conflicts) = combine(None, Some(&facts(Some(12))), Some(StackKnowledge::Exact(2)));
+    assert_eq!(fields.stack.value, pops(12));
+    assert_eq!(fields.stack.source, EffectEvidence::BodyProven);
+    assert_eq!(fields.summary().stack_hypotheses, HypothesisSet::EMPTY);
+    assert!(conflicts.has(Conflicts::NAME_BODY));
+
+    // a count outside the range of the name is a conflict too
+    let (fields, conflicts) = combine(
+        None,
+        Some(&facts(Some(16))),
+        Some(StackKnowledge::Range { min: 1, max: 2 }),
+    );
+    assert_eq!(fields.stack.value, pops(16));
+    assert!(conflicts.has(Conflicts::NAME_BODY));
+    let (_, conflicts) = combine(
+        None,
+        Some(&facts(Some(8))),
+        Some(StackKnowledge::Range { min: 1, max: 2 }),
+    );
+    assert_eq!(conflicts, Conflicts(0));
+
+    // the name alone gives its count under the convention
+    let (fields, _) = combine(None, None, Some(StackKnowledge::Exact(2)));
+    assert_eq!(fields.stack.value, pops(8));
+    assert_eq!(
+        fields.summary().stack_hypotheses,
+        HypothesisSet::of(Hypothesis::AbiAssumed)
+    );
+}
+
+// A body with a tail proves no count, but its `ret` still contradicts another one.
+#[test]
+fn a_ret_of_a_body_with_tails_contradicts_the_name() {
+    let tail = BodyFacts {
+        returns: 1,
+        pops: None,
+        ret_pops: Some(8),
+        tails: 1,
+        ..BodyFacts::default()
+    };
+    let (fields, conflicts) = combine(None, Some(&tail), Some(StackKnowledge::Exact(1)));
+    assert_eq!(fields.stack.value, StackDelta::Unknown);
+    assert!(conflicts.has(Conflicts::NAME_BODY));
+    let (fields, conflicts) = combine(None, Some(&tail), Some(StackKnowledge::Exact(2)));
+    assert_eq!(fields.stack.value, pops(8));
+    assert_eq!(
+        fields.stack.source,
+        EffectEvidence::DecoratedName(bpl_xref::abi::SigCompleteness::Complete)
+    );
+    assert_eq!(conflicts, Conflicts(0));
+}
+
+// Two proofs that disagree leave the field unknown and count the conflict.
+#[test]
+fn proofs_that_disagree_leave_the_stack_unknown() {
+    let disagree = BodyFacts {
+        returns: 2,
+        pops_conflict: true,
+        ..BodyFacts::default()
+    };
+    let row = rtl_table::row(b"@System@@TryFinallyExit$qqrv").unwrap();
+    for (table, name) in [
+        (None, None),
+        (Some(row), None),
+        (None, Some(StackKnowledge::Exact(0))),
+    ] {
+        let (fields, conflicts) = combine(table, Some(&disagree), name);
+        assert_eq!(fields.stack.value, StackDelta::Unknown);
+        assert!(conflicts.has(Conflicts::BODY_RETURNS));
+    }
+    let (fields, conflicts) = combine(Some(row), Some(&facts(Some(4))), None);
+    assert_eq!(fields.stack.value, StackDelta::Unknown);
+    assert!(conflicts.has(Conflicts::TABLE_BODY));
+    // the table overrules the name
+    let (fields, conflicts) = combine(Some(row), None, Some(StackKnowledge::Exact(0)));
+    assert_eq!(fields.stack.value, pops(12));
+    assert_eq!(
+        fields.summary().stack_hypotheses,
+        HypothesisSet::of(Hypothesis::RtlMeasured)
+    );
+    assert!(conflicts.has(Conflicts::TABLE_NAME));
+}
+
+// A register the body writes with nothing that may restore it is destroyed, even when the table
+// measured it kept.
+#[test]
+fn a_register_the_body_destroys_leaves_the_preserved_set() {
+    let row = rtl_table::ROWS
+        .iter()
+        .find(|row| row.kept == 0b1111)
+        .unwrap();
+    let body = BodyFacts {
+        unrestored: GprMask(X86_EBX),
+        written: GprMask(X86_EBX),
+        ..facts(row.pops)
+    };
+    let (fields, conflicts) = combine(Some(row), Some(&body), None);
+    assert_eq!(fields.preserved[0].value, None);
+    assert_eq!(fields.preserved[0].source, EffectEvidence::BodyProven);
+    assert_eq!(fields.clobbers.source, EffectEvidence::BodyProven);
+    for at in 1..4 {
+        assert_eq!(fields.preserved[at].value, Some(Preservation::Measured));
+    }
+    assert!(conflicts.has(Conflicts::BODY_REGISTERS));
+    let summary = fields.summary();
+    assert!(summary.clobbers.0 & (1 << EBX) != 0);
+    assert!(summary.preserved.iter().all(|&(reg, _)| reg != EBX));
+}
+
+// The rows are sorted, unique and consistent, and only matching bytes apply.
+#[test]
+fn the_rtl_table_is_sorted_and_applies_only_to_the_measured_bytes() {
+    let rows = rtl_table::ROWS;
+    assert!(!rows.is_empty());
+    for pair in rows.windows(2) {
+        assert!(pair[0].name < pair[1].name);
+    }
+    for row in rows {
+        assert!(row.name.starts_with(b"@System@@"));
+        assert!(row.span > 0);
+        assert_ne!(row.digest, [0; 32]);
+        assert_eq!(row.kept & row.unrestored, 0);
+        assert!(row.kept < 16 && row.unrestored < 16);
+        assert!(row.pops.is_none_or(|pops| pops % 4 == 0));
+        assert!(std::ptr::eq(rtl_table::row(row.name).unwrap(), row));
+    }
+    assert!(rtl_table::row(b"@System@@NoSuchRoutine$qqrv").is_none());
+
+    // the Delphi 2009 to 12 TryFinallyExit of the tests has the bytes of the row
+    let bytes = exception_images::SIGNATURES[7];
+    let row = rtl_table::row(b"@System@@TryFinallyExit$qqrv").unwrap();
+    assert_eq!(row.span as usize, bytes.len());
+    assert_eq!(rtl_table::digest(bytes), row.digest);
+    assert_eq!(row.pops, Some(12));
+}
+
+const EXIT: u32 = 0x1400;
+
+// TryFinallyExit removes 12 bytes. The row applies only to its own bytes.
+#[test]
+fn try_finally_exit_removes_twelve_bytes_by_the_table() {
+    let mut pe = Pe::new();
+    pe.export("@System@@TryFinallyExit$qqrv", EXIT);
+    let effect = one(&mut pe, EXIT, exception_images::SIGNATURES[7]);
+    assert!(matches!(effect.table, TableInfo::Applied(_)));
+    assert_eq!(effect.fields.stack.value, pops(12));
+    assert_eq!(effect.conflicts, Conflicts(0));
+    assert_ne!(effect.summary().flow, CallFlow::Returns);
+
+    // one byte off, the row does not apply and only the body may speak
+    let mut bytes = exception_images::SIGNATURES[7].to_vec();
+    bytes[1] = 0xc0; // xor eax, eax
+    let mut pe = Pe::new();
+    pe.export("@System@@TryFinallyExit$qqrv", EXIT);
+    let effect = one(&mut pe, EXIT, &bytes);
+    assert!(matches!(effect.table, TableInfo::Unverified(_)));
+    assert_ne!(
+        effect.fields.stack.source,
+        EffectEvidence::RtlTable {
+            measured: true,
+            independent: false
+        }
+    );
+}
+
+// An RTL name over bytes of another routine gets nothing from the table, and the body that
+// contradicts the name wins.
+#[test]
+fn an_rtl_name_over_other_bytes_takes_the_body() {
+    let mut pe = Pe::new();
+    pe.export("@System@@TryFinallyExit$qqrv", EXIT);
+    let effect = one(&mut pe, EXIT, &[0xc2, 0x04, 0x00]);
+    assert!(matches!(effect.table, TableInfo::Unverified(_)));
+    assert_eq!(effect.fields.stack.value, pops(4));
+    assert_eq!(effect.fields.stack.source, EffectEvidence::BodyProven);
+}
+
+const CALLEE: u32 = 0x1200;
+
+// A `ret 12` of the body against a name that says two dwords (a Double on the stack).
+#[test]
+fn a_local_callee_with_a_contradicting_name_takes_the_body() {
+    let mut pe = Pe::new();
+    pe.export("@Unit@Fn$qqrd", CALLEE);
+    let effect = one(&mut pe, CALLEE, &[0xc2, 0x0c, 0x00]);
+    assert!(matches!(
+        effect.name,
+        NameInfo::Signature {
+            stack: StackKnowledge::Exact(2),
+            ..
+        }
+    ));
+    assert_eq!(effect.fields.stack.value, pops(12));
+    assert_eq!(effect.fields.stack.source, EffectEvidence::BodyProven);
+    assert!(effect.conflicts.has(Conflicts::NAME_BODY));
+}
+
+#[test]
+fn a_known_ret_gives_its_count_and_a_missing_body_gives_none() {
+    let mut pe = Pe::new();
+    let effect = one(&mut pe, CALLEE, &[0x55, 0x8b, 0xec, 0x5d, 0xc2, 0x08, 0x00]);
+    assert_eq!(effect.fields.stack.value, pops(8));
+    assert_eq!(
+        effect.fields.preserved[3].value,
+        Some(Preservation::Assumed)
+    );
+    assert!(matches!(effect.body, BodyInfo::Facts(_)));
+
+    // the indirect jump through a register ends the body in a way the reader cannot follow
+    let mut pe = Pe::new();
+    let effect = one(&mut pe, CALLEE, &[0xff, 0xe0]);
+    assert_eq!(effect.fields.stack.value, StackDelta::Unknown);
+    assert_eq!(effect.fields.flow.value, CallFlow::MayNotReturn);
+}
+
+// A missing `ret` does not prove that the call does not return, unless every path is accounted.
+#[test]
+fn only_a_body_whose_paths_all_end_without_returning_is_no_return() {
+    // `jmp $`, every path stays in the body
+    let mut pe = Pe::new();
+    let effect = one(&mut pe, CALLEE, &[0xeb, 0xfe]);
+    assert_eq!(effect.fields.flow.value, CallFlow::NoReturn);
+    assert_eq!(effect.fields.flow.source, EffectEvidence::BodyProven);
+    assert_eq!(effect.summary().stack_hypotheses, HypothesisSet::EMPTY);
+
+    // `call eax` then `jmp $`, the unresolved call may leave by other means
+    let mut pe = Pe::new();
+    let effect = one(&mut pe, CALLEE, &[0xff, 0xd0, 0xeb, 0xfe]);
+    assert_eq!(effect.fields.flow.value, CallFlow::MayNotReturn);
+
+    // a jump to another function, whose return is not read
+    let mut pe = Pe::new();
+    pe.export("@Unit@Other$qqrv", 0x1300);
+    pe.code(0x1300, &[0xc3]);
+    let mut bytes = vec![0xe9];
+    bytes.extend_from_slice(
+        &(va(0x1300).0 as u32)
+            .wrapping_sub(va(CALLEE + 5).0 as u32)
+            .to_le_bytes(),
+    );
+    let effect = one(&mut pe, CALLEE, &bytes);
+    assert_eq!(effect.fields.flow.value, CallFlow::MayNotReturn);
+    assert_eq!(effect.fields.stack.value, StackDelta::Unknown);
+}
+
+// A body that writes EBX from a register and never restores it destroys EBX.
+#[test]
+fn a_body_that_writes_ebx_without_restoring_it_destroys_it() {
+    let mut pe = Pe::new();
+    let effect = one(&mut pe, CALLEE, &[0x8b, 0xd8, 0xc3]); // mov ebx, eax; ret
+    assert_eq!(effect.fields.preserved[0].value, None);
+    assert!(effect.summary().clobbers.0 & (1 << EBX) != 0);
+    assert!(effect.conflicts.has(Conflicts::BODY_REGISTERS));
+
+    // push ebx; mov ebx, eax; pop ebx; ret keeps it under the convention
+    let mut pe = Pe::new();
+    let effect = one(&mut pe, CALLEE, &[0x53, 0x8b, 0xd8, 0x5b, 0xc3]);
+    assert_eq!(
+        effect.fields.preserved[0].value,
+        Some(Preservation::Assumed)
+    );
+    assert_eq!(effect.conflicts, Conflicts(0));
+}
+
+// A routine that calls itself is read at depth 1 and its `ret` stands.
+#[test]
+fn a_recursive_callee_is_read_once() {
+    let mut pe = Pe::new();
+    let mut bytes = call(CALLEE, CALLEE);
+    bytes.extend_from_slice(&[0xc2, 0x04, 0x00]);
+    let effect = one(&mut pe, CALLEE, &bytes);
+    assert_eq!(effect.fields.stack.value, pops(4));
+}
+
+// Calls through a thunk of an import, through the slot itself, and through a register.
+#[test]
+fn imports_take_their_name_and_indirect_calls_the_default() {
+    let thunk = 0x1300;
+    let mut pe = Pe::new();
+    pe.import = Some(("@Unit@Fn$qqrd".to_owned(), SLOT));
+    let mut jump = vec![0xff, 0x25];
+    jump.extend_from_slice(&(va(SLOT).0 as u32).to_le_bytes());
+    pe.code(thunk, &jump);
+    pe.code(CALLER, &call(CALLER, thunk));
+    let mut direct = vec![0xff, 0x15];
+    direct.extend_from_slice(&(va(SLOT).0 as u32).to_le_bytes());
+    pe.code(CALLER + 5, &direct);
+    pe.code(CALLER + 11, &[0xff, 0xd0, 0xc3]); // call eax; ret
+    let list = effects(&pe.build());
+    assert_eq!(list.len(), 3);
+    assert!(matches!(list[0].body, BodyInfo::Thunk));
+    assert!(matches!(list[0].target, Target::Local(rva) if rva == thunk));
+    assert!(matches!(list[1].target, Target::Import(slot) if slot == SLOT));
+    for effect in &list[..2] {
+        assert_eq!(effect.fields.stack.value, pops(8));
+        assert_eq!(
+            effect.summary().stack_hypotheses,
+            HypothesisSet::of(Hypothesis::AbiAssumed)
+        );
+        assert_eq!(effect.fields.flow.value, CallFlow::MayNotReturn);
+    }
+    assert!(matches!(list[2].target, Target::Unresolved(_)));
+    assert_eq!(list[2].fields, Fields::CONSERVATIVE);
+}
+
+// An import whose name has a row gets nothing from it, since its bytes are not in the image.
+#[test]
+fn an_imported_rtl_routine_does_not_take_the_table() {
+    let mut pe = Pe::new();
+    pe.import = Some(("@System@@TryFinallyExit$qqrv".to_owned(), SLOT));
+    let mut direct = vec![0xff, 0x15];
+    direct.extend_from_slice(&(va(SLOT).0 as u32).to_le_bytes());
+    pe.code(CALLER, &direct);
+    pe.code(CALLER + 6, &[0xc3]);
+    let list = effects(&pe.build());
+    assert!(matches!(list[0].table, TableInfo::Unverified(_)));
+    assert_eq!(list[0].fields.stack.value, StackDelta::Unknown);
+}
+
+/// Callees for the quotas, each with a name and a body.
+fn many() -> Vec<u8> {
+    let mut pe = Pe::new();
+    let mut targets = Vec::new();
+    for at in 0..12u32 {
+        let rva = 0x1200 + at * 0x20;
+        pe.export(&format!("@Unit@F{at}$qqri"), rva);
+        pe.code(rva, &[0x55, 0x8b, 0xec, 0x53, 0x5b, 0x5d, 0xc3]);
+        targets.push(rva);
+    }
+    caller(&mut pe, &targets);
+    pe.build()
+}
+
+// Under any quota, each effect is the one of a generous budget or the default with the quota as
+// its cause. A quota is never read as a fact or as an absence.
+#[test]
+fn an_exhausted_quota_leaves_the_default_with_its_cause() {
+    let data = many();
+    let (full, refused) = effects_with(&data, generous());
+    assert_eq!(refused, None);
+    assert!(
+        full.iter()
+            .all(|effect| effect.fields.stack.source == EffectEvidence::BodyProven)
+    );
+    let (mut stopped, mut per_flow) = (0, 0);
+    let base = CfgLimits {
+        session_work: 1 << 30,
+        flow_work: 1 << 30,
+        cache_live_bytes: 1 << 24,
+        temp_live_bytes: 1 << 24,
+        total_live_bytes: 1 << 26,
+        single_flow_bytes: 1 << 24,
+        redecode_work: 1 << 30,
+    };
+    let mut cases = Vec::new();
+    for work in [1u64, 10, 100, 1_000, 5_000, 20_000] {
+        cases.push((
+            Limits {
+                work,
+                ..generous().0
+            },
+            Some(base),
+        ));
+        cases.push((
+            generous().0,
+            Some(CfgLimits {
+                session_work: work * 10,
+                ..base
+            }),
+        ));
+        cases.push((
+            generous().0,
+            Some(CfgLimits {
+                redecode_work: work * 10,
+                ..base
+            }),
+        ));
+        cases.push((
+            generous().0,
+            Some(CfgLimits {
+                flow_work: work,
+                ..base
+            }),
+        ));
+    }
+    for memory in [1u64, 64, 512, 4096] {
+        cases.push((
+            Limits {
+                memory_bytes: memory,
+                ..generous().0
+            },
+            Some(base),
+        ));
+    }
+    for limits in cases {
+        let (list, refused) = effects_with(&data, limits);
+        for (effect, expected) in list.iter().zip(&full) {
+            if effect.refused.is_some() {
+                assert_eq!(effect.refused, refused);
+                assert_eq!(effect.fields, Fields::CONSERVATIVE);
+                assert_eq!(effect.summary(), ConservativeEffects::SUMMARY);
+                stopped += 1;
+            } else if effect != expected {
+                // a quota of one flow refuses that body only, and the name speaks alone
+                let BodyInfo::Refused(BodyRefusal::Exhausted(_)) = effect.body else {
+                    panic!("{effect:?}");
+                };
+                assert_eq!(
+                    effect.fields,
+                    combine(None, None, Some(StackKnowledge::Exact(0))).0
+                );
+                per_flow += 1;
+            }
+        }
+    }
+    assert!(stopped > 0);
+    assert!(per_flow > 0);
+}
+
+// The cache answers the dataflow with the default for a call it did not prepare.
+#[test]
+fn the_cache_gives_the_default_for_an_unprepared_call() {
+    let cache = EffectCache::new();
+    let call = bpl_xref::cfg::CallRef {
+        site_rva: CALLER,
+        target_rva: CALLEE,
+        target_known: true,
+        kind: CallKind::Local,
+    };
+    assert_eq!(cache.effect(&call), ConservativeEffects::SUMMARY);
+    assert_eq!(cache.effect_of(&call).fields, Fields::CONSERVATIVE);
+}
+
+// The count the body of a callee removes settles the reading of Self of its name.
+#[test]
+fn the_body_settles_the_reading_of_self() {
+    let name = b"@Unit@TFoo@Bar$qqrp17System@TMetaClassiid";
+    for (ret, kind, source) in [
+        (16u8, SelfKind::Instance, EffectEvidence::BodyProven),
+        (8, SelfKind::MetaclassFirstParam, EffectEvidence::BodyProven),
+        (
+            12,
+            SelfKind::Ambiguous,
+            EffectEvidence::DecoratedName(bpl_xref::abi::SigCompleteness::Complete),
+        ),
+    ] {
+        let mut pe = Pe::new();
+        pe.export(std::str::from_utf8(name).unwrap(), CALLEE);
+        let effect = one(&mut pe, CALLEE, &[0xc2, ret, 0x00]);
+        let settled = effect.self_kind.unwrap();
+        assert_eq!((settled.value, settled.source), (kind, source));
+    }
+}
+
+/// The dataflow of the caller with the effects of `abi` or the default, and ESP before `at`.
+fn esp_at_return(data: &[u8], abi: bool, at: u32) -> (Kind, HypothesisSet, bool) {
+    let mut budget = Budget::default();
+    let image = PeView::parse(data, &mut budget).unwrap();
+    let exports = ExportTable::parse(&image, &mut budget).unwrap();
+    let imports = ImportTable::parse(&image, &mut budget).unwrap();
+    let classes = ClassIndex::discover(&image, &mut budget).unwrap();
+    let index = CodeIndex::build(&image, &exports, &imports, &classes, &mut budget).unwrap();
+    let session = CfgLimits::for_budget(&budget, u64::from(image.image_size()));
+    let mut cfg = CfgBudget::new(&mut budget, session);
+    let mut flows = FlowCache::new();
+    let flow = flows
+        .get(
+            &image,
+            &index,
+            &imports,
+            va(CALLER),
+            FlowOptions::LOCATE,
+            &mut cfg,
+        )
+        .unwrap();
+    let mut cache = EffectCache::new();
+    let mut prepare_flows = FlowCache::new();
+    cache
+        .prepare(
+            &image,
+            &index,
+            &imports,
+            &mut prepare_flows,
+            &mut cfg,
+            &flow.calls,
+        )
+        .unwrap();
+    let effects: &dyn CallEffects = if abi { &cache } else { &ConservativeEffects };
+    let options = DataflowOptions {
+        diagnostics: false,
+        order: VisitOrder::ReversePostorder,
+    };
+    let result = dataflow::analyse(&mut cfg, &image, flow, effects, options).unwrap();
+    let DataflowResult::Exact(solution) = &result else {
+        panic!("{result:?}");
+    };
+    let view = solution
+        .state_before(&mut cfg, &image, flow, va(at))
+        .unwrap();
+    (
+        view.kind(ESP),
+        view.reg(ESP).hypotheses(),
+        view.reach_hypotheses().contains(Hypothesis::Returns),
+    )
+}
+
+// With the effects of `abi`, ESP after a call with a known count is known, with the hypothesis
+// of its source, and the reach of the next instruction still depends on the call returning.
+#[test]
+fn the_dataflow_knows_esp_after_a_call_with_a_known_count() {
+    let mut pe = Pe::new();
+    pe.export("@Unit@Fn$qqrd", CALLEE);
+    pe.code(CALLEE, &[0xc2, 0x08, 0x00]);
+    pe.code(CALLER, &[0x6a, 0x01, 0x6a, 0x02]);
+    pe.code(CALLER + 4, &call(CALLER + 4, CALLEE));
+    pe.code(CALLER + 9, &[0xc3]);
+    let data = pe.build();
+    let (kind, hypotheses, returns) = esp_at_return(&data, true, CALLER + 9);
+    assert_eq!(kind, Kind::Entry { reg: ESP, delta: 0 });
+    assert!(!hypotheses.contains(Hypothesis::AbiAssumed));
+    assert!(returns);
+    let (kind, _, returns) = esp_at_return(&data, false, CALLER + 9);
+    assert!(!matches!(kind, Kind::Entry { .. }));
+    assert!(returns);
+
+    // from the name, the count carries `AbiAssumed`
+    let mut pe = Pe::new();
+    pe.import = Some(("@Unit@Fn$qqrd".to_owned(), SLOT));
+    pe.code(CALLER, &[0x6a, 0x01, 0x6a, 0x02, 0xff, 0x15]);
+    pe.code(CALLER + 6, &(va(SLOT).0 as u32).to_le_bytes());
+    pe.code(CALLER + 10, &[0xc3]);
+    let (kind, hypotheses, _) = esp_at_return(&pe.build(), true, CALLER + 10);
+    assert_eq!(kind, Kind::Entry { reg: ESP, delta: 0 });
+    assert!(hypotheses.contains(Hypothesis::AbiAssumed));
+}

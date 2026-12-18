@@ -8,15 +8,22 @@
 //! The layout only states what the measured rules support. Whenever a location depends on
 //! something the name does not say (a hidden result, the size of a named type, the reading of
 //! Self), it is `Loc::Unknown`, and the stack the callee removes is a `Range` or `Unknown`.
-//! Effects of a call (registers destroyed or kept, memory, return) are not part of this module.
+//! Effects of a call (registers destroyed or kept, stack, return) come from `effects`, which
+//! joins the name with the RTL table (`rtl_table`) and with what the body of a local callee
+//! proves (`body`), and implements `crate::dataflow::CallEffects`.
 
 mod body;
 mod demangle;
+mod effects;
 pub mod rtl_table;
 mod signature;
 
 pub use body::{BodyFacts, BodyRefusal, SAVED, read_body};
 pub use demangle::{Grammar, MAX_DEPTH, MAX_PARAMS, TRUNCATION_FLOOR};
+pub use effects::{
+    BodyInfo, CallEffect, Conflicts, EffectCache, EffectEvidence, EffectStats, Fields, NameInfo,
+    Sourced, TableInfo, Target, VOLATILE, combine, target_of,
+};
 pub use signature::{settle_self, signature};
 
 use crate::Error;

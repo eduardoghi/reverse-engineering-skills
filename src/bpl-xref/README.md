@@ -382,6 +382,40 @@ name, and an exhausted budget or the nesting and parameter bounds are a `Stop`, 
 malformed name. Unit names with dots (Delphi 2009 and later) only have grammar tests, since no
 measured package uses them.
 
+## Call effects
+
+`abi::EffectCache` gives the dataflow the effect of each call (`dataflow::CallEffects`), with
+the source of every field (`abi::EffectEvidence`). No command uses it yet. The sources are the
+body of a local callee, the RTL table (`abi::rtl_table`), the decorated name and the register
+convention. Without a source the effect is the one of `ConservativeEffects`, which destroys
+EAX, ECX and EDX, keeps EBX, ESI, EDI and EBP under the convention, leaves the stack unknown
+and may not return.
+
+- The body (`abi::read_body`) is read only from an exact flow and at depth 1, so no fact
+  depends on another routine. Its normal `ret N` give the bytes removed when they agree and
+  the body has no tail. The `ret` of a finally body goes to the pushed continuation and is
+  left out. The body proves `NoReturn` only when it has no `ret`, tail, unresolved call or
+  other exit. A callee-saved register it writes with no instruction that may restore it is
+  destroyed.
+- A row of the table holds what the flow of an `@System@@` routine of a Delphi 5 package
+  shows (the bytes removed, the callee-saved registers a leaf never writes, the ones it
+  destroys) with the SHA-256 of its bytes. It applies to a local export of that name whose
+  bytes have that digest, and never to an import, whose bytes are not in the image.
+- Precedence per field. The body proves the stack, then the table, then an exact count of
+  the name. Two proofs that disagree, or returns of the body that disagree, leave it unknown
+  and count the conflict, and a name the body or the table contradicts is overruled. A count
+  from the table carries `RtlMeasured`, from the name `AbiAssumed`, from the body nothing.
+  `Returns` is never given, and the result is always EAX, since no source shows a routine
+  without one. The table gives `Measured`
+  preservation, the rest stays `Assumed`. The count the body removes also settles the
+  reading of Self of a member whose first parameter is a metaclass (`abi::settle_self`).
+
+`EffectCache::prepare` does the work of the callees before the dataflow asks, since
+`CallEffects::effect` takes no budget. Their flows (`FlowOptions::LOCATE`), the reading of
+their bodies and of their names and the bytes of the rows are charged to the session. The
+first quota of the session ends the preparation and every target not prepared keeps the
+default with that quota as its cause. A quota of one flow refuses that body only.
+
 ## Reading policy
 
 - RVA mappings are unique. Physical byte ranges may alias. Reverse lookup visits every
