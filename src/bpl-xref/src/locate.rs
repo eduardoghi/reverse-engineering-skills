@@ -1501,6 +1501,15 @@ fn shared_quota(resource: CfgResource) -> bool {
     }
 }
 
+/// Whether `flow` can answer alone for its own boundaries, whatever the
+/// evidence of its start, or the shared quota that stopped it. A flow
+/// stopped by a quota of its own is never reliable here, since only strong
+/// metadata at the start would make it so.
+pub(crate) fn reliable_alone(flow: &Flow) -> std::result::Result<bool, CfgResource> {
+    flow_reliability(flow, StartEvidence::empty())
+        .map(|reliability| reliability == Reliability::Reliable)
+}
+
 /// Whether the boundaries of `flow` can answer alone, or the shared quota
 /// that stopped it.
 fn flow_reliability(

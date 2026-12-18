@@ -4,7 +4,7 @@
 //! It formats the typed IR and records where Capstone syntax cannot be
 //! reproduced without copying a Capstone defect.
 
-use iced_x86::{Mnemonic, OpAccess, Register};
+use iced_x86::{Code, Mnemonic, OpAccess, Register};
 
 use super::ir::{
     Instruction, MemoryOperand, Operand, OperandKind, Prefixes, mnemonic_name, register_name,
@@ -12,19 +12,34 @@ use super::ir::{
 
 pub fn format_instruction(instruction: &Instruction) -> String {
     let mut out = String::new();
+    render(instruction, &mut out);
+    out
+}
+
+/// Appends the Capstone text of `instruction` to `out`, the mnemonic with
+/// its prefixes and, when there are operands, a space and the operands.
+/// Returns the length of the mnemonic part, so `out[start..start + len]` is
+/// Capstone's `mnemonic` and the rest after one space its `op_str`.
+pub(crate) fn render(instruction: &Instruction, out: &mut String) -> usize {
+    let start = out.len();
     if instruction.prefixes.contains(Prefixes::LOCK) {
         out.push_str("lock ");
     }
     if string_operation(instruction.mnemonic)
         || matches!(instruction.mnemonic, Mnemonic::Ret | Mnemonic::Retf)
     {
-        if instruction.prefixes.contains(Prefixes::REPE)
-            && matches!(instruction.mnemonic, Mnemonic::Ret | Mnemonic::Retf)
-        {
+        let returns = matches!(instruction.mnemonic, Mnemonic::Ret | Mnemonic::Retf);
+        let repe = instruction.prefixes.contains(Prefixes::REPE);
+        if repe && returns {
             out.push_str("repz ");
+        } else if (repe || instruction.prefixes.contains(Prefixes::REP))
+            && compares(instruction.mnemonic)
+        {
+            // F3 before cmps and scas repeats while equal.
+            out.push_str("repe ");
         } else if instruction.prefixes.contains(Prefixes::REP) {
             out.push_str("rep ");
-        } else if instruction.prefixes.contains(Prefixes::REPE) {
+        } else if repe {
             out.push_str("repe ");
         } else if instruction.prefixes.contains(Prefixes::REPNE) {
             out.push_str("repne ");
@@ -34,8 +49,11 @@ pub fn format_instruction(instruction: &Instruction) -> String {
     out.push_str(match mnemonic.as_str() {
         "popad" => "popal",
         "pushad" => "pushal",
+        "fcomip" => "fcompi",
+        "fucomip" => "fucompi",
         _ => &mnemonic,
     });
+    let mnemonic_len = out.len() - start;
     let operands = instruction.operands();
     let mut emitted = 0usize;
     if !operands.is_empty() {
@@ -52,6 +70,9 @@ pub fn format_instruction(instruction: &Instruction) -> String {
             {
                 continue;
             }
+            if index == 0 && implicit_st0(instruction.code) {
+                continue;
+            }
             if emitted != 0 {
                 out.push_str(", ");
             }
@@ -62,7 +83,9 @@ pub fn format_instruction(instruction: &Instruction) -> String {
             out.pop();
         }
     }
-    out.trim_end().to_owned()
+    let end = out.trim_end().len();
+    out.truncate(end);
+    mnemonic_len
 }
 
 fn format_operand(instruction: &Instruction, operand: &Operand, index: usize) -> String {
@@ -103,6 +126,43 @@ fn string_operation(mnemonic: Mnemonic) -> bool {
             | Mnemonic::Outsb
             | Mnemonic::Outsw
             | Mnemonic::Outsd
+    )
+}
+
+/// `cmps` and `scas`, whose F3 prefix Capstone prints as `repe`.
+fn compares(mnemonic: Mnemonic) -> bool {
+    matches!(
+        mnemonic,
+        Mnemonic::Cmpsb
+            | Mnemonic::Cmpsw
+            | Mnemonic::Cmpsd
+            | Mnemonic::Scasb
+            | Mnemonic::Scasw
+            | Mnemonic::Scasd
+    )
+}
+
+/// x87 register forms whose destination `st(0)` Capstone leaves implicit,
+/// such as `fxch st(1)` and `fmul st(0)` for `D8 C8`. The `st(i), st(0)`
+/// forms of `DC` and the `fcmov` forms keep both operands.
+fn implicit_st0(code: Code) -> bool {
+    matches!(
+        code,
+        Code::Fadd_st0_sti
+            | Code::Fmul_st0_sti
+            | Code::Fcom_st0_sti
+            | Code::Fcomp_st0_sti
+            | Code::Fsub_st0_sti
+            | Code::Fsubr_st0_sti
+            | Code::Fdiv_st0_sti
+            | Code::Fdivr_st0_sti
+            | Code::Fxch_st0_sti
+            | Code::Fucomi_st0_sti
+            | Code::Fcomi_st0_sti
+            | Code::Fucom_st0_sti
+            | Code::Fucomp_st0_sti
+            | Code::Fucomip_st0_sti
+            | Code::Fcomip_st0_sti
     )
 }
 
@@ -160,6 +220,13 @@ fn format_immediate(
                 instruction.mnemonic,
                 Mnemonic::And | Mnemonic::Or | Mnemonic::Xor | Mnemonic::Test
             ) {
+                // Capstone keeps the width of the destination, so a 16-bit
+                // `and` prints `0xfffd`, not the extended `0xfffffffd`.
+                let value = match destination_bytes(instruction) {
+                    2 => value & 0xffff,
+                    1 => value & 0xff,
+                    _ => value,
+                };
                 return format!("0x{value:x}");
             }
             return format!("-{}", format_magnitude(u64::from(signed.unsigned_abs())));
@@ -169,6 +236,15 @@ fn format_immediate(
         value.to_string()
     } else {
         format!("0x{value:x}")
+    }
+}
+
+/// Width in bytes of the first operand, 0 when it has none.
+fn destination_bytes(instruction: &Instruction) -> usize {
+    match instruction.operands().first().map(|operand| operand.kind) {
+        Some(OperandKind::Register(register)) => register.size(),
+        Some(OperandKind::Memory(memory)) => memory.size.size(),
+        _ => 0,
     }
 }
 
@@ -361,6 +437,112 @@ mod tests {
         for (name, bytes, expected) in cases {
             assert_eq!(&decoded(bytes), expected, "{name}");
         }
+    }
+
+    #[test]
+    fn x87_register_forms_follow_capstone() {
+        // Capstone 5.0.7 on the same bytes.
+        let cases: &[(&[u8], &str)] = &[
+            (b"\xd9\xc9", "fxch st(1)"),
+            (b"\xd8\xc8", "fmul st(0)"),
+            (b"\xd8\xc1", "fadd st(1)"),
+            (b"\xd8\xd1", "fcom st(1)"),
+            (b"\xd8\xd9", "fcomp st(1)"),
+            (b"\xd8\xe1", "fsub st(1)"),
+            (b"\xd8\xe9", "fsubr st(1)"),
+            (b"\xd8\xf1", "fdiv st(1)"),
+            (b"\xd8\xf9", "fdivr st(1)"),
+            (b"\xdb\xe9", "fucomi st(1)"),
+            (b"\xdb\xf1", "fcomi st(1)"),
+            (b"\xdd\xe1", "fucom st(1)"),
+            (b"\xdd\xea", "fucomp st(2)"),
+            (b"\xdf\xe9", "fucompi st(1)"),
+            (b"\xdf\xf1", "fcompi st(1)"),
+            // Forms that keep both operands or have only one.
+            (b"\xdc\xc8", "fmul st(0), st(0)"),
+            (b"\xdc\xc1", "fadd st(1), st(0)"),
+            (b"\xde\xc9", "fmulp st(1)"),
+            (b"\xdb\xc1", "fcmovnb st(0), st(1)"),
+            (b"\xda\xc1", "fcmovb st(0), st(1)"),
+            (b"\xd9\xc1", "fld st(1)"),
+            (b"\xdd\xd9", "fstp st(1)"),
+            (b"\xda\xe9", "fucompp"),
+        ];
+        for (bytes, expected) in cases {
+            assert_eq!(&decoded(bytes), expected, "{bytes:02x?}");
+        }
+    }
+
+    #[test]
+    fn compare_strings_repeat_while_equal() {
+        let cases: &[(&[u8], &str)] = &[
+            (b"\xf3\xa6", "repe cmpsb byte ptr [esi], byte ptr es:[edi]"),
+            (
+                b"\xf3\x66\xa7",
+                "repe cmpsw word ptr [esi], word ptr es:[edi]",
+            ),
+            (
+                b"\xf3\xa7",
+                "repe cmpsd dword ptr [esi], dword ptr es:[edi]",
+            ),
+            (b"\xf3\xae", "repe scasb al, byte ptr es:[edi]"),
+            (b"\xf3\xaf", "repe scasd eax, dword ptr es:[edi]"),
+            (b"\xf2\xa6", "repne cmpsb byte ptr [esi], byte ptr es:[edi]"),
+            (b"\xf2\xae", "repne scasb al, byte ptr es:[edi]"),
+            (b"\xf3\xaa", "rep stosb byte ptr es:[edi], al"),
+            (b"\xf3\xa5", "rep movsd dword ptr es:[edi], dword ptr [esi]"),
+            (b"\xf3\xc3", "repz ret"),
+        ];
+        for (bytes, expected) in cases {
+            assert_eq!(&decoded(bytes), expected, "{bytes:02x?}");
+        }
+    }
+
+    #[test]
+    fn logical_immediates_keep_the_destination_width() {
+        let cases: &[(&[u8], &str)] = &[
+            (b"\x66\x83\x60\x20\xfd", "and word ptr [eax + 0x20], 0xfffd"),
+            (b"\x66\x83\xe0\xfd", "and ax, 0xfffd"),
+            (b"\x66\x83\xf0\xfe", "xor ax, 0xfffe"),
+            (b"\x66\x83\x0c\x24\xc0", "or word ptr [esp], 0xffc0"),
+            (b"\x83\xe0\xfd", "and eax, 0xfffffffd"),
+            (b"\x80\xe0\xfd", "and al, 0xfd"),
+            // Arithmetic keeps the signed value at every width.
+            (b"\x66\x83\xc0\xfd", "add ax, -3"),
+            (b"\x66\x83\xf8\xfd", "cmp ax, -3"),
+        ];
+        for (bytes, expected) in cases {
+            assert_eq!(&decoded(bytes), expected, "{bytes:02x?}");
+        }
+    }
+
+    #[test]
+    fn xlatb_hides_its_implicit_memory_operand() {
+        assert_eq!(decoded(b"\xd7"), "xlatb");
+        assert_eq!(decoded(b"\x26\xd7"), "xlatb");
+    }
+
+    #[test]
+    fn render_splits_the_mnemonic_from_the_operands() {
+        let parts = |bytes: &[u8]| {
+            let instruction = decode_bytes(bytes, Va(0x401000)).expect("instruction");
+            let mut text = String::from("x");
+            let len = super::render(&instruction, &mut text);
+            (text[1..1 + len].to_owned(), text[1 + len..].to_owned())
+        };
+        assert_eq!(parts(b"\xc3"), ("ret".to_owned(), String::new()));
+        assert_eq!(
+            parts(b"\xf3\xab"),
+            (
+                "rep stosd".to_owned(),
+                " dword ptr es:[edi], eax".to_owned()
+            )
+        );
+        assert_eq!(
+            parts(b"\xf0\x0f\xc1\x02"),
+            ("lock xadd".to_owned(), " dword ptr [edx], eax".to_owned())
+        );
+        assert_eq!(parts(b"\xd9\xc9"), ("fxch".to_owned(), " st(1)".to_owned()));
     }
 
     #[test]

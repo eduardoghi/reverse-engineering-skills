@@ -17,3 +17,4 @@ pub use ir::{
     Operand, OperandKind, Prefixes, RegisterAccess, SegmentMask, ir_sizes,
 };
 pub use render::format_instruction;
+pub(crate) use render::render;

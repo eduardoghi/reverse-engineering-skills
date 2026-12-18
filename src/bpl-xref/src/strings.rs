@@ -15,10 +15,10 @@ const RESOURCE_PREFIX: &str = "resourcestring\t";
 /// A Delphi literal with the reference-count header. The text borrows the
 /// mapped file region and is decoded only when the output line is built.
 #[derive(Clone, Copy, Debug)]
-struct LiteralSpan<'a> {
-    va: Va,
-    text: &'a [u8],
-    wide: bool,
+pub(crate) struct LiteralSpan<'a> {
+    pub(crate) va: Va,
+    pub(crate) text: &'a [u8],
+    pub(crate) wide: bool,
 }
 
 /// A zero-terminated PChar or PWideChar literal inside one mapped region.
@@ -515,7 +515,7 @@ fn pchar_literals<'a>(
     Ok(result)
 }
 
-fn literal_at<'a>(
+pub(crate) fn literal_at<'a>(
     image: &PeView<'a>,
     va: Va,
     budget: &mut Budget,
@@ -880,8 +880,30 @@ pub(crate) fn decode_cp1252(bytes: &[u8]) -> String {
 }
 
 pub(crate) fn decode_utf16_raw(bytes: &[u8]) -> String {
-    let (units, remainder) = bytes.as_chunks::<2>();
     let mut text = String::with_capacity(bytes.len());
+    push_utf16(&mut text, bytes);
+    text
+}
+
+/// Appends the text of `span` as `decode_literal` decodes it, into a buffer
+/// that the caller reuses and charges.
+pub(crate) fn push_literal(text: &mut String, span: LiteralSpan<'_>) {
+    if span.wide {
+        push_utf16(text, span.text);
+    } else {
+        text.extend(span.text.iter().map(|&byte| cp1252(byte)));
+    }
+}
+
+/// Bytes that `push_literal` may append for `span`.
+pub(crate) fn literal_capacity(span: LiteralSpan<'_>) -> usize {
+    // A UTF-16 unit decodes to at most 3 bytes of UTF-8, and a cp1252 byte
+    // to at most 3.
+    span.text.len().saturating_mul(3)
+}
+
+fn push_utf16(text: &mut String, bytes: &[u8]) {
+    let (units, remainder) = bytes.as_chunks::<2>();
     for result in char::decode_utf16(units.iter().map(|unit| u16::from_le_bytes(*unit))) {
         text.push(result.unwrap_or('\u{fffd}'));
     }
@@ -895,7 +917,6 @@ pub(crate) fn decode_utf16_raw(bytes: &[u8]) -> String {
             text.push('\u{fffd}');
         }
     }
-    text
 }
 
 fn cp1252(byte: u8) -> char {
@@ -963,7 +984,7 @@ fn repr_line(prefix: &str, text: &str, budget: &mut Budget) -> Result<String> {
     Ok(line)
 }
 
-fn py_repr_len(text: &str) -> usize {
+pub(crate) fn py_repr_len(text: &str) -> usize {
     let quote = if text.contains('\'') && !text.contains('"') {
         '"'
     } else {
@@ -983,7 +1004,7 @@ fn py_repr_len(text: &str) -> usize {
     len
 }
 
-fn push_py_repr(out: &mut String, text: &str) {
+pub(crate) fn push_py_repr(out: &mut String, text: &str) {
     let quote = if text.contains('\'') && !text.contains('"') {
         '"'
     } else {
