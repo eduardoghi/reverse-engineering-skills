@@ -5,7 +5,8 @@
 
 use bpl_xref::abi::{
     BodyFacts, BodyInfo, BodyRefusal, CallEffect, Conflicts, EffectCache, EffectEvidence, Fields,
-    NameInfo, SAVED, SelfKind, StackKnowledge, TableInfo, Target, VOLATILE, combine, rtl_table,
+    NameInfo, SAVED, SelfKind, SigCompleteness, StackKnowledge, TableInfo, Target, VOLATILE,
+    combine, rtl_table, signature,
 };
 use bpl_xref::cfg::{CallKind, CfgBudget, CfgLimits, FlowCache, FlowOptions};
 use bpl_xref::code_index::CodeIndex;
@@ -864,6 +865,37 @@ fn the_dataflow_knows_esp_after_a_call_with_a_known_count() {
     assert!(hypotheses.contains(Hypothesis::AbiAssumed));
 }
 
+// A body whose only exit is a call the CFG cuts is `NoReturn`, and one path to a `ret` is enough
+// to lose it.
+#[test]
+fn a_body_that_ends_in_raise_except_does_not_return() {
+    let mut raise = vec![0xff, 0x15];
+    raise.extend_from_slice(&(va(SLOT).0 as u32).to_le_bytes());
+    // call [RaiseExcept]; ret 8 (unreachable)
+    let mut pe = Pe::new();
+    pe.import = Some(("@System@@RaiseExcept$qqrv".to_owned(), SLOT));
+    let mut bytes = raise.clone();
+    bytes.extend_from_slice(&[0xc2, 0x08, 0x00]);
+    let effect = one(&mut pe, CALLEE, &bytes);
+    let BodyInfo::Facts(facts) = effect.body else {
+        panic!("{effect:?}");
+    };
+    assert_eq!((facts.noreturn_calls, facts.returns), (1, 0));
+    assert_eq!(effect.fields.flow.value, CallFlow::NoReturn);
+    assert_eq!(effect.fields.flow.source, EffectEvidence::BodyProven);
+    assert_eq!(effect.fields.stack.value, StackDelta::Unknown);
+
+    // test eax, eax; jz over the call to a ret
+    let mut pe = Pe::new();
+    pe.import = Some(("@System@@RaiseExcept$qqrv".to_owned(), SLOT));
+    let mut bytes = vec![0x85, 0xc0, 0x74, 0x06];
+    bytes.extend_from_slice(&raise);
+    bytes.push(0xc3);
+    let effect = one(&mut pe, CALLEE, &bytes);
+    assert_eq!(effect.fields.flow.value, CallFlow::MayNotReturn);
+    assert_eq!(effect.fields.stack.value, pops(0));
+}
+
 // A far return is an exit the reader does not model, so no count stands and the call may not
 // return, while the `ret` still contradicts another count.
 #[test]
@@ -889,5 +921,151 @@ fn a_far_return_leaves_the_stack_unknown() {
     assert_eq!(
         effect.summary().stack_hypotheses,
         HypothesisSet::of(Hypothesis::AbiAssumed)
+    );
+}
+
+// The terminal `ret` of a finally body returns to the continuation, not to the caller.
+#[test]
+fn the_ret_of_a_finally_body_is_not_a_return_of_the_callee() {
+    use exception_images::{Code, Mode, Terminal, finally, image};
+    let callee = 0x1200;
+    let mut code = Code::new(Mode::Signature);
+    // push ebp; mov ebp, esp; try nop finally nop end; pop ebp; ret 4
+    let pc = code.at(callee, &[0x55, 0x8b, 0xec]);
+    let layout = finally(&mut code, pc, Terminal::Ret, |code, pc| {
+        code.at(pc, &[0x90])
+    });
+    code.at(layout.cont, &[0x5d, 0xc2, 0x04, 0x00]);
+    code.call(CALLER, callee);
+    code.at(CALLER + 5, &[0xc3]);
+    let list = effects(&image(&code, None));
+    let BodyInfo::Facts(facts) = list[0].body else {
+        panic!("{:?}", list[0]);
+    };
+    assert_eq!((facts.returns, facts.pops), (1, Some(4)));
+    assert_eq!(list[0].fields.stack.value, pops(4));
+    assert_eq!(list[0].fields.flow.value, CallFlow::MayNotReturn);
+}
+
+// Names that give no count, through the cache.
+#[test]
+fn a_truncated_or_malformed_name_gives_no_count() {
+    // a named type long enough that the name stops at 253 bytes in the middle of it
+    let long = format!("@Unit@Fn$qqrp250System@T{}", "x".repeat(250))[..253].to_owned();
+    for (name, completeness) in [
+        (long.as_str(), SigCompleteness::Truncated),
+        ("@Unit@Fn$qqrQ", SigCompleteness::Malformed),
+    ] {
+        let mut pe = Pe::new();
+        pe.import = Some((name.to_owned(), SLOT));
+        let mut direct = vec![0xff, 0x15];
+        direct.extend_from_slice(&(va(SLOT).0 as u32).to_le_bytes());
+        pe.code(CALLER, &direct);
+        pe.code(CALLER + 6, &[0xc3]);
+        let list = effects(&pe.build());
+        assert!(
+            matches!(list[0].name, NameInfo::Signature { completeness: c, .. } if c == completeness),
+            "{:?}",
+            list[0].name
+        );
+        assert_eq!(list[0].fields, Fields::CONSERVATIVE);
+    }
+}
+
+// What the preparation charges is what it spends. The parent pays the work of the session, one
+// unit per local target, the decoding of each name and the reading and hashing of each row, and
+// holds the entries, the memory of the decoding and the memory the session charged to it.
+#[test]
+fn the_preparation_charges_what_it_spends() {
+    let local = "@Unit@Fn$qqrd";
+    let exit = "@System@@TryFinallyExit$qqrv";
+    let imported = "@Unit@Gn$qqrii";
+    let mut pe = Pe::new();
+    pe.export(local, CALLEE);
+    pe.export(exit, EXIT);
+    pe.import = Some((imported.to_owned(), SLOT));
+    pe.code(CALLEE, &[0xc2, 0x08, 0x00]);
+    pe.code(EXIT, exception_images::SIGNATURES[7]);
+    let mut code = call(CALLER, CALLEE);
+    code.extend(call(CALLER + 5, EXIT));
+    code.extend([0xff, 0x15]);
+    code.extend((va(SLOT).0 as u32).to_le_bytes());
+    code.push(0xc3);
+    pe.code(CALLER, &code);
+    let data = pe.build();
+
+    let mut budget = Budget::default();
+    let image = PeView::parse(&data, &mut budget).unwrap();
+    let exports = ExportTable::parse(&image, &mut budget).unwrap();
+    let imports = ImportTable::parse(&image, &mut budget).unwrap();
+    let classes = ClassIndex::discover(&image, &mut budget).unwrap();
+    let index = CodeIndex::build(&image, &exports, &imports, &classes, &mut budget).unwrap();
+    let session = CfgLimits::for_budget(&budget, u64::from(image.image_size()));
+    let mut cfg = CfgBudget::new(&mut budget, session);
+    let mut flows = FlowCache::new();
+    let calls = flows
+        .get(
+            &image,
+            &index,
+            &imports,
+            va(CALLER),
+            FlowOptions::LOCATE,
+            &mut cfg,
+        )
+        .unwrap()
+        .calls
+        .clone();
+    assert_eq!(calls.len(), 3);
+
+    let mut parent = Budget::new(generous().0);
+    let session = CfgLimits::for_budget(&parent, u64::from(image.image_size()));
+    let mut effects_cfg = CfgBudget::new(&mut parent, session);
+    let mut effects_flows = FlowCache::new();
+    let mut effects = EffectCache::new();
+    effects
+        .prepare(
+            &image,
+            &index,
+            &imports,
+            &mut effects_flows,
+            &mut effects_cfg,
+            &calls,
+        )
+        .unwrap();
+    assert_eq!(effects.refused(), None);
+    let stats = effects.stats();
+    assert_eq!(
+        (
+            stats.targets,
+            stats.flows,
+            stats.bodies,
+            stats.names,
+            stats.rows_checked
+        ),
+        (3, 2, 2, 3, 1)
+    );
+    let (names, names_memory) = [local, exit, imported]
+        .iter()
+        .map(|name| {
+            let mut alone = Budget::default();
+            signature(name.as_bytes(), &mut alone).unwrap();
+            (alone.used().work, alone.used().memory_bytes)
+        })
+        .fold((0, 0), |(work, memory), one| (work + one.0, memory + one.1));
+    let row = rtl_table::row(exit.as_bytes()).unwrap();
+    // the bytes of a row are paid once read from the image and once hashed
+    let own = 2 + names + 2 * u64::from(row.span);
+    let session_work = effects_cfg.session_work();
+    let charged = effects_cfg.parent_charged_bytes();
+    assert!(session_work > 0);
+    drop(effects_cfg);
+    assert_eq!(parent.used().work, session_work + own);
+    assert_eq!(
+        parent.used().memory_bytes,
+        stats.bytes + names_memory + charged
+    );
+    assert_eq!(
+        stats.bytes,
+        3 * 2 * size_of::<((u8, u32), CallEffect)>() as u64
     );
 }
