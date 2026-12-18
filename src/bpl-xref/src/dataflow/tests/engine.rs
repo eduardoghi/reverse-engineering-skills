@@ -212,14 +212,20 @@ fn a_framed_function_is_exact_with_its_hypotheses() {
                 }
             );
             assert!(lea.state().hypotheses().is_empty());
+            assert!(lea.is_fact() && !lea.needs_return());
             let push = state(budget, 0x1009);
             assert_eq!(push.reg(EAX), Value::entry(ESP, -12));
             // After the call, every kept register lists the convention, and
-            // every value that the call crosses lists that it returns.
+            // the point is reached only if the call returns.
             let pop = state(budget, 0x100f);
-            let assumed = [Hypothesis::AbiAssumed, Hypothesis::Returns];
-            assert_eq!(pop.reg(EAX), value(Kind::TopF, &[Hypothesis::Returns]));
-            assert_eq!(pop.reg(ESP), value(Kind::TopF, &[Hypothesis::Returns]));
+            let assumed = [Hypothesis::AbiAssumed];
+            assert!(pop.needs_return());
+            assert_eq!(
+                pop.reach_hypotheses(),
+                HypothesisSet::of(Hypothesis::Returns)
+            );
+            assert_eq!(pop.reg(EAX), Value::top_f(HypothesisSet::EMPTY));
+            assert_eq!(pop.reg(ESP), Value::top_f(HypothesisSet::EMPTY));
             assert_eq!(
                 pop.reg(EBP),
                 value(
@@ -246,6 +252,14 @@ fn a_framed_function_is_exact_with_its_hypotheses() {
             // `pop ebp` loads through ESP, so the value lists what ESP lists.
             assert_eq!(ret.reg(EBP), value(Kind::TopF, &assumed));
             assert_eq!(solution.metrics().stack, StackCheck::default());
+            // The values inside the only block list the convention, which
+            // no block entry shows.
+            assert!(solution.entry_states()[0].hypotheses().is_empty());
+            assert_eq!(
+                solution.hypotheses(),
+                HypothesisSet::of(Hypothesis::AbiAssumed)
+            );
+            assert!(solution.is_exact());
             // An address inside an instruction or outside the flow has no state.
             for rva in [0x1007, 0x1014, 0x1100] {
                 assert!(matches!(
@@ -348,6 +362,12 @@ fn a_join_of_two_stack_depths_is_a_conflict() {
                     panic!("no diagnostic: {result:?}");
                 };
                 assert!(result.facts().is_none());
+                // A diagnostic tells itself apart, and so does every view.
+                assert!(!solution.is_exact());
+                let view = solution
+                    .state_before(budget, &setup.view, flow, at(0x1000))
+                    .unwrap();
+                assert!(!view.is_fact());
                 assert_eq!(solution.metrics().stack.conflicting_joins, joins);
                 assert_eq!(solution.metrics().stack.unbalanced_returns, returns);
             },
@@ -486,7 +506,10 @@ fn the_work_charged_is_the_work_done() {
                     metrics.work + metrics.decode_work
                 );
                 assert!(metrics.work <= work_ceiling(metrics.instructions));
-                assert_eq!(metrics.state_bytes, 108 * blocks);
+                assert_eq!(
+                    metrics.state_bytes,
+                    (size_of::<State>() + size_of::<Value>()) as u64 * blocks
+                );
                 // The solution holds its memory as retained memory until it is
                 // dropped.
                 assert!(budget.retained_bytes() > 0);
@@ -515,6 +538,7 @@ fn every_allocation_is_charged_before_it_happens() {
                     let _ = solution.state_before(budget, &setup.view, flow, at(0x1000));
                 }
                 drop(result);
+                let _ = audit(budget, &setup.view, flow, &ConservativeEffects, 7);
                 let report = test_alloc::stop();
                 assert!(report.events > 0);
                 assert!(report.worst_excess <= 0, "{report:?}");
@@ -738,4 +762,39 @@ fn the_reader_charges_its_steps_and_stops_on_a_quota() {
         Err(PointError::Exhausted(_))
     ));
     assert_eq!(poor.temp_bytes(), 0);
+}
+
+/// The audit charges its work to the session before it runs, releases its
+/// memory, and gives nothing when a quota stops it.
+#[test]
+fn the_audit_is_charged_and_stops_on_a_quota() {
+    for data in [framed(), finally(), shifting_loop(600)] {
+        let need = with_flow(
+            &data,
+            options(true, true),
+            large(),
+            |setup, flow, budget| {
+                let before = budget.stats().dataflow_work;
+                let audit = audit(budget, &setup.view, flow, &ConservativeEffects, 3)
+                    .unwrap()
+                    .expect("no quota");
+                assert_eq!(audit.order_divergences, 0);
+                assert!(audit.idempotent);
+                assert!(budget.stats().dataflow_work - before >= 8 * 4 * audit.counts.steps);
+                budget.session_work()
+            },
+        );
+        for limit in [0, need / 2, need - 1] {
+            let limits = CfgLimits {
+                session_work: limit,
+                ..large()
+            };
+            with_flow(&data, options(true, true), limits, |setup, flow, budget| {
+                assert_eq!(
+                    audit(budget, &setup.view, flow, &ConservativeEffects, 3).unwrap(),
+                    None
+                );
+            });
+        }
+    }
 }

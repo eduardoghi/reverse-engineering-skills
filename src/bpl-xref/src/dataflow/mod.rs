@@ -31,9 +31,14 @@
 //! Every value carries the hypotheses its derivation used, united by the
 //! join and by every transfer. A call keeps EBX, ESI, EDI and EBP only as the
 //! [`CallEffects`] implementation says, and a kept value gains the
-//! hypothesis of that evidence ([`Preservation::hypotheses`]). A call that may
-//! not return adds [`Hypothesis::Returns`] to every value after it. The union
-//! over the whole solution is [`Solution::hypotheses`].
+//! hypothesis of that evidence ([`Preservation::hypotheses`]). The union over
+//! every point of the solution is [`Solution::hypotheses`].
+//!
+//! A call that may not return adds no hypothesis to values, since a value at
+//! a point holds for the executions that reach it. It marks the points that
+//! are reached only if such a call returns ([`State::needs_return`]), and a
+//! claim that such a point is reached depends on [`Hypothesis::Returns`]
+//! ([`StateView::reach_hypotheses`]).
 //!
 //! # Quotas
 //!
@@ -72,7 +77,7 @@ use crate::cfg::{
 use crate::claim::{self, FlowDoubt, Weakness};
 use crate::locate::Exhaustion;
 use crate::{PeView, Rva, Va};
-use solve::{Block, Meter, Program, Succ, Unmetered};
+use solve::{Block, Meter, Program, Succ};
 use transfer::{NO_SUMMARY, Op};
 
 /// Work units of the flow ceiling per instruction, and once per flow.
@@ -173,12 +178,17 @@ pub struct DataflowMetrics {
     /// Temporary bytes reserved for the whole analysis.
     pub temp_bytes: u64,
     pub unreached_blocks: u64,
+    /// Reached blocks whose entry is reached only if a call that may not
+    /// return returns.
+    pub needs_return_blocks: u64,
 }
 
 /// The fixed point of one flow. Its memory stays charged to the session as
-/// retained memory until it is dropped.
+/// retained memory until it is dropped. A solution of a degraded flow is a
+/// diagnostic, which `is_exact` and every view it gives tell apart.
 pub struct Solution {
     key: FlowKey,
+    exact: bool,
     states: Vec<State>,
     summaries: Vec<CallSummary>,
     hypotheses: HypothesisSet,
@@ -191,6 +201,7 @@ impl std::fmt::Debug for Solution {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Solution")
             .field("key", &self.key)
+            .field("exact", &self.exact)
             .field("hypotheses", &self.hypotheses)
             .field("metrics", &self.metrics)
             .finish_non_exhaustive()
@@ -224,7 +235,15 @@ impl Solution {
         self.key
     }
 
-    /// Union of the hypotheses of every value of the solution.
+    /// Whether the solution comes from an `Exact` result, so its values are
+    /// facts. A diagnostic of a degraded flow is not.
+    pub fn is_exact(&self) -> bool {
+        self.exact
+    }
+
+    /// Union of the hypotheses of the values at every point of the solution,
+    /// before and after each instruction of each reached block. The reach
+    /// hypothesis `Returns` is not among them.
     pub fn hypotheses(&self) -> HypothesisSet {
         self.hypotheses
     }
@@ -295,7 +314,10 @@ impl Solution {
                             transfer::apply(&mut state, op, &self.summaries);
                         }
                     }
-                    StateView { state }
+                    StateView {
+                        state,
+                        exact: self.exact,
+                    }
                 }),
         };
         drop(ops);
@@ -370,10 +392,23 @@ impl From<Exhaustion> for Stop {
 }
 
 fn summary_index(flow: &Flow, base: u64, address: Va) -> u32 {
-    let site = (address.0 - base) as u32;
+    let Some(site) = address
+        .0
+        .checked_sub(base)
+        .and_then(|rva| u32::try_from(rva).ok())
+    else {
+        return NO_SUMMARY;
+    };
     flow.calls
         .binary_search_by_key(&site, |call| call.site_rva)
-        .map_or(NO_SUMMARY, |index| index as u32)
+        .ok()
+        .and_then(|index| u32::try_from(index).ok())
+        .unwrap_or(NO_SUMMARY)
+}
+
+/// An index of the program, which the limits of the flow keep within `u32`.
+fn index(len: usize) -> Result<u32, Stop> {
+    u32::try_from(len).map_err(|_| Stop::Error(CfgError::Internal("dataflow index above u32")))
 }
 
 /// Temporary bytes of the analysis of `flow`, an upper bound reserved
@@ -418,7 +453,7 @@ fn program(
     let base = image.image_base().0;
     let starts = flow.block_starts();
     for block in &flow.blocks {
-        let first_op = program.ops.len() as u32;
+        let first_op = index(program.ops.len())?;
         let ops = &mut program.ops;
         let walk =
             meter
@@ -436,18 +471,18 @@ fn program(
             }
             Err(error) => return Err(Stop::Error(error)),
         }
-        let first_succ = program.succs.len() as u32;
+        let first_succ = index(program.succs.len())?;
         let first = block.edge_first as usize;
         for edge in &flow.edges[first..first + usize::from(block.edge_count)] {
             let target = starts
                 .binary_search(&edge.target_rva)
                 .map_err(|_| Stop::Error(CfgError::Internal("edge to no block start")))?;
             program.succs.push(Succ {
-                target: target as u32,
+                target: index(target)?,
                 exceptional: edge.kind == EDGE_EXC_HANDLER,
             });
         }
-        let op_count = program.ops.len() as u32 - first_op;
+        let op_count = index(program.ops.len())? - first_op;
         let return_pop = match program.ops.last() {
             Some(Op::Ret { pop }) if op_count > 0 && block.flags & BLOCK_FINALLY_RETURN == 0 => {
                 Some(*pop)
@@ -458,7 +493,7 @@ fn program(
             first_op,
             ops: op_count,
             first_succ,
-            succs: program.succs.len() as u32 - first_succ,
+            succs: index(program.succs.len())? - first_succ,
             return_pop,
         });
     }
@@ -468,7 +503,7 @@ fn program(
         .ok_or(Stop::Error(CfgError::Internal(
             "flow entry is no block start",
         )))?;
-    program.entry = entry as u32;
+    program.entry = index(entry)?;
     Ok(program)
 }
 
@@ -550,32 +585,46 @@ pub fn analyse(
         entry: states,
         exit_esp,
         counts,
+        hypotheses,
     } = fixpoint;
     drop(exit_esp);
-    if cause.is_some() && !options.diagnostics {
+    if let (Some(cause), false) = (cause, options.diagnostics) {
         drop((states, summaries));
         meter.budget.release_temp(temp, FaultSite::DataflowTemp);
         return Ok(DataflowResult::Degraded {
-            cause: cause.unwrap_or(DegradeCause::StackConflict),
+            cause,
             diagnostic: None,
         });
     }
+    // The vectors may hold more than they were asked for, so the bytes kept
+    // are their capacities, reserved first when they pass the reservation.
     let retained = (states.capacity() * size_of::<State>()
         + summaries.capacity() * size_of::<CallSummary>()) as u64;
+    let mut held = temp;
+    if retained > held {
+        if let Err(stop) = meter.budget.reserve_temp(retained - held) {
+            drop((states, summaries));
+            meter.budget.release_temp(held, FaultSite::DataflowTemp);
+            return Ok(DataflowResult::Incomplete(Exhaustion::Cfg(stop.resource())));
+        }
+        held = retained;
+    }
     meter
         .budget
-        .release_temp(temp - retained, FaultSite::DataflowTemp);
+        .release_temp(held.saturating_sub(retained), FaultSite::DataflowTemp);
     if let Err(stop) = meter.budget.transfer_temp_to_retained(retained) {
         drop((states, summaries));
         meter.budget.release_temp(retained, FaultSite::DataflowTemp);
         return Ok(DataflowResult::Incomplete(Exhaustion::Cfg(stop.resource())));
     }
-    let hypotheses = states.iter().fold(HypothesisSet::EMPTY, |set, state| {
-        set.union(state.hypotheses())
-    });
     let unreached_blocks = states.iter().filter(|state| !state.reached()).count() as u64;
+    let needs_return_blocks = states
+        .iter()
+        .filter(|state| state.reached() && state.needs_return())
+        .count() as u64;
     let solution = Solution {
         key: flow.key,
+        exact: cause.is_none(),
         states,
         summaries,
         hypotheses,
@@ -590,6 +639,7 @@ pub fn analyse(
             state_bytes,
             temp_bytes: temp,
             unreached_blocks,
+            needs_return_blocks,
         },
         retained,
         session: Some(meter.budget.session_handle()),
@@ -621,10 +671,11 @@ pub struct Audit {
 }
 
 /// Checks the order independence, the idempotence and the monotonicity of
-/// the transfer on `flow`, for measurements. The decoding is charged as
-/// usual, but the iterations and their memory are not, so it is not part of
-/// any command.
-#[doc(hidden)]
+/// the transfer on `flow`, for measurements. It solves the flow four times
+/// and replays every reached block four more, all charged before they run
+/// to the dataflow work of the session, with its temporary memory reserved.
+/// It has no ceiling of its own, so it measures flows that `analyse` stops,
+/// and it is `None` when a quota of the session stops it.
 pub fn audit(
     budget: &mut CfgBudget<'_>,
     image: &PeView<'_>,
@@ -640,21 +691,33 @@ pub fn audit(
         .iter()
         .map(|block| u64::from(block.instruction_count))
         .sum();
+    // The program and two solutions at once, the reference and the one
+    // compared with it.
+    let temp = temp_bytes(flow, instructions)
+        .saturating_add(solve::solver_bytes(flow.blocks.len() as u64));
+    if budget.reserve_temp(temp).is_err() {
+        return Ok(None);
+    }
     let mut meter = FlowMeter {
         budget,
         ceiling: u64::MAX,
         spent: 0,
     };
-    let program = match program(&mut meter, image, flow, effects, instructions) {
-        Ok(program) => program,
-        Err(Stop::Exhausted(_)) => return Ok(None),
-        Err(Stop::Error(error)) => return Err(error),
+    let result = match program(&mut meter, image, flow, effects, instructions) {
+        Ok(program) => Ok(audit_program(&program, seed, &mut meter).ok()),
+        Err(Stop::Exhausted(_)) => Ok(None),
+        Err(Stop::Error(error)) => Err(error),
     };
-    Ok(audit_program(&program, seed))
+    meter.budget.release_temp(temp, FaultSite::DataflowTemp);
+    result
 }
 
-pub(crate) fn audit_program(program: &Program, seed: u64) -> Option<Audit> {
-    let reference = solve::solve(program, VisitOrder::ReversePostorder, &mut Unmetered).ok()?;
+pub(crate) fn audit_program(
+    program: &Program,
+    seed: u64,
+    meter: &mut dyn Meter,
+) -> Result<Audit, Exhaustion> {
+    let reference = solve::solve(program, VisitOrder::ReversePostorder, meter)?;
     let mut audit = Audit {
         counts: reference.counts,
         ..Audit::default()
@@ -664,32 +727,35 @@ pub(crate) fn audit_program(program: &Program, seed: u64) -> Option<Audit> {
         VisitOrder::Shuffled(seed),
         VisitOrder::Shuffled(seed.rotate_left(17) ^ 0x9e37_79b9_7f4a_7c15),
     ] {
-        let other = solve::solve(program, order, &mut Unmetered).ok()?;
+        let other = solve::solve(program, order, meter)?;
         audit.orders += 1;
         audit.order_divergences += u32::from(other.entry != reference.entry);
     }
-    audit.idempotent = program.blocks.iter().enumerate().all(|(at, block)| {
+    audit.idempotent = true;
+    for (at, block) in program.blocks.iter().enumerate() {
         let entry = &reference.entry[at];
         if !entry.reached() {
-            return true;
+            continue;
         }
+        meter.charge(
+            solve::STEP_WORK * u64::from(block.ops)
+                + solve::JOIN_WORK * GPRS as u64 * u64::from(block.succs),
+        )?;
         let exit = program.exit(block, entry);
-        program.succs(block).iter().all(|succ| {
-            let incoming = if succ.exceptional {
-                State::havoc()
-            } else {
-                exit
-            };
+        let havoc = State::havoc(entry.needs_return());
+        for succ in program.succs(block) {
+            let incoming = if succ.exceptional { &havoc } else { &exit };
             let mut target = reference.entry[succ.target as usize];
-            !target.join_from(&incoming)
-        })
-    });
+            audit.idempotent &= !target.join_from(incoming);
+        }
+    }
     let mut random = seed | 1;
     for (at, block) in program.blocks.iter().enumerate() {
         let entry = reference.entry[at];
         if !entry.reached() {
             continue;
         }
+        meter.charge(3 * 2 * solve::STEP_WORK * u64::from(block.ops))?;
         for _ in 0..3 {
             let mut low = entry;
             let mut high = sample::degrade(&entry, &mut random);
@@ -704,7 +770,7 @@ pub(crate) fn audit_program(program: &Program, seed: u64) -> Option<Audit> {
             }
         }
     }
-    Some(audit)
+    Ok(audit)
 }
 
 /// Random states for the audits and the tests.
@@ -740,6 +806,9 @@ pub(crate) mod sample {
     /// high.
     pub(crate) fn degrade(state: &State, random: &mut u64) -> State {
         let mut high = *state;
+        if xorshift(random).is_multiple_of(4) {
+            high.needs_return = false;
+        }
         for reg in 0..GPRS {
             if xorshift(random).is_multiple_of(3) {
                 high.regs[reg] = high.regs[reg].join(value(random));

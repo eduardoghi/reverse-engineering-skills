@@ -4,9 +4,15 @@
 //! micro-operations of the block to a copy of that state and joins the
 //! result into every successor, `havoc` for an exception handler edge. A
 //! successor whose entry changed is queued again. Every change raises an
-//! entry strictly in a lattice of height `GPRS * VALUE_HEIGHT`, so a block is
-//! visited at most that many times plus one, whatever the visit order, and
-//! the result is the least fixed point, the same for every order.
+//! entry strictly in a lattice of height `GPRS * VALUE_HEIGHT + 1` (the
+//! registers and the reach mark), so a block is visited at most that many
+//! times plus one, whatever the visit order, and the result is the least
+//! fixed point, the same for every order.
+//!
+//! Each visit also unites the hypotheses of the state after every
+//! operation. A state of an earlier visit is below the final one at the same
+//! point, so the union over all visits is the union over every point of the
+//! fixed point.
 //!
 //! Work is charged before each visit, the steps of its operations and the
 //! comparisons of its joins, so a quota stops the iteration before any
@@ -17,6 +23,7 @@ use std::collections::BinaryHeap;
 
 use super::domain::{ESP, GPRS, Kind, VALUE_HEIGHT, Value};
 use super::effects::CallSummary;
+use super::hypotheses::HypothesisSet;
 use super::state::State;
 use super::transfer::{Op, apply, known_esp};
 use crate::locate::Exhaustion;
@@ -31,7 +38,7 @@ pub(crate) const ORDER_WORK: u64 = 1;
 pub(crate) const CHECK_WORK: u64 = 1;
 
 /// Strict rises of a block entry state, which bound its visits.
-pub const STATE_HEIGHT: u32 = GPRS as u32 * VALUE_HEIGHT;
+pub const STATE_HEIGHT: u32 = GPRS as u32 * VALUE_HEIGHT + 1;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct Block {
@@ -73,9 +80,18 @@ impl Program {
 
     /// The state after the operations of `block` from `entry`.
     pub fn exit(&self, block: &Block, entry: &State) -> State {
+        let mut seen = HypothesisSet::EMPTY;
+        self.exit_seen(block, entry, &mut seen)
+    }
+
+    /// `exit`, uniting into `seen` the hypotheses of the state at every
+    /// point of the block.
+    pub fn exit_seen(&self, block: &Block, entry: &State, seen: &mut HypothesisSet) -> State {
         let mut state = *entry;
+        *seen = seen.union(state.hypotheses());
         for op in self.ops(block) {
             apply(&mut state, op, &self.summaries);
+            *seen = seen.union(state.hypotheses());
         }
         state
     }
@@ -99,9 +115,11 @@ pub(crate) trait Meter {
     fn charge(&mut self, units: u64) -> Result<(), Exhaustion>;
 }
 
-/// A meter that never refuses, for audits whose work is not a result.
+/// A meter that never refuses, for the tests.
+#[cfg(test)]
 pub(crate) struct Unmetered;
 
+#[cfg(test)]
 impl Meter for Unmetered {
     fn charge(&mut self, _units: u64) -> Result<(), Exhaustion> {
         Ok(())
@@ -125,6 +143,8 @@ pub(crate) struct Fixpoint {
     /// ESP after the operations of each block, from its last visit.
     pub exit_esp: Vec<Value>,
     pub counts: Counts,
+    /// Union of the hypotheses of every point of every reached block.
+    pub hypotheses: HypothesisSet,
 }
 
 /// Priority of each block in `order`, lower first. Blocks that the search
@@ -200,7 +220,7 @@ pub(crate) fn solve(
     entry[start] = State::entry();
     queued[start] = true;
     queue.push(Reverse((priority[start], program.entry)));
-    let havoc = State::havoc();
+    let mut hypotheses = HypothesisSet::EMPTY;
     while let Some(Reverse((_, at))) = queue.pop() {
         let at = at as usize;
         queued[at] = false;
@@ -212,8 +232,11 @@ pub(crate) fn solve(
         counts.block_visits += 1;
         counts.max_block_visits = counts.max_block_visits.max(visits[at]);
         counts.steps += u64::from(block.ops);
-        let exit = program.exit(block, &entry[at]);
+        let exit = program.exit_seen(block, &entry[at], &mut hypotheses);
         exit_esp[at] = exit.reg(ESP);
+        // A handler may run from any point of the block, so it is reached
+        // only if the entry of the block is.
+        let havoc = State::havoc(entry[at].needs_return);
         for succ in program.succs(block) {
             counts.joins += 1;
             let incoming = if succ.exceptional { &havoc } else { &exit };
@@ -228,6 +251,7 @@ pub(crate) fn solve(
         entry,
         exit_esp,
         counts,
+        hypotheses,
     })
 }
 

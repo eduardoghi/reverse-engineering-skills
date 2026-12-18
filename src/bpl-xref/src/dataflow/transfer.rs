@@ -27,7 +27,7 @@ use iced_x86::{FlowControl, Mnemonic, OpAccess, Register};
 
 use super::domain::{self, EAX, EBP, EDX, ESP, GPRS, Gpr, Kind, Part, ShiftOp, Value, known_bits};
 use super::effects::{CallFlow, CallSummary, StackDelta, UNKNOWN_CALL};
-use super::hypotheses::{Hypothesis, HypothesisSet};
+use super::hypotheses::HypothesisSet;
 use super::state::State;
 use crate::x86::{Instruction, OperandKind};
 
@@ -700,8 +700,8 @@ fn generic_apply(
 }
 
 /// The registers after a call with `summary`. A destroyed register holds
-/// any value, a frame address included, since the 4B-1 domain does not know
-/// whether a frame address escaped to the callee.
+/// any value, a frame address included, since the callee may leave in it an
+/// address of the frame of the caller derived from its own ESP.
 pub(crate) fn call(state: &mut State, summary: &CallSummary) {
     let destroyed = (summary.clobbers.0 | summary.result.0) as u8;
     let before = *state;
@@ -726,11 +726,10 @@ pub(crate) fn call(state: &mut State, summary: &CallSummary) {
         ),
         StackDelta::Unknown => Value::top_f(HypothesisSet::EMPTY),
     };
+    // The values after a call that may not return hold for the executions
+    // where it returns, so only the reach of the point depends on it.
     if summary.flow != CallFlow::Returns {
-        let returns = HypothesisSet::of(Hypothesis::Returns);
-        for value in &mut state.regs {
-            *value = value.assuming(returns);
-        }
+        state.needs_return = true;
     }
 }
 

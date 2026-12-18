@@ -19,7 +19,7 @@ pub(super) fn op(bytes: &[u8]) -> Op {
 #[test]
 fn values_states_and_operations_stay_small() {
     assert_eq!(size_of::<Value>(), 12);
-    assert_eq!(size_of::<State>(), 96);
+    assert_eq!(size_of::<State>(), 100);
     assert!(size_of::<Op>() <= 16, "{}", size_of::<Op>());
 }
 
@@ -624,10 +624,11 @@ fn calls_destroy_keep_and_mark_hypotheses() {
     ]);
     let mut out = start;
     transfer::apply(&mut out, &Op::Call { summary: 0 }, &summaries);
-    let returns = HypothesisSet::of(Hypothesis::Returns);
-    let assumed = returns.with(Hypothesis::AbiAssumed);
+    // A call that may not return marks the reach, not the values.
+    assert!(out.needs_return());
+    let assumed = HypothesisSet::of(Hypothesis::AbiAssumed);
     for reg in [EAX, ECX, EDX, ESP] {
-        assert_eq!(out.reg(reg), Value::top_f(returns), "{reg}");
+        assert_eq!(out.reg(reg), Value::top_f(HypothesisSet::EMPTY), "{reg}");
     }
     assert_eq!(out.reg(EBX), Value::new(Kind::Const(1), assumed));
     assert_eq!(

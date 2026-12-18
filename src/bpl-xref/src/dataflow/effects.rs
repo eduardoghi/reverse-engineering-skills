@@ -8,7 +8,7 @@
 //! a register in both is destroyed too, so no missing or contradictory
 //! information ever keeps a value.
 
-use super::domain::{EBP, EBX, EDI, ESI, Gpr};
+use super::domain::{EBP, EBX, EDI, ESI, ESP, Gpr};
 use super::hypotheses::{Hypothesis, HypothesisSet};
 use crate::cfg::CallRef;
 use crate::x86::GprMask;
@@ -51,8 +51,10 @@ pub enum StackDelta {
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum CallFlow {
     Returns,
-    /// The call may not return. The next instruction stays a successor, and
-    /// every value that crosses the call depends on `Returns`.
+    /// The call may not return. The next instruction stays a successor, the
+    /// values after it hold for the executions where it returns, and the
+    /// points after it are marked as reached only if it returns
+    /// (`State::needs_return`).
     MayNotReturn,
     /// Only the CFG cuts the successor of a call (`BLOCK_NORETURN_CALL`).
     /// When a summary says so and the CFG still has the successor, the
@@ -67,14 +69,16 @@ pub struct CallSummary {
     /// included.
     pub clobbers: GprMask,
     /// Registers that hold a result. The 4B-1 domain has no origin atom, so
-    /// they are destroyed like the clobbers.
+    /// they are destroyed like the clobbers, with `TopF`.
     pub result: GprMask,
     /// EBX, ESI, EDI and EBP with the evidence of their preservation.
     pub preserved: [(Gpr, Preservation); 4],
     pub stack: StackDelta,
     pub flow: CallFlow,
     /// Hypotheses that the stack delta depends on, added to ESP after the
-    /// call. Empty for an unknown delta.
+    /// call. Empty for a measured delta and for an unknown one, which makes
+    /// ESP `TopF`. `ConservativeEffects` has an unknown delta, so it never
+    /// fills this field.
     pub stack_hypotheses: HypothesisSet,
 }
 
@@ -113,17 +117,13 @@ impl CallEffects for ConservativeEffects {
 }
 
 /// The summary of a call instruction that the flow has no reference for,
-/// which only a partial flow can hold. Every register but the stack pointer
-/// is destroyed, and so is the stack pointer.
+/// which only a partial flow can hold. Every register is destroyed. Its
+/// `preserved` names only ESP, which the stack field governs, so it keeps
+/// nothing.
 pub(crate) const UNKNOWN_CALL: CallSummary = CallSummary {
     clobbers: GprMask(0xff),
     result: GprMask(0),
-    preserved: [
-        (EBX, Preservation::Assumed),
-        (ESI, Preservation::Assumed),
-        (EDI, Preservation::Assumed),
-        (EBP, Preservation::Assumed),
-    ],
+    preserved: [(ESP, Preservation::Assumed); 4],
     stack: StackDelta::Unknown,
     flow: CallFlow::MayNotReturn,
     stack_hypotheses: HypothesisSet::EMPTY,

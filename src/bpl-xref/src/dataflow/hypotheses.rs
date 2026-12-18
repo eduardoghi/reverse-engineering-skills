@@ -20,7 +20,8 @@ pub enum Hypothesis {
     /// routine bytes and the compiler version that were measured.
     RtlMeasured,
     /// A call that may not return returns to the next instruction
-    /// (H-RETORNA).
+    /// (H-RETORNA). Only claims that a point is reached depend on it, so no
+    /// value carries it (`State::reach_hypotheses`).
     Returns,
 }
 

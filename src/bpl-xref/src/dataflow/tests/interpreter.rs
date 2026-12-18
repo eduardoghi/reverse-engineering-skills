@@ -84,7 +84,7 @@ fn memory(reg: u8, base: u8, disp: i8) -> Vec<u8> {
 fn instruction(random: &mut Random) -> Vec<u8> {
     let (d, s) = (random.reg(), random.reg());
     let disp = (4 * random.below(8) as i32 - 16) as i8;
-    let mut bytes = match random.below(33) {
+    let mut bytes = match random.below(38) {
         0 => {
             let mut bytes = vec![0xb8 + d];
             bytes.extend_from_slice(&random.imm32().to_le_bytes());
@@ -167,6 +167,18 @@ fn instruction(random: &mut Random) -> Vec<u8> {
         29 => vec![0x0f, 0xb7, 0xc0 | (d << 3) | s],
         30 => vec![0xc0, 0xf8 | random.reg8(), random.below(10) as u8],
         31 => vec![0x11, 0xc0 | (s << 3) | d],
+        33 => vec![0xf3, 0xa5],
+        34 => vec![if random.coin(2) { 0x60 } else { 0x61 }],
+        35 => vec![0xc8, 4 * random.below(8) as u8, 0, 0],
+        36 if random.coin(2) => vec![0x66, 0x0f, 0x6e, 0xc0 | s],
+        36 => vec![0x66, 0x0f, 0x7e, 0xc0 | d],
+        37 => match random.below(5) {
+            0 => vec![0xfe, 0xc0 | random.reg8()],
+            1 => vec![0xfe, 0xc8 | random.reg8()],
+            2 => vec![0xf6, 0xd8 | random.reg8()],
+            3 => vec![0xf6, 0xd0 | random.reg8()],
+            _ => vec![0x66, 0x0f, 0x44, 0xc0 | (d << 3) | s],
+        },
         _ => vec![0xc1, 0xc0 | d, random.below(32) as u8],
     };
     // The idioms on one register.
@@ -300,12 +312,15 @@ fn random_sample(random: &mut Random) -> Sample {
 }
 
 /// A concrete machine. `frame[r]` tells whether register `r` holds a value
-/// derived from the stack pointer of the function.
+/// derived from the stack pointer of the function, `xmm` is XMM0 and its
+/// mark, and `crossed` whether the path crossed a call that may not return.
 struct Machine {
     regs: [u32; GPRS],
     frame: [bool; GPRS],
     entry: [u32; GPRS],
     memory: HashMap<u32, (u32, bool)>,
+    xmm: (u32, bool),
+    crossed: bool,
 }
 
 /// Field of a register as iced names it, `(index, mask, shift)`.
@@ -339,6 +354,8 @@ impl Machine {
             frame,
             entry: regs,
             memory: HashMap::new(),
+            xmm: (random.imm32(), random.coin(2)),
+            crossed: false,
         }
     }
 
@@ -598,6 +615,57 @@ impl Machine {
                 );
                 self.set(Register::ECX, 0, false);
             }
+            M::Movsd => {
+                let (count, fc) = self.get(Register::ECX);
+                let (esi, fs) = self.get(Register::ESI);
+                let (edi, fd) = self.get(Register::EDI);
+                for at in 0..count.min(64) {
+                    let value = self.load(esi.wrapping_add(4 * at), random);
+                    self.memory.insert(edi.wrapping_add(4 * at), value);
+                }
+                let bytes = count.wrapping_mul(4);
+                self.set(Register::ESI, esi.wrapping_add(bytes), fs || fc);
+                self.set(Register::EDI, edi.wrapping_add(bytes), fd || fc);
+                self.set(Register::ECX, 0, false);
+            }
+            M::Pushad => {
+                let esp = self.get(Register::ESP);
+                for register in [Register::EAX, Register::ECX, Register::EDX, Register::EBX] {
+                    let (value, frame) = self.get(register);
+                    self.push(value, frame);
+                }
+                self.push(esp.0, esp.1);
+                for register in [Register::EBP, Register::ESI, Register::EDI] {
+                    let (value, frame) = self.get(register);
+                    self.push(value, frame);
+                }
+            }
+            M::Popad => {
+                for register in [Register::EDI, Register::ESI, Register::EBP] {
+                    let (value, frame) = self.pop(random);
+                    self.set(register, value, frame);
+                }
+                self.pop(random);
+                for register in [Register::EBX, Register::EDX, Register::ECX, Register::EAX] {
+                    let (value, frame) = self.pop(random);
+                    self.set(register, value, frame);
+                }
+            }
+            M::Enter => {
+                let (size, _) = self.operand(instruction, 0, random);
+                let (ebp, frame) = self.get(Register::EBP);
+                self.push(ebp, frame);
+                let (esp, frame) = self.get(Register::ESP);
+                self.set(Register::EBP, esp, frame);
+                self.set(Register::ESP, esp.wrapping_sub(size), frame);
+            }
+            M::Movd => match instruction.operands()[0].kind {
+                OperandKind::Register(register) if gpr(register).is_some() => {
+                    let (value, frame) = self.xmm;
+                    self.set(register, value, frame);
+                }
+                _ => self.xmm = self.operand(instruction, 1, random),
+            },
             M::Call => {
                 let summary = summaries[*call];
                 *call += 1;
@@ -626,8 +694,11 @@ impl Machine {
             self.memory
                 .insert(self.regs[reg], (random.imm32(), random.coin(2)));
         }
-        if summary.flow != CallFlow::Returns && random.coin(8) {
-            return false;
+        if summary.flow != CallFlow::Returns {
+            if random.coin(8) {
+                return false;
+            }
+            self.crossed = true;
         }
         let destroyed = (summary.clobbers.0 | summary.result.0) as u8;
         for reg in (0..GPRS as u8).filter(|&reg| reg != ESP) {
@@ -669,6 +740,13 @@ impl Machine {
     fn check(&self, state: &State, broken: HypothesisSet) -> Result<(), String> {
         if !state.reached() {
             return Err("a concrete path reaches an unreached state".into());
+        }
+        if state.needs_return() && !self.crossed {
+            return Err(
+                "a point marked as reached only through a call that may not \
+                        return is reached without one"
+                    .into(),
+            );
         }
         for reg in 0..GPRS as u8 {
             let value = state.reg(reg);
@@ -852,7 +930,8 @@ fn the_fixed_point_does_not_depend_on_the_order() {
     let mut most = 0;
     for program in 0..3_000 {
         let sample = random_sample(&mut random);
-        let audit = audit_program(&sample.program, random.next()).expect("unmetered");
+        let audit =
+            audit_program(&sample.program, random.next(), &mut Unmetered).expect("unmetered");
         assert_eq!(
             audit.order_divergences, 0,
             "program {program}: {:?}",
