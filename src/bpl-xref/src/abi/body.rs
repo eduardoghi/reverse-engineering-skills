@@ -26,8 +26,8 @@
 
 use crate::PeView;
 use crate::cfg::{
-    BLOCK_FINALLY_RETURN, BLOCK_NORETURN_CALL, CallKind, CfgBudget, CfgError, EDGE_EXC_HANDLER,
-    Flow, RedecodeKind, UnresolvedReason, Visit, WorkKind,
+    BLOCK_FINALLY_RETURN, BLOCK_NORETURN_CALL, BasicBlock, CallKind, CfgBudget, CfgError,
+    EDGE_EXC_HANDLER, Flow, RedecodeKind, UnresolvedReason, Visit, WorkKind,
 };
 use crate::dataflow::{FlowEvidence, flow_evidence};
 use crate::locate::Exhaustion;
@@ -103,49 +103,15 @@ pub(crate) fn read_facts<'a>(
     image: &'a PeView<'a>,
     flow: &Flow,
 ) -> Result<Result<BodyFacts, BodyRefusal>, CfgError> {
-    if let Err(stop) = budget.charge_work(
-        READ_WORK * (flow.blocks.len() as u64 + flow.unresolved.len() as u64 + 1),
-        WorkKind::Query,
-    ) {
+    if let Err(stop) = budget.charge_work(read_work(flow), WorkKind::Query) {
         return Ok(Err(BodyRefusal::Exhausted(Exhaustion::Cfg(
             stop.resource(),
         ))));
     }
-    let mut facts = BodyFacts {
-        tails: flow
-            .unresolved
-            .iter()
-            .filter(|edge| edge.reason == UnresolvedReason::TargetFunction)
-            .count() as u32,
-        unresolved_calls: flow
-            .calls
-            .iter()
-            .filter(|call| matches!(call.kind, CallKind::Unresolved(_)))
-            .count() as u32,
-        ..BodyFacts::default()
-    };
-    let mut pops: Option<u16> = None;
-    let mut written = 0u16;
-    let mut restorable = 0u16;
-    let mut read = 0u16;
-    let mut incomplete = 0u32;
-    for block in &flow.blocks {
-        let first = block.edge_first as usize;
-        let normal = flow.edges[first..first + usize::from(block.edge_count)]
-            .iter()
-            .any(|edge| edge.kind != EDGE_EXC_HANDLER);
-        let mut last: Option<(FlowControl, Mnemonic, u16)> = None;
+    let mut reader = BodyReader::new(flow);
+    for (at, block) in flow.blocks.iter().enumerate() {
         let walk = budget.visit_block(image, flow, block, RedecodeKind::Semantic, |instruction| {
-            let (writes, restores) = saved_writes(instruction);
-            read |= saved_reads(instruction);
-            incomplete += u32::from(!instruction.access.is_complete());
-            written |= writes;
-            restorable |= restores;
-            last = Some((
-                instruction.flow,
-                instruction.mnemonic,
-                ret_immediate(instruction),
-            ));
+            reader.instruction(at, instruction);
             Visit::Continue
         });
         match walk {
@@ -155,15 +121,106 @@ pub(crate) fn read_facts<'a>(
             }
             Err(error) => return Err(error),
         }
+    }
+    reader.finish().map(Ok)
+}
+
+/// Query work of reading the edges and the unresolved references of `flow`, apart from the
+/// decoding of its blocks.
+pub(crate) fn read_work(flow: &Flow) -> u64 {
+    READ_WORK * (flow.blocks.len() as u64 + flow.unresolved.len() as u64 + 1)
+}
+
+/// The facts of a body built from its instructions, given in the order of `Flow::blocks` with
+/// the index of their block, whoever decodes them. [`read_facts`] decodes the blocks itself, and
+/// the analysis of a flow that decodes them anyway hands them over in the same order.
+pub(crate) struct BodyReader<'f> {
+    flow: &'f Flow,
+    facts: BodyFacts,
+    pops: Option<u16>,
+    written: u16,
+    restorable: u16,
+    read: u16,
+    incomplete: u32,
+    /// The block being read, how many of its instructions were seen, and the last one.
+    block: usize,
+    seen: u32,
+    last: Option<(FlowControl, Mnemonic, u16)>,
+    /// Blocks read to their end.
+    done: usize,
+}
+
+impl<'f> BodyReader<'f> {
+    pub(crate) fn new(flow: &'f Flow) -> Self {
+        Self {
+            flow,
+            facts: BodyFacts {
+                tails: flow
+                    .unresolved
+                    .iter()
+                    .filter(|edge| edge.reason == UnresolvedReason::TargetFunction)
+                    .count() as u32,
+                unresolved_calls: flow
+                    .calls
+                    .iter()
+                    .filter(|call| matches!(call.kind, CallKind::Unresolved(_)))
+                    .count() as u32,
+                ..BodyFacts::default()
+            },
+            pops: None,
+            written: 0,
+            restorable: 0,
+            read: 0,
+            incomplete: 0,
+            block: 0,
+            seen: 0,
+            last: None,
+            done: 0,
+        }
+    }
+
+    /// One instruction of the block at `at` of `Flow::blocks`.
+    pub(crate) fn instruction(&mut self, at: usize, instruction: &Instruction) {
+        if at != self.block || self.seen == 0 {
+            self.block = at;
+            self.seen = 0;
+            self.last = None;
+        }
+        let (writes, restores) = saved_writes(instruction);
+        self.read |= saved_reads(instruction);
+        self.incomplete += u32::from(!instruction.access.is_complete());
+        self.written |= writes;
+        self.restorable |= restores;
+        self.last = Some((
+            instruction.flow,
+            instruction.mnemonic,
+            ret_immediate(instruction),
+        ));
+        self.seen += 1;
+        let block = &self.flow.blocks[at];
+        if self.seen == u32::from(block.instruction_count) {
+            self.end_block(block);
+            self.seen = 0;
+        }
+    }
+
+    fn end_block(&mut self, block: &BasicBlock) {
+        let flow = self.flow;
+        let facts = &mut self.facts;
+        let first = block.edge_first as usize;
+        let normal = flow.edges[first..first + usize::from(block.edge_count)]
+            .iter()
+            .any(|edge| edge.kind != EDGE_EXC_HANDLER);
         facts.instructions += u64::from(block.instruction_count);
-        let Some((control, mnemonic, immediate)) = last else {
-            return Err(CfgError::Internal("an exact flow with an empty block"));
+        self.done += 1;
+        let Some((control, mnemonic, immediate)) = self.last else {
+            return;
         };
         let finally = block.flags & BLOCK_FINALLY_RETURN != 0;
         if control == FlowControl::Return && mnemonic == Mnemonic::Ret && !finally {
             facts.returns += 1;
-            match pops {
-                None => pops = Some(immediate),
+            match self.pops {
+                None => self.pops = Some(immediate),
                 Some(other) if other != immediate => facts.pops_conflict = true,
                 Some(_) => {}
             }
@@ -175,20 +232,36 @@ pub(crate) fn read_facts<'a>(
             }
         }
     }
-    facts.ret_pops = pops.filter(|_| !facts.pops_conflict);
-    // a far return or another exit may leave with another count
-    facts.pops = facts
-        .ret_pops
-        .filter(|_| facts.tails == 0 && facts.other_exits == 0);
-    facts.no_return = facts.returns == 0
-        && facts.tails == 0
-        && facts.unresolved_calls == 0
-        && facts.other_exits == 0;
-    facts.written = GprMask(written);
-    facts.incomplete_accesses = incomplete;
-    // a reload may restore only a value the body read, and even then nothing is proven
-    facts.unrestored = GprMask(written & !(restorable & read));
-    Ok(Ok(facts))
+
+    /// The facts, once every block was read to its end.
+    pub(crate) fn finish(mut self) -> Result<BodyFacts, CfgError> {
+        if self
+            .flow
+            .blocks
+            .iter()
+            .any(|block| block.instruction_count == 0)
+        {
+            return Err(CfgError::Internal("an exact flow with an empty block"));
+        }
+        if self.done != self.flow.blocks.len() {
+            return Err(CfgError::Internal("a body read before its end"));
+        }
+        let facts = &mut self.facts;
+        facts.ret_pops = self.pops.filter(|_| !facts.pops_conflict);
+        // a far return or another exit may leave with another count
+        facts.pops = facts
+            .ret_pops
+            .filter(|_| facts.tails == 0 && facts.other_exits == 0);
+        facts.no_return = facts.returns == 0
+            && facts.tails == 0
+            && facts.unresolved_calls == 0
+            && facts.other_exits == 0;
+        facts.written = GprMask(self.written);
+        facts.incomplete_accesses = self.incomplete;
+        // a reload may restore only a value the body read, and even then nothing is proven
+        facts.unrestored = GprMask(self.written & !(self.restorable & self.read));
+        Ok(self.facts)
+    }
 }
 
 /// Whether the block ends with a jump to another function.
