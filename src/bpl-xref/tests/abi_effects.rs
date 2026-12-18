@@ -387,6 +387,16 @@ fn proofs_that_disagree_leave_the_stack_unknown() {
             .iter()
             .all(|field| field.value == Some(Preservation::Assumed))
     );
+    // the registers keep the hypothesis of the convention, and the unknown stack needs none
+    let summary = fields.summary();
+    assert!(
+        summary
+            .preserved
+            .iter()
+            .all(|&(_, kind)| kind == Preservation::Assumed)
+    );
+    assert_eq!(summary.preserved.len(), 4);
+    assert_eq!(summary.stack_hypotheses, HypothesisSet::EMPTY);
     let (fields, _) = combine(Some(kept), Some(&facts(kept.pops)), None);
     assert!(
         fields
@@ -1063,6 +1073,24 @@ fn a_far_return_leaves_the_stack_unknown() {
         effect.summary().stack_hypotheses,
         HypothesisSet::of(Hypothesis::AbiAssumed)
     );
+
+    // a far return alone is no normal return and proves no count
+    let mut pe = Pe::new();
+    let effect = one(&mut pe, CALLEE, &[0xca, 0x04, 0x00]);
+    let BodyInfo::Facts(facts) = effect.body else {
+        panic!("{effect:?}");
+    };
+    assert_eq!(
+        (
+            facts.returns,
+            facts.other_exits,
+            facts.no_return,
+            facts.ret_pops
+        ),
+        (0, 1, false, None)
+    );
+    assert_eq!(effect.fields.flow.value, CallFlow::MayNotReturn);
+    assert_eq!(effect.fields.stack.value, StackDelta::Unknown);
 }
 
 // The terminal `ret` of a finally body returns to the continuation, not to the caller.
