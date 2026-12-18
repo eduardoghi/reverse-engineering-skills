@@ -1636,6 +1636,8 @@ ceiling of the dataflow) refuses the queries of its function alone, since it
 does not depend on the work done before. `Analysis::value_stats` and
 `Analysis::effect_stats` count the work of each phase and the reuse of flows,
 solutions and bodies.
+`examples/values_probe.rs FILE LABEL integral|limits [SAMPLE]` asks the ESP
+before every block and before and after every call of every indexed start.
 
 ### Measurements
 
