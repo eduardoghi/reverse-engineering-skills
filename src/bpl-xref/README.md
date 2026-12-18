@@ -395,8 +395,8 @@ and may not return.
   depends on another routine. Its normal `ret N` give the bytes removed when they agree and
   the body has no tail. The `ret` of a finally body goes to the pushed continuation and is
   left out. The body proves `NoReturn` only when it has no `ret`, tail, unresolved call or
-  other exit. A callee-saved register it writes with no instruction that may restore it is
-  destroyed.
+  other exit. A callee-saved register it writes while it cannot give the entry value back
+  (no load or `pop` writes it, or nothing in the body reads it) is destroyed.
 - A row of the table holds what the flow of an `@System@@` routine of a Delphi 5 package
   shows (the bytes removed, the callee-saved registers a leaf never writes, the ones it
   destroys) with the SHA-256 of its bytes. It applies to a local export of that name whose

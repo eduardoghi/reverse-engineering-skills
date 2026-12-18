@@ -19,7 +19,8 @@
 //!   jump to another function.
 //! - `kept` marks EBX, ESI, EDI and EBP that a routine without calls, jumps to other functions
 //!   and exception frames never writes.
-//! - `unrestored` marks the ones it writes with no instruction that may restore them.
+//! - `unrestored` marks the ones it writes while it cannot give their entry value back
+//!   (`body::BodyFacts::unrestored`).
 //!
 //! Nothing about results or about not returning is recorded. Whether a helper leaves a value
 //! in EAX is not a property of its bytes, and the routines measured without a reachable `ret`
@@ -158,7 +159,7 @@ pub static ROWS: &[RtlRow] = &[
     measured(b"@System@@Pos$qqrv", 62, "2a6a1d2fd5c8bc0f4868940d91b7da069db4d5d4ed40580fd8e31a23a233768c", Some(0), 0x8, 0x0),
     measured(b"@System@@Pow10$qqrv", 154, "09b69678dafe9f2e96313482784ac2d6777b40d0d98c12d1a2ba42e1d36bd6ca", Some(0), 0xf, 0x0),
     measured(b"@System@@ROUND$qqrv", 10, "8c144f1eac0c96ef3bd0218cfba1361deb4e41de9ab485b113a00fa178f5568f", Some(0), 0xf, 0x0),
-    measured(b"@System@@RaiseAgain$qqrv", 81, "92a7b5ccdec3b9ac53b6f38e50784dd3b28ae47216cbc8e48d9ddbe4aa1753e0", Some(0), 0x0, 0x0),
+    measured(b"@System@@RaiseAgain$qqrv", 81, "92a7b5ccdec3b9ac53b6f38e50784dd3b28ae47216cbc8e48d9ddbe4aa1753e0", Some(0), 0x0, 0xf),
     measured(b"@System@@RandExt$qqrv", 35, "8fd7b43f35231491dc0605f8421cb196b1a2b90d178bfb4f4a8f6375b6517e97", Some(0), 0xf, 0x0),
     measured(b"@System@@RandInt$qqrv", 22, "e0fec7c6dfde7ced6318f610e161eb4a0fb47e0927e8161ed84f98eff7bdec40", Some(0), 0xf, 0x0),
     measured(b"@System@@ReadCString$qqrv", 12, "b034d7dbbb638e6ee8453f6fa06a120c33aeaa98f136a273d953c29e6c0b2be7", Some(0), 0x0, 0x0),

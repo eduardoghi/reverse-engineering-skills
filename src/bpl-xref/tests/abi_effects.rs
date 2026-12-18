@@ -552,6 +552,14 @@ fn a_body_that_writes_ebx_without_restoring_it_destroys_it() {
     assert!(effect.summary().clobbers.0 & (1 << EBX) != 0);
     assert!(effect.conflicts.has(Conflicts::BODY_REGISTERS));
 
+    // a load or a `pop` restores nothing the body did not read first
+    for bytes in [&[0x8b, 0x58, 0x04, 0xc3][..], &[0x5b, 0xc3]] {
+        let mut pe = Pe::new();
+        let effect = one(&mut pe, CALLEE, bytes);
+        assert_eq!(effect.fields.preserved[0].value, None, "{bytes:x?}");
+        assert!(effect.conflicts.has(Conflicts::BODY_REGISTERS));
+    }
+
     // push ebx; mov ebx, eax; pop ebx; ret keeps it under the convention
     let mut pe = Pe::new();
     let effect = one(&mut pe, CALLEE, &[0x53, 0x8b, 0xd8, 0x5b, 0xc3]);

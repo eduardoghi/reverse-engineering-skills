@@ -13,11 +13,13 @@
 //!   another function, no unresolved or indirect call and no other exit, so every path ends in
 //!   a call that the CFG cuts (`BLOCK_NORETURN_CALL`, `RaiseExcept` or `RaiseAgain`) or never
 //!   ends. A return through an exception is not a normal return.
-//! - `unrestored` holds the registers of EBX, ESI, EDI and EBP that the body writes while no
-//!   instruction of it may restore them, that is, writes them with a value read from memory
-//!   (`pop`, `leave`, `popad`, a load). It is evidence against the convention. A write that a
-//!   restoring instruction may undo on some path only is not told apart here, since that needs
-//!   the stack positions of the dataflow.
+//! - `unrestored` holds the registers of EBX, ESI, EDI and EBP that the body writes while it
+//!   cannot give the entry value back. That is the case when no instruction writes the register
+//!   with a value read from memory (`pop`, `leave`, `popad`, a load), or when no instruction
+//!   reads the register at all, so the body never kept its value anywhere. It is evidence
+//!   against the convention. A register the body reads and later reloads counts as restorable
+//!   even when the reload does not bring the entry value back on every path, since telling
+//!   those apart needs the stack positions of the dataflow.
 
 use crate::PeView;
 use crate::cfg::{
@@ -63,7 +65,7 @@ pub struct BodyFacts {
     /// Instructions whose register accesses the decoder did not fully describe, which may write
     /// a register that `written` lacks.
     pub incomplete_accesses: u32,
-    /// EBX, ESI, EDI and EBP written with no instruction that may restore them.
+    /// EBX, ESI, EDI and EBP written while the body cannot give their entry value back.
     pub unrestored: GprMask,
     pub instructions: u64,
 }
@@ -122,6 +124,7 @@ pub(crate) fn read_facts<'a>(
     let mut pops: Option<u16> = None;
     let mut written = 0u16;
     let mut restorable = 0u16;
+    let mut read = 0u16;
     let mut incomplete = 0u32;
     for block in &flow.blocks {
         let first = block.edge_first as usize;
@@ -131,6 +134,7 @@ pub(crate) fn read_facts<'a>(
         let mut last: Option<(FlowControl, Mnemonic, u16)> = None;
         let walk = budget.visit_block(image, flow, block, RedecodeKind::Semantic, |instruction| {
             let (writes, restores) = saved_writes(instruction);
+            read |= saved_reads(instruction);
             incomplete += u32::from(!instruction.access.is_complete());
             written |= writes;
             restorable |= restores;
@@ -176,7 +180,8 @@ pub(crate) fn read_facts<'a>(
         && facts.other_exits == 0;
     facts.written = GprMask(written);
     facts.incomplete_accesses = incomplete;
-    facts.unrestored = GprMask(written & !restorable);
+    // a reload restores only a value the body read and so may have kept
+    facts.unrestored = GprMask(written & !(restorable & read));
     Ok(Ok(facts))
 }
 
@@ -193,6 +198,20 @@ fn ret_immediate(instruction: &Instruction) -> u16 {
         Some(OperandKind::Immediate { value, .. }) => value as u16,
         _ => 0,
     }
+}
+
+/// Bits of the callee-saved registers that `instruction` may read, all of them when the decoder
+/// did not describe its accesses fully.
+fn saved_reads(instruction: &Instruction) -> u16 {
+    let access = &instruction.access;
+    let mut saved = GprMask::default();
+    for register in SAVED {
+        saved.insert(register);
+    }
+    if !access.is_complete() {
+        return saved.0;
+    }
+    (access.read_gpr.0 | access.conditional_read_gpr.0) & saved.0
 }
 
 /// Bits of the callee-saved registers that `instruction` writes, and of those it writes with a
