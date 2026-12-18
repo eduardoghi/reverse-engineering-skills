@@ -1210,6 +1210,11 @@ def build_tables(path, pad=0x10, step=b"\x48", export_cases=False):
     struct.pack_into("<II", text.buf, table_two - IMAGE_BASE - TEXT_RVA, first, second)
     struct.pack_into("<I", text.buf, disp_two - IMAGE_BASE - TEXT_RVA, table_two)
     label(ja_two, default_two)
+    # The pointers written above as zero placeholders hold addresses now, which
+    # a linker relocates.
+    text.relocs += [va - IMAGE_BASE for va in (disp_plain, disp_bytes, disp_two)]
+    text.relocs += [table_plain - IMAGE_BASE + 4 * k for k in range(3)]
+    text.relocs += [table_two - IMAGE_BASE + 4 * k for k in range(2)]
 
     reloc = relocations(sorted(set(text.relocs + data.relocs)))
     dirs = {5: (RELOC_RVA, len(reloc))}

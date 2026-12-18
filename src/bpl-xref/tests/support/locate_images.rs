@@ -13,6 +13,8 @@ pub const DATA_RAW: usize = 0x1000;
 pub const IMAGE_SIZE: u32 = 0x5000;
 pub const EXPORT_RVA: u32 = 0x4100;
 pub const IMPORT_RVA: u32 = 0x4800;
+pub const RELOC_RVA: u32 = 0x5000;
+pub const RELOC_RAW: usize = 0x200;
 
 pub fn put16(data: &mut [u8], offset: usize, value: u16) {
     data[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
@@ -33,6 +35,9 @@ pub struct Pe {
     pub exports: Vec<(String, u32)>,
     /// Imported name and the RVA of its IAT slot.
     pub import: Option<(String, u32)>,
+    /// RVAs of HIGHLOW relocations. When there is any, a `.reloc` section
+    /// follows the data section.
+    pub relocations: Vec<u32>,
 }
 
 impl Pe {
@@ -43,6 +48,7 @@ impl Pe {
             data: vec![0; DATA_RAW],
             exports: Vec::new(),
             import: None,
+            relocations: Vec::new(),
         }
     }
 
@@ -52,18 +58,27 @@ impl Pe {
         self
     }
 
+    /// Writes the address of `target` at `rva` of `.text`, relocated.
+    pub fn pointer(&mut self, rva: u32, target: u32) -> &mut Self {
+        self.code(rva, &(BASE as u32 + target).to_le_bytes());
+        self.relocations.push(rva);
+        self
+    }
+
     pub fn export(&mut self, name: &str, rva: u32) -> &mut Self {
         self.exports.push((name.to_owned(), rva));
         self
     }
 
     pub fn build(&self) -> Vec<u8> {
-        let mut data = vec![0u8; HEADERS + TEXT_RAW + DATA_RAW];
+        let relocated = !self.relocations.is_empty();
+        let mut data =
+            vec![0u8; HEADERS + TEXT_RAW + DATA_RAW + if relocated { RELOC_RAW } else { 0 }];
         data[..2].copy_from_slice(b"MZ");
         put32(&mut data, 0x3c, 0x80);
         data[0x80..0x84].copy_from_slice(b"PE\0\0");
         put16(&mut data, 0x84, 0x14c);
-        put16(&mut data, 0x86, 2);
+        put16(&mut data, 0x86, if relocated { 3 } else { 2 });
         let table = OPTIONAL + 96 + 16 * 8;
         put16(&mut data, 0x94, (table - OPTIONAL) as u16);
         put16(&mut data, 0x96, 0x2102);
@@ -71,7 +86,15 @@ impl Pe {
         put32(&mut data, OPTIONAL + 28, BASE as u32);
         put32(&mut data, OPTIONAL + 32, 0x1000);
         put32(&mut data, OPTIONAL + 36, 0x200);
-        put32(&mut data, OPTIONAL + 56, IMAGE_SIZE);
+        put32(
+            &mut data,
+            OPTIONAL + 56,
+            if relocated {
+                RELOC_RVA + 0x1000
+            } else {
+                IMAGE_SIZE
+            },
+        );
         put32(&mut data, OPTIONAL + 60, HEADERS as u32);
         put32(&mut data, OPTIONAL + 92, 16);
         let text = table;
@@ -88,6 +111,44 @@ impl Pe {
         put32(&mut data, section + 16, DATA_RAW as u32);
         put32(&mut data, section + 20, (HEADERS + TEXT_RAW) as u32);
         put32(&mut data, section + 36, 0xc000_0040);
+        if relocated {
+            let header = section + 40;
+            data[header..header + 6].copy_from_slice(b".reloc");
+            put32(&mut data, header + 8, RELOC_RAW as u32);
+            put32(&mut data, header + 12, RELOC_RVA);
+            put32(&mut data, header + 16, RELOC_RAW as u32);
+            put32(
+                &mut data,
+                header + 20,
+                (HEADERS + TEXT_RAW + DATA_RAW) as u32,
+            );
+            put32(&mut data, header + 36, 0x4200_0040);
+            // One block per page, each entry `3 << 12 | offset`, padded to 4.
+            let mut relocations = self.relocations.clone();
+            relocations.sort_unstable();
+            let mut directory = Vec::new();
+            let mut pages: Vec<u32> = relocations.iter().map(|rva| rva & !0xfff).collect();
+            pages.dedup();
+            for page in pages {
+                let mut words: Vec<u16> = relocations
+                    .iter()
+                    .filter(|rva| *rva & !0xfff == page)
+                    .map(|rva| 0x3000 | (rva & 0xfff) as u16)
+                    .collect();
+                if words.len() % 2 == 1 {
+                    words.push(0);
+                }
+                directory.extend_from_slice(&page.to_le_bytes());
+                directory.extend_from_slice(&(8 + 2 * words.len() as u32).to_le_bytes());
+                for word in words {
+                    directory.extend_from_slice(&word.to_le_bytes());
+                }
+            }
+            let offset = HEADERS + TEXT_RAW + DATA_RAW;
+            data[offset..offset + directory.len()].copy_from_slice(&directory);
+            put32(&mut data, OPTIONAL + 96 + 5 * 8, RELOC_RVA);
+            put32(&mut data, OPTIONAL + 96 + 5 * 8 + 4, directory.len() as u32);
+        }
         let text_offset = HEADERS;
         data[text_offset..text_offset + TEXT_RAW].copy_from_slice(&self.text);
         let data_offset = HEADERS + TEXT_RAW;

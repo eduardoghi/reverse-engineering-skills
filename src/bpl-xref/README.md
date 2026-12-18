@@ -1246,7 +1246,13 @@ not confirm it (`StubCheck`), or no coverage. `NotAnalyzed` and `NotCode` as for
 A quota that refused the address or any of its candidates is kept in
 `AddressClaim::refusal`, whatever the axes say, and the batches stop there.
 Positive evidence that the address already had stays in the claim, with the
-refusal as the gap that kept the rest unproven.
+refusal as the gap that kept the rest unproven. A quota that only weakened the
+flow of an examined candidate (`flow_work`, `single_flow_bytes`, or the greedy
+fallback after the exact resolution ran out of work) is kept apart in
+`AddressClaim::weakened`. That flow counts as any weak flow, and a command
+whose answer must not change with the budget reads the mark. The structural
+limits of a flow (instructions, blocks, edges, span, recovery rounds,
+exception depth) do not depend on the budget and leave no mark.
 
 ### Analysis session
 
@@ -1295,7 +1301,62 @@ complete. It writes the owner line and, for a command that confirms or drops
 scan candidates, the site line.
 
 `str` is the first command on the session (see "Reference index, str and
-flags"). The commands that need flows start on it.
+flags"). The commands that need flows start on it, and `case` is one of them.
+
+### case
+
+`case FILE ADDR...` prints the value to target map of each `jmp dword
+[reg*4 + table]`, in the format of the Python reference. One `Analysis` asks
+the claims of the distinct addresses together, then reads them in ascending
+order and fetches the flow of each owner once for all its addresses, so the
+answers depend on the set of addresses and the budget, not on their order.
+
+- An owner that holds the jump with an exact flow gives the table that its
+  flow recognized (`Flow::jump_tables`, with `chain_rva` and `selector`).
+  Only an `Exclusive` owner prints it without a qualifier. A `Reached` owner
+  is not proven exclusive, so another start may reach the jump, possibly
+  past the bound, and the map carries the line
+  `evidence: reached from 0x..., not proven exclusive (...)` with the gap of
+  the claim, which is either evidence against the owner (a stronger start
+  holds it with a weak flow, a competitor is not exhaustive or knows of code
+  there that it does not explore) or a start that was not examined (the
+  search window, an unsettled competitor). A weak owner (partial, greedy, unreliable or with a
+  path left open) gives its table under `evidence: flow is partial`.
+- A table that the flow refuses prints its reason and no target. `NoBound`
+  uses the line of the Python reference. A weak flow proves no refusal
+  either, so its refusal keeps the line `evidence: flow is partial`. Every
+  refused table leaves its targets unfollowed, so the flow that holds it is
+  weak at least by that open path, and the line names it. A selector changed after its bound
+  (`FillChar` and `Move` in the RTL) is refused, where the Python reference
+  prints a map that the jump does not follow.
+- Two owners of the same strength print `owners disagree (0x... or 0x...)`,
+  since the claim does not resolve a conflict and the bytes before the jump
+  cannot see the entry of either flow.
+- Without a recovered flow, straight runs decoded from 1 to 0x40 bytes before the jump give the map only when the
+  nearest run with a bound is not contradicted by another run that decodes the
+  same comparison, and its tables pass the checks of a recognized table. The
+  map is labelled `evidence: unanchored`, and the arithmetic keeps the
+  qualifier of the Python reference.
+- The arithmetic on the selector is read from the block of the comparison.
+  When the comparison starts a block that a step on the selector falls into,
+  it is unknown. When the steps are all `add reg, imm` on a 32-bit selector
+  right after a load of the selector in the same block, the Pascal labels are
+  printed with the slot in parentheses.
+- A target that the flow keeps outside its span is marked `(outside the flow
+  span)`. A mask bound prints the mask and no default.
+
+Each address gets one answer and the exit status stays 0. An address outside
+file-backed code, inside an instruction or table data of a flow, or stopped by
+a quota has its own line. The budget never decides an answer. When a quota
+stopped the work for an address, refused one of its candidates or weakened
+the flow of one (`AddressClaim::weakened`), it is `not analyzed (work
+budget)`, so a smaller quota of any kind only turns answers into that line. A quota leaves every later address `not analyzed
+(work budget)` and writes one summary line on stderr. A malformed address is
+a usage error with exit 2, where the Python reference ends with a traceback.
+A hexadecimal address is always read as an address. A far `jmp` (which Capstone
+names `ljmp`) prints the `no jump at` line of the Python reference unless an
+exact flow starts an instruction there, since nothing else shows that its
+bytes are code.
 
 ### Measurements
 

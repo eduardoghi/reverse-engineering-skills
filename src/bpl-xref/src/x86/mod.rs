@@ -11,6 +11,7 @@ pub use decode::{DecodeError, Decoder, RegionKind};
 pub use iced_x86::{
     Code, CodeSize, ConditionCode, FlowControl, MemorySize, Mnemonic, OpAccess, Register,
 };
+pub(crate) use ir::register_name;
 pub use ir::{
     Access, BranchKind, Field, Fields, GprMask, ImmediateKind, Instruction, MemRef, MemoryOperand,
     Operand, OperandKind, Prefixes, RegisterAccess, SegmentMask, ir_sizes,
