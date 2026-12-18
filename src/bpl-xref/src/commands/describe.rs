@@ -644,8 +644,13 @@ fn owner_line(owner: OwnerClaim) -> Option<OwnerLine> {
 /// The kind of quota that refused the work for a site.
 fn quota(cause: Exhaustion) -> &'static str {
     match cause {
+        // The dataflow never decides an owner, so its quota keeps the work
+        // text instead of adding one.
         Exhaustion::Cfg(
-            CfgResource::SessionWork | CfgResource::FlowWork | CfgResource::ParentWork,
+            CfgResource::SessionWork
+            | CfgResource::FlowWork
+            | CfgResource::ParentWork
+            | CfgResource::Dataflow,
         ) => "work budget",
         Exhaustion::Cfg(
             CfgResource::ParentMemory
@@ -779,7 +784,7 @@ mod tests {
         lines
     }
 
-    const EXHAUSTIONS: [Exhaustion; 16] = [
+    const EXHAUSTIONS: [Exhaustion; 17] = [
         Exhaustion::Cfg(CfgResource::SessionWork),
         Exhaustion::Cfg(CfgResource::FlowWork),
         Exhaustion::Cfg(CfgResource::ParentWork),
@@ -796,6 +801,7 @@ mod tests {
         Exhaustion::Cfg(CfgResource::RecoveryRounds),
         Exhaustion::Cfg(CfgResource::ExceptionDepth),
         Exhaustion::BatchFlows,
+        Exhaustion::Cfg(CfgResource::Dataflow),
     ];
 
     #[test]
@@ -821,6 +827,7 @@ mod tests {
             assert_eq!(quota(at), "flow limit)");
         }
         assert_eq!(quota(15), "batch limit)");
+        assert_eq!(quota(16), "work budget)");
     }
 
     /// What one owner line costs when the reference has no other line, so the
