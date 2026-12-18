@@ -357,6 +357,30 @@ for absent classes and types, and escape names from the file before writing. Vir
 slot and interface metadata are exposed through `ClassIndex` for the later `vcall`
 stage; call resolution is not implemented here.
 
+## Borland names and Delphi signatures
+
+`abi::signature` decodes a Borland decorated name (`@Unit@Class@Member$qqr...`) and lays out
+its parameters for the Delphi 32-bit conventions. No command uses it yet. It follows the grammar
+of Agner Fog's calling conventions manual (section 8.2) plus the forms measured in Delphi 5
+packages (`y` method pointers, `z`, procedural `q...$`, `a<N>$` arrays, `t<n>` repeats and
+`%...%` templates). The name never codes the return type, so the signature has no result
+location, and the constructor is the only routine said to return its object in EAX.
+
+Register parameters take EAX, EDX and ECX after Self and the constructor or destructor flag in
+DL. A location that depends on what the name does not say is `Loc::Unknown`. That covers named
+types without a measured size, every parameter after one of them, the stack parameters when a
+hidden result may be on the stack, all stdcall and cdecl parameters, and the parameters of
+compiler helpers such as `@System@@LStrAsg`. The dwords the callee removes are `Exact`, a
+`Range` when a hidden result may add one, or `Unknown`. A member whose first parameter is a
+metaclass is `SelfKind::Ambiguous` and keeps only the locations both readings share. Names of
+253 bytes or more may have been cut or altered by the linker and are `Truncated`, without
+locations, while a shorter name that breaks the grammar is `Malformed`.
+
+Decoding charges the shared budget before it reads, at most `4 * bytes + 64` work units per
+name, and an exhausted budget or the nesting and parameter bounds are a `Stop`, apart from a
+malformed name. Unit names with dots (Delphi 2009 and later) only have grammar tests, since no
+measured package uses them.
+
 ## Reading policy
 
 - RVA mappings are unique. Physical byte ranges may alias. Reverse lookup visits every
