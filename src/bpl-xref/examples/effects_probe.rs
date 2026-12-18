@@ -366,7 +366,8 @@ fn main() {
          \"calls\":{calls},\"sites\":{},\"unknown_stack_causes\":{},\"exports\":{},\
          \"targets\":{},\"target_flows\":{},\"bodies\":{},\"names\":{},\"rows_checked\":{},\
          \"rows_applied_sites\":{rows_applied},\"cache_bytes\":{},\"refused\":{},\
-         \"effects_session_work\":{effects_session_work},\"effects_session_limit\":{effects_session_limit},\
+         \"effects_session_work\":{effects_session_work},\
+         \"effects_session_limit\":{effects_session_limit},\
          \"effects_redecode\":{effects_redecode},\"effects_construction\":{effects_construction},\
          \"effects_parent_work\":{effects_parent_work},\"caller_session_work\":{}}}",
         json(&sites),
@@ -419,7 +420,8 @@ fn table<'a>(image: &'a PeView<'a>, index: &CodeIndex<'a>, imports: &ImportTable
                     .map(|byte| format!("{byte:02x}"))
                     .collect();
                 println!(
-                    "{text} row span={} digest={digest} pops={:?} kept={:x} unrestored={:x} calls={} evidence={} {shape}",
+                    "{text} row span={} digest={digest} pops={:?} kept={:x} unrestored={:x} \
+                     calls={} evidence={} {shape}",
                     row.span,
                     row.pops,
                     row.kept,

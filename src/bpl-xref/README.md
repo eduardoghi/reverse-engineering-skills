@@ -402,7 +402,8 @@ and may not return.
 - A row of the table holds what the flow of an `@System@@` routine of a Delphi 5 package
   shows (the bytes removed, the callee-saved registers a leaf never writes, the ones it
   destroys) with the SHA-256 of its bytes. It applies to a local export of that name whose
-  bytes have that digest, and never to an import, whose bytes are not in the image.
+  bytes have that digest, whatever the version of Delphi, and never to an import, whose
+  bytes are not in the image.
 - Precedence per field. The body proves the stack, then the table, then an exact count of
   the name. Two proofs that disagree, or returns of the body that disagree, leave it unknown
   and count the conflict, and a name the body or the table contradicts is overruled. A count

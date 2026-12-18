@@ -15,8 +15,8 @@
 //!   body that disagree, or the body and the table disagreeing, give an unknown stack. A `ret`
 //!   of the body also contradicts the table or the name when the body has tails and proves no
 //!   count. A name that does not admit the count of the body or the table, exact or as a range,
-//!   is overruled and the conflict is counted. A count from the table carries `RtlMeasured`, from the body nothing, from the name
-//!   `AbiAssumed`.
+//!   is overruled and the conflict is counted. A count from the table carries `RtlMeasured`,
+//!   from the body nothing, from the name `AbiAssumed`.
 //! - flow. `NoReturn` only from the body (`body::BodyFacts::no_return`). Nothing here proves
 //!   that a call returns, so `Returns` is never given.
 //! - registers. EBX, ESI, EDI or EBP that the body or the table shows written while the routine
@@ -468,7 +468,8 @@ impl EffectCache {
     /// come from `flows` with `FlowOptions::LOCATE`, the profile of the claims, charged to
     /// `budget`, and so do the reading of their bodies, the decoding of names (parent work) and
     /// the bytes of table rows (parent work). After the first quota of the session that stops it,
-    /// no target is prepared again. Errors other than quotas are inconsistencies of the image and the flows.
+    /// no target is prepared again. Errors other than quotas are inconsistencies of the image and
+    /// the flows.
     pub fn prepare<'a>(
         &mut self,
         image: &'a PeView<'a>,

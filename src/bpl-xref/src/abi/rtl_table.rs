@@ -7,9 +7,10 @@
 //! A row holds only facts that the bytes of the routine itself decide, and applies only where
 //! those bytes are the measured ones. It is looked up by the export name at the call target
 //! and then checked against the SHA-256 of the first `span` bytes of the target, which cover
-//! every instruction of the measured flow. A routine of the same name with other bytes, of
-//! another version or another build, keeps the conservative effect. A routine reached through
-//! an import has no bytes in the image, so no row applies to it.
+//! every instruction of the measured flow. The identity is the name with the digest. The
+//! version of Delphi is not checked, so a routine of another version with the same name and
+//! the same bytes takes the row, and one with other bytes keeps the conservative effect. A
+//! routine reached through an import has no bytes in the image, so no row applies to it.
 //!
 //! Rules of the measurement (`measure`). The flow of the routine is complete, has no open
 //! path and no trap, and lies wholly in its span. A frame transition of a frame the routine
@@ -51,7 +52,7 @@ pub struct RtlRow {
 
 /// The measured rows, sorted by name. Measured on the Delphi 5 runtime package of the corpus
 /// (package C), one row per exported `@System@@` helper that the rules of this module accept. The
-/// digest is the only trace of the bytes.
+/// digest is the only trace of the bytes, and a row applies to those bytes in any version.
 #[rustfmt::skip]
 pub static ROWS: &[RtlRow] = &[
     measured(b"@System@@AStrCmp$qqrv", 111, "75e423c4dbef6c4af6c3970cc2c2c2b3b3bd0b78e2e85435a1141b81419bd7eb", Some(0), 0xc, 0x0),

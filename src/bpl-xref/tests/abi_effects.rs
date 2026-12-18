@@ -449,7 +449,8 @@ fn the_rtl_table_is_sorted_and_applies_only_to_the_measured_bytes() {
     }
     assert!(rtl_table::row(b"@System@@NoSuchRoutine$qqrv").is_none());
 
-    // the Delphi 2009 to 12 TryFinallyExit of the tests has the bytes of the row
+    // the Delphi 2009 to 12 TryFinallyExit of the tests has the bytes of the row, so the row
+    // applies to it although it was measured in Delphi 5
     let bytes = exception_images::SIGNATURES[7];
     let row = rtl_table::row(b"@System@@TryFinallyExit$qqrv").unwrap();
     assert_eq!(row.span as usize, bytes.len());
