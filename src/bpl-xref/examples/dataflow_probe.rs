@@ -12,17 +12,24 @@
 //! `BPL_XREF_MEMORY_LIMIT`, `BPL_XREF_WORK_LIMIT` and
 //! `BPL_XREF_CFG_SESSION_WORK` replace the limits of the first session, for
 //! the measurements under a larger budget.
+//!
+//! With `BPL_XREF_EFFECTS=abi` the calls take the effects of `abi`, prepared
+//! before each analysis in a third session without work quotas, whose cost
+//! is reported apart. Each line also counts the calls of an exact flow and
+//! those with a known ESP before and after the call, read by
+//! `Solution::state_before` outside the measured work.
 
 use std::collections::BTreeMap;
 use std::env;
 use std::io::Write;
 use std::path::Path;
 
+use bpl_xref::abi::EffectCache;
 use bpl_xref::cfg::{CfgBudget, CfgLimits, CfgResource, FlowCache, FlowOptions, FlowStatus};
 use bpl_xref::code_index::CodeIndex;
 use bpl_xref::dataflow::{
-    self, ConservativeEffects, DataflowOptions, DataflowResult, DegradeCause, FlowEvidence,
-    Hypothesis, VisitOrder,
+    self, CallEffects, ConservativeEffects, DataflowOptions, DataflowResult, DegradeCause,
+    FlowEvidence, Hypothesis, StackDelta, VisitOrder,
 };
 use bpl_xref::locate::Exhaustion;
 use bpl_xref::{Budget, ClassIndex, ExportTable, ImageBytes, ImportTable, Limits, PeView, Va};
@@ -106,6 +113,27 @@ fn main() {
             redecode_work: 1 << 62,
         },
     );
+    let abi = env::var("BPL_XREF_EFFECTS").is_ok_and(|value| value == "abi");
+    let mut effects_parent = Budget::new(Limits {
+        file_bytes: 0,
+        read_bytes: 0,
+        memory_bytes: 1 << 40,
+        work: 1 << 62,
+    });
+    let mut effects_cfg = CfgBudget::new(
+        &mut effects_parent,
+        CfgLimits {
+            session_work: 1 << 62,
+            flow_work: 1 << 62,
+            cache_live_bytes: 1 << 28,
+            temp_live_bytes: 1 << 34,
+            total_live_bytes: 1 << 35,
+            single_flow_bytes: 1 << 28,
+            redecode_work: 1 << 62,
+        },
+    );
+    let mut effects_flows = FlowCache::new();
+    let mut effects = EffectCache::new();
     let mut lines = env::var("BPL_XREF_LINES")
         .ok()
         .map(|path| std::io::BufWriter::new(std::fs::File::create(path).unwrap()));
@@ -114,7 +142,8 @@ fn main() {
             lines,
             "class,detail,instr,blocks,edges,steps,visits,max_visits,joins,work,decode_work,\
              state_bytes,audit_steps,audit_max_visits,order_div,mono_checks,mono_viol,\
-             idempotent,hypotheses,frame_orphans,traps,unreached"
+             idempotent,hypotheses,frame_orphans,traps,unreached,calls,esp_before_call,\
+             esp_after_call,unknown_returns,unknown_entries"
         )
         .unwrap();
     }
@@ -161,12 +190,25 @@ fn main() {
             trap_flows += u64::from(flow.metrics.frame_orphans == 0 && flow.metrics.traps > 0);
         }
         let evidence = dataflow::flow_evidence(flow);
+        if abi {
+            effects
+                .prepare(
+                    &image,
+                    &index,
+                    &imports,
+                    &mut effects_flows,
+                    &mut effects_cfg,
+                    &flow.calls,
+                )
+                .unwrap();
+        }
+        let call_effects: &dyn CallEffects = if abi { &effects } else { &ConservativeEffects };
         let before = (free.stats().dataflow_work, free.redecode_work());
         let result = dataflow::analyse(
             &mut free,
             &image,
             flow,
-            &ConservativeEffects,
+            call_effects,
             DataflowOptions {
                 diagnostics: true,
                 order: VisitOrder::ReversePostorder,
@@ -195,7 +237,7 @@ fn main() {
                 &mut free,
                 &image,
                 flow,
-                &ConservativeEffects,
+                call_effects,
                 0x9e37_79b9 ^ position as u64,
             )
             .unwrap(),
@@ -205,6 +247,21 @@ fn main() {
             order_divergences += u64::from(audit.order_divergences);
             monotone_violations += audit.monotone_violations;
             not_idempotent += u64::from(!audit.idempotent);
+        }
+        // ESP before and after each call of an exact flow, outside the measured work.
+        let (mut esp_before, mut esp_after) = (0u64, 0u64);
+        if let DataflowResult::Exact(solution) = &result {
+            let base = image.image_base().0;
+            for call in &flow.calls {
+                let view = solution
+                    .state_before(&mut free, &image, flow, Va(base + u64::from(call.site_rva)))
+                    .unwrap();
+                if !view.reached() || !view.reg(dataflow::ESP).is_atom() {
+                    continue;
+                }
+                esp_before += 1;
+                esp_after += u64::from(call_effects.effect(call).stack != StackDelta::Unknown);
+            }
         }
         if let Some(lines) = &mut lines {
             let metrics = result.solution().map(|solution| *solution.metrics());
@@ -217,7 +274,7 @@ fn main() {
             let a = audit.unwrap_or_default();
             writeln!(
                 lines,
-                "{class},{detail},{instructions},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
+                "{class},{detail},{instructions},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
                 flow.blocks.len(),
                 flow.edges.len(),
                 m.counts.steps,
@@ -237,10 +294,24 @@ fn main() {
                 flow.metrics.frame_orphans,
                 flow.metrics.traps,
                 m.unreached_blocks,
+                if result.facts().is_some() { flow.calls.len() } else { 0 },
+                esp_before,
+                esp_after,
+                m.stack.unknown_returns,
+                m.stack.unknown_entries,
             )
             .unwrap();
         }
     }
+    let prepared = effects.stats();
+    let effects_work = (
+        effects_cfg.session_work(),
+        effects_cfg.redecode_work(),
+        effects_cfg.stats().construction_work,
+    );
+    drop(effects_flows);
+    drop(effects_cfg);
+    let effects_parent_work = effects_parent.used().work;
     let stats = cfg.stats();
     let classes: Vec<String> = classes
         .iter()
@@ -255,7 +326,9 @@ fn main() {
          \"hypotheses\":{{\"abi-assumed\":{},\"abi-body\":{},\"rtl-measured\":{},\"returns\":{}}},\"needs_return\":{needs_return},\
          \"dataflow_work\":{dataflow_work},\"decode_work\":{decode_work},\
          \"construction_session_work\":{},\"session_limit\":{session_limit},\
-         \"construction_work\":{}}}",
+         \"construction_work\":{},\"effects\":\"{}\",\"effect_targets\":{},\
+         \"effect_flows\":{},\"effects_session_work\":{},\"effects_redecode\":{},\
+         \"effects_construction\":{},\"effects_parent_work\":{effects_parent_work}}}",
         starts.len(),
         classes.join(","),
         hypotheses[0],
@@ -264,5 +337,11 @@ fn main() {
         hypotheses[3],
         cfg.session_work(),
         stats.construction_work,
+        if abi { "abi" } else { "conservative" },
+        prepared.targets,
+        prepared.flows,
+        effects_work.0,
+        effects_work.1,
+        effects_work.2,
     );
 }

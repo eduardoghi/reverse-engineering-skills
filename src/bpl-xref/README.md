@@ -415,6 +415,9 @@ and may not return.
 their bodies and of their names and the bytes of the rows are charged to the session. The
 first quota of the session ends the preparation and every target not prepared keeps the
 default with that quota as its cause. A quota of one flow refuses that body only.
+`examples/effects_probe.rs FILE LABEL [table]` counts the sources and their costs per call
+site, and with `table` measures the rows of a package. `BPL_XREF_EFFECTS=abi` makes
+`examples/dataflow_probe.rs` use these effects.
 
 ## Reading policy
 
