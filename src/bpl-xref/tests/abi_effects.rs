@@ -843,6 +843,24 @@ fn a_body_that_writes_ebx_without_restoring_it_destroys_it() {
         Some(Preservation::Assumed)
     );
     assert_eq!(effect.conflicts, Conflicts(0));
+
+    // add ebx, [eax]; ret reads EBX and loads from memory in one instruction. That is no proof
+    // of a restore, but without stack positions it is not one of destruction either, so EBX
+    // stays under the convention with its hypothesis, and never `BodyProven`.
+    let mut pe = Pe::new();
+    let effect = one(&mut pe, CALLEE, &[0x03, 0x18, 0xc3]);
+    assert_eq!(
+        effect.fields.preserved[0].value,
+        Some(Preservation::Assumed)
+    );
+    assert_eq!(
+        effect.fields.preserved[0].source,
+        EffectEvidence::AbiAssumed
+    );
+    assert_eq!(effect.conflicts, Conflicts(0));
+    let summary = effect.summary();
+    assert!(summary.clobbers.0 & (1 << EBX) == 0);
+    assert!(summary.preserved.contains(&(EBX, Preservation::Assumed)));
 }
 
 // A routine that calls itself is read at depth 1 and its `ret` stands.
