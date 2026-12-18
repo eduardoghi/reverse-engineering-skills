@@ -406,11 +406,13 @@ and may not return.
   shows (the bytes removed, the callee-saved registers a leaf never writes, the ones it
   destroys) with the SHA-256 of its bytes. Only helpers that the public `System` unit of
   Delphi 5 declares have a row. It applies to a local export of that name whose
-  bytes have that digest in an image that shows Delphi 5 built it, and never to an import,
-  whose bytes are not in the image. The same bytes exist in later versions, so the image
-  must have the time stamp the Borland linker wrote before Delphi 2006, the exports that came
-  with the Delphi 5 runtime and none of a later one (`rtl_table::version_evidence`). Without
-  that evidence the call keeps the conservative effect of the table (`OtherVersion`).
+  bytes have that digest in an image with the marks of a Delphi 5 runtime, and never to an
+  import, whose bytes are not in the image. The same bytes exist in later versions, so the
+  image must have the time stamp the Borland linker wrote before Delphi 2006, the exports that
+  came with the Delphi 5 runtime and none of a later one (`rtl_table::version_evidence`). The
+  marks are a heuristic checked against public sources and one runtime package, not a general
+  identification of the Delphi version. Without them the call keeps the conservative effect of
+  the table (`OtherVersion`).
 - Precedence per field. The body proves the stack, then the table, then an exact count of
   the name. Two proofs that disagree, or returns of the body that disagree, leave it unknown
   and count the conflict, and a name the body or the table contradicts is overruled. A count

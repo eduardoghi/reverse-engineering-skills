@@ -10,9 +10,9 @@
 //! and then checked against the SHA-256 of the first `span` bytes of the target, which cover
 //! every instruction of the measured flow. Bytes alone do not identify the version, since
 //! `TryFinallyExit` of Delphi 2009 to 12 has the bytes of the Delphi 5 row, so a row also needs
-//! the image to show that Delphi 5 built it ([`version_evidence`]). Without that evidence, or
-//! with other bytes, the callee keeps the conservative effect. A routine reached through an
-//! import has no bytes in the image, so no row applies to it.
+//! the marks of a Delphi 5 runtime in the image ([`version_evidence`]), a heuristic checked on
+//! public sources and one package, not a general identification of the version. Without them, or
+//! with other bytes, the callee keeps the conservative effect. An import has no bytes here.
 //!
 //! Rules of the measurement (`measure`). The flow of the routine is complete, has no open
 //! path and no trap, and lies wholly in its span. A frame transition of a frame the routine
@@ -400,8 +400,8 @@ pub struct VersionEvidence {
 }
 
 impl VersionEvidence {
-    /// The image was built by Delphi 5. All the evidence must be there, since the runtime that
-    /// the rows measured is the only proof of the meaning of its bytes.
+    /// The image carries every mark of a Delphi 5 runtime. This is the condition for a row, not
+    /// a proof of the version, so all the marks must be there.
     pub fn delphi5(&self) -> bool {
         self.borland_stamp
             && self.delphi5_exports == (1 << DELPHI5_EXPORTS.len()) - 1
