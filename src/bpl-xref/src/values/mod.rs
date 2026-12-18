@@ -98,6 +98,9 @@ pub struct ValueStats {
     pub refused_decoding: u64,
     pub refused_fixpoint: u64,
     pub refused_points: u64,
+    /// Refusals kept by the session, each given again to the later queries
+    /// of its function.
+    pub refusals_kept: u64,
 }
 
 /// What the value queries keep in a session.
@@ -186,9 +189,13 @@ pub(crate) fn without(query: &ValueQuery, evidence: Evidence) -> ValueAnswer {
 /// Answers `queries`, sorted, distinct and all of one function, into `out`.
 /// Their points are in address order, since the queries sort by function
 /// and then by the address of the point. A function that a quota refused
-/// once is refused again with that quota, without any work. Returns the
+/// once is refused again with that quota, without any work. Once a
+/// cumulative quota stopped the query (`stopped`), a refusal is answered but
+/// not kept, as for the functions of the later batches, since the quota stays
+/// spent, and the parent pays for no entry per function. Returns the
 /// cumulative quota that refused the function now, if any, which ends the
 /// later batches of the query.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn answer_function(
     session: &mut ValueSession,
     tables: &FlowTables<'_, '_>,
@@ -197,6 +204,7 @@ pub(crate) fn answer_function(
     queries: &[ValueQuery],
     buffers: &mut Buffers,
     out: &mut Vec<ValueAnswer>,
+    stopped: bool,
 ) -> Result<Option<Exhaustion>, CfgError> {
     let Some(first) = queries.first() else {
         return Ok(None);
@@ -213,7 +221,7 @@ pub(crate) fn answer_function(
     // The entry of a refusal is paid for before any work, so a refusal is
     // always kept. Without room for it the function is refused, the same way
     // each time, since the memory of the parent only grows.
-    if !session.slot {
+    if !stopped && !session.slot {
         if let Err(error) = cfg.parent_mut().reserve(REFUSED_ENTRY) {
             let exhaustion = Exhaustion::Cfg(CfgStop::Budget(error).resource());
             all(out, Evidence::Incomplete(exhaustion));
@@ -235,8 +243,11 @@ pub(crate) fn answer_function(
         Phase::Points => &mut stats.refused_points,
     } += 1;
     debug_assert!(out[start..].iter().all(|answer| answer.assert().is_none()));
-    session.refused.insert(function, exhaustion);
-    session.slot = false;
+    if !stopped {
+        session.refused.insert(function, exhaustion);
+        session.slot = false;
+        session.stats.refusals_kept += 1;
+    }
     Ok(cumulative(exhaustion).then_some(exhaustion))
 }
 

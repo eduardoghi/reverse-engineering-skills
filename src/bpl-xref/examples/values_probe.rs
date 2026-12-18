@@ -506,7 +506,7 @@ fn main() {
          \"facts_kept\":{},\"refetched\":{},\"flow_work\":{},\"prepare_work\":{},\
          \"analysis_work\":{},\"point_work\":{},\"analysis_redecode\":{},\
          \"point_redecode\":{},\"refused_flow\":{},\"refused_effects\":{},\
-         \"refused_decoding\":{},\"refused_fixpoint\":{},\"refused_points\":{},\
+         \"refused_decoding\":{},\"refused_fixpoint\":{},\"refused_points\":{},\"refusals_kept\":{},\
          \"effect_targets\":{},\"effect_flows\":{},\
          \"effect_bodies\":{},\"bodies_kept\":{},\"bodies_reused\":{},\
          \"body_redecode\":{},\"effect_flow_work\":{},\"effect_bytes\":{},\
@@ -554,6 +554,7 @@ fn main() {
         stats.refused_decoding,
         stats.refused_fixpoint,
         stats.refused_points,
+        stats.refusals_kept,
         effects.targets,
         effects.flows,
         effects.bodies,

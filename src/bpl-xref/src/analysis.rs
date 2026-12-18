@@ -770,6 +770,7 @@ impl<'a, 'p> Analysis<'a, 'p> {
                     &sites[at..group],
                     &mut buffers,
                     &mut per_site,
+                    stop.is_some(),
                 )
                 .map_err(AnalysisError::Flow)?;
                 stop = stop.or(refused);

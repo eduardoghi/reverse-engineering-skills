@@ -1086,3 +1086,68 @@ fn a_kept_solution_leaves_with_its_flow() {
     assert_eq!(stats.analyses, 42);
     assert_eq!(stats.facts_reused, 1);
 }
+
+/// Whether a quota never comes back once spent, as the README lists them.
+fn spent_for_good(cause: Exhaustion) -> bool {
+    matches!(
+        cause,
+        Exhaustion::Cfg(
+            CfgResource::SessionWork
+                | CfgResource::ParentWork
+                | CfgResource::ParentMemory
+                | CfgResource::Redecode
+        )
+    )
+}
+
+/// After a cumulative quota stopped a query, the session keeps no refusal of
+/// the functions after it, which give their own cause. Only the functions
+/// refused up to the stop are kept, and a repeated query repeats them.
+#[test]
+fn a_query_stopped_by_a_spent_quota_keeps_no_more_refusals() {
+    let data = image_with(false);
+    let functions = [CALLER, LEAF, WEAK, BIG, BIG_CALLER, LOOP, UNBALANCED];
+    let queries: Vec<ValueQuery> = functions
+        .iter()
+        .map(|&function| reg(function, Point::Before(va(function)), ESP))
+        .collect();
+    assert!(queries.len() <= VALUE_BATCH);
+    let mut sorted = queries.clone();
+    sorted.sort();
+    let mut stopped = 0;
+    for work in sweep() {
+        let mut budget = Budget::new(generous());
+        let view = PeView::parse(&data, &mut budget).unwrap();
+        let mut analysis = Analysis::with_session_limits(&view, &mut budget, session(work));
+        let first = analysis.values(&sorted).unwrap().answers;
+        let cause = |answer: &ValueAnswer| match answer.evidence() {
+            Evidence::Incomplete(cause) => Some(cause),
+            _ => None,
+        };
+        let Some(stop) = first
+            .iter()
+            .position(|answer| cause(answer).is_some_and(spent_for_good))
+        else {
+            continue;
+        };
+        stopped += 1;
+        let kept = first[..=stop]
+            .iter()
+            .filter(|answer| cause(answer).is_some())
+            .count();
+        assert_eq!(analysis.value_stats().refusals_kept, kept as u64, "{work}");
+        // Functions after the stop give the quota that refused them.
+        for answer in &first[stop + 1..] {
+            if let Some(cause) = cause(answer) {
+                assert!(spent_for_good(cause), "{work} {cause:?}");
+            }
+        }
+        let again = analysis.values(&sorted).unwrap().answers;
+        for (n, (before, after)) in first.iter().zip(&again).enumerate() {
+            if n <= stop && cause(before).is_some() {
+                assert_eq!(before, after, "{work}");
+            }
+        }
+    }
+    assert!(stopped > 0);
+}

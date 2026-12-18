@@ -140,6 +140,7 @@ fn ask<'a>(
         queries,
         &mut buffers,
         &mut out,
+        false,
     )
     .unwrap();
     assert_eq!(refused, None);

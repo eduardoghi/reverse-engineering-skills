@@ -1634,7 +1634,9 @@ without any work, so a repeated query repeats its refusals. A cumulative quota
 of the session (`SessionWork`, `ParentWork`, `ParentMemory`, `Redecode`), which
 never comes back once spent, ends the batches of the query after the one that
 it refused, so the answers of its last function in later batches are replaced.
-A later query is asked again, and a spent quota refuses its functions only as
+The functions after it in that batch are still asked, and a refusal of one of
+them is not kept, as for the later batches, since its quota stays spent and
+the parent would pay for an entry per function. A later query is asked again, and a spent quota refuses its functions only as
 their work reaches it. The memory of the session comes back when a flow
 leaves, and the quotas of one flow (`FlowWork`, the ceiling of the dataflow)
 start again with the next flow, so they refuse the queries of their function
