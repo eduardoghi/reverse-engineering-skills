@@ -267,11 +267,12 @@ fn templates_hide_dollars_and_ats_in_components() {
     assert_eq!(s.components(), 3);
     assert_eq!(s.self_kind(), SelfKind::Instance);
     assert!(!s.helper());
-    // a template that does not close leaves no marker
-    assert_eq!(
-        sig(b"@System@%DynamicArray$i@Clear$qqrv").completeness(),
-        SigCompleteness::NotFunction
-    );
+    // a template that does not close breaks the grammar
+    for name in [&b"@System@%DynamicArray$i@Clear$qqrv"[..], b"@A@B%x$qqri"] {
+        let s = sig(name);
+        assert_eq!(s.grammar(), Grammar::Invalid);
+        assert_eq!(s.completeness(), SigCompleteness::Malformed);
+    }
 }
 
 // Adversarial names of the 4A plan, section 6.1.
@@ -598,6 +599,10 @@ fn property_cutting_a_name_never_gives_a_stronger_signature() {
             "{short:?}"
         );
         let mut long = valid_name(&mut rng, TRUNCATION_FLOOR);
+        if sig(&long).params().is_empty() {
+            // `v` only stands alone, so it gives way to the parameter
+            long.pop();
+        }
         long.extend_from_slice(b"i");
         let full = sig(&long);
         assert_eq!(full.grammar(), Grammar::Full);
@@ -683,4 +688,135 @@ fn property_an_exhausted_budget_is_a_resource_error_never_a_signature() {
             }
         }
     }
+}
+
+// Corrections of the independent review.
+
+#[test]
+fn an_array_keeps_only_its_own_modifiers() {
+    for name in [&b"@U@F$qqra4$pi"[..], b"@U@F$qqra4$ri"] {
+        let s = sig(name);
+        assert_eq!(s.completeness(), SigCompleteness::Complete);
+        assert!(!s.params()[0].mods().has(Mods::POINTER));
+        assert!(!s.params()[0].mods().has(Mods::REFERENCE));
+        assert_eq!(locs(&s), [Loc::Unknown]);
+        assert_eq!(s.stack(), StackKnowledge::Unknown);
+    }
+    // nothing after it is placed either
+    assert_eq!(locs(&sig(b"@U@F$qqra4$pii")), [Loc::Unknown, Loc::Unknown]);
+    // a pointer to an array is one register
+    assert_eq!(locs(&sig(b"@U@F$qqrpa4$ii")), [EAX, EDX]);
+}
+
+#[test]
+fn a_truncated_name_has_no_location_whatever_follows() {
+    for tail in [&b"i3Foo"[..], b"ii", b"id", b"i"] {
+        let s = sig(&long_name(TRUNCATION_FLOOR, tail));
+        assert_eq!(s.completeness(), SigCompleteness::Truncated);
+        assert!(
+            s.params().iter().all(|p| p.loc() == Loc::Unknown),
+            "{tail:?}"
+        );
+        assert_eq!(s.stack(), StackKnowledge::Unknown);
+    }
+    for conv in [&b"q"[..], b"qqs"] {
+        let mut name = long_name(TRUNCATION_FLOOR, b"");
+        name.truncate(name.len() - 3);
+        name.extend_from_slice(conv);
+        name.extend_from_slice(b"ii");
+        let s = sig(&name);
+        assert_eq!(s.completeness(), SigCompleteness::Truncated);
+        assert_eq!(s.stack(), StackKnowledge::Unknown);
+    }
+}
+
+#[test]
+fn property_a_signature_that_is_not_complete_places_nothing() {
+    let mut rng = Rng(11);
+    for round in 0..400 {
+        let class = if round % 2 == 0 { 4 } else { TRUNCATION_FLOOR };
+        let name = valid_name(&mut rng, class);
+        for cut in 1..=name.len() {
+            let s = sig(&name[..cut]);
+            if s.completeness() == SigCompleteness::Complete {
+                continue;
+            }
+            assert!(
+                s.params().iter().all(|p| p.loc() == Loc::Unknown),
+                "{name:?} {cut}"
+            );
+            assert!(
+                !matches!(s.stack(), StackKnowledge::Exact(_)),
+                "{name:?} {cut}"
+            );
+            assert!(!s.returns_object_in_eax() || s.completeness() == SigCompleteness::Truncated);
+        }
+    }
+}
+
+#[test]
+fn the_three_measured_readings_of_self() {
+    // a class without T is still a class
+    let s = sig(b"@Sysutils@Exception@Message$qqrv");
+    assert_eq!(s.self_kind(), SelfKind::Instance);
+    assert_eq!(s.self_register(), SelfRegister::Reg(Register::EAX));
+    // a class method and an instance method that takes a TClass decorate alike
+    for name in [
+        &b"@System@TObject@ClassName$qqrp17System@TMetaClass"[..],
+        b"@Classes@TFiler@DefineClass$qqrp17System@TMetaClassi",
+    ] {
+        let s = sig(name);
+        assert_eq!(s.self_kind(), SelfKind::Ambiguous);
+        assert_eq!(s.self_register(), SelfRegister::Unknown);
+    }
+    // the name never settles the metaclass reading
+    let mut rng = Rng(5);
+    for _ in 0..20_000 {
+        let name = if rng.below(2) == 0 {
+            valid_name(&mut rng, 4)
+        } else {
+            random_name(&mut rng)
+        };
+        if let Ok(s) = signature(&name, &mut Budget::default()) {
+            assert_ne!(s.self_kind(), SelfKind::MetaclassFirstParam);
+        }
+    }
+}
+
+#[test]
+fn void_closure_and_lengths_follow_the_grammar() {
+    for name in [
+        &b"@U@F$qqrvi"[..],
+        b"@U@F$qqriv",
+        b"@U@TFoo@$bctr$qqrxv",
+        b"@U@F$qqryi",
+        b"@U@F$qqryp7TObject",
+        b"@U@F$qqr0",
+        b"@U@F$qqr05ABCDE",
+        b"@U@F$qK",
+    ] {
+        let s = sig(name);
+        assert_eq!(s.completeness(), SigCompleteness::Malformed, "{name:?}");
+        assert_eq!(s.conv(), None);
+    }
+    for name in [
+        &b"@U@F$qqrpv"[..],
+        b"@U@F$qqrrv",
+        b"@U@F$qqrpqqrv$v",
+        b"@U@F$qqrpqqri$pv",
+    ] {
+        assert_eq!(
+            sig(name).completeness(),
+            SigCompleteness::Complete,
+            "{name:?}"
+        );
+    }
+    // a long name whose list breaks right after `q` keeps no convention
+    let mut long = long_name(TRUNCATION_FLOOR, b"");
+    long.truncate(long.len() - 3);
+    long.extend_from_slice(b"K");
+    let s = sig(&long);
+    assert_eq!(s.completeness(), SigCompleteness::Truncated);
+    assert_eq!(s.conv(), None);
+    assert_eq!(s.stack(), StackKnowledge::Unknown);
 }
