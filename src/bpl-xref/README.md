@@ -432,7 +432,10 @@ the flow with its call, all of which refuse a flow of another image before readi
 Their flows (`FlowOptions::LOCATE`), the reading of their bodies and of their names and the
 bytes of the rows are charged to the session. The first quota of the session ends the
 preparation and every target not prepared keeps the default with that quota as its cause. A
-quota of one flow refuses that body only.
+quota of one flow refuses that body only. The analysis of a value query reads the body of its
+own function while it decodes the flow, and the cache keeps those facts, which are the ones
+`read_body` gives for the same flow, so a later call to that function needs neither its flow
+nor another reading.
 `examples/effects_probe.rs FILE LABEL [table]` counts the sources and their costs per call
 site, and with `table` measures the rows of a package. `BPL_XREF_EFFECTS=abi` makes
 `examples/dataflow_probe.rs` use these effects.

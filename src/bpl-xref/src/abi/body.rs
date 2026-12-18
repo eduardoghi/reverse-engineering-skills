@@ -234,6 +234,11 @@ impl<'f> BodyReader<'f> {
     }
 
     /// The facts, once every block was read to its end.
+    /// Whether every block of the flow was read to its end.
+    pub(crate) fn complete(&self) -> bool {
+        self.done == self.flow.blocks.len()
+    }
+
     pub(crate) fn finish(mut self) -> Result<BodyFacts, CfgError> {
         if self
             .flow

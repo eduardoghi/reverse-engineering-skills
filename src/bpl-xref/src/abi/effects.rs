@@ -30,7 +30,8 @@
 //!
 //! The work of a callee (its flow, the reading of its body, its name, the bytes of a table row)
 //! is done by [`EffectCache::prepare`] under a budget, once per target, before the dataflow
-//! asks [`CallEffects::effect`], which takes no budget. The first quota of the session that
+//! asks [`CallEffects::effect`], which takes no budget. A body that the analysis of the callee
+//! itself already read ([`EffectCache::keep_body`]) is not read again. The first quota of the session that
 //! stops `prepare` ends it, and every target not yet prepared then keeps the default with that
 //! quota as its cause. A quota of one flow refuses that body only (`BodyRefusal::Exhausted`),
 //! and the target keeps what its name and the table give. An exhausted quota is never read as a
@@ -44,17 +45,17 @@
 
 use std::collections::BTreeMap;
 
-use super::body::{BodyFacts, BodyRefusal, SAVED, read_body};
+use super::body::{BodyFacts, BodyRefusal, SAVED, read_body, read_work};
 use super::rtl_table::{self, RtlRow, VersionEvidence, saved_bits};
 use super::{SelfKind, SigCompleteness, StackKnowledge, Stop, settle_self, signature};
 use crate::cfg::{
     CallKind, CallRef, CfgBudget, CfgError, CfgResource, CfgStop, Flow, FlowCache, FlowOptions,
-    UnresolvedReason,
+    UnresolvedReason, WorkKind,
 };
 use crate::code_index::CodeIndex;
 use crate::dataflow::{
     self, CallEffects, CallFlow, CallSummary, ConservativeEffects, DataflowOptions, DataflowResult,
-    EAX, EBP, EBX, EDI, ESI, ESP, Hypothesis, HypothesisSet, Preservation, StackDelta,
+    EAX, EBP, EBX, EDI, ESI, ESP, Hypothesis, HypothesisSet, Preservation, Solution, StackDelta,
 };
 use crate::locate::Exhaustion;
 use crate::symbols::{ImportTable, ImportTarget};
@@ -435,6 +436,8 @@ pub struct EffectCache {
     /// The image of the first preparation. The entries and the evidence of the version belong
     /// to it, so another image is refused.
     image: Option<ImageId>,
+    /// Facts of the bodies of local targets that an analysis of their own flow read, by RVA.
+    bodies: BTreeMap<u32, BodyFacts>,
 }
 
 /// Counters of [`EffectCache::prepare`].
@@ -452,8 +455,16 @@ pub struct EffectStats {
     pub rows_checked: u64,
     /// Readings of the evidence of the version, at most one.
     pub versions: u64,
-    /// Bytes reserved in the parent budget for the entries.
+    /// Bytes reserved in the parent budget for the entries and the kept bodies.
     pub bytes: u64,
+    /// Bodies kept from the analysis of their own flow ([`EffectCache::keep_body`]).
+    pub bodies_kept: u64,
+    /// Local targets whose kept body took the place of building their flow and reading it.
+    pub bodies_reused: u64,
+    /// Semantic re-decode work of the bodies read here.
+    pub body_redecode: u64,
+    /// Session work of asking the flows of local targets, built or found in the cache.
+    pub flow_work: u64,
 }
 
 impl EffectCache {
@@ -493,6 +504,16 @@ impl EffectCache {
             return Err(CfgError::Internal("the call is not one of the flow"));
         }
         Ok(self.lookup(call))
+    }
+
+    /// The facts of the body at `rva` kept from the analysis of its own flow.
+    pub fn kept_body(&self, rva: u32) -> Option<&BodyFacts> {
+        self.bodies.get(&rva)
+    }
+
+    /// Whether `call` has a target that needs preparation and was not prepared.
+    pub(crate) fn needs(&self, call: &CallRef) -> bool {
+        key(target_of(call)).is_some_and(|key| !self.entries.contains_key(&key))
     }
 
     /// Refuses a flow of another image than the one the cache serves.
@@ -543,6 +564,85 @@ impl EffectCache {
             return Err(CfgError::ImageMismatch);
         }
         dataflow::audit(budget, image, flow, &Bound(self), seed)
+    }
+
+    /// [`EffectCache::analyse`] through [`dataflow::analyse_with`].
+    pub(crate) fn analyse_with<'p, O: dataflow::Observe, R>(
+        &self,
+        budget: &mut CfgBudget<'p>,
+        image: &PeView<'_>,
+        flow: &Flow,
+        options: DataflowOptions,
+        observer: &mut O,
+        then: impl FnOnce(&mut CfgBudget<'p>, &dataflow::Program, &Solution, &mut O) -> R,
+    ) -> Result<(DataflowResult, Option<R>), CfgError> {
+        self.check(flow)?;
+        dataflow::analyse_with(budget, image, flow, &Bound(self), options, observer, then)
+    }
+
+    /// The quota that a call of `calls` owes its effect to, in the order of the calls. That is
+    /// the quota that stopped the preparation before its target, or the quota of the flow of a
+    /// local target that refused its body. With more budget either could give another effect,
+    /// so a value that crosses such a call is not a fact. A target that needs preparation and
+    /// has none is an error, since the caller prepares the calls first.
+    pub(crate) fn refusal_of(&self, calls: &[CallRef]) -> Result<Option<Exhaustion>, CfgError> {
+        for call in calls {
+            let Some(key) = key(target_of(call)) else {
+                continue;
+            };
+            match self.entries.get(&key) {
+                None => match self.refused {
+                    Some(exhaustion) => return Ok(Some(exhaustion)),
+                    None => return Err(CfgError::Internal("a call target was not prepared")),
+                },
+                Some(CallEffect {
+                    body: BodyInfo::Refused(BodyRefusal::Exhausted(exhaustion)),
+                    ..
+                }) => return Ok(Some(*exhaustion)),
+                Some(_) => {}
+            }
+        }
+        Ok(None)
+    }
+
+    /// Keeps the facts of the body of `flow`, read by the analysis of the flow itself, so that a
+    /// call to its start needs neither its flow nor another reading. The flow is the exact one
+    /// with `FlowOptions::LOCATE` of a local target of the image of the cache, and `facts` are
+    /// what [`super::body::read_body`] gives for it. The query work of the reading and the bytes
+    /// of the entry are charged here. Nothing is kept for a target already prepared or kept, or
+    /// when a quota refuses the charges.
+    pub(crate) fn keep_body(
+        &mut self,
+        image: &PeView<'_>,
+        flow: &Flow,
+        facts: BodyFacts,
+        budget: &mut CfgBudget<'_>,
+    ) -> bool {
+        if self.check(flow).is_err()
+            || flow.key.image_id != image.id()
+            || flow.key.options != FlowOptions::LOCATE
+            || dataflow::flow_evidence(flow) != dataflow::FlowEvidence::Exact
+        {
+            return false;
+        }
+        let Some(rva) = image.va_to_rva(flow.key.start).map(|rva| rva.0) else {
+            return false;
+        };
+        if self.entries.contains_key(&(0, rva)) || self.bodies.contains_key(&rva) {
+            return false;
+        }
+        let entry = size_of::<(u32, BodyFacts)>() as u64 * 2;
+        if budget
+            .charge_work(read_work(flow), WorkKind::Query)
+            .is_err()
+            || budget.parent_mut().reserve(entry).is_err()
+        {
+            return false;
+        }
+        self.stats.bytes += entry;
+        self.stats.bodies_kept += 1;
+        self.bodies.insert(rva, facts);
+        true
     }
 
     /// Prepares the targets of `calls` not prepared yet, in their order. Flows of local callees
@@ -685,8 +785,16 @@ impl EffectCache {
                 TableInfo::OtherVersion(row)
             };
         }
+        if let Some(&facts) = self.bodies.get(&rva) {
+            self.stats.bodies_reused += 1;
+            effect.body = BodyInfo::Facts(facts);
+            return Ok(self.finish(effect, Some(facts), index, va, budget));
+        }
         self.stats.flows += 1;
-        let flow = match flows.get(image, index, imports, va, FlowOptions::LOCATE, budget) {
+        let work = budget.session_work();
+        let flow = flows.get(image, index, imports, va, FlowOptions::LOCATE, budget);
+        self.stats.flow_work += budget.session_work() - work;
+        let flow = match flow {
             Ok(flow) => flow,
             Err(CfgError::Exhausted(resource)) => return Ok(Err(Exhaustion::Cfg(resource))),
             Err(CfgError::InvalidStart) => {
@@ -696,7 +804,10 @@ impl EffectCache {
             Err(error) => return Err(error),
         };
         self.stats.bodies += 1;
-        effect.body = match read_body(budget, image, flow)? {
+        let redecode = budget.redecode_work();
+        let body = read_body(budget, image, flow);
+        self.stats.body_redecode += budget.redecode_work() - redecode;
+        effect.body = match body? {
             Ok(facts) => BodyInfo::Facts(facts),
             // a quota of the session stops the preparation, one of the flow alone does not
             Err(BodyRefusal::Exhausted(Exhaustion::Cfg(resource))) if shared(resource) => {
@@ -798,7 +909,7 @@ impl CallEffects for Bound<'_> {
 }
 
 /// Whether a quota is shared by the whole session rather than kept per flow.
-fn shared(resource: CfgResource) -> bool {
+pub(crate) fn shared(resource: CfgResource) -> bool {
     matches!(
         resource,
         CfgResource::SessionWork
