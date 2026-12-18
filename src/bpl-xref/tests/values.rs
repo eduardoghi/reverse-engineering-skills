@@ -393,16 +393,17 @@ fn points_outside_the_instructions_or_the_flow_are_not_analyzed() {
         not_analyzed(&find(reg(CALLER, Point::Before(va(CALLER)), 9))),
         NotAnalyzed::InvalidRegister
     );
-    // a function in data
-    assert!(matches!(
-        find(ValueQuery {
-            function: va(0x4010),
-            point: Point::Before(va(0x4010)),
-            location: Location::Reg(EAX),
-        })
-        .evidence(),
-        Evidence::NotAnalyzed(NotAnalyzed::InvalidStart) | Evidence::Degraded(_)
-    ));
+    // a function in data, where no flow starts
+    let data_start = find(ValueQuery {
+        function: va(0x4010),
+        point: Point::Before(va(0x4010)),
+        location: Location::Reg(EAX),
+    });
+    assert_eq!(
+        data_start.evidence(),
+        Evidence::NotAnalyzed(NotAnalyzed::InvalidStart)
+    );
+    assert!(data_start.hint().is_none());
     // a weak flow answers with its weakness and no value, at every point
     let weak = find(reg(WEAK, Point::Before(va(WEAK)), ESP));
     assert!(
@@ -656,53 +657,168 @@ fn a_call_whose_body_a_quota_refused_leaves_its_caller_incomplete() {
     assert!(refused > 0);
 }
 
-/// Every quota, wherever it stops the work, gives the same `Incomplete` to
-/// the next query of the same points, and after a quota of the session
-/// every later query is `Incomplete`.
+/// Session limits from one value.
+type Family = fn(u64) -> CfgLimits;
+
+/// Every quota, wherever it stops the work (the flow, the effects, the
+/// decoding of the analysis, its fixed point or the points), gives the same
+/// `Incomplete` to the next query of the same function. A quota that comes back with the
+/// next flow (memory, the quotas of one flow) never changes another answer,
+/// and only a spent cumulative quota of the session changes an answer of the
+/// first query, into an `Incomplete` one.
 #[test]
 fn a_refused_query_is_refused_again_with_the_same_quota() {
     let data = image_with(false);
-    let queries = mixed_queries();
+    let large = mixed_queries();
+    // One batch, so every function is asked by both queries.
+    let small = &large[caller_queries().len()..];
+    assert!(small.len() <= VALUE_BATCH);
     let mut stops = std::collections::BTreeSet::new();
-    let families = [
-        session as fn(u64) -> CfgLimits,
-        |work| CfgLimits {
-            redecode_work: work,
-            ..CfgLimits::default()
-        },
-        |work| CfgLimits {
-            flow_work: work,
-            ..CfgLimits::default()
-        },
-        |bytes| CfgLimits {
-            temp_live_bytes: bytes,
-            ..CfgLimits::default()
-        },
+    // the limits from one value, and whether their quota is cumulative
+    let families: [(Family, bool); 4] = [
+        (session, true),
+        (
+            |work| CfgLimits {
+                redecode_work: work,
+                ..CfgLimits::default()
+            },
+            true,
+        ),
+        (
+            |work| CfgLimits {
+                flow_work: work,
+                ..CfgLimits::default()
+            },
+            false,
+        ),
+        (
+            |bytes| CfgLimits {
+                temp_live_bytes: bytes,
+                ..CfgLimits::default()
+            },
+            false,
+        ),
     ];
-    for family in families {
-        for work in sweep() {
+    let mut spent = 0;
+    // Refusals of the flow, the effects, the decoding of the analysis, its
+    // fixed point and the points.
+    let mut phases = [0u64; 5];
+    for (family, cumulative) in families {
+        for (work, queries) in sweep().flat_map(|work| [(work, small), (work, &large[..])]) {
             let mut budget = Budget::new(generous());
             let view = PeView::parse(&data, &mut budget).unwrap();
             let mut analysis = Analysis::with_session_limits(&view, &mut budget, family(work));
-            let first = analysis.values(&queries).unwrap();
-            let second = analysis.values(&queries).unwrap();
-            let mut shared = false;
+            let first = analysis.values(queries).unwrap();
+            let stats = analysis.value_stats();
+            for (phase, count) in phases.iter_mut().zip([
+                stats.refused_flow,
+                stats.refused_effects,
+                stats.refused_decoding,
+                stats.refused_fixpoint,
+                stats.refused_points,
+            ]) {
+                *phase += count;
+            }
+            let second = analysis.values(queries).unwrap();
             for (one, two) in first.answers.iter().zip(&second.answers) {
                 if let Evidence::Incomplete(cause) = one.evidence() {
                     stops.insert(format!("{cause:?}"));
-                    shared |= !matches!(cause, Exhaustion::Cfg(CfgResource::FlowWork));
-                    assert_eq!(one, two, "{work}");
                 }
-            }
-            if shared {
-                assert!(second.answers.iter().all(|answer| matches!(
-                    answer.evidence(),
-                    Evidence::Incomplete(_) | Evidence::NotAnalyzed(NotAnalyzed::InvalidRegister)
-                )));
+                if one == two {
+                    continue;
+                }
+                // A batch after the one that a cumulative quota refused is
+                // not asked, so its function was not refused and the next
+                // query may ask it, or end before it.
+                assert!(cumulative, "{work} {one:?} {two:?}");
+                let spent_quota = |answer: &ValueAnswer| {
+                    matches!(
+                        answer.evidence(),
+                        Evidence::Incomplete(Exhaustion::Cfg(
+                            CfgResource::SessionWork | CfgResource::Redecode
+                        ))
+                    )
+                };
+                // A refused function is refused again with its quota, and
+                // a spent quota of the session refuses the others now.
+                if queries.len() == small.len() {
+                    assert!(
+                        !matches!(one.evidence(), Evidence::Incomplete(_)) && spent_quota(two),
+                        "{work} {one:?} {two:?}"
+                    );
+                }
+                assert!(
+                    spent_quota(one) || spent_quota(two),
+                    "{work} {one:?} {two:?}"
+                );
+                if matches!(one.evidence(), Evidence::Proven { .. }) {
+                    spent += 1;
+                }
             }
         }
     }
     assert!(stops.len() >= 3, "{stops:?}");
+    assert!(spent > 0);
+    assert!(phases.iter().all(|&count| count > 0), "{phases:?}");
+}
+
+/// The temporary memory that a large function lacks comes back when its
+/// flow leaves, so it refuses that function alone and the next query of a
+/// small one is answered as in a new session.
+#[test]
+fn a_memory_quota_of_one_function_leaves_the_next_one_alone() {
+    let data = image_with(false);
+    let big = [reg(BIG, Point::Before(va(BIG + 600)), ESP)];
+    let small = [reg(CALLER, Point::Before(va(0x1117)), ECX)];
+    let mut refused = 0;
+    for bytes in (1..200u64).map(|step| step * 256) {
+        let limits = CfgLimits {
+            temp_live_bytes: bytes,
+            ..CfgLimits::default()
+        };
+        let alone = answers(&data, generous(), Some(limits), &small);
+        let mut budget = Budget::new(generous());
+        let view = PeView::parse(&data, &mut budget).unwrap();
+        let mut analysis = Analysis::with_session_limits(&view, &mut budget, limits);
+        let first = analysis.values(&big).unwrap().answers;
+        if first[0].evidence() == Evidence::Incomplete(Exhaustion::Cfg(CfgResource::TempMemory)) {
+            refused += 1;
+        }
+        assert_eq!(analysis.values(&small).unwrap().answers, alone, "{bytes}");
+        assert_eq!(analysis.values(&big).unwrap().answers, first, "{bytes}");
+    }
+    assert!(refused > 0);
+}
+
+/// The same query asked again in a session gives the same answers, with a
+/// large function refused by its memory beside a small one proven.
+#[test]
+fn repeating_a_query_never_turns_a_proven_answer_incomplete() {
+    let data = image_with(false);
+    let queries = [
+        reg(CALLER, Point::Before(va(0x1117)), ECX),
+        reg(BIG, Point::Before(va(BIG + 600)), ESP),
+    ];
+    let mut mixed = 0;
+    for bytes in (1..200u64).map(|step| step * 256) {
+        let limits = CfgLimits {
+            temp_live_bytes: bytes,
+            ..CfgLimits::default()
+        };
+        let mut budget = Budget::new(generous());
+        let view = PeView::parse(&data, &mut budget).unwrap();
+        let mut analysis = Analysis::with_session_limits(&view, &mut budget, limits);
+        let first = analysis.values(&queries).unwrap().answers;
+        for _ in 0..3 {
+            assert_eq!(analysis.values(&queries).unwrap().answers, first, "{bytes}");
+        }
+        if matches!(first[0].evidence(), Evidence::Proven { .. })
+            && first[1].evidence() == Evidence::Incomplete(Exhaustion::Cfg(CfgResource::TempMemory))
+        {
+            mixed += 1;
+        }
+    }
+    assert!(mixed > 0);
 }
 
 /// The work that a query charges to the session is the sum of its phases,

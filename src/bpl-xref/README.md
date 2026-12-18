@@ -1628,12 +1628,20 @@ point, and asked in batches of `VALUE_BATCH` (128). The sorts and the linear
 passes are charged before any flow, with the answers in the order of the
 input, the order and the distinct queries with their answers. A function is
 analysed once, with all its queries, in the batch where they begin, and the
-buffers of its points are charged as they grow. The first batch with a query
-that a quota of the session refused is the last one asked, so the answers of
-its last function in later batches are replaced, and every later query of the
-session is `Incomplete` with that quota. A quota of one flow (`FlowWork`, the
-ceiling of the dataflow) refuses the queries of its function alone, since it
-does not depend on the work done before. `Analysis::value_stats` and
+buffers of its points are charged as they grow. A function that a quota
+refused is refused again with that quota by every later query of the session,
+without any work, so a repeated query repeats its refusals. A cumulative quota
+of the session (`SessionWork`, `ParentWork`, `ParentMemory`, `Redecode`), which
+never comes back once spent, ends the batches of the query after the one that
+it refused, so the answers of its last function in later batches are replaced.
+A later query is asked again, and a spent quota refuses its functions only as
+their work reaches it. The memory of the session comes back when a flow
+leaves, and the quotas of one flow (`FlowWork`, the ceiling of the dataflow)
+start again with the next flow, so they refuse the queries of their function
+alone. The effects keep the policy of their preparation (Call effects). A
+quota of the session that stops it, the memory included, leaves the calls not
+prepared yet without an effect, and their functions `Incomplete`.
+`Analysis::value_stats` and
 `Analysis::effect_stats` count the work of each phase and the reuse of flows,
 solutions and bodies.
 `examples/values_probe.rs FILE LABEL integral|limits [SAMPLE]` asks the ESP

@@ -29,7 +29,9 @@ use std::path::Path;
 
 use bpl_xref::abi::read_body;
 use bpl_xref::analysis::Analysis;
-use bpl_xref::cfg::{CfgBudget, CfgLimits, CfgResource, FlowCache, FlowOptions, FlowStatus};
+use bpl_xref::cfg::{
+    CfgBudget, CfgLimits, CfgResource, FlowCache, FlowFailure, FlowOptions, FlowStatus,
+};
 use bpl_xref::code_index::CodeIndex;
 use bpl_xref::dataflow::{self, DegradeCause, ESP, FlowEvidence};
 use bpl_xref::locate::Exhaustion;
@@ -86,6 +88,8 @@ struct Function {
     start: Va,
     /// Evidence of the flow of the separate session.
     evidence: FlowEvidence,
+    /// No flow starts there.
+    invalid_start: bool,
     blocks: usize,
     calls: usize,
 }
@@ -300,6 +304,10 @@ fn main() {
                 // The answer follows the flow, or a quota of the session (plan 11.4).
                 let evidence = answer.evidence();
                 let follows = match (function.evidence, evidence) {
+                    // a start where no flow begins is not analyzed
+                    _ if function.invalid_start => {
+                        evidence == Evidence::NotAnalyzed(NotAnalyzed::InvalidStart)
+                    }
                     // without quotas only the ceiling of the dataflow refuses
                     (_, Evidence::Incomplete(cause)) => {
                         !integral || cause == Exhaustion::Cfg(CfgResource::Dataflow)
@@ -398,6 +406,7 @@ fn main() {
         functions.push(Function {
             start,
             evidence: dataflow::flow_evidence(flow),
+            invalid_start: flow.status == FlowStatus::Failed(FlowFailure::InvalidStart),
             blocks: flow.blocks.len(),
             calls: flow.calls.len(),
         });
@@ -496,7 +505,9 @@ fn main() {
          \"incomplete\":{},\"not_analyzed\":{},\"analyses\":{},\"facts_reused\":{},\
          \"facts_kept\":{},\"refetched\":{},\"flow_work\":{},\"prepare_work\":{},\
          \"analysis_work\":{},\"point_work\":{},\"analysis_redecode\":{},\
-         \"point_redecode\":{},\"effect_targets\":{},\"effect_flows\":{},\
+         \"point_redecode\":{},\"refused_flow\":{},\"refused_effects\":{},\
+         \"refused_decoding\":{},\"refused_fixpoint\":{},\"refused_points\":{},\
+         \"effect_targets\":{},\"effect_flows\":{},\
          \"effect_bodies\":{},\"bodies_kept\":{},\"bodies_reused\":{},\
          \"body_redecode\":{},\"effect_flow_work\":{},\"effect_bytes\":{},\
          \"session_work\":{session_work},\"session_limit\":{session_limit},\
@@ -538,6 +549,11 @@ fn main() {
         stats.point_work,
         stats.analysis_redecode,
         stats.point_redecode,
+        stats.refused_flow,
+        stats.refused_effects,
+        stats.refused_decoding,
+        stats.refused_fixpoint,
+        stats.refused_points,
         effects.targets,
         effects.flows,
         effects.bodies,

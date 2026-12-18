@@ -511,6 +511,12 @@ impl EffectCache {
         self.bodies.get(&rva)
     }
 
+    /// Work of one search among the effects, while `more` of them may still
+    /// be added.
+    pub(crate) fn search_work(&self, more: usize) -> u64 {
+        crate::values::search_work(self.entries.len().saturating_add(more))
+    }
+
     /// Whether `call` has a target that needs preparation and was not prepared.
     pub(crate) fn needs(&self, call: &CallRef) -> bool {
         key(target_of(call)).is_some_and(|key| !self.entries.contains_key(&key))
@@ -909,7 +915,7 @@ impl CallEffects for Bound<'_> {
 }
 
 /// Whether a quota is shared by the whole session rather than kept per flow.
-pub(crate) fn shared(resource: CfgResource) -> bool {
+fn shared(resource: CfgResource) -> bool {
     matches!(
         resource,
         CfgResource::SessionWork

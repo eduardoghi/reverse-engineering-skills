@@ -703,6 +703,10 @@ impl<'a, 'p> Analysis<'a, 'p> {
             budget.sort(queries.len())?;
         }
         budget.work((queries.len() as u64).saturating_mul(VALUE_PASSES))?;
+        // One search per function among the functions refused before, at
+        // most one more per query.
+        budget
+            .work((queries.len() as u64).saturating_mul(self.values.search_work(queries.len())))?;
         order.extend(0..u32::try_from(queries.len()).map_err(|_| Error::Limit("queries"))?);
         order.sort_unstable_by_key(|&at| queries[at as usize]);
         let distinct = usize::from(!order.is_empty())
@@ -738,10 +742,12 @@ impl<'a, 'p> Analysis<'a, 'p> {
         let session = &mut self.values;
         // A function is analysed once, in the batch where its queries begin,
         // with all of them. Its answers in later batches stand only if those
-        // batches are asked.
+        // batches are asked. A cumulative quota of the session ends the
+        // batches after the one that it refused, for this query alone.
+        let mut stop = None;
         for start in (0..sites.len()).step_by(VALUE_BATCH) {
             let end = (start + VALUE_BATCH).min(sites.len());
-            if let Some(stop) = session.stop {
+            if let Some(stop) = stop {
                 let evidence = values::Evidence::Incomplete(stop);
                 per_site.truncate(start);
                 per_site.extend(
@@ -752,7 +758,6 @@ impl<'a, 'p> Analysis<'a, 'p> {
                 continue;
             }
             session.stats.batches += 1;
-            let mut stop = None;
             while per_site.len() < end {
                 let at = per_site.len();
                 let function = sites[at].function;
@@ -769,7 +774,6 @@ impl<'a, 'p> Analysis<'a, 'p> {
                 .map_err(AnalysisError::Flow)?;
                 stop = stop.or(refused);
             }
-            session.stop = stop;
         }
         let mut first_refusal = None;
         for (query, answer) in sites.iter().zip(&per_site) {
