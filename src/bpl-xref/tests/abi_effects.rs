@@ -577,8 +577,8 @@ fn the_table_applies_only_with_the_evidence_of_delphi_5() {
     assert!(matches!(effect.table, TableInfo::OtherVersion(_)));
     assert!(!measured(&effect));
 
-    // each piece of the evidence missing, or a runtime of a later Delphi
-    let images: [(bool, &[&str]); 4] = [
+    // each piece of the evidence missing
+    let images: [(bool, &[&str]); 3] = [
         (
             false,
             &[
@@ -591,15 +591,6 @@ fn the_table_applies_only_with_the_evidence_of_delphi_5() {
         (
             true,
             &["@System@@VarAdd$qqrv", "@Sysutils@FreeAndNil$qqrpv"],
-        ),
-        (
-            true,
-            &[
-                "@System@@VarAdd$qqrv",
-                "@Sysutils@FreeAndNil$qqrpv",
-                "@Sysutils@IncludeTrailingBackslash$qqrv",
-                "@System@@UStrAsg$qqrv",
-            ],
         ),
     ];
     for (stamp, exports) in images {
@@ -616,6 +607,27 @@ fn the_table_applies_only_with_the_evidence_of_delphi_5() {
         assert!(
             matches!(list[0].table, TableInfo::OtherVersion(_)),
             "{stamp} {exports:?}"
+        );
+        assert!(!measured(&list[0]));
+    }
+
+    // all the evidence of Delphi 5 and one export of a later runtime, for each prefix
+    for prefix in rtl_table::LATER_EXPORTS {
+        let prefix = String::from_utf8_lossy(prefix);
+        let later = match prefix.strip_suffix('$') {
+            Some(_) => format!("{prefix}qqrv"),
+            None => format!("{prefix}Later$qqrv"),
+        };
+        let mut pe = Pe::new();
+        pe.export(name, EXIT);
+        pe.export(&later, MARKERS);
+        delphi5_exports(&mut pe);
+        pe.code(EXIT, bytes);
+        caller(&mut pe, &[EXIT]);
+        let list = effects(&borland_stamp(pe.build()));
+        assert!(
+            matches!(list[0].table, TableInfo::OtherVersion(_)),
+            "{later}"
         );
         assert!(!measured(&list[0]));
         assert!(
