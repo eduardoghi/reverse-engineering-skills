@@ -113,23 +113,35 @@ fn main() {
             redecode_work: 1 << 62,
         },
     );
-    let abi = env::var("BPL_XREF_EFFECTS").is_ok_and(|value| value == "abi");
-    let mut effects_parent = Budget::new(Limits {
-        file_bytes: 0,
-        read_bytes: 0,
-        memory_bytes: 1 << 40,
-        work: 1 << 62,
+    // `abi` prepares the effects in a third session without quotas of work, `abi-limits` in
+    // one with the limits of the commands, as the caller session has
+    let mode = env::var("BPL_XREF_EFFECTS").unwrap_or_default();
+    let limited = mode == "abi-limits";
+    let abi = mode == "abi" || limited;
+    let mut effects_parent = Budget::new(if limited {
+        limits
+    } else {
+        Limits {
+            file_bytes: 0,
+            read_bytes: 0,
+            memory_bytes: 1 << 40,
+            work: 1 << 62,
+        }
     });
     let mut effects_cfg = CfgBudget::new(
         &mut effects_parent,
-        CfgLimits {
-            session_work: 1 << 62,
-            flow_work: 1 << 62,
-            cache_live_bytes: 1 << 28,
-            temp_live_bytes: 1 << 34,
-            total_live_bytes: 1 << 35,
-            single_flow_bytes: 1 << 28,
-            redecode_work: 1 << 62,
+        if limited {
+            cfg_limits
+        } else {
+            CfgLimits {
+                session_work: 1 << 62,
+                flow_work: 1 << 62,
+                cache_live_bytes: 1 << 28,
+                temp_live_bytes: 1 << 34,
+                total_live_bytes: 1 << 35,
+                single_flow_bytes: 1 << 28,
+                redecode_work: 1 << 62,
+            }
         },
     );
     let mut effects_flows = FlowCache::new();
@@ -143,7 +155,7 @@ fn main() {
             "class,detail,instr,blocks,edges,steps,visits,max_visits,joins,work,decode_work,\
              state_bytes,audit_steps,audit_max_visits,order_div,mono_checks,mono_viol,\
              idempotent,hypotheses,frame_orphans,traps,unreached,calls,esp_before_call,\
-             esp_after_call,unknown_returns,unknown_entries"
+             esp_after_call,unknown_returns,unknown_entries,start"
         )
         .unwrap();
     }
@@ -274,7 +286,7 @@ fn main() {
             let a = audit.unwrap_or_default();
             writeln!(
                 lines,
-                "{class},{detail},{instructions},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
+                "{class},{detail},{instructions},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{:#x}",
                 flow.blocks.len(),
                 flow.edges.len(),
                 m.counts.steps,
@@ -299,11 +311,15 @@ fn main() {
                 esp_after,
                 m.stack.unknown_returns,
                 m.stack.unknown_entries,
+                start.0 - image.image_base().0,
             )
             .unwrap();
         }
     }
     let prepared = effects.stats();
+    let effects_refused = effects
+        .refused()
+        .map_or(String::from("null"), |cause| format!("\"{cause:?}\""));
     let effects_work = (
         effects_cfg.session_work(),
         effects_cfg.redecode_work(),
@@ -328,7 +344,8 @@ fn main() {
          \"construction_session_work\":{},\"session_limit\":{session_limit},\
          \"construction_work\":{},\"effects\":\"{}\",\"effect_targets\":{},\
          \"effect_flows\":{},\"effects_session_work\":{},\"effects_redecode\":{},\
-         \"effects_construction\":{},\"effects_parent_work\":{effects_parent_work}}}",
+         \"effects_construction\":{},\"effects_parent_work\":{effects_parent_work},\
+         \"effects_refused\":{effects_refused}}}",
         starts.len(),
         classes.join(","),
         hypotheses[0],
@@ -337,7 +354,13 @@ fn main() {
         hypotheses[3],
         cfg.session_work(),
         stats.construction_work,
-        if abi { "abi" } else { "conservative" },
+        if limited {
+            "abi-limits"
+        } else if abi {
+            "abi"
+        } else {
+            "conservative"
+        },
         prepared.targets,
         prepared.flows,
         effects_work.0,
