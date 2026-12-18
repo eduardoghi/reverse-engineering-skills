@@ -150,6 +150,55 @@ pub fn signature(name: &[u8], budget: &mut Budget) -> Result<Signature, Stop> {
     Ok(signature)
 }
 
+/// The reading of Self that the stack the body of the routine removes settles, for a member whose
+/// first parameter is a metaclass, the one case `signature` leaves `Ambiguous` by its two
+/// readings. `pops` is in bytes, as a `ret N` gives it. The answer is `Instance` (EAX is Self and
+/// the metaclass is a declared parameter) or `MetaclassFirstParam` (a class method, EAX is the
+/// metaclass) when the count fits one reading only, and the kind of the signature otherwise.
+/// `signature` must come from `name`. Work is one unit per parameter and reading.
+pub fn settle_self(
+    signature: &Signature,
+    name: &[u8],
+    pops: u16,
+    budget: &mut Budget,
+) -> Result<SelfKind, Stop> {
+    let kind = signature.self_kind;
+    let first_is_metaclass = signature
+        .params
+        .first()
+        .is_some_and(|first| is_metaclass(first, name));
+    if kind != SelfKind::Ambiguous
+        || signature.marker != Marker::Function
+        || signature.helper
+        || signature.components < 3
+        || signature.completeness != SigCompleteness::Complete
+        || !first_is_metaclass
+        || !pops.is_multiple_of(4)
+    {
+        return Ok(kind);
+    }
+    let count = signature.params.len();
+    budget.work(2 * count as u64)?;
+    let mut classes = [Class::Unknown; MAX_PARAMS];
+    for (class, param) in classes.iter_mut().zip(&signature.params) {
+        *class = class_of(param, name);
+    }
+    let classes = &classes[..count];
+    let stack = |lead: u16| match signature.conv {
+        Some(CallConv::Register) => register_layout(classes, lead, true, true).1,
+        Some(CallConv::Stdcall) => stdcall_stack(classes, lead, true),
+        _ => StackKnowledge::Unknown,
+    };
+    let dwords = StackKnowledge::Exact(pops / 4);
+    let instance = dwords.le(stack(1));
+    let class = dwords.le(stack(0));
+    Ok(match (instance, class) {
+        (true, false) => SelfKind::Instance,
+        (false, true) => SelfKind::MetaclassFirstParam,
+        _ => kind,
+    })
+}
+
 fn is_metaclass(param: &Param, name: &[u8]) -> bool {
     param
         .named(name)

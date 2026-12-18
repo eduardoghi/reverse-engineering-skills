@@ -14,7 +14,7 @@ mod demangle;
 mod signature;
 
 pub use demangle::{Grammar, MAX_DEPTH, MAX_PARAMS, TRUNCATION_FLOOR};
-pub use signature::signature;
+pub use signature::{settle_self, signature};
 
 use crate::Error;
 use crate::x86::Register;
