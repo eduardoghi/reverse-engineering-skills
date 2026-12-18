@@ -29,7 +29,7 @@ use crate::analysis::{
 };
 use crate::cfg::{CfgError, CfgLimits, CfgResource};
 use crate::claim::{AddressClaim, OperandClaim, SiteAxis, SiteLevel};
-use crate::commands::{Describer, budgeted_format, write_line};
+use crate::commands::{Describer, budgeted_format, write_detail, write_line};
 use crate::locate::Exhaustion;
 use crate::sites::{DirectSite, parent_exhaustion, scan_direct_sites};
 use crate::strings::{export_names_by_rva, repr_with_budget};
@@ -510,20 +510,8 @@ impl Printer<'_, '_> {
             self.describer
                 .describe(self.image, &[], reference.site, Some(owner), budget)?;
         for line in lines {
-            self.detail(out, budget, &line)?;
+            write_detail(out, budget, &line)?;
         }
-        Ok(())
-    }
-
-    fn detail<W: Write>(
-        &self,
-        out: &mut W,
-        budget: &mut Budget,
-        line: &str,
-    ) -> Result<(), CallsError> {
-        let capacity = line.len().saturating_add(8);
-        let rendered = budgeted_format(budget, capacity, || format!("        {line}"))?;
-        write_line(out, budget, &rendered)?;
         Ok(())
     }
 }

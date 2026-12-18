@@ -346,7 +346,7 @@ fn write_lines<W: Write>(
 }
 
 /// Writes a line below a `ref` or `ptr` line, indented.
-fn write_detail<W: Write>(out: &mut W, budget: &mut Budget, line: &str) -> Result<()> {
+pub(crate) fn write_detail<W: Write>(out: &mut W, budget: &mut Budget, line: &str) -> Result<()> {
     let capacity = line.len().saturating_add(INDENT as usize);
     let rendered = budgeted_format(budget, capacity, || format!("        {line}"))?;
     write_line(out, budget, &rendered)

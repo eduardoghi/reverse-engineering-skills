@@ -6,8 +6,8 @@ use memchr::{memchr_iter, memmem};
 
 mod describe;
 
-pub(crate) use self::describe::Describer;
 pub use self::describe::ReferenceSummary;
+pub(crate) use self::describe::{Describer, write_detail};
 use self::describe::{Plan, Reference};
 use crate::analysis::{Analysis, AnalysisError};
 use crate::dfm::{json_form, list_line, read_forms, safe_text, text_lines};
