@@ -1428,7 +1428,7 @@ def build_audit(path, pad=0x10, third_call="a"):
     wide = text.put("Software\\Audit\\Key".encode("utf-16-le") + b"\0\0")
     text.align()
     narrow = text.put(b"kernel32.dll\0")
-    func(name="@Uaudit@Strings$qqrv")
+    a["strings"] = func(name="@Uaudit@Strings$qqrv")
     text.put(b"\x68")
     text.ptr(wide)
     text.put(b"\xba")

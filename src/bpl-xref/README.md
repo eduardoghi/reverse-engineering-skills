@@ -51,10 +51,47 @@ fallback scans code once for the requested targets and caches the result. Comple
 partial, invalid and absent relocation states remain distinct. A partial table only
 indexes validated slots, and an invalid table does not fall back to code scanning.
 
-`str` is structural until the decoder and CFG stages. It reproduces the Python
-no-Capstone path for `describe` and for raw CP1252 and UTF-16LE matches, with a
-precomputed prologue index and the exported-function neighbours. `flags` reproduces the
-Rizin flag names, import thunks, literal sanitization, collision suffixes, range mode and
+`str` runs on one `Analysis` session. It finds the raw CP1252 and UTF-16LE
+matches, the literals and resourcestrings and their references as the Python
+reference does, then asks `Analysis::operand_claims` once for every reference in
+code, with the value its bytes encode, so the claims depend on the set of
+references and never on the order of the needles. Each reference prints two
+kinds of evidence apart. `ref?` instead of `ref` marks a pointer that no exact
+flow confirms as the operand of an instruction, and the reference stays listed.
+The owner line says no more than the owner claim:
+
+| Owner claim | Line |
+| --- | --- |
+| `Exclusive` | `function 0x...`, the line of the Python reference |
+| `Reached` | `reached from 0x..., not proven exclusive` |
+| `Conflict` | `owners disagree (0x... or 0x...)` |
+| `Probable` | `probably in 0x... (partial flow, not verified)`, or a greedy, open or unreliable flow |
+| `NotRecovered` | `nearest prologue 0x..., not checked to reach it`, the line of the Python reference without Capstone |
+| `NotAnalyzed` | `owner not determined (work budget)`, or memory, re-decode budget, flow or batch limit, then the nearest prologue line |
+
+A frame stub that links an owner adds where the stub starts. The nearest
+prologue (`55 8b ec` before the site in its section) and the exports around the
+site are structural, built from the literal catalog, so a query without
+references in code builds neither the code index nor the CFG session.
+
+The lines are paid before the claims are asked. `str` first charges the lines
+as they print without attribution (every reference in code marked `?` and its
+nearest prologue, as the Python reference without Capstone prints it), then a
+bound on the owner line of each reference in code, and the indexes and the session
+get what is left. The bound is the worst owner line with its indented copy and,
+for a reference without a structural line, the vector of its lines. A quota that
+stops the indexes of the Locator leaves every site not analyzed, as one that
+stops the batches does. Printing runs on a budget limited to what was paid, so
+it never runs out after the claims, and a line that cost more than its bound
+would be refused rather than charged to nobody. stderr ends with the owner line of
+`WorkSummary`, an operand line and, when a reference has `?`, a note on the
+mark. A budget that pays the lines but not the owner bound, or a quota that
+stops the query itself, prints the lines without owner lines and with every
+reference in code marked `?`, since no flow confirmed any operand, and says so
+on stderr. A partial attribution exits 0.
+
+`flags` prints no reference lines, as in the Python reference, so it does not
+use the claims. It reproduces the Rizin flag names, import thunks, literal sanitization, collision suffixes, range mode and
 stderr counts. The experimental commands use a bounded memory and work floor so dense
 small packages with large relocation tables still fit, while the absolute caps remain.
 
@@ -130,7 +167,8 @@ operands, register and memory access, conditional access, flags, segment
 prefixes, absolute and relative targets, stack effects and implicit memory.
 General registers are stored as masks, partial writes retain their 8, 16 or 32
 bit width, and memory operands retain base, index, scale, displacement, size,
-address width and effective segment. Sixteen-bit forms use SI/DI, thirty-two-bit
+address width and effective segment. `fields` keeps the offset and size of the
+displacement and of the first immediate, as the decoder read them. Sixteen-bit forms use SI/DI, thirty-two-bit
 forms use ESI/EDI, and string destinations keep ES while source overrides such
 as FS remain visible. Repeated string accesses keep their element width and
 conditional access, and an implicit memory access equal to an explicit operand
@@ -1180,9 +1218,10 @@ instruction that reads it by construction, so `Analysis::operand_claims` gives
 an `OperandClaim` instead. It is `Confirmed` with the start, length and field
 (`OperandField::Immediate` or `Displacement`) of the instruction of an exact
 flow whose field at the site encodes the target of the query, and no exact
-flow reading the site otherwise. The immediates are the last fields of an
-encoding and the displacement comes right before them, so the field follows
-from the length of the instruction and its immediates. Otherwise it is
+flow reading the site otherwise. The field is the one whose offset and size
+the decoder read (`Instruction::fields`), so a byte after the displacement
+that is not an immediate operand (the 3DNow! suffix, the VEX `is4` register)
+or a displacement shorter than four bytes never moves it. Otherwise it is
 `Unverified` with an `OperandDoubt` (a reading that does not encode the
 target, a conflict, only weak flows, a stub or no coverage), and an operand
 site is never dropped.
@@ -1261,12 +1300,8 @@ the stderr summary of a command never reads an interrupted enumeration as
 complete. It writes the owner line and, for a command that confirms or drops
 scan candidates, the site line.
 
-The existing commands do not use `Analysis`. `str` locates the function
-around a literal through the nearest structural prologue and the exports
-(`DescribeContext`), which needs neither the code index nor the classes, and
-an `Analysis` answer would come from the Locator instead and change the
-output. The commands that need flows start on the session, and `case` is the
-first.
+`str` is the first command on the session (see "Reference index, str and
+flags"). The commands that need flows start on it, and `case` is one of them.
 
 ### case
 

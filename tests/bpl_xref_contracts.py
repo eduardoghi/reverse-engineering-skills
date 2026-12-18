@@ -42,10 +42,12 @@ class Case:
     status: int = 0
     evidence: tuple[str | tuple[str, ...], ...] = ()
     no_capstone: bool = False
-    reference_no_capstone: bool = False
     reference_only: bool = False
     reference_traceback: bool = False
     thunk_prefix: bool = False
+    # Exact lines of the candidate output that state less than the
+    # reference, each of which must appear (see `str_caveats`).
+    candidate: tuple[str, ...] = ()
 
 
 def pe32plus(source, output):
@@ -115,11 +117,9 @@ def corpus(root):
     cases = []
 
     def add(name, *args, mode="text", status=0, evidence=(), no_capstone=False,
-            reference_no_capstone=False, reference_only=False, reference_traceback=False,
-            thunk_prefix=False):
+            reference_only=False, reference_traceback=False, thunk_prefix=False, candidate=()):
         cases.append(Case(name, tuple(map(str, args)), mode, status, evidence, no_capstone,
-                          reference_no_capstone, reference_only, reference_traceback,
-                          thunk_prefix))
+                          reference_only, reference_traceback, thunk_prefix, tuple(candidate)))
 
     add("help", "--help", mode="help", evidence=COMMANDS)
     add("missing command", mode="diagnostic", status=2, evidence=("usage", "required", "command"))
@@ -127,14 +127,19 @@ def corpus(root):
     for cmd in COMMANDS:
         add(f"{cmd} help", cmd, "-h", mode="help", evidence=(cmd, *OPTIONS.get(cmd, ())))
         add(f"{cmd} missing file", cmd, mode="diagnostic", status=2, evidence=("usage", "required", "file"))
-    add("str literal and resource", "str", orders, fixtures.LITERAL, "Invalid order", "missing literal",
-        reference_no_capstone=True)
-    add("str without relocations", "str", exe, fixtures.LITERAL, reference_no_capstone=True)
+    add("str literal and resource", "str", orders, fixtures.LITERAL, "Invalid order", "missing literal")
+    add("str without relocations", "str", exe, fixtures.LITERAL)
     add("str fragment and option terminator", "str", audit, "--", "Audit\\Key",
-        reference_no_capstone=True)
+        candidate=(f"        reached from 0x{a['strings']:08x}, not proven exclusive",))
     add("str absent", "str", orders, "missing literal", mode="diagnostic", status=1,
-        evidence=("no match",), reference_no_capstone=True)
-    add("str without decoder", "str", audit, "Audit literal", reference_no_capstone=True)
+        evidence=("no match",))
+    add("str start reached by a call", "str", audit, "Audit literal",
+        candidate=(f"        reached from 0x{a['loads_literal']:08x}, not proven exclusive",))
+    # The class name field of a VMT in the code section, which no instruction reads. No flow
+    # holds it, so the owner is the nearest prologue line of the reference.
+    add("str class name in a VMT", "str", audit, "TBase",
+        candidate=(f"    ref? 0x{a['tbase'] - 0x2c:08x}",))
+    add("str without decoder", "str", audit, "Audit literal", no_capstone=True)
     add("calls name and hex and duplicate", "calls", orders, "@Uorders@TOrder@Post$qqrv",
         f"0x{fixtures.VA_SAVE:08x}", f"{fixtures.VA_SAVE:x}")
     add("calls conditional and short", "calls", audit, f"{a['after_je']:x}", f"{a['branchy']:x}")
@@ -216,9 +221,53 @@ def corpus(root):
     return cases
 
 
+# What the candidate str says that the reference with Capstone does not
+# distinguish, rewritten to the reference form before the comparison and
+# listed in the report. bpl_xref_contracts.md gives the reason for each.
+STR_CAVEATS = (
+    ("unverified operand", re.compile(r"^(    ref)\? (0x[0-9a-f]{8})$", re.M), r"\1 \2"),
+    ("reached, not proven exclusive",
+     re.compile(r"^(        )reached from (0x[0-9a-f]{8}), not proven exclusive$", re.M), r"\1function \2"),
+)
+# The attribution summary of the candidate. A line of another shape, such as
+# the one that says no owner was determined, is not part of it.
+STR_SUMMARY = re.compile(r"^bpl-xref: owners: \d+ exclusive, .*\n"
+                         r"bpl-xref: operands: \d+ read by an instruction of an exact flow, .*\n"
+                         r"(?:bpl-xref: a ref marked \? .*\n)?", re.M)
+STR_REFERENCE = re.compile(r"^    ref\?? 0x[0-9a-f]{8}$", re.M)
+
+
+def str_caveats(case, result):
+    """The candidate str result in the reference form, and the caveats applied.
+
+    Every line that a caveat rewrites must be one of `case.candidate`, and
+    every line of `case.candidate` must be in the output, so a candidate that
+    marks or demotes another line, or that drops one, fails. The summary
+    must be there exactly when a reference in code is.
+    """
+    status, stdout, stderr = result
+    lines = stdout.splitlines()
+    found = [line for line in lines if any(p.fullmatch(line) for _, p, _ in STR_CAVEATS)]
+    unexpected = [line for line in found if line not in case.candidate]
+    missing = [line for line in case.candidate if line not in lines]
+    if unexpected or missing:
+        raise AssertionError(f"caveat lines, unexpected {unexpected!r}, missing {missing!r}\n{stdout}")
+    applied = []
+    for name, pattern, replacement in STR_CAVEATS:
+        stdout, count = pattern.subn(replacement, stdout)
+        if count:
+            applied.append(name)
+    stderr, count = STR_SUMMARY.subn("", stderr)
+    if count != (1 if STR_REFERENCE.search(stdout) else 0):
+        raise AssertionError(f"{count} attribution summaries\n{result[2]}")
+    if count:
+        applied.append("attribution summary")
+    return (status, stdout, stderr), applied
+
+
 def run(prefix, case, root):
     env = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONHASHSEED="0", COLUMNS="80", NO_COLOR="1")
-    if case.no_capstone or case.reference_no_capstone:
+    if case.no_capstone:
         env["PYTHONPATH"] = str(root / "nocapstone")
     result = subprocess.run([*prefix, *case.args], cwd=root, env=env, capture_output=True, timeout=60)
     return (result.returncode, *(s.decode("utf-8").replace("\r\n", "\n")
@@ -410,7 +459,7 @@ def check(candidate=None, select=(), report=None, pending=None):
                 original = run(reference, case, root)
                 expected = observe(case, original, reference=True)
                 candidate_result = None
-                capstone_result = None
+                caveats = []
                 is_pending = bool(case.args) and case.args[0] in missing
                 if is_pending:
                     waiting.append(case.name)
@@ -418,24 +467,21 @@ def check(candidate=None, select=(), report=None, pending=None):
                 elif candidate is not None and not case.no_capstone and not case.reference_only:
                     result = run([candidate], case, root)
                     candidate_result = result
+                    if case.args[0] == "str":
+                        result, caveats = str_caveats(case, result)
                     if observe(case, result) != expected:
                         raise AssertionError(f"reference {original!r}\ncandidate {result!r}")
                 else:
                     result = original
-                if case.reference_no_capstone and report is not None:
-                    # The decoder-based reference, kept for the attribution
-                    # that the Rust str does not do yet.
-                    capstone_result = run(reference, Case(case.name, case.args, case.mode), root)
                 results[case.name] = result
                 if report is not None:
                     observations.append({
                         "name": case.name, "mode": case.mode,
                         "args": [normalize_paths(a, root) for a in case.args],
                         "reference": (original[0], *(normalize_paths(v, root) for v in original[1:])),
-                        "reference_capstone": None if capstone_result is None else (
-                            capstone_result[0], *(normalize_paths(v, root) for v in capstone_result[1:])),
                         "candidate": None if candidate_result is None else (
                             candidate_result[0], *(normalize_paths(v, root) for v in candidate_result[1:])),
+                        "caveats": caveats,
                         "pending": is_pending,
                     })
             except (AssertionError, ValueError) as e:
