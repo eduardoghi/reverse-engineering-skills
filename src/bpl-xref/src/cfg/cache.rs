@@ -144,7 +144,6 @@ impl FlowCache {
         true
     }
 
-    /// Removes the fact at `position` with its flow.
     /// The retained bytes of the solution kept with the entry at `position`.
     fn fact_bytes_at(&self, position: usize) -> u64 {
         self.facts
@@ -153,6 +152,7 @@ impl FlowCache {
             .map_or(0, Solution::retained_bytes)
     }
 
+    /// Removes the fact at `position` with its flow.
     fn remove_fact(&mut self, position: usize) -> Option<Option<Solution>> {
         if self.facts.len() <= position {
             return None;
