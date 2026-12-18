@@ -38,7 +38,7 @@
 use std::collections::BTreeMap;
 
 use super::body::{BodyFacts, BodyRefusal, SAVED, read_body};
-use super::rtl_table::{self, RtlRow, saved_bits};
+use super::rtl_table::{self, RtlRow, VersionEvidence, saved_bits};
 use super::{SelfKind, SigCompleteness, StackKnowledge, Stop, settle_self, signature};
 use crate::cfg::{
     CallKind, CallRef, CfgBudget, CfgError, CfgResource, CfgStop, FlowCache, FlowOptions,
@@ -245,6 +245,9 @@ pub enum TableInfo {
     Applied(&'static RtlRow),
     /// A row has the name, but the bytes differ or are not in the image (an import).
     Unverified(&'static RtlRow),
+    /// A row has the name, but the image does not show that Delphi 5 built it
+    /// (`rtl_table::VersionEvidence::delphi5`), so its bytes are not checked.
+    OtherVersion(&'static RtlRow),
 }
 
 /// Conflicts between sources, each counted once per target.
@@ -419,6 +422,8 @@ pub struct EffectCache {
     entries: BTreeMap<(u8, u32), CallEffect>,
     refused: Option<Exhaustion>,
     stats: EffectStats,
+    /// Evidence of the version, read at the first local target with a row.
+    version: Option<VersionEvidence>,
 }
 
 /// Counters of [`EffectCache::prepare`].
@@ -434,6 +439,8 @@ pub struct EffectStats {
     pub names: u64,
     /// Table rows checked against the bytes of a target.
     pub rows_checked: u64,
+    /// Readings of the evidence of the version, at most one.
+    pub versions: u64,
     /// Bytes reserved in the parent budget for the entries.
     pub bytes: u64,
 }
@@ -445,6 +452,11 @@ impl EffectCache {
 
     pub fn stats(&self) -> EffectStats {
         self.stats
+    }
+
+    /// Evidence of the version of the image, once a local target with a row asked for it.
+    pub fn version(&self) -> Option<VersionEvidence> {
+        self.version
     }
 
     /// The quota that stopped the preparation, if one did.
@@ -577,11 +589,25 @@ impl EffectCache {
         }
         effect.name = info;
         if let Some(row) = row {
-            self.stats.rows_checked += 1;
-            effect.table = match rtl_table::verify(row, image, Rva(rva), budget.parent_mut()) {
-                Ok(true) => TableInfo::Applied(row),
-                Ok(false) => TableInfo::Unverified(row),
-                Err(error) => return Ok(Err(quota(error))),
+            let version = match self.version {
+                Some(version) => version,
+                None => {
+                    self.stats.versions += 1;
+                    match rtl_table::version_evidence(image, index.exports(), budget.parent_mut()) {
+                        Ok(version) => *self.version.insert(version),
+                        Err(error) => return Ok(Err(quota(error))),
+                    }
+                }
+            };
+            effect.table = if version.delphi5() {
+                self.stats.rows_checked += 1;
+                match rtl_table::verify(row, image, Rva(rva), budget.parent_mut()) {
+                    Ok(true) => TableInfo::Applied(row),
+                    Ok(false) => TableInfo::Unverified(row),
+                    Err(error) => return Ok(Err(quota(error))),
+                }
+            } else {
+                TableInfo::OtherVersion(row)
             };
         }
         self.stats.flows += 1;

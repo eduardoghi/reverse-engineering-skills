@@ -449,8 +449,8 @@ fn the_rtl_table_is_sorted_and_applies_only_to_the_measured_bytes() {
     }
     assert!(rtl_table::row(b"@System@@NoSuchRoutine$qqrv").is_none());
 
-    // the Delphi 2009 to 12 TryFinallyExit of the tests has the bytes of the row, so the row
-    // applies to it although it was measured in Delphi 5
+    // the Delphi 2009 to 12 TryFinallyExit of the tests has the bytes of the row, so the bytes
+    // alone do not tell the version
     let bytes = exception_images::SIGNATURES[7];
     let row = rtl_table::row(b"@System@@TryFinallyExit$qqrv").unwrap();
     assert_eq!(row.span as usize, bytes.len());
@@ -459,13 +459,43 @@ fn the_rtl_table_is_sorted_and_applies_only_to_the_measured_bytes() {
 }
 
 const EXIT: u32 = 0x1400;
+const MARKERS: u32 = 0x1f00;
 
-// TryFinallyExit removes 12 bytes. The row applies only to its own bytes.
+/// Exports of the Delphi 5 runtime (`rtl_table::DELPHI5_EXPORTS`), at one `ret`.
+fn delphi5_exports(pe: &mut Pe) {
+    pe.code(MARKERS, &[0xc3]);
+    for name in [
+        "@System@@VarAdd$qqrv",
+        "@Sysutils@FreeAndNil$qqrpv",
+        "@Sysutils@IncludeTrailingBackslash$qqrx17System@AnsiString",
+    ] {
+        pe.export(name, MARKERS);
+    }
+}
+
+/// `data` with the time stamp of the Borland linker before Delphi 2006.
+fn borland_stamp(mut data: Vec<u8>) -> Vec<u8> {
+    data[0x88..0x8c].copy_from_slice(&rtl_table::BORLAND_STAMP.to_le_bytes());
+    data
+}
+
+/// The effect of a call to `bytes` at `callee`, in an image that shows Delphi 5 built it.
+fn one_delphi5(pe: &mut Pe, callee: u32, bytes: &[u8]) -> CallEffect {
+    delphi5_exports(pe);
+    pe.code(callee, bytes);
+    caller(pe, &[callee]);
+    let list = effects(&borland_stamp(pe.build()));
+    assert_eq!(list.len(), 1);
+    list[0]
+}
+
+// TryFinallyExit removes 12 bytes. The row applies only to its own bytes in an image of
+// Delphi 5.
 #[test]
 fn try_finally_exit_removes_twelve_bytes_by_the_table() {
     let mut pe = Pe::new();
     pe.export("@System@@TryFinallyExit$qqrv", EXIT);
-    let effect = one(&mut pe, EXIT, exception_images::SIGNATURES[7]);
+    let effect = one_delphi5(&mut pe, EXIT, exception_images::SIGNATURES[7]);
     assert!(matches!(effect.table, TableInfo::Applied(_)));
     assert_eq!(effect.fields.stack.value, pops(12));
     assert_eq!(effect.conflicts, Conflicts(0));
@@ -476,7 +506,7 @@ fn try_finally_exit_removes_twelve_bytes_by_the_table() {
     bytes[1] = 0xc0; // xor eax, eax
     let mut pe = Pe::new();
     pe.export("@System@@TryFinallyExit$qqrv", EXIT);
-    let effect = one(&mut pe, EXIT, &bytes);
+    let effect = one_delphi5(&mut pe, EXIT, &bytes);
     assert!(matches!(effect.table, TableInfo::Unverified(_)));
     assert_ne!(
         effect.fields.stack.source,
@@ -493,10 +523,118 @@ fn try_finally_exit_removes_twelve_bytes_by_the_table() {
 fn an_rtl_name_over_other_bytes_takes_the_body() {
     let mut pe = Pe::new();
     pe.export("@System@@TryFinallyExit$qqrv", EXIT);
-    let effect = one(&mut pe, EXIT, &[0xc2, 0x04, 0x00]);
+    let effect = one_delphi5(&mut pe, EXIT, &[0xc2, 0x04, 0x00]);
     assert!(matches!(effect.table, TableInfo::Unverified(_)));
     assert_eq!(effect.fields.stack.value, pops(4));
     assert_eq!(effect.fields.stack.source, EffectEvidence::BodyProven);
+}
+
+// The row needs the name, the measured bytes and an image that shows Delphi 5 built it. The
+// bytes of TryFinallyExit are also those of Delphi 2009 to 12, so without the evidence of the
+// version they take nothing from the table.
+#[test]
+fn the_table_applies_only_with_the_evidence_of_delphi_5() {
+    let name = "@System@@TryFinallyExit$qqrv";
+    let bytes = exception_images::SIGNATURES[7];
+    let measured = |effect: &CallEffect| {
+        effect.fields.stack.source
+            == EffectEvidence::RtlTable {
+                measured: true,
+                independent: false,
+            }
+    };
+    // all three conditions
+    let mut pe = Pe::new();
+    pe.export(name, EXIT);
+    let effect = one_delphi5(&mut pe, EXIT, bytes);
+    assert!(matches!(effect.table, TableInfo::Applied(_)));
+    assert!(measured(&effect));
+
+    // no evidence of the version at all
+    let mut pe = Pe::new();
+    pe.export(name, EXIT);
+    let effect = one(&mut pe, EXIT, bytes);
+    assert!(matches!(effect.table, TableInfo::OtherVersion(_)));
+    assert!(!measured(&effect));
+
+    // each piece of the evidence missing, or a runtime of a later Delphi
+    let images: [(bool, &[&str]); 4] = [
+        (
+            false,
+            &[
+                "@System@@VarAdd$qqrv",
+                "@Sysutils@FreeAndNil$qqrpv",
+                "@Sysutils@IncludeTrailingBackslash$qqrv",
+            ],
+        ),
+        (true, &[]),
+        (
+            true,
+            &["@System@@VarAdd$qqrv", "@Sysutils@FreeAndNil$qqrpv"],
+        ),
+        (
+            true,
+            &[
+                "@System@@VarAdd$qqrv",
+                "@Sysutils@FreeAndNil$qqrpv",
+                "@Sysutils@IncludeTrailingBackslash$qqrv",
+                "@System@@UStrAsg$qqrv",
+            ],
+        ),
+    ];
+    for (stamp, exports) in images {
+        let mut pe = Pe::new();
+        pe.export(name, EXIT);
+        pe.code(MARKERS, &[0xc3]);
+        for export in exports {
+            pe.export(export, MARKERS);
+        }
+        pe.code(EXIT, bytes);
+        caller(&mut pe, &[EXIT]);
+        let data = pe.build();
+        let list = effects(&if stamp { borland_stamp(data) } else { data });
+        assert!(
+            matches!(list[0].table, TableInfo::OtherVersion(_)),
+            "{stamp} {exports:?}"
+        );
+        assert!(!measured(&list[0]));
+        assert!(
+            list[0]
+                .fields
+                .preserved
+                .iter()
+                .all(|field| field.value != Some(Preservation::Measured))
+        );
+    }
+}
+
+// The evidence needs every piece.
+#[test]
+fn the_evidence_of_delphi_5_needs_every_piece() {
+    let all = (1u8 << rtl_table::DELPHI5_EXPORTS.len()) - 1;
+    let full = rtl_table::VersionEvidence {
+        borland_stamp: true,
+        delphi5_exports: all,
+        later_exports: 0,
+    };
+    assert!(full.delphi5());
+    for evidence in [
+        rtl_table::VersionEvidence {
+            borland_stamp: false,
+            ..full
+        },
+        rtl_table::VersionEvidence {
+            delphi5_exports: all >> 1,
+            ..full
+        },
+        rtl_table::VersionEvidence {
+            later_exports: 1,
+            ..full
+        },
+        rtl_table::VersionEvidence::default(),
+    ] {
+        assert!(!evidence.delphi5(), "{evidence:?}");
+    }
 }
 
 const CALLEE: u32 = 0x1200;
@@ -638,13 +776,15 @@ fn imports_take_their_name_and_indirect_calls_the_default() {
 // An import whose name has a row gets nothing from it, since its bytes are not in the image.
 #[test]
 fn an_imported_rtl_routine_does_not_take_the_table() {
+    // even an importer that shows Delphi 5 built it
     let mut pe = Pe::new();
+    delphi5_exports(&mut pe);
     pe.import = Some(("@System@@TryFinallyExit$qqrv".to_owned(), SLOT));
     let mut direct = vec![0xff, 0x15];
     direct.extend_from_slice(&(va(SLOT).0 as u32).to_le_bytes());
     pe.code(CALLER, &direct);
     pe.code(CALLER + 6, &[0xc3]);
-    let list = effects(&pe.build());
+    let list = effects(&borland_stamp(pe.build()));
     assert!(matches!(list[0].table, TableInfo::Unverified(_)));
     assert_eq!(list[0].fields.stack.value, StackDelta::Unknown);
 }
@@ -989,14 +1129,16 @@ fn a_truncated_or_malformed_name_gives_no_count() {
 }
 
 // What the preparation charges is what it spends. The parent pays the work of the session, one
-// unit per local target, the decoding of each name and the reading and hashing of each row, and
-// holds the entries, the memory of the decoding and the memory the session charged to it.
+// unit per local target, the decoding of each name, the reading of the evidence of the version
+// and the reading and hashing of each row, and holds the entries, the memory of the decoding
+// and the memory the session charged to it.
 #[test]
 fn the_preparation_charges_what_it_spends() {
     let local = "@Unit@Fn$qqrd";
     let exit = "@System@@TryFinallyExit$qqrv";
     let imported = "@Unit@Gn$qqrii";
     let mut pe = Pe::new();
+    delphi5_exports(&mut pe);
     pe.export(local, CALLEE);
     pe.export(exit, EXIT);
     pe.import = Some((imported.to_owned(), SLOT));
@@ -1008,7 +1150,7 @@ fn the_preparation_charges_what_it_spends() {
     code.extend((va(SLOT).0 as u32).to_le_bytes());
     code.push(0xc3);
     pe.code(CALLER, &code);
-    let data = pe.build();
+    let data = borland_stamp(pe.build());
 
     let mut budget = Budget::default();
     let image = PeView::parse(&data, &mut budget).unwrap();
@@ -1056,10 +1198,12 @@ fn the_preparation_charges_what_it_spends() {
             stats.flows,
             stats.bodies,
             stats.names,
-            stats.rows_checked
+            stats.rows_checked,
+            stats.versions
         ),
-        (3, 2, 2, 3, 1)
+        (3, 2, 2, 3, 1, 1)
     );
+    assert!(effects.version().is_some_and(|version| version.delphi5()));
     let (names, names_memory) = [local, exit, imported]
         .iter()
         .map(|name| {
@@ -1069,8 +1213,10 @@ fn the_preparation_charges_what_it_spends() {
         })
         .fold((0, 0), |(work, memory), one| (work + one.0, memory + one.1));
     let row = rtl_table::row(exit.as_bytes()).unwrap();
-    // the bytes of a row are paid once read from the image and once hashed
-    let own = 2 + names + 2 * u64::from(row.span);
+    // the bytes of a row are paid once read from the image and once hashed, and the evidence
+    // of the version one unit per export plus one
+    let version = index.exports().len() as u64 + 1;
+    let own = 2 + names + 2 * u64::from(row.span) + version;
     let session_work = effects_cfg.session_work();
     let charged = effects_cfg.parent_charged_bytes();
     assert!(session_work > 0);

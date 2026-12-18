@@ -7,10 +7,11 @@
 //! A row holds only facts that the bytes of the routine itself decide, and applies only where
 //! those bytes are the measured ones. It is looked up by the export name at the call target
 //! and then checked against the SHA-256 of the first `span` bytes of the target, which cover
-//! every instruction of the measured flow. The identity is the name with the digest. The
-//! version of Delphi is not checked, so a routine of another version with the same name and
-//! the same bytes takes the row, and one with other bytes keeps the conservative effect. A
-//! routine reached through an import has no bytes in the image, so no row applies to it.
+//! every instruction of the measured flow. Bytes alone do not identify the version, since
+//! `TryFinallyExit` of Delphi 2009 to 12 has the bytes of the Delphi 5 row, so a row also needs
+//! the image to show that Delphi 5 built it ([`version_evidence`]). Without that evidence, or
+//! with other bytes, the callee keeps the conservative effect. A routine reached through an
+//! import has no bytes in the image, so no row applies to it.
 //!
 //! Rules of the measurement (`measure`). The flow of the routine is complete, has no open
 //! path and no trap, and lies wholly in its span. A frame transition of a frame the routine
@@ -30,6 +31,7 @@
 use super::body::{BodyRefusal, SAVED, read_facts};
 use crate::cfg::{CfgBudget, CfgError, Flow, FlowStatus, OverlapResolution};
 use crate::claim;
+use crate::code_index::ExportFunction;
 use crate::sha256::Sha256;
 use crate::x86::GprMask;
 use crate::{Budget, Error, PeView, Rva};
@@ -52,7 +54,7 @@ pub struct RtlRow {
 
 /// The measured rows, sorted by name. Measured on the Delphi 5 runtime package of the corpus
 /// (package C), one row per exported `@System@@` helper that the rules of this module accept. The
-/// digest is the only trace of the bytes, and a row applies to those bytes in any version.
+/// digest is the only trace of the bytes.
 #[rustfmt::skip]
 pub static ROWS: &[RtlRow] = &[
     measured(b"@System@@AStrCmp$qqrv", 111, "75e423c4dbef6c4af6c3970cc2c2c2b3b3bd0b78e2e85435a1141b81419bd7eb", Some(0), 0xc, 0x0),
@@ -360,6 +362,80 @@ pub fn verify(
     };
     budget.work(u64::from(row.span))?;
     Ok(digest(bytes) == row.digest)
+}
+
+/// Time stamp the Borland linker wrote in every image before Delphi 2006.
+pub const BORLAND_STAMP: u32 = 0x2a42_5e19;
+
+/// Exports that the Delphi 5 runtime has. The variant helpers are in System up to Delphi 5,
+/// and `FreeAndNil` and `IncludeTrailingBackslash` came with Delphi 5.
+pub const DELPHI5_EXPORTS: [&[u8]; 3] = [
+    b"@System@@VarAdd$",
+    b"@Sysutils@FreeAndNil$",
+    b"@Sysutils@IncludeTrailingBackslash$",
+];
+
+/// Exports of later runtimes, which an image built by Delphi 5 lacks. Delphi 6 moved the
+/// variants to their own unit and added the other two, and Delphi 2009 added the Unicode
+/// string helpers.
+pub const LATER_EXPORTS: [&[u8]; 4] = [
+    b"@Variants@",
+    b"@Sysutils@IncludeTrailingPathDelimiter$",
+    b"@Sysutils@TryStrToInt$",
+    b"@System@@UStrAsg$",
+];
+
+/// What an image shows of the Delphi that built it.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct VersionEvidence {
+    /// The time stamp of the file header is [`BORLAND_STAMP`].
+    pub borland_stamp: bool,
+    /// Bits over [`DELPHI5_EXPORTS`] of the prefixes some export has.
+    pub delphi5_exports: u8,
+    /// Bits over [`LATER_EXPORTS`] of the prefixes some export has.
+    pub later_exports: u8,
+}
+
+impl VersionEvidence {
+    /// The image was built by Delphi 5. All the evidence must be there, since the runtime that
+    /// the rows measured is the only proof of the meaning of its bytes.
+    pub fn delphi5(&self) -> bool {
+        self.borland_stamp
+            && self.delphi5_exports == (1 << DELPHI5_EXPORTS.len()) - 1
+            && self.later_exports == 0
+    }
+}
+
+/// Reads the evidence of the version from the header and the exports of `image`. Work is one
+/// unit per export plus one.
+pub fn version_evidence(
+    image: &PeView<'_>,
+    exports: &[ExportFunction<'_>],
+    budget: &mut Budget,
+) -> Result<VersionEvidence, Error> {
+    budget.work(exports.len() as u64 + 1)?;
+    let data = image.data();
+    let stamp = data
+        .get(0x3c..0x40)
+        .map(|bytes| u32::from_le_bytes(bytes.try_into().unwrap()) as usize)
+        .and_then(|header| data.get(header.checked_add(8)?..header.checked_add(12)?))
+        .map(|bytes| u32::from_le_bytes(bytes.try_into().unwrap()));
+    let mut evidence = VersionEvidence {
+        borland_stamp: stamp == Some(BORLAND_STAMP),
+        ..VersionEvidence::default()
+    };
+    let bits = |prefixes: &[&[u8]], name: &[u8]| {
+        prefixes
+            .iter()
+            .enumerate()
+            .filter(|(_, prefix)| name.starts_with(prefix))
+            .fold(0u8, |bits, (at, _)| bits | 1 << at)
+    };
+    for export in exports {
+        evidence.delphi5_exports |= bits(&DELPHI5_EXPORTS, export.name);
+        evidence.later_exports |= bits(&LATER_EXPORTS, export.name);
+    }
+    Ok(evidence)
 }
 
 /// Bits over `SAVED` of a register mask.

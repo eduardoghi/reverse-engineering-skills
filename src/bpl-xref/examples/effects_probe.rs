@@ -106,6 +106,7 @@ fn stack_cause(effect: &CallEffect) -> String {
     };
     let table = match effect.table {
         TableInfo::Unverified(_) => "+row-unverified",
+        TableInfo::OtherVersion(_) => "+row-other-version",
         _ => "",
     };
     format!("{body}/{name}{table}")
@@ -248,6 +249,9 @@ fn main() {
                 if let TableInfo::Unverified(_) = effect.table {
                     bump(&mut sites, format!("{scope}.{kind}.table-unverified"));
                 }
+                if let TableInfo::OtherVersion(_) = effect.table {
+                    bump(&mut sites, format!("{scope}.{kind}.table-other-version"));
+                }
                 if effect.conflicts.0 != 0 {
                     bump(
                         &mut sites,
@@ -266,6 +270,15 @@ fn main() {
         }
     }
     let prepare_stats = effects.stats();
+    let version = effects.version().map_or(String::from("null"), |version| {
+        format!(
+            "{{\"borland_stamp\":{},\"delphi5_exports\":{},\"later_exports\":{},\"delphi5\":{}}}",
+            version.borland_stamp,
+            version.delphi5_exports,
+            version.later_exports,
+            version.delphi5()
+        )
+    });
     let effects_session_work = effects_cfg.session_work();
     let effects_redecode = effects_cfg.redecode_work();
     let effects_construction = effects_cfg.stats().construction_work;
@@ -369,7 +382,8 @@ fn main() {
          \"effects_session_work\":{effects_session_work},\
          \"effects_session_limit\":{effects_session_limit},\
          \"effects_redecode\":{effects_redecode},\"effects_construction\":{effects_construction},\
-         \"effects_parent_work\":{effects_parent_work},\"caller_session_work\":{}}}",
+         \"effects_parent_work\":{effects_parent_work},\"caller_session_work\":{},\
+         \"version\":{version}}}",
         json(&sites),
         json(&causes),
         json(&names),
