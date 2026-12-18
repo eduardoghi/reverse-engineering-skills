@@ -85,6 +85,8 @@ impl State {
     }
 
     /// Whether every path to the point crosses a call that may not return.
+    /// An unreached point is the lower element and has the mark too, so a
+    /// consumer reads `reached` first.
     pub fn needs_return(&self) -> bool {
         self.needs_return
     }
@@ -116,6 +118,7 @@ impl StateView {
         self.exact
     }
 
+    /// The reach mark of the point, meaningful only when `reached`.
     pub fn needs_return(&self) -> bool {
         self.state.needs_return()
     }

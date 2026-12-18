@@ -76,9 +76,10 @@ pub struct CallSummary {
     pub stack: StackDelta,
     pub flow: CallFlow,
     /// Hypotheses that the stack delta depends on, added to ESP after the
-    /// call. Empty for a measured delta and for an unknown one, which makes
-    /// ESP `TopF`. `ConservativeEffects` has an unknown delta, so it never
-    /// fills this field.
+    /// call. A delta measured in the RTL carries `RtlMeasured`, one proven by
+    /// the body is empty, one assumed or proven under the convention carries
+    /// `AbiAssumed` or `AbiBodyUnderAbi`. An unknown delta makes ESP `TopF`
+    /// and does not use the field, so `ConservativeEffects` leaves it empty.
     pub stack_hypotheses: HypothesisSet,
 }
 

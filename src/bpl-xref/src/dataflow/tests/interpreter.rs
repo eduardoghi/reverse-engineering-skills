@@ -1026,3 +1026,79 @@ fn the_interpreter_follows_the_instructions() {
     run(&mut machine, &[0xc9], &mut random); // leave
     assert_eq!(machine.regs[usize::from(ESP)], entry_esp);
 }
+
+/// Differential by operand. One random instruction runs concretely from a
+/// machine state and abstractly from the same values as constants (ESP as
+/// its entry delta). Then one register is changed in the machine while the
+/// abstract state keeps the old constant, marked by a hypothesis that the
+/// change breaks. Every register whose concrete result falls outside its
+/// abstract value must list that hypothesis. The forms are those of the
+/// generator, partial registers, `xchg`, `cmov`, `lea` with index and scale,
+/// `cdq`, `setcc`, `movzx` and `movsx`, shifts by `cl`, `imul`, `mul`, string
+/// and stack instructions included.
+#[test]
+fn a_changed_operand_only_falsifies_values_that_list_it() {
+    let mut random = Random(0x6a09_e667_f3bc_c908);
+    let mark = HypothesisSet::of(Hypothesis::AbiAssumed);
+    let mut compared = 0u64;
+    let mut falsified = 0u64;
+    for _ in 0..40_000 {
+        let bytes = loop {
+            let bytes = instruction(&mut random);
+            if bytes[0] != 0xe8 {
+                break bytes;
+            }
+        };
+        let instruction = decode_bytes(&bytes, Va(0x40_1000)).expect("valid instruction");
+        let op = transfer::lower(&instruction, || transfer::NO_SUMMARY);
+        let machine = Machine::new(&mut random);
+        let reg = random.below(GPRS as u64) as u8;
+        let mut abstract_state = State::entry();
+        for at in 0..GPRS as u8 {
+            let concrete = machine.regs[usize::from(at)];
+            let value = if at == ESP {
+                Value::entry(
+                    ESP,
+                    concrete.wrapping_sub(machine.entry[usize::from(ESP)]) as i32,
+                )
+            } else {
+                Value::constant(concrete)
+            };
+            abstract_state.regs[usize::from(at)] = if at == reg {
+                value.assuming(mark)
+            } else {
+                value
+            };
+        }
+        let mut changed = machine;
+        let slot = &mut changed.regs[usize::from(reg)];
+        *slot = if reg == ESP {
+            slot.wrapping_add(4 * (1 + random.below(8) as u32))
+        } else {
+            slot.wrapping_add(1 + random.below(0x1000) as u32)
+        };
+        transfer::apply(&mut abstract_state, &op, &[]);
+        changed.step(&instruction, &[], &mut 0, HypothesisSet::EMPTY, &mut random);
+        for out in 0..GPRS as u8 {
+            let value = abstract_state.reg(out);
+            let (concrete, frame) = (
+                changed.regs[usize::from(out)],
+                changed.frame[usize::from(out)],
+            );
+            compared += 1;
+            if contains(value, concrete, frame, &changed.entry) {
+                continue;
+            }
+            falsified += 1;
+            assert!(
+                value.hypotheses().contains(Hypothesis::AbiAssumed),
+                "{bytes:02x?}: register {out} is {concrete:#x} outside {value:?} after a change of \
+                 register {reg}"
+            );
+        }
+    }
+    assert!(
+        compared > 300_000 && falsified > 10_000,
+        "{compared} {falsified}"
+    );
+}

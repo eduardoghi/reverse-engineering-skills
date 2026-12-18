@@ -255,6 +255,9 @@ fn a_framed_function_is_exact_with_its_hypotheses() {
             // The values inside the only block list the convention, which
             // no block entry shows.
             assert!(solution.entry_states()[0].hypotheses().is_empty());
+            let entry = solution.entry_view(0).unwrap();
+            assert!(entry.is_fact() && entry.reached() && !entry.needs_return());
+            assert!(solution.entry_view(flow.blocks.len()).is_none());
             assert_eq!(
                 solution.hypotheses(),
                 HypothesisSet::of(Hypothesis::AbiAssumed)
@@ -368,6 +371,7 @@ fn a_join_of_two_stack_depths_is_a_conflict() {
                     .state_before(budget, &setup.view, flow, at(0x1000))
                     .unwrap();
                 assert!(!view.is_fact());
+                assert!(!solution.entry_view(0).unwrap().is_fact());
                 assert_eq!(solution.metrics().stack.conflicting_joins, joins);
                 assert_eq!(solution.metrics().stack.unbalanced_returns, returns);
             },

@@ -252,9 +252,22 @@ impl Solution {
         &self.metrics
     }
 
-    /// The entry states, in the order of `Flow::blocks`.
-    pub fn entry_states(&self) -> &[State] {
+    /// The entry states, in the order of `Flow::blocks`, for the tests. A
+    /// consumer reads an entry through `entry_view`, which tells whether it
+    /// is a fact.
+    #[cfg(test)]
+    pub(crate) fn entry_states(&self) -> &[State] {
         &self.states
+    }
+
+    /// The registers at the entry of the block at `index` of `Flow::blocks`,
+    /// with the reach mark and whether they are facts. `None` past the last
+    /// block.
+    pub fn entry_view(&self, index: usize) -> Option<StateView> {
+        self.states.get(index).map(|&state| StateView {
+            state,
+            exact: self.exact,
+        })
     }
 
     /// The registers before the instruction at `va`. The block is decoded
