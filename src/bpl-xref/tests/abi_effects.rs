@@ -8,7 +8,7 @@ use bpl_xref::abi::{
     NameInfo, SAVED, SelfKind, SigCompleteness, StackKnowledge, TableInfo, Target, VOLATILE,
     combine, rtl_table, signature,
 };
-use bpl_xref::cfg::{CallKind, CfgBudget, CfgLimits, FlowCache, FlowOptions};
+use bpl_xref::cfg::{CallKind, CfgBudget, CfgError, CfgLimits, FlowCache, FlowOptions};
 use bpl_xref::code_index::CodeIndex;
 use bpl_xref::dataflow::{
     self, CallEffects, CallFlow, ConservativeEffects, DataflowOptions, DataflowResult, EAX, EBP,
@@ -626,6 +626,87 @@ fn the_table_applies_only_with_the_evidence_of_delphi_5() {
                 .all(|field| field.value != Some(Preservation::Measured))
         );
     }
+}
+
+// A cache keeps to the image it was first prepared for, so the evidence of the version of one
+// image never serves another.
+#[test]
+fn an_effect_cache_refuses_another_image() {
+    let name = "@System@@TryFinallyExit$qqrv";
+    let bytes = exception_images::SIGNATURES[7];
+    let build = |delphi5: bool| {
+        let mut pe = Pe::new();
+        pe.export(name, EXIT);
+        if delphi5 {
+            delphi5_exports(&mut pe);
+        }
+        pe.code(EXIT, bytes);
+        caller(&mut pe, &[EXIT]);
+        let data = pe.build();
+        if delphi5 { borland_stamp(data) } else { data }
+    };
+    let (first, second) = (build(true), build(false));
+    let mut budget = Budget::default();
+    let mut parts = Vec::new();
+    for data in [&first, &second] {
+        let image = PeView::parse(data, &mut budget).unwrap();
+        let exports = ExportTable::parse(&image, &mut budget).unwrap();
+        let imports = ImportTable::parse(&image, &mut budget).unwrap();
+        let classes = ClassIndex::discover(&image, &mut budget).unwrap();
+        let index = CodeIndex::build(&image, &exports, &imports, &classes, &mut budget).unwrap();
+        parts.push((image, imports, index));
+    }
+    let mut calls = Vec::new();
+    for (image, imports, index) in &parts {
+        let session = CfgLimits::for_budget(&budget, u64::from(image.image_size()));
+        let mut cfg = CfgBudget::new(&mut budget, session);
+        let mut flows = FlowCache::new();
+        let flow = flows
+            .get(
+                image,
+                index,
+                imports,
+                va(CALLER),
+                FlowOptions::LOCATE,
+                &mut cfg,
+            )
+            .unwrap();
+        calls.push(flow.calls.clone());
+    }
+    let mut parent = Budget::default();
+    let session = CfgLimits::for_budget(&parent, u64::from(parts[0].0.image_size()));
+    let mut cfg = CfgBudget::new(&mut parent, session);
+    let mut flows = FlowCache::new();
+    let mut cache = EffectCache::new();
+    let (image, imports, index) = &parts[0];
+    // the parts of two images together are refused before the cache takes either
+    assert!(matches!(
+        cache.prepare(image, &parts[1].2, imports, &mut flows, &mut cfg, &calls[0]),
+        Err(CfgError::ImageMismatch)
+    ));
+    cache
+        .prepare(image, index, imports, &mut flows, &mut cfg, &calls[0])
+        .unwrap();
+    let applied = cache.effect_of(&calls[0][0]);
+    assert!(matches!(applied.table, TableInfo::Applied(_)));
+    assert!(cache.version().is_some_and(|version| version.delphi5()));
+    let stats = cache.stats();
+    // the other image, whose bytes are the same but which shows no Delphi 5, is refused
+    let (image, imports, index) = &parts[1];
+    assert!(matches!(
+        cache.prepare(image, index, imports, &mut flows, &mut cfg, &calls[1]),
+        Err(CfgError::ImageMismatch)
+    ));
+    assert_eq!(cache.stats(), stats);
+    assert_eq!(cache.effect_of(&calls[0][0]), applied);
+    // a cache of its own reads its own evidence
+    let mut own = EffectCache::new();
+    own.prepare(image, index, imports, &mut flows, &mut cfg, &calls[1])
+        .unwrap();
+    assert!(matches!(
+        own.effect_of(&calls[1][0]).table,
+        TableInfo::OtherVersion(_)
+    ));
 }
 
 // The evidence needs every piece.

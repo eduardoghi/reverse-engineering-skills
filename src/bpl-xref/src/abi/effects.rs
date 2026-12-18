@@ -53,7 +53,7 @@ use crate::dataflow::{
 use crate::locate::Exhaustion;
 use crate::symbols::{ImportTable, ImportTarget};
 use crate::x86::GprMask;
-use crate::{ExportKind, PeView, Rva, Va};
+use crate::{ExportKind, ImageId, PeView, Rva, Va};
 
 /// Where a field of an effect comes from.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -426,6 +426,9 @@ pub struct EffectCache {
     stats: EffectStats,
     /// Evidence of the version, read at the first local target with a row.
     version: Option<VersionEvidence>,
+    /// The image of the first preparation. The entries and the evidence of the version belong
+    /// to it, so another image is refused.
+    image: Option<ImageId>,
 }
 
 /// Counters of [`EffectCache::prepare`].
@@ -483,7 +486,8 @@ impl EffectCache {
     /// `budget`, and so do the reading of their bodies, the decoding of names (parent work) and
     /// the bytes of table rows (parent work). After the first quota of the session that stops it,
     /// no target is prepared again. Errors other than quotas are inconsistencies of the image and
-    /// the flows.
+    /// the flows. `image`, `index` and `imports` must be of one image, the same in every call,
+    /// or the call fails with `CfgError::ImageMismatch` and prepares nothing.
     pub fn prepare<'a>(
         &mut self,
         image: &'a PeView<'a>,
@@ -493,6 +497,11 @@ impl EffectCache {
         budget: &mut CfgBudget<'_>,
         calls: &[CallRef],
     ) -> Result<(), CfgError> {
+        let id = image.id();
+        if id != index.image_id() || id != imports.image_id() || *self.image.get_or_insert(id) != id
+        {
+            return Err(CfgError::ImageMismatch);
+        }
         for call in calls {
             if self.refused.is_some() {
                 return Ok(());

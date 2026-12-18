@@ -418,7 +418,9 @@ and may not return.
   reading of Self of a member whose first parameter is a metaclass (`abi::settle_self`).
 
 `EffectCache::prepare` does the work of the callees before the dataflow asks, since
-`CallEffects::effect` takes no budget. Their flows (`FlowOptions::LOCATE`), the reading of
+`CallEffects::effect` takes no budget. A cache belongs to the image of its first
+preparation, and the evidence of the version with it, so it refuses another image
+(`CfgError::ImageMismatch`). Their flows (`FlowOptions::LOCATE`), the reading of
 their bodies and of their names and the bytes of the rows are charged to the session. The
 first quota of the session ends the preparation and every target not prepared keeps the
 default with that quota as its cause. A quota of one flow refuses that body only.
