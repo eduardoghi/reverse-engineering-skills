@@ -565,7 +565,7 @@ fn the_answers_do_not_depend_on_the_order_or_the_repetition_of_the_queries() {
 /// Session work from nothing to enough, in steps that stop the flows, the
 /// preparation, the fixed point and the points.
 fn sweep() -> impl Iterator<Item = u64> {
-    (0..120u64).map(|step| step * step * 12)
+    (0..240u64).map(|step| step * step * 3)
 }
 
 #[test]

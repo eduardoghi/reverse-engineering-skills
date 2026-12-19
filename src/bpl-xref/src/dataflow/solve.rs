@@ -494,9 +494,16 @@ pub(crate) fn solve_with(
     )?;
     let (keys, found_keys, key_work) = find_keys(program, summaries, &first, &first_sets, meter)?;
     let first_counts = first.counts;
-    drop(first);
-    drop(first_sets);
-    let second = iterate(program, summaries, &keys, &priority, &heads, sets, meter)?;
+    // Without positions the second phase would repeat the first, so its
+    // fixed point is the first one.
+    let second = if keys.is_empty() && sets.is_empty() {
+        *sets = first_sets;
+        first
+    } else {
+        drop(first);
+        drop(first_sets);
+        iterate(program, summaries, &keys, &priority, &heads, sets, meter)?
+    };
     let phases = PhaseCounts {
         first: first_counts,
         found_keys,

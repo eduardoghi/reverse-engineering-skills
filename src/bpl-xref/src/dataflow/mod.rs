@@ -7,8 +7,9 @@
 //! frame address and the hypotheses of memory at the entry of every block,
 //! in two phases. The first, without positions, finds the offsets that the
 //! accesses through a frame address name (`solve::find_keys`), and the
-//! second solves with them. The domain and the transfer rules are in
-//! `domain`, `state` and `transfer`, the iteration in `solve`.
+//! second solves with them, unless there are none. The domain and the
+//! transfer rules are in `domain`, `state` and `transfer`, the iteration in
+//! `solve`.
 //!
 //! # Evidence
 //!
@@ -181,7 +182,8 @@ pub struct DataflowMetrics {
     pub instructions: u64,
     pub blocks: u64,
     pub edges: u64,
-    /// Counts of phase 2, the fixed point with the stack positions.
+    /// Counts of phase 2, the fixed point with the stack positions. A flow
+    /// without positions does not run it and has the counts of phase 1.
     pub counts: Counts,
     /// Phase 1, the positions and the sets.
     pub phases: PhaseCounts,

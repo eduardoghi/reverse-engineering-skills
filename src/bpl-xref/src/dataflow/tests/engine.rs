@@ -90,6 +90,8 @@ fn nested_loops(depth: usize, count: u32) -> Vec<u8> {
         heads.push(0x1000 + code.len() as u32);
         code.push(0x40 + level as u8); // inc
     }
+    // One read of an argument gives the flow a position, so both phases run.
+    code.extend_from_slice(&[0x8b, 0x5c, 0x24, 0x04]); // mov ebx, [esp+4]
     code.extend(std::iter::repeat_n(0x90, count as usize));
     for &head in heads.iter().rev() {
         let at = 0x1000 + code.len() as u32;
@@ -533,7 +535,13 @@ fn the_work_charged_is_the_work_done() {
                     let joins = counts.work - 8 * counts.steps;
                     assert!((8 * counts.joins..=(8 + 2 * keys) * counts.joins).contains(&joins));
                 }
-                let solve = phases.first.work + phases.key_work + metrics.counts.work;
+                // Without positions the second phase does not run.
+                let second = if phases.keys == 0 {
+                    0
+                } else {
+                    metrics.counts.work
+                };
+                let solve = phases.first.work + phases.key_work + second;
                 assert_eq!(
                     metrics.work,
                     evidence + setup_work + 2 * (blocks + edges) + solve
@@ -598,7 +606,7 @@ fn the_ceilings_of_the_flow_stop_the_analysis() {
         large(),
         |setup, flow, budget| {
             let result = analyse(budget, &setup.view, flow, &ConservativeEffects, FULL).unwrap();
-            assert!(exact(&result).metrics().work <= work_ceiling(605));
+            assert!(exact(&result).metrics().work <= work_ceiling(606));
         },
     );
     with_flow(
