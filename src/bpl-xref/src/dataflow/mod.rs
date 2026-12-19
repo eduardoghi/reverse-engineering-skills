@@ -53,6 +53,7 @@
 mod domain;
 mod effects;
 mod hypotheses;
+pub(crate) mod points;
 mod solve;
 mod state;
 mod transfer;
@@ -76,8 +77,12 @@ use crate::cfg::{
 };
 use crate::claim::{self, FlowDoubt, Weakness};
 use crate::locate::Exhaustion;
+use crate::x86::Instruction;
 use crate::{PeView, Rva, Va};
-use solve::{Block, Meter, Program, Succ};
+pub(crate) use solve::Program;
+#[cfg(test)]
+pub(crate) use solve::STEP_WORK;
+use solve::{Block, Meter, Succ};
 use transfer::{NO_SUMMARY, Op};
 
 /// Work units of the flow ceiling per instruction, and once per flow.
@@ -233,6 +238,15 @@ pub enum PointError {
 impl Solution {
     pub fn key(&self) -> FlowKey {
         self.key
+    }
+
+    /// Bytes of the solution charged as retained memory of the session.
+    pub fn retained_bytes(&self) -> u64 {
+        self.retained
+    }
+
+    pub(crate) fn session_id(&self) -> Option<u64> {
+        self.session.as_ref().map(CfgSessionHandle::session_id)
     }
 
     /// Whether the solution comes from an `Exact` result, so its values are
@@ -446,6 +460,7 @@ fn program(
     flow: &Flow,
     effects: &dyn CallEffects,
     instructions: u64,
+    observer: &mut dyn Observe,
 ) -> Result<Program, Stop> {
     let blocks = flow.blocks.len() as u64;
     let edges = flow.edges.len() as u64;
@@ -465,13 +480,14 @@ fn program(
         .extend(flow.calls.iter().map(|call| effects.effect(call)));
     let base = image.image_base().0;
     let starts = flow.block_starts();
-    for block in &flow.blocks {
+    for (at, block) in flow.blocks.iter().enumerate() {
         let first_op = index(program.ops.len())?;
         let ops = &mut program.ops;
         let walk =
             meter
                 .budget
                 .visit_block(image, flow, block, RedecodeKind::Semantic, |instruction| {
+                    observer.instruction(at, instruction);
                     ops.push(transfer::lower(instruction, || {
                         summary_index(flow, base, instruction.address)
                     }));
@@ -529,6 +545,44 @@ pub fn analyse(
     effects: &dyn CallEffects,
     options: DataflowOptions,
 ) -> Result<DataflowResult, CfgError> {
+    analyse_with(
+        budget,
+        image,
+        flow,
+        effects,
+        options,
+        &mut Unobserved,
+        |_, _, _, _| (),
+    )
+    .map(|(result, _)| result)
+}
+
+/// Sees each instruction that the analysis decodes for its program, with the
+/// index of its block in `Flow::blocks`, in the order of the blocks.
+pub(crate) trait Observe {
+    fn instruction(&mut self, block: usize, instruction: &Instruction);
+}
+
+struct Unobserved;
+
+impl Observe for Unobserved {
+    fn instruction(&mut self, _block: usize, _instruction: &Instruction) {}
+}
+
+/// [`analyse`], which also shows `observer` every instruction it decodes,
+/// and calls `then` with the program, the solution of an exact result and
+/// the observer, before the temporary memory of the program is released.
+/// What `then` does it charges itself. The decoding and the work of the
+/// analysis are the same as without them.
+pub(crate) fn analyse_with<'p, O: Observe, R>(
+    budget: &mut CfgBudget<'p>,
+    image: &PeView<'_>,
+    flow: &Flow,
+    effects: &dyn CallEffects,
+    options: DataflowOptions,
+    observer: &mut O,
+    then: impl FnOnce(&mut CfgBudget<'p>, &Program, &Solution, &mut O) -> R,
+) -> Result<(DataflowResult, Option<R>), CfgError> {
     if flow.key.image_id != image.id() {
         return Err(CfgError::ImageMismatch);
     }
@@ -544,15 +598,20 @@ pub fn analyse(
     };
     // The verdict reads every unresolved reference once.
     if let Err(exhaustion) = meter.charge(SETUP_WORK * (flow.unresolved.len() as u64 + 1)) {
-        return Ok(DataflowResult::Incomplete(exhaustion));
+        return Ok((DataflowResult::Incomplete(exhaustion), None));
     }
     let degraded = match flow_evidence(flow) {
-        FlowEvidence::Incomplete(exhaustion) => return Ok(DataflowResult::Incomplete(exhaustion)),
+        FlowEvidence::Incomplete(exhaustion) => {
+            return Ok((DataflowResult::Incomplete(exhaustion), None));
+        }
         FlowEvidence::Degraded(cause) if !options.diagnostics || flow.blocks.is_empty() => {
-            return Ok(DataflowResult::Degraded {
-                cause,
-                diagnostic: None,
-            });
+            return Ok((
+                DataflowResult::Degraded {
+                    cause,
+                    diagnostic: None,
+                },
+                None,
+            ));
         }
         FlowEvidence::Degraded(cause) => Some(cause),
         FlowEvidence::Exact if flow.blocks.is_empty() => {
@@ -563,32 +622,37 @@ pub fn analyse(
     let blocks = flow.blocks.len() as u64;
     let state_bytes = solve::state_bytes(blocks);
     if state_bytes > memory_ceiling(instructions) {
-        return Ok(DataflowResult::Incomplete(Exhaustion::Cfg(
-            CfgResource::Dataflow,
-        )));
+        return Ok((
+            DataflowResult::Incomplete(Exhaustion::Cfg(CfgResource::Dataflow)),
+            None,
+        ));
     }
     let temp = temp_bytes(flow, instructions);
     if let Err(stop) = meter.budget.reserve_temp(temp) {
-        return Ok(DataflowResult::Incomplete(Exhaustion::Cfg(stop.resource())));
+        return Ok((
+            DataflowResult::Incomplete(Exhaustion::Cfg(stop.resource())),
+            None,
+        ));
     }
     let redecode_before = meter.budget.redecode_work();
     let run = (|| -> Result<_, Stop> {
-        let program = program(&mut meter, image, flow, effects, instructions)?;
+        let program = program(&mut meter, image, flow, effects, instructions, observer)?;
         let fixpoint = solve::solve(&program, options.order, &mut meter)?;
         let stack = solve::check_stack(&program, &fixpoint, &mut meter)?;
-        Ok((program.summaries, fixpoint, stack))
+        Ok((program, fixpoint, stack))
     })();
     let decode_work = meter.budget.redecode_work() - redecode_before;
-    let (summaries, fixpoint, stack) = match run {
+    let (mut program, fixpoint, stack) = match run {
         Ok(run) => run,
         Err(stop) => {
             meter.budget.release_temp(temp, FaultSite::DataflowTemp);
             return match stop {
-                Stop::Exhausted(exhaustion) => Ok(DataflowResult::Incomplete(exhaustion)),
+                Stop::Exhausted(exhaustion) => Ok((DataflowResult::Incomplete(exhaustion), None)),
                 Stop::Error(error) => Err(error),
             };
         }
     };
+    let summaries = std::mem::take(&mut program.summaries);
     let cause = match (degraded, stack.conflict()) {
         (Some(cause), _) => Some(cause),
         (None, true) => Some(DegradeCause::StackConflict),
@@ -602,12 +666,15 @@ pub fn analyse(
     } = fixpoint;
     drop(exit_esp);
     if let (Some(cause), false) = (cause, options.diagnostics) {
-        drop((states, summaries));
+        drop((states, summaries, program));
         meter.budget.release_temp(temp, FaultSite::DataflowTemp);
-        return Ok(DataflowResult::Degraded {
-            cause,
-            diagnostic: None,
-        });
+        return Ok((
+            DataflowResult::Degraded {
+                cause,
+                diagnostic: None,
+            },
+            None,
+        ));
     }
     // The vectors may hold more than they were asked for, so the bytes kept
     // are their capacities, reserved first when they pass the reservation.
@@ -616,19 +683,22 @@ pub fn analyse(
     let mut held = temp;
     if retained > held {
         if let Err(stop) = meter.budget.reserve_temp(retained - held) {
-            drop((states, summaries));
+            drop((states, summaries, program));
             meter.budget.release_temp(held, FaultSite::DataflowTemp);
-            return Ok(DataflowResult::Incomplete(Exhaustion::Cfg(stop.resource())));
+            return Ok((
+                DataflowResult::Incomplete(Exhaustion::Cfg(stop.resource())),
+                None,
+            ));
         }
         held = retained;
     }
-    meter
-        .budget
-        .release_temp(held.saturating_sub(retained), FaultSite::DataflowTemp);
     if let Err(stop) = meter.budget.transfer_temp_to_retained(retained) {
-        drop((states, summaries));
-        meter.budget.release_temp(retained, FaultSite::DataflowTemp);
-        return Ok(DataflowResult::Incomplete(Exhaustion::Cfg(stop.resource())));
+        drop((states, summaries, program));
+        meter.budget.release_temp(held, FaultSite::DataflowTemp);
+        return Ok((
+            DataflowResult::Incomplete(Exhaustion::Cfg(stop.resource())),
+            None,
+        ));
     }
     let unreached_blocks = states.iter().filter(|state| !state.reached()).count() as u64;
     let needs_return_blocks = states
@@ -657,13 +727,25 @@ pub fn analyse(
         retained,
         session: Some(meter.budget.session_handle()),
     };
-    Ok(match cause {
-        None => DataflowResult::Exact(solution),
-        Some(cause) => DataflowResult::Degraded {
-            cause,
-            diagnostic: Some(solution),
+    // The program stays in its temporary bytes until `then` returns.
+    let after = match cause {
+        None => Some(then(meter.budget, &program, &solution, observer)),
+        Some(_) => None,
+    };
+    drop(program);
+    meter
+        .budget
+        .release_temp(held.saturating_sub(retained), FaultSite::DataflowTemp);
+    Ok((
+        match cause {
+            None => DataflowResult::Exact(solution),
+            Some(cause) => DataflowResult::Degraded {
+                cause,
+                diagnostic: Some(solution),
+            },
         },
-    })
+        after,
+    ))
 }
 
 /// Properties of the fixed point of one flow, checked on the real flow.
@@ -716,7 +798,14 @@ pub fn audit(
         ceiling: u64::MAX,
         spent: 0,
     };
-    let result = match program(&mut meter, image, flow, effects, instructions) {
+    let result = match program(
+        &mut meter,
+        image,
+        flow,
+        effects,
+        instructions,
+        &mut Unobserved,
+    ) {
         Ok(program) => Ok(audit_program(&program, seed, &mut meter).ok()),
         Err(Stop::Exhausted(_)) => Ok(None),
         Err(Stop::Error(error)) => Err(error),

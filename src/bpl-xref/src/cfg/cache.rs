@@ -4,6 +4,12 @@
 //! vector and the reconstruction history are each allocated once, with the
 //! exact capacity of their bound, so administrative memory never grows after
 //! the first insertion or eviction and its charge equals the real capacity.
+//!
+//! An entry may also keep the fact of the dataflow of its flow
+//! ([`FlowCache::keep_fact`]). The fact leaves with its flow, by eviction,
+//! `clear` or drop, so it is never read for a flow that the cache rebuilt or
+//! that left it. Its own bytes stay charged as retained memory, which the
+//! eviction of flows counts.
 
 use std::collections::VecDeque;
 use std::mem::size_of;
@@ -11,11 +17,13 @@ use std::mem::size_of;
 use super::budget::{CfgSessionHandle, FaultSite};
 use super::*;
 use crate::code_index::CodeIndex;
+use crate::dataflow::Solution;
 use crate::symbols::ImportTable;
 use crate::{PeView, Va};
 
 const FLOW_SLOT_BYTES: u64 = size_of::<Flow>() as u64;
 const KEY_SLOT_BYTES: u64 = size_of::<FlowKey>() as u64;
+const FACT_SLOT_BYTES: u64 = size_of::<Option<Solution>>() as u64;
 /// Linear lookup over at most `FLOW_CACHE_ENTRIES` keys and the LRU move.
 const QUERY_CHARGE: u64 = QUERY_WORK + LRU_WORK;
 const LRU_WORK: u64 = 4;
@@ -32,6 +40,10 @@ pub struct CacheStats {
     /// Queries answered with an empty partial flow because the query work
     /// could not be charged.
     pub exhausted_queries: u64,
+    /// Facts of the dataflow kept with their flow.
+    pub facts_kept: u64,
+    /// Facts that left the cache with their flow.
+    pub facts_evicted: u64,
 }
 
 /// Administrative collections of the cache, each allocated once.
@@ -39,11 +51,15 @@ pub struct CacheStats {
 enum AdminVec {
     Entries,
     History,
+    Facts,
 }
 
 pub struct FlowCache {
     /// Least recently used first.
     entries: Vec<Flow>,
+    /// The fact of the flow at the same position of `entries`. Allocated
+    /// with the first fact, and as long as `entries` from then on.
+    facts: Vec<Option<Solution>>,
     recent_evictions: VecDeque<FlowKey>,
     scratch: Option<Flow>,
     scratch_bytes: u64,
@@ -56,6 +72,7 @@ impl FlowCache {
     pub fn new() -> Self {
         Self {
             entries: Vec::new(),
+            facts: Vec::new(),
             recent_evictions: VecDeque::new(),
             scratch: None,
             scratch_bytes: 0,
@@ -84,7 +101,8 @@ impl FlowCache {
     }
 
     /// Every retained byte held by the cache, which covers entries, scratch and
-    /// administrative capacity.
+    /// administrative capacity. A kept fact charges and releases its own
+    /// bytes ([`FlowCache::fact_bytes`]).
     pub fn retained_bytes(&self) -> u64 {
         self.entries
             .iter()
@@ -92,6 +110,58 @@ impl FlowCache {
             .sum::<u64>()
             .saturating_add(self.scratch_bytes)
             .saturating_add(self.admin_bytes)
+    }
+
+    /// Retained bytes of the kept facts.
+    pub fn fact_bytes(&self) -> u64 {
+        self.facts
+            .iter()
+            .flatten()
+            .map(Solution::retained_bytes)
+            .sum()
+    }
+
+    /// Keeps `solution` with the cached flow it was computed for, in place of
+    /// any earlier one. Refused, and dropped with its bytes, when that flow is
+    /// not cached, when the solution belongs to another session, or when the
+    /// slots of the facts do not fit the retained quota.
+    pub(crate) fn keep_fact(&mut self, budget: &mut CfgBudget<'_>, solution: Solution) -> bool {
+        let same_session = self
+            .handle
+            .as_ref()
+            .is_some_and(|handle| solution.session_id() == Some(handle.session_id()));
+        let Some(position) = self.position(&solution.key()) else {
+            return false;
+        };
+        if !same_session || !self.reserve_admin(budget, AdminVec::Facts, 0) {
+            return false;
+        }
+        if self.facts.len() < self.entries.len() {
+            self.facts.resize_with(self.entries.len(), || None);
+        }
+        self.facts[position] = Some(solution);
+        self.stats.facts_kept += 1;
+        true
+    }
+
+    /// The retained bytes of the solution kept with the entry at `position`.
+    fn fact_bytes_at(&self, position: usize) -> u64 {
+        self.facts
+            .get(position)
+            .and_then(Option::as_ref)
+            .map_or(0, Solution::retained_bytes)
+    }
+
+    /// Removes the fact at `position` with its flow.
+    fn remove_fact(&mut self, position: usize) -> Option<Option<Solution>> {
+        if self.facts.len() <= position {
+            return None;
+        }
+        let fact = self.facts.remove(position);
+        if fact.is_some() {
+            self.stats.facts_evicted += 1;
+        }
+        Some(fact)
     }
 
     fn admin_capacity_bytes(&self) -> u64 {
@@ -103,7 +173,9 @@ impl FlowCache {
         } else {
             0
         };
-        self.entries.capacity() as u64 * FLOW_SLOT_BYTES + history
+        self.entries.capacity() as u64 * FLOW_SLOT_BYTES
+            + history
+            + self.facts.capacity() as u64 * FACT_SLOT_BYTES
     }
 
     fn bind_or_check(&mut self, budget: &CfgBudget<'_>) -> Result<(), CfgError> {
@@ -130,6 +202,7 @@ impl FlowCache {
         let bytes = self.retained_bytes();
         self.scratch = None;
         self.scratch_bytes = 0;
+        self.facts = Vec::new();
         self.entries = Vec::new();
         self.recent_evictions = VecDeque::new();
         self.admin_bytes = 0;
@@ -181,6 +254,12 @@ impl FlowCache {
                 RECENT_EVICTIONS,
                 KEY_SLOT_BYTES,
             ),
+            AdminVec::Facts => (
+                self.facts.capacity(),
+                self.facts.is_empty(),
+                FLOW_CACHE_ENTRIES,
+                FACT_SLOT_BYTES,
+            ),
         };
         if capacity >= slots {
             return true;
@@ -202,6 +281,7 @@ impl FlowCache {
         let allocated = match which {
             AdminVec::Entries => self.entries.try_reserve_exact(slots).is_ok(),
             AdminVec::History => self.recent_evictions.try_reserve_exact(slots).is_ok(),
+            AdminVec::Facts => self.facts.try_reserve_exact(slots).is_ok(),
         };
         let expected = self.admin_bytes.saturating_add(charged);
         let real = self.admin_capacity_bytes();
@@ -219,6 +299,7 @@ impl FlowCache {
         match which {
             AdminVec::Entries => self.entries = Vec::new(),
             AdminVec::History => self.recent_evictions = VecDeque::new(),
+            AdminVec::Facts => self.facts = Vec::new(),
         }
         budget.release_retained(charged, FaultSite::CacheAdminRefused);
         false
@@ -263,6 +344,10 @@ impl FlowCache {
             self.stats.hits += 1;
             let flow = self.entries.remove(position);
             self.entries.push(flow);
+            if self.facts.len() > position {
+                let fact = self.facts.remove(position);
+                self.facts.push(fact);
+            }
             return Ok(self.entries.last().unwrap());
         }
         self.stats.misses += 1;
@@ -321,8 +406,40 @@ impl FlowCache {
         }
         debug_assert!(self.entries.len() < self.entries.capacity());
         self.entries.push(flow);
+        if self.facts.capacity() > 0 {
+            self.facts.push(None);
+        }
         self.scratch_bytes = 0;
         Ok(self.entries.last().unwrap())
+    }
+
+    /// Whether the cache holds the flow of `key`.
+    pub(crate) fn holds(&self, key: &FlowKey) -> bool {
+        self.position(key).is_some()
+    }
+
+    /// [`FlowCache::get`] with the fact kept for the flow, when the flow is
+    /// an entry of the cache. A flow that the cache does not hold has none.
+    pub(crate) fn get_with_fact<'b>(
+        &'b mut self,
+        image: &PeView<'_>,
+        index: &CodeIndex<'_>,
+        imports: &ImportTable<'_>,
+        start: Va,
+        options: FlowOptions,
+        budget: &mut CfgBudget<'_>,
+    ) -> Result<(&'b Flow, Option<&'b Solution>), CfgError> {
+        let flow: *const Flow = self.get(image, index, imports, start, options, budget)?;
+        if let Some(last) = self.entries.len().checked_sub(1)
+            && std::ptr::eq(&self.entries[last], flow)
+        {
+            let fact = self.facts.get(last).and_then(Option::as_ref);
+            return Ok((&self.entries[last], fact));
+        }
+        match &self.scratch {
+            Some(scratch) if std::ptr::eq(scratch, flow) => Ok((scratch, None)),
+            _ => Err(CfgError::Internal("a flow neither cached nor scratch")),
+        }
     }
 
     /// Called by the builder when the transfer of a finished flow of `needed`
@@ -338,11 +455,14 @@ impl FlowCache {
         let limit = budget.limits.cache_live_bytes;
         let mut retained = budget.retained_bytes();
         let mut victims = 0;
-        for flow in &self.entries {
+        for (position, flow) in self.entries.iter().enumerate() {
             if retained.saturating_add(needed) <= limit {
                 break;
             }
-            retained = retained.saturating_sub(flow.live_bytes);
+            // An evicted entry also releases the solution kept with it.
+            retained = retained
+                .saturating_sub(flow.live_bytes)
+                .saturating_sub(self.fact_bytes_at(position));
             victims += 1;
         }
         if retained.saturating_add(needed) > limit
@@ -366,6 +486,7 @@ impl FlowCache {
             return;
         }
         let flow = self.entries.remove(0);
+        drop(self.remove_fact(0));
         let (key, bytes) = (flow.key, flow.live_bytes);
         drop(flow);
         budget.release_retained(bytes, FaultSite::CacheEvict);
@@ -409,6 +530,7 @@ impl Drop for FlowCache {
             return;
         };
         let bytes = self.retained_bytes();
+        self.facts = Vec::new();
         self.entries = Vec::new();
         self.recent_evictions = VecDeque::new();
         self.scratch = None;

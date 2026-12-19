@@ -203,7 +203,7 @@ fn main() {
             .unwrap();
         for call in &flow.calls {
             calls += 1;
-            let effect = effects.effect_of(call);
+            let effect = effects.effect_of(flow, call).unwrap();
 
             let kind = match (call.kind, effect.target, effect.body) {
                 (CallKind::Local, Target::Local(_), BodyInfo::Thunk) => "thunk",

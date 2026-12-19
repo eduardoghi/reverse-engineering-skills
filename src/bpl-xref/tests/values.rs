@@ -1,0 +1,1206 @@
+#![forbid(unsafe_code)]
+//! Value queries of `Analysis::values` over generated images. The answers
+//! against the dataflow, the evidence of every flow and quota, the batch
+//! policy, the kept facts and bodies, and images that share their RVAs.
+//! Names are synthetic.
+
+use bpl_xref::abi::{EffectCache, read_body};
+use bpl_xref::analysis::Analysis;
+use bpl_xref::cfg::{CfgBudget, CfgLimits, CfgResource, FlowCache, FlowOptions, UnresolvedReason};
+use bpl_xref::claim::Weakness;
+use bpl_xref::dataflow::{
+    DataflowOptions, DegradeCause, EAX, EBP, EBX, ECX, EDX, ESP, GPRS, Gpr, Hypothesis,
+    HypothesisSet, Kind, VisitOrder,
+};
+use bpl_xref::locate::Exhaustion;
+use bpl_xref::values::{
+    Evidence, Location, NotAnalyzed, Point, TopCause, VALUE_BATCH, Value, ValueAnswer, ValueQuery,
+};
+use bpl_xref::{Budget, ClassIndex, CodeIndex, ExportTable, ImportTable, Limits, PeView, Va};
+
+#[path = "support/locate_images.rs"]
+mod locate_images;
+use locate_images::*;
+
+#[path = "support/exception_images.rs"]
+mod exception_images;
+
+const CALLER: u32 = 0x1100;
+const LEAF: u32 = 0x1200;
+const WEAK: u32 = 0x1300;
+const BIG: u32 = 0x1400;
+const BIG_CALLER: u32 = 0x1a00;
+const LOOP: u32 = 0x1b00;
+const UNBALANCED: u32 = 0x1c00;
+
+fn va(rva: u32) -> Va {
+    Va(BASE + u64::from(rva))
+}
+
+/// `call rel32` at `site` to `target`.
+fn call(site: u32, target: u32) -> Vec<u8> {
+    let end = va(site + 5).0 as u32;
+    let mut bytes = vec![0xe8];
+    bytes.extend_from_slice(&(va(target).0 as u32).wrapping_sub(end).to_le_bytes());
+    bytes
+}
+
+/// The instructions of `CALLER`, by start and length.
+const CALLER_CODE: [(u32, u8); 13] = [
+    (0x1100, 1), // push ebp
+    (0x1101, 2), // mov ebp, esp
+    (0x1103, 1), // push ebx
+    (0x1104, 5), // mov eax, 5
+    (0x1109, 5), // call LEAF
+    (0x110e, 2), // mov ecx, eax
+    (0x1110, 2), // xor edx, edx
+    (0x1112, 2), // test ecx, ecx
+    (0x1114, 2), // jz 0x1118
+    (0x1116, 1), // inc ecx
+    (0x1117, 1), // nop
+    (0x1118, 1), // pop ebx
+    (0x1119, 1), // pop ebp
+];
+/// The `ret` of `CALLER`.
+const CALLER_RET: u32 = 0x111a;
+
+/// An image with a caller of a leaf that destroys EBX when `clobber`, a
+/// weak function, a large leaf with its caller and a loop.
+fn image_with(clobber: bool) -> Vec<u8> {
+    let mut pe = Pe::new();
+    pe.export("@Unit@Caller$qqrv", CALLER);
+    pe.export("@Unit@Leaf$qqrv", LEAF);
+    pe.export("@Unit@Weak$qqrv", WEAK);
+    pe.export("@Unit@Big$qqrv", BIG);
+    pe.export("@Unit@BigCaller$qqrv", BIG_CALLER);
+    pe.export("@Unit@Loop$qqrv", LOOP);
+    pe.export("@Unit@Unbalanced$qqrv", UNBALANCED);
+    pe.code(0x1100, &[0x55, 0x89, 0xe5, 0x53, 0xb8, 5, 0, 0, 0]);
+    pe.code(0x1109, &call(0x1109, LEAF));
+    pe.code(
+        0x110e,
+        &[
+            0x89, 0xc1, 0x31, 0xd2, 0x85, 0xc9, 0x74, 0x02, 0x41, 0x90, 0x5b, 0x5d, 0xc3,
+        ],
+    );
+    // mov eax, 7; mov ebx, eax when clobber; ret
+    pe.code(LEAF, &[0xb8, 7, 0, 0, 0]);
+    if clobber {
+        pe.code(LEAF + 5, &[0x89, 0xc3, 0xc3]);
+    } else {
+        pe.code(LEAF + 5, &[0xc3]);
+    }
+    // je +2; jmp eax; ret, a path that no flow can follow
+    pe.code(WEAK, &[0x74, 0x02, 0xff, 0xe0, 0xc3]);
+    // a leaf of 1 200 instructions
+    pe.code(BIG, &[0x90; 1200]);
+    pe.code(BIG + 1200, &[0xc3]);
+    // push esi; call BIG; pop esi; ret
+    pe.code(BIG_CALLER, &[0x56]);
+    pe.code(BIG_CALLER + 1, &call(BIG_CALLER + 1, BIG));
+    pe.code(BIG_CALLER + 6, &[0x5e, 0xc3]);
+    // xor ecx, ecx; inc ecx; cmp ecx, 10; jne -6; mov eax, ecx; ret
+    pe.code(
+        LOOP,
+        &[
+            0x31, 0xc9, 0x41, 0x83, 0xf9, 0x0a, 0x75, 0xfa, 0x89, 0xc8, 0xc3,
+        ],
+    );
+    // push eax; ret, which returns with another stack
+    pe.code(UNBALANCED, &[0x50, 0xc3]);
+    pe.build()
+}
+
+fn generous() -> Limits {
+    Limits {
+        file_bytes: 1 << 20,
+        read_bytes: 1 << 20,
+        memory_bytes: 1 << 30,
+        work: 1 << 40,
+    }
+}
+
+fn reg(function: u32, point: Point, reg: Gpr) -> ValueQuery {
+    ValueQuery {
+        function: va(function),
+        point,
+        location: Location::Reg(reg),
+    }
+}
+
+/// Every register before and after every instruction of `CALLER`.
+fn caller_queries() -> Vec<ValueQuery> {
+    let mut queries = Vec::new();
+    for &(at, _) in &CALLER_CODE {
+        for r in 0..GPRS as Gpr {
+            queries.push(reg(CALLER, Point::Before(va(at)), r));
+            queries.push(reg(CALLER, Point::After(va(at)), r));
+        }
+    }
+    queries
+}
+
+/// Queries over every kind of point and function of the image.
+fn mixed_queries() -> Vec<ValueQuery> {
+    let mut queries = caller_queries();
+    for r in [EAX, ECX, ESP, EBP] {
+        queries.push(reg(CALLER, Point::Before(va(CALLER_RET)), r));
+        queries.push(reg(CALLER, Point::After(va(CALLER_RET)), r));
+        queries.push(reg(CALLER, Point::Before(va(0x1102)), r));
+        queries.push(reg(CALLER, Point::Before(va(0x1180)), r));
+        queries.push(reg(LEAF, Point::Before(va(LEAF)), r));
+        queries.push(reg(LEAF, Point::After(va(LEAF)), r));
+        queries.push(reg(WEAK, Point::Before(va(WEAK)), r));
+        queries.push(reg(BIG_CALLER, Point::After(va(BIG_CALLER + 1)), r));
+        queries.push(reg(BIG, Point::Before(va(BIG + 600)), r));
+        queries.push(reg(LOOP, Point::Before(va(LOOP + 8)), r));
+        queries.push(reg(LOOP, Point::After(va(LOOP + 2)), r));
+        queries.push(reg(UNBALANCED, Point::After(va(UNBALANCED)), r));
+    }
+    queries.push(reg(CALLER, Point::Before(va(CALLER)), 9));
+    queries.push(ValueQuery {
+        function: va(0x4010),
+        point: Point::Before(va(0x4010)),
+        location: Location::Reg(EAX),
+    });
+    queries
+}
+
+/// The answers of `queries` in a new session over `data` with `limits` and,
+/// when given, the session limits.
+fn answers(
+    data: &[u8],
+    limits: Limits,
+    session: Option<CfgLimits>,
+    queries: &[ValueQuery],
+) -> Vec<ValueAnswer> {
+    let mut budget = Budget::new(limits);
+    let view = PeView::parse(data, &mut budget).unwrap();
+    let mut analysis = match session {
+        Some(session) => Analysis::with_session_limits(&view, &mut budget, session),
+        None => Analysis::new(&view, &mut budget),
+    };
+    analysis.values(queries).unwrap().answers
+}
+
+fn full(data: &[u8], queries: &[ValueQuery]) -> Vec<ValueAnswer> {
+    answers(data, generous(), None, queries)
+}
+
+fn value(answer: &ValueAnswer) -> Value {
+    *answer.assert().unwrap_or_else(|| panic!("{answer:?}"))
+}
+
+fn not_analyzed(answer: &ValueAnswer) -> NotAnalyzed {
+    match answer.evidence() {
+        Evidence::NotAnalyzed(cause) => cause,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// The value of `reg` at `point` of `CALLER` among `caller_queries`.
+fn at(list: &[ValueAnswer], point: Point, r: Gpr) -> ValueAnswer {
+    let queries = caller_queries();
+    let found = queries
+        .iter()
+        .position(|query| *query == reg(CALLER, point, r))
+        .unwrap();
+    list[found]
+}
+
+#[test]
+fn an_empty_query_builds_nothing() {
+    let data = image_with(false);
+    let mut budget = Budget::default();
+    let view = PeView::parse(&data, &mut budget).unwrap();
+    let mut analysis = Analysis::new(&view, &mut budget);
+    let values = analysis.values(&[]).unwrap();
+    assert!(values.answers.is_empty());
+    assert_eq!(analysis.builds().sessions, 0);
+    assert_eq!(analysis.builds().code_index, 0);
+}
+
+#[test]
+fn the_registers_follow_the_code_and_the_effect_of_the_call() {
+    let data = image_with(false);
+    let list = full(&data, &caller_queries());
+    let entry = |r| Value::Entry { reg: r, delta: 0 };
+    assert_eq!(
+        value(&at(&list, Point::Before(va(0x1100)), ESP)),
+        entry(ESP)
+    );
+    assert_eq!(
+        value(&at(&list, Point::After(va(0x1100)), ESP)),
+        Value::Entry {
+            reg: ESP,
+            delta: -4
+        }
+    );
+    assert_eq!(
+        value(&at(&list, Point::After(va(0x1101)), EBP)),
+        Value::Entry {
+            reg: ESP,
+            delta: -4
+        }
+    );
+    assert_eq!(
+        value(&at(&list, Point::After(va(0x1104)), EAX)),
+        Value::Const(5)
+    );
+    // The body of the leaf removes nothing, so the stack is known past the
+    // call, while EAX is its result.
+    let past = at(&list, Point::After(va(0x1109)), ESP);
+    assert_eq!(
+        value(&past),
+        Value::Entry {
+            reg: ESP,
+            delta: -8
+        }
+    );
+    // The point after the call is reached only if the leaf returns.
+    assert_eq!(
+        past.evidence(),
+        Evidence::Proven {
+            hypotheses: HypothesisSet::EMPTY,
+            reach: HypothesisSet::of(Hypothesis::Returns),
+        }
+    );
+    assert!(matches!(
+        value(&at(&list, Point::After(va(0x1109)), EAX)),
+        Value::Top(_)
+    ));
+    // EBX survives the call under the convention, which the value names.
+    let ebx = at(&list, Point::After(va(0x1109)), EBX);
+    assert_eq!(value(&ebx), entry(EBX));
+    let Evidence::Proven { hypotheses, .. } = ebx.evidence() else {
+        unreachable!()
+    };
+    assert!(
+        hypotheses.contains(Hypothesis::AbiBodyUnderAbi)
+            || hypotheses.contains(Hypothesis::AbiAssumed),
+        "{hypotheses:?}"
+    );
+    assert_eq!(
+        value(&at(&list, Point::After(va(0x1110)), EDX)),
+        Value::Const(0)
+    );
+    // A branch has no point after it.
+    assert_eq!(
+        not_analyzed(&at(&list, Point::After(va(0x1114)), ECX)),
+        NotAnalyzed::OnBranch
+    );
+}
+
+/// `After(I)` is `Before` of the next instruction of its block, and every
+/// `Before` is the state that the dataflow of the same effects gives.
+#[test]
+fn after_an_instruction_is_before_the_next_and_before_is_the_dataflow() {
+    let data = image_with(false);
+    let list = full(&data, &caller_queries());
+    for pair in CALLER_CODE.windows(2) {
+        let ((at_rva, len), (next, _)) = (pair[0], pair[1]);
+        // the end of a block, or a branch
+        if at_rva + u32::from(len) != next || matches!(at_rva, 0x1114 | 0x1117) {
+            continue;
+        }
+        for r in 0..GPRS as Gpr {
+            assert_eq!(
+                at(&list, Point::After(va(at_rva)), r),
+                at(&list, Point::Before(va(next)), r),
+                "{at_rva:#x} {r}"
+            );
+        }
+    }
+    // The dataflow over the same flow and effects, read by `state_before`.
+    let mut budget = Budget::new(generous());
+    let image = PeView::parse(&data, &mut budget).unwrap();
+    let exports = ExportTable::parse(&image, &mut budget).unwrap();
+    let imports = ImportTable::parse(&image, &mut budget).unwrap();
+    let classes = ClassIndex::discover(&image, &mut budget).unwrap();
+    let index = CodeIndex::build(&image, &exports, &imports, &classes, &mut budget).unwrap();
+    let limits = CfgLimits::for_budget(&budget, u64::from(image.image_size()));
+    let mut cfg = CfgBudget::new(&mut budget, limits);
+    let mut flows = FlowCache::new();
+    let flow = cfg
+        .build_flow(
+            &image,
+            &index,
+            &imports,
+            va(CALLER),
+            FlowOptions::LOCATE,
+            bpl_xref::cfg::BuildKind::InitialDecode,
+        )
+        .unwrap();
+    let mut effects = EffectCache::new();
+    effects
+        .prepare(&image, &index, &imports, &mut flows, &mut cfg, &flow.calls)
+        .unwrap();
+    let options = DataflowOptions {
+        diagnostics: false,
+        order: VisitOrder::ReversePostorder,
+    };
+    let result = effects.analyse(&mut cfg, &image, &flow, options).unwrap();
+    let solution = result.facts().unwrap();
+    for &(rva, _) in &CALLER_CODE {
+        let view = solution
+            .state_before(&mut cfg, &image, &flow, va(rva))
+            .unwrap();
+        for r in 0..GPRS as Gpr {
+            let answer = at(&list, Point::Before(va(rva)), r);
+            let expected = view.reg(r);
+            let kind = match value(&answer) {
+                Value::Const(c) => Kind::Const(c),
+                Value::Entry { reg, delta } => Kind::Entry { reg, delta },
+                Value::Bits { mask, value } => Kind::Bits { mask, value },
+                Value::Top(TopCause::NotFrame) => Kind::Top,
+                Value::Top(TopCause::Any) => Kind::TopF,
+                other => panic!("{other:?}"),
+            };
+            assert_eq!(kind, expected.kind(), "{rva:#x} {r}");
+            assert_eq!(
+                answer.evidence(),
+                Evidence::Proven {
+                    hypotheses: expected.hypotheses(),
+                    reach: view.reach_hypotheses(),
+                },
+                "{rva:#x} {r}"
+            );
+        }
+    }
+}
+
+#[test]
+fn points_outside_the_instructions_or_the_flow_are_not_analyzed() {
+    let data = image_with(false);
+    let queries = mixed_queries();
+    let list = full(&data, &queries);
+    let find = |query: ValueQuery| list[queries.iter().position(|q| *q == query).unwrap()];
+    // inside `mov ebp, esp`
+    assert_eq!(
+        not_analyzed(&find(reg(CALLER, Point::Before(va(0x1102)), EAX))),
+        NotAnalyzed::InsideInstruction
+    );
+    // code that no path of the function reaches
+    assert_eq!(
+        not_analyzed(&find(reg(CALLER, Point::Before(va(0x1180)), EAX))),
+        NotAnalyzed::NotInFlow
+    );
+    assert_eq!(
+        not_analyzed(&find(reg(CALLER, Point::After(va(CALLER_RET)), EAX))),
+        NotAnalyzed::OnBranch
+    );
+    assert_eq!(
+        not_analyzed(&find(reg(CALLER, Point::Before(va(CALLER)), 9))),
+        NotAnalyzed::InvalidRegister
+    );
+    // a function in data, where no flow starts
+    let data_start = find(ValueQuery {
+        function: va(0x4010),
+        point: Point::Before(va(0x4010)),
+        location: Location::Reg(EAX),
+    });
+    assert_eq!(
+        data_start.evidence(),
+        Evidence::NotAnalyzed(NotAnalyzed::InvalidStart)
+    );
+    assert!(data_start.hint().is_none());
+    // a weak flow answers with its weakness and no value, at every point
+    let weak = find(reg(WEAK, Point::Before(va(WEAK)), ESP));
+    assert!(
+        matches!(weak.evidence(), Evidence::Degraded(DegradeCause::Flow(_))),
+        "{weak:?}"
+    );
+    assert!(weak.assert().is_none() && weak.hint().is_none());
+    // a return with another stack conflicts
+    assert_eq!(
+        find(reg(UNBALANCED, Point::After(va(UNBALANCED)), ESP)).evidence(),
+        Evidence::Degraded(DegradeCause::StackConflict)
+    );
+    // the loop joins ECX, while ESP stays known
+    let joined = find(reg(LOOP, Point::Before(va(LOOP + 8)), ECX));
+    assert!(matches!(value(&joined), Value::Top(_)), "{joined:?}");
+    assert_eq!(
+        value(&find(reg(LOOP, Point::Before(va(LOOP + 8)), ESP))),
+        Value::Entry { reg: ESP, delta: 0 }
+    );
+}
+
+/// The stub of an exception frame is not an instruction of the frame's
+/// exact flow, and a flow from the stub leaves by the stub, a path that the
+/// query cannot follow.
+#[test]
+fn the_stub_of_a_frame_is_not_a_point_of_its_function() {
+    use exception_images::{Code, Mode, Rtl};
+    const FRAME: u32 = 0x1200;
+    const HANDLER: u32 = 0x1226;
+    let mut code = Code::new(Mode::Signature);
+    code.at(FRAME, &[0x55, 0x8b, 0xec]);
+    let pc = code.open(FRAME + 3);
+    let pc = code.at(pc, &[0x90; 4]);
+    let push = code.close(pc);
+    let body = push + 5;
+    let terminal = code.at(body, &[0xb0, 0xb8, 0x90]);
+    assert_eq!(terminal + 1, HANDLER);
+    code.at(terminal, &[0xc3]);
+    code.stub(HANDLER, Rtl::HandleFinally);
+    let cont = code.short(HANDLER + 5, 0xeb, body);
+    code.push(push, cont);
+    code.at(cont, &[0x5d, 0xc3]);
+    code.set_handler(FRAME + 3, HANDLER);
+    let data = exception_images::image(&code, None);
+    let at = |rva: u32| Va(u64::from(exception_images::BASE + rva));
+    let query = |function: u32, point: Point, r: Gpr| ValueQuery {
+        function: at(function),
+        point,
+        location: Location::Reg(r),
+    };
+    let queries = [
+        query(FRAME, Point::Before(at(FRAME)), ESP),
+        query(FRAME, Point::Before(at(HANDLER)), EBP),
+        query(FRAME, Point::Before(at(HANDLER + 1)), EBP),
+        query(FRAME, Point::After(at(HANDLER)), EBP),
+        query(HANDLER, Point::Before(at(HANDLER)), ESP),
+    ];
+    let list = full(&data, &queries);
+    assert_eq!(
+        value(&list[0]),
+        Value::Entry { reg: ESP, delta: 0 },
+        "{list:?}"
+    );
+    for answer in &list[1..4] {
+        assert_eq!(not_analyzed(answer), NotAnalyzed::NotInFlow);
+    }
+    assert!(
+        matches!(
+            list[4].evidence(),
+            Evidence::Degraded(DegradeCause::Flow(Weakness::OpenPath {
+                edge: Some(UnresolvedReason::ExceptionStub)
+            }))
+        ),
+        "{:?}",
+        list[4]
+    );
+}
+
+/// A simple permutation, the same for every run.
+fn shuffled(queries: &[ValueQuery], seed: u64) -> Vec<ValueQuery> {
+    let mut list: Vec<ValueQuery> = queries
+        .iter()
+        .chain(queries.iter().step_by(3))
+        .copied()
+        .collect();
+    let mut state = seed | 1;
+    for at in (1..list.len()).rev() {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        list.swap(at, (state >> 33) as usize % (at + 1));
+    }
+    list
+}
+
+/// Session limits from the default ones with `session_work`.
+fn session(session_work: u64) -> CfgLimits {
+    CfgLimits {
+        session_work,
+        flow_work: session_work,
+        redecode_work: session_work,
+        ..CfgLimits::default()
+    }
+}
+
+#[test]
+fn the_answers_do_not_depend_on_the_order_or_the_repetition_of_the_queries() {
+    let data = image_with(false);
+    let queries = mixed_queries();
+    for limits in [
+        None,
+        Some(session(2_000)),
+        Some(session(20_000)),
+        Some(session(60_000)),
+    ] {
+        let reference = answers(&data, generous(), limits, &queries);
+        for seed in 1..4 {
+            let list = shuffled(&queries, seed);
+            let got = answers(&data, generous(), limits, &list);
+            for (query, answer) in list.iter().zip(&got) {
+                let at = queries.iter().position(|q| q == query).unwrap();
+                assert_eq!(*answer, reference[at], "{limits:?} {query:?}");
+            }
+        }
+    }
+}
+
+/// Session work from nothing to enough, in steps that stop the flows, the
+/// preparation, the fixed point and the points.
+fn sweep() -> impl Iterator<Item = u64> {
+    (0..120u64).map(|step| step * step * 12)
+}
+
+#[test]
+fn more_budget_never_changes_a_proven_answer() {
+    let data = image_with(false);
+    let queries = mixed_queries();
+    let reference = full(&data, &queries);
+    let mut seen = [0u32; 4];
+    let mut check = |list: &[ValueAnswer], context: &str| {
+        for (answer, expected) in list.iter().zip(&reference) {
+            match answer.evidence() {
+                Evidence::Proven { .. } => {
+                    seen[0] += 1;
+                    assert_eq!(answer, expected, "{context}");
+                }
+                Evidence::Incomplete(_) => {
+                    seen[1] += 1;
+                    assert!(answer.assert().is_none() && answer.hint().is_none());
+                }
+                Evidence::Degraded(_) => {
+                    seen[2] += 1;
+                    assert!(answer.assert().is_none());
+                    assert!(matches!(expected.evidence(), Evidence::Degraded(_)));
+                }
+                Evidence::NotAnalyzed(_) => {
+                    seen[3] += 1;
+                    assert_eq!(answer, expected, "{context}");
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+    };
+    for work in sweep() {
+        let list = answers(&data, generous(), Some(session(work)), &queries);
+        check(&list, &format!("session {work}"));
+    }
+    let base = CfgLimits::for_budget(&Budget::new(generous()), 1 << 16);
+    for bytes in [0u64, 64, 256, 1 << 10, 4 << 10, 16 << 10, 64 << 10] {
+        for limits in [
+            CfgLimits {
+                temp_live_bytes: bytes,
+                ..base
+            },
+            CfgLimits {
+                cache_live_bytes: bytes,
+                single_flow_bytes: bytes,
+                ..base
+            },
+            CfgLimits {
+                total_live_bytes: bytes,
+                ..base
+            },
+            CfgLimits {
+                redecode_work: bytes,
+                ..base
+            },
+            CfgLimits {
+                flow_work: bytes,
+                ..base
+            },
+        ] {
+            let list = answers(&data, generous(), Some(limits), &queries);
+            check(&list, &format!("{limits:?}"));
+        }
+    }
+    for work in [0u64, 1 << 10, 8 << 10, 32 << 10, 128 << 10, 1 << 20] {
+        for memory in [16u64 << 10, 64 << 10, 256 << 10, 1 << 20, 4 << 20] {
+            let limits = Limits {
+                work,
+                memory_bytes: memory,
+                ..generous()
+            };
+            let mut budget = Budget::new(limits);
+            let Ok(view) = PeView::parse(&data, &mut budget) else {
+                continue;
+            };
+            let mut analysis = Analysis::new(&view, &mut budget);
+            let Ok(values) = analysis.values(&queries) else {
+                continue;
+            };
+            check(&values.answers, &format!("parent {work} {memory}"));
+        }
+    }
+    assert!(seen.iter().all(|&count| count > 0), "{seen:?}");
+}
+
+/// A quota of the flow of a callee refuses its body, so with more budget
+/// the call could have another effect and every answer of its caller is
+/// incomplete.
+#[test]
+fn a_call_whose_body_a_quota_refused_leaves_its_caller_incomplete() {
+    let data = image_with(false);
+    let queries = [
+        reg(BIG_CALLER, Point::Before(va(BIG_CALLER)), ESP),
+        reg(BIG_CALLER, Point::After(va(BIG_CALLER + 1)), ESP),
+    ];
+    let reference = full(&data, &queries);
+    assert_eq!(
+        value(&reference[1]),
+        Value::Entry {
+            reg: ESP,
+            delta: -4
+        }
+    );
+    let mut refused = 0;
+    for flow_work in (0..200).map(|step| step * 400) {
+        let limits = CfgLimits {
+            flow_work,
+            ..CfgLimits::default()
+        };
+        let list = answers(&data, generous(), Some(limits), &queries);
+        if list[0].evidence() == Evidence::Incomplete(Exhaustion::Cfg(CfgResource::FlowWork))
+            && list[1] == list[0]
+        {
+            refused += 1;
+        } else {
+            assert_eq!(list, reference, "{flow_work}");
+        }
+    }
+    assert!(refused > 0);
+}
+
+/// Session limits from one value.
+type Family = fn(u64) -> CfgLimits;
+
+/// Every quota, wherever it stops the work (the flow, the effects, the
+/// decoding of the analysis, its fixed point or the points), gives the same
+/// `Incomplete` to the next query of the same function. A quota that comes back with the
+/// next flow (memory, the quotas of one flow) never changes another answer,
+/// and only a spent cumulative quota of the session changes an answer of the
+/// first query, into an `Incomplete` one.
+#[test]
+fn a_refused_query_is_refused_again_with_the_same_quota() {
+    let data = image_with(false);
+    let large = mixed_queries();
+    // One batch, so every function is asked by both queries.
+    let small = &large[caller_queries().len()..];
+    assert!(small.len() <= VALUE_BATCH);
+    let mut stops = std::collections::BTreeSet::new();
+    // the limits from one value, and whether their quota is cumulative
+    let families: [(Family, bool); 4] = [
+        (session, true),
+        (
+            |work| CfgLimits {
+                redecode_work: work,
+                ..CfgLimits::default()
+            },
+            true,
+        ),
+        (
+            |work| CfgLimits {
+                flow_work: work,
+                ..CfgLimits::default()
+            },
+            false,
+        ),
+        (
+            |bytes| CfgLimits {
+                temp_live_bytes: bytes,
+                ..CfgLimits::default()
+            },
+            false,
+        ),
+    ];
+    let mut spent = 0;
+    // Refusals of the flow, the effects, the decoding of the analysis, its
+    // fixed point and the points.
+    let mut phases = [0u64; 5];
+    for (family, cumulative) in families {
+        for (work, queries) in sweep().flat_map(|work| [(work, small), (work, &large[..])]) {
+            let mut budget = Budget::new(generous());
+            let view = PeView::parse(&data, &mut budget).unwrap();
+            let mut analysis = Analysis::with_session_limits(&view, &mut budget, family(work));
+            let first = analysis.values(queries).unwrap();
+            let stats = analysis.value_stats();
+            for (phase, count) in phases.iter_mut().zip([
+                stats.refused_flow,
+                stats.refused_effects,
+                stats.refused_decoding,
+                stats.refused_fixpoint,
+                stats.refused_points,
+            ]) {
+                *phase += count;
+            }
+            let second = analysis.values(queries).unwrap();
+            for (one, two) in first.answers.iter().zip(&second.answers) {
+                if let Evidence::Incomplete(cause) = one.evidence() {
+                    stops.insert(format!("{cause:?}"));
+                }
+                if one == two {
+                    continue;
+                }
+                // A batch after the one that a cumulative quota refused is
+                // not asked, so its function was not refused and the next
+                // query may ask it, or end before it.
+                assert!(cumulative, "{work} {one:?} {two:?}");
+                let spent_quota = |answer: &ValueAnswer| {
+                    matches!(
+                        answer.evidence(),
+                        Evidence::Incomplete(Exhaustion::Cfg(
+                            CfgResource::SessionWork | CfgResource::Redecode
+                        ))
+                    )
+                };
+                // A refused function is refused again with its quota, and
+                // a spent quota of the session refuses the others now.
+                if queries.len() == small.len() {
+                    assert!(
+                        !matches!(one.evidence(), Evidence::Incomplete(_)) && spent_quota(two),
+                        "{work} {one:?} {two:?}"
+                    );
+                }
+                assert!(
+                    spent_quota(one) || spent_quota(two),
+                    "{work} {one:?} {two:?}"
+                );
+                if matches!(one.evidence(), Evidence::Proven { .. }) {
+                    spent += 1;
+                }
+            }
+        }
+    }
+    assert!(stops.len() >= 3, "{stops:?}");
+    assert!(spent > 0);
+    assert!(phases.iter().all(|&count| count > 0), "{phases:?}");
+}
+
+/// The temporary memory that a large function lacks comes back when its
+/// flow leaves, so it refuses that function alone and the next query of a
+/// small one is answered as in a new session.
+#[test]
+fn a_memory_quota_of_one_function_leaves_the_next_one_alone() {
+    let data = image_with(false);
+    let big = [reg(BIG, Point::Before(va(BIG + 600)), ESP)];
+    let small = [reg(CALLER, Point::Before(va(0x1117)), ECX)];
+    let mut refused = 0;
+    for bytes in (1..200u64).map(|step| step * 256) {
+        let limits = CfgLimits {
+            temp_live_bytes: bytes,
+            ..CfgLimits::default()
+        };
+        let alone = answers(&data, generous(), Some(limits), &small);
+        let mut budget = Budget::new(generous());
+        let view = PeView::parse(&data, &mut budget).unwrap();
+        let mut analysis = Analysis::with_session_limits(&view, &mut budget, limits);
+        let first = analysis.values(&big).unwrap().answers;
+        if first[0].evidence() == Evidence::Incomplete(Exhaustion::Cfg(CfgResource::TempMemory)) {
+            refused += 1;
+        }
+        assert_eq!(analysis.values(&small).unwrap().answers, alone, "{bytes}");
+        assert_eq!(analysis.values(&big).unwrap().answers, first, "{bytes}");
+    }
+    assert!(refused > 0);
+}
+
+/// The same query asked again in a session gives the same answers, with a
+/// large function refused by its memory beside a small one proven.
+#[test]
+fn repeating_a_query_never_turns_a_proven_answer_incomplete() {
+    let data = image_with(false);
+    let queries = [
+        reg(CALLER, Point::Before(va(0x1117)), ECX),
+        reg(BIG, Point::Before(va(BIG + 600)), ESP),
+    ];
+    let mut mixed = 0;
+    for bytes in (1..200u64).map(|step| step * 256) {
+        let limits = CfgLimits {
+            temp_live_bytes: bytes,
+            ..CfgLimits::default()
+        };
+        let mut budget = Budget::new(generous());
+        let view = PeView::parse(&data, &mut budget).unwrap();
+        let mut analysis = Analysis::with_session_limits(&view, &mut budget, limits);
+        let first = analysis.values(&queries).unwrap().answers;
+        for _ in 0..3 {
+            assert_eq!(analysis.values(&queries).unwrap().answers, first, "{bytes}");
+        }
+        if matches!(first[0].evidence(), Evidence::Proven { .. })
+            && first[1].evidence() == Evidence::Incomplete(Exhaustion::Cfg(CfgResource::TempMemory))
+        {
+            mixed += 1;
+        }
+    }
+    assert!(mixed > 0);
+}
+
+/// The work that a query charges to the session is the sum of its phases,
+/// and every temporary byte is released, with the retained bytes held by
+/// the flows and the facts of the cache.
+#[test]
+fn the_work_and_the_memory_of_the_queries_are_charged_as_spent() {
+    let data = image_with(false);
+    let queries = mixed_queries();
+    for limits in [None, Some(session(20_000)), Some(session(60_000))] {
+        let mut budget = Budget::new(generous());
+        let view = PeView::parse(&data, &mut budget).unwrap();
+        let mut analysis = match limits {
+            Some(limits) => Analysis::with_session_limits(&view, &mut budget, limits),
+            None => Analysis::new(&view, &mut budget),
+        };
+        // open the session first, so that its work starts from a count
+        analysis.values(&queries[..1]).unwrap();
+        for round in 0..2 {
+            let before_stats = analysis.value_stats();
+            let before = analysis.session_budget().unwrap().session_work();
+            analysis.values(&queries).unwrap();
+            let after_stats = analysis.value_stats();
+            let cfg = analysis.session_budget().unwrap();
+            let phases = (after_stats.flow_work - before_stats.flow_work)
+                + (after_stats.prepare_work - before_stats.prepare_work)
+                + (after_stats.analysis_work - before_stats.analysis_work)
+                + (after_stats.point_work - before_stats.point_work);
+            assert_eq!(cfg.session_work() - before, phases, "{limits:?} {round}");
+            assert_eq!(cfg.temp_bytes(), 0);
+            assert!(cfg.accounting_consistent());
+            let cache = analysis.flow_cache().unwrap();
+            assert_eq!(
+                cfg.retained_bytes(),
+                cache.retained_bytes() + cache.fact_bytes(),
+                "{limits:?} {round}"
+            );
+        }
+    }
+}
+
+/// A solution kept with its flow answers later points of the function as
+/// the analysis does, decoding only the blocks of those points.
+#[test]
+fn a_kept_solution_answers_later_points_like_the_analysis() {
+    let data = image_with(false);
+    let queries = caller_queries();
+    let (first, later) = queries.split_at(queries.len() / 2);
+    let mut budget = Budget::new(generous());
+    let view = PeView::parse(&data, &mut budget).unwrap();
+    let mut analysis = Analysis::new(&view, &mut budget);
+    analysis.values(first).unwrap();
+    let analysed = analysis.value_stats();
+    assert_eq!(analysed.analyses, 1);
+    assert_eq!(analysed.facts_kept, 1);
+    let got = analysis.values(later).unwrap().answers;
+    let stats = analysis.value_stats();
+    assert_eq!(stats.analyses, 1);
+    assert_eq!(stats.facts_reused, 1);
+    assert!(stats.point_redecode > 0);
+    assert_eq!(got, full(&data, later));
+    // one point decodes its block alone
+    let one = [reg(CALLER, Point::Before(va(0x1117)), ECX)];
+    let before = analysis.value_stats().point_redecode;
+    assert_eq!(analysis.values(&one).unwrap().answers, full(&data, &one));
+    let spent = analysis.value_stats().point_redecode - before;
+    assert!(spent < stats.analysis_redecode, "{spent} {stats:?}");
+}
+
+/// The body that the analysis of a leaf read is the one the preparation of
+/// its callers takes, without building its flow or reading it again.
+#[test]
+fn a_body_read_by_the_analysis_of_its_function_is_not_read_again() {
+    let data = image_with(true);
+    let leaf = [reg(LEAF, Point::Before(va(LEAF)), ESP)];
+    let callers = caller_queries();
+    let mut budget = Budget::new(generous());
+    let view = PeView::parse(&data, &mut budget).unwrap();
+    let mut analysis = Analysis::new(&view, &mut budget);
+    analysis.values(&leaf).unwrap();
+    let got = analysis.values(&callers).unwrap().answers;
+    let effects = analysis.effect_stats();
+    // the bodies of the leaf and of the caller
+    assert_eq!(effects.bodies_kept, 2);
+    assert_eq!(effects.bodies_reused, 1);
+    assert_eq!(effects.bodies, 0);
+    // the caller asked alone reads the body in the preparation
+    assert_eq!(got, full(&data, &callers));
+    // the kept facts are those of `read_body`
+    let kept = *analysis.effects().kept_body(LEAF).unwrap();
+    let mut budget = Budget::new(generous());
+    let image = PeView::parse(&data, &mut budget).unwrap();
+    let exports = ExportTable::parse(&image, &mut budget).unwrap();
+    let imports = ImportTable::parse(&image, &mut budget).unwrap();
+    let classes = ClassIndex::discover(&image, &mut budget).unwrap();
+    let index = CodeIndex::build(&image, &exports, &imports, &classes, &mut budget).unwrap();
+    let limits = CfgLimits::for_budget(&budget, u64::from(image.image_size()));
+    let mut cfg = CfgBudget::new(&mut budget, limits);
+    let mut flows = FlowCache::new();
+    let flow = flows
+        .get(
+            &image,
+            &index,
+            &imports,
+            va(LEAF),
+            FlowOptions::LOCATE,
+            &mut cfg,
+        )
+        .unwrap();
+    let read = read_body(&mut cfg, &image, flow).unwrap().unwrap();
+    assert_eq!(kept, read);
+    // the leaf destroys EBX
+    assert!(matches!(
+        value(&at(&got, Point::After(va(0x1109)), EBX)),
+        Value::Top(_)
+    ));
+}
+
+/// Two images with the same RVAs and leaves that remove different counts.
+/// Each session answers with the effects of its own image, whatever the
+/// other one asked before, and a cache of effects refuses the flows of the
+/// other image.
+#[test]
+fn images_with_the_same_rvas_never_share_effects_or_facts() {
+    let first = image_with(false);
+    let second = image_with(true);
+    let queries = caller_queries();
+    let alone = [full(&first, &queries), full(&second, &queries)];
+    assert_ne!(alone[0], alone[1]);
+    let mut first_budget = Budget::new(generous());
+    let mut second_budget = Budget::new(generous());
+    let first_view = PeView::parse(&first, &mut first_budget).unwrap();
+    let second_view = PeView::parse(&second, &mut second_budget).unwrap();
+    let mut sessions = [
+        Analysis::new(&first_view, &mut first_budget),
+        Analysis::new(&second_view, &mut second_budget),
+    ];
+    for round in 0..2 {
+        for (at, analysis) in sessions.iter_mut().enumerate() {
+            let got = analysis.values(&queries).unwrap().answers;
+            assert_eq!(got, alone[at], "{round} {at}");
+        }
+    }
+    assert_eq!(
+        value(&at(&alone[0], Point::After(va(0x1109)), EBX)),
+        Value::Entry { reg: EBX, delta: 0 }
+    );
+    assert!(matches!(
+        value(&at(&alone[1], Point::After(va(0x1109)), EBX)),
+        Value::Top(_)
+    ));
+    // The effects of one session refuse a flow of the other image.
+    let mut budget = Budget::new(generous());
+    let image = PeView::parse(&second, &mut budget).unwrap();
+    let exports = ExportTable::parse(&image, &mut budget).unwrap();
+    let imports = ImportTable::parse(&image, &mut budget).unwrap();
+    let classes = ClassIndex::discover(&image, &mut budget).unwrap();
+    let index = CodeIndex::build(&image, &exports, &imports, &classes, &mut budget).unwrap();
+    let limits = CfgLimits::for_budget(&budget, u64::from(image.image_size()));
+    let mut cfg = CfgBudget::new(&mut budget, limits);
+    let flow = cfg
+        .build_flow(
+            &image,
+            &index,
+            &imports,
+            va(CALLER),
+            FlowOptions::LOCATE,
+            bpl_xref::cfg::BuildKind::InitialDecode,
+        )
+        .unwrap();
+    let effects = sessions[0].effects();
+    assert!(effects.effect_of(&flow, &flow.calls[0]).is_err());
+    let options = DataflowOptions {
+        diagnostics: false,
+        order: VisitOrder::ReversePostorder,
+    };
+    assert!(effects.analyse(&mut cfg, &image, &flow, options).is_err());
+}
+
+/// Batches of `VALUE_BATCH` distinct queries, with the first refusal of a
+/// quota of the session ending the batches after its own.
+#[test]
+fn a_quota_of_the_session_ends_the_later_batches() {
+    let data = image_with(false);
+    // more than two batches of distinct points of the large leaf
+    let queries: Vec<ValueQuery> = (0..3 * VALUE_BATCH as u32)
+        .map(|at| reg(BIG, Point::Before(va(BIG + at)), ESP))
+        .chain(caller_queries())
+        .collect();
+    let mut stopped = 0;
+    for work in sweep() {
+        let mut budget = Budget::new(generous());
+        let view = PeView::parse(&data, &mut budget).unwrap();
+        let mut analysis = Analysis::with_session_limits(&view, &mut budget, session(work));
+        let values = analysis.values(&queries).unwrap();
+        let Some((first, cause)) = values.first_refusal else {
+            continue;
+        };
+        if !matches!(cause, Exhaustion::Cfg(CfgResource::SessionWork)) {
+            continue;
+        }
+        stopped += 1;
+        let mut sorted = queries.clone();
+        sorted.sort();
+        let at = sorted.iter().position(|query| *query == first).unwrap();
+        let end = (at / VALUE_BATCH + 1) * VALUE_BATCH;
+        for query in &sorted[end.min(sorted.len())..] {
+            let answer = values.answers[queries.iter().position(|q| q == query).unwrap()];
+            assert_eq!(answer.evidence(), Evidence::Incomplete(cause), "{work}");
+        }
+    }
+    assert!(stopped > 0);
+}
+
+/// A function whose queries span several batches is analysed once, and its
+/// answers are those of the same queries asked apart.
+#[test]
+fn a_function_over_several_batches_is_analysed_once() {
+    let data = image_with(false);
+    let queries: Vec<ValueQuery> = (0..1201)
+        .flat_map(|at| {
+            [
+                reg(BIG, Point::Before(va(BIG + at)), ESP),
+                reg(BIG, Point::After(va(BIG + at)), EAX),
+            ]
+        })
+        .collect();
+    assert!(queries.len() > 4 * VALUE_BATCH);
+    let mut budget = Budget::new(generous());
+    let view = PeView::parse(&data, &mut budget).unwrap();
+    let mut analysis = Analysis::new(&view, &mut budget);
+    let got = analysis.values(&queries).unwrap().answers;
+    let stats = analysis.value_stats();
+    assert_eq!(stats.analyses, 1);
+    assert_eq!(stats.facts_reused, 0);
+    assert!(stats.batches > 4);
+    for (n, chunk) in queries.chunks(97).enumerate() {
+        let at = n * 97;
+        assert_eq!(full(&data, chunk), got[at..at + chunk.len()]);
+    }
+}
+
+/// A kept solution leaves the cache with its flow, so a function whose flow
+/// was evicted is analysed again, with the same answers.
+#[test]
+fn a_kept_solution_leaves_with_its_flow() {
+    let data = image_with(false);
+    let one = [reg(CALLER, Point::Before(va(0x1117)), ECX)];
+    let mut budget = Budget::new(generous());
+    let view = PeView::parse(&data, &mut budget).unwrap();
+    let mut analysis = Analysis::with_session_limits(&view, &mut budget, session(1 << 32));
+    let first = analysis.values(&one).unwrap().answers;
+    assert_eq!(analysis.values(&one).unwrap().answers, first);
+    assert_eq!(analysis.value_stats().analyses, 1);
+    assert_eq!(analysis.value_stats().facts_reused, 1);
+    // more functions than the cache holds, each a tail of the large leaf
+    let others: Vec<ValueQuery> = (0..40)
+        .map(|at| reg(BIG + 10 * at, Point::Before(va(BIG + 10 * at)), ESP))
+        .collect();
+    analysis.values(&others).unwrap();
+    let evicted = analysis.flow_cache().unwrap().stats.facts_evicted;
+    assert!(evicted > 0);
+    assert_eq!(analysis.values(&one).unwrap().answers, first);
+    let stats = analysis.value_stats();
+    assert_eq!(stats.analyses, 42);
+    assert_eq!(stats.facts_reused, 1);
+}
+
+/// After a cumulative quota stopped a query, the session keeps no refusal of
+/// the functions after it, which give their own cause. Only the functions
+/// refused up to the stop are kept, and a repeated query repeats them.
+#[test]
+fn a_query_stopped_by_a_spent_quota_keeps_no_more_refusals() {
+    let data = image_with(false);
+    let functions = [CALLER, LEAF, WEAK, BIG, BIG_CALLER, LOOP, UNBALANCED];
+    let queries: Vec<ValueQuery> = functions
+        .iter()
+        .map(|&function| reg(function, Point::Before(va(function)), ESP))
+        .collect();
+    assert!(queries.len() <= VALUE_BATCH);
+    let mut sorted = queries.clone();
+    sorted.sort();
+    let mut stopped = 0;
+    for work in sweep() {
+        let mut budget = Budget::new(generous());
+        let view = PeView::parse(&data, &mut budget).unwrap();
+        let mut analysis = Analysis::with_session_limits(&view, &mut budget, session(work));
+        let first = analysis.values(&sorted).unwrap().answers;
+        let cause = |answer: &ValueAnswer| match answer.evidence() {
+            Evidence::Incomplete(cause) => Some(cause),
+            _ => None,
+        };
+        let Some(stop) = first
+            .iter()
+            .position(|answer| cause(answer).is_some_and(Exhaustion::spent))
+        else {
+            continue;
+        };
+        stopped += 1;
+        let kept = first[..=stop]
+            .iter()
+            .filter(|answer| cause(answer).is_some())
+            .count();
+        assert_eq!(analysis.value_stats().refusals_kept, kept as u64, "{work}");
+        // Functions after the stop give the quota that refused them.
+        for answer in &first[stop + 1..] {
+            if let Some(cause) = cause(answer) {
+                assert!(cause.spent(), "{work} {cause:?}");
+            }
+        }
+        let again = analysis.values(&sorted).unwrap().answers;
+        for (n, (before, after)) in first.iter().zip(&again).enumerate() {
+            if n <= stop && cause(before).is_some() {
+                assert_eq!(before, after, "{work}");
+            }
+        }
+    }
+    assert!(stopped > 0);
+}
+
+/// A call whose body the temporary memory refused leaves that caller
+/// `Incomplete`, and the callers of other targets as in a session of their
+/// own, in either order. The preparation is not stopped, and asking again
+/// prepares nothing.
+#[test]
+fn a_callee_refused_by_the_temporary_memory_leaves_other_callers_alone() {
+    let data = image_with(false);
+    let big = [reg(BIG_CALLER, Point::After(va(BIG_CALLER + 1)), ESP)];
+    let small = [reg(CALLER, Point::Before(va(0x1117)), ECX)];
+    let temp = Evidence::Incomplete(Exhaustion::Cfg(CfgResource::TempMemory));
+    let mut seen = [0; 2];
+    for bytes in (1..200u64).map(|step| step * 256) {
+        let limits = CfgLimits {
+            temp_live_bytes: bytes,
+            ..CfgLimits::default()
+        };
+        let big_alone = answers(&data, generous(), Some(limits), &big);
+        let small_alone = answers(&data, generous(), Some(limits), &small);
+        if big_alone[0].evidence() != temp
+            || !matches!(small_alone[0].evidence(), Evidence::Proven { .. })
+        {
+            continue;
+        }
+        for (n, order) in [[&big[..], &small[..]], [&small[..], &big[..]]]
+            .iter()
+            .enumerate()
+        {
+            let mut budget = Budget::new(generous());
+            let view = PeView::parse(&data, &mut budget).unwrap();
+            let mut analysis = Analysis::with_session_limits(&view, &mut budget, limits);
+            for queries in order {
+                let alone = if queries[0] == big[0] {
+                    &big_alone
+                } else {
+                    &small_alone
+                };
+                assert_eq!(
+                    &analysis.values(queries).unwrap().answers,
+                    alone,
+                    "{bytes} {n}"
+                );
+            }
+            assert_eq!(analysis.effects().refused(), None, "{bytes} {n}");
+            let effects = analysis.effect_stats();
+            let prepare = analysis.value_stats().prepare_work;
+            for queries in order.iter().chain(order) {
+                let alone = if queries[0] == big[0] {
+                    &big_alone
+                } else {
+                    &small_alone
+                };
+                assert_eq!(
+                    &analysis.values(queries).unwrap().answers,
+                    alone,
+                    "{bytes} {n}"
+                );
+            }
+            // the refused callee is not prepared again
+            assert_eq!(analysis.effect_stats(), effects, "{bytes} {n}");
+            assert_eq!(analysis.value_stats().prepare_work, prepare, "{bytes} {n}");
+            seen[n] += 1;
+        }
+    }
+    assert!(seen.iter().all(|&count| count > 0), "{seen:?}");
+}
