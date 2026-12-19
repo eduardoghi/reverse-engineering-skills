@@ -2004,9 +2004,8 @@ fn a_register_the_body_never_writes_is_kept_under_the_hypotheses_of_its_calls() 
     );
 }
 
-// A table row that measured a register destroyed wins over a proof of the body, a proof with no
-// hypothesis wins over a row that measured it kept, and that row wins over a proof under the
-// convention.
+// A table row that measured a register destroyed wins over a proof of the body, and a row that
+// measured it kept wins over any proof of the body, as the table comes first among the sources.
 #[test]
 fn a_proof_of_the_body_takes_its_place_among_the_sources() {
     let row = |kept: u8, unrestored: u8| rtl_table::RtlRow {
@@ -2025,6 +2024,8 @@ fn a_proof_of_the_body_takes_its_place_among_the_sources() {
     let (fields, _) = combine(Some(&row(0, 1)), Some(&body(ebx, none)), None);
     assert_eq!(fields.preserved[0].value, None);
     let (fields, _) = combine(Some(&row(1, 0)), Some(&body(ebx, none)), None);
+    assert_eq!(fields.preserved[0].value, Some(Preservation::Measured));
+    let (fields, _) = combine(Some(&row(0, 0)), Some(&body(ebx, none)), None);
     assert_eq!(fields.preserved[0].value, Some(Preservation::BodyProven));
     let (fields, _) = combine(Some(&row(1, 0)), Some(&body(none, ebx)), None);
     assert_eq!(fields.preserved[0].value, Some(Preservation::Measured));
@@ -2124,4 +2125,100 @@ fn saved_mask() -> GprMask {
         mask.insert(register);
     }
     mask
+}
+
+/// Effects that give every try/finally frame the evidence of H-EBP-HANDLER,
+/// or none, with the conservative effect for each call.
+struct HandlerEbp(bool);
+
+impl dataflow::CallEffects for HandlerEbp {
+    fn effect(&self, _site: &bpl_xref::cfg::CallRef) -> dataflow::CallSummary {
+        ConservativeEffects::SUMMARY
+    }
+
+    fn handler_ebp(
+        &self,
+        _flow: &bpl_xref::cfg::Flow,
+        _frame: &bpl_xref::cfg::ExceptionFrame,
+    ) -> bool {
+        self.0
+    }
+}
+
+/// The finally body of a try/finally receives the frame pointer that the
+/// frame saved only under the evidence of H-EBP-HANDLER, and then lists the
+/// hypothesis. Without it EBP is any value there.
+#[test]
+fn a_finally_body_keeps_the_frame_pointer_only_under_its_hypothesis() {
+    use exception_images::{Code, Mode, Rtl, image};
+    const FRAME: u32 = 0x1200;
+    const HANDLER: u32 = 0x1226;
+    let mut code = Code::new(Mode::Signature);
+    code.at(FRAME, &[0x55, 0x8b, 0xec]);
+    let pc = code.open(FRAME + 3);
+    let pc = code.at(pc, &[0x90; 4]);
+    let push = code.close(pc);
+    let body = push + 5;
+    let terminal = code.at(body, &[0xb0, 0xb8, 0x90]);
+    assert_eq!(terminal + 1, HANDLER);
+    code.at(terminal, &[0xc3]);
+    code.stub(HANDLER, Rtl::HandleFinally);
+    let cont = code.short(HANDLER + 5, 0xeb, body);
+    code.push(push, cont);
+    code.at(cont, &[0x5d, 0xc3]);
+    code.set_handler(FRAME + 3, HANDLER);
+    let data = image(&code, None);
+    let mut budget = Budget::default();
+    let image = PeView::parse(&data, &mut budget).unwrap();
+    let exports = ExportTable::parse(&image, &mut budget).unwrap();
+    let imports = ImportTable::parse(&image, &mut budget).unwrap();
+    let classes = ClassIndex::discover(&image, &mut budget).unwrap();
+    let index = CodeIndex::build(&image, &exports, &imports, &classes, &mut budget).unwrap();
+    let session = CfgLimits::for_budget(&budget, u64::from(image.image_size()));
+    let mut cfg = CfgBudget::new(&mut budget, session);
+    let mut flows = FlowCache::new();
+    let flow = flows
+        .get(
+            &image,
+            &index,
+            &imports,
+            va(FRAME),
+            FlowOptions::LOCATE,
+            &mut cfg,
+        )
+        .unwrap();
+    assert!(
+        flow.exception_frames
+            .iter()
+            .any(|frame| frame.body_rva == body),
+        "{:?}",
+        flow.exception_frames
+    );
+    let at = flow.block_starts().binary_search(&body).unwrap();
+    let options = DataflowOptions {
+        diagnostics: false,
+        order: VisitOrder::ReversePostorder,
+    };
+    for evidence in [false, true] {
+        let result =
+            dataflow::analyse(&mut cfg, &image, flow, &HandlerEbp(evidence), options).unwrap();
+        let DataflowResult::Exact(solution) = result else {
+            panic!("{result:?}");
+        };
+        let ebp = solution.entry_view(at).unwrap().reg(EBP);
+        if evidence {
+            assert_eq!(
+                ebp.kind(),
+                Kind::Entry {
+                    reg: ESP,
+                    delta: -4
+                }
+            );
+            assert!(ebp.hypotheses().contains(Hypothesis::EbpHandler));
+            assert!(solution.hypotheses().contains(Hypothesis::EbpHandler));
+        } else {
+            assert_eq!(ebp.kind(), Kind::TopF);
+            assert!(!solution.hypotheses().contains(Hypothesis::EbpHandler));
+        }
+    }
 }

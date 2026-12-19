@@ -23,10 +23,12 @@
 //!   cannot give its entry value back (`body::BodyFacts::unrestored`) is destroyed. Otherwise a
 //!   table row that measured it kept gives `Preservation::Measured`, unless the body and the
 //!   row disagree on the stack or the returns of the body disagree, which shows the flow in the
-//!   image is not the measured one. Between those, a register the body proves kept with no
-//!   hypothesis (`body::BodyFacts::kept`) gives `Preservation::BodyProven`, before the row, and
-//!   one it proves kept under the convention for its calls (`kept_under_abi`) gives
-//!   `Preservation::BodyProvenUnderAbi`, after the row. The rest is `Assumed`.
+//!   image is not the measured one. The row comes first, as the table does among the sources
+//!   of the plan. Then a register the body proves kept with no hypothesis
+//!   (`body::BodyFacts::kept`) gives `Preservation::BodyProven`, and one it proves kept under
+//!   the convention for its calls (`kept_under_abi`) gives `Preservation::BodyProvenUnderAbi`.
+//!   The rest is `Assumed`. [`EffectStats`] counts the registers a row measured kept that the
+//!   body also proves kept, those it does not prove, and those where the two disagree.
 //! - result. Always EAX. No source states that a routine has no result.
 //!
 //! The work of a callee (its flow, the reading of its body, its name, the bytes of a table row)
@@ -443,10 +445,10 @@ pub fn combine(
             if clobber_source == EffectEvidence::AbiAssumed {
                 clobber_source = TABLE;
             }
-        } else if body_kept & bit != 0 {
-            *field = Sourced::new(Some(Preservation::BodyProven), EffectEvidence::BodyProven);
         } else if kept & bit != 0 {
             *field = Sourced::new(Some(Preservation::Measured), TABLE);
+        } else if body_kept & bit != 0 {
+            *field = Sourced::new(Some(Preservation::BodyProven), EffectEvidence::BodyProven);
         } else if body_under_abi & bit != 0 {
             *field = Sourced::new(
                 Some(Preservation::BodyProvenUnderAbi),
@@ -503,6 +505,14 @@ pub struct EffectStats {
     /// Local targets whose body a quota of one flow or of the live memory refused, each kept
     /// with its quota.
     pub bodies_refused: u64,
+    /// Registers that an applied row measured kept and the body proves kept, with no
+    /// hypothesis or under the convention.
+    pub measured_body_proven: u64,
+    /// Registers that an applied row measured kept and the body does not prove kept.
+    pub measured_body_unproven: u64,
+    /// Registers where an applied row and the body disagree, one kept and the other written
+    /// without restoring it.
+    pub measured_body_disagree: u64,
 }
 
 impl EffectCache {
@@ -922,6 +932,15 @@ impl EffectCache {
             _ => None,
         };
         let (fields, conflicts) = combine(table, facts.as_ref(), name_stack(effect.name));
+        if let (Some(row), Some(facts)) = (table, facts.as_ref()) {
+            let proven = saved_bits(facts.kept) | saved_bits(facts.kept_under_abi);
+            let unrestored = saved_bits(facts.unrestored);
+            self.stats.measured_body_proven += u64::from((row.kept & proven).count_ones());
+            self.stats.measured_body_unproven +=
+                u64::from((row.kept & !proven & !unrestored).count_ones());
+            self.stats.measured_body_disagree +=
+                u64::from(((row.kept & unrestored) | (row.unrestored & proven)).count_ones());
+        }
         // a body refused by a quota leaves the default, and the name and the row stay in
         // `name`, `table` and `conflicts` as what they said
         effect.fields = if effect.refusal().is_some() {

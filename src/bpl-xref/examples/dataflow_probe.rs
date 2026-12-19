@@ -396,7 +396,8 @@ fn main() {
          \"construction_work\":{},\"effects\":\"{}\",\"effect_targets\":{},\
          \"effect_flows\":{},\"effects_session_work\":{},\"effects_redecode\":{},\
          \"effects_construction\":{},\"effects_parent_work\":{effects_parent_work},\
-         \"effects_refused\":{effects_refused},\"preservation\":{{\"measured\":{},         \"body-proven\":{},\"body-under-abi\":{},\"assumed\":{},\"destroyed\":{}}}}}",
+         \"effects_refused\":{effects_refused},\"preservation\":{{\"measured\":{},         \"body-proven\":{},\"body-under-abi\":{},\"assumed\":{},\"destroyed\":{}}},\
+         \"measured_body\":{{\"proven\":{},\"unproven\":{},\"disagree\":{}}}}}",
         starts.len(),
         classes.join(","),
         hypotheses[0],
@@ -424,5 +425,8 @@ fn main() {
         preservation[2],
         preservation[3],
         preservation[4],
+        prepared.measured_body_proven,
+        prepared.measured_body_unproven,
+        prepared.measured_body_disagree,
     );
 }

@@ -424,10 +424,12 @@ and may not return.
   from the table carries `RtlMeasured`, from the name `AbiAssumed`, from the body nothing.
   `Returns` is never given, and the result is always EAX, since no source shows a routine
   without one. A register destroyed by the body or by the table stays destroyed. Otherwise
-  a proof of the body with no hypothesis gives `BodyProven`, the table gives `Measured`
-  unless the body disagrees with it on the stack or its returns disagree, a proof under the
-  convention gives `BodyProvenUnderAbi`, and the rest stays `Assumed`. The count the body removes also settles the
-  reading of Self of a member whose first parameter is a metaclass (`abi::settle_self`).
+  the table gives `Measured`, first among the sources, unless the body disagrees with it on
+  the stack or its returns disagree. Then a proof of the body with no hypothesis gives
+  `BodyProven`, a proof under the convention gives `BodyProvenUnderAbi`, and the rest stays
+  `Assumed`. So `BodyProven` appears only where no row applies. The count the body removes
+  also settles the reading of Self of a member whose first parameter is a metaclass
+  (`abi::settle_self`).
 
 `EffectCache::prepare` does the work of the callees before the dataflow asks, since
 `CallEffects::effect` takes no budget. A cache belongs to the image of its first
@@ -1634,7 +1636,10 @@ frame address that no position follows, the values that rest on the
 convention and the losses of the abstraction at loop heads
 (`dataflow::Census`), and checks the fixed point against other visit orders
 and less precise inputs with `dataflow::audit`, whose work is charged to the
-session like the analysis but without the ceilings of the flow. A solution of a degraded flow is a
+session like the analysis but without the ceilings of the flow. With the effects of `abi` it
+also counts the preservation of every call of an exact flow and, for the registers that a row
+of the table measured kept, whether the body proves them kept too (`EffectStats`). A solution
+of a degraded flow is a
 diagnostic, and it and its views say so (`Solution::is_exact`,
 `StateView::is_fact`).
 
