@@ -72,7 +72,7 @@ pub(crate) fn census(
             continue;
         }
         let mut cx = Cx {
-            summaries: &program.summaries,
+            summaries: &solution.summaries,
             keys,
             arena: Arena::Reading(solution.sets()),
         };

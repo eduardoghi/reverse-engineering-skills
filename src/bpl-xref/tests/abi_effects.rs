@@ -1891,3 +1891,60 @@ fn a_row_that_applies_over_a_refused_body_gives_the_default() {
     };
     assert!(refused_body_gives_the_default(&data, CALLER + 11, said));
 }
+
+/// The census of the dataflow of the caller with the effects of the cache.
+fn census_of_caller(data: &[u8]) -> dataflow::Census {
+    let mut budget = Budget::default();
+    let image = PeView::parse(data, &mut budget).unwrap();
+    let exports = ExportTable::parse(&image, &mut budget).unwrap();
+    let imports = ImportTable::parse(&image, &mut budget).unwrap();
+    let classes = ClassIndex::discover(&image, &mut budget).unwrap();
+    let index = CodeIndex::build(&image, &exports, &imports, &classes, &mut budget).unwrap();
+    let session = CfgLimits::for_budget(&budget, u64::from(image.image_size()));
+    let mut cfg = CfgBudget::new(&mut budget, session);
+    let mut flows = FlowCache::new();
+    let flow = flows
+        .get(
+            &image,
+            &index,
+            &imports,
+            va(CALLER),
+            FlowOptions::LOCATE,
+            &mut cfg,
+        )
+        .unwrap();
+    let mut cache = EffectCache::new();
+    let mut prepare_flows = FlowCache::new();
+    cache
+        .prepare(
+            &image,
+            &index,
+            &imports,
+            &mut prepare_flows,
+            &mut cfg,
+            &flow.calls,
+        )
+        .unwrap();
+    let options = DataflowOptions {
+        diagnostics: false,
+        order: VisitOrder::ReversePostorder,
+    };
+    let (result, census) = cache
+        .analyse_census(&mut cfg, &image, flow, options)
+        .unwrap();
+    assert!(matches!(result, DataflowResult::Exact(_)), "{result:?}");
+    census.expect("the census of an exact flow")
+}
+
+// The census replays the blocks with the effects of the calls the solution used, so ESP after a
+// call whose body proves its count stays a known frame address.
+#[test]
+fn the_census_replays_the_calls_with_their_effects() {
+    let mut pe = Pe::new();
+    pe.code(CALLEE, &[0xc3]);
+    caller(&mut pe, &[CALLEE]);
+    let census = census_of_caller(&pe.build());
+    assert_eq!(census.points, 2);
+    assert_eq!(census.esp_unknown, 0);
+    assert_eq!(census.escaped, 0);
+}
