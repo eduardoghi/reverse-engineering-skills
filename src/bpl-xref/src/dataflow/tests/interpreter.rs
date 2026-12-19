@@ -334,6 +334,10 @@ fn random_sample(random: &mut Random) -> Sample {
             let bytes = instruction(random);
             if bytes[0] == 0xe8 {
                 summaries.push(summary(random));
+                // Often only the stack gives the callee a frame address.
+                if random.coin(2) {
+                    block.extend([vec![0x31, 0xc0], vec![0x31, 0xc9], vec![0x31, 0xd2]]);
+                }
             }
             block.push(bytes);
         }
@@ -354,13 +358,15 @@ const ARGS: u32 = 64;
 /// use, which start with any value.
 const STACK: u32 = 0x4000;
 
-/// A byte of memory, its value, whether the value is a frame address and
-/// whether it was written at a frame address.
+/// A byte of memory, its value, whether the value is a frame address,
+/// whether it was written at a frame address and whether the function wrote
+/// it (not a callee, nor the memory it started with).
 #[derive(Clone, Copy)]
 struct Byte {
     value: u8,
     frame: bool,
     in_frame: bool,
+    own: bool,
 }
 
 /// A concrete machine. `frame[r]` tells whether register `r` holds a value
@@ -377,6 +383,9 @@ struct Machine {
     initial: HashMap<u32, u8>,
     xmm: (u32, bool),
     crossed: bool,
+    /// Whether a callee writes, so the bytes it writes are not the
+    /// function's own.
+    in_callee: bool,
 }
 
 /// Field of a register as iced names it, `(index, mask, shift)`.
@@ -419,6 +428,7 @@ impl Machine {
                         value: part,
                         frame: false,
                         in_frame: true,
+                        own: false,
                     },
                 );
                 initial.insert(esp + 4 * at + byte as u32, part);
@@ -432,6 +442,7 @@ impl Machine {
             initial,
             xmm: (random.imm32(), random.coin(2)),
             crossed: false,
+            in_callee: false,
         }
     }
 
@@ -473,6 +484,7 @@ impl Machine {
             value: random.next() as u8,
             frame: stack && random.coin(3),
             in_frame: stack,
+            own: false,
         };
         self.memory.insert(address, byte);
         self.initial.insert(address, byte.value);
@@ -500,6 +512,7 @@ impl Machine {
                     value: (value >> (8 * at)) as u8,
                     frame,
                     in_frame,
+                    own: !self.in_callee,
                 },
             );
         }
@@ -858,6 +871,20 @@ impl Machine {
         for at in 0..pops {
             given |= self.read(esp.wrapping_add(at), 1, random).1;
         }
+        // A callee that removes no bytes, or an unknown amount, has no
+        // bound by the convention on what it reads above ESP. Under it, it
+        // reads what the function wrote there and the incoming arguments.
+        if !matches!(summary.stack, StackDelta::CalleePops(bytes) if bytes > 0) {
+            let start = esp.wrapping_add(pops);
+            let end = self.entry_esp().wrapping_add(ARGS);
+            let span = end.wrapping_sub(start);
+            if span <= STACK + ARGS {
+                given |= self.memory.iter().any(|(&at, byte)| {
+                    at.wrapping_sub(start) < span && byte.frame && (byte.own || !self.below(at))
+                });
+            }
+        }
+        self.in_callee = true;
         let leak = |random: &mut Random| (given || abi) && random.coin(2);
         // The return address, the frame of the callee below it and its
         // arguments.
@@ -900,6 +927,7 @@ impl Machine {
             let value = random.imm32();
             self.write(at, 4, value, false, true);
         }
+        self.in_callee = false;
         if summary.flow != CallFlow::Returns {
             if random.coin(8) {
                 return false;

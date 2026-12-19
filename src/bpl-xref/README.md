@@ -1603,11 +1603,13 @@ first fixed point without them and then solved with them, when there are
 any. A store through a frame address replaces the position it covers or
 makes the positions it may reach unknown. A frame address stored where no
 position follows it, given to a callee or left in arguments that the
-positions do not cover makes the frame escape, after which a store through
-an unknown pointer may reach any position and a load from memory may give a
-frame address. Before an escape a store through a pointer that is not a
-frame address keeps the locals, and keeps the incoming arguments under
-`NoAlias`. Positions left below ESP become unknown, and an exception handler
+positions do not cover makes the frame escape. A callee receives the
+arguments it removes, and one that removes none or an unknown amount, whose
+arguments the convention does not bound, receives every position above ESP.
+After an escape a store through an unknown pointer may reach any position
+and a load from memory may give a frame address. Before an escape a store
+through a pointer that is not a frame address keeps the locals, and keeps
+the incoming arguments under `NoAlias`. Positions left below ESP become unknown, and an exception handler
 starts with every register and position `TopF` and the escape on.
 
 Each value lists the hypotheses it used, from the `CallEffects` of each call

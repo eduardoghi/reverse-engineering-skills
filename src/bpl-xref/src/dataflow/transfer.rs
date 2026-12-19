@@ -1218,16 +1218,22 @@ fn shift(state: &mut State, op: ShiftOp, dst: View, count: Src, site: u32, cx: &
 /// The callee receives EAX, ECX, EDX, the arguments it removes and whatever
 /// escaped. A callee that removes an unknown amount removes the pushed
 /// arguments up to the entry stack pointer, or, called with ESP at or above
-/// it, any of the incoming arguments. When what it receives may hold a frame
-/// address, the callee may keep it, return it or store it, so the escape
-/// turns on, every position becomes unknown and the destroyed registers
-/// `TopF`. Otherwise, under H-ABI, the results are `Origin(site,
-/// CallResult)` and the other destroyed registers `Top`, and the positions
-/// above the arguments keep their values. The positions below ESP (the frame
-/// of the callee and the return address) and the arguments it removes
-/// become `TopF`, since the callee may leave its own frame addresses there.
-/// For the same reason the escape turns on when the arguments it removes
-/// may reach the incoming ones, or ESP is an unknown frame address.
+/// it, any of the incoming arguments. Only a callee that removes some bytes
+/// bounds by the convention what it reads. One that removes none, or an
+/// unknown amount, may also read every position above ESP, the incoming
+/// arguments included, since the caller removes its arguments. Under H-ABI
+/// it reads there only what the function wrote, and a frame address that
+/// the function wrote where no position follows it already made the frame
+/// escape, so there the bytes no position covers do not count. When what
+/// it receives may hold a frame address, the callee may keep it, return it
+/// or store it, so the escape turns on, every position becomes unknown and
+/// the destroyed registers `TopF`. Otherwise, under H-ABI, the results are
+/// `Origin(site, CallResult)` and the other destroyed registers `Top`, and
+/// the positions above the arguments keep their values. The positions below
+/// ESP (the frame of the callee and the return address) and the arguments it
+/// removes become `TopF`, since the callee may leave its own frame addresses
+/// there. For the same reason the escape turns on when the arguments it
+/// removes may reach the incoming ones, or ESP is an unknown frame address.
 pub(crate) fn call(state: &mut State, summary: &CallSummary, site: u32, cx: &mut Cx<'_>) {
     let keys = cx.keys;
     let esp = state.reg(ESP);
@@ -1252,6 +1258,11 @@ pub(crate) fn call(state: &mut State, summary: &CallSummary, site: u32, cx: &mut
             (Some(at), Some(end)) => !covered(keys, at, end),
             _ => esp.may_be_frame(),
         };
+    // The end of what the callee may read.
+    let reach = match summary.stack {
+        StackDelta::CalleePops(bytes) if bytes > 0 => end,
+        _ => end.map(|_| i32::MAX),
+    };
     // Where the arguments are depends on ESP.
     let mut received = state.memory.union(esp.hypotheses());
     for reg in [EAX, ECX, EDX] {
@@ -1260,8 +1271,8 @@ pub(crate) fn call(state: &mut State, summary: &CallSummary, site: u32, cx: &mut
         received = received.union(value.hypotheses());
     }
     for (index, &key) in keys.iter().enumerate() {
-        let passed = match (offset, end) {
-            (Some(at), Some(end)) => key >= at && key < end,
+        let passed = match (offset, reach) {
+            (Some(at), Some(reach)) => key >= at && key < reach,
             _ => true,
         };
         if passed {

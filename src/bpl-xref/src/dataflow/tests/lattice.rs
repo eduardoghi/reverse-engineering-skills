@@ -480,6 +480,67 @@ fn joins_give_one_form_whatever_the_order() {
     }
 }
 
+/// A frame address pushed as the only argument reaches the callee whatever
+/// it removes. One that removes 4 bytes receives it as its argument; one
+/// that removes none (the caller removes the arguments) or an unknown
+/// amount may read it too. So the escape turns on, and a store through a
+/// pointer that memory gives later may change the position.
+#[test]
+fn a_frame_address_pushed_as_an_argument_reaches_the_callee() {
+    let keys = [-12, -8, -4];
+    let callee = |stack| CallSummary {
+        clobbers: GprMask(0b1101),
+        result: GprMask(0b0001),
+        preserved: [
+            (domain::EBX, Preservation::BodyProven),
+            (domain::ESI, Preservation::BodyProven),
+            (domain::EDI, Preservation::BodyProven),
+            (EBP, Preservation::BodyProven),
+        ],
+        stack,
+        flow: CallFlow::Returns,
+        stack_hypotheses: HypothesisSet::EMPTY,
+    };
+    for (stack, caller_pops) in [
+        (StackDelta::CalleePops(0), true),
+        (StackDelta::CalleePops(4), false),
+        (StackDelta::Unknown, false),
+    ] {
+        let summaries = [callee(stack)];
+        let mut out = state(&[(ESP, Value::entry(ESP, -8))]);
+        let before: [&[u8]; 4] = [
+            &[0xc7, 0x44, 0x24, 0x04, 5, 0, 0, 0], // mov dword [esp+4], 5
+            &[0x8d, 0x44, 0x24, 0x04],             // lea eax, [esp+4]
+            &[0x50],                               // push eax
+            &[0x31, 0xc0],                         // xor eax, eax
+        ];
+        for bytes in before {
+            transfer::apply_test(&mut out, &op(bytes), 0x1000, &summaries, &keys);
+        }
+        assert_eq!(out.slot(2, &keys), Value::constant(5));
+        assert!(!out.escaped());
+        transfer::apply_test(
+            &mut out,
+            &Op::Call { summary: 0 },
+            0x1000,
+            &summaries,
+            &keys,
+        );
+        assert!(out.escaped(), "{stack:?}");
+        let mut after: Vec<&[u8]> = Vec::new();
+        if caller_pops {
+            after.push(&[0x83, 0xc4, 0x04]); // add esp, 4
+        }
+        after.push(&[0x8b, 0x15, 0x00, 0x20, 0x40, 0x00]); // mov edx, [0x402000]
+        after.push(&[0xc7, 0x02, 9, 0, 0, 0]); // mov dword [edx], 9
+        for bytes in after {
+            transfer::apply_test(&mut out, &op(bytes), 0x1000, &summaries, &keys);
+        }
+        assert!(out.reg(EDX).may_be_frame(), "{stack:?}");
+        assert_eq!(out.slot(2, &keys).kind(), Kind::TopF, "{stack:?}");
+    }
+}
+
 fn state(values: &[(u8, Value)]) -> State {
     let mut state = State::entry();
     for &(reg, value) in values {
