@@ -155,13 +155,16 @@ fn main() {
             "class,detail,instr,blocks,edges,steps,visits,max_visits,joins,work,decode_work,\
              state_bytes,audit_steps,audit_max_visits,order_div,mono_checks,mono_viol,\
              idempotent,hypotheses,frame_orphans,traps,unreached,calls,esp_before_call,\
-             esp_after_call,unknown_returns,unknown_entries,start"
+             esp_after_call,unknown_returns,unknown_entries,p1_steps,p1_visits,\
+             p1_max_visits,p1_joins,p1_work,key_work,found_keys,keys,loop_heads,sets,\
+             peak_bytes,points,esp_unknown,esp_any,escaped,frame_accesses,outside_keys,\
+             values,abi_values,alpha_losses,finally_frames,start"
         )
         .unwrap();
     }
     let starts: Vec<Va> = index.starts().iter().map(|start| start.va).collect();
     let mut classes: BTreeMap<String, u64> = BTreeMap::new();
-    let mut hypotheses = [0u64; 4];
+    let mut hypotheses = [0u64; 6];
     let mut needs_return = 0u64;
     let mut flows = 0u64;
     let mut failed = 0u64;
@@ -219,10 +222,10 @@ fn main() {
             diagnostics: true,
             order: VisitOrder::ReversePostorder,
         };
-        let result = if abi {
-            effects.analyse(&mut free, &image, flow, options)
+        let (result, census) = if abi {
+            effects.analyse_census(&mut free, &image, flow, options)
         } else {
-            dataflow::analyse(&mut free, &image, flow, &ConservativeEffects, options)
+            dataflow::analyse_census(&mut free, &image, flow, &ConservativeEffects, options)
         }
         .unwrap();
         dataflow_work += free.stats().dataflow_work - before.0;
@@ -290,9 +293,17 @@ fn main() {
                 .sum();
             let m = metrics.unwrap_or_default();
             let a = audit.unwrap_or_default();
+            let c = census.unwrap_or_default();
+            let p = m.phases;
+            let finally_frames = flow
+                .exception_frames
+                .iter()
+                .filter(|frame| frame.kind == bpl_xref::cfg::FrameKind::Finally)
+                .count();
             writeln!(
                 lines,
-                "{class},{detail},{instructions},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{:#x}",
+                "{class},{detail},{instructions},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},\
+                 {},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{:#x}",
                 flow.blocks.len(),
                 flow.edges.len(),
                 m.counts.steps,
@@ -317,6 +328,27 @@ fn main() {
                 esp_after,
                 m.stack.unknown_returns,
                 m.stack.unknown_entries,
+                p.first.steps,
+                p.first.block_visits,
+                p.first.max_block_visits,
+                p.first.joins,
+                p.first.work,
+                p.key_work,
+                p.found_keys,
+                p.keys,
+                p.loop_heads,
+                p.sets,
+                p.peak_bytes,
+                c.points,
+                c.esp_unknown,
+                c.esp_any,
+                c.escaped,
+                c.frame_accesses,
+                c.outside_keys,
+                c.values,
+                c.abi_values,
+                c.alpha_losses,
+                finally_frames,
                 start.0 - image.image_base().0,
             )
             .unwrap();
@@ -345,7 +377,7 @@ fn main() {
          \"order_divergences\":{order_divergences},\"monotone_violations\":{monotone_violations},\
          \"not_idempotent\":{not_idempotent},\"sound_flows\":{sound_flows},\
          \"frame_orphan_flows\":{orphan_flows},\"trap_flows\":{trap_flows},\
-         \"hypotheses\":{{\"abi-assumed\":{},\"abi-body\":{},\"rtl-measured\":{},\"returns\":{}}},\"needs_return\":{needs_return},\
+         \"hypotheses\":{{\"abi-assumed\":{},\"abi-body\":{},\"rtl-measured\":{},\"returns\":{},\"no-alias\":{},\"ebp-handler\":{}}},\"needs_return\":{needs_return},\
          \"dataflow_work\":{dataflow_work},\"decode_work\":{decode_work},\
          \"construction_session_work\":{},\"session_limit\":{session_limit},\
          \"construction_work\":{},\"effects\":\"{}\",\"effect_targets\":{},\
@@ -358,6 +390,8 @@ fn main() {
         hypotheses[1],
         hypotheses[2],
         hypotheses[3],
+        hypotheses[4],
+        hypotheses[5],
         cfg.session_work(),
         stats.construction_work,
         if limited {

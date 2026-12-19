@@ -584,6 +584,18 @@ impl EffectCache {
         dataflow::analyse(budget, image, flow, &Bound(self), options)
     }
 
+    /// [`dataflow::analyse_census`] with the effects of the cache.
+    pub fn analyse_census(
+        &self,
+        budget: &mut CfgBudget<'_>,
+        image: &PeView<'_>,
+        flow: &Flow,
+        options: DataflowOptions,
+    ) -> Result<(DataflowResult, Option<dataflow::Census>), CfgError> {
+        self.check(flow)?;
+        dataflow::analyse_census(budget, image, flow, &Bound(self), options)
+    }
+
     /// [`dataflow::audit`] of `flow` with the effects of the cache, refused as in
     /// [`EffectCache::analyse`] for a flow of another image.
     pub fn audit(

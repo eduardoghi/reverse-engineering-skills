@@ -1620,7 +1620,10 @@ session before it runs and is bounded per flow, both phases together, by
 sets by `96 * instructions + 4096` bytes, both reported as
 `CfgResource::Dataflow`. `examples/dataflow_probe.rs FILE LABEL [SAMPLE]`
 measures the steps, the work and the memory per instruction of every flow,
-and checks the fixed point against other visit orders
+counts per exact flow the points with an unknown ESP, the accesses through a
+frame address that no position follows, the values that rest on the
+convention and the losses of the abstraction at loop heads
+(`dataflow::Census`), and checks the fixed point against other visit orders
 and less precise inputs with `dataflow::audit`, whose work is charged to the
 session like the analysis but without the ceilings of the flow. A solution of a degraded flow is a
 diagnostic, and it and its views say so (`Solution::is_exact`,

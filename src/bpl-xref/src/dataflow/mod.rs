@@ -55,6 +55,7 @@
 //! byte is reserved before it is allocated. Either ceiling gives
 //! `Incomplete(Cfg(CfgResource::Dataflow))`. No global limit changes.
 
+mod census;
 mod domain;
 mod effects;
 mod hypotheses;
@@ -66,6 +67,7 @@ mod transfer;
 #[cfg(test)]
 mod tests;
 
+pub use census::Census;
 pub use domain::{
     EAX, EBP, EBX, ECX, EDI, EDX, ESI, ESP, GPRS, Gpr, Kind, OriginKind, Part, SET_ATOMS, SetId,
     Sets, VALUE_HEIGHT, Value,
@@ -650,6 +652,28 @@ pub fn analyse(
         |_, _, _, _| (),
     )
     .map(|(result, _)| result)
+}
+
+/// [`analyse`] and the [`Census`] of an exact solution, for the probes. The
+/// census is `None` for a result without facts or when the session has no
+/// room for its temporary memory.
+pub fn analyse_census(
+    budget: &mut CfgBudget<'_>,
+    image: &PeView<'_>,
+    flow: &Flow,
+    effects: &dyn CallEffects,
+    options: DataflowOptions,
+) -> Result<(DataflowResult, Option<Census>), CfgError> {
+    analyse_with(
+        budget,
+        image,
+        flow,
+        effects,
+        options,
+        &mut Unobserved,
+        |budget, program, solution, _| census::census(budget, program, solution),
+    )
+    .map(|(result, census)| (result, census.flatten()))
 }
 
 /// Sees each instruction that the analysis decodes for its program, with the
