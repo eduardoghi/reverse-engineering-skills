@@ -29,7 +29,7 @@ use bpl_xref::cfg::{CfgBudget, CfgLimits, CfgResource, FlowCache, FlowOptions, F
 use bpl_xref::code_index::CodeIndex;
 use bpl_xref::dataflow::{
     self, ConservativeEffects, DataflowOptions, DataflowResult, DegradeCause, FlowEvidence,
-    Hypothesis, StackDelta, VisitOrder,
+    Hypothesis, Preservation, StackDelta, VisitOrder,
 };
 use bpl_xref::locate::Exhaustion;
 use bpl_xref::{Budget, ClassIndex, ExportTable, ImageBytes, ImportTable, Limits, PeView, Va};
@@ -171,6 +171,7 @@ fn main() {
     let mut order_divergences = 0u64;
     let mut monotone_violations = 0u64;
     let mut not_idempotent = 0u64;
+    let mut preservation = [0u64; 5];
     let mut audited = 0u64;
     let mut sound_flows = 0u64;
     let mut orphan_flows = 0u64;
@@ -269,6 +270,18 @@ fn main() {
         if let DataflowResult::Exact(solution) = &result {
             let base = image.image_base().0;
             for call in &flow.calls {
+                if abi {
+                    // EBX, ESI, EDI and EBP at every call of an exact flow
+                    for field in effects.effect_of(flow, call).unwrap().fields.preserved {
+                        preservation[match field.value {
+                            Some(Preservation::Measured) => 0,
+                            Some(Preservation::BodyProven) => 1,
+                            Some(Preservation::BodyProvenUnderAbi) => 2,
+                            Some(Preservation::Assumed) => 3,
+                            None => 4,
+                        }] += 1;
+                    }
+                }
                 let view = solution
                     .state_before(&mut free, &image, flow, Va(base + u64::from(call.site_rva)))
                     .unwrap();
@@ -383,7 +396,7 @@ fn main() {
          \"construction_work\":{},\"effects\":\"{}\",\"effect_targets\":{},\
          \"effect_flows\":{},\"effects_session_work\":{},\"effects_redecode\":{},\
          \"effects_construction\":{},\"effects_parent_work\":{effects_parent_work},\
-         \"effects_refused\":{effects_refused}}}",
+         \"effects_refused\":{effects_refused},\"preservation\":{{\"measured\":{},         \"body-proven\":{},\"body-under-abi\":{},\"assumed\":{},\"destroyed\":{}}}}}",
         starts.len(),
         classes.join(","),
         hypotheses[0],
@@ -406,5 +419,10 @@ fn main() {
         effects_work.0,
         effects_work.1,
         effects_work.2,
+        preservation[0],
+        preservation[1],
+        preservation[2],
+        preservation[3],
+        preservation[4],
     );
 }
