@@ -1581,27 +1581,48 @@ flow keeps, so every function is decoded once, by the hashing pass.
 `dataflow::analyse` computes, for one flow already built, the value of each
 register at the entry of every block, and `Solution::state_before` the
 values before one instruction. No command uses it yet. A value is a constant,
-the entry value of a register plus a delta (for ESP, a frame address), known
-bits, any value that is not a frame address (`Top`), or any value (`TopF`);
-partial writes keep the other bits, every memory load and every register
-outside the general ones gives `TopF`, and an exception handler starts with
-`TopF` everywhere. Each value lists the hypotheses it used, from the
-`CallEffects` of each call (the convention, a proof by the body under the
-convention, or a measure of the RTL), and `Solution::hypotheses` unites them
-over every point. A call that may not return adds none; it marks the points
+the entry value of a register plus a delta (for ESP, a frame address), an
+incoming stack argument plus a delta, some value that one load or one call
+gave (`Origin`, which says whether it may be a frame address), a set of two
+to four of those atoms, known bits, any value that is not a frame address
+(`Top`), or any value (`TopF`). Partial writes keep the other bits. At a loop
+head a set or known bits become `Top`, which bounds the iterations, and a
+frame address joined with any other value becomes `TopF`, so it never loses
+its origin through arithmetic or through use as a base or an index.
+
+The state also follows the stack positions of the flow, the dwords at the
+offsets from the entry ESP that its accesses name (at most 128), found by a
+first fixed point without them and then solved with them. A store through a
+frame address replaces the position it covers or makes the positions it may
+reach unknown. A frame address stored where no position follows it, given to
+a callee or left in arguments that the positions do not cover makes the
+frame escape, after which a store through an unknown pointer may reach any
+position and a load from memory may give a frame address. Before an escape a
+store through a pointer that is not a frame address keeps the locals, and
+keeps the incoming arguments under `NoAlias`. Positions left below ESP become
+unknown, and an exception handler starts with every register and position
+`TopF` and the escape on.
+
+Each value lists the hypotheses it used, from the `CallEffects` of each call
+(the convention, a proof by the body under the convention, or a measure of
+the RTL) and `NoAlias`, and `Solution::hypotheses` unites them over every
+point. A value made unknown keeps its hypotheses and takes those of the
+operands that made it so, so every transfer is monotone with the hypotheses
+compared as sets. A call that may not return adds none; it marks the points
 reached only if it returns, whose reach depends on `Returns`. The result is
 `Exact` only for
 a flow that every claim may use (`claim::flow_doubt`), built with exception
 frames and jump tables, without frame orphans or traps, and whose final
 states agree on the stack pointer; a weak flow is `Degraded` with its cause,
 and a quota gives `Incomplete` with no state. The work is charged to the
-session before it runs and is bounded per flow by `64 * instructions + 4096`
-units, and the entry states by `96 * instructions + 4096` bytes, both
-reported as `CfgResource::Dataflow`. `examples/dataflow_probe.rs FILE LABEL
-[SAMPLE]` measures the steps per instruction of every flow and checks the
-fixed point against other visit orders and less precise inputs with
-`dataflow::audit`, whose work is charged to the session like the analysis but
-without the ceilings of the flow. A solution of a degraded flow is a
+session before it runs and is bounded per flow, both phases together, by
+`64 * instructions + 4096` units, and the entry states, the positions and the
+sets by `96 * instructions + 4096` bytes, both reported as
+`CfgResource::Dataflow`. `examples/dataflow_probe.rs FILE LABEL [SAMPLE]`
+measures the steps, the work and the memory per instruction of every flow,
+and checks the fixed point against other visit orders
+and less precise inputs with `dataflow::audit`, whose work is charged to the
+session like the analysis but without the ceilings of the flow. A solution of a degraded flow is a
 diagnostic, and it and its views say so (`Solution::is_exact`,
 `StateView::is_fact`).
 
@@ -1614,10 +1635,13 @@ answer is read only through `ValueAnswer::assert`, which gives the value of a
 evidence. In this version only a `Proven` answer has a value.
 
 - `Proven` comes from an exact flow and an exact dataflow that reached the
-  point. It carries the hypotheses of the value (none for the code alone,
-  `RtlMeasured`, `AbiBodyUnderAbi` or `AbiAssumed` from the calls crossed) and,
-  apart, the reach hypothesis `Returns` when the point is reached only if a
-  call returns.
+  point. Its value is a constant, an entry value, an incoming argument, one of
+  two to four of those or of the values a load or a call gave (`OneOf`),
+  known bits, or `Top` with what is known (not a frame address, the load or
+  the call that gave it). It carries the hypotheses of the value (none for
+  the code alone, `RtlMeasured`, `AbiBodyUnderAbi` or `AbiAssumed` from the
+  calls crossed, `NoAlias`) and, apart, the reach hypothesis `Returns` when
+  the point is reached only if a call returns.
 - `Degraded` gives the cause of a weak flow or of a stack conflict, without a
   value.
 - `Incomplete` gives the quota that stopped the flow, the effect of one of its

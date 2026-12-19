@@ -27,7 +27,7 @@ mod query;
 #[cfg(test)]
 mod tests;
 
-pub use answer::{Evidence, NotAnalyzed, TopCause, Value, ValueAnswer};
+pub use answer::{Atom, Atoms, Evidence, NotAnalyzed, TopCause, Value, ValueAnswer};
 pub use query::{Location, Point, ValueQuery};
 
 use crate::PeView;
@@ -345,7 +345,7 @@ fn answer(
         if let Err(exhaustion) = placed? {
             return refuse(out, exhaustion, Phase::Points);
         }
-        return points_into(queries, buffers, out).map(|()| None);
+        return points_into(queries, buffers, image.image_base().0, out).map(|()| None);
     }
 
     // Three passes over the calls, each a search among the effects, two to
@@ -439,7 +439,7 @@ fn answer(
     session.stats.analysis_work += cfg.session_work() - work;
     session.stats.analysis_redecode += cfg.redecode_work() - redecode;
     match verdict? {
-        Ok(()) => points_into(queries, buffers, out).map(|()| None),
+        Ok(()) => points_into(queries, buffers, image.image_base().0, out).map(|()| None),
         Err(Failed::Degraded(cause)) => {
             all(out, Evidence::Degraded(cause));
             Ok(None)
@@ -548,6 +548,7 @@ pub(crate) fn analyse(
 fn points_into(
     queries: &[ValueQuery],
     points: &Buffers,
+    base: u64,
     out: &mut Vec<ValueAnswer>,
 ) -> Result<(), CfgError> {
     let Buffers {
@@ -578,7 +579,7 @@ fn points_into(
                     (Some(state), _) if !state.reached() => not(NotAnalyzed::Unreached),
                     (Some(state), Location::Reg(reg)) => {
                         let value = state.reg(reg);
-                        match Value::of(value.kind()) {
+                        match Value::of(value.kind(), state.atoms(reg), base) {
                             Some(found) => ValueAnswer::proven(
                                 found,
                                 value.hypotheses(),

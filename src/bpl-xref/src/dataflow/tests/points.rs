@@ -4,7 +4,8 @@
 //! state after the previous one, and the merge, the replay and the decoding
 //! are charged by the instructions, steps and addresses they go through.
 
-use super::super::points::{Buffers, Located};
+use super::super::domain::Arena;
+use super::super::points::{Buffers, Located, Registers};
 use super::super::solve::STEP_WORK;
 use super::super::*;
 use crate::cfg::{BuildKind, CfgLimits, FlowOptions, search_work};
@@ -152,9 +153,29 @@ fn after_an_instruction_is_the_transfer_of_before_it() {
             let op = transfer::lower(instruction, || {
                 summary_index(flow, base, instruction.address)
             });
-            let mut after = point.before;
-            transfer::apply(&mut after, &op, &solution.summaries);
-            assert_eq!(point.after, after, "{:?}", instruction.address);
+            let before = solution
+                .state_before(budget, view, flow, instruction.address)
+                .unwrap();
+            assert_eq!(
+                point.before,
+                Registers::of(before.state(), solution.sets()),
+                "{:?}",
+                instruction.address
+            );
+            let mut after = before.state().clone();
+            let mut cx = transfer::Cx {
+                summaries: &solution.summaries,
+                keys: solution.keys(),
+                arena: Arena::Reading(solution.sets()),
+            };
+            let site = (instruction.address.0 - base) as u32;
+            transfer::apply(&mut after, &op, site, &mut cx);
+            assert_eq!(
+                point.after,
+                Registers::of(&after, solution.sets()),
+                "{:?}",
+                instruction.address
+            );
             // inside a block the next instruction starts where this one ends
             let Some(next) = decoded.get(at + 1) else {
                 continue;

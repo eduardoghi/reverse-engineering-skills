@@ -1,9 +1,9 @@
-//! Micro-operations and their transfer over the register state.
+//! Micro-operations and their transfer over the state.
 //!
-//! Each instruction is decoded once and lowered to one [`Op`] of at most 16
-//! bytes. An instruction that no specific operation models becomes
-//! [`Op::Generic`], built from the register and memory accesses that the
-//! decoder reports, which is always sound and only less precise.
+//! Each instruction is decoded once and lowered to one [`Op`]. An instruction
+//! that no specific operation models becomes [`Op::Generic`], built from the
+//! register and memory accesses that the decoder reports, which is always
+//! sound and only less precise.
 //!
 //! Rules that the operations follow.
 //!
@@ -12,27 +12,49 @@
 //!   operands (`xor r, r`, an immediate) has none of its own.
 //! - Every operation not modeled exactly whose operand may be a frame address
 //!   gives `TopF`, never `Bits` nor `Top`.
-//! - Every load from memory gives `TopF`, since memory may hold a frame
-//!   address (a pushed and popped `esp`, a stored `lea`). So does every read
-//!   of a register outside the general registers (XMM, MMX, x87, segment,
-//!   control), which the domain does not follow.
+//! - A load from a stack position of the keys gives the value of the
+//!   position. A load through an address that may be in the frame without
+//!   being a known position gives `TopF`. A load from elsewhere, `fs:` and
+//!   `gs:` included, gives `Origin(site, Load, escaped)`, with the hypotheses
+//!   of its address and of the escape bit. A read of a register outside the
+//!   general registers (XMM, MMX, x87, segment, control) gives `TopF`.
+//! - A write to a known position replaces it when it covers it, and makes it
+//!   unknown when it overlaps it. A write through an address that may be in
+//!   the frame without being known, or whose extent is not fixed (a repeated
+//!   string instruction), makes every position unknown. A write through an
+//!   address that is not in the frame changes no local position while the
+//!   escape is off, keeps the incoming arguments under H-NOALIAS, and makes
+//!   every position unknown once the escape is on. `fs:` and `gs:` never
+//!   touch the stack. A possible frame address written anywhere but a known
+//!   local position turns the escape on.
+//! - When ESP rises from `Entry(ESP, a)` to `Entry(ESP, b)`, the positions in
+//!   `[a, b)` become unknown. When ESP is not a known frame address, every
+//!   position is unknown.
 //! - A shortcut that keeps or fixes a value because of what an operand holds
 //!   (a shift by zero) still unites the hypotheses of that operand.
 //! - A conditional write joins the old value with the new one.
 //! - A partial write keeps the knowledge of the bits it does not write. An
 //!   implicit write of 8 or 16 bits, whose exact register the access mask
 //!   does not tell, forgets the low 16 bits.
+//! - A position that becomes unknown keeps its hypotheses, and takes those
+//!   of the operands that made it unknown, so every transfer is monotone
+//!   with the hypotheses compared as sets.
 
 use iced_x86::{FlowControl, Mnemonic, OpAccess, Register};
 
-use super::domain::{self, EAX, EBP, EDX, ESP, GPRS, Gpr, Kind, Part, ShiftOp, Value, known_bits};
+use super::domain::{
+    self, Arena, EAX, EBP, ECX, EDX, ESP, GPRS, Gpr, Kind, OriginKind, Part, Sets, ShiftOp, Value,
+    known_bits,
+};
 use super::effects::{CallFlow, CallSummary, StackDelta, UNKNOWN_CALL};
-use super::hypotheses::HypothesisSet;
-use super::state::State;
-use crate::x86::{Instruction, OperandKind};
+use super::hypotheses::{Hypothesis, HypothesisSet};
+use super::state::{Keys, State, overwritten};
+use crate::x86::{CodeSize, Instruction, MemoryOperand, OperandKind, Prefixes};
 
-/// Lea operand without a register.
-const NO_REG: u8 = 0xff;
+/// Address part without a register.
+pub(crate) const NO_REG: u8 = 0xff;
+/// Base of an address the operation cannot describe, which may be anywhere.
+const UNKNOWN_BASE: u8 = 0xfe;
 /// Summary index of a call that the flow holds no reference for.
 pub(crate) const NO_SUMMARY: u32 = u32::MAX;
 
@@ -42,14 +64,47 @@ pub(crate) struct View {
     pub part: Part,
 }
 
+/// A memory operand. `size` is the number of bytes, zero when the extent is
+/// not fixed. `segment` is an `fs:` or `gs:` access, which never addresses
+/// the stack.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct Mem {
+    pub base: u8,
+    pub index: u8,
+    pub scale: u8,
+    pub size: u8,
+    pub segment: bool,
+    pub disp: u32,
+}
+
+impl Mem {
+    const UNKNOWN: Mem = Mem {
+        base: UNKNOWN_BASE,
+        index: NO_REG,
+        scale: 1,
+        size: 0,
+        segment: false,
+        disp: 0,
+    };
+
+    /// The dword at ESP plus `disp`.
+    fn stack(disp: i32, size: u8) -> Mem {
+        Mem {
+            base: ESP,
+            index: NO_REG,
+            scale: 1,
+            size,
+            segment: false,
+            disp: disp as u32,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Src {
     Reg(View),
     Imm(u32),
-    /// A memory read, with the registers of its address.
-    Load {
-        regs: u8,
-    },
+    Load(Mem),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -73,10 +128,12 @@ pub(crate) enum UnOp {
 pub(crate) enum Op {
     /// Registers written from the accesses of the decoder. `writes` are the
     /// full writes, `partial` the writes of 8 or 16 bits, `conditional` the
-    /// writes that may not happen. `untracked` when the instruction reads
-    /// memory or a register outside the general registers, so a written
-    /// value may be a frame address. `incomplete` when the decoder could not
-    /// list every access, which destroys every register.
+    /// writes that may not happen. `untracked` when the instruction reads a
+    /// register outside the general registers or more memory than `load`,
+    /// so a written value may be a frame address. `incomplete` when the
+    /// decoder could not list every access, which destroys every register
+    /// and every position. `load` is the memory it reads and `store` the
+    /// memory it writes, with a value it does not model.
     Generic {
         reads: u8,
         writes: u8,
@@ -84,9 +141,16 @@ pub(crate) enum Op {
         conditional: u8,
         untracked: bool,
         incomplete: bool,
+        load: Option<Mem>,
+        store: Option<Mem>,
     },
     Move {
         dst: View,
+        src: Src,
+    },
+    /// `mov` to memory.
+    Store {
+        mem: Mem,
         src: Src,
     },
     Binary {
@@ -128,12 +192,26 @@ pub(crate) enum Op {
         a: View,
         b: View,
     },
+    /// `xchg` of a register with memory.
+    XchgMem {
+        reg: View,
+        mem: Mem,
+    },
     Cdq,
+    /// A push of `src`, or of a value that is no frame address (flags, a
+    /// segment register) without one.
     Push {
         delta: i32,
+        src: Option<Src>,
     },
+    /// `pushad`, every register.
+    PushAll {
+        delta: i32,
+    },
+    /// A pop into a register, into memory or into the flags.
     Pop {
         dst: Option<View>,
+        store: Option<Mem>,
         delta: i32,
     },
     /// `popad`, every register but ESP loaded from the stack.
@@ -149,6 +227,13 @@ pub(crate) enum Op {
     Ret {
         pop: u16,
     },
+}
+
+/// What a transfer reads besides the state.
+pub(crate) struct Cx<'a> {
+    pub summaries: &'a [CallSummary],
+    pub keys: &'a Keys,
+    pub arena: Arena<'a>,
 }
 
 /// Index of the 32-bit register that holds `register`.
@@ -184,17 +269,69 @@ fn view(register: Register) -> Option<View> {
     Some(View { reg, part })
 }
 
-fn reg_bit(register: Register) -> u8 {
-    gpr(register).map_or(0, |reg| 1 << reg)
+/// The memory operand of a 32-bit address, `Mem::UNKNOWN` for an address the
+/// operation cannot follow (16-bit addressing, a register outside the
+/// general ones).
+#[allow(clippy::too_many_arguments)]
+fn mem_of(
+    segment: Register,
+    base: Register,
+    index: Register,
+    scale: u8,
+    disp: u32,
+    size: usize,
+    address_size: CodeSize,
+    repeated: bool,
+) -> Mem {
+    let part = |register: Register| match register {
+        Register::None => Some(NO_REG),
+        register if register.size() == 4 => gpr(register),
+        _ => None,
+    };
+    let (Some(base), Some(index), CodeSize::Code32) = (part(base), part(index), address_size)
+    else {
+        return Mem::UNKNOWN;
+    };
+    Mem {
+        base,
+        index,
+        scale: scale.max(1),
+        size: if repeated || size > usize::from(u8::MAX) {
+            0
+        } else {
+            size as u8
+        },
+        segment: matches!(segment, Register::FS | Register::GS),
+        disp,
+    }
 }
 
-fn src(kind: OperandKind) -> Option<Src> {
+fn mem_operand(memory: MemoryOperand, repeated: bool) -> Mem {
+    mem_of(
+        memory.segment,
+        memory.base,
+        memory.index,
+        memory.scale,
+        memory.displacement,
+        memory.size.size(),
+        memory.address_size,
+        repeated,
+    )
+}
+
+/// Whether a repeat prefix makes the extent of the memory accesses depend
+/// on ECX.
+fn repeated(instruction: &Instruction) -> bool {
+    instruction
+        .prefixes
+        .contains(Prefixes::REP | Prefixes::REPE | Prefixes::REPNE)
+}
+
+fn src(kind: OperandKind, repeated: bool) -> Option<Src> {
     match kind {
         OperandKind::Register(register) => view(register).map(Src::Reg),
         OperandKind::Immediate { value, .. } => Some(Src::Imm(value)),
-        OperandKind::Memory(memory) => Some(Src::Load {
-            regs: reg_bit(memory.base) | reg_bit(memory.index),
-        }),
+        OperandKind::Memory(memory) => Some(Src::Load(mem_operand(memory, repeated))),
         _ => None,
     }
 }
@@ -213,6 +350,13 @@ fn reads(access: OpAccess) -> bool {
     )
 }
 
+fn writes(access: OpAccess) -> bool {
+    matches!(
+        access,
+        OpAccess::Write | OpAccess::CondWrite | OpAccess::ReadWrite | OpAccess::ReadCondWrite
+    )
+}
+
 /// The micro-operation of `instruction`. `summary` gives the index of the
 /// call summary of a call site, `NO_SUMMARY` when the flow has none.
 pub(crate) fn lower(instruction: &Instruction, summary: impl FnOnce() -> u32) -> Op {
@@ -227,16 +371,49 @@ pub(crate) fn lower(instruction: &Instruction, summary: impl FnOnce() -> u32) ->
 
 fn generic(instruction: &Instruction) -> Op {
     let access = &instruction.access;
-    let explicit_load = instruction
-        .operands()
-        .iter()
-        .any(|operand| matches!(operand.kind, OperandKind::Memory(_)) && reads(operand.access));
-    let implicit_load = access
-        .implicit_memory()
-        .iter()
-        .any(|memory| reads(memory.access));
+    let repeated = repeated(instruction);
+    let mut load = None;
+    let mut store = None;
+    let mut more_loads = false;
+    let mut more_stores = false;
+    let mut add = |mem: Mem, access: OpAccess| {
+        if reads(access) {
+            match load {
+                None => load = Some(mem),
+                Some(_) => more_loads = true,
+            }
+        }
+        if writes(access) {
+            match store {
+                None => store = Some(mem),
+                Some(_) => more_stores = true,
+            }
+        }
+    };
+    for operand in instruction.operands() {
+        if let OperandKind::Memory(memory) = operand.kind {
+            add(mem_operand(memory, repeated), operand.access);
+        }
+    }
+    for memory in access.implicit_memory() {
+        add(
+            mem_of(
+                memory.segment,
+                memory.base,
+                memory.index,
+                memory.scale,
+                memory.displacement,
+                memory.size.size(),
+                memory.address_size,
+                repeated,
+            ),
+            memory.access,
+        );
+    }
+    if more_stores {
+        store = Some(Mem::UNKNOWN);
+    }
     let other_read = access.other().iter().any(|other| reads(other.access))
-        || access.read_segments.0 != 0
         || instruction.operands().iter().any(|operand| {
             matches!(operand.kind, OperandKind::Register(register) if gpr(register).is_none())
                 && reads(operand.access)
@@ -248,8 +425,10 @@ fn generic(instruction: &Instruction) -> Op {
         writes: writes & full,
         partial: writes & !full,
         conditional: access.conditional_write_gpr.0 as u8,
-        untracked: explicit_load || implicit_load || other_read,
+        untracked: more_loads || other_read,
         incomplete: !access.is_complete(),
+        load,
+        store,
     }
 }
 
@@ -259,10 +438,17 @@ fn specific(instruction: &Instruction) -> Option<Op> {
     let first = operands.first().map(|operand| operand.kind);
     let second = operands.get(1).map(|operand| operand.kind);
     let two = operands.len() == 2;
+    let repeated = repeated(instruction);
     Some(match instruction.mnemonic {
-        M::Mov if two => Op::Move {
-            dst: dst(first?)?,
-            src: src(second?)?,
+        M::Mov if two => match first? {
+            OperandKind::Memory(memory) => Op::Store {
+                mem: mem_operand(memory, repeated),
+                src: src(second?, repeated)?,
+            },
+            kind => Op::Move {
+                dst: dst(kind)?,
+                src: src(second?, repeated)?,
+            },
         },
         M::Add | M::Sub | M::And | M::Or | M::Xor if two => Op::Binary {
             op: match instruction.mnemonic {
@@ -273,7 +459,7 @@ fn specific(instruction: &Instruction) -> Option<Op> {
                 _ => BinOp::Xor,
             },
             dst: dst(first?)?,
-            src: src(second?)?,
+            src: src(second?, repeated)?,
         },
         M::Inc | M::Dec | M::Neg | M::Not if operands.len() == 1 => Op::Unary {
             op: match instruction.mnemonic {
@@ -291,14 +477,14 @@ fn specific(instruction: &Instruction) -> Option<Op> {
                 _ => ShiftOp::Shl,
             },
             dst: dst(first?)?,
-            count: src(second?)?,
+            count: src(second?, repeated)?,
         },
         M::Lea if two => {
             let dst = dst(first?)?;
             let OperandKind::Memory(memory) = second? else {
                 return None;
             };
-            if dst.part != Part::Full || memory.address_size != iced_x86::CodeSize::Code32 {
+            if dst.part != Part::Full || memory.address_size != CodeSize::Code32 {
                 return None;
             }
             let reg_or_none = |register: Register| match register {
@@ -326,36 +512,53 @@ fn specific(instruction: &Instruction) -> Option<Op> {
                 signed: instruction.mnemonic == M::Movsx,
                 width: 8 * width as u8,
                 dst: dst(first?)?,
-                src: src(second?)?,
+                src: src(second?, repeated)?,
             }
         }
         mnemonic if two && is_cmov(mnemonic) => Op::CondMove {
             dst: dst(first?)?,
-            src: src(second?)?,
+            src: src(second?, repeated)?,
         },
         mnemonic if operands.len() == 1 && is_setcc(mnemonic) => Op::SetCond { dst: dst(first?)? },
-        M::Xchg if two => match (dst(first?), dst(second?)) {
-            (Some(a), Some(b)) => Op::Xchg { a, b },
-            (Some(reg), None) => Op::Move {
-                dst: reg,
-                src: src(second?)?,
+        M::Xchg if two => match (first?, second?) {
+            (OperandKind::Memory(memory), kind) | (kind, OperandKind::Memory(memory)) => {
+                Op::XchgMem {
+                    reg: dst(kind)?,
+                    mem: mem_operand(memory, repeated),
+                }
+            }
+            (a, b) => Op::Xchg {
+                a: dst(a)?,
+                b: dst(b)?,
             },
-            (None, Some(reg)) => Op::Move {
-                dst: reg,
-                src: src(first?)?,
-            },
-            (None, None) => return None,
         },
         M::Cdq => Op::Cdq,
-        M::Push | M::Pushad | M::Pushfd | M::Pushf | M::Pusha => Op::Push {
+        M::Push if operands.len() == 1 => Op::Push {
+            delta: instruction.stack_pointer_increment,
+            src: src(first?, repeated),
+        },
+        M::Pushfd | M::Pushf => Op::Push {
+            delta: instruction.stack_pointer_increment,
+            src: None,
+        },
+        M::Pushad | M::Pusha => Op::PushAll {
             delta: instruction.stack_pointer_increment,
         },
-        M::Pop if operands.len() == 1 => Op::Pop {
-            dst: dst(first?),
-            delta: instruction.stack_pointer_increment,
+        M::Pop if operands.len() == 1 => match first? {
+            OperandKind::Memory(memory) => Op::Pop {
+                dst: None,
+                store: Some(mem_operand(memory, repeated)),
+                delta: instruction.stack_pointer_increment,
+            },
+            kind => Op::Pop {
+                dst: Some(dst(kind)?),
+                store: None,
+                delta: instruction.stack_pointer_increment,
+            },
         },
         M::Popfd | M::Popf => Op::Pop {
             dst: None,
+            store: None,
             delta: instruction.stack_pointer_increment,
         },
         M::Popad => Op::PopAll {
@@ -426,40 +629,240 @@ fn union_of(state: &State, regs: u8) -> HypothesisSet {
         })
 }
 
+/// Where a memory operand points.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Place {
+    /// `Entry(ESP, offset)`.
+    Frame(i32),
+    /// Possibly in the frame, at an offset the analysis does not know.
+    AnyFrame,
+    /// Not in the frame.
+    Other,
+    /// `fs:` or `gs:`.
+    Segment,
+}
+
+/// Where `mem` points in `state`, with the hypotheses of its address.
+pub(crate) fn place(state: &State, mem: Mem, sets: &Sets) -> (Place, HypothesisSet) {
+    if mem.segment {
+        return (Place::Segment, HypothesisSet::EMPTY);
+    }
+    if mem.base == UNKNOWN_BASE {
+        return (Place::AnyFrame, HypothesisSet::EMPTY);
+    }
+    let operand = |reg: u8| match reg {
+        NO_REG => Value::constant(0),
+        reg => state.reg(reg),
+    };
+    let (base, index) = (operand(mem.base), operand(mem.index));
+    let scaled = match mem.scale {
+        2 => domain::shift(ShiftOp::Shl, domain::flat(index, sets), 1),
+        4 => domain::shift(ShiftOp::Shl, domain::flat(index, sets), 2),
+        8 => domain::shift(ShiftOp::Shl, domain::flat(index, sets), 3),
+        _ => domain::flat(index, sets),
+    };
+    let sum = domain::add(
+        domain::add(domain::flat(base, sets), scaled),
+        Kind::Const(mem.disp),
+    );
+    let hypotheses = base.hypotheses().union(index.hypotheses());
+    let place = match sum {
+        Kind::Entry { reg: ESP, delta } => Place::Frame(delta),
+        kind if domain::is_frame(kind) => Place::AnyFrame,
+        _ => Place::Other,
+    };
+    (place, hypotheses)
+}
+
+/// The value that `mem` holds in `state`, loaded by the instruction at
+/// `site`.
+fn load(state: &State, mem: Mem, site: u32, cx: &Cx<'_>) -> Value {
+    let sets = cx.arena.sets();
+    let (place, hypotheses) = place(state, mem, sets);
+    match place {
+        Place::Frame(offset) => {
+            let part = match mem.size {
+                4 => Part::Full,
+                2 => Part::Low16,
+                1 => Part::Low8,
+                _ => return Value::top_f(hypotheses),
+            };
+            match cx.keys.binary_search(&offset) {
+                Ok(index) => {
+                    let value = state.slot(index, cx.keys);
+                    let value = if part == Part::Full {
+                        value
+                    } else {
+                        Value::new(
+                            domain::read_part(domain::flat(value, sets), part),
+                            value.hypotheses(),
+                        )
+                    };
+                    value.assuming(hypotheses)
+                }
+                Err(_) => Value::top_f(hypotheses),
+            }
+        }
+        // Any position, or a value the memory holds while the escape is off.
+        Place::AnyFrame => {
+            let slots = (0..cx.keys.len()).fold(state.memory, |set, index| {
+                set.union(state.slot(index, cx.keys).hypotheses())
+            });
+            Value::top_f(hypotheses.union(slots))
+        }
+        // While the escape is off the value is not a frame address, if the
+        // hypotheses of the memory hold.
+        Place::Other | Place::Segment => Value::new(
+            Kind::Origin {
+                site,
+                kind: OriginKind::Load,
+                frame: state.escaped,
+            },
+            hypotheses.union(state.memory),
+        ),
+    }
+}
+
+/// Writes `new` to `mem`. A strong write replaces a position it covers, a
+/// weak one (a value the operation does not model) makes it unknown.
+fn store(state: &mut State, mem: Mem, new: Value, strong: bool, cx: &Cx<'_>) {
+    let sets = cx.arena.sets();
+    let keys = cx.keys;
+    let (place, hypotheses) = place(state, mem, sets);
+    let frame = new.may_be_frame();
+    // A value stored where no local position follows it escapes when it may
+    // be a frame address, and the escape staying off depends on its
+    // hypotheses and those of the address otherwise.
+    let untracked = |state: &mut State| {
+        state.escaped |= frame;
+        state.memory = state.memory.union(new.hypotheses()).union(hypotheses);
+    };
+    match place {
+        Place::Segment => untracked(state),
+        Place::Frame(offset) if mem.size != 0 => {
+            let size = i32::from(mem.size);
+            let low = keys.partition_point(|&key| key <= offset.saturating_sub(4));
+            let high = keys.partition_point(|&key| key < offset.saturating_add(size));
+            let mut covered = false;
+            for index in low..high {
+                let old = state.slot(index, keys);
+                let value = match (keys[index] == offset, mem.size, strong) {
+                    (true, 4, true) => new.assuming(hypotheses),
+                    (true, 1 | 2, true) => {
+                        let part = if mem.size == 2 {
+                            Part::Low16
+                        } else {
+                            Part::Low8
+                        };
+                        Value::new(
+                            domain::write_part(
+                                domain::flat(old, sets),
+                                part,
+                                domain::flat(new, sets),
+                            ),
+                            old.hypotheses().union(new.hypotheses()).union(hypotheses),
+                        )
+                    }
+                    _ => overwritten(old, new, hypotheses, sets),
+                };
+                covered |= keys[index] == offset && mem.size <= 4;
+                state.set_slot(index, value, keys);
+            }
+            // A local position holds the value only if the address is the
+            // one it seems. An incoming argument is reached by a pointer of
+            // the caller.
+            if !covered || offset >= 0 {
+                untracked(state);
+            } else if frame {
+                state.memory = state.memory.union(hypotheses);
+            }
+        }
+        // The incoming arguments list `NoAlias` as when a pointer outside
+        // the frame cannot reach them, so the result only rises with the
+        // state.
+        Place::Frame(_) | Place::AnyFrame => {
+            smash(state, new, hypotheses, cx);
+            untracked(state);
+        }
+        Place::Other => {
+            let alias = hypotheses.with(Hypothesis::NoAlias);
+            if state.escaped {
+                smash(state, new, hypotheses, cx);
+            } else {
+                // No position changes unless the hypotheses that say so fail.
+                state.assume_all(keys, hypotheses, alias);
+            }
+            untracked(state);
+        }
+    }
+}
+
+/// Every position unknown after `new` was written at an unknown place, the
+/// incoming arguments under H-NOALIAS too.
+fn smash(state: &mut State, new: Value, hypotheses: HypothesisSet, cx: &Cx<'_>) {
+    let keys = cx.keys;
+    let alias = hypotheses.with(Hypothesis::NoAlias);
+    for (index, &key) in keys.iter().enumerate() {
+        let old = state.slot(index, keys);
+        let assumed = if key >= 0 { alias } else { hypotheses };
+        let value = overwritten(old, new, assumed, cx.arena.sets());
+        if value != old {
+            state.set_slot(index, value, keys);
+        }
+    }
+}
+
 /// The value that `src` reads, zero-extended for a partial register.
-fn read(state: &State, src: Src) -> Value {
+fn read(state: &State, src: Src, site: u32, cx: &Cx<'_>) -> Value {
     match src {
         Src::Reg(View { reg, part }) => {
             let value = state.reg(reg);
-            Value::new(domain::read_part(value.kind(), part), value.hypotheses())
+            if part == Part::Full {
+                value
+            } else {
+                Value::new(
+                    domain::read_part(domain::flat(value, cx.arena.sets()), part),
+                    value.hypotheses(),
+                )
+            }
         }
         Src::Imm(value) => Value::constant(value),
-        Src::Load { regs } => Value::top_f(union_of(state, regs)),
+        Src::Load(mem) => load(state, mem, site, cx),
     }
 }
 
 /// Writes `new` into the view `dst`. A partial write also depends on the
 /// bits it keeps.
-fn write(state: &mut State, dst: View, new: Value) {
+fn write(state: &mut State, dst: View, new: Value, sets: &Sets) {
     let old = state.reg(dst.reg);
     let value = if dst.part == Part::Full {
         new
     } else {
         Value::new(
-            domain::write_part(old.kind(), dst.part, new.kind()),
+            domain::write_part(domain::flat(old, sets), dst.part, domain::flat(new, sets)),
             old.hypotheses().union(new.hypotheses()),
         )
     };
     state.regs[usize::from(dst.reg)] = value;
 }
 
-fn read_view(state: &State, view: View) -> Value {
-    read(state, Src::Reg(view))
+fn read_view(state: &State, view: View, cx: &Cx<'_>) -> Value {
+    read(state, Src::Reg(view), 0, cx)
 }
 
-/// Applies `op` to a reached state. `summaries` holds the call summaries
-/// of the flow.
-pub(crate) fn apply(state: &mut State, op: &Op, summaries: &[CallSummary]) {
+/// The kind of `value` for the arithmetic.
+fn flat(value: Value, cx: &Cx<'_>) -> Kind {
+    domain::flat(value, cx.arena.sets())
+}
+
+/// Applies `op`, the instruction at RVA `site`, to a reached state.
+pub(crate) fn apply(state: &mut State, op: &Op, site: u32, cx: &mut Cx<'_>) {
+    let esp = state.reg(ESP);
+    step(state, op, site, cx);
+    prune(state, esp, cx);
+}
+
+fn step(state: &mut State, op: &Op, site: u32, cx: &mut Cx<'_>) {
     match *op {
         Op::Generic {
             reads,
@@ -468,31 +871,78 @@ pub(crate) fn apply(state: &mut State, op: &Op, summaries: &[CallSummary]) {
             conditional,
             untracked,
             incomplete,
-        } => generic_apply(
-            state,
-            reads,
-            writes,
-            partial,
-            conditional,
-            untracked,
-            incomplete,
-        ),
+            load: loaded,
+            store: stored,
+        } => {
+            if incomplete {
+                let any = Value::top_f(union_of(state, 0xff));
+                state.regs = [any; GPRS];
+                state.forget(cx.keys, any.hypotheses(), any.hypotheses());
+                state.escaped = true;
+                return;
+            }
+            let loaded = loaded.map(|mem| load(state, mem, site, cx));
+            let mut hypotheses = union_of(state, reads);
+            let mut frame = untracked
+                || (0..GPRS as u8)
+                    .filter(|reg| reads & (1 << reg) != 0)
+                    .any(|reg| state.reg(reg).may_be_frame());
+            if let Some(loaded) = loaded {
+                hypotheses = hypotheses.union(loaded.hypotheses());
+                frame |= loaded.may_be_frame();
+            }
+            let new = Value::any(frame, hypotheses);
+            if let Some(mem) = stored {
+                store(state, mem, new, false, cx);
+            }
+            let before = state.regs;
+            for reg in 0..GPRS as u8 {
+                let bit = 1 << reg;
+                let old = before[usize::from(reg)];
+                let value = if writes & bit != 0 {
+                    new
+                } else if partial & bit != 0 {
+                    Value::new(
+                        domain::write_part(flat(old, cx), Part::Low16, new.kind()),
+                        old.hypotheses().union(hypotheses),
+                    )
+                } else {
+                    continue;
+                };
+                let value = if conditional & bit != 0 {
+                    domain::join(old, value, &mut cx.arena)
+                } else {
+                    value
+                };
+                state.regs[usize::from(reg)] = value;
+            }
+        }
         Op::Move { dst, src } => {
-            let value = read(state, src);
-            write(state, dst, value);
+            let value = read(state, src, site, cx);
+            write(state, dst, value, cx.arena.sets());
         }
-        Op::Binary { op, dst, src } => binary(state, op, dst, src),
+        Op::Store { mem, src } => {
+            let value = read(state, src, site, cx);
+            store(state, mem, value, true, cx);
+        }
+        Op::Binary { op, dst, src } => binary(state, op, dst, src, site, cx),
         Op::Unary { op, dst } => {
-            let a = read_view(state, dst);
+            let a = read_view(state, dst, cx);
+            let a_kind = flat(a, cx);
             let kind = match op {
-                UnOp::Inc => domain::add(a.kind(), Kind::Const(1)),
-                UnOp::Dec => domain::sub(a.kind(), Kind::Const(1)),
-                UnOp::Neg => domain::neg(a.kind()),
-                UnOp::Not => domain::not(a.kind()),
+                UnOp::Inc => domain::add(a_kind, Kind::Const(1)),
+                UnOp::Dec => domain::sub(a_kind, Kind::Const(1)),
+                UnOp::Neg => domain::neg(a_kind),
+                UnOp::Not => domain::not(a_kind),
             };
-            write(state, dst, Value::new(kind, a.hypotheses()));
+            write(
+                state,
+                dst,
+                Value::new(kind, a.hypotheses()),
+                cx.arena.sets(),
+            );
         }
-        Op::Shift { op, dst, count } => shift(state, op, dst, count),
+        Op::Shift { op, dst, count } => shift(state, op, dst, count, site, cx),
         Op::Lea {
             dst,
             base,
@@ -506,12 +956,12 @@ pub(crate) fn apply(state: &mut State, op: &Op, summaries: &[CallSummary]) {
             };
             let (base, index) = (operand(base), operand(index));
             let scaled = match scale {
-                2 => domain::shift(ShiftOp::Shl, index.kind(), 1),
-                4 => domain::shift(ShiftOp::Shl, index.kind(), 2),
-                8 => domain::shift(ShiftOp::Shl, index.kind(), 3),
-                _ => index.kind(),
+                2 => domain::shift(ShiftOp::Shl, flat(index, cx), 1),
+                4 => domain::shift(ShiftOp::Shl, flat(index, cx), 2),
+                8 => domain::shift(ShiftOp::Shl, flat(index, cx), 3),
+                _ => flat(index, cx),
             };
-            let sum = domain::add(domain::add(base.kind(), scaled), Kind::Const(disp));
+            let sum = domain::add(domain::add(flat(base, cx), scaled), Kind::Const(disp));
             let hypotheses = base.hypotheses().union(index.hypotheses());
             state.regs[usize::from(dst)] = Value::new(sum, hypotheses);
         }
@@ -521,68 +971,135 @@ pub(crate) fn apply(state: &mut State, op: &Op, summaries: &[CallSummary]) {
             dst,
             src,
         } => {
-            let value = read(state, src);
+            let value = read(state, src, site, cx);
             let kind = if signed {
-                domain::sign_extend(value.kind(), u32::from(width))
+                domain::sign_extend(flat(value, cx), u32::from(width))
             } else {
-                value.kind()
+                flat(value, cx)
             };
-            write(state, dst, Value::new(kind, value.hypotheses()));
+            write(
+                state,
+                dst,
+                Value::new(kind, value.hypotheses()),
+                cx.arena.sets(),
+            );
         }
         Op::CondMove { dst, src } => {
             let old = state.reg(dst.reg);
-            let value = read(state, src);
-            write(state, dst, value);
+            let value = read(state, src, site, cx);
+            write(state, dst, value, cx.arena.sets());
             let new = state.reg(dst.reg);
-            state.regs[usize::from(dst.reg)] = old.join(new);
+            state.regs[usize::from(dst.reg)] = domain::join(old, new, &mut cx.arena);
         }
         Op::SetCond { dst } => {
             write(
                 state,
                 dst,
                 Value::new(domain::bits(!1, 0), HypothesisSet::EMPTY),
+                cx.arena.sets(),
             );
         }
         Op::Xchg { a, b } => {
-            let (va, vb) = (read_view(state, a), read_view(state, b));
-            write(state, a, vb);
-            write(state, b, va);
+            let (va, vb) = (read_view(state, a, cx), read_view(state, b, cx));
+            write(state, a, vb, cx.arena.sets());
+            write(state, b, va, cx.arena.sets());
+        }
+        Op::XchgMem { reg, mem } => {
+            let loaded = load(state, mem, site, cx);
+            let old = read_view(state, reg, cx);
+            store(state, mem, old, true, cx);
+            write(state, reg, loaded, cx.arena.sets());
         }
         Op::Cdq => {
             let eax = state.reg(EAX);
-            let kind = match known_bits(eax.kind()) {
+            let eax_kind = flat(eax, cx);
+            let kind = match known_bits(eax_kind) {
                 Some((mask, value)) if mask & 0x8000_0000 != 0 => {
                     Kind::Const(((value as i32) >> 31) as u32)
                 }
-                _ => domain::unknown(&[eax.kind()]),
+                _ => domain::unknown(&[eax_kind]),
             };
             state.regs[usize::from(EDX)] = Value::new(kind, eax.hypotheses());
         }
-        Op::Push { delta } => adjust_esp(state, delta),
-        Op::Pop { dst, delta } => {
-            let esp = state.reg(ESP);
-            let loaded = Value::top_f(esp.hypotheses());
+        Op::Push { delta, src } => {
+            let value = match src {
+                Some(src) => read(state, src, site, cx),
+                None => Value::top(HypothesisSet::EMPTY),
+            };
+            adjust_esp(state, delta);
+            let size = delta.unsigned_abs().min(4) as u8;
+            store(state, Mem::stack(0, size), value, true, cx);
+        }
+        Op::PushAll { delta } => {
+            let size = (delta.unsigned_abs() / 8).min(4) as u8;
+            let regs = state.regs;
+            let mut offset = 0i32;
+            for reg in [EAX, ECX, EDX, super::domain::EBX, ESP, EBP, 4, 5] {
+                offset -= i32::from(size);
+                let value = regs[usize::from(reg)];
+                let value = if size == 4 {
+                    value
+                } else {
+                    Value::new(
+                        domain::read_part(flat(value, cx), Part::Low16),
+                        value.hypotheses(),
+                    )
+                };
+                store(state, Mem::stack(offset, size), value, true, cx);
+            }
+            adjust_esp(state, delta);
+        }
+        Op::Pop {
+            dst,
+            store: to,
+            delta,
+        } => {
+            let size = delta.unsigned_abs().min(4) as u8;
+            let loaded = load(state, Mem::stack(0, size), site, cx);
             adjust_esp(state, delta);
             if let Some(dst) = dst {
-                write(state, dst, loaded);
+                write(state, dst, loaded, cx.arena.sets());
+            }
+            if let Some(mem) = to {
+                store(state, mem, loaded, true, cx);
             }
         }
         Op::PopAll { delta } => {
-            let loaded = Value::top_f(state.reg(ESP).hypotheses());
+            let size = (delta.unsigned_abs() / 8).min(4) as u8;
+            let mut values = [Value::BOT; GPRS];
+            let order = [5u8, 4, EBP, ESP, super::domain::EBX, EDX, ECX, EAX];
+            for (at, reg) in order.into_iter().enumerate() {
+                let mem = Mem::stack(at as i32 * i32::from(size), size);
+                values[usize::from(reg)] = load(state, mem, site, cx);
+            }
             for reg in (0..GPRS as u8).filter(|&reg| reg != ESP) {
-                state.regs[usize::from(reg)] = loaded;
+                let value = values[usize::from(reg)];
+                if size == 4 {
+                    state.regs[usize::from(reg)] = value;
+                } else {
+                    write(
+                        state,
+                        View {
+                            reg,
+                            part: Part::Low16,
+                        },
+                        value,
+                        cx.arena.sets(),
+                    );
+                }
             }
             adjust_esp(state, delta);
         }
         Op::Leave => {
-            let ebp = state.reg(EBP);
-            state.regs[usize::from(ESP)] =
-                Value::new(domain::add(ebp.kind(), Kind::Const(4)), ebp.hypotheses());
-            state.regs[usize::from(EBP)] = Value::top_f(ebp.hypotheses());
+            state.regs[usize::from(ESP)] = state.reg(EBP);
+            let loaded = load(state, Mem::stack(0, 4), site, cx);
+            adjust_esp(state, 4);
+            state.regs[usize::from(EBP)] = loaded;
         }
         Op::Call { summary } => {
-            let summary = summaries.get(summary as usize).unwrap_or(&UNKNOWN_CALL);
-            call(state, summary);
+            let summary = cx.summaries.get(summary as usize).unwrap_or(&UNKNOWN_CALL);
+            let summary = *summary;
+            call(state, &summary, site, cx);
         }
         Op::Ret { pop } => adjust_esp(state, 4 + i32::from(pop)),
     }
@@ -596,12 +1113,50 @@ fn adjust_esp(state: &mut State, delta: i32) {
     );
 }
 
-fn binary(state: &mut State, op: BinOp, dst: View, src: Src) {
+/// The positions after ESP went from `before` to its current value. Those
+/// it left behind become unknown, those below it when it was not known
+/// before, and all of them when it is not a known frame address.
+fn prune(state: &mut State, before: Value, cx: &Cx<'_>) {
+    if cx.keys.is_empty() || !state.reached() {
+        return;
+    }
+    let keys = cx.keys;
+    match (before.kind(), state.reg(ESP).kind()) {
+        (Kind::Entry { reg: ESP, delta: a }, Kind::Entry { reg: ESP, delta: b }) => {
+            if b > a {
+                let low = keys.partition_point(|&key| key < a);
+                let high = keys.partition_point(|&key| key < b);
+                for index in low..high {
+                    let old = state.slot(index, keys);
+                    state.set_slot(index, Value::top_f(old.hypotheses()), keys);
+                }
+            }
+        }
+        // From an unknown ESP every position below the new one is dead, as
+        // after any rise to it, which keeps the transfer monotone.
+        (_, Kind::Entry { reg: ESP, delta: b }) => {
+            let high = keys.partition_point(|&key| key < b);
+            for index in 0..high {
+                let old = state.slot(index, keys);
+                let value = Value::top_f(old.hypotheses());
+                if value != old {
+                    state.set_slot(index, value, keys);
+                }
+            }
+        }
+        (_, _) => {
+            let esp = state.reg(ESP).hypotheses();
+            state.forget(keys, esp, esp);
+        }
+    }
+}
+
+fn binary(state: &mut State, op: BinOp, dst: View, src: Src, site: u32, cx: &mut Cx<'_>) {
     if src == Src::Reg(dst) {
         match op {
             // `sub r, r` and `xor r, r` give zero whatever `r` holds.
             BinOp::Sub | BinOp::Xor => {
-                write(state, dst, Value::constant(0));
+                write(state, dst, Value::constant(0), cx.arena.sets());
                 return;
             }
             // `and r, r` and `or r, r` keep `r`.
@@ -609,31 +1164,34 @@ fn binary(state: &mut State, op: BinOp, dst: View, src: Src) {
             BinOp::Add => {}
         }
     }
-    let a = read_view(state, dst);
-    let b = read(state, src);
+    let a = read_view(state, dst, cx);
+    let b = read(state, src, site, cx);
+    let (ka, kb) = (flat(a, cx), flat(b, cx));
     let kind = match op {
-        BinOp::Add => domain::add(a.kind(), b.kind()),
-        BinOp::Sub => domain::sub(a.kind(), b.kind()),
-        BinOp::And => domain::and(a.kind(), b.kind()),
-        BinOp::Or => domain::or(a.kind(), b.kind()),
-        BinOp::Xor => domain::xor(a.kind(), b.kind()),
+        BinOp::Add => domain::add(ka, kb),
+        BinOp::Sub => domain::sub(ka, kb),
+        BinOp::And => domain::and(ka, kb),
+        BinOp::Or => domain::or(ka, kb),
+        BinOp::Xor => domain::xor(ka, kb),
     };
     write(
         state,
         dst,
         Value::new(kind, a.hypotheses().union(b.hypotheses())),
+        cx.arena.sets(),
     );
 }
 
-fn shift(state: &mut State, op: ShiftOp, dst: View, count: Src) {
-    let a = read_view(state, dst);
-    let count_value = read(state, count);
+fn shift(state: &mut State, op: ShiftOp, dst: View, count: Src, site: u32, cx: &mut Cx<'_>) {
+    let a = read_view(state, dst, cx);
+    let count_value = read(state, count, site, cx);
     let hypotheses = a.hypotheses().union(count_value.hypotheses());
-    let amount = match count_value.kind() {
+    let amount = match flat(count_value, cx) {
         Kind::Const(value) => Some(value & 31),
         Kind::Bits { mask, value } if mask & 31 == 31 => Some(value & 31),
         _ => None,
     };
+    let a_kind = flat(a, cx);
     let kind = match amount {
         // The value stays, and now depends on the count being zero.
         Some(0) => {
@@ -644,67 +1202,78 @@ fn shift(state: &mut State, op: ShiftOp, dst: View, count: Src) {
         Some(amount) => {
             let operand = match (op, dst.part) {
                 // An arithmetic shift of a field shifts its own sign in.
-                (ShiftOp::Sar, Part::Low8 | Part::High8) => domain::sign_extend(a.kind(), 8),
-                (ShiftOp::Sar, Part::Low16) => domain::sign_extend(a.kind(), 16),
-                _ => a.kind(),
+                (ShiftOp::Sar, Part::Low8 | Part::High8) => domain::sign_extend(a_kind, 8),
+                (ShiftOp::Sar, Part::Low16) => domain::sign_extend(a_kind, 16),
+                _ => a_kind,
             };
             domain::shift(op, operand, amount)
         }
-        None => domain::unknown(&[a.kind(), count_value.kind()]),
+        None => domain::unknown(&[a_kind, flat(count_value, cx)]),
     };
-    write(state, dst, Value::new(kind, hypotheses));
+    write(state, dst, Value::new(kind, hypotheses), cx.arena.sets());
 }
 
-#[allow(clippy::too_many_arguments)]
-fn generic_apply(
-    state: &mut State,
-    reads: u8,
-    writes: u8,
-    partial: u8,
-    conditional: u8,
-    untracked: bool,
-    incomplete: bool,
-) {
-    if incomplete {
-        let loaded = Value::top_f(union_of(state, 0xff));
-        state.regs = [loaded; GPRS];
-        return;
-    }
-    let hypotheses = union_of(state, reads);
-    let frame = untracked
-        || (0..GPRS as u8)
-            .filter(|reg| reads & (1 << reg) != 0)
-            .any(|reg| state.reg(reg).may_be_frame());
-    let new = if frame { Kind::TopF } else { Kind::Top };
-    let before = *state;
-    for reg in 0..GPRS as u8 {
-        let bit = 1 << reg;
-        let old = before.reg(reg);
-        let value = if writes & bit != 0 {
-            Value::new(new, hypotheses)
-        } else if partial & bit != 0 {
-            Value::new(
-                domain::write_part(old.kind(), Part::Low16, new),
-                old.hypotheses().union(hypotheses),
-            )
-        } else {
-            continue;
+/// The state after a call with `summary` at RVA `site`.
+///
+/// The callee receives EAX, ECX, EDX, the arguments it removes and whatever
+/// escaped. A callee that removes an unknown amount removes the pushed
+/// arguments up to the entry stack pointer, or, called with ESP at or above
+/// it, any of the incoming arguments. When what it receives may hold a frame
+/// address, the callee may keep it, return it or store it, so the escape
+/// turns on, every position becomes unknown and the destroyed registers
+/// `TopF`. Otherwise, under H-ABI, the results are `Origin(site,
+/// CallResult)` and the other destroyed registers `Top`, and the positions
+/// above the arguments keep their values. The positions below ESP (the frame
+/// of the callee and the return address) and the arguments it removes
+/// become `TopF`, since the callee may leave its own frame addresses there.
+/// For the same reason the escape turns on when the arguments it removes
+/// may reach the incoming ones, or ESP is an unknown frame address.
+pub(crate) fn call(state: &mut State, summary: &CallSummary, site: u32, cx: &mut Cx<'_>) {
+    let keys = cx.keys;
+    let esp = state.reg(ESP);
+    let offset = match esp.kind() {
+        Kind::Entry { reg: ESP, delta } => Some(delta),
+        _ => None,
+    };
+    // The end of the arguments the callee removes, from the entry stack
+    // pointer.
+    let end = offset.map(|at| match summary.stack {
+        StackDelta::CalleePops(bytes) => at.saturating_add(i32::from(bytes)),
+        StackDelta::Unknown if at < 0 => 0,
+        StackDelta::Unknown => i32::MAX,
+    });
+    // What the callee receives, and the hypotheses that say it holds no
+    // frame address.
+    // A byte of the arguments that no position covers may hold a frame
+    // address the analysis does not see, the garbage below the entry or a
+    // frame address that an earlier callee left.
+    let mut given = state.escaped
+        || match (offset, end) {
+            (Some(at), Some(end)) => !covered(keys, at, end),
+            _ => esp.may_be_frame(),
         };
-        let value = if conditional & bit != 0 {
-            old.join(value)
-        } else {
-            value
-        };
-        state.regs[usize::from(reg)] = value;
+    // Where the arguments are depends on ESP.
+    let mut received = state.memory.union(esp.hypotheses());
+    for reg in [EAX, ECX, EDX] {
+        let value = state.reg(reg);
+        given |= value.may_be_frame();
+        received = received.union(value.hypotheses());
     }
-}
-
-/// The registers after a call with `summary`. A destroyed register holds
-/// any value, a frame address included, since the callee may leave in it an
-/// address of the frame of the caller derived from its own ESP.
-pub(crate) fn call(state: &mut State, summary: &CallSummary) {
+    for (index, &key) in keys.iter().enumerate() {
+        let passed = match (offset, end) {
+            (Some(at), Some(end)) => key >= at && key < end,
+            _ => true,
+        };
+        if passed {
+            let value = state.slot(index, keys);
+            given |= value.may_be_frame();
+            received = received.union(value.hypotheses());
+        }
+    }
+    let abi = received.with(Hypothesis::AbiAssumed);
     let destroyed = (summary.clobbers.0 | summary.result.0) as u8;
-    let before = *state;
+    let results = summary.result.0 as u8;
+    let before = state.regs;
     for reg in (0..GPRS as u8).filter(|&reg| reg != ESP) {
         let kept = summary
             .preserved
@@ -714,11 +1283,21 @@ pub(crate) fn call(state: &mut State, summary: &CallSummary) {
                 Some(set.unwrap_or_default().union(preservation.hypotheses()))
             });
         state.regs[usize::from(reg)] = match kept {
-            Some(hypotheses) if destroyed & (1 << reg) == 0 => before.reg(reg).assuming(hypotheses),
-            _ => Value::top_f(HypothesisSet::EMPTY),
+            Some(hypotheses) if destroyed & (1 << reg) == 0 => {
+                before[usize::from(reg)].assuming(hypotheses)
+            }
+            _ if given => Value::top_f(abi),
+            _ if results & (1 << reg) != 0 => Value::new(
+                Kind::Origin {
+                    site,
+                    kind: OriginKind::CallResult,
+                    frame: false,
+                },
+                abi,
+            ),
+            _ => Value::top(abi),
         };
     }
-    let esp = before.reg(ESP);
     state.regs[usize::from(ESP)] = match summary.stack {
         StackDelta::CalleePops(bytes) => Value::new(
             domain::add(esp.kind(), Kind::Const(u32::from(bytes))),
@@ -726,6 +1305,35 @@ pub(crate) fn call(state: &mut State, summary: &CallSummary) {
         ),
         StackDelta::Unknown => Value::top_f(HypothesisSet::EMPTY),
     };
+    let reaches_args = match end {
+        Some(end) => end > 0,
+        None => esp.may_be_frame(),
+    };
+    let stack = esp.hypotheses().union(summary.stack_hypotheses).union(abi);
+    let alias = stack.with(Hypothesis::NoAlias);
+    if given {
+        state.forget(keys, stack, alias);
+        state.escaped = true;
+        state.memory = state.memory.union(abi);
+    } else if let (Some(_), Some(end)) = (offset, end) {
+        // The positions above the arguments stay under the hypotheses, those
+        // below their end become any value.
+        state.assume_all(keys, stack, alias);
+        let below = keys.partition_point(|&key| key < end);
+        for index in 0..below {
+            let old = state.slot(index, keys);
+            let value = Value::top_f(old.hypotheses());
+            if value != old {
+                state.set_slot(index, value, keys);
+            }
+        }
+        state.escaped |= reaches_args;
+        state.memory = state.memory.union(abi);
+    } else {
+        state.forget(keys, stack, alias);
+        state.escaped |= reaches_args;
+        state.memory = state.memory.union(abi);
+    }
     // The values after a call that may not return hold for the executions
     // where it returns, so only the reach of the point depends on it.
     if summary.flow != CallFlow::Returns {
@@ -733,7 +1341,111 @@ pub(crate) fn call(state: &mut State, summary: &CallSummary) {
     }
 }
 
-/// Whether `kind` is an exact stack position that two points can compare.
+/// Whether the positions of `keys`, four bytes each, cover every byte of
+/// `[start, end)`.
+fn covered(keys: &Keys, start: i32, end: i32) -> bool {
+    let mut next = i64::from(start);
+    for &key in keys {
+        let key = i64::from(key);
+        if next >= i64::from(end) {
+            break;
+        }
+        if key > next {
+            return false;
+        }
+        next = next.max(key + 4);
+    }
+    next >= i64::from(end)
+}
+
+/// Whether `value` is an exact stack position that two points can compare.
 pub(crate) fn known_esp(value: Value) -> Option<Kind> {
     value.is_atom().then(|| value.kind())
+}
+
+/// Calls `f` with every memory operand that `op` reads or writes, the stack
+/// accesses of pushes and pops included, with the state before it.
+pub(crate) fn memory_operands(op: &Op, mut f: impl FnMut(Mem)) {
+    let src = |src: Src, f: &mut dyn FnMut(Mem)| {
+        if let Src::Load(mem) = src {
+            f(mem);
+        }
+    };
+    match *op {
+        Op::Generic { load, store, .. } => {
+            load.into_iter().chain(store).for_each(&mut f);
+        }
+        Op::Move { src: s, .. }
+        | Op::Binary { src: s, .. }
+        | Op::Extend { src: s, .. }
+        | Op::CondMove { src: s, .. }
+        | Op::Shift { count: s, .. } => src(s, &mut f),
+        Op::Store { mem, src: s } => {
+            src(s, &mut f);
+            f(mem);
+        }
+        Op::XchgMem { mem, .. } => f(mem),
+        Op::Push { delta, src: s } => {
+            if let Some(s) = s {
+                src(s, &mut f);
+            }
+            f(Mem::stack(delta, delta.unsigned_abs().min(4) as u8));
+        }
+        Op::PushAll { delta } => {
+            let size = (delta.unsigned_abs() / 8).min(4) as u8;
+            for at in 1..=8 {
+                f(Mem::stack(-at * i32::from(size), size));
+            }
+        }
+        Op::Pop { store, delta, .. } => {
+            f(Mem::stack(0, delta.unsigned_abs().min(4) as u8));
+            if let Some(mem) = store {
+                // The address of a pop into memory uses ESP after the pop.
+                f(Mem {
+                    disp: if mem.base == ESP {
+                        mem.disp.wrapping_add(delta as u32)
+                    } else {
+                        mem.disp
+                    },
+                    ..mem
+                });
+            }
+        }
+        Op::PopAll { delta } => {
+            let size = (delta.unsigned_abs() / 8).min(4) as u8;
+            for at in 0..8 {
+                f(Mem::stack(at * i32::from(size), size));
+            }
+        }
+        Op::Leave => f(Mem {
+            base: EBP,
+            ..Mem::stack(0, 4)
+        }),
+        Op::Unary { .. }
+        | Op::Lea { .. }
+        | Op::SetCond { .. }
+        | Op::Xchg { .. }
+        | Op::Cdq
+        | Op::Call { .. }
+        | Op::Ret { .. } => {}
+    }
+}
+
+/// [`apply`] in the arena of the tests, with the positions `keys`.
+#[cfg(test)]
+pub(crate) fn apply_test(
+    state: &mut State,
+    op: &Op,
+    site: u32,
+    summaries: &[CallSummary],
+    keys: &Keys,
+) {
+    domain::with_test_sets(|sets| {
+        let mut cx = Cx {
+            summaries,
+            keys,
+            arena: Arena::Building(sets),
+        };
+        apply(state, op, site, &mut cx);
+    });
 }

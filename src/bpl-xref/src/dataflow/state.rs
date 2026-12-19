@@ -1,44 +1,92 @@
-//! Register states at a point.
+//! Register, stack and memory states at a point.
 
-use super::domain::{GPRS, Gpr, Kind, Value};
+use super::domain::{self, Arena, GPRS, Gpr, Kind, Sets, Value};
 use super::hypotheses::{Hypothesis, HypothesisSet};
 
-/// The eight registers at one point, and whether the point is reached only
-/// if a call that may not return returns. A point that no execution reaches
-/// has every register `Bot`, and a reached point has none.
+/// The stack positions of a flow, `K(f)`. Each key is the offset of a dword
+/// from the entry stack pointer (`Entry(ESP, e)`), sorted, at most
+/// [`MAX_KEYS`] of them.
+pub type Keys = [i32];
+
+/// Most stack positions of one flow.
+pub const MAX_KEYS: usize = 128;
+
+/// The eight registers, the stack positions and the escape bit at one point,
+/// and whether the point is reached only if a call that may not return
+/// returns. A point that no execution reaches has every register `Bot`, and a
+/// reached point has none.
+///
+/// Positions are kept sparse, by their index in the keys of the flow, and a
+/// missing one holds what `base` gives. A local holds `TopF` and an incoming
+/// argument its entry value, or `TopF` once every position was forgotten at
+/// once, each with the hypotheses of its side. Joins keep one form for each
+/// state (`State::normalize`). A position whose value is unknown holds
+/// `TopF` or `Top`, never `Bot`.
+///
+/// `escaped` tells that a frame address may be stored where no position
+/// follows it (memory outside the stack, a position outside the keys) or
+/// given to a callee. While it is off, a pointer that is not a frame address
+/// cannot reach a local position, and memory outside the positions holds no
+/// frame address. `memory` holds the hypotheses that this rests on, and
+/// grows on every path, the escaped ones included, so that the transfers
+/// stay monotone.
 ///
 /// The reach mark is not a hypothesis of the values. A value at a point
 /// speaks only of the executions that reach the point, so it does not depend
 /// on a call returning. The mark is true when every path from the entry
 /// crosses such a call, the join is their conjunction, and `true` is the
 /// lower element.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct State {
     pub(crate) regs: [Value; GPRS],
+    pub(crate) slots: Slots,
+    pub(crate) base: Base,
+    pub(crate) escaped: bool,
+    pub(crate) memory: HypothesisSet,
     pub(crate) needs_return: bool,
 }
 
 impl State {
     pub const UNREACHED: State = State {
         regs: [Value::BOT; GPRS],
+        slots: Slots::EMPTY,
+        base: Base::INITIAL,
+        escaped: false,
+        memory: HypothesisSet::EMPTY,
         needs_return: true,
     };
 
-    /// The state at the function entry, each register its own entry value.
+    /// The state at the function entry, each register its own entry value,
+    /// each position its initial value and no escape.
     pub fn entry() -> State {
         State {
             regs: std::array::from_fn(|reg| Value::entry(reg as Gpr, 0)),
+            slots: Slots::EMPTY,
+            base: Base::INITIAL,
+            escaped: false,
+            memory: HypothesisSet::EMPTY,
             needs_return: false,
         }
     }
 
     /// The state that an exception handler receives from a block whose entry
     /// has the reach mark `needs_return`. The RTL gives control with every
-    /// register undefined, the frame pointer included until its restoration
-    /// is measured.
-    pub fn havoc(needs_return: bool) -> State {
+    /// register undefined, the frame pointer included unless `ebp` gives it,
+    /// every position unknown and the escape on.
+    pub fn havoc(needs_return: bool, ebp: Option<Value>) -> State {
+        let mut regs = [Value::top_f(HypothesisSet::EMPTY); GPRS];
+        if let Some(ebp) = ebp {
+            regs[usize::from(super::domain::EBP)] = ebp;
+        }
         State {
-            regs: [Value::top_f(HypothesisSet::EMPTY); GPRS],
+            regs,
+            slots: Slots::EMPTY,
+            base: Base {
+                forgotten: true,
+                ..Base::INITIAL
+            },
+            escaped: true,
+            memory: HypothesisSet::EMPTY,
             needs_return,
         }
     }
@@ -51,37 +99,236 @@ impl State {
         self.regs[usize::from(reg)]
     }
 
+    /// The value of the position at `index` of `keys`.
+    pub fn slot(&self, index: usize, keys: &Keys) -> Value {
+        match self
+            .slots
+            .binary_search_by_key(&(index as u8), |&(at, _)| at)
+        {
+            Ok(found) => self.slots[found].1,
+            Err(_) => self.base.absent(keys[index]),
+        }
+    }
+
+    /// Sets the position at `index`, dropping it when it holds its initial
+    /// value.
+    pub(crate) fn set_slot(&mut self, index: usize, value: Value, keys: &Keys) {
+        let at = index as u8;
+        let initial = self.base.absent(keys[index]);
+        match self.slots.binary_search_by_key(&at, |&(key, _)| key) {
+            Ok(found) if value == initial => self.slots.remove(found),
+            Ok(found) if self.slots[found].1 == value => {}
+            Ok(found) => self.slots.list()[found].1 = value,
+            Err(_) if value == initial => {}
+            Err(place) => {
+                // Exact capacity, since the bytes of the positions count
+                // toward the memory ceiling of the flow.
+                let list = self.slots.list();
+                list.reserve_exact(1);
+                list.insert(place, (at, value));
+            }
+        }
+    }
+
+    /// Gives the positions the one form that their values determine, so
+    /// that equal states compare equal. Each side takes as its base the
+    /// value of its first position that a base can give, and lists the
+    /// others that differ from it.
+    pub(crate) fn normalize(&mut self, keys: &Keys) {
+        let values: Vec<Value> = (0..keys.len())
+            .map(|index| self.slot(index, keys))
+            .collect();
+        self.set_slots(&values, keys);
+    }
+
+    /// Sets every position, `values` in the order of `keys`, in the form
+    /// that [`normalize`](Self::normalize) gives.
+    fn set_slots(&mut self, values: &[Value], keys: &Keys) {
+        let split = keys.partition_point(|&key| key < 0);
+        let mut base = Base::INITIAL;
+        if let Some(value) = values[..split]
+            .iter()
+            .find(|value| value.kind() == Kind::TopF)
+        {
+            base.locals = value.hypotheses();
+        }
+        if let Some(value) = values
+            .iter()
+            .zip(keys)
+            .skip(split)
+            .find_map(|(&value, &key)| {
+                (value.kind() == Kind::TopF || value == entry_arg(key, value.hypotheses()))
+                    .then_some(value)
+            })
+        {
+            base.forgotten = value.kind() == Kind::TopF;
+            base.args = value.hypotheses();
+        }
+        let mut list: Vec<(u8, Value)> = values
+            .iter()
+            .zip(keys)
+            .enumerate()
+            .filter(|&(_, (&value, &key))| value != base.absent(key))
+            .map(|(index, (&value, _))| (index as u8, value))
+            .collect();
+        list.shrink_to_fit();
+        self.base = base;
+        self.slots = if list.is_empty() {
+            Slots::EMPTY
+        } else {
+            Slots(Some(Box::new(list)))
+        };
+    }
+
+    /// Every position `TopF`, with `locals` or `args` and the hypotheses of
+    /// every position of its side, which keeps the transfers monotone. Any
+    /// value holds whatever its hypotheses, so their union loses nothing.
+    pub(crate) fn forget(&mut self, keys: &Keys, locals: HypothesisSet, args: HypothesisSet) {
+        let (mut low, mut high) = (self.base.locals.union(locals), self.base.args.union(args));
+        for &(at, value) in self.slots.iter() {
+            if keys[usize::from(at)] >= 0 {
+                high = high.union(value.hypotheses());
+            } else {
+                low = low.union(value.hypotheses());
+            }
+        }
+        self.slots = Slots::EMPTY;
+        self.base = Base {
+            forgotten: true,
+            locals: if has_locals(keys) {
+                low
+            } else {
+                HypothesisSet::EMPTY
+            },
+            args: if has_args(keys) {
+                high
+            } else {
+                HypothesisSet::EMPTY
+            },
+        };
+    }
+
+    /// Every position with `locals` or `args` more, as a write that cannot
+    /// reach any of them unless those hypotheses fail.
+    pub(crate) fn assume_all(&mut self, keys: &Keys, locals: HypothesisSet, args: HypothesisSet) {
+        if has_locals(keys) {
+            self.base.locals = self.base.locals.union(locals);
+        }
+        if has_args(keys) {
+            self.base.args = self.base.args.union(args);
+        }
+        if let Some(list) = &mut self.slots.0 {
+            for (at, value) in list.iter_mut() {
+                let added = if keys[usize::from(*at)] >= 0 {
+                    args
+                } else {
+                    locals
+                };
+                *value = value.assuming(added);
+            }
+        }
+        // A position may now equal what the base gives.
+        let explicit: Vec<(u8, Value)> = self.slots.to_vec();
+        for (at, value) in explicit {
+            self.set_slot(usize::from(at), value, keys);
+        }
+    }
+
     /// Joins `other` into `self`, and tells whether `self` changed.
-    pub fn join_from(&mut self, other: &State) -> bool {
+    pub(crate) fn join_from(&mut self, other: &State, keys: &Keys, arena: &mut Arena<'_>) -> bool {
+        if !other.reached() {
+            return false;
+        }
+        if !self.reached() {
+            *self = other.clone();
+            self.normalize(keys);
+            return true;
+        }
         let mut changed = false;
         if self.needs_return && !other.needs_return {
             self.needs_return = false;
             changed = true;
         }
+        if other.escaped && !self.escaped {
+            self.escaped = true;
+            changed = true;
+        }
+        let memory = self.memory.union(other.memory);
+        if memory != self.memory {
+            self.memory = memory;
+            changed = true;
+        }
         for (mine, theirs) in self.regs.iter_mut().zip(other.regs.iter()) {
-            let joined = mine.join(*theirs);
+            let joined = domain::join(*mine, *theirs, arena);
             if joined != *mine {
                 *mine = joined;
                 changed = true;
             }
         }
+        if self.slots != other.slots || self.base != other.base {
+            // The base of a side may change while every position keeps its
+            // value, so the change is read from the values.
+            let before: Vec<Value> = (0..keys.len())
+                .map(|index| self.slot(index, keys))
+                .collect();
+            let joined: Vec<Value> = before
+                .iter()
+                .enumerate()
+                .map(|(index, &mine)| domain::join(mine, other.slot(index, keys), arena))
+                .collect();
+            if joined != before {
+                changed = true;
+                self.set_slots(&joined, keys);
+            }
+        }
         changed
     }
 
-    pub fn leq(&self, other: &State) -> bool {
+    /// Applies [`domain::alpha`] to every register and position.
+    pub(crate) fn abstract_loop(&mut self, keys: &Keys) {
+        if !self.reached() {
+            return;
+        }
+        for value in &mut self.regs {
+            *value = domain::alpha(*value);
+        }
+        let slots = std::mem::take(&mut self.slots);
+        for &(at, value) in slots.iter() {
+            self.set_slot(usize::from(at), domain::alpha(value), keys);
+        }
+    }
+
+    pub(crate) fn leq(&self, other: &State, keys: &Keys, sets: &Sets) -> bool {
+        if !self.reached() {
+            return true;
+        }
+        if !other.reached() {
+            return false;
+        }
         (self.needs_return || !other.needs_return)
+            && (!self.escaped || other.escaped)
+            && self.memory.is_subset(other.memory)
             && self
                 .regs
                 .iter()
                 .zip(other.regs.iter())
-                .all(|(mine, theirs)| mine.leq(*theirs))
+                .all(|(mine, theirs)| domain::leq(*mine, *theirs, sets))
+            && (0..keys.len())
+                .all(|index| domain::leq(self.slot(index, keys), other.slot(index, keys), sets))
     }
 
-    /// Union of the hypotheses of every register.
+    /// Union of the hypotheses of every register, position and of the
+    /// escape bit.
     pub fn hypotheses(&self) -> HypothesisSet {
-        self.regs.iter().fold(HypothesisSet::EMPTY, |set, value| {
+        let regs = self.regs.iter().fold(HypothesisSet::EMPTY, |set, value| {
             set.union(value.hypotheses())
-        })
+        });
+        self.slots.iter().fold(
+            regs.union(self.memory)
+                .union(self.base.locals)
+                .union(self.base.args),
+            |set, &(_, value)| set.union(value.hypotheses()),
+        )
     }
 
     /// Whether every path to the point crosses a call that may not return.
@@ -89,6 +336,11 @@ impl State {
     /// consumer reads `reached` first.
     pub fn needs_return(&self) -> bool {
         self.needs_return
+    }
+
+    /// Whether a frame address may be stored where no position follows it.
+    pub fn escaped(&self) -> bool {
+        self.escaped
     }
 
     /// The hypotheses that a claim that the point is reached depends on,
@@ -100,12 +352,114 @@ impl State {
             HypothesisSet::EMPTY
         }
     }
+
+    /// Bytes of the positions beyond the state itself.
+    pub(crate) fn heap_bytes(&self) -> u64 {
+        self.slots.heap_bytes()
+    }
 }
 
-/// The registers before one instruction, as [`super::Solution::state_before`]
-/// computes them. `is_fact` tells whether they come from an exact solution or
-/// from a diagnostic.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+/// What a position that a state does not list holds. Locals hold `TopF`,
+/// incoming arguments their entry value until every position is forgotten,
+/// each with the hypotheses of its side. A side without keys has none.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(crate) struct Base {
+    forgotten: bool,
+    locals: HypothesisSet,
+    args: HypothesisSet,
+}
+
+impl Base {
+    pub(crate) const INITIAL: Base = Base {
+        forgotten: false,
+        locals: HypothesisSet::EMPTY,
+        args: HypothesisSet::EMPTY,
+    };
+
+    fn absent(self, key: i32) -> Value {
+        if key < 0 {
+            Value::top_f(self.locals)
+        } else if self.forgotten {
+            Value::top_f(self.args)
+        } else {
+            entry_arg(key, self.args)
+        }
+    }
+}
+
+fn entry_arg(offset: i32, hypotheses: HypothesisSet) -> Value {
+    Value::new(Kind::Arg { offset, delta: 0 }, hypotheses)
+}
+
+fn has_locals(keys: &Keys) -> bool {
+    keys.first().is_some_and(|&key| key < 0)
+}
+
+fn has_args(keys: &Keys) -> bool {
+    keys.last().is_some_and(|&key| key >= 0)
+}
+
+/// The positions of a state that differ from their initial value, by index
+/// in the keys. A state without any, the most common, holds one null
+/// pointer, so that a block entry stays near the size of its registers.
+// The box keeps the pointer thin, a `Vec` would add 16 bytes to every state.
+#[allow(clippy::box_collection)]
+#[derive(Clone, Debug, Default, Eq, Hash, PartialEq)]
+pub(crate) struct Slots(Option<Box<Vec<(u8, Value)>>>);
+
+impl Slots {
+    pub(crate) const EMPTY: Slots = Slots(None);
+
+    fn list(&mut self) -> &mut Vec<(u8, Value)> {
+        self.0.get_or_insert_with(Box::default)
+    }
+
+    fn remove(&mut self, index: usize) {
+        if let Some(list) = &mut self.0 {
+            list.remove(index);
+            if list.is_empty() {
+                self.0 = None;
+            }
+        }
+    }
+
+    fn heap_bytes(&self) -> u64 {
+        self.0.as_ref().map_or(0, |list| {
+            (size_of::<Vec<(u8, Value)>>() + list.capacity() * size_of::<(u8, Value)>()) as u64
+        })
+    }
+}
+
+impl std::ops::Deref for Slots {
+    type Target = [(u8, Value)];
+
+    fn deref(&self) -> &Self::Target {
+        self.0.as_deref().map_or(&[], Vec::as_slice)
+    }
+}
+
+#[cfg(test)]
+impl State {
+    /// [`State::leq`] in the arena of the tests.
+    pub(crate) fn leq_test(&self, other: &State, keys: &Keys) -> bool {
+        domain::with_test_sets(|sets| self.leq(other, keys, sets))
+    }
+}
+
+/// A position after a write that may change it without replacing it, `Top`
+/// or `TopF` by what the old and the new value may hold.
+pub(crate) fn overwritten(old: Value, new: Value, hypotheses: HypothesisSet, sets: &Sets) -> Value {
+    let kind = domain::unknown(&[domain::flat(old, sets), domain::flat(new, sets)]);
+    Value::new(
+        kind,
+        old.hypotheses().union(new.hypotheses()).union(hypotheses),
+    )
+}
+
+/// The registers and positions before one instruction, as
+/// [`super::Solution::state_before`] computes them. `is_fact` tells whether
+/// they come from an exact solution or from a diagnostic.
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct StateView {
     pub(crate) state: State,
     pub(crate) exact: bool,

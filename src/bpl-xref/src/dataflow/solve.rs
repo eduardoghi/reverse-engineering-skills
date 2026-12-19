@@ -1,44 +1,62 @@
-//! Worklist fixed point over the blocks of one flow.
+//! Worklist fixed point over the blocks of one flow, in two phases.
 //!
-//! The state of each block is kept at its entry. A visit applies the
-//! micro-operations of the block to a copy of that state and joins the
-//! result into every successor, `havoc` for an exception handler edge. A
-//! successor whose entry changed is queued again. Every change raises an
-//! entry strictly in a lattice of height `GPRS * VALUE_HEIGHT + 1` (the
-//! registers and the reach mark), so a block is visited at most that many
-//! times plus one, whatever the visit order, and the result is the least
-//! fixed point, the same for every order.
+//! Phase 1 runs with no stack position and gives ESP and EBP before every
+//! instruction. The positions of the flow, `K(f)`, are the offsets of every
+//! memory operand whose base is ESP or EBP, without an index, that phase 1
+//! resolves to a frame address, and the positions that pushes write. Beyond
+//! [`MAX_KEYS`], the ones of smallest absolute offset stay, ties to the lower
+//! offset. Phase 2 runs with those positions. The positions affect only the
+//! precision, since an access outside them follows the rules of an unknown
+//! position.
+//!
+//! In each phase the state of each block is kept at its entry. A visit
+//! applies the micro-operations of the block to a copy of that state and
+//! joins the result into every successor, `havoc` for an exception handler
+//! edge. At a loop head, a target of a back edge of the depth-first search
+//! from the entry (exception edges included), the join is followed by
+//! [`domain::alpha`], an upper closure, so the fixed point is still the least
+//! one and the same for every visit order. A successor whose entry changed is
+//! queued again. Every change raises an entry strictly in a lattice of height
+//! [`state_height`], so a block is visited at most that many times plus one.
 //!
 //! Each visit also unites the hypotheses of the state after every
 //! operation. A state of an earlier visit is below the final one at the same
 //! point, so the union over all visits is the union over every point of the
 //! fixed point.
 //!
-//! Work is charged before each visit, the steps of its operations and the
-//! comparisons of its joins, so a quota stops the iteration before any
-//! state is computed past it and no partial state is ever a result.
+//! Work is charged before each visit and each join, so a quota stops the
+//! iteration before any state is computed past it and no partial state is
+//! ever a result. The bytes of the entry states and of the sets are checked
+//! against the ceiling of the flow after every change.
 
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 
-use super::domain::{ESP, GPRS, Kind, VALUE_HEIGHT, Value};
+use super::domain::{Arena, EBP, ESP, GPRS, Kind, Sets, VALUE_HEIGHT, Value};
 use super::effects::CallSummary;
-use super::hypotheses::HypothesisSet;
-use super::state::State;
-use super::transfer::{Op, apply, known_esp};
+use super::hypotheses::{Hypothesis, HypothesisSet};
+use super::state::{Keys, MAX_KEYS, State};
+use super::transfer::{self, Cx, NO_REG, Op, Place, apply, known_esp};
 use crate::locate::Exhaustion;
 
 /// Work of one transfer step.
 pub(crate) const STEP_WORK: u64 = 8;
-/// Work of comparing one register in a join.
+/// Work of comparing one location in a join.
 pub(crate) const JOIN_WORK: u64 = 1;
 /// Work of ordering one block and one successor.
 pub(crate) const ORDER_WORK: u64 = 1;
 /// Work of checking one block and one successor for a stack conflict.
 pub(crate) const CHECK_WORK: u64 = 1;
 
-/// Strict rises of a block entry state, which bound its visits.
-pub const STATE_HEIGHT: u32 = GPRS as u32 * VALUE_HEIGHT + 1;
+/// Strict rises of a block entry state with `keys` positions, which bound
+/// its visits. The locations, the escape bit with its hypotheses and the
+/// reach mark.
+pub fn state_height(keys: usize) -> u32 {
+    (GPRS + keys) as u32 * VALUE_HEIGHT + 1 + 6 + 1
+}
+
+/// The height without positions, the bound of phase 1.
+pub const STATE_HEIGHT: u32 = GPRS as u32 * VALUE_HEIGHT + 1 + 6 + 1;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct Block {
@@ -57,13 +75,18 @@ pub(crate) struct Succ {
     pub target: u32,
     /// An exception handler edge, which delivers `havoc`.
     pub exceptional: bool,
+    /// For a handler edge with the evidence of H-EBP-HANDLER, the operation
+    /// of the block that pushes the frame pointer the RTL gives back.
+    pub ebp_at: Option<u32>,
 }
 
-/// The micro-operations and successors of one flow.
+/// The micro-operations and successors of one flow. `sites` holds the RVA of
+/// the instruction of each operation.
 #[derive(Debug, Default)]
 pub(crate) struct Program {
     pub blocks: Vec<Block>,
     pub ops: Vec<Op>,
+    pub sites: Vec<u32>,
     pub succs: Vec<Succ>,
     pub entry: u32,
     pub summaries: Vec<CallSummary>,
@@ -74,27 +97,67 @@ impl Program {
         &self.ops[block.first_op as usize..(block.first_op + block.ops) as usize]
     }
 
+    pub fn sites(&self, block: &Block) -> &[u32] {
+        &self.sites[block.first_op as usize..(block.first_op + block.ops) as usize]
+    }
+
     pub fn succs(&self, block: &Block) -> &[Succ] {
         &self.succs[block.first_succ as usize..(block.first_succ + block.succs) as usize]
     }
 
-    /// The state after the operations of `block` from `entry`.
-    pub fn exit(&self, block: &Block, entry: &State) -> State {
-        let mut seen = HypothesisSet::EMPTY;
-        self.exit_seen(block, entry, &mut seen)
-    }
-
-    /// `exit`, uniting into `seen` the hypotheses of the state at every
-    /// point of the block.
-    pub fn exit_seen(&self, block: &Block, entry: &State, seen: &mut HypothesisSet) -> State {
-        let mut state = *entry;
+    /// The state after the operations of `block` from `entry`, uniting into
+    /// `seen` the hypotheses of the state at every point, with the frame
+    /// pointers that its handler edges ask for.
+    pub(crate) fn exit_seen(
+        &self,
+        block: &Block,
+        entry: &State,
+        cx: &mut Cx<'_>,
+        seen: &mut HypothesisSet,
+        ebps: &mut Vec<(u32, Value)>,
+    ) -> State {
+        let mut state = entry.clone();
         *seen = seen.union(state.hypotheses());
-        for op in self.ops(block) {
-            apply(&mut state, op, &self.summaries);
-            *seen = seen.union(state.hypotheses());
+        let wanted = self
+            .succs(block)
+            .iter()
+            .filter_map(|succ| succ.ebp_at)
+            .collect::<Vec<_>>();
+        for (at, (op, &site)) in self.ops(block).iter().zip(self.sites(block)).enumerate() {
+            if wanted.contains(&(at as u32)) {
+                ebps.push((at as u32, state.reg(EBP)));
+            }
+            apply(&mut state, op, site, cx);
+            *seen = seen.union(if touches_memory(op) {
+                state.hypotheses()
+            } else {
+                regs_hypotheses(&state)
+            });
         }
         state
     }
+}
+
+fn regs_hypotheses(state: &State) -> HypothesisSet {
+    state
+        .regs
+        .iter()
+        .fold(state.memory, |set, value| set.union(value.hypotheses()))
+}
+
+/// Whether `op` may change a stack position or the escape bit.
+fn touches_memory(op: &Op) -> bool {
+    !matches!(
+        op,
+        Op::Move {
+            src: transfer::Src::Reg(_) | transfer::Src::Imm(_),
+            ..
+        } | Op::Unary { .. }
+            | Op::Lea { .. }
+            | Op::SetCond { .. }
+            | Op::Xchg { .. }
+            | Op::Cdq
+    )
 }
 
 /// Order in which the worklist takes the queued blocks. The fixed point does
@@ -110,9 +173,14 @@ pub enum VisitOrder {
     Shuffled(u64),
 }
 
-/// Charges the work of the dataflow before it is done.
+/// Charges the work of the dataflow before it is done, and checks the bytes
+/// of its states.
 pub(crate) trait Meter {
     fn charge(&mut self, units: u64) -> Result<(), Exhaustion>;
+    /// The bytes that the states of the iteration hold now.
+    fn hold(&mut self, _bytes: u64) -> Result<(), Exhaustion> {
+        Ok(())
+    }
 }
 
 /// A meter that never refuses, for the tests.
@@ -135,6 +203,26 @@ pub struct Counts {
     pub joins: u64,
     /// Most visits of one block.
     pub max_block_visits: u32,
+    /// Work charged for the visits and the joins.
+    pub work: u64,
+}
+
+/// Measures of the two phases of one fixed point.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct PhaseCounts {
+    /// Counts of phase 1, which fixes the positions.
+    pub first: Counts,
+    /// Distinct positions that phase 1 found, before the ceiling.
+    pub found_keys: u32,
+    /// Work charged to find them, one replay of each reached block.
+    pub key_work: u64,
+    pub keys: u32,
+    /// Loop heads, where `alpha` applies.
+    pub loop_heads: u32,
+    /// Sets of phase 2.
+    pub sets: u64,
+    /// Most bytes that the states and sets of phase 2 held.
+    pub peak_bytes: u64,
 }
 
 #[derive(Debug)]
@@ -142,25 +230,31 @@ pub(crate) struct Fixpoint {
     pub entry: Vec<State>,
     /// ESP after the operations of each block, from its last visit.
     pub exit_esp: Vec<Value>,
+    /// Counts of phase 2.
     pub counts: Counts,
+    pub phases: PhaseCounts,
     /// Union of the hypotheses of every point of every reached block.
     pub hypotheses: HypothesisSet,
+    pub keys: Vec<i32>,
 }
 
-/// Priority of each block in `order`, lower first. Blocks that the search
-/// does not reach keep `u64::MAX`.
+/// Priority of each block in `order`, lower first, and whether it is a loop
+/// head. Blocks that the search does not reach keep `u64::MAX`.
 fn priorities(
     program: &Program,
     order: VisitOrder,
     meter: &mut dyn Meter,
-) -> Result<Vec<u64>, Exhaustion> {
+) -> Result<(Vec<u64>, Vec<bool>), Exhaustion> {
     let n = program.blocks.len();
     meter.charge(ORDER_WORK * (n as u64 + program.succs.len() as u64))?;
     let mut seen = vec![false; n];
+    let mut active = vec![false; n];
+    let mut heads = vec![false; n];
     let mut post = Vec::with_capacity(n);
     let mut stack: Vec<(u32, u32)> = Vec::with_capacity(n);
     let entry = program.entry;
     seen[entry as usize] = true;
+    active[entry as usize] = true;
     stack.push((entry, 0));
     while let Some(&(at, next)) = stack.last() {
         let block = &program.blocks[at as usize];
@@ -169,12 +263,17 @@ fn priorities(
             if let Some(top) = stack.last_mut() {
                 top.1 += 1;
             }
+            if active[target as usize] {
+                heads[target as usize] = true;
+            }
             if !seen[target as usize] {
                 seen[target as usize] = true;
+                active[target as usize] = true;
                 stack.push((target, 0));
             }
         } else {
             post.push(at);
+            active[at as usize] = false;
             stack.pop();
         }
     }
@@ -192,7 +291,7 @@ fn priorities(
             VisitOrder::Shuffled(_) => xorshift(&mut seed) >> 1,
         };
     }
-    Ok(priority)
+    Ok((priority, heads))
 }
 
 pub(crate) fn xorshift(seed: &mut u64) -> u64 {
@@ -202,14 +301,33 @@ pub(crate) fn xorshift(seed: &mut u64) -> u64 {
     *seed
 }
 
-/// The least fixed point of `program` from the entry state.
-pub(crate) fn solve(
+/// The entry states of one phase.
+pub(crate) struct Phase {
+    pub entry: Vec<State>,
+    pub exit_esp: Vec<Value>,
+    pub counts: Counts,
+    pub hypotheses: HypothesisSet,
+    pub peak_bytes: u64,
+}
+
+/// Bytes of the states of a phase that `solve` checks, besides the vectors
+/// that `solver_bytes` reserves.
+fn held(entry_heap: u64, sets: &Sets) -> u64 {
+    entry_heap.saturating_add(sets.bytes())
+}
+
+/// The least fixed point of `program` with the positions `keys`. `heads`
+/// marks the loop heads.
+pub(crate) fn iterate(
     program: &Program,
-    order: VisitOrder,
+    summaries: &[CallSummary],
+    keys: &Keys,
+    priority: &[u64],
+    heads: &[bool],
+    sets: &mut Sets,
     meter: &mut dyn Meter,
-) -> Result<Fixpoint, Exhaustion> {
+) -> Result<Phase, Exhaustion> {
     let n = program.blocks.len();
-    let priority = priorities(program, order, meter)?;
     let mut entry = vec![State::UNREACHED; n];
     let mut exit_esp = vec![Value::BOT; n];
     let mut visits = vec![0u32; n];
@@ -221,37 +339,180 @@ pub(crate) fn solve(
     queued[start] = true;
     queue.push(Reverse((priority[start], program.entry)));
     let mut hypotheses = HypothesisSet::EMPTY;
+    let mut heap = 0u64;
+    let mut peak = 0u64;
+    let mut ebps = Vec::new();
     while let Some(Reverse((_, at))) = queue.pop() {
         let at = at as usize;
         queued[at] = false;
         let block = &program.blocks[at];
-        meter.charge(
-            STEP_WORK * u64::from(block.ops) + JOIN_WORK * GPRS as u64 * u64::from(block.succs),
-        )?;
+        meter.charge(STEP_WORK * u64::from(block.ops))?;
+        counts.work += STEP_WORK * u64::from(block.ops);
         visits[at] += 1;
         counts.block_visits += 1;
         counts.max_block_visits = counts.max_block_visits.max(visits[at]);
         counts.steps += u64::from(block.ops);
-        let exit = program.exit_seen(block, &entry[at], &mut hypotheses);
+        ebps.clear();
+        let (exit, havoc_base) = {
+            let mut cx = Cx {
+                summaries,
+                keys,
+                arena: Arena::Building(sets),
+            };
+            let exit = program.exit_seen(block, &entry[at], &mut cx, &mut hypotheses, &mut ebps);
+            (exit, entry[at].needs_return)
+        };
         exit_esp[at] = exit.reg(ESP);
-        // A handler may run from any point of the block, so it is reached
-        // only if the entry of the block is.
-        let havoc = State::havoc(entry[at].needs_return);
         for succ in program.succs(block) {
-            counts.joins += 1;
-            let incoming = if succ.exceptional { &havoc } else { &exit };
+            // A handler may run from any point of the block, so it is reached
+            // only if the entry of the block is.
+            let havoc;
+            let incoming = if succ.exceptional {
+                let ebp = succ.ebp_at.and_then(|op| {
+                    ebps.iter()
+                        .find(|(at, _)| *at == op)
+                        .map(|&(_, ebp)| ebp.assuming(HypothesisSet::of(Hypothesis::EbpHandler)))
+                });
+                havoc = State::havoc(havoc_base, ebp);
+                &havoc
+            } else {
+                &exit
+            };
             let target = succ.target as usize;
-            if entry[target].join_from(incoming) && !queued[target] {
-                queued[target] = true;
-                queue.push(Reverse((priority[target], succ.target)));
+            let join_work = JOIN_WORK
+                * (GPRS as u64 + incoming.slots.len() as u64 + entry[target].slots.len() as u64);
+            meter.charge(join_work)?;
+            counts.work += join_work;
+            counts.joins += 1;
+            let before = entry[target].heap_bytes();
+            let changed = {
+                let mut arena = Arena::Building(sets);
+                let changed = entry[target].join_from(incoming, keys, &mut arena);
+                if changed && heads[target] {
+                    entry[target].abstract_loop(keys);
+                }
+                changed
+            };
+            if changed {
+                heap = heap - before + entry[target].heap_bytes();
+                let now = held(heap, sets);
+                peak = peak.max(now);
+                meter.hold(now)?;
+                if !queued[target] {
+                    queued[target] = true;
+                    queue.push(Reverse((priority[target], succ.target)));
+                }
             }
         }
     }
-    Ok(Fixpoint {
+    Ok(Phase {
         entry,
         exit_esp,
         counts,
         hypotheses,
+        peak_bytes: peak,
+    })
+}
+
+/// The positions of a flow from the fixed point of phase 1, at most
+/// [`MAX_KEYS`]. Returns them and how many distinct ones it found.
+fn find_keys(
+    program: &Program,
+    summaries: &[CallSummary],
+    phase: &Phase,
+    sets: &Sets,
+    meter: &mut dyn Meter,
+) -> Result<(Vec<i32>, u32, u64), Exhaustion> {
+    let mut found = Vec::new();
+    let mut work = 0;
+    for (at, block) in program.blocks.iter().enumerate() {
+        let entry = &phase.entry[at];
+        if !entry.reached() {
+            continue;
+        }
+        meter.charge(STEP_WORK * u64::from(block.ops))?;
+        work += STEP_WORK * u64::from(block.ops);
+        let mut state = entry.clone();
+        let mut cx = Cx {
+            summaries,
+            keys: &[],
+            arena: Arena::Reading(sets),
+        };
+        for (op, &site) in program.ops(block).iter().zip(program.sites(block)) {
+            transfer::memory_operands(op, |mem| {
+                if matches!(mem.base, ESP | EBP)
+                    && mem.index == NO_REG
+                    && !mem.segment
+                    && let (Place::Frame(offset), _) = transfer::place(&state, mem, cx.arena.sets())
+                {
+                    found.push(offset);
+                }
+            });
+            apply(&mut state, op, site, &mut cx);
+        }
+    }
+    found.sort_unstable();
+    found.dedup();
+    let distinct = found.len() as u32;
+    if found.len() > MAX_KEYS {
+        found.sort_by_key(|&key| (key.unsigned_abs(), key));
+        found.truncate(MAX_KEYS);
+        found.sort_unstable();
+    }
+    Ok((found, distinct, work))
+}
+
+/// The least fixed point of `program` from the entry state, in two phases,
+/// with the call effects of the program.
+pub(crate) fn solve(
+    program: &Program,
+    order: VisitOrder,
+    meter: &mut dyn Meter,
+    sets: &mut Sets,
+) -> Result<Fixpoint, Exhaustion> {
+    solve_with(program, &program.summaries, order, meter, sets)
+}
+
+/// [`solve`] with other call effects.
+pub(crate) fn solve_with(
+    program: &Program,
+    summaries: &[CallSummary],
+    order: VisitOrder,
+    meter: &mut dyn Meter,
+    sets: &mut Sets,
+) -> Result<Fixpoint, Exhaustion> {
+    let (priority, heads) = priorities(program, order, meter)?;
+    let mut first_sets = Sets::default();
+    let first = iterate(
+        program,
+        summaries,
+        &[],
+        &priority,
+        &heads,
+        &mut first_sets,
+        meter,
+    )?;
+    let (keys, found_keys, key_work) = find_keys(program, summaries, &first, &first_sets, meter)?;
+    let first_counts = first.counts;
+    drop(first);
+    drop(first_sets);
+    let second = iterate(program, summaries, &keys, &priority, &heads, sets, meter)?;
+    let phases = PhaseCounts {
+        first: first_counts,
+        found_keys,
+        key_work,
+        keys: keys.len() as u32,
+        loop_heads: heads.iter().filter(|&&head| head).count() as u32,
+        sets: sets.len() as u64,
+        peak_bytes: second.peak_bytes,
+    };
+    Ok(Fixpoint {
+        entry: second.entry,
+        exit_esp: second.exit_esp,
+        counts: second.counts,
+        phases,
+        hypotheses: second.hypotheses,
+        keys,
     })
 }
 
@@ -323,25 +584,42 @@ pub(crate) fn check_stack(
     Ok(check)
 }
 
-/// Bytes that `solve` and `check_stack` allocate for `blocks` blocks, an
-/// upper bound charged before they run.
+/// Bytes that `solve` and `check_stack` allocate for `blocks` blocks besides
+/// the positions and the sets, an upper bound charged before they run. The
+/// two phases do not overlap but for the keys.
 pub(crate) fn solver_bytes(blocks: u64) -> u64 {
     let per_block = size_of::<State>()
         + size_of::<Value>()
         + size_of::<u32>()
         + size_of::<bool>()
         + size_of::<Reverse<(u64, u32)>>()
-        + size_of::<u64>()
-        + size_of::<bool>()
+        + 2 * size_of::<u64>()
+        + 3 * size_of::<bool>()
         + size_of::<u32>()
         + size_of::<(u32, u32)>()
         + size_of::<Option<Kind>>()
         + size_of::<bool>();
-    blocks.saturating_mul(per_block as u64)
+    blocks
+        .saturating_mul(per_block as u64)
+        .saturating_add((MAX_KEYS * (size_of::<i32>() + size_of::<(u8, Value)>())) as u64)
 }
 
 /// Bytes of the state of the fixed point proper, the entry state and the
-/// final ESP of each block, which the ceiling of the flow bounds.
+/// final ESP of each block, which the ceiling of the flow bounds with the
+/// positions and the sets.
 pub(crate) fn state_bytes(blocks: u64) -> u64 {
     blocks.saturating_mul((size_of::<State>() + size_of::<Value>()) as u64)
+}
+
+/// Whether each block is a loop head, as the iteration fixes them.
+pub(crate) fn loop_heads(program: &Program) -> Vec<bool> {
+    struct Free;
+    impl Meter for Free {
+        fn charge(&mut self, _units: u64) -> Result<(), Exhaustion> {
+            Ok(())
+        }
+    }
+    priorities(program, VisitOrder::ReversePostorder, &mut Free)
+        .map(|(_, heads)| heads)
+        .unwrap_or_default()
 }

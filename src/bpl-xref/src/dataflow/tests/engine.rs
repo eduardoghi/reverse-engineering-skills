@@ -80,6 +80,25 @@ fn shifting_loop(count: u32) -> Vec<u8> {
     text(&[(0x1000, &code)])
 }
 
+/// `depth` nested loops, each with an `inc` of its own register at its
+/// head, around `count` times `nop`. Each change at an outer head visits the
+/// inner loops again.
+fn nested_loops(depth: usize, count: u32) -> Vec<u8> {
+    let mut code = Vec::new();
+    let mut heads = Vec::new();
+    for level in 0..depth {
+        heads.push(0x1000 + code.len() as u32);
+        code.push(0x40 + level as u8); // inc
+    }
+    code.extend(std::iter::repeat_n(0x90, count as usize));
+    for &head in heads.iter().rev() {
+        let at = 0x1000 + code.len() as u32;
+        code.extend_from_slice(&rel32(at, &[0x0f, 0x85], head));
+    }
+    code.push(0xc3);
+    text(&[(0x1000, &code)])
+}
+
 /// A conditional branch over one `nop`, repeated, so each instruction is a
 /// block.
 fn branches() -> Vec<u8> {
@@ -224,7 +243,12 @@ fn a_framed_function_is_exact_with_its_hypotheses() {
                 pop.reach_hypotheses(),
                 HypothesisSet::of(Hypothesis::Returns)
             );
-            assert_eq!(pop.reg(EAX), Value::top_f(HypothesisSet::EMPTY));
+            // EAX gave the callee a frame address, so it may return it. A
+            // `TopF` keeps the hypotheses of the operands it comes from.
+            assert_eq!(
+                pop.reg(EAX),
+                Value::top_f(HypothesisSet::of(Hypothesis::AbiAssumed))
+            );
             assert_eq!(pop.reg(ESP), Value::top_f(HypothesisSet::EMPTY));
             assert_eq!(
                 pop.reg(EBP),
@@ -330,7 +354,10 @@ fn measured_effects_keep_the_stack_and_list_the_measure() {
                     &[Hypothesis::AbiBodyUnderAbi]
                 )
             );
-            assert_eq!(pop.reg(EAX), Value::top_f(HypothesisSet::EMPTY));
+            assert_eq!(
+                pop.reg(EAX),
+                Value::top_f(HypothesisSet::of(Hypothesis::AbiAssumed))
+            );
         },
     );
 }
@@ -467,7 +494,7 @@ fn exception_handlers_start_from_any_value() {
                 .collect();
             assert!(!handlers.is_empty());
             for handler in handlers {
-                let state = solution.entry_states()[handler];
+                let state = &solution.entry_states()[handler];
                 for reg in 0..GPRS as u8 {
                     assert_eq!(state.reg(reg).kind(), Kind::TopF, "{reg}");
                 }
@@ -497,7 +524,16 @@ fn the_work_charged_is_the_work_done() {
                 let evidence = flow.unresolved.len() as u64 + 1;
                 let setup_work =
                     blocks + flow.calls.len() as u64 + edges * search_work(flow.blocks.len());
-                let solve = 8 * metrics.counts.steps + 8 * metrics.counts.joins;
+                // Both phases and the search of the positions between them.
+                let phases = metrics.phases;
+                // A visit costs 8 per operation, a join one per register and
+                // per position of its two sides.
+                for (counts, keys) in [(phases.first, 0), (metrics.counts, u64::from(phases.keys))]
+                {
+                    let joins = counts.work - 8 * counts.steps;
+                    assert!((8 * counts.joins..=(8 + 2 * keys) * counts.joins).contains(&joins));
+                }
+                let solve = phases.first.work + phases.key_work + metrics.counts.work;
                 assert_eq!(
                     metrics.work,
                     evidence + setup_work + 2 * (blocks + edges) + solve
@@ -512,7 +548,7 @@ fn the_work_charged_is_the_work_done() {
                 assert!(metrics.work <= work_ceiling(metrics.instructions));
                 assert_eq!(
                     metrics.state_bytes,
-                    (size_of::<State>() + size_of::<Value>()) as u64 * blocks
+                    (size_of::<State>() + size_of::<Value>()) as u64 * blocks + phases.peak_bytes
                 );
                 // The solution holds its memory as retained memory until it is
                 // dropped.
@@ -553,10 +589,20 @@ fn every_allocation_is_charged_before_it_happens() {
 
 #[test]
 fn the_ceilings_of_the_flow_stop_the_analysis() {
-    // A loop that rises one bit per visit over 600 instructions needs about
-    // 32 visits of 8 units per instruction, above 64 per instruction.
+    // Three nested loops over 600 instructions visit the inner one about
+    // four times per phase, above 64 units per instruction. Two nested
+    // loops stay below.
     with_flow(
-        &shifting_loop(600),
+        &nested_loops(2, 600),
+        options(true, true),
+        large(),
+        |setup, flow, budget| {
+            let result = analyse(budget, &setup.view, flow, &ConservativeEffects, FULL).unwrap();
+            assert!(exact(&result).metrics().work <= work_ceiling(605));
+        },
+    );
+    with_flow(
+        &nested_loops(3, 600),
         options(true, true),
         large(),
         |setup, flow, budget| {

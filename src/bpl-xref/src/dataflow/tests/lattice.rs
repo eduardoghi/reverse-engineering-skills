@@ -1,6 +1,8 @@
 //! The domain is a lattice of finite height, and every transfer is monotone.
 
-use super::super::domain::{self, EAX, EBP, EBX, ECX, EDX, ESP, GPRS, Kind, VALUE_HEIGHT, Value};
+use super::super::domain::{
+    self, EAX, EBP, EBX, ECX, EDX, ESP, GPRS, Kind, OriginKind, VALUE_HEIGHT, Value,
+};
 use super::super::effects::{CallFlow, CallSummary, ConservativeEffects, Preservation, StackDelta};
 use super::super::hypotheses::{Hypothesis, HypothesisSet};
 use super::super::sample;
@@ -19,8 +21,8 @@ pub(super) fn op(bytes: &[u8]) -> Op {
 #[test]
 fn values_states_and_operations_stay_small() {
     assert_eq!(size_of::<Value>(), 12);
-    assert_eq!(size_of::<State>(), 100);
-    assert!(size_of::<Op>() <= 16, "{}", size_of::<Op>());
+    assert!(size_of::<State>() <= 128, "{}", size_of::<State>());
+    assert!(size_of::<Op>() <= 32, "{}", size_of::<Op>());
 }
 
 #[test]
@@ -128,10 +130,13 @@ fn values_rise_at_most_their_height() {
         }
         assert!(rises <= VALUE_HEIGHT, "{rises}");
     }
-    // Bot, Const, 31 masks of Bits from 31 bits down to one, Top, TopF, and
-    // the four hypotheses one at a time.
+    // Bot, Const, sets of two to four numbers, 29 masks of Bits from 29 bits
+    // down to one, Top, TopF, and the six hypotheses one at a time.
     let mut chain = vec![Value::BOT, Value::constant(0)];
-    for bits in 1..32 {
+    for count in 2..=4 {
+        chain.push((1..count).fold(Value::constant(0), |set, c| set.join(Value::constant(c))));
+    }
+    for bits in 3..32 {
         chain.push(Value::new(
             Kind::Bits {
                 mask: u32::MAX << bits,
@@ -330,13 +335,13 @@ fn every_transfer_is_monotone() {
                         low.regs[reg] = Value::constant(0);
                     }
                 }
-                let mut high = sample::degrade(&low, &mut random);
-                assert!(low.leq(&high));
-                let before = (low, high);
-                transfer::apply(&mut low, &op, &summaries);
-                transfer::apply(&mut high, &op, &summaries);
+                let mut high = sample::degrade_test(&low, &[], &mut random);
+                assert!(low.leq_test(&high, &[]));
+                let before = (low.clone(), high.clone());
+                transfer::apply_test(&mut low, &op, 0x1000, &summaries, &[]);
+                transfer::apply_test(&mut high, &op, 0x1000, &summaries, &[]);
                 assert!(
-                    low.leq(&high),
+                    low.leq_test(&high, &[]),
                     "{bytes:02x?} {op:?}\n in  {:?}\n in  {:?}\n out {low:?}\n out {high:?}",
                     before.0,
                     before.1
@@ -344,6 +349,134 @@ fn every_transfer_is_monotone() {
                 assert!(low.reached() && high.reached());
             }
         }
+    }
+}
+
+/// The positions of the flows that [`every_transfer_is_monotone_with_positions`]
+/// draws, locals and incoming arguments.
+const KEYS: [i32; 7] = [-16, -12, -8, -4, 0, 4, 8];
+
+/// A random reached state over [`KEYS`], ESP mostly a frame address, the
+/// positions sometimes forgotten at once and some written, the escape and
+/// the memory hypotheses random.
+fn positioned(random: &mut u64) -> State {
+    let mut state = State::entry();
+    for reg in 0..GPRS {
+        if xorshift(random).is_multiple_of(2) {
+            state.regs[reg] = sample::value(random);
+        }
+        if state.regs[reg].is_bot() {
+            state.regs[reg] = Value::constant(0);
+        }
+    }
+    for reg in [ESP, EBP] {
+        if !xorshift(random).is_multiple_of(4) {
+            let delta = 4 * (xorshift(random) % 8) as i32 - 20;
+            state.regs[usize::from(reg)] = Value::entry(ESP, delta);
+        }
+    }
+    if xorshift(random).is_multiple_of(3) {
+        let locals = HypothesisSet::from_bits((xorshift(random) >> 5) as u8 & 0x3f);
+        let args = HypothesisSet::from_bits((xorshift(random) >> 5) as u8 & 0x3f);
+        state.forget(&KEYS, locals, args);
+    }
+    for index in 0..KEYS.len() {
+        if xorshift(random).is_multiple_of(2) {
+            let value = sample::value(random);
+            if !value.is_bot() {
+                state.set_slot(index, value, &KEYS);
+            }
+        }
+    }
+    state.escaped = xorshift(random).is_multiple_of(4);
+    state.memory = HypothesisSet::from_bits((xorshift(random) >> 9) as u8 & 0x3f);
+    state
+}
+
+/// The forms of [`catalog`] and those that move ESP, write the stack or
+/// rebuild ESP from another register, with the positions of a flow.
+#[test]
+fn every_transfer_is_monotone_with_positions() {
+    let summaries = summaries();
+    let mut random = 0x9e37_79b9_7f4a_7c15;
+    let mut forms = catalog();
+    forms.extend([
+        vec![0x89, 0xec],             // mov esp, ebp
+        vec![0x8b, 0xe5],             // mov esp, ebp
+        vec![0xc9],                   // leave
+        vec![0x89, 0x45, 0xf8],       // mov [ebp-8], eax
+        vec![0x89, 0x44, 0x24, 0x04], // mov [esp+4], eax
+        vec![0x8b, 0x45, 0xf8],       // mov eax, [ebp-8]
+        vec![0x89, 0x03],             // mov [ebx], eax
+        vec![0x8b, 0x03],             // mov eax, [ebx]
+        vec![0x88, 0x45, 0xfa],       // mov [ebp-6], al
+        vec![0x83, 0xc4, 0x08],       // add esp, 8
+        vec![0x83, 0xec, 0x08],       // sub esp, 8
+        vec![0xf3, 0xab],             // rep stosd
+        vec![0xf3, 0xa5],             // rep movsd
+        vec![0xc2, 0x04, 0x00],       // ret 4
+    ]);
+    for bytes in &forms {
+        let instruction = decode_bytes(bytes, Va(0x40_1000)).expect("valid instruction");
+        for summary in 0..=summaries.len() as u32 {
+            let op = transfer::lower(&instruction, || summary);
+            for _ in 0..200 {
+                let mut low = positioned(&mut random);
+                let mut high = sample::degrade_test(&low, &KEYS, &mut random);
+                assert!(low.leq_test(&high, &KEYS));
+                let before = (low.clone(), high.clone());
+                transfer::apply_test(&mut low, &op, 0x1000, &summaries, &KEYS);
+                transfer::apply_test(&mut high, &op, 0x1000, &summaries, &KEYS);
+                assert!(
+                    low.leq_test(&high, &KEYS),
+                    "{bytes:02x?} {op:?}\n in  {:?}\n in  {:?}\n out {low:?}\n out {high:?}",
+                    before.0,
+                    before.1
+                );
+            }
+        }
+    }
+}
+
+/// `mov esp, ebp` from an unknown ESP leaves every position below the new
+/// one unknown, as a rise from a known ESP does, so the lower state stays
+/// below.
+#[test]
+fn a_stack_pointer_rebuilt_from_an_unknown_one_drops_the_positions_below() {
+    let keys = [-16, -12, -8, -4];
+    let mut low = state(&[(ESP, Value::entry(ESP, -16)), (EBP, Value::entry(ESP, -4))]);
+    low.set_slot(1, Value::constant(7), &keys);
+    let mut high = low.clone();
+    high.regs[usize::from(ESP)] = Value::top_f(HypothesisSet::EMPTY);
+    assert!(low.leq_test(&high, &keys));
+    let summaries = summaries();
+    for out in [&mut low, &mut high] {
+        transfer::apply_test(out, &op(&[0x89, 0xec]), 0x1000, &summaries, &keys);
+    }
+    assert_eq!(high.reg(ESP), Value::entry(ESP, -4));
+    assert_eq!(high.slot(1, &keys).kind(), Kind::TopF);
+    assert!(low.leq_test(&high, &keys));
+}
+
+/// Joins in either order give the same state, the same value at every
+/// location and the same form, so the fixed points of two visit orders
+/// compare equal.
+#[test]
+fn joins_give_one_form_whatever_the_order() {
+    let mut random = 0x0123_4567_89ab_cdef;
+    for _ in 0..4000 {
+        let a = positioned(&mut random);
+        let b = positioned(&mut random);
+        let mut ab = a.clone();
+        let mut ba = b.clone();
+        domain::with_test_sets(|sets| {
+            let mut arena = domain::Arena::Building(sets);
+            ab.join_from(&b, &KEYS, &mut arena);
+            ba.join_from(&a, &KEYS, &mut arena);
+            let mut again = ab.clone();
+            assert!(!again.join_from(&a, &KEYS, &mut arena), "{a:?}\n{b:?}");
+        });
+        assert_eq!(ab, ba, "{a:?}\n{b:?}");
     }
 }
 
@@ -359,7 +492,7 @@ fn run(bytes: &[&[u8]], start: State) -> State {
     let summaries = summaries();
     let mut state = start;
     for bytes in bytes {
-        transfer::apply(&mut state, &op(bytes), &summaries);
+        transfer::apply_test(&mut state, &op(bytes), 0x1000, &summaries, &[]);
     }
     state
 }
@@ -402,10 +535,10 @@ fn partial_writes_keep_the_other_bits() {
         let out = run(&[bytes], state(&[(EAX, start)]));
         assert_eq!(out.reg(EAX).kind(), expected, "{start:?} {bytes:02x?}");
     }
-    // `xor eax, eax; mov al, [ebx]` loads a byte that may be part of a frame
-    // address, which the 4B-1 domain does not separate.
+    // `xor eax, eax; mov al, [ebx]` loads a byte from memory that holds no
+    // frame address while the escape is off.
     let out = run(&[&[0x31, 0xc0], &[0x8a, 0x03]], State::entry());
-    assert_eq!(out.reg(EAX).kind(), Kind::TopF);
+    assert_eq!(out.reg(EAX).kind(), bits(0xffff_ff00, 0));
     // `xchg al, ah` swaps the two bytes.
     let out = run(
         &[&[0x86, 0xe0]],
@@ -448,7 +581,7 @@ fn frame_arithmetic_is_exact_or_any_value() {
         (&[0x8d, 0x40, 0xfc], -12), // lea eax, [eax-4]
     ];
     for (bytes, delta) in &exact {
-        let out = run(&[bytes], frame);
+        let out = run(&[bytes], frame.clone());
         assert_eq!(
             out.reg(EAX).kind(),
             Kind::Entry {
@@ -475,7 +608,7 @@ fn frame_arithmetic_is_exact_or_any_value() {
         &[0x0f, 0xc8],                   // bswap eax
     ];
     for bytes in any {
-        let out = run(&[bytes], frame);
+        let out = run(&[bytes], frame.clone());
         assert_eq!(out.reg(EAX).kind(), Kind::TopF, "{bytes:02x?}");
     }
     // The difference of two frame addresses is a number.
@@ -524,14 +657,23 @@ fn frame_addresses_as_base_and_index() {
         (&[0x8b, 0x04, 0x99], Kind::TopF), // mov eax, [ecx+ebx*4]
     ];
     for (bytes, expected) in cases {
-        let out = run(&[bytes], regs);
+        let out = run(&[bytes], regs.clone());
         assert_eq!(out.reg(EAX).kind(), expected, "{bytes:02x?}");
     }
-    // A frame address stored and loaded back, through memory or the stack,
-    // is any value.
-    let out = run(&[&[0x89, 0x0b], &[0x8b, 0x03]], regs); // mov [ebx], ecx; mov eax, [ebx]
-    assert_eq!(out.reg(EAX).kind(), Kind::TopF);
-    let out = run(&[&[0x51], &[0x58]], regs); // push ecx; pop eax
+    // A frame address stored in memory turns the escape on, so what memory
+    // gives back may be a frame address. Without positions the stack is
+    // any value.
+    let out = run(&[&[0x89, 0x0b], &[0x8b, 0x03]], regs.clone()); // mov [ebx], ecx; mov eax, [ebx]
+    assert!(out.escaped());
+    assert_eq!(
+        out.reg(EAX).kind(),
+        Kind::Origin {
+            site: 0x1000,
+            kind: OriginKind::Load,
+            frame: true
+        }
+    );
+    let out = run(&[&[0x51], &[0x58]], regs.clone()); // push ecx; pop eax
     assert_eq!(out.reg(EAX).kind(), Kind::TopF);
     // A chain of `lea` keeps the exact address.
     let out = run(
@@ -605,11 +747,13 @@ fn string_instructions_use_the_generic_rule() {
         (domain::EDI, Value::entry(ESP, -64)),
         (ECX, Value::constant(4)),
     ]);
-    let out = run(&[&[0xf3, 0xab]], frame_edi); // rep stosd
+    let out = run(&[&[0xf3, 0xab]], frame_edi.clone()); // rep stosd
     assert_eq!(out.reg(domain::EDI).kind(), Kind::TopF);
     assert_eq!(out.reg(ECX).kind(), Kind::TopF);
+    // With no frame address in the registers nor in memory, the count
+    // stays free of them.
     let out = run(&[&[0xf3, 0xa5]], State::entry()); // rep movsd
-    assert_eq!(out.reg(ECX).kind(), Kind::TopF);
+    assert_eq!(out.reg(ECX).kind(), Kind::Top);
 }
 
 #[test]
@@ -622,14 +766,16 @@ fn calls_destroy_keep_and_mark_hypotheses() {
         (EBP, Value::entry(ESP, -4)),
         (EAX, Value::entry(ESP, -16)),
     ]);
-    let mut out = start;
-    transfer::apply(&mut out, &Op::Call { summary: 0 }, &summaries);
+    let mut out = start.clone();
+    transfer::apply_test(&mut out, &Op::Call { summary: 0 }, 0x1000, &summaries, &[]);
     // A call that may not return marks the reach, not the values.
     assert!(out.needs_return());
     let assumed = HypothesisSet::of(Hypothesis::AbiAssumed);
-    for reg in [EAX, ECX, EDX, ESP] {
-        assert_eq!(out.reg(reg), Value::top_f(HypothesisSet::EMPTY), "{reg}");
+    // EAX gives the callee a frame address, which it may return.
+    for reg in [EAX, ECX, EDX] {
+        assert_eq!(out.reg(reg), Value::top_f(assumed), "{reg}");
     }
+    assert_eq!(out.reg(ESP), Value::top_f(HypothesisSet::EMPTY));
     assert_eq!(out.reg(EBX), Value::new(Kind::Const(1), assumed));
     assert_eq!(
         out.reg(EBP),
@@ -641,8 +787,8 @@ fn calls_destroy_keep_and_mark_hypotheses() {
             assumed
         )
     );
-    let mut out = start;
-    transfer::apply(&mut out, &Op::Call { summary: 1 }, &summaries);
+    let mut out = start.clone();
+    transfer::apply_test(&mut out, &Op::Call { summary: 1 }, 0x1000, &summaries, &[]);
     assert_eq!(
         out.reg(EBX),
         Value::new(Kind::Const(1), HypothesisSet::of(Hypothesis::RtlMeasured))
@@ -673,22 +819,31 @@ fn calls_destroy_keep_and_mark_hypotheses() {
         ],
         ..summaries[1]
     };
-    let mut out = start;
-    transfer::apply(&mut out, &Op::Call { summary: 0 }, &[contradiction]);
-    assert_eq!(out.reg(EBX), Value::top_f(HypothesisSet::EMPTY));
-    assert_eq!(out.reg(domain::ESI), Value::top_f(HypothesisSet::EMPTY));
+    let mut out = start.clone();
+    transfer::apply_test(
+        &mut out,
+        &Op::Call { summary: 0 },
+        0x1000,
+        &[contradiction],
+        &[],
+    );
+    let assumed = HypothesisSet::of(Hypothesis::AbiAssumed);
+    assert_eq!(out.reg(EBX), Value::top_f(assumed));
+    assert_eq!(out.reg(domain::ESI), Value::top_f(assumed));
     assert_eq!(
         out.reg(domain::EDI),
         Value::new(Kind::Const(3), HypothesisSet::of(Hypothesis::AbiAssumed))
     );
     // A call that the flow holds no reference for destroys everything.
-    let mut out = start;
-    transfer::apply(
+    let mut out = start.clone();
+    transfer::apply_test(
         &mut out,
         &Op::Call {
             summary: transfer::NO_SUMMARY,
         },
+        0x1000,
         &summaries,
+        &[],
     );
     for reg in 0..GPRS as u8 {
         assert_eq!(out.reg(reg).kind(), Kind::TopF, "{reg}");
@@ -732,15 +887,15 @@ fn every_operand_that_decides_a_result_lists_its_hypothesis() {
                     base.regs[reg] = plain(&mut random);
                 }
                 for reg in 0..GPRS as u8 {
-                    let mut other = base;
+                    let mut other = base.clone();
                     other.regs[usize::from(reg)] = plain(&mut random);
-                    let (mut a, mut b) = (base, other);
-                    transfer::apply(&mut a, &op, &summaries);
-                    transfer::apply(&mut b, &op, &summaries);
-                    let mut marked = [base, other];
+                    let (mut a, mut b) = (base.clone(), other.clone());
+                    transfer::apply_test(&mut a, &op, 0x1000, &summaries, &[]);
+                    transfer::apply_test(&mut b, &op, 0x1000, &summaries, &[]);
+                    let mut marked = [base.clone(), other.clone()];
                     for state in &mut marked {
                         state.regs[usize::from(reg)] = state.reg(reg).assuming(mark);
-                        transfer::apply(state, &op, &summaries);
+                        transfer::apply_test(state, &op, 0x1000, &summaries, &[]);
                     }
                     for out in 0..GPRS as u8 {
                         if a.reg(out).kind() == b.reg(out).kind() {
@@ -783,7 +938,7 @@ fn a_shift_by_zero_lists_the_hypotheses_of_its_count() {
         &[0xd2, 0xe4],
         &[0x66, 0xd3, 0xe0],
     ] {
-        let out = run(&[bytes], start);
+        let out = run(&[bytes], start.clone());
         assert_eq!(
             out.reg(EAX),
             Value::new(Kind::Const(5), assumed),
