@@ -509,7 +509,7 @@ fn main() {
          \"refused_decoding\":{},\"refused_fixpoint\":{},\"refused_points\":{},\"refusals_kept\":{},\
          \"effect_targets\":{},\"effect_flows\":{},\
          \"effect_bodies\":{},\"bodies_kept\":{},\"bodies_reused\":{},\
-         \"body_redecode\":{},\"effect_flow_work\":{},\"effect_bytes\":{},\
+         \"body_redecode\":{},\"effect_flow_work\":{},\"effect_bodies_refused\":{},\"effect_bytes\":{},\
          \"session_work\":{session_work},\"session_limit\":{session_limit},\
          \"session_limits\":{session_limits},\"parent_refusal\":{parent_refusal},\
          \"redecode_work\":{redecode_work},\"construction_work\":{},\"query_work\":{},\
@@ -562,6 +562,7 @@ fn main() {
         effects.bodies_reused,
         effects.body_redecode,
         effects.flow_work,
+        effects.bodies_refused,
         effects.bytes,
         cfg_stats.construction_work,
         cfg_stats.query_work,

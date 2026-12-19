@@ -35,8 +35,8 @@ use crate::Va;
 use crate::abi::{BodyReader, EffectCache};
 use crate::analysis::FlowTables;
 use crate::cfg::{
-    CallRef, CfgBudget, CfgError, CfgResource, CfgStop, Flow, FlowCache, FlowFailure, FlowKey,
-    FlowOptions, FlowStatus, WorkKind,
+    CallRef, CfgBudget, CfgError, CfgStop, Flow, FlowCache, FlowFailure, FlowKey, FlowOptions,
+    FlowStatus, WorkKind,
 };
 pub(crate) use crate::dataflow::points::Buffers;
 use crate::dataflow::points::{self, Finder, Located};
@@ -144,22 +144,6 @@ pub(crate) fn search_work(entries: usize) -> u64 {
     crate::cfg::search_work(entries)
 }
 
-/// Whether a quota is spent for the rest of the session once refused. The
-/// work of the session and of the parent, the memory of the parent and the
-/// re-decode work only grow, while the live memory comes back when a flow
-/// leaves and the quotas of one flow start again with the next.
-pub(crate) fn cumulative(exhaustion: Exhaustion) -> bool {
-    matches!(
-        exhaustion,
-        Exhaustion::Cfg(
-            CfgResource::SessionWork
-                | CfgResource::ParentWork
-                | CfgResource::ParentMemory
-                | CfgResource::Redecode
-        )
-    )
-}
-
 /// The decoding of the analysis, seen by the merge that places the points
 /// and by the reader of the body, and whether the points were replayed.
 struct Fused<'v, 'f> {
@@ -225,7 +209,7 @@ pub(crate) fn answer_function(
         if let Err(error) = cfg.parent_mut().reserve(REFUSED_ENTRY) {
             let exhaustion = Exhaustion::Cfg(CfgStop::Budget(error).resource());
             all(out, Evidence::Incomplete(exhaustion));
-            return Ok(cumulative(exhaustion).then_some(exhaustion));
+            return Ok(exhaustion.spent().then_some(exhaustion));
         }
         session.slot = true;
     }
@@ -248,7 +232,7 @@ pub(crate) fn answer_function(
         session.slot = false;
         session.stats.refusals_kept += 1;
     }
-    Ok(cumulative(exhaustion).then_some(exhaustion))
+    Ok(exhaustion.spent().then_some(exhaustion))
 }
 
 /// Grows `vec` to hold `len` items, charged to the parent.

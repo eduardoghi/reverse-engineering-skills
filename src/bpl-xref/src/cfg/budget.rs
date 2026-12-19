@@ -98,6 +98,46 @@ pub enum CfgResource {
     Dataflow,
 }
 
+/// How a quota behaves once it refused a charge, by how its budget counts
+/// and not by its name. This is the one classification of refusals for the
+/// preparation of effects and the value queries.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum QuotaKind {
+    /// The count only grows for the rest of the session. The work of the
+    /// session and of the parent, the re-decode work, and the memory of the
+    /// parent, whose charges stay after a buffer is released.
+    Cumulative,
+    /// The count starts again with each flow or analysis. The work, the
+    /// instructions, blocks, edges, span, bytes, recovery rounds and frame
+    /// depth of one flow, the ceilings of its dataflow, and the flows of one
+    /// batch of the locator.
+    PerOperation,
+    /// Live memory, which comes back when a construction ends or a flow
+    /// leaves the cache. The temporary, retained and total live bytes.
+    Temporary,
+}
+
+impl CfgResource {
+    /// How this quota behaves once it refused a charge.
+    pub(crate) const fn kind(self) -> QuotaKind {
+        match self {
+            Self::SessionWork | Self::ParentWork | Self::ParentMemory | Self::Redecode => {
+                QuotaKind::Cumulative
+            }
+            Self::TempMemory | Self::RetainedMemory | Self::LiveMemory => QuotaKind::Temporary,
+            Self::FlowWork
+            | Self::Instructions
+            | Self::Blocks
+            | Self::Edges
+            | Self::Span
+            | Self::SingleFlow
+            | Self::RecoveryRounds
+            | Self::ExceptionDepth
+            | Self::Dataflow => QuotaKind::PerOperation,
+        }
+    }
+}
+
 /// Decoding that starts a flow. Only these kinds can build one, so a build
 /// is always charged to the per-flow quota. Other work kinds are not
 /// accepted by `CfgBudget::build_flow`.

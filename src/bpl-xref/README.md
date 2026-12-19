@@ -430,9 +430,18 @@ the RVA of the target, so the cache does not implement `CallEffects` itself. The
 reads it only through `EffectCache::analyse` and `EffectCache::audit`, and `effect_of` takes
 the flow with its call, all of which refuse a flow of another image before reading any call.
 Their flows (`FlowOptions::LOCATE`), the reading of their bodies and of their names and the
-bytes of the rows are charged to the session. The first quota of the session ends the
-preparation and every target not prepared keeps the default with that quota as its cause. A
-quota of one flow refuses that body only. The analysis of a value query reads the body of its
+bytes of the rows are charged to the session. A refusal is classed by how its quota counts. The
+work of the session and of the parent, the re-decode work and the memory of the parent only
+grow (cumulative), the quotas of one flow start again with the next (per operation) and the
+temporary, retained and live memory comes back when a construction ends or a flow leaves the
+cache (temporary). The first cumulative quota that refuses a charge ends the preparation, and
+every target not prepared keeps the default with that quota as its cause. A quota of one flow or
+of the live memory refuses the body of its target only. That target keeps what its name and the
+table give, without its body, and the quota (`BodyRefusal::Exhausted`), so its callers are not
+proven through it. Its entry stays, so it is not prepared again and gives the same quota to every
+later call, the targets after it are still prepared, and the effects prepared before it stay.
+The preparation of the 4A-2 also ended at a quota of the live memory. The user authorized, during
+the integration of the value queries (4C-1), that only a cumulative quota end it. The analysis of a value query reads the body of its
 own function while it decodes the flow, and the cache keeps those facts, which are the ones
 `read_body` gives for the same flow, so a later call to that function needs neither its flow
 nor another reading.
@@ -1636,13 +1645,15 @@ never comes back once spent, ends the batches of the query after the one that
 it refused, so the answers of its last function in later batches are replaced.
 The functions after it in that batch are still asked, and a refusal of one of
 them is not kept, as for the later batches, since its quota stays spent and
-the parent would pay for an entry per function. A later query is asked again, and a spent quota refuses its functions only as
-their work reaches it. The memory of the session comes back when a flow
+the parent would pay for an entry per function. A later query is asked again,
+and a spent quota refuses its functions only as their work reaches it. The memory of the session comes back when a flow
 leaves, and the quotas of one flow (`FlowWork`, the ceiling of the dataflow)
 start again with the next flow, so they refuse the queries of their function
-alone. The effects keep the policy of their preparation (Call effects). A
-quota of the session that stops it, the memory included, leaves the calls not
-prepared yet without an effect, and their functions `Incomplete`.
+alone. The effects keep the policy of their preparation (Call effects), with
+the same classes of quotas. A body refused by the memory or by a quota of its
+flow leaves the callers of that target alone `Incomplete`, and a cumulative
+quota that stops the preparation leaves the calls not prepared yet without an
+effect, and their functions `Incomplete`.
 `Analysis::value_stats` and
 `Analysis::effect_stats` count the work of each phase and the reuse of flows,
 solutions and bodies.
