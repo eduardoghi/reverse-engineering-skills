@@ -1151,3 +1151,69 @@ fn a_query_stopped_by_a_spent_quota_keeps_no_more_refusals() {
     }
     assert!(stopped > 0);
 }
+
+/// A call whose body the temporary memory refused leaves that caller
+/// `Incomplete`, and the callers of other targets as in a session of their
+/// own, in either order. The preparation is not stopped, and asking again
+/// prepares nothing.
+#[test]
+fn a_callee_refused_by_the_temporary_memory_leaves_other_callers_alone() {
+    let data = image_with(false);
+    let big = [reg(BIG_CALLER, Point::After(va(BIG_CALLER + 1)), ESP)];
+    let small = [reg(CALLER, Point::Before(va(0x1117)), ECX)];
+    let temp = Evidence::Incomplete(Exhaustion::Cfg(CfgResource::TempMemory));
+    let mut seen = [0; 2];
+    for bytes in (1..200u64).map(|step| step * 256) {
+        let limits = CfgLimits {
+            temp_live_bytes: bytes,
+            ..CfgLimits::default()
+        };
+        let big_alone = answers(&data, generous(), Some(limits), &big);
+        let small_alone = answers(&data, generous(), Some(limits), &small);
+        if big_alone[0].evidence() != temp
+            || !matches!(small_alone[0].evidence(), Evidence::Proven { .. })
+        {
+            continue;
+        }
+        for (n, order) in [[&big[..], &small[..]], [&small[..], &big[..]]]
+            .iter()
+            .enumerate()
+        {
+            let mut budget = Budget::new(generous());
+            let view = PeView::parse(&data, &mut budget).unwrap();
+            let mut analysis = Analysis::with_session_limits(&view, &mut budget, limits);
+            for queries in order {
+                let alone = if queries[0] == big[0] {
+                    &big_alone
+                } else {
+                    &small_alone
+                };
+                assert_eq!(
+                    &analysis.values(queries).unwrap().answers,
+                    alone,
+                    "{bytes} {n}"
+                );
+            }
+            assert_eq!(analysis.effects().refused(), None, "{bytes} {n}");
+            let effects = analysis.effect_stats();
+            let prepare = analysis.value_stats().prepare_work;
+            for queries in order.iter().chain(order) {
+                let alone = if queries[0] == big[0] {
+                    &big_alone
+                } else {
+                    &small_alone
+                };
+                assert_eq!(
+                    &analysis.values(queries).unwrap().answers,
+                    alone,
+                    "{bytes} {n}"
+                );
+            }
+            // the refused callee is not prepared again
+            assert_eq!(analysis.effect_stats(), effects, "{bytes} {n}");
+            assert_eq!(analysis.value_stats().prepare_work, prepare, "{bytes} {n}");
+            seen[n] += 1;
+        }
+    }
+    assert!(seen.iter().all(|&count| count > 0), "{seen:?}");
+}

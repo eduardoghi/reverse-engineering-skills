@@ -1455,3 +1455,252 @@ fn the_preparation_charges_what_it_spends() {
         3 * 2 * size_of::<((u8, u32), CallEffect)>() as u64
     );
 }
+
+const BIG: u32 = 0x1200;
+const SMALL: u32 = 0x1800;
+
+/// A caller of a leaf of 1 200 instructions and of a small leaf, in `order`.
+fn big_and_small(order: &[u32]) -> Vec<u8> {
+    let mut pe = Pe::new();
+    pe.export("@Unit@Big$qqrv", BIG);
+    pe.export("@Unit@Small$qqrv", SMALL);
+    pe.code(BIG, &[0x90; 1200]);
+    pe.code(BIG + 1200, &[0xc3]);
+    // push ebp; mov ebp, esp; push ebx; pop ebx; pop ebp; ret
+    pe.code(SMALL, &[0x55, 0x8b, 0xec, 0x53, 0x5b, 0x5d, 0xc3]);
+    caller(&mut pe, order);
+    pe.build()
+}
+
+/// What one preparation of the calls of `CALLER` gave and spent, prepared `times` times in one
+/// session under `limits`.
+struct Prepared {
+    effects: Vec<CallEffect>,
+    refused: Option<Exhaustion>,
+    stats: bpl_xref::abi::EffectStats,
+    session_work: u64,
+    redecode_work: u64,
+    parent_memory: u64,
+    /// The memory that the session itself charged to the parent, its peak live memory.
+    session_memory: u64,
+}
+
+fn prepare_under(data: &[u8], limits: CfgLimits, batches: &[&[usize]]) -> Vec<Prepared> {
+    let mut budget = Budget::default();
+    let image = PeView::parse(data, &mut budget).unwrap();
+    let exports = ExportTable::parse(&image, &mut budget).unwrap();
+    let imports = ImportTable::parse(&image, &mut budget).unwrap();
+    let classes = ClassIndex::discover(&image, &mut budget).unwrap();
+    let index = CodeIndex::build(&image, &exports, &imports, &classes, &mut budget).unwrap();
+    let session = CfgLimits::for_budget(&budget, u64::from(image.image_size()));
+    let mut cfg = CfgBudget::new(&mut budget, session);
+    let mut flows = FlowCache::new();
+    let flow = flows
+        .get(
+            &image,
+            &index,
+            &imports,
+            va(CALLER),
+            FlowOptions::LOCATE,
+            &mut cfg,
+        )
+        .unwrap();
+    let mut parent = Budget::new(generous().0);
+    let mut effects_cfg = CfgBudget::new(&mut parent, limits);
+    let mut effects_flows = FlowCache::new();
+    let mut effects = EffectCache::new();
+    let mut out = Vec::new();
+    for batch in batches {
+        let calls: Vec<_> = batch.iter().map(|&at| flow.calls[at]).collect();
+        effects
+            .prepare(
+                &image,
+                &index,
+                &imports,
+                &mut effects_flows,
+                &mut effects_cfg,
+                &calls,
+            )
+            .unwrap();
+        assert_eq!(effects_cfg.temp_bytes(), 0);
+        assert!(effects_cfg.accounting_consistent());
+        out.push(Prepared {
+            effects: flow
+                .calls
+                .iter()
+                .map(|call| effects.effect_of(flow, call).unwrap())
+                .collect(),
+            refused: effects.refused(),
+            stats: effects.stats(),
+            session_work: effects_cfg.session_work(),
+            redecode_work: effects_cfg.redecode_work(),
+            parent_memory: effects_cfg.parent_used_memory(),
+            session_memory: effects_cfg.parent_charged_bytes(),
+        });
+    }
+    out
+}
+
+/// The session and re-decode work of building the flow of `start` alone and reading its body,
+/// under `limits`, and whether a quota refused either.
+fn alone(data: &[u8], limits: CfgLimits, start: u32) -> (u64, u64, Option<Exhaustion>) {
+    let mut budget = Budget::default();
+    let image = PeView::parse(data, &mut budget).unwrap();
+    let exports = ExportTable::parse(&image, &mut budget).unwrap();
+    let imports = ImportTable::parse(&image, &mut budget).unwrap();
+    let classes = ClassIndex::discover(&image, &mut budget).unwrap();
+    let index = CodeIndex::build(&image, &exports, &imports, &classes, &mut budget).unwrap();
+    let mut parent = Budget::new(generous().0);
+    let mut cfg = CfgBudget::new(&mut parent, limits);
+    let mut flows = FlowCache::new();
+    let refused = match flows.get(
+        &image,
+        &index,
+        &imports,
+        va(start),
+        FlowOptions::LOCATE,
+        &mut cfg,
+    ) {
+        Ok(flow) => match bpl_xref::abi::read_body(&mut cfg, &image, flow).unwrap() {
+            Err(BodyRefusal::Exhausted(exhaustion)) => Some(exhaustion),
+            _ => None,
+        },
+        Err(CfgError::Exhausted(resource)) => Some(Exhaustion::Cfg(resource)),
+        Err(error) => panic!("{error:?}"),
+    };
+    (cfg.session_work(), cfg.redecode_work(), refused)
+}
+
+fn temp_memory(bytes: u64) -> CfgLimits {
+    CfgLimits {
+        temp_live_bytes: bytes,
+        ..CfgLimits::default()
+    }
+}
+
+const TEMP: Exhaustion = Exhaustion::Cfg(bpl_xref::cfg::CfgResource::TempMemory);
+/// Bytes of one entry of the cache in the parent, as the preparation reserves them.
+const ENTRY: u64 = 2 * size_of::<((u8, u32), CallEffect)>() as u64;
+
+/// A body refused by the temporary memory refuses its target alone, in either order. The target
+/// keeps its name without its body and the quota as its cause, the other target is prepared as
+/// with a generous budget, the preparation is not stopped, and the work and the memory are the
+/// sum of the two targets prepared apart.
+#[test]
+fn a_body_refused_by_the_temporary_memory_refuses_its_target_alone() {
+    let full = |order: &[u32]| {
+        prepare_under(&big_and_small(order), CfgLimits::default(), &[&[0, 1]])
+            .pop()
+            .unwrap()
+    };
+    let mut refused = [0; 2];
+    for (n, order) in [[BIG, SMALL], [SMALL, BIG]].iter().enumerate() {
+        let data = big_and_small(order);
+        let generous = full(order);
+        assert_eq!(generous.refused, None);
+        let (big, small) = if order[0] == BIG { (0, 1) } else { (1, 0) };
+        for bytes in (1..120u64).map(|step| step * 512) {
+            let limits = temp_memory(bytes);
+            let got = prepare_under(&data, limits, &[&[0, 1]]).pop().unwrap();
+            let (big_work, big_redecode, big_refusal) = alone(&data, limits, BIG);
+            let (small_work, small_redecode, small_refusal) = alone(&data, limits, SMALL);
+            if big_refusal != Some(TEMP) || small_refusal.is_some() {
+                continue;
+            }
+            refused[n] += 1;
+            assert_eq!(got.refused, None, "{bytes}");
+            let effect = got.effects[big];
+            assert_eq!(effect.body, BodyInfo::Refused(BodyRefusal::Exhausted(TEMP)));
+            assert_eq!(effect.refused, None);
+            assert_eq!(
+                effect.fields,
+                combine(None, None, Some(StackKnowledge::Exact(0))).0
+            );
+            assert_eq!(got.effects[small], generous.effects[small], "{bytes}");
+            assert_eq!(got.stats.targets, 2);
+            assert_eq!(got.stats.flows, 2);
+            assert_eq!(got.stats.bytes, 2 * ENTRY);
+            assert_eq!(
+                got.parent_memory,
+                got.stats.bytes + got.session_memory,
+                "{bytes}"
+            );
+            assert_eq!(got.session_work, big_work + small_work, "{bytes}");
+            assert_eq!(got.redecode_work, big_redecode + small_redecode, "{bytes}");
+        }
+    }
+    assert!(refused.iter().all(|&count| count > 0), "{refused:?}");
+}
+
+/// A target whose body a quota refused is not prepared again. A later preparation of the same
+/// calls spends nothing and gives the same effects, and an effect prepared before stays.
+#[test]
+fn a_refused_target_is_not_prepared_again_and_an_earlier_effect_stays() {
+    let data = big_and_small(&[SMALL, BIG]);
+    let mut seen = 0;
+    for bytes in (1..120u64).map(|step| step * 512) {
+        let limits = temp_memory(bytes);
+        let rounds = prepare_under(&data, limits, &[&[0], &[1], &[0, 1], &[1, 0]]);
+        if rounds[1].effects[1].body != BodyInfo::Refused(BodyRefusal::Exhausted(TEMP))
+            || !matches!(rounds[0].effects[0].body, BodyInfo::Facts(_))
+        {
+            continue;
+        }
+        seen += 1;
+        // the small target prepared first keeps its effect after the refusal of the large one
+        assert_eq!(rounds[1].effects[0], rounds[0].effects[0], "{bytes}");
+        for round in &rounds[2..] {
+            assert_eq!(round.effects, rounds[1].effects, "{bytes}");
+            assert_eq!(round.stats, rounds[1].stats, "{bytes}");
+            assert_eq!(round.session_work, rounds[1].session_work, "{bytes}");
+            assert_eq!(round.parent_memory, rounds[1].parent_memory, "{bytes}");
+            assert_eq!(round.refused, None);
+        }
+    }
+    assert!(seen > 0);
+}
+
+/// A cumulative quota spent by the large target ends the preparation. The small target after it
+/// keeps the default with that quota as its cause, and is not prepared later either.
+#[test]
+fn a_spent_cumulative_quota_ends_the_preparation() {
+    let data = big_and_small(&[BIG, SMALL]);
+    let mut stopped = 0;
+    for work in (1..80u64).map(|step| step * 250) {
+        for limits in [
+            CfgLimits {
+                session_work: work,
+                ..CfgLimits::default()
+            },
+            CfgLimits {
+                redecode_work: work,
+                ..CfgLimits::default()
+            },
+        ] {
+            let rounds = prepare_under(&data, limits, &[&[0, 1], &[1], &[0, 1]]);
+            let Some(cause) = rounds[0].refused else {
+                continue;
+            };
+            assert!(
+                matches!(
+                    cause,
+                    Exhaustion::Cfg(
+                        bpl_xref::cfg::CfgResource::SessionWork
+                            | bpl_xref::cfg::CfgResource::Redecode
+                    )
+                ),
+                "{cause:?}"
+            );
+            stopped += 1;
+            let small = rounds[0].effects[1];
+            assert_eq!(small.refused, Some(cause));
+            assert_eq!(small.fields, Fields::CONSERVATIVE);
+            for round in &rounds[1..] {
+                assert_eq!(round.effects, rounds[0].effects);
+                assert_eq!(round.stats, rounds[0].stats);
+                assert_eq!(round.session_work, rounds[0].session_work);
+            }
+        }
+    }
+    assert!(stopped > 0);
+}
