@@ -522,6 +522,11 @@ pub struct EffectStats {
     /// Registers where an applied row and the body disagree, one kept and the other written
     /// without restoring it.
     pub measured_body_disagree: u64,
+    /// Targets with an applied row and no facts of their body, whatever refused it, so the
+    /// three counts above leave their rows out.
+    pub measured_without_body: u64,
+    /// Of those, the targets whose body a quota refused.
+    pub measured_body_exhausted: u64,
 }
 
 impl EffectCache {
@@ -1066,6 +1071,12 @@ impl EffectCache {
                 u64::from((row.kept & !proven & !unrestored).count_ones());
             self.stats.measured_body_disagree +=
                 u64::from(((row.kept & unrestored) | (row.unrestored & proven)).count_ones());
+        }
+        if table.is_some() && facts.is_none() {
+            self.stats.measured_without_body += 1;
+            if matches!(effect.body, BodyInfo::Refused(BodyRefusal::Exhausted(_))) {
+                self.stats.measured_body_exhausted += 1;
+            }
         }
         // a body refused by a quota leaves the default, and the name and the row stay in
         // `name`, `table` and `conflicts` as what they said

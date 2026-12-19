@@ -1648,7 +1648,8 @@ convention and the losses of the abstraction at loop heads
 and less precise inputs with `dataflow::audit`, whose work is charged to the
 session like the analysis but without the ceilings of the flow. With the effects of `abi` it
 also counts the preservation of every call of an exact flow and, for the registers that a row
-of the table measured kept, whether the body proves them kept too (`EffectStats`). A solution
+of the table measured kept, whether the body proves them kept too, and how many targets with
+an applied row have no facts of their body, a quota among the refusals (`EffectStats`). A solution
 of a degraded flow is a
 diagnostic, and it and its views say so (`Solution::is_exact`,
 `StateView::is_fact`).

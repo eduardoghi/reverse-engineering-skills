@@ -408,7 +408,7 @@ fn main() {
          \"effect_flows\":{},\"effects_session_work\":{},\"effects_redecode\":{},\
          \"effects_construction\":{},\"effects_parent_work\":{effects_parent_work},\
          \"effects_refused\":{effects_refused},\"preservation\":{{\"measured\":{},         \"body-proven\":{},\"body-under-abi\":{},\"assumed\":{},\"destroyed\":{}}},\
-         \"measured_body\":{{\"proven\":{},\"unproven\":{},\"disagree\":{}}}}}",
+         \"measured_body\":{{\"proven\":{},\"unproven\":{},\"disagree\":{},         \"without_body\":{},\"exhausted\":{}}}}}",
         starts.len(),
         classes.join(","),
         hypotheses[0],
@@ -439,5 +439,7 @@ fn main() {
         prepared.measured_body_proven,
         prepared.measured_body_unproven,
         prepared.measured_body_disagree,
+        prepared.measured_without_body,
+        prepared.measured_body_exhausted,
     );
 }
