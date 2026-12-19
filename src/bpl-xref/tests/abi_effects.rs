@@ -2091,3 +2091,37 @@ fn the_census_replays_the_calls_with_their_effects() {
     assert_eq!(census.esp_unknown, 0);
     assert_eq!(census.escaped, 0);
 }
+
+// A handler receives every register unknown, so a body with one needs the dataflow even when it
+// writes none of the callee-saved registers, and a return that a handler reaches proves nothing.
+#[test]
+fn a_handler_that_reaches_a_return_leaves_the_registers_unproven() {
+    use exception_images::{Code, Mode, Terminal, finally, image};
+    let callee = 0x1200;
+    let mut code = Code::new(Mode::Signature);
+    // try nop finally nop end; ret
+    let layout = finally(&mut code, callee, Terminal::Ret, |code, pc| {
+        code.at(pc, &[0x90])
+    });
+    code.at(layout.cont, &[0xc3]);
+    code.call(CALLER, callee);
+    code.at(CALLER + 5, &[0xc3]);
+    let list = effects(&image(&code, None));
+    let BodyInfo::Facts(facts) = list[0].body else {
+        panic!("{:?}", list[0]);
+    };
+    assert_eq!(facts.written.0 & saved_mask().0, 0, "{facts:?}");
+    assert_eq!(facts.kept, GprMask::default(), "{facts:?}");
+    assert_eq!(
+        list[0].fields.preserved[0].value,
+        Some(Preservation::Assumed)
+    );
+}
+
+fn saved_mask() -> GprMask {
+    let mut mask = GprMask::default();
+    for register in SAVED {
+        mask.insert(register);
+    }
+    mask
+}

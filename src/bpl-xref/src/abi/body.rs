@@ -25,7 +25,8 @@
 //!   some path reaches holds its entry value, `kept` when that value rests on no hypothesis and
 //!   `kept_under_abi` when it rests only on `AbiAssumed`, the convention for the calls of the
 //!   body. Any other hypothesis, such as `NoAlias` for a store through an unknown pointer,
-//!   proves nothing. The proof needs a normal `ret`, no jump to another function, no other exit
+//!   proves nothing. A body that writes none of the four and has no exception handler needs no
+//!   dataflow. They are `kept` when it has no call and `kept_under_abi` otherwise. The proof needs a normal `ret`, no jump to another function, no other exit
 //!   and every register access described, and a register it proves kept is not in
 //!   `unrestored`, as a restore from another register shows. A body whose dataflow is not
 //!   exact proves no register kept. A quota that stops the dataflow refuses the body
@@ -154,6 +155,21 @@ pub(crate) fn prove_kept(
         || facts.other_exits != 0
         || facts.incomplete_accesses != 0
     {
+        return Ok(Ok(facts));
+    }
+    let mut saved = GprMask::default();
+    for register in SAVED {
+        saved.insert(register);
+    }
+    let handlers = flow.edges.iter().any(|edge| edge.kind == EDGE_EXC_HANDLER);
+    if facts.written.0 & saved.0 == 0 && !handlers {
+        // No instruction writes them and no handler receives them unknown,
+        // so only the calls may change them.
+        if flow.calls.is_empty() {
+            facts.kept = saved;
+        } else {
+            facts.kept_under_abi = saved;
+        }
         return Ok(Ok(facts));
     }
     match kept_at_returns(budget, image, flow)? {

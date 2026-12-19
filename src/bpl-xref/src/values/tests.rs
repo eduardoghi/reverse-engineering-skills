@@ -218,9 +218,10 @@ fn an_analysis_charges_the_merge_the_body_and_the_replay_it_does() {
         drop(alone);
         let dataflow_alone = cfg.stats().dataflow_work - before.dataflow_work;
 
-        // the proof of the kept registers that the body keeps
+        // the proof of the registers that the body keeps, the only dataflow
+        // work of reading a body
         let before = cfg.stats();
-        crate::dataflow::kept_at_returns(&mut cfg, &indexed.view, &flow)
+        crate::abi::read_body(&mut cfg, &indexed.view, &flow)
             .unwrap()
             .unwrap();
         let proof = cfg.stats().dataflow_work - before.dataflow_work;

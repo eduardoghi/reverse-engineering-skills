@@ -404,8 +404,9 @@ and may not return.
   entry value, restored from the stack or from another register, with no hypothesis
   (`BodyProven`) or only with the convention for its calls (`BodyProvenUnderAbi`). Any other
   hypothesis, such as `NoAlias`, proves nothing, and since those calls leave the stack
-  unknown a save that crosses a call is not proven. A quota that stops this dataflow refuses
-  the body.
+  unknown a save that crosses a call is not proven. A body that writes none of the four and
+  has no exception handler keeps them without the dataflow, under the convention when it
+  makes calls. A quota that stops this dataflow refuses the body.
 - A row of the table holds what the flow of an `@System@@` routine of a Delphi 5 package
   shows (the bytes removed, the callee-saved registers a leaf never writes, the ones it
   destroys) with the SHA-256 of its bytes. Only helpers that the public `System` unit of
