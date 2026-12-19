@@ -114,6 +114,8 @@ pub(crate) struct ValueSession {
     pub(crate) stats: ValueStats,
     /// The calls of a function that still need preparation.
     calls: Vec<CallRef>,
+    /// The stubs of the try/finally frames of a function.
+    stubs: Vec<u32>,
 }
 
 impl ValueSession {
@@ -124,6 +126,7 @@ impl ValueSession {
             slot: false,
             stats: ValueStats::default(),
             calls: Vec::new(),
+            stubs: Vec::new(),
         }
     }
 
@@ -351,27 +354,44 @@ fn answer(
         return points_into(queries, buffers, image.image_base().0, out).map(|()| None);
     }
 
-    // Three passes over the calls, each a search among the effects, two to
-    // list the targets not prepared yet and one for the quota that their
-    // effects owe, after the preparation adds at most one effect per call.
+    // Three passes over the calls and the stubs of the try/finally frames,
+    // each a search among the effects, two to list the targets not prepared
+    // yet and one for the quota that their effects owe, after the
+    // preparation adds at most one effect per call and two per stub.
     let calls = flow.calls.len();
+    let stubs = EffectCache::finally_stubs(flow).count();
     let work = cfg.session_work();
     let scanned = cfg.charge_work(
         CALL_PASSES
-            .saturating_mul(session.effects.search_work(calls))
-            .saturating_mul(calls as u64),
+            .saturating_mul(session.effects.search_work(calls + 2 * stubs))
+            .saturating_mul((calls + stubs) as u64),
         WorkKind::Query,
     );
     session.stats.prepare_work += cfg.session_work() - work;
     if let Err(stop) = scanned {
         return refuse(out, Exhaustion::Cfg(stop.resource()), Phase::Effects);
     }
+    let room = stubs.max(session.stubs.capacity() * 2);
+    if stubs > session.stubs.capacity()
+        && let Err(error) = cfg.parent_mut().allocate(&mut session.stubs, room)
+    {
+        return refuse(
+            out,
+            Exhaustion::Cfg(CfgStop::Budget(error).resource()),
+            Phase::Effects,
+        );
+    }
+    session.stubs.clear();
+    session.stubs.extend(EffectCache::finally_stubs(flow));
     let needed = flow
         .calls
         .iter()
         .filter(|call| session.effects.needs(call))
         .count();
-    let flow = if needed == 0 && session.effects.image().is_some() {
+    let flow = if needed == 0
+        && session.effects.image().is_some()
+        && !session.effects.needs_stubs(&session.stubs)
+    {
         flow
     } else {
         // The targets are prepared with the flow cache and the session of
@@ -398,7 +418,12 @@ fn answer(
         let work = cfg.session_work();
         let prepared = session
             .effects
-            .prepare(image, index, imports, cache, cfg, &session.calls);
+            .prepare(image, index, imports, cache, cfg, &session.calls)
+            .and_then(|()| {
+                session
+                    .effects
+                    .prepare_handlers(image, index, imports, cache, cfg, &session.stubs)
+            });
         session.stats.prepare_work += cfg.session_work() - work;
         prepared?;
         let key = FlowKey {
@@ -427,6 +452,9 @@ fn answer(
         flow
     };
     if let Some(exhaustion) = session.effects.refusal_of(&flow.calls)? {
+        return refuse(out, exhaustion, Phase::Effects);
+    }
+    if let Some(exhaustion) = session.effects.handler_refusal(&session.stubs)? {
         return refuse(out, exhaustion, Phase::Effects);
     }
 
@@ -509,7 +537,7 @@ pub(crate) fn analyse(
                 scratch,
             );
             if replayed.is_ok() && observer.reader.needs_dataflow() {
-                observer.proof = Some(dataflow::kept_in_program(budget, flow, program, solution));
+                observer.proof = dataflow::kept_in_program(budget, flow, program, solution);
             }
             replayed
         },

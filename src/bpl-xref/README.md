@@ -432,7 +432,11 @@ and may not return.
   (`abi::settle_self`).
 
 `EffectCache::prepare` does the work of the callees before the dataflow asks, since
-`CallEffects::effect` takes no budget. A cache belongs to the image of its first
+`CallEffects::effect` takes no budget. `EffectCache::prepare_handlers` prepares in the same
+way the routine that the stub of each try/finally frame jumps to. The evidence of
+H-EBP-HANDLER is the row of `HandleFinally` applied at that routine (its name, its bytes and
+the marks of Delphi 5); a stub that jumps elsewhere or to an import has none, and the value
+queries refuse a function whose stub a cumulative quota left unprepared. A cache belongs to the image of its first
 preparation, and the evidence of the version with it, so it refuses another image
 (`CfgError::ImageMismatch`). A `CallRef` does not carry its image and the effect is found by
 the RVA of the target, so the cache does not implement `CallEffects` itself. The dataflow
@@ -1612,7 +1616,10 @@ After an escape a store through an unknown pointer may reach any position
 and a load from memory may give a frame address. Before an escape a store
 through a pointer that is not a frame address keeps the locals, and keeps
 the incoming arguments under `NoAlias`. Positions left below ESP become unknown, and an exception handler
-starts with every register and position `TopF` and the escape on.
+starts with every register and position `TopF` and the escape on. The finally
+body of a try/finally keeps the frame pointer that its frame saved, under
+`EbpHandler`, when `CallEffects::handler_ebp` gives the evidence of
+H-EBP-HANDLER and the block of the edge holds the `push ebp` of the frame.
 
 Each value lists the hypotheses it used, from the `CallEffects` of each call
 (the convention, a proof by the body under the convention, or a measure of

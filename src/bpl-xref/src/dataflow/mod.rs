@@ -740,18 +740,27 @@ pub(crate) fn kept_at_returns(
 /// and only the returns are replayed. Otherwise the work is charged as
 /// [`kept_at_returns`] charges it, the setup of the program included, so
 /// both meet the ceilings of the flow alike, and the temporary bytes of the
-/// solver are reserved before it runs. `None` also when a handler edge of
-/// the program depends on the effects it was built with, which then need
-/// [`kept_at_returns`].
+/// solver are reserved before it runs. `None`, with no work, when a handler
+/// edge of the program depends on the effects it was built with (the frame
+/// pointer of H-EBP-HANDLER), so only [`kept_at_returns`] gives the proof.
 pub(crate) fn kept_in_program(
     budget: &mut CfgBudget<'_>,
     flow: &Flow,
     program: &Program,
     solution: &Solution,
-) -> Result<Option<KeptAtReturns>, Exhaustion> {
+) -> Option<Result<Option<KeptAtReturns>, Exhaustion>> {
     if program.succs.iter().any(|succ| succ.ebp_at.is_some()) {
-        return Ok(None);
+        return None;
     }
+    Some(solved_kept(budget, flow, program, solution))
+}
+
+fn solved_kept(
+    budget: &mut CfgBudget<'_>,
+    flow: &Flow,
+    program: &Program,
+    solution: &Solution,
+) -> Result<Option<KeptAtReturns>, Exhaustion> {
     let calls = solution.summaries.len();
     if solution
         .summaries
