@@ -558,6 +558,84 @@ fn a_join_is_charged_by_the_positions_it_walks() {
     assert_eq!(a.join_work(&unreached, &keys), 8 + listed);
 }
 
+/// A store through a pointer that is not a frame address. Before an escape
+/// every position keeps its value, the locals under the hypotheses of the
+/// address and the incoming arguments under `NoAlias` too. After one every
+/// position may change, the incoming arguments under `NoAlias` as well.
+#[test]
+fn a_store_outside_the_frame_keeps_or_smashes_the_positions_by_the_escape() {
+    let keys = [-8, -4, 4];
+    let summaries = summaries();
+    let assumed = HypothesisSet::of(Hypothesis::AbiAssumed);
+    let alias = assumed.with(Hypothesis::NoAlias);
+    for escaped in [false, true] {
+        let mut out = state(&[
+            (ESP, Value::entry(ESP, -8)),
+            (EDX, Value::new(Kind::Top, assumed)),
+        ]);
+        out.set_slot(1, Value::constant(5), &keys);
+        out.set_slot(2, Value::constant(6), &keys);
+        out.escaped = escaped;
+        // mov dword [edx], 9
+        transfer::apply_test(
+            &mut out,
+            &op(&[0xc7, 0x02, 9, 0, 0, 0]),
+            0x1000,
+            &summaries,
+            &keys,
+        );
+        let (local, arg) = (out.slot(1, &keys), out.slot(2, &keys));
+        if escaped {
+            assert_eq!(local, Value::new(Kind::Top, assumed));
+            assert_eq!(arg, Value::new(Kind::Top, alias));
+        } else {
+            assert_eq!(local, Value::new(Kind::Const(5), assumed));
+            assert_eq!(arg, Value::new(Kind::Const(6), alias));
+        }
+    }
+}
+
+/// The stack rising from `a` to `b` leaves the positions in `[a, b)` any
+/// value and keeps the others, by `add esp`, `pop`, `leave` and `ret N`.
+#[test]
+fn a_rising_stack_leaves_the_positions_it_passes_unknown() {
+    let keys = [-16, -12, -8, -4];
+    let summaries = summaries();
+    let filled = |esp: i32, ebp: Option<i32>| {
+        let mut values = vec![(ESP, Value::entry(ESP, esp))];
+        if let Some(ebp) = ebp {
+            values.push((EBP, Value::entry(ESP, ebp)));
+        }
+        let mut out = state(&values);
+        for index in 0..keys.len() {
+            out.set_slot(index, Value::constant(index as u32 + 1), &keys);
+        }
+        out
+    };
+    let cases: [(&[u8], i32, Option<i32>, usize); 4] = [
+        (&[0x83, 0xc4, 0x08], -16, None, 2), // add esp, 8
+        (&[0x58], -16, None, 1),             // pop eax
+        (&[0xc9], -16, Some(-12), 2),        // leave
+        (&[0xc2, 0x04, 0x00], -12, None, 3), // ret 4
+    ];
+    for (bytes, esp, ebp, dead) in cases {
+        let mut out = filled(esp, ebp);
+        transfer::apply_test(&mut out, &op(bytes), 0x1000, &summaries, &keys);
+        for (index, &key) in keys.iter().enumerate() {
+            let value = out.slot(index, &keys);
+            if key >= esp && index < dead {
+                assert_eq!(value.kind(), Kind::TopF, "{bytes:02x?} {key}");
+            } else {
+                assert_eq!(
+                    value,
+                    Value::constant(index as u32 + 1),
+                    "{bytes:02x?} {key}"
+                );
+            }
+        }
+    }
+}
+
 fn state(values: &[(u8, Value)]) -> State {
     let mut state = State::entry();
     for &(reg, value) in values {
