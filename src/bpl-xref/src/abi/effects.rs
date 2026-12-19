@@ -36,8 +36,9 @@
 //! charge of `prepare` (the work of the session or of the parent, the re-decode work, the memory
 //! of the parent) ends it, and every target not yet prepared then keeps the default with that
 //! quota as its cause. A quota of one flow, or of the live memory, refuses the body of that
-//! target only (`BodyRefusal::Exhausted` with the quota), and the target keeps what its name and
-//! the table give, without its body. Its entry stays, so it is not prepared again and gives the
+//! target only (`BodyRefusal::Exhausted` with the quota). Any effect that a quota refused has
+//! the default fields and summary ([`CallEffect::summary`]), whatever its name and the table say,
+//! which stay in `name`, `table` and `conflicts` as what they said. Its entry stays, so it is not prepared again and gives the
 //! same quota to every later call, and the targets after it are still prepared. Effects already
 //! prepared stay as they are. An exhausted quota is never read as a fact or as an absence.
 //!
@@ -287,6 +288,7 @@ impl Conflicts {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct CallEffect {
     pub target: Target,
+    /// The fields of the effect, the default when a quota refused it ([`CallEffect::refusal`]).
     pub fields: Fields,
     pub name: NameInfo,
     pub body: BodyInfo,
@@ -316,8 +318,25 @@ impl CallEffect {
         }
     }
 
+    /// The quota that refused this effect, if one did. A cumulative quota that stopped the
+    /// preparation before the target, or a quota that refused the body of the target alone.
+    pub fn refusal(&self) -> Option<Exhaustion> {
+        match self.body {
+            BodyInfo::Refused(BodyRefusal::Exhausted(exhaustion)) => Some(exhaustion),
+            _ => self.refused,
+        }
+    }
+
+    /// The summary the dataflow reads, the only one that [`EffectCache::analyse`],
+    /// [`EffectCache::audit`] and the dataflow of the value queries use. An effect that a quota
+    /// refused gives the default, whatever its name and the table say, since with more budget its
+    /// body could contradict them.
     pub fn summary(&self) -> CallSummary {
-        self.fields.summary()
+        if self.refusal().is_some() {
+            ConservativeEffects::SUMMARY
+        } else {
+            self.fields.summary()
+        }
     }
 }
 
@@ -880,7 +899,13 @@ impl EffectCache {
             _ => None,
         };
         let (fields, conflicts) = combine(table, facts.as_ref(), name_stack(effect.name));
-        effect.fields = fields;
+        // a body refused by a quota leaves the default, and the name and the row stay in
+        // `name`, `table` and `conflicts` as what they said
+        effect.fields = if effect.refusal().is_some() {
+            Fields::CONSERVATIVE
+        } else {
+            fields
+        };
         effect.conflicts = conflicts;
         effect.self_kind = name_self(effect.name);
         let pops = facts.and_then(|facts| facts.pops);

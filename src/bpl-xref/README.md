@@ -436,13 +436,19 @@ grow (cumulative), the quotas of one flow start again with the next (per operati
 temporary, retained and live memory comes back when a construction ends or a flow leaves the
 cache (temporary). The first cumulative quota that refuses a charge ends the preparation, and
 every target not prepared keeps the default with that quota as its cause. A quota of one flow or
-of the live memory refuses the body of its target only. That target keeps what its name and the
-table give, without its body, and the quota (`BodyRefusal::Exhausted`), so its callers are not
-proven through it. Its entry stays, so it is not prepared again and gives the same quota to every
+of the live memory refuses the body of its target only, and keeps the quota
+(`BodyRefusal::Exhausted`). An effect that a quota refused, either way, has the default fields and
+summary (`CallEffect::summary`, the one that `analyse`, `audit` and the value queries read),
+whatever its name and the table say, since its body could contradict them. The name and the row
+stay in the effect as what they said, and `CallEffect::refusal` gives the quota, apart from a
+default for want of evidence (no name, a target outside the code, an invalid start). The user
+authorized this default, during the integration of the value queries (4C-1), in place of the
+reading of the name and the table that the 4A-2 kept for a body refused by a quota of its flow. Its
+entry stays, so it is not prepared again and gives the same quota to every
 later call, the targets after it are still prepared, and the effects prepared before it stay.
 The preparation of the 4A-2 also ended at a quota of the live memory. The user authorized, during
-the integration of the value queries (4C-1), that only a cumulative quota end it. The analysis of a value query reads the body of its
-own function while it decodes the flow, and the cache keeps those facts, which are the ones
+the integration of the value queries (4C-1), that only a cumulative quota end it. The analysis of
+a value query reads the body of its own function while it decodes the flow, and the cache keeps those facts, which are the ones
 `read_body` gives for the same flow, so a later call to that function needs neither its flow
 nor another reading.
 `examples/effects_probe.rs FILE LABEL [table]` counts the sources and their costs per call

@@ -1019,14 +1019,15 @@ fn an_exhausted_quota_leaves_the_default_with_its_cause() {
                 assert_eq!(effect.summary(), ConservativeEffects::SUMMARY);
                 stopped += 1;
             } else if effect != expected {
-                // a quota of one flow refuses that body only, and the name speaks alone
-                let BodyInfo::Refused(BodyRefusal::Exhausted(_)) = effect.body else {
+                // a quota of one flow refuses that body only, which gives the default and keeps
+                // its name as what it said
+                let BodyInfo::Refused(BodyRefusal::Exhausted(cause)) = effect.body else {
                     panic!("{effect:?}");
                 };
-                assert_eq!(
-                    effect.fields,
-                    combine(None, None, Some(StackKnowledge::Exact(0))).0
-                );
+                assert_eq!(effect.refusal(), Some(cause));
+                assert_eq!(effect.fields, Fields::CONSERVATIVE);
+                assert_eq!(effect.summary(), ConservativeEffects::SUMMARY);
+                assert_eq!(effect.name, expected.name);
                 per_flow += 1;
             }
         }
@@ -1583,7 +1584,7 @@ const TEMP: Exhaustion = Exhaustion::Cfg(bpl_xref::cfg::CfgResource::TempMemory)
 const ENTRY: u64 = 2 * size_of::<((u8, u32), CallEffect)>() as u64;
 
 /// A body refused by the temporary memory refuses its target alone, in either order. The target
-/// keeps its name without its body and the quota as its cause, the other target is prepared as
+/// keeps the default with the quota as its cause, the other target is prepared as
 /// with a generous budget, the preparation is not stopped, and the work and the memory are the
 /// sum of the two targets prepared apart.
 #[test]
@@ -1612,10 +1613,9 @@ fn a_body_refused_by_the_temporary_memory_refuses_its_target_alone() {
             let effect = got.effects[big];
             assert_eq!(effect.body, BodyInfo::Refused(BodyRefusal::Exhausted(TEMP)));
             assert_eq!(effect.refused, None);
-            assert_eq!(
-                effect.fields,
-                combine(None, None, Some(StackKnowledge::Exact(0))).0
-            );
+            assert_eq!(effect.refusal(), Some(TEMP));
+            assert_eq!(effect.fields, Fields::CONSERVATIVE);
+            assert_eq!(effect.summary(), ConservativeEffects::SUMMARY);
             assert_eq!(got.effects[small], generous.effects[small], "{bytes}");
             assert_eq!(got.stats.targets, 2);
             assert_eq!(got.stats.flows, 2);
@@ -1703,4 +1703,191 @@ fn a_spent_cumulative_quota_ends_the_preparation() {
         }
     }
     assert!(stopped > 0);
+}
+
+/// What the effects of the calls of `CALLER`, prepared under `limits`, give on every path. The
+/// effects, the dataflow of the caller with the cache and with the default compared before
+/// `after`, and the audit of the caller with each.
+struct Paths {
+    effects: Vec<CallEffect>,
+    /// ESP, EBX and the reach before `after` with the cache, and with the default, when the
+    /// dataflow of the caller is exact.
+    cache: Option<(Kind, Kind, bool)>,
+    default: Option<(Kind, Kind, bool)>,
+    audit_cache: Option<dataflow::Audit>,
+    audit_default: Option<dataflow::Audit>,
+}
+
+fn paths(data: &[u8], limits: CfgLimits, after: u32) -> Paths {
+    let mut budget = Budget::default();
+    let image = PeView::parse(data, &mut budget).unwrap();
+    let exports = ExportTable::parse(&image, &mut budget).unwrap();
+    let imports = ImportTable::parse(&image, &mut budget).unwrap();
+    let classes = ClassIndex::discover(&image, &mut budget).unwrap();
+    let index = CodeIndex::build(&image, &exports, &imports, &classes, &mut budget).unwrap();
+    let session = CfgLimits::for_budget(&budget, u64::from(image.image_size()));
+    let mut cfg = CfgBudget::new(&mut budget, session);
+    let mut flows = FlowCache::new();
+    let flow = flows
+        .get(
+            &image,
+            &index,
+            &imports,
+            va(CALLER),
+            FlowOptions::LOCATE,
+            &mut cfg,
+        )
+        .unwrap();
+    let mut parent = Budget::new(generous().0);
+    let mut prepare_cfg = CfgBudget::new(&mut parent, limits);
+    let mut prepare_flows = FlowCache::new();
+    let mut cache = EffectCache::new();
+    cache
+        .prepare(
+            &image,
+            &index,
+            &imports,
+            &mut prepare_flows,
+            &mut prepare_cfg,
+            &flow.calls,
+        )
+        .unwrap();
+    let effects = flow
+        .calls
+        .iter()
+        .map(|call| cache.effect_of(flow, call).unwrap())
+        .collect();
+    let options = DataflowOptions {
+        diagnostics: false,
+        order: VisitOrder::ReversePostorder,
+    };
+    let state = |result: DataflowResult, cfg: &mut CfgBudget<'_>| {
+        let DataflowResult::Exact(solution) = &result else {
+            return None;
+        };
+        let view = solution.state_before(cfg, &image, flow, va(after)).unwrap();
+        Some((
+            view.kind(ESP),
+            view.kind(EBX),
+            view.reach_hypotheses().contains(Hypothesis::Returns),
+        ))
+    };
+    let with_cache = cache.analyse(&mut cfg, &image, flow, options).unwrap();
+    let cache_state = state(with_cache, &mut cfg);
+    let default = dataflow::analyse(&mut cfg, &image, flow, &ConservativeEffects, options).unwrap();
+    let default_state = state(default, &mut cfg);
+    Paths {
+        effects,
+        cache: cache_state,
+        default: default_state,
+        audit_cache: cache.audit(&mut cfg, &image, flow, 7).unwrap(),
+        audit_default: dataflow::audit(&mut cfg, &image, flow, &ConservativeEffects, 7).unwrap(),
+    }
+}
+
+/// Checks that the first call, whose body a quota of one flow refused, gives the default on every
+/// path while its name and row stay as what they said, and that the second call keeps the effect
+/// of a generous budget. Returns whether some limit refused the first body alone.
+fn refused_body_gives_the_default(data: &[u8], after: u32, said: impl Fn(&CallEffect)) -> bool {
+    let full = paths(data, CfgLimits::default(), after);
+    assert_eq!(full.effects[0].refusal(), None);
+    assert_ne!(full.effects[0].summary(), ConservativeEffects::SUMMARY);
+    if full.cache.is_some() {
+        assert_ne!(
+            full.cache, full.default,
+            "the sources must say more than the default"
+        );
+    }
+    said(&full.effects[0]);
+    let mut seen = false;
+    for work in (1..400u64).map(|step| step * 5) {
+        let limits = CfgLimits {
+            flow_work: work,
+            ..CfgLimits::default()
+        };
+        let got = paths(data, limits, after);
+        let (first, second) = (got.effects[0], got.effects[1]);
+        let BodyInfo::Refused(BodyRefusal::Exhausted(cause)) = first.body else {
+            continue;
+        };
+        if second != full.effects[1] {
+            continue;
+        }
+        seen = true;
+        // the cause of the refusal, apart from a default for want of evidence
+        assert_eq!(cause, Exhaustion::Cfg(bpl_xref::cfg::CfgResource::FlowWork));
+        assert_eq!(first.refusal(), Some(cause));
+        assert_eq!(first.refused, None);
+        // the default on every path
+        assert_eq!(first.fields, Fields::CONSERVATIVE, "{work}");
+        assert_eq!(first.summary(), ConservativeEffects::SUMMARY, "{work}");
+        assert_eq!(got.cache, got.default, "{work}");
+        assert_eq!(got.audit_cache, got.audit_default, "{work}");
+        // what the name and the row said stays
+        said(&first);
+        assert_eq!(first.name, full.effects[0].name);
+        assert_eq!(first.table, full.effects[0].table);
+    }
+    seen
+}
+
+/// The second callee of the tests of a refused body, a `ret` that keeps every register.
+const KEPT: u32 = 0x1e00;
+
+/// A name that says the callee removes 8 bytes, over a body that a quota of its flow refuses,
+/// gives the default.
+#[test]
+fn a_name_with_an_exact_stack_over_a_refused_body_gives_the_default() {
+    let mut pe = Pe::new();
+    pe.export("@Unit@Fn$qqrd", CALLEE);
+    pe.export("@Unit@Kept$qqrv", KEPT);
+    pe.code(CALLEE, &[0x90; 300]);
+    pe.code(CALLEE + 300, &[0xc2, 0x08, 0x00]);
+    pe.code(KEPT, &[0xc3]);
+    pe.code(CALLER, &[0x6a, 0x01, 0x6a, 0x02]);
+    pe.code(CALLER + 4, &call(CALLER + 4, CALLEE));
+    pe.code(CALLER + 9, &call(CALLER + 9, KEPT));
+    pe.code(CALLER + 14, &[0xc3]);
+    let data = pe.build();
+    let said = |effect: &CallEffect| {
+        let NameInfo::Signature { stack, .. } = effect.name else {
+            panic!("{:?}", effect.name);
+        };
+        // two slots of four bytes
+        assert_eq!(stack, StackKnowledge::Exact(2));
+    };
+    assert!(
+        paths(&data, CfgLimits::default(), CALLER + 9)
+            .cache
+            .is_some()
+    );
+    assert!(refused_body_gives_the_default(&data, CALLER + 9, said));
+}
+
+/// A row of the RTL table that applies to the bytes of the callee, over a body that a quota of
+/// its flow refuses, gives the default. The frame of TryFinallyExit leaves the dataflow of the
+/// caller degraded, so the paths of the dataflow are checked by the test of the name.
+#[test]
+fn a_row_that_applies_over_a_refused_body_gives_the_default() {
+    let mut pe = Pe::new();
+    pe.export("@System@@TryFinallyExit$qqrv", EXIT);
+    pe.export("@Unit@Kept$qqrv", KEPT);
+    delphi5_exports(&mut pe);
+    pe.code(EXIT, exception_images::SIGNATURES[7]);
+    pe.code(KEPT, &[0xc3]);
+    for (at, push) in [0u32, 2, 4].iter().zip([1u8, 2, 3]) {
+        pe.code(CALLER + at, &[0x6a, push]);
+    }
+    pe.code(CALLER + 6, &call(CALLER + 6, EXIT));
+    pe.code(CALLER + 11, &call(CALLER + 11, KEPT));
+    pe.code(CALLER + 16, &[0xc3]);
+    let data = borland_stamp(pe.build());
+    let said = |effect: &CallEffect| {
+        assert!(
+            matches!(effect.table, TableInfo::Applied(_)),
+            "{:?}",
+            effect.table
+        );
+    };
+    assert!(refused_body_gives_the_default(&data, CALLER + 11, said));
 }
