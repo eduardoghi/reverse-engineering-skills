@@ -388,10 +388,16 @@ fn after_an_instruction_is_before_the_next_and_before_is_the_dataflow() {
                     assert_eq!(kind, expected, "{rva:#x} {r}");
                 }
             }
+            // any value rests on no hypothesis
+            let hypotheses = if expected.kind() == Kind::TopF {
+                HypothesisSet::EMPTY
+            } else {
+                expected.hypotheses()
+            };
             assert_eq!(
                 answer.evidence(),
                 Evidence::Proven {
-                    hypotheses: expected.hypotheses(),
+                    hypotheses,
                     reach: view.reach_hypotheses(),
                 },
                 "{rva:#x} {r}"

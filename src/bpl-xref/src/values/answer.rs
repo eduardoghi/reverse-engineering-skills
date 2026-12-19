@@ -197,7 +197,13 @@ pub struct ValueAnswer {
 }
 
 impl ValueAnswer {
+    /// A value of the analysis under `hypotheses`. Any value (`Top(Any)`)
+    /// rests on none, whatever the dataflow forgot to reach it.
     pub(crate) fn proven(value: Value, hypotheses: HypothesisSet, reach: HypothesisSet) -> Self {
+        let hypotheses = match value {
+            Value::Top(TopCause::Any) => HypothesisSet::EMPTY,
+            _ => hypotheses,
+        };
         Self {
             value: Some(value),
             evidence: Evidence::Proven { hypotheses, reach },

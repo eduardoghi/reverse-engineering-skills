@@ -1664,8 +1664,9 @@ evidence. In this version only a `Proven` answer has a value.
   known bits, or `Top` with what is known (not a frame address, the load or
   the call that gave it). It carries the hypotheses of the value (none for
   the code alone, `RtlMeasured`, `AbiBodyUnderAbi` or `AbiAssumed` from the
-  calls crossed, `NoAlias`) and, apart, the reach hypothesis `Returns` when
-  the point is reached only if a call returns.
+  calls crossed, `NoAlias`), none for any value (`Top(Any)`), and, apart,
+  the reach hypothesis `Returns` when the point is reached only if a call
+  returns.
 - `Degraded` gives the cause of a weak flow or of a stack conflict, without a
   value.
 - `Incomplete` gives the quota that stopped the flow, the effect of one of its

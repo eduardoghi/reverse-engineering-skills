@@ -438,3 +438,30 @@ fn an_evicted_entry_makes_room_with_its_solution() {
     }
     assert!(evicted_with_fact > 0);
 }
+
+/// Any value rests on no hypothesis, while every other value keeps those of
+/// the dataflow.
+#[test]
+fn any_value_lists_no_hypothesis() {
+    use crate::dataflow::{Hypothesis, HypothesisSet};
+    let used = HypothesisSet::of(Hypothesis::NoAlias).with(Hypothesis::AbiAssumed);
+    let reach = HypothesisSet::of(Hypothesis::Returns);
+    let any = ValueAnswer::proven(Value::Top(TopCause::Any), used, reach);
+    assert_eq!(
+        any.evidence(),
+        Evidence::Proven {
+            hypotheses: HypothesisSet::EMPTY,
+            reach
+        }
+    );
+    for value in [Value::Const(3), Value::Top(TopCause::NotFrame)] {
+        let answer = ValueAnswer::proven(value, used, reach);
+        assert_eq!(
+            answer.evidence(),
+            Evidence::Proven {
+                hypotheses: used,
+                reach
+            }
+        );
+    }
+}
