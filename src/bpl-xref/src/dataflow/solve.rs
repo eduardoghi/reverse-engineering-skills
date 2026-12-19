@@ -24,7 +24,7 @@
 //! point, so the union over all visits is the union over every point of the
 //! fixed point.
 //!
-//! Work is charged before each visit and each join, so a quota stops the
+//! Work is charged before each visit, each join and each `α`, so a quota stops the
 //! iteration before any state is computed past it and no partial state is
 //! ever a result. The bytes of the entry states and of the sets are checked
 //! against the ceiling of the flow after every change.
@@ -41,7 +41,7 @@ use crate::locate::Exhaustion;
 
 /// Work of one transfer step.
 pub(crate) const STEP_WORK: u64 = 8;
-/// Work of comparing one location in a join.
+/// Work of visiting one value in a join or in `α`.
 pub(crate) const JOIN_WORK: u64 = 1;
 /// Work of ordering one block and one successor.
 pub(crate) const ORDER_WORK: u64 = 1;
@@ -388,6 +388,9 @@ pub(crate) fn iterate(
                 let mut arena = Arena::Building(sets);
                 let changed = entry[target].join_from(incoming, keys, &mut arena);
                 if changed && heads[target] {
+                    let alpha_work = JOIN_WORK * entry[target].alpha_work();
+                    meter.charge(alpha_work)?;
+                    counts.work += alpha_work;
                     entry[target].abstract_loop(keys);
                 }
                 changed

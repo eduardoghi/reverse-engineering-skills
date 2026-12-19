@@ -135,6 +135,7 @@ impl State {
     /// value of its first position that a base can give, and lists the
     /// others that differ from it.
     pub(crate) fn normalize(&mut self, keys: &Keys) {
+        spend(keys.len() as u64);
         let values: Vec<Value> = (0..keys.len())
             .map(|index| self.slot(index, keys))
             .collect();
@@ -144,10 +145,14 @@ impl State {
     /// Sets every position, `values` in the order of `keys`, in the form
     /// that [`normalize`](Self::normalize) gives.
     fn set_slots(&mut self, values: &[Value], keys: &Keys) {
+        // One unit for the split, one per value the two searches visit and
+        // one per key for the list.
+        spend(1 + keys.len() as u64);
         let split = keys.partition_point(|&key| key < 0);
         let mut base = Base::INITIAL;
         if let Some(value) = values[..split]
             .iter()
+            .inspect(|_| spend(1))
             .find(|value| value.kind() == Kind::TopF)
         {
             base.locals = value.hypotheses();
@@ -156,6 +161,7 @@ impl State {
             .iter()
             .zip(keys)
             .skip(split)
+            .inspect(|_| spend(1))
             .find_map(|(&value, &key)| {
                 (value.kind() == Kind::TopF || value == entry_arg(key, value.hypotheses()))
                     .then_some(value)
@@ -234,23 +240,32 @@ impl State {
         }
     }
 
-    /// Work of [`State::join_from`] of `other` into `self`, charged before it runs. One unit
-    /// per register and per position of the two lists it compares, and, when the lists differ,
-    /// three per key, since the join reads, joins and lists every position. A join into an
-    /// unreached state copies `other` and puts it in its form, one unit per key.
+    /// Work of [`State::join_from`] of `other` into `self`, charged before it runs and never
+    /// below what it does, one unit per value it visits and none when `other` is unreached.
+    /// A join compares the registers and the two lists of positions. When the lists or the
+    /// bases differ it reads, joins and compares every key and gives them their form
+    /// ([`State::set_slots`], at most `2 * keys + 1`). A join into an unreached state copies
+    /// `other` and puts it in its form (`3 * keys + 1`).
     pub(crate) fn join_work(&self, other: &State, keys: &Keys) -> u64 {
+        if !other.reached() {
+            return 0;
+        }
         let lists = (self.slots.len() + other.slots.len()) as u64;
         let keys = keys.len() as u64;
-        let positions = if !other.reached() {
-            0
-        } else if !self.reached() {
-            keys
+        let positions = if !self.reached() {
+            3 * keys + 1
         } else if self.slots != other.slots || self.base != other.base {
-            3 * keys
+            5 * keys + 1
         } else {
             0
         };
         GPRS as u64 + lists + positions
+    }
+
+    /// Work of [`State::abstract_loop`], charged before it runs, one unit per register and
+    /// per listed position.
+    pub(crate) fn alpha_work(&self) -> u64 {
+        GPRS as u64 + self.slots.len() as u64
     }
 
     /// Joins `other` into `self`, and tells whether `self` changed.
@@ -259,10 +274,12 @@ impl State {
             return false;
         }
         if !self.reached() {
+            spend((GPRS + other.slots.len()) as u64);
             *self = other.clone();
             self.normalize(keys);
             return true;
         }
+        spend((GPRS + self.slots.len() + other.slots.len()) as u64);
         let mut changed = false;
         if self.needs_return && !other.needs_return {
             self.needs_return = false;
@@ -287,6 +304,7 @@ impl State {
         if self.slots != other.slots || self.base != other.base {
             // The base of a side may change while every position keeps its
             // value, so the change is read from the values.
+            spend(3 * keys.len() as u64);
             let before: Vec<Value> = (0..keys.len())
                 .map(|index| self.slot(index, keys))
                 .collect();
@@ -309,10 +327,12 @@ impl State {
             return;
         }
         for value in &mut self.regs {
+            spend(1);
             *value = domain::alpha(*value);
         }
         let slots = std::mem::take(&mut self.slots);
         for &(at, value) in slots.iter() {
+            spend(1);
             self.set_slot(usize::from(at), domain::alpha(value), keys);
         }
     }
@@ -376,6 +396,19 @@ impl State {
     pub(crate) fn heap_bytes(&self) -> u64 {
         self.slots.heap_bytes()
     }
+}
+
+// Work that the joins and `α` do, counted apart from what the solver
+// charges, so that the tests compare both.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static SPENT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[inline]
+fn spend(_units: u64) {
+    #[cfg(test)]
+    SPENT.with(|spent| spent.set(spent.get() + _units));
 }
 
 /// What a position that a state does not list holds. Locals hold `TopF`,

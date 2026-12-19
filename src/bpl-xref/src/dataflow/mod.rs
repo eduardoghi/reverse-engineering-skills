@@ -1146,6 +1146,18 @@ pub fn audit(
     result
 }
 
+/// Work of one successor in the audit, charged before it runs. The copy of the entry and the
+/// comparison with it visit each register and key once, the join at most what
+/// [`State::join_work`] charges with both lists full, and `α` what [`State::alpha_work`]
+/// charges with every key listed.
+fn audit_join_work(keys: usize) -> u64 {
+    let keys = keys as u64;
+    let copies = 2 * (GPRS as u64 + keys);
+    let join = GPRS as u64 + 2 * keys + 5 * keys + 1;
+    let alpha = GPRS as u64 + keys;
+    copies + join + alpha
+}
+
 pub(crate) fn audit_program(
     program: &Program,
     seed: u64,
@@ -1178,7 +1190,7 @@ pub(crate) fn audit_program(
         }
         meter.charge(
             solve::STEP_WORK * u64::from(block.ops)
-                + solve::JOIN_WORK * (GPRS + 3 * keys.len()) as u64 * u64::from(block.succs),
+                + solve::JOIN_WORK * audit_join_work(keys.len()) * u64::from(block.succs),
         )?;
         let mut ebps = Vec::new();
         let mut seen = HypothesisSet::EMPTY;

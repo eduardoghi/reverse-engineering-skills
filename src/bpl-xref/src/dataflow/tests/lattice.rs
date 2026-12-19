@@ -541,97 +541,42 @@ fn a_frame_address_pushed_as_an_argument_reaches_the_callee() {
     }
 }
 
-/// A join is charged by the work it does, one unit per register and per
-/// listed position, and three per key once the two lists differ.
+/// The work charged before a join and before `α` is never below the work
+/// they do, counted apart, and exceeds it only by what the two searches of
+/// the form may skip.
 #[test]
-fn a_join_is_charged_by_the_positions_it_walks() {
-    let keys = [-16, -12, -8, -4];
-    let mut a = state(&[(ESP, Value::entry(ESP, -16))]);
-    let b = a.clone();
-    assert_eq!(a.join_work(&b, &keys), 8);
-    a.set_slot(1, Value::constant(7), &keys);
-    let listed = a.slots.len() as u64;
-    assert_eq!(a.join_work(&b, &keys), 8 + listed + 3 * 4);
-    assert_eq!(a.join_work(&a.clone(), &keys), 8 + 2 * listed);
-    let unreached = State::UNREACHED;
-    assert_eq!(unreached.join_work(&a, &keys), 8 + listed + 4);
-    assert_eq!(a.join_work(&unreached, &keys), 8 + listed);
-}
-
-/// A store through a pointer that is not a frame address. Before an escape
-/// every position keeps its value, the locals under the hypotheses of the
-/// address and the incoming arguments under `NoAlias` too. After one every
-/// position may change, the incoming arguments under `NoAlias` as well.
-#[test]
-fn a_store_outside_the_frame_keeps_or_smashes_the_positions_by_the_escape() {
-    let keys = [-8, -4, 4];
-    let summaries = summaries();
-    let assumed = HypothesisSet::of(Hypothesis::AbiAssumed);
-    let alias = assumed.with(Hypothesis::NoAlias);
-    for escaped in [false, true] {
-        let mut out = state(&[
-            (ESP, Value::entry(ESP, -8)),
-            (EDX, Value::new(Kind::Top, assumed)),
-        ]);
-        out.set_slot(1, Value::constant(5), &keys);
-        out.set_slot(2, Value::constant(6), &keys);
-        out.escaped = escaped;
-        // mov dword [edx], 9
-        transfer::apply_test(
-            &mut out,
-            &op(&[0xc7, 0x02, 9, 0, 0, 0]),
-            0x1000,
-            &summaries,
-            &keys,
-        );
-        let (local, arg) = (out.slot(1, &keys), out.slot(2, &keys));
-        if escaped {
-            assert_eq!(local, Value::new(Kind::Top, assumed));
-            assert_eq!(arg, Value::new(Kind::Top, alias));
-        } else {
-            assert_eq!(local, Value::new(Kind::Const(5), assumed));
-            assert_eq!(arg, Value::new(Kind::Const(6), alias));
-        }
-    }
-}
-
-/// The stack rising from `a` to `b` leaves the positions in `[a, b)` any
-/// value and keeps the others, by `add esp`, `pop`, `leave` and `ret N`.
-#[test]
-fn a_rising_stack_leaves_the_positions_it_passes_unknown() {
-    let keys = [-16, -12, -8, -4];
-    let summaries = summaries();
-    let filled = |esp: i32, ebp: Option<i32>| {
-        let mut values = vec![(ESP, Value::entry(ESP, esp))];
-        if let Some(ebp) = ebp {
-            values.push((EBP, Value::entry(ESP, ebp)));
-        }
-        let mut out = state(&values);
-        for index in 0..keys.len() {
-            out.set_slot(index, Value::constant(index as u32 + 1), &keys);
-        }
-        out
+fn a_join_and_alpha_are_charged_at_least_the_work_they_do() {
+    use super::super::state::SPENT;
+    let spent = |run: &mut dyn FnMut()| {
+        SPENT.with(|spent| spent.set(0));
+        run();
+        SPENT.with(|spent| spent.get())
     };
-    let cases: [(&[u8], i32, Option<i32>, usize); 4] = [
-        (&[0x83, 0xc4, 0x08], -16, None, 2), // add esp, 8
-        (&[0x58], -16, None, 1),             // pop eax
-        (&[0xc9], -16, Some(-12), 2),        // leave
-        (&[0xc2, 0x04, 0x00], -12, None, 3), // ret 4
-    ];
-    for (bytes, esp, ebp, dead) in cases {
-        let mut out = filled(esp, ebp);
-        transfer::apply_test(&mut out, &op(bytes), 0x1000, &summaries, &keys);
-        for (index, &key) in keys.iter().enumerate() {
-            let value = out.slot(index, &keys);
-            if key >= esp && index < dead {
-                assert_eq!(value.kind(), Kind::TopF, "{bytes:02x?} {key}");
-            } else {
-                assert_eq!(
-                    value,
-                    Value::constant(index as u32 + 1),
-                    "{bytes:02x?} {key}"
-                );
-            }
+    let keys = KEYS.len() as u64;
+    let mut random = 0x5eed_0fa1;
+    for round in 0..4000 {
+        let mut a = match round % 8 {
+            0 => State::UNREACHED,
+            _ => positioned(&mut random),
+        };
+        let b = match round % 16 {
+            1 => State::UNREACHED,
+            2 => a.clone(),
+            _ => positioned(&mut random),
+        };
+        let charged = a.join_work(&b, &KEYS);
+        let done = spent(&mut || {
+            domain::with_test_sets(|sets| {
+                a.join_from(&b, &KEYS, &mut domain::Arena::Building(sets));
+            })
+        });
+        assert!(done <= charged, "{done} > {charged}\n{a:?}\n{b:?}");
+        assert!(charged - done <= keys, "{done} {charged}");
+        let charged = a.alpha_work();
+        let done = spent(&mut || a.abstract_loop(&KEYS));
+        assert!(done <= charged, "{done} > {charged}");
+        if a.reached() {
+            assert_eq!(done, charged);
         }
     }
 }

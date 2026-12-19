@@ -528,13 +528,14 @@ fn the_work_charged_is_the_work_done() {
                     blocks + flow.calls.len() as u64 + edges * search_work(flow.blocks.len());
                 // Both phases and the search of the positions between them.
                 let phases = metrics.phases;
-                // A visit costs 8 per operation, a join one per register and
-                // per position of its two lists, and three per key when the
-                // lists differ.
+                // A visit costs 8 per operation, a join of a reached state one
+                // per register and per position of its two lists and up to 5 per key and one
+                // more, and `α` after it one per register and listed position.
                 for (counts, keys) in [(phases.first, 0), (metrics.counts, u64::from(phases.keys))]
                 {
                     let joins = counts.work - 8 * counts.steps;
-                    assert!((8 * counts.joins..=(8 + 5 * keys) * counts.joins).contains(&joins));
+                    let most = (8 + 7 * keys + 1) + (8 + keys);
+                    assert!(joins <= most * counts.joins);
                 }
                 // Without positions the second phase does not run.
                 let second = if phases.keys == 0 {
