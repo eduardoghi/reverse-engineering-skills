@@ -541,6 +541,23 @@ fn a_frame_address_pushed_as_an_argument_reaches_the_callee() {
     }
 }
 
+/// A join is charged by the work it does, one unit per register and per
+/// listed position, and three per key once the two lists differ.
+#[test]
+fn a_join_is_charged_by_the_positions_it_walks() {
+    let keys = [-16, -12, -8, -4];
+    let mut a = state(&[(ESP, Value::entry(ESP, -16))]);
+    let b = a.clone();
+    assert_eq!(a.join_work(&b, &keys), 8);
+    a.set_slot(1, Value::constant(7), &keys);
+    let listed = a.slots.len() as u64;
+    assert_eq!(a.join_work(&b, &keys), 8 + listed + 3 * 4);
+    assert_eq!(a.join_work(&a.clone(), &keys), 8 + 2 * listed);
+    let unreached = State::UNREACHED;
+    assert_eq!(unreached.join_work(&a, &keys), 8 + listed + 4);
+    assert_eq!(a.join_work(&unreached, &keys), 8 + listed);
+}
+
 fn state(values: &[(u8, Value)]) -> State {
     let mut state = State::entry();
     for &(reg, value) in values {

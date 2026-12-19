@@ -1178,7 +1178,7 @@ pub(crate) fn audit_program(
         }
         meter.charge(
             solve::STEP_WORK * u64::from(block.ops)
-                + solve::JOIN_WORK * (GPRS + keys.len()) as u64 * u64::from(block.succs),
+                + solve::JOIN_WORK * (GPRS + 3 * keys.len()) as u64 * u64::from(block.succs),
         )?;
         let mut ebps = Vec::new();
         let mut seen = HypothesisSet::EMPTY;

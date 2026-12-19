@@ -379,8 +379,7 @@ pub(crate) fn iterate(
                 &exit
             };
             let target = succ.target as usize;
-            let join_work = JOIN_WORK
-                * (GPRS as u64 + incoming.slots.len() as u64 + entry[target].slots.len() as u64);
+            let join_work = JOIN_WORK * entry[target].join_work(incoming, keys);
             meter.charge(join_work)?;
             counts.work += join_work;
             counts.joins += 1;

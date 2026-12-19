@@ -234,6 +234,25 @@ impl State {
         }
     }
 
+    /// Work of [`State::join_from`] of `other` into `self`, charged before it runs. One unit
+    /// per register and per position of the two lists it compares, and, when the lists differ,
+    /// three per key, since the join reads, joins and lists every position. A join into an
+    /// unreached state copies `other` and puts it in its form, one unit per key.
+    pub(crate) fn join_work(&self, other: &State, keys: &Keys) -> u64 {
+        let lists = (self.slots.len() + other.slots.len()) as u64;
+        let keys = keys.len() as u64;
+        let positions = if !other.reached() {
+            0
+        } else if !self.reached() {
+            keys
+        } else if self.slots != other.slots || self.base != other.base {
+            3 * keys
+        } else {
+            0
+        };
+        GPRS as u64 + lists + positions
+    }
+
     /// Joins `other` into `self`, and tells whether `self` changed.
     pub(crate) fn join_from(&mut self, other: &State, keys: &Keys, arena: &mut Arena<'_>) -> bool {
         if !other.reached() {

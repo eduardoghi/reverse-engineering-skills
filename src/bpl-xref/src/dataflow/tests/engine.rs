@@ -529,11 +529,12 @@ fn the_work_charged_is_the_work_done() {
                 // Both phases and the search of the positions between them.
                 let phases = metrics.phases;
                 // A visit costs 8 per operation, a join one per register and
-                // per position of its two sides.
+                // per position of its two lists, and three per key when the
+                // lists differ.
                 for (counts, keys) in [(phases.first, 0), (metrics.counts, u64::from(phases.keys))]
                 {
                     let joins = counts.work - 8 * counts.steps;
-                    assert!((8 * counts.joins..=(8 + 2 * keys) * counts.joins).contains(&joins));
+                    assert!((8 * counts.joins..=(8 + 5 * keys) * counts.joins).contains(&joins));
                 }
                 // Without positions the second phase does not run.
                 let second = if phases.keys == 0 {
