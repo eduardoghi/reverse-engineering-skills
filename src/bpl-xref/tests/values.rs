@@ -1087,19 +1087,6 @@ fn a_kept_solution_leaves_with_its_flow() {
     assert_eq!(stats.facts_reused, 1);
 }
 
-/// Whether a quota never comes back once spent, as the README lists them.
-fn spent_for_good(cause: Exhaustion) -> bool {
-    matches!(
-        cause,
-        Exhaustion::Cfg(
-            CfgResource::SessionWork
-                | CfgResource::ParentWork
-                | CfgResource::ParentMemory
-                | CfgResource::Redecode
-        )
-    )
-}
-
 /// After a cumulative quota stopped a query, the session keeps no refusal of
 /// the functions after it, which give their own cause. Only the functions
 /// refused up to the stop are kept, and a repeated query repeats them.
@@ -1126,7 +1113,7 @@ fn a_query_stopped_by_a_spent_quota_keeps_no_more_refusals() {
         };
         let Some(stop) = first
             .iter()
-            .position(|answer| cause(answer).is_some_and(spent_for_good))
+            .position(|answer| cause(answer).is_some_and(Exhaustion::spent))
         else {
             continue;
         };
@@ -1139,7 +1126,7 @@ fn a_query_stopped_by_a_spent_quota_keeps_no_more_refusals() {
         // Functions after the stop give the quota that refused them.
         for answer in &first[stop + 1..] {
             if let Some(cause) = cause(answer) {
-                assert!(spent_for_good(cause), "{work} {cause:?}");
+                assert!(cause.spent(), "{work} {cause:?}");
             }
         }
         let again = analysis.values(&sorted).unwrap().answers;

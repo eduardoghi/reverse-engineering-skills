@@ -102,7 +102,7 @@ pub enum CfgResource {
 /// and not by its name. This is the one classification of refusals for the
 /// preparation of effects and the value queries.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum QuotaKind {
+pub enum QuotaKind {
     /// The count only grows for the rest of the session. The work of the
     /// session and of the parent, the re-decode work, and the memory of the
     /// parent, whose charges stay after a buffer is released.
@@ -119,7 +119,7 @@ pub(crate) enum QuotaKind {
 
 impl CfgResource {
     /// How this quota behaves once it refused a charge.
-    pub(crate) const fn kind(self) -> QuotaKind {
+    pub const fn kind(self) -> QuotaKind {
         match self {
             Self::SessionWork | Self::ParentWork | Self::ParentMemory | Self::Redecode => {
                 QuotaKind::Cumulative
