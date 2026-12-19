@@ -1665,8 +1665,11 @@ Per function, the flow comes from the cache of the session, the targets of its
 calls not prepared yet are prepared with the same cache and session (the flow
 is asked again only when they did that), and one decoding of the flow serves
 the program of the dataflow, the placement of the points and the reading of
-the body of the function. The exact solution stays with its flow in the cache,
-so a later query of the function decodes only the blocks of its points. A
+the body of the function, whose registers kept the same program proves with
+the effects of `ConservativeEffects` when the body needs the dataflow. A body
+is kept for its callers only with that proof. The exact solution stays with
+its flow in the cache, so a later query of the function decodes only the
+blocks of its points. A
 quota that refused the effect of one of the calls of a function, before its
 target or while reading its body, makes every answer of the function
 `Incomplete`, since with more budget the call could have another effect. So a

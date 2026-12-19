@@ -41,8 +41,8 @@ use crate::cfg::{
 pub(crate) use crate::dataflow::points::Buffers;
 use crate::dataflow::points::{self, Finder, Located};
 use crate::dataflow::{
-    self, DataflowOptions, DataflowResult, DegradeCause, FlowEvidence, GPRS, Observe, Solution,
-    VisitOrder,
+    self, DataflowOptions, DataflowResult, DegradeCause, FlowEvidence, GPRS, KeptAtReturns,
+    Observe, Solution, VisitOrder,
 };
 use crate::locate::Exhaustion;
 use crate::x86::{FlowControl, Instruction};
@@ -150,6 +150,9 @@ struct Fused<'v, 'f> {
     finder: Finder<'v>,
     reader: BodyReader<'f>,
     replayed: bool,
+    /// The proof of the registers the body keeps, on the program of the
+    /// analysis, when the body needs its dataflow.
+    proof: Option<Result<Option<KeptAtReturns>, Exhaustion>>,
 }
 
 impl Observe for Fused<'_, '_> {
@@ -487,6 +490,7 @@ pub(crate) fn analyse(
         finder: Finder::new(vas, located),
         reader: BodyReader::new(flow),
         replayed: false,
+        proof: None,
     };
     let analysed = session.effects.analyse_with(
         cfg,
@@ -496,14 +500,23 @@ pub(crate) fn analyse(
         &mut observer,
         |budget, program, solution, observer| {
             observer.replayed = true;
-            points::replay(
+            let replayed = points::replay(
                 budget,
                 program,
                 solution,
                 observer.finder.located(),
                 states,
                 scratch,
-            )
+            );
+            if replayed.is_ok() && observer.reader.needs_dataflow() {
+                observer.proof = Some(dataflow::kept_in_program(
+                    budget,
+                    flow,
+                    program,
+                    solution.call_count(),
+                ));
+            }
+            replayed
         },
     );
     // The body is read when the analysis decoded every block, whatever it
@@ -512,6 +525,7 @@ pub(crate) fn analyse(
         finder,
         reader,
         replayed,
+        proof,
     } = observer;
     if finder.instructions > instructions {
         return Err(CfgError::Internal(
@@ -529,9 +543,19 @@ pub(crate) fn analyse(
         };
         Failed::Refused(exhaustion, phase)
     };
+    // A body whose proof needs the dataflow is kept only with the proof that
+    // the analysis made, and is read again for a call otherwise.
     if reader.complete() {
+        let needs_dataflow = reader.needs_dataflow();
         let facts = reader.finish()?;
-        session.effects.keep_body(image, flow, facts, cfg)?;
+        let found = match proof {
+            Some(Ok(found)) => found,
+            _ => None,
+        };
+        if !needs_dataflow || proof.is_some_and(|proof| proof.is_ok()) {
+            let facts = crate::abi::with_proof(flow, facts, found);
+            session.effects.keep_body(image, flow, facts, cfg);
+        }
     }
     Ok(match analysed? {
         (DataflowResult::Exact(solution), Some(Ok(()))) => Ok(solution),

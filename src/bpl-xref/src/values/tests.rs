@@ -336,16 +336,21 @@ fn two_images_in_one_cache_never_share_flows_facts_effects_or_bodies() {
         assert_ne!(fact.key().image_id, other.view.id());
     }
 
-    // the bodies kept by each session are those of its image
+    // the bodies kept by each session are those of its image, and the
+    // proof that the analysis made on its own program (the leaf that writes
+    // EBX, the caller that saves it) gives what a new reading gives
     let body = |session: &ValueSession| *session.effects.kept_body(LEAF).unwrap();
     assert_ne!(body(&session_a), body(&session_b));
     for (session, indexed) in [(&session_a, &a), (&session_b, &b)] {
-        let flow = lease(indexed, &mut cfg, LEAF);
-        let read = crate::abi::read_body(&mut cfg, &indexed.view, &flow)
-            .unwrap()
-            .unwrap();
-        assert_eq!(body(session), read);
+        for rva in [LEAF, CALLER] {
+            let flow = lease(indexed, &mut cfg, rva);
+            let read = crate::abi::read_body(&mut cfg, &indexed.view, &flow)
+                .unwrap()
+                .unwrap();
+            assert_eq!(*session.effects.kept_body(rva).unwrap(), read, "{rva:x}");
+        }
     }
+    assert!(!body(&session_b).kept.contains(crate::x86::Register::EBX));
 
     // a session of one image refuses the flows of the other
     let flow_b = lease(&b, &mut cfg, CALLER);
@@ -376,12 +381,7 @@ fn two_images_in_one_cache_never_share_flows_facts_effects_or_bodies() {
         .effects
         .prepare(&a.view, &a.index, &a.imports, &mut cache, &mut cfg, &[])
         .unwrap();
-    assert!(
-        !fresh
-            .effects
-            .keep_body(&b.view, &flow_b, facts, &mut cfg)
-            .unwrap()
-    );
+    assert!(!fresh.effects.keep_body(&b.view, &flow_b, facts, &mut cfg));
     let mut buffers = Buffers {
         vas: vec![va(CALLER)],
         located: vec![Located::Absent],

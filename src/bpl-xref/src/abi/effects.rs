@@ -51,7 +51,7 @@
 
 use std::collections::BTreeMap;
 
-use super::body::{BodyFacts, BodyRefusal, SAVED, prove_kept, read_body, read_work};
+use super::body::{BodyFacts, BodyRefusal, SAVED, read_body, read_work};
 use super::rtl_table::{self, RtlRow, VersionEvidence, saved_bits};
 use super::{SelfKind, SigCompleteness, StackKnowledge, Stop, settle_self, signature};
 use crate::cfg::{
@@ -664,47 +664,42 @@ impl EffectCache {
     /// Keeps the facts of the body of `flow`, read by the analysis of the flow itself, so that a
     /// call to its start needs neither its flow nor another reading. The flow is the exact one
     /// with `FlowOptions::LOCATE` of a local target of the image of the cache, and `facts` are
-    /// what [`super::body::read_body`] gives for it before the proof of the kept registers,
-    /// which runs here (`body::prove_kept`). The query work of the reading, the proof and the
-    /// bytes of the entry are charged here. Nothing is kept for a target already prepared or
-    /// kept, or when a quota refuses the charges or the proof.
+    /// what [`super::body::read_body`] gives for it, the registers it keeps included
+    /// (`body::with_proof`). The query work of the reading and the bytes of the entry are
+    /// charged here. Nothing is kept for a target already prepared or kept, or when a quota
+    /// refuses the charges.
     pub(crate) fn keep_body(
         &mut self,
         image: &PeView<'_>,
         flow: &Flow,
         facts: BodyFacts,
         budget: &mut CfgBudget<'_>,
-    ) -> Result<bool, CfgError> {
+    ) -> bool {
         if self.check(flow).is_err()
             || flow.key.image_id != image.id()
             || flow.key.options != FlowOptions::LOCATE
             || dataflow::flow_evidence(flow) != dataflow::FlowEvidence::Exact
         {
-            return Ok(false);
+            return false;
         }
         let Some(rva) = image.va_to_rva(flow.key.start).map(|rva| rva.0) else {
-            return Ok(false);
+            return false;
         };
         if self.entries.contains_key(&(0, rva)) || self.bodies.contains_key(&rva) {
-            return Ok(false);
+            return false;
         }
         let entry = size_of::<(u32, BodyFacts)>() as u64 * 2;
         if budget
             .charge_work(read_work(flow), WorkKind::Query)
             .is_err()
+            || budget.parent_mut().reserve(entry).is_err()
         {
-            return Ok(false);
-        }
-        let Ok(facts) = prove_kept(budget, image, flow, facts)? else {
-            return Ok(false);
-        };
-        if budget.parent_mut().reserve(entry).is_err() {
-            return Ok(false);
+            return false;
         }
         self.stats.bytes += entry;
         self.stats.bodies_kept += 1;
         self.bodies.insert(rva, facts);
-        Ok(true)
+        true
     }
 
     /// Prepares the targets of `calls` not prepared yet, in their order. Flows of local callees

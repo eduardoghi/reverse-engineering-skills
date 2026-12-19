@@ -295,6 +295,11 @@ impl Solution {
         &self.sets
     }
 
+    /// Summaries of the calls of the flow, one per call.
+    pub(crate) fn call_count(&self) -> usize {
+        self.summaries.len()
+    }
+
     /// The entry states, in the order of `Flow::blocks`, for the tests. A
     /// consumer reads an entry through `entry_view`, which tells whether it
     /// is a fact.
@@ -713,44 +718,14 @@ pub(crate) fn kept_at_returns(
         },
         &mut Unobserved,
         |budget, program, solution, _| {
-            let mut out = KeptAtReturns {
-                reached: 0,
-                kept: [Some(HypothesisSet::EMPTY); 4],
-            };
-            for (at, block) in program.blocks.iter().enumerate() {
-                let entry = &solution.states[at];
-                if block.return_pop.is_none() || !entry.reached() {
-                    continue;
-                }
-                budget
-                    .charge_work(u64::from(block.ops) * solve::STEP_WORK, WorkKind::Dataflow)
-                    .map_err(|stop| Exhaustion::Cfg(stop.resource()))?;
-                let mut state = entry.clone();
-                // The solution holds the summaries once the program is solved.
-                let mut cx = Cx {
-                    summaries: &solution.summaries,
-                    keys: solution.keys(),
-                    arena: Arena::Reading(solution.sets()),
-                };
-                for (op, site) in program.ops(block).iter().zip(program.sites(block)) {
-                    transfer::apply(&mut state, op, *site, &mut cx);
-                }
-                out.reached += 1;
-                for (kept, reg) in out.kept.iter_mut().zip([EBX, ESI, EDI, EBP]) {
-                    let value = state.reg(reg);
-                    *kept = match (*kept, value.kind()) {
-                        (
-                            Some(hypotheses),
-                            Kind::Entry {
-                                reg: entry,
-                                delta: 0,
-                            },
-                        ) if entry == reg => Some(hypotheses.union(value.hypotheses())),
-                        _ => None,
-                    };
-                }
-            }
-            Ok(out)
+            returns_kept(
+                budget,
+                program,
+                &solution.states,
+                &solution.keys,
+                &solution.sets,
+                &solution.summaries,
+            )
         },
     )?;
     Ok(match (result, replay) {
@@ -761,6 +736,125 @@ pub(crate) fn kept_at_returns(
         (DataflowResult::Degraded { .. }, _) => Ok(None),
         (DataflowResult::Incomplete(exhaustion), _) => Err(exhaustion),
     })
+}
+
+/// [`kept_at_returns`] of the exact `flow` on `program`, which an exact
+/// analysis of it with other call effects decoded, so its blocks are not
+/// decoded again. `calls` is the number of summaries of the program. The
+/// work is charged as [`kept_at_returns`] charges it, the setup of the
+/// program included, so both meet the ceilings of the flow alike, and the
+/// temporary bytes of the solver are reserved before it runs. `None` also
+/// when a handler edge of the program depends on the effects it was built
+/// with, which then need [`kept_at_returns`].
+pub(crate) fn kept_in_program(
+    budget: &mut CfgBudget<'_>,
+    flow: &Flow,
+    program: &Program,
+    calls: usize,
+) -> Result<Option<KeptAtReturns>, Exhaustion> {
+    if program.succs.iter().any(|succ| succ.ebp_at.is_some()) {
+        return Ok(None);
+    }
+    let instructions = program.ops.len() as u64;
+    let blocks = program.blocks.len() as u64;
+    let mut meter = FlowMeter {
+        budget,
+        ceiling: work_ceiling(instructions),
+        spent: 0,
+        memory: memory_ceiling(instructions).saturating_sub(solve::state_bytes(blocks)),
+    };
+    meter.charge(SETUP_WORK * (flow.unresolved.len() as u64 + 1))?;
+    if solve::state_bytes(blocks) > memory_ceiling(instructions) {
+        return Err(Exhaustion::Cfg(CfgResource::Dataflow));
+    }
+    let temp = memory_ceiling(instructions)
+        .saturating_add((calls * size_of::<CallSummary>()) as u64)
+        .saturating_add(solve::solver_bytes(blocks));
+    meter
+        .budget
+        .reserve_temp(temp)
+        .map_err(|stop| Exhaustion::Cfg(stop.resource()))?;
+    let summaries = vec![ConservativeEffects::SUMMARY; calls];
+    let mut sets = Sets::default();
+    let run = (|| {
+        meter.charge(
+            SETUP_WORK * (blocks + flow.calls.len() as u64)
+                + (flow.edges.len() as u64).saturating_mul(search_work(flow.blocks.len())),
+        )?;
+        let fixpoint = solve::solve_with(
+            program,
+            &summaries,
+            VisitOrder::ReversePostorder,
+            &mut meter,
+            &mut sets,
+        )?;
+        let stack = solve::check_stack(program, &fixpoint, &mut meter)?;
+        if stack.conflict() {
+            return Ok(None);
+        }
+        returns_kept(
+            meter.budget,
+            program,
+            &fixpoint.entry,
+            &fixpoint.keys,
+            &sets,
+            &summaries,
+        )
+        .map(Some)
+    })();
+    drop((summaries, sets));
+    meter.budget.release_temp(temp, FaultSite::DataflowTemp);
+    run
+}
+
+/// The registers that every reached normal return of `program` gives back,
+/// from the entry states of its fixed point. The replay of each block that
+/// returns is charged as dataflow work before it runs.
+fn returns_kept(
+    budget: &mut CfgBudget<'_>,
+    program: &Program,
+    states: &[State],
+    keys: &[i32],
+    sets: &Sets,
+    summaries: &[CallSummary],
+) -> Result<KeptAtReturns, Exhaustion> {
+    let mut out = KeptAtReturns {
+        reached: 0,
+        kept: [Some(HypothesisSet::EMPTY); 4],
+    };
+    for (at, block) in program.blocks.iter().enumerate() {
+        let entry = &states[at];
+        if block.return_pop.is_none() || !entry.reached() {
+            continue;
+        }
+        budget
+            .charge_work(u64::from(block.ops) * solve::STEP_WORK, WorkKind::Dataflow)
+            .map_err(|stop| Exhaustion::Cfg(stop.resource()))?;
+        let mut state = entry.clone();
+        let mut cx = Cx {
+            summaries,
+            keys,
+            arena: Arena::Reading(sets),
+        };
+        for (op, site) in program.ops(block).iter().zip(program.sites(block)) {
+            transfer::apply(&mut state, op, *site, &mut cx);
+        }
+        out.reached += 1;
+        for (kept, reg) in out.kept.iter_mut().zip([EBX, ESI, EDI, EBP]) {
+            let value = state.reg(reg);
+            *kept = match (*kept, value.kind()) {
+                (
+                    Some(hypotheses),
+                    Kind::Entry {
+                        reg: entry,
+                        delta: 0,
+                    },
+                ) if entry == reg => Some(hypotheses.union(value.hypotheses())),
+                _ => None,
+            };
+        }
+    }
+    Ok(out)
 }
 
 pub(crate) trait Observe {
