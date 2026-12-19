@@ -509,12 +509,7 @@ pub(crate) fn analyse(
                 scratch,
             );
             if replayed.is_ok() && observer.reader.needs_dataflow() {
-                observer.proof = Some(dataflow::kept_in_program(
-                    budget,
-                    flow,
-                    program,
-                    solution.call_count(),
-                ));
+                observer.proof = Some(dataflow::kept_in_program(budget, flow, program, solution));
             }
             replayed
         },

@@ -295,11 +295,6 @@ impl Solution {
         &self.sets
     }
 
-    /// Summaries of the calls of the flow, one per call.
-    pub(crate) fn call_count(&self) -> usize {
-        self.summaries.len()
-    }
-
     /// The entry states, in the order of `Flow::blocks`, for the tests. A
     /// consumer reads an entry through `entry_view`, which tells whether it
     /// is a fact.
@@ -740,20 +735,38 @@ pub(crate) fn kept_at_returns(
 
 /// [`kept_at_returns`] of the exact `flow` on `program`, which an exact
 /// analysis of it with other call effects decoded, so its blocks are not
-/// decoded again. `calls` is the number of summaries of the program. The
-/// work is charged as [`kept_at_returns`] charges it, the setup of the
-/// program included, so both meet the ceilings of the flow alike, and the
-/// temporary bytes of the solver are reserved before it runs. `None` also
-/// when a handler edge of the program depends on the effects it was built
-/// with, which then need [`kept_at_returns`].
+/// decoded again. `solution` is that analysis. When each of its calls has
+/// the conservative effect its fixed point is the one of [`kept_at_returns`]
+/// and only the returns are replayed. Otherwise the work is charged as
+/// [`kept_at_returns`] charges it, the setup of the program included, so
+/// both meet the ceilings of the flow alike, and the temporary bytes of the
+/// solver are reserved before it runs. `None` also when a handler edge of
+/// the program depends on the effects it was built with, which then need
+/// [`kept_at_returns`].
 pub(crate) fn kept_in_program(
     budget: &mut CfgBudget<'_>,
     flow: &Flow,
     program: &Program,
-    calls: usize,
+    solution: &Solution,
 ) -> Result<Option<KeptAtReturns>, Exhaustion> {
     if program.succs.iter().any(|succ| succ.ebp_at.is_some()) {
         return Ok(None);
+    }
+    let calls = solution.summaries.len();
+    if solution
+        .summaries
+        .iter()
+        .all(|summary| *summary == ConservativeEffects::SUMMARY)
+    {
+        return returns_kept(
+            budget,
+            program,
+            &solution.states,
+            &solution.keys,
+            &solution.sets,
+            &solution.summaries,
+        )
+        .map(Some);
     }
     let instructions = program.ops.len() as u64;
     let blocks = program.blocks.len() as u64;
