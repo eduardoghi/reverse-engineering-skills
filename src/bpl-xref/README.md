@@ -425,12 +425,32 @@ and may not return.
 `EffectCache::prepare` does the work of the callees before the dataflow asks, since
 `CallEffects::effect` takes no budget. A cache belongs to the image of its first
 preparation, and the evidence of the version with it, so it refuses another image
-(`CfgError::ImageMismatch`). A `CallRef` does not carry its image, so `effect_of` and
-`CallEffects::effect` find the effect by the RVA of the target, and the caller passes only
-calls of that image (`EffectCache::image`). Their flows (`FlowOptions::LOCATE`), the reading of
-their bodies and of their names and the bytes of the rows are charged to the session. The
-first quota of the session ends the preparation and every target not prepared keeps the
-default with that quota as its cause. A quota of one flow refuses that body only.
+(`CfgError::ImageMismatch`). A `CallRef` does not carry its image and the effect is found by
+the RVA of the target, so the cache does not implement `CallEffects` itself. The dataflow
+reads it only through `EffectCache::analyse` and `EffectCache::audit`, and `effect_of` takes
+the flow with its call, all of which refuse a flow of another image before reading any call.
+Their flows (`FlowOptions::LOCATE`), the reading of their bodies and of their names and the
+bytes of the rows are charged to the session. A refusal is classed by how its quota counts. The
+work of the session and of the parent, the re-decode work and the memory of the parent only
+grow (cumulative), the quotas of one flow start again with the next (per operation) and the
+temporary, retained and live memory comes back when a construction ends or a flow leaves the
+cache (temporary). The first cumulative quota that refuses a charge ends the preparation, and
+every target not prepared keeps the default with that quota as its cause. A quota of one flow or
+of the live memory refuses the body of its target only, and keeps the quota
+(`BodyRefusal::Exhausted`). An effect that a quota refused, either way, has the default fields and
+summary (`CallEffect::summary`, the one that `analyse`, `audit` and the value queries read),
+whatever its name and the table say, since its body could contradict them. The name and the row
+stay in the effect as what they said, and `CallEffect::refusal` gives the quota, apart from a
+default for want of evidence (no name, a target outside the code, an invalid start). The user
+authorized this default, during the integration of the value queries (4C-1), in place of the
+reading of the name and the table that the 4A-2 kept for a body refused by a quota of its flow. Its
+entry stays, so it is not prepared again and gives the same quota to every
+later call, the targets after it are still prepared, and the effects prepared before it stay.
+The preparation of the 4A-2 also ended at a quota of the live memory. The user authorized, during
+the integration of the value queries (4C-1), that only a cumulative quota end it. The analysis of
+a value query reads the body of its own function while it decodes the flow, and the cache keeps those facts, which are the ones
+`read_body` gives for the same flow, so a later call to that function needs neither its flow
+nor another reading.
 `examples/effects_probe.rs FILE LABEL [table]` counts the sources and their costs per call
 site, and with `table` measures the rows of a package. `BPL_XREF_EFFECTS=abi` makes
 `examples/dataflow_probe.rs` use these effects.
@@ -793,6 +813,13 @@ accounting. Dropping the cache without calling clear releases its entries,
 scratch and administrative capacity in the bound session. The 32-entry and
 memory limits are both rechecked after eviction attempts, so a failed eviction
 charge never allows an extra entry to be inserted.
+
+An entry may also keep the exact solution of the dataflow of its flow, for the
+value queries. The fact is evicted, cleared and dropped with its flow, so it is
+never read for a flow that the cache rebuilt, and a solution of another session
+or of a flow the cache does not hold is not kept. Its slots are allocated with
+the first fact, once, like the other administrative vectors, and its retained
+bytes count toward the memory that makes the cache evict.
 
 ### Re-decoding and amplification
 
@@ -1577,6 +1604,67 @@ fixed point against other visit orders and less precise inputs with
 without the ceilings of the flow. A solution of a degraded flow is a
 diagnostic, and it and its views say so (`Solution::is_exact`,
 `StateView::is_fact`).
+
+### Value queries
+
+`Analysis::values` answers the value of a register before or after an
+instruction of a function (`values::ValueQuery`). No command uses it yet. The
+answer is read only through `ValueAnswer::assert`, which gives the value of a
+`Proven` answer alone, and `ValueAnswer::hint`, which gives any value with its
+evidence. In this version only a `Proven` answer has a value.
+
+- `Proven` comes from an exact flow and an exact dataflow that reached the
+  point. It carries the hypotheses of the value (none for the code alone,
+  `RtlMeasured`, `AbiBodyUnderAbi` or `AbiAssumed` from the calls crossed) and,
+  apart, the reach hypothesis `Returns` when the point is reached only if a
+  call returns.
+- `Degraded` gives the cause of a weak flow or of a stack conflict, without a
+  value.
+- `Incomplete` gives the quota that stopped the flow, the effect of one of its
+  calls, the analysis or the query, without a value.
+- `NotAnalyzed` is a start where no flow begins, a point outside the
+  instructions of the flow or inside one, `After` an instruction that does not
+  go on to the next one alone (a branch, a return), a point the dataflow does
+  not reach, or a location that is not a general register.
+
+Per function, the flow comes from the cache of the session, the targets of its
+calls not prepared yet are prepared with the same cache and session (the flow
+is asked again only when they did that), and one decoding of the flow serves
+the program of the dataflow, the placement of the points and the reading of
+the body of the function. The exact solution stays with its flow in the cache,
+so a later query of the function decodes only the blocks of its points. A
+quota that refused the effect of one of the calls of a function, before its
+target or while reading its body, makes every answer of the function
+`Incomplete`, since with more budget the call could have another effect. So a
+`Proven` answer never changes with the budget.
+
+The queries are deduplicated, sorted by function and by the address of the
+point, and asked in batches of `VALUE_BATCH` (128). The sorts and the linear
+passes are charged before any flow, with the answers in the order of the
+input, the order and the distinct queries with their answers. A function is
+analysed once, with all its queries, in the batch where they begin, and the
+buffers of its points are charged as they grow. A function that a quota
+refused is refused again with that quota by every later query of the session,
+without any work, so a repeated query repeats its refusals. A cumulative quota
+of the session (`SessionWork`, `ParentWork`, `ParentMemory`, `Redecode`), which
+never comes back once spent, ends the batches of the query after the one that
+it refused, so the answers of its last function in later batches are replaced.
+The functions after it in that batch are still asked, and a refusal of one of
+them is not kept, as for the later batches, since its quota stays spent and
+the parent would pay for an entry per function. A later query is asked again,
+and a spent quota refuses its functions only as their work reaches it. The memory of the session comes back when a flow
+leaves, and the quotas of one flow (`FlowWork`, the ceiling of the dataflow)
+start again with the next flow, so they refuse the queries of their function
+alone. The effects keep the policy of their preparation (Call effects), with
+the same classes of quotas. A body refused by the memory or by a quota of its
+flow leaves the callers of that target alone `Incomplete`, and a cumulative
+quota that stops the preparation leaves the calls not prepared yet without an
+effect, and their functions `Incomplete`.
+`Analysis::value_stats` and
+`Analysis::effect_stats` count the work of each phase and the reuse of flows,
+solutions and bodies.
+`examples/values_probe.rs FILE LABEL integral|limits [SAMPLE]` asks the ESP
+before every block and before and after every call of every indexed start.
 
 ### Measurements
 

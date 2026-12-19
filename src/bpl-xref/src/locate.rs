@@ -234,6 +234,24 @@ pub enum Exhaustion {
     BatchFlows,
 }
 
+impl Exhaustion {
+    /// How the quota behaves once it refused a charge
+    /// ([`crate::cfg::QuotaKind`]).
+    pub const fn kind(self) -> crate::cfg::QuotaKind {
+        match self {
+            Self::Cfg(resource) => resource.kind(),
+            Self::BatchFlows => crate::cfg::QuotaKind::PerOperation,
+        }
+    }
+
+    /// Whether a refusal of the quota stands for the rest of the session,
+    /// since its count only grows. Such a refusal ends the preparation of
+    /// effects and the later batches of a value query.
+    pub const fn spent(self) -> bool {
+        matches!(self.kind(), crate::cfg::QuotaKind::Cumulative)
+    }
+}
+
 /// Whether an instruction starts at an address.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DecodedAt {

@@ -18,6 +18,9 @@ mod effects;
 pub mod rtl_table;
 mod signature;
 
+pub(crate) use body::BodyReader;
+#[cfg(test)]
+pub(crate) use body::read_work;
 pub use body::{BodyFacts, BodyRefusal, SAVED, read_body};
 pub use demangle::{Grammar, MAX_DEPTH, MAX_PARAMS, TRUNCATION_FLOOR};
 pub use effects::{

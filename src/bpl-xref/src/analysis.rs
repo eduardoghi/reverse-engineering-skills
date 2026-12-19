@@ -20,6 +20,13 @@
 //! from its first query. So the claims depend on the set of queries, the
 //! budget and the batch size, never on their order or repetition.
 //!
+//! Values of registers go through [`Analysis::values`], with the same policy
+//! of batches ([`crate::values::VALUE_BATCH`]). The first batch with a query
+//! that a quota of the session refused is the last one asked, and every
+//! later query, of this call and of later ones, is `Incomplete` with that
+//! quota. A quota of one flow refuses the queries of its function alone,
+//! since it does not depend on what the session did before.
+//!
 //! The session hands out claims and the location queries that state nothing
 //! about owners or instructions ([`Analysis::place`],
 //! [`Analysis::exports_around`], [`Analysis::symbols_at`],
@@ -41,6 +48,9 @@ use crate::code_index::CodeIndex;
 use crate::locate::{Exhaustion, ExportNeighbors, Locator, LocatorTables, Place, Symbol};
 use crate::strings::{StringCatalog, catalog};
 use crate::symbols::{ExportTable, ImportTable};
+use crate::values::{
+    self, Buffers, VALUE_BATCH, ValueAnswer, ValueQuery, ValueSession, ValueStats,
+};
 use crate::xref::ReferenceIndex;
 use crate::{Budget, ClassIndex, Error, PeView, Va};
 
@@ -50,6 +60,10 @@ pub const CLAIM_BATCH: usize = 128;
 /// Linear passes of a claim query over its addresses, charged with its
 /// sorts.
 const LINEAR_PASSES: u64 = 4;
+/// Linear passes of a value query over its queries. The order, the distinct
+/// queries, their counts by evidence and, per function, the count of its
+/// points, their list, their places and states and the answers.
+const VALUE_PASSES: u64 = 10;
 
 /// How many times each part of the session was built.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -145,6 +159,7 @@ pub struct Analysis<'a, 'p> {
     references: Option<ReferenceIndex>,
     catalog: Option<StringCatalog<'a>>,
     tables: Option<LocatorTables>,
+    values: ValueSession,
     builds: Builds,
 }
 
@@ -164,6 +179,7 @@ impl<'a, 'p> Analysis<'a, 'p> {
             references: None,
             catalog: None,
             tables: None,
+            values: ValueSession::new(),
             builds: Builds::default(),
         }
     }
@@ -662,6 +678,159 @@ impl<'a, 'p> Analysis<'a, 'p> {
         })
     }
 
+    /// Values of registers at points of functions, in the order of `queries`,
+    /// under the batch policy of the session. An empty query builds and
+    /// charges nothing. Otherwise the sorts and the linear passes over the
+    /// queries are charged before any flow, with the memory that the query
+    /// keeps, the answers in the order of the input, the order and the
+    /// distinct queries with their answers. The queries are deduplicated,
+    /// sorted by function and point and asked in batches of `VALUE_BATCH`. A
+    /// function is analysed once, with all its queries, in the batch where
+    /// they begin, and the buffers of its points are charged as they grow.
+    /// See [`crate::values`] for the answer of each function.
+    pub fn values(&mut self, queries: &[ValueQuery]) -> Result<Values, AnalysisError> {
+        if queries.is_empty() {
+            return Ok(Values::default());
+        }
+        self.ensure_code_index()?;
+        let budget = self.funds.budget();
+        let mut order: Vec<u32> = Vec::new();
+        budget.allocate(&mut order, queries.len())?;
+        // Once to sort, once to map each query back by binary search, once
+        // for the search of each point among the points of its function, and
+        // the linear passes.
+        for _ in 0..3 {
+            budget.sort(queries.len())?;
+        }
+        budget.work((queries.len() as u64).saturating_mul(VALUE_PASSES))?;
+        // One search per function among the functions refused before, at
+        // most one more per query.
+        budget
+            .work((queries.len() as u64).saturating_mul(self.values.search_work(queries.len())))?;
+        order.extend(0..u32::try_from(queries.len()).map_err(|_| Error::Limit("queries"))?);
+        order.sort_unstable_by_key(|&at| queries[at as usize]);
+        let distinct = usize::from(!order.is_empty())
+            + order
+                .windows(2)
+                .filter(|pair| queries[pair[0] as usize] != queries[pair[1] as usize])
+                .count();
+        let mut sites: Vec<ValueQuery> = Vec::new();
+        budget.allocate(&mut sites, distinct)?;
+        let mut per_site: Vec<ValueAnswer> = Vec::new();
+        budget.allocate(&mut per_site, distinct)?;
+        let mut answers: Vec<ValueAnswer> = Vec::new();
+        budget.allocate(&mut answers, queries.len())?;
+        let mut buffers = Buffers::default();
+        for &at in &order {
+            let query = queries[at as usize];
+            if sites.last() != Some(&query) {
+                sites.push(query);
+            }
+        }
+        drop(order);
+
+        self.ensure_session();
+        let Funds::Session { cache, cfg } = &mut self.funds else {
+            unreachable!("the session was just opened")
+        };
+        let tables = FlowTables {
+            image: self.image,
+            exports: self.exports.as_ref().unwrap(),
+            imports: self.imports.as_ref().unwrap(),
+            index: self.code_index.as_ref().unwrap(),
+        };
+        let session = &mut self.values;
+        // A function is analysed once, in the batch where its queries begin,
+        // with all of them. Its answers in later batches stand only if those
+        // batches are asked. A cumulative quota of the session ends the
+        // batches after the one that it refused, for this query alone.
+        let mut stop = None;
+        for start in (0..sites.len()).step_by(VALUE_BATCH) {
+            let end = (start + VALUE_BATCH).min(sites.len());
+            if let Some(stop) = stop {
+                let evidence = values::Evidence::Incomplete(stop);
+                per_site.truncate(start);
+                per_site.extend(
+                    sites[start..end]
+                        .iter()
+                        .map(|query| values::without(query, evidence)),
+                );
+                continue;
+            }
+            session.stats.batches += 1;
+            while per_site.len() < end {
+                let at = per_site.len();
+                let function = sites[at].function;
+                let group = at + sites[at..].partition_point(|query| query.function == function);
+                let refused = values::answer_function(
+                    session,
+                    &tables,
+                    cache,
+                    cfg,
+                    &sites[at..group],
+                    &mut buffers,
+                    &mut per_site,
+                    stop.is_some(),
+                )
+                .map_err(AnalysisError::Flow)?;
+                stop = stop.or(refused);
+            }
+        }
+        let mut first_refusal = None;
+        for (query, answer) in sites.iter().zip(&per_site) {
+            let stats = &mut session.stats;
+            match answer.evidence() {
+                values::Evidence::Proven { .. } => stats.proven += 1,
+                values::Evidence::Degraded(_) => stats.degraded += 1,
+                values::Evidence::Incomplete(cause) => {
+                    stats.incomplete += 1;
+                    first_refusal = first_refusal.or(Some((*query, cause)));
+                }
+                values::Evidence::NotAnalyzed(_) => stats.not_analyzed += 1,
+            }
+        }
+        for query in queries {
+            let at = sites.partition_point(|site| site < query);
+            answers.push(per_site[at]);
+        }
+        Ok(Values {
+            answers,
+            first_refusal,
+        })
+    }
+
+    /// The CFG session, `None` until a flow query opens it, for its
+    /// counters and pools.
+    pub fn session_budget(&self) -> Option<&CfgBudget<'p>> {
+        match &self.funds {
+            Funds::Session { cfg, .. } => Some(cfg),
+            _ => None,
+        }
+    }
+
+    /// The flow cache of the session, `None` until a flow query opens it.
+    pub fn flow_cache(&self) -> Option<&FlowCache> {
+        match &self.funds {
+            Funds::Session { cache, .. } => Some(cache),
+            _ => None,
+        }
+    }
+
+    /// Counters of the value queries of the session.
+    pub fn value_stats(&self) -> ValueStats {
+        self.values.stats
+    }
+
+    /// The effects of the calls that the value queries prepared.
+    pub fn effects(&self) -> &crate::abi::EffectCache {
+        &self.values.effects
+    }
+
+    /// Counters of the effects of the calls that the value queries prepared.
+    pub fn effect_stats(&self) -> crate::abi::EffectStats {
+        self.values.effects.stats()
+    }
+
     /// Claims of `keys`, in the same order, for a query whose own charges
     /// the parent refused with `cause`, as [`Analysis::run`] answers a batch
     /// that is not asked. The claims and the distinct addresses are charged
@@ -754,6 +923,14 @@ impl Flows<'_, '_> {
             cfg,
         )
     }
+}
+
+/// Answers of a value query, in the order of its queries, and the first
+/// distinct query, in sorted order, that a quota refused.
+#[derive(Debug, Default)]
+pub struct Values {
+    pub answers: Vec<ValueAnswer>,
+    pub first_refusal: Option<(ValueQuery, Exhaustion)>,
 }
 
 /// Claims of a query, in the order of its addresses, and the attribution

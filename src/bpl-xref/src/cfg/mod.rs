@@ -14,7 +14,7 @@ mod redecode;
 pub(crate) use budget::CfgSessionHandle;
 pub use budget::{
     AccountingFault, AccountingMonitor, BuildKind, CfgBudget, CfgError, CfgLimits, CfgResource,
-    CfgStats, CfgStop, FaultPool, FaultSite, FlowLease, WorkKind,
+    CfgStats, CfgStop, FaultPool, FaultSite, FlowLease, QuotaKind, WorkKind,
 };
 pub(crate) use build::{RunBound, build_flow_accounted, run_bound, run_table, table_form};
 pub use cache::{CacheStats, FlowCache};

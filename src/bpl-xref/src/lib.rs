@@ -29,6 +29,7 @@ mod symbols;
 #[cfg(test)]
 mod test_alloc;
 mod unicode_printable;
+pub mod values;
 pub mod x86;
 mod xref;
 

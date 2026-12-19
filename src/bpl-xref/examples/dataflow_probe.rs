@@ -28,8 +28,8 @@ use bpl_xref::abi::EffectCache;
 use bpl_xref::cfg::{CfgBudget, CfgLimits, CfgResource, FlowCache, FlowOptions, FlowStatus};
 use bpl_xref::code_index::CodeIndex;
 use bpl_xref::dataflow::{
-    self, CallEffects, ConservativeEffects, DataflowOptions, DataflowResult, DegradeCause,
-    FlowEvidence, Hypothesis, StackDelta, VisitOrder,
+    self, ConservativeEffects, DataflowOptions, DataflowResult, DegradeCause, FlowEvidence,
+    Hypothesis, StackDelta, VisitOrder,
 };
 use bpl_xref::locate::Exhaustion;
 use bpl_xref::{Budget, ClassIndex, ExportTable, ImageBytes, ImportTable, Limits, PeView, Va};
@@ -214,18 +214,16 @@ fn main() {
                 )
                 .unwrap();
         }
-        let call_effects: &dyn CallEffects = if abi { &effects } else { &ConservativeEffects };
         let before = (free.stats().dataflow_work, free.redecode_work());
-        let result = dataflow::analyse(
-            &mut free,
-            &image,
-            flow,
-            call_effects,
-            DataflowOptions {
-                diagnostics: true,
-                order: VisitOrder::ReversePostorder,
-            },
-        )
+        let options = DataflowOptions {
+            diagnostics: true,
+            order: VisitOrder::ReversePostorder,
+        };
+        let result = if abi {
+            effects.analyse(&mut free, &image, flow, options)
+        } else {
+            dataflow::analyse(&mut free, &image, flow, &ConservativeEffects, options)
+        }
         .unwrap();
         dataflow_work += free.stats().dataflow_work - before.0;
         decode_work += free.redecode_work() - before.1;
@@ -245,11 +243,14 @@ fn main() {
         // and on the diagnostics, without ceilings.
         let audit = match evidence {
             FlowEvidence::Incomplete(_) => None,
+            _ if abi => effects
+                .audit(&mut free, &image, flow, 0x9e37_79b9 ^ position as u64)
+                .unwrap(),
             _ => dataflow::audit(
                 &mut free,
                 &image,
                 flow,
-                call_effects,
+                &ConservativeEffects,
                 0x9e37_79b9 ^ position as u64,
             )
             .unwrap(),
@@ -272,7 +273,12 @@ fn main() {
                     continue;
                 }
                 esp_before += 1;
-                esp_after += u64::from(call_effects.effect(call).stack != StackDelta::Unknown);
+                let stack = if abi {
+                    effects.effect_of(flow, call).unwrap().summary().stack
+                } else {
+                    ConservativeEffects::SUMMARY.stack
+                };
+                esp_after += u64::from(stack != StackDelta::Unknown);
             }
         }
         if let Some(lines) = &mut lines {
