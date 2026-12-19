@@ -32,7 +32,9 @@
 //!   `unrestored`, as a restore from another register shows. A body whose dataflow is not
 //!   exact proves no register kept. A quota that stops the dataflow refuses the body
 //!   (`BodyRefusal::Exhausted`), as one that stops its reading does, since with more budget the
-//!   facts could differ.
+//!   facts could differ. The whole body is refused, the `pops` that the reading alone gives
+//!   included. The dataflow of the proof has the ceilings of a flow of its own, so a function
+//!   pays them besides those of its own analysis.
 
 use crate::PeView;
 use crate::cfg::{

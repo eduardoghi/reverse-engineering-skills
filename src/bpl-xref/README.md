@@ -406,7 +406,10 @@ and may not return.
   hypothesis, such as `NoAlias`, proves nothing, and since those calls leave the stack
   unknown a save that crosses a call is not proven. A body that writes none of the four and
   has no exception handler keeps them without the dataflow, under the convention when it
-  makes calls. A quota that stops this dataflow refuses the body.
+  makes calls. This dataflow has the ceilings of a flow of its own, apart from those of
+  the analysis of the function, so a function whose body needs it may pay both. A quota
+  that stops it refuses the whole body, the bytes removed included, and the callers take
+  the default effect with that quota as its cause.
 - A row of the table holds what the flow of an `@System@@` routine of a Delphi 5 package
   shows (the bytes removed, the callee-saved registers a leaf never writes, the ones it
   destroys) with the SHA-256 of its bytes. Only helpers that the public `System` unit of
@@ -1633,7 +1636,7 @@ a flow that every claim may use (`claim::flow_doubt`), built with exception
 frames and jump tables, without frame orphans or traps, and whose final
 states agree on the stack pointer; a weak flow is `Degraded` with its cause,
 and a quota gives `Incomplete` with no state. The work is charged to the
-session before it runs and is bounded per flow, both phases together, by
+session before it runs and is bounded per analysis of a flow, both phases together, by
 `64 * instructions + 4096` units, and the entry states, the positions and the
 sets by `96 * instructions + 4096` bytes, both reported as
 `CfgResource::Dataflow`. `examples/dataflow_probe.rs FILE LABEL [SAMPLE]`
