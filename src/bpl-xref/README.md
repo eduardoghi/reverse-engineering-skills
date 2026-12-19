@@ -1615,6 +1615,14 @@ position follows it, given to a callee or left in arguments that the
 positions do not cover makes the frame escape. A callee receives the
 arguments it removes, and one that removes none or an unknown amount, whose
 arguments the convention does not bound, receives every position above ESP.
+The bound `[ESP, ESP+n)` of one that removes `n > 0` bytes holds under the
+hypothesis that `n` is the real count, which the body, a row of the table or
+a decorated name gives (`stack_hypotheses` when not proven). A wrong `n`
+from an incomplete signature leaves a frame address the callee reads above
+it untracked, so the escape stays off and a later store through a pointer
+from memory keeps a position it could change, under the hypotheses of the
+count that the stack pointer after the call carries but not those of the
+positions.
 After an escape a store through an unknown pointer may reach any position
 and a load from memory may give a frame address. Before an escape a store
 through a pointer that is not a frame address keeps the locals, and keeps

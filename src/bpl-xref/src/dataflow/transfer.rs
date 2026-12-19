@@ -1258,7 +1258,8 @@ pub(crate) fn call(state: &mut State, summary: &CallSummary, site: u32, cx: &mut
             (Some(at), Some(end)) => !covered(keys, at, end),
             _ => esp.may_be_frame(),
         };
-    // The end of what the callee may read.
+    // The end of what the callee may read, bounded only by a count it
+    // removes, which holds if that count is the real one (README).
     let reach = match summary.stack {
         StackDelta::CalleePops(bytes) if bytes > 0 => end,
         _ => end.map(|_| i32::MAX),
