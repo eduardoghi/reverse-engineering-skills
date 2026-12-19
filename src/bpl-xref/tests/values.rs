@@ -270,17 +270,14 @@ fn the_registers_follow_the_code_and_the_effect_of_the_call() {
         value(&at(&list, Point::After(va(0x1109)), EAX)),
         Value::Top(_)
     ));
-    // EBX survives the call under the convention, which the value names.
+    // EBX survives the call, and the body of the leaf, which never writes
+    // it and calls nothing, proves so with no hypothesis.
     let ebx = at(&list, Point::After(va(0x1109)), EBX);
     assert_eq!(value(&ebx), entry(EBX));
     let Evidence::Proven { hypotheses, .. } = ebx.evidence() else {
         unreachable!()
     };
-    assert!(
-        hypotheses.contains(Hypothesis::AbiBodyUnderAbi)
-            || hypotheses.contains(Hypothesis::AbiAssumed),
-        "{hypotheses:?}"
-    );
+    assert_eq!(hypotheses, HypothesisSet::EMPTY);
     assert_eq!(
         value(&at(&list, Point::After(va(0x1110)), EDX)),
         Value::Const(0)

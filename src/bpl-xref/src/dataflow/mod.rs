@@ -678,6 +678,89 @@ pub fn analyse_census(
 
 /// Sees each instruction that the analysis decodes for its program, with the
 /// index of its block in `Flow::blocks`, in the order of the blocks.
+/// What the dataflow of a body shows about EBX, ESI, EDI and EBP at its
+/// normal returns, every call of the body under [`ConservativeEffects`].
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct KeptAtReturns {
+    /// Normal returns that some path reaches.
+    pub reached: u32,
+    /// EBX, ESI, EDI and EBP in that order. The hypotheses under which every
+    /// reached normal return holds the entry value of the register, `None`
+    /// when one may hold another.
+    pub kept: [Option<HypothesisSet>; 4],
+}
+
+/// [`KeptAtReturns`] of `flow`, `None` when the dataflow is not exact. The
+/// calls of the body keep the callee-saved registers only under the
+/// convention and leave the stack unknown, so no fact depends on another
+/// routine. The analysis is charged as [`analyse`] is, and the replay of
+/// the blocks that return as dataflow work before it runs.
+pub(crate) fn kept_at_returns(
+    budget: &mut CfgBudget<'_>,
+    image: &PeView<'_>,
+    flow: &Flow,
+) -> Result<Result<Option<KeptAtReturns>, Exhaustion>, CfgError> {
+    let (result, replay) = analyse_with(
+        budget,
+        image,
+        flow,
+        &ConservativeEffects,
+        DataflowOptions {
+            diagnostics: false,
+            order: VisitOrder::ReversePostorder,
+        },
+        &mut Unobserved,
+        |budget, program, solution, _| {
+            let mut out = KeptAtReturns {
+                reached: 0,
+                kept: [Some(HypothesisSet::EMPTY); 4],
+            };
+            for (at, block) in program.blocks.iter().enumerate() {
+                let entry = &solution.states[at];
+                if block.return_pop.is_none() || !entry.reached() {
+                    continue;
+                }
+                budget
+                    .charge_work(u64::from(block.ops) * solve::STEP_WORK, WorkKind::Dataflow)
+                    .map_err(|stop| Exhaustion::Cfg(stop.resource()))?;
+                let mut state = entry.clone();
+                // The solution holds the summaries once the program is solved.
+                let mut cx = Cx {
+                    summaries: &solution.summaries,
+                    keys: solution.keys(),
+                    arena: Arena::Reading(solution.sets()),
+                };
+                for (op, site) in program.ops(block).iter().zip(program.sites(block)) {
+                    transfer::apply(&mut state, op, *site, &mut cx);
+                }
+                out.reached += 1;
+                for (kept, reg) in out.kept.iter_mut().zip([EBX, ESI, EDI, EBP]) {
+                    let value = state.reg(reg);
+                    *kept = match (*kept, value.kind()) {
+                        (
+                            Some(hypotheses),
+                            Kind::Entry {
+                                reg: entry,
+                                delta: 0,
+                            },
+                        ) if entry == reg => Some(hypotheses.union(value.hypotheses())),
+                        _ => None,
+                    };
+                }
+            }
+            Ok(out)
+        },
+    )?;
+    Ok(match (result, replay) {
+        (DataflowResult::Exact(_), Some(replay)) => replay.map(Some),
+        (DataflowResult::Exact(_), None) => {
+            return Err(CfgError::Internal("an exact result without its returns"));
+        }
+        (DataflowResult::Degraded { .. }, _) => Ok(None),
+        (DataflowResult::Incomplete(exhaustion), _) => Err(exhaustion),
+    })
+}
+
 pub(crate) trait Observe {
     fn instruction(&mut self, block: usize, instruction: &Instruction);
 }

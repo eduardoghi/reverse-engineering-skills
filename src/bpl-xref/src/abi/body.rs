@@ -17,19 +17,27 @@
 //!   cannot give the entry value back. That is the case when no instruction writes the register
 //!   with a value read from memory (`pop`, `leave`, `popad`, a load), or when no instruction
 //!   reads the register at all, so the body never kept its value anywhere. It is evidence
-//!   against the convention. A read and a reload are needed for a restore but prove none. The
-//!   reload may not bring the entry value back on every path, and telling that apart needs the
-//!   stack positions of the dataflow, so such a register is neither destroyed nor proven kept
-//!   here, and stays under the convention. An instruction that reads the register and loads
-//!   from memory in one step, such as `add ebx, [eax]`, counts as both, so `add ebx, [eax]; ret`
-//!   leaves EBX under the convention too.
+//!   against the convention. A read and a reload are needed for a restore but prove none. An
+//!   instruction that reads the register and loads from memory in one step, such as
+//!   `add ebx, [eax]`, counts as both, so `add ebx, [eax]; ret` is not in `unrestored`.
+//! - `kept` and `kept_under_abi` come from the dataflow of the body ([`read_body`] only), every
+//!   call of it under `ConservativeEffects`. A register is kept when every normal `ret` that
+//!   some path reaches holds its entry value, `kept` when that value rests on no hypothesis and
+//!   `kept_under_abi` when it rests only on `AbiAssumed`, the convention for the calls of the
+//!   body. Any other hypothesis, such as `NoAlias` for a store through an unknown pointer,
+//!   proves nothing. The proof needs a normal `ret`, no jump to another function, no other exit
+//!   and every register access described, and a register it proves kept is not in
+//!   `unrestored`, as a restore from another register shows. A body whose dataflow is not
+//!   exact proves no register kept. A quota that stops the dataflow refuses the body
+//!   (`BodyRefusal::Exhausted`), as one that stops its reading does, since with more budget the
+//!   facts could differ.
 
 use crate::PeView;
 use crate::cfg::{
     BLOCK_FINALLY_RETURN, BLOCK_NORETURN_CALL, BasicBlock, CallKind, CfgBudget, CfgError,
     EDGE_EXC_HANDLER, Flow, RedecodeKind, UnresolvedReason, Visit, WorkKind,
 };
-use crate::dataflow::{FlowEvidence, flow_evidence};
+use crate::dataflow::{FlowEvidence, Hypothesis, HypothesisSet, flow_evidence, kept_at_returns};
 use crate::locate::Exhaustion;
 use crate::x86::{FlowControl, GprMask, Instruction, Mnemonic, OpAccess, OperandKind, Register};
 
@@ -70,6 +78,10 @@ pub struct BodyFacts {
     pub incomplete_accesses: u32,
     /// EBX, ESI, EDI and EBP written while the body cannot give their entry value back.
     pub unrestored: GprMask,
+    /// EBX, ESI, EDI and EBP that every reached normal return gives back, with no hypothesis.
+    pub kept: GprMask,
+    /// The same, resting only on the convention for the calls of the body.
+    pub kept_under_abi: GprMask,
     pub instructions: u64,
 }
 
@@ -90,7 +102,10 @@ pub fn read_body<'a>(
     flow: &Flow,
 ) -> Result<Result<BodyFacts, BodyRefusal>, CfgError> {
     match flow_evidence(flow) {
-        FlowEvidence::Exact => read_facts(budget, image, flow),
+        FlowEvidence::Exact => match read_facts(budget, image, flow)? {
+            Ok(facts) => prove_kept(budget, image, flow, facts),
+            Err(refusal) => Ok(Err(refusal)),
+        },
         FlowEvidence::Degraded(cause) => Ok(Err(BodyRefusal::NotExact(cause))),
         FlowEvidence::Incomplete(exhaustion) => Ok(Err(BodyRefusal::Exhausted(exhaustion))),
     }
@@ -123,6 +138,42 @@ pub(crate) fn read_facts<'a>(
         }
     }
     reader.finish().map(Ok)
+}
+
+/// `facts` of the exact `flow` with the registers that its dataflow proves kept, by the rules of
+/// the module. The dataflow is charged to `budget` as an analysis, and a quota that stops it
+/// refuses the body.
+pub(crate) fn prove_kept(
+    budget: &mut CfgBudget<'_>,
+    image: &PeView<'_>,
+    flow: &Flow,
+    mut facts: BodyFacts,
+) -> Result<Result<BodyFacts, BodyRefusal>, CfgError> {
+    if facts.returns == 0
+        || facts.tails != 0
+        || facts.other_exits != 0
+        || facts.incomplete_accesses != 0
+    {
+        return Ok(Ok(facts));
+    }
+    match kept_at_returns(budget, image, flow)? {
+        Ok(Some(found)) if found.reached > 0 => {
+            let convention = HypothesisSet::of(Hypothesis::AbiAssumed);
+            for (register, kept) in SAVED.into_iter().zip(found.kept) {
+                match kept {
+                    Some(hypotheses) if hypotheses.is_empty() => facts.kept.insert(register),
+                    Some(hypotheses) if hypotheses.is_subset(convention) => {
+                        facts.kept_under_abi.insert(register)
+                    }
+                    _ => continue,
+                }
+                facts.unrestored.remove(register);
+            }
+        }
+        Ok(_) => {}
+        Err(exhaustion) => return Ok(Err(BodyRefusal::Exhausted(exhaustion))),
+    }
+    Ok(Ok(facts))
 }
 
 /// Query work of reading the edges and the unresolved references of `flow`, apart from the

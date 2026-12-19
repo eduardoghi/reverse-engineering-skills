@@ -23,9 +23,10 @@
 //!   cannot give its entry value back (`body::BodyFacts::unrestored`) is destroyed. Otherwise a
 //!   table row that measured it kept gives `Preservation::Measured`, unless the body and the
 //!   row disagree on the stack or the returns of the body disagree, which shows the flow in the
-//!   image is not the measured one. The
-//!   rest is `Assumed`. Preservation proven by the body needs stack positions and is not given
-//!   here.
+//!   image is not the measured one. Between those, a register the body proves kept with no
+//!   hypothesis (`body::BodyFacts::kept`) gives `Preservation::BodyProven`, before the row, and
+//!   one it proves kept under the convention for its calls (`kept_under_abi`) gives
+//!   `Preservation::BodyProvenUnderAbi`, after the row. The rest is `Assumed`.
 //! - result. Always EAX. No source states that a routine has no result.
 //!
 //! The work of a callee (its flow, the reading of its body, its name, the bytes of a table row)
@@ -50,7 +51,7 @@
 
 use std::collections::BTreeMap;
 
-use super::body::{BodyFacts, BodyRefusal, SAVED, read_body, read_work};
+use super::body::{BodyFacts, BodyRefusal, SAVED, prove_kept, read_body, read_work};
 use super::rtl_table::{self, RtlRow, VersionEvidence, saved_bits};
 use super::{SelfKind, SigCompleteness, StackKnowledge, Stop, settle_self, signature};
 use crate::cfg::{
@@ -429,6 +430,8 @@ pub fn combine(
         Some(row) if conflicts & (Conflicts::TABLE_BODY | Conflicts::BODY_RETURNS) == 0 => row.kept,
         _ => 0,
     };
+    let body_kept = body.map_or(0, |facts| saved_bits(facts.kept));
+    let body_under_abi = body.map_or(0, |facts| saved_bits(facts.kept_under_abi));
     let mut clobber_source = EffectEvidence::AbiAssumed;
     for (at, field) in fields.preserved.iter_mut().enumerate() {
         let bit = 1u8 << at;
@@ -440,8 +443,15 @@ pub fn combine(
             if clobber_source == EffectEvidence::AbiAssumed {
                 clobber_source = TABLE;
             }
+        } else if body_kept & bit != 0 {
+            *field = Sourced::new(Some(Preservation::BodyProven), EffectEvidence::BodyProven);
         } else if kept & bit != 0 {
             *field = Sourced::new(Some(Preservation::Measured), TABLE);
+        } else if body_under_abi & bit != 0 {
+            *field = Sourced::new(
+                Some(Preservation::BodyProvenUnderAbi),
+                EffectEvidence::BodyProven,
+            );
         }
     }
     fields.clobbers.source = clobber_source;
@@ -654,41 +664,47 @@ impl EffectCache {
     /// Keeps the facts of the body of `flow`, read by the analysis of the flow itself, so that a
     /// call to its start needs neither its flow nor another reading. The flow is the exact one
     /// with `FlowOptions::LOCATE` of a local target of the image of the cache, and `facts` are
-    /// what [`super::body::read_body`] gives for it. The query work of the reading and the bytes
-    /// of the entry are charged here. Nothing is kept for a target already prepared or kept, or
-    /// when a quota refuses the charges.
+    /// what [`super::body::read_body`] gives for it before the proof of the kept registers,
+    /// which runs here (`body::prove_kept`). The query work of the reading, the proof and the
+    /// bytes of the entry are charged here. Nothing is kept for a target already prepared or
+    /// kept, or when a quota refuses the charges or the proof.
     pub(crate) fn keep_body(
         &mut self,
         image: &PeView<'_>,
         flow: &Flow,
         facts: BodyFacts,
         budget: &mut CfgBudget<'_>,
-    ) -> bool {
+    ) -> Result<bool, CfgError> {
         if self.check(flow).is_err()
             || flow.key.image_id != image.id()
             || flow.key.options != FlowOptions::LOCATE
             || dataflow::flow_evidence(flow) != dataflow::FlowEvidence::Exact
         {
-            return false;
+            return Ok(false);
         }
         let Some(rva) = image.va_to_rva(flow.key.start).map(|rva| rva.0) else {
-            return false;
+            return Ok(false);
         };
         if self.entries.contains_key(&(0, rva)) || self.bodies.contains_key(&rva) {
-            return false;
+            return Ok(false);
         }
         let entry = size_of::<(u32, BodyFacts)>() as u64 * 2;
         if budget
             .charge_work(read_work(flow), WorkKind::Query)
             .is_err()
-            || budget.parent_mut().reserve(entry).is_err()
         {
-            return false;
+            return Ok(false);
+        }
+        let Ok(facts) = prove_kept(budget, image, flow, facts)? else {
+            return Ok(false);
+        };
+        if budget.parent_mut().reserve(entry).is_err() {
+            return Ok(false);
         }
         self.stats.bytes += entry;
         self.stats.bodies_kept += 1;
         self.bodies.insert(rva, facts);
-        true
+        Ok(true)
     }
 
     /// Prepares the targets of `calls` not prepared yet, in their order. Flows of local callees

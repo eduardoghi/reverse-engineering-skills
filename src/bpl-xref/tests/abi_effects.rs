@@ -790,9 +790,10 @@ fn a_known_ret_gives_its_count_and_a_missing_body_gives_none() {
     let mut pe = Pe::new();
     let effect = one(&mut pe, CALLEE, &[0x55, 0x8b, 0xec, 0x5d, 0xc2, 0x08, 0x00]);
     assert_eq!(effect.fields.stack.value, pops(8));
+    // push ebp; mov ebp, esp; pop ebp gives EBP back on the only path
     assert_eq!(
         effect.fields.preserved[3].value,
-        Some(Preservation::Assumed)
+        Some(Preservation::BodyProven)
     );
     assert!(matches!(effect.body, BodyInfo::Facts(_)));
 
@@ -850,12 +851,12 @@ fn a_body_that_writes_ebx_without_restoring_it_destroys_it() {
         assert!(effect.conflicts.has(Conflicts::BODY_REGISTERS));
     }
 
-    // push ebx; mov ebx, eax; pop ebx; ret keeps it under the convention
+    // push ebx; mov ebx, eax; pop ebx; ret gives EBX back, which the dataflow proves
     let mut pe = Pe::new();
     let effect = one(&mut pe, CALLEE, &[0x53, 0x8b, 0xd8, 0x5b, 0xc3]);
     assert_eq!(
         effect.fields.preserved[0].value,
-        Some(Preservation::Assumed)
+        Some(Preservation::BodyProven)
     );
     assert_eq!(effect.conflicts, Conflicts(0));
 
@@ -1890,6 +1891,148 @@ fn a_row_that_applies_over_a_refused_body_gives_the_default() {
         );
     };
     assert!(refused_body_gives_the_default(&data, CALLER + 11, said));
+}
+
+/// The preservation that `bytes` as the body of the callee gives EBX.
+fn ebx_of(bytes: &[u8]) -> Option<Preservation> {
+    let mut pe = Pe::new();
+    let effect = one(&mut pe, CALLEE, bytes);
+    effect.fields.preserved[0].value
+}
+
+/// A routine that only returns, which the callee of [`with_call`] calls.
+const INNER: u32 = CALLEE + 0x80;
+
+/// The effect of a callee made of `before`, a call to [`INNER`] and `after`.
+fn with_call(before: &[u8], after: &[u8]) -> CallEffect {
+    let mut pe = Pe::new();
+    pe.code(INNER, &[0xc3]);
+    let mut bytes = before.to_vec();
+    bytes.extend(call(CALLEE + before.len() as u32, INNER));
+    bytes.extend_from_slice(after);
+    one(&mut pe, CALLEE, &bytes)
+}
+
+// A restore needs the entry value at every normal return. The dataflow of the body proves it
+// from the stack or from another register, and a read followed by a reload that may bring
+// back another value proves nothing.
+#[test]
+fn the_body_proves_a_register_kept_only_when_every_return_gives_it_back() {
+    let proven = Some(Preservation::BodyProven);
+    let assumed = Some(Preservation::Assumed);
+    let cases: [(&str, &[u8], Option<Preservation>); 8] = [
+        // push ebx; mov ebx, eax; pop ebx; ret
+        ("stack", &[0x53, 0x8b, 0xd8, 0x5b, 0xc3], proven),
+        // mov ecx, ebx; mov ebx, eax; mov ebx, ecx; ret
+        (
+            "another register",
+            &[0x8b, 0xcb, 0x8b, 0xd8, 0x8b, 0xd9, 0xc3],
+            proven,
+        ),
+        // push ebx; mov ebx, eax; mov [esp], eax; pop ebx; ret
+        (
+            "saved position overwritten",
+            &[0x53, 0x8b, 0xd8, 0x89, 0x04, 0x24, 0x5b, 0xc3],
+            assumed,
+        ),
+        // push ebx; mov [ecx], esp; mov edx, [ecx]; mov [edx], eax; mov ebx, eax; pop ebx; ret
+        (
+            "frame address escaped and written back",
+            &[
+                0x53, 0x89, 0x21, 0x8b, 0x11, 0x89, 0x02, 0x8b, 0xd8, 0x5b, 0xc3,
+            ],
+            assumed,
+        ),
+        // push ebx; test eax, eax; jz +2; pop ebx; ret; mov ebx, eax; add esp, 4; ret
+        (
+            "one path without the restore",
+            &[
+                0x53, 0x85, 0xc0, 0x74, 0x02, 0x5b, 0xc3, 0x8b, 0xd8, 0x83, 0xc4, 0x04, 0xc3,
+            ],
+            assumed,
+        ),
+        // add ebx, [eax]; ret reads and reloads in one instruction
+        ("read and reload at once", &[0x03, 0x18, 0xc3], assumed),
+        // mov [esp+4], ebx; mov [ecx], eax; mov ebx, eax; mov ebx, [esp+4]; ret 4. The
+        // argument position holds the value only if ECX does not point to it.
+        (
+            "restore that rests on no alias",
+            &[
+                0x89, 0x5c, 0x24, 0x04, 0x89, 0x01, 0x8b, 0xd8, 0x8b, 0x5c, 0x24, 0x04, 0xc2, 0x04,
+                0x00,
+            ],
+            assumed,
+        ),
+        // push ebx; mov ebx, eax; dec ecx; jnz -5; pop ebx; ret
+        (
+            "loop",
+            &[0x53, 0x8b, 0xd8, 0x49, 0x75, 0xfb, 0x5b, 0xc3],
+            proven,
+        ),
+    ];
+    for (name, bytes, expected) in cases {
+        assert_eq!(ebx_of(bytes), expected, "{name}");
+    }
+    // push ebx; mov ebx, eax; call; pop ebx; ret. The calls of the body leave the stack
+    // unknown, so the reload proves nothing.
+    let effect = with_call(&[0x53, 0x8b, 0xd8], &[0x5b, 0xc3]);
+    assert_eq!(
+        effect.fields.preserved[0].value, assumed,
+        "save across a call"
+    );
+}
+
+// A register the body never writes is kept, with no hypothesis when the body calls nothing and
+// under the convention for the calls it makes otherwise.
+#[test]
+fn a_register_the_body_never_writes_is_kept_under_the_hypotheses_of_its_calls() {
+    assert_eq!(ebx_of(&[0x8b, 0xc1, 0xc3]), Some(Preservation::BodyProven));
+    let effect = with_call(&[], &[0xc3]);
+    assert_eq!(
+        effect.fields.preserved[0].value,
+        Some(Preservation::BodyProvenUnderAbi)
+    );
+    assert_eq!(
+        effect.fields.preserved[0].source,
+        EffectEvidence::BodyProven
+    );
+    assert!(
+        effect
+            .summary()
+            .preserved
+            .contains(&(EBX, Preservation::BodyProvenUnderAbi))
+    );
+}
+
+// A table row that measured a register destroyed wins over a proof of the body, a proof with no
+// hypothesis wins over a row that measured it kept, and that row wins over a proof under the
+// convention.
+#[test]
+fn a_proof_of_the_body_takes_its_place_among_the_sources() {
+    let row = |kept: u8, unrestored: u8| rtl_table::RtlRow {
+        kept,
+        unrestored,
+        ..*rtl_table::ROWS.first().expect("a row")
+    };
+    let mut ebx = GprMask::default();
+    ebx.insert(SAVED[0]);
+    let none = GprMask::default();
+    let body = |kept: GprMask, kept_under_abi: GprMask| BodyFacts {
+        kept,
+        kept_under_abi,
+        ..facts(None)
+    };
+    let (fields, _) = combine(Some(&row(0, 1)), Some(&body(ebx, none)), None);
+    assert_eq!(fields.preserved[0].value, None);
+    let (fields, _) = combine(Some(&row(1, 0)), Some(&body(ebx, none)), None);
+    assert_eq!(fields.preserved[0].value, Some(Preservation::BodyProven));
+    let (fields, _) = combine(Some(&row(1, 0)), Some(&body(none, ebx)), None);
+    assert_eq!(fields.preserved[0].value, Some(Preservation::Measured));
+    let (fields, _) = combine(None, Some(&body(none, ebx)), None);
+    assert_eq!(
+        fields.preserved[0].value,
+        Some(Preservation::BodyProvenUnderAbi)
+    );
 }
 
 /// The census of the dataflow of the caller with the effects of the cache.

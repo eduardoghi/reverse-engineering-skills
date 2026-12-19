@@ -30,6 +30,12 @@ impl GprMask {
     pub fn contains(self, register: Register) -> bool {
         gpr_index(register).is_some_and(|index| self.0 & (1 << index) != 0)
     }
+
+    pub fn remove(&mut self, register: Register) {
+        if let Some(index) = gpr_index(register) {
+            self.0 &= !(1 << index);
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]

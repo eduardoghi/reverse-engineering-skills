@@ -531,7 +531,7 @@ pub(crate) fn analyse(
     };
     if reader.complete() {
         let facts = reader.finish()?;
-        session.effects.keep_body(image, flow, facts, cfg);
+        session.effects.keep_body(image, flow, facts, cfg)?;
     }
     Ok(match analysed? {
         (DataflowResult::Exact(solution), Some(Ok(()))) => Ok(solution),

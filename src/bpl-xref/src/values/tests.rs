@@ -178,8 +178,9 @@ fn caller_queries() -> Vec<ValueQuery> {
 
 /// The analysis of a function charges, beyond the dataflow of the same flow
 /// with the same effects, the merge of every instruction decoded apart and
-/// every point, the reading of its body and the replay of the steps up to
-/// the last point of each block.
+/// every point, the reading of its body, the dataflow that proves the
+/// registers it keeps and the replay of the steps up to the last point of
+/// each block.
 #[test]
 fn an_analysis_charges_the_merge_the_body_and_the_replay_it_does() {
     let data = image(true);
@@ -217,6 +218,13 @@ fn an_analysis_charges_the_merge_the_body_and_the_replay_it_does() {
         drop(alone);
         let dataflow_alone = cfg.stats().dataflow_work - before.dataflow_work;
 
+        // the proof of the kept registers that the body keeps
+        let before = cfg.stats();
+        crate::dataflow::kept_at_returns(&mut cfg, &indexed.view, &flow)
+            .unwrap()
+            .unwrap();
+        let proof = cfg.stats().dataflow_work - before.dataflow_work;
+
         // the oracle
         let vas: Vec<Va> = points.iter().map(|&rva| va(rva)).collect();
         let last = vas
@@ -253,7 +261,7 @@ fn an_analysis_charges_the_merge_the_body_and_the_replay_it_does() {
         );
         assert_eq!(
             after.dataflow_work - before.dataflow_work,
-            dataflow_alone + steps * crate::dataflow::STEP_WORK,
+            dataflow_alone + proof + steps * crate::dataflow::STEP_WORK,
             "{points:x?}"
         );
         drop(analysed);
@@ -367,7 +375,12 @@ fn two_images_in_one_cache_never_share_flows_facts_effects_or_bodies() {
         .effects
         .prepare(&a.view, &a.index, &a.imports, &mut cache, &mut cfg, &[])
         .unwrap();
-    assert!(!fresh.effects.keep_body(&b.view, &flow_b, facts, &mut cfg));
+    assert!(
+        !fresh
+            .effects
+            .keep_body(&b.view, &flow_b, facts, &mut cfg)
+            .unwrap()
+    );
     let mut buffers = Buffers {
         vas: vec![va(CALLER)],
         located: vec![Located::Absent],

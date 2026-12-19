@@ -399,9 +399,13 @@ and may not return.
   goes to the pushed continuation and is left out. The body proves `NoReturn` only when it has no `ret`, tail, unresolved call or
   other exit. A callee-saved register it writes while it cannot give the entry value back
   (no load or `pop` writes it, or nothing in the body reads it) is destroyed. A read and a
-  reload prove no restore, and without stack positions an instruction that reads the
-  register and loads from memory in one step, such as `add ebx, [eax]`, also leaves it
-  `Assumed`.
+  reload prove no restore. The dataflow of the body, every call of it under
+  `ConservativeEffects`, proves a register kept when every normal `ret` it reaches holds the
+  entry value, restored from the stack or from another register, with no hypothesis
+  (`BodyProven`) or only with the convention for its calls (`BodyProvenUnderAbi`). Any other
+  hypothesis, such as `NoAlias`, proves nothing, and since those calls leave the stack
+  unknown a save that crosses a call is not proven. A quota that stops this dataflow refuses
+  the body.
 - A row of the table holds what the flow of an `@System@@` routine of a Delphi 5 package
   shows (the bytes removed, the callee-saved registers a leaf never writes, the ones it
   destroys) with the SHA-256 of its bytes. Only helpers that the public `System` unit of
@@ -418,8 +422,10 @@ and may not return.
   and count the conflict, and a name the body or the table contradicts is overruled. A count
   from the table carries `RtlMeasured`, from the name `AbiAssumed`, from the body nothing.
   `Returns` is never given, and the result is always EAX, since no source shows a routine
-  without one. The table gives `Measured` preservation unless the body disagrees with it on
-  the stack or its returns disagree, and the rest stays `Assumed`. The count the body removes also settles the
+  without one. A register destroyed by the body or by the table stays destroyed. Otherwise
+  a proof of the body with no hypothesis gives `BodyProven`, the table gives `Measured`
+  unless the body disagrees with it on the stack or its returns disagree, a proof under the
+  convention gives `BodyProvenUnderAbi`, and the rest stays `Assumed`. The count the body removes also settles the
   reading of Self of a member whose first parameter is a metaclass (`abi::settle_self`).
 
 `EffectCache::prepare` does the work of the callees before the dataflow asks, since
