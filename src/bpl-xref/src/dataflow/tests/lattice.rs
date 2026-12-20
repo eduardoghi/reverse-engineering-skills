@@ -7,7 +7,7 @@ use super::super::effects::{CallFlow, CallSummary, ConservativeEffects, Preserva
 use super::super::hypotheses::{Hypothesis, HypothesisSet};
 use super::super::sample;
 use super::super::solve::xorshift;
-use super::super::state::State;
+use super::super::state::{MAX_KEYS, State};
 use super::super::transfer::{self, Op};
 use crate::Va;
 use crate::x86::{GprMask, decode_bytes};
@@ -360,6 +360,11 @@ const KEYS: [i32; 7] = [-16, -12, -8, -4, 0, 4, 8];
 /// positions sometimes forgotten at once and some written, the escape and
 /// the memory hypotheses random.
 fn positioned(random: &mut u64) -> State {
+    positioned_on(random, &KEYS)
+}
+
+/// [`positioned`] over `keys`.
+fn positioned_on(random: &mut u64, keys: &[i32]) -> State {
     let mut state = State::entry();
     for reg in 0..GPRS {
         if xorshift(random).is_multiple_of(2) {
@@ -378,13 +383,13 @@ fn positioned(random: &mut u64) -> State {
     if xorshift(random).is_multiple_of(3) {
         let locals = HypothesisSet::from_bits((xorshift(random) >> 5) as u8 & 0x3f);
         let args = HypothesisSet::from_bits((xorshift(random) >> 5) as u8 & 0x3f);
-        state.forget(&KEYS, locals, args);
+        state.forget(keys, locals, args);
     }
-    for index in 0..KEYS.len() {
+    for index in 0..keys.len() {
         if xorshift(random).is_multiple_of(2) {
             let value = sample::value(random);
             if !value.is_bot() {
-                state.set_slot(index, value, &KEYS);
+                state.set_slot(index, value, keys);
             }
         }
     }
@@ -541,25 +546,25 @@ fn a_frame_address_pushed_as_an_argument_reaches_the_callee() {
     }
 }
 
-/// A pair of states for the joins. Half of the pairs share the base of `a`
-/// with some positions changed, written as the transfers write them, so the
-/// paths over the lists run; the others are two random states, often of
-/// different bases. Some sides are unreached or equal.
-fn join_pair(random: &mut u64, round: usize) -> (State, State) {
+/// A pair of states over `keys` for the joins. Half of the pairs share the
+/// base of `a` with some positions changed, written as the transfers write
+/// them, so the paths over the lists run; the others are two random states,
+/// often of different bases. Some sides are unreached or equal.
+fn join_pair(random: &mut u64, round: usize, keys: &[i32]) -> (State, State) {
     let a = match round % 8 {
         0 => State::UNREACHED,
-        _ => positioned(random),
+        _ => positioned_on(random, keys),
     };
     let b = match round % 16 {
         1 => State::UNREACHED,
         2 => a.clone(),
         3 | 5 | 7 | 9 | 11 | 13 if a.reached() => {
             let mut b = a.clone();
-            for index in 0..KEYS.len() {
+            for index in 0..keys.len() {
                 if xorshift(random).is_multiple_of(3) {
                     let value = sample::value(random);
                     if !value.is_bot() {
-                        b.set_slot(index, value, &KEYS);
+                        b.set_slot(index, value, keys);
                     }
                 }
             }
@@ -569,9 +574,75 @@ fn join_pair(random: &mut u64, round: usize) -> (State, State) {
             }
             b
         }
-        _ => positioned(random),
+        _ => positioned_on(random, keys),
     };
     (a, b)
+}
+
+/// The layouts of the joins. The keys of [`KEYS`], none, and [`MAX_KEYS`] of them all
+/// locals, all incoming arguments, one of a side and the others of the other, and half
+/// and half.
+fn layouts() -> Vec<Vec<i32>> {
+    let most = MAX_KEYS as i32;
+    let from = |first: i32| {
+        (0..most)
+            .map(|index| 4 * (first + index))
+            .collect::<Vec<_>>()
+    };
+    vec![
+        KEYS.to_vec(),
+        Vec::new(),
+        from(-most),
+        from(0),
+        from(1 - most),
+        from(-1),
+        from(-most / 2),
+    ]
+}
+
+/// Pairs over `keys` whose lists hold every key. Both full of constants that differ, a
+/// full copy into an unreached state, a list whose last local holds what the base gives
+/// once the base is another one, with the incoming arguments listed or not, and a list
+/// left with room by the positions it dropped.
+fn full_pairs(keys: &[i32]) -> Vec<(State, State)> {
+    let hyp = HypothesisSet::from_bits;
+    let full = |shift: u32| {
+        let mut state = State::entry();
+        state.forget(keys, hyp(1), hyp(1));
+        for index in 0..keys.len() {
+            state.set_slot(index, Value::constant(index as u32 + shift), keys);
+        }
+        state
+    };
+    let mut stale = full(0);
+    let last_local = keys.iter().rposition(|&key| key < 0);
+    if let Some(index) = last_local {
+        stale.set_slot(index, Value::top_f(hyp(2)), keys);
+        let mut other = State::entry();
+        other.forget(keys, hyp(2), hyp(1));
+        stale.base = other.base;
+    }
+    let mut stale_locals = stale.clone();
+    for (index, &key) in keys.iter().enumerate() {
+        if key >= 0 {
+            stale_locals.set_slot(index, Value::top_f(hyp(1)), keys);
+        }
+    }
+    let mut roomy = full(0);
+    for index in (0..keys.len()).step_by(2) {
+        roomy.set_slot(index, Value::top_f(hyp(1)), keys);
+    }
+    vec![
+        (full(0), full(1)),
+        (State::UNREACHED, full(0)),
+        (State::UNREACHED, stale.clone()),
+        (State::UNREACHED, stale_locals.clone()),
+        (full(1), stale_locals),
+        (full(1), stale),
+        (roomy.clone(), full(2)),
+        (State::UNREACHED, roomy.clone()),
+        (roomy, State::UNREACHED),
+    ]
 }
 
 /// The join over the lists gives the state, the change and the sets that
@@ -581,26 +652,43 @@ fn join_pair(random: &mut u64, round: usize) -> (State, State) {
 fn the_join_over_the_lists_equals_the_join_of_every_key() {
     let mut random = 0x0dd5_eed5;
     let (mut sparse, mut apart) = (0, 0);
-    for round in 0..20_000 {
-        let (a, b) = join_pair(&mut random, round);
-        let both = a.reached() && b.reached();
-        sparse += usize::from(both && a.base == b.base && a.slots != b.slots);
-        apart += usize::from(both && a.base != b.base);
-        let (mut fast, mut slow) = (a.clone(), a.clone());
-        let (changed, reference, sets) = domain::with_test_sets(|sets| {
-            let before = sets.len();
-            let reference = slow.join_reference(&b, &KEYS, &mut domain::Arena::Building(sets));
-            let interned = sets.len() - before;
-            let changed = fast.join_from(&b, &KEYS, &mut domain::Arena::Building(sets));
-            assert_eq!(sets.len() - before, interned, "the same sets");
-            (changed, reference, interned)
-        });
-        let _ = sets;
-        assert_eq!(fast, slow, "{a:?}\n{b:?}");
-        assert_eq!(changed, reference, "{a:?}\n{b:?}");
-        fast.abstract_loop(&KEYS);
-        slow.abstract_loop(&KEYS);
-        assert_eq!(fast, slow);
+    for keys in layouts() {
+        let rounds = if keys == KEYS { 20_000 } else { 1_000 };
+        let mut pairs: Vec<_> = (0..rounds)
+            .map(|round| join_pair(&mut random, round, &keys))
+            .collect();
+        pairs.extend(full_pairs(&keys));
+        for (a, b) in pairs {
+            let both = a.reached() && b.reached();
+            if keys == KEYS {
+                sparse += usize::from(both && a.base == b.base && a.slots != b.slots);
+                apart += usize::from(both && a.base != b.base);
+            }
+            let (mut fast, mut slow) = (a.clone(), a.clone());
+            let (changed, reference) = domain::with_test_sets(|sets| {
+                let before = sets.len();
+                let reference = slow.join_reference(&b, &keys, &mut domain::Arena::Building(sets));
+                let interned = sets.len() - before;
+                let changed = fast.join_from(&b, &keys, &mut domain::Arena::Building(sets));
+                assert_eq!(sets.len() - before, interned, "the same sets");
+                (changed, reference)
+            });
+            assert_eq!(fast, slow, "{a:?}\n{b:?}");
+            assert_eq!(changed, reference, "{a:?}\n{b:?}");
+            // the bytes that the memory ceiling counts, the exact capacity of the list
+            assert!(fast.slots_are_exact(), "{fast:?}");
+            fast.abstract_loop(&keys);
+            slow.alpha_reference(&keys);
+            assert_eq!(fast, slow);
+            assert!(fast.slots_are_exact(), "{fast:?}");
+            // `α` on a list as the transfers leave it, which may hold room, and which a
+            // clone would not keep
+            let (mut slow, mut fast) = (b.clone(), b);
+            fast.abstract_loop(&keys);
+            slow.alpha_reference(&keys);
+            assert_eq!(fast, slow);
+            assert!(fast.slots_are_exact(), "{fast:?}");
+        }
     }
     assert!(sparse > 3000 && apart > 3000, "{sparse} {apart}");
 }
@@ -632,6 +720,24 @@ fn the_join_over_the_lists_follows_the_keys_no_list_holds() {
         other.set_slot(index, Value::constant(index as u32), &KEYS);
     }
     cases.push((listed, other));
+    // the first locals listed, and the first incoming argument not, so the change of a
+    // base reaches the keys after them or before them
+    let mut prefix = forgotten(1, 1);
+    let mut other = forgotten(2, 1);
+    for index in [0, 1, 5, 6] {
+        prefix.set_slot(index, Value::constant(index as u32), &KEYS);
+        other.set_slot(index, Value::constant(index as u32), &KEYS);
+    }
+    cases.push((prefix.clone(), other.clone()));
+    let mut locals = forgotten(1, 1);
+    for index in [0, 1, 2, 3, 5, 6] {
+        locals.set_slot(index, Value::constant(index as u32), &KEYS);
+    }
+    let mut args = forgotten(1, 2);
+    for index in [0, 1, 2, 3, 5, 6] {
+        args.set_slot(index, Value::constant(index as u32), &KEYS);
+    }
+    cases.push((locals, args));
     let mut one = forgotten(1, 0);
     one.set_slot(2, Value::constant(7), &KEYS);
     cases.push((one.clone(), forgotten(2, 0)));
@@ -654,45 +760,59 @@ fn the_join_over_the_lists_follows_the_keys_no_list_holds() {
 }
 
 /// The work paid before each step of a join and before `α` is never below
-/// the work they do, counted apart, and exceeds it only by what the searches
-/// of the form may skip and by the keys that both lists hold.
+/// the work that step does, counted apart, on every layout and with lists of
+/// up to [`MAX_KEYS`] positions, and exceeds the whole work only by what the
+/// walks of the form may skip and by the keys that both lists hold.
 #[test]
 fn a_join_and_alpha_are_charged_at_least_the_work_they_do() {
     use super::super::state::SPENT;
-    let spent = |run: &mut dyn FnMut()| {
-        SPENT.with(|spent| spent.set(0));
-        run();
-        SPENT.with(|spent| spent.get())
-    };
-    let keys = KEYS.len() as u64;
+    let spent = || SPENT.with(|spent| spent.get());
     let mut random = 0x5eed_0fa1;
-    for round in 0..8000 {
-        let (mut a, b) = join_pair(&mut random, round);
-        let lists = (a.slots.len() + b.slots.len()) as u64;
-        let mut charged = 0;
-        let done = spent(&mut || {
+    for keys in layouts() {
+        let rounds = if keys == KEYS { 8000 } else { 1000 };
+        let mut pairs: Vec<_> = (0..rounds)
+            .map(|round| join_pair(&mut random, round, &keys))
+            .collect();
+        pairs.extend(full_pairs(&keys));
+        let all = keys.len() as u64;
+        for (mut a, b) in pairs {
+            let lists = (a.slots.len() + b.slots.len()) as u64;
+            SPENT.with(|spent| spent.set(0));
+            // the work since the last payment never passes that payment
+            let (mut charged, mut paid, mut mark) = (0, 0, 0);
             domain::with_test_sets(|sets| {
                 a.join_paid(
                     &b,
-                    &KEYS,
+                    &keys,
                     &mut domain::Arena::Building(sets),
                     &mut |units| {
-                        // the counter only counts the steps already paid for
-                        assert!(SPENT.with(|spent| spent.get()) <= charged);
+                        assert!(spent() - mark <= paid, "{} > {paid}", spent() - mark);
+                        (paid, mark) = (units, spent());
                         charged += units;
                         Ok::<(), ()>(())
                     },
                 )
                 .unwrap();
-            })
-        });
-        assert!(done <= charged, "{done} > {charged}\n{a:?}\n{b:?}");
-        assert!(charged - done <= keys + 3 * lists + 4, "{done} {charged}");
-        let charged = a.alpha_work();
-        let done = spent(&mut || a.abstract_loop(&KEYS));
-        assert!(done <= charged, "{done} > {charged}");
-        if a.reached() {
-            assert_eq!(done, charged);
+            });
+            let done = spent();
+            assert!(
+                done - mark <= paid,
+                "{} > {paid}\n{a:?}\n{b:?}",
+                done - mark
+            );
+            assert!(done <= charged, "{done} > {charged}\n{a:?}\n{b:?}");
+            assert!(
+                charged - done <= 2 * all + 3 * lists + 6,
+                "{done} {charged}"
+            );
+            let (charged, listed) = (a.alpha_work(), a.slots.len() as u64);
+            SPENT.with(|spent| spent.set(0));
+            a.abstract_loop(&keys);
+            let done = spent();
+            assert!(done <= charged, "{done} > {charged}");
+            if a.reached() {
+                assert!(charged - done <= listed, "{done} {charged}");
+            }
         }
     }
 }

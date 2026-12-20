@@ -136,26 +136,40 @@ impl State {
     /// others that differ from it.
     pub(crate) fn normalize(&mut self, keys: &Keys) {
         spend(keys.len() as u64);
-        let values: Vec<Value> = (0..keys.len())
-            .map(|index| self.slot(index, keys))
-            .collect();
+        let values = self.values(keys);
         self.set_slots(&values, keys);
     }
 
+    /// The value of every key, in their order, by one walk of the list. One unit per key,
+    /// which the caller spends.
+    fn values(&self, keys: &Keys) -> Vec<Value> {
+        let mut listed = self.slots.iter().peekable();
+        (0..keys.len())
+            .map(|index| {
+                listed
+                    .next_if(|&&(at, _)| usize::from(at) == index)
+                    .map_or(self.base.absent(keys[index]), |&(_, value)| value)
+            })
+            .collect()
+    }
+
     /// Sets every position, `values` in the order of `keys`, in the form
-    /// that [`normalize`](Self::normalize) gives.
+    /// that [`normalize`](Self::normalize) gives. At most `3 * keys + 1` units.
     fn set_slots(&mut self, values: &[Value], keys: &Keys) {
-        // One unit for the split, one per value the two searches visit and
-        // one per key for the list.
-        spend(1 + keys.len() as u64);
-        let split = keys.partition_point(|&key| key < 0);
+        // One unit, one per key for the walk of the locals, which also finds where the
+        // incoming arguments start, and for the search of the base of the arguments, and
+        // one per key for the count of the list and for the list.
+        spend(1);
         let mut base = Base::INITIAL;
-        if let Some(value) = values[..split]
-            .iter()
-            .inspect(|_| spend(1))
-            .find(|value| value.kind() == Kind::TopF)
-        {
-            base.locals = value.hypotheses();
+        let mut split = 0;
+        let mut found = false;
+        while split < keys.len() && keys[split] < 0 {
+            spend(1);
+            if !found && values[split].kind() == Kind::TopF {
+                base.locals = values[split].hypotheses();
+                found = true;
+            }
+            split += 1;
         }
         if let Some(value) = values
             .iter()
@@ -170,20 +184,21 @@ impl State {
             base.forgotten = value.kind() == Kind::TopF;
             base.args = value.hypotheses();
         }
-        let mut list: Vec<(u8, Value)> = values
+        spend(keys.len() as u64);
+        let kept = values
             .iter()
             .zip(keys)
-            .enumerate()
-            .filter(|&(_, (&value, &key))| value != base.absent(key))
-            .map(|(index, (&value, _))| (index as u8, value))
-            .collect();
-        list.shrink_to_fit();
+            .filter(|&(&value, &key)| value != base.absent(key))
+            .count();
         self.base = base;
-        self.slots = if list.is_empty() {
-            Slots::EMPTY
-        } else {
-            Slots(Some(Box::new(list)))
-        };
+        self.slots = Slots::exact(
+            kept,
+            values
+                .iter()
+                .enumerate()
+                .map(|(index, &value)| (index as u8, value)),
+            |&(at, value)| value != base.absent(keys[usize::from(at)]),
+        );
     }
 
     /// Every position `TopF`, with `locals` or `args` and the hypotheses of
@@ -241,9 +256,9 @@ impl State {
     }
 
     /// Work of [`State::abstract_loop`], charged before it runs, one unit per register and
-    /// per listed position.
+    /// two per listed position.
     pub(crate) fn alpha_work(&self) -> u64 {
-        GPRS as u64 + self.slots.len() as u64
+        GPRS as u64 + 2 * self.slots.len() as u64
     }
 
     /// Joins `other` into `self`, and tells whether `self` changed, with no quota.
@@ -261,18 +276,21 @@ impl State {
     ///
     /// The positions follow these paths, and each gives the state that joining every key and
     /// putting the result in its form ([`State::set_slots`]) gives.
-    /// - Into an unreached state, `other` is copied. When the base of its form is the one it
-    ///   has, the form only drops the listed keys that hold what the base gives
-    ///   ([`State::reform_listed`], at most `2 * list + 4`), otherwise every key is read again
-    ///   (`3 * keys + 1` more).
+    /// - Into an unreached state, `other` is copied (`GPRS + 3 * list + 4`). When the base of
+    ///   its form is the one it has, the copy leaves out the listed keys that hold what the
+    ///   base gives ([`State::copy_listed`]), otherwise every key is read again
+    ///   (`4 * keys + 1` more).
     /// - A key that neither list holds has on each side the value of its base, locals `TopF`
     ///   and incoming arguments their entry value or `TopF`, so their join is the value of the
     ///   joined base at that key ([`Base::join`], 2 units). Only the listed keys are joined,
     ///   in the order of the keys, so the sets are interned in the same order. When the base
     ///   of the form of the result is the joined base, the joined keys that differ from it are
     ///   the list (`3 * lists + 6`). Otherwise every key is listed again from the joined values
-    ///   (`3 * keys + 1` more).
-    /// - When the join of the bases is no base, every key is joined (`5 * keys + 1`).
+    ///   (`4 * keys + 1` more).
+    /// - When the join of the bases is no base, every key is joined (`6 * keys + 1`).
+    ///
+    /// No step searches the keys or the lists, and each list is built once with its exact
+    /// capacity, so no step reallocates.
     pub(crate) fn join_paid<E>(
         &mut self,
         other: &State,
@@ -288,10 +306,8 @@ impl State {
         let all = keys.len() as u64;
         if !self.reached() {
             pay(GPRS as u64 + 3 * theirs + 4)?;
-            spend(GPRS as u64 + theirs);
-            *self = other.clone();
-            if !self.reform_listed(keys) {
-                pay(3 * all + 1)?;
+            if !self.copy_listed(other, keys) {
+                pay(4 * all + 1)?;
                 self.normalize(keys);
             }
             return Ok(true);
@@ -326,26 +342,24 @@ impl State {
         // A key that neither list holds has on each side the value of its base, and the
         // join of the two is the value of the joined base, the same for every such key.
         let Some(base) = self.base.join(other.base, keys, arena) else {
-            pay(5 * all + 1)?;
+            pay(6 * all + 1)?;
             return Ok(self.join_every_key(other, keys, arena) || changed);
         };
         pay(3 * (mine + theirs) + 6)?;
-        let (joined, rose) = self.join_listed(other, keys, arena);
-        if !rose && !self.base.rises_to(base, &joined, keys) {
+        let listed = self.join_listed(other, keys, base, arena);
+        let joined = listed.joined;
+        if !listed.rose && !self.base.rises_to(base, &joined, listed.locals, keys) {
             return Ok(changed);
         }
         let form = form_base(&joined, base, keys);
         if form == base {
-            spend(joined.len() as u64);
-            let list: Vec<(u8, Value)> = joined
-                .into_iter()
-                .filter(|&(at, value)| value != base.absent(keys[usize::from(at)]))
-                .collect();
             self.base = base;
-            self.slots = Slots::from_list(list);
+            self.slots = Slots::exact(listed.kept, joined.into_iter(), |&(at, value)| {
+                value != base.absent(keys[usize::from(at)])
+            });
             return Ok(true);
         }
-        pay(3 * all + 1)?;
+        pay(4 * all + 1)?;
         spend(all);
         let mut at = joined.iter().peekable();
         let values: Vec<Value> = (0..keys.len())
@@ -360,19 +374,17 @@ impl State {
         Ok(true)
     }
 
-    /// Joins every key of `other` into `self` and puts the result in its form, `5 * keys + 1`
+    /// Joins every key of `other` into `self` and puts the result in its form, `6 * keys + 1`
     /// units, and tells whether a position changed.
     fn join_every_key(&mut self, other: &State, keys: &Keys, arena: &mut Arena<'_>) -> bool {
         // The base of a side may change while every position keeps its
         // value, so the change is read from the values.
         spend(3 * keys.len() as u64);
-        let before: Vec<Value> = (0..keys.len())
-            .map(|index| self.slot(index, keys))
-            .collect();
+        let before = self.values(keys);
         let joined: Vec<Value> = before
             .iter()
-            .enumerate()
-            .map(|(index, &mine)| domain::join(mine, other.slot(index, keys), arena))
+            .zip(other.values(keys))
+            .map(|(&mine, theirs)| domain::join(mine, theirs, arena))
             .collect();
         if joined == before {
             return false;
@@ -382,17 +394,11 @@ impl State {
     }
 
     /// The joined values of the keys that either list holds, in the order of the keys, a key
-    /// that one list leaves out holding the base of its side, and whether one of them rose.
-    /// One unit per key.
-    fn join_listed(
-        &self,
-        other: &State,
-        keys: &Keys,
-        arena: &mut Arena<'_>,
-    ) -> (Vec<(u8, Value)>, bool) {
+    /// that one list leaves out holding the base of its side. One unit per key.
+    fn join_listed(&self, other: &State, keys: &Keys, base: Base, arena: &mut Arena<'_>) -> Listed {
         let (mut a, mut b) = (self.slots.iter().peekable(), other.slots.iter().peekable());
         let mut joined = Vec::with_capacity(self.slots.len() + other.slots.len());
-        let mut rose = false;
+        let (mut rose, mut kept, mut locals) = (false, 0, 0);
         loop {
             let at = match (a.peek(), b.peek()) {
                 (None, None) => break,
@@ -410,34 +416,48 @@ impl State {
                 .map_or(other.base.absent(key), |&(_, value)| value);
             let value = domain::join(mine, theirs, arena);
             rose |= value != mine;
+            kept += usize::from(value != base.absent(key));
+            locals += usize::from(key < 0);
             joined.push((at, value));
         }
-        (joined, rose)
+        Listed {
+            joined,
+            rose,
+            kept,
+            locals,
+        }
     }
 
-    /// Puts the state in the form that [`State::normalize`] gives when the base of that
-    /// form is the one it has, by dropping the listed keys that hold what the base gives,
-    /// and tells whether it did. At most `2 * list + 4` units.
-    fn reform_listed(&mut self, keys: &Keys) -> bool {
-        if form_base(&self.slots, self.base, keys) != self.base {
-            return false;
-        }
-        spend(self.slots.len() as u64);
-        let base = self.base;
-        if self
-            .slots
-            .iter()
-            .any(|&(at, value)| value == base.absent(keys[usize::from(at)]))
-        {
-            let list: Vec<(u8, Value)> = self
-                .slots
-                .iter()
-                .copied()
-                .filter(|&(at, value)| value != base.absent(keys[usize::from(at)]))
-                .collect();
-            self.slots = Slots::from_list(list);
-        }
-        true
+    /// Copies `other` into `self`. When the base of the form of `other` is the one it has,
+    /// the copy is in that form, without the listed keys that hold what the base gives, and
+    /// `true`. Otherwise the copy is as it is, and `false`. At most `GPRS + 3 * list + 4`
+    /// units.
+    fn copy_listed(&mut self, other: &State, keys: &Keys) -> bool {
+        let base = other.base;
+        let differs = |&(at, value): &(u8, Value)| value != base.absent(keys[usize::from(at)]);
+        let in_form = form_base(&other.slots, base, keys) == base;
+        let kept = if in_form {
+            spend(other.slots.len() as u64);
+            other.slots.iter().filter(|entry| differs(entry)).count()
+        } else {
+            other.slots.len()
+        };
+        spend(GPRS as u64);
+        let slots = if kept == other.slots.len() {
+            spend(other.slots.len() as u64);
+            other.slots.clone()
+        } else {
+            Slots::exact(kept, other.slots.iter().copied(), differs)
+        };
+        *self = State {
+            regs: other.regs,
+            slots,
+            base,
+            escaped: other.escaped,
+            memory: other.memory,
+            needs_return: other.needs_return,
+        };
+        in_form
     }
 
     /// Applies [`domain::alpha`] to every register and position.
@@ -449,10 +469,23 @@ impl State {
             spend(1);
             *value = domain::alpha(*value);
         }
-        let slots = std::mem::take(&mut self.slots);
-        for &(at, value) in slots.iter() {
+        // The values change in place, and the list is built again, once and with its exact
+        // capacity, only when a position now holds what the base gives or the list has room
+        // left by the positions a transfer dropped.
+        let base = self.base;
+        let differs = |&(at, value): &(u8, Value)| value != base.absent(keys[usize::from(at)]);
+        let Some(list) = self.slots.0.as_deref_mut() else {
+            return;
+        };
+        let mut kept = 0;
+        for entry in list.iter_mut() {
             spend(1);
-            self.set_slot(usize::from(at), domain::alpha(value), keys);
+            entry.1 = domain::alpha(entry.1);
+            kept += usize::from(differs(entry));
+        }
+        if kept != list.len() || list.capacity() != list.len() {
+            let slots = std::mem::take(&mut self.slots);
+            self.slots = Slots::exact(kept, slots.iter().copied(), differs);
         }
     }
 
@@ -540,6 +573,15 @@ pub(crate) struct Base {
     args: HypothesisSet,
 }
 
+/// What [`State::join_listed`] gives. The joined keys, whether one of them rose, how many
+/// differ from what the joined base gives and how many are locals.
+struct Listed {
+    joined: Vec<(u8, Value)>,
+    rose: bool,
+    kept: usize,
+    locals: usize,
+}
+
 impl Base {
     pub(crate) const INITIAL: Base = Base {
         forgotten: false,
@@ -549,8 +591,9 @@ impl Base {
 
     /// The base whose value at every key is the join of what the two bases give there, if
     /// it is a base. Locals are `TopF` on both sides. Incoming arguments give their entry
-    /// value or `TopF`, so the join at the first of them stands for all of them, and a join
-    /// that no base gives leaves `None`. Two units.
+    /// value or `TopF`, so the join at any of them stands for all of them. The last key is
+    /// the one read, so no key is searched, and a join that no base gives leaves `None`. Two
+    /// units.
     fn join(self, other: Base, keys: &Keys, arena: &mut Arena<'_>) -> Option<Base> {
         spend(2);
         if self == other {
@@ -561,7 +604,7 @@ impl Base {
             locals: self.locals.union(other.locals),
             args: self.args.union(other.args),
         };
-        if let Some(&key) = keys.iter().find(|&&key| key >= 0) {
+        if let Some(&key) = keys.last().filter(|&&key| key >= 0) {
             let value = domain::join(self.absent(key), other.absent(key), arena);
             if value != base.absent(key) {
                 return None;
@@ -577,18 +620,26 @@ impl Base {
     }
 
     /// Whether a key that `listed` leaves out changes from what `self` gives to what `other`
-    /// gives. Two units.
-    fn rises_to(self, other: Base, listed: &[(u8, Value)], keys: &Keys) -> bool {
+    /// gives, `locals` being the number of listed locals. The listed keys are distinct and in
+    /// order, so a side is all listed when its listed keys run from its first key to its last
+    /// one, which the keys next to them tell. Two units.
+    fn rises_to(self, other: Base, listed: &[(u8, Value)], locals: usize, keys: &Keys) -> bool {
         spend(2);
         if self == other {
             return false;
         }
-        let split = keys.partition_point(|&key| key < 0);
-        let locals = listed.partition_point(|&(at, _)| usize::from(at) < split);
-        let args = listed.len() - locals;
-        (locals < split && self.locals != other.locals)
-            || (args < keys.len() - split
-                && (self.forgotten, self.args) != (other.forgotten, other.args))
+        let is_local = |index: usize| keys.get(index).is_some_and(|&key| key < 0);
+        let all_locals = locals == 0 && !has_locals(keys)
+            || locals > 0 && usize::from(listed[locals - 1].0) == locals - 1 && !is_local(locals);
+        let all_args = match listed.get(locals) {
+            None => !has_args(keys),
+            Some(&(first, _)) => {
+                let first = usize::from(first);
+                (first == 0 || is_local(first - 1)) && listed.len() - locals == keys.len() - first
+            }
+        };
+        (!all_locals && self.locals != other.locals)
+            || (!all_args && (self.forgotten, self.args) != (other.forgotten, other.args))
     }
 
     fn absent(self, key: i32) -> Value {
@@ -604,35 +655,63 @@ impl Base {
 
 /// The base that [`State::set_slots`] gives for the values that `list` and `base` hold, the
 /// keys that `list` leaves out holding what `base` gives. Each side stops at its first key
-/// that a base can give, and one that the list leaves out is one, so the work is at most one
-/// unit per entry of the list and four more.
+/// that a base can give, and one that the list leaves out is one, so the walk visits each
+/// entry of the list at most once and each side one key more. At most one unit per entry of
+/// the list and four more.
 fn form_base(list: &[(u8, Value)], base: Base, keys: &Keys) -> Base {
     spend(2);
-    let split = keys.partition_point(|&key| key < 0);
-    let middle = list.partition_point(|&(at, _)| usize::from(at) < split);
-    let value_at = |listed: &mut std::iter::Peekable<std::slice::Iter<'_, (u8, Value)>>,
-                    index: usize| {
-        listed
-            .next_if(|&&(at, _)| usize::from(at) == index)
-            .map_or(base.absent(keys[index]), |&(_, value)| value)
-    };
+    let mut listed = list.iter().peekable();
     let mut form = Base::INITIAL;
-    let mut locals = list[..middle].iter().peekable();
-    for index in 0..split {
-        spend(1);
-        let value = value_at(&mut locals, index);
-        if value.kind() == Kind::TopF {
-            form.locals = value.hypotheses();
-            break;
+    if has_locals(keys) {
+        let mut index = 0;
+        loop {
+            spend(1);
+            let value = listed
+                .next_if(|&&(at, _)| usize::from(at) == index)
+                .map_or(base.absent(keys[index]), |&(_, value)| value);
+            if value.kind() == Kind::TopF {
+                form.locals = value.hypotheses();
+                break;
+            }
+            index += 1;
+            if index == keys.len() || keys[index] >= 0 {
+                break;
+            }
         }
     }
-    let mut args = list[middle..].iter().peekable();
-    for (index, &key) in keys.iter().enumerate().skip(split) {
+    if !has_args(keys) {
+        return form;
+    }
+    while listed
+        .next_if(|&&(at, _)| keys[usize::from(at)] < 0)
+        .is_some()
+    {
         spend(1);
-        let value = value_at(&mut args, index);
-        if value.kind() == Kind::TopF || value == entry_arg(key, value.hypotheses()) {
+    }
+    // The first incoming argument is listed when the first listed one starts the keys or
+    // follows a local. Otherwise it holds what `base` gives, which a base gives, the same at
+    // every incoming argument.
+    let mut index = match listed.peek() {
+        Some(&&(at, _)) if at == 0 || keys[usize::from(at) - 1] < 0 => usize::from(at),
+        _ => {
+            spend(1);
+            form.forgotten = base.forgotten;
+            form.args = base.args;
+            return form;
+        }
+    };
+    loop {
+        spend(1);
+        let value = listed
+            .next_if(|&&(at, _)| usize::from(at) == index)
+            .map_or(base.absent(keys[index]), |&(_, value)| value);
+        if value.kind() == Kind::TopF || value == entry_arg(keys[index], value.hypotheses()) {
             form.forgotten = value.kind() == Kind::TopF;
             form.args = value.hypotheses();
+            break;
+        }
+        index += 1;
+        if index == keys.len() {
             break;
         }
     }
@@ -662,13 +741,20 @@ pub(crate) struct Slots(Option<Box<Vec<(u8, Value)>>>);
 impl Slots {
     pub(crate) const EMPTY: Slots = Slots(None);
 
-    /// A list in the order of the keys, with exact capacity, since the bytes of the
-    /// positions count toward the memory ceiling of the flow.
-    fn from_list(mut list: Vec<(u8, Value)>) -> Slots {
-        if list.is_empty() {
+    /// The `kept` entries of `entries` that `keep` accepts, in their order, allocated once
+    /// with exact capacity, since the bytes of the positions count toward the memory ceiling
+    /// of the flow. One unit per entry read, none when `kept` is zero.
+    fn exact(
+        kept: usize,
+        entries: impl Iterator<Item = (u8, Value)>,
+        keep: impl Fn(&(u8, Value)) -> bool,
+    ) -> Slots {
+        if kept == 0 {
             return Slots::EMPTY;
         }
-        list.shrink_to_fit();
+        let mut list = Vec::with_capacity(kept);
+        list.extend(entries.inspect(|_| spend(1)).filter(keep));
+        debug_assert_eq!(list.len(), kept);
         Slots(Some(Box::new(list)))
     }
 
@@ -759,6 +845,30 @@ impl State {
 
 #[cfg(test)]
 impl State {
+    /// `α` by setting each position again into an empty list, against which the tests
+    /// compare [`State::abstract_loop`].
+    pub(crate) fn alpha_reference(&mut self, keys: &Keys) {
+        if !self.reached() {
+            return;
+        }
+        for value in &mut self.regs {
+            *value = domain::alpha(*value);
+        }
+        let slots = std::mem::take(&mut self.slots);
+        for &(at, value) in slots.iter() {
+            self.set_slot(usize::from(at), domain::alpha(value), keys);
+        }
+    }
+
+    /// Whether the list holds no room beyond its positions, so that its bytes are those of
+    /// its positions.
+    pub(crate) fn slots_are_exact(&self) -> bool {
+        self.slots
+            .0
+            .as_ref()
+            .is_none_or(|list| !list.is_empty() && list.capacity() == list.len())
+    }
+
     /// [`State::leq`] in the arena of the tests.
     pub(crate) fn leq_test(&self, other: &State, keys: &Keys) -> bool {
         domain::with_test_sets(|sets| self.leq(other, keys, sets))
