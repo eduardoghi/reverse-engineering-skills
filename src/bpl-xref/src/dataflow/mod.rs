@@ -1148,12 +1148,12 @@ pub fn audit(
 
 /// Work of one successor in the audit, charged before it runs. The copy of the entry and the
 /// comparison with it visit each register and key once, the join at most what
-/// [`State::join_work`] charges with both lists full, and `α` what [`State::alpha_work`]
-/// charges with every key listed.
+/// [`State::join_paid`] charges with both lists full on its longest path, and `α` what
+/// [`State::alpha_work`] charges with every key listed.
 fn audit_join_work(keys: usize) -> u64 {
     let keys = keys as u64;
     let copies = 2 * (GPRS as u64 + keys);
-    let join = GPRS as u64 + 2 * keys + 5 * keys + 1;
+    let join = GPRS as u64 + 2 * keys + (3 * 2 * keys + 4) + (3 * keys + 1);
     let alpha = GPRS as u64 + keys;
     copies + join + alpha
 }

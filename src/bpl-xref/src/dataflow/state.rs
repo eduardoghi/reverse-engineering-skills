@@ -240,46 +240,61 @@ impl State {
         }
     }
 
-    /// Work of [`State::join_from`] of `other` into `self`, charged before it runs and never
-    /// below what it does, one unit per value it visits and none when `other` is unreached.
-    /// A join compares the registers and the two lists of positions. When the lists or the
-    /// bases differ it reads, joins and compares every key and gives them their form
-    /// ([`State::set_slots`], at most `2 * keys + 1`). A join into an unreached state copies
-    /// `other` and puts it in its form (`3 * keys + 1`).
-    pub(crate) fn join_work(&self, other: &State, keys: &Keys) -> u64 {
-        if !other.reached() {
-            return 0;
-        }
-        let lists = (self.slots.len() + other.slots.len()) as u64;
-        let keys = keys.len() as u64;
-        let positions = if !self.reached() {
-            3 * keys + 1
-        } else if self.slots != other.slots || self.base != other.base {
-            5 * keys + 1
-        } else {
-            0
-        };
-        GPRS as u64 + lists + positions
-    }
-
     /// Work of [`State::abstract_loop`], charged before it runs, one unit per register and
     /// per listed position.
     pub(crate) fn alpha_work(&self) -> u64 {
         GPRS as u64 + self.slots.len() as u64
     }
 
-    /// Joins `other` into `self`, and tells whether `self` changed.
+    /// Joins `other` into `self`, and tells whether `self` changed, with no quota.
     pub(crate) fn join_from(&mut self, other: &State, keys: &Keys, arena: &mut Arena<'_>) -> bool {
+        match self.join_paid(other, keys, arena, &mut |_| Ok::<(), ()>(())) {
+            Ok(changed) => changed,
+            Err(()) => unreachable!("a join without a quota is never refused"),
+        }
+    }
+
+    /// Joins `other` into `self`, and tells whether `self` changed. `pay` receives the work
+    /// of each step before it runs, one unit per value it may visit, so the charge is never
+    /// below the work. A refused step stops the join with `self` partly joined, which only
+    /// an analysis that stops with it sees.
+    ///
+    /// The positions follow one of three paths, and each gives the state that joining every
+    /// key and putting the result in its form ([`State::set_slots`]) gives.
+    /// - Into an unreached state, `other` is copied, and put in its form only when its list
+    ///   and base are not already that form ([`State::in_form`], at most `2 * list + 4`).
+    /// - With the same base on both sides, a key that neither list holds has the same value
+    ///   on both sides and keeps it, since the join is idempotent. Only the listed keys are
+    ///   joined, in the order of the keys, so the sets are interned in the same order. When
+    ///   the base of the result is the same, the joined keys that differ from it are the list
+    ///   (`3 * lists + 4`). Otherwise every key is listed again from the joined values
+    ///   (`3 * keys + 1` more).
+    /// - With different bases, every key is joined (`5 * keys + 1`).
+    pub(crate) fn join_paid<E>(
+        &mut self,
+        other: &State,
+        keys: &Keys,
+        arena: &mut Arena<'_>,
+        pay: &mut impl FnMut(u64) -> Result<(), E>,
+    ) -> Result<bool, E> {
         if !other.reached() {
-            return false;
+            return Ok(false);
         }
+        let mine = self.slots.len() as u64;
+        let theirs = other.slots.len() as u64;
+        let all = keys.len() as u64;
         if !self.reached() {
-            spend((GPRS + other.slots.len()) as u64);
+            pay(GPRS as u64 + 3 * theirs + 4)?;
+            spend(GPRS as u64 + theirs);
             *self = other.clone();
-            self.normalize(keys);
-            return true;
+            if !self.in_form(keys) {
+                pay(3 * all + 1)?;
+                self.normalize(keys);
+            }
+            return Ok(true);
         }
-        spend((GPRS + self.slots.len() + other.slots.len()) as u64);
+        pay(GPRS as u64 + mine + theirs)?;
+        spend(GPRS as u64 + mine + theirs);
         let mut changed = false;
         if self.needs_return && !other.needs_return {
             self.needs_return = false;
@@ -301,24 +316,102 @@ impl State {
                 changed = true;
             }
         }
-        if self.slots != other.slots || self.base != other.base {
-            // The base of a side may change while every position keeps its
-            // value, so the change is read from the values.
-            spend(3 * keys.len() as u64);
-            let before: Vec<Value> = (0..keys.len())
-                .map(|index| self.slot(index, keys))
-                .collect();
-            let joined: Vec<Value> = before
-                .iter()
-                .enumerate()
-                .map(|(index, &mine)| domain::join(mine, other.slot(index, keys), arena))
-                .collect();
-            if joined != before {
-                changed = true;
-                self.set_slots(&joined, keys);
-            }
+        if self.slots == other.slots && self.base == other.base {
+            return Ok(changed);
         }
-        changed
+        if self.base == other.base {
+            pay(3 * (mine + theirs) + 4)?;
+            let (joined, rose) = self.join_listed(other, keys, arena);
+            if !rose {
+                return Ok(changed);
+            }
+            let base = form_base(&joined, self.base, keys);
+            if base == self.base {
+                spend(joined.len() as u64);
+                let list: Vec<(u8, Value)> = joined
+                    .into_iter()
+                    .filter(|&(at, value)| value != base.absent(keys[usize::from(at)]))
+                    .collect();
+                self.slots = Slots::from_list(list);
+                return Ok(true);
+            }
+            pay(3 * all + 1)?;
+            spend(all);
+            let mut at = joined.iter().peekable();
+            let values: Vec<Value> = (0..keys.len())
+                .map(
+                    |index| match at.next_if(|&&(key, _)| usize::from(key) == index) {
+                        Some(&(_, value)) => value,
+                        None => self.base.absent(keys[index]),
+                    },
+                )
+                .collect();
+            self.set_slots(&values, keys);
+            return Ok(true);
+        }
+        pay(5 * all + 1)?;
+        // The base of a side may change while every position keeps its
+        // value, so the change is read from the values.
+        spend(3 * all);
+        let before: Vec<Value> = (0..keys.len())
+            .map(|index| self.slot(index, keys))
+            .collect();
+        let joined: Vec<Value> = before
+            .iter()
+            .enumerate()
+            .map(|(index, &mine)| domain::join(mine, other.slot(index, keys), arena))
+            .collect();
+        if joined != before {
+            changed = true;
+            self.set_slots(&joined, keys);
+        }
+        Ok(changed)
+    }
+
+    /// The joined values of the keys that either list holds, in the order of the keys, with
+    /// both sides on the same base, and whether one of them rose. One unit per key.
+    fn join_listed(
+        &self,
+        other: &State,
+        keys: &Keys,
+        arena: &mut Arena<'_>,
+    ) -> (Vec<(u8, Value)>, bool) {
+        let (mut a, mut b) = (self.slots.iter().peekable(), other.slots.iter().peekable());
+        let mut joined = Vec::with_capacity(self.slots.len() + other.slots.len());
+        let mut rose = false;
+        loop {
+            let at = match (a.peek(), b.peek()) {
+                (None, None) => break,
+                (Some(&&(x, _)), None) => x,
+                (None, Some(&&(y, _))) => y,
+                (Some(&&(x, _)), Some(&&(y, _))) => x.min(y),
+            };
+            spend(1);
+            // a key that one list leaves out holds the base, the same on both sides
+            let absent = self.base.absent(keys[usize::from(at)]);
+            let mine = a
+                .next_if(|&&(key, _)| key == at)
+                .map_or(absent, |&(_, value)| value);
+            let theirs = b
+                .next_if(|&&(key, _)| key == at)
+                .map_or(absent, |&(_, value)| value);
+            let value = domain::join(mine, theirs, arena);
+            rose |= value != mine;
+            joined.push((at, value));
+        }
+        (joined, rose)
+    }
+
+    /// Whether the list and the base are already the form that [`State::set_slots`] gives
+    /// for the values they hold. At most `2 * list + 4` units.
+    fn in_form(&self, keys: &Keys) -> bool {
+        if form_base(&self.slots, self.base, keys) != self.base {
+            return false;
+        }
+        spend(self.slots.len() as u64);
+        self.slots
+            .iter()
+            .all(|&(at, value)| value != self.base.absent(keys[usize::from(at)]))
     }
 
     /// Applies [`domain::alpha`] to every register and position.
@@ -439,6 +532,43 @@ impl Base {
     }
 }
 
+/// The base that [`State::set_slots`] gives for the values that `list` and `base` hold, the
+/// keys that `list` leaves out holding what `base` gives. Each side stops at its first key
+/// that a base can give, and one that the list leaves out is one, so the work is at most one
+/// unit per entry of the list and four more.
+fn form_base(list: &[(u8, Value)], base: Base, keys: &Keys) -> Base {
+    spend(2);
+    let split = keys.partition_point(|&key| key < 0);
+    let middle = list.partition_point(|&(at, _)| usize::from(at) < split);
+    let value_at = |listed: &mut std::iter::Peekable<std::slice::Iter<'_, (u8, Value)>>,
+                    index: usize| {
+        listed
+            .next_if(|&&(at, _)| usize::from(at) == index)
+            .map_or(base.absent(keys[index]), |&(_, value)| value)
+    };
+    let mut form = Base::INITIAL;
+    let mut locals = list[..middle].iter().peekable();
+    for index in 0..split {
+        spend(1);
+        let value = value_at(&mut locals, index);
+        if value.kind() == Kind::TopF {
+            form.locals = value.hypotheses();
+            break;
+        }
+    }
+    let mut args = list[middle..].iter().peekable();
+    for (index, &key) in keys.iter().enumerate().skip(split) {
+        spend(1);
+        let value = value_at(&mut args, index);
+        if value.kind() == Kind::TopF || value == entry_arg(key, value.hypotheses()) {
+            form.forgotten = value.kind() == Kind::TopF;
+            form.args = value.hypotheses();
+            break;
+        }
+    }
+    form
+}
+
 fn entry_arg(offset: i32, hypotheses: HypothesisSet) -> Value {
     Value::new(Kind::Arg { offset, delta: 0 }, hypotheses)
 }
@@ -461,6 +591,16 @@ pub(crate) struct Slots(Option<Box<Vec<(u8, Value)>>>);
 
 impl Slots {
     pub(crate) const EMPTY: Slots = Slots(None);
+
+    /// A list in the order of the keys, with exact capacity, since the bytes of the
+    /// positions count toward the memory ceiling of the flow.
+    fn from_list(mut list: Vec<(u8, Value)>) -> Slots {
+        if list.is_empty() {
+            return Slots::EMPTY;
+        }
+        list.shrink_to_fit();
+        Slots(Some(Box::new(list)))
+    }
 
     fn list(&mut self) -> &mut Vec<(u8, Value)> {
         self.0.get_or_insert_with(Box::default)
@@ -487,6 +627,63 @@ impl std::ops::Deref for Slots {
 
     fn deref(&self) -> &Self::Target {
         self.0.as_deref().map_or(&[], Vec::as_slice)
+    }
+}
+
+#[cfg(test)]
+impl State {
+    /// The join that reads and joins every key and puts the result in its form, against
+    /// which the tests compare [`State::join_paid`].
+    pub(crate) fn join_reference(
+        &mut self,
+        other: &State,
+        keys: &Keys,
+        arena: &mut Arena<'_>,
+    ) -> bool {
+        if !other.reached() {
+            return false;
+        }
+        if !self.reached() {
+            *self = other.clone();
+            self.normalize(keys);
+            return true;
+        }
+        let mut changed = false;
+        if self.needs_return && !other.needs_return {
+            self.needs_return = false;
+            changed = true;
+        }
+        if other.escaped && !self.escaped {
+            self.escaped = true;
+            changed = true;
+        }
+        let memory = self.memory.union(other.memory);
+        if memory != self.memory {
+            self.memory = memory;
+            changed = true;
+        }
+        for (mine, theirs) in self.regs.iter_mut().zip(other.regs.iter()) {
+            let joined = domain::join(*mine, *theirs, arena);
+            if joined != *mine {
+                *mine = joined;
+                changed = true;
+            }
+        }
+        if self.slots != other.slots || self.base != other.base {
+            let before: Vec<Value> = (0..keys.len())
+                .map(|index| self.slot(index, keys))
+                .collect();
+            let joined: Vec<Value> = before
+                .iter()
+                .enumerate()
+                .map(|(index, &mine)| domain::join(mine, other.slot(index, keys), arena))
+                .collect();
+            if joined != before {
+                changed = true;
+                self.set_slots(&joined, keys);
+            }
+        }
+        changed
     }
 }
 

@@ -541,9 +541,71 @@ fn a_frame_address_pushed_as_an_argument_reaches_the_callee() {
     }
 }
 
-/// The work charged before a join and before `α` is never below the work
-/// they do, counted apart, and exceeds it only by what the two searches of
-/// the form may skip.
+/// A pair of states for the joins. Half of the pairs share the base of `a`
+/// with some positions changed, written as the transfers write them, so the
+/// paths over the lists run; the others are two random states, often of
+/// different bases. Some sides are unreached or equal.
+fn join_pair(random: &mut u64, round: usize) -> (State, State) {
+    let a = match round % 8 {
+        0 => State::UNREACHED,
+        _ => positioned(random),
+    };
+    let b = match round % 16 {
+        1 => State::UNREACHED,
+        2 => a.clone(),
+        3 | 5 | 7 | 9 | 11 | 13 if a.reached() => {
+            let mut b = a.clone();
+            for index in 0..KEYS.len() {
+                if xorshift(random).is_multiple_of(3) {
+                    let value = sample::value(random);
+                    if !value.is_bot() {
+                        b.set_slot(index, value, &KEYS);
+                    }
+                }
+            }
+            if xorshift(random).is_multiple_of(4) {
+                b.regs[usize::from(EAX)] = Value::entry(ESP, -8);
+                b.escaped = true;
+            }
+            b
+        }
+        _ => positioned(random),
+    };
+    (a, b)
+}
+
+/// The join over the lists gives the state, the change and the sets that
+/// joining every key gives, on pairs with `Origin`, sets, `TopF`, escapes
+/// and hypotheses, and so does `α` after it.
+#[test]
+fn the_join_over_the_lists_equals_the_join_of_every_key() {
+    let mut random = 0x0dd5_eed5;
+    let mut sparse = 0;
+    for round in 0..20_000 {
+        let (a, b) = join_pair(&mut random, round);
+        sparse += usize::from(a.reached() && b.reached() && a.base == b.base && a.slots != b.slots);
+        let (mut fast, mut slow) = (a.clone(), a.clone());
+        let (changed, reference, sets) = domain::with_test_sets(|sets| {
+            let before = sets.len();
+            let reference = slow.join_reference(&b, &KEYS, &mut domain::Arena::Building(sets));
+            let interned = sets.len() - before;
+            let changed = fast.join_from(&b, &KEYS, &mut domain::Arena::Building(sets));
+            assert_eq!(sets.len() - before, interned, "the same sets");
+            (changed, reference, interned)
+        });
+        let _ = sets;
+        assert_eq!(fast, slow, "{a:?}\n{b:?}");
+        assert_eq!(changed, reference, "{a:?}\n{b:?}");
+        fast.abstract_loop(&KEYS);
+        slow.abstract_loop(&KEYS);
+        assert_eq!(fast, slow);
+    }
+    assert!(sparse > 3000, "{sparse}");
+}
+
+/// The work paid before each step of a join and before `α` is never below
+/// the work they do, counted apart, and exceeds it only by what the searches
+/// of the form may skip and by the keys that both lists hold.
 #[test]
 fn a_join_and_alpha_are_charged_at_least_the_work_they_do() {
     use super::super::state::SPENT;
@@ -554,24 +616,28 @@ fn a_join_and_alpha_are_charged_at_least_the_work_they_do() {
     };
     let keys = KEYS.len() as u64;
     let mut random = 0x5eed_0fa1;
-    for round in 0..4000 {
-        let mut a = match round % 8 {
-            0 => State::UNREACHED,
-            _ => positioned(&mut random),
-        };
-        let b = match round % 16 {
-            1 => State::UNREACHED,
-            2 => a.clone(),
-            _ => positioned(&mut random),
-        };
-        let charged = a.join_work(&b, &KEYS);
+    for round in 0..8000 {
+        let (mut a, b) = join_pair(&mut random, round);
+        let lists = (a.slots.len() + b.slots.len()) as u64;
+        let mut charged = 0;
         let done = spent(&mut || {
             domain::with_test_sets(|sets| {
-                a.join_from(&b, &KEYS, &mut domain::Arena::Building(sets));
+                a.join_paid(
+                    &b,
+                    &KEYS,
+                    &mut domain::Arena::Building(sets),
+                    &mut |units| {
+                        // the counter only counts the steps already paid for
+                        assert!(SPENT.with(|spent| spent.get()) <= charged);
+                        charged += units;
+                        Ok::<(), ()>(())
+                    },
+                )
+                .unwrap();
             })
         });
         assert!(done <= charged, "{done} > {charged}\n{a:?}\n{b:?}");
-        assert!(charged - done <= keys, "{done} {charged}");
+        assert!(charged - done <= keys + 2 * lists + 4, "{done} {charged}");
         let charged = a.alpha_work();
         let done = spent(&mut || a.abstract_loop(&KEYS));
         assert!(done <= charged, "{done} > {charged}");
