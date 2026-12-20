@@ -580,10 +580,12 @@ fn join_pair(random: &mut u64, round: usize) -> (State, State) {
 #[test]
 fn the_join_over_the_lists_equals_the_join_of_every_key() {
     let mut random = 0x0dd5_eed5;
-    let mut sparse = 0;
+    let (mut sparse, mut apart) = (0, 0);
     for round in 0..20_000 {
         let (a, b) = join_pair(&mut random, round);
-        sparse += usize::from(a.reached() && b.reached() && a.base == b.base && a.slots != b.slots);
+        let both = a.reached() && b.reached();
+        sparse += usize::from(both && a.base == b.base && a.slots != b.slots);
+        apart += usize::from(both && a.base != b.base);
         let (mut fast, mut slow) = (a.clone(), a.clone());
         let (changed, reference, sets) = domain::with_test_sets(|sets| {
             let before = sets.len();
@@ -600,7 +602,55 @@ fn the_join_over_the_lists_equals_the_join_of_every_key() {
         slow.abstract_loop(&KEYS);
         assert_eq!(fast, slow);
     }
-    assert!(sparse > 3000, "{sparse}");
+    assert!(sparse > 3000 && apart > 3000, "{sparse} {apart}");
+}
+
+/// The join over the lists on chosen pairs. Bases that differ only in the
+/// hypotheses of the keys that no list holds, on one side or both, an
+/// incoming argument forgotten on one side, and a copy into an unreached
+/// state whose list holds a key equal to what its base gives.
+#[test]
+fn the_join_over_the_lists_follows_the_keys_no_list_holds() {
+    let hyp = |bits: u8| HypothesisSet::from_bits(bits);
+    let forgotten = |locals: u8, args: u8| {
+        let mut state = State::entry();
+        state.forget(&KEYS, hyp(locals), hyp(args));
+        state
+    };
+    let mut cases = vec![
+        (forgotten(1, 0), forgotten(2, 0)),
+        (forgotten(0, 1), forgotten(0, 2)),
+        (forgotten(1, 1), forgotten(1, 1)),
+        (State::entry(), forgotten(0, 4)),
+        (forgotten(0, 4), State::entry()),
+    ];
+    // every local listed, so the change of the base of the locals reaches no key
+    let mut listed = forgotten(1, 0);
+    let mut other = forgotten(2, 0);
+    for index in 0..4 {
+        listed.set_slot(index, Value::constant(index as u32), &KEYS);
+        other.set_slot(index, Value::constant(index as u32), &KEYS);
+    }
+    cases.push((listed, other));
+    let mut one = forgotten(1, 0);
+    one.set_slot(2, Value::constant(7), &KEYS);
+    cases.push((one.clone(), forgotten(2, 0)));
+    cases.push((forgotten(2, 0), one));
+    // a listed key that holds what the base gives once the base is another one
+    let mut stale = forgotten(1, 0);
+    stale.set_slot(0, Value::top_f(hyp(2)), &KEYS);
+    stale.base = forgotten(2, 0).base;
+    cases.push((State::UNREACHED, stale));
+    for (a, b) in cases {
+        let (mut fast, mut slow) = (a.clone(), a.clone());
+        let (changed, reference) = domain::with_test_sets(|sets| {
+            let reference = slow.join_reference(&b, &KEYS, &mut domain::Arena::Building(sets));
+            let changed = fast.join_from(&b, &KEYS, &mut domain::Arena::Building(sets));
+            (changed, reference)
+        });
+        assert_eq!(fast, slow, "{a:?}\n{b:?}");
+        assert_eq!(changed, reference, "{a:?}\n{b:?}");
+    }
 }
 
 /// The work paid before each step of a join and before `α` is never below
@@ -637,7 +687,7 @@ fn a_join_and_alpha_are_charged_at_least_the_work_they_do() {
             })
         });
         assert!(done <= charged, "{done} > {charged}\n{a:?}\n{b:?}");
-        assert!(charged - done <= keys + 2 * lists + 4, "{done} {charged}");
+        assert!(charged - done <= keys + 3 * lists + 4, "{done} {charged}");
         let charged = a.alpha_work();
         let done = spent(&mut || a.abstract_loop(&KEYS));
         assert!(done <= charged, "{done} > {charged}");

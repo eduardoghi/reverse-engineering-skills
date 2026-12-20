@@ -259,17 +259,20 @@ impl State {
     /// below the work. A refused step stops the join with `self` partly joined, which only
     /// an analysis that stops with it sees.
     ///
-    /// The positions follow one of three paths, and each gives the state that joining every
-    /// key and putting the result in its form ([`State::set_slots`]) gives.
-    /// - Into an unreached state, `other` is copied, and put in its form only when its list
-    ///   and base are not already that form ([`State::in_form`], at most `2 * list + 4`).
-    /// - With the same base on both sides, a key that neither list holds has the same value
-    ///   on both sides and keeps it, since the join is idempotent. Only the listed keys are
-    ///   joined, in the order of the keys, so the sets are interned in the same order. When
-    ///   the base of the result is the same, the joined keys that differ from it are the list
-    ///   (`3 * lists + 4`). Otherwise every key is listed again from the joined values
+    /// The positions follow these paths, and each gives the state that joining every key and
+    /// putting the result in its form ([`State::set_slots`]) gives.
+    /// - Into an unreached state, `other` is copied. When the base of its form is the one it
+    ///   has, the form only drops the listed keys that hold what the base gives
+    ///   ([`State::reform_listed`], at most `2 * list + 4`), otherwise every key is read again
     ///   (`3 * keys + 1` more).
-    /// - With different bases, every key is joined (`5 * keys + 1`).
+    /// - A key that neither list holds has on each side the value of its base, locals `TopF`
+    ///   and incoming arguments their entry value or `TopF`, so their join is the value of the
+    ///   joined base at that key ([`Base::join`], 2 units). Only the listed keys are joined,
+    ///   in the order of the keys, so the sets are interned in the same order. When the base
+    ///   of the form of the result is the joined base, the joined keys that differ from it are
+    ///   the list (`3 * lists + 6`). Otherwise every key is listed again from the joined values
+    ///   (`3 * keys + 1` more).
+    /// - When the join of the bases is no base, every key is joined (`5 * keys + 1`).
     pub(crate) fn join_paid<E>(
         &mut self,
         other: &State,
@@ -287,7 +290,7 @@ impl State {
             pay(GPRS as u64 + 3 * theirs + 4)?;
             spend(GPRS as u64 + theirs);
             *self = other.clone();
-            if !self.in_form(keys) {
+            if !self.reform_listed(keys) {
                 pay(3 * all + 1)?;
                 self.normalize(keys);
             }
@@ -319,40 +322,50 @@ impl State {
         if self.slots == other.slots && self.base == other.base {
             return Ok(changed);
         }
-        if self.base == other.base {
-            pay(3 * (mine + theirs) + 4)?;
-            let (joined, rose) = self.join_listed(other, keys, arena);
-            if !rose {
-                return Ok(changed);
-            }
-            let base = form_base(&joined, self.base, keys);
-            if base == self.base {
-                spend(joined.len() as u64);
-                let list: Vec<(u8, Value)> = joined
-                    .into_iter()
-                    .filter(|&(at, value)| value != base.absent(keys[usize::from(at)]))
-                    .collect();
-                self.slots = Slots::from_list(list);
-                return Ok(true);
-            }
-            pay(3 * all + 1)?;
-            spend(all);
-            let mut at = joined.iter().peekable();
-            let values: Vec<Value> = (0..keys.len())
-                .map(
-                    |index| match at.next_if(|&&(key, _)| usize::from(key) == index) {
-                        Some(&(_, value)) => value,
-                        None => self.base.absent(keys[index]),
-                    },
-                )
+        pay(2)?;
+        // A key that neither list holds has on each side the value of its base, and the
+        // join of the two is the value of the joined base, the same for every such key.
+        let Some(base) = self.base.join(other.base, keys, arena) else {
+            pay(5 * all + 1)?;
+            return Ok(self.join_every_key(other, keys, arena) || changed);
+        };
+        pay(3 * (mine + theirs) + 6)?;
+        let (joined, rose) = self.join_listed(other, keys, arena);
+        if !rose && !self.base.rises_to(base, &joined, keys) {
+            return Ok(changed);
+        }
+        let form = form_base(&joined, base, keys);
+        if form == base {
+            spend(joined.len() as u64);
+            let list: Vec<(u8, Value)> = joined
+                .into_iter()
+                .filter(|&(at, value)| value != base.absent(keys[usize::from(at)]))
                 .collect();
-            self.set_slots(&values, keys);
+            self.base = base;
+            self.slots = Slots::from_list(list);
             return Ok(true);
         }
-        pay(5 * all + 1)?;
+        pay(3 * all + 1)?;
+        spend(all);
+        let mut at = joined.iter().peekable();
+        let values: Vec<Value> = (0..keys.len())
+            .map(
+                |index| match at.next_if(|&&(key, _)| usize::from(key) == index) {
+                    Some(&(_, value)) => value,
+                    None => base.absent(keys[index]),
+                },
+            )
+            .collect();
+        self.set_slots(&values, keys);
+        Ok(true)
+    }
+
+    /// Joins every key of `other` into `self` and puts the result in its form, `5 * keys + 1`
+    /// units, and tells whether a position changed.
+    fn join_every_key(&mut self, other: &State, keys: &Keys, arena: &mut Arena<'_>) -> bool {
         // The base of a side may change while every position keeps its
         // value, so the change is read from the values.
-        spend(3 * all);
+        spend(3 * keys.len() as u64);
         let before: Vec<Value> = (0..keys.len())
             .map(|index| self.slot(index, keys))
             .collect();
@@ -361,15 +374,16 @@ impl State {
             .enumerate()
             .map(|(index, &mine)| domain::join(mine, other.slot(index, keys), arena))
             .collect();
-        if joined != before {
-            changed = true;
-            self.set_slots(&joined, keys);
+        if joined == before {
+            return false;
         }
-        Ok(changed)
+        self.set_slots(&joined, keys);
+        true
     }
 
-    /// The joined values of the keys that either list holds, in the order of the keys, with
-    /// both sides on the same base, and whether one of them rose. One unit per key.
+    /// The joined values of the keys that either list holds, in the order of the keys, a key
+    /// that one list leaves out holding the base of its side, and whether one of them rose.
+    /// One unit per key.
     fn join_listed(
         &self,
         other: &State,
@@ -387,14 +401,13 @@ impl State {
                 (Some(&&(x, _)), Some(&&(y, _))) => x.min(y),
             };
             spend(1);
-            // a key that one list leaves out holds the base, the same on both sides
-            let absent = self.base.absent(keys[usize::from(at)]);
+            let key = keys[usize::from(at)];
             let mine = a
-                .next_if(|&&(key, _)| key == at)
-                .map_or(absent, |&(_, value)| value);
+                .next_if(|&&(index, _)| index == at)
+                .map_or(self.base.absent(key), |&(_, value)| value);
             let theirs = b
-                .next_if(|&&(key, _)| key == at)
-                .map_or(absent, |&(_, value)| value);
+                .next_if(|&&(index, _)| index == at)
+                .map_or(other.base.absent(key), |&(_, value)| value);
             let value = domain::join(mine, theirs, arena);
             rose |= value != mine;
             joined.push((at, value));
@@ -402,16 +415,29 @@ impl State {
         (joined, rose)
     }
 
-    /// Whether the list and the base are already the form that [`State::set_slots`] gives
-    /// for the values they hold. At most `2 * list + 4` units.
-    fn in_form(&self, keys: &Keys) -> bool {
+    /// Puts the state in the form that [`State::normalize`] gives when the base of that
+    /// form is the one it has, by dropping the listed keys that hold what the base gives,
+    /// and tells whether it did. At most `2 * list + 4` units.
+    fn reform_listed(&mut self, keys: &Keys) -> bool {
         if form_base(&self.slots, self.base, keys) != self.base {
             return false;
         }
         spend(self.slots.len() as u64);
-        self.slots
+        let base = self.base;
+        if self
+            .slots
             .iter()
-            .all(|&(at, value)| value != self.base.absent(keys[usize::from(at)]))
+            .any(|&(at, value)| value == base.absent(keys[usize::from(at)]))
+        {
+            let list: Vec<(u8, Value)> = self
+                .slots
+                .iter()
+                .copied()
+                .filter(|&(at, value)| value != base.absent(keys[usize::from(at)]))
+                .collect();
+            self.slots = Slots::from_list(list);
+        }
+        true
     }
 
     /// Applies [`domain::alpha`] to every register and position.
@@ -520,6 +546,50 @@ impl Base {
         locals: HypothesisSet::EMPTY,
         args: HypothesisSet::EMPTY,
     };
+
+    /// The base whose value at every key is the join of what the two bases give there, if
+    /// it is a base. Locals are `TopF` on both sides. Incoming arguments give their entry
+    /// value or `TopF`, so the join at the first of them stands for all of them, and a join
+    /// that no base gives leaves `None`. Two units.
+    fn join(self, other: Base, keys: &Keys, arena: &mut Arena<'_>) -> Option<Base> {
+        spend(2);
+        if self == other {
+            return Some(self);
+        }
+        let mut base = Base {
+            forgotten: self.forgotten || other.forgotten,
+            locals: self.locals.union(other.locals),
+            args: self.args.union(other.args),
+        };
+        if let Some(&key) = keys.iter().find(|&&key| key >= 0) {
+            let value = domain::join(self.absent(key), other.absent(key), arena);
+            if value != base.absent(key) {
+                return None;
+            }
+        } else {
+            base.forgotten = false;
+            base.args = HypothesisSet::EMPTY;
+        }
+        if !has_locals(keys) {
+            base.locals = HypothesisSet::EMPTY;
+        }
+        Some(base)
+    }
+
+    /// Whether a key that `listed` leaves out changes from what `self` gives to what `other`
+    /// gives. Two units.
+    fn rises_to(self, other: Base, listed: &[(u8, Value)], keys: &Keys) -> bool {
+        spend(2);
+        if self == other {
+            return false;
+        }
+        let split = keys.partition_point(|&key| key < 0);
+        let locals = listed.partition_point(|&(at, _)| usize::from(at) < split);
+        let args = listed.len() - locals;
+        (locals < split && self.locals != other.locals)
+            || (args < keys.len() - split
+                && (self.forgotten, self.args) != (other.forgotten, other.args))
+    }
 
     fn absent(self, key: i32) -> Value {
         if key < 0 {

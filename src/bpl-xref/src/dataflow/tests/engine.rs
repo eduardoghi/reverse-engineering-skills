@@ -530,12 +530,12 @@ fn the_work_charged_is_the_work_done() {
                 let phases = metrics.phases;
                 // A visit costs 8 per operation, a join of a reached state one
                 // per register and per position of its two lists and at most
-                // 9 per key and 5 more, and `α` after it one per register and
+                // 9 per key and 9 more, and `α` after it one per register and
                 // listed position.
                 for (counts, keys) in [(phases.first, 0), (metrics.counts, u64::from(phases.keys))]
                 {
                     let joins = counts.work - 8 * counts.steps;
-                    let most = (8 + 11 * keys + 5) + (8 + keys);
+                    let most = (8 + 11 * keys + 9) + (8 + keys);
                     assert!(joins <= most * counts.joins);
                 }
                 // Without positions the second phase does not run.
