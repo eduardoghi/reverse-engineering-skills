@@ -298,9 +298,12 @@ pub enum Evidence {
     /// read under the convention, `AbiAssumed` for the convention alone,
     /// `NoAlias` for an incoming argument kept across a store through a
     /// pointer, `EbpHandler` for the frame pointer of a finally body), those
-    /// of EBP included for a position of the frame. `reach` holds `Returns`
-    /// when the point is reached only if a call returns, which the value
-    /// itself does not depend on.
+    /// of EBP included for a position of the frame. For the calls crossed
+    /// they give every kind of evidence that the value rests on, and not
+    /// which calls those are. That identity is left out on purpose, so the
+    /// answer keeps its size. `reach` holds `Returns` when the point is
+    /// reached only if a call returns, which the value itself does not
+    /// depend on.
     Proven {
         hypotheses: HypothesisSet,
         reach: HypothesisSet,

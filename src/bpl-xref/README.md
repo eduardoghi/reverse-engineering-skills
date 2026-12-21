@@ -1696,7 +1696,9 @@ only a `Proven` answer has a value.
   `RtlMeasured`, `AbiBodyUnderAbi` or `AbiAssumed` from the calls crossed,
   `NoAlias`, `EbpHandler`), those of EBP for a position of the frame, none
   for any value (`Top(Any)`), and, apart, the reach hypothesis `Returns` when
-  the point is reached only if a call returns.
+  the point is reached only if a call returns. For the calls crossed it
+  names every kind of evidence the value rests on, never which calls they
+  are, which the answer leaves out on purpose to keep its size.
 - `Degraded` gives the cause of a weak flow or of a stack conflict, without a
   value.
 - `Incomplete` gives the quota that stopped the flow, the effect of one of its
