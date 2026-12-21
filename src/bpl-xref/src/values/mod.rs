@@ -734,12 +734,12 @@ impl<'p, 'a> Presenter<'p, 'a> {
 
 /// Work of classifying one number by `image`, two searches of the import
 /// slots, one of the addresses of the exports and one of the sections, each
-/// paid one unit above its comparisons, and four units more. A
-/// classification looks at most four times besides its comparisons (its
-/// RVA and the slots around the one found, or its RVA, the first export of
-/// the address and the section), which the units above the searches
-/// already pay. The four units more are a margin kept on purpose, which no
-/// count of the work can require.
+/// paid one unit above its comparisons, and four units more. Besides its
+/// comparisons a classification looks up to five times (its RVA, the slots
+/// before and after the one found, and that slot, or the first export and
+/// the section when the slot found overlaps the next one). The units above
+/// the searches pay four looks and the four units more the rest, a margin
+/// kept on purpose that no count of the work can require.
 pub(crate) fn symbol_work(
     image: &PeView<'_>,
     imports: &ImportTable<'_>,
