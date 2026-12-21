@@ -392,6 +392,23 @@ pub(super) fn build(
 }
 
 fn random_sample(random: &mut Random) -> Sample {
+    let (blocks, succs, summaries) = random_blocks(random);
+    build(&blocks, &succs, summaries)
+}
+
+/// A random program whose entry opens a frame, `push ebp; mov ebp, esp`, so
+/// that its positions are also read through EBP.
+fn framed_sample(random: &mut Random) -> Sample {
+    let (mut blocks, succs, summaries) = random_blocks(random);
+    blocks[0].splice(0..0, [vec![0x55], vec![0x89, 0xe5]]);
+    build(&blocks, &succs, summaries)
+}
+
+/// The blocks, edges and call summaries of a random program.
+#[allow(clippy::type_complexity)]
+fn random_blocks(
+    random: &mut Random,
+) -> (Vec<Vec<Vec<u8>>>, Vec<Vec<(u32, bool)>>, Vec<CallSummary>) {
     let count = 1 + random.below(7) as usize;
     let mut blocks = Vec::new();
     let mut succs = Vec::new();
@@ -416,7 +433,7 @@ fn random_sample(random: &mut Random) -> Sample {
         }
         succs.push(targets);
     }
-    build(&blocks, &succs, summaries)
+    (blocks, succs, summaries)
 }
 
 /// Bytes above the entry stack pointer that hold the return address and the
@@ -1473,6 +1490,29 @@ fn every_falsified_value_lists_a_broken_hypothesis() {
         HypothesisSet::of(Hypothesis::RtlMeasured)
     );
     assert!(state.reg(7).hypotheses().is_empty());
+}
+
+/// In programs that open a frame, the public answers of the positions of the
+/// frame hold the concrete values, and those that a broken hypothesis
+/// falsifies list it, the hypotheses of EBP included.
+#[test]
+fn the_public_answers_of_a_frame_hold_on_concrete_executions() {
+    let mut random = Random(0x4c2f_7a3e_9b1d_0c55);
+    for program in 0..1_500 {
+        let sample = framed_sample(&mut random);
+        for broken in [
+            HypothesisSet::EMPTY,
+            HypothesisSet::of(Hypothesis::AbiAssumed),
+            HypothesisSet::ALL,
+        ] {
+            if let Err(error) = check_paths(&sample, 8, broken, &mut random) {
+                panic!("program {program}: {error}\n{:?}", sample.code);
+            }
+        }
+    }
+    let public = CHECKED.with(Cell::get);
+    eprintln!("public answers of framed programs: {public:?}");
+    assert!(public.frame > 100_000 && public.falsified > 0, "{public:?}");
 }
 
 /// The same fixed point in four visit orders, idempotent, and no block
