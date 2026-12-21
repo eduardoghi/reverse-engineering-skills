@@ -19,30 +19,98 @@
 //! when the summary says so.
 //!
 //! Within the contract every concrete value of a register and of a stack
-//! position must belong to its abstract value before each instruction. When
+//! position must belong to its abstract value before each instruction, and so
+//! must the public answer of every register, part of one, stack position and
+//! position of the frame. When
 //! the callee also breaks some hypotheses (it changes a preserved register,
 //! removes another amount of stack, returns a frame address it did not
 //! receive, writes the frame of its caller above its arguments or the
 //! incoming arguments of the caller), every value outside its abstract value
 //! must list one of them.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 
 use iced_x86::{Mnemonic, Register};
 
 use super::super::audit_program;
-use super::super::domain::{Arena, EAX, ECX, EDX, ESP, GPRS, Kind, Sets, Value};
+use super::super::domain::{Arena, EAX, EBP, ECX, EDX, ESP, GPRS, Gpr, Kind, Part, Sets, Value};
 use super::super::effects::{CallFlow, CallSummary, Preservation, StackDelta};
 use super::super::hypotheses::{Hypothesis, HypothesisSet};
+use super::super::points::{self, Position, Read};
 use super::super::solve::{
     self, Block, Fixpoint, Program, Succ, Unmetered, VisitOrder, state_height, xorshift,
 };
 use super::super::state::State;
 use super::super::transfer::{self, Cx, gpr};
 use crate::Va;
+use crate::values::{
+    self, Evidence, Resolve, Symbol, SymbolKind, TopCause, Value as Public, ValueAnswer,
+};
 use crate::x86::{GprMask, Instruction, OperandKind, decode_bytes};
 
 const ESP_E: u8 = 4;
+
+/// An image for the presentation of the answers, which takes the numbers of
+/// four ranges of 4 KiB for addresses and EAX for the result of every call.
+struct Image;
+
+impl Resolve for Image {
+    fn base(&self) -> u64 {
+        0
+    }
+
+    fn atom_work(&self) -> u64 {
+        2
+    }
+
+    fn symbol(&self, value: u32) -> Option<Symbol> {
+        let kind = match value >> 12 {
+            1 => SymbolKind::Code,
+            2 => SymbolKind::Data,
+            3 => SymbolKind::Import,
+            4 => SymbolKind::Export,
+            _ => return None,
+        };
+        Some(Symbol {
+            va: Va(u64::from(value)),
+            kind,
+        })
+    }
+
+    fn result(&self, _site: u32) -> Option<Gpr> {
+        Some(EAX)
+    }
+}
+
+/// Public answers checked, by kind, for the counts of the report.
+#[derive(Clone, Copy, Debug, Default)]
+struct Checked {
+    /// One value, a number, an address of the image, an entry value, an
+    /// argument or an address of the frame.
+    exact: u64,
+    /// Some of the bits, or one of a few values.
+    partial: u64,
+    /// The provenance of the value or none, which nothing local proves.
+    weak: u64,
+    /// Positions of the frame read, and those where EBP is no frame.
+    frame: u64,
+    no_frame: u64,
+    /// Answers outside the concrete value, each with a broken hypothesis.
+    falsified: u64,
+}
+
+thread_local! {
+    static CHECKED: Cell<Checked> = Cell::new(Checked::default());
+}
+
+fn checked(update: impl FnOnce(&mut Checked)) {
+    CHECKED.with(|cell| {
+        let mut count = cell.get();
+        update(&mut count);
+        cell.set(count);
+    });
+}
 
 struct Random(u64);
 
@@ -1016,7 +1084,184 @@ impl Machine {
                 "position {key} is {concrete:#x} (frame {frame}) outside {value:?}, broken {broken:?}"
             ));
         }
+        self.check_public(state, keys, sets, broken, random)
+    }
+
+    /// Whether the public answer of every register, part of one, stack
+    /// position at a key, next to one or far from them, and position of the
+    /// frame belongs to the concrete value, or lists a hypothesis of
+    /// `broken`. A position of the frame is read at the concrete EBP, and
+    /// none is read where EBP is not an address of the frame.
+    fn check_public(
+        &mut self,
+        state: &State,
+        keys: &[i32],
+        sets: &Sets,
+        broken: HypothesisSet,
+        random: &mut Random,
+    ) -> Result<(), String> {
+        let ebp = state.reg(EBP);
+        let none = HypothesisSet::EMPTY;
+        for reg in 0..GPRS as Gpr {
+            let (concrete, frame) = (self.regs[usize::from(reg)], self.frame[usize::from(reg)]);
+            let what = format!("register {reg}");
+            self.public(
+                &what,
+                state.reg(reg),
+                ebp,
+                none,
+                sets,
+                concrete,
+                frame,
+                broken,
+            )?;
+            for part in [Part::Low16, Part::Low8, Part::High8] {
+                if part != Part::Low16 && reg > EDX {
+                    continue;
+                }
+                let (field, shift) = part.field();
+                let value = super::super::read_part(state.reg(reg), part, sets);
+                let concrete = (concrete & field) >> shift;
+                let what = format!("part {part:?} of register {reg}");
+                self.public(&what, value, ebp, none, sets, concrete, frame, broken)?;
+            }
+        }
+        let mut offsets: Vec<i32> = keys.iter().flat_map(|&key| [key, key + 2]).collect();
+        offsets.extend([-(STACK as i32) / 2, ARGS as i32 + 8]);
+        let at = |read: Read| match read {
+            Read::Slot { value, .. } => Ok(value),
+            other => Err(format!("a read of a reached state gives {other:?}")),
+        };
+        for &offset in &offsets {
+            let value = at(read(state, Position::Stack(offset), keys, sets))?;
+            let address = self.entry_esp().wrapping_add(offset as u32);
+            let (concrete, frame) = self.read(address, 4, random);
+            let what = format!("stack position {offset}");
+            self.public(&what, value, ebp, none, sets, concrete, frame, broken)?;
+        }
+        let Kind::Entry { reg: ESP, delta } = ebp.kind() else {
+            for &offset in &offsets {
+                let read = read(state, Position::Frame(offset), keys, sets);
+                if read != Read::NoFrame {
+                    return Err(format!("EBP {ebp:?} reads the frame at {offset}, {read:?}"));
+                }
+                checked(|count| count.no_frame += 1);
+            }
+            return Ok(());
+        };
+        for &offset in &offsets {
+            let frame_offset = offset.wrapping_sub(delta);
+            let value = at(read(state, Position::Frame(frame_offset), keys, sets))?;
+            let address = self.regs[usize::from(EBP)].wrapping_add(frame_offset as u32);
+            let (concrete, frame) = self.read(address, 4, random);
+            let what = format!("frame position {frame_offset}");
+            let extra = ebp.hypotheses();
+            self.public(&what, value, ebp, extra, sets, concrete, frame, broken)?;
+            checked(|count| count.frame += 1);
+        }
         Ok(())
+    }
+
+    /// Whether the public answer of `value`, with `extra`, at a point where
+    /// EBP is `ebp`, holds `concrete`, or lists a hypothesis of `broken`.
+    #[allow(clippy::too_many_arguments)]
+    fn public(
+        &self,
+        what: &str,
+        value: Value,
+        ebp: Value,
+        extra: HypothesisSet,
+        sets: &Sets,
+        concrete: u32,
+        frame: bool,
+        broken: HypothesisSet,
+    ) -> Result<(), String> {
+        let atoms = points::atoms_of(value, sets);
+        let count = atoms.iter().take_while(|atom| !atom.is_bot()).count();
+        let Some((public, hypotheses)) =
+            values::present(value, &atoms[..count], ebp, extra, &Image)
+        else {
+            return Err(format!("{what} has no answer for {value:?}"));
+        };
+        let answer = ValueAnswer::proven(public, hypotheses, HypothesisSet::EMPTY);
+        let Evidence::Proven { hypotheses, .. } = answer.evidence() else {
+            unreachable!("a value is proven")
+        };
+        if let Public::FrameAddr { entry, .. } = public {
+            assert_eq!(
+                value.kind(),
+                Kind::Entry {
+                    reg: ESP,
+                    delta: entry
+                }
+            );
+            assert!(ebp.hypotheses().is_subset(hypotheses));
+        }
+        checked(|count| match public {
+            Public::Const(_)
+            | Public::Symbol(_)
+            | Public::Entry { .. }
+            | Public::Arg { .. }
+            | Public::FrameAddr { .. } => count.exact += 1,
+            Public::Set(_) | Public::Bits { .. } => count.partial += 1,
+            _ => count.weak += 1,
+        });
+        if self.holds(public, concrete, frame) {
+            return Ok(());
+        }
+        if hypotheses
+            .iter()
+            .any(|hypothesis| broken.contains(hypothesis))
+        {
+            checked(|count| count.falsified += 1);
+            return Ok(());
+        }
+        Err(format!(
+            "{what} is {concrete:#x} (frame {frame}) outside {public:?} of {value:?}, broken {broken:?}"
+        ))
+    }
+
+    /// Whether a concrete value belongs to a public one. An address of the
+    /// frame is the entry stack pointer plus its entry offset and EBP plus
+    /// its frame offset.
+    fn holds(&self, public: Public, concrete: u32, frame: bool) -> bool {
+        let entry = |reg: Gpr, delta: i32| self.entry[usize::from(reg)].wrapping_add(delta as u32);
+        let atom = |atom: values::Atom| match atom {
+            values::Atom::Const(c) => self.holds(Public::Const(c), concrete, frame),
+            values::Atom::Symbol(symbol) => self.holds(Public::Symbol(symbol), concrete, frame),
+            values::Atom::Entry { reg, delta } => {
+                self.holds(Public::Entry { reg, delta }, concrete, frame)
+            }
+            values::Atom::Arg { offset, delta } => {
+                self.holds(Public::Arg { offset, delta }, concrete, frame)
+            }
+            _ => !frame,
+        };
+        match public {
+            Public::Const(c) => concrete == c && !frame,
+            Public::Symbol(symbol) => u64::from(concrete) == symbol.va.0 && !frame,
+            Public::Entry { reg, delta } => concrete == entry(reg, delta) && (reg == ESP || !frame),
+            Public::Arg { offset, delta } => self.contains(
+                Value::new(Kind::Arg { offset, delta }, HypothesisSet::EMPTY),
+                concrete,
+                frame,
+                &Sets::default(),
+            ),
+            Public::FrameAddr {
+                frame: from_ebp,
+                entry: from_entry,
+            } => {
+                concrete == entry(ESP, from_entry)
+                    && concrete == self.regs[usize::from(EBP)].wrapping_add(from_ebp as u32)
+            }
+            Public::Set(atoms) => atoms.as_slice().iter().any(|&one| atom(one)),
+            Public::LoadOf { .. } | Public::CallResult { .. } => !frame,
+            Public::Bits { mask, value } => concrete & mask == value && !frame,
+            Public::Top(TopCause::NotFrame) => !frame,
+            Public::Top(TopCause::Any) => true,
+            Public::Top(TopCause::Load { frame: may, .. })
+            | Public::Top(TopCause::CallResult { frame: may, .. }) => may || !frame,
+        }
     }
 
     /// Whether a concrete value belongs to an abstract one.
@@ -1049,6 +1294,11 @@ impl Machine {
             Kind::TopF => true,
         }
     }
+}
+
+/// The read of `position`, with no quota.
+fn read(state: &State, position: Position, keys: &[i32], sets: &Sets) -> Read {
+    points::read(state, position, keys, sets, &mut |_| Ok::<(), ()>(())).expect("no quota")
 }
 
 /// Runs `paths` random paths of `sample` against its fixed point.
@@ -1150,6 +1400,11 @@ fn concrete_values_belong_to_the_fixed_point() {
         }
     }
     assert!(checked > 100_000, "{checked}");
+    let public = CHECKED.with(Cell::get);
+    eprintln!("public answers within the contract: {public:?}");
+    assert_eq!(public.falsified, 0);
+    assert!(public.exact > 0 && public.partial > 0 && public.weak > 0);
+    assert!(public.frame > 0 && public.no_frame > 0);
 }
 
 /// A callee that breaks a hypothesis only falsifies values that list it.
@@ -1171,6 +1426,9 @@ fn every_falsified_value_lists_a_broken_hypothesis() {
             }
         }
     }
+    let public = CHECKED.with(Cell::get);
+    eprintln!("public answers under broken hypotheses: {public:?}");
+    assert!(public.falsified > 0 && public.frame > 0);
     // A direct case. EBX kept under the convention, then changed by the
     // callee, is outside its value, which lists `AbiAssumed`.
     let call = vec![0xe8, 0, 0, 0, 0];
