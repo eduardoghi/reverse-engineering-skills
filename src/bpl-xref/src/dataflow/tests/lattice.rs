@@ -295,7 +295,7 @@ pub(super) fn catalog() -> Vec<Vec<u8>> {
     forms
 }
 
-fn summaries() -> Vec<CallSummary> {
+pub(super) fn summaries() -> Vec<CallSummary> {
     vec![
         ConservativeEffects::SUMMARY,
         CallSummary {
@@ -354,7 +354,7 @@ fn every_transfer_is_monotone() {
 
 /// The positions of the flows that [`every_transfer_is_monotone_with_positions`]
 /// draws, locals and incoming arguments.
-const KEYS: [i32; 7] = [-16, -12, -8, -4, 0, 4, 8];
+pub(super) const KEYS: [i32; 7] = [-16, -12, -8, -4, 0, 4, 8];
 
 /// A random reached state over [`KEYS`], ESP mostly a frame address, the
 /// positions sometimes forgotten at once and some written, the escape and
@@ -582,7 +582,7 @@ fn join_pair(random: &mut u64, round: usize, keys: &[i32]) -> (State, State) {
 /// The layouts of the joins. The keys of [`KEYS`], none, and [`MAX_KEYS`] of them all
 /// locals, all incoming arguments, one of a side and the others of the other, and half
 /// and half.
-fn layouts() -> Vec<Vec<i32>> {
+pub(super) fn layouts() -> Vec<Vec<i32>> {
     let most = MAX_KEYS as i32;
     let from = |first: i32| {
         (0..most)

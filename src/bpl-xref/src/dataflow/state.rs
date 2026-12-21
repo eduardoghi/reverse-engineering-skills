@@ -1280,6 +1280,45 @@ impl State {
         }
     }
 
+    /// [`State::assume_all`] by setting each listed position again, against which the tests
+    /// compare it.
+    #[cfg(test)]
+    pub(crate) fn assume_all_reference(
+        &mut self,
+        keys: &Keys,
+        locals: HypothesisSet,
+        args: HypothesisSet,
+    ) {
+        if has_locals(keys) {
+            self.base.locals = self.base.locals.union(locals);
+        }
+        if has_args(keys) {
+            self.base.args = self.base.args.union(args);
+        }
+        let entries: Vec<(u8, Value)> = self.slots.iter().copied().collect();
+        for (at, value) in entries {
+            let added = if keys[usize::from(at)] >= 0 {
+                args
+            } else {
+                locals
+            };
+            self.set_slot(usize::from(at), value.assuming(added), keys);
+        }
+    }
+
+    /// Whether the counts of the list are those that its entries give, and no listed position
+    /// holds what the base gives.
+    #[cfg(test)]
+    pub(crate) fn slots_are_counted(&self, keys: &Keys) -> bool {
+        self.slots.0.as_ref().is_none_or(|list| {
+            **list == List::new(list.entries.clone(), keys)
+                && list
+                    .entries
+                    .iter()
+                    .all(|&(at, value)| value != self.base.absent(keys[usize::from(at)]))
+        })
+    }
+
     /// Whether the list holds no room beyond its positions, so that its bytes are those of
     /// its positions.
     pub(crate) fn slots_are_exact(&self) -> bool {

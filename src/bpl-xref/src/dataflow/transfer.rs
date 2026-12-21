@@ -331,7 +331,7 @@ impl Ranks {
 
 /// The number of keys below `bound`, from the ranks when they give it, otherwise by a search
 /// of the keys. At most [`below_work`] units.
-fn below(keys: &Keys, ranks: Option<&Ranks>, bound: i64) -> usize {
+pub(crate) fn below(keys: &Keys, ranks: Option<&Ranks>, bound: i64) -> usize {
     match ranks {
         Some(ranks) if bound == 0 => {
             spend(1);
