@@ -249,6 +249,7 @@ fn an_analysis_charges_the_merge_the_body_and_the_replay_it_does() {
             located: vec![Located::Absent; vas.len()],
             states: vec![None; vas.len()],
             scratch: Vec::with_capacity(vas.len()),
+            ..Buffers::default()
         };
         let before = cfg.stats();
         let replayed = crate::dataflow::replayed();
@@ -389,6 +390,7 @@ fn two_images_in_one_cache_never_share_flows_facts_effects_or_bodies() {
         located: vec![Located::Absent],
         states: vec![None],
         scratch: Vec::with_capacity(1),
+        ..Buffers::default()
     };
     assert!(matches!(
         analyse(&mut fresh, &b.view, &flow_b, &mut cfg, &mut buffers),

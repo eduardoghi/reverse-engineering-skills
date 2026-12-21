@@ -237,11 +237,13 @@ fn the_registers_follow_the_code_and_the_effect_of_the_call() {
             delta: -4
         }
     );
+    // EBP is then the frame, so its own address of the frame is shown in
+    // the coordinate of the frame too.
     assert_eq!(
         value(&at(&list, Point::After(va(0x1101)), EBP)),
-        Value::Entry {
-            reg: ESP,
-            delta: -4
+        Value::FrameAddr {
+            frame: 0,
+            entry: -4
         }
     );
     assert_eq!(
@@ -249,13 +251,14 @@ fn the_registers_follow_the_code_and_the_effect_of_the_call() {
         Value::Const(5)
     );
     // The body of the leaf removes nothing, so the stack is known past the
-    // call, while EAX is its result.
+    // call, while EAX is its result. The body proves EBP kept with no
+    // hypothesis, so the frame still gives its coordinate.
     let past = at(&list, Point::After(va(0x1109)), ESP);
     assert_eq!(
         value(&past),
-        Value::Entry {
-            reg: ESP,
-            delta: -8
+        Value::FrameAddr {
+            frame: -4,
+            entry: -8
         }
     );
     // The point after the call is reached only if the leaf returns.
@@ -266,10 +269,13 @@ fn the_registers_follow_the_code_and_the_effect_of_the_call() {
             reach: HypothesisSet::of(Hypothesis::Returns),
         }
     );
-    assert!(matches!(
+    assert_eq!(
         value(&at(&list, Point::After(va(0x1109)), EAX)),
-        Value::Top(_)
-    ));
+        Value::CallResult {
+            site: va(0x1109),
+            reg: EAX
+        }
+    );
     // EBX survives the call, and the body of the leaf, which never writes
     // it and calls nothing, proves so with no hypothesis.
     let ebx = at(&list, Point::After(va(0x1109)), EBX);
@@ -355,12 +361,15 @@ fn after_an_instruction_is_before_the_next_and_before_is_the_dataflow() {
                     site,
                     kind: OriginKind::Load,
                     ..
-                } => Atom::Load { site: va(site) },
-                Kind::Origin { site, .. } => Atom::CallResult { site: va(site) },
+                } => Atom::LoadOf { site: va(site) },
+                Kind::Origin { site, .. } => Atom::CallResult {
+                    site: va(site),
+                    reg: EAX,
+                },
                 other => panic!("{other:?}"),
             };
             match (value(&answer), expected.kind()) {
-                (Value::OneOf(atoms), Kind::Set(id)) => {
+                (Value::Set(atoms), Kind::Set(id)) => {
                     let mine: Vec<Atom> =
                         solution.sets().atoms(id).iter().map(|&a| atom(a)).collect();
                     assert_eq!(atoms.as_slice(), mine.as_slice(), "{rva:#x} {r}");
@@ -368,7 +377,27 @@ fn after_an_instruction_is_before_the_next_and_before_is_the_dataflow() {
                 (answer, expected) => {
                     let kind = match answer {
                         Value::Const(c) => Kind::Const(c),
+                        Value::Symbol(symbol) => Kind::Const(symbol.va.0 as u32),
                         Value::Entry { reg, delta } => Kind::Entry { reg, delta },
+                        // the frame coordinate needs no hypothesis the
+                        // value does not list
+                        Value::FrameAddr { entry, .. } => Kind::Entry {
+                            reg: ESP,
+                            delta: entry,
+                        },
+                        Value::LoadOf { site } => Kind::Origin {
+                            site: rva_of(site),
+                            kind: OriginKind::Load,
+                            frame: false,
+                        },
+                        Value::CallResult { site, reg } => {
+                            assert_eq!(reg, EAX);
+                            Kind::Origin {
+                                site: rva_of(site),
+                                kind: OriginKind::CallResult,
+                                frame: false,
+                            }
+                        }
                         Value::Arg { offset, delta } => Kind::Arg { offset, delta },
                         Value::Bits { mask, value } => Kind::Bits { mask, value },
                         Value::Top(TopCause::NotFrame) => Kind::Top,
@@ -883,7 +912,8 @@ fn the_work_and_the_memory_of_the_queries_are_charged_as_spent() {
             let phases = (after_stats.flow_work - before_stats.flow_work)
                 + (after_stats.prepare_work - before_stats.prepare_work)
                 + (after_stats.analysis_work - before_stats.analysis_work)
-                + (after_stats.point_work - before_stats.point_work);
+                + (after_stats.point_work - before_stats.point_work)
+                + (after_stats.answer_work - before_stats.answer_work);
             assert_eq!(cfg.session_work() - before, phases, "{limits:?} {round}");
             assert_eq!(cfg.temp_bytes(), 0);
             assert!(cfg.accounting_consistent());

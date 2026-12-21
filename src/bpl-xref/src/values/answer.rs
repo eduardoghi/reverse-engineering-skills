@@ -2,14 +2,18 @@
 
 use crate::Va;
 use crate::claim::Weakness;
-use crate::dataflow::{self, DegradeCause, Gpr, HypothesisSet, Kind, OriginKind};
+use crate::dataflow::{self, DegradeCause, ESP, Gpr, HypothesisSet, Kind, OriginKind};
 use crate::locate::Exhaustion;
 
-/// A value of a register.
+/// A value at a point.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum Value {
     Const(u32),
+    /// A number that lands at an address the image classifies, without a
+    /// name. It says where the number lands, not that the code uses it as an
+    /// address.
+    Symbol(Symbol),
     /// The value that `reg` had at the entry of the function plus `delta`.
     /// For `ESP` that is an address of the frame.
     Entry {
@@ -23,8 +27,29 @@ pub enum Value {
         offset: i32,
         delta: i32,
     },
+    /// An address of the frame, `frame` bytes from EBP at the point and
+    /// `entry` bytes from the entry stack pointer. It replaces
+    /// `Entry { reg: ESP, delta: entry }` where the dataflow proves EBP an
+    /// address of the frame under hypotheses that the answer already lists.
+    FrameAddr {
+        frame: i32,
+        entry: i32,
+    },
     /// One of two to four values.
-    OneOf(Atoms),
+    Set(Atoms),
+    /// Some value that the instruction at `site` loaded from memory that no
+    /// stack position holds, never an address of the frame. It names where
+    /// the value comes from, not which one it is, since two answers with the
+    /// same site may see two executions of it.
+    LoadOf {
+        site: Va,
+    },
+    /// Some value that the call at `site` left in its result register
+    /// `reg`, never an address of the frame. Provenance only, as `LoadOf`.
+    CallResult {
+        site: Va,
+        reg: Gpr,
+    },
     /// The bits of `mask` are those of `value`, the others are unknown.
     Bits {
         mask: u32,
@@ -33,11 +58,33 @@ pub enum Value {
     Top(TopCause),
 }
 
-/// One value of [`Value::OneOf`]. None is an address of the frame.
+/// An address of the image, by where it lands.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct Symbol {
+    pub va: Va,
+    pub kind: SymbolKind,
+}
+
+/// Where an address lands in the image.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum SymbolKind {
+    /// The start of one import slot that no other slot overlaps.
+    Import,
+    /// The address of an export.
+    Export,
+    /// Elsewhere in an executable section.
+    Code,
+    /// Elsewhere in a section that is not executable.
+    Data,
+}
+
+/// One value of [`Value::Set`]. None is an address of the frame.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum Atom {
     Const(u32),
+    Symbol(Symbol),
     Entry {
         reg: Gpr,
         delta: i32,
@@ -47,12 +94,13 @@ pub enum Atom {
         delta: i32,
     },
     /// Some value that the instruction at `site` loaded.
-    Load {
+    LoadOf {
         site: Va,
     },
-    /// Some value that the call at `site` gave.
+    /// Some value that the call at `site` left in its result register.
     CallResult {
         site: Va,
+        reg: Gpr,
     },
 }
 
@@ -78,74 +126,137 @@ pub enum TopCause {
     /// Any value.
     Any,
     /// Some value that the instruction at `site` loaded from memory that no
-    /// stack position holds. `frame` when it may be an address of the
-    /// frame, because one escaped before the load.
+    /// stack position holds, which may be an address of the frame (`frame`),
+    /// because one escaped before the load.
     Load { site: Va, frame: bool },
-    /// Some value that the call at `site` left in the register, a result or
-    /// a destroyed one. `frame` when it may be an address of the frame,
-    /// because the callee received one.
+    /// Some value that the call at `site` left, which may be an address of
+    /// the frame (`frame`), or which the effect of the call does not tie to
+    /// one result register.
     CallResult { site: Va, frame: bool },
 }
 
-impl Value {
-    /// The value of a reached point, `None` for the bottom of the domain.
-    /// `atoms` are those of a set, and `base` the image base of the sites.
-    pub(crate) fn of(kind: Kind, atoms: &[dataflow::Value], base: u64) -> Option<Value> {
-        let site = |rva: u32| Va(base + u64::from(rva));
-        Some(match kind {
-            Kind::Bot => return None,
-            Kind::Const(value) => Value::Const(value),
-            Kind::Entry { reg, delta } => Value::Entry { reg, delta },
-            Kind::Arg { offset, delta } => Value::Arg { offset, delta },
-            Kind::Origin {
-                site: rva,
-                kind,
+/// What the presentation of a value reads besides the state, the image that
+/// classifies a number and the result register of each call.
+pub(crate) trait Resolve {
+    /// The image base of the sites.
+    fn base(&self) -> u64;
+    /// Most work of one `symbol` and one `result` together.
+    fn atom_work(&self) -> u64;
+    /// Where `value` lands in the image, if it does.
+    fn symbol(&self, value: u32) -> Option<Symbol>;
+    /// The one result register of the call at RVA `site`.
+    fn result(&self, site: u32) -> Option<Gpr>;
+}
+
+/// Work of presenting a value of `atoms` atoms, one for a value that is not
+/// a set. One unit and, per atom, a classification of a number and a search
+/// of the result register of a call.
+pub(crate) fn present_work(atoms: usize, resolve: &impl Resolve) -> u64 {
+    1 + (atoms.max(1) as u64).saturating_mul(resolve.atom_work())
+}
+
+/// The public value of `value`, whose set has `atoms`, at a point where EBP
+/// holds `ebp`, and its hypotheses, those of the value and `extra`, which a
+/// frame position adds for EBP. `None` for the bottom of the domain. A frame
+/// address is a `FrameAddr` only when the hypotheses of EBP are among those
+/// of the answer, so the frame coordinate never weakens it. An `Origin` that
+/// may be a frame address, or a call whose result register is not one, is a
+/// `Top` with its site. A set with an atom that has no public form is
+/// `Top(NotFrame)`, since a set never holds a frame address.
+pub(crate) fn present(
+    value: dataflow::Value,
+    atoms: &[dataflow::Value],
+    ebp: dataflow::Value,
+    extra: HypothesisSet,
+    resolve: &impl Resolve,
+) -> Option<(Value, HypothesisSet)> {
+    let hypotheses = value.hypotheses().union(extra);
+    let site = |rva: u32| Va(resolve.base() + u64::from(rva));
+    let number = |c: u32| resolve.symbol(c);
+    let found = match value.kind() {
+        Kind::Bot => return None,
+        Kind::Const(c) => number(c).map_or(Value::Const(c), Value::Symbol),
+        Kind::Entry { reg: ESP, delta } => match ebp.kind() {
+            Kind::Entry {
+                reg: ESP,
+                delta: at,
+            } if ebp.hypotheses().is_subset(hypotheses) => Value::FrameAddr {
+                frame: delta.wrapping_sub(at),
+                entry: delta,
+            },
+            _ => Value::Entry { reg: ESP, delta },
+        },
+        Kind::Entry { reg, delta } => Value::Entry { reg, delta },
+        Kind::Arg { offset, delta } => Value::Arg { offset, delta },
+        Kind::Origin {
+            site: rva,
+            kind: OriginKind::Load,
+            frame: false,
+        } => Value::LoadOf { site: site(rva) },
+        Kind::Origin {
+            site: rva,
+            kind: OriginKind::Load,
+            frame: true,
+        } => Value::Top(TopCause::Load {
+            site: site(rva),
+            frame: true,
+        }),
+        Kind::Origin {
+            site: rva,
+            kind: OriginKind::CallResult,
+            frame,
+        } => match resolve.result(rva) {
+            Some(reg) if !frame => Value::CallResult {
+                site: site(rva),
+                reg,
+            },
+            _ => Value::Top(TopCause::CallResult {
+                site: site(rva),
                 frame,
-            } => Value::Top(match kind {
-                OriginKind::Load => TopCause::Load {
-                    site: site(rva),
-                    frame,
-                },
-                OriginKind::CallResult => TopCause::CallResult {
-                    site: site(rva),
-                    frame,
-                },
             }),
-            Kind::Set(_) => {
-                let mut out = [Atom::Const(0); dataflow::SET_ATOMS];
-                let mut len = 0;
-                for (slot, atom) in out.iter_mut().zip(atoms) {
-                    *slot = match atom.kind() {
-                        Kind::Const(value) => Atom::Const(value),
-                        Kind::Entry { reg, delta } => Atom::Entry { reg, delta },
-                        Kind::Arg { offset, delta } => Atom::Arg { offset, delta },
-                        Kind::Origin {
-                            site: rva,
-                            kind: OriginKind::Load,
-                            ..
-                        } => Atom::Load { site: site(rva) },
-                        Kind::Origin {
-                            site: rva,
-                            kind: OriginKind::CallResult,
-                            ..
-                        } => Atom::CallResult { site: site(rva) },
-                        _ => return Some(Value::Top(TopCause::NotFrame)),
-                    };
-                    len += 1;
-                }
-                if len < 2 {
-                    return Some(Value::Top(TopCause::NotFrame));
-                }
-                Value::OneOf(Atoms {
+        },
+        Kind::Set(_) => {
+            let mut out = [Atom::Const(0); dataflow::SET_ATOMS];
+            let mut len = 0;
+            for (slot, atom) in out.iter_mut().zip(atoms) {
+                *slot = match atom.kind() {
+                    Kind::Const(c) => number(c).map_or(Atom::Const(c), Atom::Symbol),
+                    Kind::Entry { reg, delta } if reg != ESP => Atom::Entry { reg, delta },
+                    Kind::Arg { offset, delta } => Atom::Arg { offset, delta },
+                    Kind::Origin {
+                        site: rva,
+                        kind: OriginKind::Load,
+                        frame: false,
+                    } => Atom::LoadOf { site: site(rva) },
+                    Kind::Origin {
+                        site: rva,
+                        kind: OriginKind::CallResult,
+                        frame: false,
+                    } => match resolve.result(rva) {
+                        Some(reg) => Atom::CallResult {
+                            site: site(rva),
+                            reg,
+                        },
+                        None => return Some((Value::Top(TopCause::NotFrame), hypotheses)),
+                    },
+                    _ => return Some((Value::Top(TopCause::NotFrame), hypotheses)),
+                };
+                len += 1;
+            }
+            if len < 2 {
+                Value::Top(TopCause::NotFrame)
+            } else {
+                Value::Set(Atoms {
                     atoms: out,
                     len: len as u8,
                 })
             }
-            Kind::Bits { mask, value } => Value::Bits { mask, value },
-            Kind::Top => Value::Top(TopCause::NotFrame),
-            Kind::TopF => Value::Top(TopCause::Any),
-        })
-    }
+        }
+        Kind::Bits { mask, value } => Value::Bits { mask, value },
+        Kind::Top => Value::Top(TopCause::NotFrame),
+        Kind::TopF => Value::Top(TopCause::Any),
+    };
+    Some((found, hypotheses))
 }
 
 /// How far an answer may be trusted.
@@ -155,9 +266,12 @@ pub enum Evidence {
     /// The flow is exact and the dataflow reached the point. The value holds
     /// under `hypotheses` (none for a value the code alone proves,
     /// `RtlMeasured` for a measure of the RTL, `AbiBodyUnderAbi` for a body
-    /// read under the convention, `AbiAssumed` for the convention alone).
-    /// `reach` holds `Returns` when the point is reached only if a call
-    /// returns, which the value itself does not depend on.
+    /// read under the convention, `AbiAssumed` for the convention alone,
+    /// `NoAlias` for an incoming argument kept across a store through a
+    /// pointer, `EbpHandler` for the frame pointer of a finally body), those
+    /// of EBP included for a position of the frame. `reach` holds `Returns`
+    /// when the point is reached only if a call returns, which the value
+    /// itself does not depend on.
     Proven {
         hypotheses: HypothesisSet,
         reach: HypothesisSet,
@@ -182,9 +296,14 @@ pub enum NotAnalyzed {
     InsideInstruction,
     /// `After` an instruction that does not go on to the next one alone.
     OnBranch,
+    /// `AfterCall` an instruction that is not a call.
+    NotCall,
+    /// A position of the frame where the dataflow does not prove that EBP
+    /// holds an address of the frame.
+    NoFrame,
     /// The dataflow reaches no execution of the point.
     Unreached,
-    /// The location is not a general register.
+    /// The location is not a general register or a part of one.
     InvalidRegister,
 }
 

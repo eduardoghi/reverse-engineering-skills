@@ -1,7 +1,9 @@
-//! Values of registers at points of functions.
+//! Values of registers and stack positions at points of functions.
 //!
 //! A query names a function by its start, a point of its flow (before or
-//! after an instruction) and a register ([`ValueQuery`]). The answer comes
+//! after an instruction, or after a call) and a location, a register, part of
+//! one, a stack position from the entry stack pointer or from EBP
+//! ([`ValueQuery`]). The answer comes
 //! from the local dataflow of the `FlowOptions::LOCATE` flow of the function,
 //! with the effects of its calls from the session's [`EffectCache`], and its
 //! evidence follows the flow ([`Evidence`]). Only a `Proven` answer may be
@@ -21,14 +23,23 @@
 //! `Incomplete`, since with more budget that call could have another effect
 //! and the value another proof. So a `Proven` answer never changes with the
 //! budget.
+//!
+//! A stack position is read during the replay of its point, a position of
+//! the frame only where EBP is `Entry(ESP, c)` there, and its answer then
+//! lists the hypotheses of EBP too. Each answer pays, before it is formed, for
+//! the classification of its numbers by the image and the search of the
+//! result register of its calls ([`answer::present_work`]).
 
 mod answer;
 mod query;
 #[cfg(test)]
 mod tests;
 
-pub use answer::{Atom, Atoms, Evidence, NotAnalyzed, TopCause, Value, ValueAnswer};
-pub use query::{Location, Point, ValueQuery};
+pub use answer::{
+    Atom, Atoms, Evidence, NotAnalyzed, Symbol, SymbolKind, TopCause, Value, ValueAnswer,
+};
+pub(crate) use answer::{Resolve, present, present_work};
+pub use query::{Location, Point, ValueQuery, Width};
 
 use crate::PeView;
 use crate::Va;
@@ -36,16 +47,17 @@ use crate::abi::{BodyReader, EffectCache};
 use crate::analysis::FlowTables;
 use crate::cfg::{
     CallRef, CfgBudget, CfgError, CfgStop, Flow, FlowCache, FlowFailure, FlowKey, FlowOptions,
-    FlowStatus, WorkKind,
+    FlowStatus, WorkKind, search_work as searched,
 };
 pub(crate) use crate::dataflow::points::Buffers;
-use crate::dataflow::points::{self, Finder, Located};
+use crate::dataflow::points::{self, Finder, Located, Position, Read, Reads, Wanted};
 use crate::dataflow::{
-    self, DataflowOptions, DataflowResult, DegradeCause, FlowEvidence, GPRS, KeptAtReturns,
-    Observe, Solution, VisitOrder,
+    self, DataflowOptions, DataflowResult, DegradeCause, EBP, FlowEvidence, Gpr, HypothesisSet,
+    KeptAtReturns, Observe, Part, SET_ATOMS, Solution, VisitOrder,
 };
 use crate::locate::Exhaustion;
 use crate::x86::{FlowControl, Instruction};
+use crate::{ExportTable, ImportTable};
 use std::collections::BTreeMap;
 
 /// Distinct queries of a batch. Fixed, since the query where a quota stops
@@ -82,11 +94,15 @@ pub struct ValueStats {
     pub refetched: u64,
     /// Session work and semantic re-decode work, by phase. The flows of the
     /// functions, the preparation of their calls, the analysis with its
-    /// points and the points answered from a kept solution.
+    /// points, and the points answered from a kept solution with the list of
+    /// the stack positions that the queries read.
     pub flow_work: u64,
     pub prepare_work: u64,
     pub analysis_work: u64,
     pub point_work: u64,
+    /// Session work of forming the answers, their numbers classified and
+    /// their calls searched.
+    pub answer_work: u64,
     pub analysis_redecode: u64,
     pub point_redecode: u64,
     /// Functions refused, by where the quota stopped them. The flow of the
@@ -98,6 +114,8 @@ pub struct ValueStats {
     pub refused_decoding: u64,
     pub refused_fixpoint: u64,
     pub refused_points: u64,
+    /// Functions refused while their answers were formed.
+    pub refused_answers: u64,
     /// Refusals kept by the session, each given again to the later queries
     /// of its function.
     pub refusals_kept: u64,
@@ -168,11 +186,10 @@ impl Observe for Fused<'_, '_> {
 /// The answer to `query` without a value, unless its location alone settles
 /// it.
 pub(crate) fn without(query: &ValueQuery, evidence: Evidence) -> ValueAnswer {
-    match query.location {
-        Location::Reg(reg) if usize::from(reg) >= GPRS => {
-            ValueAnswer::without(Evidence::NotAnalyzed(NotAnalyzed::InvalidRegister))
-        }
-        _ => ValueAnswer::without(evidence),
+    if query.location.is_valid() {
+        ValueAnswer::without(evidence)
+    } else {
+        ValueAnswer::without(Evidence::NotAnalyzed(NotAnalyzed::InvalidRegister))
     }
 }
 
@@ -231,6 +248,7 @@ pub(crate) fn answer_function(
         Phase::Decoding => &mut stats.refused_decoding,
         Phase::Fixpoint => &mut stats.refused_fixpoint,
         Phase::Points => &mut stats.refused_points,
+        Phase::Answers => &mut stats.refused_answers,
     } += 1;
     debug_assert!(out[start..].iter().all(|answer| answer.assert().is_none()));
     if !stopped {
@@ -263,6 +281,8 @@ pub(crate) enum Phase {
     /// Its points, their buffers, placement and replay, or their states from
     /// a kept solution.
     Points,
+    /// The forming of its answers.
+    Answers,
 }
 
 /// The answers of one function not refused before. Returns the quota that
@@ -289,10 +309,15 @@ fn answer(
     let function = queries[0].function;
     let (image, index, imports) = (tables.image, tables.index, tables.imports);
 
-    // The points, sorted and distinct, in buffers that grow with a charge.
+    // The points, sorted and distinct, in buffers that grow with a charge,
+    // and, in the same pass, the queries of stack positions.
     let points = 1 + queries
         .windows(2)
         .filter(|pair| pair[0].point.va() != pair[1].point.va())
+        .count();
+    let positions = queries
+        .iter()
+        .filter(|query| position(query.location).is_some())
         .count();
     let parent = cfg.parent_mut();
     let grown = grow(parent, &mut buffers.vas, points)
@@ -314,6 +339,12 @@ fn answer(
     buffers.located.resize(buffers.vas.len(), Located::Absent);
     buffers.states.clear();
     buffers.states.resize(buffers.vas.len(), None);
+    let work = cfg.session_work();
+    let wanted = want(cfg, queries, buffers, positions);
+    session.stats.point_work += cfg.session_work() - work;
+    if let Err(exhaustion) = wanted {
+        return refuse(out, exhaustion, Phase::Points);
+    }
 
     let work = cfg.session_work();
     let got = cache.get_with_fact(image, index, imports, function, FlowOptions::LOCATE, cfg);
@@ -351,7 +382,14 @@ fn answer(
         if let Err(exhaustion) = placed? {
             return refuse(out, exhaustion, Phase::Points);
         }
-        return points_into(queries, buffers, image.image_base().0, out).map(|()| None);
+        let resolve = Presenter::new(tables, flow, solution);
+        let work = cfg.session_work();
+        let formed = points_into(queries, buffers, &resolve, solution, cfg, out);
+        session.stats.answer_work += cfg.session_work() - work;
+        return match formed? {
+            Ok(()) => Ok(None),
+            Err(exhaustion) => refuse(out, exhaustion, Phase::Answers),
+        };
     }
 
     // Three passes over the calls and the stubs of the try/finally frames,
@@ -460,17 +498,28 @@ fn answer(
 
     let (work, redecode) = (cfg.session_work(), cfg.redecode_work());
     let analysed = analyse(session, image, flow, cfg, buffers);
+    session.stats.analysis_work += cfg.session_work() - work;
+    session.stats.analysis_redecode += cfg.redecode_work() - redecode;
+    // The answers are formed before the solution goes to the cache, which
+    // may drop it.
+    let work = cfg.session_work();
     let (verdict, kept) = match analysed {
-        Ok(Ok(solution)) => (Ok(Ok(())), cache.keep_fact(cfg, solution)),
+        Ok(Ok(solution)) => {
+            let resolve = Presenter::new(tables, flow, &solution);
+            let formed = points_into(queries, buffers, &resolve, &solution, cfg, out);
+            let verdict = formed.map(|formed| {
+                formed.map_err(|exhaustion| Failed::Refused(exhaustion, Phase::Answers))
+            });
+            (verdict, cache.keep_fact(cfg, solution))
+        }
         Ok(Err(failed)) => (Ok(Err(failed)), false),
         Err(error) => (Err(error), false),
     };
+    session.stats.answer_work += cfg.session_work() - work;
     session.stats.analyses += 1;
     session.stats.facts_kept += u64::from(kept);
-    session.stats.analysis_work += cfg.session_work() - work;
-    session.stats.analysis_redecode += cfg.redecode_work() - redecode;
     match verdict? {
-        Ok(()) => points_into(queries, buffers, image.image_base().0, out).map(|()| None),
+        Ok(()) => Ok(None),
         Err(Failed::Degraded(cause)) => {
             all(out, Evidence::Degraded(cause));
             Ok(None)
@@ -501,6 +550,9 @@ pub(crate) fn analyse(
         located,
         states,
         scratch,
+        wanted,
+        first,
+        reads,
     } = buffers;
     let instructions: u64 = flow
         .blocks
@@ -528,6 +580,11 @@ pub(crate) fn analyse(
         &mut observer,
         |budget, program, solution, observer| {
             observer.replayed = true;
+            let mut reads = Reads {
+                wanted: wanted.as_slice(),
+                first: first.as_slice(),
+                reads: reads.as_mut_slice(),
+            };
             let replayed = points::replay(
                 budget,
                 program,
@@ -535,6 +592,7 @@ pub(crate) fn analyse(
                 observer.finder.located(),
                 states,
                 scratch,
+                &mut reads,
             );
             if replayed.is_ok() && observer.reader.needs_dataflow() {
                 observer.proof = dataflow::kept_in_program(budget, flow, program, solution);
@@ -591,56 +649,281 @@ pub(crate) fn analyse(
     })
 }
 
-/// The answers of `queries` from the states at the located points.
+/// The stack position that a location reads, if it reads one.
+fn position(location: Location) -> Option<Position> {
+    match location {
+        Location::Stack(offset) => Some(Position::Stack(offset)),
+        Location::Frame(offset) => Some(Position::Frame(offset)),
+        _ => None,
+    }
+}
+
+/// Work of listing the `positions` that `queries` read at their `points`,
+/// one unit per query, per point and for the end of the index.
+fn want_work(queries: usize, points: usize) -> u64 {
+    (queries as u64)
+        .saturating_add(points as u64)
+        .saturating_add(1)
+}
+
+/// Lists in `buffers` the `positions` stack positions that `queries` read,
+/// in their order, with the first of each point among `buffers.vas`, the
+/// buffers grown and the passes paid first. Nothing without positions.
+fn want(
+    cfg: &mut CfgBudget<'_>,
+    queries: &[ValueQuery],
+    buffers: &mut Buffers,
+    positions: usize,
+) -> Result<(), Exhaustion> {
+    buffers.wanted.clear();
+    buffers.first.clear();
+    buffers.reads.clear();
+    if positions == 0 {
+        return Ok(());
+    }
+    let points = buffers.vas.len();
+    cfg.charge_work(want_work(queries.len(), points), WorkKind::Query)
+        .map_err(|stop| Exhaustion::Cfg(stop.resource()))?;
+    let parent = cfg.parent_mut();
+    grow(parent, &mut buffers.wanted, positions)
+        .and_then(|()| grow(parent, &mut buffers.reads, positions))
+        .and_then(|()| grow(parent, &mut buffers.first, points + 1))
+        .map_err(|error| Exhaustion::Cfg(CfgStop::Budget(error).resource()))?;
+    let mut point = 0usize;
+    buffers.first.push(0);
+    for query in queries {
+        while buffers.vas[point] != query.point.va() {
+            point += 1;
+            buffers.first.push(buffers.wanted.len() as u32);
+        }
+        if let Some(position) = position(query.location) {
+            buffers.wanted.push(Wanted {
+                after: query.point.follows(),
+                position,
+            });
+        }
+    }
+    while buffers.first.len() <= points {
+        buffers.first.push(buffers.wanted.len() as u32);
+    }
+    buffers.reads.resize(positions, Read::Absent);
+    Ok(())
+}
+
+/// What the answers of one flow read besides the states, the tables of its
+/// image and the calls of the flow with their effects in the solution.
+pub(crate) struct Presenter<'p, 'a> {
+    image: &'a PeView<'a>,
+    imports: &'p ImportTable<'a>,
+    exports: &'p ExportTable<'a>,
+    calls: &'p [CallRef],
+    solution: &'p Solution,
+    work: u64,
+}
+
+impl<'p, 'a> Presenter<'p, 'a> {
+    pub(crate) fn new(tables: &FlowTables<'p, 'a>, flow: &'p Flow, solution: &'p Solution) -> Self {
+        let (image, imports, exports) = (tables.image, tables.imports, tables.exports);
+        let work = symbol_work(image, imports, exports)
+            .saturating_add(1)
+            .saturating_add(searched(flow.calls.len()));
+        Self {
+            image,
+            imports,
+            exports,
+            calls: &flow.calls,
+            solution,
+            work,
+        }
+    }
+}
+
+/// Work of classifying one number by `image`. One unit for its RVA and one
+/// for the kind, two searches of the import slots and a look at the slots
+/// next to the one found, a search of the addresses of the exports and one
+/// look at the first, and a search of the sections.
+pub(crate) fn symbol_work(
+    image: &PeView<'_>,
+    imports: &ImportTable<'_>,
+    exports: &ExportTable<'_>,
+) -> u64 {
+    4 + 2 * searched(imports.slot_records())
+        + searched(exports.address_records())
+        + searched(image.sections().len())
+}
+
+impl Resolve for Presenter<'_, '_> {
+    fn base(&self) -> u64 {
+        self.image.image_base().0
+    }
+
+    fn atom_work(&self) -> u64 {
+        self.work
+    }
+
+    fn symbol(&self, value: u32) -> Option<Symbol> {
+        let va = Va(u64::from(value));
+        let rva = self.image.va_to_rva(va)?;
+        let kind = if self.imports.by_slot(rva).is_some() {
+            SymbolKind::Import
+        } else if self.exports.ordinals_at(rva).next().is_some() {
+            SymbolKind::Export
+        } else if self.image.section_at(rva)?.executable {
+            SymbolKind::Code
+        } else {
+            SymbolKind::Data
+        };
+        Some(Symbol { va, kind })
+    }
+
+    fn result(&self, site: u32) -> Option<Gpr> {
+        let index = self
+            .calls
+            .binary_search_by_key(&site, |call| call.site_rva)
+            .ok()?;
+        let result = self.solution.summary(index)?.result.0;
+        (result.count_ones() == 1).then(|| result.trailing_zeros() as Gpr)
+    }
+}
+
+/// The value of `location`, a register or part of one, in the registers of a
+/// point, with the atoms of its set.
+fn register_value(
+    registers: &points::Registers,
+    location: Location,
+    solution: &Solution,
+) -> (dataflow::Value, [dataflow::Value; SET_ATOMS]) {
+    match location {
+        Location::Reg(reg) => {
+            let mut atoms = [dataflow::Value::BOT; SET_ATOMS];
+            for (slot, &atom) in atoms.iter_mut().zip(registers.atoms(reg)) {
+                *slot = atom;
+            }
+            (registers.reg(reg), atoms)
+        }
+        Location::SubReg { reg, width, high } => {
+            let part = match (width, high) {
+                (Width::Word, _) => Part::Low16,
+                (Width::Byte, false) => Part::Low8,
+                (Width::Byte, true) => Part::High8,
+            };
+            let value = registers.reg(reg);
+            let read = dataflow::read_part(value, part, solution.sets());
+            (read, [dataflow::Value::BOT; SET_ATOMS])
+        }
+        _ => (dataflow::Value::BOT, [dataflow::Value::BOT; SET_ATOMS]),
+    }
+}
+
+/// Work of a part of a register besides its presentation, the known bits of
+/// a set.
+const PART_WORK: u64 = SET_ATOMS as u64;
+
+/// The answers of `queries` from the states at the located points and the
+/// positions read there, each paid before it is formed. A refusal takes
+/// back the answers of the function already formed.
 fn points_into(
     queries: &[ValueQuery],
     points: &Buffers,
-    base: u64,
+    resolve: &Presenter<'_, '_>,
+    solution: &Solution,
+    cfg: &mut CfgBudget<'_>,
     out: &mut Vec<ValueAnswer>,
-) -> Result<(), CfgError> {
+) -> Result<Result<(), Exhaustion>, CfgError> {
     let Buffers {
         vas,
         located,
         states,
+        reads,
         ..
     } = points;
+    let start = out.len();
+    let mut next_read = 0usize;
     for query in queries {
         let at = vas
             .binary_search(&query.point.va())
             .map_err(|_| CfgError::Internal("a point that was not placed"))?;
-        let not = |cause| without(query, Evidence::NotAnalyzed(cause));
-        let answer = match located[at] {
-            Located::Absent => not(NotAnalyzed::NotInFlow),
-            Located::Inside => not(NotAnalyzed::InsideInstruction),
-            Located::Start { control, .. } => {
-                let point = states[at].ok_or(CfgError::Internal("a placed point without state"))?;
-                let state = match query.point {
-                    Point::Before(_) => Some(point.before),
-                    Point::After(_) => continues(control).then_some(point.after),
-                };
-                match (state, query.location) {
-                    (_, Location::Reg(reg)) if usize::from(reg) >= GPRS => {
-                        not(NotAnalyzed::InvalidRegister)
-                    }
-                    (None, _) => not(NotAnalyzed::OnBranch),
-                    (Some(state), _) if !state.reached() => not(NotAnalyzed::Unreached),
-                    (Some(state), Location::Reg(reg)) => {
-                        let value = state.reg(reg);
-                        match Value::of(value.kind(), state.atoms(reg), base) {
-                            Some(found) => ValueAnswer::proven(
-                                found,
-                                value.hypotheses(),
-                                state.reach_hypotheses(),
-                            ),
-                            None => not(NotAnalyzed::Unreached),
-                        }
-                    }
-                }
+        let read = match position(query.location) {
+            Some(_) => {
+                let read = reads
+                    .get(next_read)
+                    .copied()
+                    .ok_or(CfgError::Internal("a position that was not listed"))?;
+                next_read += 1;
+                Some(read)
             }
+            None => None,
+        };
+        let not = |cause| without(query, Evidence::NotAnalyzed(cause));
+        let Located::Start { control, .. } = located[at] else {
+            out.push(match located[at] {
+                Located::Inside => not(NotAnalyzed::InsideInstruction),
+                _ => not(NotAnalyzed::NotInFlow),
+            });
+            continue;
+        };
+        let point = states[at].ok_or(CfgError::Internal("a placed point without state"))?;
+        let side = match query.point {
+            Point::Before(_) => Ok(point.before),
+            Point::After(_) if continues(control) => Ok(point.after),
+            Point::AfterCall(_) if calls(control) => Ok(point.after),
+            Point::AfterCall(_) => Err(NotAnalyzed::NotCall),
+            _ => Err(NotAnalyzed::OnBranch),
+        };
+        let registers = match side {
+            _ if !query.location.is_valid() => {
+                out.push(not(NotAnalyzed::InvalidRegister));
+                continue;
+            }
+            Err(cause) => {
+                out.push(not(cause));
+                continue;
+            }
+            Ok(registers) if !registers.reached() => {
+                out.push(not(NotAnalyzed::Unreached));
+                continue;
+            }
+            Ok(registers) => registers,
+        };
+        let ebp = registers.reg(EBP);
+        let (value, atoms, extra, part) = match (query.location, read) {
+            (_, None) => {
+                let (value, atoms) = register_value(&registers, query.location, solution);
+                let part = matches!(query.location, Location::SubReg { .. });
+                (value, atoms, HypothesisSet::EMPTY, part)
+            }
+            (_, Some(Read::NoFrame)) => {
+                out.push(not(NotAnalyzed::NoFrame));
+                continue;
+            }
+            (Location::Frame(_), Some(Read::Slot { value, atoms })) => {
+                (value, atoms, ebp.hypotheses(), false)
+            }
+            (_, Some(Read::Slot { value, atoms })) => (value, atoms, HypothesisSet::EMPTY, false),
+            (_, Some(Read::Absent)) => {
+                return Err(CfgError::Internal("a position of a reached point not read"));
+            }
+        };
+        let count = atoms.iter().take_while(|atom| !atom.is_bot()).count();
+        let work = present_work(count, resolve) + if part { PART_WORK } else { 0 };
+        if let Err(stop) = cfg.charge_work(work, WorkKind::Query) {
+            out.truncate(start);
+            return Ok(Err(Exhaustion::Cfg(stop.resource())));
+        }
+        let answer = match present(value, &atoms[..count], ebp, extra, resolve) {
+            Some((found, hypotheses)) => {
+                ValueAnswer::proven(found, hypotheses, registers.reach_hypotheses())
+            }
+            None => not(NotAnalyzed::Unreached),
         };
         out.push(answer);
     }
-    Ok(())
+    Ok(Ok(()))
+}
+
+/// Whether the instruction is a call.
+fn calls(control: FlowControl) -> bool {
+    matches!(control, FlowControl::Call | FlowControl::IndirectCall)
 }
 
 /// Whether the instruction goes on to the next one, alone or past a call.

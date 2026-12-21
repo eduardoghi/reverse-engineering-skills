@@ -190,6 +190,11 @@ impl<'a> ImportTable<'a> {
         (first, last)
     }
 
+    /// Records that the searches of the slots go through.
+    pub(crate) fn slot_records(&self) -> usize {
+        self.by_slot.len()
+    }
+
     /// Classifies an address as outside every import slot, unambiguously
     /// associated with one import, or covered by more than one slot.
     pub fn slot_at<'b>(&'b self, address: Rva) -> ImportSlot<'a, 'b> {
