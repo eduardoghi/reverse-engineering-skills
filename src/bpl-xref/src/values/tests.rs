@@ -1101,52 +1101,174 @@ fn a_position_of_the_frame_rests_on_the_hypotheses_of_ebp() {
     assert!(found_at(Location::Stack(0), Some(Read::Absent), &registers, &sets).is_err());
 }
 
+/// A PE32 image for the classification of numbers, with `imports`
+/// imports of one module in consecutive slots, `exports` exports two bytes
+/// apart in the code section, and `sections` sections, the code, the data
+/// that holds the tables, and data sections after them. Returns the image
+/// with the RVAs of the import slots, of the exports and of the sections.
+fn classified_image(
+    imports: u32,
+    exports: u32,
+    sections: u32,
+) -> (Vec<u8>, Vec<u32>, Vec<u32>, Vec<u32>) {
+    use locate_images::{put16, put32};
+    const HEADERS: u32 = 0x1000;
+    const TEXT: u32 = 0x1000;
+    const TEXT_SIZE: u32 = 0x1000;
+    const DATA: u32 = 0x2000;
+    const DATA_SIZE: u32 = 0x10000;
+    const EXTRA_SIZE: u32 = 0x200;
+    const OPTIONAL: usize = 0x98;
+    assert!(sections >= 2 && 2 * exports <= TEXT_SIZE);
+    let extra = |at: u32| DATA + DATA_SIZE + 0x1000 * at;
+    let image_size = extra(sections - 2);
+    let file = (HEADERS + TEXT_SIZE + DATA_SIZE + EXTRA_SIZE * (sections - 2)) as usize;
+    let mut data = vec![0u8; file];
+    data[..2].copy_from_slice(b"MZ");
+    put32(&mut data, 0x3c, 0x80);
+    data[0x80..0x84].copy_from_slice(b"PE\0\0");
+    put16(&mut data, 0x84, 0x14c);
+    put16(&mut data, 0x86, sections as u16);
+    let table = OPTIONAL + 96 + 16 * 8;
+    put16(&mut data, 0x94, (table - OPTIONAL) as u16);
+    put16(&mut data, 0x96, 0x2102);
+    put16(&mut data, OPTIONAL, 0x10b);
+    put32(&mut data, OPTIONAL + 28, BASE as u32);
+    put32(&mut data, OPTIONAL + 32, 0x1000);
+    put32(&mut data, OPTIONAL + 36, 0x200);
+    put32(&mut data, OPTIONAL + 56, image_size);
+    put32(&mut data, OPTIONAL + 60, HEADERS);
+    put32(&mut data, OPTIONAL + 92, 16);
+    let mut section = |index: u32, name: &[u8], rva: u32, size: u32, raw: u32, flags: u32| {
+        let header = table + 40 * index as usize;
+        data[header..header + name.len()].copy_from_slice(name);
+        put32(&mut data, header + 8, size);
+        put32(&mut data, header + 12, rva);
+        put32(&mut data, header + 16, size);
+        put32(&mut data, header + 20, raw);
+        put32(&mut data, header + 36, flags);
+    };
+    section(0, b".text", TEXT, TEXT_SIZE, HEADERS, 0x6000_0020);
+    section(
+        1,
+        b".data",
+        DATA,
+        DATA_SIZE,
+        HEADERS + TEXT_SIZE,
+        0xc000_0040,
+    );
+    let mut starts = vec![TEXT, DATA];
+    for at in 0..sections - 2 {
+        let raw = HEADERS + TEXT_SIZE + DATA_SIZE + EXTRA_SIZE * at;
+        section(at + 2, b".more", extra(at), EXTRA_SIZE, raw, 0x4000_0040);
+        starts.push(extra(at));
+    }
+    let at = |rva: u32| (HEADERS + TEXT_SIZE + rva - DATA) as usize;
+
+    // The exports, after a directory at the start of the data.
+    let export = DATA;
+    let addresses: Vec<u32> = (0..exports).map(|index| TEXT + 2 * index).collect();
+    put32(&mut data, OPTIONAL + 96, export);
+    put32(&mut data, OPTIONAL + 100, 0x28);
+    let eat = export + 0x40;
+    let names = eat + 4 * exports;
+    let ordinals = names + 4 * exports;
+    let mut strings = ordinals + 2 * exports;
+    put32(&mut data, at(export) + 16, 1);
+    put32(&mut data, at(export) + 20, exports);
+    put32(&mut data, at(export) + 24, exports);
+    put32(&mut data, at(export) + 28, eat);
+    put32(&mut data, at(export) + 32, names);
+    put32(&mut data, at(export) + 36, ordinals);
+    for (index, &rva) in addresses.iter().enumerate() {
+        // Names in the order of the index, so already sorted.
+        let name = format!("E{index:05}");
+        put32(&mut data, at(eat + 4 * index as u32), rva);
+        put32(&mut data, at(names + 4 * index as u32), strings);
+        put16(&mut data, at(ordinals + 2 * index as u32), index as u16);
+        let offset = at(strings);
+        data[offset..offset + name.len()].copy_from_slice(name.as_bytes());
+        strings += name.len() as u32 + 1;
+    }
+
+    // The imports, one module, after the exports.
+    let import = (strings + 0xf) & !0xf;
+    let lookup = import + 0x40;
+    let slots = lookup + 4 * (imports + 1);
+    let module = slots + 4 * (imports + 1);
+    let mut hints = module + 0x10;
+    put32(&mut data, OPTIONAL + 104, import);
+    put32(&mut data, OPTIONAL + 108, 40);
+    put32(&mut data, at(import), lookup);
+    put32(&mut data, at(import + 12), module);
+    put32(&mut data, at(import + 16), slots);
+    let offset = at(module);
+    data[offset..offset + 10].copy_from_slice(b"SYNTH.dll\0");
+    let mut slot_rvas = Vec::new();
+    for index in 0..imports {
+        let name = format!("F{index:05}");
+        put32(&mut data, at(lookup + 4 * index), hints);
+        put32(&mut data, at(slots + 4 * index), hints);
+        let offset = at(hints + 2);
+        data[offset..offset + name.len()].copy_from_slice(name.as_bytes());
+        hints += (2 + name.len() as u32 + 1 + 1) & !1;
+        slot_rvas.push(slots + 4 * index);
+    }
+    assert!(hints < DATA + DATA_SIZE);
+    (data, slot_rvas, addresses, starts)
+}
+
 /// The classification of a number pays, before it runs, for every
 /// comparison and look that the searches of the tables make, counted where
-/// they make them, in an image with many exports.
+/// they make them. Each image has one table large enough that its search
+/// costs more than the rest of the charge, so that each term of the charge
+/// is needed.
 #[test]
 fn the_classification_of_a_number_pays_for_each_search() {
-    let mut pe = Pe::new();
-    let names: Vec<String> = (0..100).map(|at| format!("E{at:02}")).collect();
-    for (at, name) in names.iter().enumerate() {
-        pe.export(name, locate_images::TEXT_RVA + 0x10 * at as u32);
-    }
-    let slot = locate_images::DATA_RVA + 0x900;
-    pe.import = Some(("Sleep".to_owned(), slot));
-    let data = pe.build();
-    let mut parent = Budget::default();
-    let view = PeView::parse(&data, &mut parent).unwrap();
-    let exports = ExportTable::parse(&view, &mut parent).unwrap();
-    let imports = ImportTable::parse(&view, &mut parent).unwrap();
-    assert!(exports.address_records() >= 100 && imports.slot_records() == 1);
-    let paid = symbol_work(&view, &imports, &exports);
-    let base = BASE as u32;
-    let mut numbers = vec![
-        (base + slot, Some(SymbolKind::Import)),
-        (
-            base + locate_images::TEXT_RVA + 0x10 * 100,
-            Some(SymbolKind::Code),
-        ),
-        (
-            base + locate_images::DATA_RVA + 0x40,
-            Some(SymbolKind::Data),
-        ),
-        (base + 0x10, None),
-        (base + locate_images::IMAGE_SIZE, None),
-        (7, None),
-    ];
-    numbers.extend((0..100).map(|at| {
-        let rva = locate_images::TEXT_RVA + 0x10 * at;
-        (base + rva, Some(SymbolKind::Export))
-    }));
     let mut most = 0;
-    for (number, kind) in numbers {
-        crate::LOOKED.with(|looked| looked.set(0));
-        let found = classify(&view, &imports, &exports, number);
-        let looked = crate::LOOKED.with(std::cell::Cell::get);
-        assert_eq!(found.map(|symbol| symbol.kind), kind, "{number:#x}");
-        assert!(looked <= paid, "{number:#x} looked {looked} > {paid}");
-        most = most.max(looked);
+    for (imports, exports, sections) in [(1, 1, 2), (256, 1, 2), (1, 2048, 2), (1, 1, 64)] {
+        let (data, slots, addresses, starts) = classified_image(imports, exports, sections);
+        let mut parent = Budget::default();
+        let view = PeView::parse(&data, &mut parent).unwrap();
+        let exports_table = ExportTable::parse(&view, &mut parent).unwrap();
+        let imports_table = ImportTable::parse(&view, &mut parent).unwrap();
+        assert_eq!(imports_table.slot_records(), imports as usize);
+        assert_eq!(exports_table.address_records(), exports as usize);
+        assert_eq!(view.sections().len(), sections as usize);
+        let paid = symbol_work(&view, &imports_table, &exports_table);
+        let base = BASE as u32;
+        let mut numbers = vec![
+            (base + 0x10, None),
+            (base + view.image_size(), None),
+            (7, None),
+            // The last byte of the code, odd and so no export.
+            (base + 0x1fff, Some(SymbolKind::Code)),
+        ];
+        numbers.extend(
+            slots
+                .iter()
+                .map(|&rva| (base + rva, Some(SymbolKind::Import))),
+        );
+        numbers.extend(
+            addresses
+                .iter()
+                .map(|&rva| (base + rva, Some(SymbolKind::Export))),
+        );
+        numbers.extend(
+            starts[1..]
+                .iter()
+                .map(|&rva| (base + rva + 0x100, Some(SymbolKind::Data))),
+        );
+        let mut worst = 0;
+        for (number, kind) in numbers {
+            crate::LOOKED.with(|looked| looked.set(0));
+            let found = classify(&view, &imports_table, &exports_table, number);
+            let looked = crate::LOOKED.with(std::cell::Cell::get);
+            assert_eq!(found.map(|symbol| symbol.kind), kind, "{number:#x}");
+            assert!(looked <= paid, "{number:#x} looked {looked} > {paid}");
+            worst = worst.max(looked);
+        }
+        most = most.max(worst);
     }
     assert!(most > 0);
 }
