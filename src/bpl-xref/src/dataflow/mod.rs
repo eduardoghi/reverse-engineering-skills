@@ -92,6 +92,11 @@ use domain::Arena;
 pub(crate) use solve::Program;
 #[cfg(test)]
 pub(crate) use solve::STEP_WORK;
+/// Work that the replays for the points charged for the positions so far in this thread.
+#[cfg(test)]
+pub(crate) fn replayed() -> u64 {
+    solve::REPLAYED.with(std::cell::Cell::get)
+}
 use solve::{Block, Meter, Succ};
 use transfer::{Cx, NO_SUMMARY, Op, Src, View};
 
@@ -368,22 +373,30 @@ impl Solution {
             Ok(_) => budget
                 .charge_work(ops.len() as u64 * solve::STEP_WORK, WorkKind::Dataflow)
                 .map_err(|stop| PointError::Exhausted(Exhaustion::Cfg(stop.resource())))
-                .map(|()| {
-                    let mut state = self.states[at].clone();
-                    if state.reached() {
-                        let mut cx = Cx {
-                            summaries: &self.summaries,
-                            keys: &self.keys,
-                            arena: Arena::Reading(&self.sets),
-                        };
-                        for (op, site) in &ops {
-                            transfer::apply(&mut state, op, *site, &mut cx);
+                .and_then(|()| {
+                    let mut pay = |units| solve::charge_replay(budget, units);
+                    let mut cx = Cx {
+                        summaries: &self.summaries,
+                        keys: &self.keys,
+                        arena: Arena::Reading(&self.sets),
+                        pay: &mut pay,
+                        ranks: None,
+                    };
+                    let mut replay = || {
+                        let mut state = transfer::start(&self.states[at], &mut cx)?;
+                        if state.reached() {
+                            for (op, site) in &ops {
+                                transfer::apply(&mut state, op, *site, &mut cx)?;
+                            }
                         }
-                    }
-                    StateView {
-                        state,
-                        exact: self.exact,
-                    }
+                        Ok(state)
+                    };
+                    replay()
+                        .map_err(PointError::Exhausted)
+                        .map(|state| StateView {
+                            state,
+                            exact: self.exact,
+                        })
                 }),
         };
         drop(ops);
@@ -445,6 +458,10 @@ impl Meter for FlowMeter<'_, '_> {
             .map_err(|stop| Exhaustion::Cfg(stop.resource()))?;
         self.spent += units;
         Ok(())
+    }
+
+    fn memory(&self) -> u64 {
+        self.memory
     }
 
     fn hold(&mut self, bytes: u64) -> Result<(), Exhaustion> {
@@ -852,14 +869,17 @@ fn returns_kept(
         budget
             .charge_work(u64::from(block.ops) * solve::STEP_WORK, WorkKind::Dataflow)
             .map_err(|stop| Exhaustion::Cfg(stop.resource()))?;
-        let mut state = entry.clone();
+        let mut pay = |units| solve::charge_budget(budget, units);
         let mut cx = Cx {
             summaries,
             keys,
             arena: Arena::Reading(sets),
+            pay: &mut pay,
+            ranks: None,
         };
+        let mut state = transfer::start(entry, &mut cx)?;
         for (op, site) in program.ops(block).iter().zip(program.sites(block)) {
-            transfer::apply(&mut state, op, *site, &mut cx);
+            transfer::apply(&mut state, op, *site, &mut cx)?;
         }
         out.reached += 1;
         for (kept, reg) in out.kept.iter_mut().zip([EBX, ESI, EDI, EBP]) {
@@ -1195,12 +1215,15 @@ pub(crate) fn audit_program(
         let mut ebps = Vec::new();
         let mut seen = HypothesisSet::EMPTY;
         let exit = {
+            let mut pay = |units| meter.charge(units);
             let mut cx = Cx {
                 summaries: &program.summaries,
                 keys,
                 arena: Arena::Building(&mut sets),
+                pay: &mut pay,
+                ranks: None,
             };
-            program.exit_seen(block, entry, &mut cx, &mut seen, &mut ebps)
+            program.exit_seen(block, entry, &mut cx, &mut seen, &mut ebps)?
         };
         for succ in program.succs(block) {
             let incoming = if succ.exceptional {
@@ -1238,13 +1261,16 @@ pub(crate) fn audit_program(
             };
             audit.monotone_checks += 1;
             for (op, &site) in program.ops(block).iter().zip(program.sites(block)) {
+                let mut pay = |units| meter.charge(units);
                 let mut cx = Cx {
                     summaries: &program.summaries,
                     keys,
                     arena: Arena::Building(&mut sets),
+                    pay: &mut pay,
+                    ranks: None,
                 };
-                transfer::apply(&mut low, op, site, &mut cx);
-                transfer::apply(&mut high, op, site, &mut cx);
+                transfer::apply(&mut low, op, site, &mut cx)?;
+                transfer::apply(&mut high, op, site, &mut cx)?;
                 if !low.leq(&high, keys, &sets) {
                     audit.monotone_violations += 1;
                     break;

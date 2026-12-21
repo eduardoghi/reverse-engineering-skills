@@ -251,7 +251,9 @@ fn an_analysis_charges_the_merge_the_body_and_the_replay_it_does() {
             scratch: Vec::with_capacity(vas.len()),
         };
         let before = cfg.stats();
+        let replayed = crate::dataflow::replayed();
         let analysed = analyse(&mut session, &indexed.view, &flow, &mut cfg, &mut buffers).unwrap();
+        let positions = crate::dataflow::replayed() - replayed;
         let after = cfg.stats();
         assert!(analysed.is_ok());
         assert_eq!(session.effects.stats().bodies_kept, 1);
@@ -262,7 +264,7 @@ fn an_analysis_charges_the_merge_the_body_and_the_replay_it_does() {
         );
         assert_eq!(
             after.dataflow_work - before.dataflow_work,
-            dataflow_alone + proof + steps * crate::dataflow::STEP_WORK,
+            dataflow_alone + proof + steps * crate::dataflow::STEP_WORK + positions,
             "{points:x?}"
         );
         drop(analysed);

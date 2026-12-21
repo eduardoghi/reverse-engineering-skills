@@ -1647,7 +1647,14 @@ and a quota gives `Incomplete` with no state. The work is charged to the
 session before it runs and is bounded per analysis of a flow, both phases together, by
 `64 * instructions + 4096` units, and the entry states, the positions and the
 sets by `96 * instructions + 4096` bytes, both reported as
-`CfgResource::Dataflow`. `examples/dataflow_probe.rs FILE LABEL [SAMPLE]`
+`CfgResource::Dataflow`. Each operation pays its weight, and each search, walk, copy or shift
+of the positions pays before it runs a bound on its work that the transfer computes in
+constant time, one unit per key or listed position, as does the copy of the entry state of a
+block. The ranks of the offsets among the keys, a table of one byte per offset that the keys
+span, turn the search of a key into one read. The flow builds them at once for a span of at
+most 1024 offsets and, up to 4096, once the searches made without them cost what building
+them costs, and their bytes count toward the memory ceiling.
+`examples/dataflow_probe.rs FILE LABEL [SAMPLE]`
 measures the steps, the work and the memory per instruction of every flow,
 counts per exact flow the points with an unknown ESP, the accesses through a
 frame address that no position follows, the values that rest on the

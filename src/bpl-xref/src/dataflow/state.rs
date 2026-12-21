@@ -99,15 +99,30 @@ impl State {
         self.regs[usize::from(reg)]
     }
 
-    /// The value of the position at `index` of `keys`.
+    /// The value of the position at `index` of `keys`, by a search of the list
+    /// ([`Slots::find`]).
     pub fn slot(&self, index: usize, keys: &Keys) -> Value {
-        match self
-            .slots
-            .binary_search_by_key(&(index as u8), |&(at, _)| at)
-        {
-            Ok(found) => self.slots[found].1,
-            Err(_) => self.base.absent(keys[index]),
+        let found = self.slots.find(index, keys.len());
+        match self.slots.get(found) {
+            Some(&(at, value)) if usize::from(at) == index => value,
+            _ => self.base.absent(keys[index]),
         }
+    }
+
+    /// [`State::slot`], paid before it runs.
+    pub(crate) fn slot_paid<E>(
+        &self,
+        index: usize,
+        keys: &Keys,
+        pay: &mut impl FnMut(u64) -> Result<(), E>,
+    ) -> Result<Value, E> {
+        pay(self.slots.find_work(index, keys.len()))?;
+        Ok(self.slot(index, keys))
+    }
+
+    /// Positions that the list holds.
+    pub(crate) fn listed(&self) -> usize {
+        self.slots.len()
     }
 
     /// Sets the position at `index`, dropping it when it holds its initial
@@ -115,18 +130,26 @@ impl State {
     pub(crate) fn set_slot(&mut self, index: usize, value: Value, keys: &Keys) {
         let at = index as u8;
         let initial = self.base.absent(keys[index]);
-        match self.slots.binary_search_by_key(&at, |&(key, _)| key) {
-            Ok(found) if value == initial => self.slots.remove(found),
-            Ok(found) if self.slots[found].1 == value => {}
-            Ok(found) => self.slots.list()[found].1 = value,
-            Err(_) if value == initial => {}
-            Err(place) => {
+        let place = self.slots.find(index, keys.len());
+        let found = self.slots.get(place).is_some_and(|&(key, _)| key == at);
+        match self.slots.list() {
+            Some(list) if found && value == initial => {
+                list.tally(list.entries[place].1, keys[index] < 0, false);
+                list.entries.remove(place);
+                if list.entries.is_empty() {
+                    self.slots = Slots::EMPTY;
+                }
+            }
+            Some(list) if found => list.set(place, value, keys),
+            _ if value == initial => {}
+            Some(list) => {
                 // Exact capacity, since the bytes of the positions count
                 // toward the memory ceiling of the flow.
-                let list = self.slots.list();
-                list.reserve_exact(1);
-                list.insert(place, (at, value));
+                list.entries.reserve_exact(1);
+                list.entries.insert(place, (at, value));
+                list.tally(value, keys[index] < 0, true);
             }
+            None => self.slots = Slots::of(vec![(at, value)], keys),
         }
     }
 
@@ -198,6 +221,7 @@ impl State {
                 .enumerate()
                 .map(|(index, &value)| (index as u8, value)),
             |&(at, value)| value != base.absent(keys[usize::from(at)]),
+            keys,
         );
     }
 
@@ -207,6 +231,7 @@ impl State {
     pub(crate) fn forget(&mut self, keys: &Keys, locals: HypothesisSet, args: HypothesisSet) {
         let (mut low, mut high) = (self.base.locals.union(locals), self.base.args.union(args));
         for &(at, value) in self.slots.iter() {
+            spend(1);
             if keys[usize::from(at)] >= 0 {
                 high = high.union(value.hypotheses());
             } else {
@@ -229,30 +254,295 @@ impl State {
         };
     }
 
-    /// Every position with `locals` or `args` more, as a write that cannot
-    /// reach any of them unless those hypotheses fail.
-    pub(crate) fn assume_all(&mut self, keys: &Keys, locals: HypothesisSet, args: HypothesisSet) {
+    /// [`State::forget`], paid before it runs, one unit per listed position.
+    pub(crate) fn forget_paid<E>(
+        &mut self,
+        keys: &Keys,
+        locals: HypothesisSet,
+        args: HypothesisSet,
+        pay: &mut impl FnMut(u64) -> Result<(), E>,
+    ) -> Result<(), E> {
+        pay(self.slots.len() as u64)?;
+        self.forget(keys, locals, args);
+        Ok(())
+    }
+
+    /// Every position with `locals` or `args` more, as a write that cannot reach any of them
+    /// unless those hypotheses fail. The listed values take them in place, and the list is
+    /// built again, once and with its exact capacity, only when one of them now holds what the
+    /// base gives. Paid before each step, one unit per listed position, and as many more when
+    /// the list is built again.
+    pub(crate) fn assume_all<E>(
+        &mut self,
+        keys: &Keys,
+        locals: HypothesisSet,
+        args: HypothesisSet,
+        pay: &mut impl FnMut(u64) -> Result<(), E>,
+    ) -> Result<(), E> {
+        pay(self.slots.len() as u64)?;
         if has_locals(keys) {
             self.base.locals = self.base.locals.union(locals);
         }
         if has_args(keys) {
             self.base.args = self.base.args.union(args);
         }
-        if let Some(list) = &mut self.slots.0 {
-            for (at, value) in list.iter_mut() {
-                let added = if keys[usize::from(*at)] >= 0 {
-                    args
-                } else {
-                    locals
-                };
-                *value = value.assuming(added);
+        let base = self.base;
+        let differs = |&(at, value): &(u8, Value)| value != base.absent(keys[usize::from(at)]);
+        let Some(list) = self.slots.list() else {
+            return Ok(());
+        };
+        let mut kept = 0;
+        for at in 0..list.entries.len() {
+            spend(1);
+            let (index, value) = list.entries[at];
+            let added = if keys[usize::from(index)] >= 0 {
+                args
+            } else {
+                locals
+            };
+            list.set(at, value.assuming(added), keys);
+            kept += usize::from(differs(&list.entries[at]));
+        }
+        if kept != list.entries.len() {
+            pay(list.entries.len() as u64)?;
+            let slots = std::mem::take(&mut self.slots);
+            self.slots = Slots::exact(kept, slots.iter().copied(), differs, keys);
+        }
+        Ok(())
+    }
+
+    /// Sets each key of the indexes `range` to what `f` gives from its index and its value,
+    /// as [`State::set_slot`] on each of them in order gives, since a listed position never
+    /// holds what the base gives. The listed keys of the range change in place, and the list
+    /// is built again, once and with its exact capacity, only when a key enters or leaves it,
+    /// `f` giving again the value of each key that it did not list. So `f` must give the same
+    /// value for the same arguments. Paid before each step, the search of the range in the
+    /// list and one unit per key of the range, and, when the list is built again, one unit per
+    /// listed position and per key of the range.
+    pub(crate) fn rewrite<E>(
+        &mut self,
+        keys: &Keys,
+        range: std::ops::Range<usize>,
+        pay: &mut impl FnMut(u64) -> Result<(), E>,
+        mut f: impl FnMut(usize, Value) -> Value,
+    ) -> Result<(), E> {
+        if range.is_empty() {
+            return Ok(());
+        }
+        let len = self.slots.len();
+        pay(self.slots.find_work(range.start, keys.len()) + range.len() as u64)?;
+        let start = self.slots.find(range.start, keys.len());
+        let base = self.base;
+        let absent = |index: usize| base.absent(keys[index]);
+        let (mut inside, mut left, mut entered) = (0, 0, 0);
+        let mut list = self.slots.list();
+        for index in range.clone() {
+            spend(1);
+            match list.as_deref_mut() {
+                Some(list)
+                    if list
+                        .entries
+                        .get(start + inside)
+                        .is_some_and(|&(at, _)| usize::from(at) == index) =>
+                {
+                    let at = start + inside;
+                    inside += 1;
+                    list.set(at, f(index, list.entries[at].1), keys);
+                    left += usize::from(list.entries[at].1 == absent(index));
+                }
+                _ => entered += usize::from(f(index, absent(index)) != absent(index)),
             }
         }
-        // A position may now equal what the base gives.
-        let explicit: Vec<(u8, Value)> = self.slots.to_vec();
-        for (at, value) in explicit {
-            self.set_slot(usize::from(at), value, keys);
+        if left == 0 && entered == 0 {
+            return Ok(());
         }
+        pay((len + range.len()) as u64)?;
+        let kept = len - left + entered;
+        let old = std::mem::take(&mut self.slots);
+        if kept == 0 {
+            return Ok(());
+        }
+        let mut list = Vec::with_capacity(kept);
+        list.extend(old[..start].iter().inspect(|_| spend(1)));
+        let mut listed = old[start..start + inside].iter().peekable();
+        for index in range {
+            spend(1);
+            let value = match listed.next_if(|entry| usize::from(entry.0) == index) {
+                Some(&(_, value)) => value,
+                None => f(index, absent(index)),
+            };
+            if value != absent(index) {
+                list.push((index as u8, value));
+            }
+        }
+        list.extend(old[start + inside..].iter().inspect(|_| spend(1)));
+        debug_assert_eq!(list.len(), kept);
+        self.slots = Slots::of(list, keys);
+        Ok(())
+    }
+
+    /// Sets every key to what `f` gives from its side (`true` for the incoming arguments) and
+    /// its value, as [`State::rewrite`] over every key gives, when `f` depends on the value only
+    /// through its hypotheses and whether it may be a frame address. The keys that the list
+    /// leaves out then give one value for each side, since the base gives them the same
+    /// hypotheses and the same kind of address, so only the listed ones are set one by one. The
+    /// list is built again, once and with its exact capacity, only when a key enters or leaves
+    /// it. `split` is the number of local keys. Paid before each step, one unit per listed
+    /// position and two for the sides, and, when the list is built again, one unit per key and
+    /// per listed position.
+    fn rewrite_sides<E>(
+        &mut self,
+        keys: &Keys,
+        split: usize,
+        pay: &mut impl FnMut(u64) -> Result<(), E>,
+        f: impl Fn(bool, Value) -> Value,
+        unchanged: impl Fn(&List) -> bool,
+    ) -> Result<(), E> {
+        let len = self.slots.len();
+        pay(len as u64 + 2)?;
+        spend(2);
+        let base = self.base;
+        let absent = |index: usize| base.absent(keys[index]);
+        let side = |index: usize| (index < keys.len()).then(|| f(index >= split, absent(index)));
+        let (local, arg) = (side(0).filter(|_| split > 0), side(split));
+        let (mut left, mut locals) = (0, 0);
+        if let Some(list) = self.slots.list() {
+            if unchanged(list) {
+                // No listed value changes, so the walk is not needed.
+                (left, locals) = (0, usize::from(list.locals));
+            } else {
+                for at in 0..list.entries.len() {
+                    spend(1);
+                    let (index, value) = list.entries[at];
+                    let index = usize::from(index);
+                    list.set(at, f(index >= split, value), keys);
+                    left += usize::from(list.entries[at].1 == absent(index));
+                    locals += usize::from(index < split);
+                }
+            }
+        }
+        let enters = |value: Option<Value>, index: usize, unlisted: usize| {
+            unlisted * usize::from(value.is_some_and(|value| value != absent(index)))
+        };
+        let entered = enters(local, 0, split - locals)
+            + enters(arg, split, keys.len() - split - (len - locals));
+        if left == 0 && entered == 0 {
+            return Ok(());
+        }
+        pay((len + keys.len()) as u64)?;
+        let kept = len - left + entered;
+        let old = std::mem::take(&mut self.slots);
+        if kept == 0 {
+            return Ok(());
+        }
+        let mut list = Vec::with_capacity(kept);
+        let mut listed = old.iter().peekable();
+        for index in 0..keys.len() {
+            spend(1);
+            let value = match listed.next_if(|entry| usize::from(entry.0) == index) {
+                Some(&(_, value)) => value,
+                None if index < split => local.unwrap_or(absent(index)),
+                None => arg.unwrap_or(absent(index)),
+            };
+            if value != absent(index) {
+                list.push((index as u8, value));
+            }
+        }
+        debug_assert_eq!(list.len(), kept);
+        self.slots = Slots::of(list, keys);
+        Ok(())
+    }
+
+    /// Every position after `new` was written at an unknown place, with `locals` more on the
+    /// locals and `args` more on the incoming arguments, each one [`overwritten`], through
+    /// [`State::rewrite_sides`]. The listed values change only when one of them is not `Top`
+    /// or `TopF` as the result is, or lacks one of the hypotheses that its side adds, which
+    /// the counts of the list tell, so a write that changes no listed value walks none.
+    /// `split` is the number of local keys.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn smash<E>(
+        &mut self,
+        keys: &Keys,
+        split: usize,
+        new: Value,
+        locals: HypothesisSet,
+        args: HypothesisSet,
+        sets: &Sets,
+        pay: &mut impl FnMut(u64) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let flat = domain::flat(new, sets);
+        let unchanged = |list: &List| {
+            let tops = if domain::is_frame(flat) {
+                list.tops[1]
+            } else {
+                list.tops[0] + list.tops[1]
+            };
+            !new.is_bot()
+                && usize::from(tops) == list.entries.len()
+                && list.all_hold(true, new.hypotheses().union(locals))
+                && list.all_hold(false, new.hypotheses().union(args))
+        };
+        self.rewrite_sides(
+            keys,
+            split,
+            pay,
+            |arg, old| overwritten(old, new, if arg { args } else { locals }, sets),
+            unchanged,
+        )
+    }
+
+    /// Whether a key of the indexes `range` may hold a frame address, and the union of the
+    /// hypotheses of their values, as reading each of them gives. A side with a key of the
+    /// range that the list leaves out adds what the base gives there, the same at every local
+    /// and at every incoming argument but its offset. When the range holds every listed
+    /// position the counts of the list give them, otherwise the listed ones of the range are
+    /// read. `split` is the number of local keys. Paid before each step, the searches of the
+    /// list ([`Slots::find`]) for the ends of the range, and one unit per listed position
+    /// read.
+    pub(crate) fn read_range<E>(
+        &self,
+        keys: &Keys,
+        split: usize,
+        range: std::ops::Range<usize>,
+        pay: &mut impl FnMut(u64) -> Result<(), E>,
+    ) -> Result<(bool, HypothesisSet), E> {
+        let slots = &self.slots;
+        pay(slots.find_work(range.start, keys.len()) + slots.find_work(range.end, keys.len()))?;
+        let (from, to) = (
+            slots.find(range.start, keys.len()),
+            slots.find(range.end, keys.len()),
+        );
+        let (frame, hypotheses, locals, listed) = if from == 0 && to == slots.len() {
+            (
+                slots.frames(),
+                slots.hypotheses(),
+                slots.locals(),
+                slots.len(),
+            )
+        } else {
+            pay((to - from) as u64)?;
+            let (mut frame, mut hypotheses, mut locals) = (false, HypothesisSet::EMPTY, 0);
+            for &(at, value) in &slots[from..to] {
+                spend(1);
+                frame |= value.may_be_frame();
+                hypotheses = hypotheses.union(value.hypotheses());
+                locals += usize::from(usize::from(at) < split);
+            }
+            (frame, hypotheses, locals, to - from)
+        };
+        let (mut frame, mut hypotheses) = (frame, hypotheses);
+        let middle = split.clamp(range.start, range.end);
+        for (count, listed, index) in [
+            (middle - range.start, locals, range.start),
+            (range.end - middle, listed - locals, middle),
+        ] {
+            if count > listed {
+                let value = self.base.absent(keys[index]);
+                frame |= value.may_be_frame();
+                hypotheses = hypotheses.union(value.hypotheses());
+            }
+        }
+        Ok((frame, hypotheses))
     }
 
     /// Work of [`State::abstract_loop`], charged before it runs, one unit per register and
@@ -354,9 +644,12 @@ impl State {
         let form = form_base(&joined, base, keys);
         if form == base {
             self.base = base;
-            self.slots = Slots::exact(listed.kept, joined.into_iter(), |&(at, value)| {
-                value != base.absent(keys[usize::from(at)])
-            });
+            self.slots = Slots::exact(
+                listed.kept,
+                joined.into_iter(),
+                |&(at, value)| value != base.absent(keys[usize::from(at)]),
+                keys,
+            );
             return Ok(true);
         }
         pay(4 * all + 1)?;
@@ -447,7 +740,7 @@ impl State {
             spend(other.slots.len() as u64);
             other.slots.clone()
         } else {
-            Slots::exact(kept, other.slots.iter().copied(), differs)
+            Slots::exact(kept, other.slots.iter().copied(), differs, keys)
         };
         *self = State {
             regs: other.regs,
@@ -474,18 +767,18 @@ impl State {
         // left by the positions a transfer dropped.
         let base = self.base;
         let differs = |&(at, value): &(u8, Value)| value != base.absent(keys[usize::from(at)]);
-        let Some(list) = self.slots.0.as_deref_mut() else {
+        let Some(list) = self.slots.list() else {
             return;
         };
         let mut kept = 0;
-        for entry in list.iter_mut() {
+        for at in 0..list.entries.len() {
             spend(1);
-            entry.1 = domain::alpha(entry.1);
-            kept += usize::from(differs(entry));
+            list.set(at, domain::alpha(list.entries[at].1), keys);
+            kept += usize::from(differs(&list.entries[at]));
         }
-        if kept != list.len() || list.capacity() != list.len() {
+        if kept != list.entries.len() || list.entries.capacity() != list.entries.len() {
             let slots = std::mem::take(&mut self.slots);
-            self.slots = Slots::exact(kept, slots.iter().copied(), differs);
+            self.slots = Slots::exact(kept, slots.iter().copied(), differs, keys);
         }
     }
 
@@ -514,12 +807,10 @@ impl State {
         let regs = self.regs.iter().fold(HypothesisSet::EMPTY, |set, value| {
             set.union(value.hypotheses())
         });
-        self.slots.iter().fold(
-            regs.union(self.memory)
-                .union(self.base.locals)
-                .union(self.base.args),
-            |set, &(_, value)| set.union(value.hypotheses()),
-        )
+        regs.union(self.memory)
+            .union(self.base.locals)
+            .union(self.base.args)
+            .union(self.slots.hypotheses())
     }
 
     /// Whether every path to the point crosses a call that may not return.
@@ -558,7 +849,7 @@ thread_local! {
 }
 
 #[inline]
-fn spend(_units: u64) {
+pub(crate) fn spend(_units: u64) {
     #[cfg(test)]
     SPENT.with(|spent| spent.set(spent.get() + _units));
 }
@@ -571,6 +862,15 @@ pub(crate) struct Base {
     forgotten: bool,
     locals: HypothesisSet,
     args: HypothesisSet,
+}
+
+/// Most entries that a binary search over `n` sorted entries compares, `⌈log2 n⌉ + 1`, as
+/// `binary_search_by` and `partition_point` do.
+pub(crate) fn search_work(n: usize) -> u64 {
+    match n {
+        0 => 0,
+        n => u64::from(usize::BITS - (n - 1).leading_zeros()) + 1,
+    }
 }
 
 /// What [`State::join_listed`] gives. The joined keys, whether one of them rose, how many
@@ -734,12 +1034,94 @@ fn has_args(keys: &Keys) -> bool {
 /// in the keys. A state without any, the most common, holds one null
 /// pointer, so that a block entry stays near the size of its registers.
 // The box keeps the pointer thin, a `Vec` would add 16 bytes to every state.
-#[allow(clippy::box_collection)]
 #[derive(Clone, Debug, Default, Eq, Hash, PartialEq)]
-pub(crate) struct Slots(Option<Box<Vec<(u8, Value)>>>);
+pub(crate) struct Slots(Option<Box<List>>);
+
+/// The listed positions, with counts of their values that follow from the entries, so that
+/// equal lists have equal counts and the unions and checks that they answer need no walk.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct List {
+    entries: Vec<(u8, Value)>,
+    /// For the locals and for the incoming arguments, how many listed values hold each
+    /// hypothesis.
+    hypotheses: [[u8; 8]; 2],
+    /// Listed locals.
+    locals: u8,
+    /// Listed values that may be frame addresses.
+    frames: u8,
+    /// Listed values `Top` and `TopF`.
+    tops: [u8; 2],
+}
+
+impl List {
+    /// The counts of `entries`, positions of `keys`, which their building already paid.
+    fn new(entries: Vec<(u8, Value)>, keys: &Keys) -> List {
+        let mut list = List {
+            entries,
+            hypotheses: [[0; 8]; 2],
+            locals: 0,
+            frames: 0,
+            tops: [0; 2],
+        };
+        for at in 0..list.entries.len() {
+            let (index, value) = list.entries[at];
+            list.tally(value, keys[usize::from(index)] < 0, true);
+        }
+        list
+    }
+
+    /// Counts `value`, of a local when `local`, in, or out when `up` is false.
+    fn tally(&mut self, value: Value, local: bool, up: bool) {
+        let step = |count: &mut u8, counted: bool| {
+            if counted {
+                *count = if up { *count + 1 } else { *count - 1 };
+            }
+        };
+        let bits = value.hypotheses().bits();
+        for (bit, count) in self.hypotheses[usize::from(!local)].iter_mut().enumerate() {
+            step(count, bits & (1 << bit) != 0);
+        }
+        step(&mut self.locals, local);
+        step(&mut self.frames, value.may_be_frame());
+        step(&mut self.tops[0], value.kind() == Kind::Top);
+        step(&mut self.tops[1], value.kind() == Kind::TopF);
+    }
+
+    /// Sets the value of the entry at `at`, a position of `keys`.
+    fn set(&mut self, at: usize, value: Value, keys: &Keys) {
+        let (index, old) = self.entries[at];
+        if old != value {
+            let local = keys[usize::from(index)] < 0;
+            self.tally(old, local, false);
+            self.tally(value, local, true);
+            self.entries[at].1 = value;
+        }
+    }
+
+    /// Whether every listed value of a side (`local`) holds every hypothesis of `wanted`.
+    fn all_hold(&self, local: bool, wanted: HypothesisSet) -> bool {
+        let listed = if local {
+            self.locals
+        } else {
+            self.entries.len() as u8 - self.locals
+        };
+        (0..8).all(|bit| {
+            wanted.bits() & (1 << bit) == 0 || self.hypotheses[usize::from(!local)][bit] == listed
+        })
+    }
+}
 
 impl Slots {
     pub(crate) const EMPTY: Slots = Slots(None);
+
+    /// The list of `entries`, positions of `keys`, none when there are none.
+    fn of(entries: Vec<(u8, Value)>, keys: &Keys) -> Slots {
+        if entries.is_empty() {
+            Slots::EMPTY
+        } else {
+            Slots(Some(Box::new(List::new(entries, keys))))
+        }
+    }
 
     /// The `kept` entries of `entries` that `keep` accepts, in their order, allocated once
     /// with exact capacity, since the bytes of the positions count toward the memory ceiling
@@ -748,6 +1130,7 @@ impl Slots {
         kept: usize,
         entries: impl Iterator<Item = (u8, Value)>,
         keep: impl Fn(&(u8, Value)) -> bool,
+        keys: &Keys,
     ) -> Slots {
         if kept == 0 {
             return Slots::EMPTY;
@@ -755,25 +1138,60 @@ impl Slots {
         let mut list = Vec::with_capacity(kept);
         list.extend(entries.inspect(|_| spend(1)).filter(keep));
         debug_assert_eq!(list.len(), kept);
-        Slots(Some(Box::new(list)))
+        Slots::of(list, keys)
     }
 
-    fn list(&mut self) -> &mut Vec<(u8, Value)> {
-        self.0.get_or_insert_with(Box::default)
+    fn list(&mut self) -> Option<&mut List> {
+        self.0.as_deref_mut()
     }
 
-    fn remove(&mut self, index: usize) {
-        if let Some(list) = &mut self.0 {
-            list.remove(index);
-            if list.is_empty() {
-                self.0 = None;
-            }
-        }
+    /// Union of the hypotheses of the listed values.
+    fn hypotheses(&self) -> HypothesisSet {
+        self.0.as_ref().map_or(HypothesisSet::EMPTY, |list| {
+            let bits = (0..8)
+                .filter(|&bit| list.hypotheses.iter().any(|side| side[bit] != 0))
+                .fold(0u8, |bits, bit| bits | (1 << bit));
+            HypothesisSet::from_bits(bits)
+        })
+    }
+
+    /// Listed locals.
+    fn locals(&self) -> usize {
+        self.0.as_ref().map_or(0, |list| usize::from(list.locals))
+    }
+
+    /// Whether a listed value may be a frame address.
+    fn frames(&self) -> bool {
+        self.0.as_ref().is_some_and(|list| list.frames != 0)
+    }
+
+    /// Where the entries of the keys at `index` and after start, among `keys` keys. The
+    /// listed keys before `index` are distinct and below it, and those after are distinct
+    /// and at most `keys - index`, so the place lies in a window of
+    /// [`Slots::window`] gives, which a search of the window finds.
+    fn find(&self, index: usize, keys: usize) -> usize {
+        let (low, high) = self.window(index, keys);
+        low + self[low..high].partition_point(|&(at, _)| {
+            spend(1);
+            usize::from(at) < index
+        })
+    }
+
+    /// The entries between which [`Slots::find`] searches.
+    fn window(&self, index: usize, keys: usize) -> (usize, usize) {
+        let len = self.len();
+        ((len + index).saturating_sub(keys).min(len), index.min(len))
+    }
+
+    /// Most entries that [`Slots::find`] compares.
+    fn find_work(&self, index: usize, keys: usize) -> u64 {
+        let (low, high) = self.window(index, keys);
+        search_work(high - low)
     }
 
     fn heap_bytes(&self) -> u64 {
         self.0.as_ref().map_or(0, |list| {
-            (size_of::<Vec<(u8, Value)>>() + list.capacity() * size_of::<(u8, Value)>()) as u64
+            (size_of::<List>() + list.entries.capacity() * size_of::<(u8, Value)>()) as u64
         })
     }
 }
@@ -782,7 +1200,9 @@ impl std::ops::Deref for Slots {
     type Target = [(u8, Value)];
 
     fn deref(&self) -> &Self::Target {
-        self.0.as_deref().map_or(&[], Vec::as_slice)
+        self.0
+            .as_deref()
+            .map_or(&[], |list| list.entries.as_slice())
     }
 }
 
@@ -863,10 +1283,9 @@ impl State {
     /// Whether the list holds no room beyond its positions, so that its bytes are those of
     /// its positions.
     pub(crate) fn slots_are_exact(&self) -> bool {
-        self.slots
-            .0
-            .as_ref()
-            .is_none_or(|list| !list.is_empty() && list.capacity() == list.len())
+        self.slots.0.as_ref().is_none_or(|list| {
+            !list.entries.is_empty() && list.entries.capacity() == list.entries.len()
+        })
     }
 
     /// [`State::leq`] in the arena of the tests.

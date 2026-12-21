@@ -167,9 +167,11 @@ fn after_an_instruction_is_the_transfer_of_before_it() {
                 summaries: &solution.summaries,
                 keys: solution.keys(),
                 arena: Arena::Reading(solution.sets()),
+                pay: &mut |_| Ok(()),
+                ranks: None,
             };
             let site = (instruction.address.0 - base) as u32;
-            transfer::apply(&mut after, &op, site, &mut cx);
+            transfer::apply(&mut after, &op, site, &mut cx).expect("no quota");
             assert_eq!(
                 point.after,
                 Registers::of(&after, solution.sets()),
@@ -249,6 +251,7 @@ fn the_points_charge_the_instructions_steps_and_addresses_they_go_through() {
 
             let before = budget.stats();
             let redecode = budget.redecode_work();
+            let start = replayed();
             let mut points = buffers(&vas);
             solution
                 .states_at(budget, view, flow, &mut points)
@@ -258,7 +261,7 @@ fn the_points_charge_the_instructions_steps_and_addresses_they_go_through() {
             assert_eq!(after.query_work - before.query_work, query, "{set:x?}");
             assert_eq!(
                 after.dataflow_work - before.dataflow_work,
-                steps * STEP_WORK,
+                steps * STEP_WORK + replayed() - start,
                 "{set:x?}"
             );
             assert_eq!(

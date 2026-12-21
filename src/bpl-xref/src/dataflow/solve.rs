@@ -35,8 +35,9 @@ use std::collections::BinaryHeap;
 use super::domain::{Arena, EBP, ESP, GPRS, Kind, Sets, VALUE_HEIGHT, Value};
 use super::effects::CallSummary;
 use super::hypotheses::{Hypothesis, HypothesisSet};
-use super::state::{Keys, MAX_KEYS, State};
-use super::transfer::{self, Cx, NO_REG, Op, Place, apply, known_esp};
+use super::state::{Keys, MAX_KEYS, State, search_work};
+use super::transfer::{self, Cx, NO_REG, Op, Place, Ranks, apply, known_esp};
+use crate::cfg::{CfgBudget, WorkKind};
 use crate::locate::Exhaustion;
 
 /// Work of one transfer step.
@@ -107,7 +108,8 @@ impl Program {
 
     /// The state after the operations of `block` from `entry`, uniting into
     /// `seen` the hypotheses of the state at every point, with the frame
-    /// pointers that its handler edges ask for.
+    /// pointers that its handler edges ask for. The copy of the entry is paid to
+    /// `cx` before it runs.
     pub(crate) fn exit_seen(
         &self,
         block: &Block,
@@ -115,8 +117,8 @@ impl Program {
         cx: &mut Cx<'_>,
         seen: &mut HypothesisSet,
         ebps: &mut Vec<(u32, Value)>,
-    ) -> State {
-        let mut state = entry.clone();
+    ) -> Result<State, Exhaustion> {
+        let mut state = transfer::start(entry, cx)?;
         *seen = seen.union(state.hypotheses());
         let wanted = self
             .succs(block)
@@ -127,14 +129,14 @@ impl Program {
             if wanted.contains(&(at as u32)) {
                 ebps.push((at as u32, state.reg(EBP)));
             }
-            apply(&mut state, op, site, cx);
+            apply(&mut state, op, site, cx)?;
             *seen = seen.union(if touches_memory(op) {
                 state.hypotheses()
             } else {
                 regs_hypotheses(&state)
             });
         }
-        state
+        Ok(state)
     }
 }
 
@@ -177,10 +179,51 @@ pub enum VisitOrder {
 /// of its states.
 pub(crate) trait Meter {
     fn charge(&mut self, units: u64) -> Result<(), Exhaustion>;
+    /// The most bytes that the states of the iteration may hold.
+    fn memory(&self) -> u64 {
+        u64::MAX
+    }
     /// The bytes that the states of the iteration hold now.
     fn hold(&mut self, _bytes: u64) -> Result<(), Exhaustion> {
         Ok(())
     }
+}
+
+/// Charges `units` of the work of a transfer to `meter` and counts them in `work`. Work that
+/// costs nothing is not charged.
+pub(crate) fn charge(meter: &mut dyn Meter, work: &mut u64, units: u64) -> Result<(), Exhaustion> {
+    if units == 0 {
+        return Ok(());
+    }
+    meter.charge(units)?;
+    *work += units;
+    Ok(())
+}
+
+/// Charges `units` of the work of a transfer to `budget` as dataflow work. Work that costs
+/// nothing is not charged.
+pub(crate) fn charge_budget(budget: &mut CfgBudget<'_>, units: u64) -> Result<(), Exhaustion> {
+    if units == 0 {
+        return Ok(());
+    }
+    budget
+        .charge_work(units, WorkKind::Dataflow)
+        .map_err(|stop| Exhaustion::Cfg(stop.resource()))
+}
+
+// Work that the replays for the points charged for the positions, apart from their steps, so
+// that the tests add it to the weight of the steps.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static REPLAYED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// [`charge_budget`] for a replay up to the points that a reader asks for.
+pub(crate) fn charge_replay(budget: &mut CfgBudget<'_>, units: u64) -> Result<(), Exhaustion> {
+    charge_budget(budget, units)?;
+    #[cfg(test)]
+    REPLAYED.with(|replayed| replayed.set(replayed.get() + units));
+    Ok(())
 }
 
 /// A meter that never refuses, for the tests.
@@ -205,6 +248,9 @@ pub struct Counts {
     pub max_block_visits: u32,
     /// Work charged for the visits and the joins.
     pub work: u64,
+    /// Part of `work` that the transfers charged for the positions, beyond the weight of
+    /// each operation.
+    pub positions: u64,
 }
 
 /// Measures of the two phases of one fixed point.
@@ -339,7 +385,22 @@ pub(crate) fn iterate(
     queued[start] = true;
     queue.push(Reverse((priority[start], program.entry)));
     let mut hypotheses = HypothesisSet::EMPTY;
+    // The ranks of the offsets, charged before they are built and their table held with the
+    // states.
+    let rank_work = search_work(keys.len());
+    charge(meter, &mut counts.work, rank_work)?;
+    counts.positions += rank_work;
+    let mut ranks = Ranks::of(keys);
     let mut heap = 0u64;
+    if let Some(ranks) = &mut ranks
+        && ranks.wants_table(keys, meter.memory() / 2)
+    {
+        let work = Ranks::table_work(keys);
+        charge(meter, &mut counts.work, work)?;
+        counts.positions += work;
+        ranks.build(keys);
+        heap += ranks.bytes();
+    }
     let mut peak = 0u64;
     let mut ebps = Vec::new();
     while let Some(Reverse((_, at))) = queue.pop() {
@@ -354,15 +415,32 @@ pub(crate) fn iterate(
         counts.steps += u64::from(block.ops);
         ebps.clear();
         let (exit, havoc_base) = {
+            let mut pay = |units| {
+                charge(&mut *meter, &mut counts.work, units)?;
+                counts.positions += units;
+                Ok(())
+            };
             let mut cx = Cx {
                 summaries,
                 keys,
                 arena: Arena::Building(sets),
+                pay: &mut pay,
+                ranks: ranks.as_ref(),
             };
-            let exit = program.exit_seen(block, &entry[at], &mut cx, &mut hypotheses, &mut ebps);
+            let exit = program.exit_seen(block, &entry[at], &mut cx, &mut hypotheses, &mut ebps)?;
             (exit, entry[at].needs_return)
         };
         exit_esp[at] = exit.reg(ESP);
+        if let Some(ranks) = &mut ranks {
+            let room = meter.memory().saturating_sub(held(heap, sets)) / 2;
+            if ranks.wants_table(keys, room) {
+                let work = Ranks::table_work(keys);
+                charge(meter, &mut counts.work, work)?;
+                counts.positions += work;
+                ranks.build(keys);
+                heap += ranks.bytes();
+            }
+        }
         for succ in program.succs(block) {
             // A handler may run from any point of the block, so it is reached
             // only if the entry of the block is.
@@ -437,12 +515,15 @@ fn find_keys(
         }
         meter.charge(STEP_WORK * u64::from(block.ops))?;
         work += STEP_WORK * u64::from(block.ops);
-        let mut state = entry.clone();
+        let mut pay = |units| charge(&mut *meter, &mut work, units);
         let mut cx = Cx {
             summaries,
             keys: &[],
             arena: Arena::Reading(sets),
+            pay: &mut pay,
+            ranks: None,
         };
+        let mut state = transfer::start(entry, &mut cx)?;
         for (op, &site) in program.ops(block).iter().zip(program.sites(block)) {
             transfer::memory_operands(op, |mem| {
                 if matches!(mem.base, ESP | EBP)
@@ -453,7 +534,7 @@ fn find_keys(
                     found.push(offset);
                 }
             });
-            apply(&mut state, op, site, &mut cx);
+            apply(&mut state, op, site, &mut cx)?;
         }
     }
     found.sort_unstable();

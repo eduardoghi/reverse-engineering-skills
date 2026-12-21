@@ -16,7 +16,7 @@
 
 use super::domain::{Arena, GPRS, Gpr, Kind, SET_ATOMS, Sets, Value};
 use super::hypotheses::HypothesisSet;
-use super::solve::{Program, STEP_WORK};
+use super::solve::{self, Program, STEP_WORK};
 use super::state::State;
 use super::transfer::{self, Cx, Op};
 use super::{Solution, site_of, summary_index};
@@ -204,17 +204,20 @@ fn replay_block(
             .charge_work(u64::from(last + 1) * STEP_WORK, WorkKind::Dataflow)
             .map_err(|stop| Exhaustion::Cfg(stop.resource()))?;
     }
-    let mut state = entry.clone();
+    let mut pay = |units| solve::charge_replay(budget, units);
     let mut cx = Cx {
         summaries: &solution.summaries,
         keys: &solution.keys,
         arena: Arena::Reading(&solution.sets),
+        pay: &mut pay,
+        ranks: None,
     };
+    let mut state = transfer::start(entry, &mut cx)?;
     let mut cursor = 0usize;
     for (position, (op, site)) in ops.iter().zip(sites).enumerate().take(last as usize + 1) {
         let before = Registers::of(&state, &solution.sets);
         if state.reached() {
-            transfer::apply(&mut state, op, *site, &mut cx);
+            transfer::apply(&mut state, op, *site, &mut cx)?;
         }
         while let Some(&index) = at.get(cursor) {
             match located[index] {

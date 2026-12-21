@@ -1109,8 +1109,10 @@ fn check_fixpoint(
                     summaries: &program.summaries,
                     keys,
                     arena: Arena::Reading(sets),
+                    pay: &mut |_| Ok(()),
+                    ranks: None,
                 };
-                transfer::apply(&mut state, op, site, &mut cx);
+                transfer::apply(&mut state, op, site, &mut cx).expect("no quota");
             }
             if !alive {
                 break;

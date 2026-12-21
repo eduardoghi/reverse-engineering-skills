@@ -71,14 +71,17 @@ pub(crate) fn census(
         if !state.reached() {
             continue;
         }
+        // The census only measures, so its replays are not charged.
         let mut cx = Cx {
             summaries: &solution.summaries,
             keys,
             arena: Arena::Reading(solution.sets()),
+            pay: &mut |_| Ok(()),
+            ranks: None,
         };
         for (op, &site) in program.ops(block).iter().zip(program.sites(block)) {
             count(&mut census, &state, op, &cx);
-            transfer::apply(&mut state, op, site, &mut cx);
+            transfer::apply(&mut state, op, site, &mut cx).ok()?;
         }
         for succ in program.succs(block) {
             let target = succ.target as usize;

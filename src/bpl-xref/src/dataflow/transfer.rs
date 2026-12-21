@@ -48,7 +48,8 @@ use super::domain::{
 };
 use super::effects::{CallFlow, CallSummary, StackDelta, UNKNOWN_CALL};
 use super::hypotheses::{Hypothesis, HypothesisSet};
-use super::state::{Keys, State, overwritten};
+use super::state::{Keys, State, overwritten, search_work, spend};
+use crate::locate::Exhaustion;
 use crate::x86::{CodeSize, Instruction, MemoryOperand, OperandKind, Prefixes};
 
 /// Address part without a register.
@@ -234,6 +235,136 @@ pub(crate) struct Cx<'a> {
     pub summaries: &'a [CallSummary],
     pub keys: &'a Keys,
     pub arena: Arena<'a>,
+    /// Receives, before each step on the positions runs, the work it may do, one unit per
+    /// key or listed position that it reads, compares, copies or moves. A refusal stops the
+    /// transfer with the state partly changed, which only an analysis that stops with it
+    /// sees. The weight of the operation covers the rest.
+    pub pay: &'a mut dyn FnMut(u64) -> Result<(), Exhaustion>,
+    /// The ranks of the offsets among the keys, when the fixed point built them.
+    pub ranks: Option<&'a Ranks>,
+}
+
+/// Most offsets between the first key and the last one for which a flow builds the table of
+/// its [`Ranks`], one byte each, the bytes of the memory ceiling of every flow.
+pub(crate) const RANK_SPAN: usize = 4096;
+
+/// Most offsets for which the table is built before any search.
+pub(crate) const EAGER_SPAN: usize = 1024;
+
+/// The number of local keys and, once built, how many keys lie below each offset from the
+/// first key to the last, so that finding where an offset falls among the keys reads one byte
+/// instead of searching them. The table is built only once the searches it would have spared
+/// cost what it costs ([`Ranks::wants_table`]), so it never costs more than they did.
+pub(crate) struct Ranks {
+    locals: usize,
+    first: i64,
+    below: Vec<u8>,
+    /// Searches of the keys made without the table.
+    searched: std::cell::Cell<u64>,
+}
+
+impl Ranks {
+    /// The offsets from the first key of `keys` to the last one, when there are keys.
+    fn span(keys: &Keys) -> Option<usize> {
+        let (&first, &last) = (keys.first()?, keys.last()?);
+        Some((i64::from(last) - i64::from(first)) as usize + 1)
+    }
+
+    /// The ranks of `keys` without a table, when there are keys, by a search of the local keys,
+    /// [`search_work`] of the keys.
+    pub(crate) fn of(keys: &Keys) -> Option<Ranks> {
+        let first = i64::from(*keys.first()?);
+        let locals = keys.partition_point(|&key| {
+            spend(1);
+            key < 0
+        });
+        Some(Ranks {
+            locals,
+            first,
+            below: Vec::new(),
+            searched: std::cell::Cell::new(0),
+        })
+    }
+
+    /// Work of the table of `keys`, one unit per offset of the span and per key, none when it
+    /// spans more than [`RANK_SPAN`] offsets and is never built.
+    pub(crate) fn table_work(keys: &Keys) -> u64 {
+        Self::span(keys)
+            .filter(|&span| span <= RANK_SPAN)
+            .map_or(0, |span| (span + keys.len()) as u64)
+    }
+
+    /// Whether the table is still to build and the searches made without it cost, at
+    /// [`search_work`] of the keys each and the one unit of a lookup in the table less, at
+    /// least the [`Ranks::table_work`] of building it, and `room` bytes hold it.
+    pub(crate) fn wants_table(&self, keys: &Keys, room: u64) -> bool {
+        let work = Self::table_work(keys);
+        let spared = self.searched.get() * search_work(keys.len()).saturating_sub(1);
+        let bytes = work.saturating_sub(keys.len() as u64);
+        self.below.is_empty()
+            && work > 0
+            && (bytes <= EAGER_SPAN as u64 || spared >= work)
+            && bytes <= room
+    }
+
+    /// Builds the table by a walk that visits each offset of the span and each key once,
+    /// [`Ranks::table_work`] units.
+    pub(crate) fn build(&mut self, keys: &Keys) {
+        let span = Self::span(keys).unwrap_or(0);
+        self.below.reserve_exact(span);
+        let mut next = 0;
+        for offset in self.first..self.first + span as i64 {
+            spend(1);
+            while i64::from(keys[next]) < offset {
+                spend(1);
+                next += 1;
+            }
+            self.below.push(next as u8);
+        }
+    }
+
+    /// Bytes of the table.
+    pub(crate) fn bytes(&self) -> u64 {
+        self.below.capacity() as u64
+    }
+}
+
+/// The number of keys below `bound`, from the ranks when they give it, otherwise by a search
+/// of the keys. At most [`below_work`] units.
+fn below(keys: &Keys, ranks: Option<&Ranks>, bound: i64) -> usize {
+    match ranks {
+        Some(ranks) if bound == 0 => {
+            spend(1);
+            ranks.locals
+        }
+        Some(ranks) if !ranks.below.is_empty() => {
+            spend(1);
+            match bound - ranks.first {
+                at if at <= 0 => 0,
+                at => ranks
+                    .below
+                    .get(at as usize)
+                    .map_or(keys.len(), |&count| usize::from(count)),
+            }
+        }
+        _ => {
+            if let Some(ranks) = ranks {
+                ranks.searched.set(ranks.searched.get() + 1);
+            }
+            keys.partition_point(|&key| {
+                spend(1);
+                i64::from(key) < bound
+            })
+        }
+    }
+}
+
+/// Work of one [`below`] of `bound`.
+fn below_work(keys: &Keys, ranks: Option<&Ranks>, bound: i64) -> u64 {
+    match ranks {
+        Some(ranks) if bound == 0 || !ranks.below.is_empty() => 1,
+        _ => search_work(keys.len()),
+    }
 }
 
 /// Index of the 32-bit register that holds `register`.
@@ -676,20 +807,22 @@ pub(crate) fn place(state: &State, mem: Mem, sets: &Sets) -> (Place, HypothesisS
 
 /// The value that `mem` holds in `state`, loaded by the instruction at
 /// `site`.
-fn load(state: &State, mem: Mem, site: u32, cx: &Cx<'_>) -> Value {
+fn load(state: &State, mem: Mem, site: u32, cx: &mut Cx<'_>) -> Result<Value, Exhaustion> {
     let sets = cx.arena.sets();
     let (place, hypotheses) = place(state, mem, sets);
-    match place {
+    Ok(match place {
         Place::Frame(offset) => {
             let part = match mem.size {
                 4 => Part::Full,
                 2 => Part::Low16,
                 1 => Part::Low8,
-                _ => return Value::top_f(hypotheses),
+                _ => return Ok(Value::top_f(hypotheses)),
             };
-            match cx.keys.binary_search(&offset) {
-                Ok(index) => {
-                    let value = state.slot(index, cx.keys);
+            (cx.pay)(below_work(cx.keys, cx.ranks, i64::from(offset)))?;
+            let index = below(cx.keys, cx.ranks, i64::from(offset));
+            match cx.keys.get(index) {
+                Some(&key) if key == offset => {
+                    let value = state.slot_paid(index, cx.keys, &mut cx.pay)?;
                     let value = if part == Part::Full {
                         value
                     } else {
@@ -700,15 +833,15 @@ fn load(state: &State, mem: Mem, site: u32, cx: &Cx<'_>) -> Value {
                     };
                     value.assuming(hypotheses)
                 }
-                Err(_) => Value::top_f(hypotheses),
+                _ => Value::top_f(hypotheses),
             }
         }
         // Any position, or a value the memory holds while the escape is off.
         Place::AnyFrame => {
-            let slots = (0..cx.keys.len()).fold(state.memory, |set, index| {
-                set.union(state.slot(index, cx.keys).hypotheses())
-            });
-            Value::top_f(hypotheses.union(slots))
+            (cx.pay)(below_work(cx.keys, cx.ranks, 0))?;
+            let split = below(cx.keys, cx.ranks, 0);
+            let (_, slots) = state.read_range(cx.keys, split, 0..cx.keys.len(), &mut cx.pay)?;
+            Value::top_f(hypotheses.union(state.memory).union(slots))
         }
         // While the escape is off the value is not a frame address, if the
         // hypotheses of the memory hold.
@@ -720,12 +853,18 @@ fn load(state: &State, mem: Mem, site: u32, cx: &Cx<'_>) -> Value {
             },
             hypotheses.union(state.memory),
         ),
-    }
+    })
 }
 
 /// Writes `new` to `mem`. A strong write replaces a position it covers, a
 /// weak one (a value the operation does not model) makes it unknown.
-fn store(state: &mut State, mem: Mem, new: Value, strong: bool, cx: &Cx<'_>) {
+fn store(
+    state: &mut State,
+    mem: Mem,
+    new: Value,
+    strong: bool,
+    cx: &mut Cx<'_>,
+) -> Result<(), Exhaustion> {
     let sets = cx.arena.sets();
     let keys = cx.keys;
     let (place, hypotheses) = place(state, mem, sets);
@@ -741,12 +880,14 @@ fn store(state: &mut State, mem: Mem, new: Value, strong: bool, cx: &Cx<'_>) {
         Place::Segment => untracked(state),
         Place::Frame(offset) if mem.size != 0 => {
             let size = i32::from(mem.size);
-            let low = keys.partition_point(|&key| key <= offset.saturating_sub(4));
-            let high = keys.partition_point(|&key| key < offset.saturating_add(size));
+            // The write reaches the keys in `(offset - 4, offset + size)`.
+            let (low, high) = (i64::from(offset) - 3, i64::from(offset) + i64::from(size));
+            (cx.pay)(below_work(keys, cx.ranks, low) + below_work(keys, cx.ranks, high))?;
+            let (low, high) = (below(keys, cx.ranks, low), below(keys, cx.ranks, high));
             let mut covered = false;
-            for index in low..high {
-                let old = state.slot(index, keys);
-                let value = match (keys[index] == offset, mem.size, strong) {
+            state.rewrite(keys, low..high, &mut cx.pay, |index, old| {
+                covered |= keys[index] == offset && mem.size <= 4;
+                match (keys[index] == offset, mem.size, strong) {
                     (true, 4, true) => new.assuming(hypotheses),
                     (true, 1 | 2, true) => {
                         let part = if mem.size == 2 {
@@ -764,10 +905,8 @@ fn store(state: &mut State, mem: Mem, new: Value, strong: bool, cx: &Cx<'_>) {
                         )
                     }
                     _ => overwritten(old, new, hypotheses, sets),
-                };
-                covered |= keys[index] == offset && mem.size <= 4;
-                state.set_slot(index, value, keys);
-            }
+                }
+            })?;
             // A local position holds the value only if the address is the
             // one it seems. An incoming argument is reached by a pointer of
             // the caller.
@@ -781,52 +920,44 @@ fn store(state: &mut State, mem: Mem, new: Value, strong: bool, cx: &Cx<'_>) {
         // the frame cannot reach them, so the result only rises with the
         // state.
         Place::Frame(_) | Place::AnyFrame => {
-            smash(state, new, hypotheses, cx);
+            smash(state, new, hypotheses, cx)?;
             untracked(state);
         }
         Place::Other => {
             let alias = hypotheses.with(Hypothesis::NoAlias);
             if state.escaped {
-                smash(state, new, hypotheses, cx);
+                smash(state, new, hypotheses, cx)?;
             } else {
                 // No position changes unless the hypotheses that say so fail.
-                state.assume_all(keys, hypotheses, alias);
+                state.assume_all(keys, hypotheses, alias, &mut cx.pay)?;
             }
             untracked(state);
         }
     }
+    Ok(())
 }
 
 /// Every position unknown after `new` was written at an unknown place, the
 /// incoming arguments under H-NOALIAS too.
-fn smash(state: &mut State, new: Value, hypotheses: HypothesisSet, cx: &Cx<'_>) {
+fn smash(
+    state: &mut State,
+    new: Value,
+    hypotheses: HypothesisSet,
+    cx: &mut Cx<'_>,
+) -> Result<(), Exhaustion> {
     let keys = cx.keys;
+    let sets = cx.arena.sets();
     let alias = hypotheses.with(Hypothesis::NoAlias);
-    for (index, &key) in keys.iter().enumerate() {
-        let old = state.slot(index, keys);
-        let assumed = if key >= 0 { alias } else { hypotheses };
-        let value = overwritten(old, new, assumed, cx.arena.sets());
-        if value != old {
-            state.set_slot(index, value, keys);
-        }
-    }
+    (cx.pay)(below_work(keys, cx.ranks, 0))?;
+    let split = below(keys, cx.ranks, 0);
+    state.smash(keys, split, new, hypotheses, alias, sets, &mut cx.pay)
 }
 
 /// The value that `src` reads, zero-extended for a partial register.
-fn read(state: &State, src: Src, site: u32, cx: &Cx<'_>) -> Value {
+fn read(state: &State, src: Src, site: u32, cx: &mut Cx<'_>) -> Result<Value, Exhaustion> {
     match src {
-        Src::Reg(View { reg, part }) => {
-            let value = state.reg(reg);
-            if part == Part::Full {
-                value
-            } else {
-                Value::new(
-                    domain::read_part(domain::flat(value, cx.arena.sets()), part),
-                    value.hypotheses(),
-                )
-            }
-        }
-        Src::Imm(value) => Value::constant(value),
+        Src::Reg(view) => Ok(read_view(state, view, cx)),
+        Src::Imm(value) => Ok(Value::constant(value)),
         Src::Load(mem) => load(state, mem, site, cx),
     }
 }
@@ -846,8 +977,16 @@ fn write(state: &mut State, dst: View, new: Value, sets: &Sets) {
     state.regs[usize::from(dst.reg)] = value;
 }
 
-fn read_view(state: &State, view: View, cx: &Cx<'_>) -> Value {
-    read(state, Src::Reg(view), 0, cx)
+fn read_view(state: &State, View { reg, part }: View, cx: &Cx<'_>) -> Value {
+    let value = state.reg(reg);
+    if part == Part::Full {
+        value
+    } else {
+        Value::new(
+            domain::read_part(domain::flat(value, cx.arena.sets()), part),
+            value.hypotheses(),
+        )
+    }
 }
 
 /// The kind of `value` for the arithmetic.
@@ -856,13 +995,18 @@ fn flat(value: Value, cx: &Cx<'_>) -> Kind {
 }
 
 /// Applies `op`, the instruction at RVA `site`, to a reached state.
-pub(crate) fn apply(state: &mut State, op: &Op, site: u32, cx: &mut Cx<'_>) {
+pub(crate) fn apply(
+    state: &mut State,
+    op: &Op,
+    site: u32,
+    cx: &mut Cx<'_>,
+) -> Result<(), Exhaustion> {
     let esp = state.reg(ESP);
-    step(state, op, site, cx);
-    prune(state, esp, cx);
+    step(state, op, site, cx)?;
+    prune(state, esp, cx)
 }
 
-fn step(state: &mut State, op: &Op, site: u32, cx: &mut Cx<'_>) {
+fn step(state: &mut State, op: &Op, site: u32, cx: &mut Cx<'_>) -> Result<(), Exhaustion> {
     match *op {
         Op::Generic {
             reads,
@@ -877,11 +1021,14 @@ fn step(state: &mut State, op: &Op, site: u32, cx: &mut Cx<'_>) {
             if incomplete {
                 let any = Value::top_f(union_of(state, 0xff));
                 state.regs = [any; GPRS];
-                state.forget(cx.keys, any.hypotheses(), any.hypotheses());
+                state.forget_paid(cx.keys, any.hypotheses(), any.hypotheses(), &mut cx.pay)?;
                 state.escaped = true;
-                return;
+                return Ok(());
             }
-            let loaded = loaded.map(|mem| load(state, mem, site, cx));
+            let loaded = match loaded {
+                Some(mem) => Some(load(state, mem, site, cx)?),
+                None => None,
+            };
             let mut hypotheses = union_of(state, reads);
             let mut frame = untracked
                 || (0..GPRS as u8)
@@ -893,7 +1040,7 @@ fn step(state: &mut State, op: &Op, site: u32, cx: &mut Cx<'_>) {
             }
             let new = Value::any(frame, hypotheses);
             if let Some(mem) = stored {
-                store(state, mem, new, false, cx);
+                store(state, mem, new, false, cx)?;
             }
             let before = state.regs;
             for reg in 0..GPRS as u8 {
@@ -918,14 +1065,14 @@ fn step(state: &mut State, op: &Op, site: u32, cx: &mut Cx<'_>) {
             }
         }
         Op::Move { dst, src } => {
-            let value = read(state, src, site, cx);
+            let value = read(state, src, site, cx)?;
             write(state, dst, value, cx.arena.sets());
         }
         Op::Store { mem, src } => {
-            let value = read(state, src, site, cx);
-            store(state, mem, value, true, cx);
+            let value = read(state, src, site, cx)?;
+            store(state, mem, value, true, cx)?;
         }
-        Op::Binary { op, dst, src } => binary(state, op, dst, src, site, cx),
+        Op::Binary { op, dst, src } => binary(state, op, dst, src, site, cx)?,
         Op::Unary { op, dst } => {
             let a = read_view(state, dst, cx);
             let a_kind = flat(a, cx);
@@ -942,7 +1089,7 @@ fn step(state: &mut State, op: &Op, site: u32, cx: &mut Cx<'_>) {
                 cx.arena.sets(),
             );
         }
-        Op::Shift { op, dst, count } => shift(state, op, dst, count, site, cx),
+        Op::Shift { op, dst, count } => shift(state, op, dst, count, site, cx)?,
         Op::Lea {
             dst,
             base,
@@ -971,7 +1118,7 @@ fn step(state: &mut State, op: &Op, site: u32, cx: &mut Cx<'_>) {
             dst,
             src,
         } => {
-            let value = read(state, src, site, cx);
+            let value = read(state, src, site, cx)?;
             let kind = if signed {
                 domain::sign_extend(flat(value, cx), u32::from(width))
             } else {
@@ -986,7 +1133,7 @@ fn step(state: &mut State, op: &Op, site: u32, cx: &mut Cx<'_>) {
         }
         Op::CondMove { dst, src } => {
             let old = state.reg(dst.reg);
-            let value = read(state, src, site, cx);
+            let value = read(state, src, site, cx)?;
             write(state, dst, value, cx.arena.sets());
             let new = state.reg(dst.reg);
             state.regs[usize::from(dst.reg)] = domain::join(old, new, &mut cx.arena);
@@ -1005,9 +1152,9 @@ fn step(state: &mut State, op: &Op, site: u32, cx: &mut Cx<'_>) {
             write(state, b, va, cx.arena.sets());
         }
         Op::XchgMem { reg, mem } => {
-            let loaded = load(state, mem, site, cx);
+            let loaded = load(state, mem, site, cx)?;
             let old = read_view(state, reg, cx);
-            store(state, mem, old, true, cx);
+            store(state, mem, old, true, cx)?;
             write(state, reg, loaded, cx.arena.sets());
         }
         Op::Cdq => {
@@ -1023,12 +1170,12 @@ fn step(state: &mut State, op: &Op, site: u32, cx: &mut Cx<'_>) {
         }
         Op::Push { delta, src } => {
             let value = match src {
-                Some(src) => read(state, src, site, cx),
+                Some(src) => read(state, src, site, cx)?,
                 None => Value::top(HypothesisSet::EMPTY),
             };
             adjust_esp(state, delta);
             let size = delta.unsigned_abs().min(4) as u8;
-            store(state, Mem::stack(0, size), value, true, cx);
+            store(state, Mem::stack(0, size), value, true, cx)?;
         }
         Op::PushAll { delta } => {
             let size = (delta.unsigned_abs() / 8).min(4) as u8;
@@ -1045,7 +1192,7 @@ fn step(state: &mut State, op: &Op, site: u32, cx: &mut Cx<'_>) {
                         value.hypotheses(),
                     )
                 };
-                store(state, Mem::stack(offset, size), value, true, cx);
+                store(state, Mem::stack(offset, size), value, true, cx)?;
             }
             adjust_esp(state, delta);
         }
@@ -1055,13 +1202,13 @@ fn step(state: &mut State, op: &Op, site: u32, cx: &mut Cx<'_>) {
             delta,
         } => {
             let size = delta.unsigned_abs().min(4) as u8;
-            let loaded = load(state, Mem::stack(0, size), site, cx);
+            let loaded = load(state, Mem::stack(0, size), site, cx)?;
             adjust_esp(state, delta);
             if let Some(dst) = dst {
                 write(state, dst, loaded, cx.arena.sets());
             }
             if let Some(mem) = to {
-                store(state, mem, loaded, true, cx);
+                store(state, mem, loaded, true, cx)?;
             }
         }
         Op::PopAll { delta } => {
@@ -1070,7 +1217,7 @@ fn step(state: &mut State, op: &Op, site: u32, cx: &mut Cx<'_>) {
             let order = [5u8, 4, EBP, ESP, super::domain::EBX, EDX, ECX, EAX];
             for (at, reg) in order.into_iter().enumerate() {
                 let mem = Mem::stack(at as i32 * i32::from(size), size);
-                values[usize::from(reg)] = load(state, mem, site, cx);
+                values[usize::from(reg)] = load(state, mem, site, cx)?;
             }
             for reg in (0..GPRS as u8).filter(|&reg| reg != ESP) {
                 let value = values[usize::from(reg)];
@@ -1092,17 +1239,18 @@ fn step(state: &mut State, op: &Op, site: u32, cx: &mut Cx<'_>) {
         }
         Op::Leave => {
             state.regs[usize::from(ESP)] = state.reg(EBP);
-            let loaded = load(state, Mem::stack(0, 4), site, cx);
+            let loaded = load(state, Mem::stack(0, 4), site, cx)?;
             adjust_esp(state, 4);
             state.regs[usize::from(EBP)] = loaded;
         }
         Op::Call { summary } => {
             let summary = cx.summaries.get(summary as usize).unwrap_or(&UNKNOWN_CALL);
             let summary = *summary;
-            call(state, &summary, site, cx);
+            call(state, &summary, site, cx)?;
         }
         Op::Ret { pop } => adjust_esp(state, 4 + i32::from(pop)),
     }
+    Ok(())
 }
 
 fn adjust_esp(state: &mut State, delta: i32) {
@@ -1116,56 +1264,59 @@ fn adjust_esp(state: &mut State, delta: i32) {
 /// The positions after ESP went from `before` to its current value. Those
 /// it left behind become unknown, those below it when it was not known
 /// before, and all of them when it is not a known frame address.
-fn prune(state: &mut State, before: Value, cx: &Cx<'_>) {
+fn prune(state: &mut State, before: Value, cx: &mut Cx<'_>) -> Result<(), Exhaustion> {
     if cx.keys.is_empty() || !state.reached() {
-        return;
+        return Ok(());
     }
-    let keys = cx.keys;
+    let (keys, ranks) = (cx.keys, cx.ranks);
+    let below = |bound: i32| below(keys, ranks, i64::from(bound));
+    let work = |bound: i32| below_work(keys, ranks, i64::from(bound));
+    let dead = |_, old: Value| Value::top_f(old.hypotheses());
     match (before.kind(), state.reg(ESP).kind()) {
         (Kind::Entry { reg: ESP, delta: a }, Kind::Entry { reg: ESP, delta: b }) => {
             if b > a {
-                let low = keys.partition_point(|&key| key < a);
-                let high = keys.partition_point(|&key| key < b);
-                for index in low..high {
-                    let old = state.slot(index, keys);
-                    state.set_slot(index, Value::top_f(old.hypotheses()), keys);
-                }
+                (cx.pay)(work(a) + work(b))?;
+                let (low, high) = (below(a), below(b));
+                state.rewrite(keys, low..high, &mut cx.pay, dead)?;
             }
         }
         // From an unknown ESP every position below the new one is dead, as
         // after any rise to it, which keeps the transfer monotone.
         (_, Kind::Entry { reg: ESP, delta: b }) => {
-            let high = keys.partition_point(|&key| key < b);
-            for index in 0..high {
-                let old = state.slot(index, keys);
-                let value = Value::top_f(old.hypotheses());
-                if value != old {
-                    state.set_slot(index, value, keys);
-                }
-            }
+            (cx.pay)(work(b))?;
+            let high = below(b);
+            state.rewrite(keys, 0..high, &mut cx.pay, dead)?;
         }
         (_, _) => {
             let esp = state.reg(ESP).hypotheses();
-            state.forget(keys, esp, esp);
+            state.forget_paid(keys, esp, esp, &mut cx.pay)?;
         }
     }
+    Ok(())
 }
 
-fn binary(state: &mut State, op: BinOp, dst: View, src: Src, site: u32, cx: &mut Cx<'_>) {
+fn binary(
+    state: &mut State,
+    op: BinOp,
+    dst: View,
+    src: Src,
+    site: u32,
+    cx: &mut Cx<'_>,
+) -> Result<(), Exhaustion> {
     if src == Src::Reg(dst) {
         match op {
             // `sub r, r` and `xor r, r` give zero whatever `r` holds.
             BinOp::Sub | BinOp::Xor => {
                 write(state, dst, Value::constant(0), cx.arena.sets());
-                return;
+                return Ok(());
             }
             // `and r, r` and `or r, r` keep `r`.
-            BinOp::And | BinOp::Or => return,
+            BinOp::And | BinOp::Or => return Ok(()),
             BinOp::Add => {}
         }
     }
     let a = read_view(state, dst, cx);
-    let b = read(state, src, site, cx);
+    let b = read(state, src, site, cx)?;
     let (ka, kb) = (flat(a, cx), flat(b, cx));
     let kind = match op {
         BinOp::Add => domain::add(ka, kb),
@@ -1180,11 +1331,19 @@ fn binary(state: &mut State, op: BinOp, dst: View, src: Src, site: u32, cx: &mut
         Value::new(kind, a.hypotheses().union(b.hypotheses())),
         cx.arena.sets(),
     );
+    Ok(())
 }
 
-fn shift(state: &mut State, op: ShiftOp, dst: View, count: Src, site: u32, cx: &mut Cx<'_>) {
+fn shift(
+    state: &mut State,
+    op: ShiftOp,
+    dst: View,
+    count: Src,
+    site: u32,
+    cx: &mut Cx<'_>,
+) -> Result<(), Exhaustion> {
     let a = read_view(state, dst, cx);
-    let count_value = read(state, count, site, cx);
+    let count_value = read(state, count, site, cx)?;
     let hypotheses = a.hypotheses().union(count_value.hypotheses());
     let amount = match flat(count_value, cx) {
         Kind::Const(value) => Some(value & 31),
@@ -1197,7 +1356,7 @@ fn shift(state: &mut State, op: ShiftOp, dst: View, count: Src, site: u32, cx: &
         Some(0) => {
             let kept = state.reg(dst.reg);
             state.regs[usize::from(dst.reg)] = kept.assuming(count_value.hypotheses());
-            return;
+            return Ok(());
         }
         Some(amount) => {
             let operand = match (op, dst.part) {
@@ -1211,6 +1370,7 @@ fn shift(state: &mut State, op: ShiftOp, dst: View, count: Src, site: u32, cx: &
         None => domain::unknown(&[a_kind, flat(count_value, cx)]),
     };
     write(state, dst, Value::new(kind, hypotheses), cx.arena.sets());
+    Ok(())
 }
 
 /// The state after a call with `summary` at RVA `site`.
@@ -1234,8 +1394,15 @@ fn shift(state: &mut State, op: ShiftOp, dst: View, count: Src, site: u32, cx: &
 /// removes become `TopF`, since the callee may leave its own frame addresses
 /// there. For the same reason the escape turns on when the arguments it
 /// removes may reach the incoming ones, or ESP is an unknown frame address.
-pub(crate) fn call(state: &mut State, summary: &CallSummary, site: u32, cx: &mut Cx<'_>) {
-    let keys = cx.keys;
+pub(crate) fn call(
+    state: &mut State,
+    summary: &CallSummary,
+    site: u32,
+    cx: &mut Cx<'_>,
+) -> Result<(), Exhaustion> {
+    let (keys, ranks) = (cx.keys, cx.ranks);
+    let below = |bound: i32| below(keys, ranks, i64::from(bound));
+    let work = |bound: i32| below_work(keys, ranks, i64::from(bound));
     let esp = state.reg(ESP);
     let offset = match esp.kind() {
         Kind::Entry { reg: ESP, delta } => Some(delta),
@@ -1255,7 +1422,7 @@ pub(crate) fn call(state: &mut State, summary: &CallSummary, site: u32, cx: &mut
     // frame address that an earlier callee left.
     let mut given = state.escaped
         || match (offset, end) {
-            (Some(at), Some(end)) => !covered(keys, at, end),
+            (Some(at), Some(end)) => !covered(keys, ranks, at, end, &mut cx.pay)?,
             _ => esp.may_be_frame(),
         };
     // The end of what the callee may read, bounded only by a count it
@@ -1271,17 +1438,19 @@ pub(crate) fn call(state: &mut State, summary: &CallSummary, site: u32, cx: &mut
         given |= value.may_be_frame();
         received = received.union(value.hypotheses());
     }
-    for (index, &key) in keys.iter().enumerate() {
-        let passed = match (offset, reach) {
-            (Some(at), Some(reach)) => key >= at && key < reach,
-            _ => true,
-        };
-        if passed {
-            let value = state.slot(index, keys);
-            given |= value.may_be_frame();
-            received = received.union(value.hypotheses());
+    let passed = match (offset, reach) {
+        (Some(at), Some(reach)) => {
+            (cx.pay)(work(at) + work(reach))?;
+            let first = below(at);
+            first..below(reach).max(first)
         }
-    }
+        _ => 0..keys.len(),
+    };
+    (cx.pay)(work(0))?;
+    let split = below(0);
+    let (frame, hypotheses) = state.read_range(keys, split, passed, &mut cx.pay)?;
+    given |= frame;
+    received = received.union(hypotheses);
     let abi = received.with(Hypothesis::AbiAssumed);
     let destroyed = (summary.clobbers.0 | summary.result.0) as u8;
     let results = summary.result.0 as u8;
@@ -1324,25 +1493,22 @@ pub(crate) fn call(state: &mut State, summary: &CallSummary, site: u32, cx: &mut
     let stack = esp.hypotheses().union(summary.stack_hypotheses).union(abi);
     let alias = stack.with(Hypothesis::NoAlias);
     if given {
-        state.forget(keys, stack, alias);
+        state.forget_paid(keys, stack, alias, &mut cx.pay)?;
         state.escaped = true;
         state.memory = state.memory.union(abi);
     } else if let (Some(_), Some(end)) = (offset, end) {
         // The positions above the arguments stay under the hypotheses, those
         // below their end become any value.
-        state.assume_all(keys, stack, alias);
-        let below = keys.partition_point(|&key| key < end);
-        for index in 0..below {
-            let old = state.slot(index, keys);
-            let value = Value::top_f(old.hypotheses());
-            if value != old {
-                state.set_slot(index, value, keys);
-            }
-        }
+        state.assume_all(keys, stack, alias, &mut cx.pay)?;
+        (cx.pay)(work(end))?;
+        let dead = 0..below(end);
+        state.rewrite(keys, dead, &mut cx.pay, |_, old| {
+            Value::top_f(old.hypotheses())
+        })?;
         state.escaped |= reaches_args;
         state.memory = state.memory.union(abi);
     } else {
-        state.forget(keys, stack, alias);
+        state.forget_paid(keys, stack, alias, &mut cx.pay)?;
         state.escaped |= reaches_args;
         state.memory = state.memory.union(abi);
     }
@@ -1351,23 +1517,46 @@ pub(crate) fn call(state: &mut State, summary: &CallSummary, site: u32, cx: &mut
     if summary.flow != CallFlow::Returns {
         state.needs_return = true;
     }
+    Ok(())
 }
 
 /// Whether the positions of `keys`, four bytes each, cover every byte of
-/// `[start, end)`.
-fn covered(keys: &Keys, start: i32, end: i32) -> bool {
+/// `[start, end)`. A key that ends at or before `start` covers none, so the
+/// walk starts after them and stops at the first key at or after `end`.
+/// Paid before each step, two lookups of the keys ([`below`]) and then one
+/// unit per key in between and one more, if there is one.
+fn covered(
+    keys: &Keys,
+    ranks: Option<&Ranks>,
+    start: i32,
+    end: i32,
+    pay: &mut impl FnMut(u64) -> Result<(), Exhaustion>,
+) -> Result<bool, Exhaustion> {
+    let (first, last) = (i64::from(start) - 3, i64::from(end));
+    pay(below_work(keys, ranks, first) + below_work(keys, ranks, last))?;
+    let (first, last) = (below(keys, ranks, first), below(keys, ranks, last));
+    pay(((last + 1).min(keys.len()).saturating_sub(first)) as u64)?;
     let mut next = i64::from(start);
-    for &key in keys {
+    for &key in &keys[first..] {
+        spend(1);
         let key = i64::from(key);
         if next >= i64::from(end) {
             break;
         }
         if key > next {
-            return false;
+            return Ok(false);
         }
         next = next.max(key + 4);
     }
-    next >= i64::from(end)
+    Ok(next >= i64::from(end))
+}
+
+/// A copy of `entry` to apply operations to, paid before it runs, one unit per listed
+/// position.
+pub(crate) fn start(entry: &State, cx: &mut Cx<'_>) -> Result<State, Exhaustion> {
+    (cx.pay)(entry.listed() as u64)?;
+    spend(entry.listed() as u64);
+    Ok(entry.clone())
 }
 
 /// Whether `value` is an exact stack position that two points can compare.
@@ -1457,7 +1646,9 @@ pub(crate) fn apply_test(
             summaries,
             keys,
             arena: Arena::Building(sets),
+            pay: &mut |_| Ok(()),
+            ranks: None,
         };
-        apply(state, op, site, &mut cx);
+        let _ = apply(state, op, site, &mut cx);
     });
 }

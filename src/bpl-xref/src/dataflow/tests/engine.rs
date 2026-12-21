@@ -534,7 +534,7 @@ fn the_work_charged_is_the_work_done() {
                 // two per listed position.
                 for (counts, keys) in [(phases.first, 0), (metrics.counts, u64::from(phases.keys))]
                 {
-                    let joins = counts.work - 8 * counts.steps;
+                    let joins = counts.work - 8 * counts.steps - counts.positions;
                     let most = (8 + 12 * keys + 9) + (8 + 2 * keys);
                     assert!(joins <= most * counts.joins);
                 }
@@ -796,11 +796,15 @@ fn the_reader_charges_its_steps_and_stops_on_a_quota() {
             let result = analyse(budget, &setup.view, flow, &ConservativeEffects, FULL).unwrap();
             let solution = exact(&result);
             let before = (budget.stats().dataflow_work, budget.redecode_work());
+            let start = replayed();
             solution
                 .state_before(budget, &setup.view, flow, at(0x1013))
                 .unwrap();
-            // Nine operations before the `ret`, and the whole block decoded.
-            assert_eq!(budget.stats().dataflow_work - before.0, 9 * 8);
+            // Nine operations before the `ret`, and the work on the positions that they
+            // charged, and the whole block decoded.
+            let positions = replayed() - start;
+            assert!(positions > 0, "the operations write and read the frame");
+            assert_eq!(budget.stats().dataflow_work - before.0, 9 * 8 + positions);
             assert_eq!(budget.redecode_work() - before.1, 64 * 10);
         },
     );
