@@ -1167,7 +1167,7 @@ impl Slots {
 
     /// Where the entries of the keys at `index` and after start, among `keys` keys. The
     /// listed keys before `index` are distinct and below it, and those after are distinct
-    /// and at most `keys - index`, so the place lies in a window of
+    /// and at most `keys - index`, so the place lies in the window that
     /// [`Slots::window`] gives, which a search of the window finds.
     fn find(&self, index: usize, keys: usize) -> usize {
         let (low, high) = self.window(index, keys);
