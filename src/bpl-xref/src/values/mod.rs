@@ -2,12 +2,12 @@
 //!
 //! A query names a function by its start, a point of its flow (before or
 //! after an instruction, or after a call) and a location, a register, part of
-//! one, a stack position from the entry stack pointer or from EBP
-//! ([`ValueQuery`]). The answer comes
-//! from the local dataflow of the `FlowOptions::LOCATE` flow of the function,
-//! with the effects of its calls from the session's [`EffectCache`], and its
-//! evidence follows the flow ([`Evidence`]). Only a `Proven` answer may be
-//! stated ([`ValueAnswer::assert`]).
+//! one, or a stack position from the entry stack pointer or from EBP
+//! ([`ValueQuery`]). The answer comes from the local dataflow of the
+//! `FlowOptions::LOCATE` flow of the function, with the effects of its calls
+//! from the session's [`EffectCache`], and its evidence follows the flow
+//! ([`Evidence`]). Only a `Proven` answer may be stated
+//! ([`ValueAnswer::assert`]).
 //!
 //! [`crate::analysis::Analysis::values`] asks the queries in batches, each
 //! function once with all its queries. Per function, the flow comes from the

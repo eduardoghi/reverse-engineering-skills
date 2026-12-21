@@ -62,7 +62,8 @@ pub const CLAIM_BATCH: usize = 128;
 const LINEAR_PASSES: u64 = 4;
 /// Linear passes of a value query over its queries. The order, the distinct
 /// queries, their counts by evidence and, per function, the count of its
-/// points and stack positions, their list, their places and states and the
+/// points and stack positions, their list, the two passes of the replay over
+/// the list (before and after each point), their places and states and the
 /// answers.
 const VALUE_PASSES: u64 = 10;
 
