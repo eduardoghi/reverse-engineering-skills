@@ -455,3 +455,37 @@ fn the_ranks_give_what_a_search_of_the_keys_gives() {
         check(&ranks);
     }
 }
+
+/// The copy of the entry state of a block pays its listed positions before it runs, and the
+/// copy equals the entry.
+#[test]
+fn the_copy_of_an_entry_state_is_paid_before_it_runs() {
+    let mut random = 0x0c0f_e5ed;
+    let mut most = 0;
+    for keys in layouts() {
+        for _ in 0..200 {
+            let entry = state_on(&mut random, &keys);
+            SPENT.with(|spent| spent.set(0));
+            let mut paid = 0;
+            let copy = domain::with_test_sets(|sets| {
+                let mut cx = Cx {
+                    summaries: &[],
+                    keys: &keys,
+                    arena: domain::Arena::Building(sets),
+                    pay: &mut |units| {
+                        assert_eq!(SPENT.with(|spent| spent.get()), 0);
+                        paid += units;
+                        Ok(())
+                    },
+                    ranks: None,
+                };
+                transfer::start(&entry, &mut cx).expect("no quota")
+            });
+            let spent = SPENT.with(|spent| spent.get());
+            assert!(spent <= paid, "{spent} > {paid}");
+            assert_eq!(copy, entry);
+            most = most.max(spent);
+        }
+    }
+    assert_eq!(most, MAX_KEYS as u64);
+}
