@@ -83,7 +83,8 @@ pub(crate) enum Read {
 /// Work of one [`read`] of a state that lists `listed` positions among
 /// `keys` keys. One unit for the frame pointer and the copy, a search of the
 /// keys and one of the listed positions, whose window [`State::slot`]
-/// searches is never longer than the list.
+/// searches is never longer than the list. That unit pays for no comparison,
+/// so the count of the comparisons in the tests cannot require it.
 pub(crate) fn read_work(keys: usize, listed: usize) -> u64 {
     1 + search_work(keys) + search_work(listed)
 }

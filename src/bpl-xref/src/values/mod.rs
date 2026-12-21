@@ -734,10 +734,12 @@ impl<'p, 'a> Presenter<'p, 'a> {
 
 /// Work of classifying one number by `image`, two searches of the import
 /// slots, one of the addresses of the exports and one of the sections, each
-/// paid one unit above its comparisons, and four units more. Those eight
-/// units cover the six looks besides the comparisons, at its RVA, at the
-/// slots on each side of the one found and at that one, at the first export
-/// of the address and at the size of the section.
+/// paid one unit above its comparisons, and four units more. A
+/// classification looks at most four times besides its comparisons (its
+/// RVA and the slots around the one found, or its RVA, the first export of
+/// the address and the section), which the units above the searches
+/// already pay. The four units more are a margin kept on purpose, which no
+/// count of the work can require.
 pub(crate) fn symbol_work(
     image: &PeView<'_>,
     imports: &ImportTable<'_>,
@@ -794,6 +796,9 @@ impl Resolve for Presenter<'_, '_> {
             .binary_search_by_key(&site, |call| call.site_rva)
             .ok()?;
         let result = self.solution.summary(index)?.result.0;
+        // The effects give EAX or no result register, so a summary with more
+        // than one is not made, and no test can reach this guard. It keeps
+        // such a summary from naming one of them.
         (result.count_ones() == 1).then(|| result.trailing_zeros() as Gpr)
     }
 }
