@@ -1673,29 +1673,53 @@ diagnostic, and it and its views say so (`Solution::is_exact`,
 
 ### Value queries
 
-`Analysis::values` answers the value of a register before or after an
-instruction of a function (`values::ValueQuery`). No command uses it yet. The
-answer is read only through `ValueAnswer::assert`, which gives the value of a
-`Proven` answer alone, and `ValueAnswer::hint`, which gives any value with its
-evidence. In this version only a `Proven` answer has a value.
+`Analysis::values` answers the value of a location before or after an
+instruction of a function, or after a call (`values::ValueQuery`). The
+location is a register, a part of one (`AL`, `AH`, `AX`), the dword at an
+offset from the entry stack pointer (`Stack`) or the dword at an offset from
+EBP (`Frame`). No command uses it yet. The answer is read only through
+`ValueAnswer::assert`, which gives the value of a `Proven` answer alone, and
+`ValueAnswer::hint`, which gives any value with its evidence. In this version
+only a `Proven` answer has a value.
 
 - `Proven` comes from an exact flow and an exact dataflow that reached the
-  point. Its value is a constant, an entry value, an incoming argument, one of
-  two to four of those or of the values a load or a call gave (`OneOf`),
-  known bits, or `Top` with what is known (not a frame address, the load or
-  the call that gave it). It carries the hypotheses of the value (none for
-  the code alone, `RtlMeasured`, `AbiBodyUnderAbi` or `AbiAssumed` from the
-  calls crossed, `NoAlias`), none for any value (`Top(Any)`), and, apart,
-  the reach hypothesis `Returns` when the point is reached only if a call
-  returns.
+  point. Its value is a constant, a number that lands at an address the
+  image classifies (`Symbol`, an import slot, an export, code or data,
+  without a name), an entry value, an incoming argument, an address of the
+  frame in the coordinate of EBP where the frame is proven (`FrameAddr`), one
+  of two to four of those or of the values a load or a call gave (`Set`), the
+  value a load gave (`LoadOf`) or a call left in its result register
+  (`CallResult`), known bits, or `Top` with what is known (not a frame
+  address, the load or the call that gave a value that may be one). `LoadOf`
+  and `CallResult` name where a value comes from, never that two values are
+  equal. It carries the hypotheses of the value (none for the code alone,
+  `RtlMeasured`, `AbiBodyUnderAbi` or `AbiAssumed` from the calls crossed,
+  `NoAlias`, `EbpHandler`), those of EBP for a position of the frame, none
+  for any value (`Top(Any)`), and, apart, the reach hypothesis `Returns` when
+  the point is reached only if a call returns. For the calls crossed it
+  names every kind of evidence the value rests on, never which calls they
+  are, which the answer leaves out on purpose to keep its size.
 - `Degraded` gives the cause of a weak flow or of a stack conflict, without a
   value.
 - `Incomplete` gives the quota that stopped the flow, the effect of one of its
   calls, the analysis or the query, without a value.
 - `NotAnalyzed` is a start where no flow begins, a point outside the
   instructions of the flow or inside one, `After` an instruction that does not
-  go on to the next one alone (a branch, a return), a point the dataflow does
-  not reach, or a location that is not a general register.
+  go on to the next one alone (a branch, a return), `AfterCall` an instruction
+  that is not a call, a point the dataflow does not reach, a location that is
+  not a register or a part of one, or a position of the frame where the
+  dataflow does not prove that EBP holds `Entry(ESP, c)` (`NoFrame`).
+
+A stack position is what a load of a dword there gives, without hypotheses
+of an address, so the value of the position when its offset is one of the
+keys of the flow, any value otherwise. A position of the frame is the stack
+position at `c` plus its offset where EBP is `Entry(ESP, c)` at the point,
+and its answer also lists the hypotheses of EBP. An address of the frame is
+shown as `FrameAddr` only where EBP rests on no hypothesis that the answer
+does not already list, so the frame coordinate never weakens it, and as
+`Entry` of ESP otherwise. A load or a call whose value may be an address of
+the frame, or a call whose effect does not single out one result register,
+gives `Top` with its site, and a set with such an atom gives `Top`.
 
 Per function, the flow comes from the cache of the session, the targets of its
 calls not prepared yet are prepared with the same cache and session (the flow
@@ -1716,7 +1740,13 @@ point, and asked in batches of `VALUE_BATCH` (128). The sorts and the linear
 passes are charged before any flow, with the answers in the order of the
 input, the order and the distinct queries with their answers. A function is
 analysed once, with all its queries, in the batch where they begin, and the
-buffers of its points are charged as they grow. A function that a quota
+buffers of its points and of the positions they read are charged as they
+grow. The list of the positions costs a unit per query and per point, each
+read of a position the search of the keys and of the positions its state
+lists, and each answer, before it is formed, a unit, the classification of
+each of its numbers by the image and the search of the result register of
+each call it names, and a part of a register the known bits of a set.
+A function that a quota
 refused is refused again with that quota by every later query of the session,
 without any work, so a repeated query repeats its refusals. A cumulative quota
 of the session (`SessionWork`, `ParentWork`, `ParentMemory`, `Redecode`), which
@@ -1738,6 +1768,9 @@ effect, and their functions `Incomplete`.
 solutions and bodies.
 `examples/values_probe.rs FILE LABEL integral|limits [SAMPLE]` asks the ESP
 before every block and before and after every call of every indexed start.
+With `BPL_XREF_EXTRA=1` it also asks, at each call, EAX after it and AL, the
+frame position 8 and the stack position -4 before it, and with
+`BPL_XREF_VCALLS=FILE` the base register of each call through `[reg+disp]`.
 
 ### Measurements
 

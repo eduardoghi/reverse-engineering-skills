@@ -28,6 +28,19 @@ mod strings;
 mod symbols;
 #[cfg(test)]
 mod test_alloc;
+
+// Comparisons and looks of the searches in the tables of an image, counted
+// apart from what their callers charge, so that the tests compare both.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static LOOKED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[inline]
+pub(crate) fn look() {
+    #[cfg(test)]
+    LOOKED.with(|looked| looked.set(looked.get() + 1));
+}
 mod unicode_printable;
 pub mod values;
 pub mod x86;

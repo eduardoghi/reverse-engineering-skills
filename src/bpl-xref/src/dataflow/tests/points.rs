@@ -129,6 +129,7 @@ fn buffers(vas: &[Va]) -> Buffers {
         located: vec![Located::Absent; vas.len()],
         states: vec![None; vas.len()],
         scratch: Vec::with_capacity(vas.len()),
+        ..Buffers::default()
     }
 }
 

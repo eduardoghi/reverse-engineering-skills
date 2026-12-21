@@ -9,13 +9,13 @@ use bpl_xref::analysis::Analysis;
 use bpl_xref::cfg::{CfgBudget, CfgLimits, CfgResource, FlowCache, FlowOptions, UnresolvedReason};
 use bpl_xref::claim::Weakness;
 use bpl_xref::dataflow::{
-    DataflowOptions, DegradeCause, EAX, EBP, EBX, ECX, EDX, ESP, GPRS, Gpr, Hypothesis,
+    DataflowOptions, DegradeCause, EAX, EBP, EBX, ECX, EDI, EDX, ESI, ESP, GPRS, Gpr, Hypothesis,
     HypothesisSet, Kind, OriginKind, Value as DataflowValue, VisitOrder,
 };
 use bpl_xref::locate::Exhaustion;
 use bpl_xref::values::{
-    Atom, Evidence, Location, NotAnalyzed, Point, TopCause, VALUE_BATCH, Value, ValueAnswer,
-    ValueQuery,
+    Atom, Evidence, Location, NotAnalyzed, Point, Symbol, SymbolKind, TopCause, VALUE_BATCH, Value,
+    ValueAnswer, ValueQuery, Width,
 };
 use bpl_xref::{Budget, ClassIndex, CodeIndex, ExportTable, ImportTable, Limits, PeView, Va};
 
@@ -158,6 +158,32 @@ fn mixed_queries() -> Vec<ValueQuery> {
         queries.push(reg(LOOP, Point::After(va(LOOP + 2)), r));
         queries.push(reg(UNBALANCED, Point::After(va(UNBALANCED)), r));
     }
+    // the other locations and the point after a call
+    for (at, location) in [
+        (0x1104, Location::Frame(-4)),
+        (0x1104, Location::Stack(-12)),
+        (0x1100, Location::Frame(0)),
+        (0x1109, Location::Stack(-16)),
+        (0x110e, Location::Frame(4)),
+        (
+            0x1104,
+            Location::SubReg {
+                reg: EAX,
+                width: Width::Byte,
+                high: true,
+            },
+        ),
+    ] {
+        queries.push(query(CALLER, Point::Before(va(at)), location));
+        queries.push(query(CALLER, Point::After(va(at)), location));
+    }
+    for r in [EAX, EBX, ESP] {
+        queries.push(reg(CALLER, Point::AfterCall(va(0x1109)), r));
+        queries.push(reg(CALLER, Point::AfterCall(va(0x110e)), r));
+        queries.push(reg(BIG_CALLER, Point::AfterCall(va(BIG_CALLER + 1)), r));
+    }
+    queries.push(query(LOOP, Point::After(va(LOOP + 2)), Location::Stack(-4)));
+    queries.push(query(BIG, Point::Before(va(BIG + 600)), Location::Frame(0)));
     queries.push(reg(CALLER, Point::Before(va(CALLER)), 9));
     queries.push(ValueQuery {
         function: va(0x4010),
@@ -237,11 +263,13 @@ fn the_registers_follow_the_code_and_the_effect_of_the_call() {
             delta: -4
         }
     );
+    // EBP is then the frame, so its own address of the frame is shown in
+    // the coordinate of the frame too.
     assert_eq!(
         value(&at(&list, Point::After(va(0x1101)), EBP)),
-        Value::Entry {
-            reg: ESP,
-            delta: -4
+        Value::FrameAddr {
+            frame: 0,
+            entry: -4
         }
     );
     assert_eq!(
@@ -249,13 +277,14 @@ fn the_registers_follow_the_code_and_the_effect_of_the_call() {
         Value::Const(5)
     );
     // The body of the leaf removes nothing, so the stack is known past the
-    // call, while EAX is its result.
+    // call, while EAX is its result. The body proves EBP kept with no
+    // hypothesis, so the frame still gives its coordinate.
     let past = at(&list, Point::After(va(0x1109)), ESP);
     assert_eq!(
         value(&past),
-        Value::Entry {
-            reg: ESP,
-            delta: -8
+        Value::FrameAddr {
+            frame: -4,
+            entry: -8
         }
     );
     // The point after the call is reached only if the leaf returns.
@@ -266,10 +295,13 @@ fn the_registers_follow_the_code_and_the_effect_of_the_call() {
             reach: HypothesisSet::of(Hypothesis::Returns),
         }
     );
-    assert!(matches!(
+    assert_eq!(
         value(&at(&list, Point::After(va(0x1109)), EAX)),
-        Value::Top(_)
-    ));
+        Value::CallResult {
+            site: va(0x1109),
+            reg: EAX
+        }
+    );
     // EBX survives the call, and the body of the leaf, which never writes
     // it and calls nothing, proves so with no hypothesis.
     let ebx = at(&list, Point::After(va(0x1109)), EBX);
@@ -355,12 +387,15 @@ fn after_an_instruction_is_before_the_next_and_before_is_the_dataflow() {
                     site,
                     kind: OriginKind::Load,
                     ..
-                } => Atom::Load { site: va(site) },
-                Kind::Origin { site, .. } => Atom::CallResult { site: va(site) },
+                } => Atom::LoadOf { site: va(site) },
+                Kind::Origin { site, .. } => Atom::CallResult {
+                    site: va(site),
+                    reg: EAX,
+                },
                 other => panic!("{other:?}"),
             };
             match (value(&answer), expected.kind()) {
-                (Value::OneOf(atoms), Kind::Set(id)) => {
+                (Value::Set(atoms), Kind::Set(id)) => {
                     let mine: Vec<Atom> =
                         solution.sets().atoms(id).iter().map(|&a| atom(a)).collect();
                     assert_eq!(atoms.as_slice(), mine.as_slice(), "{rva:#x} {r}");
@@ -368,7 +403,27 @@ fn after_an_instruction_is_before_the_next_and_before_is_the_dataflow() {
                 (answer, expected) => {
                     let kind = match answer {
                         Value::Const(c) => Kind::Const(c),
+                        Value::Symbol(symbol) => Kind::Const(symbol.va.0 as u32),
                         Value::Entry { reg, delta } => Kind::Entry { reg, delta },
+                        // the frame coordinate needs no hypothesis the
+                        // value does not list
+                        Value::FrameAddr { entry, .. } => Kind::Entry {
+                            reg: ESP,
+                            delta: entry,
+                        },
+                        Value::LoadOf { site } => Kind::Origin {
+                            site: rva_of(site),
+                            kind: OriginKind::Load,
+                            frame: false,
+                        },
+                        Value::CallResult { site, reg } => {
+                            assert_eq!(reg, EAX);
+                            Kind::Origin {
+                                site: rva_of(site),
+                                kind: OriginKind::CallResult,
+                                frame: false,
+                            }
+                        }
                         Value::Arg { offset, delta } => Kind::Arg { offset, delta },
                         Value::Bits { mask, value } => Kind::Bits { mask, value },
                         Value::Top(TopCause::NotFrame) => Kind::Top,
@@ -738,8 +793,8 @@ fn a_refused_query_is_refused_again_with_the_same_quota() {
     ];
     let mut spent = 0;
     // Refusals of the flow, the effects, the decoding of the analysis, its
-    // fixed point and the points.
-    let mut phases = [0u64; 5];
+    // fixed point, the points and the answers.
+    let mut phases = [0u64; 6];
     for (family, cumulative) in families {
         for (work, queries) in sweep().flat_map(|work| [(work, small), (work, &large[..])]) {
             let mut budget = Budget::new(generous());
@@ -753,6 +808,7 @@ fn a_refused_query_is_refused_again_with_the_same_quota() {
                 stats.refused_decoding,
                 stats.refused_fixpoint,
                 stats.refused_points,
+                stats.refused_answers,
             ]) {
                 *phase += count;
             }
@@ -883,7 +939,8 @@ fn the_work_and_the_memory_of_the_queries_are_charged_as_spent() {
             let phases = (after_stats.flow_work - before_stats.flow_work)
                 + (after_stats.prepare_work - before_stats.prepare_work)
                 + (after_stats.analysis_work - before_stats.analysis_work)
-                + (after_stats.point_work - before_stats.point_work);
+                + (after_stats.point_work - before_stats.point_work)
+                + (after_stats.answer_work - before_stats.answer_work);
             assert_eq!(cfg.session_work() - before, phases, "{limits:?} {round}");
             assert_eq!(cfg.temp_bytes(), 0);
             assert!(cfg.accounting_consistent());
@@ -1240,4 +1297,416 @@ fn a_callee_refused_by_the_temporary_memory_leaves_other_callers_alone() {
         }
     }
     assert!(seen.iter().all(|&count| count > 0), "{seen:?}");
+}
+
+/// Functions of [`locations_image`].
+const FRAMED: u32 = 0x1100;
+const PLAIN_CODE: u32 = 0x1180;
+const SLOT: u32 = DATA_RVA + 0x900;
+
+/// `FRAMED` builds a frame, keeps 7 in it, loads addresses of the image and
+/// a value of memory, and passes an address of the frame to a call it
+/// cannot follow. `LEAF` returns 7.
+fn locations_image() -> Vec<u8> {
+    let mut pe = Pe::new();
+    pe.export("@Unit@Framed$qqrv", FRAMED);
+    pe.export("@Unit@Leaf$qqrv", LEAF);
+    pe.import = Some(("Sleep".to_owned(), SLOT));
+    let imm = |opcode: &[u8], rva: u32| {
+        let mut bytes = opcode.to_vec();
+        bytes.extend_from_slice(&(va(rva).0 as u32).to_le_bytes());
+        bytes
+    };
+    pe.code(0x1100, &[0x55, 0x89, 0xe5, 0x6a, 0x07]);
+    pe.code(0x1105, &imm(&[0xb8], LEAF));
+    pe.code(0x110a, &imm(&[0xbb], PLAIN_CODE));
+    pe.code(0x110f, &imm(&[0xb9], DATA_RVA + 0x40));
+    pe.code(0x1114, &imm(&[0xba], SLOT));
+    pe.code(0x1119, &imm(&[0x8b, 0x35], DATA_RVA + 0x44));
+    pe.code(0x111f, &[0x8d, 0x7d, 0xfc, 0x57]);
+    pe.code(0x1123, &imm(&[0xff, 0x15], DATA_RVA + 0x48));
+    pe.code(0x1129, &[0x8b, 0x4d, 0xfc, 0xc9, 0xc3]);
+    pe.code(PLAIN_CODE, &[0xc3]);
+    pe.code(LEAF, &[0xb8, 7, 0, 0, 0, 0xc3]);
+    pe.build()
+}
+
+fn query(function: u32, point: Point, location: Location) -> ValueQuery {
+    ValueQuery {
+        function: va(function),
+        point,
+        location,
+    }
+}
+
+/// The positions of the stack and of the frame, the addresses of the image
+/// and the provenance of a load, before and after a call that receives an
+/// address of the frame and whose target the flow cannot follow.
+#[test]
+fn the_locations_read_the_frame_the_image_and_the_escape_of_a_call() {
+    let data = locations_image();
+    let call = 0x1123;
+    let wanted = [
+        // no frame before `mov ebp, esp`
+        (Point::Before(va(0x1101)), Location::Frame(-4), None),
+        (
+            Point::Before(va(0x1105)),
+            Location::Frame(-4),
+            Some((Value::Const(7), HypothesisSet::EMPTY)),
+        ),
+        (
+            Point::Before(va(0x1105)),
+            Location::Stack(-8),
+            Some((Value::Const(7), HypothesisSet::EMPTY)),
+        ),
+        (
+            Point::After(va(0x1105)),
+            Location::Reg(EAX),
+            Some((
+                Value::Symbol(Symbol {
+                    va: va(LEAF),
+                    kind: SymbolKind::Export,
+                }),
+                HypothesisSet::EMPTY,
+            )),
+        ),
+        (
+            Point::After(va(0x110a)),
+            Location::Reg(EBX),
+            Some((
+                Value::Symbol(Symbol {
+                    va: va(PLAIN_CODE),
+                    kind: SymbolKind::Code,
+                }),
+                HypothesisSet::EMPTY,
+            )),
+        ),
+        (
+            Point::After(va(0x110f)),
+            Location::Reg(ECX),
+            Some((
+                Value::Symbol(Symbol {
+                    va: va(DATA_RVA + 0x40),
+                    kind: SymbolKind::Data,
+                }),
+                HypothesisSet::EMPTY,
+            )),
+        ),
+        (
+            Point::After(va(0x1114)),
+            Location::Reg(EDX),
+            Some((
+                Value::Symbol(Symbol {
+                    va: va(SLOT),
+                    kind: SymbolKind::Import,
+                }),
+                HypothesisSet::EMPTY,
+            )),
+        ),
+        (
+            Point::After(va(0x1119)),
+            Location::Reg(ESI),
+            Some((Value::LoadOf { site: va(0x1119) }, HypothesisSet::EMPTY)),
+        ),
+        (
+            Point::After(va(0x111f)),
+            Location::Reg(EDI),
+            Some((
+                Value::FrameAddr {
+                    frame: -4,
+                    entry: -8,
+                },
+                HypothesisSet::EMPTY,
+            )),
+        ),
+        (
+            Point::Before(va(call)),
+            Location::Stack(-12),
+            Some((
+                Value::FrameAddr {
+                    frame: -4,
+                    entry: -8,
+                },
+                HypothesisSet::EMPTY,
+            )),
+        ),
+        // The callee received an address of the frame, so the frame and the
+        // result of the call may hold anything, and the registers that the
+        // convention keeps, EBP included, rest on it.
+        (
+            Point::AfterCall(va(call)),
+            Location::Frame(-4),
+            Some((Value::Top(TopCause::Any), HypothesisSet::EMPTY)),
+        ),
+        (
+            Point::AfterCall(va(call)),
+            Location::Reg(EAX),
+            Some((Value::Top(TopCause::Any), HypothesisSet::EMPTY)),
+        ),
+        (
+            Point::AfterCall(va(call)),
+            Location::Reg(EBP),
+            Some((
+                Value::FrameAddr {
+                    frame: 0,
+                    entry: -4,
+                },
+                HypothesisSet::of(Hypothesis::AbiAssumed),
+            )),
+        ),
+        (
+            Point::AfterCall(va(call)),
+            Location::Reg(ESI),
+            Some((
+                Value::LoadOf { site: va(0x1119) },
+                HypothesisSet::of(Hypothesis::AbiAssumed),
+            )),
+        ),
+    ];
+    let queries: Vec<ValueQuery> = wanted
+        .iter()
+        .map(|&(point, location, _)| query(FRAMED, point, location))
+        .collect();
+    let answers = full(&data, &queries);
+    for ((point, location, expected), answer) in wanted.into_iter().zip(&answers) {
+        let context = format!("{point:?} {location:?} {answer:?}");
+        match expected {
+            None => assert_eq!(not_analyzed(answer), NotAnalyzed::NoFrame, "{context}"),
+            Some((value, hypotheses)) => {
+                assert_eq!(answer.assert(), Some(&value), "{context}");
+                let Evidence::Proven {
+                    hypotheses: listed, ..
+                } = answer.evidence()
+                else {
+                    unreachable!()
+                };
+                assert_eq!(listed, hypotheses, "{context}");
+            }
+        }
+    }
+    // After a call is after it, while after any other instruction is no
+    // point of this kind.
+    let after = |point| full(&data, &[query(FRAMED, point, Location::Reg(EBX))])[0];
+    assert_eq!(
+        after(Point::AfterCall(va(call))),
+        after(Point::After(va(call)))
+    );
+    assert_eq!(
+        not_analyzed(&after(Point::AfterCall(va(0x1105)))),
+        NotAnalyzed::NotCall
+    );
+    assert_eq!(
+        not_analyzed(&after(Point::AfterCall(va(0x1106)))),
+        NotAnalyzed::InsideInstruction
+    );
+    assert_eq!(
+        not_analyzed(&after(Point::AfterCall(va(0x112d)))),
+        NotAnalyzed::NotCall
+    );
+}
+
+/// The parts of a register read its bits, a part that no register has is
+/// refused, and a part of an address of the frame is any value.
+#[test]
+fn the_parts_of_a_register_read_its_bits() {
+    let data = image_with(false);
+    let part = |reg, width, high| Location::SubReg { reg, width, high };
+    let wanted = [
+        (part(EAX, Width::Byte, false), Some(Value::Const(5))),
+        (part(EAX, Width::Byte, true), Some(Value::Const(0))),
+        (part(EAX, Width::Word, false), Some(Value::Const(5))),
+        (
+            part(ESP, Width::Word, false),
+            Some(Value::Top(TopCause::Any)),
+        ),
+        // the bits above a part are zero
+        (
+            part(EBX, Width::Byte, false),
+            Some(Value::Bits {
+                mask: 0xffff_ff00,
+                value: 0,
+            }),
+        ),
+        (part(ESP, Width::Byte, false), None),
+        (part(EAX, Width::Word, true), None),
+        (part(9, Width::Word, false), None),
+    ];
+    let queries: Vec<ValueQuery> = wanted
+        .iter()
+        .map(|&(location, _)| query(CALLER, Point::After(va(0x1104)), location))
+        .collect();
+    let answers = full(&data, &queries);
+    for ((location, expected), answer) in wanted.into_iter().zip(&answers) {
+        match expected {
+            Some(value) => assert_eq!(answer.assert(), Some(&value), "{location:?}"),
+            None => assert_eq!(
+                not_analyzed(answer),
+                NotAnalyzed::InvalidRegister,
+                "{location:?}"
+            ),
+        }
+    }
+    // A part that no register has is refused before its function, even one
+    // the flow does not begin at.
+    let nowhere = query(
+        0x4010,
+        Point::Before(va(0x4010)),
+        part(ESI, Width::Byte, true),
+    );
+    assert_eq!(
+        not_analyzed(&full(&data, &[nowhere])[0]),
+        NotAnalyzed::InvalidRegister
+    );
+}
+
+/// After an instruction that goes on to the next one, every location holds
+/// what it holds before the next, and after a call what it holds after it.
+#[test]
+fn after_an_instruction_every_location_is_before_the_next() {
+    let data = image_with(false);
+    let locations = [
+        Location::Stack(-4),
+        Location::Stack(-8),
+        Location::Stack(4),
+        Location::Frame(0),
+        Location::Frame(-4),
+        Location::Frame(6),
+        Location::SubReg {
+            reg: ECX,
+            width: Width::Byte,
+            high: false,
+        },
+        Location::SubReg {
+            reg: EBP,
+            width: Width::Word,
+            high: false,
+        },
+    ];
+    let mut queries = Vec::new();
+    for &(at, _) in &CALLER_CODE {
+        for location in locations {
+            queries.push(query(CALLER, Point::Before(va(at)), location));
+            queries.push(query(CALLER, Point::After(va(at)), location));
+            queries.push(query(CALLER, Point::AfterCall(va(at)), location));
+        }
+    }
+    let answers = full(&data, &queries);
+    let find = |point, location| {
+        answers[queries
+            .iter()
+            .position(|query| query.point == point && query.location == location)
+            .unwrap()]
+    };
+    let mut compared = 0;
+    for pair in CALLER_CODE.windows(2) {
+        let ((at, len), (next, _)) = (pair[0], pair[1]);
+        if at + u32::from(len) != next || matches!(at, 0x1114 | 0x1117) {
+            continue;
+        }
+        for location in locations {
+            let after = find(Point::After(va(at)), location);
+            assert_eq!(after, find(Point::Before(va(next)), location), "{at:#x}");
+            let after_call = find(Point::AfterCall(va(at)), location);
+            if at == 0x1109 {
+                assert_eq!(after_call, after);
+            } else {
+                assert_eq!(
+                    after_call.evidence(),
+                    Evidence::NotAnalyzed(NotAnalyzed::NotCall)
+                );
+            }
+            compared += 1;
+        }
+    }
+    assert!(compared > 50);
+}
+
+/// Functions of [`origins_image`].
+const KEEPER: u32 = 0x1100;
+const PLAIN: u32 = 0x1180;
+const SERIAL: u32 = 0x1200;
+const PLAIN_ONLY: u32 = 0x1280;
+const JOINED: u32 = 0x1300;
+
+/// `KEEPER` never writes EBX and makes a call it cannot follow, so its body
+/// proves the preservation under the convention, `PLAIN` keeps EBX with no
+/// call, and
+/// `SERIAL`, `PLAIN_ONLY` and `JOINED` set EBX to 5 and cross them and a
+/// call through memory, in a row or on two paths that join.
+fn origins_image() -> Vec<u8> {
+    let mut pe = Pe::new();
+    for (name, at) in [
+        ("@Unit@Keeper$qqrv", KEEPER),
+        ("@Unit@Plain$qqrv", PLAIN),
+        ("@Unit@Serial$qqrv", SERIAL),
+        ("@Unit@PlainOnly$qqrv", PLAIN_ONLY),
+        ("@Unit@Joined$qqrv", JOINED),
+    ] {
+        pe.export(name, at);
+    }
+    let through = |at: u32| {
+        let mut bytes = vec![0xff, 0x15];
+        bytes.extend_from_slice(&(va(DATA_RVA + 0x48).0 as u32).to_le_bytes());
+        (at, bytes)
+    };
+    let (at, bytes) = through(KEEPER);
+    pe.code(at, &bytes).code(KEEPER + 6, &[0xc3]);
+    pe.code(PLAIN, &[0xc3]);
+    pe.code(SERIAL, &[0xbb, 5, 0, 0, 0]);
+    pe.code(SERIAL + 5, &call(SERIAL + 5, KEEPER));
+    let (at, bytes) = through(SERIAL + 10);
+    pe.code(at, &bytes);
+    pe.code(SERIAL + 16, &call(SERIAL + 16, PLAIN));
+    pe.code(SERIAL + 21, &[0x89, 0xd8, 0xc3]);
+    pe.code(PLAIN_ONLY, &[0xbb, 5, 0, 0, 0]);
+    pe.code(PLAIN_ONLY + 5, &call(PLAIN_ONLY + 5, PLAIN));
+    pe.code(PLAIN_ONLY + 10, &[0x89, 0xd8, 0xc3]);
+    // mov ebx, 5, test eax, eax and jz to the call through memory, else call
+    // KEEPER and jmp to the join after it.
+    pe.code(JOINED, &[0xbb, 5, 0, 0, 0, 0x85, 0xc0, 0x74, 7]);
+    pe.code(JOINED + 9, &call(JOINED + 9, KEEPER));
+    pe.code(JOINED + 14, &[0xeb, 6]);
+    let (at, bytes) = through(JOINED + 16);
+    pe.code(at, &bytes);
+    pe.code(JOINED + 22, &[0x89, 0xd8, 0xc3]);
+    pe.build()
+}
+
+/// A value kept across calls with different evidence of their preservation,
+/// in a row or on paths that join, rests on every kind of that evidence, and
+/// one kept only by a body that proves it with no hypothesis rests on none.
+/// A value that rests on the convention never comes out without it.
+#[test]
+fn a_value_kept_across_calls_rests_on_every_kind_of_their_evidence() {
+    let data = origins_image();
+    let under = HypothesisSet::of(Hypothesis::AbiBodyUnderAbi);
+    let both = under.with(Hypothesis::AbiAssumed);
+    let wanted = [
+        (Point::AfterCall(va(SERIAL + 5)), under),
+        (Point::AfterCall(va(SERIAL + 10)), both),
+        (Point::AfterCall(va(SERIAL + 16)), both),
+        (Point::Before(va(SERIAL + 21)), both),
+        (Point::AfterCall(va(PLAIN_ONLY + 5)), HypothesisSet::EMPTY),
+        (Point::Before(va(JOINED + 22)), both),
+    ];
+    let queries: Vec<ValueQuery> = wanted
+        .iter()
+        .map(|&(point, _)| {
+            let function = [JOINED, PLAIN_ONLY, SERIAL]
+                .into_iter()
+                .find(|&start| point.va() >= va(start))
+                .unwrap();
+            query(function, point, Location::Reg(EBX))
+        })
+        .collect();
+    let answers = full(&data, &queries);
+    for ((point, hypotheses), answer) in wanted.iter().zip(&answers) {
+        assert_eq!(value(answer), Value::Const(5), "{point:?}");
+        match answer.evidence() {
+            Evidence::Proven {
+                hypotheses: found, ..
+            } => assert_eq!(found, *hypotheses, "{point:?}"),
+            other => panic!("{point:?} {other:?}"),
+        }
+    }
 }

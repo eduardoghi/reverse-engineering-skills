@@ -489,3 +489,85 @@ fn the_copy_of_an_entry_state_is_paid_before_it_runs() {
     }
     assert_eq!(most, MAX_KEYS as u64);
 }
+
+/// A read of a stack position pays its searches before it runs, gives the value of the position
+/// or any value off the keys, reads a position of the frame at EBP plus its offset only where EBP
+/// is an address of the frame, and reads nothing in a state no execution reaches.
+#[test]
+fn a_read_of_a_position_is_paid_before_it_runs_and_gives_the_position() {
+    use super::super::points::{self, Position, Read};
+    let mut random = 0x0004_c2ad;
+    let mut most = 0;
+    let (mut keyed, mut off, mut frames, mut no_frame) = (0, 0, 0, 0);
+    for keys in layouts() {
+        for _ in 0..200 {
+            let state = state_on(&mut random, &keys);
+            let offset = target(&mut random, &keys);
+            for position in [Position::Stack(offset), Position::Frame(offset)] {
+                SPENT.with(|spent| spent.set(0));
+                let mut paid = 0;
+                let read = domain::with_test_sets(|sets| {
+                    points::read(&state, position, &keys, sets, &mut |units| {
+                        assert_eq!(SPENT.with(|spent| spent.get()), 0);
+                        paid += units;
+                        Ok::<(), Exhaustion>(())
+                    })
+                })
+                .expect("no quota");
+                let spent = SPENT.with(|spent| spent.get());
+                assert!(spent <= paid, "{spent} > {paid}");
+                assert_eq!(paid, points::read_work(keys.len(), state.listed()));
+                most = most.max(spent);
+                let at = match position {
+                    Position::Stack(offset) => Some(offset),
+                    Position::Frame(offset) => match state.regs[usize::from(EBP)].kind() {
+                        domain::Kind::Entry { reg: ESP, delta } => Some(delta.wrapping_add(offset)),
+                        _ => None,
+                    },
+                };
+                let expected = match at {
+                    None => {
+                        no_frame += 1;
+                        Read::NoFrame
+                    }
+                    Some(at) => {
+                        frames += usize::from(matches!(position, Position::Frame(_)));
+                        let value = match keys.iter().position(|&key| key == at) {
+                            Some(index) => {
+                                keyed += 1;
+                                state.slot(index, &keys)
+                            }
+                            None => {
+                                off += 1;
+                                Value::top_f(HypothesisSet::EMPTY)
+                            }
+                        };
+                        Read::Slot {
+                            value,
+                            atoms: domain::with_test_sets(|sets| points::atoms_of(value, sets)),
+                        }
+                    }
+                };
+                assert_eq!(read, expected, "{position:?} {keys:?}");
+            }
+        }
+    }
+    assert!(keyed > 0 && off > 0 && frames > 0 && no_frame > 0);
+    assert!(most > 2, "{most}");
+    // a state no execution reaches is not read, and pays nothing
+    let mut paid = 0;
+    let read = domain::with_test_sets(|sets| {
+        points::read(
+            &State::UNREACHED,
+            Position::Stack(0),
+            &KEYS[..],
+            sets,
+            &mut |units| {
+                paid += units;
+                Ok::<(), Exhaustion>(())
+            },
+        )
+    });
+    assert_eq!(read, Ok(Read::Absent));
+    assert_eq!(paid, 0);
+}

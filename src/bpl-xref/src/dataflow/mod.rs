@@ -90,9 +90,13 @@ use crate::locate::Exhaustion;
 use crate::x86::Instruction;
 use crate::{PeView, Rva, Va};
 use domain::Arena;
+#[cfg(test)]
+pub(crate) use domain::with_test_sets;
 pub(crate) use solve::Program;
 #[cfg(test)]
 pub(crate) use solve::STEP_WORK;
+#[cfg(test)]
+pub(crate) use solve::xorshift;
 /// Work that the replays for the points charged for the positions so far in this thread.
 #[cfg(test)]
 pub(crate) fn replayed() -> u64 {
@@ -306,6 +310,12 @@ impl Solution {
         &self.sets
     }
 
+    /// The summary of the call at `index` of `Flow::calls`, the effect that
+    /// the analysis applied there.
+    pub(crate) fn summary(&self, index: usize) -> Option<&CallSummary> {
+        self.summaries.get(index)
+    }
+
     /// The entry states, in the order of `Flow::blocks`, for the tests. A
     /// consumer reads an entry through `entry_view`, which tells whether it
     /// is a fact.
@@ -476,6 +486,15 @@ impl Meter for FlowMeter<'_, '_> {
         }
         Ok(())
     }
+}
+
+/// The part `part` of `value`, zero-extended, with the hypotheses of the
+/// value, as a read of that part of a register gives it.
+pub(crate) fn read_part(value: Value, part: Part, sets: &Sets) -> Value {
+    Value::new(
+        domain::read_part(domain::flat(value, sets), part),
+        value.hypotheses(),
+    )
 }
 
 /// RVA of the instruction at `address`.

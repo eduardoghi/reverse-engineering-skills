@@ -21,6 +21,17 @@
 //! so a run with more parent memory can keep those of the commands.
 //! `BPL_XREF_STARTS` names a CSV whose last column holds the RVAs of the
 //! starts to ask, in hexadecimal, such as the lines of `dataflow_probe`.
+//!
+//! The column `digest` renders the answers in the forms of the register
+//! queries before the stack and frame locations (an address of the frame as
+//! an entry value of ESP, an address of the image as a number, a load or a
+//! call as `Top`), so that it compares with runs of that version, and
+//! `digest_typed` hashes the answers as they are. With `BPL_XREF_EXTRA=1`
+//! each call also asks EAX after it, AL, the frame position 8 and the stack
+//! position -4 before it, outside the digests, and the summary counts their
+//! answers by kind. `BPL_XREF_VCALLS` names a CSV that gets, for each call
+//! through `[reg+disp]` in a function whose flow is exact, the answer for
+//! `reg` before the call, which is asked outside the digests too.
 
 use std::collections::BTreeMap;
 use std::env;
@@ -33,9 +44,11 @@ use bpl_xref::cfg::{
     CfgBudget, CfgLimits, CfgResource, FlowCache, FlowFailure, FlowOptions, FlowStatus,
 };
 use bpl_xref::code_index::CodeIndex;
-use bpl_xref::dataflow::{self, DegradeCause, ESP, FlowEvidence};
+use bpl_xref::dataflow::{self, DegradeCause, EAX, ESP, FlowEvidence, Gpr};
 use bpl_xref::locate::Exhaustion;
-use bpl_xref::values::{Evidence, Location, NotAnalyzed, Point, Value, ValueAnswer, ValueQuery};
+use bpl_xref::values::{
+    Atom, Evidence, Location, NotAnalyzed, Point, TopCause, Value, ValueAnswer, ValueQuery, Width,
+};
 use bpl_xref::{Budget, ClassIndex, ExportTable, ImageBytes, ImportTable, Limits, PeView, Va};
 
 /// Queries asked at once, at least, in whole functions.
@@ -92,6 +105,8 @@ struct Function {
     invalid_start: bool,
     blocks: usize,
     calls: usize,
+    /// Its queries, those of the blocks and calls first.
+    queries: usize,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -99,12 +114,117 @@ enum Role {
     Block,
     BeforeCall,
     AfterCall,
+    /// A query of `BPL_XREF_EXTRA`, by its name.
+    Extra(&'static str),
+    /// The base register of a call through memory, its site and register.
+    Vcall(u32, Gpr),
 }
 
 /// An ESP is known when it is proven to be a constant or a register at the
 /// entry plus a constant, as `dataflow_probe` and the stack check count it.
+/// An address of the frame in the coordinate of EBP is still one.
 fn known(answer: &ValueAnswer) -> bool {
-    matches!(answer.assert(), Some(Value::Entry { .. } | Value::Const(_)))
+    matches!(
+        answer.assert(),
+        Some(Value::Entry { .. } | Value::Const(_) | Value::FrameAddr { .. })
+    )
+}
+
+/// The value in the form of the register queries before the stack and frame
+/// locations, for the legacy digest.
+fn legacy(value: &Value) -> String {
+    let site = |site: bpl_xref::Va| format!("{site:?}");
+    match *value {
+        Value::FrameAddr { entry, .. } => format!(
+            "{:?}",
+            Value::Entry {
+                reg: ESP,
+                delta: entry
+            }
+        ),
+        Value::Symbol(symbol) => format!("{:?}", Value::Const(symbol.va.0 as u32)),
+        Value::LoadOf { site: at } => format!("Top(Load {{ site: {}, frame: false }})", site(at)),
+        Value::CallResult { site: at, .. } => {
+            format!("Top(CallResult {{ site: {}, frame: false }})", site(at))
+        }
+        Value::Set(atoms) => {
+            let mut shown: Vec<String> = atoms
+                .as_slice()
+                .iter()
+                .map(|atom| match *atom {
+                    Atom::Symbol { va, .. } => format!("Const({})", va.0 as u32),
+                    Atom::LoadOf { site: at } => format!("Load {{ site: {} }}", site(at)),
+                    Atom::CallResult { site: at, .. } => {
+                        format!("CallResult {{ site: {} }}", site(at))
+                    }
+                    other => format!("{other:?}"),
+                })
+                .collect();
+            let len = shown.len();
+            shown.resize(dataflow::SET_ATOMS, "Const(0)".into());
+            format!(
+                "OneOf(Atoms {{ atoms: [{}], len: {len} }})",
+                shown.join(", ")
+            )
+        }
+        other => format!("{other:?}"),
+    }
+}
+
+/// The kind of an answer, for the counts of the extra queries.
+fn kind(answer: &ValueAnswer) -> String {
+    match (answer.assert(), answer.evidence()) {
+        (Some(Value::Top(TopCause::Any)), _) => "top-any".into(),
+        (Some(Value::Top(TopCause::NotFrame)), _) => "top-not-frame".into(),
+        (Some(Value::Top(TopCause::Load { .. })), _) => "top-load".into(),
+        (Some(Value::Top(TopCause::CallResult { .. })), _) => "top-call-result".into(),
+        (Some(Value::Symbol(symbol)), _) => format!("symbol-{:?}", symbol.kind).to_lowercase(),
+        (Some(value), _) => {
+            let name = format!("{value:?}");
+            name.split([' ', '{', '('])
+                .next()
+                .unwrap_or("")
+                .to_lowercase()
+        }
+        (None, Evidence::NotAnalyzed(cause)) => format!("not-analyzed-{cause:?}").to_lowercase(),
+        (None, Evidence::Degraded(_)) => "degraded".into(),
+        (None, Evidence::Incomplete(_)) => "incomplete".into(),
+        (None, _) => "other".into(),
+    }
+}
+
+/// The first bytes of the instruction at `rva`, from the file.
+fn vcall_bytes(data: &[u8], image: &PeView<'_>, rva: u32) -> Option<Vec<u8>> {
+    let section = image.section_at(bpl_xref::Rva(rva))?;
+    let offset = rva.checked_sub(section.rva.0)?;
+    if offset >= section.raw_size {
+        return None;
+    }
+    let start = usize::try_from(section.file_offset.0 + u64::from(offset)).ok()?;
+    data.get(start..start + 3).map(<[u8]>::to_vec)
+}
+
+/// The base register of `call dword [reg+disp]` at the start of `bytes`,
+/// without an index, as the number of the dataflow.
+fn vcall_base(bytes: &[u8]) -> Option<Gpr> {
+    let [0xff, modrm, rest @ ..] = bytes else {
+        return None;
+    };
+    let (mode, reg, rm) = (modrm >> 6, (modrm >> 3) & 7, modrm & 7);
+    if reg != 2 || mode == 3 || (mode == 0 && rm == 5) {
+        return None;
+    }
+    let base = if rm == 4 {
+        let sib = *rest.first()?;
+        if (sib >> 3) & 7 != 4 || (mode == 0 && sib & 7 == 5) {
+            return None;
+        }
+        sib & 7
+    } else {
+        rm
+    };
+    // the encoding order EAX, ECX, EDX, EBX, ESP, EBP, ESI, EDI
+    Some([0, 2, 3, 1, 6, 7, 4, 5][usize::from(base)])
 }
 
 /// FNV-1a over the bytes of the debug form of the proven answers.
@@ -130,6 +250,8 @@ struct Totals {
     evidence_mismatch: u64,
     degraded_with_flow_cause: u64,
     incomplete: u64,
+    /// Answers of the extra queries, by query and kind.
+    extra: BTreeMap<String, u64>,
 }
 
 fn main() {
@@ -207,10 +329,18 @@ fn main() {
     if let Some(lines) = &mut lines {
         writeln!(
             lines,
-            "class,detail,blocks,reached,blocks_unknown,calls,esp_before,esp_after,proven,digest,start"
+            "class,detail,blocks,reached,blocks_unknown,calls,esp_before,esp_after,proven,digest,digest_typed,start"
         )
         .unwrap();
     }
+    let extra = env::var("BPL_XREF_EXTRA").is_ok_and(|value| value == "1");
+    let mut vcalls = env::var("BPL_XREF_VCALLS")
+        .ok()
+        .map(|path| std::io::BufWriter::new(std::fs::File::create(path).unwrap()));
+    if let Some(vcalls) = &mut vcalls {
+        writeln!(vcalls, "start,site,reg,flow,kind,value,hypotheses").unwrap();
+    }
+    let ask_vcalls = vcalls.is_some();
     let base = image.image_base().0;
     let mut starts: Vec<Va> = index.starts().iter().map(|start| start.va).collect();
     if let Ok(list) = env::var("BPL_XREF_STARTS") {
@@ -271,7 +401,7 @@ fn main() {
         }
         let mut at = 0usize;
         for function in functions.drain(..) {
-            let count = function.blocks + 2 * function.calls;
+            let count = function.queries;
             let answers = &values.answers[at..at + count];
             let kinds = &roles[at..at + count];
             at += count;
@@ -290,6 +420,7 @@ fn main() {
                 .entry(format!("{class}:{detail}"))
                 .or_default() += 1;
             let mut state = 0xcbf2_9ce4_8422_2325u64;
+            let mut typed = state;
             let mut proven = 0u64;
             let (mut reached, mut unknown, mut before, mut after) = (0u64, 0u64, 0u64, 0u64);
             let dump = env::var("BPL_XREF_DUMP")
@@ -326,11 +457,42 @@ fn main() {
                     (FlowEvidence::Degraded(cause), Evidence::Degraded(found)) if cause == found
                 ));
                 totals.incomplete += u64::from(matches!(evidence, Evidence::Incomplete(_)));
+                match *role {
+                    Role::Extra(name) => {
+                        *totals
+                            .extra
+                            .entry(format!("{name}:{}", kind(answer)))
+                            .or_default() += 1;
+                        continue;
+                    }
+                    Role::Vcall(site, reg) => {
+                        if let Some(vcalls) = &mut vcalls {
+                            let (value, hypotheses) = match (answer.assert(), evidence) {
+                                (Some(value), Evidence::Proven { hypotheses, .. }) => (
+                                    format!("{value:?}").replace(',', ";"),
+                                    format!("{hypotheses:?}").replace(',', ";"),
+                                ),
+                                _ => (String::new(), String::new()),
+                            };
+                            writeln!(
+                                vcalls,
+                                "{:#x},{site:#x},{reg},{},{},{value},{hypotheses}",
+                                function.start.0 - base,
+                                matches!(function.evidence, FlowEvidence::Exact),
+                                kind(answer),
+                            )
+                            .unwrap();
+                        }
+                        continue;
+                    }
+                    _ => {}
+                }
                 // The proven answers with their place among the queries of
                 // the function, so two runs compare where both proved.
                 if let Some(value) = answer.assert() {
                     proven += 1;
-                    digest(&mut state, &format!("{n}{value:?}{evidence:?}"));
+                    digest(&mut state, &format!("{n}{}{evidence:?}", legacy(value)));
+                    digest(&mut typed, &format!("{n}{value:?}{evidence:?}"));
                 }
                 if class != "exact" {
                     continue;
@@ -344,6 +506,7 @@ fn main() {
                     }
                     Role::BeforeCall => before += u64::from(known(answer)),
                     Role::AfterCall => after += u64::from(known(answer)),
+                    Role::Extra(_) | Role::Vcall(..) => {}
                 }
             }
             if class == "exact" {
@@ -356,7 +519,7 @@ fn main() {
             if let Some(lines) = &mut lines {
                 writeln!(
                     lines,
-                    "{class},{detail},{},{reached},{unknown},{},{before},{after},{proven},{state:016x},{:#x}",
+                    "{class},{detail},{},{reached},{unknown},{},{before},{after},{proven},{state:016x},{typed:016x},{:#x}",
                     function.blocks,
                     function.calls,
                     function.start.0 - base,
@@ -387,11 +550,13 @@ fn main() {
             failed += 1;
             continue;
         }
-        let query = |point| ValueQuery {
+        let at = |point, location| ValueQuery {
             function: start,
             point,
-            location: Location::Reg(ESP),
+            location,
         };
+        let query = |point| at(point, Location::Reg(ESP));
+        let first = queries.len();
         for block in &flow.blocks {
             queries.push(query(Point::Before(Va(base + u64::from(block.start_rva)))));
             roles.push(Role::Block);
@@ -403,12 +568,39 @@ fn main() {
             queries.push(query(Point::After(site)));
             roles.push(Role::AfterCall);
         }
+        for call in &flow.calls {
+            let site = Va(base + u64::from(call.site_rva));
+            if extra {
+                let al = Location::SubReg {
+                    reg: EAX,
+                    width: Width::Byte,
+                    high: false,
+                };
+                for (name, point, location) in [
+                    ("after-call-eax", Point::AfterCall(site), Location::Reg(EAX)),
+                    ("al", Point::Before(site), al),
+                    ("frame-8", Point::Before(site), Location::Frame(8)),
+                    ("stack-minus-4", Point::Before(site), Location::Stack(-4)),
+                ] {
+                    queries.push(at(point, location));
+                    roles.push(Role::Extra(name));
+                }
+            }
+            if ask_vcalls
+                && let Some(reg) = vcall_bytes(bytes.as_slice(), &image, call.site_rva)
+                    .and_then(|bytes| vcall_base(&bytes))
+            {
+                queries.push(at(Point::Before(site), Location::Reg(reg)));
+                roles.push(Role::Vcall(call.site_rva, reg));
+            }
+        }
         functions.push(Function {
             start,
             evidence: dataflow::flow_evidence(flow),
             invalid_start: flow.status == FlowStatus::Failed(FlowFailure::InvalidStart),
             blocks: flow.blocks.len(),
             calls: flow.calls.len(),
+            queries: queries.len() - first,
         });
         if queries.len() >= CHUNK {
             flush(
@@ -489,6 +681,11 @@ fn main() {
             format!("\"{}\"", exhaustion_name(cause))
         });
     let parent = analysis.budget().used();
+    let extra_counts: Vec<String> = totals
+        .extra
+        .iter()
+        .map(|(name, count)| format!("\"{name}\":{count}"))
+        .collect();
     let classes: Vec<String> = totals
         .classes
         .iter()
@@ -506,7 +703,8 @@ fn main() {
          \"facts_kept\":{},\"refetched\":{},\"flow_work\":{},\"prepare_work\":{},\
          \"analysis_work\":{},\"point_work\":{},\"analysis_redecode\":{},\
          \"point_redecode\":{},\"refused_flow\":{},\"refused_effects\":{},\
-         \"refused_decoding\":{},\"refused_fixpoint\":{},\"refused_points\":{},\"refusals_kept\":{},\
+         \"refused_decoding\":{},\"refused_fixpoint\":{},\"refused_points\":{},\"refused_answers\":{},\
+         \"answer_work\":{},\"extra\":{{{}}},\"refusals_kept\":{},\
          \"effect_targets\":{},\"effect_flows\":{},\
          \"effect_bodies\":{},\"bodies_kept\":{},\"bodies_reused\":{},\
          \"body_redecode\":{},\"effect_flow_work\":{},\"effect_bodies_refused\":{},\"effect_bytes\":{},\
@@ -554,6 +752,9 @@ fn main() {
         stats.refused_decoding,
         stats.refused_fixpoint,
         stats.refused_points,
+        stats.refused_answers,
+        stats.answer_work,
+        extra_counts.join(","),
         stats.refusals_kept,
         effects.targets,
         effects.flows,

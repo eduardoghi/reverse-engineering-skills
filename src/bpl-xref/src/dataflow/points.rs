@@ -13,11 +13,16 @@
 //! one merge, charged one unit per instruction and per address. Each
 //! replayed operation is a transfer step, charged before it runs to the
 //! dataflow work of the session.
+//!
+//! A query of a stack position reads it at its point during the replay
+//! ([`Wanted`]), since the states of the points keep only the registers.
+//! Each read pays first for its searches of the keys and of the positions
+//! the state lists ([`read_work`]).
 
-use super::domain::{Arena, GPRS, Gpr, Kind, SET_ATOMS, Sets, Value};
+use super::domain::{Arena, EBP, ESP, GPRS, Gpr, Kind, SET_ATOMS, Sets, Value};
 use super::hypotheses::HypothesisSet;
 use super::solve::{self, Program, STEP_WORK};
-use super::state::State;
+use super::state::{Keys, State, search_work, spend};
 use super::transfer::{self, Cx, Op};
 use super::{Solution, site_of, summary_index};
 use crate::cfg::{CfgBudget, CfgError, Flow, RedecodeKind, Visit, WorkKind};
@@ -44,6 +49,94 @@ pub(crate) enum Located {
     Absent,
 }
 
+/// A stack position that a query reads, by its offset from the entry stack
+/// pointer or from EBP.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Position {
+    Stack(i32),
+    Frame(i32),
+}
+
+/// A position read at a located address, before its instruction or after
+/// it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct Wanted {
+    pub(crate) after: bool,
+    pub(crate) position: Position,
+}
+
+/// What a read of a position found.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Read {
+    /// Not read, since no execution reaches the point or no instruction
+    /// starts at its address.
+    Absent,
+    /// EBP holds no known address of the frame at the point.
+    NoFrame,
+    /// The value of the position, with the atoms of its set.
+    Slot {
+        value: Value,
+        atoms: [Value; SET_ATOMS],
+    },
+}
+
+/// Work of one [`read`] of a state that lists `listed` positions among
+/// `keys` keys. One unit for the frame pointer and the copy, a search of the
+/// keys and one of the listed positions, whose window [`State::slot`]
+/// searches is never longer than the list. That unit pays for no comparison,
+/// so the count of the comparisons in the tests cannot require it.
+pub(crate) fn read_work(keys: usize, listed: usize) -> u64 {
+    1 + search_work(keys) + search_work(listed)
+}
+
+/// The atoms of `value` when it holds a set, `Bot` after the last one.
+pub(crate) fn atoms_of(value: Value, sets: &Sets) -> [Value; SET_ATOMS] {
+    let mut atoms = [Value::BOT; SET_ATOMS];
+    if let Kind::Set(id) = value.kind() {
+        for (slot, &atom) in atoms.iter_mut().zip(sets.atoms(id)) {
+            *slot = atom;
+        }
+    }
+    atoms
+}
+
+/// The value of `position` in `state`, as a load of a dword there would
+/// give it, without the hypotheses of an address, paid first. A frame
+/// position needs EBP to be `Entry(ESP, c)`, and then is the stack position
+/// at `c` plus its offset. A position that is not a key of the flow holds
+/// any value.
+pub(crate) fn read<E>(
+    state: &State,
+    position: Position,
+    keys: &Keys,
+    sets: &Sets,
+    pay: &mut impl FnMut(u64) -> Result<(), E>,
+) -> Result<Read, E> {
+    if !state.reached() {
+        return Ok(Read::Absent);
+    }
+    pay(read_work(keys.len(), state.listed()))?;
+    let offset = match position {
+        Position::Stack(offset) => offset,
+        Position::Frame(offset) => match state.reg(EBP).kind() {
+            Kind::Entry { reg: ESP, delta } => delta.wrapping_add(offset),
+            _ => return Ok(Read::NoFrame),
+        },
+    };
+    let index = keys.partition_point(|&key| {
+        spend(1);
+        key < offset
+    });
+    let value = match keys.get(index) {
+        Some(&key) if key == offset => state.slot(index, keys),
+        _ => Value::top_f(HypothesisSet::EMPTY),
+    };
+    Ok(Read::Slot {
+        value,
+        atoms: atoms_of(value, sets),
+    })
+}
+
 /// The registers of a state and its reach mark, what a query of a
 /// register reads, with the atoms of each register that holds a set.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -55,14 +148,7 @@ pub(crate) struct Registers {
 
 impl Registers {
     pub(crate) fn of(state: &State, sets: &Sets) -> Self {
-        let mut atoms = [[Value::BOT; SET_ATOMS]; GPRS];
-        for (reg, value) in state.regs.iter().enumerate() {
-            if let Kind::Set(id) = value.kind() {
-                for (slot, &atom) in atoms[reg].iter_mut().zip(sets.atoms(id)) {
-                    *slot = atom;
-                }
-            }
-        }
+        let atoms = std::array::from_fn(|reg| atoms_of(state.regs[reg], sets));
         Self {
             regs: state.regs,
             atoms,
@@ -103,13 +189,49 @@ pub(crate) struct PointStates {
 }
 
 /// The addresses of one query of a flow with their places and states, and
-/// indexes for the replay, all as long as the addresses.
+/// indexes for the replay, all as long as the addresses. The positions read
+/// at the address at `vas[i]` are `wanted[first[i]..first[i + 1]]`, those
+/// before it first, and `reads` holds what each found.
 #[derive(Default)]
 pub(crate) struct Buffers {
     pub(crate) vas: Vec<Va>,
     pub(crate) located: Vec<Located>,
     pub(crate) states: Vec<Option<PointStates>>,
     pub(crate) scratch: Vec<usize>,
+    pub(crate) wanted: Vec<Wanted>,
+    pub(crate) first: Vec<u32>,
+    pub(crate) reads: Vec<Read>,
+}
+
+/// The positions to read at the addresses, and where the reads go.
+pub(crate) struct Reads<'b> {
+    pub(crate) wanted: &'b [Wanted],
+    pub(crate) first: &'b [u32],
+    pub(crate) reads: &'b mut [Read],
+}
+
+impl Reads<'_> {
+    /// Reads the positions wanted at the address at `index`, on the side
+    /// `after`, from `state`.
+    fn at(
+        &mut self,
+        index: usize,
+        after: bool,
+        state: &State,
+        cx: &mut Cx<'_>,
+    ) -> Result<(), Exhaustion> {
+        let (Some(&start), Some(&end)) = (self.first.get(index), self.first.get(index + 1)) else {
+            return Ok(());
+        };
+        let sets = cx.arena.sets();
+        for at in start as usize..end as usize {
+            let wanted = self.wanted[at];
+            if wanted.after == after {
+                self.reads[at] = read(state, wanted.position, cx.keys, sets, &mut cx.pay)?;
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Places sorted addresses among the instructions of a flow, given in
@@ -175,9 +297,10 @@ pub(crate) fn locate_work(instructions: u64, vas: usize) -> u64 {
 }
 
 /// The states at the located addresses of one block, from its entry state
-/// over `ops`, into `out` at the positions of `located`. Every operation up
-/// to the last located one is charged first, nothing when the block is not
-/// reached.
+/// over `ops`, into `out` at the positions of `located`, with the positions
+/// that `reads` wants there. Every operation up to the last located one is
+/// charged first, nothing when the block is not reached, and every read
+/// before it runs.
 #[allow(clippy::too_many_arguments)]
 fn replay_block(
     budget: &mut CfgBudget<'_>,
@@ -188,6 +311,7 @@ fn replay_block(
     located: &[Located],
     at: &[usize],
     out: &mut [Option<PointStates>],
+    reads: &mut Reads<'_>,
 ) -> Result<(), Exhaustion> {
     let last = at
         .iter()
@@ -215,27 +339,34 @@ fn replay_block(
     let mut state = transfer::start(entry, &mut cx)?;
     let mut cursor = 0usize;
     for (position, (op, site)) in ops.iter().zip(sites).enumerate().take(last as usize + 1) {
+        // The located address of this operation, if any. The addresses of
+        // a block come in the order of its operations.
+        while at.get(cursor).is_some_and(|&index| {
+            !matches!(located[index], Located::Start { op, .. } if op as usize >= position)
+        }) {
+            cursor += 1;
+        }
+        let here = at.get(cursor).copied().filter(
+            |&index| matches!(located[index], Located::Start { op, .. } if op as usize == position),
+        );
         let before = Registers::of(&state, &solution.sets);
+        if let Some(index) = here {
+            reads.at(index, false, &state, &mut cx)?;
+        }
         if state.reached() {
             transfer::apply(&mut state, op, *site, &mut cx)?;
         }
-        while let Some(&index) = at.get(cursor) {
-            match located[index] {
-                Located::Start {
-                    op: wanted,
-                    control,
-                    ..
-                } if wanted as usize == position => {
-                    out[index] = Some(PointStates {
-                        before,
-                        after: Registers::of(&state, &solution.sets),
-                        control,
-                    });
-                    cursor += 1;
-                }
-                Located::Start { op: wanted, .. } if (wanted as usize) > position => break,
-                _ => cursor += 1,
-            }
+        if let Some(index) = here {
+            reads.at(index, true, &state, &mut cx)?;
+            let Located::Start { control, .. } = located[index] else {
+                unreachable!("a located address starts an instruction")
+            };
+            out[index] = Some(PointStates {
+                before,
+                after: Registers::of(&state, &solution.sets),
+                control,
+            });
+            cursor += 1;
         }
     }
     Ok(())
@@ -279,6 +410,7 @@ pub(crate) fn replay(
     located: &[Located],
     out: &mut [Option<PointStates>],
     scratch: &mut Vec<usize>,
+    reads: &mut Reads<'_>,
 ) -> Result<(), Exhaustion> {
     by_block(
         located,
@@ -294,6 +426,7 @@ pub(crate) fn replay(
                 located,
                 at,
                 out,
+                reads,
             )
         },
         scratch,
@@ -318,7 +451,15 @@ impl Solution {
             located,
             states: out,
             scratch,
+            wanted,
+            first,
+            reads,
         } = points;
+        let mut reads = Reads {
+            wanted: wanted.as_slice(),
+            first: first.as_slice(),
+            reads: reads.as_mut_slice(),
+        };
         let vas: &[Va] = vas;
         if flow.key != self.key || flow.blocks.len() != self.states.len() {
             return Err(CfgError::Internal("a solution of another flow"));
@@ -411,6 +552,7 @@ impl Solution {
                 finder.located,
                 scratch,
                 out,
+                &mut reads,
             ) {
                 result = Ok(Err(exhaustion));
                 break;
