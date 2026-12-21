@@ -311,14 +311,11 @@ fn answer(
 
     // The points, sorted and distinct, in buffers that grow with a charge,
     // and, in the same pass, the queries of stack positions.
-    let points = 1 + queries
-        .windows(2)
-        .filter(|pair| pair[0].point.va() != pair[1].point.va())
-        .count();
-    let positions = queries
-        .iter()
-        .filter(|query| position(query.location).is_some())
-        .count();
+    let (mut points, mut positions) = (1, 0);
+    for (at, query) in queries.iter().enumerate() {
+        points += usize::from(at > 0 && queries[at - 1].point.va() != query.point.va());
+        positions += usize::from(position(query.location).is_some());
+    }
     let parent = cfg.parent_mut();
     let grown = grow(parent, &mut buffers.vas, points)
         .and_then(|()| grow(parent, &mut buffers.located, points))
@@ -791,7 +788,7 @@ impl Resolve for Presenter<'_, '_> {
 fn register_value(
     registers: &points::Registers,
     location: Location,
-    solution: &Solution,
+    sets: &dataflow::Sets,
 ) -> (dataflow::Value, [dataflow::Value; SET_ATOMS]) {
     match location {
         Location::Reg(reg) => {
@@ -808,10 +805,56 @@ fn register_value(
                 (Width::Byte, true) => Part::High8,
             };
             let value = registers.reg(reg);
-            let read = dataflow::read_part(value, part, solution.sets());
+            let read = dataflow::read_part(value, part, sets);
             (read, [dataflow::Value::BOT; SET_ATOMS])
         }
         _ => (dataflow::Value::BOT, [dataflow::Value::BOT; SET_ATOMS]),
+    }
+}
+
+/// The value that a query reads at a point, before its presentation.
+#[derive(Debug, PartialEq)]
+struct Found {
+    value: dataflow::Value,
+    atoms: [dataflow::Value; SET_ATOMS],
+    /// Hypotheses of the answer besides those of the value, those of EBP
+    /// for a position of the frame.
+    extra: HypothesisSet,
+    /// Whether it is a part of a register.
+    part: bool,
+}
+
+/// The value of `location` in the registers of a point or in what the read
+/// of its position found there. `None` for a position of the frame where
+/// EBP is no address of the frame.
+fn found_at(
+    location: Location,
+    read: Option<Read>,
+    registers: &points::Registers,
+    sets: &dataflow::Sets,
+) -> Result<Option<Found>, CfgError> {
+    let found = |value, atoms, extra, part| {
+        Ok(Some(Found {
+            value,
+            atoms,
+            extra,
+            part,
+        }))
+    };
+    match (location, read) {
+        (_, None) => {
+            let (value, atoms) = register_value(registers, location, sets);
+            let part = matches!(location, Location::SubReg { .. });
+            found(value, atoms, HypothesisSet::EMPTY, part)
+        }
+        (_, Some(Read::NoFrame)) => Ok(None),
+        (Location::Frame(_), Some(Read::Slot { value, atoms })) => {
+            found(value, atoms, registers.reg(EBP).hypotheses(), false)
+        }
+        (_, Some(Read::Slot { value, atoms })) => found(value, atoms, HypothesisSet::EMPTY, false),
+        (_, Some(Read::Absent)) => {
+            Err(CfgError::Internal("a position of a reached point not read"))
+        }
     }
 }
 
@@ -886,23 +929,18 @@ fn points_into(
             Ok(registers) => registers,
         };
         let ebp = registers.reg(EBP);
-        let (value, atoms, extra, part) = match (query.location, read) {
-            (_, None) => {
-                let (value, atoms) = register_value(&registers, query.location, solution);
-                let part = matches!(query.location, Location::SubReg { .. });
-                (value, atoms, HypothesisSet::EMPTY, part)
-            }
-            (_, Some(Read::NoFrame)) => {
+        let Found {
+            value,
+            atoms,
+            extra,
+            part,
+        } = match found_at(query.location, read, &registers, solution.sets()) {
+            Ok(Some(located)) => located,
+            Ok(None) => {
                 out.push(not(NotAnalyzed::NoFrame));
                 continue;
             }
-            (Location::Frame(_), Some(Read::Slot { value, atoms })) => {
-                (value, atoms, ebp.hypotheses(), false)
-            }
-            (_, Some(Read::Slot { value, atoms })) => (value, atoms, HypothesisSet::EMPTY, false),
-            (_, Some(Read::Absent)) => {
-                return Err(CfgError::Internal("a position of a reached point not read"));
-            }
+            Err(error) => return Err(error),
         };
         let count = atoms.iter().take_while(|atom| !atom.is_bot()).count();
         let work = present_work(count, resolve) + if part { PART_WORK } else { 0 };

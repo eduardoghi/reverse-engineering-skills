@@ -90,9 +90,13 @@ use crate::locate::Exhaustion;
 use crate::x86::Instruction;
 use crate::{PeView, Rva, Va};
 use domain::Arena;
+#[cfg(test)]
+pub(crate) use domain::with_test_sets;
 pub(crate) use solve::Program;
 #[cfg(test)]
 pub(crate) use solve::STEP_WORK;
+#[cfg(test)]
+pub(crate) use solve::xorshift;
 /// Work that the replays for the points charged for the positions so far in this thread.
 #[cfg(test)]
 pub(crate) fn replayed() -> u64 {
