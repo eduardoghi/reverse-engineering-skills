@@ -1743,7 +1743,8 @@ grow. The list of the positions costs a unit per query and per point, each
 read of a position the search of the keys and of the positions its state
 lists, and each answer, before it is formed, a unit, the classification of
 each of its numbers by the image and the search of the result register of
-each call it names. A function that a quota
+each call it names, and a part of a register the known bits of a set.
+A function that a quota
 refused is refused again with that quota by every later query of the session,
 without any work, so a repeated query repeats its refusals. A cumulative quota
 of the session (`SessionWork`, `ParentWork`, `ParentMemory`, `Redecode`), which
