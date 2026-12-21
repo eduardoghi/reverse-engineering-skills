@@ -1765,6 +1765,9 @@ effect, and their functions `Incomplete`.
 solutions and bodies.
 `examples/values_probe.rs FILE LABEL integral|limits [SAMPLE]` asks the ESP
 before every block and before and after every call of every indexed start.
+With `BPL_XREF_EXTRA=1` it also asks, at each call, EAX after it and AL, the
+frame position 8 and the stack position -4 before it, and with
+`BPL_XREF_VCALLS=FILE` the base register of each call through `[reg+disp]`.
 
 ### Measurements
 
