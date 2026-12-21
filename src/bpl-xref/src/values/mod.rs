@@ -748,6 +748,28 @@ pub(crate) fn symbol_work(
         + searched(image.sections().len())
 }
 
+/// Where `value` lands in `image`, an import slot, an export, or else the
+/// code or the data of a section, at most [`symbol_work`].
+pub(crate) fn classify(
+    image: &PeView<'_>,
+    imports: &ImportTable<'_>,
+    exports: &ExportTable<'_>,
+    value: u32,
+) -> Option<Symbol> {
+    let va = Va(u64::from(value));
+    let rva = image.va_to_rva(va)?;
+    let kind = if imports.by_slot(rva).is_some() {
+        SymbolKind::Import
+    } else if exports.ordinals_at(rva).next().is_some() {
+        SymbolKind::Export
+    } else if image.section_at(rva)?.executable {
+        SymbolKind::Code
+    } else {
+        SymbolKind::Data
+    };
+    Some(Symbol { va, kind })
+}
+
 impl Resolve for Presenter<'_, '_> {
     fn base(&self) -> u64 {
         self.image.image_base().0
@@ -763,18 +785,7 @@ impl Resolve for Presenter<'_, '_> {
     }
 
     fn symbol(&self, value: u32) -> Option<Symbol> {
-        let va = Va(u64::from(value));
-        let rva = self.image.va_to_rva(va)?;
-        let kind = if self.imports.by_slot(rva).is_some() {
-            SymbolKind::Import
-        } else if self.exports.ordinals_at(rva).next().is_some() {
-            SymbolKind::Export
-        } else if self.image.section_at(rva)?.executable {
-            SymbolKind::Code
-        } else {
-            SymbolKind::Data
-        };
-        Some(Symbol { va, kind })
+        classify(self.image, self.imports, self.exports, value)
     }
 
     fn result(&self, site: u32) -> Option<Gpr> {

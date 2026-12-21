@@ -315,10 +315,16 @@ impl<'a> ExportTable<'a> {
     }
 
     pub fn ordinals_at(&self, rva: Rva) -> impl Iterator<Item = u32> + '_ {
-        let start = self.by_rva.partition_point(|&(key, _)| key < rva);
+        let start = self.by_rva.partition_point(|&(key, _)| {
+            crate::look();
+            key < rva
+        });
         self.by_rva[start..]
             .iter()
-            .take_while(move |&&(key, _)| key == rva)
+            .take_while(move |&&(key, _)| {
+                crate::look();
+                key == rva
+            })
             .map(|&(_, ordinal)| ordinal)
     }
 }

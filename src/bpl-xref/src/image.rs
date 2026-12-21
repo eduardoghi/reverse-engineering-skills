@@ -359,6 +359,7 @@ impl<'a> PeView<'a> {
     }
 
     pub fn va_to_rva(&self, va: Va) -> Option<Rva> {
+        crate::look();
         va.checked_sub_base(self.base)
             .filter(|rva| rva.0 < self.image_size)
     }
@@ -450,8 +451,12 @@ impl<'a> PeView<'a> {
     fn section_at_inner(&self, rva: Rva) -> Option<(&Section, u32)> {
         let index = self
             .sections
-            .partition_point(|s| s.rva <= rva)
+            .partition_point(|s| {
+                crate::look();
+                s.rva <= rva
+            })
             .checked_sub(1)?;
+        crate::look();
         let section = &self.sections[index];
         let delta = rva.0 - section.rva.0;
         (delta < section.mapped_size).then_some((section, delta))
