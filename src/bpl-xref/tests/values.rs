@@ -1558,3 +1558,65 @@ fn the_parts_of_a_register_read_its_bits() {
         NotAnalyzed::InvalidRegister
     );
 }
+
+/// After an instruction that goes on to the next one, every location holds
+/// what it holds before the next, and after a call what it holds after it.
+#[test]
+fn after_an_instruction_every_location_is_before_the_next() {
+    let data = image_with(false);
+    let locations = [
+        Location::Stack(-4),
+        Location::Stack(-8),
+        Location::Stack(4),
+        Location::Frame(0),
+        Location::Frame(-4),
+        Location::Frame(6),
+        Location::SubReg {
+            reg: ECX,
+            width: Width::Byte,
+            high: false,
+        },
+        Location::SubReg {
+            reg: EBP,
+            width: Width::Word,
+            high: false,
+        },
+    ];
+    let mut queries = Vec::new();
+    for &(at, _) in &CALLER_CODE {
+        for location in locations {
+            queries.push(query(CALLER, Point::Before(va(at)), location));
+            queries.push(query(CALLER, Point::After(va(at)), location));
+            queries.push(query(CALLER, Point::AfterCall(va(at)), location));
+        }
+    }
+    let answers = full(&data, &queries);
+    let find = |point, location| {
+        answers[queries
+            .iter()
+            .position(|query| query.point == point && query.location == location)
+            .unwrap()]
+    };
+    let mut compared = 0;
+    for pair in CALLER_CODE.windows(2) {
+        let ((at, len), (next, _)) = (pair[0], pair[1]);
+        if at + u32::from(len) != next || matches!(at, 0x1114 | 0x1117) {
+            continue;
+        }
+        for location in locations {
+            let after = find(Point::After(va(at)), location);
+            assert_eq!(after, find(Point::Before(va(next)), location), "{at:#x}");
+            let after_call = find(Point::AfterCall(va(at)), location);
+            if at == 0x1109 {
+                assert_eq!(after_call, after);
+            } else {
+                assert_eq!(
+                    after_call.evidence(),
+                    Evidence::NotAnalyzed(NotAnalyzed::NotCall)
+                );
+            }
+            compared += 1;
+        }
+    }
+    assert!(compared > 50);
+}
