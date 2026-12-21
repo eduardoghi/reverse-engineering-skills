@@ -1620,3 +1620,93 @@ fn after_an_instruction_every_location_is_before_the_next() {
     }
     assert!(compared > 50);
 }
+
+/// Functions of [`origins_image`].
+const KEEPER: u32 = 0x1100;
+const PLAIN: u32 = 0x1180;
+const SERIAL: u32 = 0x1200;
+const PLAIN_ONLY: u32 = 0x1280;
+const JOINED: u32 = 0x1300;
+
+/// `KEEPER` never writes EBX and makes a call it cannot follow, so its body
+/// proves the preservation under the convention, `PLAIN` keeps EBX with no
+/// call, and
+/// `SERIAL`, `PLAIN_ONLY` and `JOINED` set EBX to 5 and cross them and a
+/// call through memory, in a row or on two paths that join.
+fn origins_image() -> Vec<u8> {
+    let mut pe = Pe::new();
+    for (name, at) in [
+        ("@Unit@Keeper$qqrv", KEEPER),
+        ("@Unit@Plain$qqrv", PLAIN),
+        ("@Unit@Serial$qqrv", SERIAL),
+        ("@Unit@PlainOnly$qqrv", PLAIN_ONLY),
+        ("@Unit@Joined$qqrv", JOINED),
+    ] {
+        pe.export(name, at);
+    }
+    let through = |at: u32| {
+        let mut bytes = vec![0xff, 0x15];
+        bytes.extend_from_slice(&(va(DATA_RVA + 0x48).0 as u32).to_le_bytes());
+        (at, bytes)
+    };
+    let (at, bytes) = through(KEEPER);
+    pe.code(at, &bytes).code(KEEPER + 6, &[0xc3]);
+    pe.code(PLAIN, &[0xc3]);
+    pe.code(SERIAL, &[0xbb, 5, 0, 0, 0]);
+    pe.code(SERIAL + 5, &call(SERIAL + 5, KEEPER));
+    let (at, bytes) = through(SERIAL + 10);
+    pe.code(at, &bytes);
+    pe.code(SERIAL + 16, &call(SERIAL + 16, PLAIN));
+    pe.code(SERIAL + 21, &[0x89, 0xd8, 0xc3]);
+    pe.code(PLAIN_ONLY, &[0xbb, 5, 0, 0, 0]);
+    pe.code(PLAIN_ONLY + 5, &call(PLAIN_ONLY + 5, PLAIN));
+    pe.code(PLAIN_ONLY + 10, &[0x89, 0xd8, 0xc3]);
+    // mov ebx, 5, test eax, eax and jz to the call through memory, else call
+    // KEEPER and jmp to the join after it.
+    pe.code(JOINED, &[0xbb, 5, 0, 0, 0, 0x85, 0xc0, 0x74, 7]);
+    pe.code(JOINED + 9, &call(JOINED + 9, KEEPER));
+    pe.code(JOINED + 14, &[0xeb, 6]);
+    let (at, bytes) = through(JOINED + 16);
+    pe.code(at, &bytes);
+    pe.code(JOINED + 22, &[0x89, 0xd8, 0xc3]);
+    pe.build()
+}
+
+/// A value kept across calls with different evidence of their preservation,
+/// in a row or on paths that join, rests on every kind of that evidence, and
+/// one kept only by a body that proves it with no hypothesis rests on none.
+/// A value that rests on the convention never comes out without it.
+#[test]
+fn a_value_kept_across_calls_rests_on_every_kind_of_their_evidence() {
+    let data = origins_image();
+    let under = HypothesisSet::of(Hypothesis::AbiBodyUnderAbi);
+    let both = under.with(Hypothesis::AbiAssumed);
+    let wanted = [
+        (Point::AfterCall(va(SERIAL + 5)), under),
+        (Point::AfterCall(va(SERIAL + 10)), both),
+        (Point::AfterCall(va(SERIAL + 16)), both),
+        (Point::Before(va(SERIAL + 21)), both),
+        (Point::AfterCall(va(PLAIN_ONLY + 5)), HypothesisSet::EMPTY),
+        (Point::Before(va(JOINED + 22)), both),
+    ];
+    let queries: Vec<ValueQuery> = wanted
+        .iter()
+        .map(|&(point, _)| {
+            let function = [JOINED, PLAIN_ONLY, SERIAL]
+                .into_iter()
+                .find(|&start| point.va() >= va(start))
+                .unwrap();
+            query(function, point, Location::Reg(EBX))
+        })
+        .collect();
+    let answers = full(&data, &queries);
+    for ((point, hypotheses), answer) in wanted.iter().zip(&answers) {
+        assert_eq!(value(answer), Value::Const(5), "{point:?}");
+        match answer.evidence() {
+            Evidence::Proven {
+                hypotheses: found, ..
+            } => assert_eq!(found, *hypotheses, "{point:?}"),
+            other => panic!("{point:?} {other:?}"),
+        }
+    }
+}
