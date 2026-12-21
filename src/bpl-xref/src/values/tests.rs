@@ -1073,17 +1073,14 @@ fn a_position_of_the_frame_rests_on_the_hypotheses_of_ebp() {
     let sets = crate::dataflow::Sets::default();
     let found = |location, read| found_at(location, read, &registers, &sets).unwrap();
     let frame = found(Location::Frame(-4), slot).unwrap();
-    assert_eq!(
-        (frame.value, frame.extra, frame.part),
-        (seven, handler, false)
-    );
+    assert_eq!((frame.value, frame.extra), (seven, handler));
     let stack = found(Location::Stack(-8), slot).unwrap();
     assert_eq!((stack.value, stack.extra), (seven, HypothesisSet::EMPTY));
     assert_eq!(found(Location::Frame(-4), Some(Read::NoFrame)), None);
     let register = found(Location::Reg(EAX), None).unwrap();
     assert_eq!(
-        (register.value, register.extra, register.part),
-        (state.regs[0], HypothesisSet::EMPTY, false)
+        (register.value, register.extra),
+        (state.regs[0], HypothesisSet::EMPTY)
     );
     let high = Location::SubReg {
         reg: EAX,
@@ -1092,7 +1089,6 @@ fn a_position_of_the_frame_rests_on_the_hypotheses_of_ebp() {
     };
     let part = found(high, None).unwrap();
     assert_eq!(part.value, Flow::new(Kind::Const(0x12), assumed));
-    assert!(part.part);
     let word = Location::SubReg {
         reg: EAX,
         width: Width::Word,

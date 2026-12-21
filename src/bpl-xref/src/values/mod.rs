@@ -824,8 +824,6 @@ struct Found {
     /// Hypotheses of the answer besides those of the value, those of EBP
     /// for a position of the frame.
     extra: HypothesisSet,
-    /// Whether it is a part of a register.
-    part: bool,
 }
 
 /// The value of `location` in the registers of a point or in what the read
@@ -837,25 +835,23 @@ fn found_at(
     registers: &points::Registers,
     sets: &dataflow::Sets,
 ) -> Result<Option<Found>, CfgError> {
-    let found = |value, atoms, extra, part| {
+    let found = |value, atoms, extra| {
         Ok(Some(Found {
             value,
             atoms,
             extra,
-            part,
         }))
     };
     match (location, read) {
         (_, None) => {
             let (value, atoms) = register_value(registers, location, sets);
-            let part = matches!(location, Location::SubReg { .. });
-            found(value, atoms, HypothesisSet::EMPTY, part)
+            found(value, atoms, HypothesisSet::EMPTY)
         }
         (_, Some(Read::NoFrame)) => Ok(None),
         (Location::Frame(_), Some(Read::Slot { value, atoms })) => {
-            found(value, atoms, registers.reg(EBP).hypotheses(), false)
+            found(value, atoms, registers.reg(EBP).hypotheses())
         }
-        (_, Some(Read::Slot { value, atoms })) => found(value, atoms, HypothesisSet::EMPTY, false),
+        (_, Some(Read::Slot { value, atoms })) => found(value, atoms, HypothesisSet::EMPTY),
         (_, Some(Read::Absent)) => {
             Err(CfgError::Internal("a position of a reached point not read"))
         }
@@ -863,7 +859,7 @@ fn found_at(
 }
 
 /// Work of a part of a register besides its presentation, the known bits of
-/// a set.
+/// a set, paid before they are read.
 const PART_WORK: u64 = SET_ATOMS as u64;
 
 /// The answers of `queries` from the states at the located points and the
@@ -932,12 +928,18 @@ fn points_into(
             }
             Ok(registers) => registers,
         };
+        // A part of a register reads the known bits of a set, paid first.
+        if matches!(query.location, Location::SubReg { .. })
+            && let Err(stop) = cfg.charge_work(PART_WORK, WorkKind::Query)
+        {
+            out.truncate(start);
+            return Ok(Err(Exhaustion::Cfg(stop.resource())));
+        }
         let ebp = registers.reg(EBP);
         let Found {
             value,
             atoms,
             extra,
-            part,
         } = match found_at(query.location, read, &registers, solution.sets()) {
             Ok(Some(located)) => located,
             Ok(None) => {
@@ -947,7 +949,7 @@ fn points_into(
             Err(error) => return Err(error),
         };
         let count = atoms.iter().take_while(|atom| !atom.is_bot()).count();
-        let work = present_work(value, &atoms[..count], resolve) + if part { PART_WORK } else { 0 };
+        let work = present_work(value, &atoms[..count], resolve);
         if let Err(stop) = cfg.charge_work(work, WorkKind::Query) {
             out.truncate(start);
             return Ok(Err(Exhaustion::Cfg(stop.resource())));
