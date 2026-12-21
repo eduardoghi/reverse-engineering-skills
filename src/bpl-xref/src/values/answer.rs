@@ -131,8 +131,9 @@ pub enum TopCause {
     /// Any value.
     Any,
     /// Some value that the instruction at `site` loaded from memory that no
-    /// stack position holds, which may be an address of the frame (`frame`),
-    /// because one escaped before the load.
+    /// stack position holds, which may be an address of the frame because
+    /// one escaped before the load. `frame` is always true, since a load that
+    /// gives no address of the frame is a `LoadOf`.
     Load { site: Va, frame: bool },
     /// Some value that the call at `site` left, which may be an address of
     /// the frame (`frame`), or which the effect of the call does not tie to
