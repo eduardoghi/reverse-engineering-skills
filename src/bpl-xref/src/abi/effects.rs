@@ -23,9 +23,12 @@
 //!   cannot give its entry value back (`body::BodyFacts::unrestored`) is destroyed. Otherwise a
 //!   table row that measured it kept gives `Preservation::Measured`, unless the body and the
 //!   row disagree on the stack or the returns of the body disagree, which shows the flow in the
-//!   image is not the measured one. The
-//!   rest is `Assumed`. Preservation proven by the body needs stack positions and is not given
-//!   here.
+//!   image is not the measured one. The row comes first, as the table does among the sources
+//!   of the plan. Then a register the body proves kept with no hypothesis
+//!   (`body::BodyFacts::kept`) gives `Preservation::BodyProven`, and one it proves kept under
+//!   the convention for its calls (`kept_under_abi`) gives `Preservation::BodyProvenUnderAbi`.
+//!   The rest is `Assumed`. [`EffectStats`] counts the registers a row measured kept that the
+//!   body also proves kept, those it does not prove, and those where the two disagree.
 //! - result. Always EAX. No source states that a routine has no result.
 //!
 //! The work of a callee (its flow, the reading of its body, its name, the bytes of a table row)
@@ -42,6 +45,12 @@
 //! same quota to every later call, and the targets after it are still prepared. Effects already
 //! prepared stay as they are. An exhausted quota is never read as a fact or as an absence.
 //!
+//! Handlers. [`EffectCache::prepare_handlers`] prepares the routine that the stub of each
+//! try/finally frame jumps to as a call target, and the dataflow gives the finally body the
+//! frame pointer that the frame saved (H-EBP-HANDLER) only when the row of `HandleFinally`
+//! applies at that routine. Except and `on` frames have no row, so their handlers keep EBP
+//! unknown.
+//!
 //! Image. A `CallRef` does not name its image, and an entry is found by the RVA of its target.
 //! So the cache keeps to the image of its first preparation and gives its effects to the
 //! dataflow only through [`EffectCache::analyse`], which refuses a flow of another image before
@@ -54,8 +63,8 @@ use super::body::{BodyFacts, BodyRefusal, SAVED, read_body, read_work};
 use super::rtl_table::{self, RtlRow, VersionEvidence, saved_bits};
 use super::{SelfKind, SigCompleteness, StackKnowledge, Stop, settle_self, signature};
 use crate::cfg::{
-    CallKind, CallRef, CfgBudget, CfgError, CfgStop, Flow, FlowCache, FlowOptions,
-    UnresolvedReason, WorkKind,
+    CallKind, CallRef, CfgBudget, CfgError, CfgStop, ExceptionFrame, Flow, FlowCache, FlowOptions,
+    FrameKind, UnresolvedReason, WorkKind,
 };
 use crate::code_index::CodeIndex;
 use crate::dataflow::{
@@ -429,6 +438,8 @@ pub fn combine(
         Some(row) if conflicts & (Conflicts::TABLE_BODY | Conflicts::BODY_RETURNS) == 0 => row.kept,
         _ => 0,
     };
+    let body_kept = body.map_or(0, |facts| saved_bits(facts.kept));
+    let body_under_abi = body.map_or(0, |facts| saved_bits(facts.kept_under_abi));
     let mut clobber_source = EffectEvidence::AbiAssumed;
     for (at, field) in fields.preserved.iter_mut().enumerate() {
         let bit = 1u8 << at;
@@ -442,6 +453,13 @@ pub fn combine(
             }
         } else if kept & bit != 0 {
             *field = Sourced::new(Some(Preservation::Measured), TABLE);
+        } else if body_kept & bit != 0 {
+            *field = Sourced::new(Some(Preservation::BodyProven), EffectEvidence::BodyProven);
+        } else if body_under_abi & bit != 0 {
+            *field = Sourced::new(
+                Some(Preservation::BodyProvenUnderAbi),
+                EffectEvidence::BodyProven,
+            );
         }
     }
     fields.clobbers.source = clobber_source;
@@ -463,6 +481,9 @@ pub struct EffectCache {
     image: Option<ImageId>,
     /// Facts of the bodies of local targets that an analysis of their own flow read, by RVA.
     bodies: BTreeMap<u32, BodyFacts>,
+    /// The local routine that the stub of a try/finally frame jumps to, by the RVA of the stub,
+    /// `None` for a stub that jumps elsewhere ([`EffectCache::prepare_handlers`]).
+    stubs: BTreeMap<u32, Option<u32>>,
 }
 
 /// Counters of [`EffectCache::prepare`].
@@ -493,6 +514,19 @@ pub struct EffectStats {
     /// Local targets whose body a quota of one flow or of the live memory refused, each kept
     /// with its quota.
     pub bodies_refused: u64,
+    /// Registers that an applied row measured kept and the body proves kept, with no
+    /// hypothesis or under the convention.
+    pub measured_body_proven: u64,
+    /// Registers that an applied row measured kept and the body does not prove kept.
+    pub measured_body_unproven: u64,
+    /// Registers where an applied row and the body disagree, one kept and the other written
+    /// without restoring it.
+    pub measured_body_disagree: u64,
+    /// Targets with an applied row and no facts of their body, whatever refused it, so the
+    /// three counts above leave their rows out.
+    pub measured_without_body: u64,
+    /// Of those, the targets whose body a quota refused.
+    pub measured_body_exhausted: u64,
 }
 
 impl EffectCache {
@@ -584,6 +618,18 @@ impl EffectCache {
         dataflow::analyse(budget, image, flow, &Bound(self), options)
     }
 
+    /// [`dataflow::analyse_census`] with the effects of the cache.
+    pub fn analyse_census(
+        &self,
+        budget: &mut CfgBudget<'_>,
+        image: &PeView<'_>,
+        flow: &Flow,
+        options: DataflowOptions,
+    ) -> Result<(DataflowResult, Option<dataflow::Census>), CfgError> {
+        self.check(flow)?;
+        dataflow::analyse_census(budget, image, flow, &Bound(self), options)
+    }
+
     /// [`dataflow::audit`] of `flow` with the effects of the cache, refused as in
     /// [`EffectCache::analyse`] for a flow of another image.
     pub fn audit(
@@ -642,9 +688,10 @@ impl EffectCache {
     /// Keeps the facts of the body of `flow`, read by the analysis of the flow itself, so that a
     /// call to its start needs neither its flow nor another reading. The flow is the exact one
     /// with `FlowOptions::LOCATE` of a local target of the image of the cache, and `facts` are
-    /// what [`super::body::read_body`] gives for it. The query work of the reading and the bytes
-    /// of the entry are charged here. Nothing is kept for a target already prepared or kept, or
-    /// when a quota refuses the charges.
+    /// what [`super::body::read_body`] gives for it, the registers it keeps included
+    /// (`body::with_proof`). The query work of the reading and the bytes of the entry are
+    /// charged here. Nothing is kept for a target already prepared or kept, or when a quota
+    /// refuses the charges.
     pub(crate) fn keep_body(
         &mut self,
         image: &PeView<'_>,
@@ -706,39 +753,156 @@ impl EffectCache {
             if self.refused.is_some() {
                 return Ok(());
             }
-            let target = target_of(call);
-            let Some(key) = key(target) else {
-                continue;
-            };
-            if self.entries.contains_key(&key) {
+            self.prepare_target(image, index, imports, flows, budget, target_of(call))?;
+        }
+        Ok(())
+    }
+
+    /// The stubs of the try/finally frames of `flow`, by their RVA, which
+    /// [`EffectCache::prepare_handlers`] takes.
+    pub fn finally_stubs(flow: &Flow) -> impl Iterator<Item = u32> + '_ {
+        flow.exception_frames
+            .iter()
+            .filter(|frame| frame.kind == FrameKind::Finally)
+            .map(|frame| frame.handler_rva)
+    }
+
+    /// Whether a stub of `stubs` needs [`EffectCache::prepare_handlers`].
+    pub(crate) fn needs_stubs(&self, stubs: &[u32]) -> bool {
+        stubs.iter().any(|stub| !self.stubs.contains_key(stub))
+    }
+
+    /// Prepares the RTL routine that each stub of `stubs` (`EffectCache::finally_stubs`) jumps
+    /// to with `jmp rel32`, as the target of a call, so the dataflow gives the finally body the
+    /// frame pointer that the frame saved (H-EBP-HANDLER) when the routine has the evidence of
+    /// the table, the name and the bytes of the `HandleFinally` row and the marks of Delphi 5
+    /// (`TableInfo::Applied`). A stub that jumps elsewhere, an import included, gives no
+    /// evidence. The five bytes of each stub (parent work) and the bytes of its entry (parent
+    /// memory) are charged here, and a quota that refuses them ends the preparation as a
+    /// cumulative quota does in [`EffectCache::prepare`], with the same image checks.
+    pub fn prepare_handlers<'a>(
+        &mut self,
+        image: &'a PeView<'a>,
+        index: &CodeIndex<'a>,
+        imports: &ImportTable<'a>,
+        flows: &mut FlowCache,
+        budget: &mut CfgBudget<'_>,
+        stubs: &[u32],
+    ) -> Result<(), CfgError> {
+        let id = image.id();
+        if id != index.image_id() || id != imports.image_id() || *self.image.get_or_insert(id) != id
+        {
+            return Err(CfgError::ImageMismatch);
+        }
+        for &stub in stubs {
+            if self.refused.is_some() {
+                return Ok(());
+            }
+            if self.stubs.contains_key(&stub) {
                 continue;
             }
-            let entry = size_of::<((u8, u32), CallEffect)>() as u64 * 2;
+            let entry = size_of::<(u32, Option<u32>)>() as u64 * 2;
             if let Err(error) = budget.parent_mut().reserve(entry) {
                 self.refused = Some(Exhaustion::Cfg(CfgStop::Budget(error).resource()));
                 return Ok(());
             }
             self.stats.bytes += entry;
-            match self.compute(image, index, imports, flows, budget, target)? {
-                Ok(effect) => {
-                    self.stats.targets += 1;
-                    self.entries.insert(key, effect);
+            let target = match image.read(Rva(stub), 5, budget.parent_mut()) {
+                Ok([0xe9, rel @ ..]) => {
+                    let rel = u32::from_le_bytes([rel[0], rel[1], rel[2], rel[3]]);
+                    Some(stub.wrapping_add(5).wrapping_add(rel))
                 }
-                Err(exhaustion) if exhaustion.spent() => self.refused = Some(exhaustion),
-                // `compute` turns a quota that is not cumulative into the refusal of the body,
-                // so none comes here; one would keep the default with its quota
-                Err(exhaustion) => {
-                    self.stats.targets += 1;
-                    self.stats.bodies_refused += 1;
-                    let body = BodyInfo::Refused(BodyRefusal::Exhausted(exhaustion));
-                    self.entries.insert(
-                        key,
-                        CallEffect {
-                            body,
-                            ..CallEffect::conservative(target)
-                        },
-                    );
+                Ok(_) | Err(crate::Error::Malformed(_)) => None,
+                Err(error) => {
+                    self.refused = Some(Exhaustion::Cfg(CfgStop::Budget(error).resource()));
+                    return Ok(());
                 }
+            };
+            self.stubs.insert(stub, target);
+            if let Some(target) = target {
+                self.prepare_target(image, index, imports, flows, budget, Target::Local(target))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The quota that the frame pointer of the finally bodies of `stubs` owes its evidence to,
+    /// the cumulative quota that stopped [`EffectCache::prepare_handlers`] before a stub or its
+    /// routine. With more budget the evidence could hold, so a value that rests on such a
+    /// handler is not a fact. A stub that needs preparation and has none is an error.
+    pub(crate) fn handler_refusal(&self, stubs: &[u32]) -> Result<Option<Exhaustion>, CfgError> {
+        for stub in stubs {
+            let prepared = match self.stubs.get(stub) {
+                None => false,
+                Some(None) => true,
+                Some(Some(target)) => self.entries.contains_key(&(0, *target)),
+            };
+            if !prepared {
+                return match self.refused {
+                    Some(exhaustion) => Ok(Some(exhaustion)),
+                    None => Err(CfgError::Internal("a finally stub was not prepared")),
+                };
+            }
+        }
+        Ok(None)
+    }
+
+    /// Whether the routine of the stub of `frame` has the evidence of H-EBP-HANDLER.
+    fn handler_evidence(&self, frame: &ExceptionFrame) -> bool {
+        frame.kind == FrameKind::Finally
+            && self
+                .stubs
+                .get(&frame.handler_rva)
+                .copied()
+                .flatten()
+                .and_then(|target| self.entries.get(&(0, target)))
+                .is_some_and(|effect| {
+                    matches!(effect.table, TableInfo::Applied(row) if row.name == HANDLE_FINALLY)
+                })
+    }
+
+    /// Prepares `target` as [`EffectCache::prepare`] prepares the target of a call, when it
+    /// needs preparation and has none.
+    fn prepare_target<'a>(
+        &mut self,
+        image: &'a PeView<'a>,
+        index: &CodeIndex<'a>,
+        imports: &ImportTable<'a>,
+        flows: &mut FlowCache,
+        budget: &mut CfgBudget<'_>,
+        target: Target,
+    ) -> Result<(), CfgError> {
+        let Some(key) = key(target) else {
+            return Ok(());
+        };
+        if self.entries.contains_key(&key) {
+            return Ok(());
+        }
+        let entry = size_of::<((u8, u32), CallEffect)>() as u64 * 2;
+        if let Err(error) = budget.parent_mut().reserve(entry) {
+            self.refused = Some(Exhaustion::Cfg(CfgStop::Budget(error).resource()));
+            return Ok(());
+        }
+        self.stats.bytes += entry;
+        match self.compute(image, index, imports, flows, budget, target)? {
+            Ok(effect) => {
+                self.stats.targets += 1;
+                self.entries.insert(key, effect);
+            }
+            Err(exhaustion) if exhaustion.spent() => self.refused = Some(exhaustion),
+            // `compute` turns a quota that is not cumulative into the refusal of the body,
+            // so none comes here; one would keep the default with its quota
+            Err(exhaustion) => {
+                self.stats.targets += 1;
+                self.stats.bodies_refused += 1;
+                let body = BodyInfo::Refused(BodyRefusal::Exhausted(exhaustion));
+                self.entries.insert(
+                    key,
+                    CallEffect {
+                        body,
+                        ..CallEffect::conservative(target)
+                    },
+                );
             }
         }
         Ok(())
@@ -899,6 +1063,21 @@ impl EffectCache {
             _ => None,
         };
         let (fields, conflicts) = combine(table, facts.as_ref(), name_stack(effect.name));
+        if let (Some(row), Some(facts)) = (table, facts.as_ref()) {
+            let proven = saved_bits(facts.kept) | saved_bits(facts.kept_under_abi);
+            let unrestored = saved_bits(facts.unrestored);
+            self.stats.measured_body_proven += u64::from((row.kept & proven).count_ones());
+            self.stats.measured_body_unproven +=
+                u64::from((row.kept & !proven & !unrestored).count_ones());
+            self.stats.measured_body_disagree +=
+                u64::from(((row.kept & unrestored) | (row.unrestored & proven)).count_ones());
+        }
+        if table.is_some() && facts.is_none() {
+            self.stats.measured_without_body += 1;
+            if matches!(effect.body, BodyInfo::Refused(BodyRefusal::Exhausted(_))) {
+                self.stats.measured_body_exhausted += 1;
+            }
+        }
         // a body refused by a quota leaves the default, and the name and the row stay in
         // `name`, `table` and `conflicts` as what they said
         effect.fields = if effect.refusal().is_some() {
@@ -975,7 +1154,14 @@ impl CallEffects for Bound<'_> {
             .and_then(|key| self.0.entries.get(&key))
             .map_or(ConservativeEffects::SUMMARY, CallEffect::summary)
     }
+
+    fn handler_ebp(&self, _flow: &Flow, frame: &ExceptionFrame) -> bool {
+        self.0.handler_evidence(frame)
+    }
 }
+
+/// Name of the RTL routine whose row gives the evidence of H-EBP-HANDLER.
+const HANDLE_FINALLY: &[u8] = b"@System@@HandleFinally$qqrv";
 
 /// Key of a target that needs preparation.
 fn key(target: Target) -> Option<(u8, u32)> {
@@ -1053,3 +1239,7 @@ fn join_names(a: NameInfo, b: NameInfo) -> NameInfo {
         _ => NameInfo::Bound,
     }
 }
+
+#[cfg(test)]
+#[path = "effects_tests.rs"]
+mod tests;

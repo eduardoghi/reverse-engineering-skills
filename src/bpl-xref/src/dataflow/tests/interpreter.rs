@@ -2,32 +2,43 @@
 //!
 //! Random programs (blocks of instructions from a subset, random edges with
 //! loops, exception edges and calls) run along random paths in a concrete
-//! interpreter. The interpreter keeps, for each register, whether its value
-//! is derived from the stack pointer of the function (a frame address), with
-//! the same meaning the domain gives to `Top` and `TopF`. A call runs an
-//! adversarial callee that writes everything its summary allows (destroyed
-//! registers with any value, frame addresses included, the memory below the
-//! stack pointer and at the addresses passed in EAX, ECX and EDX, any stack
-//! delta when it is unknown) and may not return when the summary says so.
+//! interpreter with a flat memory of bytes. The interpreter keeps, for each
+//! register and each byte, whether its value is derived from the stack
+//! pointer of the function (a frame address), with the same meaning the
+//! domain gives to `Top` and `TopF`. Memory below the entry stack pointer
+//! starts with any value, frame addresses included, and memory elsewhere
+//! with values that are not.
 //!
-//! Within the contract every concrete value must belong to the abstract
-//! value before each instruction. When the callee also breaks some
-//! hypotheses (it changes a preserved register, or removes another amount of
-//! stack), every value outside its abstract value must list one of them.
+//! A call runs an adversarial callee that does everything its summary and
+//! the convention allow. It writes the destroyed registers, its own frame
+//! below the stack pointer, the return address, the arguments it removes and
+//! the memory at the addresses passed in EAX, ECX and EDX and at an address
+//! of its own, with any value, a frame address only when it received one (in
+//! a register, in its arguments or in memory where one escaped). It removes
+//! any amount of stack when the summary does not know it, and may not return
+//! when the summary says so.
+//!
+//! Within the contract every concrete value of a register and of a stack
+//! position must belong to its abstract value before each instruction. When
+//! the callee also breaks some hypotheses (it changes a preserved register,
+//! removes another amount of stack, returns a frame address it did not
+//! receive, writes the frame of its caller above its arguments or the
+//! incoming arguments of the caller), every value outside its abstract value
+//! must list one of them.
 
 use std::collections::HashMap;
 
 use iced_x86::{Mnemonic, Register};
 
-use super::super::domain::{ESP, GPRS, Kind, Value};
+use super::super::audit_program;
+use super::super::domain::{Arena, EAX, ECX, EDX, ESP, GPRS, Kind, Sets, Value};
 use super::super::effects::{CallFlow, CallSummary, Preservation, StackDelta};
 use super::super::hypotheses::{Hypothesis, HypothesisSet};
 use super::super::solve::{
-    self, Block, Program, STATE_HEIGHT, Succ, Unmetered, VisitOrder, xorshift,
+    self, Block, Fixpoint, Program, Succ, Unmetered, VisitOrder, state_height, xorshift,
 };
 use super::super::state::State;
-use super::super::transfer::{self, gpr};
-use super::super::{VALUE_HEIGHT, audit_program};
+use super::super::transfer::{self, Cx, gpr};
 use crate::Va;
 use crate::x86::{GprMask, Instruction, OperandKind, decode_bytes};
 
@@ -84,7 +95,7 @@ fn memory(reg: u8, base: u8, disp: i8) -> Vec<u8> {
 fn instruction(random: &mut Random) -> Vec<u8> {
     let (d, s) = (random.reg(), random.reg());
     let disp = (4 * random.below(8) as i32 - 16) as i8;
-    let mut bytes = match random.below(38) {
+    let mut bytes = match random.below(48) {
         0 => {
             let mut bytes = vec![0xb8 + d];
             bytes.extend_from_slice(&random.imm32().to_le_bytes());
@@ -179,6 +190,27 @@ fn instruction(random: &mut Random) -> Vec<u8> {
             3 => vec![0xf6, 0xd0 | random.reg8()],
             _ => vec![0x66, 0x0f, 0x44, 0xc0 | (d << 3) | s],
         },
+        38 => [vec![0x88], memory(random.reg8(), s, disp)].concat(),
+        39 => [vec![0x87], memory(d, s, disp)].concat(),
+        40 => [vec![0x01], memory(d, s, disp)].concat(),
+        41 => [vec![0x0f, 0x44], memory(d, s, disp)].concat(),
+        42 => [vec![0xff], memory(6, s, disp)].concat(),
+        43 => [vec![0x8f], memory(0, s, disp)].concat(),
+        44 => [
+            vec![0xc7],
+            memory(0, s, disp),
+            random.imm32().to_le_bytes().to_vec(),
+        ]
+        .concat(),
+        45 => vec![0x64, 0x89, 0x05 | (s << 3), 0, 0, 0, 0],
+        46 => vec![0x64, 0x8b, 0x05 | (d << 3), 0, 0, 0, 0],
+        // The frame and its locals, the forms most code has.
+        47 => match random.below(4) {
+            0 => vec![0x89, 0x45 | (s << 3), (disp - 8) as u8],
+            1 => vec![0x8b, 0x45 | (d << 3), (disp - 8) as u8],
+            2 => vec![0x55],
+            _ => vec![0x89, 0xe5],
+        },
         _ => vec![0xc1, 0xc0 | d, random.below(32) as u8],
     };
     // The idioms on one register.
@@ -266,6 +298,9 @@ pub(super) fn build(
                 calls += 1;
                 calls - 1
             }));
+            program
+                .sites
+                .push((address - bytes.len() as u64 - 0x40_0000) as u32);
             instructions.push(instruction);
         }
         let first_succ = program.succs.len() as u32;
@@ -273,6 +308,7 @@ pub(super) fn build(
             program.succs.push(Succ {
                 target,
                 exceptional,
+                ebp_at: None,
             });
         }
         program.blocks.push(Block {
@@ -298,6 +334,10 @@ fn random_sample(random: &mut Random) -> Sample {
             let bytes = instruction(random);
             if bytes[0] == 0xe8 {
                 summaries.push(summary(random));
+                // Often only the stack gives the callee a frame address.
+                if random.coin(2) {
+                    block.extend([vec![0x31, 0xc0], vec![0x31, 0xc9], vec![0x31, 0xd2]]);
+                }
             }
             block.push(bytes);
         }
@@ -311,16 +351,41 @@ fn random_sample(random: &mut Random) -> Sample {
     build(&blocks, &succs, summaries)
 }
 
+/// Bytes above the entry stack pointer that hold the return address and the
+/// incoming arguments, which start without frame addresses.
+const ARGS: u32 = 64;
+/// Bytes below the entry stack pointer that the stack of the function may
+/// use, which start with any value.
+const STACK: u32 = 0x4000;
+
+/// A byte of memory, its value, whether the value is a frame address,
+/// whether it was written at a frame address and whether the function wrote
+/// it (not a callee, nor the memory it started with).
+#[derive(Clone, Copy)]
+struct Byte {
+    value: u8,
+    frame: bool,
+    in_frame: bool,
+    own: bool,
+}
+
 /// A concrete machine. `frame[r]` tells whether register `r` holds a value
-/// derived from the stack pointer of the function, `xmm` is XMM0 and its
-/// mark, and `crossed` whether the path crossed a call that may not return.
+/// derived from the stack pointer of the function. Each byte of memory has
+/// the same mark for its value, and another for whether the address it was
+/// written at was derived from the stack pointer. `xmm` is XMM0 and its mark, and `crossed` whether the
+/// path crossed a call that may not return.
 struct Machine {
     regs: [u32; GPRS],
     frame: [bool; GPRS],
     entry: [u32; GPRS],
-    memory: HashMap<u32, (u32, bool)>,
+    memory: HashMap<u32, Byte>,
+    /// The first value of every byte that memory gave.
+    initial: HashMap<u32, u8>,
     xmm: (u32, bool),
     crossed: bool,
+    /// Whether a callee writes, so the bytes it writes are not the
+    /// function's own.
+    in_callee: bool,
 }
 
 /// Field of a register as iced names it, `(index, mask, shift)`.
@@ -346,17 +411,49 @@ impl Machine {
         for value in &mut regs {
             *value = random.imm32();
         }
-        regs[usize::from(ESP)] = 0x0010_0000 + 4 * random.below(1024) as u32;
+        // Far from the small values that arithmetic on constants gives, so that
+        // only frame addresses reach the stack.
+        let esp = 0x5a3c_0000 + 4 * random.below(1024) as u32;
+        regs[usize::from(ESP)] = esp;
         let mut frame = [false; GPRS];
         frame[usize::from(ESP)] = true;
+        let mut memory = HashMap::new();
+        let mut initial = HashMap::new();
+        for at in 0..ARGS / 4 {
+            let value = random.imm32();
+            for (byte, part) in value.to_le_bytes().into_iter().enumerate() {
+                memory.insert(
+                    esp + 4 * at + byte as u32,
+                    Byte {
+                        value: part,
+                        frame: false,
+                        in_frame: true,
+                        own: false,
+                    },
+                );
+                initial.insert(esp + 4 * at + byte as u32, part);
+            }
+        }
         Machine {
             regs,
             frame,
             entry: regs,
-            memory: HashMap::new(),
+            memory,
+            initial,
             xmm: (random.imm32(), random.coin(2)),
             crossed: false,
+            in_callee: false,
         }
+    }
+
+    fn entry_esp(&self) -> u32 {
+        self.entry[usize::from(ESP)]
+    }
+
+    /// Whether `address` is below the entry stack pointer, in the frame of
+    /// the function.
+    fn below(&self, address: u32) -> bool {
+        (address.wrapping_sub(self.entry_esp()) as i32) < 0
     }
 
     fn get(&self, register: Register) -> (u32, bool) {
@@ -376,15 +473,67 @@ impl Machine {
         }
     }
 
-    fn address(&self, instruction: &Instruction) -> u32 {
-        let memory = instruction
+    fn byte(&mut self, address: u32, random: &mut Random) -> (u8, bool) {
+        if let Some(byte) = self.memory.get(&address) {
+            return (byte.value, byte.frame);
+        }
+        // The stack below the entry may hold anything. A random address
+        // outside it is taken as memory that no frame address reached.
+        let stack = self.below(address) && self.entry_esp().wrapping_sub(address) <= STACK;
+        let byte = Byte {
+            value: random.next() as u8,
+            frame: stack && random.coin(3),
+            in_frame: stack,
+            own: false,
+        };
+        self.memory.insert(address, byte);
+        self.initial.insert(address, byte.value);
+        (byte.value, byte.frame)
+    }
+
+    fn read(&mut self, address: u32, size: u32, random: &mut Random) -> (u32, bool) {
+        let mut value = 0u32;
+        let mut frame = false;
+        for at in 0..size {
+            let (byte, mark) = self.byte(address.wrapping_add(at), random);
+            value |= u32::from(byte) << (8 * at);
+            frame |= mark;
+        }
+        (value, frame)
+    }
+
+    /// Writes `value`, whose frame mark is `frame`, at `address`, which is a
+    /// frame address when `in_frame`.
+    fn write(&mut self, address: u32, size: u32, value: u32, frame: bool, in_frame: bool) {
+        for at in 0..size {
+            self.memory.insert(
+                address.wrapping_add(at),
+                Byte {
+                    value: (value >> (8 * at)) as u8,
+                    frame,
+                    in_frame,
+                    own: !self.in_callee,
+                },
+            );
+        }
+    }
+
+    fn mem_operand(instruction: &Instruction) -> crate::x86::MemoryOperand {
+        instruction
             .operands()
             .iter()
             .find_map(|operand| match operand.kind {
                 OperandKind::Memory(memory) => Some(memory),
                 _ => None,
             })
-            .expect("memory operand");
+            .expect("memory operand")
+    }
+
+    fn address(&self, instruction: &Instruction) -> u32 {
+        let memory = Self::mem_operand(instruction);
+        if memory.segment == Register::FS {
+            return 0x7ffd_e000u32.wrapping_add(memory.displacement);
+        }
         let part = |register: Register| match register {
             Register::None => 0,
             register => self.get(register).0,
@@ -395,22 +544,14 @@ impl Machine {
     }
 
     fn address_frame(&self, instruction: &Instruction) -> bool {
-        instruction
-            .operands()
-            .iter()
-            .any(|operand| match operand.kind {
-                OperandKind::Memory(memory) => [memory.base, memory.index]
-                    .into_iter()
-                    .any(|register| register != Register::None && self.get(register).1),
-                _ => false,
-            })
+        let memory = Self::mem_operand(instruction);
+        [memory.base, memory.index]
+            .into_iter()
+            .any(|register| register != Register::None && self.get(register).1)
     }
 
-    fn load(&mut self, address: u32, random: &mut Random) -> (u32, bool) {
-        *self
-            .memory
-            .entry(address)
-            .or_insert_with(|| (random.imm32(), random.coin(3)))
+    fn size(instruction: &Instruction) -> u32 {
+        Self::mem_operand(instruction).size.size() as u32
     }
 
     fn operand(
@@ -424,9 +565,24 @@ impl Machine {
             OperandKind::Immediate { value, .. } => (value, false),
             OperandKind::Memory(_) => {
                 let address = self.address(instruction);
-                self.load(address, random)
+                let size = Self::size(instruction);
+                self.read(address, size, random)
             }
             kind => panic!("operand {kind:?}"),
+        }
+    }
+
+    /// Writes the destination operand, a register or memory.
+    fn put(&mut self, instruction: &Instruction, at: usize, value: u32, frame: bool) {
+        match instruction.operands()[at].kind {
+            OperandKind::Register(register) => self.set(register, value, frame),
+            OperandKind::Memory(_) => {
+                let address = self.address(instruction);
+                let size = Self::size(instruction);
+                let in_frame = self.address_frame(instruction);
+                self.write(address, size, value, frame, in_frame);
+            }
+            kind => panic!("destination {kind:?}"),
         }
     }
 
@@ -440,14 +596,23 @@ impl Machine {
     fn push(&mut self, value: u32, frame: bool) {
         let esp = self.regs[usize::from(ESP)].wrapping_sub(4);
         self.regs[usize::from(ESP)] = esp;
-        self.memory.insert(esp, (value, frame));
+        let in_frame = self.frame[usize::from(ESP)];
+        self.write(esp, 4, value, frame, in_frame);
     }
 
     fn pop(&mut self, random: &mut Random) -> (u32, bool) {
         let esp = self.regs[usize::from(ESP)];
-        let value = self.load(esp, random);
+        let value = self.read(esp, 4, random);
         self.regs[usize::from(ESP)] = esp.wrapping_add(4);
         value
+    }
+
+    /// Whether a frame address is in memory a callee may reach, written at
+    /// an address that is not a frame address or in the incoming arguments.
+    fn escaped(&self) -> bool {
+        self.memory
+            .iter()
+            .any(|(&address, byte)| byte.frame && (!byte.in_frame || !self.below(address)))
     }
 
     /// Runs `instruction`. `false` when the path ends there, a call that
@@ -466,19 +631,15 @@ impl Machine {
             2 => 0xffff,
             _ => u32::MAX,
         };
+        let operands = instruction.operands();
         match instruction.mnemonic {
             M::Mov | M::Movzx => {
                 let (value, frame) = self.operand(instruction, 1, random);
-                if let OperandKind::Memory(_) = instruction.operands()[0].kind {
-                    let address = self.address(instruction);
-                    self.memory.insert(address, (value, frame));
-                } else {
-                    self.set(Self::dst(instruction), value, frame);
-                }
+                self.put(instruction, 0, value, frame);
             }
             M::Movsx => {
                 let (value, frame) = self.operand(instruction, 1, random);
-                let value = match instruction.operands()[1].kind {
+                let value = match operands[1].kind {
                     OperandKind::Register(source) if source.size() == 1 => {
                         value as u8 as i8 as i32 as u32
                     }
@@ -487,9 +648,8 @@ impl Machine {
                 self.set(Self::dst(instruction), value, frame);
             }
             M::Add | M::Sub | M::And | M::Or | M::Xor | M::Adc => {
-                let dst = Self::dst(instruction);
-                let same = instruction.operands()[1].kind == OperandKind::Register(dst);
-                let (a, fa) = self.get(dst);
+                let same = operands[0].kind == operands[1].kind;
+                let (a, fa) = self.operand(instruction, 0, random);
                 let (b, fb) = self.operand(instruction, 1, random);
                 let (value, frame) = match instruction.mnemonic {
                     M::Sub | M::Xor if same => (0, false),
@@ -504,8 +664,11 @@ impl Machine {
                     M::Or => (a | b, fa || fb),
                     _ => (a ^ b, fa || fb),
                 };
-                // A partial idiom keeps the mark of the bits it does not write.
-                self.set(dst, value & size_mask(dst), frame);
+                match operands[0].kind {
+                    // A partial idiom keeps the mark of the bits it does not write.
+                    OperandKind::Register(dst) => self.set(dst, value & size_mask(dst), frame),
+                    _ => self.put(instruction, 0, value, frame),
+                }
             }
             M::Inc | M::Dec | M::Neg | M::Not => {
                 let dst = Self::dst(instruction);
@@ -548,7 +711,8 @@ impl Machine {
             }
             M::Pop => {
                 let (value, frame) = self.pop(random);
-                self.set(Self::dst(instruction), value, frame);
+                // The address of a pop into memory uses ESP after the pop.
+                self.put(instruction, 0, value, frame);
             }
             M::Leave => {
                 self.regs[usize::from(ESP)] = self.regs[7];
@@ -558,8 +722,9 @@ impl Machine {
                 self.frame[7] = frame;
             }
             M::Cmove | M::Cmovne => {
+                // The source is read whatever the condition.
+                let (value, frame) = self.operand(instruction, 1, random);
                 if random.coin(2) {
-                    let (value, frame) = self.operand(instruction, 1, random);
                     self.set(Self::dst(instruction), value, frame);
                 }
             }
@@ -567,25 +732,31 @@ impl Machine {
                 let bit = random.below(2) as u32;
                 self.set(Self::dst(instruction), bit, false);
             }
-            M::Xchg => {
-                let (a, b) = (
-                    Self::dst(instruction),
-                    match instruction.operands()[1].kind {
-                        OperandKind::Register(register) => register,
-                        kind => panic!("xchg {kind:?}"),
-                    },
-                );
-                let (va, fa) = self.get(a);
-                let (vb, fb) = self.get(b);
-                if field(a).0 == field(b).0 && a != b {
-                    // Two views of one register keep its mark.
-                    self.set(a, vb, false);
-                    self.set(b, va, false);
-                } else {
-                    self.set(a, vb, fb);
-                    self.set(b, va, fa);
+            M::Xchg => match (operands[0].kind, operands[1].kind) {
+                (OperandKind::Register(a), OperandKind::Register(b)) => {
+                    let (va, fa) = self.get(a);
+                    let (vb, fb) = self.get(b);
+                    if field(a).0 == field(b).0 && a != b {
+                        // Two views of one register keep its mark.
+                        self.set(a, vb, false);
+                        self.set(b, va, false);
+                    } else {
+                        self.set(a, vb, fb);
+                        self.set(b, va, fa);
+                    }
                 }
-            }
+                (memory, OperandKind::Register(reg)) | (OperandKind::Register(reg), memory) => {
+                    assert!(matches!(memory, OperandKind::Memory(_)));
+                    let address = self.address(instruction);
+                    let size = Self::size(instruction);
+                    let (loaded, fl) = self.read(address, size, random);
+                    let (old, fo) = self.get(reg);
+                    let in_frame = self.address_frame(instruction);
+                    self.write(address, size, old, fo, in_frame);
+                    self.set(reg, loaded, fl);
+                }
+                kinds => panic!("xchg {kinds:?}"),
+            },
             M::Cdq => {
                 let (eax, frame) = self.get(Register::EAX);
                 self.set(Register::EDX, ((eax as i32) >> 31) as u32, frame);
@@ -606,7 +777,7 @@ impl Machine {
                 let (edi, fd) = self.get(Register::EDI);
                 let (eax, fa) = self.get(Register::EAX);
                 for at in 0..count.min(64) {
-                    self.memory.insert(edi.wrapping_add(4 * at), (eax, fa));
+                    self.write(edi.wrapping_add(4 * at), 4, eax, fa, fd);
                 }
                 self.set(
                     Register::EDI,
@@ -620,8 +791,8 @@ impl Machine {
                 let (esi, fs) = self.get(Register::ESI);
                 let (edi, fd) = self.get(Register::EDI);
                 for at in 0..count.min(64) {
-                    let value = self.load(esi.wrapping_add(4 * at), random);
-                    self.memory.insert(edi.wrapping_add(4 * at), value);
+                    let (value, frame) = self.read(esi.wrapping_add(4 * at), 4, random);
+                    self.write(edi.wrapping_add(4 * at), 4, value, frame, fd);
                 }
                 let bytes = count.wrapping_mul(4);
                 self.set(Register::ESI, esi.wrapping_add(bytes), fs || fc);
@@ -659,7 +830,7 @@ impl Machine {
                 self.set(Register::EBP, esp, frame);
                 self.set(Register::ESP, esp.wrapping_sub(size), frame);
             }
-            M::Movd => match instruction.operands()[0].kind {
+            M::Movd => match operands[0].kind {
                 OperandKind::Register(register) if gpr(register).is_some() => {
                     let (value, frame) = self.xmm;
                     self.set(register, value, frame);
@@ -676,24 +847,87 @@ impl Machine {
         true
     }
 
-    /// An adversarial callee within `summary`, which also breaks the
-    /// hypotheses of `broken`.
+    /// An adversarial callee within `summary` and the convention, which also
+    /// breaks the hypotheses of `broken`.
     fn call(&mut self, summary: &CallSummary, broken: HypothesisSet, random: &mut Random) -> bool {
         let breaks = |set: HypothesisSet| set.iter().any(|hypothesis| broken.contains(hypothesis));
+        let abi = broken.contains(Hypothesis::AbiAssumed);
         let esp = self.regs[usize::from(ESP)];
-        // The return address, the frame of the callee below it, and the
-        // memory that the argument registers may point to.
-        self.memory.insert(esp.wrapping_sub(4), (0x40_1234, false));
+        // A frame stack pointer gives the callee frame addresses of its own.
+        let stack = self.frame[usize::from(ESP)];
+        // A callee that removes an unknown amount takes the pushed arguments
+        // up to the entry stack pointer, or all incoming arguments above it.
+        let pops = match summary.stack {
+            StackDelta::CalleePops(bytes) => u32::from(bytes),
+            StackDelta::Unknown if self.below(esp) => self.entry_esp().wrapping_sub(esp),
+            StackDelta::Unknown => 4 * random.below(u64::from(ARGS / 4) + 1) as u32,
+        }
+        .min(ARGS + STACK);
+        // What the callee receives.
+        let mut given = self.escaped()
+            || [EAX, ECX, EDX]
+                .iter()
+                .any(|&reg| self.frame[usize::from(reg)]);
+        for at in 0..pops {
+            given |= self.read(esp.wrapping_add(at), 1, random).1;
+        }
+        // A callee that removes no bytes, or an unknown amount, has no
+        // bound by the convention on what it reads above ESP. Under it, it
+        // reads what the function wrote there and the incoming arguments.
+        if !matches!(summary.stack, StackDelta::CalleePops(bytes) if bytes > 0) {
+            let start = esp.wrapping_add(pops);
+            let end = self.entry_esp().wrapping_add(ARGS);
+            let span = end.wrapping_sub(start);
+            if span <= STACK + ARGS {
+                given |= self.memory.iter().any(|(&at, byte)| {
+                    at.wrapping_sub(start) < span && byte.frame && (byte.own || !self.below(at))
+                });
+            }
+        }
+        self.in_callee = true;
+        let leak = |random: &mut Random| (given || abi) && random.coin(2);
+        // The return address, the frame of the callee below it and its
+        // arguments.
+        self.write(esp.wrapping_sub(4), 4, 0x40_1234, false, stack);
         for offset in 2..10u32 {
-            self.memory.insert(
-                esp.wrapping_sub(4 * offset),
-                (random.imm32(), random.coin(2)),
-            );
+            let value = random.imm32();
+            let mark = (stack && random.coin(2)) || leak(random);
+            self.write(esp.wrapping_sub(4 * offset), 4, value, mark, stack);
         }
-        for reg in [0usize, 2, 3] {
-            self.memory
-                .insert(self.regs[reg], (random.imm32(), random.coin(2)));
+        for at in (0..pops).step_by(4) {
+            let value = random.imm32();
+            let mark = (stack && random.coin(2)) || leak(random);
+            self.write(esp.wrapping_add(at), 4, value, mark, stack);
         }
+        // The memory that the argument registers point to, and memory of its
+        // own.
+        for reg in [EAX, ECX, EDX] {
+            let (address, frame) = (self.regs[usize::from(reg)], self.frame[usize::from(reg)]);
+            let value = random.imm32();
+            let mark = (frame && random.coin(2)) || leak(random);
+            self.write(address, 4, value, mark, frame);
+        }
+        let own = 0x0060_0000 + 4 * random.below(16) as u32;
+        let value = random.imm32();
+        let mark = leak(random);
+        self.write(own, 4, value, mark, false);
+        // Out of the convention, the frame of the caller above the
+        // arguments, and the incoming arguments of the caller.
+        if abi && random.coin(2) {
+            let at = esp
+                .wrapping_add(pops)
+                .wrapping_add(4 * random.below(4) as u32);
+            let value = random.imm32();
+            self.write(at, 4, value, random.coin(2), stack);
+        }
+        if broken.contains(Hypothesis::NoAlias) && random.coin(2) {
+            let at = self
+                .entry_esp()
+                .wrapping_add(4 * random.below(u64::from(ARGS / 4)) as u32);
+            let value = random.imm32();
+            self.write(at, 4, value, false, true);
+        }
+        self.in_callee = false;
         if summary.flow != CallFlow::Returns {
             if random.coin(8) {
                 return false;
@@ -715,7 +949,7 @@ impl Machine {
             };
             if write {
                 self.regs[usize::from(reg)] = random.imm32();
-                self.frame[usize::from(reg)] = random.coin(3);
+                self.frame[usize::from(reg)] = leak(random);
             }
         }
         match summary.stack {
@@ -735,9 +969,16 @@ impl Machine {
         true
     }
 
-    /// Whether every register belongs to its abstract value, or, when it
-    /// does not, its value lists a hypothesis of `broken`.
-    fn check(&self, state: &State, broken: HypothesisSet) -> Result<(), String> {
+    /// Whether every register and position belongs to its abstract value,
+    /// or, when it does not, its value lists a hypothesis of `broken`.
+    fn check(
+        &mut self,
+        state: &State,
+        keys: &[i32],
+        sets: &Sets,
+        broken: HypothesisSet,
+        random: &mut Random,
+    ) -> Result<(), String> {
         if !state.reached() {
             return Err("a concrete path reaches an unreached state".into());
         }
@@ -748,38 +989,65 @@ impl Machine {
                     .into(),
             );
         }
-        for reg in 0..GPRS as u8 {
-            let value = state.reg(reg);
-            let (concrete, frame) = (self.regs[usize::from(reg)], self.frame[usize::from(reg)]);
-            if contains(value, concrete, frame, &self.entry) {
-                continue;
-            }
-            if value
+        let lists = |value: Value| {
+            value
                 .hypotheses()
                 .iter()
                 .any(|hypothesis| broken.contains(hypothesis))
-            {
+        };
+        for reg in 0..GPRS as u8 {
+            let value = state.reg(reg);
+            let (concrete, frame) = (self.regs[usize::from(reg)], self.frame[usize::from(reg)]);
+            if self.contains(value, concrete, frame, sets) || lists(value) {
                 continue;
             }
             return Err(format!(
                 "register {reg} is {concrete:#x} (frame {frame}) outside {value:?}, broken {broken:?}"
             ));
         }
+        for (index, &key) in keys.iter().enumerate() {
+            let value = state.slot(index, keys);
+            let address = self.entry_esp().wrapping_add(key as u32);
+            let (concrete, frame) = self.read(address, 4, random);
+            if self.contains(value, concrete, frame, sets) || lists(value) {
+                continue;
+            }
+            return Err(format!(
+                "position {key} is {concrete:#x} (frame {frame}) outside {value:?}, broken {broken:?}"
+            ));
+        }
         Ok(())
     }
-}
 
-/// Whether a concrete value belongs to an abstract one.
-fn contains(value: Value, concrete: u32, frame: bool, entry: &[u32; GPRS]) -> bool {
-    match value.kind() {
-        Kind::Bot => false,
-        Kind::Const(c) => concrete == c && !frame,
-        Kind::Entry { reg, delta } => {
-            concrete == entry[usize::from(reg)].wrapping_add(delta as u32) && (reg == ESP || !frame)
+    /// Whether a concrete value belongs to an abstract one.
+    fn contains(&self, value: Value, concrete: u32, frame: bool, sets: &Sets) -> bool {
+        match value.kind() {
+            Kind::Bot => false,
+            Kind::Const(c) => concrete == c && !frame,
+            Kind::Entry { reg, delta } => {
+                concrete == self.entry[usize::from(reg)].wrapping_add(delta as u32)
+                    && (reg == ESP || !frame)
+            }
+            Kind::Arg { offset, delta } => {
+                let start = self.entry_esp().wrapping_add(offset as u32);
+                let bytes: Option<Vec<u8>> = (0..4)
+                    .map(|at| self.initial.get(&start.wrapping_add(at)).copied())
+                    .collect();
+                !frame
+                    && bytes.is_some_and(|bytes| {
+                        let arg = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+                        concrete == arg.wrapping_add(delta as u32)
+                    })
+            }
+            Kind::Origin { frame: may, .. } => may || !frame,
+            Kind::Set(id) => sets
+                .atoms(id)
+                .iter()
+                .any(|&atom| self.contains(atom, concrete, frame, sets)),
+            Kind::Bits { mask, value } => concrete & mask == value && !frame,
+            Kind::Top => !frame,
+            Kind::TopF => true,
         }
-        Kind::Bits { mask, value } => concrete & mask == value && !frame,
-        Kind::Top => !frame,
-        Kind::TopF => true,
     }
 }
 
@@ -791,34 +1059,65 @@ fn check_paths(
     random: &mut Random,
 ) -> Result<u64, String> {
     let program = &sample.program;
-    let fixpoint =
-        solve::solve(program, VisitOrder::ReversePostorder, &mut Unmetered).expect("unmetered");
+    let mut sets = Sets::default();
+    let fixpoint = solve::solve(
+        program,
+        VisitOrder::ReversePostorder,
+        &mut Unmetered,
+        &mut sets,
+    )
+    .expect("unmetered");
+    check_fixpoint(sample, &fixpoint, &sets, paths, broken, random)
+}
+
+fn check_fixpoint(
+    sample: &Sample,
+    fixpoint: &Fixpoint,
+    sets: &Sets,
+    paths: u32,
+    broken: HypothesisSet,
+    random: &mut Random,
+) -> Result<u64, String> {
+    let program = &sample.program;
+    let keys = &fixpoint.keys;
     let mut checked = 0;
     for _ in 0..paths {
         let mut machine = Machine::new(random);
         let mut at = program.entry as usize;
         for _ in 0..40 {
             let block = &program.blocks[at];
-            let mut state = fixpoint.entry[at];
+            let mut state = fixpoint.entry[at].clone();
             // Calls of earlier blocks take the summaries before this one.
             let mut call = program.ops[..block.first_op as usize]
                 .iter()
                 .filter(|op| matches!(op, transfer::Op::Call { .. }))
                 .count();
             let mut alive = true;
-            for (op, instruction) in program.ops(block).iter().zip(&sample.code[at]) {
-                machine.check(&state, broken)?;
+            for ((op, &site), instruction) in program
+                .ops(block)
+                .iter()
+                .zip(program.sites(block))
+                .zip(&sample.code[at])
+            {
+                machine.check(&state, keys, sets, broken, random)?;
                 checked += 1;
                 if !machine.step(instruction, &program.summaries, &mut call, broken, random) {
                     alive = false;
                     break;
                 }
-                transfer::apply(&mut state, op, &program.summaries);
+                let mut cx = Cx {
+                    summaries: &program.summaries,
+                    keys,
+                    arena: Arena::Reading(sets),
+                    pay: &mut |_| Ok(()),
+                    ranks: None,
+                };
+                transfer::apply(&mut state, op, site, &mut cx).expect("no quota");
             }
             if !alive {
                 break;
             }
-            machine.check(&state, broken)?;
+            machine.check(&state, keys, sets, broken, random)?;
             let succs = program.succs(block);
             if succs.is_empty() {
                 break;
@@ -861,6 +1160,7 @@ fn every_falsified_value_lists_a_broken_hypothesis() {
         HypothesisSet::of(Hypothesis::AbiAssumed),
         HypothesisSet::of(Hypothesis::AbiBodyUnderAbi),
         HypothesisSet::of(Hypothesis::RtlMeasured),
+        HypothesisSet::of(Hypothesis::NoAlias),
         HypothesisSet::ALL,
     ];
     for program in 0..1_500 {
@@ -888,23 +1188,18 @@ fn every_falsified_value_lists_a_broken_hypothesis() {
         stack_hypotheses: HypothesisSet::EMPTY,
     };
     let sample = build(&[vec![call, vec![0x89, 0xd8]]], &[vec![]], vec![summary]);
+    let mut sets = Sets::default();
     let fixpoint = solve::solve(
         &sample.program,
         VisitOrder::ReversePostorder,
         &mut Unmetered,
+        &mut sets,
     )
     .unwrap();
-    let mut state = fixpoint.entry[0];
-    transfer::apply(
-        &mut state,
-        &sample.program.ops[0],
-        &sample.program.summaries,
-    );
-    transfer::apply(
-        &mut state,
-        &sample.program.ops[1],
-        &sample.program.summaries,
-    );
+    let mut state = fixpoint.entry[0].clone();
+    for op in &sample.program.ops[..2] {
+        transfer::apply_test(&mut state, op, 0x1000, &sample.program.summaries, &[]);
+    }
     // mov eax, ebx copies the value and its hypothesis.
     assert_eq!(
         state.reg(0).hypotheses(),
@@ -944,23 +1239,30 @@ fn the_fixed_point_does_not_depend_on_the_order() {
             VisitOrder::Postorder,
             VisitOrder::Shuffled(random.next()),
         ] {
-            let fixpoint = solve::solve(&sample.program, order, &mut Unmetered).unwrap();
-            let counts = fixpoint.counts;
-            assert!(counts.max_block_visits <= STATE_HEIGHT + 1);
-            assert!(
-                counts.block_visits
-                    <= sample.program.blocks.len() as u64 * u64::from(STATE_HEIGHT + 1)
-            );
-            most = most.max(counts.max_block_visits);
+            let mut sets = Sets::default();
+            let fixpoint = solve::solve(&sample.program, order, &mut Unmetered, &mut sets).unwrap();
+            for (counts, keys) in [
+                (fixpoint.counts, fixpoint.keys.len()),
+                (fixpoint.phases.first, 0),
+            ] {
+                let height = state_height(keys);
+                assert!(counts.max_block_visits <= height + 1);
+                assert!(
+                    counts.block_visits
+                        <= sample.program.blocks.len() as u64 * u64::from(height + 1)
+                );
+                most = most.max(counts.max_block_visits);
+            }
         }
     }
     assert!(most >= 3, "{most}");
 }
 
-/// A loop that loses one known bit per iteration visits its head once per
-/// rise of the value, close to the height of one register.
+/// A loop that loses one known bit per iteration would visit its head once
+/// per rise of the value. `alpha` takes `Bits` to `Top` at the head, so the
+/// head is visited a few times, and the value after the loop is `Top`.
 #[test]
-fn a_loop_that_rises_one_bit_at_a_time_nears_the_height() {
+fn alpha_bounds_a_loop_that_rises_one_bit_at_a_time() {
     // mov eax, 1; then a loop of shl eax, 1.
     let blocks = vec![
         vec![vec![0xb8, 1, 0, 0, 0]],
@@ -974,12 +1276,10 @@ fn a_loop_that_rises_one_bit_at_a_time_nears_the_height() {
         VisitOrder::Postorder,
         VisitOrder::Shuffled(5),
     ] {
-        let fixpoint = solve::solve(&sample.program, order, &mut Unmetered).unwrap();
+        let mut sets = Sets::default();
+        let fixpoint = solve::solve(&sample.program, order, &mut Unmetered, &mut sets).unwrap();
         let visits = fixpoint.counts.max_block_visits;
-        assert!(
-            (32..=VALUE_HEIGHT + 1).contains(&visits),
-            "{order:?} {visits}"
-        );
+        assert!((1..=3).contains(&visits), "{order:?} {visits}");
         assert_eq!(fixpoint.entry[1].reg(0).kind(), Kind::Top);
     }
     // Eight registers that rise together still visit the head once per rise
@@ -994,13 +1294,15 @@ fn a_loop_that_rises_one_bit_at_a_time_nears_the_height() {
         body.push(vec![0xc1, 0xe0 | reg, 0x01]);
     }
     let sample = build(&[init, body, vec![vec![0x90]]], &succs, vec![]);
+    let mut sets = Sets::default();
     let fixpoint = solve::solve(
         &sample.program,
         VisitOrder::ReversePostorder,
         &mut Unmetered,
+        &mut sets,
     )
     .unwrap();
-    assert!((32..=VALUE_HEIGHT + 1).contains(&fixpoint.counts.max_block_visits));
+    assert!((1..=3).contains(&fixpoint.counts.max_block_visits));
 }
 
 /// The concrete interpreter itself, on fixed sequences.
@@ -1077,7 +1379,7 @@ fn a_changed_operand_only_falsifies_values_that_list_it() {
         } else {
             slot.wrapping_add(1 + random.below(0x1000) as u32)
         };
-        transfer::apply(&mut abstract_state, &op, &[]);
+        transfer::apply_test(&mut abstract_state, &op, 0x1000, &[], &[]);
         changed.step(&instruction, &[], &mut 0, HypothesisSet::EMPTY, &mut random);
         for out in 0..GPRS as u8 {
             let value = abstract_state.reg(out);
@@ -1086,7 +1388,8 @@ fn a_changed_operand_only_falsifies_values_that_list_it() {
                 changed.frame[usize::from(out)],
             );
             compared += 1;
-            if contains(value, concrete, frame, &changed.entry) {
+            let found = domain_contains(&changed, value, concrete, frame);
+            if found {
                 continue;
             }
             falsified += 1;
@@ -1101,4 +1404,8 @@ fn a_changed_operand_only_falsifies_values_that_list_it() {
         compared > 300_000 && falsified > 10_000,
         "{compared} {falsified}"
     );
+}
+
+fn domain_contains(machine: &Machine, value: Value, concrete: u32, frame: bool) -> bool {
+    super::super::domain::with_test_sets(|sets| machine.contains(value, concrete, frame, sets))
 }

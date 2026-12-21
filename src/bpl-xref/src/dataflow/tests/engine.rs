@@ -80,6 +80,46 @@ fn shifting_loop(count: u32) -> Vec<u8> {
     text(&[(0x1000, &code)])
 }
 
+/// Writes [`MAX_KEYS`] stack positions, one per dword below and above the entry stack
+/// pointer, so the list holds every key, then makes the frame escape and writes through an
+/// unknown pointer, which rewrites every position, and writes some positions again.
+fn every_position() -> Vec<u8> {
+    let mut code = vec![0x40]; // inc eax
+    for index in 0..MAX_KEYS as i32 {
+        code.extend_from_slice(&[0x89, 0x84, 0x24]); // mov [esp+disp32], eax
+        code.extend_from_slice(&(4 * (index - 64)).to_le_bytes());
+    }
+    code.extend_from_slice(&[0x89, 0x23]); // mov [ebx], esp
+    code.extend_from_slice(&[0x89, 0x03]); // mov [ebx], eax
+    for index in (0..MAX_KEYS as i32).step_by(3) {
+        code.extend_from_slice(&[0x89, 0x8c, 0x24]); // mov [esp+disp32], ecx
+        code.extend_from_slice(&(4 * (index - 64)).to_le_bytes());
+    }
+    code.push(0xc3);
+    text(&[(0x1000, &code)])
+}
+
+/// `depth` nested loops, each with an `inc` of its own register at its
+/// head, around `count` times `nop`. Each change at an outer head visits the
+/// inner loops again.
+fn nested_loops(depth: usize, count: u32) -> Vec<u8> {
+    let mut code = Vec::new();
+    let mut heads = Vec::new();
+    for level in 0..depth {
+        heads.push(0x1000 + code.len() as u32);
+        code.push(0x40 + level as u8); // inc
+    }
+    // One read of an argument gives the flow a position, so both phases run.
+    code.extend_from_slice(&[0x8b, 0x5c, 0x24, 0x04]); // mov ebx, [esp+4]
+    code.extend(std::iter::repeat_n(0x90, count as usize));
+    for &head in heads.iter().rev() {
+        let at = 0x1000 + code.len() as u32;
+        code.extend_from_slice(&rel32(at, &[0x0f, 0x85], head));
+    }
+    code.push(0xc3);
+    text(&[(0x1000, &code)])
+}
+
 /// A conditional branch over one `nop`, repeated, so each instruction is a
 /// block.
 fn branches() -> Vec<u8> {
@@ -224,7 +264,12 @@ fn a_framed_function_is_exact_with_its_hypotheses() {
                 pop.reach_hypotheses(),
                 HypothesisSet::of(Hypothesis::Returns)
             );
-            assert_eq!(pop.reg(EAX), Value::top_f(HypothesisSet::EMPTY));
+            // EAX gave the callee a frame address, so it may return it. A
+            // `TopF` keeps the hypotheses of the operands it comes from.
+            assert_eq!(
+                pop.reg(EAX),
+                Value::top_f(HypothesisSet::of(Hypothesis::AbiAssumed))
+            );
             assert_eq!(pop.reg(ESP), Value::top_f(HypothesisSet::EMPTY));
             assert_eq!(
                 pop.reg(EBP),
@@ -330,7 +375,10 @@ fn measured_effects_keep_the_stack_and_list_the_measure() {
                     &[Hypothesis::AbiBodyUnderAbi]
                 )
             );
-            assert_eq!(pop.reg(EAX), Value::top_f(HypothesisSet::EMPTY));
+            assert_eq!(
+                pop.reg(EAX),
+                Value::top_f(HypothesisSet::of(Hypothesis::AbiAssumed))
+            );
         },
     );
 }
@@ -467,7 +515,7 @@ fn exception_handlers_start_from_any_value() {
                 .collect();
             assert!(!handlers.is_empty());
             for handler in handlers {
-                let state = solution.entry_states()[handler];
+                let state = &solution.entry_states()[handler];
                 for reg in 0..GPRS as u8 {
                     assert_eq!(state.reg(reg).kind(), Kind::TopF, "{reg}");
                 }
@@ -497,7 +545,25 @@ fn the_work_charged_is_the_work_done() {
                 let evidence = flow.unresolved.len() as u64 + 1;
                 let setup_work =
                     blocks + flow.calls.len() as u64 + edges * search_work(flow.blocks.len());
-                let solve = 8 * metrics.counts.steps + 8 * metrics.counts.joins;
+                // Both phases and the search of the positions between them.
+                let phases = metrics.phases;
+                // A visit costs 8 per operation, a join of a reached state one
+                // per register and per position of its two lists and at most
+                // 10 per key and 9 more, and `α` after it one per register and
+                // two per listed position.
+                for (counts, keys) in [(phases.first, 0), (metrics.counts, u64::from(phases.keys))]
+                {
+                    let joins = counts.work - 8 * counts.steps - counts.positions;
+                    let most = (8 + 12 * keys + 9) + (8 + 2 * keys);
+                    assert!(joins <= most * counts.joins);
+                }
+                // Without positions the second phase does not run.
+                let second = if phases.keys == 0 {
+                    0
+                } else {
+                    metrics.counts.work
+                };
+                let solve = phases.first.work + phases.key_work + second;
                 assert_eq!(
                     metrics.work,
                     evidence + setup_work + 2 * (blocks + edges) + solve
@@ -512,7 +578,7 @@ fn the_work_charged_is_the_work_done() {
                 assert!(metrics.work <= work_ceiling(metrics.instructions));
                 assert_eq!(
                     metrics.state_bytes,
-                    (size_of::<State>() + size_of::<Value>()) as u64 * blocks
+                    (size_of::<State>() + size_of::<Value>()) as u64 * blocks + phases.peak_bytes
                 );
                 // The solution holds its memory as retained memory until it is
                 // dropped.
@@ -525,10 +591,18 @@ fn the_work_charged_is_the_work_done() {
 }
 
 /// Every allocation of the analysis and of the reader is covered by memory
-/// charged before it.
+/// charged before it, with lists of up to [`MAX_KEYS`] positions rebuilt
+/// whole.
 #[test]
 fn every_allocation_is_charged_before_it_happens() {
-    for data in [framed(), finally(), shifting_loop(40), shifting_loop(600)] {
+    let most = std::cell::Cell::new(0);
+    for data in [
+        framed(),
+        finally(),
+        shifting_loop(40),
+        shifting_loop(600),
+        every_position(),
+    ] {
         with_flow(
             &data,
             options(true, true),
@@ -536,6 +610,9 @@ fn every_allocation_is_charged_before_it_happens() {
             |setup, flow, budget| {
                 test_alloc::start();
                 let result = analyse(budget, &setup.view, flow, &ConservativeEffects, DIAGNOSTICS);
+                if let Ok(Some(solution)) = result.as_ref().map(DataflowResult::solution) {
+                    most.set(most.get().max(solution.keys().len()));
+                }
                 if let Ok(result) = &result
                     && let Some(solution) = result.solution()
                 {
@@ -549,14 +626,44 @@ fn every_allocation_is_charged_before_it_happens() {
             },
         );
     }
+    assert_eq!(most.get(), MAX_KEYS);
+}
+
+/// The ceilings of a flow grow by their weight per instruction from their constant and stay
+/// at the largest value for counts whose product would overflow.
+#[test]
+fn the_ceilings_of_a_flow_saturate() {
+    assert_eq!(WORK_PER_INSTRUCTION, 72);
+    assert_eq!(work_ceiling(0), WORK_PER_FLOW);
+    assert_eq!(work_ceiling(1), 72 + 4096);
+    assert_eq!(work_ceiling(1000), 72 * 1000 + 4096);
+    assert_eq!(memory_ceiling(1000), 96 * 1000 + 4096);
+    let last = (u64::MAX - WORK_PER_FLOW) / WORK_PER_INSTRUCTION;
+    assert_eq!(
+        work_ceiling(last),
+        last * WORK_PER_INSTRUCTION + WORK_PER_FLOW
+    );
+    for count in [last + 1, u64::MAX / WORK_PER_INSTRUCTION + 1, u64::MAX] {
+        assert_eq!(work_ceiling(count), u64::MAX);
+        assert_eq!(memory_ceiling(count), u64::MAX);
+    }
 }
 
 #[test]
 fn the_ceilings_of_the_flow_stop_the_analysis() {
-    // A loop that rises one bit per visit over 600 instructions needs about
-    // 32 visits of 8 units per instruction, above 64 per instruction.
+    // Four nested loops over 600 instructions visit the inner one often
+    // enough to pass 72 units per instruction. Two nested loops stay below.
     with_flow(
-        &shifting_loop(600),
+        &nested_loops(2, 600),
+        options(true, true),
+        large(),
+        |setup, flow, budget| {
+            let result = analyse(budget, &setup.view, flow, &ConservativeEffects, FULL).unwrap();
+            assert!(exact(&result).metrics().work <= work_ceiling(606));
+        },
+    );
+    with_flow(
+        &nested_loops(4, 600),
         options(true, true),
         large(),
         |setup, flow, budget| {
@@ -739,11 +846,15 @@ fn the_reader_charges_its_steps_and_stops_on_a_quota() {
             let result = analyse(budget, &setup.view, flow, &ConservativeEffects, FULL).unwrap();
             let solution = exact(&result);
             let before = (budget.stats().dataflow_work, budget.redecode_work());
+            let start = replayed();
             solution
                 .state_before(budget, &setup.view, flow, at(0x1013))
                 .unwrap();
-            // Nine operations before the `ret`, and the whole block decoded.
-            assert_eq!(budget.stats().dataflow_work - before.0, 9 * 8);
+            // Nine operations before the `ret`, and the work on the positions that they
+            // charged, and the whole block decoded.
+            let positions = replayed() - start;
+            assert!(positions > 0, "the operations write and read the frame");
+            assert_eq!(budget.stats().dataflow_work - before.0, 9 * 8 + positions);
             assert_eq!(budget.redecode_work() - before.1, 64 * 10);
         },
     );

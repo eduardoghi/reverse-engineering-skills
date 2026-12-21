@@ -27,7 +27,7 @@ mod query;
 #[cfg(test)]
 mod tests;
 
-pub use answer::{Evidence, NotAnalyzed, TopCause, Value, ValueAnswer};
+pub use answer::{Atom, Atoms, Evidence, NotAnalyzed, TopCause, Value, ValueAnswer};
 pub use query::{Location, Point, ValueQuery};
 
 use crate::PeView;
@@ -41,8 +41,8 @@ use crate::cfg::{
 pub(crate) use crate::dataflow::points::Buffers;
 use crate::dataflow::points::{self, Finder, Located};
 use crate::dataflow::{
-    self, DataflowOptions, DataflowResult, DegradeCause, FlowEvidence, GPRS, Observe, Solution,
-    VisitOrder,
+    self, DataflowOptions, DataflowResult, DegradeCause, FlowEvidence, GPRS, KeptAtReturns,
+    Observe, Solution, VisitOrder,
 };
 use crate::locate::Exhaustion;
 use crate::x86::{FlowControl, Instruction};
@@ -114,6 +114,8 @@ pub(crate) struct ValueSession {
     pub(crate) stats: ValueStats,
     /// The calls of a function that still need preparation.
     calls: Vec<CallRef>,
+    /// The stubs of the try/finally frames of a function.
+    stubs: Vec<u32>,
 }
 
 impl ValueSession {
@@ -124,6 +126,7 @@ impl ValueSession {
             slot: false,
             stats: ValueStats::default(),
             calls: Vec::new(),
+            stubs: Vec::new(),
         }
     }
 
@@ -150,6 +153,9 @@ struct Fused<'v, 'f> {
     finder: Finder<'v>,
     reader: BodyReader<'f>,
     replayed: bool,
+    /// The proof of the registers the body keeps, on the program of the
+    /// analysis, when the body needs its dataflow.
+    proof: Option<Result<Option<KeptAtReturns>, Exhaustion>>,
 }
 
 impl Observe for Fused<'_, '_> {
@@ -345,30 +351,47 @@ fn answer(
         if let Err(exhaustion) = placed? {
             return refuse(out, exhaustion, Phase::Points);
         }
-        return points_into(queries, buffers, out).map(|()| None);
+        return points_into(queries, buffers, image.image_base().0, out).map(|()| None);
     }
 
-    // Three passes over the calls, each a search among the effects, two to
-    // list the targets not prepared yet and one for the quota that their
-    // effects owe, after the preparation adds at most one effect per call.
+    // Three passes over the calls and the stubs of the try/finally frames,
+    // each a search among the effects, two to list the targets not prepared
+    // yet and one for the quota that their effects owe, after the
+    // preparation adds at most one effect per call and two per stub.
     let calls = flow.calls.len();
+    let stubs = EffectCache::finally_stubs(flow).count();
     let work = cfg.session_work();
     let scanned = cfg.charge_work(
         CALL_PASSES
-            .saturating_mul(session.effects.search_work(calls))
-            .saturating_mul(calls as u64),
+            .saturating_mul(session.effects.search_work(calls + 2 * stubs))
+            .saturating_mul((calls + stubs) as u64),
         WorkKind::Query,
     );
     session.stats.prepare_work += cfg.session_work() - work;
     if let Err(stop) = scanned {
         return refuse(out, Exhaustion::Cfg(stop.resource()), Phase::Effects);
     }
+    let room = stubs.max(session.stubs.capacity() * 2);
+    if stubs > session.stubs.capacity()
+        && let Err(error) = cfg.parent_mut().allocate(&mut session.stubs, room)
+    {
+        return refuse(
+            out,
+            Exhaustion::Cfg(CfgStop::Budget(error).resource()),
+            Phase::Effects,
+        );
+    }
+    session.stubs.clear();
+    session.stubs.extend(EffectCache::finally_stubs(flow));
     let needed = flow
         .calls
         .iter()
         .filter(|call| session.effects.needs(call))
         .count();
-    let flow = if needed == 0 && session.effects.image().is_some() {
+    let flow = if needed == 0
+        && session.effects.image().is_some()
+        && !session.effects.needs_stubs(&session.stubs)
+    {
         flow
     } else {
         // The targets are prepared with the flow cache and the session of
@@ -395,7 +418,12 @@ fn answer(
         let work = cfg.session_work();
         let prepared = session
             .effects
-            .prepare(image, index, imports, cache, cfg, &session.calls);
+            .prepare(image, index, imports, cache, cfg, &session.calls)
+            .and_then(|()| {
+                session
+                    .effects
+                    .prepare_handlers(image, index, imports, cache, cfg, &session.stubs)
+            });
         session.stats.prepare_work += cfg.session_work() - work;
         prepared?;
         let key = FlowKey {
@@ -426,6 +454,9 @@ fn answer(
     if let Some(exhaustion) = session.effects.refusal_of(&flow.calls)? {
         return refuse(out, exhaustion, Phase::Effects);
     }
+    if let Some(exhaustion) = session.effects.handler_refusal(&session.stubs)? {
+        return refuse(out, exhaustion, Phase::Effects);
+    }
 
     let (work, redecode) = (cfg.session_work(), cfg.redecode_work());
     let analysed = analyse(session, image, flow, cfg, buffers);
@@ -439,7 +470,7 @@ fn answer(
     session.stats.analysis_work += cfg.session_work() - work;
     session.stats.analysis_redecode += cfg.redecode_work() - redecode;
     match verdict? {
-        Ok(()) => points_into(queries, buffers, out).map(|()| None),
+        Ok(()) => points_into(queries, buffers, image.image_base().0, out).map(|()| None),
         Err(Failed::Degraded(cause)) => {
             all(out, Evidence::Degraded(cause));
             Ok(None)
@@ -487,6 +518,7 @@ pub(crate) fn analyse(
         finder: Finder::new(vas, located),
         reader: BodyReader::new(flow),
         replayed: false,
+        proof: None,
     };
     let analysed = session.effects.analyse_with(
         cfg,
@@ -496,14 +528,18 @@ pub(crate) fn analyse(
         &mut observer,
         |budget, program, solution, observer| {
             observer.replayed = true;
-            points::replay(
+            let replayed = points::replay(
                 budget,
                 program,
                 solution,
                 observer.finder.located(),
                 states,
                 scratch,
-            )
+            );
+            if replayed.is_ok() && observer.reader.needs_dataflow() {
+                observer.proof = dataflow::kept_in_program(budget, flow, program, solution);
+            }
+            replayed
         },
     );
     // The body is read when the analysis decoded every block, whatever it
@@ -512,6 +548,7 @@ pub(crate) fn analyse(
         finder,
         reader,
         replayed,
+        proof,
     } = observer;
     if finder.instructions > instructions {
         return Err(CfgError::Internal(
@@ -529,9 +566,19 @@ pub(crate) fn analyse(
         };
         Failed::Refused(exhaustion, phase)
     };
+    // A body whose proof needs the dataflow is kept only with the proof that
+    // the analysis made, and is read again for a call otherwise.
     if reader.complete() {
+        let needs_dataflow = reader.needs_dataflow();
         let facts = reader.finish()?;
-        session.effects.keep_body(image, flow, facts, cfg);
+        let found = match proof {
+            Some(Ok(found)) => found,
+            _ => None,
+        };
+        if !needs_dataflow || proof.is_some_and(|proof| proof.is_ok()) {
+            let facts = crate::abi::with_proof(flow, facts, found);
+            session.effects.keep_body(image, flow, facts, cfg);
+        }
     }
     Ok(match analysed? {
         (DataflowResult::Exact(solution), Some(Ok(()))) => Ok(solution),
@@ -548,6 +595,7 @@ pub(crate) fn analyse(
 fn points_into(
     queries: &[ValueQuery],
     points: &Buffers,
+    base: u64,
     out: &mut Vec<ValueAnswer>,
 ) -> Result<(), CfgError> {
     let Buffers {
@@ -578,7 +626,7 @@ fn points_into(
                     (Some(state), _) if !state.reached() => not(NotAnalyzed::Unreached),
                     (Some(state), Location::Reg(reg)) => {
                         let value = state.reg(reg);
-                        match Value::of(value.kind()) {
+                        match Value::of(value.kind(), state.atoms(reg), base) {
                             Some(found) => ValueAnswer::proven(
                                 found,
                                 value.hypotheses(),

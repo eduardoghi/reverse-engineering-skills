@@ -10,11 +10,12 @@ use bpl_xref::cfg::{CfgBudget, CfgLimits, CfgResource, FlowCache, FlowOptions, U
 use bpl_xref::claim::Weakness;
 use bpl_xref::dataflow::{
     DataflowOptions, DegradeCause, EAX, EBP, EBX, ECX, EDX, ESP, GPRS, Gpr, Hypothesis,
-    HypothesisSet, Kind, VisitOrder,
+    HypothesisSet, Kind, OriginKind, Value as DataflowValue, VisitOrder,
 };
 use bpl_xref::locate::Exhaustion;
 use bpl_xref::values::{
-    Evidence, Location, NotAnalyzed, Point, TopCause, VALUE_BATCH, Value, ValueAnswer, ValueQuery,
+    Atom, Evidence, Location, NotAnalyzed, Point, TopCause, VALUE_BATCH, Value, ValueAnswer,
+    ValueQuery,
 };
 use bpl_xref::{Budget, ClassIndex, CodeIndex, ExportTable, ImportTable, Limits, PeView, Va};
 
@@ -269,17 +270,14 @@ fn the_registers_follow_the_code_and_the_effect_of_the_call() {
         value(&at(&list, Point::After(va(0x1109)), EAX)),
         Value::Top(_)
     ));
-    // EBX survives the call under the convention, which the value names.
+    // EBX survives the call, and the body of the leaf, which never writes
+    // it and calls nothing, proves so with no hypothesis.
     let ebx = at(&list, Point::After(va(0x1109)), EBX);
     assert_eq!(value(&ebx), entry(EBX));
     let Evidence::Proven { hypotheses, .. } = ebx.evidence() else {
         unreachable!()
     };
-    assert!(
-        hypotheses.contains(Hypothesis::AbiBodyUnderAbi)
-            || hypotheses.contains(Hypothesis::AbiAssumed),
-        "{hypotheses:?}"
-    );
+    assert_eq!(hypotheses, HypothesisSet::EMPTY);
     assert_eq!(
         value(&at(&list, Point::After(va(0x1110)), EDX)),
         Value::Const(0)
@@ -348,19 +346,58 @@ fn after_an_instruction_is_before_the_next_and_before_is_the_dataflow() {
         for r in 0..GPRS as Gpr {
             let answer = at(&list, Point::Before(va(rva)), r);
             let expected = view.reg(r);
-            let kind = match value(&answer) {
-                Value::Const(c) => Kind::Const(c),
-                Value::Entry { reg, delta } => Kind::Entry { reg, delta },
-                Value::Bits { mask, value } => Kind::Bits { mask, value },
-                Value::Top(TopCause::NotFrame) => Kind::Top,
-                Value::Top(TopCause::Any) => Kind::TopF,
+            let rva_of = |site: Va| (site.0 - BASE) as u32;
+            let atom = |atom: DataflowValue| match atom.kind() {
+                Kind::Const(c) => Atom::Const(c),
+                Kind::Entry { reg, delta } => Atom::Entry { reg, delta },
+                Kind::Arg { offset, delta } => Atom::Arg { offset, delta },
+                Kind::Origin {
+                    site,
+                    kind: OriginKind::Load,
+                    ..
+                } => Atom::Load { site: va(site) },
+                Kind::Origin { site, .. } => Atom::CallResult { site: va(site) },
                 other => panic!("{other:?}"),
             };
-            assert_eq!(kind, expected.kind(), "{rva:#x} {r}");
+            match (value(&answer), expected.kind()) {
+                (Value::OneOf(atoms), Kind::Set(id)) => {
+                    let mine: Vec<Atom> =
+                        solution.sets().atoms(id).iter().map(|&a| atom(a)).collect();
+                    assert_eq!(atoms.as_slice(), mine.as_slice(), "{rva:#x} {r}");
+                }
+                (answer, expected) => {
+                    let kind = match answer {
+                        Value::Const(c) => Kind::Const(c),
+                        Value::Entry { reg, delta } => Kind::Entry { reg, delta },
+                        Value::Arg { offset, delta } => Kind::Arg { offset, delta },
+                        Value::Bits { mask, value } => Kind::Bits { mask, value },
+                        Value::Top(TopCause::NotFrame) => Kind::Top,
+                        Value::Top(TopCause::Any) => Kind::TopF,
+                        Value::Top(TopCause::Load { site, frame }) => Kind::Origin {
+                            site: rva_of(site),
+                            kind: OriginKind::Load,
+                            frame,
+                        },
+                        Value::Top(TopCause::CallResult { site, frame }) => Kind::Origin {
+                            site: rva_of(site),
+                            kind: OriginKind::CallResult,
+                            frame,
+                        },
+                        other => panic!("{other:?}"),
+                    };
+                    assert_eq!(kind, expected, "{rva:#x} {r}");
+                }
+            }
+            // any value rests on no hypothesis
+            let hypotheses = if expected.kind() == Kind::TopF {
+                HypothesisSet::EMPTY
+            } else {
+                expected.hypotheses()
+            };
             assert_eq!(
                 answer.evidence(),
                 Evidence::Proven {
-                    hypotheses: expected.hypotheses(),
+                    hypotheses,
                     reach: view.reach_hypotheses(),
                 },
                 "{rva:#x} {r}"
@@ -534,7 +571,7 @@ fn the_answers_do_not_depend_on_the_order_or_the_repetition_of_the_queries() {
 /// Session work from nothing to enough, in steps that stop the flows, the
 /// preparation, the fixed point and the points.
 fn sweep() -> impl Iterator<Item = u64> {
-    (0..120u64).map(|step| step * step * 12)
+    (0..240u64).map(|step| step * step * 3)
 }
 
 #[test]

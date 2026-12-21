@@ -14,10 +14,12 @@
 //! replayed operation is a transfer step, charged before it runs to the
 //! dataflow work of the session.
 
-use super::solve::{Program, STEP_WORK};
+use super::domain::{Arena, GPRS, Gpr, Kind, SET_ATOMS, Sets, Value};
+use super::hypotheses::HypothesisSet;
+use super::solve::{self, Program, STEP_WORK};
 use super::state::State;
-use super::transfer::{self, Op};
-use super::{Solution, summary_index};
+use super::transfer::{self, Cx, Op};
+use super::{Solution, site_of, summary_index};
 use crate::cfg::{CfgBudget, CfgError, Flow, RedecodeKind, Visit, WorkKind};
 use crate::locate::Exhaustion;
 use crate::x86::{FlowControl, Instruction};
@@ -42,11 +44,61 @@ pub(crate) enum Located {
     Absent,
 }
 
+/// The registers of a state and its reach mark, what a query of a
+/// register reads, with the atoms of each register that holds a set.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct Registers {
+    regs: [Value; GPRS],
+    atoms: [[Value; SET_ATOMS]; GPRS],
+    needs_return: bool,
+}
+
+impl Registers {
+    pub(crate) fn of(state: &State, sets: &Sets) -> Self {
+        let mut atoms = [[Value::BOT; SET_ATOMS]; GPRS];
+        for (reg, value) in state.regs.iter().enumerate() {
+            if let Kind::Set(id) = value.kind() {
+                for (slot, &atom) in atoms[reg].iter_mut().zip(sets.atoms(id)) {
+                    *slot = atom;
+                }
+            }
+        }
+        Self {
+            regs: state.regs,
+            atoms,
+            needs_return: state.needs_return,
+        }
+    }
+
+    /// The atoms of a register that holds a set, empty otherwise.
+    pub(crate) fn atoms(&self, reg: Gpr) -> &[Value] {
+        let atoms = &self.atoms[usize::from(reg)];
+        let len = atoms.iter().take_while(|atom| !atom.is_bot()).count();
+        &atoms[..len]
+    }
+
+    pub(crate) fn reached(&self) -> bool {
+        !self.regs[0].is_bot()
+    }
+
+    pub(crate) fn reg(&self, reg: Gpr) -> Value {
+        self.regs[usize::from(reg)]
+    }
+
+    pub(crate) fn reach_hypotheses(&self) -> HypothesisSet {
+        State {
+            needs_return: self.needs_return,
+            ..State::entry()
+        }
+        .reach_hypotheses()
+    }
+}
+
 /// The registers before and after the instruction at a located address.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct PointStates {
-    pub before: State,
-    pub after: State,
+    pub before: Registers,
+    pub after: Registers,
     pub control: FlowControl,
 }
 
@@ -126,11 +178,13 @@ pub(crate) fn locate_work(instructions: u64, vas: usize) -> u64 {
 /// over `ops`, into `out` at the positions of `located`. Every operation up
 /// to the last located one is charged first, nothing when the block is not
 /// reached.
+#[allow(clippy::too_many_arguments)]
 fn replay_block(
     budget: &mut CfgBudget<'_>,
-    entry: State,
+    entry: &State,
     ops: &[Op],
-    summaries: &[crate::dataflow::CallSummary],
+    sites: &[u32],
+    solution: &Solution,
     located: &[Located],
     at: &[usize],
     out: &mut [Option<PointStates>],
@@ -150,12 +204,20 @@ fn replay_block(
             .charge_work(u64::from(last + 1) * STEP_WORK, WorkKind::Dataflow)
             .map_err(|stop| Exhaustion::Cfg(stop.resource()))?;
     }
-    let mut state = entry;
+    let mut pay = |units| solve::charge_replay(budget, units);
+    let mut cx = Cx {
+        summaries: &solution.summaries,
+        keys: &solution.keys,
+        arena: Arena::Reading(&solution.sets),
+        pay: &mut pay,
+        ranks: None,
+    };
+    let mut state = transfer::start(entry, &mut cx)?;
     let mut cursor = 0usize;
-    for (position, op) in ops.iter().enumerate().take(last as usize + 1) {
-        let before = state;
+    for (position, (op, site)) in ops.iter().zip(sites).enumerate().take(last as usize + 1) {
+        let before = Registers::of(&state, &solution.sets);
         if state.reached() {
-            transfer::apply(&mut state, op, summaries);
+            transfer::apply(&mut state, op, *site, &mut cx)?;
         }
         while let Some(&index) = at.get(cursor) {
             match located[index] {
@@ -166,7 +228,7 @@ fn replay_block(
                 } if wanted as usize == position => {
                     out[index] = Some(PointStates {
                         before,
-                        after: state,
+                        after: Registers::of(&state, &solution.sets),
                         control,
                     });
                     cursor += 1;
@@ -221,9 +283,18 @@ pub(crate) fn replay(
     by_block(
         located,
         |block, at| {
-            let entry = solution.states[block as usize];
-            let ops = program.ops(&program.blocks[block as usize]);
-            replay_block(budget, entry, ops, &solution.summaries, located, at, out)
+            let index = block as usize;
+            let block = &program.blocks[index];
+            replay_block(
+                budget,
+                &solution.states[index],
+                program.ops(block),
+                program.sites(block),
+                solution,
+                located,
+                at,
+                out,
+            )
         },
         scratch,
     )
@@ -286,11 +357,13 @@ impl Solution {
         ) {
             return Ok(Err(quota(stop)));
         }
-        let bytes = largest * size_of::<Op>() as u64;
+        let bytes = largest * (size_of::<Op>() + size_of::<u32>()) as u64
+            + (self.keys.len() * size_of::<(u8, Value)>()) as u64;
         if let Err(stop) = budget.reserve_temp(bytes) {
             return Ok(Err(quota(stop)));
         }
         let mut ops: Vec<Op> = Vec::with_capacity(largest as usize);
+        let mut sites: Vec<u32> = Vec::with_capacity(largest as usize);
         let mut finder = Finder::new(vas, located);
         let mut result = Ok(Ok(()));
         let mut first = 0usize;
@@ -303,12 +376,14 @@ impl Solution {
             let end = Va(base + u64::from(block.start_rva) + u64::from(block.len));
             let last = first + vas[first..].partition_point(|&va| va < end);
             ops.clear();
+            sites.clear();
             let walk =
                 budget.visit_block(image, flow, &block, RedecodeKind::Semantic, |instruction| {
                     finder.instruction(at, instruction);
                     ops.push(transfer::lower(instruction, || {
                         summary_index(flow, base, instruction.address)
                     }));
+                    sites.push(site_of(base, instruction.address));
                     Visit::Continue
                 });
             match walk {
@@ -329,9 +404,10 @@ impl Solution {
             );
             if let Err(exhaustion) = replay_block(
                 budget,
-                self.states[at],
+                &self.states[at],
                 &ops,
-                &self.summaries,
+                &sites,
+                self,
                 finder.located,
                 scratch,
                 out,
@@ -341,7 +417,7 @@ impl Solution {
             }
             first = last;
         }
-        drop(ops);
+        drop((ops, sites));
         budget.release_temp(bytes, crate::cfg::FaultSite::DataflowTemp);
         result
     }

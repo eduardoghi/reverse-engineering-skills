@@ -178,8 +178,9 @@ fn caller_queries() -> Vec<ValueQuery> {
 
 /// The analysis of a function charges, beyond the dataflow of the same flow
 /// with the same effects, the merge of every instruction decoded apart and
-/// every point, the reading of its body and the replay of the steps up to
-/// the last point of each block.
+/// every point, the reading of its body, the dataflow that proves the
+/// registers it keeps and the replay of the steps up to the last point of
+/// each block.
 #[test]
 fn an_analysis_charges_the_merge_the_body_and_the_replay_it_does() {
     let data = image(true);
@@ -217,6 +218,14 @@ fn an_analysis_charges_the_merge_the_body_and_the_replay_it_does() {
         drop(alone);
         let dataflow_alone = cfg.stats().dataflow_work - before.dataflow_work;
 
+        // the proof of the registers that the body keeps, the only dataflow
+        // work of reading a body
+        let before = cfg.stats();
+        crate::abi::read_body(&mut cfg, &indexed.view, &flow)
+            .unwrap()
+            .unwrap();
+        let proof = cfg.stats().dataflow_work - before.dataflow_work;
+
         // the oracle
         let vas: Vec<Va> = points.iter().map(|&rva| va(rva)).collect();
         let last = vas
@@ -242,7 +251,9 @@ fn an_analysis_charges_the_merge_the_body_and_the_replay_it_does() {
             scratch: Vec::with_capacity(vas.len()),
         };
         let before = cfg.stats();
+        let replayed = crate::dataflow::replayed();
         let analysed = analyse(&mut session, &indexed.view, &flow, &mut cfg, &mut buffers).unwrap();
+        let positions = crate::dataflow::replayed() - replayed;
         let after = cfg.stats();
         assert!(analysed.is_ok());
         assert_eq!(session.effects.stats().bodies_kept, 1);
@@ -253,7 +264,7 @@ fn an_analysis_charges_the_merge_the_body_and_the_replay_it_does() {
         );
         assert_eq!(
             after.dataflow_work - before.dataflow_work,
-            dataflow_alone + steps * crate::dataflow::STEP_WORK,
+            dataflow_alone + proof + steps * crate::dataflow::STEP_WORK + positions,
             "{points:x?}"
         );
         drop(analysed);
@@ -327,16 +338,21 @@ fn two_images_in_one_cache_never_share_flows_facts_effects_or_bodies() {
         assert_ne!(fact.key().image_id, other.view.id());
     }
 
-    // the bodies kept by each session are those of its image
+    // the bodies kept by each session are those of its image, and the
+    // proof that the analysis made on its own program (the leaf that writes
+    // EBX, the caller that saves it) gives what a new reading gives
     let body = |session: &ValueSession| *session.effects.kept_body(LEAF).unwrap();
     assert_ne!(body(&session_a), body(&session_b));
     for (session, indexed) in [(&session_a, &a), (&session_b, &b)] {
-        let flow = lease(indexed, &mut cfg, LEAF);
-        let read = crate::abi::read_body(&mut cfg, &indexed.view, &flow)
-            .unwrap()
-            .unwrap();
-        assert_eq!(body(session), read);
+        for rva in [LEAF, CALLER] {
+            let flow = lease(indexed, &mut cfg, rva);
+            let read = crate::abi::read_body(&mut cfg, &indexed.view, &flow)
+                .unwrap()
+                .unwrap();
+            assert_eq!(*session.effects.kept_body(rva).unwrap(), read, "{rva:x}");
+        }
     }
+    assert!(!body(&session_b).kept.contains(crate::x86::Register::EBX));
 
     // a session of one image refuses the flows of the other
     let flow_b = lease(&b, &mut cfg, CALLER);
@@ -423,4 +439,31 @@ fn an_evicted_entry_makes_room_with_its_solution() {
         }
     }
     assert!(evicted_with_fact > 0);
+}
+
+/// Any value rests on no hypothesis, while every other value keeps those of
+/// the dataflow.
+#[test]
+fn any_value_lists_no_hypothesis() {
+    use crate::dataflow::{Hypothesis, HypothesisSet};
+    let used = HypothesisSet::of(Hypothesis::NoAlias).with(Hypothesis::AbiAssumed);
+    let reach = HypothesisSet::of(Hypothesis::Returns);
+    let any = ValueAnswer::proven(Value::Top(TopCause::Any), used, reach);
+    assert_eq!(
+        any.evidence(),
+        Evidence::Proven {
+            hypotheses: HypothesisSet::EMPTY,
+            reach
+        }
+    );
+    for value in [Value::Const(3), Value::Top(TopCause::NotFrame)] {
+        let answer = ValueAnswer::proven(value, used, reach);
+        assert_eq!(
+            answer.evidence(),
+            Evidence::Proven {
+                hypotheses: used,
+                reach
+            }
+        );
+    }
 }

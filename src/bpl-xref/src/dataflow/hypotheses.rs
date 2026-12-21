@@ -23,14 +23,25 @@ pub enum Hypothesis {
     /// (H-RETORNA). Only claims that a point is reached depend on it, so no
     /// value carries it (`State::reach_hypotheses`).
     Returns,
+    /// A pointer that is not derived from the frame does not point at the
+    /// incoming arguments of the function (H-NOALIAS). A stack argument
+    /// kept across a write through such a pointer, or across a call that
+    /// may write through one, depends on it.
+    NoAlias,
+    /// The RTL routine that runs a finally handler gives it the frame
+    /// pointer that the exception frame saved (H-EBP-HANDLER), only with the
+    /// evidence of the measured RTL table for that routine.
+    EbpHandler,
 }
 
 impl Hypothesis {
-    pub const ALL: [Hypothesis; 4] = [
+    pub const ALL: [Hypothesis; 6] = [
         Hypothesis::AbiAssumed,
         Hypothesis::AbiBodyUnderAbi,
         Hypothesis::RtlMeasured,
         Hypothesis::Returns,
+        Hypothesis::NoAlias,
+        Hypothesis::EbpHandler,
     ];
 
     const fn bit(self) -> u8 {
@@ -43,6 +54,8 @@ impl Hypothesis {
             Hypothesis::AbiBodyUnderAbi => "abi-body-under-abi",
             Hypothesis::RtlMeasured => "rtl-measured",
             Hypothesis::Returns => "returns",
+            Hypothesis::NoAlias => "no-alias",
+            Hypothesis::EbpHandler => "ebp-handler",
         }
     }
 }
@@ -54,7 +67,7 @@ pub struct HypothesisSet(u8);
 impl HypothesisSet {
     pub const EMPTY: HypothesisSet = HypothesisSet(0);
     /// Every hypothesis, the top of the order.
-    pub const ALL: HypothesisSet = HypothesisSet(0x0f);
+    pub const ALL: HypothesisSet = HypothesisSet(0x3f);
 
     pub const fn of(hypothesis: Hypothesis) -> Self {
         HypothesisSet(hypothesis.bit())

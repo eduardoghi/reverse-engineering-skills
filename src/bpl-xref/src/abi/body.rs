@@ -17,19 +17,33 @@
 //!   cannot give the entry value back. That is the case when no instruction writes the register
 //!   with a value read from memory (`pop`, `leave`, `popad`, a load), or when no instruction
 //!   reads the register at all, so the body never kept its value anywhere. It is evidence
-//!   against the convention. A read and a reload are needed for a restore but prove none. The
-//!   reload may not bring the entry value back on every path, and telling that apart needs the
-//!   stack positions of the dataflow, so such a register is neither destroyed nor proven kept
-//!   here, and stays under the convention. An instruction that reads the register and loads
-//!   from memory in one step, such as `add ebx, [eax]`, counts as both, so `add ebx, [eax]; ret`
-//!   leaves EBX under the convention too.
+//!   against the convention. A read and a reload are needed for a restore but prove none. An
+//!   instruction that reads the register and loads from memory in one step, such as
+//!   `add ebx, [eax]`, counts as both, so `add ebx, [eax]; ret` is not in `unrestored`.
+//! - `kept` and `kept_under_abi` come from the dataflow of the body, every call of it under
+//!   `ConservativeEffects`, which [`read_body`] runs and an analysis of the flow itself runs on
+//!   the program it already decoded (`with_proof`). The facts are the same either way. A register is kept when every normal `ret` that
+//!   some path reaches holds its entry value, `kept` when that value rests on no hypothesis and
+//!   `kept_under_abi` when it rests only on `AbiAssumed`, the convention for the calls of the
+//!   body. Any other hypothesis, such as `NoAlias` for a store through an unknown pointer,
+//!   proves nothing. A body that writes none of the four and has no exception handler needs no
+//!   dataflow. They are `kept` when it has no call and `kept_under_abi` otherwise. The proof needs a normal `ret`, no jump to another function, no other exit
+//!   and every register access described, and a register it proves kept is not in
+//!   `unrestored`, as a restore from another register shows. A body whose dataflow is not
+//!   exact proves no register kept. A quota that stops the dataflow refuses the body
+//!   (`BodyRefusal::Exhausted`), as one that stops its reading does, since with more budget the
+//!   facts could differ. The whole body is refused, the `pops` that the reading alone gives
+//!   included. The dataflow of the proof has the ceilings of a flow of its own, so a function
+//!   pays them besides those of its own analysis.
 
 use crate::PeView;
 use crate::cfg::{
     BLOCK_FINALLY_RETURN, BLOCK_NORETURN_CALL, BasicBlock, CallKind, CfgBudget, CfgError,
     EDGE_EXC_HANDLER, Flow, RedecodeKind, UnresolvedReason, Visit, WorkKind,
 };
-use crate::dataflow::{FlowEvidence, flow_evidence};
+use crate::dataflow::{
+    FlowEvidence, Hypothesis, HypothesisSet, KeptAtReturns, flow_evidence, kept_at_returns,
+};
 use crate::locate::Exhaustion;
 use crate::x86::{FlowControl, GprMask, Instruction, Mnemonic, OpAccess, OperandKind, Register};
 
@@ -70,6 +84,10 @@ pub struct BodyFacts {
     pub incomplete_accesses: u32,
     /// EBX, ESI, EDI and EBP written while the body cannot give their entry value back.
     pub unrestored: GprMask,
+    /// EBX, ESI, EDI and EBP that every reached normal return gives back, with no hypothesis.
+    pub kept: GprMask,
+    /// The same, resting only on the convention for the calls of the body.
+    pub kept_under_abi: GprMask,
     pub instructions: u64,
 }
 
@@ -90,7 +108,10 @@ pub fn read_body<'a>(
     flow: &Flow,
 ) -> Result<Result<BodyFacts, BodyRefusal>, CfgError> {
     match flow_evidence(flow) {
-        FlowEvidence::Exact => read_facts(budget, image, flow),
+        FlowEvidence::Exact => match read_facts(budget, image, flow)? {
+            Ok(facts) => prove_kept(budget, image, flow, facts),
+            Err(refusal) => Ok(Err(refusal)),
+        },
         FlowEvidence::Degraded(cause) => Ok(Err(BodyRefusal::NotExact(cause))),
         FlowEvidence::Incomplete(exhaustion) => Ok(Err(BodyRefusal::Exhausted(exhaustion))),
     }
@@ -123,6 +144,117 @@ pub(crate) fn read_facts<'a>(
         }
     }
     reader.finish().map(Ok)
+}
+
+/// `facts` of the exact `flow` with the registers that its dataflow proves kept, by the rules of
+/// the module. The dataflow is charged to `budget` as an analysis, and a quota that stops it
+/// refuses the body.
+pub(crate) fn prove_kept(
+    budget: &mut CfgBudget<'_>,
+    image: &PeView<'_>,
+    flow: &Flow,
+    facts: BodyFacts,
+) -> Result<Result<BodyFacts, BodyRefusal>, CfgError> {
+    let found = match plan(flow, &facts) {
+        Plan::Dataflow => match kept_at_returns(budget, image, flow)? {
+            Ok(found) => found,
+            Err(exhaustion) => return Ok(Err(BodyRefusal::Exhausted(exhaustion))),
+        },
+        _ => None,
+    };
+    Ok(Ok(with_proof(flow, facts, found)))
+}
+
+/// `facts` with the registers kept, from `found` when the proof needs the dataflow, which
+/// [`prove_kept`] or the analysis of the flow itself (`dataflow::kept_in_program`) gives.
+pub(crate) fn with_proof(
+    flow: &Flow,
+    mut facts: BodyFacts,
+    found: Option<KeptAtReturns>,
+) -> BodyFacts {
+    match plan(flow, &facts) {
+        Plan::Nothing => {}
+        Plan::Direct { kept, under_abi } => {
+            facts.kept = kept;
+            facts.kept_under_abi = under_abi;
+        }
+        Plan::Dataflow => {
+            let Some(found) = found.filter(|found| found.reached > 0) else {
+                return facts;
+            };
+            let convention = HypothesisSet::of(Hypothesis::AbiAssumed);
+            for (register, kept) in SAVED.into_iter().zip(found.kept) {
+                match kept {
+                    Some(hypotheses) if hypotheses.is_empty() => facts.kept.insert(register),
+                    Some(hypotheses) if hypotheses.is_subset(convention) => {
+                        facts.kept_under_abi.insert(register)
+                    }
+                    _ => continue,
+                }
+                facts.unrestored.remove(register);
+            }
+        }
+    }
+    facts
+}
+
+/// What the proof of the kept registers of a body needs.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Plan {
+    /// The body proves nothing.
+    Nothing,
+    /// No instruction writes a callee-saved register and no handler receives them unknown.
+    Direct {
+        kept: GprMask,
+        under_abi: GprMask,
+    },
+    Dataflow,
+}
+
+/// The plan of the proof for `facts` of `flow`, by the rules of the module.
+pub(crate) fn plan(flow: &Flow, facts: &BodyFacts) -> Plan {
+    plan_of(
+        flow,
+        facts.returns,
+        facts.tails,
+        facts.other_exits,
+        facts.incomplete_accesses,
+        facts.written.0,
+    )
+}
+
+fn plan_of(
+    flow: &Flow,
+    returns: u32,
+    tails: u32,
+    other_exits: u32,
+    incomplete: u32,
+    written: u16,
+) -> Plan {
+    if returns == 0 || tails != 0 || other_exits != 0 || incomplete != 0 {
+        return Plan::Nothing;
+    }
+    let mut saved = GprMask::default();
+    for register in SAVED {
+        saved.insert(register);
+    }
+    let handlers = flow.edges.iter().any(|edge| edge.kind == EDGE_EXC_HANDLER);
+    if written & saved.0 == 0 && !handlers {
+        // only the calls may change them
+        let none = GprMask::default();
+        return if flow.calls.is_empty() {
+            Plan::Direct {
+                kept: saved,
+                under_abi: none,
+            }
+        } else {
+            Plan::Direct {
+                kept: none,
+                under_abi: saved,
+            }
+        };
+    }
+    Plan::Dataflow
 }
 
 /// Query work of reading the edges and the unresolved references of `flow`, apart from the
@@ -231,6 +363,20 @@ impl<'f> BodyReader<'f> {
                 facts.other_exits += 1;
             }
         }
+    }
+
+    /// Whether the proof of the kept registers needs the dataflow, once every block was read
+    /// to its end, as [`plan`] tells for the facts.
+    pub(crate) fn needs_dataflow(&self) -> bool {
+        self.complete()
+            && plan_of(
+                self.flow,
+                self.facts.returns,
+                self.facts.tails,
+                self.facts.other_exits,
+                self.incomplete,
+                self.written,
+            ) == Plan::Dataflow
     }
 
     /// Whether every block of the flow was read to its end.

@@ -1,11 +1,13 @@
 //! The domain is a lattice of finite height, and every transfer is monotone.
 
-use super::super::domain::{self, EAX, EBP, EBX, ECX, EDX, ESP, GPRS, Kind, VALUE_HEIGHT, Value};
+use super::super::domain::{
+    self, EAX, EBP, EBX, ECX, EDX, ESP, GPRS, Kind, OriginKind, VALUE_HEIGHT, Value,
+};
 use super::super::effects::{CallFlow, CallSummary, ConservativeEffects, Preservation, StackDelta};
 use super::super::hypotheses::{Hypothesis, HypothesisSet};
 use super::super::sample;
 use super::super::solve::xorshift;
-use super::super::state::State;
+use super::super::state::{MAX_KEYS, State};
 use super::super::transfer::{self, Op};
 use crate::Va;
 use crate::x86::{GprMask, decode_bytes};
@@ -19,8 +21,8 @@ pub(super) fn op(bytes: &[u8]) -> Op {
 #[test]
 fn values_states_and_operations_stay_small() {
     assert_eq!(size_of::<Value>(), 12);
-    assert_eq!(size_of::<State>(), 100);
-    assert!(size_of::<Op>() <= 16, "{}", size_of::<Op>());
+    assert!(size_of::<State>() <= 128, "{}", size_of::<State>());
+    assert!(size_of::<Op>() <= 32, "{}", size_of::<Op>());
 }
 
 #[test]
@@ -128,10 +130,13 @@ fn values_rise_at_most_their_height() {
         }
         assert!(rises <= VALUE_HEIGHT, "{rises}");
     }
-    // Bot, Const, 31 masks of Bits from 31 bits down to one, Top, TopF, and
-    // the four hypotheses one at a time.
+    // Bot, Const, sets of two to four numbers, 29 masks of Bits from 29 bits
+    // down to one, Top, TopF, and the six hypotheses one at a time.
     let mut chain = vec![Value::BOT, Value::constant(0)];
-    for bits in 1..32 {
+    for count in 2..=4 {
+        chain.push((1..count).fold(Value::constant(0), |set, c| set.join(Value::constant(c))));
+    }
+    for bits in 3..32 {
         chain.push(Value::new(
             Kind::Bits {
                 mask: u32::MAX << bits,
@@ -290,7 +295,7 @@ pub(super) fn catalog() -> Vec<Vec<u8>> {
     forms
 }
 
-fn summaries() -> Vec<CallSummary> {
+pub(super) fn summaries() -> Vec<CallSummary> {
     vec![
         ConservativeEffects::SUMMARY,
         CallSummary {
@@ -330,18 +335,561 @@ fn every_transfer_is_monotone() {
                         low.regs[reg] = Value::constant(0);
                     }
                 }
-                let mut high = sample::degrade(&low, &mut random);
-                assert!(low.leq(&high));
-                let before = (low, high);
-                transfer::apply(&mut low, &op, &summaries);
-                transfer::apply(&mut high, &op, &summaries);
+                let mut high = sample::degrade_test(&low, &[], &mut random);
+                assert!(low.leq_test(&high, &[]));
+                let before = (low.clone(), high.clone());
+                transfer::apply_test(&mut low, &op, 0x1000, &summaries, &[]);
+                transfer::apply_test(&mut high, &op, 0x1000, &summaries, &[]);
                 assert!(
-                    low.leq(&high),
+                    low.leq_test(&high, &[]),
                     "{bytes:02x?} {op:?}\n in  {:?}\n in  {:?}\n out {low:?}\n out {high:?}",
                     before.0,
                     before.1
                 );
                 assert!(low.reached() && high.reached());
+            }
+        }
+    }
+}
+
+/// The positions of the flows that [`every_transfer_is_monotone_with_positions`]
+/// draws, locals and incoming arguments.
+pub(super) const KEYS: [i32; 7] = [-16, -12, -8, -4, 0, 4, 8];
+
+/// A random reached state over [`KEYS`], ESP mostly a frame address, the
+/// positions sometimes forgotten at once and some written, the escape and
+/// the memory hypotheses random.
+fn positioned(random: &mut u64) -> State {
+    positioned_on(random, &KEYS)
+}
+
+/// [`positioned`] over `keys`.
+fn positioned_on(random: &mut u64, keys: &[i32]) -> State {
+    let mut state = State::entry();
+    for reg in 0..GPRS {
+        if xorshift(random).is_multiple_of(2) {
+            state.regs[reg] = sample::value(random);
+        }
+        if state.regs[reg].is_bot() {
+            state.regs[reg] = Value::constant(0);
+        }
+    }
+    for reg in [ESP, EBP] {
+        if !xorshift(random).is_multiple_of(4) {
+            let delta = 4 * (xorshift(random) % 8) as i32 - 20;
+            state.regs[usize::from(reg)] = Value::entry(ESP, delta);
+        }
+    }
+    if xorshift(random).is_multiple_of(3) {
+        let locals = HypothesisSet::from_bits((xorshift(random) >> 5) as u8 & 0x3f);
+        let args = HypothesisSet::from_bits((xorshift(random) >> 5) as u8 & 0x3f);
+        state.forget(keys, locals, args);
+    }
+    for index in 0..keys.len() {
+        if xorshift(random).is_multiple_of(2) {
+            let value = sample::value(random);
+            if !value.is_bot() {
+                state.set_slot(index, value, keys);
+            }
+        }
+    }
+    state.escaped = xorshift(random).is_multiple_of(4);
+    state.memory = HypothesisSet::from_bits((xorshift(random) >> 9) as u8 & 0x3f);
+    state
+}
+
+/// The forms of [`catalog`] and those that move ESP, write the stack or
+/// rebuild ESP from another register, with the positions of a flow.
+#[test]
+fn every_transfer_is_monotone_with_positions() {
+    let summaries = summaries();
+    let mut random = 0x9e37_79b9_7f4a_7c15;
+    let mut forms = catalog();
+    forms.extend([
+        vec![0x89, 0xec],             // mov esp, ebp
+        vec![0x8b, 0xe5],             // mov esp, ebp
+        vec![0xc9],                   // leave
+        vec![0x89, 0x45, 0xf8],       // mov [ebp-8], eax
+        vec![0x89, 0x44, 0x24, 0x04], // mov [esp+4], eax
+        vec![0x8b, 0x45, 0xf8],       // mov eax, [ebp-8]
+        vec![0x89, 0x03],             // mov [ebx], eax
+        vec![0x8b, 0x03],             // mov eax, [ebx]
+        vec![0x88, 0x45, 0xfa],       // mov [ebp-6], al
+        vec![0x83, 0xc4, 0x08],       // add esp, 8
+        vec![0x83, 0xec, 0x08],       // sub esp, 8
+        vec![0xf3, 0xab],             // rep stosd
+        vec![0xf3, 0xa5],             // rep movsd
+        vec![0xc2, 0x04, 0x00],       // ret 4
+    ]);
+    for bytes in &forms {
+        let instruction = decode_bytes(bytes, Va(0x40_1000)).expect("valid instruction");
+        for summary in 0..=summaries.len() as u32 {
+            let op = transfer::lower(&instruction, || summary);
+            for _ in 0..200 {
+                let mut low = positioned(&mut random);
+                let mut high = sample::degrade_test(&low, &KEYS, &mut random);
+                assert!(low.leq_test(&high, &KEYS));
+                let before = (low.clone(), high.clone());
+                transfer::apply_test(&mut low, &op, 0x1000, &summaries, &KEYS);
+                transfer::apply_test(&mut high, &op, 0x1000, &summaries, &KEYS);
+                assert!(
+                    low.leq_test(&high, &KEYS),
+                    "{bytes:02x?} {op:?}\n in  {:?}\n in  {:?}\n out {low:?}\n out {high:?}",
+                    before.0,
+                    before.1
+                );
+            }
+        }
+    }
+}
+
+/// `mov esp, ebp` from an unknown ESP leaves every position below the new
+/// one unknown, as a rise from a known ESP does, so the lower state stays
+/// below.
+#[test]
+fn a_stack_pointer_rebuilt_from_an_unknown_one_drops_the_positions_below() {
+    let keys = [-16, -12, -8, -4];
+    let mut low = state(&[(ESP, Value::entry(ESP, -16)), (EBP, Value::entry(ESP, -4))]);
+    low.set_slot(1, Value::constant(7), &keys);
+    let mut high = low.clone();
+    high.regs[usize::from(ESP)] = Value::top_f(HypothesisSet::EMPTY);
+    assert!(low.leq_test(&high, &keys));
+    let summaries = summaries();
+    for out in [&mut low, &mut high] {
+        transfer::apply_test(out, &op(&[0x89, 0xec]), 0x1000, &summaries, &keys);
+    }
+    assert_eq!(high.reg(ESP), Value::entry(ESP, -4));
+    assert_eq!(high.slot(1, &keys).kind(), Kind::TopF);
+    assert!(low.leq_test(&high, &keys));
+}
+
+/// Joins in either order give the same state, the same value at every
+/// location and the same form, so the fixed points of two visit orders
+/// compare equal.
+#[test]
+fn joins_give_one_form_whatever_the_order() {
+    let mut random = 0x0123_4567_89ab_cdef;
+    for _ in 0..4000 {
+        let a = positioned(&mut random);
+        let b = positioned(&mut random);
+        let mut ab = a.clone();
+        let mut ba = b.clone();
+        domain::with_test_sets(|sets| {
+            let mut arena = domain::Arena::Building(sets);
+            ab.join_from(&b, &KEYS, &mut arena);
+            ba.join_from(&a, &KEYS, &mut arena);
+            let mut again = ab.clone();
+            assert!(!again.join_from(&a, &KEYS, &mut arena), "{a:?}\n{b:?}");
+        });
+        assert_eq!(ab, ba, "{a:?}\n{b:?}");
+    }
+}
+
+/// A frame address pushed as the only argument reaches the callee whatever
+/// it removes. One that removes 4 bytes receives it as its argument; one
+/// that removes none (the caller removes the arguments) or an unknown
+/// amount may read it too. So the escape turns on, and a store through a
+/// pointer that memory gives later may change the position.
+#[test]
+fn a_frame_address_pushed_as_an_argument_reaches_the_callee() {
+    let keys = [-12, -8, -4];
+    let callee = |stack| CallSummary {
+        clobbers: GprMask(0b1101),
+        result: GprMask(0b0001),
+        preserved: [
+            (domain::EBX, Preservation::BodyProven),
+            (domain::ESI, Preservation::BodyProven),
+            (domain::EDI, Preservation::BodyProven),
+            (EBP, Preservation::BodyProven),
+        ],
+        stack,
+        flow: CallFlow::Returns,
+        stack_hypotheses: HypothesisSet::EMPTY,
+    };
+    for (stack, caller_pops) in [
+        (StackDelta::CalleePops(0), true),
+        (StackDelta::CalleePops(4), false),
+        (StackDelta::Unknown, false),
+    ] {
+        let summaries = [callee(stack)];
+        let mut out = state(&[(ESP, Value::entry(ESP, -8))]);
+        let before: [&[u8]; 4] = [
+            &[0xc7, 0x44, 0x24, 0x04, 5, 0, 0, 0], // mov dword [esp+4], 5
+            &[0x8d, 0x44, 0x24, 0x04],             // lea eax, [esp+4]
+            &[0x50],                               // push eax
+            &[0x31, 0xc0],                         // xor eax, eax
+        ];
+        for bytes in before {
+            transfer::apply_test(&mut out, &op(bytes), 0x1000, &summaries, &keys);
+        }
+        assert_eq!(out.slot(2, &keys), Value::constant(5));
+        assert!(!out.escaped());
+        transfer::apply_test(
+            &mut out,
+            &Op::Call { summary: 0 },
+            0x1000,
+            &summaries,
+            &keys,
+        );
+        assert!(out.escaped(), "{stack:?}");
+        let mut after: Vec<&[u8]> = Vec::new();
+        if caller_pops {
+            after.push(&[0x83, 0xc4, 0x04]); // add esp, 4
+        }
+        after.push(&[0x8b, 0x15, 0x00, 0x20, 0x40, 0x00]); // mov edx, [0x402000]
+        after.push(&[0xc7, 0x02, 9, 0, 0, 0]); // mov dword [edx], 9
+        for bytes in after {
+            transfer::apply_test(&mut out, &op(bytes), 0x1000, &summaries, &keys);
+        }
+        assert!(out.reg(EDX).may_be_frame(), "{stack:?}");
+        assert_eq!(out.slot(2, &keys).kind(), Kind::TopF, "{stack:?}");
+    }
+}
+
+/// A pair of states over `keys` for the joins. Half of the pairs share the
+/// base of `a` with some positions changed, written as the transfers write
+/// them, so the paths over the lists run; the others are two random states,
+/// often of different bases. Some sides are unreached or equal.
+fn join_pair(random: &mut u64, round: usize, keys: &[i32]) -> (State, State) {
+    let a = match round % 8 {
+        0 => State::UNREACHED,
+        _ => positioned_on(random, keys),
+    };
+    let b = match round % 16 {
+        1 => State::UNREACHED,
+        2 => a.clone(),
+        3 | 5 | 7 | 9 | 11 | 13 if a.reached() => {
+            let mut b = a.clone();
+            for index in 0..keys.len() {
+                if xorshift(random).is_multiple_of(3) {
+                    let value = sample::value(random);
+                    if !value.is_bot() {
+                        b.set_slot(index, value, keys);
+                    }
+                }
+            }
+            if xorshift(random).is_multiple_of(4) {
+                b.regs[usize::from(EAX)] = Value::entry(ESP, -8);
+                b.escaped = true;
+            }
+            b
+        }
+        _ => positioned_on(random, keys),
+    };
+    (a, b)
+}
+
+/// The layouts of the joins. The keys of [`KEYS`], none, and [`MAX_KEYS`] of them all
+/// locals, all incoming arguments, one of a side and the others of the other, and half
+/// and half.
+pub(super) fn layouts() -> Vec<Vec<i32>> {
+    let most = MAX_KEYS as i32;
+    let from = |first: i32| {
+        (0..most)
+            .map(|index| 4 * (first + index))
+            .collect::<Vec<_>>()
+    };
+    vec![
+        KEYS.to_vec(),
+        Vec::new(),
+        from(-most),
+        from(0),
+        from(1 - most),
+        from(-1),
+        from(-most / 2),
+    ]
+}
+
+/// Pairs over `keys` whose lists hold every key. Both full of constants that differ, a
+/// full copy into an unreached state, a list whose last local holds what the base gives
+/// once the base is another one, with the incoming arguments listed or not, and a list
+/// left with room by the positions it dropped.
+fn full_pairs(keys: &[i32]) -> Vec<(State, State)> {
+    let hyp = HypothesisSet::from_bits;
+    let full = |shift: u32| {
+        let mut state = State::entry();
+        state.forget(keys, hyp(1), hyp(1));
+        for index in 0..keys.len() {
+            state.set_slot(index, Value::constant(index as u32 + shift), keys);
+        }
+        state
+    };
+    let mut stale = full(0);
+    let last_local = keys.iter().rposition(|&key| key < 0);
+    if let Some(index) = last_local {
+        stale.set_slot(index, Value::top_f(hyp(2)), keys);
+        let mut other = State::entry();
+        other.forget(keys, hyp(2), hyp(1));
+        stale.base = other.base;
+    }
+    let mut stale_locals = stale.clone();
+    for (index, &key) in keys.iter().enumerate() {
+        if key >= 0 {
+            stale_locals.set_slot(index, Value::top_f(hyp(1)), keys);
+        }
+    }
+    let mut roomy = full(0);
+    for index in (0..keys.len()).step_by(2) {
+        roomy.set_slot(index, Value::top_f(hyp(1)), keys);
+    }
+    vec![
+        (full(0), full(1)),
+        (State::UNREACHED, full(0)),
+        (State::UNREACHED, stale.clone()),
+        (State::UNREACHED, stale_locals.clone()),
+        (full(1), stale_locals),
+        (full(1), stale),
+        (roomy.clone(), full(2)),
+        (State::UNREACHED, roomy.clone()),
+        (roomy, State::UNREACHED),
+    ]
+}
+
+/// The join over the lists gives the state, the change and the sets that
+/// joining every key gives, on pairs with `Origin`, sets, `TopF`, escapes
+/// and hypotheses, and so does `α` after it.
+#[test]
+fn the_join_over_the_lists_equals_the_join_of_every_key() {
+    let mut random = 0x0dd5_eed5;
+    let (mut sparse, mut apart) = (0, 0);
+    for keys in layouts() {
+        let rounds = if keys == KEYS { 20_000 } else { 1_000 };
+        let mut pairs: Vec<_> = (0..rounds)
+            .map(|round| join_pair(&mut random, round, &keys))
+            .collect();
+        pairs.extend(full_pairs(&keys));
+        for (a, b) in pairs {
+            let both = a.reached() && b.reached();
+            if keys == KEYS {
+                sparse += usize::from(both && a.base == b.base && a.slots != b.slots);
+                apart += usize::from(both && a.base != b.base);
+            }
+            let (mut fast, mut slow) = (a.clone(), a.clone());
+            let (changed, reference) = domain::with_test_sets(|sets| {
+                let before = sets.len();
+                let reference = slow.join_reference(&b, &keys, &mut domain::Arena::Building(sets));
+                let interned = sets.len() - before;
+                let changed = fast.join_from(&b, &keys, &mut domain::Arena::Building(sets));
+                assert_eq!(sets.len() - before, interned, "the same sets");
+                (changed, reference)
+            });
+            assert_eq!(fast, slow, "{a:?}\n{b:?}");
+            assert_eq!(changed, reference, "{a:?}\n{b:?}");
+            // the bytes that the memory ceiling counts, the exact capacity of the list
+            assert!(fast.slots_are_exact(), "{fast:?}");
+            fast.abstract_loop(&keys);
+            slow.alpha_reference(&keys);
+            assert_eq!(fast, slow);
+            assert!(fast.slots_are_exact(), "{fast:?}");
+            // `α` on a list as the transfers leave it, which may hold room, and which a
+            // clone would not keep
+            let (mut slow, mut fast) = (b.clone(), b);
+            fast.abstract_loop(&keys);
+            slow.alpha_reference(&keys);
+            assert_eq!(fast, slow);
+            assert!(fast.slots_are_exact(), "{fast:?}");
+        }
+    }
+    assert!(sparse > 3000 && apart > 3000, "{sparse} {apart}");
+}
+
+/// The join over the lists on chosen pairs. Bases that differ only in the
+/// hypotheses of the keys that no list holds, on one side or both, an
+/// incoming argument forgotten on one side, and a copy into an unreached
+/// state whose list holds a key equal to what its base gives.
+#[test]
+fn the_join_over_the_lists_follows_the_keys_no_list_holds() {
+    let hyp = |bits: u8| HypothesisSet::from_bits(bits);
+    let forgotten = |locals: u8, args: u8| {
+        let mut state = State::entry();
+        state.forget(&KEYS, hyp(locals), hyp(args));
+        state
+    };
+    let mut cases = vec![
+        (forgotten(1, 0), forgotten(2, 0)),
+        (forgotten(0, 1), forgotten(0, 2)),
+        (forgotten(1, 1), forgotten(1, 1)),
+        (State::entry(), forgotten(0, 4)),
+        (forgotten(0, 4), State::entry()),
+    ];
+    // every local listed, so the change of the base of the locals reaches no key
+    let mut listed = forgotten(1, 0);
+    let mut other = forgotten(2, 0);
+    for index in 0..4 {
+        listed.set_slot(index, Value::constant(index as u32), &KEYS);
+        other.set_slot(index, Value::constant(index as u32), &KEYS);
+    }
+    cases.push((listed, other));
+    // the first locals listed, and the first incoming argument not, so the change of a
+    // base reaches the keys after them or before them
+    let mut prefix = forgotten(1, 1);
+    let mut other = forgotten(2, 1);
+    for index in [0, 1, 5, 6] {
+        prefix.set_slot(index, Value::constant(index as u32), &KEYS);
+        other.set_slot(index, Value::constant(index as u32), &KEYS);
+    }
+    cases.push((prefix.clone(), other.clone()));
+    let mut locals = forgotten(1, 1);
+    for index in [0, 1, 2, 3, 5, 6] {
+        locals.set_slot(index, Value::constant(index as u32), &KEYS);
+    }
+    let mut args = forgotten(1, 2);
+    for index in [0, 1, 2, 3, 5, 6] {
+        args.set_slot(index, Value::constant(index as u32), &KEYS);
+    }
+    cases.push((locals, args));
+    let mut one = forgotten(1, 0);
+    one.set_slot(2, Value::constant(7), &KEYS);
+    cases.push((one.clone(), forgotten(2, 0)));
+    cases.push((forgotten(2, 0), one));
+    // a listed key that holds what the base gives once the base is another one
+    let mut stale = forgotten(1, 0);
+    stale.set_slot(0, Value::top_f(hyp(2)), &KEYS);
+    stale.base = forgotten(2, 0).base;
+    cases.push((State::UNREACHED, stale));
+    for (a, b) in cases {
+        let (mut fast, mut slow) = (a.clone(), a.clone());
+        let (changed, reference) = domain::with_test_sets(|sets| {
+            let reference = slow.join_reference(&b, &KEYS, &mut domain::Arena::Building(sets));
+            let changed = fast.join_from(&b, &KEYS, &mut domain::Arena::Building(sets));
+            (changed, reference)
+        });
+        assert_eq!(fast, slow, "{a:?}\n{b:?}");
+        assert_eq!(changed, reference, "{a:?}\n{b:?}");
+    }
+}
+
+/// The work paid before each step of a join and before `α` is never below
+/// the work that step does, counted apart, on every layout and with lists of
+/// up to [`MAX_KEYS`] positions, and exceeds the whole work only by what the
+/// walks of the form may skip and by the keys that both lists hold.
+#[test]
+fn a_join_and_alpha_are_charged_at_least_the_work_they_do() {
+    use super::super::state::SPENT;
+    let spent = || SPENT.with(|spent| spent.get());
+    let mut random = 0x5eed_0fa1;
+    for keys in layouts() {
+        let rounds = if keys == KEYS { 8000 } else { 1000 };
+        let mut pairs: Vec<_> = (0..rounds)
+            .map(|round| join_pair(&mut random, round, &keys))
+            .collect();
+        pairs.extend(full_pairs(&keys));
+        let all = keys.len() as u64;
+        for (mut a, b) in pairs {
+            let lists = (a.slots.len() + b.slots.len()) as u64;
+            SPENT.with(|spent| spent.set(0));
+            // the work since the last payment never passes that payment
+            let (mut charged, mut paid, mut mark) = (0, 0, 0);
+            domain::with_test_sets(|sets| {
+                a.join_paid(
+                    &b,
+                    &keys,
+                    &mut domain::Arena::Building(sets),
+                    &mut |units| {
+                        assert!(spent() - mark <= paid, "{} > {paid}", spent() - mark);
+                        (paid, mark) = (units, spent());
+                        charged += units;
+                        Ok::<(), ()>(())
+                    },
+                )
+                .unwrap();
+            });
+            let done = spent();
+            assert!(
+                done - mark <= paid,
+                "{} > {paid}\n{a:?}\n{b:?}",
+                done - mark
+            );
+            assert!(done <= charged, "{done} > {charged}\n{a:?}\n{b:?}");
+            assert!(
+                charged - done <= 2 * all + 3 * lists + 6,
+                "{done} {charged}"
+            );
+            let (charged, listed) = (a.alpha_work(), a.slots.len() as u64);
+            SPENT.with(|spent| spent.set(0));
+            a.abstract_loop(&keys);
+            let done = spent();
+            assert!(done <= charged, "{done} > {charged}");
+            if a.reached() {
+                assert!(charged - done <= listed, "{done} {charged}");
+            }
+        }
+    }
+}
+
+/// A store through a pointer that is not a frame address. Before an escape
+/// every position keeps its value, the locals under the hypotheses of the
+/// address and the incoming arguments under `NoAlias` too. After one every
+/// position may change, the incoming arguments under `NoAlias` as well.
+#[test]
+fn a_store_outside_the_frame_keeps_or_smashes_the_positions_by_the_escape() {
+    let keys = [-8, -4, 4];
+    let summaries = summaries();
+    let assumed = HypothesisSet::of(Hypothesis::AbiAssumed);
+    let alias = assumed.with(Hypothesis::NoAlias);
+    for escaped in [false, true] {
+        let mut out = state(&[
+            (ESP, Value::entry(ESP, -8)),
+            (EDX, Value::new(Kind::Top, assumed)),
+        ]);
+        out.set_slot(1, Value::constant(5), &keys);
+        out.set_slot(2, Value::constant(6), &keys);
+        out.escaped = escaped;
+        // mov dword [edx], 9
+        transfer::apply_test(
+            &mut out,
+            &op(&[0xc7, 0x02, 9, 0, 0, 0]),
+            0x1000,
+            &summaries,
+            &keys,
+        );
+        let (local, arg) = (out.slot(1, &keys), out.slot(2, &keys));
+        if escaped {
+            assert_eq!(local, Value::new(Kind::Top, assumed));
+            assert_eq!(arg, Value::new(Kind::Top, alias));
+        } else {
+            assert_eq!(local, Value::new(Kind::Const(5), assumed));
+            assert_eq!(arg, Value::new(Kind::Const(6), alias));
+        }
+    }
+}
+
+/// The stack rising from `a` to `b` leaves the positions in `[a, b)` any
+/// value and keeps the others, by `add esp`, `pop`, `leave` and `ret N`.
+#[test]
+fn a_rising_stack_leaves_the_positions_it_passes_unknown() {
+    let keys = [-16, -12, -8, -4];
+    let summaries = summaries();
+    let filled = |esp: i32, ebp: Option<i32>| {
+        let mut values = vec![(ESP, Value::entry(ESP, esp))];
+        if let Some(ebp) = ebp {
+            values.push((EBP, Value::entry(ESP, ebp)));
+        }
+        let mut out = state(&values);
+        for index in 0..keys.len() {
+            out.set_slot(index, Value::constant(index as u32 + 1), &keys);
+        }
+        out
+    };
+    let cases: [(&[u8], i32, Option<i32>, usize); 4] = [
+        (&[0x83, 0xc4, 0x08], -16, None, 2), // add esp, 8
+        (&[0x58], -16, None, 1),             // pop eax
+        (&[0xc9], -16, Some(-12), 2),        // leave
+        (&[0xc2, 0x04, 0x00], -12, None, 3), // ret 4
+    ];
+    for (bytes, esp, ebp, dead) in cases {
+        let mut out = filled(esp, ebp);
+        transfer::apply_test(&mut out, &op(bytes), 0x1000, &summaries, &keys);
+        for (index, &key) in keys.iter().enumerate() {
+            let value = out.slot(index, &keys);
+            if key >= esp && index < dead {
+                assert_eq!(value.kind(), Kind::TopF, "{bytes:02x?} {key}");
+            } else {
+                assert_eq!(
+                    value,
+                    Value::constant(index as u32 + 1),
+                    "{bytes:02x?} {key}"
+                );
             }
         }
     }
@@ -359,7 +907,7 @@ fn run(bytes: &[&[u8]], start: State) -> State {
     let summaries = summaries();
     let mut state = start;
     for bytes in bytes {
-        transfer::apply(&mut state, &op(bytes), &summaries);
+        transfer::apply_test(&mut state, &op(bytes), 0x1000, &summaries, &[]);
     }
     state
 }
@@ -402,10 +950,10 @@ fn partial_writes_keep_the_other_bits() {
         let out = run(&[bytes], state(&[(EAX, start)]));
         assert_eq!(out.reg(EAX).kind(), expected, "{start:?} {bytes:02x?}");
     }
-    // `xor eax, eax; mov al, [ebx]` loads a byte that may be part of a frame
-    // address, which the 4B-1 domain does not separate.
+    // `xor eax, eax; mov al, [ebx]` loads a byte from memory that holds no
+    // frame address while the escape is off.
     let out = run(&[&[0x31, 0xc0], &[0x8a, 0x03]], State::entry());
-    assert_eq!(out.reg(EAX).kind(), Kind::TopF);
+    assert_eq!(out.reg(EAX).kind(), bits(0xffff_ff00, 0));
     // `xchg al, ah` swaps the two bytes.
     let out = run(
         &[&[0x86, 0xe0]],
@@ -448,7 +996,7 @@ fn frame_arithmetic_is_exact_or_any_value() {
         (&[0x8d, 0x40, 0xfc], -12), // lea eax, [eax-4]
     ];
     for (bytes, delta) in &exact {
-        let out = run(&[bytes], frame);
+        let out = run(&[bytes], frame.clone());
         assert_eq!(
             out.reg(EAX).kind(),
             Kind::Entry {
@@ -475,7 +1023,7 @@ fn frame_arithmetic_is_exact_or_any_value() {
         &[0x0f, 0xc8],                   // bswap eax
     ];
     for bytes in any {
-        let out = run(&[bytes], frame);
+        let out = run(&[bytes], frame.clone());
         assert_eq!(out.reg(EAX).kind(), Kind::TopF, "{bytes:02x?}");
     }
     // The difference of two frame addresses is a number.
@@ -524,14 +1072,23 @@ fn frame_addresses_as_base_and_index() {
         (&[0x8b, 0x04, 0x99], Kind::TopF), // mov eax, [ecx+ebx*4]
     ];
     for (bytes, expected) in cases {
-        let out = run(&[bytes], regs);
+        let out = run(&[bytes], regs.clone());
         assert_eq!(out.reg(EAX).kind(), expected, "{bytes:02x?}");
     }
-    // A frame address stored and loaded back, through memory or the stack,
-    // is any value.
-    let out = run(&[&[0x89, 0x0b], &[0x8b, 0x03]], regs); // mov [ebx], ecx; mov eax, [ebx]
-    assert_eq!(out.reg(EAX).kind(), Kind::TopF);
-    let out = run(&[&[0x51], &[0x58]], regs); // push ecx; pop eax
+    // A frame address stored in memory turns the escape on, so what memory
+    // gives back may be a frame address. Without positions the stack is
+    // any value.
+    let out = run(&[&[0x89, 0x0b], &[0x8b, 0x03]], regs.clone()); // mov [ebx], ecx; mov eax, [ebx]
+    assert!(out.escaped());
+    assert_eq!(
+        out.reg(EAX).kind(),
+        Kind::Origin {
+            site: 0x1000,
+            kind: OriginKind::Load,
+            frame: true
+        }
+    );
+    let out = run(&[&[0x51], &[0x58]], regs.clone()); // push ecx; pop eax
     assert_eq!(out.reg(EAX).kind(), Kind::TopF);
     // A chain of `lea` keeps the exact address.
     let out = run(
@@ -605,11 +1162,13 @@ fn string_instructions_use_the_generic_rule() {
         (domain::EDI, Value::entry(ESP, -64)),
         (ECX, Value::constant(4)),
     ]);
-    let out = run(&[&[0xf3, 0xab]], frame_edi); // rep stosd
+    let out = run(&[&[0xf3, 0xab]], frame_edi.clone()); // rep stosd
     assert_eq!(out.reg(domain::EDI).kind(), Kind::TopF);
     assert_eq!(out.reg(ECX).kind(), Kind::TopF);
+    // With no frame address in the registers nor in memory, the count
+    // stays free of them.
     let out = run(&[&[0xf3, 0xa5]], State::entry()); // rep movsd
-    assert_eq!(out.reg(ECX).kind(), Kind::TopF);
+    assert_eq!(out.reg(ECX).kind(), Kind::Top);
 }
 
 #[test]
@@ -622,14 +1181,16 @@ fn calls_destroy_keep_and_mark_hypotheses() {
         (EBP, Value::entry(ESP, -4)),
         (EAX, Value::entry(ESP, -16)),
     ]);
-    let mut out = start;
-    transfer::apply(&mut out, &Op::Call { summary: 0 }, &summaries);
+    let mut out = start.clone();
+    transfer::apply_test(&mut out, &Op::Call { summary: 0 }, 0x1000, &summaries, &[]);
     // A call that may not return marks the reach, not the values.
     assert!(out.needs_return());
     let assumed = HypothesisSet::of(Hypothesis::AbiAssumed);
-    for reg in [EAX, ECX, EDX, ESP] {
-        assert_eq!(out.reg(reg), Value::top_f(HypothesisSet::EMPTY), "{reg}");
+    // EAX gives the callee a frame address, which it may return.
+    for reg in [EAX, ECX, EDX] {
+        assert_eq!(out.reg(reg), Value::top_f(assumed), "{reg}");
     }
+    assert_eq!(out.reg(ESP), Value::top_f(HypothesisSet::EMPTY));
     assert_eq!(out.reg(EBX), Value::new(Kind::Const(1), assumed));
     assert_eq!(
         out.reg(EBP),
@@ -641,8 +1202,8 @@ fn calls_destroy_keep_and_mark_hypotheses() {
             assumed
         )
     );
-    let mut out = start;
-    transfer::apply(&mut out, &Op::Call { summary: 1 }, &summaries);
+    let mut out = start.clone();
+    transfer::apply_test(&mut out, &Op::Call { summary: 1 }, 0x1000, &summaries, &[]);
     assert_eq!(
         out.reg(EBX),
         Value::new(Kind::Const(1), HypothesisSet::of(Hypothesis::RtlMeasured))
@@ -673,22 +1234,31 @@ fn calls_destroy_keep_and_mark_hypotheses() {
         ],
         ..summaries[1]
     };
-    let mut out = start;
-    transfer::apply(&mut out, &Op::Call { summary: 0 }, &[contradiction]);
-    assert_eq!(out.reg(EBX), Value::top_f(HypothesisSet::EMPTY));
-    assert_eq!(out.reg(domain::ESI), Value::top_f(HypothesisSet::EMPTY));
+    let mut out = start.clone();
+    transfer::apply_test(
+        &mut out,
+        &Op::Call { summary: 0 },
+        0x1000,
+        &[contradiction],
+        &[],
+    );
+    let assumed = HypothesisSet::of(Hypothesis::AbiAssumed);
+    assert_eq!(out.reg(EBX), Value::top_f(assumed));
+    assert_eq!(out.reg(domain::ESI), Value::top_f(assumed));
     assert_eq!(
         out.reg(domain::EDI),
         Value::new(Kind::Const(3), HypothesisSet::of(Hypothesis::AbiAssumed))
     );
     // A call that the flow holds no reference for destroys everything.
-    let mut out = start;
-    transfer::apply(
+    let mut out = start.clone();
+    transfer::apply_test(
         &mut out,
         &Op::Call {
             summary: transfer::NO_SUMMARY,
         },
+        0x1000,
         &summaries,
+        &[],
     );
     for reg in 0..GPRS as u8 {
         assert_eq!(out.reg(reg).kind(), Kind::TopF, "{reg}");
@@ -732,15 +1302,15 @@ fn every_operand_that_decides_a_result_lists_its_hypothesis() {
                     base.regs[reg] = plain(&mut random);
                 }
                 for reg in 0..GPRS as u8 {
-                    let mut other = base;
+                    let mut other = base.clone();
                     other.regs[usize::from(reg)] = plain(&mut random);
-                    let (mut a, mut b) = (base, other);
-                    transfer::apply(&mut a, &op, &summaries);
-                    transfer::apply(&mut b, &op, &summaries);
-                    let mut marked = [base, other];
+                    let (mut a, mut b) = (base.clone(), other.clone());
+                    transfer::apply_test(&mut a, &op, 0x1000, &summaries, &[]);
+                    transfer::apply_test(&mut b, &op, 0x1000, &summaries, &[]);
+                    let mut marked = [base.clone(), other.clone()];
                     for state in &mut marked {
                         state.regs[usize::from(reg)] = state.reg(reg).assuming(mark);
-                        transfer::apply(state, &op, &summaries);
+                        transfer::apply_test(state, &op, 0x1000, &summaries, &[]);
                     }
                     for out in 0..GPRS as u8 {
                         if a.reg(out).kind() == b.reg(out).kind() {
@@ -783,7 +1353,7 @@ fn a_shift_by_zero_lists_the_hypotheses_of_its_count() {
         &[0xd2, 0xe4],
         &[0x66, 0xd3, 0xe0],
     ] {
-        let out = run(&[bytes], start);
+        let out = run(&[bytes], start.clone());
         assert_eq!(
             out.reg(EAX),
             Value::new(Kind::Const(5), assumed),

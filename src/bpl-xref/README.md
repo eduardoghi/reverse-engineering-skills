@@ -399,9 +399,17 @@ and may not return.
   goes to the pushed continuation and is left out. The body proves `NoReturn` only when it has no `ret`, tail, unresolved call or
   other exit. A callee-saved register it writes while it cannot give the entry value back
   (no load or `pop` writes it, or nothing in the body reads it) is destroyed. A read and a
-  reload prove no restore, and without stack positions an instruction that reads the
-  register and loads from memory in one step, such as `add ebx, [eax]`, also leaves it
-  `Assumed`.
+  reload prove no restore. The dataflow of the body, every call of it under
+  `ConservativeEffects`, proves a register kept when every normal `ret` it reaches holds the
+  entry value, restored from the stack or from another register, with no hypothesis
+  (`BodyProven`) or only with the convention for its calls (`BodyProvenUnderAbi`). Any other
+  hypothesis, such as `NoAlias`, proves nothing, and since those calls leave the stack
+  unknown a save that crosses a call is not proven. A body that writes none of the four and
+  has no exception handler keeps them without the dataflow, under the convention when it
+  makes calls. This dataflow has the ceilings of a flow of its own, apart from those of
+  the analysis of the function, so a function whose body needs it may pay both. A quota
+  that stops it refuses the whole body, the bytes removed included, and the callers take
+  the default effect with that quota as its cause.
 - A row of the table holds what the flow of an `@System@@` routine of a Delphi 5 package
   shows (the bytes removed, the callee-saved registers a leaf never writes, the ones it
   destroys) with the SHA-256 of its bytes. Only helpers that the public `System` unit of
@@ -418,12 +426,20 @@ and may not return.
   and count the conflict, and a name the body or the table contradicts is overruled. A count
   from the table carries `RtlMeasured`, from the name `AbiAssumed`, from the body nothing.
   `Returns` is never given, and the result is always EAX, since no source shows a routine
-  without one. The table gives `Measured` preservation unless the body disagrees with it on
-  the stack or its returns disagree, and the rest stays `Assumed`. The count the body removes also settles the
-  reading of Self of a member whose first parameter is a metaclass (`abi::settle_self`).
+  without one. A register destroyed by the body or by the table stays destroyed. Otherwise
+  the table gives `Measured`, first among the sources, unless the body disagrees with it on
+  the stack or its returns disagree. Then a proof of the body with no hypothesis gives
+  `BodyProven`, a proof under the convention gives `BodyProvenUnderAbi`, and the rest stays
+  `Assumed`. So `BodyProven` appears only where no row applies. The count the body removes
+  also settles the reading of Self of a member whose first parameter is a metaclass
+  (`abi::settle_self`).
 
 `EffectCache::prepare` does the work of the callees before the dataflow asks, since
-`CallEffects::effect` takes no budget. A cache belongs to the image of its first
+`CallEffects::effect` takes no budget. `EffectCache::prepare_handlers` prepares in the same
+way the routine that the stub of each try/finally frame jumps to. The evidence of
+H-EBP-HANDLER is the row of `HandleFinally` applied at that routine (its name, its bytes and
+the marks of Delphi 5); a stub that jumps elsewhere or to an import has none, and the value
+queries refuse a function whose stub a cumulative quota left unprepared. A cache belongs to the image of its first
 preparation, and the evidence of the version with it, so it refuses another image
 (`CfgError::ImageMismatch`). A `CallRef` does not carry its image and the effect is found by
 the RVA of the target, so the cache does not implement `CallEffects` itself. The dataflow
@@ -1581,27 +1597,77 @@ flow keeps, so every function is decoded once, by the hashing pass.
 `dataflow::analyse` computes, for one flow already built, the value of each
 register at the entry of every block, and `Solution::state_before` the
 values before one instruction. No command uses it yet. A value is a constant,
-the entry value of a register plus a delta (for ESP, a frame address), known
-bits, any value that is not a frame address (`Top`), or any value (`TopF`);
-partial writes keep the other bits, every memory load and every register
-outside the general ones gives `TopF`, and an exception handler starts with
-`TopF` everywhere. Each value lists the hypotheses it used, from the
-`CallEffects` of each call (the convention, a proof by the body under the
-convention, or a measure of the RTL), and `Solution::hypotheses` unites them
-over every point. A call that may not return adds none; it marks the points
+the entry value of a register plus a delta (for ESP, a frame address), an
+incoming stack argument plus a delta, some value that one load or one call
+gave (`Origin`, which says whether it may be a frame address), a set of two
+to four of those atoms, known bits, any value that is not a frame address
+(`Top`), or any value (`TopF`). Partial writes keep the other bits. At a loop
+head a set or known bits become `Top`, which bounds the iterations, and a
+frame address joined with any other value becomes `TopF`, so it never loses
+its origin through arithmetic or through use as a base or an index.
+
+The state also follows the stack positions of the flow, the dwords at the
+offsets from the entry ESP that its accesses name (at most 128), found by a
+first fixed point without them and then solved with them, when there are
+any. A store through a frame address replaces the position it covers or
+makes the positions it may reach unknown. A frame address stored where no
+position follows it, given to a callee or left in arguments that the
+positions do not cover makes the frame escape. A callee receives the
+arguments it removes, and one that removes none or an unknown amount, whose
+arguments the convention does not bound, receives every position above ESP.
+The bound `[ESP, ESP+n)` of one that removes `n > 0` bytes holds under the
+hypothesis that `n` is the real count, which the body, a row of the table or
+a decorated name gives (`stack_hypotheses` when not proven). A wrong `n`
+from an incomplete signature leaves a frame address the callee reads above
+it untracked, so the escape stays off and a later store through a pointer
+from memory keeps a position it could change, under the hypotheses of the
+count that the stack pointer after the call carries but not those of the
+positions.
+After an escape a store through an unknown pointer may reach any position
+and a load from memory may give a frame address. Before an escape a store
+through a pointer that is not a frame address keeps the locals, and keeps
+the incoming arguments under `NoAlias`. Positions left below ESP become unknown, and an exception handler
+starts with every register and position `TopF` and the escape on. The finally
+body of a try/finally keeps the frame pointer that its frame saved, under
+`EbpHandler`, when `CallEffects::handler_ebp` gives the evidence of
+H-EBP-HANDLER and the block of the edge holds the `push ebp` of the frame.
+
+Each value lists the hypotheses it used, from the `CallEffects` of each call
+(the convention, a proof by the body under the convention, or a measure of
+the RTL) and `NoAlias`, and `Solution::hypotheses` unites them over every
+point. A value made unknown keeps its hypotheses and takes those of the
+operands that made it so, so every transfer is monotone with the hypotheses
+compared as sets. A call that may not return adds none; it marks the points
 reached only if it returns, whose reach depends on `Returns`. The result is
 `Exact` only for
 a flow that every claim may use (`claim::flow_doubt`), built with exception
 frames and jump tables, without frame orphans or traps, and whose final
 states agree on the stack pointer; a weak flow is `Degraded` with its cause,
 and a quota gives `Incomplete` with no state. The work is charged to the
-session before it runs and is bounded per flow by `64 * instructions + 4096`
-units, and the entry states by `96 * instructions + 4096` bytes, both
-reported as `CfgResource::Dataflow`. `examples/dataflow_probe.rs FILE LABEL
-[SAMPLE]` measures the steps per instruction of every flow and checks the
-fixed point against other visit orders and less precise inputs with
-`dataflow::audit`, whose work is charged to the session like the analysis but
-without the ceilings of the flow. A solution of a degraded flow is a
+session before it runs and is bounded per analysis of a flow, both phases together, by
+`72 * instructions + 4096` units (64 per instruction until the 4B-2, which charged the
+searches, copies and rebuilds of the positions, proportional to their number, and
+recalibrated it), and the entry states, the positions and the
+sets by `96 * instructions + 4096` bytes, both reported as
+`CfgResource::Dataflow`. Each operation pays its weight, and each search, walk, copy or shift
+of the positions pays before it runs a bound on its work that the transfer computes in
+constant time, one unit per key or listed position, as does the copy of the entry state of a
+block. The ranks of the offsets among the keys, a table of one byte per offset that the keys
+span, turn the search of a key into one read. The flow builds them at once for a span of at
+most 1024 offsets and, up to 4096, once the searches made without them cost what building
+them costs, and their bytes count toward the memory ceiling.
+`examples/dataflow_probe.rs FILE LABEL [SAMPLE]`
+measures the steps, the work and the memory per instruction of every flow,
+counts per exact flow the points with an unknown ESP, the accesses through a
+frame address that no position follows, the values that rest on the
+convention and the losses of the abstraction at loop heads
+(`dataflow::Census`), and checks the fixed point against other visit orders
+and less precise inputs with `dataflow::audit`, whose work is charged to the
+session like the analysis but without the ceilings of the flow. With the effects of `abi` it
+also counts the preservation of every call of an exact flow and, for the registers that a row
+of the table measured kept, whether the body proves them kept too, and how many targets with
+an applied row have no facts of their body, a quota among the refusals (`EffectStats`). A solution
+of a degraded flow is a
 diagnostic, and it and its views say so (`Solution::is_exact`,
 `StateView::is_fact`).
 
@@ -1614,10 +1680,14 @@ answer is read only through `ValueAnswer::assert`, which gives the value of a
 evidence. In this version only a `Proven` answer has a value.
 
 - `Proven` comes from an exact flow and an exact dataflow that reached the
-  point. It carries the hypotheses of the value (none for the code alone,
-  `RtlMeasured`, `AbiBodyUnderAbi` or `AbiAssumed` from the calls crossed) and,
-  apart, the reach hypothesis `Returns` when the point is reached only if a
-  call returns.
+  point. Its value is a constant, an entry value, an incoming argument, one of
+  two to four of those or of the values a load or a call gave (`OneOf`),
+  known bits, or `Top` with what is known (not a frame address, the load or
+  the call that gave it). It carries the hypotheses of the value (none for
+  the code alone, `RtlMeasured`, `AbiBodyUnderAbi` or `AbiAssumed` from the
+  calls crossed, `NoAlias`), none for any value (`Top(Any)`), and, apart,
+  the reach hypothesis `Returns` when the point is reached only if a call
+  returns.
 - `Degraded` gives the cause of a weak flow or of a stack conflict, without a
   value.
 - `Incomplete` gives the quota that stopped the flow, the effect of one of its
@@ -1631,8 +1701,11 @@ Per function, the flow comes from the cache of the session, the targets of its
 calls not prepared yet are prepared with the same cache and session (the flow
 is asked again only when they did that), and one decoding of the flow serves
 the program of the dataflow, the placement of the points and the reading of
-the body of the function. The exact solution stays with its flow in the cache,
-so a later query of the function decodes only the blocks of its points. A
+the body of the function, whose registers kept the same program proves with
+the effects of `ConservativeEffects` when the body needs the dataflow. A body
+is kept for its callers only with that proof. The exact solution stays with
+its flow in the cache, so a later query of the function decodes only the
+blocks of its points. A
 quota that refused the effect of one of the calls of a function, before its
 target or while reading its body, makes every answer of the function
 `Incomplete`, since with more budget the call could have another effect. So a

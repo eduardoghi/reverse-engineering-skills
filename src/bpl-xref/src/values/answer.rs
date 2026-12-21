@@ -1,7 +1,8 @@
 //! What a value query answers, and the one policy that reads it.
 
+use crate::Va;
 use crate::claim::Weakness;
-use crate::dataflow::{DegradeCause, Gpr, HypothesisSet, Kind};
+use crate::dataflow::{self, DegradeCause, Gpr, HypothesisSet, Kind, OriginKind};
 use crate::locate::Exhaustion;
 
 /// A value of a register.
@@ -15,12 +16,57 @@ pub enum Value {
         reg: Gpr,
         delta: i32,
     },
+    /// The dword at `offset` bytes above the entry stack pointer, as the
+    /// function received it, plus `delta`. Offset 0 is the return address,
+    /// the arguments on the stack follow.
+    Arg {
+        offset: i32,
+        delta: i32,
+    },
+    /// One of two to four values.
+    OneOf(Atoms),
     /// The bits of `mask` are those of `value`, the others are unknown.
     Bits {
         mask: u32,
         value: u32,
     },
     Top(TopCause),
+}
+
+/// One value of [`Value::OneOf`]. None is an address of the frame.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum Atom {
+    Const(u32),
+    Entry {
+        reg: Gpr,
+        delta: i32,
+    },
+    Arg {
+        offset: i32,
+        delta: i32,
+    },
+    /// Some value that the instruction at `site` loaded.
+    Load {
+        site: Va,
+    },
+    /// Some value that the call at `site` gave.
+    CallResult {
+        site: Va,
+    },
+}
+
+/// Two to four atoms, in a fixed order.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct Atoms {
+    atoms: [Atom; dataflow::SET_ATOMS],
+    len: u8,
+}
+
+impl Atoms {
+    pub fn as_slice(&self) -> &[Atom] {
+        &self.atoms[..usize::from(self.len)]
+    }
 }
 
 /// What the analysis knows of a value it cannot name.
@@ -31,15 +77,70 @@ pub enum TopCause {
     NotFrame,
     /// Any value.
     Any,
+    /// Some value that the instruction at `site` loaded from memory that no
+    /// stack position holds. `frame` when it may be an address of the
+    /// frame, because one escaped before the load.
+    Load { site: Va, frame: bool },
+    /// Some value that the call at `site` left in the register, a result or
+    /// a destroyed one. `frame` when it may be an address of the frame,
+    /// because the callee received one.
+    CallResult { site: Va, frame: bool },
 }
 
 impl Value {
     /// The value of a reached point, `None` for the bottom of the domain.
-    pub(crate) fn of(kind: Kind) -> Option<Value> {
+    /// `atoms` are those of a set, and `base` the image base of the sites.
+    pub(crate) fn of(kind: Kind, atoms: &[dataflow::Value], base: u64) -> Option<Value> {
+        let site = |rva: u32| Va(base + u64::from(rva));
         Some(match kind {
             Kind::Bot => return None,
             Kind::Const(value) => Value::Const(value),
             Kind::Entry { reg, delta } => Value::Entry { reg, delta },
+            Kind::Arg { offset, delta } => Value::Arg { offset, delta },
+            Kind::Origin {
+                site: rva,
+                kind,
+                frame,
+            } => Value::Top(match kind {
+                OriginKind::Load => TopCause::Load {
+                    site: site(rva),
+                    frame,
+                },
+                OriginKind::CallResult => TopCause::CallResult {
+                    site: site(rva),
+                    frame,
+                },
+            }),
+            Kind::Set(_) => {
+                let mut out = [Atom::Const(0); dataflow::SET_ATOMS];
+                let mut len = 0;
+                for (slot, atom) in out.iter_mut().zip(atoms) {
+                    *slot = match atom.kind() {
+                        Kind::Const(value) => Atom::Const(value),
+                        Kind::Entry { reg, delta } => Atom::Entry { reg, delta },
+                        Kind::Arg { offset, delta } => Atom::Arg { offset, delta },
+                        Kind::Origin {
+                            site: rva,
+                            kind: OriginKind::Load,
+                            ..
+                        } => Atom::Load { site: site(rva) },
+                        Kind::Origin {
+                            site: rva,
+                            kind: OriginKind::CallResult,
+                            ..
+                        } => Atom::CallResult { site: site(rva) },
+                        _ => return Some(Value::Top(TopCause::NotFrame)),
+                    };
+                    len += 1;
+                }
+                if len < 2 {
+                    return Some(Value::Top(TopCause::NotFrame));
+                }
+                Value::OneOf(Atoms {
+                    atoms: out,
+                    len: len as u8,
+                })
+            }
             Kind::Bits { mask, value } => Value::Bits { mask, value },
             Kind::Top => Value::Top(TopCause::NotFrame),
             Kind::TopF => Value::Top(TopCause::Any),
@@ -96,7 +197,13 @@ pub struct ValueAnswer {
 }
 
 impl ValueAnswer {
+    /// A value of the analysis under `hypotheses`. Any value (`Top(Any)`)
+    /// rests on none, whatever the dataflow forgot to reach it.
     pub(crate) fn proven(value: Value, hypotheses: HypothesisSet, reach: HypothesisSet) -> Self {
+        let hypotheses = match value {
+            Value::Top(TopCause::Any) => HypothesisSet::EMPTY,
+            _ => hypotheses,
+        };
         Self {
             value: Some(value),
             evidence: Evidence::Proven { hypotheses, reach },

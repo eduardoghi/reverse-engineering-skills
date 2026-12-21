@@ -10,7 +10,7 @@
 
 use super::domain::{EBP, EBX, EDI, ESI, ESP, Gpr};
 use super::hypotheses::{Hypothesis, HypothesisSet};
-use crate::cfg::CallRef;
+use crate::cfg::{CallRef, ExceptionFrame, Flow};
 use crate::x86::GprMask;
 
 /// Why a register keeps its value across a call.
@@ -68,8 +68,8 @@ pub struct CallSummary {
     /// Registers whose value is undefined after the call, the results
     /// included.
     pub clobbers: GprMask,
-    /// Registers that hold a result. The 4B-1 domain has no origin atom, so
-    /// they are destroyed like the clobbers, with `TopF`.
+    /// Registers that hold a result, `Origin(site, CallResult)` after the
+    /// call. They are destroyed like the clobbers.
     pub result: GprMask,
     /// EBX, ESI, EDI and EBP with the evidence of their preservation.
     pub preserved: [(Gpr, Preservation); 4],
@@ -86,6 +86,13 @@ pub struct CallSummary {
 /// Effects of the calls of a flow, asked once per call site.
 pub trait CallEffects {
     fn effect(&self, site: &CallRef) -> CallSummary;
+
+    /// Whether the RTL routine of the stub of `frame`, a try/finally frame
+    /// of `flow`, has the evidence of H-EBP-HANDLER, so its handler receives
+    /// the frame pointer that the frame saved. None by default.
+    fn handler_ebp(&self, _flow: &Flow, _frame: &ExceptionFrame) -> bool {
+        false
+    }
 }
 
 /// The default of the ABI without any measurement. EAX, ECX and EDX are
