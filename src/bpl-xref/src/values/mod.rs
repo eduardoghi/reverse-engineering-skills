@@ -732,10 +732,12 @@ impl<'p, 'a> Presenter<'p, 'a> {
     }
 }
 
-/// Work of classifying one number by `image`. One unit for its RVA and one
-/// for the kind, two searches of the import slots and a look at the slots
-/// next to the one found, a search of the addresses of the exports and one
-/// look at the first, and a search of the sections.
+/// Work of classifying one number by `image`, two searches of the import
+/// slots, one of the addresses of the exports and one of the sections, each
+/// paid one unit above its comparisons, and four units more. Those eight
+/// units cover the six looks besides the comparisons, at its RVA, at the
+/// slots on each side of the one found and at that one, at the first export
+/// of the address and at the size of the section.
 pub(crate) fn symbol_work(
     image: &PeView<'_>,
     imports: &ImportTable<'_>,
