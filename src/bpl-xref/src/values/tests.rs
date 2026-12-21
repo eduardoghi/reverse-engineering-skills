@@ -1085,3 +1085,30 @@ fn a_position_of_the_frame_rests_on_the_hypotheses_of_ebp() {
     );
     assert!(found_at(Location::Stack(0), Some(Read::Absent), &registers, &sets).is_err());
 }
+
+/// The classification of a number pays at least for the comparisons and
+/// looks it makes. A search of `n` records compares at most `bits(n)` times.
+/// Its RVA is one look, the import slots two searches, the slots on each
+/// side and the one found three looks, the addresses of the exports one
+/// search and a look at the first, the sections one search and a look at
+/// the size of the one found.
+#[test]
+fn the_classification_of_a_number_pays_for_each_search() {
+    let mut pe = Pe::new();
+    for (at, name) in [(CALLER, "@Unit@Caller$qqrv"), (LEAF, "@Unit@Leaf$qqrv")] {
+        pe.export(name, at);
+    }
+    pe.code(CALLER, &[0xc3]).code(LEAF, &[0xc3]);
+    pe.import = Some(("Sleep".to_owned(), locate_images::DATA_RVA + 0x900));
+    let data = pe.build();
+    let mut parent = Budget::default();
+    let indexed = indexed(&data, &mut parent);
+    let bits = |len: usize| u64::from(usize::BITS - len.leading_zeros());
+    let imports = indexed.imports.slot_records();
+    let exports = indexed.exports.address_records();
+    let sections = indexed.view.sections().len();
+    assert!(imports > 0 && exports > 1 && sections > 1);
+    let made = 2 * bits(imports) + bits(exports) + bits(sections) + 1 + 3 + 1 + 1;
+    let paid = symbol_work(&indexed.view, &indexed.imports, &indexed.exports);
+    assert!(paid >= made, "{paid} < {made}");
+}
