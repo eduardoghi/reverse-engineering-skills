@@ -49,8 +49,9 @@
 //!
 //! The work of the analysis (transfer steps, join comparisons, ordering and
 //! checks) of both phases is charged before it is done, to the session work
-//! of the CFG budget and to one ceiling of the flow, `64 * instructions +
-//! 4096` units ([`work_ceiling`]). The entry states, the final stack
+//! of the CFG budget and to one ceiling of the flow, `72 * instructions +
+//! 4096` units ([`work_ceiling`], 64 per instruction until the 4B-2 charged the
+//! walks over the stack positions). The entry states, the final stack
 //! pointers, the positions and the sets must fit `96 * instructions + 4096`
 //! bytes ([`memory_ceiling`]), and every temporary
 //! byte is reserved before it is allocated. Either ceiling gives
@@ -100,8 +101,13 @@ pub(crate) fn replayed() -> u64 {
 use solve::{Block, Meter, Succ};
 use transfer::{Cx, NO_SUMMARY, Op, Src, View};
 
-/// Work units of the flow ceiling per instruction, and once per flow.
-pub const WORK_PER_INSTRUCTION: u64 = 64;
+/// Work units of the flow ceiling per instruction, and once per flow. The 4B-1 set 64 per
+/// instruction for steps of constant cost. The 4B-2 made the steps on the stack positions
+/// pay each search, copy, shift and rebuild of the list, proportional to the positions, and
+/// recalibrated it to 72, the least of the measured values under which at most 0.1% of the
+/// flows that would be exact pass the ceilings. It bounds one flow only, and every unit is
+/// still charged to the session before it runs.
+pub const WORK_PER_INSTRUCTION: u64 = 72;
 pub const WORK_PER_FLOW: u64 = 4096;
 /// State bytes of the flow ceiling per instruction, and once per flow.
 pub const STATE_BYTES_PER_INSTRUCTION: u64 = 96;

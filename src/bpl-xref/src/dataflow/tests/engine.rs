@@ -598,11 +598,30 @@ fn every_allocation_is_charged_before_it_happens() {
     }
 }
 
+/// The ceilings of a flow grow by their weight per instruction from their constant and stay
+/// at the largest value for counts whose product would overflow.
+#[test]
+fn the_ceilings_of_a_flow_saturate() {
+    assert_eq!(WORK_PER_INSTRUCTION, 72);
+    assert_eq!(work_ceiling(0), WORK_PER_FLOW);
+    assert_eq!(work_ceiling(1), 72 + 4096);
+    assert_eq!(work_ceiling(1000), 72 * 1000 + 4096);
+    assert_eq!(memory_ceiling(1000), 96 * 1000 + 4096);
+    let last = (u64::MAX - WORK_PER_FLOW) / WORK_PER_INSTRUCTION;
+    assert_eq!(
+        work_ceiling(last),
+        last * WORK_PER_INSTRUCTION + WORK_PER_FLOW
+    );
+    for count in [last + 1, u64::MAX / WORK_PER_INSTRUCTION + 1, u64::MAX] {
+        assert_eq!(work_ceiling(count), u64::MAX);
+        assert_eq!(memory_ceiling(count), u64::MAX);
+    }
+}
+
 #[test]
 fn the_ceilings_of_the_flow_stop_the_analysis() {
-    // Three nested loops over 600 instructions visit the inner one about
-    // four times per phase, above 64 units per instruction. Two nested
-    // loops stay below.
+    // Four nested loops over 600 instructions visit the inner one often
+    // enough to pass 72 units per instruction. Two nested loops stay below.
     with_flow(
         &nested_loops(2, 600),
         options(true, true),
@@ -613,7 +632,7 @@ fn the_ceilings_of_the_flow_stop_the_analysis() {
         },
     );
     with_flow(
-        &nested_loops(3, 600),
+        &nested_loops(4, 600),
         options(true, true),
         large(),
         |setup, flow, budget| {

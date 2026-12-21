@@ -1645,7 +1645,9 @@ frames and jump tables, without frame orphans or traps, and whose final
 states agree on the stack pointer; a weak flow is `Degraded` with its cause,
 and a quota gives `Incomplete` with no state. The work is charged to the
 session before it runs and is bounded per analysis of a flow, both phases together, by
-`64 * instructions + 4096` units, and the entry states, the positions and the
+`72 * instructions + 4096` units (64 per instruction until the 4B-2, which charged the
+searches, copies and rebuilds of the positions, proportional to their number, and
+recalibrated it), and the entry states, the positions and the
 sets by `96 * instructions + 4096` bytes, both reported as
 `CfgResource::Dataflow`. Each operation pays its weight, and each search, walk, copy or shift
 of the positions pays before it runs a bound on its work that the transfer computes in
