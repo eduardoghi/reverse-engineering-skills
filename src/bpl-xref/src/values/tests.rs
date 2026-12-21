@@ -469,3 +469,619 @@ fn any_value_lists_no_hypothesis() {
         );
     }
 }
+
+/// An image for the presentation that counts what it is asked. Numbers from
+/// 0x1000 on are addresses of four ranges, and every call but the one at
+/// `NO_RESULT` has EAX for its result.
+#[derive(Default)]
+struct Counted {
+    symbols: std::cell::Cell<u64>,
+    results: std::cell::Cell<u64>,
+}
+
+const NO_RESULT: u32 = 0x1666;
+
+impl Resolve for Counted {
+    fn base(&self) -> u64 {
+        BASE
+    }
+
+    fn atom_work(&self) -> u64 {
+        2
+    }
+
+    fn symbol(&self, value: u32) -> Option<Symbol> {
+        self.symbols.set(self.symbols.get() + 1);
+        let kind = match value >> 12 {
+            1 => SymbolKind::Code,
+            2 => SymbolKind::Data,
+            3 => SymbolKind::Import,
+            4 => SymbolKind::Export,
+            _ => return None,
+        };
+        Some(Symbol {
+            va: Va(u64::from(value)),
+            kind,
+        })
+    }
+
+    fn result(&self, site: u32) -> Option<Gpr> {
+        self.results.set(self.results.get() + 1);
+        (site != NO_RESULT).then_some(EAX)
+    }
+}
+
+fn shown(value: crate::dataflow::Value, ebp: crate::dataflow::Value) -> Value {
+    let atoms = crate::dataflow::with_test_sets(|sets| points::atoms_of(value, sets));
+    let count = atoms.iter().take_while(|atom| !atom.is_bot()).count();
+    present(
+        value,
+        &atoms[..count],
+        ebp,
+        HypothesisSet::EMPTY,
+        &Counted::default(),
+    )
+    .unwrap()
+    .0
+}
+
+/// A number is an address only where the image classifies it, an address of
+/// the frame takes the coordinate of EBP only under the hypotheses the
+/// answer lists, and a load or a call names its site only when its value is
+/// no frame address and the call has one result register.
+#[test]
+fn the_presentation_names_what_the_image_classifies_and_keeps_provenance_apart() {
+    use crate::dataflow::{Hypothesis, Kind, OriginKind, Value as Flow};
+    let none = HypothesisSet::EMPTY;
+    let assumed = HypothesisSet::of(Hypothesis::AbiAssumed);
+    let frame = Flow::entry(ESP, -4);
+    let not_frame = Flow::constant(7);
+    for (number, kind) in [
+        (0x1010, Some(SymbolKind::Code)),
+        (0x2010, Some(SymbolKind::Data)),
+        (0x3010, Some(SymbolKind::Import)),
+        (0x4010, Some(SymbolKind::Export)),
+        (0x5010, None),
+        (7, None),
+    ] {
+        let expected = match kind {
+            Some(kind) => Value::Symbol(Symbol {
+                va: Va(number.into()),
+                kind,
+            }),
+            None => Value::Const(number),
+        };
+        assert_eq!(shown(Flow::constant(number), frame), expected);
+    }
+    // the frame coordinate
+    let esp = |delta, hypotheses| Flow::new(Kind::Entry { reg: ESP, delta }, hypotheses);
+    assert_eq!(
+        shown(esp(-12, none), frame),
+        Value::FrameAddr {
+            frame: -8,
+            entry: -12
+        }
+    );
+    assert_eq!(
+        shown(esp(-12, assumed), esp(-4, assumed)),
+        Value::FrameAddr {
+            frame: -8,
+            entry: -12
+        }
+    );
+    // EBP under a hypothesis that the value does not list
+    assert_eq!(
+        shown(esp(-12, none), esp(-4, assumed)),
+        Value::Entry {
+            reg: ESP,
+            delta: -12
+        }
+    );
+    assert_eq!(
+        shown(esp(-12, none), not_frame),
+        Value::Entry {
+            reg: ESP,
+            delta: -12
+        }
+    );
+    // provenance
+    let origin = |site, kind, frame| Flow::new(Kind::Origin { site, kind, frame }, none);
+    let at = |site: u32| va(site);
+    assert_eq!(
+        shown(origin(0x1100, OriginKind::Load, false), frame),
+        Value::LoadOf { site: at(0x1100) }
+    );
+    assert_eq!(
+        shown(origin(0x1100, OriginKind::Load, true), frame),
+        Value::Top(TopCause::Load {
+            site: at(0x1100),
+            frame: true
+        })
+    );
+    assert_eq!(
+        shown(origin(0x1105, OriginKind::CallResult, false), frame),
+        Value::CallResult {
+            site: at(0x1105),
+            reg: EAX
+        }
+    );
+    assert_eq!(
+        shown(origin(0x1105, OriginKind::CallResult, true), frame),
+        Value::Top(TopCause::CallResult {
+            site: at(0x1105),
+            frame: true
+        })
+    );
+    assert_eq!(
+        shown(origin(NO_RESULT, OriginKind::CallResult, false), frame),
+        Value::Top(TopCause::CallResult {
+            site: at(NO_RESULT),
+            frame: false
+        })
+    );
+    // sets, with every atom shown or none
+    let set = |atoms: &[Flow]| {
+        atoms
+            .iter()
+            .copied()
+            .reduce(|one, two| one.join(two))
+            .unwrap()
+    };
+    let shown_set = shown(
+        set(&[
+            Flow::constant(0x1010),
+            Flow::constant(3),
+            origin(0x1100, OriginKind::Load, false),
+        ]),
+        frame,
+    );
+    let Value::Set(atoms) = shown_set else {
+        panic!("{shown_set:?}")
+    };
+    assert_eq!(atoms.as_slice().len(), 3);
+    assert!(atoms.as_slice().contains(&Atom::Symbol(Symbol {
+        va: Va(0x1010),
+        kind: SymbolKind::Code
+    })));
+    assert!(atoms.as_slice().contains(&Atom::Const(3)));
+    assert!(
+        atoms
+            .as_slice()
+            .contains(&Atom::LoadOf { site: at(0x1100) })
+    );
+    assert_eq!(
+        shown(
+            set(&[
+                Flow::constant(3),
+                origin(NO_RESULT, OriginKind::CallResult, false)
+            ]),
+            frame
+        ),
+        Value::Top(TopCause::NotFrame)
+    );
+    // more than four values are no set
+    let five = set(&[1, 2, 3, 4, 5].map(Flow::constant));
+    assert!(!matches!(shown(five, frame), Value::Set(_)), "{five:?}");
+    // the bottom of the domain has no answer
+    assert_eq!(
+        present(Flow::BOT, &[], frame, none, &Counted::default()),
+        None
+    );
+}
+
+/// The presentation keeps every hypothesis of the value and those it is
+/// given, names an address of the frame in the coordinate of EBP only when
+/// the answer lists the hypotheses of EBP, means what the value means, and
+/// asks the image at most once per atom for a number and once for a call,
+/// the work it is paid for.
+#[test]
+fn the_presentation_keeps_every_hypothesis_and_is_paid_for_what_it_asks() {
+    use crate::dataflow::{Kind, OriginKind, Value as Flow, sample, xorshift};
+    let mut random = 0x4c2_0b5e_u64;
+    let (mut frames, mut sets, mut entries) = (0, 0, 0);
+    for _ in 0..20_000 {
+        let mut value = sample::value(&mut random);
+        if xorshift(&mut random).is_multiple_of(4) {
+            for _ in 0..1 + xorshift(&mut random) % 4 {
+                value = value.join(sample::value(&mut random));
+            }
+        }
+        if xorshift(&mut random).is_multiple_of(4) {
+            value = Flow::new(
+                Kind::Entry {
+                    reg: ESP,
+                    delta: (xorshift(&mut random) % 32) as i32 * 4 - 64,
+                },
+                value.hypotheses(),
+            );
+        }
+        let ebp = match xorshift(&mut random) % 3 {
+            0 => sample::value(&mut random),
+            _ => Flow::new(
+                Kind::Entry {
+                    reg: ESP,
+                    delta: -4 * (xorshift(&mut random) % 4) as i32,
+                },
+                HypothesisSet::from_bits((xorshift(&mut random) >> 9) as u8 & 0x3f),
+            ),
+        };
+        let extra = HypothesisSet::from_bits((xorshift(&mut random) >> 3) as u8 & 0x3f);
+        let atoms = crate::dataflow::with_test_sets(|sets| points::atoms_of(value, sets));
+        let count = atoms.iter().take_while(|atom| !atom.is_bot()).count();
+        let counted = Counted::default();
+        let Some((public, hypotheses)) = present(value, &atoms[..count], ebp, extra, &counted)
+        else {
+            assert!(value.is_bot());
+            continue;
+        };
+        // the work it is paid for
+        let asked = counted.symbols.get().max(counted.results.get());
+        assert!(asked <= count.max(1) as u64, "{value:?} {asked}");
+        assert!(asked * counted.atom_work() < present_work(count, &counted));
+        // no hypothesis vanishes
+        assert_eq!(hypotheses, value.hypotheses().union(extra), "{value:?}");
+        let answer = ValueAnswer::proven(public, hypotheses, HypothesisSet::EMPTY);
+        let Evidence::Proven {
+            hypotheses: kept, ..
+        } = answer.evidence()
+        else {
+            unreachable!()
+        };
+        if public != Value::Top(TopCause::Any) {
+            assert_eq!(kept, hypotheses);
+        }
+        // the meaning
+        let rva = |site: Va| (site.0 - BASE) as u32;
+        let kind = value.kind();
+        match public {
+            Value::FrameAddr { frame, entry } => {
+                frames += 1;
+                let Kind::Entry { reg: ESP, delta } = ebp.kind() else {
+                    panic!("{ebp:?}")
+                };
+                assert!(ebp.hypotheses().is_subset(hypotheses));
+                assert_eq!(
+                    kind,
+                    Kind::Entry {
+                        reg: ESP,
+                        delta: entry
+                    }
+                );
+                assert_eq!(frame, entry.wrapping_sub(delta));
+            }
+            Value::Entry { reg, delta } => {
+                entries += u32::from(reg == ESP);
+                if let (true, Kind::Entry { reg: ESP, .. }) = (reg == ESP, ebp.kind()) {
+                    assert!(!ebp.hypotheses().is_subset(hypotheses));
+                }
+                assert_eq!(kind, Kind::Entry { reg, delta });
+            }
+            Value::Const(c) => assert_eq!(kind, Kind::Const(c)),
+            Value::Symbol(symbol) => assert_eq!(kind, Kind::Const(symbol.va.0 as u32)),
+            Value::Arg { offset, delta } => assert_eq!(kind, Kind::Arg { offset, delta }),
+            Value::Bits { mask, value } => assert_eq!(kind, Kind::Bits { mask, value }),
+            Value::LoadOf { site } => assert_eq!(
+                kind,
+                Kind::Origin {
+                    site: rva(site),
+                    kind: OriginKind::Load,
+                    frame: false
+                }
+            ),
+            Value::CallResult { site, .. } => assert_eq!(
+                kind,
+                Kind::Origin {
+                    site: rva(site),
+                    kind: OriginKind::CallResult,
+                    frame: false
+                }
+            ),
+            Value::Set(shown) => {
+                sets += 1;
+                assert!(matches!(kind, Kind::Set(_)));
+                assert_eq!(shown.as_slice().len(), count);
+            }
+            Value::Top(TopCause::Load { site, frame }) => assert_eq!(
+                kind,
+                Kind::Origin {
+                    site: rva(site),
+                    kind: OriginKind::Load,
+                    frame
+                }
+            ),
+            Value::Top(TopCause::CallResult { site, frame }) => assert_eq!(
+                kind,
+                Kind::Origin {
+                    site: rva(site),
+                    kind: OriginKind::CallResult,
+                    frame
+                }
+            ),
+            Value::Top(TopCause::NotFrame) => {
+                assert!(matches!(kind, Kind::Top | Kind::Set(_)), "{kind:?}")
+            }
+            Value::Top(TopCause::Any) => assert_eq!(kind, Kind::TopF),
+        }
+    }
+    assert!(
+        frames > 0 && sets > 0 && entries > 0,
+        "{frames} {sets} {entries}"
+    );
+}
+
+fn at(function: u32, point: Point, location: Location) -> ValueQuery {
+    ValueQuery {
+        function: va(function),
+        point,
+        location,
+    }
+}
+
+/// The list of the positions that the queries read is paid, a unit per
+/// query, per point and one more, before it is built, and a quota leaves it
+/// empty. Queries without positions pay nothing.
+#[test]
+fn the_list_of_the_positions_is_paid_before_it_is_built() {
+    let mut queries = vec![
+        at(CALLER, Point::Before(va(0x1100)), Location::Reg(EAX)),
+        at(CALLER, Point::Before(va(0x1100)), Location::Stack(0)),
+        at(CALLER, Point::After(va(0x1100)), Location::Stack(-4)),
+        at(CALLER, Point::After(va(0x1101)), Location::Reg(ESP)),
+        at(CALLER, Point::Before(va(0x110b)), Location::Frame(4)),
+        at(CALLER, Point::AfterCall(va(0x110b)), Location::Stack(4)),
+    ];
+    queries.sort();
+    let mut vas: Vec<Va> = queries.iter().map(|query| query.point.va()).collect();
+    vas.dedup();
+    let positions = 4;
+    let paid = want_work(queries.len(), vas.len());
+    for limit in [None, Some(paid - 1)] {
+        let mut parent = Budget::default();
+        let limits = match limit {
+            None => large(),
+            Some(work) => CfgLimits {
+                session_work: work,
+                ..large()
+            },
+        };
+        let mut cfg = CfgBudget::new(&mut parent, limits);
+        let mut buffers = Buffers {
+            vas: vas.clone(),
+            ..Buffers::default()
+        };
+        let memory = cfg.parent_mut().remaining_memory();
+        let wanted = want(&mut cfg, &queries, &mut buffers, positions);
+        if limit.is_some() {
+            assert!(wanted.is_err());
+            assert!(buffers.wanted.is_empty() && buffers.first.is_empty());
+            continue;
+        }
+        wanted.unwrap();
+        assert_eq!(cfg.session_work(), paid);
+        assert_eq!(buffers.first, [0, 2, 2, 4]);
+        assert_eq!(
+            buffers.wanted,
+            [
+                points::Wanted {
+                    after: false,
+                    position: Position::Stack(0)
+                },
+                points::Wanted {
+                    after: true,
+                    position: Position::Stack(-4)
+                },
+                points::Wanted {
+                    after: false,
+                    position: Position::Frame(4)
+                },
+                points::Wanted {
+                    after: true,
+                    position: Position::Stack(4)
+                },
+            ]
+        );
+        assert_eq!(buffers.reads, [Read::Absent; 4]);
+        // the buffers grow with a charge of the parent
+        let charged = memory - cfg.parent_mut().remaining_memory();
+        let bytes = |capacity: usize, size: usize| (capacity * size) as u64;
+        assert!(
+            charged
+                >= bytes(buffers.wanted.capacity(), size_of::<points::Wanted>())
+                    + bytes(buffers.reads.capacity(), size_of::<Read>())
+                    + bytes(buffers.first.capacity(), size_of::<u32>()),
+            "{charged}"
+        );
+        // no positions, no list and no work
+        let before = cfg.session_work();
+        let registers: Vec<ValueQuery> = queries
+            .iter()
+            .copied()
+            .filter(|query| matches!(query.location, Location::Reg(_)))
+            .collect();
+        want(&mut cfg, &registers, &mut buffers, 0).unwrap();
+        assert_eq!(cfg.session_work(), before);
+        assert!(buffers.wanted.is_empty());
+    }
+}
+
+/// Each answer pays, before it is formed, one unit and per atom the
+/// classification of a number by the image and the search of the result
+/// register of a call, and a part of a register the bits of a set. A quota
+/// there refuses the whole function, which the next query of it repeats.
+#[test]
+fn each_answer_pays_its_presentation_before_it_is_formed() {
+    let data = image(false);
+    let mut queries = vec![
+        at(CALLER, Point::Before(va(0x1100)), Location::Reg(EAX)),
+        at(CALLER, Point::Before(va(0x1100)), Location::Stack(0)),
+        at(CALLER, Point::After(va(0x1100)), Location::Stack(-4)),
+        at(
+            CALLER,
+            Point::After(va(0x1101)),
+            Location::SubReg {
+                reg: EAX,
+                width: Width::Byte,
+                high: false,
+            },
+        ),
+        at(CALLER, Point::AfterCall(va(0x1106)), Location::Reg(EAX)),
+        at(CALLER, Point::AfterCall(va(0x1101)), Location::Reg(EAX)),
+        at(CALLER, Point::Before(va(0x110b)), Location::Frame(0)),
+        at(CALLER, Point::Before(va(0x110b)), Location::Stack(-4)),
+    ];
+    queries.sort();
+    let mut parent = Budget::default();
+    let indexed = indexed(&data, &mut parent);
+    let mut cache = FlowCache::new();
+    let mut cfg = CfgBudget::new(&mut parent, large());
+    let calls = lease(&indexed, &mut cfg, CALLER).calls.len();
+    let atom = symbol_work(&indexed.view, &indexed.imports, &indexed.exports) + 1 + searched(calls);
+    let mut session = ValueSession::new();
+    let before = cfg.session_work();
+    let answers = ask(&mut session, &indexed, &mut cache, &mut cfg, &queries);
+    let total = cfg.session_work() - before;
+    let mut expected = 0;
+    let mut proven = 0;
+    for (query, answer) in queries.iter().zip(&answers) {
+        let Some(value) = answer.assert() else {
+            continue;
+        };
+        proven += 1;
+        let atoms = match value {
+            Value::Set(atoms) => atoms.as_slice().len() as u64,
+            _ => 1,
+        };
+        let part = matches!(query.location, Location::SubReg { .. });
+        expected += 1 + atoms * atom + if part { PART_WORK } else { 0 };
+    }
+    assert_eq!(proven, 6, "{answers:?}");
+    assert_eq!(session.stats.answer_work, expected, "{answers:?}");
+    let find = |location, point| {
+        answers[queries
+            .iter()
+            .position(|query| query.location == location && query.point == point)
+            .unwrap()]
+    };
+    assert_eq!(
+        find(Location::Frame(0), Point::Before(va(0x110b))).evidence(),
+        Evidence::NotAnalyzed(NotAnalyzed::NoFrame)
+    );
+    assert_eq!(
+        find(Location::Reg(EAX), Point::AfterCall(va(0x1101))).evidence(),
+        Evidence::NotAnalyzed(NotAnalyzed::NotCall)
+    );
+    assert_eq!(
+        find(Location::Stack(-4), Point::After(va(0x1100))).assert(),
+        Some(&Value::Entry { reg: EBX, delta: 0 })
+    );
+    // no instruction reads the return address, so it is no key of the flow
+    assert_eq!(
+        find(Location::Stack(0), Point::Before(va(0x1100))).assert(),
+        Some(&Value::Top(TopCause::Any))
+    );
+
+    // a session that lacks the work of the last answer
+    let mut parent = Budget::default();
+    let indexed = self::indexed(&data, &mut parent);
+    let mut cache = FlowCache::new();
+    let limits = CfgLimits {
+        session_work: total - 1,
+        ..large()
+    };
+    let mut cfg = CfgBudget::new(&mut parent, limits);
+    let mut session = ValueSession::new();
+    let mut out = Vec::new();
+    let mut buffers = Buffers::default();
+    let refused = answer_function(
+        &mut session,
+        &tables(&indexed),
+        &mut cache,
+        &mut cfg,
+        &queries,
+        &mut buffers,
+        &mut out,
+        false,
+    )
+    .unwrap();
+    let stop = Exhaustion::Cfg(crate::cfg::CfgResource::SessionWork);
+    assert_eq!(refused, Some(stop));
+    assert_eq!(session.stats.refused_answers, 1);
+    assert_eq!(out.len(), queries.len());
+    for (query, answer) in queries.iter().zip(&out) {
+        assert_eq!(answer, &without(query, Evidence::Incomplete(stop)));
+    }
+    // asked again, the function is refused with the same quota
+    let mut again = Vec::new();
+    answer_function(
+        &mut session,
+        &tables(&indexed),
+        &mut cache,
+        &mut cfg,
+        &queries[..1],
+        &mut buffers,
+        &mut again,
+        false,
+    )
+    .unwrap();
+    assert_eq!(again, [ValueAnswer::without(Evidence::Incomplete(stop))]);
+    assert_eq!(cfg.temp_bytes(), 0);
+    assert!(cfg.accounting_consistent());
+}
+
+/// A position of the frame adds the hypotheses of EBP to those of its value,
+/// a stack position and a register add none, and a part of a register reads
+/// its bits with the hypotheses of the register.
+#[test]
+fn a_position_of_the_frame_rests_on_the_hypotheses_of_ebp() {
+    use crate::dataflow::{EBP, Hypothesis, Kind, State, Value as Flow};
+    let handler = HypothesisSet::of(Hypothesis::EbpHandler);
+    let assumed = HypothesisSet::of(Hypothesis::AbiAssumed);
+    let mut state = State::entry();
+    state.regs[usize::from(EBP)] = Flow::new(
+        Kind::Entry {
+            reg: ESP,
+            delta: -4,
+        },
+        handler,
+    );
+    state.regs[usize::from(EAX)] = Flow::new(Kind::Const(0x1234), assumed);
+    let registers = crate::dataflow::with_test_sets(|sets| points::Registers::of(&state, sets));
+    let seven = Flow::constant(7);
+    let slot = Some(Read::Slot {
+        value: seven,
+        atoms: [Flow::BOT; crate::dataflow::SET_ATOMS],
+    });
+    let sets = crate::dataflow::Sets::default();
+    let found = |location, read| found_at(location, read, &registers, &sets).unwrap();
+    let frame = found(Location::Frame(-4), slot).unwrap();
+    assert_eq!(
+        (frame.value, frame.extra, frame.part),
+        (seven, handler, false)
+    );
+    let stack = found(Location::Stack(-8), slot).unwrap();
+    assert_eq!((stack.value, stack.extra), (seven, HypothesisSet::EMPTY));
+    assert_eq!(found(Location::Frame(-4), Some(Read::NoFrame)), None);
+    let register = found(Location::Reg(EAX), None).unwrap();
+    assert_eq!(
+        (register.value, register.extra, register.part),
+        (state.regs[0], HypothesisSet::EMPTY, false)
+    );
+    let high = Location::SubReg {
+        reg: EAX,
+        width: Width::Byte,
+        high: true,
+    };
+    let part = found(high, None).unwrap();
+    assert_eq!(part.value, Flow::new(Kind::Const(0x12), assumed));
+    assert!(part.part);
+    let word = Location::SubReg {
+        reg: EAX,
+        width: Width::Word,
+        high: false,
+    };
+    assert_eq!(
+        found(word, None).unwrap().value,
+        Flow::new(Kind::Const(0x1234), assumed)
+    );
+    assert!(found_at(Location::Stack(0), Some(Read::Absent), &registers, &sets).is_err());
+}
