@@ -80,6 +80,25 @@ fn shifting_loop(count: u32) -> Vec<u8> {
     text(&[(0x1000, &code)])
 }
 
+/// Writes [`MAX_KEYS`] stack positions, one per dword below and above the entry stack
+/// pointer, so the list holds every key, then makes the frame escape and writes through an
+/// unknown pointer, which rewrites every position, and writes some positions again.
+fn every_position() -> Vec<u8> {
+    let mut code = vec![0x40]; // inc eax
+    for index in 0..MAX_KEYS as i32 {
+        code.extend_from_slice(&[0x89, 0x84, 0x24]); // mov [esp+disp32], eax
+        code.extend_from_slice(&(4 * (index - 64)).to_le_bytes());
+    }
+    code.extend_from_slice(&[0x89, 0x23]); // mov [ebx], esp
+    code.extend_from_slice(&[0x89, 0x03]); // mov [ebx], eax
+    for index in (0..MAX_KEYS as i32).step_by(3) {
+        code.extend_from_slice(&[0x89, 0x8c, 0x24]); // mov [esp+disp32], ecx
+        code.extend_from_slice(&(4 * (index - 64)).to_le_bytes());
+    }
+    code.push(0xc3);
+    text(&[(0x1000, &code)])
+}
+
 /// `depth` nested loops, each with an `inc` of its own register at its
 /// head, around `count` times `nop`. Each change at an outer head visits the
 /// inner loops again.
@@ -572,10 +591,18 @@ fn the_work_charged_is_the_work_done() {
 }
 
 /// Every allocation of the analysis and of the reader is covered by memory
-/// charged before it.
+/// charged before it, with lists of up to [`MAX_KEYS`] positions rebuilt
+/// whole.
 #[test]
 fn every_allocation_is_charged_before_it_happens() {
-    for data in [framed(), finally(), shifting_loop(40), shifting_loop(600)] {
+    let most = std::cell::Cell::new(0);
+    for data in [
+        framed(),
+        finally(),
+        shifting_loop(40),
+        shifting_loop(600),
+        every_position(),
+    ] {
         with_flow(
             &data,
             options(true, true),
@@ -583,6 +610,9 @@ fn every_allocation_is_charged_before_it_happens() {
             |setup, flow, budget| {
                 test_alloc::start();
                 let result = analyse(budget, &setup.view, flow, &ConservativeEffects, DIAGNOSTICS);
+                if let Ok(Some(solution)) = result.as_ref().map(DataflowResult::solution) {
+                    most.set(most.get().max(solution.keys().len()));
+                }
                 if let Ok(result) = &result
                     && let Some(solution) = result.solution()
                 {
@@ -596,6 +626,7 @@ fn every_allocation_is_charged_before_it_happens() {
             },
         );
     }
+    assert_eq!(most.get(), MAX_KEYS);
 }
 
 /// The ceilings of a flow grow by their weight per instruction from their constant and stay
