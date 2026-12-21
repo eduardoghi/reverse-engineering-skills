@@ -152,7 +152,7 @@ fn legacy(value: &Value) -> String {
                 .as_slice()
                 .iter()
                 .map(|atom| match *atom {
-                    Atom::Symbol(symbol) => format!("Const({})", symbol.va.0 as u32),
+                    Atom::Symbol { va, .. } => format!("Const({})", va.0 as u32),
                     Atom::LoadOf { site: at } => format!("Load {{ site: {} }}", site(at)),
                     Atom::CallResult { site: at, .. } => {
                         format!("CallResult {{ site: {} }}", site(at))

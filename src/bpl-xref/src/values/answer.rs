@@ -84,7 +84,12 @@ pub enum SymbolKind {
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum Atom {
     Const(u32),
-    Symbol(Symbol),
+    /// As [`Value::Symbol`], with its fields inline so that an atom keeps
+    /// the size of the others.
+    Symbol {
+        va: Va,
+        kind: SymbolKind,
+    },
     Entry {
         reg: Gpr,
         delta: i32,
@@ -140,19 +145,39 @@ pub enum TopCause {
 pub(crate) trait Resolve {
     /// The image base of the sites.
     fn base(&self) -> u64;
-    /// Most work of one `symbol` and one `result` together.
-    fn atom_work(&self) -> u64;
+    /// Most work of one `symbol`.
+    fn symbol_work(&self) -> u64;
+    /// Most work of one `result`.
+    fn result_work(&self) -> u64;
     /// Where `value` lands in the image, if it does.
     fn symbol(&self, value: u32) -> Option<Symbol>;
     /// The one result register of the call at RVA `site`.
     fn result(&self, site: u32) -> Option<Gpr>;
 }
 
-/// Work of presenting a value of `atoms` atoms, one for a value that is not
-/// a set. One unit and, per atom, a classification of a number and a search
-/// of the result register of a call.
-pub(crate) fn present_work(atoms: usize, resolve: &impl Resolve) -> u64 {
-    1 + (atoms.max(1) as u64).saturating_mul(resolve.atom_work())
+/// Work of presenting `value`, whose set has `atoms`. One unit, and per
+/// value or atom the classification of a number for a constant and the
+/// search of the result register for the result of a call that is no frame
+/// address, the only ones [`present`] asks of `resolve`.
+pub(crate) fn present_work(
+    value: dataflow::Value,
+    atoms: &[dataflow::Value],
+    resolve: &impl Resolve,
+) -> u64 {
+    let asked = |value: dataflow::Value| match value.kind() {
+        Kind::Const(_) => resolve.symbol_work(),
+        Kind::Origin {
+            kind: OriginKind::CallResult,
+            frame: false,
+            ..
+        } => resolve.result_work(),
+        _ => 0,
+    };
+    let atoms: u64 = match value.kind() {
+        Kind::Set(_) => atoms.iter().map(|&atom| asked(atom)).sum(),
+        _ => asked(value),
+    };
+    1 + atoms
 }
 
 /// The public value of `value`, whose set has `atoms`, at a point where EBP
@@ -205,12 +230,12 @@ pub(crate) fn present(
             site: rva,
             kind: OriginKind::CallResult,
             frame,
-        } => match resolve.result(rva) {
-            Some(reg) if !frame => Value::CallResult {
+        } => match (!frame).then(|| resolve.result(rva)).flatten() {
+            Some(reg) => Value::CallResult {
                 site: site(rva),
                 reg,
             },
-            _ => Value::Top(TopCause::CallResult {
+            None => Value::Top(TopCause::CallResult {
                 site: site(rva),
                 frame,
             }),
@@ -220,7 +245,10 @@ pub(crate) fn present(
             let mut len = 0;
             for (slot, atom) in out.iter_mut().zip(atoms) {
                 *slot = match atom.kind() {
-                    Kind::Const(c) => number(c).map_or(Atom::Const(c), Atom::Symbol),
+                    Kind::Const(c) => number(c).map_or(Atom::Const(c), |symbol| Atom::Symbol {
+                        va: symbol.va,
+                        kind: symbol.kind,
+                    }),
                     Kind::Entry { reg, delta } if reg != ESP => Atom::Entry { reg, delta },
                     Kind::Arg { offset, delta } => Atom::Arg { offset, delta },
                     Kind::Origin {

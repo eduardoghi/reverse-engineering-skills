@@ -1741,9 +1741,9 @@ analysed once, with all its queries, in the batch where they begin, and the
 buffers of its points and of the positions they read are charged as they
 grow. The list of the positions costs a unit per query and per point, each
 read of a position the search of the keys and of the positions its state
-lists, and each answer, before it is formed, the classification of its
-numbers by the image and the search of the result register of its calls,
-per atom. A function that a quota
+lists, and each answer, before it is formed, a unit, the classification of
+each of its numbers by the image and the search of the result register of
+each call it names. A function that a quota
 refused is refused again with that quota by every later query of the session,
 without any work, so a repeated query repeats its refusals. A cumulative quota
 of the session (`SessionWork`, `ParentWork`, `ParentMemory`, `Redecode`), which

@@ -486,8 +486,12 @@ impl Resolve for Counted {
         BASE
     }
 
-    fn atom_work(&self) -> u64 {
-        2
+    fn symbol_work(&self) -> u64 {
+        3
+    }
+
+    fn result_work(&self) -> u64 {
+        5
     }
 
     fn symbol(&self, value: u32) -> Option<Symbol> {
@@ -639,10 +643,10 @@ fn the_presentation_names_what_the_image_classifies_and_keeps_provenance_apart()
         panic!("{shown_set:?}")
     };
     assert_eq!(atoms.as_slice().len(), 3);
-    assert!(atoms.as_slice().contains(&Atom::Symbol(Symbol {
+    assert!(atoms.as_slice().contains(&Atom::Symbol {
         va: Va(0x1010),
         kind: SymbolKind::Code
-    })));
+    }));
     assert!(atoms.as_slice().contains(&Atom::Const(3)));
     assert!(
         atoms
@@ -715,9 +719,12 @@ fn the_presentation_keeps_every_hypothesis_and_is_paid_for_what_it_asks() {
             continue;
         };
         // the work it is paid for
-        let asked = counted.symbols.get().max(counted.results.get());
-        assert!(asked <= count.max(1) as u64, "{value:?} {asked}");
-        assert!(asked * counted.atom_work() < present_work(count, &counted));
+        let asked = counted.symbols.get() * counted.symbol_work()
+            + counted.results.get() * counted.result_work();
+        assert!(
+            asked < present_work(value, &atoms[..count], &counted),
+            "{value:?} {asked}"
+        );
         // no hypothesis vanishes
         assert_eq!(hypotheses, value.hypotheses().union(extra), "{value:?}");
         let answer = ValueAnswer::proven(public, hypotheses, HypothesisSet::EMPTY);
@@ -935,7 +942,19 @@ fn each_answer_pays_its_presentation_before_it_is_formed() {
     let mut cache = FlowCache::new();
     let mut cfg = CfgBudget::new(&mut parent, large());
     let calls = lease(&indexed, &mut cfg, CALLER).calls.len();
-    let atom = symbol_work(&indexed.view, &indexed.imports, &indexed.exports) + 1 + searched(calls);
+    let number = symbol_work(&indexed.view, &indexed.imports, &indexed.exports);
+    let call = 1 + searched(calls);
+    // what the presentation asks for one value or atom
+    let asks = |value: &Value| match value {
+        Value::Const(_) | Value::Symbol(_) => number,
+        Value::CallResult { .. } | Value::Top(TopCause::CallResult { frame: false, .. }) => call,
+        _ => 0,
+    };
+    let atom_asks = |atom: &Atom| match atom {
+        Atom::Const(_) | Atom::Symbol { .. } => number,
+        Atom::CallResult { .. } => call,
+        _ => 0,
+    };
     let mut session = ValueSession::new();
     let before = cfg.session_work();
     let answers = ask(&mut session, &indexed, &mut cache, &mut cfg, &queries);
@@ -947,12 +966,12 @@ fn each_answer_pays_its_presentation_before_it_is_formed() {
             continue;
         };
         proven += 1;
-        let atoms = match value {
-            Value::Set(atoms) => atoms.as_slice().len() as u64,
-            _ => 1,
+        let asked = match value {
+            Value::Set(atoms) => atoms.as_slice().iter().map(atom_asks).sum(),
+            _ => asks(value),
         };
         let part = matches!(query.location, Location::SubReg { .. });
-        expected += 1 + atoms * atom + if part { PART_WORK } else { 0 };
+        expected += 1 + asked + if part { PART_WORK } else { 0 };
     }
     assert_eq!(proven, 6, "{answers:?}");
     assert_eq!(session.stats.answer_work, expected, "{answers:?}");
@@ -1111,4 +1130,13 @@ fn the_classification_of_a_number_pays_for_each_search() {
     let made = 2 * bits(imports) + bits(exports) + bits(sections) + 1 + 3 + 1 + 1;
     let paid = symbol_work(&indexed.view, &indexed.imports, &indexed.exports);
     assert!(paid >= made, "{paid} < {made}");
+}
+
+/// An answer keeps the size it had with registers alone, since the answers
+/// of a query are held, and charged, in the memory of the parent.
+#[test]
+fn an_answer_keeps_the_size_of_the_answers_of_registers() {
+    assert_eq!(size_of::<Atom>(), 16);
+    assert_eq!(size_of::<Value>(), 72);
+    assert_eq!(size_of::<ValueAnswer>(), 80);
 }

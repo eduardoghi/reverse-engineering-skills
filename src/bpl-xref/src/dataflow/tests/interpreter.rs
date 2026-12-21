@@ -60,8 +60,12 @@ impl Resolve for Image {
         0
     }
 
-    fn atom_work(&self) -> u64 {
-        2
+    fn symbol_work(&self) -> u64 {
+        1
+    }
+
+    fn result_work(&self) -> u64 {
+        1
     }
 
     fn symbol(&self, value: u32) -> Option<Symbol> {
@@ -1245,7 +1249,9 @@ impl Machine {
         let entry = |reg: Gpr, delta: i32| self.entry[usize::from(reg)].wrapping_add(delta as u32);
         let atom = |atom: values::Atom| match atom {
             values::Atom::Const(c) => self.holds(Public::Const(c), concrete, frame),
-            values::Atom::Symbol(symbol) => self.holds(Public::Symbol(symbol), concrete, frame),
+            values::Atom::Symbol { va, kind } => {
+                self.holds(Public::Symbol(Symbol { va, kind }), concrete, frame)
+            }
             values::Atom::Entry { reg, delta } => {
                 self.holds(Public::Entry { reg, delta }, concrete, frame)
             }

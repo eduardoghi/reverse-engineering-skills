@@ -715,22 +715,19 @@ pub(crate) struct Presenter<'p, 'a> {
     exports: &'p ExportTable<'a>,
     calls: &'p [CallRef],
     solution: &'p Solution,
-    work: u64,
+    symbol_work: u64,
 }
 
 impl<'p, 'a> Presenter<'p, 'a> {
     pub(crate) fn new(tables: &FlowTables<'p, 'a>, flow: &'p Flow, solution: &'p Solution) -> Self {
         let (image, imports, exports) = (tables.image, tables.imports, tables.exports);
-        let work = symbol_work(image, imports, exports)
-            .saturating_add(1)
-            .saturating_add(searched(flow.calls.len()));
         Self {
             image,
             imports,
             exports,
             calls: &flow.calls,
             solution,
-            work,
+            symbol_work: symbol_work(image, imports, exports),
         }
     }
 }
@@ -754,8 +751,13 @@ impl Resolve for Presenter<'_, '_> {
         self.image.image_base().0
     }
 
-    fn atom_work(&self) -> u64 {
-        self.work
+    fn symbol_work(&self) -> u64 {
+        self.symbol_work
+    }
+
+    /// A search of the calls and a look at the summary found.
+    fn result_work(&self) -> u64 {
+        1 + searched(self.calls.len())
     }
 
     fn symbol(&self, value: u32) -> Option<Symbol> {
@@ -943,7 +945,7 @@ fn points_into(
             Err(error) => return Err(error),
         };
         let count = atoms.iter().take_while(|atom| !atom.is_bot()).count();
-        let work = present_work(count, resolve) + if part { PART_WORK } else { 0 };
+        let work = present_work(value, &atoms[..count], resolve) + if part { PART_WORK } else { 0 };
         if let Err(stop) = cfg.charge_work(work, WorkKind::Query) {
             out.truncate(start);
             return Ok(Err(Exhaustion::Cfg(stop.resource())));
