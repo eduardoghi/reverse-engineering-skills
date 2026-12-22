@@ -142,45 +142,58 @@ fn looking_for_classes_not_found_pays_for_its_searches() {
     }
 }
 
-/// The discovery of the classes pays for the searches of what it reads. The
-/// table of relocations is another matter, and its own looks are left out.
+/// The discovery of the classes pays for each search that it makes. In an
+/// image with more sections every search takes more looks, and the charge
+/// grows by as many. The table of relocations is another matter, and what it
+/// pays and looks at by itself is left out.
 #[test]
 fn the_discovery_of_the_classes_pays_for_its_searches() {
-    for (sections, fixed) in [(0, false), (64, false), (0, true), (64, true)] {
-        for name in ["TShape", "\u{c9}"] {
-            let mut app = Package::new("");
-            app.more_sections = sections;
-            app.fixed = fixed;
-            // One entry, with the address of a method table.
-            app.align();
-            let interfaces = app.dword(1);
-            app.put(&[7; 16]);
-            app.pointer(interfaces);
-            app.dword(0);
-            app.dword(0);
-            for _ in 0..400 {
-                app.class(Class {
-                    name: name.as_bytes(),
-                    interfaces,
-                    ..Class::default()
+    const COUNT: usize = 400;
+    for fixed in [false, true] {
+        for (name, found) in [("TShape", COUNT), ("\u{c9}", 0)] {
+            // The work paid beyond the looks, in images of 3 and 67 sections.
+            // The search of a table with either size takes as many looks as
+            // its bound.
+            let spare = [3, 67].map(|sections| {
+                let mut app = Package::new("");
+                app.more_sections = if fixed { sections - 1 } else { sections - 2 };
+                app.fixed = fixed;
+                // One entry, with the address of a method table.
+                app.align();
+                let interfaces = app.dword(1);
+                app.put(&[7; 16]);
+                app.pointer(interfaces);
+                app.dword(0);
+                app.dword(0);
+                for _ in 0..COUNT {
+                    app.class(Class {
+                        name: name.as_bytes(),
+                        interfaces,
+                        ..Class::default()
+                    });
+                }
+                let app = app.build();
+                let view = parse(&app);
+                assert_eq!(view.sections().len(), sections as usize);
+                let (paid_by_table, table, _) = counted(|budget| {
+                    Relocations::scan_highlow(&view, budget, |_, _| Ok(())).unwrap()
                 });
-            }
-            let app = app.build();
-            let view = parse(&app);
-            let (_, table, _) =
-                counted(|budget| Relocations::scan_highlow(&view, budget, |_, _| Ok(())).unwrap());
-            let (paid, looked, classes) =
-                counted(|budget| ClassIndex::discover(&view, budget).unwrap());
-            assert!(
-                classes
-                    .classes()
-                    .iter()
-                    .all(|class| class.interfaces().len() == 1)
-            );
-            // The structure, the field for the name, its length and the name.
-            let read = 400 * (44 + 4 + 1 + 2);
-            let looked = looked - table;
-            assert!(looked + read <= paid, "{looked} looks for {paid}");
+                let (paid, looked, classes) =
+                    counted(|budget| ClassIndex::discover(&view, budget).unwrap());
+                let classes = classes.classes();
+                assert_eq!(classes.len(), found);
+                assert!(classes.iter().all(|class| class.interfaces().len() == 1));
+                // The structure, the field for the name, its length and the
+                // name.
+                let read = COUNT as u64 * (44 + 4 + 1 + 2);
+                let (paid, looked) = (paid - paid_by_table, looked - table);
+                assert!(looked + read <= paid, "{looked} looks for {paid}");
+                paid - looked
+            });
+            // One search of each class left out would be much more than the
+            // few looks at the sections themselves.
+            assert!(spare[0] <= spare[1], "{spare:?}");
+            assert!(spare[1] - spare[0] < COUNT as u64, "{spare:?}");
         }
     }
 }
@@ -247,6 +260,32 @@ fn ordering_the_classes_pays_for_each_step() {
     }
     // Both bounds are reached, so neither can be smaller.
     assert_eq!(most, [3, 4].map(|step| step * COUNT as u64));
+}
+
+/// A world pays for each image, even for one without classes, besides the
+/// look for the classes that were not found.
+#[test]
+fn a_world_pays_for_each_of_its_images() {
+    let files: Vec<_> = (0..8)
+        .map(|n| Package::new(&format!("m{n}.bpl")).build())
+        .collect();
+    let views: Vec<_> = files.iter().map(|data| parse(data)).collect();
+    for count in 0..=views.len() {
+        let views: Vec<_> = views[..count].iter().collect();
+        let set = ImageSet::build(&views, &mut Budget::default()).unwrap();
+        let (looking, _, ()) = counted(|budget| {
+            for tables in set.images() {
+                let nothing = |_: &mut Budget, _| panic!("a class");
+                let classes = tables.classes();
+                classes
+                    .visit_unseen(tables.view(), budget, nothing)
+                    .unwrap();
+            }
+        });
+        let (paid, _, classes) =
+            counted(|budget| ClassWorld::build(&set, budget).unwrap().classes().len());
+        assert_eq!((classes, paid), (0, count as u64 + looking));
+    }
 }
 
 /// Every buffer of a world is charged before it exists.
