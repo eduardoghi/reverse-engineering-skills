@@ -13,13 +13,6 @@ import tomllib
 HERE = Path(__file__).resolve().parent
 BINARIES = ("bpl-pe-inspect", "bpl-xref")
 
-# Cargo hands a build script the flags it settled on, from the environment or from any config file.
-FLAGS_PROBE = """fn main() {
-    let flags = std::env::var("CARGO_ENCODED_RUSTFLAGS").unwrap_or_default();
-    std::fs::write(std::env::var_os("BPL_XREF_FLAGS").unwrap(), flags).unwrap();
-}
-"""
-
 # Shapes of a path under some user's account. They name no user, so they also find another host's.
 USER_PATHS = (
     r"[/\\](?:home|Users)[/\\]+[^/\\\x00-\x20]",
@@ -29,27 +22,6 @@ USER_PATHS = (
 
 def executable(name):
     return f"{name}.exe" if os.name == "nt" else name
-
-
-def toolchain(source, env):
-    channel = tomllib.loads((source / "rust-toolchain.toml").read_text(encoding="utf-8"))["toolchain"]["channel"]
-    host = subprocess.check_output(["rustc", f"+{channel}", "-vV"], cwd=source, env=env, text=True)
-    return channel, next(line.split()[1] for line in host.splitlines() if line.startswith("host:"))
-
-
-def user_rustflags(channel, triple, project, probe, env):
-    """Return the flags Cargo would pass to rustc on its own when run in `project`."""
-    (probe / "src").mkdir(parents=True)
-    (probe / "Cargo.toml").write_text(
-        '[package]\nname = "flags"\nversion = "0.0.0"\nedition = "2024"\n\n[workspace]\n', encoding="utf-8")
-    (probe / "src" / "lib.rs").write_text("", encoding="utf-8")
-    (probe / "build.rs").write_text(FLAGS_PROBE, encoding="utf-8")
-    report = probe / "flags"
-    command = ["cargo", f"+{channel}", "build", "--offline", "--quiet", "--manifest-path", str(probe / "Cargo.toml"),
-               "--target", triple, "--target-dir", str(probe / "target")]
-    subprocess.run(command, cwd=project, env={**env, "BPL_XREF_FLAGS": str(report)}, check=True)
-    flags = report.read_text(encoding="utf-8")
-    return flags.split("\x1f") if flags else []
 
 
 def cargo_home(source):
@@ -64,13 +36,14 @@ def remap_flags(source, home):
 
 
 def build(source, target, offline):
+    channel = tomllib.loads((source / "rust-toolchain.toml").read_text(encoding="utf-8"))["toolchain"]["channel"]
     env = dict(os.environ)
+    env.pop("RUSTFLAGS", None)
+    # This variable wins over RUSTFLAGS and over every config file, so no flag of the machine reaches rustc.
+    env["CARGO_ENCODED_RUSTFLAGS"] = "\x1f".join(remap_flags(source, cargo_home(source)))
     env["CARGO_INCREMENTAL"] = "0"
-    channel, triple = toolchain(source, env)
-    # Read from HERE for every tree, so that a config file above the repository reaches a copy of it too.
-    flags = user_rustflags(channel, triple, HERE, target / "probe", env)
-    # This variable replaces every other source of flags, so it carries the user's flags before ours.
-    env["CARGO_ENCODED_RUSTFLAGS"] = "\x1f".join(flags + remap_flags(source, cargo_home(source)))
+    host = subprocess.check_output(["rustc", f"+{channel}", "-vV"], cwd=source, env=env, text=True)
+    triple = next(line.split()[1] for line in host.splitlines() if line.startswith("host:"))
     mode = "--frozen" if offline else "--locked"
     command = ["cargo", f"+{channel}", "build", mode, "--release"]
     for name in BINARIES:

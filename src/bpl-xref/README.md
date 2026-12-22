@@ -530,9 +530,13 @@ The script uses the exact toolchain in `rust-toolchain.toml` and Cargo's locked
 resolver. `--offline` requires the toolchain and crate cache to be provisioned.
 
 The executables are meant to hold no path of the machine that built them, so the
-script remaps the source tree to `/bpl-xref` and the cargo home to `/cargo`. It
-keeps the flags Cargo would use by itself, from `CARGO_ENCODED_RUSTFLAGS`,
-`RUSTFLAGS` or the `rustflags` of a config file, and adds its own after them.
+script remaps the source tree to `/bpl-xref` and the cargo home to `/cargo`.
+These remaps are the only flags `rustc` gets. `RUSTFLAGS`,
+`CARGO_ENCODED_RUSTFLAGS` and the `rustflags` of config files are left out, so a
+flag such as `target-cpu=native` on one machine never reaches the executables. A
+different linker is set with `target.<triple>.linker`, which is not a flag and
+still applies.
+
 `--check-paths` fails if an executable holds the source tree, the cargo home, the
 rustup home, the home or the temporary build directory, or any path under a
 `home`, `Users`, `.cargo` or `.rustup` directory, in 8 bits or in UTF-16 and with

@@ -88,45 +88,33 @@ class RemapTests(unittest.TestCase):
             self.assertEqual(build.cargo_home(SOURCE), Path.home() / ".cargo")
 
 
-class UserFlagTests(unittest.TestCase):
-    def flags(self, project, env):
-        channel, triple = build.toolchain(SOURCE, env)
-        with tempfile.TemporaryDirectory() as work:
-            return build.user_rustflags(channel, triple, project, Path(work) / "probe", env)
-
-    def test_flags_of_a_config_file_are_read_as_cargo_reads_them(self):
-        with tempfile.TemporaryDirectory() as directory, tempfile.TemporaryDirectory() as home, \
-                mock.patch.dict(os.environ, {"CARGO_HOME": home}):
-            # An empty cargo home keeps the flags of the machine that runs the test out of it.
-            project = Path(directory).resolve()
-            (project / ".cargo").mkdir()
-            config = project / ".cargo" / "config.toml"
-            config.write_text('[build]\nrustflags = ["--cfg", "from_build"]\n', encoding="utf-8")
-            self.assertIn("from_build", self.flags(project, environment()))
-            # A target table that matches replaces build.rustflags.
-            config.write_text('[build]\nrustflags = ["--cfg", "from_build"]\n'
-                              "[target.'cfg(target_pointer_width = \"64\")']\n"
-                              'rustflags = ["--cfg", "from_target"]\n', encoding="utf-8")
-            flags = self.flags(project, environment())
-            self.assertIn("from_target", flags)
-            self.assertNotIn("from_build", flags)
-            self.assertEqual(self.flags(project, environment(RUSTFLAGS="--cfg from_env")),
-                             ["--cfg", "from_env"])
-            self.assertEqual(self.flags(project, environment(CARGO_ENCODED_RUSTFLAGS='--cfg\x1fnote="two words"')),
-                             ["--cfg", 'note="two words"'])
-
-    def test_the_build_keeps_the_user_flags_and_remaps_after_them(self):
-        calls = []
-        with tempfile.TemporaryDirectory() as directory, \
-                mock.patch.object(build, "user_rustflags", return_value=["--cfg", "mine"]) as probe, \
-                mock.patch.object(build.subprocess, "run", side_effect=lambda command, **options: calls.append(options)), \
-                mock.patch.object(build.subprocess, "check_output", return_value="host: some-triple\n"):
-            copy = Path(directory)
-            shutil.copyfile(SOURCE / "rust-toolchain.toml", copy / "rust-toolchain.toml")
-            build.build(copy, copy / "target", offline=True)
-        self.assertEqual(probe.call_args.args[2], build.HERE)
-        flags = calls[-1]["env"]["CARGO_ENCODED_RUSTFLAGS"].split("\x1f")
-        self.assertEqual(flags, ["--cfg", "mine", *build.remap_flags(copy, build.cargo_home(copy))])
+class MachineFlagTests(unittest.TestCase):
+    def test_flags_of_the_machine_do_not_reach_rustc(self):
+        with tempfile.TemporaryDirectory() as directory:
+            crate = Path(directory).resolve()
+            (crate / ".cargo").mkdir()
+            (crate / "src" / "bin").mkdir(parents=True)
+            shutil.copyfile(SOURCE / "rust-toolchain.toml", crate / "rust-toolchain.toml")
+            (crate / "Cargo.toml").write_text(
+                '[package]\nname = "bpl-xref"\nversion = "0.1.0"\nedition = "2024"\n\n[workspace]\n', encoding="utf-8")
+            (crate / "Cargo.lock").write_text(
+                'version = 4\n\n[[package]]\nname = "bpl-xref"\nversion = "0.1.0"\n', encoding="utf-8")
+            for name in build.BINARIES:
+                (crate / "src" / "bin" / f"{name}.rs").write_text(
+                    '#[cfg(machine)]\ncompile_error!("a flag of the machine reached rustc");\nfn main() {}\n',
+                    encoding="utf-8")
+            (crate / ".cargo" / "config.toml").write_text(
+                '[build]\nrustflags = ["--cfg", "machine"]\n'
+                "[target.'cfg(all())']\n"
+                'rustflags = ["--cfg", "machine"]\n', encoding="utf-8")
+            for number, variables in enumerate(({}, {"RUSTFLAGS": "--cfg machine"},
+                                                {"CARGO_ENCODED_RUSTFLAGS": "--cfg\x1fmachine"})):
+                with self.subTest(variables=sorted(variables)), \
+                        mock.patch.dict(os.environ, environment(**variables), clear=True), \
+                        mock.patch.object(build.subprocess, "run", wraps=build.subprocess.run) as run:
+                    build.build(crate, crate / f"target-{number}", offline=True)
+                    flags = run.call_args.kwargs["env"]["CARGO_ENCODED_RUSTFLAGS"].split("\x1f")
+                    self.assertEqual(flags, build.remap_flags(crate, build.cargo_home(crate)))
 
 
 class CheckTests(unittest.TestCase):
