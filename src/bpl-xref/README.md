@@ -565,6 +565,8 @@ script writes, and the script stops at a crate that is not offered under MIT or
 ships a license file other than `LICENSE-MIT`. The notices of the Rust standard
 library and of the C runtime are not in the file.
 
+## CFG
+
 `cfg` builds control-flow graphs on demand from a validated `PeView` and its
 `CodeIndex`. It stores compact blocks and edges, not the 184-byte `Instruction`
 IR. Instructions are re-decoded from the mapped image when a later stage needs
