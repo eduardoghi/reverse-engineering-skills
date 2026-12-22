@@ -348,13 +348,13 @@ fn cut_name() -> Vec<u8> {
     name
 }
 
-/// The index takes only names in ASCII. A class that it leaves out opens
-/// every list when it is below one of the others.
+/// The index takes only names in ASCII that are not empty. A class that it
+/// leaves out opens every list when it is below one of the others.
 #[test]
-fn a_class_whose_name_is_not_ascii_opens_the_lists() {
+fn a_class_whose_name_is_refused_opens_the_lists() {
     let accented = "TA\u{e7}\u{e3}o".as_bytes();
     let cut = cut_name();
-    for name in [accented, b"TA\xe7\xe3o", &cut, b"T Space", b"\x01"] {
+    for name in [accented, b"TA\xe7\xe3o", &cut, b"T Space", b"\x01", b""] {
         let mut app = Package::new("");
         let base = class(&mut app, "TBase", 0);
         let put = |app: &mut Package, parent| {
@@ -464,8 +464,7 @@ fn data_without_the_shape_of_a_class_opens_nothing() {
             ..Class::default()
         })
     };
-    // No name, a name out of the image and a first cell that points beside.
-    odd(&mut app, b"");
+    // A name out of the image and a first cell that points beside.
     let nameless = odd(&mut app, b"\xff");
     app.patch(nameless.cell + 32, BASE + 0x7fff_0000);
     let beside = odd(&mut app, b"\xff");

@@ -1276,14 +1276,14 @@ fn class_name_at(
     ident_at(image, Va(u64::from(name)), budget)
 }
 
-/// Whether the file has the bytes of a name that is not empty.
+/// Whether the file has the bytes of the name, which can be empty.
 fn has_name(image: &PeView<'_>, vmt: Va, offset: i32, budget: &mut Budget) -> Result<bool> {
     let Some(name) = field_u32(image, vmt, offset, budget)? else {
         return Ok(false);
     };
     let name = Va(u64::from(name));
     let length = match read_span(image, name, 1, budget)? {
-        Some(&[length]) if length != 0 => usize::from(length),
+        Some(&[length]) => usize::from(length),
         _ => return Ok(false),
     };
     Ok(read_span(image, name, 1 + length, budget)?.is_some())
