@@ -172,22 +172,24 @@ class MachineFlagTests(unittest.TestCase):
 
 class CheckTests(unittest.TestCase):
     def test_an_executable_with_a_host_path_is_not_delivered(self):
-        def fake(source, target, offline):
-            target.mkdir(parents=True)
-            paths = {name: target / name for name in build.BINARIES}
-            for path in paths.values():
-                path.write_bytes(b"\0/home/someone/.cargo/registry\0")
-            return paths
-
         for option in ("--check-paths", "--verify"):
-            with self.subTest(option=option), tempfile.TemporaryDirectory() as directory:
-                out = Path(directory) / "out"
-                with mock.patch.object(build, "build", side_effect=fake), \
-                        mock.patch.object(build, "toolchain", return_value=("", "", "", Path(directory) / "toolchain")), \
-                        mock.patch("sys.argv", ["build.py", option, "--out-dir", str(out)]):
-                    with self.assertRaisesRegex(SystemExit, "holds a path of the host"):
-                        build.main()
-                self.assertFalse(out.exists())
+            for leaking in build.BINARIES:
+                def fake(source, target, offline, leaking=leaking):
+                    target.mkdir(parents=True)
+                    paths = {name: target / name for name in build.BINARIES}
+                    for name, path in paths.items():
+                        path.write_bytes(b"\0/home/someone/.cargo/registry\0" if name == leaking else b"\0/cargo\0")
+                    return paths
+
+                with self.subTest(option=option, leaking=leaking), tempfile.TemporaryDirectory() as directory:
+                    out = Path(directory) / "out"
+                    toolchain = ("", "", "", Path(directory) / "toolchain")
+                    with mock.patch.object(build, "build", side_effect=fake), \
+                            mock.patch.object(build, "toolchain", return_value=toolchain), \
+                            mock.patch("sys.argv", ["build.py", option, "--out-dir", str(out)]):
+                        with self.assertRaisesRegex(SystemExit, f"^{leaking} holds a path of the host"):
+                            build.main()
+                    self.assertFalse(out.exists())
 
 
 if __name__ == "__main__":
