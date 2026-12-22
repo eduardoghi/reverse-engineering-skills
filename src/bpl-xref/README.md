@@ -38,7 +38,8 @@ output buffers all charge the budget before the work. Line and label sorts also 
 the compared width, not only the number of comparisons. The list of the export names by
 address pays one unit per name before it visits any. Relocation targets are read
 through `Relocations::scan_highlow`, which avoids materializing one record per relocation
-in large packages. Unicode printability comes from a generated table for Python 3.14.10
+in large packages. The section table is searched only for a target outside the headers
+or section that held the previous one, and that search is paid before it runs. Unicode printability comes from a generated table for Python 3.14.10
 `unicodedata` 16.0.0, not from a hand-written approximation. Partial or invalid resource
 and relocation recovery is kept in the analysis result and reported on stderr, while
 stdout stays identical for valid files.
