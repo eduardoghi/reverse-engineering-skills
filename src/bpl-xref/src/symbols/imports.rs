@@ -20,6 +20,13 @@ pub struct Import<'a> {
     module: u32,
 }
 
+impl Import<'_> {
+    /// Where the module of the import is in [`ImportTable::modules`].
+    pub(crate) fn module_index(&self) -> usize {
+        self.module as usize
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ImportSlot<'a, 'b> {
     NotImport,
@@ -181,12 +188,14 @@ impl<'a> ImportTable<'a> {
 
     fn slot_range(&self, address: Rva) -> (usize, usize) {
         let start = address.0.saturating_sub(self.width - 1);
-        let first = self
-            .by_slot
-            .partition_point(|&index| self.imports[index as usize].slot.0 < start);
-        let last = self
-            .by_slot
-            .partition_point(|&index| self.imports[index as usize].slot.0 <= address.0);
+        let first = self.by_slot.partition_point(|&index| {
+            crate::look();
+            self.imports[index as usize].slot.0 < start
+        });
+        let last = self.by_slot.partition_point(|&index| {
+            crate::look();
+            self.imports[index as usize].slot.0 <= address.0
+        });
         (first, last)
     }
 

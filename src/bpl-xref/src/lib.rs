@@ -21,6 +21,7 @@ mod image;
 pub mod images;
 mod limits;
 pub mod locate;
+pub mod program;
 mod resources;
 mod rtti;
 mod sha256;

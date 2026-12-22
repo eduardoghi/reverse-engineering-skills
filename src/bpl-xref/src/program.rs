@@ -1,0 +1,119 @@
+//! What an answer supposes about the program that will run.
+//!
+//! The files say what each image has, and not which images the program will
+//! load. An answer that needs more than the files says so in a
+//! [`ProgramSet`], apart from the hypotheses of a value
+//! ([`crate::dataflow::HypothesisSet`]). Whoever joins two answers unites
+//! their sets, and a consumer can refuse a fact that supposes what it does
+//! not accept ([`Supposing::assert_under`]).
+
+use std::fmt;
+
+/// One supposition about the program. The bit order is fixed, since the sets
+/// are compared.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub enum Supposition {
+    /// The image given for a module is the one that will be loaded under its
+    /// name, and not another version of it.
+    GivenModules,
+}
+
+impl Supposition {
+    pub const ALL: [Supposition; 1] = [Supposition::GivenModules];
+
+    const fn bit(self) -> u16 {
+        1 << self as u16
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Supposition::GivenModules => "given-modules",
+        }
+    }
+}
+
+/// Set of suppositions, ordered by inclusion. A larger set is a weaker fact.
+#[derive(Clone, Copy, Default, Eq, Hash, PartialEq)]
+pub struct ProgramSet(u16);
+
+impl ProgramSet {
+    /// What the bytes of the files prove by themselves.
+    pub const EMPTY: ProgramSet = ProgramSet(0);
+
+    pub const fn of(supposition: Supposition) -> Self {
+        ProgramSet(supposition.bit())
+    }
+
+    pub const fn union(self, other: ProgramSet) -> Self {
+        ProgramSet(self.0 | other.0)
+    }
+
+    pub const fn contains(self, supposition: Supposition) -> bool {
+        self.0 & supposition.bit() != 0
+    }
+
+    pub const fn is_subset(self, other: ProgramSet) -> bool {
+        self.0 & !other.0 == 0
+    }
+
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    pub fn iter(self) -> impl Iterator<Item = Supposition> {
+        Supposition::ALL
+            .into_iter()
+            .filter(move |&supposition| self.contains(supposition))
+    }
+}
+
+impl fmt::Debug for ProgramSet {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_set().entries(self.iter()).finish()
+    }
+}
+
+/// A fact and everything that it supposes about the program.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Supposing<T> {
+    pub fact: T,
+    pub program: ProgramSet,
+}
+
+impl<T> Supposing<T> {
+    /// The fact, if it supposes nothing besides `allowed`.
+    /// [`ProgramSet::EMPTY`] asks for a proof by the files alone.
+    pub fn assert_under(self, allowed: ProgramSet) -> Option<T> {
+        self.program.is_subset(allowed).then_some(self.fact)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_fact_is_given_only_to_who_accepts_all_that_it_supposes() {
+        let given = ProgramSet::of(Supposition::GivenModules);
+        let fact = |program| Supposing { fact: 7, program };
+        assert_eq!(
+            fact(ProgramSet::EMPTY).assert_under(ProgramSet::EMPTY),
+            Some(7)
+        );
+        assert_eq!(fact(ProgramSet::EMPTY).assert_under(given), Some(7));
+        assert_eq!(fact(given).assert_under(given), Some(7));
+        assert_eq!(fact(given).assert_under(ProgramSet::EMPTY), None);
+    }
+
+    #[test]
+    fn a_union_keeps_what_each_side_supposes() {
+        let given = ProgramSet::of(Supposition::GivenModules);
+        assert_eq!(ProgramSet::EMPTY.union(given), given);
+        assert_eq!(given.union(ProgramSet::EMPTY), given);
+        assert!(ProgramSet::EMPTY.is_empty() && !given.is_empty());
+        assert_eq!(given.iter().collect::<Vec<_>>(), Supposition::ALL);
+        assert_eq!(ProgramSet::EMPTY.iter().count(), 0);
+        assert_eq!(format!("{given:?}"), "{GivenModules}");
+        assert_eq!(Supposition::GivenModules.as_str(), "given-modules");
+    }
+}

@@ -281,8 +281,10 @@ impl<'a> ExportTable<'a> {
         let entry = self.addresses.get(index)?;
         match self
             .non_addresses
-            .binary_search_by_key(&ordinal, |(ord, _)| *ord)
-        {
+            .binary_search_by_key(&ordinal, |(ord, _)| {
+                crate::look();
+                *ord
+            }) {
             Ok(index) => Some(self.non_addresses[index].1),
             Err(_) => Some(address_or_hole(entry.get(LE))),
         }
@@ -290,23 +292,43 @@ impl<'a> ExportTable<'a> {
 
     /// First matching name in the name pointer table. Names are case sensitive.
     pub fn by_name(&self, name: &[u8], budget: &mut Budget) -> Result<Option<ExportName<'a>>> {
+        let mut first = None;
+        self.visit_name(name, budget, |entry, _| {
+            first = Some(entry);
+            Ok(false)
+        })?;
+        Ok(first)
+    }
+
+    /// Visits the entries of `name`, which a table can repeat, in the order
+    /// of the name pointer table and until `visit` returns `false`. The
+    /// search of the first one is not charged.
+    pub(crate) fn visit_name(
+        &self,
+        name: &[u8],
+        budget: &mut Budget,
+        mut visit: impl FnMut(ExportName<'a>, &mut Budget) -> Result<bool>,
+    ) -> Result<()> {
         if name.len() >= MAX_NAME {
-            return Ok(None);
+            return Ok(());
         }
         budget.work(name.len() as u64 + 1)?;
         let hash = self.name_hash.hash_one(name);
-        let first = self.by_name.partition_point(|&(key, _)| key < hash);
+        let first = self.by_name.partition_point(|&(key, _)| {
+            crate::look();
+            key < hash
+        });
         for &(_, index) in self.by_name[first..]
             .iter()
             .take_while(|&&(key, _)| key == hash)
         {
             let candidate = self.names[index as usize];
             budget.work(name.len().min(candidate.name.len()) as u64 + 1)?;
-            if candidate.name == name {
-                return Ok(Some(candidate));
+            if candidate.name == name && !visit(candidate, budget)? {
+                break;
             }
         }
-        Ok(None)
+        Ok(())
     }
 
     /// Addresses that a search of [`ExportTable::ordinals_at`] goes through.

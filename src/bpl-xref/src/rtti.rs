@@ -1407,7 +1407,7 @@ fn field_u32(image: &PeView<'_>, vmt: Va, offset: i32, budget: &mut Budget) -> R
     read_u32_at(image, Va(slot), budget)
 }
 
-fn read_u32_at(image: &PeView<'_>, va: Va, budget: &mut Budget) -> Result<Option<u32>> {
+pub(crate) fn read_u32_at(image: &PeView<'_>, va: Va, budget: &mut Budget) -> Result<Option<u32>> {
     let Some(raw) = read_span(image, va, 4, budget)? else {
         return Ok(None);
     };

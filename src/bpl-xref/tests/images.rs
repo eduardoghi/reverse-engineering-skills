@@ -2,8 +2,11 @@
 
 #![forbid(unsafe_code)]
 
-use bpl_xref::images::{ImageSet, ModuleLink};
-use bpl_xref::{Budget, Error, PeKind, PeView};
+use bpl_xref::images::{CellTarget, External, ImageSet, ImageVa, ModuleLink, Unresolved};
+use bpl_xref::program::{ProgramSet, Supposing, Supposition};
+use bpl_xref::{
+    Budget, Error, ForwarderTarget, ImportTarget, Limits, PeKind, PeView, TableState, Va,
+};
 
 #[path = "support/class_images.rs"]
 mod class_images;
@@ -20,6 +23,37 @@ fn views(files: &[Vec<u8>]) -> Vec<PeView<'_>> {
 fn set<'a>(views: &'a [PeView<'a>]) -> ImageSet<'a> {
     let views: Vec<_> = views.iter().collect();
     ImageSet::build(&views, &mut Budget::default()).unwrap()
+}
+
+const GIVEN: ProgramSet = ProgramSet::of(Supposition::GivenModules);
+
+/// What the cell at `cell` of the image at `image` holds.
+fn follow<'a>(set: &ImageSet<'a>, image: usize, cell: u32) -> CellTarget<'a> {
+    set.follow(image, Va(u64::from(cell)), &mut Budget::default())
+        .unwrap()
+}
+
+fn address(image: usize, va: u32, program: ProgramSet) -> CellTarget<'static> {
+    CellTarget::Address(Supposing {
+        fact: ImageVa {
+            image,
+            va: Va(u64::from(va)),
+        },
+        program,
+    })
+}
+
+/// An address that an import leads to.
+fn given(image: usize, va: u32) -> CellTarget<'static> {
+    address(image, va, GIVEN)
+}
+
+/// Why the import in the cell leads nowhere.
+fn why<'a>(set: &ImageSet<'a>, image: usize, cell: u32) -> Unresolved<'a> {
+    match follow(set, image, cell) {
+        CellTarget::External(external) => external.why,
+        other => panic!("{other:?}"),
+    }
 }
 
 /// The image that each import descriptor of the first image leads to.
@@ -86,4 +120,287 @@ fn an_image_of_64_bits_is_refused() {
     assert_eq!(views[0].kind(), PeKind::Pe32Plus);
     let set = ImageSet::build(&[&views[0]], &mut Budget::default());
     assert!(matches!(set.err(), Some(Error::Malformed(_))));
+}
+
+#[test]
+fn ordinals_holes_and_absent_symbols_are_apart() {
+    let mut lib = Package::new("lib.bpl");
+    let first = lib.method();
+    let second = lib.method();
+    lib.export("First", first);
+    let hole = lib.export_ordinal(0);
+    let unnamed = lib.export_ordinal(second);
+    let mut app = Package::new("app.bpl");
+    let by_name = app.import("lib.bpl", "First");
+    let by_ordinal = app.import_ordinal("lib.bpl", unnamed);
+    let of_hole = app.import_ordinal("lib.bpl", hole);
+    let past_end = app.import_ordinal("lib.bpl", unnamed + 1);
+    let absent = app.import("lib.bpl", "Absent");
+    let files = [app.build(), lib.build()];
+    let views = views(&files);
+    let set = set(&views);
+    assert_eq!(
+        set.images()[1].exports().status().state(),
+        TableState::Complete
+    );
+    assert_eq!(follow(&set, 0, by_name), given(1, first));
+    assert_eq!(follow(&set, 0, by_ordinal), given(1, second));
+    for slot in [of_hole, past_end, absent] {
+        assert_eq!(why(&set, 0, slot), Unresolved::NotExported);
+    }
+}
+
+#[test]
+fn a_symbol_of_another_module_is_named_and_not_followed() {
+    let mut core = Package::new("core.dll");
+    let real = core.method();
+    core.export("Real", real);
+    let mut lib = Package::new("lib.bpl");
+    lib.forward("Thing", "core.Real");
+    let mut app = Package::new("app.bpl");
+    let slot = app.import("lib.bpl", "Thing");
+    let files = [app.build(), lib.build(), core.build()];
+    let views = views(&files);
+    let set = set(&views);
+    let Unresolved::Forwarded(forwarder) = why(&set, 0, slot) else {
+        panic!("not forwarded");
+    };
+    assert_eq!(forwarder.module, b"core");
+    assert_eq!(forwarder.target, ForwarderTarget::Name(b"Real"));
+}
+
+#[test]
+fn a_name_exported_twice_leads_to_one_address_or_to_none() {
+    let mut lib = Package::new("lib.bpl");
+    let one = lib.method();
+    let other = lib.method();
+    lib.export("Same", one);
+    lib.export("Same", one);
+    lib.export("Differs", one);
+    lib.export("Differs", other);
+    lib.forward("Mixed", "core.Real");
+    lib.export("Mixed", other);
+    let mut app = Package::new("app.bpl");
+    let same = app.import("lib.bpl", "Same");
+    let differs = app.import("lib.bpl", "Differs");
+    let mixed = app.import("lib.bpl", "Mixed");
+    let files = [app.build(), lib.build()];
+    let views = views(&files);
+    let set = set(&views);
+    assert_eq!(follow(&set, 0, same), given(1, one));
+    assert_eq!(why(&set, 0, differs), Unresolved::SymbolAmbiguous);
+    assert_eq!(why(&set, 0, mixed), Unresolved::SymbolAmbiguous);
+}
+
+/// A damaged table may have lost the symbol, so it never says that the
+/// module does not export it. What it still has is used.
+#[test]
+fn a_damaged_export_table_does_not_deny_a_symbol() {
+    let mut lib = Package::new("lib.bpl");
+    let thing = lib.method();
+    lib.export("Thing", thing);
+    lib.export("Broken", class_images::BASE + 0x7fff_0000);
+    let mut app = Package::new("app.bpl");
+    let kept = app.import("lib.bpl", "Thing");
+    let broken = app.import("lib.bpl", "Broken");
+    let absent = app.import("lib.bpl", "Absent");
+    let app = app.build();
+    let files = [app.clone(), lib.build()];
+    let views_ = views(&files);
+    let some = set(&views_);
+    assert_eq!(
+        some.images()[1].exports().status().state(),
+        TableState::Partial
+    );
+    assert_eq!(follow(&some, 0, kept), given(1, thing));
+    assert_eq!(why(&some, 0, broken), Unresolved::Unreadable);
+    assert_eq!(why(&some, 0, absent), Unresolved::Unreadable);
+
+    // Without its names the table has only ordinals.
+    lib.missing_names = 0x10_0000;
+    let files = [app, lib.build()];
+    let views_ = views(&files);
+    let none = set(&views_);
+    assert_eq!(why(&none, 0, kept), Unresolved::Unreadable);
+}
+
+/// What an import says rests on the image given for its module, and what the
+/// set says about its modules rests on nothing else.
+#[test]
+fn an_answer_says_that_it_supposes_the_image_given_for_a_module() {
+    let mut lib = Package::new("lib.bpl");
+    let thing = lib.method();
+    lib.export("Thing", thing);
+    lib.export("Twice", thing);
+    lib.export("Twice", thing + 1);
+    lib.forward("Taken", "core.Real");
+    let mut app = Package::new("app.bpl");
+    let here = app.method();
+    app.align();
+    let own = app.pointer(here);
+    let found = app.import("lib.bpl", "Thing");
+    let absent = app.import("lib.bpl", "Absent");
+    let twice = app.import("lib.bpl", "Twice");
+    let taken = app.import("lib.bpl", "Taken");
+    let missing = app.import("none.bpl", "Thing");
+    let files = [app.build(), lib.build()];
+    let views = views(&files);
+    let set = set(&views);
+    assert_eq!(follow(&set, 0, own), address(0, here, ProgramSet::EMPTY));
+    let CellTarget::Address(found) = follow(&set, 0, found) else {
+        panic!("not found");
+    };
+    assert_eq!(found.assert_under(ProgramSet::EMPTY), None);
+    assert_eq!(found.assert_under(GIVEN).unwrap().image, 1);
+    for slot in [absent, twice, taken] {
+        assert_eq!(why(&set, 0, slot).program(), GIVEN);
+    }
+    assert_eq!(why(&set, 0, missing).program(), ProgramSet::EMPTY);
+    assert_eq!(Unresolved::Unreadable.program(), GIVEN);
+    assert_eq!(Unresolved::ModuleAmbiguous.program(), ProgramSet::EMPTY);
+}
+
+#[test]
+fn an_import_of_a_module_of_two_images_is_not_chosen() {
+    let mut files = Vec::new();
+    for padding in 0..2 {
+        let mut lib = Package::new("lib.bpl");
+        lib.put(&vec![0x90; padding]);
+        let thing = lib.method();
+        lib.export("Thing", thing);
+        files.push(lib.build());
+    }
+    let mut app = Package::new("app.bpl");
+    let slot = app.import("lib.bpl", "Thing");
+    files.push(app.build());
+    let views = views(&files);
+    let set = set(&views);
+    assert_eq!(
+        follow(&set, 2, slot),
+        CellTarget::External(External {
+            module: b"lib.bpl",
+            symbol: ImportTarget::Name {
+                hint: 0,
+                name: b"Thing"
+            },
+            why: Unresolved::ModuleAmbiguous,
+        })
+    );
+}
+
+/// The loader replaces the bytes of a slot, so none of them is read from the
+/// file, not even when the slot covers only a part of the cell.
+#[test]
+fn a_cell_is_read_from_the_file_only_when_no_import_fills_a_byte_of_it() {
+    let mut app = Package::new("app.bpl");
+    let target = app.method();
+    app.align();
+    let cells = [0; 5].map(|_| app.pointer(target));
+    app.import("lib.bpl", "Thing");
+    app.import_again(cells[2] + 2);
+    let files = [app.build()];
+    let views = views(&files);
+    let set = set(&views);
+    assert_eq!(
+        set.images()[0].imports().status().state(),
+        TableState::Complete
+    );
+    let own = address(0, target, ProgramSet::EMPTY);
+    assert_eq!(
+        cells.map(|cell| follow(&set, 0, cell) == own),
+        [true, true, false, false, true]
+    );
+    // The first and the last byte of the slot, and the cells beside it.
+    let slot = cells[2] + 2;
+    for (cell, read) in [
+        (slot - 4, true),
+        (slot - 3, false),
+        (slot + 3, false),
+        (slot + 4, true),
+    ] {
+        let seen = follow(&set, 0, cell);
+        assert_eq!(seen != CellTarget::Unreadable, read, "{cell:#x}");
+    }
+    assert_eq!(why(&set, 0, slot), Unresolved::ModuleMissing);
+}
+
+/// The slots that a damaged table lost cannot be told from other cells.
+#[test]
+fn a_damaged_import_table_leaves_no_cell_to_the_file() {
+    let mut app = Package::new("app.bpl");
+    let target = app.method();
+    app.align();
+    let cell = app.pointer(target);
+    let slot = app.import("lib.bpl", "Thing");
+    let before = app.build();
+    app.import_again(slot + 2);
+    let files = [before, app.build()];
+    let views = views(&files);
+    let own = address(0, target, ProgramSet::EMPTY);
+    for (view, state, seen) in [
+        (&views[0], TableState::Complete, own),
+        (&views[1], TableState::Partial, CellTarget::Unreadable),
+    ] {
+        let set = ImageSet::build(&[view], &mut Budget::default()).unwrap();
+        assert_eq!(set.images()[0].imports().status().state(), state);
+        assert_eq!(follow(&set, 0, cell), seen);
+    }
+}
+
+#[test]
+fn a_cell_without_file_bytes_is_unreadable() {
+    let files = [Package::new("app.bpl").build()];
+    let views = views(&files);
+    let set = set(&views);
+    for cell in [0, 4, class_images::BASE + 0x7fff_0000, u32::MAX] {
+        assert_eq!(follow(&set, 0, cell), CellTarget::Unreadable);
+    }
+}
+
+/// Any budget gives the whole answer or the quota that refused it.
+#[test]
+fn a_smaller_budget_refuses_and_never_changes_an_answer() {
+    let mut lib = Package::new("lib.bpl");
+    let thing = lib.method();
+    lib.export("Thing", thing);
+    let mut app = Package::new("app.bpl");
+    let slot = app.import("lib.bpl", "Thing");
+    let files = [app.build(), lib.build(), lib.build()];
+    let views = views(&files);
+    let views: Vec<_> = views.iter().collect();
+    let answer = |budget: &mut Budget| {
+        let set = ImageSet::build(&views, budget)?;
+        let target = set.follow(0, Va(u64::from(slot)), budget)?;
+        Ok((set.images().len(), target))
+    };
+    let mut whole = Budget::default();
+    assert_eq!(answer(&mut whole).unwrap(), (2, given(1, thing)));
+    let used = whole.used();
+    let steps = |total: u64| (0..total).step_by((total / 97) as usize + 1);
+    for work in steps(used.work) {
+        let limits = Limits {
+            work,
+            ..Limits::default()
+        };
+        assert!(matches!(
+            answer(&mut Budget::new(limits)),
+            Err(Error::Limit("work"))
+        ));
+    }
+    for memory_bytes in steps(used.memory_bytes) {
+        let limits = Limits {
+            memory_bytes,
+            ..Limits::default()
+        };
+        assert!(matches!(
+            answer(&mut Budget::new(limits)),
+            Err(Error::Limit("memory"))
+        ));
+    }
+    let limits = Limits {
+        work: used.work,
+        memory_bytes: used.memory_bytes,
+        ..Limits::default()
+    };
+    assert!(answer(&mut Budget::new(limits)).is_ok());
 }

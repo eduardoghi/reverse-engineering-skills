@@ -107,3 +107,96 @@ fn the_heap_of_a_set_is_charged() {
         (images + links * size_of::<ModuleLink>()) as u64
     );
 }
+
+/// Runs `query` with a new budget and returns the work it paid, the looks it
+/// took and its answer.
+fn counted<R>(query: impl FnOnce(&mut Budget) -> R) -> (u64, u64, R) {
+    let mut budget = Budget::default();
+    crate::LOOKED.set(0);
+    let answer = query(&mut budget);
+    (budget.used().work, crate::LOOKED.get(), answer)
+}
+
+/// Following a cell pays before it runs for the looks of its searches and the
+/// bytes it reads. Each package has one table large enough that its search
+/// costs more than the rest of the charge, so that every search is needed.
+#[test]
+fn following_a_cell_pays_for_its_searches() {
+    const MANY: usize = 2048;
+    for large in ["slots", "sections", "forwarders", "exports"] {
+        let many = |name| if large == name { MANY } else { 1 };
+        let mut lib = Package::new("lib.bpl");
+        let first = lib.method();
+        lib.export("TF", first);
+        for n in 0..many("forwarders") {
+            lib.forward(&format!("F{n:04}"), "core.X");
+        }
+        for n in 0..many("exports") {
+            lib.export(&format!("E{n:04}"), class_images::BASE + 0x1000 + n as u32);
+        }
+        let last = lib.export_ordinal(first);
+        let mut app = Package::new("app.bpl");
+        app.more_sections = if large == "sections" { 64 } else { 0 };
+        app.align();
+        let own = app.pointer(class_images::BASE);
+        let mut slots = vec![
+            app.import("lib.bpl", "TF"),
+            app.import_ordinal("lib.bpl", 1),
+            app.import_ordinal("lib.bpl", last),
+            app.import("lib.bpl", "F0000"),
+            app.import("lib.bpl", "None"),
+            app.import("none.bpl", "TF"),
+        ];
+        for n in 0..many("slots") {
+            slots.push(app.import("lib.bpl", &format!("E{n:04}")));
+        }
+        let (app, lib) = (app.build(), lib.build());
+        let views = [&app, &lib].map(|data| parse(data));
+        let set = ImageSet::build(&views.each_ref(), &mut Budget::default()).unwrap();
+        let cells = slots.iter().chain([&own, &(class_images::BASE + 7)]);
+        let mut tightest = u64::MAX;
+        for (at, &cell) in cells.enumerate() {
+            // The dword of a cell that no import fills.
+            let bytes = if at < slots.len() { 0 } else { 4 };
+            let (paid, looked, _) = counted(|budget| {
+                let cell = Va(u64::from(cell));
+                set.follow(0, cell, budget).unwrap()
+            });
+            assert!(looked > 0 && looked + bytes <= paid, "{large}, {cell:#x}");
+            tightest = tightest.min(paid - looked - bytes);
+        }
+        // Any search left out would be more than what is paid over them.
+        assert!(tightest < 7, "{large}: {tightest}");
+    }
+}
+
+/// An export costs a search of the ordinals, and one found by its name costs
+/// a search of the names and one of the ordinals for each entry that has it.
+/// The names are short, so that their bytes do not pay for a search.
+#[test]
+fn an_export_pays_for_each_search_that_finds_it() {
+    const MANY: usize = 4096;
+    let mut lib = Package::new("lib.bpl");
+    let code = lib.method();
+    lib.method();
+    lib.export("N", code);
+    lib.export("R", code);
+    lib.export("R", code + 1);
+    for n in 0..MANY {
+        lib.forward(&format!("F{n:04}"), "core.X");
+    }
+    let mut app = Package::new("app.bpl");
+    app.import("lib.bpl", "N");
+    app.import("lib.bpl", "R");
+    app.import_ordinal("lib.bpl", 1);
+    let (app, lib) = (app.build(), lib.build());
+    let views = [&app, &lib].map(|data| parse(data));
+    let set = ImageSet::build(&views.each_ref(), &mut Budget::default()).unwrap();
+    let imports: Vec<_> = set.images()[0].imports().entries().collect();
+    assert_eq!(imports.len(), 3);
+    for (_, import) in imports {
+        let (paid, looked, _) = counted(|budget| set.resolve_import(0, import, budget).unwrap());
+        assert!(looked <= paid, "{looked} looks for {paid}");
+        assert!(paid - looked < search_work(MANY) - 1);
+    }
+}
