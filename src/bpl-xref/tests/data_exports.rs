@@ -305,7 +305,7 @@ fn a_refused_quota_never_turns_a_data_name_into_a_digest_or_a_non_start() {
     let (full, used) = run(512 << 20);
     assert_eq!(full.unwrap(), Fingerprint::Data);
     let mut partial = 0;
-    for work in used.saturating_sub(200)..used {
+    for work in 0..used {
         match run(work).0 {
             Ok(Fingerprint::Partial(Partial {
                 cause: Cause::Budget(CfgResource::ParentWork),
@@ -428,4 +428,34 @@ fn a_refused_search_of_the_name_is_not_a_missing_start() {
         })
     );
     assert!(fingerprinter.label(&mut analysis, va(0x1200)).is_err());
+}
+
+#[test]
+fn a_name_of_code_that_gives_no_start_keeps_the_answer_of_the_bytes() {
+    // Outside executable code no name starts a function, so only the kinds
+    // of the names keep such an address from being data.
+    let at = DATA_RVA + 0x900;
+    for other in ["@Unit@Run$qqrv", "Run"] {
+        let mut pe = Pe::new();
+        pe.export("@Unit@TClass@", at);
+        assert_eq!(fingerprint_of(&pe.build(), 0, at), Fingerprint::Data);
+        pe.export(other, at);
+        let both = fingerprint_of(&pe.build(), 0, at);
+        assert!(matches!(both, Fingerprint::Partial(_)), "{other}: {both:?}");
+    }
+}
+
+#[test]
+fn the_line_of_a_digest_ends_with_the_name_of_the_address() {
+    let mut pe = Pe::new();
+    pe.code(0x1200, &[0x31, 0xc0, 0xc3]);
+    pe.export("@Unit@Run$qqrv", 0x1200);
+    let file = pe.build();
+    let mut out = Vec::new();
+    let mut budget = budget();
+    let image = PeView::parse(&file, &mut budget).unwrap();
+    fingerprint::run(&mut out, &image, &["401200".to_owned()], 0, &mut budget).unwrap();
+    let line = String::from_utf8(out).unwrap();
+    assert!(line.starts_with("v2:"), "{line}");
+    assert!(line.ends_with("  0x00401200 @Unit@Run$qqrv\n"), "{line}");
 }
