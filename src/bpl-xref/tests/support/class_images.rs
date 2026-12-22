@@ -1,10 +1,13 @@
 //! Synthetic packages whose classes are tied by exports and imports, shared
-//! by the tests of the images, the classes and the slots and the accounting
-//! tests of the library. Every name is made up.
+//! by the tests of the images and of the classes and by the accounting tests
+//! of the library. Every name is made up.
 
 #![allow(dead_code)]
 
 pub const BASE: u32 = 0x40_0000;
+/// From the first cell of a class to the field for its parent.
+pub const PARENT: u32 = 4 * PARENT_SLOT as u32;
+const PARENT_SLOT: usize = 10;
 const TEXT_RVA: u32 = 0x1000;
 const HEADERS: usize = 0x1000;
 const OPTIONAL: usize = 0x98;
@@ -49,7 +52,7 @@ pub struct Package {
 /// The parts of a class that a test sets, all absent by default.
 #[derive(Clone, Copy, Default)]
 pub struct Class<'n> {
-    pub name: &'n str,
+    pub name: &'n [u8],
     /// The cell that names the parent, 0 for a root.
     pub parent: u32,
     /// The interface table and the published fields.
@@ -181,7 +184,7 @@ impl Package {
 
     pub fn class(&mut self, class: Class<'_>) -> Vmt {
         let name = self.put(&[class.name.len() as u8]);
-        self.put(class.name.as_bytes());
+        self.put(class.name);
         self.align();
         let cell = self.here();
         // The slots after the parent are those of the methods of `TObject`.
@@ -192,7 +195,7 @@ impl Package {
         slots[1] = class.interfaces;
         slots[5] = class.fields;
         slots[8] = name;
-        slots[10] = class.parent;
+        slots[PARENT_SLOT] = class.parent;
         for (back, &method) in class.inherited.iter().enumerate() {
             slots[count - 1 - back] = method;
         }

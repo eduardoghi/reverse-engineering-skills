@@ -10,6 +10,7 @@ mod calls;
 pub mod case;
 pub mod cfg;
 pub mod claim;
+pub mod classes;
 pub mod code_index;
 mod commands;
 pub mod dataflow;
@@ -30,6 +31,10 @@ mod strings;
 mod symbols;
 #[cfg(test)]
 mod test_alloc;
+
+#[cfg(test)]
+#[path = "../tests/support/class_images.rs"]
+mod class_images;
 
 // Comparisons and looks of the searches in the tables of an image, counted
 // apart from what their callers charge, so that the tests compare both.

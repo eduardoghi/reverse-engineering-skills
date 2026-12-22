@@ -2,12 +2,8 @@
 //! done. Names are synthetic.
 
 use super::*;
+use crate::class_images::{self, Class, Package};
 use crate::test_alloc;
-
-#[path = "../../tests/support/class_images.rs"]
-mod class_images;
-
-use class_images::{Class, Package};
 
 fn parse(data: &[u8]) -> PeView<'_> {
     PeView::parse(data, &mut Budget::default()).unwrap()
@@ -77,7 +73,7 @@ fn two_images_with_one_identity_are_refused() {
 fn the_heap_of_a_set_is_charged() {
     let mut lib = Package::new("lib.bpl");
     let base = lib.class(Class {
-        name: "TBase",
+        name: b"TBase",
         ..Class::default()
     });
     lib.export("TBase", base.vmt);

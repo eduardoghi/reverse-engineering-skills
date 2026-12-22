@@ -1,0 +1,200 @@
+//! The charges of the classes against counts made where the work is done.
+//! Names are synthetic.
+
+use super::*;
+use crate::class_images::{BASE, Class, PARENT, Package, Vmt};
+use crate::test_alloc;
+use crate::{ImportTable, PeView};
+
+fn parse(data: &[u8]) -> PeView<'_> {
+    PeView::parse(data, &mut Budget::default()).unwrap()
+}
+
+/// Runs `query` with a new budget and returns the work it paid, the looks it
+/// took and its answer.
+fn counted<R>(query: impl FnOnce(&mut Budget) -> R) -> (u64, u64, R) {
+    let mut budget = Budget::default();
+    crate::LOOKED.set(0);
+    let answer = query(&mut budget);
+    (budget.used().work, crate::LOOKED.get(), answer)
+}
+
+/// The heap that `query` had at once, at most, and the memory it paid.
+fn heap(query: impl FnOnce(&mut Budget)) -> (i64, i64) {
+    let mut budget = Budget::default();
+    test_alloc::start();
+    query(&mut budget);
+    let report = test_alloc::stop();
+    (report.peak_real, budget.used().memory_bytes as i64)
+}
+
+fn class(package: &mut Package, name: &str, parent: u32) -> Vmt {
+    package.class(Class {
+        name: name.as_bytes(),
+        parent,
+        ..Class::default()
+    })
+}
+
+fn va(at: u32) -> Va {
+    Va(u64::from(at))
+}
+
+/// Bytes of the dword of a cell.
+const DWORD: u64 = 4;
+
+/// Finding a class, following a cell and reading a parent each pay before
+/// they run for the looks of their searches and the bytes they read. Each
+/// pair of packages has one table large enough that its search costs more
+/// than the rest of the charge, so that every search is needed.
+#[test]
+fn each_question_about_a_class_pays_for_its_searches() {
+    const MANY: usize = 2048;
+    for large in ["slots", "sections", "classes"] {
+        let many = |name| if large == name { MANY } else { 1 };
+        let mut lib = Package::new("lib.bpl");
+        let first = class(&mut lib, "TFirst", 0);
+        for n in 0..many("classes") {
+            class(&mut lib, &format!("T{n:04}"), first.cell);
+        }
+        lib.export("TF", first.vmt);
+        let mut app = Package::new("app.bpl");
+        app.more_sections = if large == "sections" { 64 } else { 0 };
+        let slot = app.import("lib.bpl", "TF");
+        for _ in 0..many("slots") {
+            app.import("lib.bpl", "None");
+        }
+        let own = class(&mut app, "TOwn", slot);
+        let below = class(&mut app, "TBelow", own.cell);
+        let (app, lib) = (app.build(), lib.build());
+        let views = [&app, &lib].map(|data| parse(data));
+        let set = ImageSet::build(&views.each_ref(), &mut Budget::default()).unwrap();
+        let world = ClassWorld::build(&set, &mut Budget::default()).unwrap();
+        // The dwords that each one reads from the file.
+        for (cell, dwords) in [(slot, 0), (own.cell, 1), (below.cell, 1), (BASE + 7, 1)] {
+            let at = ImageVa {
+                image: 0,
+                va: va(cell),
+            };
+            let (paid, looked, _) = counted(|budget| world.follow(at, budget).unwrap());
+            assert!(looked + dwords * DWORD <= paid, "{large}, {cell:#x}");
+        }
+        for (image, class, dwords) in [(0, own, 1), (0, below, 2), (1, first, 1)] {
+            let vmt = ImageVa {
+                image,
+                va: va(class.vmt),
+            };
+            let (paid, looked, found) = counted(|budget| world.find(vmt, budget).unwrap());
+            assert!(found.is_some() && looked <= paid, "{large}");
+            let field = ImageVa {
+                image,
+                va: va(class.cell + PARENT),
+            };
+            let (paid, looked, _) = counted(|budget| world.follow_parent(field, budget).unwrap());
+            assert!(looked + dwords * DWORD <= paid, "{large}");
+        }
+    }
+}
+
+/// Classes in one image with the parent of each, by its position.
+fn shape(count: usize, parent: impl Fn(usize) -> Option<usize>) -> Vec<u8> {
+    let mut app = Package::new("");
+    let classes: Vec<_> = (0..count)
+        .map(|n| class(&mut app, &format!("T{n:04}"), 0))
+        .collect();
+    for n in 0..count {
+        if let Some(parent) = parent(n) {
+            app.patch(classes[n].cell + PARENT, classes[parent].cell);
+        }
+    }
+    app.build()
+}
+
+const COUNT: usize = 500;
+
+/// One cycle, one line and a tree of [`COUNT`] classes.
+fn shapes() -> [Vec<u8>; 3] {
+    [
+        shape(COUNT, |n| Some((n + 1) % COUNT)),
+        shape(COUNT, |n| n.checked_sub(1)),
+        shape(COUNT, |n| (n > 0).then(|| (n - 1) / 3)),
+    ]
+}
+
+/// Puts back in `world`, of one image, the links as they were read.
+fn relink(world: &mut ClassWorld<'_, '_>) {
+    let set = world.set;
+    for (at, entry) in set.images()[0].classes().classes().iter().enumerate() {
+        let id = ClassId(at as u32);
+        let link = world.read_parent(0, id, entry.vmt, &mut Budget::default());
+        world.nodes[at].link = link.unwrap().0;
+    }
+}
+
+/// Cutting the cycles pays for each step and for its buffer.
+#[test]
+fn cutting_the_cycles_pays_for_each_step() {
+    let mut most = 0;
+    for data in shapes() {
+        let view = parse(&data);
+        let set = ImageSet::build(&[&view], &mut Budget::default()).unwrap();
+        let mut world = ClassWorld::build(&set, &mut Budget::default()).unwrap();
+        relink(&mut world);
+        let (paid, looked, ()) = counted(|budget| world.cut_cycles(budget).unwrap());
+        assert!(looked <= paid, "{looked} looks for {paid}");
+        most = most.max(looked);
+        relink(&mut world);
+        let (peak, paid) = heap(|budget| world.cut_cycles(budget).unwrap());
+        assert!(peak > 0 && peak <= paid, "{peak} bytes for {paid}");
+    }
+    // The bound is reached, so it cannot be smaller.
+    assert_eq!(most, 3 * COUNT as u64);
+}
+
+/// Every buffer of a world is charged before it exists.
+#[test]
+fn the_heap_of_a_world_is_charged() {
+    let mut lib = Package::new("lib.bpl");
+    let base = class(&mut lib, "TBase", 0);
+    lib.export("TBase", base.vmt);
+    let mut app = Package::new("app.bpl");
+    let inside = app.import("lib.bpl", "TBase");
+    let outside = app.import("none.bpl", "TOther");
+    for n in 0..300 {
+        let parent = if n % 3 == 0 { outside } else { inside };
+        class(&mut app, &format!("T{n:04}"), parent);
+    }
+    let files = [app.build(), lib.build()];
+    let views = files.each_ref().map(|data| parse(data));
+    let set = ImageSet::build(&views.each_ref(), &mut Budget::default()).unwrap();
+    let mut external = 0;
+    let (peak, paid) = heap(|budget| {
+        let world = ClassWorld::build(&set, budget).unwrap();
+        external = world.external().len();
+    });
+    assert_eq!(external, 100);
+    assert!(peak > 0 && peak <= paid, "{peak} bytes for {paid}");
+}
+
+/// A line of any length pays for the table of the classes that it saw, so
+/// the memory of one that ends soon is not above its charge.
+#[test]
+fn the_heap_of_a_line_of_classes_is_charged() {
+    let data = shape(200, |n| n.checked_sub(1));
+    let view = parse(&data);
+    let set = ImageSet::build(&[&view], &mut Budget::default()).unwrap();
+    let classes = set.images()[0].classes();
+    let imports = ImportTable::parse(&view, &mut Budget::default()).unwrap();
+    for (at, entry) in classes.classes().iter().enumerate() {
+        let mut length = 0;
+        let (peak, paid) = heap(|budget| {
+            let line = classes.ancestry(&view, &imports, entry.vmt, budget);
+            length = line.unwrap().chain.len();
+        });
+        assert_eq!(length, at + 1);
+        assert!(
+            peak > 0 && peak <= paid,
+            "{length}: {peak} bytes for {paid}"
+        );
+    }
+}

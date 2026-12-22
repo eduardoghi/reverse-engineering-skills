@@ -310,11 +310,18 @@ impl ClassIndex {
     }
 
     pub fn class(&self, vmt: Va) -> Option<&ClassEntry> {
-        let index = self
-            .classes
-            .binary_search_by_key(&vmt, |class| class.vmt)
-            .ok()?;
-        self.classes.get(index)
+        self.classes.get(self.position(vmt)?)
+    }
+
+    /// Where the class at `vmt` is in [`ClassIndex::classes`]. The search is
+    /// not charged by the index.
+    pub(crate) fn position(&self, vmt: Va) -> Option<usize> {
+        self.classes
+            .binary_search_by_key(&vmt, |class| {
+                crate::look();
+                class.vmt
+            })
+            .ok()
     }
 
     pub fn find(&self, name: &str, budget: &mut Budget) -> Result<Vec<&ClassEntry>> {
