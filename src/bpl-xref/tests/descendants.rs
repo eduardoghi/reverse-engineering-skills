@@ -6,7 +6,7 @@
 use bpl_xref::classes::{ClassId, ClassLink, ClassWorld, OpenCause, OpenSet};
 use bpl_xref::images::{ImageSet, ImageVa};
 use bpl_xref::program::{ProgramSet, Supposing, Supposition};
-use bpl_xref::{Budget, Error, Limits, PeView, Va};
+use bpl_xref::{Budget, Error, Limits, PeView, TableState, Va};
 
 #[path = "support/class_images.rs"]
 mod class_images;
@@ -337,6 +337,46 @@ fn a_list_is_closed_only_when_no_module_can_add_to_it() {
         EXPORTED
     );
     assert_eq!(opened(&|app, _| app.damaged_relocations = true), UNSEEN);
+}
+
+/// A table that lost one export may have lost that of any class, though the
+/// others are good.
+#[test]
+fn an_export_table_with_one_lost_export_opens_every_list() {
+    let mut app = Package::new("app.bpl");
+    let base = class(&mut app, "TBase", 0);
+    class(&mut app, "TLeaf", base.cell);
+    let code = app.method();
+    app.export("Good", code);
+    app.export("Broken", BASE + 0x7fff_0000);
+    let files = [app.build()];
+    let views = views(&files);
+    let set = set(&views);
+    let status = set.images()[0].exports().status();
+    assert_eq!(status.state(), TableState::Partial);
+    let world = world(&set);
+    for class in world.classes() {
+        assert_eq!(open(&world, class), EXPORTED);
+    }
+}
+
+/// An exported class keeps the other reasons that open its list.
+#[test]
+fn a_list_says_every_reason_to_be_open() {
+    let mut app = Package::new("app.bpl");
+    let base = class(&mut app, "TBase", 0);
+    let own = class(&mut app, "TOwn", 0);
+    class(&mut app, "TBroken", BASE + 0x7fff_0000);
+    app.export("@App@TBase@", base.vmt);
+    app.damaged_relocations = true;
+    let files = [app.build()];
+    let views = views(&files);
+    let set = set(&views);
+    let world = world(&set);
+    let both = INVALID.with(OpenCause::UnseenClasses);
+    assert_eq!(open(&world, find(&world, 0, own)), both);
+    let all = both.with(OpenCause::Exported);
+    assert_eq!(open(&world, find(&world, 0, base)), all);
 }
 
 /// The list of a class of `app` and the names of the classes of the world.
