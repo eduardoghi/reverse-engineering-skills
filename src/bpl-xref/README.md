@@ -22,16 +22,18 @@ and safe to write to a terminal. The text is a development format.
 The first `--` ends the options of every command, so a file or a needle that starts with
 a dash can follow it, as in `bpl-xref str FILE -- -x`. It stands after the command name.
 
-When the reader of standard output closes the pipe, as in `bpl-xref ... | head`, the
-command ends without a message and with status 141, the one a shell shows for a program
-that `SIGPIPE` ended. The Rust runtime ignores the signal, so the binary tells the case
-from the error of the write, of kind `BrokenPipe`, which the standard library also gives
-to `ERROR_BROKEN_PIPE` and `ERROR_NO_DATA` on Windows. Any other error of the output,
-such as a full disk, prints `bpl-xref: cannot write output: ERROR` and exits with status
-1, without naming the file that was analysed. Both rules hold for the help texts too. A
-command that has nothing to write to a closed pipe keeps its own status and message.
+When the reader of standard output leaves, as in `bpl-xref ... | head`, the command ends
+without a message and with status 141, the one a shell shows for a program that
+`SIGPIPE` ended. The Rust runtime ignores the signal, so the binary tells the case from
+the error of the write. It is of kind `BrokenPipe`, which the standard library also gives
+to `ERROR_BROKEN_PIPE` and `ERROR_NO_DATA` on Windows, or of kind `ConnectionReset` when
+the output is a socket, as some programs give their children, and its reader closes it
+with data still unread. Any other error of the output, such as a full disk, prints
+`bpl-xref: cannot write output: ERROR` and exits with status 1, without naming the file
+that was analysed. These rules hold for the help texts too. A command that has nothing to
+write to a reader that left keeps its own status and message.
 
-Diagnostics go to standard error under the same rules. A closed pipe there, as in
+Diagnostics go to standard error under the same rules. A reader that left there, as in
 `2>&1 | head`, also gives status 141. A diagnostic lost to any other error leaves a
 failed run with its status 1 or 2, and makes a run that would have succeeded exit with
 status 1, since its summary or warnings are gone.

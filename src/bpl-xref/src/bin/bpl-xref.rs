@@ -54,10 +54,15 @@ fn main() -> ExitCode {
 /// for a program that `SIGPIPE` ended.
 const CLOSED_PIPE: u8 = 141;
 
-/// The standard library gives this kind to `EPIPE` and, on Windows, to
-/// `ERROR_BROKEN_PIPE` and `ERROR_NO_DATA`.
-fn closed_pipe(error: &io::Error) -> bool {
-    error.kind() == io::ErrorKind::BrokenPipe
+/// Whether `error` says that the reader of a stream left. The standard
+/// library gives `BrokenPipe` to `EPIPE` and, on Windows, to
+/// `ERROR_BROKEN_PIPE` and `ERROR_NO_DATA`. A socket closed with data still
+/// unread gives `ConnectionReset` to a write that was waiting for its reader.
+fn reader_left(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
+    )
 }
 
 /// Standard output, which keeps the error that stopped it. The commands of
@@ -130,7 +135,7 @@ fn note(message: fmt::Arguments<'_>) -> Result<(), Failure> {
 /// The exit status after `error` stopped a write of a run that would end
 /// with `status`.
 fn status_after(error: &io::Error, status: u8) -> ExitCode {
-    ExitCode::from(if closed_pipe(error) {
+    ExitCode::from(if reader_left(error) {
         CLOSED_PIPE
     } else {
         status
@@ -145,10 +150,10 @@ fn finish(status: u8, message: fmt::Arguments<'_>) -> ExitCode {
     }
 }
 
-/// Ends a run whose answer standard output did not take. A closed pipe ends
-/// it in silence, as `SIGPIPE` would.
+/// Ends a run whose answer standard output did not take. A reader that left
+/// ends it in silence, as `SIGPIPE` would.
 fn output_failed(error: &io::Error) -> ExitCode {
-    if !closed_pipe(error) {
+    if !reader_left(error) {
         // The status stays that of the output, whatever stderr does.
         let _ = diagnose(format_args!("bpl-xref: cannot write output: {error}"));
     }
@@ -1346,7 +1351,7 @@ mod tests {
     use std::cell::Cell;
     use std::io::{self, Write};
 
-    use super::{Tracked, closed_pipe, hidden, parse_depth, shown, write_through};
+    use super::{Tracked, hidden, parse_depth, reader_left, shown, write_through};
 
     /// Fails each call with the next error of `errors`, then takes the rest.
     struct Failing(Vec<io::ErrorKind>);
@@ -1436,18 +1441,19 @@ mod tests {
 
     #[test]
     fn only_a_reader_that_left_is_a_closed_pipe() {
-        assert!(closed_pipe(&io::ErrorKind::BrokenPipe.into()));
-        assert!(!closed_pipe(&io::ErrorKind::StorageFull.into()));
-        assert!(!closed_pipe(&io::ErrorKind::WriteZero.into()));
+        assert!(reader_left(&io::ErrorKind::BrokenPipe.into()));
+        assert!(reader_left(&io::ErrorKind::ConnectionReset.into()));
+        assert!(!reader_left(&io::ErrorKind::StorageFull.into()));
+        assert!(!reader_left(&io::ErrorKind::WriteZero.into()));
         // `ERROR_BROKEN_PIPE` and `ERROR_NO_DATA` of Windows, and `EPIPE`
         // elsewhere.
         let codes: &[i32] = if cfg!(windows) { &[109, 232] } else { &[32] };
         for &code in codes {
-            assert!(closed_pipe(&io::Error::from_raw_os_error(code)), "{code}");
+            assert!(reader_left(&io::Error::from_raw_os_error(code)), "{code}");
         }
         // `ERROR_DISK_FULL` of Windows, `ENOSPC` elsewhere.
         let full = if cfg!(windows) { 112 } else { 28 };
-        assert!(!closed_pipe(&io::Error::from_raw_os_error(full)));
+        assert!(!reader_left(&io::Error::from_raw_os_error(full)));
     }
 
     /// Every control, format character and line separator of Unicode 16, and

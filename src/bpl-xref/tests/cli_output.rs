@@ -5,7 +5,15 @@
 
 use std::ffi::{OsStr, OsString};
 use std::io::Read;
+#[cfg(target_os = "linux")]
+use std::io::{ErrorKind, Write};
+#[cfg(target_os = "linux")]
+use std::os::fd::OwnedFd;
+#[cfg(target_os = "linux")]
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+#[cfg(target_os = "linux")]
+use std::process::Child;
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
 
@@ -237,6 +245,104 @@ fn a_reader_that_leaves_halfway_ends_the_answer_silently() {
         (output.status.code(), text(&output.stderr)),
         (Some(CLOSED_PIPE), String::new())
     );
+    std::fs::remove_file(path).unwrap();
+}
+
+/// A socket whose send buffer is full, so that the first write of a child
+/// waits, and the end that would read it.
+#[cfg(target_os = "linux")]
+fn full_socket() -> (UnixStream, UnixStream) {
+    let (mut writer, reader) = UnixStream::pair().unwrap();
+    writer.set_nonblocking(true).unwrap();
+    for size in [65536, 4096, 1] {
+        loop {
+            match writer.write(&vec![0; size]) {
+                Ok(_) => {}
+                Err(error) if error.kind() == ErrorKind::WouldBlock => break,
+                Err(error) => panic!("{error}"),
+            }
+        }
+    }
+    writer.set_nonblocking(false).unwrap();
+    (writer, reader)
+}
+
+/// Waits until `child`, which has one thread, sleeps or has ended. With a
+/// full socket, it sleeps in its write.
+#[cfg(target_os = "linux")]
+fn wait_until_asleep(child: &Child) {
+    let path = format!("/proc/{}/stat", child.id());
+    loop {
+        let stat = std::fs::read_to_string(&path).unwrap();
+        // The state follows the name, which is in parentheses.
+        let (_, rest) = stat.rsplit_once(") ").unwrap();
+        if rest.starts_with(['S', 'Z']) {
+            return;
+        }
+        std::thread::yield_now();
+    }
+}
+
+/// The status of `args` and what it wrote to the other stream, when the
+/// reader of stdout or of stderr closes its socket with data still unread
+/// while the binary waits to write. The write then fails with `ECONNRESET`
+/// and not with `EPIPE`.
+#[cfg(target_os = "linux")]
+fn left_socket(file: &Path, args: &[&str], stderr: bool) -> (Option<i32>, Vec<u8>) {
+    let (child, reader) = {
+        let _spawn = SPAWN
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (writer, reader) = full_socket();
+        let writer = Stdio::from(OwnedFd::from(writer));
+        let mut command = command(file, args);
+        if stderr {
+            command.stdout(Stdio::piped()).stderr(writer);
+        } else {
+            command.stdout(writer).stderr(Stdio::piped());
+        }
+        (command.spawn().unwrap(), reader)
+    };
+    wait_until_asleep(&child);
+    drop(reader);
+    let output = child.wait_with_output().unwrap();
+    let other = if stderr { output.stdout } else { output.stderr };
+    (output.status.code(), other)
+}
+
+/// Many programs that run others, Node among them, give them sockets and not
+/// pipes.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_socket_reader_that_leaves_ends_the_answer_silently() {
+    let path = image("socket");
+    let mut long = vec!["case", "{file}"];
+    long.resize(2002, "0");
+    let mut all = outputs(&path);
+    all.push(long);
+    for args in all {
+        let (status, stderr) = left_socket(&path, &args, false);
+        assert_eq!(
+            (status, text(&stderr)),
+            (Some(CLOSED_PIPE), String::new()),
+            "{args:?}"
+        );
+    }
+    std::fs::remove_file(path).unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_socket_reader_of_stderr_that_leaves_ends_a_run_as_a_closed_pipe() {
+    let path = image("stderr-socket");
+    for &(args, status) in DIAGNOSED {
+        let stdout = diagnosed(&path, args, status);
+        assert_eq!(
+            left_socket(&path, args, true),
+            (Some(CLOSED_PIPE), stdout),
+            "{args:?}"
+        );
+    }
     std::fs::remove_file(path).unwrap();
 }
 
