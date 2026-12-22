@@ -376,8 +376,15 @@ fn search_work(len: u64) -> u64 {
     u64::from(u64::BITS - len.leading_zeros()) + 1
 }
 
+/// What the read of a prologue is charged in an image of two sections, the
+/// search of the section and the three bytes.
+fn prologue_work() -> u64 {
+    search_work(2) + 3
+}
+
 /// Parent work of the second query of a data address among `count` functions,
-/// and the bound of its three searches and of the names it reads.
+/// and the bound of its searches, of the read of the prologue and of the names
+/// it reads.
 fn data_work(count: u32, names: &[&str]) -> (u64, u64) {
     let mut pe = Pe::new();
     for index in 0..count {
@@ -408,8 +415,10 @@ fn data_work(count: u32, names: &[&str]) -> (u64, u64) {
     let spent = analysis.budget().used().work - before;
     // The names at the address and the one that ends them.
     let read = names.len() as u64 + 1;
-    // The search of the name, that of the index and that of the starts.
-    let bound = search_work(exports) + search_work(exports) + read + search_work(starts);
+    // The search of the name, the prologue, the search of the index and that
+    // of the starts.
+    let bound =
+        search_work(exports) + prologue_work() + search_work(exports) + read + search_work(starts);
     (spent, bound)
 }
 
@@ -448,10 +457,80 @@ fn name_work(count: u32, rva: u32) -> (u64, u64) {
 
 #[test]
 fn the_search_of_the_name_is_charged_by_the_names() {
-    // No prologue at 0x1100, so the query is the search of the name alone.
+    // No name and no prologue at 0x1100, so the query is the search of the
+    // name and the read of the prologue.
     for count in [1, 16, 100] {
-        let work = search_work(u64::from(count));
-        assert_eq!(name_work(count, 0x1100), (work, work), "{count} names");
+        let name = search_work(u64::from(count));
+        let query = name + prologue_work();
+        assert_eq!(name_work(count, 0x1100), (query, name), "{count} names");
+    }
+}
+
+#[test]
+fn a_refused_read_of_the_prologue_is_not_a_missing_start() {
+    let mut pe = Pe::new();
+    pe.export("@Unit@Run$qqrv", 0x1200);
+    pe.code(0x1100, &[0x90]);
+    let file = pe.build();
+    let mut budget = budget();
+    let image = PeView::parse(&file, &mut budget).unwrap();
+    let mut parent = Budget::default();
+    let mut analysis = Analysis::new(&image, &mut parent);
+    let mut fingerprinter = Fingerprinter::new(0);
+    fingerprinter
+        .fingerprint(&mut analysis, va(0x1100))
+        .unwrap();
+    // What is left pays the search of the one name and not the prologue.
+    let left = analysis.budget().limits().work - analysis.budget().used().work;
+    analysis.budget().work(left - search_work(1)).unwrap();
+    assert_eq!(
+        fingerprinter
+            .fingerprint(&mut analysis, va(0x1100))
+            .unwrap(),
+        Fingerprint::Partial(Partial {
+            callee: None,
+            cause: Cause::Budget(CfgResource::ParentWork),
+        })
+    );
+}
+
+/// `push ebp; mov ebp, esp; xor eax, eax; pop ebp; ret`.
+const WITH_PROLOGUE: [u8; 7] = [0x55, 0x8b, 0xec, 0x33, 0xc0, 0x5d, 0xc3];
+
+#[test]
+fn a_prologue_keeps_the_digest_of_a_data_name_where_the_scan_takes_no_start() {
+    // Aligned right after a backward `jmp rel32`, and unaligned after `ret`.
+    let mut after_jump = Pe::new();
+    after_jump.code(0x1203, &[0xe9, 0x00, 0xff, 0xff, 0xff]);
+    after_jump.code(0x1208, &WITH_PROLOGUE);
+    let mut unaligned = Pe::new();
+    unaligned.code(0x1200, &[0xc3]);
+    unaligned.code(0x1201, &WITH_PROLOGUE);
+    for (mut pe, rva) in [(after_jump, 0x1208), (unaligned, 0x1201)] {
+        pe.export("@Unit@_helper", rva);
+        let file = pe.build();
+        with_index(&file, |index| assert!(index.start(va(rva)).is_none()));
+        let result = fingerprint_of(&file, 0, rva);
+        assert_eq!(result, digest_as_code(pe, rva), "{rva:#x}");
+    }
+}
+
+#[test]
+fn a_call_to_where_the_scan_takes_no_start_is_no_sign_of_a_function() {
+    let body = [0x31, 0xc0, 0xc3];
+    // Aligned right after a backward `jmp rel32`, and unaligned.
+    let mut after_jump = Pe::new();
+    after_jump.code(0x1203, &[0xe9, 0x00, 0xff, 0xff, 0xff]);
+    after_jump.code(0x1208, &body);
+    after_jump.code(0x1100, &[0xe8, 0x03, 0x01, 0x00, 0x00, 0xc3]);
+    let mut unaligned = Pe::new();
+    unaligned.code(0x1201, &body);
+    unaligned.code(0x1100, &[0xe8, 0xfc, 0x00, 0x00, 0x00, 0xc3]);
+    for (mut pe, rva) in [(after_jump, 0x1208), (unaligned, 0x1201)] {
+        pe.export("@Unit@_helper", rva);
+        let file = pe.build();
+        with_index(&file, |index| assert!(index.start(va(rva)).is_none()));
+        assert_eq!(fingerprint_of(&file, 0, rva), Fingerprint::Data, "{rva:#x}");
     }
 }
 

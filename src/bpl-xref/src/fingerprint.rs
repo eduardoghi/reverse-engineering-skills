@@ -9,8 +9,8 @@
 //! (version 1) over the same lines. A flow that is not exact under
 //! [`claim::flow_doubt`], or work that a quota refused, gives
 //! [`Fingerprint::Partial`], never a digest. An address that only data names,
-//! such as a resourcestring record or a VMT, gives [`Fingerprint::Data`]. The
-//! crate README describes the contract and the differences from the Python
+//! such as a resourcestring record or a VMT, and that no sign says is a
+//! function gives [`Fingerprint::Data`]. The crate README describes the contract and the differences from the Python
 //! command.
 //!
 //! With a depth, the value of a function depends on its depth `d` and on the
@@ -132,8 +132,8 @@ pub enum Fingerprint {
     /// Not an export, not a start of the export table and no `push ebp;
     /// mov ebp, esp` at the address, the Python rule for a queried start.
     NotAStart,
-    /// Every export at the address names data and the index of code has no
-    /// start there, so its bytes are not hashed.
+    /// Every export at the address names data, no prologue is there and the
+    /// index of code has no start there, so its bytes are not hashed.
     Data,
     Partial(Partial),
 }
@@ -308,11 +308,17 @@ impl<'a> Fingerprinter<'a> {
             Ok(label) => label,
             Err(error) => return Ok((refused(budget_cause(&error)?), None)),
         };
-        if label.is_none() {
-            if !prologue(analysis.image(), va) {
+        let cost = prologue_work(analysis.image());
+        if let Err(error) = analysis.budget().work(cost) {
+            return Ok((refused(budget_cause(&error)?), label));
+        }
+        // A prologue is a sign of a function wherever it stands, also where
+        // the scan of the index takes no start from it, so the bytes answer
+        // whatever names the address.
+        if !prologue(analysis.image(), va) {
+            if label.is_none() {
                 return Ok((Fingerprint::NotAStart, None));
             }
-        } else {
             match exported_as_data(analysis, va)? {
                 Ok(false) => {}
                 Ok(true) => return Ok((Fingerprint::Data, label)),
@@ -675,9 +681,10 @@ fn exported_as_data(
 }
 
 /// Whether every export at `va` names data and the index of code has no start
-/// there. A code export, a published method, a virtual slot, a call and a
-/// prologue each give a start, the same evidence that keeps an address from
-/// being known data for [`Locator`](crate::locate::Locator).
+/// there. A code export, a published method, a virtual slot and a call to an
+/// address that the scan accepts as a start each give one, the evidence that
+/// keeps an address from being known data for
+/// [`Locator`](crate::locate::Locator). The caller has asked for a prologue.
 fn only_data(index: &CodeIndex<'_>, va: Va, budget: &mut Budget) -> Result<bool, Error> {
     let exports = index.exports();
     budget.work(search_work(exports.len()))?;
@@ -702,6 +709,12 @@ fn only_data(index: &CodeIndex<'_>, va: Va, budget: &mut Budget) -> Result<bool,
 /// The export of `exports` at `rva`, the first in name table order.
 fn export_at<'a>(exports: &[(Rva, usize, &'a [u8])], rva: Rva) -> Option<&'a [u8]> {
     strings::export_name(exports, rva)
+}
+
+/// Work of [`prologue`], the search of the section of the address and the
+/// bytes compared.
+fn prologue_work(image: &PeView<'_>) -> u64 {
+    search_work(image.sections().len()) + PROLOGUE.len() as u64
 }
 
 /// `push ebp; mov ebp, esp` at `va`, in the bytes of the file.

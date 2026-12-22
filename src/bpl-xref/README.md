@@ -1558,8 +1558,8 @@ other output lines are those of the Python command, but for data, and an
 unknown name exits with status 1 after the lines before it.
 
 An address that only data names has no digest. That is one whose exports are
-all classified as data (resourcestrings, VMTs, RTTI) and where the index of code
-has no start. The Python command hashes its bytes when they decode, and this
+all classified as data (resourcestrings, VMTs, RTTI), with no prologue and where
+the index of code has no start. The Python command hashes its bytes when they decode, and this
 command prints instead
 
 ```text
@@ -1567,10 +1567,11 @@ command prints instead
 ```
 
 Any other sign of a function keeps the answer of the bytes. The signs are a code
-export at the same address, a published method, a virtual slot, a direct call
-and a prologue. The call and the prologue are those of the scan of the raw
-bytes, so a `call` byte inside other bytes that happens to reach a record keeps
-its digest.
+export at the same address, a published method, a virtual slot, a prologue at
+the address, wherever it stands, and a direct call to an address that the scan
+of the code index accepts as the start of a function. That call is one of the
+scan of the raw bytes, so a `call` byte inside other bytes that happens to reach
+a record at such an address keeps its digest.
 
 The instructions are those of the `FlowOptions::LOCATE` flow, read block by
 block with `visit_block`, plus the stub of each exception frame that the
@@ -1607,9 +1608,9 @@ of the queries. The evaluation uses an explicit stack. Its work grows with the
 distinct functions and keys reached, not with the paths, and the parent pays
 for the summaries, the reach sets and the memo, about 100 bytes per entry plus
 8 to 24 per address it keeps, and for each open frame, its stack entry and
-the tokens of its callees. The search of the name of each queried address and
-the check that it is data are charged by the number of names and of starts
-before they run. The scan of the chain for a recursion and the
+the tokens of its callees. The search of the name of each queried address, the
+read of its prologue and the check that it is data are charged by the number of
+names, of sections and of starts before they run. The scan of the chain for a recursion and the
 search of the ancestors in a reach set are charged by the length of the
 chain before they run. The summary of a function reads the calls that its
 flow keeps, so every function is decoded once, by the hashing pass.
