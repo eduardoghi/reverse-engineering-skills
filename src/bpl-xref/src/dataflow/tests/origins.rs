@@ -221,10 +221,10 @@ fn layouts() -> [&'static Keys; 3] {
 }
 
 /// Every form that loads, through a base of every value, of every size, with an index, with
-/// a displacement and through ESP and EBP, in every escape, memory and positions.
+/// a bit offset in a register, with a displacement and through ESP and EBP, in every escape, memory and positions.
 #[test]
 fn every_load_is_monotone_in_each_input() {
-    let through_ebx: [&[u8]; 18] = [
+    let through_ebx: [&[u8]; 22] = [
         &[0x8b, 0x03],                   // mov eax, [ebx]
         &[0x8b, 0x43, 0x08],             // mov eax, [ebx+8]
         &[0x8b, 0x1b],                   // mov ebx, [ebx]
@@ -243,6 +243,10 @@ fn every_load_is_monotone_in_each_input() {
         &[0x8b, 0x04, 0x8b],             // mov eax, [ebx+ecx*4]
         &[0x64, 0x8b, 0x03],             // mov eax, fs:[ebx]
         &[0x8b, 0x04, 0x1d, 0, 0, 0, 0], // mov eax, [ebx*1]
+        &[0x0f, 0xab, 0x0b],             // bts [ebx], ecx
+        &[0x0f, 0xb3, 0x0b],             // btr [ebx], ecx
+        &[0x0f, 0xbb, 0x0b],             // btc [ebx], ecx
+        &[0x66, 0x0f, 0xab, 0x0b],       // bts word [ebx], cx
     ];
     let mut counts = Counts::default();
     let base = |reg| {
@@ -261,8 +265,11 @@ fn every_load_is_monotone_in_each_input() {
                 ESP,
                 vec![Value::entry(ESP, -4), Value::top_f(HypothesisSet::EMPTY)],
             ));
-            // an index may be the frame address that the base is not
-            if matches!(bytes, [0x8b, 0x04, 0x0b | 0x8b]) {
+            // an index or a bit offset may be the frame address that the base is not
+            if matches!(
+                bytes,
+                [0x8b, 0x04, 0x0b | 0x8b] | [.., 0x0f, 0xab | 0xb3 | 0xbb, 0x0b]
+            ) {
                 start[4] = Input::Reg(
                     ECX,
                     vec![

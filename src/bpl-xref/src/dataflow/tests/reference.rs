@@ -61,6 +61,7 @@ fn load(state: &State, mem: Mem, site: u32, cx: &Cx<'_>) -> Value {
         }
         Place::AnyFrame
             if mem.index == NO_REG
+                && mem.bit == NO_REG
                 && mem.base < 8
                 && matches!(state.reg(mem.base).kind(), Kind::Origin { frame: true, .. }) =>
         {

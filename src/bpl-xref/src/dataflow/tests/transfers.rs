@@ -144,6 +144,15 @@ fn op_on(random: &mut u64, state: &State, keys: &[i32], callees: usize) -> Op {
         Src::Reg(view(below(random, 8) as u8))
     };
     let delta = |random: &mut u64| 4 * (below(random, 160) as i32 - 40);
+    // Sometimes moved away by a bit offset in a register.
+    let moved = |random: &mut u64, place: Mem| match below(random, 4) {
+        0 => Mem {
+            bit: below(random, 8) as u8,
+            size: 0,
+            ..place
+        },
+        _ => place,
+    };
     match below(random, 17) {
         0 | 1 => Op::Store { mem: place, src },
         2 | 3 => Op::Move {
@@ -157,17 +166,10 @@ fn op_on(random: &mut u64, state: &State, keys: &[i32], callees: usize) -> Op {
             conditional: 0,
             untracked: below(random, 3) == 0,
             incomplete: below(random, 20) == 0,
-            load: (below(random, 2) == 0).then_some(place),
+            load: (below(random, 2) == 0).then(|| moved(random, place)),
             store: (below(random, 2) == 0).then(|| {
                 let place = mem(base, target(random, keys).wrapping_sub(at), size);
-                match below(random, 4) {
-                    0 => Mem {
-                        bit: below(random, 8) as u8,
-                        size: 0,
-                        ..place
-                    },
-                    _ => place,
-                }
+                moved(random, place)
             }),
         },
         5 => Op::Push {

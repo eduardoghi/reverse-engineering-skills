@@ -1631,6 +1631,44 @@ fn the_public_answers_of_a_frame_hold_on_concrete_executions() {
     assert!(public.frame > 100_000 && public.falsified > 0, "{public:?}");
 }
 
+/// A `bts` through the value of a load, with a bit offset that may be a frame
+/// address, reached before and after the frame escapes. The fixed point must
+/// be the same in every order, hypotheses included.
+#[test]
+fn a_bit_offset_keeps_the_fixed_point_apart_from_the_order() {
+    let blocks = [
+        vec![
+            vec![0x83, 0xec, 16],                           // sub esp, 16
+            vec![0x8b, 0x7c, 0x24, 20],                     // mov edi, [esp+20]
+            vec![0xc7, 0x05, 0, 0x40, 0x40, 0, 1, 0, 0, 0], // mov dword [0x404000], 1
+            vec![0xc7, 0x04, 0x24, 7, 0, 0, 0],             // mov dword [esp], 7
+            vec![0x8b, 0x4c, 0x24, 8],                      // mov ecx, [esp+8]
+        ],
+        vec![
+            vec![0x8d, 0x54, 0x24, 12],         // lea edx, [esp+12]
+            vec![0x89, 0x15, 0, 0x40, 0x40, 0], // mov [0x404000], edx
+        ],
+        vec![
+            vec![0xa1, 4, 0x40, 0x40, 0], // mov eax, [0x404004]
+            vec![0x0f, 0xab, 0x08],       // bts [eax], ecx
+        ],
+        vec![vec![0x8b, 0x34, 0x24]], // mov esi, [esp]
+    ];
+    let edges = [
+        vec![(1, false), (2, false)],
+        vec![(2, false)],
+        vec![(3, false)],
+        vec![],
+    ];
+    let sample = build(&blocks, &edges, Vec::new());
+    for seed in 1..40 {
+        let audit = audit_program(&sample.program, seed, &mut Unmetered).expect("unmetered");
+        assert_eq!(audit.order_divergences, 0, "{seed}");
+        assert_eq!(audit.monotone_violations, 0, "{seed}");
+        assert!(audit.idempotent, "{seed}");
+    }
+}
+
 /// The same fixed point in four visit orders, idempotent, and no block
 /// visited more than the height of its state plus one.
 #[test]

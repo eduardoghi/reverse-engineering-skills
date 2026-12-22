@@ -858,9 +858,10 @@ pub(crate) fn place(state: &State, mem: Mem, sets: &Sets) -> (Place, HypothesisS
 }
 
 /// Whether the address of `mem` is one `Origin` that may be a frame address, plus a
-/// displacement, without an index.
+/// displacement, without an index or a bit offset in a register.
 fn origin_base(state: &State, mem: Mem) -> bool {
     mem.index == NO_REG
+        && mem.bit == NO_REG
         && usize::from(mem.base) < GPRS
         && matches!(state.reg(mem.base).kind(), Kind::Origin { frame: true, .. })
 }
