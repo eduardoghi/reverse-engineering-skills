@@ -5,6 +5,9 @@ use std::mem::size_of;
 use memchr::{memchr_iter, memmem};
 
 mod describe;
+#[cfg(test)]
+#[path = "../tests/support/string_table.rs"]
+mod string_table;
 
 pub use self::describe::ReferenceSummary;
 pub(crate) use self::describe::{Describer, write_detail};
@@ -822,9 +825,15 @@ fn plan_resstrings(
             )?;
             continue;
         }
+        let name_search = search_work(catalog.export_names.len());
         for &(_, record_va) in &catalog.records[rec_start..rec_end] {
-            let rva = image.va_to_rva(record_va);
-            let name = rva.and_then(|rva| export_name(&catalog.export_names, rva));
+            let name = match image.va_to_rva(record_va) {
+                Some(rva) => {
+                    budget.work(name_search)?;
+                    export_name(&catalog.export_names, rva)
+                }
+                None => None,
+            };
             if let Some(name) = name {
                 let rendered = budgeted_safe_bytes(name, budget)?;
                 let capacity = rendered.len().saturating_add(32);
@@ -1808,6 +1817,52 @@ mod tests {
         crate::LOOKED.set(0);
         assert!(union.holds(1, &mut budget).is_err());
         assert_eq!(crate::LOOKED.get(), 0);
+    }
+
+    /// The work of the lines of one resourcestring with three records, among
+    /// `names` named exports of which none is at a record.
+    fn resstring_work(names: u32) -> u64 {
+        let data = string_table::table_image(b"\x01\0Q\0");
+        let mut budget = Budget::default();
+        let image = PeView::parse(&data, &mut budget).unwrap();
+        let exports = ExportTable::parse(&image, &mut budget).unwrap();
+        let mut catalog = crate::strings::catalog(&image, &exports, &mut budget).unwrap();
+        let id = catalog.resources[0].id;
+        let records = [0x1310, 0x1314, 0x1318].map(|rva| Va(string_table::BASE + rva));
+        catalog.records = records.map(|record| (id, record)).to_vec();
+        catalog.export_names = (0..names)
+            .map(|n| (Rva(0x10_0000 + n), n as usize, b"x".as_slice()))
+            .collect();
+        let mut index = ReferenceIndex::build(&image, &mut budget).unwrap();
+        index
+            .prepare_targets(&image, &records, &mut budget)
+            .unwrap();
+        let resources = ResourcePlan {
+            needle: "Q",
+            needle_repr: "'Q'",
+            matches: vec![&catalog.resources[0]],
+            wanted: records.to_vec(),
+        };
+        let before = budget.used().work;
+        let mut plan = Plan::default();
+        plan_resstrings(
+            &mut plan,
+            &image,
+            &catalog,
+            &mut index,
+            resources,
+            &mut budget,
+        )
+        .unwrap();
+        budget.used().work - before
+    }
+
+    #[test]
+    fn each_record_pays_the_search_of_its_export_name() {
+        let none = resstring_work(0);
+        // Three searches, each over ten and over thirteen bits of names.
+        assert_eq!(resstring_work(1023) - none, 3 * 9);
+        assert_eq!(resstring_work(4096) - none, 3 * 12);
     }
 
     #[test]

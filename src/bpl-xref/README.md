@@ -78,6 +78,10 @@ them. Both merges are paid before they are built. A short needle held by many
 literals can still be refused, by memory, since the lines of its matches are
 kept until the claims are answered.
 
+The export names that these commands read are paid too. The list of the exports
+around a site pays each name before classifying it, whether or not it is
+listed, and `str` pays the search of the name of each resourcestring record.
+
 A frame stub that links an owner adds where the stub starts. The nearest
 prologue (`55 8b ec` before the site in its section) and the exports around the
 site are structural, built from the literal catalog, so a query without

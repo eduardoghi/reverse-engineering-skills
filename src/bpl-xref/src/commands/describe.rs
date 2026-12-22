@@ -576,6 +576,9 @@ fn functions(
 ) -> Result<Vec<(Va, Vec<u8>)>> {
     let mut functions = Vec::new();
     for &(rva, _, name) in exports {
+        // Every name is paid before the classification, which scans it at
+        // most twice, also when the name is data or outside code.
+        budget.work((name.len() as u64).saturating_mul(2).saturating_add(1))?;
         if classify_export_name(name) == ExportKind::Data {
             continue;
         }
@@ -732,13 +735,51 @@ impl fmt::Display for OwnerLine {
 
 #[cfg(test)]
 mod tests {
+    use super::super::string_table::{BASE, RVA, image};
     use super::{
-        OWNER_MEMORY, OWNER_WORK, OwnerLine, owner_line, prologue_before, push_detail, write_detail,
+        OWNER_MEMORY, OWNER_WORK, OwnerLine, functions, owner_line, prologue_before, push_detail,
+        write_detail,
     };
     use crate::cfg::{CfgResource, FlowStatus, PartialReason};
     use crate::claim::{Exclusion, Gap, Link, OwnerClaim, Stop, Weakness};
     use crate::locate::{Exhaustion, Place, Strength};
-    use crate::{Budget, Va};
+    use crate::{Budget, Limits, PeView, Rva, Va};
+
+    #[test]
+    fn every_export_name_is_paid_before_it_is_read() {
+        let data = image(0x400);
+        let view = PeView::parse(&data, &mut Budget::default()).unwrap();
+        let listed = (Rva(RVA + 0x10), 0, b"Reader".as_slice());
+        let resource = (Rva(RVA), 1, b"@Unit@TThing@".as_slice());
+        let outside = (Rva(0x9000), 2, b"Outside$qqrv".as_slice());
+        let find = |exports: &[_]| {
+            let mut budget = Budget::default();
+            let found = functions(&view, exports, &mut budget).unwrap();
+            (found, budget.used().work)
+        };
+        let (alone, work_alone) = find(&[listed]);
+        assert_eq!(
+            alone,
+            [(Va(BASE + u64::from(RVA) + 0x10), b"Reader".to_vec())]
+        );
+        let (all, work_all) = find(&[resource, listed, outside]);
+        assert_eq!(all, alone);
+        let paid = |name: &[u8]| 2 * name.len() as u64 + 1;
+        assert_eq!(work_all - work_alone, paid(resource.2) + paid(outside.2));
+        // A name that is not listed is refused when its reading is not paid.
+        for entry in [resource, outside] {
+            let limited = |work| {
+                Budget::new(Limits {
+                    work,
+                    ..Limits::default()
+                })
+            };
+            let exports = [entry];
+            assert!(functions(&view, &exports, &mut limited(paid(entry.2) - 1)).is_err());
+            let found = functions(&view, &exports, &mut limited(paid(entry.2))).unwrap();
+            assert!(found.is_empty());
+        }
+    }
 
     #[test]
     fn prologue_must_end_before_the_queried_address() {
