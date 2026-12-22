@@ -104,9 +104,13 @@ reference in code marked `?`, since no flow confirmed any operand, and says so
 on stderr. A partial attribution exits 0.
 
 `flags` prints no reference lines, as in the Python reference, so it does not
-use the claims. It reproduces the Rizin flag names, import thunks, literal sanitization, collision suffixes, range mode and
-stderr counts. The experimental commands use a bounded memory and work floor so dense
-small packages with large relocation tables still fit, while the absolute caps remain.
+use the claims. It reproduces the Rizin flag names, import thunks, literal
+sanitization, collision suffixes, range mode and stderr counts. The two tables
+that keep the flag names unique are paid in full before each growth, from a
+bound on what the standard hash table requests, with the old table still charged
+while the entries are copied. The experimental commands use a bounded memory and
+work floor so dense small packages with large relocation tables still fit, while
+the absolute caps remain.
 
 ## calls
 

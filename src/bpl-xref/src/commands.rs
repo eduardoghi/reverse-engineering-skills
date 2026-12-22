@@ -1171,10 +1171,18 @@ fn emit_flag<W: Write>(
         unique = budgeted_format(budget, capacity, || format!("{name}_{suffix}"))?;
         suffix += 1;
     }
-    let table_entry = unique.len().saturating_add(name.len()).saturating_add(128);
-    budget.reserve(table_entry as u64)?;
-    budget.work((unique.len().saturating_add(name.len())) as u64)?;
+    // Each table keeps a copy of a name.
+    let copies = unique.len().saturating_add(name.len());
+    budget.reserve(copies as u64)?;
+    budget.work(copies as u64)?;
+    charge_table_growth(budget, used.len(), used.capacity(), size_of::<String>())?;
     used.try_reserve(1).map_err(|_| Error::Allocation)?;
+    charge_table_growth(
+        budget,
+        next_suffix.len(),
+        next_suffix.capacity(),
+        size_of::<(String, usize)>(),
+    )?;
     next_suffix.try_reserve(1).map_err(|_| Error::Allocation)?;
     next_suffix.insert(name.to_owned(), suffix);
     used.insert(unique.clone());
@@ -1183,6 +1191,36 @@ fn emit_flag<W: Write>(
         format!("f+ {unique} {size} @ 0x{:08x}", va.0)
     })?;
     write_line(out, budget, &line)
+}
+
+/// The most bytes that a standard hash table of `capacity` entries of `entry`
+/// bytes requests. It has at most `capacity + capacity / 7 + 1` buckets, each
+/// with its entry and a control byte, and 32 bytes cover the control bytes
+/// past the last bucket and the padding before them.
+fn table_bytes(capacity: usize, entry: usize) -> u64 {
+    let buckets = (capacity as u64).saturating_add(capacity as u64 / 7 + 1);
+    buckets.saturating_mul(entry as u64 + 1).saturating_add(32)
+}
+
+/// The most entries that the table of a full map of `capacity` entries holds
+/// after it grows for one more.
+fn grown_capacity(capacity: usize) -> usize {
+    capacity.saturating_mul(2).saturating_add(1).max(3)
+}
+
+/// Charges the table that room for one more entry can make a map allocate,
+/// before it does. The charge of the old table stays, and both tables live
+/// while the entries are copied. For maps that only grow.
+fn charge_table_growth(
+    budget: &mut Budget,
+    len: usize,
+    capacity: usize,
+    entry: usize,
+) -> Result<()> {
+    if len == capacity {
+        budget.reserve(table_bytes(grown_capacity(capacity), entry))?;
+    }
+    Ok(())
 }
 
 fn flag_name(prefix: &str, text: &str, limit: usize, budget: &mut Budget) -> Result<String> {
@@ -1863,6 +1901,131 @@ mod tests {
         // Three searches, each over ten and over thirteen bits of names.
         assert_eq!(resstring_work(1023) - none, 3 * 9);
         assert_eq!(resstring_work(4096) - none, 3 * 12);
+    }
+
+    #[test]
+    fn a_table_of_each_capacity_fits_its_bound() {
+        /// The bytes that a set requests for `capacity` entries, and the
+        /// capacity that it gets.
+        fn requested<T: std::hash::Hash + Eq>(capacity: usize) -> (usize, u64) {
+            let mut set = HashSet::<T>::new();
+            crate::test_alloc::start();
+            set.try_reserve(capacity).unwrap();
+            let report = crate::test_alloc::stop();
+            (set.capacity(), report.peak_real as u64)
+        }
+        for capacity in (3..=14).map(|bits| 7usize << (bits - 3)).chain([3]) {
+            for (got, bytes, entry) in [
+                {
+                    let (got, bytes) = requested::<String>(capacity);
+                    (got, bytes, size_of::<String>())
+                },
+                {
+                    let (got, bytes) = requested::<(String, usize)>(capacity);
+                    (got, bytes, size_of::<(String, usize)>())
+                },
+            ] {
+                assert_eq!(got, capacity);
+                assert!(
+                    bytes <= table_bytes(capacity, entry),
+                    "{capacity} entries of {entry} bytes ask {bytes}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_charge_for_a_table_covers_it_at_every_size() {
+        // The keys exist before the measure, so the heap it sees is that of
+        // the two tables alone.
+        let keys: Vec<(String, String)> = (0..14_337)
+            .map(|n: u32| (n.to_string(), n.to_string()))
+            .collect();
+        let mut budget = Budget::default();
+        let mut used = HashSet::new();
+        let mut next_suffix = HashMap::new();
+        crate::test_alloc::start();
+        for (name, unique) in keys {
+            let before = budget.used().memory_bytes;
+            charge_table_growth(
+                &mut budget,
+                used.len(),
+                used.capacity(),
+                size_of::<String>(),
+            )
+            .unwrap();
+            charge_table_growth(
+                &mut budget,
+                next_suffix.len(),
+                next_suffix.capacity(),
+                size_of::<(String, usize)>(),
+            )
+            .unwrap();
+            crate::test_alloc::charge((budget.used().memory_bytes - before) as i64);
+            let most = (
+                grown_capacity(used.capacity()),
+                grown_capacity(next_suffix.capacity()),
+            );
+            used.try_reserve(1).unwrap();
+            next_suffix.try_reserve(1).unwrap();
+            assert!(used.capacity() <= most.0 && next_suffix.capacity() <= most.1);
+            used.insert(unique);
+            next_suffix.insert(name, 1usize);
+        }
+        let report = crate::test_alloc::stop();
+        assert!(report.events > 0 && report.worst_excess <= 0, "{report:?}");
+    }
+
+    #[test]
+    fn the_table_of_a_flag_name_is_refused_before_it_grows() {
+        let limited = |memory_bytes| {
+            Budget::new(Limits {
+                memory_bytes,
+                ..Limits::default()
+            })
+        };
+        let bytes = table_bytes(3, size_of::<String>());
+        assert!(charge_table_growth(&mut limited(bytes), 0, 0, size_of::<String>()).is_ok());
+        assert!(charge_table_growth(&mut limited(bytes - 1), 0, 0, size_of::<String>()).is_err());
+        // A table with room grows nothing.
+        assert!(charge_table_growth(&mut limited(0), 2, 3, size_of::<String>()).is_ok());
+    }
+
+    #[test]
+    fn flag_names_cost_at_least_what_they_allocate() {
+        // Each side of growths of the tables, with distinct names and with one
+        // name repeated, which only the set of names keeps anew.
+        for count in [
+            1, 2, 3, 4, 7, 8, 14, 15, 28, 29, 56, 57, 448, 449, 14_336, 14_337u64,
+        ] {
+            for repeated in [false, true] {
+                let names: Vec<String> = (0..count)
+                    .map(|n| if repeated { 0 } else { n }.to_string())
+                    .collect();
+                let mut budget = Budget::default();
+                let mut used = HashSet::new();
+                let mut next_suffix = HashMap::new();
+                crate::test_alloc::start();
+                for (at, name) in names.iter().enumerate() {
+                    emit_flag(
+                        &mut std::io::sink(),
+                        &mut budget,
+                        &mut used,
+                        &mut next_suffix,
+                        name,
+                        1,
+                        Va(0x401000 + at as u64),
+                    )
+                    .unwrap();
+                }
+                let report = crate::test_alloc::stop();
+                let charged = budget.used().memory_bytes;
+                assert!(
+                    report.peak_real <= charged as i64,
+                    "{count} names, repeated {repeated}, {charged} charged, {report:?}"
+                );
+            }
+        }
     }
 
     #[test]
