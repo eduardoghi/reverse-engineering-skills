@@ -4,6 +4,7 @@ The flag tests run Cargo with the toolchain that src/bpl-xref pins.
 """
 import importlib.util
 import os
+import shutil
 import tempfile
 import unittest
 from pathlib import Path
@@ -114,13 +115,35 @@ class UserFlagTests(unittest.TestCase):
 
     def test_the_build_keeps_the_user_flags_and_remaps_after_them(self):
         calls = []
-        with mock.patch.object(build, "user_rustflags", return_value=["--cfg", "mine"]) as probe, \
+        with tempfile.TemporaryDirectory() as directory, \
+                mock.patch.object(build, "user_rustflags", return_value=["--cfg", "mine"]) as probe, \
                 mock.patch.object(build.subprocess, "run", side_effect=lambda command, **options: calls.append(options)), \
                 mock.patch.object(build.subprocess, "check_output", return_value="host: some-triple\n"):
-            build.build(SOURCE, Path("target"), offline=True)
+            copy = Path(directory)
+            shutil.copyfile(SOURCE / "rust-toolchain.toml", copy / "rust-toolchain.toml")
+            build.build(copy, copy / "target", offline=True)
         self.assertEqual(probe.call_args.args[2], build.HERE)
         flags = calls[-1]["env"]["CARGO_ENCODED_RUSTFLAGS"].split("\x1f")
-        self.assertEqual(flags, ["--cfg", "mine", *build.remap_flags(SOURCE, build.cargo_home(SOURCE))])
+        self.assertEqual(flags, ["--cfg", "mine", *build.remap_flags(copy, build.cargo_home(copy))])
+
+
+class CheckTests(unittest.TestCase):
+    def test_an_executable_with_a_host_path_is_not_delivered(self):
+        def fake(source, target, offline):
+            target.mkdir(parents=True)
+            paths = {name: target / name for name in build.BINARIES}
+            for path in paths.values():
+                path.write_bytes(b"\0/home/someone/.cargo/registry\0")
+            return paths
+
+        for option in ("--check-paths", "--verify"):
+            with self.subTest(option=option), tempfile.TemporaryDirectory() as directory:
+                out = Path(directory) / "out"
+                with mock.patch.object(build, "build", side_effect=fake), \
+                        mock.patch("sys.argv", ["build.py", option, "--out-dir", str(out)]):
+                    with self.assertRaisesRegex(SystemExit, "holds a path of the host"):
+                        build.main()
+                self.assertFalse(out.exists())
 
 
 if __name__ == "__main__":
