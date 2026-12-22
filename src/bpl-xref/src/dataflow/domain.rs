@@ -351,18 +351,17 @@ impl Sets {
     }
 
     /// Bytes of the arena, from the capacities of its vector and its index,
-    /// with those of the buffers their last growth left behind, since both
-    /// live while the contents move.
+    /// with the table that the last growth of the index left behind, which
+    /// lives while the entries move. The buffer that a growth of the vector
+    /// leaves is never larger than that table, and the two grow one after
+    /// the other, so it is covered by the same term.
     pub fn bytes(&self) -> u64 {
-        let list = self.list.capacity();
-        // A vector starts with 4 elements and doubles, and a table of the
-        // index starts with a capacity of 3 and about doubles.
-        let list_before = if list > 4 { list / 2 } else { 0 };
         let index = self.index.capacity();
-        let index_before = if index > 3 { index / 2 } else { 0 };
-        (list + list_before) as u64 * size_of::<[Value; SET_ATOMS]>() as u64
+        // A table starts with a capacity of 3 and about doubles.
+        let before = if index > 3 { index / 2 } else { 0 };
+        self.list.capacity() as u64 * size_of::<[Value; SET_ATOMS]>() as u64
             + table_bytes::<([Value; SET_ATOMS], u32)>(index)
-            + table_bytes::<([Value; SET_ATOMS], u32)>(index_before)
+            + table_bytes::<([Value; SET_ATOMS], u32)>(before)
     }
 
     fn find(&self, atoms: &[Value; SET_ATOMS]) -> Option<SetId> {
