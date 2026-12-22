@@ -264,11 +264,18 @@ fn a_framed_function_is_exact_with_its_hypotheses() {
                 pop.reach_hypotheses(),
                 HypothesisSet::of(Hypothesis::Returns)
             );
-            // EAX gave the callee a frame address, so it may return it. A
-            // `TopF` keeps the hypotheses of the operands it comes from.
+            // EAX gave the callee a frame address, so it may return it. The
+            // result keeps its call and the hypotheses of what the call got.
             assert_eq!(
                 pop.reg(EAX),
-                Value::top_f(HypothesisSet::of(Hypothesis::AbiAssumed))
+                value(
+                    Kind::Origin {
+                        site: 0x100a,
+                        kind: OriginKind::CallResult,
+                        frame: true,
+                    },
+                    &[Hypothesis::AbiAssumed]
+                )
             );
             assert_eq!(pop.reg(ESP), Value::top_f(HypothesisSet::EMPTY));
             assert_eq!(
@@ -377,7 +384,14 @@ fn measured_effects_keep_the_stack_and_list_the_measure() {
             );
             assert_eq!(
                 pop.reg(EAX),
-                Value::top_f(HypothesisSet::of(Hypothesis::AbiAssumed))
+                value(
+                    Kind::Origin {
+                        site: 0x100a,
+                        kind: OriginKind::CallResult,
+                        frame: true,
+                    },
+                    &[Hypothesis::AbiAssumed]
+                )
             );
         },
     );

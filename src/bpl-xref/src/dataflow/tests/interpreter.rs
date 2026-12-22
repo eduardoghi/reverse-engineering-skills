@@ -7,7 +7,8 @@
 //! pointer of the function (a frame address), with the same meaning the
 //! domain gives to `Top` and `TopF`. Memory below the entry stack pointer
 //! starts with any value, frame addresses included, and memory elsewhere
-//! with values that are not.
+//! with values that are not. It also keeps every value that the load or the
+//! call at each site gave, one of which an `Origin` of the site must be.
 //!
 //! A call runs an adversarial callee that does everything its summary and
 //! the convention allow. It writes the destroyed registers, its own frame
@@ -29,12 +30,14 @@
 //! must list one of them.
 
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use iced_x86::{Mnemonic, Register};
 
 use super::super::audit_program;
-use super::super::domain::{Arena, EAX, EBP, ECX, EDX, ESP, GPRS, Gpr, Kind, Part, Sets, Value};
+use super::super::domain::{
+    Arena, EAX, EBP, ECX, EDX, ESP, GPRS, Gpr, Kind, OriginKind, Part, Sets, Value,
+};
 use super::super::effects::{CallFlow, CallSummary, Preservation, StackDelta};
 use super::super::hypotheses::{Hypothesis, HypothesisSet};
 use super::super::points::{self, Position, Read};
@@ -475,6 +478,11 @@ struct Machine {
     /// Whether a callee writes, so the bytes it writes are not the
     /// function's own.
     in_callee: bool,
+    /// The site of the instruction that runs.
+    site: u32,
+    /// Every value that a load or a call of each site gave on the path, which
+    /// an `Origin` of the site names one of.
+    produced: HashSet<(u32, OriginKind, u32)>,
 }
 
 /// Field of a register as iced names it, `(index, mask, shift)`.
@@ -532,6 +540,8 @@ impl Machine {
             xmm: (random.imm32(), random.coin(2)),
             crossed: false,
             in_callee: false,
+            site: 0,
+            produced: HashSet::new(),
         }
     }
 
@@ -578,6 +588,13 @@ impl Machine {
         self.memory.insert(address, byte);
         self.initial.insert(address, byte.value);
         (byte.value, byte.frame)
+    }
+
+    /// Reads memory for a load of the running instruction, which produces the value.
+    fn load(&mut self, address: u32, size: u32, random: &mut Random) -> (u32, bool) {
+        let (value, frame) = self.read(address, size, random);
+        self.produced.insert((self.site, OriginKind::Load, value));
+        (value, frame)
     }
 
     fn read(&mut self, address: u32, size: u32, random: &mut Random) -> (u32, bool) {
@@ -655,7 +672,7 @@ impl Machine {
             OperandKind::Memory(_) => {
                 let address = self.address(instruction);
                 let size = Self::size(instruction);
-                self.read(address, size, random)
+                self.load(address, size, random)
             }
             kind => panic!("operand {kind:?}"),
         }
@@ -691,7 +708,7 @@ impl Machine {
 
     fn pop(&mut self, random: &mut Random) -> (u32, bool) {
         let esp = self.regs[usize::from(ESP)];
-        let value = self.read(esp, 4, random);
+        let value = self.load(esp, 4, random);
         self.regs[usize::from(ESP)] = esp.wrapping_add(4);
         value
     }
@@ -838,7 +855,7 @@ impl Machine {
                     assert!(matches!(memory, OperandKind::Memory(_)));
                     let address = self.address(instruction);
                     let size = Self::size(instruction);
-                    let (loaded, fl) = self.read(address, size, random);
+                    let (loaded, fl) = self.load(address, size, random);
                     let (old, fo) = self.get(reg);
                     let in_frame = self.address_frame(instruction);
                     self.write(address, size, old, fo, in_frame);
@@ -1037,8 +1054,11 @@ impl Machine {
                 _ => true,
             };
             if write {
-                self.regs[usize::from(reg)] = random.imm32();
+                let value = random.imm32();
+                self.regs[usize::from(reg)] = value;
                 self.frame[usize::from(reg)] = leak(random);
+                self.produced
+                    .insert((self.site, OriginKind::CallResult, value));
             }
         }
         match summary.stack {
@@ -1242,6 +1262,12 @@ impl Machine {
         ))
     }
 
+    /// Whether the load or the call at `site` gave `concrete` on the path.
+    fn gave(&self, site: Va, kind: OriginKind, concrete: u32) -> bool {
+        let site = (site.0 - Image.base()) as u32;
+        self.produced.contains(&(site, kind, concrete))
+    }
+
     /// Whether a concrete value belongs to a public one. An address of the
     /// frame is the entry stack pointer plus its entry offset and EBP plus
     /// its frame offset.
@@ -1258,7 +1284,10 @@ impl Machine {
             values::Atom::Arg { offset, delta } => {
                 self.holds(Public::Arg { offset, delta }, concrete, frame)
             }
-            _ => !frame,
+            values::Atom::LoadOf { site } => self.holds(Public::LoadOf { site }, concrete, frame),
+            values::Atom::CallResult { site, reg } => {
+                self.holds(Public::CallResult { site, reg }, concrete, frame)
+            }
         };
         match public {
             Public::Const(c) => concrete == c && !frame,
@@ -1278,12 +1307,19 @@ impl Machine {
                     && concrete == self.regs[usize::from(EBP)].wrapping_add(from_ebp as u32)
             }
             Public::Set(atoms) => atoms.as_slice().iter().any(|&one| atom(one)),
-            Public::LoadOf { .. } | Public::CallResult { .. } => !frame,
+            Public::LoadOf { site } => !frame && self.gave(site, OriginKind::Load, concrete),
+            Public::CallResult { site, .. } => {
+                !frame && self.gave(site, OriginKind::CallResult, concrete)
+            }
             Public::Bits { mask, value } => concrete & mask == value && !frame,
             Public::Top(TopCause::NotFrame) => !frame,
             Public::Top(TopCause::Any) => true,
-            Public::Top(TopCause::Load { frame: may, .. })
-            | Public::Top(TopCause::CallResult { frame: may, .. }) => may || !frame,
+            Public::Top(TopCause::Load { site, frame: may }) => {
+                (may || !frame) && self.gave(site, OriginKind::Load, concrete)
+            }
+            Public::Top(TopCause::CallResult { site, frame: may }) => {
+                (may || !frame) && self.gave(site, OriginKind::CallResult, concrete)
+            }
         }
     }
 
@@ -1307,7 +1343,11 @@ impl Machine {
                         concrete == arg.wrapping_add(delta as u32)
                     })
             }
-            Kind::Origin { frame: may, .. } => may || !frame,
+            Kind::Origin {
+                site,
+                kind,
+                frame: may,
+            } => (may || !frame) && self.produced.contains(&(site, kind, concrete)),
             Kind::Set(id) => sets
                 .atoms(id)
                 .iter()
@@ -1374,6 +1414,7 @@ fn check_fixpoint(
             {
                 machine.check(&state, keys, sets, broken, random)?;
                 checked += 1;
+                machine.site = site;
                 if !machine.step(instruction, &program.summaries, &mut call, broken, random) {
                     alive = false;
                     break;
@@ -1684,6 +1725,7 @@ fn a_changed_operand_only_falsifies_values_that_list_it() {
             slot.wrapping_add(1 + random.below(0x1000) as u32)
         };
         transfer::apply_test(&mut abstract_state, &op, 0x1000, &[], &[]);
+        changed.site = 0x1000;
         changed.step(&instruction, &[], &mut 0, HypothesisSet::EMPTY, &mut random);
         for out in 0..GPRS as u8 {
             let value = abstract_state.reg(out);

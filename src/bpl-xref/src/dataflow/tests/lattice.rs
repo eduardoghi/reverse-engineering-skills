@@ -1216,7 +1216,13 @@ fn calls_destroy_keep_and_mark_hypotheses() {
     assert!(out.needs_return());
     let assumed = HypothesisSet::of(Hypothesis::AbiAssumed);
     // EAX gives the callee a frame address, which it may return.
-    for reg in [EAX, ECX, EDX] {
+    let result = Kind::Origin {
+        site: 0x1000,
+        kind: domain::OriginKind::CallResult,
+        frame: true,
+    };
+    assert_eq!(out.reg(EAX), Value::new(result, assumed));
+    for reg in [ECX, EDX] {
         assert_eq!(out.reg(reg), Value::top_f(assumed), "{reg}");
     }
     assert_eq!(out.reg(ESP), Value::top_f(HypothesisSet::EMPTY));

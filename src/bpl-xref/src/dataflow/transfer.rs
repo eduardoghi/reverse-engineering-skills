@@ -14,10 +14,12 @@
 //!   gives `TopF`, never `Bits` nor `Top`.
 //! - A load from a stack position of the keys gives the value of the
 //!   position. A load through an address that may be in the frame without
-//!   being a known position gives `TopF`. A load from elsewhere, `fs:` and
-//!   `gs:` included, gives `Origin(site, Load, escaped)`, with the hypotheses
-//!   of its address and of the escape bit. A read of a register outside the
-//!   general registers (XMM, MMX, x87, segment, control) gives `TopF`.
+//!   being a known position gives `TopF`, or `Origin(site, Load, true)` when
+//!   the address is one `Origin` plus a displacement. A load from elsewhere,
+//!   `fs:` and `gs:` included, gives `Origin(site, Load, escaped)`. Both
+//!   origins have the hypotheses of the address and of the escape bit. A read
+//!   of a register outside the general registers (XMM, MMX, x87, segment,
+//!   control) gives `TopF`.
 //! - A write to a known position replaces it when it covers it, and makes it
 //!   unknown when it overlaps it. A write through an address that may be in
 //!   the frame without being known, or whose extent is not fixed (a repeated
@@ -805,6 +807,14 @@ pub(crate) fn place(state: &State, mem: Mem, sets: &Sets) -> (Place, HypothesisS
     (place, hypotheses)
 }
 
+/// Whether the address of `mem` is one `Origin` that may be a frame address, plus a
+/// displacement, without an index.
+fn origin_base(state: &State, mem: Mem) -> bool {
+    mem.index == NO_REG
+        && usize::from(mem.base) < GPRS
+        && matches!(state.reg(mem.base).kind(), Kind::Origin { frame: true, .. })
+}
+
 /// The value that `mem` holds in `state`, loaded by the instruction at
 /// `site`.
 fn load(state: &State, mem: Mem, site: u32, cx: &mut Cx<'_>) -> Result<Value, Exhaustion> {
@@ -836,6 +846,19 @@ fn load(state: &State, mem: Mem, site: u32, cx: &mut Cx<'_>) -> Result<Value, Ex
                 _ => Value::top_f(hypotheses),
             }
         }
+        // The base is some value that one load or one call gave, which may be
+        // a frame address. Below it are only the same origin without the mark,
+        // whose load is this one at most, and above it only `TopF`, so naming
+        // the load keeps the transfer monotone. A known position is below
+        // `TopF` and not below an `Origin`, so no other base may do this.
+        Place::AnyFrame if origin_base(state, mem) => Value::new(
+            Kind::Origin {
+                site,
+                kind: OriginKind::Load,
+                frame: true,
+            },
+            hypotheses.union(state.memory),
+        ),
         // Any position, or a value the memory holds while the escape is off.
         Place::AnyFrame => {
             (cx.pay)(below_work(cx.keys, cx.ranks, 0))?;
@@ -1386,10 +1409,11 @@ fn shift(
 /// the function wrote where no position follows it already made the frame
 /// escape, so there the bytes no position covers do not count. When what
 /// it receives may hold a frame address, the callee may keep it, return it
-/// or store it, so the escape turns on, every position becomes unknown and
-/// the destroyed registers `TopF`. Otherwise, under H-ABI, the results are
-/// `Origin(site, CallResult)` and the other destroyed registers `Top`, and
-/// the positions above the arguments keep their values. The positions below
+/// or store it, so the escape turns on, every position becomes unknown, the
+/// results are `Origin(site, CallResult, true)` and the other destroyed
+/// registers `TopF`. Otherwise, under H-ABI, the results are
+/// `Origin(site, CallResult, false)` and the other destroyed registers `Top`,
+/// and the positions above the arguments keep their values. The positions below
 /// ESP (the frame of the callee and the return address) and the arguments it
 /// removes become `TopF`, since the callee may leave its own frame addresses
 /// there. For the same reason the escape turns on when the arguments it
@@ -1467,16 +1491,15 @@ pub(crate) fn call(
             Some(hypotheses) if destroyed & (1 << reg) == 0 => {
                 before[usize::from(reg)].assuming(hypotheses)
             }
-            _ if given => Value::top_f(abi),
             _ if results & (1 << reg) != 0 => Value::new(
                 Kind::Origin {
                     site,
                     kind: OriginKind::CallResult,
-                    frame: false,
+                    frame: given,
                 },
                 abi,
             ),
-            _ => Value::top(abi),
+            _ => Value::any(given, abi),
         };
     }
     state.regs[usize::from(ESP)] = match summary.stack {

@@ -75,7 +75,8 @@ pub const VALUE_HEIGHT: u32 = 35 + 6;
 /// What produced the value of an `Origin` atom.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum OriginKind {
-    /// A load from memory that no stack position holds.
+    /// A load that the analysis follows to no stack position. With the flag
+    /// it may read one, through an address that may be in the frame.
     Load,
     /// A register that a call destroys or gives as its result.
     CallResult,

@@ -1623,8 +1623,9 @@ it untracked, so the escape stays off and a later store through a pointer
 from memory keeps a position it could change, under the hypotheses of the
 count that the stack pointer after the call carries but not those of the
 positions.
-After an escape a store through an unknown pointer may reach any position
-and a load from memory may give a frame address. Before an escape a store
+After an escape a store through an unknown pointer may reach any position,
+a load from memory and the result of a call may give a frame address, and a
+load through such a value keeps only its site. Before an escape a store
 through a pointer that is not a frame address keeps the locals, and keeps
 the incoming arguments under `NoAlias`. Positions left below ESP become unknown, and an exception handler
 starts with every register and position `TopF` and the escape on. The finally

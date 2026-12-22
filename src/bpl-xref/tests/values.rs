@@ -1430,9 +1430,9 @@ fn the_locations_read_the_frame_the_image_and_the_escape_of_a_call() {
                 HypothesisSet::EMPTY,
             )),
         ),
-        // The callee received an address of the frame, so the frame and the
-        // result of the call may hold anything, and the registers that the
-        // convention keeps, EBP included, rest on it.
+        // The callee received an address of the frame, so the frame may hold
+        // anything, the result of the call may be a frame address, and the
+        // registers that the convention keeps, EBP included, rest on it.
         (
             Point::AfterCall(va(call)),
             Location::Frame(-4),
@@ -1441,7 +1441,13 @@ fn the_locations_read_the_frame_the_image_and_the_escape_of_a_call() {
         (
             Point::AfterCall(va(call)),
             Location::Reg(EAX),
-            Some((Value::Top(TopCause::Any), HypothesisSet::EMPTY)),
+            Some((
+                Value::Top(TopCause::CallResult {
+                    site: va(call),
+                    frame: true,
+                }),
+                HypothesisSet::of(Hypothesis::AbiAssumed),
+            )),
         ),
         (
             Point::AfterCall(va(call)),
