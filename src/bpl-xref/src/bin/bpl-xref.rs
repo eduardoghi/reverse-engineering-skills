@@ -65,8 +65,10 @@ fn reader_left(error: &io::Error) -> bool {
     )
 }
 
-/// Standard output, which keeps the error that stopped it. The commands of
-/// the library return it as their own, without its kind or its source.
+/// Standard output, which keeps the error that stopped it, the first one. A
+/// later one comes from a new try, as the flush after a failed write. The
+/// commands of the library return the error as their own, without its kind or
+/// its source.
 struct Tracked<W> {
     inner: W,
     failure: Option<io::Error>,
@@ -78,7 +80,7 @@ impl<W: Write> Tracked<W> {
             // The writer above tries an interrupted call again.
             Err(error) if error.kind() != io::ErrorKind::Interrupted => {
                 let kind = error.kind();
-                self.failure = Some(error);
+                self.failure.get_or_insert(error);
                 Err(kind.into())
             }
             other => other,
@@ -1437,6 +1439,22 @@ mod tests {
         });
         assert_eq!(whole.unwrap().unwrap(), 7);
         assert_eq!(writes.get(), 1);
+    }
+
+    /// The first failure is the cause. A socket whose reader left gives
+    /// `ConnectionReset` once and then `BrokenPipe`, and a disk that filled
+    /// may give another error to the flush.
+    #[test]
+    fn of_two_failures_of_the_output_the_first_is_kept() {
+        let kinds = [io::ErrorKind::ConnectionReset, io::ErrorKind::StorageFull];
+        for [first, second] in [kinds, [kinds[1], kinds[0]]] {
+            // Longer than the buffer, so the write fails and then the flush.
+            // `Failing` takes its errors from the end.
+            let failed = write_through(Failing(vec![second, first]), |out| {
+                let _ = out.write_all(&[0; 10_000]);
+            });
+            assert_eq!(failed.unwrap_err().kind(), first);
+        }
     }
 
     #[test]
