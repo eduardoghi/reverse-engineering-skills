@@ -662,3 +662,13 @@ pub(crate) fn table<'a, T: pod::Pod>(
     budget.work(std::mem::size_of_val(values) as u64)?;
     Ok(values)
 }
+
+#[cfg(test)]
+impl PeView<'_> {
+    /// The view with the identity of `other`, as if the digests of their
+    /// bytes were equal.
+    pub(crate) fn sharing_id(mut self, other: &PeView<'_>) -> Self {
+        self.id = other.id;
+        self
+    }
+}

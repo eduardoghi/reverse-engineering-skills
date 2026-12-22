@@ -18,6 +18,7 @@ mod events;
 mod file_map;
 pub mod fingerprint;
 mod image;
+pub mod images;
 mod limits;
 pub mod locate;
 mod resources;
