@@ -184,6 +184,9 @@ pub struct ClassIndex {
 
 impl ClassIndex {
     pub fn discover(image: &PeView<'_>, budget: &mut Budget) -> Result<Self> {
+        // The reads of the scan and of each class pay for their searches here,
+        // and `read_span` for the bytes alone.
+        let section_work = section_work(image);
         let mut old = Vec::new();
         let mut modern = Vec::new();
         let (source, relocation_state, relocation_issues) =
@@ -196,6 +199,7 @@ impl ClassIndex {
                 Ok(Some(_)) => {
                     let status = Relocations::scan_highlow(image, budget, |budget, rva| {
                         let va = Va(image.image_base().0 + u64::from(rva.0));
+                        budget.work(section_work)?;
                         let Some(value) = read_u32_at(image, va, budget)? else {
                             return Ok(());
                         };
@@ -215,6 +219,7 @@ impl ClassIndex {
                 Err(err) => return Err(err),
             };
         if source == CandidateSource::AlignedDwords {
+            budget.work(section_work * image.sections().len() as u64)?;
             for_each_section_bytes(image, false, budget, |budget, va0, bytes| {
                 let len = bytes.len() & !3;
                 if len == 0 {
@@ -240,6 +245,9 @@ impl ClassIndex {
         let mut classes = Vec::new();
         budget.allocate(&mut classes, candidates.len())?;
         for (vmt, name) in candidates {
+            // The three reads of its interfaces and the eight fields of its
+            // structure that `build_marks` reads.
+            budget.work(11 * section_work)?;
             let (interfaces, interface_status) = read_interfaces(image, vmt, offsets, budget)?;
             budget.work(name.len() as u64)?;
             budget.reserve(name.len() as u64)?;
@@ -337,9 +345,7 @@ impl ClassIndex {
         budget: &mut Budget,
         mut visit: impl FnMut(&mut Budget, Va) -> Result<()>,
     ) -> Result<()> {
-        // A search of the sections looks at the address and at the section
-        // that it found too.
-        let section_work = search_work(image.sections().len()) + 2;
+        let section_work = section_work(image);
         let index_work = search_work(self.classes.len());
         let mut consider = |budget: &mut Budget, va: Va, value: u32| -> Result<()> {
             let vmt = Va(u64::from(value));
@@ -1198,19 +1204,32 @@ fn consider(
         return Ok(());
     }
     let vmt = Va(u64::from(value));
-    if va.0.checked_add(0x4C) == Some(vmt.0)
+    let distance = vmt.0.checked_sub(va.0);
+    if !matches!(distance, Some(0x4C | 0x58)) {
+        return Ok(());
+    }
+    // The structure, the field for its name, the length of the name and the
+    // name.
+    budget.work(4 * section_work(image))?;
+    if distance == Some(0x4C)
         && vmt_header_valid(image, vmt, DELPHI_2_TO_2007, budget)?
         && let Some(name) = class_name_at(image, vmt, DELPHI_2_TO_2007.name, budget)?
     {
         budget.push(old, (vmt, name))?;
     }
-    if va.0.checked_add(0x58) == Some(vmt.0)
+    if distance == Some(0x58)
         && vmt_header_valid(image, vmt, DELPHI_2009_OR_LATER, budget)?
         && let Some(name) = class_name_at(image, vmt, DELPHI_2009_OR_LATER.name, budget)?
     {
         budget.push(modern, (vmt, name))?;
     }
     Ok(())
+}
+
+/// Work of finding the bytes at an address, a search of the sections with a
+/// look at the address and one at the section found.
+fn section_work(image: &PeView<'_>) -> u64 {
+    search_work(image.sections().len()) + 2
 }
 
 fn vmt_header_valid(

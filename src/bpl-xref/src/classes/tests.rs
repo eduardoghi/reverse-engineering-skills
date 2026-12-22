@@ -4,7 +4,7 @@
 use super::*;
 use crate::class_images::{BASE, Class, PARENT, Package, Vmt};
 use crate::test_alloc;
-use crate::{ImportTable, PeView};
+use crate::{ClassIndex, ImportTable, PeView, Relocations};
 
 fn parse(data: &[u8]) -> PeView<'_> {
     PeView::parse(data, &mut Budget::default()).unwrap()
@@ -137,6 +137,49 @@ fn looking_for_classes_not_found_pays_for_its_searches() {
             assert_eq!(visited, unseen);
             // The structure, the field for the name, its length and the name.
             let read = unseen as u64 * (44 + 4 + 1 + 2);
+            assert!(looked + read <= paid, "{looked} looks for {paid}");
+        }
+    }
+}
+
+/// The discovery of the classes pays for the searches of what it reads. The
+/// table of relocations is another matter, and its own looks are left out.
+#[test]
+fn the_discovery_of_the_classes_pays_for_its_searches() {
+    for (sections, fixed) in [(0, false), (64, false), (0, true), (64, true)] {
+        for name in ["TShape", "\u{c9}"] {
+            let mut app = Package::new("");
+            app.more_sections = sections;
+            app.fixed = fixed;
+            // One entry, with the address of a method table.
+            app.align();
+            let interfaces = app.dword(1);
+            app.put(&[7; 16]);
+            app.pointer(interfaces);
+            app.dword(0);
+            app.dword(0);
+            for _ in 0..400 {
+                app.class(Class {
+                    name: name.as_bytes(),
+                    interfaces,
+                    ..Class::default()
+                });
+            }
+            let app = app.build();
+            let view = parse(&app);
+            let (_, table, _) =
+                counted(|budget| Relocations::scan_highlow(&view, budget, |_, _| Ok(())).unwrap());
+            let (paid, looked, classes) =
+                counted(|budget| ClassIndex::discover(&view, budget).unwrap());
+            assert!(
+                classes
+                    .classes()
+                    .iter()
+                    .all(|class| class.interfaces().len() == 1)
+            );
+            // The structure, the field for the name, its length and the name.
+            let read = 400 * (44 + 4 + 1 + 2);
+            let looked = looked - table;
             assert!(looked + read <= paid, "{looked} looks for {paid}");
         }
     }
