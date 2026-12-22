@@ -335,6 +335,10 @@ fn a_mask_read_inside_another_instruction_contradicts_a_comparison() {
         code.raw("b99083e007").dispatch()
     };
     assert_eq!(in_a_flow_and_in_bytes(6, compared), (Some(6), None));
+    // and eax, 7; mov ecx, 0x7705f883; inc ecx; jmp. The constant and the
+    // byte after it read as cmp eax, 5; ja, nearer to the jump.
+    let masked = |code: &mut Code<'_>| code.raw(MASK).raw("b983f80577 41").dispatch();
+    assert_eq!(in_a_flow_and_in_bytes(8, masked), (Some(8), None));
 }
 
 /// Checks the table of a jump on `eax` for each list of steps after
