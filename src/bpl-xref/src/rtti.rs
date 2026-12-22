@@ -78,8 +78,10 @@ pub struct InterfaceEntry {
     /// declared without a GUID.
     pub guid: Option<[u8; 16]>,
     pub vtable: Va,
-    /// Offset in the instance of the pointer to `vtable`, which each stub of
-    /// the table takes back from the receiver.
+    /// Offset in the instance of the pointer to `vtable`, as the file has it
+    /// and not checked against the size of the instance. The stubs of the
+    /// table take it back from the receiver, except those of an interface that
+    /// the class delegates to a field.
     pub ioffset: u32,
     /// What gives the interface when it is not the pointer in the instance.
     /// Zero, a field (0xFF in the high byte), a virtual method (0xFE) or the

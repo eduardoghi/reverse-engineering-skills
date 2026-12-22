@@ -12,7 +12,9 @@
 //! A list of the classes below another says why it may lack some
 //! ([`OpenSet`]). A class of another module names its parent by an import, so
 //! only a class below an exported one can be out of the images. A list
-//! without a reason to be open is complete, under what it supposes.
+//! without a reason to be open is complete, under what it supposes and as
+//! long as every class of the images has the shape of a VMT in one of the two
+//! layouts, with its bytes in the file. No answer repeats that last condition.
 
 use std::fmt;
 
@@ -84,7 +86,9 @@ impl OpenCause {
     }
 }
 
-/// The reasons why a list may lack items. Without any, the list is complete.
+/// The reasons why a list may lack items. Without any, the list is complete
+/// under what it supposes and the condition on the shape of the classes in the
+/// documentation of this module.
 #[derive(Clone, Copy, Default, Eq, PartialEq)]
 pub struct OpenSet(u8);
 
@@ -129,7 +133,9 @@ pub struct Descendants<'w> {
 
 impl<'w> Descendants<'w> {
     /// Every class that descends from the first one, `None` when some may be
-    /// missing or the list supposes more than `allowed`.
+    /// missing or the list supposes more than `allowed`. One without the shape
+    /// of a VMT in either layout, or without its bytes in the file, would be
+    /// missing here too.
     pub fn complete_under(&self, allowed: ProgramSet) -> Option<&'w [ClassId]> {
         (self.open.is_closed() && self.program.is_subset(allowed)).then_some(self.classes)
     }
@@ -310,7 +316,8 @@ impl<'s, 'a> ClassWorld<'s, 'a> {
     }
 
     /// The last known class up the line of `class`, itself when its parent is
-    /// not known. The parent of that class says how the line ends.
+    /// not known. The parent of that class says how the line ends. It is the
+    /// last one of these images, and one more image can take the line further.
     pub fn top(&self, class: ClassId) -> Supposing<ClassId> {
         let node = &self.nodes[class.index()];
         Supposing {

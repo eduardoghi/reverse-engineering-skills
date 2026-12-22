@@ -393,21 +393,26 @@ A list of the classes below another says why it may lack some. A class of anothe
 parent by an import, so only a class below an exported one can be out of the images. The list is
 open when:
 
-- `exported`, the class or one known to descend from it is exported or imported, or the export
-  table is damaged
+- `exported`, the class or one known to descend from it is imported or exported, by any address of
+  its structure or by a cell with the address of its VMT, or the export table is damaged
 - `invalid-line`, a class of the images has a parent cell that names no class
-- `unseen-classes`, the relocations of an image are damaged, or something in it has the shape of a
-  class that `ClassIndex` does not take and a known class as its parent
+- `unseen-classes`, the relocations of an image are damaged, its file ends before the bytes that a
+  section declares, or something in it has the shape of a class that `ClassIndex` does not have and
+  a known class as its parent
 
-`ClassIndex` takes only names of printable ASCII, one VMT layout for the whole image and, without
-relocations, only aligned dwords. `ClassWorld` looks again without these three conditions, in a
-scan of its own that the commands do not run. `Descendants::complete_under` gives the list only
-when it is not open.
+`ClassIndex` takes only names of printable ASCII, one VMT layout for the whole image, and only the
+relocated addresses or, without relocations, the aligned dwords. `ClassWorld` looks again without
+these conditions at every byte that the file has for the headers and the sections, in a scan of its
+own that the commands do not run. `Descendants::complete_under` gives the list only when it is not
+open.
 
-A closed list still rests on two readings of the images. A complete relocation table has the first
-cell of every class, since the loader could not move the image without it. And what looks like a
-class that `ClassIndex` does not take, but names no known class as its parent, is other data, which
-any large image has.
+A closed list still supposes one thing of the images, which holds for the whole tool and which the
+answers do not repeat. Every class has the shape of a VMT in one of the two layouts, with its bytes
+in the file. The shape is a first cell with the address of the VMT, a name and a field for the
+parent, each of these dwords whole in the headers or in one section. What has that shape but no
+known class as its parent opens nothing, since any large image has such data. A class that was not
+found but descends from a known one opens the list all the same, because the first one below the
+known class has it as its parent.
 
 ## Borland names and Delphi signatures
 
