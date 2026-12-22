@@ -964,6 +964,44 @@ mod tests {
         }
     }
 
+    /// A name with the prefix of the RTL routines is read for its routine
+    /// whatever its kind, and paid for it. A data name can carry the prefix.
+    #[test]
+    fn a_data_name_with_the_routine_prefix_is_paid_before_it_is_read() {
+        let collected = |name: &str| {
+            let mut pe = Pe::new();
+            pe.code(TEXT_RVA, &[0xc3]);
+            pe.export(name, TEXT_RVA);
+            let data = pe.build();
+            let mut parse = Budget::default();
+            let image = PeView::parse(&data, &mut parse).unwrap();
+            let exports = ExportTable::parse(&image, &mut parse).unwrap();
+            let imports = ImportTable::parse(&image, &mut parse).unwrap();
+            let mut budget = Budget::default();
+            let mut exported = Exported::default();
+            forget_looks();
+            collect_exports(
+                &image,
+                &exports,
+                &imports,
+                &mut budget,
+                &mut StartSet::new(),
+                &mut exported,
+                &mut TargetCounts::default(),
+            )
+            .unwrap();
+            assert_eq!(exported.functions[0].kind, ExportKind::Data);
+            (budget.used().work, looked())
+        };
+        // names of one length, which differ only in having the prefix
+        let (prefixed, read) = collected("@System@@RaiseExcept@");
+        let (other, unread) = collected("@Systex@@RaiseExcept@");
+        // the bytes after the prefix and the eight routines compared with them
+        assert_eq!(prefixed - other, "RaiseExcept@".len() as u64 + 8);
+        assert_eq!(unread, 0);
+        assert!(read <= "RaiseExcept@".len() as u64, "{read}");
+    }
+
     /// The bound of the sort of the starts is paid before the sort compares
     /// any of them.
     #[test]
