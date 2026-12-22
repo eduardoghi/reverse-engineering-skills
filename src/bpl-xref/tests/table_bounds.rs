@@ -214,7 +214,7 @@ fn a_branch_above_a_mask_leaves_its_table_unknown() {
 #[test]
 fn a_loaded_or_returned_value_may_have_been_tested_out_of_sight() {
     // What tests a value, and what brings it to eax right above the mask.
-    let hidden: [(&str, &str, &str); 9] = [
+    let hidden: [(&str, &str, &str); 10] = [
         ("cmp dword [ebx], 5; mov eax, [ebx]", "833b05", "8b03"),
         ("cmp ecx, 5; mov eax, [ebx]", "83f905", "8b03"),
         (
@@ -226,6 +226,7 @@ fn a_loaded_or_returned_value_may_have_been_tested_out_of_sight() {
         ("cmp byte [ebx], 5; movzx eax, [ebx]", "803b05", "0fb603"),
         ("cmp word [ebx], 5; movsx eax, [ebx]", "66833b05", "0fbf03"),
         ("cmp eax, 5; call edx", "83f805", "ffd2"),
+        ("mov eax, ecx; call edx", "", "8bc1 ffd2"),
         ("mov eax, [ebx]", "", "8b03"),
         ("mov ecx, [ebx]; mov eax, ecx", "", "8b0b 8bc1"),
     ];

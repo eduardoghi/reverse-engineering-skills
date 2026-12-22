@@ -418,6 +418,33 @@ fn an_unrelocated_unanchored_table_gives_no_map() {
 }
 
 #[test]
+fn an_unanchored_entry_that_no_index_names_needs_its_relocation() {
+    for relocated in [true, false] {
+        let mut pe = Pe::new();
+        // cmp eax, 1; ja; movzx eax, byte [eax+B]; jmp [eax*4+T], with the
+        // indexes 0 and 2
+        pe.code(0x1200, &[0x0f, 0xb6, 0x06, 0x83, 0xf8, 0x01]);
+        short(&mut pe, 0x1206, 0x77, 0x1270);
+        pe.code(0x1208, &[0x0f, 0xb6, 0x80]);
+        pe.pointer(0x120b, 0x1230);
+        table_jump(&mut pe, 0x120f, 0x85, 0x1240);
+        pe.code(0x1230, &[0, 2]);
+        table(&mut pe, 0x1240, &[0x1250, 0x1260, 0x1260]);
+        returns(&mut pe, &[0x1250, 0x1260, 0x1270]);
+        if !relocated {
+            pe.relocations.retain(|&rva| rva != 0x1244);
+        }
+        let text = printed(&pe.build(), &[0x120f], None);
+        let expected = if relocated {
+            "0x0040120f case on eax (0..1)"
+        } else {
+            "40120f: no recovered code covers this address"
+        };
+        assert!(text.starts_with(expected), "{text}");
+    }
+}
+
+#[test]
 fn the_answers_do_not_depend_on_the_order_or_repetition_of_the_sites() {
     let (mut pe, site) = exported(&[0x83, 0xc0, 0xde]);
     // A second function with a mask table, and a site read from the bytes.
