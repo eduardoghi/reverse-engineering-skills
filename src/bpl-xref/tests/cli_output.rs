@@ -663,3 +663,28 @@ fn two_dashes_leave_the_usage_errors_of_argparse() {
     }
     std::fs::remove_file(path).unwrap();
 }
+
+/// A line longer than the buffer of the writer goes straight to stdout, so
+/// the error of that write is the only one and the flush after it succeeds.
+#[test]
+fn a_line_longer_than_the_buffer_of_the_writer_is_checked_too() {
+    let path = image("long");
+    let zeros = "0".repeat(20_000);
+    let args = ["case", "{file}", &zeros];
+    assert!(answer(&path, &args).len() > zeros.len());
+    let ran = run(&path, &args, Sink::Closed, Sink::Read);
+    assert_eq!(
+        (ran.status, text(&ran.stderr)),
+        (Some(CLOSED_PIPE), String::new())
+    );
+    #[cfg(target_os = "linux")]
+    {
+        let ran = run(&path, &args, Sink::Full, Sink::Read);
+        let full = std::io::Error::from_raw_os_error(28);
+        assert_eq!(
+            (ran.status, text(&ran.stderr)),
+            (Some(1), format!("bpl-xref: cannot write output: {full}\n"))
+        );
+    }
+    std::fs::remove_file(path).unwrap();
+}
