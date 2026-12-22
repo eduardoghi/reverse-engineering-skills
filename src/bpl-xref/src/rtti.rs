@@ -405,8 +405,7 @@ impl ClassIndex {
         let mut imported = None;
         while let Some(va) = current {
             budget.work(1)?;
-            budget.reserve((size_of::<u64>() * 2 + 16) as u64)?;
-            seen.try_reserve(1).map_err(|_| Error::Allocation)?;
+            reserve_one(&mut seen, budget)?;
             if !seen.insert(va.0) {
                 status.damage(TableIssue::Ancestry);
                 break;
@@ -1329,6 +1328,29 @@ fn class_name_in(
     })
 }
 
+/// Upper bound of the heap of a hash table with room for `capacity` entries
+/// of `size` bytes. The table has a power of two of buckets and at least
+/// seven eighths of them can be used. Each bucket has an entry and one control
+/// byte, besides one more group of control bytes and the alignment.
+fn table_bytes(capacity: usize, size: usize) -> u64 {
+    let buckets = (capacity as u64)
+        .saturating_add(capacity as u64 / 7)
+        .saturating_add(1);
+    buckets.saturating_mul(size as u64 + 1).saturating_add(32)
+}
+
+/// Makes room for one more address. A full table is replaced by one with
+/// twice the buckets, whose memory is charged whole before it exists, since
+/// both are there while the entries move.
+fn reserve_one(seen: &mut HashSet<u64>, budget: &mut Budget) -> Result<()> {
+    if seen.len() < seen.capacity() {
+        return Ok(());
+    }
+    let next = (2 * seen.capacity() + 1).max(3);
+    budget.reserve(table_bytes(next, size_of::<u64>()))?;
+    seen.try_reserve(1).map_err(|_| Error::Allocation)
+}
+
 fn import_at<'a>(
     image: &PeView<'_>,
     imports: &ImportTable<'a>,
@@ -1503,6 +1525,29 @@ mod tests {
     fn the_records_of_a_class_have_the_size_that_the_quotas_expect() {
         assert_eq!(size_of::<PublishedField>(), 56);
         assert_eq!(size_of::<InterfaceEntry>(), 40);
+    }
+
+    /// Every table that a set of addresses goes through is charged before it
+    /// exists, together with the one that it replaces.
+    #[test]
+    fn a_set_of_addresses_pays_for_each_table_that_it_has() {
+        let mut budget = Budget::default();
+        let mut seen = HashSet::new();
+        let mut paid = 0;
+        for address in 0..14_337u64 {
+            let before = table_bytes(seen.capacity(), size_of::<u64>());
+            crate::test_alloc::start();
+            reserve_one(&mut seen, &mut budget).unwrap();
+            assert!(seen.insert(address));
+            let peak = crate::test_alloc::stop().peak_real as u64;
+            let charged = budget.used().memory_bytes - paid;
+            paid += charged;
+            assert!(peak <= charged, "{address}: {peak} bytes for {charged}");
+            assert!(table_bytes(seen.capacity(), size_of::<u64>()) <= before.max(charged));
+            // The bound is not loose, so that a deep line still fits.
+            assert!(charged <= 2 * peak, "{address}: {charged} for {peak}");
+        }
+        assert!(paid > 0);
     }
 
     #[test]
