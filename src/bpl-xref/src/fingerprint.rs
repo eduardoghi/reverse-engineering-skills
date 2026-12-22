@@ -250,7 +250,7 @@ impl<'a> Fingerprinter<'a> {
         analysis: &mut Analysis<'a, '_>,
         va: Va,
     ) -> Result<Fingerprint, AnalysisError> {
-        self.query(analysis, va, None)
+        Ok(self.query(analysis, va, None)?.0)
     }
 
     /// Like [`Fingerprinter::fingerprint`], and gives `visit` every
@@ -264,45 +264,63 @@ impl<'a> Fingerprinter<'a> {
         va: Va,
         mut visit: impl FnMut(Va, &str),
     ) -> Result<Fingerprint, AnalysisError> {
-        self.query(analysis, va, Some(&mut visit))
+        Ok(self.query(analysis, va, Some(&mut visit))?.0)
     }
 
-    /// Name of the export at `va`, the label of the output line.
+    /// Name of the export at `va`, the label of the output line. The search
+    /// is charged to the parent budget, whose refusal is the error.
     pub fn label(
         &mut self,
         analysis: &mut Analysis<'a, '_>,
         va: Va,
     ) -> Result<Option<&'a [u8]>, AnalysisError> {
         self.ensure_exports(analysis)?;
-        let image = analysis.image();
-        let exports = self.exports.as_deref().unwrap_or_default();
-        Ok(image.va_to_rva(va).and_then(|rva| export_at(exports, rva)))
+        self.search_name(analysis, va).map_err(AnalysisError::Index)
     }
 
+    /// [`Fingerprinter::label`] once the names are read.
+    fn search_name(
+        &self,
+        analysis: &mut Analysis<'a, '_>,
+        va: Va,
+    ) -> Result<Option<&'a [u8]>, Error> {
+        let exports = self.exports.as_deref().unwrap_or_default();
+        analysis.budget().work(search_work(exports.len()))?;
+        let rva = analysis.image().va_to_rva(va);
+        Ok(rva.and_then(|rva| export_at(exports, rva)))
+    }
+
+    /// The fingerprint of `va` and, when its name was searched, that name.
     fn query(
         &mut self,
         analysis: &mut Analysis<'a, '_>,
         va: Va,
         visit: Option<LineVisitor<'_>>,
-    ) -> Result<Fingerprint, AnalysisError> {
-        if self.label(analysis, va)?.is_none() {
+    ) -> Result<(Fingerprint, Option<&'a [u8]>), AnalysisError> {
+        let refused = |cause| {
+            Fingerprint::Partial(Partial {
+                callee: None,
+                cause,
+            })
+        };
+        self.ensure_exports(analysis)?;
+        let label = match self.search_name(analysis, va) {
+            Ok(label) => label,
+            Err(error) => return Ok((refused(budget_cause(&error)?), None)),
+        };
+        if label.is_none() {
             if !prologue(analysis.image(), va) {
-                return Ok(Fingerprint::NotAStart);
+                return Ok((Fingerprint::NotAStart, None));
             }
         } else {
             match exported_as_data(analysis, va)? {
                 Ok(false) => {}
-                Ok(true) => return Ok(Fingerprint::Data),
-                Err(cause) => {
-                    return Ok(Fingerprint::Partial(Partial {
-                        callee: None,
-                        cause,
-                    }));
-                }
+                Ok(true) => return Ok((Fingerprint::Data, label)),
+                Err(cause) => return Ok((refused(cause), label)),
             }
         }
         let mut lines = visit.is_some().then(Lines::default);
-        Ok(match self.evaluate(analysis, va, lines.as_mut())? {
+        let result = match self.evaluate(analysis, va, lines.as_mut())? {
             Ok(digest) => {
                 if let (Some(visit), Some(lines)) = (visit, &lines) {
                     let mut from = 0;
@@ -314,7 +332,8 @@ impl<'a> Fingerprinter<'a> {
                 Fingerprint::Digest(digest)
             }
             Err(partial) => Fingerprint::Partial(partial),
-        })
+        };
+        Ok((result, label))
     }
 
     fn ensure_exports(&mut self, analysis: &mut Analysis<'a, '_>) -> Result<(), AnalysisError> {
@@ -1425,8 +1444,7 @@ pub fn run<'a, W: io::Write>(
                 }
             },
         };
-        let result = fingerprinter.fingerprint(&mut analysis, va)?;
-        let label = fingerprinter.label(&mut analysis, va)?;
+        let (result, label) = fingerprinter.query(&mut analysis, va, None)?;
         write_line(out, va, result, label)?;
     }
     Ok(())

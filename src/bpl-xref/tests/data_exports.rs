@@ -324,7 +324,7 @@ fn search_work(len: u64) -> u64 {
 }
 
 /// Parent work of the second query of a data address among `count` functions,
-/// and the bound of its two searches and of the names it reads.
+/// and the bound of its three searches and of the names it reads.
 fn data_work(count: u32, names: &[&str]) -> (u64, u64) {
     let mut pe = Pe::new();
     for index in 0..count {
@@ -355,7 +355,8 @@ fn data_work(count: u32, names: &[&str]) -> (u64, u64) {
     let spent = analysis.budget().used().work - before;
     // The names at the address and the one that ends them.
     let read = names.len() as u64 + 1;
-    let bound = search_work(exports) + read + search_work(starts);
+    // The search of the name, that of the index and that of the starts.
+    let bound = search_work(exports) + search_work(exports) + read + search_work(starts);
     (spent, bound)
 }
 
@@ -367,4 +368,64 @@ fn a_data_answer_is_charged_by_the_names_and_the_starts() {
             assert_eq!(spent, bound, "{count} functions, {} names", names.len());
         }
     }
+}
+
+/// Parent work of the second query of `rva` and of the second search of its
+/// name, with `count` names of functions in the image.
+fn name_work(count: u32, rva: u32) -> (u64, u64) {
+    let mut pe = Pe::new();
+    for index in 0..count {
+        pe.export(&format!("@Unit@F{index:04}$qqrv"), 0x1200 + 4 * index);
+    }
+    pe.code(0x1100, &[0x90]);
+    let file = pe.build();
+    let mut budget = budget();
+    let image = PeView::parse(&file, &mut budget).unwrap();
+    let mut analysis = Analysis::new(&image, &mut budget);
+    let mut fingerprinter = Fingerprinter::new(0);
+    fingerprinter.fingerprint(&mut analysis, va(rva)).unwrap();
+    let before = analysis.budget().used().work;
+    let result = fingerprinter.fingerprint(&mut analysis, va(rva)).unwrap();
+    assert_eq!(result, Fingerprint::NotAStart);
+    let query = analysis.budget().used().work - before;
+    let before = analysis.budget().used().work;
+    fingerprinter.label(&mut analysis, va(rva)).unwrap();
+    (query, analysis.budget().used().work - before)
+}
+
+#[test]
+fn the_search_of_the_name_is_charged_by_the_names() {
+    // No prologue at 0x1100, so the query is the search of the name alone.
+    for count in [1, 16, 100] {
+        let work = search_work(u64::from(count));
+        assert_eq!(name_work(count, 0x1100), (work, work), "{count} names");
+    }
+}
+
+#[test]
+fn a_refused_search_of_the_name_is_not_a_missing_start() {
+    let mut pe = Pe::new();
+    pe.export("@Unit@Run$qqrv", 0x1200);
+    pe.code(0x1100, &[0x90]);
+    let file = pe.build();
+    let mut budget = budget();
+    let image = PeView::parse(&file, &mut budget).unwrap();
+    let mut parent = Budget::default();
+    let mut analysis = Analysis::new(&image, &mut parent);
+    let mut fingerprinter = Fingerprinter::new(0);
+    fingerprinter
+        .fingerprint(&mut analysis, va(0x1100))
+        .unwrap();
+    let left = analysis.budget().limits().work - analysis.budget().used().work;
+    analysis.budget().work(left).unwrap();
+    assert_eq!(
+        fingerprinter
+            .fingerprint(&mut analysis, va(0x1100))
+            .unwrap(),
+        Fingerprint::Partial(Partial {
+            callee: None,
+            cause: Cause::Budget(CfgResource::ParentWork),
+        })
+    );
+    assert!(fingerprinter.label(&mut analysis, va(0x1200)).is_err());
 }
