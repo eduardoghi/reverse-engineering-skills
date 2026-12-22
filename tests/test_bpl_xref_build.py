@@ -95,7 +95,9 @@ class UserFlagTests(unittest.TestCase):
             return build.user_rustflags(channel, triple, project, Path(work) / "probe", env)
 
     def test_flags_of_a_config_file_are_read_as_cargo_reads_them(self):
-        with tempfile.TemporaryDirectory() as directory:
+        with tempfile.TemporaryDirectory() as directory, tempfile.TemporaryDirectory() as home, \
+                mock.patch.dict(os.environ, {"CARGO_HOME": home}):
+            # An empty cargo home keeps the flags of the machine that runs the test out of it.
             project = Path(directory).resolve()
             (project / ".cargo").mkdir()
             config = project / ".cargo" / "config.toml"
