@@ -36,6 +36,7 @@ thread_local! {
     static FINISH_ACTIVE: Cell<bool> = const { Cell::new(false) };
     static FINISH_BASE: Cell<i64> = const { Cell::new(0) };
     static FINISH_PEAK: Cell<i64> = const { Cell::new(0) };
+    static FOLLOW_BUDGET: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Starts measuring the real heap peak of one `finish` above the heap at its
@@ -145,6 +146,20 @@ pub(crate) struct Report {
     pub peak_real: i64,
 }
 
+/// [`start`], mirroring too the memory that each [`crate::Budget`] of this
+/// thread charges until [`stop`].
+pub(crate) fn start_following_budget() {
+    start();
+    FOLLOW_BUDGET.set(true);
+}
+
+/// Called by `Budget` for every memory charge it accepts.
+pub(crate) fn budget_charged(bytes: u64) {
+    if FOLLOW_BUDGET.try_with(Cell::get).unwrap_or(false) {
+        charge(bytes as i64);
+    }
+}
+
 /// Starts comparing the heap of this thread with the mirrored charges.
 pub(crate) fn start() {
     BASE_LIVE.set(LIVE.get());
@@ -159,6 +174,7 @@ pub(crate) fn start() {
 }
 
 pub(crate) fn stop() -> Report {
+    FOLLOW_BUDGET.set(false);
     ACTIVE.set(false);
     Report {
         worst_excess: if EVENTS.get() == 0 { 0 } else { WORST.get() },

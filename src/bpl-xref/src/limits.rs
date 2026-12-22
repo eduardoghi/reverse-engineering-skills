@@ -196,5 +196,9 @@ fn charge(used: &mut u64, units: u64, limit: u64, resource: &'static str) -> Res
         return Err(Error::Limit(resource));
     }
     *used += units;
+    #[cfg(test)]
+    if resource == "memory" {
+        crate::test_alloc::budget_charged(units);
+    }
     Ok(())
 }
