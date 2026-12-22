@@ -100,14 +100,19 @@ impl<W: Write> Write for Tracked<W> {
     }
 }
 
-type Output = BufWriter<Tracked<StdoutLock<'static>>>;
+type Output<W = StdoutLock<'static>> = BufWriter<Tracked<W>>;
 
-/// Runs `write` over standard output, flushes it and returns what `write`
-/// returned. A write or flush that failed comes first, whatever `write`
-/// made of it. Every answer goes through here.
+/// Runs `write` over standard output. Every answer goes through here.
 fn write_output<T>(write: impl FnOnce(&mut Output) -> T) -> io::Result<T> {
+    write_through(io::stdout().lock(), write)
+}
+
+/// Runs `write` over a buffer of `inner`, flushes it and returns what `write`
+/// returned. A write or flush that failed comes first, whatever `write`
+/// made of it.
+fn write_through<W: Write, T>(inner: W, write: impl FnOnce(&mut Output<W>) -> T) -> io::Result<T> {
     let mut out = BufWriter::new(Tracked {
-        inner: io::stdout().lock(),
+        inner,
         failure: None,
     });
     let result = write(&mut out);
@@ -1345,9 +1350,10 @@ fn warn(name: &str, state: TableState, issues: &[(TableIssue, u64)]) -> Result<(
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
     use std::io::{self, Write};
 
-    use super::{Tracked, closed_pipe, hidden, parse_depth, shown};
+    use super::{Tracked, closed_pipe, hidden, parse_depth, shown, write_through};
 
     /// Fails each call with the next error of `errors`, then takes the rest.
     struct Failing(Vec<io::ErrorKind>);
@@ -1380,6 +1386,59 @@ mod tests {
         let mut out = tracked(io::ErrorKind::BrokenPipe);
         assert!(out.flush().is_err());
         assert_eq!(out.failure.unwrap().kind(), io::ErrorKind::BrokenPipe);
+    }
+
+    /// Takes `accepts` bytes of each write and counts the writes. The first
+    /// one fails when `fails` is set.
+    struct Counted<'a> {
+        writes: &'a Cell<usize>,
+        accepts: usize,
+        fails: bool,
+    }
+
+    impl Write for Counted<'_> {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.writes.set(self.writes.get() + 1);
+            if std::mem::take(&mut self.fails) {
+                return Err(io::ErrorKind::StorageFull.into());
+            }
+            Ok(buf.len().min(self.accepts))
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_failed_output_is_reported_once_and_is_not_written_again() {
+        let writes = Cell::new(0);
+        let counted = |accepts, fails| Counted {
+            writes: &writes,
+            accepts,
+            fails,
+        };
+        // A writer that takes nothing fails no call of its own.
+        let taken = write_through(counted(0, false), |out| out.write_all(b"a"));
+        assert_eq!(taken.unwrap_err().kind(), io::ErrorKind::WriteZero);
+        // The failure of the flush, with the answer still in the buffer.
+        writes.set(0);
+        let flushed = write_through(counted(9, true), |out| out.write_all(b"a"));
+        assert_eq!(flushed.unwrap_err().kind(), io::ErrorKind::StorageFull);
+        assert_eq!(writes.get(), 1);
+        // A command that goes on after a failed write doesn't hide it.
+        writes.set(0);
+        let long = [0; 10_000];
+        let ignored = write_through(counted(long.len(), true), |out| {
+            let _ = out.write_all(&long);
+        });
+        assert_eq!(ignored.unwrap_err().kind(), io::ErrorKind::StorageFull);
+        writes.set(0);
+        let whole = write_through(counted(long.len(), false), |out| {
+            out.write_all(&long).map(|()| 7)
+        });
+        assert_eq!(whole.unwrap().unwrap(), 7);
+        assert_eq!(writes.get(), 1);
     }
 
     #[test]
