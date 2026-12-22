@@ -221,7 +221,8 @@ mod tests {
     }
 
     /// A PE32 with `sections` sections of one page each, the first holding the
-    /// relocation blocks, each given as its page and words.
+    /// relocation blocks, each given as its page and words. Each section states
+    /// a virtual size short of the page, which its mapping rounds up.
     fn image(sections: u16, blocks: &[(u32, Vec<u16>)]) -> Vec<u8> {
         let mut data = vec![0u8; HEADERS + RELOC_RAW];
         let put16 = |data: &mut [u8], at: usize, value: u16| {
@@ -248,7 +249,7 @@ mod tests {
         put32(&mut data, optional + 92, 16);
         for index in 0..sections {
             let header = table + 40 * usize::from(index);
-            put32(&mut data, header + 8, PAGE);
+            put32(&mut data, header + 8, PAGE - 0x100);
             put32(&mut data, header + 12, page(index));
             if index == 0 {
                 put32(&mut data, header + 16, RELOC_RAW as u32);
