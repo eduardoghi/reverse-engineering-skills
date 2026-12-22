@@ -1553,8 +1553,24 @@ the Python digest (version 1); without it, the text of a function whose
 instructions are the same in both walkers hashes to the Python digest, as
 long as the renderer matches Capstone on them, which the corpus confirms and
 the forms listed under the renderer do not. The
-other output lines are those of the Python command, and an unknown name
-exits with status 1 after the lines before it.
+other output lines are those of the Python command, but for data, and an
+unknown name exits with status 1 after the lines before it.
+
+An address that only data names has no digest. That is one whose exports are
+all classified as data (resourcestrings, VMTs, RTTI) and where the index of code
+has no start. The Python command hashes its bytes when they decode, and this
+command prints instead
+
+```text
+0xADDRESS: no function starts at 0xADDRESS (exported as data)
+```
+
+Any other sign of a function keeps the answer of the bytes. The signs are a code
+export at the same address, a published method, a virtual slot, a direct call
+and a prologue. The call and the prologue are those of the scan of the raw
+bytes, so a `call` byte inside other bytes that happens to reach a record keeps
+its digest. A resourcestring of a unit with a dotted name is not classified as
+data (see the code index), and so is not refused.
 
 The instructions are those of the `FlowOptions::LOCATE` flow, read block by
 block with `visit_block`, plus the stub of each exception frame that the
