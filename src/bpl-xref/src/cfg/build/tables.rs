@@ -773,15 +773,12 @@ impl Builder<'_, '_, '_> {
                             return Ok(Err(UnresolvedReason::JumpTableAmbiguousBound));
                         }
                         let value = mask_to_width(value, compared);
-                        let mut count = if inclusive {
+                        let count = if inclusive {
                             u64::from(value) + 1
                         } else {
                             u64::from(value)
                         };
-                        if let Some(source) = narrow {
-                            count = count.min(1u64 << (source.size() * 8));
-                        }
-                        if low_byte_load && count > 256 {
+                        if width_bounds(count, compared, narrow) || (low_byte_load && count > 256) {
                             return Ok(Err(UnresolvedReason::JumpTableAmbiguousBound));
                         }
                         return Ok(Ok(Bound {
@@ -1091,6 +1088,22 @@ fn mask_to_width(value: u32, register: Register) -> u32 {
     }
 }
 
+/// Whether the zero extension that reads the selector from `narrow` keeps it
+/// from taking each of the `count` values that the comparison of `compared`
+/// admits, or is what limits it. The extension keeps the values of a 32-bit
+/// register only while they fit the low part that it reads, and a comparison
+/// of `narrow` itself with its largest value excludes none.
+fn width_bounds(count: u64, compared: Register, narrow: Option<Register>) -> bool {
+    narrow.is_some_and(|narrow| {
+        let values = 1u64 << (narrow.size() * 8);
+        if compared == narrow {
+            count == values
+        } else {
+            count > values
+        }
+    })
+}
+
 enum Transfer {
     /// `mov needed, source`, both 32-bit registers.
     Copy(Register),
@@ -1345,15 +1358,12 @@ pub(crate) fn run_bound(run: &[Instruction]) -> Result<RunBound, UnresolvedReaso
                         return Err(UnresolvedReason::JumpTableAmbiguousBound);
                     }
                     let value = mask_to_width(value, compared);
-                    let mut count = if inclusive {
+                    let count = if inclusive {
                         u64::from(value) + 1
                     } else {
                         u64::from(value)
                     };
-                    if let Some(source) = narrow {
-                        count = count.min(1u64 << (source.size() * 8));
-                    }
-                    if low_byte_load && count > 256 {
+                    if width_bounds(count, compared, narrow) || (low_byte_load && count > 256) {
                         return Err(UnresolvedReason::JumpTableAmbiguousBound);
                     }
                     if count > u64::from(MAX_TABLE_ENTRIES) {
