@@ -5,23 +5,15 @@
 //! [slot]`, or, without a name, by a byte signature measured on one generation
 //! of the RTL. A signature never stands alone for a frame. The recognizer still
 //! checks the whole frame form around the stub.
+//!
+//! The export names are resolved by the code index, and of an import name only
+//! a window of bytes is read, so identifying a target costs the same whatever
+//! the number and the length of the names.
 
 use super::*;
-use crate::code_index::CodeIndex;
+pub(super) use crate::code_index::Routine;
+use crate::code_index::{CodeIndex, routine_by_name};
 use crate::symbols::{ImportTable, ImportTarget};
-
-/// RTL routines that exception frames and their exits use.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub(super) enum Routine {
-    HandleFinally,
-    HandleAnyException,
-    HandleOnException,
-    HandleAutoException,
-    DoneExcept,
-    RaiseExcept,
-    RaiseAgain,
-    TryFinallyExit,
-}
 
 /// How a routine was identified.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -29,18 +21,6 @@ pub(super) enum Evidence {
     Name,
     Signature,
 }
-
-/// Decorated names of the Delphi 5 packages measured, `@System@@<name>$...`.
-const NAMES: [(&[u8], Routine); 8] = [
-    (b"HandleFinally", Routine::HandleFinally),
-    (b"HandleAnyException", Routine::HandleAnyException),
-    (b"HandleOnException", Routine::HandleOnException),
-    (b"HandleAutoException", Routine::HandleAutoException),
-    (b"DoneExcept", Routine::DoneExcept),
-    (b"RaiseExcept", Routine::RaiseExcept),
-    (b"RaiseAgain", Routine::RaiseAgain),
-    (b"TryFinallyExit", Routine::TryFinallyExit),
-];
 
 /// Bytes at the start of a routine. `wildcards` lists `(offset, len)` spans
 /// that hold relocated addresses or call displacements. Branches inside the
@@ -158,16 +138,6 @@ impl Signature {
     }
 }
 
-/// The routine of a decorated name `@System@@<name>$...`.
-fn routine_by_name(name: &[u8]) -> Option<Routine> {
-    let rest = name.strip_prefix(b"@System@@")?;
-    let end = rest.iter().position(|&byte| byte == b'$')?;
-    NAMES
-        .iter()
-        .find(|(known, _)| *known == &rest[..end])
-        .map(|&(_, routine)| routine)
-}
-
 /// The routine imported through the slot at `slot`.
 pub(super) fn routine_by_slot(imports: &ImportTable<'_>, slot: u32) -> Option<Routine> {
     match imports.by_slot(Rva(slot)) {
@@ -180,8 +150,8 @@ pub(super) fn routine_by_slot(imports: &ImportTable<'_>, slot: u32) -> Option<Ro
 }
 
 /// Identifies the routine that starts at `rva`. An export name at the
-/// address wins, then a `jmp dword [slot]` thunk to a named import, then a
-/// signature.
+/// address wins, the first in the order of the exports of the index,
+/// then a `jmp dword [slot]` thunk to a named import, then a signature.
 pub(super) fn identify(
     image: &PeView<'_>,
     index: &CodeIndex<'_>,
@@ -189,13 +159,7 @@ pub(super) fn identify(
     rva: u32,
 ) -> Option<(Routine, Evidence)> {
     let va = image.image_base().0.checked_add(u64::from(rva))?;
-    let exports = index.exports();
-    let first = exports.partition_point(|export| export.va.0 < va);
-    if let Some(routine) = exports[first..]
-        .iter()
-        .take_while(|export| export.va.0 == va)
-        .find_map(|export| routine_by_name(export.name))
-    {
+    if let Some(routine) = index.routine_at(Va(va)) {
         return Some((routine, Evidence::Name));
     }
     let bytes = image.tail(Rva(rva)).ok()?;
@@ -264,8 +228,17 @@ pub(super) fn signatures() -> impl Iterator<Item = (u32, &'static [u8])> {
 }
 
 #[cfg(test)]
+#[allow(clippy::duplicate_mod)]
+#[path = "../../../tests/support/locate_images.rs"]
+mod locate_images;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    use super::locate_images::{BASE, DATA_RVA, Pe, TEXT_RVA};
+    use crate::Budget;
+    use crate::code_index::NAME_WINDOW;
 
     #[test]
     fn signatures_differ_and_wildcards_fit() {
@@ -288,5 +261,71 @@ mod tests {
         assert_eq!(routine_by_name(b"@System@@HandleFinallyX$qqrv"), None);
         assert_eq!(routine_by_name(b"@System@@HandleFinally"), None);
         assert_eq!(routine_by_name(b"@Sysutils@@RaiseExcept$qqrv"), None);
+    }
+
+    /// The identification of the target at `rva` of `pe`, and the looks it
+    /// made, at the table of the index, the sections of the image, the slots
+    /// of the imports and the bytes of names.
+    fn identified(pe: &Pe, rva: u32) -> (Option<(Routine, Evidence)>, u64) {
+        let data = pe.build();
+        let mut budget = Budget::default();
+        let image = PeView::parse(&data, &mut budget).unwrap();
+        let exports = crate::symbols::ExportTable::parse(&image, &mut budget).unwrap();
+        let imports = ImportTable::parse(&image, &mut budget).unwrap();
+        let classes = crate::ClassIndex::discover(&image, &mut budget).unwrap();
+        let index = CodeIndex::build(&image, &exports, &imports, &classes, &mut budget).unwrap();
+        crate::LOOKED.with(|looked| looked.set(0));
+        let found = identify(&image, &index, &imports, rva);
+        (found, crate::LOOKED.with(std::cell::Cell::get))
+    }
+
+    /// The names at the target of a call are resolved by the index, so an
+    /// identification reads none of them, whatever their number.
+    #[test]
+    fn an_identification_reads_no_export_name() {
+        for routine in [None, Some(Routine::DoneExcept)] {
+            let counts: Vec<u64> = [1u32, 40]
+                .into_iter()
+                .map(|aliases| {
+                    let mut pe = Pe::new();
+                    pe.code(TEXT_RVA, &[0xc3]);
+                    for alias in 0..aliases {
+                        pe.export(&format!("@System@@Zzzz{alias:03}$qqrv"), TEXT_RVA);
+                    }
+                    if routine.is_some() {
+                        pe.export("@System@@DoneExcept$qqrv", TEXT_RVA);
+                    }
+                    let (found, count) = identified(&pe, TEXT_RVA);
+                    assert_eq!(found, routine.map(|routine| (routine, Evidence::Name)));
+                    count
+                })
+                .collect();
+            assert_eq!(counts[0], counts[1], "{routine:?}");
+            // the searches of the sections of the image
+            assert!(counts[1] <= 8, "{counts:?}");
+        }
+    }
+
+    /// The one name read for a call, that of an import, is read up to the
+    /// window.
+    #[test]
+    fn a_long_import_name_is_read_up_to_the_window() {
+        let counts: Vec<u64> = [40usize, 1500]
+            .into_iter()
+            .map(|len| {
+                let mut pe = Pe::new();
+                let slot = DATA_RVA + 0x20;
+                pe.import = Some((format!("@System@@{}", "a".repeat(len)), slot));
+                let mut thunk = vec![0xff, 0x25];
+                thunk.extend_from_slice(&(BASE as u32 + slot).to_le_bytes());
+                pe.code(TEXT_RVA, &thunk);
+                let (found, count) = identified(&pe, TEXT_RVA);
+                assert_eq!(found, None);
+                count
+            })
+            .collect();
+        assert_eq!(counts[0], counts[1]);
+        // the window of the name and the searches of the slot and the sections
+        assert!(counts[1] <= NAME_WINDOW as u64 + 8, "{counts:?}");
     }
 }

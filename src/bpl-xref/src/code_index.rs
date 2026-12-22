@@ -10,6 +10,13 @@ use std::mem::size_of;
 
 use memchr::memchr_iter;
 
+mod routine_names;
+
+#[cfg(test)]
+pub(crate) use routine_names::NAME_WINDOW;
+pub(crate) use routine_names::{Routine, routine_by_name};
+use routine_names::{RoutineExport, charged_routine_by_name};
+
 use crate::rtti::{CandidateSource, ClassIndex, MethodTarget, method_target};
 use crate::sites::rel32_branches;
 use crate::strings::budgeted_sort;
@@ -179,10 +186,20 @@ pub struct IndexState {
     pub scan: ScanCounts,
 }
 
+/// What the exports of an image give to the index.
+#[derive(Default)]
+struct Exported<'a> {
+    functions: Vec<ExportFunction<'a>>,
+    routines: Vec<RoutineExport<'a>>,
+}
+
 pub struct CodeIndex<'a> {
     image_id: ImageId,
     starts: Vec<FunctionStart>,
     exports: Vec<ExportFunction<'a>>,
+    /// The first export named after an RTL routine at each address that has
+    /// one, ascending by address.
+    routines: Vec<RoutineExport<'a>>,
     state: IndexState,
     candidates: CandidateCounts,
 }
@@ -205,7 +222,7 @@ impl<'a> CodeIndex<'a> {
             return Err(Error::Malformed("image identity mismatch"));
         }
         let mut starts = StartSet::new();
-        let mut exported = Vec::new();
+        let mut exported = Exported::default();
         let mut candidates = CandidateCounts::default();
         let mut class_state = ClassAccumulators::default();
         let mut export_targets = TargetCounts::default();
@@ -220,12 +237,17 @@ impl<'a> CodeIndex<'a> {
             &mut exported,
             &mut export_targets,
         )?;
+        let Exported {
+            mut functions,
+            mut routines,
+        } = exported;
         budgeted_sort(
-            &mut exported,
+            &mut functions,
             budget,
             |a, b| (a.name.len().min(b.name.len()) + 1) as u64,
             |a, b| (a.va.0, a.name).cmp(&(b.va.0, b.name)),
         )?;
+        routine_names::first_per_address(&mut routines, budget)?;
 
         collect_classes(
             image,
@@ -293,7 +315,8 @@ impl<'a> CodeIndex<'a> {
         Ok(Self {
             image_id,
             starts,
-            exports: exported,
+            exports: functions,
+            routines,
             state,
             candidates,
         })
@@ -323,6 +346,13 @@ impl<'a> CodeIndex<'a> {
     /// separate records with the same address.
     pub fn exports(&self) -> &[ExportFunction<'a>] {
         &self.exports
+    }
+
+    /// The RTL routine that the export names at `va` give, the first in the
+    /// order of `exports`. The names are not read here, so the cost does not
+    /// depend on how many the address has.
+    pub(crate) fn routine_at(&self, va: Va) -> Option<Routine> {
+        routine_names::find(&self.routines, va)
     }
 
     pub fn state(&self) -> &IndexState {
@@ -393,7 +423,7 @@ fn collect_exports<'a>(
     imports: &ImportTable<'_>,
     budget: &mut Budget,
     starts: &mut StartSet,
-    exported: &mut Vec<ExportFunction<'a>>,
+    exported: &mut Exported<'a>,
     targets: &mut TargetCounts,
 ) -> Result<()> {
     for name in exports.names() {
@@ -410,7 +440,7 @@ fn collect_exports<'a>(
             continue;
         };
         budget.push(
-            exported,
+            &mut exported.functions,
             ExportFunction {
                 va,
                 ordinal: name.ordinal,
@@ -418,6 +448,9 @@ fn collect_exports<'a>(
                 kind,
             },
         )?;
+        if let Some(routine) = charged_routine_by_name(bytes, budget)? {
+            budget.push(&mut exported.routines, (va, bytes, routine))?;
+        }
         if kind == ExportKind::Data {
             continue;
         }

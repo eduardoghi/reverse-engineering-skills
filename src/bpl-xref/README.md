@@ -1060,8 +1060,12 @@ binaries and packages A, B and C. Parts of the frame placed after the stub
 start at the end of that instruction. The routine is identified by its export
 name, by the name of the import behind the thunk, or by the byte signature of
 the Delphi 2009 to 12 RTL. Names must be decorated
-(`@System@@HandleFinally$qqrv` and the like). A signature is accepted only for
-the complete frame shape below, and an unknown routine is `ExceptionStub`. The
+(`@System@@HandleFinally$qqrv` and the like). The code index resolves the export
+names once, keeping at each address the first in name order, and charges each
+name with the `@System@@` prefix before it reads it. Identifying a target then
+reads no export name, whatever their number, and of an import name only the
+bytes that can hold a known routine. A signature is accepted only for the
+complete frame shape below, and an unknown routine is `ExceptionStub`. The
 routine gives the kind.
 
 - `HandleFinally` (finally). The stub is followed by `jmp L` with `L` before
