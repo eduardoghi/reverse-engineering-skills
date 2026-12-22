@@ -69,6 +69,15 @@ The owner line says no more than the owner claim:
 | `NotRecovered` | `nearest prologue 0x..., not checked to reach it`, the line of the Python reference without Capstone |
 | `NotAnalyzed` | `owner not determined (work budget)`, or memory, re-decode budget, flow or batch limit, then the nearest prologue line |
 
+`str` places each raw match by binary search. A match inside a string table is
+left to the resourcestring lines, and one that starts past the first byte of a
+literal or PChar holding the needle is part of that text. The string tables are
+merged into disjoint ranges once, and the interiors of the holders once per
+needle, so a match costs the bits of their number and not one unit for each of
+them. Both merges are paid before they are built. A short needle held by many
+literals can still be refused, by memory, since the lines of its matches are
+kept until the claims are answered.
+
 A frame stub that links an owner adds where the stub starts. The nearest
 prologue (`55 8b ec` before the site in its section) and the exports around the
 site are structural, built from the literal catalog, so a query without

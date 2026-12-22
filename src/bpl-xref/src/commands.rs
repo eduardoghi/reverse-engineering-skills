@@ -267,6 +267,7 @@ fn plan_str(
     budget: &mut Budget,
 ) -> Result<bool> {
     let mut any_match = false;
+    let tables = Coverage::build(catalog.string_ranges.iter().copied(), budget)?;
     for needle in needles {
         let needle_repr = repr_with_budget(needle, budget)?;
         let mut holders = Vec::new();
@@ -282,6 +283,7 @@ fn plan_str(
                 budget.push(&mut holders, literal)?;
             }
         }
+        let interiors = literal_interiors(&holders, budget)?;
         let mut raw_matches = Vec::new();
         for encoding in [RawEncoding::Ansi, RawEncoding::Utf16] {
             if let Some(pattern) = encoding.encode(needle, budget)? {
@@ -291,23 +293,10 @@ fn plan_str(
                     let kind = literal_kind(image.data(), offset, pattern.len(), encoding);
                     budget.work(step as u64)?;
                     let terminated = terminated(image.data(), offset, pattern.len(), step);
-                    let mut in_table = false;
-                    if !catalog.string_ranges.is_empty() {
-                        budget.work((catalog.string_ranges.len() + 1) as u64)?;
-                        in_table = catalog
-                            .string_ranges
-                            .iter()
-                            .any(|&(lo, hi)| lo <= offset as u64 && (offset as u64) < hi);
-                    }
+                    let in_table = tables.holds(offset as u64, budget)?;
                     for rva in rvas_for_offset(image, offset as u64, budget)? {
                         let va = Va(image.image_base().0 + u64::from(rva.0));
-                        let mut in_holder = false;
-                        if !holders.is_empty() {
-                            budget.work((holders.len() + 1) as u64)?;
-                            in_holder = holders
-                                .iter()
-                                .any(|lit| lit.va < va && va.0 < lit.va.0 + lit.size as u64);
-                        }
+                        let in_holder = interiors.holds(va.0, budget)?;
                         if (kind.is_some() || terminated)
                             && !in_table
                             && !in_holder
@@ -413,6 +402,75 @@ fn plan_str(
         plan_resstrings(plan, image, catalog, index, resources, budget)?;
     }
     Ok(any_match)
+}
+
+/// The most keys a `partition_point` over `len` sorted entries compares,
+/// plus one more look at the entry that it finds.
+fn search_work(len: usize) -> u64 {
+    u64::from(len.max(1).ilog2()) + 3
+}
+
+/// The union of half-open ranges, kept as disjoint ascending ranges, so that
+/// asking whether one of them holds a point is a binary search.
+struct Coverage(Vec<(u64, u64)>);
+
+impl Coverage {
+    /// The union of `spans`, which may overlap, nest, touch, repeat or be
+    /// empty.
+    fn build(
+        spans: impl ExactSizeIterator<Item = (u64, u64)>,
+        budget: &mut Budget,
+    ) -> Result<Self> {
+        let count = spans.len();
+        let mut ranges = Vec::new();
+        budget.allocate(&mut ranges, count)?;
+        budget.work(count as u64)?;
+        ranges.extend(spans.filter(|&(lo, hi)| lo < hi));
+        budget.sort(ranges.len())?;
+        ranges.sort_unstable();
+        budget.work(ranges.len() as u64)?;
+        ranges.dedup_by(|next, kept| {
+            let joins = next.0 <= kept.1;
+            if joins {
+                kept.1 = kept.1.max(next.1);
+            }
+            joins
+        });
+        Ok(Self(ranges))
+    }
+
+    fn holds(&self, point: u64, budget: &mut Budget) -> Result<bool> {
+        if self.0.is_empty() {
+            return Ok(false);
+        }
+        budget.work(search_work(self.0.len()))?;
+        let after = self.0.partition_point(|&(lo, _)| {
+            crate::look();
+            lo <= point
+        });
+        // The ranges are disjoint, so only the last one that starts at or
+        // before the point may hold it.
+        Ok(after.checked_sub(1).is_some_and(|last| {
+            crate::look();
+            point < self.0[last].1
+        }))
+    }
+}
+
+/// The addresses of `literals` past the first byte of each one. A match that
+/// starts at one of them is part of the text of a literal, not a string of its
+/// own.
+fn literal_interiors(literals: &[&CatalogLiteral], budget: &mut Budget) -> Result<Coverage> {
+    Coverage::build(
+        literals.iter().map(|literal| {
+            let start = literal.va.0;
+            (
+                start.saturating_add(1),
+                start.saturating_add(literal.size as u64),
+            )
+        }),
+        budget,
+    )
 }
 
 /// The references of `(site, target)` pairs, `ref` in code and `ptr`
@@ -1607,6 +1665,150 @@ fn budgeted_safe_text(text: &str, budget: &mut Budget) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Limits;
+
+    fn coverage(spans: &[(u64, u64)], budget: &mut Budget) -> Result<Coverage> {
+        Coverage::build(spans.iter().copied(), budget)
+    }
+
+    /// Every point of `spans` and its neighbours, against a search of them one
+    /// by one.
+    fn assert_same_points(spans: &[(u64, u64)]) {
+        let union = coverage(spans, &mut Budget::default()).unwrap();
+        assert!(union.0.iter().all(|&(lo, hi)| lo < hi), "{spans:?}");
+        assert!(
+            union.0.windows(2).all(|pair| pair[0].1 < pair[1].0),
+            "{spans:?}"
+        );
+        for &(lo, hi) in spans {
+            for point in [lo, hi]
+                .into_iter()
+                .flat_map(|end| [end.saturating_sub(1), end, end.saturating_add(1)])
+            {
+                assert_eq!(
+                    union.holds(point, &mut Budget::default()).unwrap(),
+                    spans.iter().any(|&(lo, hi)| lo <= point && point < hi),
+                    "point {point}, {spans:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn coverage_holds_the_points_of_the_ranges_and_no_others() {
+        const TOP: u64 = u64::MAX;
+        // Touching, nested, repeated, empty, reversed, apart by one and at the
+        // ends of the address space.
+        for spans in [
+            &[][..],
+            &[(5, 5)],
+            &[(5, 9), (9, 12)],
+            &[(9, 12), (5, 9)],
+            &[(5, 9), (10, 12)],
+            &[(5, 20), (7, 9)],
+            &[(5, 9), (5, 9), (5, 9)],
+            &[(5, 9), (5, 20)],
+            &[(8, 3), (1, 2)],
+            &[(0, 1), (TOP - 1, TOP), (TOP, TOP)],
+            &[(1, 4), (3, 6), (5, 8), (20, 21)],
+        ] {
+            assert_same_points(spans);
+        }
+        // Pseudo-random ranges from a fixed seed, so that a failure repeats.
+        let mut state = 1u64;
+        let mut next = move |bound: u64| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) % bound
+        };
+        for _ in 0..4000 {
+            let space = 1 + next(80);
+            let spans: Vec<(u64, u64)> = (0..next(12))
+                .map(|_| {
+                    let lo = next(space);
+                    (lo, lo + next(10))
+                })
+                .collect();
+            assert_same_points(&spans);
+        }
+    }
+
+    #[test]
+    fn a_literal_holds_the_bytes_past_its_first_one() {
+        let literal = |va: u64, size: usize| CatalogLiteral {
+            va: Va(va),
+            text: String::new(),
+            size,
+        };
+        // Lengths of nothing, one byte and three bytes, one literal inside
+        // another and one at the top of the address space.
+        let literals = [
+            literal(10, 0),
+            literal(20, 1),
+            literal(30, 3),
+            literal(40, 8),
+            literal(42, 2),
+            literal(u64::MAX - 1, 8),
+        ];
+        let literals: Vec<&CatalogLiteral> = literals.iter().collect();
+        let interiors = literal_interiors(&literals, &mut Budget::default()).unwrap();
+        for point in (0..60).chain(u64::MAX - 4..=u64::MAX) {
+            assert_eq!(
+                interiors.holds(point, &mut Budget::default()).unwrap(),
+                literals.iter().any(|literal| {
+                    literal.va.0 < point && point < literal.va.0.saturating_add(literal.size as u64)
+                }),
+                "point {point}"
+            );
+        }
+    }
+
+    #[test]
+    fn coverage_charges_each_search_at_least_its_comparisons() {
+        for len in (0..=260).chain([1023, 1024, 1025, 65_535, 65_536, 65_537]) {
+            let spans: Vec<(u64, u64)> = (0..len).map(|n| (4 * n + 1, 4 * n + 3)).collect();
+            let union = coverage(&spans, &mut Budget::default()).unwrap();
+            let step = (len / 512).max(1) * 4 + 1;
+            let mut most = 0;
+            for point in (0..4 * len + 8).step_by(step as usize) {
+                let mut budget = Budget::default();
+                crate::LOOKED.set(0);
+                union.holds(point, &mut budget).unwrap();
+                let looked = crate::LOOKED.get();
+                assert!(looked <= budget.used().work, "len {len}, point {point}");
+                most = most.max(budget.used().work);
+            }
+            // The charge grows with the logarithm of the length.
+            assert!(most <= u64::from(len.max(1).ilog2()) + 3, "len {len}");
+        }
+    }
+
+    #[test]
+    fn coverage_is_refused_before_it_allocates_or_searches() {
+        let spans: Vec<(u64, u64)> = (0..100).map(|n| (4 * n, 4 * n + 2)).collect();
+        let mut budget = Budget::default();
+        let union = coverage(&spans, &mut budget).unwrap();
+        let used = budget.used();
+        // One entry to collect, one more level of sorting and one to merge,
+        // for each range.
+        assert_eq!(used.work, 100 + 100 * 7 + 100);
+        assert_eq!(used.memory_bytes, 100 * 16);
+        let limited = |work, memory_bytes| {
+            Budget::new(Limits {
+                work,
+                memory_bytes,
+                ..Limits::default()
+            })
+        };
+        assert!(coverage(&spans, &mut limited(used.work, used.memory_bytes)).is_ok());
+        assert!(coverage(&spans, &mut limited(used.work - 1, used.memory_bytes)).is_err());
+        assert!(coverage(&spans, &mut limited(used.work, used.memory_bytes - 1)).is_err());
+        let mut budget = limited(search_work(100) - 1, 0);
+        crate::LOOKED.set(0);
+        assert!(union.holds(1, &mut budget).is_err());
+        assert_eq!(crate::LOOKED.get(), 0);
+    }
 
     #[test]
     fn flag_collisions_keep_order_and_cross_base_suffixes() {
