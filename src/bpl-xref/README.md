@@ -984,9 +984,10 @@ index other than `esp`. Its bound must dominate it on a linear chain of at most
 `MAX_BOUND_CHAIN` kept instructions linked by fallthrough, the jump included.
 No instruction of the chain after the comparison may be the target of a kept
 branch, of a structure, or the entry, nor of a direct jump or call that leaves
-for another function. Two ways in are not seen, an address that a `ret` takes
-from the stack and a jump of another function into the middle of the chain. The
-accepted bounds are these:
+for another function. Only what the flow itself holds is checked. An address
+that a `ret` takes from the stack, a jump or a call of another function into the
+middle of the chain, and another function that starts there are ways in that do
+not refuse the bound. The accepted bounds are these:
 
 - `cmp selector, imm` followed by `ja` (count `imm + 1`) or `jae` (count `imm`),
   with no flag write between them and the fallthrough leading to the jump;
@@ -1004,7 +1005,12 @@ and the like, and a comparison of a narrow register with its largest value,
 which excludes none, is refused. Adjustments before the comparison do not
 matter, because the unsigned comparison tests the adjusted value. Only the
 nearest bound is read, so a table may hold entries that a tighter comparison
-farther from the jump keeps out of reach.
+farther from the jump keeps out of reach, as in
+`cmp eax, 5; ja; cmp eax, 7; ja`. The two entries past the end are the bytes
+after the table. With relocations they are read only when they are relocated too,
+as the entries of another table that follows. The flow then takes the code that
+they reach for code of the function. It may give a wrong owner, and drop a true
+site inside the bytes that it decodes there.
 
 A mask caps the selector, but a test before it may leave some of its values
 out, and the table then has fewer than `2^k` entries. So the chain goes on

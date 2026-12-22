@@ -87,7 +87,8 @@
 //! relocation, which no instruction starts in. The index table never does, nor
 //! does the address table in an image without relocations ([`Gap::TableEnd`]).
 //! The code that entries past the end reach is not told apart from the rest of
-//! the flow.
+//! the flow, and with relocations they may be the entries of the table that
+//! follows.
 //! Any doubt keeps the site, marked as unverified with its reason.
 //!
 //! # Budget
