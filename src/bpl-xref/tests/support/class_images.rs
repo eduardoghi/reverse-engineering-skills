@@ -11,12 +11,15 @@ const PARENT_SLOT: usize = 10;
 const TEXT_RVA: u32 = 0x1000;
 const HEADERS: usize = 0x1000;
 const OPTIONAL: usize = 0x98;
+/// Where the headers of the sections start and the size of each, in a PE32.
+pub const SECTIONS: usize = OPTIONAL + 96 + 16 * 8;
+pub const SECTION: usize = 40;
 
 fn put16(data: &mut [u8], offset: usize, value: u16) {
     data[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
 }
 
-fn put32(data: &mut [u8], offset: usize, value: u32) {
+pub fn put32(data: &mut [u8], offset: usize, value: u32) {
     data[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
 }
 

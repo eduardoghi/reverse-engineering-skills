@@ -135,9 +135,13 @@ fn looking_for_classes_not_found_pays_for_its_searches() {
                 classes.visit_unseen(&view, budget, visit).unwrap()
             });
             assert_eq!(visited, unseen);
-            // The structure, the field for the name, its length and the name.
-            let read = unseen as u64 * (44 + 4 + 1 + 2);
+            // The field for the name and its length.
+            let read = unseen as u64 * (4 + 1);
             assert!(looked + read <= paid, "{looked} looks for {paid}");
+            if (seen, unseen) == (0, 0) {
+                let bytes: usize = view.mapped_parts().map(|(_, bytes)| bytes.len()).sum();
+                assert_eq!(paid, (view.mapped_parts().count() + bytes) as u64);
+            }
         }
     }
 }
@@ -299,17 +303,19 @@ fn ordering_the_classes_pays_for_each_step() {
     assert_eq!(most, [3, 4].map(|step| step * COUNT as u64));
 }
 
-/// A world pays for each image, even for one without classes, besides the
-/// look for the classes that were not found.
+/// A world pays for each image and each of its sections, even without
+/// classes, besides the look for the classes that were not found.
 #[test]
 fn a_world_pays_for_each_of_its_images() {
     let files: Vec<_> = (0..8)
         .map(|n| Package::new(&format!("m{n}.bpl")).build())
         .collect();
     let views: Vec<_> = files.iter().map(|data| parse(data)).collect();
+    assert!(views.iter().all(|view| !view.sections().is_empty()));
     for count in 0..=views.len() {
         let views: Vec<_> = views[..count].iter().collect();
         let set = ImageSet::build(&views, &mut Budget::default()).unwrap();
+        let sections: usize = views.iter().map(|view| view.sections().len()).sum();
         let (looking, _, ()) = counted(|budget| {
             for tables in set.images() {
                 let nothing = |_: &mut Budget, _| panic!("a class");
@@ -321,7 +327,7 @@ fn a_world_pays_for_each_of_its_images() {
         });
         let (paid, _, classes) =
             counted(|budget| ClassWorld::build(&set, budget).unwrap().classes().len());
-        assert_eq!((classes, paid), (0, count as u64 + looking));
+        assert_eq!((classes, paid), (0, (count + sections) as u64 + looking));
     }
 }
 

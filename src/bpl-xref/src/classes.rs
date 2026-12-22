@@ -57,7 +57,7 @@ pub enum OpenCause {
     /// descend from any.
     InvalidLine,
     /// An image may have classes that were not found, since its relocations
-    /// are damaged or something in it has the shape of a class that
+    /// are damaged, its file is cut or something in it has the shape of a class that
     /// [`crate::ClassIndex`] does not take, as one whose name is not in ASCII,
     /// and names a known class as its parent.
     UnseenClasses,
@@ -352,13 +352,17 @@ impl<'s, 'a> ClassWorld<'s, 'a> {
     }
 
     /// Whether an image may have a class that is not in the world and is below
-    /// one that is. One without a parent is below none, and one whose parent
+    /// one that is. Any can be in the bytes that a cut file lost. One without a parent is below none, and one whose parent
     /// is an import can only be below an exported class. Without a parent
     /// among the known classes it cannot be told from other data, which has
     /// the shape of a class in any large image.
     fn has_unseen(&self, budget: &mut Budget) -> Result<bool> {
         let mut found = false;
         for (image, tables) in self.set.images().iter().enumerate() {
+            budget.work(tables.view().sections().len() as u64)?;
+            if tables.view().is_cut() {
+                return Ok(true);
+            }
             tables
                 .classes()
                 .visit_unseen(tables.view(), budget, |budget, va| {

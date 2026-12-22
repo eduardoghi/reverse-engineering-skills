@@ -491,6 +491,23 @@ impl<'a> PeView<'a> {
             .unwrap_or_default()
     }
 
+    /// The bytes that the file has for the headers and then for each section,
+    /// with the address of the first one of each.
+    pub(crate) fn mapped_parts(&self) -> impl Iterator<Item = (Rva, &'a [u8])> {
+        let headers = (Rva(0), &self.data[..self.headers as usize]);
+        let sections = self.sections.iter();
+        std::iter::once(headers)
+            .chain(sections.map(|section| (section.rva, self.section_bytes(section))))
+    }
+
+    /// Whether the file ends before the bytes that a section declares.
+    pub(crate) fn is_cut(&self) -> bool {
+        self.sections.iter().any(|section| {
+            crate::look();
+            section.mapped_available < section.mapped_raw
+        })
+    }
+
     /// The bytes that the file has for the headers or the section that holds
     /// `rva`, with the address of the first one.
     pub(crate) fn mapped_part(&self, rva: Rva) -> Option<(Rva, &'a [u8])> {

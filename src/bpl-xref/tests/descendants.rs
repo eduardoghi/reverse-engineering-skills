@@ -11,7 +11,7 @@ use bpl_xref::{Budget, Error, Limits, PeView, Va};
 #[path = "support/class_images.rs"]
 mod class_images;
 
-use class_images::{BASE, Class, PARENT, Package, Vmt};
+use class_images::{BASE, Class, PARENT, Package, SECTION, SECTIONS, Vmt, put32};
 
 const GIVEN: ProgramSet = ProgramSet::of(Supposition::GivenModules);
 const EXPORTED: OpenSet = OpenSet::CLOSED.with(OpenCause::Exported);
@@ -331,7 +331,11 @@ fn a_list_is_closed_only_when_no_module_can_add_to_it() {
 
 /// The list of a class of `app` and the names of the classes of the world.
 fn list_of(app: &Package, base: Vmt) -> (OpenSet, Vec<Vec<u8>>) {
-    let files = [app.build()];
+    list_in(app.build(), base)
+}
+
+fn list_in(data: Vec<u8>, base: Vmt) -> (OpenSet, Vec<Vec<u8>>) {
+    let files = [data];
     let views = views(&files);
     let set = set(&views);
     let world = world(&set);
@@ -450,6 +454,98 @@ fn a_class_without_a_relocation_opens_the_lists() {
     app.leave_unrelocated(below.cell);
     let (open, names) = list_of(&app, base);
     assert_eq!((open, names.len()), (UNSEEN, 1));
+}
+
+/// The bytes that a file lost could have any class.
+#[test]
+fn a_file_without_bytes_that_a_section_declares_opens_the_lists() {
+    for fixed in [false, true] {
+        let mut app = Package::new("");
+        let base = class(&mut app, "TBase", 0);
+        app.fixed = fixed;
+        app.more_sections = 1;
+        let whole = app.build();
+        // One byte, and every byte of the last section.
+        for lost in [1, 4] {
+            let cut = whole[..whole.len() - lost].to_vec();
+            assert_eq!(list_in(cut, base).0, UNSEEN);
+        }
+        assert_eq!(list_in(whole, base).0, OpenSet::CLOSED);
+    }
+}
+
+/// The loader maps the whole last page of a section, whatever its virtual
+/// size.
+#[test]
+fn a_class_after_the_virtual_size_of_its_section_opens_the_lists() {
+    let mut app = Package::new("");
+    let base = class(&mut app, "TBase", 0);
+    app.align();
+    let end = app.here();
+    class(&mut app, "TBelow", base.cell);
+    app.fixed = true;
+    let mut data = app.build();
+    assert_eq!(list_in(data.clone(), base).0, OpenSet::CLOSED);
+    put32(&mut data, SECTIONS + 8, end - BASE - 0x1000);
+    let (open, names) = list_in(data, base);
+    assert_eq!((open, names.len()), (UNSEEN, 1));
+}
+
+/// Two sections side by side can have a class between them, and the last
+/// byte of the first one can be the length of its name.
+#[test]
+fn a_class_between_two_sections_opens_the_lists() {
+    // Bytes of the class in the first section, from the length of its name.
+    // The name takes eight bytes and the field for the parent is the 11th.
+    for before in [1, 8 + 4, 8 + 4 * 9, 8 + 4 * 10] {
+        let mut app = Package::new("");
+        let base = class(&mut app, "TBase", 0);
+        app.put(&vec![0; (BASE + 0x2000 - before - app.here()) as usize]);
+        class(&mut app, "TBelow_", base.cell);
+        app.more_sections = 1;
+        let mut data = app.build();
+        assert_eq!(list_in(data.clone(), base).0, OpenSet::CLOSED);
+        let field =
+            |data: &[u8], at: usize| u32::from_le_bytes(data[at..at + 4].try_into().unwrap());
+        // The last section takes what the first one has after a page.
+        let last = SECTIONS + 2 * SECTION;
+        let rest = field(&data, SECTIONS + 16) - 0x1000;
+        let raw = field(&data, SECTIONS + 20) + 0x1000;
+        for (at, value) in [
+            (SECTIONS + 8, 0x1000),
+            (SECTIONS + 16, 0x1000),
+            (last + 8, rest),
+            (last + 12, 0x2000),
+            (last + 16, rest),
+            (last + 20, raw),
+        ] {
+            put32(&mut data, at, value);
+        }
+        let (open, names) = list_in(data, base);
+        assert_eq!((open, names.len()), (UNSEEN, 1), "{before}");
+    }
+}
+
+/// The headers are mapped too.
+#[test]
+fn a_class_in_the_headers_opens_the_lists() {
+    const CELL: u32 = 0x800;
+    let mut app = Package::new("");
+    let base = class(&mut app, "TBase", 0);
+    for fixed in [false, true] {
+        app.fixed = fixed;
+        let mut data = app.build();
+        // The first cell, the field for the name and the one for the parent.
+        for (at, value) in [
+            (CELL, BASE + CELL + 0x4c),
+            (CELL + 0x20, BASE + CELL + 0x60),
+            (CELL + PARENT, base.cell),
+        ] {
+            put32(&mut data, at as usize, value);
+        }
+        let (open, names) = list_in(data, base);
+        assert_eq!((open, names.len()), (UNSEEN, 1));
+    }
 }
 
 /// What lacks a part of a class is not taken for one.

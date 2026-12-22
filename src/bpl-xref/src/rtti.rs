@@ -375,11 +375,11 @@ impl ClassIndex {
                 if layout == self.layout && self.position(vmt).is_some() {
                     continue;
                 }
-                // The sections of the structure, of the field for its name and
-                // of the length and the end of the name.
-                budget.work(4 * section_work)?;
-                if vmt_header_valid(image, vmt, offsets, budget)?
-                    && has_name(image, vmt, offsets.name, budget)?
+                // The sections of the field for its name and of the name.
+                // Each part of a class is read alone, since two sections side
+                // by side can share one.
+                budget.work(2 * section_work)?;
+                if has_name(image, vmt, offsets.name, budget)?
                     && let Some(field) = at(offsets.parent)
                 {
                     visit(budget, field)?;
@@ -387,16 +387,17 @@ impl ClassIndex {
             }
             Ok(())
         };
-        budget.work(section_work * image.sections().len() as u64)?;
-        for_each_section_bytes(image, false, budget, |budget, first, bytes| {
+        budget.work(1 + image.sections().len() as u64)?;
+        for (first, bytes) in image.mapped_parts() {
             budget.work(bytes.len() as u64)?;
+            let first = image.image_base().0 + u64::from(first.0);
             for (at, raw) in bytes.array_windows::<4>().enumerate() {
                 crate::look();
-                let va = Va(first.0 + at as u64);
+                let va = Va(first + at as u64);
                 consider(budget, va, u32::from_le_bytes(*raw))?;
             }
-            Ok(())
-        })
+        }
+        Ok(())
     }
 
     /// Whether the scan read every pointer that can mark a class. Damaged
@@ -1276,17 +1277,13 @@ fn class_name_at(
     ident_at(image, Va(u64::from(name)), budget)
 }
 
-/// Whether the file has the bytes of the name, which can be empty.
+/// Whether the file has a name, which can be empty and can go on into the
+/// next section.
 fn has_name(image: &PeView<'_>, vmt: Va, offset: i32, budget: &mut Budget) -> Result<bool> {
     let Some(name) = field_u32(image, vmt, offset, budget)? else {
         return Ok(false);
     };
-    let name = Va(u64::from(name));
-    let length = match read_span(image, name, 1, budget)? {
-        Some(&[length]) => usize::from(length),
-        _ => return Ok(false),
-    };
-    Ok(read_span(image, name, 1 + length, budget)?.is_some())
+    Ok(read_span(image, Va(u64::from(name)), 1, budget)?.is_some())
 }
 
 fn ident_at(image: &PeView<'_>, va: Va, budget: &mut Budget) -> Result<Option<Vec<u8>>> {
