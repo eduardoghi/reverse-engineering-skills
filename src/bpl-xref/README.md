@@ -528,10 +528,20 @@ compatibility checks. The parser models a bounded static view of image mappings.
 
 The script uses the exact toolchain in `rust-toolchain.toml` and Cargo's locked
 resolver. `--offline` requires the toolchain and crate cache to be provisioned.
-`--verify` builds from two source trees with remapped paths and compares SHA-256
-on the same host and toolchain. CI exercises this check on Ubuntu and builds and
-tests the executable on Ubuntu and Windows. The development executable runs
-without Cargo or Python.
+
+The executables are meant to hold no path of the machine that built them, so the
+script remaps the source tree to `/bpl-xref` and the cargo home to `/cargo`. It
+keeps the flags Cargo would use by itself, from `CARGO_ENCODED_RUSTFLAGS`,
+`RUSTFLAGS` or the `rustflags` of a config file, and adds its own after them.
+`--check-paths` fails if an executable holds the source tree, the cargo home, the
+rustup home, the home or the temporary build directory, or any path under a
+`home`, `Users`, `.cargo` or `.rustup` directory, in 8 bits or in UTF-16 and with
+either separator. The message names the kind of path and never the path.
+
+`--verify` runs that check, then builds from two source trees and compares SHA-256
+on the same host and toolchain. CI runs `--verify` on Ubuntu and `--check-paths`
+on Windows, where two builds are not compared, and tests the crate on both. The
+development executable runs without Cargo or Python.
 
 ```sh
 cd src/bpl-xref
