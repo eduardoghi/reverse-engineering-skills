@@ -1665,8 +1665,8 @@ sets by `96 * instructions + 4096` bytes, both reported as
 `CfgResource::Dataflow`. Besides their current buffers the sets count the table
 that the last growth of their index left behind, which also covers the buffer
 that the last growth of their list left. The sets are compared with the ceiling
-only when the entry state of a successor changes. Sets made where none changes
-are not compared, so a flow can end `exact` while holding more than its
+only when the entry state of a successor changes. Sets made after the last such
+change are never compared, so a flow can end `exact` while holding more than its
 ceiling. Each operation pays its weight, and each search, walk,
 copy or shift of the positions pays before it runs a bound on its work that the transfer computes in
 constant time, one unit per key or listed position, as does the copy of the entry state of a
