@@ -1604,7 +1604,8 @@ to four of those atoms, known bits, any value that is not a frame address
 (`Top`), or any value (`TopF`). Partial writes keep the other bits. At a loop
 head a set or known bits become `Top`, which bounds the iterations, and a
 frame address joined with any other value becomes `TopF`, so it never loses
-its origin through arithmetic or through use as a base or an index.
+its origin through arithmetic on the value or through use as a base or an
+index. The flags carry no such mark (the known limits below).
 
 The state also follows the stack positions of the flow, the dwords at the
 offsets from the entry ESP that its accesses name (at most 128), found by a
@@ -1636,6 +1637,21 @@ starts with every register and position `TopF` and the escape on. The finally
 body of a try/finally keeps the frame pointer that its frame saved, under
 `EbpHandler`, when `CallEffects::handler_ebp` gives the evidence of
 H-EBP-HANDLER and the block of the edge holds the `push ebp` of the frame.
+
+Two known limits let the engine state a wrong value without a hypothesis
+that says so. Both must be closed before a command relies on its values.
+
+- A write at a known position through an address that rests on a hypothesis,
+  such as an EBP that a call keeps under `AbiBodyUnderAbi`, lists that
+  hypothesis only in the positions that it overlaps. When the hypothesis is
+  false the write lands elsewhere, and a position it changed, read through an
+  address that does not rest on it (`[esp]` after a write to `[ebp-4]`),
+  keeps the old value and does not list the hypothesis.
+- A register that takes the bits of a frame address only through the flags or
+  through branches on them is not a frame address for the engine. With ECX a
+  frame address and EAX zero, `add ecx, ecx` and `adc eax, eax` repeated 32
+  times copy it to EAX, and the engine calls EAX no frame address. While the frame has not escaped,
+  a write through that register keeps the locals that it changes.
 
 Each value lists the hypotheses it used, from the `CallEffects` of each call
 (the convention, a proof by the body under the convention, or a measure of
@@ -1742,8 +1758,9 @@ target or while reading its body, makes every answer of the function
 `Incomplete`, since with more budget the call could have another effect. So a
 `Proven` answer never changes with the budget. The answers of a function are
 formed before the proof of the registers that its body keeps, which serves
-only later callers, so for a function asked alone a larger limit never turns a
-`Proven` answer into `Incomplete`. In a query of several functions, one that a
+only later callers, so for a function asked alone a larger limit on the work
+never turns a `Proven` answer into `Incomplete`. A larger limit on the memory
+may, in a range above the smallest limit that answers. In a query of several functions, one that a
 small limit refuses leaves its work to the next ones, and a larger limit may
 answer it and refuse them.
 
