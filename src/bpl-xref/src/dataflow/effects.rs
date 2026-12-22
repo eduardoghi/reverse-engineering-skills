@@ -25,7 +25,9 @@ pub enum Preservation {
     /// Proven by the body of the callee, assuming the convention for the
     /// calls it makes (adds `AbiBodyUnderAbi`).
     BodyProvenUnderAbi,
-    /// Only the register convention says so (adds `AbiAssumed`).
+    /// Only the register convention says so (adds `AbiAssumed`, which also
+    /// supposes that the callee leaves the stack arguments it does not
+    /// remove as they were).
     Assumed,
 }
 

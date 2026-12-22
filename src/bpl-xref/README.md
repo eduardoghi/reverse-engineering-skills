@@ -1639,8 +1639,10 @@ H-EBP-HANDLER and the block of the edge holds the `push ebp` of the frame.
 
 Each value lists the hypotheses it used, from the `CallEffects` of each call
 (the convention, a proof by the body under the convention, or a measure of
-the RTL) and `NoAlias`, and `Solution::hypotheses` unites them over every
-point. A value made unknown keeps its hypotheses and takes those of the
+the RTL) and `NoAlias`. The convention (`AbiAssumed`) also supposes that a
+callee leaves the stack arguments it does not remove as they were.
+`Solution::hypotheses` unites the sets over every point. A value made
+unknown keeps its hypotheses and takes those of the
 operands that made it so, so every transfer is monotone with the hypotheses
 compared as sets. A call that may not return adds none; it marks the points
 reached only if it returns, whose reach depends on `Returns`. The result is
