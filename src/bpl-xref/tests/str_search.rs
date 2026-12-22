@@ -53,6 +53,7 @@ fn only_an_occurrence_past_the_first_byte_of_a_literal_belongs_to_it() {
     data[offset - 8..offset - 4].fill(0xff);
     put_u32(&mut data, offset - 4, 4);
     data[offset..offset + 8].copy_from_slice(b"e\0r\0r\0o\0");
+    ansi_literal(&mut data, 0x1300, b"xy");
     let listed = |needle: &str, rva: u32| {
         run(&data, needle)
             .0
@@ -61,7 +62,8 @@ fn only_an_occurrence_past_the_first_byte_of_a_literal_belongs_to_it() {
     // The first byte of the literal is a match of its own.
     assert!(listed("e", 0x1200));
     assert!(!listed("r", 0x1202));
-    // The last byte of the literal is inside it.
+    // The second byte and the last one of a literal are inside it.
+    assert!(!listed("y", 0x1301));
     assert!(!listed("b", 0x1103));
 }
 

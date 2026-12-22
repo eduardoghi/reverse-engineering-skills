@@ -1829,6 +1829,11 @@ mod tests {
             // The charge grows with the logarithm of the length.
             assert!(most <= u64::from(len.max(1).ilog2()) + 3, "len {len}");
         }
+        // An empty union has nothing to search and charges nothing.
+        let union = coverage(&[], &mut Budget::default()).unwrap();
+        let mut budget = Budget::default();
+        assert!(!union.holds(1, &mut budget).unwrap());
+        assert_eq!(budget.used().work, 0);
     }
 
     #[test]
