@@ -103,6 +103,45 @@ fn each_question_about_a_class_pays_for_its_searches() {
     }
 }
 
+/// Looking for the classes that were not found pays before it runs for its
+/// searches and the bytes it reads, with and without relocations.
+#[test]
+fn looking_for_classes_not_found_pays_for_its_searches() {
+    for (sections, fixed) in [(0, false), (64, false), (0, true), (64, true)] {
+        for (seen, unseen) in [(0, 0), (1, 400), (400, 1), (400, 400)] {
+            let mut app = Package::new("");
+            app.more_sections = sections;
+            app.fixed = fixed;
+            for n in 0..seen {
+                class(&mut app, &format!("T{n:04}"), 0);
+            }
+            for _ in 0..unseen {
+                app.class(Class {
+                    name: b"\xff",
+                    ..Class::default()
+                });
+            }
+            let app = app.build();
+            let view = parse(&app);
+            let set = ImageSet::build(&[&view], &mut Budget::default()).unwrap();
+            let classes = set.images()[0].classes();
+            assert_eq!(classes.classes().len(), seen);
+            let mut visited = 0;
+            let (paid, looked, ()) = counted(|budget| {
+                let visit = |_: &mut Budget, _| {
+                    visited += 1;
+                    Ok(())
+                };
+                classes.visit_unseen(&view, budget, visit).unwrap()
+            });
+            assert_eq!(visited, unseen);
+            // The structure, the field for the name, its length and the name.
+            let read = unseen as u64 * (44 + 4 + 1 + 2);
+            assert!(looked + read <= paid, "{looked} looks for {paid}");
+        }
+    }
+}
+
 /// Classes in one image with the parent of each, by its position.
 fn shape(count: usize, parent: impl Fn(usize) -> Option<usize>) -> Vec<u8> {
     let mut app = Package::new("");

@@ -38,6 +38,8 @@ pub struct Package {
     pub missing_names: u32,
     /// An entry of the relocation table that no byte of the image has.
     pub damaged_relocations: bool,
+    /// The image has no relocation table.
+    pub fixed: bool,
     /// Data sections after the others.
     pub more_sections: u32,
     /// The headers of a PE32+.
@@ -60,6 +62,8 @@ pub struct Class<'n> {
     pub fields: u32,
     /// The layout of Delphi 2009 or later.
     pub modern: bool,
+    /// Bytes from an aligned address to the class.
+    pub shift: usize,
     /// The methods that `TObject` declares, from the last one back.
     pub inherited: &'n [u32],
     pub methods: &'n [u32],
@@ -78,6 +82,7 @@ impl Package {
             module: (!module.is_empty()).then(|| module.to_owned()),
             missing_names: 0,
             damaged_relocations: false,
+            fixed: false,
             more_sections: 0,
             wide: false,
             text: Vec::new(),
@@ -186,6 +191,7 @@ impl Package {
         let name = self.put(&[class.name.len() as u8]);
         self.put(class.name);
         self.align();
+        self.put(&[0; 4][..class.shift]);
         let cell = self.here();
         // The slots after the parent are those of the methods of `TObject`.
         let count = if class.modern { 22 } else { 19 };
@@ -313,6 +319,9 @@ impl Package {
         let text = std::mem::take(&mut self.text);
         let reloc_rva = (TEXT_RVA + text.len() as u32).next_multiple_of(0x1000);
         let mut relocations = std::mem::take(&mut self.relocations);
+        if self.fixed {
+            relocations.clear();
+        }
         relocations.sort_unstable();
         let mut reloc = Vec::new();
         for page in relocations.chunk_by(|a, b| a & !0xfff == b & !0xfff) {

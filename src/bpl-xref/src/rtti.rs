@@ -10,6 +10,7 @@ use std::mem::size_of;
 use memchr::memchr_iter;
 use object::pe;
 
+use crate::cfg::search_work;
 use crate::strings::{budgeted_sort, decode_cp1252, for_each_section_bytes, in_code};
 use crate::symbols::{
     ImportSlot, ImportTable, ImportTarget, Relocations, TableIssue, TableState, TableStatus,
@@ -322,6 +323,79 @@ impl ClassIndex {
                 class.vmt
             })
             .ok()
+    }
+
+    /// Visits the field for the parent of each structure of `image` with the
+    /// shape of a class that the index does not have. The index takes one
+    /// layout for the whole image and only names of printable ASCII, and
+    /// without relocations it looks only at aligned dwords. A candidate here
+    /// has either layout, any name and any alignment, and it is not
+    /// necessarily a class.
+    pub(crate) fn visit_unseen(
+        &self,
+        image: &PeView<'_>,
+        budget: &mut Budget,
+        mut visit: impl FnMut(&mut Budget, Va) -> Result<()>,
+    ) -> Result<()> {
+        // A search of the sections looks at the address and at the section
+        // that it found too.
+        let section_work = search_work(image.sections().len()) + 2;
+        let index_work = search_work(self.classes.len());
+        let mut consider = |budget: &mut Budget, va: Va, value: u32| -> Result<()> {
+            let vmt = Va(u64::from(value));
+            for layout in [VmtLayout::Delphi2To2007, VmtLayout::Delphi2009OrLater] {
+                let offsets = layout.offsets();
+                let at = |offset: i32| vmt.0.checked_add_signed(i64::from(offset)).map(Va);
+                if at(offsets.self_) != Some(va) {
+                    continue;
+                }
+                budget.work(index_work)?;
+                if layout == self.layout && self.position(vmt).is_some() {
+                    continue;
+                }
+                // The sections of the structure, of the field for its name and
+                // of the length and the end of the name.
+                budget.work(4 * section_work)?;
+                if vmt_header_valid(image, vmt, offsets, budget)?
+                    && has_name(image, vmt, offsets.name, budget)?
+                    && let Some(field) = at(offsets.parent)
+                {
+                    visit(budget, field)?;
+                }
+            }
+            Ok(())
+        };
+        match self.source {
+            CandidateSource::Relocations => {
+                let Ok(Some(directory)) = image.directory(pe::IMAGE_DIRECTORY_ENTRY_BASERELOC)
+                else {
+                    return Ok(());
+                };
+                // Each word of the table can be an address, whose section is
+                // looked for by the table and by the read.
+                budget.work(2 * section_work * u64::from(directory.size / 2))?;
+                Relocations::scan_highlow(image, budget, |budget, rva| {
+                    let va = Va(image.image_base().0 + u64::from(rva.0));
+                    match read_u32_at(image, va, budget)? {
+                        Some(value) => consider(budget, va, value),
+                        None => Ok(()),
+                    }
+                })?;
+            }
+            CandidateSource::AlignedDwords => {
+                budget.work(section_work * image.sections().len() as u64)?;
+                for_each_section_bytes(image, false, budget, |budget, first, bytes| {
+                    budget.work(bytes.len() as u64)?;
+                    for (at, raw) in bytes.array_windows::<4>().enumerate() {
+                        crate::look();
+                        let va = Va(first.0 + at as u64);
+                        consider(budget, va, u32::from_le_bytes(*raw))?;
+                    }
+                    Ok(())
+                })?;
+            }
+        }
+        Ok(())
     }
 
     /// Whether the scan read every pointer that can mark a class. Damaged
@@ -1186,6 +1260,19 @@ fn class_name_at(
         return Ok(None);
     };
     ident_at(image, Va(u64::from(name)), budget)
+}
+
+/// Whether the file has the bytes of a name that is not empty.
+fn has_name(image: &PeView<'_>, vmt: Va, offset: i32, budget: &mut Budget) -> Result<bool> {
+    let Some(name) = field_u32(image, vmt, offset, budget)? else {
+        return Ok(false);
+    };
+    let name = Va(u64::from(name));
+    let length = match read_span(image, name, 1, budget)? {
+        Some(&[length]) if length != 0 => usize::from(length),
+        _ => return Ok(false),
+    };
+    Ok(read_span(image, name, 1 + length, budget)?.is_some())
 }
 
 fn ident_at(image: &PeView<'_>, va: Va, budget: &mut Budget) -> Result<Option<Vec<u8>>> {

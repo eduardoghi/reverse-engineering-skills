@@ -329,6 +329,163 @@ fn a_list_is_closed_only_when_no_module_can_add_to_it() {
     assert_eq!(opened(&|app, _| app.damaged_relocations = true), UNSEEN);
 }
 
+/// The list of a class of `app` and the names of the classes of the world.
+fn list_of(app: &Package, base: Vmt) -> (OpenSet, Vec<Vec<u8>>) {
+    let files = [app.build()];
+    let views = views(&files);
+    let set = set(&views);
+    let world = world(&set);
+    let list = world.descendants(find(&world, 0, base));
+    assert_eq!(list.complete_under(GIVEN).is_some(), list.open.is_closed());
+    let names = world.classes().map(|class| world.entry(class).name.clone());
+    (list.open, names.collect())
+}
+
+/// A name of 255 bytes that ends in the middle of a character.
+fn cut_name() -> Vec<u8> {
+    let mut name = b"T".repeat(254);
+    name.push(0xc3);
+    name
+}
+
+/// The index takes only names in ASCII. A class that it leaves out opens
+/// every list when it is below one of the others.
+#[test]
+fn a_class_whose_name_is_not_ascii_opens_the_lists() {
+    let accented = "TA\u{e7}\u{e3}o".as_bytes();
+    let cut = cut_name();
+    for name in [accented, b"TA\xe7\xe3o", &cut, b"T Space", b"\x01"] {
+        let mut app = Package::new("");
+        let base = class(&mut app, "TBase", 0);
+        let put = |app: &mut Package, parent| {
+            app.class(Class {
+                name,
+                parent,
+                ..Class::default()
+            })
+        };
+        // One without a parent is below no class.
+        put(&mut app, 0);
+        let only = vec![b"TBase".to_vec()];
+        assert_eq!(list_of(&app, base), (OpenSet::CLOSED, only.clone()));
+        // One of another module is below none of these, which are not exported.
+        let outside = app.import("none.bpl", "@None@TThing@");
+        put(&mut app, outside);
+        assert_eq!(list_of(&app, base), (OpenSet::CLOSED, only.clone()));
+        // One whose parent is no class is not told from other data.
+        put(&mut app, BASE + 0x7fff_0000);
+        let code = app.method();
+        app.align();
+        let cell = app.pointer(code);
+        put(&mut app, cell);
+        assert_eq!(list_of(&app, base), (OpenSet::CLOSED, only.clone()));
+        put(&mut app, base.cell);
+        assert_eq!(list_of(&app, base), (UNSEEN, only));
+    }
+}
+
+#[test]
+fn a_class_below_one_that_was_not_found_opens_the_lists() {
+    let mut app = Package::new("");
+    let base = class(&mut app, "TBase", 0);
+    let accented = app.class(Class {
+        name: "T\u{c9}".as_bytes(),
+        parent: 0,
+        ..Class::default()
+    });
+    class(&mut app, "TBelow", accented.cell);
+    let (open, names) = list_of(&app, base);
+    assert_eq!((open, names.len()), (INVALID, 2));
+}
+
+/// The index takes one layout for the whole image.
+#[test]
+fn a_class_of_the_other_layout_opens_the_lists() {
+    let mut app = Package::new("");
+    let base = class(&mut app, "TBase", 0);
+    class(&mut app, "TSide", 0);
+    app.class(Class {
+        name: b"TModern",
+        parent: base.cell,
+        modern: true,
+        ..Class::default()
+    });
+    let (open, names) = list_of(&app, base);
+    assert_eq!((open, names.len()), (UNSEEN, 2));
+}
+
+/// Without relocations the index looks only at aligned dwords.
+#[test]
+fn a_class_out_of_alignment_opens_the_lists_of_a_fixed_image() {
+    for shift in 0..4 {
+        let mut app = Package::new("");
+        let base = class(&mut app, "TBase", 0);
+        app.class(Class {
+            name: b"TBelow",
+            parent: base.cell,
+            shift,
+            ..Class::default()
+        });
+        let (open, names) = list_of(&app, base);
+        assert_eq!((open, names.len()), (OpenSet::CLOSED, 2));
+        app.fixed = true;
+        let (open, names) = list_of(&app, base);
+        let seen = if shift == 0 {
+            (OpenSet::CLOSED, 2)
+        } else {
+            (UNSEEN, 1)
+        };
+        assert_eq!((open, names.len()), seen, "{shift}");
+    }
+}
+
+/// What lacks a part of a class is not taken for one.
+#[test]
+fn data_without_the_shape_of_a_class_opens_nothing() {
+    let mut app = Package::new("");
+    let base = class(&mut app, "TBase", 0);
+    let odd = |app: &mut Package, name| {
+        app.class(Class {
+            name,
+            parent: base.cell,
+            ..Class::default()
+        })
+    };
+    // No name, a name out of the image and a first cell that points beside.
+    odd(&mut app, b"");
+    let nameless = odd(&mut app, b"\xff");
+    app.patch(nameless.cell + 32, BASE + 0x7fff_0000);
+    let beside = odd(&mut app, b"\xff");
+    app.patch(beside.cell, beside.vmt + 4);
+    assert_eq!(list_of(&app, base).0, OpenSet::CLOSED);
+    app.fixed = true;
+    assert_eq!(list_of(&app, base).0, OpenSet::CLOSED);
+}
+
+/// A class that was not found in one image can be below those of another.
+#[test]
+fn a_class_not_found_opens_the_lists_of_the_other_images() {
+    let mut lib = Package::new("lib.bpl");
+    let base = class(&mut lib, "TBase", 0);
+    let mut app = Package::new("app.bpl");
+    let own = class(&mut app, "TOwn", 0);
+    app.class(Class {
+        name: b"\xc9",
+        parent: own.cell,
+        ..Class::default()
+    });
+    let files = [lib.build(), app.build()];
+    for order in [[0, 1], [1, 0]] {
+        let files = order.map(|at: usize| files[at].clone());
+        let views = views(&files);
+        let set = set(&views);
+        let world = world(&set);
+        let base = find(&world, order[0], base);
+        assert_eq!(open(&world, base), UNSEEN);
+        assert_eq!(world.descendants(base).complete_under(GIVEN), None);
+    }
+}
+
 /// An import that reaches a class by a cell of its own tells that other
 /// modules can do the same, though the class itself is not exported.
 #[test]

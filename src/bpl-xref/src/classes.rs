@@ -56,8 +56,10 @@ pub enum OpenCause {
     /// A class of the images has a parent cell that names no class, so it may
     /// descend from any.
     InvalidLine,
-    /// An image may have classes that were not found, as when its relocations
-    /// are damaged.
+    /// An image may have classes that were not found, since its relocations
+    /// are damaged or something in it has the shape of a class that
+    /// [`crate::ClassIndex`] does not take, as one whose name is not in ASCII,
+    /// and names a known class as its parent.
     UnseenClasses,
 }
 
@@ -231,6 +233,9 @@ impl<'s, 'a> ClassWorld<'s, 'a> {
                 world.nodes.push(node);
             }
         }
+        if !world.open.contains(OpenCause::UnseenClasses) && world.has_unseen(budget)? {
+            world.open = world.open.with(OpenCause::UnseenClasses);
+        }
         world.cut_cycles(budget)?;
         world.arrange(budget)?;
         Ok(world)
@@ -344,6 +349,32 @@ impl<'s, 'a> ClassWorld<'s, 'a> {
                 self.open
             },
         }
+    }
+
+    /// Whether an image may have a class that is not in the world and is below
+    /// one that is. One without a parent is below none, and one whose parent
+    /// is an import can only be below an exported class. Without a parent
+    /// among the known classes it cannot be told from other data, which has
+    /// the shape of a class in any large image.
+    fn has_unseen(&self, budget: &mut Budget) -> Result<bool> {
+        let mut found = false;
+        for (image, tables) in self.set.images().iter().enumerate() {
+            tables
+                .classes()
+                .visit_unseen(tables.view(), budget, |budget, va| {
+                    if !found {
+                        found = matches!(
+                            self.follow_parent(ImageVa { image, va }, budget)?,
+                            Some(ClassLink::Known(_))
+                        );
+                    }
+                    Ok(())
+                })?;
+            if found {
+                break;
+            }
+        }
+        Ok(found)
     }
 
     /// Whether another module can name the class at `vmt`, by an export of
