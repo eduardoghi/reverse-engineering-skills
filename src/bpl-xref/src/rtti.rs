@@ -73,9 +73,17 @@ impl VmtLayout {
 
 #[derive(Clone, Copy, Debug)]
 pub struct InterfaceEntry {
+    /// `None` when the entry holds only zeros, as for an interface that was
+    /// declared without a GUID.
     pub guid: Option<[u8; 16]>,
     pub vtable: Va,
-    pub flags: Option<u32>,
+    /// Offset in the instance of the pointer to `vtable`, which each stub of
+    /// the table takes back from the receiver.
+    pub ioffset: u32,
+    /// What gives the interface when it is not the pointer in the instance.
+    /// Zero, a field (0xFF in the high byte), a virtual method (0xFE) or the
+    /// address of a method.
+    pub getter: u32,
 }
 
 #[derive(Clone, Debug)]
@@ -106,8 +114,18 @@ pub struct PublishedMethod {
 #[derive(Clone, Debug)]
 pub struct PublishedField {
     pub offset: u32,
+    /// Zero when the class table of the record does not give one.
+    class_cell: u32,
     pub name: Vec<u8>,
     pub class: Vec<u8>,
+}
+
+impl PublishedField {
+    /// The cell that names the class of the field, which is its identity.
+    /// `class` is only its name, and two classes can share it.
+    pub fn class_cell(&self) -> Option<Va> {
+        (self.class_cell != 0).then_some(Va(u64::from(self.class_cell)))
+    }
 }
 
 pub struct MethodTable {
@@ -538,6 +556,7 @@ impl ClassIndex {
         };
         let count = u16::from_le_bytes([header[0], header[1]]);
         let class_table = u32::from_le_bytes([header[2], header[3], header[4], header[5]]);
+        let mut cells: &[[u8; 4]] = &[];
         let mut types = Vec::new();
         if class_table != 0 {
             class_status.present();
@@ -549,8 +568,9 @@ impl ClassIndex {
                     .and_then(|value| value.checked_add(2))
                     && let Some(raw) = read_span(image, class_table, total, budget)?
                 {
-                    for raw in raw[2..].as_chunks::<4>().0 {
-                        let cell = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+                    cells = raw[2..].as_chunks::<4>().0;
+                    for &cell in cells {
+                        let cell = u32::from_le_bytes(cell);
                         let name =
                             match class_name_in(self, image, imports, Va(u64::from(cell)), budget)?
                             {
@@ -619,6 +639,7 @@ impl ClassIndex {
                 &mut fields,
                 PublishedField {
                     offset: field_offset,
+                    class_cell: cells.get(index).map_or(0, |&cell| u32::from_le_bytes(cell)),
                     name,
                     class,
                 },
@@ -1230,13 +1251,13 @@ fn read_interfaces(
         }
         let mut guid = [0u8; 16];
         guid.copy_from_slice(&entry[..16]);
-        let flags = u32::from_le_bytes([entry[20], entry[21], entry[22], entry[23]]);
         budget.push(
             &mut entries,
             InterfaceEntry {
-                guid: Some(guid),
+                guid: (guid != [0; 16]).then_some(guid),
                 vtable: Va(u64::from(vtable)),
-                flags: Some(flags),
+                ioffset: u32::from_le_bytes([entry[20], entry[21], entry[22], entry[23]]),
+                getter: u32::from_le_bytes([entry[24], entry[25], entry[26], entry[27]]),
             },
         )?;
     }
@@ -1475,6 +1496,14 @@ fn suffix_matches(name: &[u8], query: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The budget counts these records by their size, so another size would
+    /// move the point where a command that runs out of memory stops.
+    #[test]
+    fn the_records_of_a_class_have_the_size_that_the_quotas_expect() {
+        assert_eq!(size_of::<PublishedField>(), 56);
+        assert_eq!(size_of::<InterfaceEntry>(), 40);
+    }
 
     #[test]
     fn imported_class_returns_the_last_segment() {

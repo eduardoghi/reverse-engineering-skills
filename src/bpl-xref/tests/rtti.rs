@@ -341,6 +341,87 @@ fn reads_published_methods_fields_and_ancestry() {
 }
 
 #[test]
+fn an_interface_entry_keeps_its_guid_and_where_its_pointer_comes_from() {
+    let mut text = Section::default();
+    let code = text.va();
+    text.put(b"\xc3");
+    text.align(4);
+    let methods = text.ptr(code);
+    let guid: Vec<u8> = (1..=16).collect();
+    let table = text.u32(3);
+    for (guid, methods, ioffset, getter) in [
+        (&guid[..], methods, 8, 0),
+        (&[0; 16], methods, 12, 0xff00_0010),
+        (&guid, 0, 16, 0xff00_0020),
+    ] {
+        text.put(guid);
+        text.ptr(methods);
+        text.u32(ioffset);
+        text.u32(getter);
+    }
+    let holder = vmt(&mut text, "THolder", 19, 0, 0, 0, table, &[]);
+    let data = image(&text.body, &text.relocs, &[]);
+    let (view, mut budget) = parse(&data);
+    let index = ClassIndex::discover(&view, &mut budget).unwrap();
+    let class = index.class(Va(holder.vmt)).unwrap();
+    let entries: Vec<_> = class
+        .interfaces()
+        .iter()
+        .map(|entry| (entry.guid, entry.vtable, entry.ioffset, entry.getter))
+        .collect();
+    let guid = guid.try_into().unwrap();
+    // The entry without a method table is left out.
+    assert_eq!(
+        entries,
+        [
+            (Some(guid), Va(methods), 8, 0),
+            (None, Va(methods), 12, 0xff00_0010)
+        ]
+    );
+}
+
+/// Two classes of one name are told apart by the cell of each field, and an
+/// entry of the class table that is not there gives none.
+#[test]
+fn a_published_field_keeps_the_cell_of_its_class() {
+    let mut text = Section::default();
+    let (import_rva, import_size, slots) = imports(&mut text, "lib.bpl", &["@Lib@TItem@"]);
+    let near = vmt(&mut text, "TItem", 19, 0, 0, 0, 0, &[]);
+    let fields = field_table(
+        &mut text,
+        &[
+            (4, 1, "Near"),
+            (8, 0, "Far"),
+            (12, 2, "Zero"),
+            (16, 3, "Past"),
+        ],
+        &[slots[0], near.cell, 0],
+    );
+    let holder = vmt(&mut text, "THolder", 19, 0, 0, fields, 0, &[]);
+    let data = image(&text.body, &text.relocs, &[(1, import_rva, import_size)]);
+    let (view, mut budget) = parse(&data);
+    let index = ClassIndex::discover(&view, &mut budget).unwrap();
+    let imports = ImportTable::parse(&view, &mut budget).unwrap();
+    let table = index
+        .published_fields(&view, &imports, Va(holder.vmt), &mut budget)
+        .unwrap();
+    let seen: Vec<_> = table
+        .fields
+        .iter()
+        .map(|field| (field.offset, field.class.as_slice(), field.class_cell()))
+        .collect();
+    assert_eq!(
+        seen,
+        [
+            (4, &b"TItem"[..], Some(Va(near.cell))),
+            (8, b"TItem", Some(Va(slots[0]))),
+            (12, b"?", None),
+            (16, b"?", None),
+        ]
+    );
+}
+
+#[test]
 fn ancestry_stops_at_a_cycle() {
     let mut text = Section::default();
     let a = vmt(&mut text, "TA", 19, 0, 0, 0, 0, &[]);
