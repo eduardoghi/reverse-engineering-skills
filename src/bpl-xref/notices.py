@@ -78,10 +78,12 @@ authorization of the copyright holder.
 """
 
 
-def locked_crates():
+def locked_crates(offline):
     """Yield name, version, source directory and license of each dependency in Cargo.lock."""
     channel = tomllib.loads((HERE / "rust-toolchain.toml").read_text(encoding="utf-8"))["toolchain"]["channel"]
     command = ["cargo", f"+{channel}", "metadata", "--format-version", "1", "--locked"]
+    if offline:
+        command.append("--offline")
     metadata = json.loads(subprocess.check_output(command, cwd=HERE))
     known = {(package["name"], package["version"]): package for package in metadata["packages"]}
     lock = tomllib.loads((HERE / "Cargo.lock").read_text(encoding="utf-8"))["package"]
@@ -125,13 +127,13 @@ def unicode_section():
             "The table in src/unicode_printable.rs is derived from it.\n\n" + UNICODE)
 
 
-def render():
+def render(offline=False):
     intro = ("Third-party notices of bpl-xref\n\n"
              "The bpl-xref executables include the crates below, at the versions in Cargo.lock,\n"
              "and data from the Unicode Character Database. notices.py writes this file. The notices\n"
              "of the Rust standard library and of the C runtime linked into the executables are not\n"
              "in it.\n")
-    sections = [section(*crate) for crate in locked_crates()] + [unicode_section()]
+    sections = [section(*crate) for crate in locked_crates(offline)] + [unicode_section()]
     return "".join([intro] + [f"\n{RULE}\n\n{text}" for text in sections])
 
 

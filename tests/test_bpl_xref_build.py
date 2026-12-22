@@ -5,7 +5,9 @@ The flag tests run Cargo with the toolchain that src/bpl-xref pins.
 import importlib.util
 import os
 import shutil
+import subprocess
 import tempfile
+import tomllib
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -18,10 +20,22 @@ SPEC.loader.exec_module(build)
 FLAG_VARIABLES = ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CARGO_BUILD_RUSTFLAGS")
 
 
+def toolchain_is_missing():
+    """Say why the pinned toolchain cannot run here without a download, or return None."""
+    if not shutil.which("cargo") or not shutil.which("rustc"):
+        return "needs cargo and rustc on PATH"
+    channel = tomllib.loads((SOURCE / "rust-toolchain.toml").read_text(encoding="utf-8"))["toolchain"]["channel"]
+    env = {**os.environ, "RUSTUP_AUTO_INSTALL": "0"}
+    for tool in ("cargo", "rustc"):
+        if subprocess.run([tool, f"+{channel}", "--version"], env=env, capture_output=True).returncode:
+            return f"needs the {channel} toolchain"
+    return None
+
+
 def environment(**values):
     env = {name: value for name, value in os.environ.items()
            if name not in FLAG_VARIABLES and not name.endswith("_RUSTFLAGS")}
-    env.update(values)
+    env.update(values, RUSTUP_AUTO_INSTALL="0")
     return env
 
 
@@ -142,6 +156,9 @@ class RemapTests(unittest.TestCase):
 
 class MachineFlagTests(unittest.TestCase):
     def test_flags_of_the_machine_do_not_reach_rustc(self):
+        missing = toolchain_is_missing()
+        if missing:
+            self.skipTest(missing)
         with tempfile.TemporaryDirectory() as directory:
             crate = Path(directory).resolve()
             (crate / ".cargo").mkdir()

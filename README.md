@@ -468,6 +468,8 @@ The `ue-locres` and `ue-save` tests also read `.locres` files and saves copied f
 repositories into `tests/fixtures/ue` with their commits, hashes and licenses.
 The `bpl-xref` tests need `pefile` and are
 skipped without it, the `vcall` ones also need `capstone`, and the `inno-unpack` tests that check XXH128 digests need `xxhash`.
+The tests of the `bpl-xref` build and notices that run Cargo are skipped without the toolchain that
+`src/bpl-xref/rust-toolchain.toml` pins and, for the notices, the crates of its `Cargo.lock` already downloaded.
 
 ## License
 

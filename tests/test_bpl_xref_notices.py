@@ -3,6 +3,9 @@
 They run `cargo metadata` with the toolchain that src/bpl-xref pins, over the crates in Cargo.lock.
 """
 import importlib.util
+import os
+import shutil
+import subprocess
 import tempfile
 import tomllib
 import unittest
@@ -23,10 +26,37 @@ def load(name):
 notices = load("notices")
 
 
+def toolchain_is_missing():
+    """Say why the pinned toolchain cannot run here without a download, or return None."""
+    if not shutil.which("cargo") or not shutil.which("rustc"):
+        return "needs cargo and rustc on PATH"
+    channel = tomllib.loads((SOURCE / "rust-toolchain.toml").read_text(encoding="utf-8"))["toolchain"]["channel"]
+    env = {**os.environ, "RUSTUP_AUTO_INSTALL": "0"}
+    for tool in ("cargo", "rustc"):
+        if subprocess.run([tool, f"+{channel}", "--version"], env=env, capture_output=True).returncode:
+            return f"needs the {channel} toolchain"
+    return None
+
+
+def crates_are_missing():
+    """Say why `cargo metadata --offline` cannot read the locked crates here, or return None."""
+    home = load("build").cargo_home(SOURCE)
+    for package in tomllib.loads((SOURCE / "Cargo.lock").read_text(encoding="utf-8"))["package"]:
+        name = f"{package['name']}-{package['version']}"
+        if "source" in package and not any(home.glob(f"registry/src/*/{name}")) \
+                and not any(home.glob(f"registry/cache/*/{name}.crate")):
+            return "needs the crates of Cargo.lock downloaded, run cargo fetch in src/bpl-xref"
+    return None
+
+
 class NoticeTests(unittest.TestCase):
     def test_the_committed_notices_follow_cargo_lock(self):
-        self.assertEqual(NOTICES.read_text(encoding="utf-8"), notices.render(),
-                         "run python src/bpl-xref/notices.py")
+        missing = toolchain_is_missing() or crates_are_missing()
+        if missing:
+            self.skipTest(missing)
+        with mock.patch.dict(os.environ, {"RUSTUP_AUTO_INSTALL": "0"}):
+            rendered = notices.render(offline=True)
+        self.assertEqual(NOTICES.read_text(encoding="utf-8"), rendered, "run python src/bpl-xref/notices.py")
 
     def test_every_locked_crate_and_the_unicode_data_have_a_notice(self):
         text = NOTICES.read_text(encoding="utf-8")
