@@ -692,9 +692,36 @@ impl StartSet {
                 boundary: false,
             });
         }
-        budgeted_sort(&mut starts, budget, |_, _| 1, |a, b| a.va.0.cmp(&b.va.0))?;
+        // The map yields its entries in an order that changes between processes,
+        // and so does the number of comparisons of the sort. Its worst case is
+        // charged up front, so the work depends only on the number of starts.
+        budget.work(sort_bound(starts.len())?)?;
+        budgeted_sort(&mut starts, budget, |_, _| 0, |a, b| a.va.0.cmp(&b.va.0))?;
         Ok(starts)
     }
+}
+
+/// Upper bound of the comparisons [`budgeted_sort`] makes on `entries` items. A
+/// sift makes at most two per level it goes through. Building the heap goes
+/// through at most `entries - entries.count_ones()` levels, the sum of the
+/// heights of its nodes, and each extraction from a heap of `end` items through
+/// at most `floor(log2 end)`, which adds up to
+/// `entries * k - 2^(k + 1) + 2` levels for `k = floor(log2 entries)`.
+fn sort_bound(entries: usize) -> Result<u64> {
+    if entries < 2 {
+        return Ok(0);
+    }
+    let count = entries as u64;
+    let k = count.ilog2();
+    // The product holds `2^(k + 1) - 2`, since `count` is at least `2^k`.
+    let extractions = count
+        .checked_mul(u64::from(k))
+        .map(|product| product - ((2u64 << k) - 2))
+        .ok_or(Error::Limit("work"))?;
+    (count - u64::from(count.count_ones()))
+        .checked_add(extractions)
+        .and_then(|levels| levels.checked_mul(2))
+        .ok_or(Error::Limit("work"))
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -793,6 +820,64 @@ mod tests {
             evidence,
             StartEvidence(StartEvidence::EXPORT).union(StartEvidence(StartEvidence::DIRECT_CALL))
         );
+    }
+
+    #[test]
+    fn the_sort_bound_covers_every_order() {
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for length in (0..130).chain([255, 256, 257, 1023, 1024, 4096]) {
+            let ascending: Vec<u64> = (0..length as u64).collect();
+            let descending: Vec<u64> = ascending.iter().rev().copied().collect();
+            let mut orders = vec![ascending.clone(), descending];
+            for _ in 0..64 {
+                let mut shuffled = ascending.clone();
+                for i in (1..shuffled.len()).rev() {
+                    shuffled.swap(i, (next() % (i as u64 + 1)) as usize);
+                }
+                orders.push(shuffled);
+            }
+            for mut order in orders {
+                let mut budget = Budget::default();
+                let mut compared = 0u64;
+                budgeted_sort(
+                    &mut order,
+                    &mut budget,
+                    |_, _| 0,
+                    |a, b| {
+                        compared += 1;
+                        a.cmp(b)
+                    },
+                )
+                .unwrap();
+                assert_eq!(order, ascending);
+                assert!(
+                    compared <= sort_bound(length).unwrap(),
+                    "{length} {compared}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn sorting_the_starts_charges_their_copy_and_the_bound_of_the_sort() {
+        let mut budget = Budget::default();
+        let mut starts = StartSet::new();
+        for index in 0..100 {
+            starts
+                .insert(&mut budget, Va(index * 16), StartEvidence::PROLOGUE)
+                .unwrap();
+        }
+        let before = budget.used().work;
+        assert_eq!(starts.into_sorted(&mut budget).unwrap().len(), 100);
+        // One unit per start copied and two comparisons per level of the sort,
+        // 97 levels to build the heap of 100 starts and 474 to extract them.
+        assert_eq!(budget.used().work - before, 100 + 2 * (97 + 474));
     }
 
     #[test]

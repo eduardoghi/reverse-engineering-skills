@@ -299,7 +299,9 @@ into one start with all evidence bits.
 
 Starts are collected in a budgeted hash table and sorted once. The index charges
 memory, every export entry, per-candidate work, rejection paths, hash growth,
-transfer, comparisons and sorting. Queries by binary search are not charged by the index. Consumers
+transfer, comparisons and sorting. The sort of the starts is charged by its worst case before it
+runs, since the order in which the table yields them changes between processes, so the work of a
+build depends only on the image. Queries by binary search are not charged by the index. Consumers
 that iterate `starts`, `metadata_starts`, `candidate_starts`, `exports` or
 repeat `previous_start`/`next_start` must charge their own work first. No CFG,
 block recovery, exception handler or jump-table logic is part of this stage.
