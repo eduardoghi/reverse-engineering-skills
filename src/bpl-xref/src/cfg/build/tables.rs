@@ -1193,8 +1193,15 @@ impl Masked {
     /// Steps back over `instruction`, which runs right before. False when it
     /// may leave out some pattern of the bits that count.
     fn step_above(&mut self, instruction: &Instruction) -> bool {
-        // `bound` traps when the value is out of the limits in memory.
-        if instruction.flow != FlowControl::Next || instruction.mnemonic == Mnemonic::Bound {
+        // `bound` traps when a value is out of the limits in memory, and a
+        // division when the quotient does not fit. The value may be a copy,
+        // so the registers that they read do not matter.
+        if instruction.flow != FlowControl::Next
+            || matches!(
+                instruction.mnemonic,
+                Mnemonic::Bound | Mnemonic::Div | Mnemonic::Idiv
+            )
+        {
             return false;
         }
         if !instruction.access.write_gpr.contains(self.register) {

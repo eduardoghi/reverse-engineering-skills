@@ -201,6 +201,31 @@ fn a_mask_gives_the_table_only_when_every_value_it_admits_may_reach_it() {
     }
 }
 
+/// Checks that neither `div` nor `idiv`, written between `before` and
+/// `mov eax, ecx; and eax, 7`, lets the mask give the table.
+fn check_divisions(before: &str, divisions: [&str; 2]) {
+    for division in divisions {
+        let write = |code: &mut Code<'_>| {
+            code.raw(before).raw(division).raw("8bc1");
+            code.raw(MASK).dispatch()
+        };
+        assert_eq!(in_a_flow_and_in_bytes(8, write), (None, None), "{division}");
+    }
+}
+
+#[test]
+fn a_division_by_the_masked_value_leaves_its_table_unknown() {
+    // movzx ecx, cl; mov edx, 252; xor eax, eax; div ecx. The quotient fits
+    // only above 252, which leaves 5, 6 and 7 after the mask.
+    check_divisions("0fb6c9 bafc000000 33c0", ["f7f1", "f7f9"]);
+}
+
+#[test]
+fn a_division_of_a_copy_of_the_masked_value_leaves_its_table_unknown() {
+    // mov edx, ecx; mov ebx, 6; div ebx. The quotient fits only below 6.
+    check_divisions("8bd1 bb06000000", ["f7f3", "f7fb"]);
+}
+
 #[test]
 fn a_branch_above_a_mask_leaves_its_table_unknown() {
     // cmp eax, 5; ja END. Values 6 and 7 never reach the mask.

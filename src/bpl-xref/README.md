@@ -1018,10 +1018,12 @@ above the `and`, within the same limit, up to the entry of the flow, where a
 register is taken to hold any value. On the way the value may be copied,
 extended, negated, inverted, shifted right by a constant, or added to a constant
 (`add`, `sub`, `inc`, `dec`, and `lea` of one register and a displacement), and
-no branch or call may be crossed. It must be wider than the mask, which
-otherwise is a zero extension, and not come from `esp`, whose low bits are not
-free. Other paths into the mask do not matter, because it admits every value
-that they bring. A test that a caller makes before the call is not seen.
+no branch, call, `bound`, `div` or `idiv` may be crossed. The last three trap on
+some values, and what they test may be a copy of this one. The value must be
+wider than the mask, which otherwise is a zero extension, and not come from
+`esp`, whose low bits are not free. Other paths into the mask do not matter,
+because it admits every value that they bring. A test that a caller makes before
+the call is not seen.
 
 These forms are refused even when the table does have every entry that the
 bound admits, because the chain does not tell them from the ones that have
