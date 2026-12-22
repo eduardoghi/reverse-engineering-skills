@@ -13,6 +13,7 @@ pub use self::describe::ReferenceSummary;
 pub(crate) use self::describe::{Describer, write_detail};
 use self::describe::{Plan, Reference};
 use crate::analysis::{Analysis, AnalysisError};
+use crate::cfg::search_work;
 use crate::dfm::{json_form, list_line, read_forms, safe_text, text_lines};
 use crate::events::EventResolver;
 use crate::rtti::{
@@ -407,12 +408,6 @@ fn plan_str(
     Ok(any_match)
 }
 
-/// The most keys a `partition_point` over `len` sorted entries compares,
-/// plus one more look at the entry that it finds.
-fn search_work(len: usize) -> u64 {
-    u64::from(len.max(1).ilog2()) + 3
-}
-
 /// The union of half-open ranges, kept as disjoint ascending ranges, so that
 /// asking whether one of them holds a point is a binary search.
 struct Coverage(Vec<(u64, u64)>);
@@ -446,7 +441,8 @@ impl Coverage {
         if self.0.is_empty() {
             return Ok(false);
         }
-        budget.work(search_work(self.0.len()))?;
+        // The search, and one more look at the range that it finds.
+        budget.work(search_work(self.0.len()).saturating_add(1))?;
         let after = self.0.partition_point(|&(lo, _)| {
             crate::look();
             lo <= point
@@ -825,7 +821,8 @@ fn plan_resstrings(
             )?;
             continue;
         }
-        let name_search = search_work(catalog.export_names.len());
+        // The search of a name, and one more look at the entry that it finds.
+        let name_search = search_work(catalog.export_names.len()).saturating_add(1);
         for &(_, record_va) in &catalog.records[rec_start..rec_end] {
             let name = match image.va_to_rva(record_va) {
                 Some(rva) => {
@@ -1827,7 +1824,7 @@ mod tests {
                 most = most.max(budget.used().work);
             }
             // The charge grows with the logarithm of the length.
-            assert!(most <= u64::from(len.max(1).ilog2()) + 3, "len {len}");
+            assert!(most <= search_work(len as usize) + 1, "len {len}");
         }
         // An empty union has nothing to search and charges nothing.
         let union = coverage(&[], &mut Budget::default()).unwrap();
@@ -1856,7 +1853,7 @@ mod tests {
         assert!(coverage(&spans, &mut limited(used.work, used.memory_bytes)).is_ok());
         assert!(coverage(&spans, &mut limited(used.work - 1, used.memory_bytes)).is_err());
         assert!(coverage(&spans, &mut limited(used.work, used.memory_bytes - 1)).is_err());
-        let mut budget = limited(search_work(100) - 1, 0);
+        let mut budget = limited(search_work(100), 0);
         crate::LOOKED.set(0);
         assert!(union.holds(1, &mut budget).is_err());
         assert_eq!(crate::LOOKED.get(), 0);
@@ -1903,9 +1900,15 @@ mod tests {
     #[test]
     fn each_record_pays_the_search_of_its_export_name() {
         let none = resstring_work(0);
-        // Three searches, each over ten and over thirteen bits of names.
-        assert_eq!(resstring_work(1023) - none, 3 * 9);
-        assert_eq!(resstring_work(4096) - none, 3 * 12);
+        // Three records, each with a search among ten and thirteen bits of names.
+        assert_eq!(
+            resstring_work(1023) - none,
+            3 * (search_work(1023) - search_work(0))
+        );
+        assert_eq!(
+            resstring_work(4096) - none,
+            3 * (search_work(4096) - search_work(0))
+        );
     }
 
     #[test]
