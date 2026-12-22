@@ -354,20 +354,19 @@ fn every_executable_section_is_scanned() {
     );
 }
 
-/// An `E8` in the jump table of a function, proven to lie in table data, is
-/// left out, and the target says it has no references.
+/// An `E8` in the jump table of a function, proven to lie in table data
+/// because every entry carries a relocation, is left out, and the target says
+/// it has no references.
 #[test]
 fn a_site_in_a_jump_table_is_dropped_as_table_data() {
     const TABLE: u32 = 0x1210;
     let mut pe = callee();
     // `cmp eax, 3; ja default; jmp [eax*4+TABLE]`.
     pe.code(0x1200, &[0x55, 0x8b, 0xec, 0x83, 0xf8, 0x03, 0x77, 0x58]);
-    let mut jump = vec![0xff, 0x24, 0x85];
-    jump.extend_from_slice(&(va(TABLE).0 as u32).to_le_bytes());
-    pe.code(0x1208, &jump);
+    pe.code(0x1208, &[0xff, 0x24, 0x85]).pointer(0x120b, TABLE);
     // The first entry starts with `E8`.
     for (case, body) in [0x12e8u32, 0x1250, 0x1254, 0x1258].into_iter().enumerate() {
-        pe.code(TABLE + 4 * case as u32, &(va(body).0 as u32).to_le_bytes());
+        pe.pointer(TABLE + 4 * case as u32, body);
         pe.code(body, &[0x5d, 0xc3]);
     }
     pe.code(0x1260, &[0x5d, 0xc3]);
@@ -403,7 +402,7 @@ fn a_site_in_a_jump_table_is_dropped_as_table_data() {
     assert_eq!(
         out,
         format!(
-            "{NO_RELOCATIONS}0x{:08x}\n    no references (it may only be reached through a register or a table built at run time)\n",
+            "0x{:08x}\n    no references (it may only be reached through a register or a table built at run time)\n",
             target.0
         )
     );

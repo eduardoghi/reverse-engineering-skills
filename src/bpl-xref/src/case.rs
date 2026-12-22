@@ -1172,6 +1172,7 @@ pub fn gap_text(gap: Gap) -> String {
             format!("a quota stopped the flow of {}", at(competitor))
         }
         Gap::Window { farthest } => format!("the search left out starts before {}", at(farthest)),
+        Gap::TableEnd { table } => format!("the table at {} may end before it", at(table)),
     }
 }
 

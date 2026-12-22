@@ -63,7 +63,7 @@ use crate::claim::{
 };
 use crate::code_index::{CodeIndex, ExportFunction, FunctionStart, StartEvidence};
 use crate::rtti::ClassEntry;
-use crate::symbols::{ExportKind, ExportTable, ImportSlot, ImportTable, ImportTarget};
+use crate::symbols::{ExportKind, ExportTable, ImportSlot, ImportTable, ImportTarget, TableState};
 use crate::{Budget, ClassIndex, CodeClass, Error, PeView, Result, Rva, Va};
 
 /// Index starts examined for one address, nearest first.
@@ -841,8 +841,9 @@ impl<'a> Locator<'a> {
         queries: &[Q],
     ) -> std::result::Result<Vec<AddressClaim<Q::Site>>, CfgError> {
         let base = self.image.image_base().0;
+        let relocated = self.classes.relocation_state() != TableState::Absent;
         let decide = move |planned: &Planned, query: &Q| {
-            with_evidence(planned, base, |evidence| query.decide(evidence))
+            with_evidence(planned, base, relocated, |evidence| query.decide(evidence))
         };
         self.answer_many(cache, budget, queries, Q::va, decide, refused_claim)
     }
@@ -859,8 +860,9 @@ impl<'a> Locator<'a> {
         answers: &mut Vec<AddressClaim<Q::Site>>,
     ) -> std::result::Result<(), CfgError> {
         let base = self.image.image_base().0;
+        let relocated = self.classes.relocation_state() != TableState::Absent;
         let decide = move |planned: &Planned, query: &Q| {
-            with_evidence(planned, base, |evidence| query.decide(evidence))
+            with_evidence(planned, base, relocated, |evidence| query.decide(evidence))
         };
         self.answer_into(
             cache,
@@ -1668,21 +1670,25 @@ fn refused_claim<S: claim::SiteAxis>(place: Place, resource: CfgResource) -> Add
 
 /// The claim that `decide` makes from what every examined candidate says
 /// about an address.
-fn with_evidence<T>(planned: &Planned, base: u64, decide: impl Fn(&Evidence<'_>) -> T) -> T {
-    fn evidence<'c>(planned: &Planned, base: u64, candidates: &'c [Candidate]) -> Evidence<'c> {
-        Evidence {
-            va: planned.va,
-            base,
-            place: planned.place,
-            refused: planned.refused,
-            cut: planned.cut,
-            candidates,
-        }
-    }
+fn with_evidence<T>(
+    planned: &Planned,
+    base: u64,
+    relocated: bool,
+    decide: impl Fn(&Evidence<'_>) -> T,
+) -> T {
+    let evidence = Evidence {
+        va: planned.va,
+        base,
+        place: planned.place,
+        refused: planned.refused,
+        cut: planned.cut,
+        relocated,
+        candidates: &[],
+    };
     // Every examined candidate has a flow, and the slots past them are
     // never read.
     let Some(filler) = planned.seen().iter().find_map(|seen| seen.via) else {
-        return decide(&evidence(planned, base, &[]));
+        return decide(&evidence);
     };
     let mut candidates = [Candidate {
         start: unseen().start,
@@ -1712,7 +1718,10 @@ fn with_evidence<T>(planned: &Planned, base: u64, decide: impl Fn(&Evidence<'_>)
         };
         count += 1;
     }
-    decide(&evidence(planned, base, &candidates[..count]))
+    decide(&Evidence {
+        candidates: &candidates[..count],
+        ..evidence
+    })
 }
 
 fn decide_owner(planned: &Planned) -> Owner {

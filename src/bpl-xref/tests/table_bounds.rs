@@ -490,15 +490,19 @@ fn code_after_a_table(bound: impl Fn(&mut Code<'_>)) -> (Vec<u8>, u32, u32, u32)
     (pe.build(), site, after, target)
 }
 
-/// Whether `calls` lists the `je` at `site` for `target`, not verified.
-fn lists(data: &[u8], site: u32, target: u32) -> bool {
+/// What `calls` says about `target`.
+fn calls(data: &[u8], target: u32) -> String {
     let mut budget = Budget::default();
     let view = PeView::parse(data, &mut budget).unwrap();
     let mut out = Vec::new();
     let args = [format!("{:x}", va(target).0)];
     calls_command(&mut out, &view, &args, CallsOptions::default(), &mut budget).unwrap();
-    let text = String::from_utf8(out).unwrap();
-    text.contains(&format!("    je? 0x{:08x}\n", va(site).0))
+    String::from_utf8(out).unwrap()
+}
+
+/// Whether `calls` lists the `je` at `site` for `target`, not verified.
+fn lists(data: &[u8], site: u32, target: u32) -> bool {
+    calls(data, target).contains(&format!("    je? 0x{:08x}\n", va(site).0))
 }
 
 #[test]
@@ -519,14 +523,77 @@ fn only_the_test_nearest_to_the_jump_is_read() {
     });
     assert_eq!(values(&data, site), Some(6));
     assert!(lists(&data, branch, target));
-    // cmp eax, 5; ja END; cmp eax, 7; ja END, two entries too many.
-    let (data, site, ..) = code_after_a_table(|code| {
+    // cmp eax, 5; ja END; cmp eax, 7; ja END, two entries too many. Without
+    // relocations they neither hide the branch under them nor prove its owner.
+    let (data, site, branch, target) = code_after_a_table(|code| {
         code.raw("83f805")
             .short(JA, END)
             .raw("83f807")
             .short(JA, END);
     });
     assert_eq!(values(&data, site), Some(8));
+    assert!(calls(&data, target).contains(&format!(
+        "    je? 0x{:08x}\n        reached from 0x{:08x}, not proven exclusive\n",
+        va(branch).0,
+        va(START).0
+    )));
+}
+
+#[test]
+fn relocated_entries_hide_the_branches_that_their_bytes_read_as() {
+    // cmp eax, 1; ja END; jmp [eax*4 + TABLE]. The second entry is 0x401274,
+    // whose bytes read as `je 0x401318`.
+    for relocated in [false, true] {
+        let mut pe = Pe::new();
+        let mut code = Code {
+            pe: &mut pe,
+            at: START,
+        };
+        let site = code.raw("83f801").short(JA, END).dispatch();
+        pe.code(END, &[0xc3]).code(BODIES, &[0xc3]);
+        pe.code(BODIES + 0x74, &[0xc3]).code(TABLE + 0x18, &[0xc3]);
+        for (at, to) in [
+            (site + 3, TABLE),
+            (TABLE, BODIES),
+            (TABLE + 4, BODIES + 0x74),
+        ] {
+            pe.code(at, &(va(to).0 as u32).to_le_bytes());
+            if relocated {
+                pe.relocations.push(at);
+            }
+        }
+        pe.export("Dispatch", START);
+        let data = pe.build();
+        assert_eq!(values(&data, site), Some(2));
+        assert_eq!(lists(&data, TABLE + 4, TABLE + 0x18), !relocated);
+    }
+}
+
+#[test]
+fn an_index_table_hides_no_branch() {
+    // cmp eax, 1; ja END; movzx eax, byte [eax + INDEX]; jmp [eax*4 + TABLE].
+    // The two indexes read as `je INDEX + 0x12`.
+    const INDEX: u32 = 0x1500;
+    let mut pe = Pe::new();
+    let mut code = Code {
+        pe: &mut pe,
+        at: START,
+    };
+    let site = code
+        .raw("83f801")
+        .short(JA, END)
+        .raw("0fb680 00000000")
+        .dispatch();
+    pe.pointer(site - 4, INDEX).pointer(site + 3, TABLE);
+    for entry in 0..=0x74 {
+        pe.pointer(TABLE + 4 * entry, BODIES);
+    }
+    pe.code(INDEX, &[0x74, 0x10]).code(INDEX + 0x12, &[0xc3]);
+    pe.code(END, &[0xc3]).code(BODIES, &[0xc3]);
+    pe.export("Dispatch", START);
+    let data = pe.build();
+    assert_eq!(values(&data, site), Some(2));
+    assert!(lists(&data, INDEX, INDEX + 0x12));
 }
 
 /// An exported function that bounds its selector and jumps through a table,

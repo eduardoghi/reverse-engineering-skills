@@ -1394,8 +1394,9 @@ address has every examined competitor of at least its strength excluded, and
 the window left no start out. `Reached` when the start holds the address with
 exact evidence but exclusivity is unknown, with the first `Gap` (a competitor
 not analyzed, an unsettled competitor, a competitor that is not exhaustive or
-knows of code there that it does not explore, the window, or a stronger start
-that holds the address with a weak flow). `Conflict` when two candidates of the winning strength hold
+knows of code there that it does not explore, the window, a stronger start
+that holds the address with a weak flow, or a jump table that may end before
+it). `Conflict` when two candidates of the winning strength hold
 the address, with how many of the two hold it with exact evidence, since a
 broken flow that reaches the address is no less a sign of another owner.
 `Probable` when only weak flows hold it, with the weakness, the candidates
@@ -1448,7 +1449,13 @@ or table, every other examined candidate of any strength either holding the
 site the same way with an exact flow or excluded as for owners, every one
 analyzed, no flow of any quality that starts an instruction
 there, holds the site in a recognized stub or knows of code there that it
-does not explore, and no start left out of the window. Every other site is
+does not explore, and no start left out of the window. The size of a jump
+table comes from the nearest bound of the selector, which may admit entries
+past its end, so only an entry that carries a relocation drops a site. The
+bytes of an index table and those of an address table in an image without
+relocations never do. The code that entries past the end reach is not told
+apart. It stays in the flow, with the owner that the flow gives, and its
+instructions can still drop a site read inside them. Every other site is
 kept as `Unverified` with its `SiteDoubt`. The doubt is a site probably
 inside, with the instruction or table that holds it (`within`) and the gap
 that kept the omission unproven, a conflict between a
