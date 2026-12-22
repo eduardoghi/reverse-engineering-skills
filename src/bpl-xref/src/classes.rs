@@ -602,7 +602,8 @@ impl<'s, 'a> ClassWorld<'s, 'a> {
             if let Link::Known(parent) = node.link {
                 let parent = &mut self.nodes[parent.index()];
                 parent.count += node.count;
-                // An import reaches the parent, whatever it exports.
+                // The image of the parent exports what the import names, so
+                // the link alone says that the parent is exported.
                 parent.exported |=
                     node.exported || node.program.contains(Supposition::GivenModules);
                 parent.below = parent.below.union(node.below).union(node.program);

@@ -284,6 +284,8 @@ fn a_parent_field_that_an_import_fills_is_not_read_from_the_file() {
     let beyond = lib.import("core.bpl", "@Core@TObject@");
     lib.export("Cell", base.cell);
     lib.export("Beyond", beyond);
+    let empty = lib.dword(0x10);
+    lib.export("Empty", empty);
     let mut app = Package::new("app.bpl");
     let decoy = class(&mut app, "TDecoy", 0);
     let mut own = |symbol| {
@@ -295,9 +297,14 @@ fn a_parent_field_that_an_import_fills_is_not_read_from_the_file() {
     let tied = own("Cell");
     let lost = own("None");
     let outside = own("Beyond");
+    let named_by_none = own("Empty");
     let nowhere = class(&mut app, "TNowhere", decoy.cell);
     app.import("none.bpl", "Cell");
     app.import_again(nowhere.cell + PARENT);
+    // An import can fill a part of the field alone.
+    let half = class(&mut app, "THalf", decoy.cell);
+    app.import("lib.bpl", "Cell");
+    app.import_again(half.cell + PARENT + 2);
     let files = [app.build(), lib.build()];
     let views = views(&files);
     let set = set(&views);
@@ -310,7 +317,9 @@ fn a_parent_field_that_an_import_fills_is_not_read_from_the_file() {
     assert_eq!(parent(tied), Some(far(find(&world, 1, base))));
     assert_eq!(parent(lost), Some(INVALID_GIVEN));
     assert_eq!(parent(outside), Some(INVALID_GIVEN));
+    assert_eq!(parent(named_by_none), Some(INVALID_GIVEN));
     assert_eq!(parent(nowhere), Some(INVALID));
+    assert_eq!(parent(half), Some(INVALID));
     assert!(world.external().is_empty());
 }
 

@@ -251,6 +251,16 @@ fn each_part_with_relocated_addresses_pays_a_search() {
     }
     assert_eq!(cost(&near), (one.0 + 400 * DWORD, one.1));
 
+    // The first address of a section is not in the one before, even when
+    // no byte is between them.
+    let mut full = app.clone();
+    full.put(&[0; 0x1000 - DWORD as usize]);
+    let before = cost(&full);
+    full.relocate(BASE + 0x2000);
+    let after = cost(&full);
+    assert!(after.1 > before.1);
+    assert!(after.1 - before.1 + DWORD <= after.0 - before.0);
+
     let data = app.build();
     let mut far = app.clone();
     for section in &parse(&data).sections()[2..] {

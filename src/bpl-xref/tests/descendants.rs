@@ -313,6 +313,8 @@ fn a_list_is_closed_only_when_no_module_can_add_to_it() {
         EXPORTED
     );
     assert_eq!(opened(&|app, leaf| app.export("Cell", leaf.cell)), EXPORTED);
+    let inside = |app: &mut Package, leaf: Vmt| app.export("Inside", leaf.cell + 4);
+    assert_eq!(opened(&inside), EXPORTED);
     let unnamed = |app: &mut Package, leaf: Vmt| {
         app.export_ordinal(leaf.vmt);
     };
