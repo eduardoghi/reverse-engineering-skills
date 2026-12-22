@@ -53,6 +53,7 @@
 use std::collections::HashMap;
 
 use super::hypotheses::HypothesisSet;
+use crate::hash_bytes::table_bytes;
 
 /// Register indexes, in the order of `crate::x86::GprMask`.
 pub type Gpr = u8;
@@ -349,11 +350,19 @@ impl Sets {
         self.list.is_empty()
     }
 
-    /// Bytes of the arena, from the capacities of its vector and its index.
+    /// Bytes of the arena, from the capacities of its vector and its index,
+    /// with those of the buffers their last growth left behind, since both
+    /// live while the contents move.
     pub fn bytes(&self) -> u64 {
-        let atoms = size_of::<[Value; SET_ATOMS]>() as u64;
-        self.list.capacity() as u64 * atoms
-            + self.index.capacity() as u64 * (atoms + size_of::<u32>() as u64 + 1)
+        let list = self.list.capacity();
+        // A vector starts with 4 elements and doubles, and a table of the
+        // index starts with a capacity of 3 and about doubles.
+        let list_before = if list > 4 { list / 2 } else { 0 };
+        let index = self.index.capacity();
+        let index_before = if index > 3 { index / 2 } else { 0 };
+        (list + list_before) as u64 * size_of::<[Value; SET_ATOMS]>() as u64
+            + table_bytes::<([Value; SET_ATOMS], u32)>(index)
+            + table_bytes::<([Value; SET_ATOMS], u32)>(index_before)
     }
 
     fn find(&self, atoms: &[Value; SET_ATOMS]) -> Option<SetId> {
@@ -840,5 +849,53 @@ pub(crate) fn sign_extend(kind: Kind, width: u32) -> Kind {
             }
         }
         None => Kind::TopF,
+    }
+}
+
+#[cfg(test)]
+mod memory_tests {
+    use super::{SET_ATOMS, Sets, Value};
+    use crate::hash_bytes::assert_covers_every_size;
+    use crate::test_alloc;
+
+    /// A set of two constants of its own for each `n`.
+    fn atoms(n: u32) -> [Value; SET_ATOMS] {
+        [
+            Value::constant(n),
+            Value::constant(!n),
+            Value::BOT,
+            Value::BOT,
+        ]
+    }
+
+    #[test]
+    fn the_tables_of_the_index_are_covered_at_every_size() {
+        assert_covers_every_size(|at| (atoms(at as u32), at as u32));
+    }
+
+    #[test]
+    fn the_arena_is_charged_for_all_it_holds_while_it_grows() {
+        const SIZES: u32 = 14_337;
+        let mut charged = Vec::with_capacity(SIZES as usize);
+        let mut sets = Sets::default();
+        for n in 0..SIZES {
+            sets.intern(atoms(n));
+            charged.push(sets.bytes());
+        }
+        drop(sets);
+
+        test_alloc::start();
+        let mut sets = Sets::default();
+        let mut before = 0;
+        for (n, &bytes) in (0..).zip(&charged) {
+            // Mirrored before the set is made, so every allocation of its
+            // growth is compared with what the arena counts after it.
+            test_alloc::charge((bytes - before) as i64);
+            before = bytes;
+            sets.intern(atoms(n));
+        }
+        let report = test_alloc::stop();
+        assert_eq!(sets.len(), SIZES as usize);
+        assert!(report.worst_excess <= 0, "{report:?}");
     }
 }
