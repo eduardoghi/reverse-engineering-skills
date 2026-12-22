@@ -350,10 +350,11 @@ impl ClassIndex {
 
     /// Visits the field for the parent of each structure of `image` with the
     /// shape of a class that the index does not have. The index takes one
-    /// layout for the whole image and only names of printable ASCII, and
-    /// without relocations it looks only at aligned dwords. A candidate here
-    /// has either layout, any name and any alignment, and it is not
-    /// necessarily a class.
+    /// layout for the whole image and only names of printable ASCII, and it
+    /// looks only at the addresses relocated or, without relocations, at
+    /// aligned dwords. A candidate here has either layout, any name and any
+    /// address, since an image that loads at its own base runs without the
+    /// relocation of a class. It is not necessarily a class.
     pub(crate) fn visit_unseen(
         &self,
         image: &PeView<'_>,
@@ -386,37 +387,16 @@ impl ClassIndex {
             }
             Ok(())
         };
-        match self.source {
-            CandidateSource::Relocations => {
-                let Ok(Some(directory)) = image.directory(pe::IMAGE_DIRECTORY_ENTRY_BASERELOC)
-                else {
-                    return Ok(());
-                };
-                // Each word of the table can be an address, whose section is
-                // looked for by the table and by the read.
-                budget.work(2 * section_work * u64::from(directory.size / 2))?;
-                Relocations::scan_highlow(image, budget, |budget, rva| {
-                    let va = Va(image.image_base().0 + u64::from(rva.0));
-                    match read_u32_at(image, va, budget)? {
-                        Some(value) => consider(budget, va, value),
-                        None => Ok(()),
-                    }
-                })?;
+        budget.work(section_work * image.sections().len() as u64)?;
+        for_each_section_bytes(image, false, budget, |budget, first, bytes| {
+            budget.work(bytes.len() as u64)?;
+            for (at, raw) in bytes.array_windows::<4>().enumerate() {
+                crate::look();
+                let va = Va(first.0 + at as u64);
+                consider(budget, va, u32::from_le_bytes(*raw))?;
             }
-            CandidateSource::AlignedDwords => {
-                budget.work(section_work * image.sections().len() as u64)?;
-                for_each_section_bytes(image, false, budget, |budget, first, bytes| {
-                    budget.work(bytes.len() as u64)?;
-                    for (at, raw) in bytes.array_windows::<4>().enumerate() {
-                        crate::look();
-                        let va = Va(first.0 + at as u64);
-                        consider(budget, va, u32::from_le_bytes(*raw))?;
-                    }
-                    Ok(())
-                })?;
-            }
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     /// Whether the scan read every pointer that can mark a class. Damaged

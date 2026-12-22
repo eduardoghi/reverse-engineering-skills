@@ -126,6 +126,11 @@ impl Package {
         self.relocations.push(at - BASE);
     }
 
+    /// Takes the dword at `at` from the relocation table.
+    pub fn leave_unrelocated(&mut self, at: u32) {
+        self.relocations.retain(|&rva| rva != at - BASE);
+    }
+
     /// Replaces the dword at `at`.
     pub fn patch(&mut self, at: u32, value: u32) {
         put32(&mut self.text, (at - BASE - TEXT_RVA) as usize, value);

@@ -439,6 +439,19 @@ fn a_class_out_of_alignment_opens_the_lists_of_a_fixed_image() {
     }
 }
 
+/// The relocation table can be whole without the first cell of a class,
+/// which an image at its own base does not need.
+#[test]
+fn a_class_without_a_relocation_opens_the_lists() {
+    let mut app = Package::new("");
+    let base = class(&mut app, "TBase", 0);
+    let below = class(&mut app, "TBelow", base.cell);
+    assert_eq!(list_of(&app, base).0, OpenSet::CLOSED);
+    app.leave_unrelocated(below.cell);
+    let (open, names) = list_of(&app, base);
+    assert_eq!((open, names.len()), (UNSEEN, 1));
+}
+
 /// What lacks a part of a class is not taken for one.
 #[test]
 fn data_without_the_shape_of_a_class_opens_nothing() {
