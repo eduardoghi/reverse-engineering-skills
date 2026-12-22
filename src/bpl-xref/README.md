@@ -449,7 +449,8 @@ the RVA of the target, so the cache does not implement `CallEffects` itself. The
 reads it only through `EffectCache::analyse` and `EffectCache::audit`, and `effect_of` takes
 the flow with its call, all of which refuse a flow of another image before reading any call.
 Their flows (`FlowOptions::LOCATE`), the reading of their bodies and of their names and the
-bytes of the rows are charged to the session. A refusal is classed by how its quota counts. The
+bytes of the rows are charged to the session. Each export name at a target pays one unit per
+walk of them, whatever it says. A refusal is classed by how its quota counts. The
 work of the session and of the parent, the re-decode work and the memory of the parent only
 grow (cumulative), the quotas of one flow start again with the next (per operation) and the
 temporary, retained and live memory comes back when a construction ends or a flow leaves the
