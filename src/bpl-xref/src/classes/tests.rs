@@ -172,18 +172,15 @@ fn looking_for_classes_not_found_pays_for_its_searches() {
 }
 
 /// The discovery of the classes pays for each search that it makes. In an
-/// image with more sections every search takes more looks, and the charge
-/// grows by as many. The table of relocations is another matter, and what it
-/// pays and looks at by itself is left out.
+/// image with more sections every search costs more, and the charge grows by
+/// exactly that for each search. The table of relocations is another matter,
+/// and what it pays and looks at by itself is left out.
 #[test]
 fn the_discovery_of_the_classes_pays_for_its_searches() {
-    const COUNT: usize = 400;
+    const COUNT: u64 = 400;
     for fixed in [false, true] {
         for (name, found) in [("TShape", COUNT), ("\u{c9}", 0)] {
-            // The work paid beyond the looks, in images of 3 and 67 sections.
-            // The search of a table with either size takes as many looks as
-            // its bound.
-            let spare = [3, 67].map(|sections| {
+            let costs = [3u32, 67].map(|sections| {
                 let mut app = Package::new("");
                 app.more_sections = if fixed { sections - 1 } else { sections - 2 };
                 app.fixed = fixed;
@@ -210,19 +207,26 @@ fn the_discovery_of_the_classes_pays_for_its_searches() {
                 let (paid, looked, classes) =
                     counted(|budget| ClassIndex::discover(&view, budget).unwrap());
                 let classes = classes.classes();
-                assert_eq!(classes.len(), found);
+                assert_eq!(classes.len() as u64, found);
                 assert!(classes.iter().all(|class| class.interfaces().len() == 1));
                 // The structure, the field for the name, its length and the
                 // name.
-                let read = COUNT as u64 * (44 + 4 + 1 + 2);
+                let read = COUNT * (44 + 4 + 1 + 2);
                 let (paid, looked) = (paid - paid_by_table, looked - table);
                 assert!(looked + read <= paid, "{looked} looks for {paid}");
-                paid - looked
+                // The searches of the classes and of the candidates, besides
+                // the one for the section relocated or those of the scan,
+                // which also pays for the dword in each section.
+                let search = section_work(&view);
+                let scan = if fixed {
+                    u64::from(sections) * (search + 1)
+                } else {
+                    search
+                };
+                (paid, scan + (4 * COUNT + 11 * found) * search)
             });
-            // One search of each class left out would be much more than the
-            // few looks at the sections themselves.
-            assert!(spare[0] <= spare[1], "{spare:?}");
-            assert!(spare[1] - spare[0] < COUNT as u64, "{spare:?}");
+            let [few, many] = costs;
+            assert_eq!(many.0 - few.0, many.1 - few.1, "{fixed} {name}");
         }
     }
 }
@@ -388,6 +392,14 @@ fn the_heap_of_a_world_is_charged() {
         external = world.external().len();
     });
     assert_eq!(external, 100);
+    assert!(peak > 0 && peak <= paid, "{peak} bytes for {paid}");
+    // Without a parent out of the image nothing else pays for the classes.
+    let data = shape(1000, |n| n.checked_sub(1));
+    let view = parse(&data);
+    let set = ImageSet::build(&[&view], &mut Budget::default()).unwrap();
+    let (peak, paid) = heap(|budget| {
+        ClassWorld::build(&set, budget).unwrap();
+    });
     assert!(peak > 0 && peak <= paid, "{peak} bytes for {paid}");
 }
 

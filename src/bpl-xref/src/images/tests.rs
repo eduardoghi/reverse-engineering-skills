@@ -196,3 +196,28 @@ fn an_export_pays_for_each_search_that_finds_it() {
         assert!(paid - looked < search_work(MANY) - 1);
     }
 }
+
+/// The digest of a name costs its bytes, and so does the comparison with each
+/// entry that has it.
+#[test]
+fn an_export_pays_for_the_bytes_of_its_name() {
+    const REPEATED: u64 = 16;
+    let paid = |length: usize| {
+        let name = "n".repeat(length);
+        let mut lib = Package::new("lib.bpl");
+        let code = lib.method();
+        for _ in 0..REPEATED {
+            lib.export(&name, code);
+        }
+        let mut app = Package::new("app.bpl");
+        app.import("lib.bpl", &name);
+        let (app, lib) = (app.build(), lib.build());
+        let views = [&app, &lib].map(|data| parse(data));
+        let set = ImageSet::build(&views.each_ref(), &mut Budget::default()).unwrap();
+        let (_, import) = set.images()[0].imports().entries().next().unwrap();
+        let (paid, _, target) = counted(|budget| set.resolve_import(0, import, budget).unwrap());
+        assert!(target.is_ok());
+        paid
+    };
+    assert_eq!(paid(4000) - paid(1), 3999 * (1 + REPEATED));
+}
