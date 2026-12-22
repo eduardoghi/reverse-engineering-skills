@@ -409,10 +409,11 @@ open.
 A closed list still supposes one thing of the images, which holds for the whole tool and which the
 answers do not repeat. Every class has the shape of a VMT in one of the two layouts, with its bytes
 in the file. The shape is a first cell with the address of the VMT, a name and a field for the
-parent, each of these dwords whole in the headers or in one section. What has that shape but no
-known class as its parent opens nothing, since any large image has such data. A class that was not
-found but descends from a known one opens the list all the same, because the first one below the
-known class has it as its parent.
+parent, each of these dwords whole in the headers or in one section. So are the cell that the field
+for the parent leads to and each exported dword that has a VMT. What has that shape but no known
+class as its parent opens nothing, since any large image has such data. Under that condition a
+class that was not found but descends from a known one opens the list all the same, because the
+first one below the known class has it as its parent.
 
 ## Borland names and Delphi signatures
 
