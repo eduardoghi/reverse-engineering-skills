@@ -1659,10 +1659,11 @@ session before it runs and is bounded per analysis of a flow, both phases togeth
 searches, copies and rebuilds of the positions, proportional to their number, and
 recalibrated it), and the entry states, the positions and the
 sets by `96 * instructions + 4096` bytes, both reported as
-`CfgResource::Dataflow`. The sets count their tables with the buffers that their
-last growth left behind. They are compared with the ceiling when the entry state
-of a block changes, so the sets that one visit of a block makes may pass it
-before the flow stops. Each operation pays its weight, and each search, walk,
+`CfgResource::Dataflow`. Besides their current buffers the sets count the table
+that the last growth of their index left behind, which also covers the buffer
+that the last growth of their list left. They are compared with the ceiling when
+the entry state of a block changes, so the sets that one visit of a block makes
+may pass it before the flow stops. Each operation pays its weight, and each search, walk,
 copy or shift of the positions pays before it runs a bound on its work that the transfer computes in
 constant time, one unit per key or listed position, as does the copy of the entry state of a
 block. The ranks of the offsets among the keys, a table of one byte per offset that the keys
