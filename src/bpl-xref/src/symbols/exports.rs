@@ -49,14 +49,14 @@ pub enum ExportKind {
 /// a function. Resourcestrings and class VMTs live in CODE in Delphi packages
 /// and are exported with data names.
 pub fn classify_export_name(name: &[u8]) -> ExportKind {
-    if name.starts_with(b"@$xp$") {
+    // RTTI is `@$xp$...` and a VMT is `@Unit@TClass@`. The VMT of a generic
+    // class has its type arguments, with their `$`, inside the name, so both
+    // forms are tested before the `$` of a signature.
+    if name.starts_with(b"@$xp$") || (name.starts_with(b"@") && name.ends_with(b"@")) {
         return ExportKind::Data;
     }
     if name.contains(&b'$') {
         return ExportKind::Function;
-    }
-    if name.starts_with(b"@") && name.ends_with(b"@") {
-        return ExportKind::Data;
     }
     if let Some(rest) = name.strip_prefix(b"@")
         && let Some(separator) = rest.iter().position(|&byte| byte == b'@')

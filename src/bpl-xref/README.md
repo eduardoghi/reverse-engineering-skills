@@ -272,11 +272,15 @@ VMT targets are accepted only when `method_target` classifies them as
 file-backed code. Import slots, zero-fill, truncated regions and addresses
 outside executable code are not usable starts.
 
-Export names are classified as `Function`, `Data` or `Unknown`. Resourcestrings
-and class VMTs in CODE are kept in `exports()` with `Data` kind but are not
-promoted to function starts. Unknown names remain candidates with
-`EXPORT_UNKNOWN` evidence, and mangled `$` names stay functions even when they
-start with `@` or contain `_`.
+Export names are classified as `Function`, `Data` or `Unknown`. Resourcestrings,
+RTTI and class VMTs in CODE are kept in `exports()` with `Data` kind but are not
+promoted to function starts. A name of the form `@...@` is a VMT, that of a
+generic class too, such as `@Unit@%TList__1$i%@`, whose type arguments carry a
+`$` inside the name, and so is data. Unknown names remain candidates with
+`EXPORT_UNKNOWN` evidence, and any other mangled `$` name stays a function even
+when it starts with `@` or contains `_`. A resourcestring is recognized by the
+`_` of the component after the first `@`, so one of a unit with a dotted name,
+such as `@System@Sysconst@_SUnknown`, stays `Unknown`.
 
 Every start keeps an evidence mask. Exported and published-method starts are
 metadata evidence. VMT slots, including the negative TObject slots allowed by
