@@ -1010,7 +1010,8 @@ farther from the jump keeps out of reach, as in
 after the table. With relocations they are read only when they are relocated too,
 as the entries of another table that follows. The flow then takes the code that
 they reach for code of the function. It may give a wrong owner, and drop a true
-site inside the bytes that it decodes there.
+site inside the bytes that it decodes there. A `div`, `idiv` or `bound` between
+the comparison and the jump may trap on more values, and it is not read either.
 
 A mask caps the selector, but a test before it may leave some of its values
 out, and the table then has fewer than `2^k` entries. So the chain goes on
@@ -1023,20 +1024,29 @@ some values, and what they test may be a copy of this one. The value must be
 wider than the mask, which otherwise is a zero extension, and not come from
 `esp`, whose low bits are not free. Other paths into the mask do not matter,
 because it admits every value that they bring. A test that a caller makes before
-the call is not seen.
+a call or a jump to the entry is not seen. The other instructions that trap
+depending on a register, as a load of a segment register, `rdmsr` and `mov` to a
+control register, do not count as a test.
 
-These forms are refused even when the table does have every entry that the
-bound admits, because the chain does not tell them from the ones that have
-fewer. None of the 5,187 table jumps measured in 21 binaries and 17 public
-Delphi packages loses a right table to them:
+These are the known forms that are refused even when the table does have every
+entry that the bound admits, because the chain does not tell them from the ones
+that have fewer. None of the 5,187 table jumps measured in 21 binaries and 17
+public Delphi packages loses a right table to them:
 
 - a mask of a value read from memory, as in
-  `mov eax, [m]; and eax, 7; jmp [eax*4 + table]`, or returned by a call. A
-  compiler may write it for a `switch` on the low bits of a variable. The
-  program may have tested the value in memory, before it was stored there, or
+  `mov eax, [m]; and eax, 7; jmp [eax*4 + table]`, or returned by a call. It
+  includes a parameter passed on the stack, as in
+  `mov eax, [ebp+8]; and eax, 7; jmp [eax*4 + table]`, which is how a compiler
+  may write `switch (x & 7)` in a `cdecl` or `stdcall` function. The program may
+  have tested the value in memory, before it was stored there, or
   in a called function that does not return;
 - a mask below any branch or call, even one that has nothing to do with the
   value, as in `test edx, edx; je; and eax, 7`;
+- a mask that only a `jmp` reaches;
+- a mask below a `bound`, `div` or `idiv`, even one that has nothing to do with
+  the value;
+- a mask whose chain to the entry of the flow has more than `MAX_BOUND_CHAIN`
+  instructions, the jump included, as after a long prologue without a branch;
 - a mask below any other write to the value, as in `add eax, ecx; and eax, 3`
   and `xor eax, ecx; and eax, 7`;
 - a mask below a tighter test, when another way into the mask brings the values
