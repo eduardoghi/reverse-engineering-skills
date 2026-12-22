@@ -2,9 +2,10 @@
 //!
 //! The standard library does not promise this layout. It is the one of the
 //! `hashbrown` of the pinned toolchain, where `b` buckets of entries of `t`
-//! bytes take `t * b` rounded up to 16, then `b + 16` bytes. Each map that is
-//! charged through here has a counting allocator test of its entry at every
-//! size up to 14,337, which fails if a toolchain changes it.
+//! bytes, aligned to 16 at most, take `t * b` rounded up to 16, then `b + 16`
+//! bytes. The entries charged through here, or others of their size, have
+//! counting allocator tests at every size up to 14,337, which fail if a
+//! toolchain changes it.
 
 use std::mem::size_of;
 

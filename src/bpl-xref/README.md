@@ -522,10 +522,13 @@ site, and with `table` measures the rows of a package. `BPL_XREF_EFFECTS=abi` ma
   index and the map of the properties of the DFM JSON charge it before the table
   is made or grows, so the old table and the new one are both covered while both
   live, and charge apart the text and the lists that the entries own. The sets of
-  the dataflow count their table by it, as Local dataflow describes. Each of
-  these has a counting allocator test up to 14,337 entries. The layout is not one
-  that the standard library promises, so those tests are what a new toolchain has
-  to pass.
+  the dataflow count their table by it, as Local dataflow describes. Counting
+  allocator tests compare the bound with the real allocations at every size up
+  to 14,337 for the entries charged, or for others of the same size. The maps
+  that are made at once, those of the functions and of the JSON properties, are
+  tested at the sizes around each growth. The layout is not one that the
+  standard library promises, so those tests are what a new toolchain has to
+  pass.
 
 Sources for the mapping policy are Microsoft's format, the Corkami samples and
 the Wine implementation, with repository fixtures and real Delphi binaries as
@@ -1661,9 +1664,10 @@ recalibrated it), and the entry states, the positions and the
 sets by `96 * instructions + 4096` bytes, both reported as
 `CfgResource::Dataflow`. Besides their current buffers the sets count the table
 that the last growth of their index left behind, which also covers the buffer
-that the last growth of their list left. They are compared with the ceiling when
-the entry state of a block changes, so the sets that one visit of a block makes
-may pass it before the flow stops. Each operation pays its weight, and each search, walk,
+that the last growth of their list left. The sets are compared with the ceiling
+only when the entry state of a successor changes. Sets made where none changes
+are not compared, so a flow can end `exact` while holding more than its
+ceiling. Each operation pays its weight, and each search, walk,
 copy or shift of the positions pays before it runs a bound on its work that the transfer computes in
 constant time, one unit per key or listed position, as does the copy of the entry state of a
 block. The ranks of the offsets among the keys, a table of one byte per offset that the keys
