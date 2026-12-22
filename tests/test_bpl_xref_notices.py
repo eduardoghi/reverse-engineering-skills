@@ -58,6 +58,17 @@ class NoticeTests(unittest.TestCase):
             rendered = notices.render(offline=True)
         self.assertEqual(NOTICES.read_text(encoding="utf-8"), rendered, "run python src/bpl-xref/notices.py")
 
+    def test_rendering_offline_downloads_nothing(self):
+        missing = toolchain_is_missing()
+        if missing:
+            self.skipTest(missing)
+        with tempfile.TemporaryDirectory() as home, \
+                mock.patch.dict(os.environ, {"CARGO_HOME": home, "RUSTUP_AUTO_INSTALL": "0"}):
+            os.environ.pop("CARGO_NET_OFFLINE", None)
+            with self.assertRaises(subprocess.CalledProcessError):
+                notices.render(offline=True)
+            self.assertEqual(list(Path(home).glob("registry/cache/*/*.crate")), [])
+
     def test_every_locked_crate_and_the_unicode_data_have_a_notice(self):
         text = NOTICES.read_text(encoding="utf-8")
         lock = tomllib.loads((SOURCE / "Cargo.lock").read_text(encoding="utf-8"))["package"]

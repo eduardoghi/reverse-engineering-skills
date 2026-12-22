@@ -135,14 +135,16 @@ class RemapTests(unittest.TestCase):
         calls = []
 
         def rustc(command, **options):
+            text = "rustc 1.99.0\nbinary: rustc\ncommit-hash: 0123abcd\nhost: some-triple\n"
             if command[-1] == "sysroot":
-                return "/opt/a toolchain\n"
-            return "rustc 1.99.0\nbinary: rustc\ncommit-hash: 0123abcd\nhost: some-triple\n"
+                text = "/opt/a toolchain of Jos\u00e9\n"
+            # rustc writes UTF-8, and text mode alone would decode it as the locale says, cp1252 on Windows.
+            return text.encode().decode(options.get("encoding") or "cp1252")
 
         with mock.patch.object(build.subprocess, "run", side_effect=lambda command, **options: calls.append(options)), \
                 mock.patch.object(build.subprocess, "check_output", side_effect=rustc):
             build.build(SOURCE, Path("target"), offline=True)
-        library = Path("/opt/a toolchain") / "lib" / "rustlib" / "src" / "rust"
+        library = Path("/opt/a toolchain of Jos\u00e9") / "lib" / "rustlib" / "src" / "rust"
         flags = calls[-1]["env"]["CARGO_ENCODED_RUSTFLAGS"].split("\x1f")
         self.assertIn(f"--remap-path-prefix={library}=/rustc/0123abcd", flags)
         self.assertEqual(len(flags), 3)
