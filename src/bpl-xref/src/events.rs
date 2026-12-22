@@ -1155,14 +1155,17 @@ mod tests {
         let names: Vec<_> = (0..14_337).map(|at| format!("run{at}")).collect();
         let mut budget = unbounded();
         let mut set = HashSet::new();
-        test_alloc::start_following_budget();
         for name in &names {
-            insert_method_name(&mut set, name, &mut budget).unwrap();
-            insert_method_name(&mut set, name, &mut budget).unwrap();
+            // Each call is compared with what it alone charges, twice for the
+            // same name, the second of which keeps nothing.
+            for _ in 0..2 {
+                test_alloc::start_following_budget();
+                insert_method_name(&mut set, name, &mut budget).unwrap();
+                let report = test_alloc::stop();
+                assert!(report.worst_excess <= 0, "{name} {report:?}");
+            }
         }
-        let report = test_alloc::stop();
         assert_eq!(set.len(), names.len());
-        assert!(report.worst_excess <= 0, "{report:?}");
     }
 
     #[test]
