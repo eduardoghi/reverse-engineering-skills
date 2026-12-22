@@ -367,6 +367,13 @@ fn a_world_pays_for_each_of_its_images() {
         let (paid, _, classes) =
             counted(|budget| ClassWorld::build(&set, budget).unwrap().classes().len());
         assert_eq!((classes, paid), (0, (count + sections) as u64 + looking));
+        let (peak, paid) = heap(|budget| {
+            ClassWorld::build(&set, budget).unwrap();
+        });
+        assert!(
+            (peak > 0) == (count > 0) && peak <= paid,
+            "{peak} bytes for {paid}"
+        );
     }
 }
 

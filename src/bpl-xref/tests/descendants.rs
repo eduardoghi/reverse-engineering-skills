@@ -341,6 +341,32 @@ fn a_list_is_closed_only_when_no_module_can_add_to_it() {
     assert_eq!(opened(&|app, _| app.damaged_relocations = true), UNSEEN);
 }
 
+/// The export of a cell opens the list of a class of its own image.
+#[test]
+fn an_exported_cell_opens_no_list_of_another_image() {
+    let files = [("a.bpl", true), ("b.bpl", false)].map(|(name, exports)| {
+        let mut package = Package::new(name);
+        let classes = ["TFirst", "TSecond"].map(|name| class(&mut package, name, 0));
+        if exports {
+            package.align();
+            let cell = package.pointer(classes[1].vmt);
+            package.export("Cell", cell);
+        }
+        package.build()
+    });
+    for order in [[0, 1], [1, 0]] {
+        let files = order.map(|at: usize| files[at].clone());
+        let views = views(&files);
+        let set = set(&views);
+        let world = world(&set);
+        for (at, class) in world.classes().enumerate() {
+            let own = order[at / 2] == 0 && at % 2 == 1;
+            let expected = if own { EXPORTED } else { OpenSet::CLOSED };
+            assert_eq!(open(&world, class), expected);
+        }
+    }
+}
+
 /// A table that lost one export may have lost that of any class, though the
 /// others are good.
 #[test]
