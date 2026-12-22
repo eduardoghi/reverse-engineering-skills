@@ -463,6 +463,35 @@ fn a_stack_pointer_rebuilt_from_an_unknown_one_drops_the_positions_below() {
     assert!(low.leq_test(&high, &keys));
 }
 
+/// A state whose positions were all forgotten, by a transfer or for a handler, is in its
+/// form on every layout, so an equal entry joins it for the registers alone.
+#[test]
+fn a_forgotten_state_is_in_its_form() {
+    let mut random = 0x0f06_0771;
+    for keys in layouts() {
+        for _ in 0..200 {
+            let hyp = |random: &mut u64| HypothesisSet::from_bits((xorshift(random) >> 7) as u8);
+            let mut forgotten = positioned_on(&mut random, &keys);
+            let (locals, args) = (hyp(&mut random), hyp(&mut random));
+            forgotten.forget(&keys, locals, args);
+            for state in [forgotten, State::havoc(false, None, &keys)] {
+                let mut form = state.clone();
+                form.normalize(&keys);
+                assert_eq!(form, state, "{keys:?}");
+                let mut paid = 0;
+                let changed = domain::with_test_sets(|sets| {
+                    let mut arena = domain::Arena::Building(sets);
+                    form.join_paid(&state, &keys, &mut arena, &mut |units| {
+                        paid += units;
+                        Ok::<(), ()>(())
+                    })
+                });
+                assert_eq!((changed, paid), (Ok(false), GPRS as u64), "{keys:?}");
+            }
+        }
+    }
+}
+
 /// Joins in either order give the same state, the same value at every
 /// location and the same form, so the fixed points of two visit orders
 /// compare equal.

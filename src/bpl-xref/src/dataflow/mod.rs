@@ -1257,7 +1257,7 @@ pub(crate) fn audit_program(
                         .find(|(at, _)| *at == op)
                         .map(|&(_, ebp)| ebp.assuming(HypothesisSet::of(Hypothesis::EbpHandler)))
                 });
-                State::havoc(entry.needs_return(), ebp)
+                State::havoc(entry.needs_return(), ebp, keys)
             } else {
                 exit.clone()
             };

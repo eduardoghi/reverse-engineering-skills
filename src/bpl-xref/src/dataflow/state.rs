@@ -69,11 +69,11 @@ impl State {
         }
     }
 
-    /// The state that an exception handler receives from a block whose entry
-    /// has the reach mark `needs_return`. The RTL gives control with every
-    /// register undefined, the frame pointer included unless `ebp` gives it,
-    /// every position unknown and the escape on.
-    pub fn havoc(needs_return: bool, ebp: Option<Value>) -> State {
+    /// The state over `keys` that an exception handler receives from a block
+    /// whose entry has the reach mark `needs_return`. The RTL gives control
+    /// with every register undefined, the frame pointer included unless `ebp`
+    /// gives it, every position unknown and the escape on.
+    pub fn havoc(needs_return: bool, ebp: Option<Value>, keys: &Keys) -> State {
         let mut regs = [Value::top_f(HypothesisSet::EMPTY); GPRS];
         if let Some(ebp) = ebp {
             regs[usize::from(super::domain::EBP)] = ebp;
@@ -82,7 +82,7 @@ impl State {
             regs,
             slots: Slots::EMPTY,
             base: Base {
-                forgotten: true,
+                forgotten: has_args(keys),
                 ..Base::INITIAL
             },
             escaped: true,
@@ -240,7 +240,7 @@ impl State {
         }
         self.slots = Slots::EMPTY;
         self.base = Base {
-            forgotten: true,
+            forgotten: has_args(keys),
             locals: if has_locals(keys) {
                 low
             } else {
@@ -856,7 +856,9 @@ pub(crate) fn spend(_units: u64) {
 
 /// What a position that a state does not list holds. Locals hold `TopF`,
 /// incoming arguments their entry value until every position is forgotten,
-/// each with the hypotheses of its side. A side without keys has none.
+/// each with the hypotheses of its side. A side without keys has none, and
+/// `forgotten` is false without incoming arguments, so that the base of a state
+/// without listed positions is the one of its form ([`form_base`]).
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(crate) struct Base {
     forgotten: bool,
