@@ -621,7 +621,7 @@ fn doubt(data: &[u8]) -> Option<Cause> {
     match fingerprinter.fingerprint(&mut analysis, va(START)).unwrap() {
         Fingerprint::Digest(_) => None,
         Fingerprint::Partial(partial) => Some(partial.cause),
-        Fingerprint::NotAStart => panic!("no function at the start"),
+        other => panic!("no flow at the start, {other:?}"),
     }
 }
 
