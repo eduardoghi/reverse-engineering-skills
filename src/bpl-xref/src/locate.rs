@@ -834,18 +834,29 @@ impl<'a> Locator<'a> {
         self.claims_of(cache, budget, sites)
     }
 
+    /// The claim of a query from what the candidates of its address say.
+    fn decision<Q: ClaimQuery>(&self) -> impl Fn(&Planned, &Q) -> AddressClaim<Q::Site> + use<Q> {
+        let base = self.image.image_base().0;
+        let relocated = self.classes.relocation_state() != TableState::Absent;
+        move |planned, query| {
+            with_evidence(planned, base, relocated, |evidence| query.decide(evidence))
+        }
+    }
+
     fn claims_of<Q: ClaimQuery>(
         &self,
         cache: &mut FlowCache,
         budget: &mut CfgBudget<'_>,
         queries: &[Q],
     ) -> std::result::Result<Vec<AddressClaim<Q::Site>>, CfgError> {
-        let base = self.image.image_base().0;
-        let relocated = self.classes.relocation_state() != TableState::Absent;
-        let decide = move |planned: &Planned, query: &Q| {
-            with_evidence(planned, base, relocated, |evidence| query.decide(evidence))
-        };
-        self.answer_many(cache, budget, queries, Q::va, decide, refused_claim)
+        self.answer_many(
+            cache,
+            budget,
+            queries,
+            Q::va,
+            self.decision(),
+            refused_claim,
+        )
     }
 
     /// The claims of `queries` into `answers`, a buffer that the caller
@@ -859,17 +870,12 @@ impl<'a> Locator<'a> {
         queries: &[Q],
         answers: &mut Vec<AddressClaim<Q::Site>>,
     ) -> std::result::Result<(), CfgError> {
-        let base = self.image.image_base().0;
-        let relocated = self.classes.relocation_state() != TableState::Absent;
-        let decide = move |planned: &Planned, query: &Q| {
-            with_evidence(planned, base, relocated, |evidence| query.decide(evidence))
-        };
         self.answer_into(
             cache,
             budget,
             queries,
             Q::va,
-            decide,
+            self.decision(),
             refused_claim,
             answers,
         )
