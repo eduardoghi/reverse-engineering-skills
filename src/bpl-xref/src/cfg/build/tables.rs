@@ -818,10 +818,12 @@ impl Builder<'_, '_, '_> {
 
     /// Whether every value that the mask at `from` admits may reach it. The
     /// fallthrough chain above the mask, for at most `steps` kept
-    /// instructions, must lead to the birth of the masked value or to the
-    /// entry, where any value may arrive, with nothing on the way that may
-    /// exclude one. One such path is enough, since what another path brings to
-    /// the mask is among the values that it admits.
+    /// instructions, must lead to the entry of the flow, where a register
+    /// holds any value, with nothing on the way that may exclude one. A load
+    /// or a call on the way ends it, since the program may have tested the
+    /// value in memory or in the called function. One such path is enough,
+    /// since what another path brings to the mask is among the values that it
+    /// admits.
     fn fills_mask(
         &mut self,
         resolution: &Resolution,
@@ -834,7 +836,7 @@ impl Builder<'_, '_, '_> {
         for left in (0..=steps).rev() {
             let current_rva = resolution.keys[current];
             if current_rva == self.start_rva {
-                return Ok(value.cuts(4));
+                return Ok(value.is_cut(4));
             }
             if left == 0 {
                 break;
@@ -850,11 +852,10 @@ impl Builder<'_, '_, '_> {
             let Some(instruction) = self.redecode(decoder, previous_rva)? else {
                 break;
             };
-            match value.above(&instruction) {
-                Above::Kept => current = previous,
-                Above::Born => return Ok(true),
-                Above::Limited => break,
+            if !value.step_above(&instruction) {
+                break;
             }
+            current = previous;
         }
         Ok(false)
     }
@@ -1174,16 +1175,6 @@ struct Masked {
     bits: u32,
 }
 
-/// What an instruction before a mask does to the values that reach it.
-enum Above {
-    /// Every pattern of the bits that count still comes from some value.
-    Kept,
-    /// The value is born there, with any pattern in the bits that count.
-    Born,
-    /// It may leave some pattern out.
-    Limited,
-}
-
 impl Masked {
     fn new(register: Register, mask: u32) -> Self {
         Self {
@@ -1195,55 +1186,33 @@ impl Masked {
     /// Whether the mask cuts some bit of a value of `size` bytes in the
     /// register. A mask that keeps the whole value is a zero extension, and
     /// the width bounds it. The low bits of the stack pointer are not free.
-    fn cuts(&self, size: usize) -> bool {
+    fn is_cut(&self, size: usize) -> bool {
         self.register != Register::ESP && (self.bits as usize) < size * 8
     }
 
-    fn born(&self, size: usize) -> Above {
-        if self.cuts(size) {
-            Above::Born
-        } else {
-            Above::Limited
-        }
-    }
-
-    /// Steps back over `instruction`, which runs right before.
-    fn above(&mut self, instruction: &Instruction) -> Above {
-        match instruction.flow {
-            FlowControl::Next => {}
-            // The result of the call.
-            FlowControl::Call | FlowControl::IndirectCall if self.register == Register::EAX => {
-                return self.born(4);
-            }
-            _ => return Above::Limited,
-        }
-        // It traps when the value is out of the limits in memory.
-        if instruction.mnemonic == Mnemonic::Bound {
-            return Above::Limited;
+    /// Steps back over `instruction`, which runs right before. False when it
+    /// may leave out some pattern of the bits that count.
+    fn step_above(&mut self, instruction: &Instruction) -> bool {
+        // `bound` traps when the value is out of the limits in memory.
+        if instruction.flow != FlowControl::Next || instruction.mnemonic == Mnemonic::Bound {
+            return false;
         }
         if !instruction.access.write_gpr.contains(self.register) {
-            return Above::Kept;
+            return true;
         }
         let operands = instruction.operands();
-        let source = operands.get(1).map(|operand| operand.kind);
-        let destination = match operands.first().map(|operand| operand.kind) {
-            Some(OperandKind::Register(register))
-                if register.full_register32() == self.register && !is_high_byte(register) =>
-            {
-                register
-            }
-            _ => return Above::Limited,
-        };
-        match (instruction.mnemonic, source) {
-            (
-                Mnemonic::Mov | Mnemonic::Movzx | Mnemonic::Movsx,
-                Some(OperandKind::Memory(memory)),
-            ) => return self.born(memory.size.size().min(destination.size())),
-            _ if !destination.is_gpr32() => return Above::Limited,
+        let destination = operands.first().map(|operand| operand.kind);
+        if destination != Some(OperandKind::Register(self.register)) {
+            return false;
+        }
+        match (
+            instruction.mnemonic,
+            operands.get(1).map(|operand| operand.kind),
+        ) {
             (
                 Mnemonic::Mov | Mnemonic::Movzx | Mnemonic::Movsx,
                 Some(OperandKind::Register(source)),
-            ) if source.is_gpr() && !is_high_byte(source) && self.cuts(source.size()) => {
+            ) if source.is_gpr() && !is_high_byte(source) && self.is_cut(source.size()) => {
                 self.register = source.full_register32();
             }
             (Mnemonic::Lea, Some(OperandKind::Memory(memory)))
@@ -1256,9 +1225,9 @@ impl Masked {
             }
             (Mnemonic::Add | Mnemonic::Sub, Some(OperandKind::Immediate { .. }))
             | (Mnemonic::Inc | Mnemonic::Dec | Mnemonic::Neg | Mnemonic::Not, None) => {}
-            _ => return Above::Limited,
+            _ => return false,
         }
-        Above::Kept
+        true
     }
 }
 
@@ -1371,17 +1340,14 @@ fn index_load(memory: crate::x86::MemoryOperand, _low_byte: bool) -> Option<(Reg
 pub(crate) struct RunBound {
     /// Every selector value that reaches the jump is in `0..count`.
     pub count: u32,
-    /// Target of the bound check, 0 for a mask bound.
-    pub default_va: u32,
+    /// Target of the bound check, `None` for a mask. A mask is a bound only
+    /// where every value may reach it, which a run never shows.
+    pub default_va: Option<u32>,
     /// Address of the index table and of the displacement field that holds
     /// it.
     pub index: Option<(u32, u32)>,
     /// Position in the run of the comparison or the mask.
     pub chain: usize,
-    /// Position in the run of the comparison, or of the instruction where the
-    /// value that the mask cuts is born. `None` when the run does not hold
-    /// it, so a test that the run does not show may bound the value further.
-    pub origin: Option<usize>,
     /// Register that the comparison or the mask bounds, as written there.
     pub selector: Register,
 }
@@ -1496,15 +1462,9 @@ pub(crate) fn run_bound(run: &[Instruction]) -> Result<RunBound, UnresolvedReaso
                         }
                         break RunBound {
                             count: mask.saturating_add(1),
-                            default_va: 0,
+                            default_va: None,
                             index: None,
                             chain: previous,
-                            origin: run_birth(
-                                run,
-                                previous,
-                                Masked::new(needed, mask),
-                                remaining - 1,
-                            )?,
                             selector: needed,
                         };
                     }
@@ -1546,10 +1506,9 @@ pub(crate) fn run_bound(run: &[Instruction]) -> Result<RunBound, UnresolvedReaso
                     }
                     break RunBound {
                         count: count as u32,
-                        default_va: default_rva,
+                        default_va: Some(default_rva),
                         index: index_table,
                         chain: previous,
-                        origin: Some(previous),
                         selector: compared,
                     };
                 }
@@ -1569,25 +1528,6 @@ pub(crate) fn run_bound(run: &[Instruction]) -> Result<RunBound, UnresolvedReaso
         return Err(UnresolvedReason::JumpTableTooLarge);
     }
     Ok(bound)
-}
-
-/// `Builder::fills_mask` over a run, which shows no entry. Position where the
-/// value that the mask at `from` cuts is born, `None` when the run does not
-/// hold it within `steps` instructions.
-fn run_birth(
-    run: &[Instruction],
-    from: usize,
-    mut value: Masked,
-    steps: u32,
-) -> Result<Option<usize>, UnresolvedReason> {
-    for (position, instruction) in run[..from].iter().enumerate().rev().take(steps as usize) {
-        match value.above(instruction) {
-            Above::Kept => {}
-            Above::Born => return Ok(Some(position)),
-            Above::Limited => return Err(UnresolvedReason::JumpTableAmbiguousBound),
-        }
-    }
-    Ok(None)
 }
 
 /// `Builder::bound_evidence` over a run, from position `from` back.

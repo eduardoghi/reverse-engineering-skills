@@ -1008,29 +1008,30 @@ farther from the jump keeps out of reach.
 
 A mask caps the selector, but a test before it may leave some of its values
 out, and the table then has fewer than `2^k` entries. So the chain goes on
-above the `and`, within the same limit, up to the entry or to where the masked
-value is born, a load from memory or the result of a call in `eax`. On the way
-the value may be copied, extended, negated, inverted, shifted right by a
-constant, or added to a constant (`add`, `sub`, `inc`, `dec`, and `lea` of one
-register and a displacement), and no branch or other call may be crossed. It
-must be wider than the mask, which otherwise is a zero extension, and not come
-from `esp`, whose low bits are not free. Other paths into the mask do not
-matter, because it admits every value that they bring. A loaded or returned
-value counts as any value. So a test of that memory, or of a register that was
-stored there, is not seen, nor is the constant data that a load reads, and the
-call is taken to return.
+above the `and`, within the same limit, up to the entry of the flow, where a
+register is taken to hold any value. On the way the value may be copied,
+extended, negated, inverted, shifted right by a constant, or added to a constant
+(`add`, `sub`, `inc`, `dec`, and `lea` of one register and a displacement), and
+no branch or call may be crossed. It must be wider than the mask, which
+otherwise is a zero extension, and not come from `esp`, whose low bits are not
+free. Other paths into the mask do not matter, because it admits every value
+that they bring. A test that a caller makes before the call is not seen.
 
-Three forms whose table does have `2^k` entries are refused, because the chain
-does not tell them from the ones that have fewer:
+These forms are refused even when their table does have `2^k` entries, because
+the chain does not tell them from the ones that have fewer:
 
+- a mask of a value read from memory, as in
+  `mov eax, [m]; and eax, 7; jmp [eax*4 + table]`, or returned by a call. A
+  compiler may write it for a `switch` on the low bits of a variable. The
+  program may have tested the value in memory, before it was stored there, or
+  in a called function that does not return. None of the 5,187 table jumps
+  measured in 21 binaries and 17 public Delphi packages has this form;
 - a mask below a tighter test, when another way into the mask brings the values
   that the test leaves out, since only the instructions that fall into the mask
   are read;
-- a mask that keeps every bit that a right shift leaves, as in
-  `movzx eax, byte [m]; shr eax, 5; and eax, 7`, since the width of the loaded
-  value is then the bound;
-- a mask as wide as the loaded value, as in `mov al, [m]; and eax, 0xff`, for
-  the same reason.
+- a mask that keeps every bit that an extension or a right shift leaves, as in
+  `movzx eax, cl; shr eax, 5; and eax, 7`, since the width of the value is then
+  the bound.
 
 Signed or reversed conditions, other masks, a mask that some value may not
 reach and any other write to the selector make the site
@@ -1555,7 +1556,7 @@ answers depend on the set of addresses and the budget, not on their order.
 - Without a recovered flow, straight runs decoded from 1 to 0x40 bytes before the jump give the map only when the
   nearest run with a bound is not contradicted by another run that decodes the
   same comparison, and its tables pass the checks of a recognized table. A
-  mask is a bound there only in a run that shows where its value is born. The
+  mask gives no map there, since a run does not show the entry of a function. The
   map is labelled `evidence: unanchored`, and the arithmetic keeps the
   qualifier of the Python reference.
 - The arithmetic on the selector is read from the block of the comparison.

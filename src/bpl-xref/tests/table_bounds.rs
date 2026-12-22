@@ -137,68 +137,60 @@ fn in_a_flow_and_in_bytes(
 
 #[test]
 fn a_mask_gives_the_table_only_when_every_value_it_admits_may_reach_it() {
-    // What runs before `and eax, 7; jmp [eax*4 + TABLE]`, and whether the
-    // bytes alone show where the value is born. The entry of a flow does.
+    // What runs from the entry to `and eax, 7; jmp [eax*4 + TABLE]`. The bytes
+    // alone show no entry, so they never give the table of a mask.
     let free = [
-        ("", "", false),
-        ("mov eax, ecx", "8bc1", false),
-        ("mov eax, [ebx]", "8b03", true),
-        ("mov al, [ebx]", "8a03", true),
-        ("movzx eax, byte [ebx]", "0fb603", true),
-        ("movsx eax, word [ebx]", "0fbf03", true),
-        ("mov ecx, [ebx]; mov eax, ecx", "8b0b 8bc1", true),
-        ("mov ecx, [ebx]; movzx eax, cl", "8b0b 0fb6c1", true),
-        ("mov ecx, [ebx]; movsx eax, cx", "8b0b 0fbfc1", true),
-        ("mov eax, [ebx]; add eax, 5", "8b03 83c005", true),
-        ("mov eax, [ebx]; sub eax, 5", "8b03 83e805", true),
-        ("mov eax, [ebx]; inc eax", "8b03 40", true),
-        ("mov eax, [ebx]; dec eax", "8b03 48", true),
-        ("mov eax, [ebx]; neg eax", "8b03 f7d8", true),
-        ("mov eax, [ebx]; not eax", "8b03 f7d0", true),
-        ("mov ecx, [ebx]; lea eax, [ecx + 1]", "8b0b 8d4101", true),
-        ("mov eax, [ebx]; shr eax, 0x1c", "8b03 c1e81c", true),
-        ("mov eax, [ebx]; sar eax, 1", "8b03 d1f8", true),
-        ("movzx eax, byte [ebx]; shr eax, 4", "0fb603 c1e804", true),
-        ("mov eax, [ebx]; mov ecx, 1", "8b03 b901000000", true),
-        ("mov eax, [ebx]; cmp ecx, 1", "8b03 83f901", true),
+        ("", ""),
+        ("mov eax, ecx", "8bc1"),
+        ("mov ecx, edx; mov eax, ecx", "8bca 8bc1"),
+        ("movzx eax, cl", "0fb6c1"),
+        ("movsx eax, cx", "0fbfc1"),
+        ("add eax, 5", "83c005"),
+        ("sub eax, 5", "83e805"),
+        ("inc eax", "40"),
+        ("dec eax", "48"),
+        ("neg eax", "f7d8"),
+        ("not eax", "f7d0"),
+        ("lea eax, [ecx + 1]", "8d4101"),
+        ("shr eax, 0x1c", "c1e81c"),
+        ("sar eax, 1", "d1f8"),
+        ("movzx eax, cl; shr eax, 4", "0fb6c1 c1e804"),
+        ("mov ecx, 1", "b901000000"),
+        ("cmp ecx, 1", "83f901"),
+        ("mov ecx, [ebx]", "8b0b"),
     ];
-    for (text, before, shown) in free {
+    for (text, before) in free {
         assert_eq!(
             in_a_flow_and_in_bytes(8, |code| code.raw(before).raw(MASK).dispatch()),
-            (Some(8), shown.then_some(8)),
+            (Some(8), None),
             "{text}"
         );
     }
     let limited = [
         ("mov eax, 3", "b803000000"),
-        ("mov eax, [ebx]; xor eax, eax", "8b03 33c0"),
-        ("mov eax, [ebx]; pop eax", "8b03 58"),
-        ("mov eax, [ebx]; xchg eax, ecx", "8b03 91"),
-        ("mov eax, [ebx]; cdq; idiv ecx", "8b03 99 f7f9"),
-        ("mov eax, 0; mov ah, [ebx]", "b800000000 8a23"),
-        ("mov eax, [ebx]; movzx eax, ah", "8b03 0fb6c4"),
-        ("mov eax, [ebx]; mov al, cl", "8b03 8ac1"),
+        ("xor eax, eax", "33c0"),
+        ("pop eax", "58"),
+        ("xchg eax, ecx", "91"),
+        ("cdq; idiv ecx", "99 f7f9"),
+        ("mov ah, cl", "8ae1"),
+        ("movzx eax, ah", "0fb6c4"),
+        ("mov al, cl", "8ac1"),
         // The stack pointer is a multiple of four.
         ("mov eax, esp", "8bc4"),
         ("lea eax, [esp + 8]", "8d442408"),
-        ("mov eax, [ebx]; setb al", "8b03 0f92c0"),
+        ("setb al", "0f92c0"),
         // Steps after which some pattern of the low bits may be missing.
-        ("mov eax, [ebx]; and eax, 5", "8b03 83e005"),
-        ("mov eax, [ebx]; or eax, 1", "8b03 83c801"),
-        ("mov eax, [ebx]; add eax, eax", "8b03 03c0"),
-        ("mov eax, [ebx]; shl eax, 1", "8b03 d1e0"),
-        ("mov eax, [ebx]; lea eax, [eax + eax]", "8b03 8d0400"),
-        ("mov eax, [ebx]; cmovb eax, ecx", "8b03 0f42c1"),
+        ("and eax, 5", "83e005"),
+        ("or eax, 1", "83c801"),
+        ("add eax, eax", "03c0"),
+        ("shl eax, 1", "d1e0"),
+        ("lea eax, [eax + eax]", "8d0400"),
+        ("cmovb eax, ecx", "0f42c1"),
         // A test without a branch.
-        ("mov eax, [ebx]; bound eax, [ecx]", "8b03 6201"),
+        ("bound eax, [ecx]", "6201"),
         // Values without a bit above the ones that the mask keeps.
         ("shr eax, 0x1d", "c1e81d"),
-        ("mov eax, [ebx]; shr eax, 0x1d", "8b03 c1e81d"),
-        ("movzx eax, byte [ebx]; shr eax, 5", "0fb603 c1e805"),
-        (
-            "mov ecx, [ebx]; movzx eax, cl; shr eax, 5",
-            "8b0b 0fb6c1 c1e805",
-        ),
+        ("movzx eax, cl; shr eax, 5", "0fb6c1 c1e805"),
     ];
     for (text, before) in limited {
         assert_eq!(
@@ -211,78 +203,50 @@ fn a_mask_gives_the_table_only_when_every_value_it_admits_may_reach_it() {
 
 #[test]
 fn a_branch_above_a_mask_leaves_its_table_unknown() {
-    // mov eax, [ebx]; cmp eax, 5; ja END. Values 6 and 7 never reach the mask.
-    let tested = |code: &mut Code<'_>| code.raw("8b03 83f805").short(JA, END).raw(MASK).dispatch();
+    // cmp eax, 5; ja END. Values 6 and 7 never reach the mask.
+    let tested = |code: &mut Code<'_>| code.raw("83f805").short(JA, END).raw(MASK).dispatch();
     assert_eq!(in_a_flow_and_in_bytes(8, tested), (None, None));
-    // cmp eax, 5; ja END; mov eax, [ebx]. The test is of another value.
-    let loaded = |code: &mut Code<'_>| {
-        code.raw("83f805")
-            .short(JA, END)
-            .raw("8b03")
-            .raw(MASK)
-            .dispatch()
-    };
-    assert_eq!(in_a_flow_and_in_bytes(8, loaded), (Some(8), Some(8)));
-    // mov eax, [ebx]; jmp L; ret; L. The mask is reached by a jump only.
-    let reached = |code: &mut Code<'_>| {
-        code.raw("8b03")
-            .short(0xeb, START + 5)
-            .raw("c3")
-            .raw(MASK)
-            .dispatch()
-    };
+    // jmp L; ret; L. The mask is reached by a jump only.
+    let reached = |code: &mut Code<'_>| code.short(0xeb, START + 3).raw("c3").raw(MASK).dispatch();
     assert_eq!(in_a_flow_and_in_bytes(8, reached), (None, None));
 }
 
 #[test]
-fn a_call_returns_any_value_in_eax_only() {
-    let result = |code: &mut Code<'_>| code.near(0xe8, CALLEE).raw(MASK).dispatch();
-    assert_eq!(in_a_flow_and_in_bytes(8, result), (Some(8), Some(8)));
-    // mov ebx, [esi]; call CALLEE; mov eax, ebx
-    let kept = |code: &mut Code<'_>| {
-        code.raw("8b1e")
-            .near(0xe8, CALLEE)
-            .raw("8bc3")
-            .raw(MASK)
-            .dispatch()
-    };
-    assert_eq!(in_a_flow_and_in_bytes(8, kept), (None, None));
-}
-
-#[test]
-fn only_what_runs_into_a_mask_shows_the_birth_of_its_value() {
-    const SLOT: u32 = 0x4900;
-    // cmp edx, 1; je OTHER; cmp eax, 5; ja END; jmp MASK. Then the bytes of
-    // OTHER, right before the mask. Only 0..5 arrive by the jump to it.
-    let beside = |other: &[u8]| {
-        let (mut pe, site) = program(8, |code| {
-            code.raw("83fa01")
-                .short(0x74, START + 12)
-                .raw("83f805")
-                .short(JA, END)
-                .short(0xeb, START + 12 + other.len() as u32)
-                .bytes(other)
-                .raw(MASK)
-                .dispatch()
-        });
-        pe.import = Some(("@System@@RaiseExcept$qqrv".to_owned(), SLOT));
-        pe.export("Dispatch", START);
-        values(&pe.build(), site)
-    };
-    // mov eax, [ebx]
-    assert_eq!(beside(&[0x8b, 0x03]), Some(8));
-    // mov eax, [ebx], and then bytes that are no instruction
-    assert_eq!(beside(&[0x8b, 0x03, 0x0f, 0x04]), None);
-    // call [RaiseExcept], which does not return
-    let mut raise = vec![0xff, 0x15];
-    raise.extend_from_slice(&(va(SLOT).0 as u32).to_le_bytes());
-    assert_eq!(beside(&raise), None);
+fn a_loaded_or_returned_value_may_have_been_tested_out_of_sight() {
+    // What tests a value, and what brings it to eax right above the mask.
+    let hidden: [(&str, &str, &str); 9] = [
+        ("cmp dword [ebx], 5; mov eax, [ebx]", "833b05", "8b03"),
+        ("cmp ecx, 5; mov eax, [ebx]", "83f905", "8b03"),
+        (
+            "cmp eax, 5; mov [esp-4], eax; mov eax, [esp-4]",
+            "83f805",
+            "894424fc 8b4424fc",
+        ),
+        ("cmp byte [ebx], 5; mov al, [ebx]", "803b05", "8a03"),
+        ("cmp byte [ebx], 5; movzx eax, [ebx]", "803b05", "0fb603"),
+        ("cmp word [ebx], 5; movsx eax, [ebx]", "66833b05", "0fbf03"),
+        ("cmp eax, 5; call edx", "83f805", "ffd2"),
+        ("mov eax, [ebx]", "", "8b03"),
+        ("mov ecx, [ebx]; mov eax, ecx", "", "8b0b 8bc1"),
+    ];
+    for (text, test, birth) in hidden {
+        let write = |code: &mut Code<'_>| {
+            if !test.is_empty() {
+                code.raw(test).short(JA, END);
+            }
+            code.raw(birth).raw(MASK).dispatch()
+        };
+        assert_eq!(in_a_flow_and_in_bytes(8, write), (None, None), "{text}");
+    }
+    // A call may test the value and not return, or give back the same eax.
+    let called = |code: &mut Code<'_>| code.near(0xe8, CALLEE).raw(MASK).dispatch();
+    assert_eq!(in_a_flow_and_in_bytes(8, called), (None, None));
 }
 
 #[test]
 fn another_way_into_a_mask_adds_no_value() {
-    // mov eax, [ebx]; and eax, 7; jmp, with one case that jumps to the mask.
-    let (mut pe, site) = program(8, |code| code.raw("8b03").raw(MASK).dispatch());
+    // mov eax, ecx; and eax, 7; jmp, with one case that jumps to the mask.
+    let (mut pe, site) = program(8, |code| code.raw("8bc1").raw(MASK).dispatch());
     pe.export("Dispatch", START);
     let mut case = Code {
         pe: &mut pe,
@@ -294,28 +258,22 @@ fn another_way_into_a_mask_adds_no_value() {
 
 #[test]
 fn a_mask_that_keeps_the_whole_value_gives_no_table() {
-    // mov al, [ebx]; and eax, 0xff
-    let extended = |code: &mut Code<'_>| code.raw("8a03 25ff000000").dispatch();
+    // movzx eax, cl; and eax, 0xff
+    let extended = |code: &mut Code<'_>| code.raw("0fb6c1 25ff000000").dispatch();
     assert_eq!(in_a_flow_and_in_bytes(256, extended), (None, None));
-    // mov eax, [ebx]; and eax, 0xff
-    let cut = |code: &mut Code<'_>| code.raw("8b03 25ff000000").dispatch();
-    assert_eq!(in_a_flow_and_in_bytes(256, cut), (Some(256), Some(256)));
+    // mov eax, ecx; and eax, 0xff
+    let cut = |code: &mut Code<'_>| code.raw("8bc1 25ff000000").dispatch();
+    assert_eq!(in_a_flow_and_in_bytes(256, cut), (Some(256), None));
 }
 
 #[test]
-fn the_birth_of_a_masked_value_is_within_the_chain_limit() {
-    // The load, the mask and the jump are instructions of the chain, and the
-    // entry of the flow is not.
-    let nops = |count: u32| "90".repeat(count as usize);
-    let loaded = |count: u32| {
-        in_a_flow_and_in_bytes(8, |code| {
-            code.raw("8b03").raw(&nops(count)).raw(MASK).dispatch()
-        })
+fn the_entry_above_a_mask_is_within_the_chain_limit() {
+    // The mask and the jump are instructions of the chain, and the entry of
+    // the flow is not.
+    let entered = |count: u32| {
+        let nops = "90".repeat(count as usize);
+        in_a_flow_and_in_bytes(8, |code| code.raw(&nops).raw(MASK).dispatch())
     };
-    assert_eq!(loaded(MAX_BOUND_CHAIN - 3), (Some(8), Some(8)));
-    assert_eq!(loaded(MAX_BOUND_CHAIN - 2), (None, None));
-    let entered =
-        |count: u32| in_a_flow_and_in_bytes(8, |code| code.raw(&nops(count)).raw(MASK).dispatch());
     assert_eq!(entered(MAX_BOUND_CHAIN - 2), (Some(8), None));
     assert_eq!(entered(MAX_BOUND_CHAIN - 1), (None, None));
 }
@@ -345,10 +303,10 @@ fn flow_work(data: &[u8]) -> u64 {
 
 #[test]
 fn every_step_above_a_mask_is_charged() {
-    // mov eax, [ebx], `steps` times nop, and what bounds eax.
+    // `steps` times nop, and what bounds eax.
     let work = |steps: usize, bound: &dyn Fn(&mut Code<'_>)| {
         let (mut pe, _) = program(8, |code| {
-            bound(code.raw("8b03").raw(&"90".repeat(steps)));
+            bound(code.raw(&"90".repeat(steps)));
             code.dispatch()
         });
         pe.export("Dispatch", START);
@@ -365,16 +323,6 @@ fn every_step_above_a_mask_is_charged() {
     let above = |bound: &dyn Fn(&mut Code<'_>)| work(steps, bound) - work(0, bound);
     // One decode charges at least 40.
     assert!(above(&mask) >= above(&test) + 40 * steps as u64);
-}
-
-#[test]
-fn only_bytes_from_before_a_load_contradict_it() {
-    // mov eax, [esp + 0x24], which ends with the bytes of `and al, 0x24`.
-    let load = |code: &mut Code<'_>| code.raw("8b442424").raw(MASK).dispatch();
-    assert_eq!(in_a_flow_and_in_bytes(8, load), (Some(8), Some(8)));
-    // mov eax, 0x2424448b, which ends with the same load.
-    let constant = |code: &mut Code<'_>| code.raw("b88b442424").raw(MASK).dispatch();
-    assert_eq!(in_a_flow_and_in_bytes(8, constant), (None, None));
 }
 
 #[test]
@@ -508,11 +456,18 @@ fn lists(data: &[u8], site: u32, target: u32) -> bool {
 #[test]
 fn a_mask_below_a_tighter_test_hides_no_branch_after_the_table() {
     // cmp eax, 5; ja END; and eax, 7
-    let (data, site, branch, target) = code_after_a_table(|code| {
+    let in_register = |code: &mut Code<'_>| {
         code.raw("83f805").short(JA, END).raw(MASK);
-    });
-    assert_eq!(values(&data, site), None);
-    assert!(lists(&data, branch, target));
+    };
+    // cmp dword [ebx], 5; ja END; mov eax, [ebx]; and eax, 7
+    let in_memory = |code: &mut Code<'_>| {
+        code.raw("833b05").short(JA, END).raw("8b03").raw(MASK);
+    };
+    for bound in [&in_register as &dyn Fn(&mut Code<'_>), &in_memory] {
+        let (data, site, branch, target) = code_after_a_table(bound);
+        assert_eq!(values(&data, site), None);
+        assert!(lists(&data, branch, target));
+    }
 }
 
 #[test]
