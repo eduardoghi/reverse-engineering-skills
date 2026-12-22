@@ -164,3 +164,23 @@ fn the_width_of_a_narrow_register_gives_no_table() {
         ("cmp al, 254; movzx eax, al", &["3cfe", "0fb6c0"], Some(255)),
     ]);
 }
+
+#[test]
+fn the_high_byte_of_a_compared_register_gives_no_table() {
+    check_extensions(&[
+        // The high byte of a value up to 5 is zero.
+        ("cmp eax, 5; movzx eax, ah", &["83f805", "0fb6c4"], None),
+        ("cmp ah, 5; movzx eax, ah", &["80fc05", "0fb6c4"], Some(6)),
+        // movzx eax, byte [eax + 0x4012f0]
+        (
+            "cmp eax, 5; index; movzx eax, al",
+            &["83f805", "0fb680f0124000 0fb6c0"],
+            Some(6),
+        ),
+        (
+            "cmp eax, 5; index; movzx eax, ah",
+            &["83f805", "0fb680f0124000 0fb6c4"],
+            None,
+        ),
+    ]);
+}

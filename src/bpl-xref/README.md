@@ -996,10 +996,11 @@ replaced by one byte read from an index table (`movzx r32, byte [r + disp32]`, o
 comparison of a narrow register is accepted only when the jump uses its zero
 extension. The width of a narrow register is no bound. So a comparison of the
 32-bit register is accepted before the extension of its low part only when
-every value that it admits fits that part, and a comparison of a narrow
-register with its largest value, which excludes none, is refused. Adjustments
-before the comparison do not matter, because the unsigned comparison tests the
-adjusted value. Signed or reversed conditions,
+every value that it admits fits that part, never before the extension of `ah`
+and the like, and a comparison of a narrow register with its largest value,
+which excludes none, is refused. Adjustments before the comparison do not
+matter, because the unsigned comparison tests the adjusted value. Signed or
+reversed conditions,
 other masks and any other write to the selector make the site
 `JumpTableAmbiguousBound` when the chain holds evidence of a bound for the
 selector, which is a conditional branch, a `cmp` or `test` of the selector or

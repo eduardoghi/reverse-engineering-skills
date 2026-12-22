@@ -720,7 +720,7 @@ impl Builder<'_, '_, '_> {
                             table,
                             low_byte,
                         } => {
-                            if index_table.is_some() {
+                            if index_table.is_some() || narrow.is_some_and(is_high_byte) {
                                 return self.stopped(
                                     true, resolution, previous, needed, remaining, decoder,
                                 );
@@ -1091,17 +1091,25 @@ fn mask_to_width(value: u32, register: Register) -> u32 {
 /// Whether the zero extension that reads the selector from `narrow` keeps it
 /// from taking each of the `count` values that the comparison of `compared`
 /// admits, or is what limits it. The extension keeps the values of a 32-bit
-/// register only while they fit the low part that it reads, and a comparison
-/// of `narrow` itself with its largest value excludes none.
+/// register only while they fit the low part that it reads, and never when it
+/// reads a high byte. A comparison of `narrow` itself with its largest value
+/// excludes none.
 fn width_bounds(count: u64, compared: Register, narrow: Option<Register>) -> bool {
     narrow.is_some_and(|narrow| {
         let values = 1u64 << (narrow.size() * 8);
         if compared == narrow {
             count == values
         } else {
-            count > values
+            count > values || is_high_byte(narrow)
         }
     })
+}
+
+fn is_high_byte(register: Register) -> bool {
+    matches!(
+        register,
+        Register::AH | Register::CH | Register::DH | Register::BH
+    )
 }
 
 enum Transfer {
@@ -1313,7 +1321,7 @@ pub(crate) fn run_bound(run: &[Instruction]) -> Result<RunBound, UnresolvedReaso
                         table,
                         low_byte,
                     } => {
-                        if index_table.is_some() {
+                        if index_table.is_some() || narrow.is_some_and(is_high_byte) {
                             return Err(stopped(true, needed));
                         }
                         index_table = Some((table, current_va.saturating_sub(4)));
