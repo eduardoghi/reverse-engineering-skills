@@ -448,6 +448,8 @@ impl Builder<'_, '_, '_> {
 
     /// Instructions that some kept instruction, structure or the entry
     /// reaches by a transfer, sorted. A bound chain must not contain them.
+    /// They include the targets of the jumps and calls that leave for another
+    /// function, when they lie between the instructions of the flow.
     fn incoming(
         &mut self,
         resolution: &Resolution,
@@ -459,13 +461,17 @@ impl Builder<'_, '_, '_> {
             push_accounted(&mut targets, target, builder.budget, &mut bytes)
         };
         let mut result = push(self, self.start_rva);
+        let within = self.start_rva..=resolution.keys.last().copied().unwrap_or(0);
         for index in 0..resolution.keys.len() {
             if result.is_err() {
                 break;
             }
-            if resolution.kept[index]
-                && let Some(target) = resolution.records[index].followed_branch()
-            {
+            if !resolution.kept[index] {
+                continue;
+            }
+            let record = &resolution.records[index];
+            let left_for = || record.left_for().filter(|target| within.contains(target));
+            if let Some(target) = record.followed_branch().or_else(left_for) {
                 result = push(self, target);
             }
         }

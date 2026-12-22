@@ -11,6 +11,8 @@
 use bpl_xref::analysis::Analysis;
 use bpl_xref::case::{CaseOutcome, case_maps};
 use bpl_xref::cfg::UnresolvedReason;
+use bpl_xref::claim::Weakness;
+use bpl_xref::fingerprint::{Cause, Fingerprint, Fingerprinter};
 use bpl_xref::{Budget, PeView, Va};
 
 #[path = "support/locate_images.rs"]
@@ -19,6 +21,7 @@ use locate_images::*;
 
 const START: u32 = 0x1180;
 const END: u32 = 0x11d0;
+const CALLEE: u32 = 0x11e0;
 const BODIES: u32 = 0x1200;
 const TABLE: u32 = 0x1300;
 /// `ja rel8`.
@@ -58,6 +61,12 @@ impl Code<'_> {
         self.bytes(&[opcode, i8::try_from(delta).unwrap() as u8])
     }
 
+    /// `call rel32` or `jmp rel32`.
+    fn near(&mut self, opcode: u8, target: u32) -> &mut Self {
+        let delta = target.wrapping_sub(self.at + 5).to_le_bytes();
+        self.bytes(&[opcode]).bytes(&delta)
+    }
+
     /// `jmp [eax*4 + TABLE]`. Returns its address.
     fn dispatch(&mut self) -> u32 {
         let site = self.at;
@@ -81,6 +90,7 @@ fn program(entries: u32, write: impl FnOnce(&mut Code<'_>) -> u32) -> (Pe, u32) 
     }
     pe.code(BODIES, &[0xc3; 8]);
     pe.code(END, &[0xc3]);
+    pe.code(CALLEE, &[0x55, 0x8b, 0xec, 0x5d, 0xc3]);
     (pe, site)
 }
 
@@ -183,4 +193,69 @@ fn the_high_byte_of_a_compared_register_gives_no_table() {
             None,
         ),
     ]);
+}
+
+/// An exported function that bounds its selector and jumps through a table,
+/// or runs `other` when a parameter is zero. `other` receives the address of
+/// the jump. Returns the image and the jump.
+fn chain_beside(other: impl Fn(&mut Code<'_>, u32)) -> (Pe, u32) {
+    let bounded = START + 0x10;
+    let jump = bounded + 7;
+    let (mut pe, site) = program(3, |code| {
+        // test edx, edx; jne bounded
+        code.raw("85d2").short(0x75, bounded);
+        other(code, jump);
+        // At bounded, mov eax, [ebx]; cmp eax, 2; ja END
+        code.at = bounded;
+        code.raw("8b03 83f802").short(JA, END).dispatch()
+    });
+    assert_eq!(site, jump);
+    pe.export("Dispatch", START);
+    (pe, site)
+}
+
+/// Why the function at `START` is not known whole, `None` when it is.
+fn doubt(data: &[u8]) -> Option<Cause> {
+    let mut budget = Budget::default();
+    let view = PeView::parse(data, &mut budget).unwrap();
+    let mut analysis = Analysis::new(&view, &mut budget);
+    let mut fingerprinter = Fingerprinter::new(0);
+    match fingerprinter.fingerprint(&mut analysis, va(START)).unwrap() {
+        Fingerprint::Digest(_) => None,
+        Fingerprint::Partial(partial) => Some(partial.cause),
+        Fingerprint::NotAStart => panic!("no function at the start"),
+    }
+}
+
+#[test]
+fn a_transfer_to_another_function_inside_the_chain_leaves_no_bound() {
+    // The name of a function, which a jump to its start leaves for.
+    const INNER: &str = "@Unit@Inner$qqrv";
+    let open = Some(Cause::Flow(Weakness::OpenPath {
+        edge: Some(UnresolvedReason::JumpTableAmbiguousBound),
+    }));
+    // call jump; ret
+    let (pe, site) = chain_beside(|code, jump| {
+        code.near(0xe8, jump).raw("c3");
+    });
+    let data = pe.build();
+    assert_eq!((values(&data, site), doubt(&data)), (None, open));
+    // jmp jump, where another function starts
+    let (mut pe, site) = chain_beside(|code, jump| {
+        code.short(0xeb, jump);
+    });
+    pe.export(INNER, site);
+    assert_eq!(doubt(&pe.build()), open);
+    // Only the bounded path reaches that function.
+    let (mut pe, site) = chain_beside(|code, _| {
+        code.raw("c3");
+    });
+    pe.export(INNER, site);
+    assert_eq!(doubt(&pe.build()), None);
+    // call CALLEE; ret
+    let (pe, site) = chain_beside(|code, _| {
+        code.near(0xe8, CALLEE).raw("c3");
+    });
+    let data = pe.build();
+    assert_eq!((values(&data, site), doubt(&data)), (Some(3), None));
 }

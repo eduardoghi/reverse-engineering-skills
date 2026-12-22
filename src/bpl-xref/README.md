@@ -983,7 +983,10 @@ A site is `jmp dword ptr [index*4 + disp32]` without a base register, with an
 index other than `esp`. Its bound must dominate it on a linear chain of at most
 `MAX_BOUND_CHAIN` kept instructions linked by fallthrough, the jump included.
 No instruction of the chain after the comparison may be the target of a kept
-branch, of a structure, or the entry. The accepted bounds are these:
+branch, of a structure, or the entry, nor of a direct jump or call that leaves
+for another function. Two ways in are not seen, an address that a `ret` takes
+from the stack and a jump of another function into the middle of the chain. The
+accepted bounds are these:
 
 - `cmp selector, imm` followed by `ja` (count `imm + 1`) or `jae` (count `imm`),
   with no flag write between them and the fallthrough leading to the jump;
