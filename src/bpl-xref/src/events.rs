@@ -1058,7 +1058,7 @@ fn budgeted_line(
 }
 
 #[cfg(test)]
-#[allow(clippy::duplicate_mod, dead_code)]
+#[allow(clippy::duplicate_mod)]
 #[path = "../tests/support/table_images.rs"]
 mod table_images;
 
