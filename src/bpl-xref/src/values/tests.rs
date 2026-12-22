@@ -990,6 +990,7 @@ fn each_answer_pays_its_presentation_before_it_is_formed() {
     }
     assert_eq!(proven, 6, "{answers:?}");
     assert_eq!(session.stats.answer_work, expected, "{answers:?}");
+    let full = session.stats;
     let find = |location, point| {
         answers[queries
             .iter()
@@ -1032,6 +1033,26 @@ fn each_answer_pays_its_presentation_before_it_is_formed() {
         }
     }
     assert!(enough < total, "the proof is not paid after the answers");
+    // Whatever is left when the answers are refused, the proof takes none of it.
+    let analysis = full.analysis_work - (total - enough);
+    for limit in enough - full.answer_work..enough {
+        let mut parent = Budget::default();
+        let mut cfg = CfgBudget::new(&mut parent, within(limit));
+        let mut session = ValueSession::new();
+        answer_function(
+            &mut session,
+            &tables(&indexed),
+            &mut FlowCache::new(),
+            &mut cfg,
+            &queries,
+            &mut Buffers::default(),
+            &mut Vec::new(),
+            false,
+        )
+        .unwrap();
+        assert_eq!(session.stats.refused_answers, 1, "{limit}");
+        assert_eq!(session.stats.analysis_work, analysis, "{limit}");
+    }
     let mut cache = FlowCache::new();
     let limits = within(lacking);
     let mut cfg = CfgBudget::new(&mut parent, limits);
