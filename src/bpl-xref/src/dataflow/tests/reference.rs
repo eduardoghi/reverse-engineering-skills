@@ -198,6 +198,7 @@ fn read(state: &State, src: Src, site: u32, cx: &Cx<'_>) -> Value {
         }
         Src::Imm(value) => Value::constant(value),
         Src::Load(mem) => load(state, mem, site, cx),
+        Src::Unknown => Value::top_f(HypothesisSet::EMPTY),
     }
 }
 

@@ -1612,9 +1612,11 @@ first fixed point without them and then solved with them, when there are
 any. A store through a frame address replaces the position it covers or
 makes the positions it may reach unknown. A `bts`, `btr` or `btc` on the stack
 with its bit offset in a register may reach any of them, since the offset is
-signed and moves the access above or below the address. A frame address
-stored where no position follows it, given to a callee or left in arguments
-that the positions do not cover makes the frame escape. A callee receives the
+signed and moves the access above or below the address. A `push` of a segment
+register into 32 bits gives any value, since the processor may leave the high
+half of the slot as it was. A frame address stored where no position follows
+it, given to a callee or left in arguments that the positions do not cover
+makes the frame escape. A callee receives the
 arguments it removes, and one that removes none or an unknown amount, whose
 arguments the convention does not bound, receives every position above ESP.
 The bound `[ESP, ESP+n)` of one that removes `n > 0` bytes holds under the

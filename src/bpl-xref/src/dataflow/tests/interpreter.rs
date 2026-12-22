@@ -178,7 +178,7 @@ fn bit_offset(bytes: &[u8]) -> Option<u8> {
 fn instruction(random: &mut Random) -> Vec<u8> {
     let (d, s) = (random.reg(), random.reg());
     let disp = (4 * random.below(8) as i32 - 16) as i8;
-    let mut bytes = match random.below(50) {
+    let mut bytes = match random.below(51) {
         0 => {
             let mut bytes = vec![0xb8 + d];
             bytes.extend_from_slice(&random.imm32().to_le_bytes());
@@ -300,6 +300,18 @@ fn instruction(random: &mut Random) -> Vec<u8> {
             let opcode = [0xa3, 0xab, 0xb3, 0xbb][random.below(4) as usize];
             [size, &[0x0f, opcode], &memory(d, s, disp)].concat()
         }
+        // push and pop of a segment register.
+        50 => [
+            vec![0x06],
+            vec![0x0e],
+            vec![0x16],
+            vec![0x1e],
+            vec![0x0f, 0xa0],
+            vec![0x0f, 0xa8],
+            vec![0x07],
+            vec![0x0f, 0xa1],
+        ][random.below(8) as usize]
+            .clone(),
         _ => vec![0xc1, 0xc0 | d, random.below(32) as u8],
     };
     // The idioms on one register.
@@ -720,6 +732,13 @@ impl Machine {
         }
     }
 
+    fn segment(instruction: &Instruction) -> bool {
+        matches!(
+            instruction.operands()[0].kind,
+            OperandKind::Register(register) if register.is_segment_register()
+        )
+    }
+
     fn push(&mut self, value: u32, frame: bool) {
         let esp = self.regs[usize::from(ESP)].wrapping_sub(4);
         self.regs[usize::from(ESP)] = esp;
@@ -831,6 +850,16 @@ impl Machine {
                 let value = self.address(instruction);
                 let frame = self.address_frame(instruction);
                 self.set(Self::dst(instruction), value, frame);
+            }
+            // The slot keeps its high half.
+            M::Push if Self::segment(instruction) => {
+                let esp = self.regs[usize::from(ESP)].wrapping_sub(4);
+                self.regs[usize::from(ESP)] = esp;
+                let in_frame = self.frame[usize::from(ESP)];
+                self.write(esp, 2, random.next() as u32 & 0xffff, false, in_frame);
+            }
+            M::Pop if Self::segment(instruction) => {
+                self.pop(random);
             }
             M::Push => {
                 let (value, frame) = self.operand(instruction, 0, random);

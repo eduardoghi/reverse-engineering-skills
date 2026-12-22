@@ -1775,3 +1775,51 @@ fn a_bit_instruction_with_its_offset_in_a_register_writes_away_from_its_address(
         assert_eq!(after_bit(32, &bytes), known, "{bytes:02x?}");
     }
 }
+
+/// ECX and EDX after `bytes`, which run where the dword below ESP holds an
+/// address of the frame, also in ECX, and EDX is zero.
+fn over_an_address(bytes: &[u8]) -> [Value; 2] {
+    let mut pe = Pe::new();
+    pe.export("@Unit@Pushes$qqrv", 0x1100);
+    let code = [
+        // xor edx, edx; lea eax, [esp]; push eax; pop ecx
+        &[0x31, 0xd2, 0x8d, 0x04, 0x24, 0x50, 0x59][..],
+        bytes,
+        &[0xc3],
+    ]
+    .concat();
+    pe.code(0x1100, &code);
+    let end = Point::Before(va(0x1100 + code.len() as u32 - 1));
+    let answers = full(&pe.build(), &[reg(0x1100, end, ECX), reg(0x1100, end, EDX)]);
+    [value(&answers[0]), value(&answers[1])]
+}
+
+/// `push` of the six segment registers.
+const PUSH_SEGMENT: [&[u8]; 6] = [
+    &[0x06],
+    &[0x0e],
+    &[0x16],
+    &[0x1e],
+    &[0x0f, 0xa0],
+    &[0x0f, 0xa8],
+];
+
+/// A `push` of a segment register writes the low word of its slot, so the
+/// dword it leaves there may still be the address that the slot held.
+#[test]
+fn a_push_of_a_segment_register_keeps_the_high_half_of_its_slot() {
+    for push in PUSH_SEGMENT {
+        let [address, found] = over_an_address(&[push, &[0x5a]].concat());
+        assert_eq!(address, Value::Entry { reg: ESP, delta: 0 });
+        assert_eq!(found, Value::Top(TopCause::Any), "{push:02x?}");
+
+        // With 16 bits, the dword of the word and of the low half of the
+        // address, after sub esp, 2.
+        let word = [&[0x66], push].concat();
+        let [_, found] = over_an_address(&[&word, &[0x83, 0xec, 2, 0x5a][..]].concat());
+        assert_eq!(found, Value::Top(TopCause::Any), "{word:02x?}");
+    }
+    // The flags fill their slot, pushfd.
+    let [_, found] = over_an_address(&[0x9c, 0x5a]);
+    assert_eq!(found, Value::Top(TopCause::NotFrame));
+}

@@ -233,6 +233,9 @@ pub(super) fn catalog() -> Vec<Vec<u8>> {
         vec![0x61],                            // popad
         vec![0x9c],                            // pushfd
         vec![0x9d],                            // popfd
+        vec![0x0f, 0xa0],                      // push fs
+        vec![0x66, 0x0f, 0xa0],                // push fs, 16 bits
+        vec![0x0f, 0xa1],                      // pop fs
         vec![0x66, 0x50],                      // push ax
         vec![0x66, 0x58],                      // pop ax
         vec![0xc9],                            // leave
@@ -1475,5 +1478,41 @@ fn registers_outside_the_general_ones_give_any_value() {
     ] {
         let out = run(&[bytes], State::entry());
         assert_eq!(out.reg(EAX).kind(), Kind::TopF, "{bytes:02x?}");
+    }
+}
+
+/// A `push` of any segment register gives a value that may be a frame address
+/// to a slot of 32 bits, which it does not fill, and a `pop` of one reads the
+/// slot and writes no memory.
+#[test]
+fn a_segment_register_fills_only_a_slot_of_a_word() {
+    let push = |delta, src| transfer::Op::Push { delta, src };
+    for code in [
+        &[0x06][..],
+        &[0x0e],
+        &[0x16],
+        &[0x1e],
+        &[0x0f, 0xa0],
+        &[0x0f, 0xa8],
+    ] {
+        assert_eq!(op(code), push(-4, Some(transfer::Src::Unknown)));
+        assert_eq!(op(&[&[0x66], code].concat()), push(-2, None));
+    }
+    assert_eq!(op(&[0x9c]), push(-4, None));
+    for code in [&[0x07][..], &[0x17], &[0x1f], &[0x0f, 0xa1], &[0x0f, 0xa9]] {
+        for (bytes, size) in [(code.to_vec(), 4), ([&[0x66], code].concat(), 2)] {
+            let found = op(&bytes);
+            assert!(
+                matches!(
+                    found,
+                    transfer::Op::Generic {
+                        load: Some(mem),
+                        store: None,
+                        ..
+                    } if mem.size == size
+                ),
+                "{bytes:02x?} {found:?}"
+            );
+        }
     }
 }

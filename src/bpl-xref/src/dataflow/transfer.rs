@@ -30,6 +30,8 @@
 //!   once the escape is on. `fs:` and `gs:` never
 //!   touch the stack. A possible frame address written anywhere but a known
 //!   local position turns the escape on.
+//! - A push of a segment register into 32 bits gives `TopF`, since current
+//!   processors write only the low 16 and the rest is what the stack held.
 //! - When ESP rises from `Entry(ESP, a)` to `Entry(ESP, b)`, the positions in
 //!   `[a, b)` become unknown. When ESP is not a known frame address, every
 //!   position is unknown.
@@ -113,6 +115,8 @@ pub(crate) enum Src {
     Reg(View),
     Imm(u32),
     Load(Mem),
+    /// Any value, a frame address included.
+    Unknown,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -206,8 +210,8 @@ pub(crate) enum Op {
         mem: Mem,
     },
     Cdq,
-    /// A push of `src`, or of a value that is no frame address (flags, a
-    /// segment register) without one.
+    /// A push of `src`, or of a value that is no frame address (flags, the
+    /// word of a segment register) without one.
     Push {
         delta: i32,
         src: Option<Src>,
@@ -697,10 +701,16 @@ fn specific(instruction: &Instruction) -> Option<Op> {
             },
         },
         M::Cdq => Op::Cdq,
-        M::Push if operands.len() == 1 => Op::Push {
-            delta: instruction.stack_pointer_increment,
-            src: src(first?, repeated),
-        },
+        M::Push if operands.len() == 1 => {
+            let delta = instruction.stack_pointer_increment;
+            // A segment register, the only operand without a source, may leave
+            // the high half of a slot of 32 bits as it was.
+            let segment = (delta != -2).then_some(Src::Unknown);
+            Op::Push {
+                delta,
+                src: src(first?, repeated).or(segment),
+            }
+        }
         M::Pushfd | M::Pushf => Op::Push {
             delta: instruction.stack_pointer_increment,
             src: None,
@@ -1022,6 +1032,7 @@ fn read(state: &State, src: Src, site: u32, cx: &mut Cx<'_>) -> Result<Value, Ex
         Src::Reg(view) => Ok(read_view(state, view, cx)),
         Src::Imm(value) => Ok(Value::constant(value)),
         Src::Load(mem) => load(state, mem, site, cx),
+        Src::Unknown => Ok(Value::top_f(HypothesisSet::EMPTY)),
     }
 }
 
