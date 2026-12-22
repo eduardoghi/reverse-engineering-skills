@@ -183,12 +183,16 @@ pub struct ClassIndex {
 }
 
 impl ClassIndex {
-    pub fn discover(image: &PeView<'_>, budget: &mut Budget) -> Result<Self> {
+    pub fn discover<'a>(image: &PeView<'a>, budget: &mut Budget) -> Result<Self> {
         // The reads of the scan and of each class pay for their searches here,
         // and `read_span` for the bytes alone.
         let section_work = section_work(image);
         let mut old = Vec::new();
         let mut modern = Vec::new();
+        // The part of the image that held the last address relocated. Those of
+        // a table are neighbours, so one search serves many of them, and one
+        // out of it pays for another.
+        let mut part: (Rva, &'a [u8]) = (Rva(0), &[]);
         let (source, relocation_state, relocation_issues) =
             match image.directory(pe::IMAGE_DIRECTORY_ENTRY_BASERELOC) {
                 Ok(None) => (
@@ -198,11 +202,22 @@ impl ClassIndex {
                 ),
                 Ok(Some(_)) => {
                     let status = Relocations::scan_highlow(image, budget, |budget, rva| {
-                        let va = Va(image.image_base().0 + u64::from(rva.0));
-                        budget.work(section_work)?;
-                        let Some(value) = read_u32_at(image, va, budget)? else {
+                        let from = |(first, bytes): (Rva, &'a [u8])| {
+                            let at = rva.0.checked_sub(first.0)?;
+                            bytes.get(at as usize..).filter(|rest| !rest.is_empty())
+                        };
+                        let mut rest = from(part);
+                        if rest.is_none() {
+                            budget.work(section_work)?;
+                            part = image.mapped_part(rva).unwrap_or((Rva(0), &[]));
+                            rest = from(part);
+                        }
+                        let Some(raw) = rest.and_then(|rest| rest.first_chunk::<4>()) else {
                             return Ok(());
                         };
+                        budget.work(raw.len() as u64)?;
+                        let va = Va(image.image_base().0 + u64::from(rva.0));
+                        let value = u32::from_le_bytes(*raw);
                         consider(image, va, value, &mut old, &mut modern, budget)
                     })?;
                     let mut issues = Vec::new();

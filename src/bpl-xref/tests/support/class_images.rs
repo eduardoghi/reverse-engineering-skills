@@ -121,6 +121,11 @@ impl Package {
         self.dword(va)
     }
 
+    /// One more address in the relocation table.
+    pub fn relocate(&mut self, at: u32) {
+        self.relocations.push(at - BASE);
+    }
+
     /// Replaces the dword at `at`.
     pub fn patch(&mut self, at: u32, value: u32) {
         put32(&mut self.text, (at - BASE - TEXT_RVA) as usize, value);

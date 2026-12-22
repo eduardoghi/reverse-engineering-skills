@@ -198,6 +198,43 @@ fn the_discovery_of_the_classes_pays_for_its_searches() {
     }
 }
 
+/// The addresses relocated in one part of an image pay one search together,
+/// and each one that goes to another part pays its own.
+#[test]
+fn each_part_with_relocated_addresses_pays_a_search() {
+    const PARTS: u64 = 64;
+    let mut app = Package::new("");
+    app.more_sections = PARTS as u32;
+    app.pointer(BASE);
+    // The work and the looks of the discovery without those of the table.
+    let cost = |app: &Package| {
+        let data = app.build();
+        let view = parse(&data);
+        let (paid_by_table, table, _) =
+            counted(|budget| Relocations::scan_highlow(&view, budget, |_, _| Ok(())).unwrap());
+        let (paid, looked, _) = counted(|budget| ClassIndex::discover(&view, budget).unwrap());
+        (paid - paid_by_table, looked - table)
+    };
+    let one = cost(&app);
+    let mut near = app.clone();
+    for _ in 0..400 {
+        near.pointer(BASE);
+    }
+    assert_eq!(cost(&near), (one.0 + 400 * DWORD, one.1));
+
+    let data = app.build();
+    let mut far = app.clone();
+    for section in &parse(&data).sections()[2..] {
+        far.relocate(BASE + section.rva.0);
+    }
+    let far = cost(&far);
+    let (paid, looked) = (far.0 - one.0, far.1 - one.1);
+    assert!(
+        looked > PARTS && looked + PARTS * DWORD <= paid,
+        "{looked} looks for {paid}"
+    );
+}
+
 /// Classes in one image with the parent of each, by its position.
 fn shape(count: usize, parent: impl Fn(usize) -> Option<usize>) -> Vec<u8> {
     let mut app = Package::new("");

@@ -479,12 +479,26 @@ impl<'a> PeView<'a> {
         if let Some((section, delta)) = self.section_at_inner(rva)
             && delta < section.mapped_available
         {
-            let offset = section.mapped_file_offset.0 as usize;
-            return Ok(
-                &self.data[offset + delta as usize..offset + section.mapped_available as usize]
-            );
+            return Ok(&self.section_bytes(section)[delta as usize..]);
         }
         Err(Error::Malformed("RVA has no file bytes"))
+    }
+
+    fn section_bytes(&self, section: &Section) -> &'a [u8] {
+        let first = section.mapped_file_offset.0 as usize;
+        self.data
+            .get(first..first + section.mapped_available as usize)
+            .unwrap_or_default()
+    }
+
+    /// The bytes that the file has for the headers or the section that holds
+    /// `rva`, with the address of the first one.
+    pub(crate) fn mapped_part(&self, rva: Rva) -> Option<(Rva, &'a [u8])> {
+        if rva.0 < self.headers {
+            return Some((Rva(0), &self.data[..self.headers as usize]));
+        }
+        let (section, _) = self.section_at_inner(rva)?;
+        Some((section.rva, self.section_bytes(section)))
     }
 
     pub(crate) fn directory(&self, index: usize) -> Result<Option<Directory>> {
