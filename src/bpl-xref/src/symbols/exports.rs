@@ -331,6 +331,11 @@ impl<'a> ExportTable<'a> {
         Ok(())
     }
 
+    /// The address of each export that has one, in order.
+    pub(crate) fn addresses(&self) -> impl Iterator<Item = Rva> + '_ {
+        self.by_rva.iter().map(|&(rva, _)| rva)
+    }
+
     /// Addresses that a search of [`ExportTable::ordinals_at`] goes through.
     pub(crate) fn address_records(&self) -> usize {
         self.by_rva.len()

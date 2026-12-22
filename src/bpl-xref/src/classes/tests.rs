@@ -103,6 +103,31 @@ fn each_question_about_a_class_pays_for_its_searches() {
     }
 }
 
+/// Each export pays for its section and for the class whose VMT it has.
+#[test]
+fn looking_for_the_exported_cells_pays_for_its_searches() {
+    const EXPORTS: usize = 300;
+    for (sections, count) in [(0, 1), (61, 1), (0, 1000), (61, 1000)] {
+        let mut lib = Package::new("lib.bpl");
+        lib.more_sections = sections;
+        let last = (0..count).map(|n| class(&mut lib, &format!("T{n:04}"), 0));
+        let last = last.last().unwrap();
+        let cell = lib.pointer(last.vmt);
+        for n in 0..EXPORTS {
+            lib.export(&format!("E{n:04}"), cell);
+        }
+        let data = lib.build();
+        let view = parse(&data);
+        let set = ImageSet::build(&[&view], &mut Budget::default()).unwrap();
+        let mut world = ClassWorld::build(&set, &mut Budget::default()).unwrap();
+        let (paid, looked, ()) = counted(|budget| world.mark_exported_cells(0, budget).unwrap());
+        let read = EXPORTS as u64 * DWORD;
+        assert!(looked + read <= paid, "{looked} looks for {paid}");
+        let exported = world.nodes.iter().filter(|node| node.exported).count();
+        assert_eq!(exported, 1);
+    }
+}
+
 /// Looking for the classes that were not found pays before it runs for its
 /// searches and the bytes it reads, with and without relocations.
 #[test]

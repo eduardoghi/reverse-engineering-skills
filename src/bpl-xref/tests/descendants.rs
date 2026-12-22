@@ -285,8 +285,8 @@ fn a_line_without_a_valid_end_opens_every_list() {
     assert_eq!(whole, alone);
 }
 
-/// Another module can name a class by any export of its structure, and a
-/// damaged table may have lost the export.
+/// Another module can name a class by any export of its structure or of a
+/// cell with its VMT, and a damaged table may have lost the export.
 #[test]
 fn a_list_is_closed_only_when_no_module_can_add_to_it() {
     let opened = |edit: &dyn Fn(&mut Package, Vmt)| {
@@ -322,6 +322,16 @@ fn a_list_is_closed_only_when_no_module_can_add_to_it() {
         app.export("After", leaf.vmt + 1);
     };
     assert_eq!(opened(&beside), OpenSet::CLOSED);
+    let cell_with = |value: fn(Vmt) -> u32| {
+        opened(&|app, leaf| {
+            app.align();
+            let cell = app.pointer(value(leaf));
+            app.export("Other", cell);
+        })
+    };
+    assert_eq!(cell_with(|leaf| leaf.vmt), EXPORTED);
+    assert_eq!(cell_with(|leaf| leaf.vmt + 4), OpenSet::CLOSED);
+    assert_eq!(cell_with(|leaf| leaf.cell), OpenSet::CLOSED);
     assert_eq!(
         opened(&|app, _| app.export("Broken", BASE + 0x7fff_0000)),
         EXPORTED
@@ -594,8 +604,8 @@ fn a_class_not_found_opens_the_lists_of_the_other_images() {
     }
 }
 
-/// An import that reaches a class by a cell of its own tells that other
-/// modules can do the same, though the class itself is not exported.
+/// An import can reach a class by a cell that has its VMT, though the class
+/// itself is not exported. The list is open without that import too.
 #[test]
 fn a_class_with_an_imported_child_is_never_closed() {
     let mut lib = Package::new("lib.bpl");
@@ -615,6 +625,9 @@ fn a_class_with_an_imported_child_is_never_closed() {
     let list = world.descendants(base);
     assert_eq!(list.classes, [base, own]);
     assert_eq!((list.program, list.open), (GIVEN, EXPORTED));
+    let alone = ImageSet::build(&[&views[0]], &mut Budget::default()).unwrap();
+    let alone = ClassWorld::build(&alone, &mut Budget::default()).unwrap();
+    assert_eq!(open(&alone, base), EXPORTED);
 }
 
 /// The order of the images changes the numbers of the classes and the order

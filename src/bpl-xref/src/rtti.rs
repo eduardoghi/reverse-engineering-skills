@@ -1224,7 +1224,7 @@ fn consider(
 
 /// Work of finding the bytes at an address, a search of the sections with a
 /// look at the address and one at the section found.
-fn section_work(image: &PeView<'_>) -> u64 {
+pub(crate) fn section_work(image: &PeView<'_>) -> u64 {
     search_work(image.sections().len()) + 2
 }
 

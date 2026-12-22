@@ -19,6 +19,7 @@ use std::fmt;
 use crate::cfg::search_work;
 use crate::images::{CellTarget, External, ImageSet, ImageVa};
 use crate::program::{ProgramSet, Supposing, Supposition};
+use crate::rtti::{read_u32_at, section_work};
 use crate::symbols::TableState;
 use crate::{Budget, ClassEntry, Error, Result, Va};
 
@@ -232,6 +233,7 @@ impl<'s, 'a> ClassWorld<'s, 'a> {
                 };
                 world.nodes.push(node);
             }
+            world.mark_exported_cells(image, budget)?;
         }
         if !world.open.contains(OpenCause::UnseenClasses) && world.has_unseen(budget)? {
             world.open = world.open.with(OpenCause::UnseenClasses);
@@ -401,6 +403,27 @@ impl<'s, 'a> ClassWorld<'s, 'a> {
                 .is_none_or(|(first, last)| exports.exports_in(first, last)),
             TableState::Partial | TableState::Invalid => true,
         })
+    }
+
+    /// Marks each class of `image` whose VMT is in a dword that the image
+    /// exports. Another module can have the address of that dword in the
+    /// field of a VMT for its parent.
+    fn mark_exported_cells(&mut self, image: usize, budget: &mut Budget) -> Result<()> {
+        let tables = &self.set.images()[image];
+        let (view, classes) = (tables.view(), tables.classes());
+        // The section of the dword and the class that it names.
+        let search = section_work(view) + search_work(classes.classes().len());
+        for rva in tables.exports().addresses() {
+            budget.work(search)?;
+            let cell = Va(view.image_base().0 + u64::from(rva.0));
+            let Some(vmt) = read_u32_at(view, cell, budget)? else {
+                continue;
+            };
+            if let Some(at) = classes.position(Va(u64::from(vmt))) {
+                self.nodes[self.first[image] as usize + at].exported = true;
+            }
+        }
+        Ok(())
     }
 
     /// What the field of a VMT for its parent leads to, `None` when it is
