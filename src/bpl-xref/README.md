@@ -35,7 +35,8 @@ walked when its bytes are mapped, and the anomaly marks the table as partial. Li
 spans borrow one mapped file region and are decoded only when a line is built. Reads,
 `memmem` and `memchr` scans, Unicode classification, `repr` construction, sorting and
 output buffers all charge the budget before the work. Line and label sorts also charge
-the compared width, not only the number of comparisons. Relocation targets are read
+the compared width, not only the number of comparisons. The list of the export names by
+address pays one unit per name before it visits any. Relocation targets are read
 through `Relocations::scan_highlow`, which avoids materializing one record per relocation
 in large packages. Unicode printability comes from a generated table for Python 3.14.10
 `unicodedata` 16.0.0, not from a hand-written approximation. Partial or invalid resource

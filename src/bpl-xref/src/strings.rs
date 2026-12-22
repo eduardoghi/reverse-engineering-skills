@@ -803,6 +803,8 @@ pub(crate) fn export_names_by_rva<'a>(
     exports: &ExportTable<'a>,
     budget: &mut Budget,
 ) -> Result<Vec<(Rva, usize, &'a [u8])>> {
+    // One unit per name visited, the names left out of the list included.
+    budget.work(exports.names().len() as u64)?;
     let mut names = Vec::new();
     for (index, entry) in exports.names().iter().enumerate() {
         if let Some(ExportTarget::Address(rva)) = exports.by_ordinal(entry.ordinal) {
@@ -1133,9 +1135,16 @@ fn py_repr(text: &str) -> String {
 }
 
 #[cfg(test)]
+#[allow(clippy::duplicate_mod)]
+#[path = "../tests/support/locate_images.rs"]
+mod locate_images;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::Limits;
+
+    use super::locate_images::{Pe, TEXT_RVA};
 
     #[test]
     fn cp1252_undefined_bytes_stay_controls() {
@@ -1288,5 +1297,38 @@ mod tests {
         assert!(short_name_fullmatch(b"a b,c$d`[e]"));
         assert!(!short_name_fullmatch(b"1Form"));
         assert!(!short_name_fullmatch(b"TForm;"));
+    }
+
+    /// The list of the export names by address pays one unit per name before
+    /// it visits any, and then its sort.
+    #[test]
+    fn each_export_name_is_charged_before_the_list_is_built() {
+        for count in [2u32, 16, 64] {
+            let mut pe = Pe::new();
+            pe.code(TEXT_RVA, &[0xc3]);
+            for at in 0..count {
+                pe.export(&format!("n{at:03}"), TEXT_RVA);
+            }
+            let data = pe.build();
+            let mut parse = Budget::default();
+            let image = PeView::parse(&data, &mut parse).unwrap();
+            let exports = ExportTable::parse(&image, &mut parse).unwrap();
+            let mut sorting = Budget::default();
+            sorting.sort(count as usize).unwrap();
+            let mut budget = Budget::default();
+            let names = export_names_by_rva(&exports, &mut budget).unwrap();
+            assert_eq!(names.len(), count as usize);
+            assert_eq!(
+                budget.used().work,
+                u64::from(count) + sorting.used().work,
+                "{count} names"
+            );
+            let mut short = Budget::new(Limits {
+                work: u64::from(count) - 1,
+                ..Limits::default()
+            });
+            assert!(export_names_by_rva(&exports, &mut short).is_err());
+            assert_eq!(short.used().memory_bytes, 0);
+        }
     }
 }
