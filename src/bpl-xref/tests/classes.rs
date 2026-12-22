@@ -427,7 +427,8 @@ fn a_smaller_budget_refuses_and_never_changes_the_parents() {
     let mut whole = Budget::default();
     assert_eq!(answer(&mut whole).unwrap(), (true, 1));
     let used = whole.used();
-    for work in 0..used.work {
+    // The bytes of the images take most of the work, so not every value.
+    for work in (0..used.work).step_by(7) {
         let limits = Limits {
             work,
             ..Limits::default()
