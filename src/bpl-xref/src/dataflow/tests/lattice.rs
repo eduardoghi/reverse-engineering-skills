@@ -8,7 +8,7 @@ use super::super::hypotheses::{Hypothesis, HypothesisSet};
 use super::super::sample;
 use super::super::solve::xorshift;
 use super::super::state::{MAX_KEYS, State};
-use super::super::transfer::{self, Op};
+use super::super::transfer::{self, Op, Place};
 use crate::Va;
 use crate::x86::{GprMask, decode_bytes};
 
@@ -249,6 +249,12 @@ pub(super) fn catalog() -> Vec<Vec<u8>> {
         vec![0x98],                            // cwde
         vec![0x66, 0x98],                      // cbw
         vec![0x66, 0x99],                      // cwd
+        vec![0x0f, 0xa3, 0x55, 0xf8],          // bt [ebp-8], edx
+        vec![0x0f, 0xab, 0x55, 0xf8],          // bts [ebp-8], edx
+        vec![0xf0, 0x0f, 0xb3, 0x14, 0x24],    // lock btr [esp], edx
+        vec![0x66, 0x0f, 0xbb, 0x55, 0xf8],    // btc word [ebp-8], dx
+        vec![0x0f, 0xab, 0x13],                // bts [ebx], edx
+        vec![0x0f, 0xba, 0x6d, 0xf8, 0x25],    // bts dword [ebp-8], 37
         vec![0xf3, 0xab],                      // rep stosd
         vec![0xf3, 0xa5],                      // rep movsd
         vec![0xac],                            // lodsb
@@ -1198,6 +1204,61 @@ fn string_instructions_use_the_generic_rule() {
     // stays free of them.
     let out = run(&[&[0xf3, 0xa5]], State::entry()); // rep movsd
     assert_eq!(out.reg(ECX).kind(), Kind::Top);
+}
+
+/// The bit offset in a register moves the access away from a frame address, may be one
+/// itself, and gives its hypotheses to the address. An offset in the instruction and the one
+/// of `bt`, which writes nothing, do not.
+#[test]
+fn a_bit_offset_in_a_register_moves_the_access() {
+    let assumed = HypothesisSet::of(Hypothesis::AbiAssumed);
+    let start = state(&[
+        (EBX, Value::constant(0x40_2000)),
+        (ECX, Value::constant(3).assuming(assumed)),
+        (EDX, Value::top_f(HypothesisSet::EMPTY)),
+    ]);
+    let written = |bytes: &[u8]| {
+        let transfer::Op::Generic {
+            store: Some(mem), ..
+        } = op(bytes)
+        else {
+            panic!("{bytes:02x?} writes no memory");
+        };
+        let place = domain::with_test_sets(|sets| transfer::place(&start, mem, sets));
+        (mem.size, place)
+    };
+    let none = HypothesisSet::EMPTY;
+    for (bytes, wanted) in [
+        // bts [esp], ecx, bts [ebx], ecx and bts [ebx], edx
+        (
+            &[0x0f, 0xab, 0x0c, 0x24][..],
+            (0, (Place::AnyFrame, assumed)),
+        ),
+        (&[0x0f, 0xab, 0x0b], (0, (Place::Other, assumed))),
+        (&[0x0f, 0xab, 0x13], (0, (Place::AnyFrame, none))),
+        // bts word [esp], cx and bts dword [esp], 37
+        (
+            &[0x66, 0x0f, 0xab, 0x0c, 0x24],
+            (0, (Place::AnyFrame, assumed)),
+        ),
+        (&[0x0f, 0xba, 0x2c, 0x24, 37], (4, (Place::Frame(0), none))),
+        // bts fs:[0], edx
+        (
+            &[0x64, 0x0f, 0xab, 0x15, 0, 0, 0, 0],
+            (0, (Place::Segment, none)),
+        ),
+    ] {
+        assert_eq!(written(bytes), wanted, "{bytes:02x?}");
+    }
+    // bt [esp], ecx
+    assert!(matches!(
+        op(&[0x0f, 0xa3, 0x0c, 0x24]),
+        transfer::Op::Generic {
+            load: Some(mem),
+            store: None,
+            ..
+        } if mem.size == 4
+    ));
 }
 
 #[test]

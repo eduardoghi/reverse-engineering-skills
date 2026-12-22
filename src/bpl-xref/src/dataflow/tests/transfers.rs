@@ -121,6 +121,7 @@ fn mem(base: u8, disp: i32, size: u8) -> Mem {
         index: NO_REG,
         scale: 1,
         size,
+        bit: NO_REG,
         segment: false,
         disp: disp as u32,
     }
@@ -157,11 +158,17 @@ fn op_on(random: &mut u64, state: &State, keys: &[i32], callees: usize) -> Op {
             untracked: below(random, 3) == 0,
             incomplete: below(random, 20) == 0,
             load: (below(random, 2) == 0).then_some(place),
-            store: (below(random, 2) == 0).then_some(mem(
-                base,
-                target(random, keys).wrapping_sub(at),
-                size,
-            )),
+            store: (below(random, 2) == 0).then(|| {
+                let place = mem(base, target(random, keys).wrapping_sub(at), size);
+                match below(random, 4) {
+                    0 => Mem {
+                        bit: below(random, 8) as u8,
+                        size: 0,
+                        ..place
+                    },
+                    _ => place,
+                }
+            }),
         },
         5 => Op::Push {
             delta: if below(random, 4) == 0 { -2 } else { -4 },

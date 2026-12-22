@@ -1716,3 +1716,62 @@ fn a_value_kept_across_calls_rests_on_every_kind_of_their_evidence() {
         }
     }
 }
+
+/// The values of `[ebp-8]` and `[ebp-16]`, which hold 7 and 9, after `bytes`,
+/// which run after `mov ecx, offset`.
+fn after_bit(offset: i32, bytes: &[u8]) -> [Value; 2] {
+    let mut pe = Pe::new();
+    pe.export("@Unit@Bits$qqrv", 0x1100);
+    let code: Vec<u8> = [
+        &[0x55, 0x89, 0xe5, 0x83, 0xc4, 0xf0][..],
+        &[0xc7, 0x45, 0xf8, 7, 0, 0, 0],
+        &[0xc7, 0x45, 0xf0, 9, 0, 0, 0],
+        &[0xb9],
+        &offset.to_le_bytes(),
+        bytes,
+        &[0x8b, 0x45, 0xf8, 0x8b, 0x55, 0xf0, 0xc9, 0xc3],
+    ]
+    .concat();
+    pe.code(0x1100, &code);
+    let read = 0x1100 + code.len() as u32 - 8;
+    let answers = full(
+        &pe.build(),
+        &[
+            reg(0x1100, Point::Before(va(read + 6)), EAX),
+            reg(0x1100, Point::Before(va(read + 6)), EDX),
+        ],
+    );
+    [value(&answers[0]), value(&answers[1])]
+}
+
+/// `bts`, `btr` and `btc` with the offset in a register change a dword or a
+/// word away from the address, on both sides of it, so no position of the
+/// frame keeps its value. With the offset in the instruction they change the
+/// operand at the address, and `bt` changes nothing.
+#[test]
+fn a_bit_instruction_with_its_offset_in_a_register_writes_away_from_its_address() {
+    let known = [Value::Const(7), Value::Const(9)];
+    let modrm = [0x4d, 0xf4]; // [ebp-12], ecx
+    for prefixes in [&[][..], &[0x66], &[0xf0], &[0xf0, 0x66]] {
+        for opcode in [0xab, 0xb3, 0xbb] {
+            let bytes = [prefixes, &[0x0f, opcode], &modrm].concat();
+            // The first bit of the position above and of the one below, and one inside.
+            for offset in [32, -32, 5] {
+                let found = after_bit(offset, &bytes);
+                assert!(
+                    found.iter().all(|value| matches!(value, Value::Top(_))),
+                    "{bytes:02x?} {offset} {found:?}"
+                );
+            }
+        }
+        // bts, btr and btc with the offset 37 in the instruction.
+        for extension in [5, 6, 7] {
+            let bytes = [prefixes, &[0x0f, 0xba, 0x45 | extension << 3, 0xf4, 37]].concat();
+            assert_eq!(after_bit(0, &bytes), known, "{bytes:02x?}");
+        }
+    }
+    for prefixes in [&[][..], &[0x66]] {
+        let bytes = [prefixes, &[0x0f, 0xa3], &modrm].concat();
+        assert_eq!(after_bit(32, &bytes), known, "{bytes:02x?}");
+    }
+}

@@ -166,11 +166,19 @@ fn memory(reg: u8, base: u8, disp: i8) -> Vec<u8> {
     bytes
 }
 
+/// The encoding of the register with the bit offset of a bit instruction on memory.
+fn bit_offset(bytes: &[u8]) -> Option<u8> {
+    match bytes.strip_prefix(&[0x66]).unwrap_or(bytes) {
+        [0x0f, 0xa3 | 0xab | 0xb3 | 0xbb, modrm, ..] => Some(modrm >> 3 & 7),
+        _ => None,
+    }
+}
+
 /// One random instruction of the subset that the interpreter runs.
 fn instruction(random: &mut Random) -> Vec<u8> {
     let (d, s) = (random.reg(), random.reg());
     let disp = (4 * random.below(8) as i32 - 16) as i8;
-    let mut bytes = match random.below(48) {
+    let mut bytes = match random.below(50) {
         0 => {
             let mut bytes = vec![0xb8 + d];
             bytes.extend_from_slice(&random.imm32().to_le_bytes());
@@ -286,6 +294,12 @@ fn instruction(random: &mut Random) -> Vec<u8> {
             2 => vec![0x55],
             _ => vec![0x89, 0xe5],
         },
+        // bt, bts, btr and btc on memory with the offset in a register.
+        48 | 49 => {
+            let size: &[u8] = if random.coin(3) { &[0x66] } else { &[] };
+            let opcode = [0xa3, 0xab, 0xb3, 0xbb][random.below(4) as usize];
+            [size, &[0x0f, opcode], &memory(d, s, disp)].concat()
+        }
         _ => vec![0xc1, 0xc0 | d, random.below(32) as u8],
     };
     // The idioms on one register.
@@ -430,6 +444,13 @@ fn random_blocks(
                 if random.coin(2) {
                     block.extend([vec![0x31, 0xc0], vec![0x31, 0xc9], vec![0x31, 0xd2]]);
                 }
+            }
+            // Often the bit offset reaches only the positions near the address.
+            if let Some(reg) = bit_offset(&bytes)
+                && random.coin(2)
+            {
+                let offset = random.below(512) as i32 - 256;
+                block.push([&[0xb8 + reg], &offset.to_le_bytes()[..]].concat());
             }
             block.push(bytes);
         }
@@ -863,6 +884,25 @@ impl Machine {
                 }
                 kinds => panic!("xchg {kinds:?}"),
             },
+            M::Bt | M::Bts | M::Btr | M::Btc => {
+                let (offset, fo) = self.operand(instruction, 1, random);
+                let size = Self::size(instruction);
+                let bits = 8 * size as i32;
+                let offset = (offset << (32 - bits)) as i32 >> (32 - bits);
+                let bit = 1 << offset.rem_euclid(bits);
+                let address = self
+                    .address(instruction)
+                    .wrapping_add_signed(offset.div_euclid(bits) * size as i32);
+                let in_frame = self.address_frame(instruction) || fo;
+                let (value, frame) = self.load(address, size, random);
+                let value = match instruction.mnemonic {
+                    M::Bt => return true,
+                    M::Bts => value | bit,
+                    M::Btr => value & !bit,
+                    _ => value ^ bit,
+                };
+                self.write(address, size, value, frame || fo, in_frame);
+            }
             M::Cdq => {
                 let (eax, frame) = self.get(Register::EAX);
                 self.set(Register::EDX, ((eax as i32) >> 31) as u32, frame);
@@ -1681,8 +1721,8 @@ fn the_interpreter_follows_the_instructions() {
 /// change breaks. Every register whose concrete result falls outside its
 /// abstract value must list that hypothesis. The forms are those of the
 /// generator, partial registers, `xchg`, `cmov`, `lea` with index and scale,
-/// `cdq`, `setcc`, `movzx` and `movsx`, shifts by `cl`, `imul`, `mul`, string
-/// and stack instructions included.
+/// `cdq`, `setcc`, `movzx` and `movsx`, shifts by `cl`, `imul`, `mul`, string,
+/// bit and stack instructions included.
 #[test]
 fn a_changed_operand_only_falsifies_values_that_list_it() {
     let mut random = Random(0x6a09_e667_f3bc_c908);

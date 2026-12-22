@@ -23,10 +23,11 @@
 //! - A write to a known position replaces it when it covers it, and makes it
 //!   unknown when it overlaps it. A write through an address that may be in
 //!   the frame without being known, or whose extent is not fixed (a repeated
-//!   string instruction), makes every position unknown. A write through an
-//!   address that is not in the frame changes no local position while the
-//!   escape is off, keeps the incoming arguments under H-NOALIAS, and makes
-//!   every position unknown once the escape is on. `fs:` and `gs:` never
+//!   string instruction, a bit instruction with its offset in a register),
+//!   makes every position unknown. A write through an address that is not in
+//!   the frame changes no local position while the escape is off, keeps the
+//!   incoming arguments under H-NOALIAS, and makes every position unknown
+//!   once the escape is on. `fs:` and `gs:` never
 //!   touch the stack. A possible frame address written anywhere but a known
 //!   local position turns the escape on.
 //! - When ESP rises from `Entry(ESP, a)` to `Entry(ESP, b)`, the positions in
@@ -68,14 +69,16 @@ pub(crate) struct View {
 }
 
 /// A memory operand. `size` is the number of bytes, zero when the extent is
-/// not fixed. `segment` is an `fs:` or `gs:` access, which never addresses
-/// the stack.
+/// not fixed. `bit` is the register that moves the access away from the
+/// address, above or below it, by a signed bit offset ([`bit_offset`]).
+/// `segment` is an `fs:` or `gs:` access, which never addresses the stack.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct Mem {
     pub base: u8,
     pub index: u8,
     pub scale: u8,
     pub size: u8,
+    pub bit: u8,
     pub segment: bool,
     pub disp: u32,
 }
@@ -86,6 +89,7 @@ impl Mem {
         index: NO_REG,
         scale: 1,
         size: 0,
+        bit: NO_REG,
         segment: false,
         disp: 0,
     };
@@ -97,6 +101,7 @@ impl Mem {
             index: NO_REG,
             scale: 1,
             size,
+            bit: NO_REG,
             segment: false,
             disp: disp as u32,
         }
@@ -434,6 +439,7 @@ fn mem_of(
         } else {
             size as u8
         },
+        bit: NO_REG,
         segment: matches!(segment, Register::FS | Register::GS),
         disp,
     }
@@ -502,9 +508,30 @@ pub(crate) fn lower(instruction: &Instruction, summary: impl FnOnce() -> u32) ->
     specific(instruction).unwrap_or_else(|| generic(instruction))
 }
 
+/// The register that gives the bit offset of a `bts`, `btr` or `btc` on
+/// memory, `NO_REG` for any other instruction. The offset is signed and not
+/// reduced to the operand, so the instruction changes the operand at the
+/// offset divided by its bits, above or below the address. An immediate
+/// offset stays inside the operand at the address. `bt` changes nothing, and
+/// no value depends on the bit it reads.
+fn bit_offset(instruction: &Instruction) -> u8 {
+    use Mnemonic as M;
+    let operands = instruction.operands();
+    match (instruction.mnemonic, operands.first(), operands.get(1)) {
+        (M::Bts | M::Btr | M::Btc, Some(first), Some(second)) => match (first.kind, second.kind) {
+            (OperandKind::Memory(_), OperandKind::Register(offset)) => {
+                gpr(offset).unwrap_or(NO_REG)
+            }
+            _ => NO_REG,
+        },
+        _ => NO_REG,
+    }
+}
+
 fn generic(instruction: &Instruction) -> Op {
     let access = &instruction.access;
     let repeated = repeated(instruction);
+    let bit = bit_offset(instruction);
     let mut load = None;
     let mut store = None;
     let mut more_loads = false;
@@ -525,7 +552,11 @@ fn generic(instruction: &Instruction) -> Op {
     };
     for operand in instruction.operands() {
         if let OperandKind::Memory(memory) = operand.kind {
-            add(mem_operand(memory, repeated), operand.access);
+            let mut mem = mem_operand(memory, repeated);
+            if bit != NO_REG {
+                (mem.bit, mem.size) = (bit, 0);
+            }
+            add(mem, operand.access);
         }
     }
     for memory in access.implicit_memory() {
@@ -788,6 +819,7 @@ pub(crate) fn place(state: &State, mem: Mem, sets: &Sets) -> (Place, HypothesisS
         reg => state.reg(reg),
     };
     let (base, index) = (operand(mem.base), operand(mem.index));
+    let bit = operand(mem.bit);
     let scaled = match mem.scale {
         2 => domain::shift(ShiftOp::Shl, domain::flat(index, sets), 1),
         4 => domain::shift(ShiftOp::Shl, domain::flat(index, sets), 2),
@@ -798,8 +830,16 @@ pub(crate) fn place(state: &State, mem: Mem, sets: &Sets) -> (Place, HypothesisS
         domain::add(domain::flat(base, sets), scaled),
         Kind::Const(mem.disp),
     );
-    let hypotheses = base.hypotheses().union(index.hypotheses());
+    let hypotheses = base
+        .hypotheses()
+        .union(index.hypotheses())
+        .union(bit.hypotheses());
     let place = match sum {
+        // The bit offset moves the access to an offset the analysis does not
+        // know, as an index that may be a frame address does.
+        kind if mem.bit != NO_REG && (domain::is_frame(kind) || bit.may_be_frame()) => {
+            Place::AnyFrame
+        }
         Kind::Entry { reg: ESP, delta } => Place::Frame(delta),
         kind if domain::is_frame(kind) => Place::AnyFrame,
         _ => Place::Other,
