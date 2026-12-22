@@ -36,7 +36,9 @@ write to a reader that left keeps its own status and message.
 Diagnostics go to standard error under the same rules. A reader that left there, as in
 `2>&1 | head`, also gives status 141. A diagnostic lost to any other error leaves a
 failed run with its status 1 or 2, and makes a run that would have succeeded exit with
-status 1, since its summary or warnings are gone.
+status 1, since its summary or warnings are gone. When standard output also fails, the
+status is the one of its failure, whatever happens on standard error, so a full disk
+there and a closed pipe here give status 1.
 
 A path or an argument in an error message is escaped, so a file name can't move the
 cursor, break a line or reorder it in a terminal. Controls, format characters and line
