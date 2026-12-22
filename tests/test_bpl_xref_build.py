@@ -63,9 +63,37 @@ class HostPathTests(unittest.TestCase):
                     self.assertTrue(found[0].startswith("the cargo home"), found)
                     self.assertNotIn("project", found[0])
 
+    def test_the_directories_of_the_build_are_the_ones_it_searches(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            home, sysroot = base / "builder", base / "toolchain"
+            for rustup_home in (str(base / "rustup"), ""):
+                with self.subTest(rustup_home=rustup_home), \
+                        mock.patch.object(build.Path, "home", return_value=home), \
+                        mock.patch.dict(os.environ, {"CARGO_HOME": str(base / "cargo"), "RUSTUP_HOME": rustup_home}):
+                    self.assertEqual(build.host_directories(base / "source", base / "work", sysroot), [
+                        ("the source tree", str(base / "source")),
+                        ("the cargo home", str(base / "cargo")),
+                        ("the rustup home", rustup_home or str(home / ".rustup")),
+                        ("the sysroot", str(sysroot)),
+                        ("the home directory", str(home)),
+                        ("the build directory", str(base / "work"))])
+
+    def test_a_directory_reached_by_a_link_is_searched_under_both_names(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            (base / "real").mkdir()
+            try:
+                os.symlink(base / "real", base / "link", target_is_directory=True)
+            except OSError:
+                self.skipTest("needs permission to create symbolic links")
+            directories = build.host_directories(base / "source", base / "work", base / "link")
+            found = {path for label, path in directories if label == "the sysroot"}
+            self.assertEqual(found, {str(base / "link"), str(base / "real")})
+
     def test_the_directories_of_the_build_skip_a_filesystem_root(self):
         with mock.patch.object(build.Path, "home", return_value=Path(os.path.abspath(os.sep))):
-            directories = build.host_directories(SOURCE, SOURCE / "work")
+            directories = build.host_directories(SOURCE, SOURCE / "work", SOURCE / "toolchain")
         self.assertNotIn(os.path.abspath(os.sep), [directory for _, directory in directories])
         labels = {label for label, _ in directories}
         self.assertLessEqual({"the source tree", "the cargo home", "the build directory"}, labels)
@@ -73,13 +101,31 @@ class HostPathTests(unittest.TestCase):
 
 class RemapTests(unittest.TestCase):
     def test_the_more_specific_prefix_is_given_last(self):
-        for source, cargo_home in ((Path("/w/source"), Path("/w/source/cache")),
-                                   (Path("/w/cache/plugin/source"), Path("/w/cache"))):
+        for source, cargo_home, sysroot in ((Path("/w/source"), Path("/w/source/cache"), Path("/t")),
+                                            (Path("/w/cache/plugin/source"), Path("/w/cache"), Path("/w"))):
             with self.subTest(source=source):
-                flags = build.remap_flags(source, cargo_home)
+                flags = build.remap_flags(source, cargo_home, sysroot, "0123")
+                library = sysroot / "lib" / "rustlib" / "src" / "rust"
                 self.assertEqual(sorted(flags), sorted([f"--remap-path-prefix={source}=/bpl-xref",
-                                                        f"--remap-path-prefix={cargo_home}=/cargo"]))
+                                                        f"--remap-path-prefix={cargo_home}=/cargo",
+                                                        f"--remap-path-prefix={library}=/rustc/0123"]))
                 self.assertEqual(flags, sorted(flags, key=lambda flag: len(flag.split("=")[1])))
+
+    def test_the_build_names_the_standard_library_by_the_commit_of_rustc(self):
+        calls = []
+
+        def rustc(command, **options):
+            if command[-1] == "sysroot":
+                return "/opt/a toolchain\n"
+            return "rustc 1.99.0\nbinary: rustc\ncommit-hash: 0123abcd\nhost: some-triple\n"
+
+        with mock.patch.object(build.subprocess, "run", side_effect=lambda command, **options: calls.append(options)), \
+                mock.patch.object(build.subprocess, "check_output", side_effect=rustc):
+            build.build(SOURCE, Path("target"), offline=True)
+        library = Path("/opt/a toolchain") / "lib" / "rustlib" / "src" / "rust"
+        flags = calls[-1]["env"]["CARGO_ENCODED_RUSTFLAGS"].split("\x1f")
+        self.assertIn(f"--remap-path-prefix={library}=/rustc/0123abcd", flags)
+        self.assertEqual(len(flags), 3)
 
     def test_the_cargo_home_follows_the_environment(self):
         with mock.patch.dict(os.environ, {"CARGO_HOME": "cache"}):
@@ -114,7 +160,8 @@ class MachineFlagTests(unittest.TestCase):
                         mock.patch.object(build.subprocess, "run", wraps=build.subprocess.run) as run:
                     build.build(crate, crate / f"target-{number}", offline=True)
                     flags = run.call_args.kwargs["env"]["CARGO_ENCODED_RUSTFLAGS"].split("\x1f")
-                    self.assertEqual(flags, build.remap_flags(crate, build.cargo_home(crate)))
+                    _, _, commit, sysroot = build.toolchain(crate, dict(os.environ))
+                    self.assertEqual(flags, build.remap_flags(crate, build.cargo_home(crate), sysroot, commit))
 
 
 class CheckTests(unittest.TestCase):
@@ -130,6 +177,7 @@ class CheckTests(unittest.TestCase):
             with self.subTest(option=option), tempfile.TemporaryDirectory() as directory:
                 out = Path(directory) / "out"
                 with mock.patch.object(build, "build", side_effect=fake), \
+                        mock.patch.object(build, "toolchain", return_value=("", "", "", Path(directory) / "toolchain")), \
                         mock.patch("sys.argv", ["build.py", option, "--out-dir", str(out)]):
                     with self.assertRaisesRegex(SystemExit, "holds a path of the host"):
                         build.main()

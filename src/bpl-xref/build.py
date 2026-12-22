@@ -24,26 +24,40 @@ def executable(name):
     return f"{name}.exe" if os.name == "nt" else name
 
 
+def toolchain(source, env):
+    """Return the pinned channel, the host triple, the commit of its rustc and its sysroot."""
+    channel = tomllib.loads((source / "rust-toolchain.toml").read_text(encoding="utf-8"))["toolchain"]["channel"]
+
+    def rustc(*arguments):
+        command = ["rustc", f"+{channel}", *arguments]
+        return subprocess.check_output(command, cwd=source, env=env, encoding="utf-8")
+
+    version = dict(line.split(": ", 1) for line in rustc("-vV").splitlines() if ": " in line)
+    return channel, version["host"], version["commit-hash"], Path(rustc("--print", "sysroot").rstrip("\r\n"))
+
+
 def cargo_home(source):
     configured = os.environ.get("CARGO_HOME")
     return Path(os.path.abspath(source / configured if configured else Path.home() / ".cargo"))
 
 
-def remap_flags(source, home):
-    # rustc applies the last prefix that matches, so a directory inside the other one comes after it.
-    prefixes = sorted([(str(home), "/cargo"), (str(source), "/bpl-xref")], key=lambda pair: len(pair[0]))
+def remap_flags(source, home, sysroot, commit):
+    # With the rust-src component, rustc names the standard library by its sources under the sysroot. Without it,
+    # by the virtual name below, which is what both give here.
+    library = sysroot / "lib" / "rustlib" / "src" / "rust"
+    # rustc applies the last prefix that matches, so a directory inside another one comes after it.
+    prefixes = sorted([(str(home), "/cargo"), (str(source), "/bpl-xref"), (str(library), f"/rustc/{commit}")],
+                      key=lambda pair: len(pair[0]))
     return [f"--remap-path-prefix={directory}={name}" for directory, name in prefixes]
 
 
 def build(source, target, offline):
-    channel = tomllib.loads((source / "rust-toolchain.toml").read_text(encoding="utf-8"))["toolchain"]["channel"]
     env = dict(os.environ)
     env.pop("RUSTFLAGS", None)
-    # This variable wins over RUSTFLAGS and over every config file, so no flag of the machine reaches rustc.
-    env["CARGO_ENCODED_RUSTFLAGS"] = "\x1f".join(remap_flags(source, cargo_home(source)))
     env["CARGO_INCREMENTAL"] = "0"
-    host = subprocess.check_output(["rustc", f"+{channel}", "-vV"], cwd=source, env=env, text=True)
-    triple = next(line.split()[1] for line in host.splitlines() if line.startswith("host:"))
+    channel, triple, commit, sysroot = toolchain(source, env)
+    # This variable wins over RUSTFLAGS and over every config file, so no flag of the machine reaches rustc.
+    env["CARGO_ENCODED_RUSTFLAGS"] = "\x1f".join(remap_flags(source, cargo_home(source), sysroot, commit))
     mode = "--frozen" if offline else "--locked"
     command = ["cargo", f"+{channel}", "build", mode, "--release"]
     for name in BINARIES:
@@ -53,10 +67,11 @@ def build(source, target, offline):
     return {name: target / triple / "release" / executable(name) for name in BINARIES}
 
 
-def host_directories(source, work):
+def host_directories(source, work, sysroot):
     home = Path.home()
     named = (("the source tree", source), ("the cargo home", cargo_home(source)),
              ("the rustup home", os.environ.get("RUSTUP_HOME") or home / ".rustup"),
+             ("the sysroot", sysroot),
              ("the home directory", home), ("the build directory", work))
     found = []
     for label, path in named:
@@ -105,7 +120,8 @@ def main():
         first = build(HERE, work / "first", args.offline)
         hashes = {name: digest(path) for name, path in first.items()}
         if args.verify or args.check_paths:
-            directories = host_directories(HERE, work)
+            sysroot = toolchain(HERE, dict(os.environ))[3]
+            directories = host_directories(HERE, work, sysroot)
             for name, path in first.items():
                 found = host_paths(path.read_bytes(), directories)
                 if found:
