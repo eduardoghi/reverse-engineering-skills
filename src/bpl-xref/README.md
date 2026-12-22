@@ -33,6 +33,13 @@ Diagnostics go to standard error under the same rules. A closed pipe there, as i
 failed run with its status 1 or 2, and makes a run that would have succeeded exit with
 status 1, since its summary or warnings are gone.
 
+A path or an argument in an error message is escaped, so a file name can't move the
+cursor, break a line or reorder it in a terminal. Controls, format characters and line
+separators of Unicode 16 become escapes such as `\u{1b}`, bytes that are not UTF-8
+become `\xff`, a lone surrogate of Windows included, and every other character stays
+as it is. An unknown command, address or export name is quoted with the escapes of Rust
+or of Python.
+
 ## strings
 
 `strings` prints one sorted line per literal and string table entry, without addresses or

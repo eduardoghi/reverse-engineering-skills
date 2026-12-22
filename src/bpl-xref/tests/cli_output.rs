@@ -2,7 +2,7 @@
 
 //! What the command line does when its output cannot be written.
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -398,5 +398,162 @@ fn a_full_stderr_fails_a_run_that_loses_a_diagnostic() {
     }
     let ran = run(&path, &["strings", "{file}"], Sink::Full, Sink::Closed);
     assert_eq!(ran.status, Some(1));
+    std::fs::remove_file(path).unwrap();
+}
+
+/// A terminal escape, a line break, DEL, a C1 control, a right-to-left
+/// override and a line separator, between ordinary characters.
+const HOSTILE: &str = "a\u{1b}[2J\n\u{7f}\u{9b}\u{202e}\u{2028}z";
+const HOSTILE_SHOWN: &str = r"a\u{1b}[2J\n\u{7f}\u{9b}\u{202e}\u{2028}z";
+
+/// An argument that is not Unicode, a byte that is not UTF-8 on Unix and a
+/// lone surrogate on Windows, and how a message shows it.
+fn not_unicode() -> (OsString, &'static str) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        (OsString::from_vec(b"a\xffz".to_vec()), r"a\xffz")
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStringExt;
+        (
+            OsString::from_wide(&[0x61, 0xd800, 0x7a]),
+            r"a\xed\xa0\x80z",
+        )
+    }
+}
+
+/// Status and stderr of `args`, which write nothing to stdout.
+fn refused(args: &[&OsStr]) -> (Option<i32>, String) {
+    let child = {
+        let _spawn = SPAWN
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        Command::new(env!("CARGO_BIN_EXE_bpl-xref"))
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    let output = child.wait_with_output().unwrap();
+    assert!(output.stdout.is_empty(), "{args:?}");
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    (output.status.code(), stderr)
+}
+
+#[test]
+fn a_path_in_an_error_is_escaped() {
+    let (raw, raw_shown) = not_unicode();
+    // Printable characters stay, backslashes and quotes of a path included.
+    let plain = "ação 'x' \"y\" \\z 日本";
+    for (path, shown) in [
+        (OsString::from(HOSTILE), HOSTILE_SHOWN),
+        (raw, raw_shown),
+        (OsString::from(plain), plain),
+    ] {
+        let error = std::fs::metadata(&path).unwrap_err();
+        for command in COMMANDS {
+            let mut args = vec![OsStr::new(command), &path];
+            match *command {
+                "str" | "enum" => args.push(OsStr::new("x")),
+                "calls" | "case" | "fingerprint" => args.push(OsStr::new("401000")),
+                _ => {}
+            }
+            assert_eq!(
+                refused(&args),
+                (Some(1), format!("bpl-xref: {shown}: {error}\n")),
+                "{command}"
+            );
+        }
+    }
+}
+
+#[test]
+fn an_argument_in_a_usage_error_is_escaped() {
+    let option = OsString::from(format!("-{HOSTILE}"));
+    let shown = format!("-{HOSTILE_SHOWN}");
+    let (raw, raw_shown) = not_unicode();
+    let dash_raw = {
+        let mut dash = OsString::from("-");
+        dash.push(&raw);
+        dash
+    };
+    let os = OsStr::new;
+    let ends_with = |args: &[&OsStr], tail: String| {
+        let (status, stderr) = refused(args);
+        assert_eq!(status, Some(2), "{args:?}");
+        assert!(stderr.ends_with(&tail), "{args:?} {stderr:?}");
+        // The escapes leave no line break or control of the argument behind.
+        assert_eq!(stderr.lines().count(), 2, "{args:?} {stderr:?}");
+    };
+    let unrecognized = |rest: &str| format!("error: unrecognized arguments: {rest}\n");
+    let f = os("f");
+    // Every command that names what it does not take.
+    ends_with(&[os("strings"), f, &option], unrecognized(&shown));
+    ends_with(
+        &[os("flags"), f, f, f, &option, &raw],
+        unrecognized(&format!("{shown} {raw_shown}")),
+    );
+    for command in ["str", "dfm", "vmt", "enum", "case", "fingerprint"] {
+        ends_with(&[os(command), &option], unrecognized(&shown));
+    }
+    ends_with(&[os("calls"), f, f, &option], unrecognized(&shown));
+    // The other commands take an option that is not Unicode as a name.
+    for command in ["str", "fingerprint"] {
+        ends_with(
+            &[os(command), &dash_raw],
+            unrecognized(&format!("-{raw_shown}")),
+        );
+    }
+    let hostile = os(HOSTILE);
+    ends_with(
+        &[os("case"), f, hostile],
+        format!("invalid hex address: '{HOSTILE_SHOWN}'\n"),
+    );
+    ends_with(
+        &[os("case"), f, &raw],
+        format!("invalid hex address: '{raw_shown}'\n"),
+    );
+    for value in [(hostile, HOSTILE_SHOWN), (&raw, raw_shown)] {
+        ends_with(
+            &[os("fingerprint"), f, os("0"), os("--depth"), value.0],
+            format!("argument --depth: invalid int value: '{}'\n", value.1),
+        );
+    }
+    let joined = os("--depth=a\u{1b}");
+    ends_with(
+        &[os("fingerprint"), f, os("0"), joined],
+        "argument --depth: invalid int value: 'a\\u{1b}'\n".to_owned(),
+    );
+    // The unknown command is quoted, and escaped as Rust quotes a string.
+    let (status, stderr) = refused(&[hostile]);
+    assert_eq!(status, Some(2));
+    assert_eq!(stderr.lines().count(), 2, "{stderr:?}");
+    assert!(
+        stderr.ends_with(
+            "error: unknown command \"a\\u{1b}[2J\\n\\u{7f}\\u{9b}\\u{202e}\\u{2028}z\"\n"
+        ),
+        "{stderr:?}"
+    );
+}
+
+/// The two commands that name an address they don't know already quote it
+/// as Python does, with its escapes.
+#[test]
+fn an_unknown_name_is_quoted_with_escapes() {
+    let path = image("unknown");
+    for command in ["calls", "fingerprint"] {
+        let (status, stderr) = refused(&[command.as_ref(), path.as_os_str(), HOSTILE.as_ref()]);
+        assert_eq!(status, Some(1), "{command} {stderr:?}");
+        assert_eq!(
+            stderr,
+            "bpl-xref: 'a\\x1b[2J\\n\\x7f\\x9b\\u202e\\u2028z' is neither a hex address \
+             nor an export name\n",
+            "{command}"
+        );
+    }
     std::fs::remove_file(path).unwrap();
 }

@@ -183,14 +183,74 @@ impl From<String> for Failure {
 impl Failure {
     fn exit(self, path: &Path) -> ExitCode {
         match self {
-            Self::File(message) => {
-                finish(1, format_args!("bpl-xref: {}: {message}", path.display()))
-            }
+            Self::File(message) => finish(
+                1,
+                format_args!("bpl-xref: {}: {message}", shown(path.as_os_str())),
+            ),
             Self::Output(error) => output_failed(&error),
             // What the run had to say is lost, so it did not succeed.
             Self::Diagnostic(error) => status_after(&error, 1),
         }
     }
+}
+
+/// `text` from outside the program, a path or an argument, made safe for a
+/// terminal. Controls and format characters become escapes such as `\u{1b}`
+/// and bytes that are not UTF-8 become `\xff`, a lone surrogate of Windows
+/// included. The rest stays as it is.
+fn shown(text: &OsStr) -> String {
+    let mut out = String::new();
+    for chunk in text.as_encoded_bytes().utf8_chunks() {
+        for c in chunk.valid().chars() {
+            if hidden(c) {
+                out.extend(c.escape_default());
+            } else {
+                out.push(c);
+            }
+        }
+        for byte in chunk.invalid() {
+            out.push_str(&format!("\\x{byte:02x}"));
+        }
+    }
+    out
+}
+
+/// The controls, format characters and line separators of Unicode, which
+/// move the cursor, break or reorder a line, or show nothing.
+fn hidden(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{ad}'
+                | '\u{600}'..='\u{605}'
+                | '\u{61c}'
+                | '\u{6dd}'
+                | '\u{70f}'
+                | '\u{890}'..='\u{891}'
+                | '\u{8e2}'
+                | '\u{180e}'
+                | '\u{200b}'..='\u{200f}'
+                | '\u{2028}'..='\u{202e}'
+                | '\u{2060}'..='\u{2064}'
+                | '\u{2066}'..='\u{206f}'
+                | '\u{feff}'
+                | '\u{fff9}'..='\u{fffb}'
+                | '\u{110bd}'
+                | '\u{110cd}'
+                | '\u{13430}'..='\u{1343f}'
+                | '\u{1bca0}'..='\u{1bca3}'
+                | '\u{1d173}'..='\u{1d17a}'
+                | '\u{e0001}'
+                | '\u{e0020}'..='\u{e007f}'
+        )
+}
+
+/// The arguments of an error message, one space apart.
+fn listed(args: &[OsString]) -> String {
+    args.iter()
+        .map(|arg| shown(arg))
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 const HELP: &str = "\
@@ -382,11 +442,7 @@ fn strings(mut args: Vec<OsString>) -> ExitCode {
                 2,
                 format_args!(
                     "usage: bpl-xref strings [-h] file\nbpl-xref: error: unrecognized arguments: {}",
-                    args[1..]
-                        .iter()
-                        .map(|arg| arg.to_string_lossy())
-                        .collect::<Vec<_>>()
-                        .join(" ")
+                    listed(&args[1..])
                 ),
             );
         }
@@ -410,7 +466,7 @@ fn str(mut args: Vec<OsString>) -> ExitCode {
                 2,
                 format_args!(
                     "usage: bpl-xref str [-h] file string [string ...]\nbpl-xref: error: unrecognized arguments: {}",
-                    arg.to_string_lossy()
+                    shown(&arg)
                 ),
             );
         } else {
@@ -471,7 +527,7 @@ fn calls(args: Vec<OsString>) -> ExitCode {
             Some("-h" | "--help" | "--hel" | "--he" | "--h") => {
                 return help(CALLS_HELP);
             }
-            Some(text) if calls_option(text) => unrecognized.push(text.to_owned()),
+            Some(text) if calls_option(text) => unrecognized.push(shown(&arg)),
             _ => positional.push(arg),
         }
     }
@@ -524,11 +580,7 @@ fn flags(mut args: Vec<OsString>) -> ExitCode {
             2,
             format_args!(
                 "usage: bpl-xref flags [-h] file [start end]\nbpl-xref: error: unrecognized arguments: {}",
-                args[3..]
-                    .iter()
-                    .map(|arg| arg.to_string_lossy())
-                    .collect::<Vec<_>>()
-                    .join(" ")
+                listed(&args[3..])
             ),
         );
     }
@@ -631,7 +683,8 @@ fn dfm(mut args: Vec<OsString>) -> ExitCode {
                     return finish(
                         2,
                         format_args!(
-                            "usage: bpl-xref dfm [-h] [--all] [--events] [--json] [--no-geometry] file [form ...]\nbpl-xref: error: unrecognized arguments: {value}"
+                            "usage: bpl-xref dfm [-h] [--all] [--events] [--json] [--no-geometry] file [form ...]\nbpl-xref: error: unrecognized arguments: {}",
+                            shown(&arg)
                         ),
                     );
                 }
@@ -689,7 +742,7 @@ fn vmt(mut args: Vec<OsString>) -> ExitCode {
                 2,
                 format_args!(
                     "usage: bpl-xref vmt [-h] [--names] file [class ...]\nbpl-xref: error: unrecognized arguments: {}",
-                    arg.to_string_lossy()
+                    shown(&arg)
                 ),
             );
         }
@@ -741,7 +794,7 @@ fn enumerated(mut args: Vec<OsString>) -> ExitCode {
                 2,
                 format_args!(
                     "usage: bpl-xref enum [-h] file type [type ...]\nbpl-xref: error: unrecognized arguments: {}",
-                    arg.to_string_lossy()
+                    shown(&arg)
                 ),
             );
         }
@@ -780,7 +833,7 @@ fn fingerprint(args: Vec<OsString>) -> ExitCode {
         )
     };
     let mut positional = Vec::new();
-    let mut depth: Option<String> = None;
+    let mut depth: Option<OsString> = None;
     let mut literal = false;
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
@@ -793,25 +846,27 @@ fn fingerprint(args: Vec<OsString>) -> ExitCode {
             return help(FINGERPRINT_HELP);
         } else if text == "--depth" {
             match args.next() {
-                Some(value) => depth = Some(value.to_string_lossy().into_owned()),
+                Some(value) => depth = Some(value),
                 None => return usage("argument --depth: expected one argument"),
             }
         } else if let Some(value) = text.strip_prefix("--depth=") {
-            depth = Some(value.to_owned());
+            depth = Some(value.into());
         } else {
             return finish(
                 2,
                 format_args!(
-                    "usage: bpl-xref [-h] command ...\nbpl-xref: error: unrecognized arguments: {text}"
+                    "usage: bpl-xref [-h] command ...\nbpl-xref: error: unrecognized arguments: {}",
+                    shown(&arg)
                 ),
             );
         }
     }
     let depth = match depth {
         None => 0,
-        Some(value) => match parse_depth(&value) {
+        Some(value) => match parse_depth(&value.to_string_lossy()) {
             Some(depth) => depth,
             None if value
+                .to_string_lossy()
                 .trim()
                 .strip_prefix('-')
                 .and_then(parse_depth)
@@ -819,7 +874,10 @@ fn fingerprint(args: Vec<OsString>) -> ExitCode {
             {
                 return usage("argument --depth: N must be 0 or more");
             }
-            None => return usage(&format!("argument --depth: invalid int value: '{value}'")),
+            None => {
+                let value = shown(&value);
+                return usage(&format!("argument --depth: invalid int value: '{value}'"));
+            }
         },
     };
     match positional.len() {
@@ -867,7 +925,7 @@ fn case(mut args: Vec<OsString>) -> ExitCode {
                 2,
                 format_args!(
                     "{CASE_USAGE}\nbpl-xref: error: unrecognized arguments: {}",
-                    arg.to_string_lossy()
+                    shown(&arg)
                 ),
             );
         }
@@ -894,7 +952,7 @@ fn case(mut args: Vec<OsString>) -> ExitCode {
                 2,
                 format_args!(
                     "{CASE_USAGE}\nbpl-xref: error: argument addr: invalid hex address: '{}'",
-                    site.to_string_lossy()
+                    shown(&site)
                 ),
             );
         };
@@ -1277,7 +1335,7 @@ fn warn(name: &str, state: TableState, issues: &[(TableIssue, u64)]) -> Result<(
 mod tests {
     use std::io::{self, Write};
 
-    use super::{Tracked, closed_pipe, parse_depth};
+    use super::{Tracked, closed_pipe, hidden, parse_depth, shown};
 
     /// Fails each call with the next error of `errors`, then takes the rest.
     struct Failing(Vec<io::ErrorKind>);
@@ -1326,6 +1384,28 @@ mod tests {
         // `ERROR_DISK_FULL` of Windows, `ENOSPC` elsewhere.
         let full = if cfg!(windows) { 112 } else { 28 };
         assert!(!closed_pipe(&io::Error::from_raw_os_error(full)));
+    }
+
+    /// Every control, format character and line separator of Unicode 16, and
+    /// no other character, is shown as an escape. The unknown command, which
+    /// Rust quotes, escapes them too.
+    #[test]
+    fn only_the_characters_a_terminal_would_act_on_are_escaped() {
+        let mut escaped = 0;
+        for c in '\0'..=char::MAX {
+            let text = c.to_string();
+            let out = shown(text.as_ref());
+            if hidden(c) {
+                escaped += 1;
+                assert!(out.starts_with('\\') && out.is_ascii(), "{out}");
+                let quoted = format!("{:?}", std::ffi::OsStr::new(&text));
+                assert!(!quoted.contains(c), "{quoted:?}");
+            } else {
+                assert_eq!(out, text);
+            }
+        }
+        // 65 controls and 172 format characters and separators.
+        assert_eq!(escaped, 65 + 172);
     }
 
     #[test]
