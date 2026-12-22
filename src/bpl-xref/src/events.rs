@@ -1215,6 +1215,16 @@ mod tests {
     }
 
     #[test]
+    fn the_name_of_an_owner_is_paid_before_it_is_kept() {
+        let mut cache = HashMap::new();
+        assert!(keep_for_owner(&mut cache, "TForm1", 0u64, &mut with_work(5)).is_err());
+        assert!(cache.is_empty());
+        let mut budget = unbounded();
+        keep_for_owner(&mut cache, "TForm1", 0u64, &mut budget).unwrap();
+        assert_eq!(budget.used().work, 6);
+    }
+
+    #[test]
     fn an_address_is_charged_before_it_is_kept() {
         let mut budget = unbounded();
         let mut set = HashSet::new();
