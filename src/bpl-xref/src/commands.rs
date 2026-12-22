@@ -2034,6 +2034,26 @@ mod tests {
     }
 
     #[test]
+    fn each_copy_of_a_flag_name_is_charged() {
+        let memory = |len: usize| {
+            let mut budget = Budget::default();
+            emit_flag(
+                &mut std::io::sink(),
+                &mut budget,
+                &mut HashSet::new(),
+                &mut HashMap::new(),
+                &"a".repeat(len),
+                1,
+                Va(0x401000),
+            )
+            .unwrap();
+            budget.used().memory_bytes
+        };
+        // The name being built, the copy that each table keeps and the line.
+        assert_eq!(memory(200) - memory(100), 4 * 100);
+    }
+
+    #[test]
     fn flag_collisions_keep_order_and_cross_base_suffixes() {
         let mut out = Vec::new();
         let mut budget = Budget::default();
