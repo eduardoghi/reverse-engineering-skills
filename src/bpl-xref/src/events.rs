@@ -950,10 +950,13 @@ fn insert_address(set: &mut HashSet<u64>, address: u64, budget: &mut Budget) -> 
 }
 
 fn insert_method_name(names: &mut HashSet<String>, name: &str, budget: &mut Budget) -> Result<()> {
-    budget.work((name.len() + 1) as u64)?;
+    let lookup = (name.len() + 1) as u64;
+    budget.work(lookup)?;
     if names.contains(name) {
         return Ok(());
     }
+    // `insert` looks the name up again.
+    budget.work(lookup)?;
     charge_growth::<String>(budget, names.len(), names.capacity())?;
     budget.reserve(name.len() as u64)?;
     names.insert(name.to_owned());
@@ -975,6 +978,9 @@ fn add_invalid(
             invalid.capacity(),
         )?;
     }
+    // `entry` looks the key up again, at the price the caller paid for the
+    // lookup above.
+    budget.work(key.0.len() as u64 + key.1.len() as u64 + 2)?;
     budget.push(invalid.entry(key).or_default(), export)
 }
 
@@ -1166,6 +1172,46 @@ mod tests {
             }
         }
         assert_eq!(set.len(), names.len());
+    }
+
+    fn with_work(work: u64) -> Budget {
+        Budget::new(Limits {
+            memory_bytes: u64::MAX,
+            work,
+            ..Limits::default()
+        })
+    }
+
+    #[test]
+    fn both_lookups_of_a_new_method_name_are_paid_before_they_run() {
+        // Each lookup of "Run" takes 4 units.
+        let mut names = HashSet::new();
+        assert!(insert_method_name(&mut names, "Run", &mut with_work(7)).is_err());
+        assert!(names.is_empty());
+        let mut budget = unbounded();
+        insert_method_name(&mut names, "Run", &mut budget).unwrap();
+        assert_eq!(budget.used().work, 8);
+        // A name the set holds is looked up once.
+        insert_method_name(&mut names, "Run", &mut budget).unwrap();
+        assert_eq!(budget.used().work, 12);
+    }
+
+    #[test]
+    fn the_second_lookup_of_an_export_without_code_is_paid_before_it_runs() {
+        // The caller pays the first lookup, and each takes 7 units.
+        let key = || ("TA".to_owned(), "Run".to_owned());
+        let export = || InvalidExport {
+            name: Vec::new(),
+            va: None,
+            label: "forwarder",
+        };
+        let mut invalid = HashMap::new();
+        assert!(add_invalid(&mut invalid, key(), export(), &mut with_work(6)).is_err());
+        assert!(invalid.is_empty());
+        let mut budget = unbounded();
+        add_invalid(&mut invalid, key(), export(), &mut budget).unwrap();
+        add_invalid(&mut invalid, key(), export(), &mut budget).unwrap();
+        assert_eq!(budget.used().work, 14);
     }
 
     #[test]
