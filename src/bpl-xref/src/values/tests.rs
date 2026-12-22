@@ -1077,6 +1077,9 @@ fn each_answer_pays_its_presentation_before_it_is_formed() {
     for (query, answer) in queries.iter().zip(&out) {
         assert_eq!(answer, &without(query, Evidence::Incomplete(stop)));
     }
+    // the fixed point was paid, so its solution stays with the flow
+    assert_eq!(session.stats.facts_kept, 1);
+    assert!(cache.fact_bytes() > 0);
     // asked again, the function is refused with the same quota
     let mut again = Vec::new();
     answer_function(
