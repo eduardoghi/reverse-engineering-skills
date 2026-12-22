@@ -731,7 +731,15 @@ impl StartSet {
         // and so does the number of comparisons of the sort. Its worst case is
         // charged up front, so the work depends only on the number of starts.
         budget.work(sort_bound(starts.len())?)?;
-        budgeted_sort(&mut starts, budget, |_, _| 0, |a, b| a.va.0.cmp(&b.va.0))?;
+        budgeted_sort(
+            &mut starts,
+            budget,
+            |_, _| 0,
+            |a, b| {
+                crate::look();
+                a.va.0.cmp(&b.va.0)
+            },
+        )?;
         Ok(starts)
     }
 }
@@ -954,6 +962,39 @@ mod tests {
             assert!(export_names_by_rva(&exports, &mut short).is_err());
             assert_eq!(looked(), 0);
         }
+    }
+
+    /// The bound of the sort of the starts is paid before the sort compares
+    /// any of them.
+    #[test]
+    fn the_sort_of_the_starts_is_paid_before_it_compares() {
+        const STARTS: u32 = 100;
+        let bound = sort_bound(STARTS as usize).unwrap();
+        let sorted = |work: u64| {
+            let mut setup = Budget::default();
+            let mut starts = StartSet::new();
+            for index in 0..STARTS {
+                starts
+                    .insert(
+                        &mut setup,
+                        Va(u64::from(index) * 16),
+                        StartEvidence::PROLOGUE,
+                    )
+                    .unwrap();
+            }
+            let mut budget = Budget::new(Limits {
+                work,
+                ..Limits::default()
+            });
+            forget_looks();
+            (starts.into_sorted(&mut budget).is_ok(), looked())
+        };
+        // one unit per start copied, then the bound of the sort
+        let whole = u64::from(STARTS) + bound;
+        assert_eq!(sorted(whole - 1), (false, 0));
+        let (done, compared) = sorted(whole);
+        assert!(done);
+        assert!(compared > 0 && compared <= bound, "{compared}");
     }
 
     #[test]
