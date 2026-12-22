@@ -36,13 +36,15 @@ spans borrow one mapped file region and are decoded only when a line is built. R
 `memmem` and `memchr` scans, Unicode classification, `repr` construction, sorting and
 output buffers all charge the budget before the work. Line and label sorts also charge
 the compared width, not only the number of comparisons. The list of the export names by
-address pays one unit per name before it visits any. Relocation targets are read
-through `Relocations::scan_highlow`, which avoids materializing one record per relocation
-in large packages. The section table is searched only for a target outside the headers
-or section that held the previous one, and that search is paid before it runs. Unicode printability comes from a generated table for Python 3.14.10
-`unicodedata` 16.0.0, not from a hand-written approximation. Partial or invalid resource
-and relocation recovery is kept in the analysis result and reported on stderr, while
-stdout stays identical for valid files.
+address pays, before it visits any, one unit per name and the search of its ordinal
+among the slots without an address. Relocation targets are read through
+`Relocations::scan_highlow`, which avoids materializing one record per relocation in
+large packages. The section table is searched only for a target outside the headers or
+section that held the previous one, and that search is paid before it runs. Unicode
+printability comes from a generated table for Python 3.14.10 `unicodedata` 16.0.0, not
+from a hand-written approximation. Partial or invalid resource and relocation recovery
+is kept in the analysis result and reported on stderr, while stdout stays identical for
+valid files.
 
 ## Reference index, str and flags
 
@@ -300,13 +302,14 @@ Queries use binary search over one sorted vector. Aliases keep separate export r
 into one start with all evidence bits.
 
 Starts are collected in a budgeted hash table and sorted once. The index charges
-memory, every export entry, per-candidate work, rejection paths, hash growth,
-transfer, comparisons and sorting. The sort of the starts is charged by its worst case before it
-runs, since the order in which the table yields them changes between processes, so the work of a
-build depends only on the image. Queries by binary search are not charged by the index. Consumers
-that iterate `starts`, `metadata_starts`, `candidate_starts`, `exports` or
-repeat `previous_start`/`next_start` must charge their own work first. No CFG,
-block recovery, exception handler or jump-table logic is part of this stage.
+memory, every export entry and the search of its ordinal among the slots without an
+address, per-candidate work, rejection paths, hash growth, transfer, comparisons and
+sorting. The sort of the starts is charged by its worst case before it runs, since the
+order in which the table yields them changes between processes, so the work of a build
+depends only on the image. Queries by binary search are not charged by the index.
+Consumers that iterate `starts`, `metadata_starts`, `candidate_starts`, `exports` or
+repeat `previous_start`/`next_start` must charge their own work first. No CFG, block
+recovery, exception handler or jump-table logic is part of this stage.
 
 ## VMT and RTTI
 

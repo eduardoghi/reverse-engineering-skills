@@ -803,8 +803,10 @@ pub(crate) fn export_names_by_rva<'a>(
     exports: &ExportTable<'a>,
     budget: &mut Budget,
 ) -> Result<Vec<(Rva, usize, &'a [u8])>> {
-    // One unit per name visited, the names left out of the list included.
-    budget.work(exports.names().len() as u64)?;
+    // One unit per name visited, the names left out of the list included, and
+    // the search of its ordinal among the slots without an address.
+    let per_name = 1 + exports.ordinal_work();
+    budget.work((exports.names().len() as u64).saturating_mul(per_name))?;
     let mut names = Vec::new();
     for (index, entry) in exports.names().iter().enumerate() {
         if let Some(ExportTarget::Address(rva)) = exports.by_ordinal(entry.ordinal) {

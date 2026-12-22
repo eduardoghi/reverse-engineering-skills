@@ -433,6 +433,8 @@ fn collect_exports<'a>(
             continue;
         }
         let kind = classify_export_name(bytes);
+        // the search of the ordinal among the slots without an address
+        budget.work(exports.ordinal_work())?;
         let Some(ExportTarget::Address(rva)) = exports.by_ordinal(name.ordinal) else {
             continue;
         };
@@ -838,8 +840,121 @@ fn boundary_reason(image: &PeView<'_>, va: Va, budget: &mut Budget) -> Result<Bo
 }
 
 #[cfg(test)]
+#[allow(clippy::duplicate_mod)]
+#[path = "../tests/support/locate_images.rs"]
+mod locate_images;
+
+#[cfg(test)]
 mod tests {
+    use super::locate_images::{self, Pe, TEXT_RVA};
     use super::*;
+    use crate::Limits;
+    use crate::strings::export_names_by_rva;
+
+    fn looked() -> u64 {
+        crate::LOOKED.with(std::cell::Cell::get)
+    }
+
+    fn forget_looks() {
+        crate::LOOKED.with(|looked| looked.set(0));
+    }
+
+    /// An image with `names` export names, the first `forwarders` of them of
+    /// forwarders and the rest of data in code, which no other search of the
+    /// image is made for.
+    fn image_with_forwarders(names: u32, forwarders: u32) -> Vec<u8> {
+        // the end of the data section, inside the export directory once it is
+        // stretched to there
+        let text = locate_images::DATA_RVA + locate_images::DATA_RAW as u32 - 4;
+        let mut pe = Pe::new();
+        pe.code(TEXT_RVA, &[0xc3]);
+        for at in 0..names {
+            let target = if at < forwarders { text } else { TEXT_RVA };
+            pe.export(&format!("@Unit@_data{at:03}"), target);
+        }
+        let mut data = pe.build();
+        let size = text + 4 - locate_images::EXPORT_RVA;
+        locate_images::put32(&mut data, locate_images::OPTIONAL + 100, size);
+        let at = locate_images::HEADERS
+            + locate_images::TEXT_RAW
+            + (text - locate_images::DATA_RVA) as usize;
+        data[at..at + 4].copy_from_slice(b"A.b\0");
+        data
+    }
+
+    /// Both walks of the export names that search an ordinal, the index and
+    /// the list by address, pay for each name the search among the slots
+    /// without an address before they search any.
+    #[test]
+    fn each_search_of_an_ordinal_is_paid_before_it_runs() {
+        const NAMES: u32 = 64;
+        for forwarders in [0, 1, 40] {
+            let data = image_with_forwarders(NAMES, forwarders);
+            let mut parse = Budget::default();
+            let image = PeView::parse(&data, &mut parse).unwrap();
+            let exports = ExportTable::parse(&image, &mut parse).unwrap();
+            let imports = ImportTable::parse(&image, &mut parse).unwrap();
+            assert_eq!(exports.names().len(), NAMES as usize);
+            let search = match forwarders {
+                0 => 0,
+                count => crate::cfg::search_work(count as usize),
+            };
+            assert_eq!(exports.ordinal_work(), search);
+            let read: u64 = exports
+                .names()
+                .iter()
+                .map(|name| name.name.len() as u64 + 1)
+                .sum();
+            let collect = |budget: &mut Budget| {
+                forget_looks();
+                collect_exports(
+                    &image,
+                    &exports,
+                    &imports,
+                    budget,
+                    &mut StartSet::new(),
+                    &mut Exported::default(),
+                    &mut TargetCounts::default(),
+                )
+            };
+            let mut budget = Budget::default();
+            collect(&mut budget).unwrap();
+            assert_eq!(budget.used().work, read + u64::from(NAMES) * search);
+            assert!(looked() <= u64::from(NAMES) * search, "{}", looked());
+            assert_eq!(looked() == 0, forwarders == 0);
+
+            let listed = (NAMES - forwarders) as usize;
+            let mut sorting = Budget::default();
+            sorting.sort(listed).unwrap();
+            let mut budget = Budget::default();
+            forget_looks();
+            let names = export_names_by_rva(&exports, &mut budget).unwrap();
+            assert_eq!(names.len(), listed);
+            let walk = u64::from(NAMES) * (1 + search);
+            assert_eq!(budget.used().work, walk + sorting.used().work);
+            assert!(looked() <= u64::from(NAMES) * search, "{}", looked());
+            assert_eq!(looked() == 0, forwarders == 0);
+
+            if forwarders == 0 {
+                continue;
+            }
+            // one unit short of what comes before the first search, none runs
+            let first = exports.names()[0].name.len() as u64 + 1;
+            let mut short = Budget::new(Limits {
+                work: first + search - 1,
+                ..Limits::default()
+            });
+            assert!(collect(&mut short).is_err());
+            assert_eq!(looked(), 0);
+            let mut short = Budget::new(Limits {
+                work: walk - 1,
+                ..Limits::default()
+            });
+            forget_looks();
+            assert!(export_names_by_rva(&exports, &mut short).is_err());
+            assert_eq!(looked(), 0);
+        }
+    }
 
     #[test]
     fn evidence_flags_are_composable() {
