@@ -542,7 +542,9 @@ still applies.
 `--check-paths` fails if an executable holds the source tree, the cargo home, the
 rustup home, the sysroot, the home or the temporary build directory, or any path under a
 `home`, `Users`, `.cargo` or `.rustup` directory, in 8 bits or in UTF-16 and with
-either separator. The message names the kind of path and never the path.
+either separator. The message names the kind of path and never the path. A
+directory already called `/cargo` or `/bpl-xref` is not searched, since the remaps
+write that name.
 
 `--verify` runs that check, then builds from two source trees and compares SHA-256
 on the same host and toolchain. CI runs `--verify` on Ubuntu and `--check-paths`

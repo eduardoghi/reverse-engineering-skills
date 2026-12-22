@@ -91,6 +91,12 @@ class HostPathTests(unittest.TestCase):
             found = {path for label, path in directories if label == "the sysroot"}
             self.assertEqual(found, {str(base / "link"), str(base / "real")})
 
+    def test_a_directory_that_already_has_a_virtual_name_is_not_searched(self):
+        with mock.patch.dict(os.environ, {"CARGO_HOME": "/cargo"}):
+            directories = build.host_directories(Path("/bpl-xref"), SOURCE / "work", SOURCE / "toolchain")
+        data = b"\0/cargo/registry/src/index/memchr/src/lib.rs\0/bpl-xref/src/lib.rs\0"
+        self.assertEqual(build.host_paths(data, directories), [])
+
     def test_the_directories_of_the_build_skip_a_filesystem_root(self):
         with mock.patch.object(build.Path, "home", return_value=Path(os.path.abspath(os.sep))):
             directories = build.host_directories(SOURCE, SOURCE / "work", SOURCE / "toolchain")

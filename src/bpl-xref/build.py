@@ -12,6 +12,8 @@ import tomllib
 
 HERE = Path(__file__).resolve().parent
 BINARIES = ("bpl-pe-inspect", "bpl-xref")
+# What the executables say instead of the source tree and of the cargo home.
+SOURCE_NAME, CARGO_HOME_NAME = "/bpl-xref", "/cargo"
 
 # Shapes of a path under some user's account. They name no user, so they also find another host's.
 USER_PATHS = (
@@ -46,7 +48,7 @@ def remap_flags(source, home, sysroot, commit):
     # by the virtual name below, which is what both give here.
     library = sysroot / "lib" / "rustlib" / "src" / "rust"
     # rustc applies the last prefix that matches, so a directory inside another one comes after it.
-    prefixes = sorted([(str(home), "/cargo"), (str(source), "/bpl-xref"), (str(library), f"/rustc/{commit}")],
+    prefixes = sorted([(str(home), CARGO_HOME_NAME), (str(source), SOURCE_NAME), (str(library), f"/rustc/{commit}")],
                       key=lambda pair: len(pair[0]))
     return [f"--remap-path-prefix={directory}={name}" for directory, name in prefixes]
 
@@ -76,8 +78,8 @@ def host_directories(source, work, sysroot):
     found = []
     for label, path in named:
         for form in sorted({os.path.abspath(path), os.path.realpath(path)}):
-            # A filesystem root is part of every path.
-            if os.path.dirname(form) != form:
+            # A filesystem root is part of every path, and a directory with a virtual name is what the remaps write.
+            if os.path.dirname(form) != form and form not in (SOURCE_NAME, CARGO_HOME_NAME):
                 found.append((label, form))
     return found
 
