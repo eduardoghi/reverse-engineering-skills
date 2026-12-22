@@ -1032,6 +1032,9 @@ the chain does not tell them from the ones that have fewer:
   program may have tested the value in memory, before it was stored there, or
   in a called function that does not return. None of the 5,187 table jumps
   measured in 21 binaries and 17 public Delphi packages has this form;
+- a mask below a branch or a call that has nothing to do with the value, as in
+  `test edx, edx; je; and eax, 7`, or below a write that combines it with
+  another register, as in `add eax, ecx; and eax, 3`;
 - a mask below a tighter test, when another way into the mask brings the values
   that the test leaves out, since only the instructions that fall into the mask
   are read;
