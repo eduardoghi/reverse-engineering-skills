@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::mem::size_of;
+use std::ops::Range;
 
 use memchr::{memchr_iter, memmem};
 
@@ -781,13 +782,7 @@ fn plan_resstrings(
             let rendered = repr_with_budget(&text.text, budget)?;
             budgeted_format(budget, rendered.len() + 5, || format!(" in {rendered}"))?
         };
-        let start = catalog
-            .resources
-            .partition_point(|other| other.id < text.id);
-        let end = catalog
-            .resources
-            .partition_point(|other| other.id <= text.id);
-        let languages = end - start;
+        let languages = entries_of(&catalog.resources, text.id, |other| other.id, budget)?.len();
         let language = if languages > 1 {
             match text.language {
                 Some(language) => {
@@ -811,9 +806,8 @@ fn plan_resstrings(
             )
         })?;
         out.line(budget, line)?;
-        let rec_start = catalog.records.partition_point(|&(id, _)| id < text.id);
-        let rec_end = catalog.records.partition_point(|&(id, _)| id <= text.id);
-        if rec_start == rec_end {
+        let records = entries_of(&catalog.records, text.id, |&(id, _)| id, budget)?;
+        if records.is_empty() {
             out.line(
                 budget,
                 "    no resourcestring record, the string table may not come from Delphi code"
@@ -823,7 +817,7 @@ fn plan_resstrings(
         }
         // The search of a name, and one more look at the entry that it finds.
         let name_search = search_work(catalog.export_names.len()).saturating_add(1);
-        for &(_, record_va) in &catalog.records[rec_start..rec_end] {
+        for &(_, record_va) in &catalog.records[records] {
             let name = match image.va_to_rva(record_va) {
                 Some(rva) => {
                     budget.work(name_search)?;
@@ -843,8 +837,7 @@ fn plan_resstrings(
                     budgeted_format(budget, 32, || format!("    record 0x{:08x}", record_va.0))?;
                 out.line(budget, line)?;
             }
-            let lookup = u64::from((groups.len().max(1) as u64).ilog2() + 1);
-            budget.work(lookup)?;
+            budget.work(search_work(groups.len()))?;
             let group = groups.binary_search_by_key(&record_va, |&(target, _)| target);
             if let Ok(index) = group {
                 out.references(budget, groups[index].1.iter().copied())?;
@@ -859,6 +852,20 @@ fn plan_resstrings(
         }
     }
     Ok(())
+}
+
+/// The entries of `sorted`, in the order of their ids, whose id is `id`. Both
+/// searches are paid before they run.
+fn entries_of<T>(
+    sorted: &[T],
+    id: i64,
+    key: impl Fn(&T) -> i64,
+    budget: &mut Budget,
+) -> Result<Range<usize>> {
+    budget.work(search_work(sorted.len()).saturating_mul(2))?;
+    let start = sorted.partition_point(|entry| key(entry) < id);
+    let end = sorted.partition_point(|entry| key(entry) <= id);
+    Ok(start..end)
 }
 
 type RefGroups = Vec<(Va, Vec<Reference>)>;
@@ -1094,11 +1101,8 @@ fn resource_plan<'a>(
     }
     let mut wanted = Vec::new();
     for text in &matches {
-        let lookup = u64::from((catalog.records.len().max(1) as u64).ilog2() + 1);
-        budget.work(lookup.saturating_mul(2))?;
-        let start = catalog.records.partition_point(|&(id, _)| id < text.id);
-        let end = catalog.records.partition_point(|&(id, _)| id <= text.id);
-        for &(_, va) in &catalog.records[start..end] {
+        let records = entries_of(&catalog.records, text.id, |&(id, _)| id, budget)?;
+        for &(_, va) in &catalog.records[records] {
             budget.push(&mut wanted, va)?;
         }
     }
@@ -1859,31 +1863,96 @@ mod tests {
         assert_eq!(crate::LOOKED.get(), 0);
     }
 
-    /// The work of the lines of one resourcestring with three records, among
-    /// `names` named exports of which none is at a record.
-    fn resstring_work(names: u32) -> u64 {
-        let data = string_table::table_image(b"\x01\0Q\0");
+    #[test]
+    fn both_searches_of_an_id_are_paid_before_they_run() {
+        for len in [0, 1, 2, 3, 7, 63, 64, 65, 1000] {
+            // Each id three times, so that a range has several entries.
+            let sorted: Vec<i64> = (0..len as i64).map(|n| n / 3).collect();
+            let need = 2 * search_work(len);
+            for id in -1..=len as i64 / 3 + 1 {
+                let search = |budget: &mut Budget| {
+                    crate::LOOKED.set(0);
+                    entries_of(
+                        &sorted,
+                        id,
+                        |&entry| {
+                            crate::look();
+                            entry
+                        },
+                        budget,
+                    )
+                };
+                let mut budget = Budget::default();
+                let found = search(&mut budget).unwrap();
+                assert!(crate::LOOKED.get() <= need, "len {len}, id {id}");
+                assert_eq!(budget.used().work, need);
+                assert_eq!(
+                    sorted[found],
+                    sorted
+                        .iter()
+                        .copied()
+                        .filter(|&n| n == id)
+                        .collect::<Vec<_>>()
+                );
+                let mut short = Budget::new(Limits {
+                    work: need - 1,
+                    ..Limits::default()
+                });
+                assert!(search(&mut short).is_err());
+                assert_eq!(crate::LOOKED.get(), 0);
+            }
+        }
+    }
+
+    /// The image of one string table, its records at these RVAs and an address
+    /// that only the data refers to.
+    const RECORDS: u64 = string_table::BASE + 0x1310;
+    const REFERENCED: u64 = string_table::BASE + 0x1320;
+
+    /// The work of the lines of one resourcestring with three records, at
+    /// `records` and the two addresses after it, among `names` named exports of
+    /// which none is at a record and `others` more texts and records of other
+    /// ids. `referenced` asks for the references of one more address, which no
+    /// record of the text has. The search of the references and their grouping
+    /// are not counted.
+    fn resstring_work(records: u64, names: u32, others: i64, referenced: bool) -> u64 {
+        let mut data = string_table::table_image(b"\x01\0Q\0");
+        string_table::put_u32(&mut data, string_table::at(0x1400), REFERENCED as u32);
         let mut budget = Budget::default();
         let image = PeView::parse(&data, &mut budget).unwrap();
         let exports = ExportTable::parse(&image, &mut budget).unwrap();
         let mut catalog = crate::strings::catalog(&image, &exports, &mut budget).unwrap();
-        let id = catalog.resources[0].id;
-        let records = [0x1310, 0x1314, 0x1318].map(|rva| Va(string_table::BASE + rva));
-        catalog.records = records.map(|record| (id, record)).to_vec();
+        let text = catalog.resources[0].clone();
+        let records = [0, 4, 8].map(|offset| Va(records + offset));
+        catalog.records = records.map(|record| (text.id, record)).to_vec();
+        for other in 1..=others {
+            let mut next = text.clone();
+            next.id += other;
+            catalog.records.push((next.id, Va(RECORDS)));
+            catalog.resources.push(next);
+        }
         catalog.export_names = (0..names)
             .map(|n| (Rva(0x10_0000 + n), n as usize, b"x".as_slice()))
             .collect();
+        let mut wanted = records.to_vec();
+        if referenced {
+            wanted.push(Va(REFERENCED));
+        }
         let mut index = ReferenceIndex::build(&image, &mut budget).unwrap();
-        index
-            .prepare_targets(&image, &records, &mut budget)
+        index.prepare_targets(&image, &wanted, &mut budget).unwrap();
+        let mut apart = Budget::default();
+        let refs = index
+            .references_with_target(&image, &wanted, &mut apart)
             .unwrap();
+        let groups = group_refs(refs, &mut apart).unwrap();
+        assert_eq!(groups.len(), usize::from(referenced));
         let resources = ResourcePlan {
             needle: "Q",
             needle_repr: "'Q'",
-            matches: vec![&catalog.resources[0]],
-            wanted: records.to_vec(),
+            matches: vec![&text],
+            wanted,
         };
-        let before = budget.used().work;
+        let mut budget = Budget::default();
         let mut plan = Plan::default();
         plan_resstrings(
             &mut plan,
@@ -1894,20 +1963,54 @@ mod tests {
             &mut budget,
         )
         .unwrap();
-        budget.used().work - before
+        budget.used().work - apart.used().work
     }
 
     #[test]
-    fn each_record_pays_the_search_of_its_export_name() {
-        let none = resstring_work(0);
-        // Three records, each with a search among ten and thirteen bits of names.
+    fn a_resourcestring_line_pays_each_search_it_makes() {
+        let base = resstring_work(RECORDS, 0, 0, false);
+        // Each of the three records pays the search among the names, with one
+        // more look, and a record outside the image has no name to search.
         assert_eq!(
-            resstring_work(1023) - none,
-            3 * (search_work(1023) - search_work(0))
+            base - resstring_work(string_table::BASE - 0x1_0000, 0, 0, false),
+            3 * (search_work(0) + 1)
         );
+        for names in [1023, 4096] {
+            assert_eq!(
+                resstring_work(RECORDS, names, 0, false) - base,
+                3 * (search_work(names as usize) - search_work(0))
+            );
+        }
+        // Two searches among the texts and two among the records.
         assert_eq!(
-            resstring_work(4096) - none,
-            3 * (search_work(4096) - search_work(0))
+            resstring_work(RECORDS, 0, 1000, false) - base,
+            2 * (search_work(1001) - search_work(1)) + 2 * (search_work(1003) - search_work(3))
+        );
+        // Each record searches the references of its address.
+        assert_eq!(
+            resstring_work(RECORDS, 0, 0, true) - base,
+            3 * (search_work(1) - search_work(0))
+        );
+    }
+
+    #[test]
+    fn each_resourcestring_pays_the_search_of_its_records() {
+        let data = string_table::table_image(b"\x01\0Q\0");
+        let mut budget = Budget::default();
+        let image = PeView::parse(&data, &mut budget).unwrap();
+        let exports = ExportTable::parse(&image, &mut budget).unwrap();
+        let mut catalog = crate::strings::catalog(&image, &exports, &mut budget).unwrap();
+        let other = (catalog.resources[0].id + 1, Va(RECORDS));
+        let mut work = |records: Vec<(i64, Va)>| {
+            catalog.records = records;
+            let mut budget = Budget::default();
+            let (matches, wanted) = resource_plan(&catalog, "Q", &mut budget).unwrap();
+            assert_eq!((matches.len(), wanted.len()), (1, 0));
+            budget.used().work
+        };
+        assert_eq!(
+            work(vec![other]) - work(Vec::new()),
+            2 * (search_work(1) - search_work(0))
         );
     }
 

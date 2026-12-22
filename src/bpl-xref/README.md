@@ -78,9 +78,11 @@ them. Both merges are paid before they are built. A short needle held by many
 literals can still be refused, by memory, since the lines of its matches are
 kept until the claims are answered.
 
-The export names that these commands read are paid too. The list of the exports
-around a site pays each name before classifying it, whether or not it is
-listed, and `str` pays the search of the name of each resourcestring record.
+The export names that `str` and `calls` read are paid too. The list of the
+exports around a site pays each name before classifying it, whether or not it is
+listed. A resourcestring line of `str` pays each search before making it, of its
+id among the texts and the records and, for each record, of its export name and
+of its references.
 
 A frame stub that links an owner adds where the stub starts. The nearest
 prologue (`55 8b ec` before the site in its section) and the exports around the
