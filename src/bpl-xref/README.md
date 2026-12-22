@@ -19,6 +19,9 @@ and safe to write to a terminal. The text is a development format.
 
 ## Command line
 
+The first `--` ends the options of every command, so a file or a needle that starts with
+a dash can follow it, as in `bpl-xref str FILE -- -x`. It stands after the command name.
+
 When the reader of standard output closes the pipe, as in `bpl-xref ... | head`, the
 command ends without a message and with status 141, the one a shell shows for a program
 that `SIGPIPE` ended. The Rust runtime ignores the signal, so the binary tells the case

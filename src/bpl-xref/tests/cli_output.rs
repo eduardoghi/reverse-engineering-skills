@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
-//! What the command line does when its output cannot be written.
+//! The command line. What it does with an output that cannot be written, with
+//! text from outside in its errors and with `--`.
 
 use std::ffi::{OsStr, OsString};
 use std::io::Read;
@@ -554,6 +555,111 @@ fn an_unknown_name_is_quoted_with_escapes() {
              nor an export name\n",
             "{command}"
         );
+    }
+    std::fs::remove_file(path).unwrap();
+}
+
+/// The stdout of `args`, which succeed.
+fn answer(file: &Path, args: &[&str]) -> Vec<u8> {
+    let ran = run(file, args, Sink::Read, Sink::Read);
+    assert_eq!(ran.status, Some(0), "{args:?} {}", text(&ran.stderr));
+    ran.stdout
+}
+
+#[test]
+fn two_dashes_end_the_options_of_every_command() {
+    let path = image("dashes");
+    for &args in ANSWERS {
+        let plain = answer(&path, args);
+        // The options stay before the dashes, where they are still options.
+        let (options, names): (Vec<&str>, Vec<&str>) =
+            args[1..].iter().partition(|arg| arg.starts_with("--"));
+        let mut dashed = vec![args[0]];
+        dashed.extend(options);
+        dashed.push("--");
+        dashed.extend(names);
+        assert_eq!(answer(&path, &dashed), plain, "{dashed:?}");
+    }
+    // Between the positionals too.
+    assert_eq!(
+        answer(&path, &["strings", "{file}", "--"]),
+        answer(&path, &["strings", "{file}"])
+    );
+    assert_eq!(
+        answer(&path, &["flags", "{file}", "--", "401000", "402000"]),
+        answer(&path, &["flags", "{file}", "401000", "402000"])
+    );
+    // What follows is a name, even one that asks for help.
+    let not_found = std::fs::metadata("--help").unwrap_err();
+    for args in [
+        &["strings", "--", "--help"][..],
+        &["flags", "--", "--help"],
+        &["str", "--", "--help", "1"],
+        &["calls", "--", "--help", "1"],
+        &["dfm", "--", "--help", "1"],
+        &["vmt", "--", "--help", "1"],
+        &["enum", "--", "--help", "1"],
+        &["case", "--", "--help", "1"],
+        &["fingerprint", "--", "--help", "1"],
+    ] {
+        let ran = run(&path, args, Sink::Read, Sink::Read);
+        assert_eq!(
+            (ran.status, text(&ran.stderr)),
+            (Some(1), format!("bpl-xref: --help: {not_found}\n")),
+            "{args:?}"
+        );
+    }
+    // A needle that starts with a dash.
+    for needle in ["-x", "-h", "--"] {
+        let ran = run(
+            &path,
+            &["str", "{file}", "--", needle],
+            Sink::Read,
+            Sink::Read,
+        );
+        assert_eq!(
+            (ran.status, text(&ran.stderr)),
+            (Some(1), "bpl-xref: no match\n".to_owned()),
+            "{needle}"
+        );
+    }
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn two_dashes_leave_the_usage_errors_of_argparse() {
+    let path = image("usage");
+    let os = OsStr::new;
+    for (args, tail) in [
+        (
+            &["strings", "--"][..],
+            "error: the following arguments are required: file\n",
+        ),
+        (
+            &["flags", "--"],
+            "error: the following arguments are required: file\n",
+        ),
+        (
+            &["strings", "--", "a", "-h"],
+            "error: unrecognized arguments: -h\n",
+        ),
+        (
+            &["flags", "--", "a", "1", "2", "--"],
+            "error: unrecognized arguments: --\n",
+        ),
+        (
+            &["fingerprint", "f", "0", "--depth", "--"],
+            "error: argument --depth: expected one argument\n",
+        ),
+    ] {
+        let args: Vec<&OsStr> = args.iter().map(|&arg| os(arg)).collect();
+        let (status, stderr) = refused(&args);
+        assert_eq!(status, Some(2), "{args:?}");
+        assert!(stderr.ends_with(tail), "{args:?} {stderr:?}");
+    }
+    // Help before the dashes is still help.
+    for command in COMMANDS {
+        assert!(!answer(&path, &[command, "-h", "--"]).is_empty());
     }
     std::fs::remove_file(path).unwrap();
 }

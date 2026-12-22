@@ -420,13 +420,27 @@ options:
 
 const CASE_USAGE: &str = "usage: bpl-xref case [-h] file addr [addr ...]";
 
-fn strings(mut args: Vec<OsString>) -> ExitCode {
-    if args
-        .iter()
-        .any(|arg| arg == OsStr::new("-h") || arg == OsStr::new("--help"))
-    {
-        return help(STRINGS_HELP);
+/// The arguments of a command whose only option is help, `None` when help is
+/// asked. The first `--` ends the options.
+fn positionals(args: Vec<OsString>) -> Option<Vec<OsString>> {
+    let mut positional = Vec::new();
+    let mut literal = false;
+    for arg in args {
+        if !literal && arg == OsStr::new("--") {
+            literal = true;
+        } else if !literal && (arg == OsStr::new("-h") || arg == OsStr::new("--help")) {
+            return None;
+        } else {
+            positional.push(arg);
+        }
     }
+    Some(positional)
+}
+
+fn strings(args: Vec<OsString>) -> ExitCode {
+    let Some(mut args) = positionals(args) else {
+        return help(STRINGS_HELP);
+    };
     let path = match args.len() {
         0 => {
             return finish(
@@ -568,13 +582,10 @@ fn calls(args: Vec<OsString>) -> ExitCode {
     }
 }
 
-fn flags(mut args: Vec<OsString>) -> ExitCode {
-    if args
-        .iter()
-        .any(|arg| arg == OsStr::new("-h") || arg == OsStr::new("--help"))
-    {
+fn flags(args: Vec<OsString>) -> ExitCode {
+    let Some(mut args) = positionals(args) else {
         return help(FLAGS_HELP);
-    }
+    };
     if args.len() > 3 {
         return finish(
             2,
@@ -845,7 +856,8 @@ fn fingerprint(args: Vec<OsString>) -> ExitCode {
         } else if text == "-h" || text == "--help" {
             return help(FINGERPRINT_HELP);
         } else if text == "--depth" {
-            match args.next() {
+            // `--` ends the options, so it is not the value of one.
+            match args.next().filter(|value| value.as_os_str() != "--") {
                 Some(value) => depth = Some(value),
                 None => return usage("argument --depth: expected one argument"),
             }
