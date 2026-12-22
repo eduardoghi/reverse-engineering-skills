@@ -1038,6 +1038,8 @@ fn claims_agree_with_an_independent_oracle_over_generated_candidates() {
             }
         ) {
             assert!(!cut);
+            // No other start settles where the table ends.
+            assert_eq!(both.owner.exclusion_request(Va(SITE)), None);
             owners_in_table += 1;
         }
         if let SiteClaim::Unverified(SiteDoubt::ProbablyInside {
@@ -1047,6 +1049,7 @@ fn claims_agree_with_an_independent_oracle_over_generated_candidates() {
         }) = both.site
         {
             assert!(!cut && spec_table_end(Says::Covered(within), relocated));
+            assert_eq!(both.site.exclusion_request(Va(SITE)), None);
             sites_in_table += 1;
         }
         if !both.site.is_omitted()

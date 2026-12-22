@@ -551,6 +551,43 @@ fn an_index_table_hides_no_branch() {
     assert!(lists(&data, INDEX, INDEX + 0x12));
 }
 
+#[test]
+fn an_entry_that_no_index_names_needs_its_relocation() {
+    // cmp eax, 1; ja END; movzx eax, byte [eax + INDEX]; jmp [eax*4 + TABLE],
+    // with the indexes 0 and 2. The claim takes every entry for relocated.
+    const INDEX: u32 = 0x1500;
+    for relocated in [true, false] {
+        let mut pe = Pe::new();
+        let mut code = Code {
+            pe: &mut pe,
+            at: START,
+        };
+        let site = code
+            .raw("83f801")
+            .short(JA, END)
+            .raw("0fb680 00000000")
+            .dispatch();
+        pe.pointer(site - 4, INDEX).pointer(site + 3, TABLE);
+        for entry in 0..3 {
+            pe.pointer(TABLE + 4 * entry, BODIES);
+        }
+        if !relocated {
+            pe.relocations.retain(|&rva| rva != TABLE + 4);
+        }
+        pe.code(INDEX, &[0, 2]);
+        pe.code(END, &[0xc3]).code(BODIES, &[0xc3]);
+        pe.export("Dispatch", START);
+        match outcome(&pe.build(), site) {
+            CaseOutcome::Map(map) => assert!(relocated && map.bound == 2, "{map:?}"),
+            CaseOutcome::Refused { reason, .. } => {
+                assert!(!relocated);
+                assert_eq!(reason, UnresolvedReason::JumpTableUnrelocated);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
 /// An exported function that bounds its selector and jumps through a table,
 /// or runs `other` when a parameter is zero. `other` receives the address of
 /// the jump. Returns the image and the jump.
@@ -599,6 +636,12 @@ fn a_transfer_to_another_function_inside_the_chain_leaves_no_bound() {
     // jmp jump, where another function starts
     let (mut pe, site) = chain_beside(|code, jump| {
         code.short(0xeb, jump);
+    });
+    pe.export(INNER, site);
+    assert_eq!(doubt(&pe.build()), open);
+    // je jump, where another function starts; ret
+    let (mut pe, site) = chain_beside(|code, jump| {
+        code.short(0x74, jump).raw("c3");
     });
     pe.export(INNER, site);
     assert_eq!(doubt(&pe.build()), open);
