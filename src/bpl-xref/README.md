@@ -1638,8 +1638,8 @@ body of a try/finally keeps the frame pointer that its frame saved, under
 `EbpHandler`, when `CallEffects::handler_ebp` gives the evidence of
 H-EBP-HANDLER and the block of the edge holds the `push ebp` of the frame.
 
-Two known limits let the engine state a wrong value without a hypothesis
-that says so. Both must be closed before a command relies on its values.
+Three known limits let the engine state a wrong value without a hypothesis
+that says so. All must be closed before a command relies on its values.
 
 - A write at a known position through an address that rests on a hypothesis,
   such as an EBP that a call keeps under `AbiBodyUnderAbi`, lists that
@@ -1650,8 +1650,13 @@ that says so. Both must be closed before a command relies on its values.
 - A register that takes the bits of a frame address only through the flags or
   through branches on them is not a frame address for the engine. With ECX a
   frame address and EAX zero, `add ecx, ecx` and `adc eax, eax` repeated 32
-  times copy it to EAX, and the engine calls EAX no frame address. While the frame has not escaped,
-  a write through that register keeps the locals that it changes.
+  times copy it to EAX, and the engine calls EAX no frame address. While the
+  frame has not escaped, a write through that register keeps the locals that
+  it changes, and a load through it is called no frame address even where the
+  local holds one.
+- `clzero` clears the aligned line of 64 bytes that holds its address. The
+  engine takes it for a write of the 64 bytes from the address on, so a
+  position of the line below the address keeps its old value.
 
 Each value lists the hypotheses it used, from the `CallEffects` of each call
 (the convention, a proof by the body under the convention, or a measure of
