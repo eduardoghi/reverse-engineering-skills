@@ -10,8 +10,8 @@
 //! [`claim::flow_doubt`], or work that a quota refused, gives
 //! [`Fingerprint::Partial`], never a digest. An address that only data names,
 //! such as a resourcestring record or a VMT, and that no sign says is a
-//! function gives [`Fingerprint::Data`]. The crate README describes the contract and the differences from the Python
-//! command.
+//! function gives [`Fingerprint::Data`]. The crate README describes the
+//! contract and the differences from the Python command.
 //!
 //! With a depth, the value of a function depends on its depth `d` and on the
 //! ancestors of the chain that lie in `R(f, d)`, the functions reachable from

@@ -1559,8 +1559,8 @@ unknown name exits with status 1 after the lines before it.
 
 An address that only data names has no digest. That is one whose exports are
 all classified as data (resourcestrings, VMTs, RTTI), with no prologue and where
-the index of code has no start. The Python command hashes its bytes when they decode, and this
-command prints instead
+the index of code has no start. The Python command hashes its bytes when they
+decode, and this command prints instead
 
 ```text
 0xADDRESS: no function starts at 0xADDRESS (exported as data)
@@ -1610,10 +1610,10 @@ for the summaries, the reach sets and the memo, about 100 bytes per entry plus
 8 to 24 per address it keeps, and for each open frame, its stack entry and
 the tokens of its callees. The search of the name of each queried address, the
 read of its prologue and the check that it is data are charged by the number of
-names, of sections and of starts before they run. The scan of the chain for a recursion and the
-search of the ancestors in a reach set are charged by the length of the
-chain before they run. The summary of a function reads the calls that its
-flow keeps, so every function is decoded once, by the hashing pass.
+names, of sections and of starts before they run. The scan of the chain for a
+recursion and the search of the ancestors in a reach set are charged by the
+length of the chain before they run. The summary of a function reads the calls
+that its flow keeps, so every function is decoded once, by the hashing pass.
 
 ### Local dataflow
 
