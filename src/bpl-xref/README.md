@@ -25,11 +25,11 @@ a dash can follow it, as in `bpl-xref str FILE -- -x`. It stands after the comma
 When the reader of standard output closes the pipe, as in `bpl-xref ... | head`, the
 command ends without a message and with status 141, the one a shell shows for a program
 that `SIGPIPE` ended. The Rust runtime ignores the signal, so the binary tells the case
-from the error of the write, `BrokenPipe` or, on Windows, `ERROR_BROKEN_PIPE` and
-`ERROR_NO_DATA`. Any other error of the output, such as a full disk, prints
-`bpl-xref: cannot write output: ERROR` and exits with status 1, without naming the file
-that was analysed. Both rules hold for the help texts too. A command that has nothing to
-write to a closed pipe keeps its own status and message.
+from the error of the write, of kind `BrokenPipe`, which the standard library also gives
+to `ERROR_BROKEN_PIPE` and `ERROR_NO_DATA` on Windows. Any other error of the output,
+such as a full disk, prints `bpl-xref: cannot write output: ERROR` and exits with status
+1, without naming the file that was analysed. Both rules hold for the help texts too. A
+command that has nothing to write to a closed pipe keeps its own status and message.
 
 Diagnostics go to standard error under the same rules. A closed pipe there, as in
 `2>&1 | head`, also gives status 141. A diagnostic lost to any other error leaves a

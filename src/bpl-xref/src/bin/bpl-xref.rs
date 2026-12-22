@@ -54,17 +54,10 @@ fn main() -> ExitCode {
 /// for a program that `SIGPIPE` ended.
 const CLOSED_PIPE: u8 = 141;
 
-/// What Windows answers a write to a pipe whose reader closed it.
-const ERROR_BROKEN_PIPE: i32 = 109;
-const ERROR_NO_DATA: i32 = 232;
-
+/// The standard library gives this kind to `EPIPE` and, on Windows, to
+/// `ERROR_BROKEN_PIPE` and `ERROR_NO_DATA`.
 fn closed_pipe(error: &io::Error) -> bool {
     error.kind() == io::ErrorKind::BrokenPipe
-        || cfg!(windows)
-            && matches!(
-                error.raw_os_error(),
-                Some(ERROR_BROKEN_PIPE | ERROR_NO_DATA)
-            )
 }
 
 /// Standard output, which keeps the error that stopped it. The commands of
