@@ -17,6 +17,17 @@ Use `bpl-pe-inspect --tables` to inspect individual ordinals, aliases, forwarder
 slots and base relocations. Names are hex encoded so arbitrary input bytes are preserved
 and safe to write to a terminal. The text is a development format.
 
+## Command line
+
+When the reader of standard output closes the pipe, as in `bpl-xref ... | head`, the
+command ends without a message and with status 141, the one a shell shows for a program
+that `SIGPIPE` ended. The Rust runtime ignores the signal, so the binary tells the case
+from the error of the write, `BrokenPipe` or, on Windows, `ERROR_BROKEN_PIPE` and
+`ERROR_NO_DATA`. Any other error of the output, such as a full disk, prints
+`bpl-xref: cannot write output: ERROR` and exits with status 1, without naming the file
+that was analysed. Both rules hold for the help texts too. A command that has nothing to
+write to a closed pipe keeps its own status and message.
+
 ## strings
 
 `strings` prints one sorted line per literal and string table entry, without addresses or

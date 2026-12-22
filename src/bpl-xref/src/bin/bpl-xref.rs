@@ -6,7 +6,7 @@
 
 use std::env;
 use std::ffi::{OsStr, OsString};
-use std::io::{self, BufWriter, Write};
+use std::io::{self, BufWriter, StdoutLock, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -32,8 +32,7 @@ fn main() -> ExitCode {
         Some(command) if command == OsStr::new("case") => case(args.collect()),
         Some(command) if command == OsStr::new("fingerprint") => fingerprint(args.collect()),
         Some(command) if command == OsStr::new("-h") || command == OsStr::new("--help") => {
-            print!("{HELP}");
-            ExitCode::SUCCESS
+            help(HELP)
         }
         Some(command) => {
             eprintln!("usage: bpl-xref COMMAND ...\nbpl-xref: error: unknown command {command:?}");
@@ -42,6 +41,119 @@ fn main() -> ExitCode {
         None => {
             eprintln!("usage: bpl-xref COMMAND ...\nbpl-xref: error: a command is required");
             ExitCode::from(2)
+        }
+    }
+}
+
+/// The exit status when the reader of a pipe is gone, the one a shell shows
+/// for a program that `SIGPIPE` ended.
+const CLOSED_PIPE: u8 = 141;
+
+/// What Windows answers a write to a pipe whose reader closed it.
+const ERROR_BROKEN_PIPE: i32 = 109;
+const ERROR_NO_DATA: i32 = 232;
+
+fn closed_pipe(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::BrokenPipe
+        || cfg!(windows)
+            && matches!(
+                error.raw_os_error(),
+                Some(ERROR_BROKEN_PIPE | ERROR_NO_DATA)
+            )
+}
+
+/// Standard output, which keeps the error that stopped it. The commands of
+/// the library return it as their own, without its kind or its source.
+struct Tracked<W> {
+    inner: W,
+    failure: Option<io::Error>,
+}
+
+impl<W: Write> Tracked<W> {
+    fn keep<T>(&mut self, result: io::Result<T>) -> io::Result<T> {
+        match result {
+            // The writer above tries an interrupted call again.
+            Err(error) if error.kind() != io::ErrorKind::Interrupted => {
+                let kind = error.kind();
+                self.failure = Some(error);
+                Err(kind.into())
+            }
+            other => other,
+        }
+    }
+}
+
+impl<W: Write> Write for Tracked<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let result = self.inner.write(buf);
+        self.keep(result)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        let result = self.inner.flush();
+        self.keep(result)
+    }
+}
+
+type Output = BufWriter<Tracked<StdoutLock<'static>>>;
+
+/// Runs `write` over standard output, flushes it and returns what `write`
+/// returned. A write or flush that failed comes first, whatever `write`
+/// made of it. Every answer goes through here.
+fn write_output<T>(write: impl FnOnce(&mut Output) -> T) -> io::Result<T> {
+    let mut out = BufWriter::new(Tracked {
+        inner: io::stdout().lock(),
+        failure: None,
+    });
+    let result = write(&mut out);
+    let flushed = out.flush();
+    // Taking the buffer apart keeps the drop from writing again.
+    let (tracked, _unwritten) = out.into_parts();
+    match tracked.failure {
+        Some(error) => Err(error),
+        None => flushed.map(|()| result),
+    }
+}
+
+/// Ends a run whose answer standard output did not take. A closed pipe ends
+/// it in silence, as `SIGPIPE` would.
+fn output_failed(error: &io::Error) -> ExitCode {
+    if closed_pipe(error) {
+        return ExitCode::from(CLOSED_PIPE);
+    }
+    eprintln!("bpl-xref: cannot write output: {error}");
+    ExitCode::FAILURE
+}
+
+fn help(text: &str) -> ExitCode {
+    match write_output(|out| out.write_all(text.as_bytes())).and_then(|written| written) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => output_failed(&error),
+    }
+}
+
+/// Why a command ended before it gave its whole answer.
+enum Failure {
+    /// The file could not be read or analysed.
+    File(String),
+    /// Standard output did not take the answer.
+    Output(io::Error),
+}
+
+impl From<String> for Failure {
+    fn from(message: String) -> Self {
+        Self::File(message)
+    }
+}
+
+impl Failure {
+    fn exit(self, path: &Path) -> ExitCode {
+        match self {
+            Self::File(message) => {
+                eprintln!("bpl-xref: {}: {message}", path.display());
+                ExitCode::FAILURE
+            }
+            Self::Output(error) => output_failed(&error),
         }
     }
 }
@@ -218,8 +330,7 @@ fn strings(mut args: Vec<OsString>) -> ExitCode {
         .iter()
         .any(|arg| arg == OsStr::new("-h") || arg == OsStr::new("--help"))
     {
-        print!("{STRINGS_HELP}");
-        return ExitCode::SUCCESS;
+        return help(STRINGS_HELP);
     }
     let path = match args.len() {
         0 => {
@@ -243,10 +354,7 @@ fn strings(mut args: Vec<OsString>) -> ExitCode {
     };
     match run_strings(&path) {
         Ok(()) => ExitCode::SUCCESS,
-        Err(message) => {
-            eprintln!("bpl-xref: {}: {message}", path.display());
-            ExitCode::FAILURE
-        }
+        Err(failure) => failure.exit(&path),
     }
 }
 
@@ -257,8 +365,7 @@ fn str(mut args: Vec<OsString>) -> ExitCode {
         if !literal && arg == OsStr::new("--") {
             literal = true;
         } else if !literal && (arg == OsStr::new("-h") || arg == OsStr::new("--help")) {
-            print!("{STR_HELP}");
-            return ExitCode::SUCCESS;
+            return help(STR_HELP);
         } else if !literal && arg.to_string_lossy().starts_with('-') {
             eprintln!(
                 "usage: bpl-xref str [-h] file string [string ...]\nbpl-xref: error: unrecognized arguments: {}",
@@ -286,10 +393,7 @@ fn str(mut args: Vec<OsString>) -> ExitCode {
     }
     match run_str(&path, &needles) {
         Ok(code) => code,
-        Err(message) => {
-            eprintln!("bpl-xref: {}: {message}", path.display());
-            ExitCode::FAILURE
-        }
+        Err(failure) => failure.exit(&path),
     }
 }
 
@@ -320,8 +424,7 @@ fn calls(args: Vec<OsString>) -> ExitCode {
             Some("--") => literal = true,
             // argparse takes an unambiguous prefix of a long option.
             Some("-h" | "--help" | "--hel" | "--he" | "--h") => {
-                print!("{CALLS_HELP}");
-                return ExitCode::SUCCESS;
+                return help(CALLS_HELP);
             }
             Some(text) if calls_option(text) => unrecognized.push(text.to_owned()),
             _ => positional.push(arg),
@@ -357,10 +460,7 @@ fn calls(args: Vec<OsString>) -> ExitCode {
     }
     match run_calls(&path, &targets) {
         Ok(code) => code,
-        Err(message) => {
-            eprintln!("bpl-xref: {}: {message}", path.display());
-            ExitCode::FAILURE
-        }
+        Err(failure) => failure.exit(&path),
     }
 }
 
@@ -369,8 +469,7 @@ fn flags(mut args: Vec<OsString>) -> ExitCode {
         .iter()
         .any(|arg| arg == OsStr::new("-h") || arg == OsStr::new("--help"))
     {
-        print!("{FLAGS_HELP}");
-        return ExitCode::SUCCESS;
+        return help(FLAGS_HELP);
     }
     if args.len() > 3 {
         eprintln!(
@@ -424,10 +523,7 @@ fn flags(mut args: Vec<OsString>) -> ExitCode {
     };
     match run_flags(&path, range) {
         Ok(code) => code,
-        Err(message) => {
-            eprintln!("bpl-xref: {}: {message}", path.display());
-            ExitCode::FAILURE
-        }
+        Err(failure) => failure.exit(&path),
     }
 }
 
@@ -449,8 +545,7 @@ fn dfm(mut args: Vec<OsString>) -> ExitCode {
         if !literal {
             match arg.to_str() {
                 Some("-h") | Some("--help") => {
-                    print!("{DFM_HELP}");
-                    return ExitCode::SUCCESS;
+                    return help(DFM_HELP);
                 }
                 Some("--all") => {
                     options.all = true;
@@ -495,10 +590,7 @@ fn dfm(mut args: Vec<OsString>) -> ExitCode {
     }
     match run_dfm(&path, &options) {
         Ok(code) => code,
-        Err(message) => {
-            eprintln!("bpl-xref: {}: {message}", path.display());
-            ExitCode::FAILURE
-        }
+        Err(failure) => failure.exit(&path),
     }
 }
 
@@ -512,8 +604,7 @@ fn vmt(mut args: Vec<OsString>) -> ExitCode {
             continue;
         }
         if !literal && (arg == OsStr::new("-h") || arg == OsStr::new("--help")) {
-            print!("{VMT_HELP}");
-            return ExitCode::SUCCESS;
+            return help(VMT_HELP);
         }
         if !literal && arg == OsStr::new("--names") {
             names = true;
@@ -550,10 +641,7 @@ fn vmt(mut args: Vec<OsString>) -> ExitCode {
     let options = VmtOptions { classes, names };
     match run_vmt(&path, &options) {
         Ok(code) => code,
-        Err(message) => {
-            eprintln!("bpl-xref: {}: {message}", path.display());
-            ExitCode::FAILURE
-        }
+        Err(failure) => failure.exit(&path),
     }
 }
 
@@ -566,8 +654,7 @@ fn enumerated(mut args: Vec<OsString>) -> ExitCode {
             continue;
         }
         if !literal && (arg == OsStr::new("-h") || arg == OsStr::new("--help")) {
-            print!("{ENUM_HELP}");
-            return ExitCode::SUCCESS;
+            return help(ENUM_HELP);
         }
         if !literal
             && arg
@@ -599,10 +686,7 @@ fn enumerated(mut args: Vec<OsString>) -> ExitCode {
     }
     match run_enum(&path, &types) {
         Ok(code) => code,
-        Err(message) => {
-            eprintln!("bpl-xref: {}: {message}", path.display());
-            ExitCode::FAILURE
-        }
+        Err(failure) => failure.exit(&path),
     }
 }
 
@@ -622,8 +706,7 @@ fn fingerprint(args: Vec<OsString>) -> ExitCode {
         } else if text == "--" {
             literal = true;
         } else if text == "-h" || text == "--help" {
-            print!("{FINGERPRINT_HELP}");
-            return ExitCode::SUCCESS;
+            return help(FINGERPRINT_HELP);
         } else if text == "--depth" {
             match args.next() {
                 Some(value) => depth = Some(value.to_string_lossy().into_owned()),
@@ -668,10 +751,7 @@ fn fingerprint(args: Vec<OsString>) -> ExitCode {
     }
     match run_fingerprint(&path, &functions, depth) {
         Ok(code) => code,
-        Err(message) => {
-            eprintln!("bpl-xref: {}: {message}", path.display());
-            ExitCode::FAILURE
-        }
+        Err(failure) => failure.exit(&path),
     }
 }
 
@@ -684,8 +764,7 @@ fn case(mut args: Vec<OsString>) -> ExitCode {
             continue;
         }
         if !literal && (arg == OsStr::new("-h") || arg == OsStr::new("--help")) {
-            print!("{CASE_HELP}");
-            return ExitCode::SUCCESS;
+            return help(CASE_HELP);
         }
         // As argparse, which takes an argument that looks like a negative
         // number (`-` and a digit, or `-.` and a digit) as a positional.
@@ -731,10 +810,7 @@ fn case(mut args: Vec<OsString>) -> ExitCode {
     }
     match run_case_command(&path, &sites) {
         Ok(code) => code,
-        Err(message) => {
-            eprintln!("bpl-xref: {}: {message}", path.display());
-            ExitCode::FAILURE
-        }
+        Err(failure) => failure.exit(&path),
     }
 }
 
@@ -754,32 +830,30 @@ fn parse_depth(text: &str) -> Option<u32> {
     valid.then(|| digits.replace('_', "").parse().unwrap_or(u32::MAX))
 }
 
-fn run_fingerprint(path: &Path, functions: &[String], depth: u32) -> Result<ExitCode, String> {
+fn run_fingerprint(path: &Path, functions: &[String], depth: u32) -> Result<ExitCode, Failure> {
     let mut file = None;
     let mut budget = Budget::default();
     let image = open_image(path, &mut budget, &mut file, 256 << 20, 512 << 20, false)?;
-    let mut out = BufWriter::new(io::stdout().lock());
-    let result = fingerprint::run(&mut out, &image, functions, depth, &mut budget);
-    out.flush().map_err(|err| err.to_string())?;
+    let result = write_output(|out| fingerprint::run(out, &image, functions, depth, &mut budget))
+        .map_err(Failure::Output)?;
     match result {
         Ok(()) => Ok(ExitCode::SUCCESS),
         Err(err @ fingerprint::CommandError::Unknown(_)) => {
             eprintln!("bpl-xref: {err}");
             Ok(ExitCode::FAILURE)
         }
-        Err(err) => Err(err.to_string()),
+        Err(err) => Err(err.to_string().into()),
     }
 }
 
-fn run_case_command(path: &Path, sites: &[(String, bpl_xref::Va)]) -> Result<ExitCode, String> {
+fn run_case_command(path: &Path, sites: &[(String, bpl_xref::Va)]) -> Result<ExitCode, Failure> {
     let mut file = None;
     let mut budget = Budget::default();
     let image = open_image(path, &mut budget, &mut file, 256 << 20, 512 << 20, false)?;
     let mut analysis = Analysis::new(&image, &mut budget);
-    let mut out = BufWriter::new(io::stdout().lock());
-    let report = run_case(&mut out, &mut analysis, sites);
-    out.flush().map_err(|err| err.to_string())?;
-    let report = report.map_err(|err| err.to_string())?;
+    let report = write_output(|out| run_case(out, &mut analysis, sites))
+        .map_err(Failure::Output)?
+        .map_err(|err| err.to_string())?;
     if let Some((site, cause)) = report.stopped_at.filter(|_| report.not_analyzed > 0) {
         eprintln!(
             "bpl-xref: case: {} of {} sites not analyzed (budget {}, stopped at site 0x{:08x})",
@@ -792,14 +866,13 @@ fn run_case_command(path: &Path, sites: &[(String, bpl_xref::Va)]) -> Result<Exi
     Ok(ExitCode::SUCCESS)
 }
 
-fn run_vmt(path: &Path, options: &VmtOptions) -> Result<ExitCode, String> {
+fn run_vmt(path: &Path, options: &VmtOptions) -> Result<ExitCode, Failure> {
     let mut file = None;
     let mut budget = Budget::default();
     let image = open_image(path, &mut budget, &mut file, 256 << 20, 512 << 20, false)?;
     let imports = ImportTable::parse(&image, &mut budget).map_err(|err| err.to_string())?;
-    let mut out = BufWriter::new(io::stdout().lock());
-    let result = vmt_command(&mut out, &image, &imports, options, &mut budget);
-    out.flush().map_err(|err| err.to_string())?;
+    let result = write_output(|out| vmt_command(out, &image, &imports, options, &mut budget))
+        .map_err(Failure::Output)?;
     match result {
         Ok(report) => {
             import_warnings(&imports);
@@ -826,18 +899,17 @@ fn run_vmt(path: &Path, options: &VmtOptions) -> Result<ExitCode, String> {
             eprintln!("bpl-xref: no class with that name (run without CLASS to list them)");
             Ok(ExitCode::FAILURE)
         }
-        Err(VmtCommandError::Error(err)) => Err(err.to_string()),
+        Err(VmtCommandError::Error(err)) => Err(err.to_string().into()),
     }
 }
 
-fn run_enum(path: &Path, types: &[String]) -> Result<ExitCode, String> {
+fn run_enum(path: &Path, types: &[String]) -> Result<ExitCode, Failure> {
     let mut file = None;
     let mut budget = Budget::default();
     let image = open_image(path, &mut budget, &mut file, 256 << 20, 512 << 20, false)?;
     let imports = ImportTable::parse(&image, &mut budget).map_err(|err| err.to_string())?;
-    let mut out = BufWriter::new(io::stdout().lock());
-    let result = enum_command(&mut out, &image, &imports, types, &mut budget);
-    out.flush().map_err(|err| err.to_string())?;
+    let result = write_output(|out| enum_command(out, &image, &imports, types, &mut budget))
+        .map_err(Failure::Output)?;
     match result {
         Ok(report) => {
             import_warnings(&imports);
@@ -852,7 +924,7 @@ fn run_enum(path: &Path, types: &[String]) -> Result<ExitCode, String> {
             );
             Ok(ExitCode::FAILURE)
         }
-        Err(EnumCommandError::Error(err)) => Err(err.to_string()),
+        Err(EnumCommandError::Error(err)) => Err(err.to_string().into()),
     }
 }
 
@@ -956,33 +1028,35 @@ fn open_image<'a>(
     Ok(image)
 }
 
-fn run_strings(path: &Path) -> Result<(), String> {
+fn run_strings(path: &Path) -> Result<(), Failure> {
     let mut file = None;
     let mut budget = Budget::default();
     let image = open_image(path, &mut budget, &mut file, 0, 0, false)?;
     let exports = ExportTable::parse(&image, &mut budget).map_err(|err| err.to_string())?;
     let report = string_analysis(&image, &exports, &mut budget).map_err(|err| err.to_string())?;
-    let mut out = BufWriter::new(io::stdout().lock());
-    for line in &report.lines {
-        out.write_all(line.as_bytes())
-            .map_err(|err| err.to_string())?;
-        out.write_all(b"\n").map_err(|err| err.to_string())?;
-    }
-    out.flush().map_err(|err| err.to_string())?;
+    write_output(|out| {
+        for line in &report.lines {
+            out.write_all(line.as_bytes())?;
+            out.write_all(b"\n")?;
+        }
+        Ok(())
+    })
+    .and_then(|written| written)
+    .map_err(Failure::Output)?;
     warn("resources", report.resources, &report.resource_issues);
     warn("relocations", report.relocations, &report.relocation_issues);
     Ok(())
 }
 
-fn run_str(path: &Path, needles: &[String]) -> Result<ExitCode, String> {
+fn run_str(path: &Path, needles: &[String]) -> Result<ExitCode, Failure> {
     let mut file = None;
     let mut budget = Budget::default();
     let image = open_image(path, &mut budget, &mut file, 256 << 20, 512 << 20, false)?;
     let mut analysis = Analysis::new(&image, &mut budget);
     analysis.exports().map_err(|err| err.to_string())?;
-    let mut out = BufWriter::new(io::stdout().lock());
-    let report = str_command(&mut out, &mut analysis, needles).map_err(|err| err.to_string())?;
-    out.flush().map_err(|err| err.to_string())?;
+    let report = write_output(|out| str_command(out, &mut analysis, needles))
+        .map_err(Failure::Output)?
+        .map_err(|err| err.to_string())?;
     warn("resources", report.resources, &report.resource_issues);
     warn("relocations", report.relocations, &report.relocation_issues);
     warn("exports", report.exports, &report.export_issues);
@@ -998,27 +1072,22 @@ fn run_str(path: &Path, needles: &[String]) -> Result<ExitCode, String> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn run_calls(path: &Path, targets: &[String]) -> Result<ExitCode, String> {
+fn run_calls(path: &Path, targets: &[String]) -> Result<ExitCode, Failure> {
     let mut file = None;
     let mut budget = Budget::default();
     let image = open_image(path, &mut budget, &mut file, 256 << 20, 512 << 20, false)?;
-    let mut out = BufWriter::new(io::stdout().lock());
-    let result = calls_command(
-        &mut out,
-        &image,
-        targets,
-        CallsOptions::default(),
-        &mut budget,
-    );
-    out.flush().map_err(|err| err.to_string())?;
+    let result = write_output(|out| {
+        calls_command(out, &image, targets, CallsOptions::default(), &mut budget)
+    })
+    .map_err(Failure::Output)?;
     let report = match result {
         Ok(report) => report,
         Err(CallsError::Unknown(arg)) => {
             eprintln!("bpl-xref: {arg} is neither a hex address nor an export name");
             return Ok(ExitCode::FAILURE);
         }
-        Err(CallsError::Error(err)) => return Err(err.to_string()),
-        Err(CallsError::Flow(err)) => return Err(format!("flow query failed ({err:?})")),
+        Err(CallsError::Error(err)) => return Err(err.to_string().into()),
+        Err(CallsError::Flow(err)) => return Err(format!("flow query failed ({err:?})").into()),
     };
     if let Some((state, issues)) = &report.relocations {
         warn("relocations", *state, issues);
@@ -1031,27 +1100,25 @@ fn run_calls(path: &Path, targets: &[String]) -> Result<ExitCode, String> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn run_dfm(path: &Path, options: &DfmOptions) -> Result<ExitCode, String> {
+fn run_dfm(path: &Path, options: &DfmOptions) -> Result<ExitCode, Failure> {
     let mut file = None;
     let mut budget = Budget::default();
     let image = open_image(path, &mut budget, &mut file, 512 << 20, 512 << 20, true)?;
-    let mut out = BufWriter::new(io::stdout().lock());
-    match dfm_command(&mut out, &image, options, &mut budget) {
+    let result = write_output(|out| dfm_command(out, &image, options, &mut budget))
+        .map_err(Failure::Output)?;
+    match result {
         Ok(report) => {
-            out.flush().map_err(|err| err.to_string())?;
             warn("resources", report.resources, &report.resource_issues);
             event_warnings(report.events.as_ref());
             Ok(ExitCode::SUCCESS)
         }
         Err(DfmCommandError::NoForms(report)) => {
-            out.flush().map_err(|err| err.to_string())?;
             warn("resources", report.resources, &report.resource_issues);
             event_warnings(report.events.as_ref());
             eprintln!("bpl-xref: no form resources (RCDATA starting with TPF0)");
             Ok(ExitCode::FAILURE)
         }
         Err(DfmCommandError::NoSelection(report)) => {
-            out.flush().map_err(|err| err.to_string())?;
             warn("resources", report.resources, &report.resource_issues);
             event_warnings(report.events.as_ref());
             eprintln!(
@@ -1059,25 +1126,24 @@ fn run_dfm(path: &Path, options: &DfmOptions) -> Result<ExitCode, String> {
             );
             Ok(ExitCode::FAILURE)
         }
-        Err(DfmCommandError::Error(err)) => Err(err.to_string()),
+        Err(DfmCommandError::Error(err)) => Err(err.to_string().into()),
     }
 }
 
-fn run_flags(path: &Path, range: Option<(u64, u64)>) -> Result<ExitCode, String> {
+fn run_flags(path: &Path, range: Option<(u64, u64)>) -> Result<ExitCode, Failure> {
     let mut file = None;
     let mut budget = Budget::default();
     let image = open_image(path, &mut budget, &mut file, 256 << 20, 512 << 20, false)?;
-    let mut out = BufWriter::new(io::stdout().lock());
-    let report = match flags_command(&mut out, &image, range, &mut budget) {
+    let result = write_output(|out| flags_command(out, &image, range, &mut budget))
+        .map_err(Failure::Output)?;
+    let report = match result {
         Ok(report) => report,
         Err(CommandError::Outside(address)) => {
-            out.flush().map_err(|err| err.to_string())?;
             eprintln!("bpl-xref: 0x{address:08x} is not inside the file");
             return Ok(ExitCode::FAILURE);
         }
-        Err(CommandError::Error(err)) => return Err(err.to_string()),
+        Err(CommandError::Error(err)) => return Err(err.to_string().into()),
     };
-    out.flush().map_err(|err| err.to_string())?;
     eprintln!(
         "bpl-xref: {} import thunks, {} string literals",
         report.thunks, report.strings
@@ -1098,7 +1164,58 @@ fn warn(name: &str, state: TableState, issues: &[(TableIssue, u64)]) {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_depth;
+    use std::io::{self, Write};
+
+    use super::{Tracked, closed_pipe, parse_depth};
+
+    /// Fails each call with the next error of `errors`, then takes the rest.
+    struct Failing(Vec<io::ErrorKind>);
+
+    impl Write for Failing {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.flush().map(|()| buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            match self.0.pop() {
+                Some(kind) => Err(kind.into()),
+                None => Ok(()),
+            }
+        }
+    }
+
+    #[test]
+    fn a_failed_write_or_flush_is_kept_and_an_interrupted_one_is_not() {
+        let tracked = |kind| Tracked {
+            inner: Failing(vec![kind]),
+            failure: None,
+        };
+        let mut out = tracked(io::ErrorKind::Interrupted);
+        out.write_all(b"a").unwrap();
+        assert!(out.failure.is_none());
+        let mut out = tracked(io::ErrorKind::StorageFull);
+        assert!(out.write_all(b"a").is_err());
+        assert_eq!(out.failure.unwrap().kind(), io::ErrorKind::StorageFull);
+        let mut out = tracked(io::ErrorKind::BrokenPipe);
+        assert!(out.flush().is_err());
+        assert_eq!(out.failure.unwrap().kind(), io::ErrorKind::BrokenPipe);
+    }
+
+    #[test]
+    fn only_a_reader_that_left_is_a_closed_pipe() {
+        assert!(closed_pipe(&io::ErrorKind::BrokenPipe.into()));
+        assert!(!closed_pipe(&io::ErrorKind::StorageFull.into()));
+        assert!(!closed_pipe(&io::ErrorKind::WriteZero.into()));
+        // `ERROR_BROKEN_PIPE` and `ERROR_NO_DATA` of Windows, and `EPIPE`
+        // elsewhere.
+        let codes: &[i32] = if cfg!(windows) { &[109, 232] } else { &[32] };
+        for &code in codes {
+            assert!(closed_pipe(&io::Error::from_raw_os_error(code)), "{code}");
+        }
+        // `ERROR_DISK_FULL` of Windows, `ENOSPC` elsewhere.
+        let full = if cfg!(windows) { 112 } else { 28 };
+        assert!(!closed_pipe(&io::Error::from_raw_os_error(full)));
+    }
 
     #[test]
     fn a_depth_reads_as_python_int_and_saturates() {
