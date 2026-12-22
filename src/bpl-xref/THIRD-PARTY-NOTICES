@@ -1,7 +1,9 @@
 Third-party notices of bpl-xref
 
 The bpl-xref executables include the crates below, at the versions in Cargo.lock,
-and data from the Unicode Character Database. notices.py writes this file.
+and data from the Unicode Character Database. notices.py writes this file. The notices
+of the Rust standard library and of the C runtime linked into the executables are not
+in it.
 
 ------------------------------------------------------------------------
 

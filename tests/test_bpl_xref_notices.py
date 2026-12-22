@@ -7,6 +7,7 @@ import tempfile
 import tomllib
 import unittest
 from pathlib import Path
+from unittest import mock
 
 SOURCE = Path(__file__).resolve().parent.parent / "src" / "bpl-xref"
 NOTICES = SOURCE / "THIRD-PARTY-NOTICES"
@@ -38,6 +39,17 @@ class NoticeTests(unittest.TestCase):
         self.assertIn("Unicode Character Database 16.0.0", text)
         self.assertIn("UNICODE LICENSE V3", text)
 
+    def test_the_notices_say_what_they_leave_out(self):
+        self.assertIn("The notices of the Rust standard library and of the C runtime linked into the executables "
+                      "are not in it.", " ".join(NOTICES.read_text(encoding="utf-8").split()))
+
+    def test_the_unicode_version_is_the_one_of_the_table(self):
+        with tempfile.TemporaryDirectory() as directory:
+            (Path(directory) / "src").mkdir()
+            (Path(directory) / "src" / "unicode_printable.rs").write_text("//! version 99.1.2.\n", encoding="utf-8")
+            with mock.patch.object(notices, "HERE", Path(directory)):
+                self.assertIn("Unicode Character Database 99.1.2\n", notices.unicode_section())
+
     def test_the_notices_hold_no_path_of_the_host(self):
         self.assertEqual(load("build").host_paths(NOTICES.read_bytes(), []), [])
 
@@ -47,7 +59,7 @@ class SectionTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             for name, text in files.items():
                 path = Path(directory) / name
-                path.parent.mkdir(exist_ok=True)
+                path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text(text, encoding="utf-8")
             return notices.section("some-crate", "1.0.0", Path(directory), license)
 
@@ -63,14 +75,36 @@ class SectionTests(unittest.TestCase):
         text = self.section("MIT", {"src/lib.rs": "// Copyright (C) 2000 Some Developers\n"})
         self.assertIn("Copyright (C) 2000 Some Developers\n\n" + notices.MIT, text)
 
+    def test_copyright_lines_are_read_in_every_source_and_comment_form(self):
+        text = self.section("MIT", {"src/lib.rs": "//! Copyright 2001 Crate Docs\n",
+                                    "src/a/b/deep.rs": "/// Copyright 2002 Item Docs\n"})
+        self.assertIn("Copyright 2001 Crate Docs\nCopyright 2002 Item Docs\n", text)
+
+    def test_the_known_license_files_and_rust_sources_are_accepted(self):
+        text = self.section("Unlicense OR MIT", {"LICENSE-MIT": "shipped text\n", "LICENSE-APACHE": "other\n",
+                                                 "COPYING": "other\n", "UNLICENSE": "other\n",
+                                                 "src/license.rs": "", "src/notice.rs": ""})
+        self.assertIn("shipped text", text)
+
     def test_a_crate_that_needs_a_notice_written_by_hand_is_refused(self):
         header = {"src/lib.rs": "// Copyright 2000 Some Developers\n"}
-        for license, files in (("Apache-2.0", header), ("(MIT OR Apache-2.0) AND Unicode-3.0", header),
-                               (None, header), ("MIT", {"src/lib.rs": ""}),
-                               ("MIT", {**header, "LICENSE": "other terms\n"}),
-                               ("MIT", {**header, "COPYING": "other terms\n"})):
+        shipped = {**header, "LICENSE-MIT": "shipped text\n"}
+        not_mit, unknown, missing = "not offered under the MIT", "does not reproduce", "has no LICENSE-MIT"
+        cases = [(not_mit, "Apache-2.0", header), (not_mit, "Apache-2.0", shipped), (not_mit, None, header),
+                 (not_mit, "(MIT OR Apache-2.0) AND Unicode-3.0", header),
+                 (not_mit, "(MIT OR Apache-2.0) AND Unicode-3.0", shipped),
+                 (missing, "MIT", {"src/lib.rs": ""})]
+        # Without LICENSE-MIT, any legal file means terms that the MIT text of this script would not be.
+        cases += [(missing, "MIT", {**header, name: "other terms\n"})
+                  for name in ("LICENSE-APACHE", "COPYING", "UNLICENSE")]
+        cases += [(unknown, "MIT", {**files, name: "other terms\n"})
+                  for files in (header, shipped)
+                  for name in ("LICENSE", "LICENSE-BSD", "LICENSE-THIRD-PARTY", "LICENCE", "NOTICE", "COPYRIGHT",
+                               "COPYING.LESSER", "UNLICENSE.txt", "license.md", "src/vendor/LICENSE",
+                               "src/vendor/LICENSE-MIT")]
+        for reason, license, files in cases:
             with self.subTest(license=license, files=sorted(files)):
-                with self.assertRaises(SystemExit):
+                with self.assertRaisesRegex(SystemExit, reason):
                     self.section(license, files)
 
 

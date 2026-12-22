@@ -9,6 +9,10 @@ import tomllib
 HERE = Path(__file__).resolve().parent
 NOTICES = HERE / "THIRD-PARTY-NOTICES"
 RULE = "-" * 72
+# Files whose name suggests license terms or credits, other than Rust sources, and the ones known at the root of a
+# crate. LICENSE-MIT is reproduced. The other three are taken to state the other licenses of the crate.
+LEGAL_NAMES = ("LICENSE", "LICENCE", "COPYING", "COPYRIGHT", "NOTICE", "UNLICENSE")
+KNOWN_FILES = {"LICENSE-MIT", "LICENSE-APACHE", "COPYING", "UNLICENSE"}
 
 # For a crate that declares MIT and ships no license file.
 MIT = """Permission is hereby granted, free of charge, to any person obtaining
@@ -87,17 +91,26 @@ def locked_crates():
             yield entry["name"], entry["version"], Path(package["manifest_path"]).parent, package["license"]
 
 
+def legal_files(directory):
+    return sorted(path.relative_to(directory).as_posix() for path in directory.rglob("*")
+                  if path.is_file() and path.name.upper().startswith(LEGAL_NAMES) and path.suffix != ".rs")
+
+
 def section(name, version, directory, license):
     """Return the notice of one crate, taken under the MIT license."""
     if "MIT" not in re.split(r"\s+OR\s+|/", license or ""):
         raise SystemExit(f"{name} {version} is not offered under the MIT license, notices.py cannot write its notice")
+    legal = legal_files(directory)
+    unknown = [path for path in legal if path not in KNOWN_FILES]
+    if unknown:
+        raise SystemExit(f"{name} {version} ships {', '.join(unknown)}, which notices.py does not reproduce")
     copyrights = set()
     for path in directory.glob("src/**/*.rs"):
         copyrights.update(re.findall(r"^//[/!]? *(Copyright .*?) *$", path.read_text(encoding="utf-8"), re.MULTILINE))
     shipped = directory / "LICENSE-MIT"
     if shipped.is_file():
         text = shipped.read_text(encoding="utf-8").strip() + "\n"
-    elif copyrights and not any(directory.glob("LICEN[CS]E*")) and not any(directory.glob("COPYING*")):
+    elif copyrights and not legal:
         text = MIT
     else:
         raise SystemExit(f"{name} {version} has no LICENSE-MIT, notices.py cannot write its notice")
@@ -115,7 +128,9 @@ def unicode_section():
 def render():
     intro = ("Third-party notices of bpl-xref\n\n"
              "The bpl-xref executables include the crates below, at the versions in Cargo.lock,\n"
-             "and data from the Unicode Character Database. notices.py writes this file.\n")
+             "and data from the Unicode Character Database. notices.py writes this file. The notices\n"
+             "of the Rust standard library and of the C runtime linked into the executables are not\n"
+             "in it.\n")
     sections = [section(*crate) for crate in locked_crates()] + [unicode_section()]
     return "".join([intro] + [f"\n{RULE}\n\n{text}" for text in sections])
 

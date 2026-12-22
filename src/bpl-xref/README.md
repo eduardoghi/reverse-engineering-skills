@@ -562,12 +562,20 @@ cargo test --locked
 
 `THIRD-PARTY-NOTICES` carries the license of every crate in `Cargo.lock`, taken
 under MIT, and of the Unicode data behind `src/unicode_printable.rs`. It has to
-accompany a copy of the executables. After a change of `Cargo.lock` or of that
+accompany a copy of the executables. The notices of the Rust standard library and
+of the C runtime are not in the file. After a change of `Cargo.lock` or of that
 table, write it again with `python src/bpl-xref/notices.py`, which reads the crate
 sources Cargo downloaded. The Python test suite compares the file with what the
-script writes, and the script stops at a crate that is not offered under MIT or
-ships a license file other than `LICENSE-MIT`. The notices of the Rust standard
-library and of the C runtime are not in the file.
+script writes.
+
+A crate gets its `LICENSE-MIT` and the lines of its `src/` that open a `//`, `///`
+or `//!` comment with `Copyright`. A crate with no legal file at all and such a line
+gets the standard MIT text with it. The script stops at a crate in any other case,
+at one that is not offered under MIT, and at one holding a file named `LICENSE*`,
+`LICENCE*`, `COPYING*`, `COPYRIGHT*`, `NOTICE*` or `UNLICENSE*`, Rust sources
+aside, other than `LICENSE-MIT`, `LICENSE-APACHE`, `COPYING` and `UNLICENSE` at
+its root. The last three are taken to state the other licenses of the crate and are
+not read.
 
 ## CFG
 
