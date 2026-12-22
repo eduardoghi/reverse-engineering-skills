@@ -325,7 +325,7 @@ fn ordering_the_classes_pays_for_each_step() {
         assert!(peak > 0 && peak <= paid, "{peak} bytes for {paid}");
     }
     // Both bounds are reached, so neither can be smaller.
-    assert_eq!(most, [3, 4].map(|step| step * COUNT as u64));
+    assert_eq!(most, [4, 4].map(|step| step * COUNT as u64));
 }
 
 /// A world pays for each image and each of its sections, even without

@@ -45,8 +45,8 @@ pub enum ClassLink<'a> {
     /// An import that the images do not resolve.
     External(External<'a>),
     /// The cell cannot be read or names no class of the images, or it closes
-    /// a cycle of parents.
-    Invalid,
+    /// a cycle of parents, with what the way there supposes.
+    Invalid(ProgramSet),
 }
 
 /// Why a list drawn from the images may lack items.
@@ -282,10 +282,10 @@ impl<'s, 'a> ClassWorld<'s, 'a> {
                     fact: class,
                     program: vmt.program,
                 }),
-                None => ClassLink::Invalid,
+                None => ClassLink::Invalid(vmt.program),
             },
             CellTarget::External(external) => ClassLink::External(external),
-            CellTarget::Unreadable => ClassLink::Invalid,
+            CellTarget::Unreadable => ClassLink::Invalid(ProgramSet::EMPTY),
         })
     }
 
@@ -299,7 +299,7 @@ impl<'s, 'a> ClassWorld<'s, 'a> {
                 program: node.program,
             }),
             Link::External(at) => ClassLink::External(self.external[at as usize].1),
-            Link::Invalid => ClassLink::Invalid,
+            Link::Invalid => ClassLink::Invalid(node.program),
         })
     }
 
@@ -430,8 +430,12 @@ impl<'s, 'a> ClassWorld<'s, 'a> {
     /// zero. The field holds the address of the cell that names the parent. An
     /// import can fill either of them.
     fn follow_parent(&self, field: ImageVa, budget: &mut Budget) -> Result<Option<ClassLink<'a>>> {
-        let CellTarget::Address(cell) = self.set.follow(field.image, field.va, budget)? else {
-            return Ok(Some(ClassLink::Invalid));
+        let cell = match self.set.follow(field.image, field.va, budget)? {
+            CellTarget::Address(cell) => cell,
+            CellTarget::External(external) => {
+                return Ok(Some(ClassLink::Invalid(external.why.program())));
+            }
+            CellTarget::Unreadable => return Ok(Some(ClassLink::Invalid(ProgramSet::EMPTY))),
         };
         if cell.fact.va == Va(0) {
             return Ok(None);
@@ -446,7 +450,10 @@ impl<'s, 'a> ClassWorld<'s, 'a> {
             ClassLink::External(external) if cell.program.is_empty() => {
                 ClassLink::External(external)
             }
-            ClassLink::External(_) | ClassLink::Invalid => ClassLink::Invalid,
+            ClassLink::External(external) => {
+                ClassLink::Invalid(cell.program.union(external.why.program()))
+            }
+            ClassLink::Invalid(program) => ClassLink::Invalid(cell.program.union(program)),
         }))
     }
 
@@ -471,19 +478,20 @@ impl<'s, 'a> ClassWorld<'s, 'a> {
                 budget.push(&mut self.external, (class, external))?;
                 Link::External(at)
             }
-            Some(ClassLink::Invalid) => Link::Invalid,
+            Some(ClassLink::Invalid(program)) => return Ok((Link::Invalid, program)),
         };
         Ok((link, ProgramSet::EMPTY))
     }
 
     /// Makes invalid each link of a cycle of parents. No class is above
     /// itself, so none of them can be right, and the links left form trees.
+    /// Each one cut supposes what every link of its cycle does.
     fn cut_cycles(&mut self, budget: &mut Budget) -> Result<()> {
         const UNSEEN: u32 = u32::MAX;
         let count = self.nodes.len();
         // Each class is reached for the first time once, ends one walk and
-        // has at most one link to cut.
-        budget.work(3 * count as u64)?;
+        // has at most one link in a cycle, read and then cut.
+        budget.work(4 * count as u64)?;
         let mut walks = Vec::new();
         budget.allocate(&mut walks, count)?;
         walks.resize(count, UNSEEN);
@@ -503,10 +511,20 @@ impl<'s, 'a> ClassWorld<'s, 'a> {
             }
             // The walk came back to a class of its own, unless `at` has no
             // known parent.
+            let mut program = ProgramSet::EMPTY;
+            let mut member = at;
+            while let Link::Known(parent) = self.nodes[member].link {
+                crate::look();
+                program = program.union(self.nodes[member].program);
+                member = parent.index();
+                if member == at {
+                    break;
+                }
+            }
             while let Link::Known(parent) = self.nodes[at].link {
                 crate::look();
                 self.nodes[at].link = Link::Invalid;
-                self.nodes[at].program = ProgramSet::EMPTY;
+                self.nodes[at].program = program;
                 at = parent.index();
             }
         }

@@ -14,6 +14,9 @@ use class_images::{BASE, Class, PARENT, Package, Vmt};
 
 const GIVEN: ProgramSet = ProgramSet::of(Supposition::GivenModules);
 
+const INVALID: ClassLink<'static> = ClassLink::Invalid(ProgramSet::EMPTY);
+const INVALID_GIVEN: ClassLink<'static> = ClassLink::Invalid(GIVEN);
+
 fn views(files: &[Vec<u8>]) -> Vec<PeView<'_>> {
     files
         .iter()
@@ -214,10 +217,35 @@ fn every_link_of_a_cycle_is_cut() {
     let world = world(&set);
     let id = |class| find(&world, 0, class);
     for class in [own, ring[0], ring[1], ring[2]] {
-        assert_eq!(world.parent(id(class)), Some(ClassLink::Invalid));
+        assert_eq!(world.parent(id(class)), Some(INVALID));
     }
     assert_eq!(world.parent(id(hangs)), Some(near(id(ring[1]))));
     assert_eq!(world.parent(id(last)), Some(near(id(hangs))));
+}
+
+/// The links of a cycle between two images are cut because of the images
+/// given for the modules, those inside one image too.
+#[test]
+fn a_cycle_through_imports_supposes_the_images_given() {
+    let mut lib = Package::new("lib.bpl");
+    let slot = lib.import("app.bpl", "TOwn");
+    let base = class(&mut lib, "TBase", slot);
+    let below = class(&mut lib, "TBelow", base.cell);
+    lib.export("TBelow", below.vmt);
+    let mut app = Package::new("app.bpl");
+    let slot = app.import("lib.bpl", "TBelow");
+    let own = class(&mut app, "TOwn", slot);
+    app.export("TOwn", own.vmt);
+    let files = [lib.build(), app.build()];
+    let views = views(&files);
+    let set = set(&views);
+    let world = world(&set);
+    for (image, class) in [(0, base), (0, below), (1, own)] {
+        assert_eq!(
+            world.parent(find(&world, image, class)),
+            Some(INVALID_GIVEN)
+        );
+    }
 }
 
 #[test]
@@ -239,9 +267,10 @@ fn a_cell_without_a_class_is_invalid_and_not_a_root() {
     let views = views(&files);
     let set = set(&views);
     let world = world(&set);
-    for class in broken {
+    // The last one is read from the image given for a module.
+    for (class, link) in broken.into_iter().zip([INVALID, INVALID, INVALID_GIVEN]) {
         let class = find(&world, 0, class);
-        assert_eq!(world.parent(class), Some(ClassLink::Invalid));
+        assert_eq!(world.parent(class), Some(link));
     }
 }
 
@@ -266,6 +295,9 @@ fn a_parent_field_that_an_import_fills_is_not_read_from_the_file() {
     let tied = own("Cell");
     let lost = own("None");
     let outside = own("Beyond");
+    let nowhere = class(&mut app, "TNowhere", decoy.cell);
+    app.import("none.bpl", "Cell");
+    app.import_again(nowhere.cell + PARENT);
     let files = [app.build(), lib.build()];
     let views = views(&files);
     let set = set(&views);
@@ -276,8 +308,9 @@ fn a_parent_field_that_an_import_fills_is_not_read_from_the_file() {
     let world = world(&set);
     let parent = |class| world.parent(find(&world, 0, class));
     assert_eq!(parent(tied), Some(far(find(&world, 1, base))));
-    assert_eq!(parent(lost), Some(ClassLink::Invalid));
-    assert_eq!(parent(outside), Some(ClassLink::Invalid));
+    assert_eq!(parent(lost), Some(INVALID_GIVEN));
+    assert_eq!(parent(outside), Some(INVALID_GIVEN));
+    assert_eq!(parent(nowhere), Some(INVALID));
     assert!(world.external().is_empty());
 }
 
