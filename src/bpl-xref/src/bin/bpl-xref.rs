@@ -3,9 +3,12 @@
 //! `dfm`, `vmt`, `enum`, `case` and `fingerprint`.
 
 #![forbid(unsafe_code)]
+// Every write handles its error, through `write_output`, `note` and `finish`.
+#![deny(clippy::print_stdout, clippy::print_stderr)]
 
 use std::env;
 use std::ffi::{OsStr, OsString};
+use std::fmt;
 use std::io::{self, BufWriter, StdoutLock, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -34,14 +37,16 @@ fn main() -> ExitCode {
         Some(command) if command == OsStr::new("-h") || command == OsStr::new("--help") => {
             help(HELP)
         }
-        Some(command) => {
-            eprintln!("usage: bpl-xref COMMAND ...\nbpl-xref: error: unknown command {command:?}");
-            ExitCode::from(2)
-        }
-        None => {
-            eprintln!("usage: bpl-xref COMMAND ...\nbpl-xref: error: a command is required");
-            ExitCode::from(2)
-        }
+        Some(command) => finish(
+            2,
+            format_args!(
+                "usage: bpl-xref COMMAND ...\nbpl-xref: error: unknown command {command:?}"
+            ),
+        ),
+        None => finish(
+            2,
+            format_args!("usage: bpl-xref COMMAND ...\nbpl-xref: error: a command is required"),
+        ),
     }
 }
 
@@ -115,14 +120,41 @@ fn write_output<T>(write: impl FnOnce(&mut Output) -> T) -> io::Result<T> {
     }
 }
 
+fn diagnose(message: fmt::Arguments<'_>) -> io::Result<()> {
+    writeln!(io::stderr().lock(), "{message}")
+}
+
+/// Writes a warning or a summary of a run that goes on.
+fn note(message: fmt::Arguments<'_>) -> Result<(), Failure> {
+    diagnose(message).map_err(Failure::Diagnostic)
+}
+
+/// The exit status after `error` stopped a write of a run that would end
+/// with `status`.
+fn status_after(error: &io::Error, status: u8) -> ExitCode {
+    ExitCode::from(if closed_pipe(error) {
+        CLOSED_PIPE
+    } else {
+        status
+    })
+}
+
+/// Writes the last message of a run and returns its exit status.
+fn finish(status: u8, message: fmt::Arguments<'_>) -> ExitCode {
+    match diagnose(message) {
+        Ok(()) => ExitCode::from(status),
+        Err(error) => status_after(&error, status),
+    }
+}
+
 /// Ends a run whose answer standard output did not take. A closed pipe ends
 /// it in silence, as `SIGPIPE` would.
 fn output_failed(error: &io::Error) -> ExitCode {
-    if closed_pipe(error) {
-        return ExitCode::from(CLOSED_PIPE);
+    if !closed_pipe(error) {
+        // The status stays that of the output, whatever stderr does.
+        let _ = diagnose(format_args!("bpl-xref: cannot write output: {error}"));
     }
-    eprintln!("bpl-xref: cannot write output: {error}");
-    ExitCode::FAILURE
+    status_after(error, 1)
 }
 
 fn help(text: &str) -> ExitCode {
@@ -138,6 +170,8 @@ enum Failure {
     File(String),
     /// Standard output did not take the answer.
     Output(io::Error),
+    /// Standard error did not take a warning or a summary.
+    Diagnostic(io::Error),
 }
 
 impl From<String> for Failure {
@@ -150,10 +184,11 @@ impl Failure {
     fn exit(self, path: &Path) -> ExitCode {
         match self {
             Self::File(message) => {
-                eprintln!("bpl-xref: {}: {message}", path.display());
-                ExitCode::FAILURE
+                finish(1, format_args!("bpl-xref: {}: {message}", path.display()))
             }
             Self::Output(error) => output_failed(&error),
+            // What the run had to say is lost, so it did not succeed.
+            Self::Diagnostic(error) => status_after(&error, 1),
         }
     }
 }
@@ -334,22 +369,26 @@ fn strings(mut args: Vec<OsString>) -> ExitCode {
     }
     let path = match args.len() {
         0 => {
-            eprintln!(
-                "usage: bpl-xref strings [-h] file\nbpl-xref: error: the following arguments are required: file"
+            return finish(
+                2,
+                format_args!(
+                    "usage: bpl-xref strings [-h] file\nbpl-xref: error: the following arguments are required: file"
+                ),
             );
-            return ExitCode::from(2);
         }
         1 => PathBuf::from(args.remove(0)),
         _ => {
-            eprintln!(
-                "usage: bpl-xref strings [-h] file\nbpl-xref: error: unrecognized arguments: {}",
-                args[1..]
-                    .iter()
-                    .map(|arg| arg.to_string_lossy())
-                    .collect::<Vec<_>>()
-                    .join(" ")
+            return finish(
+                2,
+                format_args!(
+                    "usage: bpl-xref strings [-h] file\nbpl-xref: error: unrecognized arguments: {}",
+                    args[1..]
+                        .iter()
+                        .map(|arg| arg.to_string_lossy())
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                ),
             );
-            return ExitCode::from(2);
         }
     };
     match run_strings(&path) {
@@ -367,27 +406,33 @@ fn str(mut args: Vec<OsString>) -> ExitCode {
         } else if !literal && (arg == OsStr::new("-h") || arg == OsStr::new("--help")) {
             return help(STR_HELP);
         } else if !literal && arg.to_string_lossy().starts_with('-') {
-            eprintln!(
-                "usage: bpl-xref str [-h] file string [string ...]\nbpl-xref: error: unrecognized arguments: {}",
-                arg.to_string_lossy()
+            return finish(
+                2,
+                format_args!(
+                    "usage: bpl-xref str [-h] file string [string ...]\nbpl-xref: error: unrecognized arguments: {}",
+                    arg.to_string_lossy()
+                ),
             );
-            return ExitCode::from(2);
         } else {
             positional.push(arg);
         }
     }
     if positional.len() < 2 {
-        eprintln!(
-            "usage: bpl-xref str [-h] file string [string ...]\nbpl-xref: error: the following arguments are required: file, string"
+        return finish(
+            2,
+            format_args!(
+                "usage: bpl-xref str [-h] file string [string ...]\nbpl-xref: error: the following arguments are required: file, string"
+            ),
         );
-        return ExitCode::from(2);
     }
     let path = PathBuf::from(positional.remove(0));
     let mut needles = Vec::new();
     for needle in positional {
         let Some(needle) = needle.to_str() else {
-            eprintln!("bpl-xref: error: string is not valid UTF-8");
-            return ExitCode::from(2);
+            return finish(
+                2,
+                format_args!("bpl-xref: error: string is not valid UTF-8"),
+            );
         };
         needles.push(needle.to_owned());
     }
@@ -436,25 +481,28 @@ fn calls(args: Vec<OsString>) -> ExitCode {
         _ => None,
     };
     if let Some(missing) = missing {
-        eprintln!(
-            "{CALLS_USAGE}\nbpl-xref calls: error: the following arguments are required: {missing}"
+        return finish(
+            2,
+            format_args!(
+                "{CALLS_USAGE}\nbpl-xref calls: error: the following arguments are required: {missing}"
+            ),
         );
-        return ExitCode::from(2);
     }
     // argparse reports them from the main parser, after the required ones.
     if !unrecognized.is_empty() {
-        eprintln!(
-            "usage: bpl-xref [-h] command ...\nbpl-xref: error: unrecognized arguments: {}",
-            unrecognized.join(" ")
+        return finish(
+            2,
+            format_args!(
+                "usage: bpl-xref [-h] command ...\nbpl-xref: error: unrecognized arguments: {}",
+                unrecognized.join(" ")
+            ),
         );
-        return ExitCode::from(2);
     }
     let path = PathBuf::from(positional.remove(0));
     let mut targets = Vec::new();
     for target in positional {
         let Some(target) = target.to_str() else {
-            eprintln!("bpl-xref: error: addr is not valid UTF-8");
-            return ExitCode::from(2);
+            return finish(2, format_args!("bpl-xref: error: addr is not valid UTF-8"));
         };
         targets.push(target.to_owned());
     }
@@ -472,51 +520,67 @@ fn flags(mut args: Vec<OsString>) -> ExitCode {
         return help(FLAGS_HELP);
     }
     if args.len() > 3 {
-        eprintln!(
-            "usage: bpl-xref flags [-h] file [start end]\nbpl-xref: error: unrecognized arguments: {}",
-            args[3..]
-                .iter()
-                .map(|arg| arg.to_string_lossy())
-                .collect::<Vec<_>>()
-                .join(" ")
+        return finish(
+            2,
+            format_args!(
+                "usage: bpl-xref flags [-h] file [start end]\nbpl-xref: error: unrecognized arguments: {}",
+                args[3..]
+                    .iter()
+                    .map(|arg| arg.to_string_lossy())
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            ),
         );
-        return ExitCode::from(2);
     }
     if args.is_empty() {
-        eprintln!(
-            "usage: bpl-xref flags [-h] file [start end]\nbpl-xref: error: the following arguments are required: file"
+        return finish(
+            2,
+            format_args!(
+                "usage: bpl-xref flags [-h] file [start end]\nbpl-xref: error: the following arguments are required: file"
+            ),
         );
-        return ExitCode::from(2);
     }
     let path = PathBuf::from(args.remove(0));
     let range = match args.len() {
         0 => None,
         1 => {
-            eprintln!(
-                "usage: bpl-xref flags [-h] file [start end]\nbpl-xref: error: flags needs both START and END, or neither"
+            return finish(
+                2,
+                format_args!(
+                    "usage: bpl-xref flags [-h] file [start end]\nbpl-xref: error: flags needs both START and END, or neither"
+                ),
             );
-            return ExitCode::from(2);
         }
         _ => {
             let Some(start) = args[0].to_str() else {
-                eprintln!("bpl-xref: error: flags: START and END must be hex addresses");
-                return ExitCode::from(2);
+                return finish(
+                    2,
+                    format_args!("bpl-xref: error: flags: START and END must be hex addresses"),
+                );
             };
             let Some(end) = args[1].to_str() else {
-                eprintln!("bpl-xref: error: flags: START and END must be hex addresses");
-                return ExitCode::from(2);
+                return finish(
+                    2,
+                    format_args!("bpl-xref: error: flags: START and END must be hex addresses"),
+                );
             };
             let Some(start) = parse_hex(start) else {
-                eprintln!("bpl-xref: error: flags: START and END must be hex addresses");
-                return ExitCode::from(2);
+                return finish(
+                    2,
+                    format_args!("bpl-xref: error: flags: START and END must be hex addresses"),
+                );
             };
             let Some(end) = parse_hex(end) else {
-                eprintln!("bpl-xref: error: flags: START and END must be hex addresses");
-                return ExitCode::from(2);
+                return finish(
+                    2,
+                    format_args!("bpl-xref: error: flags: START and END must be hex addresses"),
+                );
             };
             if end <= start {
-                eprintln!("bpl-xref: error: flags: END must be greater than START");
-                return ExitCode::from(2);
+                return finish(
+                    2,
+                    format_args!("bpl-xref: error: flags: END must be greater than START"),
+                );
             }
             Some((start, end))
         }
@@ -564,10 +628,12 @@ fn dfm(mut args: Vec<OsString>) -> ExitCode {
                     continue;
                 }
                 Some(value) if value.starts_with('-') => {
-                    eprintln!(
-                        "usage: bpl-xref dfm [-h] [--all] [--events] [--json] [--no-geometry] file [form ...]\nbpl-xref: error: unrecognized arguments: {value}"
+                    return finish(
+                        2,
+                        format_args!(
+                            "usage: bpl-xref dfm [-h] [--all] [--events] [--json] [--no-geometry] file [form ...]\nbpl-xref: error: unrecognized arguments: {value}"
+                        ),
                     );
-                    return ExitCode::from(2);
                 }
                 _ => {}
             }
@@ -575,16 +641,20 @@ fn dfm(mut args: Vec<OsString>) -> ExitCode {
         positional.push(arg);
     }
     if positional.is_empty() {
-        eprintln!(
-            "usage: bpl-xref dfm [-h] [--all] [--events] [--json] [--no-geometry] file [form ...]\nbpl-xref: error: the following arguments are required: file"
+        return finish(
+            2,
+            format_args!(
+                "usage: bpl-xref dfm [-h] [--all] [--events] [--json] [--no-geometry] file [form ...]\nbpl-xref: error: the following arguments are required: file"
+            ),
         );
-        return ExitCode::from(2);
     }
     let path = PathBuf::from(positional.remove(0));
     for form in positional {
         let Some(form) = form.to_str() else {
-            eprintln!("bpl-xref: error: form name is not valid UTF-8");
-            return ExitCode::from(2);
+            return finish(
+                2,
+                format_args!("bpl-xref: error: form name is not valid UTF-8"),
+            );
         };
         options.forms.push(form.to_owned());
     }
@@ -615,26 +685,32 @@ fn vmt(mut args: Vec<OsString>) -> ExitCode {
                 .to_str()
                 .is_some_and(|value| value.starts_with('-') && value != "-")
         {
-            eprintln!(
-                "usage: bpl-xref vmt [-h] [--names] file [class ...]\nbpl-xref: error: unrecognized arguments: {}",
-                arg.to_string_lossy()
+            return finish(
+                2,
+                format_args!(
+                    "usage: bpl-xref vmt [-h] [--names] file [class ...]\nbpl-xref: error: unrecognized arguments: {}",
+                    arg.to_string_lossy()
+                ),
             );
-            return ExitCode::from(2);
         }
         positional.push(arg);
     }
     if positional.is_empty() {
-        eprintln!(
-            "usage: bpl-xref vmt [-h] [--names] file [class ...]\nbpl-xref: error: the following arguments are required: file"
+        return finish(
+            2,
+            format_args!(
+                "usage: bpl-xref vmt [-h] [--names] file [class ...]\nbpl-xref: error: the following arguments are required: file"
+            ),
         );
-        return ExitCode::from(2);
     }
     let path = PathBuf::from(positional.remove(0));
     let mut classes = Vec::new();
     for class in positional {
         let Some(class) = class.to_str() else {
-            eprintln!("bpl-xref: error: class name is not valid UTF-8");
-            return ExitCode::from(2);
+            return finish(
+                2,
+                format_args!("bpl-xref: error: class name is not valid UTF-8"),
+            );
         };
         classes.push(class.to_owned());
     }
@@ -661,26 +737,32 @@ fn enumerated(mut args: Vec<OsString>) -> ExitCode {
                 .to_str()
                 .is_some_and(|value| value.starts_with('-') && value != "-")
         {
-            eprintln!(
-                "usage: bpl-xref enum [-h] file type [type ...]\nbpl-xref: error: unrecognized arguments: {}",
-                arg.to_string_lossy()
+            return finish(
+                2,
+                format_args!(
+                    "usage: bpl-xref enum [-h] file type [type ...]\nbpl-xref: error: unrecognized arguments: {}",
+                    arg.to_string_lossy()
+                ),
             );
-            return ExitCode::from(2);
         }
         positional.push(arg);
     }
     if positional.len() < 2 {
-        eprintln!(
-            "usage: bpl-xref enum [-h] file type [type ...]\nbpl-xref: error: the following arguments are required: file, type"
+        return finish(
+            2,
+            format_args!(
+                "usage: bpl-xref enum [-h] file type [type ...]\nbpl-xref: error: the following arguments are required: file, type"
+            ),
         );
-        return ExitCode::from(2);
     }
     let path = PathBuf::from(positional.remove(0));
     let mut types = Vec::new();
     for name in positional {
         let Some(name) = name.to_str() else {
-            eprintln!("bpl-xref: error: type name is not valid UTF-8");
-            return ExitCode::from(2);
+            return finish(
+                2,
+                format_args!("bpl-xref: error: type name is not valid UTF-8"),
+            );
         };
         types.push(name.to_owned());
     }
@@ -692,8 +774,10 @@ fn enumerated(mut args: Vec<OsString>) -> ExitCode {
 
 fn fingerprint(args: Vec<OsString>) -> ExitCode {
     let usage = |message: &str| {
-        eprintln!("{FINGERPRINT_USAGE}\nbpl-xref fingerprint: error: {message}");
-        ExitCode::from(2)
+        finish(
+            2,
+            format_args!("{FINGERPRINT_USAGE}\nbpl-xref fingerprint: error: {message}"),
+        )
     };
     let mut positional = Vec::new();
     let mut depth: Option<String> = None;
@@ -715,10 +799,12 @@ fn fingerprint(args: Vec<OsString>) -> ExitCode {
         } else if let Some(value) = text.strip_prefix("--depth=") {
             depth = Some(value.to_owned());
         } else {
-            eprintln!(
-                "usage: bpl-xref [-h] command ...\nbpl-xref: error: unrecognized arguments: {text}"
+            return finish(
+                2,
+                format_args!(
+                    "usage: bpl-xref [-h] command ...\nbpl-xref: error: unrecognized arguments: {text}"
+                ),
             );
-            return ExitCode::from(2);
         }
     }
     let depth = match depth {
@@ -777,19 +863,23 @@ fn case(mut args: Vec<OsString>) -> ExitCode {
                 })
             })
         {
-            eprintln!(
-                "{CASE_USAGE}\nbpl-xref: error: unrecognized arguments: {}",
-                arg.to_string_lossy()
+            return finish(
+                2,
+                format_args!(
+                    "{CASE_USAGE}\nbpl-xref: error: unrecognized arguments: {}",
+                    arg.to_string_lossy()
+                ),
             );
-            return ExitCode::from(2);
         }
         positional.push(arg);
     }
     if positional.len() < 2 {
-        eprintln!(
-            "{CASE_USAGE}\nbpl-xref: error: the following arguments are required: file, addr"
+        return finish(
+            2,
+            format_args!(
+                "{CASE_USAGE}\nbpl-xref: error: the following arguments are required: file, addr"
+            ),
         );
-        return ExitCode::from(2);
     }
     let path = PathBuf::from(positional.remove(0));
     let mut sites = Vec::new();
@@ -800,11 +890,13 @@ fn case(mut args: Vec<OsString>) -> ExitCode {
             .to_str()
             .and_then(|text| Some((text, parse_site(text)?)));
         let Some((text, va)) = parsed else {
-            eprintln!(
-                "{CASE_USAGE}\nbpl-xref: error: argument addr: invalid hex address: '{}'",
-                site.to_string_lossy()
+            return finish(
+                2,
+                format_args!(
+                    "{CASE_USAGE}\nbpl-xref: error: argument addr: invalid hex address: '{}'",
+                    site.to_string_lossy()
+                ),
             );
-            return ExitCode::from(2);
         };
         sites.push((text.to_owned(), bpl_xref::Va(va)));
     }
@@ -839,8 +931,7 @@ fn run_fingerprint(path: &Path, functions: &[String], depth: u32) -> Result<Exit
     match result {
         Ok(()) => Ok(ExitCode::SUCCESS),
         Err(err @ fingerprint::CommandError::Unknown(_)) => {
-            eprintln!("bpl-xref: {err}");
-            Ok(ExitCode::FAILURE)
+            Ok(finish(1, format_args!("bpl-xref: {err}")))
         }
         Err(err) => Err(err.to_string().into()),
     }
@@ -855,13 +946,13 @@ fn run_case_command(path: &Path, sites: &[(String, bpl_xref::Va)]) -> Result<Exi
         .map_err(Failure::Output)?
         .map_err(|err| err.to_string())?;
     if let Some((site, cause)) = report.stopped_at.filter(|_| report.not_analyzed > 0) {
-        eprintln!(
+        note(format_args!(
             "bpl-xref: case: {} of {} sites not analyzed (budget {}, stopped at site 0x{:08x})",
             report.not_analyzed,
             report.distinct,
             exhaustion_text(cause),
             site.0
-        );
+        ))?;
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -875,29 +966,33 @@ fn run_vmt(path: &Path, options: &VmtOptions) -> Result<ExitCode, Failure> {
         .map_err(Failure::Output)?;
     match result {
         Ok(report) => {
-            import_warnings(&imports);
-            vmt_warnings(&report);
+            import_warnings(&imports)?;
+            vmt_warnings(&report)?;
             if report.skipped_methods > 0 {
-                eprintln!(
+                note(format_args!(
                     "bpl-xref: vmt names: {} published methods with no direct code target were skipped",
                     report.skipped_methods
-                );
+                ))?;
             }
             Ok(ExitCode::SUCCESS)
         }
         Err(VmtCommandError::NoClasses(report)) => {
-            import_warnings(&imports);
-            vmt_warnings(&report);
-            eprintln!(
-                "bpl-xref: no VMTs found with the Delphi 2 to 2007 or the Delphi 2009 layout"
-            );
-            Ok(ExitCode::FAILURE)
+            import_warnings(&imports)?;
+            vmt_warnings(&report)?;
+            Ok(finish(
+                1,
+                format_args!(
+                    "bpl-xref: no VMTs found with the Delphi 2 to 2007 or the Delphi 2009 layout"
+                ),
+            ))
         }
         Err(VmtCommandError::NoClass(report)) => {
-            import_warnings(&imports);
-            vmt_warnings(&report);
-            eprintln!("bpl-xref: no class with that name (run without CLASS to list them)");
-            Ok(ExitCode::FAILURE)
+            import_warnings(&imports)?;
+            vmt_warnings(&report)?;
+            Ok(finish(
+                1,
+                format_args!("bpl-xref: no class with that name (run without CLASS to list them)"),
+            ))
         }
         Err(VmtCommandError::Error(err)) => Err(err.to_string().into()),
     }
@@ -912,82 +1007,85 @@ fn run_enum(path: &Path, types: &[String]) -> Result<ExitCode, Failure> {
         .map_err(Failure::Output)?;
     match result {
         Ok(report) => {
-            import_warnings(&imports);
-            enum_warnings(&report);
+            import_warnings(&imports)?;
+            enum_warnings(&report)?;
             Ok(ExitCode::SUCCESS)
         }
         Err(EnumCommandError::NoTypes(report)) => {
-            import_warnings(&imports);
-            enum_warnings(&report);
-            eprintln!(
-                "bpl-xref: no enumerated type with that name (the name is matched whole or as the part after the class, any case)"
-            );
-            Ok(ExitCode::FAILURE)
+            import_warnings(&imports)?;
+            enum_warnings(&report)?;
+            Ok(finish(
+                1,
+                format_args!(
+                    "bpl-xref: no enumerated type with that name (the name is matched whole or as the part after the class, any case)"
+                ),
+            ))
         }
         Err(EnumCommandError::Error(err)) => Err(err.to_string().into()),
     }
 }
 
-fn event_warnings(report: Option<&EventReport>) {
+fn event_warnings(report: Option<&EventReport>) -> Result<(), Failure> {
     let Some(report) = report else {
-        return;
+        return Ok(());
     };
-    warn("relocations", report.relocations, &report.relocation_issues);
-    warn("exports", report.exports.state, &report.exports.issues);
-    warn("imports", report.imports.state, &report.imports.issues);
+    warn("relocations", report.relocations, &report.relocation_issues)?;
+    warn("exports", report.exports.state, &report.exports.issues)?;
+    warn("imports", report.imports.state, &report.imports.issues)?;
     warn(
         "method tables",
         report.methods.state,
         &report.methods.issues,
-    );
-    warn("ancestry", report.ancestry.state, &report.ancestry.issues);
+    )?;
+    warn("ancestry", report.ancestry.state, &report.ancestry.issues)
 }
 
-fn vmt_warnings(report: &bpl_xref::VmtReport) {
-    warn("relocations", report.relocations, &report.relocation_issues);
+fn vmt_warnings(report: &bpl_xref::VmtReport) -> Result<(), Failure> {
+    warn("relocations", report.relocations, &report.relocation_issues)?;
     warn(
         "method tables",
         report.methods.state,
         &report.methods.issues,
-    );
-    warn("field tables", report.fields.state, &report.fields.issues);
+    )?;
+    warn("field tables", report.fields.state, &report.fields.issues)?;
     warn(
         "field class tables",
         report.field_types.state,
         &report.field_types.issues,
-    );
+    )?;
     warn(
         "interface tables",
         report.interfaces.state,
         &report.interfaces.issues,
-    );
-    warn("ancestry", report.ancestry.state, &report.ancestry.issues);
+    )?;
+    warn("ancestry", report.ancestry.state, &report.ancestry.issues)
 }
 
-fn import_warnings(imports: &ImportTable) {
+fn import_warnings(imports: &ImportTable) -> Result<(), Failure> {
     let issues = imports.status().issues().collect::<Vec<_>>();
-    warn("imports", imports.status().state(), &issues);
+    warn("imports", imports.status().state(), &issues)
 }
 
-fn enum_warnings(report: &bpl_xref::EnumReport) {
+fn enum_warnings(report: &bpl_xref::EnumReport) -> Result<(), Failure> {
     if report.ambiguous > 0 {
-        eprintln!(
+        note(format_args!(
             "bpl-xref: enum: {} structures map to more than one RVA and were skipped",
             report.ambiguous
-        );
+        ))?;
     }
     if report.unmapped > 0 {
-        eprintln!(
+        note(format_args!(
             "bpl-xref: enum: {} structures have no single mapped region and were skipped",
             report.unmapped
-        );
+        ))?;
     }
     if report.unrecovered > 0 {
-        eprintln!(
+        note(format_args!(
             "bpl-xref: enum: {} structures have no recoverable names or base type",
             report.unrecovered
-        );
+        ))?;
     }
+    Ok(())
 }
 
 fn parse_hex(text: &str) -> Option<u64> {
@@ -1043,8 +1141,8 @@ fn run_strings(path: &Path) -> Result<(), Failure> {
     })
     .and_then(|written| written)
     .map_err(Failure::Output)?;
-    warn("resources", report.resources, &report.resource_issues);
-    warn("relocations", report.relocations, &report.relocation_issues);
+    warn("resources", report.resources, &report.resource_issues)?;
+    warn("relocations", report.relocations, &report.relocation_issues)?;
     Ok(())
 }
 
@@ -1057,17 +1155,16 @@ fn run_str(path: &Path, needles: &[String]) -> Result<ExitCode, Failure> {
     let report = write_output(|out| str_command(out, &mut analysis, needles))
         .map_err(Failure::Output)?
         .map_err(|err| err.to_string())?;
-    warn("resources", report.resources, &report.resource_issues);
-    warn("relocations", report.relocations, &report.relocation_issues);
-    warn("exports", report.exports, &report.export_issues);
+    warn("resources", report.resources, &report.resource_issues)?;
+    warn("relocations", report.relocations, &report.relocation_issues)?;
+    warn("exports", report.exports, &report.export_issues)?;
     // A partial attribution is not an error, the summary tells what the
     // budget left out.
     if let Some(summary) = &report.references {
-        eprintln!("{summary}");
+        note(format_args!("{summary}"))?;
     }
     if !report.matched {
-        eprintln!("bpl-xref: no match");
-        return Ok(ExitCode::FAILURE);
+        return Ok(finish(1, format_args!("bpl-xref: no match")));
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -1083,20 +1180,24 @@ fn run_calls(path: &Path, targets: &[String]) -> Result<ExitCode, Failure> {
     let report = match result {
         Ok(report) => report,
         Err(CallsError::Unknown(arg)) => {
-            eprintln!("bpl-xref: {arg} is neither a hex address nor an export name");
-            return Ok(ExitCode::FAILURE);
+            return Ok(finish(
+                1,
+                format_args!("bpl-xref: {arg} is neither a hex address nor an export name"),
+            ));
         }
         Err(CallsError::Error(err)) => return Err(err.to_string().into()),
         Err(CallsError::Flow(err)) => return Err(format!("flow query failed ({err:?})").into()),
     };
     if let Some((state, issues)) = &report.relocations {
-        warn("relocations", *state, issues);
+        warn("relocations", *state, issues)?;
     }
-    warn("exports", report.exports, &report.export_issues);
+    warn("exports", report.exports, &report.export_issues)?;
     if report.stopped_scan == Some(bpl_xref::StoppedScan::Pointers) {
-        eprintln!("bpl-xref: calls: the pointer lookup stopped, the branch scan did not");
+        note(format_args!(
+            "bpl-xref: calls: the pointer lookup stopped, the branch scan did not"
+        ))?;
     }
-    eprintln!("{}", report.summary);
+    note(format_args!("{}", report.summary))?;
     Ok(ExitCode::SUCCESS)
 }
 
@@ -1108,23 +1209,27 @@ fn run_dfm(path: &Path, options: &DfmOptions) -> Result<ExitCode, Failure> {
         .map_err(Failure::Output)?;
     match result {
         Ok(report) => {
-            warn("resources", report.resources, &report.resource_issues);
-            event_warnings(report.events.as_ref());
+            warn("resources", report.resources, &report.resource_issues)?;
+            event_warnings(report.events.as_ref())?;
             Ok(ExitCode::SUCCESS)
         }
         Err(DfmCommandError::NoForms(report)) => {
-            warn("resources", report.resources, &report.resource_issues);
-            event_warnings(report.events.as_ref());
-            eprintln!("bpl-xref: no form resources (RCDATA starting with TPF0)");
-            Ok(ExitCode::FAILURE)
+            warn("resources", report.resources, &report.resource_issues)?;
+            event_warnings(report.events.as_ref())?;
+            Ok(finish(
+                1,
+                format_args!("bpl-xref: no form resources (RCDATA starting with TPF0)"),
+            ))
         }
         Err(DfmCommandError::NoSelection(report)) => {
-            warn("resources", report.resources, &report.resource_issues);
-            event_warnings(report.events.as_ref());
-            eprintln!(
-                "bpl-xref: no form with that resource, class or object name (run without FORM to list them)"
-            );
-            Ok(ExitCode::FAILURE)
+            warn("resources", report.resources, &report.resource_issues)?;
+            event_warnings(report.events.as_ref())?;
+            Ok(finish(
+                1,
+                format_args!(
+                    "bpl-xref: no form with that resource, class or object name (run without FORM to list them)"
+                ),
+            ))
         }
         Err(DfmCommandError::Error(err)) => Err(err.to_string().into()),
     }
@@ -1139,27 +1244,33 @@ fn run_flags(path: &Path, range: Option<(u64, u64)>) -> Result<ExitCode, Failure
     let report = match result {
         Ok(report) => report,
         Err(CommandError::Outside(address)) => {
-            eprintln!("bpl-xref: 0x{address:08x} is not inside the file");
-            return Ok(ExitCode::FAILURE);
+            return Ok(finish(
+                1,
+                format_args!("bpl-xref: 0x{address:08x} is not inside the file"),
+            ));
         }
         Err(CommandError::Error(err)) => return Err(err.to_string().into()),
     };
-    eprintln!(
+    note(format_args!(
         "bpl-xref: {} import thunks, {} string literals",
         report.thunks, report.strings
-    );
-    warn("relocations", report.relocations, &report.relocation_issues);
+    ))?;
+    warn("relocations", report.relocations, &report.relocation_issues)?;
     Ok(ExitCode::SUCCESS)
 }
 
-fn warn(name: &str, state: TableState, issues: &[(TableIssue, u64)]) {
+fn warn(name: &str, state: TableState, issues: &[(TableIssue, u64)]) -> Result<(), Failure> {
     if !matches!(state, TableState::Partial | TableState::Invalid) {
-        return;
+        return Ok(());
     }
-    eprintln!("bpl-xref: {name}: {}", state.as_str());
+    note(format_args!("bpl-xref: {name}: {}", state.as_str()))?;
     for (issue, count) in issues {
-        eprintln!("bpl-xref: {name} {} ({count})", issue.as_str());
+        note(format_args!(
+            "bpl-xref: {name} {} ({count})",
+            issue.as_str()
+        ))?;
     }
+    Ok(())
 }
 
 #[cfg(test)]

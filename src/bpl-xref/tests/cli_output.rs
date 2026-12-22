@@ -307,3 +307,96 @@ fn a_refused_output_is_an_error_about_the_output() {
     }
     std::fs::remove_file(path).unwrap();
 }
+
+/// A run of each kind of diagnostic, with the status it has when the
+/// diagnostic is written. There is a usage error of every command, a file
+/// that can't be read, a query with no answer and an answer with a summary.
+const DIAGNOSED: &[(&[&str], i32)] = &[
+    (&[], 2),
+    (&["nothing"], 2),
+    (&["strings"], 2),
+    (&["strings", "{file}", "extra"], 2),
+    (&["str"], 2),
+    (&["str", "{file}", "-x"], 2),
+    (&["calls"], 2),
+    (&["calls", "{file}", "Dispatch", "-x"], 2),
+    (&["flags"], 2),
+    (&["flags", "{file}", "401000"], 2),
+    (&["flags", "{file}", "401000", "x"], 2),
+    (&["flags", "{file}", "401000", "401000"], 2),
+    (&["dfm"], 2),
+    (&["dfm", "{file}", "-x"], 2),
+    (&["vmt"], 2),
+    (&["vmt", "{file}", "-x"], 2),
+    (&["enum"], 2),
+    (&["enum", "{file}", "-x"], 2),
+    (&["case"], 2),
+    (&["case", "{file}", "-x"], 2),
+    (&["case", "{file}", "x"], 2),
+    (&["fingerprint"], 2),
+    (&["fingerprint", "{file}", "0", "--depth", "x"], 2),
+    (&["fingerprint", "{file}", "0", "-x"], 2),
+    (&["strings", "-40"], 1),
+    (&["str", "{file}", "absent"], 1),
+    (&["calls", "{file}", "absent"], 1),
+    (&["flags", "{file}", "1", "2"], 0),
+    (&["dfm", "{file}", "absent"], 1),
+    (&["vmt", "{file}", "absent"], 1),
+    (&["enum", "{file}", "absent"], 1),
+    (&["fingerprint", "{file}", "absent"], 1),
+    (&["str", "{file}", "Hello"], 0),
+    (&["calls", "{file}", "Dispatch"], 0),
+    (&["flags", "{file}"], 0),
+];
+
+/// The status of `args` and what it wrote to stdout, with both streams read.
+fn diagnosed(file: &Path, args: &[&str], status: i32) -> Vec<u8> {
+    let ran = run(file, args, Sink::Read, Sink::Read);
+    assert_eq!(ran.status, Some(status), "{args:?} {}", text(&ran.stderr));
+    assert!(!ran.stderr.is_empty(), "{args:?}");
+    ran.stdout
+}
+
+#[test]
+fn a_closed_stderr_ends_a_run_with_a_diagnostic_as_a_closed_pipe() {
+    let path = image("stderr-closed");
+    for &(args, status) in DIAGNOSED {
+        let stdout = diagnosed(&path, args, status);
+        let ran = run(&path, args, Sink::Read, Sink::Closed);
+        assert_eq!(
+            (ran.status, ran.stdout),
+            (Some(CLOSED_PIPE), stdout),
+            "{args:?}"
+        );
+        // As `2>&1 | head`, with nobody left to read either.
+        let ran = run(&path, args, Sink::Closed, Sink::Closed);
+        assert_eq!(ran.status, Some(CLOSED_PIPE), "{args:?}");
+    }
+    // Nothing to say, nothing lost.
+    let ran = run(&path, &["strings", "{file}"], Sink::Read, Sink::Closed);
+    assert_eq!(ran.status, Some(0));
+    std::fs::remove_file(path).unwrap();
+}
+
+/// A diagnostic lost to a full disk leaves a failed run with its status and
+/// makes a successful one fail, since its summary or warnings are gone.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_full_stderr_fails_a_run_that_loses_a_diagnostic() {
+    let path = image("stderr-full");
+    for &(args, status) in DIAGNOSED {
+        let stdout = diagnosed(&path, args, status);
+        let ran = run(&path, args, Sink::Read, Sink::Full);
+        assert_eq!(
+            (ran.status, ran.stdout),
+            (Some(status.max(1)), stdout),
+            "{args:?}"
+        );
+        // The status of a full output does not depend on stderr.
+        let ran = run(&path, args, Sink::Full, Sink::Full);
+        assert_eq!(ran.status, Some(status.max(1)), "{args:?}");
+    }
+    let ran = run(&path, &["strings", "{file}"], Sink::Full, Sink::Closed);
+    assert_eq!(ran.status, Some(1));
+    std::fs::remove_file(path).unwrap();
+}

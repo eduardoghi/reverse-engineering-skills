@@ -28,6 +28,11 @@ from the error of the write, `BrokenPipe` or, on Windows, `ERROR_BROKEN_PIPE` an
 that was analysed. Both rules hold for the help texts too. A command that has nothing to
 write to a closed pipe keeps its own status and message.
 
+Diagnostics go to standard error under the same rules. A closed pipe there, as in
+`2>&1 | head`, also gives status 141. A diagnostic lost to any other error leaves a
+failed run with its status 1 or 2, and makes a run that would have succeeded exit with
+status 1, since its summary or warnings are gone.
+
 ## strings
 
 `strings` prints one sorted line per literal and string table entry, without addresses or
