@@ -336,6 +336,17 @@ impl<'a> ExportTable<'a> {
         self.by_rva.len()
     }
 
+    /// Whether an export has its address from `first` to `last`, both
+    /// included. The search is not charged.
+    pub(crate) fn exports_in(&self, first: Rva, last: Rva) -> bool {
+        let start = self.by_rva.partition_point(|&(key, _)| {
+            crate::look();
+            key < first
+        });
+        crate::look();
+        self.by_rva.get(start).is_some_and(|&(key, _)| key <= last)
+    }
+
     pub fn ordinals_at(&self, rva: Rva) -> impl Iterator<Item = u32> + '_ {
         let start = self.by_rva.partition_point(|&(key, _)| {
             crate::look();

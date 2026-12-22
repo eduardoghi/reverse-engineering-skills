@@ -324,6 +324,15 @@ impl ClassIndex {
             .ok()
     }
 
+    /// Whether the scan read every pointer that can mark a class. Damaged
+    /// relocations hide some of them.
+    pub(crate) fn is_complete(&self) -> bool {
+        matches!(
+            self.relocation_state,
+            TableState::Absent | TableState::Complete
+        )
+    }
+
     pub fn find(&self, name: &str, budget: &mut Budget) -> Result<Vec<&ClassEntry>> {
         let lower = ascii_lowercase(name, budget)?;
         let mut low = 0usize;
@@ -663,6 +672,11 @@ impl ClassIndex {
 
     pub fn parent_offset(&self) -> i32 {
         self.layout.offsets().parent
+    }
+
+    /// Offset from a VMT to the first field of its structure.
+    pub(crate) fn self_offset(&self) -> i32 {
+        self.layout.offsets().self_
     }
 
     pub fn vmt_end(&self, vmt: Va) -> Option<Va> {

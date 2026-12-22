@@ -1,4 +1,4 @@
-//! The classes of a set of images and the parent of each.
+//! The classes of a set of images and how they descend from one another.
 //!
 //! A class is its VMT in its image. Its name is only text, since two units
 //! can have a class of the same name, so a [`ClassWorld`] ties a class to its
@@ -8,10 +8,18 @@
 //! A parent found by an import supposes that the image given for its module
 //! is the one that will be loaded. Each answer has that supposition
 //! ([`Supposing`]) and none is dropped on the way.
+//!
+//! A list of the classes below another says why it may lack some
+//! ([`OpenSet`]). A class of another module names its parent by an import, so
+//! only a class below an exported one can be out of the images. A list
+//! without a reason to be open is complete, under what it supposes.
+
+use std::fmt;
 
 use crate::cfg::search_work;
 use crate::images::{CellTarget, External, ImageSet, ImageVa};
-use crate::program::{ProgramSet, Supposing};
+use crate::program::{ProgramSet, Supposing, Supposition};
+use crate::symbols::TableState;
 use crate::{Budget, ClassEntry, Error, Result, Va};
 
 #[cfg(test)]
@@ -40,6 +48,90 @@ pub enum ClassLink<'a> {
     Invalid,
 }
 
+/// Why a list drawn from the images may lack items.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OpenCause {
+    /// Another module can import a class of the list and descend from it.
+    Exported,
+    /// A class of the images has a parent cell that names no class, so it may
+    /// descend from any.
+    InvalidLine,
+    /// An image may have classes that were not found, as when its relocations
+    /// are damaged.
+    UnseenClasses,
+}
+
+impl OpenCause {
+    pub const ALL: [OpenCause; 3] = [
+        OpenCause::Exported,
+        OpenCause::InvalidLine,
+        OpenCause::UnseenClasses,
+    ];
+
+    const fn bit(self) -> u8 {
+        1 << self as u8
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            OpenCause::Exported => "exported",
+            OpenCause::InvalidLine => "invalid-line",
+            OpenCause::UnseenClasses => "unseen-classes",
+        }
+    }
+}
+
+/// The reasons why a list may lack items. Without any, the list is complete.
+#[derive(Clone, Copy, Default, Eq, PartialEq)]
+pub struct OpenSet(u8);
+
+impl OpenSet {
+    pub const CLOSED: OpenSet = OpenSet(0);
+
+    pub const fn with(self, cause: OpenCause) -> Self {
+        OpenSet(self.0 | cause.bit())
+    }
+
+    pub const fn contains(self, cause: OpenCause) -> bool {
+        self.0 & cause.bit() != 0
+    }
+
+    pub const fn is_closed(self) -> bool {
+        self.0 == 0
+    }
+
+    pub fn iter(self) -> impl Iterator<Item = OpenCause> {
+        OpenCause::ALL
+            .into_iter()
+            .filter(move |&cause| self.contains(cause))
+    }
+}
+
+impl fmt::Debug for OpenSet {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_set().entries(self.iter()).finish()
+    }
+}
+
+/// The classes known to descend from one.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Descendants<'w> {
+    /// That class and those below it, each before the ones below it.
+    pub classes: &'w [ClassId],
+    /// What the ties of these classes suppose.
+    pub program: ProgramSet,
+    /// Why there may be more of them.
+    pub open: OpenSet,
+}
+
+impl<'w> Descendants<'w> {
+    /// Every class that descends from the first one, `None` when some may be
+    /// missing or the list supposes more than `allowed`.
+    pub fn complete_under(&self, allowed: ProgramSet) -> Option<&'w [ClassId]> {
+        (self.open.is_closed() && self.program.is_subset(allowed)).then_some(self.classes)
+    }
+}
+
 /// The parent of a class, with the parents outside the images apart.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Link {
@@ -57,6 +149,31 @@ struct Node {
     /// What the link supposes.
     program: ProgramSet,
     image: u32,
+    /// The last known class up the line of this one.
+    top: ClassId,
+    /// How many links from this class up to `top` suppose the images given.
+    given: u32,
+    /// Where the class is in `ClassWorld::order`, followed by those below it.
+    place: u32,
+    /// How many classes `order` has from there, this one included.
+    count: u32,
+    /// Whether another module can name this class or one below it.
+    exported: bool,
+    /// What the links below this class suppose.
+    below: ProgramSet,
+}
+
+// `Node::given` counts the links of one supposition. One more needs its own
+// count, or an answer would drop it.
+const _: () = assert!(Supposition::ALL.len() == 1);
+
+/// What a way with `given` links that suppose the images given supposes.
+fn supposed(given: u32) -> ProgramSet {
+    if given == 0 {
+        ProgramSet::EMPTY
+    } else {
+        ProgramSet::of(Supposition::GivenModules)
+    }
 }
 
 /// The classes of the images of a set, by image and VMT.
@@ -65,7 +182,12 @@ pub struct ClassWorld<'s, 'a> {
     /// The first class of each image.
     first: Vec<u32>,
     nodes: Vec<Node>,
+    /// Every class before the ones below it, so that the classes below one
+    /// follow it.
+    order: Vec<ClassId>,
     external: Vec<(ClassId, External<'a>)>,
+    /// The reasons that open the list of any class.
+    open: OpenSet,
 }
 
 impl<'s, 'a> ClassWorld<'s, 'a> {
@@ -74,7 +196,9 @@ impl<'s, 'a> ClassWorld<'s, 'a> {
             set,
             first: Vec::new(),
             nodes: Vec::new(),
+            order: Vec::new(),
             external: Vec::new(),
+            open: OpenSet::CLOSED,
         };
         budget.work(set.images().len() as u64)?;
         budget.allocate(&mut world.first, set.images().len())?;
@@ -83,6 +207,9 @@ impl<'s, 'a> ClassWorld<'s, 'a> {
             let first = u32::try_from(total).map_err(|_| Error::Limit("class count"))?;
             world.first.push(first);
             total += tables.classes().classes().len();
+            if !tables.classes().is_complete() {
+                world.open = world.open.with(OpenCause::UnseenClasses);
+            }
         }
         u32::try_from(total).map_err(|_| Error::Limit("class count"))?;
         budget.allocate(&mut world.nodes, total)?;
@@ -90,14 +217,22 @@ impl<'s, 'a> ClassWorld<'s, 'a> {
             for class in tables.classes().classes() {
                 let id = ClassId(world.nodes.len() as u32);
                 let (link, program) = world.read_parent(image, id, class.vmt, budget)?;
-                world.nodes.push(Node {
+                let node = Node {
                     link,
                     program,
                     image: image as u32,
-                });
+                    top: id,
+                    given: 0,
+                    place: 0,
+                    count: 1,
+                    exported: world.is_exported(image, class.vmt, budget)?,
+                    below: ProgramSet::EMPTY,
+                };
+                world.nodes.push(node);
             }
         }
         world.cut_cycles(budget)?;
+        world.arrange(budget)?;
         Ok(world)
     }
 
@@ -165,6 +300,72 @@ impl<'s, 'a> ClassWorld<'s, 'a> {
     /// in order. The line of each class below them leaves the images there.
     pub fn external(&self) -> &[(ClassId, External<'a>)] {
         &self.external
+    }
+
+    /// The last known class up the line of `class`, itself when its parent is
+    /// not known. The parent of that class says how the line ends.
+    pub fn top(&self, class: ClassId) -> Supposing<ClassId> {
+        let node = &self.nodes[class.index()];
+        Supposing {
+            fact: node.top,
+            program: supposed(node.given),
+        }
+    }
+
+    /// Whether `class` is `base` or descends from it, `None` when its line
+    /// ends before the answer. A denial supposes what the whole line does.
+    pub fn descends(&self, class: ClassId, base: ClassId) -> Option<Supposing<bool>> {
+        let node = &self.nodes[class.index()];
+        let base = &self.nodes[base.index()];
+        if (base.place..base.place + base.count).contains(&node.place) {
+            return Some(Supposing {
+                fact: true,
+                program: supposed(node.given - base.given),
+            });
+        }
+        (self.nodes[node.top.index()].link == Link::Root).then(|| Supposing {
+            fact: false,
+            program: supposed(node.given),
+        })
+    }
+
+    /// The classes known to descend from `class`, itself first. The list is
+    /// borrowed from the world, so it costs nothing to get and its consumer
+    /// charges what it does with each class.
+    pub fn descendants(&self, class: ClassId) -> Descendants<'_> {
+        let node = &self.nodes[class.index()];
+        let first = node.place as usize;
+        Descendants {
+            classes: &self.order[first..first + node.count as usize],
+            program: node.below,
+            open: if node.exported {
+                self.open.with(OpenCause::Exported)
+            } else {
+                self.open
+            },
+        }
+    }
+
+    /// Whether another module can name the class at `vmt`, by an export of
+    /// its VMT or of the cell before it that points there. A damaged table
+    /// may have lost one.
+    fn is_exported(&self, image: usize, vmt: Va, budget: &mut Budget) -> Result<bool> {
+        let tables = &self.set.images()[image];
+        let exports = tables.exports();
+        // Both addresses and the last look, besides the search.
+        budget.work(search_work(exports.address_records()) + 3)?;
+        let own = vmt
+            .0
+            .checked_add_signed(i64::from(tables.classes().self_offset()));
+        let first = own.and_then(|own| tables.view().va_to_rva(Va(own)));
+        let last = tables.view().va_to_rva(vmt);
+        Ok(match exports.status().state() {
+            TableState::Absent => false,
+            TableState::Complete => first
+                .zip(last)
+                .is_none_or(|(first, last)| exports.exports_in(first, last)),
+            TableState::Partial | TableState::Invalid => true,
+        })
     }
 
     /// What the field of a VMT for its parent leads to, `None` when it is
@@ -247,7 +448,81 @@ impl<'s, 'a> ClassWorld<'s, 'a> {
             while let Link::Known(parent) = self.nodes[at].link {
                 crate::look();
                 self.nodes[at].link = Link::Invalid;
+                self.nodes[at].program = ProgramSet::EMPTY;
                 at = parent.index();
+            }
+        }
+        Ok(())
+    }
+
+    /// Orders the classes so that the ones below each follow it, and takes to
+    /// each class what the ones below it say.
+    fn arrange(&mut self, budget: &mut Budget) -> Result<()> {
+        const NONE: u32 = u32::MAX;
+        let count = self.nodes.len();
+        // Each class is tied to its parent, looked at as a root, placed and
+        // added to its parent, each once.
+        budget.work(4 * count as u64)?;
+        let mut last_below = Vec::new();
+        let mut before = Vec::new();
+        let mut pending = Vec::new();
+        budget.allocate(&mut last_below, count)?;
+        budget.allocate(&mut before, count)?;
+        budget.allocate(&mut pending, count)?;
+        budget.allocate(&mut self.order, count)?;
+        last_below.resize(count, NONE);
+        before.resize(count, NONE);
+        for (at, node) in self.nodes.iter().enumerate() {
+            crate::look();
+            match node.link {
+                Link::Known(parent) => {
+                    before[at] = last_below[parent.index()];
+                    last_below[parent.index()] = at as u32;
+                }
+                Link::Invalid => self.open = self.open.with(OpenCause::InvalidLine),
+                Link::Root | Link::External(_) => {}
+            }
+        }
+        for root in 0..count {
+            crate::look();
+            if let Link::Known(_) = self.nodes[root].link {
+                continue;
+            }
+            pending.push(root as u32);
+            while let Some(at) = pending.pop() {
+                crate::look();
+                let node = self.nodes[at as usize];
+                // The parent was placed before, so its count is known.
+                let given = match node.link {
+                    Link::Known(parent) => {
+                        let above = self.nodes[parent.index()].given;
+                        above + u32::from(node.program.contains(Supposition::GivenModules))
+                    }
+                    _ => 0,
+                };
+                let node = &mut self.nodes[at as usize];
+                node.given = given;
+                node.top = ClassId(root as u32);
+                node.place = self.order.len() as u32;
+                self.order.push(ClassId(at));
+                // The last one first, so that the first one is placed next.
+                let mut below = last_below[at as usize];
+                while below != NONE {
+                    pending.push(below);
+                    below = before[below as usize];
+                }
+            }
+        }
+        for at in (0..count).rev() {
+            crate::look();
+            let node = self.nodes[self.order[at].index()];
+            if let Link::Known(parent) = node.link {
+                let parent = &mut self.nodes[parent.index()];
+                parent.count += node.count;
+                // An import reaches the parent, whatever it exports.
+                parent.exported |=
+                    node.exported || node.program.contains(Supposition::GivenModules);
+                parent.below = parent.below.union(node.below).union(node.program);
             }
         }
         Ok(())

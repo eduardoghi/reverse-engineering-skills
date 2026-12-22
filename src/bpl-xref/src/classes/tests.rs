@@ -43,14 +43,14 @@ fn va(at: u32) -> Va {
 /// Bytes of the dword of a cell.
 const DWORD: u64 = 4;
 
-/// Finding a class, following a cell and reading a parent each pay before
-/// they run for the looks of their searches and the bytes they read. Each
+/// Finding a class, following a cell, reading a parent and looking for the
+/// exports of a class each pay before they run for the looks of their searches and the bytes they read. Each
 /// pair of packages has one table large enough that its search costs more
 /// than the rest of the charge, so that every search is needed.
 #[test]
 fn each_question_about_a_class_pays_for_its_searches() {
     const MANY: usize = 2048;
-    for large in ["slots", "sections", "classes"] {
+    for large in ["slots", "sections", "classes", "exports"] {
         let many = |name| if large == name { MANY } else { 1 };
         let mut lib = Package::new("lib.bpl");
         let first = class(&mut lib, "TFirst", 0);
@@ -58,6 +58,9 @@ fn each_question_about_a_class_pays_for_its_searches() {
             class(&mut lib, &format!("T{n:04}"), first.cell);
         }
         lib.export("TF", first.vmt);
+        for n in 0..many("exports") {
+            lib.export(&format!("E{n:04}"), BASE + 0x1000 + n as u32);
+        }
         let mut app = Package::new("app.bpl");
         app.more_sections = if large == "sections" { 64 } else { 0 };
         let slot = app.import("lib.bpl", "TF");
@@ -92,6 +95,10 @@ fn each_question_about_a_class_pays_for_its_searches() {
             };
             let (paid, looked, _) = counted(|budget| world.follow_parent(field, budget).unwrap());
             assert!(looked + dwords * DWORD <= paid, "{large}");
+            let vmt = va(class.vmt);
+            let (paid, looked, _) =
+                counted(|budget| world.is_exported(image, vmt, budget).unwrap());
+            assert!(looked > 0 && looked <= paid, "{large}");
         }
     }
 }
@@ -127,14 +134,18 @@ fn relink(world: &mut ClassWorld<'_, '_>) {
     for (at, entry) in set.images()[0].classes().classes().iter().enumerate() {
         let id = ClassId(at as u32);
         let link = world.read_parent(0, id, entry.vmt, &mut Budget::default());
-        world.nodes[at].link = link.unwrap().0;
+        let node = &mut world.nodes[at];
+        node.link = link.unwrap().0;
+        node.count = 1;
     }
+    world.order = Vec::new();
 }
 
-/// Cutting the cycles pays for each step and for its buffer.
+/// Cutting the cycles and ordering the classes pay for each step and for
+/// their buffers.
 #[test]
-fn cutting_the_cycles_pays_for_each_step() {
-    let mut most = 0;
+fn ordering_the_classes_pays_for_each_step() {
+    let mut most = [0; 2];
     for data in shapes() {
         let view = parse(&data);
         let set = ImageSet::build(&[&view], &mut Budget::default()).unwrap();
@@ -142,13 +153,18 @@ fn cutting_the_cycles_pays_for_each_step() {
         relink(&mut world);
         let (paid, looked, ()) = counted(|budget| world.cut_cycles(budget).unwrap());
         assert!(looked <= paid, "{looked} looks for {paid}");
-        most = most.max(looked);
+        most[0] = most[0].max(looked);
+        let (paid, looked, ()) = counted(|budget| world.arrange(budget).unwrap());
+        assert!(looked <= paid, "{looked} looks for {paid}");
+        most[1] = most[1].max(looked);
         relink(&mut world);
         let (peak, paid) = heap(|budget| world.cut_cycles(budget).unwrap());
         assert!(peak > 0 && peak <= paid, "{peak} bytes for {paid}");
+        let (peak, paid) = heap(|budget| world.arrange(budget).unwrap());
+        assert!(peak > 0 && peak <= paid, "{peak} bytes for {paid}");
     }
-    // The bound is reached, so it cannot be smaller.
-    assert_eq!(most, 3 * COUNT as u64);
+    // Both bounds are reached, so neither can be smaller.
+    assert_eq!(most, [3, 4].map(|step| step * COUNT as u64));
 }
 
 /// Every buffer of a world is charged before it exists.
