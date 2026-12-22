@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::fmt::Write as _;
 
+use crate::hash_bytes::table_bytes;
 use crate::resources::Resources;
 use crate::strings::{decode_cp1252, decode_utf16_raw};
 use crate::symbols::{TableIssue, TableState};
@@ -1052,7 +1053,7 @@ fn json_props<'a>(
 ) -> Result<()> {
     let mut kept: Vec<(&str, &DfmValue<'a>)> = Vec::new();
     let mut positions: HashMap<&str, usize> = HashMap::new();
-    budget.reserve((props.len() as u64).saturating_mul(64))?;
+    budget.reserve(table_bytes::<(&str, usize)>(props.len()))?;
     positions
         .try_reserve(props.len())
         .map_err(|_| Error::Allocation)?;
@@ -1695,5 +1696,37 @@ mod serializer_tests {
         assert!(json.contains("\"Names\":[\"a\",\"b\"]"));
         assert!(json.contains("\"Blob\":{\"binary\":3}"));
         assert!(json.contains("\"Items\":[{\"index\":null,\"props\":{\"Title\":\"Customer\"}}]"));
+    }
+}
+
+#[cfg(test)]
+mod memory_tests {
+    use super::{DfmProp, DfmValue, json_props};
+    use crate::{Budget, Limits, test_alloc};
+
+    #[test]
+    fn the_positions_of_the_properties_are_charged_before_they_are_kept() {
+        // Sizes around each growth of a table, up to 14,337.
+        for size in [
+            1, 2, 3, 4, 7, 8, 14, 15, 28, 29, 56, 57, 112, 113, 224, 225, 448, 449, 896, 897,
+            1_792, 1_793, 3_584, 3_585, 7_168, 7_169, 14_336, 14_337,
+        ] {
+            let props: Vec<_> = (0..size)
+                .map(|at| DfmProp {
+                    name: format!("p{at}"),
+                    value: DfmValue::Int(1),
+                })
+                .collect();
+            let mut budget = Budget::new(Limits {
+                memory_bytes: u64::MAX,
+                work: u64::MAX,
+                ..Limits::default()
+            });
+            let mut out = String::new();
+            test_alloc::start_following_budget();
+            json_props(&mut out, &props, false, &mut budget).unwrap();
+            let report = test_alloc::stop();
+            assert!(report.worst_excess <= 0, "{size} {report:?}");
+        }
     }
 }
