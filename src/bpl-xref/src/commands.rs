@@ -425,8 +425,9 @@ impl Coverage {
         budget.allocate(&mut ranges, count)?;
         budget.work(count as u64)?;
         ranges.extend(spans.filter(|&(lo, hi)| lo < hi));
-        budget.sort(ranges.len())?;
-        ranges.sort_unstable();
+        // The order of the ranges comes from the file, so each comparison is
+        // paid before it is made.
+        budgeted_sort(&mut ranges, budget, |_, _| 1, |a, b| a.cmp(b))?;
         budget.work(ranges.len() as u64)?;
         ranges.dedup_by(|next, kept| {
             let joins = next.0 <= kept.1;
@@ -1843,9 +1844,12 @@ mod tests {
         let mut budget = Budget::default();
         let union = coverage(&spans, &mut budget).unwrap();
         let used = budget.used();
-        // One entry to collect, one more level of sorting and one to merge,
-        // for each range.
-        assert_eq!(used.work, 100 + 100 * 7 + 100);
+        // One entry to collect and one to merge for each range, and each
+        // comparison of the sort.
+        let mut sorting = Budget::default();
+        let mut sorted = spans.clone();
+        budgeted_sort(&mut sorted, &mut sorting, |_, _| 1, |a, b| a.cmp(b)).unwrap();
+        assert_eq!(used.work, 100 + sorting.used().work + 100);
         assert_eq!(used.memory_bytes, 100 * 16);
         let limited = |work, memory_bytes| {
             Budget::new(Limits {

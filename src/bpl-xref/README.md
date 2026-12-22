@@ -74,9 +74,10 @@ left to the resourcestring lines, and one that starts past the first byte of a
 literal or PChar holding the needle is part of that text. The string tables are
 merged into disjoint ranges once, and the interiors of the holders once per
 needle, so a match costs the bits of their number and not one unit for each of
-them. Both merges are paid before they are built. A short needle held by many
-literals can still be refused, by memory, since the lines of its matches are
-kept until the claims are answered.
+them. A merge pays its ranges before taking them, and each comparison of its
+sort before making it, since the file chooses their order. A short needle held
+by many literals can still be refused, by memory, since the lines of its matches
+are kept until the claims are answered.
 
 The export names that `str` and `calls` read are paid too. The list of the
 exports around a site pays each name before classifying it, whether or not it is
