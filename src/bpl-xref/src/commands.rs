@@ -2144,23 +2144,52 @@ mod tests {
     }
 
     #[test]
-    fn each_copy_of_a_flag_name_is_charged() {
-        let memory = |len: usize| {
-            let mut budget = Budget::default();
-            emit_flag(
-                &mut std::io::sink(),
-                &mut budget,
-                &mut HashSet::new(),
-                &mut HashMap::new(),
-                &"a".repeat(len),
-                1,
-                Va(0x401000),
-            )
-            .unwrap();
-            budget.used().memory_bytes
+    fn one_flag_on_empty_tables_is_charged_exactly() {
+        const LEN: u64 = 100;
+        let name = "a".repeat(LEN as usize);
+        let emit = |out: &mut Vec<u8>,
+                    budget: &mut Budget,
+                    used: &mut HashSet<String>,
+                    next_suffix: &mut HashMap<String, usize>| {
+            emit_flag(out, budget, used, next_suffix, &name, 1, Va(0x401000))
         };
-        // The name being built, the copy that each table keeps and the line.
-        assert_eq!(memory(200) - memory(100), 4 * 100);
+        let names = table_bytes(3, size_of::<String>());
+        let suffixes = table_bytes(3, size_of::<(String, usize)>());
+        // The name being built and the copy that each table keeps.
+        let before_tables = (LEN + 32) + 2 * LEN;
+
+        let mut out = Vec::new();
+        let mut budget = Budget::default();
+        emit(
+            &mut out,
+            &mut budget,
+            &mut HashSet::new(),
+            &mut HashMap::new(),
+        )
+        .unwrap();
+        let used = budget.used();
+        assert_eq!(
+            used.memory_bytes,
+            before_tables + names + suffixes + (LEN + 40)
+        );
+        // The scan of the name, its lookup, the copies, and the line, built and
+        // written without its end.
+        let written = out.len() as u64 - 1;
+        assert_eq!(used.work, LEN + (LEN + 8) + 2 * LEN + (LEN + 40) + written);
+
+        // Each table is paid before it exists.
+        for (memory_bytes, capacities) in [
+            (before_tables + names - 1, (0, 0)),
+            (before_tables + names + suffixes - 1, (3, 0)),
+        ] {
+            let mut budget = Budget::new(Limits {
+                memory_bytes,
+                ..Limits::default()
+            });
+            let (mut used, mut next_suffix) = (HashSet::new(), HashMap::new());
+            assert!(emit(&mut Vec::new(), &mut budget, &mut used, &mut next_suffix).is_err());
+            assert_eq!((used.capacity(), next_suffix.capacity()), capacities);
+        }
     }
 
     #[test]
