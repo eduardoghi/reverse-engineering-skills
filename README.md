@@ -475,4 +475,5 @@ The repository uses the MIT license in `LICENSE`. `src/go-inspect` follows the t
 package name rules of the Go source tree, whose BSD three-clause license is in
 `src/go-inspect/LICENSE-Go`, and the Go fixtures carry the same license in
 `tests/fixtures/go/licenses`. The HSP opcode table carries its OpenHSP
-BSD three-clause notices in `bin/hsp-opcodes.tsv`.
+BSD three-clause notices in `bin/hsp-opcodes.tsv`. The licenses of the crates `bpl-xref` links and
+of the Unicode data in its source are in `src/bpl-xref/THIRD-PARTY-NOTICES`.

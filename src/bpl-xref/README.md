@@ -550,7 +550,16 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 ```
 
-## CFG
+## Third-party notices
+
+`THIRD-PARTY-NOTICES` carries the license of every crate in `Cargo.lock`, taken
+under MIT, and of the Unicode data behind `src/unicode_printable.rs`. It has to
+accompany a copy of the executables. After a change of `Cargo.lock` or of that
+table, write it again with `python src/bpl-xref/notices.py`, which reads the crate
+sources Cargo downloaded. The Python test suite compares the file with what the
+script writes, and the script stops at a crate that is not offered under MIT or
+ships a license file other than `LICENSE-MIT`. The notices of the Rust standard
+library and of the C runtime are not in the file.
 
 `cfg` builds control-flow graphs on demand from a validated `PeView` and its
 `CodeIndex`. It stores compact blocks and edges, not the 184-byte `Instruction`
