@@ -279,8 +279,9 @@ generic class too, such as `@Unit@%TList__1$i%@`, whose type arguments carry a
 `$` inside the name, and so is data. Unknown names remain candidates with
 `EXPORT_UNKNOWN` evidence, and any other mangled `$` name stays a function even
 when it starts with `@` or contains `_`. A resourcestring is recognized by the
-`_` of the component after the first `@`, so one of a unit with a dotted name,
-such as `@System@Sysconst@_SUnknown`, stays `Unknown`.
+`_` of the component after the first `@`, or of the last component, which is
+where it falls for a unit with a dotted name, such as
+`@System@Sysconst@_SUnknown`.
 
 Every start keeps an evidence mask. Exported and published-method starts are
 metadata evidence. VMT slots, including the negative TObject slots allowed by
@@ -1569,8 +1570,7 @@ Any other sign of a function keeps the answer of the bytes. The signs are a code
 export at the same address, a published method, a virtual slot, a direct call
 and a prologue. The call and the prologue are those of the scan of the raw
 bytes, so a `call` byte inside other bytes that happens to reach a record keeps
-its digest. A resourcestring of a unit with a dotted name is not classified as
-data (see the code index), and so is not refused.
+its digest.
 
 The instructions are those of the `FlowOptions::LOCATE` flow, read block by
 block with `visit_block`, plus the stub of each exception frame that the

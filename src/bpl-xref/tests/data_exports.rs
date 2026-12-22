@@ -67,6 +67,59 @@ fn a_vmt_names_data_and_a_signature_names_code() {
 }
 
 #[test]
+fn a_resourcestring_of_a_unit_with_a_dotted_name_names_data() {
+    for name in [
+        "@Unit@_SName",
+        "@System@Sysconst@_SUnknown",
+        "@Vendor@Product@Consts@_SName",
+    ] {
+        assert_eq!(
+            classify_export_name(name.as_bytes()),
+            ExportKind::Data,
+            "{name}"
+        );
+    }
+    for name in [
+        "@System@@LStrClr$qqrv",
+        "@System@@_llmul$qqrv",
+        "@System@Sysutils@@_Run$qqrv",
+        "@Unit@TClass@Run$qqrv",
+        "@Vendor@Product@_Run$qqrv",
+    ] {
+        assert_eq!(
+            classify_export_name(name.as_bytes()),
+            ExportKind::Function,
+            "{name}"
+        );
+    }
+    // A `_` on a component that is neither the second nor the last says
+    // nothing, and a single component is not a member of a unit.
+    for name in [
+        "@Vendor@Product@_Consts@Name",
+        "@Vendor@Product@Name",
+        "@_Name",
+        "@GetPackageInfoTable",
+        "Vendor@Product@_Name",
+    ] {
+        assert_eq!(
+            classify_export_name(name.as_bytes()),
+            ExportKind::Unknown,
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn the_record_of_a_unit_with_a_dotted_name_starts_no_function_and_gets_no_digest() {
+    let mut pe = Pe::new();
+    record(&mut pe, 0x1200);
+    pe.export("@System@Sysconst@_SName", 0x1200);
+    let file = pe.build();
+    with_index(&file, |index| assert!(index.start(va(0x1200)).is_none()));
+    assert_eq!(fingerprint_of(&file, 0, 0x1200), Fingerprint::Data);
+}
+
+#[test]
 fn a_name_that_delphi_did_not_decorate_keeps_its_kind() {
     for name in [
         "Initialize",
