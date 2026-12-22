@@ -325,7 +325,8 @@ pub enum UnresolvedReason {
     JumpTableNoBound,
     /// The chain holds evidence of a bound, but it depends on a junction, a
     /// signed or reversed comparison, a transformed selector, an unsupported
-    /// mask, a narrow comparison or the width of a narrow register.
+    /// mask, a mask that a test before it may bound further, a narrow
+    /// comparison or the width of a narrow register.
     JumpTableAmbiguousBound,
     /// The table is not wholly in file-backed bytes of the jump's section.
     JumpTableUnbacked,

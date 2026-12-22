@@ -990,7 +990,7 @@ accepted bounds are these:
 
 - `cmp selector, imm` followed by `ja` (count `imm + 1`) or `jae` (count `imm`),
   with no flag write between them and the fallthrough leading to the jump;
-- `and selector, 2^k - 1`, count `2^k`.
+- `and selector, 2^k - 1`, count `2^k`, when any value may reach the mask.
 
 Between the comparison and the jump, the selector may only be copied with a
 32-bit `mov`, zero-extended with `movzx` from an 8-bit or 16-bit register, or
@@ -1002,9 +1002,38 @@ extension. The width of a narrow register is no bound. So a comparison of the
 every value that it admits fits that part, never before the extension of `ah`
 and the like, and a comparison of a narrow register with its largest value,
 which excludes none, is refused. Adjustments before the comparison do not
-matter, because the unsigned comparison tests the adjusted value. Signed or
-reversed conditions,
-other masks and any other write to the selector make the site
+matter, because the unsigned comparison tests the adjusted value. Only the
+nearest bound is read, so a table may hold entries that a tighter comparison
+farther from the jump keeps out of reach.
+
+A mask caps the selector, but a test before it may leave some of its values
+out, and the table then has fewer than `2^k` entries. So the chain goes on
+above the `and`, within the same limit, up to the entry or to where the masked
+value is born, a load from memory or the result of a call in `eax`. On the way
+the value may be copied, extended, negated, inverted, shifted right by a
+constant, or added to a constant (`add`, `sub`, `inc`, `dec`, and `lea` of one
+register and a displacement), and no branch or other call may be crossed. It
+must be wider than the mask, which otherwise is a zero extension, and not come
+from `esp`, whose low bits are not free. Other paths into the mask do not
+matter, because it admits every value that they bring. A loaded or returned
+value counts as any value. So a test of that memory, or of a register that was
+stored there, is not seen, nor is the constant data that a load reads, and the
+call is taken to return.
+
+Three forms whose table does have `2^k` entries are refused, because the chain
+does not tell them from the ones that have fewer:
+
+- a mask below a tighter test, when another way into the mask brings the values
+  that the test leaves out, since only the instructions that fall into the mask
+  are read;
+- a mask that keeps every bit that a right shift leaves, as in
+  `movzx eax, byte [m]; shr eax, 5; and eax, 7`, since the width of the loaded
+  value is then the bound;
+- a mask as wide as the loaded value, as in `mov al, [m]; and eax, 0xff`, for
+  the same reason.
+
+Signed or reversed conditions, other masks, a mask that some value may not
+reach and any other write to the selector make the site
 `JumpTableAmbiguousBound` when the chain holds evidence of a bound for the
 selector, which is a conditional branch, a `cmp` or `test` of the selector or
 an `and` of it with an immediate. Without such evidence, as when a call, an
@@ -1518,7 +1547,8 @@ answers depend on the set of addresses and the budget, not on their order.
   cannot see the entry of either flow.
 - Without a recovered flow, straight runs decoded from 1 to 0x40 bytes before the jump give the map only when the
   nearest run with a bound is not contradicted by another run that decodes the
-  same comparison, and its tables pass the checks of a recognized table. The
+  same comparison, and its tables pass the checks of a recognized table. A
+  mask is a bound there only in a run that shows where its value is born. The
   map is labelled `evidence: unanchored`, and the arithmetic keeps the
   qualifier of the Python reference.
 - The arithmetic on the selector is read from the block of the comparison.

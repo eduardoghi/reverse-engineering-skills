@@ -29,7 +29,8 @@
 //!   the jump are read with the rules of the bound chain. The nearest run
 //!   that finds a bound gives the map, as in the Python reference, only when
 //!   no other run finds another bound or refuses the same comparison, and
-//!   when its tables pass the checks of a table site. A run cannot see a
+//!   when its tables pass the checks of a table site. A mask is a bound only
+//!   in a run that holds the birth of the value it cuts. A run cannot see a
 //!   jump into the chain, so the bound is never more than read from the
 //!   bytes, and no label is derived.
 //!
@@ -936,14 +937,16 @@ fn unanchored(
         })
     };
     // The nearest run that finds a bound gives it, as in the Python
-    // reference. A run that finds a bound from another comparison, or that
-    // decodes the same comparison and refuses it, makes the reading
+    // reference. A mask is a bound only in a run that holds the birth of the
+    // value it cuts. A run that finds a bound from another comparison or
+    // mask, or that decodes the same one and refuses it, makes the reading
     // ambiguous. A run that decodes the bytes through another alignment
-    // and refuses says nothing of that comparison.
-    let Some((found, bound)) = runs
-        .iter()
-        .find_map(|run| Some((run, *run.bound.as_ref().ok()?)))
-    else {
+    // and refuses says nothing of that comparison, and neither does one that
+    // starts after the birth of the masked value and refuses.
+    let Some((found, bound, origin)) = runs.iter().find_map(|run| {
+        let bound = *run.bound.as_ref().ok()?;
+        Some((run, bound, run.instructions[bound.origin?].address))
+    }) else {
         let none = runs
             .iter()
             .all(|run| run.bound == Err(UnresolvedReason::JumpTableNoBound));
@@ -958,10 +961,13 @@ fn unanchored(
         let agrees = match &run.bound {
             Ok(_) => key(run) == key(found),
             Err(UnresolvedReason::JumpTableNoBound) => true,
-            Err(_) => !run
-                .instructions
-                .iter()
-                .any(|instruction| instruction.address == chain),
+            Err(_) => {
+                run.instructions[0].address > origin
+                    || !run
+                        .instructions
+                        .iter()
+                        .any(|instruction| instruction.address == chain)
+            }
         };
         if !agrees {
             return Ok(Unanchored::Unsettled);
