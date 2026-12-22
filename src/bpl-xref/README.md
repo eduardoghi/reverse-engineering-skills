@@ -1023,24 +1023,31 @@ otherwise is a zero extension, and not come from `esp`, whose low bits are not
 free. Other paths into the mask do not matter, because it admits every value
 that they bring. A test that a caller makes before the call is not seen.
 
-These forms are refused even when their table does have `2^k` entries, because
-the chain does not tell them from the ones that have fewer:
+These forms are refused even when the table does have every entry that the
+bound admits, because the chain does not tell them from the ones that have
+fewer. None of the 5,187 table jumps measured in 21 binaries and 17 public
+Delphi packages loses a right table to them:
 
 - a mask of a value read from memory, as in
   `mov eax, [m]; and eax, 7; jmp [eax*4 + table]`, or returned by a call. A
   compiler may write it for a `switch` on the low bits of a variable. The
   program may have tested the value in memory, before it was stored there, or
-  in a called function that does not return. None of the 5,187 table jumps
-  measured in 21 binaries and 17 public Delphi packages has this form;
-- a mask below a branch or a call that has nothing to do with the value, as in
-  `test edx, edx; je; and eax, 7`, or below a write that combines it with
-  another register, as in `add eax, ecx; and eax, 3`;
+  in a called function that does not return;
+- a mask below any branch or call, even one that has nothing to do with the
+  value, as in `test edx, edx; je; and eax, 7`;
+- a mask below any other write to the value, as in `add eax, ecx; and eax, 3`
+  and `xor eax, ecx; and eax, 7`;
 - a mask below a tighter test, when another way into the mask brings the values
   that the test leaves out, since only the instructions that fall into the mask
   are read;
 - a mask that keeps every bit that an extension or a right shift leaves, as in
   `movzx eax, cl; shr eax, 5; and eax, 7`, since the width of the value is then
-  the bound.
+  the bound;
+- a mask in bytes that no flow covers, which show no entry;
+- 256 entries that only the width of the register bounds, as in
+  `cmp cl, 255; ja; movzx eax, cl` and `cmp ecx, 1000; ja; movzx eax, cl`;
+- a chain that a direct jump or call of the flow enters where another function
+  starts.
 
 Signed or reversed conditions, other masks, a mask that some value may not
 reach and any other write to the selector make the site
