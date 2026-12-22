@@ -39,12 +39,13 @@ the compared width, not only the number of comparisons. The list of the export n
 address pays, before it visits any, one unit per name and the search of its ordinal
 among the slots without an address. Relocation targets are read through
 `Relocations::scan_highlow`, which avoids materializing one record per relocation in
-large packages. The section table is searched only for a target outside the headers or
-section that held the previous one, and that search is paid before it runs. Unicode
-printability comes from a generated table for Python 3.14.10 `unicodedata` 16.0.0, not
-from a hand-written approximation. Partial or invalid resource and relocation recovery
-is kept in the analysis result and reported on stderr, while stdout stays identical for
-valid files.
+large packages. That pass checks each target against the headers or the section that
+held the previous one, and searches the section table, paying first, only for a target
+outside them. A consumer that reads the dword at a target searches the section table
+again, without paying. Unicode printability comes from a generated table for Python
+3.14.10 `unicodedata` 16.0.0, not from a hand-written approximation. Partial or invalid
+resource and relocation recovery is kept in the analysis result and reported on stderr,
+while stdout stays identical for valid files.
 
 ## Reference index, str and flags
 
