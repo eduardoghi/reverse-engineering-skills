@@ -153,6 +153,13 @@ fn op_on(random: &mut u64, state: &State, keys: &[i32], callees: usize) -> Op {
         },
         _ => place,
     };
+    // A register that holds an origin which may be a frame address, whose loads keep their site.
+    let marked = (0..8u8).find(|&reg| {
+        matches!(
+            state.reg(reg).kind(),
+            domain::Kind::Origin { frame: true, .. }
+        )
+    });
     match below(random, 17) {
         0 | 1 => Op::Store { mem: place, src },
         2 | 3 => Op::Move {
@@ -166,7 +173,10 @@ fn op_on(random: &mut u64, state: &State, keys: &[i32], callees: usize) -> Op {
             conditional: 0,
             untracked: below(random, 3) == 0,
             incomplete: below(random, 20) == 0,
-            load: (below(random, 2) == 0).then(|| moved(random, place)),
+            load: (below(random, 2) == 0).then(|| {
+                let base = marked.filter(|_| below(random, 2) == 0).unwrap_or(base);
+                moved(random, Mem { base, ..place })
+            }),
             store: (below(random, 2) == 0).then(|| {
                 let place = mem(base, target(random, keys).wrapping_sub(at), size);
                 moved(random, place)
