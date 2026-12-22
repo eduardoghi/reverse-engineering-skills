@@ -1734,7 +1734,12 @@ blocks of its points. A
 quota that refused the effect of one of the calls of a function, before its
 target or while reading its body, makes every answer of the function
 `Incomplete`, since with more budget the call could have another effect. So a
-`Proven` answer never changes with the budget.
+`Proven` answer never changes with the budget. The answers of a function are
+formed before the proof of the registers that its body keeps, which serves
+only later callers, so for a function asked alone a larger limit never turns a
+`Proven` answer into `Incomplete`. In a query of several functions, one that a
+small limit refuses leaves its work to the next ones, and a larger limit may
+answer it and refuse them.
 
 The queries are deduplicated, sorted by function and by the address of the
 point, and asked in batches of `VALUE_BATCH` (128). The sorts and the linear
