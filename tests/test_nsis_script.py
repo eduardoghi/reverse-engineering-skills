@@ -223,6 +223,7 @@ class Layouts(ToolCase):
         cut = own[:60] + struct.pack("<I", 447) + own[64:447] + own[64:129]
         stubs = {"no code": b"MZ" + bytes(510), "not a program": own.replace(b"PE", b"NE"), "headers cut": marks().ljust(512, b"\0"),
                  "another section": program((b".code", marks())), "no text": program((b".text", METHOD_MARKS["lzma"])), "table cut": cut,
+                 "no .text": program((b".text\0a", b"code"), (b".rdata", marks("deflate"))),
                  "two methods": code(extra=METHOD_MARKS["deflate"]), "bzip2 too": code(extra=METHOD_MARKS["bzip2"])}
         for name, stub in stubs.items():
             for layout in self.LAYOUTS:
@@ -652,6 +653,14 @@ class Failures(ToolCase):
         self.assertEqual(status, 2)
         self.assertIn("[Instructions]", out)
         self.assertIn("the code of this installer is packed", err)
+
+    def test_the_code_of_a_fork_with_other_formats_is_not_the_usual_one(self):
+        # NSISBI looks for flags of the first header outside of its own 7.
+        for mask, expected in ((0xFFFFFFF0, 0), (0xFFFFFF80, 2)):
+            with self.subTest(mask=hex(mask)):
+                status, _, err = self.run_tool(installer(header(ACTIONS), "stored", code(extra=struct.pack("<I", mask))))
+                self.assertEqual(status, expected)
+                self.assertEqual("isn't the usual one" in err, bool(expected))
 
     def test_code_that_goes_past_the_last_instruction_is_refused(self):
         # What follows the header in memory runs too, so it is refused with nothing of note in the header itself.

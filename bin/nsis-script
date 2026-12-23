@@ -85,6 +85,8 @@ CODE_SECTIONS, MAX_STUB = (b".text\0\0\0", b".rdata\0\0", b".data\0\0\0"), 1 << 
 # stream have the second, and only the ones with NSIS_CONFIG_LOG the third, which LogSet writes.
 UNICODE_MARK, ANSI_MARK = "verifying installer: %d%%".encode("utf-16-le"), b"verifying installer: %d%%"
 SOLID_MARK, LOG_MARK = "unpacking data: %d%%".encode("utf-16-le"), "settings logging to %d".encode("utf-16-le")
+# NSISBI, a fork for large installers, has other fields in the first header and in the instructions. It takes 7 flags there.
+NSISBI_MARK = struct.pack("<I", ~127 & 0xFFFFFFFF)
 # The installer has this name since NSIS 3.06, where opcode 37 became LoadAndSetImage, which writes a variable. It was
 # SetBrandingImage, with a text in the same parameter.
 IMAGE_MARK = b"SHGetKnownFolderPath"
@@ -356,7 +358,7 @@ def program_parts(stub):
             for index in range(count):
                 name, loaded, size, offset = struct.unpack_from("<8sI4xII16x", stub, pe + 24 + optional + 40 * index)
                 places.setdefault(name, slice(offset, offset + min(loaded, size)))
-    return [stub[places[name]] for name in CODE_SECTIONS if name in places]
+    return [stub[places.get(name, slice(0))] for name in CODE_SECTIONS]
 
 
 def read_build(stub):
@@ -370,7 +372,9 @@ def read_build(stub):
     # The installer reaches a section with imul r32, r32, size, and no other number that the official builds multiply by is
     # larger.
     sizes = [int.from_bytes(number[1], "little") for part in parts for number in MULTIPLY.finditer(part)]
-    return Build(method=methods[0] if len(methods) == 1 and found(UNICODE_MARK) else None, solid=found(SOLID_MARK),
+    # NSISBI is told by .text alone, and deflate by the other two sections, so without .text it can be either.
+    known = bool(parts[0]) and len(methods) == 1 and found(UNICODE_MARK) and not found(NSISBI_MARK)
+    return Build(method=methods[0] if known else None, solid=found(SOLID_MARK),
                  ansi=found(ANSI_MARK), logs=found(LOG_MARK), section_size=max(sizes, default=0), loads_image=found(IMAGE_MARK))
 
 
