@@ -47,8 +47,10 @@ pub struct Entry<'a> {
 
 impl<'a> Entry<'a> {
     fn read(cursor: &mut Cursor<'a>, shape: Shape) -> Result<Self> {
-        let strings = (0..shape.strings).map(|_| cursor.utf16());
-        let strings = strings.collect::<Result<_>>()?;
+        let mut strings = Vec::with_capacity(shape.strings);
+        for _ in 0..shape.strings {
+            strings.push(cursor.utf16()?);
+        }
         for _ in 0..shape.ansi {
             cursor.blob()?;
         }
@@ -441,22 +443,11 @@ pub struct Setup {
 impl Setup {
     pub fn open(name: &OsStr, password: Option<&OsStr>) -> Result<Self> {
         let source = Source::open(name)?;
-        let found = table::find(&source)?;
-        let table = found.table;
-        if !found.from_resource {
-            complain(
-                TOOL,
-                &format!(
-                    "this file has no PE headers, so Windows can't run it. \
-                     The offset table at {:#x} was found by searching",
-                    table.pos
-                ),
-            );
-        }
-        let modified = found.checksum == Checksum::Xxh32;
+        let (table, checksum) = table::find(&source)?;
+        let modified = checksum == Checksum::Xxh32;
         let release = Release::read(&source, table.setup_offset, modified)?;
         let format = Format {
-            checksum: found.checksum,
+            checksum,
             wide: release.is_from("6.7"),
         };
         let mut pos = table.setup_offset + 64;
@@ -538,12 +529,8 @@ impl Setup {
     /// The compiled [Code] script.
     pub fn code(&self) -> Result<&[u8]> {
         let mut cursor = Cursor::new(&self.data, 0);
-        for _ in 0..self.release.layout.header.strings {
-            cursor.utf16()?;
-        }
-        for _ in 0..header::CODE {
-            cursor.blob()?;
-        }
+        let before = shape(self.release.layout.header.strings, header::CODE, 0);
+        Entry::skip(&mut cursor, before)?;
         cursor.blob()
     }
 
@@ -674,22 +661,19 @@ fn encryption_header(source: &Source, pos: u64, format: Format) -> Result<(Encry
 
 /// The same fields in the header, where 6.4 keeps them.
 fn header_scheme(fixed: &[u8], modified: bool) -> Result<Scheme> {
-    let salt = HEADER_PASSWORD_TEST + 4;
-    // The iterations follow the salt, also in the modified build, which ignores them.
-    let (kdf, iterations) = if modified {
-        let salt = Box::new(array(fixed, salt)?);
-        (Kdf::Blake2b { salt }, HEADER_PASSWORD_TEST + 68)
+    let start = HEADER_PASSWORD_TEST + 4;
+    let (kdf, size) = if modified {
+        let salt = array(fixed, start)?;
+        (Kdf::Blake2b { salt }, 64)
     } else {
-        let iterations = salt + 16;
-        let kdf = Kdf::Pbkdf2 {
-            salt: array(fixed, salt)?,
-            iterations: i32_at(fixed, iterations)?,
-        };
-        (kdf, iterations)
+        let salt = array(fixed, start)?;
+        let iterations = i32_at(fixed, start + 16)?;
+        (Kdf::Pbkdf2 { salt, iterations }, 16)
     };
     Ok(Scheme {
         kdf,
-        nonce: array(fixed, iterations + 4)?,
+        // After the salt and the iterations, which the modified build also has and ignores.
+        nonce: array(fixed, start + size + 4)?,
         test: array(fixed, HEADER_PASSWORD_TEST)?,
     })
 }
@@ -722,5 +706,29 @@ mod tests {
             let raw = [SETUP_ID, id].concat();
             assert_eq!(setup_id(&raw), expected);
         }
+    }
+
+    #[test]
+    fn the_nonce_comes_after_the_salt_of_each_build() {
+        // Each byte is its own position. The nonce has 4 bytes of iterations before it.
+        let fixed: Vec<_> = (0..=255).collect();
+        let read = |modified| header_scheme(&fixed, modified).unwrap();
+        let [official, modified] = [false, true].map(read);
+        assert!(matches!(
+            official.kdf,
+            Kdf::Pbkdf2 {
+                salt: [98, .., 113],
+                iterations: 0x7574_7372
+            }
+        ));
+        assert_eq!(official.nonce, array(&fixed, 118).unwrap());
+        assert!(matches!(
+            modified.kdf,
+            Kdf::Blake2b {
+                salt: [98, .., 161]
+            }
+        ));
+        assert_eq!(modified.nonce, array(&fixed, 166).unwrap());
+        assert_eq!([official.test, modified.test], [[94, 95, 96, 97]; 2]);
     }
 }
