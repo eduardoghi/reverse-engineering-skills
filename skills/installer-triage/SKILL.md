@@ -49,7 +49,8 @@ it also rules out reading the target with an interpreter started from inside its
 
 3. **Read what the installer declares.** This is where most droppers show themselves, as a `[Run]` entry
    for something in `{tmp}`, a `Run` key in the registry, a file that lands in `{sys}` or a download. For
-   NSIS, 7-Zip extracts the files but not the script, so use `nsis-script`, which prints each action.
+   NSIS, 7-Zip extracts the files but not the script, so use `nsis-script`, which prints each action. A
+   `CallInstDLL` line also shows what the script passes to the plug-in, such as the command of `nsExec`.
 
    ```sh
    inno-unpack actions setup.exe
