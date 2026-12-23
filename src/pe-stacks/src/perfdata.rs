@@ -250,7 +250,7 @@ impl Recording {
             lost_samples: 0,
         };
         let mut whole = true;
-        let mut zstd = Zstd::new();
+        let mut zstd = Zstd::default();
         let mut body = Vec::new();
         while data.limit() > 0 {
             let kind = match next_record(&mut data, &mut body) {

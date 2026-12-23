@@ -19,6 +19,7 @@ const STEP: u64 = 1 << 18;
 /// The last block of a frame, with nothing in it.
 const LAST_BLOCK: [u8; 3] = [1, 0, 0];
 
+#[derive(Default)]
 pub struct Zstd {
     decoder: FrameDecoder,
     in_frame: bool,
@@ -31,17 +32,6 @@ pub struct Zstd {
 }
 
 impl Zstd {
-    pub fn new() -> Self {
-        Zstd {
-            decoder: FrameDecoder::new(),
-            in_frame: false,
-            pending: Vec::new(),
-            out: Vec::new(),
-            read: 0,
-            written: 0,
-        }
-    }
-
     /// Decompresses the blocks that `chunk` completes. `take` removes what it can use from the output so far.
     pub fn feed(
         &mut self,
@@ -136,7 +126,7 @@ mod tests {
         let frame = [0x28, 0xb5, 0x2f, 0xfd, 0, 0x48];
         let header = &(SIZE as u32 * 8).to_le_bytes()[..3];
         let stream = [&frame, header, &vec![7; SIZE]].concat();
-        let (mut zstd, mut moves, mut taken) = (Zstd::new(), 0, 0);
+        let (mut zstd, mut moves, mut taken) = (Zstd::default(), 0, 0);
         for byte in stream.chunks(1) {
             let before = zstd.pending.as_ptr();
             let mut take = |out: &mut Vec<u8>| {
