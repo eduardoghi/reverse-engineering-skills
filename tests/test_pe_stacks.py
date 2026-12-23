@@ -120,6 +120,10 @@ class FramesTest(unittest.TestCase):
     def frames(self, ip, *words):
         return self.tool.frames_of(self.ranges, self.starts, ip, struct.pack(f"<{len(words)}I", *words))
 
+    def test_a_line_of_the_maps_that_maps_nothing_is_skipped(self):
+        lines = "", "# maps of the game", "# maps of the game while it was slow", "---- saved at noon ----"
+        self.assertEqual(self.tool.load_images(lines), [])
+
     def test_the_running_function_is_the_innermost_frame(self):
         frames, running = self.frames(self.at["hot_leaf"] + 1, self.at["after_call_eax"], self.at["after_call_rel32"])
         self.assertTrue(running)
