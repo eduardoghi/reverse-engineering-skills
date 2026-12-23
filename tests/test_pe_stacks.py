@@ -4,7 +4,8 @@ The DLL holds the code shapes a stack scan meets, which are return addresses rig
 rel32 and after call r/m32 of each length, and words that only look like them, such as the address
 after the call to HandleFinally of a Delphi try block, a far call and a call whose target is
 outside the code. perf isn't needed, since the tests read the frames of one sample as pe-stacks
-does. Run with
+does. SamplesTest runs
+pe-stacks with a stand-in for perf, a shell script, so it runs on Linux only. Run with
 `python3 -m unittest discover -s tests`. Needs pefile.
 """
 import argparse
@@ -14,6 +15,8 @@ import io
 import importlib.util
 import os
 import struct
+import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -167,6 +170,67 @@ class FramesTest(unittest.TestCase):
         for name in ("after_finally", "after_far_call", "after_call_outside"):
             with self.subTest(word=name):
                 self.assertFalse(image.follows_call(self.at[name]))
+
+
+if sys.platform.startswith("linux"):
+    class SamplesTest(unittest.TestCase):
+        """What pe-stacks reads from the text of perf script -D."""
+
+        def setUp(self):
+            self.tmp = tempfile.TemporaryDirectory()
+            self.addCleanup(self.tmp.cleanup)
+            dll = os.path.join(self.tmp.name, "hot.dll")
+            self.at = build(dll)
+            self.maps = self.write("maps", "10000000-10003000 r-xp 00000000 08:01 1 %s\n" % dll)
+
+        def write(self, name, text):
+            path = os.path.join(self.tmp.name, name)
+            with open(path, "w") as output:
+                output.write(text)
+            return path
+
+        def run_tool(self, perf):
+            os.chmod(self.write("perf", "#!/bin/sh\n" + perf), 0o755)
+            env = dict(os.environ, PATH=self.tmp.name + os.pathsep + os.environ["PATH"])
+            return subprocess.run([sys.executable, TOOL, "--maps", self.maps, "perf.data"], capture_output=True,
+                                  text=True, env=env, timeout=60)
+
+        def dump(self, cpu, ip, ustack=True):
+            """One sample with a copy of the stack, as perf script -D prints it, with the CPU first when cpu is
+            given, as perf record -a and --sample-cpu do."""
+            stack = struct.pack("<I", self.at["after_call_eax"])
+            event = bytes(16) + struct.pack("<Q", len(stack)) + stack
+            raw = "".join(".  %04x:  %s  ....\n" % (start, " ".join("%02x" % b for b in event[start:start + 16]))
+                          for start in range(0, len(event), 16))
+            text = ("\n. ... raw event: size %d bytes\n%s\n%s5000000000 0x10 [0x40]: PERF_RECORD_SAMPLE(IP, 0x2):"
+                    " 1/1: %s period: 1 addr: 0\n... ustack: size %d, offset 0x18\n"
+                    % (len(event), raw, cpu, ip, len(stack)))
+            if not ustack:
+                text = text[:text.index("... ustack")]
+            return "cat '%s'\n" % self.write("dump" if ustack else "dump-nostack", text)
+
+        def test_no_sample_is_an_error_and_not_an_empty_report(self):
+            hot = "%#x" % self.at["hot_leaf"]
+            for name, perf, message in (
+                    ("fails", "echo incompatible file >&2\nexit 255\n", "incompatible file"),
+                    # A recording damaged in the middle gives samples before perf script fails.
+                    ("fails later", self.dump("", hot) + "exit 1\n", "perf script failed"),
+                    ("silent", "exit 0\n", "the recording has no sample"),
+                    ("no stack", self.dump("", hot, ustack=False), "record with --call-graph=dwarf")):
+                with self.subTest(name):
+                    done = self.run_tool(perf)
+                    self.assertEqual((done.returncode, done.stdout), (1, ""), done.stderr)
+                    self.assertIn(message, done.stderr)
+                    self.assertIn("no report", done.stderr)
+
+        def test_a_line_with_the_cpu_first_or_the_address_zero_is_read(self):
+            hot = "%#x" % self.at["hot_leaf"]
+            for name, cpu, ip in (("cpu", "9 ", hot), ("zero", "", "0")):
+                with self.subTest(name):
+                    done = self.run_tool(self.dump(cpu, ip))
+                    self.assertEqual(done.returncode, 0, done.stderr)
+                    self.assertIn("1 samples of 32-bit code", done.stdout)
+                    self.assertIn("hot.dll!middle+2", done.stdout)
 
 
 if __name__ == "__main__":

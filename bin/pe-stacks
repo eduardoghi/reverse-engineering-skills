@@ -138,17 +138,19 @@ def frames_of(ranges, starts, ip, stack):
 def samples(perf_data):
     """Yields (time, ip, raw stack bytes) for every sample, from perf script -D."""
     proc = subprocess.Popen(["perf", "script", "-D", "-i", perf_data], stdout=subprocess.PIPE,
-                            stderr=subprocess.DEVNULL, text=True, errors="replace")
+                            text=True, errors="replace")
     raw = bytearray()
     current = None
+    seen = found = False
     hexline = re.compile(r"^\.\s+[0-9a-f]{4}:\s+((?:[0-9a-f]{2} )+)")
-    sample = re.compile(r"^(\d+) 0x[0-9a-f]+ \[0x[0-9a-f]+\]: PERF_RECORD_SAMPLE.*?: (0x[0-9a-f]+) period")
+    sample = re.compile(r"^(?:\d+ )?(\d+) 0x[0-9a-f]+ \[0x[0-9a-f]+\]: PERF_RECORD_SAMPLE.*?: (0x[0-9a-f]+|0) period")
     ustack = re.compile(r"^\.\.\. ustack: size (\d+), offset (0x[0-9a-f]+)")
     for line in proc.stdout:
         m = hexline.match(line)
         if m:
             raw += bytes.fromhex(m.group(1).replace(" ", ""))
             continue
+        seen = seen or "PERF_RECORD_SAMPLE" in line
         m = sample.match(line)
         if m:
             current = (int(m.group(1)) / 1e9, int(m.group(2), 16), bytes(raw))
@@ -158,11 +160,16 @@ def samples(perf_data):
         if m and current:
             size, offset = int(m.group(1)), int(m.group(2), 16)
             yield current[0], current[1], current[2][offset:offset + size]
-            current = None
+            current, found = None, True
             continue
         if "PERF_RECORD_" in line or "raw event" in line:
             raw = bytearray()
-    proc.wait()
+    if proc.wait():
+        sys.exit("pe-stacks: no report, perf script failed")
+    if not seen:
+        sys.exit("pe-stacks: no report, the recording has no sample")
+    if not found:
+        sys.exit("pe-stacks: no report, no sample has a copy of the user stack (record with --call-graph=dwarf)")
 
 
 def main():
