@@ -204,7 +204,8 @@ class OfficialBuilds(ToolCase):
                     ])
                     with tempfile.TemporaryDirectory(dir=self.folder.name) as target:
                         code, _, err = self.run_tool("extract", path, target)
-                        self.assertEqual(code, 0, err)
+                        self.assertEqual(code, 2)
+                        self.assertIn("incomplete, with 1 of 3 files written as stored", err)
                         self.assertEqual((Path(target) / "plain.txt").read_bytes(), plain_file)
                         self.assertEqual((Path(target) / "start.ax").read_bytes(), ax)
                         stored = (Path(target) / "private.txt.encrypted").read_bytes()
@@ -525,7 +526,7 @@ class Commands(ToolCase):
         data, plain = self.sample()
         target = os.path.join(self.folder.name, "out")
         code, out, err = self.run_tool("extract", self.write(data), target)
-        self.assertEqual(code, 0, err)
+        self.assertEqual((code, err), (0, ""))
         with open(os.path.join(target, "start.ax"), "rb") as source:
             self.assertEqual(source.read(), plain)
         with open(os.path.join(target, "bg.bmp"), "rb") as source:
@@ -581,7 +582,8 @@ class Commands(ToolCase):
         self.assertEqual(out.replace("\r\n", "\n").split("\n")[:2], ["4\tsecret.bin\tencrypted", "4\tplain.txt"])
         target = os.path.join(self.folder.name, "out")
         code, out, err = self.run_tool("extract", path, target)
-        self.assertEqual(code, 0, err)
+        self.assertEqual(code, 2)
+        self.assertIn("incomplete, with 1 of 3 files written as stored", err)
         self.assertEqual(sorted(os.listdir(target)), ["plain.txt", "secret.bin.encrypted", "start.ax"])
         self.assertIn("secret.bin is encrypted with #epack and was written as stored", out)
 
@@ -590,7 +592,7 @@ class Commands(ToolCase):
         data = program([("x.encrypted", b"plain"), ("x", b"packed")], encrypted=["x"])
         target = os.path.join(self.folder.name, "out")
         code, out, err = self.run_tool("extract", self.write(data), target)
-        self.assertEqual(code, 0, err)
+        self.assertEqual(code, 2, err)
         self.assertIn("x is encrypted with #epack and was written as stored, as x.encrypted~2", out)
         with open(os.path.join(target, "x.encrypted~2"), "rb") as source:
             self.assertEqual(source.read(), b"packed")
@@ -804,7 +806,8 @@ class Extraction(ToolCase):
         data = program([("old.ax", broken), ("start.ax", script()), ("after.txt", b"text")])
         target = Path(self.folder.name) / "out"
         code, out, err = self.run_tool("extract", self.write(data), target)
-        self.assertEqual(code, 0, err)
+        self.assertEqual(code, 2)
+        self.assertIn("incomplete, with 1 of 3 files written as stored", err)
         self.assertEqual(sorted(os.listdir(target)), ["after.txt", "old.ax.scrambled", "start.ax"])
         self.assertEqual((target / "old.ax.scrambled").read_bytes(), broken)
         self.assertIn("old.ax doesn't decode to an HSP3 script and was written as stored, as old.ax.scrambled", out)

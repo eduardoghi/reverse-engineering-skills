@@ -256,6 +256,8 @@ A `#regcmd` line is a plug-in DLL that the runtime loads and runs before the
 script starts. `list` marks the files packed with `#epack`, whose cipher isn't public, and `extract` writes
 them as stored with `.encrypted` added, so their bytes say nothing about what they hold. An `.ax` that
 doesn't decode to a script is written as stored with `.scrambled` added, and names are read as CP932.
+In both cases `extract` still writes every file, then says in stderr that the extraction is incomplete and
+exits with 2. Don't call a program clean from such an extraction, since what those files hold wasn't read.
 `extract` refuses an archive whose entries add up to more than the file. HSP 3.7 programs
 use a DPM2 archive, which `hsp-unpack` doesn't read.
 

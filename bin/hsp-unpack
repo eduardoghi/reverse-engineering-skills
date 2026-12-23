@@ -14,7 +14,11 @@ reads a standalone AX or decodes start.ax from an archive. It prints DLL imports
 COM interfaces and vtable slots, #regcmd plug-ins, module names and text from DS.
 `disasm` lists bytecode tokens with typed operands and static targets. `extract` writes the
 files under DIR, with start.ax decoded. The cipher of #epack isn't in the public source
-of HSP, so an encrypted file is written as stored, with .encrypted added to its name.
+of HSP, so an encrypted file is written as stored, with .encrypted added to its name. An
+.ax that doesn't decode is written as stored too, with .scrambled.
+
+The exit status is 0 when everything was read, and 2 when the file is refused or when
+`extract` wrote some file as stored, after writing all of them.
 
 Standalone AX files from HSP 3.7 are supported. Its DPM2 archives require a
 different reader.
@@ -1272,6 +1276,8 @@ def command_extract(data, args):
     print(f"{len(entries)} files written to {escape(args.dir)}")
     for name, reason, written in kept:
         print(f"{escape(name)} {reason} and was written as stored, as {escape(written)}")
+    if kept:
+        raise HspError(f"the extraction is incomplete, with {len(kept)} of {len(entries)} files written as stored")
 
 
 def main():
@@ -1294,7 +1300,7 @@ def main():
                                           help="AX literal or DS scan encoding")
         parser_with_encoding.add_argument("--metadata-encoding", choices=("auto", "cp932", "utf-8"), default="auto",
                                           help="AX metadata encoding (independent of the runtime text encoding)")
-    command = commands.add_parser("extract", help="write the files, with start.ax decoded")
+    command = commands.add_parser("extract", help="write the files, with start.ax decoded (exit status 2 when one can't be)")
     command.add_argument("file")
     command.add_argument("dir")
     command.set_defaults(handler=command_extract)
