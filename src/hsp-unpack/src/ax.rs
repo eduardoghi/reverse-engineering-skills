@@ -189,7 +189,7 @@ impl<'a> Script<'a> {
             iids: Vec::new(),
             metadata: BTreeMap::new(),
             utf8_hint,
-            metadata_encoding: metadata_encoding.unwrap_or(Encoding::Cp932),
+            metadata_encoding: Encoding::Cp932,
             metadata_warning: None,
             terminated: memrchr(0, data).map_or(0, |last| last + 1),
             // The names, the literals and the entries of EXOPT are each about as long as DS at
@@ -199,13 +199,11 @@ impl<'a> Script<'a> {
         script.iids = script.read_iids()?;
         script.metadata = script.read_names()?;
         script.check_options(options)?;
-        if metadata_encoding.is_none() {
-            // PutDSBuf does not request the runtime string conversion used by PutDS.
-            let names = script.metadata.iter();
-            let names = names.map(|(&start, &end)| script.bytes((start, end)));
-            (script.metadata_encoding, script.metadata_warning) =
-                choose_encoding(names, false, "AX metadata strings");
-        }
+        let names = script.metadata.iter();
+        let names = names.map(|(&start, &end)| script.bytes((start, end)));
+        // PutDSBuf does not request the runtime string conversion used by PutDS.
+        (script.metadata_encoding, script.metadata_warning) =
+            choose_encoding(metadata_encoding, names, false, "AX metadata strings");
         Ok(script)
     }
 

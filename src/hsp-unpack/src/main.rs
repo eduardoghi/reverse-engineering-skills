@@ -104,12 +104,11 @@ fn report(
     let references = References::read(&script)?;
     let unexplained = references.unexplained(&script);
     let strings = choose_strings_encoding(&script, &references, encodings);
-    let candidates = encodings.strings.map_or_else(
-        || {
-            let candidates = report::candidates(&unexplained);
-            choose_encoding(candidates, script.utf8_hint, "DS text candidates")
-        },
-        |encoding| (encoding, None),
+    let candidates = choose_encoding(
+        encodings.strings,
+        report::candidates(&unexplained),
+        script.utf8_hint,
+        "DS text candidates",
     );
     if let Some(path) = dump {
         let failed = not_written(path);
@@ -127,14 +126,12 @@ fn choose_strings_encoding(
     references: &References,
     encodings: Encodings,
 ) -> (Encoding, Option<String>) {
-    match encodings.strings {
-        Some(encoding) => (encoding, None),
-        None => choose_encoding(
-            references.literals(script),
-            script.utf8_hint,
-            "typed DS strings",
-        ),
-    }
+    choose_encoding(
+        encodings.strings,
+        references.literals(script),
+        script.utf8_hint,
+        "typed DS strings",
+    )
 }
 
 fn warn_encodings(script: &Script, strings: [Option<String>; 2]) {

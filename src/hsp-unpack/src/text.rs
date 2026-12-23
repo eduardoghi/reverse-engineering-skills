@@ -13,21 +13,6 @@ pub enum Encoding {
 }
 
 impl Encoding {
-    fn name(self) -> &'static str {
-        match self {
-            Self::Cp932 => "cp932",
-            Self::Utf8 => "utf-8",
-        }
-    }
-
-    /// Whether the text needs no replacement.
-    fn fits(self, bytes: &[u8]) -> bool {
-        match self {
-            Self::Cp932 => !cp932(bytes).contains(char::REPLACEMENT_CHARACTER),
-            Self::Utf8 => str::from_utf8(bytes).is_ok(),
-        }
-    }
-
     /// The text, with a replacement for what doesn't fit.
     pub fn decode(self, bytes: &[u8]) -> String {
         match self {
@@ -37,25 +22,29 @@ impl Encoding {
     }
 }
 
-/// Chooses the encoding of the texts, with a warning when they don't settle it.
+/// The encoding that the user asked for, or the one that the texts fit, with a warning when they
+/// don't settle it.
 pub fn choose_encoding<'a>(
+    asked: Option<Encoding>,
     texts: impl Iterator<Item = &'a [u8]>,
     utf8_hint: bool,
     what: &str,
 ) -> (Encoding, Option<String>) {
-    let (mut cp932, mut utf8, mut is_ascii) = (true, true, true);
+    if let Some(encoding) = asked {
+        return (encoding, None);
+    }
+    let (mut fits_cp932, mut fits_utf8, mut is_ascii) = (true, true, true);
     for text in texts.filter(|text| !text.is_ascii()) {
         is_ascii = false;
-        cp932 = cp932 && Encoding::Cp932.fits(text);
-        utf8 = utf8 && Encoding::Utf8.fits(text);
+        fits_cp932 = fits_cp932 && !cp932(text).contains(char::REPLACEMENT_CHARACTER);
+        fits_utf8 = fits_utf8 && str::from_utf8(text).is_ok();
     }
-    let preferred = if utf8_hint {
-        Encoding::Utf8
+    let (preferred, name) = if utf8_hint {
+        (Encoding::Utf8, "utf-8")
     } else {
-        Encoding::Cp932
+        (Encoding::Cp932, "cp932")
     };
-    let name = preferred.name();
-    match (cp932, utf8) {
+    match (fits_cp932, fits_utf8) {
         _ if is_ascii => (preferred, None),
         (false, true) => (Encoding::Utf8, None),
         (true, false) if utf8_hint => {
