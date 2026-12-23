@@ -100,10 +100,19 @@ it also rules out reading the target with an interpreter started from inside its
    their own stubs. If the code matches none, `nsis-script` isn't proof of what the installer doesn't do.
 
    ```sh
+   places='/^AddressOfEntryPoint|^Entry [^24]/; $2 ~ /^\.(text|rdata|n?data)$/ {print $2, $4, $6}; END {exit !NR}'
    for file in setup.exe nsis-3.13/Stubs/*-x86-*; do
-     echo "$(7z x -tPE:s0 -so "$file" .text .rdata | sha256sum) $file"
-   done | sort
+     { objdump -hp "$file" | awk "$places" &&
+       7z x -tPE:s0 -so "$file" -x'!.rsrc' -x'!.ndata' -x'!CERTIFICATE' -x'![0]' || echo "$file"; } | sha256sum | tr -d '\n-'
+     echo "$file"
+   done
    ```
+
+   Equal hashes mean the same code and data at the same addresses, with the same start and the same tables that
+   make Windows change or run code before it. They leave out the resources, the signature, and the size and
+   content of `.ndata`, which holds the variables. A file that `objdump` or `7z` can't read gets a hash that no
+   other file has. Keep the `:s0`. When 7-Zip can't read the program at the start of the file, it would otherwise
+   take the next one inside it, which can be an official one.
 
    A function with no direct caller that is only referenced from a registration table is script API. It
    runs only if the script imports it, and step 4 settles that.
