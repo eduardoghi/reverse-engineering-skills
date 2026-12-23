@@ -201,10 +201,13 @@ fn interrupt(trap: &str, signal: &str) -> (Option<i32>, String, bool) {
     }
     // Opened before the signal, since without a program at the other end it would wait forever.
     let mut pipe = fs::File::open(&pipe).unwrap();
-    let interrupt = Command::new("kill")
-        .args([signal, &child.id().to_string()])
-        .status();
-    assert!(interrupt.unwrap().success());
+    // `timeout` sends the signal twice.
+    for _ in 0..2 {
+        let interrupt = Command::new("kill")
+            .args([signal, &child.id().to_string()])
+            .status();
+        assert!(interrupt.unwrap().success());
+    }
     let mut read = vec![];
     pipe.read_to_end(&mut read).unwrap();
     let done = child.wait_with_output().unwrap();
