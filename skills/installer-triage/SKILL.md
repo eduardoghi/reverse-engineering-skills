@@ -59,7 +59,10 @@ it also rules out reading the target with an interpreter started from inside its
 
    `list` and `actions` also show the script code that runs with an entry (`beforeinstall`,
    `afterinstall`), the versions of Windows it is limited to and `dontcopy`, a file that only the script
-   extracts. Read those procedures in step 4.
+   extracts. Read those procedures in step 4. `actions` has the `[Dirs]` entries too. In `list`,
+   `flags=dontverifychecksum` means that Setup installs the file even with a wrong hash, so the hash that
+   `list` shows doesn't identify it. `extract` keeps such a file, counts it as `kept with a wrong hash`
+   and exits with 1.
 
    A signature covers the EXE and nothing beside it. An installer from the vendor can be driven by a
    config file in the same folder, so read those too.
@@ -73,7 +76,8 @@ it also rules out reading the target with an interpreter started from inside its
    A procedure with any name runs as an event when its header in `disasm` says `event InitializeWizard`
    (the `<event(...)>` attribute of Inno Setup 6), and `--proc InitializeWizard` lists it too.
    If `disasm` exits with status 2, a procedure couldn't be decoded in full, so the script may do more
-   than the listing shows. Treat the analysis of the script as incomplete.
+   than the listing shows. Treat the analysis of the script as incomplete. A `goes to` line is a jump into
+   the middle of an instruction, so it runs code that isn't listed, and it also ends with status 2.
 
    ```sh
    inno-unpack disasm setup.exe > script.txt
@@ -87,7 +91,13 @@ it also rules out reading the target with an interpreter started from inside its
    call filter and checks the result against the table in the loader, or every CALL points at the wrong
    place. A larger engine isn't suspicious by itself, because a different Delphi version pulls in other
    units. What matters is what the additions are and who calls them. The loader, the `setup.exe` in front
-   of the data, runs before the engine, so compare it with `SetupLdr.e32` of the same release too.
+   of the data, runs before the engine, so compare it with `SetupLdr.e32` of the same release too. `info`
+   shows under `setup loads` the DLLs that Setup loads before anything else, with their SHA-256. Compare them
+   with the ones that `extract` takes from the official Inno Setup installer of that version, where
+   `_isdecmp.dll` is `isunzlib.dll` (zip) or `isbunzip.dll` (bzip2) and `_is7z.dll` is `is7z.dll`,
+   `is7zxa.dll` or `is7zxr.dll`. A 64-bit loader, from 6.7 on, is `SetupLdr.e64`. A 64-bit engine, from 7.0
+   on, is `Setup.e64` and its DLLs have `-x64` in the name. `_iscrypt.dll`, in encrypted installers up to
+   6.3, is `iscrypt.dll`, which was a separate download.
 
    ```sh
    inno-unpack engine setup.exe engine.bin
