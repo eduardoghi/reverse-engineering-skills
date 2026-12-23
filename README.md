@@ -35,8 +35,9 @@ and game files. New skills get added as they're needed.
 
 - `bin/gem-log.c` is an `LD_PRELOAD` library for the `native-memory-tracing` skill that records the size and
   stack of each i915 buffer a program creates.
-- `bin/java-decompile`: wrapper around Vineflower used by the `java-decompile` skill. Run it with `--help`
-  for the options.
+- `bin/java-decompile`: wrapper around Vineflower used by the `java-decompile` skill. It refuses a JAR or ZIP
+  with entry names that Vineflower could write outside of the output folder. Run it with `--help` for the
+  options.
 - `bin/bpl-xref`: cross-references for 32-bit PE files, used by the `delphi-bpl` skill. Finds the code
   that uses a string literal or a resourcestring (`str`), the calls and pointers to an address
   (`calls`), prints rizin flags that name import thunks and string literals in the disassembly
@@ -74,7 +75,9 @@ and game files. New skills get added as they're needed.
 - `bin/hsp-unpack` reads standalone AX files from the official Windows HSP releases through 3.7 and DPMX
   archives through HSP 3.6 without running them. It lists archive entries (`list`), shows DLL imports,
   COM interfaces and vtable slots, plug-ins, module names and DS text candidates (`script`),
-  disassembles the bytecode (`disasm`), and writes archive files (`extract`).
+  disassembles the bytecode (`disasm`), and writes archive files (`extract`). It reads the archive that an
+  official runtime would open and exits with status 2 when that isn't certain. `--archive` reads the one at
+  a given offset.
 
 - `bin/go-inspect` reads the Go metadata of ELF, PE and Mach-O executables from Go 1.2 to the newest
   release, with or without symbols, without running them. It prints the compiler version, module,
@@ -228,10 +231,10 @@ by one, which can skip a skill whose list leaves out the current system.
 
 Requirements for `java-decompile`:
 
-- Java 17+ with the JDK tools (`javap`, `jar`)
+- Java 17+ with the JDK tools (`javap`, `jar`). `java-decompile` reads the entry names of a JAR with `jar`
 - Vineflower (AUR package `vineflower` on Arch)
 - CFR (`pacman -S cfr`)
-- `unzip`, for the `--only` fallback
+- `unzip`, for commands in the skill. `java-decompile` doesn't use it
 
 Requirements for `delphi-bpl`:
 
@@ -275,6 +278,7 @@ Requirements for `installer-triage`:
 
 - `inno-unpack`, `nsis-script` and `hsp-unpack`, above
 - Python 3 with `pefile`, and `capstone` to read machine code when a finding calls for it
+- `objdump`, from `binutils`, and `7z`, from 7-Zip, to compare the program of an NSIS installer with the official one
 
 Requirements for `go-inspect` and `golang-reverse`:
 
@@ -324,7 +328,7 @@ kismet-trace list Level.umap.json --hide DoOnce
 kismet-trace follow Level.umap.json OnDoorOpened
 
 ue-locres Game.locres "old door"
-ue-save props slot1.sav --oodle oodle-data-shared.dll --depth 1
+ue-save props slot1.sav --oodle /path/to/oodle-data-shared.dll --depth 1
 bpl-xref vmt app.exe TFORDEREDIT
 bpl-xref vcall app.bpl 0x0045b2c4 --with vcl70.bpl
 
