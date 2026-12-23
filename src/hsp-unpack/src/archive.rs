@@ -218,6 +218,23 @@ pub fn read_stored(source: &mut Source, offset: u64, size: u64) -> Result<Vec<u8
     source.read(offset, size)
 }
 
+/// The decoded script of a standalone AX or of the archive that the runtime opens.
+pub fn read_script(source: &mut Source, chosen: Option<u64>) -> Result<Vec<u8>> {
+    let (offset, size) = if source.read(0, 4)? == SCRIPT_ID {
+        (0, source.len())
+    } else {
+        // dpmchk looks for the exact stored name after lowercasing the requested path.
+        let entry = read_entries(source, chosen)?
+            .into_iter()
+            .find(|entry| entry.name == "start.ax")
+            .ok_or("the archive holds no compiled script named start.ax")?;
+        (entry.offset, entry.size)
+    };
+    let mut data = read_stored(source, offset, size)?;
+    scramble::decode(&mut data)?;
+    Ok(data)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1,0 +1,126 @@
+//! Bytecode tokens and the constants of DS that they refer to.
+//!
+//! Token values follow OpenHSP hsp3struct.h and hspvar_core.h. The notices are in hsp-opcodes.tsv.
+
+use crate::ax::{IID_SIZE, OVERLAPS, Script};
+use crate::bytes::{u16_at, u32_at};
+
+pub const STRING: u16 = 2;
+pub const DNUM: u16 = 3;
+pub const CMPCMD: u16 = 11;
+
+const TYPE_MASK: u16 = 0x0fff;
+pub const WIDE: u16 = 0x8000;
+const DOUBLE_SIZE: usize = 8;
+
+#[derive(Clone, Copy)]
+pub struct Token {
+    pub kind: u16,
+    pub value: u32,
+}
+
+/// The tokens of CS in order. The first incomplete one ends the sequence.
+#[derive(Clone)]
+pub struct Tokens<'a> {
+    code: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Tokens<'a> {
+    pub fn new(code: &'a [u8]) -> Self {
+        Self { code, pos: 0 }
+    }
+}
+
+impl Iterator for Tokens<'_> {
+    type Item = Result<Token, String>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let start = self.pos;
+        let rest = self.code.get(start..).filter(|rest| !rest.is_empty())?;
+        let header = u16_at(rest, 0);
+        let kind = header & TYPE_MASK;
+        let wide = header & WIDE != 0;
+        let operand_end = if wide { 6 } else { 4 };
+        // A conditional carries the displacement of its branch (cmdfunc_ifcmd).
+        let end = operand_end + if kind == CMPCMD { 2 } else { 0 };
+        if rest.len() < end {
+            self.pos = self.code.len();
+            let missing = if rest.len() < operand_end {
+                "token operand"
+            } else {
+                "conditional displacement"
+            };
+            return Some(Err(format!(
+                "incomplete CS {missing} at byte offset {start:#x}"
+            )));
+        }
+        self.pos = start + end;
+        Some(Ok(Token {
+            kind,
+            value: if wide {
+                u32_at(rest, 2)
+            } else {
+                u16_at(rest, 2).into()
+            },
+        }))
+    }
+}
+
+/// What the tokens refer to in DS, by their type and whatever instruction they are in.
+pub struct References {
+    /// Start of each string, in order, and its end when a valid one starts there.
+    strings: Vec<(u32, Option<usize>)>,
+    doubles: Vec<u32>,
+}
+
+impl References {
+    pub fn read(script: &Script) -> Result<Self, String> {
+        let (mut starts, mut doubles) = (Vec::new(), Vec::new());
+        for token in Tokens::new(script.code) {
+            let token = token?;
+            match token.kind {
+                STRING => starts.push(token.value),
+                DNUM if token.value as usize + DOUBLE_SIZE <= script.data.len() => {
+                    doubles.push(token.value);
+                }
+                _ => {}
+            }
+        }
+        for offsets in [&mut starts, &mut doubles] {
+            offsets.sort_unstable();
+            offsets.dedup();
+        }
+        let string = |start: u32| match script.string_at(start.into()) {
+            Ok((_, end)) => Ok((start, Some(end))),
+            Err(OVERLAPS) => Err(format!("CS string {OVERLAPS}")),
+            Err(_) => Ok((start, None)),
+        };
+        let strings = starts.into_iter().map(string).collect::<Result<_, _>>()?;
+        Ok(Self { strings, doubles })
+    }
+
+    fn spans(&self) -> impl Iterator<Item = (usize, usize)> {
+        let strings = self.strings.iter();
+        strings.filter_map(|&(start, end)| Some((start as usize, end?)))
+    }
+
+    pub fn literals<'a>(&self, script: &Script<'a>) -> impl Iterator<Item = &'a [u8]> {
+        self.spans().map(|span| script.bytes(span))
+    }
+
+    /// DS with zeros over everything that a record or a token explains.
+    pub fn unexplained(&self, script: &Script) -> Vec<u8> {
+        let iids = script.iids.iter().map(|&start| (start, start + IID_SIZE));
+        let doubles = self.doubles.iter().map(|&start| start as usize);
+        let doubles = doubles.map(|start| (start, start + DOUBLE_SIZE));
+        let names = script.metadata.iter().map(|(&start, &end)| (start, end));
+        let mut data = script.data.to_vec();
+        for (start, end) in iids.chain(doubles).chain(names).chain(self.spans()) {
+            if let Some(explained) = data.get_mut(start..end) {
+                explained.fill(0);
+            }
+        }
+        data
+    }
+}

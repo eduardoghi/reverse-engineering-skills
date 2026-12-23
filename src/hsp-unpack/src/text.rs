@@ -6,6 +6,77 @@ use encoding_rs::{DecoderResult, SHIFT_JIS};
 
 use crate::common::{is_printable, push_escaped};
 
+#[derive(Clone, Copy, PartialEq)]
+pub enum Encoding {
+    Cp932,
+    Utf8,
+}
+
+impl Encoding {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Cp932 => "cp932",
+            Self::Utf8 => "utf-8",
+        }
+    }
+
+    /// Whether the text needs no replacement.
+    fn fits(self, bytes: &[u8]) -> bool {
+        match self {
+            Self::Cp932 => !cp932(bytes).contains(char::REPLACEMENT_CHARACTER),
+            Self::Utf8 => str::from_utf8(bytes).is_ok(),
+        }
+    }
+
+    /// The text, with a replacement for what doesn't fit.
+    pub fn decode(self, bytes: &[u8]) -> String {
+        match self {
+            Self::Cp932 => cp932(bytes),
+            Self::Utf8 => String::from_utf8_lossy(bytes).into_owned(),
+        }
+    }
+}
+
+/// Chooses the encoding of the texts, with a warning when they don't settle it.
+pub fn choose_encoding<'a>(
+    texts: impl Iterator<Item = &'a [u8]>,
+    utf8_hint: bool,
+    what: &str,
+) -> (Encoding, Option<String>) {
+    let (mut cp932, mut utf8, mut is_ascii) = (true, true, true);
+    for text in texts.filter(|text| !text.is_ascii()) {
+        is_ascii = false;
+        cp932 = cp932 && Encoding::Cp932.fits(text);
+        utf8 = utf8 && Encoding::Utf8.fits(text);
+    }
+    let preferred = if utf8_hint {
+        Encoding::Utf8
+    } else {
+        Encoding::Cp932
+    };
+    let name = preferred.name();
+    match (cp932, utf8) {
+        _ if is_ascii => (preferred, None),
+        (false, true) => (Encoding::Utf8, None),
+        (true, false) if utf8_hint => {
+            let warning = format!("the AX suggests UTF-8 but {what} fit only CP932");
+            (Encoding::Cp932, Some(warning))
+        }
+        (true, false) => (Encoding::Cp932, None),
+        (true, true) => {
+            let warning =
+                format!("ambiguous AX encoding. {what} fit CP932 and UTF-8. Using {name}");
+            (preferred, Some(warning))
+        }
+        (false, false) => {
+            let warning = format!(
+                "{what} fit neither CP932 nor UTF-8 throughout. Using {name} with replacement"
+            );
+            (preferred, Some(warning))
+        }
+    }
+}
+
 /// The CP932 text as Windows and Python read it, with a replacement for each byte that starts no
 /// character.
 ///

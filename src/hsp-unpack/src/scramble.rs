@@ -7,7 +7,7 @@ use crate::bytes::u32_at;
 
 pub const SCRIPT_ID: [u8; 4] = *b"HSP3";
 /// The shortest header of a script.
-const HEADER_SIZE: usize = 80;
+pub const HEADER_SIZE: usize = 80;
 
 #[derive(Clone, Copy)]
 struct Key {

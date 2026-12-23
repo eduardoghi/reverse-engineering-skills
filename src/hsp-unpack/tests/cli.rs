@@ -1,5 +1,5 @@
 //! What the Python tests of the tool don't reach.
-#![allow(clippy::unwrap_used)]
+#![allow(clippy::indexing_slicing, clippy::unwrap_used)]
 
 use std::fs;
 use std::path::PathBuf;
@@ -46,6 +46,49 @@ fn archive(files: &[(&str, &[u8])]) -> Vec<u8> {
     data
 }
 
+/// A script of HSP 3.6 with this code, this DS and this EXOPT.
+fn script(code: &[u8], data: &[u8], options: &[u8]) -> Vec<u8> {
+    let mut header = [0; 28];
+    header[0] = u32::from_le_bytes(*b"HSP3");
+    header[1] = 0x360;
+    let mut end = 112;
+    for (field, section) in [(4, code), (6, data), (26, options)] {
+        header[field] = end;
+        header[field + 1] = section.len() as u32;
+        end += section.len() as u32;
+    }
+    header[3] = end;
+    let header = header.map(u32::to_le_bytes);
+    [header.as_flattened(), code, data, options].concat()
+}
+
+#[test]
+fn strings_that_overlap_without_end_are_refused() {
+    // One long string and a reference to each of its characters.
+    let length = 40_000_u32;
+    let token = |at: u32| [&[2, 0xa0], &at.to_le_bytes()[..]].concat();
+    let code: Vec<_> = (0..length).flat_map(token).collect();
+    let data = [vec![b'a'; length as usize], vec![0]].concat();
+    let file = folder("overlap").join("a.ax");
+    fs::write(&file, script(&code, &data, &[])).unwrap();
+    let (code, out, err) = run(&mut tool(&["script"], &file));
+    assert_eq!((code, &*out), (Some(2), ""));
+    assert!(err.contains("overlaps other strings"), "{err}");
+}
+
+#[test]
+fn strings_of_exopt_can_overlap() {
+    // They add up to more than the limit, but nothing prints them.
+    let length = 40_000_u16;
+    let data = [vec![b'a'; length.into()], vec![0]].concat();
+    let mut options = [1_u16, length].map(u16::to_le_bytes).concat();
+    options.extend((0..u32::from(length)).flat_map(u32::to_le_bytes));
+    options.extend([0; 4]);
+    let file = folder("exopt").join("a.ax");
+    fs::write(&file, script(b"", &data, &options)).unwrap();
+    assert_eq!(run(&mut tool(&["script"], &file)).0, Some(0));
+}
+
 #[test]
 fn the_input_is_never_the_output() {
     let folder = folder("same");
@@ -54,6 +97,13 @@ fn the_input_is_never_the_output() {
     fs::write(&file, &data).unwrap();
     fs::hard_link(&file, folder.join("b.dpm")).unwrap();
     let (code, out, _) = run(tool(&["extract"], &file).arg(&folder));
+    assert_eq!((code, &*out), (Some(2), ""));
+    assert!(fs::read(&file).unwrap() == data);
+
+    let file = folder.join("c.ax");
+    let data = script(b"", b"text\0", b"");
+    fs::write(&file, &data).unwrap();
+    let (code, out, _) = run(tool(&["script"], &file).arg("--dump").arg(&file));
     assert_eq!((code, &*out), (Some(2), ""));
     assert!(fs::read(&file).unwrap() == data);
 }
