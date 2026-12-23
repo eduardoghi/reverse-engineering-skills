@@ -56,14 +56,14 @@ it also rules out reading the target with an interpreter started from inside its
    A signature covers the EXE and nothing beside it. An installer from the vendor can be driven by a
    config file in the same folder, so read those too.
 
-   `nsis-script` exits with 2 when it refuses an installer, such as one whose header reads in two ways,
-   and when the script it printed may not be what runs, because the installer reaches past what its header
-   declares, its own code is packed or isn't the usual one, or the output is incomplete. The message on
-   stderr says which. Don't conclude from such a run that an installer only does what is listed. Treat an
-   installer that shows a decoy layout as hostile, and for the others extract it with 7-Zip and check the
-   files. A line after the counts says how many instructions jump to an address kept in a variable. Honest
-   installers can have hundreds of them, but one can also reach instructions that aren't listed, so there
-   the listing isn't proof of what an installer doesn't do.
+   `nsis-script` exits with 2 when it refuses an installer, such as one whose header only the installer
+   can unpack, and when the script it printed may not be what runs, because the installer reaches past what
+   its header declares, its own code is packed or isn't the usual one, or the output is incomplete. The
+   message on stderr says which. Don't conclude from such a run that an installer only does what is listed.
+   Treat an installer that shows a decoy layout as hostile, and for the others extract it with 7-Zip and
+   check the files. A line after the counts says how many instructions jump to an address kept in a
+   variable. Honest installers can have hundreds of them, but one can also reach instructions that aren't
+   listed, so there the listing isn't proof of what an installer doesn't do.
 
 4. **Disassemble the script.** The `[External]` section of `disasm` is the list of everything the script
    can call, and what isn't listed can't run, which makes it stronger evidence than any string search.
@@ -92,6 +92,17 @@ it also rules out reading the target with an interpreter started from inside its
    ```sh
    inno-unpack engine setup.exe engine.bin
    inno-unpack extract innosetup-6.4.2.exe official --only '*.e32'
+   ```
+
+   In an NSIS installer the engine is the stub, the program before the data, and `nsis-script` takes from its
+   code how to read the header. makensis leaves that code as it is, so compare it with `Stubs/` in the zip of
+   the same NSIS release, which has a standard, a `-strlen_8192` and a `-log` one. Debian and MSYS2 build
+   their own stubs. If the code matches none, `nsis-script` isn't proof of what the installer doesn't do.
+
+   ```sh
+   for file in setup.exe nsis-3.13/Stubs/*-x86-*; do
+     echo "$(7z x -tPE:s0 -so "$file" .text .rdata | sha256sum) $file"
+   done | sort
    ```
 
    A function with no direct caller that is only referenced from a registration table is script API. It
