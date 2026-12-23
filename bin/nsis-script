@@ -821,19 +821,19 @@ def main():
             complete = False
     elif args.strings:
         print("[Strings] isn't printed, since the output is already incomplete")
-    if script.hidden or script.unlisted:
+    hidden = script.hidden or script.unlisted
+    if hidden:
         print("nsis-script: the installer reaches instructions or texts outside the blocks its header declares, which "
               "no compiler writes, so the output may hide what it does", file=sys.stderr)
-        return 2
-    if unchecked:
+    elif unchecked:
         print("nsis-script: the code of this installer is packed or isn't the usual one, so how it reads its header and where "
               "its sections start couldn't be checked against it, and it may run something else", file=sys.stderr)
-    if script.cut:
+    if script.cut and not hidden:
         print("nsis-script: a text has language strings nested deeper or longer than this resolves, so it isn't shown whole",
               file=sys.stderr)
     if not complete:
         print("nsis-script: the output is incomplete, see the line that says where it stops", file=sys.stderr)
-    return 2 if unchecked or script.cut or not complete else 0
+    return 2 if hidden or unchecked or script.cut or not complete else 0
 
 
 def reader_stopped(error):

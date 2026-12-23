@@ -445,6 +445,9 @@ class Output(ToolCase):
         self.assertIn("[output stopped before instruction 83 of 100", out)
         self.assertEqual(sum(line.startswith("DeleteFile\t") for line in out.split("\n")), 83)
         self.assertIn("100\tDeleteFile", out[out.index("[Instructions]"):])
+        # A text outside the table is told too.
+        code, _, err = self.run_tool(installer(header([(EXEC, 1 << 20)] + entries), "solid"))
+        self.assertEqual((code, ["outside the blocks" in err, "the output is incomplete" in err]), (2, [True, True]))
 
     def test_exec_shell_shows_its_options(self):
         # The SEE_MASK bits of 3.13, DDEWAIT and NO_UI by default, and the zero of compilers before.
