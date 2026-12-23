@@ -198,17 +198,20 @@ class Keys:
 
 class FileSpec:
     def __init__(self, dest, data=b"", call_filter=False, language="", check="", regserver=False, source="",
-                 external=False, uninstaller=False, location=None):
+                 external=False, uninstaller=False, location=None, after="", before="", versions=b"", dontcopy=False,
+                 index=None, dontverify=False):
+        self.after, self.before, self.versions, self.dontcopy, self.index = after, before, versions, dontcopy, index
         self.dest, self.data, self.call_filter = dest, data, call_filter
         self.language, self.check, self.regserver = language, check, regserver
         self.source, self.external, self.uninstaller = source, external, uninstaller
-        self.location = location
+        self.location, self.dontverify = location, dontverify
 
 
 def build(version="7.1.1", files=(), method="lzma", solid=True, run=(), uninstall_run=(), registry=(), ini=(),
           delete=(), icons=(), code=b"", encryption=0, encrypted_chunk=False, embedded=True, bad_digest=False,
           uncompressed_blocks=False, unstored_chunk=False, claimed_size=None, password=None, modified=False,
-          engine=b"", code64=False, wizard_images=()):
+          engine=b"", code64=False, wizard_images=(), versions=b"", messages=0, dirs=(),
+          libraries=(b"MZ decompressor", b"", b""), arc4=False, trailing=b""):
     layout = MODIFIED_LAYOUTS[version] if modified else LAYOUTS[version]
     numbers = tuple(int(part) for part in version.split("."))
     wide_blocks = numbers >= (6, 7)
@@ -273,31 +276,50 @@ def build(version="7.1.1", files=(), method="lzma", solid=True, run=(), uninstal
         area += b"zlb\x1a" + chunks[0][1]
 
     has_issig = layout.file_ansi > 0
-    counts = [1, 0, 0, 0, 0, 0, 0] + ([0] if has_issig else [])
+    counts = [1, messages, 0, 0, 0, 0, len(dirs)] + ([0] if has_issig else [])
     counts += [len(files), len(stored), len(icons), len(ini), len(registry), len(delete), 0, len(run), len(uninstall_run)]
     header_fixed = bytearray(layout.header_fixed)
     struct.pack_into(f"<{len(counts)}i", header_fixed, 0, *counts)
     if code64:
         # Inno Setup 7.1.1 stores CompiledCodeVersion after the 17 entry counts.
         struct.pack_into("<I", header_fixed, 68, 0x87010100)
+    # The limits of the whole installer follow the entry counts and, in the formats that have it, CompiledCodeVersion.
+    at = 4 * len(counts) + (4 if version in ("7.0.0.3", "7.1.1") and not modified else 0)
+    header_fixed[at:at + len(versions)] = versions
     header_fixed[layout.compress_offset] = (MODIFIED_METHODS if modified else METHODS)[method]
     if keys and not modern:
         fields = keys.test + keys.salt + struct.pack("<i", KDF_ITERATIONS) + BASE_NONCE
         header_fixed[HEADER_PASSWORD_TEST:HEADER_PASSWORD_TEST + len(fields)] = fields
 
-    setup0 = entry(["Demo App", "Demo App 1.0", "demo-id", "", "Example Publisher", "", "", "", "", "1.0"],
-                   layout.header_strings, header_fixed, ansi=(b"", b"", b"", code))
+    decompressor, arc4_library, seven_zip = libraries
+    if arc4:
+        # shEncryptionUsed is the 38th option in 5.5 and the 37th from 6.0 to 6.3, in the set that ends the header.
+        position = layout.compress_offset + (11 if version == "6.3.0" else 13) + 4
+        header_fixed[position] |= 1 << (5 if version == "5.5.7" else 4)
+    header_strings = ["Demo App", "Demo App 1.0", "demo-id", "", "Example Publisher", "", "", "", "", "1.0"]
+    if seven_zip:
+        # SevenZipLibraryName. 7.1.1 dropped the BaseFilename that came before it.
+        header_strings += [""] * ((32 if version == "7.1.1" else 33) - len(header_strings)) + ["is7zxa.dll"]
+    setup0 = entry(header_strings, layout.header_strings, header_fixed, ansi=(b"", b"", b"", code))
     setup0 += entry(["english"], layout.language_strings, bytes(layout.language_fixed), ansi=(b"", b"", b"", b""))
+    setup0 += b"".join(entry(["name", "text"], 2, bytes(4)) for _ in range(messages))
+    for strings in dirs:
+        setup0 += entry(strings, 7, bytes(27))
     for item in files:
         fixed = bytearray(layout.file_fixed)
         offset = 33 * layout.file_ansi
         location = -1 if item.external or item.uninstaller else indexes[id(item)]
-        struct.pack_into("<i", fixed, offset + 20, location)
+        struct.pack_into("<i", fixed, offset + 20, location if item.index is None else item.index)
+        fixed[offset:offset + len(item.versions)] = item.versions
+        if item.dontcopy:
+            fixed[offset + 40 + (1 if layout.file_fixed == 81 else 0)] = 1 << 3
         if item.regserver:
             fixed[offset + 38 + (1 if layout.file_fixed == 81 else 0)] = 1 << 4
+        if item.dontverify:
+            fixed[offset + 40 + (1 if layout.file_fixed == 81 else 0)] |= 1 << 7
         if item.uninstaller:
             fixed[-1] = 1
-        strings = [item.source, item.dest, "", "", "", "", item.language, item.check]
+        strings = [item.source, item.dest, "", "", "", "", item.language, item.check, item.after, item.before]
         setup0 += entry(strings, layout.file_strings, fixed, ansi=(b"",) * layout.file_ansi)
     for strings in icons:
         setup0 += entry(strings, 13, bytes(layout.icon_fixed))
@@ -310,10 +332,10 @@ def build(version="7.1.1", files=(), method="lzma", solid=True, run=(), uninstal
         if options:
             fixed[-2] = options[0]
         setup0 += entry(strings, 9, fixed)
-    for kind, name in delete:
+    for kind, *strings in delete:
         fixed = bytearray(21)
         fixed[20] = kind
-        setup0 += entry([name], 7, fixed)
+        setup0 += entry(strings, 7, fixed)
     for entries in (run, uninstall_run):
         for strings, wait, options in entries:
             fixed = bytearray(layout.run_fixed)
@@ -326,6 +348,19 @@ def build(version="7.1.1", files=(), method="lzma", solid=True, run=(), uninstal
     else:
         setup0 += struct.pack("<i", len(wizard_images))
         setup0 += b"".join(blob(image) for image in wizard_images)
+        # The small images, then the background images from 6.7 on and the dark style of all from 6.6 on.
+        setup0 += struct.pack("<ii", 1, 3) + b"BM\0"
+        if numbers >= (6, 7):
+            setup0 += struct.pack("<iiii", 0, -1, -1, -1)
+        elif numbers >= (6, 6):
+            setup0 += struct.pack("<ii", -1, -1)
+    if method in ("zip", "bzip2"):
+        setup0 += blob(decompressor)
+    if arc4:
+        setup0 += blob(arc4_library)
+    if seven_zip:
+        setup0 += blob(seven_zip)
+    setup0 += trailing
 
     data = b"Inno Setup Setup Data (" + version.encode() + b")" + (b" (u)" if version == "5.5.7" else b"")
     data += bytes(64 - len(data))
@@ -348,13 +383,14 @@ def build(version="7.1.1", files=(), method="lzma", solid=True, run=(), uninstal
     offset1 = offset0 + len(data)
     # The engine is filtered as one piece and stored as a block, after everything else.
     filtered_engine = apply_call_filter(engine, max(len(engine), 1))
-    stored_engine = block(filtered_engine, False, checksum=checksum) if engine else b""
+    stored_engine = block(filtered_engine, wide_blocks, checksum=checksum) if engine else b""
     location = (offset1 + len(area), len(engine), checksum(engine) & 0xFFFFFFFF)
     return stub + table(size, offset0, offset1 if embedded else 0, checksum, location) + data + bytes(area) + stored_engine
 
 
-def ifps(types, externals, code, global_types=(), additional=()):
-    """A compiled script with an exported MAIN and optional additional procedures."""
+def ifps(types, externals, code, global_types=(), additional=(), shared=False):
+    """A compiled script with an exported MAIN and optional additional procedures. shared points them all to the body
+    of MAIN."""
     bodies = [(b"MAIN", code), *additional]
 
     def procs(offset):
@@ -363,9 +399,9 @@ def ifps(types, externals, code, global_types=(), additional=()):
             raw = name.encode()
             out += bytes([3, len(raw)]) + raw + struct.pack("<I", len(declaration)) + declaration
         for name, body in bodies:
-            out += bytes([2]) + struct.pack("<II", offset, len(body))
+            out += bytes([2]) + struct.pack("<II", offset, len(code if shared else body))
             out += blob(name) + blob(b"\0")
-            offset += len(body)
+            offset += 0 if shared else len(body)
         return bytes(out)
 
     def assemble(offset):
@@ -373,7 +409,7 @@ def ifps(types, externals, code, global_types=(), additional=()):
         variables = b"".join(struct.pack("<IB", kind, 0) for kind in global_types)
         return head + b"".join(types) + procs(offset) + variables
 
-    return assemble(len(assemble(0))) + b"".join(body for _, body in bodies)
+    return assemble(len(assemble(0))) + (code if shared else b"".join(body for _, body in bodies))
 
 
 def script_type(kind, name=None):
@@ -650,6 +686,113 @@ class BuilderTables(unittest.TestCase):
         self.assertEqual(encrypted, {"6.4", "6.5", "7.1"})
 
 
+# Where build() puts the offset table, after the stub.
+TABLE_AT = 120
+
+
+def resource_program(data, stored, name=11111, types=(10,), languages=(0,)):
+    """data as a PE file whose RT_RCDATA resource 11111 holds stored, which is how the loader finds its offset
+    table. The headers go at the end, so every offset in the table stays where it was. name, types and
+    languages change the resource directory."""
+    pe = (len(data) + 0x1FF) & ~0x1FF
+    rva = 0x1000
+
+    def directory(entries):
+        return struct.pack("<12xHH", 0, len(entries)) + b"".join(struct.pack("<II", *entry) for entry in entries)
+
+    def size(count):
+        return 16 + 8 * count
+
+    # One directory of names and one of languages for each type, all of them pointing at the same data.
+    step = size(1) + size(len(languages))
+    leaf = size(len(types)) + step * len(types)
+    resources = directory([(kind, 0x80000000 | size(len(types)) + step * index) for index, kind in enumerate(types)])
+    for index in range(len(types)):
+        at = size(len(types)) + step * index
+        resources += directory([(name, 0x80000000 | at + size(1))])
+        resources += directory([(language, leaf) for language in languages])
+    resources += struct.pack("<IIII", rva + leaf + 16, len(stored), 0, 0) + stored
+
+    optional = bytearray(224)
+    struct.pack_into("<H", optional, 0, 0x10B)
+    struct.pack_into("<II", optional, 32, 0x1000, 0x200)
+    struct.pack_into("<I", optional, 92, 16)
+    struct.pack_into("<II", optional, 112, rva, len(resources))
+    headers = b"PE\0\0" + struct.pack("<HHIIIHH", 0x14C, 1, 0, 0, 0, len(optional), 0x102) + optional
+    stored_size = (len(resources) + 0x1FF) & ~0x1FF
+    headers += struct.pack("<8sIIII16x", b".rsrc", len(resources), rva, stored_size, pe + 0x200)
+    program = bytearray(data.ljust(pe, b"\0") + headers.ljust(0x200, b"\0") + resources.ljust(stored_size, b"\0"))
+    struct.pack_into("<I", program, 0x3C, pe)
+    return bytes(program)
+
+
+class OffsetTable(ToolCase):
+    """The loader reads its offset table from resource 11111, so that's the one that counts."""
+
+    def two_installers(self):
+        """An installer that the search finds first and, after it, the data and table of the one that runs."""
+        first = build(files=[FileSpec("{app}\\first.txt", b"first")])
+        other = build(files=[FileSpec("{app}\\other.txt", b"other")])
+        parsed = inno.parse_table(other[TABLE_AT:TABLE_AT + 64])[0]
+        moved = table(2, len(first) + parsed.offset0, len(first) + parsed.offset1)
+        return first + other, moved
+
+    def assert_refused(self, data, message):
+        code, out, err = self.run_tool("list", self.write(data))
+        self.assertEqual((code, out), (2, ""), err)
+        self.assertIn(message, err)
+
+    def test_the_table_of_the_resource_is_the_one_read(self):
+        data, stored = self.two_installers()
+        path = self.write(resource_program(data, stored))
+        code, out, err = self.run_tool("list", path)
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("{app}\\other.txt", out)
+        self.assertNotIn("first.txt", out)
+        code, out, err = self.run_tool("info", path)
+        self.assertEqual(code, 0, err)
+        self.assertIn("which this installer doesn't use", out)
+
+    def test_a_table_with_a_changed_id_is_reported(self):
+        data, stored = self.two_installers()
+        renamed = b"x" * 12 + stored[12:-4]
+        code, out, err = self.run_tool("info", self.write(resource_program(data, renamed + struct.pack("<I", zlib.crc32(renamed)))))
+        self.assertEqual(code, 0, err)
+        self.assertIn("offset table\tthe ID was changed", out)
+
+    def test_a_program_that_windows_reads_differently_is_refused(self):
+        data, stored = self.two_installers()
+        cases = [
+            ("no offset table in resource 11111", resource_program(data, stored, name=11112)),
+            ("checksum of the offset table in resource 11111 is wrong",
+             resource_program(build(), stored[:-1] + bytes([stored[-1] ^ 1]))),
+            ("isn't an offset table this tool knows", resource_program(data, stored[:44])),
+            ("more than one language", resource_program(data, stored, languages=(1025, 1033))),
+            ("isn't sorted", resource_program(data, stored, types=(16, 10))),
+        ]
+        for message, program in cases:
+            with self.subTest(message):
+                self.assert_refused(program, message)
+
+    def test_a_file_without_pe_headers_is_searched_and_said_to_be(self):
+        code, out, err = self.run_tool("list", self.write(build(files=[FileSpec("{app}\\a.txt", b"a")])))
+        self.assertEqual(code, 0, err)
+        self.assertIn("this file has no PE headers", err)
+        self.assertIn("{app}\\a.txt", out)
+
+    def test_the_version_gives_the_width_of_a_block_header(self):
+        for version, wide in (("6.7.0", True), ("6.5.0", False)):
+            with self.subTest(version=version):
+                data = build(version, [FileSpec("{app}\\a.txt", b"a")])
+                # The first block follows the version string and the encryption header.
+                position = inno.parse_table(data[TABLE_AT:TABLE_AT + 64])[0].offset0 + 117
+                end = position + (13 if wide else 9)
+                stored, compressed = struct.unpack("<QB" if wide else "<IB", data[position + 4:end])
+                header = struct.pack("<IB" if wide else "<QB", stored, compressed)
+                changed = data[:position] + struct.pack("<I", zlib.crc32(header)) + header + data[end:]
+                self.assert_refused(changed, "no valid block header")
+
+
 class Compression(ToolCase):
     def test_each_method(self):
         program = code_like(150000)
@@ -902,6 +1045,45 @@ class Failures(ToolCase):
         self.assertIn("1 failed", stdout)
         self.assertEqual([name for _, _, names in os.walk(out) for name in names], [])
 
+    def test_file_that_setup_doesnt_check_is_kept(self):
+        # Setup.Install.pas skips the hash of an entry with dontverifychecksum, so the file that runs is this one.
+        for version in ("5.5.7", "6.6.1", "6.7.0", "7.1.1"):
+            with self.subTest(version=version):
+                files = [FileSpec("{app}\\kept.exe", b"payload", dontverify=True), FileSpec("{app}\\gone.exe", b"other")]
+                path = self.write(build(version, files, bad_digest=True, solid=False))
+                code, out, err = self.run_tool("list", path)
+                self.assertIn("{app}\\kept.exe\tflags=dontverifychecksum\n", out)
+                self.assertNotIn("flags", out.splitlines()[1])
+                target = os.path.join(self.folder.name, "out-" + version)
+                code, out, err = self.run_tool("extract", path, target)
+                self.assertEqual(code, 1)
+                self.assertIn("1 files written", out)
+                self.assertIn("2 failed, 1 kept with a wrong hash\n", out)
+                self.assertRegex(err, r"hash mismatch, kept because Setup doesn't check it\t.*kept\.exe")
+                self.assertRegex(err, r"hash mismatch, removed\t.*gone\.exe")
+                kept = os.path.join(target, "app", "kept.exe")
+                with open(kept, "rb") as source:
+                    self.assertEqual(source.read(), b"payload")
+                self.assertEqual(os.listdir(os.path.dirname(kept)), ["kept.exe"])
+
+    def test_the_flag_counts_for_its_entry_and_not_for_the_data(self):
+        checked = FileSpec("{app}\\checked.exe", b"payload")
+        files = [checked, FileSpec("{tmp}\\unchecked.exe", dontverify=True, location=checked)]
+        _, code, out, err = self.extract(build(files=files, bad_digest=True))
+        self.assertEqual(code, 1)
+        self.assertEqual(self.read("tmp", "unchecked.exe"), b"payload")
+        self.assertFalse(os.path.exists(os.path.join(self.folder.name, "out", "app", "checked.exe")))
+        self.assertIn("removed", err)
+        self.assertIn("kept", err)
+
+    def test_a_digest_that_setup_ignores_doesnt_hide_another_file(self):
+        # Both claim the same digest, and Setup installs the second over the first.
+        files = [FileSpec("{app}\\tool.exe", b"first", dontverify=True), FileSpec("{app}\\tool.exe", b"second", dontverify=True)]
+        _, code, out, err = self.extract(build(files=files, bad_digest=True))
+        self.assertEqual(code, 1)
+        self.assertEqual(self.read("app", "tool.exe"), b"first")
+        self.assertEqual(self.read("app", "tool.exe~2"), b"second")
+
     def test_encrypted_files_are_listed_but_not_extracted(self):
         path = self.write(build("7.1.1", [FileSpec("{app}\\a.txt", b"data")], encryption=1, encrypted_chunk=True))
         code, out, err = self.run_tool("info", path)
@@ -1040,6 +1222,77 @@ class Output(ToolCase):
                 self.assertEqual(code, 0, err)
                 self.assertIn("flags=shellexec", out)
                 self.assertIn("dest={sys}\\a.dll", out)
+
+    def test_actions_show_when_each_entry_applies(self):
+        when = ["main", "extra", "german", "IsAdmin", "After", "Before"]
+        shown = ("\tcomponents=main\ttasks=extra\tlanguages=german\tcheck=IsAdmin"
+                 "\tbeforeinstall=Before\tafterinstall=After\n")
+        for version in ("5.5.7", "6.1.0", "6.7.0", "7.1.1"):
+            with self.subTest(version=version):
+                data = build(version, dirs=[["{app}\\logs", *when], ["{app}\\plain"]],
+                             icons=[["{group}\\Tool", "{app}\\tool.exe", "", "", "", "", *when]],
+                             ini=[["{app}\\a.ini", "main", "key", "value", *when]])
+                code, out, err = self.run_tool("actions", self.write(data))
+                self.assertEqual(code, 0, err)
+                self.assertIn("[Dirs]\nname={app}\\logs" + shown + "name={app}\\plain\n\n", out)
+                self.assertIn("name={group}\\Tool\ttarget={app}\\tool.exe" + shown, out)
+                self.assertIn("key=key\tvalue=value" + shown, out)
+
+    def test_actions_show_when_a_deletion_applies(self):
+        when = ["main", "extra", "german", "IsAdmin", "After", "Before"]
+        shown = ("\tcomponents=main\ttasks=extra\tlanguages=german\tcheck=IsAdmin"
+                 "\tbeforeinstall=Before\tafterinstall=After\n")
+        data = build(delete=[(1, "{app}\\old", *when), (1, "{app}\\plain")])
+        code, out, err = self.run_tool("actions", self.write(data))
+        self.assertEqual(code, 0, err)
+        self.assertIn("name={app}\\old\ttype=filesandordirs" + shown, out)
+        self.assertIn("name={app}\\plain\ttype=filesandordirs\n", out)
+
+    def test_info_names_the_dlls_that_setup_loads(self):
+        decompressor, arc4, seven_zip = b"MZ decompressor", b"MZ arc4", b"MZ 7-Zip"
+        libraries = (decompressor, arc4, seven_zip)
+
+        def line(name, data):
+            return f"setup loads\t{name}, {len(data)} bytes, sha256:{hashlib.sha256(data).hexdigest()}"
+
+        for version in LAYOUTS:
+            numbers = tuple(map(int, version.split(".")))
+            for method in ("lzma2", "zip", "bzip2"):
+                with self.subTest(version=version, method=method):
+                    old, new = numbers < (6, 4), numbers >= (6, 5)
+                    data = build(version, [FileSpec("{app}\\a.txt", b"x")], method, arc4=old,
+                                 libraries=(decompressor, arc4, seven_zip if new else b""))
+                    code, out, err = self.run_tool("info", self.write(data))
+                    self.assertEqual(code, 0, err)
+                    expected = [line("_isdecmp.dll", decompressor)] if method != "lzma2" else []
+                    expected += [line("_iscrypt.dll", arc4)] if old else []
+                    expected += [line("_is7z.dll", seven_zip)] if new else []
+                    self.assertEqual([item for item in out.splitlines() if item.startswith("setup loads")], expected)
+        code, out, err = self.run_tool("info", self.write(build(libraries=libraries[:2] + (b"",))))
+        self.assertNotIn("setup loads", out)
+
+    def test_bytes_that_setup_doesnt_read_are_reported(self):
+        code, out, err = self.run_tool("info", self.write(build(trailing=b"hidden")))
+        self.assertEqual(code, 0, err)
+        self.assertIn("6 bytes after the metadata, which Setup doesn't read", err)
+        code, out, err = self.run_tool("info", self.write(build()))
+        self.assertNotIn("after the metadata", err)
+
+    def test_actions_show_the_procedure_that_reads_the_output(self):
+        for version in ("7.0.0.1", "7.0.0.3", "7.1.1"):
+            with self.subTest(version=version):
+                data = build(version, run=[(["{app}\\tool.exe"] + [""] * 12 + ["ReadOutput"], 0, 0)])
+                code, out, err = self.run_tool("actions", self.write(data))
+                self.assertEqual(code, 0, err)
+                self.assertIn("name={app}\\tool.exe\tonlog=ReadOutput\n", out)
+
+    def test_images_that_dont_fit_are_refused(self):
+        whole = inno.Installer._stream
+        for count in (-2, 1 << 30):
+            with self.subTest(count=count):
+                reader = inno.Reader(struct.pack("<i", count) + bytes(64))
+                with self.assertRaises(inno.InnoError):
+                    inno.Installer._skip_images(SimpleNamespace(version="7.1.1", _stream=whole), reader)
 
     def test_control_characters_are_escaped(self):
         files = [FileSpec("{app}\\\x1b[31mred\tname\n.txt", b"x")]
@@ -1285,6 +1538,221 @@ class ModifiedBuild(ToolCase):
         self.assertNotIn("isn't an Inno Setup", err)
 
 
+def limits(minimum=(0, 0), below=(0, 0)):
+    """Two TSetupVersionData, MinVersion and OnlyBelowVersion, each with a version of Windows as major and minor,
+    and no version of Windows 9x or service pack."""
+    return b"".join(struct.pack("<IIH", 0, major << 24 | minor << 16, 0) for major, minor in (minimum, below))
+
+
+class Hooks(ToolCase):
+    """The code that runs with an entry, the versions of Windows it is limited to and the dontcopy flag."""
+
+    def lines(self, command, data):
+        code, out, err = self.run_tool(command, self.write(data))
+        self.assertEqual(code, 0, err)
+        return out.split("\n")
+
+    def test_list_shows_them_for_a_file(self):
+        for version in ("6.0.0", "7.1.1"):
+            with self.subTest(version=version):
+                data = build(version, [
+                    FileSpec("{tmp}\\a.dll", b"a", after="Patch", before="Prepare", dontcopy=True,
+                             versions=limits((10, 0), (11, 0))),
+                    FileSpec("{app}\\b.txt", b"b", versions=limits((6, 1))),
+                    FileSpec("{app}\\c.txt", b"c")], versions=limits((6, 1)))
+                first, second, third = [line for line in self.lines("list", data) if "{" in line]
+                self.assertIn("\tbeforeinstall=Prepare\tafterinstall=Patch\tminversion=10.0\tonlybelowversion=11.0"
+                              "\tflags=dontcopy", first)
+                # The limit of the whole installer is copied into each entry, so only a different one is shown.
+                self.assertNotIn("version=", second)
+                self.assertIn("minversion=any", third)
+
+    def test_actions_shows_them_for_the_other_entries(self):
+        hook = ["AfterIt", "BeforeIt"]
+        data = build(
+            run=[(["run.exe", "", "", "", "", "", "", "", "", "", "", "AfterRun", "BeforeRun"], 0, 0)],
+            registry=[(0x80000002, 1, ["Key", "Value", "data", "", "", "", "", "AfterReg", "BeforeReg"])],
+            ini=[["a.ini", "s", "k", "v", "", "", "", "", "AfterIni", "BeforeIni"]],
+            delete=[(0, "old", "", "", "", "", *hook)],
+            icons=[["name", "target", "", "", "", "", "", "", "", "", "AfterIcon", "BeforeIcon"]])
+        out = "\n".join(self.lines("actions", data))
+        for before, after in (("BeforeRun", "AfterRun"), ("BeforeReg", "AfterReg"), ("BeforeIni", "AfterIni"),
+                              ("BeforeIt", "AfterIt"), ("BeforeIcon", "AfterIcon")):
+            with self.subTest(before):
+                self.assertIn(f"beforeinstall={before}\tafterinstall={after}", out)
+
+    def test_info_shows_the_versions_of_the_whole_installer(self):
+        out = self.lines("info", build(versions=limits((6, 1), (10, 0))))
+        self.assertIn("min version\tWindows 6.1", out)
+        self.assertIn("only below version\tWindows 10.0", out)
+
+
+class Malformed(ToolCase):
+    """A malformed installer ends with one line and status 2, not with a traceback."""
+
+    def assert_one_line(self, command, data, message, *args):
+        code, _, err = self.run_tool(command, self.write(data), *args)
+        self.assertEqual(code, 2, err)
+        self.assertNotIn("Traceback", err)
+        self.assertIn(message, err)
+
+    def test_a_format_that_is_not_a_version_number(self):
+        data = build().replace(b"Setup Data (7.1.1)", b"Setup Data (7..1) ")
+        self.assert_one_line("list", data, "isn't a version number")
+
+    def test_a_cut_encryption_header(self):
+        data = build()
+        cut = data[:data.index(b"Inno Setup Setup Data") + 64 + 10]
+        self.assert_one_line("list", cut, "bad CRC in the encryption header")
+
+    def test_a_file_that_points_to_a_location_that_does_not_exist(self):
+        for index in (99, -5):
+            with self.subTest(index=index):
+                data = build(files=[FileSpec("{app}\\a.txt", b"a", index=index)])
+                self.assert_one_line("list", data, "which doesn't exist")
+
+    def test_a_chunk_without_the_lzma_properties(self):
+        for method in ("lzma", "lzma2"):
+            with self.subTest(method=method):
+                with patch(__name__ + ".compress", lambda data, method: b""):
+                    data = build(files=[FileSpec("{app}\\a.txt", b"a")], method=method)
+                out = os.path.join(self.folder.name, "out-" + method)
+                self.assert_one_line("extract", data, "incomplete LZMA properties", out)
+
+    def test_an_offset_past_63_bits_makes_a_nonce(self):
+        self.assertEqual(len(inno.nonce_for(BASE_NONCE, 1 << 63, 0)), len(BASE_NONCE))
+
+    def test_an_engine_cut_after_its_pe_signature(self):
+        engine = b"MZ" + bytes(0x3A) + struct.pack("<I", 0x40) + b"PE\0\0"
+        data = build("6.4.2", engine=engine)
+        installer = SimpleNamespace(view=data, table=inno.parse_table(data[TABLE_AT:TABLE_AT + 64])[0],
+                                    checksum=zlib.crc32, wide=False)
+        with self.assertRaisesRegex(inno.InnoError, "isn't a Windows program"):
+            inno.engine_is_64bit(installer)
+
+    def test_disasm_reads_on_when_the_engine_does_not_decompress(self):
+        data = build("7.0.0.1", code=ifps([script_type(9)], [], b"\x09"), engine=b"MZ engine")
+        position = len(data) - len(block(b"MZ engine", True))
+        piece = LZMA_PROPS + b"\xff" * 32
+        header = struct.pack("<QB", len(piece) + 4, 1)
+        broken = struct.pack("<I", zlib.crc32(header)) + header + struct.pack("<I", zlib.crc32(piece)) + piece
+        code, out, err = self.run_tool("disasm", self.write(data[:position] + broken))
+        self.assertEqual(code, 0, err)
+        self.assertIn("\tret", out)
+
+    def test_disasm_of_a_script_without_a_main(self):
+        script = bytearray(ifps([script_type(9)], [], b"\x09"))
+        struct.pack_into("<I", script, 20, 0xFFFFFFFF)
+        code, out, err = self.run_tool("disasm", self.write(build(code=bytes(script))))
+        self.assertEqual(code, 0, err)
+        self.assertIn("main is absent", out)
+
+
+class HostileSizes(ToolCase):
+    """A hostile installer can't make the tool use memory and time without bound. The tests lower the limits instead of
+    building files that reach them."""
+
+    def assert_refused(self, message, call, *args):
+        with contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(inno.InnoError, message):
+            call(*args)
+
+    def test_more_entries_than_an_installer_has_are_refused(self):
+        data = build(files=[FileSpec(f"{{app}}\\{number}.txt", b"text") for number in range(3)])
+        for limit in ("MAX_ENTRIES", "MAX_CHECKED_ENTRIES"):
+            with self.subTest(limit=limit), patch.object(inno, limit, 2, create=True):
+                self.assert_refused("entries are more than an installer has", inno.Installer, data)
+
+    def test_the_tables_that_no_command_prints_are_checked_and_not_kept(self):
+        data = build(messages=5)
+        with patch.object(inno, "Entry", side_effect=inno.Entry) as made, \
+                patch.object(inno, "MAX_ENTRIES", 2, create=True):
+            installer = inno.Installer(data)
+        self.assertEqual(made.call_count, 2)  # the header and the language
+        self.assertEqual(installer.counts["messages"], 5)
+
+    def test_files_that_overlap_in_a_chunk_are_refused_past_a_limit(self):
+        args = SimpleNamespace(dir=os.path.join(self.folder.name, "out"), only=None)
+        for repeated in (0, 1):
+            with self.subTest(repeated=repeated):
+                installer = inno.Installer(build(files=[FileSpec(f"{{app}}\\{number}.txt", b"text") for number in range(3)]))
+                installer.locations[2] = installer.locations[repeated]._replace(index=2)
+                with patch.object(inno, "MAX_REOPENED", 0, create=True):
+                    self.assert_refused("too many files overlap in one chunk", inno.command_extract, installer, args)
+
+    def test_files_that_disagree_on_their_chunk_are_refused(self):
+        args = SimpleNamespace(dir=os.path.join(self.folder.name, "out"), only=None)
+        for change in ({"first_slice": 1}, {"last_slice": 1}, {"compressed_size": 1}, {"compressed": False}):
+            with self.subTest(change):
+                installer = inno.Installer(build(files=[FileSpec(f"{{app}}\\{number}.txt", b"text") for number in range(3)]))
+                installer.locations[1] = installer.locations[1]._replace(**change)
+                self.assert_refused("don't agree on how it is stored", inno.command_extract, installer, args)
+
+    def test_many_table_ids_dont_make_the_search_read_the_file_again(self):
+        path = self.write(LDR_ID * 5000)
+        read = []
+        get = inno.FileView.__getitem__
+
+        def counted(view, part):
+            piece = get(view, part)
+            read.append(len(piece))
+            return piece
+
+        with open(path, "rb") as source, patch.object(inno.FileView, "__getitem__", counted):
+            self.assertEqual(list(inno.search_tables(inno.FileView(source))), [])
+        # The file once and the 64 bytes of a table at each ID.
+        self.assertLessEqual(sum(read), (len(LDR_ID) + 64) * 5000)
+
+    def test_a_table_that_crosses_two_windows_is_found_once(self):
+        for before in (1, len(LDR_ID) - 1, len(LDR_ID), 0):
+            with self.subTest(before=before):
+                position = (1 << 20) - before
+                data = bytes(position) + table(2, 0, 0) + bytes(1 << 20)
+                self.assertEqual([found for found, _ in inno.search_tables(data)], [position])
+
+    def test_procedures_that_share_one_body_stop_the_listing(self):
+        script = ifps([], [], b"\x09" * 1000, additional=[(f"P{number}".encode(), b"") for number in range(9)],
+                      shared=True)
+        code, out, err = self.run_tool("disasm", self.write(build(code=script)))
+        self.assertEqual(code, 2, err)
+        self.assertIn("the procedures overlap, the listing stops here", err)
+        self.assertLess(out.count("[Procedure "), 10)
+
+    def test_a_script_larger_than_the_limit_is_refused(self):
+        installer = SimpleNamespace(code=ifps([], [], b"\x09"), code_is_64bit=False)
+        args = SimpleNamespace(dump=None, proc=None)
+        with patch.object(inno, "MAX_SCRIPT", 16, create=True):
+            for command in (inno.command_code, inno.command_disasm):
+                with self.subTest(command=command.__name__):
+                    self.assert_refused("is larger than any this tool reads", command, installer, args)
+
+    def test_a_file_that_shrinks_while_it_is_read_ends_with_status_2(self):
+        path = self.write(build(files=[FileSpec("{app}\\data.bin", random.Random(1).randbytes(1 << 20))]))
+        out = os.path.join(self.folder.name, "out")
+        # The file loses its end at the first read of a file, in a process of its own, since a tool that maps the
+        # file dies of SIGBUS there.
+        script = """if True:
+            import importlib.machinery, importlib.util, os, sys
+            loader = importlib.machinery.SourceFileLoader("inno_unpack", sys.argv[1])
+            inno = importlib.util.module_from_spec(importlib.util.spec_from_loader("inno_unpack", loader))
+            loader.exec_module(inno)
+            path, out, read = sys.argv[2], sys.argv[3], inno.ChunkStream.read
+
+            def shrink(stream, size):
+                os.truncate(path, 100)
+                return read(stream, size)
+
+            inno.ChunkStream.read = shrink
+            sys.argv = ["inno-unpack", "extract", path, out]
+            sys.exit(inno.main())
+        """
+        done = subprocess.run([sys.executable, "-c", script, TOOL, path, out], capture_output=True, text=True,
+                              timeout=120)
+        self.assertEqual(done.returncode, 2, done.stderr)
+        # The builder writes no PE headers, which is warned about before the read.
+        self.assertEqual(done.stderr.splitlines()[1:], ["inno-unpack: the file shrank while it was being read"])
+        self.assertEqual([name for _, _, names in os.walk(out) for name in names], [])
+
+
 class Engine(ToolCase):
     # More than 64 KiB, because the engine is filtered as one piece and data files aren't.
     PROGRAM = code_like(200000)
@@ -1510,6 +1978,29 @@ class Disassembly(ToolCase):
         code, out, err = self.run_tool("disasm", path, "--proc", "next")
         self.assertEqual(code, 0, err)
         self.assertIn("\tret", out)
+
+    def test_jump_into_an_instruction_is_reported(self):
+        def disasm(body):
+            return self.run_tool("disasm", self.write(build(code=ifps([], [], body))))
+
+        push = b"\x02\x00" + struct.pack("<I", 9)
+        for distance in (0, len(push), len(push) + 1, -5):
+            with self.subTest(distance=distance):
+                code, out, err = disasm(b"\x06" + struct.pack("<i", distance) + push + b"\x09")
+                self.assertEqual(code, 0, err)
+        for distance in (1, len(push) - 1, -1):
+            with self.subTest(distance=distance):
+                code, out, err = disasm(b"\x06" + struct.pack("<i", distance) + push + b"\x09")
+                self.assertEqual(code, 2, err)
+                self.assertIn("inside another instruction", out)
+                self.assertIn("\tret", out)
+        # A handler of pushexception counts from the end of its instruction, and -1 is no handler.
+        for handler, expected in ((0, 0), (len(push), 0), (1, 2), (-2, 2)):
+            for position in range(4):
+                with self.subTest(handler=handler, position=position):
+                    handlers = [handler if index == position else -1 for index in range(4)]
+                    code, out, err = disasm(b"\x13" + struct.pack("<4i", *handlers) + push + b"\x09")
+                    self.assertEqual(code, expected, err)
 
     def test_call_outside_the_table_is_reported(self):
         body = b"\x05" + struct.pack("<I", 9999)

@@ -1,0 +1,46 @@
+name: Release
+
+# It runs on every pull request, so that it can be a required check, and has little to do on most of them.
+on: pull_request
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Release (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+          architecture: x64
+      - name: Test the release scripts
+        run: python -m unittest discover -s src/release/tests
+      - name: Check what the pull request changes
+        id: pin
+        run: python src/release/check.py pin
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        if: steps.pin.outputs.release == 'true'
+        with:
+          go-version: "1.27.4"
+          cache: false
+      - name: Build the release again and compare it
+        if: steps.pin.outputs.release == 'true' && runner.os == 'Linux'
+        run: python src/release/check.py tree
+      - name: Install test dependencies
+        if: steps.pin.outputs.release == 'true'
+        run: |
+          python -m pip install --only-binary=:all: -r requirements-test.txt
+      - name: Run the full suite on the published files
+        if: steps.pin.outputs.release == 'true'
+        run: python src/release/check.py suite

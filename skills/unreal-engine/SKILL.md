@@ -113,6 +113,9 @@ switch (cmd)
    ue-locres Content/Localization/Game/en/Game.locres "old door"   # entries whose key or text match
    ```
 
+   It fails on a file with no magic number that has bytes left over, which is what a file of another kind
+   looks like, and reports bytes after the end of the others.
+
    CUE4Parse's own culture lookup can fail on a game's custom localization folders, which is why the
    file is read directly. The key can carry the internal code of what it labels (a mission title key
    holding the mission's code), which leads to its data asset, and a mission data asset names the map
@@ -140,6 +143,11 @@ switch (cmd)
    `--hide` takes a regular expression for bookkeeping that repeats everywhere, such as the arrays
    behind a project's own DoOnce macros. Check what a pattern hides before trusting the output,
    because a broad one can drop the call you are looking for.
+
+   A warning that CUE4Parse didn't read some functions to the end means that `EGAME` is probably wrong or
+   that the game changed the bytecode. It says so only in its own log, and the functions it did read can
+   be wrong too, so export again before concluding anything. The point where a function stops is marked
+   in `list` and `follow`, and `events` ends with a line that says when events can be missing.
 
 5. **Connect events to actors in the JSON.** Events bound to a placed actor are named
    `BndEvt__<Actor>_K2Node_..._<Delegate>`, with the actor name from when the event was created. If
