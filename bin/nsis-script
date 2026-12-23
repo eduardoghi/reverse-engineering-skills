@@ -22,13 +22,15 @@ different texts the parameter prints the text of each one. The text is printed a
 it, and a note follows when the part of known length is longer than the installer uses, which
 stops at NSIS_MAX_STRLEN characters, 1024 in the standard build of NSIS and 8192 in the
 large-strings one. The decoding of texts and the output stop at limits of their own, which the
-output says where it stops and the exit status 2 says too.
+output says where it stops and the exit status 2 says too. The status is also 2 when the script
+prints and the code of the installer is packed, since where its sections start can't be checked.
 
 Everything in the file is treated as untrusted. Strings are escaped before printing.
 """
 import argparse
 import lzma
 import os
+import re
 import struct
 import sys
 import zlib
@@ -43,11 +45,26 @@ FH_FLAGS_MASK = 15
 COMPRESSED_FLAG = 0x80000000
 MAX_HEADER = 1 << 26
 ENTRY_SIZE = 28
-ENTRIES_BLOCK, STRINGS_BLOCK, LANGUAGE_BLOCK = 2, 3, 4
+PAGES_BLOCK, SECTIONS_BLOCK, ENTRIES_BLOCK, STRINGS_BLOCK, LANGUAGE_BLOCK = 0, 1, 2, 3, 4
 # The common header keeps the size of one language table after the block table, the root and
 # names of InstallDirRegKey and five colors. A table is the LANGID, the offset of its dialogs, the
 # right-to-left flag, then the offset of each language string (set_language in Ui.c).
 LANGTABLE_SIZE_AT = 100
+# The addresses of .onInit and the other callbacks, the size of the fields before the first block, and where a page and a
+# section keep the addresses of their code (fileform.h).
+CALLBACKS_AT, COMMON_HEADER = 108, 300
+PAGE_SIZE, PAGE_CODE = 64, 8
+# The procedures of a page, which the installer picks from a table by number, the fields of a section that the script can set and
+# the flags it can set. The address of the code of a section isn't one of them.
+PAGE_KINDS, SECTION_FIELDS, EXEC_FLAGS = 7, (0, 1, 2, 5), 14
+SECTION_CODE, SECTION_NAME = 12, 24
+# Windows takes no more sections than these in a program.
+EXECUTABLE, MAX_PE_SECTIONS = 0x20000000, 96
+# The size of a section in the official ANSI builds, 8192 being the length of the large-strings one.
+ANSI_SECTIONS = {SECTION_NAME + 1024, SECTION_NAME + 8192}
+MULTIPLY = re.compile(rb"(?=\x69[\xc0-\xff](..\0\0))", re.DOTALL)
+# NSIS_MAX_STRLEN of the official build with the shortest strings, in characters.
+SHORTEST_LIMIT = 1024
 LANGTABLE_TOP = 10
 # Limits of this tool, which reads hostile files: what language strings add to one text, the
 # nesting of language strings, which also stops a loop, the characters it decodes in all, which
@@ -55,7 +72,7 @@ LANGTABLE_TOP = 10
 # all and the characters of the texts it keeps resolved. Lookups and decodes cost work even when
 # they yield no text.
 MAX_EXPANDED, MAX_NESTING = 8192, 16
-MAX_WORK, MAX_OUTPUT, MAX_CACHED = 64 << 20, 32 << 20, 16 << 20
+MAX_WORK, MAX_OUTPUT, MAX_CACHED = 8 << 20, 32 << 20, 2 << 20
 MAX_CACHE_ENTRIES = 16384
 # Room the output keeps for the lines that say where it stopped, each well under 300 characters.
 STOP_ROOM = 1024
@@ -86,6 +103,7 @@ OPCODES = {1: ("Return", ()), 2: ("Nop", ()), 3: ("Abort", (0,)), 4: ("Quit", ()
            62: ("WriteUninstaller", (0,)), 63: ("SectionSet", ()), 64: ("InstTypeSet", ()), 65: ("GetOSInfo", ()),
            67: ("LockWindow", ()), 68: ("FileWriteUTF16", ()), 69: ("FileReadUTF16", ())}
 PRINTED = {3, 10, 11, 16, 17, 18, 20, 21, 23, 27, 40, 41, 44, 45, 46, 48, 50, 51, 55, 61, 62}
+RETURN, SET_FLAG, SECTION_SET = 1, 13, 63
 RMDIR, READ_ENV, REGISTER_DLL, WRITE_INI, DELETE_REG, WRITE_REG, FILE_OPEN = 23, 27, 44, 48, 50, 51, 55
 DEL_RECURSE, DEL_REBOOT = 2, 4
 CREATE_DIR, RENAME, FULL_PATH, DELETE, EXEC_SHELL, EXEC, COPY_FILES = 11, 16, 17, 21, 40, 41, 46
@@ -133,18 +151,41 @@ WRITE_REG_NAMES = {0: "WriteRegNone", 1: "WriteRegStr", 2: "WriteRegExpandStr", 
 # the level the official build uses, and a map of the byte ranges in use that can't be empty.
 BZIP2_BLOCK = 0x31
 BZIP2_MAX_ORIGIN = 10 + 9 * 100000
+# Up to 32767 selectors of 6 bits at most each, and less than 400 bytes for the rest unless its first table wanders.
+BZIP2_WINDOW = 25000
+# The order in which a deflate block gives the lengths of its code lengths, then the base and the extra bits of its lengths
+# and distances.
+LENGTH_ORDER = (16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15)
+LENGTHS = [(3 + n, 0) for n in range(8)] + [(3 + (4 + n % 4 << n // 4 - 1), n // 4 - 1) for n in range(8, 28)] + [(258, 0)]
+DISTANCES = [(1 + n, 0) for n in range(4)] + [(1 + (2 + n % 2 << n // 2 - 1), n // 2 - 1) for n in range(4, 30)]
+# What makes the inflate of NSIS stop too. It goes on after the other errors of zlib, or may.
+INFLATE_ERRORS = ("invalid block type", "too many length or distance symbols", "invalid bit length repeat",
+                  "invalid literal/length code", "invalid distance code")
+# Where the LZMA decoder of NSIS keeps the odds of each decision, all in one table. It takes 5 bits of position, one more than
+# there is room for, and then it goes on into the odds that follow.
+IS_MATCH, IS_REP, IS_REP_0, IS_REP_1, IS_REP_2, IS_LONG, SLOTS, SPECIAL = 0, 192, 204, 216, 228, 240, 432, 688
+ALIGNED, MATCH_LENGTHS, REP_LENGTHS, LITERALS, LITERAL_TABLE = 802, 818, 1332, 1846, 768
+# How much of a header that only the installer reads is decoded here, and how many blocks a stream can take to give it, where
+# one with codes counts as many.
+MAX_START, MAX_START_BLOCKS, CODED_BLOCK = 1 << 17, 1 << 16, 64
+# Parameters that hold the address of an instruction plus one, where a jump or a call goes.
+TARGETS = {2: (0,), 5: (0,), 12: (1, 2), 14: (0, 1), 22: (3, 5), 26: (2, 3), 28: (2, 3, 4), 34: (1, 2)}
+# Instructions that write the variable whose number is in their first parameter, and how many a text can name.
+WRITES_VARIABLE, VARIABLE_LIMIT = {24, 25, 27, 29, 30}, 1 << 14
+AMBIGUOUS = ("the header reads in more than one way, and only the code of the installer says which one it uses, "
+             "so this may be a decoy")
 
 
 class NsisError(Exception):
     pass
 
 
-class Bzip2Header(NsisError):
-    pass
-
-
 class OutOfWork(NsisError):
     """Text processing reached MAX_WORK."""
+
+
+class OnlyInstallerReads(Exception):
+    """The installer reads a stream that the library refuses or reads in another way."""
 
 
 class Text(str):
@@ -164,20 +205,267 @@ def escape(text):
 
 
 def lzma_stream(data, limit):
-    if len(data) < 5:
-        raise NsisError("LZMA stream is too short")
-    props = data[0]
-    if props >= 225:
+    if len(data) < 10 or data[0] > 225:
         raise NsisError("not an LZMA stream")
-    rest = props // 9
-    size = max(struct.unpack_from("<I", data, 1)[0], 4096)
+    lc, lp, pb = data[0] % 9, data[0] // 9 % 5, data[0] // 45
+    size = struct.unpack_from("<I", data, 1)[0]
+    # The installer takes more literal bits than liblzma, wraps a distance that is longer than the dictionary, and makes the
+    # table of literals for lc + pb bits, so with a larger lp it goes on to the memory after it.
+    if lc + lp > 4 or pb > 4 or lp > pb or size < limit:
+        raise OnlyInstallerReads
     decoder = lzma.LZMADecompressor(format=lzma.FORMAT_RAW, filters=[
-        {"id": lzma.FILTER_LZMA1, "lc": props % 9, "lp": rest % 5, "pb": rest // 5, "dict_size": min(size, 1 << 28)}])
-    return decoder.decompress(data[5:], max_length=limit)
+        {"id": lzma.FILTER_LZMA1, "lc": lc, "lp": lp, "pb": pb, "dict_size": min(max(size, 4096), 1 << 28)}])
+    # The installer ignores the first byte of the range coder, which liblzma wants to be zero.
+    return decoder.decompress(b"\0" + data[6:], max_length=limit)
 
 
 def deflate_stream(data, limit):
-    return zlib.decompressobj(-15).decompress(data, limit)
+    try:
+        return zlib.decompressobj(-15).decompress(data, limit)
+    except zlib.error as error:
+        if any(reason in str(error) for reason in INFLATE_ERRORS):
+            raise
+        raise OnlyInstallerReads from error
+
+
+class Bits:
+    """The bits of a deflate stream."""
+
+    def __init__(self, data):
+        self.data, self.at = data, 0
+
+    def take(self, count):
+        end = self.at + count
+        if end > 8 * len(self.data):
+            raise EOFError
+        value = int.from_bytes(self.data[self.at // 8:(end + 7) // 8], "little") >> self.at % 8 & (1 << count) - 1
+        self.at = end
+        return value
+
+    def symbol(self, codes):
+        code = 0
+        for length in range(1, 16):
+            code = code << 1 | self.take(1)
+            if (length, code) in codes:
+                return codes[length, code]
+        raise ValueError
+
+
+def huffman(lengths):
+    """The codes of these lengths, by length and code, as huft_build of NSIS accepts them."""
+    codes, code, left = {}, 0, 1
+    for length in range(1, 16):
+        code, left = code << 1, left << 1
+        for symbol, its in enumerate(lengths):
+            if its == length:
+                codes[length, code] = symbol
+                code, left = code + 1, left - 1
+        if left < 0:
+            raise ValueError
+    if left and max(lengths) > 1:
+        raise ValueError
+    return codes
+
+
+def inflate_start(data, limit):
+    """The first bytes that the inflate of NSIS gives, or None. It takes what zlib refuses, such as a stored block with a wrong
+    check of its length, a code without an end of block and a distance to before the start, where it finds zeros."""
+    bits, out, blocks = Bits(data), bytearray(), 0
+    try:
+        while blocks < MAX_START_BLOCKS:
+            last, kind = bits.take(1), bits.take(2)
+            blocks += CODED_BLOCK if kind else 1
+            if kind == 0:
+                bits.at += -bits.at % 8
+                size, at = bits.take(32) & 0xFFFF, bits.at // 8
+                out += data[at:at + min(size, limit - len(out))]
+                bits.at += 8 * size
+            elif kind == 3:
+                return None
+            else:
+                inflate_codes(bits, out, limit, *(tables(bits) if kind == 2 else FIXED))
+            if len(out) >= limit:
+                return bytes(out[:limit])
+            if last:
+                return None
+    except (EOFError, ValueError):
+        return None
+    raise NsisError(AMBIGUOUS)
+
+
+def tables(bits):
+    """The literal and the distance codes of a dynamic block."""
+    literals, distances, count = 257 + bits.take(5), 1 + bits.take(5), 4 + bits.take(4)
+    if literals > 286 or distances > 30:
+        raise ValueError
+    order = [0] * 19
+    for symbol in LENGTH_ORDER[:count]:
+        order[symbol] = bits.take(3)
+    codes, lengths = huffman(order), []
+    while len(lengths) < literals + distances:
+        symbol = bits.symbol(codes)
+        if symbol < 16:
+            lengths.append(symbol)
+        elif symbol == 16:
+            lengths += [lengths[-1] if lengths else 16] * (3 + bits.take(2))
+        else:
+            lengths += [0] * (3 + bits.take(3) if symbol == 17 else 11 + bits.take(7))
+    if len(lengths) > literals + distances or max(lengths) > 15:
+        raise ValueError
+    return huffman(lengths[:literals]), huffman(lengths[literals:])
+
+
+def inflate_codes(bits, out, limit, literals, distances):
+    """Add to out what a block with these codes gives, up to limit."""
+    while len(out) < limit:
+        symbol = bits.symbol(literals)
+        if symbol == 256:
+            return
+        if symbol < 256:
+            out.append(symbol)
+            continue
+        if symbol > 285:
+            raise ValueError
+        base, extra = LENGTHS[symbol - 257]
+        length, symbol = base + bits.take(extra), bits.symbol(distances)
+        if symbol > 29:
+            raise ValueError
+        base, extra = DISTANCES[symbol]
+        distance = base + bits.take(extra)
+        for _ in range(length):
+            out.append(out[-distance] if distance <= len(out) else 0)
+
+
+FIXED = huffman([8] * 144 + [9] * 112 + [7] * 24 + [8] * 8), huffman([5] * 32)
+
+
+def lzma_start(data, limit):
+    """The first bytes that the LZMA decoder of NSIS gives, or None. See lzma_stream for what it takes and
+    liblzma doesn't. The memory after its table is taken as zeros, as new memory is."""
+    size = struct.unpack_from("<I", data, 1)[0]
+    if not size:
+        return None
+    lc, lp, pb = data[0] % 9, data[0] // 9 % 5, data[0] // 45
+    span, code, at = 0xFFFFFFFF, int.from_bytes(data[6:10], "big"), 10
+    chances, last_chance = {}, LITERALS + (LITERAL_TABLE << lc + pb)
+    ring, out = bytearray(min(size, limit)), bytearray()
+
+    def shift():
+        nonlocal span, code, at
+        if span < 1 << 24:
+            if at >= len(data):
+                raise EOFError
+            span, code, at = span << 8, (code << 8 | data[at]) & 0xFFFFFFFF, at + 1
+
+    def bit(place):
+        nonlocal span, code
+        chance = chances.get(place, 1024 if place < last_chance else 0)
+        bound = (span >> 11) * chance
+        one = code >= bound
+        if one:
+            span, code = span - bound, code - bound
+            chances[place] = chance - (chance >> 5)
+        else:
+            span = bound
+            chances[place] = chance + (2048 - chance >> 5)
+        shift()
+        return int(one)
+
+    def tree(count, base):
+        node = 1
+        for _ in range(count):
+            node = node << 1 | bit(base + node)
+        return node - (1 << count)
+
+    def reverse(count, base):
+        node, value = 1, 0
+        for place in range(count):
+            one = bit(base + node)
+            node, value = node << 1 | one, value | one << place
+        return value
+
+    def length(base, position):
+        if not bit(base):
+            return 2 + tree(3, base + 2 + 8 * position)
+        if not bit(base + 1):
+            return 10 + tree(3, base + 130 + 8 * position)
+        return 18 + tree(8, base + 258)
+
+    def put(byte):
+        ring[len(out) % size] = byte
+        out.append(byte)
+
+    def back(distance):
+        """The byte at a distance, or None when it is in memory that isn't the dictionary."""
+        place = (len(out) % size - distance) & 0xFFFFFFFF
+        if place >= size:
+            place = (place + size) & 0xFFFFFFFF
+        return ring[place] if place < len(ring) else None
+
+    state, reps, matched = 0, [1, 1, 1, 1], False
+    try:
+        while len(out) < limit:
+            position = len(out) & (1 << pb) - 1
+            if not bit(IS_MATCH + 16 * state + position):
+                last = out[-1] if out else 0
+                base = LITERALS + LITERAL_TABLE * ((len(out) & (1 << lp) - 1) << lc | last >> 8 - lc)
+                node, match = 1, back(reps[0]) if matched else None
+                if matched and match is None:
+                    return bytes(out).ljust(limit, b"\0")
+                while node < 256:
+                    if match is None:
+                        node = node << 1 | bit(base + node)
+                        continue
+                    wanted, match = match >> 7, match << 1 & 0xFF
+                    one = bit(base + (1 + wanted << 8) + node)
+                    node = node << 1 | one
+                    if one != wanted:
+                        match = None
+                put(node & 0xFF)
+                state, matched = 0 if state < 4 else state - 3 if state < 10 else state - 6, False
+                continue
+            matched, run = True, 0
+            if bit(IS_REP + state):
+                if not bit(IS_REP_0 + state):
+                    if not bit(IS_LONG + 16 * state + position):
+                        if not out:
+                            return None
+                        state, run = 9 if state < 7 else 11, 1
+                else:
+                    which = 1 if not bit(IS_REP_1 + state) else 2 + bit(IS_REP_2 + state)
+                    reps.insert(0, reps.pop(which))
+                if not run:
+                    run, state = length(REP_LENGTHS, position), 8 if state < 7 else 11
+            else:
+                run, state = length(MATCH_LENGTHS, position), 7 if state < 7 else 10
+                slot = tree(6, SLOTS + 64 * min(run - 2, 3))
+                distance = slot
+                if slot >= 4:
+                    direct = (slot >> 1) - 1
+                    distance = (2 | slot & 1) << direct
+                    if slot < 14:
+                        distance += reverse(direct, SPECIAL + distance - slot - 1)
+                    else:
+                        value = 0
+                        for _ in range(direct - 4):
+                            span >>= 1
+                            one = code >= span
+                            code -= span if one else 0
+                            value = value << 1 | one
+                            shift()
+                        distance += (value << 4) + reverse(4, ALIGNED)
+                reps = [distance + 1 & 0xFFFFFFFF] + reps[:3]
+            if not reps[0] or reps[0] > len(out):
+                return None
+            for _ in range(min(run, limit - len(out))):
+                byte = back(reps[0])
+                if byte is None:
+                    # What comes next depends on the memory of the installer, so any header fits.
+                    return bytes(out).ljust(limit, b"\0")
+                put(byte)
+    except EOFError:
+        return None
+    return bytes(out)
 
 
 def nsis_bzip2(data):
@@ -187,30 +475,85 @@ def nsis_bzip2(data):
     return int.from_bytes(data[1:4], "big") <= BZIP2_MAX_ORIGIN and int.from_bytes(data[4:6], "big") != 0
 
 
+def bzip2_block(data):
+    """Whether data holds the start of a bzip2 block as NSIS reads it, down to the code lengths of its first table. The odds
+    that anything else does are none in practice."""
+    if not nsis_bzip2(data):
+        return False
+    bits = "".join(f"{byte:08b}" for byte in data[4:4 + BZIP2_WINDOW])
+    at = 16 + 16 * bits[:16].count("1")
+    symbols = bits[16:at].count("1") + 2
+    groups, selectors = int(bits[at:at + 3] or "0", 2), int(bits[at + 3:at + 18] or "0", 2)
+    at += 18
+    if symbols == 2 or not 2 <= groups <= 6 or not selectors:
+        return False
+    for _ in range(selectors):
+        end = bits.find("0", at, at + groups)
+        if end < 0:
+            return False
+        at = end + 1
+    length, at = int(bits[at:at + 5] or "0", 2), at + 5
+    for _ in range(symbols):
+        while 1 <= length <= 20 and bits[at:at + 1] == "1" and at + 1 < len(bits):
+            length, at = length + (1 if bits[at + 1] == "0" else -1), at + 2
+        if at + 1 >= len(bits):
+            return len(data) > 4 + BZIP2_WINDOW
+        if not 1 <= length <= 20:
+            return False
+        at += 1
+    return True
+
+
 def decode(data, limit):
-    """Try the supported methods, in the order NSIS installers tend to use them. bzip2 is only
-    named once both fail, so a valid stream is never taken for it."""
-    for method in (lzma_stream, deflate_stream):
+    """What data gives with each supported method, the ones NSIS installers tend to use first, and the decoder of this tool for
+    each one that only the installer reads."""
+    found, starts = [], []
+    for method, start in ((lzma_stream, lzma_start), (deflate_stream, inflate_start)):
         try:
             plain = method(data, limit)
+        except OnlyInstallerReads:
+            starts.append(start)
+            continue
         except (lzma.LZMAError, zlib.error, NsisError, ValueError):
             continue
-        if len(plain) >= limit - 4:
-            return plain
-    if nsis_bzip2(data):
-        raise Bzip2Header("the header is compressed with bzip2, which this doesn't read")
-    raise NsisError("the header isn't LZMA or deflate, or it is corrupt")
+        if len(plain) == limit:
+            found.append(plain)
+    return found, starts
+
+
+def can_run(header, size):
+    """Whether the installer could run something from a header of this size that starts with these bytes, which tells one from
+    compressed data. The first instruction can be anything, since the installer skips the ones it doesn't know."""
+    if len(header) < COMMON_HEADER:
+        return False
+    pages, sections, (entries, _) = (struct.unpack_from("<II", header, 4 + 8 * index) for index in range(3))
+    callbacks = struct.unpack_from("<10i", header, CALLBACKS_AT)
+    return (any(count and offset < size for offset, count in (pages, sections))
+            or any(start >= 0 and (entries + start * ENTRY_SIZE) & 0xFFFFFFFF < size for start in callbacks))
+
+
+def only_installer_reads(start, data, size, solid):
+    """Whether the installer could run something from what this decoder gives, a header of this size."""
+    skip = 4 if solid else 0
+    first = start(data, skip + COMMON_HEADER)
+    if first is None or not can_run(first[skip:], size):
+        return False
+    length = int.from_bytes(first[:4], "little") if solid else size
+    return size <= length < COMPRESSED_FLAG and start(data, min(skip + length, MAX_START)) is not None
 
 
 def first_header(data):
     """Offset of the first header the installer itself would use."""
-    for start in range(0, len(data) - FIRST_HEADER + 1, HEADER_ALIGN):
+    for start in range(HEADER_ALIGN, len(data) - FIRST_HEADER + 1, HEADER_ALIGN):
         if data[start + 4:start + 4 + len(MAGIC)] == MAGIC:
             flags = struct.unpack_from("<I", data, start)[0]
             if flags & ~FH_FLAGS_MASK == 0:
                 return start
-    pos = data.find(MAGIC)
+    pos = data.find(MAGIC, HEADER_ALIGN)
     if pos >= 4:
+        if (pos - 4) % HEADER_ALIGN == 0:
+            raise NsisError(f"the NSIS header at {pos - 4:#x} has flags this doesn't know, "
+                            f"{struct.unpack_from('<I', data, pos - 4)[0]:#x}, so it isn't of an official build")
         # Anything else, such as a header hidden in a resource, is never run.
         raise NsisError(f"the only NSIS header, at {pos - 4:#x}, isn't at a multiple of {HEADER_ALIGN}, "
                         "where the installer looks for it")
@@ -227,30 +570,67 @@ def read_header(data):
         raise NsisError("header size makes no sense")
     body = data[start + FIRST_HEADER:]
     word = struct.unpack_from("<I", body, 0)[0] if len(body) >= 4 else 0
-    if word == size:
-        return body[4:4 + size]
-    # The first bytes of a solid LZMA stream, 5d 00 00 80, also read as the compressed flag, so
-    # that flag can't tell the two apart and each layout has to be tried.
-    flagged = None
-    if word & COMPRESSED_FLAG and (word & ~COMPRESSED_FLAG) <= len(body) - 4:
-        try:
-            return decode(body[4:4 + (word & ~COMPRESSED_FLAG)], size)
-        except NsisError as error:
-            flagged = error
-    # A solid installer compresses everything as one stream, with the size in front of the header.
-    try:
-        plain = decode(body, size + 4)
-    except NsisError as error:
-        raise flagged if isinstance(flagged, Bzip2Header) else error
-    if struct.unpack_from("<I", plain, 0)[0] != size:
+    # An installer has the code of one method and one layout, and nothing in the file says which. The first bytes of a solid
+    # LZMA stream, 5d 00 00 80, also read as the compressed flag. So every reading that would run is tried, and more than one
+    # is a decoy. The installer takes a stored header or a solid one that says it is longer than the first header does.
+    solid, starts = decode(body, size + 4)
+    lengths = [struct.unpack_from("<I", plain)[0] for plain in solid]
+    readings = [plain[4:] for plain, length in zip(solid, lengths)
+                if length == size or size < length < COMPRESSED_FLAG and can_run(plain[4:], size)]
+    others = sum(only_installer_reads(start, body, size, True) for start in starts)
+    blocks = [body]
+    if word & COMPRESSED_FLAG:
+        blocks.append(body[4:4 + (word & ~COMPRESSED_FLAG)])
+        found, starts = decode(blocks[1], size)
+        readings += found
+        others += sum(only_installer_reads(start, blocks[1], size, False) for start in starts)
+    elif word == size or word > size and can_run(body[4:4 + size], size):
+        readings.append(body[4:4 + size])
+    if len(readings) + others + sum(map(bzip2_block, blocks)) > 1:
+        raise NsisError(AMBIGUOUS)
+    if readings:
+        return readings[0]
+    if any(map(nsis_bzip2, blocks)):
+        raise NsisError("the header is compressed with bzip2, which this doesn't read")
+    if solid:
         raise NsisError("the header size inside the stream doesn't match")
-    return plain[4:]
+    raise NsisError("the header isn't LZMA or deflate, or it is corrupt")
+
+
+def executable_parts(stub):
+    """The parts of the installer that hold code. The rest, such as an icon, is data the author chooses. Without the headers of a
+    program, which Windows would refuse, it is all of it."""
+    try:
+        pe = struct.unpack_from("<I", stub, 0x3C)[0]
+        if stub[pe:pe + 4] != b"PE\0\0":
+            return [stub]
+        count, optional = struct.unpack_from("<H12xH", stub, pe + 6)
+        if count > MAX_PE_SECTIONS:
+            return [stub]
+        sections = [struct.unpack_from("<16x2I12xI", stub, pe + 24 + optional + 40 * index) for index in range(count)]
+    except struct.error:
+        return [stub]
+    parts = []
+    for start, end in sorted((offset, offset + size) for size, offset, flags in sections if flags & EXECUTABLE):
+        if parts and start <= parts[-1][1]:
+            parts[-1][1] = max(parts[-1][1], end)
+        else:
+            parts.append([start, end])
+    return [stub[start:end] for start, end in parts]
+
+
+def section_size(stub):
+    """The size of a section in the code of the installer, or 0 when it isn't there, as in a packed one.
+
+    It reaches a section with imul r32, r32, size, and no other number that the official builds multiply by is larger."""
+    return max((int.from_bytes(found[1], "little") for code in executable_parts(stub) for found in MULTIPLY.finditer(code)),
+               default=0)
 
 
 class Script:
     def __init__(self, header):
         self.header = header
-        if len(header) < 4 + 8 * 8:
+        if len(header) < COMMON_HEADER:
             raise NsisError("header is too short")
         blocks = [struct.unpack_from("<II", header, 4 + index * 8) for index in range(8)]
         self.entries_offset, self.entries_count = blocks[ENTRIES_BLOCK]
@@ -263,11 +643,43 @@ class Script:
         self.table = header[strings_offset:language_offset]
         if self.table[:2] != b"\0\0":
             raise NsisError("this is an ANSI installer, only Unicode ones can be read")
+        self.hidden = 0
+        sections_offset, sections = blocks[SECTIONS_BLOCK]
+        self.section_size = max(self.entries_offset - sections_offset, 0) // sections if sections else 0
+        self.unlisted = self.unlisted_code(blocks)
         self.languages = self.language_tables(language_offset, blocks[LANGUAGE_BLOCK][1])
+        self.unlisted |= blocks[LANGUAGE_BLOCK][1] > len(self.languages)
         self.resolved = {}
         self.cached = 0
         self.known = 0
         self.work = 0
+
+    def unlisted_code(self, blocks):
+        """Whether a callback, a page or a section can start past the instructions that the header counts.
+
+        The installer doesn't check that count (exec.c). makensis writes the blocks one after the other, so anything
+        between them is refused too."""
+        pages, sections, entries, strings = blocks[PAGES_BLOCK:STRINGS_BLOCK + 1]
+        size, rest = divmod(entries[0] - sections[0], sections[1] or 1)
+        if (pages[0] != COMMON_HEADER or pages[0] + pages[1] * PAGE_SIZE != sections[0] or rest
+                or size < 0 or sections[1] and size <= SECTION_NAME or entries[0] + entries[1] * ENTRY_SIZE != strings[0]):
+            return True
+        starts = list(struct.unpack_from("<10i", self.header, CALLBACKS_AT))
+        for page in range(pages[0], sections[0], PAGE_SIZE):
+            if struct.unpack_from("<I", self.header, page + 4)[0] >= PAGE_KINDS:
+                return True
+            starts += struct.unpack_from("<3i", self.header, page + PAGE_CODE)
+        for section in range(sections[0], entries[0], size) if sections[1] else ():
+            starts.append(struct.unpack_from("<i", self.header, section + SECTION_CODE)[0])
+            # The name is short and filled with zeros, so anything else in it can be a section of a smaller size.
+            name = self.header[section + SECTION_NAME:section + size]
+            end = next((at for at in range(0, len(name), 2) if name[at:at + 2] == b"\0\0"), len(name))
+            if end >= 2 * SHORTEST_LIMIT or name[end:].strip(b"\0"):
+                return True
+        if max(starts) >= entries[1]:
+            return True
+        # Code that doesn't end in Return goes on into whatever follows the instructions and then the header.
+        return max(starts) >= 0 and struct.unpack_from("<I", self.header, strings[0] - ENTRY_SIZE)[0] != RETURN
 
     def language_tables(self, offset, count):
         """The LANGID and the string offsets of each language table, or none if they don't fit."""
@@ -290,6 +702,7 @@ class Script:
         is applied to the text of each language, before the languages that give different texts are
         listed, each with its LANGID."""
         self.charge(1)
+        self.hidden += offset >= len(self.table) // 2
         key = (offset, transform)
         if key in self.resolved:
             return self.resolved[key]
@@ -344,6 +757,8 @@ class Script:
             pos += 2
             if unit == 0:
                 break
+            # A text that the table cuts goes on in the next block.
+            self.hidden += pos + 2 > len(self.table)
             if unit > SKIP_CODE or pos + 2 > len(self.table):
                 # A high surrogate right before a low one makes one character. Any other surrogate
                 # stays alone and is escaped when printed.
@@ -398,8 +813,9 @@ class Script:
         # a text decoded below charges its own characters.
         placeholder = f"$LANG({index})"
         strings = self.languages[language][1] if language is not None else ()
-        if (language is None or index in nested or len(nested) >= MAX_NESTING or budget[0] <= 0
-                or index >= len(strings) or not 0 <= strings[index] * 2 < len(self.table)):
+        listed = index < len(strings) and 0 <= strings[index] * 2 < len(self.table)
+        self.hidden += language is not None and not listed
+        if not listed or index in nested or len(nested) >= MAX_NESTING or budget[0] <= 0:
             self.charge(len(placeholder))
             return placeholder
         return self.decode(strings[index], language, budget, nested + (index,))
@@ -465,7 +881,13 @@ class Script:
 
     def entries(self):
         for index in range(self.entries_count):
-            yield struct.unpack_from("<7i", self.header, self.entries_offset + index * ENTRY_SIZE)
+            entry = struct.unpack_from("<7i", self.header, self.entries_offset + index * ENTRY_SIZE)
+            opcode, first, _, third = entry[:4]
+            self.hidden += (any(entry[1 + field] > self.entries_count for field in TARGETS.get(opcode, ()))
+                            or opcode == SECTION_SET and third < 0 and -third - 1 not in SECTION_FIELDS
+                            or opcode == SET_FLAG and not 0 <= first < EXEC_FLAGS
+                            or opcode in WRITES_VARIABLE and not 0 <= first < VARIABLE_LIMIT)
+            yield entry
 
     def strings(self):
         pos = 1
@@ -507,6 +929,14 @@ def main():
     except (NsisError, OSError, struct.error) as error:
         print(f"nsis-script: {error}", file=sys.stderr)
         return 2
+    unchecked = False
+    size = section_size(data[:first_header(data)])
+    if size in ANSI_SECTIONS:
+        print("nsis-script: the code of this installer is of an ANSI build, only Unicode ones can be read", file=sys.stderr)
+        return 2
+    if script.section_size:
+        unchecked = not size
+        script.unlisted |= size not in (0, script.section_size)
     counts = Counter()
     left = MAX_OUTPUT - STOP_ROOM
     stopped = None
@@ -576,10 +1006,16 @@ def main():
             complete = False
     elif args.strings:
         print("[Strings] isn't printed, since the output is already incomplete")
+    if script.hidden or script.unlisted:
+        print("nsis-script: the installer reaches instructions or texts outside the blocks its header declares, which "
+              "no compiler writes, so the output may hide what it does", file=sys.stderr)
+        return 2
+    if unchecked:
+        print("nsis-script: the code of this installer is packed or isn't the usual one, so where its sections start "
+              "couldn't be checked against it, and it may run something else", file=sys.stderr)
     if not complete:
         print("nsis-script: the output is incomplete, see the line that says where it stops", file=sys.stderr)
-        return 2
-    return 0
+    return 2 if unchecked or not complete else 0
 
 
 def reader_stopped(error):

@@ -18,6 +18,7 @@ import io
 import json
 import lzma
 import os
+import random
 import struct
 import subprocess
 import sys
@@ -28,6 +29,7 @@ import zlib
 
 TOOL = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "bin", "nsis-script")
 MAGIC = b"\xef\xbe\xad\xdeNullsoftInst"
+COMMON_HEADER = 300
 TEMP = "\x03肙"  # $TEMP as NSIS stores it, code 3 and the number 25 split in 7-bit runs
 EXTRACT, DELETE, CREATE_DIR, EXEC, RET, WRITE_REG, DELETE_REG, SLEEP = 20, 21, 11, 41, 1, 51, 50, 7
 EXEC_SHELL = 40
@@ -45,6 +47,13 @@ def table(strings):
     return out, offsets
 
 
+def common_header(blocks, langtable_size=0):
+    """The fields before the first block, with every callback unset."""
+    common = struct.pack("<I", 0) + b"".join(struct.pack("<II", *block) for block in blocks)
+    common = common.ljust(100, b"\0") + struct.pack("<II10i", langtable_size, 0, *[-1] * 10)
+    return common.ljust(COMMON_HEADER, b"\0")
+
+
 def header(entries, ansi=False):
     """entries holds an opcode and up to six parameters, where strings go in the table."""
     strings = [item for entry in entries for item in entry[1:] if isinstance(item, str)]
@@ -55,9 +64,9 @@ def header(entries, ansi=False):
     for entry in entries:
         fields = [entry[0]] + [offsets[item] if isinstance(item, str) else item for item in entry[1:]]
         packed += struct.pack("<7i", *(fields + [0] * (7 - len(fields))))
-    top = 4 + 8 * 8
+    top = COMMON_HEADER
     blocks = [(top, 0), (top, 0), (top, len(entries)), (top + len(packed), 0), (top + len(packed) + len(raw_table), 0), (0, 0), (0, 0), (0, 0)]
-    return struct.pack("<I", 0) + b"".join(struct.pack("<II", *block) for block in blocks) + packed + raw_table
+    return common_header(blocks) + packed + raw_table
 
 
 def lang(index):
@@ -72,7 +81,7 @@ def language_header(entries, tables):
     strings = [item for entry in entries for item in entry[1:] if isinstance(item, str)]
     strings += [text for _, texts in tables for text in texts if isinstance(text, str)]
     raw_table, offsets = table(strings)
-    top = 104
+    top = COMMON_HEADER
     packed = b""
     for entry in entries:
         fields = [entry[0]] + [offsets[item] if isinstance(item, str) else item for item in entry[1:]]
@@ -83,9 +92,7 @@ def language_header(entries, tables):
     strings_at = top + len(packed)
     blocks = [(top, 0), (top, 0), (top, len(entries)), (strings_at, 0), (strings_at + len(raw_table), len(tables)),
               (0, 0), (0, 0), (0, 0)]
-    common = struct.pack("<I", 0) + b"".join(struct.pack("<II", *block) for block in blocks)
-    common += bytes(100 - len(common)) + struct.pack("<I", size)
-    return common + packed + raw_table + languages
+    return common_header(blocks, size) + packed + raw_table + languages
 
 
 def lzma_data(data, dictionary=1 << 20):
@@ -97,6 +104,13 @@ def lzma_data(data, dictionary=1 << 20):
 def deflate_data(data):
     compressor = zlib.compressobj(9, zlib.DEFLATED, -15)
     return compressor.compress(data) + compressor.flush()
+
+
+def stored_deflate(data, first):
+    """Deflate without compression, in blocks as long as they can be after one of a given size."""
+    cuts = [0, *range(first, len(data), 0xFFFF), len(data)]
+    return b"".join(struct.pack("<BHH", end == len(data), end - at, end - at ^ 0xFFFF) + data[at:end]
+                    for at, end in zip(cuts, cuts[1:]))
 
 
 def installer(block, layout):
@@ -135,6 +149,13 @@ BZIP2_START = b"\x31\x00\x06\x1e\xff\xff"
 REG_SZ = 1
 ACTIONS = [(CREATE_DIR, TEMP), (EXTRACT, 0, "keygen.exe"), (EXEC, TEMP + "\\keygen.exe"), (DELETE, TEMP + "\\keygen.exe"),
            (WRITE_REG, -0x7FFFFFFF, "Software\\Run", "Start", "evil.exe", REG_SZ, REG_SZ), (SLEEP, 5), (RET,)]
+
+
+def load_tool():
+    loader = importlib.machinery.SourceFileLoader("nsis_script", TOOL)
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader("nsis_script", loader))
+    loader.exec_module(module)
+    return module
 
 
 class ToolCase(unittest.TestCase):
@@ -204,16 +225,16 @@ class Output(ToolCase):
 
     def test_a_parameter_that_is_a_language_string_shows_its_text(self):
         # makensis stores $(name) as -index - 1, and each language table holds the text of index 0.
-        cases = [([(1033, ["a.exe"]), (1046, ["a.exe"])], "a.exe"),
-                 ([(1033, ["a.exe"]), (1046, ["b.exe"])], "[1033] a.exe | [1046] b.exe"),
-                 ([(1033, ["a.exe"]), (1046, [-5])], "[1033] a.exe | [1046] $LANG(0)"),
-                 # An offset past the string table is no text either.
-                 ([(1033, ["a.exe"]), (1046, [99999])], "[1033] a.exe | [1046] $LANG(0)")]
-        for tables, expected in cases:
+        cases = [([(1033, ["a.exe"]), (1046, ["a.exe"])], "a.exe", 0),
+                 ([(1033, ["a.exe"]), (1046, ["b.exe"])], "[1033] a.exe | [1046] b.exe", 0),
+                 # The installer would read outside the string table.
+                 ([(1033, ["a.exe"]), (1046, [-5])], "[1033] a.exe | [1046] $LANG(0)", 2),
+                 ([(1033, ["a.exe"]), (1046, [99999])], "[1033] a.exe | [1046] $LANG(0)", 2)]
+        for tables, expected, status in cases:
             with self.subTest(expected=expected):
-                block = language_header([(EXEC, -1), (EXEC, -1)], tables)
+                block = language_header([(EXEC, -1), (EXEC, -1), (RET,)], tables)
                 code, out, err = self.run_tool(installer(block, "solid"))
-                self.assertEqual(code, 0, err)
+                self.assertEqual(code, status, err)
                 self.assertEqual(out.split("\n")[:2], [f"Exec\t{expected}"] * 2)
 
     def test_language_strings_inside_others_are_resolved_in_each_language(self):
@@ -230,7 +251,7 @@ class Output(ToolCase):
     def test_language_strings_that_loop_or_grow_stop(self):
         # A string that holds itself keeps the placeholder, and one that doubles at each level is cut.
         tables = [(1033, ["x" + lang(0)] + [lang(k + 2) * 4 for k in range(15)] + ["abcdefgh"])]
-        block = language_header([(EXEC, -1), (EXEC, -2)], tables)
+        block = language_header([(EXEC, -1), (EXEC, -2), (RET,)], tables)
         code, out, err = self.run_tool(installer(block, "solid"))
         self.assertEqual(code, 0, err)
         lines = out.split("\n")
@@ -239,7 +260,7 @@ class Output(ToolCase):
         self.assertLess(len(lines[1]), 8300)
         # Strings that expand to nothing at every level are bounded by the count of expansions.
         tables = [(1033, [lang(k + 1) * 4 for k in range(15)] + [""])]
-        code, out, err = self.run_tool(installer(language_header([(EXEC, -1)], tables), "solid"))
+        code, out, err = self.run_tool(installer(language_header([(EXEC, -1), (RET,)], tables), "solid"))
         self.assertEqual(code, 0, err)
         self.assertEqual(out.split("\n")[0], "Exec\t[language strings cut at 8192 characters]")
 
@@ -317,9 +338,10 @@ class Output(ToolCase):
 
     def test_a_deflate_stream_that_starts_like_bzip2_is_read(self):
         # A stored deflate block whose first byte also has the padding bits set reads as 0x31.
-        plain = struct.pack("<I", len(header(ACTIONS))) + header(ACTIONS)
+        block = header(ACTIONS + [(DELETE, "a" * 64), (RET,)])
+        plain = struct.pack("<I", len(block)) + block
         body = b"\x31" + struct.pack("<HH", len(plain), len(plain) ^ 0xFFFF) + plain
-        code, out, err = self.run_tool(framed(body, len(header(ACTIONS))))
+        code, out, err = self.run_tool(framed(body, len(block)))
         self.assertEqual(code, 0, err)
         self.assertIn("Exec\t$TEMP\\keygen.exe", out)
 
@@ -479,6 +501,236 @@ class Failures(ToolCase):
         self.assertEqual(code, 2)
         self.assertIn("makes no sense", err)
 
+    def test_code_that_the_header_does_not_count_is_refused(self):
+        cases = {"callback": (108, 7), "jump": (300 + 4, 9), "text": (300 + 28 * 2 + 4, 4000), "page": (4, 236)}
+        entries = [(5, 1), (SLEEP, 5), (DELETE, "a.txt"), (RET,)]
+        for name, (offset, value) in cases.items():
+            with self.subTest(case=name):
+                block = bytearray(header(entries))
+                self.assertEqual(self.run_tool(installer(bytes(block), "stored"))[0], 0)
+                struct.pack_into("<i", block, offset, value)
+                code, _, err = self.run_tool(installer(bytes(block), "stored"))
+                self.assertEqual(code, 2)
+                self.assertIn("outside the blocks its header declares", err)
+
+    def test_the_size_of_a_section_comes_from_the_code_of_the_installer(self):
+        # Two sections of 1064 bytes in the header, where the installer reads one of 2128.
+        size, count = 1064, 2
+        block = bytearray(header(ACTIONS))
+        for index, (offset, number) in enumerate(struct.iter_unpack("<II", bytes(block[4:4 + 8 * 5]))):
+            if index > 1:
+                struct.pack_into("<II", block, 4 + 8 * index, offset + size * count, number)
+        struct.pack_into("<I", block, 4 + 8 + 4, count)
+        block[COMMON_HEADER:COMMON_HEADER] = bytes(size * count)
+        body = struct.pack("<I", len(block)) + block
+        for multiplier, expected in ((size, 0), (2 * size, 2)):
+            with self.subTest(multiplier=multiplier):
+                stub = (b"MZ" + bytes(62) + b"\x69\xc0" + struct.pack("<I", multiplier)).ljust(512, b"\0")
+                code, _, err = self.run_tool(framed(body, len(block), stub))
+                self.assertEqual(code, expected, err)
+                self.assertNotIn("is packed", err)
+        # Without that number in the code the script still prints, and the status says that it wasn't checked.
+        code, out, err = self.run_tool(framed(body, len(block)))
+        self.assertEqual(code, 2)
+        self.assertIn("[Instructions]", out)
+        self.assertIn("the code of this installer is packed", err)
+
+    def test_a_size_in_the_data_of_the_installer_is_not_its_code(self):
+        # An icon with the bytes of imul eax, eax, 4096, next to code that multiplies by 1064.
+        size = 1064
+        block = bytearray(header(ACTIONS))
+        for index, (offset, number) in enumerate(struct.iter_unpack("<II", bytes(block[4:4 + 8 * 5]))):
+            if index > 1:
+                struct.pack_into("<II", block, 4 + 8 * index, offset + size, number)
+        struct.pack_into("<I", block, 4 + 8 + 4, 1)
+        block[COMMON_HEADER:COMMON_HEADER] = bytes(size)
+        section = "<8s6IHHI"
+        stub = b"MZ".ljust(0x3C, b"\0") + struct.pack("<I", 64) + b"PE\0\0" + struct.pack("<HH12xHH", 0x14C, 2, 0, 0)
+        stub += struct.pack(section, b".text", 512, 0, 512, 512, 0, 0, 0, 0, 0x60000020)
+        stub += struct.pack(section, b".rsrc", 512, 0, 512, 1024, 0, 0, 0, 0, 0x40000040)
+        code_part, data_part = (b"\x69\xc0" + struct.pack("<I", number) for number in (size, 4096))
+        stub = stub.ljust(512, b"\0") + code_part.ljust(512, b"\0") + data_part.ljust(512, b"\0")
+        code, _, err = self.run_tool(framed(struct.pack("<I", len(block)) + block, len(block), stub))
+        self.assertEqual((code, err), (0, ""))
+
+    def test_code_that_goes_past_the_last_instruction_is_refused(self):
+        # What follows the header in memory runs too, so it is refused with nothing of note in the header itself.
+        hidden = struct.pack("<7i", EXEC, 1, 0, 0, 0, 0, 0)
+        for last, expected in (((DELETE, "a.txt"), 2), ((RET,), 0)):
+            for rest in (hidden, b""):
+                with self.subTest(last=last[0], hidden=bool(rest)):
+                    block = bytearray(header([(SLEEP, 5), last]))
+                    struct.pack_into("<i", block, 108, 0)  # .onInit
+                    block += bytes(-(len(block) - COMMON_HEADER) % 28) + rest
+                    self.assertEqual(self.run_tool(installer(bytes(block), "stored"))[0], expected)
+
+    def test_instructions_that_change_the_installer_are_refused(self):
+        # SectionSet of the address of the code, SetFlag past the flags, StrCpy to no variable.
+        for entry in ((63, 1, 1, -4), (13, 14, 1), (25, -9, 1)):
+            with self.subTest(opcode=entry[0]):
+                self.assertEqual(self.run_tool(installer(header([entry, (RET,)]), "stored"))[0], 2)
+        self.assertEqual(self.run_tool(installer(header([(63, 1, 1, -3), (13, 13, 1), (25, 40, 1), (RET,)]), "stored"))[0], 0)
+
+    def test_language_tables_that_do_not_fit_are_refused(self):
+        block = bytearray(language_header([(EXEC, -1), (RET,)], [(1033, ["a.exe"])]))
+        struct.pack_into("<I", block, 100, 9)
+        self.assertEqual(self.run_tool(installer(bytes(block), "stored"))[0], 2)
+
+    def test_a_text_that_goes_on_past_the_table_is_refused(self):
+        block = header([(DELETE, "a.txt"), (RET,)])
+        self.assertEqual(self.run_tool(installer(block, "stored"))[0], 0)
+        cut = bytearray(block[:-2])
+        struct.pack_into("<I", cut, 4 + 8 * 4, len(cut))
+        self.assertEqual(self.run_tool(installer(bytes(cut), "stored"))[0], 2)
+
+    def test_a_header_that_reads_in_two_ways_is_refused(self):
+        # The first bytes of this solid deflate stream, 00 ff 30 00, are also the size of a stored header. That one starts
+        # five bytes before the real one, so its block table has other numbers of the real one times 256, and its
+        # instruction and its text are where the real one has nothing. The stream has no compressed block and nothing after
+        # it, or the installer that reads it would refuse it.
+        size = 0x30FF00
+        text, offsets = table(["decoy.txt"])
+        real = bytearray(header([(EXEC, "real.exe"), (RET,)]).ljust(size, b"\0"))
+        struct.pack_into("<I", real, 32, 3)
+        struct.pack_into("<I", real, 40, 1)  # a language, without which the installer never gets to .onInit
+        struct.pack_into("<i", real, 108, 0)  # .onInit
+        real[163:191] = struct.pack("<7i", DELETE, offsets["decoy.txt"], *[0] * 5)
+        real[507:507 + len(text)] = text
+        for length in (size, size + 1):
+            with self.subTest(length=length):
+                plain = struct.pack("<I", length) + real + bytes(8)
+                code, out, err = self.run_tool(framed(stored_deflate(plain, 0x30FF), size))
+                self.assertEqual((code, out), (2, ""))
+                self.assertIn("more than one way", err)
+
+    def test_a_second_reading_counts_whatever_its_first_instruction_is(self):
+        # The solid reading of the test above, longer than the first header says, starts here with a number that is no
+        # opcode, which the installer skips.
+        size = 0x30FF00
+        text, offsets = table(["decoy.txt"])
+        real = bytearray(header([(0,), (EXEC, "real.exe"), (RET,)]).ljust(size, b"\0"))
+        struct.pack_into("<I", real, 32, 4)
+        struct.pack_into("<I", real, 40, 1)
+        struct.pack_into("<i", real, 108, 0)  # .onInit
+        real[163:191] = struct.pack("<7i", DELETE, offsets["decoy.txt"], *[0] * 5)
+        real[763:763 + len(text)] = text
+        plain = struct.pack("<I", size + 1) + real + bytes(8)
+        code, out, err = self.run_tool(framed(stored_deflate(plain, 0x30FF), size))
+        self.assertEqual((code, out), (2, ""))
+        self.assertIn("more than one way", err)
+
+    def test_a_reading_that_only_the_installer_accepts_counts(self):
+        # A solid deflate stream of stored blocks that, from its fifth byte on, is also the stream of a compressed header. The
+        # size of the header is the length of the first block of that one and half of its check, which is wrong. The installer
+        # doesn't look at it, and zlib refuses it. Both headers are the same up to the texts, where the blocks that follow
+        # move the text of the second one 40 bytes back.
+        start = COMMON_HEADER + 2 * 28 + 2
+        size, text = 0x10000 + start, start + 40
+        shown = bytearray(size)
+        shown[:COMMON_HEADER] = common_header([(COMMON_HEADER, 0), (COMMON_HEADER, 0), (COMMON_HEADER, 2), (start - 2, 0),
+                                               (size - 14, 1), (size, 0), (0, 0), (0, 0)])
+        struct.pack_into("<I", shown, 100, 14)  # the size of a language table
+        struct.pack_into("<i", shown, 108, 0)  # .onInit
+        struct.pack_into("<7i", shown, COMMON_HEADER, EXEC, (text - start) // 2 + 1, *[0] * 5)
+        struct.pack_into("<i", shown, COMMON_HEADER + 28, RET)
+        shown[start:text] = struct.pack("<BHH", 0, 0, 0) * 7 + struct.pack("<BHH", 0, 64, 0)
+        for at, name in ((text, "decoy.exe"), (text + 40, "real.exe")):
+            shown[at:at + 2 * len(name)] = name.encode("utf-16-le")
+        struct.pack_into("<BHH", shown, text + 64, 1, size - start - 64, 0)
+        body = stored_deflate(struct.pack("<I", size) + shown + bytes(1 << 16), 0x077F)
+        code, out, err = self.run_tool(framed(body, size))
+        self.assertEqual((code, out), (2, ""))
+        self.assertIn("more than one way", err)
+
+    def test_the_decoders_of_the_installer_agree_with_the_libraries(self):
+        tool = load_tool()
+        data = random.Random(1).randbytes(300) + b"some text that repeats, " * 200 + bytes(1000)
+        for level, strategy in ((1, zlib.Z_DEFAULT_STRATEGY), (9, zlib.Z_DEFAULT_STRATEGY), (9, zlib.Z_FIXED), (9, zlib.Z_HUFFMAN_ONLY)):
+            with self.subTest(level=level, strategy=strategy):
+                stream = zlib.compressobj(level, zlib.DEFLATED, -15, 9, strategy)
+                self.assertEqual(tool.inflate_start(stream.compress(data) + stream.flush(), len(data)), data)
+        for lc, lp, pb in ((3, 0, 2), (0, 4, 4), (4, 0, 0), (1, 2, 3), (2, 2, 2)):
+            with self.subTest(lc=lc, lp=lp, pb=pb):
+                filters = [{"id": lzma.FILTER_LZMA1, "lc": lc, "lp": lp, "pb": pb, "dict_size": 1 << 16}]
+                stream = bytes([(pb * 5 + lp) * 9 + lc]) + struct.pack("<I", 1 << 16)
+                stream += lzma.compress(data, format=lzma.FORMAT_RAW, filters=filters)
+                self.assertEqual(tool.lzma_start(stream, len(data)), data)
+
+    def test_the_decoders_of_the_installer_take_what_the_libraries_refuse(self):
+        # What the decoders of the exehead of NSIS 3.13 give for each of these.
+        tool = load_tool()
+        letters = bytes(range(64, 104))
+        eight_literal_bits = bytes.fromhex("0800001000552010c70d00d40dc74074dd41e91ff94ef117b59d08dc5de832fec38d88b5be8316af63ed05f2cd")
+        self.assertEqual(tool.lzma_start(eight_literal_bits, 32), letters[:32])
+        self.assertIsNone(tool.lzma_start(eight_literal_bits, 1000))
+        # The stream copies 40 bytes from 40 back, with a dictionary of 32.
+        wrapped = bytes.fromhex("5d20000000002010445259f26834777bcda38922b46344d5f063518b2a837a4d6136b206da96693d143d04b9f288580d4399875e98"
+                                "b5bbada3bcdae15edc79937c7d98aeeb2daffffe071800")
+        self.assertEqual(tool.lzma_start(wrapped, 64), letters + letters[32:] * 3)
+        # Five bits of position, one more than the table has room for, so the odds of some decisions are shared.
+        shared = bytes.fromhex("e10010000000201053ec1df58fe5099aad868da918edf080b74490967ec355ff900000")
+        self.assertEqual(tool.lzma_start(shared, 62), letters[:20] + letters[:12] + bytes(30))
+        # A stored block with a wrong check, then one of fixed codes with a length of 3 at a distance of 4 and its end.
+        far = b"\0\x01\0\0\0A" + int(("1" "10" "0000001" "00011" "0000000")[::-1], 2).to_bytes(3, "little")
+        self.assertEqual(tool.inflate_start(far, 4), b"A\0\0\0")
+        for data in (b"", b"\7", b"\0\1\0\0\0"):
+            self.assertIsNone(tool.inflate_start(data, 4))
+
+    def test_a_header_that_is_not_whole_is_refused(self):
+        # The bytes that miss are past every block, so only the size tells.
+        block = header([(DELETE, "a.txt"), (RET,)]) + bytes(8)
+        for missing in (0, 1, 4):
+            cut = block[:len(block) - missing]
+            packed = lzma_data(cut)
+            bodies = {"solid": lzma_data(struct.pack("<I", len(block)) + cut),
+                      "lzma": struct.pack("<I", 0x80000000 | len(packed)) + packed}
+            for layout, body in bodies.items():
+                with self.subTest(missing=missing, layout=layout):
+                    self.assertEqual(self.run_tool(framed(body, len(block)))[0], 2 if missing else 0)
+
+    def test_a_dictionary_smaller_than_the_header_is_refused(self):
+        # The installer wraps a distance longer than the dictionary, so it reads something else than liblzma does.
+        block = header([(DELETE, "a.txt"), (DELETE, "b" * 4000), (RET,)])
+        for dictionary, expected in ((4096, 2), (1 << 20, 0)):
+            with self.subTest(dictionary=dictionary):
+                body = lzma_data(struct.pack("<I", len(block)) + block, dictionary)
+                self.assertEqual(self.run_tool(framed(body, len(block)))[0], expected)
+
+    def test_a_table_of_literals_that_the_installer_makes_too_small_is_refused(self):
+        block = header([(DELETE, "a.txt"), (RET,)])
+        for lp, pb, expected in ((2, 1, 2), (1, 0, 2), (1, 1, 0), (0, 2, 0)):
+            with self.subTest(lp=lp, pb=pb):
+                filters = [{"id": lzma.FILTER_LZMA1, "lc": 1, "lp": lp, "pb": pb, "dict_size": 1 << 16}]
+                packed = bytes([(pb * 5 + lp) * 9 + 1]) + struct.pack("<I", 1 << 16)
+                packed += lzma.compress(block, format=lzma.FORMAT_RAW, filters=filters)
+                code, out, _ = self.run_tool(framed(struct.pack("<I", 0x80000000 | len(packed)) + packed, len(block)))
+                self.assertEqual((code, bool(out)), (expected, not expected))
+
+    def test_a_header_at_the_start_of_the_file_is_not_the_installer(self):
+        block = header([(DELETE, "a.txt"), (RET,)])
+        code, _, err = self.run_tool(framed(struct.pack("<I", len(block)) + block, len(block), b""))
+        self.assertEqual(code, 2)
+        self.assertIn("no NSIS header", err)
+
+    def test_an_ansi_installer_with_the_texts_of_a_unicode_one_is_refused(self):
+        block = header([(DELETE, "a.txt"), (RET,)])
+        for size, expected in ((24 + 1024, 2), (24 + 8192, 2), (24 + 2048, 0), (24 + 16384, 0)):
+            with self.subTest(size=size):
+                stub = (b"MZ" + bytes(62) + b"\x69\xc0" + struct.pack("<I", size)).ljust(512, b"\0")
+                code, out, err = self.run_tool(framed(struct.pack("<I", len(block)) + block, len(block), stub))
+                self.assertEqual(code, expected, err)
+                self.assertEqual("ANSI" in err, bool(expected))
+
+    def test_a_bzip2_table_of_any_length_is_recognized(self):
+        # One byte in use, two tables and one selector, then code lengths that go up and down before they settle.
+        start = "0" * 24 + "1" + "0" * 15 + "1" + "0" * 15 + "010" + "0" * 14 + "1" + "0" + "01010"
+        tool = load_tool()
+        for turns in (0, 100, 60000):
+            with self.subTest(turns=turns):
+                bits = f"{0x31:08b}" + start + "1011" * turns + "0" * 400
+                bits += "0" * (-len(bits) % 8)
+                self.assertTrue(tool.bzip2_block(int(bits, 2).to_bytes(len(bits) // 8, "big")))
+
     def test_entries_past_the_end_are_refused(self):
         block = bytearray(header(ACTIONS))
         struct.pack_into("<I", block, 4 + 2 * 8 + 4, 1 << 24)
@@ -568,7 +820,9 @@ class OfficialBuilds(ToolCase):
         with open(os.path.join(FIXTURES, entry["file"]), "rb") as source:
             data = lzma.decompress(source.read())
         self.assertEqual(hashlib.sha256(data).hexdigest(), entry["trimmed"]["sha256"])
-        return data
+        # The trimmed copy has zeros where the code of the installer was, and the tool takes the size of a section from
+        # there, imul eax, eax, 2072 in these builds.
+        return data[:64] + b"\x69\xc0" + struct.pack("<I", 2072) + data[70:]
 
     def readable(self):
         return {name: entry for name, entry in official_fixtures().items()
@@ -617,6 +871,13 @@ class OfficialBuilds(ToolCase):
         self.assertEqual(code, 2)
         # The trimmed copy keeps the zeros of the stub before its header.
         self.assertIn(f"the only NSIS header, at {440 + decoy.find(MAGIC) - 4:#x}, isn't at a multiple of 512", err)
+
+    def test_flags_of_another_build_are_named(self):
+        data = bytearray(installer(header([(DELETE, "a"), (RET,)]), "solid"))
+        struct.pack_into("<I", data, data.find(MAGIC) - 4, 0x20)
+        code, _, err = self.run_tool(bytes(data))
+        self.assertEqual(code, 2)
+        self.assertIn("has flags this doesn't know, 0x20", err)
 
     def test_unsupported_formats_are_refused_by_name(self):
         for name, entry in official_fixtures().items():
