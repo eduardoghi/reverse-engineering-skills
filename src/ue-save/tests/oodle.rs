@@ -96,7 +96,8 @@ fn refuses_what_the_library_gets_wrong() {
 fn refuses_what_is_not_the_library() {
     let folder = Folder::new();
     save_in(&folder, b'=');
-    let without = folder.path("without");
+    // Windows adds the extension to a name without one.
+    let without = folder.path("without.dll");
     compile(&without, &["--cfg", "no_function"]);
     // The same library for another processor, by the field of the header that names it.
     let mut other = fs::read(&without).unwrap();
@@ -107,7 +108,7 @@ fn refuses_what_is_not_the_library() {
     };
     other[machine] ^= 0x55;
     #[cfg(target_os = "linux")]
-    let needs = folder.path("needs");
+    let needs = folder.path("needs.dll");
     #[cfg(target_os = "linux")]
     compile(&needs, &["--cfg", "needs_another", "-Crelro-level=partial"]);
     for (library, message) in [
@@ -115,14 +116,14 @@ fn refuses_what_is_not_the_library() {
         #[cfg(target_os = "linux")]
         (needs, "undefined symbol: not_in_any_library"),
         (
-            folder.write("other", &other),
+            folder.write("other.dll", &other),
             "can't load the Oodle library",
         ),
         (
-            folder.write("text", b"none"),
+            folder.write("text.dll", b"none"),
             "can't load the Oodle library",
         ),
-        (folder.path("missing"), "can't load the Oodle library"),
+        (folder.path("missing.dll"), "can't load the Oodle library"),
     ] {
         let (code, out, err) = read(&folder, &library);
         assert_eq!((code, out.as_str(), err.lines().count()), (1, "", 1));
