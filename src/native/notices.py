@@ -79,10 +79,12 @@ def sections(tool, packages):
 
 
 def render(tool, packages):
+    systems = [system.capitalize() for system in ("linux", "windows") if system in tool.systems]
+    noun, verb = ("executables", "include") if len(systems) > 1 else ("executable", "includes")
     out = [f"Third-party notices of {tool.name}\n\n"
-           f"The Linux and Windows executables of {tool.name} include what is below. src/native/notices.py\n"
+           f"The {' and '.join(systems)} {noun} of {tool.name} {verb} what is below. src/native/notices.py\n"
            "writes this file. The notices of the Rust standard library and of the C runtime linked into\n"
-           "the executables are not in it.\n"]
+           f"the {noun} are not in it.\n"]
     seen = {}
     for title, texts in sections(tool, packages):
         out.append(f"{RULE}{title}\n")

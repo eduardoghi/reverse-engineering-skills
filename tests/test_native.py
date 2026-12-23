@@ -375,9 +375,9 @@ class SuiteTests(TreeTests):
 
 
 class NoticeTests(TreeTests):
-    def render(self, *crates, settings=""):
+    def render(self, *crates, settings="", systems='["linux", "windows"]'):
         """The notices of a tool with these crates, each a name, a license and the texts of its files."""
-        self.manifest(f"[package.metadata.native.notices]\n{settings}")
+        self.manifest(f"systems = {systems}\n[package.metadata.native.notices]\n{settings}")
         notices, packages = load("notices"), []
         for name, license, files in crates:
             for path, text in files.items():
@@ -407,6 +407,10 @@ class NoticeTests(TreeTests):
                 self.assertIn("mit terms", text)
                 self.assertIn("credits", text)
         self.assertIn("apache terms", self.render(("b", "Apache-2.0 OR MIT", {"LICENSE-APACHE": "apache terms\n"})))
+
+    def test_the_text_names_only_the_systems_of_the_tool(self):
+        self.assertIn("\nThe Linux and Windows executables of ue-thing include what is below.", self.render())
+        self.assertIn("\nThe Linux executable of ue-thing includes what is below.", self.render(systems='["linux"]'))
 
     def test_a_text_that_was_already_given_is_named(self):
         text = self.render(("a", "MIT", {"LICENSE": "same terms\n"}), ("b", "MIT", {"COPYING": "same\nterms\n"}))

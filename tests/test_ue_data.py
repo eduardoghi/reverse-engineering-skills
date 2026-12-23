@@ -273,6 +273,71 @@ class SaveTest(Files):
                 self.assertIn("  Health\tFloatProperty\t4 bytes\t0.5", out)
                 self.assertNotIn("unreadable", out)
 
+    def test_bytes_left_in_a_struct_are_counted(self):
+        # One item is missing from the count of the array, and the struct has bytes after its None.
+        for save in (self.OLD, self.NEW):
+            good = save.build()
+            array = good.replace(struct.pack("<i", 2) + fstring("Key" if save is self.OLD else "Records"),
+                                 struct.pack("<i", 1) + fstring("Key" if save is self.OLD else "Records"), 1)
+            tail = fstring("None") + b"abc"
+            struct_ = save.head() + save.struct_tag("Player", "PlayerData", tail) + fstring("None") + struct.pack("<i", 0)
+            with self.subTest(package=save.package):
+                out = self.ok("ue-save", "props", self.write("items.sav", array), "--depth", "1")
+                self.assertRegex(out, r"\n  \([0-9]+ bytes after the fields aren't read\)\n")
+                out = self.ok("ue-save", "props", self.write("struct.sav", struct_), "--depth", "1")
+                self.assertIn("\n  (3 bytes after the fields aren't read)\n", out)
+                self.assertNotIn("aren't read", self.ok("ue-save", "props", self.write("good.sav", good), "--depth", "2"))
+
+    def test_an_empty_soft_path_has_no_bytes_to_report(self):
+        for name, body in (("one name", fstring("None") + bytes(4)), ("two names", fstring("None") * 2 + bytes(4))):
+            data = (self.NEW.head() + self.NEW.struct_tag("Icon", "SoftObjectPath", body) + fstring("None")
+                    + struct.pack("<i", 0))
+            with self.subTest(name):
+                self.assertNotIn("aren't read", self.ok("ue-save", "props", self.write("soft.sav", data), "--depth", "1"))
+        # The same bytes in another struct are fields that weren't read.
+        data = (self.NEW.head() + self.NEW.struct_tag("Icon", "PlayerData", fstring("None") + bytes(4))
+                + fstring("None") + struct.pack("<i", 0))
+        self.assertIn("(4 bytes after the fields aren't read)",
+                      self.ok("ue-save", "props", self.write("other.sav", data), "--depth", "1"))
+
+    def test_a_compressed_save_cut_in_a_chunk_header_is_an_error(self):
+        whole = chunked(self.OLD.build())
+        tag = struct.pack("<Q", 0x9E2A83C1)
+        for name, tail in (("tag.sav", tag[:5]), ("header.sav", tag + bytes(10))):
+            with self.subTest(name):
+                self.assertIn("is cut short", self.malformed(name, whole + tail))
+        code, _, err = run("ue-save", "props", self.write("tail.sav", whole + b"tail"))
+        self.assertEqual(code, 0, err)
+        self.assertIn("4 bytes after the last compressed chunk aren't read", err)
+
+    def test_an_oodle_library_in_the_current_folder_has_to_be_asked_for(self):
+        import _ctypes
+
+        data = bytearray(chunked(self.OLD.build(), block=1 << 20))
+        data[data.find(b"\x78", 4 + 48)] = 0x8C
+        save = self.write("oodle.sav", bytes(data))
+        # A library that isn't Oodle.
+        with open(_ctypes.__file__, "rb") as source:
+            self.write("other.bin", source.read())
+        path = os.path.join(os.curdir, "other.bin")
+        for given, message in (("other.bin", f"runs its code. If you trust it, write {path}"), (path, f"{path} isn't an Oodle library")):
+            with self.subTest(given):
+                result = subprocess.run([sys.executable, os.path.join(BIN, "ue-save"), "props", save, "--oodle", given],
+                                        cwd=self.tmp.name, capture_output=True, text=True, timeout=60)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertNotIn("Traceback", result.stderr)
+                self.assertIn(message, result.stderr)
+
+    def test_structs_nested_past_the_recursion_limit_are_an_error(self):
+        body = fstring("None")
+        for _ in range(2000):
+            body = self.OLD.struct_tag("S", "Data", body) + fstring("None")
+        data = self.OLD.head() + body + struct.pack("<i", 0)
+        code, _, err = run("ue-save", "props", self.write("deep.sav", data), "--depth", "100000")
+        self.assertEqual(code, 1, err)
+        self.assertNotIn("Traceback", err)
+        self.assertIn("nested too deep", err)
+
     def test_compressed_save(self):
         data = self.OLD.build()
         path = self.write("c.sav", chunked(data))
