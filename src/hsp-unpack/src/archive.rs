@@ -7,9 +7,10 @@ use memchr::memmem;
 use crate::bytes::u32_at;
 use crate::common::escape;
 use crate::error::Result;
-use crate::scramble::{self, SCRIPT_ID};
+use crate::runtime;
+use crate::scramble::{self, Key, SCRIPT_ID, runtime_keys};
 use crate::source::Source;
-use crate::{runtime, text};
+use crate::text::{NameEncoding, choose_name_encoding};
 
 const ARCHIVE_ID: &[u8] = b"DPMX";
 /// The archive of HSP 3.7.
@@ -38,6 +39,8 @@ pub struct Entry {
     pub encrypted: bool,
     pub offset: u64,
     pub size: u64,
+    /// What the runtime decodes the file with, when its options tell.
+    pub keys: Option<[Key; 2]>,
 }
 
 /// The archives of a file.
@@ -134,46 +137,66 @@ fn leads_to_script(source: &mut Source, data: u64, entry: u64) -> Result<bool, S
     Ok(entry.len() as u64 == ENTRY_SIZE && scramble::starts_script(&stored))
 }
 
-/// The files of the archive that the runtime opens, or of the one at `chosen`.
-pub fn read_entries(source: &mut Source, chosen: Option<u64>) -> Result<Vec<Entry>> {
-    let pos = match chosen {
+/// The files of the archive that the runtime opens, or of the one at `chosen`, and a warning when
+/// their names don't settle the encoding, which `asked` gives.
+pub fn read_entries(
+    source: &mut Source,
+    chosen: Option<u64>,
+    asked: Option<NameEncoding>,
+) -> Result<(Vec<Entry>, Option<String>)> {
+    let (pos, key) = match chosen {
         Some(pos) if source.read(pos, 4)? != ARCHIVE_ID => {
             return Err(format!("there is no DPMX archive at {pos:#x}").into());
         }
-        Some(pos) => pos,
+        Some(pos) => (pos, runtime::key(source, pos)?),
         None => only_archive(source)?,
     };
     let header = source.read(pos, HEADER_SIZE)?;
-    let [data, count] = [4, 8].map(|at| u64::from(u32_at(&header, at)));
+    let [data, count, names] = [4, 8, 12].map(|at| u64::from(u32_at(&header, at)));
     if pos + HEADER_SIZE + count * ENTRY_SIZE > source.len() {
         return Err("the table of the archive runs past the end of the file".into());
     }
     if count > MAX_ENTRIES {
         return Err(format!("the archive has {count} files, more than {MAX_ENTRIES}").into());
     }
+    // What follows the header, the table and the long names counts for the key, wherever the header
+    // says that the data is. Only the low byte of the size does.
+    let before = pos + HEADER_SIZE + count * ENTRY_SIZE + names;
+    let data_size = source.len().wrapping_sub(before) as u8;
     let table = source.read(pos + HEADER_SIZE, count * ENTRY_SIZE)?;
+    let table = table.as_chunks::<{ ENTRY_SIZE as usize }>().0;
+    let (encoding, warning) = match asked {
+        Some(encoding) => (encoding, None),
+        None => choose_name_encoding(table.iter().map(stored_name)),
+    };
     let mut entries = Vec::new();
-    for raw in table.as_chunks::<{ ENTRY_SIZE as usize }>().0 {
-        let name = raw.first_chunk::<NAME_SIZE>().unwrap_or(&[0; NAME_SIZE]);
-        // The tool that packs a program takes the names from a Japanese Windows.
-        let name = text::cp932(name.split(|byte| *byte == 0).next().unwrap_or_default());
-        let [encrypted, offset, size] = [20, 24, 28].map(|at| u64::from(u32_at(raw, at)));
+    for raw in table {
+        let name = encoding.decode(stored_name(raw));
+        let flag = u32_at(raw, 20);
+        let [offset, size] = [24, 28].map(|at| u64::from(u32_at(raw, at)));
         let offset = pos + data + offset;
         if offset + size > source.len() {
             return Err(format!("{} runs past the end of the file", escape(&name)).into());
         }
         entries.push(Entry {
             name,
-            encrypted: encrypted != 0,
+            encrypted: flag != 0,
             offset,
             size,
+            keys: key.map(|key| runtime_keys(key, data_size, flag)),
         });
     }
-    Ok(entries)
+    Ok((entries, warning))
 }
 
-/// The only archive that the runtime can start, or the first one when nothing in the file runs.
-fn only_archive(source: &mut Source) -> Result<u64, String> {
+fn stored_name(entry: &[u8; ENTRY_SIZE as usize]) -> &[u8] {
+    let name = entry.first_chunk::<NAME_SIZE>().unwrap_or(&[0; NAME_SIZE]);
+    name.split(|byte| *byte == 0).next().unwrap_or_default()
+}
+
+/// The only archive that the runtime can start, with the key in its options, or the first one when
+/// nothing in the file runs.
+fn only_archive(source: &mut Source) -> Result<(u64, Option<u32>), String> {
     let found = find_archives(source)?;
     if found.count > 1 {
         let listed: Vec<_> = found
@@ -194,14 +217,15 @@ fn only_archive(source: &mut Source) -> Result<u64, String> {
     }
     match found.startable.front() {
         Some(&(pos, false)) => {
-            if source.read(0, 2)? == b"MZ" {
-                runtime::check(source, pos)?;
-            }
-            Ok(pos)
+            let is_program = source.read(0, 2)? == b"MZ";
+            let key = is_program
+                .then(|| runtime::check(source, pos))
+                .transpose()?;
+            Ok((pos, key))
         }
         Some((_, true)) => Err(PACK2_REFUSED.to_owned()),
         // Without start.ax nothing here runs, but the files can still be listed.
-        None => found.plain.ok_or_else(|| {
+        None => found.plain.map(|pos| (pos, None)).ok_or_else(|| {
             let missing = "no DPMX archive found, this isn't an HSP executable";
             if found.pack2 { PACK2_REFUSED } else { missing }.to_owned()
         }),
@@ -210,22 +234,23 @@ fn only_archive(source: &mut Source) -> Result<u64, String> {
 
 /// The decoded script of a standalone AX or of the archive that the runtime opens.
 pub fn read_script(source: &mut Source, chosen: Option<u64>) -> Result<Vec<u8>> {
-    let (offset, size) = if source.read(0, 4)? == SCRIPT_ID {
-        (0, source.len())
+    let (offset, size, keys) = if source.read(0, 4)? == SCRIPT_ID {
+        (0, source.len(), None)
     } else {
         // dpmchk looks for the exact stored name after lowercasing the requested path.
-        let entry = read_entries(source, chosen)?
+        let (entries, _) = read_entries(source, chosen, None)?;
+        let entry = entries
             .into_iter()
             .find(|entry| entry.name == "start.ax")
             .ok_or("the archive holds no compiled script named start.ax")?;
-        (entry.offset, entry.size)
+        (entry.offset, entry.size, entry.keys)
     };
     if size > MAX_SCRIPT {
         let message = format!("a script of {size} bytes is over the limit of {MAX_SCRIPT}");
         return Err(message.into());
     }
     let mut data = source.read(offset, size)?;
-    scramble::decode(&mut data)?;
+    scramble::decode(&mut data, keys)?;
     Ok(data)
 }
 
@@ -332,7 +357,7 @@ mod tests {
         let mut data = archive(&[]);
         data[8..12].copy_from_slice(&(MAX_ENTRIES as u32 + 1).to_le_bytes());
         data.resize(48 + 32 * MAX_ENTRIES as usize, 0);
-        let refused = read_entries(&mut Source::from_bytes(data), Some(0));
+        let refused = read_entries(&mut Source::from_bytes(data), Some(0), None);
         assert!(matches!(refused, Err(Failure::File(message)) if message.contains("1048577")));
     }
 }
