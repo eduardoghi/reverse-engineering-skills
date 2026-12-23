@@ -11,7 +11,6 @@ use crate::tokens::{
 };
 
 /// A problem confined to one instruction, which the listing marks and continues past.
-#[derive(Debug, PartialEq)]
 pub struct Problem {
     /// With `{}` where the offset in CS goes.
     text: &'static str,
