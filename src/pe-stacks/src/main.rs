@@ -18,7 +18,7 @@ use std::process::ExitCode;
 use cli::{Args, Parsed};
 use common::{complain, escape_os, output_failed, read_file, usage_error};
 use perfdata::{Recording, Summary};
-use report::{Options, Report, UNFINISHED};
+use report::{Report, UNFINISHED};
 
 const TOOL: &str = env!("CARGO_PKG_NAME");
 const FAILED: u8 = 1;
@@ -63,15 +63,7 @@ fn run(args: &Args) -> Result<ExitCode, String> {
             "no 32-bit PE image with code. Read the maps while the program is running. The stacks of a 64-bit program can't be read".to_string(),
         ));
     }
-    let options = Options {
-        from: args.from,
-        to: args.to,
-        depth: args.depth,
-        module: args.module.as_ref().map(|m| escape_os(m) + "!"),
-        top: args.top,
-        all: args.all,
-    };
-    let mut report = Report::new(&images, options);
+    let mut report = Report::new(&images, args);
     report.unread = unread;
     let name = escape_os(args.perf_data.as_os_str());
     read_recording(&args.perf_data, &mut report).map_err(|reason| format!("{name}: {reason}"))?;

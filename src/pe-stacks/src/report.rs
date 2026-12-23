@@ -6,6 +6,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{self, Write};
 use std::rc::Rc;
 
+use crate::cli::Args;
+use crate::common::escape_os;
 use crate::pe::Image;
 use crate::perfdata::Sample;
 
@@ -81,23 +83,14 @@ impl Texts {
     }
 }
 
-pub struct Options {
-    /// Seconds of the clock of perf.
-    pub from: f64,
-    pub to: f64,
-    pub depth: usize,
-    /// The start of the frames of an image, which is its name and `!`.
-    pub module: Option<String>,
-    pub top: usize,
-    pub all: bool,
-}
-
 /// The number of a frame times two, plus one when it is where the instruction pointer was.
 type Frame = u32;
 
 pub struct Report<'a> {
     images: &'a [Image],
-    options: Options,
+    args: &'a Args,
+    /// The start of the frames of the image that was asked for, which is its name and `!`.
+    module: Option<String>,
     /// Code addresses with the image of each range, sorted.
     code: Vec<(u64, u64, usize)>,
     /// The 64 KB pages that hold code, which leave out most words of a stack with one look.
@@ -135,7 +128,7 @@ pub struct Report<'a> {
 }
 
 impl<'a> Report<'a> {
-    pub fn new(images: &'a [Image], options: Options) -> Self {
+    pub fn new(images: &'a [Image], args: &'a Args) -> Self {
         let mut code = Vec::new();
         let mut pages = Box::new([false; 1 << 16]);
         for (i, image) in images.iter().enumerate() {
@@ -150,7 +143,8 @@ impl<'a> Report<'a> {
         code.sort();
         Report {
             images,
-            options,
+            args,
+            module: args.module.as_ref().map(|m| escape_os(m) + "!"),
             code,
             pages,
             known: HashMap::new(),
@@ -226,7 +220,7 @@ impl<'a> Report<'a> {
     pub fn add(&mut self, sample: Sample) -> Result<(), String> {
         self.read += 1;
         let seconds = sample.time as f64 / 1e9;
-        if !(self.options.from <= seconds && seconds < self.options.to) {
+        if !(self.args.from <= seconds && seconds < self.args.to) {
             return Ok(());
         }
         let Ok(ip) = u32::try_from(sample.ip) else {
@@ -270,12 +264,12 @@ impl<'a> Report<'a> {
             }
         }
 
-        if let Some(module) = &self.options.module {
+        if let Some(module) = &self.module {
             let of_module = |&frame: &Frame| self.frames.text(frame >> 1).starts_with(module);
             let start = path.iter().position(of_module).unwrap_or(path.len());
             path.drain(..start);
         }
-        path.truncate(self.options.depth);
+        path.truncate(self.args.depth);
         if let Some(known) = self.paths.get_mut(&path) {
             known.add(one(0));
             return Ok(());
@@ -294,7 +288,7 @@ impl<'a> Report<'a> {
         out: &mut impl Write,
         counts: impl Iterator<Item = (u32, Count)>,
     ) -> io::Result<()> {
-        for (area, n) in most_common(counts, self.options.top) {
+        for (area, n) in most_common(counts, self.args.top) {
             let percent = 100.0 * n as f64 / self.total as f64;
             writeln!(out, "{n:6} {percent:5.1}%  {}", self.areas.text(area))?;
         }
@@ -339,7 +333,7 @@ impl<'a> Report<'a> {
         self.write_areas(out, self.running.iter().map(|(&k, &c)| (k, c)))?;
 
         out.write_all(b"\ncode on the stack, from return-address candidates (inclusive):\n")?;
-        let in_all = |c: &Count| c.samples == total && !self.options.all;
+        let in_all = |c: &Count| c.samples == total && !self.args.all;
         let hidden = self.candidates.values().filter(|c| in_all(c)).count();
         if hidden > 0 {
             writeln!(
@@ -351,7 +345,7 @@ impl<'a> Report<'a> {
         self.write_areas(out, shown.map(|(&k, &c)| (k, c)))?;
 
         out.write_all(PATHS)?;
-        for (path, n) in most_common(self.paths.iter().map(|(k, &c)| (k, c)), self.options.top) {
+        for (path, n) in most_common(self.paths.iter().map(|(k, &c)| (k, c)), self.args.top) {
             write!(out, "{n:6}  ")?;
             if path.is_empty() {
                 out.write_all(b"(none)")?;
