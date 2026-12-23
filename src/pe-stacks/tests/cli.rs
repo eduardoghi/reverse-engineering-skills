@@ -421,8 +421,11 @@ fn options_choose_the_samples_and_what_is_shown() {
         out.ends_with("candidates):\n     1  hot.dll!middle+2\n"),
         "{out}"
     );
-    let out = report(&folder, &data, &["--module", "other.dll"]);
-    assert!(out.ends_with("     2  (none)\n"), "{out}");
+    // The second one is only the start of a name.
+    for module in ["other.dll", "hot.d"] {
+        let out = report(&folder, &data, &["--module", module]);
+        assert!(out.ends_with("     2  (none)\n"), "{out}");
+    }
 }
 
 #[test]
@@ -519,7 +522,6 @@ fn a_recording_that_cannot_be_read_is_an_error() {
             "damaged or incomplete recording",
         ),
         (wide, "fields that this version doesn't know"),
-        (recording(&record(81, b"")), "Record without -z"),
         (header, "damaged or incomplete recording"),
         (offset, "damaged or incomplete recording"),
         (pipe, "Record with --call-graph=dwarf"),
@@ -925,6 +927,103 @@ fn an_output_that_cannot_be_written_gives_its_code() {
         ])
         .status();
     assert_eq!(closed.unwrap().code(), Some(0));
+}
+
+/// Zstd blocks without compression, which any encoder may write.
+fn blocks(data: &[u8]) -> Vec<u8> {
+    let block = |part: &[u8]| [&(part.len() as u32 * 8).to_le_bytes()[..3], part].concat();
+    data.chunks(1000).flat_map(block).collect()
+}
+
+/// The header of a zstd frame with a window of 512 KB and neither size nor checksum, as perf writes it.
+const FRAME: [u8; 6] = [0x28, 0xb5, 0x2f, 0xfd, 0, 0x48];
+
+const LIBZSTD_1: &str = concat!(
+    "28b52ffd00480c0500d405090000000000500041100010000000000100ca9a3b02aa0822100010081000109435775ed0",
+    "b2286beef2052a01bca065863ba150d6dc1a711802e40b54aea68f7841cb42dc06030c7742d6117ea0acb96a47f534e2",
+    "3004fe7c6cc817a81a0001e750808e042851800e05e850800e05e848801205e850800e05e848801205e850800e05e848",
+    "801205e850800e0574a6b0c04cc220b3952c3ab33b930f190803",
+);
+const LIBZSTD_2: &str = concat!(
+    "74030024040992b2e35c4d1f0526e85af08296ba1dd284b80d064e534918ee84e288c0ac23fc76be37074059730af4ae",
+    "d48eea9e29260868c461325f9dfcf9d8c6941409902f501510003947a244d1a1e85074244a141d8a0e4547a244d1a1e8",
+    "5074283a12258a0e4587a22351a2e88057",
+);
+
+#[test]
+fn compressed_records_are_read_wherever_they_are_split() {
+    let folder = Folder::new("compressed");
+    let inner: Vec<u8> = (1..=40)
+        .flat_map(|i| sample(i * SECOND, RUNNING, &[AFTER_EAX, AFTER_REL32]))
+        .collect();
+    let stream = [&FRAME[..], &blocks(&inner)].concat();
+    for size in [7, 1003, 4000] {
+        let mut data = Vec::new();
+        for (i, part) in stream.chunks(size).enumerate() {
+            data.extend(record(68, b""));
+            // perf from version 6.16 on pads the part and says its size.
+            let padded = [words(&[part.len() as u64]), part.to_vec(), vec![0; 5]].concat();
+            data.extend(if i % 2 == 0 {
+                record(81, part)
+            } else {
+                record(83, &padded)
+            });
+        }
+        let out = report(&folder, &recording(&data), &[]);
+        assert!(out.ends_with(&format!("    40  {DEEPEST}")), "{size} {out}");
+        assert_eq!(report(&folder, &piped(&[(PLAIN, 0)], &data), &[]), out);
+    }
+
+    // The same samples as libzstd 1.6.0 compresses them, flushed after twenty and after all.
+    let real = [LIBZSTD_1, LIBZSTD_2].map(|part| {
+        let byte = |at| u8::from_str_radix(&part[at..at + 2], 16).unwrap();
+        record(
+            81,
+            &(0..part.len()).step_by(2).map(byte).collect::<Vec<u8>>(),
+        )
+    });
+    let out = report(&folder, &recording(&real.concat()), &[]);
+    assert!(out.ends_with(&format!("    40  {DEEPEST}")), "{out}");
+
+    let maps = folder.maps(&hot_dll());
+    // The last record says that its part has a byte, which it doesn't.
+    let short = recording(&[real.concat(), record(83, &words(&[1]))].concat());
+    fails(
+        &["--maps", &maps, &folder.write("perf.data", short)],
+        "damaged or incomplete recording",
+    );
+
+    let cut = record(81, &stream[..stream.len() - 1500]);
+    fails(
+        &["--maps", &maps, &folder.write("perf.data", recording(&cut))],
+        "damaged or incomplete recording",
+    );
+    let (out, err) = expect(
+        1,
+        &[
+            "--maps",
+            &maps,
+            &folder.write("perf.data", unfinished(recording(&cut))),
+        ],
+    );
+    let whole = (stream.len() - 1500) / 1003 * 1000 / sample(0, 0, &[0, 0]).len();
+    assert!(
+        out.starts_with(&format!("{whole} samples of 32-bit code\n")),
+        "{out}"
+    );
+    assert!(err.contains("perf didn't finish this recording"), "{err}");
+}
+
+#[test]
+fn compressed_data_that_expands_too_much_is_refused() {
+    let folder = Folder::new("bomb");
+    // Each four bytes are 128 KB of ones, which is whole records of an unknown kind, and there are 512 MB of them.
+    let bomb = [&FRAME[..], &[0x02, 0, 0x10, 1].repeat(4096)].concat();
+    let data = folder.write("perf.data", recording(&record(81, &bomb)));
+    fails(
+        &["--maps", &folder.maps(&hot_dll()), &data],
+        "the compressed data expands too much",
+    );
 }
 
 /// An image where every other address follows a call, with one long name before all of them.

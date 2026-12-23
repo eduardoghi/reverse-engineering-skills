@@ -22,6 +22,7 @@ systems = ["linux"]
 "test_pe_stacks.SamplesTest.test_a_line_with_the_cpu_first_or_the_address_zero_is_read" = "It replaces perf script, which isn't run."
 
 [dependencies]
+ruzstd = { version = "=0.9.1", default-features = false, features = ["std"] }
 
 [lints.rust]
 unsafe_code = "forbid"
