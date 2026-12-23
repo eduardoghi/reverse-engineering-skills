@@ -61,7 +61,8 @@ analyzeHeadless ghidra app -import app.exe -scriptPath <that folder> -preScript 
 
 These are candidates. A loop counter, an event that happens once, a running total of data such as bytes copied, a
 damping such as `v /= 1 + 4 * dt`, a ring buffer indexed by the frame counter and a remainder kept for the next frame
-also appear.
+also appear. In a test program with 39 defects and 12 correct functions, compiled by Visual C++, the audit listed 31 or
+32 of the defects and 4 of the correct functions.
 
 The audit can't see:
 

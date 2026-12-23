@@ -69,7 +69,10 @@ and game files. New skills get added as they're needed.
   which pointer is missing and where it came from. Every call is limited in instructions, time and memory. With
   `--pid` it takes the data from a process that already runs the file, and `pe-emu diff` lists the functions whose code
   in that process isn't the one of the file. It only reads, and only a process of the same user, given by its number,
-  that has the same build of the file loaded. It is written in Rust, so build it once as described under Setup.
+  that has the same build of the file loaded. AVX code, threads, C++ exceptions and system calls don't run in it, and
+  `skills/binary-emulation/references/limits.md` says where a result can differ from the real program. No saving of
+  tokens is shown for it. In the tasks compared, agents with the skill used about as many as agents without it. It is
+  written in Rust, so build it once as described under Setup.
 - `bin/kismet-trace`: reads Unreal Engine blueprint bytecode from a CUE4Parse JSON export. Prints the
   functions as pseudocode with the start of each event marked (`list`), lists the events (`events`)
   and follows one event through the jumps of the ubergraph, branch by branch (`follow`).
