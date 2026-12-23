@@ -7,7 +7,7 @@ use std::path::Path;
 use std::process;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use crate::archive::{Entry, MAX_SCRIPT, read_stored};
+use crate::archive::{Entry, MAX_SCRIPT};
 use crate::common::{escape_os, is_device, write_file};
 use crate::error::{Failure, INTERRUPTED_CODE, Result, not_written};
 use crate::output::Output;
@@ -55,7 +55,7 @@ pub fn extract(
             mark = Some(TOO_LARGE);
         } else if is_script {
             // The script's key comes back from its header, encrypted or not.
-            let mut data = read_stored(source, entry.offset, entry.size)?;
+            let mut data = source.read(entry.offset, entry.size)?;
             mark = scramble::decode(&mut data).err().map(|_| SCRAMBLED);
             script = mark.is_none().then_some(data);
         }

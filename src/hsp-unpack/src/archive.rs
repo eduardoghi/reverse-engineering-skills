@@ -208,16 +208,6 @@ fn only_archive(source: &mut Source) -> Result<u64, String> {
     }
 }
 
-/// The bytes of a script, still scrambled.
-pub fn read_stored(source: &mut Source, offset: u64, size: u64) -> Result<Vec<u8>, String> {
-    if size > MAX_SCRIPT {
-        return Err(format!(
-            "a script of {size} bytes is over the limit of {MAX_SCRIPT}"
-        ));
-    }
-    source.read(offset, size)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -313,9 +303,7 @@ mod tests {
     }
 
     #[test]
-    fn a_script_and_a_table_over_the_limits_are_refused() {
-        let refused = read_stored(&mut Source::from_bytes(vec![]), 0, MAX_SCRIPT + 1);
-        assert!(refused.unwrap_err().contains("over the limit"));
+    fn a_table_over_the_limit_is_refused() {
         let mut data = archive(&[]);
         data[8..12].copy_from_slice(&(MAX_ENTRIES as u32 + 1).to_le_bytes());
         data.resize(48 + 32 * MAX_ENTRIES as usize, 0);
