@@ -1,6 +1,6 @@
 //! Runs functions of a Windows PE file in the Unicorn emulator, outside the program.
 
-#![deny(unsafe_code)]
+#![deny(unsafe_code, unsafe_op_in_unsafe_fn)]
 
 pub mod cli;
 mod emu;
@@ -10,6 +10,7 @@ mod image;
 pub mod libc;
 mod native;
 mod pages;
+pub mod process;
 mod run;
 pub mod serve;
 mod startup;

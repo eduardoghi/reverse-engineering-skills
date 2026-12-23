@@ -22,7 +22,7 @@ const MAX_NAME: usize = 4096;
 /// Bytes of all the names of a table, because many entries can point to the same long one.
 const MAX_NAMES: usize = 64 << 20;
 /// Parts of an image that the program can write, with others between them. A real file has a few.
-const MAX_WRITABLE: usize = 1 << 8;
+pub const MAX_WRITABLE: usize = 1 << 8;
 
 const WRITE: u64 = 0x8000_0000;
 const EXECUTE: u64 = 0x2000_0000;
@@ -106,7 +106,7 @@ pub fn read_file(path: &Path) -> Result<Vec<u8>> {
 /// Little endian fields of a table, `None` past the end.
 struct Bytes<'a>(&'a [u8]);
 
-impl Bytes<'_> {
+impl<'a> Bytes<'a> {
     fn array<const N: usize>(&self, at: u64) -> Option<[u8; N]> {
         let at = usize::try_from(at).ok()?;
         self.0.get(at..at.checked_add(N)?)?.try_into().ok()
@@ -129,7 +129,7 @@ impl Bytes<'_> {
     }
 
     /// Text that ends in a zero byte.
-    fn text(&self, at: u64) -> Option<&[u8]> {
+    fn text(&self, at: u64) -> Option<&'a [u8]> {
         let rest = self.0.get(usize::try_from(at).ok()?..)?;
         let end = rest.iter().take(MAX_NAME).position(|b| *b == 0)?;
         Some(&rest[..end])
@@ -190,6 +190,59 @@ impl Section {
             code: field(36)? & EXECUTE != 0,
         })
     }
+}
+
+/// The functions that an export table names, by offset. An address inside the table is the text of a forwarder to another
+/// DLL, which is left out.
+fn exports<'a>(bytes: Bytes<'a>, table: &Directory) -> impl Iterator<Item = (u64, &'a [u8])> {
+    let field = |at: u64| u64::from(bytes.u32(table.rva + at).unwrap_or(0));
+    let count = field(24).min(MAX_EXPORTS.into());
+    let (functions, names, ordinals) = (field(28), field(32), field(36));
+    let own = table.rva..table.rva + table.size;
+    let entries = (0..count).map_while(move |index| {
+        let name = bytes.u32(names + index * 4)?;
+        let ordinal = bytes.u16(ordinals + index * 2)?;
+        let rva = bytes.u32(functions + u64::from(ordinal) * 4);
+        Some(rva.zip(bytes.text(name.into())))
+    });
+    entries
+        .flatten()
+        .map(|(rva, name)| (u64::from(rva), name))
+        .filter(move |(rva, _)| *rva != 0 && !own.contains(rva))
+}
+
+/// Offset of a function that an image in memory exports by name. `read` fills a buffer from an offset of the image or
+/// answers false.
+pub fn exported(read: &mut dyn FnMut(u64, &mut [u8]) -> bool, name: &str) -> Option<u64> {
+    let mut header = [0; PAGE as usize];
+    if !read(0, &mut header) {
+        return None;
+    }
+    let header = Bytes(&header);
+    let optional = u64::from(header.u32(0x3C)?) + 24;
+    let at = optional
+        + if header.u16(optional)? == 0x20B {
+            112
+        } else {
+            96
+        };
+    let (rva, size) = (header.u32(at)?, header.u32(at + 4)?);
+    let table = Directory {
+        rva: rva.into(),
+        size: size.into(),
+    };
+    // The texts and the lists are in the table, and what comes before it stays zero
+    let end = usize::try_from(table.rva + table.size).ok()?;
+    if end > MAX_NAMES {
+        return None;
+    }
+    let mut memory = vec![0; end];
+    if !read(table.rva, memory.get_mut(rva as usize..)?) {
+        return None;
+    }
+    let mut all = exports(Bytes(&memory), &table);
+    let found = all.find(|(_, found)| *found == name.as_bytes());
+    found.map(|(rva, _)| rva)
 }
 
 fn bad(what: &str) -> Error {
@@ -457,25 +510,10 @@ impl Image {
 
     /// Exports only name addresses, so an entry that makes no sense is left out.
     fn read_exports(&mut self, table: &Directory) {
-        let bytes = Bytes(&self.memory);
-        let field = |at: u64| bytes.u32(table.rva + at).unwrap_or(0);
-        let (functions, names, ordinals) = (field(28), field(32), field(36));
+        let size = self.memory.len() as u64;
         let mut room = MAX_NAMES;
-        for index in 0..u64::from(field(24).min(MAX_EXPORTS)) {
-            let Some(name) = bytes.u32(u64::from(names) + index * 4) else {
-                break;
-            };
-            let Some(ordinal) = bytes.u16(u64::from(ordinals) + index * 2) else {
-                break;
-            };
-            let function = bytes.u32(u64::from(functions) + u64::from(ordinal) * 4);
-            let (Some(rva), Some(name)) = (function, bytes.text(name.into())) else {
-                continue;
-            };
-            let rva = u64::from(rva);
-            // An address inside the table is the text of a forwarder to another DLL
-            let forwarder = (table.rva..table.rva + table.size).contains(&rva);
-            if rva == 0 || rva >= self.memory.len() as u64 || forwarder || name.is_empty() {
+        for (rva, name) in exports(Bytes(&self.memory), table) {
+            if rva >= size || name.is_empty() {
                 continue;
             }
             if name.len() > room {
@@ -582,4 +620,64 @@ pub fn merge(ranges: &mut Vec<Range<u64>>) {
         }
         joined
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An image in memory with a table at 0x2000 that names a function, a forwarder and one that isn't there.
+    fn module(x64: bool, table: (u32, u32)) -> Vec<u8> {
+        let mut memory = vec![0; 0x3000];
+        let mut put = |at: usize, value: u32| {
+            memory[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        };
+        put(0x3C, 0x40);
+        put(0x58, if x64 { 0x20B } else { 0x10B });
+        let directory = 0x58 + if x64 { 112 } else { 96 };
+        put(directory, table.0);
+        put(directory + 4, table.1);
+        let names = ["first", "forwarder", "nowhere"];
+        for (at, value) in [(24, 3), (28, 0x2040), (32, 0x2060), (36, 0x2080)] {
+            put(0x2000 + at, value);
+        }
+        for (index, rva) in [0x1234, 0x2090, 0].into_iter().enumerate() {
+            put(0x2040 + 4 * index, rva);
+            put(0x2060 + 4 * index, 0x20A0 + 0x10 * index as u32);
+        }
+        for (index, name) in names.into_iter().enumerate() {
+            memory[0x2080 + 2 * index] = index as u8;
+            memory[0x20A0 + 0x10 * index..][..name.len()].copy_from_slice(name.as_bytes());
+        }
+        memory
+    }
+
+    #[test]
+    fn a_function_of_an_image_in_memory_is_found_by_its_name() {
+        let ask = |memory: &[u8], name: &str| {
+            let mut read = |at: u64, into: &mut [u8]| {
+                let from = memory.get(at as usize..at as usize + into.len());
+                from.map(|from| into.copy_from_slice(from)).is_some()
+            };
+            exported(&mut read, name)
+        };
+        for x64 in [false, true] {
+            let whole = module(x64, (0x2000, 0x100));
+            assert_eq!(ask(&whole, "first"), Some(0x1234));
+            for name in ["forwarder", "nowhere", "firs", "first2", ""] {
+                assert_eq!(ask(&whole, name), None);
+            }
+            // A table that isn't there, one past the end and one that would take too much memory
+            for table in [
+                (0, 0),
+                (0x2000, 0x1001),
+                (0x2000, u32::MAX),
+                (u32::MAX, u32::MAX),
+            ] {
+                assert_eq!(ask(&module(x64, table), "first"), None);
+            }
+        }
+        assert_eq!(ask(&[], "first"), None);
+        assert_eq!(ask(&[0xFF; 0x1000], "first"), None);
+    }
 }
