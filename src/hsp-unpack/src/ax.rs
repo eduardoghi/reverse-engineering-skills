@@ -92,6 +92,7 @@ impl Function {
 
 pub struct Parameter {
     pub kind: i16,
+    pub subid: i16,
     pub offset: i32,
 }
 
@@ -102,11 +103,14 @@ pub struct Plugin {
 }
 
 pub struct Script<'a> {
+    pub version: u32,
     pub variables: i32,
     /// CS, the bytecode.
     pub code: &'a [u8],
     /// DS, the strings and the other constants.
     pub data: &'a [u8],
+    /// OT, the target of each label.
+    pub labels: &'a [u8],
     pub libraries: Vec<Library>,
     pub functions: Vec<Function>,
     pub parameters: Vec<Parameter>,
@@ -134,7 +138,7 @@ impl<'a> Script<'a> {
         let [
             code,
             data,
-            _,
+            labels,
             _,
             libraries,
             functions,
@@ -160,9 +164,11 @@ impl<'a> Script<'a> {
             }
         }
         let mut script = Script {
+            version: u32_at(file, 4),
             variables: i32_at(file, 8),
             code,
             data,
+            labels,
             libraries: records::<16, _>(libraries, |r| Library {
                 flag: i32_at(r, 0),
                 name: i32_at(r, 4),
@@ -179,6 +185,7 @@ impl<'a> Script<'a> {
             }),
             parameters: records::<8, _>(parameters, |r| Parameter {
                 kind: i16_at(r, 0),
+                subid: i16_at(r, 2),
                 offset: i32_at(r, 4),
             }),
             plugins: records::<16, _>(plugins, |r| Plugin {

@@ -38,6 +38,8 @@ tests/fixtures/go/licenses/** -text
 # Go sources keep LF on every platform, as gofmt writes them.
 src/go-inspect/**/*.go text eol=lf
 src/go-inspect/go.mod text eol=lf
+# The executable of hsp-unpack has this table inside, so its bytes can't change with the platform.
+bin/hsp-opcodes.tsv text eol=lf
 # A shell on Windows only takes these with LF.
 src/native/*.sh text eol=lf
 tests/fixtures/native/example/bin/example-tool text eol=lf

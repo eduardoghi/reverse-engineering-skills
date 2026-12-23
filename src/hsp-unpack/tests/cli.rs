@@ -71,9 +71,62 @@ fn strings_that_overlap_without_end_are_refused() {
     let data = [vec![b'a'; length as usize], vec![0]].concat();
     let file = folder("overlap").join("a.ax");
     fs::write(&file, script(&code, &data, &[])).unwrap();
-    let (code, out, err) = run(&mut tool(&["script"], &file));
-    assert_eq!((code, &*out), (Some(2), ""));
-    assert!(err.contains("overlaps other strings"), "{err}");
+    for command in ["script", "disasm"] {
+        let (code, out, err) = run(&mut tool(&[command], &file));
+        assert_eq!((code, &*out), (Some(2), ""));
+        assert!(err.contains("overlaps other strings"), "{err}");
+    }
+}
+
+#[test]
+fn a_double_at_the_end_of_ds_is_not_text() {
+    let file = folder("double").join("a.ax");
+    fs::write(&file, script(&[3, 0x20, 0, 0], b"abcdefgh", b"")).unwrap();
+    let report = "[Imports]\n\n[Text candidates from DS]\n";
+    assert_eq!(run(&mut tool(&["script"], &file)).1, report);
+}
+
+#[test]
+fn a_variable_after_the_last_one_is_marked() {
+    let file = folder("variable").join("a.ax");
+    let mut data = script(&[1, 0x20, 0, 0, 1, 0x20, 1, 0], b"", b"");
+    data[8] = 1;
+    fs::write(&file, data).unwrap();
+    let listing = run(&mut tool(&["disasm"], &file)).1;
+    let marked = listing
+        .lines()
+        .map(|line| line.contains("(invalid variable index)"));
+    assert_eq!(marked.collect::<Vec<_>>(), [false, false, false, true]);
+}
+
+#[test]
+fn only_a_jump_that_starts_a_statement_has_a_dynamic_target() {
+    let file = folder("dynamic").join("a.ax");
+    // `stop`, then `goto` and a number, with the flag of a statement and without it.
+    for (flag, expected) in [(0x20, true), (0, false)] {
+        let code = [0x0f, 0x20, 0x10, 0, 0x0f, flag, 0, 0, 4, 0, 1, 0];
+        fs::write(&file, script(&code, b"", b"")).unwrap();
+        let listing = run(&mut tool(&["disasm"], &file)).1;
+        assert_eq!(listing.contains("(dynamic target)"), expected, "{listing}");
+    }
+}
+
+#[test]
+fn a_conditional_of_either_size_leads_past_its_displacement() {
+    let file = folder("conditional").join("a.ax");
+    let name = [0x0f, 0x20, 0x10, 0];
+    // The operand of 32 bits, and the one of 16, before the words that a false condition skips.
+    let wide = [&[0x0b, 0xa0, 0, 0, 0, 0, 2, 0][..], &name, &name].concat();
+    let short = [&[0x0b, 0x20, 0, 0, 2, 0][..], &name, &name].concat();
+    for (code, target) in [(wide, "CS+0x0000000c"), (short, "CS+0x0000000a")] {
+        fs::write(&file, script(&code, b"", b"")).unwrap();
+        let listing = run(&mut tool(&["disasm"], &file)).1;
+        let line = listing.lines().nth(2).unwrap();
+        assert!(
+            line.contains(&format!("skip 2 words -> {target}")),
+            "{line}"
+        );
+    }
 }
 
 #[test]

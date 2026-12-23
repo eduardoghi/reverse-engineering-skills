@@ -9,8 +9,10 @@ mod bytes;
 mod cli;
 #[path = "../../native/common/mod.rs"]
 mod common;
+mod disasm;
 mod error;
 mod extract;
+mod mnemonics;
 mod output;
 mod report;
 mod runtime;
@@ -18,6 +20,7 @@ mod scramble;
 mod source;
 mod text;
 mod tokens;
+mod validate;
 
 use std::io::{self, BufWriter, Write};
 use std::path::Path;
@@ -26,6 +29,7 @@ use std::process::ExitCode;
 use crate::ax::Script;
 use crate::cli::{Action, Command, Encodings, Request};
 use crate::common::{complain, escape_os, output_failed, usage_error, write_file};
+use crate::disasm::Disassembly;
 use crate::error::{Failure, INTERRUPTED_CODE, Result, not_written};
 use crate::output::Output;
 use crate::source::Source;
@@ -70,6 +74,7 @@ fn run(command: &Command) -> ExitCode {
 fn read(command: &Command, out: &mut Output<impl Write>) -> Result<()> {
     let input = &command.file;
     let mut source = Source::open(input).map_err(|error| error.to_string())?;
+    let script = |source: &mut Source| archive::read_script(source, command.archive);
     match &command.action {
         Action::List => {
             for entry in archive::read_entries(&mut source, command.archive)? {
@@ -86,9 +91,15 @@ fn read(command: &Command, out: &mut Output<impl Write>) -> Result<()> {
             let entries = archive::read_entries(&mut source, command.archive)?;
             extract::extract(&mut source, input, &entries, folder, out)
         }
-        Action::Script { dump, encodings } => {
-            let data = archive::read_script(&mut source, command.archive)?;
-            report(&data, input, dump.as_deref(), *encodings, out)
+        Action::Script { dump, encodings } => report(
+            &script(&mut source)?,
+            input,
+            dump.as_deref(),
+            *encodings,
+            out,
+        ),
+        Action::Disasm { version, encodings } => {
+            disassemble(&script(&mut source)?, *version, *encodings, out)
         }
     }
 }
@@ -120,6 +131,30 @@ fn report(
     warn_encodings(&script, [strings.1, candidates.1]);
     let encodings = [strings.0, candidates.0];
     report::write(&script, &references, &unexplained, encodings, out)
+}
+
+fn disassemble(
+    data: &[u8],
+    version: Option<usize>,
+    encodings: Encodings,
+    out: &mut Output<impl Write>,
+) -> Result<()> {
+    let script = Script::read(data, encodings.metadata)?;
+    let references = References::read(&script)?;
+    let listing = Disassembly::new(&script, &references, version)?;
+    let (encoding, warning) = choose_strings_encoding(&script, &references, encodings);
+    warn_encodings(&script, [warning, None]);
+    let subject = match listing.problems.len() {
+        0 => None,
+        1 => Some("1 instruction has".to_owned()),
+        count => Some(format!("{count} instructions have")),
+    };
+    if let Some(subject) = subject {
+        warn(&format!(
+            "{subject} operand problems, marked with [problem: ...] in the listing"
+        ));
+    }
+    listing.write(encoding, out)
 }
 
 fn choose_strings_encoding(

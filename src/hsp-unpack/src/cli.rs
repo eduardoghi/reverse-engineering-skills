@@ -5,12 +5,14 @@ use std::path::PathBuf;
 use lexopt::prelude::*;
 
 use crate::common::{escape, escape_os};
+use crate::mnemonics::VERSIONS;
 use crate::text::Encoding;
 
 pub const USAGE: &str = "\
 Usage:
   hsp-unpack list FILE          size and name of each file of the archive
   hsp-unpack script FILE        imports, COM interfaces, modules and strings of the script
+  hsp-unpack disasm FILE        every bytecode token of the script, with its operand and target
   hsp-unpack extract FILE DIR   write the files under DIR, with the scripts decoded
 ";
 
@@ -21,15 +23,17 @@ Options:
   --archive OFFSET           read the DPMX archive at this offset, in decimal or 0x hexadecimal,
                              for a file that has more than one or whose runtime isn't known
   --dump OUT                 (script) also write the decoded script to this file
-  --encoding NAME            (script) encoding of the strings, auto, cp932 or utf-8
-  --metadata-encoding NAME   (script) encoding of the names of libraries, functions and classes,
-                             auto, cp932 or utf-8
+  --encoding NAME            (script, disasm) encoding of the strings, auto, cp932 or utf-8
+  --metadata-encoding NAME   (script, disasm) encoding of the names of libraries, functions and
+                             classes, auto, cp932 or utf-8
+  --hsp-version VERSION      (disasm) names of the opcodes, auto, 3.51, 3.6 or 3.7. With auto, an
+                             opcode that 3.6 and 3.7 name differently shows both names
   -h, --help                 show this help
   --version                  show the version
 
 An HSP program is a stock runtime with a DPMX archive appended to it, and what it does is in
-start.ax inside that archive. FILE is such a program, the archive alone or, for script, a
-compiled script (.ax). The .ax files of HSP 3.7 are read, but its DPM2 archives aren't.
+start.ax inside that archive. FILE is such a program, the archive alone or, for script and
+disasm, a compiled script (.ax). The .ax files of HSP 3.7 are read, but its DPM2 archives aren't.
 
 The runtime opens the archive that its options point to. That is checked for the official
 runtimes. One with changed code or data can still open something else, and only a comparison
@@ -46,7 +50,8 @@ Limits:
 
 Exit codes are 0 when everything was read, 2 when the command line or the file is refused or the
 output can't be written, 130 when extract is interrupted and 141 when the reader of the output
-stops. A text of unsure encoding gives a warning in stderr and doesn't change the code.
+stops. An instruction with a problem or a text of unsure encoding gives a warning in stderr and
+doesn't change the code.
 ";
 
 pub enum Request {
@@ -70,6 +75,11 @@ pub enum Action {
         dump: Option<PathBuf>,
         encodings: Encodings,
     },
+    Disasm {
+        /// Index of `VERSIONS`.
+        version: Option<usize>,
+        encodings: Encodings,
+    },
 }
 
 /// Each one is chosen by the text when it is `None`.
@@ -83,7 +93,7 @@ pub struct Encodings {
 /// decides.
 pub fn parse(mut args: lexopt::Parser) -> Result<Request, String> {
     let mut command = None;
-    let (mut archive, mut dump) = (None, None);
+    let (mut archive, mut dump, mut version) = (None, None, None);
     let mut encodings = Encodings::default();
     let mut paths = Vec::new();
     while let Some(arg) = args.next().map_err(|error| escape(&error.to_string()))? {
@@ -91,7 +101,7 @@ pub fn parse(mut args: lexopt::Parser) -> Result<Request, String> {
             (Short('h') | Long("help"), _) => return Ok(Request::Help),
             (Long("version"), _) => return Ok(Request::Version),
             (Value(name), None) => {
-                let mut known = ["list", "script", "extract"].into_iter();
+                let mut known = ["list", "script", "disasm", "extract"].into_iter();
                 command = known.find(|known| name == *known);
                 if command.is_none() {
                     return Err(format!("unknown command {}", escape_os(&name)));
@@ -111,8 +121,9 @@ pub fn parse(mut args: lexopt::Parser) -> Result<Request, String> {
             }
             (Long("archive"), Some(_)) => "archive",
             (Long("dump"), Some("script")) => "dump",
-            (Long("encoding"), Some("script")) => "encoding",
-            (Long("metadata-encoding"), Some("script")) => "metadata-encoding",
+            (Long("hsp-version"), Some("disasm")) => "hsp-version",
+            (Long("encoding"), Some("script" | "disasm")) => "encoding",
+            (Long("metadata-encoding"), Some("script" | "disasm")) => "metadata-encoding",
             (Long(name), _) => return Err(format!("unknown option --{}", escape(name))),
             (Short(name), _) => {
                 return Err(format!("unknown option -{}", escape(&name.to_string())));
@@ -130,6 +141,12 @@ pub fn parse(mut args: lexopt::Parser) -> Result<Request, String> {
                 Some(offset) => archive = Some(offset),
                 None => return wrong("an offset in decimal or 0x hexadecimal"),
             },
+            "hsp-version" => {
+                version = VERSIONS.iter().position(|version| *version == text);
+                if version.is_none() && text != "auto" {
+                    return wrong("auto, 3.51, 3.6 or 3.7");
+                }
+            }
             _ => {
                 let encoding = match &*text {
                     "auto" => None,
@@ -151,6 +168,7 @@ pub fn parse(mut args: lexopt::Parser) -> Result<Request, String> {
     let action = match command {
         "list" => Action::List,
         "script" => Action::Script { dump, encodings },
+        "disasm" => Action::Disasm { version, encodings },
         _ => Action::Extract {
             folder: paths.next().ok_or("extract needs a file and a folder")?,
         },
@@ -196,7 +214,7 @@ mod tests {
             (&["list", "a", "b\n"], "unexpected argument b\\n"),
             (&["list", "a", "--dump", "b"], "unknown option --dump"),
             (&["list", "a", "--arch=1"], "unknown option --arch"),
-            (&["script", "a", "-x"], "unknown option -x"),
+            (&["disasm", "a", "-x"], "unknown option -x"),
         ] {
             assert_eq!(run(args).err().as_deref(), Some(message));
         }
