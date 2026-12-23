@@ -1,0 +1,16 @@
+#!/bin/sh
+# Runs example-tool, a compiled program with its source in src/example-tool. See `example-tool --help`.
+self=$0
+case $self in */*) ;; *) self=./$self ;; esac
+while [ -L "$self" ]; do
+    link=$(readlink "$self") || exit 127
+    case $link in /*) self=$link ;; *) self=${self%/*}/$link ;; esac
+done
+bin=${self%/*}
+if ! [ -f "$bin/../src/native/launch.sh" ]; then
+    echo "example-tool: src/native/launch.sh is not in this copy" >&2
+    exit 127
+fi
+# shellcheck source=src/native/launch.sh
+. "$bin/../src/native/launch.sh"
+launch example-tool rust "${EXAMPLE_TOOL_BACKEND-}" "$@"
