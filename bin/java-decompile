@@ -96,7 +96,7 @@ count_java() {
 # a .class and each .jar and .zip inside a directory. jar reads the names with the same Java class. unzip
 # doesn't, and can see others in the same file.
 refuse_outside_names() {
-    local archive list names folder
+    local archive list names folder newer
     while IFS= read -r -d '' archive; do
         # For an archive in a subdirectory of the input, it also creates that path from the root.
         folder=${archive%/*}
@@ -114,6 +114,14 @@ refuse_outside_names() {
         [ -z "$names" ] || die "$archive has entries that could be written outside of the output, such as" \
             "$(printf '%q' "${names%%$'\n'*}"). To decompile it, extract it with 'jar xf' in an empty directory," \
             "which drops that part of the names, and use that directory as the input"
+        # Vineflower 1.12.0 skips the classes of a multi-release JAR without a word.
+        newer=$(printf '%s\n' "$list" | only=${only:+$only/} LC_ALL=C awk '
+            match($0, "^META-INF/versions/[0-9]+/") && /\.class$/ && !/\/module-info\.class$/ &&
+                substr($0, RLENGTH + 1, length(ENVIRON["only"])) == ENVIRON["only"] { n++ }
+            END { print n + 0 }')
+        [ "$newer" -eq 0 ] || echo "$prog: warning: $newer classes under META-INF/versions in $archive are left out, and" \
+            "newer versions of Java can run them in place of the others. To see them, extract it with 'jar xf' and" \
+            "decompile META-INF/versions/<number>" >&2
     done < <(if [ -d "$1" ]; then find -L "$1" -type f \( -name '*.jar' -o -name '*.zip' \) -print0
         else case "$1" in *.class) ;; *) printf '%s\0' "$1" ;; esac; fi)
     # find ends with 1 for a loop of links or a folder that it can't read, and with more when it didn't run, for

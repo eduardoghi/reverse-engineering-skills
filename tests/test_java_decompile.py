@@ -9,11 +9,13 @@ entry names that would be written outside of the output is refused. Vineflower's
 every entry under the name it has there, ".." and absolute paths included, and its stand-in does the
 same, reads the names from the central directory as Java does and, like the real one, opens a file
 as an archive by its content. RealVineflowerTest runs the same archives through the real Vineflower
-when it is installed. Every target is inside the temporary folder.
+when it is installed. Every target is inside the temporary folder. VersionsTest checks the count of
+the classes of a multi-release JAR that Vineflower leaves out.
 Run with `python3 -m unittest discover -s tests`.
 """
 import binascii
 import os
+import re
 import shutil
 import stat
 import struct
@@ -280,6 +282,54 @@ if sys.platform.startswith("linux"):
                         self.assert_sources(self.archive("in/app.jar", *entries), sources=["p/A.java"])
                         with open(os.path.join(self.output, "p", "A.java")) as source:
                             self.assertIn("class A", source.read())
+
+    class VersionsTest(unittest.TestCase):
+        def warned(self, *names, only=None):
+            with tempfile.TemporaryDirectory() as folder:
+                fake = os.path.join(folder, "vineflower")
+                with open(fake, "w") as output:
+                    output.write('#!/bin/sh\nfor output; do :; done\necho "class A {}" > "$output/A.java"\n')
+                os.chmod(fake, stat.S_IRWXU)
+                with zipfile.ZipFile(os.path.join(folder, "app.jar"), "w") as jar:
+                    for name in names:
+                        jar.writestr(name, "")
+                result = subprocess.run(
+                    ["bash", TOOL, *(["--only=" + only] if only else []), os.path.join(folder, "app.jar"), os.path.join(folder, "out")],
+                    capture_output=True, text=True, env=dict(os.environ, PATH=folder + os.pathsep + os.environ["PATH"]), timeout=60)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(len(result.stdout.splitlines()), 1)
+                found = re.findall(r"warning: (\d+) classes under META-INF/versions", result.stderr)
+                self.assertEqual(result.stderr == "", not found, result.stderr)
+                return [int(count) for count in found]
+
+        def test_classes_for_newer_versions_are_counted(self):
+            self.assertEqual(self.warned("p/A.class", "META-INF/versions/9/p/A.class", "META-INF/versions/21/p/B.class"), [2])
+
+        def test_other_entries_are_not(self):
+            self.assertEqual(self.warned("p/A.class", "META-INF/versions/9/module-info.class", "META-INF/versions/9/p/a.txt",
+                                         "META-INF/versions//p/A.class", "x/META-INF/versions/9/p/A.class"), [])
+
+        def test_the_names_of_a_jar_that_ends_its_lines_with_a_carriage_return(self):
+            # As jar does on Windows.
+            with tempfile.TemporaryDirectory() as folder:
+                for tool, body in (("jar", "printf 'META-INF/versions/9/p/A.class\\r\\n'\n"),
+                                   ("vineflower", 'for output; do :; done\necho "class A {}" > "$output/A.java"\n')):
+                    path = os.path.join(folder, tool)
+                    with open(path, "w") as output:
+                        output.write("#!/bin/sh\n" + body)
+                    os.chmod(path, stat.S_IRWXU)
+                archive = os.path.join(folder, "app.jar")
+                open(archive, "wb").close()
+                result = subprocess.run(["bash", TOOL, archive, os.path.join(folder, "out")], capture_output=True, text=True,
+                                        env=dict(os.environ, PATH=folder + os.pathsep + os.environ["PATH"]), timeout=60)
+                self.assertIn("warning: 1 classes under META-INF/versions", result.stderr)
+
+        def test_only_the_classes_under_the_prefix_count(self):
+            names = ("p/A.class", "META-INF/versions/9/p/A.class", "META-INF/versions/9/pq/A.class",
+                     "META-INF/versions/9/x/p/A.class", "META-INF/versions/9/a[b/A.class")
+            self.assertEqual(self.warned(*names, only="p"), [1])
+            self.assertEqual(self.warned(*names, only="a[b"), [1])
+            self.assertEqual(self.warned(*names, only="q"), [])
 
 
 if __name__ == "__main__":
