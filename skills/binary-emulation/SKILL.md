@@ -1,6 +1,6 @@
 ---
 name: binary-emulation
-description: Run functions of a compiled Windows program, library or game (x86 or x64 PE file) in an emulator with pe-emu, outside the program and on a state you build. Use when you need to prove what compiled code computes, reproduce a wrong result or a crash, check a formula or a rewrite against the original, compare a patched file with the original one, or decide between explanations that the decompiled code leaves open.
+description: Run functions of a compiled Windows program, library or game (x86 or x64 PE file) in an emulator with pe-emu, outside the program, on a state you build or on the data of the running program. Use when you need to prove what compiled code computes, reproduce a wrong result or a crash, check a formula or a rewrite against the original, compare a patched file with the original one, decide between explanations that the decompiled code leaves open, or list the functions that a mod or a patch changed in the memory of a program.
 ---
 
 # Running original code outside the program
@@ -17,6 +17,8 @@ Read only the file that matches the problem. Each one is self-contained.
 
 - **A result differs from the real program, or its last bit, a NaN or a flag matters.** See
   [references/limits.md](references/limits.md).
+- **The program is open and in the state you need, or something changed its code in memory.** See
+  [references/running-program.md](references/running-program.md).
 
 ## Start with the smallest function
 
@@ -109,7 +111,11 @@ have changed.
 
 ## Where the state comes from
 
-Fill what the faults ask for, and stub what can't change the result, such as sound, drawing or a log. State
+When the program is open and in the state you need, `--pid PID` takes the data from there and nothing has to be built.
+Read [references/running-program.md](references/running-program.md) first, and ask the user before touching a program
+that they didn't mention.
+
+Otherwise, fill what the faults ask for, and stub what can't change the result, such as sound, drawing or a log. State
 that the program sets at startup is missing, so call its initializer or write the global. The options that Visual C++
 gives to `printf` and `scanf` are the exception. They are zero in the file and decide how a tie is rounded, and
 `pe-emu` sets them as the startup code does. Use the program's own table, file or animation instead of an idealized

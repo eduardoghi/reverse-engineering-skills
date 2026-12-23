@@ -73,8 +73,13 @@ doesn't match, and before trusting the last bit of a float or an unusual flag.
   `_snwprintf`, which leaves out the NUL when the text doesn't fit.
 - `free`, `HeapFree` and the others that release memory do nothing, so code that uses a block after that goes on, and a
   loop that allocates and frees reaches `--heap`.
-- `VirtualProtect` can make memory writable and never takes that away. Thread storage has 64 slots, and `EncodePointer`
-  returns the pointer as it is.
+- `VirtualProtect` can make memory writable and never takes that away. With `--pid`, it stops at a page that the process
+  closed, such as a guard page, because nobody can read what it has.
+- Thread storage has 64 slots, and Windows has 1024 more. With `--pid`, the ones that the process uses are taken from
+  the start. Wine doesn't tell which they are, so `TlsAlloc` and `TlsFree` stop there.
+- `FlsAlloc` doesn't know which slots the process uses, because current versions of Windows don't have that in the block
+  of the process, so with `--pid` it can give one that is in use. The slots of `TlsAlloc` are others.
+- `EncodePointer` returns the pointer as it is, except with `--pid`, which runs the one of the process.
 
 ## Calls
 
