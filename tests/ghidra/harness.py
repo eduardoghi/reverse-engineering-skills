@@ -10,6 +10,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+os.environ["WINEPREFIX"] = "/dev/null/no-wine-prefix"  # see test_no_wine.py
 SCRIPTS = Path(__file__).resolve().parents[2] / 'ghidra_scripts'
 GHIDRA = os.environ.get('GHIDRA_INSTALL_DIR')
 needs_ghidra = unittest.skipUnless(GHIDRA, 'GHIDRA_INSTALL_DIR is not set')

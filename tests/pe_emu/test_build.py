@@ -14,6 +14,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+os.environ["WINEPREFIX"] = "/dev/null/no-wine-prefix"  # see test_no_wine.py
 SOURCE = Path(__file__).resolve().parents[2] / "src" / "pe-emu"
 sys.path.insert(0, str(SOURCE))
 spec = importlib.util.spec_from_file_location("pe_emu_build", SOURCE / "build.py")
