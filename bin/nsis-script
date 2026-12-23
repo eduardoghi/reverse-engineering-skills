@@ -406,11 +406,13 @@ def lzma_start(data, limit):
         out.append(byte)
 
     def back(distance):
-        """The byte at a distance, or None when it is in memory that isn't the dictionary."""
+        """The byte at a distance, which can be in memory that isn't the dictionary."""
         place = (len(out) % size - distance) & 0xFFFFFFFF
         if place >= size:
             place = (place + size) & 0xFFFFFFFF
-        return ring[place] if place < len(ring) else None
+        if place >= len(ring):
+            raise UnknownMemory
+        return ring[place]
 
     state, reps, matched = 0, [1, 1, 1, 1], False
     try:
@@ -420,8 +422,6 @@ def lzma_start(data, limit):
                 last = out[-1] if out else 0
                 base = LITERALS + LITERAL_TABLE * ((len(out) & (1 << lp) - 1) << lc | last >> 8 - lc)
                 node, match = 1, back(reps[0]) if matched else None
-                if matched and match is None:
-                    return bytes(out).ljust(limit, b"\0")
                 while node < 256:
                     if match is None:
                         node = node << 1 | bit(base + node)
@@ -468,14 +468,13 @@ def lzma_start(data, limit):
             if not reps[0] or reps[0] > len(out):
                 return None
             for _ in range(min(run, limit - len(out))):
-                byte = back(reps[0])
-                if byte is None:
-                    # What comes next depends on the memory of the installer, so any header fits.
-                    return bytes(out).ljust(limit, b"\0")
-                put(byte)
+                put(back(reps[0]))
     except EOFError:
         return None
     except UnknownMemory:
+        # What comes next depends on the memory of the installer, so any header fits, and any length before it.
+        if len(out) < 4:
+            raise NsisError(AMBIGUOUS) from None
         return bytes(out).ljust(limit, b"\0")
     return bytes(out)
 

@@ -684,6 +684,13 @@ class Failures(ToolCase):
                                "0a12e000")
         self.assertTrue(tool.only_installer_reads(tool.lzma_start, stream, 5000, False))
 
+    def test_a_length_from_the_memory_before_the_dictionary_is_refused(self):
+        # The stream copies 2 bytes from 2 back, with a dictionary of 1, so half of the length of the header is what the
+        # allocator keeps before the dictionary.
+        tool = load_tool()
+        with self.assertRaisesRegex(tool.NsisError, "more than one way"):
+            tool.only_installer_reads(tool.lzma_start, bytes.fromhex("5d01000000000080247ac8a66161c27744c71c3746263250"), 70000, True)
+
     def test_a_header_that_is_not_whole_is_refused(self):
         # The bytes that miss are past every block, so only the size tells.
         block = header([(DELETE, "a.txt"), (RET,)]) + bytes(8)
