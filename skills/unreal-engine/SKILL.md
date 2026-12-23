@@ -113,6 +113,9 @@ switch (cmd)
    ue-locres Content/Localization/Game/en/Game.locres "old door"   # entries whose key or text match
    ```
 
+   It fails on a file with no magic number that has bytes left over, which is what a file of another kind
+   looks like, and reports bytes after the end of the others.
+
    CUE4Parse's own culture lookup can fail on a game's custom localization folders, which is why the
    file is read directly. The key can carry the internal code of what it labels (a mission title key
    holding the mission's code), which leads to its data asset, and a mission data asset names the map
