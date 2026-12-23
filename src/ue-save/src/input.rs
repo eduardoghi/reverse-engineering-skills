@@ -4,6 +4,7 @@ use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
 
+use crate::common::read_open;
 use crate::cursor::Data;
 use crate::error::{Error, Result};
 
@@ -42,13 +43,8 @@ impl Input {
         let mut len = info.len();
         let mut window = Window::default();
         if !info.is_file() {
-            (&file).take(MAX_PIPE + 1).read_to_end(&mut window.data)?;
+            window.data = read_open(&file, MAX_PIPE)?;
             len = window.end();
-            if len > MAX_PIPE {
-                let message =
-                    format!("not a regular file, and it gives more than {MAX_PIPE} bytes");
-                return Err(io::Error::other(message));
-            }
         }
         Ok(Self { file, len, window })
     }
