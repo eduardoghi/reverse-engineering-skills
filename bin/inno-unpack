@@ -12,9 +12,12 @@
 Every command also takes --password.
 
 `info` prints the format version, the application and how the data is stored.
-`list` prints size, hash and destination of each file. `actions` prints what the
-installer does besides copying files, which means the commands it runs, registry
-and INI changes, deletions, shortcuts, DLLs it registers and files it fetches. `code`
+`list` prints size, hash and destination of each file. Both it and `actions` show
+for each entry its conditions, the script code that runs before and after it, the
+versions of Windows it is limited to and whether a file is only for the script
+(dontcopy). `actions` prints what the installer does besides copying files, which
+means the commands it runs, registry and INI changes, deletions, shortcuts, DLLs
+it registers and files it fetches. `code`
 lists the names and strings found in the compiled [Code] script. It scans the
 bytecode instead of decompiling it, so it says what the script can call, not
 when. `disasm` disassembles that script, with the full list of external functions
@@ -146,6 +149,7 @@ RUN_NAME, RUN_PARAMS, RUN_DIR, RUN_VERB, RUN_COMPONENTS, RUN_TASKS, RUN_LANGUAGE
 REG_SUBKEY, REG_VALUE_NAME, REG_VALUE_DATA, REG_COMPONENTS, REG_TASKS, REG_LANGUAGES, REG_CHECK = 0, 1, 2, 3, 4, 5, 6
 RUN_SHELLEXEC, RUN_POSTINSTALL, RUN_NOWAIT = 1, 4, 1
 FILE_REGSERVER, FILE_UNINSTALLER = 1 << 4, 1
+FILE_DONTCOPY = 1 << 3  # foDontCopy, in the third byte of the options
 
 
 class InnoError(Exception):
@@ -291,7 +295,7 @@ def xchacha20(key, nonce):
 def nonce_for(base, start_offset, first_slice):
     """Recreate the nonce of a chunk or a block from the base nonce, as InitCryptContext does."""
     nonce = bytearray(base)
-    struct.pack_into("<q", nonce, 0, struct.unpack_from("<q", nonce, 0)[0] ^ start_offset)
+    struct.pack_into("<Q", nonce, 0, struct.unpack_from("<Q", nonce, 0)[0] ^ start_offset & 0xFFFFFFFFFFFFFFFF)
     struct.pack_into("<i", nonce, 8, struct.unpack_from("<i", nonce, 8)[0] ^ first_slice)
     return bytes(nonce)
 
@@ -529,6 +533,8 @@ class Installer:
         if not match:
             raise InnoError(f"no setup data at {self.offset0:#x}, the installer may use a modified format")
         self.version = match.group(1).decode()
+        if not re.fullmatch(r"[0-9]+(\.[0-9]+)*", self.version):
+            raise InnoError(f"format {self.version} isn't a version number")
         if self.version == "5.5.7" and not match.group(2):
             raise InnoError("format 5.5.7 without Unicode is older than 6.0, use innoextract")
         if self.version not in LAYOUTS:
@@ -549,7 +555,7 @@ class Installer:
             # The encryption header came in 6.5, together with the string that marks file_ansi.
             # It holds a CRC, the use of encryption, salt, iterations, nonce and password test.
             raw = bytes(view[pos:pos + 53])
-            if self.checksum(raw[4:]) != struct.unpack("<I", raw[:4])[0]:
+            if len(raw) < 53 or self.checksum(raw[4:]) != struct.unpack("<I", raw[:4])[0]:
                 raise InnoError("bad CRC in the encryption header")
             self.encryption = ENCRYPTION[raw[4]] if raw[4] < len(ENCRYPTION) else "unknown"
             self.scheme = Encryption("pbkdf2", raw[5:21], struct.unpack_from("<i", raw, 21)[0], raw[25:49], raw[49:53])
@@ -613,6 +619,8 @@ class Installer:
             self.code_is_64bit = None  # read from the engine when the script is disassembled
         else:
             self.code_is_64bit = False
+        versions = len(counts) * 4 + (4 if self.version in CODE_VERSION_LAYOUTS and not self.modified else 0)
+        self.versions = [windows_version(self.header.fixed, versions + 10 * index) for index in range(2)]
         names = ["languages", "messages", "permissions", "types", "components", "tasks", "dirs"]
         names += ["issig", "files", "locations", "icons", "ini", "registry", "install_delete",
                   "uninstall_delete", "run", "uninstall_run"] if has_issig else \
@@ -656,6 +664,10 @@ class Installer:
             if not -1 <= images <= (len(self.setup0) - reader.pos) // 4:
                 raise InnoError("no wizard images after the entries, the layout doesn't fit this file")
         self.locations = self._locations()
+        for entry in self.files:
+            index = self.file_location(entry)
+            if not -1 <= index < len(self.locations):
+                raise InnoError(f"a file entry points to location {index}, which doesn't exist")
 
     def _locations(self):
         size = self.layout.location_fixed
@@ -694,8 +706,8 @@ class Installer:
     def file_location(self, entry):
         return struct.unpack_from("<i", entry.fixed, 33 * self.layout.file_ansi + 20)[0]
 
-    def file_options(self, entry):
-        offset = 33 * self.layout.file_ansi + 38
+    def file_options(self, entry, byte=0):
+        offset = 33 * self.layout.file_ansi + 38 + byte
         return entry.fixed[offset + 1 if self.layout.file_fixed == 81 else offset]
 
     @property
@@ -721,10 +733,10 @@ class ChunkStream:
         self.method = method if location.compressed else "stored"
         limit = min(max(total, 1 << 16), MAX_DICTIONARY)
         if self.method == "lzma":
-            props = self._input(5)
+            props = self._properties(5)
             self.decoder = lzma.LZMADecompressor(format=lzma.FORMAT_RAW, filters=[lzma_filter(props, limit)])
         elif self.method == "lzma2":
-            prop = self._input(1)[0]
+            prop = self._properties(1)[0]
             dictionary = 0xFFFFFFFF if prop == 40 else (2 | (prop & 1)) << (prop // 2 + 11)
             self.decoder = lzma.LZMADecompressor(format=lzma.FORMAT_RAW, filters=[
                 {"id": lzma.FILTER_LZMA2, "dict_size": max(min(dictionary, limit), 4096)}])
@@ -732,6 +744,12 @@ class ChunkStream:
             self.decoder = zlib.decompressobj()
         elif self.method == "bzip2":
             self.decoder = bz2.BZ2Decompressor()
+
+    def _properties(self, size):
+        props = self._input(size)
+        if len(props) < size:
+            raise InnoError("incomplete LZMA properties in chunk")
+        return props
 
     def _input(self, size=1 << 20):
         piece = bytes(self.view[self.pos:min(self.pos + size, self.end)])
@@ -892,6 +910,26 @@ def conditions(strings, components, tasks, languages, check):
             ("check", strings[check])]
 
 
+def windows_version(fixed, offset):
+    """A TSetupVersionData as the documentation writes it, such as 6.1sp1, or nothing when it isn't set. The
+    version of Windows 9x that comes first is ignored, because no engine since 5.5 runs there."""
+    version, pack = struct.unpack_from("<IH", fixed, offset + 4)
+    if not version and not pack:
+        return ""
+    build = f".{version & 0xFFFF}" if version & 0xFFFF else ""
+    minor = f".{pack & 0xFF}" if pack & 0xFF else ""
+    return f"{version >> 24}.{version >> 16 & 0xFF}{build}" + (f"sp{pack >> 8}{minor}" if pack else "")
+
+
+def hooks(installer, entry, before, after, versions=0):
+    """The code that runs with the entry and the versions of Windows it is limited to. The compiler copies the
+    limits of the whole installer into each entry, so only different ones are shown."""
+    limits = [windows_version(entry.fixed, versions + 10 * index) for index in range(2)]
+    shown = ["" if limit == general else limit or "any" for limit, general in zip(limits, installer.versions)]
+    return [("beforeinstall", entry.strings[before]), ("afterinstall", entry.strings[after]),
+            ("minversion", shown[0]), ("onlybelowversion", shown[1])]
+
+
 def command_info(installer, args):
     header = installer.header.strings
     locations = installer.locations
@@ -917,13 +955,18 @@ def command_info(installer, args):
     print(f"run\t{installer.counts['run']} on install, {installer.counts['uninstall_run']} on uninstall")
     print(f"registry\t{installer.counts['registry']}")
     print(f"code\t{len(installer.code)} bytes")
+    for name, version in zip(("min version", "only below version"), installer.versions):
+        if version:
+            print(f"{name}\tWindows {version}")
 
 
 def command_list(installer, args):
     for entry in installer.files:
         strings = entry.strings
         index = installer.file_location(entry)
-        extra = fields(*conditions(strings, FILE_COMPONENTS, FILE_TASKS, FILE_LANGUAGES, FILE_CHECK))
+        extra = fields(*conditions(strings, FILE_COMPONENTS, FILE_TASKS, FILE_LANGUAGES, FILE_CHECK),
+                       *hooks(installer, entry, FILE_CHECK + 2, FILE_CHECK + 1, 33 * installer.layout.file_ansi),
+                       ("flags", "dontcopy" if installer.file_options(entry, 2) & FILE_DONTCOPY else ""))
         if index >= 0:
             location = installer.locations[index]
             first = f"{location.size}\t{location.hash_name}:{location.digest.hex()}"
@@ -959,7 +1002,8 @@ def run_lines(installer, entries):
         lines.append(fields(("name", strings[RUN_NAME]), ("params", strings[RUN_PARAMS]),
                             ("workingdir", strings[RUN_DIR]), ("verb", strings[RUN_VERB]),
                             ("flags", " ".join(flags)),
-                            *conditions(strings, RUN_COMPONENTS, RUN_TASKS, RUN_LANGUAGES, RUN_CHECK)))
+                            *conditions(strings, RUN_COMPONENTS, RUN_TASKS, RUN_LANGUAGES, RUN_CHECK),
+                            *hooks(installer, entry, RUN_CHECK + 2, RUN_CHECK + 1)))
     return lines
 
 
@@ -975,16 +1019,18 @@ def registry_lines(installer):
                             ("name", strings[REG_VALUE_NAME]),
                             ("type", REG_TYPES[kind] if kind < len(REG_TYPES) else str(kind)),
                             ("data", strings[REG_VALUE_DATA]), ("flags", flags),
-                            *conditions(strings, REG_COMPONENTS, REG_TASKS, REG_LANGUAGES, REG_CHECK)))
+                            *conditions(strings, REG_COMPONENTS, REG_TASKS, REG_LANGUAGES, REG_CHECK),
+                            *hooks(installer, entry, REG_CHECK + 2, REG_CHECK + 1)))
     return lines
 
 
-def delete_lines(entries):
+def delete_lines(installer, entries):
     lines = []
     for entry in entries:
         kind = entry.fixed[20]
         lines.append(fields(("name", entry.strings[0]),
-                            ("type", DELETE_TYPES[kind] if kind < len(DELETE_TYPES) else str(kind))))
+                            ("type", DELETE_TYPES[kind] if kind < len(DELETE_TYPES) else str(kind)),
+                            *hooks(installer, entry, 6, 5)))
     return lines
 
 
@@ -993,10 +1039,13 @@ def command_actions(installer, args):
     print_section("UninstallRun", run_lines(installer, installer.uninstall_run))
     print_section("Registry", registry_lines(installer))
     print_section("Ini", [fields(("file", e.strings[0]), ("section", e.strings[1]), ("key", e.strings[2]),
-                                 ("value", e.strings[3])) for e in installer.ini])
-    print_section("InstallDelete", delete_lines(installer.install_delete))
-    print_section("UninstallDelete", delete_lines(installer.uninstall_delete))
-    print_section("Icons", [fields(("name", e.strings[0]), ("target", e.strings[1]), ("params", e.strings[2]))
+                                 ("value", e.strings[3]), *hooks(installer, e, 9, 8)) for e in installer.ini])
+    print_section("InstallDelete", delete_lines(installer, installer.install_delete))
+    print_section("UninstallDelete", delete_lines(installer, installer.uninstall_delete))
+    # From 6.1 on, the class ID of the toast activator comes before the versions.
+    icon_versions = 16 if installer.layout.icon_fixed == 48 else 0
+    print_section("Icons", [fields(("name", e.strings[0]), ("target", e.strings[1]), ("params", e.strings[2]),
+                                   *hooks(installer, e, 11, 10, icon_versions))
                             for e in installer.icons])
     registered = []
     external = []
@@ -1365,11 +1414,12 @@ def command_disasm(installer, args):
     if is_64bit is None:
         try:
             is_64bit = engine_is_64bit(installer)
-        except InnoError:
+        except (InnoError, lzma.LZMAError):
             is_64bit = None  # only an Extended constant depends on it
     script = Script(code, is_64bit)
     print(f"build\t{script.build}")
-    print(f"procedures\t{len(script.procs)}, main is {script.proc_name(script.main) if script.procs else 'absent'}")
+    print(f"procedures\t{len(script.procs)}, "
+          f"main is {'absent' if script.main == IFPS_NO_MAIN or not script.procs else script.proc_name(script.main)}")
     # This list is what the script can reach. Anything absent from it can't run.
     print_section("External", [f"{index}\t{script.proc_name(index)}" for index, proc in enumerate(script.procs) if proc[0]])
     print_section("Variables", [f"G{index}\t{script._type_name(kind)}\t{escape(name)}".rstrip("\t")
@@ -1403,7 +1453,7 @@ def engine_is_64bit(installer):
     if engine[:2] != b"MZ" or len(engine) < 0x40:
         raise InnoError("the engine isn't a Windows program, so the bitness of the script is unknown")
     pe = struct.unpack_from("<I", engine, 0x3C)[0]
-    if engine[pe:pe + 4] != b"PE\0\0":
+    if engine[pe:pe + 4] != b"PE\0\0" or pe + 6 > len(engine):
         raise InnoError("the engine isn't a Windows program, so the bitness of the script is unknown")
     return struct.unpack_from("<H", engine, pe + 4)[0] == IMAGE_FILE_MACHINE_AMD64
 
