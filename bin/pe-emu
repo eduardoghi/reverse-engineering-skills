@@ -1,0 +1,639 @@
+#!/usr/bin/env python3
+"""Run functions of a Windows PE file (x86 or x64) in an emulator, outside the program.
+
+The emulator is the executable in bin/native/<os>-<arch>/, written by src/pe-emu/build.py. This launcher passes call,
+serve and their options to it, and adds run, which starts serve and gives a Python script an Emu that talks to it.
+Nothing is compiled or downloaded here.
+"""
+import contextlib
+import errno
+import functools
+import io
+import json
+import math
+import operator
+import os
+import platform
+import runpy
+import signal
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import traceback
+import weakref
+
+ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))  # also when run through a link
+ARCHES = {'x86_64': 'amd64', 'amd64': 'amd64', 'aarch64': 'arm64', 'arm64': 'arm64'}
+TYPES = {'u8': 'B', 'i8': 'b', 'u16': 'H', 'i16': 'h', 'u32': 'I', 'i32': 'i', 'u64': 'Q', 'i64': 'q',
+         'f32': 'f', 'f64': 'd'}
+M64 = (1 << 64) - 1
+INT_ARGS = ('rcx', 'rdx', 'r8', 'r9')
+OPTIONS = ('names', 'base', 'fpcw', 'heap', 'max-instructions', 'max-seconds', 'max-memory')
+CASES = 1 << 14     # in one request, which has a limit of values
+CTRL_C = 0xC000013A, -signal.SIGINT     # exit status of a process that it ended
+READER_STOPPED = 141    # what a shell reports for a program that SIGPIPE ends, also given by the executable
+RUN_HELP = """\
+    pe-emu run FILE SCRIPT [ARGS...]    run a Python script that gets emu, Emu, F32, F64, I64 and Fault
+
+run takes the options of both, before SCRIPT. A script opens another file with Emu(path), which takes them as names=,
+base=, fpcw=, heap=, max_instructions=, max_seconds= and max_memory=, and none from the command line.
+"""
+
+
+class F32(float):
+    """A float argument passed as a 32-bit value, which is also what a plain float does."""
+
+
+class F64(float):
+    """A float argument passed as a 64-bit value."""
+
+
+class I64(int):
+    """A 64-bit integer argument, two stack slots on x86 and never in a register."""
+
+
+class Fault(Exception):
+    """The emulated code stopped. The message says where and what it needed."""
+
+
+class Snapshot:
+    """A saved state, for restore, changes and the restore of calls."""
+
+    def __init__(self, number):
+        self.id = number
+
+
+def executable():
+    system = platform.system().lower()
+    folder = f'{system}-{ARCHES.get(platform.machine().lower(), platform.machine())}'
+    path = os.path.join(ROOT, 'bin', 'native', folder, 'pe-emu.exe' if system == 'windows' else 'pe-emu')
+    if not os.path.isfile(path):
+        python = 'python' if os.name == 'nt' else 'python3'
+        raise FileNotFoundError(f'no executable at {path}\nBuild it once with\n'
+                                f'  {python} {os.path.join(ROOT, "src", "pe-emu", "build.py")}')
+    return path
+
+
+@functools.lru_cache(maxsize=None)
+def _job():
+    """A Windows job, which kills its processes when this one ends, however it ends."""
+    import ctypes
+    from ctypes import wintypes
+
+    kernel = ctypes.WinDLL('kernel32')
+    kernel.CreateJobObjectW.restype = wintypes.HANDLE
+    kernel.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+    kernel.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+    job = kernel.CreateJobObjectW(None, None)
+    limits = ctypes.create_string_buffer(144 if ctypes.sizeof(ctypes.c_void_p) == 8 else 112)
+    limits[17] = 0x20       # LimitFlags at byte 16 is 0x2000, kill on close
+    kernel.SetInformationJobObject(job, 9, limits, len(limits))
+    return functools.partial(kernel.AssignProcessToJobObject, job)
+
+
+def _start(command, **options):
+    """Start the executable so that it doesn't outlive this process, even one killed during a long call."""
+    # Linux sends the signal when the thread that started the process ends, so only the main one asks for it
+    if sys.platform == 'linux' and threading.current_thread() is threading.main_thread():
+        import ctypes
+
+        libc = ctypes.CDLL(None)
+        options['preexec_fn'] = lambda: libc.prctl(1, signal.SIGKILL)    # PR_SET_PDEATHSIG
+    assign = _job() if os.name == 'nt' else None    # made before, so the assignment follows the start at once
+    process = subprocess.Popen(command, **options)
+    if assign:
+        assign(int(process._handle))
+    return process
+
+
+def _status(number):
+    """Windows ends a program that crashes with a number that is only known in hexadecimal."""
+    return hex(number) if number and number > 255 else number
+
+
+def _stop(process):
+    process.kill()
+    process.wait()
+    for pipe in (process.stdin, process.stdout):
+        with contextlib.suppress(OSError):
+            pipe.close()
+
+
+def _bits(kind, value):
+    """The raw bits of a float, which is how the protocol carries it."""
+    return int.from_bytes(struct.pack('<' + TYPES[kind], value), 'little')
+
+
+def _integer(value):
+    """An integer that the protocol can carry, where a negative one means its two's complement."""
+    number = operator.index(value)
+    if not -1 << 63 <= number <= M64:
+        raise OverflowError(f"{number:#x} doesn't fit in 64 bits")
+    return number
+
+
+def _argument(value):
+    if isinstance(value, float):
+        kind = 'f64' if isinstance(value, F64) else 'f32'
+        return [kind, _bits(kind, value)]
+    return ['i64' if isinstance(value, I64) else 'int', _integer(value)]
+
+
+def _raw(value, ret):
+    """The result of a handler or of a stub, as the protocol carries it."""
+    if ret in ('f32', 'f64'):
+        return _bits(ret, value)
+    if isinstance(value, float):
+        raise TypeError(f"{value!r} is a float and the result of this function is ret={ret!r}. "
+                        "Give ret='f32' or ret='f64' to what replaces it")
+    return _integer(value)
+
+
+def _values(raw, ret):
+    """The results of calls. A float of any size comes as the bits of a 64-bit one."""
+    return [struct.unpack('<d', bits.to_bytes(8, 'little'))[0] for bits in raw] if ret in ('f32', 'f64') else raw
+
+
+def _line(message):
+    """A request, also with integers of other libraries."""
+    return json.dumps(message, separators=(',', ':'), default=operator.index, allow_nan=False).encode() + b'\n'
+
+
+def _options(addr, this, conv, ret, limit, instructions):
+    return dict(addr=addr, this=None if this is None else _integer(this), conv=conv, ret=ret, seconds=limit,
+                instructions=instructions)
+
+
+class Emu:
+    """A PE file in a pe-emu server of its own.
+
+    names is a file of "0xADDR Name" lines or a dict {address: name}, with the addresses of the file, which move with
+    base. The other options are those of the command line, as in max_seconds=60 or base=0x10000000.
+
+    An addr or a target can also be a text, as in the command line, with the name of an export or one of names. So
+    emu.call('Total') and emu.read('g_rates+8', 'f64') work. The this and the arguments of a call are always numbers.
+    """
+
+    def __init__(self, path, names=None, **options):
+        command = [executable(), 'serve']
+        for name, value in options.items():
+            if value is not None:
+                command += ['--' + name.replace('_', '-'), str(value)]
+        with tempfile.TemporaryDirectory() as folder:    # the server has read the names when it says hello
+            if isinstance(names, dict):
+                file = os.path.join(folder, 'names.txt')
+                with open(file, 'w', encoding='utf-8') as out:
+                    out.writelines(f'{address:#010x} {" ".join(name.split())}\n' for address, name in names.items())
+                names = file
+            if names is not None:
+                command += ['--names', os.fspath(names)]
+            self._process = _start(command + ['--', os.fspath(path)], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+            self.close = weakref.finalize(self, _stop, self._process)    # also runs when the script ends
+            hello = self._receive()
+        if 'error' in hello:
+            self.close()
+            raise ValueError(hello['error'])
+        self.x64, self.base, self.size = hello['x64'], hello['base'], hello['size']
+        self.teb, self.heap = hello['teb'], hello['heap']
+        self.ptr, self.word = (8, 'u64') if self.x64 else (4, 'u32')
+        self._handlers, self._depth = [], 0
+        self._states, self._forgotten = weakref.WeakSet(), []
+
+    # The protocol
+    def _send(self, line):
+        try:
+            self._process.stdin.write(line)
+            self._process.stdin.flush()
+        except (OSError, ValueError):
+            self._lost()
+
+    def _receive(self):
+        line = self._process.stdout.readline()
+        if not line.endswith(b'\n'):
+            self._lost()
+        return json.loads(line)
+
+    def _lost(self):
+        try:
+            status = self._process.wait(5)
+        except subprocess.TimeoutExpired:
+            status = None
+        self.close()
+        if status in CTRL_C:        # the server got the same one
+            raise KeyboardInterrupt
+        raise RuntimeError(f'the pe-emu server stopped, exit status {_status(status)}')
+
+    def _request(self, op, **fields):
+        """Send a request and return its reply, running the handlers that the server asks for on the way."""
+        if not self.close.alive:
+            raise RuntimeError('the pe-emu server of this Emu was already stopped')
+        # A field that can't be sent is an error of the caller, and the server doesn't have to know
+        request = _line({'op': op, **{name: value for name, value in fields.items() if value is not None}})
+        failure = None
+        try:
+            self._send(request)
+            while 'handler' in (reply := self._receive()):
+                try:
+                    end = {'op': 'return', 'value': self._handle(reply)}
+                except BaseException as error:
+                    failure, end = error, {'op': 'fail', 'message': type(error).__name__}
+                    if not self.close.alive:
+                        break
+                self._send(_line(end))
+        except BaseException:
+            self.close()        # the conversation was cut halfway
+            raise
+        if 'case' in reply:     # one of many calls, which says which one it was
+            return {**reply, 'failure': failure}
+        if failure is not None:
+            raise failure       # as itself, and not as the fault that the server made of it
+        if 'error' in reply:
+            raise ValueError(reply['error'])
+        if 'fault' in reply:
+            raise Fault(reply['fault'])
+        return reply
+
+    def _handle(self, message):
+        function, ret = self._handlers[message['handler']]
+        self._depth += 1
+        try:
+            result = function(self, Args(self, message['sp'], message['regs']))
+        finally:
+            self._depth -= 1
+        return _raw(0 if result is None else result, ret)
+
+    def _register(self, function, ret):
+        self._handlers.append((function, ret))
+        return len(self._handlers) - 1
+
+    # Memory
+    def alloc(self, size, name=None, align=16):
+        return self._request('alloc', size=size, name=name, align=align)['addr']
+
+    def label(self, addr, size, name):
+        """Name a block that already exists. Returns its address."""
+        return self._request('label', addr=addr, size=size, name=name)['addr']
+
+    def load(self, addr, size):
+        """Bytes of memory."""
+        return bytes.fromhex(self._request('read', addr=addr, size=size)['data'])
+
+    def read(self, addr, kind, n=1):
+        values = struct.unpack(f'<{n}{TYPES[kind]}', self.load(addr, struct.calcsize(TYPES[kind]) * n))
+        return values[0] if n == 1 else values
+
+    def write(self, addr, kind, *values):
+        raw = struct.pack(f'<{len(values)}{TYPES[kind]}', *values)
+        self._request('write', addr=addr, data=raw.hex())
+
+    def ptr_write(self, addr, *values):
+        self.write(addr, self.word, *values)
+
+    def data(self, raw, name=None):
+        address = self.alloc(len(raw), name)
+        self._request('write', addr=address, data=bytes(raw).hex())
+        return address
+
+    def patch(self, addr, code):
+        """Write code, also over code that already ran."""
+        self._request('patch', addr=addr, data=bytes(code).hex())
+
+    def unlock(self, addr, size):
+        """Let the code write to pages of the image that are read-only, as VirtualProtect does."""
+        self._request('unlock', addr=addr, size=size)
+
+    def where(self, addr):
+        """An address with the block or function that holds it."""
+        return self._request('where', addr=addr)['text']
+
+    @functools.cached_property
+    def names(self):
+        """Names by address, each one as messages have it. With a base, the addresses are the ones there, and not those
+        that names= takes."""
+        found = {}
+        for address, name in self._request('names')['names']:
+            found.setdefault(address, name)
+        return found
+
+    @functools.cached_property
+    def import_names(self):
+        """Address of the slot of each import, by 'dll!Name' with the DLL in lowercase and the name as in the file."""
+        return self._request('imports')['imports']
+
+    # Replacing functions
+    def callback(self, fn, ret='int', pops=None):
+        """Address that runs fn(emu, args) when the code calls it. A text gives that function of the C library or of
+        Windows, which knows its result and what it pops."""
+        if isinstance(fn, str):
+            return self._request('callback', builtin=fn, pops=pops)['addr']
+        return self._request('callback', handler=self._register(fn, ret), ret=ret, pops=pops)['addr']
+
+    def on(self, target, fn, ret='int', pops=None):
+        """Run fn(emu, args) instead of a function (its address or name) or an import ('dll!name'). A text in the place
+        of fn gives a function as in callback, for a C library that is inside the file."""
+        if isinstance(fn, str):
+            self._request('on', target=target, builtin=fn, pops=pops)
+        else:
+            self._request('on', target=target, handler=self._register(fn, ret), ret=ret, pops=pops)
+
+    def stub(self, addr, value=0, ret='int', pops=None):
+        """Make a function return a constant and count its calls, see stub_calls."""
+        self._request('stub', addr=addr, value=_raw(value, ret), ret=ret, pops=pops)
+
+    def stub_calls(self, addr):
+        return self._request('stub_calls', addr=addr)['count']
+
+    # State
+    def snapshot(self):
+        """Save the state. The server drops it when the script no longer holds what this returns."""
+        while self._forgotten:
+            self._request('forget', id=self._forgotten.pop())
+        state = Snapshot(self._request('snapshot')['id'])
+        weakref.finalize(state, self._forgotten.append, state.id)
+        self._states.add(state)
+        return state
+
+    def _saved(self, state):
+        """The number of a state. Another Emu gives the same numbers to its own."""
+        if state not in self._states:
+            raise ValueError('this is not a state that this Emu saved')
+        return state.id
+
+    def restore(self, state):
+        self._request('restore', id=self._saved(state))
+
+    def changes(self, before, limit=40):
+        """Dwords that differ from a snapshot, as (address, old, new), up to limit, which can be 100000."""
+        reply = self._request('changes', id=self._saved(before), limit=limit)
+        changes = [(address, bytes.fromhex(old), bytes.fromhex(new)) for address, old, new in reply['changes']]
+        if reply['more']:
+            print(f'pe-emu: only {len(changes)} changes are listed, and there are more', file=sys.stderr)
+        return changes
+
+    # Running
+    def call(self, addr, *args, this=None, conv=None, ret='int', limit=None, instructions=None, trace=None,
+             reads=None):
+        """Call a function and return its result. Ints and floats go where the convention puts them.
+
+        ret is f32, f64, bool, i8 to i64 or u8 to u64, or int for the whole register without a sign. limit is in
+        seconds. trace is a list that gets the functions entered, and reads one that gets the fields of blocks that
+        the code read, as (address, size). A call that faults leaves both as they were.
+        """
+        reply = self._request('call', args=[_argument(value) for value in args],
+                              trace=None if trace is None else True, reads=None if reads is None else True,
+                              **_options(addr, this, conv, ret, limit, instructions))
+        for name, out in (('trace', trace), ('reads', reads)):
+            if out is None:
+                continue
+            found = [tuple(item) if isinstance(item, list) else item for item in reply.get(name, ())]
+            seen = set(out)
+            out.extend(item for item in found if item not in seen)
+            if reply.get(name + '_cut'):
+                print(f'pe-emu: only {len(found)} entries of {name} are listed', file=sys.stderr)
+        return _values([reply['value']], ret)[0]
+
+    def calls(self, addr, cases, *, this=None, conv=None, ret='int', limit=None, instructions=None, restore=None):
+        """Call a function once per list of arguments, thousands of them in each request, and return the results.
+
+        The limits are of each call. restore is a snapshot to go back to before each one. What stops them, a Fault, the
+        ValueError of a call that can't be made or the exception of a handler, has the index of its case in case and the
+        results before it in values.
+        """
+        cases, values = list(cases), []
+        ready = [[_argument(value) for value in case] for case in cases]    # a bad one is refused before any call
+        size = max(1, CASES // (1 + max(map(len, cases), default=0) // 16))
+        for start in range(0, len(cases), size):
+            reply = self._request('calls', cases=ready[start:start + size],
+                                  restore=None if restore is None else self._saved(restore),
+                                  **_options(addr, this, conv, ret, limit, instructions))
+            values += _values(reply['values'], ret)
+            if 'case' in reply:
+                index, error = start + reply['case'], reply['failure']
+                where = f'in case {index}, {cases[index]!r}'
+                if error is None:
+                    kind = Fault if 'fault' in reply else ValueError
+                    error = kind(f'{reply.get("fault") or reply["error"]}\n  {where}')
+                else:
+                    with contextlib.suppress(AttributeError):       # a frozen one takes no notes
+                        error.add_note(where)
+                with contextlib.suppress(AttributeError):
+                    error.case, error.values = index, values
+                raise error
+        return values
+
+    def compare(self, addr, model, cases, **kw):
+        """Run the function and a Python model of it on the same arguments. Returns the number of cases, the largest
+        relative difference and the first case that differs, with the result of the function before the one of the
+        model. The difference is infinite when only one of the two is a number.
+
+        The model runs after all the calls. Inside a handler, or with trace or reads, each call is followed by its
+        model.
+        """
+        cases = list(cases)
+        if self._depth or 'trace' in kw or 'reads' in kw:
+            results = (self.call(addr, *case, **kw) for case in cases)
+        else:
+            results = self.calls(addr, cases, **kw)
+        worst, first = 0.0, None
+        for case, got in zip(cases, results):
+            want = model(*case)
+            if got != want and not (got != got and want != want):
+                first = first or (case, got, want)
+                difference = abs(got - want) / max(abs(want), 1e-300)
+                worst = max(worst, math.inf if math.isnan(difference) else difference)
+        return len(cases), worst, first
+
+
+class Args:
+    """Arguments of a replaced function, read by position."""
+
+    def __init__(self, emu, sp, regs):
+        self.e, self.sp, self.regs = emu, sp + emu.ptr, regs
+
+    @property
+    def this(self):
+        return self.regs['rcx' if self.e.x64 else 'ecx']
+
+    def int(self, i):
+        if self.e.x64 and i < 4:
+            return self.regs[INT_ARGS[i]]
+        return self.e.read(self.sp + i * self.e.ptr, self.e.word)
+
+    def _float(self, i, kind, at):
+        if self.e.x64 and i < 4:
+            return struct.unpack_from('<' + TYPES[kind], self.regs[f'xmm{i}'].to_bytes(8, 'little'))[0]
+        return self.e.read(self.sp + at, kind)
+
+    def f32(self, i):
+        return self._float(i, 'f32', i * self.e.ptr)
+
+    def f64(self, i, dword=None):
+        """On x86, dword is the position in 4-byte slots when an earlier argument isn't a double."""
+        return self._float(i, 'f64', i * 8 if dword is None else dword * 4)
+
+    def text(self, i):
+        start, raw = self.int(i), bytearray()
+        while 0 not in raw:     # aligned pieces never reach a page that the string doesn't
+            at = start + len(raw)
+            raw += self.e.load(at, 256 - at % 256)
+        return raw[:raw.index(0)].decode('latin1')
+
+    def rest(self, i):
+        """Address of the arguments from i on, for a function with a variable number of them."""
+        if self.e.x64:
+            self.e.write(self.sp, 'u64', *map(self.int, range(4)))
+        return self.sp + i * self.e.ptr
+
+
+class _ReaderStopped(BrokenPipeError):
+    """The reader of the output, such as head, stopped early. A pipe or a file of a script gives other errors."""
+
+
+class _Output(io.FileIO):
+    """Standard output or error, which knows when its reader stopped."""
+
+    stopped = set()     # descriptors
+
+    def write(self, data):
+        try:
+            return super().write(data)
+        except OSError as error:
+            if isinstance(error, BrokenPipeError) or os.name == 'nt' and error.errno == errno.EINVAL:
+                _Output.stopped.add(self.fileno())
+                raise _ReaderStopped(errno.EPIPE, 'nobody reads the output') from None
+            raise
+
+
+def _open_outputs():
+    """As in the other tools, write UTF-8 on every system unless PYTHONIOENCODING asks for another encoding. A character
+    that it lacks prints as its escape, except when an error handler was asked for too, and always in stderr."""
+    encoding, _, handler = os.environ.get('PYTHONIOENCODING', '').partition(':')
+    for number, name, errors in ((1, 'stdout', handler), (2, 'stderr', '')):
+        stream = getattr(sys, name)
+        text = dict(encoding=encoding or 'utf-8', errors=errors or 'backslashreplace')
+        if stream is None:      # the caller closed it, and the emulator needs one too
+            os.dup2(os.open(os.devnull, os.O_WRONLY), number)
+        elif stream.isatty():       # Python knows the encoding of a terminal, which on Windows is always UTF-8
+            stream.reconfigure(errors=text['errors'])
+            continue
+        raw, unbuffered = _Output(number, 'w', closefd=False), getattr(stream, 'write_through', False)
+        stream = io.TextIOWrapper(raw if unbuffered else io.BufferedWriter(raw), write_through=unbuffered,
+                                  line_buffering=name == 'stderr', **text)
+        # The second name keeps it open when a script puts another one over the same buffer
+        setattr(sys, name, stream)
+        setattr(sys, f'__{name}__', stream)
+
+
+def _flush():
+    """Write what is left of the output. A script can have closed it or put something else there."""
+    for stream in (sys.__stdout__, sys.stdout):
+        with contextlib.suppress(AttributeError, ValueError, _ReaderStopped):
+            stream.flush()
+
+
+def _report(error):
+    """Say what stopped a script, with its own lines and none of the launcher. Returns the exit status."""
+    if isinstance(error, _ReaderStopped):
+        raise error
+    _flush()
+    frames = [frame for frame in traceback.extract_tb(error.__traceback__)
+              if frame.filename not in (__file__, runpy.__file__) and not frame.filename.startswith('<frozen')]
+    if isinstance(error, Fault):
+        text = f'fault {error}\n'
+        if frames:
+            text += f'  at {os.path.basename(frames[-1].filename)}:{frames[-1].lineno}  {frames[-1].line}\n'
+        for stream in (sys.__stdout__, sys.stdout, sys.__stderr__):
+            with contextlib.suppress(AttributeError, ValueError):       # as in _flush
+                stream.write(text)
+                break
+        return 1
+    lines = traceback.format_list(frames) + traceback.format_exception_only(type(error), error)
+    sys.stderr.write(''.join(lines))
+    return 130 if isinstance(error, KeyboardInterrupt) else 1
+
+
+def run(arguments):
+    """pe-emu run FILE SCRIPT [ARGS...]"""
+    found, rest, options = [], list(arguments), {}
+    while rest and len(found) < 2:
+        argument = rest.pop(0)
+        if argument in ('-h', '--help'):
+            sys.stdout.write(RUN_HELP)
+            return 0
+        if argument == '--':        # what follows are names, whatever they look like
+            count = 2 - len(found)
+            found, rest = found + rest[:count], rest[count:]
+            break
+        if not argument.startswith('--'):
+            found.append(argument)
+            continue
+        name, equals, value = argument[2:].partition('=')
+        if name not in OPTIONS or not (equals or rest):
+            sys.stderr.write(f'pe-emu: {argument} is not an option of run, or its value is missing\n')
+            return 2
+        options[name.replace('-', '_')] = value if equals else rest.pop(0)
+    if len(found) < 2 or not os.path.exists(found[1]):
+        what = f'there is no script at {found[1]}' if len(found) == 2 else 'run needs FILE and SCRIPT'
+        sys.stderr.write(f'pe-emu: {what}\n')
+        return 2
+    file, script = found
+    try:
+        emu = Emu(file, **options)
+    except (OSError, RuntimeError, ValueError) as error:
+        sys.stderr.write(f'pe-emu: {error}\n')
+        return 2
+    sys.argv = [script, *rest]
+    if not (sys.flags.isolated or getattr(sys.flags, 'safe_path', False)):
+        sys.path[0] = os.path.dirname(os.path.realpath(script))     # as when python runs it, for its modules
+    try:
+        runpy.run_path(script, dict(emu=emu, Emu=Emu, F32=F32, F64=F64, I64=I64, Fault=Fault), '__main__')
+    except SystemExit:
+        raise
+    except BaseException as error:
+        return _report(error)
+    finally:
+        emu.close()
+    return 0
+
+
+def main(arguments):
+    try:
+        path = executable()
+    except FileNotFoundError as error:
+        sys.stderr.write(f'pe-emu: {error}\n')
+        return 2
+    if arguments[:1] == ['run']:
+        return run(arguments[1:])
+    if arguments[:1] in (['-h'], ['--help']):
+        status = subprocess.call([path, *arguments])
+        if not status:
+            sys.stdout.buffer.write(b'\n' + RUN_HELP.encode())
+        return status
+    if os.name != 'nt':
+        os.execv(path, [path, *arguments])
+    with _start([path, *arguments]) as process:
+        status = process.wait()
+    if status not in (0, 1, 2, READER_STOPPED, *CTRL_C):
+        sys.stderr.write(f'pe-emu: the emulator itself failed, with exit status {_status(status)}\n')
+    return status
+
+
+if __name__ == '__main__':
+    _open_outputs()
+    try:
+        try:
+            status = main(sys.argv[1:])
+        except SystemExit as stop:      # from a script
+            status = stop.code
+        _flush()
+    except KeyboardInterrupt:       # outside a script there is nothing to show
+        status = 130
+    except _ReaderStopped:
+        status = None
+    for number in tuple(_Output.stopped):       # a thread can still add one
+        if status is None or isinstance(status, int):       # Python writes the text of sys.exit('text') in stderr
+            status = READER_STOPPED
+        os.dup2(os.open(os.devnull, os.O_WRONLY), number)       # or the last flush complains
+    sys.exit(status)

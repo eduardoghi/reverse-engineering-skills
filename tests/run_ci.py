@@ -1,12 +1,19 @@
-"""Run the unittest suite and fail on skips."""
+"""Run the unittest suite and fail on skips.
+
+usage: run_ci.py [FOLDER]
+
+Without a folder it runs the tests next to this file. tests/ghidra is not a package, so it only runs
+when given.
+"""
 
 import sys
 import unittest
 from pathlib import Path
 
 
-def main():
-    suite = unittest.defaultTestLoader.discover(str(Path(__file__).resolve().parent))
+def main(argv):
+    folder = Path(argv[0]) if argv else Path(__file__).parent
+    suite = unittest.defaultTestLoader.discover(str(folder.resolve()))
     if not suite.countTestCases():
         print("No tests discovered.", file=sys.stderr)
         return 1
@@ -18,4 +25,4 @@ def main():
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(main(sys.argv[1:]))

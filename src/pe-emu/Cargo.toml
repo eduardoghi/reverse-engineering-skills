@@ -1,0 +1,17 @@
+[package]
+name = "pe-emu"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+license = "MIT"
+publish = false
+
+[dependencies]
+iced-x86 = { version = "=1.22.0", default-features = false, features = ["std", "decoder", "instr_info", "intel"] }
+lexopt = "=0.3.2"
+memchr = "=2.8.4"
+serde_json = { version = "=1.0.157", default-features = false, features = ["std"] }
+unicorn-engine = { version = "=2.1.5", default-features = false, features = ["arch_x86"] }
+
+[profile.release]
+strip = "debuginfo"
