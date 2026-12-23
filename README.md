@@ -74,7 +74,9 @@ and game files. New skills get added as they're needed.
 - `bin/hsp-unpack` reads standalone AX files from the official Windows HSP releases through 3.7 and DPMX
   archives through HSP 3.6 without running them. It lists archive entries (`list`), shows DLL imports,
   COM interfaces and vtable slots, plug-ins, module names and DS text candidates (`script`),
-  disassembles the bytecode (`disasm`), and writes archive files (`extract`).
+  disassembles the bytecode (`disasm`), and writes archive files (`extract`). It reads the archive that an
+  official runtime would open and exits with status 2 when that isn't certain. `--archive` reads the one at
+  a given offset.
 
 - `bin/go-inspect` reads the Go metadata of ELF, PE and Mach-O executables from Go 1.2 to the newest
   release, with or without symbols, without running them. It prints the compiler version, module,

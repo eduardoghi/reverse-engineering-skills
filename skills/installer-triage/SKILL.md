@@ -240,6 +240,18 @@ from the official Windows releases through HSP 3.7. When automatic encoding sele
 about ambiguity, use
 `--encoding` for text candidates or disassembled literals and `--metadata-encoding` for DLL,
 export and module names. Both commands look for the runtime's `start.ax` entry in a DPMX archive.
+
+`hsp-unpack` reads the archive that the options of the runtime point to and checks its checksum, as the
+runtime does. It exits with 2 when the program wouldn't run that archive, when the runtime was changed
+or compressed, as with UPX, which is common, or when the file has more than one archive with a `start.ax`.
+Don't read this as a file without a script. A program whose options point elsewhere can run a `start.ax`
+or `data.dpm` beside it, so look for one. `--archive=OFFSET` reads an archive that the message lists, to
+see what it holds, which may not be what runs.
+
+A runtime with changed code or data can open something else even when the status is 0. Compare its
+`.text`, `.rdata` and `.data` sections with the ones of the official runtime, `hsprt` or a `.hrt` file of
+the same HSP release. Only the 36 bytes of the options in `.data` differ in an ordinary program, while its
+icon and version change `.rsrc` and the sizes in the header.
 A `#regcmd` line is a plug-in DLL that the runtime loads and runs before the
 script starts. `list` marks the files packed with `#epack`, whose cipher isn't public, and `extract` writes
 them as stored with `.encrypted` added, so their bytes say nothing about what they hold. HSP 3.7 programs
