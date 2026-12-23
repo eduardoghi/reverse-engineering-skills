@@ -233,7 +233,11 @@ class StateTest(ProcessCase):
     def test_a_process_that_ends(self):
         emu = self.open()
         emu.call(self.read, self.process.pages)
-        self.process.end()
+        self.process.child.kill()
+        if os.name == 'nt':
+            self.process.child.wait()
+        else:       # its number can go to another program after a wait that collects it
+            os.waitid(os.P_PID, self.process.pid, os.WEXITED | os.WNOWAIT)
         self.assertEqual(emu.call(self.read, self.process.pages), 0x5A5A5A5A5A5A5A5A)
         self.assertEqual(emu.call(self.five), 5)
         ended = f'process {self.process.pid} has ended'
@@ -242,7 +246,7 @@ class StateTest(ProcessCase):
         for ask in (lambda: emu.use_code('live'), emu.code_changes, lambda: emu.load(self.overlay, 4)):
             with self.assertRaisesRegex(ValueError, ended):
                 ask()
-        with self.assertRaisesRegex(ValueError, 'has ended|there is no process'):
+        with self.assertRaisesRegex(ValueError, ended):
             self.open()
 
     def test_the_memory_of_the_process_does_not_change(self):

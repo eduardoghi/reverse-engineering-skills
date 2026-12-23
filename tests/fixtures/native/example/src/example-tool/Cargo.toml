@@ -1,0 +1,29 @@
+[package]
+name = "example-tool"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+license = "MIT"
+publish = false
+
+[package.metadata.native]
+tests = ["test_example_tool"]
+
+[package.metadata.native.differs]
+"test_example_tool.UsageTests.test_an_abbreviated_option_is_accepted" = "Options are written in full."
+
+[dependencies]
+lexopt = "=0.3.2"
+
+[lints.clippy]
+arithmetic_side_effects = "deny"
+expect_used = "deny"
+indexing_slicing = "deny"
+panic = "deny"
+unwrap_used = "deny"
+
+[profile.release]
+overflow-checks = true
+strip = "debuginfo"
+
+[workspace]

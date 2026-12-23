@@ -4,6 +4,7 @@
 
 use std::env;
 use std::fs;
+use std::io::Read;
 use std::time::Duration;
 #[cfg(windows)]
 use std::{
@@ -276,20 +277,23 @@ fn memory_that_goes_away_is_a_fault() {
     has(&fault(&process, pages, 16), "there is no memory there");
 
     let (pid, name) = (helper.pid(), own_name());
-    helper.child.kill().expect("it ends");
-    helper.child.wait().expect("it ended");
     let ended = format!("process {pid} has ended");
+    helper.child.kill().expect("it ends");
+    if cfg!(target_os = "linux") {
+        // After the wait, Linux can give the number to another program. The memory goes before the output closes
+        let mut rest = Vec::new();
+        helper.output.read_to_end(&mut rest).expect("it closes");
+        has(&refusal(Process::open(pid, &name)), &ended);
+    }
+    helper.child.wait().expect("it ended");
+    if cfg!(windows) {
+        // The number stays taken while the test has a handle to the process
+        has(&refusal(Process::open(pid, &name)), &ended);
+    }
     has(&fault(&process, pages, 16), &ended);
     has(&refusal(process.modules(TIME)), &ended);
     let range = process.free_range(0x1000, 0x1000, 0..1 << 32);
     has(&refusal(range), &ended);
-    let text = if cfg!(windows) {
-        // The number stays taken while the test has a handle to the process
-        ended
-    } else {
-        format!("there is no process {pid}")
-    };
-    has(&refusal(Process::open(pid, &name)), &text);
 }
 
 #[test]

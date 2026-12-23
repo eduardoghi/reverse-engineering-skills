@@ -67,6 +67,9 @@ pe-stacks --maps maps.txt --from 5012.3 --to 5017 perf.data   # perf timestamps,
 pe-stacks --maps maps.txt --module app.dll --depth 1 perf.data
 ```
 
+It ends with an error when `perf script` fails, the recording has no sample, or no sample has a copy of
+the user stack, which happens with a recording made without `--call-graph=dwarf`.
+
 Pick the busy window for `--from` and `--to` from the samples per second it prints. `--module` starts
 each path at the innermost frame of one image, which shows the function of the program that spends the
 time when most of the CPU is in the runtime library. A private function shows as the export before it
