@@ -711,6 +711,36 @@ class Failures(ToolCase):
         self.assertEqual((status, out), (2, ""))
         self.assertIn("only the installer can unpack it", err)
 
+    def test_a_solid_stream_where_the_installer_reads_its_own_output_is_refused(self):
+        # It goes back a byte at the end of a block, and at the start of a piece of 16 KiB that byte is of its output.
+        block = header([(DELETE, "x" * 80000), (RET,)])
+        whole = struct.pack("<I", len(block)) + block
+        for left, empty, expected in ((0, 0, 0), (1, 0, 2), (2, 0, 2), (3, 0, 0), (3, 1, 2), (4, 1, 2), (5, 1, 0)):
+            cut = 3 * 16384 - left
+            body = stored_deflate(whole, cut - 5)
+            if empty:
+                # A block of 10 bits that gives nothing goes before the next one.
+                body = body[:cut] + struct.pack("<H", 2 | body[cut] << 10) + body[cut + 1:]
+            with self.subTest(left=left, empty=empty):
+                self.assertEqual(self.run_tool(framed(body, len(block), code("deflate", True)))[0], expected)
+        # The end of a last block isn't one, and neither is the end of a block before the first full piece of output.
+        for body in (deflate_data(whole), stored_deflate(whole, 16384 - 1 - 5)):
+            self.assertEqual(self.run_tool(framed(body, len(block), code("deflate", True)))[0], 0)
+        # An installer with a stream for each file writes all of the header at once.
+        packed = stored_deflate(block, 3 * 16384 - 1 - 5)
+        body = struct.pack("<I", 0x80000000 | len(packed)) + packed
+        self.assertEqual(self.run_tool(framed(body, len(block), code("deflate")))[0], 0)
+        # Neither is a place in the middle of a last block, where the bits can still go on to its end. Zero bytes are half of
+        # this text and get the code 0, and the end of the block is rare and gets a code of ones only.
+        text = ""
+        for letter in "abcdefghijk":
+            text = text * 3 + letter
+        block = header([(DELETE, text[:44000]), (RET,)])
+        compressor = zlib.compressobj(9, zlib.DEFLATED, -15, 9, zlib.Z_HUFFMAN_ONLY)
+        body = compressor.compress(struct.pack("<I", len(block)) + block) + compressor.flush()
+        self.assertGreater(len(body), 16384)
+        self.assertEqual(self.run_tool(framed(body, len(block), code("deflate", True)))[0], 0)
+
     def test_a_header_of_another_size_is_refused(self):
         block = header([(DELETE, "a.txt"), (RET,)])
         for difference in (-1, 1):

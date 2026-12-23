@@ -82,6 +82,11 @@ LZMA, DEFLATE, BZIP2 = "LZMA", "deflate", "bzip2"
 METHOD_MARKS = {LZMA: (struct.pack("<I", 1846), struct.pack("<I", 2 * 1846)),
                 DEFLATE: (struct.pack("<29H", *range(3, 11), *(3 + (4 + n % 4 << n // 4 - 1) for n in range(8, 28)), 258),),
                 BZIP2: (struct.pack("<I", 900000),)}
+# The pieces in which an installer reads its data and writes what a solid stream gives (fileform.c).
+INPUT_PIECE, OUTPUT_PIECE = 16384, 32768
+# What a last block of deflate without compression that gives KNOWN has after its first byte.
+KNOWN = b"EndBlock"
+LAST_BLOCK = struct.pack("<2H", len(KNOWN), len(KNOWN) ^ 0xFFFF) + KNOWN
 MULTIPLY = re.compile(rb"(?=\x69[\xc0-\xff](..\0\0))", re.DOTALL)
 # NSIS_MAX_STRLEN of the official build with the shortest strings, in characters.
 SHORTEST_LIMIT = 1024
@@ -220,12 +225,41 @@ def lzma_stream(data, limit):
     return decoder.decompress(b"\0" + data[6:], max_length=limit)
 
 
-def unpack(method, data, limit):
+def reads_its_output(data, limit):
+    """Whether an installer with a solid deflate stream may read a byte of its output as data.
+
+    At the end of a block it goes back one byte when it has 8 bits or more that it didn't use (INFBLOCK.C). It can have at most
+    22, and when they are the last ones of a piece of the input and it stopped there because a piece of output was full, it
+    goes back to before the buffer of the input, where the buffer of the output ends. zlib doesn't tell where it would have
+    stopped, so every block that ends there after a full piece of output counts."""
+    decoder, done, size = zlib.decompressobj(-15), 0, 0
+    for end in range(INPUT_PIECE, len(data) + 1, INPUT_PIECE):
+        size += len(decoder.decompress(data[done:end - 3]))
+        done = end - 3
+        if decoder.eof or size >= limit:
+            break
+        tail = int.from_bytes(data[done:end], "little")
+        for used in range(2, 17):
+            # zlib doesn't tell where a block ends, so a last block goes on from each of these bits. It gives its own bytes and
+            # ends the stream only where a block can start.
+            probe = decoder.copy()
+            block = (tail & (1 << used) - 1 | 1 << used).to_bytes((used + 10) // 8, "little") + LAST_BLOCK
+            with contextlib.suppress(zlib.error):
+                given = probe.decompress(block)
+                if (probe.eof and not probe.unused_data and given.endswith(KNOWN)
+                        and OUTPUT_PIECE <= size + len(given) - len(KNOWN) < limit):
+                    return True
+    return False
+
+
+def unpack(method, data, limit, solid):
     """The first bytes that data gives, all of them or an error."""
     if method == BZIP2:
         raise NsisError("the header is compressed with bzip2, which this doesn't read")
     try:
         plain = lzma_stream(data, limit) if method == LZMA else zlib.decompressobj(-15).decompress(data, limit)
+        if method == DEFLATE and solid and reads_its_output(data, limit):
+            raise NsisError(UNREADABLE)
     except (lzma.LZMAError, zlib.error):
         # The installer goes on after some errors, such as a stored block with a wrong check of its length.
         raise NsisError(UNREADABLE) from None
@@ -280,13 +314,13 @@ def read_header(data, start, build):
 def header_block(body, size, method, solid):
     """The header at the start of the data of an installer with the code of this method."""
     if solid:
-        plain = unpack(method, body, size + 4)
+        plain = unpack(method, body, size + 4, solid)
         inside, plain = struct.unpack_from("<I", plain)[0], plain[4:]
     else:
         inside = struct.unpack_from("<I", body)[0] if len(body) >= 4 else 0
         packed = inside & ~COMPRESSED_FLAG
         if inside & COMPRESSED_FLAG and packed <= len(body) - 4:
-            return unpack(method, body[4:4 + packed], size)
+            return unpack(method, body[4:4 + packed], size, solid)
         plain = body[4:4 + size]
     if inside != size or len(plain) < size:
         raise NsisError("the header is cut or isn't of the size that the first header declares, which no compiler writes")
