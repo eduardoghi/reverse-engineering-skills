@@ -1,0 +1,188 @@
+//! Reads Unreal Engine save files (GVAS), compressed or not.
+
+#[path = "../../native/common/mod.rs"]
+mod common;
+mod cursor;
+mod error;
+mod input;
+mod native;
+mod output;
+mod props;
+mod save;
+mod tag;
+mod text;
+mod unpack;
+
+use std::io::{self, BufWriter, Write};
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::thread;
+
+use lexopt::prelude::*;
+
+use crate::common::{complain, escape, escape_os, output_failed, usage_error};
+use crate::error::{Error, Result};
+use crate::input::Input;
+use crate::output::Output;
+use crate::save::Save;
+
+const TOOL: &str = env!("CARGO_PKG_NAME");
+const VERSION: &str = concat!(env!("CARGO_PKG_NAME"), " ", env!("CARGO_PKG_VERSION"), "\n");
+const FAILURE: u8 = 1;
+/// Enough for the deepest nesting that props accepts, on systems whose main thread has less.
+const STACK: usize = 16 << 20;
+
+const ABOUT: &str = "Read Unreal Engine save files (GVAS), compressed or not.\n";
+
+const USAGE: &str = "\
+Usage:
+  ue-save props FILE [--depth N]   header and properties with their values
+  ue-save unpack FILE OUT          write the GVAS data of a compressed save
+";
+
+const DETAILS: &str = "\
+Options:
+  --depth N    levels of struct fields to list (default 0)
+  -h, --help   show this help
+  --version    show the version
+
+props prints the GVAS header and the top-level properties, one per line with
+name, type, size and value. Simple values are decoded, structs and arrays show
+their type and size. With --depth N, the fields of structs and of arrays of
+structs are listed N levels deep. The GUID of the save object follows when it
+has one, and any bytes after the object are counted.
+
+A save written by Unreal's SaveGame system starts with GVAS. Games may put it
+inside their own header and compress it in Unreal's chunk format, a 64-bit tag
+0x9E2A83C1 followed by the block size, the compressed and uncompressed totals,
+the size of each block and the blocks. Blocks are zlib or Oodle, and only zlib
+is read.
+
+Each zlib block has to be a complete stream of the size its table gives, and the
+table has to add up to the totals. A file that ends in the middle of a chunk is
+an error, but one cut right between two chunks looks complete to unpack, since
+the format doesn't store the total.
+
+Limits:
+  1 GiB of decompressed data, in up to 1048576 blocks of up to 64 MiB
+  1 GiB of listing, with structs up to 512 levels deep
+  16 MiB for a text, which is marked as unreadable past it, and 64 KiB for a name
+  256 MiB for a save that comes from a pipe
+
+Exit codes are 0 when the save was listed or unpacked, 1 when the file or one of its
+values couldn't be read or the output couldn't be written, 2 for a wrong command
+line and 141 when the reader of the output stops. A value that can't be read is
+marked in the listing, which goes on after it.
+";
+
+/// What the command line asks for.
+enum Request {
+    Print(String),
+    Read(Command),
+}
+
+struct Command {
+    file: PathBuf,
+    action: Action,
+}
+
+enum Action {
+    Props { depth: i64 },
+    Unpack { out: PathBuf },
+}
+
+fn main() -> ExitCode {
+    match thread::Builder::new().stack_size(STACK).spawn(tool) {
+        // A panic has already printed its message.
+        Ok(tool) => tool.join().unwrap_or(ExitCode::from(101)),
+        Err(error) => {
+            complain(TOOL, &format!("can't start: {error}"));
+            ExitCode::from(FAILURE)
+        }
+    }
+}
+
+fn tool() -> ExitCode {
+    let (done, file) = match parse(lexopt::Parser::from_env()) {
+        Ok(Request::Print(text)) => (print(&text), PathBuf::new()),
+        Ok(Request::Read(command)) => (run(&command), command.file),
+        Err(message) => return usage_error(TOOL, USAGE, &message),
+    };
+    match done {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(Error::Write(error)) => output_failed(TOOL, &error, FAILURE),
+        Err(Error::Malformed(message) | Error::Fatal(message)) => {
+            let file = escape_os(file.as_os_str());
+            complain(TOOL, &format!("{file}: {message}"));
+            ExitCode::from(FAILURE)
+        }
+    }
+}
+
+/// Reads the command line from left to right, so the first error or request for a text decides.
+fn parse(mut args: lexopt::Parser) -> std::result::Result<Request, String> {
+    let (mut command, mut depth) = (None, 0);
+    let mut names = Vec::new();
+    while let Some(arg) = args.next().map_err(|error| escape(&error.to_string()))? {
+        match (arg, command) {
+            (Short('h') | Long("help"), _) => {
+                return Ok(Request::Print(format!("{ABOUT}\n{USAGE}\n{DETAILS}")));
+            }
+            (Long("version"), _) => return Ok(Request::Print(VERSION.to_owned())),
+            (Value(name), None) => match name.to_str() {
+                Some("props") => command = Some(("props", 1)),
+                Some("unpack") => command = Some(("unpack", 2)),
+                _ => return Err(format!("unknown command {}", escape_os(&name))),
+            },
+            (Long("depth"), Some(("props", _))) => {
+                let value = args.value().map_err(|error| error.to_string())?;
+                depth = value
+                    .to_str()
+                    .and_then(|value| value.parse().ok())
+                    .ok_or_else(|| format!("--depth {} isn't a number", escape_os(&value)))?;
+            }
+            (Value(name), Some((_, count))) if names.len() < count => names.push(name),
+            (Value(name), _) => return Err(format!("unexpected argument {}", escape_os(&name))),
+            (Long(name), _) => return Err(format!("unknown option --{}", escape(name))),
+            (Short(name), _) => {
+                return Err(format!("unknown option -{}", escape(&name.to_string())));
+            }
+        }
+    }
+    let mut names = names.into_iter().map(PathBuf::from);
+    let (file, action) = match (command, names.next(), names.next()) {
+        (Some(("props", _)), Some(file), _) => (file, Action::Props { depth }),
+        (Some(_), Some(file), Some(out)) => (file, Action::Unpack { out }),
+        (Some(("props", _)), ..) => return Err("props needs a file".to_owned()),
+        (Some(_), ..) => return Err("unpack needs a file and an output file".to_owned()),
+        (None, ..) => return Err("no command given".to_owned()),
+    };
+    Ok(Request::Read(Command { file, action }))
+}
+
+fn run(command: &Command) -> Result<()> {
+    let input = Input::open(&command.file).map_err(|error| Error::Fatal(error.to_string()))?;
+    let warn = |message: &str| complain(TOOL, message);
+    let mut save = Save::open(input, warn)?;
+    let len = save.len();
+    match &command.action {
+        Action::Props { depth } => {
+            let mut out = Output::new(BufWriter::with_capacity(64 << 10, io::stdout().lock()));
+            let listed = props::print(&mut save, len, *depth, &mut out);
+            // What was read before an error comes out before its message.
+            out.flush().and(listed)
+        }
+        Action::Unpack { out } => {
+            unpack::unpack(&mut save, &command.file, out)?;
+            let out = escape_os(out.as_os_str());
+            complain(TOOL, &format!("{len} bytes of GVAS written to {out}"));
+            Ok(())
+        }
+    }
+}
+
+fn print(text: &str) -> Result<()> {
+    let mut stdout = io::stdout().lock();
+    let written = stdout.write_all(text.as_bytes());
+    written.and_then(|()| stdout.flush()).map_err(Error::Write)
+}
