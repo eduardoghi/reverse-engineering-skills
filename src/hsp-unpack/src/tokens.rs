@@ -212,6 +212,17 @@ mod tests {
     use crate::ax::tests::script;
 
     #[test]
+    fn strings_are_in_the_order_of_ds_and_each_one_once() {
+        let code = [STRING, 4, STRING, 2, STRING, 4, STRING, 0].map(u16::to_le_bytes);
+        let file = script(0, &[(16, code.as_flattened()), (24, b"a\0b\0c\0")]);
+        let script = Script::read(&file, None).unwrap();
+        let references = References::read(&script).unwrap();
+        assert!(references.literals(&script).eq([b"a", b"b", b"c"]));
+        let found = [0, 1, 2, 4].map(|start| references.literal(&script, start));
+        assert_eq!(found, [Some(&b"a"[..]), None, Some(b"b"), Some(b"c")]);
+    }
+
+    #[test]
     fn a_double_that_runs_past_the_end_explains_nothing() {
         let unexplained = |double: u16| {
             let code = [DNUM, double].map(u16::to_le_bytes);
