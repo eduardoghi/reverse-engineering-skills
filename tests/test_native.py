@@ -427,6 +427,49 @@ class NoticeTests(TreeTests):
             self.render(("a", "MIT", {}))
 
 
+class ChangedTests(TreeTests):
+    def setUp(self):
+        super().setUp()
+        self.manifest('tests = ["test_ue_data.ThingTest"]\ninputs = ["bin/table.tsv"]')
+        self.manifest('tests = ["test_perf"]\nsystems = ["linux"]', "perf-thing")
+        self.changed = load("changed")
+
+    def names(self, *paths):
+        jobs = self.changed.jobs(list(build.tools(self.root).values()), paths)
+        return [(job["tool"], job["target"].split("-")[2]) for job in jobs]
+
+    def test_a_change_picks_the_tools_that_it_can_affect(self):
+        both = [("ue-thing", "linux"), ("ue-thing", "windows")]
+        for path in ("src/ue-thing/src/main.rs", "bin/ue-thing", "bin/ue-thing.cmd", "bin/table.tsv", "tests/test_ue_data.py"):
+            with self.subTest(path):
+                self.assertEqual(self.names("README.md", path), both)
+        self.assertEqual(self.names("tests/test_perf.py"), [("perf-thing", "linux")])
+        self.assertEqual(self.names("README.md", "src/bpl-xref/src/lib.rs", "tests/test_native.py"), [])
+
+    def test_a_change_of_what_is_shared_picks_everything(self):
+        everything = [("example-tool", "linux"), ("example-tool", "windows"), ("perf-thing", "linux"),
+                      ("ue-thing", "linux"), ("ue-thing", "windows")]
+        for path in ("src/native/common/text.rs", "src/native/build.py", ".github/workflows/native-tools.yml",
+                     "tests/fixtures/ue/x.locres"):
+            with self.subTest(path):
+                self.assertEqual(self.names(path), everything)
+        jobs = self.changed.jobs(list(build.tools(self.root).values()), None)
+        self.assertEqual(len(jobs), len(everything))
+
+    def test_a_file_that_moved_counts_under_both_names(self):
+        def git(*arguments):
+            # Without the configuration of the user, which can have hooks and signatures. The file doesn't exist.
+            subprocess.run(["git", "-c", "user.name=a", "-c", "user.email=a@b", *arguments], cwd=self.root, check=True,
+                           capture_output=True, env={**os.environ, "GIT_CONFIG_GLOBAL": "none", "GIT_CONFIG_NOSYSTEM": "1"})
+
+        git("init")
+        git("add", "-A")
+        git("commit", "-m", "one")
+        git("mv", "src/ue-thing/src/main.rs", "ol\u00e1 there.rs")
+        git("commit", "-m", "two")
+        self.assertEqual(sorted(self.changed.changed_since("HEAD~1", self.root)), ["ol\u00e1 there.rs", "src/ue-thing/src/main.rs"])
+
+
 class PrintableTests(unittest.TestCase):
     def test_the_table_is_the_one_that_python_gives(self):
         table = (NATIVE / "common" / "printable.rs").read_text(encoding="utf-8")
