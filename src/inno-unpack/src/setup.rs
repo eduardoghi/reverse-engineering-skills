@@ -44,8 +44,10 @@ pub struct Entry<'a> {
 
 impl<'a> Entry<'a> {
     fn read(cursor: &mut Cursor<'a>, shape: Shape) -> Result<Self> {
-        let strings = (0..shape.strings).map(|_| cursor.utf16());
-        let strings = strings.collect::<Result<_>>()?;
+        let mut strings = Vec::with_capacity(shape.strings);
+        for _ in 0..shape.strings {
+            strings.push(cursor.utf16()?);
+        }
         for _ in 0..shape.ansi {
             cursor.blob()?;
         }
