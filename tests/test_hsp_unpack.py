@@ -117,12 +117,13 @@ def runtime_image(fill=b"", options=None, wide=False, fields=OPTIONS_FIELDS, nam
 def archive(files, encrypted=(), gap=0, names=0):
     """A DPMX archive. files holds pairs of name and bytes, and the script and the names in encrypted get the flag of
     #epack, as the compiler sets it. gap is the number of bytes between the table and the files, and names
-    how many of them the header gives to long names."""
+    how many of them the header gives to long names. A name that is text is stored in CP932."""
     table = bytearray()
     body = bytearray()
     for name, blob in files:
-        flag = 1 if name.endswith(".ax") or name in encrypted else 0
-        table += name.encode("cp932").ljust(16, b"\0") + struct.pack("<iIII", -1, flag, len(body), len(blob))
+        stored = name if isinstance(name, bytes) else name.encode("cp932")
+        flag = 1 if stored.endswith(b".ax") or name in encrypted else 0
+        table += stored.ljust(16, b"\0") + struct.pack("<iIII", -1, flag, len(body), len(blob))
         body += blob
     return b"DPMX" + struct.pack("<III", 16 + len(table) + gap, len(files), names) + bytes(table) + bytes(gap) + bytes(body)
 
@@ -819,6 +820,55 @@ class Extraction(ToolCase):
         target = Path(self.folder.name) / "out"
         self.assertEqual(self.run_tool("extract", path, target)[0], 0)
         self.assertEqual(os.listdir(target), ["日本語.txt"])
+
+    def test_encoding_that_the_names_fit_is_used_for_all_of_them(self):
+        only_western, only_japanese = "café.txt".encode("cp1252"), "設定.txt".encode("cp932")
+        for names, encoding, warning in (
+            ([only_western], "cp1252", ""),
+            ([only_japanese], "cp932", ""),
+            # One name that fits only one of them settles the others.
+            (["fähig.txt".encode("cp1252"), only_western], "cp1252", ""),
+            (["日本語.txt".encode("cp932"), only_japanese], "cp932", ""),
+            # A character for private use doesn't count as a fit.
+            (["niño.txt".encode("cp1252")], "cp1252", ""),
+            ([only_western, only_japanese], "cp932", "fit neither CP932 nor CP1252 throughout. Using cp932, with \\x"),
+        ):
+            with self.subTest(names=names):
+                self.assert_names(names, encoding, warning)
+
+    def test_names_that_fit_both_encodings_give_a_warning(self):
+        for name, encoding in (("fähig.txt", "cp1252"), ("AÇÃO.TXT", "cp1252"), ("cœur.txt", "cp1252"), ("STRAßE", "cp1252"),
+                               ("日本語.txt", "cp932"), ("テスト.txt", "cp932"), ("ﾃﾞﾓ.txt", "cp932"), ("齟齬", "cp932")):
+            with self.subTest(name=name):
+                self.assert_names([name.encode(encoding)], encoding, f"Using {encoding}. Use --name-encoding to override")
+
+    def test_encoding_asked_for_the_names_is_used_without_a_warning(self):
+        for encoding in ("cp932", "cp1252"):
+            with self.subTest(encoding=encoding):
+                names = ["fähig.txt".encode("cp1252"), b"\x81.txt"]
+                self.assert_names(names, encoding, "", "--name-encoding", encoding)
+
+    def assert_names(self, names, encoding, warning, *options):
+        path = self.write(archive([(name, b"text") for name in names]))
+        # A byte that doesn't fit keeps its number, so different names stay different.
+        expected = [name.decode(encoding, "backslashreplace") for name in names]
+        code, out, err = self.run_tool("list", path, *options)
+        self.assertEqual((code, out.splitlines()), (0, [f"4\t{name}" for name in expected]), err)
+        self.assertIn(warning, err)
+        self.assertEqual(bool(warning), bool(err), err)
+        with tempfile.TemporaryDirectory(dir=self.folder.name) as target:
+            code, _, extract_err = self.run_tool("extract", path, target, *options)
+            self.assertEqual((code, extract_err), (0, err))
+            self.assertEqual(sorted(os.listdir(target)), sorted(name.replace("\\", "_") for name in expected))
+
+    def test_names_that_read_the_same_are_all_kept(self):
+        # CP932 has the not sign in three places.
+        path = self.write(archive([(b"\x81\xca", b"one"), (b"\xfa\x54", b"two"), (b"\xee\xf9", b"three")]))
+        target = Path(self.folder.name) / "out"
+        code, _, err = self.run_tool("extract", path, target, "--name-encoding", "cp932")
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual({path.name: path.read_bytes() for path in target.iterdir()},
+                         {"￢": b"one", "￢~2": b"two", "￢~3": b"three"})
 
     def test_names_that_windows_takes_for_one_are_numbered(self):
         # A sigma at the end of a word has another lowercase.

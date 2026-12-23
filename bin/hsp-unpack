@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Read programs written in HSP (Hot Soup Processor) without running them.
 
-  hsp-unpack list FILE
+  hsp-unpack list FILE [--name-encoding ENCODING]
   hsp-unpack script FILE [--dump OUT] [--encoding ENCODING] [--metadata-encoding ENCODING]
   hsp-unpack disasm FILE [--hsp-version VERSION] [--encoding ENCODING] [--metadata-encoding ENCODING]
-  hsp-unpack extract FILE DIR
+  hsp-unpack extract FILE DIR [--name-encoding ENCODING]
 
 An HSP program is a stock runtime with a DPMX archive appended to it, so the PE on
 its own says nothing about what the program does and the overlay looks like a hidden
@@ -27,6 +27,11 @@ OpenHSP 3.6 can emit a different AX layout on Linux x86-64, outside this reader'
 start.ax can be scrambled with a key of two bytes, which is recovered from the HSP3
 magic that every script starts with. When two keys decode it, the one that the runtime makes from
 its options is used, and without these options the script is refused.
+
+The archive doesn't say the encoding of its names, so all of them are read in the one that they
+fit, CP932 or CP1252. If they fit both, a warning says so, and CP1252 is used only when each
+character outside ASCII in it is an accented letter or œ, with no more than two in a row. A
+byte that doesn't fit is shown as \\x and its number.
 
 The runtime opens the archive that its options point to. That is checked for the
 official runtimes. One with changed code or data can still open something else.
@@ -87,6 +92,10 @@ PACK2_HEADER = 32
 PACK2_REFUSED = "this is a DPM2 archive, the format of HSP 3.7, which this doesn't read"
 WINDOWS_DEVICES = {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"} | {
     f"{device}{suffix}" for device in ("COM", "LPT") for suffix in "0123456789¹²³"}
+# Python and Windows read bytes that have no character in CP932 as these.
+NOT_CP932 = re.compile("[\x80\ue000-\uf8ff]")
+# Bytes that are neither an accented letter nor œ in CP1252, or three in a row. Almost every Japanese name has them.
+NOT_WESTERN = re.compile(rb"[\x80-\x9b\x9d-\xbf\xd7\xf7]|[\x80-\xff]{3}")
 
 
 class HspError(Exception):
@@ -216,8 +225,31 @@ def leads_to_script(data, pos, entry):
     return stored == SCRIPT_ID or any(script_tables(stored))
 
 
-def read_archive(data, chosen=None):
-    """Return the entries of the DPMX archive that the runtime opens, or of the chosen one, and where their data starts."""
+def choose_name_encoding(names):
+    """Choose one encoding for all the names, since one machine packed them, and describe any uncertainty."""
+    # No character of either encoding goes past a line break.
+    joined = b"\n".join(name for name in names if not name.isascii())
+    if not joined:
+        return "cp932", None
+    valid = []
+    for encoding in ("cp932", "cp1252"):
+        try:
+            text = joined.decode(encoding)
+        except UnicodeDecodeError:
+            continue
+        if encoding != "cp932" or not NOT_CP932.search(text):
+            valid.append(encoding)
+    if len(valid) == 1:
+        return valid[0], None
+    if not valid:
+        return "cp932", ("the names of the archive fit neither CP932 nor CP1252 throughout. Using cp932, with \\x and the "
+                         "number of each byte that doesn't fit")
+    encoding = "cp932" if NOT_WESTERN.search(joined) else "cp1252"
+    return encoding, f"ambiguous name encoding. The names of the archive fit CP932 and CP1252. Using {encoding}"
+
+
+def read_archive(data, chosen=None, name_encoding="auto"):
+    """Return the entries of the DPMX archive that the runtime opens, or of the chosen one, and a warning on their names."""
     if chosen is not None and data[chosen:chosen + len(ARCHIVE_ID)] != ARCHIVE_ID:
         raise HspError(f"there is no DPMX archive at {chosen:#x}")
     archives = list(startable_archives(data)) if chosen is None else [(chosen, ARCHIVE_ID)]
@@ -256,16 +288,20 @@ def read_archive(data, chosen=None):
         key, = struct.unpack_from("<I", options, 32)
     # What follows the header, the table and the long names counts for the key, wherever the header says that the data is.
     data_size = len(data) - pos - 16 - names - count * ENTRY_SIZE
+    table = [data[at:at + ENTRY_SIZE] for at in range(pos + 16, pos + 16 + count * ENTRY_SIZE, ENTRY_SIZE)]
+    stored = [raw[:16].split(b"\0")[0] for raw in table]
+    warning = None
+    if name_encoding == "auto":
+        name_encoding, warning = choose_name_encoding(stored)
     entries = []
-    for index in range(count):
-        raw = data[pos + 16 + index * ENTRY_SIZE:pos + 16 + (index + 1) * ENTRY_SIZE]
-        name = raw[:16].split(b"\0")[0].decode("cp932", "replace")
+    for raw, name in zip(table, stored):
+        name = name.decode(name_encoding, "backslashreplace")
         encrypted, offset, size = struct.unpack_from("<III", raw, 20)
         if pos + data_offset + offset + size > len(data):
             raise HspError(f"{escape(name)} runs past the end of the file")
         cipher = None if key is None else (key, data_size, encrypted)
         entries.append(Entry(name, bool(encrypted), pos + data_offset + offset, size, cipher))
-    return entries
+    return entries, warning
 
 
 def plain_archives(data):
@@ -1140,14 +1176,22 @@ def script_entry(entries):
     raise HspError("the archive holds no compiled script named start.ax")
 
 
+def read_named_archive(data, args):
+    entries, warning = read_archive(data, args.archive, args.name_encoding)
+    if warning:
+        print(f"hsp-unpack warning. {warning}. Use --name-encoding to override", file=sys.stderr)
+    return entries
+
+
 def command_list(data, args):
-    for entry in read_archive(data, args.archive):
+    for entry in read_named_archive(data, args):
         print(f"{entry.size}\t{escape(entry.name)}" + ("\tencrypted" if entry.encrypted else ""))
 
 
 def decode_ax_input(data, chosen=None):
     if not data.startswith(SCRIPT_ID):
-        entry = script_entry(read_archive(data, chosen))
+        entries, _ = read_archive(data, chosen)
+        entry = script_entry(entries)
         return decode_script(data[entry.offset:entry.offset + entry.size], entry.cipher)
     return decode_script(data)
 
@@ -1250,7 +1294,7 @@ def unique_name(name, taken):
 
 
 def command_extract(data, args):
-    entries = read_archive(data, args.archive)
+    entries = read_named_archive(data, args)
     if sum(entry.size for entry in entries) > len(data):
         raise HspError("the files of the archive overlap and add up to more than the whole file")
     os.makedirs(args.dir, exist_ok=True)
@@ -1304,6 +1348,11 @@ def main():
     command.add_argument("file")
     command.add_argument("dir")
     command.set_defaults(handler=command_extract)
+    for name in ("list", "extract"):
+        commands.choices[name].add_argument(
+            "--name-encoding", choices=("auto", "cp932", "cp1252"), default="auto",
+            help="encoding of the names in the archive. If they fit both, auto warns and takes cp1252 only when each "
+                 "character outside ASCII in it is an accented letter or the oe ligature, with no more than two in a row")
     for command in commands.choices.values():
         command.add_argument("--archive", type=lambda text: int(text, 0), metavar="OFFSET",
                              help="read the archive at this offset, for a file that has more than one")

@@ -345,6 +345,7 @@ hsp-unpack disasm keygen.exe --hsp-version 3.6
 hsp-unpack disasm start.ax --hsp-version 3.7
 hsp-unpack disasm start.ax --encoding utf-8 --metadata-encoding cp932
 hsp-unpack extract keygen.exe /tmp/keygen-files
+hsp-unpack extract keygen.exe /tmp/keygen-files --name-encoding cp1252
 
 go-inspect info app.exe
 go-inspect funcs --json app.exe > funcs.json
