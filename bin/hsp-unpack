@@ -13,9 +13,9 @@ the archive, with the ones encrypted by #epack marked, start.ax among them. `scr
 reads a standalone AX or decodes start.ax from an archive. It prints DLL imports,
 COM interfaces and vtable slots, #regcmd plug-ins, module names and text from DS.
 `disasm` lists bytecode tokens with typed operands and static targets. `extract` writes the
-files under DIR, with start.ax decoded. The cipher of #epack isn't in the public source
-of HSP, so an encrypted file is written as stored, with .encrypted added to its name. An
-.ax that doesn't decode is written as stored too, with .scrambled.
+files under DIR, with start.ax decoded. A file encrypted by #epack is written as stored,
+with .encrypted added to its name. An .ax that doesn't decode is written as stored too, with
+.scrambled.
 
 The exit status is 0 when everything was read, and 2 when the file is refused or when
 `extract` wrote some file as stored, after writing all of them.
