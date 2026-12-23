@@ -26,6 +26,7 @@ use std::io::{self, BufWriter, Write};
 use std::path::Path;
 use std::process::ExitCode;
 
+use crate::archive::Entry;
 use crate::ax::Script;
 use crate::cli::{Action, Command, Encodings, Request};
 use crate::common::{complain, escape_os, output_failed, usage_error, write_file};
@@ -33,7 +34,7 @@ use crate::disasm::Disassembly;
 use crate::error::{Failure, INTERRUPTED_CODE, Result, not_written};
 use crate::output::Output;
 use crate::source::Source;
-use crate::text::{Encoding, choose_encoding};
+use crate::text::{Encoding, NameEncoding, choose_encoding};
 use crate::tokens::References;
 
 const TOOL: &str = env!("CARGO_PKG_NAME");
@@ -76,8 +77,8 @@ fn read(command: &Command, out: &mut Output<impl Write>) -> Result<()> {
     let mut source = Source::open(input).map_err(|error| error.to_string())?;
     let script = |source: &mut Source| archive::read_script(source, command.archive);
     match &command.action {
-        Action::List => {
-            for entry in archive::read_entries(&mut source, command.archive)? {
+        Action::List { names } => {
+            for entry in read_entries(&mut source, command.archive, *names)? {
                 let mark = if entry.encrypted { "\tencrypted" } else { "" };
                 out.line(&format!(
                     "{}\t{}{mark}",
@@ -87,8 +88,8 @@ fn read(command: &Command, out: &mut Output<impl Write>) -> Result<()> {
             }
             Ok(())
         }
-        Action::Extract { folder } => {
-            let entries = archive::read_entries(&mut source, command.archive)?;
+        Action::Extract { folder, names } => {
+            let entries = read_entries(&mut source, command.archive, *names)?;
             extract::extract(&mut source, input, &entries, folder, out)
         }
         Action::Script { dump, encodings } => report(
@@ -102,6 +103,18 @@ fn read(command: &Command, out: &mut Output<impl Write>) -> Result<()> {
             disassemble(&script(&mut source)?, *version, *encodings, out)
         }
     }
+}
+
+fn read_entries(
+    source: &mut Source,
+    chosen: Option<u64>,
+    names: Option<NameEncoding>,
+) -> Result<Vec<Entry>> {
+    let (entries, warning) = archive::read_entries(source, chosen, names)?;
+    if let Some(warning) = warning {
+        warn(&format!("{warning}. Use --name-encoding to override"));
+    }
+    Ok(entries)
 }
 
 fn report(

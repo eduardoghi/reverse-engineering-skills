@@ -6,7 +6,7 @@ use lexopt::prelude::*;
 
 use crate::common::{escape, escape_os};
 use crate::mnemonics::VERSIONS;
-use crate::text::Encoding;
+use crate::text::{Encoding, NameEncoding};
 
 pub const USAGE: &str = "\
 Usage:
@@ -22,6 +22,8 @@ pub const DETAILS: &str = "\
 Options:
   --archive OFFSET           read the DPMX archive at this offset, in decimal or 0x hexadecimal,
                              for a file that has more than one or whose runtime isn't known
+  --name-encoding NAME       (list, extract) encoding of the names in the archive, auto, cp932 or
+                             cp1252
   --dump OUT                 (script) also write the decoded script to this file
   --encoding NAME            (script, disasm) encoding of the strings, auto, cp932 or utf-8
   --metadata-encoding NAME   (script, disasm) encoding of the names of libraries, functions and
@@ -40,7 +42,12 @@ runtimes. One with changed code or data can still open something else, and only 
 with the official one tells. --archive skips the check, so what it shows may not be what runs.
 
 extract writes a file that it can't decode as stored, with .encrypted or .scrambled added to
-its name, and says so. Names can't leave DIR, and a repeated one gets a number.
+its name, and says so. It still writes every file, and then exits with 2. Names can't leave DIR,
+and a repeated one gets a number.
+
+The archive doesn't say the encoding of its names, so with auto all of them are read in the one
+that they fit. If they fit both, a warning says so, and CP1252 is used only when each character
+outside ASCII in it is an accented letter or the oe ligature, with no more than two in a row.
 
 Limits:
   1 GiB of output, and of an input that isn't a regular file
@@ -48,10 +55,10 @@ Limits:
   256 MiB of strings that overlap in a script
   1048576 files in an archive
 
-Exit codes are 0 when everything was read, 2 when the command line or the file is refused or the
-output can't be written, 130 when extract is interrupted and 141 when the reader of the output
-stops. An instruction with a problem or a text of unsure encoding gives a warning in stderr and
-doesn't change the code.
+Exit codes are 0 when everything was read, 2 when the command line or the file is refused, when
+extract wrote a file as stored or when the output can't be written, 130 when extract is
+interrupted and 141 when the reader of the output stops. An instruction with a problem or a text
+or a name of unsure encoding gives a warning in stderr and doesn't change the code.
 ";
 
 pub enum Request {
@@ -66,10 +73,14 @@ pub struct Command {
     pub action: Action,
 }
 
+/// The encoding of the names is chosen by them when it is `None`.
 pub enum Action {
-    List,
+    List {
+        names: Option<NameEncoding>,
+    },
     Extract {
         folder: PathBuf,
+        names: Option<NameEncoding>,
     },
     Script {
         dump: Option<PathBuf>,
@@ -93,7 +104,7 @@ pub struct Encodings {
 /// decides.
 pub fn parse(mut args: lexopt::Parser) -> Result<Request, String> {
     let mut command = None;
-    let (mut archive, mut dump, mut version) = (None, None, None);
+    let (mut archive, mut names, mut dump, mut version) = (None, None, None, None);
     let mut encodings = Encodings::default();
     let mut paths = Vec::new();
     while let Some(arg) = args.next().map_err(|error| escape(&error.to_string()))? {
@@ -120,6 +131,7 @@ pub fn parse(mut args: lexopt::Parser) -> Result<Request, String> {
                 continue;
             }
             (Long("archive"), Some(_)) => "archive",
+            (Long("name-encoding"), Some("list" | "extract")) => "name-encoding",
             (Long("dump"), Some("script")) => "dump",
             (Long("hsp-version"), Some("disasm")) => "hsp-version",
             (Long("encoding"), Some("script" | "disasm")) => "encoding",
@@ -141,6 +153,14 @@ pub fn parse(mut args: lexopt::Parser) -> Result<Request, String> {
                 Some(offset) => archive = Some(offset),
                 None => return wrong("an offset in decimal or 0x hexadecimal"),
             },
+            "name-encoding" => {
+                names = match &*text {
+                    "auto" => None,
+                    "cp932" => Some(NameEncoding::Cp932),
+                    "cp1252" => Some(NameEncoding::Cp1252),
+                    _ => return wrong("auto, cp932 or cp1252"),
+                }
+            }
             "hsp-version" => {
                 version = VERSIONS.iter().position(|version| *version == text);
                 if version.is_none() && text != "auto" {
@@ -166,11 +186,12 @@ pub fn parse(mut args: lexopt::Parser) -> Result<Request, String> {
     let mut paths = paths.into_iter();
     let file = paths.next().ok_or(format!("{command} needs a file"))?;
     let action = match command {
-        "list" => Action::List,
+        "list" => Action::List { names },
         "script" => Action::Script { dump, encodings },
         "disasm" => Action::Disasm { version, encodings },
         _ => Action::Extract {
             folder: paths.next().ok_or("extract needs a file and a folder")?,
+            names,
         },
     };
     Ok(Request::Read(Command {
@@ -215,6 +236,10 @@ mod tests {
             (&["list", "a", "--dump", "b"], "unknown option --dump"),
             (&["list", "a", "--arch=1"], "unknown option --arch"),
             (&["disasm", "a", "-x"], "unknown option -x"),
+            (
+                &["list", "a", "--name-encoding", "utf-8"],
+                "--name-encoding takes auto, cp932 or cp1252, not utf-8",
+            ),
         ] {
             assert_eq!(run(args).err().as_deref(), Some(message));
         }

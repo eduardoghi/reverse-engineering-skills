@@ -9,8 +9,8 @@ pub const SCRIPT_ID: [u8; 4] = *b"HSP3";
 /// The shortest header of a script.
 pub const HEADER_SIZE: usize = 80;
 
-#[derive(Clone, Copy)]
-struct Key {
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Key {
     xor: u8,
     subtract: u8,
     /// The runtime of HSP up to 3.2 subtracts before the xor, and later ones do it after.
@@ -26,6 +26,30 @@ impl Key {
             (value ^ self.xor).wrapping_sub(self.subtract)
         }
     }
+
+    fn table(self) -> Table {
+        array::from_fn(|value| self.undo(value as u8))
+    }
+}
+
+/// The key that the runtime makes for a file from the one in its options, the low byte of the size
+/// of all the files and the flag of the entry, as HSP up to 3.2 does and as later ones do.
+///
+/// The public source leaves this out. It was read in the code of official runtimes.
+pub fn runtime_keys(key: u32, data_size: u8, flag: u32) -> [Key; 2] {
+    let (xor_seed, seed) = if key == u32::MAX {
+        (0xaa, 0x55)
+    } else {
+        let [a, b, c, d] = key.to_le_bytes().map(u32::from);
+        let (xor_seed, seed) = ((a * c / 3) as u8, (b * d / 5) as u8);
+        (xor_seed ^ data_size, seed ^ data_size ^ 0xaa)
+    };
+    let [a, b, c, d] = flag.to_le_bytes();
+    [(0x55, 0xaa, true), (0x5a, 0xa5, false)].map(|(xor_step, step, subtract_first)| Key {
+        xor: xor_seed.wrapping_add(a.wrapping_add(xor_step) ^ c),
+        subtract: seed.wrapping_add(b.wrapping_add(step) ^ d),
+        subtract_first,
+    })
 }
 
 /// The difference that each stored byte hides.
@@ -58,7 +82,7 @@ fn tables(stored: [u8; 4]) -> impl Iterator<Item = Table> {
             last == id
         })
     })
-    .map(|key| array::from_fn(|value| key.undo(value as u8)))
+    .map(Key::table)
 }
 
 /// Whether these are the first bytes of a script, plain or scrambled.
@@ -68,11 +92,11 @@ pub fn starts_script(stored: &[u8]) -> bool {
         .is_some_and(|stored| *stored == SCRIPT_ID || tables(*stored).next().is_some())
 }
 
-/// Recovers the key from the known start of the script and decodes it in place, or says why it
-/// isn't a script.
+/// Decodes a script in place, or says why it isn't one. The key is one of the runtime or, when none
+/// of these decodes it, the one that the known start of the script gives.
 ///
 /// The ID alone leaves a few candidates, so the size in the header has to match too.
-pub fn decode(data: &mut [u8]) -> Result<(), &'static str> {
+pub fn decode(data: &mut [u8], keys: Option<[Key; 2]>) -> Result<(), &'static str> {
     let (Some(&header), Some(&start)) = (data.first_chunk::<HEADER_SIZE>(), data.first_chunk())
     else {
         return Err("the script is too short to hold a header");
@@ -80,29 +104,41 @@ pub fn decode(data: &mut [u8]) -> Result<(), &'static str> {
     if start == SCRIPT_ID {
         return Ok(());
     }
-    let mut tables = tables(start).filter(|table| {
+    let size = data.len();
+    let fits = |table: &Table| {
         let mut header = header;
         undo(&mut header, table);
-        u32_at(&header, 12) as usize == data.len()
-    });
-    let Some(table) = tables.next() else {
+        header.starts_with(&SCRIPT_ID) && u32_at(&header, 12) as usize == size
+    };
+    let of_runtime: Vec<_> = keys
+        .into_iter()
+        .flatten()
+        .map(Key::table)
+        .filter(fits)
+        .collect();
+    let tables: Vec<_> = if of_runtime.is_empty() {
+        tables(start).filter(fits).collect()
+    } else {
+        of_runtime
+    };
+    let Some((table, others)) = tables.split_first() else {
         return Err("start.ax doesn't decode to an HSP3 script with this transform");
     };
     // Tables that differ in a byte of the script give two scripts.
     let differs = |other: &Table| {
-        *other != table && {
+        other != table && {
             let differs: [bool; 256] = array::from_fn(|at| table.get(at) != other.get(at));
             data.iter()
                 .any(|value| differs.get(usize::from(*value)) == Some(&true))
         }
     };
-    if tables.any(|other| differs(&other)) {
+    if others.iter().any(differs) {
         return Err(
             "start.ax decodes to more than one script, and this can't tell which of them the \
              runtime starts",
         );
     }
-    undo(data, &table);
+    undo(data, table);
     Ok(())
 }
 
@@ -141,30 +177,57 @@ mod tests {
                 };
                 let mut data = hide(&plain, key);
                 assert!(starts_script(&data[..4]));
-                assert_eq!(decode(&mut data), Ok(()));
+                assert_eq!(decode(&mut data, None), Ok(()));
                 assert!(data == plain, "{xor} {subtract} {subtract_first}");
                 data = hide(&plain[..199], key);
-                assert!(decode(&mut data).unwrap_err().contains("doesn't decode"));
+                assert!(
+                    decode(&mut data, None)
+                        .unwrap_err()
+                        .contains("doesn't decode")
+                );
             }
         }
-        let error = decode(&mut script(200, 0)[..79]).unwrap_err();
+        let error = decode(&mut script(200, 0)[..79], None).unwrap_err();
         assert!(error.contains("too short to hold a header"));
         assert!(!starts_script(b"HSP2") && !starts_script(b"HSP"));
     }
 
     #[test]
-    fn a_script_that_two_keys_decode_is_refused() {
+    fn a_script_that_two_keys_decode_needs_the_one_of_the_runtime() {
         let key = Key {
             xor: 7,
             subtract: 255,
             subtract_first: true,
         };
         let is_refused = |step| {
-            let result = decode(&mut hide(&script(200, step), key));
+            let result = decode(&mut hide(&script(200, step), key), None);
             result.is_err_and(|error| error.contains("more than one script"))
         };
         // Both keys read a step of 8 alike, and not one of 7.
         assert!(is_refused(7));
         assert!(!is_refused(8));
+        let plain = script(200, 7);
+        let mut data = hide(&plain, key);
+        let other = Key { xor: 0, ..key };
+        assert_eq!(decode(&mut data, Some([other, key])), Ok(()));
+        assert!(data == plain);
+        data = hide(&plain, key);
+        assert!(decode(&mut data, Some([other, other])).is_err());
+    }
+
+    #[test]
+    fn the_key_of_the_runtime_is_made_as_its_code_does() {
+        // The first is of a program that comes with HSP 3.1. A runtime without options has the key
+        // of the last one.
+        for (key, size, flag, at, expected) in [
+            (0x67bd_8143, 2_351_791_u32, 0x7bf0_a806, 0, (125, 141)),
+            (0xe97d_2555, 99186, 0x1f1a_0933, 1, (62, 21)),
+            (u32::MAX, 99186, 1, 0, (0, 0xff)),
+            (u32::MAX, 99186, 1, 1, (5, 0xfa)),
+        ] {
+            let key = runtime_keys(key, size as u8, flag)[at];
+            assert_eq!((key.xor, key.subtract), expected);
+            assert_eq!(key.subtract_first, at == 0);
+        }
     }
 }

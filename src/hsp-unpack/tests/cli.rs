@@ -195,9 +195,11 @@ fn a_script_over_the_limit_does_not_stop_the_extraction() {
     fs::write(&file, &data).unwrap();
     let input = fs::File::options().write(true).open(&file).unwrap();
     input.set_len(80 + size).unwrap();
-    let (code, out, _) = run(tool(&["extract"], &file).arg(&folder));
+    let (code, out, err) = run(tool(&["extract"], &file).arg(&folder));
     let note = "a.ax is over the limit for a script and was written as stored, as a.ax.scrambled\n";
-    assert!(code == Some(0) && out.ends_with(note), "{out}");
+    assert!(code == Some(2) && out.ends_with(note), "{out}");
+    let message = "a.dpm: the extraction is incomplete, with 1 of 2 files written as stored\n";
+    assert!(err.ends_with(message), "{err}");
     let written = fs::metadata(folder.join("a.ax.scrambled")).unwrap();
     assert_eq!(written.len(), size);
     assert_eq!(fs::read(folder.join("last")).unwrap(), b"end");
