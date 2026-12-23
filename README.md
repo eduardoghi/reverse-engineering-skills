@@ -87,6 +87,9 @@ and game files. New skills get added as they're needed.
   it once as described under Setup. `bin/go-inspect` runs that executable and never builds or
   downloads anything.
 
+The Python scripts other than `bpl-xref` write UTF-8 on every system, unless `PYTHONIOENCODING` asks for
+another encoding, and exit with status 141 when the reader of the output, such as `head`, stops early.
+
 ## Setup
 
 ### Codex
