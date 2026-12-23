@@ -1,5 +1,7 @@
 //! The GVAS data of a save, decompressed a block at a time when the file holds Unreal's chunks.
 
+use std::ffi::OsString;
+
 use miniz_oxide::inflate::TINFLStatus;
 use miniz_oxide::inflate::core::inflate_flags::{
     TINFL_FLAG_PARSE_ZLIB_HEADER, TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF,
@@ -9,6 +11,7 @@ use miniz_oxide::inflate::core::{DecompressorOxide, decompress};
 use crate::cursor::{Cursor, Data};
 use crate::error::{Error, Result, malformed};
 use crate::input::{Input, Window};
+use crate::oodle::Oodle;
 
 const GVAS: &[u8] = b"GVAS";
 const PACKAGE_FILE_TAG: u64 = 0x9E2A_83C1;
@@ -47,18 +50,22 @@ pub struct Save {
     /// Decompressed data.
     window: Window,
     zlib: Box<DecompressorOxide>,
+    library: Option<OsString>,
+    oodle: Option<Oodle>,
 }
 
 impl Save {
     /// Finds the GVAS data and checks every block before any of it is used. `warn` gets a message
     /// about bytes that aren't read.
-    pub fn open(input: Input, warn: impl FnOnce(&str)) -> Result<Self> {
+    pub fn open(input: Input, library: Option<OsString>, warn: impl FnOnce(&str)) -> Result<Self> {
         let mut save = Self {
             len: input.len(),
             input,
             blocks: Vec::new(),
             window: Window::default(),
             zlib: Box::default(),
+            library,
+            oodle: None,
         };
         let mut at = Cursor {
             pos: 0,
@@ -173,16 +180,24 @@ impl Save {
             ));
         }
         let packed = self.input.bytes(at, packed as usize)?;
-        if !is_zlib(packed) {
-            return Err(malformed!(
-                "the block at {at} isn't zlib, and Oodle isn't read"
-            ));
+        let out = &mut self.window.data;
+        if is_zlib(packed) {
+            let start = out.len();
+            out.resize(start + size as usize, 0);
+            // A slice of its own, because a block can't refer to the data of the one before.
+            let (_, out) = out.split_at_mut(start);
+            return inflate(&mut self.zlib, packed, out, at);
         }
-        let start = self.window.data.len();
-        self.window.data.resize(start + size as usize, 0);
-        // A slice of its own, because a block can't refer to the data of the one before.
-        let (_, out) = self.window.data.split_at_mut(start);
-        inflate(&mut self.zlib, packed, out, at)
+        let oodle = match (&self.oodle, &self.library) {
+            (Some(oodle), _) => oodle,
+            (None, Some(library)) => self.oodle.insert(Oodle::load(library)?),
+            (None, None) => {
+                return Err(malformed!(
+                    "the blocks are compressed with Oodle, pass --oodle with the library"
+                ));
+            }
+        };
+        oodle.decompress(packed, out, size as usize)
     }
 
     /// Moves the window so that it has the bytes from `pos` to `end`.

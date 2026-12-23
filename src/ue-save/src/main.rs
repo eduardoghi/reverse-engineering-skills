@@ -6,6 +6,7 @@ mod cursor;
 mod error;
 mod input;
 mod native;
+mod oodle;
 mod output;
 mod props;
 mod save;
@@ -13,6 +14,7 @@ mod tag;
 mod text;
 mod unpack;
 
+use std::ffi::OsString;
 use std::io::{self, BufWriter, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -36,15 +38,16 @@ const ABOUT: &str = "Read Unreal Engine save files (GVAS), compressed or not.\n"
 
 const USAGE: &str = "\
 Usage:
-  ue-save props FILE [--depth N]   header and properties with their values
-  ue-save unpack FILE OUT          write the GVAS data of a compressed save
+  ue-save props FILE [--depth N] [--oodle LIB]   header and properties with their values
+  ue-save unpack FILE OUT [--oodle LIB]          write the GVAS data of a compressed save
 ";
 
 const DETAILS: &str = "\
 Options:
-  --depth N    levels of struct fields to list (default 0)
-  -h, --help   show this help
-  --version    show the version
+  --depth N     levels of struct fields to list (default 0)
+  --oodle LIB   Oodle library for Oodle-compressed blocks
+  -h, --help    show this help
+  --version     show the version
 
 props prints the GVAS header and the top-level properties, one per line with
 name, type, size and value. Simple values are decoded, structs and arrays show
@@ -55,13 +58,18 @@ has one, and any bytes after the object are counted.
 A save written by Unreal's SaveGame system starts with GVAS. Games may put it
 inside their own header and compress it in Unreal's chunk format, a 64-bit tag
 0x9E2A83C1 followed by the block size, the compressed and uncompressed totals,
-the size of each block and the blocks. Blocks are zlib or Oodle, and only zlib
-is read.
+the size of each block and the blocks. Blocks are zlib or Oodle. Oodle needs
+the library given with --oodle, which CUE4Parse downloads as
+oodle-data-shared.dll on Windows and liboodle-data-shared.so on Linux. Give it
+with its folder, ./NAME for the current one, since a name alone is looked for
+only where the system keeps its libraries. The library runs inside ue-save, so
+use one you trust.
 
 Each zlib block has to be a complete stream of the size its table gives, and the
 table has to add up to the totals. A file that ends in the middle of a chunk is
 an error, but one cut right between two chunks looks complete to unpack, since
-the format doesn't store the total.
+the format doesn't store the total. An Oodle block has no checksum, so a corrupt
+one can be read as wrong values without an error.
 
 Limits:
   1 GiB of decompressed data, in up to 1048576 blocks of up to 64 MiB
@@ -83,6 +91,7 @@ enum Request {
 
 struct Command {
     file: PathBuf,
+    oodle: Option<OsString>,
     action: Action,
 }
 
@@ -121,7 +130,7 @@ fn tool() -> ExitCode {
 
 /// Reads the command line from left to right, so the first error or request for a text decides.
 fn parse(mut args: lexopt::Parser) -> std::result::Result<Request, String> {
-    let (mut command, mut depth) = (None, 0);
+    let (mut command, mut depth, mut oodle) = (None, 0, None);
     let mut names = Vec::new();
     while let Some(arg) = args.next().map_err(|error| escape(&error.to_string()))? {
         match (arg, command) {
@@ -141,6 +150,9 @@ fn parse(mut args: lexopt::Parser) -> std::result::Result<Request, String> {
                     .and_then(|value| value.parse().ok())
                     .ok_or_else(|| format!("--depth {} isn't a number", escape_os(&value)))?;
             }
+            (Long("oodle"), Some(_)) => {
+                oodle = Some(args.value().map_err(|error| error.to_string())?);
+            }
             (Value(name), Some((_, count))) if names.len() < count => names.push(name),
             (Value(name), _) => return Err(format!("unexpected argument {}", escape_os(&name))),
             (Long(name), _) => return Err(format!("unknown option --{}", escape(name))),
@@ -157,13 +169,17 @@ fn parse(mut args: lexopt::Parser) -> std::result::Result<Request, String> {
         (Some(_), ..) => return Err("unpack needs a file and an output file".to_owned()),
         (None, ..) => return Err("no command given".to_owned()),
     };
-    Ok(Request::Read(Command { file, action }))
+    Ok(Request::Read(Command {
+        file,
+        oodle,
+        action,
+    }))
 }
 
 fn run(command: &Command) -> Result<()> {
     let input = Input::open(&command.file).map_err(|error| Error::Fatal(error.to_string()))?;
     let warn = |message: &str| complain(TOOL, message);
-    let mut save = Save::open(input, warn)?;
+    let mut save = Save::open(input, command.oodle.clone(), warn)?;
     let len = save.len();
     match &command.action {
         Action::Props { depth } => {
