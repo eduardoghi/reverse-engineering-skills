@@ -136,13 +136,22 @@ impl<W: Write> Output<W> {
 }
 
 /// The characters of UTF-16LE text, with U+FFFD for each unpaired surrogate.
-fn utf16(raw: &[u8]) -> impl Iterator<Item = char> {
+pub fn utf16(raw: &[u8]) -> impl Iterator<Item = char> {
     let units = raw
         .as_chunks()
         .0
         .iter()
         .map(|&unit| u16::from_le_bytes(unit));
     char::decode_utf16(units).map(|char| char.unwrap_or(char::REPLACEMENT_CHARACTER))
+}
+
+/// The text with no difference of case. Each character changes on its own, because the lower case of a whole text ends a
+/// word with another sigma, and what is looked for can end in the middle of a word.
+pub fn fold(text: &str) -> String {
+    let lower = text.chars().flat_map(char::to_lowercase);
+    lower
+        .map(|char| if char == 'ς' { 'σ' } else { char })
+        .collect()
 }
 
 pub fn hex(raw: &[u8]) -> String {
@@ -192,5 +201,13 @@ mod tests {
             out.utf16(&raw).unwrap();
             assert_eq!(out.writer, common::escape(&text).as_bytes());
         }
+    }
+
+    #[test]
+    fn a_word_is_found_in_the_middle_of_another() {
+        for text in ["ΚΟΣ", "κος", "κοσ"] {
+            assert_eq!(fold(text), "κοσ");
+        }
+        assert!(fold("ΚΟΣΜΟΣ").starts_with(&fold("ΚΟΣ")));
     }
 }

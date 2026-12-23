@@ -2,11 +2,14 @@
 
 use std::ffi::OsStr;
 use std::fs::{self, File};
-use std::io;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
 
-use crate::error::{Error, Result, fail};
+use crate::common::write_file;
+use crate::error::{Error, Result, at, fail};
 
 pub struct Source {
+    path: PathBuf,
     file: File,
     pub len: u64,
 }
@@ -26,7 +29,8 @@ impl Source {
         if len == 0 {
             return fail("empty file");
         }
-        Ok(Source { file, len })
+        let path = path.into();
+        Ok(Source { path, file, len })
     }
 
     /// Fills the start of the buffer and returns how much of it lies inside the file.
@@ -54,6 +58,13 @@ impl Source {
         let read = self.read_at(pos, &mut raw).map_err(unreadable)?;
         raw.truncate(read);
         Ok(raw)
+    }
+
+    /// Writes a file with this content, unless it is the installer itself, by any of its names.
+    pub fn write(&self, target: &OsStr, data: &[u8]) -> Result<()> {
+        write_file(Path::new(target), &self.path, at(target), |mut file| {
+            file.write_all(data).map_err(at(target))
+        })
     }
 }
 
@@ -99,9 +110,21 @@ mod tests {
             assert_eq!(source.bytes(4, 10).unwrap(), b"ef");
             assert_eq!(source.bytes(u64::MAX, 10).unwrap(), b"");
             let file = source.file.try_clone().unwrap();
-            let before = Source { file, len: 7 };
+            let before = Source {
+                path: PathBuf::new(),
+                file,
+                len: 7,
+            };
             assert_eq!(before.bytes(4, 2).unwrap(), b"ef");
             assert!(before.bytes(4, 10).is_err());
+        });
+    }
+
+    #[test]
+    fn the_installer_is_not_written_over() {
+        with_file(b"abc", |source| {
+            assert!(source.write(source.path.as_os_str(), b"x").is_err());
+            assert_eq!(source.bytes(0, 10).unwrap(), b"abc");
         });
     }
 }
