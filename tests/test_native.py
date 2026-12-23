@@ -316,6 +316,14 @@ class Tests(unittest.TestCase):
     def test_f_same_process(self):
         with mock.patch.object(sys, "argv", [TOOL, "0"]), self.assertRaises(SystemExit):
             runpy.run_path(TOOL, run_name="__main__")
+    def test_g_switched(self):
+        self.test_a_executable()
+        with open(TOOL, encoding="utf-8") as code:
+            values = {"__name__": "ue_thing", "__file__": TOOL}
+            exec(code.read(), values)
+        self.assertEqual(values["TABLE"], "table")
+        with open(os.path.join(os.path.dirname(TOOL), "..", "src", "other", "reference", "other")) as code:
+            self.assertEqual(code.read(), "python")
 '''
 
 
@@ -343,6 +351,15 @@ class SuiteTests(TreeTests):
         status, text = self.suite("test_a_executable", "test_c_python", "test_f_same_process")
         self.assertEqual(status, 0, text)
         self.assertIn("3 tests, 2 of them ran the executable", text)
+
+    def test_the_python_code_that_left_bin_is_found(self):
+        moved = self.root / "src" / "ue-thing" / "reference"
+        write(moved / "ue-thing", "from pathlib import Path\nTABLE = Path(__file__).with_name('table').read_text()\n")
+        write(moved / "table", "table")
+        write(self.root / "bin" / "ue-thing", "a launcher")
+        write(self.root / "src" / "other" / "reference" / "other", "python")
+        status, text = self.suite("test_g_switched")
+        self.assertEqual(status, 0, text)
 
     def test_what_proves_nothing_fails(self):
         for names, reason in ((["test_b_other_answer"], "test_b_other_answer fails"), (["test_d_skipped"], "was skipped"),
