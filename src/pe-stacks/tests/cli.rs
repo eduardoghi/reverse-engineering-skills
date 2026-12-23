@@ -421,8 +421,11 @@ fn options_choose_the_samples_and_what_is_shown() {
         out.ends_with("candidates):\n     1  hot.dll!middle+2\n"),
         "{out}"
     );
-    let out = report(&folder, &data, &["--module", "other.dll"]);
-    assert!(out.ends_with("     2  (none)\n"), "{out}");
+    // The second one is only the start of a name.
+    for module in ["other.dll", "hot.d"] {
+        let out = report(&folder, &data, &["--module", module]);
+        assert!(out.ends_with("     2  (none)\n"), "{out}");
+    }
 }
 
 #[test]
