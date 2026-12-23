@@ -74,7 +74,12 @@ fn run(args: &Args) -> Result<ExitCode, String> {
         return Err("the report passes 1 GiB. Ask for less with --top or --depth".to_string());
     }
     let mut out = BufWriter::new(io::stdout().lock());
-    Ok(written(report.write(&mut out).and_then(|()| out.flush())))
+    let shown = report.write(&mut out).and_then(|()| out.flush());
+    // Who only looks at the code would take it for a report of the whole recording.
+    if shown.is_ok() && !report.finished {
+        return Ok(ExitCode::from(FAILED));
+    }
+    Ok(written(shown))
 }
 
 /// Room for a number of bytes, which tells whether a report fits before any of it is shown.

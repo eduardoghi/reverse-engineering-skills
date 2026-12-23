@@ -565,7 +565,7 @@ fn a_recording_that_perf_did_not_finish_is_read_up_to_the_cut() {
     let whole = unfinished(recording(&two));
     for (cut, samples) in [(0, 2), (3, 1), (one().len() - 4, 1)] {
         let data = folder.write("perf.data", &whole[..whole.len() - cut]);
-        let (out, err) = expect(0, &["--maps", &maps, &data]);
+        let (out, err) = expect(1, &["--maps", &maps, &data]);
         assert!(
             out.starts_with(&format!("{samples} samples of 32-bit code\nperf didn't finish this recording, so samples after its end are missing\n\n")),
             "{out}"
@@ -584,7 +584,7 @@ fn a_recording_that_perf_did_not_finish_is_read_up_to_the_cut() {
     assert!(!out.contains("finish"), "{out}");
     assert_eq!(err, "");
     let data = folder.write("perf.data", &whole[..whole.len() - 3]);
-    let (out, err) = expect(0, &["--maps", &maps, &data]);
+    let (out, err) = expect(1, &["--maps", &maps, &data]);
     assert!(
         out.starts_with("1 samples of 32-bit code\nperf didn't finish"),
         "{out}"
