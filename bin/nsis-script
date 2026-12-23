@@ -582,6 +582,13 @@ def main():
     return 0
 
 
+def reader_stopped(error):
+    """Whether the reader of the output, such as head, stopped early. Windows can report it as EINVAL, without the
+    file name that a failed open has."""
+    return isinstance(error, BrokenPipeError) or (
+        sys.platform == "win32" and isinstance(error, OSError) and error.errno == 22 and error.filename is None)
+
+
 if __name__ == "__main__":
     # The output is UTF-8 on every system, since a pipe on Windows would take the ANSI code page. The encoding and
     # the error handler that PYTHONIOENCODING asks for are kept. A character that the encoding lacks prints as its
@@ -598,12 +605,9 @@ if __name__ == "__main__":
             status = stop.code
         print(end="", flush=True)
     except OSError as error:
-        # The reader, such as head, stopped early, which Windows can report as EINVAL, without the file name that
-        # a failed open has. 141 is what a shell reports for a program that SIGPIPE ends.
-        if not isinstance(error, BrokenPipeError) and (
-                sys.platform != "win32" or error.errno != 22 or error.filename is not None):
+        if not reader_stopped(error):
             raise
-        status = 141
+        status = 141  # what a shell reports for a program that SIGPIPE ends
         for stream in (sys.stdout, sys.stderr):
             try:
                 stream.flush()
