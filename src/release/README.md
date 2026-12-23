@@ -1,0 +1,108 @@
+# Releases
+
+The plugin can be installed with its executables already built, from a second repository that only holds
+releases. `.claude-plugin/marketplace.json` names one commit of it, and both CLIs install exactly that
+commit. While the `source` there is `"./"`, the plugin is installed from this repository without
+executables, and nothing below is in use.
+
+`release.py` writes a release as one commit, and `check.py` checks the pull request that points the
+marketplace at it. `.github/workflows/release.yml` runs the tests and the check on every pull request.
+
+## Publish
+
+1. Run it from a clean checkout of `main`, with Go on `PATH`:
+
+   ```sh
+   git clone --bare URL ../dist.git
+   python3 src/release/release.py --version X.Y.Z --dist ../dist.git
+   git -C ../dist.git push origin main
+   ```
+
+   Nobody receives the release yet.
+2. Open a pull request that changes only the `sha` in `.claude-plugin/marketplace.json`, to the one that
+   `release.py` printed. Both `Release` checks have to pass, and the log of `pin` shows the version and
+   the source commit to compare with what `release.py` printed.
+3. Merge it. That is the moment when users can update.
+
+Skills and Python tools reach users only through a release too, so publish one for a change in them.
+
+The check refuses any other change to `marketplace.json`, including going back to `"./"`. The maintainer
+merges such a change over the failed check, after reading it. The check runs from the pull request, so
+read the diff of one that touches `.github/` or `src/release/`.
+
+The rules of the `main` branch have to require both `Release` checks and a branch that is up to date. A pull
+request that was checked before another one was merged can still merge without a conflict, and bring back a
+release that was taken out or a change to `marketplace.json` that the check would refuse now.
+
+## Version
+
+The version is the one given to `release.py`, higher than every release before it. It goes into the
+`.claude-plugin/plugin.json` of the release and into `bin/native/release.json`, beside the source commit.
+The `plugin.json` in this repository doesn't decide it. Claude Code compares only the version, so a
+published version is never used again for other content.
+
+Codex names the installation directory after the version and deletes the one it replaces, which would
+break the `PATH` that its users set at every release. The release has a `.codex-plugin/plugin.json`
+without a version for it, so the directory is always `.../reverse-engineering-skills/local`, and only
+`bin/native/release.json` there tells the version.
+
+## Checksums
+
+`bin/native/release.json` has the SHA-256 of each executable, and `SHA256SUMS` the one of every file.
+`release.py` prints the SHA-256 of `SHA256SUMS`, which stands for the whole release.
+
+- Git checks the commit in `marketplace.json` during an installation.
+- The `Release` check builds the source commit again with its own `release.py` and compares the whole Git
+  tree, then compares the files with `SHA256SUMS` and runs the test suite on them, on Linux and Windows.
+- Anyone can check an installed copy with `sha256sum -c --quiet SHA256SUMS` in its directory.
+
+## Licenses
+
+`NOTICES` in `release.py` lists every executable with the file that has the licenses of the code linked
+into it, and `release.py` refuses an executable without one. For `go-inspect` that is
+`src/go-inspect/THIRD-PARTY-NOTICES`, with the license of Go and the notices of the standard library
+files that came from elsewhere. Write it again with `python3 src/go-inspect/notices.py` after changing
+the toolchain or the packages it uses. The test suite fails while it is out of date.
+
+## Update
+
+| | Command | Afterwards |
+| --- | --- | --- |
+| Claude Code | `claude plugin marketplace update reverse-engineering-skills`, then `claude plugin update reverse-engineering-skills@reverse-engineering-skills` | restart it or run `/reload-plugins` |
+| Codex | `codex plugin marketplace upgrade` | start a new session |
+
+The same commands take a copy installed from this repository to the first release. In Codex, a copy
+installed while `plugin.json` had a version is in a directory named after it, and moves to `local` with the
+update, so a `PATH` with the old directory has to be changed that one time.
+
+If the release repository can't be reached, both keep the version they have, and it still runs. Claude
+Code updates on the next `plugin update`. Codex reports that the marketplace is up to date from then on,
+and needs `codex plugin add reverse-engineering-skills@reverse-engineering-skills`.
+
+## Roll back
+
+Open a pull request that sets the `sha` of the earlier release, with this line in a commit message:
+
+```text
+Rollback-to: X.Y.Z
+```
+
+The check builds the earlier release again as usual. Users get the lower version with the update commands
+above, and whoever doesn't run them stays on the bad one. The repository of releases keeps the bad commit,
+the source on `main` keeps the change, and the next release needs a version higher than the bad one.
+
+Don't rewrite the `main` branch of the release repository. Its commits are what installations fetch.
+
+## Compatibility
+
+- Claude Code 2.1.288. `git-subdir` sources exist since 2.1.69, and before 2.1.288 they could install
+  incompletely with Git older than 2.39. Older than 2.1.69, it can't read the marketplace at all.
+- Codex 0.131.0, the first with `codex plugin add`.
+- Linux and Windows on x86-64. On another platform `go-inspect` says how to build it, as in a clone.
+
+## Add an executable
+
+Build it in `build()` of `release.py`, list it in `NOTICES`, and install what the build needs in
+`.github/workflows/release.yml`, which repeats it on Linux. The build has to give the same bytes on the
+machine of the maintainer and on the runner. The tests in `tests/` run on the published files, without
+`.git`, `.github/` and `src/release/`, so the ones that need these belong elsewhere.
