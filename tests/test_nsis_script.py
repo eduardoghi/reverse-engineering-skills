@@ -219,6 +219,17 @@ class Output(ToolCase):
         self.assertIn("1\tReturn", section)
         self.assertIn("1\tSleep", section)
 
+    def test_jumps_to_an_address_in_a_variable_are_told(self):
+        # Call to $0, then StrCmp that goes to $1 or $2, IntCmp with addresses alone or none, where it goes on, and Call 1.
+        call, compare = (5, -1), (26, "a", "b", -2, -3)
+        plain = [(28, 1, 1, 0, 2, 3), (5, 1), (RET,)]
+        for entries, expected in (([call, *plain], "1 instruction jumps"), ([call, compare, *plain], "2 instructions jump"),
+                                  (plain, None)):
+            with self.subTest(expected=expected):
+                last = self.result(entries).splitlines()[-1]
+                note = "to an address kept in a variable, which this doesn't follow, so more may run than what is listed"
+                self.assertEqual(last, f"[{expected} {note}]" if expected else "1\tReturn")
+
     def test_flow_control_isnt_printed_as_an_action(self):
         out = self.result()
         self.assertNotIn("Sleep", out[:out.index("[Instructions]")])

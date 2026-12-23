@@ -7,7 +7,9 @@
 the part that says what runs. This decompresses the header and prints each instruction
 that touches the system, such as the files it extracts, the programs it runs and the
 registry keys it writes. Jumps, comparisons and page logic are counted, not printed, so
-this says what an installer can do and not when. --strings prints the string table too.
+this says what an installer can do and not when. A jump or a call to an address kept in a
+variable isn't followed, and a line after the counts says how many there are, since it could
+reach more than what is listed. --strings prints the string table too.
 
 Reads NSIS 3 Unicode installers compressed with LZMA or deflate, or not compressed.
 ANSI installers and bzip2 are refused, and the opcodes differ before NSIS 3. A build of
@@ -176,7 +178,8 @@ HEADER_START = 72
 # How much of a header that only the installer reads is decoded here, and how many blocks a stream can take to give it, where
 # one with codes counts as many.
 MAX_START, MAX_START_BLOCKS, CODED_BLOCK = 1 << 17, 1 << 16, 64
-# Parameters that hold the address of an instruction plus one, where a jump or a call goes.
+# Parameters that hold the address of an instruction plus one, where a jump or a call goes. A negative one is the variable
+# that holds it.
 TARGETS = {2: (0,), 5: (0,), 12: (1, 2), 14: (0, 1), 22: (3, 5), 26: (2, 3), 28: (2, 3, 4), 34: (1, 2)}
 # How many variables a text can name.
 VARIABLE_LIMIT = 1 << 14
@@ -653,7 +656,7 @@ class Script:
         self.table = header[strings_offset:language_offset]
         if self.table[:2] != b"\0\0":
             raise NsisError("this is an ANSI installer, only Unicode ones can be read")
-        self.hidden = 0
+        self.hidden = self.indirect = 0
         sections_offset, sections = blocks[SECTIONS_BLOCK]
         self.section_size = max(self.entries_offset - sections_offset, 0) // sections if sections else 0
         self.unlisted = self.unlisted_code(blocks)
@@ -915,7 +918,9 @@ class Script:
             if self.logs and entry[0] >= SECTION_SET:
                 entry = (entry[0] - 1 if entry[0] > SECTION_SET else LOG_TEXT, *entry[1:])
             opcode, first, _, third = entry[:4]
-            self.hidden += (any(entry[1 + field] > self.entries_count for field in TARGETS.get(opcode, ()))
+            targets = [entry[1 + field] for field in TARGETS.get(opcode, ())]
+            self.indirect += any(target < 0 for target in targets)
+            self.hidden += (any(target > self.entries_count for target in targets)
                             or opcode == SECTION_SET and third < 0 and -third - 1 not in SECTION_FIELDS
                             or opcode == SET_FLAG and not 0 <= first < EXEC_FLAGS
                             or opcode == IF_FLAG and not 0 <= third < EXEC_FLAGS
@@ -1027,6 +1032,9 @@ def main():
     else:
         print("[Instructions] isn't printed, since it would pass the characters this tool prints")
         complete = False
+    if script.indirect:
+        jumps = "1 instruction jumps" if script.indirect == 1 else f"{script.indirect} instructions jump"
+        print(f"[{jumps} to an address kept in a variable, which this doesn't follow, so more may run than what is listed]")
     if args.strings and complete:
         emit("")
         emit("[Strings]")
