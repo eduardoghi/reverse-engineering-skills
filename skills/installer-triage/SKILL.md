@@ -38,6 +38,10 @@ it also rules out reading the target with an interpreter started from inside its
    7-Zip lists NSIS and plain SFX archives. An overlay that starts with `DPMX` is an HSP program, not a
    hidden payload, see below.
 
+   `inno-unpack` reads the installer that resource 11111 points to, as the loader does, and refuses a
+   layout that Windows could read differently. Treat that refusal, and an `offset table` line in `info`,
+   as signs of tampering, since another tool may show an installer other than the one that runs.
+
    ```sh
    inno-unpack info setup.exe
    7z l setup.exe
@@ -53,6 +57,13 @@ it also rules out reading the target with an interpreter started from inside its
    inno-unpack list setup.exe | cut -f1,3 | sort -rn | head -30
    nsis-script setup.exe
    ```
+
+   `list` and `actions` also show the script code that runs with an entry (`beforeinstall`,
+   `afterinstall`), the versions of Windows it is limited to and `dontcopy`, a file that only the script
+   extracts. Read those procedures in step 4. `actions` has the `[Dirs]` entries too. In `list`,
+   `flags=dontverifychecksum` means that Setup installs the file even with a wrong hash, so the hash that
+   `list` shows doesn't identify it. `extract` keeps such a file, counts it as `kept with a wrong hash`
+   and exits with 1.
 
    A signature covers the EXE and nothing beside it. An installer from the vendor can be driven by a
    config file in the same folder, so read those too.
@@ -75,7 +86,8 @@ it also rules out reading the target with an interpreter started from inside its
    A procedure with any name runs as an event when its header in `disasm` says `event InitializeWizard`
    (the `<event(...)>` attribute of Inno Setup 6), and `--proc InitializeWizard` lists it too.
    If `disasm` exits with status 2, a procedure couldn't be decoded in full, so the script may do more
-   than the listing shows. Treat the analysis of the script as incomplete.
+   than the listing shows. Treat the analysis of the script as incomplete. A `goes to` line is a jump into
+   the middle of an instruction, so it runs code that isn't listed, and it also ends with status 2.
 
    ```sh
    inno-unpack disasm setup.exe > script.txt
@@ -88,7 +100,14 @@ it also rules out reading the target with an interpreter started from inside its
    Inno Setup release of the same version and compare imports and strings. Use `engine`, which undoes the
    call filter and checks the result against the table in the loader, or every CALL points at the wrong
    place. A larger engine isn't suspicious by itself, because a different Delphi version pulls in other
-   units. What matters is what the additions are and who calls them.
+   units. What matters is what the additions are and who calls them. The loader, the `setup.exe` in front
+   of the data, runs before the engine, so compare it with `SetupLdr.e32` of the same release too. `info`
+   shows under `setup loads` the DLLs that Setup loads before anything else, with their SHA-256. Compare them
+   with the ones that `extract` takes from the official Inno Setup installer of that version, where
+   `_isdecmp.dll` is `isunzlib.dll` (zip) or `isbunzip.dll` (bzip2) and `_is7z.dll` is `is7z.dll`,
+   `is7zxa.dll` or `is7zxr.dll`. A 64-bit loader, from 6.7 on, is `SetupLdr.e64`. A 64-bit engine, from 7.0
+   on, is `Setup.e64` and its DLLs have `-x64` in the name. `_iscrypt.dll`, in encrypted installers up to
+   6.3, is `iscrypt.dll`, which was a separate download.
 
    ```sh
    inno-unpack engine setup.exe engine.bin
@@ -270,6 +289,18 @@ from the official Windows releases through HSP 3.7. When automatic encoding sele
 about ambiguity, use
 `--encoding` for text candidates or disassembled literals and `--metadata-encoding` for DLL,
 export and module names. Both commands look for the runtime's `start.ax` entry in a DPMX archive.
+
+`hsp-unpack` reads the archive that the options of the runtime point to and checks its checksum, as the
+runtime does. It exits with 2 when the program wouldn't run that archive, when the runtime was changed
+or compressed, as with UPX, which is common, or when the file has more than one archive with a `start.ax`.
+Don't read this as a file without a script. A program whose options point elsewhere can run a `start.ax`
+or `data.dpm` beside it, so look for one. `--archive=OFFSET` reads an archive that the message lists, to
+see what it holds, which may not be what runs.
+
+A runtime with changed code or data can open something else even when the status is 0. Compare its
+`.text`, `.rdata` and `.data` sections with the ones of the official runtime, `hsprt` or a `.hrt` file of
+the same HSP release. Only the 36 bytes of the options in `.data` differ in an ordinary program, while its
+icon and version change `.rsrc` and the sizes in the header.
 A `#regcmd` line is a plug-in DLL that the runtime loads and runs before the
 script starts. `list` marks the files packed with `#epack`, whose cipher isn't public, and `extract` writes
 them as stored with `.encrypted` added, so their bytes say nothing about what they hold. HSP 3.7 programs
