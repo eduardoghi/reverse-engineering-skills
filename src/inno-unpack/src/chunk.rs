@@ -123,8 +123,7 @@ impl<'a> Opened<'a> {
 }
 
 /// What a decoder says about bad data.
-pub fn corrupt(error: impl Into<io::Error>) -> Error {
-    let error = error.into();
+pub fn corrupt(error: io::Error) -> Error {
     Error::Installer(if error.kind() == io::ErrorKind::UnexpectedEof {
         "a chunk ends before the files it holds".to_owned()
     } else {
