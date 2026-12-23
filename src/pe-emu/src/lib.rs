@@ -2,6 +2,7 @@
 
 #![deny(unsafe_code)]
 
+pub mod cli;
 mod emu;
 mod explain;
 mod fixes;
@@ -10,6 +11,7 @@ pub mod libc;
 mod native;
 mod pages;
 mod run;
+pub mod serve;
 mod startup;
 mod win32;
 
