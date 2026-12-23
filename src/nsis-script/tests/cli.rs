@@ -1,0 +1,315 @@
+//! What the Python tests don't reach. The limits, the messages, and an output that can't be written.
+
+// The helpers aren't tests, so clippy.toml doesn't cover them.
+#![allow(clippy::indexing_slicing, clippy::unwrap_used)]
+
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+const MAGIC: &[u8; 16] = b"\xef\xbe\xad\xdeNullsoftInst";
+
+fn command<S: AsRef<OsStr>>(args: &[S]) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_nsis-script"));
+    command.args(args);
+    command
+}
+
+/// The exit code, stdout and stderr.
+fn run<S: AsRef<OsStr>>(args: &[S]) -> (Option<i32>, String, String) {
+    let output = command(args).output().unwrap();
+    let text = |bytes| String::from_utf8(bytes).unwrap();
+    let (stdout, stderr) = (text(output.stdout), text(output.stderr));
+    (output.status.code(), stdout, stderr)
+}
+
+/// Writes a file in a folder of the test that calls this, since the tests run at the same time.
+fn write(name: &str, data: &[u8]) -> PathBuf {
+    let thread = std::thread::current();
+    let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join(thread.name().unwrap());
+    std::fs::create_dir_all(&folder).unwrap();
+    let path = folder.join(name);
+    std::fs::write(&path, data).unwrap();
+    path
+}
+
+/// The end of the message about a file that is refused.
+fn refusal(name: &str, data: &[u8]) -> String {
+    let (code, stdout, stderr) = run(&[write(name, data)]);
+    assert_eq!((code, stdout.as_str()), (Some(2), ""), "{name}");
+    let (_, message) = stderr.split_once(&format!("{name}: ")).unwrap();
+    message.trim_end().to_owned()
+}
+
+/// A header with these instructions and a text of one character at offset 1.
+fn header(entries: &[[i32; 7]], letter: u16) -> Vec<u8> {
+    let mut header = vec![0; 300];
+    header[108..148].fill(0xff);
+    let strings = 300 + 28 * entries.len() as u32;
+    let blocks = [
+        (300, 0),
+        (300, 0),
+        (300, entries.len() as u32),
+        (strings, 0),
+        (strings + 6, 0),
+    ];
+    for (block, (at, count)) in header[4..].chunks_mut(8).zip(blocks) {
+        block[..4].copy_from_slice(&u32::to_le_bytes(at));
+        block[4..].copy_from_slice(&count.to_le_bytes());
+    }
+    header.extend(
+        entries
+            .as_flattened()
+            .iter()
+            .flat_map(|field| field.to_le_bytes()),
+    );
+    header.extend([0, letter, 0].into_iter().flat_map(u16::to_le_bytes));
+    header
+}
+
+/// The code of an installer that reads one stream of deflate, or a block for each file, with nothing but what the program looks
+/// for in it.
+fn code(solid: bool) -> Vec<u8> {
+    let lengths = [
+        3u16, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99,
+        115, 131, 163, 195, 227, 258,
+    ];
+    let texts = ["verifying installer: %d%%", "unpacking data: %d%%"];
+    let texts = texts.iter().take(1 + usize::from(solid));
+    let units = lengths
+        .into_iter()
+        .chain(texts.flat_map(|text| text.encode_utf16()));
+    let marks: Vec<u8> = units.flat_map(u16::to_le_bytes).collect();
+    let size = (marks.len() as u32).to_le_bytes();
+    // The headers of a program with a single section.
+    let headers: [&[u8]; 11] = [
+        &[0; 0x3c],
+        &[64, 0, 0, 0],
+        b"PE\0\0\x4c\x01\x01\0",
+        &[0; 12],
+        &[2, 0, 0, 0, 0x0b, 1],
+        b".text\0\0\0",
+        &size,
+        &[0; 4],
+        &size,
+        &[130, 0, 0, 0],
+        &[0; 16],
+    ];
+    let mut code = [headers.concat(), marks].concat();
+    code.resize(512, 0);
+    code
+}
+
+/// An installer with this code, whose first header gives this size and comes before the data.
+fn installer(code: &[u8], size: usize, data: &[u8]) -> Vec<u8> {
+    let mut file = code.to_vec();
+    file.extend([0; 4]);
+    file.extend(MAGIC);
+    file.extend((size as u32).to_le_bytes());
+    file.extend((data.len() as u32 + 28).to_le_bytes());
+    file.extend(data);
+    file
+}
+
+fn stored(header: &[u8]) -> Vec<u8> {
+    let size = (header.len() as u32).to_le_bytes();
+    installer(&code(false), header.len(), &[&size, header].concat())
+}
+
+/// Bytes as a block of deflate that isn't compressed.
+fn stored_block(data: &[u8]) -> Vec<u8> {
+    let length = data.len() as u16;
+    let (length, check) = (length.to_le_bytes(), (!length).to_le_bytes());
+    [&[0], &length[..], &check, data].concat()
+}
+
+const UNREADABLE: &str =
+    "the header is corrupt, or only the installer can unpack it, so this may be a decoy";
+const EXEC: [i32; 7] = [41, 1, 0, 0, 0, 0, 0];
+const RETURN: [i32; 7] = [1, 0, 0, 0, 0, 0, 0];
+
+#[test]
+fn help_and_version_go_to_stdout() {
+    let (code, stdout, stderr) = run(&["--help"]);
+    assert_eq!((code, stderr.as_str()), (Some(0), ""));
+    assert!(stdout.starts_with("usage: nsis-script [-h] [--version] [--strings] file\n"));
+    let version = concat!("nsis-script ", env!("CARGO_PKG_VERSION"), "\n");
+    let expected = (Some(0), version.to_owned(), String::new());
+    assert_eq!(run(&["--version"]), expected);
+}
+
+#[test]
+fn a_wrong_command_line_shows_the_usage() {
+    let (code, stdout, stderr) = run(&["file", "-\x1b[2J"]);
+    assert_eq!((code, stdout.as_str()), (Some(2), ""));
+    let expected = "usage: nsis-script [-h] [--version] [--strings] file\n\
+                    nsis-script: error: unrecognized argument: -\\u001b[2J\n";
+    assert_eq!(stderr, expected);
+}
+
+#[test]
+fn a_script_is_printed() {
+    let path = write("script", &stored(&header(&[EXEC, RETURN], 0x1b)));
+    let actions = "Exec\t\\u001b\n\n[Instructions]\n1\tExec\n1\tReturn\n";
+    assert_eq!(run(&[&path]), (Some(0), actions.to_owned(), String::new()));
+    let strings = format!("{actions}\n[Strings]\n1\t\\u001b\n");
+    let found = run(&[OsStr::new("--strings"), path.as_os_str()]);
+    assert_eq!(found, (Some(0), strings, String::new()));
+}
+
+#[test]
+fn a_doubt_about_the_script_ends_the_output_too() {
+    // The first function goes past the last instruction.
+    let mut open = header(&[EXEC, EXEC], 97);
+    open[108..112].fill(0);
+    let (code, stdout, stderr) = run(&[write("open", &stored(&open))]);
+    let (_, doubt) = stderr.trim_end().split_once("open: ").unwrap();
+    assert!(doubt.starts_with("the installer reaches instructions"));
+    assert!(stdout.ends_with(&format!("\n[{doubt}]\n")), "{stdout}");
+    assert_eq!(code, Some(2));
+}
+
+#[test]
+fn code_that_is_not_the_usual_one_is_a_doubt_too() {
+    let header = header(&[EXEC, RETURN], 97);
+    let size = (header.len() as u32).to_le_bytes();
+    let packed = installer(&[0; 512], header.len(), &[&size, &header[..]].concat());
+    let (code, stdout, stderr) = run(&[write("packed", &packed)]);
+    let (_, doubt) = stderr.trim_end().split_once("packed: ").unwrap();
+    assert!(doubt.starts_with("the code of this installer is packed"));
+    assert!(stdout.starts_with("Exec\ta\n") && stdout.ends_with(&format!("\n[{doubt}]\n")));
+    assert_eq!(code, Some(2));
+}
+
+#[test]
+fn a_header_of_the_wrong_size_is_refused() {
+    let plain = stored(&header(&[EXEC, RETURN], 97));
+    assert_eq!(
+        refusal("cut", &plain[..plain.len() - 1]),
+        "the first header declares more data than the file holds, so the installer refuses it"
+    );
+    for size in [0, (1 << 26) + 1] {
+        let odd = installer(&code(false), size, &plain[540..]);
+        assert_eq!(refusal("odd", &odd), "header size makes no sense");
+    }
+}
+
+#[test]
+fn data_that_gives_too_little_stops() {
+    let header = header(&[EXEC, RETURN], 97);
+    // Empty blocks of deflate before the header, up to the limit for one of this size.
+    let after = |blocks: usize| {
+        let data = [stored_block(&[]).repeat(blocks), stored_block(&header)].concat();
+        let size = (data.len() as u32 | 1 << 31).to_le_bytes();
+        installer(&code(false), header.len(), &[&size, &data[..]].concat())
+    };
+    let most = ((1 << 16) + 2 * header.len() - header.len() - 5) / 5;
+    assert_eq!(run(&[write("most", &after(most))]).0, Some(0));
+    assert_eq!(refusal("more", &after(most + 1)), UNREADABLE);
+}
+
+#[test]
+fn a_solid_installer_that_reads_its_own_output_is_refused() {
+    // A block that ends one byte before a piece of what the installer reads does, after a piece of output.
+    let mut header = header(&[EXEC, RETURN], 97);
+    header.resize(60_000, 0);
+    let size = 60_000u32.to_le_bytes();
+    let data = |first: usize| {
+        let whole = [&size, &header[..]].concat();
+        let (first, second) = whole.split_at(first);
+        installer(
+            &code(true),
+            60_000,
+            &[stored_block(first), stored_block(second)].concat(),
+        )
+    };
+    let piece = 3 * (1 << 14) - 5;
+    assert_eq!(run(&[write("whole", &data(piece))]).0, Some(0));
+    assert_eq!(refusal("before", &data(piece - 1)), UNREADABLE);
+}
+
+#[test]
+fn a_file_over_the_limit_is_refused() {
+    let path = write("large", b"");
+    let file = std::fs::File::options().write(true).open(&path).unwrap();
+    file.set_len(1 << 32).unwrap();
+    let (code, _, stderr) = run(&[&path]);
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(code, Some(2));
+    assert!(stderr.ends_with("large: larger than 4294967295 bytes, which an installer can't be\n"));
+}
+
+#[test]
+fn a_folder_is_refused() {
+    let (code, _, stderr) = run(&[Path::new(env!("CARGO_TARGET_TMPDIR"))]);
+    assert_eq!(code, Some(2));
+    assert!(stderr.ends_with(": not a regular file\n"));
+}
+
+#[test]
+fn a_reader_that_stops_early_is_not_an_error() {
+    // Far more than a pipe holds, so the program is still writing when the reader goes away.
+    let path = write("pipe", &stored(&header(&[EXEC; 1 << 17], 97)));
+    let mut command = command(&[path]);
+    command.stdout(Stdio::piped()).stderr(Stdio::null());
+    let mut child = command.spawn().unwrap();
+    drop(child.stdout.take());
+    assert_eq!(child.wait().unwrap().code(), Some(141));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_stream_that_takes_nothing_gives_an_exit_code() {
+    let full = || {
+        std::fs::File::options()
+            .write(true)
+            .open("/dev/full")
+            .unwrap()
+    };
+    let script = write("full", &stored(&header(&[EXEC, RETURN], 97)));
+    for argument in [
+        script.as_os_str(),
+        OsStr::new("--help"),
+        OsStr::new("--version"),
+    ] {
+        let output = command(&[argument]).stdout(full()).output().unwrap();
+        assert_eq!(output.status.code(), Some(2), "{argument:?}");
+        let expected =
+            b"nsis-script: can't write the output: No space left on device (os error 28)\n";
+        assert_eq!(output.stderr, expected, "{argument:?}");
+    }
+    let status = command(&["absent"]).stderr(full()).status().unwrap();
+    assert_eq!(status.code(), Some(2));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_pipe_is_refused_without_waiting_for_its_writer() {
+    let path = write("fifo", b"");
+    std::fs::remove_file(&path).unwrap();
+    assert!(
+        Command::new("mkfifo")
+            .arg(&path)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let (code, _, stderr) = run(&[&path]);
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(code, Some(2));
+    assert!(stderr.ends_with("fifo: not a regular file\n"));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn names_are_escaped_in_messages() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let name = OsStr::from_bytes(b"caf\xe9\x1b.exe");
+    let path = write("x", b"").with_file_name(name);
+    std::fs::write(&path, [0; 8]).unwrap();
+    let (code, _, stderr) = run(&[&path]);
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(code, Some(2));
+    assert!(stderr.ends_with("caf\\udce9\\u001b.exe: no NSIS header found\n"));
+}

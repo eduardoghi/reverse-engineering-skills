@@ -1,0 +1,411 @@
+//! Finds the header of an installer and unpacks it with the method that its code has, reading only what it needs of the file.
+
+use std::fs::File;
+use std::io::{self, BufRead, Read, Seek, SeekFrom};
+
+use crate::unpack;
+
+const MAGIC: &[u8; 16] = b"\xef\xbe\xad\xdeNullsoftInst";
+const FIRST_HEADER: u64 = 28;
+/// The installer reads itself in blocks of 512 bytes and takes the first that starts with a first header whose flags it
+/// knows (loadHeaders in fileform.c of the exehead).
+const HEADER_ALIGN: usize = 512;
+const FH_FLAGS_MASK: u32 = 15;
+const FH_FLAGS_UNINSTALL: u32 = 1;
+const COMPRESSED_FLAG: u32 = 0x8000_0000;
+/// The installer keeps the size of its file in 32 bits.
+const MAX_FILE: u64 = u32::MAX as u64;
+/// The longest header this tool unpacks.
+const MAX_HEADER: u32 = 1 << 26;
+/// Compressed data longer than twice the header plus this only wastes time.
+const INPUT_ROOM: u64 = 1 << 16;
+/// The fields before the first block (fileform.h).
+pub const COMMON_HEADER: usize = 300;
+pub const CALLBACKS_AT: usize = 108;
+/// Where the common header keeps the path of the copy that an uninstaller makes of itself, before its command.
+pub const SELF_COPY_AT: usize = 288;
+pub const ENTRY_SIZE: usize = 28;
+pub const PAGE_SIZE: usize = 64;
+/// Where a page keeps the addresses of its code, and a section the address of its own.
+pub const PAGE_CODE: usize = 8;
+pub const SECTION_CODE: usize = 12;
+/// Where the name of a section starts, after its other fields.
+pub const SECTION_NAME: usize = 24;
+/// How much of the file is in memory at a time while the first header is looked for.
+const CHUNK: usize = 1 << 20;
+/// How much of what comes before the first header is looked at. The code of the official builds is in the first MiB.
+const MAX_STUB: u64 = 1 << 24;
+/// The sections with the code and the texts of the installer in every build.
+const CODE_SECTIONS: [&[u8; 8]; 3] = [b".text\0\0\0", b".rdata\0\0", b".data\0\0\0"];
+const PE32_PLUS: u16 = 0x20b;
+
+/// Texts in the code of the installer. Every build has the first one, in ASCII when it is an ANSI build, only the ones for a
+/// solid stream have the second, and only the ones with NSIS_CONFIG_LOG the third, which LogSet writes.
+const VERIFYING: &str = "verifying installer: %d%%";
+const UNPACKING: &str = "unpacking data: %d%%";
+const LOGGING: &str = "settings logging to %d";
+/// The installer has this name since NSIS 3.06, where opcode 37 became LoadAndSetImage, which writes a variable. It was
+/// SetBrandingImage, with a text in the same parameter.
+const KNOWN_FOLDER: &[u8] = b"SHGetKnownFolderPath";
+/// NSISBI, a fork for large installers, has other fields in the first header and in the instructions. It takes 7 flags there.
+const NSISBI_FLAGS: u32 = !127;
+/// What only the code of each method has. LZMA has the number of odds before the ones of the literals and their size in bytes
+/// (LZMADecode.c), deflate the table of copy lengths (INFBLOCK.C) and bzip2 the size of the largest block.
+const LZMA_ODDS: u32 = 1846;
+const COPY_LENGTHS: [u16; 29] = [
+    3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131,
+    163, 195, 227, 258,
+];
+const BZIP2_BLOCK: u32 = 900_000;
+/// The Unicode fork of NSIS 2 keeps a variable, a folder and a language string of a text after U+E001, U+E002 and U+E003, so
+/// only its code has these numbers. Its opcodes differ from 44 on.
+const FORK_CODES: [u32; 3] = [0xe001, 0xe002, 0xe003];
+pub const FORK: &str =
+    "this is an installer of the Unicode fork of NSIS 2, whose instructions have other numbers";
+
+/// An error that says why the file isn't an installer this tool reads.
+pub fn refuse<T>(text: impl Into<String>) -> io::Result<T> {
+    Err(io::Error::other(text.into()))
+}
+
+pub fn u16_at(data: &[u8], at: usize) -> Option<u16> {
+    Some(u16::from_le_bytes(*data.get(at..)?.first_chunk()?))
+}
+
+pub fn u32_at(data: &[u8], at: usize) -> Option<u32> {
+    Some(u32::from_le_bytes(*data.get(at..)?.first_chunk()?))
+}
+
+pub fn i32_at(data: &[u8], at: usize) -> Option<i32> {
+    u32_at(data, at).map(|value| value as i32)
+}
+
+/// The offset in the header and the count of one of its eight blocks.
+pub fn block(header: &[u8], index: usize) -> Option<(u32, u32)> {
+    Some((
+        u32_at(header, 4 + 8 * index)?,
+        u32_at(header, 8 + 8 * index)?,
+    ))
+}
+
+/// What follows each place of a byte, which is a fast way to look for something that starts with it.
+fn after(data: &[u8], byte: u8) -> impl Iterator<Item = &[u8]> {
+    let mut rest = data;
+    std::iter::from_fn(move || {
+        // Reading from a slice can't fail.
+        rest.skip_until(byte).ok()?;
+        (!rest.is_empty()).then_some(rest)
+    })
+}
+
+fn holds(data: &[u8], mark: &[u8]) -> bool {
+    mark.split_first()
+        .is_some_and(|(&first, others)| after(data, first).any(|rest| rest.starts_with(others)))
+}
+
+/// Numbers of 16 bits as a file has them.
+fn bytes(units: impl IntoIterator<Item = u16>) -> Vec<u8> {
+    units.into_iter().flat_map(u16::to_le_bytes).collect()
+}
+
+/// How the data of an installer is compressed.
+#[derive(Clone, Copy)]
+pub enum Method {
+    Lzma,
+    Deflate,
+    Bzip2,
+}
+
+/// What an installer says about itself in its code and in its first header.
+#[derive(Default)]
+pub struct Build {
+    /// None when the code doesn't tell it, as in a packed one.
+    pub method: Option<Method>,
+    /// Whether the header and the files are one stream.
+    solid: bool,
+    ansi: bool,
+    /// Whether it is of the Unicode fork of NSIS 2.
+    fork: bool,
+    /// Whether it is of a build with NSIS_CONFIG_LOG.
+    pub logs: bool,
+    /// Whether it is of NSIS 3.06 or later.
+    pub loads_image: bool,
+    /// Whether it is an uninstaller, which the first header tells.
+    pub uninstalls: bool,
+    /// The size of a section, or 0 when the code doesn't show it.
+    pub section_size: usize,
+}
+
+/// The header that the installer uses, and what its code says about it.
+pub fn read(file: &mut File) -> io::Result<(Vec<u8>, Build)> {
+    let total = file.seek(SeekFrom::End(0))?;
+    if total > MAX_FILE {
+        return refuse(format!(
+            "larger than {MAX_FILE} bytes, which an installer can't be"
+        ));
+    }
+    let (start, first) = first_header(file, total)?;
+    let mut build = read_build(&read_at(file, 0, start.min(MAX_STUB))?)?;
+    build.uninstalls = u32_at(&first, 0).is_some_and(|flags| flags & FH_FLAGS_UNINSTALL != 0);
+    if build.ansi {
+        return refuse(
+            "the code of this installer is of an ANSI build, only Unicode ones can be read",
+        );
+    }
+    if build.fork {
+        return refuse(FORK);
+    }
+    let size = u32_at(&first, 20).unwrap_or(0);
+    let following = u32_at(&first, 24).unwrap_or(0);
+    if u64::from(following) > total - start {
+        return refuse(
+            "the first header declares more data than the file holds, so the installer refuses it",
+        );
+    }
+    if size == 0 || size > MAX_HEADER {
+        return refuse("header size makes no sense");
+    }
+    let header = read_header(file, start + FIRST_HEADER, total, size, &build)?;
+    Ok((header, build))
+}
+
+/// The bytes of the file from an offset on, fewer than `length` when it ends before.
+fn read_at(file: &mut File, at: u64, length: u64) -> io::Result<Vec<u8>> {
+    let mut data = Vec::with_capacity(length.min(CHUNK as u64) as usize);
+    file.seek(SeekFrom::Start(at))?;
+    file.take(length).read_to_end(&mut data)?;
+    Ok(data)
+}
+
+/// The first header that the installer itself would use, with its offset.
+fn first_header(file: &mut File, total: u64) -> io::Result<(u64, [u8; FIRST_HEADER as usize])> {
+    let mut elsewhere = None;
+    // The installer takes the offset 0 as none found.
+    for base in (HEADER_ALIGN as u64..total).step_by(CHUNK) {
+        let chunk = read_at(file, base, CHUNK as u64 + FIRST_HEADER)?;
+        for (index, block) in chunk.chunks(HEADER_ALIGN).enumerate() {
+            if let Some(first) = block.first_chunk()
+                && first[4..20] == MAGIC[..]
+                && u32_at(first, 0).is_some_and(|flags| flags & !FH_FLAGS_MASK == 0)
+            {
+                return Ok((base + (index * HEADER_ALIGN) as u64, *first));
+            }
+        }
+        if elsewhere.is_none() {
+            let found = after(&chunk, MAGIC[0]).find(|rest| rest.starts_with(&MAGIC[1..]));
+            elsewhere = found.map(|rest| base + (chunk.len() - rest.len() - 1) as u64);
+        }
+    }
+    match elsewhere.and_then(|at| at.checked_sub(4)) {
+        Some(at) if at.is_multiple_of(HEADER_ALIGN as u64) => {
+            let flags = u32_at(&read_at(file, at, 4)?, 0).unwrap_or(0);
+            refuse(format!(
+                "the NSIS header at {at:#x} has flags this doesn't know, {flags:#x}, so it isn't of an official build"
+            ))
+        }
+        // Anything else, such as a header hidden in a resource, is never run.
+        Some(at) => refuse(format!(
+            "the only NSIS header, at {at:#x}, isn't at a multiple of {HEADER_ALIGN}, where the installer looks for it"
+        )),
+        None => refuse("no NSIS header found"),
+    }
+}
+
+/// The header block, from a stored, a compressed or a solid installer.
+fn read_header(
+    file: &mut File,
+    at: u64,
+    end: u64,
+    size: u32,
+    build: &Build,
+) -> io::Result<Vec<u8>> {
+    if let Some(method) = build.method {
+        return header_block(file, at, end, size, method, build.solid);
+    }
+    // Every way is tried, since the start of the data doesn't tell them apart. The first bytes of a solid LZMA stream,
+    // 5d 00 00 80, also read as the compressed flag.
+    let mut found: Option<Vec<u8>> = None;
+    for method in [Method::Lzma, Method::Deflate] {
+        for solid in [true, false] {
+            match header_block(file, at, end, size, method, solid) {
+                Ok(plain) if found.as_ref().is_some_and(|other| *other != plain) => {
+                    return refuse(
+                        "the header reads in more than one way, and the code of the installer, which is packed or isn't the \
+                         usual one, doesn't say which one it uses, so this may be a decoy",
+                    );
+                }
+                Ok(plain) => found = Some(plain),
+                Err(error) if error.raw_os_error().is_some() => return Err(error),
+                Err(_) => {}
+            }
+        }
+    }
+    found.map_or_else(
+        || refuse("the header isn't LZMA or deflate, or it is corrupt"),
+        Ok,
+    )
+}
+
+/// The header at the start of the data of an installer with the code of this method.
+fn header_block(
+    file: &mut File,
+    at: u64,
+    end: u64,
+    size: u32,
+    method: Method,
+    solid: bool,
+) -> io::Result<Vec<u8>> {
+    let length = size as usize;
+    let (inside, plain) = if solid {
+        let mut whole = decode(file, at, end - at, length + 4, method, true)?;
+        let plain = whole.split_off(4);
+        (u32_at(&whole, 0).unwrap_or(0), plain)
+    } else {
+        let inside = u32_at(&read_at(file, at, 4)?, 0).unwrap_or(0);
+        let packed = u64::from(inside & !COMPRESSED_FLAG);
+        if inside & COMPRESSED_FLAG != 0 && at + 4 + packed <= end {
+            return decode(file, at + 4, packed, length, method, false);
+        }
+        (inside, read_at(file, at + 4, size.into())?)
+    };
+    if inside != size || plain.len() < length {
+        return refuse(
+            "the header is cut or isn't of the size that the first header declares, which no compiler writes",
+        );
+    }
+    Ok(plain)
+}
+
+/// The first bytes that a part of the file gives, all of them or an error.
+fn decode(
+    file: &mut File,
+    at: u64,
+    packed: u64,
+    length: usize,
+    method: Method,
+    solid: bool,
+) -> io::Result<Vec<u8>> {
+    let data = read_at(file, at, packed.min(INPUT_ROOM + 2 * length as u64))?;
+    let plain = match method {
+        Method::Lzma => unpack::lzma(&data, length),
+        Method::Deflate => unpack::deflate(&data, length, solid),
+        Method::Bzip2 => {
+            return refuse("the header is compressed with bzip2, which this doesn't read");
+        }
+    };
+    let unreadable =
+        "the header is corrupt, or only the installer can unpack it, so this may be a decoy";
+    plain.map_or_else(|| refuse(unreadable), Ok)
+}
+
+/// What Windows loads of the sections that hold the code and the texts in every build. Anything else, such as the resources,
+/// the end of a section that isn't loaded or what follows the program, can change while the code stays the same.
+fn program_parts(stub: &[u8]) -> io::Result<[&[u8]; 3]> {
+    let pe = u32_at(stub, 0x3c).and_then(|at| stub.get(at as usize..));
+    let pe = pe.filter(|pe| pe.starts_with(b"PE\0\0")).unwrap_or(&[]);
+    if u16_at(pe, 24) == Some(PE32_PLUS) {
+        // The table of blocks has offsets of 8 bytes there.
+        return refuse(
+            "the code of this installer is of a 64-bit build, only 32-bit ones can be read",
+        );
+    }
+    let part = |name: &[u8; 8]| {
+        let table = pe.get(24 + usize::from(u16_at(pe, 20)?)..)?;
+        let mut sections = table.as_chunks::<40>().0.iter().take(u16_at(pe, 6)?.into());
+        let section = sections.find(|section| section.starts_with(name))?;
+        let from = u32_at(section, 20)? as usize;
+        let loaded = u32_at(section, 8)?.min(u32_at(section, 16)?);
+        let to = from.saturating_add(loaded as usize).min(stub.len());
+        stub.get(from..to)
+    };
+    Ok(CODE_SECTIONS.map(|name| part(name).unwrap_or_default()))
+}
+
+/// What the code of the installer says about it. Packed code says nothing.
+fn read_build(stub: &[u8]) -> io::Result<Build> {
+    let parts = program_parts(stub)?;
+    let has = |mark: &[u8]| parts.iter().any(|part| holds(part, mark));
+    let has_text = |text: &str| has(&bytes(text.encode_utf16()));
+    let has_number = |number: u32| has(&number.to_le_bytes());
+    let method = match (
+        has_number(LZMA_ODDS) && has_number(2 * LZMA_ODDS),
+        has(&bytes(COPY_LENGTHS)),
+        has_number(BZIP2_BLOCK),
+    ) {
+        (true, false, false) => Some(Method::Lzma),
+        (false, true, false) => Some(Method::Deflate),
+        (false, false, true) => Some(Method::Bzip2),
+        _ => None,
+    };
+    // The installer reaches a section with imul r32, r32, size, and no other number that the official builds multiply by is
+    // larger.
+    let numbers = parts.iter().flat_map(|part| after(part, 0x69));
+    let sizes = numbers.filter_map(|rest| match *rest {
+        [0xc0..=0xff, low, high, 0, 0, ..] => Some(u16::from_le_bytes([low, high]).into()),
+        _ => None,
+    });
+    Ok(Build {
+        // NSISBI is told by .text alone, and deflate by the other two sections, so without .text it can be either.
+        method: method
+            .filter(|_| !parts[0].is_empty() && has_text(VERIFYING) && !has_number(NSISBI_FLAGS)),
+        solid: has_text(UNPACKING),
+        ansi: has(VERIFYING.as_bytes()),
+        fork: FORK_CODES.into_iter().all(has_number),
+        logs: has_text(LOGGING),
+        loads_image: has(KNOWN_FOLDER),
+        uninstalls: false,
+        section_size: sizes.max().unwrap_or(0),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn everything_after_a_byte_is_looked_at() {
+        let found: Vec<&[u8]> = after(b"xaxxb", b'x').collect();
+        assert_eq!(found, [&b"axxb"[..], b"xb", b"b"]);
+        assert_eq!(after(b"ab", b'x').count(), 0);
+    }
+
+    #[test]
+    fn only_what_is_loaded_of_the_code_is_looked_at() {
+        // The second section has these sizes in memory and in the file, and this offset. The table counts only two, so the third
+        // one isn't there.
+        let sizes = |signature: &[u8; 4], name: &[u8; 8], second: [u32; 3]| {
+            let mut program = vec![0; 1000];
+            let mut put =
+                |at: usize, value: &[u8]| program[at..at + value.len()].copy_from_slice(value);
+            put(0x3c, &[64]);
+            put(64, signature);
+            put(70, &[2]);
+            // Of the optional header there is only the number that tells a 32-bit program.
+            put(84, &[2]);
+            put(88, &[0x0b, 1]);
+            let sections = [
+                (90, b".text\0\0\0", [100, 100, 500]),
+                (130, name, second),
+                (170, b".data\0\0\0", [100, 100, 900]),
+            ];
+            for (at, name, [loaded, size, offset]) in sections {
+                put(at, name);
+                put(at + 8, &loaded.to_le_bytes());
+                put(at + 16, &size.to_le_bytes());
+                put(at + 20, &offset.to_le_bytes());
+            }
+            program_parts(&program).unwrap().map(<[u8]>::len)
+        };
+        let texts = b".rdata\0\0";
+        assert_eq!(sizes(b"PE\0\0", texts, [200, 200, 700]), [100, 200, 0]);
+        assert_eq!(sizes(b"PE\0\0", texts, [150, 200, 700]), [100, 150, 0]);
+        assert_eq!(sizes(b"PE\0\0", texts, [200, 150, 700]), [100, 150, 0]);
+        // It can go past the end of the file, or start there.
+        assert_eq!(sizes(b"PE\0\0", texts, [400, 400, 700]), [100, 300, 0]);
+        assert_eq!(sizes(b"PE\0\0", texts, [u32::MAX; 3]), [100, 0, 0]);
+        for other in [b".rsrc\0\0\0", b".ndata\0\0", b".rdata\0a", b".text\0\0\0"] {
+            assert_eq!(sizes(b"PE\0\0", other, [200, 200, 700]), [100, 0, 0]);
+        }
+        assert_eq!(sizes(b"NE\0\0", texts, [200, 200, 700]), [0; 3]);
+    }
+}
