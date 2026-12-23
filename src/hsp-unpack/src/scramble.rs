@@ -101,7 +101,7 @@ fn undone(mut header: [u8; HEADER_SIZE], table: &Table) -> [u8; HEADER_SIZE] {
     header
 }
 
-/// Whether the runtime gets a whole script of `size` bytes from an entry that starts with `stored`.
+/// Whether the runtime gets a script that declares `size` bytes from an entry that starts with `stored`.
 /// It decodes a marked entry with one of `keys`, and takes any other as it is.
 pub fn runtime_reads(stored: &[u8], size: u64, keys: Option<[Key; 2]>) -> bool {
     stored.first_chunk().is_some_and(|header| match keys {
