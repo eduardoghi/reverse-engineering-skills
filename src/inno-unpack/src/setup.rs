@@ -419,22 +419,11 @@ pub struct Setup {
 impl Setup {
     pub fn open(name: &OsStr, password: Option<&OsStr>) -> Result<Self> {
         let source = Source::open(name)?;
-        let found = table::find(&source)?;
-        let table = found.table;
-        if !found.from_resource {
-            complain(
-                TOOL,
-                &format!(
-                    "this file has no PE headers, so Windows can't run it. \
-                     The offset table at {:#x} was found by searching",
-                    table.pos
-                ),
-            );
-        }
-        let modified = found.checksum == Checksum::Xxh32;
+        let (table, checksum) = table::find(&source)?;
+        let modified = checksum == Checksum::Xxh32;
         let release = Release::read(&source, table.setup_offset, modified)?;
         let format = Format {
-            checksum: found.checksum,
+            checksum,
             wide: release.is_from("6.7"),
         };
         let mut pos = table.setup_offset + 64;

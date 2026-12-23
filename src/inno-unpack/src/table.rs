@@ -2,6 +2,8 @@
 
 use memchr::memmem;
 
+use crate::TOOL;
+use crate::common::complain;
 use crate::crypto::Checksum;
 use crate::cursor::{u32_at, u64_at};
 use crate::error::{Result, fail};
@@ -22,13 +24,6 @@ pub struct Table {
     pub data_offset: u64,
     /// The checksum that matches, if any does.
     pub checksum: Option<Checksum>,
-}
-
-pub struct Found {
-    pub table: Table,
-    pub checksum: Checksum,
-    /// False when the file has no PE headers and the table was found by searching.
-    pub from_resource: bool,
 }
 
 /// Reads a table of either version, or returns None for one of another size or version.
@@ -75,11 +70,10 @@ pub fn search(source: &Source, mut visit: impl FnMut(Table) -> Result<()>) -> Re
     Ok(())
 }
 
-/// Finds the offset table that the loader uses. It checks the size, version and checksum of resource 11111, but not its ID.
-/// A table anywhere else means nothing to Windows, so only a file without PE headers is searched for one.
-pub fn find(source: &Source) -> Result<Found> {
-    const NO_TABLE: &str =
-        "no Inno Setup offset table found, this isn't an Inno Setup 5.1.5 or newer installer";
+/// Finds the offset table that the loader uses, with the checksum that matches it. The loader checks the size, version and
+/// checksum of resource 11111, but not its ID. A table anywhere else means nothing to Windows, so only a file without PE
+/// headers is searched for one.
+pub fn find(source: &Source) -> Result<(Table, Checksum)> {
     let mut valid = None;
     let mut modified = None;
     let mut look = |table: Table| -> Result<()> {
@@ -90,44 +84,41 @@ pub fn find(source: &Source) -> Result<Found> {
         }
         Ok(())
     };
-    let (from_resource, problem) = match pe::offset_table(source)? {
-        Place::NotPe => {
-            search(source, look)?;
-            (false, NO_TABLE)
-        }
-        Place::At { pos, size } => {
-            let table = parse(&source.bytes(pos, TABLE_MAX)?, pos);
-            let Some(table) = table.filter(|table| table.size as u64 == size) else {
-                return fail("resource 11111 isn't an offset table this tool knows");
-            };
-            look(table)?;
-            (
-                true,
-                "the checksum of the offset table in resource 11111 is wrong",
-            )
-        }
-        Place::Missing => {
-            search(source, look)?;
-            return match valid {
-                Some((table, _)) => fail(format!(
-                    "no offset table in resource 11111, and Windows wouldn't use the one at {:#x}",
-                    table.pos
-                )),
-                None => fail(NO_TABLE),
-            };
-        }
+    let place = pe::offset_table(source)?;
+    let problem = if let Place::At { pos, size } = place {
+        let table = parse(&source.bytes(pos, TABLE_MAX)?, pos);
+        let Some(table) = table.filter(|table| table.size as u64 == size) else {
+            return fail("resource 11111 isn't an offset table this tool knows");
+        };
+        look(table)?;
+        "the checksum of the offset table in resource 11111 is wrong"
+    } else {
+        search(source, look)?;
+        "no Inno Setup offset table found, this isn't an Inno Setup 5.1.5 or newer installer"
     };
-    match (valid, modified) {
-        (Some((table, checksum)), _) => Ok(Found {
-            table,
-            checksum,
-            from_resource,
-        }),
-        (None, Some(pos)) => fail(format!(
+    match (place, valid, modified) {
+        (Place::Missing, Some((table, _)), _) => fail(format!(
+            "no offset table in resource 11111, and Windows wouldn't use the one at {:#x}",
+            table.pos
+        )),
+        (Place::Missing, None, _) | (_, None, None) => fail(problem),
+        (_, None, Some(pos)) => fail(format!(
             "the offset table at {pos:#x} points to setup data but its checksum is neither CRC32 nor \
              XXH32, so this is a modified build of Inno Setup"
         )),
-        (None, None) => fail(problem),
+        (place, Some((table, checksum)), _) => {
+            if matches!(place, Place::NotPe) {
+                complain(
+                    TOOL,
+                    &format!(
+                        "this file has no PE headers, so Windows can't run it. \
+                         The offset table at {:#x} was found by searching",
+                        table.pos
+                    ),
+                );
+            }
+            Ok((table, checksum))
+        }
     }
 }
 
