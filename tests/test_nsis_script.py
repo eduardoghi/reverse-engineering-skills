@@ -404,9 +404,13 @@ class Output(ToolCase):
             tables = [(1033, [lang(k + 1) for k in range(depth - 1)] + ["real.exe"])]
             code, out, err = self.run_tool(installer(language_header([(EXEC, -1), (RET,)], tables), "solid"))
             self.assertEqual((code, "real.exe" in out), (status, status == 0), out + err)
-        # One that holds itself never ends in the installer, so nothing is hidden there.
-        code, out, err = self.run_tool(installer(language_header([(EXEC, -1), (RET,)], [(1033, ["x" + lang(0)])]), "solid"))
-        self.assertEqual((code, out.split("\n")[0]), (0, "Exec\tx$LANG(0)"), err)
+        # The installer repeats one that holds itself, directly or through another, until its buffer is full.
+        for texts, expected in ((["x" + lang(0)], "x$LANG(0)"), ([lang(1), "y" + lang(0)], "y$LANG(0)")):
+            for tables, shown in (([(1033, texts)], expected),
+                                  ([(1033, texts), (1046, ["a.exe"] * len(texts))], f"[1033] {expected} | [1046] a.exe")):
+                code, out, err = self.run_tool(installer(language_header([(EXEC, -1), (RET,)], tables), "solid"))
+                self.assertEqual((code, out.split("\n")[0]), (2, f"Exec\t{shown}"), err)
+                self.assertIn("isn't shown whole", err)
 
     def test_long_text_outside_language_strings_is_never_cut(self):
         # 1800 variables spell out to 9000 characters, past the limit on what language strings add.

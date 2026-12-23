@@ -583,9 +583,10 @@ class Script:
         strings = self.languages[language][1] if language is not None else ()
         listed = index < len(strings) and 0 <= strings[index] * 2 < len(self.table)
         self.hidden += language is not None and not listed
-        # One that holds itself never ends in the installer either, so nothing of it runs.
-        self.cut |= listed and index not in nested and len(nested) >= MAX_NESTING
-        if not listed or index in nested or len(nested) >= MAX_NESTING or budget[0] <= 0:
+        # The installer repeats one that holds itself until its buffer is full, and then uses that text.
+        stops = index in nested or len(nested) >= MAX_NESTING
+        self.cut |= listed and stops
+        if not listed or stops or budget[0] <= 0:
             self.charge(len(placeholder))
             return placeholder
         return self.decode(strings[index], language, budget, nested + (index,))
