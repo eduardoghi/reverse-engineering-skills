@@ -70,11 +70,6 @@ impl Function {
         matches!(self.subid, -3 | -5)
     }
 
-    /// The runtime changes the subid after binding, so these values are invalid on disk.
-    fn is_bound_dll(&self) -> bool {
-        matches!(self.subid, -4 | -6)
-    }
-
     pub fn is_com(&self) -> bool {
         self.subid == -7
     }
@@ -313,7 +308,8 @@ impl<'a> Script<'a> {
                         function.library
                     ));
                 }
-            } else if function.library >= 0 || function.is_dll() || function.is_bound_dll() {
+            } else if function.library >= 0 || matches!(function.subid, -6..=-3) {
+                // The runtime changes the subid to -4 or -6 after it binds a function.
                 if !function.is_dll() {
                     return Err(format!(
                         "DLL function {index} has invalid on-disk type {}",
