@@ -144,6 +144,11 @@ switch (cmd)
    behind a project's own DoOnce macros. Check what a pattern hides before trusting the output,
    because a broad one can drop the call you are looking for.
 
+   A warning that CUE4Parse didn't read some functions to the end means that `EGAME` is probably wrong or
+   that the game changed the bytecode. It says so only in its own log, and the functions it did read can
+   be wrong too, so export again before concluding anything. The point where a function stops is marked
+   in `list` and `follow`, and `events` ends with a line that says when events can be missing.
+
 5. **Connect events to actors in the JSON.** Events bound to a placed actor are named
    `BndEvt__<Actor>_K2Node_..._<Delegate>`, with the actor name from when the event was created. If
    the actor was renamed later, the name in the function is stale. The binding that counts is in the
