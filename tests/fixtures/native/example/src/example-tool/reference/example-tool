@@ -1,0 +1,24 @@
+#!/usr/bin/env python3
+"""Prints its arguments, as the example-tool in Rust does."""
+import argparse
+import sys
+
+ESCAPES = {"\t": "\\t", "\n": "\\n", "\r": "\\r"}
+
+
+def escape(text):
+    return "".join(c if c.isprintable() else ESCAPES.get(c) or (f"\\u{ord(c):04x}" if ord(c) < 0x10000 else
+                                                                f"\\U{ord(c):08x}") for c in text)
+
+
+def main():
+    parser = argparse.ArgumentParser(prog="example-tool")
+    parser.add_argument("--status", type=int, default=0)
+    parser.add_argument("argument", nargs="*")
+    args = parser.parse_args()
+    sys.stdout.buffer.write("".join(escape(argument) + "\n" for argument in args.argument).encode())
+    return args.status
+
+
+if __name__ == "__main__":
+    sys.exit(main())
