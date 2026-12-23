@@ -20,7 +20,6 @@ pub struct Token {
 }
 
 /// The tokens of CS in order. The first incomplete one ends the sequence.
-#[derive(Clone)]
 pub struct Tokens<'a> {
     code: &'a [u8],
     pos: usize,
