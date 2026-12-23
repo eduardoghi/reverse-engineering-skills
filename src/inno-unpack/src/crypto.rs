@@ -46,7 +46,7 @@ pub enum Kdf {
     },
     /// The modified build, which keys the hash with its salt.
     Blake2b {
-        salt: Box<[u8; 64]>,
+        salt: [u8; 64],
     },
 }
 
@@ -72,7 +72,7 @@ impl Scheme {
                 pbkdf2::pbkdf2_hmac_array::<sha2::Sha256, 32>(&text, salt, rounds)
             }
             Kdf::Blake2b { salt } => {
-                let Ok(mut mac) = Blake2bMac512::new_from_slice(salt.as_slice()) else {
+                let Ok(mut mac) = Blake2bMac512::new_from_slice(salt) else {
                     return fail("the salt can't be used as a key");
                 };
                 // That build passes the length in characters, so only the first half of the text counts.

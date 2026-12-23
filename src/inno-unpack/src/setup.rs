@@ -612,22 +612,19 @@ fn encryption_header(source: &Source, pos: u64, format: Format) -> Result<(Encry
 
 /// The same fields in the header, where 6.4 keeps them.
 fn header_scheme(fixed: &[u8], modified: bool) -> Result<Scheme> {
-    let salt = HEADER_PASSWORD_TEST + 4;
-    // The iterations follow the salt, also in the modified build, which ignores them.
-    let (kdf, iterations) = if modified {
-        let salt = Box::new(array(fixed, salt)?);
-        (Kdf::Blake2b { salt }, HEADER_PASSWORD_TEST + 68)
+    let start = HEADER_PASSWORD_TEST + 4;
+    let (kdf, size) = if modified {
+        let salt = array(fixed, start)?;
+        (Kdf::Blake2b { salt }, 64)
     } else {
-        let iterations = salt + 16;
-        let kdf = Kdf::Pbkdf2 {
-            salt: array(fixed, salt)?,
-            iterations: i32_at(fixed, iterations)?,
-        };
-        (kdf, iterations)
+        let salt = array(fixed, start)?;
+        let iterations = i32_at(fixed, start + 16)?;
+        (Kdf::Pbkdf2 { salt, iterations }, 16)
     };
     Ok(Scheme {
         kdf,
-        nonce: array(fixed, iterations + 4)?,
+        // After the salt and the iterations, which the modified build also has and ignores.
+        nonce: array(fixed, start + size + 4)?,
         test: array(fixed, HEADER_PASSWORD_TEST)?,
     })
 }
