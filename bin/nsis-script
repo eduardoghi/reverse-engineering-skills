@@ -410,6 +410,7 @@ class Script:
         if self.table[:2] != b"\0\0":
             raise NsisError("this is an ANSI installer, only Unicode ones can be read")
         self.hidden = self.indirect = 0
+        self.cut = False  # whether a language string was left out of a text
         sections_offset, sections = blocks[SECTIONS_BLOCK]
         self.section_size = max(self.entries_offset - sections_offset, 0) // sections if sections else 0
         self.unlisted = self.unlisted_code(blocks)
@@ -497,6 +498,7 @@ class Script:
         budget, self.known = [MAX_EXPANDED], 0
         text = self.decode(offset, language, budget)
         if budget[0] <= 0:
+            self.cut = True
             mark = f"[language strings cut at {MAX_EXPANDED} characters]"
             self.charge(len(mark))
             text += mark
@@ -581,7 +583,10 @@ class Script:
         strings = self.languages[language][1] if language is not None else ()
         listed = index < len(strings) and 0 <= strings[index] * 2 < len(self.table)
         self.hidden += language is not None and not listed
-        if not listed or index in nested or len(nested) >= MAX_NESTING or budget[0] <= 0:
+        # The installer repeats one that holds itself until its buffer is full, and then uses that text.
+        stops = index in nested or len(nested) >= MAX_NESTING
+        self.cut |= listed and stops
+        if not listed or stops or budget[0] <= 0:
             self.charge(len(placeholder))
             return placeholder
         return self.decode(strings[index], language, budget, nested + (index,))
@@ -816,16 +821,19 @@ def main():
             complete = False
     elif args.strings:
         print("[Strings] isn't printed, since the output is already incomplete")
-    if script.hidden or script.unlisted:
+    hidden = script.hidden or script.unlisted
+    if hidden:
         print("nsis-script: the installer reaches instructions or texts outside the blocks its header declares, which "
               "no compiler writes, so the output may hide what it does", file=sys.stderr)
-        return 2
-    if unchecked:
+    elif unchecked:
         print("nsis-script: the code of this installer is packed or isn't the usual one, so how it reads its header and where "
               "its sections start couldn't be checked against it, and it may run something else", file=sys.stderr)
+    if script.cut and not hidden:
+        print("nsis-script: a text has language strings nested deeper or longer than this resolves, so it isn't shown whole",
+              file=sys.stderr)
     if not complete:
         print("nsis-script: the output is incomplete, see the line that says where it stops", file=sys.stderr)
-    return 2 if unchecked or not complete else 0
+    return 2 if hidden or unchecked or script.cut or not complete else 0
 
 
 def reader_stopped(error):
