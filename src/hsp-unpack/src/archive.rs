@@ -7,9 +7,10 @@ use memchr::memmem;
 use crate::bytes::u32_at;
 use crate::common::escape;
 use crate::error::Result;
+use crate::runtime;
 use crate::scramble::{self, SCRIPT_ID};
 use crate::source::Source;
-use crate::{runtime, text};
+use crate::text::{NameEncoding, choose_name_encoding};
 
 const ARCHIVE_ID: &[u8] = b"DPMX";
 /// The archive of HSP 3.7.
@@ -134,8 +135,13 @@ fn leads_to_script(source: &mut Source, data: u64, entry: u64) -> Result<bool, S
     Ok(entry.len() as u64 == ENTRY_SIZE && scramble::starts_script(&stored))
 }
 
-/// The files of the archive that the runtime opens, or of the one at `chosen`.
-pub fn read_entries(source: &mut Source, chosen: Option<u64>) -> Result<Vec<Entry>> {
+/// The files of the archive that the runtime opens, or of the one at `chosen`, and a warning when
+/// their names don't settle the encoding, which `asked` gives.
+pub fn read_entries(
+    source: &mut Source,
+    chosen: Option<u64>,
+    asked: Option<NameEncoding>,
+) -> Result<(Vec<Entry>, Option<String>)> {
     let pos = match chosen {
         Some(pos) if source.read(pos, 4)? != ARCHIVE_ID => {
             return Err(format!("there is no DPMX archive at {pos:#x}").into());
@@ -152,11 +158,14 @@ pub fn read_entries(source: &mut Source, chosen: Option<u64>) -> Result<Vec<Entr
         return Err(format!("the archive has {count} files, more than {MAX_ENTRIES}").into());
     }
     let table = source.read(pos + HEADER_SIZE, count * ENTRY_SIZE)?;
+    let table = table.as_chunks::<{ ENTRY_SIZE as usize }>().0;
+    let (encoding, warning) = match asked {
+        Some(encoding) => (encoding, None),
+        None => choose_name_encoding(table.iter().map(stored_name)),
+    };
     let mut entries = Vec::new();
-    for raw in table.as_chunks::<{ ENTRY_SIZE as usize }>().0 {
-        let name = raw.first_chunk::<NAME_SIZE>().unwrap_or(&[0; NAME_SIZE]);
-        // The tool that packs a program takes the names from a Japanese Windows.
-        let name = text::cp932(name.split(|byte| *byte == 0).next().unwrap_or_default());
+    for raw in table {
+        let name = encoding.decode(stored_name(raw));
         let [encrypted, offset, size] = [20, 24, 28].map(|at| u64::from(u32_at(raw, at)));
         let offset = pos + data + offset;
         if offset + size > source.len() {
@@ -169,7 +178,12 @@ pub fn read_entries(source: &mut Source, chosen: Option<u64>) -> Result<Vec<Entr
             size,
         });
     }
-    Ok(entries)
+    Ok((entries, warning))
+}
+
+fn stored_name(entry: &[u8; ENTRY_SIZE as usize]) -> &[u8] {
+    let name = entry.first_chunk::<NAME_SIZE>().unwrap_or(&[0; NAME_SIZE]);
+    name.split(|byte| *byte == 0).next().unwrap_or_default()
 }
 
 /// The only archive that the runtime can start, or the first one when nothing in the file runs.
@@ -307,7 +321,7 @@ mod tests {
         let mut data = archive(&[]);
         data[8..12].copy_from_slice(&(MAX_ENTRIES as u32 + 1).to_le_bytes());
         data.resize(48 + 32 * MAX_ENTRIES as usize, 0);
-        let refused = read_entries(&mut Source::from_bytes(data), Some(0));
+        let refused = read_entries(&mut Source::from_bytes(data), Some(0), None);
         assert!(matches!(refused, Err(Failure::File(message)) if message.contains("1048577")));
     }
 }

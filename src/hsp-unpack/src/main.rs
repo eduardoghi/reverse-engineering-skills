@@ -19,11 +19,13 @@ mod text;
 use std::io::{self, BufWriter, Write};
 use std::process::ExitCode;
 
+use crate::archive::Entry;
 use crate::cli::{Action, Command, Request};
 use crate::common::{complain, escape_os, output_failed, usage_error};
 use crate::error::{Failure, INTERRUPTED_CODE, Result};
 use crate::output::Output;
 use crate::source::Source;
+use crate::text::NameEncoding;
 
 const TOOL: &str = env!("CARGO_PKG_NAME");
 const FAILURE: u8 = 2;
@@ -64,8 +66,8 @@ fn read(command: &Command, out: &mut Output<impl Write>) -> Result<()> {
     let input = &command.file;
     let mut source = Source::open(input).map_err(|error| error.to_string())?;
     match &command.action {
-        Action::List => {
-            for entry in archive::read_entries(&mut source, command.archive)? {
+        Action::List { names } => {
+            for entry in read_entries(&mut source, command.archive, *names)? {
                 let mark = if entry.encrypted { "\tencrypted" } else { "" };
                 out.line(&format!(
                     "{}\t{}{mark}",
@@ -75,9 +77,25 @@ fn read(command: &Command, out: &mut Output<impl Write>) -> Result<()> {
             }
             Ok(())
         }
-        Action::Extract { folder } => {
-            let entries = archive::read_entries(&mut source, command.archive)?;
+        Action::Extract { folder, names } => {
+            let entries = read_entries(&mut source, command.archive, *names)?;
             extract::extract(&mut source, input, &entries, folder, out)
         }
     }
+}
+
+fn read_entries(
+    source: &mut Source,
+    chosen: Option<u64>,
+    names: Option<NameEncoding>,
+) -> Result<Vec<Entry>> {
+    let (entries, warning) = archive::read_entries(source, chosen, names)?;
+    if let Some(warning) = warning {
+        warn(&format!("{warning}. Use --name-encoding to override"));
+    }
+    Ok(entries)
+}
+
+fn warn(message: &str) {
+    complain(TOOL, &format!("warning, {message}"));
 }

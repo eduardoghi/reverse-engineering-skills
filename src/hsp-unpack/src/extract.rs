@@ -14,7 +14,7 @@ use crate::scramble;
 use crate::source::Source;
 use crate::text::escape;
 
-/// The file is as stored, since the cipher of #epack isn't public.
+/// This doesn't decrypt these files.
 const ENCRYPTED: (&str, &str) = (".encrypted", "is encrypted with #epack");
 /// The file is an .ax that this can't decode, as stored.
 const SCRAMBLED: (&str, &str) = (".scrambled", "doesn't decode to an HSP3 script");
@@ -66,12 +66,19 @@ pub fn extract(
         kept.extend(mark.map(|(_, reason)| (&entry.name, reason, name)));
     }
     let folder = escape_os(folder.as_os_str());
-    out.line(&format!("{} files written to {folder}", entries.len()))?;
+    let (count, stored) = (entries.len(), kept.len());
+    out.line(&format!("{count} files written to {folder}"))?;
     for (name, reason, written) in kept {
         let (name, written) = (escape(name), escape(&written));
         out.line(&format!(
             "{name} {reason} and was written as stored, as {written}"
         ))?;
+    }
+    if stored > 0 {
+        let message = format!(
+            "the extraction is incomplete, with {stored} of {count} files written as stored"
+        );
+        return Err(message.into());
     }
     Ok(())
 }
@@ -116,8 +123,9 @@ fn safe_name(name: &str) -> String {
 /// `taken` maps each name without case to the last number tried for it.
 fn unique_name(name: &str, taken: &mut HashMap<String, u32>) -> String {
     // Each letter changes on its own, since the lower case of a whole word ends it with another
-    // sigma.
-    let folded: String = name.chars().flat_map(char::to_lowercase).collect();
+    // sigma. Some systems take an ß for two letters.
+    let folded = name.chars().flat_map(char::to_lowercase);
+    let folded = folded.collect::<String>().replace('ß', "ss");
     let Some(mut number) = taken.get(&folded).copied() else {
         taken.insert(folded, 1);
         return name.to_owned();
@@ -169,6 +177,8 @@ mod tests {
             ("a.b~2", "a.b~2~2"),
             (".\u{391}\u{3a3}", ".\u{391}\u{3a3}"),
             (".\u{3b1}\u{3c3}", ".\u{3b1}\u{3c3}~2"),
+            (".STRASSE", ".STRASSE"),
+            (".stra\u{df}e", ".stra\u{df}e~2"),
         ] {
             assert_eq!(unique_name(name, &mut taken), expected);
         }
