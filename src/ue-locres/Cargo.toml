@@ -1,0 +1,32 @@
+[package]
+name = "ue-locres"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+license = "MIT"
+publish = false
+
+[package.metadata.native]
+tests = ["test_ue_data.LocresTest", "test_ue_data.EngineLocres", "test_output.Output"]
+
+[package.metadata.native.differs]
+"test_output.Output.test_an_encoding_asked_for_is_kept" = "The output is always UTF-8."
+"test_output.Output.test_an_error_handler_alone_leaves_utf8" = "PYTHONIOENCODING is an option of Python."
+
+[dependencies]
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+arithmetic_side_effects = "deny"
+expect_used = "deny"
+indexing_slicing = "deny"
+panic = "deny"
+unwrap_used = "deny"
+
+[profile.release]
+overflow-checks = true
+strip = "debuginfo"
+
+[workspace]
