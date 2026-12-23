@@ -210,6 +210,22 @@ def r(e):
     return f"<{e['Token']} {sorted(k for k in e if k not in ('Token', 'StatementIndex'))}>"
 
 
+CUT = "(CUE4Parse didn't read the function past here)"
+EVENTS_CUT = "(CUE4Parse didn't read every function, so events can be missing from this list)"
+
+
+def cut_short(f):
+    """Whether CUE4Parse failed to read the function, which it says only in its own log.
+
+    It writes the statements it read until then, without the token that ends every script, or leaves the
+    bytecode out, as it also does for a native function.
+    """
+    code = f.get("ScriptBytecode")
+    if code:
+        return code[-1].get("Token") != "EX_EndOfScript"
+    return "FUNC_Native" not in str(f.get("FunctionFlags"))
+
+
 class Script:
     def __init__(self, path):
         try:
@@ -220,7 +236,14 @@ class Script:
             sys.exit(f"kismet-trace: {path}: expected the list of exports CUE4Parse writes")
         self.funcs = [e for e in exports if isinstance(e, dict) and e.get("Type") == "Function"]
         if not any(f.get("ScriptBytecode") for f in self.funcs):
-            sys.exit(f"kismet-trace: {path}: no function has ScriptBytecode (export with ReadScriptData set)")
+            sys.exit(f"kismet-trace: {path}: no function has ScriptBytecode (export with ReadScriptData set and the "
+                     "right EGAME)")
+        self.cut = [f for f in self.funcs if cut_short(f)]
+        cut = [f["Name"] for f in self.cut]
+        if cut:
+            more = f" and {len(cut) - 5} more" if len(cut) > 5 else ""
+            print(f"kismet-trace: {path}: CUE4Parse didn't read {len(cut)} of {len(self.funcs)} functions to the end, so "
+                  f"the others can be wrong too (check EGAME): {safe(', '.join(cut[:5]))}{more}", file=sys.stderr)
         self.uber = next((f for f in self.funcs if f["Name"].startswith("ExecuteUbergraph")), None)
         self.entries = {}
         for f in self.funcs:
@@ -275,6 +298,28 @@ def is_offset(value):
     return isinstance(value, int) and not isinstance(value, bool)
 
 
+def pattern(text):
+    try:
+        return re.compile(text)
+    except re.error as err:
+        raise argparse.ArgumentTypeError(f"{text!r} is not a regular expression: {err}") from None
+
+
+class FlowStacks:
+    """Flow stacks as numbers, the same for equal stacks, so a path costs the same at any depth."""
+
+    def __init__(self):
+        self.ids = {}
+        self.tops = [None]
+
+    def push(self, stack, address):
+        key = (stack, repr(address))
+        if key not in self.ids:
+            self.ids[key] = len(self.tops)
+            self.tops.append((address, stack))
+        return self.ids[key]
+
+
 def shown(text, hide):
     return text and not any(h.search(text) for h in hide)
 
@@ -311,21 +356,26 @@ def cmd_list(script, args):
     for name, off in script.entries.items():
         starts.setdefault(off, []).append(name)
     for f in script.funcs:
-        if wanted and f["Name"] not in wanted or not f.get("ScriptBytecode"):
+        if wanted and f["Name"] not in wanted or not f.get("ScriptBytecode") and not cut_short(f):
             continue
         print(f"\n=== {safe(f['Name'])}")
-        for s in f["ScriptBytecode"]:
+        for s in f.get("ScriptBytecode") or []:
             idx = s.get("StatementIndex")
             if f is script.uber and idx in starts:
                 print(f"\n  ---- entry {idx}: {safe(', '.join(sorted(starts[idx])))}")
             text = r(s)
             if shown(text, args.hide):
                 print(f"  [{safe(str(idx))}] {safe(text)}")
+        if cut_short(f):
+            print(f"  {CUT}")
 
 
 def cmd_events(script, args):
     for name, off in sorted(script.entries.items(), key=lambda x: x[1]):
         print(f"{off:8} {safe(name)}")
+    # An event stub that wasn't read has no offset, so it is left out of the list above.
+    if any(f is not script.uber and f["Name"] not in script.entries for f in script.cut):
+        print(EVENTS_CUT)
 
 
 def cmd_follow(script, args):
@@ -345,7 +395,8 @@ def cmd_follow(script, args):
         walked = set()
         # A path found while walking statements already shown is printed only
         # if it reaches one that isn't or resumes from its flow stack.
-        queue = [(start, (), 0, "", True)]
+        stacks = FlowStacks()
+        queue = [(start, 0, 0, "", True)]
         steps = 0
         while queue:
             pc, stack, depth, why, always = queue.pop(0)
@@ -385,27 +436,28 @@ def cmd_follow(script, args):
                     pc = s["CodeOffset"]
                     continue
                 if t == "EX_PushExecutionFlow":
-                    stack += (s["PushingAddress"],)
+                    stack = stacks.push(stack, s["PushingAddress"])
                     pc = script.next.get(pc)
                     continue
                 if t in ("EX_PopExecutionFlow", "EX_PopExecutionFlowIfNot"):
                     conditional = t == "EX_PopExecutionFlowIfNot"
                     condition = f"if not ({safe(r(s['BooleanExpression']))}) " if conditional else ""
-                    if stack and rejoined:
-                        lines.append(f"{pad}   [{pc}] {condition}pop -> {safe(repr(stack[-1]))}, "
+                    top = stacks.tops[stack]
+                    if top and rejoined:
+                        lines.append(f"{pad}   [{pc}] {condition}pop -> {safe(repr(top[0]))}, "
                                      "from this path's flow stack")
                         resumes += 1
                     if conditional:
                         say(f"{condition}-> end of this flow")
-                        if stack:
-                            queue.append((stack[-1], stack[:-1], depth + 1, "after the flow ends, path", new))
+                        if top:
+                            queue.append((*top, depth + 1, "after the flow ends, path", new))
                         pc = script.next.get(pc)
                         continue
-                    if not stack:
+                    if not top:
                         say("end")
                         break
                     rejoined = False
-                    pc, stack = stack[-1], stack[:-1]
+                    pc, stack = top
                     continue
                 if t == "EX_JumpIfNot":
                     say(f"if not ({safe(r(s['BooleanExpression']))}) -> branch {safe(repr(s['CodeOffset']))}")
@@ -423,8 +475,10 @@ def cmd_follow(script, args):
                     say(safe(text))
                 resume = latent_resume(s, uber_name)
                 if resume is not None and resume in script.at:
-                    queue.append((resume, (), depth + 1, "resumes later", new))
+                    queue.append((resume, 0, depth + 1, "resumes later", new))
                 pc = script.next.get(pc)
+            if pc is None and news:
+                lines.append(f"{pad}   {CUT}")
             # A path found in code already shown is printed when it runs something new or resumes
             # from its flow stack, which is where it can differ from the paths shown.
             if always or news or resumes:
@@ -442,7 +496,7 @@ def main():
 
     def common(p):
         p.add_argument("file", help="CUE4Parse JSON export of a blueprint, map or class")
-        p.add_argument("--hide", action="append", default=[], metavar="REGEX", type=re.compile,
+        p.add_argument("--hide", action="append", default=[], metavar="REGEX", type=pattern,
                        help="leave out statements matching REGEX (repeatable), such as DoOnce bookkeeping")
 
     p = sub.add_parser("list", help="print functions as pseudocode",
@@ -469,7 +523,12 @@ def main():
     p.set_defaults(func=cmd_follow)
 
     args = ap.parse_args()
-    args.func(Script(args.file), args)
+    try:
+        args.func(Script(args.file), args)
+    except RecursionError:
+        sys.exit(f"kismet-trace: {args.file}: nested too deep to read")
+    except (AttributeError, KeyError, TypeError) as err:
+        sys.exit(f"kismet-trace: {args.file}: not in the form CUE4Parse writes ({type(err).__name__}: {err})")
 
 
 def reader_stopped(error):

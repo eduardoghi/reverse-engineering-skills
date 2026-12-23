@@ -1,0 +1,181 @@
+//! What the Python tests don't reach. The limits, the messages, hostile names, and an output that can't be written.
+
+// The helpers aren't tests, so clippy.toml doesn't cover them.
+#![allow(clippy::arithmetic_side_effects, clippy::unwrap_used)]
+
+use std::ffi::OsStr;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+
+/// A file of version 3, with 3 entries in 2 namespaces.
+const FILE: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../tests/fixtures/ue/locres/ue4.27/SomeDLC/en/SomeDLC.locres"
+);
+
+fn command<S: AsRef<OsStr>>(args: &[S]) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_ue-locres"));
+    command.args(args);
+    command
+}
+
+/// The exit code, stdout and stderr.
+fn run<S: AsRef<OsStr>>(args: &[S]) -> (Option<i32>, String, String) {
+    let output = command(args).output().unwrap();
+    let text = |bytes| String::from_utf8(bytes).unwrap();
+    let (stdout, stderr) = (text(output.stdout), text(output.stderr));
+    (output.status.code(), stdout, stderr)
+}
+
+fn write(name: &str, data: &[u8]) -> PathBuf {
+    let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name);
+    std::fs::write(&path, data).unwrap();
+    path
+}
+
+/// A file of version 1 with one entry, its key made of `size` control characters, that points at no text.
+fn long_key(size: u32) -> Vec<u8> {
+    let magic = b"\x0e\x14tug\x4a\x03\xfc\x4a\x15\x90\x9d\xc3\x37\x7f\x1b\x01";
+    let entry = [
+        &[1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0],
+        &(size + 1).to_le_bytes()[..],
+    ]
+    .concat();
+    let key = [vec![1; size as usize], vec![0]].concat();
+    [magic, &[0xff; 8][..], &entry, &key, &[0; 8]].concat()
+}
+
+#[test]
+fn help_and_version_go_to_stdout() {
+    let (code, stdout, stderr) = run(&["--help"]);
+    assert_eq!((code, stderr.as_str()), (Some(0), ""));
+    assert!(stdout.starts_with("usage: ue-locres [-h] [--version] file [text ...]\n"));
+    let version = concat!("ue-locres ", env!("CARGO_PKG_VERSION"), "\n");
+    let expected = (Some(0), version.to_owned(), String::new());
+    assert_eq!(run(&["--version"]), expected);
+}
+
+#[test]
+fn a_wrong_command_line_shows_the_usage() {
+    let (code, stdout, stderr) = run(&["file", "-\x1b[2J"]);
+    assert_eq!((code, stdout.as_str()), (Some(2), ""));
+    let expected = "usage: ue-locres [-h] [--version] file [text ...]\n\
+                    ue-locres: error: unrecognized argument: -\\u001b[2J\n";
+    assert_eq!(stderr, expected);
+}
+
+#[test]
+fn bytes_before_the_text_table_are_reported() {
+    let mut data = std::fs::read(FILE).unwrap();
+    let table = u64::from_le_bytes(data[17..25].try_into().unwrap());
+    data[17..25].copy_from_slice(&(table + 5).to_le_bytes());
+    data.splice(table as usize..table as usize, [7; 5]);
+    let (code, stdout, stderr) = run(&[write("gap", &data)]);
+    assert_eq!((code, stdout), (Some(0), run(&[FILE]).1));
+    assert!(stderr.ends_with("gap: 5 bytes between the entries and the text table are ignored\n"));
+}
+
+#[test]
+fn a_warning_comes_after_the_lines_before_it() {
+    let mut data = std::fs::read(FILE).unwrap();
+    // The entries end with the index of the last one, and the text table follows.
+    let table = u64::from_le_bytes(data[17..25].try_into().unwrap()) as usize;
+    data[table - 4..table].copy_from_slice(&[0xff; 4]);
+    let path = write("order", &data);
+    let both = write("order.txt", b"");
+    let out = std::fs::File::create(&both).unwrap();
+    let err = out.try_clone().unwrap();
+    let mut command = command(&[&path]);
+    assert!(command.stdout(out).stderr(err).status().unwrap().success());
+    let shown = std::fs::read_to_string(&both).unwrap();
+    let warnings: Vec<bool> = shown
+        .lines()
+        .map(|l| l.starts_with("ue-locres: "))
+        .collect();
+    assert_eq!(warnings, [false, false, true, false], "{shown}");
+}
+
+#[test]
+fn a_long_key_is_cut_in_its_warning() {
+    let (code, stdout, stderr) = run(&[write("key", &long_key(257))]);
+    assert_eq!(code, Some(0));
+    assert_eq!(stdout, format!("\t{}\t\n", "\\x01".repeat(257)));
+    let key = "\\x01".repeat(256);
+    assert_eq!(
+        stderr,
+        format!("ue-locres: {key}... points past the text table\n")
+    );
+    let (_, _, stderr) = run(&[write("key", &long_key(256))]);
+    assert_eq!(
+        stderr,
+        format!("ue-locres: {key} points past the text table\n")
+    );
+}
+
+#[test]
+fn a_file_over_the_limit_is_refused() {
+    let path = write("large", b"");
+    let file = std::fs::File::options().write(true).open(&path).unwrap();
+    file.set_len((256 << 20) + 1).unwrap();
+    let (code, _, stderr) = run(&[&path]);
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(code, Some(1));
+    assert!(stderr.ends_with("large: larger than 268435456 bytes\n"));
+}
+
+#[test]
+fn a_reader_that_stops_early_is_not_an_error() {
+    // Far more than a pipe holds, so the program is still writing when the reader goes away.
+    let mut child = command(&[write("pipe", &long_key(1 << 20))])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    drop(child.stdout.take());
+    assert_eq!(child.wait().unwrap().code(), Some(141));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn an_endless_file_stops_at_the_limit() {
+    let expected = "ue-locres: /dev/zero: larger than 268435456 bytes\n";
+    let found = run(&["/dev/zero"]);
+    assert_eq!(found, (Some(1), String::new(), expected.to_owned()));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_stream_that_takes_nothing_gives_an_exit_code() {
+    let full = || {
+        std::fs::File::options()
+            .write(true)
+            .open("/dev/full")
+            .unwrap()
+    };
+    for argument in [FILE, "--help", "--version"] {
+        let output = command(&[argument]).stdout(full()).output().unwrap();
+        assert_eq!(output.status.code(), Some(1), "{argument}");
+        let expected =
+            b"ue-locres: can't write the output: No space left on device (os error 28)\n";
+        assert_eq!(output.stderr, expected, "{argument}");
+    }
+    let status = command(&["absent"]).stderr(full()).status().unwrap();
+    assert_eq!(status.code(), Some(1));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn names_are_escaped_in_messages() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let name = OsStr::from_bytes(b"caf\xe9\x1b.locres");
+    let path = write("x", b"").with_file_name(name);
+    std::fs::write(&path, [0; 8]).unwrap();
+    let (code, _, stderr) = run(&[&path]);
+    assert_eq!(code, Some(1));
+    assert!(stderr.contains("caf\\udce9\\u001b.locres: not a readable locres ("));
+    std::fs::remove_file(&path).unwrap();
+    let (code, _, stderr) = run(&[&path]);
+    assert_eq!(code, Some(1));
+    assert!(stderr.ends_with("caf\\udce9\\u001b.locres: No such file or directory (os error 2)\n"));
+}
