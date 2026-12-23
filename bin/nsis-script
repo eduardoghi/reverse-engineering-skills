@@ -39,6 +39,9 @@ When its first header says that it is an uninstaller, the program starts by copy
 running a command. No instruction has the two texts, which print before the instructions as
 CopyAndRunItself.
 
+A plug-in takes its parameters from the stack, so CallInstDLL prints after the function what the
+instructions right before it push, the last one first, which is the order of the script.
+
 Everything in the file is treated as untrusted. Strings are escaped before printing.
 """
 import argparse
@@ -149,7 +152,7 @@ OPCODES = {1: ("Return", ()), 2: ("Nop", ()), 3: ("Abort", (0,)), 4: ("Quit", ()
            SELF_COPY: ("CopyAndRunItself", (0, 1))}
 PRINTED = {3, 10, 11, 16, 17, 18, 20, 21, 23, 27, 40, 41, 44, 45, 46, 48, 50, 51, 55, 61, 62, SELF_COPY}
 RETURN, SET_FLAG, IF_FLAG, SET_COLORS, SECTION_SET = 1, 13, 14, 36, 63
-RMDIR, READ_ENV, REGISTER_DLL, WRITE_INI, DELETE_REG, WRITE_REG, FILE_OPEN = 23, 27, 44, 48, 50, 51, 55
+RMDIR, READ_ENV, PUSH_POP, REGISTER_DLL, WRITE_INI, DELETE_REG, WRITE_REG, FILE_OPEN = 23, 27, 31, 44, 48, 50, 51, 55
 DEL_RECURSE, DEL_REBOOT = 2, 4
 CREATE_DIR, RENAME, FULL_PATH, DELETE, EXEC_SHELL, EXEC, COPY_FILES = 11, 16, 17, 21, 40, 41, 46
 # Options the script gives an instruction, as the bits or values makensis keeps for them in one
@@ -583,9 +586,10 @@ class Script:
             return placeholder
         return self.decode(strings[index], language, budget, nested + (index,))
 
-    def action(self, entry, text=None):
+    def action(self, entry, text=None, pushed=()):
         """The name of an instruction that touches the system and its texts, or None when it is
-        only counted. Some opcodes serve several instructions, told apart by their parameters."""
+        only counted. Some opcodes serve several instructions, told apart by their parameters.
+        pushed holds the texts on the stack for a plug-in, the last one last."""
         opcode, parm = entry[0], entry[1:]
         text = text or self.string
         if opcode == READ_ENV:
@@ -596,7 +600,9 @@ class Script:
             return "ExpandEnvStrings", [text(parm[1])]
         if opcode == REGISTER_DLL:
             # RegDLL and UnRegDLL keep the text they show while they run, CallInstDLL keeps none.
-            return "CallInstDLL" if parm[2] == 0 else "RegisterDLL", [text(parm[0]), text(parm[1])]
+            if parm[2]:
+                return "RegisterDLL", [text(parm[0]), text(parm[1])]
+            return "CallInstDLL", [text(parm[0]), text(parm[1])] + [text(offset) for offset in reversed(pushed)], 2 + len(pushed) if pushed else 0
         if opcode == WRITE_INI:
             # Writes set parameter 4. A delete leaves the value at zero, and the key too for a
             # section, and FlushINI leaves everything but the file.
@@ -746,13 +752,18 @@ def main():
         print(line)
         return True
 
+    pushed = []
     for index, entry in enumerate(script.entries(), -script.uninstaller):
         # Once the output is incomplete, the instructions are still counted, by name only.
         try:
-            action = script.action(entry, (lambda offset, transform=None: "") if stopped is not None else None)
+            action = script.action(entry, (lambda offset, transform=None: "") if stopped is not None else None, pushed)
         except OutOfWork as error:
             stopped = (index, str(error))
             action = script.action(entry, lambda offset, transform=None: "")
+        if entry[0] == PUSH_POP and entry[2] == entry[3] == 0:
+            pushed.append(entry[1])
+        elif pushed:
+            pushed = []
         if action is None:
             opcode = entry[0]
             counts[OPCODES.get(opcode, (f"op{opcode}" if 0 <= opcode < 1000 else "op1000 or more",))[0]] += 1

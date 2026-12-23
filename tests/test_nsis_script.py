@@ -479,6 +479,17 @@ class Output(ToolCase):
         self.assertIn("\\u001b[31m", out)
 
 
+class Plugins(ToolCase):
+    def test_a_call_shows_what_was_pushed_for_it(self):
+        push, call = (31,), (44, "nsExec.dll", "Exec")
+        entries = [push + ("not for it",), (SLEEP, 5), push + ("",), push + ("cmd /c a.bat",), push + ("/TIMEOUT=9",), call,
+                   call, push + ("x",), (31, 0, 1), call, (RET,)]
+        code, out, err = self.run_tool(installer(header(entries), "solid"))
+        self.assertEqual(code, 0, err)
+        self.assertEqual(out.split("\n")[:3], ['CallInstDLL\tnsExec.dll\tExec\t/TIMEOUT=9\tcmd /c a.bat\t""'] +
+                         ["CallInstDLL\tnsExec.dll\tExec"] * 2)
+
+
 class Limits(ToolCase):
     """The limits on work, output and cache hold for any input, with small limits set on a copy of
     the tool loaded as a module."""
