@@ -59,7 +59,9 @@ FH_FLAGS_MASK = 15
 COMPRESSED_FLAG = 0x80000000
 MAX_HEADER = 1 << 26
 ENTRY_SIZE = 28
-PAGES_BLOCK, SECTIONS_BLOCK, ENTRIES_BLOCK, STRINGS_BLOCK, LANGUAGE_BLOCK = 0, 1, 2, 3, 4
+PAGES_BLOCK, SECTIONS_BLOCK, ENTRIES_BLOCK, STRINGS_BLOCK, LANGUAGE_BLOCK, COLORS_BLOCK = 0, 1, 2, 3, 4, 5
+# The colors of a control, where the installer keeps the brush that it makes for them (Ui.c).
+COLORS_SIZE = 24
 # The common header keeps the size of one language table after the block table, the root and
 # names of InstallDirRegKey and five colors. A table is the LANGID, the offset of its dialogs, the
 # right-to-left flag, then the offset of each language string (set_language in Ui.c).
@@ -143,7 +145,7 @@ OPCODES = {1: ("Return", ()), 2: ("Nop", ()), 3: ("Abort", (0,)), 4: ("Quit", ()
            67: ("LockWindow", ()), 68: ("FileWriteUTF16", ()), 69: ("FileReadUTF16", ()), LOG_TEXT: ("LogText", ()),
            SELF_COPY: ("CopyAndRunItself", (0, 1))}
 PRINTED = {3, 10, 11, 16, 17, 18, 20, 21, 23, 27, 40, 41, 44, 45, 46, 48, 50, 51, 55, 61, 62, SELF_COPY}
-RETURN, SET_FLAG, IF_FLAG, SECTION_SET = 1, 13, 14, 63
+RETURN, SET_FLAG, IF_FLAG, SET_COLORS, SECTION_SET = 1, 13, 14, 36, 63
 RMDIR, READ_ENV, REGISTER_DLL, WRITE_INI, DELETE_REG, WRITE_REG, FILE_OPEN = 23, 27, 44, 48, 50, 51, 55
 DEL_RECURSE, DEL_REBOOT = 2, 4
 CREATE_DIR, RENAME, FULL_PATH, DELETE, EXEC_SHELL, EXEC, COPY_FILES = 11, 16, 17, 21, 40, 41, 46
@@ -381,7 +383,11 @@ class Script:
         blocks = [struct.unpack_from("<II", header, 4 + index * 8) for index in range(8)]
         self.entries_offset, self.entries_count = blocks[ENTRIES_BLOCK]
         strings_offset, _ = blocks[STRINGS_BLOCK]
-        language_offset, _ = blocks[LANGUAGE_BLOCK]
+        language_offset, languages = blocks[LANGUAGE_BLOCK]
+        colors_offset, _ = blocks[COLORS_BLOCK]
+        after_languages = language_offset + languages * struct.unpack_from("<I", header, LANGTABLE_SIZE_AT)[0]
+        self.colors = range(0, len(header) - colors_offset - COLORS_SIZE + 1 if colors_offset >= after_languages else 0,
+                            COLORS_SIZE)
         if not strings_offset <= language_offset <= len(header):
             raise NsisError("string table is out of place")
         if self.entries_offset + self.entries_count * ENTRY_SIZE > len(header):
@@ -651,13 +657,14 @@ class Script:
             entry = struct.unpack_from("<7i", self.header, self.entries_offset + index * ENTRY_SIZE)
             if self.logs and entry[0] >= SECTION_SET:
                 entry = (entry[0] - 1 if entry[0] > SECTION_SET else LOG_TEXT, *entry[1:])
-            opcode, first, _, third = entry[:4]
+            opcode, first, second, third = entry[:4]
             targets = [entry[1 + field] for field in TARGETS.get(opcode, ())]
             self.indirect += any(target < 0 for target in targets)
             self.hidden += (any(target > self.entries_count for target in targets)
                             or opcode == SECTION_SET and third < 0 and -third - 1 not in SECTION_FIELDS
                             or opcode == SET_FLAG and not 0 <= first < EXEC_FLAGS
                             or opcode == IF_FLAG and not 0 <= third < EXEC_FLAGS
+                            or opcode == SET_COLORS and second not in self.colors
                             or any(not 0 <= number < VARIABLE_LIMIT for number in self.written(opcode, entry[1:])))
             yield entry
 

@@ -672,6 +672,18 @@ class Failures(ToolCase):
         allowed = [(63, 1, 1, -3), (13, 13, 1), (14, 0, 0, 13), (RET,)]
         self.assertEqual(self.run_tool(installer(header(allowed), "stored"))[0], 0)
 
+    def test_colors_outside_of_their_block_are_refused(self):
+        # The installer writes the brush that it makes into them. Here they are the last 48 bytes of the header.
+        for place, expected in ((0, 0), (24, 0), (12, 2), (48, 2), (-24, 2)):
+            block = bytearray(header([(36, 0, place), (RET,)]) + bytes(48))
+            struct.pack_into("<I", block, 4 + 8 * 5, len(block) - 48)
+            with self.subTest(place=place):
+                self.assertEqual(self.run_tool(installer(bytes(block), "stored"))[0], expected)
+        # A block of colors over the instructions
+        struct.pack_into("<i", block, COMMON_HEADER + 8, 0)
+        struct.pack_into("<I", block, 4 + 8 * 5, COMMON_HEADER)
+        self.assertEqual(self.run_tool(installer(bytes(block), "stored"))[0], 2)
+
     def test_an_instruction_that_writes_outside_of_the_variables_is_refused(self):
         def is_refused(entry, logs=False, loads_image=True):
             script = load_tool().Script(header([entry]), logs, loads_image=loads_image)
