@@ -1,10 +1,21 @@
 //! Runs functions of a Windows PE file in the Unicorn emulator, outside the program.
 
 #![deny(unsafe_code)]
-#![allow(dead_code)]
 
+mod emu;
+mod explain;
+mod fixes;
+mod image;
 pub mod libc;
+mod native;
+mod pages;
+mod run;
+mod startup;
 mod win32;
+
+pub use emu::{Emu, HEAP, Limits, Options, Target};
+pub use image::{Image, Import, Tls};
+pub use run::{Arg, Call, Conv, Ret, Returned, Trouble};
 
 use std::fmt;
 use std::io;
