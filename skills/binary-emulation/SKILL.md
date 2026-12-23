@@ -1,6 +1,6 @@
 ---
 name: binary-emulation
-description: Run functions of a compiled Windows program, library or game (x86 or x64 PE file) in an emulator with pe-emu, outside the program, on a state you build or on the data of the running program. Use when you need to prove what compiled code computes, reproduce a wrong result or a crash, check a formula or a rewrite against the original, compare a patched file with the original one, decide between explanations that the decompiled code leaves open, or list the functions that a mod or a patch changed in the memory of a program.
+description: Run functions of a compiled Windows program, library or game (x86 or x64 PE file) in an emulator with pe-emu, outside the program, on a state you build or on the data of the running program. Use when you need to prove what compiled code computes, reproduce a wrong result or a crash, check a formula or a rewrite against the original, compare a patched file with the original one, find what depends on the frame rate, decide between explanations that the decompiled code leaves open, or list the functions that a mod or a patch changed in the memory of a program.
 ---
 
 # Running original code outside the program
@@ -19,6 +19,7 @@ Read only the file that matches the problem. Each one is self-contained.
   [references/limits.md](references/limits.md).
 - **The program is open and in the state you need, or something changed its code in memory.** See
   [references/running-program.md](references/running-program.md).
+- **Something happens only at high, low or uneven FPS.** See [references/frame-timing.md](references/frame-timing.md).
 
 ## Start with the smallest function
 

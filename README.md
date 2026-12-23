@@ -58,6 +58,11 @@ and game files. New skills get added as they're needed.
 - `ghidra_scripts/ExportFunctions.java`: Ghidra script that writes the functions of a program as the
   `0xADDRESS Name` lines that `ApplyNames.java` and `pe-emu --names` read and, for the addresses given, the C of
   the functions that hold them, with their callers. Used by the `binary-emulation` skill.
+- `ghidra_scripts/AuditTimestep.java`: Ghidra script that finds code whose result depends on the frame
+  rate. It lists the globals that look like the timestep and the frame counter and, given their places,
+  where the timestep divides or is truncated, where a constant is added or multiplied per call, where a
+  value is smoothed without it and what runs on some frames only. These are candidates to check, and the
+  header of the script says what it can't see. Used by the `binary-emulation` skill.
 - `bin/pe-emu` runs functions of x86 and x64 PE files in the Unicorn emulator, over the globals, tables and callees
   of the file, which never runs natively. It calls one function from the command line and prints what it returned
   and changed (`call`), or gives a Python script the whole program to set up, sweep and compare (`run`). A fault says
@@ -174,6 +179,9 @@ it and give its source. Building it for your own use has no such condition. The 
 
 [game-frame](https://github.com/tanepiper/game-frame) also calls functions of a game in Unicorn to check a reading of its
 code. It was studied before `pe-emu` was written, and none of its code is here.
+
+[i76-everywhere](https://github.com/therealjkvalentine/i76-everywhere) also looks for code that depends on the frame
+rate, in the assembly of one game. It was studied before `AuditTimestep.java` was written, and none of its code is here.
 
 ### Claude Code
 
