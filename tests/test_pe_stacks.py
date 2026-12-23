@@ -142,7 +142,7 @@ class FramesTest(unittest.TestCase):
         # such as the one after the immediate of mov eax, 0xD0FF0000.
         args = argparse.Namespace(t0=0, t1=float("inf"), module=None, depth=4, top=25, all=True)
         words = (self.at["after_mov_with_call_bytes"], self.at["after_call_eax"])
-        sample = (1.0, self.at["hot_leaf"] + 1, struct.pack("<2I", *words))
+        sample = (1.0, 1, self.at["hot_leaf"] + 1, struct.pack("<2I", *words))
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             self.tool.report([sample], self.ranges, args)
@@ -156,7 +156,7 @@ class FramesTest(unittest.TestCase):
         # The ip is known and its function isn't: code after the start of hot_leaf can be a private
         # function that follows it, so only a sample right at the export counts as hot_leaf.
         args = argparse.Namespace(t0=0, t1=float("inf"), module=None, depth=4, top=25, all=True)
-        samples = [(1.0, self.at["hot_leaf"], b""), (1.0, self.at["hot_leaf"] + 0x30, b"")]
+        samples = [(1.0, 1, self.at["hot_leaf"], b""), (1.0, 1, self.at["hot_leaf"] + 0x30, b"")]
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             self.tool.report(samples, self.ranges, args)
@@ -179,9 +179,9 @@ if sys.platform.startswith("linux"):
         def setUp(self):
             self.tmp = tempfile.TemporaryDirectory()
             self.addCleanup(self.tmp.cleanup)
-            dll = os.path.join(self.tmp.name, "hot.dll")
-            self.at = build(dll)
-            self.maps = self.write("maps", "10000000-10003000 r-xp 00000000 08:01 1 %s\n" % dll)
+            self.dll = os.path.join(self.tmp.name, "hot.dll")
+            self.at = build(self.dll)
+            self.maps = self.write("maps", "10000000-10003000 r-xp 00000000 08:01 1 %s\n" % self.dll)
 
         def write(self, name, text):
             path = os.path.join(self.tmp.name, name)
@@ -195,7 +195,7 @@ if sys.platform.startswith("linux"):
             return subprocess.run([sys.executable, TOOL, "--maps", self.maps, "perf.data"], capture_output=True,
                                   text=True, env=env, timeout=60)
 
-        def dump(self, cpu, ip, ustack=True):
+        def dump(self, cpu, ip, ustack=True, process=1):
             """One sample with a copy of the stack, as perf script -D prints it, with the CPU first when cpu is
             given, as perf record -a and --sample-cpu do."""
             stack = struct.pack("<I", self.at["after_call_eax"])
@@ -203,11 +203,11 @@ if sys.platform.startswith("linux"):
             raw = "".join(".  %04x:  %s  ....\n" % (start, " ".join("%02x" % b for b in event[start:start + 16]))
                           for start in range(0, len(event), 16))
             text = ("\n. ... raw event: size %d bytes\n%s\n%s5000000000 0x10 [0x40]: PERF_RECORD_SAMPLE(IP, 0x2):"
-                    " 1/1: %s period: 1 addr: 0\n... ustack: size %d, offset 0x18\n"
-                    % (len(event), raw, cpu, ip, len(stack)))
+                    " %d/1: %s period: 1 addr: 0\n... ustack: size %d, offset 0x18\n"
+                    % (len(event), raw, cpu, process, ip, len(stack)))
             if not ustack:
                 text = text[:text.index("... ustack")]
-            return "cat '%s'\n" % self.write("dump" if ustack else "dump-nostack", text)
+            return "cat '%s'\n" % self.write("dump-%d-%d" % (process, ustack), text)
 
         def test_no_sample_is_an_error_and_not_an_empty_report(self):
             hot = "%#x" % self.at["hot_leaf"]
@@ -231,6 +231,53 @@ if sys.platform.startswith("linux"):
                     self.assertEqual(done.returncode, 0, done.stderr)
                     self.assertIn("1 samples of 32-bit code", done.stdout)
                     self.assertIn("hot.dll!middle+2", done.stdout)
+
+        def test_a_file_that_is_also_mapped_as_data_is_read_where_its_code_runs(self):
+            data = "00100000-00101000 r--p 00000000 08:01 1 %s\n" % self.dll
+            code = ("%x-%x r--p 00000000 08:01 1 %s\n%x-%x r-xp 00000000 00:00 0\n"
+                    % (BASE, BASE + 0x1000, self.dll, BASE + TEXT_RVA, BASE + EDATA_RVA))
+            for name, maps in (("data first", data + code), ("data last", code + data.replace("001", "201")),
+                               ("no executable memory", code.replace("r-xp", "rw-p") + data.replace("001", "201"))):
+                with self.subTest(name):
+                    self.maps = self.write("maps", maps + "\n")
+                    done = self.run_tool(self.dump("", "%#x" % (self.at["hot_leaf"] + 1)))
+                    self.assertIn("ip hot.dll!hot_leaf+1  <  hot.dll!middle+2\n", done.stdout, done.stderr)
+
+        def test_code_of_another_image_after_the_data_is_not_taken_for_its_own(self):
+            # The packed file has a second code section past its end, where the maps have hot.dll.
+            packed = os.path.join(self.tmp.name, "packed.dll")
+            with open(self.dll, "rb") as dll:
+                content = bytearray(dll.read()) + bytes(0x1000)
+            struct.pack_into("<II", content, 0x80 + 24 + 224 + 40 + 8, 0x1000, 0x21000)
+            struct.pack_into("<I", content, 0x80 + 24 + 224 + 40 + 36, 0x60000020)
+            with open(packed, "wb") as dll:
+                dll.write(content)
+            line = "%x-%x %s 00000000 08:01 1 %s\n"
+            code = "%x-%x r-xp 00000000 00:00 0\n"
+            for name, data in (("with NX", "r--p"), ("without NX", "r-xp")):
+                with self.subTest(name):
+                    self.maps = self.write("maps", "".join((
+                        line % (0x200000, 0x201000, data, packed), code % (0x201000, 0x202000),
+                        line % (BASE - 0x20000, BASE - 0x1E000, data, packed),
+                        line % (BASE, BASE + 0x1000, data, self.dll), code % (BASE + TEXT_RVA, BASE + EDATA_RVA))))
+                    done = self.run_tool(self.dump("", "%#x" % (self.at["hot_leaf"] + 1)))
+                    self.assertIn("ip hot.dll!hot_leaf+1  <  hot.dll!middle+2\n", done.stdout, done.stderr)
+
+        def test_a_section_without_a_virtual_size_has_the_size_of_its_data(self):
+            with open(self.dll, "r+b") as dll:
+                dll.seek(0x80 + 24 + 224 + 8)
+                dll.write(bytes(4))
+            done = self.run_tool(self.dump("", "%#x" % (self.at["hot_leaf"] + 1)))
+            self.assertIn("ip hot.dll!hot_leaf+1  <  hot.dll!middle+2\n", done.stdout, done.stderr)
+
+        def test_samples_of_more_than_one_process_are_said(self):
+            hot = "%#x" % self.at["hot_leaf"]
+            message = "samples of 2 processes, and the names come from the maps of one"
+            for others, said in (((1,), False), ((-1,), False), ((2, 2), True)):
+                with self.subTest(others):
+                    done = self.run_tool("".join(self.dump("", hot, process=p) for p in (1, *others)))
+                    self.assertIn("%d samples of 32-bit code" % (1 + len(others)), done.stdout)
+                    self.assertEqual(message in done.stdout, said, done.stdout)
 
 
 if __name__ == "__main__":
