@@ -680,11 +680,11 @@ class RuntimeOptions(ToolCase):
                             ("plain with the flag", bytes(marked))):
             with self.subTest(name=name):
                 whole = pack(runtime_image(), files)
-                self.assert_refused(whole, "the runtime can't read start.ax in the archive at 0x10024")
+                self.assert_refused(whole, "doesn't get a whole script from start.ax in the archive at 0x10024")
                 code, out, err = self.run_tool("script", self.write(whole), "--archive=0x10024")
                 self.assertEqual(code, 0, err)
                 self.assertIn("never runs", out)
-        self.assert_refused(pack(runtime_image(), archive([("start.ax", plain[:-1])])), "the runtime can't read start.ax")
+        self.assert_refused(pack(runtime_image(), archive([("start.ax", plain + b"\0")])), "this can't tell what the program runs")
 
     def test_archive_that_does_not_add_up_is_refused(self):
         key = 0xFFEEDDCC

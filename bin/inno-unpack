@@ -12,9 +12,12 @@
 Every command also takes --password.
 
 `info` prints the format version, the application and how the data is stored.
-`list` prints size, hash and destination of each file. `actions` prints what the
-installer does besides copying files, which means the commands it runs, registry
-and INI changes, deletions, shortcuts, DLLs it registers and files it fetches. `code`
+`list` prints size, hash and destination of each file. Both it and `actions` show
+for each entry its conditions, the script code that runs before and after it, the
+versions of Windows it is limited to and whether a file is only for the script
+(dontcopy). `actions` prints what the installer does besides copying files, which
+means the commands it runs, registry and INI changes, deletions, shortcuts, DLLs
+it registers and files it fetches. `code`
 lists the names and strings found in the compiled [Code] script. It scans the
 bytecode instead of decompiling it, so it says what the script can call, not
 when. `disasm` disassembles that script, with the full list of external functions
@@ -22,7 +25,8 @@ it can reach. It exits with status 2 if a selected routine cannot be decoded in 
 `engine` writes the setup engine stored in the installer, the program
 that actually runs, with the call filter undone so its CALL targets are real.
 `extract` writes the embedded files under DIR and checks each one against the hash
-stored in the installer, keeping only the ones that match.
+stored in the installer. It keeps the ones that match and, with a warning and status 1,
+the ones that Setup installs without checking (dontverifychecksum).
 
 --password decrypts formats 6.4 and newer. Older ones use ARC4 and need innoextract,
 as does anything older than 6.0 except 5.5.7 (u), the Unicode build that release
@@ -46,7 +50,6 @@ import bz2
 import fnmatch
 import hashlib
 import lzma
-import mmap
 import os
 import re
 import shutil
@@ -80,6 +83,14 @@ FILTER_BLOCK = 0x10000  # has to match the buffer Setup decompresses with
 # limit would break them, and one over MAX_DICTIONARY fails with a data error.
 MAX_BLOCK = 1 << 28
 MAX_DICTIONARY = 1 << 31
+# Entries become objects of some hundred bytes each, so the tables that are kept have a limit. Checking the others
+# takes time as well, so all of them together have one too.
+MAX_ENTRIES = 1 << 20
+MAX_CHECKED_ENTRIES = 1 << 24
+# Bytes a chunk may decompress again because its files overlap, which no compiler makes them do.
+MAX_REOPENED = 1 << 32
+# Every type and procedure of a compiled script becomes a record, so the script has a limit of its own.
+MAX_SCRIPT = 1 << 24
 COMPRESSION = ("stored", "zip", "bzip2", "lzma", "lzma2")
 ENCRYPTION = ("none", "files", "full")
 # HKA is HKEY_AUTO, which Setup turns into HKLM or HKCU depending on the install mode.
@@ -140,16 +151,40 @@ SLICE_PASSWORD_TEST, SLICE_BLOCK_SETUP, SLICE_BLOCK_LOCATIONS = -1, -2, -3
 
 # Strings the tool reads, by position in the record.
 APP_NAME, APP_VER_NAME, APP_ID, APP_PUBLISHER, APP_VERSION = 0, 1, 2, 4, 9
+SEVEN_ZIP_LIBRARY = {"7.1.1": 32}  # 33 from 6.5 on, and no such string before
 LICENSE, CODE = 0, 3
 FILE_SOURCE, FILE_DEST, FILE_COMPONENTS, FILE_TASKS, FILE_LANGUAGES, FILE_CHECK = 0, 1, 4, 5, 6, 7
 RUN_NAME, RUN_PARAMS, RUN_DIR, RUN_VERB, RUN_COMPONENTS, RUN_TASKS, RUN_LANGUAGES, RUN_CHECK = 0, 1, 2, 5, 7, 8, 9, 10
 REG_SUBKEY, REG_VALUE_NAME, REG_VALUE_DATA, REG_COMPONENTS, REG_TASKS, REG_LANGUAGES, REG_CHECK = 0, 1, 2, 3, 4, 5, 6
+RUN_ONLOG = 13  # from 7.0 on
 RUN_SHELLEXEC, RUN_POSTINSTALL, RUN_NOWAIT = 1, 4, 1
 FILE_REGSERVER, FILE_UNINSTALLER = 1 << 4, 1
+# foDontCopy and foDontVerifyChecksum, in the third byte of the options.
+FILE_FLAGS = ((1 << 3, "dontcopy"), (1 << 7, "dontverifychecksum"))
+FILE_DONTVERIFY = 1 << 7
 
 
 class InnoError(Exception):
     pass
+
+
+class FileView:
+    """The installer read by position. A mapping would kill the process if the file shrank meanwhile."""
+
+    def __init__(self, source):
+        self.source = source
+        self.size = os.fstat(source.fileno()).st_size
+
+    def __len__(self):
+        return self.size
+
+    def __getitem__(self, part):
+        start, stop, _ = part.indices(self.size)
+        self.source.seek(start)
+        piece = self.source.read(max(stop - start, 0))
+        if len(piece) < stop - start:
+            raise InnoError("the file shrank while it was being read")
+        return piece
 
 
 class Reader:
@@ -157,6 +192,7 @@ class Reader:
         self.data = data
         self.pos = pos
         self.end = len(data) if end is None else end
+        self.kept = 0  # entries that read_entries kept
 
     def take(self, n):
         if n < 0 or self.pos + n > self.end:
@@ -189,12 +225,19 @@ Location = namedtuple("Location", "index first_slice last_slice start_offset chu
                                   "digest hash_name call_filter encrypted compressed")
 
 
-def read_entries(reader, count, strings, ansi, fixed):
+def read_entries(reader, count, strings, ansi, fixed, keep=True):
+    """Read count entries. keep=False only checks them, for a table that no command prints."""
+    if keep:
+        reader.kept += count
+        if reader.kept > MAX_ENTRIES:
+            raise InnoError(f"{reader.kept} entries are more than an installer has")
     entries = []
     for _ in range(count):
         texts = [reader.text() for _ in range(strings)]
         blobs = [reader.blob() for _ in range(ansi)]
-        entries.append(Entry(texts, blobs, reader.take(fixed)))
+        data = reader.take(fixed)
+        if keep:
+            entries.append(Entry(texts, blobs, data))
     return entries
 
 
@@ -291,7 +334,7 @@ def xchacha20(key, nonce):
 def nonce_for(base, start_offset, first_slice):
     """Recreate the nonce of a chunk or a block from the base nonce, as InitCryptContext does."""
     nonce = bytearray(base)
-    struct.pack_into("<q", nonce, 0, struct.unpack_from("<q", nonce, 0)[0] ^ start_offset)
+    struct.pack_into("<Q", nonce, 0, struct.unpack_from("<Q", nonce, 0)[0] ^ start_offset & 0xFFFFFFFFFFFFFFFF)
     struct.pack_into("<i", nonce, 8, struct.unpack_from("<i", nonce, 8)[0] ^ first_slice)
     return bytes(nonce)
 
@@ -309,19 +352,15 @@ def derive_key(encryption, password):
     return hashlib.pbkdf2_hmac("sha256", encoded, encryption.salt, encryption.iterations, 32)
 
 
-def block_header(view, pos, checksum=zlib.crc32):
+def block_header(view, pos, checksum=zlib.crc32, wide=True):
     """Return the header size, stored size and compression flag of the block at pos.
 
-    Stored sizes went from 32 to 64 bits in 6.7. Both are tried because the CRC
-    of the header tells them apart.
+    Stored sizes went from 32 to 64 bits in 6.7. The version decides, because a header can pass the CRC at both widths.
     """
-    for size_format, end in (("<I", 9), ("<Q", 13)):
-        raw = bytes(view[pos:pos + end])
-        if len(raw) < end:
-            continue
-        crc = struct.unpack("<I", raw[:4])[0]
-        if checksum(raw[4:]) == crc:
-            return end, struct.unpack_from(size_format, raw, 4)[0], raw[end - 1]
+    size_format, end = ("<Q", 13) if wide else ("<I", 9)
+    raw = bytes(view[pos:pos + end])
+    if len(raw) == end and checksum(raw[4:]) == struct.unpack("<I", raw[:4])[0]:
+        return end, struct.unpack_from(size_format, raw, 4)[0], raw[end - 1]
     raise InnoError(f"no valid block header at {pos:#x}")
 
 
@@ -334,12 +373,12 @@ def lzma_filter(props, limit):
             "dict_size": max(min(dictionary, limit), 4096)}
 
 
-def read_block(view, pos, checksum=zlib.crc32, decrypt=None):
+def read_block(view, pos, checksum=zlib.crc32, decrypt=None, wide=True):
     """Read a compressed block, which is split in 4 KiB pieces that each carry a CRC.
 
     The CRCs cover the encrypted bytes, so decryption comes after them.
     """
-    size_of_header, stored, compressed = block_header(view, pos, checksum)
+    size_of_header, stored, compressed = block_header(view, pos, checksum, wide)
     pos += size_of_header
     end = pos + stored
     if end > len(view):
@@ -396,37 +435,137 @@ def parse_table(raw):
     return None
 
 
-def find_table(view):
-    """Find the offset table of the loader and the checksum this build uses.
+TABLE_RESOURCE = (10, 11111)  # RT_RCDATA and SetupLdrOffsetTableResID
+NO_TABLE = "no Inno Setup offset table found, this isn't an Inno Setup 5.1.5 or newer installer"
 
-    The table lives in a PE resource, but the same ID is a constant in the loader
-    code, so a hit only counts when the checksum of the table matches. A table that
-    fails it yet points at setup data comes from a build that changed its checksum.
+
+def resource_table(view):
+    """Position and size of the resource the loader reads its table from, or None without PE headers.
+
+    A layout that this reader and Windows could read differently is refused, because guessing would let
+    a file show one installer here and run another. A PE file without the resource gives a size of 0.
     """
-    modified = None
-    pos = view.find(LDR_ID)
-    while pos >= 0:
-        raw = bytes(view[pos:pos + 64])
-        parsed = parse_table(raw) if len(raw) >= 16 else None
-        if parsed:
-            table, size = parsed
-            stored = struct.unpack_from("<I", raw, size - 4)[0]
-            for checksum in (zlib.crc32, xxh32):
-                if checksum(raw[:size - 4]) == stored:
-                    return table._replace(checksum=checksum)
-            if SETUP_ID.match(bytes(view[table.offset0:table.offset0 + 64])):
-                modified = pos
-        pos = view.find(LDR_ID, pos + 1)
-    if modified is not None:
-        raise InnoError(f"the offset table at {modified:#x} points to setup data but its checksum is neither "
-                        "CRC32 nor XXH32, so this is a modified build of Inno Setup")
-    raise InnoError("no Inno Setup offset table found, this isn't an Inno Setup 5.1.5 or newer installer")
+    pe = int.from_bytes(view[0x3C:0x40], "little")
+    if view[:2] != b"MZ" or view[pe:pe + 4] != b"PE\0\0":
+        return None
+
+    def refuse(reason):
+        raise InnoError(f"the offset table can't be read the way Windows does, {reason}")
+
+    def fields(form, start):
+        raw = view[start:start + struct.calcsize(form)]
+        return struct.unpack(form, raw) if len(raw) == struct.calcsize(form) else refuse("the file is cut short")
+
+    count, optional = fields("<H12xH", pe + 6)
+    wide = {0x10B: 0, 0x20B: 16}.get(fields("<H", pe + 24)[0])
+    if wide is None or optional < 120 + wide or fields("<I", pe + 116 + wide)[0] < 3:
+        refuse("the optional header is unusual")
+    section_alignment, file_alignment = fields("<II", pe + 56)
+    if section_alignment < 0x1000 or file_alignment < 0x200 or not 0 < count <= 96:
+        refuse("the sections have an unusual layout")
+    sections = []
+    end = 0
+    for index in range(count):
+        virtual, start, stored, data = fields("<IIII", pe + 24 + optional + 40 * index + 8)
+        # Windows rounds an unaligned file position down, and maps nothing past the virtual size.
+        if start < end or stored and data % 0x200:
+            refuse("the sections have an unusual layout")
+        end = start + (virtual or stored)
+        sections.append((start, min(virtual or stored, stored), data))
+
+    def at(rva, size):
+        for start, stored, data in sections:
+            if start <= rva and rva + size <= start + stored:
+                return data + rva - start
+        return refuse("a resource lies outside the stored part of the sections")
+
+    root = fields("<I", pe + 136 + wide)[0]
+    if not root:
+        return 0, 0
+    node = 0
+    for wanted in (*TABLE_RESOURCE, None):
+        named, numbered = fields("<HH", at(root + node + 12, 4))
+        entries = [fields("<II", at(root + node + 16 + 8 * index, 8)) for index in range(named + numbered)]
+        numbers = [ident for ident, _ in entries[named:]]
+        # Windows searches the sorted numbers by halves and compares only their low 16 bits.
+        if any(number > 0xFFFF for number in numbers) or any(a >= b for a, b in zip(numbers, numbers[1:])):
+            refuse("the resource directory isn't sorted")
+        if wanted is None and len(entries) != 1:
+            refuse("the resource has more than one language, or none")
+        child = entries[0][1] if wanted is None else dict(entries[named:]).get(wanted)
+        if child is None:
+            return 0, 0
+        if (child >= 0x80000000) != (wanted is not None):
+            refuse("the resource directory has an unusual layout")
+        node = child & 0x7FFFFFFF
+    start, size = fields("<II", at(root + node, 8))
+    return at(start, size), size
+
+
+def table_at(view, pos):
+    """The table at pos and its size, with no checksum function if none matches, or None."""
+    raw = bytes(view[pos:pos + 64])
+    parsed = parse_table(raw) if len(raw) >= 16 else None
+    if not parsed:
+        return None
+    table, size = parsed
+    stored = struct.unpack_from("<I", raw, size - 4)[0]
+    checksum = next((each for each in (zlib.crc32, xxh32) if each(raw[:size - 4]) == stored), None)
+    return table._replace(checksum=checksum), size
+
+
+def search_tables(view):
+    """Every table that carries the ID, as its position and what table_at gives. The ID is also a constant in old loaders."""
+    for base in range(0, len(view), 1 << 20):
+        window = view[base:base + (1 << 20) + len(LDR_ID) - 1]  # an ID may cross into the next window
+        hit = window.find(LDR_ID)
+        while hit >= 0:
+            found = table_at(view, base + hit)
+            if found:
+                yield base + hit, found[0]
+            hit = window.find(LDR_ID, hit + 1)
+
+
+def find_table(view):
+    """Find the offset table the loader uses, its position and whether it came from the resource.
+
+    The loader checks the size, version and checksum of resource 11111, but not its ID. A table anywhere
+    else means nothing to Windows, so only a file without PE headers is searched for one.
+    """
+    place = resource_table(view)
+    if place is None:
+        found = list(search_tables(view))
+        valid = next(((pos, table) for pos, table in found if table.checksum), None)
+        if valid:
+            return valid[1], valid[0], False
+        candidates = found
+    elif place[1]:
+        pos, size = place
+        found = table_at(view, pos)
+        if not found or found[1] != size:
+            raise InnoError("resource 11111 isn't an offset table this tool knows")
+        if found[0].checksum:
+            return found[0], pos, True
+        candidates = [(pos, found[0])]
+    else:
+        pos = next((pos for pos, table in search_tables(view) if table.checksum), None)
+        if pos is not None:
+            raise InnoError(f"no offset table in resource 11111, and Windows wouldn't use the one at {pos:#x}")
+        candidates = []
+    for pos, table in reversed(candidates):
+        if SETUP_ID.match(bytes(view[table.offset0:table.offset0 + 64])):
+            raise InnoError(f"the offset table at {pos:#x} points to setup data but its checksum is neither "
+                            "CRC32 nor XXH32, so this is a modified build of Inno Setup")
+    raise InnoError("the checksum of the offset table in resource 11111 is wrong" if candidates and place else NO_TABLE)
 
 
 class Installer:
     def __init__(self, view, password=None):
         self.view = view
-        self.table = find_table(view)
+        self.table, self.table_pos, from_resource = find_table(view)
+        if not from_resource:
+            print("inno-unpack: this file has no PE headers, so Windows can't run it. "
+                  f"The offset table at {self.table_pos:#x} was found by searching", file=sys.stderr)
         self.offset0, self.offset1 = self.table.offset0, self.table.offset1
         self.checksum = self.table.checksum
         self.modified = self.checksum is xxh32
@@ -435,6 +574,8 @@ class Installer:
         if not match:
             raise InnoError(f"no setup data at {self.offset0:#x}, the installer may use a modified format")
         self.version = match.group(1).decode()
+        if not re.fullmatch(r"[0-9]+(\.[0-9]+)*", self.version):
+            raise InnoError(f"format {self.version} isn't a version number")
         if self.version == "5.5.7" and not match.group(2):
             raise InnoError("format 5.5.7 without Unicode is older than 6.0, use innoextract")
         if self.version not in LAYOUTS:
@@ -446,6 +587,7 @@ class Installer:
             raise InnoError(f"modified build of format {self.version} isn't known, only "
                             f"{', '.join(MODIFIED_LAYOUTS)} can be read")
         self.layout = MODIFIED_LAYOUTS[self.version] if self.modified else LAYOUTS[self.version]
+        self.wide = tuple(int(part) for part in self.version.split(".")) >= (6, 7)
         self.encryption = "none"
         self.scheme = None
         self.key = None
@@ -454,7 +596,7 @@ class Installer:
             # The encryption header came in 6.5, together with the string that marks file_ansi.
             # It holds a CRC, the use of encryption, salt, iterations, nonce and password test.
             raw = bytes(view[pos:pos + 53])
-            if self.checksum(raw[4:]) != struct.unpack("<I", raw[:4])[0]:
+            if len(raw) < 53 or self.checksum(raw[4:]) != struct.unpack("<I", raw[:4])[0]:
                 raise InnoError("bad CRC in the encryption header")
             self.encryption = ENCRYPTION[raw[4]] if raw[4] < len(ENCRYPTION) else "unknown"
             self.scheme = Encryption("pbkdf2", raw[5:21], struct.unpack_from("<i", raw, 21)[0], raw[25:49], raw[49:53])
@@ -467,8 +609,8 @@ class Installer:
             self._unlock(password)
             setup_cipher = self._special_cipher(SLICE_BLOCK_SETUP)
             locations_cipher = self._special_cipher(SLICE_BLOCK_LOCATIONS)
-        self.setup0, pos = read_block(view, pos, self.checksum, setup_cipher)
-        self.location_data, _ = read_block(view, pos, self.checksum, locations_cipher)
+        self.setup0, pos = read_block(view, pos, self.checksum, setup_cipher, self.wide)
+        self.location_data, _ = read_block(view, pos, self.checksum, locations_cipher, self.wide)
         self._parse()
         if not self.scheme and tuple(int(part) for part in self.version.split(".")) >= ENCRYPTED_FROM:
             self.scheme = self._header_scheme()
@@ -510,6 +652,7 @@ class Installer:
         layout = self.layout
         reader = Reader(self.setup0)
         self.header = read_entries(reader, 1, layout.header_strings, HEADER_ANSI, layout.header_fixed)[0]
+        reader.kept = 0  # the header isn't an entry
         has_issig = layout.file_ansi > 0
         counts = struct.unpack_from(f"<{17 if has_issig else 16}i", self.header.fixed)
         if self.version in CODE_VERSION_LAYOUTS and not self.modified:
@@ -518,6 +661,8 @@ class Installer:
             self.code_is_64bit = None  # read from the engine when the script is disassembled
         else:
             self.code_is_64bit = False
+        versions = len(counts) * 4 + (4 if self.version in CODE_VERSION_LAYOUTS and not self.modified else 0)
+        self.versions = [windows_version(self.header.fixed, versions + 10 * index) for index in range(2)]
         names = ["languages", "messages", "permissions", "types", "components", "tasks", "dirs"]
         names += ["issig", "files", "locations", "icons", "ini", "registry", "install_delete",
                   "uninstall_delete", "run", "uninstall_run"] if has_issig else \
@@ -526,20 +671,23 @@ class Installer:
         self.counts = dict(zip(names, counts))
         if any(count < 0 or count > len(self.setup0) for count in self.counts.values()):
             raise InnoError("entry counts make no sense, the layout doesn't fit this file")
+        checked = sum(self.counts.values())
+        if checked > MAX_CHECKED_ENTRIES:
+            raise InnoError(f"{checked} entries are more than an installer has")
         method = self.header.fixed[layout.compress_offset]
         methods = MODIFIED_COMPRESSION if self.modified else COMPRESSION
         if method >= len(methods):
             raise InnoError("unknown compression method, the layout doesn't fit this file")
         self.compression = methods[method]
         self.languages = read_entries(reader, self.counts["languages"], layout.language_strings, 4, layout.language_fixed)
-        read_entries(reader, self.counts["messages"], 2, 0, 4)
-        read_entries(reader, self.counts["permissions"], 0, 1, 0)
-        read_entries(reader, self.counts["types"], 4, 0, 30)
-        read_entries(reader, self.counts["components"], 5, 0, layout.component_fixed)
-        read_entries(reader, self.counts["tasks"], 6, 0, layout.task_fixed)
-        read_entries(reader, self.counts["dirs"], 7, 0, 27)
+        read_entries(reader, self.counts["messages"], 2, 0, 4, keep=False)
+        read_entries(reader, self.counts["permissions"], 0, 1, 0, keep=False)
+        read_entries(reader, self.counts["types"], 4, 0, 30, keep=False)
+        read_entries(reader, self.counts["components"], 5, 0, layout.component_fixed, keep=False)
+        read_entries(reader, self.counts["tasks"], 6, 0, layout.task_fixed, keep=False)
+        self.dirs = read_entries(reader, self.counts["dirs"], 7, 0, 27)
         if has_issig:
-            read_entries(reader, self.counts["issig"], 3, 0, 0)
+            read_entries(reader, self.counts["issig"], 3, 0, 0, keep=False)
         self.files = read_entries(reader, self.counts["files"], layout.file_strings, layout.file_ansi, layout.file_fixed)
         self.icons = read_entries(reader, self.counts["icons"], 13, 0, layout.icon_fixed)
         self.ini = read_entries(reader, self.counts["ini"], 10, 0, 21)
@@ -548,19 +696,51 @@ class Installer:
         self.uninstall_delete = read_entries(reader, self.counts["uninstall_delete"], 7, 0, 21)
         self.run = read_entries(reader, self.counts["run"], layout.run_strings, 0, layout.run_fixed)
         self.uninstall_run = read_entries(reader, self.counts["uninstall_run"], layout.run_strings, 0, layout.run_fixed)
-        if self.version == "5.5.7":
-            # 5.5 stores exactly one wizard image and one small image, each as its length and its bytes.
-            for _ in range(2):
-                size = reader.i32()
-                if not 0 <= size <= reader.end - reader.pos:
-                    raise InnoError("no wizard images after the entries, the layout doesn't fit this file")
-                reader.take(size)
-        else:
-            # From 6.0 a count comes first, and each image has at least its four-byte stream length.
-            images = reader.i32()
-            if not -1 <= images <= (len(self.setup0) - reader.pos) // 4:
-                raise InnoError("no wizard images after the entries, the layout doesn't fit this file")
+        self._skip_images(reader)
+        self.libraries = [(name, self._stream(reader, name)) for name in self._library_names()]
+        if reader.pos < reader.end:
+            print(f"inno-unpack: {reader.end - reader.pos} bytes after the metadata, which Setup doesn't read",
+                  file=sys.stderr)
         self.locations = self._locations()
+        for entry in self.files:
+            index = self.file_location(entry)
+            if not -1 <= index < len(self.locations):
+                raise InnoError(f"a file entry points to location {index}, which doesn't exist")
+
+    def _stream(self, reader, what):
+        """A length and that many bytes, the way Setup keeps images and DLLs after the entries."""
+        size = reader.i32()
+        if not 0 <= size <= reader.end - reader.pos:
+            raise InnoError(f"no {what} after the entries, the layout doesn't fit this file")
+        return reader.take(size)
+
+    def _skip_images(self, reader):
+        """5.5 stores exactly one wizard image and one small image. From 6.0 on each of the two is a list with its
+        count, 6.6 adds the same lists for the dark style and 6.7 a list of background images to each style. A
+        dark list with a count of -1 is the same as the other one."""
+        release = tuple(int(part) for part in self.version.split("."))
+        lists = 6 if release >= (6, 7) else 4 if release >= (6, 6) else 2
+        for _ in range(lists):
+            count = 1
+            if self.version != "5.5.7":
+                count = reader.i32()
+                if not -1 <= count <= (reader.end - reader.pos) // 4:
+                    raise InnoError("no wizard images after the entries, the layout doesn't fit this file")
+            for _ in range(count):
+                self._stream(reader, "wizard images")
+
+    def _library_names(self):
+        """The DLLs that Setup writes to its temporary directory and loads before anything else."""
+        release = tuple(int(part) for part in self.version.split("."))
+        if self.compression in ("zip", "bzip2"):
+            yield "_isdecmp.dll"
+        if release < (6, 4):
+            # shEncryptionUsed, in the set of options that ends the header. ARC4 came in a DLL until 6.3.
+            options, bit = {"5.5.7": (6, 5), "6.3.0": (7, 4)}.get(self.version, (6, 4))
+            if self.header.fixed[4 - options] >> bit & 1:
+                yield "_iscrypt.dll"
+        if release >= (6, 5) and self.header.strings[SEVEN_ZIP_LIBRARY.get(self.version, 33)]:
+            yield "_is7z.dll"
 
     def _locations(self):
         size = self.layout.location_fixed
@@ -568,6 +748,8 @@ class Installer:
         if len(self.location_data) != count * size:
             raise InnoError(f"{len(self.location_data)} bytes of file locations for {count} entries of {size}, "
                             "the layout doesn't fit this file")
+        if count > MAX_ENTRIES:
+            raise InnoError(f"{count} entries are more than an installer has")
         wide_start = size == 89
         old_flags = size in (71, 74, 75, 87)
         digest_size, hash_name = {71: (16, "xxh128"), 74: (20, "sha1"), 75: (20, "sha1")}.get(size, (32, "sha256"))
@@ -599,8 +781,8 @@ class Installer:
     def file_location(self, entry):
         return struct.unpack_from("<i", entry.fixed, 33 * self.layout.file_ansi + 20)[0]
 
-    def file_options(self, entry):
-        offset = 33 * self.layout.file_ansi + 38
+    def file_options(self, entry, byte=0):
+        offset = 33 * self.layout.file_ansi + 38 + byte
         return entry.fixed[offset + 1 if self.layout.file_fixed == 81 else offset]
 
     @property
@@ -626,10 +808,10 @@ class ChunkStream:
         self.method = method if location.compressed else "stored"
         limit = min(max(total, 1 << 16), MAX_DICTIONARY)
         if self.method == "lzma":
-            props = self._input(5)
+            props = self._properties(5)
             self.decoder = lzma.LZMADecompressor(format=lzma.FORMAT_RAW, filters=[lzma_filter(props, limit)])
         elif self.method == "lzma2":
-            prop = self._input(1)[0]
+            prop = self._properties(1)[0]
             dictionary = 0xFFFFFFFF if prop == 40 else (2 | (prop & 1)) << (prop // 2 + 11)
             self.decoder = lzma.LZMADecompressor(format=lzma.FORMAT_RAW, filters=[
                 {"id": lzma.FILTER_LZMA2, "dict_size": max(min(dictionary, limit), 4096)}])
@@ -637,6 +819,12 @@ class ChunkStream:
             self.decoder = zlib.decompressobj()
         elif self.method == "bzip2":
             self.decoder = bz2.BZ2Decompressor()
+
+    def _properties(self, size):
+        props = self._input(size)
+        if len(props) < size:
+            raise InnoError("incomplete LZMA properties in chunk")
+        return props
 
     def _input(self, size=1 << 20):
         piece = bytes(self.view[self.pos:min(self.pos + size, self.end)])
@@ -741,8 +929,9 @@ def temporary_output(target):
             os.remove(partial)
 
 
-def extract_location(stream, location, targets):
-    """Copy one file out of the chunk, restoring the bytes, and verify its hash when it can."""
+def extract_location(stream, location, targets, unchecked):
+    """Copy one file out of the chunk, restoring the bytes, and verify its hash when it can. Return whether the hash
+    matches and the targets that were written, which with a wrong hash are only the ones that Setup doesn't check."""
     digest = new_digest(location.hash_name)
     left = location.size
     address = 0
@@ -757,8 +946,12 @@ def extract_location(stream, location, targets):
                     digest.update(buffer)
                 output.write(buffer)
                 left -= len(buffer)
-        if digest and digest.digest() != location.digest:
-            return False
+        matches = not digest or digest.digest() == location.digest
+        if not matches:
+            targets = [target for target in targets if target in unchecked]
+            if not targets:
+                return matches, targets
+            os.makedirs(os.path.dirname(targets[0]), exist_ok=True)
         os.chmod(partial, 0o644)
         os.replace(partial, targets[0])
     # Replace every directory entry so an existing hard link keeps its original contents.
@@ -768,7 +961,7 @@ def extract_location(stream, location, targets):
                 shutil.copyfileobj(source, output)
             os.chmod(partial, 0o644)
             os.replace(partial, extra)
-    return True
+    return matches, targets
 
 
 def escape(text):
@@ -797,12 +990,42 @@ def conditions(strings, components, tasks, languages, check):
             ("check", strings[check])]
 
 
+def windows_version(fixed, offset):
+    """A TSetupVersionData as the documentation writes it, such as 6.1sp1, or nothing when it isn't set. The
+    version of Windows 9x that comes first is ignored, because no engine since 5.5 runs there."""
+    version, pack = struct.unpack_from("<IH", fixed, offset + 4)
+    if not version and not pack:
+        return ""
+    build = f".{version & 0xFFFF}" if version & 0xFFFF else ""
+    minor = f".{pack & 0xFF}" if pack & 0xFF else ""
+    return f"{version >> 24}.{version >> 16 & 0xFF}{build}" + (f"sp{pack >> 8}{minor}" if pack else "")
+
+
+def hooks(installer, entry, before, after, versions=0):
+    """The code that runs with the entry and the versions of Windows it is limited to. The compiler copies the
+    limits of the whole installer into each entry, so only different ones are shown."""
+    limits = [windows_version(entry.fixed, versions + 10 * index) for index in range(2)]
+    shown = ["" if limit == general else limit or "any" for limit, general in zip(limits, installer.versions)]
+    return [("beforeinstall", entry.strings[before]), ("afterinstall", entry.strings[after]),
+            ("minversion", shown[0]), ("onlybelowversion", shown[1])]
+
+
+def check_script_size(code):
+    if len(code) > MAX_SCRIPT:
+        raise InnoError(f"a compiled script of {len(code)} bytes is larger than any this tool reads")
+
+
 def command_info(installer, args):
     header = installer.header.strings
     locations = installer.locations
     print(f"format\t{installer.version}")
     if installer.modified:
         print("build\tmodified, XXH32 checksums instead of CRC32")
+    if installer.view[installer.table_pos:installer.table_pos + 12] != LDR_ID:
+        print("offset table\tthe ID was changed, which no compiler does and other tools may trip on")
+    for pos, table in search_tables(installer.view):
+        if pos != installer.table_pos and table.checksum:
+            print(f"offset table\tanother one at {pos:#x}, which this installer doesn't use")
     print(f"app\t{escape(header[APP_NAME])}")
     print(f"version\t{escape(header[APP_VERSION])}")
     print(f"publisher\t{escape(header[APP_PUBLISHER])}")
@@ -817,13 +1040,20 @@ def command_info(installer, args):
     print(f"run\t{installer.counts['run']} on install, {installer.counts['uninstall_run']} on uninstall")
     print(f"registry\t{installer.counts['registry']}")
     print(f"code\t{len(installer.code)} bytes")
+    for name, data in installer.libraries:
+        print(f"setup loads\t{name}, {len(data)} bytes, sha256:{hashlib.sha256(data).hexdigest()}")
+    for name, version in zip(("min version", "only below version"), installer.versions):
+        if version:
+            print(f"{name}\tWindows {version}")
 
 
 def command_list(installer, args):
     for entry in installer.files:
         strings = entry.strings
         index = installer.file_location(entry)
-        extra = fields(*conditions(strings, FILE_COMPONENTS, FILE_TASKS, FILE_LANGUAGES, FILE_CHECK))
+        extra = fields(*conditions(strings, FILE_COMPONENTS, FILE_TASKS, FILE_LANGUAGES, FILE_CHECK),
+                       *hooks(installer, entry, FILE_CHECK + 2, FILE_CHECK + 1, 33 * installer.layout.file_ansi),
+                       ("flags", " ".join(name for bit, name in FILE_FLAGS if installer.file_options(entry, 2) & bit)))
         if index >= 0:
             location = installer.locations[index]
             first = f"{location.size}\t{location.hash_name}:{location.digest.hex()}"
@@ -859,7 +1089,9 @@ def run_lines(installer, entries):
         lines.append(fields(("name", strings[RUN_NAME]), ("params", strings[RUN_PARAMS]),
                             ("workingdir", strings[RUN_DIR]), ("verb", strings[RUN_VERB]),
                             ("flags", " ".join(flags)),
-                            *conditions(strings, RUN_COMPONENTS, RUN_TASKS, RUN_LANGUAGES, RUN_CHECK)))
+                            *conditions(strings, RUN_COMPONENTS, RUN_TASKS, RUN_LANGUAGES, RUN_CHECK),
+                            *hooks(installer, entry, RUN_CHECK + 2, RUN_CHECK + 1),
+                            ("onlog", "".join(strings[RUN_ONLOG:]))))
     return lines
 
 
@@ -875,16 +1107,19 @@ def registry_lines(installer):
                             ("name", strings[REG_VALUE_NAME]),
                             ("type", REG_TYPES[kind] if kind < len(REG_TYPES) else str(kind)),
                             ("data", strings[REG_VALUE_DATA]), ("flags", flags),
-                            *conditions(strings, REG_COMPONENTS, REG_TASKS, REG_LANGUAGES, REG_CHECK)))
+                            *conditions(strings, REG_COMPONENTS, REG_TASKS, REG_LANGUAGES, REG_CHECK),
+                            *hooks(installer, entry, REG_CHECK + 2, REG_CHECK + 1)))
     return lines
 
 
-def delete_lines(entries):
+def delete_lines(installer, entries):
     lines = []
     for entry in entries:
         kind = entry.fixed[20]
         lines.append(fields(("name", entry.strings[0]),
-                            ("type", DELETE_TYPES[kind] if kind < len(DELETE_TYPES) else str(kind))))
+                            ("type", DELETE_TYPES[kind] if kind < len(DELETE_TYPES) else str(kind)),
+                            *conditions(entry.strings, 1, 2, 3, 4),
+                            *hooks(installer, entry, 6, 5)))
     return lines
 
 
@@ -893,10 +1128,16 @@ def command_actions(installer, args):
     print_section("UninstallRun", run_lines(installer, installer.uninstall_run))
     print_section("Registry", registry_lines(installer))
     print_section("Ini", [fields(("file", e.strings[0]), ("section", e.strings[1]), ("key", e.strings[2]),
-                                 ("value", e.strings[3])) for e in installer.ini])
-    print_section("InstallDelete", delete_lines(installer.install_delete))
-    print_section("UninstallDelete", delete_lines(installer.uninstall_delete))
-    print_section("Icons", [fields(("name", e.strings[0]), ("target", e.strings[1]), ("params", e.strings[2]))
+                                 ("value", e.strings[3]), *conditions(e.strings, 4, 5, 6, 7),
+                                 *hooks(installer, e, 9, 8)) for e in installer.ini])
+    print_section("Dirs", [fields(("name", e.strings[0]), *conditions(e.strings, 1, 2, 3, 4),
+                                  *hooks(installer, e, 6, 5, 4)) for e in installer.dirs])
+    print_section("InstallDelete", delete_lines(installer, installer.install_delete))
+    print_section("UninstallDelete", delete_lines(installer, installer.uninstall_delete))
+    # From 6.1 on, the class ID of the toast activator comes before the versions.
+    icon_versions = 16 if installer.layout.icon_fixed == 48 else 0
+    print_section("Icons", [fields(("name", e.strings[0]), ("target", e.strings[1]), ("params", e.strings[2]),
+                                   *conditions(e.strings, 6, 7, 8, 9), *hooks(installer, e, 11, 10, icon_versions))
                             for e in installer.icons])
     registered = []
     external = []
@@ -930,6 +1171,7 @@ def command_code(installer, args):
     if code[:4] != b"IFPS":
         print("not a compiled script, nothing to scan")
         return
+    check_script_size(code)
     interfaces = []
     if b"intf:." in code:
         try:
@@ -1002,6 +1244,7 @@ class Script:
     def __init__(self, code, is_64bit=False):
         self.reader = reader = Reader(code)
         self.is_64bit = is_64bit
+        check_script_size(code)
         if reader.take(4) != IFPS_ID:
             raise InnoError("not a compiled script")
         self.build = reader.u32()
@@ -1017,6 +1260,7 @@ class Script:
         self.procs = [self._proc() for _ in range(counts[1])]
         self.variables = [self._variable() for _ in range(counts[2])]
         self.code_start = reader.pos
+        self.jumps = []
 
     def has_valid_procedure_table(self):
         """Check the procedure ranges and header as TPSExec.LoadData does in uPSRuntime.pas."""
@@ -1160,6 +1404,11 @@ class Script:
         base, name, _ = self.types[index]
         return escape(name) or IFPS_TYPE_NAMES.get(base, str(base))
 
+    def _jump(self, distance):
+        target = self.reader.pos + distance
+        self.jumps.append(target)
+        return f"{target:#x}"
+
     def _instruction(self):
         """Decode the instruction at the reader and return its text, which is empty for a NOP."""
         reader = self.reader
@@ -1179,12 +1428,11 @@ class Script:
         if op == 5:
             return f"call {self.proc_name(reader.u32())}"
         if op == 6:
-            jump = reader.i32()
-            return f"goto {reader.pos + jump:#x}"
+            return f"goto {self._jump(reader.i32())}"
         if op in (7, 8):
             jump = reader.i32()
             condition = operand()
-            return f"{'if' if op == 7 else 'ifnot'} {condition} goto {reader.pos + jump:#x}"
+            return f"{'if' if op == 7 else 'ifnot'} {condition} goto {self._jump(jump)}"
         if op == 9:
             return "ret"
         if op == 10:
@@ -1208,10 +1456,13 @@ class Script:
             target = operand()
             return f"setflag {target} {reader.u8()}"
         if op == 18:
-            jump = reader.i32()
-            return f"flaggoto {reader.pos + jump:#x}"
+            return f"flaggoto {self._jump(reader.i32())}"
         if op == 19:
-            return "pushexception " + " ".join(str(reader.u32()) for _ in range(4))
+            handlers = [reader.u32() for _ in range(4)]
+            for handler in handlers:
+                if handler != 0xFFFFFFFF:
+                    self._jump(handler - (handler >> 31 << 32))
+            return "pushexception " + " ".join(map(str, handlers))
         if op == 20:
             return f"popexception {reader.u8()}"
         if op == 22:
@@ -1220,8 +1471,7 @@ class Script:
         if op in (25, 26):
             # Cm_PG and Cm_P2G drop one or two stack entries and jump. The compiler writes them for
             # break and continue inside a case, which keeps its selector on the stack.
-            jump = reader.i32()
-            return f"{'pop' if op == 25 else 'pop2'} goto {reader.pos + jump:#x}"
+            return f"{'pop' if op == 25 else 'pop2'} goto {self._jump(reader.i32())}"
         if op == 255:
             return ""
         raise InnoError(f"opcode {op} isn't known")
@@ -1237,21 +1487,32 @@ class Script:
                 if name.lower() == "event" and len(values) == 1 and values[0].startswith('"')]
 
     def disassemble(self, index):
-        """Yield the lines of a procedure and raise at the first bad instruction."""
+        """Yield the lines of a procedure and raise at the first bad instruction. The interpreter jumps to any byte of
+        the body, so a jump into the middle of an instruction runs code that this listing doesn't show. It stops with
+        an error at a destination outside the body."""
         _, _, _, offset, size, _ = self.procs[index]
         data = self.reader.data
         end = offset + size
         if offset < self.code_start or end > len(data):
             raise InnoError(f"{offset:#06x}\tcan't decode further: procedure body is outside the bytecode")
         reader = self.reader = Reader(data, pos=offset, end=end)
+        starts = set()
+        jumps = []
         while reader.pos < end:
             start = reader.pos
+            starts.add(start)
+            self.jumps = []
             try:
                 line = self._instruction()
             except InnoError as error:
                 raise InnoError(f"{start:#06x}\tcan't decode further: {error}") from error
             if line:
                 yield f"{start:#06x}\t{line}"
+            jumps += [(start, target) for target in self.jumps]
+        hidden = [f"{start:#06x}\tgoes to {target:#x}, inside another instruction, so it runs code that isn't listed here"
+                  for start, target in jumps if offset <= target < end and target not in starts]
+        if hidden:
+            raise InnoError("\n".join(hidden))
 
 
 def command_disasm(installer, args):
@@ -1265,22 +1526,30 @@ def command_disasm(installer, args):
     if is_64bit is None:
         try:
             is_64bit = engine_is_64bit(installer)
-        except InnoError:
+        except (InnoError, lzma.LZMAError):
             is_64bit = None  # only an Extended constant depends on it
     script = Script(code, is_64bit)
     print(f"build\t{script.build}")
-    print(f"procedures\t{len(script.procs)}, main is {script.proc_name(script.main) if script.procs else 'absent'}")
+    print(f"procedures\t{len(script.procs)}, "
+          f"main is {'absent' if script.main == IFPS_NO_MAIN or not script.procs else script.proc_name(script.main)}")
     # This list is what the script can reach. Anything absent from it can't run.
     print_section("External", [f"{index}\t{script.proc_name(index)}" for index, proc in enumerate(script.procs) if proc[0]])
     print_section("Variables", [f"G{index}\t{script._type_name(kind)}\t{escape(name)}".rstrip("\t")
                                 for index, (kind, name) in enumerate(script.variables)])
     found = False
     incomplete = False
+    budget = 4 * len(code)  # the compiler gives each procedure its own bytes, so more than this means they overlap
     for index, proc in enumerate(script.procs):
         events = script.events(index)
         if proc[0] or (args.proc and args.proc.lower() not in {proc[1].lower()} | {e.lower() for e in events}):
             continue
         found = True
+        offset, size = proc[3], proc[4]
+        if size <= budget:
+            budget -= size
+        elif offset >= script.code_start and offset + size <= len(code):
+            # A body outside the bytecode isn't read, and is reported as such below.
+            raise InnoError("the procedures overlap, the listing stops here")
         print(f"[Procedure {index}]\t{script.proc_name(index)}"
               + "".join(f"\tevent {escape(event)}" for event in events))
         try:
@@ -1297,20 +1566,20 @@ def command_disasm(installer, args):
 
 def engine_is_64bit(installer):
     """Whether the engine stored in the installer is an x64 program."""
-    data, _ = read_block(installer.view, installer.table.engine_offset, installer.checksum)
+    data, _ = read_block(installer.view, installer.table.engine_offset, installer.checksum, wide=installer.wide)
     engine = bytearray(data)
     undo_call_filter(engine, 0)
     if engine[:2] != b"MZ" or len(engine) < 0x40:
         raise InnoError("the engine isn't a Windows program, so the bitness of the script is unknown")
     pe = struct.unpack_from("<I", engine, 0x3C)[0]
-    if engine[pe:pe + 4] != b"PE\0\0":
+    if engine[pe:pe + 4] != b"PE\0\0" or pe + 6 > len(engine):
         raise InnoError("the engine isn't a Windows program, so the bitness of the script is unknown")
     return struct.unpack_from("<H", engine, pe + 4)[0] == IMAGE_FILE_MACHINE_AMD64
 
 
 def command_engine(installer, args):
     table = installer.table
-    data, _ = read_block(installer.view, table.engine_offset, installer.checksum)
+    data, _ = read_block(installer.view, table.engine_offset, installer.checksum, wide=installer.wide)
     engine = bytearray(data)
     # The whole file goes through the filter at once, unlike the 64 KiB blocks of a data file.
     undo_call_filter(engine, 0)
@@ -1332,6 +1601,10 @@ def command_extract(installer, args):
     os.makedirs(output_root, exist_ok=True)
     wanted = {}
     taken = {}
+    # Setup looks at the flag of the entry it is installing, and two entries can share the data.
+    unchecked = set()
+    ignored = {installer.file_location(entry) for entry in installer.files
+               if installer.file_options(entry, 2) & FILE_DONTVERIFY}
     target_sizes = {}
     for entry in installer.files:
         index = installer.file_location(entry)
@@ -1341,13 +1614,17 @@ def command_extract(installer, args):
         if args.only and not any(fnmatch.fnmatch(destination.lower(), pattern.lower()) for pattern in args.only):
             continue
         location = installer.locations[index]
-        path = unique_path(os.path.join(output_root, safe_relative(destination)), location.digest, taken)
+        # A digest that Setup ignores says nothing, so it can't tell that two files are the same.
+        identity = (location.digest, index) if index in ignored else location.digest
+        path = unique_path(os.path.join(output_root, safe_relative(destination)), identity, taken)
         if os.path.commonpath((output_root, os.path.realpath(path))) != output_root:
             raise InnoError(f"destination leaves the output directory: {escape(destination)}")
         target = os.path.normcase(path)
         target_sizes[target] = max(location.size, target_sizes.get(target, 0))
         if path not in wanted.setdefault(index, []):
             wanted[index].append(path)
+        if installer.file_options(entry, 2) & FILE_DONTVERIFY:
+            unchecked.add(path)
     needed = sum(target_sizes.values())
     available = shutil.disk_usage(output_root).free
     if needed > available:
@@ -1355,11 +1632,15 @@ def command_extract(installer, args):
     chunks = {}
     for index in wanted:
         location = installer.locations[index]
-        chunks.setdefault((location.first_slice, location.start_offset), []).append(location)
+        chunks.setdefault(location.start_offset, []).append(location)
     written_paths = set()
-    skipped = failed = unverified = 0
+    skipped = failed = kept = unverified = 0
     for key in sorted(chunks):
         members = sorted(chunks[key], key=lambda location: location.chunk_suboffset)
+        if len({(each.first_slice, each.last_slice, each.compressed_size, each.encrypted, each.compressed)
+                for each in members}) > 1:
+            # Setup would go by the first file it installs. The compiler writes the same in all of them.
+            raise InnoError(f"the files of the chunk at {key:#x} don't agree on how it is stored")
         encrypted = members[0].encrypted
         if encrypted and installer.key is None:
             skipped += len(members)
@@ -1367,30 +1648,39 @@ def command_extract(installer, args):
                 print(f"encrypted, skipped\t{escape(wanted[location.index][0])}", file=sys.stderr)
             continue
         total = max(location.chunk_suboffset + location.size for location in members)
-        base = members[0]._replace(start_offset=installer.offset1 + key[1])
+        base = members[0]._replace(start_offset=installer.offset1 + key)
 
         def open_stream():
-            decrypt = installer.chunk_cipher(*key) if encrypted else None
+            decrypt = installer.chunk_cipher(members[0].first_slice, key) if encrypted else None
             return ChunkStream(installer.view, base, installer.compression, total, decrypt)
 
         stream = open_stream()
-        position = 0
+        position = reopened = 0
         for location in members:
             if location.chunk_suboffset < position:
+                reopened += position
+                if reopened > MAX_REOPENED:
+                    raise InnoError("too many files overlap in one chunk")
                 stream = open_stream()
                 position = 0
             while position < location.chunk_suboffset:
                 position += len(stream.read(min(location.chunk_suboffset - position, 1 << 20)))
-            if extract_location(stream, location, wanted[location.index]):
-                paths = {os.path.normcase(path) for path in wanted[location.index]}
-                if new_digest(location.hash_name) is None:
-                    unverified += len(paths - written_paths)
-                written_paths.update(paths)
-            else:
+            matches, written = extract_location(stream, location, wanted[location.index], unchecked)
+            paths = {os.path.normcase(path) for path in written}
+            if new_digest(location.hash_name) is None:
+                unverified += len(paths - written_paths)
+            written_paths.update(paths)
+            if not matches:
                 failed += 1
-                print(f"hash mismatch, removed\t{escape(wanted[location.index][0])}", file=sys.stderr)
+                kept += len(paths)
+                for path in written:
+                    print(f"hash mismatch, kept because Setup doesn't check it\t{escape(path)}", file=sys.stderr)
+                removed = [path for path in wanted[location.index] if path not in unchecked]
+                if removed:
+                    print(f"hash mismatch, removed\t{escape(removed[0])}", file=sys.stderr)
             position += location.size
-    note = f", {unverified} not verified, XXH128 needs the xxhash module" if unverified else ""
+    note = f", {kept} kept with a wrong hash" if kept else ""
+    note += f", {unverified} not verified, XXH128 needs the xxhash module" if unverified else ""
     print(f"{len(written_paths)} files written to {escape(output_root)}, {skipped} skipped, {failed} failed{note}")
     return 1 if failed or skipped or unverified else 0
 
@@ -1428,8 +1718,7 @@ def main():
         with open(args.file, "rb") as source:
             if os.fstat(source.fileno()).st_size == 0:
                 raise InnoError("empty file")
-            with mmap.mmap(source.fileno(), 0, access=mmap.ACCESS_READ) as view:
-                return args.handler(Installer(view, args.password), args) or 0
+            return args.handler(Installer(FileView(source), args.password), args) or 0
     except MemoryError:
         print("inno-unpack: not enough memory for this installer", file=sys.stderr)
         return 2
