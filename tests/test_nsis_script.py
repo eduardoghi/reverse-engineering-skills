@@ -388,7 +388,8 @@ class Output(ToolCase):
         tables = [(1033, ["x" + lang(0)] + [lang(k + 2) * 4 for k in range(15)] + ["abcdefgh"])]
         block = language_header([(EXEC, -1), (EXEC, -2), (RET,)], tables)
         code, out, err = self.run_tool(installer(block, "solid"))
-        self.assertEqual(code, 0, err)
+        self.assertEqual(code, 2, err)
+        self.assertIn("isn't shown whole", err)
         lines = out.split("\n")
         self.assertEqual(lines[0], "Exec\tx$LANG(0)")
         self.assertTrue(lines[1].endswith("[language strings cut at 8192 characters]"), lines[1][-60:])
@@ -396,8 +397,16 @@ class Output(ToolCase):
         # Strings that expand to nothing at every level are bounded by the count of expansions.
         tables = [(1033, [lang(k + 1) * 4 for k in range(15)] + [""])]
         code, out, err = self.run_tool(installer(language_header([(EXEC, -1), (RET,)], tables), "solid"))
-        self.assertEqual(code, 0, err)
+        self.assertEqual(code, 2, err)
         self.assertEqual(out.split("\n")[0], "Exec\t[language strings cut at 8192 characters]")
+        # The installer resolves any depth, so a text past the limit of this tool is told.
+        for depth, status in ((16, 0), (17, 2)):
+            tables = [(1033, [lang(k + 1) for k in range(depth - 1)] + ["real.exe"])]
+            code, out, err = self.run_tool(installer(language_header([(EXEC, -1), (RET,)], tables), "solid"))
+            self.assertEqual((code, "real.exe" in out), (status, status == 0), out + err)
+        # One that holds itself never ends in the installer, so nothing is hidden there.
+        code, out, err = self.run_tool(installer(language_header([(EXEC, -1), (RET,)], [(1033, ["x" + lang(0)])]), "solid"))
+        self.assertEqual((code, out.split("\n")[0]), (0, "Exec\tx$LANG(0)"), err)
 
     def test_long_text_outside_language_strings_is_never_cut(self):
         # 1800 variables spell out to 9000 characters, past the limit on what language strings add.
