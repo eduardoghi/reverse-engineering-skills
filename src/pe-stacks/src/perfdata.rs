@@ -404,10 +404,8 @@ fn failed(error: io::Error) -> String {
 
 fn read_at(file: &mut BufReader<File>, at: u64, length: u64) -> Result<Vec<u8>, String> {
     file.seek(SeekFrom::Start(at)).map_err(failed)?;
-    let mut out = Vec::new();
-    file.take(length).read_to_end(&mut out).map_err(failed)?;
-    if out.len() as u64 != length {
-        return Err(DAMAGED.to_string());
-    }
+    // Every caller keeps the length within 8 MiB.
+    let mut out = vec![0; length as usize];
+    file.read_exact(&mut out).map_err(failed)?;
     Ok(out)
 }
