@@ -28,7 +28,7 @@ class Release(Repositories):
         self.assertEqual(json.loads(self.published("plugin/.codex-plugin/plugin.json")), manifest)
         for name, entry in record["executables"].items():
             self.assertEqual(entry["sha256"], hashlib.sha256(self.published(f"plugin/bin/native/{name}")).hexdigest())
-            self.assertIn("plugin/" + entry["notices"], modes)
+            self.assertEqual(entry["notices"], ["src/go-inspect/THIRD-PARTY-NOTICES"])
         sums = self.published("plugin/SHA256SUMS")
         self.assertEqual(result["sums"], hashlib.sha256(sums).hexdigest())
         self.assertEqual({row.split("  ", 1)[1]: row.split("  ", 1)[0] for row in sums.decode().splitlines()},

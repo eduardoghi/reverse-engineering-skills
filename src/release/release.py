@@ -23,8 +23,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent.parent
 TARGETS = ("linux-amd64", "windows-amd64")
-# Every executable of a release, with the file of the plugin that has the licenses of the code linked into it.
-NOTICES = {"go-inspect": "src/go-inspect/THIRD-PARTY-NOTICES"}
+# Every executable of a release, with the files of the plugin that have the licenses of the code linked into it.
+NOTICES = {"go-inspect": ["src/go-inspect/THIRD-PARTY-NOTICES"]}
 # What only serves to develop the plugin, and the marketplace file, which names the previous release.
 LEFT_OUT = re.compile(r"tests/|src/[^/]+/tests/|src/release/|\.github/|\.gitignore$|\.gitattributes$|requirements-test\.txt$"
                       r"|\.claude-plugin/marketplace\.json$")
@@ -82,8 +82,9 @@ def release_files(files, native, commit, version):
     """Add the executables, the version, the origin and the checksums to the files of the plugin."""
     record = {}
     for name, (tool, data) in executables(native).items():
-        if NOTICES[tool] not in files:
-            sys.exit(f"release: {NOTICES[tool]} has to be in the plugin with {name}")
+        for path in NOTICES[tool]:
+            if path not in files:
+                sys.exit(f"release: {path} has to be in the plugin with {name}")
         files["bin/native/" + name] = ("100755", data)
         record[name] = {"sha256": hashlib.sha256(data).hexdigest(), "notices": NOTICES[tool]}
     manifest = json.loads(files[".claude-plugin/plugin.json"][1])

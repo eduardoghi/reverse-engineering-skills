@@ -56,13 +56,16 @@ without a version for it, so the directory is always `.../reverse-engineering-sk
   tree, then compares the files with `SHA256SUMS` and runs the test suite on them, on Linux and Windows.
 - Anyone can check an installed copy with `sha256sum -c --quiet SHA256SUMS` in its directory.
 
+A program that reads `release.json` has to ignore the fields that it doesn't know, because a later release
+can have more of them.
+
 ## Licenses
 
-`NOTICES` in `release.py` lists every executable with the file that has the licenses of the code linked
-into it, and `release.py` refuses an executable without one. For `go-inspect` that is
-`src/go-inspect/THIRD-PARTY-NOTICES`, with the license of Go and the notices of the standard library
-files that came from elsewhere. Write it again with `python3 src/go-inspect/notices.py` after changing
-the toolchain or the packages it uses. The test suite fails while it is out of date.
+`NOTICES` in `release.py` lists every executable with the files that have the licenses of the code linked
+into it, and `release.py` refuses an executable that isn't there. `release.json` repeats the list. For
+`go-inspect` it is `src/go-inspect/THIRD-PARTY-NOTICES`, with the license of Go and the notices of the
+standard library files that came from elsewhere. Write it again with `python3 src/go-inspect/notices.py`
+after changing the toolchain or the packages it uses. The test suite fails while it is out of date.
 
 ## Update
 
