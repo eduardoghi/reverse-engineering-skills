@@ -851,16 +851,14 @@ class Failures(ToolCase):
         self.assertIn("of an ANSI build", err)
 
     def test_the_unicode_fork_of_nsis_2_is_refused(self):
-        code, _, err = self.run_tool(installer(header([(DELETE, "\ue001\u8095\\a.txt"), (RET,)]), "solid"))
-        self.assertEqual(code, 2)
-        self.assertIn("fork of NSIS 2", err)
-        # A character of private use that no value follows is only a character.
-        self.assertEqual(self.run_tool(installer(header([(DELETE, "\ue001a"), (RET,)]), "solid"))[0], 0)
-        block = header([(DELETE, "a.txt"), (RET,)])
-        manifest = b"MZ" + b"<description>Nullsoft Install System v2.46.5-Unicode</description>"
-        code, _, err = self.run_tool(framed(struct.pack("<I", len(block)) + block, len(block), manifest.ljust(512, b"\0")))
-        self.assertEqual(code, 2)
-        self.assertIn("fork of NSIS 2", err)
+        numbers = [struct.pack("<I", number) for number in (0xE001, 0xE002, 0xE003)]
+        # Its code tells it, or its texts when that is packed. In any other installer these are only characters.
+        for name, stub, expected in (("fork", code(extra=b"".join(numbers)), True), ("packed", program((b".text", b"packed")), True),
+                                     ("other", code(extra=numbers[0] + numbers[2]), False)):
+            for text in ("\ue001\u8095\\a.txt", "\ue003\u8080"):
+                with self.subTest(name, text=text):
+                    status, out, err = self.run_tool(installer(header([(DELETE, text), (RET,)]), "stored", stub))
+                    self.assertEqual((status, bool(out), "fork of NSIS 2" in err), (2 * expected, not expected, expected))
 
     def test_entries_past_the_end_are_refused(self):
         block = bytearray(header(ACTIONS))
