@@ -167,6 +167,26 @@ class LocresTest(Files):
         self.assertEqual(self.ok("ue-locres", path, "OLÁ", "title"),
                          "\tdoor_title\tOld Door\nUI\tgreeting\tOlá\n")
 
+    def test_bytes_after_the_end(self):
+        code, out, err = run("ue-locres", self.write("zeros.locres", bytes(4096)))
+        self.assertEqual((code, out), (1, ""))
+        self.assertIn("4092 bytes are left", err)
+        for version in (1, 2, 3):
+            with self.subTest(version=version):
+                code, out, err = run("ue-locres", self.write("more.locres", locres(version) + b"extra"))
+                self.assertEqual((code, out), (0, self.EXPECTED))
+                self.assertIn("5 bytes after the end of the data are ignored", err)
+
+    def test_entries_past_the_text_table_are_named_up_to_a_limit(self):
+        entries = b"".join(struct.pack("<I", 1) + fstring(f"k{i}") + struct.pack("<Ii", 0, 9) for i in range(25))
+        body = struct.pack("<III", 25, 1, 0) + fstring("") + struct.pack("<I", 25) + entries
+        head = LOCRES_MAGIC + b"\x02"
+        data = head + struct.pack("<q", len(head) + 8 + len(body)) + body + struct.pack("<I", 0)
+        code, out, err = run("ue-locres", self.write("astray.locres", data))
+        self.assertEqual((code, out.count("\n")), (0, 25), err)
+        self.assertEqual(err.count("points past the text table"), 20)
+        self.assertIn("25 entries point past the text table, and only the first 20 are named", err)
+
     def test_truncated(self):
         code, _, err = run("ue-locres", self.write("t.locres", locres(0)[:-5]))
         self.assertEqual(code, 1)
