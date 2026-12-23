@@ -4,6 +4,7 @@
 //! leave the output folder.
 
 mod archive;
+mod ax;
 mod bytes;
 mod cli;
 #[path = "../../native/common/mod.rs"]
@@ -11,21 +12,26 @@ mod common;
 mod error;
 mod extract;
 mod output;
+mod report;
 mod runtime;
 mod scramble;
 mod source;
 mod text;
+mod tokens;
 
 use std::io::{self, BufWriter, Write};
+use std::path::Path;
 use std::process::ExitCode;
 
 use crate::archive::Entry;
-use crate::cli::{Action, Command, Request};
-use crate::common::{complain, escape_os, output_failed, usage_error};
-use crate::error::{Failure, INTERRUPTED_CODE, Result};
+use crate::ax::Script;
+use crate::cli::{Action, Command, Encodings, Request};
+use crate::common::{complain, escape_os, output_failed, usage_error, write_file};
+use crate::error::{Failure, INTERRUPTED_CODE, Result, not_written};
 use crate::output::Output;
 use crate::source::Source;
-use crate::text::NameEncoding;
+use crate::text::{Encoding, NameEncoding, choose_encoding};
+use crate::tokens::References;
 
 const TOOL: &str = env!("CARGO_PKG_NAME");
 const FAILURE: u8 = 2;
@@ -81,6 +87,10 @@ fn read(command: &Command, out: &mut Output<impl Write>) -> Result<()> {
             let entries = read_entries(&mut source, command.archive, *names)?;
             extract::extract(&mut source, input, &entries, folder, out)
         }
+        Action::Script { dump, encodings } => {
+            let data = archive::read_script(&mut source, command.archive)?;
+            report(&data, input, dump.as_deref(), *encodings, out)
+        }
     }
 }
 
@@ -94,6 +104,56 @@ fn read_entries(
         warn(&format!("{warning}. Use --name-encoding to override"));
     }
     Ok(entries)
+}
+
+fn report(
+    data: &[u8],
+    input: &Path,
+    dump: Option<&Path>,
+    encodings: Encodings,
+    out: &mut Output<impl Write>,
+) -> Result<()> {
+    let script = Script::read(data, encodings.metadata)?;
+    let references = References::read(&script)?;
+    let unexplained = references.unexplained(&script);
+    let strings = choose_strings_encoding(&script, &references, encodings);
+    let candidates = choose_encoding(
+        encodings.strings,
+        report::candidates(&unexplained),
+        script.utf8_hint,
+        "DS text candidates",
+    );
+    if let Some(path) = dump {
+        let failed = not_written(path);
+        write_file(path, input, failed, |mut file| {
+            file.write_all(data).map_err(failed)
+        })?;
+    }
+    warn_encodings(&script, [strings.1, candidates.1]);
+    let encodings = [strings.0, candidates.0];
+    report::write(&script, &references, &unexplained, encodings, out)
+}
+
+fn choose_strings_encoding(
+    script: &Script,
+    references: &References,
+    encodings: Encodings,
+) -> (Encoding, Option<String>) {
+    choose_encoding(
+        encodings.strings,
+        references.literals(script),
+        script.utf8_hint,
+        "typed DS strings",
+    )
+}
+
+fn warn_encodings(script: &Script, strings: [Option<String>; 2]) {
+    for warning in strings.iter().flatten() {
+        warn(&format!("{warning}. Use --encoding to override"));
+    }
+    if let Some(warning) = &script.metadata_warning {
+        warn(&format!("{warning}. Use --metadata-encoding to override"));
+    }
 }
 
 fn warn(message: &str) {

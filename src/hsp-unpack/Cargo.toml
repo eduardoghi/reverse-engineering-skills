@@ -9,29 +9,21 @@ description = "Reader of programs written in HSP (Hot Soup Processor) that doesn
 
 [package.metadata.native]
 tests = [
-    "test_hsp_unpack.OfficialBuilds.test_dpmx_list_and_extract_match_the_compiler_inputs",
-    "test_hsp_unpack.OfficialBuilds.test_official_dpm2_is_reported",
-    "test_hsp_unpack.Commands.test_list_prints_size_and_name",
-    "test_hsp_unpack.Commands.test_extract_decodes_the_script",
-    "test_hsp_unpack.Commands.test_names_cant_leave_the_output",
-    "test_hsp_unpack.Commands.test_device_names_are_written_as_files",
-    "test_hsp_unpack.Commands.test_entries_with_one_name_are_all_kept",
-    "test_hsp_unpack.Commands.test_file_encrypted_with_epack_is_marked_and_kept_apart",
-    "test_hsp_unpack.Commands.test_encrypted_file_is_named_where_it_was_written",
+    "test_hsp_unpack.OfficialBuilds",
+    "test_hsp_unpack.Commands",
+    "test_hsp_unpack.RuntimeOptions.test_options_that_the_code_reads_are_followed",
+    "test_hsp_unpack.RuntimeOptions.test_key_of_the_options_tells_which_of_two_scripts_starts",
     "test_hsp_unpack.RuntimeOptions.test_fewer_fields_are_read_by_the_console_runtime",
     "test_hsp_unpack.RuntimeOptions.test_runtime_that_does_not_show_its_options",
-    "test_hsp_unpack.Extraction.test_ax_that_does_not_decode_is_kept_as_stored",
-    "test_hsp_unpack.Extraction.test_japanese_names_are_read_as_the_packer_writes_them",
-    "test_hsp_unpack.Extraction.test_encoding_that_the_names_fit_is_used_for_all_of_them",
-    "test_hsp_unpack.Extraction.test_names_that_fit_both_encodings_give_a_warning",
-    "test_hsp_unpack.Extraction.test_encoding_asked_for_the_names_is_used_without_a_warning",
-    "test_hsp_unpack.Extraction.test_names_that_read_the_same_are_all_kept",
-    "test_hsp_unpack.Extraction.test_entries_that_share_their_bytes_are_refused",
-    "test_hsp_unpack.Failures.test_not_an_hsp_program",
-    "test_hsp_unpack.Failures.test_archive_of_hsp_3_7_is_named",
-    "test_hsp_unpack.Failures.test_the_id_elsewhere_in_the_runtime_is_skipped",
-    "test_hsp_unpack.Failures.test_entry_past_the_end_is_refused",
+    "test_hsp_unpack.RuntimeOptions.test_the_id_in_the_code_of_the_runtime_is_not_an_archive",
+    "test_hsp_unpack.Extraction",
+    "test_hsp_unpack.Failures",
+    "test_output.Output",
 ]
+
+[package.metadata.native.differs]
+"test_output.Output.test_an_encoding_asked_for_is_kept" = "The output is always UTF-8."
+"test_output.Output.test_an_error_handler_alone_leaves_utf8" = "PYTHONIOENCODING is an option of Python."
 
 [dependencies]
 ctrlc = { version = "=3.5.4", features = ["termination"] }

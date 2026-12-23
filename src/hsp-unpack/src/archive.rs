@@ -248,6 +248,28 @@ fn only_archive(source: &mut Source) -> Result<(u64, Option<u32>), String> {
     }
 }
 
+/// The decoded script of a standalone AX or of the archive that the runtime opens.
+pub fn read_script(source: &mut Source, chosen: Option<u64>) -> Result<Vec<u8>> {
+    let (offset, size, keys) = if source.read(0, 4)? == SCRIPT_ID {
+        (0, source.len(), None)
+    } else {
+        // dpmchk looks for the exact stored name after lowercasing the requested path.
+        let (entries, _) = read_entries(source, chosen, None)?;
+        let entry = entries
+            .into_iter()
+            .find(|entry| entry.name == "start.ax")
+            .ok_or("the archive holds no compiled script named start.ax")?;
+        (entry.offset, entry.size, entry.keys)
+    };
+    if size > MAX_SCRIPT {
+        let message = format!("a script of {size} bytes is over the limit of {MAX_SCRIPT}");
+        return Err(message.into());
+    }
+    let mut data = source.read(offset, size)?;
+    scramble::decode(&mut data, keys)?;
+    Ok(data)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -343,7 +365,11 @@ mod tests {
     }
 
     #[test]
-    fn a_table_over_the_limit_is_refused() {
+    fn a_script_and_a_table_over_the_limits_are_refused() {
+        let mut data = SCRIPT_ID.to_vec();
+        data.resize(MAX_SCRIPT as usize + 1, 0);
+        let refused = read_script(&mut Source::from_bytes(data), None);
+        assert!(matches!(refused, Err(Failure::File(message)) if message.contains("67108865")));
         let mut data = archive(&[]);
         data[8..12].copy_from_slice(&(MAX_ENTRIES as u32 + 1).to_le_bytes());
         data.resize(48 + 32 * MAX_ENTRIES as usize, 0);
