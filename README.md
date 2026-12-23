@@ -444,6 +444,9 @@ The suite also runs `go vet` and `go test` for `go-inspect` and checks that the 
 `bin/native` matches a fresh build, so build it first with `python src/go-inspect/build.py` and keep
 Go on `PATH`.
 
+The Python blocks in the `unicorn` part of `skills/binary-patch/SKILL.md` run as tests, exactly as they
+are written, and are skipped without `unicorn`.
+
 The CI runner fails on skipped tests. Two Inno Setup tests need permission to create symbolic
 links, which on Windows requires Developer Mode or the appropriate privilege.
 
