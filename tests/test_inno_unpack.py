@@ -210,7 +210,7 @@ class FileSpec:
 def build(version="7.1.1", files=(), method="lzma", solid=True, run=(), uninstall_run=(), registry=(), ini=(),
           delete=(), icons=(), code=b"", encryption=0, encrypted_chunk=False, embedded=True, bad_digest=False,
           uncompressed_blocks=False, unstored_chunk=False, claimed_size=None, password=None, modified=False,
-          engine=b"", code64=False, wizard_images=(), versions=b""):
+          engine=b"", code64=False, wizard_images=(), versions=b"", messages=0):
     layout = MODIFIED_LAYOUTS[version] if modified else LAYOUTS[version]
     numbers = tuple(int(part) for part in version.split("."))
     wide_blocks = numbers >= (6, 7)
@@ -275,7 +275,7 @@ def build(version="7.1.1", files=(), method="lzma", solid=True, run=(), uninstal
         area += b"zlb\x1a" + chunks[0][1]
 
     has_issig = layout.file_ansi > 0
-    counts = [1, 0, 0, 0, 0, 0, 0] + ([0] if has_issig else [])
+    counts = [1, messages, 0, 0, 0, 0, 0] + ([0] if has_issig else [])
     counts += [len(files), len(stored), len(icons), len(ini), len(registry), len(delete), 0, len(run), len(uninstall_run)]
     header_fixed = bytearray(layout.header_fixed)
     struct.pack_into(f"<{len(counts)}i", header_fixed, 0, *counts)
@@ -293,6 +293,7 @@ def build(version="7.1.1", files=(), method="lzma", solid=True, run=(), uninstal
     setup0 = entry(["Demo App", "Demo App 1.0", "demo-id", "", "Example Publisher", "", "", "", "", "1.0"],
                    layout.header_strings, header_fixed, ansi=(b"", b"", b"", code))
     setup0 += entry(["english"], layout.language_strings, bytes(layout.language_fixed), ansi=(b"", b"", b"", b""))
+    setup0 += b"".join(entry(["name", "text"], 2, bytes(4)) for _ in range(messages))
     for item in files:
         fixed = bytearray(layout.file_fixed)
         offset = 33 * layout.file_ansi
@@ -361,8 +362,9 @@ def build(version="7.1.1", files=(), method="lzma", solid=True, run=(), uninstal
     return stub + table(size, offset0, offset1 if embedded else 0, checksum, location) + data + bytes(area) + stored_engine
 
 
-def ifps(types, externals, code, global_types=(), additional=()):
-    """A compiled script with an exported MAIN and optional additional procedures."""
+def ifps(types, externals, code, global_types=(), additional=(), shared=False):
+    """A compiled script with an exported MAIN and optional additional procedures. shared points them all to the body
+    of MAIN."""
     bodies = [(b"MAIN", code), *additional]
 
     def procs(offset):
@@ -371,9 +373,9 @@ def ifps(types, externals, code, global_types=(), additional=()):
             raw = name.encode()
             out += bytes([3, len(raw)]) + raw + struct.pack("<I", len(declaration)) + declaration
         for name, body in bodies:
-            out += bytes([2]) + struct.pack("<II", offset, len(body))
+            out += bytes([2]) + struct.pack("<II", offset, len(code if shared else body))
             out += blob(name) + blob(b"\0")
-            offset += len(body)
+            offset += 0 if shared else len(body)
         return bytes(out)
 
     def assemble(offset):
@@ -381,7 +383,7 @@ def ifps(types, externals, code, global_types=(), additional=()):
         variables = b"".join(struct.pack("<IB", kind, 0) for kind in global_types)
         return head + b"".join(types) + procs(offset) + variables
 
-    return assemble(len(assemble(0))) + b"".join(body for _, body in bodies)
+    return assemble(len(assemble(0))) + (code if shared else b"".join(body for _, body in bodies))
 
 
 def script_type(kind, name=None):
@@ -1508,6 +1510,111 @@ class Malformed(ToolCase):
         code, out, err = self.run_tool("disasm", self.write(build(code=bytes(script))))
         self.assertEqual(code, 0, err)
         self.assertIn("main is absent", out)
+
+
+class HostileSizes(ToolCase):
+    """A hostile installer can't make the tool use memory and time without bound. The tests lower the limits instead of
+    building files that reach them."""
+
+    def assert_refused(self, message, call, *args):
+        with contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(inno.InnoError, message):
+            call(*args)
+
+    def test_more_entries_than_an_installer_has_are_refused(self):
+        data = build(files=[FileSpec(f"{{app}}\\{number}.txt", b"text") for number in range(3)])
+        for limit in ("MAX_ENTRIES", "MAX_CHECKED_ENTRIES"):
+            with self.subTest(limit=limit), patch.object(inno, limit, 2, create=True):
+                self.assert_refused("entries are more than an installer has", inno.Installer, data)
+
+    def test_the_tables_that_no_command_prints_are_checked_and_not_kept(self):
+        data = build(messages=5)
+        with patch.object(inno, "Entry", side_effect=inno.Entry) as made, \
+                patch.object(inno, "MAX_ENTRIES", 2, create=True):
+            installer = inno.Installer(data)
+        self.assertEqual(made.call_count, 2)  # the header and the language
+        self.assertEqual(installer.counts["messages"], 5)
+
+    def test_files_that_overlap_in_a_chunk_are_refused_past_a_limit(self):
+        args = SimpleNamespace(dir=os.path.join(self.folder.name, "out"), only=None)
+        for repeated in (0, 1):
+            with self.subTest(repeated=repeated):
+                installer = inno.Installer(build(files=[FileSpec(f"{{app}}\\{number}.txt", b"text") for number in range(3)]))
+                installer.locations[2] = installer.locations[repeated]._replace(index=2)
+                with patch.object(inno, "MAX_REOPENED", 0, create=True):
+                    self.assert_refused("too many files overlap in one chunk", inno.command_extract, installer, args)
+
+    def test_files_that_disagree_on_their_chunk_are_refused(self):
+        args = SimpleNamespace(dir=os.path.join(self.folder.name, "out"), only=None)
+        for change in ({"first_slice": 1}, {"last_slice": 1}, {"compressed_size": 1}, {"compressed": False}):
+            with self.subTest(change):
+                installer = inno.Installer(build(files=[FileSpec(f"{{app}}\\{number}.txt", b"text") for number in range(3)]))
+                installer.locations[1] = installer.locations[1]._replace(**change)
+                self.assert_refused("don't agree on how it is stored", inno.command_extract, installer, args)
+
+    def test_many_table_ids_dont_make_the_search_read_the_file_again(self):
+        path = self.write(LDR_ID * 5000)
+        read = []
+        get = inno.FileView.__getitem__
+
+        def counted(view, part):
+            piece = get(view, part)
+            read.append(len(piece))
+            return piece
+
+        with open(path, "rb") as source, patch.object(inno.FileView, "__getitem__", counted):
+            self.assertEqual(list(inno.search_tables(inno.FileView(source))), [])
+        # The file once and the 64 bytes of a table at each ID.
+        self.assertLessEqual(sum(read), (len(LDR_ID) + 64) * 5000)
+
+    def test_a_table_that_crosses_two_windows_is_found_once(self):
+        for before in (1, len(LDR_ID) - 1, len(LDR_ID), 0):
+            with self.subTest(before=before):
+                position = (1 << 20) - before
+                data = bytes(position) + table(2, 0, 0) + bytes(1 << 20)
+                self.assertEqual([found for found, _ in inno.search_tables(data)], [position])
+
+    def test_procedures_that_share_one_body_stop_the_listing(self):
+        script = ifps([], [], b"\x09" * 1000, additional=[(f"P{number}".encode(), b"") for number in range(9)],
+                      shared=True)
+        code, out, err = self.run_tool("disasm", self.write(build(code=script)))
+        self.assertEqual(code, 2, err)
+        self.assertIn("the procedures overlap, the listing stops here", err)
+        self.assertLess(out.count("[Procedure "), 10)
+
+    def test_a_script_larger_than_the_limit_is_refused(self):
+        installer = SimpleNamespace(code=ifps([], [], b"\x09"), code_is_64bit=False)
+        args = SimpleNamespace(dump=None, proc=None)
+        with patch.object(inno, "MAX_SCRIPT", 16, create=True):
+            for command in (inno.command_code, inno.command_disasm):
+                with self.subTest(command=command.__name__):
+                    self.assert_refused("is larger than any this tool reads", command, installer, args)
+
+    def test_a_file_that_shrinks_while_it_is_read_ends_with_status_2(self):
+        path = self.write(build(files=[FileSpec("{app}\\data.bin", random.Random(1).randbytes(1 << 20))]))
+        out = os.path.join(self.folder.name, "out")
+        # The file loses its end at the first read of a file, in a process of its own, since a tool that maps the
+        # file dies of SIGBUS there.
+        script = """if True:
+            import importlib.machinery, importlib.util, os, sys
+            loader = importlib.machinery.SourceFileLoader("inno_unpack", sys.argv[1])
+            inno = importlib.util.module_from_spec(importlib.util.spec_from_loader("inno_unpack", loader))
+            loader.exec_module(inno)
+            path, out, read = sys.argv[2], sys.argv[3], inno.ChunkStream.read
+
+            def shrink(stream, size):
+                os.truncate(path, 100)
+                return read(stream, size)
+
+            inno.ChunkStream.read = shrink
+            sys.argv = ["inno-unpack", "extract", path, out]
+            sys.exit(inno.main())
+        """
+        done = subprocess.run([sys.executable, "-c", script, TOOL, path, out], capture_output=True, text=True,
+                              timeout=120)
+        self.assertEqual(done.returncode, 2, done.stderr)
+        # The builder writes no PE headers, which is warned about before the read.
+        self.assertEqual(done.stderr.splitlines()[1:], ["inno-unpack: the file shrank while it was being read"])
+        self.assertEqual([name for _, _, names in os.walk(out) for name in names], [])
 
 
 class Engine(ToolCase):

@@ -49,7 +49,6 @@ import bz2
 import fnmatch
 import hashlib
 import lzma
-import mmap
 import os
 import re
 import shutil
@@ -83,6 +82,14 @@ FILTER_BLOCK = 0x10000  # has to match the buffer Setup decompresses with
 # limit would break them, and one over MAX_DICTIONARY fails with a data error.
 MAX_BLOCK = 1 << 28
 MAX_DICTIONARY = 1 << 31
+# Entries become objects of some hundred bytes each, so the tables that are kept have a limit. Checking the others
+# takes time as well, so all of them together have one too.
+MAX_ENTRIES = 1 << 20
+MAX_CHECKED_ENTRIES = 1 << 24
+# Bytes a chunk may decompress again because its files overlap, which no compiler makes them do.
+MAX_REOPENED = 1 << 32
+# Every type and procedure of a compiled script becomes a record, so the script has a limit of its own.
+MAX_SCRIPT = 1 << 24
 COMPRESSION = ("stored", "zip", "bzip2", "lzma", "lzma2")
 ENCRYPTION = ("none", "files", "full")
 # HKA is HKEY_AUTO, which Setup turns into HKLM or HKCU depending on the install mode.
@@ -156,11 +163,31 @@ class InnoError(Exception):
     pass
 
 
+class FileView:
+    """The installer read by position. A mapping would kill the process if the file shrank meanwhile."""
+
+    def __init__(self, source):
+        self.source = source
+        self.size = os.fstat(source.fileno()).st_size
+
+    def __len__(self):
+        return self.size
+
+    def __getitem__(self, part):
+        start, stop, _ = part.indices(self.size)
+        self.source.seek(start)
+        piece = self.source.read(max(stop - start, 0))
+        if len(piece) < stop - start:
+            raise InnoError("the file shrank while it was being read")
+        return piece
+
+
 class Reader:
     def __init__(self, data, pos=0, end=None):
         self.data = data
         self.pos = pos
         self.end = len(data) if end is None else end
+        self.kept = 0  # entries that read_entries kept
 
     def take(self, n):
         if n < 0 or self.pos + n > self.end:
@@ -193,12 +220,19 @@ Location = namedtuple("Location", "index first_slice last_slice start_offset chu
                                   "digest hash_name call_filter encrypted compressed")
 
 
-def read_entries(reader, count, strings, ansi, fixed):
+def read_entries(reader, count, strings, ansi, fixed, keep=True):
+    """Read count entries. keep=False only checks them, for a table that no command prints."""
+    if keep:
+        reader.kept += count
+        if reader.kept > MAX_ENTRIES:
+            raise InnoError(f"{reader.kept} entries are more than an installer has")
     entries = []
     for _ in range(count):
         texts = [reader.text() for _ in range(strings)]
         blobs = [reader.blob() for _ in range(ansi)]
-        entries.append(Entry(texts, blobs, reader.take(fixed)))
+        data = reader.take(fixed)
+        if keep:
+            entries.append(Entry(texts, blobs, data))
     return entries
 
 
@@ -477,12 +511,14 @@ def table_at(view, pos):
 
 def search_tables(view):
     """Every table that carries the ID, as its position and what table_at gives. The ID is also a constant in old loaders."""
-    pos = view.find(LDR_ID)
-    while pos >= 0:
-        found = table_at(view, pos)
-        if found:
-            yield pos, found[0]
-        pos = view.find(LDR_ID, pos + 1)
+    for base in range(0, len(view), 1 << 20):
+        window = view[base:base + (1 << 20) + len(LDR_ID) - 1]  # an ID may cross into the next window
+        hit = window.find(LDR_ID)
+        while hit >= 0:
+            found = table_at(view, base + hit)
+            if found:
+                yield base + hit, found[0]
+            hit = window.find(LDR_ID, hit + 1)
 
 
 def find_table(view):
@@ -611,6 +647,7 @@ class Installer:
         layout = self.layout
         reader = Reader(self.setup0)
         self.header = read_entries(reader, 1, layout.header_strings, HEADER_ANSI, layout.header_fixed)[0]
+        reader.kept = 0  # the header isn't an entry
         has_issig = layout.file_ansi > 0
         counts = struct.unpack_from(f"<{17 if has_issig else 16}i", self.header.fixed)
         if self.version in CODE_VERSION_LAYOUTS and not self.modified:
@@ -629,20 +666,23 @@ class Installer:
         self.counts = dict(zip(names, counts))
         if any(count < 0 or count > len(self.setup0) for count in self.counts.values()):
             raise InnoError("entry counts make no sense, the layout doesn't fit this file")
+        checked = sum(self.counts.values())
+        if checked > MAX_CHECKED_ENTRIES:
+            raise InnoError(f"{checked} entries are more than an installer has")
         method = self.header.fixed[layout.compress_offset]
         methods = MODIFIED_COMPRESSION if self.modified else COMPRESSION
         if method >= len(methods):
             raise InnoError("unknown compression method, the layout doesn't fit this file")
         self.compression = methods[method]
         self.languages = read_entries(reader, self.counts["languages"], layout.language_strings, 4, layout.language_fixed)
-        read_entries(reader, self.counts["messages"], 2, 0, 4)
-        read_entries(reader, self.counts["permissions"], 0, 1, 0)
-        read_entries(reader, self.counts["types"], 4, 0, 30)
-        read_entries(reader, self.counts["components"], 5, 0, layout.component_fixed)
-        read_entries(reader, self.counts["tasks"], 6, 0, layout.task_fixed)
-        read_entries(reader, self.counts["dirs"], 7, 0, 27)
+        read_entries(reader, self.counts["messages"], 2, 0, 4, keep=False)
+        read_entries(reader, self.counts["permissions"], 0, 1, 0, keep=False)
+        read_entries(reader, self.counts["types"], 4, 0, 30, keep=False)
+        read_entries(reader, self.counts["components"], 5, 0, layout.component_fixed, keep=False)
+        read_entries(reader, self.counts["tasks"], 6, 0, layout.task_fixed, keep=False)
+        read_entries(reader, self.counts["dirs"], 7, 0, 27, keep=False)
         if has_issig:
-            read_entries(reader, self.counts["issig"], 3, 0, 0)
+            read_entries(reader, self.counts["issig"], 3, 0, 0, keep=False)
         self.files = read_entries(reader, self.counts["files"], layout.file_strings, layout.file_ansi, layout.file_fixed)
         self.icons = read_entries(reader, self.counts["icons"], 13, 0, layout.icon_fixed)
         self.ini = read_entries(reader, self.counts["ini"], 10, 0, 21)
@@ -675,6 +715,8 @@ class Installer:
         if len(self.location_data) != count * size:
             raise InnoError(f"{len(self.location_data)} bytes of file locations for {count} entries of {size}, "
                             "the layout doesn't fit this file")
+        if count > MAX_ENTRIES:
+            raise InnoError(f"{count} entries are more than an installer has")
         wide_start = size == 89
         old_flags = size in (71, 74, 75, 87)
         digest_size, hash_name = {71: (16, "xxh128"), 74: (20, "sha1"), 75: (20, "sha1")}.get(size, (32, "sha256"))
@@ -930,6 +972,11 @@ def hooks(installer, entry, before, after, versions=0):
             ("minversion", shown[0]), ("onlybelowversion", shown[1])]
 
 
+def check_script_size(code):
+    if len(code) > MAX_SCRIPT:
+        raise InnoError(f"a compiled script of {len(code)} bytes is larger than any this tool reads")
+
+
 def command_info(installer, args):
     header = installer.header.strings
     locations = installer.locations
@@ -1079,6 +1126,7 @@ def command_code(installer, args):
     if code[:4] != b"IFPS":
         print("not a compiled script, nothing to scan")
         return
+    check_script_size(code)
     interfaces = []
     if b"intf:." in code:
         try:
@@ -1151,6 +1199,7 @@ class Script:
     def __init__(self, code, is_64bit=False):
         self.reader = reader = Reader(code)
         self.is_64bit = is_64bit
+        check_script_size(code)
         if reader.take(4) != IFPS_ID:
             raise InnoError("not a compiled script")
         self.build = reader.u32()
@@ -1426,11 +1475,18 @@ def command_disasm(installer, args):
                                 for index, (kind, name) in enumerate(script.variables)])
     found = False
     incomplete = False
+    budget = 4 * len(code)  # the compiler gives each procedure its own bytes, so more than this means they overlap
     for index, proc in enumerate(script.procs):
         events = script.events(index)
         if proc[0] or (args.proc and args.proc.lower() not in {proc[1].lower()} | {e.lower() for e in events}):
             continue
         found = True
+        offset, size = proc[3], proc[4]
+        if size <= budget:
+            budget -= size
+        elif offset >= script.code_start and offset + size <= len(code):
+            # A body outside the bytecode isn't read, and is reported as such below.
+            raise InnoError("the procedures overlap, the listing stops here")
         print(f"[Procedure {index}]\t{script.proc_name(index)}"
               + "".join(f"\tevent {escape(event)}" for event in events))
         try:
@@ -1505,11 +1561,15 @@ def command_extract(installer, args):
     chunks = {}
     for index in wanted:
         location = installer.locations[index]
-        chunks.setdefault((location.first_slice, location.start_offset), []).append(location)
+        chunks.setdefault(location.start_offset, []).append(location)
     written_paths = set()
     skipped = failed = unverified = 0
     for key in sorted(chunks):
         members = sorted(chunks[key], key=lambda location: location.chunk_suboffset)
+        if len({(each.first_slice, each.last_slice, each.compressed_size, each.encrypted, each.compressed)
+                for each in members}) > 1:
+            # Setup would go by the first file it installs. The compiler writes the same in all of them.
+            raise InnoError(f"the files of the chunk at {key:#x} don't agree on how it is stored")
         encrypted = members[0].encrypted
         if encrypted and installer.key is None:
             skipped += len(members)
@@ -1517,16 +1577,19 @@ def command_extract(installer, args):
                 print(f"encrypted, skipped\t{escape(wanted[location.index][0])}", file=sys.stderr)
             continue
         total = max(location.chunk_suboffset + location.size for location in members)
-        base = members[0]._replace(start_offset=installer.offset1 + key[1])
+        base = members[0]._replace(start_offset=installer.offset1 + key)
 
         def open_stream():
-            decrypt = installer.chunk_cipher(*key) if encrypted else None
+            decrypt = installer.chunk_cipher(members[0].first_slice, key) if encrypted else None
             return ChunkStream(installer.view, base, installer.compression, total, decrypt)
 
         stream = open_stream()
-        position = 0
+        position = reopened = 0
         for location in members:
             if location.chunk_suboffset < position:
+                reopened += position
+                if reopened > MAX_REOPENED:
+                    raise InnoError("too many files overlap in one chunk")
                 stream = open_stream()
                 position = 0
             while position < location.chunk_suboffset:
@@ -1578,8 +1641,7 @@ def main():
         with open(args.file, "rb") as source:
             if os.fstat(source.fileno()).st_size == 0:
                 raise InnoError("empty file")
-            with mmap.mmap(source.fileno(), 0, access=mmap.ACCESS_READ) as view:
-                return args.handler(Installer(view, args.password), args) or 0
+            return args.handler(Installer(FileView(source), args.password), args) or 0
     except MemoryError:
         print("inno-unpack: not enough memory for this installer", file=sys.stderr)
         return 2
