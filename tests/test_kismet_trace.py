@@ -181,10 +181,63 @@ class KismetTraceTest(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("'On' matches 2 events", err)
 
-    def test_function_without_bytecode_is_skipped(self):
-        # CUE4Parse leaves ScriptBytecode out of functions with no code, such as delegate signatures.
-        path = self.write("signature.json", EXPORTS + [{"Type": "Function", "Name": "OnDoorOpened__DelegateSignature"}])
-        self.assertEqual(self.ok("events", path), "       0 OnOpen\n      55 OnClose\n")
+    def test_input_that_is_wrong_ends_with_a_message(self):
+        statement = at(0, {"Token": "EX_Let", "Variable": var("Count"), "Expression": 5})
+        missing = [{"Type": "Function", "Name": "F", "ScriptBytecode": [at(0, {"Token": "EX_Jump"})]}]
+        # json.dump can't write this depth either, so the text is built here.
+        deep = os.path.join(self.tmp.name, "deep.json")
+        with open(deep, "w", encoding="utf-8") as fh:
+            fh.write('[{"Type": "Function", "Name": "F", "ScriptBytecode": '
+                     + '[{"Token": "EX_Return", "Expression": ' * 100000 + "1" + "}]" * 100000 + "}]")
+        cases = [("is not a regular expression", ["list", self.path, "--hide", "("]),
+                 ("not in the form CUE4Parse writes", ["list", self.write("wrong.json", missing)]),
+                 ("nested too deep to read", ["list", deep])]
+        for message, args in cases:
+            with self.subTest(message):
+                code, _, err = run(*args)
+                self.assertIn(code, (1, 2), err)
+                self.assertNotIn("Traceback", err)
+                self.assertIn(message, err)
+
+    def test_native_function_is_skipped(self):
+        native = {"Type": "Function", "Name": "Native", "FunctionFlags": "FUNC_Final | FUNC_Native | FUNC_Public"}
+        path = self.write("native.json", EXPORTS + [native])
+        self.assertEqual(run("list", path), run("list", self.path))
+        self.assertEqual(run("events", path), (0, "       0 OnOpen\n      55 OnClose\n", ""))
+
+    def test_function_that_was_not_read_to_the_end(self):
+        # CUE4Parse writes the statements it read before it failed, or no bytecode when it read none.
+        cut = "(CUE4Parse didn't read the function past here)"
+        uber, *others = copy.deepcopy(EXPORTS)
+        del uber["ScriptBytecode"][4:]
+        empty = {"Type": "Function", "Name": "Empty\x1b", "FunctionFlags": "FUNC_Public | FUNC_BlueprintEvent"}
+        path = self.write("cut.json", [uber, *others, empty])
+        for command in ("list", "events", "follow"):
+            code, out, err = run(command, path, *["OnOpen"] * (command == "follow"))
+            self.assertEqual(code, 0, err)
+            self.assertIn("CUE4Parse didn't read 2 of 5 functions to the end", err)
+            self.assertIn("the others can be wrong too (check EGAME)", err)
+            self.assertIn(f": {UBER}, Empty\\x1b\n", err)
+        listed = self.ok("list", path)
+        self.assertEqual(listed.count(cut), 2)
+        self.assertIn(f"  [25] PrintString(self, 'locked')\n  {cut}\n", listed)
+        self.assertIn(f"=== Empty\\x1b\n  {cut}\n", listed)
+        self.assertIn(f"   [25] PrintString(self, 'locked')\n   {cut}\n", self.ok("follow", path, "OnOpen"))
+
+    def test_events_says_when_a_stub_may_be_missing(self):
+        # A stub that wasn't read has no offset to list, so the list itself has to say it is partial.
+        note = "(CUE4Parse didn't read every function, so events can be missing from this list)\n"
+        stubs = copy.deepcopy(EXPORTS)
+        next(f for f in stubs if f["Name"] == "OnClose").pop("ScriptBytecode")
+        code, out, err = run("events", self.write("stub.json", stubs))
+        self.assertEqual((code, out), (0, "       0 OnOpen\n" + note), err)
+        uber = copy.deepcopy(EXPORTS)
+        del uber[0]["ScriptBytecode"][4:]
+        self.assertNotIn(note, self.ok("events", self.write("uber.json", uber)))
+
+    def test_only_the_first_functions_that_were_not_read_are_named(self):
+        path = self.write("many.json", EXPORTS + [{"Type": "Function", "Name": f"F{i}"} for i in range(8)])
+        self.assertIn(": F0, F1, F2, F3, F4 and 3 more\n", run("events", path)[2])
 
     def test_jump_to_an_offset_that_is_not_a_statement(self):
         for target, shown in ((71, "71"), ("\x1b[2J", "'\\x1b[2J'"), ([1], "[1]")):
@@ -367,6 +420,7 @@ class KismetTraceTest(unittest.TestCase):
         code, _, err = run("list", path)
         self.assertEqual(code, 1)
         self.assertIn("ReadScriptData", err)
+        self.assertIn("EGAME", err)
 
 
 if __name__ == "__main__":

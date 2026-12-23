@@ -21,7 +21,11 @@ different reader.
 OpenHSP 3.6 can emit a different AX layout on Linux x86-64, outside this reader's support.
 
 start.ax can be scrambled with a key of two bytes, which is recovered from the HSP3
-magic that every script starts with.
+magic that every script starts with. When two keys decode it, the one that the runtime makes from
+its options is used, and without these options the script is refused.
+
+The runtime opens the archive that its options point to. That is checked for the
+official runtimes. One with changed code or data can still open something else.
 
 Everything in the file is treated as untrusted. Strings are escaped before printing
 and names can't leave DIR.
@@ -31,13 +35,15 @@ import os
 import re
 import struct
 import sys
-from bisect import bisect_right
+from array import array
+from bisect import bisect_left, bisect_right
 from collections import namedtuple
 from pathlib import Path
 from uuid import UUID
 
 ARCHIVE_ID = b"DPMX"
 SCRIPT_ID = b"HSP3"
+START_SCRIPT = b"start.ax\0"
 ENTRY_SIZE = 32
 HEADER_SIZE, PLUGIN_HEADER_SIZE, EXTENDED_HEADER_SIZE = 80, 96, 112
 TOTAL_SIZE = 12
@@ -71,6 +77,8 @@ PLUGIN_LOADED = 0
 ENCRYPTED_SUFFIX = ".encrypted"
 # The FPACK header of HSP 3.7 (HFPHED in filepack.h), the ID, the file count and the tables.
 PACK2_ID = b"DPM2"
+PACK2_HEADER = 32
+PACK2_REFUSED = "this is a DPM2 archive, the format of HSP 3.7, which this doesn't read"
 WINDOWS_DEVICES = {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"} | {
     f"{device}{suffix}" for device in ("COM", "LPT") for suffix in "0123456789¹²³"}
 
@@ -83,7 +91,7 @@ class InstructionProblem(HspError):
     """An operand problem confined to one instruction, which the listing marks and continues past."""
 
 
-Entry = namedtuple("Entry", "name encrypted offset size")
+Entry = namedtuple("Entry", "name encrypted offset size cipher")
 Function = namedtuple("Function", "library subid param_start param_count name stack_size target flags")
 # Token values follow OpenHSP hsp3struct.h and hspvar_core.h. The notices are in hsp-opcodes.tsv.
 MARK, VAR, STRING, DNUM, INUM, STRUCT, XLABEL, LABEL = range(8)
@@ -129,6 +137,28 @@ COM_FINFO_OFFSET = 0x1000
 STRUCT_TAG = -5
 THISMOD = 0xffffffff
 HSP_VERSIONS = ("3.51", "3.6", "3.7")
+# The options of the runtime (optmes in hsp3win.cpp and hsp3cl.cpp), which the tool that packs a program fills in. A
+# runtime with one of these letters still in place opens a file beside it. The offset of the archive, less 0x10000,
+# follows in decimal, then the window size, the checksum and the key, each in its own place. No official runtime reads
+# fewer than four of them.
+OPTIONS_SIZE = 36
+UNPACKED_OPTIONS = b"HSPHED~~"
+OPTIONS_FIELDS = (*range(8), 9, 17, 20, 23, 26, 29, 32)
+OPTIONS_READ_BY_ALL = {0, 9, 29, 32}
+SECTION_CODE, SECTION_WRITABLE = 0x20000000, 0x80000000
+CODE_LIMIT = 4 << 20
+# What starts also depends on two texts in the data of the runtime. The letters that it compares with the options are less
+# 48 each, and its code names them near the first use of the options. The letters of the name of the script are less 40
+# each. The code names it right before it checks their sum, which other names have too.
+OPTIONS_LETTERS = bytes(letter - 48 for letter in UNPACKED_OPTIONS)
+OPTIONS_LETTERS_REACH = 64
+SCRIPT_NAME = bytes(letter - 40 for letter in b"START.AX")
+SCRIPT_NAME_SUM = 0x6cced385
+SCRIPT_NAME_REACH = 512
+# Archives whose script is looked at. Any more of them count as they are.
+CHECKED_SCRIPTS = 4096
+SECTION_LIMIT = 96
+LISTED_ARCHIVES = 16
 Token = namedtuple("Token", "offset header kind value skip")
 
 
@@ -137,39 +167,282 @@ def escape(text):
     return "".join(char if char == "\\" or char.isprintable() else f"\\u{ord(char):04x}" for char in text)
 
 
-def read_archive(data):
-    """Return the entries of the DPMX archive and where their data starts.
+def startable_archives(data):
+    """Yield the offset and the ID of each archive that the runtime could start.
 
-    The first word after the ID is the size of the table, which tells a real archive
-    from the same four bytes elsewhere in the runtime.
+    The runtime doesn't look for the archive. It opens the offset that its options hold and takes start.ax from the
+    table there (dpmread.cpp up to HSP 3.6, filepack.cpp in 3.7). A file can write those options in a way this
+    wouldn't find, so each place with an ID and that name in its table counts, whatever else its header says. The code
+    of the runtime has the ID too, with bytes after it that can pass for a table as long as the file, so the entry of a
+    DPMX also has to lead to a script, plain or scrambled.
     """
-    pos = data.find(ARCHIVE_ID)
-    while pos >= 0:
+    checked = 0
+    names = [match.start() for match in re.finditer(re.escape(START_SCRIPT), data)]
+    columns = {}
+    for name in names:
+        columns.setdefault(name % ENTRY_SIZE, []).append(name)
+    for match in re.finditer(ARCHIVE_ID + b"|" + PACK2_ID, data):
+        pos, magic = match.start(), match[0]
+        if pos + 16 > len(data):
+            break
+        _, count, table_end = struct.unpack_from("<III", data, pos + 4)
+        if magic == ARCHIVE_ID:
+            first, end, column = pos + 16, pos + 16 + count * ENTRY_SIZE, columns.get((pos + 16) % ENTRY_SIZE, [])
+        else:
+            first, end, column = pos + PACK2_HEADER, pos + table_end, names
+        found = bisect_left(column, first)
+        if found == len(column) or column[found] >= end:
+            continue
+        if magic == ARCHIVE_ID:
+            checked += 1
+            if checked <= CHECKED_SCRIPTS and not leads_to_script(data, pos, column[found]):
+                continue
+        yield pos, magic
+
+
+def leads_to_script(data, pos, entry):
+    """Whether some key turns the first bytes that the entry of an archive points to into the ID of a script."""
+    if entry + ENTRY_SIZE > len(data):
+        return False
+    # The runtime adds them in 32 bits.
+    start = pos + sum(struct.unpack_from("<I", data, at)[0] for at in (pos + 4, entry + 24)) & 0xFFFFFFFF
+    stored = data[start:start + len(SCRIPT_ID)]
+    return stored == SCRIPT_ID or any(script_tables(stored))
+
+
+def read_archive(data, chosen=None):
+    """Return the entries of the DPMX archive that the runtime opens, or of the chosen one, and where their data starts."""
+    if chosen is not None and data[chosen:chosen + len(ARCHIVE_ID)] != ARCHIVE_ID:
+        raise HspError(f"there is no DPMX archive at {chosen:#x}")
+    archives = list(startable_archives(data)) if chosen is None else [(chosen, ARCHIVE_ID)]
+    if len(archives) > 1:
+        more = f" and {len(archives) - LISTED_ARCHIVES} more" if len(archives) > LISTED_ARCHIVES else ""
+        raise HspError("the runtime opens one archive and this file has more than one with start.ax, so the others may be "
+                       "decoys or belong to another program inside this one. Look at each of them with --archive=OFFSET, at "
+                       + ", ".join(f"{pos:#x}" for pos, _ in archives[:LISTED_ARCHIVES]) + more)
+    if archives and archives[0][1] == PACK2_ID:
+        raise HspError(PACK2_REFUSED)
+    options = None
+    if archives and data[:2] == b"MZ":
+        block = runtime_options(data)
+        options = data[block:block + OPTIONS_SIZE] if block is not None else None
+    if archives and chosen is None and data[:2] == b"MZ":
+        if options is None:
+            raise HspError("the runtime was compressed or changed, or isn't an official one, so the archive at "
+                           f"{archives[0][0]:#x} may not be what it starts. Look at it with --archive=OFFSET")
+        if opened_offset(options) != archives[0][0]:
+            raise HspError(f"the options of the runtime don't point to the archive at {archives[0][0]:#x}, so it may start "
+                           "another file, such as a start.ax or a data.dpm beside it")
+        if not adds_up(data, archives[0][0], options):
+            raise HspError(f"the archive at {archives[0][0]:#x} doesn't add up to the checksum in the options of the "
+                           "runtime, so the program stops before its script. Look at it with --archive=OFFSET")
+    if not archives:
+        # Without start.ax nothing here runs, but the files can still be listed.
+        archives = [(pos, ARCHIVE_ID) for pos in plain_archives(data)][:1]
+    if not archives:
+        raise HspError(PACK2_REFUSED if has_pack2(data) else "no DPMX archive found, this isn't an HSP executable")
+    pos = archives[0][0]
+    data_offset, count, names = struct.unpack_from("<III", data, pos + 4)
+    if pos + 16 + count * ENTRY_SIZE > len(data):
+        raise HspError("the table of the archive runs past the end of the file")
+    key = None
+    if options and opened_offset(options) == pos:
+        key, = struct.unpack_from("<I", options, 32)
+    # What follows the header, the table and the long names counts for the key, wherever the header says that the data is.
+    data_size = len(data) - pos - 16 - names - count * ENTRY_SIZE
+    entries = []
+    for index in range(count):
+        raw = data[pos + 16 + index * ENTRY_SIZE:pos + 16 + (index + 1) * ENTRY_SIZE]
+        name = raw[:16].split(b"\0")[0].decode("latin1")
+        encrypted, offset, size = struct.unpack_from("<III", raw, 20)
+        if pos + data_offset + offset + size > len(data):
+            raise HspError(f"{escape(name)} runs past the end of the file")
+        cipher = None if key is None else (key, data_size, encrypted)
+        entries.append(Entry(name, bool(encrypted), pos + data_offset + offset, size, cipher))
+    return entries
+
+
+def plain_archives(data):
+    """Offset of each DPMX whose first word is the size of its table, which tells it from the same bytes elsewhere."""
+    for match in re.finditer(ARCHIVE_ID, data):
+        pos = match.start()
         table_size, count = struct.unpack_from("<II", data, pos + 4) if pos + 12 <= len(data) else (0, 0)
         if count and table_size == 16 + count * ENTRY_SIZE and pos + table_size <= len(data):
-            start = pos + table_size
-            entries = []
-            for index in range(count):
-                raw = data[pos + 16 + index * ENTRY_SIZE:pos + 16 + (index + 1) * ENTRY_SIZE]
-                name = raw[:16].split(b"\0")[0].decode("latin1")
-                encrypted, offset, size = struct.unpack_from("<III", raw, 20)
-                if start + offset + size > len(data):
-                    raise HspError(f"{escape(name)} runs past the end of the file")
-                entries.append(Entry(name, bool(encrypted), start + offset, size))
-            return entries
-        pos = data.find(ARCHIVE_ID, pos + 1)
-    pos = data.find(PACK2_ID)
-    while pos >= 0:
+            yield pos
+
+
+def runtime_options(data):
+    """Offset of the options that the code of the runtime reads, or None when the code doesn't settle it or when the data
+    beside them makes it start something else.
+
+    The options sit at a fixed address, so the code names the address of each field. What the bytes there look like
+    proves nothing, since whoever edits the file can leave a normal block somewhere else.
+    """
+    try:
+        header, = struct.unpack_from("<I", data, 60)
+        if data[header:header + 4] != b"PE\0\0":
+            return None
+        count, optional_size, magic = (struct.unpack_from("<H", data, header + at)[0] for at in (6, 20, 24))
+        entry, = struct.unpack_from("<I", data, header + 40)
+        image_base, alignment = struct.unpack_from("<II", data, header + 52)
+        table = header + 24 + optional_size
+        sections = [struct.unpack_from("<IIII12xI", data, table + 40 * index + 8) for index in range(count)]
+    except struct.error:
+        return None
+    # Below a page the loader maps the file as it is, which no official runtime uses.
+    if magic not in (0x10b, 0x20b) or alignment < 0x1000 or count > SECTION_LIMIT:
+        return None
+    code, writable, loaded, mapped = None, [], [], 0
+    for virtual, address, size, raw, flags in sections:
+        if address < mapped:
+            return None
+        # The loader rounds the offset of a section down to a disk sector and maps whole pages.
+        raw &= ~511
+        size = min(size, virtual + 0xfff & ~0xfff) if virtual else size
+        mapped = address + size
+        loaded.append((address, mapped, raw))
+        if flags & SECTION_CODE:
+            # An official runtime has one, where it starts. Another one could name whatever suits a decoy and never run.
+            if code or size > CODE_LIMIT or not address <= entry < address + size:
+                return None
+            code = address, data[raw:raw + size]
+        elif flags & SECTION_WRITABLE:
+            writable.append((address, mapped, raw))
+    if not code or not writable:
+        return None
+    first, last = writable[0][0], writable[-1][1]
+    base = image_base if magic == 0x10b else None
+    address, body = code
+    named = set(named_addresses(address, body, base, first, last))
+
+    def text_at(address, size):
+        text = bytearray(size)
+        for start, end, raw in loaded:
+            low, high = max(start, address), min(end, address + size)
+            if low < high:
+                part = data[raw + low - start:raw + high - start]
+                text[low - address:low - address + len(part)] = part
+        return bytes(text)
+
+    # Four bytes of code can look like an address that it doesn't use, so what tells the name is its sum.
+    at = max(0, body.find(struct.pack("<I", SCRIPT_NAME_SUM)))
+    near = max(0, at - SCRIPT_NAME_REACH)
+    texts = {text_at(name, SCRIPT_NAME_REACH).split(b"\0")[0]
+             for name in named_addresses(address + near, body[near:at], base, loaded[0][0], mapped)}
+    if {text for text in texts if script_name_sum(text) == SCRIPT_NAME_SUM} != {SCRIPT_NAME}:
+        return None
+    blocks = {}
+    ordered = sorted(named)
+    for start, end, raw in writable:
+        for address in ordered[bisect_left(ordered, start):bisect_right(ordered, end - OPTIONS_SIZE)]:
+            if all(address + field in named for field in OPTIONS_READ_BY_ALL):
+                blocks[address] = (sum(address + field in named for field in OPTIONS_FIELDS), raw + address - start)
+    if not blocks:
+        return None
+    # The addresses of the fields can also fit a block a few bytes away, with fewer of them.
+    best = max(blocks, key=lambda address: blocks[address][0])
+    if any(address != best and (fields == blocks[best][0] or abs(address - best) >= OPTIONS_SIZE)
+           for address, (fields, _) in blocks.items()):
+        return None
+    if base is not None:
+        # The letters are right before the options, unless the code has them, as in 64 bits.
+        at = body.find(struct.pack("<I", base + best))
+        letters = struct.pack("<I", base + best - len(OPTIONS_LETTERS) & 0xffffffff)
+        if (letters in body[max(0, at - OPTIONS_LETTERS_REACH):at + OPTIONS_LETTERS_REACH]
+                and text_at(best - len(OPTIONS_LETTERS), len(OPTIONS_LETTERS)) != OPTIONS_LETTERS):
+            return None
+    return blocks[best][1]
+
+
+def script_name_sum(text):
+    total = 0
+    for letter in text:
+        total = total * 17 + (letter + 40 & 0xFF) & 0xFFFFFFFF
+    return total
+
+
+def named_addresses(address, body, image_base, first, last):
+    """Yield the addresses from first to last that the code in body, loaded at address, may name. image_base is None in 64
+    bits, where they count from the end of the instruction."""
+    for shift in range(4):
+        words = array("I", body[shift:shift + (len(body) - shift) // 4 * 4])
+        if sys.byteorder == "big":
+            words.byteswap()
+        if image_base is not None:
+            low, high = image_base + first, image_base + last
+            yield from (word - image_base for word in words if low <= word < high)
+            continue
+        for index, word in enumerate(words):
+            name = (address + shift + 4 * index + 4 + word) & 0xffffffff
+            # The ModRM byte comes right before the operand.
+            if first <= name < last and shift + index and body[shift + 4 * index - 1] & 0xc7 == 5:
+                yield name
+
+
+def opened_offset(options):
+    """Offset of the archive that the runtime opens with these options, or None if it opens a file beside it or if they
+    don't hold the whole number."""
+    # The tool that packs a program leaves zeros here. Any other byte could match a letter that the loader changes.
+    if len(options) < OPTIONS_SIZE or any(options[:len(UNPACKED_OPTIONS)]):
+        return None
+    # The runtime reads on past the options when the number doesn't end in them.
+    number = re.match(rb"[ \t-\r]*([+-]?\d+)\D", options[9:])
+    return int(number[1]) + 0x10000 if number else None
+
+
+def adds_up(data, pos, options):
+    """Whether the runtime takes the archive, which it does if every byte from there to the end of the file adds up to the
+    checksum in its options (dpm_ini in dpmread.cpp and filepack.cpp)."""
+    checksum, key = struct.unpack_from("<HxI", options, 29)
+    return (sum(memoryview(data)[pos:]) + (key >> 24) // 7 * (len(data) - pos)) & 0xFFFF == checksum
+
+
+def has_pack2(data):
+    for match in re.finditer(PACK2_ID, data):
+        pos = match.start()
         count, strings, files = struct.unpack_from("<iii", data, pos + 4) if pos + 16 <= len(data) else (0, 0, 0)
         if 0 < count and 0 < strings < len(data) - pos and 0 < files < len(data) - pos:
-            raise HspError("this is a DPM2 archive, the format of HSP 3.7, which this doesn't read")
-        pos = data.find(PACK2_ID, pos + 1)
-    raise HspError("no DPMX archive found, this isn't an HSP executable")
+            return True
+    return False
 
 
-def unscramble(blob, xor_key, add_key):
+def script_tables(stored):
+    """Yield the table that undoes the scrambling of start.ax for each key that turns its first bytes into the ID.
+
+    Each byte is the difference from the last, hidden with two keys. The runtime of HSP up to 3.2 subtracts one of them
+    and then applies the other with xor, and later ones do it in the other order.
+    """
+    if len(stored) < len(SCRIPT_ID):
+        return
+    pairs = [(stored[at], (SCRIPT_ID[at] - SCRIPT_ID[at - 1]) & 0xFF) for at in range(1, len(SCRIPT_ID))]
+    for xor_key in range(256):
+        key = (stored[0] ^ xor_key) - SCRIPT_ID[0]
+        if all((value ^ xor_key) - key & 0xFF == step for value, step in pairs):
+            yield bytes((value ^ xor_key) - key & 0xFF for value in range(256))
+        key = stored[0] - (SCRIPT_ID[0] ^ xor_key)
+        if all((value - key & 0xFF) ^ xor_key == step for value, step in pairs):
+            yield bytes((value - key & 0xFF) ^ xor_key for value in range(256))
+
+
+def runtime_tables(key, data_size, flag):
+    """Yield the table that the runtime makes for a file from the key in its options, the size of all the files and the
+    flag of the entry, first as HSP up to 3.2 does and then as later ones do.
+
+    The public source leaves this out. It was read in the code of official runtimes.
+    """
+    key, flag = key.to_bytes(4, "little"), flag.to_bytes(4, "little")
+    if key == b"\xff\xff\xff\xff":
+        xor_seed, seed = 0xAA, 0x55
+    else:
+        xor_seed, seed = key[0] * key[2] // 3 ^ data_size, key[1] * key[3] // 5 ^ data_size ^ 0xAA
+    for older, xor_step, step in ((True, 0x55, 0xAA), (False, 0x5A, 0xA5)):
+        xor_key = xor_seed + (flag[0] + xor_step ^ flag[2]) & 0xFF
+        last = seed + (flag[1] + step ^ flag[3]) & 0xFF
+        yield bytes((value - last & 0xFF) ^ xor_key if older else (value ^ xor_key) - last & 0xFF for value in range(256))
+
+
+def unscramble(blob, table):
     """Undo the transform of start.ax, where each byte encodes a difference from the last."""
-    table = bytes(((value ^ xor_key) + add_key) & 0xFF for value in range(256))
     out = bytearray(len(blob))
     previous = 0
     for index, value in enumerate(blob.translate(table)):
@@ -178,20 +451,26 @@ def unscramble(blob, xor_key, add_key):
     return bytes(out)
 
 
-def decode_script(blob):
-    """Recover the key from the known start of the script and return the plain script.
+def decode_script(blob, cipher=None):
+    """Return the plain script, with the key that the runtime makes from cipher or, without a cipher that decodes it, with
+    the key that the known start of the script gives.
 
-    The magic alone leaves a few candidates, so the size in the header has to match too.
+    The ID alone leaves a few candidates, so the size in the header has to match too.
     """
     if len(blob) < HEADER_SIZE:
         raise HspError("the script is too short to hold a header")
     if blob[:4] == SCRIPT_ID:
         return blob
-    for xor_key in range(256):
-        add_key = (SCRIPT_ID[0] - (blob[0] ^ xor_key)) & 0xFF
-        start = unscramble(blob[:HEADER_SIZE], xor_key, add_key)
-        if start[:4] == SCRIPT_ID and struct.unpack_from("<I", start, TOTAL_SIZE)[0] == len(blob):
-            return unscramble(blob, xor_key, add_key)
+    for tables in (runtime_tables(*cipher) if cipher else (), script_tables(blob)):
+        scripts = set()
+        for table in set(tables):
+            header = unscramble(blob[:HEADER_SIZE], table)
+            if header.startswith(SCRIPT_ID) and struct.unpack_from("<I", header, TOTAL_SIZE)[0] == len(blob):
+                scripts.add(unscramble(blob, table))
+        if len(scripts) > 1:
+            raise HspError("start.ax decodes to more than one script, and this can't tell which of them the runtime starts")
+        if scripts:
+            return scripts.pop()
     raise HspError("start.ax doesn't decode to an HSP3 script with this transform")
 
 
@@ -856,14 +1135,14 @@ def script_entry(entries):
 
 
 def command_list(data, args):
-    for entry in read_archive(data):
+    for entry in read_archive(data, args.archive):
         print(f"{entry.size}\t{escape(entry.name)}" + ("\tencrypted" if entry.encrypted else ""))
 
 
-def decode_ax_input(data):
+def decode_ax_input(data, chosen=None):
     if not data.startswith(SCRIPT_ID):
-        entry = script_entry(read_archive(data))
-        data = data[entry.offset:entry.offset + entry.size]
+        entry = script_entry(read_archive(data, chosen))
+        return decode_script(data[entry.offset:entry.offset + entry.size], entry.cipher)
     return decode_script(data)
 
 
@@ -877,7 +1156,7 @@ def warn_encoding(script, candidate_warning=None):
 
 
 def command_script(data, args):
-    plain = decode_ax_input(data)
+    plain = decode_ax_input(data, args.archive)
     script = Script(plain, args.encoding, args.metadata_encoding)
     imports = script.imports()
     plugins = script.plugins()
@@ -929,7 +1208,7 @@ def command_script(data, args):
 
 
 def command_disasm(data, args):
-    script = Script(decode_ax_input(data), args.encoding, args.metadata_encoding)
+    script = Script(decode_ax_input(data, args.archive), args.encoding, args.metadata_encoding)
     disassembly = Disassembly(script, args.hsp_version, args.encoding)
     warn_encoding(script)
     if disassembly.problems:
@@ -961,7 +1240,7 @@ def unique_name(name, taken):
 
 
 def command_extract(data, args):
-    entries = read_archive(data)
+    entries = read_archive(data, args.archive)
     os.makedirs(args.dir, exist_ok=True)
     taken = set()
     encrypted = []
@@ -970,7 +1249,7 @@ def command_extract(data, args):
         name = safe_name(entry.name)
         if entry.name.lower().endswith(".ax"):
             # The script's key comes back from its header, encrypted or not.
-            blob = decode_script(blob)
+            blob = decode_script(blob, entry.cipher)
         elif entry.encrypted:
             # The bytes aren't the file, so its name mustn't make them look like it.
             name += ENCRYPTED_SUFFIX
@@ -1008,16 +1287,51 @@ def main():
     command.add_argument("file")
     command.add_argument("dir")
     command.set_defaults(handler=command_extract)
+    for command in commands.choices.values():
+        command.add_argument("--archive", type=lambda text: int(text, 0), metavar="OFFSET",
+                             help="read the archive at this offset, for a file that has more than one")
     args = parser.parse_args()
     try:
         with open(args.file, "rb") as source:
             data = source.read()
         args.handler(data, args)
     except (HspError, OSError, struct.error) as error:
+        if reader_stopped(error):
+            raise
         print(f"hsp-unpack: {error}", file=sys.stderr)
         return 2
     return 0
 
 
+def reader_stopped(error):
+    """Whether the reader of the output, such as head, stopped early. Windows can report it as EINVAL, without the
+    file name that a failed open has."""
+    return isinstance(error, BrokenPipeError) or (
+        sys.platform == "win32" and isinstance(error, OSError) and error.errno == 22 and error.filename is None)
+
+
 if __name__ == "__main__":
-    sys.exit(main())
+    # The output is UTF-8 on every system, since a pipe on Windows would take the ANSI code page. The encoding and
+    # the error handler that PYTHONIOENCODING asks for are kept. A character that the encoding lacks prints as its
+    # escape unless a handler was asked for, and always in stderr, as in Python, so that no message is lost.
+    encoding, _, handler = os.environ.get("PYTHONIOENCODING", "").partition(":")
+    for name, errors in (("stdout", handler), ("stderr", "")):
+        if getattr(sys, name) is None:  # the caller closed it
+            setattr(sys, name, open(os.devnull, "w"))
+        getattr(sys, name).reconfigure(encoding=encoding or "utf-8", errors=errors or "backslashreplace")
+    try:
+        try:
+            status = main()
+        except SystemExit as stop:
+            status = stop.code
+        print(end="", flush=True)
+    except OSError as error:
+        if not reader_stopped(error):
+            raise
+        status = 141  # what a shell reports for a program that SIGPIPE ends
+        for stream in (sys.stdout, sys.stderr):
+            try:
+                stream.flush()
+            except OSError:
+                os.dup2(os.open(os.devnull, os.O_WRONLY), stream.fileno())
+    sys.exit(status)
