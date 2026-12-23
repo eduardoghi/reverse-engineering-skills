@@ -73,6 +73,10 @@ class GoSuite(unittest.TestCase):
             self.assertEqual(hashlib.sha256(fresh.read_bytes()).hexdigest(), hashlib.sha256(exe.read_bytes()).hexdigest(),
                              f"{exe} is stale, rebuild it with python3 src/go-inspect/build.py")
 
+    def test_notices_are_of_the_pinned_toolchain(self):
+        p = subprocess.run([sys.executable, str(SRC / "notices.py"), "--check"], capture_output=True, text=True)
+        self.assertEqual(p.returncode, 0, p.stderr)
+
 
 class Launcher(unittest.TestCase):
     def test_missing_executable(self):
