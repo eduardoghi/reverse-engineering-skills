@@ -57,12 +57,7 @@ fn unpack_writes_anywhere_but_over_the_save() {
     fs::hard_link(&path, folder.path("link")).unwrap();
     for name in ["a.sav", "link"] {
         let (code, _, err) = unpack(name);
-        let message = if cfg!(windows) {
-            "can't write the output"
-        } else {
-            "the output is the save itself"
-        };
-        assert!(code == 1 && err.contains(message), "{err}");
+        assert!(code == 1 && err.contains("can't write the output"), "{err}");
         assert_eq!(fs::read(&path).unwrap(), data);
     }
 
@@ -393,7 +388,7 @@ fn files_that_are_not_regular() {
     cat.wait().unwrap();
     assert!(code == 0 && out.ends_with("Score\tIntProperty\t4 bytes\t42\n"));
 
-    for (input, message) in [("/dev/zero", "not a regular file"), ("/", "directory")] {
+    for (input, message) in [("/dev/zero", "larger than"), ("/", "directory")] {
         let (code, _, err) = run(command().args(["props", input]));
         assert!(code == 1 && err.contains(message), "{err}");
     }

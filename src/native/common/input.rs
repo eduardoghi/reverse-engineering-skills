@@ -6,8 +6,12 @@ use std::io::{self, Read};
 
 /// The whole file, unless it is larger than `limit` bytes.
 pub fn read_file(path: &OsStr, limit: u64) -> io::Result<Vec<u8>> {
+    read_open(&File::open(path)?, limit)
+}
+
+/// The same for a file that is already open, since a pipe can't be opened twice.
+pub fn read_open(file: &File, limit: u64) -> io::Result<Vec<u8>> {
     let too_large = || io::Error::other(format!("larger than {limit} bytes"));
-    let file = File::open(path)?;
     let size = file.metadata()?.len();
     if size > limit {
         return Err(too_large());

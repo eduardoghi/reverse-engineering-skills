@@ -2,7 +2,7 @@
 
 use std::fmt::Write;
 
-use super::text::is_printable;
+use super::text::{is_printable, push_escaped};
 
 /// Appends the shortest digits that read back as `value`, with an exponent below 1e-4 and from 1e16 on.
 pub fn float(out: &mut String, value: f64) {
@@ -50,22 +50,16 @@ pub fn quote(out: &mut String, text: &str) {
         '\''
     };
     out.push(mark);
-    for c in text.chars() {
-        // Writing to a String can't fail.
-        let _ = match (c, u32::from(c)) {
-            ('\t', _) => out.write_str("\\t"),
-            ('\n', _) => out.write_str("\\n"),
-            ('\r', _) => out.write_str("\\r"),
-            _ if c == '\\' || c == mark => write!(out, "\\{c}"),
-            _ if is_printable(c) => {
-                out.push(c);
-                Ok(())
-            }
-            (_, code @ ..=0xff) => write!(out, "\\x{code:02x}"),
-            (_, code @ ..=0xffff) => write!(out, "\\u{code:04x}"),
-            (_, code) => write!(out, "\\U{code:08x}"),
-        };
-    }
+    let plain = |c| c != '\\' && c != mark && is_printable(c);
+    push_escaped(out, text, plain, |out, c| match (c, u32::from(c)) {
+        ('\t', _) => out.write_str("\\t"),
+        ('\n', _) => out.write_str("\\n"),
+        ('\r', _) => out.write_str("\\r"),
+        _ if is_printable(c) => write!(out, "\\{c}"),
+        (_, code @ ..=0xff) => write!(out, "\\x{code:02x}"),
+        (_, code @ ..=0xffff) => write!(out, "\\u{code:04x}"),
+        (_, code) => write!(out, "\\U{code:08x}"),
+    });
     out.push(mark);
 }
 
