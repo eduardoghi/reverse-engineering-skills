@@ -24,9 +24,10 @@ Standalone AX files from HSP 3.7 are supported. Its DPM2 archives require a
 different reader.
 OpenHSP 3.6 can emit a different AX layout on Linux x86-64, outside this reader's support.
 
-start.ax can be scrambled with a key of two bytes, which is recovered from the HSP3
-magic that every script starts with. When two keys decode it, the one that the runtime makes from
-its options is used, and without these options the script is refused.
+start.ax can be scrambled with a key that the runtime makes from its options. A program whose
+runtime can't read start.ax is refused, since it stops before its script. Without these options,
+or with --archive, the key can also be recovered from the HSP3 magic that every script starts with,
+and a script that two keys decode is refused.
 
 The archive doesn't say the encoding of its names, so all of them are read in the one that they
 fit, CP932 or CP1252. If they fit both, a warning says so, and CP1252 is used only when each
@@ -54,6 +55,7 @@ ARCHIVE_ID = b"DPMX"
 SCRIPT_ID = b"HSP3"
 START_SCRIPT = b"start.ax\0"
 ENTRY_SIZE = 32
+NAME_SIZE = 16
 HEADER_SIZE, PLUGIN_HEADER_SIZE, EXTENDED_HEADER_SIZE = 80, 96, 112
 TOTAL_SIZE = 12
 LIBDAT = struct.Struct("<iiii")
@@ -225,16 +227,27 @@ def leads_to_script(data, pos, entry):
     return stored == SCRIPT_ID or any(script_tables(stored))
 
 
+def without_cut_character(name):
+    """The name without the first byte of a CP932 character whose second one the table had no room for."""
+    try:
+        name.decode("cp932")
+    except UnicodeDecodeError as error:
+        if error.start == NAME_SIZE - 1:
+            return name[:-1]
+    return name
+
+
 def choose_name_encoding(names):
     """Choose one encoding for all the names, since one machine packed them, and describe any uncertainty."""
-    # No character of either encoding goes past a line break.
-    joined = b"\n".join(name for name in names if not name.isascii())
-    if not joined:
+    names = [name for name in names if not name.isascii()]
+    if not names:
         return "cp932", None
+    # No character of either encoding goes past a line break.
+    joined = b"\n".join(names)
     valid = []
-    for encoding in ("cp932", "cp1252"):
+    for encoding, stored in (("cp932", b"\n".join(map(without_cut_character, names))), ("cp1252", joined)):
         try:
-            text = joined.decode(encoding)
+            text = stored.decode(encoding)
         except UnicodeDecodeError:
             continue
         if encoding != "cp932" or not NOT_CP932.search(text):
@@ -289,7 +302,7 @@ def read_archive(data, chosen=None, name_encoding="auto"):
     # What follows the header, the table and the long names counts for the key, wherever the header says that the data is.
     data_size = len(data) - pos - 16 - names - count * ENTRY_SIZE
     table = [data[at:at + ENTRY_SIZE] for at in range(pos + 16, pos + 16 + count * ENTRY_SIZE, ENTRY_SIZE)]
-    stored = [raw[:16].split(b"\0")[0] for raw in table]
+    stored = [raw[:NAME_SIZE].split(b"\0")[0] for raw in table]
     warning = None
     if name_encoding == "auto":
         name_encoding, warning = choose_name_encoding(stored)
@@ -301,6 +314,9 @@ def read_archive(data, chosen=None, name_encoding="auto"):
             raise HspError(f"{escape(name)} runs past the end of the file")
         cipher = None if key is None else (key, data_size, encrypted)
         entries.append(Entry(name, bool(encrypted), pos + data_offset + offset, size, cipher))
+    if options and chosen is None and not runtime_reads_script(data, script_entry(entries)):
+        raise HspError(f"the runtime can't read start.ax in the archive at {pos:#x}, so the program stops before its script. "
+                       "Look at it with --archive=OFFSET")
     return entries, warning
 
 
@@ -493,6 +509,19 @@ def unscramble(blob, table):
     return bytes(out)
 
 
+def is_script_header(header, size):
+    return header.startswith(SCRIPT_ID) and struct.unpack_from("<I", header, TOTAL_SIZE)[0] == size
+
+
+def runtime_reads_script(data, entry):
+    """Whether the entry holds a whole script for the runtime, which decodes the marked ones and no other."""
+    header = data[entry.offset:entry.offset + min(entry.size, HEADER_SIZE)]
+    if len(header) < HEADER_SIZE:
+        return False
+    headers = [unscramble(header, table) for table in runtime_tables(*entry.cipher)] if entry.encrypted else [header]
+    return any(is_script_header(header, entry.size) for header in headers)
+
+
 def decode_script(blob, cipher=None):
     """Return the plain script, with the key that the runtime makes from cipher or, without a cipher that decodes it, with
     the key that the known start of the script gives.
@@ -506,8 +535,7 @@ def decode_script(blob, cipher=None):
     for tables in (runtime_tables(*cipher) if cipher else (), script_tables(blob)):
         scripts = set()
         for table in set(tables):
-            header = unscramble(blob[:HEADER_SIZE], table)
-            if header.startswith(SCRIPT_ID) and struct.unpack_from("<I", header, TOTAL_SIZE)[0] == len(blob):
+            if is_script_header(unscramble(blob[:HEADER_SIZE], table), len(blob)):
                 scripts.add(unscramble(blob, table))
         if len(scripts) > 1:
             raise HspError("start.ax decodes to more than one script, and this can't tell which of them the runtime starts")
