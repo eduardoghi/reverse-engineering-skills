@@ -354,9 +354,10 @@ class Output(ToolCase):
         self.assertIn("DeleteFile\t$var200\\a.txt", self.result([(DELETE, "\x03臈\\a.txt")]))
 
     def test_shell_folders_and_language_strings_stay_visible(self):
-        out = self.result([(DELETE, "\x02₁\\a.txt"), (DELETE, "\x01肂")])
-        self.assertIn("$SHELL(0x2081)\\a.txt", out)
-        self.assertIn("$LANG(2)", out)
+        self.assertIn("$SHELL(0x2081)\\a.txt", self.result([(DELETE, "\x02₁\\a.txt")]))
+        # Without a language table there is no text to show.
+        code, out, err = self.run_tool(installer(header([(DELETE, "\x01肂")]), "solid"))
+        self.assertEqual((code, "$LANG(2)" in out, "outside the blocks" in err), (2, True, True), out + err)
 
     def test_a_parameter_that_is_a_language_string_shows_its_text(self):
         # makensis stores $(name) as -index - 1, and each language table holds the text of index 0.

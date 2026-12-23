@@ -476,6 +476,8 @@ class Script:
         self.lang_used = False
         text, known = self.expand(offset, None)
         texts = {transform(text) if transform else text: [None]}
+        # Every compiler writes a language table, so a $(name) without one refers to a text outside the blocks.
+        self.hidden += self.lang_used and not self.languages
         if self.lang_used and self.languages:
             # Each language is grouped as soon as it is decoded, so only distinct texts are kept.
             texts, known = {}, 0
