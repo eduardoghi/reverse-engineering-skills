@@ -21,7 +21,7 @@ const START_SCRIPT: &[u8] = b"start.ax\0";
 const HEADER_SIZE: u64 = 16;
 const PACK2_HEADER_SIZE: u64 = 32;
 const ENTRY_SIZE: u64 = 32;
-const NAME_SIZE: usize = 16;
+pub const NAME_SIZE: usize = 16;
 const CHUNK: u64 = 1 << 20;
 /// The longest text or header that can start in one chunk and end in the next.
 const OVERLAP: u64 = 16;
