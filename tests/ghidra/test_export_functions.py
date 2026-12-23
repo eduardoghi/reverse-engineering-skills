@@ -1,8 +1,11 @@
 """ExportFunctions.java, and the round trip of its list through ApplyNames.java."""
+import os
 import re
 import unittest
 
 from harness import Image, Project, Ref, Rel, needs_ghidra
+
+os.environ["WINEPREFIX"] = "/dev/null/no-wine-prefix"  # see test_no_wine.py
 
 # x64 drivers and kernels live in the upper half of the address space, past the range of a signed number
 HIGH = 0xFFFFF80000400000

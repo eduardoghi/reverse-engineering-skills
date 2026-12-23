@@ -19,7 +19,7 @@ TESTS = Path(__file__).resolve().parent
 class NoWine(unittest.TestCase):
     def test_every_module_sets_the_prefix(self):
         line = 'os.environ["WINEPREFIX"] = "/dev/null/no-wine-prefix"  # see test_no_wine.py'
-        for path in (*TESTS.glob("test_*.py"), TESTS / "native_example.py"):
+        for path in (*TESTS.glob("test_*.py"), *TESTS.glob("*/test_*.py"), TESTS / "native_example.py"):
             # The ones of bpl-xref have it from the others when the whole suite runs.
             if "bpl_xref" not in path.name:
                 with self.subTest(path.name):
