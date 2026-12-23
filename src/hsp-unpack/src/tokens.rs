@@ -69,8 +69,8 @@ impl Iterator for Tokens<'_> {
 
 /// What the tokens refer to in DS, by their type and whatever instruction they are in.
 pub struct References {
-    /// Start of each string, in order, and its end when a valid one starts there.
-    strings: Vec<(u32, Option<usize>)>,
+    /// Start and end of each valid string, in order.
+    strings: Vec<(usize, usize)>,
     doubles: Vec<u32>,
 }
 
@@ -81,32 +81,26 @@ impl References {
             let token = token?;
             match token.kind {
                 STRING => starts.push(token.value),
-                DNUM if token.value as usize + DOUBLE_SIZE <= script.data.len() => {
-                    doubles.push(token.value);
-                }
+                DNUM => doubles.push(token.value),
                 _ => {}
             }
         }
-        for offsets in [&mut starts, &mut doubles] {
-            offsets.sort_unstable();
-            offsets.dedup();
+        starts.sort_unstable();
+        starts.dedup();
+        let mut strings = Vec::new();
+        for start in starts {
+            match script.string_at(start.into()) {
+                Ok(string) => strings.push(string),
+                Err(OVERLAPS) => return Err(format!("CS string {OVERLAPS}")),
+                // Anything else has no text to show.
+                Err(_) => {}
+            }
         }
-        let string = |start: u32| match script.string_at(start.into()) {
-            Ok((_, end)) => Ok((start, Some(end))),
-            Err(OVERLAPS) => Err(format!("CS string {OVERLAPS}")),
-            Err(_) => Ok((start, None)),
-        };
-        let strings = starts.into_iter().map(string).collect::<Result<_, _>>()?;
         Ok(Self { strings, doubles })
     }
 
-    fn spans(&self) -> impl Iterator<Item = (usize, usize)> {
-        let strings = self.strings.iter();
-        strings.filter_map(|&(start, end)| Some((start as usize, end?)))
-    }
-
     pub fn literals<'a>(&self, script: &Script<'a>) -> impl Iterator<Item = &'a [u8]> {
-        self.spans().map(|span| script.bytes(span))
+        self.strings.iter().map(|string| script.bytes(*string))
     }
 
     /// DS with zeros over everything that a record or a token explains.
@@ -116,7 +110,9 @@ impl References {
         let doubles = doubles.map(|start| (start, start + DOUBLE_SIZE));
         let names = script.metadata.iter().map(|(&start, &end)| (start, end));
         let mut data = script.data.to_vec();
-        for (start, end) in iids.chain(doubles).chain(names).chain(self.spans()) {
+        let strings = self.strings.iter().copied();
+        for (start, end) in iids.chain(doubles).chain(names).chain(strings) {
+            // A double can run past the end.
             if let Some(explained) = data.get_mut(start..end) {
                 explained.fill(0);
             }
