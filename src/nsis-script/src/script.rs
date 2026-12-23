@@ -299,6 +299,8 @@ impl Script {
             return Ok(found.clone());
         }
         let first = self.expand(offset, is_name, None)?;
+        // Every compiler writes a language table, so a language string without one refers to a text outside the blocks.
+        self.hidden |= first.used_language && self.language_count == 0;
         let found = Rc::new(if first.used_language && self.language_count > 0 {
             self.in_each_language(offset, is_name)?
         } else {
