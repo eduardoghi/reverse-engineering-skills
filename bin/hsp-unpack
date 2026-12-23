@@ -74,6 +74,8 @@ VARFIX_TYPES = {1, 2, 3, 4, 5}
 PLUGIN_LOADED = 0
 # The flag of an entry the runtime decrypts as it reads it (d_fenc in dpmread.cpp).
 ENCRYPTED_SUFFIX = ".encrypted"
+# An .ax that this can't decode, written as stored.
+SCRAMBLED_SUFFIX = ".scrambled"
 # The FPACK header of HSP 3.7 (HFPHED in filepack.h), the ID, the file count and the tables.
 PACK2_ID = b"DPM2"
 PACK2_HEADER = 32
@@ -245,7 +247,7 @@ def read_archive(data, chosen=None):
     entries = []
     for index in range(count):
         raw = data[pos + 16 + index * ENTRY_SIZE:pos + 16 + (index + 1) * ENTRY_SIZE]
-        name = raw[:16].split(b"\0")[0].decode("latin1")
+        name = raw[:16].split(b"\0")[0].decode("cp932", "replace")
         encrypted, offset, size = struct.unpack_from("<III", raw, 20)
         if pos + data_offset + offset + size > len(data):
             raise HspError(f"{escape(name)} runs past the end of the file")
@@ -1192,45 +1194,54 @@ def command_disasm(data, args):
 
 def safe_name(name):
     """Map a name from the archive to one that stays in the output and isn't a Windows device."""
-    base = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", name).strip(" .")
+    base = re.sub(r'[<>:"/\\|?*\x00-\x1f\x7f-\x9f]', "_", name).strip(" .")
     if base.split(".")[0].rstrip(" ").upper() in WINDOWS_DEVICES:
         base = "_" + base
     return base or "unnamed"
 
 
 def unique_name(name, taken):
-    """Keep entries that map to one name under numbered names, ignoring case as Windows does."""
+    """Keep entries that map to one name under numbered names, ignoring case as Windows does.
+
+    taken maps each name without case to the last number tried for it.
+    """
     candidate = name
-    number = 1
-    while candidate.lower() in taken:
+    number = taken.get(name.casefold(), 1)
+    while candidate.casefold() in taken:
         number += 1
         candidate = f"{name}~{number}"
-    taken.add(candidate.lower())
+    taken.setdefault(candidate.casefold(), 1)
+    taken[name.casefold()] = number
     return candidate
 
 
 def command_extract(data, args):
     entries = read_archive(data, args.archive)
+    if sum(entry.size for entry in entries) > len(data):
+        raise HspError("the files of the archive overlap and add up to more than the whole file")
     os.makedirs(args.dir, exist_ok=True)
-    taken = set()
-    encrypted = []
+    taken = {}
+    kept = []
     for entry in entries:
         blob = data[entry.offset:entry.offset + entry.size]
-        name = safe_name(entry.name)
+        suffix = reason = ""
         if entry.name.lower().endswith(".ax"):
             # The script's key comes back from its header, encrypted or not.
-            blob = decode_script(blob)
+            try:
+                blob = decode_script(blob)
+            except HspError:
+                suffix, reason = SCRAMBLED_SUFFIX, "doesn't decode to an HSP3 script"
         elif entry.encrypted:
             # The bytes aren't the file, so its name mustn't make them look like it.
-            name += ENCRYPTED_SUFFIX
-        written = unique_name(name, taken)
-        if entry.encrypted and not entry.name.lower().endswith(".ax"):
-            encrypted.append((entry.name, written))
+            suffix, reason = ENCRYPTED_SUFFIX, "is encrypted with #epack"
+        written = unique_name(safe_name(entry.name) + suffix, taken)
+        if reason:
+            kept.append((entry.name, reason, written))
         with open(os.path.join(args.dir, written), "wb") as output:
             output.write(blob)
     print(f"{len(entries)} files written to {escape(args.dir)}")
-    for name, written in encrypted:
-        print(f"{escape(name)} is encrypted with #epack and was written as stored, as {escape(written)}")
+    for name, reason, written in kept:
+        print(f"{escape(name)} {reason} and was written as stored, as {escape(written)}")
 
 
 def main():

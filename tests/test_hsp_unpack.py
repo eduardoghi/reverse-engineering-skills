@@ -121,7 +121,7 @@ def archive(files, encrypted=()):
     body = bytearray()
     for name, blob in files:
         flag = 1 if name.endswith(".ax") or name in encrypted else 0
-        table += name.encode("latin1").ljust(16, b"\0") + struct.pack("<iIII", -1, flag, len(body), len(blob))
+        table += name.encode("cp932").ljust(16, b"\0") + struct.pack("<iIII", -1, flag, len(body), len(blob))
         body += blob
     return b"DPMX" + struct.pack("<III", 16 + len(table), len(files), 0) + bytes(table) + bytes(body)
 
@@ -742,6 +742,41 @@ class RuntimeOptions(ToolCase):
         code, _, err = self.run_tool("list", self.path, "--archive=8")
         self.assertEqual(code, 2)
         self.assertIn("no DPMX archive at 0x8", err)
+
+
+class Extraction(ToolCase):
+    def test_ax_that_does_not_decode_is_kept_as_stored(self):
+        broken = b"\1\2\3\4" * 40
+        data = program([("old.ax", broken), ("start.ax", script()), ("after.txt", b"text")])
+        target = Path(self.folder.name) / "out"
+        code, out, err = self.run_tool("extract", self.write(data), target)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(sorted(os.listdir(target)), ["after.txt", "old.ax.scrambled", "start.ax"])
+        self.assertEqual((target / "old.ax.scrambled").read_bytes(), broken)
+        self.assertIn("old.ax doesn't decode to an HSP3 script and was written as stored, as old.ax.scrambled", out)
+
+    def test_japanese_names_are_read_as_the_packer_writes_them(self):
+        path = self.write(program([("日本語.txt", b"text")]))
+        code, out, err = self.run_tool("list", path)
+        self.assertEqual((code, out.replace("\r\n", "\n")), (0, "4\t日本語.txt\n"), err)
+        target = Path(self.folder.name) / "out"
+        self.assertEqual(self.run_tool("extract", path, target)[0], 0)
+        self.assertEqual(os.listdir(target), ["日本語.txt"])
+
+    def test_names_that_windows_takes_for_one_are_numbered(self):
+        # A sigma at the end of a word has another lowercase.
+        taken = {}
+        self.assertEqual([hsp.unique_name(name, taken) for name in ("ΑΣ", "ασ", "A", "a")], ["ΑΣ", "ασ~2", "A", "a~2"])
+
+    def test_entries_that_share_their_bytes_are_refused(self):
+        data = bytearray(program([(f"{index}.bin", bytes(0x10000)) for index in range(4)]))
+        for index in range(4):
+            struct.pack_into("<I", data, data.index(b"%d.bin" % index) + 24, 0)
+        target = Path(self.folder.name) / "out"
+        code, _, err = self.run_tool("extract", self.write(bytes(data[:-0x30000])), target)
+        self.assertEqual(code, 2)
+        self.assertIn("overlap", err)
+        self.assertFalse(target.exists())
 
 
 class Failures(ToolCase):

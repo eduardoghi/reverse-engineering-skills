@@ -254,7 +254,9 @@ the same HSP release. Only the 36 bytes of the options in `.data` differ in an o
 icon and version change `.rsrc` and the sizes in the header.
 A `#regcmd` line is a plug-in DLL that the runtime loads and runs before the
 script starts. `list` marks the files packed with `#epack`, whose cipher isn't public, and `extract` writes
-them as stored with `.encrypted` added, so their bytes say nothing about what they hold. HSP 3.7 programs
+them as stored with `.encrypted` added, so their bytes say nothing about what they hold. An `.ax` that
+doesn't decode to a script is written as stored with `.scrambled` added, and names are read as CP932.
+`extract` refuses an archive whose entries add up to more than the file. HSP 3.7 programs
 use a DPM2 archive, which `hsp-unpack` doesn't read.
 
 ```sh
