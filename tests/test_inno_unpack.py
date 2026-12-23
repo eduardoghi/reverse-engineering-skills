@@ -198,7 +198,9 @@ class Keys:
 
 class FileSpec:
     def __init__(self, dest, data=b"", call_filter=False, language="", check="", regserver=False, source="",
-                 external=False, uninstaller=False, location=None):
+                 external=False, uninstaller=False, location=None, after="", before="", versions=b"", dontcopy=False,
+                 index=None):
+        self.after, self.before, self.versions, self.dontcopy, self.index = after, before, versions, dontcopy, index
         self.dest, self.data, self.call_filter = dest, data, call_filter
         self.language, self.check, self.regserver = language, check, regserver
         self.source, self.external, self.uninstaller = source, external, uninstaller
@@ -208,7 +210,7 @@ class FileSpec:
 def build(version="7.1.1", files=(), method="lzma", solid=True, run=(), uninstall_run=(), registry=(), ini=(),
           delete=(), icons=(), code=b"", encryption=0, encrypted_chunk=False, embedded=True, bad_digest=False,
           uncompressed_blocks=False, unstored_chunk=False, claimed_size=None, password=None, modified=False,
-          engine=b"", code64=False, wizard_images=()):
+          engine=b"", code64=False, wizard_images=(), versions=b""):
     layout = MODIFIED_LAYOUTS[version] if modified else LAYOUTS[version]
     numbers = tuple(int(part) for part in version.split("."))
     wide_blocks = numbers >= (6, 7)
@@ -280,6 +282,9 @@ def build(version="7.1.1", files=(), method="lzma", solid=True, run=(), uninstal
     if code64:
         # Inno Setup 7.1.1 stores CompiledCodeVersion after the 17 entry counts.
         struct.pack_into("<I", header_fixed, 68, 0x87010100)
+    # The limits of the whole installer follow the entry counts and, in the formats that have it, CompiledCodeVersion.
+    at = 4 * len(counts) + (4 if version in ("7.0.0.3", "7.1.1") and not modified else 0)
+    header_fixed[at:at + len(versions)] = versions
     header_fixed[layout.compress_offset] = (MODIFIED_METHODS if modified else METHODS)[method]
     if keys and not modern:
         fields = keys.test + keys.salt + struct.pack("<i", KDF_ITERATIONS) + BASE_NONCE
@@ -292,12 +297,15 @@ def build(version="7.1.1", files=(), method="lzma", solid=True, run=(), uninstal
         fixed = bytearray(layout.file_fixed)
         offset = 33 * layout.file_ansi
         location = -1 if item.external or item.uninstaller else indexes[id(item)]
-        struct.pack_into("<i", fixed, offset + 20, location)
+        struct.pack_into("<i", fixed, offset + 20, location if item.index is None else item.index)
+        fixed[offset:offset + len(item.versions)] = item.versions
+        if item.dontcopy:
+            fixed[offset + 40 + (1 if layout.file_fixed == 81 else 0)] = 1 << 3
         if item.regserver:
             fixed[offset + 38 + (1 if layout.file_fixed == 81 else 0)] = 1 << 4
         if item.uninstaller:
             fixed[-1] = 1
-        strings = [item.source, item.dest, "", "", "", "", item.language, item.check]
+        strings = [item.source, item.dest, "", "", "", "", item.language, item.check, item.after, item.before]
         setup0 += entry(strings, layout.file_strings, fixed, ansi=(b"",) * layout.file_ansi)
     for strings in icons:
         setup0 += entry(strings, 13, bytes(layout.icon_fixed))
@@ -310,10 +318,10 @@ def build(version="7.1.1", files=(), method="lzma", solid=True, run=(), uninstal
         if options:
             fixed[-2] = options[0]
         setup0 += entry(strings, 9, fixed)
-    for kind, name in delete:
+    for kind, *strings in delete:
         fixed = bytearray(21)
         fixed[20] = kind
-        setup0 += entry([name], 7, fixed)
+        setup0 += entry(strings, 7, fixed)
     for entries in (run, uninstall_run):
         for strings, wait, options in entries:
             fixed = bytearray(layout.run_fixed)
@@ -1390,6 +1398,116 @@ class ModifiedBuild(ToolCase):
         self.assertEqual(code, 2)
         self.assertIn("modified build of Inno Setup", err)
         self.assertNotIn("isn't an Inno Setup", err)
+
+
+def limits(minimum=(0, 0), below=(0, 0)):
+    """Two TSetupVersionData, MinVersion and OnlyBelowVersion, each with a version of Windows as major and minor,
+    and no version of Windows 9x or service pack."""
+    return b"".join(struct.pack("<IIH", 0, major << 24 | minor << 16, 0) for major, minor in (minimum, below))
+
+
+class Hooks(ToolCase):
+    """The code that runs with an entry, the versions of Windows it is limited to and the dontcopy flag."""
+
+    def lines(self, command, data):
+        code, out, err = self.run_tool(command, self.write(data))
+        self.assertEqual(code, 0, err)
+        return out.split("\n")
+
+    def test_list_shows_them_for_a_file(self):
+        for version in ("6.0.0", "7.1.1"):
+            with self.subTest(version=version):
+                data = build(version, [
+                    FileSpec("{tmp}\\a.dll", b"a", after="Patch", before="Prepare", dontcopy=True,
+                             versions=limits((10, 0), (11, 0))),
+                    FileSpec("{app}\\b.txt", b"b", versions=limits((6, 1))),
+                    FileSpec("{app}\\c.txt", b"c")], versions=limits((6, 1)))
+                first, second, third = [line for line in self.lines("list", data) if "{" in line]
+                self.assertIn("\tbeforeinstall=Prepare\tafterinstall=Patch\tminversion=10.0\tonlybelowversion=11.0"
+                              "\tflags=dontcopy", first)
+                # The limit of the whole installer is copied into each entry, so only a different one is shown.
+                self.assertNotIn("version=", second)
+                self.assertIn("minversion=any", third)
+
+    def test_actions_shows_them_for_the_other_entries(self):
+        hook = ["AfterIt", "BeforeIt"]
+        data = build(
+            run=[(["run.exe", "", "", "", "", "", "", "", "", "", "", "AfterRun", "BeforeRun"], 0, 0)],
+            registry=[(0x80000002, 1, ["Key", "Value", "data", "", "", "", "", "AfterReg", "BeforeReg"])],
+            ini=[["a.ini", "s", "k", "v", "", "", "", "", "AfterIni", "BeforeIni"]],
+            delete=[(0, "old", "", "", "", "", *hook)],
+            icons=[["name", "target", "", "", "", "", "", "", "", "", "AfterIcon", "BeforeIcon"]])
+        out = "\n".join(self.lines("actions", data))
+        for before, after in (("BeforeRun", "AfterRun"), ("BeforeReg", "AfterReg"), ("BeforeIni", "AfterIni"),
+                              ("BeforeIt", "AfterIt"), ("BeforeIcon", "AfterIcon")):
+            with self.subTest(before):
+                self.assertIn(f"beforeinstall={before}\tafterinstall={after}", out)
+
+    def test_info_shows_the_versions_of_the_whole_installer(self):
+        out = self.lines("info", build(versions=limits((6, 1), (10, 0))))
+        self.assertIn("min version\tWindows 6.1", out)
+        self.assertIn("only below version\tWindows 10.0", out)
+
+
+class Malformed(ToolCase):
+    """A malformed installer ends with one line and status 2, not with a traceback."""
+
+    def assert_one_line(self, command, data, message, *args):
+        code, _, err = self.run_tool(command, self.write(data), *args)
+        self.assertEqual(code, 2, err)
+        self.assertNotIn("Traceback", err)
+        self.assertIn(message, err)
+
+    def test_a_format_that_is_not_a_version_number(self):
+        data = build().replace(b"Setup Data (7.1.1)", b"Setup Data (7..1) ")
+        self.assert_one_line("list", data, "isn't a version number")
+
+    def test_a_cut_encryption_header(self):
+        data = build()
+        cut = data[:data.index(b"Inno Setup Setup Data") + 64 + 10]
+        self.assert_one_line("list", cut, "bad CRC in the encryption header")
+
+    def test_a_file_that_points_to_a_location_that_does_not_exist(self):
+        for index in (99, -5):
+            with self.subTest(index=index):
+                data = build(files=[FileSpec("{app}\\a.txt", b"a", index=index)])
+                self.assert_one_line("list", data, "which doesn't exist")
+
+    def test_a_chunk_without_the_lzma_properties(self):
+        for method in ("lzma", "lzma2"):
+            with self.subTest(method=method):
+                with patch(__name__ + ".compress", lambda data, method: b""):
+                    data = build(files=[FileSpec("{app}\\a.txt", b"a")], method=method)
+                out = os.path.join(self.folder.name, "out-" + method)
+                self.assert_one_line("extract", data, "incomplete LZMA properties", out)
+
+    def test_an_offset_past_63_bits_makes_a_nonce(self):
+        self.assertEqual(len(inno.nonce_for(BASE_NONCE, 1 << 63, 0)), len(BASE_NONCE))
+
+    def test_an_engine_cut_after_its_pe_signature(self):
+        engine = b"MZ" + bytes(0x3A) + struct.pack("<I", 0x40) + b"PE\0\0"
+        data = build("6.4.2", engine=engine)
+        installer = SimpleNamespace(view=data, table=inno.parse_table(data[TABLE_AT:TABLE_AT + 64])[0],
+                                    checksum=zlib.crc32, wide=False)
+        with self.assertRaisesRegex(inno.InnoError, "isn't a Windows program"):
+            inno.engine_is_64bit(installer)
+
+    def test_disasm_reads_on_when_the_engine_does_not_decompress(self):
+        data = build("7.0.0.1", code=ifps([script_type(9)], [], b"\x09"), engine=b"MZ engine")
+        position = len(data) - len(block(b"MZ engine", True))
+        piece = LZMA_PROPS + b"\xff" * 32
+        header = struct.pack("<QB", len(piece) + 4, 1)
+        broken = struct.pack("<I", zlib.crc32(header)) + header + struct.pack("<I", zlib.crc32(piece)) + piece
+        code, out, err = self.run_tool("disasm", self.write(data[:position] + broken))
+        self.assertEqual(code, 0, err)
+        self.assertIn("\tret", out)
+
+    def test_disasm_of_a_script_without_a_main(self):
+        script = bytearray(ifps([script_type(9)], [], b"\x09"))
+        struct.pack_into("<I", script, 20, 0xFFFFFFFF)
+        code, out, err = self.run_tool("disasm", self.write(build(code=bytes(script))))
+        self.assertEqual(code, 0, err)
+        self.assertIn("main is absent", out)
 
 
 class Engine(ToolCase):

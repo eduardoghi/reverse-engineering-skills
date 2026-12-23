@@ -57,6 +57,10 @@ it also rules out reading the target with an interpreter started from inside its
    nsis-script setup.exe
    ```
 
+   `list` and `actions` also show the script code that runs with an entry (`beforeinstall`,
+   `afterinstall`), the versions of Windows it is limited to and `dontcopy`, a file that only the script
+   extracts. Read those procedures in step 4.
+
    A signature covers the EXE and nothing beside it. An installer from the vendor can be driven by a
    config file in the same folder, so read those too.
 
