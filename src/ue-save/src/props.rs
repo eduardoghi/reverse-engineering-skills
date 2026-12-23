@@ -255,6 +255,11 @@ impl<D: Data, W: Write> Listing<'_, D, W> {
             _ => "fields",
         };
         let note = match self.inside(&mut at, inside, depth, indent, level) {
+            // Here Unreal says that it is a list, so this isn't a wrong guess by the name of the struct.
+            Err(Error::Malformed(reason)) if tag.binary == Some(false) => {
+                self.unreadable += 1;
+                format!("(unreadable: {reason})")
+            }
             Err(Error::Malformed(reason)) => format!("(not a tagged property list: {reason})"),
             Ok(()) if at.left() > 0 => {
                 format!("({} bytes after the {after} aren't read)", at.left())
@@ -268,8 +273,8 @@ impl<D: Data, W: Write> Listing<'_, D, W> {
     fn value(&mut self, at: &mut Cursor, tag: &Tag, depth: i64) -> Result<Inside> {
         let (data, line) = (&mut *self.data, &mut self.line);
         match tag.kind.as_str() {
-            "BoolProperty" => push!(line, "{}", tag.truth),
             _ if tag.skipped => line.push_str("(skipped, it has no value)"),
+            "BoolProperty" => push!(line, "{}", tag.truth),
             "IntProperty" => push!(line, "{}", at.i32(data)?),
             "UInt32Property" => push!(line, "{}", at.u32(data)?),
             "Int64Property" => push!(line, "{}", i64::from_le_bytes(at.array(data)?)),
@@ -386,14 +391,16 @@ impl<D: Data, W: Write> Listing<'_, D, W> {
                 // Each item reads at least its closing None, so the reader always moves on and a
                 // count larger than the bytes ends here instead of looping.
                 for item in 0..count {
-                    self.line.clear();
                     if at.left() == 0 {
-                        push!(
-                            self.line,
-                            "(the array declares {count} items but its bytes end after {item})"
+                        let short = format!(
+                            "the array declares {count} items but its bytes end after {item}"
                         );
-                        return self.out.line(indent + 1, &self.line);
+                        if self.versions.has_complete_types() {
+                            return Err(Error::Malformed(short));
+                        }
+                        return self.out.line(indent + 1, &format!("({short})"));
                     }
+                    self.line.clear();
                     push!(self.line, "[{item}]");
                     self.out.line(indent + 1, &self.line)?;
                     self.properties(at, depth - 1, indent + 2, level + 1)?;

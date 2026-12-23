@@ -84,6 +84,7 @@ fn complete_type_names() {
             &all,
         ),
         tag("Left", &node("IntProperty", &[]), 0x20, &[], &[]),
+        tag("Off", &node("BoolProperty", &[]), 0x20, &[], &[]),
     ]);
     assert_eq!((code, err.as_str()), (0, ""), "{out}");
     assert_eq!(
@@ -107,8 +108,41 @@ fn complete_type_names() {
          All\tArrayProperty StructProperty\t28 bytes\t1 items\n  \
          [0]\n  \
          (15 bytes after the fields aren't read)\n\
-         Left\tIntProperty\t0 bytes\t(skipped, it has no value)\n"
+         Left\tIntProperty\t0 bytes\t(skipped, it has no value)\n\
+         Off\tBoolProperty\t0 bytes\t(skipped, it has no value)\n"
     );
+}
+
+#[test]
+fn a_damaged_list_is_unreadable() {
+    let item = node("StructProperty", &[node("Item", &[])]);
+    // Without None at the end.
+    let one = number("Id", 1);
+    let array = node("ArrayProperty", std::slice::from_ref(&item));
+    let items = [&[2, 0, 0, 0], &one[..], &fstring("None"), &one].concat();
+    let (code, out, err) = listing(&[
+        tag("One", &item, 0, &[], &one),
+        tag("Two", &array, 0, &[], &items),
+        tag(
+            "Few",
+            &array,
+            0,
+            &[],
+            &[&[5, 0, 0, 0], &one[..], &fstring("None")].concat(),
+        ),
+        number("Last", 2),
+    ]);
+    assert_eq!(code, 1, "{out}");
+    assert_eq!(
+        out.matches("  (unreadable: the property list ends").count(),
+        2
+    );
+    assert!(out.ends_with("Last\tIntProperty\t4 bytes\t2\n"), "{out}");
+    assert!(
+        out.contains("  (unreadable: the array declares 5 items"),
+        "{out}"
+    );
+    assert!(err.contains("incomplete, with 3 of its values"), "{err}");
 }
 
 #[test]
