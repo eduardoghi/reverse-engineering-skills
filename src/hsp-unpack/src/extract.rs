@@ -4,12 +4,11 @@ use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::Path;
-use std::process;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::archive::{Entry, MAX_SCRIPT};
 use crate::common::{escape_os, is_device, write_file};
-use crate::error::{Failure, INTERRUPTED_CODE, Result, not_written};
+use crate::error::{Failure, Result, not_written};
 use crate::output::Output;
 use crate::scramble;
 use crate::source::Source;
@@ -37,13 +36,9 @@ pub fn extract(
             "the files of the archive overlap and add up to more than the whole file".into(),
         );
     }
-    // Without a handler, an interruption would leave a file cut in the middle. A second one doesn't
-    // wait.
-    let _ = ctrlc::try_set_handler(|| {
-        if INTERRUPTED.swap(true, Ordering::Relaxed) {
-            process::exit(i32::from(INTERRUPTED_CODE));
-        }
-    });
+    // Without a handler, an interruption would leave a file cut in the middle. A second one changes
+    // nothing, because `timeout` sends two at once.
+    let _ = ctrlc::try_set_handler(|| INTERRUPTED.store(true, Ordering::Relaxed));
     fs::create_dir_all(folder).map_err(not_written(folder))?;
     let mut taken = HashMap::new();
     let mut kept = Vec::new();
