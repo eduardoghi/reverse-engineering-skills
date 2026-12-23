@@ -65,6 +65,7 @@ pub struct Args {
     pub perf_data: PathBuf,
     /// The file that the images are read from, given by `--maps` or by the PID.
     pub maps: PathBuf,
+    /// Seconds of the clock of perf.
     pub from: f64,
     pub to: f64,
     pub depth: usize,

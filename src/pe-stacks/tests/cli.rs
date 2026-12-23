@@ -477,6 +477,9 @@ fn a_recording_that_cannot_be_read_is_an_error() {
     wide[104 + 8 + 24 + 3] = 2;
     let mut header = whole.clone();
     header[8] = 24;
+    // The offset of the events has a bit that the system takes for a sign.
+    let mut offset = whole.clone();
+    offset[24 + 7] = 0x80;
     let pipe = piped(&[(PLAIN, 0)], b"");
     let damaged_pipe = [piped(&[], &one()), one()].concat();
     let mut folder_of_files = whole.clone();
@@ -517,6 +520,7 @@ fn a_recording_that_cannot_be_read_is_an_error() {
         ),
         (wide, "fields that this version doesn't know"),
         (header, "damaged or incomplete recording"),
+        (offset, "damaged or incomplete recording"),
         (pipe, "Record with --call-graph=dwarf"),
         (damaged_pipe, "damaged or incomplete recording"),
         (folder_of_files, "--threads"),

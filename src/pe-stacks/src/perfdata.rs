@@ -431,17 +431,18 @@ impl<F: FnMut(Sample) -> Result<(), String>> Records<F> {
 
 fn failed(error: io::Error) -> String {
     match error.kind() {
-        ErrorKind::UnexpectedEof | ErrorKind::InvalidData => DAMAGED.to_string(),
+        // No file has an offset of 2^63 or more, so the system refuses it.
+        ErrorKind::UnexpectedEof | ErrorKind::InvalidData | ErrorKind::InvalidInput => {
+            DAMAGED.to_string()
+        }
         _ => error.to_string(),
     }
 }
 
 fn read_at(file: &mut BufReader<File>, at: u64, length: u64) -> Result<Vec<u8>, String> {
     file.seek(SeekFrom::Start(at)).map_err(failed)?;
-    let mut out = Vec::new();
-    file.take(length).read_to_end(&mut out).map_err(failed)?;
-    if out.len() as u64 != length {
-        return Err(DAMAGED.to_string());
-    }
+    // Every caller keeps the length within 8 MiB.
+    let mut out = vec![0; length as usize];
+    file.read_exact(&mut out).map_err(failed)?;
     Ok(out)
 }
