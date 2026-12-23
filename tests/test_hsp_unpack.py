@@ -114,16 +114,17 @@ def runtime_image(fill=b"", options=None, wide=False, fields=OPTIONS_FIELDS, nam
     return image + (packed_options(size) if options is None else options)
 
 
-def archive(files, encrypted=()):
+def archive(files, encrypted=(), gap=0, names=0):
     """A DPMX archive. files holds pairs of name and bytes, and the script and the names in encrypted get the flag of
-    #epack, as the compiler sets it."""
+    #epack, as the compiler sets it. gap is the number of bytes between the table and the files, and names
+    how many of them the header gives to long names."""
     table = bytearray()
     body = bytearray()
     for name, blob in files:
         flag = 1 if name.endswith(".ax") or name in encrypted else 0
         table += name.encode("cp932").ljust(16, b"\0") + struct.pack("<iIII", -1, flag, len(body), len(blob))
         body += blob
-    return b"DPMX" + struct.pack("<III", 16 + len(table), len(files), 0) + bytes(table) + bytes(body)
+    return b"DPMX" + struct.pack("<III", 16 + len(table) + gap, len(files), names) + bytes(table) + bytes(gap) + bytes(body)
 
 
 def pack(image, archive, key=0):
@@ -209,6 +210,22 @@ class OfficialBuilds(ToolCase):
                         stored = (Path(target) / "private.txt.encrypted").read_bytes()
                         self.assertEqual(len(stored), len(private_file))
                         self.assertNotEqual(stored, private_file)
+
+    def test_key_of_the_options_decodes_the_files_of_the_runtime(self):
+        plain = {"private.txt": (FIXTURES / "src" / "private.txt").read_bytes()}
+        for version in ("3.51", "3.6"):
+            data = lzma.decompress((FIXTURES / f"{version}-trimmed.xz").read_bytes())
+            start = self.manifest["releases"][version]["executable_layout"]["overlay_offset"]
+            options = data.index(b"%5d" % (start - 0x10000)) - 9
+            key, = struct.unpack_from("<I", data, options + 32)
+            plain["start.ax"] = (FIXTURES / self.manifest["releases"][version]["packed_script"]).read_bytes()
+            for index, name in enumerate(("plain.txt", "private.txt", "start.ax")):
+                flag, offset, size = struct.unpack_from("<III", data, start + 16 + 32 * index + 20)
+                stored = data[start + 112 + offset:start + 112 + offset + size]
+                if name in plain:
+                    with self.subTest(version=version, name=name):
+                        _, table = hsp.runtime_tables(key, len(data) - start - 112, flag)
+                        self.assertEqual(hsp.unscramble(stored, table), plain[name])
 
     def test_official_dpm2_is_reported(self):
         exe = lzma.decompress((FIXTURES / "3.7-trimmed.xz").read_bytes())
@@ -340,6 +357,18 @@ class Decoding(unittest.TestCase):
         self.assertEqual(sum(hsp.unscramble(stored, table) == plain for table in set(hsp.script_tables(stored))), 1)
         with self.assertRaisesRegex(hsp.HspError, "more than one script"):
             hsp.decode_script(stored)
+
+    def test_key_of_the_runtime_is_made_as_its_code_does(self):
+        # The first is of a program that comes with HSP 3.1. A runtime without options has the key of the last one.
+        for key, size, flag, older, xor_key, last in ((0x67bd8143, 2351791, 0x7bf0a806, True, 125, 141),
+                                                      (0xe97d2555, 99186, 0x1f1a0933, False, 62, 21),
+                                                      (0xffffffff, 99186, 0x00000001, True, 0, 0xff),
+                                                      (0xffffffff, 99186, 0x00000001, False, 0x05, 0xfa)):
+            with self.subTest(key=key, older=older):
+                table = list(hsp.runtime_tables(key, size, flag))[not older]
+                expected = (bytes((value - last & 0xff) ^ xor_key for value in range(256)) if older
+                            else bytes((value ^ xor_key) - last & 0xff for value in range(256)))
+                self.assertEqual(table, expected)
 
     def test_data_that_isnt_a_script_is_refused(self):
         with self.assertRaisesRegex(hsp.HspError, "doesn't decode"):
@@ -603,6 +632,31 @@ class RuntimeOptions(ToolCase):
         self.assertEqual(code, 0, err)
         self.assertIn("the archive", out)
         self.assert_refused(whole + b"\1", "doesn't add up to the checksum")
+
+    def test_key_of_the_options_tells_which_of_two_scripts_starts(self):
+        # Ordinary programs have a script that two keys decode too.
+        plain = script(strings=["the one that runs"])
+        for older, gap, names, key in ((True, 0, 0, 0xf487a359), (True, 3, 0, 0xdc0ba98a),
+                                       (False, 3, 3, 0xa93e9cfd), (False, 3, 0, 0x8b64ebcd)):
+            with self.subTest(older=older, gap=gap, names=names):
+                table = list(hsp.runtime_tables(key, len(plain) + gap - names, 1))[not older]
+                stored = bytes(table.index((value - last) & 0xFF) for last, value in zip(b"\0" + plain, plain))
+                with self.assertRaisesRegex(hsp.HspError, "more than one script"):
+                    hsp.decode_script(stored)
+                whole = pack(runtime_image(), archive([("start.ax", stored)], gap=gap, names=names), key)
+                path = self.write(whole)
+                target = os.path.join(self.folder.name, f"out-{older}-{gap}-{names}")
+                for args in (("script", path), ("script", path, f"--archive={len(runtime_image())}"),
+                             ("extract", path, target)):
+                    code, out, err = self.run_tool(*args)
+                    self.assertEqual(code, 0, err)
+                with open(os.path.join(target, "start.ax"), "rb") as source:
+                    self.assertEqual(source.read(), plain)
+        # The options of a runtime say nothing about an archive that it doesn't open.
+        both = whole + archive([("start.ax", stored)], gap=gap)
+        code, _, err = self.run_tool("script", self.write(both), f"--archive={len(whole)}")
+        self.assertEqual(code, 2)
+        self.assertIn("more than one script", err)
 
     def test_archive_that_does_not_add_up_is_refused(self):
         key = 0xFFEEDDCC
