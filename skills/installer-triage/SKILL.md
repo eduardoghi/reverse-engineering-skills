@@ -49,7 +49,8 @@ it also rules out reading the target with an interpreter started from inside its
 
 3. **Read what the installer declares.** This is where most droppers show themselves, as a `[Run]` entry
    for something in `{tmp}`, a `Run` key in the registry, a file that lands in `{sys}` or a download. For
-   NSIS, 7-Zip extracts the files but not the script, so use `nsis-script`, which prints each action.
+   NSIS, 7-Zip extracts the files but not the script, so use `nsis-script`, which prints each action. A
+   `CallInstDLL` line also shows what the script passes to the plug-in, such as the command of `nsExec`.
 
    ```sh
    inno-unpack actions setup.exe
@@ -66,6 +67,15 @@ it also rules out reading the target with an interpreter started from inside its
 
    A signature covers the EXE and nothing beside it. An installer from the vendor can be driven by a
    config file in the same folder, so read those too.
+
+   `nsis-script` exits with 2 when it refuses an installer, such as one of the Unicode fork of NSIS 2 or one
+   whose header only the installer can unpack, and when the script it printed may not be what runs, because
+   the installer reaches past what its header declares, its own code is packed or isn't the usual one, or
+   the output is incomplete. The message on stderr says which. Don't conclude from such a run that an
+   installer only does what is listed. Treat an installer that shows a decoy layout as hostile, and for the
+   others extract it with 7-Zip and check the files. A line after the counts says how many instructions jump
+   to an address kept in a variable. Honest installers can have hundreds of them, but one can also reach
+   instructions that aren't listed, so there the listing isn't proof of what an installer doesn't do.
 
 4. **Disassemble the script.** The `[External]` section of `disasm` is the list of everything the script
    can call, and what isn't listed can't run, which makes it stronger evidence than any string search.
@@ -103,6 +113,26 @@ it also rules out reading the target with an interpreter started from inside its
    inno-unpack engine setup.exe engine.bin
    inno-unpack extract innosetup-6.4.2.exe official --only '*.e32'
    ```
+
+   In an NSIS installer the engine is the stub, the program before the data, and `nsis-script` takes from its
+   code how to read the header. makensis leaves that code as it is, so compare it with `Stubs/` in the zip of
+   the same NSIS release, which has a standard, a `-strlen_8192` and a `-log` one. Debian and MSYS2 build
+   their own stubs. If the code matches none, `nsis-script` isn't proof of what the installer doesn't do.
+
+   ```sh
+   places='/^AddressOfEntryPoint|^Entry [^24]/; $2 ~ /^\.(text|rdata|n?data)$/ {print $2, $4, $6}; END {exit !NR}'
+   for file in setup.exe nsis-3.13/Stubs/*-x86-*; do
+     { objdump -hp "$file" | awk "$places" &&
+       7z x -tPE:s0 -so "$file" -x'!.rsrc' -x'!.ndata' -x'!CERTIFICATE' -x'![0]' || echo "$file"; } | sha256sum | tr -d '\n-'
+     echo "$file"
+   done
+   ```
+
+   Equal hashes mean the same code and data at the same addresses, with the same start and the same tables that
+   make Windows change or run code before it. They leave out the resources, the signature, and the size and
+   content of `.ndata`, which holds the variables. A file that `objdump` or `7z` can't read gets a hash that no
+   other file has. Keep the `:s0`. When 7-Zip can't read the program at the start of the file, it would otherwise
+   take the next one inside it, which can be an official one.
 
    A function with no direct caller that is only referenced from a registration table is script API. It
    runs only if the script imports it, and step 4 settles that.
@@ -259,6 +289,18 @@ from the official Windows releases through HSP 3.7. When automatic encoding sele
 about ambiguity, use
 `--encoding` for text candidates or disassembled literals and `--metadata-encoding` for DLL,
 export and module names. Both commands look for the runtime's `start.ax` entry in a DPMX archive.
+
+`hsp-unpack` reads the archive that the options of the runtime point to and checks its checksum, as the
+runtime does. It exits with 2 when the program wouldn't run that archive, when the runtime was changed
+or compressed, as with UPX, which is common, or when the file has more than one archive with a `start.ax`.
+Don't read this as a file without a script. A program whose options point elsewhere can run a `start.ax`
+or `data.dpm` beside it, so look for one. `--archive=OFFSET` reads an archive that the message lists, to
+see what it holds, which may not be what runs.
+
+A runtime with changed code or data can open something else even when the status is 0. Compare its
+`.text`, `.rdata` and `.data` sections with the ones of the official runtime, `hsprt` or a `.hrt` file of
+the same HSP release. Only the 36 bytes of the options in `.data` differ in an ordinary program, while its
+icon and version change `.rsrc` and the sizes in the header.
 A `#regcmd` line is a plug-in DLL that the runtime loads and runs before the
 script starts. `list` marks the files packed with `#epack`, whose cipher isn't public, and `extract` writes
 them as stored with `.encrypted` added, so their bytes say nothing about what they hold. HSP 3.7 programs
