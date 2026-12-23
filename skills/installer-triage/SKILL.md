@@ -67,14 +67,14 @@ it also rules out reading the target with an interpreter started from inside its
    A signature covers the EXE and nothing beside it. An installer from the vendor can be driven by a
    config file in the same folder, so read those too.
 
-   `nsis-script` exits with 2 when it refuses an installer, such as one whose header only the installer
-   can unpack, and when the script it printed may not be what runs, because the installer reaches past what
-   its header declares, its own code is packed or isn't the usual one, or the output is incomplete. The
-   message on stderr says which. Don't conclude from such a run that an installer only does what is listed.
-   Treat an installer that shows a decoy layout as hostile, and for the others extract it with 7-Zip and
-   check the files. A line after the counts says how many instructions jump to an address kept in a
-   variable. Honest installers can have hundreds of them, but one can also reach instructions that aren't
-   listed, so there the listing isn't proof of what an installer doesn't do.
+   `nsis-script` exits with 2 when it refuses an installer, such as one of the Unicode fork of NSIS 2 or one
+   whose header only the installer can unpack, and when the script it printed may not be what runs, because
+   the installer reaches past what its header declares, its own code is packed or isn't the usual one, or
+   the output is incomplete. The message on stderr says which. Don't conclude from such a run that an
+   installer only does what is listed. Treat an installer that shows a decoy layout as hostile, and for the
+   others extract it with 7-Zip and check the files. A line after the counts says how many instructions jump
+   to an address kept in a variable. Honest installers can have hundreds of them, but one can also reach
+   instructions that aren't listed, so there the listing isn't proof of what an installer doesn't do.
 
 4. **Disassemble the script.** The `[External]` section of `disasm` is the list of everything the script
    can call, and what isn't listed can't run, which makes it stronger evidence than any string search.

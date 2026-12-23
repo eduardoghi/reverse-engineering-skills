@@ -12,10 +12,11 @@ variable isn't followed, and a line after the counts says how many there are, si
 reach more than what is listed. --strings prints the string table too.
 
 Reads NSIS 3 Unicode installers compressed with LZMA or deflate, or not compressed.
-ANSI installers, 64-bit ones and bzip2 are refused, and the opcodes differ before NSIS 3. A
-build of NSIS with NSIS_CONFIG_LOG, the logging distribution, adds LogText as opcode 63 and
-moves every later opcode one up. A text in the code of its installers tells them from the
-others. An opcode without a name prints with its number in the standard distribution.
+ANSI installers, 64-bit ones, bzip2 and the Unicode fork of NSIS 2 are refused, and the
+opcodes differ before NSIS 3. A build of NSIS with NSIS_CONFIG_LOG, the logging distribution,
+adds LogText as opcode 63 and moves every later opcode one up. A text in the code of its
+installers tells them from the others. An opcode without a name prints with its number in the
+standard distribution.
 
 An installer has the code of one method of compression, for one solid stream or for a stream
 for each file, and the same data could read as something else with another. This reads the
@@ -193,6 +194,11 @@ WRITE_REG_NAMES = {0: "WriteRegNone", 1: "WriteRegStr", 2: "WriteRegExpandStr", 
 # Parameters that hold the address of an instruction plus one, where a jump or a call goes. A negative one is the variable
 # that holds it.
 TARGETS = {2: (0,), 5: (0,), 12: (1, 2), 14: (0, 1), 22: (3, 5), 26: (2, 3), 28: (2, 3, 4), 34: (1, 2)}
+# The Unicode fork of NSIS 2 keeps a variable, a folder and a language string of a text after U+E001, U+E002 and U+E003, with a
+# value whose bytes have the top bit, so only its code has these numbers. Its opcodes differ from 44 on.
+FORK_MARKS = tuple(struct.pack("<I", char) for char in (0xE001, 0xE002, 0xE003))
+FORK_CODE = re.compile(rb"[\x01\x03]\xe0[\x80-\xff]{2}")
+FORK = "this is an installer of the Unicode fork of NSIS 2, whose instructions have other numbers"
 # How many variables a text can name.
 VARIABLE_LIMIT = 1 << 14
 UNREADABLE = "the header is corrupt, or only the installer can unpack it, so this may be a decoy"
@@ -207,7 +213,7 @@ class OutOfWork(NsisError):
 
 
 # The method is None when the code of the installer doesn't tell it.
-Build = namedtuple("Build", "method solid ansi logs section_size loads_image")
+Build = namedtuple("Build", "method solid ansi fork logs section_size loads_image")
 
 
 class Text(str):
@@ -374,8 +380,9 @@ def read_build(stub):
     sizes = [int.from_bytes(number[1], "little") for part in parts for number in MULTIPLY.finditer(part)]
     # NSISBI is told by .text alone, and deflate by the other two sections, so without .text it can be either.
     known = bool(parts[0]) and len(methods) == 1 and found(UNICODE_MARK) and not found(NSISBI_MARK)
-    return Build(method=methods[0] if known else None, solid=found(SOLID_MARK),
-                 ansi=found(ANSI_MARK), logs=found(LOG_MARK), section_size=max(sizes, default=0), loads_image=found(IMAGE_MARK))
+    return Build(method=methods[0] if known else None, solid=found(SOLID_MARK), ansi=found(ANSI_MARK),
+                 fork=all(map(found, FORK_MARKS)), logs=found(LOG_MARK), section_size=max(sizes, default=0),
+                 loads_image=found(IMAGE_MARK))
 
 
 class Script:
@@ -712,8 +719,13 @@ def main():
         build = read_build(data[:min(start, MAX_STUB)])
         if build.ansi:
             raise NsisError("the code of this installer is of an ANSI build, only Unicode ones can be read")
+        if build.fork:
+            raise NsisError(FORK)
         script = Script(read_header(data, start, build), build.logs, bool(data[start] & FH_FLAGS_UNINSTALL),
                         build.loads_image)
+        # Packed code doesn't tell the fork, but the texts do.
+        if not build.method and any(code.start() % 2 == 0 for code in FORK_CODE.finditer(script.table)):
+            raise NsisError(FORK)
     except (NsisError, OSError, struct.error) as error:
         print(f"nsis-script: {error}", file=sys.stderr)
         return 2

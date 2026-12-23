@@ -850,6 +850,16 @@ class Failures(ToolCase):
         self.assertEqual((status, out), (2, ""))
         self.assertIn("of an ANSI build", err)
 
+    def test_the_unicode_fork_of_nsis_2_is_refused(self):
+        numbers = [struct.pack("<I", number) for number in (0xE001, 0xE002, 0xE003)]
+        # Its code tells it, or its texts when that is packed. In any other installer these are only characters.
+        for name, stub, expected in (("fork", code(extra=b"".join(numbers)), True), ("packed", program((b".text", b"packed")), True),
+                                     ("other", code(extra=numbers[0] + numbers[2]), False)):
+            for text in ("\ue001\u8095\\a.txt", "\ue003\u8080"):
+                with self.subTest(name, text=text):
+                    status, out, err = self.run_tool(installer(header([(DELETE, text), (RET,)]), "stored", stub))
+                    self.assertEqual((status, bool(out), "fork of NSIS 2" in err), (2 * expected, not expected, expected))
+
     def test_entries_past_the_end_are_refused(self):
         block = bytearray(header(ACTIONS))
         struct.pack_into("<I", block, 4 + 2 * 8 + 4, 1 << 24)
