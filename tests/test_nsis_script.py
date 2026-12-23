@@ -329,6 +329,19 @@ class Output(ToolCase):
                 counts = (line.split("\t") for line in out.split("[Instructions]\n")[1].splitlines())
                 self.assertEqual({name: int(count) for count, name in counts}, expected)
 
+    def test_the_command_that_an_uninstaller_starts_with_is_printed(self):
+        copy, command = TEMP + "\\Un.exe", "notepad.exe"
+        offsets = table([copy, command])[1]
+        block = bytearray(header([(DELETE, copy), (DELETE, command), (RET,)]))
+        struct.pack_into("<2i", block, 288, offsets[copy], offsets[command])
+        data = bytearray(installer(bytes(block), "stored"))
+        for flags, expected in ((2, "DeleteFile\t$TEMP\\Un.exe"), (3, "CopyAndRunItself\t$TEMP\\Un.exe\tnotepad.exe")):
+            with self.subTest(flags=flags):
+                data[512] = flags
+                status, out, _ = self.run_tool(bytes(data))
+                self.assertEqual((status, out.splitlines()[0]), (0, expected))
+                self.assertIn("\n1\tReturn\n", out)
+
     def test_variables_are_spelled_out(self):
         cases = (("\x03耕", "$INSTDIR"), ("\x03肀", "$0"), ("\x03肁", "$1"), ("\x03肊", "$R0"), ("\x03肙", "$TEMP"))
         for stored, expected in cases:
@@ -410,7 +423,9 @@ class Output(ToolCase):
     def test_output_stops_at_its_limit_and_says_so(self):
         # One long text used by many instructions would print its length times their number.
         entries = [(DELETE, "A" * 400000)] + [(DELETE, 1)] * 99
-        code, out, err = self.run_tool(installer(header(entries), "solid"))
+        data = bytearray(installer(header(entries), "solid"))
+        data[512] |= 1  # What an uninstaller does before its instructions isn't one of them.
+        code, out, err = self.run_tool(bytes(data))
         self.assertEqual(code, 2)
         self.assertIn("the output is incomplete", err)
         self.assertIn("[output stopped before instruction 83 of 100", out)

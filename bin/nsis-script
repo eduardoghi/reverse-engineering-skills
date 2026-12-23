@@ -34,6 +34,10 @@ output says where it stops and the exit status 2 says too. The status is also 2 
 prints and the code of the installer is packed or isn't a usual one, since how it reads its
 header and where its sections start can't be checked.
 
+When its first header says that it is an uninstaller, the program starts by copying itself and
+running a command. No instruction has the two texts, which print before the instructions as
+CopyAndRunItself.
+
 Everything in the file is treated as untrusted. Strings are escaped before printing.
 """
 import argparse
@@ -63,6 +67,9 @@ LANGTABLE_SIZE_AT = 100
 # The addresses of .onInit and the other callbacks, the size of the fields before the first block, and where a page and a
 # section keep the addresses of their code (fileform.h).
 CALLBACKS_AT, COMMON_HEADER = 108, 300
+# The flag of the first header for an uninstaller, and where the common header keeps the path of the copy that it makes of itself
+# and the command that it runs then, before any instruction (Main.c).
+FH_FLAGS_UNINSTALL, SELF_COPY_AT = 1, 288
 PAGE_SIZE, PAGE_CODE = 64, 8
 # The procedures of a page, which the installer picks from a table by number, the fields of a section that the script can set and
 # the flags it can set. The address of the code of a section isn't one of them.
@@ -110,6 +117,8 @@ VARIABLES = {20: "$CMDLINE", 21: "$INSTDIR", 22: "$OUTDIR", 23: "$EXEDIR", 24: "
              27: "$EXEPATH", 28: "$EXEFILE", 29: "$HWNDPARENT", 30: "$_CLICK", 31: "$_OUTDIR"}
 # LogText, which only a build with NSIS_CONFIG_LOG has, as opcode 63, gets a number here that none can have.
 LOG_TEXT = 1 << 32
+# What an uninstaller does before its instructions, which prints as one of them.
+SELF_COPY = LOG_TEXT + 1
 # Opcode names, with the parameters that hold strings, as fileform.h of the exehead numbers them
 # without NSIS_CONFIG_LOG. Anything else is only counted. 66 is a free slot since 3.06, and
 # GetLabelAddress and GetFunctionAddress never reach the installer, since makensis turns them
@@ -128,8 +137,9 @@ OPCODES = {1: ("Return", ()), 2: ("Nop", ()), 3: ("Abort", (0,)), 4: ("Quit", ()
            52: ("ReadReg", (1, 2)), 53: ("EnumReg", (2,)), 54: ("FileClose", ()), 55: ("FileOpen", (3,)), 56: ("FileWrite", ()),
            57: ("FileRead", ()), 58: ("FileSeek", ()), 59: ("FindClose", ()), 60: ("FindNext", ()), 61: ("FindFirst", (2,)),
            62: ("WriteUninstaller", (0,)), 63: ("SectionSet", ()), 64: ("InstTypeSet", ()), 65: ("GetOSInfo", ()),
-           67: ("LockWindow", ()), 68: ("FileWriteUTF16", ()), 69: ("FileReadUTF16", ()), LOG_TEXT: ("LogText", ())}
-PRINTED = {3, 10, 11, 16, 17, 18, 20, 21, 23, 27, 40, 41, 44, 45, 46, 48, 50, 51, 55, 61, 62}
+           67: ("LockWindow", ()), 68: ("FileWriteUTF16", ()), 69: ("FileReadUTF16", ()), LOG_TEXT: ("LogText", ()),
+           SELF_COPY: ("CopyAndRunItself", (0, 1))}
+PRINTED = {3, 10, 11, 16, 17, 18, 20, 21, 23, 27, 40, 41, 44, 45, 46, 48, 50, 51, 55, 61, 62, SELF_COPY}
 RETURN, SET_FLAG, IF_FLAG, SECTION_SET = 1, 13, 14, 63
 RMDIR, READ_ENV, REGISTER_DLL, WRITE_INI, DELETE_REG, WRITE_REG, FILE_OPEN = 23, 27, 44, 48, 50, 51, 55
 DEL_RECURSE, DEL_REBOOT = 2, 4
@@ -360,9 +370,9 @@ def read_build(stub):
 
 
 class Script:
-    def __init__(self, header, logs=False):
+    def __init__(self, header, logs=False, uninstaller=False):
         """logs says that the installer comes from a build with NSIS_CONFIG_LOG."""
-        self.header, self.logs = header, logs
+        self.header, self.logs, self.uninstaller = header, logs, uninstaller
         if len(header) < COMMON_HEADER:
             raise NsisError("header is too short")
         blocks = [struct.unpack_from("<II", header, 4 + index * 8) for index in range(8)]
@@ -633,6 +643,8 @@ class Script:
 
     def entries(self):
         """Each instruction, with the number that its opcode has in the standard distribution."""
+        if self.uninstaller:
+            yield (SELF_COPY, *struct.unpack_from("<2i", self.header, SELF_COPY_AT), 0, 0, 0, 0)
         for index in range(self.entries_count):
             entry = struct.unpack_from("<7i", self.header, self.entries_offset + index * ENTRY_SIZE)
             if self.logs and entry[0] >= SECTION_SET:
@@ -687,7 +699,7 @@ def main():
         build = read_build(data[:min(start, MAX_STUB)])
         if build.ansi:
             raise NsisError("the code of this installer is of an ANSI build, only Unicode ones can be read")
-        script = Script(read_header(data, start, build), build.logs)
+        script = Script(read_header(data, start, build), build.logs, bool(data[start] & FH_FLAGS_UNINSTALL))
     except (NsisError, OSError, struct.error) as error:
         print(f"nsis-script: {error}", file=sys.stderr)
         return 2
@@ -708,7 +720,7 @@ def main():
         print(line)
         return True
 
-    for index, entry in enumerate(script.entries()):
+    for index, entry in enumerate(script.entries(), -script.uninstaller):
         # Once the output is incomplete, the instructions are still counted, by name only.
         try:
             action = script.action(entry, (lambda offset, transform=None: "") if stopped is not None else None)
@@ -737,7 +749,7 @@ def main():
         if not emit("\n".join(lines)):
             stopped = (index, f"the actions reached the {MAX_OUTPUT} characters this tool prints")
     if stopped is not None:
-        print(f"[output stopped before instruction {stopped[0]} of {script.entries_count}, since {stopped[1]}, "
+        print(f"[output stopped before instruction {max(stopped[0], 0)} of {script.entries_count}, since {stopped[1]}, "
               "so the actions from there on aren't shown]")
     complete = stopped is None
     emit("")
