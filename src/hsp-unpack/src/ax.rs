@@ -559,7 +559,7 @@ fn class_kind(name: &str) -> &'static str {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
 
     /// What reading a script of HSP 3.6 says, with these sections by the offset of their fields.
@@ -568,7 +568,7 @@ mod tests {
         Script::read(&file, None).err()
     }
 
-    fn script(boot: u32, sections: &[(usize, &[u8])]) -> Vec<u8> {
+    pub fn script(boot: u32, sections: &[(usize, &[u8])]) -> Vec<u8> {
         let mut file = vec![0; EXTENDED_HEADER_SIZE];
         let put = |file: &mut Vec<u8>, at: usize, value: usize| {
             file[at..at + 4].copy_from_slice(&(value as u32).to_le_bytes());
@@ -595,7 +595,7 @@ mod tests {
         file
     }
 
-    fn words(words: &[i32]) -> Vec<u8> {
+    pub fn words(words: &[i32]) -> Vec<u8> {
         words.iter().flat_map(|word| word.to_le_bytes()).collect()
     }
 
