@@ -83,6 +83,9 @@ CODE_SECTIONS, MAX_STUB = (b".text\0\0\0", b".rdata\0\0", b".data\0\0\0"), 1 << 
 # stream have the second, and only the ones with NSIS_CONFIG_LOG the third, which LogSet writes.
 UNICODE_MARK, ANSI_MARK = "verifying installer: %d%%".encode("utf-16-le"), b"verifying installer: %d%%"
 SOLID_MARK, LOG_MARK = "unpacking data: %d%%".encode("utf-16-le"), "settings logging to %d".encode("utf-16-le")
+# The installer has this name since NSIS 3.06, where opcode 37 became LoadAndSetImage, which writes a variable. It was
+# SetBrandingImage, with a text in the same parameter.
+IMAGE_MARK = b"SHGetKnownFolderPath"
 # What only the code of each method has. LZMA has the number of odds before the ones of the literals and their size in bytes
 # (LZMADecode.c), deflate the table of copy lengths (INFBLOCK.C) and bzip2 the size of the largest block.
 LZMA, DEFLATE, BZIP2 = "LZMA", "deflate", "bzip2"
@@ -200,7 +203,7 @@ class OutOfWork(NsisError):
 
 
 # The method is None when the code of the installer doesn't tell it.
-Build = namedtuple("Build", "method solid ansi logs section_size")
+Build = namedtuple("Build", "method solid ansi logs section_size loads_image")
 
 
 class Text(str):
@@ -366,13 +369,13 @@ def read_build(stub):
     # larger.
     sizes = [int.from_bytes(number[1], "little") for part in parts for number in MULTIPLY.finditer(part)]
     return Build(method=methods[0] if len(methods) == 1 and found(UNICODE_MARK) else None, solid=found(SOLID_MARK),
-                 ansi=found(ANSI_MARK), logs=found(LOG_MARK), section_size=max(sizes, default=0))
+                 ansi=found(ANSI_MARK), logs=found(LOG_MARK), section_size=max(sizes, default=0), loads_image=found(IMAGE_MARK))
 
 
 class Script:
-    def __init__(self, header, logs=False, uninstaller=False):
-        """logs says that the installer comes from a build with NSIS_CONFIG_LOG."""
-        self.header, self.logs, self.uninstaller = header, logs, uninstaller
+    def __init__(self, header, logs=False, uninstaller=False, loads_image=True):
+        """logs says that the installer comes from a build with NSIS_CONFIG_LOG, and loads_image from one since NSIS 3.06."""
+        self.header, self.logs, self.uninstaller, self.loads_image = header, logs, uninstaller, loads_image
         if len(header) < COMMON_HEADER:
             raise NsisError("header is too short")
         blocks = [struct.unpack_from("<II", header, 4 + index * 8) for index in range(8)]
@@ -615,10 +618,9 @@ class Script:
             return name, texts
         return None
 
-    @staticmethod
-    def written(opcode, parm):
+    def written(self, opcode, parm):
         """The variables that an instruction writes (exec.c of the exehead). Some take a negative one for none."""
-        first, second, third, fourth = parm[:4]
+        first, second, third = parm[:3]
         # Pop shares its opcode with Push and Exch, which come with a text and with a place in the stack.
         if opcode in (15, 18, 19, 24, 25, 27, 29, 30, 35, 38, 49, 52, 53, 55, 60) or opcode == 31 and second and not third:
             return (first,)
@@ -627,8 +629,8 @@ class Script:
             return (second,)
         if opcode in (42, 43, 61):  # GetFileTime, GetDllVersion and FindFirst
             return first, second
-        # FindWindow, SendMessage and LoadAndSetImage. Before NSIS 3.06 the last one was SetBrandingImage, a text and no flags.
-        if first >= 0 and (opcode in (32, 33) or opcode == 37 and fourth):
+        # FindWindow, SendMessage and LoadAndSetImage
+        if first >= 0 and (opcode in (32, 33) or opcode == 37 and self.loads_image):
             return (first,)
         if second >= 0 and (opcode == EXEC and third or opcode == 58):  # ExecWait and FileSeek
             return (second,)
@@ -699,7 +701,8 @@ def main():
         build = read_build(data[:min(start, MAX_STUB)])
         if build.ansi:
             raise NsisError("the code of this installer is of an ANSI build, only Unicode ones can be read")
-        script = Script(read_header(data, start, build), build.logs, bool(data[start] & FH_FLAGS_UNINSTALL))
+        script = Script(read_header(data, start, build), build.logs, bool(data[start] & FH_FLAGS_UNINSTALL),
+                        build.loads_image)
     except (NsisError, OSError, struct.error) as error:
         print(f"nsis-script: {error}", file=sys.stderr)
         return 2

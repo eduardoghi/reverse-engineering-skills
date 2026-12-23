@@ -673,8 +673,8 @@ class Failures(ToolCase):
         self.assertEqual(self.run_tool(installer(header(allowed), "stored"))[0], 0)
 
     def test_an_instruction_that_writes_outside_of_the_variables_is_refused(self):
-        def is_refused(entry, logs=False):
-            script = load_tool().Script(header([entry]), logs)
+        def is_refused(entry, logs=False, loads_image=True):
+            script = load_tool().Script(header([entry]), logs, loads_image=loads_image)
             list(script.entries())
             return bool(script.hidden)
 
@@ -688,17 +688,23 @@ class Failures(ToolCase):
                     entry[field] = value
                     self.assertEqual(is_refused(entry), expected, entry)
         # FindWindow, SendMessage, LoadAndSetImage, ExecWait and FileSeek take a negative one for none.
-        for field, entry in ((1, (32,)), (1, (33,)), (1, (37, 0, 0, 0, 1)), (2, (41, 0, 0, 1)), (2, (58,))):
+        for field, entry in ((1, (32,)), (1, (33,)), (1, (37,)), (2, (41, 0, 0, 1)), (2, (58,))):
             entry = [*entry, *[0] * (7 - len(entry))]
             for value, expected in ((last, False), (last + 1, True), (-1, False)):
                 entry[field] = value
                 self.assertEqual(is_refused(entry), expected, entry)
-        # Push, Exch, SetBrandingImage and Exec have a text, a number or a place in the stack there, and so do the functions
+        # Push, Exch and Exec have a text, a number or a place in the stack there, and so do the functions
         # that set a field of a section or the text of an installation type.
-        others = [(31, last + 1), (31, last + 1, 0, 1), (37, last + 1), (41, 0, last + 1), (63, 0, last + 1, -2),
+        others = [(31, last + 1), (31, last + 1, 0, 1), (41, 0, last + 1), (63, 0, last + 1, -2),
                   (64, 0, last + 1, 1)]
         for entry in others:
             self.assertFalse(is_refused(entry), entry)
+        # SetBrandingImage has a text there, which was opcode 37 before NSIS 3.06.
+        self.assertFalse(is_refused((37, last + 1), loads_image=False))
+        for mark, expected in ((b"", 0), (b"SHGetKnownFolderPath", 2)):
+            with self.subTest(mark=mark):
+                block = header([(37, last + 1), (RET,)])
+                self.assertEqual(self.run_tool(installer(block, "stored", code(extra=mark)))[0], expected)
         # LogText has a text in a logging build, where SectionSet is the next one.
         self.assertFalse(is_refused((63, 0, last + 1), True))
         self.assertTrue(is_refused((64, 0, last + 1, 2), True))
