@@ -196,8 +196,8 @@ pub fn read_entries(
         let keys = script.keys.filter(|_| script.encrypted);
         if !scramble::runtime_reads(&header, script.size, keys) {
             return Err(format!(
-                "the runtime doesn't get a whole script from start.ax in the archive at {pos:#x}, \
-                 so this can't tell what the program runs. Look at it with --archive=OFFSET"
+                "start.ax in the archive at {pos:#x} doesn't give the runtime a script of the size \
+                 that it declares, so this can't tell what the program runs. Look at it with --archive=OFFSET"
             )
             .into());
         }
