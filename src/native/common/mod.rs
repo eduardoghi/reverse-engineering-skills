@@ -18,4 +18,4 @@ mod text;
 pub use failure::{complain, output_failed, usage_error};
 pub use input::read_file;
 pub use repr::{float, quote};
-pub use text::{escape, escape_os, is_printable};
+pub use text::{escape, escape_os, is_printable, push_escaped};
