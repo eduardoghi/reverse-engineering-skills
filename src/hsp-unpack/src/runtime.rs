@@ -39,15 +39,33 @@ const SCRIPT_NAME_LESS: u8 = 40;
 const SCRIPT_NAME_SUM: u32 = 0x6cce_d385;
 const SCRIPT_NAME_REACH: usize = 512;
 
-/// Refuses the archive at `pos` unless the runtime starts it.
-pub fn check(source: &mut Source, pos: u64) -> Result<(), String> {
-    let Some(options) = find_options(source)? else {
+/// The key in the options of the runtime, if they point to the archive at `pos`.
+pub fn key(source: &mut Source, pos: u64) -> Result<Option<u32>, String> {
+    if source.read(0, 2)? != b"MZ" {
+        return Ok(None);
+    }
+    let options =
+        read_options(source)?.filter(|options| opened_offset(options) == i64::try_from(pos).ok());
+    Ok(options.map(|options| key_of(&options)))
+}
+
+fn read_options(source: &mut Source) -> Result<Option<Vec<u8>>, String> {
+    let at = find_options(source)?;
+    at.map(|at| source.read(at, OPTIONS_SIZE)).transpose()
+}
+
+fn key_of(options: &[u8]) -> u32 {
+    u32_at(options, 32)
+}
+
+/// Refuses the archive at `pos` unless the runtime starts it, and returns the key in its options.
+pub fn check(source: &mut Source, pos: u64) -> Result<u32, String> {
+    let Some(options) = read_options(source)? else {
         return Err(format!(
             "the runtime was compressed or changed, or isn't an official one, so the archive at \
              {pos:#x} may not be what it starts. Look at it with --archive=OFFSET"
         ));
     };
-    let options = source.read(options, OPTIONS_SIZE)?;
     if opened_offset(&options) != i64::try_from(pos).ok() {
         return Err(format!(
             "the options of the runtime don't point to the archive at {pos:#x}, so it may start \
@@ -60,13 +78,13 @@ pub fn check(source: &mut Source, pos: u64) -> Result<(), String> {
              so the program stops before its script. Look at it with --archive=OFFSET"
         ));
     }
-    Ok(())
+    Ok(key_of(&options))
 }
 
 /// Whether the runtime takes the archive, which it does if every byte from there to the end of the
 /// file adds up to the checksum in its options (dpm_ini in dpmread.cpp and filepack.cpp).
 fn adds_up(source: &mut Source, pos: u64, options: &[u8]) -> Result<bool, String> {
-    let seed = u64::from(u32_at(options, 32) >> 24) / 7;
+    let seed = u64::from(key_of(options) >> 24) / 7;
     let mut sum = 0_u64;
     for at in (pos..source.len()).step_by(CHUNK as usize) {
         let part = source.read(at, CHUNK)?;

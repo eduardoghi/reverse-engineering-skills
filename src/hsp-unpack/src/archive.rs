@@ -8,7 +8,7 @@ use crate::bytes::u32_at;
 use crate::common::escape;
 use crate::error::Result;
 use crate::runtime;
-use crate::scramble::{self, SCRIPT_ID};
+use crate::scramble::{self, Key, SCRIPT_ID, runtime_keys};
 use crate::source::Source;
 use crate::text::{NameEncoding, choose_name_encoding};
 
@@ -39,6 +39,8 @@ pub struct Entry {
     pub encrypted: bool,
     pub offset: u64,
     pub size: u64,
+    /// What the runtime decodes the file with, when its options tell.
+    pub keys: Option<[Key; 2]>,
 }
 
 /// The archives of a file.
@@ -142,21 +144,25 @@ pub fn read_entries(
     chosen: Option<u64>,
     asked: Option<NameEncoding>,
 ) -> Result<(Vec<Entry>, Option<String>)> {
-    let pos = match chosen {
+    let (pos, key) = match chosen {
         Some(pos) if source.read(pos, 4)? != ARCHIVE_ID => {
             return Err(format!("there is no DPMX archive at {pos:#x}").into());
         }
-        Some(pos) => pos,
+        Some(pos) => (pos, runtime::key(source, pos)?),
         None => only_archive(source)?,
     };
     let header = source.read(pos, HEADER_SIZE)?;
-    let [data, count] = [4, 8].map(|at| u64::from(u32_at(&header, at)));
+    let [data, count, names] = [4, 8, 12].map(|at| u64::from(u32_at(&header, at)));
     if pos + HEADER_SIZE + count * ENTRY_SIZE > source.len() {
         return Err("the table of the archive runs past the end of the file".into());
     }
     if count > MAX_ENTRIES {
         return Err(format!("the archive has {count} files, more than {MAX_ENTRIES}").into());
     }
+    // What follows the header, the table and the long names counts for the key, wherever the header
+    // says that the data is. Only the low byte of the size does.
+    let before = pos + HEADER_SIZE + count * ENTRY_SIZE + names;
+    let data_size = source.len().wrapping_sub(before) as u8;
     let table = source.read(pos + HEADER_SIZE, count * ENTRY_SIZE)?;
     let table = table.as_chunks::<{ ENTRY_SIZE as usize }>().0;
     let (encoding, warning) = match asked {
@@ -166,16 +172,18 @@ pub fn read_entries(
     let mut entries = Vec::new();
     for raw in table {
         let name = encoding.decode(stored_name(raw));
-        let [encrypted, offset, size] = [20, 24, 28].map(|at| u64::from(u32_at(raw, at)));
+        let flag = u32_at(raw, 20);
+        let [offset, size] = [24, 28].map(|at| u64::from(u32_at(raw, at)));
         let offset = pos + data + offset;
         if offset + size > source.len() {
             return Err(format!("{} runs past the end of the file", escape(&name)).into());
         }
         entries.push(Entry {
             name,
-            encrypted: encrypted != 0,
+            encrypted: flag != 0,
             offset,
             size,
+            keys: key.map(|key| runtime_keys(key, data_size, flag)),
         });
     }
     Ok((entries, warning))
@@ -186,8 +194,9 @@ fn stored_name(entry: &[u8; ENTRY_SIZE as usize]) -> &[u8] {
     name.split(|byte| *byte == 0).next().unwrap_or_default()
 }
 
-/// The only archive that the runtime can start, or the first one when nothing in the file runs.
-fn only_archive(source: &mut Source) -> Result<u64, String> {
+/// The only archive that the runtime can start, with the key in its options, or the first one when
+/// nothing in the file runs.
+fn only_archive(source: &mut Source) -> Result<(u64, Option<u32>), String> {
     let found = find_archives(source)?;
     if found.count > 1 {
         let listed: Vec<_> = found
@@ -208,14 +217,15 @@ fn only_archive(source: &mut Source) -> Result<u64, String> {
     }
     match found.startable.front() {
         Some(&(pos, false)) => {
-            if source.read(0, 2)? == b"MZ" {
-                runtime::check(source, pos)?;
-            }
-            Ok(pos)
+            let is_program = source.read(0, 2)? == b"MZ";
+            let key = is_program
+                .then(|| runtime::check(source, pos))
+                .transpose()?;
+            Ok((pos, key))
         }
         Some((_, true)) => Err(PACK2_REFUSED.to_owned()),
         // Without start.ax nothing here runs, but the files can still be listed.
-        None => found.plain.ok_or_else(|| {
+        None => found.plain.map(|pos| (pos, None)).ok_or_else(|| {
             let missing = "no DPMX archive found, this isn't an HSP executable";
             if found.pack2 { PACK2_REFUSED } else { missing }.to_owned()
         }),

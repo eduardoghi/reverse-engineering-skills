@@ -49,9 +49,11 @@ pub fn extract(
         if is_script && entry.size > MAX_SCRIPT {
             mark = Some(TOO_LARGE);
         } else if is_script {
-            // The script's key comes back from its header, encrypted or not.
+            // An .ax is decoded even when it isn't marked as encrypted.
             let mut data = source.read(entry.offset, entry.size)?;
-            mark = scramble::decode(&mut data).err().map(|_| SCRAMBLED);
+            mark = scramble::decode(&mut data, entry.keys)
+                .err()
+                .map(|_| SCRAMBLED);
             script = mark.is_none().then_some(data);
         }
         // The bytes aren't the file, so its name mustn't make them look like it.
