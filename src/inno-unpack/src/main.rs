@@ -46,7 +46,8 @@ Usage:
   inno-unpack code FILE [--dump OUT]            names and strings in the compiled [Code] script
   inno-unpack disasm FILE [--proc NAME]         disassemble that script
   inno-unpack engine FILE OUT                   write the setup engine stored in the installer
-  inno-unpack extract FILE DIR [--only GLOB]... write the embedded files and verify their hashes
+  inno-unpack extract FILE DIR [--only GLOB]... [--threads N]
+                                                write the embedded files and verify their hashes
 ";
 
 const DETAILS: &str = "\
@@ -55,6 +56,7 @@ Options:
   --dump OUT        also write the compiled script to this file
   --proc NAME       only this procedure or event, in any case
   --only GLOB       only the destinations that match, in any case. It can repeat, and * also crosses \\
+  --threads N       from 1 to 64 (default 4, or fewer on a machine with fewer processors)
   -h, --help        show this help
   --version         show the version
 
@@ -74,7 +76,7 @@ Limits:
   256 MiB for a block of metadata or the engine, compressed or not, and 16 MiB for the compiled script
   1048576 entries to show or extract, and 16777216 of any kind
   1 GiB of output
-  2 GiB for the dictionary of a chunk
+  2 GiB for the dictionary of a chunk, and 256 MiB for the ones of all the threads together unless one alone is larger
   4 GiB read or decompressed again because files or chunks overlap
   32767 characters for a destination
   16777216 iterations to turn a password into a key
@@ -103,6 +105,7 @@ struct Options {
     dump: Option<OsString>,
     proc: Option<String>,
     only: Vec<String>,
+    threads: Option<usize>,
 }
 
 enum Request {
@@ -159,6 +162,19 @@ fn parse(mut args: lexopt::Parser) -> std::result::Result<Request, String> {
             (Long("only"), Some(Action::Extract)) => {
                 options.only.push(unicode(args.value().map_err(shown)?)?);
             }
+            (Long("threads"), Some(Action::Extract)) => {
+                let value = args.value().map_err(shown)?;
+                let count = value.to_str().and_then(|value| value.parse().ok());
+                let Some(count) = count.filter(|count| (1..=extract::MAX_THREADS).contains(count))
+                else {
+                    return Err(format!(
+                        "--threads takes a number from 1 to {}, not {}",
+                        extract::MAX_THREADS,
+                        escape_os(&value)
+                    ));
+                };
+                options.threads = Some(count);
+            }
             (arg, _) => return Err(shown(arg.unexpected())),
         }
     }
@@ -201,7 +217,7 @@ fn run(request: &Request, out: &mut Output) -> Result<u8> {
         }
         Action::Engine => engine::engine(&setup, target, out)?,
         Action::Extract => {
-            if !extract::extract(&setup, file, target, &options.only, out)? {
+            if !extract::extract(&setup, file, target, &options.only, options.threads, out)? {
                 return Ok(INCOMPLETE);
             }
         }

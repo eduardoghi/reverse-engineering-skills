@@ -1,12 +1,16 @@
-//! The command `extract`. Files are published one at a time and only when they are complete.
+//! The command `extract`. Chunks are decompressed at the same time on several threads, but files are published in the
+//! order of the installer, one at a time. An error or an interruption therefore leaves the same files that a single thread
+//! would have left up to there.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, mpsc};
+use std::thread;
+use std::time::Duration;
 
 use sha2::Digest as _;
 
@@ -21,10 +25,15 @@ use crate::output::{Output, fold};
 use crate::report::{FILE_DEST, FILE_DONTVERIFY};
 use crate::setup::{Digest, Location, Setup};
 
+pub const MAX_THREADS: usize = 64;
+/// More of them rarely help, because a solid installer has a single chunk.
+const THREADS: usize = 4;
 /// The compiler filters files in pieces of this size.
 const PIECE: usize = 1 << 16;
 /// Bytes that may be read or decompressed again because files or chunks overlap, which no compiler makes them do.
 const MAX_REPEATED: u64 = 1 << 32;
+/// Dictionaries that may be in memory at once. A single larger one still gets its turn, alone.
+const MEMORY: u64 = 1 << 28;
 /// The longest path of Windows, in UTF-16 units.
 const MAX_PATH: usize = 0x7FFF;
 
@@ -46,7 +55,7 @@ struct Target {
 
 /// The data of a file and where it goes.
 struct Job {
-    /// Place in the order in which files are published, which also names the incomplete file.
+    /// Place in the order in which files are published.
     order: usize,
     location: Location,
     targets: Vec<Target>,
@@ -329,6 +338,47 @@ impl<'a> Publisher<'a> {
     }
 }
 
+/// Limits the memory of the dictionaries in use at the same time.
+struct Gate {
+    left: Mutex<u64>,
+    freed: Condvar,
+}
+
+/// The right to a part of that memory, given back when this is dropped.
+struct Pass<'a>(&'a Gate, u64);
+
+impl Gate {
+    fn new() -> Self {
+        Gate {
+            left: Mutex::new(MEMORY),
+            freed: Condvar::new(),
+        }
+    }
+
+    fn left(&self) -> MutexGuard<'_, u64> {
+        self.left.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn enter(&self, memory: u64, check: impl Fn() -> Result<()>) -> Result<Pass<'_>> {
+        let memory = memory.min(MEMORY);
+        let mut left = self.left();
+        while *left < memory {
+            check()?;
+            let waited = self.freed.wait_timeout(left, Duration::from_millis(100));
+            left = waited.unwrap_or_else(PoisonError::into_inner).0;
+        }
+        *left -= memory;
+        Ok(Pass(self, memory))
+    }
+}
+
+impl Drop for Pass<'_> {
+    fn drop(&mut self) {
+        *self.0.left() += self.1;
+        self.0.freed.notify_all();
+    }
+}
+
 enum Hasher {
     Sha1(sha1::Sha1),
     Sha256(sha2::Sha256),
@@ -361,30 +411,74 @@ impl Hasher {
     }
 }
 
-/// Reads the files of a chunk one after the other.
-struct Reader<'a> {
+/// What the threads share.
+struct Pool<'a> {
     setup: &'a Setup,
     staging: &'a Path,
+    chunks: &'a [Chunk<'a>],
+    next: AtomicUsize,
+    /// The earliest file that failed. Work on later ones is useless.
+    stop: AtomicUsize,
+    gate: Gate,
+}
+
+impl Pool<'_> {
+    fn check(&self, order: usize) -> Result<()> {
+        // An earlier error is the one that gets reported.
+        if order > self.stop.load(Ordering::Relaxed) {
+            return Err(Error::Interrupted);
+        }
+        stop_when_interrupted()
+    }
+
+    /// Takes chunks until there are none left, and sends what became of each file.
+    fn work(&self, results: &mpsc::Sender<(usize, Result<Outcome>)>) {
+        while let Some(chunk) = self.chunks.get(self.next.fetch_add(1, Ordering::Relaxed)) {
+            let mut reader = Reader {
+                pool: self,
+                chunk,
+                decoder: None,
+                position: 0,
+            };
+            for job in chunk.jobs {
+                let result = reader.extract(job);
+                let failed = result.is_err();
+                if failed {
+                    self.stop.fetch_min(job.order, Ordering::Relaxed);
+                }
+                if results.send((job.order, result)).is_err() || failed {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// Reads the files of a chunk one after the other.
+struct Reader<'a> {
+    pool: &'a Pool<'a>,
     chunk: &'a Chunk<'a>,
-    decoder: Option<Box<dyn Read + 'a>>,
+    decoder: Option<(Box<dyn Read + 'a>, Pass<'a>)>,
     /// How much of the chunk the decoder has given.
     position: u64,
 }
 
 impl Reader<'_> {
     fn read(&mut self, block: &mut [u8], job: &Job) -> Result<()> {
-        stop_when_interrupted()?;
+        self.pool.check(job.order)?;
         if self.decoder.is_none() {
+            let setup = self.pool.setup;
             let cipher = if job.location.encrypted {
-                self.setup
-                    .chunk_cipher(job.location.first_slice, job.location.start_offset)
+                setup.chunk_cipher(job.location.first_slice, job.location.start_offset)
             } else {
                 None
             };
-            let source = &self.setup.source;
-            self.decoder = Some(Opened::new(source, &self.chunk.place, cipher)?.start()?);
+            let opened = Opened::new(&setup.source, &self.chunk.place, cipher)?;
+            let gate = &self.pool.gate;
+            let pass = gate.enter(opened.memory(), || self.pool.check(job.order))?;
+            self.decoder = Some((opened.start()?, pass));
         }
-        if let Some(decoder) = &mut self.decoder {
+        if let Some((decoder, _)) = &mut self.decoder {
             decoder.read_exact(block).map_err(corrupt)?;
         }
         self.position += block.len() as u64;
@@ -407,12 +501,12 @@ impl Reader<'_> {
     /// Writes a file under a temporary name, restoring its bytes, and checks its hash.
     fn extract(&mut self, job: &Job) -> Result<Outcome> {
         let file = &job.location;
-        if file.encrypted && !self.setup.is_unlocked() {
+        if file.encrypted && !self.pool.setup.is_unlocked() {
             return Ok(Outcome::Locked);
         }
         let mut block = vec![0; PIECE];
         self.seek(&mut block, job)?;
-        let path = self.staging.join(job.order.to_string());
+        let path = self.pool.staging.join(job.order.to_string());
         let mut output = File::create_new(&path).map_err(at(&path))?;
         let mut hasher = Hasher::new(file.digest_kind);
         let mut address = 0u32;
@@ -442,21 +536,24 @@ fn first(block: &mut [u8], left: u64) -> &mut [u8] {
     block.get_mut(..size).unwrap_or_default()
 }
 
-/// Extracts the files in order, up to the first error.
-fn run(setup: &Setup, staging: &Path, chunks: &[Chunk], publisher: &mut Publisher) -> Result<()> {
-    for chunk in chunks {
-        let mut reader = Reader {
-            setup,
-            staging,
-            chunk,
-            decoder: None,
-            position: 0,
+type Results = mpsc::Receiver<(usize, Result<Outcome>)>;
+
+/// Publishes the files in order while other threads finish them in any other, up to the first error.
+fn publish(jobs: &[Job], results: &Results, publisher: &mut Publisher) -> Result<()> {
+    // Finished files that wait for an earlier one.
+    let mut waiting = BTreeMap::new();
+    for job in jobs {
+        let result = loop {
+            if let Some(result) = waiting.remove(&job.order) {
+                break result;
+            }
+            match results.recv() {
+                Ok((order, result)) => waiting.insert(order, result),
+                Err(_) => return Err(Error::Other("can't start a thread".to_owned())),
+            };
         };
-        for job in chunk.jobs {
-            let outcome = reader.extract(job)?;
-            stop_when_interrupted()?;
-            publisher.publish(job, &outcome)?;
-        }
+        stop_when_interrupted()?;
+        publisher.publish(job, &result?)?;
     }
     Ok(())
 }
@@ -467,6 +564,7 @@ pub fn extract(
     installer: &OsStr,
     folder: &OsStr,
     only: &[String],
+    threads: Option<usize>,
     out: &mut Output,
 ) -> Result<bool> {
     if setup.table.data_offset == 0 {
@@ -474,12 +572,36 @@ pub fn extract(
     }
     // Without a handler, an interruption would leave the temporary directory behind.
     let _ = ctrlc::try_set_handler(|| INTERRUPTED.store(true, Ordering::Relaxed));
+    let threads = threads.unwrap_or_else(|| {
+        let available = thread::available_parallelism();
+        available.map_or(1, |count| count.get().min(THREADS))
+    });
     let mut root = Root::create(Path::new(folder), Path::new(installer)).map_err(at(folder))?;
     let jobs = plan(setup, &mut root, only)?;
     let chunks = chunks(setup, &jobs)?;
     let staging = staging_folder(&root.path)?;
+    let pool = Pool {
+        setup,
+        staging: &staging,
+        chunks: &chunks,
+        next: AtomicUsize::new(0),
+        stop: AtomicUsize::new(usize::MAX),
+        gate: Gate::new(),
+    };
     let mut publisher = Publisher::new(&staging);
-    let done = run(setup, &staging, &chunks, &mut publisher);
+    let done = thread::scope(|scope| {
+        let (sender, results) = mpsc::channel();
+        for _ in 0..threads.min(chunks.len()) {
+            let (sender, pool) = (sender.clone(), &pool);
+            // With fewer threads than asked for, the ones that started do all the work.
+            let _ = thread::Builder::new().spawn_scoped(scope, move || pool.work(&sender));
+        }
+        drop(sender);
+        let done = publish(&jobs, &results, &mut publisher);
+        // After an error, what the threads still do is useless.
+        pool.stop.store(0, Ordering::Relaxed);
+        done
+    });
     let cleaned = fs::remove_dir_all(&staging).map_err(at(&staging));
     done.and(cleaned)?;
     let Publisher {
@@ -498,4 +620,68 @@ pub fn extract(
         "{written} files written to {root}, {skipped} skipped, {failed} failed{kept}"
     ))?;
     Ok(skipped == 0 && failed == 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn files_are_published_in_order_up_to_the_first_error() {
+        let name = format!("inno-unpack-publish-{}", std::process::id());
+        let root = std::env::temp_dir().join(name);
+        fs::create_dir_all(&root).unwrap();
+        let staging = staging_folder(&root).unwrap();
+        let jobs: Vec<Job> = ["a/0", "a/1", "b/2", "b/3"]
+            .into_iter()
+            .enumerate()
+            .map(|(order, name)| {
+                fs::write(staging.join(order.to_string()), name).unwrap();
+                let location = Location {
+                    first_slice: 0,
+                    last_slice: 0,
+                    start_offset: 0,
+                    chunk_suboffset: 0,
+                    size: 3,
+                    compressed_size: 3,
+                    digest: Vec::new(),
+                    digest_kind: Digest::Sha256,
+                    call_filter: false,
+                    encrypted: false,
+                    compressed: false,
+                };
+                Job {
+                    order,
+                    location,
+                    targets: vec![Target {
+                        path: Path::new(name).into(),
+                        unchecked: false,
+                    }],
+                }
+            })
+            .collect();
+        let complete = || Ok(Outcome::Complete { matches: true });
+        let (sender, results) = mpsc::channel();
+        sender.send((3, complete())).unwrap();
+        sender.send((1, complete())).unwrap();
+        sender.send((2, fail("broken"))).unwrap();
+        sender.send((0, complete())).unwrap();
+        let mut publisher = Publisher::new(&staging);
+        let error = publish(&jobs, &results, &mut publisher).unwrap_err();
+        assert!(matches!(error, Error::Installer(message) if message == "broken"));
+        assert_eq!(fs::read(root.join("a/0")).unwrap(), b"a/0");
+        assert_eq!(fs::read(root.join("a/1")).unwrap(), b"a/1");
+        assert!(!root.join("b").exists());
+        assert_eq!(publisher.written.len(), 2);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_dictionary_larger_than_the_budget_waits_for_its_turn() {
+        let gate = Gate::new();
+        let small = gate.enter(1, || Ok(())).unwrap();
+        assert!(gate.enter(u64::MAX, || Err(Error::Interrupted)).is_err());
+        drop(small);
+        assert!(gate.enter(u64::MAX, || Err(Error::Interrupted)).is_ok());
+    }
 }

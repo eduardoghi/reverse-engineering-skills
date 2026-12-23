@@ -106,6 +106,15 @@ impl<'a> Opened<'a> {
         })
     }
 
+    /// Memory the decoder will take, apart from small tables.
+    pub fn memory(&self) -> u64 {
+        match self.method {
+            Method::Lzma | Method::Lzma2 => self.dictionary.into(),
+            Method::Bzip2 => 4 << 20,
+            Method::Stored | Method::Zip => 0,
+        }
+    }
+
     pub fn start(self) -> Result<Box<dyn Read + 'a>> {
         let (props, dictionary) = (self.props, self.dictionary);
         let input = BufReader::with_capacity(BUFFER, self.input);
