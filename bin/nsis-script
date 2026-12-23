@@ -10,10 +10,10 @@ registry keys it writes. Jumps, comparisons and page logic are counted, not prin
 this says what an installer can do and not when. --strings prints the string table too.
 
 Reads NSIS 3 Unicode installers compressed with LZMA or deflate, or not compressed.
-ANSI installers and bzip2 are refused, and the opcodes differ before NSIS 3. Opcodes are
-named as the standard distribution of NSIS numbers them. The logging distribution, built
-with NSIS_CONFIG_LOG, adds LogText as opcode 63 and moves every later opcode one up, so
-in its installers the names from 63 on are off by one.
+ANSI installers and bzip2 are refused, and the opcodes differ before NSIS 3. A build of
+NSIS with NSIS_CONFIG_LOG, the logging distribution, adds LogText as opcode 63 and moves
+every later opcode one up. A text in the code of its installers tells them from the others.
+An opcode without a name prints with its number in the standard distribution.
 
 Each instruction prints its parameters in the order of the script, with "" for an empty one
 followed by others. A language string, $(name) in the script, prints its text, as a whole
@@ -28,6 +28,7 @@ prints and the code of the installer is packed, since where its sections start c
 Everything in the file is treated as untrusted. Strings are escaped before printing.
 """
 import argparse
+import contextlib
 import lzma
 import os
 import re
@@ -58,8 +59,11 @@ PAGE_SIZE, PAGE_CODE = 64, 8
 # the flags it can set. The address of the code of a section isn't one of them.
 PAGE_KINDS, SECTION_FIELDS, EXEC_FLAGS = 7, (0, 1, 2, 5), 14
 SECTION_CODE, SECTION_NAME = 12, 24
-# Windows takes no more sections than these in a program.
-EXECUTABLE, MAX_PE_SECTIONS = 0x20000000, 96
+# The sections with the code and the texts of the installer in every build, and how much of the file is looked at for them. The
+# ones of the official builds are in its first MiB.
+CODE_SECTIONS, MAX_STUB = (b".text\0\0\0", b".rdata\0\0", b".data\0\0\0"), 1 << 24
+# What the code of LogSet writes in the log.
+LOG_MARK = "settings logging to %d".encode("utf-16-le")
 # The size of a section in the official ANSI builds, 8192 being the length of the large-strings one.
 ANSI_SECTIONS = {SECTION_NAME + 1024, SECTION_NAME + 8192}
 MULTIPLY = re.compile(rb"(?=\x69[\xc0-\xff](..\0\0))", re.DOTALL)
@@ -83,6 +87,8 @@ RUNTIME_STRLEN, LARGE_RUNTIME_STRLEN = 1024, 8192
 LANG_CODE, SHELL_CODE, VAR_CODE, SKIP_CODE = 1, 2, 3, 4
 VARIABLES = {20: "$CMDLINE", 21: "$INSTDIR", 22: "$OUTDIR", 23: "$EXEDIR", 24: "$LANGUAGE", 25: "$TEMP", 26: "$PLUGINSDIR",
              27: "$EXEPATH", 28: "$EXEFILE", 29: "$HWNDPARENT", 30: "$_CLICK", 31: "$_OUTDIR"}
+# LogText, which only a build with NSIS_CONFIG_LOG has, as opcode 63, gets a number here that none can have.
+LOG_TEXT = 1 << 32
 # Opcode names, with the parameters that hold strings, as fileform.h of the exehead numbers them
 # without NSIS_CONFIG_LOG. Anything else is only counted. 66 is a free slot since 3.06, and
 # GetLabelAddress and GetFunctionAddress never reach the installer, since makensis turns them
@@ -101,7 +107,7 @@ OPCODES = {1: ("Return", ()), 2: ("Nop", ()), 3: ("Abort", (0,)), 4: ("Quit", ()
            52: ("ReadReg", (1, 2)), 53: ("EnumReg", (2,)), 54: ("FileClose", ()), 55: ("FileOpen", (3,)), 56: ("FileWrite", ()),
            57: ("FileRead", ()), 58: ("FileSeek", ()), 59: ("FindClose", ()), 60: ("FindNext", ()), 61: ("FindFirst", (2,)),
            62: ("WriteUninstaller", (0,)), 63: ("SectionSet", ()), 64: ("InstTypeSet", ()), 65: ("GetOSInfo", ()),
-           67: ("LockWindow", ()), 68: ("FileWriteUTF16", ()), 69: ("FileReadUTF16", ())}
+           67: ("LockWindow", ()), 68: ("FileWriteUTF16", ()), 69: ("FileReadUTF16", ()), LOG_TEXT: ("LogText", ())}
 PRINTED = {3, 10, 11, 16, 17, 18, 20, 21, 23, 27, 40, 41, 44, 45, 46, 48, 50, 51, 55, 61, 62}
 RETURN, SET_FLAG, SECTION_SET = 1, 13, 63
 RMDIR, READ_ENV, REGISTER_DLL, WRITE_INI, DELETE_REG, WRITE_REG, FILE_OPEN = 23, 27, 44, 48, 50, 51, 55
@@ -608,39 +614,32 @@ def read_header(data):
     raise NsisError("the header isn't LZMA or deflate, or it is corrupt")
 
 
-def executable_parts(stub):
-    """The parts of the installer that hold code. The rest, such as an icon, is data the author chooses. Without the headers of a
-    program, which Windows would refuse, it is all of it."""
-    try:
+def program_parts(stub):
+    """What Windows loads of the sections that hold the code and the texts in every build. Anything else, such as the resources, the
+    end of a section that isn't loaded or what follows the program, can change while the code stays the same."""
+    places = {}
+    with contextlib.suppress(struct.error):
         pe = struct.unpack_from("<I", stub, 0x3C)[0]
-        if stub[pe:pe + 4] != b"PE\0\0":
-            return [stub]
-        count, optional = struct.unpack_from("<H12xH", stub, pe + 6)
-        if count > MAX_PE_SECTIONS:
-            return [stub]
-        sections = [struct.unpack_from("<16x2I12xI", stub, pe + 24 + optional + 40 * index) for index in range(count)]
-    except struct.error:
-        return [stub]
-    parts = []
-    for start, end in sorted((offset, offset + size) for size, offset, flags in sections if flags & EXECUTABLE):
-        if parts and start <= parts[-1][1]:
-            parts[-1][1] = max(parts[-1][1], end)
-        else:
-            parts.append([start, end])
-    return [stub[start:end] for start, end in parts]
+        signature, count, optional = struct.unpack_from("<4s2xH12xH", stub, pe)
+        if signature == b"PE\0\0":
+            for index in range(count):
+                name, loaded, size, offset = struct.unpack_from("<8sI4xII", stub, pe + 24 + optional + 40 * index)
+                places.setdefault(name, slice(offset, offset + min(loaded, size)))
+    return [stub[places[name]] for name in CODE_SECTIONS if name in places]
 
 
 def section_size(stub):
     """The size of a section in the code of the installer, or 0 when it isn't there, as in a packed one.
 
     It reaches a section with imul r32, r32, size, and no other number that the official builds multiply by is larger."""
-    return max((int.from_bytes(found[1], "little") for code in executable_parts(stub) for found in MULTIPLY.finditer(code)),
-               default=0)
+    numbers = (int.from_bytes(found[1], "little") for part in program_parts(stub) for found in MULTIPLY.finditer(part))
+    return max(numbers, default=0)
 
 
 class Script:
-    def __init__(self, header):
-        self.header = header
+    def __init__(self, header, logs=False):
+        """logs says that the installer comes from a build with NSIS_CONFIG_LOG."""
+        self.header, self.logs = header, logs
         if len(header) < COMMON_HEADER:
             raise NsisError("header is too short")
         blocks = [struct.unpack_from("<II", header, 4 + index * 8) for index in range(8)]
@@ -891,8 +890,11 @@ class Script:
         return [text if text else '""' for text in texts[:last]]
 
     def entries(self):
+        """Each instruction, with the number that its opcode has in the standard distribution."""
         for index in range(self.entries_count):
             entry = struct.unpack_from("<7i", self.header, self.entries_offset + index * ENTRY_SIZE)
+            if self.logs and entry[0] >= SECTION_SET:
+                entry = (entry[0] - 1 if entry[0] > SECTION_SET else LOG_TEXT, *entry[1:])
             opcode, first, _, third = entry[:4]
             self.hidden += (any(entry[1 + field] > self.entries_count for field in TARGETS.get(opcode, ()))
                             or opcode == SECTION_SET and third < 0 and -third - 1 not in SECTION_FIELDS
@@ -936,12 +938,14 @@ def main():
     try:
         with open(args.file, "rb") as source:
             data = source.read()
-        script = Script(read_header(data))
+        header = read_header(data)
+        stub = data[:min(first_header(data), MAX_STUB)]
+        script = Script(header, any(LOG_MARK in part for part in program_parts(stub)))
     except (NsisError, OSError, struct.error) as error:
         print(f"nsis-script: {error}", file=sys.stderr)
         return 2
     unchecked = False
-    size = section_size(data[:first_header(data)])
+    size = section_size(stub)
     if size in ANSI_SECTIONS:
         print("nsis-script: the code of this installer is of an ANSI build, only Unicode ones can be read", file=sys.stderr)
         return 2

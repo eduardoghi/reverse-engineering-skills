@@ -137,6 +137,24 @@ def framed(body, size, stub=b"MZ" + bytes(510)):
     return stub + first + body
 
 
+def program(*sections):
+    """A program with these sections. Each one has a name, what Windows loads of it and, if any, the rest of it in the file."""
+    # The time in the headers reads as imul eax, eax, 65535, which isn't code.
+    data = struct.pack("<2s58xI4sHHI8x3H", b"MZ", 64, b"PE\0\0", 0x14C, len(sections), 0xFFFFC069, 2, 0, 0x10B)
+    start, contents = len(data) + 40 * len(sections), b""
+    for name, loaded, *rest in sections:
+        content = b"".join([loaded, *rest])
+        data += struct.pack("<8s4I16x", name, len(loaded), 4096, len(content), start + len(contents))
+        contents += content
+    data += contents
+    return data + bytes(-len(data) % 512)
+
+
+def multiplies_by(number):
+    """The code of an installer, imul eax, eax, number."""
+    return program((b".text", b"\x69\xc0" + struct.pack("<I", number)))
+
+
 def signed(value):
     """A 32-bit parameter such as a root key, as the signed field of an entry."""
     return value - (1 << 32) if value >= 1 << 31 else value
@@ -207,6 +225,21 @@ class Output(ToolCase):
 
     def test_unknown_opcode_is_counted_by_number(self):
         self.assertIn("1\top99", self.result([(99, 0)]))
+
+    def test_the_logging_distribution_numbers_its_instructions_apart(self):
+        # LogText "a.txt", two of LockWindow and an opcode without a name.
+        block = header([(63, 0, "a.txt"), (68, 0), (68, 1), (71,), (RET,)])
+        text = "settings logging to %d".encode("utf-16-le")
+        # Only what Windows loads of the sections with the code tells such an installer.
+        cases = [(program((b".data", text)), {"LogText": 1, "LockWindow": 2, "op70": 1, "Return": 1})]
+        cases += [(stub, {"SectionSet": 1, "FileWriteUTF16": 2, "op71": 1, "Return": 1})
+                  for stub in (program((b".rsrc", text)), program((b".data", b"", text)), program() + text.ljust(512, b"\0"))]
+        for stub, expected in cases:
+            with self.subTest(expected=expected):
+                code, out, err = self.run_tool(framed(struct.pack("<I", len(block)) + block, len(block), stub))
+                self.assertEqual((code, err), (0, ""))
+                counts = (line.split("\t") for line in out.split("[Instructions]\n")[1].splitlines())
+                self.assertEqual({name: int(count) for count, name in counts}, expected)
 
     def test_variables_are_spelled_out(self):
         cases = (("\x03耕", "$INSTDIR"), ("\x03肀", "$0"), ("\x03肁", "$1"), ("\x03肊", "$R0"), ("\x03肙", "$TEMP"))
@@ -525,8 +558,7 @@ class Failures(ToolCase):
         body = struct.pack("<I", len(block)) + block
         for multiplier, expected in ((size, 0), (2 * size, 2)):
             with self.subTest(multiplier=multiplier):
-                stub = (b"MZ" + bytes(62) + b"\x69\xc0" + struct.pack("<I", multiplier)).ljust(512, b"\0")
-                code, _, err = self.run_tool(framed(body, len(block), stub))
+                code, _, err = self.run_tool(framed(body, len(block), multiplies_by(multiplier)))
                 self.assertEqual(code, expected, err)
                 self.assertNotIn("is packed", err)
         # Without that number in the code the script still prints, and the status says that it wasn't checked.
@@ -544,12 +576,8 @@ class Failures(ToolCase):
                 struct.pack_into("<II", block, 4 + 8 * index, offset + size, number)
         struct.pack_into("<I", block, 4 + 8 + 4, 1)
         block[COMMON_HEADER:COMMON_HEADER] = bytes(size)
-        section = "<8s6IHHI"
-        stub = b"MZ".ljust(0x3C, b"\0") + struct.pack("<I", 64) + b"PE\0\0" + struct.pack("<HH12xHH", 0x14C, 2, 0, 0)
-        stub += struct.pack(section, b".text", 512, 0, 512, 512, 0, 0, 0, 0, 0x60000020)
-        stub += struct.pack(section, b".rsrc", 512, 0, 512, 1024, 0, 0, 0, 0, 0x40000040)
-        code_part, data_part = (b"\x69\xc0" + struct.pack("<I", number) for number in (size, 4096))
-        stub = stub.ljust(512, b"\0") + code_part.ljust(512, b"\0") + data_part.ljust(512, b"\0")
+        code_part, icon = (b"\x69\xc0" + struct.pack("<I", number) for number in (size, 4096))
+        stub = program((b".text", code_part), (b".rsrc", icon))
         code, _, err = self.run_tool(framed(struct.pack("<I", len(block)) + block, len(block), stub))
         self.assertEqual((code, err), (0, ""))
 
@@ -731,8 +759,7 @@ class Failures(ToolCase):
         block = header([(DELETE, "a.txt"), (RET,)])
         for size, expected in ((24 + 1024, 2), (24 + 8192, 2), (24 + 2048, 0), (24 + 16384, 0)):
             with self.subTest(size=size):
-                stub = (b"MZ" + bytes(62) + b"\x69\xc0" + struct.pack("<I", size)).ljust(512, b"\0")
-                code, out, err = self.run_tool(framed(struct.pack("<I", len(block)) + block, len(block), stub))
+                code, out, err = self.run_tool(framed(struct.pack("<I", len(block)) + block, len(block), multiplies_by(size)))
                 self.assertEqual(code, expected, err)
                 self.assertEqual("ANSI" in err, bool(expected))
 
@@ -835,9 +862,8 @@ class OfficialBuilds(ToolCase):
         with open(os.path.join(FIXTURES, entry["file"]), "rb") as source:
             data = lzma.decompress(source.read())
         self.assertEqual(hashlib.sha256(data).hexdigest(), entry["trimmed"]["sha256"])
-        # The trimmed copy has zeros where the code of the installer was, and the tool takes the size of a section from
-        # there, imul eax, eax, 2072 in these builds.
-        return data[:64] + b"\x69\xc0" + struct.pack("<I", 2072) + data[70:]
+        # The trimmed copy has zeros where the code of the installer was. A section takes 2072 bytes in these builds.
+        return multiplies_by(2072) + data[512:]
 
     def readable(self):
         return {name: entry for name, entry in official_fixtures().items()
@@ -877,15 +903,13 @@ class OfficialBuilds(ToolCase):
         # installer only looks for its first header at multiples of 512.
         fixtures = self.readable()
         decoy, real = self.unpack(fixtures["3.13-stored"]), self.unpack(fixtures["3.13-lzma"])
-        stub = b"MZ" + bytes(438) + decoy
-        stub += bytes(-len(stub) % 512)
+        stub = program((b".text", b"\x69\xc0" + struct.pack("<I", 2072)), (b".rsrc", decoy))
         code, out, err = self.run_tool(stub + real)
         self.assertEqual(code, 0, err)
         self.assertEqual(out, self.run_tool(real)[1])
-        code, _, err = self.run_tool(b"MZ" + bytes(438) + decoy)
+        code, _, err = self.run_tool(stub)
         self.assertEqual(code, 2)
-        # The trimmed copy keeps the zeros of the stub before its header.
-        self.assertIn(f"the only NSIS header, at {440 + decoy.find(MAGIC) - 4:#x}, isn't at a multiple of 512", err)
+        self.assertIn(f"the only NSIS header, at {stub.find(MAGIC) - 4:#x}, isn't at a multiple of 512", err)
 
     def test_flags_of_another_build_are_named(self):
         data = bytearray(installer(header([(DELETE, "a"), (RET,)]), "solid"))
