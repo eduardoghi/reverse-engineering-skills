@@ -1,0 +1,3 @@
+[env]
+# An installed Unicorn, of any version, would be linked in place of the one in the lockfile.
+UNICORN_NO_PKG_CONFIG = "1"
