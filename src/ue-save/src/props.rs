@@ -37,9 +37,10 @@ pub fn print(
     let (header, versions) = header(&mut at, data)?;
     out.line(0, &header)?;
     if versions.has_extensions() {
-        return Err(Error::Fatal(
-            "property tags of UE 5.4 and newer aren't read".to_owned(),
-        ));
+        // What UObject writes before its properties, a set of flags and one byte for one of them.
+        if at.u8(data)? & 2 != 0 {
+            at.skip(1)?;
+        }
     }
     let before = out.left();
     let mut listing = Listing {
@@ -254,6 +255,11 @@ impl<D: Data, W: Write> Listing<'_, D, W> {
             _ => "fields",
         };
         let note = match self.inside(&mut at, inside, depth, indent, level) {
+            // Here Unreal says that it is a list, so this isn't a wrong guess by the name of the struct.
+            Err(Error::Malformed(reason)) if tag.binary == Some(false) => {
+                self.unreadable += 1;
+                format!("(unreadable: {reason})")
+            }
             Err(Error::Malformed(reason)) => format!("(not a tagged property list: {reason})"),
             Ok(()) if at.left() > 0 => {
                 format!("({} bytes after the {after} aren't read)", at.left())
@@ -267,6 +273,7 @@ impl<D: Data, W: Write> Listing<'_, D, W> {
     fn value(&mut self, at: &mut Cursor, tag: &Tag, depth: i64) -> Result<Inside> {
         let (data, line) = (&mut *self.data, &mut self.line);
         match tag.kind.as_str() {
+            _ if tag.skipped => line.push_str("(skipped, it has no value)"),
             "BoolProperty" => push!(line, "{}", tag.truth),
             "IntProperty" => push!(line, "{}", at.i32(data)?),
             "UInt32Property" => push!(line, "{}", at.u32(data)?),
@@ -287,13 +294,13 @@ impl<D: Data, W: Write> Listing<'_, D, W> {
             "StructProperty" => {
                 let name = tag.inner.as_deref().unwrap_or_default();
                 match Native::find(name, tag.size) {
-                    Some(native) => {
+                    Some(native) if tag.binary != Some(false) => {
                         native.append(line, at.take(data, tag.size as usize)?);
                     }
-                    None if depth > 0 => {
+                    _ if depth > 0 && tag.binary != Some(true) => {
                         return Ok(Inside::Fields(SOFT_PATHS.contains(&name)));
                     }
-                    None => return Ok(Inside::Unread),
+                    _ => return Ok(Inside::Unread),
                 }
             }
             _ => return Ok(Inside::Unread),
@@ -329,20 +336,26 @@ impl<D: Data, W: Write> Listing<'_, D, W> {
 
     /// Finds out how the `count` structs of an array are written.
     fn structs(&mut self, at: &mut Cursor, tag: &Tag, count: u64) -> Result<Inside> {
-        // Unreal writes a tag that repeats the array's name before the items from package version 500
-        // on, but some games' saves leave it out, so look for it.
-        let mut probe = *at;
-        if tried(probe.name(self.data))?.as_ref() != Some(&tag.name)
-            || tried(probe.name(self.data))?.as_deref() != Some("StructProperty")
-        {
-            return Ok(Inside::Lists(count, false));
+        let mut size = at.left();
+        let mut item = tag.item.clone();
+        if !self.versions.has_complete_types() {
+            // Unreal writes a tag that repeats the array's name before the items from package
+            // version 500 on, but some games' saves leave it out, so look for it.
+            let mut probe = *at;
+            if tried(probe.name(self.data))?.as_ref() == Some(&tag.name)
+                && tried(probe.name(self.data))?.as_deref() == Some("StructProperty")
+                && let Some(inner) = Tag::read(at, self.data, self.versions)?
+            {
+                size = inner.size;
+                item = inner.inner;
+            }
         }
-        let Some(item) = Tag::read(at, self.data, self.versions)? else {
-            return Ok(Inside::Lists(count, false));
-        };
-        let (name, size) = (item.inner.unwrap_or_default(), item.size);
-        if !Native::has(&name) {
-            return Ok(Inside::Lists(count, SOFT_PATHS.contains(&name.as_str())));
+        let name = item.unwrap_or_default();
+        if tag.binary == Some(false) || !Native::has(&name) {
+            return Ok(match tag.binary {
+                Some(true) => Inside::Unread,
+                _ => Inside::Lists(count, SOFT_PATHS.contains(&name.as_str())),
+            });
         }
         let each = size.checked_div(count).unwrap_or(0);
         match Native::find(&name, each) {
@@ -378,14 +391,16 @@ impl<D: Data, W: Write> Listing<'_, D, W> {
                 // Each item reads at least its closing None, so the reader always moves on and a
                 // count larger than the bytes ends here instead of looping.
                 for item in 0..count {
-                    self.line.clear();
                     if at.left() == 0 {
-                        push!(
-                            self.line,
-                            "(the array declares {count} items but its bytes end after {item})"
+                        let short = format!(
+                            "the array declares {count} items but its bytes end after {item}"
                         );
-                        return self.out.line(indent + 1, &self.line);
+                        if self.versions.has_complete_types() {
+                            return Err(Error::Malformed(short));
+                        }
+                        return self.out.line(indent + 1, &format!("({short})"));
                     }
+                    self.line.clear();
                     push!(self.line, "[{item}]");
                     self.out.line(indent + 1, &self.line)?;
                     self.properties(at, depth - 1, indent + 2, level + 1)?;
