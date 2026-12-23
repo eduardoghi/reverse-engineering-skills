@@ -9,6 +9,7 @@ import io
 import os
 import struct
 import subprocess
+import sys
 import tempfile
 import unicodedata
 import unittest
@@ -21,7 +22,9 @@ NATIVE = Path(__file__).resolve().parent.parent / "src" / "native"
 def load(name):
     spec = importlib.util.spec_from_file_location(f"native_{name}", NATIVE / f"{name}.py")
     module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    # suite.py and changed.py import build.py from their own directory.
+    with mock.patch.object(sys, "path", [str(NATIVE), *sys.path]):
+        spec.loader.exec_module(module)
     return module
 
 
@@ -289,6 +292,86 @@ class DeliveryTests(TreeTests):
         with mock.patch.object(build, "problems", side_effect=problems):
             path = self.deliver("one")
         self.assertIn("another version of the source", build.check(self.tool(), path))
+
+
+SUITE = '''import os, runpy, subprocess, sys, unittest
+from unittest import mock
+TOOL = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "bin", "ue-thing")
+class Tests(unittest.TestCase):
+    def test_a_executable(self):
+        self.assertEqual(subprocess.run([sys.executable, TOOL, "7"]).returncode, 7)
+    def test_b_other_answer(self):
+        self.assertEqual(subprocess.run([sys.executable, TOOL, "7"]).returncode, 8)
+    def test_c_python(self):
+        with open(TOOL, encoding="utf-8") as code:
+            values = {"__name__": "ue_thing", "__file__": TOOL}
+            exec(code.read(), values)
+        self.assertEqual(values["VERSION"], "python")
+    def test_d_skipped(self):
+        self.skipTest("no reason")
+    @unittest.expectedFailure
+    def test_e_known(self):
+        self.test_b_other_answer()
+    def test_f_same_process(self):
+        with mock.patch.object(sys, "argv", [TOOL, "0"]), self.assertRaises(SystemExit):
+            runpy.run_path(TOOL, run_name="__main__")
+'''
+
+
+class SuiteTests(TreeTests):
+    def setUp(self):
+        super().setUp()
+        for name in ("build", "suite"):
+            write(self.root / "src" / "native" / f"{name}.py", (NATIVE / f"{name}.py").read_text(encoding="utf-8"))
+        write(self.root / "bin" / "ue-thing", 'VERSION = "python"\n')
+        write(self.root / "tests" / "test_thing.py", SUITE)
+        if os.name == "nt":
+            self.executable = write(self.root / "thing.cmd", "@exit /b %1\r\n")
+        else:
+            self.executable = write(self.root / "thing", '#!/bin/sh\nexit "$1"\n')
+            self.executable.chmod(0o755)
+
+    def suite(self, *tests, differs="", explicit=True):
+        self.manifest(f'tests = ["test_thing"]\n[package.metadata.native.differs]\n{differs}')
+        command = [sys.executable, self.root / "src" / "native" / "suite.py", "ue-thing",
+                   *(f"test_thing.Tests.{name}" for name in tests), *(["--exe", self.executable] if explicit else [])]
+        result = subprocess.run(command, capture_output=True, encoding="utf-8", timeout=60)
+        return result.returncode, result.stderr
+
+    def test_the_tests_run_the_executable_and_import_the_python_code(self):
+        status, text = self.suite("test_a_executable", "test_c_python", "test_f_same_process")
+        self.assertEqual(status, 0, text)
+        self.assertIn("3 tests, 2 of them ran the executable", text)
+
+    def test_what_proves_nothing_fails(self):
+        for names, reason in ((["test_b_other_answer"], "test_b_other_answer fails"), (["test_d_skipped"], "was skipped"),
+                              (["test_c_python"], "no test ran the executable"), (["test_absent"], "test_absent fails"),
+                              (["test_e_known"], "test_e_known fails")):
+            with self.subTest(names=names):
+                status, text = self.suite(*names)
+                self.assertEqual(status, 1)
+                self.assertIn(reason, text)
+
+    def test_a_listed_difference_is_accepted_while_it_differs(self):
+        line = '"test_thing.Tests.{}" = "a reason"'
+        status, text = self.suite("test_b_other_answer", differs=line.format("test_b_other_answer"))
+        self.assertEqual(status, 0, text)
+        for name, reason in (("test_a_executable", "(a reason) and passes"), ("test_c_python", "(a reason) and passes")):
+            with self.subTest(name):
+                status, text = self.suite("test_a_executable", name, differs=line.format(name))
+                self.assertEqual(status, 1)
+                self.assertIn(reason, text)
+        status, text = self.suite(differs=line.format("test_gone"))
+        self.assertIn("test_gone is listed as different and isn't one of the tests", text)
+
+    def test_the_executable_has_to_be_of_the_source(self):
+        status, text = self.suite("test_a_executable", explicit=False)
+        self.assertEqual(status, 1)
+        self.assertIn("build: there is no ", text)
+        target = build.host()
+        path = build.executable("ue-thing", target, self.root / "bin" / "native")
+        write(path)
+        self.assertIn("no record of the source", self.suite("test_a_executable", explicit=False)[1])
 
 
 class PrintableTests(unittest.TestCase):

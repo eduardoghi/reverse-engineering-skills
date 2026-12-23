@@ -89,6 +89,13 @@ class BuildTests(ExampleTests):
         again = self.script("build.py", TOOL, "--out", self.root / "other", "--offline")
         self.assertEqual(again.stdout, self.built.stdout, again.stderr)
 
+class SuiteTests(ExampleTests):
+    def test_the_python_tests_run_against_the_executable(self):
+        result = self.script("suite.py", TOOL)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("6 tests, 5 of them ran the executable and 1 listed as different", result.stderr)
+
+
 if __name__ == "__main__":
     if sys.argv[1:2] == ["--into"]:
         add_example(Path(sys.argv[2]))
