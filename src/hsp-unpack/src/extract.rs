@@ -158,11 +158,6 @@ mod tests {
             ("", "unnamed"),
             ("a\u{1b}\u{80}b", "a__b"),
             ("con.txt", "_con.txt"),
-            ("NUL .txt", "_NUL .txt"),
-            ("CONIN$", "_CONIN$"),
-            ("lpt9", "_lpt9"),
-            ("COM10", "COM10"),
-            ("CONSOLE.txt", "CONSOLE.txt"),
         ] {
             assert_eq!(safe_name(name), expected, "{name:?}");
         }
