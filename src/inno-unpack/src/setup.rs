@@ -656,4 +656,28 @@ mod tests {
             assert_eq!(setup_id(&raw), expected);
         }
     }
+
+    #[test]
+    fn the_nonce_comes_after_the_salt_of_each_build() {
+        // Each byte is its own position. The nonce has 4 bytes of iterations before it.
+        let fixed: Vec<_> = (0..=255).collect();
+        let read = |modified| header_scheme(&fixed, modified).unwrap();
+        let [official, modified] = [false, true].map(read);
+        assert!(matches!(
+            official.kdf,
+            Kdf::Pbkdf2 {
+                salt: [98, .., 113],
+                iterations: 0x7574_7372
+            }
+        ));
+        assert_eq!(official.nonce, array(&fixed, 118).unwrap());
+        assert!(matches!(
+            modified.kdf,
+            Kdf::Blake2b {
+                salt: [98, .., 161]
+            }
+        ));
+        assert_eq!(modified.nonce, array(&fixed, 166).unwrap());
+        assert_eq!([official.test, modified.test], [[94, 95, 96, 97]; 2]);
+    }
 }
