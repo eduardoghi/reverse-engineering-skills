@@ -7,6 +7,7 @@ use crate::cursor::Cursor;
 use crate::engine;
 use crate::error::{Error, Result, fail};
 use crate::output::{Output, fold, hex, utf16};
+use crate::report::named;
 use crate::setup::Setup;
 
 pub const SCRIPT_ID: &[u8] = b"IFPS";
@@ -74,14 +75,6 @@ pub fn check_size(code: &[u8]) -> Result<()> {
 
 pub fn latin1(raw: &[u8]) -> String {
     raw.iter().copied().map(char::from).collect()
-}
-
-/// The name of a number, or the number when it has none.
-fn named(names: &[&str], number: u8, otherwise: &str) -> String {
-    match names.get(usize::from(number)) {
-        Some(name) => (*name).to_owned(),
-        None => format!("{otherwise}{number}"),
-    }
 }
 
 /// Text of a name the compiler writes in UTF-8, or byte by byte when it isn't UTF-8.

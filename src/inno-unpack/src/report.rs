@@ -75,11 +75,11 @@ fn flag_names(names: &[(u8, &'static str)], options: u8) -> Vec<&'static str> {
     set.map(|&(_, name)| name).collect()
 }
 
-/// The name of a number of an entry, or the number when it has none.
-fn numbered(names: &[&str], index: u8) -> String {
-    match names.get(usize::from(index)) {
+/// The name of a number, or the number after `prefix` when it has none.
+pub fn named(names: &[&str], number: u8, prefix: &str) -> String {
+    match names.get(usize::from(number)) {
         Some(name) => (*name).to_owned(),
-        None => index.to_string(),
+        None => format!("{prefix}{number}"),
     }
 }
 
@@ -235,7 +235,7 @@ fn registry_line(out: &mut Output, setup: &Setup, entry: &Entry) -> Result<()> {
     let options = u8_at(entry.fixed, entry.fixed.len().saturating_sub(2))?;
     out.field("root", &root)?;
     texts(out, entry, &[("subkey", 0), ("name", 1)])?;
-    out.field("type", &numbered(&REG_TYPES, u8_at(entry.fixed, 26)?))?;
+    out.field("type", &named(&REG_TYPES, u8_at(entry.fixed, 26)?, ""))?;
     texts(out, entry, &[("data", 2)])?;
     out.field("flags", &flag_names(&FLAGS, options).join(" "))?;
     conditions(out, setup, entry, 3, 0)
@@ -255,7 +255,7 @@ fn dir_line(out: &mut Output, setup: &Setup, entry: &Entry) -> Result<()> {
 
 fn delete_line(out: &mut Output, setup: &Setup, entry: &Entry) -> Result<()> {
     texts(out, entry, &[("name", 0)])?;
-    out.field("type", &numbered(&DELETE_TYPES, u8_at(entry.fixed, 20)?))?;
+    out.field("type", &named(&DELETE_TYPES, u8_at(entry.fixed, 20)?, ""))?;
     conditions(out, setup, entry, 1, 0)
 }
 
