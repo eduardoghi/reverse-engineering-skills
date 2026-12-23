@@ -122,6 +122,8 @@ pub struct Script {
     pub build: Build,
     /// Whether the installer can reach code or texts that the header doesn't declare.
     pub hidden: bool,
+    /// Whether a language string was left out of a text.
+    pub cut: bool,
     /// How many instructions jump to an address that a variable holds.
     pub indirect: usize,
     resolved: HashMap<(i32, bool), Rc<Parameter>>,
@@ -177,6 +179,7 @@ impl Script {
             },
             build,
             hidden: unlisted_code(&header).unwrap_or(true) || (!listed && language_count > 0),
+            cut: false,
             indirect: 0,
             header,
             resolved: HashMap::new(),
@@ -366,6 +369,7 @@ impl Script {
         };
         self.decode(offset, &mut out)?;
         if out.is_full() {
+            self.cut = true;
             let mark = format!("[language strings cut at {MAX_EXPANDED} characters]");
             self.charge(mark.len())?;
             out.result.text.push_str(&mark);
@@ -464,9 +468,12 @@ impl Script {
                 usize::try_from(offset).is_ok_and(|offset| offset * 2 < self.strings_size)
             });
         self.hidden |= out.language.is_some() && offset.is_none();
+        // One that holds itself never ends in the installer either, so nothing of it runs.
+        let offset = offset.filter(|_| !out.nested.contains(&index));
+        let too_deep = out.nested.len() >= MAX_NESTING;
+        self.cut |= offset.is_some() && too_deep;
         if let Some(offset) = offset
-            && !out.nested.contains(&index)
-            && out.nested.len() < MAX_NESTING
+            && !too_deep
             && !out.is_full()
         {
             out.nested.push(index);
@@ -706,16 +713,12 @@ mod tests {
             .header
             .extend((0..21).flat_map(|index| i32::to_le_bytes(1 + 3 * index)));
         let mut text = |offset| {
-            script
-                .resolve(Field::Text(offset))
-                .unwrap()
-                .text
-                .shown()
-                .to_owned()
+            let text = script.resolve(Field::Text(offset)).unwrap();
+            (text.text.shown().to_owned(), script.cut)
         };
-        assert_eq!(text(1 + 3 * 4), "a");
-        assert_eq!(text(1 + 3 * 3), "$LANG(20)");
-        assert_eq!(text(1), "$LANG(17)");
+        assert_eq!(text(1 + 3 * 4), ("a".into(), false));
+        assert_eq!(text(1 + 3 * 3), ("$LANG(20)".into(), true));
+        assert_eq!(text(1), ("$LANG(17)".into(), true));
     }
 
     #[test]

@@ -26,6 +26,7 @@ const HIDDEN: &str = "the installer reaches instructions or texts outside the bl
                       compiler writes, so the output may hide what it does";
 const UNCHECKED: &str = "the code of this installer is packed or isn't the usual one, so how it reads its header and where \
                          its sections start couldn't be checked against it, and it may run something else";
+const CUT: &str = "a text has language strings nested deeper or longer than this resolves, so it isn't shown whole";
 
 /// Reads the script, and tells whether the code of the installer shows how it reads it.
 fn open(file: &OsStr) -> io::Result<(Script, bool)> {
@@ -60,31 +61,29 @@ fn run(file: &OsStr, strings: bool) -> ExitCode {
     let mut out = BufWriter::with_capacity(1 << 16, io::stdout().lock());
     let mut print = || {
         let complete = report::print(&mut script, strings, &mut out)?;
-        let doubt = if script.hidden {
-            Some(HIDDEN)
-        } else if checked {
-            None
+        let doubts = if script.hidden {
+            [Some(HIDDEN), None]
         } else {
-            Some(UNCHECKED)
+            [(!checked).then_some(UNCHECKED), script.cut.then_some(CUT)]
         };
         // Who only keeps the output has to know it too.
-        if let Some(doubt) = doubt {
+        for doubt in doubts.iter().flatten() {
             writeln!(out, "[{doubt}]")?;
         }
         out.flush()?;
-        Ok((complete, doubt))
+        Ok((complete, doubts))
     };
-    let (complete, doubt) = match print() {
+    let (complete, doubts) = match print() {
         Ok(printed) => printed,
         Err(error) => return common::output_failed(TOOL, &error, FAILED),
     };
-    if let Some(doubt) = doubt {
+    for doubt in doubts.iter().flatten() {
         report(doubt);
     }
     if !complete {
         report("the output is incomplete, see the line that says where it stops");
     }
-    ExitCode::from(if complete && doubt.is_none() {
+    ExitCode::from(if complete && doubts == [None; 2] {
         0
     } else {
         FAILED
