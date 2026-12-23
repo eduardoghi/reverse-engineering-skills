@@ -90,12 +90,16 @@ there when you need to know what a method does.
 - `--clean` accepts a marked directory even if it was used for another input, since it empties it
   first. For version comparisons, still use one directory per version.
 - When the input is a directory of classes, the output can't be the same directory or inside it.
+- Before Vineflower runs, it reads the entry names of the input, and of each `.jar` and `.zip` inside an
+  input directory, and refuses an archive with a name that could be written outside of the output, such
+  as one with `..`. Treat such an archive as hostile. To read it, extract it with `jar xf` in an empty
+  directory and use that directory as the input. An input added after `--` isn't checked.
 - An output path that is a symlink, a regular file or a directory owned by another user is refused, and
   so are `/`, `$HOME` and the current directory.
 - If `--only` fails or finds nothing in a JAR (Vineflower 1.12.0 crashes with `NoSuchFileException` on
   classes under `BOOT-INF/classes/`), it extracts the matching classes from the root, `BOOT-INF/classes/`
-  and `WEB-INF/classes/` into a temporary directory and decompiles them from there. The output paths
-  are the same as a direct run.
+  and `WEB-INF/classes/` with `jar` into a temporary directory and decompiles them from there. The
+  output paths are the same as a direct run.
 - Extra Vineflower options go after `--`, e.g. `java-decompile app.jar out -- --thread-count=4`. The
   script passes them before `--only`, because Vineflower 1.12.0 treats anything after `--only=` as an
   input path and ignores it with `warn: missing '...'`. Keep that order if you call Vineflower directly.

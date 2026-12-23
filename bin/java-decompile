@@ -11,6 +11,8 @@
 #   --check        check the required tools and exit
 #   -h, --help     show this help
 #
+# The entry names of the input are checked before Vineflower runs. An input added after -- isn't.
+#
 # Without output-dir, the result goes to a new ${TMPDIR:-/tmp}/<input name>-src.XXXXXX
 # directory. The final path is printed at the end.
 #
@@ -25,6 +27,11 @@
 set -euo pipefail
 
 prog=$(basename "$0")
+
+# In the C locale Java can't write a name with a letter outside of ASCII.
+case "$(locale charmap 2>/dev/null)" in
+    ANSI_X3.4-1968|US-ASCII) export LC_ALL=C.UTF-8 ;;
+esac
 
 die() {
     echo "$prog: $*" >&2
@@ -72,20 +79,46 @@ check() {
             printf '%-11s OK\n' "$tool"
         else
             printf '%-11s MISSING  install a full JDK, not only a JRE\n' "$tool"
+            [ "$tool" != jar ] || status=1
         fi
     done
-
-    if command -v unzip >/dev/null 2>&1; then
-        printf '%-11s OK\n' unzip
-    else
-        printf '%-11s MISSING  --only fallback for JARs will not work\n' unzip
-    fi
 
     return "$status"
 }
 
 count_java() {
     find "$1" -type f -name '*.java' | wc -l
+}
+
+# Vineflower 1.12.0 joins the entry names of an archive to the output path, so one with ".." or an
+# absolute one can be written outside of it. It also drops META-INF/versions/-1 from a name, and what is
+# left is absolute. This refuses the archives that it opens with such names. They are any input that isn't
+# a .class and each .jar and .zip inside a directory. jar reads the names with the same Java class. unzip
+# doesn't, and can see others in the same file.
+refuse_outside_names() {
+    local archive list names folder
+    while IFS= read -r -d '' archive; do
+        # For an archive in a subdirectory of the input, it also creates that path from the root.
+        folder=${archive%/*}
+        folder=${folder#"$1"}
+        [ ! -d "$1" ] || [ -z "$folder" ] || [ -d "$folder" ] || die "Vineflower would create $folder, outside of the" \
+            "output, for $archive. Decompile that archive on its own and move it out of the input"
+        command -v jar >/dev/null 2>&1 || die "jar is not on PATH, and it is needed to check $archive"
+        # On Windows, jar ends the lines with a carriage return.
+        list=$(jar tf "$archive" | LC_ALL=C sed $'s/\r$//') || die "jar could not read $archive"
+        # Pipes, since a here-string needs a temporary file, and when bash can't create it the status is the 1 of
+        # a grep that finds nothing.
+        names=$(printf '%s\n' "$list" \
+            | LC_ALL=C grep -a -E '^([/\\]|[A-Za-z]:|META-INF/versions/-)|(^|[/\\])\.\.([/\\]|$)') \
+            || [ $? -eq 1 ] || die "grep could not check the names in $archive"
+        [ -z "$names" ] || die "$archive has entries that could be written outside of the output, such as" \
+            "$(printf '%q' "${names%%$'\n'*}"). To decompile it, extract it with 'jar xf' in an empty directory," \
+            "which drops that part of the names, and use that directory as the input"
+    done < <(if [ -d "$1" ]; then find -L "$1" -type f \( -name '*.jar' -o -name '*.zip' \) -print0
+        else case "$1" in *.class) ;; *) printf '%s\0' "$1" ;; esac; fi)
+    # find ends with 1 for a loop of links or a folder that it can't read, and with more when it didn't run, for
+    # example when the find of Windows comes first on PATH.
+    wait "$!" || [ $? -eq 1 ] || die "find could not list the archives in $1"
 }
 
 # Runs in the background and waits, so INT/TERM reach the trap right away and can
@@ -169,6 +202,7 @@ done
 command -v vineflower >/dev/null 2>&1 || die "vineflower is not on PATH (run $prog --check)"
 
 input=$(realpath -- "$input")
+refuse_outside_names "$input"
 
 if [ -z "$output" ]; then
     # A fresh directory with a random suffix, created atomically, so nothing planted
@@ -260,20 +294,18 @@ else
     if run_vineflower "${extra[@]}" --only="$only/" "$input" "$output" 2>"$tmp/vineflower.err" \
         && [ "$(count_java "$output")" -gt 0 ]; then
         :
-    elif [ -f "$input" ] && command -v unzip >/dev/null 2>&1 && unzip -tqq "$input" >/dev/null 2>&1; then
+    elif [ -f "$input" ] && [ "${input%.class}" = "$input" ]; then
         echo "$prog: --only=$only failed or found nothing, extracting matching entries" >&2
         clear_output
 
-        # Usually only one of the three layouts exists. unzip then exits with 11
-        # and prints "filename not matched" for the others, so that is not an error.
-        rc=0
-        unzip -qq -o "$input" \
-            "$only/*" "BOOT-INF/classes/$only/*" "WEB-INF/classes/$only/*" \
-            -d "$tmp/raw" 2>"$tmp/unzip.err" || rc=$?
-        if [ "$rc" -ne 0 ] && [ "$rc" -ne 11 ]; then
-            cat "$tmp/unzip.err" >&2
-            die "unzip failed with exit code $rc"
-        fi
+        # jar writes "?" for a letter that the locale lacks, so two classes could become one file.
+        [ "$(locale charmap 2>/dev/null || echo UTF-8)" = UTF-8 ] || die "--only needs a UTF-8 locale for $input (set LC_ALL)"
+
+        # Usually only one of the three layouts exists, and jar ignores the others. It never creates a
+        # symlink, which the copies below would follow.
+        mkdir -- "$tmp/raw"
+        (cd -- "$tmp/raw" && jar xf "$input" "$only/" "BOOT-INF/classes/$only/" "WEB-INF/classes/$only/") \
+            || die "jar could not extract $input"
 
         # Merge the layouts into one class root so the output paths match a direct run.
         found=0
@@ -287,6 +319,7 @@ else
         [ "$found" -eq 1 ] && [ -n "$(find "$tmp/classes" -type f -name '*.class' -print -quit)" ] \
             || die "no classes under $only in $input (check the layout with: jar tf '$input')"
 
+        refuse_outside_names "$tmp/classes"
         run_vineflower "${extra[@]}" "$tmp/classes" "$output"
     else
         cat "$tmp/vineflower.err" >&2
