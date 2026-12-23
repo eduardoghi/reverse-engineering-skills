@@ -70,11 +70,6 @@ impl Function {
         matches!(self.subid, -3 | -5)
     }
 
-    /// The runtime changes the subid after binding, so these values are invalid on disk.
-    fn is_bound_dll(&self) -> bool {
-        matches!(self.subid, -4 | -6)
-    }
-
     pub fn is_com(&self) -> bool {
         self.subid == -7
     }
@@ -196,7 +191,7 @@ impl<'a> Script<'a> {
             iids: Vec::new(),
             metadata: BTreeMap::new(),
             utf8_hint,
-            metadata_encoding: metadata_encoding.unwrap_or(Encoding::Cp932),
+            metadata_encoding: Encoding::Cp932,
             metadata_warning: None,
             terminated: memrchr(0, data).map_or(0, |last| last + 1),
             // The names, the literals and the entries of EXOPT are each about as long as DS at
@@ -206,13 +201,11 @@ impl<'a> Script<'a> {
         script.iids = script.read_iids()?;
         script.metadata = script.read_names()?;
         script.check_options(options)?;
-        if metadata_encoding.is_none() {
-            // PutDSBuf does not request the runtime string conversion used by PutDS.
-            let names = script.metadata.iter();
-            let names = names.map(|(&start, &end)| script.bytes((start, end)));
-            (script.metadata_encoding, script.metadata_warning) =
-                choose_encoding(names, false, "AX metadata strings");
-        }
+        let names = script.metadata.iter();
+        let names = names.map(|(&start, &end)| script.bytes((start, end)));
+        // PutDSBuf does not request the runtime string conversion used by PutDS.
+        (script.metadata_encoding, script.metadata_warning) =
+            choose_encoding(metadata_encoding, names, false, "AX metadata strings");
         Ok(script)
     }
 
@@ -322,7 +315,8 @@ impl<'a> Script<'a> {
                         function.library
                     ));
                 }
-            } else if function.library >= 0 || function.is_dll() || function.is_bound_dll() {
+            } else if function.library >= 0 || matches!(function.subid, -6..=-3) {
+                // The runtime changes the subid to -4 or -6 after it binds a function.
                 if !function.is_dll() {
                     return Err(format!(
                         "DLL function {index} has invalid on-disk type {}",
@@ -572,7 +566,7 @@ fn class_kind(name: &str) -> &'static str {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
 
     /// What reading a script of HSP 3.6 says, with these sections by the offset of their fields.
@@ -581,7 +575,7 @@ mod tests {
         Script::read(&file, None).err()
     }
 
-    fn script(boot: u32, sections: &[(usize, &[u8])]) -> Vec<u8> {
+    pub fn script(boot: u32, sections: &[(usize, &[u8])]) -> Vec<u8> {
         let mut file = vec![0; EXTENDED_HEADER_SIZE];
         let put = |file: &mut Vec<u8>, at: usize, value: usize| {
             file[at..at + 4].copy_from_slice(&(value as u32).to_le_bytes());
@@ -608,7 +602,7 @@ mod tests {
         file
     }
 
-    fn words(words: &[i32]) -> Vec<u8> {
+    pub fn words(words: &[i32]) -> Vec<u8> {
         words.iter().flat_map(|word| word.to_le_bytes()).collect()
     }
 
@@ -721,13 +715,23 @@ mod tests {
     }
 
     #[test]
-    fn class_names_in_braces_are_only_clsids_when_they_have_the_form() {
-        for (name, kind) in [
-            ("{0002DF01-0000-0000-C000-000000000046}", "CLSID"),
-            ("{0002DF01-0000-0000-C000-00000000004G}", "ProgID"),
-            ("Scripting.Dictionary", "ProgID"),
-        ] {
-            assert_eq!(class_kind(name), kind);
+    fn class_names_are_only_clsids_when_they_have_the_form() {
+        let clsid = "{0002DF01-0000-0000-C000-000000000046}";
+        assert_eq!(class_kind(clsid), "CLSID");
+        let mut others = vec![clsid[..37].to_owned(), format!("{clsid}0")];
+        others.extend((0..38).map(|at| format!("{}G{}", &clsid[..at], &clsid[at + 1..])));
+        for name in others {
+            assert_eq!(class_kind(&name), "ProgID", "{name}");
+        }
+    }
+
+    #[test]
+    fn the_types_that_the_runtime_gives_a_function_are_refused() {
+        // Without a library, any other type is of a module function.
+        for (kind, is_valid) in [(-7, false), (-6, false), (-4, false), (-2, true)] {
+            let function = words(&[kind << 16 | 0xffff, 0, 0, 0, 0, 0, 0]);
+            let problem = problem(0, &[(24, b"f\0"), (56, &function)]);
+            assert_eq!(problem.is_none(), is_valid, "{kind} {problem:?}");
         }
     }
 }

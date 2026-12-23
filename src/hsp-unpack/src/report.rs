@@ -91,6 +91,7 @@ mod tests {
     use std::io;
 
     use super::*;
+    use crate::ax::tests::{script, words};
 
     /// The size of the longest write.
     struct Longest(usize);
@@ -109,29 +110,10 @@ mod tests {
     #[test]
     fn functions_that_share_a_long_name_are_not_held_in_memory() {
         // A library and 100 functions of it, all with the only name of DS.
-        let library = [LIBDAT_DLL, 0, 0, -1].map(i32::to_le_bytes);
-        let function = [-3 << 16, 0, 0, 0, 0, 0, 0].map(i32::to_le_bytes);
-        let functions = function.as_flattened().repeat(100);
+        let library = words(&[LIBDAT_DLL, 0, 0, -1]);
+        let functions = words(&[-3 << 16, 0, 0, 0, 0, 0, 0]).repeat(100);
         let names = [vec![b'a'; 1000], vec![0]].concat();
-        let mut header = [0; 28];
-        header[0] = u32::from_le_bytes(*b"HSP3");
-        header[1] = 0x360;
-        header[4] = 112;
-        let mut end = 112;
-        let sections = [
-            (6, &names[..]),
-            (12, library.as_flattened()),
-            (14, &functions),
-        ];
-        for (field, section) in sections {
-            header[field] = end;
-            header[field + 1] = section.len() as u32;
-            end += section.len() as u32;
-        }
-        header[3] = end;
-        let header = header.map(u32::to_le_bytes);
-        let sections = sections.map(|(_, section)| section).concat();
-        let file = [header.as_flattened(), &sections].concat();
+        let file = script(0, &[(24, &names), (48, &library), (56, &functions)]);
         let script = Script::read(&file, None).unwrap();
         let references = References::read(&script).unwrap();
         let mut longest = Longest(0);
