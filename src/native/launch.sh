@@ -7,7 +7,8 @@
 # rust or python, or empty. launch.cmd does the same on cmd and PowerShell.
 #
 # The executable replaces the shell, so signals and the exit status are the ones of the tool. The status is 127
-# when nothing ran, because the tools use 1 and 2 for what they found in a file.
+# when nothing ran, or 126 when the system can't start the file, because the tools use 1 and 2 for what they
+# found in one.
 # shellcheck shell=sh
 
 say() {
