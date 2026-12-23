@@ -26,6 +26,7 @@ import unittest
 import unittest.mock
 import zlib
 
+os.environ["WINEPREFIX"] = "/dev/null/no-wine-prefix"  # see test_no_wine.py
 TOOL = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "bin", "nsis-script")
 MAGIC = b"\xef\xbe\xad\xdeNullsoftInst"
 COMMON_HEADER = 300

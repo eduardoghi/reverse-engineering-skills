@@ -15,6 +15,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+os.environ["WINEPREFIX"] = "/dev/null/no-wine-prefix"  # see test_no_wine.py
 ROOT = Path(__file__).resolve().parent.parent
 TOOL = "example-tool"
 SKIPPED = shutil.ignore_patterns("target", "__pycache__")

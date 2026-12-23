@@ -22,6 +22,7 @@ import tempfile
 import unittest
 import zlib
 
+os.environ["WINEPREFIX"] = "/dev/null/no-wine-prefix"  # see test_no_wine.py
 BIN = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "bin")
 LOCRES_MAGIC = struct.pack("<4I", 0x7574140E, 0xFC034A67, 0x9D90154A, 0x1B7F37C3)
 ENTRIES = [("", "door_title", "Old Door"), ("", "door_hint", "Push\tthe door\nslowly"), ("UI", "greeting", "Olá")]

@@ -16,6 +16,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+os.environ["WINEPREFIX"] = "/dev/null/no-wine-prefix"  # see test_no_wine.py
 NATIVE = Path(__file__).resolve().parent.parent / "src" / "native"
 
 

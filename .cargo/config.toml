@@ -1,0 +1,4 @@
+# On Linux a test built for Windows runs in Wine, by default in ~/.wine. Nothing can be created under a file, so Wine
+# refuses to start, even with a WINEPREFIX in the environment. The runner can still name a prefix for the tests.
+[env]
+WINEPREFIX = { value = "/dev/null/no-wine-prefix", force = true }

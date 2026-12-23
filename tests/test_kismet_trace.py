@@ -12,6 +12,7 @@ import sys
 import tempfile
 import unittest
 
+os.environ["WINEPREFIX"] = "/dev/null/no-wine-prefix"  # see test_no_wine.py
 KISMET_TRACE = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "bin", "kismet-trace")
 UBER = "ExecuteUbergraph_BP_Door"
 
