@@ -59,13 +59,21 @@ and game files. New skills get added as they're needed.
 - `ghidra_scripts/ExportFunctions.java`: Ghidra script that writes the functions of a program as the
   `0xADDRESS Name` lines that `ApplyNames.java` and `pe-emu --names` read and, for the addresses given, the C of
   the functions that hold them, with their callers. Used by the `binary-emulation` skill.
+- `ghidra_scripts/AuditTimestep.java`: Ghidra script that finds code whose result depends on the frame
+  rate. It lists the globals that look like the timestep and the frame counter and, given their places,
+  where the timestep divides or is truncated, where a constant is added or multiplied per call, where a
+  value is smoothed without it and what runs on some frames only. These are candidates to check, and the
+  header of the script says what it can't see. Used by the `binary-emulation` skill.
 - `bin/pe-emu` runs functions of x86 and x64 PE files in the Unicorn emulator, over the globals, tables and callees
   of the file, which never runs natively. It calls one function from the command line and prints what it returned
   and changed (`call`), or gives a Python script the whole program to set up, sweep and compare (`run`). A fault says
   which pointer is missing and where it came from. Every call is limited in instructions, time and memory. With
   `--pid` it takes the data from a process that already runs the file, and `pe-emu diff` lists the functions whose code
   in that process isn't the one of the file. It only reads, and only a process of the same user, given by its number,
-  that has the same build of the file loaded. It is written in Rust, so build it once as described under Setup.
+  that has the same build of the file loaded. AVX code, threads, C++ exceptions and system calls don't run in it, and
+  `skills/binary-emulation/references/limits.md` says where a result can differ from the real program. No saving of
+  tokens is shown for it. In the tasks compared, agents with the skill used about as many as agents without it. It is
+  written in Rust, so build it once as described under Setup.
 - `bin/kismet-trace`: reads Unreal Engine blueprint bytecode from a CUE4Parse JSON export. Prints the
   functions as pseudocode with the start of each event marked (`list`), lists the events (`events`)
   and follows one event through the jumps of the ubergraph, branch by branch (`follow`).
@@ -180,6 +188,9 @@ it and give its source. Building it for your own use has no such condition. The 
 
 [game-frame](https://github.com/tanepiper/game-frame) also calls functions of a game in Unicorn to check a reading of its
 code. It was studied before `pe-emu` was written, and none of its code is here.
+
+[i76-everywhere](https://github.com/therealjkvalentine/i76-everywhere) also looks for code that depends on the frame
+rate, in the assembly of one game. It was studied before `AuditTimestep.java` was written, and none of its code is here.
 
 ### Claude Code
 

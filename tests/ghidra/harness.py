@@ -186,15 +186,20 @@ class Project:
         program.write_bytes(image.build())
         return program
 
-    def headless(self, program, *options):
-        """Import the program, run the scripts and return the log. options are analyzeHeadless arguments."""
+    def headless(self, program, *options, scripts=()):
+        """Import the program, run the scripts and return the log. options are analyzeHeadless arguments, and
+        scripts the folders with scripts of a test besides the ones being tested.
+        """
         tool = Path(GHIDRA) / 'support' / ('analyzeHeadless.bat' if os.name == 'nt' else 'analyzeHeadless')
         project = self.path / f'project of {program.stem}'
         project.mkdir()
         environment = dict(os.environ)
         environment.setdefault('GHIDRA_HEADLESS_MAXMEM', '1G')
+        # The .bat of Windows splits an unquoted list at the semicolons, and the space in the temporary folder
+        # makes subprocess quote it
+        folders = ';'.join(map(str, (SCRIPTS, *scripts)))
         command = [str(tool), str(project), 'test', '-import', str(program), '-max-cpu', '2',
-                   '-scriptPath', str(SCRIPTS), *map(str, options)]
+                   '-scriptPath', folders, *map(str, options)]
         done = subprocess.run(command, capture_output=True, text=True, errors='replace', env=environment,
                               stdin=subprocess.DEVNULL, timeout=600)
         log = done.stdout + done.stderr
