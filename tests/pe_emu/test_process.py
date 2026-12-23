@@ -13,6 +13,7 @@ import unittest
 
 from test_client import BASE64, DATA, TEXT, Case, build, pe
 
+os.environ["WINEPREFIX"] = "/dev/null/no-wine-prefix"  # see test_no_wine.py
 PAGE, SIZE = 0x1000, 0x4000
 SECOND = BASE64 + 0x10000000
 FIVE = 'b805000000 c3'

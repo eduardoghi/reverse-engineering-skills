@@ -10,6 +10,7 @@ import sys
 import tempfile
 import unittest
 
+os.environ["WINEPREFIX"] = "/dev/null/no-wine-prefix"  # see test_no_wine.py
 SOURCE = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "bin", "gem-log.c")
 
 KERNEL = r"""

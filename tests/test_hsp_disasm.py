@@ -2,11 +2,13 @@
 
 import hashlib
 import json
+import os
 import struct
 from pathlib import Path
 
 from test_hsp_unpack import FIXTURES, ToolCase, script
 
+os.environ["WINEPREFIX"] = "/dev/null/no-wine-prefix"  # see test_no_wine.py
 
 DISASM = FIXTURES / "disasm"
 REVIEW = FIXTURES / "disasm-review"

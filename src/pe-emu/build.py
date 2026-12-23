@@ -41,7 +41,7 @@ HARMLESS = {"alias", "cache", "cargo-new", "credential-alias", "doc", "future-in
             "registries", "registry", "resolver", "term"}
 HARMLESS_IN_BUILD = {"build-dir", "incremental", "jobs", "rustdoc", "rustdocflags", "rustflags", "target", "target-dir",
                      "warnings"}
-HARMLESS_IN_ENV = {"LIBCLANG_PATH", "LLVM_CONFIG_PATH", "UNICORN_NO_PKG_CONFIG"}
+HARMLESS_IN_ENV = {"LIBCLANG_PATH", "LLVM_CONFIG_PATH", "UNICORN_NO_PKG_CONFIG", "WINEPREFIX"}
 
 # Said after Cargo fails, since a check ahead would have to guess where the compiler and libclang are looked for.
 REQUIREMENTS = """pe-emu build: cargo failed, and its messages above say why.

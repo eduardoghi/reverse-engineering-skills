@@ -25,6 +25,7 @@ import tempfile
 import unittest
 import zipfile
 
+os.environ["WINEPREFIX"] = "/dev/null/no-wine-prefix"  # see test_no_wine.py
 TOOL = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "bin", "java-decompile")
 
 # Writes its arguments, one per line, and a source file in the output folder, its last argument.

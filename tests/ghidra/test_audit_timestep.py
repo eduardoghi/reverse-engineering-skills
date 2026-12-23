@@ -1,9 +1,12 @@
 """AuditTimestep.java on small functions whose dependence on the frame rate is known, for x86 and x64."""
+import os
 import re
 import struct
 import unittest
 
 from harness import Image, Project, Ref, Rel, needs_ghidra
+
+os.environ["WINEPREFIX"] = "/dev/null/no-wine-prefix"  # see test_no_wine.py
 
 # Instructions that take a 32-bit address, the same bytes on x86 and x64 (SSE ones use xmm0)
 LOAD, STORE, ADD, SUB, MUL, DIV = 'f30f1005', 'f30f1105', 'f30f5805', 'f30f5c05', 'f30f5905', 'f30f5e05'

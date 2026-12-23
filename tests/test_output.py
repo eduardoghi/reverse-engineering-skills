@@ -20,6 +20,7 @@ from test_kismet_trace import at, call, string
 from test_nsis_script import CREATE_DIR, header, installer
 from test_ue_data import Gvas, fstring, locres
 
+os.environ["WINEPREFIX"] = "/dev/null/no-wine-prefix"  # see test_no_wine.py
 BIN = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "bin")
 TEXT = "Ol\u00e1"
 

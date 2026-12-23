@@ -16,6 +16,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+os.environ["WINEPREFIX"] = "/dev/null/no-wine-prefix"  # see test_no_wine.py
 ROOT = Path(__file__).resolve().parent.parent
 SRC = ROOT / "src" / "go-inspect"
 LAUNCHER = ROOT / "bin" / "go-inspect"

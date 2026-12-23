@@ -71,3 +71,15 @@ side. Nothing falls back to Python unless the launcher says `rust-or-python`, an
 `tests/test_native.py` is part of the usual suite and compiles nothing. `python3 tests/native_example.py` builds the
 small tool of `tests/fixtures/native` and tests the scripts and the launchers with it. The workflow runs both the
 example and every tool through the same steps, on Linux and on Windows.
+
+The tests don't use your Wine prefix. The test modules and `.cargo/config.toml` set `WINEPREFIX` to a place where Wine
+refuses to start, even when yours is exported. The modules of `bpl-xref`, which run no Windows program, have it only when
+the whole suite runs. To run the tests of a crate in Wine, name a prefix that is only for them in the runner, in a path
+without spaces, because cargo splits it there:
+
+```sh
+export CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUNNER="env WINEPREFIX=$(mktemp -d) wine"
+cargo test --target x86_64-pc-windows-gnu
+```
+
+Cargo reads that file only when it runs inside the repository, and `GOOS=windows go test` has nothing like it.

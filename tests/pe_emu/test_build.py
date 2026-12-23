@@ -156,6 +156,11 @@ class Settings(unittest.TestCase):
                 file.write_text(text, encoding="utf-8")
                 self.assertEqual(build.foreign_settings([file]), [f"{name} in {file}" for name in names])
 
+    def test_the_configuration_of_this_repository_changes_nothing(self):
+        file = SOURCE.parents[1] / ".cargo" / "config.toml"
+        self.assertIn(file, build.configurations(SOURCE))
+        self.assertEqual(build.foreign_settings([file]), [])
+
     def test_a_build_is_not_verified_with_them(self):
         home = Path(self.enterContext(tempfile.TemporaryDirectory()))
         (home / "config.toml").write_text("[profile.release]\nopt-level = 1\n", encoding="utf-8")
