@@ -92,6 +92,26 @@ pub fn starts_script(stored: &[u8]) -> bool {
         .is_some_and(|stored| *stored == SCRIPT_ID || tables(*stored).next().is_some())
 }
 
+fn is_whole(header: &[u8; HEADER_SIZE], size: u64) -> bool {
+    header.starts_with(&SCRIPT_ID) && u64::from(u32_at(header, 12)) == size
+}
+
+fn undone(mut header: [u8; HEADER_SIZE], table: &Table) -> [u8; HEADER_SIZE] {
+    undo(&mut header, table);
+    header
+}
+
+/// Whether the runtime gets a whole script of `size` bytes from an entry that starts with `stored`.
+/// It decodes a marked entry with one of `keys`, and takes any other as it is.
+pub fn runtime_reads(stored: &[u8], size: u64, keys: Option<[Key; 2]>) -> bool {
+    stored.first_chunk().is_some_and(|header| match keys {
+        Some(keys) => keys
+            .iter()
+            .any(|key| is_whole(&undone(*header, &key.table()), size)),
+        None => is_whole(header, size),
+    })
+}
+
 /// Decodes a script in place, or says why it isn't one. The key is one of the runtime or, when none
 /// of these decodes it, the one that the known start of the script gives.
 ///
@@ -104,12 +124,8 @@ pub fn decode(data: &mut [u8], keys: Option<[Key; 2]>) -> Result<(), &'static st
     if start == SCRIPT_ID {
         return Ok(());
     }
-    let size = data.len();
-    let fits = |table: &Table| {
-        let mut header = header;
-        undo(&mut header, table);
-        header.starts_with(&SCRIPT_ID) && u32_at(&header, 12) as usize == size
-    };
+    let size = data.len() as u64;
+    let fits = |table: &Table| is_whole(&undone(header, table), size);
     let of_runtime: Vec<_> = keys
         .into_iter()
         .flatten()
@@ -213,6 +229,24 @@ mod tests {
         assert!(data == plain);
         data = hide(&plain, key);
         assert!(decode(&mut data, Some([other, other])).is_err());
+    }
+
+    #[test]
+    fn the_runtime_decodes_only_what_is_marked() {
+        let plain = script(200, 8);
+        let key = |xor| Key {
+            xor,
+            subtract: 77,
+            subtract_first: false,
+        };
+        let hidden = hide(&plain, key(7));
+        assert!(runtime_reads(&plain, 200, None));
+        assert!(runtime_reads(&hidden, 200, Some([key(8), key(7)])));
+        assert!(!runtime_reads(&hidden, 200, None));
+        assert!(!runtime_reads(&hidden, 200, Some([key(8), key(9)])));
+        assert!(!runtime_reads(&hidden, 199, Some([key(8), key(7)])));
+        assert!(!runtime_reads(&plain, 200, Some([key(8), key(7)])));
+        assert!(!runtime_reads(&plain[..79], 200, None));
     }
 
     #[test]
