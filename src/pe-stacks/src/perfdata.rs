@@ -397,7 +397,10 @@ impl<F: FnMut(Sample) -> Result<(), String>> Records<F> {
 
 fn failed(error: io::Error) -> String {
     match error.kind() {
-        ErrorKind::UnexpectedEof | ErrorKind::InvalidData => DAMAGED.to_string(),
+        // No file has an offset of 2^63 or more, so the system refuses it.
+        ErrorKind::UnexpectedEof | ErrorKind::InvalidData | ErrorKind::InvalidInput => {
+            DAMAGED.to_string()
+        }
         _ => error.to_string(),
     }
 }
