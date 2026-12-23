@@ -162,10 +162,7 @@ fn chunks<'a>(setup: &Setup, jobs: &'a [Job]) -> Result<Vec<Chunk<'a>>> {
     // Where the data of the chunks so far ends, and how much of it is read again.
     let (mut end, mut repeated) = (0, 0u64);
     for jobs in jobs.chunk_by(|a, b| start(a) == start(b)) {
-        let Some(Job {
-            location: first, ..
-        }) = jobs.first()
-        else {
+        let Some(first) = jobs.first().map(|job| &job.location) else {
             continue;
         };
         let stored = |file: &Location| {
@@ -475,15 +472,9 @@ pub fn extract(
     let done = run(setup, &staging, &chunks, &mut publisher);
     let cleaned = fs::remove_dir_all(&staging).map_err(at(&staging));
     done.and(cleaned)?;
-    let Publisher {
-        written,
-        skipped,
-        failed,
-        kept,
-        ..
-    } = publisher;
-    let (written, root) = (written.len(), shown(&root.path));
-    let kept = match kept {
+    let (written, root) = (publisher.written.len(), shown(&root.path));
+    let (skipped, failed) = (publisher.skipped, publisher.failed);
+    let kept = match publisher.kept {
         0 => String::new(),
         kept => format!(", {kept} kept with a wrong hash"),
     };
