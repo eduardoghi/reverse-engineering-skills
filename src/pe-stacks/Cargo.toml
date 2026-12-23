@@ -1,0 +1,43 @@
+[package]
+name = "pe-stacks"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+license = "MIT"
+publish = false
+description = "Call stacks of 32-bit Windows code from a perf recording of a Wine process"
+
+[package.metadata.native]
+tests = ["test_pe_stacks", "test_output.Output"]
+systems = ["linux"]
+
+[package.metadata.native.differs]
+"test_output.Output.test_a_reader_that_stops_early_is_not_an_error" = "It replaces perf script, which isn't run."
+"test_output.Output.test_a_stream_that_the_caller_closed_is_not_an_error" = "It replaces perf script, which isn't run."
+"test_pe_stacks.SamplesTest.test_a_file_that_is_also_mapped_as_data_is_read_where_its_code_runs" = "It replaces perf script, which isn't run."
+"test_pe_stacks.SamplesTest.test_a_section_without_a_virtual_size_has_the_size_of_its_data" = "It replaces perf script, which isn't run."
+"test_pe_stacks.SamplesTest.test_samples_of_more_than_one_process_are_said" = "It replaces perf script, which isn't run."
+"test_pe_stacks.SamplesTest.test_code_of_another_image_after_the_data_is_not_taken_for_its_own" = "It replaces perf script, which isn't run."
+"test_pe_stacks.SamplesTest.test_no_sample_is_an_error_and_not_an_empty_report" = "It replaces perf script, which isn't run."
+"test_pe_stacks.SamplesTest.test_a_line_with_the_cpu_first_or_the_address_zero_is_read" = "It replaces perf script, which isn't run."
+
+[dependencies]
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+expect_used = "deny"
+indexing_slicing = "deny"
+panic = "deny"
+unwrap_used = "deny"
+
+# The tests of the limits go through millions of records.
+[profile.dev]
+opt-level = 1
+
+[profile.release]
+overflow-checks = true
+strip = "debuginfo"
+
+[workspace]

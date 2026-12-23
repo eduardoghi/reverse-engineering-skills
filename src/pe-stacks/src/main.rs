@@ -1,0 +1,118 @@
+//! Call stacks of 32-bit Windows code from a perf recording of a Wine process.
+#![forbid(unsafe_code)]
+
+mod bytes;
+mod cli;
+#[path = "../../native/common/mod.rs"]
+mod common;
+mod maps;
+mod pe;
+mod perfdata;
+mod report;
+
+use std::fs::{self, File};
+use std::io::{self, BufWriter, ErrorKind, Write};
+use std::path::Path;
+use std::process::ExitCode;
+
+use cli::{Args, Parsed};
+use common::{complain, escape_os, output_failed, read_file, usage_error};
+use perfdata::{Recording, Summary};
+use report::{Report, UNFINISHED};
+
+const TOOL: &str = env!("CARGO_PKG_NAME");
+const FAILED: u8 = 1;
+const MAX_MAPS: u64 = 1 << 26;
+const MAX_REPORT: usize = 1 << 30;
+
+/// Gives every sample of the recording to the report.
+fn read_recording(path: &Path, report: &mut Report) -> Result<(), String> {
+    // Opening a FIFO would wait for a writer, so the type is asked first.
+    let kind = fs::metadata(path).map_err(|e| e.to_string())?;
+    if kind.is_dir() && path.join("data").is_file() {
+        return Err(perfdata::MANY_FILES.to_string());
+    }
+    if !kind.is_file() {
+        return Err("not a regular file".to_string());
+    }
+    let recording = Recording::open(File::open(path).map_err(|e| e.to_string())?)?;
+    let Summary { lost, finished } = recording.samples(|sample| report.add(sample))?;
+    (report.lost, report.finished) = (lost, finished);
+    if report.read == 0 && !finished {
+        return Err(perfdata::DAMAGED.to_string());
+    }
+    if report.read == 0 {
+        return Err("no sample has a copy of the user stack. Record with --call-graph=dwarf while the program is running".to_string());
+    }
+    if report.total == 0 {
+        let read = report.read;
+        return Err(format!(
+            "none of the {read} samples is of 32-bit code in the time asked for"
+        ));
+    }
+    Ok(())
+}
+
+fn run(args: &Args) -> Result<ExitCode, String> {
+    let maps_name = escape_os(args.maps.as_os_str());
+    let about_maps = |reason: String| format!("{maps_name}: {reason}");
+    let data = read_file(args.maps.as_os_str(), MAX_MAPS).map_err(|e| about_maps(e.to_string()))?;
+    let (images, unread) = maps::load(&data).map_err(about_maps)?;
+    if images.iter().all(|image| image.code().next().is_none()) {
+        return Err(about_maps(
+            "no 32-bit PE image with code. Read the maps while the program is running. The stacks of a 64-bit program can't be read".to_string(),
+        ));
+    }
+    let mut report = Report::new(&images, args);
+    report.unread = unread;
+    let name = escape_os(args.perf_data.as_os_str());
+    read_recording(&args.perf_data, &mut report).map_err(|reason| format!("{name}: {reason}"))?;
+    if !report.finished {
+        complain(TOOL, &format!("{name}: {UNFINISHED}"));
+    }
+    if report.write(&mut Room(MAX_REPORT)).is_err() {
+        return Err("the report passes 1 GiB. Ask for less with --top or --depth".to_string());
+    }
+    let mut out = BufWriter::new(io::stdout().lock());
+    let shown = report.write(&mut out).and_then(|()| out.flush());
+    // Who only looks at the code would take it for a report of the whole recording.
+    if shown.is_ok() && !report.finished {
+        return Ok(ExitCode::from(FAILED));
+    }
+    Ok(written(shown))
+}
+
+/// Room for a number of bytes, which tells whether a report fits before any of it is shown.
+struct Room(usize);
+
+impl Write for Room {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        let left = self.0.checked_sub(data.len());
+        self.0 = left.ok_or(ErrorKind::FileTooLarge)?;
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn written(result: io::Result<()>) -> ExitCode {
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => output_failed(TOOL, &error, FAILED),
+    }
+}
+
+fn main() -> ExitCode {
+    let mut out = io::stdout();
+    match cli::parse(std::env::args_os().skip(1)) {
+        Ok(Parsed::Help) => written(write!(out, "{}{}", cli::USAGE, cli::HELP)),
+        Ok(Parsed::Version) => written(writeln!(out, "{TOOL} {}", env!("CARGO_PKG_VERSION"))),
+        Ok(Parsed::Run(args)) => run(&args).unwrap_or_else(|message| {
+            complain(TOOL, &message);
+            ExitCode::from(FAILED)
+        }),
+        Err(message) => usage_error(TOOL, cli::USAGE, &message),
+    }
+}
