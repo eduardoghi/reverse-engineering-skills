@@ -468,12 +468,11 @@ impl Script {
                 usize::try_from(offset).is_ok_and(|offset| offset * 2 < self.strings_size)
             });
         self.hidden |= out.language.is_some() && offset.is_none();
-        // One that holds itself never ends in the installer either, so nothing of it runs.
-        let offset = offset.filter(|_| !out.nested.contains(&index));
-        let too_deep = out.nested.len() >= MAX_NESTING;
-        self.cut |= offset.is_some() && too_deep;
+        // The installer repeats one that holds itself until its buffer is full, and then uses that text.
+        let stops = out.nested.contains(&index) || out.nested.len() >= MAX_NESTING;
+        self.cut |= offset.is_some() && stops;
         if let Some(offset) = offset
-            && !too_deep
+            && !stops
             && !out.is_full()
         {
             out.nested.push(index);
@@ -719,6 +718,28 @@ mod tests {
         assert_eq!(text(1 + 3 * 4), ("a".into(), false));
         assert_eq!(text(1 + 3 * 3), ("$LANG(20)".into(), true));
         assert_eq!(text(1), ("$LANG(17)".into(), true));
+    }
+
+    #[test]
+    fn a_language_string_that_holds_itself_is_not_whole() {
+        // The first one is a letter and the second one, the second one holds the first, and the third one is a letter.
+        let mut script = script([97, LANG_CODE, 0x8081, 0, LANG_CODE, 0x8080, 0, 98, 0]);
+        script.languages = script.header.len();
+        script.language_size = LANGTABLE_TOP + 4 * 3;
+        script.language_count = 1;
+        script.header.extend([0; LANGTABLE_TOP]);
+        script
+            .header
+            .extend([1, 5, 8].into_iter().flat_map(i32::to_le_bytes));
+        for (index, expected, cut) in [
+            (2, "b", false),
+            (0, "a$LANG(0)", true),
+            (1, "a$LANG(1)", true),
+        ] {
+            script.cut = false;
+            let text = script.resolve(Field::Text(-index - 1)).unwrap();
+            assert_eq!((text.text.shown(), script.cut), (expected, cut));
+        }
     }
 
     #[test]
