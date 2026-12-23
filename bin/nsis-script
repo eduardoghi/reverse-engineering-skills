@@ -10,7 +10,7 @@ registry keys it writes. Jumps, comparisons and page logic are counted, not prin
 this says what an installer can do and not when. --strings prints the string table too.
 
 Reads NSIS 3 Unicode installers compressed with LZMA or deflate, or not compressed.
-ANSI installers and bzip2 are refused, and the opcodes differ before NSIS 3. Opcodes are
+ANSI installers, bzip2 and the Unicode fork of NSIS 2 are refused, and the opcodes differ before NSIS 3. Opcodes are
 named as the standard distribution of NSIS numbers them. The logging distribution, built
 with NSIS_CONFIG_LOG, adds LogText as opcode 63 and moves every later opcode one up, so
 in its installers the names from 63 on are off by one.
@@ -170,6 +170,11 @@ ALIGNED, MATCH_LENGTHS, REP_LENGTHS, LITERALS, LITERAL_TABLE = 802, 818, 1332, 1
 MAX_START, MAX_START_BLOCKS, CODED_BLOCK = 1 << 17, 1 << 16, 64
 # Parameters that hold the address of an instruction plus one, where a jump or a call goes.
 TARGETS = {2: (0,), 5: (0,), 12: (1, 2), 14: (0, 1), 22: (3, 5), 26: (2, 3), 28: (2, 3, 4), 34: (1, 2)}
+# The Unicode fork of NSIS 2 keeps variables and language strings after U+E001 and U+E003, with a value whose bytes have
+# the top bit, and names itself in the manifest of the installer. Its opcodes differ from 44 on.
+FORK_CODE = re.compile(rb"[\x01\x03]\xe0[\x80-\xff]{2}")
+FORK_NAME = re.compile(rb"Nullsoft Install System v2[^<]{0,20}-Unicode")
+FORK = "this is an installer of the Unicode fork of NSIS 2, whose instructions have other numbers"
 # Instructions that write the variable whose number is in their first parameter, and how many a text can name.
 WRITES_VARIABLE, VARIABLE_LIMIT = {24, 25, 27, 29, 30}, 1 << 14
 AMBIGUOUS = ("the header reads in more than one way, and only the code of the installer says which one it uses, "
@@ -643,6 +648,8 @@ class Script:
         self.table = header[strings_offset:language_offset]
         if self.table[:2] != b"\0\0":
             raise NsisError("this is an ANSI installer, only Unicode ones can be read")
+        if any(found.start() % 2 == 0 for found in FORK_CODE.finditer(self.table)):
+            raise NsisError(FORK)
         self.hidden = 0
         sections_offset, sections = blocks[SECTIONS_BLOCK]
         self.section_size = max(self.entries_offset - sections_offset, 0) // sections if sections else 0
@@ -926,6 +933,8 @@ def main():
         with open(args.file, "rb") as source:
             data = source.read()
         script = Script(read_header(data))
+        if FORK_NAME.search(data, 0, first_header(data)):
+            raise NsisError(FORK)
     except (NsisError, OSError, struct.error) as error:
         print(f"nsis-script: {error}", file=sys.stderr)
         return 2

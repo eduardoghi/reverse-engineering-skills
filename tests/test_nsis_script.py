@@ -731,6 +731,18 @@ class Failures(ToolCase):
                 bits += "0" * (-len(bits) % 8)
                 self.assertTrue(tool.bzip2_block(int(bits, 2).to_bytes(len(bits) // 8, "big")))
 
+    def test_the_unicode_fork_of_nsis_2_is_refused(self):
+        code, _, err = self.run_tool(installer(header([(DELETE, "\ue001\u8095\\a.txt"), (RET,)]), "solid"))
+        self.assertEqual(code, 2)
+        self.assertIn("fork of NSIS 2", err)
+        # A character of private use that no value follows is only a character.
+        self.assertEqual(self.run_tool(installer(header([(DELETE, "\ue001a"), (RET,)]), "solid"))[0], 0)
+        block = header([(DELETE, "a.txt"), (RET,)])
+        manifest = b"MZ" + b"<description>Nullsoft Install System v2.46.5-Unicode</description>"
+        code, _, err = self.run_tool(framed(struct.pack("<I", len(block)) + block, len(block), manifest.ljust(512, b"\0")))
+        self.assertEqual(code, 2)
+        self.assertIn("fork of NSIS 2", err)
+
     def test_entries_past_the_end_are_refused(self):
         block = bytearray(header(ACTIONS))
         struct.pack_into("<I", block, 4 + 2 * 8 + 4, 1 << 24)
