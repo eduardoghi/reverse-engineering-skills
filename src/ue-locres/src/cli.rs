@@ -1,0 +1,110 @@
+//! The command line.
+
+use std::ffi::OsString;
+
+use crate::common::escape_os;
+
+pub const USAGE: &str = "usage: ue-locres [-h] [--version] file [text ...]";
+
+pub const HELP: &str = "\
+usage: ue-locres [-h] [--version] file [text ...]
+
+Print the strings of an Unreal Engine localization file (.locres).
+
+  file        the .locres file
+  text        keep the entries whose key or text contains one of these, in any
+              case
+  -h, --help  show this help and exit
+  --version   show the version and exit
+  --          what follows is a file or a text, even with a hyphen in front
+
+Prints namespace, key and text separated by tabs, one entry per line. Tabs,
+line breaks, backslashes and unprintable characters are escaped.
+
+Reads the legacy format, which has no magic number, and the versions 1 to 3.
+What doesn't add up in a file that can still be read is reported on stderr and
+doesn't change the exit code. That is a number of entries that doesn't match
+the entries, an index past the text table, whose entry prints with no text, and
+bytes that nothing describes, before the text table or at the end. Bytes at the
+end of a file with no magic number make it unreadable.
+
+Exit codes:
+  0    the file was read to the end and its entries were printed
+  1    the file can't be read, isn't a .locres or passes a limit, or the output
+       can't be written
+  2    the command line is wrong
+  141  the reader of the output stopped early
+
+Limits: a file of 256 MiB, and 1 GiB of output, which ends at a whole line.
+";
+
+#[derive(Debug, PartialEq)]
+pub enum Command {
+    Help,
+    Version,
+    Print {
+        file: OsString,
+        texts: Vec<OsString>,
+    },
+}
+
+/// Reads the arguments from left to right. The first one that is wrong or asks for the help decides.
+pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, String> {
+    let mut args = args.into_iter();
+    let mut file = None;
+    let mut texts = Vec::new();
+    while let Some(arg) = args.next() {
+        match arg.as_encoded_bytes() {
+            b"-h" | b"--help" => return Ok(Command::Help),
+            b"--version" => return Ok(Command::Version),
+            b"--" => {
+                file = file.or_else(|| args.next());
+                texts.extend(args);
+                break;
+            }
+            [b'-', _, ..] => return Err(format!("unrecognized argument: {}", escape_os(&arg))),
+            _ if file.is_none() => file = Some(arg),
+            _ => texts.push(arg),
+        }
+    }
+    let file = file.ok_or("the following arguments are required: file")?;
+    Ok(Command::Print { file, texts })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run(args: &[&str]) -> Result<Command, String> {
+        parse(args.iter().map(OsString::from))
+    }
+
+    fn print(file: &str, texts: &[&str]) -> Result<Command, String> {
+        Ok(Command::Print {
+            file: file.into(),
+            texts: texts.iter().map(OsString::from).collect(),
+        })
+    }
+
+    #[test]
+    fn only_a_double_hyphen_lets_a_text_start_with_one() {
+        assert_eq!(run(&["-"]), print("-", &[]));
+        assert_eq!(run(&["f", "a", "-"]), print("f", &["a", "-"]));
+        assert_eq!(run(&["f", "--", "-x", "--"]), print("f", &["-x", "--"]));
+        assert_eq!(run(&["--", "-f", "-x"]), print("-f", &["-x"]));
+        for arg in ["-x", "-5", "- a", "--he", "-hx", "--help=1", "---"] {
+            let error = Err(format!("unrecognized argument: {arg}"));
+            assert_eq!(run(&["f", arg]), error);
+        }
+    }
+
+    #[test]
+    fn the_first_problem_or_request_decides() {
+        assert_eq!(run(&["f", "--help", "-x"]), Ok(Command::Help));
+        assert_eq!(run(&["--version", "-h"]), Ok(Command::Version));
+        assert!(run(&["-x", "--help"]).is_err());
+        let missing = Err("the following arguments are required: file".into());
+        assert_eq!(run(&[]), missing);
+        assert_eq!(run(&["--"]), missing);
+    }
+}

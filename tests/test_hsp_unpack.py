@@ -67,26 +67,74 @@ def script(imports=(), strings=(), extra=b"", plugins=()):
     return b"HSP3" + body[4:] + b"".join(sections) + hpidat
 
 
-def scramble(plain, xor_key, add_key, sign):
+def scramble(plain, xor_key, add_key, sign, older=False):
+    """Scramble a script as the runtime undoes it, or as the one of HSP up to 3.2 does."""
     out = bytearray()
     previous = 0
     for value in plain:
         difference = (sign * (value - previous)) & 0xFF
-        out.append(((difference - add_key) & 0xFF) ^ xor_key)
+        out.append(((difference ^ xor_key) - add_key) & 0xFF if older else ((difference - add_key) & 0xFF) ^ xor_key)
         previous = value
     return bytes(out)
 
 
-def program(files, runtime=b"MZ runtime", encrypted=()):
-    """A runtime with an archive appended. files holds pairs of name and bytes, and the script and
-    the names in encrypted get the flag of #epack, as the compiler sets it."""
+OPTIONS_FIELDS = (0, 9, 17, 20, 23, 26, 29, 32)
+
+
+def packed_options(offset, archive=b"", key=0):
+    """The options of a runtime (optmes) as the tool that packs a program writes them."""
+    checksum = (sum(archive) + (key >> 24) // 7 * len(archive)) & 0xFFFF
+    options = (bytes(9) + b"%d" % (offset - 0x10000)).ljust(19, b"\0") + b"x\x80\2y\xe0\1d\0\0"
+    return options + struct.pack("<cHcI", b"s", checksum, b"k", key)
+
+
+def runtime_image(fill=b"", options=None, wide=False, fields=OPTIONS_FIELDS, name=b"START.AX", letters=b"HSPHED~~"):
+    """A PE whose code names each field of the options, which end the file. Right before them are the letters that they are
+    compared with, which the code names unless they are empty, and the name of the script. fill is in the data too."""
+    size = 0x10000 + 36
+    address = 0x2000 + 0x10000 - 0x400
+    code = b""
+    for field in (*[-8] * bool(letters), *fields, -24):
+        if wide:
+            code += b"\x48\x8b\x05" + struct.pack("<i", address + field - (0x1000 + len(code) + 7))
+        else:
+            code += b"\xa1" + struct.pack("<I", 0x400000 + address + field)
+    optional = struct.pack("<H14xI8xII", 0x10b, 0x1000, 0x400000, 0x1000).ljust(0xe0, b"\0")
+    if wide:
+        optional = struct.pack("<H14xI4xQI", 0x20b, 0x1000, 0x140000000, 0x1000).ljust(0xe0, b"\0")
+    sections = struct.pack("<8sIIII12xI", b".text", 0x200, 0x1000, 0x200, 0x200, 0x60000020)
+    sections += struct.pack("<8sIIII12xI", b".data", size - 0x400, 0x2000, size - 0x400, 0x400, 0xc0000040)
+    header = b"MZ".ljust(60, b"\0") + struct.pack("<I", 64)
+    header += b"PE\0\0" + struct.pack("<HH12xHH", 0x8664 if wide else 0x14c, 2, len(optional), 0x102) + optional + sections
+    # The sum of the name comes after the code that reads it.
+    code += b"\x81\xf9\x85\xd3\xce\x6c"
+    image = header.ljust(0x200, b"\0") + code.ljust(0x200, b"\xcc") + fill
+    image = image.ljust(0x10000 - 24, b"\0") + bytes(letter - 40 for letter in name).ljust(16, b"\0")
+    image += bytes(letter - 48 for letter in letters).ljust(8, b"\0")
+    return image + (packed_options(size) if options is None else options)
+
+
+def archive(files, encrypted=(), gap=0, names=0):
+    """A DPMX archive. files holds pairs of name and bytes, and the script and the names in encrypted get the flag of
+    #epack, as the compiler sets it. gap is the number of bytes between the table and the files, and names
+    how many of them the header gives to long names."""
     table = bytearray()
     body = bytearray()
     for name, blob in files:
         flag = 1 if name.endswith(".ax") or name in encrypted else 0
         table += name.encode("latin1").ljust(16, b"\0") + struct.pack("<iIII", -1, flag, len(body), len(blob))
         body += blob
-    return runtime + b"DPMX" + struct.pack("<III", 16 + len(table), len(files), 0) + bytes(table) + bytes(body)
+    return b"DPMX" + struct.pack("<III", 16 + len(table) + gap, len(files), names) + bytes(table) + bytes(gap) + bytes(body)
+
+
+def pack(image, archive, key=0):
+    """A runtime whose options, at its end, take the archive appended to it."""
+    return image[:-36] + packed_options(len(image), archive, key) + archive
+
+
+def program(files, fill=b"", encrypted=()):
+    """A runtime with an archive appended."""
+    return pack(runtime_image(fill), archive(files, encrypted))
 
 
 class ToolCase(unittest.TestCase):
@@ -98,6 +146,7 @@ class ToolCase(unittest.TestCase):
         path = os.path.join(self.folder.name, "keygen.exe")
         with open(path, "wb") as output:
             output.write(data)
+        self.path = path
         return path
 
     def run_tool(self, *args):
@@ -161,6 +210,22 @@ class OfficialBuilds(ToolCase):
                         stored = (Path(target) / "private.txt.encrypted").read_bytes()
                         self.assertEqual(len(stored), len(private_file))
                         self.assertNotEqual(stored, private_file)
+
+    def test_key_of_the_options_decodes_the_files_of_the_runtime(self):
+        plain = {"private.txt": (FIXTURES / "src" / "private.txt").read_bytes()}
+        for version in ("3.51", "3.6"):
+            data = lzma.decompress((FIXTURES / f"{version}-trimmed.xz").read_bytes())
+            start = self.manifest["releases"][version]["executable_layout"]["overlay_offset"]
+            options = data.index(b"%5d" % (start - 0x10000)) - 9
+            key, = struct.unpack_from("<I", data, options + 32)
+            plain["start.ax"] = (FIXTURES / self.manifest["releases"][version]["packed_script"]).read_bytes()
+            for index, name in enumerate(("plain.txt", "private.txt", "start.ax")):
+                flag, offset, size = struct.unpack_from("<III", data, start + 16 + 32 * index + 20)
+                stored = data[start + 112 + offset:start + 112 + offset + size]
+                if name in plain:
+                    with self.subTest(version=version, name=name):
+                        _, table = hsp.runtime_tables(key, len(data) - start - 112, flag)
+                        self.assertEqual(hsp.unscramble(stored, table), plain[name])
 
     def test_official_dpm2_is_reported(self):
         exe = lzma.decompress((FIXTURES / "3.7-trimmed.xz").read_bytes())
@@ -269,9 +334,11 @@ class OfficialBuilds(ToolCase):
 class Decoding(unittest.TestCase):
     def test_every_kind_of_key_comes_back(self):
         plain = script([("USER32.DLL", ["GetParent"])], ["hello there"])
-        for xor_key, add_key, sign in ((13, 186, -1), (11, 160, -1), (114, 199, 1), (0, 0, 1), (255, 255, -1)):
-            with self.subTest(xor_key=xor_key, add_key=add_key, sign=sign):
-                self.assertEqual(hsp.decode_script(scramble(plain, xor_key, add_key, sign)), plain)
+        for xor_key, add_key, sign, older in ((13, 186, -1, False), (11, 160, -1, False), (114, 199, 1, False),
+                                              (0, 0, 1, False), (255, 255, -1, False), (13, 186, 1, True),
+                                              (114, 199, 1, True)):
+            with self.subTest(xor_key=xor_key, add_key=add_key, sign=sign, older=older):
+                self.assertEqual(hsp.decode_script(scramble(plain, xor_key, add_key, sign, older)), plain)
 
     def test_plain_script_is_returned_as_is(self):
         plain = script()
@@ -282,6 +349,26 @@ class Decoding(unittest.TestCase):
         struct.pack_into("<I", plain, 12, 1)
         with self.assertRaisesRegex(hsp.HspError, "doesn't decode"):
             hsp.decode_script(scramble(bytes(plain), 13, 186, -1))
+
+    def test_script_that_two_keys_decode_is_refused(self):
+        plain = bytearray(script(strings=["Baaaacab"]))
+        struct.pack_into("<I", plain, 8, 2)
+        stored = scramble(bytes(plain), 7, 1, 1, older=True)
+        self.assertEqual(sum(hsp.unscramble(stored, table) == plain for table in set(hsp.script_tables(stored))), 1)
+        with self.assertRaisesRegex(hsp.HspError, "more than one script"):
+            hsp.decode_script(stored)
+
+    def test_key_of_the_runtime_is_made_as_its_code_does(self):
+        # The first is of a program that comes with HSP 3.1. A runtime without options has the key of the last one.
+        for key, size, flag, older, xor_key, last in ((0x67bd8143, 2351791, 0x7bf0a806, True, 125, 141),
+                                                      (0xe97d2555, 99186, 0x1f1a0933, False, 62, 21),
+                                                      (0xffffffff, 99186, 0x00000001, True, 0, 0xff),
+                                                      (0xffffffff, 99186, 0x00000001, False, 0x05, 0xfa)):
+            with self.subTest(key=key, older=older):
+                table = list(hsp.runtime_tables(key, size, flag))[not older]
+                expected = (bytes((value - last & 0xff) ^ xor_key for value in range(256)) if older
+                            else bytes((value ^ xor_key) - last & 0xff for value in range(256)))
+                self.assertEqual(table, expected)
 
     def test_data_that_isnt_a_script_is_refused(self):
         with self.assertRaisesRegex(hsp.HspError, "doesn't decode"):
@@ -516,6 +603,201 @@ class Commands(ToolCase):
         self.assertIn("\\u001b[31m", out)
 
 
+class RuntimeOptions(ToolCase):
+    """The runtime opens the archive that its options name, so a report on any other one describes what doesn't run."""
+
+    def setUp(self):
+        super().setUp()
+        self.archive = archive([("start.ax", script(strings=["the archive"]))])
+
+    def assert_refused(self, data, message):
+        path = self.write(data)
+        for command in (["list", path], ["script", path], ["disasm", path], ["extract", path, self.folder.name]):
+            with self.subTest(command=command[0]):
+                code, out, err = self.run_tool(*command)
+                self.assertEqual((code, out), (2, ""), err)
+                self.assertIn(message, err)
+
+    def test_options_that_the_code_reads_are_followed(self):
+        for wide in (False, True):
+            with self.subTest(wide=wide):
+                code, out, err = self.run_tool("script", self.write(pack(runtime_image(wide=wide), self.archive)))
+                self.assertEqual(code, 0, err)
+                self.assertIn("the archive", out)
+
+    def test_archive_of_an_older_runtime_is_checked_too(self):
+        older = archive([("start.ax", scramble(script(strings=["the archive"]), 13, 186, 1, older=True))])
+        whole = pack(runtime_image(), older)
+        code, out, err = self.run_tool("script", self.write(whole))
+        self.assertEqual(code, 0, err)
+        self.assertIn("the archive", out)
+        self.assert_refused(whole + b"\1", "doesn't add up to the checksum")
+
+    def test_key_of_the_options_tells_which_of_two_scripts_starts(self):
+        # Ordinary programs have a script that two keys decode too.
+        plain = script(strings=["the one that runs"])
+        for older, gap, names, key in ((True, 0, 0, 0xf487a359), (True, 3, 0, 0xdc0ba98a),
+                                       (False, 3, 3, 0xa93e9cfd), (False, 3, 0, 0x8b64ebcd)):
+            with self.subTest(older=older, gap=gap, names=names):
+                table = list(hsp.runtime_tables(key, len(plain) + gap - names, 1))[not older]
+                stored = bytes(table.index((value - last) & 0xFF) for last, value in zip(b"\0" + plain, plain))
+                with self.assertRaisesRegex(hsp.HspError, "more than one script"):
+                    hsp.decode_script(stored)
+                whole = pack(runtime_image(), archive([("start.ax", stored)], gap=gap, names=names), key)
+                path = self.write(whole)
+                target = os.path.join(self.folder.name, f"out-{older}-{gap}-{names}")
+                for args in (("script", path), ("script", path, f"--archive={len(runtime_image())}"),
+                             ("extract", path, target)):
+                    code, out, err = self.run_tool(*args)
+                    self.assertEqual(code, 0, err)
+                with open(os.path.join(target, "start.ax"), "rb") as source:
+                    self.assertEqual(source.read(), plain)
+        # The options of a runtime say nothing about an archive that it doesn't open.
+        both = whole + archive([("start.ax", stored)], gap=gap)
+        code, _, err = self.run_tool("script", self.write(both), f"--archive={len(whole)}")
+        self.assertEqual(code, 2)
+        self.assertIn("more than one script", err)
+
+    def test_archive_that_does_not_add_up_is_refused(self):
+        key = 0xFFEEDDCC
+        whole = pack(runtime_image(), self.archive, key)
+        code, _, err = self.run_tool("list", self.write(whole))
+        self.assertEqual(code, 0, err)
+        size = len(runtime_image())
+        # A byte after the archive counts too, and so does the seed that comes from the key.
+        for data in (whole + b"\1", whole[:-1], runtime_image(options=packed_options(size, self.archive)[:-4]
+                                                               + struct.pack("<I", key)) + self.archive):
+            self.assert_refused(data, f"the archive at {size:#x} doesn't add up to the checksum")
+        code, _, err = self.run_tool("list", self.write(whole + b"\1"), f"--archive={size}")
+        self.assertEqual(code, 0, err)
+
+    def test_fewer_fields_are_read_by_the_console_runtime(self):
+        image = runtime_image(fields=(0, 9, 29, 32))
+        code, _, err = self.run_tool("list", self.write(pack(image, self.archive)))
+        self.assertEqual(code, 0, err)
+
+    def test_options_that_the_code_does_not_read_are_a_decoy(self):
+        # With a letter of the unpacked options in place, the runtime opens a file beside it.
+        size = len(runtime_image())
+        opens_another = b"H" + packed_options(size)[1:]
+        for wide in (False, True):
+            image = runtime_image(packed_options(size), opens_another, wide)
+            with self.subTest(wide=wide):
+                self.assert_refused(image + self.archive, "options of the runtime don't point to the archive")
+                self.assert_refused(image + self.archive + packed_options(size),
+                                    "options of the runtime don't point to the archive")
+
+    def test_offset_of_a_section_is_rounded_as_the_loader_does(self):
+        size = len(runtime_image())
+        image = bytearray(runtime_image(options=b"H" + packed_options(size)[1:]) + bytes(0x100))
+        image[-36:] = packed_options(size)
+        raw = image.index(b".data") + 20
+        struct.pack_into("<I", image, raw, 0x500)
+        self.assert_refused(image + self.archive, "options of the runtime don't point to the archive")
+
+    def test_number_that_runs_past_the_options_is_not_taken(self):
+        # The runtime reads the digits after the options too, so it opens another offset. The checksum, which is made of
+        # digits here, is met with bytes after the archive.
+        size = len(runtime_image())
+        options = bytes(9) + (b"%d" % (size - 0x10000)).rjust(27, b"0")
+        checksum, key = struct.unpack_from("<HxI", options, 29)
+        tail = bytearray(self.archive + bytes(2000))
+        missing = (checksum - sum(tail) - (key >> 24) // 7 * len(tail)) & 0xFFFF
+        for index in range(len(self.archive), len(tail)):
+            tail[index] = min(missing, 255)
+            missing -= tail[index]
+        self.assertEqual(missing, 0)
+        self.assert_refused(runtime_image(options=options) + tail, "options of the runtime don't point to the archive")
+
+    def test_archive_whose_offsets_wrap_is_found(self):
+        # The runtime adds the offsets in 32 bits, so this one starts, and the plain one before it is a decoy.
+        wrapped = bytearray(self.archive)
+        for at in (4, 40):
+            struct.pack_into("<I", wrapped, at, struct.unpack_from("<I", wrapped, at)[0] + 0x80000000)
+        image = runtime_image() + archive([("readme.txt", b"text")])
+        self.assert_refused(image[:0x10000] + packed_options(len(image), wrapped) + image[0x10024:] + wrapped,
+                            "start.ax runs past the end of the file")
+
+    def test_runtime_that_does_not_show_its_options(self):
+        path = self.write(runtime_image(fields=()) + self.archive)
+        code, _, err = self.run_tool("list", path)
+        self.assertEqual(code, 2)
+        self.assertIn("compressed or changed", err)
+        code, _, err = self.run_tool("list", path, "--archive", hex(len(runtime_image())))
+        self.assertEqual(code, 0, err)
+
+    def test_runtime_that_starts_another_script_is_refused(self):
+        # The runtime takes TCART.AX too, since it adds up to the same sum as START.AX. Its code names other places before
+        # it names the script, and one of them can hold START.AX.
+        files = archive([("start.ax", script(strings=["shown"])), ("tcart.ax", script(strings=["started"]))])
+        name = bytes(letter - 40 for letter in b"START.AX") + b"\0"
+        for wide in (False, True):
+            for fields in (OPTIONS_FIELDS, (*OPTIONS_FIELDS, 0x400 - 0x10000)):
+                with self.subTest(wide=wide, fields=len(fields)):
+                    image = runtime_image(name, wide=wide, fields=fields, name=b"TCART.AX")
+                    self.assert_refused(pack(image, files), "compressed or changed")
+
+    def test_code_that_only_looks_like_an_address_does_not_hide_the_name(self):
+        # Four bytes between the use of the name and its sum can fall in a section that was added for them.
+        files = archive([("start.ax", script(strings=["shown"])), ("tcart.ax", script(strings=["started"]))])
+        name = bytes(letter - 40 for letter in b"START.AX")
+        image = bytearray(runtime_image(name.ljust(0x200, b"\0"), name=b"TCART.AX"))
+        at = image.index(b"\x81\xf9\x85\xd3\xce\x6c")
+        image[at:at + 10] = b"\0\0\x44\0" + image[at:at + 6]
+        struct.pack_into("<H", image, 70, 3)
+        struct.pack_into("<8sIIII12xI", image, 64 + 24 + 0xe0 + 80, b".more", 0x200, 0x40000, 0x200, 0x400, 0xc0000040)
+        self.assert_refused(pack(image, files), "compressed or changed")
+
+    def test_options_that_do_not_begin_with_zeros_are_refused(self):
+        # The loader can write a zero over the letters that the runtime compares, as the index of a TLS directory, and then
+        # a zero that is written here as 0 in ASCII matches it.
+        size = len(runtime_image())
+        self.assert_refused(runtime_image(options=b"0" + packed_options(size, self.archive)[1:]) + self.archive,
+                            "options of the runtime don't point to the archive")
+
+    def test_letters_compared_with_the_options_are_checked(self):
+        # With any of them changed, the runtime takes its program for one with no archive and opens a start.ax beside it.
+        self.assert_refused(pack(runtime_image(letters=b"0SPHED~~"), self.archive), "compressed or changed")
+        # Some compilers put them in the code.
+        code, _, err = self.run_tool("script", self.write(pack(runtime_image(letters=b""), self.archive)))
+        self.assertEqual(code, 0, err)
+
+    def test_code_that_never_runs_proves_nothing(self):
+        # A second section with code can name whatever makes the data look right.
+        code = b"\xa1" + struct.pack("<I", 0x402000) + b"\x81\xf9\x85\xd3\xce\x6c"
+        image = bytearray(runtime_image(bytes(letter - 40 for letter in b"START.AX").ljust(0x200, b"\0") + code, name=b"TCART.AX"))
+        struct.pack_into("<H", image, 70, 3)
+        struct.pack_into("<8sIIII12xI", image, 64 + 24 + 0xe0 + 80, b".more", 0x200, 0x20000, 0x200, 0x600, 0x60000020)
+        self.assert_refused(pack(image, self.archive), "compressed or changed")
+        # The code of the runtime doesn't run either when the program starts somewhere else.
+        image = bytearray(runtime_image())
+        struct.pack_into("<I", image, 64 + 40, 0x2000)
+        self.assert_refused(pack(image, self.archive), "compressed or changed")
+
+    def test_the_id_in_the_code_of_the_runtime_is_not_an_archive(self):
+        # hsp3dish of HSP 3.32 to 3.51 has it in line with the entries of the archive, and the text after it reads as a
+        # table that reaches them.
+        image = runtime_image(bytes(4) + b"DPMXmousdocument")
+        self.assertEqual((len(image) - image.index(b"DPMX")) % 32, 0)
+        code, out, err = self.run_tool("script", self.write(pack(image, self.archive)))
+        self.assertEqual(code, 0, err)
+        self.assertIn("the archive", out)
+
+    def test_more_than_one_archive_is_refused_and_each_can_be_read(self):
+        other = archive([("start.ax", script(strings=["another one"]))])
+        first = len(runtime_image())
+        second = first + len(self.archive)
+        self.assert_refused(runtime_image() + self.archive + other, f"at {first:#x}, {second:#x}")
+        for offset, text in ((hex(first), "the archive"), (str(second), "another one")):
+            with self.subTest(offset=offset):
+                code, out, err = self.run_tool("script", self.path, f"--archive={offset}")
+                self.assertEqual(code, 0, err)
+                self.assertIn(text, out)
+        code, _, err = self.run_tool("list", self.path, "--archive=8")
+        self.assertEqual(code, 2)
+        self.assertIn("no DPMX archive at 0x8", err)
+
+
 class Failures(ToolCase):
     def assert_script_rejected(self, data, message):
         dump = Path(self.folder.name) / "keep.ax"
@@ -687,7 +969,7 @@ class Failures(ToolCase):
     def test_the_id_elsewhere_in_the_runtime_is_skipped(self):
         # Three entries and a table size that doesn't fit them, so this can't be the archive.
         decoy = b"DPMX" + struct.pack("<III", 20, 3, 0) + bytes(120)
-        data = program([("bg.bmp", b"BM")], runtime=b"MZ" + decoy)
+        data = program([("bg.bmp", b"BM")], fill=decoy)
         code, out, err = self.run_tool("list", self.write(data))
         self.assertEqual(code, 0, err)
         self.assertEqual(out.replace("\r\n", "\n"), "2\tbg.bmp\n")
