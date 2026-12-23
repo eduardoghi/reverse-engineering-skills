@@ -71,7 +71,8 @@ impl System {
             return Err(other_program(pid, &name, program));
         }
         let memory = memory.map_err(|e| match e.kind() {
-            ErrorKind::PermissionDenied => {
+            // Until its parent collects it, a process that ended has a `mem` that belongs to root
+            ErrorKind::PermissionDenied if !ended(&folder) => {
                 let scope = std::fs::read_to_string("/proc/sys/kernel/yama/ptrace_scope");
                 denied(pid, scope.ok().as_deref())
             }
@@ -162,8 +163,12 @@ impl System {
     }
 
     pub fn ended(&self) -> bool {
-        is_over(&entry(&self.folder, "maps").and_then(|mut maps| maps.read(&mut [0])))
+        ended(&self.folder)
     }
+}
+
+fn ended(folder: &File) -> bool {
+    is_over(&entry(folder, "maps").and_then(|mut maps| maps.read(&mut [0])))
 }
 
 /// Opens a file of the process through its open folder.
