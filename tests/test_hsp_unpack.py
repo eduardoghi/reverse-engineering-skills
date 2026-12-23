@@ -115,15 +115,25 @@ def runtime_image(fill=b"", options=None, wide=False, fields=OPTIONS_FIELDS, nam
     return image + (packed_options(size) if options is None else options)
 
 
-def archive(files, encrypted=(), gap=0, names=0):
-    """A DPMX archive. files holds pairs of name and bytes, and the script and the names in encrypted get the flag of
-    #epack, as the compiler sets it. gap is the number of bytes between the table and the files, and names
-    how many of them the header gives to long names."""
+def hide(plain, table):
+    """Scramble a script so that the table of its key gives it back."""
+    return bytes(table.index((value - last) & 0xFF) for last, value in zip(b"\0" + plain, plain))
+
+
+def archive(files, encrypted=(), gap=0, names=0, older=False):
+    """A DPMX archive. files holds pairs of name and bytes. The names in encrypted get the flag of #epack, and a script
+    among them is scrambled for a runtime with 0 for a key, or for one of HSP up to 3.2. gap is the number of bytes
+    between the table and the files, and names how many of them the header gives to long names. A name that is text is
+    stored in CP932."""
     table = bytearray()
     body = bytearray()
+    size = gap - names + sum(len(blob) for _, blob in files)
     for name, blob in files:
-        flag = 1 if name.endswith(".ax") or name in encrypted else 0
-        table += name.encode("latin1").ljust(16, b"\0") + struct.pack("<iIII", -1, flag, len(body), len(blob))
+        stored = name if isinstance(name, bytes) else name.encode("cp932")
+        flag = int(name in encrypted)
+        if flag and blob.startswith(b"HSP3"):
+            blob = hide(blob, list(hsp.runtime_tables(0, size, flag))[not older])
+        table += stored.ljust(16, b"\0") + struct.pack("<iIII", -1, flag, len(body), len(blob))
         body += blob
     return b"DPMX" + struct.pack("<III", 16 + len(table) + gap, len(files), names) + bytes(table) + bytes(gap) + bytes(body)
 
@@ -205,7 +215,8 @@ class OfficialBuilds(ToolCase):
                     ])
                     with tempfile.TemporaryDirectory(dir=self.folder.name) as target:
                         code, _, err = self.run_tool("extract", path, target)
-                        self.assertEqual(code, 0, err)
+                        self.assertEqual(code, 2)
+                        self.assertIn("incomplete, with 1 of 3 files written as stored", err)
                         self.assertEqual((Path(target) / "plain.txt").read_bytes(), plain_file)
                         self.assertEqual((Path(target) / "start.ax").read_bytes(), ax)
                         stored = (Path(target) / "private.txt.encrypted").read_bytes()
@@ -326,7 +337,7 @@ class OfficialBuilds(ToolCase):
 
     def test_encoding_option_also_applies_to_packed_ax(self):
         data = (FIXTURES / "encoding" / "3.6-utf8-unmarked.ax").read_bytes()
-        packed = program([("start.ax", scramble(data, 13, 186, -1))])
+        packed = program([("start.ax", data)], encrypted=["start.ax"])
         code, out, err = self.run_tool("script", self.write(packed), "--encoding", "utf-8")
         self.assertEqual(code, 0, err)
         self.assertIn("日本語のサンプル", out.splitlines())
@@ -383,7 +394,7 @@ class Decoding(unittest.TestCase):
 class Commands(ToolCase):
     def sample(self):
         plain = script([("BASSMOD.dll", ["BASSMOD_Init", "BASSMOD_Free"]), ("R2RJUCE.dll", ["GetMD5A"])], ["Input your name", "Generate"])
-        return program([("bg.bmp", b"BM" + bytes(50)), ("start.ax", scramble(plain, 13, 186, -1))]), plain
+        return program([("bg.bmp", b"BM" + bytes(50)), ("start.ax", plain)], encrypted=["start.ax"]), plain
 
     def test_list_prints_size_and_name(self):
         code, out, err = self.run_tool("list", self.write(self.sample()[0]))
@@ -509,7 +520,7 @@ class Commands(ToolCase):
             offset, = struct.unpack_from("<I", ax, field)
             if offset:
                 struct.pack_into("<I", ax, field, offset - 16)
-        data = program([("start.ax", scramble(ax, 13, 186, -1))])
+        data = program([("start.ax", ax)], encrypted=["start.ax"])
         code, out, err = self.run_tool("script", self.write(data))
         self.assertEqual(code, 0, err)
         self.assertIn("a.dll\tproc", out.splitlines())
@@ -526,7 +537,7 @@ class Commands(ToolCase):
         data, plain = self.sample()
         target = os.path.join(self.folder.name, "out")
         code, out, err = self.run_tool("extract", self.write(data), target)
-        self.assertEqual(code, 0, err)
+        self.assertEqual((code, err), (0, ""))
         with open(os.path.join(target, "start.ax"), "rb") as source:
             self.assertEqual(source.read(), plain)
         with open(os.path.join(target, "bg.bmp"), "rb") as source:
@@ -567,7 +578,7 @@ class Commands(ToolCase):
     def test_plugins_of_regcmd_are_listed_with_the_imports(self):
         # The runtime loads each one and calls its function before the first instruction.
         plain = script([("kernel32.dll", ["Sleep"])], plugins=[(0, "evilplugin.dll", "_hsp3hpi_init@4"), (0, "ab", "f")])
-        code, out, err = self.run_tool("script", self.write(program([("start.ax", scramble(plain, 13, 186, -1))])))
+        code, out, err = self.run_tool("script", self.write(program([("start.ax", plain)], encrypted=["start.ax"])))
         self.assertEqual(code, 0, err)
         section = out.replace("\r\n", "\n").split("\n\n")[0].split("\n")
         self.assertEqual(section, ["[Imports]", "kernel32.dll\tSleep", "evilplugin.dll\t#regcmd _hsp3hpi_init@4 (loaded at start)",
@@ -582,7 +593,8 @@ class Commands(ToolCase):
         self.assertEqual(out.replace("\r\n", "\n").split("\n")[:2], ["4\tsecret.bin\tencrypted", "4\tplain.txt"])
         target = os.path.join(self.folder.name, "out")
         code, out, err = self.run_tool("extract", path, target)
-        self.assertEqual(code, 0, err)
+        self.assertEqual(code, 2)
+        self.assertIn("incomplete, with 1 of 3 files written as stored", err)
         self.assertEqual(sorted(os.listdir(target)), ["plain.txt", "secret.bin.encrypted", "start.ax"])
         self.assertIn("secret.bin is encrypted with #epack and was written as stored", out)
 
@@ -591,7 +603,7 @@ class Commands(ToolCase):
         data = program([("x.encrypted", b"plain"), ("x", b"packed")], encrypted=["x"])
         target = os.path.join(self.folder.name, "out")
         code, out, err = self.run_tool("extract", self.write(data), target)
-        self.assertEqual(code, 0, err)
+        self.assertEqual(code, 2, err)
         self.assertIn("x is encrypted with #epack and was written as stored, as x.encrypted~2", out)
         with open(os.path.join(target, "x.encrypted~2"), "rb") as source:
             self.assertEqual(source.read(), b"packed")
@@ -627,7 +639,7 @@ class RuntimeOptions(ToolCase):
                 self.assertIn("the archive", out)
 
     def test_archive_of_an_older_runtime_is_checked_too(self):
-        older = archive([("start.ax", scramble(script(strings=["the archive"]), 13, 186, 1, older=True))])
+        older = archive([("start.ax", script(strings=["the archive"]))], encrypted=["start.ax"], older=True)
         whole = pack(runtime_image(), older)
         code, out, err = self.run_tool("script", self.write(whole))
         self.assertEqual(code, 0, err)
@@ -641,10 +653,10 @@ class RuntimeOptions(ToolCase):
                                        (False, 3, 3, 0xa93e9cfd), (False, 3, 0, 0x8b64ebcd)):
             with self.subTest(older=older, gap=gap, names=names):
                 table = list(hsp.runtime_tables(key, len(plain) + gap - names, 1))[not older]
-                stored = bytes(table.index((value - last) & 0xFF) for last, value in zip(b"\0" + plain, plain))
+                stored = hide(plain, table)
                 with self.assertRaisesRegex(hsp.HspError, "more than one script"):
                     hsp.decode_script(stored)
-                whole = pack(runtime_image(), archive([("start.ax", stored)], gap=gap, names=names), key)
+                whole = pack(runtime_image(), archive([("start.ax", stored)], ["start.ax"], gap, names), key)
                 path = self.write(whole)
                 target = os.path.join(self.folder.name, f"out-{older}-{gap}-{names}")
                 for args in (("script", path), ("script", path, f"--archive={len(runtime_image())}"),
@@ -654,10 +666,26 @@ class RuntimeOptions(ToolCase):
                 with open(os.path.join(target, "start.ax"), "rb") as source:
                     self.assertEqual(source.read(), plain)
         # The options of a runtime say nothing about an archive that it doesn't open.
-        both = whole + archive([("start.ax", stored)], gap=gap)
+        both = whole + archive([("start.ax", stored)], ["start.ax"], gap)
         code, _, err = self.run_tool("script", self.write(both), f"--archive={len(whole)}")
         self.assertEqual(code, 2)
         self.assertIn("more than one script", err)
+
+    def test_script_that_the_runtime_cannot_read_is_refused(self):
+        plain = script(strings=["never runs"])
+        scrambled = scramble(plain, 13, 186, -1)
+        marked = bytearray(archive([("start.ax", plain)]))
+        marked[36] = 1
+        for name, files in (("another key", archive([("start.ax", scrambled)], encrypted=["start.ax"])),
+                            ("scrambled without the flag", archive([("start.ax", scrambled)])),
+                            ("plain with the flag", bytes(marked))):
+            with self.subTest(name=name):
+                whole = pack(runtime_image(), files)
+                self.assert_refused(whole, "start.ax in the archive at 0x10024 doesn't give the runtime a script of the size that it declares")
+                code, out, err = self.run_tool("script", self.write(whole), "--archive=0x10024")
+                self.assertEqual(code, 0, err)
+                self.assertIn("never runs", out)
+        self.assert_refused(pack(runtime_image(), archive([("start.ax", plain + b"\0")])), "this can't tell what the program runs")
 
     def test_archive_that_does_not_add_up_is_refused(self):
         key = 0xFFEEDDCC
@@ -799,6 +827,99 @@ class RuntimeOptions(ToolCase):
         self.assertIn("no DPMX archive at 0x8", err)
 
 
+class Extraction(ToolCase):
+    def test_ax_that_does_not_decode_is_kept_as_stored(self):
+        broken = b"\1\2\3\4" * 40
+        data = program([("old.ax", broken), ("start.ax", script()), ("after.txt", b"text")])
+        target = Path(self.folder.name) / "out"
+        code, out, err = self.run_tool("extract", self.write(data), target)
+        self.assertEqual(code, 2)
+        self.assertIn("incomplete, with 1 of 3 files written as stored", err)
+        self.assertEqual(sorted(os.listdir(target)), ["after.txt", "old.ax.scrambled", "start.ax"])
+        self.assertEqual((target / "old.ax.scrambled").read_bytes(), broken)
+        self.assertIn("old.ax doesn't decode to an HSP3 script and was written as stored, as old.ax.scrambled", out)
+
+    def test_japanese_names_are_read_as_the_packer_writes_them(self):
+        path = self.write(program([("日本語.txt", b"text")]))
+        code, out, err = self.run_tool("list", path)
+        self.assertEqual((code, out.replace("\r\n", "\n")), (0, "4\t日本語.txt\n"), err)
+        target = Path(self.folder.name) / "out"
+        self.assertEqual(self.run_tool("extract", path, target)[0], 0)
+        self.assertEqual(os.listdir(target), ["日本語.txt"])
+
+    def test_encoding_that_the_names_fit_is_used_for_all_of_them(self):
+        only_western, only_japanese = "café.txt".encode("cp1252"), "設定.txt".encode("cp932")
+        for names, encoding, warning in (
+            ([only_western], "cp1252", ""),
+            ([only_japanese], "cp932", ""),
+            # One name that fits only one of them settles the others.
+            (["fähig.txt".encode("cp1252"), only_western], "cp1252", ""),
+            (["日本語.txt".encode("cp932"), only_japanese], "cp932", ""),
+            # A character for private use doesn't count as a fit.
+            (["niño.txt".encode("cp1252")], "cp1252", ""),
+            ([only_western, only_japanese], "cp932", "fit neither CP932 nor CP1252 throughout. Using cp932, with \\x"),
+        ):
+            with self.subTest(names=names):
+                self.assert_names(names, encoding, warning)
+
+    def test_names_that_fit_both_encodings_give_a_warning(self):
+        for name, encoding in (("fähig.txt", "cp1252"), ("AÇÃO.TXT", "cp1252"), ("cœur.txt", "cp1252"), ("STRAßE", "cp1252"),
+                               ("日本語.txt", "cp932"), ("テスト.txt", "cp932"), ("ﾃﾞﾓ.txt", "cp932"), ("齟齬", "cp932")):
+            with self.subTest(name=name):
+                self.assert_names([name.encode(encoding)], encoding, f"Using {encoding}. Use --name-encoding to override")
+
+    def test_name_cut_in_the_middle_of_a_character_is_still_japanese(self):
+        cut = "a日本語のファイル.txt".encode("cp932")[:16]
+        self.assert_names([cut], "cp932", "Using cp932. Use --name-encoding to override")
+        self.assert_names([cut, "設定.txt".encode("cp932")], "cp932", "")
+        # Only the last of the 16 bytes can be half of a character.
+        self.assert_names([cut[1:]], "cp1252", "")
+        self.assert_names(["um_nome_que_é_é".encode("cp1252") + b"\xe9"], "cp1252", "Using cp1252")
+
+    def test_encoding_asked_for_the_names_is_used_without_a_warning(self):
+        for encoding in ("cp932", "cp1252"):
+            with self.subTest(encoding=encoding):
+                names = ["fähig.txt".encode("cp1252"), b"\x81.txt"]
+                self.assert_names(names, encoding, "", "--name-encoding", encoding)
+
+    def assert_names(self, names, encoding, warning, *options):
+        path = self.write(archive([(name, b"text") for name in names]))
+        # A byte that doesn't fit keeps its number, so different names stay different.
+        expected = [name.decode(encoding, "backslashreplace") for name in names]
+        code, out, err = self.run_tool("list", path, *options)
+        self.assertEqual((code, out.splitlines()), (0, [f"4\t{name}" for name in expected]), err)
+        self.assertIn(warning, err)
+        self.assertEqual(bool(warning), bool(err), err)
+        with tempfile.TemporaryDirectory(dir=self.folder.name) as target:
+            code, _, extract_err = self.run_tool("extract", path, target, *options)
+            self.assertEqual((code, extract_err), (0, err))
+            self.assertEqual(sorted(os.listdir(target)), sorted(name.replace("\\", "_") for name in expected))
+
+    def test_names_that_read_the_same_are_all_kept(self):
+        # CP932 has the not sign in three places.
+        path = self.write(archive([(b"\x81\xca.x", b"one"), (b"\xfa\x54.x", b"two"), (b"\xee\xf9.x", b"three")]))
+        target = Path(self.folder.name) / "out"
+        code, _, err = self.run_tool("extract", path, target, "--name-encoding", "cp932")
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual({path.name: path.read_bytes() for path in target.iterdir()},
+                         {"￢.x": b"one", "￢.x~2": b"two", "￢.x~3": b"three"})
+
+    def test_names_that_windows_takes_for_one_are_numbered(self):
+        # A sigma at the end of a word has another lowercase.
+        taken = {}
+        self.assertEqual([hsp.unique_name(name, taken) for name in ("ΑΣ", "ασ", "A", "a")], ["ΑΣ", "ασ~2", "A", "a~2"])
+
+    def test_entries_that_share_their_bytes_are_refused(self):
+        data = bytearray(program([(f"{index}.bin", bytes(0x10000)) for index in range(4)]))
+        for index in range(4):
+            struct.pack_into("<I", data, data.index(b"%d.bin" % index) + 24, 0)
+        target = Path(self.folder.name) / "out"
+        code, _, err = self.run_tool("extract", self.write(bytes(data[:-0x30000])), target)
+        self.assertEqual(code, 2)
+        self.assertIn("overlap", err)
+        self.assertFalse(target.exists())
+
+
 class Failures(ToolCase):
     def assert_script_rejected(self, data, message):
         dump = Path(self.folder.name) / "keep.ax"
@@ -811,7 +932,7 @@ class Failures(ToolCase):
 
     def test_ax_declared_size_is_checked_for_standalone_and_packed_input(self):
         ax = script()
-        for data in (ax + b"trailer", ax[:-1], program([("start.ax", ax[:-1])])):
+        for data in (ax + b"trailer", ax[:-1], archive([("start.ax", ax[:-1])])):
             with self.subTest(length=len(data)):
                 self.assert_script_rejected(data, "AX declares")
 

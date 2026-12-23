@@ -291,8 +291,9 @@ about ambiguity, use
 export and module names. Both commands look for the runtime's `start.ax` entry in a DPMX archive.
 
 `hsp-unpack` reads the archive that the options of the runtime point to and checks its checksum, as the
-runtime does. It exits with 2 when the program wouldn't run that archive, when the runtime was changed
-or compressed, as with UPX, which is common, or when the file has more than one archive with a `start.ax`.
+runtime does. It exits with 2 when the program wouldn't run that archive, when the runtime doesn't get from
+it a script of the size that it declares, when the runtime was changed or compressed, as with UPX, which is
+common, or when the file has more than one archive with a `start.ax`.
 Don't read this as a file without a script. A program whose options point elsewhere can run a `start.ax`
 or `data.dpm` beside it, so look for one. `--archive=OFFSET` reads an archive that the message lists, to
 see what it holds, which may not be what runs.
@@ -302,8 +303,14 @@ A runtime with changed code or data can open something else even when the status
 the same HSP release. Only the 36 bytes of the options in `.data` differ in an ordinary program, while its
 icon and version change `.rsrc` and the sizes in the header.
 A `#regcmd` line is a plug-in DLL that the runtime loads and runs before the
-script starts. `list` marks the files packed with `#epack`, whose cipher isn't public, and `extract` writes
-them as stored with `.encrypted` added, so their bytes say nothing about what they hold. HSP 3.7 programs
+script starts. `list` marks the files packed with `#epack`, and `extract` writes
+them as stored with `.encrypted` added, so their bytes say nothing about what they hold. An `.ax` that
+doesn't decode to a script is written as stored with `.scrambled` added.
+In both cases `extract` still writes every file, then says in stderr that the extraction is incomplete and
+exits with 2. Don't call a program clean from such an extraction, since what those files hold wasn't read.
+The archive doesn't say whether its names are in CP932 or CP1252. When they fit both, `list` and `extract`
+warn that the names may be wrong, and `--name-encoding cp932` or `cp1252` gives the other reading.
+`extract` refuses an archive whose entries add up to more than the file. HSP 3.7 programs
 use a DPM2 archive, which `hsp-unpack` doesn't read.
 
 ```sh
