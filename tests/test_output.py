@@ -14,7 +14,7 @@ import sys
 import tempfile
 import unittest
 
-from test_hsp_unpack import program, scramble, script
+from test_hsp_unpack import program, script
 from test_inno_unpack import FileSpec, build
 from test_kismet_trace import at, call, string
 from test_nsis_script import CREATE_DIR, header, installer
@@ -61,7 +61,7 @@ def cases(folder):
     save = Gvas(package=522, custom_versions=True, inner_array_tag=True)
     body = save.tag("Name", "StrProperty", fstring(TEXT)) + fstring("None") + struct.pack("<i", 0)
     return [
-        ["hsp-unpack", "script", write(folder, "hsp.exe", program([("start.ax", scramble(plain, 13, 186, -1))]))],
+        ["hsp-unpack", "script", write(folder, "hsp.exe", program([("start.ax", plain)], encrypted=["start.ax"]))],
         ["inno-unpack", "list", write(folder, "inno.exe", build(files=[FileSpec("{app}\\" + TEXT + ".txt", b"a")]))],
         ["kismet-trace", "list", write(folder, "export.json", json.dumps(export).encode())],
         ["nsis-script", write(folder, "nsis.exe", installer(header([(CREATE_DIR, TEXT)]), "stored"))],

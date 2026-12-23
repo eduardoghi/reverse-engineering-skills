@@ -4,6 +4,7 @@ use std::fmt::Write;
 
 use encoding_rs::{DecoderResult, SHIFT_JIS, WINDOWS_1252};
 
+use crate::archive::NAME_SIZE;
 use crate::common::{is_printable, push_escaped};
 
 #[derive(Clone, Copy, PartialEq)]
@@ -100,7 +101,7 @@ pub fn choose_name_encoding<'a>(
     let mut is_western = true;
     for name in names.filter(|name| !name.is_ascii()) {
         is_ascii = false;
-        fits_cp932 = fits_cp932 && !cp932(name).contains(is_not_cp932);
+        fits_cp932 = fits_cp932 && !cp932(without_cut_character(name)).contains(is_not_cp932);
         fits_cp1252 =
             fits_cp1252 && !cp1252(name, push_replacement).contains(char::REPLACEMENT_CHARACTER);
         is_western = is_western && has_only_accents(name);
@@ -126,6 +127,18 @@ pub fn choose_name_encoding<'a>(
                            Using cp932, with \\x and the number of each byte that doesn't fit";
             (NameEncoding::Cp932, Some(warning.to_owned()))
         }
+    }
+}
+
+/// The name without the first byte of a CP932 character whose second one the table had no room for.
+fn without_cut_character(name: &[u8]) -> &[u8] {
+    match name.split_last() {
+        Some((0x81..=0x9f | 0xe0..=0xfc, rest))
+            if name.len() == NAME_SIZE && cp932(name).ends_with(char::REPLACEMENT_CHARACTER) =>
+        {
+            rest
+        }
+        _ => name,
     }
 }
 
@@ -226,6 +239,12 @@ mod tests {
             (&[western, b"caf\xe9"], (NameEncoding::Cp1252, false)),
             (&[western, b"\x90\xdd"], (NameEncoding::Cp932, false)),
             (&[b"caf\xe9", b"\x90\xdd"], (NameEncoding::Cp932, true)),
+            // Only the last of 16 bytes can be half of a character.
+            (&[b"0123456789abc\x93\xfa\x83"], (NameEncoding::Cp932, true)),
+            (
+                &[b"123456789abc\x93\xfa\x83"],
+                (NameEncoding::Cp1252, false),
+            ),
         ] {
             assert_eq!(choose(names), expected, "{names:x?}");
         }
