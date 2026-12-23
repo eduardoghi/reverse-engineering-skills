@@ -143,15 +143,12 @@ fn disassemble(
     let listing = Disassembly::new(&script, &references, version)?;
     let (encoding, warning) = choose_strings_encoding(&script, &references, encodings);
     warn_encodings(&script, [warning, None]);
-    let subject = match listing.problems.len() {
-        0 => None,
-        1 => Some("1 instruction has".to_owned()),
-        count => Some(format!("{count} instructions have")),
-    };
-    if let Some(subject) = subject {
-        warn(&format!(
-            "{subject} operand problems, marked with [problem: ...] in the listing"
-        ));
+    match listing.problems.len() {
+        0 => {}
+        1 => warn("1 instruction has operand problems, marked with [problem: ...] in the listing"),
+        count => warn(&format!(
+            "{count} instructions have operand problems, marked with [problem: ...] in the listing"
+        )),
     }
     listing.write(encoding, out)
 }
