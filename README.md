@@ -76,7 +76,7 @@ and game files. New skills get added as they're needed.
   COM interfaces and vtable slots, plug-ins, module names and DS text candidates (`script`),
   disassembles the bytecode (`disasm`), and writes archive files (`extract`). It reads the archive that an
   official runtime would open and exits with status 2 when that isn't certain. `--archive` reads the one at
-  a given offset.
+  a given offset. `extract` also exits with 2 when it had to write a file as stored, after writing all of them.
 
 - `bin/go-inspect` reads the Go metadata of ELF, PE and Mach-O executables from Go 1.2 to the newest
   release, with or without symbols, without running them. It prints the compiler version, module,
@@ -348,6 +348,7 @@ hsp-unpack disasm keygen.exe --hsp-version 3.6
 hsp-unpack disasm start.ax --hsp-version 3.7
 hsp-unpack disasm start.ax --encoding utf-8 --metadata-encoding cp932
 hsp-unpack extract keygen.exe /tmp/keygen-files
+hsp-unpack extract keygen.exe /tmp/keygen-files --name-encoding cp1252
 
 go-inspect info app.exe
 go-inspect funcs --json app.exe > funcs.json

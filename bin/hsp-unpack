@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Read programs written in HSP (Hot Soup Processor) without running them.
 
-  hsp-unpack list FILE
+  hsp-unpack list FILE [--name-encoding ENCODING]
   hsp-unpack script FILE [--dump OUT] [--encoding ENCODING] [--metadata-encoding ENCODING]
   hsp-unpack disasm FILE [--hsp-version VERSION] [--encoding ENCODING] [--metadata-encoding ENCODING]
-  hsp-unpack extract FILE DIR
+  hsp-unpack extract FILE DIR [--name-encoding ENCODING]
 
 An HSP program is a stock runtime with a DPMX archive appended to it, so the PE on
 its own says nothing about what the program does and the overlay looks like a hidden
@@ -13,15 +13,25 @@ the archive, with the ones encrypted by #epack marked, start.ax among them. `scr
 reads a standalone AX or decodes start.ax from an archive. It prints DLL imports,
 COM interfaces and vtable slots, #regcmd plug-ins, module names and text from DS.
 `disasm` lists bytecode tokens with typed operands and static targets. `extract` writes the
-files under DIR, with start.ax decoded. The cipher of #epack isn't in the public source
-of HSP, so an encrypted file is written as stored, with .encrypted added to its name.
+files under DIR, with start.ax decoded. A file encrypted by #epack is written as stored,
+with .encrypted added to its name. An .ax that doesn't decode is written as stored too, with
+.scrambled.
+
+The exit status is 0 when everything was read, and 2 when the file is refused or when
+`extract` wrote some file as stored, after writing all of them.
 
 Standalone AX files from HSP 3.7 are supported. Its DPM2 archives require a
 different reader.
 OpenHSP 3.6 can emit a different AX layout on Linux x86-64, outside this reader's support.
 
 start.ax can be scrambled with a key of two bytes, which is recovered from the HSP3
-magic that every script starts with. A script that two keys decode is refused.
+magic that every script starts with. When two keys decode it, the one that the runtime makes from
+its options is used, and without these options the script is refused.
+
+The archive doesn't say the encoding of its names, so all of them are read in the one that they
+fit, CP932 or CP1252. If they fit both, a warning says so, and CP1252 is used only when each
+character outside ASCII in it is an accented letter or œ, with no more than two in a row. A
+byte that doesn't fit is shown as \\x and its number.
 
 The runtime opens the archive that its options point to. That is checked for the
 official runtimes. One with changed code or data can still open something else.
@@ -82,6 +92,10 @@ PACK2_HEADER = 32
 PACK2_REFUSED = "this is a DPM2 archive, the format of HSP 3.7, which this doesn't read"
 WINDOWS_DEVICES = {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"} | {
     f"{device}{suffix}" for device in ("COM", "LPT") for suffix in "0123456789¹²³"}
+# Python and Windows read bytes that have no character in CP932 as these.
+NOT_CP932 = re.compile("[\x80\ue000-\uf8ff]")
+# Bytes that are neither an accented letter nor œ in CP1252, or three in a row. Almost every Japanese name has them.
+NOT_WESTERN = re.compile(rb"[\x80-\x9b\x9d-\xbf\xd7\xf7]|[\x80-\xff]{3}")
 
 
 class HspError(Exception):
@@ -92,7 +106,7 @@ class InstructionProblem(HspError):
     """An operand problem confined to one instruction, which the listing marks and continues past."""
 
 
-Entry = namedtuple("Entry", "name encrypted offset size")
+Entry = namedtuple("Entry", "name encrypted offset size cipher")
 Function = namedtuple("Function", "library subid param_start param_count name stack_size target flags")
 # Token values follow OpenHSP hsp3struct.h and hspvar_core.h. The notices are in hsp-opcodes.tsv.
 MARK, VAR, STRING, DNUM, INUM, STRUCT, XLABEL, LABEL = range(8)
@@ -211,8 +225,31 @@ def leads_to_script(data, pos, entry):
     return stored == SCRIPT_ID or any(script_tables(stored))
 
 
-def read_archive(data, chosen=None):
-    """Return the entries of the DPMX archive that the runtime opens, or of the chosen one, and where their data starts."""
+def choose_name_encoding(names):
+    """Choose one encoding for all the names, since one machine packed them, and describe any uncertainty."""
+    # No character of either encoding goes past a line break.
+    joined = b"\n".join(name for name in names if not name.isascii())
+    if not joined:
+        return "cp932", None
+    valid = []
+    for encoding in ("cp932", "cp1252"):
+        try:
+            text = joined.decode(encoding)
+        except UnicodeDecodeError:
+            continue
+        if encoding != "cp932" or not NOT_CP932.search(text):
+            valid.append(encoding)
+    if len(valid) == 1:
+        return valid[0], None
+    if not valid:
+        return "cp932", ("the names of the archive fit neither CP932 nor CP1252 throughout. Using cp932, with \\x and the "
+                         "number of each byte that doesn't fit")
+    encoding = "cp932" if NOT_WESTERN.search(joined) else "cp1252"
+    return encoding, f"ambiguous name encoding. The names of the archive fit CP932 and CP1252. Using {encoding}"
+
+
+def read_archive(data, chosen=None, name_encoding="auto"):
+    """Return the entries of the DPMX archive that the runtime opens, or of the chosen one, and a warning on their names."""
     if chosen is not None and data[chosen:chosen + len(ARCHIVE_ID)] != ARCHIVE_ID:
         raise HspError(f"there is no DPMX archive at {chosen:#x}")
     archives = list(startable_archives(data)) if chosen is None else [(chosen, ARCHIVE_ID)]
@@ -223,12 +260,14 @@ def read_archive(data, chosen=None):
                        + ", ".join(f"{pos:#x}" for pos, _ in archives[:LISTED_ARCHIVES]) + more)
     if archives and archives[0][1] == PACK2_ID:
         raise HspError(PACK2_REFUSED)
+    options = None
+    if archives and data[:2] == b"MZ":
+        block = runtime_options(data)
+        options = data[block:block + OPTIONS_SIZE] if block is not None else None
     if archives and chosen is None and data[:2] == b"MZ":
-        options = runtime_options(data)
         if options is None:
             raise HspError("the runtime was compressed or changed, or isn't an official one, so the archive at "
                            f"{archives[0][0]:#x} may not be what it starts. Look at it with --archive=OFFSET")
-        options = data[options:options + OPTIONS_SIZE]
         if opened_offset(options) != archives[0][0]:
             raise HspError(f"the options of the runtime don't point to the archive at {archives[0][0]:#x}, so it may start "
                            "another file, such as a start.ax or a data.dpm beside it")
@@ -241,18 +280,28 @@ def read_archive(data, chosen=None):
     if not archives:
         raise HspError(PACK2_REFUSED if has_pack2(data) else "no DPMX archive found, this isn't an HSP executable")
     pos = archives[0][0]
-    data_offset, count = struct.unpack_from("<II", data, pos + 4)
+    data_offset, count, names = struct.unpack_from("<III", data, pos + 4)
     if pos + 16 + count * ENTRY_SIZE > len(data):
         raise HspError("the table of the archive runs past the end of the file")
+    key = None
+    if options and opened_offset(options) == pos:
+        key, = struct.unpack_from("<I", options, 32)
+    # What follows the header, the table and the long names counts for the key, wherever the header says that the data is.
+    data_size = len(data) - pos - 16 - names - count * ENTRY_SIZE
+    table = [data[at:at + ENTRY_SIZE] for at in range(pos + 16, pos + 16 + count * ENTRY_SIZE, ENTRY_SIZE)]
+    stored = [raw[:16].split(b"\0")[0] for raw in table]
+    warning = None
+    if name_encoding == "auto":
+        name_encoding, warning = choose_name_encoding(stored)
     entries = []
-    for index in range(count):
-        raw = data[pos + 16 + index * ENTRY_SIZE:pos + 16 + (index + 1) * ENTRY_SIZE]
-        name = raw[:16].split(b"\0")[0].decode("cp932", "replace")
+    for raw, name in zip(table, stored):
+        name = name.decode(name_encoding, "backslashreplace")
         encrypted, offset, size = struct.unpack_from("<III", raw, 20)
         if pos + data_offset + offset + size > len(data):
             raise HspError(f"{escape(name)} runs past the end of the file")
-        entries.append(Entry(name, bool(encrypted), pos + data_offset + offset, size))
-    return entries
+        cipher = None if key is None else (key, data_size, encrypted)
+        entries.append(Entry(name, bool(encrypted), pos + data_offset + offset, size, cipher))
+    return entries, warning
 
 
 def plain_archives(data):
@@ -417,6 +466,23 @@ def script_tables(stored):
             yield bytes((value - key & 0xFF) ^ xor_key for value in range(256))
 
 
+def runtime_tables(key, data_size, flag):
+    """Yield the table that the runtime makes for a file from the key in its options, the size of all the files and the
+    flag of the entry, first as HSP up to 3.2 does and then as later ones do.
+
+    The public source leaves this out. It was read in the code of official runtimes.
+    """
+    key, flag = key.to_bytes(4, "little"), flag.to_bytes(4, "little")
+    if key == b"\xff\xff\xff\xff":
+        xor_seed, seed = 0xAA, 0x55
+    else:
+        xor_seed, seed = key[0] * key[2] // 3 ^ data_size, key[1] * key[3] // 5 ^ data_size ^ 0xAA
+    for older, xor_step, step in ((True, 0x55, 0xAA), (False, 0x5A, 0xA5)):
+        xor_key = xor_seed + (flag[0] + xor_step ^ flag[2]) & 0xFF
+        last = seed + (flag[1] + step ^ flag[3]) & 0xFF
+        yield bytes((value - last & 0xFF) ^ xor_key if older else (value ^ xor_key) - last & 0xFF for value in range(256))
+
+
 def unscramble(blob, table):
     """Undo the transform of start.ax, where each byte encodes a difference from the last."""
     out = bytearray(len(blob))
@@ -427,8 +493,9 @@ def unscramble(blob, table):
     return bytes(out)
 
 
-def decode_script(blob):
-    """Recover the key from the known start of the script and return the plain script.
+def decode_script(blob, cipher=None):
+    """Return the plain script, with the key that the runtime makes from cipher or, without a cipher that decodes it, with
+    the key that the known start of the script gives.
 
     The ID alone leaves a few candidates, so the size in the header has to match too.
     """
@@ -436,14 +503,17 @@ def decode_script(blob):
         raise HspError("the script is too short to hold a header")
     if blob[:4] == SCRIPT_ID:
         return blob
-    tables = {table for table in script_tables(blob)
-              if struct.unpack_from("<I", unscramble(blob[:HEADER_SIZE], table), TOTAL_SIZE)[0] == len(blob)}
-    scripts = {unscramble(blob, table) for table in tables}
-    if len(scripts) > 1:
-        raise HspError("start.ax decodes to more than one script, and this can't tell which of them the runtime starts")
-    if not scripts:
-        raise HspError("start.ax doesn't decode to an HSP3 script with this transform")
-    return scripts.pop()
+    for tables in (runtime_tables(*cipher) if cipher else (), script_tables(blob)):
+        scripts = set()
+        for table in set(tables):
+            header = unscramble(blob[:HEADER_SIZE], table)
+            if header.startswith(SCRIPT_ID) and struct.unpack_from("<I", header, TOTAL_SIZE)[0] == len(blob):
+                scripts.add(unscramble(blob, table))
+        if len(scripts) > 1:
+            raise HspError("start.ax decodes to more than one script, and this can't tell which of them the runtime starts")
+        if scripts:
+            return scripts.pop()
+    raise HspError("start.ax doesn't decode to an HSP3 script with this transform")
 
 
 def choose_encoding(candidates, utf8_hint, description="DS text candidates"):
@@ -1106,15 +1176,23 @@ def script_entry(entries):
     raise HspError("the archive holds no compiled script named start.ax")
 
 
+def read_named_archive(data, args):
+    entries, warning = read_archive(data, args.archive, args.name_encoding)
+    if warning:
+        print(f"hsp-unpack warning. {warning}. Use --name-encoding to override", file=sys.stderr)
+    return entries
+
+
 def command_list(data, args):
-    for entry in read_archive(data, args.archive):
+    for entry in read_named_archive(data, args):
         print(f"{entry.size}\t{escape(entry.name)}" + ("\tencrypted" if entry.encrypted else ""))
 
 
 def decode_ax_input(data, chosen=None):
     if not data.startswith(SCRIPT_ID):
-        entry = script_entry(read_archive(data, chosen))
-        data = data[entry.offset:entry.offset + entry.size]
+        entries, _ = read_archive(data, chosen)
+        entry = script_entry(entries)
+        return decode_script(data[entry.offset:entry.offset + entry.size], entry.cipher)
     return decode_script(data)
 
 
@@ -1216,7 +1294,7 @@ def unique_name(name, taken):
 
 
 def command_extract(data, args):
-    entries = read_archive(data, args.archive)
+    entries = read_named_archive(data, args)
     if sum(entry.size for entry in entries) > len(data):
         raise HspError("the files of the archive overlap and add up to more than the whole file")
     os.makedirs(args.dir, exist_ok=True)
@@ -1228,7 +1306,7 @@ def command_extract(data, args):
         if entry.name.lower().endswith(".ax"):
             # The script's key comes back from its header, encrypted or not.
             try:
-                blob = decode_script(blob)
+                blob = decode_script(blob, entry.cipher)
             except HspError:
                 suffix, reason = SCRAMBLED_SUFFIX, "doesn't decode to an HSP3 script"
         elif entry.encrypted:
@@ -1242,6 +1320,8 @@ def command_extract(data, args):
     print(f"{len(entries)} files written to {escape(args.dir)}")
     for name, reason, written in kept:
         print(f"{escape(name)} {reason} and was written as stored, as {escape(written)}")
+    if kept:
+        raise HspError(f"the extraction is incomplete, with {len(kept)} of {len(entries)} files written as stored")
 
 
 def main():
@@ -1264,10 +1344,15 @@ def main():
                                           help="AX literal or DS scan encoding")
         parser_with_encoding.add_argument("--metadata-encoding", choices=("auto", "cp932", "utf-8"), default="auto",
                                           help="AX metadata encoding (independent of the runtime text encoding)")
-    command = commands.add_parser("extract", help="write the files, with start.ax decoded")
+    command = commands.add_parser("extract", help="write the files, with start.ax decoded (exit status 2 when one can't be)")
     command.add_argument("file")
     command.add_argument("dir")
     command.set_defaults(handler=command_extract)
+    for name in ("list", "extract"):
+        commands.choices[name].add_argument(
+            "--name-encoding", choices=("auto", "cp932", "cp1252"), default="auto",
+            help="encoding of the names in the archive. If they fit both, auto warns and takes cp1252 only when each "
+                 "character outside ASCII in it is an accented letter or the oe ligature, with no more than two in a row")
     for command in commands.choices.values():
         command.add_argument("--archive", type=lambda text: int(text, 0), metavar="OFFSET",
                              help="read the archive at this offset, for a file that has more than one")
