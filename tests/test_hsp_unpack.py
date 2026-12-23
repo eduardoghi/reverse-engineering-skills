@@ -680,7 +680,7 @@ class RuntimeOptions(ToolCase):
                             ("plain with the flag", bytes(marked))):
             with self.subTest(name=name):
                 whole = pack(runtime_image(), files)
-                self.assert_refused(whole, "doesn't get a whole script from start.ax in the archive at 0x10024")
+                self.assert_refused(whole, "start.ax in the archive at 0x10024 doesn't give the runtime a script of the size that it declares")
                 code, out, err = self.run_tool("script", self.write(whole), "--archive=0x10024")
                 self.assertEqual(code, 0, err)
                 self.assertIn("never runs", out)
@@ -896,12 +896,12 @@ class Extraction(ToolCase):
 
     def test_names_that_read_the_same_are_all_kept(self):
         # CP932 has the not sign in three places.
-        path = self.write(archive([(b"\x81\xca", b"one"), (b"\xfa\x54", b"two"), (b"\xee\xf9", b"three")]))
+        path = self.write(archive([(b"\x81\xca.x", b"one"), (b"\xfa\x54.x", b"two"), (b"\xee\xf9.x", b"three")]))
         target = Path(self.folder.name) / "out"
         code, _, err = self.run_tool("extract", path, target, "--name-encoding", "cp932")
         self.assertEqual((code, err), (0, ""))
         self.assertEqual({path.name: path.read_bytes() for path in target.iterdir()},
-                         {"￢": b"one", "￢~2": b"two", "￢~3": b"three"})
+                         {"￢.x": b"one", "￢.x~2": b"two", "￢.x~3": b"three"})
 
     def test_names_that_windows_takes_for_one_are_numbered(self):
         # A sigma at the end of a word has another lowercase.
