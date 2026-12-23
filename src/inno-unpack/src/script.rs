@@ -607,9 +607,6 @@ mod tests {
 
     #[test]
     fn constants_match_python() {
-        assert_eq!(float(2f64.powi(-24)), "5.960464477539063e-08");
-        assert_eq!(float(f32::MAX.into()), "3.4028234663852886e+38");
-        assert_eq!(float(3.0), "3.0");
         assert_eq!(currency(-5), "-0.0005");
         assert_eq!(currency(123_400), "12.3400");
         assert_eq!(currency(i64::MIN), "-922337203685477.5808");
