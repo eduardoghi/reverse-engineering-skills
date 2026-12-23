@@ -25,9 +25,9 @@ different reader.
 OpenHSP 3.6 can emit a different AX layout on Linux x86-64, outside this reader's support.
 
 start.ax can be scrambled with a key that the runtime makes from its options. A program whose
-runtime doesn't get a whole script from start.ax is refused. Without these options, or with
---archive, the key can also be recovered from the HSP3 magic that every script starts with, and a
-script that two keys decode is refused.
+runtime doesn't get from start.ax a script of the size that it declares is refused. Without these
+options, or with --archive, the key can also be recovered from the HSP3 magic that every script
+starts with, and a script that two keys decode is refused.
 
 The archive doesn't say the encoding of its names, so all of them are read in the one that they
 fit, CP932 or CP1252. If they fit both, a warning says so, and CP1252 is used only when each
@@ -316,8 +316,8 @@ def read_archive(data, chosen=None, name_encoding="auto"):
         entries.append(Entry(name, bool(encrypted), pos + data_offset + offset, size, cipher))
     if options and chosen is None and not runtime_reads_script(data, script_entry(entries)):
         # The runtime checks only the first four bytes, so a script of another size than it declares can still start.
-        raise HspError(f"the runtime doesn't get a whole script from start.ax in the archive at {pos:#x}, so this can't tell "
-                       "what the program runs. Look at it with --archive=OFFSET")
+        raise HspError(f"start.ax in the archive at {pos:#x} doesn't give the runtime a script of the size that it declares, so "
+                       "this can't tell what the program runs. Look at it with --archive=OFFSET")
     return entries, warning
 
 
@@ -515,7 +515,7 @@ def is_script_header(header, size):
 
 
 def runtime_reads_script(data, entry):
-    """Whether the entry holds a whole script for the runtime, which decodes the marked ones and no other."""
+    """Whether the runtime, which decodes the marked ones and no other, gets a script of the size that it declares."""
     header = data[entry.offset:entry.offset + min(entry.size, HEADER_SIZE)]
     if len(header) < HEADER_SIZE:
         return False

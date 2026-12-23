@@ -680,7 +680,7 @@ class RuntimeOptions(ToolCase):
                             ("plain with the flag", bytes(marked))):
             with self.subTest(name=name):
                 whole = pack(runtime_image(), files)
-                self.assert_refused(whole, "doesn't get a whole script from start.ax in the archive at 0x10024")
+                self.assert_refused(whole, "start.ax in the archive at 0x10024 doesn't give the runtime a script of the size that it declares")
                 code, out, err = self.run_tool("script", self.write(whole), "--archive=0x10024")
                 self.assertEqual(code, 0, err)
                 self.assertIn("never runs", out)
