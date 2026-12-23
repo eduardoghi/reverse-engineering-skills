@@ -593,11 +593,44 @@ class Failures(ToolCase):
                     self.assertEqual(self.run_tool(installer(bytes(block), "stored"))[0], expected)
 
     def test_instructions_that_change_the_installer_are_refused(self):
-        # SectionSet of the address of the code, SetFlag past the flags, StrCpy to no variable.
-        for entry in ((63, 1, 1, -4), (13, 14, 1), (25, -9, 1)):
+        # SectionSet of the address of the code, and SetFlag and IfFlag past the flags.
+        for entry in ((63, 1, 1, -4), (13, 14, 1), (14, 0, 0, 14)):
             with self.subTest(opcode=entry[0]):
                 self.assertEqual(self.run_tool(installer(header([entry, (RET,)]), "stored"))[0], 2)
-        self.assertEqual(self.run_tool(installer(header([(63, 1, 1, -3), (13, 13, 1), (25, 40, 1), (RET,)]), "stored"))[0], 0)
+        allowed = [(63, 1, 1, -3), (13, 13, 1), (14, 0, 0, 13), (RET,)]
+        self.assertEqual(self.run_tool(installer(header(allowed), "stored"))[0], 0)
+
+    def test_an_instruction_that_writes_outside_of_the_variables_is_refused(self):
+        def is_refused(entry, logs=False):
+            script = load_tool().Script(header([entry]), logs)
+            list(script.entries())
+            return bool(script.hidden)
+
+        last, writes = (1 << 14) - 1, {
+            1: [(opcode,) for opcode in (15, 18, 19, 24, 25, 27, 29, 30, 35, 38, 42, 43, 49, 52, 53, 55, 60, 61)] + [(31, 0, 1)],
+            2: [(opcode,) for opcode in (17, 42, 43, 57, 61, 63, 64, 65, 69)]}
+        for field, entries in writes.items():
+            for entry in entries:
+                entry = [*entry, *[0] * (7 - len(entry))]
+                for value, expected in ((0, False), (last, False), (last + 1, True), (-1, True)):
+                    entry[field] = value
+                    self.assertEqual(is_refused(entry), expected, entry)
+        # FindWindow, SendMessage, LoadAndSetImage, ExecWait and FileSeek take a negative one for none.
+        for field, entry in ((1, (32,)), (1, (33,)), (1, (37, 0, 0, 0, 1)), (2, (41, 0, 0, 1)), (2, (58,))):
+            entry = [*entry, *[0] * (7 - len(entry))]
+            for value, expected in ((last, False), (last + 1, True), (-1, False)):
+                entry[field] = value
+                self.assertEqual(is_refused(entry), expected, entry)
+        # Push, Exch, SetBrandingImage and Exec have a text, a number or a place in the stack there, and so do the functions
+        # that set a field of a section or the text of an installation type.
+        others = [(31, last + 1), (31, last + 1, 0, 1), (37, last + 1), (41, 0, last + 1), (63, 0, last + 1, -2),
+                  (64, 0, last + 1, 1)]
+        for entry in others:
+            self.assertFalse(is_refused(entry), entry)
+        # LogText has a text in a logging build, where SectionSet is the next one.
+        self.assertFalse(is_refused((63, 0, last + 1), True))
+        self.assertTrue(is_refused((64, 0, last + 1, 2), True))
+        self.assertTrue(is_refused((64, 1, 1, -4), True))
 
     def test_language_tables_that_do_not_fit_are_refused(self):
         block = bytearray(language_header([(EXEC, -1), (RET,)], [(1033, ["a.exe"])]))

@@ -109,7 +109,7 @@ OPCODES = {1: ("Return", ()), 2: ("Nop", ()), 3: ("Abort", (0,)), 4: ("Quit", ()
            62: ("WriteUninstaller", (0,)), 63: ("SectionSet", ()), 64: ("InstTypeSet", ()), 65: ("GetOSInfo", ()),
            67: ("LockWindow", ()), 68: ("FileWriteUTF16", ()), 69: ("FileReadUTF16", ()), LOG_TEXT: ("LogText", ())}
 PRINTED = {3, 10, 11, 16, 17, 18, 20, 21, 23, 27, 40, 41, 44, 45, 46, 48, 50, 51, 55, 61, 62}
-RETURN, SET_FLAG, SECTION_SET = 1, 13, 63
+RETURN, SET_FLAG, IF_FLAG, SECTION_SET = 1, 13, 14, 63
 RMDIR, READ_ENV, REGISTER_DLL, WRITE_INI, DELETE_REG, WRITE_REG, FILE_OPEN = 23, 27, 44, 48, 50, 51, 55
 DEL_RECURSE, DEL_REBOOT = 2, 4
 CREATE_DIR, RENAME, FULL_PATH, DELETE, EXEC_SHELL, EXEC, COPY_FILES = 11, 16, 17, 21, 40, 41, 46
@@ -178,8 +178,8 @@ HEADER_START = 72
 MAX_START, MAX_START_BLOCKS, CODED_BLOCK = 1 << 17, 1 << 16, 64
 # Parameters that hold the address of an instruction plus one, where a jump or a call goes.
 TARGETS = {2: (0,), 5: (0,), 12: (1, 2), 14: (0, 1), 22: (3, 5), 26: (2, 3), 28: (2, 3, 4), 34: (1, 2)}
-# Instructions that write the variable whose number is in their first parameter, and how many a text can name.
-WRITES_VARIABLE, VARIABLE_LIMIT = {24, 25, 27, 29, 30}, 1 << 14
+# How many variables a text can name.
+VARIABLE_LIMIT = 1 << 14
 AMBIGUOUS = ("the header reads in more than one way, and only the code of the installer says which one it uses, "
              "so this may be a decoy")
 
@@ -883,6 +883,25 @@ class Script:
         return None
 
     @staticmethod
+    def written(opcode, parm):
+        """The variables that an instruction writes (exec.c of the exehead). Some take a negative one for none."""
+        first, second, third, fourth = parm[:4]
+        # Pop shares its opcode with Push and Exch, which come with a text and with a place in the stack.
+        if opcode in (15, 18, 19, 24, 25, 27, 29, 30, 35, 38, 49, 52, 53, 55, 60) or opcode == 31 and second and not third:
+            return (first,)
+        # GetFullPathName, FileRead, GetOSInfo, and the section and installation type functions that read a field.
+        if opcode in (17, 57, 65, 69) or opcode == SECTION_SET and third >= 0 or opcode == 64 and not third:
+            return (second,)
+        if opcode in (42, 43, 61):  # GetFileTime, GetDllVersion and FindFirst
+            return first, second
+        # FindWindow, SendMessage and LoadAndSetImage. Before NSIS 3.06 the last one was SetBrandingImage, a text and no flags.
+        if first >= 0 and (opcode in (32, 33) or opcode == 37 and fourth):
+            return (first,)
+        if second >= 0 and (opcode == EXEC and third or opcode == 58):  # ExecWait and FileSeek
+            return (second,)
+        return ()
+
+    @staticmethod
     def fields(texts, keep=0):
         """The parameters as printed. An empty one shows as "" when a later one, or one of the first
         keep, has to hold its place, so two instructions that differ only there don't look alike."""
@@ -899,7 +918,8 @@ class Script:
             self.hidden += (any(entry[1 + field] > self.entries_count for field in TARGETS.get(opcode, ()))
                             or opcode == SECTION_SET and third < 0 and -third - 1 not in SECTION_FIELDS
                             or opcode == SET_FLAG and not 0 <= first < EXEC_FLAGS
-                            or opcode in WRITES_VARIABLE and not 0 <= first < VARIABLE_LIMIT)
+                            or opcode == IF_FLAG and not 0 <= third < EXEC_FLAGS
+                            or any(not 0 <= number < VARIABLE_LIMIT for number in self.written(opcode, entry[1:])))
             yield entry
 
     def strings(self):
