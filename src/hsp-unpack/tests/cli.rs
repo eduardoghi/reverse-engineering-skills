@@ -1,0 +1,195 @@
+//! What the Python tests of the tool don't reach.
+#![allow(clippy::unwrap_used)]
+
+use std::fs;
+use std::path::PathBuf;
+use std::process::Command;
+
+/// An empty folder for one test.
+fn folder(test: &str) -> PathBuf {
+    let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(test);
+    let _ = fs::remove_dir_all(&path);
+    fs::create_dir_all(&path).unwrap();
+    path
+}
+
+fn tool(args: &[&str], file: &std::path::Path) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_hsp-unpack"));
+    command.args(args).arg(file);
+    command
+}
+
+fn run(command: &mut Command) -> (Option<i32>, String, String) {
+    let done = command.output().unwrap();
+    let [out, err] = [done.stdout, done.stderr].map(|text| String::from_utf8(text).unwrap());
+    (done.status.code(), out, err)
+}
+
+/// A DPMX with these files.
+fn archive(files: &[(&str, &[u8])]) -> Vec<u8> {
+    let words = [16 + 32 * files.len(), files.len(), 0];
+    let mut data = b"DPMX".to_vec();
+    data.extend(words.iter().flat_map(|word| (*word as u32).to_le_bytes()));
+    let mut offset = 0;
+    for (name, content) in files {
+        let mut entry = name.as_bytes().to_vec();
+        entry.resize(24, 0);
+        entry.extend(
+            [offset, content.len()]
+                .map(|word| (word as u32).to_le_bytes())
+                .as_flattened(),
+        );
+        data.extend(entry);
+        offset += content.len();
+    }
+    data.extend(files.iter().flat_map(|(_, content)| content.iter()));
+    data
+}
+
+#[test]
+fn the_input_is_never_the_output() {
+    let folder = folder("same");
+    let file = folder.join("a.dpm");
+    let data = archive(&[("b.dpm", b"content"), ("a.dpm", b"other")]);
+    fs::write(&file, &data).unwrap();
+    fs::hard_link(&file, folder.join("b.dpm")).unwrap();
+    let (code, out, _) = run(tool(&["extract"], &file).arg(&folder));
+    assert_eq!((code, &*out), (Some(2), ""));
+    assert!(fs::read(&file).unwrap() == data);
+}
+
+#[test]
+fn an_output_that_exists_is_written_over_and_keeps_its_other_names() {
+    let folder = folder("over");
+    let (file, name, other) = (folder.join("a.dpm"), folder.join("b"), folder.join("other"));
+    fs::write(&file, archive(&[("b", b"new")])).unwrap();
+    fs::write(&name, b"something longer").unwrap();
+    fs::hard_link(&name, &other).unwrap();
+    assert_eq!(run(tool(&["extract"], &file).arg(&folder)).0, Some(0));
+    assert_eq!(fs::read(&other).unwrap(), b"new");
+}
+
+#[test]
+fn a_script_over_the_limit_does_not_stop_the_extraction() {
+    let folder = folder("large");
+    let file = folder.join("a.dpm");
+    let size = (64 << 20) + 1;
+    let mut data = archive(&[("a.ax", b""), ("last", b"end")]);
+    data[44..48].copy_from_slice(&(size as u32).to_le_bytes());
+    fs::write(&file, &data).unwrap();
+    let input = fs::File::options().write(true).open(&file).unwrap();
+    input.set_len(80 + size).unwrap();
+    let (code, out, _) = run(tool(&["extract"], &file).arg(&folder));
+    let note = "a.ax is over the limit for a script and was written as stored, as a.ax.scrambled\n";
+    assert!(code == Some(0) && out.ends_with(note), "{out}");
+    let written = fs::metadata(folder.join("a.ax.scrambled")).unwrap();
+    assert_eq!(written.len(), size);
+    assert_eq!(fs::read(folder.join("last")).unwrap(), b"end");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_full_disk_is_an_error_that_names_the_output() {
+    let folder = folder("full");
+    let file = folder.join("a.dpm");
+    fs::write(&file, archive(&[("b", b"content")])).unwrap();
+    std::os::unix::fs::symlink("/dev/full", folder.join("b")).unwrap();
+    let (code, out, err) = run(tool(&["extract"], &file).arg(&folder));
+    let message = "/b: No space left on device (os error 28)\n";
+    assert_eq!((code, &*out), (Some(2), ""));
+    assert!(err.starts_with("hsp-unpack: can't write the output: ") && err.ends_with(message));
+}
+
+#[cfg(unix)]
+#[test]
+fn an_interruption_ends_the_extraction_unless_it_is_ignored() {
+    let cases = [
+        ("", "-INT", Some(130)),
+        ("", "-TERM", Some(130)),
+        ("trap '' INT;", "-INT", Some(0)),
+    ];
+    for (trap, signal, expected) in cases {
+        let (code, err, is_whole) = interrupt(trap, signal);
+        assert_eq!((code, is_whole), (expected, expected == Some(0)), "{err}");
+        assert_eq!(err == "hsp-unpack: interrupted\n", !is_whole);
+    }
+}
+
+/// Interrupts an extraction that the shell starts after `trap`. Returns its code, its stderr and
+/// whether it wrote everything.
+#[cfg(unix)]
+fn interrupt(trap: &str, signal: &str) -> (Option<i32>, String, bool) {
+    use std::io::Read;
+    let folder = folder("interrupted");
+    let file = folder.join("a.dpm");
+    let content = vec![0; 8 << 20];
+    fs::write(
+        &file,
+        archive(&[("first", b""), ("pipe", &content), ("last", b"")]),
+    )
+    .unwrap();
+    // The extraction waits at the pipe until something reads it.
+    let pipe = folder.join("pipe");
+    assert!(
+        Command::new("mkfifo")
+            .arg(&pipe)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let mut child = Command::new("sh")
+        .args(["-c", &format!("{trap} exec \"$0\" extract \"$@\"")])
+        .arg(env!("CARGO_BIN_EXE_hsp-unpack"))
+        .args([&file, &folder])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    while !folder.join("first").exists() {
+        assert!(child.try_wait().unwrap().is_none());
+        std::thread::yield_now();
+    }
+    // Opened before the signal, since without a program at the other end it would wait forever.
+    let mut pipe = fs::File::open(&pipe).unwrap();
+    let interrupt = Command::new("kill")
+        .args([signal, &child.id().to_string()])
+        .status();
+    assert!(interrupt.unwrap().success());
+    let mut read = vec![];
+    pipe.read_to_end(&mut read).unwrap();
+    let done = child.wait_with_output().unwrap();
+    let is_whole = read.len() == content.len();
+    assert_eq!(folder.join("last").exists(), is_whole);
+    let err = String::from_utf8(done.stderr).unwrap();
+    (done.status.code(), err, is_whole)
+}
+
+#[cfg(unix)]
+#[test]
+fn a_name_that_is_not_utf8_and_a_pipe_are_read() {
+    use std::os::unix::ffi::OsStrExt;
+    let folder = folder("names");
+    let data = archive(&[("b", b"text")]);
+    let odd = folder.join(std::ffi::OsStr::from_bytes(b"caf\xe9\x1b.dpm"));
+    fs::write(&odd, &data).unwrap();
+    assert_eq!(run(&mut tool(&["list"], &odd)).1, "4\tb\n");
+    let input = std::process::Stdio::from(fs::File::open(&odd).unwrap());
+    let mut cat = Command::new("cat")
+        .stdin(input)
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut piped = tool(&["list"], "/dev/stdin".as_ref());
+    assert_eq!(run(piped.stdin(cat.stdout.take().unwrap())).1, "4\tb\n");
+    cat.wait().unwrap();
+
+    fs::remove_file(&odd).unwrap();
+    let missing = run(&mut tool(&["list"], &odd)).2;
+    let message = "caf\\udce9\\u001b.dpm: No such file or directory (os error 2)\n";
+    assert!(missing.ends_with(message), "{missing}");
+    let directory = run(&mut tool(&["list"], &folder)).2;
+    assert!(
+        directory.ends_with("names: Is a directory (os error 21)\n"),
+        "{directory}"
+    );
+}
