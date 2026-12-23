@@ -3,11 +3,13 @@
 #![deny(unsafe_code, unsafe_op_in_unsafe_fn)]
 
 pub mod cli;
+mod diff;
 mod emu;
 mod explain;
 mod fixes;
 mod image;
 pub mod libc;
+mod live;
 mod native;
 mod pages;
 pub mod process;
@@ -16,8 +18,10 @@ pub mod serve;
 mod startup;
 mod win32;
 
+pub use diff::{CodeChange, Compared, Jump};
 pub use emu::{Emu, HEAP, Limits, Options, Target};
 pub use image::{Image, Import, Tls};
+pub use live::{CodeFrom, Source};
 pub use run::{Arg, Call, Conv, Ret, Returned, Trouble};
 
 use std::fmt;

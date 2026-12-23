@@ -156,7 +156,7 @@ impl Emu {
     }
 
     /// Reads the operand of an instruction that is in memory.
-    fn load(&self, i: &Instruction, operand: u32, into: &mut [u8]) -> Outcome<(), Trouble> {
+    fn load(&mut self, i: &Instruction, operand: u32, into: &mut [u8]) -> Outcome<(), Trouble> {
         let value = |register: Register, _, _| {
             Some(match register {
                 Register::FS if !self.x64 => self.teb(),
@@ -168,7 +168,7 @@ impl Emu {
         let at = i.virtual_address(operand, 0, value).unwrap_or(0);
         let at = if self.x64 { at } else { at & 0xFFFF_FFFF };
         self.uc.get_data().read(at, into.len());
-        self.peek(at, into).map_err(|_| Trouble::Access {
+        self.fetch(at, into).map_err(|_| Trouble::Access {
             kind: Access::Read,
             at,
             size: into.len(),

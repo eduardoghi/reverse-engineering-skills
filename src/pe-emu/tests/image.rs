@@ -399,7 +399,7 @@ fn an_image_is_made_writable_in_a_limited_number_of_parts() {
     assert!((400..512).contains(&index), "{index}");
     has(
         &e.to_string(),
-        "too many parts of the image were made writable, do it once for all of it",
+        "too many separate parts were made writable, do it once for all of them",
     );
     // Whole sections still go, even when a heap that grew left no room for a part, and what was open stays open
     assert_eq!(value(&mut emu, &to(BASE32 + TEXT, &[])) as u32, 0xBAD0_BAD0);

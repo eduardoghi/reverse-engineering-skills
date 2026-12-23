@@ -216,7 +216,7 @@ fn hook_around(uc: &mut Unicorn<Run>, page: u64) -> Option<bool> {
     Some(any)
 }
 
-/// Up to `size` bytes, fewer when the mapped memory ends before.
+/// Up to `size` bytes, fewer when the memory ends before. Code that never ran can still be only in a process.
 pub(crate) fn code_at(uc: &Unicorn<Run>, at: u64, size: usize) -> Vec<u8> {
     let mut raw = vec![0; size];
     if uc.mem_read(at, &mut raw).is_err() {
@@ -226,7 +226,9 @@ pub(crate) fn code_at(uc: &Unicorn<Run>, at: u64, size: usize) -> Vec<u8> {
         {
             let at = at.wrapping_add(mapped as u64);
             let piece = left.min(SIZE - at as usize % SIZE);
-            if uc.mem_read(at, &mut raw[mapped..mapped + piece]).is_err() {
+            let raw = &mut raw[mapped..mapped + piece];
+            let live = uc.get_data().live.as_ref();
+            if uc.mem_read(at, raw).is_err() && !live.is_some_and(|live| live.read(at, raw)) {
                 break;
             }
             mapped += piece;
@@ -599,7 +601,7 @@ mod tests {
     fn code_ends_where_the_memory_does() {
         const CODE: u64 = 0x1_0000;
         take_turn();
-        let run = Run::new(false, 0, 0..0, 0..0);
+        let run = Run::new(false, 0, 0..0, 0..0, 0);
         let mut uc = Unicorn::new_with_data(Arch::X86, Mode::MODE_32, run).expect("it starts");
         uc.mem_map(CODE, 2 * PAGE, Prot::ALL).expect("it is mapped");
         let data: Vec<u8> = (0..2 * SIZE).map(|n| (n % 251 + 1) as u8).collect();

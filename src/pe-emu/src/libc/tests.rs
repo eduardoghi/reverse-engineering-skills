@@ -32,6 +32,7 @@ struct Mock {
     used: usize,
     stack: Vec<u8>,
     seed: [u8; 0x100],
+    slots: Result<(), Stop>,
     teb: Vec<u8>,
     ints: Vec<u64>,
     floats: Vec<f64>,
@@ -59,6 +60,7 @@ impl Mock {
             used: 0,
             stack: Vec::new(),
             seed: [0; 0x100],
+            slots: Ok(()),
             teb: vec![0; 0x2000],
             ints: Vec::new(),
             floats: Vec::new(),
@@ -162,12 +164,12 @@ impl Guest for Mock {
     }
 
     /// The program can write to everything but the endless memory.
-    fn can_write(&self, at: u64, size: u64) -> Option<bool> {
+    fn can_write(&self, at: u64, size: u64) -> Result<Option<bool>, Stop> {
         let used = BASE..BASE + self.memory.len() as u64;
         if (ENDLESS..2 * ENDLESS).contains(&at) {
-            return Some(false);
+            return Ok(Some(false));
         }
-        (used.contains(&at) && at + size <= used.end).then_some(true)
+        Ok((used.contains(&at) && at + size <= used.end).then_some(true))
     }
 
     fn unlock(&mut self, at: u64, size: u64) -> Result<(), Stop> {
@@ -202,6 +204,10 @@ impl Guest for Mock {
 
     fn thread_block(&self) -> u64 {
         TEB
+    }
+
+    fn knows_thread_slots(&self) -> Result<(), Stop> {
+        self.slots.clone()
     }
 
     fn print_options(&mut self) -> Result<u64, Stop> {

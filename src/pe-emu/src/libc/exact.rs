@@ -13,8 +13,8 @@ pub(super) fn failure(guest: &dyn Guest, at: u64, size: u64, writing: bool) -> O
     let mut next = at;
     while next < end {
         match guest.can_write(next, 1) {
-            None => return Some(Stop::BadPointer(next)),
-            Some(false) if writing => {
+            Ok(None) | Err(_) => return Some(Stop::BadPointer(next)),
+            Ok(Some(false)) if writing => {
                 return Some(Stop::Refused(format!("{next:#x} is read-only")));
             }
             _ => {}
@@ -43,7 +43,7 @@ impl Guest for Exact<'_, '_> {
         self.0.alloc(size)
     }
 
-    fn can_write(&self, at: u64, size: u64) -> Option<bool> {
+    fn can_write(&self, at: u64, size: u64) -> Result<Option<bool>, Stop> {
         self.0.can_write(at, size)
     }
 
@@ -73,6 +73,10 @@ impl Guest for Exact<'_, '_> {
 
     fn thread_block(&self) -> u64 {
         self.0.thread_block()
+    }
+
+    fn knows_thread_slots(&self) -> Result<(), Stop> {
+        self.0.knows_thread_slots()
     }
 
     fn print_options(&mut self) -> Result<u64, Stop> {

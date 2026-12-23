@@ -622,6 +622,18 @@ pub fn merge(ranges: &mut Vec<Range<u64>>) {
     });
 }
 
+/// What is left of some ranges without another one.
+pub fn without(ranges: &[Range<u64>], taken: &Range<u64>) -> Vec<Range<u64>> {
+    let rest = |r: &Range<u64>| {
+        [
+            r.start..r.end.min(taken.start),
+            r.start.max(taken.end)..r.end,
+        ]
+    };
+    let rest = ranges.iter().flat_map(rest);
+    rest.filter(|r| !r.is_empty()).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

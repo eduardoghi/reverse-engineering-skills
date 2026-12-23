@@ -142,6 +142,7 @@ impl Emu {
         }
         let mut lines = vec![format!("{what} in {}, {running}", self.place_name(cpu.pc))];
         if let Some(Trouble::Access { kind, .. }) = stop {
+            lines.extend(self.why_not_brought().map(|why| format!("  {why}")));
             if kind == Access::Fetch {
                 if let Ok(back) = self.read_word(cpu.value(Register::RSP)) {
                     lines.push(format!("  return address {}", self.place_name(back)));
