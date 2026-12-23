@@ -507,15 +507,16 @@ impl Setup {
         self.key.is_some()
     }
 
-    /// The decryption of a chunk. Its offset was a signed 32 bits before 6.5.2, and the nonce takes it sign-extended.
-    pub fn chunk_cipher(&self, first_slice: i32, start_offset: u64) -> Option<XChaCha20> {
+    /// The decryption of the chunk of a file, or nothing when it isn't encrypted. Its offset was a signed 32 bits before 6.5.2,
+    /// and the nonce takes it sign-extended.
+    pub fn chunk_cipher(&self, file: &Location) -> Option<XChaCha20> {
         let offset = if self.has_wide_offsets() {
-            start_offset as i64
+            file.start_offset as i64
         } else {
-            i64::from(start_offset as u32 as i32)
+            i64::from(file.start_offset as u32 as i32)
         };
-        let key = self.key.as_ref()?;
-        Some(self.scheme.as_ref()?.cipher(key, offset, first_slice))
+        let key = self.key.as_ref().filter(|_| file.encrypted)?;
+        Some(self.scheme.as_ref()?.cipher(key, offset, file.first_slice))
     }
 
     fn has_wide_offsets(&self) -> bool {

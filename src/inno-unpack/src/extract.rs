@@ -365,12 +365,7 @@ impl Reader<'_> {
     fn read(&mut self, block: &mut [u8], job: &Job) -> Result<()> {
         stop_when_interrupted()?;
         if self.decoder.is_none() {
-            let cipher = if job.location.encrypted {
-                self.setup
-                    .chunk_cipher(job.location.first_slice, job.location.start_offset)
-            } else {
-                None
-            };
+            let cipher = self.setup.chunk_cipher(&job.location);
             let source = &self.setup.source;
             self.decoder = Some(Opened::new(source, &self.chunk.place, cipher)?.start()?);
         }
