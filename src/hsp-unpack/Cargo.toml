@@ -3,27 +3,21 @@ name = "hsp-unpack"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.99"
-license = "MIT"
+# The table of opcodes is under the license of OpenHSP.
+license = "MIT AND BSD-3-Clause"
 publish = false
 description = "Reader of programs written in HSP (Hot Soup Processor) that doesn't run them"
 
 [package.metadata.native]
-tests = [
-    "test_hsp_unpack.OfficialBuilds",
-    "test_hsp_unpack.Commands",
-    "test_hsp_unpack.RuntimeOptions.test_options_that_the_code_reads_are_followed",
-    "test_hsp_unpack.RuntimeOptions.test_key_of_the_options_tells_which_of_two_scripts_starts",
-    "test_hsp_unpack.RuntimeOptions.test_fewer_fields_are_read_by_the_console_runtime",
-    "test_hsp_unpack.RuntimeOptions.test_runtime_that_does_not_show_its_options",
-    "test_hsp_unpack.RuntimeOptions.test_the_id_in_the_code_of_the_runtime_is_not_an_archive",
-    "test_hsp_unpack.Extraction",
-    "test_hsp_unpack.Failures",
-    "test_output.Output",
-]
+tests = ["test_hsp_unpack", "test_hsp_disasm", "test_output.Output"]
+inputs = ["bin/hsp-opcodes.tsv"]
 
 [package.metadata.native.differs]
 "test_output.Output.test_an_encoding_asked_for_is_kept" = "The output is always UTF-8."
 "test_output.Output.test_an_error_handler_alone_leaves_utf8" = "PYTHONIOENCODING is an option of Python."
+
+[package.metadata.native.notices]
+"Opcode names of OpenHSP\nOffered under BSD-3-Clause." = "notices/openhsp.txt"
 
 [dependencies]
 ctrlc = { version = "=3.5.4", features = ["termination"] }
