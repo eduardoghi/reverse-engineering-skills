@@ -106,7 +106,7 @@ class Commands(unittest.TestCase):
     def test_a_failed_build_says_what_it_needs(self):
         message, commands = self.main(failing="build")
         self.assertEqual(len(commands), 1)
-        for piece in ("C compiler", "libclang", "Visual Studio", "libclang-dev"):
+        for piece in ("C compiler", "libclang", "Visual Studio", "libclang-dev", "pkg-config"):
             self.assertIn(piece, message)
 
     def test_the_tests_of_the_crate_run_with_the_tools_of_a_build(self):

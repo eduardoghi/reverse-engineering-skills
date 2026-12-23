@@ -2,8 +2,8 @@
 """Build pe-emu into bin/native/<os>-<arch>/ with the pinned toolchain and lockfile.
 
 It needs rustup, a C compiler, CMake, Ninja and libclang, since the Unicorn emulator is compiled from the C
-sources of its crate. On Windows, the build tools of Visual Studio have all but libclang, which also comes with
-`python -m pip install libclang`.
+sources of its crate, and on Linux also pkg-config. On Windows, the build tools of Visual Studio have all but
+libclang, which also comes with `python -m pip install libclang`.
 """
 
 import argparse
@@ -46,7 +46,7 @@ HARMLESS_IN_ENV = {"LIBCLANG_PATH", "LLVM_CONFIG_PATH", "UNICORN_NO_PKG_CONFIG"}
 # Said after Cargo fails, since a check ahead would have to guess where the compiler and libclang are looked for.
 REQUIREMENTS = """pe-emu build: cargo failed, and its messages above say why. It needs a C compiler and libclang:
   Windows  the build tools of Visual Studio with the C++ workload, and `python -m pip install libclang`
-  Linux    gcc and libclang-dev (or clang) from the distribution"""
+  Linux    gcc, pkg-config and libclang-dev (or clang) from the distribution"""
 
 # Shapes of a path under some user's account. They name no user, so they also find another host's.
 USER_PATHS = (

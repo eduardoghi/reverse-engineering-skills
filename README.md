@@ -347,6 +347,7 @@ Requirements for `pe-emu` and `binary-emulation`:
 - [rustup](https://rustup.rs), CMake and Ninja. On Linux, `cmake` and `ninja-build` or `ninja` from the distribution
 - A C compiler and `libclang`. On Linux, `gcc` and `libclang-dev` or `clang`. On Windows, the build tools of Visual
   Studio with the C++ workload, which also have CMake and Ninja, and `python -m pip install libclang`
+- `pkg-config` on Linux, from the distribution. The build of Unicorn stops without it
 - Ghidra 12.2 or newer to read the C of the functions, with `ghidra_scripts/ExportFunctions.java`, or `rizin` with the
   `rz-ghidra` plugin for one function at a time
 
