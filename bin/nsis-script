@@ -165,6 +165,8 @@ INFLATE_ERRORS = ("invalid block type", "too many length or distance symbols", "
 # there is room for, and then it goes on into the odds that follow.
 IS_MATCH, IS_REP, IS_REP_0, IS_REP_1, IS_REP_2, IS_LONG, SLOTS, SPECIAL = 0, 192, 204, 216, 228, 240, 432, 688
 ALIGNED, MATCH_LENGTHS, REP_LENGTHS, LITERALS, LITERAL_TABLE = 802, 818, 1332, 1846, 768
+# The size of the header in a solid stream, its flags and its table of blocks.
+HEADER_START = 72
 # How much of a header that only the installer reads is decoded here, and how many blocks a stream can take to give it, where
 # one with codes counts as many.
 MAX_START, MAX_START_BLOCKS, CODED_BLOCK = 1 << 17, 1 << 16, 64
@@ -186,6 +188,10 @@ class OutOfWork(NsisError):
 
 class OnlyInstallerReads(Exception):
     """The installer reads a stream that the library refuses or reads in another way."""
+
+
+class UnknownMemory(Exception):
+    """The installer reads memory that neither it nor the file has filled."""
 
 
 class Text(str):
@@ -341,7 +347,9 @@ FIXED = huffman([8] * 144 + [9] * 112 + [7] * 24 + [8] * 8), huffman([5] * 32)
 
 def lzma_start(data, limit):
     """The first bytes that the LZMA decoder of NSIS gives, or None. See lzma_stream for what it takes and
-    liblzma doesn't. The memory after its table is taken as zeros, as new memory is."""
+    liblzma doesn't. With a larger lp it also takes odds from the memory after its table, where Windows can put the
+    dictionary. From HEADER_START on, zeros stand for all that follows such odds, and any header fits there. Before it, the
+    odds are taken as zeros, since much of what isn't LZMA asks for some and one honest installer in four would be refused."""
     size = struct.unpack_from("<I", data, 1)[0]
     if not size:
         return None
@@ -359,6 +367,8 @@ def lzma_start(data, limit):
 
     def bit(place):
         nonlocal span, code
+        if place >= last_chance and len(out) >= HEADER_START:
+            raise UnknownMemory
         chance = chances.get(place, 1024 if place < last_chance else 0)
         bound = (span >> 11) * chance
         one = code >= bound
@@ -465,6 +475,8 @@ def lzma_start(data, limit):
                 put(byte)
     except EOFError:
         return None
+    except UnknownMemory:
+        return bytes(out).ljust(limit, b"\0")
     return bytes(out)
 
 

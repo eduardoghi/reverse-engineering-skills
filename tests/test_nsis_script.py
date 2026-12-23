@@ -676,6 +676,14 @@ class Failures(ToolCase):
         for data in (b"", b"\7", b"\0\1\0\0\0"):
             self.assertIsNone(tool.inflate_start(data, 4))
 
+    def test_odds_from_the_memory_after_the_table_count_as_a_reading(self):
+        # The installer reads 5000 bytes from this stream when the allocator puts the dictionary 20 bytes after the table, and
+        # nothing when there are zeros there.
+        tool = load_tool()
+        stream = bytes.fromhex("24401f0000000060f6d33d66b5b1533b00e04434568391170087bb43ecdde4d954c55fc2667d8a95ff054c3457adf6d73f8df8f2"
+                               "0a12e000")
+        self.assertTrue(tool.only_installer_reads(tool.lzma_start, stream, 5000, False))
+
     def test_a_header_that_is_not_whole_is_refused(self):
         # The bytes that miss are past every block, so only the size tells.
         block = header([(DELETE, "a.txt"), (RET,)]) + bytes(8)
