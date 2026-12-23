@@ -309,19 +309,15 @@ def derive_key(encryption, password):
     return hashlib.pbkdf2_hmac("sha256", encoded, encryption.salt, encryption.iterations, 32)
 
 
-def block_header(view, pos, checksum=zlib.crc32):
+def block_header(view, pos, checksum=zlib.crc32, wide=True):
     """Return the header size, stored size and compression flag of the block at pos.
 
-    Stored sizes went from 32 to 64 bits in 6.7. Both are tried because the CRC
-    of the header tells them apart.
+    Stored sizes went from 32 to 64 bits in 6.7. The version decides, because a header can pass the CRC at both widths.
     """
-    for size_format, end in (("<I", 9), ("<Q", 13)):
-        raw = bytes(view[pos:pos + end])
-        if len(raw) < end:
-            continue
-        crc = struct.unpack("<I", raw[:4])[0]
-        if checksum(raw[4:]) == crc:
-            return end, struct.unpack_from(size_format, raw, 4)[0], raw[end - 1]
+    size_format, end = ("<Q", 13) if wide else ("<I", 9)
+    raw = bytes(view[pos:pos + end])
+    if len(raw) == end and checksum(raw[4:]) == struct.unpack("<I", raw[:4])[0]:
+        return end, struct.unpack_from(size_format, raw, 4)[0], raw[end - 1]
     raise InnoError(f"no valid block header at {pos:#x}")
 
 
@@ -334,12 +330,12 @@ def lzma_filter(props, limit):
             "dict_size": max(min(dictionary, limit), 4096)}
 
 
-def read_block(view, pos, checksum=zlib.crc32, decrypt=None):
+def read_block(view, pos, checksum=zlib.crc32, decrypt=None, wide=True):
     """Read a compressed block, which is split in 4 KiB pieces that each carry a CRC.
 
     The CRCs cover the encrypted bytes, so decryption comes after them.
     """
-    size_of_header, stored, compressed = block_header(view, pos, checksum)
+    size_of_header, stored, compressed = block_header(view, pos, checksum, wide)
     pos += size_of_header
     end = pos + stored
     if end > len(view):
@@ -396,37 +392,135 @@ def parse_table(raw):
     return None
 
 
-def find_table(view):
-    """Find the offset table of the loader and the checksum this build uses.
+TABLE_RESOURCE = (10, 11111)  # RT_RCDATA and SetupLdrOffsetTableResID
+NO_TABLE = "no Inno Setup offset table found, this isn't an Inno Setup 5.1.5 or newer installer"
 
-    The table lives in a PE resource, but the same ID is a constant in the loader
-    code, so a hit only counts when the checksum of the table matches. A table that
-    fails it yet points at setup data comes from a build that changed its checksum.
+
+def resource_table(view):
+    """Position and size of the resource the loader reads its table from, or None without PE headers.
+
+    A layout that this reader and Windows could read differently is refused, because guessing would let
+    a file show one installer here and run another. A PE file without the resource gives a size of 0.
     """
-    modified = None
+    pe = int.from_bytes(view[0x3C:0x40], "little")
+    if view[:2] != b"MZ" or view[pe:pe + 4] != b"PE\0\0":
+        return None
+
+    def refuse(reason):
+        raise InnoError(f"the offset table can't be read the way Windows does, {reason}")
+
+    def fields(form, start):
+        raw = view[start:start + struct.calcsize(form)]
+        return struct.unpack(form, raw) if len(raw) == struct.calcsize(form) else refuse("the file is cut short")
+
+    count, optional = fields("<H12xH", pe + 6)
+    wide = {0x10B: 0, 0x20B: 16}.get(fields("<H", pe + 24)[0])
+    if wide is None or optional < 120 + wide or fields("<I", pe + 116 + wide)[0] < 3:
+        refuse("the optional header is unusual")
+    section_alignment, file_alignment = fields("<II", pe + 56)
+    if section_alignment < 0x1000 or file_alignment < 0x200 or not 0 < count <= 96:
+        refuse("the sections have an unusual layout")
+    sections = []
+    end = 0
+    for index in range(count):
+        virtual, start, stored, data = fields("<IIII", pe + 24 + optional + 40 * index + 8)
+        # Windows rounds an unaligned file position down, and maps nothing past the virtual size.
+        if start < end or stored and data % 0x200:
+            refuse("the sections have an unusual layout")
+        end = start + (virtual or stored)
+        sections.append((start, min(virtual or stored, stored), data))
+
+    def at(rva, size):
+        for start, stored, data in sections:
+            if start <= rva and rva + size <= start + stored:
+                return data + rva - start
+        return refuse("a resource lies outside the stored part of the sections")
+
+    root = fields("<I", pe + 136 + wide)[0]
+    if not root:
+        return 0, 0
+    node = 0
+    for wanted in (*TABLE_RESOURCE, None):
+        named, numbered = fields("<HH", at(root + node + 12, 4))
+        entries = [fields("<II", at(root + node + 16 + 8 * index, 8)) for index in range(named + numbered)]
+        numbers = [ident for ident, _ in entries[named:]]
+        # Windows searches the sorted numbers by halves and compares only their low 16 bits.
+        if any(number > 0xFFFF for number in numbers) or any(a >= b for a, b in zip(numbers, numbers[1:])):
+            refuse("the resource directory isn't sorted")
+        if wanted is None and len(entries) != 1:
+            refuse("the resource has more than one language, or none")
+        child = entries[0][1] if wanted is None else dict(entries[named:]).get(wanted)
+        if child is None:
+            return 0, 0
+        if (child >= 0x80000000) != (wanted is not None):
+            refuse("the resource directory has an unusual layout")
+        node = child & 0x7FFFFFFF
+    start, size = fields("<II", at(root + node, 8))
+    return at(start, size), size
+
+
+def table_at(view, pos):
+    """The table at pos and its size, with no checksum function if none matches, or None."""
+    raw = bytes(view[pos:pos + 64])
+    parsed = parse_table(raw) if len(raw) >= 16 else None
+    if not parsed:
+        return None
+    table, size = parsed
+    stored = struct.unpack_from("<I", raw, size - 4)[0]
+    checksum = next((each for each in (zlib.crc32, xxh32) if each(raw[:size - 4]) == stored), None)
+    return table._replace(checksum=checksum), size
+
+
+def search_tables(view):
+    """Every table that carries the ID, as its position and what table_at gives. The ID is also a constant in old loaders."""
     pos = view.find(LDR_ID)
     while pos >= 0:
-        raw = bytes(view[pos:pos + 64])
-        parsed = parse_table(raw) if len(raw) >= 16 else None
-        if parsed:
-            table, size = parsed
-            stored = struct.unpack_from("<I", raw, size - 4)[0]
-            for checksum in (zlib.crc32, xxh32):
-                if checksum(raw[:size - 4]) == stored:
-                    return table._replace(checksum=checksum)
-            if SETUP_ID.match(bytes(view[table.offset0:table.offset0 + 64])):
-                modified = pos
+        found = table_at(view, pos)
+        if found:
+            yield pos, found[0]
         pos = view.find(LDR_ID, pos + 1)
-    if modified is not None:
-        raise InnoError(f"the offset table at {modified:#x} points to setup data but its checksum is neither "
-                        "CRC32 nor XXH32, so this is a modified build of Inno Setup")
-    raise InnoError("no Inno Setup offset table found, this isn't an Inno Setup 5.1.5 or newer installer")
+
+
+def find_table(view):
+    """Find the offset table the loader uses, its position and whether it came from the resource.
+
+    The loader checks the size, version and checksum of resource 11111, but not its ID. A table anywhere
+    else means nothing to Windows, so only a file without PE headers is searched for one.
+    """
+    place = resource_table(view)
+    if place is None:
+        found = list(search_tables(view))
+        valid = next(((pos, table) for pos, table in found if table.checksum), None)
+        if valid:
+            return valid[1], valid[0], False
+        candidates = found
+    elif place[1]:
+        pos, size = place
+        found = table_at(view, pos)
+        if not found or found[1] != size:
+            raise InnoError("resource 11111 isn't an offset table this tool knows")
+        if found[0].checksum:
+            return found[0], pos, True
+        candidates = [(pos, found[0])]
+    else:
+        pos = next((pos for pos, table in search_tables(view) if table.checksum), None)
+        if pos is not None:
+            raise InnoError(f"no offset table in resource 11111, and Windows wouldn't use the one at {pos:#x}")
+        candidates = []
+    for pos, table in reversed(candidates):
+        if SETUP_ID.match(bytes(view[table.offset0:table.offset0 + 64])):
+            raise InnoError(f"the offset table at {pos:#x} points to setup data but its checksum is neither "
+                            "CRC32 nor XXH32, so this is a modified build of Inno Setup")
+    raise InnoError("the checksum of the offset table in resource 11111 is wrong" if candidates and place else NO_TABLE)
 
 
 class Installer:
     def __init__(self, view, password=None):
         self.view = view
-        self.table = find_table(view)
+        self.table, self.table_pos, from_resource = find_table(view)
+        if not from_resource:
+            print("inno-unpack: this file has no PE headers, so Windows can't run it. "
+                  f"The offset table at {self.table_pos:#x} was found by searching", file=sys.stderr)
         self.offset0, self.offset1 = self.table.offset0, self.table.offset1
         self.checksum = self.table.checksum
         self.modified = self.checksum is xxh32
@@ -446,6 +540,7 @@ class Installer:
             raise InnoError(f"modified build of format {self.version} isn't known, only "
                             f"{', '.join(MODIFIED_LAYOUTS)} can be read")
         self.layout = MODIFIED_LAYOUTS[self.version] if self.modified else LAYOUTS[self.version]
+        self.wide = tuple(int(part) for part in self.version.split(".")) >= (6, 7)
         self.encryption = "none"
         self.scheme = None
         self.key = None
@@ -467,8 +562,8 @@ class Installer:
             self._unlock(password)
             setup_cipher = self._special_cipher(SLICE_BLOCK_SETUP)
             locations_cipher = self._special_cipher(SLICE_BLOCK_LOCATIONS)
-        self.setup0, pos = read_block(view, pos, self.checksum, setup_cipher)
-        self.location_data, _ = read_block(view, pos, self.checksum, locations_cipher)
+        self.setup0, pos = read_block(view, pos, self.checksum, setup_cipher, self.wide)
+        self.location_data, _ = read_block(view, pos, self.checksum, locations_cipher, self.wide)
         self._parse()
         if not self.scheme and tuple(int(part) for part in self.version.split(".")) >= ENCRYPTED_FROM:
             self.scheme = self._header_scheme()
@@ -803,6 +898,11 @@ def command_info(installer, args):
     print(f"format\t{installer.version}")
     if installer.modified:
         print("build\tmodified, XXH32 checksums instead of CRC32")
+    if installer.view[installer.table_pos:installer.table_pos + 12] != LDR_ID:
+        print("offset table\tthe ID was changed, which no compiler does and other tools may trip on")
+    for pos, table in search_tables(installer.view):
+        if pos != installer.table_pos and table.checksum:
+            print(f"offset table\tanother one at {pos:#x}, which this installer doesn't use")
     print(f"app\t{escape(header[APP_NAME])}")
     print(f"version\t{escape(header[APP_VERSION])}")
     print(f"publisher\t{escape(header[APP_PUBLISHER])}")
@@ -1297,7 +1397,7 @@ def command_disasm(installer, args):
 
 def engine_is_64bit(installer):
     """Whether the engine stored in the installer is an x64 program."""
-    data, _ = read_block(installer.view, installer.table.engine_offset, installer.checksum)
+    data, _ = read_block(installer.view, installer.table.engine_offset, installer.checksum, wide=installer.wide)
     engine = bytearray(data)
     undo_call_filter(engine, 0)
     if engine[:2] != b"MZ" or len(engine) < 0x40:
@@ -1310,7 +1410,7 @@ def engine_is_64bit(installer):
 
 def command_engine(installer, args):
     table = installer.table
-    data, _ = read_block(installer.view, table.engine_offset, installer.checksum)
+    data, _ = read_block(installer.view, table.engine_offset, installer.checksum, wide=installer.wide)
     engine = bytearray(data)
     # The whole file goes through the filter at once, unlike the 64 KiB blocks of a data file.
     undo_call_filter(engine, 0)

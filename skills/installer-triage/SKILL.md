@@ -38,6 +38,10 @@ it also rules out reading the target with an interpreter started from inside its
    7-Zip lists NSIS and plain SFX archives. An overlay that starts with `DPMX` is an HSP program, not a
    hidden payload, see below.
 
+   `inno-unpack` reads the installer that resource 11111 points to, as the loader does, and refuses a
+   layout that Windows could read differently. Treat that refusal, and an `offset table` line in `info`,
+   as signs of tampering, since another tool may show an installer other than the one that runs.
+
    ```sh
    inno-unpack info setup.exe
    7z l setup.exe
@@ -78,7 +82,8 @@ it also rules out reading the target with an interpreter started from inside its
    Inno Setup release of the same version and compare imports and strings. Use `engine`, which undoes the
    call filter and checks the result against the table in the loader, or every CALL points at the wrong
    place. A larger engine isn't suspicious by itself, because a different Delphi version pulls in other
-   units. What matters is what the additions are and who calls them.
+   units. What matters is what the additions are and who calls them. The loader, the `setup.exe` in front
+   of the data, runs before the engine, so compare it with `SetupLdr.e32` of the same release too.
 
    ```sh
    inno-unpack engine setup.exe engine.bin

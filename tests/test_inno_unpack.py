@@ -348,7 +348,7 @@ def build(version="7.1.1", files=(), method="lzma", solid=True, run=(), uninstal
     offset1 = offset0 + len(data)
     # The engine is filtered as one piece and stored as a block, after everything else.
     filtered_engine = apply_call_filter(engine, max(len(engine), 1))
-    stored_engine = block(filtered_engine, False, checksum=checksum) if engine else b""
+    stored_engine = block(filtered_engine, wide_blocks, checksum=checksum) if engine else b""
     location = (offset1 + len(area), len(engine), checksum(engine) & 0xFFFFFFFF)
     return stub + table(size, offset0, offset1 if embedded else 0, checksum, location) + data + bytes(area) + stored_engine
 
@@ -648,6 +648,113 @@ class BuilderTables(unittest.TestCase):
         self.assertEqual(set(LAYOUTS) - {setup_format(entry) for entry in fixtures}, {"6.4.0"})
         encrypted = {setup_format(entry)[:3] for entry in fixtures if entry["password"]}
         self.assertEqual(encrypted, {"6.4", "6.5", "7.1"})
+
+
+# Where build() puts the offset table, after the stub.
+TABLE_AT = 120
+
+
+def resource_program(data, stored, name=11111, types=(10,), languages=(0,)):
+    """data as a PE file whose RT_RCDATA resource 11111 holds stored, which is how the loader finds its offset
+    table. The headers go at the end, so every offset in the table stays where it was. name, types and
+    languages change the resource directory."""
+    pe = (len(data) + 0x1FF) & ~0x1FF
+    rva = 0x1000
+
+    def directory(entries):
+        return struct.pack("<12xHH", 0, len(entries)) + b"".join(struct.pack("<II", *entry) for entry in entries)
+
+    def size(count):
+        return 16 + 8 * count
+
+    # One directory of names and one of languages for each type, all of them pointing at the same data.
+    step = size(1) + size(len(languages))
+    leaf = size(len(types)) + step * len(types)
+    resources = directory([(kind, 0x80000000 | size(len(types)) + step * index) for index, kind in enumerate(types)])
+    for index in range(len(types)):
+        at = size(len(types)) + step * index
+        resources += directory([(name, 0x80000000 | at + size(1))])
+        resources += directory([(language, leaf) for language in languages])
+    resources += struct.pack("<IIII", rva + leaf + 16, len(stored), 0, 0) + stored
+
+    optional = bytearray(224)
+    struct.pack_into("<H", optional, 0, 0x10B)
+    struct.pack_into("<II", optional, 32, 0x1000, 0x200)
+    struct.pack_into("<I", optional, 92, 16)
+    struct.pack_into("<II", optional, 112, rva, len(resources))
+    headers = b"PE\0\0" + struct.pack("<HHIIIHH", 0x14C, 1, 0, 0, 0, len(optional), 0x102) + optional
+    stored_size = (len(resources) + 0x1FF) & ~0x1FF
+    headers += struct.pack("<8sIIII16x", b".rsrc", len(resources), rva, stored_size, pe + 0x200)
+    program = bytearray(data.ljust(pe, b"\0") + headers.ljust(0x200, b"\0") + resources.ljust(stored_size, b"\0"))
+    struct.pack_into("<I", program, 0x3C, pe)
+    return bytes(program)
+
+
+class OffsetTable(ToolCase):
+    """The loader reads its offset table from resource 11111, so that's the one that counts."""
+
+    def two_installers(self):
+        """An installer that the search finds first and, after it, the data and table of the one that runs."""
+        first = build(files=[FileSpec("{app}\\first.txt", b"first")])
+        other = build(files=[FileSpec("{app}\\other.txt", b"other")])
+        parsed = inno.parse_table(other[TABLE_AT:TABLE_AT + 64])[0]
+        moved = table(2, len(first) + parsed.offset0, len(first) + parsed.offset1)
+        return first + other, moved
+
+    def assert_refused(self, data, message):
+        code, out, err = self.run_tool("list", self.write(data))
+        self.assertEqual((code, out), (2, ""), err)
+        self.assertIn(message, err)
+
+    def test_the_table_of_the_resource_is_the_one_read(self):
+        data, stored = self.two_installers()
+        path = self.write(resource_program(data, stored))
+        code, out, err = self.run_tool("list", path)
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("{app}\\other.txt", out)
+        self.assertNotIn("first.txt", out)
+        code, out, err = self.run_tool("info", path)
+        self.assertEqual(code, 0, err)
+        self.assertIn("which this installer doesn't use", out)
+
+    def test_a_table_with_a_changed_id_is_reported(self):
+        data, stored = self.two_installers()
+        renamed = b"x" * 12 + stored[12:-4]
+        code, out, err = self.run_tool("info", self.write(resource_program(data, renamed + struct.pack("<I", zlib.crc32(renamed)))))
+        self.assertEqual(code, 0, err)
+        self.assertIn("offset table\tthe ID was changed", out)
+
+    def test_a_program_that_windows_reads_differently_is_refused(self):
+        data, stored = self.two_installers()
+        cases = [
+            ("no offset table in resource 11111", resource_program(data, stored, name=11112)),
+            ("checksum of the offset table in resource 11111 is wrong",
+             resource_program(build(), stored[:-1] + bytes([stored[-1] ^ 1]))),
+            ("isn't an offset table this tool knows", resource_program(data, stored[:44])),
+            ("more than one language", resource_program(data, stored, languages=(1025, 1033))),
+            ("isn't sorted", resource_program(data, stored, types=(16, 10))),
+        ]
+        for message, program in cases:
+            with self.subTest(message):
+                self.assert_refused(program, message)
+
+    def test_a_file_without_pe_headers_is_searched_and_said_to_be(self):
+        code, out, err = self.run_tool("list", self.write(build(files=[FileSpec("{app}\\a.txt", b"a")])))
+        self.assertEqual(code, 0, err)
+        self.assertIn("this file has no PE headers", err)
+        self.assertIn("{app}\\a.txt", out)
+
+    def test_the_version_gives_the_width_of_a_block_header(self):
+        for version, wide in (("6.7.0", True), ("6.5.0", False)):
+            with self.subTest(version=version):
+                data = build(version, [FileSpec("{app}\\a.txt", b"a")])
+                # The first block follows the version string and the encryption header.
+                position = inno.parse_table(data[TABLE_AT:TABLE_AT + 64])[0].offset0 + 117
+                end = position + (13 if wide else 9)
+                stored, compressed = struct.unpack("<QB" if wide else "<IB", data[position + 4:end])
+                header = struct.pack("<IB" if wide else "<QB", stored, compressed)
+                changed = data[:position] + struct.pack("<I", zlib.crc32(header)) + header + data[end:]
+                self.assert_refused(changed, "no valid block header")
 
 
 class Compression(ToolCase):
