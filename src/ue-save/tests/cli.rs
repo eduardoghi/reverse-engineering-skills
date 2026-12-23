@@ -187,8 +187,9 @@ fn a_long_text_or_name_is_not_read() {
             int("Score", 42),
         ],
     );
-    let (code, out, _) = props(&folder.write("text.sav", &whole), "0");
-    assert_eq!(code, 0);
+    let (code, out, err) = props(&folder.write("text.sav", &whole), "0");
+    let message = ": the listing is incomplete, with 2 of its values unreadable\n";
+    assert!(code == 1 && err.ends_with(message), "{err}");
     assert!(out.contains("(unreadable: the text at"));
     assert!(out.contains("(unreadable: the texts take more than 16777216 bytes)"));
     assert!(out.ends_with("Score\tIntProperty\t4 bytes\t42\n") && out.len() < 1000);
@@ -333,7 +334,7 @@ fn what_a_listing_shows() {
         (vec![texts(17)], 0, "\t17 items\n"),
         (
             vec![vectors],
-            0,
+            1,
             "(unreadable: 2 items of Vector in 25 bytes)\n",
         ),
         (vec![long], 1, "declares 18 bytes at"),

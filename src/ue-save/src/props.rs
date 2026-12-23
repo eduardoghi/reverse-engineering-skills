@@ -47,14 +47,22 @@ pub fn print(
         versions,
         out: &mut *out,
         line: String::new(),
+        unreadable: 0,
     };
     let listed = listing.properties(&mut at, depth, 0, 0);
+    let unreadable = listing.unreadable;
     if out.left() == before {
         // An empty list prints as an empty line.
         out.line(0, "")?;
     }
     listed?;
-    after_the_list(at, data, out)
+    after_the_list(at, data, out)?;
+    if unreadable > 0 {
+        return Err(Error::Fatal(format!(
+            "the listing is incomplete, with {unreadable} of its values unreadable"
+        )));
+    }
+    Ok(())
 }
 
 /// UObject::Serialize writes a 32-bit bool after the properties and, when it is 1, the GUID of the
@@ -172,6 +180,8 @@ struct Listing<'a, D, W> {
     out: &'a mut Output<W>,
     /// The line being made, kept to use its memory again.
     line: String,
+    /// How many values the listing only marks.
+    unreadable: u64,
 }
 
 impl<D: Data, W: Write> Listing<'_, D, W> {
@@ -229,6 +239,7 @@ impl<D: Data, W: Write> Listing<'_, D, W> {
             Err(Error::Malformed(reason)) => {
                 self.line.truncate(value);
                 push!(self.line, "(unreadable: {reason})");
+                self.unreadable += 1;
                 Inside::Unread
             }
             inside => inside?,

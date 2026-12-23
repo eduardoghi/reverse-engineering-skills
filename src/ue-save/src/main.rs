@@ -69,10 +69,10 @@ Limits:
   16 MiB for a text, which is marked as unreadable past it, and 64 KiB for a name
   256 MiB for a save that comes from a pipe
 
-Exit codes are 0 when the save was listed or unpacked, 1 when the file couldn't be
-read to the end or the output couldn't be written, 2 for a wrong command line and
-141 when the reader of the output stops. A value that can't be read is marked in
-the listing and doesn't change the code.
+Exit codes are 0 when the save was listed or unpacked, 1 when the file or one of its
+values couldn't be read or the output couldn't be written, 2 for a wrong command
+line and 141 when the reader of the output stops. A value that can't be read is
+marked in the listing, which goes on after it.
 ";
 
 /// What the command line asks for.
