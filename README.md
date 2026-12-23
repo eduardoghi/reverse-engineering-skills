@@ -17,6 +17,8 @@ and game files. New skills get added as they're needed.
   were added, removed or changed.
 - `skills/binary-patch`: patch the machine code of a 32-bit PE file in place, add new code through
   trampolines in unused space, test it with unicorn and describe the patch as byte patterns.
+- `skills/binary-emulation` runs functions of a Windows program in an emulator, outside the program, to prove
+  what they compute, reproduce a defect, check a rewrite or compare two versions.
 - `skills/wine-debugging`: find why a Windows program is slow or dies under Wine on Linux, measure what
   a network share and the font engine cost, and capture a silent crash.
 - `skills/unreal-engine`: go from what a player sees in an Unreal Engine 4 game to the map or blueprint
@@ -54,6 +56,24 @@ and game files. New skills get added as they're needed.
   the export tables.
 - `ghidra_scripts/ApplyNames.java`: Ghidra script that names functions from `bpl-xref vmt --names`,
   creating the ones Ghidra missed, used by the `binary-diff` skill before diffing Delphi executables.
+- `ghidra_scripts/ExportFunctions.java`: Ghidra script that writes the functions of a program as the
+  `0xADDRESS Name` lines that `ApplyNames.java` and `pe-emu --names` read and, for the addresses given, the C of
+  the functions that hold them, with their callers. Used by the `binary-emulation` skill.
+- `ghidra_scripts/AuditTimestep.java`: Ghidra script that finds code whose result depends on the frame
+  rate. It lists the globals that look like the timestep and the frame counter and, given their places,
+  where the timestep divides or is truncated, where a constant is added or multiplied per call, where a
+  value is smoothed without it and what runs on some frames only. These are candidates to check, and the
+  header of the script says what it can't see. Used by the `binary-emulation` skill.
+- `bin/pe-emu` runs functions of x86 and x64 PE files in the Unicorn emulator, over the globals, tables and callees
+  of the file, which never runs natively. It calls one function from the command line and prints what it returned
+  and changed (`call`), or gives a Python script the whole program to set up, sweep and compare (`run`). A fault says
+  which pointer is missing and where it came from. Every call is limited in instructions, time and memory. With
+  `--pid` it takes the data from a process that already runs the file, and `pe-emu diff` lists the functions whose code
+  in that process isn't the one of the file. It only reads, and only a process of the same user, given by its number,
+  that has the same build of the file loaded. AVX code, threads, C++ exceptions and system calls don't run in it, and
+  `skills/binary-emulation/references/limits.md` says where a result can differ from the real program. No saving of
+  tokens is shown for it. In the tasks compared, agents with the skill used about as many as agents without it. It is
+  written in Rust, so build it once as described under Setup.
 - `bin/kismet-trace`: reads Unreal Engine blueprint bytecode from a CUE4Parse JSON export. Prints the
   functions as pseudocode with the start of each event marked (`list`), lists the events (`events`)
   and follows one event through the jumps of the ubergraph, branch by branch (`follow`).
@@ -144,6 +164,34 @@ values that decide the output before building. The executable goes to `bin/nativ
 so the same source and toolchain give the same bytes, and `bin/native/SHA256SUMS` lists their hashes.
 `--all` builds Linux, Windows and macOS executables for amd64 and arm64 from any of them.
 
+### pe-emu
+
+`pe-emu` is a compiled program too. Its source is in `src/pe-emu`, a Rust crate that compiles the Unicorn emulator
+from the C sources of its crate. Build it after installing or updating the plugin, with the requirements for `pe-emu`
+below:
+
+```sh
+rustup toolchain install 1.99.0 --profile minimal
+python3 src/pe-emu/build.py
+```
+
+The executable goes to `bin/native/<os>-<arch>/`, where `bin/pe-emu` finds it, next to the licenses of what it links.
+Flags and tools that the environment sets for compilers, CMake, bindgen or Cargo, such as `CFLAGS`, `CC` or a linker,
+don't reach the build. `--verify` also refuses a Cargo configuration that can change the executable, compares the
+sources of the dependencies with the lockfile, and a second build from another folder with the first one. Both builds
+use the compiler, CMake, `libclang`, headers and libraries of the machine, so it doesn't check those, nor what
+`INCLUDE`, `LIB` and `PATH` say about them.
+
+The source of `pe-emu` is MIT like the rest. Its executable links [Unicorn](https://github.com/unicorn-engine/unicorn),
+which is under the GNU GPL version 2, so whoever distributes the executable has to follow that license for the whole of
+it and give its source. Building it for your own use has no such condition. The repository has no executable of it.
+
+[game-frame](https://github.com/tanepiper/game-frame) also calls functions of a game in Unicorn to check a reading of its
+code. It was studied before `pe-emu` was written, and none of its code is here.
+
+[i76-everywhere](https://github.com/therealjkvalentine/i76-everywhere) also looks for code that depends on the frame
+rate, in the assembly of one game. It was studied before `AuditTimestep.java` was written, and none of its code is here.
+
 ### Claude Code
 
 Install it as a plugin, inside Claude Code 2.1.275 or later:
@@ -187,7 +235,10 @@ ln -sfn "$PWD/bin/hsp-unpack" ~/.local/bin/hsp-unpack
 ln -sfn "$PWD/skills/installer-triage" ~/.claude/skills/installer-triage
 ln -sfn "$PWD/skills/golang-reverse" ~/.claude/skills/golang-reverse
 ln -sfn "$PWD/bin/go-inspect" ~/.local/bin/go-inspect
+ln -sfn "$PWD/skills/binary-emulation" ~/.claude/skills/binary-emulation
+ln -sfn "$PWD/bin/pe-emu" ~/.local/bin/pe-emu
 python3 src/go-inspect/build.py
+python3 src/pe-emu/build.py
 java-decompile --check
 bpl-xref --help > /dev/null && echo 'bpl-xref ok'   # fails if pefile is missing
 ```
@@ -204,7 +255,7 @@ used because symbolic links need administrator rights or Developer Mode:
 
 ```powershell
 New-Item -ItemType Directory -Force "$HOME\.claude\skills" | Out-Null
-foreach ($s in 'java-decompile', 'delphi-bpl', 'binary-diff', 'binary-patch', 'unreal-engine', 'dotnet-decompile', 'installer-triage', 'golang-reverse') {
+foreach ($s in 'java-decompile', 'delphi-bpl', 'binary-diff', 'binary-patch', 'binary-emulation', 'unreal-engine', 'dotnet-decompile', 'installer-triage', 'golang-reverse') {
     if (-not (Test-Path "$HOME\.claude\skills\$s")) { New-Item -ItemType Junction -Path "$HOME\.claude\skills\$s" -Target "$PWD\skills\$s" | Out-Null }
 }
 $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
@@ -289,6 +340,16 @@ Requirements for `binary-diff`:
 
 - Ghidra 12.1.3 or newer, with the PyGhidra wheel it ships
 - `uv` to install the ghidriff fork into its own venv (see the skill) and `jq` to read its JSON
+
+Requirements for `pe-emu` and `binary-emulation`:
+
+- Python 3.11 or later, for `bin/pe-emu` and for building `pe-emu` (see above)
+- [rustup](https://rustup.rs), CMake and Ninja. On Linux, `cmake` and `ninja-build` or `ninja` from the distribution
+- A C compiler and `libclang`. On Linux, `gcc` and `libclang-dev` or `clang`. On Windows, the build tools of Visual
+  Studio with the C++ workload, which also have CMake and Ninja, and `python -m pip install libclang`
+- `pkg-config` on Linux, from the distribution. The build of Unicorn stops without it
+- Ghidra 12.2 or newer to read the C of the functions, with `ghidra_scripts/ExportFunctions.java`, or `rizin` with the
+  `rz-ghidra` plugin for one function at a time
 
 Requirements for `binary-patch`:
 
@@ -451,8 +512,29 @@ The suite also runs `go vet` and `go test` for `go-inspect` and checks that the 
 `bin/native` matches a fresh build, so build it first with `python src/go-inspect/build.py` and keep
 Go on `PATH`.
 
+The Python blocks in the `unicorn` part of `skills/binary-patch/SKILL.md` run as tests, exactly as they
+are written, and are skipped without `unicorn`.
+
 The CI runner fails on skipped tests. Two Inno Setup tests need permission to create symbolic
 links, which on Windows requires Developer Mode or the appropriate privilege.
+
+The tests of `pe-emu` have a CI job of their own, since compiling the emulator takes minutes. Run them from the
+repository folder. `--test` runs the ones of the Rust crate with the tools that the build uses. The others need the
+executable, and one of them the permission to create symbolic links:
+
+```sh
+python src/pe-emu/build.py --test
+python src/pe-emu/build.py
+python tests/run_ci.py tests/pe_emu
+```
+
+The tests of the Ghidra scripts are apart, in `tests/ghidra`. They run `analyzeHeadless` on small x86
+and x64 PE files built in code and take about two minutes. With Ghidra 12.2 and a JDK it accepts, point
+`GHIDRA_INSTALL_DIR` at the installation:
+
+```sh
+GHIDRA_INSTALL_DIR=/path/to/ghidra python tests/run_ci.py tests/ghidra
+```
 
 For a local run that allows skips when optional dependencies or permissions are missing:
 

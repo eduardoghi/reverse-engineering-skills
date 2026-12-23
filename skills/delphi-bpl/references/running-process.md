@@ -74,6 +74,9 @@ while addr < 1 << 32 and k32.VirtualQueryEx(h, ctypes.c_void_p(addr), ctypes.byr
 The module list also shows the WOW64 modules above 4 GB, which the scan skips. Reading a program that
 runs as administrator needs Python started as administrator too.
 
+To run a function of the program over the data it has now, or to list the functions that something changed in its memory,
+use `pe-emu --pid` and the `binary-emulation` skill.
+
 ## Permissions and objects in memory
 
 - Reading another process needs ptrace permission. With `kernel.yama.ptrace_scope = 1` (the usual
