@@ -186,6 +186,22 @@ pub fn read_entries(
             keys: key.map(|key| runtime_keys(key, data_size, flag)),
         });
     }
+    // The archives given by hand may be ones that no runtime opens.
+    if chosen.is_none()
+        && key.is_some()
+        && let Some(script) = entries.iter().find(|entry| entry.name == "start.ax")
+    {
+        let header = script.size.min(scramble::HEADER_SIZE as u64);
+        let header = source.read(script.offset, header)?;
+        let keys = script.keys.filter(|_| script.encrypted);
+        if !scramble::runtime_reads(&header, script.size, keys) {
+            return Err(format!(
+                "the runtime can't read start.ax in the archive at {pos:#x}, so the program stops \
+                 before its script. Look at it with --archive=OFFSET"
+            )
+            .into());
+        }
+    }
     Ok((entries, warning))
 }
 
