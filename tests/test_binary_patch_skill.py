@@ -3,6 +3,7 @@
 The Python blocks of the text run as they are written, over small pieces of machine code. The other tests
 hold the behavior of unicorn that the text around the blocks relies on, with the pinned release.
 """
+import os
 import re
 import struct
 import textwrap
@@ -17,6 +18,7 @@ try:
 except ImportError:
     unicorn = None
 
+os.environ["WINEPREFIX"] = "/dev/null/no-wine-prefix"  # see test_no_wine.py
 SKILL = Path(__file__).resolve().parent.parent / "skills" / "binary-patch" / "SKILL.md"
 CAVE, DATA, TARGET = 0x401000, 0x402000, 0x405000
 STACK, RET, TEB = 0x20000000, 0x30000000, 0x7FFDE000
