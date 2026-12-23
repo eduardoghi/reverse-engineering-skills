@@ -276,6 +276,7 @@ Requirements for `installer-triage`:
 
 - `inno-unpack`, `nsis-script` and `hsp-unpack`, above
 - Python 3 with `pefile`, and `capstone` to read machine code when a finding calls for it
+- `objdump`, from `binutils`, and `7z`, from 7-Zip, to compare the program of an NSIS installer with the official one
 
 Requirements for `go-inspect` and `golang-reverse`:
 

@@ -46,8 +46,8 @@ root keys forced to a registry view, which NSIS 3.0 doesn't have. The ANSI fixtu
 Unicode texts and the UTF-16 file instructions.
 
 All of them come from the standard distribution, built without `NSIS_CONFIG_LOG`. The logging
-distribution numbers the opcodes from 63 on one higher, so `nsis-script` names them wrongly in its
-installers.
+distribution numbers the opcodes from 63 on one higher, which `nsis-script` tells from a text in the
+code of the installer.
 
 ## How they are built and trimmed
 
