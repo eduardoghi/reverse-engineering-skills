@@ -708,13 +708,23 @@ pub mod tests {
     }
 
     #[test]
-    fn class_names_in_braces_are_only_clsids_when_they_have_the_form() {
-        for (name, kind) in [
-            ("{0002DF01-0000-0000-C000-000000000046}", "CLSID"),
-            ("{0002DF01-0000-0000-C000-00000000004G}", "ProgID"),
-            ("Scripting.Dictionary", "ProgID"),
-        ] {
-            assert_eq!(class_kind(name), kind);
+    fn class_names_are_only_clsids_when_they_have_the_form() {
+        let clsid = "{0002DF01-0000-0000-C000-000000000046}";
+        assert_eq!(class_kind(clsid), "CLSID");
+        let mut others = vec![clsid[..37].to_owned(), format!("{clsid}0")];
+        others.extend((0..38).map(|at| format!("{}G{}", &clsid[..at], &clsid[at + 1..])));
+        for name in others {
+            assert_eq!(class_kind(&name), "ProgID", "{name}");
+        }
+    }
+
+    #[test]
+    fn the_types_that_the_runtime_gives_a_function_are_refused() {
+        // Without a library, any other type is of a module function.
+        for (kind, is_valid) in [(-7, false), (-6, false), (-4, false), (-2, true)] {
+            let function = words(&[kind << 16 | 0xffff, 0, 0, 0, 0, 0, 0]);
+            let problem = problem(0, &[(24, b"f\0"), (56, &function)]);
+            assert_eq!(problem.is_none(), is_valid, "{kind} {problem:?}");
         }
     }
 }

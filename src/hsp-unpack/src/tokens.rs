@@ -119,3 +119,21 @@ impl References {
         data
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ax::tests::script;
+
+    #[test]
+    fn a_double_that_runs_past_the_end_explains_nothing() {
+        let unexplained = |double: u16| {
+            let code = [DNUM, double].map(u16::to_le_bytes);
+            let file = script(0, &[(16, code.as_flattened()), (24, &[7; 12])]);
+            let script = Script::read(&file, None).unwrap();
+            References::read(&script).unwrap().unexplained(&script)
+        };
+        assert_eq!(unexplained(4), [7, 7, 7, 7, 0, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(unexplained(5), [7; 12]);
+    }
+}
