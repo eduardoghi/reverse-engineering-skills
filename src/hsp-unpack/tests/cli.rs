@@ -100,6 +100,19 @@ fn a_variable_after_the_last_one_is_marked() {
 }
 
 #[test]
+fn the_instructions_with_problems_are_counted() {
+    let file = folder("problems").join("a.ax");
+    for (count, subject) in [(1, "1 instruction has"), (2, "2 instructions have")] {
+        // A string past the end of DS in each.
+        let code = [2, 0x20, 9, 0].repeat(count);
+        fs::write(&file, script(&code, b"a\0", b"")).unwrap();
+        let err = run(&mut tool(&["disasm"], &file)).2;
+        let problems = "operand problems, marked with [problem: ...] in the listing";
+        assert_eq!(err, format!("hsp-unpack: warning, {subject} {problems}\n"));
+    }
+}
+
+#[test]
 fn only_a_jump_that_starts_a_statement_has_a_dynamic_target() {
     let file = folder("dynamic").join("a.ax");
     // `stop`, then `goto` and a number, with the flag of a statement and without it.
