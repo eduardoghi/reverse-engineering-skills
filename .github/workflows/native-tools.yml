@@ -1,0 +1,83 @@
+name: Native tools
+
+# The tools written in Rust, except bpl-xref. src/native/README.md says how one gets here.
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  select:
+    name: Select the tools
+    runs-on: ubuntu-latest
+    outputs:
+      jobs: ${{ steps.changed.outputs.jobs }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      # A pull request is checked out as its merge, so the first parent is what it changes. A push to main runs
+      # every tool.
+      - id: changed
+        run: python3 src/native/changed.py ${{ github.event_name == 'pull_request' && '--since HEAD^1' || '' }} >> "$GITHUB_OUTPUT"
+
+  tool:
+    name: ${{ matrix.tool }} (${{ matrix.os }})
+    needs: select
+    if: needs.select.outputs.jobs != '[]'
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.select.outputs.jobs) }}
+    env:
+      # On Windows the lints and the tests use the target of the executables, and not the one of the runner.
+      CARGO_BUILD_TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+          architecture: x64
+      - name: Install test dependencies
+        run: |
+          python -m pip install --only-binary=:all: -r requirements-test.txt
+      - name: Add the example to the source tree
+        if: matrix.tool == 'example-tool'
+        run: python tests/native_example.py --into .
+      - name: Install the pinned toolchain
+        working-directory: src/${{ matrix.tool }}
+        shell: python
+        run: |
+          import os
+          import subprocess
+          import tomllib
+          from pathlib import Path
+
+          channel = tomllib.loads(Path("rust-toolchain.toml").read_text(encoding="utf-8"))["toolchain"]["channel"]
+          subprocess.run(["rustup", "toolchain", "install", channel, "--profile", "minimal", "--component", "rustfmt",
+                          "--component", "clippy", "--target", os.environ["CARGO_BUILD_TARGET"]], check=True)
+      - name: Check the formatting
+        working-directory: src/${{ matrix.tool }}
+        run: cargo fmt --check
+      - name: Run Clippy
+        working-directory: src/${{ matrix.tool }}
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Run the Rust tests
+        working-directory: src/${{ matrix.tool }}
+        run: cargo test --locked
+      - name: Build from two directories and compare
+        run: python src/native/build.py ${{ matrix.tool }} --verify
+      - name: Check the third-party notices
+        run: python src/native/notices.py ${{ matrix.tool }} --check
+      - name: Run the Python tests against the executable
+        run: python src/native/suite.py ${{ matrix.tool }}
+      - name: Run the tests of the build and of the launchers
+        if: matrix.tool == 'example-tool'
+        run: python tests/native_example.py

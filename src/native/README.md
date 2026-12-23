@@ -1,0 +1,73 @@
+# Tools written in Rust
+
+This directory builds, tests and launches the tools whose source is a crate in `src/<tool>/`. A crate belongs here
+when its `Cargo.toml` has a `[package.metadata.native]` table. `bpl-xref` has its own scripts and is not one of them.
+
+| File | What it does |
+| --- | --- |
+| `build.py` | builds the executables into `bin/native/<os>-<arch>/` |
+| `suite.py` | runs the Python tests of a tool against its executable |
+| `notices.py` | writes the `THIRD-PARTY-NOTICES` of a tool |
+| `changed.py` | picks the tools that a pull request can affect, for `.github/workflows/native-tools.yml` |
+| `launch.sh`, `launch.cmd` | what the launchers in `bin/` share |
+| `common/` | the Rust code that every tool includes |
+| `gen_printable.py` | writes the table of printable characters in `common/` |
+
+## Building
+
+`rustup` is needed, and `mingw-w64` to build for Windows on Linux.
+
+```sh
+python3 src/native/build.py                                  # every tool, for this machine
+python3 src/native/build.py ue-locres --target windows-amd64
+python3 src/native/build.py ue-locres --verify               # as the CI does, from two directories
+```
+
+An executable is refused when it holds a path of the machine that built it, or asks for a DLL that is not part of
+Windows. The flags of `rustc` and the release profile in the environment and in the Cargo configuration are left out.
+On Linux the executable needs the glibc of the machine that built it, and `--max-glibc 2.28` refuses one that needs a
+newer version.
+
+A record of the source and of the bytes is written beside the executable. In a clone the launchers compare it with
+what is there and refuse an executable that was built from another version or put there by hand. A copy without
+`.git` skips this, since its files come from one commit.
+
+## Adding a tool
+
+The crate has its own `Cargo.lock`, a `rust-toolchain.toml` with an exact version and an empty `[workspace]` table.
+The directory has the name of the executable. The shared code is included with a path, because a dependency by path
+would put the directory of the build into the executable:
+
+```rust
+#[path = "../../native/common/mod.rs"]
+mod common;
+```
+
+```toml
+[package.metadata.native]
+tests = ["test_ue_data.LocresTest"]   # modules, classes or tests, from tests/
+systems = ["linux"]                   # when it doesn't run on every one of linux, windows and darwin
+inputs = ["bin/table.tsv"]            # files outside of the crate that it includes, from the root
+
+# Tests of the Python tool that the executable fails on purpose. A test that passes can't stay here.
+[package.metadata.native.differs]
+"test_ue_data.LocresTest.test_name" = "The reason."
+
+# Texts for THIRD-PARTY-NOTICES, from the directory of the crate. A crate that ships no license file needs one.
+[package.metadata.native.notices]
+"some-crate 1.0.0" = "notices/some-crate.txt"
+```
+
+Run `python3 src/native/notices.py <tool>`. A text file that the crate includes in the executable, as with
+`include_str!`, needs `eol=lf` in `.gitattributes`, or an executable built on Windows would hold it with CRLF.
+
+While `bin/<tool>` is the Python tool, nothing uses the executable but the tests. To switch, the Python code moves to
+`src/<tool>/reference/<tool>` and `bin/` gets the two launchers of `tests/fixtures/native/example/bin`, with the name of
+the tool and `eol=lf` for the shell script. They run the executable, and `<TOOL>_BACKEND=python` or `rust` picks one
+side. Nothing falls back to Python unless the launcher says `rust-or-python`, and then with a warning.
+
+## Tests
+
+`tests/test_native.py` is part of the usual suite and compiles nothing. `python3 tests/native_example.py` builds the
+small tool of `tests/fixtures/native` and tests the scripts and the launchers with it. The workflow runs both the
+example and every tool through the same steps, on Linux and on Windows.
