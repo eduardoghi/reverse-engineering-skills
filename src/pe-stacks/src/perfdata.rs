@@ -261,23 +261,21 @@ impl Recording {
                 }
                 Err(error) => return Err(failed(error)),
             };
-            let compressed = match kind {
-                RECORD_COMPRESSED => Some(body.as_slice()),
+            let chunk = match kind {
+                RECORD_COMPRESSED => body.as_slice(),
                 RECORD_COMPRESSED2 => {
                     let mut fields = Fields(&body);
-                    Some(
-                        fields
-                            .u64()
-                            .and_then(|size| fields.bytes(size))
-                            .ok_or(DAMAGED)?,
-                    )
+                    fields
+                        .u64()
+                        .and_then(|size| fields.bytes(size))
+                        .ok_or(DAMAGED)?
                 }
-                _ => None,
+                _ => {
+                    records.take(kind, &body)?;
+                    continue;
+                }
             };
-            match compressed {
-                Some(chunk) => zstd.feed(chunk, &mut |out| records.take_whole(out))?,
-                None => records.take(kind, &body)?,
-            }
+            zstd.feed(chunk, &mut |out| records.take_whole(out))?;
         }
         whole &= zstd.finish(&mut |out| records.take_whole(out))?;
         if !whole && self.format == Format::Finished {
