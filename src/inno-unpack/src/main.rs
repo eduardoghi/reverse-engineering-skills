@@ -70,16 +70,13 @@ enum Action {
 
 #[derive(Default)]
 struct Options {
+    file: OsString,
     password: Option<OsString>,
 }
 
 enum Request {
     Print(String),
-    Run {
-        action: Action,
-        options: Options,
-        file: OsString,
-    },
+    Run(Action, Options),
 }
 
 /// Reads the command line from left to right, so the first error or request for a text decides.
@@ -118,24 +115,17 @@ fn parse(mut args: lexopt::Parser) -> std::result::Result<Request, String> {
         return Err(format!("{name} takes {}", needed.join(" and ")));
     }
     let mut files = files.into_iter();
-    Ok(Request::Run {
-        action: *action,
-        options,
-        file: files.next().unwrap_or_default(),
-    })
+    options.file = files.next().unwrap_or_default();
+    Ok(Request::Run(*action, options))
 }
 
 /// Runs the command and returns the exit code.
 fn run(request: &Request, out: &mut Output) -> Result<u8> {
-    let (action, options, file) = match request {
+    let (action, options) = match request {
         Request::Print(text) => return out.text(text).map(|()| 0),
-        Request::Run {
-            action,
-            options,
-            file,
-        } => (action, options, file),
+        Request::Run(action, options) => (action, options),
     };
-    let setup = Setup::open(file, options.password.as_deref())?;
+    let setup = Setup::open(&options.file, options.password.as_deref())?;
     match action {
         Action::Info => report::info(&setup, out)?,
         Action::List => report::list(&setup, out)?,
@@ -159,7 +149,7 @@ fn main() -> ExitCode {
         }
         Err(Error::Output(error)) => return output_failed(TOOL, &error, FAILURE),
         Err(Error::Installer(reason)) => match &request {
-            Request::Run { file, .. } => format!("{}: {reason}", escape_os(file)),
+            Request::Run(_, options) => format!("{}: {reason}", escape_os(&options.file)),
             Request::Print(_) => reason,
         },
     };
