@@ -507,6 +507,18 @@ fn a_program_that_windows_may_read_in_another_way_is_refused() {
         assert_eq!(code, Some(2));
         assert!(message.ends_with(problem), "{message}");
     }
+    // Without resource 11111. A table with a wrong checksum isn't taken for the one of a modified build.
+    let mut data = good;
+    data[0x428..0x42C].copy_from_slice(&11112_u32.to_le_bytes());
+    for problem in [
+        "and Windows wouldn't use the one at 0x500",
+        "this isn't an Inno Setup 5.1.5 or newer installer",
+    ] {
+        let (code, _, message) = read(&folder, "list", &data);
+        assert_eq!(code, Some(2));
+        assert!(message.ends_with(problem), "{message}");
+        data[0x53C] ^= 1;
+    }
 }
 
 #[cfg(unix)]

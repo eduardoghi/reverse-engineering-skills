@@ -606,6 +606,23 @@ mod tests {
     }
 
     #[test]
+    fn an_operator_without_a_name_has_its_number() {
+        let code = [SCRIPT_ID, &[0; 24]].concat();
+        let script = Script::parse(&code, None).unwrap();
+        for (raw, text) in [
+            (&[1, 9][..], "G0 xor= G0"),
+            (&[1, 10], "G0 op_10= G0"),
+            (&[12, 7], "G0 := G0 is G0"),
+            (&[12, 8], "G0 := G0 op_8 G0"),
+        ] {
+            // Every operand is the first global variable.
+            let raw = [raw, &[0; 15]].concat();
+            let read = script.instruction(&mut Cursor::new(&raw, 0), &mut Vec::new());
+            assert_eq!(read.unwrap(), text);
+        }
+    }
+
+    #[test]
     fn constants_match_python() {
         assert_eq!(currency(-5), "-0.0005");
         assert_eq!(currency(123_400), "12.3400");
