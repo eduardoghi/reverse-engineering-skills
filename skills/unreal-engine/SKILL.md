@@ -113,6 +113,9 @@ switch (cmd)
    ue-locres Content/Localization/Game/en/Game.locres "old door"   # entries whose key or text match
    ```
 
+   It fails on a file with no magic number that has bytes left over, which is what a file of another kind
+   looks like, and reports bytes after the end of the others.
+
    CUE4Parse's own culture lookup can fail on a game's custom localization folders, which is why the
    file is read directly. The key can carry the internal code of what it labels (a mission title key
    holding the mission's code), which leads to its data asset, and a mission data asset names the map
@@ -140,6 +143,11 @@ switch (cmd)
    `--hide` takes a regular expression for bookkeeping that repeats everywhere, such as the arrays
    behind a project's own DoOnce macros. Check what a pattern hides before trusting the output,
    because a broad one can drop the call you are looking for.
+
+   A warning that CUE4Parse didn't read some functions to the end means that `EGAME` is probably wrong or
+   that the game changed the bytecode. It says so only in its own log, and the functions it did read can
+   be wrong too, so export again before concluding anything. The point where a function stops is marked
+   in `list` and `follow`, and `events` ends with a line that says when events can be missing.
 
 5. **Connect events to actors in the JSON.** Events bound to a placed actor are named
    `BndEvt__<Actor>_K2Node_..._<Delegate>`, with the actor name from when the event was created. If
@@ -179,12 +187,13 @@ until `None`. Games may wrap them in their own header and compress them in Unrea
 block) with zlib or Oodle. `ue-save` reads both:
 
 ```sh
-ue-save props slot1.sav --oodle oodle-data-shared.dll              # header and top-level properties
-ue-save props slot1.sav --oodle oodle-data-shared.dll --depth 2    # fields of structs and struct arrays
-ue-save unpack slot1.sav slot1.gvas --oodle oodle-data-shared.dll  # the plain GVAS, for a hex editor
+ue-save props slot1.sav --oodle "$OODLE"              # header and top-level properties
+ue-save props slot1.sav --oodle "$OODLE" --depth 2    # fields of structs and struct arrays
+ue-save unpack slot1.sav slot1.gvas --oodle "$OODLE"  # the plain GVAS, for a hex editor
 ```
 
-Use the Oodle library the exporter downloaded. `ue-save` reads the custom version block from save
+`OODLE` is the path of the library the exporter downloaded. Don't use one that came with the save, since
+its code runs. `ue-save` reads the custom version block from save
 version 2 on, as the format says, but one game built on UE 4.11 had no block in its header. A class
 name where the block should be is read as no block, and the header line then says `no custom version
 block`. The tag before the items of struct arrays is found from the bytes, because the same game
@@ -193,6 +202,9 @@ property list Unreal writes a 32-bit flag that says whether a 16-byte GUID of th
 and `props` prints the GUID when there is one. A GUID is printed as Unreal prints it, its four 32-bit
 words as 32 hex digits, so it matches the one an asset exported by CUE4Parse shows, without the dashes. Games can append their own data after that, and
 `props` says how many bytes follow.
+`(N bytes after the fields aren't read)` marks a struct whose declared items end before its bytes do,
+so the listing of it may be missing fields. A compressed save cut in the middle of a chunk is an error.
+One cut right between two chunks looks complete, since the format doesn't store the total.
 Property tags of UE 5.4 and newer use a different layout and are refused.
 
 Work on copies. Before putting a save from elsewhere in the game's folder, back up the folder and
