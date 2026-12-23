@@ -8,14 +8,18 @@ A save written by Unreal's SaveGame system starts with GVAS. Games may put
 it inside their own header and compress it in Unreal's chunk format, a
 64-bit tag 0x9E2A83C1 followed by the block size, the compressed and
 uncompressed totals, the size of each block and the blocks. Blocks are
-zlib or Oodle. Oodle needs the library given with --oodle, such as the
-oodle-data-shared.dll that CUE4Parse downloads. Each zlib block has to be
-a complete stream of the size its table gives, the table has to add up to
-the totals, and the whole save can't expand past 1 GiB.
+zlib or Oodle. Oodle needs the path of the library given with --oodle,
+such as the oodle-data-shared.dll that CUE4Parse downloads. Each zlib block
+has to be a complete stream of the size its table gives, the table has to
+add up to the totals, and the whole save can't expand past 1 GiB. A file
+that ends in the middle of a chunk is an error, but one cut right between
+two chunks looks complete to unpack, since the format doesn't store the
+total.
 """
 import argparse
 import ctypes
 import datetime
+import os
 import struct
 import sys
 import zlib
@@ -41,6 +45,10 @@ NATIVE_STRUCTS = {"Guid": {16: "guid"}, "DateTime": {8: "datetime"}, "Timespan":
                   "Vector2D": {8: "<2f", 16: "<2d"}, "Vector4": {16: "<4f", 32: "<4d"},
                   "Quat": {16: "<4f", 32: "<4d"}, "LinearColor": {16: "<4f"}, "Color": {4: "color"},
                   "IntPoint": {8: "<2i"}, "IntVector": {12: "<3i"}}
+# Unreal writes these structs as a path and a sub path, with no tags. An empty one is the name None, two
+# names from UE 5.1, and an empty string: the first None ends the list and the rest holds nothing.
+SOFT_PATHS = {"SoftObjectPath", "SoftClassPath", "StringAssetReference", "StringClassReference"}
+EMPTY_SOFT_PATH_RESTS = (bytes(4), b"\x05\0\0\0None\0" + bytes(4))
 NUMBERS = {"IntProperty": "<i", "UInt32Property": "<I", "Int64Property": "<q", "UInt64Property": "<Q",
            "Int16Property": "<h", "UInt16Property": "<H", "Int8Property": "<b", "FloatProperty": "<f",
            "DoubleProperty": "<d"}
@@ -79,6 +87,21 @@ class Reader:
         if raw[-2:] != b"\0\0":
             raise Malformed(f"string at {self.pos + 2 * n - 4} has no terminator")
         return raw[:-2].decode("utf-16-le", "replace")
+
+
+def load_oodle(path):
+    try:
+        lib = ctypes.CDLL(path)
+    except OSError:
+        # The loader looks for a name without a folder in the system folders only. A library in the current one can
+        # have come with the save, so it has to be asked for.
+        if os.path.dirname(path) or not os.path.isfile(path):
+            raise
+        raise OSError(f"{path} isn't in the system folders. The one in the current folder may have come with the save, "
+                      f"and loading it runs its code. If you trust it, write {os.path.join(os.curdir, path)}") from None
+    if not hasattr(lib, "OodleLZ_Decompress"):
+        raise Malformed(f"{path} isn't an Oodle library, it has no OodleLZ_Decompress")
+    return lib
 
 
 def oodle_decompress(lib, chunk, size):
@@ -130,8 +153,14 @@ def gvas_bytes(data, oodle_path):
                 if oodle_path is None:
                     raise Malformed("the blocks are compressed with Oodle, pass --oodle with the library")
                 if lib is None:
-                    lib = ctypes.CDLL(oodle_path)
+                    lib = load_oodle(oodle_path)
                 out += oodle_decompress(lib, chunk, u)
+    rest = data[r.pos:r.pos + len(CHUNK_TAG)]
+    if rest and CHUNK_TAG.startswith(rest):
+        raise Malformed(f"the chunk at {r.pos} is cut short")
+    if rest:
+        print(f"ue-save: {len(data) - r.pos} bytes after the last compressed chunk aren't read, from offset {r.pos}",
+              file=sys.stderr)
     if out[:4] != b"GVAS":
         raise Malformed("the decompressed data doesn't start with GVAS")
     return out
@@ -351,6 +380,11 @@ def describe(r, h, name, kind, size, extra, depth, indent, out):
                         break
                     out.append(f"{pad}  [{i}]")
                     list_props(cr, h, depth - 1, indent + 2, out)
+            left = cr.end - cr.pos
+            # Only the two short rests of an empty soft path are copied to be compared.
+            if left and not (left <= 13 and struct_name in SOFT_PATHS
+                             and cr.data[cr.pos:cr.end] in EMPTY_SOFT_PATH_RESTS):
+                out.append(f"{pad}  ({left} bytes after the fields aren't read)")
         except Malformed as e:
             out.append(f"{pad}  (not a tagged property list: {e})")
     r.pos = end
@@ -438,10 +472,44 @@ def main():
         data = gvas_bytes(open(args.file, "rb").read(), args.oodle)
         args.func(data, args)
     except OSError as e:
+        if reader_stopped(e):
+            raise
         sys.exit(f"ue-save: {e}")
     except Malformed as e:
         sys.exit(f"ue-save: {args.file}: {e}")
+    except RecursionError:
+        sys.exit(f"ue-save: {args.file}: the structs are nested too deep, pass a smaller --depth")
+
+
+def reader_stopped(error):
+    """Whether the reader of the output, such as head, stopped early. Windows can report it as EINVAL, without the
+    file name that a failed open has."""
+    return isinstance(error, BrokenPipeError) or (
+        sys.platform == "win32" and isinstance(error, OSError) and error.errno == 22 and error.filename is None)
 
 
 if __name__ == "__main__":
-    main()
+    # The output is UTF-8 on every system, since a pipe on Windows would take the ANSI code page. The encoding and
+    # the error handler that PYTHONIOENCODING asks for are kept. A character that the encoding lacks prints as its
+    # escape unless a handler was asked for, and always in stderr, as in Python, so that no message is lost.
+    encoding, _, handler = os.environ.get("PYTHONIOENCODING", "").partition(":")
+    for name, errors in (("stdout", handler), ("stderr", "")):
+        if getattr(sys, name) is None:  # the caller closed it
+            setattr(sys, name, open(os.devnull, "w"))
+        getattr(sys, name).reconfigure(encoding=encoding or "utf-8", errors=errors or "backslashreplace")
+    try:
+        try:
+            status = main()
+        except SystemExit as stop:
+            status = stop.code
+        print(end="", flush=True)
+    except OSError as error:
+        if not reader_stopped(error):
+            raise
+        status = 141  # what a shell reports for a program that SIGPIPE ends
+        for stream in (sys.stdout, sys.stderr):
+            try:
+                stream.flush()
+            except OSError:
+                os.dup2(os.open(os.devnull, os.O_WRONLY), stream.fileno())
+    sys.exit(status)

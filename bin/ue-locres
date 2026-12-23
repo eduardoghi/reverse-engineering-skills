@@ -14,12 +14,16 @@ key, the number of entries and a reference count for each text. The table has
 to start after the entries and every text has to end with its terminator. A
 number of entries that doesn't match the entries, which Unreal only uses to
 reserve memory, and an index past the table are reported and don't stop it.
+Bytes after the end are reported too, and make a file with no magic number
+unreadable, since nothing else says that it is a .locres.
 """
 import argparse
+import os
 import struct
 import sys
 
 MAGIC = struct.pack("<4I", 0x7574140E, 0xFC034A67, 0x9D90154A, 0x1B7F37C3)
+NAMED = 20  # entries past the text table that get a line of their own
 LATEST = 3
 
 
@@ -101,6 +105,12 @@ def read_locres(data):
                 if version >= 2:
                     t.unpack("<i")  # reference count
         entries = [(ns, key, table[i] if 0 <= i < len(table) else None) for ns, key, i in entries]
+    # Without a magic number a block of zeros would read as an empty file.
+    left = len(data) - (t.pos if version >= 1 and offset != -1 else r.pos)
+    if left and data[:16] != MAGIC:
+        raise ValueError(f"{left} bytes are left after the entries of a file with no magic number")
+    if left:
+        warnings.append(f"{left} bytes after the end of the data are ignored")
     return version, entries, warnings
 
 
@@ -126,14 +136,50 @@ def main():
     for warning in warnings:
         print(f"ue-locres: {args.file}: {warning}", file=sys.stderr)
     wanted = [t.lower() for t in args.texts]
+    astray = 0
     for namespace, key, text in entries:
         if text is None:
             text = ""
-            print(f"ue-locres: {escape(key)} points past the text table", file=sys.stderr)
+            astray += 1
+            if astray <= NAMED:
+                print(f"ue-locres: {escape(key)} points past the text table", file=sys.stderr)
         if wanted and not any(w in key.lower() or w in text.lower() for w in wanted):
             continue
         print(f"{escape(namespace)}\t{escape(key)}\t{escape(text)}")
+    if astray > NAMED:
+        print(f"ue-locres: {args.file}: {astray} entries point past the text table, and only the first {NAMED} are named",
+              file=sys.stderr)
+
+
+def reader_stopped(error):
+    """Whether the reader of the output, such as head, stopped early. Windows can report it as EINVAL, without the
+    file name that a failed open has."""
+    return isinstance(error, BrokenPipeError) or (
+        sys.platform == "win32" and isinstance(error, OSError) and error.errno == 22 and error.filename is None)
 
 
 if __name__ == "__main__":
-    main()
+    # The output is UTF-8 on every system, since a pipe on Windows would take the ANSI code page. The encoding and
+    # the error handler that PYTHONIOENCODING asks for are kept. A character that the encoding lacks prints as its
+    # escape unless a handler was asked for, and always in stderr, as in Python, so that no message is lost.
+    encoding, _, handler = os.environ.get("PYTHONIOENCODING", "").partition(":")
+    for name, errors in (("stdout", handler), ("stderr", "")):
+        if getattr(sys, name) is None:  # the caller closed it
+            setattr(sys, name, open(os.devnull, "w"))
+        getattr(sys, name).reconfigure(encoding=encoding or "utf-8", errors=errors or "backslashreplace")
+    try:
+        try:
+            status = main()
+        except SystemExit as stop:
+            status = stop.code
+        print(end="", flush=True)
+    except OSError as error:
+        if not reader_stopped(error):
+            raise
+        status = 141  # what a shell reports for a program that SIGPIPE ends
+        for stream in (sys.stdout, sys.stderr):
+            try:
+                stream.flush()
+            except OSError:
+                os.dup2(os.open(os.devnull, os.O_WRONLY), stream.fileno())
+    sys.exit(status)

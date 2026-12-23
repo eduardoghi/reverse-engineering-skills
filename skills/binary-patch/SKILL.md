@@ -237,12 +237,13 @@ mu.reg_write(UC_X86_REG_EBX, 0x11111111)   # and esi, edi, ebp
 mu.mem_write(STACK - 4, struct.pack('<I', RET))
 mu.reg_write(UC_X86_REG_ESP, STACK - 4)
 mu.emu_start(CAVE, RET, count=500)
+assert mu.reg_read(UC_X86_REG_EIP) == RET  # a run that count stops raises no error
 assert mu.reg_read(UC_X86_REG_ESP) == STACK
 assert mu.reg_read(UC_X86_REG_EBX) == 0x11111111
 ```
 
-- Loops need a high `count` in `emu_start`. A 400 iteration copy loop stops short with the default
-  of a few thousand instructions, and the test then fails on the stack check for the wrong reason.
+- A `count` that is too low cuts a loop short, and passing it makes unicorn run a hook on every instruction. For code
+  with loops leave it out and pass `timeout`, in microseconds, to stop an endless one. Neither stop raises an error.
 - When the cave replays a prologue, the stack after it differs from the entry by the size of the pushes
   and of `add esp, N`, and `ebp` has changed. Assert those exact values instead of the entry values.
 - To catch leaks, give the hooked allocator and string routines a model with reference counts and
@@ -251,10 +252,15 @@ assert mu.reg_read(UC_X86_REG_EBX) == 0x11111111
 - A fake callee that leaves `ecx` and `edx` alone hides a whole class of bug. A value kept in `edx` across a call
   passes the test and reaches the real callee as garbage. The same goes for a fake that stands in for a virtual
   method: map a small fake VMT with the real slot offsets, so a direct call to the wrong version fails the test.
-- Code with `fs:[eax]` exception frames needs a segment. Some unicorn builds reject writes to
-  `UC_X86_REG_FS_BASE` with `UC_ERR_ARG`, and a hand-built GDT can break the stack as well. It is simpler to hook
-  each `fs:` instruction and emulate it against a mapped page (`push fs:[eax]`, `mov fs:[eax], esp`,
-  `mov fs:[eax], edx`), then advance `eip` past it.
+- Code with `fs:[eax]` exception frames needs the segment. In 32-bit mode unicorn ignores or rejects a write to
+  `UC_X86_REG_FS_BASE`, but it takes the base from the MSR, with no GDT:
+
+  ```python
+  mu.mem_map(TEB, 0x1000)
+  mu.mem_write(TEB, struct.pack('<I', 0xFFFFFFFF))     # fs:[0] is the top frame, here the end of the chain
+  mu.msr_write(0xC0000100, TEB)                        # the base of fs
+  ```
+
 - To test the path where a callee raises, have its fake read the top frame from that page, unlink it, set `esp` to
   the frame and `ebp` from its saved slot, and jump to its handler. Assert that the cleanup runs exactly once and
   the frame chain is back where it started.
@@ -264,6 +270,13 @@ assert mu.reg_read(UC_X86_REG_EBX) == 0x11111111
   passes the patched code proves much less. Then run the same sequence on the patched bytes, in the
   order the program uses, such as several messages in a row against the same object. A bug that depends
   on state left by the previous call does not show up in a single call.
+- Unicorn keeps the translation of code that ran. After writing the patched bytes over it in the same `mu`, call
+  `mu.ctl_remove_cache(start, end)`, or the next run can still execute the original code. A hook added after the
+  code ran, or a `count` when the last run had none, may do nothing in what is already translated until
+  `mu.ctl_flush_tb()`.
+- The x87 control word starts at 0, and the first `fldcw` of a saved copy of it rounds every result to single
+  precision. Write the one the program runs with to `UC_X86_REG_FPCW` before the run, `0x27F` in most programs and
+  `0x1332` in Delphi ones.
 
 Cover every case the code branches on, such as the empty state, each side of every comparison, the
 exact boundary values and counter wraparound. Hooks only need to map the page of the target, since
