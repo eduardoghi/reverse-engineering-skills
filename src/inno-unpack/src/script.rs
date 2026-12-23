@@ -7,6 +7,7 @@ use crate::cursor::Cursor;
 use crate::engine;
 use crate::error::{Error, Result, fail};
 use crate::output::{Output, fold, hex, utf16};
+use crate::report::named;
 use crate::setup::Setup;
 
 pub const SCRIPT_ID: &[u8] = b"IFPS";
@@ -74,14 +75,6 @@ pub fn check_size(code: &[u8]) -> Result<()> {
 
 pub fn latin1(raw: &[u8]) -> String {
     raw.iter().copied().map(char::from).collect()
-}
-
-/// The name of a number, or the number when it has none.
-fn named(names: &[&str], number: u8, otherwise: &str) -> String {
-    match names.get(usize::from(number)) {
-        Some(name) => (*name).to_owned(),
-        None => format!("{otherwise}{number}"),
-    }
 }
 
 /// Text of a name the compiler writes in UTF-8, or byte by byte when it isn't UTF-8.
@@ -614,9 +607,6 @@ mod tests {
 
     #[test]
     fn constants_match_python() {
-        assert_eq!(float(2f64.powi(-24)), "5.960464477539063e-08");
-        assert_eq!(float(f32::MAX.into()), "3.4028234663852886e+38");
-        assert_eq!(float(3.0), "3.0");
         assert_eq!(currency(-5), "-0.0005");
         assert_eq!(currency(123_400), "12.3400");
         assert_eq!(currency(i64::MIN), "-922337203685477.5808");

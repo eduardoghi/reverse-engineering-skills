@@ -171,10 +171,7 @@ fn chunks<'a>(setup: &Setup, jobs: &'a [Job]) -> Result<Vec<Chunk<'a>>> {
     // Where the data of the chunks so far ends, and how much of it is read again.
     let (mut end, mut repeated) = (0, 0u64);
     for jobs in jobs.chunk_by(|a, b| start(a) == start(b)) {
-        let Some(Job {
-            location: first, ..
-        }) = jobs.first()
-        else {
+        let Some(first) = jobs.first().map(|job| &job.location) else {
             continue;
         };
         let stored = |file: &Location| {
@@ -269,47 +266,40 @@ impl<'a> Publisher<'a> {
     }
 
     fn publish(&mut self, job: &Job, outcome: &Outcome) -> Result<()> {
-        let staged = self.staging.join(job.order.to_string());
-        match outcome {
-            Outcome::Complete { matches: true } => {
-                let targets: Vec<_> = job.targets.iter().map(|target| &target.path).collect();
-                self.place(&staged, &targets)
+        let root = self.root;
+        let report = |what, target: &Target| {
+            complain(
+                TOOL,
+                &format!("{what}\t{}", shown(&root.join(&target.path))),
+            );
+        };
+        let Outcome::Complete { matches } = *outcome else {
+            self.skipped += 1;
+            if let Some(target) = job.targets.first() {
+                report("encrypted, skipped", target);
             }
-            Outcome::Complete { matches: false } => {
-                self.failed += 1;
-                let (kept, removed): (Vec<_>, Vec<_>) =
-                    job.targets.iter().partition(|target| target.unchecked);
-                let kept: Vec<_> = kept.iter().map(|target| &target.path).collect();
-                self.place(&staged, &kept)?;
-                self.kept += kept.len();
-                for path in kept {
-                    let path = shown(&self.root.join(path));
-                    complain(
-                        TOOL,
-                        &format!("hash mismatch, kept because Setup doesn't check it\t{path}"),
-                    );
-                }
-                if let Some(target) = removed.first() {
-                    let path = shown(&self.root.join(&target.path));
-                    complain(TOOL, &format!("hash mismatch, removed\t{path}"));
-                }
-                Ok(())
+            return Ok(());
+        };
+        let (kept, removed): (Vec<_>, Vec<_>) = job
+            .targets
+            .iter()
+            .partition(|target| matches || target.unchecked);
+        self.place(&self.staging.join(job.order.to_string()), &kept)?;
+        if !matches {
+            self.failed += 1;
+            self.kept += kept.len();
+            for target in kept {
+                report("hash mismatch, kept because Setup doesn't check it", target);
             }
-            Outcome::Locked => {
-                self.skipped += 1;
-                let target = job.targets.first();
-                let path = target.map(|target| shown(&self.root.join(&target.path)));
-                complain(
-                    TOOL,
-                    &format!("encrypted, skipped\t{}", path.unwrap_or_default()),
-                );
-                Ok(())
+            if let Some(target) = removed.first() {
+                report("hash mismatch, removed", target);
             }
         }
+        Ok(())
     }
 
     /// Publishes a file under each of its names, or removes it when it has none.
-    fn place(&mut self, staged: &Path, targets: &[&Arc<Path>]) -> Result<()> {
+    fn place(&mut self, staged: &Path, targets: &[&Target]) -> Result<()> {
         let Some((last, others)) = targets.split_last() else {
             return fs::remove_file(staged).map_err(at(staged));
         };
@@ -317,10 +307,10 @@ impl<'a> Publisher<'a> {
         let copy = self.staging.join("copy");
         for target in others {
             stop_when_interrupted()?;
-            fs::copy(staged, &copy).map_err(at(&self.root.join(target)))?;
-            self.rename(&copy, target)?;
+            fs::copy(staged, &copy).map_err(at(&self.root.join(&target.path)))?;
+            self.rename(&copy, &target.path)?;
         }
-        self.rename(staged, last)
+        self.rename(staged, &last.path)
     }
 
     /// Replaces what is at the target without following it.
@@ -468,11 +458,7 @@ impl Reader<'_> {
         self.pool.check(job.order)?;
         if self.decoder.is_none() {
             let setup = self.pool.setup;
-            let cipher = if job.location.encrypted {
-                setup.chunk_cipher(job.location.first_slice, job.location.start_offset)
-            } else {
-                None
-            };
+            let cipher = setup.chunk_cipher(&job.location);
             let opened = Opened::new(&setup.source, &self.chunk.place, cipher)?;
             let gate = &self.pool.gate;
             let pass = gate.enter(opened.memory(), || self.pool.check(job.order))?;
@@ -604,15 +590,9 @@ pub fn extract(
     });
     let cleaned = fs::remove_dir_all(&staging).map_err(at(&staging));
     done.and(cleaned)?;
-    let Publisher {
-        written,
-        skipped,
-        failed,
-        kept,
-        ..
-    } = publisher;
-    let (written, root) = (written.len(), shown(&root.path));
-    let kept = match kept {
+    let (written, root) = (publisher.written.len(), shown(&root.path));
+    let (skipped, failed) = (publisher.skipped, publisher.failed);
+    let kept = match publisher.kept {
         0 => String::new(),
         kept => format!(", {kept} kept with a wrong hash"),
     };

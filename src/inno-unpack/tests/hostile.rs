@@ -20,6 +20,7 @@ struct File {
     repeated: bool,
     /// Whether Setup installs it with a wrong hash.
     unchecked: bool,
+    encrypted: bool,
 }
 
 fn file(name: &str, chunk: u32, size: u64) -> File {
@@ -31,6 +32,7 @@ fn file(name: &str, chunk: u32, size: u64) -> File {
         chunk_size: size,
         repeated: false,
         unchecked: false,
+        encrypted: false,
     }
 }
 
@@ -58,6 +60,9 @@ fn setup(files: &[File]) -> Vec<u8> {
     // The counts of the files and of their locations.
     fixed[7 * 4..8 * 4].copy_from_slice(&count);
     fixed[8 * 4..9 * 4].copy_from_slice(&count);
+    // The password is "a", with a salt and a nonce of zeros and one iteration.
+    fixed[94..98].copy_from_slice(b"\x60\x66\x5A\x52");
+    fixed[114] = 1;
     let mut data = vec![0; 4 * (33 + 4)];
     data.extend(fixed);
     let mut locations = Vec::new();
@@ -81,6 +86,7 @@ fn setup(files: &[File]) -> Vec<u8> {
             locations.extend(number.to_le_bytes());
         }
         locations.resize(start + 87, 0);
+        locations[start + 84] = u8::from(file.encrypted) << 6;
     }
     data.extend([0; 8]); // no wizard images
     stored(&data, &locations)
@@ -215,6 +221,44 @@ fn chunks_that_overlap_are_read() {
     let written = |name| fs::read(folder.0.join("out").join(name)).unwrap();
     assert_eq!(written("a"), b"\x07\x07\x07\x07zlb\x1a");
     assert_eq!(written("b"), [9; 4]);
+}
+
+#[test]
+fn a_file_without_encryption_is_read_with_and_without_the_password() {
+    let folder = Folder::new("plain");
+    let files = [file("a", 0, 4), file("b", 8, 4)].map(|file| File {
+        encrypted: file.name == "a",
+        unchecked: true,
+        ..file
+    });
+    let data = installer(&files, b"zlb\x1a\xab\x53\xba\xf8zlb\x1a\x09\x09\x09\x09");
+    let written = |name| fs::read(folder.0.join("out").join(name)).ok();
+    assert_eq!(read(&folder, "extract", &data).0, Some(1));
+    assert_eq!([written("a"), written("b")], [None, Some(vec![9; 4])]);
+    let [path, out] = ["setup.exe", "out"].map(|name| folder.0.join(name));
+    let [command, option, password] = ["extract", "--password", "a"].map(OsStr::new);
+    let output = run(&[command, path.as_ref(), out.as_ref(), option, password]);
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(
+        [written("a"), written("b")],
+        [7, 9].map(|byte| Some(vec![byte; 4]))
+    );
+}
+
+#[test]
+fn a_chunk_shorter_than_its_file_is_an_error() {
+    let folder = Folder::new("short");
+    let short = File {
+        chunk_size: 7,
+        ..file("a", 0, 8)
+    };
+    let data = installer(&[short], b"zlb\x1a\x07\x07\x07\x07\x07\x07\x07\x07");
+    let (code, _, message) = read(&folder, "extract", &data);
+    assert_eq!(code, Some(2));
+    assert_eq!(
+        message,
+        "inno-unpack: FILE: a chunk ends before the files it holds"
+    );
 }
 
 #[test]
