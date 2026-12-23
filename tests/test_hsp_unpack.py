@@ -842,6 +842,14 @@ class Extraction(ToolCase):
             with self.subTest(name=name):
                 self.assert_names([name.encode(encoding)], encoding, f"Using {encoding}. Use --name-encoding to override")
 
+    def test_name_cut_in_the_middle_of_a_character_is_still_japanese(self):
+        cut = "a日本語のファイル.txt".encode("cp932")[:16]
+        self.assert_names([cut], "cp932", "Using cp932. Use --name-encoding to override")
+        self.assert_names([cut, "設定.txt".encode("cp932")], "cp932", "")
+        # Only the last of the 16 bytes can be half of a character.
+        self.assert_names([cut[1:]], "cp1252", "")
+        self.assert_names(["um_nome_que_é_é".encode("cp1252") + b"\xe9"], "cp1252", "Using cp1252")
+
     def test_encoding_asked_for_the_names_is_used_without_a_warning(self):
         for encoding in ("cp932", "cp1252"):
             with self.subTest(encoding=encoding):

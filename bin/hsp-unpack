@@ -54,6 +54,7 @@ ARCHIVE_ID = b"DPMX"
 SCRIPT_ID = b"HSP3"
 START_SCRIPT = b"start.ax\0"
 ENTRY_SIZE = 32
+NAME_SIZE = 16
 HEADER_SIZE, PLUGIN_HEADER_SIZE, EXTENDED_HEADER_SIZE = 80, 96, 112
 TOTAL_SIZE = 12
 LIBDAT = struct.Struct("<iiii")
@@ -225,16 +226,27 @@ def leads_to_script(data, pos, entry):
     return stored == SCRIPT_ID or any(script_tables(stored))
 
 
+def without_cut_character(name):
+    """The name without the first byte of a CP932 character whose second one the table had no room for."""
+    try:
+        name.decode("cp932")
+    except UnicodeDecodeError as error:
+        if error.start == NAME_SIZE - 1:
+            return name[:-1]
+    return name
+
+
 def choose_name_encoding(names):
     """Choose one encoding for all the names, since one machine packed them, and describe any uncertainty."""
-    # No character of either encoding goes past a line break.
-    joined = b"\n".join(name for name in names if not name.isascii())
-    if not joined:
+    names = [name for name in names if not name.isascii()]
+    if not names:
         return "cp932", None
+    # No character of either encoding goes past a line break.
+    joined = b"\n".join(names)
     valid = []
-    for encoding in ("cp932", "cp1252"):
+    for encoding, stored in (("cp932", b"\n".join(map(without_cut_character, names))), ("cp1252", joined)):
         try:
-            text = joined.decode(encoding)
+            text = stored.decode(encoding)
         except UnicodeDecodeError:
             continue
         if encoding != "cp932" or not NOT_CP932.search(text):
@@ -289,7 +301,7 @@ def read_archive(data, chosen=None, name_encoding="auto"):
     # What follows the header, the table and the long names counts for the key, wherever the header says that the data is.
     data_size = len(data) - pos - 16 - names - count * ENTRY_SIZE
     table = [data[at:at + ENTRY_SIZE] for at in range(pos + 16, pos + 16 + count * ENTRY_SIZE, ENTRY_SIZE)]
-    stored = [raw[:16].split(b"\0")[0] for raw in table]
+    stored = [raw[:NAME_SIZE].split(b"\0")[0] for raw in table]
     warning = None
     if name_encoding == "auto":
         name_encoding, warning = choose_name_encoding(stored)
