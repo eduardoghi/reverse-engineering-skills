@@ -374,6 +374,59 @@ class SuiteTests(TreeTests):
         self.assertIn("no record of the source", self.suite("test_a_executable", explicit=False)[1])
 
 
+class NoticeTests(TreeTests):
+    def render(self, *crates, settings=""):
+        """The notices of a tool with these crates, each a name, a license and the texts of its files."""
+        self.manifest(f"[package.metadata.native.notices]\n{settings}")
+        notices, packages = load("notices"), []
+        for name, license, files in crates:
+            for path, text in files.items():
+                write(self.root / "registry" / name / path, text)
+            packages.append({"name": name, "version": "1.0.0", "license": license,
+                             "manifest_path": str(self.root / "registry" / name / "Cargo.toml")})
+        return notices.render(self.tool(), packages)
+
+    def test_every_legal_file_is_copied(self):
+        files = {"license": "one\n", "COPYRIGHT.txt": "two  \r\n", "src/vendor/NOTICE.md": "three\n", "LICENSES/ISC.txt": "four\n",
+                 "src/license.rs": "code\n", "README.md": "readme\n"}
+        text = self.render(("a", "ISC", files))
+        for line in ("a 1.0.0", "Offered under ISC.", "one", "two", "three", "four", "Unicode Character Database 16.0.0",
+                     "UNICODE LICENSE V3"):
+            self.assertIn(f"\n{line}\n", text)
+        self.assertNotIn("code\n", text)
+        self.assertNotIn("readme", text)
+
+    def test_only_a_crate_that_offers_mit_drops_the_other_licenses(self):
+        files = {"LICENSE-MIT": "mit terms\n", "LICENSE-APACHE": "apache terms\n", "NOTICE": "credits\n"}
+        for license, dropped in (("Apache-2.0 OR MIT", True), ("MIT/Apache-2.0", True), ("MIT AND Apache-2.0", False),
+                                 ("(Apache-2.0 OR MIT) AND BSD-3-Clause", False),
+                                 ("Apache-2.0 AND (ISC OR MIT OR Zlib)", False), ("Apache-2.0", False)):
+            with self.subTest(license):
+                text = self.render(("a", license, files))
+                self.assertEqual("apache terms" not in text, dropped)
+                self.assertIn("mit terms", text)
+                self.assertIn("credits", text)
+        self.assertIn("apache terms", self.render(("b", "Apache-2.0 OR MIT", {"LICENSE-APACHE": "apache terms\n"})))
+
+    def test_a_text_that_was_already_given_is_named(self):
+        text = self.render(("a", "MIT", {"LICENSE": "same terms\n"}), ("b", "MIT", {"COPYING": "same\nterms\n"}))
+        self.assertIn("COPYING is the same as LICENSE of a 1.0.0, above.", text)
+
+    def test_a_crate_without_a_text_needs_one_from_the_tool(self):
+        with self.assertRaisesRegex(SystemExit, "a 1.0.0 ships no license file"):
+            self.render(("a", "MIT", {}))
+        write(self.root / "src" / "ue-thing" / "terms.txt", "terms by hand\n")
+        text = self.render(("a", "MIT", {}), settings='"a 1.0.0" = "terms.txt"\n"Opcode table" = "terms.txt"')
+        self.assertIn("a 1.0.0\nOffered under MIT.\n\nterms.txt\n\nterms by hand\n", text)
+        self.assertIn("\nOpcode table\n", text)
+
+    def test_a_text_that_is_not_utf8_is_refused(self):
+        path = write(self.root / "registry" / "a" / "NOTICE")
+        path.write_bytes(b"caf\xe9")
+        with self.assertRaisesRegex(SystemExit, "NOTICE of a isn't UTF-8"):
+            self.render(("a", "MIT", {}))
+
+
 class PrintableTests(unittest.TestCase):
     def test_the_table_is_the_one_that_python_gives(self):
         table = (NATIVE / "common" / "printable.rs").read_text(encoding="utf-8")

@@ -99,6 +99,14 @@ def tools(root=ROOT):
     return {tool.name: tool for tool in found if tool.settings is not None}
 
 
+def chosen(names):
+    """The named tools, or every one."""
+    known = tools()
+    if unknown := [name for name in names if name not in known]:
+        fail(f"{unknown[0]} is not one of the tools in Rust, which are {', '.join(known) or 'none yet'}")
+    return [known[name] for name in names or known]
+
+
 def host():
     system, machine = platform.system().lower(), platform.machine().lower()
     # Windows on ARM runs x86-64 executables, and there is no ARM build for it.
@@ -326,11 +334,7 @@ def main():
     parser.add_argument("--max-glibc", type=glibc, metavar="2.N", help="refuse an executable that needs a newer one")
     parser.add_argument("--check", action="store_true", help="only say whether the executable is the one of the source")
     args = parser.parse_args()
-    known = tools()
-    if unknown := [name for name in args.tool if name not in known]:
-        fail(f"{unknown[0]} is not one of the tools in Rust, which are {', '.join(known) or 'none yet'}")
-    chosen = [known[name] for name in args.tool or known]
-    for tool in chosen:
+    for tool in chosen(args.tool):
         if args.target.split("-")[0] not in tool.systems:
             if args.tool:
                 fail(f"{tool.name} doesn't run on {args.target}")

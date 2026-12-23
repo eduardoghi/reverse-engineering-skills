@@ -93,10 +93,7 @@ def main():
     parser.add_argument("test", nargs="*", help="a module, class or test, such as test_ue_data.LocresTests")
     parser.add_argument("--exe", type=Path)
     args = parser.parse_args()
-    known = build.tools()
-    if args.tool not in known:
-        build.fail(f"{args.tool} is not one of the tools in Rust, which are {', '.join(known) or 'none yet'}")
-    tool = known[args.tool]
+    tool = build.chosen([args.tool])[0]
     executable = args.exe or build.executable(tool.name, build.host(), build.ROOT / "bin" / "native")
     if not executable.is_file():
         build.fail(f"there is no {executable}")

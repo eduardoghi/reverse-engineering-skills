@@ -89,6 +89,25 @@ class BuildTests(ExampleTests):
         again = self.script("build.py", TOOL, "--out", self.root / "other", "--offline")
         self.assertEqual(again.stdout, self.built.stdout, again.stderr)
 
+    def test_the_notices_are_the_ones_of_the_pinned_crates(self):
+        result = self.script("notices.py", TOOL, "--check", "--offline")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        notices = self.root / "src" / TOOL / "THIRD-PARTY-NOTICES"
+        before = notices.read_bytes()
+        self.addCleanup(notices.write_bytes, before)
+        notices.write_bytes(before.replace(b"lexopt 0.3.2", b"lexopt 0.3.1"))
+        result = self.script("notices.py", TOOL, "--check", "--offline")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("is out of date", result.stderr)
+
+    def test_offline_downloads_nothing(self):
+        with tempfile.TemporaryDirectory() as home:
+            for name in ("build.py", "notices.py"):
+                with self.subTest(name):
+                    self.assertEqual(self.script(name, TOOL, "--offline", CARGO_HOME=home).returncode, 1)
+            self.assertEqual(list(Path(home).rglob("*.crate")), [])
+
+
 class SuiteTests(ExampleTests):
     def test_the_python_tests_run_against_the_executable(self):
         result = self.script("suite.py", TOOL)
