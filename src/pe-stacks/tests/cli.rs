@@ -982,8 +982,15 @@ fn compressed_records_are_read_wherever_they_are_split() {
     let out = report(&folder, &recording(&real.concat()), &[]);
     assert!(out.ends_with(&format!("    40  {DEEPEST}")), "{out}");
 
-    let cut = record(81, &stream[..stream.len() - 1500]);
     let maps = folder.maps(&hot_dll());
+    // The last record says that its part has a byte, which it doesn't.
+    let short = recording(&[real.concat(), record(83, &words(&[1]))].concat());
+    fails(
+        &["--maps", &maps, &folder.write("perf.data", short)],
+        "damaged or incomplete recording",
+    );
+
+    let cut = record(81, &stream[..stream.len() - 1500]);
     fails(
         &["--maps", &maps, &folder.write("perf.data", recording(&cut))],
         "damaged or incomplete recording",
