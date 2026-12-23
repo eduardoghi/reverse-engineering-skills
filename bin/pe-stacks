@@ -265,5 +265,35 @@ def report(sample_list, ranges, args):
         print("%6d  %s" % (n, "  <  ".join(p) or "(none)"))
 
 
+def reader_stopped(error):
+    """Whether the reader of the output, such as head, stopped early. Windows can report it as EINVAL, without the
+    file name that a failed open has."""
+    return isinstance(error, BrokenPipeError) or (
+        sys.platform == "win32" and isinstance(error, OSError) and error.errno == 22 and error.filename is None)
+
+
 if __name__ == "__main__":
-    main()
+    # The output is UTF-8 on every system, since a pipe on Windows would take the ANSI code page. The encoding and
+    # the error handler that PYTHONIOENCODING asks for are kept. A character that the encoding lacks prints as its
+    # escape unless a handler was asked for, and always in stderr, as in Python, so that no message is lost.
+    encoding, _, handler = os.environ.get("PYTHONIOENCODING", "").partition(":")
+    for name, errors in (("stdout", handler), ("stderr", "")):
+        if getattr(sys, name) is None:  # the caller closed it
+            setattr(sys, name, open(os.devnull, "w"))
+        getattr(sys, name).reconfigure(encoding=encoding or "utf-8", errors=errors or "backslashreplace")
+    try:
+        try:
+            status = main()
+        except SystemExit as stop:
+            status = stop.code
+        print(end="", flush=True)
+    except OSError as error:
+        if not reader_stopped(error):
+            raise
+        status = 141  # what a shell reports for a program that SIGPIPE ends
+        for stream in (sys.stdout, sys.stderr):
+            try:
+                stream.flush()
+            except OSError:
+                os.dup2(os.open(os.devnull, os.O_WRONLY), stream.fileno())
+    sys.exit(status)
