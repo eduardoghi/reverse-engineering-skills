@@ -94,6 +94,9 @@ there when you need to know what a method does.
   input directory, and refuses an archive with a name that could be written outside of the output, such
   as one with `..`. Treat such an archive as hostile. To read it, extract it with `jar xf` in an empty
   directory and use that directory as the input. An input added after `--` isn't checked.
+- Vineflower skips the classes under `META-INF/versions` of a multi-release JAR, which newer versions of
+  Java can run in place of the others. A warning says how many there are. To read them, extract the JAR
+  with `jar xf` and decompile `META-INF/versions/<number>`.
 - An output path that is a symlink, a regular file or a directory owned by another user is refused, and
   so are `/`, `$HOME` and the current directory.
 - If `--only` fails or finds nothing in a JAR (Vineflower 1.12.0 crashes with `NoSuchFileException` on
