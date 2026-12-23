@@ -106,7 +106,8 @@ def load_images(maps_lines):
     bases, executable, images = {}, [], []
     for line in maps_lines:
         parts = line.split(None, 5)
-        if len(parts) < 5:
+        # A saved copy can have other lines, such as a comment.
+        if len(parts) < 5 or "-" not in parts[0]:
             continue
         lo, hi = (int(address, 16) for address in parts[0].split("-"))
         if "x" in parts[1]:
