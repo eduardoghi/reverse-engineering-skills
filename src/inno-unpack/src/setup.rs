@@ -487,12 +487,8 @@ impl Setup {
     /// The compiled [Code] script.
     pub fn code(&self) -> Result<&[u8]> {
         let mut cursor = Cursor::new(&self.data, 0);
-        for _ in 0..self.release.layout.header.strings {
-            cursor.utf16()?;
-        }
-        for _ in 0..header::CODE {
-            cursor.blob()?;
-        }
+        let before = shape(self.release.layout.header.strings, header::CODE, 0);
+        Entry::skip(&mut cursor, before)?;
         cursor.blob()
     }
 
