@@ -744,13 +744,18 @@ class Failures(ToolCase):
                     status = self.run_tool(framed(body, len(block), code(solid=layout == "solid")))[0]
                     self.assertEqual(status, 2 if missing else 0)
 
-    def test_a_dictionary_smaller_than_the_header_is_refused(self):
-        # The installer wraps a distance longer than the dictionary, so it reads something else than liblzma does.
-        block = header([(DELETE, "a.txt"), (DELETE, "b" * 4000), (RET,)])
-        for dictionary, expected in ((4096, 2), (1 << 20, 0)):
-            with self.subTest(dictionary=dictionary):
-                body = lzma_data(struct.pack("<I", len(block)) + block, dictionary)
-                self.assertEqual(self.run_tool(framed(body, len(block), code(solid=True)))[0], expected)
+    def test_a_distance_longer_than_the_dictionary_is_refused(self):
+        # The installer wraps it, so it reads something else than liblzma does. The header itself can be longer than that.
+        text = "".join(chr(0x4E00 + number * 7919 % 20000) for number in range(2048))
+        block = header([(DELETE, text), (DELETE, text[:64]), (RET,)])
+        # The second text repeats the first one 4098 bytes back, unless the compressor is limited to less.
+        for limit, dictionary, expected in ((1 << 20, 1 << 20, 0), (1 << 20, 4096, 2), (1 << 20, 4098, 2), (4096, 4096, 0),
+                                            (4096, 100, 2)):
+            with self.subTest(limit=limit, dictionary=dictionary):
+                body = bytearray(lzma_data(struct.pack("<I", len(block)) + block, limit))
+                struct.pack_into("<I", body, 1, dictionary)
+                status, out, _ = self.run_tool(framed(bytes(body), len(block), code(solid=True)))
+                self.assertEqual((status, bool(out)), (expected, not expected))
 
     def test_a_table_of_literals_that_the_installer_makes_too_small_is_refused(self):
         block = header([(DELETE, "a.txt"), (RET,)])

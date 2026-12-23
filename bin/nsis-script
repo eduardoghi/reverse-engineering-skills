@@ -208,12 +208,14 @@ def lzma_stream(data, limit):
     if len(data) < 10:
         raise NsisError(UNREADABLE)
     lc, lp, pb = data[0] % 9, data[0] // 9 % 5, data[0] // 45
-    # The installer takes more literal bits than liblzma, wraps a distance that is longer than the dictionary, and makes the
-    # table of literals for lc + pb bits, so with a larger lp it goes on to the memory after it.
-    if lc + lp > 4 or pb > 4 or lp > pb or struct.unpack_from("<I", data, 1)[0] < limit:
+    dictionary = struct.unpack_from("<I", data, 1)[0]
+    # The installer takes more literal bits than liblzma, and makes the table of literals for lc + pb bits, so with a larger lp
+    # it goes on to the memory after it. It also wraps a distance that is longer than the dictionary. liblzma refuses one, but
+    # it makes the dictionary larger when it is under 4096 bytes or not a multiple of 16.
+    if lc + lp > 4 or pb > 4 or lp > pb or dictionary < limit and (dictionary < 4096 or dictionary % 16):
         raise NsisError(UNREADABLE)
     decoder = lzma.LZMADecompressor(format=lzma.FORMAT_RAW, filters=[
-        {"id": lzma.FILTER_LZMA1, "lc": lc, "lp": lp, "pb": pb, "dict_size": max(limit, 4096)}])
+        {"id": lzma.FILTER_LZMA1, "lc": lc, "lp": lp, "pb": pb, "dict_size": min(dictionary, max(limit, 4096))}])
     # The installer ignores the first byte of the range coder, which liblzma wants to be zero.
     return decoder.decompress(b"\0" + data[6:], max_length=limit)
 
@@ -260,16 +262,16 @@ def read_header(data, start, build):
     body = data[start + FIRST_HEADER:]
     if build.method:
         return header_block(body, size, build.method, build.solid)
-    # Every way is tried, since the start of the data doesn't tell them apart. The first bytes of a solid LZMA stream, 5d 00 00 80,
-    # also read as the compressed flag.
+    # Every way is tried, since the start of the data doesn't tell them apart. The first bytes of a solid LZMA stream,
+    # 5d 00 00 80, also read as the compressed flag.
     readings = set()
     for method in (LZMA, DEFLATE):
         for solid in (True, False):
             with contextlib.suppress(NsisError):
                 readings.add(header_block(body, size, method, solid))
     if len(readings) > 1:
-        raise NsisError("the header reads in more than one way, and the code of the installer, which is packed or isn't the usual "
-                        "one, doesn't say which one it uses, so this may be a decoy")
+        raise NsisError("the header reads in more than one way, and the code of the installer, which is packed or isn't the "
+                        "usual one, doesn't say which one it uses, so this may be a decoy")
     if not readings:
         raise NsisError("the header isn't LZMA or deflate, or it is corrupt")
     return readings.pop()
