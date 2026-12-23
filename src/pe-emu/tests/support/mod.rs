@@ -34,6 +34,9 @@ pub struct Pe {
     pub data: Vec<(usize, Vec<u8>)>,
     /// RVA and size of the directory of thread variables.
     pub tls: Option<(u32, u32)>,
+    /// A DLL that Windows loads at any address, and calls the first function of.
+    pub library: bool,
+    pub stamp: u32,
 }
 
 pub fn pe(functions: &[&str]) -> Pe {
@@ -56,6 +59,13 @@ fn dwords(values: &[u32]) -> Vec<u8> {
 impl Pe {
     pub fn x64(mut self) -> Self {
         self.x64 = true;
+        self
+    }
+
+    /// Makes a DLL whose entry point, before the other functions, returns true.
+    pub fn library(mut self, stamp: u32) -> Self {
+        self.functions.insert(0, hex("b801000000 c3"));
+        (self.library, self.stamp) = (true, stamp);
         self
     }
 
@@ -138,7 +148,7 @@ impl Pe {
         text.resize(text.len().max(0x200).next_multiple_of(0x200), 0xCC);
         assert!(text.len() <= 0x1000);
         let mut reloc = Vec::new();
-        if !self.relocations.is_empty() {
+        if self.library || !self.relocations.is_empty() {
             let kind = if self.x64 { 0xA000 } else { 0x3000 };
             let mut entries: Vec<u16> = self.relocations.iter().map(|r| kind | r).collect();
             entries.resize(entries.len().next_multiple_of(2), 0);
@@ -170,7 +180,9 @@ impl Pe {
         } else {
             optional.extend(dwords(&[DATA as u32, base as u32]));
         }
-        optional.extend(dwords(&[0x1000, 0x200, 6, 0, 6, 0, 0x4000, 0x400, 0, 3]));
+        // The console, and for a DLL also a random base and no execution of data
+        let kind = if self.library { 0x0140_0003 } else { 3 };
+        optional.extend(dwords(&[0x1000, 0x200, 6, 0, 6, 0, 0x4000, 0x400, 0, kind]));
         let stack = [0x10_0000u64, 0x1000, 0x10_0000, 0x1000];
         for value in stack {
             let size = if self.x64 { 8 } else { 4 };
@@ -189,9 +201,10 @@ impl Pe {
         let machine: u16 = if self.x64 { 0x8664 } else { 0x14C };
         file.extend(machine.to_le_bytes());
         file.extend((sections.len() as u16).to_le_bytes());
-        file.extend(dwords(&[0, 0, 0]));
+        file.extend(dwords(&[self.stamp, 0, 0]));
         file.extend((optional.len() as u16).to_le_bytes());
-        file.extend((if self.x64 { 0x22u16 } else { 0x102 }).to_le_bytes());
+        let kind = if self.x64 { 0x22u16 } else { 0x102 };
+        file.extend((kind | u16::from(self.library) << 13).to_le_bytes());
         file.extend(&optional);
         let mut body = Vec::new();
         for (name, rva, raw, flags) in sections {

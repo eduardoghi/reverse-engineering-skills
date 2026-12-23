@@ -5,19 +5,23 @@
 
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::ops::Range;
+use std::ops::{Range, RangeInclusive};
 use std::rc::Rc;
+use std::slice;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use iced_x86::{Code, Decoder, DecoderOptions, FlowControl, Mnemonic, OpKind};
 use unicorn_engine::{Arch, Context, Mode, Prot, RegisterX86 as Reg, Unicorn, uc_error};
 
-use crate::image::{self, Image, Import, PAGE};
+use crate::diff::{self, Compared};
+use crate::image::{self, Image, Import, MAX_WRITABLE, PAGE, without};
 use crate::libc::{self, Builtin, Guest, Returns, Runtime, Stop, Value};
+use crate::live::{CodeFrom, Live, Source, bring, overwrite};
 use crate::pages::code_at;
-use crate::run::{Arg, Call, Client, Conv, JUNK, Ret, Run};
-use crate::{Error, Result, startup};
+use crate::process::{Holds, Process};
+use crate::run::{Arg, Call, Client, Conv, JUNK, Ret, Run, duration};
+use crate::{Error, Result, startup, win32};
 
 /// Default size of the harness heap.
 pub const HEAP: u64 = 16 << 20;
@@ -83,6 +87,11 @@ const CODE_64: u64 = 0x33;
 const THREAD: u64 = 0x53;
 const PROCESS_ID: u64 = 0x1000;
 const THREAD_ID: u64 = 0x1004;
+/// Functions of Windows that use a secret number of the process. The built-in ones have none, and would give a wrong
+/// pointer for one that the process encoded. The real ones find the number in its memory, or stop at the system call
+/// that asks for it.
+const WITH_SECRET: [&str; 2] = ["EncodePointer", "DecodePointer"];
+const ONLY_THERE: &str = "uses a secret of the process";
 
 #[derive(Clone)]
 pub struct Limits {
@@ -90,7 +99,7 @@ pub struct Limits {
     pub instructions: u64,
     /// Seconds of one call.
     pub seconds: f64,
-    /// Bytes of emulated memory and snapshots.
+    /// Bytes of emulated memory, snapshots and pages of a process, which count twice because a copy stays as it came.
     pub memory: u64,
 }
 
@@ -103,6 +112,8 @@ pub struct Options {
     /// Names of addresses, which win over the exports of the file. They are addresses at the base that the file prefers,
     /// and move with it.
     pub names: BTreeMap<u64, String>,
+    /// A process that has the file loaded, which gives the data and the base.
+    pub process: Option<Source>,
 }
 
 impl Default for Options {
@@ -117,6 +128,7 @@ impl Default for Options {
                 memory: 1 << 30,
             },
             names: BTreeMap::new(),
+            process: None,
         }
     }
 }
@@ -144,6 +156,8 @@ struct Snapshot {
     blocks: Rc<Vec<Region>>,
     labels: Rc<Vec<Region>>,
     parts: Vec<(u64, Vec<u8>)>,
+    /// Pages of the process that differ from how they came.
+    pages: BTreeMap<u64, Box<[u8]>>,
     bytes: u64,
 }
 
@@ -200,7 +214,7 @@ pub(crate) fn integer(text: &str) -> Result<u64> {
 }
 
 /// Names at another base.
-fn moved(names: BTreeMap<u64, String>, distance: u64) -> BTreeMap<u64, String> {
+pub(crate) fn moved(names: BTreeMap<u64, String>, distance: u64) -> BTreeMap<u64, String> {
     let move_one = |(at, name): (u64, String)| (at.wrapping_add(distance), name);
     names.into_iter().map(move_one).collect()
 }
@@ -244,9 +258,16 @@ pub struct Emu {
     at: u64,
     /// Where each section of the image starts, in order.
     sections: Vec<u64>,
-    /// What the program can write in the image, and what it can't there and in the harness.
+    /// What the program can write in the image, and what it can't there and in the harness. With a process, only the
+    /// code is here, and the rest are pages of it.
     writable: Vec<Range<u64>>,
     locked: Vec<Range<u64>>,
+    /// Why nobody knows the thread slots that the process has in use.
+    slots_unknown: Option<&'static str>,
+    /// Code of the file by address, and what was written over some code to replace functions, kept when there is a
+    /// process to take the other code from.
+    code: Vec<FileCode>,
+    replacements: BTreeMap<u64, Box<[u8]>>,
     /// Pages of the image that the program can't write and the client did. The saved states have them too.
     patched: Vec<Range<u64>>,
     names: BTreeMap<u64, String>,
@@ -254,8 +275,6 @@ pub struct Emu {
     /// All of them in the order of the names, made when the first one is asked for.
     by_name: OnceCell<Vec<(String, u64)>>,
     pub(crate) imports: Vec<Import>,
-    /// Memory in use, emulated and saved.
-    used: u64,
     heap: u64,
     /// End of the blocks of the heap, of its mapped part and of the heap.
     top: u64,
@@ -271,8 +290,9 @@ pub struct Emu {
     /// The function that an answer called when a limit of the call that waits ran out.
     pub(crate) spent_in: Option<u64>,
     /// Address that each import slot got at the start, and what answers it since the import was replaced. The program
-    /// can have copied the address before that.
-    loaded: Vec<u64>,
+    /// can have copied the address before that. A slot that a process filled isn't here, because a copy of what it has
+    /// is the function itself, which a handler can still want to call.
+    loaded: HashMap<u64, u64>,
     pub(crate) given: HashMap<u64, u64>,
     /// Thunk of each replaced function or import slot, to use it again.
     replaced: HashMap<u64, usize>,
@@ -315,20 +335,107 @@ fn place(base: u64, end: u64, span: u64, x64: bool) -> Option<u64> {
         .or_else(|| after().filter(near))
 }
 
-fn length(range: &Range<u64>) -> u64 {
-    range.end - range.start
+/// Where the harness can be when its range has to be free in a process, the best places first.
+fn places(base: u64, end: u64, span: u64, x64: bool) -> [Range<u64>; 2] {
+    let limit = image::address_limit(x64);
+    let within = |reach: u64| {
+        let first = end.saturating_sub(reach - 1);
+        let last = base + reach - 1 - TRAPS;
+        first..last.saturating_add(span).min(limit)
+    };
+    if x64 {
+        // Half the distance leaves room for jumps from modules that are near the image, on both sides of it
+        [within(REACH / 2), within(REACH)]
+    } else {
+        [0..HALF, 0..limit]
+    }
 }
 
-/// What is left of some ranges without another one.
-fn without(ranges: &[Range<u64>], taken: &Range<u64>) -> Vec<Range<u64>> {
-    let rest = |r: &Range<u64>| {
-        [
-            r.start..r.end.min(taken.start),
-            r.start.max(taken.end)..r.end,
-        ]
-    };
-    let rest = ranges.iter().flat_map(rest);
-    rest.filter(|r| !r.is_empty()).collect()
+fn place_in(process: &Process, base: u64, end: u64, span: u64, x64: bool) -> Result<u64> {
+    for place in places(base, end, span, x64) {
+        if let Some(at) = process.free_range(span, GUARD, place)? {
+            return Ok(at);
+        }
+    }
+    Err(Error::Refused(format!(
+        "process {} has no {span:#x} free addresses in a row for the harness, lower --heap",
+        process.pid()
+    )))
+}
+
+/// What the program can write of its code in a process. Each part costs the engine, so with too many of them it is all
+/// of the code.
+fn writable_code(code: &[Range<u64>], parts: Vec<Range<u64>>) -> Vec<Range<u64>> {
+    if parts.len() > MAX_WRITABLE {
+        code.to_vec()
+    } else {
+        parts
+    }
+}
+
+/// A part of the code of the file, as the file has it.
+struct FileCode {
+    at: u64,
+    raw: Vec<u8>,
+    /// Whether the image can run it. The rest is only compared.
+    runs: bool,
+}
+
+impl FileCode {
+    fn range(&self) -> Range<u64> {
+        self.at..self.at + self.raw.len() as u64
+    }
+
+    /// Keeps the code of the file when there is a process, to go from one to the other and to compare them. What the
+    /// program can write there comes from the process, because it has variables, and in a packed file the code itself
+    /// is only in memory.
+    fn of_file(image: &Image, run: &Run) -> Result<Vec<Self>> {
+        let only_code = without_all(&image.code, &image.writable);
+        if only_code.len() > MAX_WRITABLE {
+            return Err(Error::Refused(format!(
+                "the file has code in more than {MAX_WRITABLE} parts"
+            )));
+        }
+        let mixed = without_all(&image.code, &only_code);
+        let mut code = Vec::new();
+        for (parts, runs) in [(only_code, true), (mixed, false)] {
+            for part in parts {
+                let raw = part.start - image.base..part.end - image.base;
+                let raw = image.memory.get(raw.start as usize..raw.end as usize);
+                let charged = run.charge(length(&part), "a copy of the code");
+                charged.map_err(Error::Refused)?;
+                code.push(Self {
+                    at: part.start,
+                    raw: raw.unwrap_or_default().to_vec(),
+                    runs,
+                });
+            }
+        }
+        code.sort_unstable_by_key(|part| part.at);
+        Ok(code)
+    }
+}
+
+/// What is left of some ranges without others.
+fn without_all(ranges: &[Range<u64>], taken: &[Range<u64>]) -> Vec<Range<u64>> {
+    let all = taken.iter();
+    all.fold(ranges.to_vec(), |left, taken| without(&left, taken))
+}
+
+/// A failure of the setup, or of a change of it, whatever it is when the code runs.
+fn refused(e: Error) -> Error {
+    match e {
+        Error::Fault(text) => Error::Refused(text),
+        e => e,
+    }
+}
+
+fn no_process() -> Error {
+    Error::Refused("there is no process to take code from, open the file with --pid".into())
+}
+
+fn length(range: &Range<u64>) -> u64 {
+    range.end - range.start
 }
 
 /// Waits for the other threads that had emulators to end. On Windows, Unicorn frees the exception handler of an emulator
@@ -345,7 +452,16 @@ pub(crate) fn take_turn() {
 impl Emu {
     /// Only one thread at a time has emulators. Another one waits here until that thread ends, so a thread that opened one
     /// can't join another that does.
-    pub fn new(mut image: Image, options: Options) -> Result<Self> {
+    pub fn new(image: Image, options: Options) -> Result<Self> {
+        if options.process.is_some() {
+            return Err(Error::Refused(
+                "a process is compared with the file, so it needs open".into(),
+            ));
+        }
+        Self::build(image, options, None)
+    }
+
+    fn build(mut image: Image, options: Options, mut live: Option<Live>) -> Result<Self> {
         take_turn();
         let Options {
             fpcw,
@@ -365,18 +481,45 @@ impl Emu {
                 "a heap of {heap:#x} bytes doesn't fit next to the image"
             ))
         };
-        let traps = TRAPS + image.imports.len() as u64 * TRAP;
+        // The imports of a process lead to its other modules
+        let trapped = if live.is_some() {
+            0
+        } else {
+            image.imports.len()
+        };
+        let traps = TRAPS + trapped as u64 * TRAP;
         let heap_at = traps + GUARD;
         let span = heap_at
             .checked_add(heap)
             .and_then(|n| n.checked_add(GUARD))
             .ok_or_else(no_room)?;
-        let at = place(base, base + size, span, x64).ok_or_else(no_room)?;
+        let at = match &mut live {
+            None => place(base, base + size, span, x64).ok_or_else(no_room)?,
+            Some(live) => {
+                let at = place_in(&live.process, base, base + size, span, x64)?;
+                live.harness = at..at + span;
+                at
+            }
+        };
 
         let mode = if x64 { Mode::MODE_64 } else { Mode::MODE_32 };
         let traps = at + TRAPS..at + traps;
         let stack = at + STACK..at + STACK + STACK_SIZE;
-        let run = Run::new(x64, at + THUNKS, traps, stack);
+        let mut run = Run::new(x64, at + THUNKS, traps, stack, limits.memory);
+        let (mut code, mut writable) = (Vec::new(), image.writable.clone());
+        if let Some(live) = &live {
+            code = FileCode::of_file(&image, &run)?;
+            let own: Vec<_> = code
+                .iter()
+                .filter(|c| c.runs)
+                .map(FileCode::range)
+                .collect();
+            let parts = own.iter().map(|part| live.process.writable(part.clone()));
+            let parts = parts.collect::<Result<Vec<_>>>()?.concat();
+            writable = writable_code(&own, parts);
+        }
+        let from_process = live.is_some();
+        run.live = live;
         let mut uc = Unicorn::new_with_data(Arch::X86, mode, run).map_err(engine_failed)?;
         Run::watch(&mut uc).map_err(engine_failed)?;
         let start = uc.context_init().map_err(engine_failed)?;
@@ -393,14 +536,16 @@ impl Emu {
             size,
             at,
             sections: image.sections,
-            writable: image.writable,
+            writable,
             locked: Vec::new(),
+            slots_unknown: None,
+            code,
+            replacements: BTreeMap::new(),
             patched: Vec::new(),
             names,
             exports: image.exports,
             by_name: OnceCell::new(),
             imports: image.imports,
-            used: 0,
             heap: at + heap_at,
             top: at + heap_at + PAGE,
             mapped: at + heap_at,
@@ -411,7 +556,7 @@ impl Emu {
             waiting: Vec::new(),
             time_left: Duration::ZERO,
             spent_in: None,
-            loaded: Vec::new(),
+            loaded: HashMap::new(),
             given: HashMap::new(),
             replaced: HashMap::new(),
             stubs: BTreeMap::new(),
@@ -420,7 +565,6 @@ impl Emu {
             next_snapshot: 1,
         };
         emu.map_image(&image.memory)?;
-        drop(image.memory);
         for (bytes, what) in [
             (STACK_SIZE, "the stack"),
             (TEB + TEB_SIZE - THUNKS, "the harness"),
@@ -437,6 +581,9 @@ impl Emu {
             emu.map(at + start..at + end)?;
         }
         emu.grow_heap(emu.top)?;
+        if from_process {
+            emu.bring_data(&image.writable)?;
+        }
         for (at, name) in &emu.exports {
             emu.names.entry(*at).or_insert_with(|| name.clone());
         }
@@ -444,7 +591,8 @@ impl Emu {
             emu.poke(page, &UNWRITTEN)?;
         }
         emu.write_first_thunk()?;
-        emu.fill_thread_block(image.tls)?;
+        emu.fill_thread_block(image.tls, &image.memory)?;
+        drop(image.memory);
         emu.fill_imports()?;
         emu.set_registers(fpcw).map_err(engine_failed)?;
         emu.uc.context_save(&mut emu.start).map_err(engine_failed)?;
@@ -459,15 +607,24 @@ impl Emu {
     }
 
     /// Opens a PE file.
-    pub fn open(path: &std::path::Path, options: Options) -> Result<Self> {
-        Self::new(
-            Image::load(
-                &image::read_file(path)?,
-                options.base,
-                options.limits.memory,
-            )?,
-            options,
-        )
+    pub fn open(path: &std::path::Path, mut options: Options) -> Result<Self> {
+        let data = image::read_file(path)?;
+        let Some(source) = options.process.take() else {
+            let image = Image::load(&data, options.base, options.limits.memory)?;
+            return Self::new(image, options);
+        };
+        if options.base.is_some() {
+            return Err(Error::Refused(
+                "the base is the one that the process gave to the image, so --base can't be used with --pid".into(),
+            ));
+        }
+        let live = Live::open(path, &data, &source, duration(options.limits.seconds))?;
+        let image = Image::load(&data, Some(live.base), options.limits.memory)?;
+        let mut emu = Self::build(image, options, Some(live))?;
+        if source.code == CodeFrom::Live {
+            emu.use_code(CodeFrom::Live)?;
+        }
+        Ok(emu)
     }
 
     pub fn x64(&self) -> bool {
@@ -492,6 +649,26 @@ impl Emu {
 
     pub fn limits(&self) -> &Limits {
         &self.limits
+    }
+
+    fn live(&self) -> Option<&Live> {
+        self.uc.get_data().live.as_ref()
+    }
+
+    /// The process that the state comes from.
+    pub fn pid(&self) -> Option<u32> {
+        self.live().map(|live| live.process.pid())
+    }
+
+    pub(crate) fn forget_why(&self) {
+        if let Some(live) = self.live() {
+            live.forget_why();
+        }
+    }
+
+    /// Why the last thing that was needed from the process didn't come.
+    pub(crate) fn why_not_brought(&self) -> Option<String> {
+        self.live()?.why()
     }
 
     pub(crate) fn stack(&self) -> Range<u64> {
@@ -523,15 +700,8 @@ impl Emu {
     }
 
     fn charge(&mut self, bytes: u64, what: &str) -> Result<()> {
-        let total = self.used.saturating_add(bytes);
-        if total > self.limits.memory {
-            let limit = self.limits.memory >> 20;
-            return Err(Error::Refused(format!(
-                "{what} needs {bytes} bytes and the limit of {limit} MiB is reached, raise --max-memory"
-            )));
-        }
-        self.used = total;
-        Ok(())
+        let charged = self.uc.get_data().charge(bytes, what);
+        charged.map_err(Error::Refused)
     }
 
     fn map(&mut self, range: Range<u64>) -> Result<()> {
@@ -543,23 +713,56 @@ impl Emu {
             .map_err(engine_failed)
     }
 
-    /// Maps the image in the parts that have a protection of their own, and fills it.
-    fn map_image(&mut self, memory: &[u8]) -> Result<()> {
-        self.charge(self.size, "the image")?;
-        let mut at = self.base;
-        for range in self.writable.clone() {
-            self.map(at..range.start)?;
-            at = range.end;
-            self.map(range)?;
+    /// The parts of the image that come from the file. With a process, they are the code that the program can't write.
+    fn parts_of_file(&self) -> Vec<Range<u64>> {
+        if self.live().is_none() {
+            return vec![self.image()];
         }
-        self.map(at..self.image().end)?;
+        let code = self.code.iter().filter(|part| part.runs);
+        code.map(FileCode::range).collect()
+    }
+
+    /// Maps what comes from the file in the parts that have a protection of their own, and fills it.
+    fn map_image(&mut self, memory: &[u8]) -> Result<()> {
+        let parts = self.parts_of_file();
+        self.charge(parts.iter().map(length).sum(), "the image")?;
+        for part in [self.locked_in(&parts), self.writable.clone()].concat() {
+            self.map(part)?;
+        }
         // New memory is zeroed, and it is only real where something writes to it
-        for (index, piece) in memory.chunks(PIECE).enumerate() {
-            if piece.iter().any(|b| *b != 0) {
-                self.poke(self.base + (index * PIECE) as u64, piece)?;
+        for part in parts {
+            let raw = memory.get((part.start - self.base) as usize..);
+            let raw = raw.and_then(|raw| raw.get(..length(&part) as usize));
+            for (index, piece) in raw.unwrap_or_default().chunks(PIECE).enumerate() {
+                if piece.iter().any(|b| *b != 0) {
+                    self.poke(part.start + (index * PIECE) as u64, piece)?;
+                }
             }
         }
         Ok(())
+    }
+
+    /// Brings the globals of the process together, so that they agree with each other. A page that doesn't come now
+    /// is asked for again when it is needed.
+    fn bring_data(&mut self, ranges: &[Range<u64>]) -> Result<()> {
+        // Large ones come only where they are needed, to leave memory for the rest of the process
+        let size: u64 = ranges.iter().map(length).sum();
+        if size > self.uc.get_data().memory_left() / 4 {
+            return Ok(());
+        }
+        for range in ranges {
+            let Some(live) = self.live() else {
+                return Ok(());
+            };
+            for part in live.process.readable(range.clone())? {
+                self.bring(part.start, length(&part));
+            }
+        }
+        Ok(())
+    }
+
+    fn in_code(&self, at: u64) -> bool {
+        self.parts_of_file().iter().any(|part| part.contains(&at))
     }
 
     /// Maps the heap up to an address and some more. A write far past the blocks is then a fault, and the states
@@ -576,49 +779,118 @@ impl Emu {
     }
 
     fn locked_ranges(&self) -> Vec<Range<u64>> {
-        let (mut locked, mut at) = (Vec::new(), self.base);
-        for range in &self.writable {
-            locked.push(at..range.start);
-            at = range.end;
-        }
-        locked.push(at..self.image().end);
+        let mut locked = self.locked_in(&self.parts_of_file());
         locked.extend(
             [(THUNKS, SLOTS), (TEB + TEB_STATE, TEB + TEB_SIZE)]
                 .map(|(start, end)| self.at + start..self.at + end),
         );
-        locked.retain(|range| !range.is_empty());
         locked
+    }
+
+    /// Some parts of the image without what the program can write.
+    fn locked_in(&self, parts: &[Range<u64>]) -> Vec<Range<u64>> {
+        without_all(parts, &self.writable)
     }
 
     /// Whether the program can write to a place, when it is mapped at all.
     pub(crate) fn can_write(&self, at: u64, size: u64) -> bool {
         let end = at.saturating_add(size);
         let locked = |range: &Range<u64>| range.start < end && at < range.end;
+        let live = self.live();
         !self.locked.iter().any(locked)
+            && live.is_none_or(|live| live.locked_parts(&(at..end)).is_empty())
     }
 
-    /// Lets the program write to the pages of the image that hold some bytes, as `VirtualProtect` does. The states
-    /// that were already saved get them as they are now.
+    /// The pages of a range that aren't here.
+    fn missing(&self, range: RangeInclusive<u64>) -> Vec<Range<u64>> {
+        let pages = range.start() & !(PAGE - 1)..(range.end() | (PAGE - 1)).saturating_add(1);
+        let here = self.uc.mem_regions().unwrap_or_default();
+        here.iter().fold(vec![pages], |left, region| {
+            without(&left, &(region.begin..region.end.saturating_add(1)))
+        })
+    }
+
+    /// What the process has where nothing is here. A page that the program made writable counts as one that it can write.
+    /// The answer ends when `late` says so.
+    fn holds(&self, missing: &[Range<u64>], late: &dyn Fn() -> bool) -> Result<Holds> {
+        let mut found = Holds::Memory { writable: true };
+        let Some(live) = self.live() else {
+            return Ok(found);
+        };
+        // What isn't here in the middle of the harness is nobody's
+        let harness = &live.harness;
+        let gap = |part: &&Range<u64>| part.start < harness.end && harness.start < part.end;
+        if let Some(part) = missing.iter().find(gap) {
+            let (at, why) = (part.start, "it is next to the memory of the emulator");
+            return Ok(Holds::Nothing { at, why });
+        }
+        for part in missing {
+            for part in without_all(slice::from_ref(part), &live.unlocked_parts(part)) {
+                match (live.process.holds(part, late).map_err(refused)?, found) {
+                    (nothing @ Holds::Nothing { .. }, _) => return Ok(nothing),
+                    (_, Holds::Closed { .. }) | (Holds::Memory { writable: true }, _) => {}
+                    (other, _) => found = other,
+                }
+            }
+        }
+        Ok(found)
+    }
+
+    /// Lets the program write to the pages of the image that hold some bytes, as `VirtualProtect` does, or to those of
+    /// a process, which don't have to be here. The states that were already saved get the pages of the image as they are
+    /// now.
     pub fn unlock(&mut self, at: u64, size: u64) -> Result<()> {
         let (image, start) = (self.image(), at & !(PAGE - 1));
         let end = at
             .checked_add(size.max(1))
             .and_then(|end| end.checked_next_multiple_of(PAGE))
-            .filter(|end| start >= image.start && *end <= image.end);
+            .filter(|end| match self.live() {
+                None => start >= image.start && *end <= image.end,
+                Some(live) => start >= live.harness.end || *end <= live.harness.start,
+            });
         let Some(end) = end else {
             return Err(Error::Refused(format!(
                 "{size:#x} bytes at {at:#x} are not all in the image"
             )));
         };
+        let missing = match self.live() {
+            Some(_) => self.missing(start..=end - 1),
+            None => Vec::new(),
+        };
+        let held = self.holds(&missing, &|| false)?;
+        if let Holds::Closed { at: hole, why } | Holds::Nothing { at: hole, why } = held {
+            let e = self.unmapped(at, size);
+            return Err(Error::Refused(format!(
+                "{e}, {hole:#x} of process {} can't be read, {why}",
+                self.pid().unwrap_or_default()
+            )));
+        }
         let parts = self.locked_parts(start..end);
         // Only the first and the last one can leave a rest behind
         let cut = |at: &u64| self.locked.iter().any(|r| r.start < *at && *at < r.end);
         let more = [start, end].iter().filter(|at| cut(at)).count();
         let regions = self.uc.mem_regions().map_err(engine_failed)?.len();
-        if more != 0 && regions + more > MAX_REGIONS {
-            return Err(Error::Refused(
-                "too many parts of the image were made writable, do it once for all of it".into(),
-            ));
+        let brought = self.live().map_or(0, Live::ranges);
+        let too_many = || {
+            Error::Refused(
+                "too many separate parts were made writable, do it once for all of them".into(),
+            )
+        };
+        if more != 0 && regions.saturating_sub(brought) + more > MAX_REGIONS {
+            return Err(too_many());
+        }
+        // Also what can be written now, because the process can change that before it comes
+        if self.live().is_some_and(|live| !live.unlock_later(missing)) {
+            return Err(too_many());
+        }
+        let of_process = self.live().map(|live| live.locked_parts(&(start..end)));
+        for part in of_process.unwrap_or_default() {
+            if self.live().is_some_and(|live| !live.unlock(&part)) {
+                return Err(too_many());
+            }
+            self.uc
+                .mem_protect(part.start, length(&part), Prot::ALL)
+                .map_err(engine_failed)?;
         }
         self.add_to_states(start..end)?;
         for part in parts {
@@ -707,7 +979,7 @@ impl Emu {
 
     /// Thread block with an empty chain of exception handlers, the bounds of the stack, the ids and the static
     /// thread variables of the image.
-    fn fill_thread_block(&mut self, tls: Option<image::Tls>) -> Result<()> {
+    fn fill_thread_block(&mut self, tls: Option<image::Tls>, memory: &[u8]) -> Result<()> {
         let teb = self.teb();
         let stack = self.stack();
         let no_handler = if self.x64 { 0 } else { u32::MAX.into() };
@@ -723,28 +995,59 @@ impl Emu {
             self.write_word(teb + index * self.word() as u64, value)?;
         }
         self.poke(teb + SEED, &1u32.to_le_bytes())?;
+        if let Some(live) = self.live() {
+            match live.process.thread_slots(self.x64) {
+                Ok(used) => {
+                    let used = used.to_le_bytes();
+                    self.poke(teb + SEED + win32::THREAD_SLOTS_USED, &used)?;
+                }
+                Err(why) => self.slots_unknown = Some(why),
+            }
+        }
         if let Some(tls) = tls {
             let length = tls.template.end - tls.template.start;
             let block = self.alloc(length + u64::from(tls.zero_fill) + 16, Some("tls"), 16)?;
-            let mut template = vec![0; length as usize];
-            self.peek(tls.template.start, &mut template)?;
-            self.poke(block, &template)?;
-            self.write_word(teb + TLS_SLOTS, block)?;
-            if self.image().contains(&tls.index) {
-                self.poke(tls.index, &[0; 4])?;
+            let start = tls.template.start.saturating_sub(self.base) as usize;
+            let template = memory.get(start..).and_then(|m| m.get(..length as usize));
+            self.poke(block, template.unwrap_or_default())?;
+            let mut index = [0; 4];
+            if self.live().is_some() {
+                self.fetch(tls.index, &mut index)?;
+            } else if self.image().contains(&tls.index) {
+                self.poke(tls.index, &index)?;
             }
+            let index = u32::from_le_bytes(index);
+            let slot = TLS_SLOTS + u64::from(index) * self.word() as u64;
+            if slot >= SEED {
+                return Err(Error::Refused(format!(
+                    "the process gave the index {index} to the thread variables of the image, which is too high"
+                )));
+            }
+            self.write_word(teb + slot, block)?;
         }
         Ok(())
     }
 
-    /// Fills each import slot with a built-in function or with an address that stops the run.
+    /// Fills each import slot with a built-in function or with an address that stops the run. With a process, the
+    /// others keep the address that they have there.
     fn fill_imports(&mut self) -> Result<()> {
         let mut known = HashMap::new();
+        let from_process = self.live().is_some();
         for index in 0..self.imports.len() {
             let Import { dll, name, slot } = &self.imports[index];
             let (slot, full) = (*slot, format!("{dll}!{name}"));
-            let target = match (known.get(&full), libc::find(dll, name)) {
+            let builtin = libc::find(dll, name)
+                .filter(|_| !from_process || !WITH_SECRET.contains(&name.as_str()));
+            let target = match (known.get(&full), builtin) {
                 (Some(thunk), _) => *thunk,
+                (None, None) if from_process => {
+                    if self.in_code(slot) {
+                        // The code comes from the file, where nobody filled the slot
+                        let word = self.word_of_process(slot)?;
+                        self.replace(slot, &word.to_le_bytes()[..self.word()])?;
+                    }
+                    continue;
+                }
                 (None, None) => self.at + TRAPS + index as u64 * TRAP + TRAP / 2,
                 (None, Some(builtin)) => {
                     let thunk =
@@ -753,10 +1056,19 @@ impl Emu {
                     thunk
                 }
             };
-            self.write_word(slot, target)?;
-            self.loaded.push(target);
+            self.replace(slot, &target.to_le_bytes()[..self.word()])?;
+            self.loaded.insert(slot, target);
         }
         Ok(())
+    }
+
+    fn word_of_process(&self, at: u64) -> Result<u64> {
+        let mut raw = [0; 8];
+        if let Some(live) = self.live() {
+            let read = live.process.read(at, &mut raw[..self.word()]);
+            read.map_err(refused)?;
+        }
+        Ok(u64::from_le_bytes(raw))
     }
 
     /// Puts the processor in ring 3, where programs run, so an instruction of the system is a fault. Only a return
@@ -873,6 +1185,38 @@ impl Emu {
         ))
     }
 
+    /// The same for memory that `bring` was asked for, with what the process answered.
+    fn not_brought(&self, at: u64, size: u64) -> Error {
+        let e = self.unmapped(at, size);
+        match self.why_not_brought() {
+            Some(why) => Error::Refused(format!("{e}, {why}")),
+            None => e,
+        }
+    }
+
+    /// Reads memory that may still be only in the process.
+    pub(crate) fn fetch(&mut self, at: u64, into: &mut [u8]) -> Result<()> {
+        let size = into.len() as u64;
+        match self.peek(at, into) {
+            Err(_) if self.bring(at, size) => self.peek(at, into),
+            Err(_) => Err(self.not_brought(at, size)),
+            done => done,
+        }
+    }
+
+    fn bring(&mut self, at: u64, size: u64) -> bool {
+        bring(&mut self.uc, at, size)
+    }
+
+    /// Reads a block for the client, also what is still only in the process.
+    pub fn bring_and_read(&mut self, at: u64, size: u64) -> Result<Vec<u8>> {
+        let few = (1..=MAX_READ).contains(&size);
+        if few && self.live().is_some() && !self.bring(at, size) {
+            return Err(self.not_brought(at, size));
+        }
+        self.read(at, size)
+    }
+
     pub fn read(&self, at: u64, size: u64) -> Result<Vec<u8>> {
         if size > MAX_READ {
             return Err(Error::Refused(format!(
@@ -920,9 +1264,12 @@ impl Emu {
             }
         }
         self.uc.get_data().uses_stack(at..end);
-        self.uc
-            .mem_write(at, data)
-            .map_err(|_| self.unmapped(at, size))
+        if self.uc.mem_write(at, data).is_ok()
+            || self.bring(at, size) && self.uc.mem_write(at, data).is_ok()
+        {
+            return Ok(());
+        }
+        Err(self.not_brought(at, size))
     }
 
     /// Makes the stack the same for every call of the client.
@@ -1076,7 +1423,10 @@ impl Emu {
             Some((start, name)) if self.image().contains(&at) && at - start < 0x1_0000 => {
                 format!("{at:#x} {name}+{:#x}", at - start)
             }
-            _ => format!("{at:#x}"),
+            _ => match self.live().and_then(|live| live.place_name(at)) {
+                Some(module) => format!("{at:#x} {module}"),
+                None => format!("{at:#x}"),
+            },
         }
     }
 
@@ -1288,9 +1638,22 @@ impl Emu {
     }
 
     /// Address that runs a built-in function, by name or by `dll!name`. In 32 bits it removes the arguments that the
-    /// real one does, unless the caller says how many bytes.
+    /// real one does, unless the caller says how many bytes. With a process, `EncodePointer` and `DecodePointer` are the
+    /// ones of its `ntdll.dll`, which has them under these names.
     pub fn builtin(&mut self, name: &str, pops: Option<u16>) -> Result<u64> {
         let builtin = named_builtin(name, self.runtime)?;
+        if let Some((name, live)) = secret_name(name).zip(self.live()) {
+            let own = builtin.pops();
+            if !self.x64 && pops.is_some_and(|pops| pops != own) {
+                return Err(Error::Refused(format!(
+                    "with a process, {name} is the one that it has, which removes {own} bytes of arguments"
+                )));
+            }
+            let time = duration(self.limits.seconds);
+            let real = format!("Rtl{name}");
+            let found = live.process.system_function(&real, self.x64, time);
+            return found.map_err(|e| Error::Refused(format!("{name} {ONLY_THERE}, and {e}")));
+        }
         let pops = pops.unwrap_or(builtin.pops());
         self.add_thunk(None, builtin_thunk(name, builtin), pops)
     }
@@ -1386,8 +1749,7 @@ impl Emu {
         places.iter().try_for_each(|place| match target {
             Target::Address(_) => self.redirect(*place, to),
             Target::Import(_) => {
-                let index = self.imports.iter().position(|i| i.slot == *place);
-                if let Some(first) = index.and_then(|i| self.loaded.get(i)) {
+                if let Some(first) = self.loaded.get(place) {
                     self.given.insert(*first, to);
                 }
                 self.replace(*place, &to.to_le_bytes()[..word])
@@ -1395,17 +1757,28 @@ impl Emu {
         })
     }
 
-    /// Writes what sends calls to other code, in the saved states as well, so going back to one keeps it.
+    /// Writes what sends calls to other code, which stays there.
     fn replace(&mut self, at: u64, code: &[u8]) -> Result<()> {
+        if self.live().is_some() {
+            self.replacements.insert(at, code.into());
+        }
+        self.write_everywhere(at, code)
+    }
+
+    /// Writes in the saved states as well, so going back to one keeps it.
+    fn write_everywhere(&mut self, at: u64, code: &[u8]) -> Result<()> {
         self.poke(at, code)?;
-        let end = at + code.len() as u64;
-        for (start, raw) in self.snapshots.values_mut().flat_map(|s| &mut s.parts) {
-            let common = at.max(*start)..end.min(*start + raw.len() as u64);
-            if !common.is_empty() {
-                let [from, to] = [common.start, common.end].map(|p| (p - at) as usize);
-                raw[(common.start - *start) as usize..][..to - from]
-                    .copy_from_slice(&code[from..to]);
+        for snapshot in self.snapshots.values_mut() {
+            for (start, raw) in &mut snapshot.parts {
+                overwrite(*start, raw, at, code);
             }
+            let pages = at & !(PAGE - 1)..at + code.len() as u64;
+            for (start, raw) in snapshot.pages.range_mut(pages) {
+                overwrite(*start, raw, at, code);
+            }
+        }
+        if let Some(live) = self.live() {
+            live.replace(at, code);
         }
         Ok(())
     }
@@ -1439,6 +1812,11 @@ impl Emu {
         pops: Option<u16>,
     ) -> Result<()> {
         let (target, builtin) = (target.into(), named_builtin(name, self.runtime)?);
+        if let Some((name, _)) = secret_name(name).zip(self.live()) {
+            return Err(Error::Refused(format!(
+                "{name} {ONLY_THERE}, so it can't replace another function. callback gives the address of the one of the process"
+            )));
+        }
         let (places, pops) = self.resolve(&target, pops, Some(builtin.pops()))?;
         let thunk = builtin_thunk(name, builtin);
         let at = self.add_thunk(places.first().copied(), thunk, pops)?;
@@ -1507,16 +1885,12 @@ impl Emu {
             .collect()
     }
 
-    /// Makes a function jump to a thunk. One that is shorter than the jump gets an `int3`, and the run goes on at the
-    /// thunk after it stops there.
+    /// Makes a function jump to a thunk. One that is shorter than the jump, or too far as another module of a process
+    /// can be, gets an `int3`, and the run goes on at the thunk after it stops there.
     fn redirect(&mut self, target: u64, thunk: u64) -> Result<()> {
         let distance = thunk.wrapping_sub(target).wrapping_sub(JUMP as u64);
-        if self.x64 && i32::try_from(distance as i64).is_err() {
-            return Err(Error::Refused(format!(
-                "{target:#x} is too far for a jump to the harness"
-            )));
-        }
-        if self.short.contains_key(&target) || !self.has_room(target) {
+        let far = self.x64 && i32::try_from(distance as i64).is_err();
+        if far || self.short.contains_key(&target) || !self.has_room(target) {
             self.replace(target, &[0xCC])?;
             self.short.insert(target, thunk);
             return Ok(());
@@ -1604,15 +1978,99 @@ impl Emu {
         )))
     }
 
+    // The code of the process
+
+    /// Runs the code of the file or the one that the process has now, over the same data. A replaced function stays
+    /// replaced, and any other change that was written over the code goes away, also in the saved states. Code that the
+    /// program can write only comes from the process, so it stays as it is with the one of the file, and with the one of
+    /// the process it comes again with the variables that are among it.
+    pub fn use_code(&mut self, from: CodeFrom) -> Result<()> {
+        let Some(live) = self.live() else {
+            return Err(no_process());
+        };
+        if !self.waiting.is_empty() {
+            return Err(Error::Refused(
+                "the code can't be switched while a handler is running".into(),
+            ));
+        }
+        let mut code = Vec::new();
+        for part in &self.code {
+            if part.runs {
+                code.push((part.at, part.raw.clone()));
+            } else if from == CodeFrom::Live {
+                // What isn't here yet comes later, as the process has it then
+                for (start, raw) in live.pages() {
+                    let end = start + raw.len() as u64;
+                    let here = start.max(part.at)..end.min(part.range().end);
+                    if !here.is_empty() {
+                        code.push((here.start, vec![0; length(&here) as usize]));
+                    }
+                }
+            }
+        }
+        for (at, raw) in &mut code {
+            if from == CodeFrom::Live {
+                live.process.read(*at, raw).map_err(refused)?;
+            }
+            for (place, replacement) in &self.replacements {
+                overwrite(*at, raw, *place, replacement);
+            }
+        }
+        code.iter()
+            .try_for_each(|(at, raw)| self.write_everywhere(*at, raw))
+    }
+
+    /// What differs between the code of the file and the one that the process has now, up to `limit` changes.
+    pub fn code_changes(&self, limit: usize) -> Result<Compared> {
+        let live = self.live().ok_or_else(no_process)?;
+        let code: Vec<_> = self
+            .code
+            .iter()
+            .map(|part| (part.at, &part.raw[..]))
+            .collect();
+        let slots = diff::slots(&self.imports, self.x64);
+        let time = duration(self.limits.seconds);
+        diff::compare(live, &self.image(), self.bits(), &code, &slots, limit, time)
+    }
+
+    /// The destination of a jump of `code_changes`, for people to read.
+    pub fn jump_place(&self, jump: &diff::Jump) -> String {
+        jump.place(&self.image(), &self.names)
+    }
+
     // State
 
+    fn pages_of_process(&self) -> Vec<(u64, Rc<[u8]>)> {
+        self.live().map(Live::pages).unwrap_or_default()
+    }
+
+    /// Pages of the process as a state has them, or as they came.
+    fn saved_pages<'a>(
+        saved: &'a BTreeMap<u64, Box<[u8]>>,
+        came: &'a [(u64, Rc<[u8]>)],
+    ) -> impl Iterator<Item = (u64, &'a [u8])> {
+        let pages = came.iter().flat_map(|(start, raw)| {
+            let starts = (*start..).step_by(PAGE as usize);
+            starts.zip(raw.chunks(PAGE as usize))
+        });
+        pages.map(|(at, raw)| (at, saved.get(&at).map_or(raw, |saved| &saved[..])))
+    }
+
     /// Saves what the program can write in the image, what the client wrote in the rest of it, the mapped part of the
-    /// heap and the thread block. The stack is the same at the start of every call.
+    /// heap, the thread block and what changed in the pages of the process. The stack is the same at the start of every
+    /// call.
     pub fn snapshot(&mut self) -> Result<u64> {
         let mut ranges = [&self.writable[..], &self.patched].concat();
         ranges.extend([self.heap()..self.mapped, self.teb()..self.teb() + TEB_STATE]);
         let regions = (self.region_count() * size_of::<Region>()) as u64;
-        let bytes = regions + ranges.iter().map(length).sum::<u64>();
+        let (mut pages, mut now) = (BTreeMap::new(), [0; PAGE as usize]);
+        for (at, raw) in Self::saved_pages(&BTreeMap::new(), &self.pages_of_process()) {
+            self.peek(at, &mut now)?;
+            if now[..] != *raw {
+                pages.insert(at, Box::from(now));
+            }
+        }
+        let bytes = regions + ranges.iter().map(length).sum::<u64>() + pages.len() as u64 * PAGE;
         self.charge(bytes, "a snapshot")?;
         let mut parts = Vec::with_capacity(ranges.len());
         for range in ranges {
@@ -1631,13 +2089,15 @@ impl Emu {
                 blocks,
                 labels,
                 parts,
+                pages,
                 bytes,
             },
         );
         Ok(id)
     }
 
-    /// Goes back to a snapshot, which can be used again.
+    /// Goes back to a snapshot, which can be used again. A page of the process that came after it goes back to how it
+    /// came.
     pub fn restore(&mut self, id: u64) -> Result<()> {
         let snapshot = self.snapshots.remove(&id).ok_or_else(|| no_snapshot(id))?;
         let result = self.restore_from(&snapshot);
@@ -1658,6 +2118,13 @@ impl Emu {
         (self.top, self.mapped) = (snapshot.top, snapshot.mapped);
         self.blocks = Rc::clone(&snapshot.blocks);
         self.labels = Rc::clone(&snapshot.labels);
+        let mut now = [0; PAGE as usize];
+        for (at, raw) in Self::saved_pages(&snapshot.pages, &self.pages_of_process()) {
+            self.peek(at, &mut now)?;
+            if now[..] != *raw {
+                self.poke(at, raw)?;
+            }
+        }
         snapshot
             .parts
             .iter()
@@ -1666,7 +2133,7 @@ impl Emu {
 
     pub fn forget(&mut self, id: u64) -> Result<()> {
         let snapshot = self.snapshots.remove(&id).ok_or_else(|| no_snapshot(id))?;
-        self.used -= snapshot.bytes;
+        self.uc.get_data().release(snapshot.bytes);
         Ok(())
     }
 
@@ -1682,9 +2149,11 @@ impl Emu {
         // The heap is zeroed when it grows
         let grown = (snapshot.mapped..self.mapped).step_by(PAGE as usize);
         let grown = grown.map(|at| (at, &ZEROS[..PAGE as usize]));
+        let came = self.pages_of_process();
+        let came = Self::saved_pages(&snapshot.pages, &came);
         let mut changes = Vec::new();
         let mut now = [0; PAGE as usize];
-        for (page, saved) in saved.chain(grown) {
+        for (page, saved) in saved.chain(grown).chain(came) {
             let now = &mut now[..saved.len()];
             if self.peek(page, now).is_err() {
                 // It was smaller in the state that came back
@@ -1716,6 +2185,12 @@ impl Emu {
 fn named_builtin(name: &str, runtime: Runtime) -> Result<Builtin> {
     libc::named(name, runtime)
         .ok_or_else(|| Error::Refused(format!("there is no built-in function called {name}")))
+}
+
+/// The function in `name` or `dll!name`, when it is one that needs the secret of the process.
+fn secret_name(name: &str) -> Option<&str> {
+    let name = name.split_once('!').map_or(name, |(_, name)| name);
+    WITH_SECRET.contains(&name).then_some(name)
 }
 
 fn builtin_thunk(name: &str, builtin: Builtin) -> Thunk {
@@ -1775,10 +2250,10 @@ impl Frame<'_, '_> {
             .wrapping_add(offset)
     }
 
-    fn stacked<const N: usize>(&self, offset: u64) -> std::result::Result<[u8; N], Stop> {
+    fn stacked<const N: usize>(&mut self, offset: u64) -> std::result::Result<[u8; N], Stop> {
         let (mut raw, at) = ([0; N], self.argument(offset));
         self.emu
-            .peek(at, &mut raw)
+            .fetch(at, &mut raw)
             .map_err(|_| Stop::BadPointer(at))?;
         Ok(raw)
     }
@@ -1799,11 +2274,13 @@ impl Guest for Frame<'_, '_> {
 
     fn read(&mut self, at: u64, into: &mut [u8]) -> std::result::Result<(), Stop> {
         self.check_time()?;
-        self.emu.peek(at, into).map_err(|_| Stop::BadPointer(at))
+        self.emu.fetch(at, into).map_err(|_| Stop::BadPointer(at))
     }
 
     fn write(&mut self, at: u64, from: &[u8]) -> std::result::Result<(), Stop> {
         self.check_time()?;
+        // Its protection comes with it
+        self.emu.bring(at, from.len() as u64);
         if !self.emu.can_write(at, from.len() as u64) {
             return Err(Stop::Refused(format!("{at:#x} is read-only")));
         }
@@ -1819,14 +2296,37 @@ impl Guest for Frame<'_, '_> {
         block.map_err(|e| Stop::Refused(e.to_string()))
     }
 
-    fn can_write(&self, at: u64, size: u64) -> Option<bool> {
-        let last = at.checked_add(size.saturating_sub(1))?;
-        let is_mapped = |at| self.emu.peek(at, &mut [0]).is_ok();
-        (is_mapped(at) && is_mapped(last)).then(|| self.emu.can_write(at, size))
+    fn can_write(&self, at: u64, size: u64) -> std::result::Result<Option<bool>, Stop> {
+        let Some(last) = at.checked_add(size.saturating_sub(1)) else {
+            return Ok(None);
+        };
+        let here = |at| self.emu.peek(at, &mut [0]).is_ok();
+        if self.emu.live().is_none() {
+            let all = here(at) && here(last);
+            return Ok(all.then(|| self.emu.can_write(at, 1)));
+        }
+        let holds = |missing: &[Range<u64>]| {
+            let held = self.emu.holds(missing, &|| self.emu.late());
+            held.map_err(|e| Stop::Refused(e.to_string()))
+        };
+        match holds(&self.emu.missing(at..=last))? {
+            Holds::Nothing { .. } => Ok(None),
+            Holds::Closed { at, why } => Err(Stop::Refused(format!(
+                "the process closed the page at {at:#x}, so what it has can't be read ({why})"
+            ))),
+            Holds::Memory { .. } if here(at) => Ok(Some(self.emu.can_write(at, 1))),
+            Holds::Memory { .. } => {
+                let first = holds(&self.emu.missing(at..=at))?;
+                Ok(Some(first == Holds::Memory { writable: true }))
+            }
+        }
     }
 
     fn unlock(&mut self, at: u64, size: u64) -> std::result::Result<(), Stop> {
-        if self.emu.can_write(at, size) {
+        // The harness has memory that is always writable, and `unlock` only takes the one of the program
+        let last = at.saturating_add(size.saturating_sub(1));
+        let here = self.emu.live().is_none() || self.emu.missing(at..=last).is_empty();
+        if here && self.emu.can_write(at, size) {
             return Ok(());
         }
         let unlocked = self.emu.unlock(at, size);
@@ -1838,7 +2338,10 @@ impl Guest for Frame<'_, '_> {
             return Ok(self.emu.argument_register(index));
         }
         let at = self.argument((index as u64).saturating_mul(self.emu.word() as u64));
-        self.emu.read_word(at).map_err(|_| Stop::BadPointer(at))
+        let (mut raw, word) = ([0; 8], self.emu.word());
+        let read = self.emu.fetch(at, &mut raw[..word]);
+        read.map_err(|_| Stop::BadPointer(at))?;
+        Ok(u64::from_le_bytes(raw))
     }
 
     fn f32(&mut self, index: usize) -> std::result::Result<f32, Stop> {
@@ -1875,6 +2378,15 @@ impl Guest for Frame<'_, '_> {
 
     fn thread_block(&self) -> u64 {
         self.emu.teb()
+    }
+
+    fn knows_thread_slots(&self) -> std::result::Result<(), Stop> {
+        match self.emu.slots_unknown {
+            None => Ok(()),
+            Some(why) => Err(Stop::Refused(format!(
+                "the thread slots that the process uses aren't known, {why}"
+            ))),
+        }
     }
 
     fn print_options(&mut self) -> std::result::Result<u64, Stop> {
@@ -1942,5 +2454,153 @@ mod tests {
         // Only the start of the harness would be within reach after this image
         let (base, end) = (0x2_0010_0000, 0x2_7800_0000);
         assert_eq!(place(base, end, TRAPS, true), Some(base - TRAPS - GUARD));
+    }
+
+    #[test]
+    fn a_harness_among_the_memory_of_a_process_stays_within_reach() {
+        let (base, end, span) = (0x1_4000_0000, 0x1_4010_0000, 4 * TRAPS);
+        for (place, reach) in places(base, end, span, true).iter().zip([REACH / 2, REACH]) {
+            assert_eq!(end - place.start, reach - 1);
+            assert_eq!(place.end - span + TRAPS - base, reach - 1);
+        }
+        let limit = image::address_limit(true);
+        let [near, _] = places(limit - 2 * PAGE, limit - PAGE, span, true);
+        assert_eq!(near.end, limit);
+        let limit = image::address_limit(false);
+        assert_eq!(
+            places(0x40_0000, 0x50_0000, span, false),
+            [0..HALF, 0..limit]
+        );
+    }
+
+    /// The code of the file in an image with code and writable parts in these pages, and whether each one runs.
+    fn code_of_file(
+        code: &[Range<u64>],
+        writable: &[Range<u64>],
+    ) -> Result<Vec<(Range<u64>, bool)>> {
+        let base = 0x40_0000;
+        let of_pages = |parts: &[Range<u64>]| -> Vec<_> {
+            let part = |p: &Range<u64>| base + p.start * PAGE..base + p.end * PAGE;
+            parts.iter().map(part).collect()
+        };
+        let image = Image {
+            x64: false,
+            linker: 14,
+            base,
+            moved: 0,
+            memory: (0..600 * PAGE).map(|at| (at / PAGE) as u8).collect(),
+            sections: Vec::new(),
+            writable: of_pages(writable),
+            code: of_pages(code),
+            exports: Vec::new(),
+            imports: Vec::new(),
+            tls: None,
+        };
+        let run = Run::new(false, 0, 0..0, 0..0, 1 << 30);
+        let parts = FileCode::of_file(&image, &run)?;
+        let pages = parts.iter().map(|part| {
+            let pages = (part.at - base) / PAGE..(part.range().end - base) / PAGE;
+            for (page, raw) in pages.clone().zip(part.raw.chunks(PAGE as usize)) {
+                assert_eq!(raw, [page as u8; PAGE as usize]);
+            }
+            (pages, part.runs)
+        });
+        Ok(pages.collect())
+    }
+
+    #[test]
+    fn code_that_the_program_can_write_is_only_compared() {
+        let found = code_of_file(&[1..4, 6..9], &[2..3, 4..5, 8..12]).expect("the code");
+        assert_eq!(
+            found,
+            [
+                (1..2, true),
+                (2..3, false),
+                (3..4, true),
+                (6..8, true),
+                (8..9, false)
+            ]
+        );
+        assert_eq!(code_of_file(&[], &[1..2, 3..4]).expect("no code"), []);
+    }
+
+    #[test]
+    fn code_in_too_many_parts_is_refused() {
+        let every_other = |count: u64| -> Vec<_> { (0..count).map(|n| n * 2..n * 2 + 1).collect() };
+        let most = MAX_WRITABLE as u64;
+        assert!(code_of_file(&every_other(most), &[]).is_ok());
+        let refused = code_of_file(&every_other(most + 1), &[]).map_err(|e| e.to_string());
+        assert_eq!(
+            refused.expect_err("a refusal"),
+            "the file has code in more than 256 parts"
+        );
+        // One that isn't run from here takes nothing of the engine
+        let mixed = code_of_file(&every_other(most + 1), std::slice::from_ref(&(0..1)));
+        assert_eq!(mixed.expect("the code").len(), 257);
+    }
+
+    #[cfg(any(all(windows, target_pointer_width = "64"), target_os = "linux"))]
+    #[test]
+    fn a_range_can_be_written_only_when_every_page_of_it_can() {
+        use std::sync::atomic::AtomicU32;
+        // It is in the data of this program. After the last page of it there is one that can only be read, or nothing
+        static DATA: AtomicU32 = AtomicU32::new(1);
+        let program = std::env::current_exe().expect("a program");
+        let program = program.file_name().expect("a name").to_string_lossy();
+        let process = Process::open(std::process::id(), &program).expect("this process");
+        let at = DATA.as_ptr() as u64;
+        let parts = process.writable(at..at + (1 << 30)).expect("the data");
+        let end = parts[0].end;
+        let base = process
+            .free_range(PAGE, GUARD, 0..1 << 46)
+            .expect("an answer")
+            .expect("a free page");
+        let image = Image {
+            x64: true,
+            linker: 14,
+            base,
+            moved: 0,
+            memory: vec![0; PAGE as usize],
+            sections: Vec::new(),
+            writable: Vec::new(),
+            code: Vec::new(),
+            exports: Vec::new(),
+            imports: Vec::new(),
+            tls: None,
+        };
+        let live = Live::new(process, Vec::new(), base);
+        let mut emu = Emu::build(image, Options::default(), Some(live)).expect("it opens");
+        let writable = |range| match emu.holds(&emu.missing(range), &|| false) {
+            Ok(held) => held == Holds::Memory { writable: true },
+            Err(e) => panic!("{e}"),
+        };
+        assert!(writable(at..=end - 1));
+        assert!(!writable(end - 1..=end));
+        assert!(!writable(end - PAGE..=end));
+
+        // The time of a call ends the search as well, and no call gave any
+        emu.start_clock();
+        emu.uc.get_data().look_at_clock();
+        let frame = Frame {
+            emu: &mut emu,
+            client: &mut |_, _, _| Ok(0),
+            sp: 0,
+            error: None,
+        };
+        match Guest::can_write(&frame, at, 4) {
+            Err(Stop::Refused(why)) => assert!(why.contains("raise --max-seconds"), "{why}"),
+            other => panic!("it answered {other:?}"),
+        }
+    }
+
+    #[test]
+    fn code_in_too_many_writable_parts_is_all_writable() {
+        let code = [0x1000..0x40_0000, 0x50_0000..0x50_1000];
+        let parts = |count: u64| -> Vec<_> {
+            let starts = (1..=count).map(|n| n * 2 * PAGE);
+            starts.map(|at| at..at + PAGE).collect()
+        };
+        assert_eq!(writable_code(&code, parts(256)), parts(256));
+        assert_eq!(writable_code(&code, parts(257)), code);
     }
 }

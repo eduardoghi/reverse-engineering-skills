@@ -41,8 +41,9 @@ pub trait Guest {
     /// A zeroed block of the harness heap, or 0 when no program gets one of that size. The 16 bytes in front of it are
     /// for its header.
     fn alloc(&mut self, size: u64) -> Result<u64, Stop>;
-    /// Whether the program can write to some bytes, or `None` when they are not all mapped.
-    fn can_write(&self, at: u64, size: u64) -> Option<bool>;
+    /// Whether the program can write to the first of some bytes, or `None` when they are not all mapped. It stops when
+    /// they are, and their contents can't be known.
+    fn can_write(&self, at: u64, size: u64) -> Result<Option<bool>, Stop>;
     /// Lets the program write to the pages that hold some bytes.
     fn unlock(&mut self, at: u64, size: u64) -> Result<(), Stop>;
     /// Argument by position, one pointer sized slot each.
@@ -57,6 +58,8 @@ pub trait Guest {
     fn seed(&self) -> u64;
     /// Address of the thread environment block of the program.
     fn thread_block(&self) -> u64;
+    /// Stops when nobody knows which thread slots the program has in use.
+    fn knows_thread_slots(&self) -> Result<(), Stop>;
     /// The options that the program gives to the `printf` of the universal CRT.
     fn print_options(&mut self) -> Result<u64, Stop>;
     /// How the program rounds, as `fegetround` sees it and in the two bits of a processor, so 0 is to the nearest,

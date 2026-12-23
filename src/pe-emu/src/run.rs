@@ -20,6 +20,7 @@ use crate::emu::{
 use crate::fixes;
 use crate::image::PAGE;
 use crate::libc::{self, Builtin, Stop as Refusal};
+use crate::live::{Live, bring};
 use crate::pages::{Pages, code_at, on_page};
 use crate::{Error, Result};
 
@@ -229,7 +230,8 @@ pub enum Trouble {
     },
     /// There is no more room for translated code or for hooks, and this block is the next one to run.
     Full(u64),
-    /// A page got hooks or places where the run ends, and the code that goes into it has to be translated with them.
+    /// A page came from a process, or got hooks or places where the run ends, and the code that goes into it has to be
+    /// translated with what it has now.
     Again,
     /// The run ended in a row of instructions that is too long, and goes on from there.
     Cut(u64),
@@ -300,7 +302,7 @@ pub(crate) struct Budget {
     pub outer_time: bool,
 }
 
-fn duration(seconds: f64) -> Duration {
+pub(crate) fn duration(seconds: f64) -> Duration {
     Duration::try_from_secs_f64(seconds.clamp(0.0, 1e9)).unwrap_or_default()
 }
 
@@ -340,10 +342,21 @@ pub(crate) struct Run {
     /// The end of the last block, and the functions entered.
     trace: RefCell<Option<(u64, Listed<u64>)>>,
     reads: RefCell<Option<Reads>>,
+    /// Bytes that `--max-memory` still allows, of the whole limit.
+    memory: Cell<u64>,
+    memory_limit: u64,
+    /// The process that gives the memory that isn't here yet.
+    pub live: Option<Live>,
 }
 
 impl Run {
-    pub(crate) fn new(x64: bool, thunks: u64, traps: Range<u64>, stack: Range<u64>) -> Self {
+    pub(crate) fn new(
+        x64: bool,
+        thunks: u64,
+        traps: Range<u64>,
+        stack: Range<u64>,
+        memory: u64,
+    ) -> Self {
         Self {
             x64,
             pages: Pages::default(),
@@ -363,7 +376,30 @@ impl Run {
             blocks: RefCell::new(vec![NO_BLOCK; BLOCKS]),
             trace: RefCell::new(None),
             reads: RefCell::new(None),
+            memory: Cell::new(memory),
+            memory_limit: memory,
+            live: None,
         }
+    }
+
+    pub(crate) fn memory_left(&self) -> u64 {
+        self.memory.get()
+    }
+
+    /// Takes memory from what the limit allows, or says that there isn't enough.
+    pub(crate) fn charge(&self, bytes: u64, what: &str) -> std::result::Result<(), String> {
+        let left = self.memory.get().checked_sub(bytes).ok_or_else(|| {
+            let limit = self.memory_limit >> 20;
+            format!(
+                "{what} needs {bytes} bytes and the limit of {limit} MiB is reached, raise --max-memory"
+            )
+        })?;
+        self.memory.set(left);
+        Ok(())
+    }
+
+    pub(crate) fn release(&self, bytes: u64) {
+        self.memory.set(self.memory.get().saturating_add(bytes));
     }
 
     /// Adds the hooks that stay.
@@ -372,13 +408,24 @@ impl Run {
         // Every block but the first one that runs, also the ones without instructions, which are where a run ends
         uc.add_edge_gen_hook(1, 0, |uc, block, _| uc.get_data().new_block(block.pc))?;
         uc.add_mem_hook(HookType::MEM_INVALID, 1, 0, |uc, kind, at, size, _| {
+            if let Some(live) = &uc.get_data().live {
+                live.forget_why();
+            }
+            let protected = matches!(kind, MemType::WRITE_PROT | MemType::FETCH_PROT);
+            let came = !protected && bring(uc, at, size as u64);
             let kind = match kind {
                 MemType::WRITE_UNMAPPED | MemType::WRITE_PROT => Access::Write,
                 MemType::FETCH_UNMAPPED | MemType::FETCH_PROT => Access::Fetch,
                 _ => Access::Read,
             };
+            if came && kind != Access::Fetch {
+                return true;
+            }
             let run = uc.get_data();
-            run.halt(if kind == Access::Fetch && run.is_import(at) {
+            run.halt(if came {
+                // The code of the page has to be looked at before any of it is translated
+                Trouble::Again
+            } else if kind == Access::Fetch && run.is_import(at) {
                 Trouble::Thunk(at)
             } else {
                 Trouble::Access { kind, at, size }
@@ -1355,6 +1402,7 @@ impl Emu {
         sp: u64,
         client: &mut Client,
     ) -> Result<u64> {
+        self.forget_why();
         let mut frame = Frame {
             emu: self,
             client,
@@ -1376,7 +1424,11 @@ impl Emu {
                     import_name(import),
                     import.slot
                 ),
-                None => format!("{name} got a bad pointer, {p:#x}, from {caller}"),
+                None => {
+                    let why = self.why_not_brought().map(|why| format!("\n  {why}"));
+                    let why = why.unwrap_or_default();
+                    format!("{name} got a bad pointer, {p:#x}, from {caller}{why}")
+                }
             },
             (None, Refusal::Refused(why)) => format!("{name} stopped, {why}, called from {caller}"),
         }))

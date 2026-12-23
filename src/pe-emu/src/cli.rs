@@ -8,9 +8,10 @@ use std::process::ExitCode;
 
 use lexopt::{Arg as Opt, Parser, ValueExt};
 
-use crate::emu::{Emu, Limits, Options, integer};
-use crate::run::{Arg, Call, Conv, Ret, Returned};
-use crate::{Error, Result, image, serve};
+use crate::emu::{Emu, Limits, Options, integer, moved};
+use crate::live::{CodeFrom, Live, Source};
+use crate::run::{Arg, Call, Conv, Ret, Returned, duration};
+use crate::{Error, Image, Result, diff, image, serve};
 
 const USAGE: &str = "\
 Run functions of a Windows PE file (x86 or x64) in an emulator, outside the program.
@@ -20,6 +21,7 @@ that needs something missing stops with a report of what it read and where the p
 
     pe-emu call FILE ADDR [options]     run one function and print what it returned and changed
     pe-emu serve FILE [options]         answer requests on standard input, one JSON object per line
+    pe-emu diff FILE --pid PID          list the functions whose code differs in a process, such as hooks and patches
 
 ADDR is a number or a name, of an export, of --names or of a block of --alloc. An offset can come after it, as in
 obj+0x78. A value of the type ptr is written in the same way.
@@ -35,18 +37,32 @@ Options of call
     --conv NAME                 cdecl, stdcall, thiscall, fastcall or borland, for x86
     --reads                     also list the fields of the blocks that the function read
 
-Options of both
+Options of call and serve
     --names FILE                lines \"0xADDR Name\", with names to use as ADDR and to read in the output. The addresses
-                                are those of the program at its own base, and move with --base
+                                are those of the program at its own base, and move with --base and with the process of
+                                --pid
     --base ADDR                 load the image at another address, with its relocations
     --fpcw WORD                 x87 control word at the start of a call, 0x27F by default
     --max-instructions N        of each call, 200000000 by default
-    --max-seconds N             of each call, 10 by default
-    --max-memory MIB            of emulated memory and snapshots, 1024 by default
+    --max-seconds N             of each call, and to list the modules of a process, 10 by default
+    --max-memory MIB            of emulated memory, snapshots and pages of a process, 1024 by default
     --heap BYTES                of the blocks that alloc and malloc give, 16 MiB by default
 
-The exit status is 0 when the function returned, 1 when it stopped with a fault, 2 for a wrong command line or a file
-that can't be used, and 141 when the reader of the output stopped early.
+Options to use a process that has FILE loaded, which is only read and keeps running
+    --pid PID                   take the data from this process, and all the memory that the code reaches. It has to
+                                belong to the same user and to have this same build of FILE loaded. ADDR and the
+                                output have the addresses of the process
+    --process NAME              the program that the process runs, when it isn't FILE
+    --code file|live            run the code of FILE (default), or the one of the process with its hooks and patches.
+                                A section that is code and that the program can write is always the one of the process,
+                                and a built-in function answers its import whatever address the process has for it
+
+Options of diff, besides --pid, --process, --names, --max-memory and --max-seconds
+    --only TEXT                 only the functions whose name or address has the text
+    --limit N                   how many functions to list, 100 by default
+
+The exit status is 0 when the function returned or diff compared the code, 1 when the function stopped with a fault, 2
+for a wrong command line or a file or process that can't be used, and 141 when the reader of the output stopped early.
 ";
 
 const MAX_NAMES_FILE: u64 = 256 << 20;
@@ -95,6 +111,13 @@ struct Wanted {
     reads: bool,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Command {
+    Call,
+    Serve,
+    Diff,
+}
+
 fn run(mut parser: Parser) -> Result<u8> {
     let command = match parser.next()? {
         Some(Opt::Value(command)) => command.string()?,
@@ -103,14 +126,16 @@ fn run(mut parser: Parser) -> Result<u8> {
             return Ok(0);
         }
         Some(other) => return Err(other.unexpected().into()),
-        None => return wrong("a command is missing, use call or serve, or --help".into()),
+        None => return wrong("a command is missing, use call, serve or diff, or --help".into()),
     };
-    let call = match command.as_str() {
-        "call" => true,
-        "serve" => false,
+    let command = match command.as_str() {
+        "call" => Command::Call,
+        "serve" => Command::Serve,
+        "diff" => Command::Diff,
         "run" => return wrong("run is a command of the launcher in bin/pe-emu".into()),
         _ => return wrong(format!("there is no command called {command}")),
     };
+    let (call, diff) = (command == Command::Call, command == Command::Diff);
     let (mut options, mut names) = (Options::default(), None);
     let mut wanted = Wanted {
         this: None,
@@ -122,18 +147,34 @@ fn run(mut parser: Parser) -> Result<u8> {
         conv: None,
         reads: false,
     };
+    let (mut pid, mut program, mut code) = (None, None, None);
+    let (mut only, mut limit) = (None, 100);
     let (mut file, mut addr) = (None::<PathBuf>, None);
     while let Some(option) = parser.next()? {
         match option {
             Opt::Value(value) if file.is_none() => file = Some(value.into()),
             Opt::Value(value) if call && addr.is_none() => addr = Some(value.string()?),
             Opt::Long("names") => names = Some(PathBuf::from(parser.value()?)),
-            Opt::Long("base") => options.base = Some(integer(&parser.value()?.string()?)?),
-            Opt::Long("fpcw") => {
+            Opt::Long("pid") => {
+                pid = Some(narrow(
+                    "the number of a process",
+                    integer(&parser.value()?.string()?)?,
+                )?)
+            }
+            Opt::Long("process") => program = Some(parser.value()?.string()?),
+            Opt::Long("code") if !diff => {
+                code = Some(choice(&mut parser, "code", CodeFrom::parse)?)
+            }
+            Opt::Long("only") if diff => only = Some(parser.value()?.string()?),
+            Opt::Long("limit") if diff => {
+                limit = narrow("--limit", integer(&parser.value()?.string()?)?)?
+            }
+            Opt::Long("base") if !diff => options.base = Some(integer(&parser.value()?.string()?)?),
+            Opt::Long("fpcw") if !diff => {
                 options.fpcw = narrow("--fpcw", integer(&parser.value()?.string()?)?)?
             }
-            Opt::Long("heap") => options.heap = integer(&parser.value()?.string()?)?,
-            Opt::Long("max-instructions") => {
+            Opt::Long("heap") if !diff => options.heap = integer(&parser.value()?.string()?)?,
+            Opt::Long("max-instructions") if !diff => {
                 options.limits.instructions = integer(&parser.value()?.string()?)?;
             }
             Opt::Long("max-seconds") => {
@@ -174,10 +215,28 @@ fn run(mut parser: Parser) -> Result<u8> {
     if call && addr.is_none() {
         return wrong("the address of the function is missing".into());
     }
-    let open = |mut options: Options| {
-        if let Some(names) = names {
-            options.names = read_names(&names)?;
+    let source = match (pid, program, code) {
+        (Some(pid), program, code) => Some(Source {
+            pid,
+            program,
+            code: code.unwrap_or(CodeFrom::File),
+        }),
+        (None, None, None) if diff => {
+            return wrong("diff needs the number of the process, in --pid".into());
         }
+        (None, None, None) => None,
+        _ => return wrong("--process and --code need the number of the process, in --pid".into()),
+    };
+    let read_names = || names.as_deref().map_or(Ok(BTreeMap::new()), read_names);
+    if let (true, Some(source)) = (diff, &source) {
+        let limits = &options.limits;
+        let text = compared(&file, source, limits, read_names()?, only.as_deref(), limit)?;
+        io::stdout().write_all(text.as_bytes())?;
+        return Ok(0);
+    }
+    let open = |mut options: Options| {
+        options.names = read_names()?;
+        options.process = source;
         Emu::open(&file, options)
     };
     let Some(addr) = addr else {
@@ -196,6 +255,26 @@ fn run(mut parser: Parser) -> Result<u8> {
     let (text, status) = call_once(&mut open(options)?, &addr, &wanted)?;
     io::stdout().write_all(text.as_bytes())?;
     Ok(status)
+}
+
+/// Text of `diff`.
+fn compared(
+    file: &Path,
+    source: &Source,
+    limits: &Limits,
+    names: BTreeMap<u64, String>,
+    only: Option<&str>,
+    limit: usize,
+) -> Result<String> {
+    let data = image::read_file(file)?;
+    let time = duration(limits.seconds);
+    let live = Live::open(file, &data, source, time)?;
+    let image = Image::load(&data, Some(live.base), limits.memory)?;
+    let mut names = moved(names, image.moved);
+    for (at, name) in &image.exports {
+        names.entry(*at).or_insert_with(|| name.clone());
+    }
+    diff::report(&live, &image, &names, only, limit, time)
 }
 
 fn choice<T>(parser: &mut Parser, what: &str, parse: fn(&str) -> Option<T>) -> Result<T> {

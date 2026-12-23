@@ -305,6 +305,30 @@ fn thread_slots() {
 }
 
 #[test]
+fn thread_slots_of_a_process() {
+    for pointer in BOTH {
+        let mut mock = Mock::new(pointer);
+        let all_but_two = !(1u64 << 5 | 1 << 63);
+        mock.seed[8..16].copy_from_slice(&all_but_two.to_le_bytes());
+        for index in [5, 63] {
+            assert_eq!(with_error(&mut mock, "TlsAlloc", &[]), (index, 1234));
+        }
+        assert!(refused(&mut mock, "TlsAlloc", &[]).contains("taken"));
+        // One that the process had
+        assert_eq!(with_error(&mut mock, "TlsFree", &[0]), (1, 1234));
+        assert_eq!(with_error(&mut mock, "TlsAlloc", &[]), (0, 1234));
+
+        mock.slots = Err(Stop::Refused("nobody knows".into()));
+        for (name, args) in [("TlsAlloc", &[][..]), ("TlsFree", &[0])] {
+            assert!(refused(&mut mock, name, args).contains("nobody knows"));
+        }
+        assert_eq!(call(&mut mock, "TlsSetValue", &[1, 9]), 1);
+        assert_eq!(call(&mut mock, "TlsGetValue", &[1]), 9);
+        assert_eq!(call(&mut mock, "FlsAlloc", &[0]), 1);
+    }
+}
+
+#[test]
 fn fiber_slots() {
     for pointer in BOTH {
         let mut mock = Mock::new(pointer);

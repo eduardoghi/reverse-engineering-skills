@@ -41,7 +41,7 @@ const THREAD_SLOTS_END: u32 = 1088;
 const FIBER_SLOTS_END: u32 = 4080;
 
 /// Offsets in the bytes of the harness, after the seed of `rand` and `errno`.
-const THREAD_SLOTS_USED: u64 = 8;
+pub(crate) const THREAD_SLOTS_USED: u64 = 8;
 const FIBER_SLOTS_USED: u64 = 16;
 const FIBER_CALLBACKS: u64 = 24;
 const FIBER_VALUES: u64 = 32;
@@ -299,13 +299,10 @@ fn virtual_protect(guest: &mut dyn Guest, _: Crt) -> Result<Value, Stop> {
     if size == 0 || (new & 0xFF).count_ones() != 1 {
         return fail(guest, ERROR_INVALID_PARAMETER);
     }
-    if guest.can_write(at, size).is_none() {
-        return fail(guest, ERROR_INVALID_ADDRESS);
-    }
-    let old = if guest.can_write(at, 1) == Some(true) {
-        PAGE_EXECUTE_READWRITE
-    } else {
-        PAGE_EXECUTE_READ
+    let old = match guest.can_write(at, size)? {
+        None => return fail(guest, ERROR_INVALID_ADDRESS),
+        Some(true) => PAGE_EXECUTE_READWRITE,
+        Some(false) => PAGE_EXECUTE_READ,
     };
     if new & PAGE_WRITES != 0 {
         guest.unlock(at, size)?;
@@ -366,6 +363,7 @@ fn past_the_slots(function: &str, index: u32) -> Stop {
 }
 
 fn tls_alloc(guest: &mut dyn Guest, _: Crt) -> Result<Value, Stop> {
+    guest.knows_thread_slots()?;
     let index = take_slot(guest, THREAD_SLOTS_USED, 0, "TlsAlloc")?;
     let slot = thread_slot(guest, index)?;
     write_pointer(guest, slot, 0)?;
@@ -374,6 +372,7 @@ fn tls_alloc(guest: &mut dyn Guest, _: Crt) -> Result<Value, Stop> {
 
 fn tls_free(guest: &mut dyn Guest, _: Crt) -> Result<Value, Stop> {
     let index = dword_argument(guest, 0)?;
+    guest.knows_thread_slots()?;
     let (address, bits) = harness(guest, THREAD_SLOTS_USED)?;
     if !set_in(bits, index) {
         return fail(guest, ERROR_INVALID_PARAMETER);

@@ -8,6 +8,7 @@ use std::io::{self, BufRead, Read, Write};
 use serde_json::{Map, Value, json};
 
 use crate::emu::{Emu, MAX_READ, Target};
+use crate::live::CodeFrom;
 use crate::run::{Arg, Call, Conv, Listed, Ret, Returned};
 use crate::{Error, Result};
 
@@ -225,7 +226,7 @@ pub fn serve(emu: &mut Emu, input: &mut dyn BufRead, output: &mut dyn Write) -> 
         output,
         ended: false,
     };
-    let hello = json!({
+    let mut hello = json!({
         "protocol": 1,
         "x64": emu.x64(),
         "base": emu.base(),
@@ -233,6 +234,9 @@ pub fn serve(emu: &mut Emu, input: &mut dyn BufRead, output: &mut dyn Write) -> 
         "teb": emu.teb(),
         "heap": emu.heap(),
     });
+    if let Some(pid) = emu.pid() {
+        hello["pid"] = pid.into();
+    }
     session.send(&hello.to_string())?;
     while let Some(line) = session.line()? {
         let reply = line.and_then(|line| session.answer(emu, Fields::parse(&line)?));
@@ -451,7 +455,7 @@ fn simple(emu: &mut Emu, op: &str, mut fields: Fields) -> Result<String> {
         "read" => {
             let (at, size) = (fields.place(emu)?, required("size", fields.count("size")?)?);
             fields.done()?;
-            json!({ "data": to_hex(&emu.read(at, size)?) })
+            json!({ "data": to_hex(&emu.bring_and_read(at, size)?) })
         }
         "write" | "patch" => {
             let (at, data) = (fields.place(emu)?, fields.bytes("data")?);
@@ -527,6 +531,35 @@ fn simple(emu: &mut Emu, op: &str, mut fields: Fields) -> Result<String> {
                 .map(|c| json!([c.at, to_hex(&c.old), to_hex(&c.new)]))
                 .collect();
             json!({ "changes": changes, "more": more })
+        }
+        "use_code" => {
+            let which = fields.take("which", "file or live", |v| CodeFrom::parse(v.as_str()?))?;
+            fields.done()?;
+            emu.use_code(required("which", which)?)?;
+            json!({})
+        }
+        "code_changes" => {
+            let limit = fields.count("limit")?.unwrap_or(1000).min(MAX_CHANGES);
+            fields.done()?;
+            let found = emu.code_changes(limit as usize)?;
+            let changes: Vec<_> = found
+                .changes
+                .iter()
+                .map(|c| json!([c.at, to_hex(&c.file), to_hex(&c.memory)]))
+                .collect();
+            let jumps = found
+                .changes
+                .iter()
+                .filter_map(|c| Some((c.at, c.jump.as_ref()?)));
+            let targets: Vec<_> = jumps
+                .map(|(at, jump)| json!([at, jump.to, emu.jump_place(jump)]))
+                .collect();
+            let unread: Vec<_> = found
+                .unread
+                .iter()
+                .map(|r| json!([r.start, r.end - r.start]))
+                .collect();
+            json!({ "changes": changes, "targets": targets, "unread": unread, "more": found.more })
         }
         "where" => {
             let at = fields.place(emu)?;

@@ -2,7 +2,7 @@
 """Run functions of a Windows PE file (x86 or x64) in an emulator, outside the program.
 
 The emulator is the executable in bin/native/<os>-<arch>/, written by src/pe-emu/build.py. This launcher passes call,
-serve and their options to it, and adds run, which starts serve and gives a Python script an Emu that talks to it.
+serve, diff and their options to it, and adds run, which starts serve and gives a Python script an Emu that talks to it.
 Nothing is compiled or downloaded here.
 """
 import contextlib
@@ -30,15 +30,16 @@ TYPES = {'u8': 'B', 'i8': 'b', 'u16': 'H', 'i16': 'h', 'u32': 'I', 'i32': 'i', '
          'f32': 'f', 'f64': 'd'}
 M64 = (1 << 64) - 1
 INT_ARGS = ('rcx', 'rdx', 'r8', 'r9')
-OPTIONS = ('names', 'base', 'fpcw', 'heap', 'max-instructions', 'max-seconds', 'max-memory')
+OPTIONS = ('names', 'base', 'fpcw', 'heap', 'max-instructions', 'max-seconds', 'max-memory', 'pid', 'process', 'code')
 CASES = 1 << 14     # in one request, which has a limit of values
 CTRL_C = 0xC000013A, -signal.SIGINT     # exit status of a process that it ended
 READER_STOPPED = 141    # what a shell reports for a program that SIGPIPE ends, also given by the executable
 RUN_HELP = """\
     pe-emu run FILE SCRIPT [ARGS...]    run a Python script that gets emu, Emu, F32, F64, I64 and Fault
 
-run takes the options of both, before SCRIPT. A script opens another file with Emu(path), which takes them as names=,
-base=, fpcw=, heap=, max_instructions=, max_seconds= and max_memory=, and none from the command line.
+run takes the options of call and serve and those of a process, before SCRIPT. A script opens another file with
+Emu(path), which takes them as names=, base=, fpcw=, heap=, max_instructions=, max_seconds=, max_memory=, pid=, process=
+and code=, and none from the command line.
 """
 
 
@@ -170,7 +171,9 @@ class Emu:
     """A PE file in a pe-emu server of its own.
 
     names is a file of "0xADDR Name" lines or a dict {address: name}, with the addresses of the file, which move with
-    base. The other options are those of the command line, as in max_seconds=60 or base=0x10000000.
+    base. The other options are those of the command line, as in max_seconds=60 or base=0x10000000. With pid, the base,
+    the data and the memory that the code reaches come from that process, which is only read. The server never sees what
+    the process does to a page after it came.
 
     An addr or a target can also be a text, as in the command line, with the name of an export or one of names. So
     emu.call('Total') and emu.read('g_rates+8', 'f64') work. The this and the arguments of a call are always numbers.
@@ -196,7 +199,7 @@ class Emu:
             self.close()
             raise ValueError(hello['error'])
         self.x64, self.base, self.size = hello['x64'], hello['base'], hello['size']
-        self.teb, self.heap = hello['teb'], hello['heap']
+        self.teb, self.heap, self.pid = hello['teb'], hello['heap'], hello.get('pid')
         self.ptr, self.word = (8, 'u64') if self.x64 else (4, 'u32')
         self._handlers, self._depth = [], 0
         self._states, self._forgotten = weakref.WeakSet(), []
@@ -301,7 +304,7 @@ class Emu:
         self._request('patch', addr=addr, data=bytes(code).hex())
 
     def unlock(self, addr, size):
-        """Let the code write to pages of the image that are read-only, as VirtualProtect does."""
+        """Let the code write to pages of the image or of the process that are read-only, as VirtualProtect does."""
         self._request('unlock', addr=addr, size=size)
 
     def where(self, addr):
@@ -325,7 +328,8 @@ class Emu:
     # Replacing functions
     def callback(self, fn, ret='int', pops=None):
         """Address that runs fn(emu, args) when the code calls it. A text gives that function of the C library or of
-        Windows, which knows its result and what it pops."""
+        Windows, which knows its result and what it pops. With pid, 'EncodePointer' and 'DecodePointer' are the ones
+        of the process, which use its secret."""
         if isinstance(fn, str):
             return self._request('callback', builtin=fn, pops=pops)['addr']
         return self._request('callback', handler=self._register(fn, ret), ret=ret, pops=pops)['addr']
@@ -344,6 +348,28 @@ class Emu:
 
     def stub_calls(self, addr):
         return self._request('stub_calls', addr=addr)['count']
+
+    # The code of the process
+    def use_code(self, which):
+        """Run the code of the 'file' or the one that the process has now ('live'), over the same data. Replaced
+        functions stay replaced, and what patch wrote over the code goes away, also in the snapshots.
+
+        A section that is code and that the program can also write only comes from the process. With 'live' it comes
+        again, variables included, so what the calls wrote there goes away as well. With 'file' it stays as it is."""
+        self._request('use_code', which=which)
+
+    def code_changes(self, limit=1000):
+        """Code that differs between the file and the process now, as (address, file, process, target). target says
+        where the jump or call that is there leads, and is None without one."""
+        reply = self._request('code_changes', limit=limit)
+        for address, size in reply['unread']:
+            print(f"pe-emu: the process doesn't let {size:#x} bytes at {address:#x} be read, so they weren't compared",
+                  file=sys.stderr)
+        if reply['more']:
+            print(f'pe-emu: only the first {len(reply["changes"])} changes of the code are listed', file=sys.stderr)
+        targets = {address: text for address, _, text in reply['targets']}
+        return [(address, bytes.fromhex(old), bytes.fromhex(new), targets.get(address))
+                for address, old, new in reply['changes']]
 
     # State
     def snapshot(self):

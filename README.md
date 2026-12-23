@@ -62,8 +62,10 @@ and game files. New skills get added as they're needed.
 - `bin/pe-emu` runs functions of x86 and x64 PE files in the Unicorn emulator, over the globals, tables and callees
   of the file, which never runs natively. It calls one function from the command line and prints what it returned
   and changed (`call`), or gives a Python script the whole program to set up, sweep and compare (`run`). A fault says
-  which pointer is missing and where it came from. Every call is limited in instructions, time and memory. It is
-  written in Rust, so build it once as described under Setup.
+  which pointer is missing and where it came from. Every call is limited in instructions, time and memory. With
+  `--pid` it takes the data from a process that already runs the file, and `pe-emu diff` lists the functions whose code
+  in that process isn't the one of the file. It only reads, and only a process of the same user, given by its number,
+  that has the same build of the file loaded. It is written in Rust, so build it once as described under Setup.
 - `bin/kismet-trace`: reads Unreal Engine blueprint bytecode from a CUE4Parse JSON export. Prints the
   functions as pseudocode with the start of each event marked (`list`), lists the events (`events`)
   and follows one event through the jumps of the ubergraph, branch by branch (`follow`).
