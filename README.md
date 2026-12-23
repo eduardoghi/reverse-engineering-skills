@@ -324,7 +324,7 @@ kismet-trace list Level.umap.json --hide DoOnce
 kismet-trace follow Level.umap.json OnDoorOpened
 
 ue-locres Game.locres "old door"
-ue-save props slot1.sav --oodle oodle-data-shared.dll --depth 1
+ue-save props slot1.sav --oodle /path/to/oodle-data-shared.dll --depth 1
 bpl-xref vmt app.exe TFORDEREDIT
 bpl-xref vcall app.bpl 0x0045b2c4 --with vcl70.bpl
 
