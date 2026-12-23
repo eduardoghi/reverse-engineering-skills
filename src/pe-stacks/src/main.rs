@@ -9,6 +9,7 @@ mod maps;
 mod pe;
 mod perfdata;
 mod report;
+mod zst;
 
 use std::fs::{self, File};
 use std::io::{self, BufWriter, ErrorKind, Write};

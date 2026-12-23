@@ -47,7 +47,7 @@ options:
   -h, --help       show this help and exit
   --version        show the version and exit
 
-The recording is a file that perf record wrote. One compressed with -z or written with --threads isn't read. One that perf
+The recording is a file that perf record wrote, compressed with -z or not. One written with --threads isn't read. One that perf
 wrote to a pipe, with -o -, doesn't say where it ends, so when it was cut between two records nothing tells that it was.
 
 The exit code is 0 with a report, 1 without one and 2 for a wrong command line. A report can be of part of what was asked for,
@@ -57,7 +57,8 @@ then read up to where it stops. Messages on stderr say which images those were.
 
 Limits, past which the exit code is 1: 64 MiB of maps, 4096 mapped images, 4 Mi exports, 1 Mi different frames with
 128 MiB of text, 1 Mi different paths with 16 Mi frames, 1 Mi seconds with samples, samples of 1 Mi processes and a report of
-1 GiB. An image with more than 512 sections isn't read.
+1 GiB. Compressed data can expand to 256 MiB plus 8192 times its size, up to 64 GiB. An image with more than 512 sections isn't
+read.
 ";
 
 pub struct Args {

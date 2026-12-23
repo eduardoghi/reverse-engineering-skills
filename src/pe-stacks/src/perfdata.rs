@@ -5,7 +5,8 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, BufReader, ErrorKind, Read, Seek, SeekFrom};
 
-use crate::bytes::{u32_at, u64_at};
+use crate::bytes::{u16_at, u32_at, u64_at};
+use crate::zst::Zstd;
 
 const RECORD_LOST: u32 = 2;
 const RECORD_SAMPLE: u32 = 9;
@@ -249,6 +250,7 @@ impl Recording {
             lost_samples: 0,
         };
         let mut whole = true;
+        let mut zstd = Zstd::new();
         let mut body = Vec::new();
         while data.limit() > 0 {
             let kind = match next_record(&mut data, &mut body) {
@@ -259,11 +261,25 @@ impl Recording {
                 }
                 Err(error) => return Err(failed(error)),
             };
-            if matches!(kind, RECORD_COMPRESSED | RECORD_COMPRESSED2) {
-                return Err("compressed recordings aren't read. Record without -z".to_string());
+            let compressed = match kind {
+                RECORD_COMPRESSED => Some(body.as_slice()),
+                RECORD_COMPRESSED2 => {
+                    let mut fields = Fields(&body);
+                    Some(
+                        fields
+                            .u64()
+                            .and_then(|size| fields.bytes(size))
+                            .ok_or(DAMAGED)?,
+                    )
+                }
+                _ => None,
+            };
+            match compressed {
+                Some(chunk) => zstd.feed(chunk, &mut |out| records.take_whole(out))?,
+                None => records.take(kind, &body)?,
             }
-            records.take(kind, &body)?;
         }
+        whole &= zstd.finish(&mut |out| records.take_whole(out))?;
         if !whole && self.format == Format::Finished {
             return Err(DAMAGED.to_string());
         }
@@ -391,6 +407,24 @@ impl<F: FnMut(Sample) -> Result<(), String>> Records<F> {
             }
             _ => {}
         }
+        Ok(())
+    }
+
+    /// Takes the whole records at the start of decompressed bytes and leaves the rest.
+    fn take_whole(&mut self, data: &mut Vec<u8>) -> Result<(), String> {
+        let mut used = 0;
+        while let Some(rest) = data.get(used..)
+            && let (Some(kind), Some(size)) = (u32_at(rest, 0), u16_at(rest, 6))
+        {
+            let size = usize::from(size);
+            if size < 8 {
+                return Err(DAMAGED.to_string());
+            }
+            let Some(body) = rest.get(8..size) else { break };
+            self.take(kind, body)?;
+            used += size;
+        }
+        data.drain(..used);
         Ok(())
     }
 }
