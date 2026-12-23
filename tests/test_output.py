@@ -131,7 +131,7 @@ class Output(unittest.TestCase):
         for case in self.text_cases:
             with self.subTest(case[0]):
                 code, _, err = self.output([*case[:-1], missing], PYTHONIOENCODING="ascii:strict", PYTHONUTF8="1")
-                self.assertIn(b"No such file or directory", err)
+                self.assertIn(os.path.basename(self.folder.name).encode(), err, "it doesn't name the file")
                 self.assertEqual(code, self.output([*case[:-1], missing])[0])
 
     def test_a_reader_that_stops_early_is_not_an_error(self):
