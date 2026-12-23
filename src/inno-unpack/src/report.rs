@@ -8,11 +8,11 @@ use crate::output::{Output, hex};
 use crate::setup::{Entry, Setup, header, windows_version};
 use crate::table::{self, TABLE_ID};
 
-const FILE_DEST: usize = 1;
+pub const FILE_DEST: usize = 1;
 const FILE_SOURCE: usize = 0;
 const FILE_REGSERVER: u8 = 1 << 4;
 /// foDontCopy and foDontVerifyChecksum, in the third byte of the options.
-const FILE_DONTVERIFY: u8 = 1 << 7;
+pub const FILE_DONTVERIFY: u8 = 1 << 7;
 const FILE_FLAGS: [(u8, &str); 2] = [
     (1 << 3, "dontcopy"),
     (FILE_DONTVERIFY, "dontverifychecksum"),

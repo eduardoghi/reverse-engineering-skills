@@ -8,6 +8,32 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::{Command, Output};
 
+#[derive(Clone)]
+struct File {
+    name: String,
+    /// Where the chunk is, and where the file is inside it.
+    chunk: u32,
+    start: u64,
+    size: u64,
+    chunk_size: u64,
+    /// Whether it is another entry for the data of the file before it.
+    repeated: bool,
+    /// Whether Setup installs it with a wrong hash.
+    unchecked: bool,
+}
+
+fn file(name: &str, chunk: u32, size: u64) -> File {
+    File {
+        name: name.to_owned(),
+        chunk,
+        start: 0,
+        size,
+        chunk_size: size,
+        repeated: false,
+        unchecked: false,
+    }
+}
+
 fn checked(data: &[u8]) -> Vec<u8> {
     [&crc32fast::hash(data).to_le_bytes(), data].concat()
 }
@@ -25,10 +51,39 @@ fn stored(data: &[u8], locations: &[u8]) -> Vec<u8> {
     [id, block(data), block(locations)].concat()
 }
 
-/// The metadata of an installer without files.
-fn setup() -> Vec<u8> {
-    // The strings, the fixed part and the count of each list of wizard images.
-    stored(&[0; 4 * (33 + 4) + 177 + 8], &[])
+/// The metadata of an installer.
+fn setup(files: &[File]) -> Vec<u8> {
+    let count = (files.len() as i32).to_le_bytes();
+    let mut fixed = [0; 177];
+    // The counts of the files and of their locations.
+    fixed[7 * 4..8 * 4].copy_from_slice(&count);
+    fixed[8 * 4..9 * 4].copy_from_slice(&count);
+    let mut data = vec![0; 4 * (33 + 4)];
+    data.extend(fixed);
+    let mut locations = Vec::new();
+    for (index, file) in files.iter().enumerate() {
+        let name: Vec<u8> = file
+            .name
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        data.extend([0; 4]); // the source
+        data.extend((name.len() as u32).to_le_bytes());
+        data.extend(name);
+        data.extend([0; 4 * 8 + 20]);
+        data.extend((index as u32 - u32::from(file.repeated)).to_le_bytes());
+        data.extend([0; 40 - 24]);
+        data.extend([u8::from(file.unchecked) << 7, 0, 0]);
+        let start = locations.len();
+        locations.extend([0; 8]); // slices
+        locations.extend(file.chunk.to_le_bytes());
+        for number in [file.start, file.size, file.chunk_size] {
+            locations.extend(number.to_le_bytes());
+        }
+        locations.resize(start + 87, 0);
+    }
+    data.extend([0; 8]); // no wizard images
+    stored(&data, &locations)
 }
 
 /// The offset table of an installer whose metadata and data start at these positions.
@@ -43,10 +98,10 @@ fn table(setup: usize, data: usize) -> Vec<u8> {
     table
 }
 
-/// A file without PE headers.
-fn installer(data: &[u8]) -> Vec<u8> {
-    let setup = setup();
-    [table(64, 64 + setup.len()), setup, data.to_vec()].concat()
+/// A file without PE headers. The chunks are what comes after `zlb`, each at the position that its files have.
+fn installer(files: &[File], chunks: &[u8]) -> Vec<u8> {
+    let setup = setup(files);
+    [table(64, 64 + setup.len()), setup, chunks.to_vec()].concat()
 }
 
 /// A program with its table in resource 11111, which is in the section at 0x1000. The section at 0x2000 holds the other
@@ -96,7 +151,7 @@ fn program(wide: bool, relocations: &[u8], tls_index: u32) -> Vec<u8> {
         put(RESOURCES + 0x18 * level + 12, &entry.concat());
     }
     put(RESOURCES + 0x48, &[word(0x1100), word(64)].concat());
-    let setup = setup();
+    let setup = setup(&[]);
     put(RESOURCES + 0x100, &table(0x800, 0x800 + setup.len()));
     [data, setup].concat()
 }
@@ -133,7 +188,11 @@ fn run(args: &[&OsStr]) -> Output {
 /// Runs a command on an installer and returns the exit code, stdout and the last line of stderr.
 fn read(folder: &Folder, command: &str, data: &[u8]) -> (Option<i32>, String, String) {
     let path = folder.write("setup.exe", data);
-    let args = [command.as_ref(), path.as_os_str()];
+    let target = folder.0.join("out");
+    let mut args = vec![command.as_ref(), path.as_os_str()];
+    if command == "extract" {
+        args.push(target.as_os_str());
+    }
     let output = run(&args);
     let text = |raw: Vec<u8>| String::from_utf8(raw).unwrap();
     let last = text(output.stderr).lines().last().map(str::to_owned);
@@ -141,6 +200,122 @@ fn read(folder: &Folder, command: &str, data: &[u8]) -> (Option<i32>, String, St
         .unwrap_or_default()
         .replace(&path.display().to_string(), "FILE");
     (output.status.code(), text(output.stdout), message)
+}
+
+#[test]
+fn chunks_that_overlap_are_read() {
+    let folder = Folder::new("overlap");
+    // They have no digest to match.
+    let files = [file("a", 0, 8), file("b", 8, 4)].map(|file| File {
+        unchecked: true,
+        ..file
+    });
+    let data = installer(&files, b"zlb\x1a\x07\x07\x07\x07zlb\x1a\x09\x09\x09\x09");
+    assert_eq!(read(&folder, "extract", &data).0, Some(1));
+    let written = |name| fs::read(folder.0.join("out").join(name)).unwrap();
+    assert_eq!(written("a"), b"\x07\x07\x07\x07zlb\x1a");
+    assert_eq!(written("b"), [9; 4]);
+}
+
+#[test]
+fn data_that_files_share_has_a_limit() {
+    let folder = Folder::new("shared");
+    const LIMIT: u64 = 1 << 32;
+    let sized = |name, chunk, chunk_size| File {
+        chunk_size,
+        ..file(name, chunk, 1)
+    };
+    for (more, refused) in [(0, false), (1, true)] {
+        // The last byte of a chunk, twice.
+        let last = File {
+            start: LIMIT - 1 + more,
+            ..file("last", 0, 1)
+        };
+        // Two chunks inside another, each with its size and the byte that its file has.
+        let inside = [sized("a", 12, 1), sized("b", 50, LIMIT - 3 + more)];
+        // The first byte of a chunk, twice.
+        let first = sized("first", 0, LIMIT + more);
+        for files in [
+            vec![last.clone(), last],
+            vec![first.clone(), first],
+            [&[sized("around", 0, 100)], &inside[..]].concat(),
+        ] {
+            let (code, _, message) = read(&folder, "extract", &installer(&files, b"zlb\x1a"));
+            assert_eq!(code, Some(2));
+            assert_eq!(message.contains("overlap"), refused, "{message}");
+            assert_eq!(fs::read_dir(folder.0.join("out")).unwrap().count(), 0);
+        }
+    }
+}
+
+#[test]
+fn files_that_disagree_on_their_chunk_are_refused() {
+    let folder = Folder::new("disagree");
+    let chunk = [b"zlb\x1a", &[7; 8][..]].concat();
+    let whole = file("a", 0, 8);
+    let shorter = File {
+        size: 4,
+        ..file("b", 0, 8)
+    };
+    let other = file("b", 0, 4);
+    for (second, code) in [(shorter, 1), (other, 2)] {
+        let data = installer(&[whole.clone(), second], &chunk);
+        let result = read(&folder, "extract", &data);
+        assert_eq!(result.0, Some(code));
+        let refused = result.2.ends_with("don't agree on how it is stored");
+        assert_eq!(refused, code == 2, "{}", result.2);
+    }
+}
+
+#[test]
+fn one_entry_that_setup_does_not_check_is_enough_to_keep_a_file() {
+    let folder = Folder::new("unchecked");
+    let first = file("a", 0, 8);
+    let data = |unchecked| {
+        let second = File {
+            repeated: true,
+            unchecked,
+            ..first.clone()
+        };
+        installer(
+            &[first.clone(), second],
+            b"zlb\x1a\x07\x07\x07\x07\x07\x07\x07\x07",
+        )
+    };
+    let out = folder.0.join("out");
+    assert_eq!(read(&folder, "extract", &data(false)).0, Some(1));
+    assert_eq!(fs::read_dir(&out).unwrap().count(), 0);
+    assert_eq!(read(&folder, "extract", &data(true)).0, Some(1));
+    assert_eq!(fs::read(out.join("a")).unwrap(), [7; 8]);
+}
+
+#[test]
+fn the_installer_is_not_replaced_by_one_of_its_files() {
+    let folder = Folder::new("itself");
+    let data = installer(&[file("setup.exe", 0, 0)], b"zlb\x1a");
+    let path = folder.write("setup.exe", &data);
+    let output = run(&["extract".as_ref(), path.as_os_str(), folder.0.as_os_str()]);
+    assert_eq!(output.status.code(), Some(2));
+    let message = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        message.contains("destination is the installer itself"),
+        "{message}"
+    );
+    assert_eq!(fs::read(&path).unwrap(), data);
+}
+
+#[test]
+fn a_destination_longer_than_any_path_is_refused() {
+    let folder = Folder::new("long");
+    let chunk = b"zlb\x1a";
+    let read = |size| {
+        let files = [file(&"/".repeat(size), 0, 0)];
+        read(&folder, "extract", &installer(&files, chunk))
+    };
+    assert_eq!(read(0x7FFF).0, Some(1));
+    let message = "inno-unpack: FILE: a destination of 32768 characters is longer than any path";
+    let refused = (Some(2), String::new(), message.to_owned());
+    assert_eq!(read(0x8000), refused);
 }
 
 #[test]
@@ -180,7 +355,7 @@ fn locations_that_are_not_the_ones_announced_are_refused() {
 fn info_names_only_some_of_the_tables_that_are_not_used() {
     let folder = Folder::new("tables");
     let shown = |count| {
-        let data = installer(&table(0, 0).repeat(count));
+        let data = installer(&[], &table(0, 0).repeat(count));
         let (code, out, _) = read(&folder, "info", &data);
         assert_eq!(code, Some(0));
         let mut lines = out.lines().filter(|line| line.starts_with("offset table"));
@@ -251,7 +426,7 @@ fn a_program_that_windows_changes_before_its_loader_runs_is_refused() {
 #[test]
 fn an_error_after_the_first_line_is_in_the_output_too() {
     let folder = Folder::new("cut-short");
-    let setup = setup();
+    let setup = setup(&[]);
     let mut table = table(64, 0);
     // The engine is after the metadata, and the table has another size and checksum for it.
     table[24..32].copy_from_slice(&(64 + setup.len() as u64).to_le_bytes());
@@ -287,5 +462,51 @@ fn a_program_that_windows_may_read_in_another_way_is_refused() {
         let (code, _, message) = read(&folder, "list", &data);
         assert_eq!(code, Some(2));
         assert!(message.ends_with(problem), "{message}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn an_interruption_leaves_only_complete_files() {
+    let folder = Folder::new("interrupted");
+    // Both files are at the end of a chunk of 2 GiB of zeros, and each one needs all of it.
+    let far = File {
+        start: 1 << 31,
+        chunk_size: (1 << 31) + 1,
+        ..file("far", 12, 1)
+    };
+    let near = file("near", 0, 8);
+    let chunk = b"zlb\x1a\x07\x07\x07\x07\x07\x07\x07\x07zlb\x1a";
+    let files = [
+        near,
+        far.clone(),
+        File {
+            name: "again".to_owned(),
+            ..far
+        },
+    ];
+    let path = folder.write("setup.exe", &installer(&files, chunk));
+    let size = fs::metadata(&path).unwrap().len() + (1 << 31) + 1;
+    let sparse = fs::File::options().write(true).open(&path).unwrap();
+    sparse.set_len(size).unwrap();
+    let tool = env!("CARGO_BIN_EXE_inno-unpack");
+    for signal in ["-INT", "-TERM"] {
+        let out = folder.0.join(signal);
+        let mut child = Command::new(tool)
+            .arg("extract")
+            .args([&path, &out])
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        // The handler is there before the output directory.
+        while !out.exists() {
+            assert!(child.try_wait().unwrap().is_none());
+            std::thread::yield_now();
+        }
+        let id = child.id().to_string();
+        let killed = Command::new("kill").args([signal, &id]).status().unwrap();
+        assert!(killed.success());
+        assert_eq!(child.wait().unwrap().code(), Some(130));
+        assert_eq!(fs::read_dir(&out).unwrap().count(), 0);
     }
 }
