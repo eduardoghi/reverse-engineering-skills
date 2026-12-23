@@ -4,6 +4,7 @@ They need the executable written by `python3 src/pe-emu/build.py`.
 """
 import contextlib
 import dataclasses
+import errno
 import importlib.machinery
 import importlib.util
 import io
@@ -1251,15 +1252,126 @@ class ScriptTest(Case):
         self.assertEqual(code, 0)
         self.assertIn('pe-emu run FILE SCRIPT', out)
 
-    def test_a_reader_that_closes_the_output_is_not_an_error(self):
-        script = self.script('for i in range(100000):', '    print(i)')
-        child = subprocess.Popen([sys.executable, str(LAUNCHER), 'run', str(self.made('c3')), str(script)],
-                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        self.addCleanup(child.stderr.close)
-        self.addCleanup(child.kill)
-        child.stdout.readline()
-        child.stdout.close()
-        self.assertEqual((child.wait(60), child.stderr.read()), (0, b''))
+    def written(self, *args, stdout, stderr=subprocess.PIPE, unbuffered=''):
+        """Run the tool with another output."""
+        return subprocess.run([sys.executable, str(LAUNCHER), *map(str, args)], stdout=stdout, stderr=stderr,
+                              timeout=120, env={**os.environ, 'PYTHONUNBUFFERED': unbuffered})
+
+    def unread(self, *args, stderr=True, unbuffered=''):
+        """Run the tool with an output, and a stderr unless told otherwise, whose reader has stopped."""
+        reader, writer = os.pipe()
+        os.close(reader)
+        self.addCleanup(os.close, writer)
+        done = self.written(*args, stdout=writer, stderr=subprocess.PIPE if stderr else writer, unbuffered=unbuffered)
+        return done.returncode, done.stderr
+
+    def test_a_reader_that_stops_early_has_its_own_status(self):
+        exe = self.made('c3')
+        scripts = (('for i in range(100000):', '    print(i)'),
+                   ('print(1)', 'exit(3)'),
+                   ('import io, sys', 'print(1)', 'sys.stdout = io.StringIO()'),
+                   ('import io, sys', 'sys.stdout = io.TextIOWrapper(sys.stdout.buffer)', 'print(1)'),
+                   ('emu.on(emu.base + 0x1000, lambda e, a: print(1, flush=True))', 'emu.call(emu.base + 0x1000)'),
+
+                   ('emu.call(8)',))
+        runs = [('run', exe, self.script(*lines)) for lines in scripts]
+        for args in (('--help',), ('run', '--help'), ('call', exe, '0x401000'), *runs):
+            for unbuffered in ('', '1'):        # fails in the script, or when what is left is written
+                with self.subTest(args=args, unbuffered=unbuffered):
+                    self.assertEqual(self.unread(*args, unbuffered=unbuffered), (141, b''))
+        thread = self.script('import threading', 'def work():', '    while True:', '        print(1, flush=True)',
+                             'one = threading.Thread(target=work)', 'one.start()', 'work()')
+        caught = self.script('import sys', 'try:', '    print(1, flush=True)', 'except BrokenPipeError:',
+                             '    print("caught", file=sys.stderr)')
+        for unbuffered in ('', '1'):
+            self.assertEqual(self.unread('run', exe, thread, unbuffered=unbuffered)[0], 141)
+            status, text = self.unread('run', exe, caught, unbuffered=unbuffered)
+            self.assertEqual((status, text.split()), (141, [b'caught']))
+
+    def test_the_failure_of_a_script_is_told_from_a_reader_that_stopped(self):
+        exe = self.made('c3')
+        script = self.script('import os', 'print(1)', 'end, pipe = os.pipe()', 'os.close(end)', 'os.write(pipe, b"x")')
+        done = self.tool('run', exe, script)
+        self.assertEqual((done.returncode, done.stdout), (1, '1\n'))
+        self.assertIn('os.write(pipe, b"x")', done.stderr)
+        status, text = self.unread('run', exe, script)      # its text comes also when the reader stopped
+        self.assertEqual((status, text.decode().splitlines()), (141, done.stderr.splitlines()))
+        self.assertEqual(self.unread('run', exe, script, stderr=False)[0], 141)
+        status, text = self.unread('run', exe, self.script('import sys', 'print(1)', 'sys.exit("mine")'))
+        self.assertEqual((status, text.split()), (1, [b'mine']))
+
+    def test_an_output_that_fails_for_another_reason(self):
+        exe, script = self.made('c3'), self.script('print(1)')
+        for unbuffered in ('', '1'):
+            with self.subTest(unbuffered=unbuffered), open(script) as only_read:
+                done = self.written('run', exe, script, stdout=only_read, unbuffered=unbuffered)
+                self.assertNotIn(done.returncode, (0, 141))
+                self.assertIn(os.strerror(errno.EBADF), done.stderr.decode())
+
+    def test_unbuffered_output_comes_at_once(self):
+        exe, script = self.made('c3'), self.script('import os', 'print(1)', 'os._exit(0)')
+        for unbuffered, text in (('', []), ('1', [b'1'])):
+            done = self.written('run', exe, script, stdout=subprocess.PIPE, unbuffered=unbuffered)
+            self.assertEqual((done.returncode, done.stdout.split()), (0, text))
+
+    def test_a_script_that_puts_something_else_in_its_output(self):
+        for line, text in (('sys.stdout.close()', '1\n'), ('sys.stdout = None', '1\n'),
+                           ('sys.stdout.close(); sys.stdout = None', '1\n'),
+                           ('sys.stdout = io.StringIO(); print(2)', '1\n'),
+                           ('sys.stdout = io.TextIOWrapper(sys.stdout.buffer, "utf-8"); print(2)', '1\n2\n'),
+                           ('sys.stdout = io.TextIOWrapper(sys.stdout.detach(), "utf-8"); print(2)', '1\n2\n')):
+            for end, status, message in (('sys.exit(3)', 3, []), ('raise KeyError("mine")', 1, ["KeyError: 'mine'"])):
+                with self.subTest(line=line, end=end):
+                    script = self.script('import io, os, sys', 'print(1)', line, 'os.fstat(1)', end)
+                    done = self.tool('run', self.made('c3'), script)
+                    self.assertEqual((done.returncode, done.stdout), (status, text), done.stderr)
+                    self.assertEqual(done.stderr.splitlines()[-1:], message)
+                    self.assertNotIn('During handling', done.stderr)
+            with self.subTest(line=line, end='a fault'):
+                script = self.script('import io, sys', 'print(1)', line, 'emu.call(8)')
+                done = self.tool('run', self.made('c3'), script)
+                output = done.stdout + (done.stderr if 'close' in line else '')
+                *before, fault, _, where = output.splitlines()
+                self.assertEqual((done.returncode, before, fault[:6]), (1, text.split(), 'fault '))
+                self.assertEqual(where, '  at script.py:4  emu.call(8)')
+
+    def test_the_output_is_utf8_whatever_the_locale(self):
+        # Without coercion and without the UTF-8 mode, the C locale gives ASCII on Linux, and a pipe on Windows gives
+        # the ANSI code page
+        env = {name: value for name, value in os.environ.items()
+               if name not in ('PYTHONIOENCODING', 'LANG') and not name.startswith('LC_')}
+        env |= {'LC_ALL': 'C', 'PYTHONCOERCECLOCALE': '0', 'PYTHONUTF8': '0'}
+        script = self.script('import sys', 'print(chr(0x142))', 'print(chr(0x142), file=sys.stderr)')
+        done = subprocess.run([sys.executable, str(LAUNCHER), 'run', str(self.made('c3')), str(script)],
+                              capture_output=True, timeout=120, env=env)
+        text = [chr(0x142).encode()]
+        self.assertEqual((done.returncode, done.stdout.split(), done.stderr.split()), (0, text, text))
+
+    def test_a_terminal_keeps_its_encoding(self):
+        script = self.script('import sys', 'out = [sys.stdout.isatty(), sys.stdout.encoding, sys.stdout.errors]',
+                             'exit(out != [True, sys.argv[1], "backslashreplace"])')
+        command = [sys.executable, str(LAUNCHER), 'run', str(self.made('c3')), str(script)]
+        env = {**os.environ, 'PYTHONIOENCODING': 'cp1252'}
+        if os.name == 'nt':
+            done = subprocess.run([*command, 'utf-8'], env=env, timeout=120, creationflags=subprocess.CREATE_NO_WINDOW)
+        else:
+            ours, terminal = os.openpty()
+            self.addCleanup(os.close, ours)
+            self.addCleanup(os.close, terminal)
+            done = subprocess.run([*command, 'cp1252'], env=env, timeout=120, stdout=terminal)
+        self.assertEqual(done.returncode, 0)
+
+    def test_streams_that_the_caller_closed(self):
+        script = self.script('print("nobody")', 'exit(emu.call(emu.base + 0x1000))')
+        command = [sys.executable, str(LAUNCHER), 'run', str(self.made('b807000000 c3')), str(script)]
+        if os.name == 'nt':
+            for handle in (0, 0x7FFFFFFC):      # none, and one that isn't of anything
+                startup = subprocess.STARTUPINFO(dwFlags=subprocess.STARTF_USESTDHANDLES, hStdInput=0,
+                                                 hStdOutput=handle, hStdError=handle)
+                self.assertEqual(subprocess.run(command, startupinfo=startup, timeout=120).returncode, 7, hex(handle))
+        else:
+            done = subprocess.run(['/bin/sh', '-c', 'exec "$@" >&- 2>&-', 'sh', *command], timeout=120)
+            self.assertEqual(done.returncode, 7)
 
 
 class LauncherTest(Case):
@@ -1283,6 +1395,13 @@ class LauncherTest(Case):
                 self.assertIn('build.py', done.stderr)
                 self.assertIn('pe-emu', done.stderr)
 
+    def test_an_emulator_that_cannot_start(self):
+        launcher = self.checkout(self.folder() / 'broken')
+        next((launcher.parent / 'native').glob('*/*')).write_bytes(b'nothing')
+        done = self.tool('call', 'x', '0', launcher=launcher)
+        self.assertEqual((done.returncode, done.stdout), (1, ''))
+        self.assertIn('OSError', done.stderr)
+
     if os.name == 'nt':         # elsewhere the emulator takes the place of the launcher
         def test_an_emulator_that_crashes(self):
             launcher = self.checkout(self.folder() / 'crash')
@@ -1291,7 +1410,7 @@ class LauncherTest(Case):
                 done = self.tool('/c', f'exit {number}', launcher=launcher)
                 self.assertEqual(done.returncode & 0xFFFFFFFF, number & 0xFFFFFFFF)
                 self.assertEqual(done.stderr, f'pe-emu: the emulator itself failed, with exit status {text}\n')
-            for number in (0, 1, 2, -1073741510):
+            for number in (0, 1, 2, 141, -1073741510):
                 done = self.tool('/c', f'exit {number}', launcher=launcher)
                 self.assertEqual((done.returncode & 0xFFFFFFFF, done.stderr), (number & 0xFFFFFFFF, ''))
 

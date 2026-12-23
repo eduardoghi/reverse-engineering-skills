@@ -8,6 +8,7 @@ Nothing is compiled or downloaded here.
 import contextlib
 import errno
 import functools
+import io
 import json
 import math
 import operator
@@ -32,6 +33,7 @@ INT_ARGS = ('rcx', 'rdx', 'r8', 'r9')
 OPTIONS = ('names', 'base', 'fpcw', 'heap', 'max-instructions', 'max-seconds', 'max-memory')
 CASES = 1 << 14     # in one request, which has a limit of values
 CTRL_C = 0xC000013A, -signal.SIGINT     # exit status of a process that it ended
+READER_STOPPED = 141    # what a shell reports for a program that SIGPIPE ends, also given by the executable
 RUN_HELP = """\
     pe-emu run FILE SCRIPT [ARGS...]    run a Python script that gets emu, Emu, F32, F64, I64 and Fault
 
@@ -485,30 +487,67 @@ class Args:
         return self.sp + i * self.e.ptr
 
 
-def _closed(error):
-    """Whether the reader of the output closed it, which is not an error. Windows reports it as EINVAL."""
-    if not isinstance(error, OSError) or error.errno not in (errno.EPIPE, errno.EINVAL):
-        return False
-    try:
-        sys.stdout.flush()
-    except OSError:
-        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())      # or the last flush complains
-        return True
-    return False
+class _ReaderStopped(BrokenPipeError):
+    """The reader of the output, such as head, stopped early. A pipe or a file of a script gives other errors."""
+
+
+class _Output(io.FileIO):
+    """Standard output or error, which knows when its reader stopped."""
+
+    stopped = set()     # descriptors
+
+    def write(self, data):
+        try:
+            return super().write(data)
+        except OSError as error:
+            if isinstance(error, BrokenPipeError) or os.name == 'nt' and error.errno == errno.EINVAL:
+                _Output.stopped.add(self.fileno())
+                raise _ReaderStopped(errno.EPIPE, 'nobody reads the output') from None
+            raise
+
+
+def _open_outputs():
+    """As in the other tools, write UTF-8 on every system unless PYTHONIOENCODING asks for another encoding. A character
+    that it lacks prints as its escape, except when an error handler was asked for too, and always in stderr."""
+    encoding, _, handler = os.environ.get('PYTHONIOENCODING', '').partition(':')
+    for number, name, errors in ((1, 'stdout', handler), (2, 'stderr', '')):
+        stream = getattr(sys, name)
+        text = dict(encoding=encoding or 'utf-8', errors=errors or 'backslashreplace')
+        if stream is None:      # the caller closed it, and the emulator needs one too
+            os.dup2(os.open(os.devnull, os.O_WRONLY), number)
+        elif stream.isatty():       # Python knows the encoding of a terminal, which on Windows is always UTF-8
+            stream.reconfigure(errors=text['errors'])
+            continue
+        raw, unbuffered = _Output(number, 'w', closefd=False), getattr(stream, 'write_through', False)
+        stream = io.TextIOWrapper(raw if unbuffered else io.BufferedWriter(raw), write_through=unbuffered,
+                                  line_buffering=name == 'stderr', **text)
+        # The second name keeps it open when a script puts another one over the same buffer
+        setattr(sys, name, stream)
+        setattr(sys, f'__{name}__', stream)
+
+
+def _flush():
+    """Write what is left of the output. A script can have closed it or put something else there."""
+    for stream in (sys.__stdout__, sys.stdout):
+        with contextlib.suppress(AttributeError, ValueError, _ReaderStopped):
+            stream.flush()
 
 
 def _report(error):
     """Say what stopped a script, with its own lines and none of the launcher. Returns the exit status."""
-    if _closed(error):
-        return 0
-    with contextlib.suppress(OSError):
-        sys.stdout.flush()
+    if isinstance(error, _ReaderStopped):
+        raise error
+    _flush()
     frames = [frame for frame in traceback.extract_tb(error.__traceback__)
               if frame.filename not in (__file__, runpy.__file__) and not frame.filename.startswith('<frozen')]
     if isinstance(error, Fault):
-        print(f'fault {error}')
+        text = f'fault {error}\n'
         if frames:
-            print(f'  at {os.path.basename(frames[-1].filename)}:{frames[-1].lineno}  {frames[-1].line}')
+            text += f'  at {os.path.basename(frames[-1].filename)}:{frames[-1].lineno}  {frames[-1].line}\n'
+        for stream in (sys.__stdout__, sys.stdout, sys.__stderr__):
+            with contextlib.suppress(AttributeError, ValueError):       # as in _flush
+                stream.write(text)
+                break
         return 1
     lines = traceback.format_list(frames) + traceback.format_exception_only(type(error), error)
     sys.stderr.write(''.join(lines))
@@ -540,8 +579,6 @@ def run(arguments):
         sys.stderr.write(f'pe-emu: {what}\n')
         return 2
     file, script = found
-    for stream in (sys.stdout, sys.stderr):
-        stream.reconfigure(errors='backslashreplace')       # names from a file can have any character
     try:
         emu = Emu(file, **options)
     except (OSError, RuntimeError, ValueError) as error:
@@ -552,7 +589,6 @@ def run(arguments):
         sys.path[0] = os.path.dirname(os.path.realpath(script))     # as when python runs it, for its modules
     try:
         runpy.run_path(script, dict(emu=emu, Emu=Emu, F32=F32, F64=F64, I64=I64, Fault=Fault), '__main__')
-        sys.stdout.flush()
     except SystemExit:
         raise
     except BaseException as error:
@@ -572,20 +608,32 @@ def main(arguments):
         return run(arguments[1:])
     if arguments[:1] in (['-h'], ['--help']):
         status = subprocess.call([path, *arguments])
-        with contextlib.suppress(OSError):
-            os.write(sys.stdout.fileno(), b'\n' + RUN_HELP.encode())
+        if not status:
+            sys.stdout.buffer.write(b'\n' + RUN_HELP.encode())
         return status
     if os.name != 'nt':
         os.execv(path, [path, *arguments])
     with _start([path, *arguments]) as process:
         status = process.wait()
-    if status not in (0, 1, 2, *CTRL_C):
+    if status not in (0, 1, 2, READER_STOPPED, *CTRL_C):
         sys.stderr.write(f'pe-emu: the emulator itself failed, with exit status {_status(status)}\n')
     return status
 
 
 if __name__ == '__main__':
+    _open_outputs()
     try:
-        sys.exit(main(sys.argv[1:]))
+        try:
+            status = main(sys.argv[1:])
+        except SystemExit as stop:      # from a script
+            status = stop.code
+        _flush()
     except KeyboardInterrupt:       # outside a script there is nothing to show
-        sys.exit(130)
+        status = 130
+    except _ReaderStopped:
+        status = None
+    for number in tuple(_Output.stopped):       # a thread can still add one
+        if status is None or isinstance(status, int):       # Python writes the text of sys.exit('text') in stderr
+            status = READER_STOPPED
+        os.dup2(os.open(os.devnull, os.O_WRONLY), number)       # or the last flush complains
+    sys.exit(status)

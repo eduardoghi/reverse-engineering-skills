@@ -19,12 +19,17 @@ fn program() -> Command {
 }
 
 fn finish(command: &mut Command) -> (i32, String, String) {
+    finish_into(command, Stdio::piped())
+}
+
+fn finish_into(command: &mut Command, to: impl Into<Stdio>) -> (i32, String, String) {
     let Output {
         status,
         stdout,
         stderr,
     } = command
         .stdin(Stdio::null())
+        .stdout(to)
         .output()
         .expect("the program starts");
     let text = |raw| String::from_utf8(raw).expect("UTF-8");
@@ -427,23 +432,19 @@ fn a_session_runs_over_pipes() {
 }
 
 #[test]
-fn a_closed_output_is_not_an_error() {
-    let path = file("closed.exe", &pe(&["c3"]).build());
-    for args in [&["call", "0x401000"][..], &["serve"]] {
-        let mut command = program();
-        command.arg(args[0]).arg(&path).args(&args[1..]);
-        let mut child = command
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        drop(child.stdout.take());
-        let output = child.wait_with_output().unwrap();
-        assert_eq!(
-            (output.status.code(), output.stderr.as_slice()),
-            (Some(0), &b""[..]),
-            "{args:?}"
-        );
+fn a_reader_that_stops_early_has_its_own_status() {
+    // One function returns and the other faults
+    let path = file("closed.exe", &pe(&["c3", "a100000000 c3"]).build());
+    let path = path.to_str().expect("a path in UTF-8");
+    for args in [
+        &["call", path, "0x401000"][..],
+        &["call", path, "0x401040"],
+        &["serve", path],
+        &["--help"],
+    ] {
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let (status, _, err) = finish_into(program().args(args), writer);
+        assert_eq!((status, err.as_str()), (141, ""), "{args:?}");
     }
 }

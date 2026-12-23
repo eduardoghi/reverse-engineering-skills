@@ -45,24 +45,32 @@ Options of both
     --max-memory MIB            of emulated memory and snapshots, 1024 by default
     --heap BYTES                of the blocks that alloc and malloc give, 16 MiB by default
 
-The exit status is 0 when the function returned, 1 when it stopped with a fault and 2 for a wrong command line or
-a file that can't be used.
+The exit status is 0 when the function returned, 1 when it stopped with a fault, 2 for a wrong command line or a file
+that can't be used, and 141 when the reader of the output stopped early.
 ";
 
 const MAX_NAMES_FILE: u64 = 256 << 20;
+/// What a shell reports for a program that SIGPIPE ends, which the other tools also give.
+const READER_STOPPED: u8 = 141;
 
 /// Runs the program and returns its exit status.
 pub fn main(args: impl Iterator<Item = OsString>) -> ExitCode {
     match run(Parser::from_iter(args)) {
         Ok(status) => ExitCode::from(status),
-        // Who was reading the output closed it, and there is nobody to tell
-        Err(Error::Io(e)) if e.kind() == io::ErrorKind::BrokenPipe => ExitCode::SUCCESS,
+        Err(Error::Io(e)) if reader_stopped(&e) => ExitCode::from(READER_STOPPED),
         Err(e) => {
             // Standard error can be closed as well
             let _ = writeln!(io::stderr(), "pe-emu: {e}");
             ExitCode::from(2)
         }
     }
+}
+
+fn reader_stopped(error: &io::Error) -> bool {
+    // Windows has more than one error for this, and Rust doesn't count this one as a broken pipe
+    const ERROR_PIPE_NOT_CONNECTED: i32 = 233;
+    let not_connected = error.raw_os_error() == Some(ERROR_PIPE_NOT_CONNECTED);
+    error.kind() == io::ErrorKind::BrokenPipe || cfg!(windows) && not_connected
 }
 
 fn wrong<T>(text: String) -> Result<T> {
@@ -186,10 +194,8 @@ fn run(mut parser: Parser) -> Result<u8> {
         };
     };
     let (text, status) = call_once(&mut open(options)?, &addr, &wanted)?;
-    match io::stdout().write_all(text.as_bytes()) {
-        Err(e) if e.kind() != io::ErrorKind::BrokenPipe => Err(e.into()),
-        _ => Ok(status),
-    }
+    io::stdout().write_all(text.as_bytes())?;
+    Ok(status)
 }
 
 fn choice<T>(parser: &mut Parser, what: &str, parse: fn(&str) -> Option<T>) -> Result<T> {
@@ -592,6 +598,14 @@ mod tests {
             let ret = Ret::parse(name).unwrap();
             assert_eq!(result_text(ret, value as u64), text, "{name}");
         }
+    }
+
+    #[test]
+    fn a_reader_that_stopped_is_told_from_other_errors() {
+        assert!(reader_stopped(&io::ErrorKind::BrokenPipe.into()));
+        assert!(!reader_stopped(&io::ErrorKind::StorageFull.into()));
+        let not_connected = io::Error::from_raw_os_error(233);
+        assert_eq!(reader_stopped(&not_connected), cfg!(windows));
     }
 
     #[test]
