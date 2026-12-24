@@ -74,8 +74,12 @@ impl<'a> Entry<'a> {
         self.strings.get(index).copied().unwrap_or_default()
     }
 
+    /// The text as a name that a file can have, with U+FFFD for each unpaired surrogate.
     pub fn text(&self, index: usize) -> String {
-        utf16(self.raw(index)).collect()
+        let chars = utf16(self.raw(index));
+        chars
+            .map(|char| char.unwrap_or(char::REPLACEMENT_CHARACTER))
+            .collect()
     }
 }
 
@@ -438,6 +442,8 @@ pub struct Setup {
     key: Option<Key>,
     data: Vec<u8>,
     location_data: Vec<u8>,
+    /// Files whose data is stored without an entry that uses it, so Setup never installs them.
+    pub unused: usize,
 }
 
 impl Setup {
@@ -486,6 +492,7 @@ impl Setup {
             key,
             data,
             location_data,
+            unused: 0,
         };
         setup.check_locations()?;
         if setup.scheme.is_none() && release.is_from("6.4") {
@@ -554,9 +561,14 @@ impl Setup {
                 self.encryption = Encryption::Files;
             }
         }
+        let mut unused = vec![true; count];
         for entry in self.contents.sections.files.entries(self) {
-            self.file_location(&entry?)?;
+            let location = self.file_location(&entry?)?;
+            if let Some(unused) = location.and_then(|index| unused.get_mut(index)) {
+                *unused = false;
+            }
         }
+        self.unused = unused.into_iter().filter(|unused| *unused).count();
         Ok(())
     }
 

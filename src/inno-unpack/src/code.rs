@@ -4,7 +4,7 @@ use std::borrow::Cow;
 use std::ffi::OsStr;
 
 use crate::common::escape;
-use crate::error::Result;
+use crate::error::{Result, fail};
 use crate::output::Output;
 use crate::script::{SCRIPT_ID, Script, check_size, declared_name, latin1};
 use crate::setup::Setup;
@@ -129,7 +129,7 @@ pub fn code(setup: &Setup, dump: Option<&OsStr>, out: &mut Output) -> Result<()>
     }
     out.line(&format!("bytes\t{}", code.len()))?;
     if !code.starts_with(SCRIPT_ID) {
-        return out.line("not a compiled script, nothing to scan");
+        return fail("not a compiled script, nothing to scan");
     }
     check_size(code)?;
     // Without a procedure table that can be trusted, all the text stays visible.
