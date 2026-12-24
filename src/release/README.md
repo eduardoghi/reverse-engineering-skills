@@ -10,7 +10,8 @@ marketplace at it. `.github/workflows/release.yml` runs the tests and the check 
 
 ## Publish
 
-1. Run it from a clean checkout of `main`, with Go on `PATH`:
+1. Run it from a clean checkout of `main`, on Linux, with Go on `PATH`, and with Docker once a tool in Rust has its
+   launcher in `bin/`. The build then takes 1.2 GB of the temporary directory, which `TMPDIR` can move:
 
    ```sh
    git clone --bare URL ../dist.git
@@ -49,7 +50,8 @@ without a version for it, so the directory is always `.../reverse-engineering-sk
 ## Checksums
 
 `bin/native/release.json` has the SHA-256 of each executable, and `SHA256SUMS` the one of every file.
-`release.py` prints the SHA-256 of `SHA256SUMS`, which stands for the whole release.
+`release.py` prints the SHA-256 of `SHA256SUMS`, which stands for the whole release. `release.json` also names the
+image that the tools in Rust were built in.
 
 - Git checks the commit in `marketplace.json` during an installation.
 - The `Release` check builds the source commit again with its own `release.py` and compares the whole Git
@@ -59,14 +61,80 @@ without a version for it, so the directory is always `.../reverse-engineering-sk
 A program that reads `release.json` has to ignore the fields that it doesn't know, because a later release
 can have more of them.
 
+## The build of the tools in Rust
+
+`container.py` gives the same bytes on every machine, because all that takes part in them is pinned in it:
+
+- `IMAGE`, a `manylinux_2_28` image by its digest, with the C compiler and the glibc 2.28 that the Linux
+  executables are linked with. They run on systems with that version or a newer one.
+- `ARCHIVES`, the Rust toolchain by the SHA-256 of each file. The Windows executables are linked with `rust-lld`
+  and the C runtime in it, and nothing of the image is in them.
+- `Cargo.lock` of each tool, for the crates.
+
+The toolchain and the crates are downloaded in one container, and compiled in another one without a network.
+`python3 src/release/container.py --out DIR TOOL` builds any tool alone, also one that the plugin doesn't run yet.
+The Rust and the C runtime that are installed on the machine are never used. A crate that pins another version of
+Rust is refused until `RUST`, `SERVER` and `ARCHIVES` change with it.
+
+What a release already has doesn't depend on any of this. A new image or toolchain only counts for the next one,
+because the check builds a release with the `container.py` of its own source commit.
+
+### When something doesn't match or is gone
+
+| What | What happens | What to do |
+| --- | --- | --- |
+| A file of `static.rust-lang.org` has another SHA-256 | the build stops, and shows both | Look for a proxy or a damaged download first, because a published version never changes. Don't take the new hash from the same server. `lib/rustlib/multirust-channel-manifest.toml` of a toolchain that `rustup` installed earlier has the `xz_hash` of every file |
+| The image has another digest | can't happen quietly, since Docker checks the content against the digest | |
+| The build is interrupted | the container ends and its files are removed | `docker ps --all` shows a container that was left, named `release-container-` |
+| `static.rust-lang.org` doesn't answer | the build stops, and says so | Run it again later. Nothing of a build is kept |
+| A crate has another checksum | `cargo` stops | the same, with `Cargo.lock` as the reference |
+| The executables of `check.py tree` differ | the check fails and lists them | Don't merge. The machine that published isn't clean, or the build isn't reproducible |
+| quay.io no longer has the image | Docker says so, and nothing is built | see below |
+
+The digest says what the image is, whatever registry it comes from. A copy in another one serves the check of old
+releases too, with `RELEASE_IMAGE_FROM=<registry>/<repository>` in the environment of `release.py` or `check.py`.
+Whoever still has the image can make that copy.
+
+Without any copy, a release can still be checked:
+
+- The files, with `SHA256SUMS`, and the commit, by the `sha` that the marketplace pins.
+- The Windows executables, by building them without the image. In a checkout of the source commit that
+  `release.json` names, on Linux with a C compiler, run this and compare with the `sha256` of `release.json`:
+
+  ```sh
+  python3 src/release/container.py --windows-only --out ../again
+  sha256sum ../again/windows-amd64/*
+  ```
+
+  Outside of a container `cargo` also reads a `.cargo/config.toml` in the directories above the checkout, which can
+  change the bytes.
+
+- The Linux executables, by the merged pull request that published them. Its `Release` check passed because another
+  machine built the same bytes, and shows their hashes while GitHub keeps the log. They can't be built again.
+
+In that case `check.py tree` fails for a pull request that goes back to such a release. `pin` and `suite` still
+work, and the maintainer decides over the failure after these steps. For the next release, choose a newer
+`manylinux_2_28` image.
+
 ## Licenses
 
-`NOTICES` in `release.py` lists every executable with the files that have the licenses of the code linked
-into it. `release.py` refuses an executable without an entry there, and a listed file that the plugin doesn't
-have. `release.json` repeats the list. For `go-inspect` it is `src/go-inspect/THIRD-PARTY-NOTICES`, with the
-license of Go and the notices of the standard library files that came from elsewhere. Write it again with
-`python3 src/go-inspect/notices.py` after changing the toolchain or the packages it uses. The test suite
-fails while it is out of date.
+`release.json` lists every executable with the files that have the licenses of the code linked into it, and
+`release.py` refuses a listed file that the plugin doesn't have.
+
+| Executable | Files |
+| --- | --- |
+| `go-inspect` | `src/go-inspect/THIRD-PARTY-NOTICES`, with the license of Go and the notices of the standard library files that came from elsewhere |
+| every tool in Rust | `src/<tool>/THIRD-PARTY-NOTICES`, for its crates, and `bin/native/licenses/rust-library.html`, for the standard library, which is `COPYRIGHT-library.html` of the toolchain. `src/native/notices/rust-library-crates` has the crates of the standard library that this file leaves out |
+| on Linux | `src/native/notices/gcc-runtime` and `glibc-startup` |
+| on Windows | `src/native/notices/gcc-runtime` and `mingw-w64-runtime` |
+
+After changing the toolchain or the packages that `go-inspect` uses, run `python3 src/go-inspect/notices.py`. After
+changing the crates of a tool, run `python3 src/native/notices.py <tool>`. The tests fail while either is out of date.
+
+The files in `src/native/notices/` name the objects of the C runtime and the crates of the standard library that the
+executables hold, which a map of the linker shows. A new `IMAGE`, `RUST` or crate can add others. Look at the map
+again after changing one of them, with `-Clink-arg=-Wl,-Map=FILE` in the flags of `rustc` on Linux and
+`-Clink-arg=--Map=FILE` for Windows. No executable holds winpthreads, for example, which has a license of its own.
 
 ## Update
 
@@ -103,10 +171,16 @@ Don't rewrite the `main` branch of the release repository. Its commits are what 
   incompletely with Git older than 2.39. Older than 2.1.69, it can't read the marketplace at all.
 - Codex 0.131.0, the first with `codex plugin add`.
 - Linux and Windows on x86-64. On another platform `go-inspect` says how to build it, as in a clone.
+- The tools in Rust need glibc 2.28 or newer and `libgcc_s.so.1` on Linux.
 
 ## Add an executable
 
-Build it in `build()` of `release.py`, list it in `NOTICES`, and install what the build needs in
-`.github/workflows/release.yml`, which repeats it on Linux. The build has to give the same bytes on the
-machine of the maintainer and on the runner. The tests in `tests/` run on the published files, without
-`.git`, `.github/` and `src/release/`, so the ones that need these belong elsewhere.
+A tool in Rust is in the next release once its launcher is in `bin/` and its Python code in `src/<tool>/reference/`,
+as `src/native/README.md` says. Nothing changes here.
+
+Another one goes in `build()` and `contents()` of `release.py`, and what its build needs in
+`.github/workflows/release.yml`, which repeats it on Linux. The build has to give the same bytes on the machine of
+the maintainer and on the runner.
+
+The tests in `tests/` run on the published files, without `.git`, `.github/` and `src/release/`, so the ones that
+need these belong elsewhere.

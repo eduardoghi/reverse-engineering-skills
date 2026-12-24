@@ -4,8 +4,11 @@
 """
 import hashlib
 import json
+import os
+import signal
 import subprocess
 import sys
+import time
 import unittest
 
 from repositories import RELEASE, ROOT, Repositories
@@ -18,11 +21,13 @@ class Release(Repositories):
         modes = {entry.split("\t")[1]: entry.split(" ")[0] for entry in listed if entry}
         self.assertEqual(modes, {**dict.fromkeys(("README.md", *("plugin/" + name for name in (
             ".claude-plugin/plugin.json", ".codex-plugin/plugin.json", ".gitattributes", "LICENSE", "README.md", "SHA256SUMS", "bin/tool.cmd", "bin/native/release.json",
-            "skills/é a/SKILL.md", "src/go-inspect/THIRD-PARTY-NOTICES", "src/go-inspect/build.py", "src/go-inspect/main.txt"))), "100644"),
+            "skills/é a/SKILL.md", "src/go-inspect/THIRD-PARTY-NOTICES", "src/go-inspect/build.py", "src/go-inspect/main.txt",
+            "src/native/build.py"))), "100644"),
             **dict.fromkeys(("plugin/bin/tool", "plugin/bin/native/linux-amd64/go-inspect",
                              "plugin/bin/native/windows-amd64/go-inspect.exe"), "100755")})
         record = json.loads(self.published("plugin/bin/native/release.json"))
         self.assertEqual((record["version"], record["commit"]), ("0.2.0", self.git("rev-parse", "HEAD")))
+        self.assertNotIn("image", record)
         manifest = json.loads(self.published("plugin/.claude-plugin/plugin.json"))
         self.assertEqual(manifest.pop("version"), "0.2.0")
         self.assertEqual(json.loads(self.published("plugin/.codex-plugin/plugin.json")), manifest)
@@ -72,10 +77,10 @@ class Release(Repositories):
             (native / name).parent.mkdir(parents=True, exist_ok=True)
             (native / name).write_bytes(b"x")
         command = ("release.py", "--version", "0.2.0", "--dist", str(self.dist), "--native", str(native))
-        self.assertIn("without an entry in NOTICES ['linux-amd64/unknown']", self.run_tool(*command).stderr)
+        self.assertIn("unknown files ['linux-amd64/unknown']", self.run_tool(*command).stderr)
         (native / names[2]).unlink()
         (native / names[1]).unlink()
-        self.assertIn("missing executables ['windows-amd64/go-inspect.exe']", self.run_tool(*command).stderr)
+        self.assertIn("missing files ['windows-amd64/go-inspect.exe']", self.run_tool(*command).stderr)
         (native / names[1]).write_bytes(b"x")
         self.git("rm", "-q", "src/go-inspect/THIRD-PARTY-NOTICES")
         self.git("commit", "-qm", "no notices")
@@ -86,11 +91,56 @@ class Release(Repositories):
         self.assertIn("has to be a bare clone", self.run_tool("release.py", "--version", "0.2.0", "--dist", str(self.source)).stderr)
 
 
+    @unittest.skipUnless(sys.platform == "linux", "the tools in Rust of a release are built on Linux")
+    def test_tools_in_rust(self):
+        self.use_tools()
+        self.release("0.2.0")
+        record = json.loads(self.published("plugin/bin/native/release.json"))
+        self.assertRegex(record["image"], "@sha256:[0-9a-f]{64}$")
+        shared = ["src/ue-thing/THIRD-PARTY-NOTICES", "bin/native/licenses/rust-library.html", "src/native/notices/rust-library-crates",
+                  "src/native/notices/gcc-runtime"]
+        self.assertEqual({name: entry["notices"] for name, entry in record["executables"].items() if "ue-thing" in name},
+                         {"linux-amd64/ue-thing": [*shared, "src/native/notices/glibc-startup"],
+                          "windows-amd64/ue-thing.exe": [*shared, "src/native/notices/mingw-w64-runtime"]})
+        self.assertFalse([name for name in record["executables"] if "new-thing" in name])
+        self.assertEqual(self.published("plugin/bin/native/linux-amd64/ue-thing"), b"one\n")
+        self.assertEqual(self.git("ls-tree", "main", "plugin/bin/native/licenses/rust-library.html", cwd=self.dist).split(" ")[0], "100644")
+        # The launcher decides, with or without the Python code.
+        self.git("rm", "-q", "src/ue-thing/reference/ue-thing")
+        self.git("commit", "-qm", "no Python")
+        self.release("0.2.1")
+        self.assertIn("linux-amd64/ue-thing", json.loads(self.published("plugin/bin/native/release.json"))["executables"])
+        self.git("rm", "-q", "src/native/notices/gcc-runtime")
+        self.git("commit", "-qm", "no notices")
+        self.assertIn("gcc-runtime has to be in the plugin", self.run_tool("release.py", "--version", "0.3.0", "--dist", str(self.dist)).stderr)
+
+    @unittest.skipUnless(sys.platform == "linux", "the tools in Rust of a release are built on Linux")
+    def test_an_interruption_leaves_nothing_behind(self):
+        self.use_tools()
+        temporary = self.dir / "temporary"
+        temporary.mkdir()
+        # With its own group, which gets the signal as the one of a terminal does.
+        p = subprocess.Popen([sys.executable, str(self.source / "src/release/release.py"), "--version", "0.2.0", "--dist", str(self.dist)],
+                             env={**self.env, "TMPDIR": str(temporary), "DOCKER_WAITS": "1"}, start_new_session=True,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        calls = self.dir / "calls"
+        while p.poll() is None and not (calls.exists() and calls.read_text()):
+            time.sleep(0.05)
+        os.killpg(p.pid, signal.SIGINT)
+        self.assertNotEqual(p.wait(60), 0)
+        self.assertRegex(calls.read_text().splitlines()[-1], "^kill release-container-.*-fetch$")
+        self.assertEqual(list(temporary.iterdir()), [])
+
+
 class ThisRepository(Repositories):
     def test_release(self):
         native = self.dir / "native"
-        for name in ("linux-amd64/go-inspect", "windows-amd64/go-inspect.exe"):
-            (native / name).parent.mkdir(parents=True)
+        sys.path.insert(0, str(RELEASE))
+        import container
+        import release
+        wanted = release.contents(ROOT)
+        for name in {*wanted, *([container.RUST_NOTICES] if len(wanted) > 2 else [])}:
+            (native / name).parent.mkdir(parents=True, exist_ok=True)
             (native / name).write_bytes(name.encode())
         p = subprocess.run([sys.executable, str(RELEASE / "release.py"), "--version", "0.2.0", "--dist", str(self.dist),
                             "--native", str(native)],

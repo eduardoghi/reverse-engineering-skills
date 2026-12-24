@@ -29,6 +29,10 @@ Windows. The flags of `rustc` and the release profile in the environment and in 
 On Linux the executable needs the glibc of the machine that built it, and `--max-glibc 2.28` refuses one that needs a
 newer version.
 
+The bytes depend on the C compiler and the libraries of the machine. The ones of a release come from
+`src/release/container.py`, where these are pinned too. For Windows it passes `--self-contained`, which links with
+`rust-lld` and the C runtime that Rust publishes.
+
 A record of the source and of the bytes is written beside the executable. In a clone the launchers compare it with
 what is there and refuse an executable that was built from another version or put there by hand. A copy without
 `.git` skips this, since its files come from one commit.
