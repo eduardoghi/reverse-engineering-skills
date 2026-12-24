@@ -532,6 +532,30 @@ class SaveTest(Files):
         self.assertIn(f"{name}: the listing is incomplete, with {count} of its values unreadable\n", err)
         return out
 
+    def test_texts_with_utf16_that_is_not_valid_are_counted(self):
+        def wide(text):
+            raw = text.encode("utf-16-le", "surrogatepass") + b"\0\0"
+            return struct.pack("<i", -(len(raw) // 2)) + raw
+
+        save = self.OLD
+        texts = struct.pack("<i", 3) + wide("\udbff") + wide("\U0001f600") + wide("\ufffd")
+        # The name of the array is read twice, to tell whether its items have a tag of their own.
+        half = wide("Key\udc00")
+        items = struct.pack("<i", 1) + half + fstring("IntProperty") + struct.pack("<iii", 4, 0, 7) + fstring("None")
+        data = (save.head() + save.tag("Name", "StrProperty", wide("a\ud83d b \ud800"))
+                + save.tag("Maps", "ArrayProperty", texts, fstring("NameProperty"))
+                + save.tag("S", "ArrayProperty", items, fstring("StructProperty")) + fstring("None"))
+        path = self.write("half.sav", data)
+        code, out, err = run("ue-save", "props", path, "--depth", "1")
+        self.assertEqual((code, err), (0, f"ue-save: {path}: 3 texts have UTF-16 that isn't valid, shown as U+FFFD\n"))
+        self.assertIn("\t'a\ufffd b \ufffd'\n", out)
+        self.assertIn("\t3 items ['\ufffd', '\U0001f600', '\ufffd']\n", out)
+        self.assertIn("    Key\ufffd\tIntProperty\t4 bytes\t7\n", out)
+        # It is said also when the listing fails after it.
+        code, _, err = run("ue-save", "props", self.write("cut.sav", data[:-6]))
+        self.assertEqual(code, 1)
+        self.assertIn(": 2 texts have UTF-16 that isn't valid", err)
+
     def test_fixed_array_elements_show_their_index(self):
         save = self.OLD
         data = (save.head() + save.tag("Score", "IntProperty", struct.pack("<i", 10), index=1)

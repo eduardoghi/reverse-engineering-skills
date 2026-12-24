@@ -22,7 +22,9 @@ declares and a list of fields that breaks after one of them. What can't be
 read is marked (unreadable: ...) and the listing goes on. A struct that
 doesn't even start as a list of fields is marked (not a tagged property list:
 ...) and doesn't change the status, since Unreal writes some structs in its
-own way.
+own way. Neither does a text with UTF-16 that isn't valid, such as one cut in
+the middle of a character. It shows U+FFFD there, and a line on stderr counts
+those texts.
 """
 import argparse
 import ctypes
@@ -67,6 +69,9 @@ class Malformed(Exception):
 
 
 class Reader:
+    replaced = 0  # texts with UTF-16 that isn't valid, in all the readers
+    last_replaced = -1
+
     def __init__(self, data, pos=0, end=None):
         self.data = data
         self.pos = pos
@@ -94,7 +99,15 @@ class Reader:
         raw = self.take(-2 * n)
         if raw[-2:] != b"\0\0":
             raise Malformed(f"string at {self.pos + 2 * n - 4} has no terminator")
-        return raw[:-2].decode("utf-16-le", "replace")
+        text = raw[:-2]
+        try:
+            return text.decode("utf-16-le")
+        except UnicodeDecodeError:
+            # A text can be read twice, when what follows it decides how to go on.
+            if self.pos > Reader.last_replaced:
+                Reader.last_replaced = self.pos
+                Reader.replaced += 1
+            return text.decode("utf-16-le", "replace")
 
 
 def load_oodle(path):
@@ -518,7 +531,13 @@ def main():
     args = ap.parse_args()
     try:
         data = gvas_bytes(open(args.file, "rb").read(), args.oodle)
-        args.func(data, args)
+        try:
+            args.func(data, args)
+        finally:
+            if Reader.replaced:
+                sys.stdout.flush()  # the listing comes before the message, as when it is one stream
+                print(f"ue-save: {args.file}: {Reader.replaced} texts have UTF-16 that isn't valid, shown as U+FFFD",
+                      file=sys.stderr)
     except OSError as e:
         if reader_stopped(e):
             raise

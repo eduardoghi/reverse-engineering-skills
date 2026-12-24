@@ -84,7 +84,9 @@ it declares and a list of fields that breaks after one of them are values that
 can't be read. What can't be read is marked (unreadable: ...) and the listing
 goes on. A struct that doesn't even start as a list of fields is marked (not a
 tagged property list: ...) and doesn't change the code, since Unreal writes some
-structs in its own way.
+structs in its own way. Neither does a text with UTF-16 that isn't valid, such as
+one cut in the middle of a character. It shows U+FFFD there, and a line on stderr
+counts those texts.
 ";
 
 /// What the command line asks for.
@@ -190,7 +192,14 @@ fn run(command: &Command) -> Result<()> {
             let mut out = Output::new(BufWriter::with_capacity(64 << 10, io::stdout().lock()));
             let listed = props::print(&mut save, len, *depth, &mut out);
             // What was read before an error comes out before its message.
-            out.flush().and(listed)
+            let listed = out.flush().and(listed);
+            if save.replaced > 0 {
+                let (name, count) = (escape_os(command.file.as_os_str()), save.replaced);
+                warn(&format!(
+                    "{name}: {count} texts have UTF-16 that isn't valid, shown as U+FFFD"
+                ));
+            }
+            listed
         }
         Action::Unpack { out } => {
             unpack::unpack(&mut save, &command.file, out)?;
