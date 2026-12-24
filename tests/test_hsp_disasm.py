@@ -291,7 +291,6 @@ class ReviewRegressions(ToolCase):
         ax = (DISASM / "3.7-flow.ax").read_bytes()
         for words in (
             (0x200f, 0, 0x0000, ord("?"), *end),
-            (0x200f, 1, 0x4007, 0, *end),
             (0x200f, 0, 0x1004, 7, *end),
             (0x200f, 0x17, *end),
             (0x200f, 0x20, *end),
@@ -309,6 +308,30 @@ class ReviewRegressions(ToolCase):
                 if words[-2:] == end:
                     self.assertTrue(rows[-1].endswith("end"))
                     self.assertNotIn("[problem:", rows[-1])
+
+    def test_label_after_a_comma_is_a_target(self):
+        # Published programs have `goto , *label`, which jumps as without the comma.
+        ax = (DISASM / "3.7-flow.ax").read_bytes()
+        for words in ((0x200f, 0, 0x4007, 0), (0x200f, 1, 0x4007, 0), (0x2008, 1, 0x4007, 0),
+                      # Nothing reads what follows the label of a goto.
+                      (0x200f, 0, 0x0007, 0, 0x4004, 1), (0x2008, 0, 0x000f, 1, 0x4007, 0), (0x2008, 3, 0x200f, 0, 0x0007, 0)):
+            with self.subTest(words=words):
+                code, out, err = self.run_tool("disasm", self.write(with_code(ax, *words, 0x200f, 0x10)), "--hsp-version", "3.7")
+                self.assertEqual((code, err), (0, ""))
+                self.assertNotIn("[problem:", out)
+        self.assert_marked(with_code(ax, 0x200f, 1, 0x0007, 0, 0x4004, 1), "incomplete CS expression", "--hsp-version", "3.7")
+        # Only the events and the jumps read a label like that, and only an event reads the next instruction.
+        self.assert_marked(with_code(ax, 0x200f, 0x17, 0x200f, 0, 0x0007, 0), "missing operands", "--hsp-version", "3.7")
+        self.assert_marked(with_code(ax, 0x2008, 3, 0x200f, 0x10), "missing operands", "--hsp-version", "3.7")
+        self.assert_marked(with_code(ax, 0x2008, 3, 0x0000, ord("?"), 0x200f, 0, 0x0007, 0), "missing operand", "--hsp-version", "3.7")
+        self.assert_marked(with_code(ax, 0x200f, 0x17, 0x4007, 0), "missing operands", "--hsp-version", "3.7")
+
+    def test_conditional_among_the_operands_has_no_displacement(self):
+        # `else if (stat = 65)`, as the compiler writes it without a colon after the else.
+        ax = (DISASM / "3.7-flow.ax").read_bytes()
+        code = (0x200b, 1, 10, 0x000b, 0, 0x0000, 40, 0x000e, 3, 0x0004, 65, 0x0000, 8, 0x0000, 41, 0x200f, 0x10)
+        rows = self.assert_marked(with_code(ax, *code), "conditional used as an operand at CS byte offset 0x6")
+        self.assertEqual([row.split(maxsplit=5)[-1] for row in rows[1:]], ["if", "(", "stat", "65", "eq", ")", "end"])
 
     def test_runtime_defaults_and_dynamic_arguments(self):
         ax = (DISASM / "3.7-flow.ax").read_bytes()

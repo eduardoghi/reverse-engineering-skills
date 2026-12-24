@@ -116,8 +116,11 @@ impl Iterator for Tokens<'_> {
         let kind = header & TYPE_MASK;
         let wide = header & WIDE != 0;
         let operand_end = if wide { 6 } else { 4 };
-        // A conditional carries the displacement of its branch (cmdfunc_ifcmd).
-        let end = operand_end + if kind == CMPCMD { 2 } else { 0 };
+        // A conditional carries the displacement of its branch (cmdfunc_ifcmd). The compiler writes it
+        // only after one that starts an instruction. An `else if` without a colon puts the `if` among
+        // the operands of the `else`, with nothing after it.
+        let is_conditional = kind == CMPCMD && header & STATEMENT != 0;
+        let end = operand_end + if is_conditional { 2 } else { 0 };
         if rest.len() < end {
             self.pos = self.code.len();
             let missing = if rest.len() < operand_end {
@@ -139,7 +142,7 @@ impl Iterator for Tokens<'_> {
             } else {
                 u16_at(rest, 2).into()
             },
-            skip: (kind == CMPCMD).then(|| u16_at(rest, operand_end)),
+            skip: is_conditional.then(|| u16_at(rest, operand_end)),
         }))
     }
 }

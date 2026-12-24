@@ -58,8 +58,7 @@ impl<'s, 'a> Disassembly<'s, 'a> {
             operands.extend(std::iter::from_fn(|| {
                 tokens.next_if(|token| !token.has(STATEMENT))
             }));
-            let has_successor = tokens.peek().is_some();
-            if let Err(problem) = check(&mnemonics, &head, &operands, has_successor) {
+            if let Err(problem) = check(&mnemonics, &head, &operands, tokens.peek()) {
                 problems.push((head.offset, problem));
             }
         }
