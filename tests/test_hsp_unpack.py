@@ -163,7 +163,8 @@ class ToolCase(unittest.TestCase):
     def run_tool(self, *args):
         env = dict(os.environ, PYTHONIOENCODING="utf-8")
         result = subprocess.run([sys.executable, TOOL, *args], capture_output=True, env=env, timeout=60)
-        return result.returncode, result.stdout.decode("utf-8"), result.stderr.decode("utf-8")
+        # On Windows the version in Python ends its lines with CRLF.
+        return result.returncode, result.stdout.decode("utf-8"), result.stderr.decode("utf-8").replace("\r\n", "\n")
 
 
 class OfficialBuilds(ToolCase):
@@ -879,7 +880,8 @@ class Extraction(ToolCase):
                 if is_told:
                     self.assertEqual(written, {"a.ax.scrambled": data[-2 * len(plain):-len(plain)], "a.ax.unconfirmed": plain})
                     self.assertIn("a.ax decodes to a script that the program may not read and was written as stored, as "
-                                  "a.ax.scrambled. a.ax.unconfirmed has what decoding it gives, which isn't confirmed\n", out)
+                                  "a.ax.scrambled. a.ax.unconfirmed has what decoding it gives, which isn't confirmed\n",
+                                  out.replace("\r\n", "\n"))
                     self.assertIn("incomplete, with 1 of 2 files written as stored\n", err)
                 else:
                     self.assertTrue(all(blob == plain for blob in written.values()))
