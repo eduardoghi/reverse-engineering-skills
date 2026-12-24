@@ -283,21 +283,25 @@ class KismetTraceTest(unittest.TestCase):
         self.assertIn(": F0, F1, F2, F3, F4 and 3 more\n", run("events", path)[2])
 
     def test_jump_to_an_offset_that_is_not_a_statement(self):
-        for target, shown in ((71, "71"), ("\x1b[2J", "'\\x1b[2J'"), ([1], "[1]")):
+        for target, shown in ((71, "71"), ("\x1b[2J", "'\\x1b[2J'"), ([1], "[1]"), (None, "None")):
             with self.subTest(target=target):
                 exports = copy.deepcopy(EXPORTS)
                 jump = next(s for s in exports[0]["ScriptBytecode"] if s["StatementIndex"] == 55)
                 jump["CodeOffset"] = target
-                out = self.ok("follow", self.write("badjump.json", exports), "OnClose")
-                self.assertIn(f"   {shown} is not a statement offset, not followed\n", out)
-                self.assertNotIn("\x1b", out)
+                # Reached by both events asked for, and counted once.
+                out, err = self.incomplete("follow", self.write("badjump.json", exports), "OnClose", "OnClose")
+                self.assertEqual(out.count(f"   {shown} is not a statement offset, not followed\n"), 2)
+                self.assertIn(f": follow reached 1 offsets that aren't statements, so paths are missing, the first "
+                              f"{shown}\n", err)
+                self.assertEqual(err.count("\n"), 1)
+                self.assertNotIn("\x1b", out + err)
 
     def test_branch_target_from_the_file_is_escaped(self):
         exports = copy.deepcopy(EXPORTS)
         branch = next(s for s in exports[0]["ScriptBytecode"] if s["StatementIndex"] == 15)
         branch["CodeOffset"] = "\x1b]0;x\x07"
-        out = self.ok("follow", self.write("badbranch.json", exports), "OnOpen")
-        self.assertNotIn("\x1b", out)
+        out, err = self.incomplete("follow", self.write("badbranch.json", exports), "OnOpen")
+        self.assertNotIn("\x1b", out + err)
         self.assertIn("-> branch '\\x1b]0;x\\x07'", out)
 
     def test_event_names_in_errors_are_escaped(self):
@@ -508,12 +512,28 @@ class KismetTraceTest(unittest.TestCase):
                 exports = copy.deepcopy(EXPORTS)
                 delay = next(s for s in exports[0]["ScriptBytecode"] if s["StatementIndex"] == 45)
                 delay["Parameters"][2] = latent(target)
-                out = self.ok("follow", self.write("resume-bad.json", exports), "OnOpen")
+                code, out, err = run("follow", self.write("resume-bad.json", exports), "OnOpen")
                 if shown:
+                    self.assertEqual(code, 1, err)
                     self.assertIn(f"   [45] resumes later at {shown}, which is not a statement offset, not followed\n", out)
+                    self.assertIn(f": follow reached 1 offsets that aren't statements, so paths are missing, the first "
+                                  f"{shown}\n", err)
                 else:  # -1 is a latent action with nothing to run afterwards
+                    self.assertEqual((code, err), (0, ""))
                     self.assertNotIn("resumes later", out)
                 self.assertNotIn("-- resumes later", out)
+
+    def test_a_computed_jump_is_said_and_is_not_a_failure(self):
+        jump = {"Token": "EX_ComputedJump", "CodeOffsetExpression": {"Token": "EX_LocalVariable", "Variable": "EntryPoint"}}
+        code = [at(0, {"Token": "EX_JumpIfNot", "CodeOffset": 10, "BooleanExpression": {"Token": "EX_True"}}),
+                at(5, jump), at(10, jump), at(15, {"Token": "EX_EndOfScript"})]
+        path = self.write("computed.json", [{"Type": "Function", "Name": UBER, "ScriptBytecode": code}, stub("OnHit", 0)])
+        status, out, err = run("follow", path, "OnHit", "OnHit")
+        self.assertEqual(status, 0, err)
+        self.assertEqual(out.count("goto (EntryPoint) (target computed at run time, not followed)\n"), 4)
+        self.assertEqual(err, f"kismet-trace: {path}: follow didn't follow 2 computed jumps, whose targets are only known "
+                              "when the game runs\n")
+        self.assertEqual(run("list", path)[2], "")
 
     def test_ubergraph_without_bytecode(self):
         # CUE4Parse leaves out the bytecode of a function it fails to read.

@@ -21,9 +21,12 @@ wasn't, after printing what there is. These give status 1:
 - a statement shown as <EX_...>, because its kind isn't understood
 - a name shown as <unresolved>, because CUE4Parse didn't find what it refers to
 - an export whose events can't all be told
-- a follow that stops at 20000 statements
+- a follow that stops at 20000 statements, or that reaches an offset that
+  isn't a statement
 
-It is also 1 when nothing can be read, and 2 for a wrong command line.
+It is also 1 when nothing can be read, and 2 for a wrong command line. A jump
+whose target is computed when the game runs isn't followed either, which only a
+line on stderr says.
 """
 import argparse
 import json
@@ -32,6 +35,7 @@ import re
 import sys
 
 MAX_STEPS = 20000
+END = object()  # what follows the last statement of the ubergraph, which no jump target can be
 # The expressions that were rendered only by the names of their fields, by id().
 UNKNOWN = {}
 # The ones that name a variable, a function, an object or a type that CUE4Parse didn't find, by id().
@@ -282,7 +286,7 @@ class Script:
             code = [s for s in self.uber.get("ScriptBytecode") or [] if is_offset(s.get("StatementIndex"))]
             self.at = {s["StatementIndex"]: s for s in code}
             order = [s["StatementIndex"] for s in code]
-            self.next = dict(zip(order, order[1:]))
+            self.next = dict(zip(order, order[1:] + [END]))
 
     def check_events(self, path):
         """Say when the events listed can be wrong or incomplete, which a single ubergraph called only
@@ -435,6 +439,8 @@ def cmd_follow(script, args):
         sys.exit("kismet-trace: the file has no ExecuteUbergraph function")
     uber_name = script.uber["Name"]
     stopped = []  # the events with paths left when the limit was reached
+    lost = {}  # the offsets reached that aren't statements, as text, in the order reached
+    computed = set()  # the computed jumps reached
     if not script.at:
         sys.exit(f"kismet-trace: {safe(uber_name)} has no bytecode in the export")
     for arg in args.events:
@@ -458,10 +464,11 @@ def cmd_follow(script, args):
             news = resumes = 0
             rejoined = False
             limited = False  # the path had more to run when the limit was reached
-            while pc is not None and steps < MAX_STEPS:
+            while pc is not END and steps < MAX_STEPS:
                 steps += 1
                 # Jump targets come from the file and can be any JSON value.
                 if not is_offset(pc) or pc not in script.at:
+                    lost.setdefault(repr(pc))
                     lines.append(f"{pad}   {safe(repr(pc))} is not a statement offset, not followed")
                     news += 1
                     break
@@ -519,6 +526,7 @@ def cmd_follow(script, args):
                     pc = script.next.get(pc)
                     continue
                 if t == "EX_ComputedJump":
+                    computed.add(pc)
                     say(f"{safe(r(s))} (target computed at run time, not followed)")
                     break
                 if t in ("EX_Return", "EX_EndOfScript"):
@@ -533,11 +541,12 @@ def cmd_follow(script, args):
                     if is_offset(resume) and resume in script.at:
                         queue.append((resume, 0, depth + 1, "resumes later", new))
                     else:
+                        lost.setdefault(repr(resume))
                         say(f"resumes later at {safe(repr(resume))}, which is not a statement offset, not followed")
                 pc = script.next.get(pc)
             else:
-                limited = pc is not None
-            if pc is None and news:
+                limited = pc is not END
+            if pc is END and news:
                 lines.append(f"{pad}   {CUT}")
             # A path found in code already shown is printed when it runs something new or resumes
             # from its flow stack, which is where it can differ from the paths shown.
@@ -552,6 +561,13 @@ def cmd_follow(script, args):
         script.incomplete = True
         print(f"kismet-trace: {args.file}: follow stopped after {MAX_STEPS} statements, so paths are missing from "
               f"{len(stopped)} of the events, the first {safe(stopped[0])}", file=sys.stderr)
+    if lost:
+        script.incomplete = True
+        print(f"kismet-trace: {args.file}: follow reached {len(lost)} offsets that aren't statements, so paths are "
+              f"missing, the first {safe(next(iter(lost)))}", file=sys.stderr)
+    if computed:
+        print(f"kismet-trace: {args.file}: follow didn't follow {len(computed)} computed jumps, whose targets are only "
+              "known when the game runs", file=sys.stderr)
 
 
 def main():
