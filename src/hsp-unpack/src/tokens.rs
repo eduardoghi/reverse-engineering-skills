@@ -152,6 +152,8 @@ pub struct References {
     /// Start and end of each valid string, in order.
     strings: Vec<(usize, usize)>,
     doubles: Vec<u32>,
+    /// How many references to a string lead to none.
+    pub lost: u32,
 }
 
 impl References {
@@ -167,16 +169,19 @@ impl References {
         }
         starts.sort_unstable();
         starts.dedup();
-        let mut strings = Vec::new();
+        let (mut strings, mut lost) = (Vec::new(), 0);
         for start in starts {
             match script.string_at(start.into()) {
                 Ok(string) => strings.push(string),
                 Err(OVERLAPS) => return Err(format!("CS string {OVERLAPS}")),
-                // Anything else has no text to show.
-                Err(_) => {}
+                Err(_) => lost += 1,
             }
         }
-        Ok(Self { strings, doubles })
+        Ok(Self {
+            strings,
+            doubles,
+            lost,
+        })
     }
 
     pub fn literals<'a>(&self, script: &Script<'a>) -> impl Iterator<Item = &'a [u8]> {

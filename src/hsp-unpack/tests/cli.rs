@@ -102,13 +102,14 @@ fn a_variable_after_the_last_one_is_marked() {
 #[test]
 fn the_instructions_with_problems_are_counted() {
     let file = folder("problems").join("a.ax");
-    for (count, subject) in [(1, "1 instruction has"), (2, "2 instructions have")] {
+    for (count, noun) in [(1, "instruction"), (2, "instructions")] {
         // A string past the end of DS in each.
         let code = [2, 0x20, 9, 0].repeat(count);
         fs::write(&file, script(&code, b"a\0", b"")).unwrap();
-        let err = run(&mut tool(&["disasm"], &file)).2;
-        let problems = "operand problems, marked with [problem: ...] in the listing";
-        assert_eq!(err, format!("hsp-unpack: warning, {subject} {problems}\n"));
+        let (code, out, err) = run(&mut tool(&["disasm"], &file));
+        assert_eq!((code, out.lines().count()), (Some(2), 2 + count));
+        let marks = format!("{count} {noun} with operand problems and {count} invalid reference");
+        assert!(err.contains(&format!("incomplete, with {marks}")), "{err}");
     }
 }
 

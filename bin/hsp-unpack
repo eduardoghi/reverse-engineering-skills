@@ -47,7 +47,7 @@ import struct
 import sys
 from array import array
 from bisect import bisect_left, bisect_right
-from collections import namedtuple
+from collections import Counter, namedtuple
 from pathlib import Path
 from uuid import UUID
 
@@ -1031,6 +1031,8 @@ class Disassembly:
             except InstructionProblem as problem:
                 self.problems[head.offset] = str(problem)
 
+        # What the listing can't tell, by kind, counted as its lines come out.
+        self.unread = Counter()
         self.references = DataReferences(script, self.tokens)
         if encoding == "auto":
             script.encoding, script.encoding_warning = choose_encoding(
@@ -1095,22 +1097,33 @@ class Disassembly:
             for position in required:
                 check_expression(head, arguments[position])
 
+    def invalid(self, text):
+        self.unread["invalid reference"] += 1
+        return text
+
     def target(self, offset):
         if offset not in self.starts:
-            return f"invalid CS target {offset:#x}"
+            return self.invalid(f"invalid CS target {offset:#x}")
         return f"CS+0x{offset:08x}"
 
     def label(self, index):
         prefix = f"OT[{index}]"
         if not 0 <= index < len(self.offsets) // 4:
-            return f"{prefix} (invalid label index)"
+            return self.invalid(f"{prefix} (invalid label index)")
         words, = struct.unpack_from("<i", self.offsets, index * 4)
         return f"{prefix} -> {self.target(words * 2)}"
 
     def builtin(self, kind, value):
+        # The runtime gives each #regcmd the next type (Hsp3ExtAddPlugin in hsp3extlib.cpp).
+        plugin = kind - len(TOKEN_TYPES)
+        if 0 <= plugin < len(self.script.plugin_records) and self.script.plugin_records[plugin][0] == PLUGIN_LOADED:
+            self.unread["plug-in"] += 1
+            library = self.script.text(self.script.plugin_records[plugin][2], "plug-in library")
+            return f"plug-in {library!r} opcode {value:#x}"
         names = self.mnemonics.get((kind, value), ("-",) * len(HSP_VERSIONS))
         candidates = [names[index] for index in self.columns]
         if all(name == "-" for name in candidates):
+            self.unread["unknown opcode"] += 1
             return f"unknown opcode {value:#x}"
         if len(set(candidates)) == 1:
             return candidates[0]
@@ -1123,21 +1136,21 @@ class Disassembly:
             return "thismod"
         prefix = f"MINFO[{value}]"
         if value >= len(self.script.parameters):
-            return f"{prefix} (invalid parameter index)"
+            return self.invalid(f"{prefix} (invalid parameter index)")
         type_id, subid, offset = self.script.parameters[value]
         if type_id == STRUCT_TAG:
             functions = self.script.functions
             if 0 <= subid < len(functions) and functions[subid].library == MODULE_STRUCT:
                 name = self.script.text(functions[subid].name, "structure name")
                 return f"{prefix} structure FINFO[{subid}] {name!r}"
-            return f"{prefix} (invalid structure index FINFO[{subid}])"
+            return self.invalid(f"{prefix} (invalid structure index FINFO[{subid}])")
         return f"{prefix} parameter type={type_id} subid={subid} offset={offset}"
 
     def call(self, kind, index):
         prefix = f"FINFO[{index}]"
         script = self.script
         if index >= len(script.functions):
-            return f"{prefix} (invalid function index)"
+            return self.invalid(f"{prefix} (invalid function index)")
         record = script.functions[index]
         if kind == DLLFUNC and record.subid in DLL_SUBIDS:
             _, name, _, _ = script.libraries[record.library]
@@ -1157,29 +1170,33 @@ class Disassembly:
             if name is not None:
                 detail += f" {com_class_kind(name)} {name!r}"
             return f"{prefix} {detail}"
-        return f"{prefix} (invalid function kind for {TOKEN_TYPES[kind]})"
+        return self.invalid(f"{prefix} (invalid function kind for {TOKEN_TYPES[kind]})")
 
     def operand(self, token, following):
         kind, value = token.kind, token.value
         if kind == MARK:
             if value < len(CALCULATIONS):
                 return CALCULATIONS[value]
-            return MARKS.get(value, f"unknown mark {value:#x}")
+            if value not in MARKS:
+                self.unread["unknown opcode"] += 1
+                return f"unknown mark {value:#x}"
+            return MARKS[value]
         if kind == VAR:
-            status = " (invalid variable index)" if value >= self.script.variable_count else ""
-            return f"var[{value}]{status}"
+            if value >= self.script.variable_count:
+                return self.invalid(f"var[{value}] (invalid variable index)")
+            return f"var[{value}]"
         if kind == INUM:
             signed = value - (1 << 32) if value & 0x80000000 else value
             return str(signed)
         if kind == STRING:
             text = self.references.strings[value]
             if text is None:
-                return f"DS+{value:#x} (invalid string reference)"
+                return self.invalid(f"DS+{value:#x} (invalid string reference)")
             return f"DS+{value:#x} {text.decode(self.script.encoding, 'replace')!r}"
         if kind == DNUM:
             segment = self.script.segment
             if value not in self.references.doubles:
-                return f"DS+{value:#x} (invalid double reference)"
+                return self.invalid(f"DS+{value:#x} (invalid double reference)")
             number, = struct.unpack_from("<d", segment, value)
             return f"DS+{value:#x} {number!r}"
         if kind == STRUCT:
@@ -1252,6 +1269,10 @@ def warn_encoding(script, candidate_warning=None):
               file=sys.stderr)
 
 
+def counted(count, noun):
+    return f"{count} {noun}" + "s" * (count != 1)
+
+
 def command_script(data, args):
     plain = decode_ax_input(data, args.archive)
     script = Script(plain, args.encoding, args.metadata_encoding)
@@ -1302,19 +1323,27 @@ def command_script(data, args):
     print("[Text candidates from DS]")
     for candidate in candidates:
         print(escape(candidate.decode(candidate_encoding, "replace")))
+    lost = sum(value is None for value in references.strings.values())
+    if lost:
+        raise HspError(f"the report is incomplete, with {counted(lost, 'reference')} of the bytecode that no string of DS has")
 
 
 def command_disasm(data, args):
     script = Script(decode_ax_input(data, args.archive), args.encoding, args.metadata_encoding)
     disassembly = Disassembly(script, args.hsp_version, args.encoding)
     warn_encoding(script)
-    if disassembly.problems:
-        count = len(disassembly.problems)
-        subject = "1 instruction has" if count == 1 else f"{count} instructions have"
-        print(f"hsp-unpack warning. {subject} operand problems, marked with [problem: ...] in the listing",
-              file=sys.stderr)
     for line in disassembly.lines():
         print(line)
+    unread = disassembly.unread
+    if unread["plug-in"]:
+        print(f"hsp-unpack warning. {counted(unread['plug-in'], 'opcode')} of plug-ins in the listing. Only the DLL of each "
+              "plug-in tells what its opcodes do", file=sys.stderr)
+    problems = len(disassembly.problems)
+    found = [f"{counted(problems, 'instruction')} with operand problems"] if problems else []
+    found += [counted(unread[kind], kind) for kind in ("unknown opcode", "invalid reference") if unread[kind]]
+    if found:
+        *others, last = found
+        raise HspError(f"the listing is incomplete, with {', '.join(others)}{' and ' * bool(others)}{last}, marked in it")
 
 
 def safe_name(name):
