@@ -166,7 +166,7 @@ class ToolCase(unittest.TestCase):
         env = dict(os.environ, PYTHONIOENCODING="utf-8")
         result = subprocess.run([sys.executable, TOOL, *args], capture_output=True, env=env, timeout=60)
         # On Windows the version in Python ends its lines with CRLF.
-        return result.returncode, result.stdout.decode("utf-8"), result.stderr.decode("utf-8").replace("\r\n", "\n")
+        return result.returncode, result.stdout.decode("utf-8"), result.stderr.decode("utf-8").replace(os.linesep, "\n")
 
 
 class OfficialBuilds(ToolCase):
@@ -593,6 +593,9 @@ class Commands(ToolCase):
         self.assertEqual(code, 0, err)
         self.assertNotIn("\x1b", out)
         self.assertIn("\\u001b[31m", out)
+        # A line break in a name would look like one more file in the list.
+        code, out, err = self.run_tool("list", self.write(program([("a\r\n9\tb", b"x"), ("start.ax", plain)])))
+        self.assertEqual((code, out.splitlines()[0]), (0, "1\ta\\u000d\\u000a9\\u0009b"), err)
 
 
 def chunk(kind, data, order="<"):
@@ -1104,7 +1107,7 @@ class Extraction(ToolCase):
                     self.assertEqual(written, {"a.ax.scrambled": data[-2 * len(plain):-len(plain)], "a.ax.unconfirmed": plain})
                     self.assertIn("a.ax decodes to a script that the program may not read and was written as stored, as "
                                   "a.ax.scrambled. a.ax.unconfirmed has what decoding it gives, which isn't confirmed\n",
-                                  out.replace("\r\n", "\n"))
+                                  out.replace(os.linesep, "\n"))
                     self.assertIn("incomplete, with 1 of 2 files written as stored\n", err)
                 else:
                     self.assertTrue(all(blob == plain for blob in written.values()))
