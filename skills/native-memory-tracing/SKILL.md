@@ -49,9 +49,15 @@ For the stacks, `strace -k` is too slow on a busy program. `bin/gem-log.c` is a 
 `ioctl` and isn't, and it also records the size of each buffer.
 
 ```sh
-gcc -shared -fPIC -O1 -o gem-log.so "$REPO/bin/gem-log.c" -ldl
-GEMLOG=gem.txt LD_PRELOAD=./gem-log.so ./program
+gcc -shared -fPIC -O1 -pthread -o gem-log.so "$REPO/bin/gem-log.c" -ldl
+GEMLOG="$PWD/gem.txt" LD_PRELOAD="$PWD/gem-log.so" ./program
 ```
+
+Each program that creates buffers writes a log of its own, `gem.txt.<pid>`, and the logs of an earlier run stay. A
+fork that runs no other program goes on in the log that its parent already had. A stack of more than 64 frames ends in
+`...`. When something can't be recorded, the library says once, on the standard error of the program, that the log
+lacks buffers. No log and no message means that no process with the library made the two requests below through the
+`ioctl` of libc. A static, a setuid or a 32-bit program doesn't load it.
 
 Skip the first seconds, group the rest by stack and sum the sizes. Sizes can hint at what is being allocated.
 Allocations of 512 KB and 256 KB in similar numbers looked like the Y and UV planes of a 704x480 NV12 frame,
