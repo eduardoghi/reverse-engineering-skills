@@ -41,7 +41,8 @@ ue-export GAME_DIR EGAME raw OUTDIR PATTERN... decompressed bytes of matching fi
 - `GAME_DIR` is the folder that holds `Content/Paks`. `EGAME` is a value of CUE4Parse's `EGame` enum
   (`UE4/Versions/EGame.cs`). Pick the game's own entry when it has one, because some games change the
   asset format, otherwise `GAME_UE4_<minor>` for the engine version. A stack trace with `IoGlobalData`
-  means that the version is wrong or that `global.ucas` is damaged.
+  means that the version is wrong or that the global container (`global.utoc`) is damaged or encrypted.
+  `ue-export` can't read an encrypted one, even with the key.
 - Oodle compression (method 4 in older paks) needs `oodle-data-shared.dll`. `ue-export` downloads it
   from the OodleUE releases on GitHub the first time.
 - Paks with an encrypted index need the AES key, given as `--aes 0x...` before `GAME_DIR`. The key is only
