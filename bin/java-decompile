@@ -13,6 +13,9 @@
 #
 # The entry names of the input are checked before Vineflower runs. An input added after -- isn't.
 #
+# The members with the synthetic flag and the methods with the bridge flag are written too. To leave them
+# out, add -- --remove-synthetic=true --remove-bridge=true
+#
 # Without output-dir, the result goes to a new ${TMPDIR:-/tmp}/<input name>-src.XXXXXX
 # directory. The final path is printed at the end.
 #
@@ -130,11 +133,13 @@ refuse_outside_names() {
 }
 
 # Runs in the background and waits, so INT/TERM reach the trap right away and can
-# stop Vineflower instead of waiting for the whole JAR to finish.
+# stop Vineflower instead of waiting for the whole JAR to finish. By default Vineflower
+# leaves out the members with the synthetic flag and the methods with the bridge flag, and an obfuscator
+# can set either one on any method.
 child=""
 run_vineflower() {
     local rc=0
-    vineflower --folder --log-level=error "$@" &
+    vineflower --folder --log-level=error --remove-synthetic=false --remove-bridge=false "$@" &
     child=$!
     wait "$child" || rc=$?
     child=""

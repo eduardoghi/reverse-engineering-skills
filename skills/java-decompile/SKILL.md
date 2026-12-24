@@ -80,6 +80,11 @@ there when you need to know what a method does.
 
 ## java-decompile behaviour
 
+- Members with the synthetic flag and methods with the bridge flag are written, with a `$VF: synthetic` or
+  `$VF: bridge method` comment in Java sources, because an obfuscator can set either flag on any method.
+  Compilers add such methods too. A bridge that a compiler added calls the method of the same name with
+  other types, so `return this.getTree();` in one isn't a recursion. `javap -c` shows which method it
+  calls. For code that you trust, `-- --remove-synthetic=true --remove-bridge=true` leaves them all out.
 - Without an output directory it creates a new `${TMPDIR:-/tmp}/<jar name>-src.XXXXXX` with `mktemp`
   and prints the final path. Read the path from the output instead of guessing it.
 - Every output directory it creates, or finds empty and starts using, gets a `.java-decompile-output`

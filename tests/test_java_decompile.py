@@ -11,6 +11,7 @@ same, reads the names from the central directory as Java does and, like the real
 as an archive by its content. RealVineflowerTest runs the same archives through the real Vineflower
 when it is installed. Every target is inside the temporary folder. VersionsTest checks the count of
 the classes of a multi-release JAR that Vineflower leaves out.
+RealResultTest checks that the real Vineflower writes the methods that it can hide.
 Run with `python3 -m unittest discover -s tests`.
 """
 import binascii
@@ -73,6 +74,20 @@ def class_file(name):
             + struct.pack(">7H", 0x21, 3, 4, 0, 0, 0, 0))
 
 
+def class_with_method(name, code, flags):
+    """public class NAME with a static method int f() of this code and flags, and int g(), which returns f()."""
+    texts = (name.encode(), b"java/lang/Object", b"f", b"()I", b"Code", b"g")
+    pool = b"".join(b"\x01" + struct.pack(">H", len(s)) + s for s in texts)
+    pool += b"\x07\0\x01" + b"\x07\0\x02" + b"\x0c\0\x03\0\x04" + b"\x0a\0\x07\0\x09"  # two classes, f()I and NAME.f()I
+    methods = b""
+    for index, body, access in ((3, code, flags), (6, b"\xb8\0\x0a\xac", PUBLIC_STATIC)):  # invokestatic NAME.f(), ireturn
+        methods += struct.pack(">4H", access, index, 4, 1) + struct.pack(">HIHHI", 5, len(body) + 12, 2, 0, len(body)) + body + bytes(4)
+    return struct.pack(">IHHH", 0xCAFEBABE, 0, 49, 11) + pool + struct.pack(">6H", 0x21, 7, 8, 0, 0, 2) + methods + bytes(2)
+
+
+PUBLIC_STATIC, SYNTHETIC, BRIDGE = 9, 0x1000, 0x40
+
+
 def unicode_path(name, shown):
     """An Info-ZIP Unicode Path field, which makes unzip show another name for the entry."""
     data = struct.pack("<BI", 1, binascii.crc32(name.encode())) + shown.encode()
@@ -109,6 +124,17 @@ if sys.platform.startswith("linux"):
                     self.assertEqual(result.returncode, 0, result.stderr)
                     with open(self.args) as source:
                         self.assertIn("--only=com/foo/", source.read().splitlines())
+
+        def test_hidden_members_are_asked_for_before_the_options_of_the_user(self):
+            # The last value counts.
+            asked = ["--remove-synthetic=false", "--remove-bridge=false"]
+            for given in ([], ["--remove-synthetic=true"], ["--remove-bridge=true"]):
+                with self.subTest(given=given):
+                    result = self.run_tool("--clean", "--only=com/foo", self.jar, os.path.join(self.tmp.name, "out"), "--", *given)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    with open(self.args) as source:
+                        found = [line for line in source.read().splitlines() if line.startswith("--remove-")]
+                    self.assertEqual(found, asked + given)
 
     class HostileArchiveTest(unittest.TestCase):
         real = False
@@ -351,6 +377,37 @@ if sys.platform.startswith("linux"):
                                                 capture_output=True, text=True, env=env, timeout=60)
                         self.assertEqual(result.returncode, 0, result.stderr)
                         self.assertIn("(1 files)", result.stdout)
+
+
+    if shutil.which("vineflower"):
+        class RealResultTest(unittest.TestCase):
+            def check(self, entries, status, text):
+                """Runs with and without --only, and returns the source of p/B.class."""
+                with tempfile.TemporaryDirectory() as folder:
+                    archive, output = os.path.join(folder, "app.jar"), os.path.join(folder, "out")
+                    with zipfile.ZipFile(archive, "w") as jar:
+                        for name, data in {"p/A.class": class_file("p/A"), **entries}.items():
+                            jar.writestr(name, data)
+                    for options in ((), ("--only=p",)):
+                        with self.subTest(options=options):
+                            result = subprocess.run(["bash", TOOL, "--clean", *options, archive, output],
+                                                    capture_output=True, text=True, env=dict(os.environ, TMPDIR=folder),
+                                                    timeout=60)
+                            self.assertEqual(result.returncode, status, result.stderr)
+                            self.assertIn(text.replace("OUTPUT", output), result.stderr)
+                            self.assertTrue(os.path.exists(os.path.join(output, "p", "A.java")))
+                    path = os.path.join(output, "p", "B.java")
+                    if os.path.exists(path):
+                        with open(path) as source:
+                            return source.read()
+
+            def test_a_method_that_runs_is_written_whatever_its_flags(self):
+                for flag in (SYNTHETIC, BRIDGE, SYNTHETIC | BRIDGE):
+                    with self.subTest(flag=hex(flag)):
+                        data = class_with_method("p/B", b"\x10\x4d\xac", PUBLIC_STATIC | flag)  # bipush 77, ireturn
+                        source = self.check({"p/B.class": data}, 0, "")
+                        self.assertIn("return f();", source)
+                        self.assertIn("return 77;", source)
 
 
 if __name__ == "__main__":
