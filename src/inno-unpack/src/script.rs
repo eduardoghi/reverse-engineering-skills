@@ -6,7 +6,7 @@ use crate::common::{self, escape, quote};
 use crate::cursor::Cursor;
 use crate::engine;
 use crate::error::{Error, Result, fail};
-use crate::output::{Output, fold, hex, utf16};
+use crate::output::{Output, fold, hex, visible};
 use crate::report::named;
 use crate::setup::Setup;
 
@@ -117,9 +117,9 @@ fn quoted(text: &str) -> String {
 }
 
 /// A character between quotes, as Python shows it, which doubles the backslash of an escape.
-fn quoted_char(char: char) -> String {
+fn quoted_char(char: &str) -> String {
     let mut text = String::new();
-    quote(&mut text, &escape(&char.to_string()));
+    quote(&mut text, &escape(char));
     text
 }
 
@@ -326,8 +326,8 @@ impl<'a> Script<'a> {
             6 => cursor.i32()?.to_string(),
             17 => i64::from_le_bytes(cursor.array()?).to_string(),
             29 => u64::from_le_bytes(cursor.array()?).to_string(),
-            18 => quoted_char(char::from(cursor.u8()?)),
-            20 => utf16(cursor.take(2)?).map(quoted_char).collect(),
+            18 => quoted_char(&latin1(cursor.take(1)?)),
+            20 => quoted_char(&visible(cursor.take(2)?)),
             7 => float(f32::from_le_bytes(cursor.array()?).into()),
             9 if self.is_64bit.is_none() => {
                 return fail(
@@ -341,7 +341,7 @@ impl<'a> Script<'a> {
             10 | 14 => quoted(&latin1(cursor.blob()?)),
             19 | 28 => {
                 let units = cursor.u32()? as usize;
-                quoted(&utf16(cursor.take(units.saturating_mul(2))?).collect::<String>())
+                quoted(&visible(cursor.take(units.saturating_mul(2))?))
             }
             23 => hex(cursor.take(kind.bits.div_ceil(8) as usize)?),
             21 => format!("proc_{}", cursor.u32()?),
@@ -627,8 +627,8 @@ mod tests {
         assert_eq!(currency(-5), "-0.0005");
         assert_eq!(currency(123_400), "12.3400");
         assert_eq!(currency(i64::MIN), "-922337203685477.5808");
-        assert_eq!(quoted_char('a'), "'a'");
-        assert_eq!(quoted_char('\''), "\"'\"");
-        assert_eq!(quoted_char('\u{1}'), "'\\\\u0001'");
+        assert_eq!(quoted_char("a"), "'a'");
+        assert_eq!(quoted_char("'"), "\"'\"");
+        assert_eq!(quoted_char("\u{1}"), "'\\\\u0001'");
     }
 }

@@ -67,7 +67,8 @@ Limits:
 A listing that an error cuts short ends in a line that starts with incomplete.
 
 Exit codes are 0 when everything came out, 2 for a wrong command line, an installer that can't be read or a
-disassembly that isn't complete, and 141 when the reader of the output stops.
+disassembly that isn't complete, and 141 when the reader of the output stops. With 0, a line in stderr says what isn't
+in the output, such as data that no entry uses, or that the installer was cut short.
 ";
 
 #[derive(Clone, Copy)]

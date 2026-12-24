@@ -301,3 +301,20 @@ fn a_program_that_windows_may_read_in_another_way_is_refused() {
         data[0x53C] ^= 1;
     }
 }
+
+#[test]
+fn a_file_that_was_cut_short_is_still_listed() {
+    let folder = Folder::new("smaller-than-announced");
+    let whole = installer(b"data");
+    let size = whole.len();
+    for (total, cut) in [(size - 1, false), (size, false), (size + 1, true)] {
+        let mut data = whole.clone();
+        data[16..24].copy_from_slice(&(total as u64).to_le_bytes());
+        let check = crc32fast::hash(&data[..60]);
+        data[60..64].copy_from_slice(&check.to_le_bytes());
+        let (code, _, message) = read(&folder, "list", &data);
+        assert_eq!(code, Some(0), "{message}");
+        let expected = format!("it has {size} of {total} bytes");
+        assert_eq!(message.contains(&expected), cut, "{message}");
+    }
+}

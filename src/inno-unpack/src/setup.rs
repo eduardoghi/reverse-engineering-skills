@@ -424,6 +424,8 @@ pub struct Setup {
     pub contents: Contents,
     data: Vec<u8>,
     location_data: Vec<u8>,
+    /// Files whose data is stored without an entry that uses it, so Setup never installs them.
+    pub unused: usize,
 }
 
 impl Setup {
@@ -470,6 +472,7 @@ impl Setup {
             contents,
             data,
             location_data,
+            unused: 0,
         };
         setup.check_locations()?;
         if scheme.is_none() && release.is_from("6.4") {
@@ -522,9 +525,14 @@ impl Setup {
                 self.encryption = Encryption::Files;
             }
         }
+        let mut unused = vec![true; count];
         for entry in self.contents.sections.files.entries(self) {
-            self.file_location(&entry?)?;
+            let location = self.file_location(&entry?)?;
+            if let Some(unused) = location.and_then(|index| unused.get_mut(index)) {
+                *unused = false;
+            }
         }
+        self.unused = unused.into_iter().filter(|unused| *unused).count();
         Ok(())
     }
 
