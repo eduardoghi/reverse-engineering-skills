@@ -307,10 +307,18 @@ fn interrupt(trap: &str, signal: &str) -> (Option<i32>, String, bool) {
             .status();
         assert!(interrupt.unwrap().success());
     }
-    let mut read = vec![];
-    pipe.read_to_end(&mut read).unwrap();
+    // The tool notices the signal in a thread of its own. Without the pauses, a busy machine can write
+    // the whole file before that thread runs.
+    let (mut read, mut part) = (0, vec![0; 1 << 16]);
+    loop {
+        match pipe.read(&mut part).unwrap() {
+            0 => break,
+            taken => read += taken,
+        }
+        std::thread::sleep(std::time::Duration::from_millis(4));
+    }
     let done = child.wait_with_output().unwrap();
-    let is_whole = read.len() == content.len();
+    let is_whole = read == content.len();
     assert_eq!(folder.join("last").exists(), is_whole);
     let err = String::from_utf8(done.stderr).unwrap();
     (done.status.code(), err, is_whole)
