@@ -42,4 +42,5 @@ src/go-inspect/go.mod text eol=lf
 bin/hsp-opcodes.tsv text eol=lf
 # A shell on Windows only takes these with LF.
 src/native/*.sh text eol=lf
+bin/ue-locres text eol=lf
 tests/fixtures/native/example/bin/example-tool text eol=lf

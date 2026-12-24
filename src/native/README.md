@@ -69,7 +69,7 @@ Run `python3 src/native/notices.py <tool>`. A text file that the crate includes 
 While `bin/<tool>` is the Python tool, nothing uses the executable but the tests. To switch, the Python code moves to
 `src/<tool>/reference/<tool>` and `bin/` gets the two launchers of `tests/fixtures/native/example/bin`, with the name of
 the tool and `eol=lf` for the shell script. They run the executable, and `<TOOL>_BACKEND=python` or `rust` picks one
-side.
+side. `--version` of both says which one it is, `(Rust)` or `(Python)`.
 
 Nothing falls back to Python unless the launcher says `rust-or-python`, and then a line on stderr says it. Where nobody
 expects an executable, only the first call says it, and an empty directory, `<tool>-python-<uid>` in the temporary one,
