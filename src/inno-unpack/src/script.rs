@@ -1,8 +1,10 @@
 //! The compiled PascalScript of the [Code] section, read as TPSExec.LoadData does in uPSRuntime.pas.
 
+use std::cell::Cell;
 use std::ops::Range;
 
-use crate::common::{self, escape, quote};
+use crate::TOOL;
+use crate::common::{self, complain, escape, quote};
 use crate::cursor::Cursor;
 use crate::engine;
 use crate::error::{Error, Result, fail};
@@ -61,6 +63,8 @@ pub struct Script<'a> {
     /// Where the bodies of the procedures start.
     code_start: usize,
     interfaces: Vec<Range<usize>>,
+    /// Operators and types that were shown by number.
+    unknown: Cell<usize>,
 }
 
 pub fn check_size(code: &[u8]) -> Result<()> {
@@ -159,6 +163,7 @@ impl<'a> Script<'a> {
             variables: Vec::new(),
             code_start: 0,
             interfaces: Vec::new(),
+            unknown: Cell::new(0),
         };
         for _ in 0..counts[0] {
             let next = script.read_type(&mut cursor)?;
@@ -305,10 +310,20 @@ impl<'a> Script<'a> {
 
     fn type_name(&self, index: u32) -> String {
         match self.types.get(index as usize) {
-            None => format!("type_{index}"),
+            None => {
+                self.unknown.update(|count| count + 1);
+                format!("type_{index}")
+            }
             Some(kind) if !kind.name.is_empty() => escape(&latin1(kind.name)),
             Some(kind) => named(&TYPE_NAMES, kind.base, ""),
         }
+    }
+
+    fn operator(&self, names: &[&str], number: u8) -> String {
+        if usize::from(number) >= names.len() {
+            self.unknown.update(|count| count + 1);
+        }
+        named(names, number, "op_")
     }
 
     fn immediate(&self, cursor: &mut Cursor<'a>, type_index: u32) -> Result<String> {
@@ -388,7 +403,7 @@ impl<'a> Script<'a> {
                 format!(
                     "{} {}= {}",
                     self.operand(cursor)?,
-                    named(&CALC, kind, "op_"),
+                    self.operator(&CALC, kind),
                     self.operand(cursor)?
                 )
             }
@@ -421,7 +436,7 @@ impl<'a> Script<'a> {
                 let (to, left) = (self.operand(cursor)?, self.operand(cursor)?);
                 format!(
                     "{to} := {left} {} {}",
-                    named(&COMPARE, kind, "op_"),
+                    self.operator(&COMPARE, kind),
                     self.operand(cursor)?
                 )
             }
@@ -511,7 +526,7 @@ impl<'a> Script<'a> {
     }
 }
 
-/// Prints the script and returns whether every selected procedure was decoded in full.
+/// Prints the script and returns whether it was understood in full, or every selected procedure was.
 pub fn disasm(setup: &Setup, wanted: Option<&str>, out: &mut Output) -> Result<bool> {
     let code = setup.code()?;
     if code.is_empty() {
@@ -522,10 +537,17 @@ pub fn disasm(setup: &Setup, wanted: Option<&str>, out: &mut Output) -> Result<b
         return fail("not a compiled script, nothing to disassemble");
     }
     // The previews of 7.0 don't say it in the metadata.
-    let is_64bit = setup
-        .contents
-        .code_is_64bit
-        .or_else(|| engine::is_64bit(setup));
+    let is_64bit = setup.contents.code_is_64bit.or_else(|| {
+        let found = engine::is_64bit(setup);
+        if found.is_none() {
+            // Only an Extended constant depends on it, and one of them ends the listing of its procedure.
+            complain(
+                TOOL,
+                "the engine of this file can't be read, so it isn't known if the script is for 32 or 64 bits",
+            );
+        }
+        found
+    });
     let script = Script::parse(code, is_64bit)?;
     out.line(&format!("build\t{}", script.build))?;
     let absent = script.main == NO_MAIN || script.procs.is_empty();
@@ -585,10 +607,30 @@ pub fn disasm(setup: &Setup, wanted: Option<&str>, out: &mut Output) -> Result<b
         complete &= script.disassemble(offset, size, out)?;
         out.line("")?;
     }
-    match wanted {
-        Some(name) if !found => fail(format!("no procedure named {}", escape(name))),
-        _ => Ok(complete),
+    if let Some(name) = wanted.filter(|_| !found) {
+        return fail(format!("no procedure named {}", escape(name)));
     }
+    let unknown = script.unknown.get();
+    if unknown > 0 {
+        complain(
+            TOOL,
+            &format!(
+                "{unknown} operators or types aren't known and are shown by number, as op_ or type_"
+            ),
+        );
+    }
+    let runs = BUILDS.contains(&script.build);
+    if !runs {
+        complain(
+            TOOL,
+            &format!(
+                "Setup only runs scripts of builds {} to {}, so this listing may be wrong",
+                BUILDS.start,
+                BUILDS.end - 1
+            ),
+        );
+    }
+    Ok(complete && unknown == 0 && runs)
 }
 
 #[cfg(test)]
@@ -620,6 +662,7 @@ mod tests {
             let read = script.instruction(&mut Cursor::new(&raw, 0), &mut Vec::new());
             assert_eq!(read.unwrap(), text);
         }
+        assert_eq!(script.unknown.get(), 2);
     }
 
     #[test]
