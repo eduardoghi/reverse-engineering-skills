@@ -510,6 +510,11 @@ impl Setup {
         Ok(setup)
     }
 
+    /// Whether a password can decrypt the files here, which isn't so with ARC4.
+    pub fn is_unlockable(&self) -> bool {
+        self.scheme.is_some()
+    }
+
     pub fn is_unlocked(&self) -> bool {
         self.key.is_some()
     }

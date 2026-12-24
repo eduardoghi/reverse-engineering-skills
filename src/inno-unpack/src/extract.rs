@@ -13,12 +13,14 @@ use sha2::Digest as _;
 use crate::TOOL;
 use crate::chunk::{Opened, Place, corrupt};
 use crate::common::{complain, escape};
-use crate::destination::{Names, Root, STAGING, glob, normalized, safe_relative, shown};
+use crate::destination::{
+    Names, Root, STAGING, glob, loses_name, normalized, safe_relative, shown,
+};
 use crate::error::{Error, Result, at, fail, shorten};
 use crate::filter;
 use crate::layout::Method;
-use crate::output::{Output, fold};
-use crate::report::{FILE_DEST, FILE_DONTVERIFY};
+use crate::output::{Output, fold, utf16};
+use crate::report::{FILE_DEST, FILE_DONTVERIFY, complain_unused, is_uninstaller};
 use crate::setup::{Digest, Location, Setup};
 
 /// The compiler filters files in pieces of this size.
@@ -42,6 +44,8 @@ struct Target {
     path: Arc<Path>,
     /// Setup doesn't check the hash of this entry, so a file with a wrong one gets installed.
     unchecked: bool,
+    /// The path isn't the one that Setup gives the file, apart from the constants.
+    renamed: bool,
 }
 
 /// The data of a file and where it goes.
@@ -50,6 +54,15 @@ struct Job {
     order: usize,
     location: Location,
     targets: Vec<Target>,
+}
+
+/// What will be written, and what was asked for and won't be.
+struct Plan<'a> {
+    jobs: Vec<Job>,
+    /// Files that Setup takes from outside the installer.
+    external: usize,
+    /// Patterns that no file matches.
+    unmatched: Vec<&'a str>,
 }
 
 struct Chunk<'a> {
@@ -71,7 +84,7 @@ fn unchecked_data(setup: &Setup) -> Result<HashSet<usize>> {
 }
 
 /// Decides what goes where, in the order of the data, before anything is written.
-fn plan(setup: &Setup, root: &mut Root, only: &[String]) -> Result<Vec<Job>> {
+fn plan<'a>(setup: &Setup, root: &mut Root, only: &'a [String]) -> Result<Plan<'a>> {
     let folded = |name: &str| {
         let name = fold(name);
         if cfg!(windows) {
@@ -80,10 +93,13 @@ fn plan(setup: &Setup, root: &mut Root, only: &[String]) -> Result<Vec<Job>> {
             name
         }
     };
-    let only: Vec<Vec<char>> = only
-        .iter()
-        .map(|only| folded(only).chars().collect())
-        .collect();
+    let mut patterns: Vec<(&str, Vec<char>, bool)> = Vec::new();
+    for only in only {
+        if patterns.iter().all(|(known, ..)| known != only) {
+            patterns.push((only, folded(only).chars().collect(), false));
+        }
+    }
+    let mut external = 0;
     let unchecked_data = unchecked_data(setup)?;
     let mut names = Names::default();
     let mut sizes: HashMap<Arc<Path>, u64> = HashMap::new();
@@ -92,29 +108,44 @@ fn plan(setup: &Setup, root: &mut Root, only: &[String]) -> Result<Vec<Job>> {
     let mut target_of: HashMap<(usize, Arc<Path>), usize> = HashMap::new();
     for entry in setup.contents.sections.files.entries(setup) {
         let entry = entry?;
-        let Some(index) = setup.file_location(&entry)? else {
+        let index = setup.file_location(&entry)?;
+        if index.is_none() && is_uninstaller(&entry) {
             continue;
-        };
+        }
         let length = entry.raw(FILE_DEST).len() / 2;
-        if length > MAX_PATH {
+        if index.is_some() && length > MAX_PATH {
             return fail(format!(
                 "a destination of {length} characters is longer than any path"
             ));
         }
         let destination = entry.text(FILE_DEST);
-        if !only.is_empty() {
+        if !patterns.is_empty() {
             let name = folded(&destination);
-            if !only.iter().any(|pattern| glob(pattern, &name)) {
+            let mut selected = false;
+            for (_, pattern, matched) in &mut patterns {
+                if glob(pattern, &name) {
+                    (selected, *matched) = (true, true);
+                }
+            }
+            if !selected {
                 continue;
             }
         }
+        let Some(index) = index else {
+            external += 1;
+            continue;
+        };
         let location = setup.location(index)?;
         let mut identity = location.digest.clone();
         if unchecked_data.contains(&index) {
             // A digest that Setup ignores says nothing, so it can't tell that two files are the same.
             identity.extend(index.to_le_bytes());
         }
-        let path = names.unique(safe_relative(&destination).into(), &identity);
+        let plain: Arc<Path> = safe_relative(&destination).into();
+        let path = names.unique(plain.clone(), &identity);
+        let renamed = path != plain
+            || loses_name(&destination)
+            || utf16(entry.raw(FILE_DEST)).any(|char| char.is_err());
         if let Some(why) = root.refusal(&path) {
             let destination = shorten(escape(&destination));
             return fail(format!("destination {why}: {destination}"));
@@ -137,8 +168,15 @@ fn plan(setup: &Setup, root: &mut Root, only: &[String]) -> Result<Vec<Job>> {
             .entry((index, path.clone()))
             .or_insert(targets.len());
         match targets.get_mut(target) {
-            Some(target) => target.unchecked |= unchecked,
-            None => targets.push(Target { path, unchecked }),
+            Some(target) => {
+                target.unchecked |= unchecked;
+                target.renamed |= renamed;
+            }
+            None => targets.push(Target {
+                path,
+                unchecked,
+                renamed,
+            }),
         }
     }
     let needed: u128 = sizes.values().map(|size| u128::from(*size)).sum();
@@ -152,7 +190,12 @@ fn plan(setup: &Setup, root: &mut Root, only: &[String]) -> Result<Vec<Job>> {
     for (order, job) in jobs.iter_mut().enumerate() {
         job.order = order;
     }
-    Ok(jobs)
+    let unmatched = patterns.into_iter().filter(|(.., matched)| !matched);
+    Ok(Plan {
+        jobs,
+        external,
+        unmatched: unmatched.map(|(only, ..)| only).collect(),
+    })
 }
 
 /// Groups the files, which are in the order of the data, by the chunk that holds them.
@@ -215,8 +258,21 @@ fn chunks<'a>(setup: &Setup, jobs: &'a [Job]) -> Result<Vec<Chunk<'a>>> {
 
 /// What became of the data of a file. When there is a file, it is in the staging folder and named after its order.
 enum Outcome {
-    Complete { matches: bool },
+    Complete {
+        matches: bool,
+    },
     Locked,
+    /// The data can't be read, for this reason.
+    Damaged(Arc<str>),
+}
+
+/// What extract did with the files it was asked for.
+pub enum Extracted {
+    Everything,
+    /// Some were skipped or have a wrong hash, or none was found.
+    NotAll,
+    /// The data of some can't be read.
+    Damaged,
 }
 
 /// Creates a folder of our own for files that aren't complete, so nothing else has to be cleaned.
@@ -238,9 +294,13 @@ struct Publisher<'a> {
     root: &'a Path,
     folders: HashSet<PathBuf>,
     written: HashSet<Arc<Path>>,
+    renamed: HashSet<Arc<Path>>,
     skipped: usize,
     failed: usize,
     kept: usize,
+    damaged: usize,
+    /// Why the first damaged file can't be read.
+    reason: Option<Arc<str>>,
 }
 
 impl<'a> Publisher<'a> {
@@ -250,9 +310,12 @@ impl<'a> Publisher<'a> {
             root: staging.parent().unwrap_or(staging),
             folders: HashSet::new(),
             written: HashSet::new(),
+            renamed: HashSet::new(),
             skipped: 0,
             failed: 0,
             kept: 0,
+            damaged: 0,
+            reason: None,
         }
     }
 
@@ -264,12 +327,17 @@ impl<'a> Publisher<'a> {
                 &format!("{what}\t{}", shown(&root.join(&target.path))),
             );
         };
-        let Outcome::Complete { matches } = *outcome else {
-            self.skipped += 1;
-            if let Some(target) = job.targets.first() {
-                report("encrypted, skipped", target);
+        let matches = match outcome {
+            Outcome::Complete { matches } => *matches,
+            Outcome::Locked => {
+                self.skipped += 1;
+                return Ok(());
             }
-            return Ok(());
+            Outcome::Damaged(reason) => {
+                self.damaged += 1;
+                self.reason.get_or_insert_with(|| reason.clone());
+                return Ok(());
+            }
         };
         let (kept, removed): (Vec<_>, Vec<_>) = job
             .targets
@@ -299,23 +367,65 @@ impl<'a> Publisher<'a> {
         for target in others {
             stop_when_interrupted()?;
             fs::copy(staged, &copy).map_err(at(&self.root.join(&target.path)))?;
-            self.rename(&copy, &target.path)?;
+            self.rename(&copy, target)?;
         }
-        self.rename(staged, &last.path)
+        self.rename(staged, last)
     }
 
     /// Replaces what is at the target without following it.
-    fn rename(&mut self, staged: &Path, path: &Arc<Path>) -> Result<()> {
+    fn rename(&mut self, staged: &Path, target: &Target) -> Result<()> {
+        let path = &target.path;
         let folder = path.parent().unwrap_or(path);
         if !self.folders.contains(folder) {
             let made = self.root.join(folder);
             fs::create_dir_all(&made).map_err(at(&made))?;
             self.folders.insert(folder.to_owned());
         }
-        let target = self.root.join(path);
-        fs::rename(staged, &target).map_err(at(&target))?;
+        let place = self.root.join(path);
+        fs::rename(staged, &place).map_err(at(&place))?;
         self.written.insert(normalized(path));
+        if target.renamed {
+            self.renamed.insert(normalized(path));
+        }
         Ok(())
+    }
+
+    /// Says what isn't in the output or has another name there, once for each kind.
+    fn complain(&self, setup: &Setup, plan: &Plan, all: bool) {
+        let say = |count: usize, message: &str| {
+            if count > 0 {
+                complain(TOOL, &format!("{count} {message}"));
+            }
+        };
+        if !plan.unmatched.is_empty() {
+            let shown: Vec<_> = plan.unmatched.iter().map(|only| escape(only)).collect();
+            complain(TOOL, &format!("no file matches {}", shown.join(", ")));
+        }
+        say(
+            plan.external,
+            "files aren't in the installer, since Setup takes them from outside. list shows them as external",
+        );
+        if all {
+            complain_unused(setup, "written");
+        }
+        say(
+            self.renamed.len(),
+            "files got another name, because theirs is taken or isn't safe. list shows the original one",
+        );
+        say(
+            self.skipped,
+            if setup.is_unlockable() {
+                "encrypted files skipped, --password decrypts them"
+            } else {
+                "encrypted files skipped, they use ARC4 and need innoextract"
+            },
+        );
+        if let Some(reason) = &self.reason {
+            say(
+                self.damaged,
+                &format!("files can't be read and weren't written, the first one because {reason}"),
+            );
+        }
     }
 }
 
@@ -359,6 +469,8 @@ struct Reader<'a> {
     decoder: Option<Box<dyn Read + 'a>>,
     /// How much of the chunk the decoder has given.
     position: u64,
+    /// Why the rest of the chunk can't be read. The other chunks still can.
+    damage: Option<Arc<str>>,
 }
 
 impl Reader<'_> {
@@ -389,12 +501,29 @@ impl Reader<'_> {
         Ok(())
     }
 
-    /// Writes a file under a temporary name, restoring its bytes, and checks its hash.
     fn extract(&mut self, job: &Job) -> Result<Outcome> {
-        let file = &job.location;
-        if file.encrypted && !self.setup.is_unlocked() {
+        if job.location.encrypted && !self.setup.is_unlocked() {
             return Ok(Outcome::Locked);
         }
+        if let Some(reason) = &self.damage {
+            return Ok(Outcome::Damaged(reason.clone()));
+        }
+        match self.write(job) {
+            Err(Error::Installer(reason)) => {
+                let reason: Arc<str> = reason.into();
+                self.damage = Some(reason.clone());
+                self.decoder = None;
+                // What came out of it only takes space.
+                let _ = fs::remove_file(self.staging.join(job.order.to_string()));
+                Ok(Outcome::Damaged(reason))
+            }
+            result => result,
+        }
+    }
+
+    /// Writes a file under a temporary name, restoring its bytes, and checks its hash.
+    fn write(&mut self, job: &Job) -> Result<Outcome> {
+        let file = &job.location;
         let mut block = vec![0; PIECE];
         self.seek(&mut block, job)?;
         let path = self.staging.join(job.order.to_string());
@@ -436,6 +565,7 @@ fn run(setup: &Setup, staging: &Path, chunks: &[Chunk], publisher: &mut Publishe
             chunk,
             decoder: None,
             position: 0,
+            damage: None,
         };
         for job in chunk.jobs {
             let outcome = reader.extract(job)?;
@@ -446,35 +576,45 @@ fn run(setup: &Setup, staging: &Path, chunks: &[Chunk], publisher: &mut Publishe
     Ok(())
 }
 
-/// Extracts the files that match one of the patterns, or all of them, and returns whether every one was written.
+/// Extracts the files that match one of the patterns, or all of them.
 pub fn extract(
     setup: &Setup,
     installer: &OsStr,
     folder: &OsStr,
     only: &[String],
     out: &mut Output,
-) -> Result<bool> {
+) -> Result<Extracted> {
     if setup.table.data_offset == 0 {
         return fail("the data isn't inside the EXE, this needs setup-1.bin");
     }
     // Without a handler, an interruption would leave the temporary directory behind.
     let _ = ctrlc::try_set_handler(|| INTERRUPTED.store(true, Ordering::Relaxed));
     let mut root = Root::create(Path::new(folder), Path::new(installer)).map_err(at(folder))?;
-    let jobs = plan(setup, &mut root, only)?;
-    let chunks = chunks(setup, &jobs)?;
+    let plan = plan(setup, &mut root, only)?;
+    let chunks = chunks(setup, &plan.jobs)?;
     let staging = staging_folder(&root.path)?;
     let mut publisher = Publisher::new(&staging);
     let done = run(setup, &staging, &chunks, &mut publisher);
     let cleaned = fs::remove_dir_all(&staging).map_err(at(&staging));
     done.and(cleaned)?;
+    publisher.complain(setup, &plan, only.is_empty());
     let (written, root) = (publisher.written.len(), shown(&root.path));
     let (skipped, failed) = (publisher.skipped, publisher.failed);
-    let kept = match publisher.kept {
+    let more = |count, what| match count {
         0 => String::new(),
-        kept => format!(", {kept} kept with a wrong hash"),
+        _ => format!(", {count} {what}"),
     };
+    let kept = more(publisher.kept, "kept with a wrong hash");
+    let damaged = more(publisher.damaged, "unreadable");
     out.line(&format!(
-        "{written} files written to {root}, {skipped} skipped, {failed} failed{kept}"
+        "{written} files written to {root}, {skipped} skipped, {failed} failed{kept}{damaged}"
     ))?;
-    Ok(skipped == 0 && failed == 0)
+    let found = only.is_empty() || only.iter().any(|only| !plan.unmatched.contains(&&**only));
+    Ok(if publisher.damaged > 0 {
+        Extracted::Damaged
+    } else if skipped == 0 && failed == 0 && found {
+        Extracted::Everything
+    } else {
+        Extracted::NotAll
+    })
 }

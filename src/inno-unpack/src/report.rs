@@ -174,12 +174,12 @@ pub fn info(setup: &Setup, out: &mut Output) -> Result<()> {
 }
 
 /// Whether the file is the uninstaller, which Setup makes from itself.
-fn is_uninstaller(entry: &Entry) -> bool {
+pub fn is_uninstaller(entry: &Entry) -> bool {
     entry.fixed.last() == Some(&1)
 }
 
 /// Says how much data no entry uses, since it is in the installer and what the command shows doesn't have it.
-fn complain_unused(setup: &Setup, what: &str) {
+pub fn complain_unused(setup: &Setup, what: &str) {
     if setup.unused > 0 {
         complain(
             TOOL,

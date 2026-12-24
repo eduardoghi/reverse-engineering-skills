@@ -257,7 +257,8 @@ fn a_chunk_shorter_than_its_file_is_an_error() {
     assert_eq!(code, Some(2));
     assert_eq!(
         message,
-        "inno-unpack: FILE: a chunk ends before the files it holds"
+        "inno-unpack: 1 files can't be read and weren't written, the first one because a chunk ends before the files it \
+         holds"
     );
 }
 
@@ -582,4 +583,52 @@ fn a_file_that_was_cut_short_is_still_listed() {
         let expected = format!("it has {size} of {total} bytes");
         assert_eq!(message.contains(&expected), cut, "{message}");
     }
+}
+
+#[test]
+fn data_without_an_entry_is_counted() {
+    let folder = Folder::new("unused");
+    let first = file("a", 0, 0);
+    // The second entry is for the data of the first one, so nothing uses its own.
+    let second = File {
+        repeated: true,
+        ..first.clone()
+    };
+    let unused = |what| {
+        format!(
+            "inno-unpack: 1 stored files belong to no entry, so Setup doesn't install them and they aren't {what}"
+        )
+    };
+    for (files, expected) in [
+        ([first.clone(), first.clone()], false),
+        ([first, second], true),
+    ] {
+        let data = installer(&files, b"zlb\x1a");
+        let (code, _, message) = read(&folder, "list", &data);
+        assert_eq!((code, message == unused("listed")), (Some(0), expected));
+        // The files have no digest to match.
+        let (code, _, message) = read(&folder, "extract", &data);
+        assert_eq!((code, message == unused("written")), (Some(1), expected));
+    }
+}
+
+#[test]
+fn damage_does_not_hide_the_other_chunks() {
+    let folder = Folder::new("damage");
+    let names = [("a", 0), ("b", 0), ("c", 1), ("d", 8), ("e", 200)];
+    let files = names.map(|(name, chunk)| File {
+        unchecked: true,
+        ..file(name, chunk, 4)
+    });
+    // The second chunk doesn't have its mark and the last one is past the end of the file.
+    let data = installer(&files, b"zlb\x1a\x07\x07\x07\x07zlb\x1a\x09\x09\x09\x09");
+    let (code, out, message) = read(&folder, "extract", &data);
+    assert_eq!(code, Some(2));
+    assert!(out.ends_with(", 0 skipped, 3 failed, 3 kept with a wrong hash, 2 unreadable\n"));
+    assert!(message.contains("2 files can't be read"), "{message}");
+    assert!(message.contains("because no chunk at"), "{message}");
+    let written = |name| fs::read(folder.0.join("out").join(name)).ok();
+    let read = ["a", "b", "c", "d", "e"].map(written);
+    let [first, second] = [7, 9].map(|byte| Some(vec![byte; 4]));
+    assert_eq!(read, [first.clone(), first, None, second, None]);
 }

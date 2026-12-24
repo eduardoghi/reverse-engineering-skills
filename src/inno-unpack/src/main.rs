@@ -28,6 +28,7 @@ use lexopt::prelude::*;
 
 use crate::common::{complain, escape, escape_os, output_failed, usage_error};
 use crate::error::{Error, Result};
+use crate::extract::Extracted;
 use crate::output::Output;
 use crate::setup::Setup;
 
@@ -81,10 +82,11 @@ Limits:
 
 A listing that an error cuts short ends in a line that starts with incomplete.
 
-Exit codes are 0 when everything came out, 1 when extract skipped a file or removed one with a wrong hash, 2 for a wrong
-command line, an installer or a script that can't be read or a disassembly that isn't complete or wasn't understood in
-full, 130 when interrupted and 141 when the reader of the output stops. With 0, a line in stderr says what isn't in the
-output, such as data that no entry uses, or that the installer was cut short.
+Exit codes are 0 when everything came out, 1 when extract skipped a file, found one with a wrong hash or none that --only
+matches, 2 for a wrong command line, an installer, a file or a script that can't be read or a disassembly that isn't
+complete or wasn't understood in full, 130 when interrupted and 141 when the reader of the output stops. With 0, a line
+in stderr says what isn't in the output, such as data that no entry uses or files that Setup takes from outside, that
+extract changed a name, or that the installer was cut short.
 ";
 
 #[derive(Clone, Copy)]
@@ -192,9 +194,13 @@ fn run(request: &Request, out: &mut Output) -> Result<u8> {
         }
         Action::Engine => engine::engine(&setup, target, out)?,
         Action::Extract => {
-            if !extract::extract(&setup, file, target, &options.only, out)? {
-                return Ok(INCOMPLETE);
-            }
+            return Ok(
+                match extract::extract(&setup, file, target, &options.only, out)? {
+                    Extracted::Everything => 0,
+                    Extracted::NotAll => INCOMPLETE,
+                    Extracted::Damaged => FAILURE,
+                },
+            );
         }
     }
     Ok(0)
