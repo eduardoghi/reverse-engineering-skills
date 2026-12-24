@@ -75,7 +75,8 @@ after printing the report, when the image of `--module` can't be read.
 An image whose file is gone, which the maps mark as `(deleted)`, or that isn't a PE image is left out,
 and a line on stderr counts them and names one, an `.exe` before any other. Their frames are missing from
 the report even though the status is 0, so analyze where the files of the program are still the ones
-that ran.
+that ran. The report says how many samples ran outside the images read. When that is most of them, the
+image where the program runs is one of the missing ones.
 
 Pick the busy window for `--from` and `--to` from the samples per second it prints. `--module` starts
 each path at the innermost frame of one image, which shows the function of the program that spends the

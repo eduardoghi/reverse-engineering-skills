@@ -53,7 +53,7 @@ wrote to a pipe, with -o -, doesn't say where it ends, so when it was cut betwee
 The exit code is 0 with a report, 1 without one, when perf didn't finish the recording or when the image of --module couldn't
 be read, and 2 for a wrong command line. A recording that perf didn't finish is read up to where it stops, and the report says
 so. It also says how many samples were lost or left out, whether they are of more than one process, such as the children that
-perf also records, and how many images couldn't be read.
+perf also records, and how many images couldn't be read, with the number of samples that ran outside the ones read.
 
 The images of the maps that can't be read, because the file is gone or isn't a PE image, are left out with a line on stderr that
 counts them and names one, an .exe before any other. There is no report when none of the images can be read, or when no sample

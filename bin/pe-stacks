@@ -25,8 +25,9 @@ The exit status is 0 with a report, 1 without one, when perf failed or when the
 image of --module couldn't be read, and 2 for a wrong command line. The images
 of the maps that can't be read, because the file is gone or isn't a PE image,
 are left out with a line on stderr that counts them and names one, an .exe
-before any other. There is no report when none of the images can be read, or
-when no sample of 32-bit code is in the time asked for.
+before any other, and the report says how many samples ran outside the images
+read. There is no report when none of the images can be read, or when no sample
+of 32-bit code is in the time asked for.
 """
 import argparse
 import bisect
@@ -292,7 +293,8 @@ def report(sample_list, ranges, args, unread=0):
         print("samples of %d processes, and the names come from the maps of one, so frames of the others can be wrong"
               % len(processes))
     if unread:
-        print("%d images couldn't be read, so their frames are missing" % unread)
+        print("%d images couldn't be read, so their frames are missing. %d of the samples ran outside the images read"
+              % (unread, total - sum(running_counts.values())))
     print("\nsamples per second:", " ".join("%d:%d" % kv for kv in sorted(per_second.items())))
     print("\nnames are the export at or before each address, and name+... is code past its start, which can")
     print("be another function without an export")

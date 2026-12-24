@@ -317,7 +317,11 @@ if sys.platform.startswith("linux"):
             self.assertEqual(done.returncode, 0, done.stderr)
             self.assertEqual(done.stderr, "pe-stacks: couldn't read 3 of the 4 images in the maps, so their frames are "
                              "missing, among them %s\n" % program)
-            self.assertIn("1 samples of 32-bit code\n3 images couldn't be read, so their frames are missing\n", done.stdout)
+            self.assertIn("1 samples of 32-bit code\n3 images couldn't be read, so their frames are missing. "
+                          "0 of the samples ran outside the images read\n", done.stdout)
+            # One more sample, in the memory of the first missing image.
+            self.assertIn(" 1 of the samples ran outside the images read\n",
+                          self.recorded([self.at["hot_leaf"] + 1, 0x200010]).stdout)
             self.assertIn("ip hot.dll!hot_leaf+1  <  hot.dll!middle+2\n", done.stdout)
 
         def test_the_path_of_a_missing_image_is_escaped(self):

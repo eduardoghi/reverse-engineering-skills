@@ -613,7 +613,7 @@ fn an_image_that_cannot_be_read_is_named_and_left_out() {
     let (out, err) = expect(0, &["--maps", &maps, &data]);
     assert!(
         out.starts_with(
-            "1 samples of 32-bit code\n25 images couldn't be read, so their frames are missing\n\n"
+            "1 samples of 32-bit code\n25 images couldn't be read, so their frames are missing. 0 of the samples ran outside the images read\n\n"
         ),
         "{out}"
     );
