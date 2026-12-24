@@ -137,6 +137,25 @@ class SkillPrograms(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertIn("the imports weren't read in full", result.stderr)
 
+    def test_the_gpu_memory_is_never_taken_for_none(self):
+        # The folder stands for /proc, which only Linux has.
+        code = (f"import pathlib\nreal = pathlib.Path\n"
+                f"pathlib.Path = lambda path: real({str(self.folder)!r}, *path.split('/')[2:])\n"
+                + block("native-memory-tracing", "drm-client-id"))
+        self.file("10/fdinfo/3", b"pos:\t0\n")
+        self.file("10/fdinfo/4", b"drm-client-id:\t9\ndrm-total-system0:\t2048 KiB\ndrm-total-local0:\t0\n")
+        result = run(code, 10)
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "       9       2.0 MB\n", ""))
+
+        self.file("10/fdinfo/5", b"drm-client-id:\t7\ndrm-engine-render:\t123 ns\n")
+        result = run(code, 10)
+        self.assertEqual((result.returncode, result.stdout), (1, "       9       2.0 MB\n"))
+        self.assertIn("for clients 7", result.stderr)
+
+        result = run(code, 11)  # a process that ended
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("FileNotFoundError", result.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()
