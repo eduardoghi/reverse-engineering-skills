@@ -332,6 +332,26 @@ if sys.platform.startswith("linux"):
             self.assertEqual(self.warned(*names, only="a[b"), [1])
             self.assertEqual(self.warned(*names, only="q"), [])
 
+    class KotlinSourcesTest(unittest.TestCase):
+        def test_an_input_with_only_kotlin_classes(self):
+            # Vineflower writes the classes that Kotlin compiled as .kt files.
+            with tempfile.TemporaryDirectory() as folder:
+                fake = os.path.join(folder, "bin", "vineflower")
+                os.makedirs(os.path.dirname(fake))
+                with open(fake, "w") as script:
+                    script.write('#!/bin/sh\nfor last; do :; done\necho "class A" > "$last/A.kt"\n')
+                os.chmod(fake, stat.S_IRWXU)
+                archive = os.path.join(folder, "app.jar")
+                with zipfile.ZipFile(archive, "w") as jar:
+                    jar.writestr("A.class", "")
+                env = dict(os.environ, PATH=os.path.dirname(fake) + os.pathsep + os.environ["PATH"], TMPDIR=folder)
+                for options in ((), ("--only=p",)):
+                    with self.subTest(options=options):
+                        result = subprocess.run(["bash", TOOL, "--clean", *options, archive, os.path.join(folder, "out")],
+                                                capture_output=True, text=True, env=env, timeout=60)
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        self.assertIn("(1 files)", result.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

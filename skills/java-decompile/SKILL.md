@@ -36,7 +36,7 @@ Run `java-decompile --check` if any of them seems to be missing.
    ```
 
    Vineflower still copies every non-class resource in the JAR (`.properties`, `.xml`, `.txt`) into the
-   output. Only the `.java` files under the prefix are decompiled.
+   output. Only the classes under the prefix are decompiled. Kotlin classes come out as `.kt` files.
 
 4. **Get a second opinion from CFR** when a method looks wrong: missing bodies, `<unknown>` types, tangled
    control flow, or a comment saying it couldn't be decompiled. `--jarfilter` is a regex over dotted class

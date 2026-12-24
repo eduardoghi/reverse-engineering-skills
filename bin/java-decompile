@@ -86,8 +86,8 @@ check() {
     return "$status"
 }
 
-count_java() {
-    find "$1" -type f -name '*.java' | wc -l
+count_sources() {
+    find "$1" -type f \( -name '*.java' -o -name '*.kt' \) | wc -l
 }
 
 # Vineflower 1.12.0 joins the entry names of an archive to the output path, so one with ".." or an
@@ -300,7 +300,7 @@ else
     # Its --only matches the start of the path, so the slash keeps com/foo from
     # taking com/foobar too.
     if run_vineflower "${extra[@]}" --only="$only/" "$input" "$output" 2>"$tmp/vineflower.err" \
-        && [ "$(count_java "$output")" -gt 0 ]; then
+        && [ "$(count_sources "$output")" -gt 0 ]; then
         :
     elif [ -f "$input" ] && [ "${input%.class}" = "$input" ]; then
         echo "$prog: --only=$only failed or found nothing, extracting matching entries" >&2
@@ -335,6 +335,6 @@ else
     fi
 fi
 
-n=$(count_java "$output")
-[ "$n" -gt 0 ] || die "no .java files were produced in $output"
+n=$(count_sources "$output")
+[ "$n" -gt 0 ] || die "no .java or .kt files were produced in $output"
 echo "$output ($n files)"
