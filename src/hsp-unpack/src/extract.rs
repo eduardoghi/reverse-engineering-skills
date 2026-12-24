@@ -18,14 +18,27 @@ use crate::text::escape;
 const ENCRYPTED: (&str, &str) = (".encrypted", "is encrypted with #epack");
 /// The file is an .ax that this can't decode, as stored.
 const SCRAMBLED: (&str, &str) = (".scrambled", "doesn't decode to an HSP3 script");
+/// The start of a script gives a key, but the program may take the file as something else.
+const UNREAD: (&str, &str) = (
+    ".scrambled",
+    "decodes to a script that the program may not read",
+);
+/// What decoding such a file gives.
+const UNCONFIRMED: &str = ".unconfirmed";
 const TOO_LARGE: (&str, &str) = (".scrambled", "is over the limit for a script");
 const CHUNK: u64 = 1 << 20;
 
 static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 
+/// What to write of an entry.
+enum Content {
+    Stored,
+    Script(Vec<u8>),
+}
+
 /// What isn't in `folder` as the archive has it.
 pub struct Extracted {
-    /// Files that didn't decode.
+    /// Files that didn't decode, or that may not have.
     pub stored: u64,
     /// Files with another name.
     pub renamed: u64,
@@ -50,33 +63,42 @@ pub fn extract(
     fs::create_dir_all(folder).map_err(not_written(folder))?;
     let mut taken = HashMap::new();
     let (mut kept, mut moved, mut renamed) = (Vec::new(), Vec::new(), 0);
-    for entry in entries {
+    let start = entries.iter().position(|entry| entry.name == "start.ax");
+    for (index, entry) in entries.iter().enumerate() {
         stop_when_interrupted()?;
-        let (mut script, mut mark) = (None, entry.encrypted.then_some(ENCRYPTED));
+        let (mut content, mut guess) = (Content::Stored, None);
+        let mut mark = entry.encrypted.then_some(ENCRYPTED);
         let is_script = entry.name.to_ascii_lowercase().ends_with(".ax");
         if is_script && entry.size > MAX_SCRIPT {
             mark = Some(TOO_LARGE);
         } else if is_script {
             // An .ax is decoded even when it isn't marked as encrypted.
             let mut data = source.read(entry.offset, entry.size)?;
-            mark = scramble::decode(&mut data, entry.keys)
-                .err()
-                .map(|_| SCRAMBLED);
-            script = mark.is_none().then_some(data);
+            let is_read = scramble::is_read_as_script(&data, entry.encrypted, entry.keys);
+            if scramble::decode(&mut data, entry.keys).is_err() {
+                mark = Some(SCRAMBLED);
+            } else if Some(index) == start || is_read {
+                // The program can start only a script, whatever its key is. Any other file can be
+                // something else to it.
+                (content, mark) = (Content::Script(data), None);
+            } else {
+                (guess, mark) = (Some(Content::Script(data)), Some(UNREAD));
+            }
         }
         // The bytes aren't the file, so its name mustn't make them look like it.
         let suffix = mark.map_or("", |(suffix, _)| suffix);
         let name = unique_name(&(safe_name(&entry.name) + suffix), &mut taken);
         let is_renamed = name.strip_suffix(suffix) != Some(&entry.name);
-        let path = folder.join(&name);
-        let failed = not_written(&path);
-        write_file(&path, input, failed, |mut file| match &script {
-            Some(data) => file.write_all(data).map_err(failed),
-            None => copy(source, entry, file, failed),
-        })?;
+        write(source, input, entry, &content, &folder.join(&name))?;
+        let guess = guess
+            .map(|guess| {
+                let name = unique_name(&(safe_name(&entry.name) + UNCONFIRMED), &mut taken);
+                write(source, input, entry, &guess, &folder.join(&name)).map(|()| name)
+            })
+            .transpose()?;
         renamed += u64::from(is_renamed);
         match mark {
-            Some((_, reason)) => kept.push((&entry.name, reason, name)),
+            Some((_, reason)) => kept.push((&entry.name, reason, name, guess)),
             None if is_renamed => moved.push((&entry.name, name)),
             None => {}
         }
@@ -84,10 +106,14 @@ pub fn extract(
     let folder = escape_os(folder.as_os_str());
     let (count, stored) = (entries.len(), kept.len() as u64);
     out.line(&format!("{count} files written to {folder}"))?;
-    for (name, reason, written) in kept {
+    for (name, reason, written, guess) in kept {
         let (name, written) = (escape(name), escape(&written));
+        let guess = guess.map_or_else(String::new, |guess| {
+            let guess = escape(&guess);
+            format!(". {guess} has what decoding it gives, which isn't confirmed")
+        });
         out.line(&format!(
-            "{name} {reason} and was written as stored, as {written}"
+            "{name} {reason} and was written as stored, as {written}{guess}"
         ))?;
     }
     for (name, written) in moved {
@@ -95,6 +121,20 @@ pub fn extract(
         out.line(&format!("{name} was written as {written}"))?;
     }
     Ok(Extracted { stored, renamed })
+}
+
+fn write(
+    source: &mut Source,
+    input: &Path,
+    entry: &Entry,
+    content: &Content,
+    path: &Path,
+) -> Result<()> {
+    let failed = not_written(path);
+    write_file(path, input, failed, |mut file| match content {
+        Content::Script(data) => file.write_all(data).map_err(failed),
+        Content::Stored => copy(source, entry, file, failed),
+    })
 }
 
 fn copy(

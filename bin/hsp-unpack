@@ -17,12 +17,16 @@ files under DIR, with start.ax decoded. A file encrypted by #epack is written as
 with .encrypted added to its name. An .ax that doesn't decode is written as stored too, with
 .scrambled.
 
+The start of a script gives the key of any .ax, even of one that the program takes as stored or
+decodes with another key. Such an .ax is also written as stored with .scrambled, and the script
+that its start gives goes to a file with .unconfirmed added.
+
 The exit status is 2 when the file is refused or when the output lacks something, which is said
 in stderr after all that could be read. That is a file written as stored, an archive left out
-because no start.ax tells which one runs, an instruction of the listing with a problem, an
-unknown opcode or an invalid reference, or a string that the bytecode refers to outside DS. It is
-0 when everything was read. A line in stderr can still tell what no option can add, such as the
-opcodes of a plug-in, or what isn't as the archive has it, such as a file with another name.
+because no start.ax tells which one runs, an instruction of the listing with a problem, an unknown
+opcode or an invalid reference, or a string that the bytecode refers to outside DS. It is 0 when
+everything was read. A line in stderr can still tell what no option can add, such as the opcodes
+of a plug-in, or what isn't as the archive has it, such as a file with another name.
 
 Standalone AX files from HSP 3.7 are supported. Its DPM2 archives require a
 different reader.
@@ -92,6 +96,8 @@ PLUGIN_LOADED = 0
 ENCRYPTED_SUFFIX = ".encrypted"
 # An .ax that this can't decode, written as stored.
 SCRAMBLED_SUFFIX = ".scrambled"
+# What decoding such a file gives, when nothing confirms it.
+UNCONFIRMED_SUFFIX = ".unconfirmed"
 # The FPACK header of HSP 3.7 (HFPHED in filepack.h), the ID, the file count and the tables.
 PACK2_ID = b"DPM2"
 PACK2_HEADER = 32
@@ -574,6 +580,13 @@ def runtime_reads_script(data, entry):
         return False
     headers = [unscramble(header, table) for table in runtime_tables(*entry.cipher)] if entry.encrypted else [header]
     return any(is_script_header(header, entry.size) for header in headers)
+
+
+def is_read_as_script(data, entry):
+    """Whether the program reads as a script an .ax that decodes to one. It takes a file without the mark as stored."""
+    if not entry.encrypted:
+        return data.startswith(SCRIPT_ID, entry.offset)
+    return entry.cipher is not None and runtime_reads_script(data, entry)
 
 
 def decode_script(blob, cipher=None):
@@ -1449,13 +1462,21 @@ def command_extract(data, args):
     os.makedirs(args.dir, exist_ok=True)
     taken = {}
     kept, renamed = [], []
+    start = next((entry for entry in entries if entry.name == "start.ax"), None)
     for entry in entries:
         blob = data[entry.offset:entry.offset + entry.size]
         suffix = reason = ""
+        guess = None
         if entry.name.lower().endswith(".ax"):
             # The script's key comes back from its header, encrypted or not.
             try:
-                blob = decode_script(blob, entry.cipher)
+                script = decode_script(blob, entry.cipher)
+                # The program can start only a script, whatever its key is. Any other file can be something else to it.
+                if entry is start or is_read_as_script(data, entry):
+                    blob = script
+                else:
+                    guess = script
+                    suffix, reason = SCRAMBLED_SUFFIX, "decodes to a script that the program may not read"
             except HspError:
                 suffix, reason = SCRAMBLED_SUFFIX, "doesn't decode to an HSP3 script"
         elif entry.encrypted:
@@ -1464,13 +1485,19 @@ def command_extract(data, args):
         written = unique_name(safe_name(entry.name) + suffix, taken)
         if written != entry.name + suffix:
             renamed.append((entry.name, reason, written))
-        if reason:
-            kept.append((entry.name, reason, written))
         with open(os.path.join(args.dir, written), "wb") as output:
             output.write(blob)
+        guessed = None
+        if guess is not None:
+            guessed = unique_name(safe_name(entry.name) + UNCONFIRMED_SUFFIX, taken)
+            with open(os.path.join(args.dir, guessed), "wb") as output:
+                output.write(guess)
+        if reason:
+            kept.append((entry.name, reason, written, guessed))
     print(f"{len(entries)} files written to {escape(args.dir)}")
-    for name, reason, written in kept:
-        print(f"{escape(name)} {reason} and was written as stored, as {escape(written)}")
+    for name, reason, written, guessed in kept:
+        guess = f". {escape(guessed)} has what decoding it gives, which isn't confirmed" if guessed else ""
+        print(f"{escape(name)} {reason} and was written as stored, as {escape(written)}{guess}")
     for name, reason, written in renamed:
         if not reason:
             print(f"{escape(name)} was written as {escape(written)}")

@@ -856,6 +856,48 @@ class Extraction(ToolCase):
         self.assertEqual((target / "old.ax.scrambled").read_bytes(), broken)
         self.assertIn("old.ax doesn't decode to an HSP3 script and was written as stored, as old.ax.scrambled", out)
 
+    def test_ax_that_the_program_may_not_read_is_unconfirmed(self):
+        plain, start = script(), ("start.ax", script())
+        hidden = scramble(plain, 13, 186, -1)
+        image, whole = runtime_image(), bytearray(archive([("a.ax", plain), start]))
+        whole[36] = 1
+        for name, data, is_told in (
+            ("scrambled without the mark", program([("a.ax", hidden), start]), True),
+            ("marked with a key of no runtime", program([("a.ax", hidden), start], encrypted=["a.ax"]), True),
+            ("plain with the mark", pack(image, bytes(whole)), True),
+            ("no runtime to tell the key", archive([("a.ax", plain), start], ["a.ax"]), True),
+            ("marked", program([("a.ax", plain), start], encrypted=["a.ax"]), False),
+            ("plain", program([("a.ax", plain), start]), False),
+            # What starts can only be a script.
+            ("start.ax", archive([start], ["start.ax"]), False),
+        ):
+            with self.subTest(name=name), tempfile.TemporaryDirectory(dir=self.folder.name) as target:
+                code, out, err = self.run_tool("extract", self.write(data), target)
+                written = {name: (Path(target) / name).read_bytes() for name in os.listdir(target)}
+                self.assertEqual(written.pop("start.ax"), plain)
+                self.assertEqual((code, err.count("\n")), (2, 1) if is_told else (0, 0))
+                if is_told:
+                    self.assertEqual(written, {"a.ax.scrambled": data[-2 * len(plain):-len(plain)], "a.ax.unconfirmed": plain})
+                    self.assertIn("a.ax decodes to a script that the program may not read and was written as stored, as "
+                                  "a.ax.scrambled. a.ax.unconfirmed has what decoding it gives, which isn't confirmed\n", out)
+                    self.assertIn("incomplete, with 1 of 2 files written as stored\n", err)
+                else:
+                    self.assertTrue(all(blob == plain for blob in written.values()))
+
+    def test_names_of_an_unconfirmed_ax_are_unique(self):
+        hidden = scramble(script(), 13, 186, -1)
+        files = [("a.ax.unconfirmed", b"plain"), ("a.ax", hidden), ("A.ax", hidden), ("../b.ax", hidden),
+                 ("start.ax", script())]
+        with tempfile.TemporaryDirectory(dir=self.folder.name) as target:
+            code, out, err = self.run_tool("extract", self.write(program(files)), target)
+            self.assertEqual(sorted(os.listdir(target)), ["A.ax.scrambled~2", "A.ax.unconfirmed~3", "_b.ax.scrambled",
+                                                          "_b.ax.unconfirmed", "a.ax.scrambled", "a.ax.unconfirmed",
+                                                          "a.ax.unconfirmed~2", "start.ax"])
+            self.assertEqual((Path(target) / "a.ax.unconfirmed").read_bytes(), b"plain")
+        self.assertIn("as A.ax.scrambled~2. A.ax.unconfirmed~3 has", out)
+        self.assertEqual(code, 2)
+        self.assertIn("incomplete, with 3 of 5 files written as stored\n", err)
+
     def test_japanese_names_are_read_as_the_packer_writes_them(self):
         path = self.write(program([("日本語.txt", b"text")]))
         code, out, err = self.run_tool("list", path)

@@ -206,6 +206,33 @@ fn a_script_over_the_limit_does_not_stop_the_extraction() {
     assert_eq!(fs::read(folder.join("last")).unwrap(), b"end");
 }
 
+#[test]
+fn a_script_that_the_program_may_not_read_keeps_its_bytes() {
+    let plain = script(&[], &[], &[]);
+    let mut last = 0_u8;
+    let hidden = plain.iter().map(|value| {
+        let step = value.wrapping_sub(last);
+        last = *value;
+        step ^ 90
+    });
+    let hidden: Vec<_> = hidden.collect();
+    let folder = folder("unconfirmed");
+    let (file, files) = (folder.join("a.dpm"), folder.join("files"));
+    fs::write(&file, archive(&[("start.ax", &hidden), ("a.ax", &hidden)])).unwrap();
+    let (code, out, err) = run(tool(&["extract"], &file).arg(&files));
+    assert_eq!(code, Some(2), "{err}");
+    assert!(out.contains("a.ax.unconfirmed has what decoding it gives, which isn't confirmed"));
+    assert!(err.contains("with 1 of 2 files written as stored"));
+    for (name, content) in [
+        ("start.ax", &plain),
+        ("a.ax.scrambled", &hidden),
+        ("a.ax.unconfirmed", &plain),
+    ] {
+        assert!(fs::read(files.join(name)).unwrap() == *content, "{name}");
+    }
+    assert_eq!(fs::read_dir(&files).unwrap().count(), 3);
+}
+
 #[cfg(unix)]
 #[test]
 fn a_full_disk_is_an_error_that_names_the_output() {

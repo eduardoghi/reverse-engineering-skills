@@ -42,8 +42,11 @@ runtimes. One with changed code or data can still open something else, and only 
 with the official one tells. --archive skips the check, so what it shows may not be what runs.
 
 extract writes a file that it can't decode as stored, with .encrypted or .scrambled added to
-its name, and says so. It still writes every file, and then exits with 2. Names can't leave DIR,
-and a repeated one gets a number.
+its name, and says so. The known start of a script gives the key of any .ax, even of one that the
+program takes as stored or decodes with another key. Such an .ax is also written as stored with
+.scrambled, and the script that its start gives goes beside it, with .unconfirmed. That one may not
+be what the program reads. In all these cases extract still writes every file, and then exits with
+2. Names can't leave DIR, and a repeated one gets a number.
 
 The archive doesn't say the encoding of its names, so with auto all of them are read in the one
 that they fit. If they fit both, a warning says so, and CP1252 is used only when each character
@@ -58,9 +61,9 @@ Limits:
 Exit codes are 0 when everything was read, 2 when the command line or the file is refused, when
 the output can't be written or when it lacks something, 130 when extract is interrupted and 141
 when the reader of the output stops. What the output lacks is said in stderr after all that could
-be read. It can be a file written as stored, an archive left out because no start.ax tells which
-one runs, an instruction with a problem, an unknown opcode, an invalid reference or a string that
-the bytecode refers to outside DS.
+be read. It can be a file written as stored, an archive left out because no start.ax tells which one
+runs, an instruction with a problem, an unknown opcode, an invalid reference or a string that the
+bytecode refers to outside DS.
 
 A warning in stderr doesn't change the code. It tells that the encoding of a text or a name isn't
 sure, that extract gave a file another name, that the program may not run the archive chosen with
