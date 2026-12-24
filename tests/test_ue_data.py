@@ -217,6 +217,36 @@ class LocresTest(Files):
                         self.assertEqual((code, out), (1, kept))
                         self.assertIn("ue-locres: greeting points past the text table\n", err)
 
+    def test_texts_that_no_entry_uses_are_reported(self):
+        path = self.write("unused.locres", self.index_of_greeting(locres(3), 0))
+        code, out, err = run("ue-locres", path)
+        self.assertEqual((code, out), (0, self.EXPECTED.replace("Olá", "Old Door")))
+        self.assertIn("1 texts of the table are not shown, since no entry uses them", err)
+
+    def test_bytes_before_the_text_table_are_reported(self):
+        for version in (1, 2, 3):
+            with self.subTest(version=version):
+                good = locres(version)
+                table = struct.unpack_from("<q", good, 17)[0]
+                bad = good[:17] + struct.pack("<q", table + 5) + good[25:table] + b"extra" + good[table:]
+                code, out, err = run("ue-locres", self.write("gap.locres", bad))
+                self.assertEqual((code, out), (0, self.EXPECTED))
+                self.assertIn("5 bytes between the entries and the text table are ignored", err)
+
+    def test_strings_that_unreal_does_not_write_are_reported(self):
+        def wide(text):
+            raw = text.encode("utf-16-le", "surrogatepass") + b"\0\0"
+            return struct.pack("<i", -(len(raw) // 2)) + raw
+
+        for string, shown, found in ((struct.pack("<i", 4) + b"Ol\xe1\0", "Olá", 1), (wide("Ol\ud83d"), "Ol\\xd83d", 1),
+                                     (wide("\udc00\ud83dx"), "\\xdc00\\xd83dx", 1), (wide("Ol\U0001f600"), "Ol\U0001f600", 0)):
+            for version in (0, 3):
+                with self.subTest(shown=shown, version=version):
+                    data = locres(version).replace(fstring("Olá"), string)
+                    code, out, err = run("ue-locres", self.write("odd.locres", data))
+                    self.assertEqual((code, out), (0, self.EXPECTED.replace("Olá", shown)))
+                    self.assertEqual(err.count("1 strings are neither ASCII nor valid UTF-16"), found, err)
+
     def test_truncated(self):
         code, _, err = run("ue-locres", self.write("t.locres", locres(0)[:-5]))
         self.assertEqual(code, 1)

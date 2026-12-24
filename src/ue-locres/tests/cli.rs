@@ -65,17 +65,6 @@ fn a_wrong_command_line_shows_the_usage() {
 }
 
 #[test]
-fn bytes_before_the_text_table_are_reported() {
-    let mut data = std::fs::read(FILE).unwrap();
-    let table = u64::from_le_bytes(data[17..25].try_into().unwrap());
-    data[17..25].copy_from_slice(&(table + 5).to_le_bytes());
-    data.splice(table as usize..table as usize, [7; 5]);
-    let (code, stdout, stderr) = run(&[write("gap", &data)]);
-    assert_eq!((code, stdout), (Some(0), run(&[FILE]).1));
-    assert!(stderr.ends_with("gap: 5 bytes between the entries and the text table are ignored\n"));
-}
-
-#[test]
 fn a_warning_comes_after_the_lines_before_it() {
     let mut data = std::fs::read(FILE).unwrap();
     // The entries end with the index of the last one, and the text table follows.
@@ -93,7 +82,8 @@ fn a_warning_comes_after_the_lines_before_it() {
         .lines()
         .map(|l| l.starts_with("ue-locres: "))
         .collect();
-    assert_eq!(warnings, [false, false, true, false], "{shown}");
+    // The last one is about the text that no entry uses now.
+    assert_eq!(warnings, [false, false, true, false, true], "{shown}");
 }
 
 #[test]

@@ -27,9 +27,11 @@ texts, prints with no text, and the exit code is 1 after everything is printed.
 
 What else doesn't add up in a file that can be read is reported on stderr and
 doesn't change the exit code. That is a number of entries that doesn't match
-the entries, which Unreal only uses to reserve memory, and bytes that nothing
-describes, before the table or at the end. Bytes at the end of a file with no
-magic number make it unreadable.
+the entries, which Unreal only uses to reserve memory, texts of the table that
+no entry uses, strings that are neither ASCII nor valid UTF-16, which print as
+Latin-1 or with escapes such as \\xd800, and bytes that nothing describes,
+before the table or at the end. Bytes at the end of a file with no magic
+number make it unreadable.
 
 Exit codes:
   0    every entry was printed with its text, or every one that has a text

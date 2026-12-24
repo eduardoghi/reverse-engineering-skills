@@ -10,6 +10,9 @@ const LATEST: u8 = 3;
 struct Reader<'a> {
     rest: &'a [u8],
     pos: usize,
+    /// How many strings Unreal can't have written. Only counted when it starts as a number, since it looks at every
+    /// byte of a string.
+    odd: Option<u64>,
 }
 
 impl<'a> Reader<'a> {
@@ -17,6 +20,7 @@ impl<'a> Reader<'a> {
         Reader {
             rest: data.get(pos..).unwrap_or_default(),
             pos,
+            odd: None,
         }
     }
 
@@ -72,11 +76,17 @@ impl<'a> Reader<'a> {
         if end.iter().any(|&b| b != 0) {
             return Err(format!("string at {at} has no terminator"));
         }
-        Ok(if n < 0 {
+        let string = if n < 0 {
             FStr::Utf16(body)
         } else {
             FStr::Latin1(body)
-        })
+        };
+        if let Some(odd) = &mut self.odd
+            && !string.is_sound()
+        {
+            *odd = odd.saturating_add(1);
+        }
+        Ok(string)
     }
 }
 
@@ -88,13 +98,27 @@ pub enum FStr<'a> {
 }
 
 impl<'a> FStr<'a> {
+    /// Whether Unreal can have written it. It keeps in 8 bits only what is ASCII.
+    fn is_sound(self) -> bool {
+        match self {
+            FStr::Latin1(bytes) => bytes.is_ascii(),
+            FStr::Utf16(bytes) => {
+                let units = bytes.as_chunks::<2>().0.iter();
+                // Few strings have a surrogate, and looking for one is much faster than decoding.
+                !units.fold(false, |found, &[_, high]| found | (high & 0xf8 == 0xd8))
+                    || self.chars().all(|c| c.is_ok())
+            }
+        }
+    }
+
     /// The size in the file.
     pub fn len(self) -> usize {
         let (FStr::Latin1(bytes) | FStr::Utf16(bytes)) = self;
         bytes.len()
     }
 
-    pub fn chars(self) -> impl Iterator<Item = char> + use<'a> {
+    /// The characters, and the halves of surrogate pairs that stand alone.
+    pub fn chars(self) -> impl Iterator<Item = Result<char, u16>> + use<'a> {
         let (narrow, wide): (&[u8], &[u8]) = match self {
             FStr::Latin1(bytes) => (bytes, &[]),
             FStr::Utf16(bytes) => (&[], bytes),
@@ -103,8 +127,8 @@ impl<'a> FStr<'a> {
         let wide = char::decode_utf16(units.map(|&pair| u16::from_le_bytes(pair)));
         narrow
             .iter()
-            .map(|&b| char::from(b))
-            .chain(wide.map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER)))
+            .map(|&b| Ok(char::from(b)))
+            .chain(wide.map(|c| c.map_err(|error| error.unpaired_surrogate())))
     }
 }
 
@@ -169,6 +193,7 @@ impl<'a> Locres<'a> {
     pub fn parse(data: &'a [u8]) -> Result<Self, String> {
         let magic = data.starts_with(&MAGIC);
         let mut r = Reader::at(data, if magic { MAGIC.len() } else { 0 });
+        r.odd = Some(0);
         let mut version = 0;
         if magic {
             [version] = r.array()?;
@@ -219,7 +244,10 @@ impl<'a> Locres<'a> {
                     "{gap} bytes between the entries and the text table are ignored"
                 ));
             }
-            r = Reader::at(data, at);
+            r = Reader {
+                odd: r.odd,
+                ..Reader::at(data, at)
+            };
             for _ in 0..r.count()? {
                 table.push(u32::try_from(r.pos).map_err(|error| error.to_string())?);
                 r.fstring()?;
@@ -239,6 +267,11 @@ impl<'a> Locres<'a> {
         if trailing > 0 {
             warnings.push(format!(
                 "{trailing} bytes after the end of the data are ignored"
+            ));
+        }
+        if let Some(odd @ 1..) = r.odd {
+            warnings.push(format!(
+                "{odd} strings are neither ASCII nor valid UTF-16, and print as Latin-1 or with escapes"
             ));
         }
         Ok(Locres {

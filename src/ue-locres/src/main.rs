@@ -41,21 +41,22 @@ impl From<io::Error> for Failure {
     }
 }
 
-/// Writes the characters with the escapes of this tool, and returns the number of bytes.
-fn escape(out: &mut impl Write, text: impl Iterator<Item = char>) -> io::Result<u64> {
+/// Writes the characters with the escapes of this tool, and returns the number of bytes. Half of a surrogate pair
+/// is an escape too.
+fn escape(out: &mut impl Write, text: impl Iterator<Item = Result<char, u16>>) -> io::Result<u64> {
     let mut size: u64 = 0;
     let mut utf8 = [0; 4];
     let mut code = Vec::new();
     for c in text {
         let shown = match c {
-            '\t' => b"\\t",
-            '\n' => b"\\n",
-            '\r' => b"\\r",
-            '\\' => b"\\\\",
-            _ if common::is_printable(c) => c.encode_utf8(&mut utf8).as_bytes(),
+            Ok('\t') => b"\\t",
+            Ok('\n') => b"\\n",
+            Ok('\r') => b"\\r",
+            Ok('\\') => b"\\\\",
+            Ok(c) if common::is_printable(c) => c.encode_utf8(&mut utf8).as_bytes(),
             _ => {
                 code.clear();
-                write!(code, "\\x{:02x}", u32::from(c))?;
+                write!(code, "\\x{:02x}", c.map_or_else(u32::from, u32::from))?;
                 &code
             }
         };
@@ -102,7 +103,8 @@ fn has_any(value: FStr<'_>, wanted: &[String]) -> bool {
         FStr::Latin1(bytes) if bytes.is_ascii() => {
             str::from_utf8(bytes).unwrap_or_default().to_lowercase()
         }
-        _ => fold(value.chars()),
+        // Half of a surrogate pair is in no text to look for, and neither is a NUL.
+        _ => fold(value.chars().map(|c| c.unwrap_or('\0'))),
     };
     wanted.iter().any(|text| value.contains(text.as_str()))
 }
@@ -119,14 +121,22 @@ fn report_astray(key: FStr<'_>) -> io::Result<()> {
     Ok(())
 }
 
-/// Prints the entries that have one of `texts`, up to `limit` bytes, and returns how many of all the entries point
-/// past the text table.
+/// What the entries and the text table don't have of each other.
+#[derive(Debug, PartialEq)]
+struct Missing {
+    /// The entries that point past the table.
+    astray: u64,
+    /// The texts of the table that no entry uses.
+    unused: usize,
+}
+
+/// Prints the entries that have one of `texts`, up to `limit` bytes. What it returns is about all the entries.
 fn print(
     locres: &Locres<'_>,
     texts: &[String],
     out: &mut impl Write,
     limit: u64,
-) -> Result<u64, Failure> {
+) -> Result<Missing, Failure> {
     let wanted: Vec<String> = texts.iter().map(|text| fold(text.chars())).collect();
     let kept = |text| texts.is_empty() || has_any(text, &wanted);
     // Each string of the table is looked at once, however many entries point at it.
@@ -138,12 +148,18 @@ fn print(
     let in_table: Vec<bool> = (0..looked_at)
         .map(|index| locres.table_text(index).is_some_and(kept))
         .collect();
+    let mut used = vec![false; locres.table_len()];
     let mut left = limit;
     let mut astray: u64 = 0;
     locres.for_each_entry(|entry| {
         let text = match entry.text {
             Text::Inline(text) => Some(text),
-            Text::Index(index) => locres.table_text(index),
+            Text::Index(index) => {
+                if let Some(used) = used.get_mut(index) {
+                    *used = true;
+                }
+                locres.table_text(index)
+            }
         };
         if text.is_none() {
             astray = astray.saturating_add(1);
@@ -174,7 +190,8 @@ fn print(
         left = left.saturating_sub(write_line(out, line)?);
         Ok(())
     })?;
-    Ok(astray)
+    let unused = used.iter().filter(|&&used| !used).count();
+    Ok(Missing { astray, unused })
 }
 
 /// Prints the entries of the file, reports what doesn't add up in it, and returns whether every entry has its text.
@@ -189,10 +206,15 @@ fn print_file(file: &OsStr, texts: &[String], report: impl Fn(&str)) -> Result<b
     let printed = print(&locres, texts, &mut out, MAX_OUTPUT);
     // Keep the lines before an error ahead of it.
     out.flush()?;
-    let astray = printed?;
+    let Missing { astray, unused } = printed?;
     if astray > NAMED {
         report(&format!(
             "{astray} entries point past the text table, and only the first {NAMED} are named"
+        ));
+    }
+    if unused > 0 {
+        report(&format!(
+            "{unused} texts of the table are not shown, since no entry uses them"
         ));
     }
     Ok(astray == 0)
@@ -266,6 +288,16 @@ mod tests {
             let end = whole[..limit].iter().rposition(|&b| b == b'\n');
             assert_eq!(out, whole[..end.map_or(0, |at| at + 1)], "limit {limit}");
         }
+    }
+
+    #[test]
+    fn half_of_a_surrogate_pair_is_an_escape_and_matches_nothing() {
+        let half = FStr::Utf16(&[0xe9, 0, 0x3d, 0xd8]);
+        let mut out = Vec::new();
+        escape(&mut out, half.chars()).unwrap();
+        assert_eq!(String::from_utf8_lossy(&out), "é\\xd83d");
+        assert!(has_any(half, &["é".to_owned()]));
+        assert!(!has_any(half, &["\u{fffd}".to_owned()]));
     }
 
     #[test]

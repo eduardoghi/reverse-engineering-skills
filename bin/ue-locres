@@ -18,9 +18,11 @@ prints with no text, and the exit code is 1 after everything is printed.
 
 What else doesn't add up in a file that can be read is reported on stderr and
 doesn't change the exit code. That is a number of entries that doesn't match
-the entries, which Unreal only uses to reserve memory, and bytes after the
-end. In a file with no magic number those make it unreadable, since nothing
-else says that it is a .locres.
+the entries, which Unreal only uses to reserve memory, texts of the table that
+no entry uses, strings that are neither ASCII nor valid UTF-16, which print as
+Latin-1 or with escapes such as \\xd800, and bytes that nothing describes,
+before the table or at the end. Bytes at the end of a file with no magic
+number make it unreadable, since nothing else says that it is a .locres.
 
 Exit codes:
   0    every entry was printed with its text, or every one that has TEXT
@@ -47,6 +49,7 @@ class Reader:
     def __init__(self, data, pos=0):
         self.data = data
         self.pos = pos
+        self.odd = 0  # strings that Unreal doesn't write
 
     def take(self, n):
         if n < 0 or self.pos < 0 or self.pos + n > len(self.data):
@@ -66,7 +69,9 @@ class Reader:
         return n
 
     def fstring(self):
-        """An FString, whose signed length counts the terminator and is negative for UTF-16."""
+        """An FString, whose signed length counts the terminator and is negative for UTF-16.
+
+        Unreal keeps in 8 bits only what is ASCII. Half of a surrogate pair stays in the text, and prints as an escape."""
         at = self.pos
         n = self.unpack("<i")
         if n == 0:
@@ -75,11 +80,16 @@ class Reader:
         end = b"\0" if n > 0 else b"\0\0"
         if raw[-len(end):] != end:
             raise Truncated(f"string at {at} has no terminator")
-        return raw[:-len(end)].decode("latin-1") if n > 0 else raw[:-2].decode("utf-16-le", "replace")
+        raw = raw[:-len(end)]
+        try:
+            return raw.decode("ascii" if n > 0 else "utf-16-le")
+        except UnicodeDecodeError:
+            self.odd += 1
+            return raw.decode("latin-1") if n > 0 else raw.decode("utf-16-le", "surrogatepass")
 
 
 def read_locres(data):
-    """Return (version, [(namespace, key, text)], warnings)."""
+    """Return ([(namespace, key, text)], the number of texts that no entry uses, warnings)."""
     r = Reader(data)
     version = 0
     if data[:16] == MAGIC:
@@ -91,7 +101,7 @@ def read_locres(data):
     if offset != -1 and not 0 <= offset < len(data):
         raise Truncated(f"string table offset {offset} is outside the file")
     declared = r.unpack("<I") if version >= 2 else None
-    entries, warnings = [], []
+    entries, unused, warnings = [], 0, []
     for _ in range(r.count()):
         if version >= 2:
             r.unpack("<I")  # namespace hash
@@ -108,22 +118,28 @@ def read_locres(data):
     if version >= 1:
         # Unreal writes the text table after the entries, so one that starts earlier overlaps them.
         table = []
+        end = r.pos
         if offset != -1:
-            if offset < r.pos:
-                raise Truncated(f"string table offset {offset} overlaps the entries, which end at {r.pos}")
-            t = Reader(data, offset)
-            for _ in range(t.count()):
-                table.append(t.fstring())
+            if offset < end:
+                raise Truncated(f"string table offset {offset} overlaps the entries, which end at {end}")
+            if offset > end:
+                warnings.append(f"{offset - end} bytes between the entries and the text table are ignored")
+            r.pos = offset
+            for _ in range(r.count()):
+                table.append(r.fstring())
                 if version >= 2:
-                    t.unpack("<i")  # reference count
+                    r.unpack("<i")  # reference count
+        unused = len(table) - len({i for _, _, i in entries if 0 <= i < len(table)})
         entries = [(ns, key, table[i] if 0 <= i < len(table) else None) for ns, key, i in entries]
     # Without a magic number a block of zeros would read as an empty file.
-    left = len(data) - (t.pos if version >= 1 and offset != -1 else r.pos)
+    left = len(data) - r.pos
     if left and data[:16] != MAGIC:
         raise ValueError(f"{left} bytes are left after the entries of a file with no magic number")
     if left:
         warnings.append(f"{left} bytes after the end of the data are ignored")
-    return version, entries, warnings
+    if r.odd:
+        warnings.append(f"{r.odd} strings are neither ASCII nor valid UTF-16, and print as Latin-1 or with escapes")
+    return entries, unused, warnings
 
 
 def escape(text):
@@ -149,10 +165,10 @@ def main():
             ap.error(f"a text to look for isn't valid Unicode: {text}")
     try:
         data = open(args.file, "rb").read()
-        _version, entries, warnings = read_locres(data)
+        entries, unused, warnings = read_locres(data)
     except OSError as e:
         sys.exit(f"ue-locres: {e}")
-    except (Truncated, ValueError, UnicodeDecodeError) as e:
+    except (Truncated, ValueError) as e:
         sys.exit(f"ue-locres: {args.file}: not a readable locres ({e})")
     for warning in warnings:
         print(f"ue-locres: {args.file}: {warning}", file=sys.stderr)
@@ -170,6 +186,8 @@ def main():
     if astray > NAMED:
         print(f"ue-locres: {args.file}: {astray} entries point past the text table, and only the first {NAMED} are named",
               file=sys.stderr)
+    if unused:
+        print(f"ue-locres: {args.file}: {unused} texts of the table are not shown, since no entry uses them", file=sys.stderr)
     return 1 if astray else 0
 
 
