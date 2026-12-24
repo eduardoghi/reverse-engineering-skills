@@ -63,8 +63,13 @@ type Result struct {
 	TextStart  *Sourced
 	textStart  uint64
 	TableError string
-	Warnings   []string
-	scanned    map[[2]uint64][]byte // bytes of the file ranges already read for a scan
+	// BuildDamaged and TableDamaged say that the file has the build information or a function table
+	// and it couldn't be read, as opposed to a file that has none. BuildError and TableError say why.
+	BuildDamaged bool
+	TableDamaged bool
+	Warnings     []string
+	scanned      map[[2]uint64][]byte // bytes of the file ranges already read for a scan
+	unscanned    bool                 // a region was left out of a scan
 }
 
 // Analyze reads the container and the Go metadata. It fails only when the file is not a readable
@@ -82,16 +87,20 @@ func Analyze(r io.ReaderAt, size int64) (*Result, error) {
 	for _, w := range f.Warnings {
 		res.warnf("%s", w)
 	}
-	if bi, err := res.readBuildInfo(); err != nil {
+	bi, err := res.readBuildInfo()
+	res.BuildInfo = bi
+	if err != nil {
 		res.BuildError = err.Error()
+		res.BuildDamaged = !errors.Is(err, errNoBuildInfo)
 		if errors.Is(err, limits.ErrBudget) {
 			res.warnf("the build information was not read: %v", err)
 		}
-	} else {
-		res.BuildInfo = bi
 	}
 	if err := res.findPclntab(); err != nil {
 		res.TableError = err.Error()
+		// A program built by the gc toolchain always has a table, so one with build information
+		// has lost it.
+		res.TableDamaged = res.TableDamaged || res.unscanned || res.BuildInfo != nil || res.BuildDamaged
 	} else {
 		for _, w := range res.Table.Warnings {
 			res.warnf("%s", w)
@@ -152,6 +161,10 @@ func (res *Result) findPclntab() error {
 		if c.limit > 0 {
 			n = c.limit
 		}
+		if c.va-r.VA >= r.FileSize {
+			errs = append(errs, fmt.Errorf("%s: the file has no bytes at %#x, as in a truncated file or one that keeps only debug information", c.source, c.va))
+			continue
+		}
 		data, err := f.ReadRegion(r, c.va, n)
 		if err == nil {
 			err = res.usePclntab(data, c.va, c.source)
@@ -173,6 +186,7 @@ func (res *Result) findPclntab() error {
 	if err != nil {
 		errs = append(errs, err)
 	}
+	res.TableDamaged = len(cands) > 0
 	if len(errs) == 0 {
 		return errors.New("no Go function table found (not a Go program, or its pclntab header was altered)")
 	}
@@ -210,7 +224,7 @@ func (res *Result) readForScan(r binfile.Region) ([]byte, bool) {
 		data, err = res.File.ReadRegion(r, r.VA, r.FileSize)
 		if err != nil {
 			res.warnf("region %s was not scanned: %v", r.Name, err)
-			data = nil
+			res.unscanned, data = true, nil
 		}
 		res.scanned[key] = data
 	}
@@ -219,6 +233,7 @@ func (res *Result) readForScan(r binfile.Region) ([]byte, bool) {
 	}
 	if err := res.File.Budget().Work(uint64(len(data))); err != nil {
 		res.warnf("region %s was not scanned: %v", r.Name, err)
+		res.unscanned = true
 		return nil, false
 	}
 	return data, true

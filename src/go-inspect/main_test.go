@@ -162,9 +162,9 @@ func TestExitCodes(t *testing.T) {
 		{[]string{"info", filepath.Join(t.TempDir(), "missing")}, exitFile},
 		{[]string{"info", t.TempDir()}, exitFile},
 		{[]string{"info", text}, exitFile},
-		{[]string{"info", nopcln}, exitOK},
-		{[]string{"funcs", nopcln}, exitNoTable},
-		{[]string{"names", nopcln}, exitNoTable},
+		{[]string{"info", nopcln}, exitFile},
+		{[]string{"funcs", nopcln}, exitFile},
+		{[]string{"names", nopcln}, exitFile},
 		{[]string{"funcs", path}, exitOK},
 	}
 	for _, c := range cases {
@@ -340,6 +340,23 @@ func TestResourceSchema(t *testing.T) {
 	}
 }
 
+// Every fixture is read whole, so none of them ends with a failure or says that something is missing.
+func TestFixturesAreComplete(t *testing.T) {
+	m, err := fixtures.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range m.Names() {
+		path := fixture(t, name)
+		for _, command := range []string{"info", "funcs", "names"} {
+			code, _, stderr := cli(command, path)
+			if code != exitOK || strings.Contains(stderr, "incomplete") || strings.Contains(stderr, "warning") {
+				t.Errorf("%s %s: exit %d, stderr %q", command, name, code, stderr)
+			}
+		}
+	}
+}
+
 // patched writes a fixture with some bytes changed by change, which gets the bytes and the analysis
 // of the unchanged file.
 func patched(t *testing.T, name string, change func(b []byte, res *inspect.Result)) string {
@@ -373,6 +390,58 @@ func recordField(b []byte, res *inspect.Result, i, k int) []byte {
 }
 
 func set(field []byte, v uint32) { binary.LittleEndian.PutUint32(field, v) }
+
+func TestFuncsAndNamesWithADamagedRecord(t *testing.T) {
+	_, whole, _ := cli("names", fixture(t, linux386))
+	third := strings.Fields(strings.Split(whole, "\n")[2])[1]
+	for _, c := range []struct {
+		field   int
+		value   uint32
+		named   bool // names still writes the function
+		problem string
+	}{
+		{0, 0xfffffff, false, "function record entry differs from the table entry"},
+		{1, 0xfffffff, false, "name outside the name table or unterminated"},
+		{6, 0xfffffff, true, "line table unreadable"},
+	} {
+		path := patched(t, linux386, func(b []byte, res *inspect.Result) { set(recordField(b, res, 2, c.field), c.value) })
+		for _, args := range [][]string{{"funcs", path}, {"funcs", "--json", path}} {
+			code, out, stderr := cli(args...)
+			if code != exitFile || !strings.Contains(stderr, "incomplete: 1 of ") || !strings.Contains(stderr, c.problem) {
+				t.Errorf("%s with %s: exit %d, stderr %q", args[0], c.problem, code, stderr)
+			}
+			if !strings.Contains(out, "main.describe") {
+				t.Errorf("%s with %s wrote %d bytes without the other functions", args[0], c.problem, len(out))
+			}
+		}
+		code, out, stderr := cli("names", path)
+		want := exitFile
+		if c.named {
+			want = exitOK
+		}
+		if code != want || strings.Contains(out, " "+third+"\n") != c.named {
+			t.Errorf("names with %s: exit %d, stderr %q", c.problem, code, stderr)
+		}
+		if !c.named && !strings.Contains(stderr, "incomplete: 1 of ") {
+			t.Errorf("names with %s: stderr %q", c.problem, stderr)
+		}
+	}
+}
+
+func TestFuncsWithoutTheFileTable(t *testing.T) {
+	path := patched(t, linux386, func(b []byte, res *inspect.Result) { set(headerWord(b, res, 5), 0) })
+	code, out, stderr := cli("funcs", path)
+	if code != exitFile || !strings.Contains(stderr, "incomplete: filetab offset") ||
+		!strings.Contains(stderr, "incomplete: without the compilation unit and file tables") {
+		t.Errorf("exit %d, stderr %q", code, stderr)
+	}
+	if !strings.Contains(out, "main.describe") {
+		t.Errorf("no function listed")
+	}
+	if code, _, stderr := cli("names", path); code != exitOK || !strings.Contains(stderr, "warning: filetab offset") {
+		t.Errorf("names: exit %d, stderr %q", code, stderr)
+	}
+}
 
 // A race build has C++ constructors with two names for one address.
 func TestFunctionsAtTheSameAddress(t *testing.T) {
@@ -459,5 +528,166 @@ func TestTablesOfCCode(t *testing.T) {
 		if code != exitOK || stderr != "" || got == line || !strings.HasPrefix(line, strings.TrimRight(got, "\t")) || strings.Contains(got, ".go:") {
 			t.Errorf("exit %d, stderr %q, line %q instead of %q", code, stderr, got, line)
 		}
+	}
+}
+
+// Without a symbol, moduledata, header field or text section there is no address for any function.
+func TestFuncsWithAnUnknownTextStart(t *testing.T) {
+	path := zeroModulePointer(t)
+	b, _ := os.ReadFile(path)
+	b = bytes.Replace(b, []byte("\x00.text\x00"), []byte("\x00.tex_\x00"), 1)
+	os.WriteFile(path, b, 0o644)
+	code, out, stderr := cli("funcs", path)
+	if code != exitFile || !strings.Contains(stderr, "incomplete: the text start is unknown") || !strings.Contains(out, "main.main") {
+		t.Errorf("exit %d, stderr %q", code, stderr)
+	}
+}
+
+// A file that keeps only debug information has the symbol of the table without its bytes.
+func TestTableWithoutBytesInTheFile(t *testing.T) {
+	path := patched(t, "go1.12.17-linux-arm64-sym", func(b []byte, res *inspect.Result) {
+		// The first loadable segment that holds the table is given no bytes in the file.
+		phoff, size, n := binary.LittleEndian.Uint64(b[32:]), binary.LittleEndian.Uint16(b[54:]), binary.LittleEndian.Uint16(b[56:])
+		for i := range uint64(n) {
+			h := b[phoff+i*uint64(size):]
+			va, memsize := binary.LittleEndian.Uint64(h[16:]), binary.LittleEndian.Uint64(h[40:])
+			if binary.LittleEndian.Uint32(h) == 1 && res.Pclntab.VA-va < memsize {
+				binary.LittleEndian.PutUint64(h[32:], 0)
+			}
+		}
+	})
+	for _, command := range []string{"info", "funcs", "names"} {
+		code, _, stderr := cli(command, path)
+		if code != exitFile || !strings.Contains(stderr, "the file has no bytes at 0x") {
+			t.Errorf("%s: exit %d, stderr %q", command, code, stderr)
+		}
+	}
+}
+
+func TestEmptyName(t *testing.T) {
+	path := patched(t, linux386, func(b []byte, res *inspect.Result) {
+		names := b[res.Pclntab.Offset+uint64(binary.LittleEndian.Uint32(headerWord(b, res, 3))):]
+		set(recordField(b, res, 2, 1), uint32(bytes.IndexByte(names, 0)))
+	})
+	for command, problem := range map[string]string{"funcs": "empty name", "names": "no usable name"} {
+		code, _, stderr := cli(command, path)
+		if code != exitFile || !strings.Contains(stderr, "incomplete: 1 of ") || !strings.Contains(stderr, problem) {
+			t.Errorf("%s: exit %d, stderr %q", command, code, stderr)
+		}
+	}
+}
+
+func TestInfoWithDamagedBuildInformation(t *testing.T) {
+	// Go 1.18 and later keep the module text inline, ending with a line break and a sentinel.
+	inline := patched(t, "go1.27.4-windows-amd64-strip.exe", func(b []byte, _ *inspect.Result) {
+		i := bytes.LastIndex(b, []byte("\n\xf92C1"))
+		if i < 0 {
+			t.Fatal("no end of the module text")
+		}
+		b[i] = 'x'
+	})
+	// Go 1.13 to 1.17 point at a string header with the address and the length of the module text.
+	pointers := patched(t, "go1.16.15-darwin-amd64-strip", func(b []byte, res *inspect.Result) {
+		s, ok := res.File.Section("__go_buildinfo")
+		if !ok {
+			t.Fatal("no build information section")
+		}
+		header, _ := res.File.Offset(binary.LittleEndian.Uint64(b[s.Offset+24:]))
+		binary.LittleEndian.PutUint64(b[header:], 0xdead0000)
+	})
+	for _, path := range []string{inline, pointers} {
+		code, out, stderr := cli("info", path)
+		if code != exitFile || !strings.Contains(stderr, "incomplete: the build information can't be read") {
+			t.Errorf("exit %d, stderr %q", code, stderr)
+		}
+		if !strings.Contains(out, "go version   go1.") || !strings.Contains(out, "build info   incomplete") ||
+			!strings.Contains(out, "pclntab      0x") {
+			t.Errorf("info:\n%s", out)
+		}
+		if code, _, stderr := cli("funcs", path); code != exitOK {
+			t.Errorf("funcs: exit %d, stderr %q", code, stderr)
+		}
+	}
+}
+
+// A stripped PE file has no section for the table, so only the build information says that it lost one.
+func TestInfoWithoutTheTableOfAGoProgram(t *testing.T) {
+	path := patched(t, "go1.27.4-windows-amd64-strip.exe", func(b []byte, res *inspect.Result) { b[res.Pclntab.Offset+1] = 0 })
+	code, _, stderr := cli("info", path)
+	if code != exitFile || !strings.Contains(stderr, "incomplete: the Go function table can't be read") {
+		t.Errorf("exit %d, stderr %q", code, stderr)
+	}
+}
+
+// pointers changes the Go 1.13 to 1.17 build information, which holds the addresses of two string
+// headers, for the Go version and the module text.
+func pointers(t *testing.T, change func(b []byte, res *inspect.Result, version, module []byte)) string {
+	t.Helper()
+	return patched(t, "go1.16.15-darwin-amd64-strip", func(b []byte, res *inspect.Result) {
+		s, ok := res.File.Section("__go_buildinfo")
+		if !ok {
+			t.Fatal("no build information section")
+		}
+		change(b, res, b[s.Offset+16:][:8], b[s.Offset+24:][:8])
+	})
+}
+
+// Go 1.13 to 1.17 leave the module text out of a program built without modules, as a null pointer,
+// a variable in zero-filled memory or an empty string.
+func TestInfoWithoutModuleText(t *testing.T) {
+	null := pointers(t, func(_ []byte, _ *inspect.Result, _, module []byte) { clear(module) })
+	zeroFilled := pointers(t, func(_ []byte, res *inspect.Result, _, module []byte) {
+		for _, r := range res.File.Regions {
+			if r.Size > r.FileSize {
+				binary.LittleEndian.PutUint64(module, r.VA+r.FileSize)
+				return
+			}
+		}
+		t.Fatal("no zero-filled memory")
+	})
+	empty := pointers(t, func(b []byte, res *inspect.Result, _, module []byte) {
+		header, _ := res.File.Offset(binary.LittleEndian.Uint64(module))
+		clear(b[header:][:16])
+	})
+	for _, path := range []string{null, zeroFilled, empty} {
+		if code, _, stderr := cli("info", path); code != exitOK || stderr != "" {
+			t.Errorf("exit %d, stderr %q", code, stderr)
+		}
+	}
+}
+
+func TestInfoWithBuildInformationThatCannotBeRead(t *testing.T) {
+	version := pointers(t, func(_ []byte, _ *inspect.Result, version, _ []byte) {
+		binary.LittleEndian.PutUint64(version, 0xdead0000)
+	})
+	// A build line without "=" is one debug.ParseBuildInfo refuses.
+	line := patched(t, "go1.27.4-windows-amd64-strip.exe", func(b []byte, _ *inspect.Result) {
+		i := bytes.LastIndex(b, []byte("build\t-compiler=gc"))
+		if i < 0 {
+			t.Fatal("no build line")
+		}
+		b[i+len("build\t-compiler")] = '_'
+	})
+	for path, want := range map[string]string{version: "Go version of the build information", line: "module text of the build information"} {
+		code, _, stderr := cli("info", path)
+		if code != exitFile || !strings.Contains(stderr, "incomplete: the build information can't be read: "+want) {
+			t.Errorf("exit %d, stderr %q", code, stderr)
+		}
+	}
+}
+
+// A file that ends its build information inside the header has lost it.
+func TestInfoWithACutBuildInformationHeader(t *testing.T) {
+	path := patched(t, "go1.16.15-darwin-amd64-strip", func(b []byte, res *inspect.Result) {
+		s, ok := res.File.Section("__go_buildinfo")
+		if !ok {
+			t.Fatal("no build information section")
+		}
+		header := bytes.Clone(b[s.Offset:][:16])
+		clear(b[s.Offset:][:s.FileSize])
+		copy(b[s.Offset+s.FileSize-16:], header)
+	})
+	if code, _, stderr := cli("info", path); code != exitFile || !strings.Contains(stderr, "build information header is truncated") {
+		t.Errorf("exit %d, stderr %q", code, stderr)
 	}
 }

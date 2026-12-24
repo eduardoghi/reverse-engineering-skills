@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"runtime/debug"
+
+	"github.com/eduardoghi/reverse-engineering-skills/src/go-inspect/internal/limits"
 )
 
 // The build information blob, as debug/buildinfo of the Go source tree reads it (see LICENSE-Go).
@@ -24,7 +26,10 @@ const (
 	buildInfoChunk      = 1 << 20
 )
 
-var errNoBuildInfo = errors.New("no build information (Go 1.12 and older don't write it)")
+var (
+	errNoBuildInfo        = errors.New("no build information (Go 1.12 and older don't write it)")
+	errTruncatedBuildInfo = errors.New("build information header is truncated")
+)
 
 // buildInfoArea is where debug/buildinfo looks for the blob. ELF and Mach-O files have a section of
 // its own. In PE files it is the first section with bytes in the file and exactly the flags of
@@ -53,7 +58,8 @@ func (res *Result) buildInfoArea() (start, size uint64, ok bool) {
 	return 0, 0, false
 }
 
-// readBuildInfo finds and decodes the blob.
+// readBuildInfo finds and decodes the blob. It returns errNoBuildInfo when the file has none. When
+// only the module text can't be read, it returns the Go version along with the error.
 func (res *Result) readBuildInfo() (*debug.BuildInfo, error) {
 	f := res.File
 	start, size, ok := res.buildInfoArea()
@@ -66,18 +72,17 @@ func (res *Result) readBuildInfo() (*debug.BuildInfo, error) {
 	}
 	header, err := f.ReadUpTo(addr, buildInfoHeaderSize)
 	if err != nil || len(header) < buildInfoHeaderSize {
-		return nil, errors.New("build information header is truncated")
+		return nil, errTruncatedBuildInfo
 	}
 	var vers, mod string
+	var modErr error
 	flags := header[15]
 	if flags&2 != 0 { // inline strings, Go 1.18 and later
 		var next uint64
 		if vers, next, err = res.varintString(addr + buildInfoHeaderSize); err != nil {
 			return nil, err
 		}
-		if mod, _, err = res.varintString(next); err != nil {
-			return nil, err
-		}
+		mod, _, modErr = res.varintString(next)
 	} else { // pointers to string headers, Go 1.13 to 1.17
 		ptrSize := int(header[14])
 		if ptrSize != 4 && ptrSize != 8 {
@@ -93,24 +98,32 @@ func (res *Result) readBuildInfo() (*debug.BuildInfo, error) {
 			}
 			return order.Uint64(b)
 		}
-		vers = res.goString(ptr(header[16:]), ptrSize, ptr)
-		mod = res.goString(ptr(header[16+ptrSize:]), ptrSize, ptr)
+		if vers, err = res.goString(ptr(header[16:]), ptrSize, ptr); err != nil {
+			return nil, fmt.Errorf("Go version of the build information: %w", err)
+		}
+		mod, modErr = res.goString(ptr(header[16+ptrSize:]), ptrSize, ptr)
 	}
 	if vers == "" {
 		return nil, errors.New("build information without a Go version")
 	}
 	// The module text is framed by two 16-byte sentinels (cmd/go/internal/modload infoStart and
 	// infoEnd).
-	if len(mod) >= 33 && mod[len(mod)-17] == '\n' {
-		mod = mod[16 : len(mod)-16]
-	} else {
+	switch {
+	case modErr != nil:
 		mod = ""
+	case len(mod) >= 33 && mod[len(mod)-17] == '\n':
+		mod = mod[16 : len(mod)-16]
+	case mod != "":
+		mod, modErr = "", errors.New("it is not framed as Go writes it")
 	}
 	bi, err := debug.ParseBuildInfo(mod)
 	if err != nil {
-		return nil, err
+		bi, modErr = &debug.BuildInfo{}, err
 	}
 	bi.GoVersion = vers
+	if modErr != nil {
+		return bi, fmt.Errorf("module text of the build information: %w", modErr)
+	}
 	return bi, nil
 }
 
@@ -125,6 +138,10 @@ func (res *Result) searchBuildInfo(start, size uint64) (uint64, error) {
 	start = (start + buildInfoAlign - 1) &^ (buildInfoAlign - 1)
 	for start < end {
 		chunk, err := f.ReadUpTo(start, min(buildInfoChunk, end-start))
+		if errors.Is(err, limits.ErrBudget) {
+			return 0, err
+		}
+		// The area may go on into memory that has no bytes in the file.
 		if err != nil || len(chunk) == 0 {
 			return 0, errNoBuildInfo
 		}
@@ -139,7 +156,7 @@ func (res *Result) searchBuildInfo(start, size uint64) (uint64, error) {
 			pos := at + uint64(i)
 			if pos%buildInfoAlign == 0 {
 				if end-(start+pos) < buildInfoHeaderSize {
-					return 0, errNoBuildInfo
+					return 0, errTruncatedBuildInfo
 				}
 				return start + pos, nil
 			}
@@ -173,15 +190,21 @@ func (res *Result) varintString(addr uint64) (string, uint64, error) {
 	return string(data), addr + n, nil
 }
 
-// goString reads a Go string header (pointer and length) at addr and the bytes it points at.
-func (res *Result) goString(addr uint64, ptrSize int, ptr func([]byte) uint64) string {
+// goString reads a Go string header (pointer and length) at addr and the bytes it points at. The
+// string is empty when addr is 0 or in the zero-filled memory of a region, where the linker puts a
+// variable that holds nothing.
+func (res *Result) goString(addr uint64, ptrSize int, ptr func([]byte) uint64) (string, error) {
+	if r, ok := res.File.RegionAt(addr); addr == 0 || ok && addr-r.VA >= r.FileSize {
+		return "", nil
+	}
 	hdr, err := res.File.ReadVA(addr, uint64(2*ptrSize))
 	if err != nil {
-		return ""
+		return "", err
 	}
-	data, err := res.File.ReadVA(ptr(hdr), ptr(hdr[ptrSize:]))
-	if err != nil {
-		return ""
+	n := ptr(hdr[ptrSize:])
+	if n == 0 {
+		return "", nil
 	}
-	return string(data)
+	data, err := res.File.ReadVA(ptr(hdr), n)
+	return string(data), err
 }

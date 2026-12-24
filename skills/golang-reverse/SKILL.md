@@ -52,6 +52,9 @@ value, whether it was read from the file or inferred.
    - "pclntab none" in a file that has a `.gopclntab` section, or a build without version, usually
      means an obfuscator such as garble rewrote the header. go-inspect reports that and stops,
      instead of decoding a table whose layout it can't confirm.
+   - `info` exits with 3, after printing what it read, when the file has a table or build
+     information that it can't read. "pclntab none" or "build info none" with exit status 0 means
+     that the file has none that go-inspect can recognize.
 
 2. **List the functions.** `funcs` prints one line per function with address, size, name and the
    file and line of its `func` keyword. The JSON form adds the RVA, the file offset and the package.
@@ -75,6 +78,9 @@ value, whether it was read from the file or inferred.
      `\xNN`, so a hostile file can't drive the terminal. Read the exact names from the JSON.
    - Functions of C code linked with cgo are not in the table. Their Go stubs are, as
      `main._Cfunc_<name>`, which tells you which C functions exist and who calls them.
+   - Exit status 3 means that the listing was written and something is missing from it, such as the
+     files of every function or the name, line or end of some of them. stderr says what and how many.
+     Don't read a missing value in such a listing as a fact about the program.
 
 3. **Name the functions in Ghidra.** Ghidra's own Go analyzer handles Go 1.18 to 1.26 well, with
    types and calling conventions. It fails on Go 1.27, aborts on some 1.16 binaries and doesn't
@@ -97,6 +103,8 @@ value, whether it was read from the file or inferred.
      also refuses a `--base` that would make an address overflow, before writing any line.
    - Ghidra rejects spaces in names, so `names` writes them as underscores, as Ghidra's Go
      analyzer does.
+   - `names` exits with 3 when it left out functions that have no name it can trust, after writing
+     the others.
    - `go:buildid` (`go.buildid` before Go 1.20) is in the table but sits on data, so ApplyNames
      reports one failure for it.
    - When Ghidra's analyzer does run, give it the source lines with
@@ -129,7 +137,7 @@ value, whether it was read from the file or inferred.
   the section start is wrong and the moduledata is the source to trust. The `addresses` field of
   `info --json` and `funcs --json` is `confirmed`, `inferred` or `unknown` accordingly.
 - A damaged file or line table leaves the functions with their names and addresses. The warnings
-  say which subtable was left out.
+  say which subtable was left out, and `funcs` exits with 3.
 
 ## Limits
 
