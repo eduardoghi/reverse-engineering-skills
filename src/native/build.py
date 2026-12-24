@@ -2,6 +2,7 @@
 """Build the tools written in Rust into bin/native/<os>-<arch>/, where the launchers look for them.
 
   python3 src/native/build.py [TOOL ...] [--target OS-ARCH] [--out DIR] [--offline] [--verify] [--max-glibc 2.28]
+                              [--self-contained]
   python3 src/native/build.py --check TOOL
 
 A tool is a crate in src/ with a [package.metadata.native] table, and without TOOL every one is built. The
@@ -12,7 +13,9 @@ builds a copy of the source in another directory and compares the bytes.
 Beside each executable goes a record of its bytes and of the source that it was built from. --check compares it
 with what is there now, and the launchers call it in a clone.
 
-Windows executables are built for x86_64-pc-windows-gnu, which on Linux needs mingw-w64.
+Windows executables are built for x86_64-pc-windows-gnu, which on Linux needs mingw-w64. --self-contained links them
+with the linker and the C runtime that Rust publishes, which gives the same bytes on every machine. It needs the
+rust-mingw component in the toolchain, which rustup installs only on Windows.
 """
 import argparse
 import hashlib
@@ -44,6 +47,8 @@ SOURCE_NAME, CARGO_HOME_NAME = "/source", "/cargo"
 
 # Shapes of a path under some user's account. They name no user, so they also find another machine's.
 USER_PATHS = re.compile(r"[/\\](?:home|Users)[/\\]+[^/\\\x00-\x20]|[/\\]\.(?:cargo|rustup)[/\\]", re.IGNORECASE)
+# What GNU ld reserves for the main thread. rust-lld alone gives half of it, and deep recursion would end sooner.
+WINDOWS_STACK = 2 << 20
 WINDOWS_DLLS = re.compile(r"(?:api-ms-win-[\w-]+|advapi32|bcrypt|bcryptprimitives|kernel32|msvcrt|ntdll|ole32|oleaut32"
                           r"|shell32|user32|userenv|ws2_32)\.dll", re.IGNORECASE)
 
@@ -170,14 +175,24 @@ def remap_flags(source, home, sysroot, commit):
     return [f"--remap-path-prefix={directory}={name}" for directory, name in prefixes]
 
 
-def compile_tool(tool, target, work, offline):
+def windows_flags(sysroot, self_contained):
+    # The symbols of import libraries have the path of a temporary directory in their names.
+    flags = ["-Cstrip=symbols"]
+    if not self_contained:
+        return [*flags, "-Clink-arg=-Wl,--no-insert-timestamp"]
+    if not (sysroot / "lib" / "rustlib" / rust_target("windows-amd64") / "lib" / "self-contained" / "libmingw32.a").is_file():
+        fail("--self-contained needs the rust-mingw component in the toolchain")
+    return [*flags, "-Clinker=rust-lld", "-Clinker-flavor=ld.lld", "-Clink-self-contained=yes",
+            "-Clink-arg=--no-insert-timestamp", f"-Clink-arg=--stack={WINDOWS_STACK}"]
+
+
+def compile_tool(tool, target, work, offline, self_contained):
     """Build the executables of a tool and return their paths by name, with the sysroot."""
     env, triple = environment(offline), rust_target(target)
     channel, commit, sysroot = toolchain(tool.crate, env)
     flags = remap_flags(tool.root, cargo_home(tool.crate), sysroot, commit)
     if target.startswith("windows"):
-        # The symbols of import libraries have the path of a temporary directory in their names.
-        flags += ["-Clink-arg=-Wl,--no-insert-timestamp", "-Cstrip=symbols"]
+        flags += windows_flags(sysroot, self_contained)
     # This variable wins over RUSTFLAGS and over every config file, so no flag of the machine reaches rustc.
     env["CARGO_ENCODED_RUSTFLAGS"] = "\x1f".join(flags)
     common = ["--release", "--frozen" if offline else "--locked", "--target", triple, "--target-dir", str(work)]
@@ -241,6 +256,11 @@ def imported_dlls(data):
     return names
 
 
+def reserved_stack(data):
+    """The bytes that a 64-bit PE file reserves for the stack of its main thread."""
+    return struct.unpack_from("<Q", data, struct.unpack_from("<I", data, 0x3C)[0] + 24 + 72)[0]
+
+
 def required_glibc(data):
     """The newest version of glibc that an ELF file names, as (2, 28)."""
     return max(((int(major), int(minor)) for major, minor in re.findall(rb"GLIBC_(\d+)\.(\d+)", data)), default=(0, 0))
@@ -252,6 +272,8 @@ def problems(data, target, directories, max_glibc):
     if target.startswith("windows"):
         found += [f"it needs {name}, which isn't part of Windows" for name in imported_dlls(data)
                   if not WINDOWS_DLLS.fullmatch(name)]
+        if reserved_stack(data) != WINDOWS_STACK:
+            found.append(f"it reserves {reserved_stack(data)} bytes of stack, and not {WINDOWS_STACK}")
     if target.startswith("linux") and max_glibc and required_glibc(data) > max_glibc:
         found.append("it needs glibc {}.{}".format(*required_glibc(data)))
     return found
@@ -286,12 +308,12 @@ def install(data, digest, destination):
     note(destination).write_text(record(digest, data), encoding="utf-8")
 
 
-def build(tool, target, out, offline=False, verify=False, max_glibc=None):
+def build(tool, target, out, offline=False, verify=False, max_glibc=None, self_contained=False):
     # Read before the compilation, so an edit made meanwhile leaves an executable that is refused.
     digest = tool.digest()
     # A directory that cargo makes itself. It refuses to clean one that was there before it.
     work = Path(os.environ.get("CARGO_TARGET_DIR") or tool.crate / "target").resolve() / "native"
-    paths, sysroot = compile_tool(tool, target, work, offline)
+    paths, sysroot = compile_tool(tool, target, work, offline, self_contained)
     built = {name: path.read_bytes() for name, path in paths.items()}
     for name, data in built.items():
         if found := problems(data, target, host_directories(tool, work, sysroot), max_glibc):
@@ -299,7 +321,7 @@ def build(tool, target, out, offline=False, verify=False, max_glibc=None):
     if verify:
         with tempfile.TemporaryDirectory(prefix="native-verify-") as directory:
             place = Path(directory).resolve()
-            again, _ = compile_tool(tool.copy(place / "another place"), target, place / "out", offline)
+            again, _ = compile_tool(tool.copy(place / "another place"), target, place / "out", offline, self_contained)
             for name, path in again.items():
                 if path.read_bytes() != built[name]:
                     fail(f"{name} for {target} differs between two source trees")
@@ -332,6 +354,7 @@ def main():
     parser.add_argument("--offline", action="store_true", help="download no crate and no toolchain")
     parser.add_argument("--verify", action="store_true", help="build a copy of the source elsewhere and compare")
     parser.add_argument("--max-glibc", type=glibc, metavar="2.N", help="refuse an executable that needs a newer one")
+    parser.add_argument("--self-contained", action="store_true", help="link Windows executables with what Rust publishes")
     parser.add_argument("--check", action="store_true", help="only say whether the executable is the one of the source")
     args = parser.parse_args()
     for tool in chosen(args.tool):
@@ -345,7 +368,7 @@ def main():
                           f'"{Path(__file__).resolve()}" {tool.name}', file=sys.stderr)
                     return 1
         else:
-            build(tool, args.target, args.out.resolve(), args.offline, args.verify, args.max_glibc)
+            build(tool, args.target, args.out.resolve(), args.offline, args.verify, args.max_glibc, args.self_contained)
     return 0
 
 
