@@ -154,6 +154,18 @@ fn a_stream_that_takes_nothing_gives_an_exit_code() {
     assert_eq!(status.code(), Some(1));
 }
 
+#[cfg(unix)]
+#[test]
+fn a_stdout_that_is_only_open_for_reading_is_an_error() {
+    for argument in [FILE, "--help", "--version"] {
+        let input = std::fs::File::open("/dev/null").unwrap();
+        let output = command(&[argument]).stdout(input).output().unwrap();
+        assert_eq!(output.status.code(), Some(1), "{argument}");
+        let expected = b"ue-locres: can't write the output: Bad file descriptor (os error 9)\n";
+        assert_eq!(output.stderr, expected, "{argument}");
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn names_are_escaped_in_messages() {

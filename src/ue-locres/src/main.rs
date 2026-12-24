@@ -193,7 +193,7 @@ fn print_file(file: &OsStr, texts: &[String], report: impl Fn(&str)) -> Result<b
     for warning in &locres.warnings {
         report(warning);
     }
-    let mut out = BufWriter::with_capacity(1 << 16, io::stdout().lock());
+    let mut out = BufWriter::with_capacity(1 << 16, common::stdout()?);
     let printed = print(&locres, texts, &mut out, MAX_OUTPUT);
     // Keep the lines before an error ahead of it.
     out.flush()?;
@@ -251,7 +251,7 @@ fn main() -> ExitCode {
         Ok(Command::Version) => format!("{TOOL} {}\n", env!("CARGO_PKG_VERSION")),
         Err(message) => return common::usage_error(TOOL, cli::USAGE, &format!("error: {message}")),
     };
-    match io::stdout().write_all(text.as_bytes()) {
+    match common::stdout().and_then(|mut out| out.write_all(text.as_bytes())) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => common::output_failed(TOOL, &error, 1),
     }
