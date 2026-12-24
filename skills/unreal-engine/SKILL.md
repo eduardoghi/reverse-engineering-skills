@@ -23,77 +23,39 @@ CUE4Parse is a .NET library. Clone it and build a small exporter against it with
 git clone --depth 1 https://github.com/FabianFG/CUE4Parse
 dotnet new console -o ue-export
 dotnet add ue-export reference CUE4Parse/CUE4Parse/CUE4Parse.csproj
-CUE4PARSE_SKIP_NATIVE=1 dotnet build -c Release ue-export
+cp <this repo>/bin/ue-export.cs ue-export/Program.cs
+CUE4PARSE_SKIP_NATIVE=1 dotnet build -c Release ue-export -o ue-export/out -clp:ErrorsOnly
 ```
 
-Replace `ue-export/Program.cs` with this before building. The program ends up in
-`ue-export/bin/Release/net10.0/`.
+`ue-export` was tried with CUE4Parse at `158f746974212528a4db518ffe7e2bbe10b30e83`. If a later one doesn't build,
+clone that one with `--revision`.
 
-```csharp
-// ue-export GAME_DIR EGAME list PATTERN...       file paths that contain a pattern
-// ue-export GAME_DIR EGAME json OUTDIR PATH...   exports of each package as JSON, with bytecode
-// ue-export GAME_DIR EGAME raw OUTDIR PATTERN... decompressed bytes of matching files
-using CUE4Parse.Compression;
-using CUE4Parse.FileProvider;
-using CUE4Parse.UE4.Versions;
-using Newtonsoft.Json;
+The program is `ue-export/out/ue-export`:
 
-var (dir, game, cmd, rest) = (args[0], Enum.Parse<EGame>(args[1]), args[2], args[3..]);
-// Downloads oodle-data-shared.dll next to the program on the first run.
-OodleHelper.Initialize(Path.Combine(AppContext.BaseDirectory, OodleHelper.OodleFileName));
-
-var provider = new DefaultFileProvider(dir, SearchOption.AllDirectories, new VersionContainer(game), StringComparer.OrdinalIgnoreCase);
-provider.ReadScriptData = true; // without it functions come out with no ScriptBytecode
-provider.Initialize();
-provider.Mount();
-
-bool Matches(string path, IEnumerable<string> patterns) =>
-    patterns.Any(p => path.Contains(p, StringComparison.OrdinalIgnoreCase));
-
-switch (cmd)
-{
-    case "list":
-        foreach (var path in provider.Files.Keys.Where(p => Matches(p, rest)).Order())
-            Console.WriteLine(path);
-        break;
-    case "json":
-        foreach (var path in rest[1..])
-        {
-            var dest = Path.Combine(rest[0], path + ".json");
-            Directory.CreateDirectory(Path.GetDirectoryName(dest)!);
-            try
-            {
-                File.WriteAllText(dest, JsonConvert.SerializeObject(provider.LoadPackage(path).GetExports(), Formatting.Indented));
-                Console.WriteLine($"ok {path}");
-            }
-            catch (Exception e)
-            {
-                Console.WriteLine($"FAIL {path}: {e.Message}");
-            }
-        }
-        break;
-    case "raw":
-        foreach (var (path, file) in provider.Files.Where(f => Matches(f.Key, rest[1..])))
-        {
-            var dest = Path.Combine(rest[0], path);
-            Directory.CreateDirectory(Path.GetDirectoryName(dest)!);
-            File.WriteAllBytes(dest, file.Read());
-            Console.WriteLine(path);
-        }
-        break;
-}
+```
+ue-export GAME_DIR EGAME list PATTERN...       file paths that contain a pattern
+ue-export GAME_DIR EGAME json OUTDIR PATH...   exports of each package as JSON, with bytecode
+ue-export GAME_DIR EGAME raw OUTDIR PATTERN... decompressed bytes of matching files
 ```
 
 - `GAME_DIR` is the folder that holds `Content/Paks`. `EGAME` is a value of CUE4Parse's `EGame` enum
   (`UE4/Versions/EGame.cs`). Pick the game's own entry when it has one, because some games change the
-  asset format, otherwise `GAME_UE4_<minor>` for the engine version.
-- Oodle compression (method 4 in older paks) needs `oodle-data-shared.dll`. `OodleHelper.Initialize`
-  downloads it from the OodleUE releases on GitHub the first time.
-- Paks with an encrypted index need the AES key, passed with `provider.SubmitKey(new FGuid(), new
-  FAesKey("0x..."))` before `Mount`. That path hasn't been tried with this skill, nor IoStore
-  containers (`.utoc`/`.ucas`).
+  asset format, otherwise `GAME_UE4_<minor>` for the engine version. A stack trace with `IoGlobalData`
+  means that the version is wrong or that `global.ucas` is damaged.
+- Oodle compression (method 4 in older paks) needs `oodle-data-shared.dll`. `ue-export` downloads it
+  from the OodleUE releases on GitHub the first time.
+- Paks with an encrypted index need the AES key, given as `--aes 0x...` before `GAME_DIR`. The key is only
+  used when it opens an encrypted index, because CUE4Parse can't check it against a pak with an open one, and
+  a wrong one would give garbage. It and IoStore containers (`.utoc`/`.ucas`) were tried on the public test
+  files of CUE4Parse, not on a game.
 - A single asset can fail with a message from CUE4Parse while the rest export fine. In a sample of
   400 assets of one game, 43 failed on the game's own structures.
+- `ue-export` exits with 1 when something can't be read or written, after giving the rest, or when no
+  `raw` pattern matches anything. `FAIL` marks what wasn't written, such as a name that leads outside
+  `OUTDIR`, `PARTIAL` a JSON that lacks what CUE4Parse couldn't read, and stderr says why. `ok` doesn't prove
+  that a JSON is whole, because CUE4Parse can stop early in an object without a word. A pak that needs
+  a key or is damaged is left out with all its files. A pattern that matches nothing and a reference to a
+  package that no pak has get a line on stderr, and neither changes the status while something else is found.
 - Keep the game files and the exports out of any repository.
 
 ## Method
@@ -145,7 +107,7 @@ switch (cmd)
    because a broad one can drop the call you are looking for.
 
    A warning that CUE4Parse didn't read some functions to the end means that `EGAME` is probably wrong or
-   that the game changed the bytecode. It says so only in its own log, and the functions it did read can
+   that the game changed the bytecode. `ue-export` marks that package `PARTIAL`, and the functions it did read can
    be wrong too, so export again before concluding anything. The point where a function stops is marked
    in `list` and `follow`, and `events` ends with a line that says when events can be missing.
 
