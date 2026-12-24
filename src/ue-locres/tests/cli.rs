@@ -189,15 +189,21 @@ fn a_stream_that_takes_nothing_gives_an_exit_code() {
     assert_eq!(status.code(), Some(1));
 }
 
-#[cfg(unix)]
 #[test]
 fn a_stdout_that_is_only_open_for_reading_is_an_error() {
+    // The words are the ones of the system.
+    let (device, number) = if cfg!(windows) {
+        ("NUL", "(os error 5)\n")
+    } else {
+        ("/dev/null", "(os error 9)\n")
+    };
     for argument in [FILE, "--help", "--version"] {
-        let input = std::fs::File::open("/dev/null").unwrap();
+        let input = std::fs::File::open(device).unwrap();
         let output = command(&[argument]).stdout(input).output().unwrap();
         assert_eq!(output.status.code(), Some(1), "{argument}");
-        let expected = b"ue-locres: can't write the output: Bad file descriptor (os error 9)\n";
-        assert_eq!(output.stderr, expected, "{argument}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.starts_with("ue-locres: can't write the output: "));
+        assert!(stderr.ends_with(number), "{stderr}");
     }
 }
 

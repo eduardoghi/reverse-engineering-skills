@@ -12,7 +12,7 @@ pub fn stdout() -> io::Result<File> {
     io::stdout().as_fd().try_clone_to_owned().map(File::from)
 }
 
-/// Where a tool prints. Only `io::Stdout` writes UTF-8 to a console of Windows.
+/// Where a tool prints. On Windows `io::Stdout` tells of that error, and only it writes UTF-8 to a console.
 #[cfg(not(unix))]
 pub fn stdout() -> io::Result<io::Stdout> {
     Ok(io::stdout())
