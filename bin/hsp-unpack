@@ -17,8 +17,12 @@ files under DIR, with start.ax decoded. A file encrypted by #epack is written as
 with .encrypted added to its name. An .ax that doesn't decode is written as stored too, with
 .scrambled.
 
-The exit status is 0 when everything was read, and 2 when the file is refused or when
-`extract` wrote some file as stored, after writing all of them.
+The exit status is 2 when the file is refused or when the output lacks something, which is said
+in stderr after all that could be read. That is a file written as stored, an archive left out
+because no start.ax tells which one runs, an instruction of the listing with a problem, an
+unknown opcode or an invalid reference, or a string that the bytecode refers to outside DS. It is
+0 when everything was read. A line in stderr can still tell what no option can add, such as the
+opcodes of a plug-in, or what isn't as the archive has it, such as a file with another name.
 
 Standalone AX files from HSP 3.7 are supported. Its DPM2 archives require a
 different reader.

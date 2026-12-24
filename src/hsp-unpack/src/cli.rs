@@ -56,9 +56,16 @@ Limits:
   1048576 files in an archive
 
 Exit codes are 0 when everything was read, 2 when the command line or the file is refused, when
-extract wrote a file as stored or when the output can't be written, 130 when extract is
-interrupted and 141 when the reader of the output stops. An instruction with a problem or a text
-or a name of unsure encoding gives a warning in stderr and doesn't change the code.
+the output can't be written or when it lacks something, 130 when extract is interrupted and 141
+when the reader of the output stops. What the output lacks is said in stderr after all that could
+be read. It can be a file written as stored, an archive left out because no start.ax tells which
+one runs, an instruction with a problem, an unknown opcode, an invalid reference or a string that
+the bytecode refers to outside DS.
+
+A warning in stderr doesn't change the code. It tells that the encoding of a text or a name isn't
+sure, that extract gave a file another name, that the program may not run the archive chosen with
+--archive, that no file of the archive has some of its bytes, or that opcodes belong to a plug-in,
+whose DLL alone tells what they do.
 ";
 
 pub enum Request {
