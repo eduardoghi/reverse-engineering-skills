@@ -119,6 +119,8 @@ class Release(Repositories):
         self.use_tools()
         temporary = self.dir / "temporary"
         temporary.mkdir()
+        # A script that runs the tests in the background leaves it ignored, which release.py would inherit.
+        self.addCleanup(signal.signal, signal.SIGINT, signal.signal(signal.SIGINT, signal.default_int_handler))
         # With its own group, which gets the signal as the one of a terminal does.
         p = subprocess.Popen([sys.executable, str(self.source / "src/release/release.py"), "--version", "0.2.0", "--dist", str(self.dist)],
                              env={**self.env, "TMPDIR": str(temporary), "DOCKER_WAITS": "1"}, start_new_session=True,
