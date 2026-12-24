@@ -241,7 +241,7 @@ def main():
     # No path can start at an image whose code wasn't read, whatever keeps it out.
     if args.module and args.module not in {img.name for _, _, img in ranges}:
         gone = {os.path.basename(path.removesuffix(" (deleted)")) for path in unread}
-        why = "it couldn't be read" if args.module in gone else "no image with code in the maps has that name"
+        why = "it couldn't be read" if args.module in gone else "none of the images whose code was read has that name"
         sys.exit("pe-stacks: no path starts at %s, the image of --module, since %s" % (printable(args.module), why))
 
 

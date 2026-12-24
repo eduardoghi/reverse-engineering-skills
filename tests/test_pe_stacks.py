@@ -365,8 +365,16 @@ if sys.platform.startswith("linux"):
                     self.assertEqual(done.returncode, 1, done.stderr)
                     self.assertIn("running code, from the instruction pointer:", done.stdout)
                     self.assertIn("(none)", done.stdout)
-                    self.assertEqual(done.stderr, "pe-stacks: no path starts at %s, the image of --module, since no image "
-                                     "with code in the maps has that name\n" % module)
+                    self.assertEqual(done.stderr, "pe-stacks: no path starts at %s, the image of --module, since none of the "
+                                     "images whose code was read has that name\n" % module)
+            # The maps have the image, and its suffix isn't one of those that are read.
+            plugin = os.path.join(self.tmp.name, "plugin.asi")
+            os.symlink(self.dll, plugin)
+            with open(self.maps, "a") as maps:
+                maps.write("20000000-20003000 r-xp 00000000 08:01 1 %s\n" % plugin)
+            done = self.recorded([self.at["hot_leaf"] + 1], "--module", "plugin.asi")
+            self.assertEqual(done.returncode, 1, done.stderr)
+            self.assertIn("since none of the images whose code was read has that name\n", done.stderr)
             # An image that was read is no failure when no sample is in it, and an empty name asks for none.
             for ip, module in ((0x200000, "hot.dll"), (self.at["hot_leaf"] + 1, "")):
                 done = self.recorded([ip], "--module", module)

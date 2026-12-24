@@ -90,7 +90,7 @@ fn run(args: &Args) -> Result<ExitCode, String> {
         let why = if unread.iter().any(|path| maps::name_of(path) == module) {
             "it couldn't be read"
         } else {
-            "no image with code in the maps has that name"
+            "none of the images whose code was read has that name"
         };
         let module = escape_os(module);
         complain(

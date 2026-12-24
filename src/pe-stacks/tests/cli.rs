@@ -427,7 +427,7 @@ fn options_choose_the_samples_and_what_is_shown() {
     for module in ["other.dll", "hot.d"] {
         let (out, err) = expect(1, &["--maps", &maps, "--module", module, &path]);
         assert!(out.ends_with("     2  (none)\n"), "{out}");
-        let why = "since no image with code in the maps has that name";
+        let why = "since none of the images whose code was read has that name";
         assert!(err.contains(why), "{err}");
     }
 }
