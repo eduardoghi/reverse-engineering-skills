@@ -187,6 +187,18 @@ class KismetTraceTest(unittest.TestCase):
                       "  [43] Door.<unresolved> = <unresolved>\n  [44] <unresolved> = <unresolved>{}\n", out)
         self.assertIn(": 8 expressions refer to something that CUE4Parse didn't find, shown as <unresolved>", err)
 
+    def test_a_reference_without_a_name_is_not_resolved(self):
+        # The path of a property can be empty, and a function called by name can have Unreal's empty name.
+        owner = {"ObjectName": "Class'Door'", "ObjectPath": "/Script/Game"}
+        exports = copy.deepcopy(EXPORTS)
+        exports[3]["ScriptBytecode"][1:1] = [
+            at(40, {"Token": "EX_Let", "Variable": {"Token": "EX_LocalVariable", "Variable": {"Path": [], "ResolvedOwner": owner}},
+                    "Expression": {"Token": "EX_NoObject"}}),
+            at(41, {**call("None"), "Token": "EX_VirtualFunction", "Function": "None"})]
+        out, err = self.incomplete("list", self.write("empty-name.json", exports), "PickSound")
+        self.assertIn("  [40] <unresolved> = None\n  [41] <unresolved>()\n", out)
+        self.assertIn(": 2 expressions refer to something that CUE4Parse didn't find", err)
+
     def test_follow_branches_flow_stack_and_latent_resume(self):
         out = self.ok("follow", self.path, "OnOpen")
         self.assertEqual(out, "\n".join([

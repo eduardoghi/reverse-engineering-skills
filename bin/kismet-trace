@@ -72,11 +72,13 @@ def short(obj):
 
 
 def named(e, key):
-    """What an expression refers to. CUE4Parse writes null for a reference that it can't resolve."""
-    if e[key] is None:
+    """What an expression refers to. CUE4Parse writes null for a reference that it can't resolve, and an
+    empty path for a property that has none. Nothing in a game is named None, which is Unreal's empty name."""
+    name = "" if e[key] is None else short(e[key])
+    if name in ("", "None"):
         UNRESOLVED.add(id(e))
         return "<unresolved>"
-    return short(e[key])
+    return name
 
 
 def args_of(e):
