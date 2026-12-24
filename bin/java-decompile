@@ -18,13 +18,14 @@
 #      isn't decompiled by design, such as an archive inside the input, the classes of a multi-release
 #      JAR or the inner classes of a .class file
 #   1  error, or the output was written but is incomplete or wrong in places: a method that Vineflower
-#      couldn't decompile, code that it marks as wrong, or a class that has no source. stderr says how
-#      many and where
+#      couldn't decompile, code that it marks as wrong, or a class that has no source or lacks members.
+#      stderr says how many and where
 #   2  no input was given
 #   130, 143 or the status of Vineflower when it was interrupted or failed
 #
 # The members with the synthetic flag and the methods with the bridge flag are written too. To leave them
-# out, add -- --remove-synthetic=true --remove-bridge=true
+# out, add -- --remove-synthetic=true --remove-bridge=true. When Vineflower loses whole classes, it runs once
+# more for them, without those members
 #
 # Without output-dir, the result goes to a new ${TMPDIR:-/tmp}/<input name>-src.XXXXXX
 # directory. The final path is printed at the end.
@@ -213,6 +214,45 @@ run_vineflower() {
     return "$rc"
 }
 
+# True when the options of the user choose the classes or change their names.
+chooses_classes() {
+    case " ${extra[*]-} " in
+        *only=*|*cluded-classes=*|*rename-members*|*" -ren="*|*" -cfg"*) ;;
+        *) return 1 ;;
+    esac
+}
+
+is_lost() {
+    LC_ALL=C awk 'FNR > 2 { exit } /^\$ ?VF: Unable to decompile class/ { lost = 1 } END { exit !lost }' "$1"
+}
+
+# Vineflower 1.12.0 loses a whole Kotlin class when it fails on one member, such as a bridge method with
+# Function1<*, R> in its signature. This decompiles the lost classes again without the members that it leaves out
+# by default, and takes the sources of the ones that it writes now. It also writes some that failed for another
+# reason, since it doesn't look into the classes that it isn't asked for. The first log has the errors.
+recovered=""
+recover_classes() {
+    local classes file lost from=$input
+    case " ${extra[*]-} " in *remove-synthetic*|*remove-bridge*|*" -rsy="*|*" -rbr="*) return 0 ;; esac
+    ! chooses_classes || return 0
+    # A name with \E would end the quotes of the expression, and what follows could make it run forever.
+    classes=$(LC_ALL=C sed -n -e '/\\E/d' \
+        -e "s/^ERROR: Class \(.*\) couldn't be fully decompiled\.\$/\\\\Q\1\\\\E/p" "$log" | paste -s -d '|' -)
+    [ -n "$classes" ] || return 0
+    [ "${#classes}" -lt 30000 ] || classes='.*'  # more doesn't fit in the command line of every system
+    [ -z "$merged" ] || from="$tmp/classes"
+    mkdir -- "$tmp/again"
+    log="$tmp/again.log" run_vineflower --remove-synthetic=true --remove-bridge=true --skip-extra-files=true \
+        --included-classes="($classes)([$].*)?" "${extra[@]}" "$from" "$tmp/again" >/dev/null 2>&1 || return 0
+    while IFS= read -r -d '' file; do
+        lost="$output/${file#"$tmp/again/"}"
+        is_lost "$lost" || continue
+        ! is_lost "$file" || continue
+        mv -- "$file" "$lost"
+        recovered+=$lost$'\n'
+    done < <(find "$tmp/again" -type f \( -name '*.java' -o -name '*.kt' \) -print0)
+}
+
 # The comments that Vineflower leaves where the output is not the whole program, one line for each with
 # the kind and the file. "lost" is code that it did not write at all. The class of a Kotlin lambda or
 # function reference that it left out has no comment, only <unrepresentable>.INSTANCE where it is used.
@@ -272,6 +312,9 @@ check_output() {
     found=$(printf '%s\n' "$marks" | sed -n $'s/^lost\t//p' | tally)
     [ -z "$found" ] || incomplete "methods or classes that Vineflower could not decompile: $found." \
         "Read them with cfr, or their bytecode with javap -c -p"
+    found=$(printf '%s' "$recovered" | tally)
+    [ -z "$found" ] || incomplete "classes that Vineflower lost and that were decompiled again without their members with the" \
+        "synthetic or bridge flag: $found. Read those members with javap -c -p"
     found=$(printf '%s\n' "$marks" | sed -n $'s/^wrong\t//p' | tally)
     [ -z "$found" ] || incomplete "places where Vineflower marks its own code as wrong or unfinished: $found." \
         "Check them with cfr or with javap -c -p"
@@ -282,11 +325,8 @@ check_output() {
     found=$(printf '%s' "$names" | tally)
     [ -z "$found" ] || incomplete "classes that are in the input more than once, decompiled from one copy only:" \
         "$found. Whether the copies differ was not checked"
-    # These options choose the classes or change their names.
-    case " ${extra[*]-} " in
-        *only=*|*cluded-classes=*|*rename-members*|*" -ren="*|*" -cfg"*) found="" ;;
-        *) found=$(missing_classes "$names" | tally) ;;
-    esac
+    found=""
+    chooses_classes || found=$(missing_classes "$names" | tally)
     [ -z "$found" ] || incomplete "classes that have no source in the output: $found." \
         "Extract each one with 'unzip -p ARCHIVE NAME >X.class' and read it with cfr or javap -c -p"
     # Its errors, such as a file that it could not copy, count when nothing above was found.
@@ -509,6 +549,7 @@ else
     fi
 fi
 
+recover_classes
 n=$(count_sources "$output")
 [ "$n" -gt 0 ] || die "no .java or .kt files were produced in $output"
 echo "$output ($n files)"

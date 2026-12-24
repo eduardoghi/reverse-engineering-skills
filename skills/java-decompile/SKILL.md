@@ -90,6 +90,9 @@ there when you need to know what a method does.
   - methods or classes that Vineflower couldn't decompile (`$VF: Couldn't be decompiled`,
     `$VF: Unable to decompile class`), and the class of a Kotlin lambda or function reference that it left
     out (`<unrepresentable>.INSTANCE` where it is used);
+  - classes that Vineflower lost and that were decompiled again without their members with the synthetic or
+    bridge flag. It loses a whole Kotlin class for one method with a type like `Function1<*, R>`. Read the
+    members that are missing with `javap -c -p`;
   - code that Vineflower marks as wrong or unfinished (`$VF: Variable merging failed`,
     `$VF: Made invalid labels!` and others of this kind);
   - classes that are in the input more than once, of which one copy was decompiled. The copies can be the

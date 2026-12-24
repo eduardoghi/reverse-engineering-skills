@@ -13,7 +13,8 @@ when it is installed. Every target is inside the temporary folder. VersionsTest 
 the classes of a multi-release JAR that Vineflower leaves out. ResultTest checks the exit status and
 what stderr says when the output is incomplete, wrong in places or leaves something of the input out,
 from the comments and log lines that Vineflower 1.12.0 writes and from the classes that have no source.
-RealResultTest checks the same with the real Vineflower, and that it writes the methods that it can hide.
+RealResultTest checks the same with the real Vineflower, and that it writes the methods that it can
+hide, or at least the rest of the class.
 Run with `python3 -m unittest discover -s tests`.
 """
 import binascii
@@ -89,15 +90,40 @@ def class_with_method(name, code, flags):
     return struct.pack(">IHHH", 0xCAFEBABE, 0, 49, 11) + pool + struct.pack(">6H", 0x21, 7, 8, 0, 0, 2) + methods + bytes(2)
 
 
+def kotlin_class(name, flags):
+    """A Kotlin class NAME with int g() and a method f() of these flags, whose type Function1<*, *> Vineflower can't write."""
+    texts = (name.encode(), b"java/lang/Object", b"f", b"()Lkotlin/jvm/functions/Function1;", b"Code", b"g", b"()I",
+             b"Signature", b"()Lkotlin/jvm/functions/Function1<**>;", b"RuntimeVisibleAnnotations", b"Lkotlin/Metadata;")
+    pool = b"".join(b"\x01" + struct.pack(">H", len(s)) + s for s in texts) + b"\x07\0\x01" + b"\x07\0\x02"
+
+    def method(access, index, descriptor, body, *attributes):
+        code = struct.pack(">HIHHI", 5, len(body) + 12, 1, 1, len(body)) + body + bytes(4)
+        return struct.pack(">4H", access, index, descriptor, 1 + len(attributes)) + code + b"".join(attributes)
+
+    methods = method(flags, 3, 4, b"\x01\xb0", struct.pack(">HIH", 8, 2, 9))  # aconst_null, areturn
+    methods += method(1, 6, 7, b"\x10\x4d\xac")  # bipush 77, ireturn
+    return (struct.pack(">IHHH", 0xCAFEBABE, 0, 52, 14) + pool + struct.pack(">6H", 0x21, 12, 13, 0, 0, 2) + methods
+            + struct.pack(">HHIHHH", 1, 10, 6, 1, 11, 0))
+
+
 BROKEN_CODE = b"\x60\x60\x60\xac"  # iadd, iadd, iadd and ireturn, which Vineflower can't decompile with an empty stack
 PUBLIC_STATIC, SYNTHETIC, BRIDGE = 9, 0x1000, 0x40
 
 
 # Writes the tree of $SOURCES into the output folder, prints $LOG and, with $FAIL_ONLY, fails when it is given --only.
+# When the wrapper asks for the lost classes again, it writes the tree of $AGAIN and runs $THEN.
 RESULT_VINEFLOWER = """#!/bin/sh
 for last; do :; done
 for argument; do
-    case $argument in --only=*) [ -z "$FAIL_ONLY" ] || exit 1 ;; esac
+    case $argument in
+        --only=*) [ -z "$FAIL_ONLY" ] || exit 1 ;;
+        "--included-classes=("*)
+            printf '%s\\n' "$@" >"$AGAIN.args"
+            cp -R "$AGAIN/." "$last/"
+            echo "ERROR: printed twice" | tee /dev/stderr
+            eval "$THEN"
+            exit ;;
+    esac
 done
 cp -R "$SOURCES/." "$last/"
 cat "$LOG"
@@ -390,7 +416,7 @@ if sys.platform.startswith("linux"):
             self.output = os.path.join(self.folder, "out")
             self.env = dict(os.environ, PATH=os.path.dirname(fake) + os.pathsep + os.environ["PATH"], TMPDIR=self.folder,
                             SOURCES=os.path.join(self.folder, "sources"), LOG=os.path.join(self.folder, "log"),
-                            FAIL_ONLY="", LC_ALL="C.UTF-8")
+                            AGAIN=os.path.join(self.folder, "again"), THEN="", FAIL_ONLY="", LC_ALL="C.UTF-8")
 
         def write(self, path, text=""):
             path = os.path.join(self.folder, path)
@@ -495,6 +521,111 @@ if sys.platform.startswith("linux"):
         def test_a_comment_after_a_string_counts(self):
             text = """   log("a \\" b", '"'); // $VF: Made invalid labels!\n"""
             self.assert_line(self.run_tool(sources={"p/A.java": text}), 1, "wrong or unfinished: 1,")
+
+        LOST = "/*\n$VF: Unable to decompile class\nPlease report this\n*/\n"
+
+        def run_with_lost(self, *options, again=None, names=("p/B",), **arguments):
+            """Loses these classes the first time. again has the sources of the second, or nothing when it must not run."""
+            shutil.rmtree(self.env["AGAIN"], ignore_errors=True)
+            if os.path.exists(self.env["AGAIN"] + ".args"):
+                os.remove(self.env["AGAIN"] + ".args")
+            for name, text in (again or {}).items():
+                self.write("again/" + name, text)
+            self.log = "".join("ERROR: Class %s couldn't be fully decompiled.\n\tat x\n" % name for name in names)
+            self.log += arguments.pop("log", "")
+            sources = arguments.pop("sources", {"p/A.java": "class A {}\n", "p/B.kt": self.LOST})
+            result = self.run_tool(*options, sources=sources, log=self.log, **arguments)
+            self.assertNotIn("printed twice", result.stdout + result.stderr)
+            self.assertEqual(os.path.exists(self.env["AGAIN"] + ".args"), again is not None)
+            return result
+
+        def read(self, *path):
+            with open(os.path.join(self.folder, *path)) as source:
+                return source.read()
+
+        def test_a_lost_class_is_decompiled_again_without_the_hidden_members(self):
+            given = self.jar("p/A.class", "p/B.class", "C.class")
+            result = self.run_with_lost(given=given, names=("p/B", "C"), extra=("--", "--banner=x"),
+                                        sources={"p/A.java": "class A {}\n", "p/B.kt": self.LOST, "C.java": self.LOST},
+                                        again={"p/B.kt": "class B\n", "C.java": "class C {}\n"})
+            self.assert_line(result, 1, "decompiled again without their members with the synthetic or bridge flag: 2, such as "
+                             + os.path.join(self.output, "C.java"), "javap")
+            self.assertEqual(result.stdout.count(self.log), 1)
+            self.assertEqual((self.read("out", "p", "B.kt"), self.read("out", "C.java")), ("class B\n", "class C {}\n"))
+            args = self.read("again.args").splitlines()
+            self.assertIn("--included-classes=(\\Qp/B\\E|\\QC\\E)([$].*)?", args)
+            for option in ("--remove-synthetic", "--remove-bridge"):
+                self.assertEqual([value for value in args if value.startswith(option)], [option + "=false", option + "=true"])
+            self.assertEqual(args[-3:-1], ["--banner=x", given])
+
+        def test_only_a_lost_source_is_replaced_and_only_by_one_that_is_not(self):
+            sources = {"p/A.java": "class A { int all; }\n", "p/B.kt": self.LOST, "p/C.java": self.LOST}
+            method = "class C {\n   // $VF: Couldn't be decompiled\n}\n"
+            result = self.run_with_lost(sources=sources, names=("p/B", "p/C"), given=self.jar("p/A.class", "p/B.class", "p/C.class"),
+                                        again={"p/A.java": "class A {}\n", "p/B.kt": self.LOST, "p/C.java": method})
+            self.assertEqual(result.returncode, 1)
+            lost, recovered = result.stderr.splitlines()
+            self.assertIn("could not decompile: 2, such as " + os.path.join(self.output, "p", "B.kt"), lost)
+            self.assertIn("without their members with the synthetic or bridge flag: 1, such as "
+                          + os.path.join(self.output, "p", "C.java"), recovered)
+            self.assertEqual(self.read("out", "p", "A.java"), sources["p/A.java"])
+            self.assertEqual(self.read("out", "p", "C.java"), method)
+
+        def test_when_the_lost_classes_are_not_decompiled_again(self):
+            for option in ("--remove-synthetic=true", "--remove-bridge=false", "-rsy=1", "-rbr=1", "--only=p/B",
+                           "--included-classes=p/B", "--rename-members", "-ren=1", "-cfg=x"):
+                with self.subTest(option=option):
+                    self.assert_line(self.run_with_lost(extra=("--", option)), 1, "could not decompile: 1,")
+            self.assert_line(self.run_with_lost(names=()), 1, "could not decompile: 1,")
+
+        def test_a_second_run_that_fails_changes_nothing(self):
+            self.env["THEN"] = "exit 3"
+            self.assert_line(self.run_with_lost(again={"p/B.kt": "class B\n"}), 1, "could not decompile: 1,")
+            self.assertEqual(self.read("out", "p", "B.kt"), self.LOST)
+
+        def test_the_first_log_is_the_one_that_is_checked(self):
+            result = self.run_with_lost(again={"p/B.kt": "class B\n"}, log="ERROR: Skipping writing already existing class: p/A\n")
+            self.assertIn("decompiled again", result.stderr.splitlines()[0])
+            self.assertIn("from one copy only: 1, such as p/A.", result.stderr.splitlines()[1])
+
+        def test_lost_classes_among_the_ones_that_only_extracts(self):
+            self.env["FAIL_ONLY"] = "1"
+            result = self.run_with_lost("--only=p", given=self.jar("BOOT-INF/classes/p/A.class", "BOOT-INF/classes/p/B.class"),
+                                        again={"p/B.kt": "class B\n"})
+            self.assertIn("decompiled again", result.stderr)
+            self.assertRegex(self.read("again.args").splitlines()[-2], r"/java-decompile\.[^/]*/classes$")
+
+        def test_a_name_that_ends_the_quotes_is_not_asked_for(self):
+            for name in ("p/C\\E(a|a?)+\\1b\\Q", "p/C\\\\E"):
+                with self.subTest(name=name):
+                    self.run_with_lost(names=(name, "p/B"), again={"p/B.kt": "class B\n"})
+                    self.assertIn("--included-classes=(\\Qp/B\\E)([$].*)?", self.read("again.args").splitlines())
+            self.run_with_lost(names=(name,))
+
+        def test_a_source_with_a_line_break_in_its_name(self):
+            """The second line of the name is a path to a file of the user, seen from the current folder."""
+            self.addCleanup(os.chdir, os.getcwd())
+            os.chdir(self.folder)
+            self.write("src/Main.kt", "of the user\n")
+            result = self.run_with_lost(sources={"src/Main.kt": self.LOST, "z/B\nsrc/Main.kt": self.LOST}, names=("src/Main",),
+                                        again={"src/Main.kt": self.LOST, "z/B\nsrc/Main.kt": "class B\n"})
+            self.assertEqual(result.returncode, 1)
+            self.assertNotIn("cannot open", result.stderr)
+            self.assertEqual(self.read("src", "Main.kt"), "of the user\n")
+            self.assertEqual(self.read("out", "src", "Main.kt"), self.LOST)
+            self.assertEqual(self.read("out", "z", "B\nsrc", "Main.kt"), "class B\n")
+
+        def test_too_many_lost_classes_for_a_command_line(self):
+            names = ["p/B%d" % number for number in range(4000)]
+            self.run_with_lost(names=names, again={"p/B.kt": "class B\n"})
+            self.assertIn("--included-classes=(.*)([$].*)?", self.read("again.args").splitlines())
+
+        def test_a_signal_while_the_lost_classes_are_decompiled_again(self):
+            self.env["THEN"] = 'kill -TERM "$PPID"; exec sleep 60'
+            result = self.run_with_lost(again={"p/B.kt": "class B\n"})
+            self.assertEqual(result.returncode, 143)
+            self.assertIn("terminated, %s may be incomplete" % self.output, result.stderr)
+            self.assertEqual([name for name in os.listdir(self.folder) if name.startswith("java-decompile.")], [])
 
         def test_a_class_that_is_in_the_input_twice(self):
             log = "".join("ERROR: Skipping %s already existing class: p/%s\n" % (step, name)
@@ -648,10 +779,10 @@ if sys.platform.startswith("linux"):
                             self.assertEqual(result.returncode, status, result.stderr)
                             self.assertIn(text.replace("OUTPUT", output), result.stderr)
                             self.assertTrue(os.path.exists(os.path.join(output, "p", "A.java")))
-                    path = os.path.join(output, "p", "B.java")
-                    if os.path.exists(path):
-                        with open(path) as source:
-                            return source.read()
+                    for path in (os.path.join(output, "p", "B.java"), os.path.join(output, "p", "B.kt")):
+                        if os.path.exists(path):
+                            with open(path) as source:
+                                return source.read()
 
             def test_a_method_that_vineflower_cannot_decompile(self):
                 self.check({"p/B.class": class_with_method("p/B", BROKEN_CODE, PUBLIC_STATIC)}, 1,
@@ -664,6 +795,15 @@ if sys.platform.startswith("linux"):
                         source = self.check({"p/B.class": data}, 0, "")
                         self.assertIn("return f();", source)
                         self.assertIn("return 77;", source)
+
+            def test_a_kotlin_class_that_is_lost_with_a_hidden_method(self):
+                for flag in (SYNTHETIC, BRIDGE):
+                    with self.subTest(flag=hex(flag)):
+                        source = self.check({"p/B.class": kotlin_class("p/B", 1 | flag)}, 1,
+                                            "synthetic or bridge flag: 1, such as OUTPUT/p/B.kt.")
+                        self.assertIn("77", source)
+                self.assertIn("Unable to decompile class", self.check({"p/B.class": kotlin_class("p/B", 1)}, 1,
+                                                                      "could not decompile: 1, such as OUTPUT/p/B.kt"))
 
             def test_a_class_with_a_slash_after_its_name(self):
                 self.assertIsNone(self.check({"p/B.class/": class_file("p/B")}, 1, "no source in the output: 1, such as p/B.class"))
