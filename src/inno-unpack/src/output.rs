@@ -55,7 +55,9 @@ impl<W: Write> Output<W> {
         let mut piece = String::new();
         loop {
             piece.clear();
-            piece.extend(chars.by_ref().take(PIECE));
+            for char in chars.by_ref().take(PIECE) {
+                push(&mut piece, char);
+            }
             if piece.is_empty() {
                 return Ok(());
             }
@@ -135,14 +137,22 @@ impl<W: Write> Output<W> {
     }
 }
 
-/// The characters of UTF-16LE text, with U+FFFD for each unpaired surrogate.
-fn utf16(raw: &[u8]) -> impl Iterator<Item = char> {
+/// The characters of UTF-16LE text, or the number of an unpaired surrogate.
+fn utf16(raw: &[u8]) -> impl Iterator<Item = std::result::Result<char, u16>> {
     let units = raw
         .as_chunks()
         .0
         .iter()
         .map(|&unit| u16::from_le_bytes(unit));
-    char::decode_utf16(units).map(|char| char.unwrap_or(char::REPLACEMENT_CHARACTER))
+    char::decode_utf16(units).map(|char| char.map_err(|error| error.unpaired_surrogate()))
+}
+
+/// Adds a character to text that will be escaped, or an unpaired surrogate as the escape itself, which stays as it is.
+fn push(text: &mut String, char: std::result::Result<char, u16>) {
+    match char {
+        Ok(char) => text.push(char),
+        Err(unit) => text.push_str(&format!("\\u{unit:04x}")),
+    }
 }
 
 pub fn hex(raw: &[u8]) -> String {
@@ -180,6 +190,18 @@ mod tests {
             out.writer,
             b"a\nincomplete\tdamaged\nb\nincomplete\tdamaged\n"
         );
+    }
+
+    #[test]
+    fn an_unpaired_surrogate_is_shown_by_its_number() {
+        let raw: Vec<u8> = [0x61, 0xD800, 0x62, 0xDC00, 0xD83D, 0xDE00, 0xDBFF]
+            .into_iter()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        let mut out = Output::new(Vec::new());
+        out.utf16(&raw).unwrap();
+        let expected = "a\\ud800b\\udc00\u{1f600}\\udbff";
+        assert_eq!(str::from_utf8(&out.writer), Ok(expected));
     }
 
     #[test]
