@@ -615,6 +615,9 @@ class Commands(ToolCase):
         self.assertEqual(code, 0, err)
         self.assertNotIn("\x1b", out)
         self.assertIn("\\u001b[31m", out)
+        # A line break in a name would look like one more file in the list.
+        code, out, err = self.run_tool("list", self.write(program([("a\r\n9\tb", b"x"), ("start.ax", plain)])))
+        self.assertEqual((code, out.splitlines()[0]), (0, "1\ta\\u000d\\u000a9\\u0009b"), err)
 
 
 class RuntimeOptions(ToolCase):
