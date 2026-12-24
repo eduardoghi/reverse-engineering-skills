@@ -67,13 +67,11 @@ impl<'a> Opened<'a> {
         if source.bytes(place.pos, CHUNK_ID.len())? != CHUNK_ID {
             return fail(format!("no chunk at {:#x}", place.pos));
         }
-        if place.end() > source.len {
-            return fail("chunk runs past the end of the file");
-        }
         let mut input = Input {
             source,
             pos: place.pos + CHUNK_ID.len() as u64,
-            end: place.end(),
+            // The files before the end of a cut chunk are still good, and their hashes prove it.
+            end: place.end().min(source.len),
             cipher,
         };
         let mut raw = [0; 5];
@@ -201,16 +199,13 @@ mod tests {
     }
 
     #[test]
-    fn a_chunk_lies_whole_inside_the_file() {
+    fn a_cut_chunk_is_read_to_the_end_of_the_file() {
         for (compressed_size, start, expected) in [
-            (3, &b"zlb\x1a"[..], None),
-            (4, b"zlb\x1a", Some("chunk runs past the end of the file")),
-            (
-                u64::MAX,
-                b"zlb\x1a",
-                Some("chunk runs past the end of the file"),
-            ),
-            (3, b"zlb\x1b", Some("no chunk at 0x0")),
+            (2, &b"zlb\x1a"[..], Ok(&b"ab"[..])),
+            (3, b"zlb\x1a", Ok(b"abc")),
+            (4, b"zlb\x1a", Ok(b"abc")),
+            (u64::MAX, b"zlb\x1a", Ok(b"abc")),
+            (3, b"zlb\x1b", Err("no chunk at 0x0")),
         ] {
             let place = Place {
                 pos: 0,
@@ -219,11 +214,18 @@ mod tests {
                 total: 3,
             };
             with_file(&[start, b"abc"].concat(), |source| {
-                let error = match Opened::new(source, &place, None) {
-                    Err(Error::Installer(message)) => Some(message),
-                    _ => None,
+                let mut data = Vec::new();
+                let read = match Opened::new(source, &place, None) {
+                    Ok(opened) => {
+                        opened.start().unwrap().read_to_end(&mut data).unwrap();
+                        Ok(&data[..])
+                    }
+                    Err(Error::Installer(message)) if message == "no chunk at 0x0" => {
+                        Err("no chunk at 0x0")
+                    }
+                    Err(error) => panic!("{error:?}"),
                 };
-                assert_eq!(error.as_deref(), expected);
+                assert_eq!(read, expected);
             });
         }
     }

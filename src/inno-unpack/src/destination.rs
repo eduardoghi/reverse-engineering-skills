@@ -13,32 +13,53 @@ use crate::output::fold;
 /// How the name of the folder for files that aren't complete starts.
 pub const STAGING: &str = ".inno-unpack-";
 
+const SEPARATORS: [char; 2] = ['\\', '/'];
+const BRACES: [char; 2] = ['{', '}'];
+
+/// A part of a destination as a name that every system takes, or nothing when none of it is left.
+fn safe_name(part: &str) -> String {
+    let kept = part.chars().filter(|char| !BRACES.contains(char));
+    let part: String = kept
+        .map(|char| match char {
+            '<' | '>' | ':' | '"' | '|' | '?' | '*' | '\0'..='\x1f' => '_',
+            // Windows gives a long name a short one, such as PROGRA~1, and would take it for that other file.
+            '~' if cfg!(windows) => '_',
+            _ => char,
+        })
+        .collect();
+    // Windows ignores trailing dots and spaces. Removing them also turns ".." into nothing.
+    let part = part.trim_end_matches([' ', '.']);
+    // The second is the folder of extract.
+    if is_device(part) || part.to_lowercase().starts_with(STAGING) {
+        format!("_{part}")
+    } else {
+        part.to_owned()
+    }
+}
+
 /// Maps a destination such as {app}\sub\file.exe to a path that stays under the output.
 pub fn safe_relative(destination: &str) -> PathBuf {
-    let mut path = PathBuf::new();
-    for part in destination.split(['\\', '/']) {
-        let kept = part.chars().filter(|char| !matches!(char, '{' | '}'));
-        let part: String = kept
-            .map(|char| match char {
-                '<' | '>' | ':' | '"' | '|' | '?' | '*' | '\0'..='\x1f' => '_',
-                // Windows gives a long name a short one, such as PROGRA~1, and would take it for that other file.
-                '~' if cfg!(windows) => '_',
-                _ => char,
-            })
-            .collect();
-        // Windows ignores trailing dots and spaces. Removing them also turns ".." into nothing.
-        let part = part.trim_end_matches([' ', '.']);
-        // The second is the folder of extract.
-        if is_device(part) || part.to_lowercase().starts_with(STAGING) {
-            path.push(format!("_{part}"));
-        } else if !part.is_empty() {
-            path.push(part);
-        }
-    }
+    let names = destination.split(SEPARATORS).map(safe_name);
+    let mut path: PathBuf = names.filter(|name| !name.is_empty()).collect();
     if path.as_os_str().is_empty() {
         path.push("unnamed");
     }
     path
+}
+
+/// Whether safe_relative changes more than the constants, such as {app}, which every installer has.
+pub fn loses_name(destination: &str) -> bool {
+    // A constant can have parameters, as in {code:GetDir|x}, and its value is only known when Setup runs.
+    let (mut plain, mut rest) = (String::new(), destination);
+    while let Some((before, constant)) = rest.split_once('{') {
+        plain.push_str(before);
+        plain.push('x');
+        rest = constant.split_once('}').map_or("", |(_, after)| after);
+    }
+    plain.push_str(rest);
+    let plain = plain.replace(BRACES, "");
+    let parts = || plain.split(SEPARATORS);
+    parts().all(str::is_empty) || parts().any(|part| safe_name(part) != part)
 }
 
 /// The same path for two names that the file system takes as one.
@@ -222,6 +243,27 @@ mod tests {
         ];
         for (name, expected) in cases {
             assert_eq!(safe_relative(name), Path::new(expected), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_constant_is_not_a_lost_name() {
+        for (name, expected) in [
+            ("{app}\\sub\\file.exe", false),
+            ("{code:GetDir|a:b?}\\file.exe", false),
+            ("{app}", false),
+            ("{{app}\\a", false),
+            ("{app", false),
+            ("a}b\\c", false),
+            ("\\\\server\\share", false),
+            ("", true),
+            ("\\", true),
+            ("..\\a", true),
+            ("{app}\\a.", true),
+            ("{app}\\a?b", true),
+            ("{app}\\con.txt", true),
+        ] {
+            assert_eq!(loses_name(name), expected, "{name}");
         }
     }
 
