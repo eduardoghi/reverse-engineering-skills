@@ -2,6 +2,7 @@
 import os
 import re
 import unittest
+from pathlib import Path
 
 from harness import Image, Project, Ref, Rel, needs_ghidra
 
@@ -9,6 +10,8 @@ os.environ["WINEPREFIX"] = "/dev/null/no-wine-prefix"  # see test_no_wine.py
 
 # x64 drivers and kernels live in the upper half of the address space, past the range of a signed number
 HIGH = 0xFFFFF80000400000
+# A file where every write fails, as in a full disk. Windows has none
+FULL = Path('/dev/full')
 UPDATE, TICK = '?Update@Physics@@YAXXZ', '?Tick@Body@Physics@@YAXXZ'
 
 
@@ -80,6 +83,9 @@ class AnalyzedCase(ExportCase):
         for i, arguments in enumerate(cls.REFUSED):
             options += ['-postScript', 'ExportFunctions.java',
                         *(project.path / f'refused{i}.txt' if a == 'OUT' else a for a in arguments)]
+        if FULL.exists():
+            options += ['-postScript', 'ExportFunctions.java', FULL, project.path / 'kept.c', image.hex('target'),
+                        '-postScript', 'ExportFunctions.java', project.path / 'again.txt', FULL, image.hex('target')]
         options += ['-postScript', 'ApplyNames.java', functions,
                     '-postScript', 'ExportFunctions.java', project.path / 'applied.txt']
         cls.log = project.headless(exe, *options)
@@ -110,6 +116,13 @@ class AnalyzedCase(ExportCase):
                 self.assertEqual(text.strip(), '')
             else:
                 self.assertIn('return', text, header)
+
+    if FULL.exists():
+        def test_a_file_that_was_not_written_whole_is_told(self):
+            self.assertEqual(self.log.count('ExportFunctions: /dev/full is incomplete, because writing it failed'), 2)
+            # Only the three lists that were written have a count, and the C is there without its list
+            self.assertEqual(self.log.count(f'ExportFunctions: {len(self.image.functions)} functions'), 3)
+            self.assertEqual(self.blocks('kept.c')[0], self.blocks('code of two.c')[1])
 
     def test_applying_the_list_to_the_same_program_changes_nothing(self):
         count = len(self.image.functions)

@@ -51,8 +51,10 @@ public class ExportFunctions extends GhidraScript {
                 out.println(line(f));
                 count++;
             }
+            if (written(out, args[0])) {
+                println("ExportFunctions: " + count + " functions");
+            }
         }
-        println("ExportFunctions: " + count + " functions");
         if (args.length > 1) {
             writeCode(args[1], wanted);
         }
@@ -87,9 +89,20 @@ public class ExportFunctions extends GhidraScript {
                     printerr("ExportFunctions: could not decompile " + line(f));
                 }
             }
+            written(out, path);
         } finally {
             decompiler.dispose();
         }
+    }
+
+    /** Closes a file and tells whether all of it was written. A PrintWriter only tells of a full disk when asked. */
+    private boolean written(PrintWriter out, String path) {
+        out.close();
+        if (out.checkError()) {
+            printerr("ExportFunctions: " + path + " is incomplete, because writing it failed");
+            return false;
+        }
+        return true;
     }
 
     private Address address(String text) {
