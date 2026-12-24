@@ -50,10 +50,14 @@ options:
 The recording is a file that perf record wrote, compressed with -z or not. One written with --threads isn't read. One that perf
 wrote to a pipe, with -o -, doesn't say where it ends, so when it was cut between two records nothing tells that it was.
 
-The exit code is 0 with a report, 1 without one or when perf didn't finish the recording, and 2 for a wrong command line. A
-recording that perf didn't finish is read up to where it stops, and the report says so. It also says how many samples were lost
-or left out, whether they are of more than one process, such as the children that perf also records, and how many images couldn't
-be read, which don't change the code. Messages on stderr say which images those were.
+The exit code is 0 with a report, 1 without one, when perf didn't finish the recording or when the image of --module couldn't
+be read, and 2 for a wrong command line. A recording that perf didn't finish is read up to where it stops, and the report says
+so. It also says how many samples were lost or left out, whether they are of more than one process, such as the children that
+perf also records, and how many images couldn't be read.
+
+The images of the maps that can't be read, because the file is gone or isn't a PE image, are left out with a line on stderr that
+counts them and names one, an .exe before any other. There is no report when none of the images can be read, or when no sample
+of 32-bit code is in the time asked for.
 
 Limits, past which the exit code is 1: 64 MiB of maps, 4096 mapped images, 4 Mi exports, 1 Mi different frames with
 128 MiB of text, 1 Mi different paths with 16 Mi frames, 1 Mi seconds with samples, samples of 1 Mi processes and a report of

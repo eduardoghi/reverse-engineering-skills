@@ -20,6 +20,13 @@ returned, and words after call bytes that are part of another instruction, since
 nothing tells where the instructions before them start. They repeat less than the
 real chain, so read the counts, not a single sample. Names come from the export table, so a nested or private
 function shows as the export before it plus an offset.
+
+The exit status is 0 with a report, 1 without one, when perf failed or when the
+image of --module couldn't be read, and 2 for a wrong command line. The images
+of the maps that can't be read, because the file is gone or isn't a PE image,
+are left out with a line on stderr that counts them and names one, an .exe
+before any other. There is no report when none of the images can be read, or
+when no sample of 32-bit code is in the time asked for.
 """
 import argparse
 import bisect
@@ -84,6 +91,13 @@ class Image:
         return "%s+%x" % (self.exports[i][1], addr - self.exports[i][0])
 
 
+def printable(text):
+    """text with what isn't printable escaped, for a message."""
+    short = {"\t": "\\t", "\n": "\\n", "\r": "\\r"}
+    return "".join(c if c.isprintable() else short.get(c) or ("\\u%04x" if ord(c) < 0x10000 else "\\U%08x") % ord(c)
+                   for c in text)
+
+
 def call_length(rest):
     """Length of call r/m32 (FF /2) from its ModRM byte on, or None when the ModRM isn't /2."""
     modrm = rest[0]
@@ -98,12 +112,15 @@ def call_length(rest):
     return 2 + sib + disp
 
 
-def load_images(maps_lines):
+def load_images(maps_lines, unread=None):
     """The code of each image, at the base of its lines. A program can also map a file as data, so of a
     file with many lines only the ones whose first code section is in executable memory are images. That
     is all memory in a program that isn't marked as compatible with NX. There, the line of the data holds
-    the whole file, and the one of an image stops where its memory differs from the file."""
-    bases, executable, images = {}, [], []
+    the whole file, and the one of an image stops where its memory differs from the file.
+
+    A file that can't be read as a PE image is left out. A line on stderr counts them, and their paths go
+    to the unread list when one is given."""
+    bases, executable, images, missing = {}, [], [], []
     for line in maps_lines:
         parts = line.split(None, 5)
         # A saved copy can have other lines, such as a comment.
@@ -112,17 +129,29 @@ def load_images(maps_lines):
         lo, hi = (int(address, 16) for address in parts[0].split("-"))
         if "x" in parts[1]:
             executable.append((lo, hi))
-        if len(parts) == 6 and int(parts[2], 16) == 0 and parts[5].strip().lower().endswith(PE_SUFFIXES):
+        # The maps mark a file that was deleted or replaced since it was mapped. Only an image below 4 GB
+        # can hold 32-bit code.
+        if (len(parts) == 6 and int(parts[2], 16) == 0 and lo <= 0xFFFFFFFF
+                and parts[5].strip().removesuffix(" (deleted)").lower().endswith(PE_SUFFIXES)):
             bases.setdefault(parts[5].strip(), {})[lo] = hi - lo
     for path, places in bases.items():
         try:
             mapped = [Image(path, base) for base in places]
         except (OSError, pefile.PEFormatError):
+            missing.append(path)
             continue
         mapped = [img for img in mapped if img.code and any(lo <= img.code[0][0] < hi for lo, hi in executable)
                   ] or mapped[:1]
         size = os.path.getsize(path)
         images += [img for img in mapped if places[img.base] < size] or mapped
+    if missing:
+        # The file of a program says more than the ones of its libraries.
+        named = next((path for path in missing if path.removesuffix(" (deleted)").lower().endswith(".exe")),
+                     missing[0])
+        print("pe-stacks: couldn't read %d of the %d images in the maps, so their frames are missing, among them %s"
+              % (len(missing), len(bases), printable(named)), file=sys.stderr)
+    if unread is not None:
+        unread += missing
     return sorted(((lo, hi, img) for img in images for lo, hi in img.code), key=lambda place: place[:2])
 
 
@@ -197,13 +226,20 @@ def main():
     ap.add_argument("--all", action="store_true",
                     help="also list the functions found in every sample (the message loop and the event)")
     args = ap.parse_args()
-    if args.maps:
-        maps = open(args.maps).read().splitlines()
-    elif args.pid:
-        maps = open("/proc/%s/maps" % args.pid).read().splitlines()
-    else:
+    name = args.maps or (args.pid and "/proc/%s/maps" % args.pid)
+    if not name:
         ap.error("give the PID or --maps")
-    report(samples(args.perf_data), load_images(maps), args)
+    unread = []
+    # Only a line feed ends a line, since a path of the maps can hold any other character.
+    ranges = load_images(open(name, newline="").read().split("\n"), unread)
+    if not ranges:
+        sys.exit("pe-stacks: %s: no 32-bit PE image with code. Read the maps while the program is running. The stacks "
+                 "of a 64-bit program can't be read" % printable(name))
+    report(samples(args.perf_data), ranges, args, len(unread))
+    gone = {os.path.basename(path.removesuffix(" (deleted)")) for path in unread}
+    if args.module in gone and args.module not in {img.name for _, _, img in ranges}:
+        sys.exit("pe-stacks: no path starts at %s, the image of --module, since it couldn't be read"
+                 % printable(args.module))
 
 
 def area(frame):
@@ -214,7 +250,7 @@ def area(frame):
     return name if offset == "0" else name + "+..."
 
 
-def report(sample_list, ranges, args):
+def report(sample_list, ranges, args, unread=0):
     """Print the summary of (time, process, ip, stack) samples. Only the frame from the instruction pointer
     is known, and the words of the stack are candidates for return addresses."""
     starts = [r[0] for r in ranges]
@@ -223,9 +259,13 @@ def report(sample_list, ranges, args):
     paths = collections.Counter()
     per_second = collections.Counter()
     processes = set()
-    total = 0
+    total = wide = read = 0
     for t, process, ip, stack in sample_list:
-        if not args.t0 <= t < args.t1 or ip > 0xFFFFFFFF:
+        read += 1
+        if not args.t0 <= t < args.t1:
+            continue
+        if ip > 0xFFFFFFFF:
+            wide += 1
             continue
         frames, running = frames_of(ranges, starts, ip, stack)
         if running:
@@ -242,10 +282,17 @@ def report(sample_list, ranges, args):
             frames = frames[mine[0]:] if mine else []
         paths[tuple(frames[:args.depth])] += 1
 
+    if read and not total:
+        sys.exit("pe-stacks: %s: none of the %d samples is of 32-bit code in the time asked for"
+                 % (printable(args.perf_data), read))
     print("%d samples of 32-bit code" % total)
+    if wide:
+        print("%d samples of 64-bit code left out" % wide)
     if len(processes) > 1:  # perf also records the children that a process starts
         print("samples of %d processes, and the names come from the maps of one, so frames of the others can be wrong"
               % len(processes))
+    if unread:
+        print("%d images couldn't be read, so their frames are missing" % unread)
     print("\nsamples per second:", " ".join("%d:%d" % kv for kv in sorted(per_second.items())))
     print("\nnames are the export at or before each address, and name+... is code past its start, which can")
     print("be another function without an export")

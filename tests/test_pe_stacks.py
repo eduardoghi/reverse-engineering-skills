@@ -194,25 +194,48 @@ if sys.platform.startswith("linux"):
                 output.write(text)
             return path
 
-        def run_tool(self, perf):
+        def run_tool(self, perf, data="perf.data", *options):
             os.chmod(self.write("perf", "#!/bin/sh\n" + perf), 0o755)
             env = dict(os.environ, PATH=self.tmp.name + os.pathsep + os.environ["PATH"])
-            return subprocess.run([sys.executable, TOOL, "--maps", self.maps, "perf.data"], capture_output=True,
+            return subprocess.run([sys.executable, TOOL, "--maps", self.maps, data, *options], capture_output=True,
                                   text=True, env=env, timeout=60)
 
-        def dump(self, cpu, ip, ustack=True, process=1):
+        def recorded(self, ips, *options):
+            """Run the tool on one sample at each address, from a perf.data file and, for a pe-stacks that
+            asks perf to read it, from what perf script -D prints for the same samples."""
+            stack = struct.pack("<I", self.at["after_call_eax"])
+            records = b""
+            # An address alone is a sample at second 5.
+            ips = [ip if isinstance(ip, tuple) else (ip, 5) for ip in ips]
+            for ip, second in ips:
+                # IP, TID, TIME, PERIOD, the ABI of no registers, then the copy of the stack and how much of it was used.
+                body = struct.pack("<QIIQQQQ", ip, 1, 1, second * 10**9, 1, 0, len(stack)) + stack
+                body += struct.pack("<Q", len(stack))
+                records += struct.pack("<IHH", 9, 2, 8 + len(body)) + body
+            event = bytearray(128 + 16)  # the attributes and where the identifiers are, which are none
+            struct.pack_into("<Q", event, 24, 1 | 2 | 4 | 256 | 4096 | 8192)
+            header = b"PERFILE2" + struct.pack("<QQQQQQQQ", 104, len(event), 104, len(event), 104 + len(event),
+                                               len(records), 0, 0) + bytes(32)
+            data = os.path.join(self.tmp.name, "perf.data")
+            with open(data, "wb") as output:
+                output.write(header + event + records)
+            perf = "".join(self.dump("", "%#x" % ip, process=1, name=str(i), second=second)
+                           for i, (ip, second) in enumerate(ips))
+            return self.run_tool(perf, data, *options)
+
+        def dump(self, cpu, ip, ustack=True, process=1, name="", second=5):
             """One sample with a copy of the stack, as perf script -D prints it, with the CPU first when cpu is
             given, as perf record -a and --sample-cpu do."""
             stack = struct.pack("<I", self.at["after_call_eax"])
             event = bytes(16) + struct.pack("<Q", len(stack)) + stack
             raw = "".join(".  %04x:  %s  ....\n" % (start, " ".join("%02x" % b for b in event[start:start + 16]))
                           for start in range(0, len(event), 16))
-            text = ("\n. ... raw event: size %d bytes\n%s\n%s5000000000 0x10 [0x40]: PERF_RECORD_SAMPLE(IP, 0x2):"
+            text = ("\n. ... raw event: size %d bytes\n%s\n%s%d 0x10 [0x40]: PERF_RECORD_SAMPLE(IP, 0x2):"
                     " %d/1: %s period: 1 addr: 0\n... ustack: size %d, offset 0x18\n"
-                    % (len(event), raw, cpu, process, ip, len(stack)))
+                    % (len(event), raw, cpu, second * 10**9, process, ip, len(stack)))
             if not ustack:
                 text = text[:text.index("... ustack")]
-            return "cat '%s'\n" % self.write("dump-%d-%d" % (process, ustack), text)
+            return "cat '%s'\n" % self.write("dump-%d-%d-%s" % (process, ustack, name), text)
 
         def test_no_sample_is_an_error_and_not_an_empty_report(self):
             hot = "%#x" % self.at["hot_leaf"]
@@ -274,6 +297,88 @@ if sys.platform.startswith("linux"):
                 dll.write(bytes(4))
             done = self.run_tool(self.dump("", "%#x" % (self.at["hot_leaf"] + 1)))
             self.assertIn("ip hot.dll!hot_leaf+1  <  hot.dll!middle+2\n", done.stdout, done.stderr)
+
+        def missing_images(self, *names):
+            """Add to the maps images that aren't there, below hot.dll. Returns their paths."""
+            paths = [os.path.join(self.tmp.name, name) for name in names]
+            with open(self.maps, "a") as maps:
+                for i, path in enumerate(paths):
+                    maps.write("%x-%x r--p 00000000 08:01 1 %s\n" % (0x200000 + i * 0x10000, 0x201000 + i * 0x10000, path))
+            return paths
+
+        def test_images_that_cannot_be_read_are_counted_in_one_line(self):
+            self.write("broken.EXE", "MZ and nothing else")
+            program = self.missing_images("gone.dll", "broken.EXE (deleted)", "old.dll (deleted)")[1]
+            # A file of another kind that was deleted, and an image above 4 GB, have no 32-bit code to name.
+            self.missing_images("font.ttf (deleted)")
+            with open(self.maps, "a") as maps:
+                maps.write("100000000-100001000 r--p 00000000 08:01 1 %s\n" % os.path.join(self.tmp.name, "wide.dll"))
+            done = self.recorded([self.at["hot_leaf"] + 1])
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertEqual(done.stderr, "pe-stacks: couldn't read 3 of the 4 images in the maps, so their frames are "
+                             "missing, among them %s\n" % program)
+            self.assertIn("1 samples of 32-bit code\n3 images couldn't be read, so their frames are missing\n", done.stdout)
+            self.assertIn("ip hot.dll!hot_leaf+1  <  hot.dll!middle+2\n", done.stdout)
+
+        def test_the_path_of_a_missing_image_is_escaped(self):
+            first = self.missing_images("go\x1bne\x0c.dll")[0]
+            done = self.recorded([self.at["hot_leaf"] + 1])
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertIn("couldn't read 1 of the 2 images in the maps, so their frames are missing, among them %s\n"
+                          % first.replace("\x1b", "\\u001b").replace("\x0c", "\\u000c"), done.stderr)
+
+        def test_without_a_missing_program_the_first_missing_image_is_named(self):
+            first = self.missing_images("gone.dll", "old.dll")[0]
+            done = self.recorded([self.at["hot_leaf"] + 1])
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertIn("missing, among them %s\n" % first, done.stderr)
+
+        def test_an_image_of_module_with_a_copy_that_was_read_is_no_failure(self):
+            os.mkdir(os.path.join(self.tmp.name, "other"))
+            self.missing_images(os.path.join("other", "hot.dll"))
+            done = self.recorded([self.at["hot_leaf"] + 1], "--module", "hot.dll")
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertIn("ip hot.dll!hot_leaf+1", done.stdout)
+
+        def test_the_image_of_module_that_cannot_be_read_is_a_failure(self):
+            self.missing_images("gone.dll", "old.dll (deleted)")
+            for module in ("gone.dll", "old.dll"):
+                with self.subTest(module):
+                    done = self.recorded([self.at["hot_leaf"] + 1], "--module", module)
+                    self.assertEqual(done.returncode, 1, done.stderr)
+                    self.assertIn("running code, from the instruction pointer:", done.stdout)
+                    self.assertIn("pe-stacks: no path starts at %s, the image of --module, since it couldn't be read\n" % module,
+                                  done.stderr)
+            # An image that was read, or one that the maps don't have, is no failure.
+            for module in ("hot.dll", "other.dll"):
+                with self.subTest(module):
+                    done = self.recorded([self.at["hot_leaf"] + 1], "--module", module)
+                    self.assertEqual(done.returncode, 0, done.stderr)
+
+        def test_maps_with_no_image_that_can_be_read_give_no_report(self):
+            for name, maps in (("empty", ""), ("no image", "10000000-10003000 r-xp 00000000 00:00 0\n"),
+                               ("gone", "10000000-10003000 r-xp 00000000 08:01 1 %s.gone.dll\n" % self.dll)):
+                with self.subTest(name):
+                    self.maps = self.write("maps", maps)
+                    done = self.recorded([self.at["hot_leaf"] + 1])
+                    self.assertEqual((done.returncode, done.stdout), (1, ""), done.stderr)
+                    self.assertIn("maps: no 32-bit PE image with code. Read the maps while the program is running.",
+                                  done.stderr)
+
+        def test_a_window_without_samples_of_32_bit_code_gives_no_report(self):
+            for name, ips, options in (("time", [self.at["hot_leaf"]], ["--from", "100"]), ("64-bit", [1 << 40], [])):
+                with self.subTest(name):
+                    done = self.recorded(ips, *options)
+                    self.assertEqual((done.returncode, done.stdout), (1, ""), done.stderr)
+                    self.assertIn("none of the 1 samples is of 32-bit code in the time asked for", done.stderr)
+
+        def test_samples_of_64_bit_code_left_out_are_said(self):
+            done = self.recorded([self.at["hot_leaf"] + 1, 1 << 40])
+            self.assertEqual((done.returncode, done.stderr), (0, ""))
+            self.assertIn("1 samples of 32-bit code\n1 samples of 64-bit code left out\n", done.stdout)
+            # Only the ones of the time asked for are counted.
+            done = self.recorded([self.at["hot_leaf"] + 1, 1 << 40, (1 << 40, 200)], "--to", "100")
+            self.assertIn("1 samples of 32-bit code\n1 samples of 64-bit code left out\n", done.stdout, done.stderr)
 
         def test_samples_of_more_than_one_process_are_said(self):
             hot = "%#x" % self.at["hot_leaf"]

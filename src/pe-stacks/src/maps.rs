@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::TOOL;
 use crate::common::{complain, escape_os};
@@ -14,7 +14,14 @@ const MAX_IMAGES: usize = 4096;
 /// The longest path that Linux opens.
 const MAX_PATH: usize = 4096;
 const MAX_EXPORTS: usize = 1 << 22;
-const MAX_WARNINGS: usize = 20;
+/// What the maps add to the path of a file that was deleted or replaced since it was mapped.
+const DELETED: &[u8] = b" (deleted)";
+
+/// The file name of an image, as the maps had it before the file was deleted.
+pub fn name_of(path: &Path) -> &OsStr {
+    let name = path.file_name().unwrap_or_default().as_bytes();
+    OsStr::from_bytes(name.strip_suffix(DELETED).unwrap_or(name))
+}
 
 /// Where a line maps the start of a file.
 #[derive(Debug, PartialEq)]
@@ -31,7 +38,8 @@ fn image_line(line: &[u8]) -> Option<(Place, &[u8])> {
     let (range, offset) = (fields.next()?, fields.nth(1)?);
     let (base, end) = range.split_once('-')?;
     let path = path.trim_ascii_end();
-    let suffix = path.get(path.len().checked_sub(4)?..)?;
+    let name = path.strip_suffix(DELETED).unwrap_or(path);
+    let suffix = name.get(name.len().checked_sub(4)?..)?;
     let starts_a_pe = SUFFIXES.iter().any(|s| suffix.eq_ignore_ascii_case(s))
         && u64::from_str_radix(offset, 16) == Ok(0);
     let base = u32::from_str_radix(base, 16).ok()?;
@@ -56,8 +64,9 @@ fn code_line(line: &[u8]) -> Option<(u64, u64)> {
 /// with code are images. In a program that isn't marked as compatible with NX, code can run in the data too. There, the line of
 /// the data holds the whole file, and the one of an image stops where its memory differs from the file.
 ///
-/// A file that can't be read as a PE image is named on stderr and left out. Returns the images and how many files were left out.
-pub fn load(maps: &[u8]) -> Result<(Vec<Image>, usize), String> {
+/// A file that can't be read as a PE image is left out, and a line on stderr counts them and names one, an .exe before any
+/// other. Returns the images and the files left out.
+pub fn load(maps: &[u8]) -> Result<(Vec<Image>, Vec<PathBuf>), String> {
     let lines = || maps.split(|&b| b == b'\n');
     let mut code: Vec<(u64, u64)> = lines().filter_map(code_line).collect();
     code.sort_unstable();
@@ -86,7 +95,8 @@ pub fn load(maps: &[u8]) -> Result<(Vec<Image>, usize), String> {
     }
 
     let mut images = Vec::new();
-    let (mut exports, mut left_out) = (0, 0);
+    let (mut exports, mut left_out) = (0, Vec::new());
+    let count = files.len();
     for (path, places) in files {
         let path = Path::new(OsStr::from_bytes(path));
         let name = escape_os(path.file_name().unwrap_or_default());
@@ -101,12 +111,8 @@ pub fn load(maps: &[u8]) -> Result<(Vec<Image>, usize), String> {
                     let part = length < image.file_size;
                     mapped.push((image, part));
                 }
-                Err(reason) => {
-                    left_out += 1;
-                    if left_out <= MAX_WARNINGS {
-                        let path = escape_os(path.as_os_str());
-                        complain(TOOL, &format!("{path}: {reason}, skipping it"));
-                    }
+                Err(_) => {
+                    left_out.push(path.to_path_buf());
                     break;
                 }
             }
@@ -122,8 +128,20 @@ pub fn load(maps: &[u8]) -> Result<(Vec<Image>, usize), String> {
         }
         images.extend(mapped.into_iter().map(|(image, _)| image));
     }
-    if left_out > MAX_WARNINGS {
-        complain(TOOL, &format!("{left_out} images skipped in all"));
+    // The file of a program says more than the ones of its libraries.
+    let program = |path: &&PathBuf| {
+        let name = name_of(path).as_bytes();
+        let suffix = name.len().checked_sub(4).and_then(|at| name.get(at..));
+        suffix.is_some_and(|suffix| suffix.eq_ignore_ascii_case(b".exe"))
+    };
+    if let Some(named) = left_out.iter().find(program).or(left_out.first()) {
+        let (missing, named) = (left_out.len(), escape_os(named.as_os_str()));
+        complain(
+            TOOL,
+            &format!(
+                "couldn't read {missing} of the {count} images in the maps, so their frames are missing, among them {named}"
+            ),
+        );
     }
     Ok((images, left_out))
 }
@@ -153,6 +171,13 @@ mod tests {
         ] {
             assert_eq!(image_line(line), None);
         }
+    }
+
+    #[test]
+    fn a_deleted_pe_is_still_an_image() {
+        let line = b"00400000-00401000 r--p 00000000 08:01 12 /a.dll (deleted)";
+        assert_eq!(image_line(line).unwrap().1, b"/a.dll (deleted)");
+        assert_eq!(image_line(b"7f00-7f01 r--p 0 0 0 /a.so (deleted)"), None);
     }
 
     #[test]
