@@ -27,7 +27,9 @@ texts, prints with no text, and the exit code is 1 after everything is printed.
 It is also 1 when a text has fewer entries than its reference count, since some
 are then missing or point at another text, and when the bytes between the
 entries and the table look like entries that a damaged count left out. That is
-when no entry uses some text or the file says that it has more entries.
+when they aren't all zero and no entry uses some text or the file says that it
+has more entries. In version 1, which has neither count, bytes enough for one
+entry do.
 
 What else doesn't add up in a file that can be read is reported on stderr and
 doesn't change the exit code. That is a number of entries that doesn't match

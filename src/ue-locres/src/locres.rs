@@ -5,6 +5,8 @@ const MAGIC: [u8; 16] = [
     0x0e, 0x14, 0x74, 0x75, 0x67, 0x4a, 0x03, 0xfc, 0x4a, 0x15, 0x90, 0x9d, 0xc3, 0x37, 0x7f, 0x1b,
 ];
 const LATEST: u8 = 3;
+/// Bytes of an entry with no key in version 1.
+const SMALLEST: usize = 12;
 
 /// Little endian reads that stop at the end of the data.
 struct Reader<'a> {
@@ -187,8 +189,8 @@ pub struct Locres<'a> {
     table: Vec<u32>,
     /// The reference count of each. Version 1 has none.
     references: Vec<i32>,
-    /// Whether there are bytes between the entries and the text table.
-    gap: bool,
+    /// The bytes between the entries and the text table.
+    gap: &'a [u8],
     /// Whether the file says that it has more entries than the ones that were read.
     declares_more: bool,
     /// What doesn't add up in the file and doesn't keep it from being read.
@@ -237,7 +239,7 @@ impl<'a> Locres<'a> {
         }
         let mut table = Vec::new();
         let mut references = Vec::new();
-        let mut gap = false;
+        let mut gap: &[u8] = &[];
         if let Some(at) = table_at {
             let end = r.pos;
             // Unreal writes the text table right after the entries.
@@ -246,9 +248,9 @@ impl<'a> Locres<'a> {
                     "string table offset {at} overlaps the entries, which end at {end}"
                 ));
             }
-            gap = at > end;
-            if gap {
-                let size = at.saturating_sub(end);
+            gap = data.get(end..at).unwrap_or_default();
+            if !gap.is_empty() {
+                let size = gap.len();
                 warnings.push(format!(
                     "{size} bytes between the entries and the text table are ignored"
                 ));
@@ -335,7 +337,10 @@ impl<'a> Locres<'a> {
             };
             *kind = kind.saturating_add(1);
         }
-        found.left_out = self.gap && (found.fewer > 0 || found.unused > 0 || self.declares_more);
+        // In version 1 these bytes are the only sign of entries that share their texts with others.
+        let uncounted = self.references.is_empty() && self.gap.len() >= SMALLEST;
+        found.left_out = self.gap.iter().any(|&b| b != 0)
+            && (found.fewer > 0 || found.unused > 0 || self.declares_more || uncounted);
         found
     }
 }

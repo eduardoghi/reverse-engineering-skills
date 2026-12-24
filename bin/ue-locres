@@ -17,8 +17,9 @@ An entry whose text isn't in the file, because its index is past the table,
 prints with no text, and the exit code is 1 after everything is printed. It is
 also 1 when a text has fewer entries than its reference count, since some are
 then missing or point at another text, and when the bytes between the entries
-and the table look like entries that a damaged count left out. That is when no
-entry uses some text or the file says that it has more entries.
+and the table look like entries that a damaged count left out. That is when they
+aren't all zero and no entry uses some text or the file says that it has more
+entries. In version 1, which has neither count, bytes enough for one entry do.
 
 What else doesn't add up in a file that can be read is reported on stderr and
 doesn't change the exit code. That is a number of entries that doesn't match
@@ -45,6 +46,7 @@ import sys
 MAGIC = struct.pack("<4I", 0x7574140E, 0xFC034A67, 0x9D90154A, 0x1B7F37C3)
 NAMED = 20  # entries past the text table that get a line of their own
 NAMED_KEY = 256  # characters of their key in it
+SMALLEST = 12  # bytes of an entry with no key in version 1
 LATEST = 3
 
 
@@ -125,15 +127,14 @@ def read_locres(data):
         warnings.append(f"the file declares {declared} entries and has {len(entries)}")
     if version >= 1:
         # Unreal writes the text table after the entries, so one that starts earlier overlaps them.
-        table, references = [], []
-        gap = False
+        table, references, gap = [], [], b""
         end = r.pos
         if offset != -1:
             if offset < end:
                 raise Truncated(f"string table offset {offset} overlaps the entries, which end at {end}")
-            gap = offset > end
+            gap = data[end:offset]
             if gap:
-                warnings.append(f"{offset - end} bytes between the entries and the text table are ignored")
+                warnings.append(f"{len(gap)} bytes between the entries and the text table are ignored")
             r.pos = offset
             for _ in range(r.count()):
                 table.append(r.fstring())
@@ -155,7 +156,8 @@ def read_locres(data):
 
 def compare(texts, references, indexes, gap, declares_more):
     """What the entries, by the indexes of their texts, and the text table don't have of each other, and whether that
-    means that entries or their texts are missing. Version 1 has no reference counts."""
+    means that entries or their texts are missing. Version 1 has no reference counts, so there the bytes before the table
+    are the only sign of entries that share their texts with others."""
     uses = collections.Counter(indexes)
     fewer = more = unused = 0
     for i in range(texts):
@@ -166,7 +168,8 @@ def compare(texts, references, indexes, gap, declares_more):
             unused += 1
         elif uses[i] > expected:
             more += 1
-    if gap and (fewer or unused or declares_more):
+    uncounted = not references and len(gap) >= SMALLEST
+    if any(gap) and (fewer or unused or declares_more or uncounted):
         return ["those bytes before the text table look like entries that a damaged count left out"], True
     lines = []
     if fewer:
