@@ -94,7 +94,6 @@ EXPORTS = [
             "Cases": [{"CaseIndexValueTerm": {"Token": "EX_ByteConst", "Value": 0}, "NextOffset": 20,
                        "CaseTerm": string("creak")}],
             "DefaultTerm": string("none")}}),
-        at(40, {"Token": "EX_FutureToken", "Payload": 1}),
         at(45, {"Token": "EX_Return", "Expression": var("Sound")}),
         at(50, {"Token": "EX_EndOfScript"}),
     ]},
@@ -143,8 +142,29 @@ class KismetTraceTest(unittest.TestCase):
                      "  [0] Sound = switch(State) {0: 'creak', default: 'none'}"):
             self.assertIn(line, out)
 
-    def test_unknown_token_is_shown_not_dropped(self):
-        self.assertIn("  [40] <EX_FutureToken ['Payload']>", self.ok("list", self.path, "PickSound"))
+    def incomplete(self, *args):
+        """The output of a command that prints what there is and exits with 1, and its messages."""
+        code, out, err = run(*args)
+        self.assertEqual(code, 1, err)
+        self.assertNotIn("Traceback", err)
+        return out, err
+
+    def test_unknown_token_is_shown_not_dropped_and_is_a_failure(self):
+        exports = copy.deepcopy(EXPORTS)
+        exports[3]["ScriptBytecode"].insert(1, at(40, {"Token": "EX_FutureToken", "Payload": 1}))
+        uber = next(s for s in exports[0]["ScriptBytecode"] if s["StatementIndex"] == 70)
+        uber["Expression"] = {"Token": "EX_OtherToken", "Value": 2}
+        path = self.write("future.json", exports)
+        out, err = self.incomplete("list", path, "PickSound")
+        self.assertIn("  [40] <EX_FutureToken ['Payload']>\n  [45] return Sound\n", out)
+        self.assertIn(": 1 expressions aren't understood and show as <EX_...>", err)
+        self.assertIn("of the kinds EX_FutureToken\n", err)
+        self.assertIn(": 2 expressions aren't understood", self.incomplete("list", path)[1])
+        out, err = self.incomplete("follow", path, "OnClose")
+        self.assertIn("   [70] bClosed = <EX_OtherToken ['Value']>\n   [75] end\n", out)
+        self.assertIn("of the kinds EX_OtherToken\n", err)
+        # events renders no statement, so nothing of its list is missing.
+        self.assertEqual(run("events", path), (0, "       0 OnOpen\n      55 OnClose\n", ""))
 
     def test_follow_branches_flow_stack_and_latent_resume(self):
         out = self.ok("follow", self.path, "OnOpen")
@@ -214,27 +234,28 @@ class KismetTraceTest(unittest.TestCase):
         empty = {"Type": "Function", "Name": "Empty\x1b", "FunctionFlags": "FUNC_Public | FUNC_BlueprintEvent"}
         path = self.write("cut.json", [uber, *others, empty])
         for command in ("list", "events", "follow"):
-            code, out, err = run(command, path, *["OnOpen"] * (command == "follow"))
-            self.assertEqual(code, 0, err)
+            _, err = self.incomplete(command, path, *["OnOpen"] * (command == "follow"))
             self.assertIn("CUE4Parse didn't read 2 of 5 functions to the end", err)
             self.assertIn("the others can be wrong too (check EGAME)", err)
             self.assertIn(f": {UBER}, Empty\\x1b\n", err)
-        listed = self.ok("list", path)
+        listed = self.incomplete("list", path)[0]
         self.assertEqual(listed.count(cut), 2)
         self.assertIn(f"  [25] PrintString(self, 'locked')\n  {cut}\n", listed)
         self.assertIn(f"=== Empty\\x1b\n  {cut}\n", listed)
-        self.assertIn(f"   [25] PrintString(self, 'locked')\n   {cut}\n", self.ok("follow", path, "OnOpen"))
+        self.assertIn(f"   [25] PrintString(self, 'locked')\n   {cut}\n", self.incomplete("follow", path, "OnOpen")[0])
+        # A function read whole still comes with the status of the others, which can mean that it is wrong.
+        self.assertIn("[0] Sound = ", self.incomplete("list", path, "PickSound")[0])
 
     def test_events_says_when_a_stub_may_be_missing(self):
         # A stub that wasn't read has no offset to list, so the list itself has to say it is partial.
         note = "(CUE4Parse didn't read every function, so events can be missing from this list)\n"
         stubs = copy.deepcopy(EXPORTS)
         next(f for f in stubs if f["Name"] == "OnClose").pop("ScriptBytecode")
-        code, out, err = run("events", self.write("stub.json", stubs))
-        self.assertEqual((code, out), (0, "       0 OnOpen\n" + note), err)
+        out, _ = self.incomplete("events", self.write("stub.json", stubs))
+        self.assertEqual(out, "       0 OnOpen\n" + note)
         uber = copy.deepcopy(EXPORTS)
         del uber[0]["ScriptBytecode"][4:]
-        self.assertNotIn(note, self.ok("events", self.write("uber.json", uber)))
+        self.assertNotIn(note, self.incomplete("events", self.write("uber.json", uber))[0])
 
     def test_only_the_first_functions_that_were_not_read_are_named(self):
         path = self.write("many.json", EXPORTS + [{"Type": "Function", "Name": f"F{i}"} for i in range(8)])
@@ -274,6 +295,7 @@ class KismetTraceTest(unittest.TestCase):
                                              "StructExpression": {"Token": "EX_LocalVariable",
                                                                   "Variable": field("Where")}}}),
             at(20, {"Token": "EX_Return", "Expression": {"Token": "EX_Nothing"}}),
+            at(22, {"Token": "EX_EndOfScript"}),
         ]}]
         out = self.ok("list", self.write("fieldpath.json", exports))
         self.assertIn("  [0] bOpen = bReady\n", out)
@@ -295,6 +317,7 @@ class KismetTraceTest(unittest.TestCase):
             at(0, call("OpenLevel", level)),
             at(10, call("Show", *({"Token": "EX_TextConst", "Value": v} for v in texts))),
             at(20, call("Spawn", {"Token": "EX_TransformConst", "Value": transform})),
+            at(30, {"Token": "EX_EndOfScript"}),
         ]}]
         out = self.ok("list", self.write("consts.json", exports))
         self.assertIn("  [0] OpenLevel('/Game/Maps/Cave.Cave')\n", out)
@@ -329,6 +352,7 @@ class KismetTraceTest(unittest.TestCase):
                 at(65, {"Token": "EX_Jump", "CodeOffset": 40}),
                 at(80, call("PrintString", string("cleanup"))),
                 at(95, {"Token": "EX_PopExecutionFlow"}),
+                at(96, {"Token": "EX_EndOfScript"}),
             ]},
             stub("OnHit", 15),
         ]
@@ -362,6 +386,7 @@ class KismetTraceTest(unittest.TestCase):
             at(55, {"Token": "EX_Jump", "CodeOffset": 60}),
             at(60, call("Log", string("B"))),
             at(65, {"Token": "EX_Return", "Expression": {"Token": "EX_Nothing"}}),
+            at(67, {"Token": "EX_EndOfScript"}),
         ]}, stub("OnHit", 0)]
         out = self.ok("follow", self.write("resume.json", exports), "OnHit")
         self.assertIn("  -- branch from 20\n     (continues as already shown at 40)\n"
@@ -391,6 +416,7 @@ class KismetTraceTest(unittest.TestCase):
                 at(60, call("Log", string("B"))),
                 at(65, {"Token": "EX_Return", "Expression": {"Token": "EX_Nothing"}}),
                 at(70, {"Token": "EX_Return", "Expression": {"Token": "EX_Nothing"}}),
+                at(72, {"Token": "EX_EndOfScript"}),
             ]}, stub("OnHit", 0)]
 
         for second_branch in (False, True):
@@ -404,12 +430,76 @@ class KismetTraceTest(unittest.TestCase):
                     condition = "if not (bThird) " if conditional else ""
                     self.assertIn(f"{condition}pop -> 60, from this path's flow stack", other)
 
+    def test_follow_that_stops_at_the_limit_is_a_failure(self):
+        # A chain longer than the limit, and one that ends on the last statement allowed.
+        def chain(length):
+            code = [at(i, call("Log", string("x"))) for i in range(length - 1)]
+            code.append(at(length - 1, {"Token": "EX_Return", "Expression": {"Token": "EX_Nothing"}}))
+            return [{"Type": "Function", "Name": UBER, "ScriptBytecode": code + [at(length, {"Token": "EX_EndOfScript"})]},
+                    stub("OnHit", 0)]
+
+        self.assertNotIn("stopped", self.ok("follow", self.write("fits.json", chain(20000)), "OnHit"))
+        out, err = self.incomplete("follow", self.write("long.json", chain(20001)), "OnHit", "0")
+        self.assertEqual(out.count("(stopped after 20000 statements, so paths are missing)\n"), 2)
+        self.assertIn("so paths are missing from 2 of the events, the first OnHit\n", err)
+        self.assertEqual(err.count("\n"), 1)
+        # The limit is reached right where a path ends, with a branch still to follow.
+        branch = chain(20000)
+        branch[0]["ScriptBytecode"][0] = at(0, {"Token": "EX_JumpIfNot", "CodeOffset": 20000,
+                                                "BooleanExpression": {"Token": "EX_True"}})
+        self.assertIn("(stopped after 20000", self.incomplete("follow", self.write("branch.json", branch), "OnHit")[0])
+
+    def test_a_native_function_asked_for_is_said(self):
+        native = {"Type": "Function", "Name": "Native", "FunctionFlags": "FUNC_Native | FUNC_Public"}
+        path = self.write("native.json", EXPORTS + [native])
+        code, out, err = run("list", path, "Native")
+        self.assertEqual((code, out), (0, ""), err)
+        self.assertIn("1 of the functions asked for are native and have no bytecode in the export, the first Native\n", err)
+        self.assertEqual(run("list", path)[2], "")
+
+    def test_a_function_that_calls_another_is_not_taken_for_an_event(self):
+        other = {"Type": "Function", "Name": "Helper", "ScriptBytecode": [
+            at(0, call("PrintString", string("x"))), at(9, {"Token": "EX_EndOfScript"})]}
+        self.ok("events", self.write("helper.json", EXPORTS + [other]))
+        # A function that wasn't read to the end is said once, as such.
+        odd = stub("OnKick", 55)
+        odd["ScriptBytecode"].insert(0, at(1, call("PrintString", string("kick"))))
+        odd["ScriptBytecode"].pop()
+        _, err = self.incomplete("events", self.write("cut-odd.json", EXPORTS + [odd]))
+        self.assertNotIn("without the form of an event stub", err)
+
+    def test_events_that_cannot_all_be_told_are_a_failure(self):
+        other = {"Type": "Function", "Name": "ExecuteUbergraph_BP_Window", "ScriptBytecode": [
+            at(0, {"Token": "EX_EndOfScript"})]}
+        _, err = self.incomplete("events", self.write("two.json", EXPORTS + [other]))
+        self.assertIn(f"the export has 2 ExecuteUbergraph functions and only {UBER} is followed", err)
+        # A function that does more than a stub does before it calls the ubergraph.
+        odd = stub("OnKick", 55)
+        odd["ScriptBytecode"].insert(0, at(1, call("PrintString", string("kick"))))
+        out, err = self.incomplete("events", self.write("odd.json", EXPORTS + [odd]))
+        self.assertEqual(out, "       0 OnOpen\n      55 OnClose\n")
+        self.assertIn("1 functions call ExecuteUbergraph_BP_Door without the form of an event stub, so they aren't "
+                      "listed as events, the first OnKick\n", err)
+
+    def test_a_resume_that_cannot_be_followed_is_said(self):
+        for target, shown in ((71, "71"), ([1], "[1]"), (-1, None)):
+            with self.subTest(target=target):
+                exports = copy.deepcopy(EXPORTS)
+                delay = next(s for s in exports[0]["ScriptBytecode"] if s["StatementIndex"] == 45)
+                delay["Parameters"][2] = latent(target)
+                out = self.ok("follow", self.write("resume-bad.json", exports), "OnOpen")
+                if shown:
+                    self.assertIn(f"   [45] resumes later at {shown}, which is not a statement offset, not followed\n", out)
+                else:  # -1 is a latent action with nothing to run afterwards
+                    self.assertNotIn("resumes later", out)
+                self.assertNotIn("-- resumes later", out)
+
     def test_ubergraph_without_bytecode(self):
         # CUE4Parse leaves out the bytecode of a function it fails to read.
         exports = [{"Type": "Function", "Name": UBER}] + EXPORTS[1:]
         path = self.write("nouber.json", exports)
-        self.assertIn("ExecuteUbergraph_BP_Door(0)", self.ok("list", path, "OnOpen"))
-        self.assertEqual(self.ok("events", path), "       0 OnOpen\n      55 OnClose\n")
+        self.assertIn("ExecuteUbergraph_BP_Door(0)", self.incomplete("list", path, "OnOpen")[0])
+        self.assertEqual(self.incomplete("events", path)[0], "       0 OnOpen\n      55 OnClose\n")
         code, _, err = run("follow", path, "OnOpen")
         self.assertEqual(code, 1)
         self.assertIn(f"{UBER} has no bytecode in the export", err)

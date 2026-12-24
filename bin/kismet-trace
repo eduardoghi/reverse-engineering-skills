@@ -13,6 +13,13 @@ function. Each event is a small stub that calls it with the offset where its
 code starts, and the code inside is held together by jumps and an execution
 flow stack. `follow` starts at that offset, follows the jumps, emulates the
 stack and prints each branch on its own.
+
+The exit status is 0 when what was asked for was read whole, and 1 when it
+wasn't, after printing what there is. That is a function that CUE4Parse didn't
+read to the end, anywhere in the export, a statement shown as <EX_...> because
+its kind isn't understood, an export whose events can't all be told and a
+follow that stops at 20000 statements. It is also 1 when nothing can be read,
+and 2 for a wrong command line.
 """
 import argparse
 import json
@@ -21,6 +28,8 @@ import re
 import sys
 
 MAX_STEPS = 20000
+# The expressions that were rendered only by the names of their fields, by id().
+UNKNOWN = {}
 
 
 def safe(text):
@@ -207,6 +216,7 @@ def r(e):
     if t == "SwitchValue":
         cases = ", ".join(f"{r(c['CaseIndexValueTerm'])}: {r(c['CaseTerm'])}" for c in e["Cases"])
         return f"switch({r(e['IndexTerm'])}) {{{cases}, default: {r(e['DefaultTerm'])}}}"
+    UNKNOWN[id(e)] = e["Token"]
     return f"<{e['Token']} {sorted(k for k in e if k not in ('Token', 'StatementIndex'))}>"
 
 
@@ -238,9 +248,11 @@ class Script:
         if not any(f.get("ScriptBytecode") for f in self.funcs):
             sys.exit(f"kismet-trace: {path}: no function has ScriptBytecode (export with ReadScriptData set and the "
                      "right EGAME)")
+        self.incomplete = False  # something asked for can be missing or wrong
         self.cut = [f for f in self.funcs if cut_short(f)]
         cut = [f["Name"] for f in self.cut]
         if cut:
+            self.incomplete = True
             more = f" and {len(cut) - 5} more" if len(cut) > 5 else ""
             print(f"kismet-trace: {path}: CUE4Parse didn't read {len(cut)} of {len(self.funcs)} functions to the end, so "
                   f"the others can be wrong too (check EGAME): {safe(', '.join(cut[:5]))}{more}", file=sys.stderr)
@@ -250,12 +262,33 @@ class Script:
             entry = None if f is self.uber else stub_entry(f.get("ScriptBytecode") or [])
             if entry is not None:
                 self.entries[f["Name"]] = entry
+        self.check_events(path)
         if self.uber:
             # CUE4Parse leaves the bytecode out of a function it fails to read.
             code = [s for s in self.uber.get("ScriptBytecode") or [] if is_offset(s.get("StatementIndex"))]
             self.at = {s["StatementIndex"]: s for s in code}
             order = [s["StatementIndex"] for s in code]
             self.next = dict(zip(order, order[1:]))
+
+    def check_events(self, path):
+        """Say when the events listed can be wrong or incomplete, which a single ubergraph called only
+        by stubs rules out."""
+        if not self.uber:
+            return
+        uber = self.uber["Name"]
+        ubers = sum(f["Name"].startswith("ExecuteUbergraph") for f in self.funcs)
+        if ubers > 1:
+            self.incomplete = True
+            print(f"kismet-trace: {path}: the export has {ubers} ExecuteUbergraph functions and only {safe(uber)} is "
+                  "followed, so events of the others can be wrong", file=sys.stderr)
+        unread = [f["Name"] for f in self.funcs
+                  if f is not self.uber and f["Name"] not in self.entries and not cut_short(f)
+                  and any(s.get("Token", "").removeprefix("EX_") in CALLS and short(s.get("Function")) == uber
+                          for s in f.get("ScriptBytecode") or [])]
+        if unread:
+            self.incomplete = True
+            print(f"kismet-trace: {path}: {len(unread)} functions call {safe(uber)} without the form of an event "
+                  f"stub, so they aren't listed as events, the first {safe(unread[0])}", file=sys.stderr)
 
     def event_offset(self, name):
         if name.isdigit():
@@ -355,6 +388,11 @@ def cmd_list(script, args):
     starts = {}
     for name, off in script.entries.items():
         starts.setdefault(off, []).append(name)
+    native = [f["Name"] for f in script.funcs
+              if f["Name"] in wanted and not f.get("ScriptBytecode") and not cut_short(f)]
+    if native:
+        print(f"kismet-trace: {args.file}: {len(native)} of the functions asked for are native and have no bytecode "
+              f"in the export, the first {safe(native[0])}", file=sys.stderr)
     for f in script.funcs:
         if wanted and f["Name"] not in wanted or not f.get("ScriptBytecode") and not cut_short(f):
             continue
@@ -382,6 +420,7 @@ def cmd_follow(script, args):
     if not script.uber:
         sys.exit("kismet-trace: the file has no ExecuteUbergraph function")
     uber_name = script.uber["Name"]
+    stopped = []  # the events with paths left when the limit was reached
     if not script.at:
         sys.exit(f"kismet-trace: {safe(uber_name)} has no bytecode in the export")
     for arg in args.events:
@@ -404,6 +443,7 @@ def cmd_follow(script, args):
             lines = [f"{pad}-- {why or 'path'} from {safe(repr(pc))}"]
             news = resumes = 0
             rejoined = False
+            limited = False  # the path had more to run when the limit was reached
             while pc is not None and steps < MAX_STEPS:
                 steps += 1
                 # Jump targets come from the file and can be any JSON value.
@@ -474,9 +514,15 @@ def cmd_follow(script, args):
                 if shown(text, args.hide):
                     say(safe(text))
                 resume = latent_resume(s, uber_name)
-                if resume is not None and resume in script.at:
-                    queue.append((resume, 0, depth + 1, "resumes later", new))
+                # -1 is a latent action with nothing to run afterwards.
+                if resume is not None and resume != -1:
+                    if is_offset(resume) and resume in script.at:
+                        queue.append((resume, 0, depth + 1, "resumes later", new))
+                    else:
+                        say(f"resumes later at {safe(repr(resume))}, which is not a statement offset, not followed")
                 pc = script.next.get(pc)
+            else:
+                limited = pc is not None
             if pc is None and news:
                 lines.append(f"{pad}   {CUT}")
             # A path found in code already shown is printed when it runs something new or resumes
@@ -484,8 +530,14 @@ def cmd_follow(script, args):
             if always or news or resumes:
                 print("\n".join(lines))
             if steps >= MAX_STEPS:
-                print(f"kismet-trace: stopped after {MAX_STEPS} statements", file=sys.stderr)
+                if limited or queue:
+                    print(f"(stopped after {MAX_STEPS} statements, so paths are missing)")
+                    stopped.append(str(name))
                 break
+    if stopped:
+        script.incomplete = True
+        print(f"kismet-trace: {args.file}: follow stopped after {MAX_STEPS} statements, so paths are missing from "
+              f"{len(stopped)} of the events, the first {safe(stopped[0])}", file=sys.stderr)
 
 
 def main():
@@ -524,11 +576,18 @@ def main():
 
     args = ap.parse_args()
     try:
-        args.func(Script(args.file), args)
+        script = Script(args.file)
+        args.func(script, args)
     except RecursionError:
         sys.exit(f"kismet-trace: {args.file}: nested too deep to read")
     except (AttributeError, KeyError, TypeError) as err:
         sys.exit(f"kismet-trace: {args.file}: not in the form CUE4Parse writes ({type(err).__name__}: {err})")
+    if UNKNOWN:
+        script.incomplete = True
+        tokens = sorted(set(map(str, UNKNOWN.values())))
+        print(f"kismet-trace: {args.file}: {len(UNKNOWN)} expressions aren't understood and show as <EX_...> with only "
+              f"the names of their fields, of the kinds {safe(', '.join(tokens[:5]))}", file=sys.stderr)
+    return 1 if script.incomplete else 0
 
 
 def reader_stopped(error):

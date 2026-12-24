@@ -76,7 +76,8 @@ and game files. New skills get added as they're needed.
   written in Rust, so build it once as described under Setup.
 - `bin/kismet-trace`: reads Unreal Engine blueprint bytecode from a CUE4Parse JSON export. Prints the
   functions as pseudocode with the start of each event marked (`list`), lists the events (`events`)
-  and follows one event through the jumps of the ubergraph, branch by branch (`follow`).
+  and follows one event through the jumps of the ubergraph, branch by branch (`follow`). It exits with
+  status 1 when something asked for couldn't be read.
 - `bin/ue-locres`: prints the strings of an Unreal Engine `.locres` file, any format version, and
   filters them by key or text.
 - `bin/ue-save`: reads Unreal Engine save files (GVAS), also inside Unreal's compressed chunk format
