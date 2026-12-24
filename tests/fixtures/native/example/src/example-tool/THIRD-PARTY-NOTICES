@@ -1,8 +1,8 @@
 Third-party notices of example-tool
 
 The Linux and Windows executables of example-tool include what is below. src/native/notices.py
-writes this file. The notices of the Rust standard library and of the C runtime linked into
-the executables are not in it.
+writes this file. In a release, bin/native/release.json names it and the files with the notices
+of the Rust standard library and of the C runtime linked into the executables.
 
 ------------------------------------------------------------------------
 

@@ -83,8 +83,8 @@ def render(tool, packages):
     noun, verb = ("executables", "include") if len(systems) > 1 else ("executable", "includes")
     out = [f"Third-party notices of {tool.name}\n\n"
            f"The {' and '.join(systems)} {noun} of {tool.name} {verb} what is below. src/native/notices.py\n"
-           "writes this file. The notices of the Rust standard library and of the C runtime linked into\n"
-           f"the {noun} are not in it.\n"]
+           "writes this file. In a release, bin/native/release.json names it and the files with the notices\n"
+           f"of the Rust standard library and of the C runtime linked into the {noun}.\n"]
     seen = {}
     for title, texts in sections(tool, packages):
         out.append(f"{RULE}{title}\n")
