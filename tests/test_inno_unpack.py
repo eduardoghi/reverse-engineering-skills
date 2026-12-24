@@ -1659,9 +1659,9 @@ class Completeness(ToolCase):
 
     def test_half_of_a_pair_isnt_the_character_shown_in_its_place(self):
         files = [FileSpec("{app}\\" + name, name.encode("utf-8", "surrogatepass")) for name in ("a\ud800", "b\ufffd")]
-        for pattern, written in (("*\ufffd", ["b\ufffd"]), ("*\\a?", ["a\ufffd"])):
-            with self.subTest(pattern):
-                out = os.path.join(self.folder.name, pattern[-1])
+        for name, pattern, written in (("character", "*\ufffd", ["b\ufffd"]), ("half", "*\\a?", ["a\ufffd"])):
+            with self.subTest(name):
+                out = os.path.join(self.folder.name, name)
                 code, _, err = self.run_tool("extract", self.write(build(files=files)), out, "--only", pattern)
                 self.assertEqual(code, 0, err)
                 self.assertEqual(os.listdir(os.path.join(out, "app")), written)
