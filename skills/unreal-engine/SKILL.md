@@ -151,8 +151,9 @@ switch (cmd)
 
    `kismet-trace` exits with status 1, after printing what it could, when the export has such a
    function, even if the one you asked about was read whole. It does the same when a statement shows
-   as `<EX_...>` because its kind isn't understood, when the events of the export can't all be told and
-   when `follow` stops at 20000 statements. The message on stderr says which.
+   as `<EX_...>` because its kind isn't understood, when a name shows as `<unresolved>` because
+   CUE4Parse didn't find what it refers to (mount every pak of the game), when the events of the export
+   can't all be told and when `follow` stops at 20000 statements. The message on stderr says which.
 
 5. **Connect events to actors in the JSON.** Events bound to a placed actor are named
    `BndEvt__<Actor>_K2Node_..._<Delegate>`, with the actor name from when the event was created. If

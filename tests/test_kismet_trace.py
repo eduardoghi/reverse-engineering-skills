@@ -166,6 +166,27 @@ class KismetTraceTest(unittest.TestCase):
         # events renders no statement, so nothing of its list is missing.
         self.assertEqual(run("events", path), (0, "       0 OnOpen\n      55 OnClose\n", ""))
 
+    def test_a_reference_that_was_not_resolved_is_a_failure(self):
+        # CUE4Parse writes null for a function or a property that it doesn't find in the packages mounted.
+        exports = copy.deepcopy(EXPORTS)
+        door = {"Token": "EX_LocalVariable", "Variable": "Door"}
+        lost = [at(40, {**call("Lost", string("x")), "Function": None}),
+                at(41, {"Token": "EX_Let", "Variable": {"Token": "EX_LocalVariable", "Variable": None},
+                        "Expression": {"Token": "EX_ObjectConst", "Value": None}}),
+                at(42, {"Token": "EX_Let", "Variable": door,
+                        "Expression": {"Token": "EX_DynamicCast", "InterfaceClass": None, "Target": door}}),
+                at(43, {"Token": "EX_Let", "Variable": {"Token": "EX_StructMemberContext", "Property": None,
+                                                        "StructExpression": door},
+                        "Expression": {"Token": "EX_PropertyConst", "Property": None}}),
+                at(44, {"Token": "EX_LetValueOnPersistentFrame", "DestinationProperty": None,
+                        "AssignmentExpression": {"Token": "EX_StructConst", "Struct": None, "Properties": []}})]
+        exports[3]["ScriptBytecode"][1:1] = lost
+        path = self.write("lost.json", exports)
+        out, err = self.incomplete("list", path, "PickSound")
+        self.assertIn("  [40] <unresolved>('x')\n  [41] <unresolved> = <unresolved>\n  [42] Door = cast<<unresolved>>(Door)\n"
+                      "  [43] Door.<unresolved> = <unresolved>\n  [44] <unresolved> = <unresolved>{}\n", out)
+        self.assertIn(": 8 expressions refer to something that CUE4Parse didn't find, shown as <unresolved>", err)
+
     def test_follow_branches_flow_stack_and_latent_resume(self):
         out = self.ok("follow", self.path, "OnOpen")
         self.assertEqual(out, "\n".join([

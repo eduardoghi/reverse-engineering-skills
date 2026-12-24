@@ -15,11 +15,15 @@ flow stack. `follow` starts at that offset, follows the jumps, emulates the
 stack and prints each branch on its own.
 
 The exit status is 0 when what was asked for was read whole, and 1 when it
-wasn't, after printing what there is. That is a function that CUE4Parse didn't
-read to the end, anywhere in the export, a statement shown as <EX_...> because
-its kind isn't understood, an export whose events can't all be told and a
-follow that stops at 20000 statements. It is also 1 when nothing can be read,
-and 2 for a wrong command line.
+wasn't, after printing what there is. These give status 1:
+
+- a function that CUE4Parse didn't read to the end, anywhere in the export
+- a statement shown as <EX_...>, because its kind isn't understood
+- a name shown as <unresolved>, because CUE4Parse didn't find what it refers to
+- an export whose events can't all be told
+- a follow that stops at 20000 statements
+
+It is also 1 when nothing can be read, and 2 for a wrong command line.
 """
 import argparse
 import json
@@ -30,6 +34,8 @@ import sys
 MAX_STEPS = 20000
 # The expressions that were rendered only by the names of their fields, by id().
 UNKNOWN = {}
+# The ones that name a variable, a function, an object or a type that CUE4Parse didn't find, by id().
+UNRESOLVED = set()
 
 
 def safe(text):
@@ -59,6 +65,14 @@ def short(obj):
     m = re.fullmatch(r"\w+'(.*)'", name)
     name = m.group(1) if m else name
     return name.rsplit(":", 1)[-1].replace("Default__", "")
+
+
+def named(e, key):
+    """What an expression refers to. CUE4Parse writes null for a reference that it can't resolve."""
+    if e[key] is None:
+        UNRESOLVED.add(id(e))
+        return "<unresolved>"
+    return short(e[key])
 
 
 def args_of(e):
@@ -119,19 +133,19 @@ def r(e):
         return short(e)
     t = e["Token"].removeprefix("EX_")
     if t in VARIABLES:
-        return short(e["Variable"])
+        return named(e, "Variable")
     if t in ("Context", "ClassContext"):
         return f"{r(e['ObjectExpression'])}.{r(e['ContextExpression'])}"
     if t == "Context_FailSilent":
         return f"{r(e['ObjectExpression'])}?.{r(e['ContextExpression'])}"
     if t in CALLS:
-        return f"{short(e['Function'])}({args_of(e)})"
+        return f"{named(e, 'Function')}({args_of(e)})"
     if t == "CallMulticastDelegate":
         return f"{r(e['Delegate'])}.Broadcast({args_of(e)})"
     if t in LETS:
         return f"{r(e.get('Variable', e.get('Property')))} = {r(e['Expression'])}"
     if t == "LetValueOnPersistentFrame":
-        return f"{short(e['DestinationProperty'])} = {r(e['AssignmentExpression'])}"
+        return f"{named(e, 'DestinationProperty')} = {r(e['AssignmentExpression'])}"
     if t == "Jump":
         return f"goto {e['CodeOffset']}"
     if t == "JumpIfNot":
@@ -165,7 +179,7 @@ def r(e):
     if t in ("NoObject", "NoInterface"):
         return "None"
     if t == "ObjectConst":
-        return short(e["Value"])
+        return named(e, "Value")
     if t in ("SoftObjectConst", "FieldPathConst"):
         # The path is an expression, a string constant in the files seen.
         v = e["Value"]
@@ -175,15 +189,15 @@ def r(e):
     if t in ("VectorConst", "Vector3fConst", "RotationConst", "TransformConst"):
         return value_text(e.get("Value"))
     if t == "PropertyConst":
-        return short(e["Property"])
+        return named(e, "Property")
     if t == "BitFieldConst":
         return str(e["ConstValue"])
     if t == "StructMemberContext":
-        return f"{r(e['StructExpression'])}.{short(e['Property'])}"
+        return f"{r(e['StructExpression'])}.{named(e, 'Property')}"
     if t == "Cast":
         return f"cast({r(e['Target'])})"
     if t in CASTS:
-        return f"cast<{short(e.get('InterfaceClass'))}>({r(e['Target'])})"
+        return f"cast<{named(e, 'InterfaceClass')}>({r(e['Target'])})"
     if t == "InterfaceContext":
         return r(e["InterfaceValue"])
     if t == "BindDelegate":
@@ -212,7 +226,7 @@ def r(e):
     if t == "ArrayGetByRef":
         return f"{r(e['ArrayVariable'])}[{r(e['ArrayIndex'])}]"
     if t == "StructConst":
-        return f"{short(e['Struct'])}{{{', '.join(r(x) for x in e['Properties'])}}}"
+        return f"{named(e, 'Struct')}{{{', '.join(r(x) for x in e['Properties'])}}}"
     if t == "SwitchValue":
         cases = ", ".join(f"{r(c['CaseIndexValueTerm'])}: {r(c['CaseTerm'])}" for c in e["Cases"])
         return f"switch({r(e['IndexTerm'])}) {{{cases}, default: {r(e['DefaultTerm'])}}}"
@@ -582,6 +596,10 @@ def main():
         sys.exit(f"kismet-trace: {args.file}: nested too deep to read")
     except (AttributeError, KeyError, TypeError) as err:
         sys.exit(f"kismet-trace: {args.file}: not in the form CUE4Parse writes ({type(err).__name__}: {err})")
+    if UNRESOLVED:
+        script.incomplete = True
+        print(f"kismet-trace: {args.file}: {len(UNRESOLVED)} expressions refer to something that CUE4Parse didn't find, "
+              "shown as <unresolved> (check EGAME, and that every pak of the game is mounted)", file=sys.stderr)
     if UNKNOWN:
         script.incomplete = True
         tokens = sorted(set(map(str, UNKNOWN.values())))
