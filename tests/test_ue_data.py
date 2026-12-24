@@ -196,9 +196,26 @@ class LocresTest(Files):
         head = LOCRES_MAGIC + b"\x02"
         data = head + struct.pack("<q", len(head) + 8 + len(body)) + body + struct.pack("<I", 0)
         code, out, err = run("ue-locres", self.write("astray.locres", data))
-        self.assertEqual((code, out.count("\n")), (0, 25), err)
+        self.assertEqual((code, out.count("\n")), (1, 25), err)
         self.assertEqual(err.count("points past the text table"), 20)
         self.assertIn("25 entries point past the text table, and only the first 20 are named", err)
+
+    def index_of_greeting(self, data, index):
+        entry = fstring("greeting") + struct.pack("<I", 0x9ABC)
+        self.assertEqual(data.count(entry + struct.pack("<i", 2)), 1)
+        return data.replace(entry + struct.pack("<i", 2), entry + struct.pack("<i", index))
+
+    def test_an_entry_without_its_text_is_an_error_after_the_others(self):
+        for version in (1, 2, 3):
+            for index in (3, -1):
+                path = self.write("astray.locres", self.index_of_greeting(locres(version), index))
+                for texts, kept in (((), self.EXPECTED.replace("Olá", "")), (("old",), "\tdoor_title\tOld Door\n"),
+                                    # Its text could have this one.
+                                    (("olá",), "")):
+                    with self.subTest(version=version, index=index, texts=texts):
+                        code, out, err = run("ue-locres", path, *texts)
+                        self.assertEqual((code, out), (1, kept))
+                        self.assertIn("ue-locres: greeting points past the text table\n", err)
 
     def test_truncated(self):
         code, _, err = run("ue-locres", self.write("t.locres", locres(0)[:-5]))
@@ -213,7 +230,6 @@ class LocresTest(Files):
                 code, _, err = run("ue-locres", self.write("off.locres", bad))
                 self.assertEqual(code, 1)
                 self.assertIn(f"string table offset {offset} is outside the file", err)
-
 
     def test_text_table_overlapping_the_entries(self):
         good = locres(3)

@@ -86,7 +86,8 @@ fn a_warning_comes_after_the_lines_before_it() {
     let out = std::fs::File::create(&both).unwrap();
     let err = out.try_clone().unwrap();
     let mut command = command(&[&path]);
-    assert!(command.stdout(out).stderr(err).status().unwrap().success());
+    let status = command.stdout(out).stderr(err).status().unwrap();
+    assert_eq!(status.code(), Some(1));
     let shown = std::fs::read_to_string(&both).unwrap();
     let warnings: Vec<bool> = shown
         .lines()
@@ -98,7 +99,7 @@ fn a_warning_comes_after_the_lines_before_it() {
 #[test]
 fn a_long_key_is_cut_in_its_warning() {
     let (code, stdout, stderr) = run(&[write("key", &long_key(257))]);
-    assert_eq!(code, Some(0));
+    assert_eq!(code, Some(1));
     assert_eq!(stdout, format!("\t{}\t\n", "\\x01".repeat(257)));
     let key = "\\x01".repeat(256);
     assert_eq!(

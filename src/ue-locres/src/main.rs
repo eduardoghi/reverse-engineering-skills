@@ -177,8 +177,8 @@ fn print(
     Ok(astray)
 }
 
-/// Prints the entries of the file, and reports what doesn't add up in it.
-fn print_file(file: &OsStr, texts: &[String], report: impl Fn(&str)) -> Result<(), Failure> {
+/// Prints the entries of the file, reports what doesn't add up in it, and returns whether every entry has its text.
+fn print_file(file: &OsStr, texts: &[String], report: impl Fn(&str)) -> Result<bool, Failure> {
     let data = common::read_file(file, MAX_INPUT).map_err(|error| error.to_string())?;
     let locres =
         Locres::parse(&data).map_err(|error| format!("not a readable locres ({error})"))?;
@@ -195,14 +195,15 @@ fn print_file(file: &OsStr, texts: &[String], report: impl Fn(&str)) -> Result<(
             "{astray} entries point past the text table, and only the first {NAMED} are named"
         ));
     }
-    Ok(())
+    Ok(astray == 0)
 }
 
 fn run(file: &OsStr, texts: &[String]) -> ExitCode {
     let name = common::escape_os(file);
     let report = |message: &str| common::complain(TOOL, &format!("{name}: {message}"));
     match print_file(file, texts, report) {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(true) => ExitCode::SUCCESS,
+        Ok(false) => ExitCode::FAILURE,
         Err(Failure::File(message)) => {
             report(&message);
             ExitCode::FAILURE

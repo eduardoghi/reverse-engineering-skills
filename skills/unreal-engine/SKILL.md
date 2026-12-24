@@ -114,7 +114,9 @@ switch (cmd)
    ```
 
    It fails on a file with no magic number that has bytes left over, which is what a file of another kind
-   looks like, and reports bytes after the end of the others.
+   looks like, and reports bytes after the end of the others. When the text of an entry isn't in the file, it
+   names the entry on stderr and exits with 1 after printing the rest, so with a status of 0 an empty result
+   means that no entry matches.
 
    CUE4Parse's own culture lookup can fail on a game's custom localization folders, which is why the
    file is read directly. The key can carry the internal code of what it labels (a mission title key

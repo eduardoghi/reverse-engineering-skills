@@ -11,11 +11,23 @@ Reads the legacy format, which has no magic number, and the versions that
 start with a magic number and a version byte: 1 keeps the texts in a table
 at the end of the file, 2 and 3 also store a hash before each namespace and
 key, the number of entries and a reference count for each text. The table has
-to start after the entries and every text has to end with its terminator. A
-number of entries that doesn't match the entries, which Unreal only uses to
-reserve memory, and an index past the table are reported and don't stop it.
-Bytes after the end are reported too, and make a file with no magic number
-unreadable, since nothing else says that it is a .locres.
+to start after the entries and every text has to end with its terminator.
+
+An entry whose text isn't in the file, because its index is past the table,
+prints with no text, and the exit code is 1 after everything is printed.
+
+What else doesn't add up in a file that can be read is reported on stderr and
+doesn't change the exit code. That is a number of entries that doesn't match
+the entries, which Unreal only uses to reserve memory, and bytes after the
+end. In a file with no magic number those make it unreadable, since nothing
+else says that it is a .locres.
+
+Exit codes:
+  0    every entry was printed with its text, or every one that has TEXT
+  1    the file can't be read or isn't a .locres, or the text of an entry
+       isn't in it
+  2    the command line is wrong
+  141  the reader of the output stopped early
 """
 import argparse
 import os
@@ -158,6 +170,7 @@ def main():
     if astray > NAMED:
         print(f"ue-locres: {args.file}: {astray} entries point past the text table, and only the first {NAMED} are named",
               file=sys.stderr)
+    return 1 if astray else 0
 
 
 def reader_stopped(error):

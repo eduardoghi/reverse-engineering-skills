@@ -22,16 +22,20 @@ Prints namespace, key and text separated by tabs, one entry per line. Tabs,
 line breaks, backslashes and unprintable characters are escaped.
 
 Reads the legacy format, which has no magic number, and the versions 1 to 3.
-What doesn't add up in a file that can still be read is reported on stderr and
+An entry whose text isn't in the file, because its index is past the table of
+texts, prints with no text, and the exit code is 1 after everything is printed.
+
+What else doesn't add up in a file that can be read is reported on stderr and
 doesn't change the exit code. That is a number of entries that doesn't match
-the entries, an index past the text table, whose entry prints with no text, and
-bytes that nothing describes, before the text table or at the end. Bytes at the
-end of a file with no magic number make it unreadable.
+the entries, which Unreal only uses to reserve memory, and bytes that nothing
+describes, before the table or at the end. Bytes at the end of a file with no
+magic number make it unreadable.
 
 Exit codes:
-  0    the file was read to the end and its entries were printed
-  1    the file can't be read, isn't a .locres or passes a limit, or the output
-       can't be written
+  0    every entry was printed with its text, or every one that has a text
+       asked for
+  1    the file can't be read, isn't a .locres or passes a limit, the text of
+       an entry isn't in it, or the output can't be written
   2    the command line is wrong
   141  the reader of the output stopped early
 
