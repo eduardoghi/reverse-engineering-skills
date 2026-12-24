@@ -47,6 +47,13 @@ pub struct Compared {
     pub unread: Vec<Range<u64>>,
 }
 
+impl Compared {
+    /// Whether all the code was compared.
+    fn whole(&self) -> bool {
+        !self.more && self.unread.is_empty()
+    }
+}
+
 /// The slots of the imports, which the loader fills, so they don't count when they sit in a code section.
 pub(crate) fn slots(imports: &[Import], x64: bool) -> Vec<Range<u64>> {
     let word = if x64 { 8 } else { 4 };
@@ -264,7 +271,8 @@ fn shown(bytes: &[u8]) -> String {
     }
 }
 
-/// Text of `pe-emu diff`. `only` keeps the functions whose name or address has the text.
+/// Text of `pe-emu diff`, and whether all the code was compared. `only` keeps the functions whose name or address has
+/// the text.
 pub(crate) fn report(
     live: &Live,
     image: &Image,
@@ -272,7 +280,7 @@ pub(crate) fn report(
     only: Option<&str>,
     limit: usize,
     time: Duration,
-) -> Result<String> {
+) -> Result<(String, bool)> {
     let range = image.base..image.base + image.memory.len() as u64;
     let bits = if image.x64 { 64 } else { 32 };
     let part = |r: &Range<u64>| {
@@ -282,7 +290,7 @@ pub(crate) fn report(
     let code: Vec<_> = image.code.iter().map(part).collect();
     let skip = slots(&image.imports, image.x64);
     let found = compare(live, &range, bits, &code, &skip, MAX_CHANGES, time)?;
-    Ok(listed(&found, &range, names, only, limit))
+    Ok((listed(&found, &range, names, only, limit), found.whole()))
 }
 
 fn listed(
@@ -467,7 +475,9 @@ mod tests {
         let text = |found: &Compared| listed(found, &IMAGE, &BTreeMap::new(), None, 100);
         let all = "1 byte of code differs in 1 function\n  0x401000\n    0x401000  01 -> 02\n";
         assert_eq!(text(&found), all);
+        assert!(found.whole());
         found.more = true;
+        assert!(!found.whole());
         let more = "  and more, only the first 65536 changes were compared\n";
         assert_eq!(text(&found), format!("{all}{more}"));
     }
