@@ -81,6 +81,9 @@ value, whether it was read from the file or inferred.
    - Exit status 3 means that the listing was written and something is missing from it, such as the
      files of every function or the name, line or end of some of them. stderr says what and how many.
      Don't read a missing value in such a listing as a fact about the program.
+   - `funcs` and `names` also exit with 3 when the table header counts another number of functions
+     than the moduledata, which is where the runtime of Go 1.5 and later takes them from. Such a
+     listing may leave functions of the program out. `info` shows it as a warning.
 
 3. **Name the functions in Ghidra.** Ghidra's own Go analyzer handles Go 1.18 to 1.26 well, with
    types and calling conventions. It fails on Go 1.27, aborts on some 1.16 binaries and doesn't

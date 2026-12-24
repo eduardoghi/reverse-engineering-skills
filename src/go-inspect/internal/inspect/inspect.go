@@ -67,9 +67,12 @@ type Result struct {
 	// and it couldn't be read, as opposed to a file that has none. BuildError and TableError say why.
 	BuildDamaged bool
 	TableDamaged bool
-	Warnings     []string
-	scanned      map[[2]uint64][]byte // bytes of the file ranges already read for a scan
-	unscanned    bool                 // a region was left out of a scan
+	// Unlisted says that the table header counts another number of functions than the moduledata,
+	// which is where the runtime of Go 1.5 and later takes them from.
+	Unlisted  string
+	Warnings  []string
+	scanned   map[[2]uint64][]byte // bytes of the file ranges already read for a scan
+	unscanned bool                 // a region was left out of a scan
 }
 
 // Analyze reads the container and the Go metadata. It fails only when the file is not a readable
@@ -322,6 +325,7 @@ func (res *Result) plausibleEntries() bool {
 func (res *Result) findModule() {
 	t, p, f := res.Table, res.Pclntab, res.File
 	if t.Version < pclntab.Go116 {
+		res.checkOldModule()
 		return
 	}
 	ps := uint64(f.PtrSize)
@@ -349,6 +353,7 @@ func (res *Result) findModule() {
 			return false
 		}
 		res.Module = &Module{VA: va, Source: source, Text: text, Etext: etext, MinPC: minpc}
+		res.checkCount(w(17))
 		for k, name := range []string{"cutab", "filetab", "pctab"} {
 			if w(4+3*uint64(k)) != p.VA+hw(first+1+uint64(k)) {
 				res.warnf("moduledata.%s %#x differs from the pclntab header", name, w(4+3*uint64(k)))
@@ -356,8 +361,43 @@ func (res *Result) findModule() {
 		}
 		return true
 	}
+	res.searchModule(24*ps, check)
+}
+
+// checkOldModule compares the function count with the moduledata of Go 1.5 to 1.15, which starts
+// with the slices pclntable and ftab. Go 1.2 to 1.4 have none, and their runtime takes the count
+// from the table header.
+func (res *Result) checkOldModule() {
+	p, f := res.Pclntab, res.File
+	ps := uint64(f.PtrSize)
+	res.searchModule(6*ps, func(words []byte, _ uint64, _ string) bool {
+		w := func(i uint64) uint64 { return f.Uintptr(words[i*ps:]) }
+		// The function table follows the eight bytes of the header and the count.
+		if w(0) != p.VA || w(3) != p.VA+8+ps {
+			return false
+		}
+		res.checkCount(w(4))
+		return true
+	})
+}
+
+// checkCount takes the length of moduledata.ftab, which has an entry more than the functions, for
+// the end of the last one.
+func (res *Result) checkCount(entries uint64) {
+	if n := res.Table.NFunc; entries != n+1 {
+		res.Unlisted = fmt.Sprintf("the pclntab header counts %d functions and moduledata.ftab, which the runtime takes them from, %d",
+			n, max(entries, 1)-1)
+		res.warnf("%s", res.Unlisted)
+	}
+}
+
+// searchModule gives check the first size bytes of each place where the moduledata may be, until
+// check accepts one.
+func (res *Result) searchModule(size uint64, check func(words []byte, va uint64, source string) bool) {
+	p, f := res.Pclntab, res.File
+	ps := uint64(f.PtrSize)
 	at := func(va uint64, source string) bool {
-		words, err := f.ReadVA(va, 24*ps)
+		words, err := f.ReadVA(va, size)
 		return err == nil && check(words, va, source)
 	}
 	if s, ok := f.Symbols["runtime.firstmoduledata"]; ok && at(s.VA, "symbol runtime.firstmoduledata") {
@@ -389,7 +429,7 @@ func (res *Result) findModule() {
 				break
 			}
 			pos += i
-			if uint64(pos)%ps == 0 && uint64(len(data)-pos) >= 24*ps &&
+			if uint64(pos)%ps == 0 && uint64(len(data)-pos) >= size &&
 				check(data[pos:], r.VA+uint64(pos), "pointer to the pclntab in "+r.Name) {
 				return
 			}

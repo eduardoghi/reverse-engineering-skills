@@ -105,7 +105,8 @@ and game files. New skills get added as they're needed.
   addresses, bounds, package, file and line (`funcs`, also as JSON), and names for
   `ghidra_scripts/ApplyNames.java` at the addresses Ghidra uses (`names`), which it refuses to write
   when they rest on an inferred text start unless told to. It exits with 3 when a part of the metadata
-  can't be read, after writing the rest. Reads, records, scans and output are
+  can't be read or the function table counts another number of functions than the program, after
+  writing what it read. Reads, records, scans and output are
   metered against budgets proportional to the size of the file, including what the standard library
   parsers read, as the `golang-reverse` skill details. It is written in Go, so build
   it once as described under Setup. `bin/go-inspect` runs that executable and never builds or

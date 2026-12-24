@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -539,6 +540,59 @@ func TestFuncsWithAnUnknownTextStart(t *testing.T) {
 	os.WriteFile(path, b, 0o644)
 	code, out, stderr := cli("funcs", path)
 	if code != exitFile || !strings.Contains(stderr, "incomplete: the text start is unknown") || !strings.Contains(out, "main.main") {
+		t.Errorf("exit %d, stderr %q", code, stderr)
+	}
+}
+
+// The runtime of Go 1.5 and later takes the functions from moduledata.ftab, so a program runs with
+// another count in the table header. The moduledata of Go 1.5 to 1.15 has another layout.
+func TestFunctionCountsThatDisagree(t *testing.T) {
+	for _, name := range []string{"go1.8.7-windows-386-strip.exe", "go1.12.17-linux-arm64-sym",
+		"go1.16.15-darwin-amd64-strip", "go1.18.10-windows-arm64-strip.exe", linux386,
+		"go1.26.11-linux-amd64-cgo-strip", "go1.27.4-darwin-arm64-strip"} {
+		var count uint64
+		path := patched(t, name, func(b []byte, res *inspect.Result) {
+			count = res.Table.NFunc
+			// The count is the first word after the eight bytes of the header.
+			field := b[res.Pclntab.Offset+8:]
+			if res.Table.PtrSize == 4 {
+				res.Table.ByteOrder.PutUint32(field, 10)
+			} else {
+				res.Table.ByteOrder.PutUint64(field, 10)
+			}
+		})
+		want := fmt.Sprintf("incomplete: the pclntab header counts 10 functions and moduledata.ftab, which the runtime takes them from, %d\n", count)
+		for _, command := range []string{"funcs", "names"} {
+			code, out, stderr := cli(command, path)
+			if code != exitFile || strings.Count(out, "0x") == 0 || strings.Count(out, "\n") > 12 || strings.Count(stderr, want) != 1 ||
+				strings.Count(stderr, "moduledata.ftab") != 1 {
+				t.Errorf("%s %s: exit %d, %d lines, stderr %q", command, name, code, strings.Count(out, "\n"), stderr)
+			}
+		}
+		if code, out, _ := cli("info", path); code != exitOK || !strings.Contains(out, "warning      the pclntab header counts 10") {
+			t.Errorf("info %s: exit %d:\n%s", name, code, out)
+		}
+	}
+}
+
+// A stray pointer to the table of Go 1.5 to 1.15 is not its moduledata.
+func TestStrayPointerToTheTable(t *testing.T) {
+	path := patched(t, "go1.8.7-windows-386-strip.exe", func(b []byte, res *inspect.Result) {
+		want := binary.LittleEndian.AppendUint32(nil, uint32(res.Pclntab.VA))
+		for _, r := range res.File.Regions {
+			if !r.Write {
+				continue
+			}
+			data := b[r.Offset:][:r.FileSize]
+			at := bytes.Index(data, make([]byte, 24))
+			if at >= 0 && at < bytes.Index(data, want) {
+				copy(data[(at+3)&^3:], want)
+				return
+			}
+		}
+		t.Fatal("no free place before the moduledata")
+	})
+	if code, _, stderr := cli("funcs", path); code != exitOK || stderr != "" {
 		t.Errorf("exit %d, stderr %q", code, stderr)
 	}
 }

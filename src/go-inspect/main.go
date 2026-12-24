@@ -42,7 +42,8 @@ Exit status:
   2  usage error
   3  the file or its Go function table can't be read, or a part of what the command reports can't be
      read, after writing the rest: damaged build information for info, functions without names,
-     files, lines, ends or addresses for funcs, and functions left without a name for names
+     files, lines, ends or addresses for funcs, functions left without a name for names, and for
+     funcs and names a table that counts another number of functions than the program
   4  the output is withheld (inferred or overflowing addresses, or an output larger than its budget)
 `
 
@@ -160,7 +161,14 @@ func run(args []string, stdout, stderr io.Writer) int {
 	}
 	// names
 	for _, w := range res.Warnings {
-		fmt.Fprintf(stderr, "go-inspect: %s: warning: %s\n", safe(path), safe(w))
+		if w != res.Unlisted {
+			fmt.Fprintf(stderr, "go-inspect: %s: warning: %s\n", safe(path), safe(w))
+		}
+	}
+	code := exitOK
+	if res.Unlisted != "" {
+		fmt.Fprintf(stderr, "go-inspect: %s: incomplete: %s\n", safe(path), res.Unlisted)
+		code = exitFile
 	}
 	switch {
 	case !res.AddressesKnown():
@@ -192,9 +200,9 @@ func run(args []string, stdout, stderr io.Writer) int {
 	if skipped > 0 {
 		fmt.Fprintf(stderr, "go-inspect: %s: incomplete: %d of %d functions have no usable name and were left out\n",
 			safe(path), skipped, n+skipped)
-		return exitFile
+		code = exitFile
 	}
-	return exitOK
+	return code
 }
 
 // funcsStatus says what a listing that was written lacks or can't vouch for.
@@ -210,6 +218,10 @@ func funcsStatus(stderr io.Writer, path string, res *inspect.Result, total int, 
 	}
 	for _, w := range res.Table.Warnings {
 		fmt.Fprintf(stderr, "go-inspect: %s: incomplete: %s\n", path, safe(w))
+		code = exitFile
+	}
+	if res.Unlisted != "" {
+		fmt.Fprintf(stderr, "go-inspect: %s: incomplete: %s\n", path, res.Unlisted)
 		code = exitFile
 	}
 	if bad.n > 0 {
