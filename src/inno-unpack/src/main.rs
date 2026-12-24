@@ -85,8 +85,8 @@ A listing that an error cuts short ends in a line that starts with incomplete.
 Exit codes are 0 when everything came out, 1 when extract skipped a file, found one with a wrong hash or none that --only
 matches, 2 for a wrong command line, an installer, a file or a script that can't be read or a disassembly that isn't
 complete or wasn't understood in full, 130 when interrupted and 141 when the reader of the output stops. With 0, a line
-in stderr says what isn't in the output, such as data that no entry uses or files that Setup takes from outside, that
-extract changed a name, or that the installer was cut short.
+in stderr says what isn't in the output, such as data that no entry uses, files that Setup takes from outside or bytes
+added after the end of the installer, that extract changed a name, or that the installer was cut short.
 ";
 
 #[derive(Clone, Copy)]

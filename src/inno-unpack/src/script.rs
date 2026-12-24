@@ -63,7 +63,7 @@ pub struct Script<'a> {
     /// Where the bodies of the procedures start.
     code_start: usize,
     interfaces: Vec<Range<usize>>,
-    /// Operators and types that were shown by number.
+    /// Operators and types that aren't in the tables above.
     unknown: Cell<usize>,
 }
 
@@ -260,6 +260,9 @@ impl<'a> Script<'a> {
             b""
         };
         self.attributes(cursor)?;
+        if usize::from(base) >= TYPE_NAMES.len() {
+            self.unknown.update(|count| count + 1);
+        }
         Ok(Type { base, name, bits })
     }
 
@@ -615,7 +618,8 @@ pub fn disasm(setup: &Setup, wanted: Option<&str>, out: &mut Output) -> Result<b
         complain(
             TOOL,
             &format!(
-                "{unknown} operators or types aren't known and are shown by number, as op_ or type_"
+                "{unknown} operators or types aren't known, so the listing may be wrong. \
+                 The ones without a name are shown by number"
             ),
         );
     }
@@ -663,6 +667,22 @@ mod tests {
             assert_eq!(read.unwrap(), text);
         }
         assert_eq!(script.unknown.get(), 2);
+    }
+
+    #[test]
+    fn a_type_that_isnt_known_is_counted() {
+        // The last one has a name, so the listing doesn't show its number.
+        for (raw, unknown) in [
+            (&[29][..], 0),
+            (&[30], 1),
+            (&[127], 1),
+            (&[158, 1, 0, 0, 0, b'T'], 1),
+        ] {
+            let mut code = [SCRIPT_ID, &[0; 24], raw, &[0; 4]].concat();
+            code[8] = 1;
+            let script = Script::parse(&code, None).unwrap();
+            assert_eq!(script.unknown.get(), unknown);
+        }
     }
 
     #[test]
