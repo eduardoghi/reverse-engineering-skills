@@ -20,10 +20,11 @@ pub struct Table {
     pub pos: u64,
     size: usize,
     /// Size of the installer, without what comes after it, such as a signature.
-    total_size: u64,
+    pub total_size: u64,
     pub setup_offset: u64,
     /// Zero when the data is in setup-1.bin.
     pub data_offset: u64,
+    /// The program that runs the installation, which the compiler puts last.
     pub engine_offset: u64,
     pub engine_size: u32,
     pub engine_check: u32,

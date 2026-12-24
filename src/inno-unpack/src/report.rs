@@ -88,6 +88,7 @@ pub fn named(names: &[&str], number: u8, prefix: &str) -> String {
 pub fn info(setup: &Setup, out: &mut Output) -> Result<()> {
     let (header, contents) = (setup.header()?, &setup.contents);
     let sections = &contents.sections;
+    complain_after_end(setup)?;
     out.line(&format!("format\t{}", setup.release.version()))?;
     if setup.release.modified {
         out.line("build\tmodified, XXH32 checksums instead of CRC32")?;
@@ -191,7 +192,21 @@ pub fn complain_unused(setup: &Setup, what: &str) {
     }
 }
 
+pub fn complain_after_end(setup: &Setup) -> Result<()> {
+    if let Some((count, first)) = setup.after_end()? {
+        complain(
+            TOOL,
+            &format!(
+                "{count} bytes come after the end of the installer, from {first:#x} on. \
+                 They aren't part of it or of its signature, and they aren't shown"
+            ),
+        );
+    }
+    Ok(())
+}
+
 pub fn list(setup: &Setup, out: &mut Output) -> Result<()> {
+    complain_after_end(setup)?;
     complain_unused(setup, "listed");
     for entry in setup.contents.sections.files.entries(setup) {
         let entry = entry?;
