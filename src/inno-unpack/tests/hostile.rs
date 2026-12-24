@@ -43,10 +43,20 @@ fn table(setup: usize, data: usize) -> Vec<u8> {
     table
 }
 
+/// Puts a size for the whole installer in the table at this position.
+fn announce(mut data: Vec<u8>, at: usize, total: usize) -> Vec<u8> {
+    data[at + 16..at + 24].copy_from_slice(&(total as u64).to_le_bytes());
+    let check = crc32fast::hash(&data[at..at + 60]);
+    data[at + 60..at + 64].copy_from_slice(&check.to_le_bytes());
+    data
+}
+
 /// A file without PE headers.
 fn installer(data: &[u8]) -> Vec<u8> {
     let setup = setup();
-    [table(64, 64 + setup.len()), setup, data.to_vec()].concat()
+    let whole = [table(64, 64 + setup.len()), setup, data.to_vec()].concat();
+    let size = whole.len();
+    announce(whole, 0, size)
 }
 
 /// A program with its table in resource 11111, which is in the section at 0x1000. The section at 0x2000 holds the other
@@ -98,7 +108,9 @@ fn program(wide: bool, relocations: &[u8], tls_index: u32) -> Vec<u8> {
     put(RESOURCES + 0x48, &[word(0x1100), word(64)].concat());
     let setup = setup();
     put(RESOURCES + 0x100, &table(0x800, 0x800 + setup.len()));
-    [data, setup].concat()
+    let whole = [data, setup].concat();
+    let size = whole.len();
+    announce(whole, RESOURCES + 0x100, size)
 }
 
 /// A folder of its own for each test, removed at the end.
@@ -287,13 +299,65 @@ fn a_file_that_was_cut_short_is_still_listed() {
     let whole = installer(b"data");
     let size = whole.len();
     for (total, cut) in [(size - 1, false), (size, false), (size + 1, true)] {
-        let mut data = whole.clone();
-        data[16..24].copy_from_slice(&(total as u64).to_le_bytes());
-        let check = crc32fast::hash(&data[..60]);
-        data[60..64].copy_from_slice(&check.to_le_bytes());
+        let data = announce(whole.clone(), 0, total);
         let (code, _, message) = read(&folder, "list", &data);
         assert_eq!(code, Some(0), "{message}");
         let expected = format!("it has {size} of {total} bytes");
         assert_eq!(message.contains(&expected), cut, "{message}");
     }
+}
+
+#[test]
+fn what_was_added_after_the_end_is_counted() {
+    let folder = Folder::new("added");
+    let added = |data: &[u8], expected: Option<(usize, usize)>| {
+        for command in ["info", "list"] {
+            let (code, _, message) = read(&folder, command, data);
+            assert_eq!(code, Some(0), "{message}");
+            let line = expected.map(|(count, from)| {
+                format!(
+                    "inno-unpack: {count} bytes come after the end of the installer, from {from:#x} on. \
+                     They aren't part of it or of its signature, and they aren't shown"
+                )
+            });
+            let said = message.contains("after the end").then_some(message);
+            assert_eq!(said, line);
+        }
+    };
+    let whole = program(false, &[], 0);
+    let end = whole.len();
+    let signed = |before: &[u8], signature: &[u8], after: &[u8]| {
+        let mut data = [&whole, before].concat();
+        let place = [data.len() as u32, signature.len() as u32].map(u32::to_le_bytes);
+        // The fifth data directory.
+        data[0x40 + 152..0x40 + 160].copy_from_slice(&place.concat());
+        [&data, signature, after].concat()
+    };
+    let certificate = |raw: &[u8]| {
+        let size = (8 + raw.len()) as u32;
+        let mut entry = [&size.to_le_bytes()[..], b"\0\x02\x02\0", raw].concat();
+        entry.resize(entry.len().next_multiple_of(8), 0);
+        entry
+    };
+    let signature = certificate(&[b"\x30\x82\x01\x2d", &[b's'; 301][..]].concat());
+    let align = end.next_multiple_of(8) - end;
+    let start = end + align;
+    let zeros = vec![0; align];
+    added(&whole, None);
+    added(&[&whole[..], &[0; 7]].concat(), None);
+    added(&[&whole[..], b"\x01"].concat(), Some((1, end)));
+    added(&[&whole[..], &[0; 8]].concat(), Some((8, end)));
+    added(&signed(&zeros, &signature, b""), None);
+    added(&signed(&zeros, &signature.repeat(2), b""), None);
+    let place = start + signature.len();
+    added(&signed(&zeros, &signature, b"payload"), Some((7, place)));
+    added(&signed(&[1; 64], &signature, b""), Some((64, end)));
+    added(&signed(&[1; 64], &signature, b"payload"), Some((71, end)));
+    // Something else in the place of a signature, or inside its table.
+    added(&signed(&zeros, &[7; 64], b""), Some((align + 64, end)));
+    let stuffed = certificate(&[b"\x30\x82\x01\x2d", &[b's'; 301][..], &[7; 64]].concat());
+    added(
+        &signed(&zeros, &stuffed, b""),
+        Some((stuffed.len() - 313, start + 313)),
+    );
 }

@@ -20,10 +20,12 @@ pub struct Table {
     pub pos: u64,
     size: usize,
     /// Size of the installer, without what comes after it, such as a signature.
-    total_size: u64,
+    pub total_size: u64,
     pub setup_offset: u64,
     /// Zero when the data is in setup-1.bin.
     pub data_offset: u64,
+    /// The program that runs the installation, which the compiler puts last.
+    pub engine_offset: u64,
     /// The checksum that matches, if any does.
     pub checksum: Option<Checksum>,
 }
@@ -37,6 +39,7 @@ fn parse(raw: &[u8], pos: u64) -> Option<Table> {
             pos,
             size: 44,
             total_size: short(16)?.into(),
+            engine_offset: short(20)?.into(),
             setup_offset: short(32)?.into(),
             data_offset: short(36)?.into(),
             checksum: None,
@@ -45,6 +48,7 @@ fn parse(raw: &[u8], pos: u64) -> Option<Table> {
             pos,
             size: 64,
             total_size: long(16)?,
+            engine_offset: long(24)?,
             setup_offset: long(40)?,
             data_offset: long(48)?,
             checksum: None,
