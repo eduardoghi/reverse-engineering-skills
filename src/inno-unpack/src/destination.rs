@@ -47,17 +47,32 @@ pub fn safe_relative(destination: &str) -> PathBuf {
     path
 }
 
+/// The destination with x for each constant such as {app}, whose value only Setup knows. One constant can hold others, as in
+/// {reg:HKLM\Software\X,Path|{pf}\X}, one that isn't closed goes to the end, and {{ is a brace.
+fn without_constants(destination: &str) -> String {
+    let mut plain = String::new();
+    let mut depth = 0;
+    let mut chars = destination.chars().peekable();
+    while let Some(char) = chars.next() {
+        let is_brace = char == '{' && chars.next_if_eq(&'{').is_some();
+        match char {
+            '{' if !is_brace => {
+                if depth == 0 {
+                    plain.push('x');
+                }
+                depth += 1;
+            }
+            '}' if depth > 0 => depth -= 1,
+            _ if depth == 0 => plain.push(char),
+            _ => {}
+        }
+    }
+    plain
+}
+
 /// Whether safe_relative changes more than the constants, such as {app}, which every installer has.
 pub fn loses_name(destination: &str) -> bool {
-    // A constant can have parameters, as in {code:GetDir|x}, and its value is only known when Setup runs.
-    let (mut plain, mut rest) = (String::new(), destination);
-    while let Some((before, constant)) = rest.split_once('{') {
-        plain.push_str(before);
-        plain.push('x');
-        rest = constant.split_once('}').map_or("", |(_, after)| after);
-    }
-    plain.push_str(rest);
-    let plain = plain.replace(BRACES, "");
+    let plain = without_constants(destination);
     let parts = || plain.split(SEPARATORS);
     parts().all(str::is_empty) || parts().any(|part| safe_name(part) != part)
 }
@@ -168,9 +183,8 @@ pub fn shown(path: &Path) -> String {
     }
 }
 
-/// Matches a name against a shell pattern the way fnmatch does in Python, where `*` also crosses separators.
-pub fn glob(pattern: &[char], name: &str) -> bool {
-    let name: Vec<char> = name.chars().collect();
+/// Matches a name, as UTF-32, against a shell pattern the way fnmatch does in Python, where `*` also crosses separators.
+pub fn glob(pattern: &[char], name: &[u32]) -> bool {
     let (mut p, mut n) = (0, 0);
     let mut star = None;
     while let Some(&char) = name.get(n) {
@@ -194,7 +208,7 @@ pub fn glob(pattern: &[char], name: &str) -> bool {
 }
 
 /// Size of the pattern item that matches the character, if the first one does.
-fn match_one(pattern: &[char], char: char) -> Option<usize> {
+fn match_one(pattern: &[char], char: u32) -> Option<usize> {
     let (&first, rest) = pattern.split_first()?;
     if first == '[' {
         let negated = rest.first() == Some(&'!');
@@ -205,17 +219,17 @@ fn match_one(pattern: &[char], char: char) -> Option<usize> {
             let mut inside = false;
             while let Some((&first, after)) = set.split_first() {
                 if let ['-', last, after @ ..] = after {
-                    inside |= (first..=*last).contains(&char);
+                    inside |= (first.into()..=u32::from(*last)).contains(&char);
                     set = after;
                 } else {
-                    inside |= first == char;
+                    inside |= u32::from(first) == char;
                     set = after;
                 }
             }
             return (inside != negated).then_some(3 + usize::from(negated) + end);
         }
     }
-    (first == '?' || first == char).then_some(1)
+    (first == '?' || u32::from(first) == char).then_some(1)
 }
 
 #[cfg(test)]
@@ -252,9 +266,11 @@ mod tests {
             ("{app}\\sub\\file.exe", false),
             ("{code:GetDir|a:b?}\\file.exe", false),
             ("{app}", false),
-            ("{{app}\\a", false),
+            ("{reg:HKLM\\X,Path|{pf}\\a?}\\file.exe", false),
+            ("{param:x|{{a}\\b", false),
+            ("{{app}\\a", true),
             ("{app", false),
-            ("a}b\\c", false),
+            ("a}b\\c", true),
             ("\\\\server\\share", false),
             ("", true),
             ("\\", true),
@@ -364,7 +380,18 @@ mod tests {
             ("**", "", true),
         ] {
             let chars: Vec<char> = pattern.chars().collect();
-            assert_eq!(glob(&chars, name), expected, "{pattern} {name}");
+            let name: Vec<u32> = name.chars().map(u32::from).collect();
+            assert_eq!(glob(&chars, &name), expected, "{pattern} {name:?}");
+        }
+        // Half of a pair is any character, but not the one that is shown in its place.
+        for (pattern, expected) in [
+            ("?", true),
+            ("*", true),
+            ("[!a]", true),
+            ("\u{fffd}", false),
+        ] {
+            let chars: Vec<char> = pattern.chars().collect();
+            assert_eq!(glob(&chars, &[0xD800]), expected, "{pattern}");
         }
     }
 }

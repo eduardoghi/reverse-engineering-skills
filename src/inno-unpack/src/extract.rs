@@ -20,7 +20,9 @@ use crate::error::{Error, Result, at, fail, shorten};
 use crate::filter;
 use crate::layout::Method;
 use crate::output::{Output, fold, utf16};
-use crate::report::{FILE_DEST, FILE_DONTVERIFY, complain_unused, is_uninstaller};
+use crate::report::{
+    FILE_DEST, FILE_DONTVERIFY, complain_after_end, complain_unused, is_uninstaller,
+};
 use crate::setup::{Digest, Location, Setup};
 
 /// The compiler filters files in pieces of this size.
@@ -44,8 +46,10 @@ struct Target {
     path: Arc<Path>,
     /// Setup doesn't check the hash of this entry, so a file with a wrong one gets installed.
     unchecked: bool,
-    /// The path isn't the one that Setup gives the file, apart from the constants.
-    renamed: bool,
+    /// Another file has the same destination, so this one got a number.
+    numbered: bool,
+    /// The destination isn't safe, so the path is another one, apart from the constants.
+    changed: bool,
 }
 
 /// The data of a file and where it goes.
@@ -93,6 +97,19 @@ fn plan<'a>(setup: &Setup, root: &mut Root, only: &'a [String]) -> Result<Plan<'
             name
         }
     };
+    // Half of a pair stays what it is, because no pattern can ask for it.
+    let folded_units = |raw: &[u8]| {
+        let mut units: Vec<u32> = Vec::new();
+        for char in utf16(raw) {
+            match char {
+                Ok(char) => {
+                    units.extend(folded(char.encode_utf8(&mut [0; 4])).chars().map(u32::from))
+                }
+                Err(unit) => units.push(unit.into()),
+            }
+        }
+        units
+    };
     let mut patterns: Vec<(&str, Vec<char>, bool)> = Vec::new();
     for only in only {
         if patterns.iter().all(|(known, ..)| known != only) {
@@ -120,7 +137,7 @@ fn plan<'a>(setup: &Setup, root: &mut Root, only: &'a [String]) -> Result<Plan<'
         }
         let destination = entry.text(FILE_DEST);
         if !patterns.is_empty() {
-            let name = folded(&destination);
+            let name = folded_units(entry.raw(FILE_DEST));
             let mut selected = false;
             for (_, pattern, matched) in &mut patterns {
                 if glob(pattern, &name) {
@@ -143,9 +160,9 @@ fn plan<'a>(setup: &Setup, root: &mut Root, only: &'a [String]) -> Result<Plan<'
         }
         let plain: Arc<Path> = safe_relative(&destination).into();
         let path = names.unique(plain.clone(), &identity);
-        let renamed = path != plain
-            || loses_name(&destination)
-            || utf16(entry.raw(FILE_DEST)).any(|char| char.is_err());
+        let numbered = path != plain;
+        let changed =
+            loses_name(&destination) || utf16(entry.raw(FILE_DEST)).any(|char| char.is_err());
         if let Some(why) = root.refusal(&path) {
             let destination = shorten(escape(&destination));
             return fail(format!("destination {why}: {destination}"));
@@ -170,12 +187,14 @@ fn plan<'a>(setup: &Setup, root: &mut Root, only: &'a [String]) -> Result<Plan<'
         match targets.get_mut(target) {
             Some(target) => {
                 target.unchecked |= unchecked;
-                target.renamed |= renamed;
+                target.numbered |= numbered;
+                target.changed |= changed;
             }
             None => targets.push(Target {
                 path,
                 unchecked,
-                renamed,
+                numbered,
+                changed,
             }),
         }
     }
@@ -271,21 +290,56 @@ pub enum Extracted {
     Everything,
     /// Some were skipped or have a wrong hash, or none was found.
     NotAll,
-    /// The data of some can't be read.
+    /// Some can't be read or can't be written.
     Damaged,
 }
 
 /// Creates a folder of our own for files that aren't complete, so nothing else has to be cleaned.
-fn staging_folder(root: &Path) -> Result<PathBuf> {
+fn staging_folder(root: &Path) -> io::Result<PathBuf> {
     for number in 0..1000 {
         let path = root.join(format!("{STAGING}{}-{number}", std::process::id()));
         match fs::create_dir(&path) {
             Ok(()) => return Ok(path),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(at(&path)(error)),
+            Err(error) => return Err(error),
         }
     }
-    fail("the output directory is full of temporary directories")
+    Err(io::Error::other("it is full of temporary directories"))
+}
+
+/// Moves a file inside the output directory, where a folder can be another file system. A link at the target is replaced
+/// and not followed.
+fn move_file(source: &Path, target: &Path) -> io::Result<()> {
+    match fs::rename(source, target) {
+        Err(error) if error.kind() == io::ErrorKind::CrossesDevices => copy_file(source, target),
+        result => result,
+    }
+}
+
+/// Moves a file by copying it, so that the target still never has a part of it.
+fn copy_file(source: &Path, target: &Path) -> io::Result<()> {
+    let staging = staging_folder(target.parent().unwrap_or(target))?;
+    let copy = staging.join("copy");
+    let done = fs::copy(source, &copy).and_then(|_| fs::rename(&copy, target));
+    let cleaned = fs::remove_dir_all(&staging);
+    done.and(cleaned)?;
+    fs::remove_file(source)
+}
+
+/// Whether the system doesn't take the name of a file, unlike when the disk is full.
+fn is_about_the_name(error: &io::Error) -> bool {
+    use io::ErrorKind::*;
+    matches!(
+        error.kind(),
+        InvalidFilename
+            | NotADirectory
+            | IsADirectory
+            | AlreadyExists
+            | DirectoryNotEmpty
+            | NotFound
+            | InvalidInput
+            | PermissionDenied
+    )
 }
 
 /// Gives the complete files their names, in order.
@@ -294,13 +348,17 @@ struct Publisher<'a> {
     root: &'a Path,
     folders: HashSet<PathBuf>,
     written: HashSet<Arc<Path>>,
-    renamed: HashSet<Arc<Path>>,
+    numbered: HashSet<Arc<Path>>,
+    changed: HashSet<Arc<Path>>,
     skipped: usize,
     failed: usize,
     kept: usize,
     damaged: usize,
     /// Why the first damaged file can't be read.
     reason: Option<Arc<str>>,
+    unwritable: usize,
+    /// Why the first of them can't be written.
+    refusal: Option<String>,
 }
 
 impl<'a> Publisher<'a> {
@@ -310,12 +368,15 @@ impl<'a> Publisher<'a> {
             root: staging.parent().unwrap_or(staging),
             folders: HashSet::new(),
             written: HashSet::new(),
-            renamed: HashSet::new(),
+            numbered: HashSet::new(),
+            changed: HashSet::new(),
             skipped: 0,
             failed: 0,
             kept: 0,
             damaged: 0,
             reason: None,
+            unwritable: 0,
+            refusal: None,
         }
     }
 
@@ -330,11 +391,11 @@ impl<'a> Publisher<'a> {
         let matches = match outcome {
             Outcome::Complete { matches } => *matches,
             Outcome::Locked => {
-                self.skipped += 1;
+                self.skipped += job.targets.len();
                 return Ok(());
             }
             Outcome::Damaged(reason) => {
-                self.damaged += 1;
+                self.damaged += job.targets.len();
                 self.reason.get_or_insert_with(|| reason.clone());
                 return Ok(());
             }
@@ -343,55 +404,79 @@ impl<'a> Publisher<'a> {
             .targets
             .iter()
             .partition(|target| matches || target.unchecked);
-        self.place(&self.staging.join(job.order.to_string()), &kept)?;
+        let kept = self.place(&self.staging.join(job.order.to_string()), &kept)?;
         if !matches {
             self.failed += 1;
             self.kept += kept.len();
             for target in kept {
                 report("hash mismatch, kept because Setup doesn't check it", target);
             }
-            if let Some(target) = removed.first() {
+            for target in removed {
                 report("hash mismatch, removed", target);
             }
         }
         Ok(())
     }
 
-    /// Publishes a file under each of its names, or removes it when it has none.
-    fn place(&mut self, staged: &Path, targets: &[&Target]) -> Result<()> {
-        let Some((last, others)) = targets.split_last() else {
-            return fs::remove_file(staged).map_err(at(staged));
-        };
+    /// Publishes a file under each of its names and returns the ones that the system takes.
+    fn place<'t>(&mut self, staged: &Path, targets: &[&'t Target]) -> Result<Vec<&'t Target>> {
+        let mut placed = Vec::new();
+        let mut moved = false;
         // Each name gets a file of its own, so that changing one of them later doesn't change the others.
         let copy = self.staging.join("copy");
-        for target in others {
+        let mut left = targets.len();
+        for target in targets {
             stop_when_interrupted()?;
-            fs::copy(staged, &copy).map_err(at(&self.root.join(&target.path)))?;
-            self.rename(&copy, target)?;
+            left -= 1;
+            let source = if left > 0 {
+                fs::copy(staged, &copy).map_err(at(&self.root.join(&target.path)))?;
+                &copy
+            } else {
+                staged
+            };
+            match self.rename(source, target) {
+                Ok(()) => {
+                    placed.push(*target);
+                    moved = left == 0;
+                }
+                Err(error) if is_about_the_name(&error) => {
+                    self.unwritable += 1;
+                    self.refusal.get_or_insert_with(|| {
+                        let text = error.to_string();
+                        let end = text.find(" (os error").unwrap_or(text.len());
+                        text.get(..end).unwrap_or_default().to_owned()
+                    });
+                }
+                Err(error) => return Err(at(&self.root.join(&target.path))(error)),
+            }
         }
-        self.rename(staged, last)
+        if !moved {
+            fs::remove_file(staged).map_err(at(staged))?;
+        }
+        Ok(placed)
     }
 
     /// Replaces what is at the target without following it.
-    fn rename(&mut self, staged: &Path, target: &Target) -> Result<()> {
+    fn rename(&mut self, staged: &Path, target: &Target) -> io::Result<()> {
         let path = &target.path;
         let folder = path.parent().unwrap_or(path);
         if !self.folders.contains(folder) {
-            let made = self.root.join(folder);
-            fs::create_dir_all(&made).map_err(at(&made))?;
+            fs::create_dir_all(self.root.join(folder))?;
             self.folders.insert(folder.to_owned());
         }
-        let place = self.root.join(path);
-        fs::rename(staged, &place).map_err(at(&place))?;
+        move_file(staged, &self.root.join(path))?;
         self.written.insert(normalized(path));
-        if target.renamed {
-            self.renamed.insert(normalized(path));
+        if target.numbered {
+            self.numbered.insert(normalized(path));
+        }
+        if target.changed {
+            self.changed.insert(normalized(path));
         }
         Ok(())
     }
 
     /// Says what isn't in the output or has another name there, once for each kind.
-    fn complain(&self, setup: &Setup, plan: &Plan, all: bool) {
+    fn complain(&self, setup: &Setup, plan: &Plan, all: bool) -> Result<()> {
         let say = |count: usize, message: &str| {
             if count > 0 {
                 complain(TOOL, &format!("{count} {message}"));
@@ -403,14 +488,21 @@ impl<'a> Publisher<'a> {
         }
         say(
             plan.external,
-            "files aren't in the installer, since Setup takes them from outside. list shows them as external",
+            "entries have no data in the installer, since Setup downloads or copies those files. \
+             list shows them as external",
         );
         if all {
             complain_unused(setup, "written");
+            complain_after_end(setup)?;
         }
         say(
-            self.renamed.len(),
-            "files got another name, because theirs is taken or isn't safe. list shows the original one",
+            self.numbered.len(),
+            "files got a number after their name, because another file has the same one. \
+             list shows the original one",
+        );
+        say(
+            self.changed.len(),
+            "files got another name, because theirs isn't safe. list shows the original one",
         );
         say(
             self.skipped,
@@ -426,6 +518,28 @@ impl<'a> Publisher<'a> {
                 &format!("files can't be read and weren't written, the first one because {reason}"),
             );
         }
+        if let Some(refusal) = &self.refusal {
+            say(
+                self.unwritable,
+                &format!(
+                    "files can't be written under their names, the first one because {refusal}"
+                ),
+            );
+        }
+        let targets = plan.jobs.iter().flat_map(|job| &job.targets);
+        let older: HashSet<&Path> = targets
+            .map(|target| &*target.path)
+            .filter(|path| {
+                let place = self.root.join(path);
+                !self.written.contains(&normalized(&Arc::from(*path)))
+                    && (place.is_file() || place.is_symlink())
+            })
+            .collect();
+        say(
+            older.len(),
+            "files that weren't written have the name of one that was already there, which was left as it was",
+        );
+        Ok(())
     }
 }
 
@@ -592,12 +706,12 @@ pub fn extract(
     let mut root = Root::create(Path::new(folder), Path::new(installer)).map_err(at(folder))?;
     let plan = plan(setup, &mut root, only)?;
     let chunks = chunks(setup, &plan.jobs)?;
-    let staging = staging_folder(&root.path)?;
+    let staging = staging_folder(&root.path).map_err(at(&root.path))?;
     let mut publisher = Publisher::new(&staging);
     let done = run(setup, &staging, &chunks, &mut publisher);
     let cleaned = fs::remove_dir_all(&staging).map_err(at(&staging));
     done.and(cleaned)?;
-    publisher.complain(setup, &plan, only.is_empty());
+    publisher.complain(setup, &plan, only.is_empty())?;
     let (written, root) = (publisher.written.len(), shown(&root.path));
     let (skipped, failed) = (publisher.skipped, publisher.failed);
     let more = |count, what| match count {
@@ -606,15 +720,88 @@ pub fn extract(
     };
     let kept = more(publisher.kept, "kept with a wrong hash");
     let damaged = more(publisher.damaged, "unreadable");
+    let unwritable = more(publisher.unwritable, "unwritable");
     out.line(&format!(
-        "{written} files written to {root}, {skipped} skipped, {failed} failed{kept}{damaged}"
+        "{written} files written to {root}, {skipped} skipped, {failed} failed{kept}{damaged}{unwritable}"
     ))?;
     let found = only.is_empty() || only.iter().any(|only| !plan.unmatched.contains(&&**only));
-    Ok(if publisher.damaged > 0 {
+    Ok(if publisher.damaged > 0 || publisher.unwritable > 0 {
         Extracted::Damaged
     } else if skipped == 0 && failed == 0 && found {
         Extracted::Everything
     } else {
         Extracted::NotAll
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_folder_can_be_another_file_system() {
+        use std::os::unix::fs::MetadataExt;
+        let shared = Path::new("/dev/shm");
+        let device = |path: &Path| fs::metadata(path).map(|data| data.dev()).ok();
+        if device(shared).is_none_or(|other| Some(other) == device(&std::env::temp_dir())) {
+            eprintln!("skipped, /dev/shm isn't another file system here");
+            return;
+        }
+        let name = format!("inno-unpack-device-{}", std::process::id());
+        let staging = std::env::temp_dir().join(&name);
+        let root = shared.join(&name);
+        fs::create_dir_all(&staging).unwrap();
+        fs::create_dir_all(root.join("app")).unwrap();
+        fs::write(root.join("app/b"), "old").unwrap();
+        let targets = ["app/a", "app/b"].map(|path| Target {
+            path: Path::new(path).into(),
+            unchecked: false,
+            numbered: false,
+            changed: false,
+        });
+        let staged = staging.join("0");
+        fs::write(&staged, "new").unwrap();
+        let mut publisher = Publisher {
+            root: &root,
+            ..Publisher::new(&staging)
+        };
+        let placed = publisher.place(&staged, &targets.each_ref()).unwrap();
+        assert_eq!((placed.len(), publisher.unwritable), (2, 0));
+        for name in ["app/a", "app/b"] {
+            assert_eq!(fs::read(root.join(name)).unwrap(), b"new");
+        }
+        // Nothing incomplete is left on either side.
+        assert_eq!(fs::read_dir(root.join("app")).unwrap().count(), 2);
+        assert_eq!(fs::read_dir(&staging).unwrap().count(), 0);
+        fs::remove_dir_all(&root).unwrap();
+        fs::remove_dir_all(&staging).unwrap();
+    }
+
+    #[test]
+    fn a_file_is_copied_to_another_file_system() {
+        let name = format!("inno-unpack-copy-{}", std::process::id());
+        let root = std::env::temp_dir().join(name);
+        let folder = root.join("folder");
+        fs::create_dir_all(&folder).unwrap();
+        let (source, target) = (root.join("source"), folder.join("target"));
+        for old in [None, Some("old")] {
+            if let Some(old) = old {
+                fs::write(&target, old).unwrap();
+            }
+            fs::write(&source, "new").unwrap();
+            copy_file(&source, &target).unwrap();
+            assert_eq!(fs::read(&target).unwrap(), b"new");
+            assert!(!source.exists());
+            assert_eq!(fs::read_dir(&folder).unwrap().count(), 1);
+        }
+        // What fails leaves the source and no temporary folder.
+        fs::write(&source, "new").unwrap();
+        fs::remove_file(&target).unwrap();
+        fs::create_dir(&target).unwrap();
+        assert!(copy_file(&source, &target).is_err());
+        assert!(source.exists());
+        assert_eq!(fs::read_dir(&folder).unwrap().count(), 1);
+        fs::remove_dir_all(&root).unwrap();
+    }
 }

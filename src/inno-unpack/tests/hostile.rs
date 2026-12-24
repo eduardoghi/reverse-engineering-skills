@@ -21,6 +21,7 @@ struct File {
     /// Whether Setup installs it with a wrong hash.
     unchecked: bool,
     encrypted: bool,
+    compressed: bool,
 }
 
 fn file(name: &str, chunk: u32, size: u64) -> File {
@@ -33,6 +34,7 @@ fn file(name: &str, chunk: u32, size: u64) -> File {
         repeated: false,
         unchecked: false,
         encrypted: false,
+        compressed: false,
     }
 }
 
@@ -63,6 +65,9 @@ fn setup(files: &[File]) -> Vec<u8> {
     // The password is "a", with a salt and a nonce of zeros and one iteration.
     fixed[94..98].copy_from_slice(b"\x60\x66\x5A\x52");
     fixed[114] = 1;
+    if files.iter().any(|file| file.compressed) {
+        fixed[160] = 4; // LZMA2
+    }
     let mut data = vec![0; 4 * (33 + 4)];
     data.extend(fixed);
     let mut locations = Vec::new();
@@ -86,7 +91,7 @@ fn setup(files: &[File]) -> Vec<u8> {
             locations.extend(number.to_le_bytes());
         }
         locations.resize(start + 87, 0);
-        locations[start + 84] = u8::from(file.encrypted) << 6;
+        locations[start + 84] = u8::from(file.encrypted) << 6 | u8::from(file.compressed) << 7;
     }
     data.extend([0; 8]); // no wizard images
     stored(&data, &locations)
@@ -646,7 +651,7 @@ fn damage_does_not_hide_the_other_chunks() {
 fn what_was_added_after_the_end_is_counted() {
     let folder = Folder::new("added");
     let added = |data: &[u8], expected: Option<(usize, usize)>| {
-        for command in ["info", "list"] {
+        for command in ["info", "list", "extract"] {
             let (code, _, message) = read(&folder, command, data);
             assert_eq!(code, Some(0), "{message}");
             let line = expected.map(|(count, from)| {
@@ -695,4 +700,95 @@ fn what_was_added_after_the_end_is_counted() {
         &signed(&zeros, &stuffed, b""),
         Some((stuffed.len() - 313, start + 313)),
     );
+}
+
+#[test]
+fn damaged_data_does_not_hide_the_other_chunks() {
+    let folder = Folder::new("damaged-data");
+    // The compressed data of the first chunk is damaged and its mark is whole.
+    let damaged = |name| File {
+        compressed: true,
+        ..file(name, 0, 4)
+    };
+    let files = [
+        damaged("a"),
+        damaged("b"),
+        File {
+            unchecked: true,
+            ..file("c", 8, 4)
+        },
+    ];
+    let data = installer(&files, b"zlb\x1a\x18\x03\x03\x03zlb\x1a\x09\x09\x09\x09");
+    let (code, out, message) = read(&folder, "extract", &data);
+    assert_eq!(code, Some(2), "{message}");
+    assert!(
+        out.ends_with(", 1 kept with a wrong hash, 2 unreadable\n"),
+        "{out}"
+    );
+    assert_eq!(fs::read(folder.0.join("out/c")).unwrap(), [9; 4]);
+}
+
+#[test]
+fn a_name_that_the_system_refuses_does_not_hide_the_others() {
+    let folder = Folder::new("refused-names");
+    let long = "a".repeat(300);
+    let files = [&long, "folder", "folder/file", "last"].map(|name| File {
+        unchecked: true,
+        ..file(name, 0, 4)
+    });
+    let (code, out, message) = read(
+        &folder,
+        "extract",
+        &installer(&files, b"zlb\x1a\x07\x07\x07\x07"),
+    );
+    assert_eq!(code, Some(2), "{message}");
+    assert!(
+        out.contains("2 files written") && out.ends_with(", 2 unwritable\n"),
+        "{out}"
+    );
+    let expected = "2 files can't be written under their names, the first one because";
+    assert!(message.contains(expected), "{message}");
+    let mut names: Vec<_> = fs::read_dir(folder.0.join("out"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["folder", "last"]);
+}
+
+#[test]
+fn a_file_that_was_already_there_is_told_apart() {
+    let folder = Folder::new("older");
+    fs::create_dir(folder.0.join("out")).unwrap();
+    fs::write(folder.0.join("out/a"), b"old").unwrap();
+    // The file has no digest to match.
+    let data = installer(&[file("a", 0, 4)], b"zlb\x1a\x07\x07\x07\x07");
+    let (code, _, message) = read(&folder, "extract", &data);
+    let expected = "1 files that weren't written have the name of one that was already there";
+    assert_eq!(code, Some(1));
+    assert!(message.contains(expected), "{message}");
+    assert_eq!(fs::read(folder.0.join("out/a")).unwrap(), b"old");
+}
+
+#[test]
+fn the_size_of_a_file_does_not_hide_what_was_added() {
+    let folder = Folder::new("inflated");
+    let files = [File {
+        chunk_size: 1 << 30,
+        ..file("a", 0, 4)
+    }];
+    let whole = installer(&files, b"zlb\x1a\x07\x07\x07\x07");
+    // With an engine that can be read, the size in the table doesn't hide it either.
+    let mut with_engine = [&whole[..], &block(b"engine")].concat();
+    with_engine[24..32].copy_from_slice(&(whole.len() as u64).to_le_bytes());
+    let end = with_engine.len();
+    for (data, end) in [
+        (whole.clone(), whole.len()),
+        (announce(with_engine, 0, end + 7), end),
+    ] {
+        let (code, _, message) = read(&folder, "list", &[&data[..], b"payload"].concat());
+        assert_eq!(code, Some(0), "{message}");
+        let expected = format!("7 bytes come after the end of the installer, from {end:#x} on");
+        assert!(message.contains(&expected), "{message}");
+    }
 }
