@@ -204,11 +204,11 @@ changes, because an old one is refused:
 python3 src/native/build.py ue-locres
 ```
 
-Where there is no executable, which is macOS, ARM and any copy of this repository where nothing was built, the version
-in Python runs in its place, `src/ue-locres/reference/ue-locres`. The first call says so on stderr, and
-`ue-locres --version` always tells which one runs. The executable of a release needs glibc 2.28 or newer, so it doesn't start on
-Alpine or on an older Linux, and the status there isn't 0. With `UE_LOCRES_BACKEND=python` in the environment the
-version in Python runs, there or on any other system.
+Where there is no executable, which is macOS, Linux on ARM and any copy of this repository where nothing was built, the
+version in Python runs in its place, `src/ue-locres/reference/ue-locres`. The first call says so on stderr, and
+`ue-locres --version` always tells which one runs. Windows 11 on ARM runs the executable for x86-64. The one of a
+release for Linux needs glibc 2.28 or newer, so it doesn't start on Alpine or on an older system, and the status there
+isn't 0. With `UE_LOCRES_BACKEND=python` in the environment the version in Python runs, there or on any other system.
 
 ### Claude Code
 
