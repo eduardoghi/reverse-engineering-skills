@@ -24,20 +24,25 @@ line breaks, backslashes and unprintable characters are escaped.
 Reads the legacy format, which has no magic number, and the versions 1 to 3.
 An entry whose text isn't in the file, because its index is past the table of
 texts, prints with no text, and the exit code is 1 after everything is printed.
+It is also 1 when a text has fewer entries than its reference count, since some
+are then missing or point at another text, and when the bytes between the
+entries and the table look like entries that a damaged count left out. That is
+when no entry uses some text or the file says that it has more entries.
 
 What else doesn't add up in a file that can be read is reported on stderr and
 doesn't change the exit code. That is a number of entries that doesn't match
 the entries, which Unreal only uses to reserve memory, texts of the table that
-no entry uses, strings that are neither ASCII nor valid UTF-16, which print as
-Latin-1 or with escapes such as \\xd800, and bytes that nothing describes,
+no entry uses, texts with more entries than their reference count, which some
+tools write as 1, strings that are neither ASCII nor valid UTF-16, which print
+as Latin-1 or with escapes such as \\xd800, and bytes that nothing describes,
 before the table or at the end. Bytes at the end of a file with no magic
 number make it unreadable.
 
 Exit codes:
   0    every entry was printed with its text, or every one that has a text
        asked for
-  1    the file can't be read, isn't a .locres or passes a limit, the text of
-       an entry isn't in it, or the output can't be written
+  1    the file can't be read, isn't a .locres or passes a limit, entries or
+       their texts are missing from what it has, or the output can't be written
   2    the command line is wrong
   141  the reader of the output stopped early
 

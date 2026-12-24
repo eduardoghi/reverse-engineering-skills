@@ -10,7 +10,7 @@ use std::io::{self, BufWriter, Write};
 use std::process::ExitCode;
 
 use cli::Command;
-use locres::{FStr, Locres, Text};
+use locres::{FStr, Locres, Text, Unmatched};
 
 const TOOL: &str = env!("CARGO_PKG_NAME");
 /// The largest file read. A million entries take about 100 MB.
@@ -121,22 +121,14 @@ fn report_astray(key: FStr<'_>) -> io::Result<()> {
     Ok(())
 }
 
-/// What the entries and the text table don't have of each other.
-#[derive(Debug, PartialEq)]
-struct Missing {
-    /// The entries that point past the table.
-    astray: u64,
-    /// The texts of the table that no entry uses.
-    unused: usize,
-}
-
-/// Prints the entries that have one of `texts`, up to `limit` bytes. What it returns is about all the entries.
+/// Prints the entries that have one of `texts`, up to `limit` bytes. Returns how many of all the entries point past the
+/// text table, and what else the two don't have of each other.
 fn print(
     locres: &Locres<'_>,
     texts: &[String],
     out: &mut impl Write,
     limit: u64,
-) -> Result<Missing, Failure> {
+) -> Result<(u64, Unmatched), Failure> {
     let wanted: Vec<String> = texts.iter().map(|text| fold(text.chars())).collect();
     let kept = |text| texts.is_empty() || has_any(text, &wanted);
     // Each string of the table is looked at once, however many entries point at it.
@@ -148,15 +140,15 @@ fn print(
     let in_table: Vec<bool> = (0..looked_at)
         .map(|index| locres.table_text(index).is_some_and(kept))
         .collect();
-    let mut used = vec![false; locres.table_len()];
+    let mut uses: Vec<u32> = vec![0; locres.table_len()];
     let mut left = limit;
     let mut astray: u64 = 0;
     locres.for_each_entry(|entry| {
         let text = match entry.text {
             Text::Inline(text) => Some(text),
             Text::Index(index) => {
-                if let Some(used) = used.get_mut(index) {
-                    *used = true;
+                if let Some(uses) = uses.get_mut(index) {
+                    *uses = uses.saturating_add(1);
                 }
                 locres.table_text(index)
             }
@@ -190,11 +182,10 @@ fn print(
         left = left.saturating_sub(write_line(out, line)?);
         Ok(())
     })?;
-    let unused = used.iter().filter(|&&used| !used).count();
-    Ok(Missing { astray, unused })
+    Ok((astray, locres.unmatched(&uses)))
 }
 
-/// Prints the entries of the file, reports what doesn't add up in it, and returns whether every entry has its text.
+/// Prints the entries of the file, reports what doesn't add up in it, and returns whether every entry is there with its text.
 fn print_file(file: &OsStr, texts: &[String], report: impl Fn(&str)) -> Result<bool, Failure> {
     let data = common::read_file(file, MAX_INPUT).map_err(|error| error.to_string())?;
     let locres =
@@ -206,10 +197,29 @@ fn print_file(file: &OsStr, texts: &[String], report: impl Fn(&str)) -> Result<b
     let printed = print(&locres, texts, &mut out, MAX_OUTPUT);
     // Keep the lines before an error ahead of it.
     out.flush()?;
-    let Missing { astray, unused } = printed?;
+    let (astray, unmatched) = printed?;
     if astray > NAMED {
         report(&format!(
             "{astray} entries point past the text table, and only the first {NAMED} are named"
+        ));
+    }
+    let Unmatched {
+        fewer,
+        more,
+        unused,
+        left_out,
+    } = unmatched;
+    if left_out {
+        report("those bytes before the text table look like entries that a damaged count left out");
+        return Ok(false);
+    }
+    if fewer > 0 {
+        report(&format!(
+            "{fewer} texts have fewer entries than their reference count, so some are missing or have another text"
+        ));
+    } else if more > 0 {
+        report(&format!(
+            "{more} texts have more entries than their reference count"
         ));
     }
     if unused > 0 {
@@ -217,7 +227,7 @@ fn print_file(file: &OsStr, texts: &[String], report: impl Fn(&str)) -> Result<b
             "{unused} texts of the table are not shown, since no entry uses them"
         ));
     }
-    Ok(astray == 0)
+    Ok(astray == 0 && fewer == 0)
 }
 
 fn run(file: &OsStr, texts: &[String]) -> ExitCode {

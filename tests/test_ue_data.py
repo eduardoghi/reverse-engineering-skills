@@ -224,11 +224,62 @@ class LocresTest(Files):
         code, _, err = run("ue-locres", self.write("key.locres", data))
         self.assertEqual((code, err), (1, f"ue-locres: {'k' * 256}... points past the text table\n"))
 
+    def references(self, data, *counts):
+        """The file with these reference counts in place of the ones of its texts."""
+        head, table = data[:(at := struct.unpack_from("<q", data, 17)[0])], data[at:]
+        for text, count in zip(("Old Door", "Push\tthe door\nslowly", "Olá"), counts, strict=True):
+            old = fstring(text) + struct.pack("<i", 1)
+            self.assertEqual(table.count(old), 1)
+            table = table.replace(old, fstring(text) + struct.pack("<i", count))
+        return head + table
+
     def test_texts_that_no_entry_uses_are_reported(self):
-        path = self.write("unused.locres", self.index_of_greeting(locres(3), 0))
+        # Version 1 has no reference counts, and in the others the file itself says that nothing uses it.
+        for data in (self.index_of_greeting(locres(1), 0),
+                     self.references(self.index_of_greeting(locres(3), 0), 2, 1, 0)):
+            path = self.write("unused.locres", data)
+            code, out, err = run("ue-locres", path)
+            self.assertEqual((code, out), (0, self.EXPECTED.replace("Olá", "Old Door")))
+            self.assertEqual(err, f"ue-locres: {path}: 1 texts of the table are not shown, since no entry uses them\n")
+
+    def test_a_text_with_fewer_entries_than_its_reference_count_is_an_error(self):
+        message = "1 texts have fewer entries than their reference count, so some are missing or have another text\n"
+        for version in (2, 3):
+            path = self.write("moved.locres", self.index_of_greeting(locres(version), 0))
+            for texts, kept in (((), self.EXPECTED.replace("Olá", "Old Door")), (("olá",), "")):
+                with self.subTest(version=version, texts=texts):
+                    code, out, err = run("ue-locres", path, *texts)
+                    self.assertEqual((code, out, err), (1, kept, f"ue-locres: {path}: {message}"))
+
+    def test_a_text_with_more_entries_than_its_reference_count_is_reported(self):
+        # Two entries share a text, and a tool that doesn't count wrote 1 for it.
+        for counts in ((1, 1, 0), (-1, -1, 0)):
+            path = self.write("shared.locres", self.references(self.index_of_greeting(locres(3), 0), *counts))
+            code, out, err = run("ue-locres", path)
+            self.assertEqual((code, out), (0, self.EXPECTED.replace("Olá", "Old Door")))
+            self.assertIn(f"{1 if counts[0] == 1 else 2} texts have more entries than their reference count\n", err)
+
+    def test_entries_that_a_damaged_count_leaves_out_are_an_error(self):
+        for version in (1, 2, 3):
+            good = locres(version)
+            namespaces = 25 if version == 1 else 29
+            for texts in ((), ("olá",)):
+                with self.subTest(version=version, texts=texts):
+                    path = self.write("count.locres", good[:namespaces] + bytes(4) + good[namespaces + 4:])
+                    code, out, err = run("ue-locres", path, *texts)
+                    self.assertEqual((code, out), (1, ""), err)
+                    self.assertIn("those bytes before the text table look like entries that a damaged count left out\n", err)
+        # The number of entries is the only sign when the ones left out share their texts with others and nothing counted
+        # the references.
+        shared = self.references(self.index_of_greeting(locres(3), 0), 1, 1, 0)
+        table = struct.unpack_from("<q", shared, 17)[0]
+        shared = shared[:table] + struct.pack("<I", 2) + shared[table + 4:-len(fstring("Olá") + bytes(4))]
+        self.assertEqual(run("ue-locres", self.write("shared.locres", shared))[0], 0)
+        path = self.write("shared.locres", shared[:29] + struct.pack("<I", 1) + shared[33:])
         code, out, err = run("ue-locres", path)
-        self.assertEqual((code, out), (0, self.EXPECTED.replace("Olá", "Old Door")))
-        self.assertIn("1 texts of the table are not shown, since no entry uses them", err)
+        self.assertEqual((code, out.count("\n")), (1, 2), err)
+        self.assertIn("the file declares 3 entries and has 2\n", err)
+        self.assertIn("a damaged count left out\n", err)
 
     def test_bytes_before_the_text_table_are_reported(self):
         for version in (1, 2, 3):

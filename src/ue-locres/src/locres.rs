@@ -185,6 +185,12 @@ pub struct Locres<'a> {
     entries_at: usize,
     /// Where each string of the text table is. 32 bits, as a file can have tens of millions of them.
     table: Vec<u32>,
+    /// The reference count of each. Version 1 has none.
+    references: Vec<i32>,
+    /// Whether there are bytes between the entries and the text table.
+    gap: bool,
+    /// Whether the file says that it has more entries than the ones that were read.
+    declares_more: bool,
     /// What doesn't add up in the file and doesn't keep it from being read.
     pub warnings: Vec<String>,
 }
@@ -230,6 +236,8 @@ impl<'a> Locres<'a> {
             ));
         }
         let mut table = Vec::new();
+        let mut references = Vec::new();
+        let mut gap = false;
         if let Some(at) = table_at {
             let end = r.pos;
             // Unreal writes the text table right after the entries.
@@ -238,10 +246,11 @@ impl<'a> Locres<'a> {
                     "string table offset {at} overlaps the entries, which end at {end}"
                 ));
             }
-            if at > end {
-                let gap = at.saturating_sub(end);
+            gap = at > end;
+            if gap {
+                let size = at.saturating_sub(end);
                 warnings.push(format!(
-                    "{gap} bytes between the entries and the text table are ignored"
+                    "{size} bytes between the entries and the text table are ignored"
                 ));
             }
             r = Reader {
@@ -252,7 +261,7 @@ impl<'a> Locres<'a> {
                 table.push(u32::try_from(r.pos).map_err(|error| error.to_string())?);
                 r.fstring()?;
                 if version >= 2 {
-                    r.u32()?; // reference count
+                    references.push(r.i32()?);
                 }
             }
         }
@@ -279,6 +288,9 @@ impl<'a> Locres<'a> {
             version,
             entries_at,
             table,
+            references,
+            gap,
+            declares_more: declared.is_some_and(|declared| u64::from(declared) > entries),
             warnings,
         })
     }
@@ -305,6 +317,40 @@ impl<'a> Locres<'a> {
         let at = usize::try_from(*self.table.get(index)?).ok()?;
         Reader::at(self.data, at).fstring().ok()
     }
+
+    /// What the entries and the text table don't have of each other, from how many entries use each text.
+    pub fn unmatched(&self, uses: &[u32]) -> Unmatched {
+        let mut found = Unmatched::default();
+        for (index, &uses) in uses.iter().enumerate() {
+            let uses = i64::from(uses);
+            let expected = self.references.get(index).copied().map_or(uses, i64::from);
+            let kind = if uses < expected {
+                &mut found.fewer
+            } else if uses == 0 {
+                &mut found.unused
+            } else if uses > expected {
+                &mut found.more
+            } else {
+                continue;
+            };
+            *kind = kind.saturating_add(1);
+        }
+        found.left_out = self.gap && (found.fewer > 0 || found.unused > 0 || self.declares_more);
+        found
+    }
+}
+
+/// How many texts of the table have a number of entries that doesn't match.
+#[derive(Debug, Default, PartialEq)]
+pub struct Unmatched {
+    /// Texts with fewer entries than their reference count, so some are missing or point at another text.
+    pub fewer: u64,
+    /// Texts with more. Some tools write every count as 1.
+    pub more: u64,
+    /// Texts that no entry uses, as the file says or without a count.
+    pub unused: u64,
+    /// Whether the bytes before the text table look like entries that a damaged count left out.
+    pub left_out: bool,
 }
 
 #[cfg(test)]
