@@ -79,8 +79,12 @@ Limits:
 
 Exit codes are 0 when the save was listed or unpacked, 1 when the file or one of its
 values couldn't be read or the output couldn't be written, 2 for a wrong command
-line and 141 when the reader of the output stops. A value that can't be read is
-marked in the listing, which goes on after it.
+line and 141 when the reader of the output stops. An array with fewer items than
+it declares and a list of fields that breaks after one of them are values that
+can't be read. What can't be read is marked (unreadable: ...) and the listing
+goes on. A struct that doesn't even start as a list of fields is marked (not a
+tagged property list: ...) and doesn't change the code, since Unreal writes some
+structs in its own way.
 ";
 
 /// What the command line asks for.

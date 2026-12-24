@@ -203,7 +203,11 @@ and `props` prints the GUID when there is one. A GUID is printed as Unreal print
 words as 32 hex digits, so it matches the one an asset exported by CUE4Parse shows, without the dashes. Games can append their own data after that, and
 `props` says how many bytes follow.
 `(N bytes after the fields aren't read)` marks a struct whose declared items end before its bytes do,
-so the listing of it may be missing fields. A compressed save cut in the middle of a chunk is an error.
+so the listing of it may be missing fields. `props` exits with status 1 when something is marked
+`(unreadable: ...)`, after listing the rest, and that covers an array with fewer items than it declares and
+a list of fields that breaks after one of them. `(not a tagged property list: ...)` marks a struct that
+doesn't start as a list of fields, such as a `GameplayTagContainer`, and leaves the status at 0. A
+compressed save cut in the middle of a chunk is an error.
 One cut right between two chunks looks complete, since the format doesn't store the total.
 Property tags of UE 5.4 and newer use a different layout and are refused.
 
