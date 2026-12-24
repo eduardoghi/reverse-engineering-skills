@@ -47,6 +47,16 @@ it also rules out reading the target with an interpreter started from inside its
    7z l setup.exe
    ```
 
+   `inno-unpack` exits with 0 only when the output has all that the command shows. Read stderr even then,
+   because a line there says that the file was cut short, that Setup takes files from outside the installer,
+   that some stored data belongs to no entry, that a file got another name or that something was added after
+   the end of the installer. That last one isn't normal in a published installer, so cut the bytes out, as in
+   `tail -c +$((0x1234 + 1)) setup.exe > added.bin`, and look at them like any other file. Its absence only
+   rules out a plain append, because whoever edits the installer can also make its sizes or a false signature
+   cover the bytes. With 1, `extract` skipped an encrypted file, found a wrong hash or couldn't check one, or
+   nothing matched `--only`. With 2, a part of the data or of the script can't be read or a file can't be
+   written, and what came out is the rest.
+
 3. **Read what the installer declares.** This is where most droppers show themselves, as a `[Run]` entry
    for something in `{tmp}`, a `Run` key in the registry, a file that lands in `{sys}` or a download. For
    NSIS, 7-Zip extracts the files but not the script, so use `nsis-script`, which prints each action. A
@@ -85,8 +95,10 @@ it also rules out reading the target with an interpreter started from inside its
    built by the script itself from single characters, so read `InitializeSetup` and `CurPageChanged`.
    A procedure with any name runs as an event when its header in `disasm` says `event InitializeWizard`
    (the `<event(...)>` attribute of Inno Setup 6), and `--proc InitializeWizard` lists it too.
-   If `disasm` exits with status 2, a procedure couldn't be decoded in full, so the script may do more
-   than the listing shows. Treat the analysis of the script as incomplete. A `goes to` line is a jump into
+   If `disasm` exits with status 2, a procedure couldn't be decoded in full or has an operator or a type that
+   isn't known, or the script is of a build that Setup doesn't run, so the script may do more than the listing
+   shows. Treat the analysis of the script as incomplete. `code` also exits with 2 when `[Code]` isn't a
+   compiled script, and `code --dump` still writes it, so read what it holds. A `goes to` line is a jump into
    the middle of an instruction, so it runs code that isn't listed, and it also ends with status 2.
 
    ```sh
@@ -139,7 +151,9 @@ it also rules out reading the target with an interpreter started from inside its
 
 6. **Unpack everything and classify by content.** Extensions lie, so sort by the first bytes. Anything
    that isn't the file type its name claims gets read. Every file that passes its hash also proves the
-   key, layout and decompression were right, which means no data was silently skipped.
+   key, layout and decompression were right. With status 0 and nothing in stderr, that is every file that
+   Setup can copy. It doesn't include the DLLs that `info` shows as `setup loads` or the engine. A damaged or
+   cut installer still gives the files that can be read, with status 2.
 
    ```sh
    inno-unpack extract setup.exe out --password SECRET

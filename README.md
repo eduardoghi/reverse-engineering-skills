@@ -89,7 +89,10 @@ and game files. New skills get added as they're needed.
   setup engine with the call filter undone (`engine`), and extracts the embedded files and verifies their
   hashes when supported (`extract`). `--password` decrypts formats from 6.4 on, including `Encryption=full`.
   A modified build is reported as such, and the fork of 6.4.2 that uses XXH32 is read in full. Use innoextract
-  for other formats older than 6.0 and for ARC4 encryption before 6.4.
+  for other formats older than 6.0 and for ARC4 encryption before 6.4. It exits with status 1 when `extract`
+  leaves out a file or can't check it and when nothing matches `--only`, and with status 2 when a part of the
+  installer can't be read, after showing or writing the rest. With status 0, a line in stderr says what isn't in
+  the output, such as files that Setup downloads or a program added after the end of the installer.
 - `bin/nsis-script` prints what an NSIS 3 Unicode installer does without running it, such as the files it
   extracts, what it runs and the registry keys it writes. 7-Zip extracts the files but doesn't show this.
 - `bin/hsp-unpack` reads standalone AX files from the official Windows HSP releases through 3.7 and DPMX
