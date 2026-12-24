@@ -99,6 +99,7 @@ and game files. New skills get added as they're needed.
   official runtime would open and exits with status 2 when that isn't certain. `--archive` reads the one at
   a given offset. Each command also exits with 2 when its output lacks something, such as a file that had to
   be written as stored or an instruction that it couldn't read, after giving all the rest.
+  `extract` decodes a file encrypted with `#epack` when the format of the file proves the key.
 
 - `bin/go-inspect` reads the Go metadata of ELF, PE and Mach-O executables from Go 1.2 to the newest
   release, with or without symbols, without running them. It prints the compiler version, module,
@@ -452,6 +453,23 @@ and the resulting CS address. Label operands resolve through OT. Module calls, D
 references resolve through the AX tables. COM methods are identified by their interface and slot.
 Loop back edges that depend on the active runtime loop and jumps through variables have no direct
 static target in the listing.
+
+`extract` takes the key of a file encrypted with `#epack` from the options of the runtime, and the
+`start.ax` that it decodes tells which of the two ways of the official runtimes makes it. That doesn't
+prove the content of another file, so `extract` counts one as decoded only when the decoded bytes follow
+a format from the first to the last. For a PNG and an Ogg file that includes every CRC, for a BMP, a
+RIFF, a MIDI or an icon the declared sizes, and for a GIF or a JPEG the blocks that lead from one to the
+next. A key comes down to two bytes and one of two ways to apply them, 131,072 in all. Each of
+these was tried on 750 files of public programs, and no wrong one gave any of these structures. Wrong
+keys do give texts, mostly for a file with few different bytes, so a text counts only when no other key
+gives one from its first 4096 bytes. This proves the key, not that the author packed a good file. A table
+of numbers, a short text or a text that starts as one of these formats, such as with `BM`, isn't proven.
+Such a file is written as stored with `.encrypted`, and what the key gives goes beside it with
+`.unconfirmed`. An `.ax` that decodes only with a key that the program isn't known to use gives two files
+too, with `.scrambled` and `.unconfirmed`. Trying the keys takes time, so an archive has a limit of 1024
+texts, and of 65,536 keys that read the first 64 bytes of one as text. The texts after either limit are
+written as unproven. When `start.ax` isn't encrypted, nothing tells which of the two ways is right, and one
+file can follow a format in one and hold something else in the other, so none is decoded.
 
 An AX header of `0x0360` can come from HSP 3.6 or 3.7. Automatic mode shows both interpretations
 when the mnemonic tables disagree. For example, `0x1e` is `resume` in 3.6 and `varprop` in 3.7. Use
