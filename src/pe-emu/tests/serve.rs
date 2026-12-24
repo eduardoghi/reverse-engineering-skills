@@ -515,7 +515,7 @@ fn a_handler_works_inside_many_calls() {
 }
 
 #[test]
-fn the_end_of_the_input_ends_a_waiting_handler() {
+fn the_end_of_the_input_inside_a_handler_is_an_error() {
     let pe = pe(&["c3"]);
     let mut emu = pe.emu();
     let on = json!({ "op": "on", "target": pe.at(0), "handler": 1 });
@@ -523,9 +523,12 @@ fn the_end_of_the_input_ends_a_waiting_handler() {
         json!({ "op": "call", "addr": pe.at(0) }),
         json!({ "op": "calls", "addr": pe.at(0), "cases": [[], []] }),
     ] {
-        let replies = talk(&mut emu, &[on.clone(), op]);
-        assert_eq!(replies.len(), 2);
-        assert_eq!(replies[1]["handler"], 1);
+        let (input, mut output) = (format!("{on}\n{op}\n"), Vec::new());
+        let ended = serve(&mut emu, &mut input.as_bytes(), &mut output);
+        assert!(matches!(ended, Err(Error::Refused(text)) if text.contains("has no reply")));
+        let replies = String::from_utf8(output).unwrap();
+        let last: Value = serde_json::from_str(replies.lines().nth(2).unwrap()).unwrap();
+        assert_eq!((replies.lines().count(), &last["handler"]), (3, &json!(1)));
     }
     assert_eq!(emu.read(pe.at(0), 1).unwrap(), [0xE9]);
 }

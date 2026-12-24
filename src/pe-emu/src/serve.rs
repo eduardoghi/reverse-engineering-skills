@@ -219,7 +219,8 @@ struct Session<'a> {
     ended: bool,
 }
 
-/// Serves the requests of the input until it ends.
+/// Serves the requests of the input until it ends. To end while a handler is waiting is an error, since its request
+/// gets no reply.
 pub fn serve(emu: &mut Emu, input: &mut dyn BufRead, output: &mut dyn Write) -> Result<()> {
     let mut session = Session {
         input,
@@ -241,7 +242,9 @@ pub fn serve(emu: &mut Emu, input: &mut dyn BufRead, output: &mut dyn Write) -> 
     while let Some(line) = session.line()? {
         let reply = line.and_then(|line| session.answer(emu, Fields::parse(&line)?));
         if session.ended {
-            break;
+            return refused(
+                "the input ended inside a handler, so the last request has no reply".into(),
+            );
         }
         session.reply(reply)?;
     }

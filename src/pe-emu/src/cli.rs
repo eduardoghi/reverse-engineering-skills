@@ -62,8 +62,8 @@ Options of diff, besides --pid, --process, --names, --max-memory and --max-secon
     --limit N                   how many functions to list, 100 by default
 
 The exit status is 0 when the function returned or diff compared all the code, 1 when the function stopped with a fault
-or diff couldn't compare all of it, 2 for a wrong command line or a file or process that can't be used, and 141 when the
-reader of the output stopped early.
+or diff couldn't compare all of it, 2 for a wrong command line, a file or process that can't be used, or an input of
+serve that ended inside a handler, and 141 when the reader of the output stopped early.
 ";
 
 const MAX_NAMES_FILE: u64 = 256 << 20;
