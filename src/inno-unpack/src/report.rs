@@ -2,6 +2,8 @@
 
 use sha2::{Digest, Sha256};
 
+use crate::TOOL;
+use crate::common::complain;
 use crate::cursor::{u8_at, u32_at};
 use crate::error::Result;
 use crate::output::{Output, hex};
@@ -176,7 +178,21 @@ fn is_uninstaller(entry: &Entry) -> bool {
     entry.fixed.last() == Some(&1)
 }
 
+/// Says how much data no entry uses, since it is in the installer and what the command shows doesn't have it.
+fn complain_unused(setup: &Setup, what: &str) {
+    if setup.unused > 0 {
+        complain(
+            TOOL,
+            &format!(
+                "{} stored files belong to no entry, so Setup doesn't install them and they aren't {what}",
+                setup.unused
+            ),
+        );
+    }
+}
+
 pub fn list(setup: &Setup, out: &mut Output) -> Result<()> {
+    complain_unused(setup, "listed");
     for entry in setup.contents.sections.files.entries(setup) {
         let entry = entry?;
         let location = setup.file_location(&entry)?;

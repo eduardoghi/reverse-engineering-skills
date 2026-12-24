@@ -19,6 +19,8 @@ const WINDOW: usize = 1 << 20;
 pub struct Table {
     pub pos: u64,
     size: usize,
+    /// Size of the installer, without what comes after it, such as a signature.
+    total_size: u64,
     pub setup_offset: u64,
     /// Zero when the data is in setup-1.bin.
     pub data_offset: u64,
@@ -34,6 +36,7 @@ fn parse(raw: &[u8], pos: u64) -> Option<Table> {
         1 => Table {
             pos,
             size: 44,
+            total_size: short(16)?.into(),
             setup_offset: short(32)?.into(),
             data_offset: short(36)?.into(),
             checksum: None,
@@ -41,6 +44,7 @@ fn parse(raw: &[u8], pos: u64) -> Option<Table> {
         2 => Table {
             pos,
             size: 64,
+            total_size: long(16)?,
             setup_offset: long(40)?,
             data_offset: long(48)?,
             checksum: None,
@@ -114,6 +118,16 @@ pub fn find(source: &Source) -> Result<(Table, Checksum)> {
                         "this file has no PE headers, so Windows can't run it. \
                          The offset table at {:#x} was found by searching",
                         table.pos
+                    ),
+                );
+            }
+            if table.total_size > source.len {
+                complain(
+                    TOOL,
+                    &format!(
+                        "the file was cut short, it has {} of {} bytes. \
+                         Setup refuses it, and files may be missing from its data",
+                        source.len, table.total_size
                     ),
                 );
             }
