@@ -468,11 +468,21 @@ func (res *Result) resolveTextStart() {
 		res.TextStart = &Sourced{Value: "unknown", Source: "no symbol, moduledata, header field or text section", Inferred: true}
 		return
 	}
+	// Sources that disagree leave the addresses unproven, whichever of them is right.
 	if res.Module != nil && res.Module.Text != res.textStart {
 		res.warnf("moduledata.text %#x differs from the text start %#x", res.Module.Text, res.textStart)
+		res.contradict("moduledata.text")
 	}
 	if t.TextStart != 0 && t.TextStart != res.textStart {
 		res.warnf("pclntab header textStart %#x differs from the text start %#x", t.TextStart, res.textStart)
+		res.contradict("the textStart field of the pclntab header")
+	}
+}
+
+func (res *Result) contradict(source string) {
+	if !res.TextStart.Inferred {
+		res.TextStart.Source += ", which " + source + " contradicts"
+		res.TextStart.Inferred = true
 	}
 }
 

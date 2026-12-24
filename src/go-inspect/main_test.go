@@ -631,6 +631,18 @@ func TestEmptyName(t *testing.T) {
 	}
 }
 
+func TestTextStartSourcesThatDisagree(t *testing.T) {
+	path := patched(t, linux386, func(b []byte, res *inspect.Result) { set(headerWord(b, res, 2), 0x1234) })
+	code, out, stderr := cli("names", path)
+	if code != exitRefused || out != "" || !strings.Contains(stderr, "which the textStart field of the pclntab header contradicts") {
+		t.Errorf("names: exit %d, %d bytes out, stderr %q", code, len(out), stderr)
+	}
+	code, _, stderr = cli("funcs", path)
+	if code != exitOK || !strings.Contains(stderr, "inferred text start") {
+		t.Errorf("funcs: exit %d, stderr %q", code, stderr)
+	}
+}
+
 func TestInfoWithDamagedBuildInformation(t *testing.T) {
 	// Go 1.18 and later keep the module text inline, ending with a line break and a sentinel.
 	inline := patched(t, "go1.27.4-windows-amd64-strip.exe", func(b []byte, _ *inspect.Result) {
