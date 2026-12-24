@@ -153,7 +153,7 @@ pub struct References {
     strings: Vec<(usize, usize)>,
     doubles: Vec<u32>,
     /// How many references to a string lead to none.
-    pub lost: u32,
+    pub lost: u64,
 }
 
 impl References {

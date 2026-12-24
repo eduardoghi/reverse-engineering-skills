@@ -23,6 +23,14 @@ const CHUNK: u64 = 1 << 20;
 
 static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 
+/// What isn't in `folder` as the archive has it.
+pub struct Extracted {
+    /// Files that didn't decode.
+    pub stored: u64,
+    /// Files with another name.
+    pub renamed: u64,
+}
+
 /// Writes every entry to `folder` and reports the ones that aren't what their name says.
 pub fn extract(
     source: &mut Source,
@@ -30,7 +38,7 @@ pub fn extract(
     entries: &[Entry],
     folder: &Path,
     out: &mut Output<impl Write>,
-) -> Result<()> {
+) -> Result<Extracted> {
     if entries.iter().map(|entry| entry.size).sum::<u64>() > source.len() {
         return Err(
             "the files of the archive overlap and add up to more than the whole file".into(),
@@ -41,7 +49,7 @@ pub fn extract(
     let _ = ctrlc::try_set_handler(|| INTERRUPTED.store(true, Ordering::Relaxed));
     fs::create_dir_all(folder).map_err(not_written(folder))?;
     let mut taken = HashMap::new();
-    let mut kept = Vec::new();
+    let (mut kept, mut moved, mut renamed) = (Vec::new(), Vec::new(), 0);
     for entry in entries {
         stop_when_interrupted()?;
         let (mut script, mut mark) = (None, entry.encrypted.then_some(ENCRYPTED));
@@ -59,16 +67,22 @@ pub fn extract(
         // The bytes aren't the file, so its name mustn't make them look like it.
         let suffix = mark.map_or("", |(suffix, _)| suffix);
         let name = unique_name(&(safe_name(&entry.name) + suffix), &mut taken);
+        let is_renamed = name.strip_suffix(suffix) != Some(&entry.name);
         let path = folder.join(&name);
         let failed = not_written(&path);
         write_file(&path, input, failed, |mut file| match &script {
             Some(data) => file.write_all(data).map_err(failed),
             None => copy(source, entry, file, failed),
         })?;
-        kept.extend(mark.map(|(_, reason)| (&entry.name, reason, name)));
+        renamed += u64::from(is_renamed);
+        match mark {
+            Some((_, reason)) => kept.push((&entry.name, reason, name)),
+            None if is_renamed => moved.push((&entry.name, name)),
+            None => {}
+        }
     }
     let folder = escape_os(folder.as_os_str());
-    let (count, stored) = (entries.len(), kept.len());
+    let (count, stored) = (entries.len(), kept.len() as u64);
     out.line(&format!("{count} files written to {folder}"))?;
     for (name, reason, written) in kept {
         let (name, written) = (escape(name), escape(&written));
@@ -76,13 +90,11 @@ pub fn extract(
             "{name} {reason} and was written as stored, as {written}"
         ))?;
     }
-    if stored > 0 {
-        let message = format!(
-            "the extraction is incomplete, with {stored} of {count} files written as stored"
-        );
-        return Err(message.into());
+    for (name, written) in moved {
+        let (name, written) = (escape(name), escape(&written));
+        out.line(&format!("{name} was written as {written}"))?;
     }
-    Ok(())
+    Ok(Extracted { stored, renamed })
 }
 
 fn copy(

@@ -108,6 +108,8 @@ class InstructionProblem(HspError):
     """An operand problem confined to one instruction, which the listing marks and continues past."""
 
 
+# others has the offsets of the archives left out, and unused how many bytes no file has and where the first one is.
+Archive = namedtuple("Archive", "entries name_warning doubt others unused")
 Entry = namedtuple("Entry", "name encrypted offset size cipher")
 Function = namedtuple("Function", "library subid param_start param_count name stack_size target flags")
 # Token values follow OpenHSP hsp3struct.h and hspvar_core.h. The notices are in hsp-opcodes.tsv.
@@ -263,34 +265,28 @@ def choose_name_encoding(names):
 
 
 def read_archive(data, chosen=None, name_encoding="auto"):
-    """Return the entries of the DPMX archive that the runtime opens, or of the chosen one, and a warning on their names."""
+    """Read the DPMX archive that the runtime opens, or the chosen one, which can have a doubt on whether it runs."""
     if chosen is not None and data[chosen:chosen + len(ARCHIVE_ID)] != ARCHIVE_ID:
         raise HspError(f"there is no DPMX archive at {chosen:#x}")
     archives = list(startable_archives(data)) if chosen is None else [(chosen, ARCHIVE_ID)]
     if len(archives) > 1:
-        more = f" and {len(archives) - LISTED_ARCHIVES} more" if len(archives) > LISTED_ARCHIVES else ""
         raise HspError("the runtime opens one archive and this file has more than one with start.ax, so the others may be "
                        "decoys or belong to another program inside this one. Look at each of them with --archive=OFFSET, at "
-                       + ", ".join(f"{pos:#x}" for pos, _ in archives[:LISTED_ARCHIVES]) + more)
+                       + listed([pos for pos, _ in archives]))
     if archives and archives[0][1] == PACK2_ID:
         raise HspError(PACK2_REFUSED)
-    options = None
+    options = doubt = None
     if archives and data[:2] == b"MZ":
         block = runtime_options(data)
         options = data[block:block + OPTIONS_SIZE] if block is not None else None
-    if archives and chosen is None and data[:2] == b"MZ":
-        if options is None:
-            raise HspError("the runtime was compressed or changed, or isn't an official one, so the archive at "
-                           f"{archives[0][0]:#x} may not be what it starts. Look at it with --archive=OFFSET")
-        if opened_offset(options) != archives[0][0]:
-            raise HspError(f"the options of the runtime don't point to the archive at {archives[0][0]:#x}, so it may start "
-                           "another file, such as a start.ax or a data.dpm beside it")
-        if not adds_up(data, archives[0][0], options):
-            raise HspError(f"the archive at {archives[0][0]:#x} doesn't add up to the checksum in the options of the "
-                           "runtime, so the program stops before its script. Look at it with --archive=OFFSET")
+        doubt = runtime_doubt(data, archives[0][0], options)
+        if doubt and chosen is None:
+            raise HspError(f"{doubt}. Look at it with --archive=OFFSET")
+    others = []
     if not archives:
         # Without start.ax nothing here runs, but the files can still be listed.
-        archives = [(pos, ARCHIVE_ID) for pos in plain_archives(data)][:1]
+        archives = [(pos, ARCHIVE_ID) for pos in plain_archives(data)]
+        others = [pos for pos, _ in archives[1:]]
     if not archives:
         raise HspError(PACK2_REFUSED if has_pack2(data) else "no DPMX archive found, this isn't an HSP executable")
     pos = archives[0][0]
@@ -315,11 +311,63 @@ def read_archive(data, chosen=None, name_encoding="auto"):
             raise HspError(f"{escape(name)} runs past the end of the file")
         cipher = None if key is None else (key, data_size, encrypted)
         entries.append(Entry(name, bool(encrypted), pos + data_offset + offset, size, cipher))
-    if options and chosen is None and not runtime_reads_script(data, script_entry(entries)):
+    script = next((entry for entry in entries if entry.name == "start.ax"), None)
+    if script and script.cipher and not doubt and not runtime_reads_script(data, script):
         # The runtime checks only the first four bytes, so a script of another size than it declares can still start.
-        raise HspError(f"start.ax in the archive at {pos:#x} doesn't give the runtime a script of the size that it declares, so "
-                       "this can't tell what the program runs. Look at it with --archive=OFFSET")
-    return entries, warning
+        doubt = (f"start.ax in the archive at {pos:#x} doesn't give the runtime a script of the size that it declares, so this "
+                 "can't tell what the program runs")
+        if chosen is None:
+            raise HspError(f"{doubt}. Look at it with --archive=OFFSET")
+    spans = merged_spans(entries)
+    # An archive inside a file of this one comes out with that file.
+    others = [other for other in others if not in_spans(other, spans)]
+    return Archive(entries, warning, doubt, others, unused_bytes(spans, pos + 16 + count * ENTRY_SIZE, len(data)))
+
+
+def merged_spans(entries):
+    """Start and end of each run of bytes that the files take, in order."""
+    spans = []
+    for start, end in sorted((entry.offset, entry.offset + entry.size) for entry in entries if entry.size):
+        if spans and start <= spans[-1][1]:
+            spans[-1][1] = max(spans[-1][1], end)
+        else:
+            spans.append([start, end])
+    return spans
+
+
+def in_spans(pos, spans):
+    index = bisect_right(spans, pos, key=lambda span: span[0]) - 1
+    return index >= 0 and pos < spans[index][1]
+
+
+def unused_bytes(spans, start, end):
+    """How many bytes from start to end no file has, and the offset of the first one."""
+    count, first = 0, None
+    for begin, stop in [*spans, (end, end)]:
+        if begin > start:
+            count += begin - start
+            first = start if first is None else first
+        start = max(start, stop)
+    return count, first
+
+
+def runtime_doubt(data, pos, options):
+    """Why the runtime with these options may not start what the archive at pos holds, or None when it does."""
+    if options is None:
+        return ("the runtime was compressed or changed, or isn't an official one, so the archive at "
+                f"{pos:#x} may not be what it starts")
+    if opened_offset(options) != pos:
+        return (f"the options of the runtime don't point to the archive at {pos:#x}, so it may start another file, such as a "
+                "start.ax or a data.dpm beside it")
+    if not adds_up(data, pos, options):
+        return (f"the archive at {pos:#x} doesn't add up to the checksum in the options of the runtime, so the program stops "
+                "before its script")
+    return None
+
+
+def listed(offsets):
+    more = f" and {len(offsets) - LISTED_ARCHIVES} more" if len(offsets) > LISTED_ARCHIVES else ""
+    return ", ".join(f"{pos:#x}" for pos in offsets[:LISTED_ARCHIVES]) + more
 
 
 def plain_archives(data):
@@ -1240,22 +1288,43 @@ def script_entry(entries):
     raise HspError("the archive holds no compiled script named start.ax")
 
 
+def warn(message):
+    print(f"hsp-unpack warning. {message}", file=sys.stderr)
+
+
 def read_named_archive(data, args):
-    entries, warning = read_archive(data, args.archive, args.name_encoding)
-    if warning:
-        print(f"hsp-unpack warning. {warning}. Use --name-encoding to override", file=sys.stderr)
-    return entries
+    archive = read_archive(data, args.archive, args.name_encoding)
+    if archive.doubt:
+        warn(archive.doubt)
+    if archive.name_warning:
+        warn(f"{archive.name_warning}. Use --name-encoding to override")
+    count, first = archive.unused
+    if count and not archive.others:
+        warn(f"{counted(count, 'byte')} after the table of the archive, from {first:#x} on, {'is' if count == 1 else 'are'} in none "
+             "of its files")
+    return archive
+
+
+def left_out(offsets):
+    """What to say about the archives that a command didn't read."""
+    count = "is 1 more archive" if len(offsets) == 1 else f"are {len(offsets)} more archives"
+    return f"there {count} in the file. Look at each of them with --archive=OFFSET, at {listed(offsets)}"
 
 
 def command_list(data, args):
-    for entry in read_named_archive(data, args):
+    archive = read_named_archive(data, args)
+    for entry in archive.entries:
         print(f"{entry.size}\t{escape(entry.name)}" + ("\tencrypted" if entry.encrypted else ""))
+    if archive.others:
+        raise HspError(f"the list is incomplete, since {left_out(archive.others)}")
 
 
 def decode_ax_input(data, chosen=None):
     if not data.startswith(SCRIPT_ID):
-        entries, _ = read_archive(data, chosen)
-        entry = script_entry(entries)
+        archive = read_archive(data, chosen)
+        entry = script_entry(archive.entries)
+        if archive.doubt:
+            warn(archive.doubt)
         return decode_script(data[entry.offset:entry.offset + entry.size], entry.cipher)
     return decode_script(data)
 
@@ -1263,10 +1332,9 @@ def decode_ax_input(data, chosen=None):
 def warn_encoding(script, candidate_warning=None):
     for warning in (script.encoding_warning, candidate_warning):
         if warning:
-            print(f"hsp-unpack warning. {warning}. Use --encoding to override", file=sys.stderr)
+            warn(f"{warning}. Use --encoding to override")
     if script.metadata_encoding_warning:
-        print(f"hsp-unpack warning. {script.metadata_encoding_warning}. Use --metadata-encoding to override",
-              file=sys.stderr)
+        warn(f"{script.metadata_encoding_warning}. Use --metadata-encoding to override")
 
 
 def counted(count, noun):
@@ -1336,8 +1404,8 @@ def command_disasm(data, args):
         print(line)
     unread = disassembly.unread
     if unread["plug-in"]:
-        print(f"hsp-unpack warning. {counted(unread['plug-in'], 'opcode')} of plug-ins in the listing. Only the DLL of each "
-              "plug-in tells what its opcodes do", file=sys.stderr)
+        warn(f"{counted(unread['plug-in'], 'opcode')} of plug-ins in the listing. Only the DLL of each plug-in tells what its "
+             "opcodes do")
     problems = len(disassembly.problems)
     found = [f"{counted(problems, 'instruction')} with operand problems"] if problems else []
     found += [counted(unread[kind], kind) for kind in ("unknown opcode", "invalid reference") if unread[kind]]
@@ -1370,12 +1438,13 @@ def unique_name(name, taken):
 
 
 def command_extract(data, args):
-    entries = read_named_archive(data, args)
+    archive = read_named_archive(data, args)
+    entries = archive.entries
     if sum(entry.size for entry in entries) > len(data):
         raise HspError("the files of the archive overlap and add up to more than the whole file")
     os.makedirs(args.dir, exist_ok=True)
     taken = {}
-    kept = []
+    kept, renamed = [], []
     for entry in entries:
         blob = data[entry.offset:entry.offset + entry.size]
         suffix = reason = ""
@@ -1389,6 +1458,8 @@ def command_extract(data, args):
             # The bytes aren't the file, so its name mustn't make them look like it.
             suffix, reason = ENCRYPTED_SUFFIX, "is encrypted with #epack"
         written = unique_name(safe_name(entry.name) + suffix, taken)
+        if written != entry.name + suffix:
+            renamed.append((entry.name, reason, written))
         if reason:
             kept.append((entry.name, reason, written))
         with open(os.path.join(args.dir, written), "wb") as output:
@@ -1396,8 +1467,18 @@ def command_extract(data, args):
     print(f"{len(entries)} files written to {escape(args.dir)}")
     for name, reason, written in kept:
         print(f"{escape(name)} {reason} and was written as stored, as {escape(written)}")
+    for name, reason, written in renamed:
+        if not reason:
+            print(f"{escape(name)} was written as {escape(written)}")
+    if renamed:
+        warn(f"{counted(len(renamed), 'file')} got another name, since the one in the archive is repeated or isn't safe to write")
+    missing = []
     if kept:
-        raise HspError(f"the extraction is incomplete, with {len(kept)} of {len(entries)} files written as stored")
+        missing.append(f"with {len(kept)} of {len(entries)} files written as stored")
+    if archive.others:
+        missing.append(f"since {left_out(archive.others)}")
+    if missing:
+        raise HspError(f"the extraction is incomplete, {', and '.join(missing)}")
 
 
 def main():

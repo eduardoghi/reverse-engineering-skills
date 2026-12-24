@@ -4,6 +4,7 @@ use std::fmt::Write as _;
 use std::io::Write;
 
 use crate::ax::{LIBDAT_COM, LIBDAT_DLL, PLUGIN_LOADED, Script};
+use crate::counted;
 use crate::error::Result;
 use crate::output::Output;
 use crate::text::{Encoding, escape};
@@ -86,10 +87,9 @@ pub fn write(
     match references.lost {
         0 => Ok(()),
         lost => {
-            let plural = if lost == 1 { "" } else { "s" };
+            let lost = counted(lost, "reference");
             let message = format!(
-                "the report is incomplete, with {lost} reference{plural} of the bytecode that no \
-                 string of DS has"
+                "the report is incomplete, with {lost} of the bytecode that no string of DS has"
             );
             Err(message.into())
         }

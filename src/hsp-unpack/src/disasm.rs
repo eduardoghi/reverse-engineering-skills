@@ -7,6 +7,7 @@ use std::io::Write;
 use crate::ax::{LIBDAT_COM, PLUGIN_LOADED, Plugin, Script};
 use crate::bytes::i32_at;
 use crate::common::{float, quote};
+use crate::counted;
 use crate::error::Result;
 use crate::mnemonics::Mnemonics;
 use crate::output::Output;
@@ -35,18 +36,13 @@ pub struct Disassembly<'s, 'a> {
 /// What the listing can't tell, counted as its lines come out.
 #[derive(Default)]
 struct Unread {
-    opcodes: Cell<u32>,
-    references: Cell<u32>,
-    of_plugins: Cell<u32>,
+    opcodes: Cell<u64>,
+    references: Cell<u64>,
+    of_plugins: Cell<u64>,
 }
 
-fn count(what: &Cell<u32>) {
+fn count(what: &Cell<u64>) {
     what.set(what.get() + 1);
-}
-
-fn counted(count: u32, noun: &str) -> String {
-    let plural = if count == 1 { "" } else { "s" };
-    format!("{count} {noun}{plural}")
 }
 
 impl<'s, 'a> Disassembly<'s, 'a> {
@@ -106,13 +102,13 @@ impl<'s, 'a> Disassembly<'s, 'a> {
     /// Fails if the listing marked anything, once it is written.
     pub fn finish(&self) -> Result<()> {
         let problems =
-            counted(self.problems.len() as u32, "instruction") + " with operand problems";
+            counted(self.problems.len() as u64, "instruction") + " with operand problems";
         let [opcodes, references] = [
             (&self.unread.opcodes, "unknown opcode"),
             (&self.unread.references, "invalid reference"),
         ]
         .map(|(count, noun)| (count.get(), counted(count.get(), noun)));
-        let found = [(self.problems.len() as u32, problems), opcodes, references];
+        let found = [(self.problems.len() as u64, problems), opcodes, references];
         let found: Vec<_> = found.into_iter().filter(|(count, _)| *count > 0).collect();
         let Some(((_, last), others)) = found.split_last() else {
             return Ok(());
