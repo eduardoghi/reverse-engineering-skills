@@ -192,6 +192,11 @@ ue-save props slot1.sav --oodle "$OODLE" --depth 2    # fields of structs and st
 ue-save unpack slot1.sav slot1.gvas --oodle "$OODLE"  # the plain GVAS, for a hex editor
 ```
 
+`props` decodes numbers, booleans, texts, names, enums and the structs that Unreal writes as raw
+bytes, and counts the items of arrays. Object and soft object references, texts (`TextProperty`),
+maps, sets and delegates show only their type and size. Their values are in the save, so read their
+bytes in the output of `unpack` when one matters.
+
 `OODLE` is the path of the library the exporter downloaded. Don't use one that came with the save, since
 its code runs. `ue-save` reads the custom version block from save
 version 2 on, as the format says, but one game built on UE 4.11 had no block in its header. A class

@@ -53,7 +53,10 @@ props prints the GVAS header and the top-level properties, one per line with
 name, type, size and value. Simple values are decoded, structs and arrays show
 their type and size. With --depth N, the fields of structs and of arrays of
 structs are listed N levels deep. The GUID of the save object follows when it
-has one, and any bytes after the object are counted.
+has one, and any bytes after the object are counted. Properties of other types,
+such as ObjectProperty, SoftObjectProperty, TextProperty, MapProperty,
+SetProperty and the delegates, show only their type and size. Their values are
+in the save and aren't read, and no mark or message says it.
 
 A save written by Unreal's SaveGame system starts with GVAS. Games may put it
 inside their own header and compress it in Unreal's chunk format, a 64-bit tag

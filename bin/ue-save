@@ -16,6 +16,12 @@ that ends in the middle of a chunk is an error, but one cut right between
 two chunks looks complete to unpack, since the format doesn't store the
 total.
 
+props decodes numbers, booleans, texts, names, enums and the structs that
+Unreal writes as raw bytes, and counts the items of arrays. Properties of other
+types, such as ObjectProperty, SoftObjectProperty, TextProperty, MapProperty,
+SetProperty and the delegates, show only their type and size. Their values are
+in the save and aren't read, and no mark or message says it.
+
 The exit status of props is 0 when nothing had to be marked as unreadable and
 1 when a value can't be read, which includes an array with fewer items than it
 declares and a list of fields that breaks after one of them. What can't be
@@ -522,8 +528,11 @@ def main():
                                    "structs and arrays show their type and size. With --depth N, the "
                                    "fields of structs and of arrays of structs are listed N levels deep. "
                                    "The GUID of the save object follows when it has one, and any bytes "
-                                   "after the object are counted. The exit status is 1 when a value "
-                                   "can't be read.")
+                                   "after the object are counted. Properties of other types, such as "
+                                   "ObjectProperty, SoftObjectProperty, TextProperty, MapProperty, "
+                                   "SetProperty and the delegates, show only their type and size, and "
+                                   "their values aren't read. The exit status is 1 when a value can't "
+                                   "be read.")
     p.add_argument("file")
     p.add_argument("--oodle", metavar="LIB", help="Oodle library for Oodle-compressed blocks")
     p.add_argument("--depth", type=int, default=0, help="levels of struct fields to list (default 0)")
