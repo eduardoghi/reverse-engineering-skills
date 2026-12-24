@@ -16,6 +16,7 @@ exit /b 127
 
 :rust
 if not exist "%native_exe%" goto missing
+for %%F in ("%native_exe%") do if "%%~zF"=="0" goto missing
 if not exist "%native_bin%..\.git" goto run
 if not defined native_python goto nopython
 "%native_python%" "%native_source%\native\build.py" --check --target windows-amd64 %native_tool% >&2 || exit /b 127
@@ -25,9 +26,29 @@ set "native_script="
 goto last
 
 :missing
->&2 echo %native_tool%: there is no executable for Windows. To build it, run: python "%native_source%\native\build.py" %native_tool%
-if "%native_backend%"=="rust" exit /b 127
->&2 echo %native_tool%: using the Python version
+if "%native_backend%"=="rust" (
+    >&2 echo %native_tool%: there is no executable for Windows. To build it, which needs Rust, run: python "%native_source%\native\build.py" %native_tool%
+    exit /b 127
+)
+if not defined native_python (
+    >&2 echo %native_tool%: there is no executable for Windows, and python.exe is not on PATH to run the Python version
+    exit /b 127
+)
+if not exist "%native_bin%native\release.json" goto copy
+>&2 echo %native_tool%: the executable for Windows is missing or damaged, so the Python version runs. Install the plugin again
+goto python
+
+rem Nobody expects an executable in a copy that isn't a release, so only the first call says it. A directory
+rem remembers that, and where it can't be created every call says it.
+:copy
+set "native_once="
+if not defined TEMP goto unbuilt
+if not exist "%TEMP%\" goto unbuilt
+mkdir "%TEMP%\%native_tool%-python" 2>nul && set "native_once= This is said once."
+if defined native_once goto unbuilt
+if exist "%TEMP%\%native_tool%-python\" goto python
+:unbuilt
+>&2 echo %native_tool%: there is no executable for Windows, so the Python version runs.%native_once% To build it, which needs Rust, run: python "%native_source%\native\build.py" %native_tool%
 
 :python
 if not exist "%native_reference%" (
