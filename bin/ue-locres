@@ -196,6 +196,7 @@ def main():
     head, tail = __doc__.split("\n\n", 1)
     ap = argparse.ArgumentParser(prog="ue-locres", description=head, epilog=tail,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--version", action="version", version="ue-locres (Python)", help="say which version runs and exit")
     ap.add_argument("file")
     ap.add_argument("texts", nargs="*", metavar="text", help="keep entries whose key or text contains it")
     args = ap.parse_args()

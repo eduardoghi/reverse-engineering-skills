@@ -248,7 +248,7 @@ fn main() -> ExitCode {
     let text = match cli::parse(std::env::args_os().skip(1)) {
         Ok(Command::Print { file, texts }) => return run(&file, &texts),
         Ok(Command::Help) => cli::HELP.to_owned(),
-        Ok(Command::Version) => format!("{TOOL} {}\n", env!("CARGO_PKG_VERSION")),
+        Ok(Command::Version) => format!("{TOOL} {} (Rust)\n", env!("CARGO_PKG_VERSION")),
         Err(message) => return common::usage_error(TOOL, cli::USAGE, &format!("error: {message}")),
     };
     match common::stdout().and_then(|mut out| out.write_all(text.as_bytes())) {
