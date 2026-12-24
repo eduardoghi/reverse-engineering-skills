@@ -281,6 +281,8 @@ class LauncherTests(ExampleTests):
 
         def test_a_system_that_the_releases_do_not_have_says_it_once(self):
             for shell in self.SHELLS:
+                if self.launch("-c", "uname", command=shell, PATH=self.system("of PATH"))[1] != "of PATH\n":
+                    continue  # The busybox of Ubuntu runs its own uname
                 for name in ("Darwin arm64", "Linux aarch64", "FreeBSD amd64"):
                     with self.subTest(shell, system=name):
                         place, options = self.fall_back(), {"command": [*shell, self.launcher], "PATH": self.system(name)}
