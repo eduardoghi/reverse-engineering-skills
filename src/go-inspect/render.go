@@ -326,7 +326,7 @@ var fieldSources = map[string]string{
 	"va":          "function table entry plus the text start for Go 1.18 and later, null when the text start is unknown. The addresses field says whether the text start is confirmed or inferred",
 	"rva":         "va minus file.image_base, null below the image base",
 	"file_offset": "va mapped through the loadable regions of the container, null when no file bytes back it",
-	"end":         "entry of the next function in the table, so it includes alignment padding. Null when the table gives no larger entry",
+	"end":         "next larger entry in the table, so it includes alignment padding. Null when the table gives no larger entry",
 	"size":        "end minus va",
 	"name":        "function name table, null when unreadable",
 	"package":     "inferred from the name with the rules of debug/gosym, and empty for compiler generated names",

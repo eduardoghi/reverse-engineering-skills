@@ -70,7 +70,7 @@ value, whether it was read from the file or inferred.
    - Functions the compiler inlined everywhere have no entry, so a small helper you see in the
      source may be missing. The pclntab of Go 1.18 to 1.21 writes the type arguments of generic
      instances as `[...]`.
-   - `end` is the entry of the next function, so the size includes alignment padding.
+   - `end` is the next larger entry in the table, so the size includes alignment padding.
    - Text output writes control characters and bytes that are not UTF-8 in names and paths as
      `\xNN`, so a hostile file can't drive the terminal. Read the exact names from the JSON.
    - Functions of C code linked with cgo are not in the table. Their Go stubs are, as

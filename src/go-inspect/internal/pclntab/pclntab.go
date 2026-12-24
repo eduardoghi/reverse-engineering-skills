@@ -334,8 +334,8 @@ func (p Problem) Messages() []string {
 // Listing.Name and Listing.File, so a listing costs a fixed amount of memory per function.
 type Func struct {
 	// Entry and End are addresses for the 1.2 and 1.16 layouts and offsets from the start of the
-	// text for 1.18 and later. End is the entry of the next function in the table (the last one
-	// uses the end PC that closes the table), so it includes any padding after the code.
+	// text for 1.18 and later. End is the next larger entry in the table (the last one uses the
+	// end PC that closes the table), so it includes any padding after the code.
 	Entry, End       uint64
 	HasEnd           bool
 	HasName, HasFile bool
@@ -434,7 +434,7 @@ func (t *Table) FirstFuncs(n int) *Listing {
 		f.Entry = pc
 		if nextPC > pc {
 			f.End, f.HasEnd = nextPC, true
-		} else {
+		} else if nextPC < pc {
 			f.Problems |= ProblemEnd
 		}
 		switch {
@@ -491,6 +491,13 @@ func (t *Table) FirstFuncs(n int) *Listing {
 		} else if ok {
 			f.fileOff, f.HasFile = off, true
 			fileOffs = append(fileOffs, off)
+		}
+	}
+	// Names of C code for the same address, which race builds have, end where the last of them ends.
+	for i := n - 2; i >= 0; i-- {
+		if f, next := &l.Funcs[i], &l.Funcs[i+1]; f.Entry == next.Entry {
+			f.End, f.HasEnd = next.End, next.HasEnd
+			f.Problems |= next.Problems & ProblemEnd
 		}
 	}
 	filetab := t.filetab

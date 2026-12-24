@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/binary"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -11,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/eduardoghi/reverse-engineering-skills/src/go-inspect/internal/fixtures"
+	"github.com/eduardoghi/reverse-engineering-skills/src/go-inspect/internal/inspect"
 )
 
 func fixture(t *testing.T, name string) string {
@@ -335,5 +337,80 @@ func TestResourceSchema(t *testing.T) {
 	_, funcs, _ := cli("funcs", "--json", path)
 	if !strings.HasPrefix(funcs, "{\n  \"schema\": 1,") {
 		t.Errorf("funcs schema: %q", funcs[:40])
+	}
+}
+
+// patched writes a fixture with some bytes changed by change, which gets the bytes and the analysis
+// of the unchanged file.
+func patched(t *testing.T, name string, change func(b []byte, res *inspect.Result)) string {
+	t.Helper()
+	path := fixture(t, name)
+	res, _, err := analyzeFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, _ := os.ReadFile(path)
+	change(b, res)
+	if err := os.WriteFile(path, b, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+// The fixture of the Go 1.20 layout is 32-bit and little-endian, with header words for nfunc, nfiles,
+// textStart, funcnametab, cutab, filetab, pctab and pclntable.
+const linux386 = "go1.20.14-linux-386-strip"
+
+func headerWord(b []byte, res *inspect.Result, word int) []byte {
+	return b[res.Pclntab.Offset+8+4*uint64(word):][:4]
+}
+
+// recordField is field k of the record of function i, where field 0 is the entry and 1 the name.
+func recordField(b []byte, res *inspect.Result, i, k int) []byte {
+	data := b[res.Pclntab.Offset+uint64(binary.LittleEndian.Uint32(headerWord(b, res, 7))):]
+	record := binary.LittleEndian.Uint32(data[8*i+4:])
+	return data[record+4*uint32(k):][:4]
+}
+
+func set(field []byte, v uint32) { binary.LittleEndian.PutUint32(field, v) }
+
+// A race build has C++ constructors with two names for one address.
+func TestFunctionsAtTheSameAddress(t *testing.T) {
+	path := patched(t, linux386, func(b []byte, res *inspect.Result) {
+		entry := binary.LittleEndian.Uint32(recordField(b, res, 3, 0))
+		data := b[res.Pclntab.Offset+uint64(binary.LittleEndian.Uint32(headerWord(b, res, 7))):]
+		set(data[8*2:], entry)
+		set(recordField(b, res, 2, 0), entry)
+	})
+	code, out, stderr := cli("funcs", path)
+	if code != exitOK || stderr != "" || strings.Contains(out, "\t?\t") {
+		t.Errorf("exit %d, stderr %q", code, stderr)
+	}
+}
+
+// Neither of two functions at one address has an end when the next entry is before them. A last
+// function of no size, as C code of old cgo programs can be, has no end and no problem.
+func TestFunctionsWithoutAnEnd(t *testing.T) {
+	entries := func(b []byte, res *inspect.Result) []byte {
+		return b[res.Pclntab.Offset+uint64(binary.LittleEndian.Uint32(headerWord(b, res, 7))):]
+	}
+	shared := patched(t, linux386, func(b []byte, res *inspect.Result) {
+		data := entries(b, res)
+		// Functions 2 and 3 get one address, and function 4 one before it.
+		same := binary.LittleEndian.Uint32(recordField(b, res, 2, 0))
+		for i, v := range map[int]uint32{3: same, 4: 0} {
+			set(data[8*i:], v)
+			set(recordField(b, res, i, 0), v)
+		}
+	})
+	last := patched(t, linux386, func(b []byte, res *inspect.Result) {
+		data, n := entries(b, res), int(res.Table.NFunc)
+		copy(data[8*n:][:4], data[8*(n-1):][:4])
+	})
+	for path, want := range map[string]struct{ unknown, problems int }{shared: {2, 2}, last: {1, 0}} {
+		_, out, _ := cli("funcs", path)
+		if strings.Count(out, "\t?\t") != want.unknown || strings.Count(out, "so the end is unknown") != want.problems {
+			t.Errorf("%d ends unknown and %d problems, want %v", strings.Count(out, "\t?\t"), strings.Count(out, "so the end is unknown"), want)
+		}
 	}
 }
