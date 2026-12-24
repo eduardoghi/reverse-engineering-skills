@@ -308,6 +308,23 @@ mod tests {
     }
 
     #[test]
+    fn keys_are_tried_in_the_order_of_the_other_version() {
+        let keys: Vec<_> = every_key().collect();
+        for (at, xor, subtract, subtract_first) in [
+            (1, 1, 0, true),
+            (256, 0, 1, true),
+            (0x8001, 0, 1, false),
+            (0x8100, 1, 0, false),
+        ] {
+            let key = &keys[at];
+            assert_eq!(
+                (key.xor, key.subtract, key.subtract_first),
+                (xor, subtract, subtract_first)
+            );
+        }
+    }
+
+    #[test]
     fn the_key_of_the_runtime_is_made_as_its_code_does() {
         // The first is of a program that comes with HSP 3.1. A runtime without options has the key
         // of the last one.

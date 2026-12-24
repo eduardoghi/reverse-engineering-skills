@@ -728,20 +728,28 @@ class EncryptedFiles(ToolCase):
         self.assertEqual((written["over.txt.unconfirmed"], "over.txt" in written), (TEXT, False))
 
     def test_keys_over_the_limit_are_not_tried(self):
-        # Many wrong keys read a run of one character as a text, and only the end tells them apart.
-        plain = b" " * 62 + TEXT
-        names = [f"{number}.txt" for number in range(48)]
-        files = [*((name, plain) for name in names), ("last.txt", TEXT), ("a.png", PNG), ("start.ax", script())]
+        # Many wrong keys read a run of one character as a text, and only the end tells them apart. Some of them read the
+        # whole second text, so what it takes depends on the order of the keys.
+        texts = [b" " * 62 + TEXT, b" " * (40 + len(TEXT)) + TEXT[:22]]
+        names = [f"{number}.txt" for number in range(80)]
+        files = [*((name, texts[number % 2]) for number, name in enumerate(names)), ("last.txt", TEXT), ("a.png", PNG),
+                 ("start.ax", script())]
         table = list(hsp.runtime_tables(0, sum(len(blob) for _, blob in files), 1))[1]
-        tried = Counter()
-        proven = [name for name in names if hsp.is_only_text(hide(plain, table), table, tried)]
-        self.assertEqual(proven, names[:len(proven)])
-        self.assertIn(len(proven), range(1, 48))
+        taken = []
+        for text in texts:
+            tried = Counter()
+            hsp.is_only_text(hide(text, table), table, tried)
+            taken.append(tried["key"])
+        self.assertEqual(taken, [1708, 834])
+        for room, is_proven in ((taken[0], True), (taken[0] - 1, False)):
+            self.assertEqual(hsp.is_only_text(hide(texts[0], table), table, Counter(key=65536 - room)), is_proven)
         code, _, err, written = self.extract(pack(runtime_image(), archive(files, [name for name, _ in files])))
+        # Twenty-five of each and one more of the first take 65,258 keys.
+        proven = names[:51:2]
         self.assertEqual(code, 2)
         self.assertEqual({name.removesuffix(".unconfirmed") for name in written if name.endswith(".unconfirmed")},
-                         {*names[len(proven):], "last.txt"})
-        self.assertIn(f"with {49 - len(proven)} of 51 files written as stored\n", err)
+                         {*names, "last.txt"} - {*proven})
+        self.assertIn(f"with {81 - len(proven)} of 83 files written as stored\n", err)
         self.assertEqual(written["a.png"], PNG)
 
     def test_every_key_is_tried_on_a_text(self):
