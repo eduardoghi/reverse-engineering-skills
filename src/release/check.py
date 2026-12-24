@@ -5,7 +5,8 @@
 
 pin    the pull request changes nothing but the release, which comes from main and doesn't go back
 tree   building the release again from its source commit gives the published tree
-suite  the published files match their checksums, and pass the test suite of their source commit
+suite  the published files match their checksums, and pass the test suite of their source commit, which also
+       runs the tests of each tool in Rust through its launcher
 
 A pull request that stops installing releases, or changes anything else in the marketplace file, fails too.
 
@@ -27,6 +28,7 @@ import sys
 import tempfile
 from pathlib import Path
 
+import container
 from release import ROOT, VERSION, git, line, newer
 
 MARKETPLACE = ".claude-plugin/marketplace.json"
@@ -180,6 +182,13 @@ def check_suite(dist, new, work):
     print(f"check: {len(sums)} files match SHA256SUMS", flush=True)
     shutil.copytree(source_clone(release_of(dist, new["sha"])["commit"], work / "source") / "tests", plugin / "tests")
     subprocess.run([sys.executable, "tests/run_ci.py"], cwd=plugin, check=True)
+    system = "windows" if os.name == "nt" else "linux"
+    for name, tool in container.switched(plugin).items():
+        if system in tool.systems:
+            launcher = plugin / "bin" / (name + ".cmd" if os.name == "nt" else name)
+            # Without this a launcher that finds no executable could run the Python code.
+            env = {**os.environ, name.upper().replace("-", "_") + "_BACKEND": "rust"}
+            subprocess.run([sys.executable, "src/native/suite.py", name, "--exe", str(launcher)], cwd=plugin, env=env, check=True)
 
 
 def main():

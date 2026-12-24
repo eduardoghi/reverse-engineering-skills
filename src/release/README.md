@@ -55,7 +55,8 @@ image that the tools in Rust were built in.
 
 - Git checks the commit in `marketplace.json` during an installation.
 - The `Release` check builds the source commit again with its own `release.py` and compares the whole Git
-  tree, then compares the files with `SHA256SUMS` and runs the test suite on them, on Linux and Windows.
+  tree, then compares the files with `SHA256SUMS` and runs the test suite on them, on Linux and Windows. Each tool
+  in Rust also runs its own tests there, through its launcher and with the published executable.
 - Anyone can check an installed copy with `sha256sum -c --quiet SHA256SUMS` in its directory.
 
 A program that reads `release.json` has to ignore the fields that it doesn't know, because a later release
