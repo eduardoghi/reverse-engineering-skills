@@ -898,6 +898,24 @@ class Extraction(ToolCase):
         self.assertEqual(code, 2)
         self.assertIn("incomplete, with 3 of 5 files written as stored\n", err)
 
+    def test_scrambled_start_without_mark_or_runtime_is_told(self):
+        plain = script()
+        hidden = scramble(plain, 13, 186, -1)
+        for name, stored, encrypted, is_told in (("scrambled", hidden, (), True), ("plain", plain, (), False),
+                                                 ("marked", plain, ["start.ax"], False)):
+            path = self.write(archive([("start.ax", stored)], encrypted))
+            for command in ("list", "script", "extract"):
+                with self.subTest(name=name, command=command), tempfile.TemporaryDirectory(dir=self.folder.name) as target:
+                    code, _, err = self.run_tool(command, path, *([target] if command == "extract" else []))
+                    self.assertEqual((code, err.count("\n")), (0, int(is_told)), err)
+                    self.assertEqual("an official runtime would read start.ax in the archive at 0x0 as stored and wouldn't start it\n"
+                                     in err, is_told)
+                    if command == "extract":
+                        self.assertEqual((Path(target) / "start.ax").read_bytes(), plain)
+        # One that doesn't decode isn't a script of this HSP, and another runtime can start it.
+        path = self.write(archive([("start.ax", b"HSP2" + plain[4:])]))
+        self.assertEqual(self.run_tool("list", path, "--archive=0")[::2], (0, ""))
+
     def test_japanese_names_are_read_as_the_packer_writes_them(self):
         path = self.write(program([("日本語.txt", b"text")]))
         code, out, err = self.run_tool("list", path)

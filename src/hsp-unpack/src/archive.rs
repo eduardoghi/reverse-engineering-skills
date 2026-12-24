@@ -304,18 +304,25 @@ pub fn read(
         });
     }
     if doubt.is_none()
-        && key.is_some()
         && let Some(script) = entries.iter().find(|entry| entry.name == "start.ax")
     {
         let header = script.size.min(scramble::HEADER_SIZE as u64);
         let header = source.read(script.offset, header)?;
         let keys = script.keys.filter(|_| script.encrypted);
-        if !scramble::runtime_reads(&header, script.size, keys) {
+        if key.is_some() && !scramble::runtime_reads(&header, script.size, keys) {
             doubt = Some(format!(
                 "start.ax in the archive at {pos:#x} doesn't give the runtime a script of the size \
                  that it declares, so this can't tell what the program runs"
             ));
             refused(&doubt)?;
+        } else if !script.encrypted
+            && !header.starts_with(&SCRIPT_ID)
+            && scramble::starts_script(&header)
+        {
+            doubt = Some(format!(
+                "an official runtime would read start.ax in the archive at {pos:#x} as stored and \
+                 wouldn't start it"
+            ));
         }
     }
     let spans = merged_spans(&entries);

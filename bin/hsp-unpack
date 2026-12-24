@@ -328,6 +328,10 @@ def read_archive(data, chosen=None, name_encoding="auto"):
                  "can't tell what the program runs")
         if chosen is None:
             raise HspError(f"{doubt}. Look at it with --archive=OFFSET")
+    elif script and not doubt and not script.encrypted:
+        stored = data[script.offset:script.offset + min(script.size, len(SCRIPT_ID))]
+        if stored != SCRIPT_ID and any(script_tables(stored)):
+            doubt = f"an official runtime would read start.ax in the archive at {pos:#x} as stored and wouldn't start it"
     spans = merged_spans(entries)
     # An archive inside a file of this one comes out with that file.
     others = [other for other in others if not in_spans(other, spans)]
@@ -1340,9 +1344,10 @@ def decode_ax_input(data, chosen=None):
     if not data.startswith(SCRIPT_ID):
         archive = read_archive(data, chosen)
         entry = script_entry(archive.entries)
+        script = decode_script(data[entry.offset:entry.offset + entry.size], entry.cipher)
         if archive.doubt:
             warn(archive.doubt)
-        return decode_script(data[entry.offset:entry.offset + entry.size], entry.cipher)
+        return script
     return decode_script(data)
 
 

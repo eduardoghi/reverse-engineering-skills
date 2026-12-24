@@ -222,6 +222,9 @@ fn a_script_that_the_program_may_not_read_keeps_its_bytes() {
     let (code, out, err) = run(tool(&["extract"], &file).arg(&files));
     assert_eq!(code, Some(2), "{err}");
     assert!(out.contains("a.ax.unconfirmed has what decoding it gives, which isn't confirmed"));
+    assert!(
+        err.contains("an official runtime would read start.ax in the archive at 0x0 as stored")
+    );
     assert!(err.contains("with 1 of 2 files written as stored"));
     for (name, content) in [
         ("start.ax", &plain),

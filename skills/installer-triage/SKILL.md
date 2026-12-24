@@ -296,7 +296,8 @@ it a script of the size that it declares, when the runtime was changed or compre
 common, or when the file has more than one archive with a `start.ax`.
 Don't read this as a file without a script. A program whose options point elsewhere can run a `start.ax`
 or `data.dpm` beside it, so look for one. `--archive=OFFSET` reads an archive that the message lists, to
-see what it holds, and a warning says when that isn't what runs. In a file with archives but no `start.ax`,
+see what it holds, and a warning says when that isn't what runs. An archive alone has no runtime to check, so
+a warning only says when an official one wouldn't start its `start.ax`. In a file with archives but no `start.ax`,
 `list` and `extract` read the first one, give the offsets of the others and exit with 2. Read each of them.
 
 A runtime with changed code or data can open something else even when the status is 0. Compare its
