@@ -13,9 +13,15 @@ the archive, with the ones encrypted by #epack marked, start.ax among them. `scr
 reads a standalone AX or decodes start.ax from an archive. It prints DLL imports,
 COM interfaces and vtable slots, #regcmd plug-ins, module names and text from DS.
 `disasm` lists bytecode tokens with typed operands and static targets. `extract` writes the
-files under DIR, with start.ax decoded. A file encrypted by #epack is written as stored,
-with .encrypted added to its name. An .ax that doesn't decode is written as stored too, with
-.scrambled.
+files under DIR, with start.ax decoded. An .ax that doesn't decode is written as stored, with
+.scrambled added to its name.
+
+A file encrypted by #epack is decoded with the key of the program only when its own format proves
+that key, such as the CRC of each chunk of a PNG. For a text, no other key can give a text too.
+Any other file is written as stored, with .encrypted added to its name. What the key gives for it
+goes to a file with .unconfirmed added, and it can be wrong. After 1024 texts, or 65536 keys that
+read the first 64 bytes of one as text, the others aren't tried. The key is known only when
+start.ax is encrypted too, since that tells how the runtime makes it.
 
 The start of a script gives the key of any .ax, even of one that the program takes as stored or
 decodes with another key. Such an .ax is also written as stored with .scrambled, and the script
@@ -53,6 +59,7 @@ import os
 import re
 import struct
 import sys
+import zlib
 from array import array
 from bisect import bisect_left, bisect_right
 from collections import Counter, namedtuple
@@ -119,7 +126,43 @@ class InstructionProblem(HspError):
 
 
 # others has the offsets of the archives left out, and unused how many bytes no file has and where the first one is.
-Archive = namedtuple("Archive", "entries name_warning doubt others unused")
+Archive = namedtuple("Archive", "entries name_warning doubt others unused makers")
+# The start of each format that proves the key of a file, with the method of Proof that follows it. The rest can be a text.
+PROOFS = (
+    (rb"\x89PNG", "png"), (rb"GIF8", "gif"), (rb"\xff\xd8\xff.", "jpeg"), (rb"BM..", "bmp"), (rb"RIFF", "riff"),
+    (rb"OggS", "ogg"), (rb"MThd", "midi"), (rb"\0\0[\1\2]\0", "icon"),
+)
+# How much of a text is tried with every key.
+TRIED_SIZE = 4096
+# How many texts of an archive are tried, since it can have a million of them.
+TRIED_TEXTS = 1024
+# How much of a text every key reads. Few wrong ones go past it.
+TRIED_HEAD = 64
+# How many keys can go past it in an archive, since a text can be made to let thousands pass and each one takes longer.
+TRIED_KEYS = 65536
+CP932_CHARACTER = rb"[ -~\t\r\n\xa1-\xdf]|[\x81-\x9f\xe0-\xee\xfa-\xfc][\x40-\x7e\x80-\xfc]"
+UTF8_CHARACTER = rb"[ -~\t\r\n]|[\xc2-\xdf][\x80-\xbf]|[\xe0-\xef][\x80-\xbf]{2}|[\xf0-\xf4][\x80-\xbf]{3}"
+CP932_TEXT, UTF8_TEXT = re.compile(CP932_CHARACTER), re.compile(UTF8_CHARACTER)
+# A text whose end can be cut inside a character.
+CUT_TEXT = re.compile(b"(?:%b)*[\x81-\x9f\xe0-\xee\xfa-\xfc]?|(?:%b)*(?:[\xc2-\xf4]|[\xe0-\xf4][\x80-\xbf]|[\xf0-\xf4][\x80-\xbf]{2})?"
+                      % (CP932_CHARACTER, UTF8_CHARACTER))
+NOT_IN_TEXT = bytes(not (value in b"\t\r\n" or 0x20 <= value <= 0x7E or 0x80 <= value <= 0xFC) for value in range(256))
+# For each byte, what it gives with each byte of a key, as one number.
+XORED = [int.from_bytes(bytes(value ^ key for key in range(256)), "little") for value in range(256)]
+SUBTRACTED = [int.from_bytes(bytes(value - key & 0xFF for key in range(256)), "little") for value in range(256)]
+LOW_BITS, HIGH_BITS, ALL_FAILED = (int.from_bytes(bytes([value]) * 256, "little") for value in (0x7F, 0x80, 1))
+JPEG_FRAMES = {*range(0xC0, 0xD0)} - {0xC4, 0xC8, 0xCC}
+JPEG_MARKER = re.compile(rb"\xff[^\0\xd0-\xd7\xff]")
+
+
+def ogg_crc(byte):
+    total = byte << 24
+    for _ in range(8):
+        total = total << 1 & 0xFFFFFFFF ^ (0x04C11DB7 if total >> 31 else 0)
+    return total
+
+
+OGG_CRC = [ogg_crc(byte) for byte in range(256)]
 Entry = namedtuple("Entry", "name encrypted offset size cipher")
 Function = namedtuple("Function", "library subid param_start param_count name stack_size target flags")
 # Token values follow OpenHSP hsp3struct.h and hspvar_core.h. The notices are in hsp-opcodes.tsv.
@@ -322,7 +365,13 @@ def read_archive(data, chosen=None, name_encoding="auto"):
         cipher = None if key is None else (key, data_size, encrypted)
         entries.append(Entry(name, bool(encrypted), pos + data_offset + offset, size, cipher))
     script = next((entry for entry in entries if entry.name == "start.ax"), None)
-    if script and script.cipher and not doubt and not runtime_reads_script(data, script):
+    # Whether the runtime is one that makes each of the two keys of an entry, which only a marked start.ax tells.
+    makers = [False, False]
+    if script and script.cipher and not doubt:
+        readers = script_readers(data, script)
+        if script.encrypted:
+            makers = readers
+    if script and script.cipher and not doubt and not any(readers):
         # The runtime checks only the first four bytes, so a script of another size than it declares can still start.
         doubt = (f"start.ax in the archive at {pos:#x} doesn't give the runtime a script of the size that it declares, so this "
                  "can't tell what the program runs")
@@ -335,7 +384,7 @@ def read_archive(data, chosen=None, name_encoding="auto"):
     spans = merged_spans(entries)
     # An archive inside a file of this one comes out with that file.
     others = [other for other in others if not in_spans(other, spans)]
-    return Archive(entries, warning, doubt, others, unused_bytes(spans, pos + 16 + count * ENTRY_SIZE, len(data)))
+    return Archive(entries, warning, doubt, others, unused_bytes(spans, pos + 16 + count * ENTRY_SIZE, len(data)), makers)
 
 
 def merged_spans(entries):
@@ -560,7 +609,7 @@ def runtime_tables(key, data_size, flag):
     for older, xor_step, step in ((True, 0x55, 0xAA), (False, 0x5A, 0xA5)):
         xor_key = xor_seed + (flag[0] + xor_step ^ flag[2]) & 0xFF
         last = seed + (flag[1] + step ^ flag[3]) & 0xFF
-        yield bytes((value - last & 0xFF) ^ xor_key if older else (value ^ xor_key) - last & 0xFF for value in range(256))
+        yield key_table(xor_key, last, older)
 
 
 def unscramble(blob, table):
@@ -577,20 +626,255 @@ def is_script_header(header, size):
     return header.startswith(SCRIPT_ID) and struct.unpack_from("<I", header, TOTAL_SIZE)[0] == size
 
 
-def runtime_reads_script(data, entry):
-    """Whether the runtime, which decodes the marked ones and no other, gets a script of the size that it declares."""
+def script_readers(data, entry):
+    """Whether the runtime gets a script of the size that it declares, with each of its keys for a marked one."""
     header = data[entry.offset:entry.offset + min(entry.size, HEADER_SIZE)]
     if len(header) < HEADER_SIZE:
-        return False
+        return [False]
     headers = [unscramble(header, table) for table in runtime_tables(*entry.cipher)] if entry.encrypted else [header]
-    return any(is_script_header(header, entry.size) for header in headers)
+    return [is_script_header(header, entry.size) for header in headers]
 
 
-def is_read_as_script(data, entry):
+class Unproven(Exception):
+    """The bytes don't follow the format."""
+
+
+def require(fits):
+    if not fits:
+        raise Unproven
+
+
+class Proof:
+    """What a file says about itself that a wrong key wouldn't give.
+
+    One key hides a whole file, so a structure that goes from its first byte to its last one, with the sizes and sums that
+    it declares, proves the key. It doesn't prove that the author packed a good file.
+    """
+
+    def __init__(self, data):
+        self.data, self.pos = data, 0
+
+    @classmethod
+    def find(cls, data):
+        """The format that the bytes follow from the first to the last, or None.
+
+        Some wrong keys give a text too, mostly when the file has few different bytes, so a text proves the key only when
+        is_only_text agrees.
+        """
+        name = next((name for start, name in PROOFS if re.match(start, data, re.DOTALL)), "text")
+        proof = cls(data)
+        try:
+            getattr(proof, name)()
+        except Unproven:
+            return None
+        return name if proof.left() == 0 else None
+
+    def left(self):
+        return len(self.data) - self.pos
+
+    def take(self, size):
+        require(0 <= size <= self.left())
+        self.pos += size
+        return self.data[self.pos - size:self.pos]
+
+    def number(self, fields):
+        return struct.unpack(fields, self.take(struct.calcsize(fields)))
+
+    def png(self):
+        """Every chunk has the CRC-32 of its bytes."""
+        require(self.take(8) == b"\x89PNG\r\n\x1a\n")
+        is_first, kind = True, b""
+        while kind != b"IEND":
+            size, kind = self.number(">I4s")
+            require(not is_first or kind == b"IHDR")
+            is_first = False
+            total = zlib.crc32(self.take(size), zlib.crc32(kind))
+            require(self.number(">I") == (total,))
+
+    def ogg(self):
+        """Every page has a CRC-32 of its bytes."""
+        while self.left():
+            start, declared, count = self.number("<22sIB")
+            require(start.startswith(b"OggS\0"))
+            sizes = self.take(count)
+            total = 0
+            for part in (start, bytes(4), bytes([count]), sizes, self.take(sum(sizes))):
+                for byte in part:
+                    total = total << 8 & 0xFFFFFFFF ^ OGG_CRC[total >> 24 ^ byte]
+            require(total == declared)
+
+    def gif(self):
+        """The blocks lead from one to the next up to the trailer."""
+        start, _, flags, _ = self.number("<6sIBH")
+        require(start in (b"GIF87a", b"GIF89a"))
+        self.colors(flags)
+        has_image = False
+        while (block := self.take(1)) != b";":
+            if block == b"!":
+                self.take(1)
+            else:
+                require(block == b",")
+                _, flags = self.number("<8sB")
+                self.colors(flags)
+                require(2 <= self.take(1)[0] <= 8)
+                has_image = True
+            while size := self.take(1)[0]:
+                self.take(size)
+        require(has_image)
+
+    def colors(self, flags):
+        if flags & 0x80:
+            self.take(3 << flags % 8 + 1)
+
+    def jpeg(self):
+        """The segments lead from one to the next, and an 0xff in the image is escaped, up to the end of the image."""
+        require(self.take(2) == b"\xff\xd8")
+        marker, has_frame = self.marker(), False
+        while True:
+            if marker in JPEG_FRAMES:
+                has_frame = True
+            else:
+                require(marker == 0xC4 or 0xDA <= marker <= 0xEF or marker == 0xFE)
+            size, = self.number(">H")
+            self.take(size - 2)
+            if marker != 0xDA:
+                marker = self.marker()
+                continue
+            require(has_frame)
+            found = JPEG_MARKER.search(self.data, self.pos)
+            require(found)
+            self.pos = found.end()
+            marker = self.data[self.pos - 1]
+            if marker == 0xD9:
+                break
+
+    def marker(self):
+        require(self.take(1) == b"\xff")
+        while (marker := self.take(1)[0]) == 0xFF:
+            pass
+        return marker
+
+    def bmp(self):
+        """The size of the file is the declared one, and the image has the size that its fields give."""
+        name, size, reserved, start, header, width, height, planes, depth, packing = self.number("<2sIIIIiiHHI")
+        require(name == b"BM" and size == len(self.data) and reserved == 0 and header in (40, 52, 56, 108, 124))
+        require(planes == 1 and depth in (1, 4, 8, 16, 24, 32) and packing <= 3)
+        image = (abs(width) * depth + 31) // 32 * 4 * abs(height) if packing in (0, 3) else self.number("<I")[0]
+        # Some programs pad the file to a multiple of 4.
+        require(start >= 14 + header and 0 <= size - start - image <= 3)
+        self.take(self.left())
+
+    def riff(self):
+        """The chunks lead from one to the next, one ends where the declared size does, and any after it end with the
+        file, as in the ones that a program added tags to."""
+        name, declared = self.number("<4sI")
+        require(name == b"RIFF" and declared <= self.left())
+        declared += self.pos
+        form = self.take(4)
+        is_right = False
+        while self.left():
+            kind, size = self.number("<4sI")
+            require(all(0x20 <= byte <= 0x7E for byte in kind))
+            end = self.pos + size
+            if form == b"WAVE" and kind == b"fmt ":
+                encoding, channels, rate, per_second, frame, depth = self.number("<HHIIHH")
+                require(encoding != 1 or frame == channels * ((depth + 7) // 8) and rate * frame == per_second)
+            self.take(end - self.pos)
+            # The last pad byte is often missing.
+            self.take(min(size % 2, self.left()))
+            is_right = is_right or self.pos == declared
+        require(is_right)
+
+    def midi(self):
+        """The tracks lead from one to the next, and each has its end mark."""
+        start, kind, count, _ = self.number(">8sHHH")
+        require(start == b"MThd\0\0\0\6" and kind <= 2 and count)
+        for _ in range(count):
+            name, size = self.number(">4sI")
+            require(name == b"MTrk" and size >= 3)
+            require(self.take(size).endswith(b"\xff\x2f\0"))
+
+    def icon(self):
+        """The images follow the list in its order, and each repeats what the list says."""
+        count = self.take(6)[4:]
+        require(count[1] == 0 and count[0])
+        images = [self.number("<BBBBIII") for _ in range(count[0])]
+        for width, height, _, zero, _, size, start in images:
+            require(zero == 0 and start == self.pos and size >= 40)
+            image = self.take(size)
+            header, across, up, planes, depth = struct.unpack_from("<IIIHH", image)
+            # The image has a mask of the same height after it.
+            require(image.startswith(b"\x89PNG\r\n\x1a\n") or header == 40 and across == width and up == 2 * height
+                    and planes == 1 and depth < 256)
+
+    def text(self):
+        """The characters of CP932 or UTF-8, with no control other than the ones of a text."""
+        require(not CP932_TEXT.sub(b"", self.data) or not UTF8_TEXT.sub(b"", self.data))
+        self.pos = len(self.data)
+
+
+def is_only_text(blob, table, tried):
+    """Whether no other key gives a text from the start of the file. One that gives the same file isn't another.
+
+    tried counts the keys that go past the first bytes, in the order of the compiled version, so both stop at one file.
+    """
+    start, used = blob[:TRIED_SIZE], set(blob)
+    for older in (True, False):
+        # A key with the high bit of both bytes flipped reads every byte alike.
+        for first in range(128):
+            for second in text_keys(start[:TRIED_HEAD], first, older):
+                tried["key"] += 1
+                if tried["key"] > TRIED_KEYS:
+                    return False
+                other = key_table(second, first, True) if older else key_table(first, second, False)
+                # Almost every key left fails soon after.
+                if (all(CUT_TEXT.fullmatch(unscramble(start[:size], other)) for size in (256, TRIED_SIZE))
+                        and any(table[value] != other[value] for value in used)):
+                    return False
+    return True
+
+
+def text_keys(head, first, older):
+    """The bytes of the second operation of a key that leave only bytes of a text in head, given the one of the first.
+
+    Each number holds one byte for each of the 256, so one addition advances all of them.
+    """
+    total = failed = 0
+    for value in head:
+        step = XORED[value - first & 0xFF] if older else SUBTRACTED[value ^ first]
+        total = (total & LOW_BITS) + (step & LOW_BITS) ^ (total ^ step) & HIGH_BITS
+        failed |= int.from_bytes(total.to_bytes(256, "little").translate(NOT_IN_TEXT), "little")
+        if failed == ALL_FAILED:
+            return []
+    return [second for second, fails in enumerate(failed.to_bytes(256, "little")) if not fails]
+
+
+def key_table(xor_key, last, older):
+    return bytes((value - last & 0xFF) ^ xor_key if older else (value ^ xor_key) - last & 0xFF for value in range(256))
+
+
+def decode_marked(blob, cipher, makers, tried):
+    """What the key of the runtime gives for a file, or None if the key isn't known, and whether its format proves it.
+
+    tried counts the texts of the archive and the keys that they take.
+    """
+    # The two keys can read one file as two different things, so a format doesn't tell which of them the runtime makes.
+    table = next((table for table, can_make in zip(runtime_tables(*cipher), makers) if can_make), None) if cipher else None
+    if table is None:
+        return None, False
+    plain = unscramble(blob, table)
+    found = Proof.find(plain)
+    if found == "text":
+        tried[found] += 1
+        return plain, tried[found] <= TRIED_TEXTS and tried["key"] <= TRIED_KEYS and is_only_text(blob, table, tried)
+    return plain, bool(found)
+
+
+def is_read_as_script(data, entry, makers):
     """Whether the program reads as a script an .ax that decodes to one. It takes a file without the mark as stored."""
     if not entry.encrypted:
         return data.startswith(SCRIPT_ID, entry.offset)
-    return entry.cipher is not None and runtime_reads_script(data, entry)
+    return entry.cipher is not None and any(reads and can_make for reads, can_make in zip(script_readers(data, entry), makers))
 
 
 def decode_script(blob, cipher=None):
@@ -1466,7 +1750,7 @@ def command_extract(data, args):
         raise HspError("the files of the archive overlap and add up to more than the whole file")
     os.makedirs(args.dir, exist_ok=True)
     taken = {}
-    kept, renamed = [], []
+    kept, renamed, decoded, tried = [], [], 0, Counter()
     start = next((entry for entry in entries if entry.name == "start.ax"), None)
     for entry in entries:
         blob = data[entry.offset:entry.offset + entry.size]
@@ -1477,16 +1761,21 @@ def command_extract(data, args):
             try:
                 script = decode_script(blob, entry.cipher)
                 # The program can start only a script, whatever its key is. Any other file can be something else to it.
-                if entry is start or is_read_as_script(data, entry):
+                if entry is start or is_read_as_script(data, entry, archive.makers):
                     blob = script
                 else:
                     guess = script
                     suffix, reason = SCRAMBLED_SUFFIX, "decodes to a script that the program may not read"
             except HspError:
                 suffix, reason = SCRAMBLED_SUFFIX, "doesn't decode to an HSP3 script"
-        elif entry.encrypted:
-            # The bytes aren't the file, so its name mustn't make them look like it.
-            suffix, reason = ENCRYPTED_SUFFIX, "is encrypted with #epack"
+        elif entry.encrypted and blob:
+            guess, is_proven = decode_marked(blob, entry.cipher, archive.makers, tried)
+            if is_proven:
+                blob, guess = guess, None
+                decoded += 1
+            else:
+                # The bytes aren't the file, so its name mustn't make them look like it.
+                suffix, reason = ENCRYPTED_SUFFIX, "is encrypted with #epack"
         written = unique_name(safe_name(entry.name) + suffix, taken)
         if written != entry.name + suffix:
             renamed.append((entry.name, reason, written))
@@ -1500,6 +1789,8 @@ def command_extract(data, args):
         if reason:
             kept.append((entry.name, reason, written, guessed))
     print(f"{len(entries)} files written to {escape(args.dir)}")
+    if decoded:
+        print(f"{decoded} of them were encrypted with #epack, and their formats prove that they decoded")
     for name, reason, written, guessed in kept:
         guess = f". {escape(guessed)} has what decoding it gives, which isn't confirmed" if guessed else ""
         print(f"{escape(name)} {reason} and was written as stored, as {escape(written)}{guess}")

@@ -41,12 +41,17 @@ The runtime opens the archive that its options point to. That is checked for the
 runtimes. One with changed code or data can still open something else, and only a comparison
 with the official one tells. --archive skips the check, so what it shows may not be what runs.
 
-extract writes a file that it can't decode as stored, with .encrypted or .scrambled added to
-its name, and says so. The known start of a script gives the key of any .ax, even of one that the
-program takes as stored or decodes with another key. Such an .ax is also written as stored with
-.scrambled, and the script that its start gives goes beside it, with .unconfirmed. That one may not
-be what the program reads. In all these cases extract still writes every file, and then exits with
-2. Names can't leave DIR, and a repeated one gets a number.
+extract decodes a file encrypted with #epack only when its own format proves the key of the program.
+That is a PNG, GIF, JPEG, BMP, RIFF, Ogg, MIDI or icon file whole from start to end, or a text
+that no other key gives. It writes any other as stored, with .encrypted added to its name, and what
+the key gives for it beside, with .unconfirmed. That one can be wrong. After 1024 texts, or 65536
+keys that read the first 64 bytes of one as text, the others aren't tried. The key is known only
+when start.ax is encrypted too, since that tells how the runtime makes it. An .ax that doesn't
+decode is written as stored with .scrambled. The known start of a script gives the key of any .ax,
+even of one that the program takes as stored or decodes with another key. Such an .ax is also
+written as stored with .scrambled, and the script that its start gives goes beside it, with
+.unconfirmed. That one may not be what the program reads. In all these cases extract still writes
+every file, and then exits with 2. Names can't leave DIR, and a repeated one gets a number.
 
 The archive doesn't say the encoding of its names, so with auto all of them are read in the one
 that they fit. If they fit both, a warning says so, and CP1252 is used only when each character

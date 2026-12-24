@@ -55,6 +55,9 @@ pub struct Archive {
     pub others: Offsets,
     /// How many bytes after the table no file has, and the offset of the first one.
     pub unused: (u64, u64),
+    /// Whether the runtime is one that makes each of the two keys of an entry, which only a marked
+    /// start.ax tells.
+    pub makers: [bool; 2],
 }
 
 /// The first offsets of a list that can be long.
@@ -303,13 +306,20 @@ pub fn read(
             keys: key.map(|key| runtime_keys(key, data_size, flag)),
         });
     }
+    let mut makers = [false; 2];
     if doubt.is_none()
         && let Some(script) = entries.iter().find(|entry| entry.name == "start.ax")
     {
         let header = script.size.min(scramble::HEADER_SIZE as u64);
         let header = source.read(script.offset, header)?;
-        let keys = script.keys.filter(|_| script.encrypted);
-        if key.is_some() && !scramble::runtime_reads(&header, script.size, keys) {
+        let runs = match script.keys.filter(|_| script.encrypted) {
+            Some(keys) => {
+                makers = scramble::readers(&header, script.size, keys);
+                makers.contains(&true)
+            }
+            None => scramble::is_script(&header, script.size),
+        };
+        if key.is_some() && !runs {
             doubt = Some(format!(
                 "start.ax in the archive at {pos:#x} doesn't give the runtime a script of the size \
                  that it declares, so this can't tell what the program runs"
@@ -338,6 +348,7 @@ pub fn read(
         doubt,
         others,
         unused: unused_bytes(&spans, table_end, source.len()),
+        makers,
     })
 }
 

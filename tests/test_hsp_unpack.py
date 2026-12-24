@@ -14,6 +14,8 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import zlib
+from collections import Counter
 from pathlib import Path
 
 os.environ["WINEPREFIX"] = "/dev/null/no-wine-prefix"  # see test_no_wine.py
@@ -120,20 +122,20 @@ def hide(plain, table):
     return bytes(table.index((value - last) & 0xFF) for last, value in zip(b"\0" + plain, plain))
 
 
-def archive(files, encrypted=(), gap=0, names=0, older=False):
-    """A DPMX archive. files holds pairs of name and bytes. The names in encrypted get the flag of #epack, and a script
-    among them is scrambled for a runtime with 0 for a key, or for one of HSP up to 3.2. gap is the number of bytes
+def archive(files, encrypted=(), gap=0, names=0, older=False, stored=()):
+    """A DPMX archive. files holds pairs of name and bytes. The names in encrypted get the flag of #epack, and their bytes
+    are scrambled for a runtime with 0 for a key, or for one of HSP up to 3.2, unless they are in stored. gap is the number of bytes
     between the table and the files, and names how many of them the header gives to long names. A name that is text is
     stored in CP932."""
     table = bytearray()
     body = bytearray()
     size = gap - names + sum(len(blob) for _, blob in files)
     for name, blob in files:
-        stored = name if isinstance(name, bytes) else name.encode("cp932")
+        raw_name = name if isinstance(name, bytes) else name.encode("cp932")
         flag = int(name in encrypted)
-        if flag and blob.startswith(b"HSP3"):
+        if flag and name not in stored:
             blob = hide(blob, list(hsp.runtime_tables(0, size, flag))[not older])
-        table += stored.ljust(16, b"\0") + struct.pack("<iIII", -1, flag, len(body), len(blob))
+        table += raw_name.ljust(16, b"\0") + struct.pack("<iIII", -1, flag, len(body), len(blob))
         body += blob
     return b"DPMX" + struct.pack("<III", 16 + len(table) + gap, len(files), names) + bytes(table) + bytes(gap) + bytes(body)
 
@@ -584,36 +586,244 @@ class Commands(ToolCase):
         self.assertEqual(section, ["[Imports]", "kernel32.dll\tSleep", "evilplugin.dll\t#regcmd _hsp3hpi_init@4 (loaded at start)",
                                    "ab\t#regcmd f (loaded at start)"])
 
-    def test_file_encrypted_with_epack_is_marked_and_kept_apart(self):
-        data = program([("secret.bin", b"\xc2\x82\x19\x76"), ("plain.txt", b"text"), ("start.ax", script())],
-                       encrypted=["secret.bin"])
-        path = self.write(data)
-        code, out, err = self.run_tool("list", path)
-        self.assertEqual(code, 0, err)
-        self.assertEqual(out.replace("\r\n", "\n").split("\n")[:2], ["4\tsecret.bin\tencrypted", "4\tplain.txt"])
-        target = os.path.join(self.folder.name, "out")
-        code, out, err = self.run_tool("extract", path, target)
-        self.assertEqual(code, 2)
-        self.assertIn("incomplete, with 1 of 3 files written as stored", err)
-        self.assertEqual(sorted(os.listdir(target)), ["plain.txt", "secret.bin.encrypted", "start.ax"])
-        self.assertIn("secret.bin is encrypted with #epack and was written as stored", out)
-
-    def test_encrypted_file_is_named_where_it_was_written(self):
-        # A plain file already takes the name with the suffix, so the encrypted one gets another.
-        data = program([("x.encrypted", b"plain"), ("x", b"packed")], encrypted=["x"])
-        target = os.path.join(self.folder.name, "out")
-        code, out, err = self.run_tool("extract", self.write(data), target)
-        self.assertEqual(code, 2, err)
-        self.assertIn("x is encrypted with #epack and was written as stored, as x.encrypted~2", out)
-        with open(os.path.join(target, "x.encrypted~2"), "rb") as source:
-            self.assertEqual(source.read(), b"packed")
-
     def test_control_characters_are_escaped(self):
         plain = script(strings=["red\x1b[31m"])
         code, out, err = self.run_tool("script", self.write(program([("start.ax", plain)])))
         self.assertEqual(code, 0, err)
         self.assertNotIn("\x1b", out)
         self.assertIn("\\u001b[31m", out)
+
+
+def chunk(kind, data, order="<"):
+    return kind + struct.pack(f"{order}I", len(data)) + data + bytes(len(data) % 2 if order == "<" else 0)
+
+
+def png_chunk(kind, data):
+    return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+
+
+def ogg_page(number, data):
+    sizes = bytes([255] * (len(data) // 255) + [len(data) % 255])
+    page = b"OggS\0\0" + struct.pack("<QIIIB", number, 7, number, 0, len(sizes)) + sizes + data
+    total = 0
+    for byte in page:
+        total ^= byte << 24
+        for _ in range(8):
+            total = total << 1 & 0xFFFFFFFF ^ (0x04C11DB7 if total >> 31 else 0)
+    return page[:22] + struct.pack("<I", total) + page[26:]
+
+
+NOISE = bytes(value * value % 251 for value in range(600))
+
+
+def riff(data=NOISE, fields=(1, 2, 8000, 32000, 4, 16)):
+    body = b"WAVE" + chunk(b"fmt ", struct.pack("<HHIIHH", *fields)) + chunk(b"data", data)
+    return chunk(b"RIFF", body)
+
+
+def bmp(width=5, height=-3, depth=24, data=bytes(range(48)), packing=0):
+    size = struct.pack("<I", len(data)) if packing else bytes(4)
+    header = struct.pack("<IiiHHI", 40, width, height, 1, depth, packing) + size + bytes(16)
+    return b"BM" + struct.pack("<III", 54 + len(data), 0, 54) + header + data
+
+
+def icon(width=16, height=16):
+    images = [struct.pack("<IIIHH", 40, width, 2 * height, 1, 4) + NOISE[:100], PNG]
+    start, table = 6 + 16 * len(images), b""
+    for image in images:
+        table += struct.pack("<BBBBHHII", 16, 16, 0, 0, 1, 4, len(image), start)
+        start += len(image)
+    return b"\0\0\1\0" + struct.pack("<H", len(images)) + table + b"".join(images)
+
+
+PNG = b"\x89PNG\r\n\x1a\n" + png_chunk(b"IHDR", bytes(13)) + png_chunk(b"IDAT", NOISE) + png_chunk(b"IEND", b"")
+GIF = (b"GIF89a" + struct.pack("<HHBBB", 4, 4, 0x80, 0, 0) + bytes(6) + b"!\xf9\4\0\0\0\0\0"
+       + b"," + struct.pack("<HHHHB", 0, 0, 4, 4, 0) + b"\2\3abc\0;")
+JPEG = (b"\xff\xd8" + b"\xff\xe0\0\x07JFIF\0" + b"\xff\xc0\0\5\1\2\3" + b"\xff\xda\0\4\1\2" + b"image\xff\0\xff\xd0more\xff\xff\xd9")
+OGG = ogg_page(0, NOISE) + ogg_page(1, b"end")
+MIDI = b"MThd" + struct.pack(">IHHH", 6, 1, 2, 96) + 2 * chunk(b"MTrk", b"\0\x90\x40\x40\0\xff\x2f\0", ">")
+# A text proves its key only when it has enough different bytes, which one line repeated doesn't.
+TEXT = ("The quick brown fox jumps over 13 lazy dogs.\r\n[Window]\r\nWidth=640; Path=\"C:\\Data\"\r\n"
+        "全体の流れを確認して、次の画面へ進む。\r\n").encode("cp932")
+FORMATS = {
+    "a.png": PNG, "a.gif": GIF, "a.jpg": JPEG, "a.bmp": bmp(), "packed.bmp": bmp(packing=1), "a.wav": riff(),
+    "tagged.wav": riff() + chunk(b"LIST", b"INFO"), "a.ogg": OGG, "a.mid": MIDI, "a.ico": icon(), "a.txt": TEXT,
+    "utf8.txt": TEXT.decode("cp932").encode(), "long.txt": TEXT * 40, "empty.txt": b"",
+}
+
+
+def changed(data, at, value):
+    return data[:at] + value + data[at + len(value):]
+
+
+# Files that start as a format does and don't follow it to the end, with what a rule that looks at less would take.
+DAMAGED = {
+    "cut.png": PNG[:-1], "byte.png": changed(PNG, 80, b"\xee"), "more.png": PNG + b"\0", "rest.png": PNG[:33] + NOISE,
+    "huge.png": changed(PNG, 33, b"\xff\xff\xff\xff"), "order.png": PNG[:8] + PNG[33:],
+    "cut.gif": GIF[:-1], "more.gif": GIF + b"\0", "empty.gif": GIF[:19] + b";", "block.gif": GIF[:19] + b"?" + GIF[20:],
+    "cut.jpg": JPEG[:-1], "more.jpg": JPEG + b"\0", "marker.jpg": JPEG.replace(b"\xff\xd0", b"\xff\xc0"),
+    "frame.jpg": JPEG.replace(b"\xff\xc0", b"\xff\xc4"), "none.jpg": b"\xff\xd8\xff\xd9",
+    "segment.jpg": JPEG[:2] + b"\xff\2\0\2" + JPEG[2:],
+    "size.bmp": bmp() + bytes(4), "width.bmp": bmp(width=6), "wide.bmp": bmp(width=-0x80000000, height=0x7fffffff),
+    "over.bmp": bmp(width=-0x80000000, height=-0x80000000, depth=32),
+    "empty.bmp": bmp(width=-0x80000000, height=-0x80000000, depth=32, data=b""),
+    "depth.bmp": bmp(depth=23), "side.bmp": bmp(height=1),
+    "size.wav": changed(riff(), 4, struct.pack("<I", 100)), "cut.wav": riff()[:-1], "over.wav": changed(riff(), 4, b"\xff\xff\xff\xff"),
+    "rate.wav": riff(fields=(1, 2, 8000, 32001, 4, 16)), "frame.wav": riff(fields=(1, 2, 8000, 24000, 3, 16)),
+    "name.wav": riff().replace(b"data", b"d\1ta"), "tail.wav": riff() + b"LIST", "zero.wav": b"RIFF\4\0\0\0WAVE",
+    "byte.ogg": changed(OGG, 90, b"\xee"), "cut.ogg": OGG[:-1], "end.mid": MIDI[:-1] + b"\1", "more.mid": MIDI + b"\0",
+    "size.mid": changed(MIDI, 18, b"\0\0\0\2"), "tracks.mid": changed(MIDI, 10, b"\0\0"),
+    "width.ico": icon(width=17), "height.ico": icon(height=8), "place.ico": changed(icon(), 18, b"\x27"), "more.ico": icon() + b"\0",
+    "none.ico": b"\0\0\1\0\0\0", "short.txt": TEXT[:20],
+    "control.txt": TEXT + b"\1", "open.txt": TEXT + b"\x81", "table.dat": struct.pack("<20I", *range(20)), "one.txt": b"a",
+    # Another key gives a text of 4096 bytes from one with few different bytes.
+    "map.txt": b"0001000\r\n0001000\r\n0000333\r\n" * 200,
+}
+
+
+class EncryptedFiles(ToolCase):
+    """A file encrypted with #epack counts as decoded only when its own format proves the key."""
+
+    def extract(self, data, *options):
+        target = Path(tempfile.mkdtemp(dir=self.folder.name))
+        code, out, err = self.run_tool("extract", self.write(data), target, *options)
+        return code, out.splitlines(), err, {path.name: path.read_bytes() for path in target.iterdir()}
+
+    def test_file_that_proves_its_key_is_decoded(self):
+        # The script tells whether the runtime is of HSP up to 3.2.
+        for older in (True, False):
+            files = dict(FORMATS, **{"start.ax": script(), "plain.dat": b"not marked"})
+            data = pack(runtime_image(), archive(files.items(), [*FORMATS, "start.ax"], older=older))
+            with self.subTest(older=older):
+                code, out, err, written = self.extract(data)
+                self.assertEqual((code, err), (0, ""))
+                self.assertEqual(written, files)
+                self.assertEqual(out[1:], [f"{len(FORMATS) - 1} of them were encrypted with #epack, and their formats prove that "
+                                           "they decoded"])
+
+    def test_file_that_proves_nothing_is_kept_as_stored(self):
+        packed = archive([*DAMAGED.items(), ("a.png", PNG), ("start.ax", script())], [*DAMAGED, "a.png", "start.ax"])
+        code, out, err, written = self.extract(pack(runtime_image(), packed))
+        self.assertEqual(code, 2)
+        self.assertIn(f"incomplete, with {len(DAMAGED)} of {len(DAMAGED) + 2} files written as stored\n", err)
+        self.assertEqual(err.count("\n"), 1)
+        self.assertEqual(len(written), 2 * len(DAMAGED) + 2)
+        self.assertEqual(out[1], "1 of them were encrypted with #epack, and their formats prove that they decoded")
+        for index, (name, plain) in enumerate(DAMAGED.items()):
+            with self.subTest(name=name):
+                offset, size = struct.unpack_from("<II", packed, 16 + 32 * index + 24)
+                start = 16 + 32 * (len(DAMAGED) + 2) + offset
+                self.assertEqual(written[f"{name}.encrypted"], packed[start:start + size])
+                self.assertEqual(written[f"{name}.unconfirmed"], plain)
+                self.assertEqual(out[2 + index], f"{name} is encrypted with #epack and was written as stored, as {name}.encrypted. "
+                                 f"{name}.unconfirmed has what decoding it gives, which isn't confirmed")
+
+    def test_texts_over_the_limit_are_not_tried(self):
+        # Another key gives a text from a short one, which is soon found.
+        files = [(f"{number}", b"text") for number in range(1023)]
+        files += [("last.txt", TEXT), ("over.txt", TEXT), ("a.png", PNG)]
+        packed = archive([*files, ("start.ax", script())], [*(name for name, _ in files), "start.ax"])
+        code, _, _, written = self.extract(pack(runtime_image(), packed))
+        self.assertEqual((code, written["last.txt"], written["a.png"]), (2, TEXT, PNG))
+        self.assertEqual((written["over.txt.unconfirmed"], "over.txt" in written), (TEXT, False))
+
+    def test_keys_over_the_limit_are_not_tried(self):
+        # Many wrong keys read a run of one character as a text, and only the end tells them apart.
+        plain = b" " * 62 + TEXT
+        names = [f"{number}.txt" for number in range(48)]
+        files = [*((name, plain) for name in names), ("last.txt", TEXT), ("a.png", PNG), ("start.ax", script())]
+        table = list(hsp.runtime_tables(0, sum(len(blob) for _, blob in files), 1))[1]
+        tried = Counter()
+        proven = [name for name in names if hsp.is_only_text(hide(plain, table), table, tried)]
+        self.assertEqual(proven, names[:len(proven)])
+        self.assertIn(len(proven), range(1, 48))
+        code, _, err, written = self.extract(pack(runtime_image(), archive(files, [name for name, _ in files])))
+        self.assertEqual(code, 2)
+        self.assertEqual({name.removesuffix(".unconfirmed") for name in written if name.endswith(".unconfirmed")},
+                         {*names[len(proven):], "last.txt"})
+        self.assertIn(f"with {49 - len(proven)} of 51 files written as stored\n", err)
+        self.assertEqual(written["a.png"], PNG)
+
+    def test_every_key_is_tried_on_a_text(self):
+        table = hsp.key_table(48, 34, True)
+        # Each one has a byte at an end of what is tried.
+        for key in ((0, 50, False), (0x7F, 50, False), (50, 0, True), (50, 0x7F, True)):
+            other = hsp.key_table(*key)
+            # A key that fails after a while gives no text.
+            for limit in (400, 300):
+                stored, total, reading = bytearray(), 0, 0
+                while len(stored) < 400:
+                    fits = [value for value in range(256) if 0x20 <= total + table[value] & 0xFF < 0x7F
+                            and (len(stored) >= limit or 0x20 <= reading + other[value] & 0xFF < 0x7F)]
+                    stored.append(fits[len(stored) * 7 % len(fits)])
+                    total, reading = total + table[stored[-1]] & 0xFF, reading + other[stored[-1]] & 0xFF
+                with self.subTest(key=key, limit=limit):
+                    self.assertEqual(hsp.is_only_text(bytes(stored), table, Counter()), limit < 400)
+
+    def test_key_that_differs_only_after_the_part_that_is_tried_is_another(self):
+        size = 4200 + len(script())
+        table = list(hsp.runtime_tables(0, size, 1))[1]
+        # Another key that reads half of the bytes alike.
+        other = next(other for other in (hsp.key_table(xor, last, False) for xor in range(128) for last in range(256))
+                     if sum(map(int.__eq__, table, other)) == 128)
+        alike = [value for value in range(256) if table[value] == other[value]]
+        stored, total = bytearray(), 0
+        for index in range(4200):
+            fits = [value for value in (alike if index < 4100 else range(256)) if 0x20 <= total + table[value] & 0xFF < 0x7F]
+            stored.append(fits[index * 7 % len(fits)])
+            total = total + table[stored[-1]] & 0xFF
+        packed = archive([("a.txt", bytes(stored)), ("start.ax", script())], ["a.txt", "start.ax"], stored=["a.txt"])
+        _, _, _, written = self.extract(pack(runtime_image(), packed))
+        self.assertIn("a.txt.unconfirmed", written)
+
+    def test_mark_on_a_file_that_is_not_encrypted_proves_nothing(self):
+        # The runtime decodes it anyway, so the program doesn't get this image.
+        data = pack(runtime_image(), archive([("a.png", PNG), ("start.ax", script())], ["a.png"], stored=["a.png"]))
+        code, _, _, written = self.extract(data)
+        self.assertEqual((code, written["a.png.encrypted"]), (2, PNG))
+        self.assertNotIn("a.png", written)
+
+    def test_file_without_a_known_key_has_no_guess(self):
+        packed = archive([("a.dat", NOISE), ("a.png", PNG), ("start.ax", script())], ["a.dat", "a.png"])
+        # The script isn't marked, so it doesn't tell which of the two keys is right. The image can be what the other one gives.
+        code, out, _, written = self.extract(pack(runtime_image(), packed))
+        self.assertEqual((code, sorted(written)), (2, ["a.dat.encrypted", "a.png.encrypted", "start.ax"]))
+        self.assertEqual(out[1], "a.dat is encrypted with #epack and was written as stored, as a.dat.encrypted")
+        # Nor does an archive that the options don't point to, or one without a runtime.
+        image = runtime_image()
+        for data, options in ((packed, ()), (pack(image, packed) + packed, [f"--archive={len(image) + len(packed)}"])):
+            code, _, _, written = self.extract(data, *options)
+            self.assertEqual((code, sorted(written)), (2, ["a.dat.encrypted", "a.png.encrypted", "start.ax"]))
+
+    def test_key_of_the_chosen_archive_is_the_one_of_the_options(self):
+        packed = archive([("a.png", PNG), ("start.ax", script())], ["a.png", "start.ax"])
+        code, _, err, written = self.extract(pack(runtime_image(), packed), f"--archive={len(runtime_image())}")
+        self.assertEqual((code, err, written["a.png"]), (0, "", PNG))
+
+    def test_names_of_encrypted_files_are_never_taken_twice(self):
+        files = [("x.encrypted", b"plain"), ("x", b"first"), ("X", b"second"), ("x.unconfirmed", b"plain"), ("start.ax", script())]
+        code, out, err, written = self.extract(pack(runtime_image(), archive(files, ["x", "X", "start.ax"])))
+        self.assertEqual(code, 2)
+        self.assertEqual(sorted(written), ["X.encrypted~3", "X.unconfirmed~2", "start.ax", "x.encrypted", "x.encrypted~2",
+                                           "x.unconfirmed", "x.unconfirmed~3"])
+        self.assertEqual((written["x.unconfirmed"], written["X.unconfirmed~2"]), (b"first", b"second"))
+        self.assertIn("X is encrypted with #epack and was written as stored, as X.encrypted~3. X.unconfirmed~2 has", out[2])
+
+    def test_no_key_makes_both_runtimes_read_a_script(self):
+        # So a marked start.ax always tells the generation. What separates the keys of the two depends only on the flag.
+        def steps(first, second):
+            return {((value + second & 0xFF) ^ flag) - ((value + first & 0xFF) ^ flag) & 0xFF
+                    for value in range(256) for flag in range(256)}
+        differences = [value - last & 0xFF for last, value in zip(b"\0HSP", b"HSP3")]
+        subtractions = steps(0xAA, 0xA5)
+        for step in steps(0x55, 0x5A):
+            for xor in range(256):
+                stored = [value ^ xor for value in differences]
+                for last in range(256):
+                    # The subtraction of the later runtime that reads the first byte has to read the others too.
+                    hidden = [value + last & 0xFF for value in stored]
+                    later = {(value ^ (xor + step & 0xFF)) - plain & 0xFF for value, plain in zip(hidden, differences)}
+                    self.assertFalse(len(later) == 1 and later.pop() - last & 0xFF in subtractions)
 
 
 class RuntimeOptions(ToolCase):
@@ -656,7 +866,7 @@ class RuntimeOptions(ToolCase):
                 stored = hide(plain, table)
                 with self.assertRaisesRegex(hsp.HspError, "more than one script"):
                     hsp.decode_script(stored)
-                whole = pack(runtime_image(), archive([("start.ax", stored)], ["start.ax"], gap, names), key)
+                whole = pack(runtime_image(), archive([("start.ax", stored)], ["start.ax"], gap, names, stored=["start.ax"]), key)
                 path = self.write(whole)
                 target = os.path.join(self.folder.name, f"out-{older}-{gap}-{names}")
                 for args in (("script", path), ("script", path, f"--archive={len(runtime_image())}"),
@@ -666,7 +876,7 @@ class RuntimeOptions(ToolCase):
                 with open(os.path.join(target, "start.ax"), "rb") as source:
                     self.assertEqual(source.read(), plain)
         # The options of a runtime say nothing about an archive that it doesn't open.
-        both = whole + archive([("start.ax", stored)], ["start.ax"], gap)
+        both = whole + archive([("start.ax", stored)], ["start.ax"], gap, stored=["start.ax"])
         code, _, err = self.run_tool("script", self.write(both), f"--archive={len(whole)}")
         self.assertEqual(code, 2)
         self.assertIn("more than one script", err)
@@ -676,7 +886,7 @@ class RuntimeOptions(ToolCase):
         scrambled = scramble(plain, 13, 186, -1)
         marked = bytearray(archive([("start.ax", plain)]))
         marked[36] = 1
-        for name, files in (("another key", archive([("start.ax", scrambled)], encrypted=["start.ax"])),
+        for name, files in (("another key", archive([("start.ax", scrambled)], ["start.ax"], stored=["start.ax"])),
                             ("scrambled without the flag", archive([("start.ax", scrambled)])),
                             ("plain with the flag", bytes(marked))):
             with self.subTest(name=name):
@@ -859,14 +1069,19 @@ class Extraction(ToolCase):
     def test_ax_that_the_program_may_not_read_is_unconfirmed(self):
         plain, start = script(), ("start.ax", script())
         hidden = scramble(plain, 13, 186, -1)
-        image, whole = runtime_image(), bytearray(archive([("a.ax", plain), start]))
-        whole[36] = 1
+        older = archive([("a.ax", plain), start], ["a.ax", "start.ax"], older=True)
+
+        def marked(stored):
+            return pack(runtime_image(), archive([("a.ax", stored), start], ["a.ax", "start.ax"], stored=["a.ax"]))
+
         for name, data, is_told in (
             ("scrambled without the mark", program([("a.ax", hidden), start]), True),
-            ("marked with a key of no runtime", program([("a.ax", hidden), start], encrypted=["a.ax"]), True),
-            ("plain with the mark", pack(image, bytes(whole)), True),
+            ("marked with a key of no runtime", marked(hidden), True),
+            ("plain with the mark", marked(plain), True),
             ("no runtime to tell the key", archive([("a.ax", plain), start], ["a.ax"]), True),
-            ("marked", program([("a.ax", plain), start], encrypted=["a.ax"]), False),
+            ("start.ax without the mark tells no key", program([("a.ax", plain), start], encrypted=["a.ax"]), True),
+            ("marked for the other runtimes", marked(older[80:80 + len(plain)]), True),
+            ("marked", program([("a.ax", plain), start], encrypted=["a.ax", "start.ax"]), False),
             ("plain", program([("a.ax", plain), start]), False),
             # What starts can only be a script.
             ("start.ax", archive([start], ["start.ax"]), False),
