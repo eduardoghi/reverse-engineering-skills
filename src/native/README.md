@@ -1,7 +1,8 @@
 # Tools written in Rust
 
 This directory builds, tests and launches the tools whose source is a crate in `src/<tool>/`. A crate belongs here
-when its `Cargo.toml` has a `[package.metadata.native]` table. `bpl-xref` has its own scripts and is not one of them.
+when its `Cargo.toml` has a `[package.metadata.native]` table. `bpl-xref` and `pe-emu` have scripts of their own
+and are not among them.
 
 | File | What it does |
 | --- | --- |

@@ -1,6 +1,6 @@
 name: Native tools
 
-# The tools written in Rust, except bpl-xref. src/native/README.md says how one gets here.
+# The tools written in Rust, except bpl-xref and pe-emu. src/native/README.md says how one gets here.
 on:
   push:
     branches: [main]
