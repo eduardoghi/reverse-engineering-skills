@@ -68,7 +68,8 @@ A listing that an error cuts short ends in a line that starts with incomplete.
 
 Exit codes are 0 when everything came out, 2 for a wrong command line, an installer or a script that can't be read or a
 disassembly that isn't complete or wasn't understood in full, and 141 when the reader of the output stops. With 0, a
-line in stderr says what isn't in the output, such as data that no entry uses, or that the installer was cut short.
+line in stderr says what isn't in the output, such as data that no entry uses or bytes added after the end of
+the installer, or that the installer was cut short.
 ";
 
 #[derive(Clone, Copy)]

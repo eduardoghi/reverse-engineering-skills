@@ -7,10 +7,13 @@ use crate::cursor::{u16_at, u32_at, u64_at};
 use crate::error::{Result, fail};
 use crate::source::Source;
 
+/// More certificates than a program has. What comes after them isn't taken for a signature.
+const MAX_SIGNATURES: usize = 16;
 /// RT_RCDATA and SetupLdrOffsetTableResID.
 const TABLE_RESOURCE: [u32; 2] = [10, 11111];
 /// Indexes of the data directories.
 const RESOURCES: u32 = 2;
+const CERTIFICATES: u32 = 4;
 const RELOCATIONS: u32 = 5;
 const TLS: u32 = 9;
 /// Official loaders have about 60 KiB of them.
@@ -223,6 +226,58 @@ impl<'a> Program<'a> {
         }
         Ok(())
     }
+}
+
+/// Where each digital signature of a program starts and ends, without what was added to the certificate table.
+pub fn signatures(source: &Source) -> Result<Vec<(u64, u64)>> {
+    let mut found = Vec::new();
+    let start = source.bytes(0, 0x40)?;
+    let Ok(pe) = u32_at(&start, 0x3C).map(u64::from) else {
+        return Ok(found);
+    };
+    let optional = source.bytes(pe + 24, 160)?;
+    let is_program = start.starts_with(b"MZ") && source.bytes(pe, 4)? == b"PE\0\0";
+    if !is_program || optional.len() < 160 {
+        return Ok(found);
+    }
+    let wide = if u16_at(&optional, 0)? == 0x20B {
+        16
+    } else {
+        0
+    };
+    if u32_at(&optional, 92 + wide)? <= CERTIFICATES {
+        return Ok(found);
+    }
+    // Unlike the other directories, this one has a position in the file.
+    let mut pos = u64::from(u32_at(&optional, 128 + wide)?);
+    let end = source
+        .len
+        .min(pos + u64::from(u32_at(&optional, 132 + wide)?));
+    while pos != 0 && end.saturating_sub(pos) >= 16 && found.len() < MAX_SIGNATURES {
+        // The size and the type of the entry, and then the size of the signature itself, in DER.
+        let head = source.bytes(pos, 16)?;
+        let (entry, kind) = (u64::from(u32_at(&head, 0)?), u16_at(&head, 6)?);
+        let [tag, form, digits @ ..] = head.get(8..).unwrap_or_default() else {
+            break;
+        };
+        let count = usize::from(form.wrapping_sub(0x80));
+        let Some(digits) = digits.get(..count).filter(|_| (2..=4).contains(&count)) else {
+            break;
+        };
+        let size = digits
+            .iter()
+            .fold(0, |size, digit| size << 8 | u64::from(*digit));
+        let signed = 10 + count as u64 + size;
+        if kind != 2 || *tag != 0x30 || signed > entry.min(end - pos) {
+            break;
+        }
+        let padding = source.bytes(pos + signed, (signed.next_multiple_of(8) - signed) as usize)?;
+        let is_padding = padding.iter().all(|byte| *byte == 0);
+        let kept = if is_padding { padding.len() as u64 } else { 0 };
+        found.push((pos, pos + signed + kept));
+        pos += entry.next_multiple_of(8);
+    }
+    Ok(found)
 }
 
 pub fn offset_table(source: &Source) -> Result<Place> {

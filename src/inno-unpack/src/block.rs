@@ -35,13 +35,8 @@ pub fn read(
     read_up_to(source, pos, format, cipher, MAX_BLOCK)
 }
 
-fn read_up_to(
-    source: &Source,
-    pos: u64,
-    format: Format,
-    mut cipher: Option<XChaCha20>,
-    limit: usize,
-) -> Result<(Vec<u8>, u64)> {
+/// Where the data of the block at `pos` starts, its stored size and whether it is compressed.
+pub fn header(source: &Source, pos: u64, format: Format) -> Result<(u64, u64, bool)> {
     let size = if format.wide { 13 } else { 9 };
     let head = source.bytes(pos, size)?;
     let covered = head.get(4..).unwrap_or_default();
@@ -54,7 +49,17 @@ fn read_up_to(
         u32_at(&head, 4)?.into()
     };
     let compressed = u8_at(&head, size - 1)? != 0;
-    let mut pos = pos + size as u64;
+    Ok((pos + size as u64, stored, compressed))
+}
+
+fn read_up_to(
+    source: &Source,
+    pos: u64,
+    format: Format,
+    mut cipher: Option<XChaCha20>,
+    limit: usize,
+) -> Result<(Vec<u8>, u64)> {
+    let (mut pos, stored, compressed) = header(source, pos, format)?;
     let end = match pos.checked_add(stored) {
         Some(end) if end <= source.len => end,
         _ => return fail("block runs past the end of the file"),

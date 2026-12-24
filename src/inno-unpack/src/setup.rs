@@ -8,9 +8,10 @@ use crate::block::{self, Format};
 use crate::common::complain;
 use crate::crypto::{Checksum, Kdf, Scheme, Special};
 use crate::cursor::{Cursor, array, i32_at, u8_at, u16_at, u32_at};
-use crate::error::{Result, fail};
+use crate::error::{Error, Result, fail};
 use crate::layout::{COMPRESSION, LAYOUTS, Layout, MODIFIED, MODIFIED_COMPRESSION, Method};
 use crate::layout::{Shape, shape};
+use crate::pe;
 use crate::source::Source;
 use crate::table::{self, SETUP_ID, Table};
 
@@ -534,6 +535,39 @@ impl Setup {
         }
         self.unused = unused.into_iter().filter(|unused| *unused).count();
         Ok(())
+    }
+
+    /// How many bytes come after everything the installer uses, without its signature, and where they start. It finds what
+    /// was only appended. All the sizes are claims of the file, so one that was edited can cover the bytes.
+    pub fn after_end(&self) -> Result<Option<(u64, u64)>> {
+        let position = self.table.engine_offset;
+        let mut end = match block::header(&self.source, position, self.format) {
+            // The engine comes last. The size in the table is easier to change than the one of the engine.
+            Ok((start, stored, _)) => start.saturating_add(stored),
+            Err(Error::Installer(_)) => self.table.total_size,
+            Err(error) => return Err(error),
+        };
+        let (mut count, mut first) = (0, None);
+        let len = self.source.len;
+        for (start, stop) in pe::signatures(&self.source)?
+            .into_iter()
+            .chain([(len, len)])
+        {
+            // A signature starts at a multiple of 8, and so does what follows it.
+            let gap = start.saturating_sub(end);
+            if gap >= 8
+                || self
+                    .source
+                    .bytes(end, gap as usize)?
+                    .iter()
+                    .any(|byte| *byte != 0)
+            {
+                count += gap;
+                first.get_or_insert(end);
+            }
+            end = end.max(stop);
+        }
+        Ok(first.map(|first| (count, first)))
     }
 
     pub fn locations(&self) -> impl Iterator<Item = Result<Location>> {
