@@ -86,6 +86,7 @@ type Table struct {
 	firstRecord uint64 // lowest offset in funcdata where a record may start
 	lines       bool   // the pc-value tables are usable
 	files       bool   // the compilation unit and file tables are usable as well
+	before18    bool   // the file table is one of Go 1.2 to 1.7, whose C code has functions without tables
 	// Warnings describes subtables that could not be used.
 	Warnings []string
 }
@@ -280,6 +281,7 @@ func (t *Table) go12Files() {
 	entries := n
 	if t.hasEntry(fileoff, n) {
 		entries++
+		t.before18 = true
 	}
 	t.filetab = data[fileoff : fileoff+entries*4]
 	t.files = true
@@ -454,7 +456,8 @@ func (t *Table) FirstFuncs(n int) *Listing {
 		f.Entry = pc
 		if nextPC > pc {
 			f.End, f.HasEnd = nextPC, true
-		} else if nextPC < pc {
+		} else if nextPC < pc || i == int(t.NFunc)-1 && !t.before18 {
+			// C code can close the table of Go 1.2 to 1.7 with a function of size 0.
 			f.Problems |= ProblemEnd
 		}
 		switch {
@@ -484,8 +487,14 @@ func (t *Table) FirstFuncs(n int) *Listing {
 		}
 		// Go 1.2 to 1.15 write the tables of a function one after another, so pcsp, pcfile and pcln
 		// that start at one place have no bytes, and what is there belongs to something else. Go 1.2
-		// to 1.4 leave C code like that.
-		if !t.lines || t.Version == Go12 && field(4) == field(6) && field(5) == field(6) {
+		// to 1.4 leave C code like that, and from Go 1.8 on it is damage. Offset 0 is for no table.
+		if !t.lines {
+			continue
+		}
+		if t.Version == Go12 && field(6) != 0 && field(4) == field(6) && field(5) == field(6) {
+			if !t.before18 {
+				f.Problems |= ProblemLines | ProblemFiles
+			}
 			continue
 		}
 		// Linker generated functions such as go:buildid have no line or file table (offset 0).
@@ -586,7 +595,7 @@ func (t *Table) firstValue(off uint64) (v int32, ok bool, err error) {
 		return 0, false, errors.New("truncated value")
 	}
 	// A first delta of 0 gives the value -1, for none, which C code has in Go 1.2 to 1.4.
-	if uv == 0 && t.Version != Go12 {
+	if uv == 0 && !t.before18 {
 		return 0, false, errors.New("empty table")
 	}
 	// Values start at -1 and the delta is zig-zag encoded, as in debug/gosym step.
