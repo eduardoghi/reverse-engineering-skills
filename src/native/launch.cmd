@@ -19,7 +19,7 @@ if not exist "%native_exe%" goto missing
 for %%F in ("%native_exe%") do if "%%~zF"=="0" goto missing
 if not exist "%native_bin%..\.git" goto run
 if not defined native_python goto nopython
-"%native_python%" "%native_source%\native\build.py" --check --target windows-amd64 %native_tool% >&2 || exit /b 127
+"%native_python%" -I -S "%native_source%\native\build.py" --check --target windows-amd64 %native_tool% >&2 || exit /b 127
 :run
 set "native_program=%native_exe%"
 set "native_script="

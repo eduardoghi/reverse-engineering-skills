@@ -74,7 +74,8 @@ launch() {
             # Only a clone can hold an executable that was built from another version of the source.
             if [ -e "$bin/../.git" ]; then
                 command -v "$python" >/dev/null || refuse "$python is not on PATH"
-                "$python" "$source/native/build.py" --check --target "$target" "$tool" >&2 || exit 127
+                # It only needs the standard library, and Python starts faster without looking for more.
+                "$python" -I -S "$source/native/build.py" --check --target "$target" "$tool" >&2 || exit 127
             fi
             exec "$exe" "$@"
         fi
