@@ -119,6 +119,12 @@ def escape(text):
     return "".join(special.get(c, c if c.isprintable() else f"\\x{ord(c):02x}") for c in text)
 
 
+def fold(text):
+    """The text with no difference of case. The lower case of a word ends with another sigma, and the end of a text to
+    look for can be in the middle of a word."""
+    return text.lower().replace("ς", "σ")
+
+
 def main():
     head, tail = __doc__.split("\n\n", 1)
     ap = argparse.ArgumentParser(prog="ue-locres", description=head, epilog=tail,
@@ -126,6 +132,9 @@ def main():
     ap.add_argument("file")
     ap.add_argument("texts", nargs="*", metavar="text", help="keep entries whose key or text contains it")
     args = ap.parse_args()
+    for text in args.texts:
+        if any("\ud800" <= c <= "\udfff" for c in text):
+            ap.error(f"a text to look for isn't valid Unicode: {text}")
     try:
         data = open(args.file, "rb").read()
         _version, entries, warnings = read_locres(data)
@@ -135,7 +144,7 @@ def main():
         sys.exit(f"ue-locres: {args.file}: not a readable locres ({e})")
     for warning in warnings:
         print(f"ue-locres: {args.file}: {warning}", file=sys.stderr)
-    wanted = [t.lower() for t in args.texts]
+    wanted = [fold(t) for t in args.texts]
     astray = 0
     for namespace, key, text in entries:
         if text is None:
@@ -143,7 +152,7 @@ def main():
             astray += 1
             if astray <= NAMED:
                 print(f"ue-locres: {escape(key)} points past the text table", file=sys.stderr)
-        if wanted and not any(w in key.lower() or w in text.lower() for w in wanted):
+        if wanted and not any(w in fold(key) or w in fold(text) for w in wanted):
             continue
         print(f"{escape(namespace)}\t{escape(key)}\t{escape(text)}")
     if astray > NAMED:

@@ -168,6 +168,18 @@ class LocresTest(Files):
         self.assertEqual(self.ok("ue-locres", path, "OLÁ", "title"),
                          "\tdoor_title\tOld Door\nUI\tgreeting\tOlá\n")
 
+    def test_case_does_not_matter_in_the_middle_of_a_word_either(self):
+        path = self.write("sigma.locres", locres(3).replace(fstring("Olá"), fstring("ΚΟΣΜΟΣ")))
+        for text in ("ΚΟΣ", "κος", "κοσ", "σμος"):
+            with self.subTest(text):
+                self.assertEqual(self.ok("ue-locres", path, text), "UI\tgreeting\tΚΟΣΜΟΣ\n")
+
+    def test_a_text_that_is_not_unicode_is_refused(self):
+        # On Linux this is how Python holds the byte E9, which isn't UTF-8 on its own.
+        code, out, err = run("ue-locres", self.write("f.locres", locres(1)), "door", "\udce9")
+        self.assertEqual((code, out), (2, ""))
+        self.assertIn("a text to look for isn't valid Unicode: \\udce9", err)
+
     def test_bytes_after_the_end(self):
         code, out, err = run("ue-locres", self.write("zeros.locres", bytes(4096)))
         self.assertEqual((code, out), (1, ""))

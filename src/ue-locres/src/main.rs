@@ -5,7 +5,7 @@ mod cli;
 mod common;
 mod locres;
 
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsStr;
 use std::io::{self, BufWriter, Write};
 use std::process::ExitCode;
 
@@ -123,16 +123,11 @@ fn report_astray(key: FStr<'_>) -> io::Result<()> {
 /// past the text table.
 fn print(
     locres: &Locres<'_>,
-    texts: &[OsString],
+    texts: &[String],
     out: &mut impl Write,
     limit: u64,
 ) -> Result<u64, Failure> {
-    // An argument that isn't Unicode is in no decoded string.
-    let wanted: Vec<String> = texts
-        .iter()
-        .filter_map(|t| t.to_str())
-        .map(|text| fold(text.chars()))
-        .collect();
+    let wanted: Vec<String> = texts.iter().map(|text| fold(text.chars())).collect();
     let kept = |text| texts.is_empty() || has_any(text, &wanted);
     // Each string of the table is looked at once, however many entries point at it.
     let looked_at = if texts.is_empty() {
@@ -183,7 +178,7 @@ fn print(
 }
 
 /// Prints the entries of the file, and reports what doesn't add up in it.
-fn print_file(file: &OsStr, texts: &[OsString], report: impl Fn(&str)) -> Result<(), Failure> {
+fn print_file(file: &OsStr, texts: &[String], report: impl Fn(&str)) -> Result<(), Failure> {
     let data = common::read_file(file, MAX_INPUT).map_err(|error| error.to_string())?;
     let locres =
         Locres::parse(&data).map_err(|error| format!("not a readable locres ({error})"))?;
@@ -203,7 +198,7 @@ fn print_file(file: &OsStr, texts: &[OsString], report: impl Fn(&str)) -> Result
     Ok(())
 }
 
-fn run(file: &OsStr, texts: &[OsString]) -> ExitCode {
+fn run(file: &OsStr, texts: &[String]) -> ExitCode {
     let name = common::escape_os(file);
     let report = |message: &str| common::complain(TOOL, &format!("{name}: {message}"));
     match print_file(file, texts, report) {

@@ -42,17 +42,14 @@ Limits: a file of 256 MiB, and 1 GiB of output, which ends at a whole line.
 pub enum Command {
     Help,
     Version,
-    Print {
-        file: OsString,
-        texts: Vec<OsString>,
-    },
+    Print { file: OsString, texts: Vec<String> },
 }
 
 /// Reads the arguments from left to right. The first one that is wrong or asks for the help decides.
 pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, String> {
     let mut args = args.into_iter();
     let mut file = None;
-    let mut texts = Vec::new();
+    let mut texts: Vec<OsString> = Vec::new();
     while let Some(arg) = args.next() {
         match arg.as_encoded_bytes() {
             b"-h" | b"--help" => return Ok(Command::Help),
@@ -68,6 +65,16 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, String
         }
     }
     let file = file.ok_or("the following arguments are required: file")?;
+    // It would match nothing, as if the file didn't have it.
+    let unicode = |text: OsString| {
+        text.into_string().map_err(|text| {
+            format!(
+                "a text to look for isn't valid Unicode: {}",
+                escape_os(&text)
+            )
+        })
+    };
+    let texts = texts.into_iter().map(unicode).collect::<Result<_, _>>()?;
     Ok(Command::Print { file, texts })
 }
 
@@ -82,7 +89,7 @@ mod tests {
     fn print(file: &str, texts: &[&str]) -> Result<Command, String> {
         Ok(Command::Print {
             file: file.into(),
-            texts: texts.iter().map(OsString::from).collect(),
+            texts: texts.iter().copied().map(String::from).collect(),
         })
     }
 
