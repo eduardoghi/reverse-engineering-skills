@@ -20,6 +20,7 @@ without the xxhash module. Run with `python3 -m unittest discover -s tests`.
 import argparse
 import bz2
 import contextlib
+import errno
 import hashlib
 import importlib.machinery
 import importlib.util
@@ -147,7 +148,7 @@ def compress(data, method):
 
 
 def text(value):
-    raw = value.encode("utf-16-le")
+    raw = value.encode("utf-16-le", "surrogatepass")
     return struct.pack("<I", len(raw)) + raw
 
 
@@ -173,11 +174,11 @@ def block(data, wide, compressed=True, checksum=zlib.crc32, encrypt=None):
     return struct.pack("<I", checksum(header)) + header + bytes(stored)
 
 
-def table(version, offset0, offset1, checksum=zlib.crc32, engine=(0, 0, 0)):
+def table(version, offset0, offset1, checksum=zlib.crc32, engine=(0, 0, 0), total=0):
     if version >= 2:
-        body = LDR_ID + struct.pack("<I", 2) + struct.pack("<qqIIqqI", 0, *engine, offset0, offset1, 0)
+        body = LDR_ID + struct.pack("<I", 2) + struct.pack("<qqIIqqI", total, *engine, offset0, offset1, 0)
     else:
-        body = LDR_ID + struct.pack("<IIIIIII", 1, 0, *engine, offset0, offset1)
+        body = LDR_ID + struct.pack("<IIIIIII", 1, total, *engine, offset0, offset1)
     return body + struct.pack("<I", checksum(body))
 
 
@@ -386,7 +387,9 @@ def build(version="7.1.1", files=(), method="lzma", solid=True, run=(), uninstal
     filtered_engine = apply_call_filter(engine, max(len(engine), 1))
     stored_engine = block(filtered_engine, wide_blocks, checksum=checksum) if engine else b""
     location = (offset1 + len(area), len(engine), checksum(engine) & 0xFFFFFFFF)
-    return stub + table(size, offset0, offset1 if embedded else 0, checksum, location) + data + bytes(area) + stored_engine
+    total = offset1 + len(area) + len(stored_engine)
+    offsets = table(size, offset0, offset1 if embedded else 0, checksum, location, total)
+    return stub + offsets + data + bytes(area) + stored_engine
 
 
 def ifps(types, externals, code, global_types=(), additional=(), shared=False):
@@ -666,7 +669,7 @@ class OfficialBuilds(ToolCase):
                 else:
                     code, out, err = self.run_tool("extract", path, os.path.join(self.folder.name, "out-" + name))
                     self.assertEqual(code, 1, err)
-                    self.assertIn("encrypted, skipped", err)
+                    self.assertIn("encrypted files skipped", err)
                     self.assertIn("0 files written", out)
 
 
@@ -735,7 +738,8 @@ class OffsetTable(ToolCase):
         first = build(files=[FileSpec("{app}\\first.txt", b"first")])
         other = build(files=[FileSpec("{app}\\other.txt", b"other")])
         parsed = inno.parse_table(other[TABLE_AT:TABLE_AT + 64])[0]
-        moved = table(2, len(first) + parsed.offset0, len(first) + parsed.offset1)
+        size = len(resource_program(first + other, bytes(64)))
+        moved = table(2, len(first) + parsed.offset0, len(first) + parsed.offset1, total=size)
         return first + other, moved
 
     def assert_refused(self, data, message):
@@ -1095,7 +1099,7 @@ class Failures(ToolCase):
         self.assertIn("{app}\\a.txt", out)
         code, out, err = self.run_tool("extract", path, os.path.join(self.folder.name, "out"))
         self.assertEqual(code, 1)
-        self.assertIn("encrypted, skipped", err)
+        self.assertIn("encrypted files skipped", err)
 
     def test_older_encrypted_files_come_from_the_location_flag(self):
         path = self.write(build("6.4.3", [FileSpec("{app}\\a.txt", b"data")], encrypted_chunk=True))
@@ -1325,6 +1329,22 @@ class Output(ToolCase):
         with open(dump, "rb") as source:
             self.assertEqual(source.read(), script)
 
+    def test_code_that_isnt_a_compiled_script_gives_status_2(self):
+        dump = os.path.join(self.folder.name, "script.bin")
+        code, out, err = self.run_tool("code", self.write(build(code=b"XXXX cmd.exe /c evil")), "--dump", dump)
+        self.assertEqual(code, 2, err)
+        self.assertTrue(out.startswith("bytes\t20\n"), out)
+        self.assertIn("not a compiled script", err)
+        with open(dump, "rb") as source:
+            self.assertEqual(source.read(), b"XXXX cmd.exe /c evil")
+
+    def test_unpaired_surrogates_are_shown_by_number(self):
+        data = build(files=[FileSpec("{app}\\a\ud800b.txt", b"1"), FileSpec("{app}\\\U0001f600.txt", b"2")])
+        code, out, err = self.run_tool("list", self.write(data))
+        self.assertEqual(code, 0, err)
+        self.assertIn("{app}\\a\\ud800b.txt\n", out)
+        self.assertIn("{app}\\\U0001f600.txt\n", out)
+
     def test_code_absent(self):
         code, out, err = self.run_tool("code", self.write(build("7.1.1")))
         self.assertEqual(code, 0, err)
@@ -1373,6 +1393,385 @@ class Primitives(unittest.TestCase):
         self.assertEqual(nonce, bytes(expected))
 
 
+class Completeness(ToolCase):
+    """What a command can't show gives a status, and what the installer doesn't have or doesn't use gives a line in
+    stderr. An ordinary installer gives neither."""
+
+    def said(self, err):
+        """The lines of stderr without the one about the PE headers, which the builder doesn't write."""
+        return [line for line in err.splitlines() if "has no PE headers" not in line]
+
+    def test_an_ordinary_installer_says_nothing(self):
+        files = [FileSpec("{code:GetDir|x}\\a.txt", b"1"), FileSpec("{app}\\{code:Name}.dll", b"2"),
+                 FileSpec("{app}\\a.txt", b"1"), FileSpec("{app}\\a.txt", b"1"), FileSpec("", uninstaller=True)]
+        path = self.write(build(files=files, code=ifps([], [], b"\x09"), engine=b"MZ engine"))
+        for args in (("info", path), ("list", path), ("actions", path), ("code", path), ("disasm", path),
+                     ("engine", path, os.path.join(self.folder.name, "engine")),
+                     ("extract", path, os.path.join(self.folder.name, "all")),
+                     ("extract", path, os.path.join(self.folder.name, "some"), "--only", "*.dll", "--only", "*.txt")):
+            with self.subTest(args[0]):
+                code, out, err = self.run_tool(*args)
+                self.assertEqual((code, self.said(err)), (0, []), out)
+
+    def test_a_pattern_that_matches_nothing(self):
+        data = build(files=[FileSpec("{app}\\a.txt", b"1"), FileSpec("{app}\\b.dll", external=True),
+                            FileSpec("{uninstallexe}", uninstaller=True)])
+        for patterns, expected, lines in ((["*.exe"], 1, ["no file matches *.exe"]),
+                                          (["*.exe", "*uninst*"], 1, ["no file matches *.exe, *uninst*"]),
+                                          (["*.exe", "*.TXT"], 0, ["no file matches *.exe"]),
+                                          (["*.txt", "*.txt"], 0, []),
+                                          (["*.exe", "*.exe"], 1, ["no file matches *.exe"]),
+                                          (["*.dll"], 0, ["1 entries have no data in the installer"])):
+            with self.subTest(patterns=patterns):
+                args = [part for pattern in patterns for part in ("--only", pattern)]
+                _, code, stdout, err = self.extract(data, *args)
+                self.assertEqual(code, expected, err)
+                self.assertIn(f"{sum(pattern.lower() == '*.txt' for pattern in set(patterns))} files written", stdout)
+                self.assertEqual(len(self.said(err)), len(lines), err)
+                for line in lines:
+                    self.assertIn(f"inno-unpack: {line}", err)
+
+    def test_files_from_outside_are_counted(self):
+        files = [FileSpec("{app}\\a.txt", b"1"), FileSpec("{tmp}\\b.exe", source="https://example.com/b", external=True),
+                 FileSpec("{tmp}\\c.exe", source="{src}\\c.exe", external=True)]
+        _, code, stdout, err = self.extract(build(files=files))
+        self.assertEqual(code, 0, err)
+        self.assertEqual(len(self.said(err)), 1, err)
+        self.assertIn("2 entries have no data in the installer", err)
+
+    def test_data_without_an_entry_is_counted(self):
+        data = build(files=[FileSpec("{app}\\a.txt", b"1"), FileSpec("{app}\\b.txt", b"hidden", index=0)])
+        code, out, err = self.run_tool("list", self.write(data))
+        self.assertEqual((code, len(self.said(err))), (0, 1), err)
+        self.assertIn("1 stored files belong to no entry, so Setup doesn't install them and they aren't listed", err)
+
+    def test_data_without_an_entry_isnt_extracted(self):
+        data = build(files=[FileSpec("{app}\\a.txt", b"1"), FileSpec("{app}\\b.txt", b"hidden", index=0)])
+        _, code, stdout, err = self.extract(data)
+        self.assertEqual((code, len(self.said(err))), (0, 1), err)
+        self.assertIn("1 stored files belong to no entry, so Setup doesn't install them and they aren't written", err)
+        _, code, stdout, err = self.extract(data, "--only", "*a.txt")
+        self.assertEqual((code, self.said(err)), (0, []))
+
+    def test_changed_names_are_counted(self):
+        names = ["con.txt", "x?.txt", "..\\c.txt", "same.txt", "same.txt", "fine.txt", "", "a{b.txt", "d\ud800"]
+        _, code, stdout, err = self.extract(build(files=[
+            FileSpec("{app}\\" + name if name else "", bytes([index])) for index, name in enumerate(names)]))
+        self.assertEqual(code, 0, err)
+        self.assertIn("9 files written", stdout)
+        self.assertEqual(len(self.said(err)), 2, err)
+        self.assertIn("1 files got a number after their name, because another file has the same one", err)
+        self.assertIn("5 files got another name, because theirs isn't safe", err)
+        self.assertEqual(self.read("app", "d\ufffd"), b"\x08")
+
+    def test_a_name_inside_a_constant_isnt_changed(self):
+        constants = ["{ini:{win}\\a.ini,S,K|{app}}\\a.txt", "{reg:HKLM\\Software\\{{1-2%7d_is1,Path|{pf}\\X}\\b.txt"]
+        _, code, stdout, err = self.extract(build(files=[FileSpec(name, name.encode()) for name in constants]))
+        self.assertEqual((code, self.said(err)), (0, []))
+        files = [FileSpec("{app}\\{{a}.txt", b"1"), FileSpec("{app}\\{{b.txt", b"2")]
+        _, code, stdout, err = self.extract(build(files=files))
+        self.assertEqual((code, len(self.said(err))), (0, 1), err)
+        self.assertIn("2 files got another name", err)
+
+    def assert_added(self, data, expected):
+        """Every command that shows files says how many bytes were added and where, or nothing."""
+        path = self.write(data)
+        for args in (("info", path), ("list", path), ("extract", path, os.path.join(self.folder.name, "out"))):
+            with self.subTest(args[0]):
+                code, out, err = self.run_tool(*args)
+                self.assertEqual(code, 0, err)
+                lines = [f"inno-unpack: {expected[0]} bytes come after the end of the installer, from {expected[1]:#x} on. "
+                         "They aren't part of it or of its signature, and they aren't shown"] if expected else []
+                self.assertEqual(self.said(err), lines)
+
+    def test_what_was_added_after_the_end_is_counted(self):
+        files = [FileSpec("{app}\\a.txt", b"1")]
+        for version, engine in (("5.5.7", b""), ("5.5.7", b"MZ engine"), ("6.6.0", b"MZ engine"), ("7.1.1", b"MZ engine")):
+            data = build(version, files, engine=engine)
+            self.assert_added(data, None)
+            self.assert_added(data + bytes(7), None)
+            self.assert_added(data + b"\1", (1, len(data)))
+            self.assert_added(data + bytes(8), (8, len(data)))
+            self.assert_added(data + b"MZ" * 500, (1000, len(data)))
+        # With --only, the output isn't about the whole file.
+        _, code, _, err = self.extract(data + b"MZ" * 500, "--only", "*.txt")
+        self.assertEqual((code, self.said(err)), (0, []))
+        # A size in the table that covers what was added doesn't hide it.
+        parsed = inno.parse_table(data[TABLE_AT:TABLE_AT + 64])[0]
+        claim = table(2, *parsed[1:3], engine=parsed[3:6], total=len(data) + 1000)
+        self.assert_added(data[:TABLE_AT] + claim + data[TABLE_AT + 64:] + b"MZ" * 500, (1000, len(data)))
+        # Neither does the size of a file.
+        with open(self.write(data + b"MZ" * 500), "rb") as source:
+            installer = inno.Installer(inno.FileView(source))
+            installer.locations = [each._replace(compressed_size=1 << 30) for each in installer.locations]
+            self.assertEqual(installer.after_end(), (1000, len(data)))
+
+    def signed(self, signature, before=b"", after=b"", size=None):
+        """An installer with this certificate table, and where its own data ends."""
+        installer = build(files=[FileSpec("{app}\\a.txt", b"1")])
+        parsed = inno.parse_table(installer[TABLE_AT:TABLE_AT + 64])[0]
+        end = len(resource_program(installer, bytes(64)))
+        program = bytearray(resource_program(installer, table(2, *parsed[1:3], total=end)) + before)
+        pe = struct.unpack_from("<I", program, 0x3C)[0]
+        struct.pack_into("<II", program, pe + 24 + 128, len(program), len(signature) if size is None else size)
+        return bytes(program) + signature + after, end
+
+    def test_a_signature_is_not_something_added(self):
+        def certificate(raw, padding=b""):
+            entry = struct.pack("<IHH", 8 + len(raw) + len(padding), 0x200, 2) + raw + padding
+            return entry + bytes(-len(entry) % 8)
+
+        def der(raw, form=0x82):
+            return bytes([0x30, form]) + len(raw).to_bytes(form - 0x80, "big") + raw
+
+        plain = certificate(der(b"s" * 301))
+        self.assert_added(self.signed(plain)[0], None)
+        self.assert_added(self.signed(plain, before=bytes(5))[0], None)
+        self.assert_added(self.signed(certificate(der(b"s" * 300, 0x83)) + plain)[0], None)
+        data, end = self.signed(plain, after=b"MZ" * 50)
+        self.assert_added(data, (100, end + len(plain)))
+        data, end = self.signed(plain, before=b"MZ" * 50)
+        self.assert_added(data, (100, end))
+        data, end = self.signed(plain, before=b"MZ" * 50, after=b"MZ" * 10)
+        self.assert_added(data, (120, end))
+        # What looks like another signature but is outside the size of the table.
+        data, end = self.signed(plain, after=plain, size=len(plain))
+        self.assert_added(data, (len(plain), end + len(plain)))
+        # A table that points into the installer doesn't make its own data something added.
+        with open(self.write(self.signed(b"")[0]), "rb") as source, patch.object(inno, "signatures", return_value=[(8, 320)]):
+            self.assertEqual(inno.Installer(inno.FileView(source)).after_end(), (0, None))
+        # Inside the table, after the signature or in the place of one.
+        data, end = self.signed(certificate(der(b"s" * 300), b"MZ" * 50))
+        self.assert_added(data, (104, end + 312))  # with the alignment of the entry
+        data, end = self.signed(b"MZ" * 500)
+        self.assert_added(data, (1000, end))
+        data, end = self.signed(certificate(b"MZ" * 496))
+        self.assert_added(data, (1000, end))
+        self.assert_added(self.signed(plain, size=1 << 31)[0], None)
+        data, end = self.signed(plain, size=1 << 31, after=b"MZ" * 50)
+        self.assert_added(data, (100, end + len(plain)))
+
+    def test_where_a_signature_starts_and_ends(self):
+        def entry(size=312, kind=2, tag=0x30, form=0x82, claim=300, padding=b""):
+            digits = claim.to_bytes(max(form - 0x80, 0), "big")
+            return (struct.pack("<IHHBB", size, 0x200, kind, tag, form) + digits).ljust(312, b"s") + padding
+
+        def program(signatures, magic=0x10B, wide=0, directories=16, pos=256, size=None):
+            data = bytearray(256)
+            data[:2] = b"MZ"
+            struct.pack_into("<I", data, 0x3C, 0x40)
+            data[0x40:0x44] = b"PE\0\0"
+            struct.pack_into("<H", data, 0x58, magic)
+            struct.pack_into("<I", data, 0x58 + 92 + wide, directories)
+            struct.pack_into("<II", data, 0x58 + 128 + wide, pos, len(signatures) if size is None else size)
+            return bytes(data) + signatures
+
+        one = [(256, 568)]
+        for name, data, expected in (
+                ("32 bits", program(entry()), one),
+                ("64 bits", program(entry(), 0x20B, 16), one),
+                ("five directories", program(entry(), directories=5), one),
+                ("four directories", program(entry(), directories=4), []),
+                ("no table", program(entry(), pos=0, size=568), []),
+                ("four bytes of size", program(entry(form=0x84, claim=298)), one),
+                ("five bytes of size", program(entry(form=0x85, claim=297)), []),
+                ("size that isn't given", program(entry(form=0x80, claim=0)), []),
+                ("another kind", program(entry(kind=1)), []),
+                ("another tag", program(entry(tag=0x31)), []),
+                ("larger than its entry", program(entry(size=304)), []),
+                ("larger than the table", program(entry(), size=304), []),
+                ("alignment", program(entry(claim=299)[:311] + b"\0"), one),
+                ("something in the alignment", program(entry(claim=299)[:311] + b"\1"), [(256, 567)]),
+                ("16 of them", program(entry() * 16), [(256 + 312 * n, 568 + 312 * n) for n in range(16)]),
+                ("17 of them", program(entry() * 17), [(256 + 312 * n, 568 + 312 * n) for n in range(16)])):
+            with self.subTest(name):
+                self.assertEqual(list(inno.signatures(data)), expected)
+
+    def test_a_name_the_system_refuses_doesnt_hide_the_others(self):
+        names = ["a" * 300, "folder", "folder\\file", "last"]
+        for solid in (True, False):
+            with self.subTest(solid=solid):
+                _, code, stdout, err = self.extract(build(files=[
+                    FileSpec("{app}\\" + name, bytes([index]) * 9) for index, name in enumerate(names)], solid=solid))
+                self.assertEqual(code, 2, err)
+                self.assertIn("2 files written", stdout)
+                self.assertIn(", 2 unwritable\n", stdout)
+                self.assertEqual(len(self.said(err)), 1, err)
+                self.assertIn("2 files can't be written under their names, the first one because", err)
+                self.assertEqual([self.read("app", name) for name in ("folder", "last")], [b"\1" * 9, b"\3" * 9])
+                self.assertEqual(os.listdir(os.path.join(self.folder.name, "out")), ["app"])
+
+    def test_the_other_names_of_a_file_are_written_when_one_is_refused(self):
+        first = FileSpec("{app}\\" + "a" * 300, b"x")
+        files = [first, *(FileSpec("{app}\\" + name, b"x", location=first) for name in ("b", "c"))]
+        _, code, stdout, err = self.extract(build(files=files))
+        self.assertEqual(code, 2, err)
+        self.assertIn("2 files written", stdout)
+        self.assertEqual([self.read("app", name) for name in "bc"], [b"x", b"x"])
+        modes = {os.stat(os.path.join(self.folder.name, "out", "app", name)).st_mode for name in "bc"}
+        self.assertEqual(len(modes), 1)
+        first = FileSpec("{app}\\folder", b"x")
+        files = [first, *(FileSpec("{app}\\" + name, b"x", location=first) for name in ("folder\\a", "folder\\b"))]
+        _, code, stdout, err = self.extract(build(files=files))
+        self.assertEqual(code, 2, err)
+        self.assertIn(", 2 unwritable\n", stdout)
+
+    def test_a_folder_that_is_another_file_system(self):
+        first = FileSpec("{app}\\a", b"x")
+        data = build(files=[first, FileSpec("{app}\\b", b"x", location=first), FileSpec("{app}\\folder\\c", b"y")])
+        replace = os.replace
+
+        def refuse(source, target):
+            if os.path.dirname(source) != os.path.dirname(target):
+                raise OSError(errno.EXDEV, "EXDEV")
+            replace(source, target)
+
+        # In this process, because the change to os.replace doesn't reach another one.
+        argv = ["inno-unpack", "extract", self.write(data), os.path.join(self.folder.name, "out")]
+        with patch.object(inno.os, "replace", refuse), patch.object(sys, "argv", argv), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as err:
+            code = inno.main()
+        self.assertEqual((code or 0, self.said(err.getvalue())), (0, []))
+        self.assertEqual([self.read("app", *name) for name in (("a",), ("b",), ("folder", "c"))], [b"x", b"x", b"y"])
+        out = os.path.join(self.folder.name, "out")
+        self.assertEqual([sorted(os.listdir(folder)) for folder in (out, os.path.join(out, "app"))],
+                         [["app"], ["a", "b", "folder"]])
+
+    def test_only_an_error_about_the_name_lets_the_others_be_written(self):
+        location = SimpleNamespace(hash_name="", size=4, call_filter=False)
+        replace = os.replace
+        for error in ("ENAMETOOLONG", "ENOTDIR", "EISDIR", "EEXIST", "ENOTEMPTY", "EINVAL", "EACCES", "EPERM", "ENOSPC", "EIO"):
+            with self.subTest(error), tempfile.TemporaryDirectory(dir=self.folder.name) as out:
+                def refuse(source, target, number=getattr(errno, error)):
+                    if target.endswith("bad"):
+                        raise OSError(number, error)
+                    replace(source, target)
+
+                targets = [os.path.join(out, "app", name) for name in ("a", "bad", "c")]
+                with patch.object(inno, "new_digest", return_value=None), patch.object(inno.os, "replace", refuse):
+                    if error in ("ENOSPC", "EIO"):
+                        with self.assertRaises(OSError):
+                            inno.extract_location(io.BytesIO(b"data"), location, out, targets, set())
+                    else:
+                        _, written, errors = inno.extract_location(io.BytesIO(b"data"), location, out, targets, set())
+                        self.assertEqual((written, len(errors)), ([targets[0], targets[2]], 1))
+                self.assertEqual(os.listdir(out), ["app"])
+
+    def test_half_of_a_pair_isnt_the_character_shown_in_its_place(self):
+        files = [FileSpec("{app}\\" + name, name.encode("utf-8", "surrogatepass")) for name in ("a\ud800", "b\ufffd")]
+        for pattern, written in (("*\ufffd", ["b\ufffd"]), ("*\\a?", ["a\ufffd"])):
+            with self.subTest(pattern):
+                out = os.path.join(self.folder.name, pattern[-1])
+                code, _, err = self.run_tool("extract", self.write(build(files=files)), out, "--only", pattern)
+                self.assertEqual(code, 0, err)
+                self.assertEqual(os.listdir(os.path.join(out, "app")), written)
+
+    def test_a_file_that_was_already_there_is_told_apart(self):
+        files = [FileSpec("{app}\\a.txt", b"new")]
+        os.makedirs(os.path.join(self.folder.name, "out", "app"))
+        target = os.path.join(self.folder.name, "out", "app", "a.txt")
+        with open(target, "wb") as output:
+            output.write(b"old")
+        for changes, status in (({"bad_digest": True}, 1), ({"encrypted_chunk": True}, 1)):
+            with self.subTest(changes):
+                _, code, stdout, err = self.extract(build(files=files, **changes))
+                self.assertEqual(code, status, err)
+                self.assertIn("1 files that weren't written have the name of one that was already there", err)
+                self.assertEqual(self.read("app", "a.txt"), b"old")
+        _, code, stdout, err = self.extract(build(files=files))
+        self.assertEqual((code, self.said(err)), (0, []))
+        self.assertEqual(self.read("app", "a.txt"), b"new")
+
+    def test_a_cut_installer_is_still_listed(self):
+        # The table keeps the size in another place before 6.5.
+        wholes = {version: build(version, [FileSpec("{app}\\a.bin", random.Random(1).randbytes(3000))])
+                  for version in ("6.3.0", "7.1.1")}
+        for version, command in ((version, command) for version in wholes for command in ("info", "list", "actions")):
+            with self.subTest(version=version, command=command):
+                whole = wholes[version]
+                code, complete, err = self.run_tool(command, self.write(whole))
+                self.assertEqual((code, self.said(err)), (0, []))
+                for cut in (1, 1000):
+                    code, out, err = self.run_tool(command, self.write(whole[:-cut]))
+                    self.assertEqual((code, out), (0, complete), err)
+                    self.assertEqual(len(self.said(err)), 1, err)
+                    self.assertIn(f"it has {len(whole) - cut} of {len(whole)} bytes", err)
+
+    def test_what_is_left_of_a_cut_installer_is_extracted(self):
+        files = [FileSpec("{app}\\%d.bin" % index, random.Random(index).randbytes(3000)) for index in range(4)]
+        for method, solid in ((method, solid) for method in METHODS for solid in (False, True)):
+            with self.subTest(method=method, solid=solid):
+                data = build(files=files, method=method, solid=solid)[:-4500]
+                out_dir = os.path.join(self.folder.name, f"{method}-{solid}")
+                code, stdout, err = self.run_tool("extract", self.write(data), out_dir)
+                self.assertEqual(code, 2, err)
+                # bzip2 gives a block of up to 900 KB whole or not at all.
+                complete = 0 if (method, solid) == ("bzip2", True) else 2
+                self.assertIn(f"{complete} files written", stdout)
+                self.assertIn(f", {4 - complete} unreadable", stdout)
+                self.assertIn(f"{4 - complete} files can't be read", err)
+                self.assertEqual(len(self.said(err)), 2, err)
+                self.assertEqual(sum(len(names) for _, _, names in os.walk(out_dir)), complete)
+
+    def test_a_damaged_chunk_doesnt_hide_the_others(self):
+        contents = [random.Random(index).randbytes(3000) for index in range(3)]
+        files = [FileSpec("{app}\\%d.bin" % index, content) for index, content in enumerate(contents)]
+        # Damage to the mark of the chunk, and to its data in the methods that notice it before the hash does.
+        for method, skip in [(method, 0) for method in METHODS] + [(method, 4) for method in METHODS if method != "stored"]:
+            with self.subTest(method=method, skip=skip):
+                data = bytearray(build(files=files, method=method, solid=False))
+                chunk = data.index(b"zlb\x1a", data.index(b"zlb\x1a") + 1) + skip
+                data[chunk:chunk + 40] = b"\xff" * 40
+                out_dir = os.path.join(self.folder.name, f"{method}-{skip}")
+                code, stdout, err = self.run_tool("extract", self.write(bytes(data)), out_dir)
+                self.assertEqual(code, 2, err)
+                self.assertIn("2 files written", stdout)
+                self.assertIn("1 files can't be read", err)
+                for index in (0, 2):
+                    with open(os.path.join(out_dir, "app", f"{index}.bin"), "rb") as source:
+                        self.assertEqual(source.read(), contents[index])
+                self.assertFalse(os.path.exists(os.path.join(out_dir, "app", "1.bin")))
+
+    def test_unreadable_data_gives_status_2_even_with_a_wrong_hash(self):
+        files = [FileSpec("{app}\\%d.bin" % index, bytes([index]) * 100) for index in range(3)]
+        data = bytearray(build(files=files, method="stored", solid=False))
+        first = data.index(b"zlb\x1a")
+        data[first + 4] ^= 1
+        data[first + 104] ^= 1
+        _, code, stdout, err = self.extract(bytes(data[:-50]))
+        self.assertEqual(code, 2, err)
+        self.assertIn("0 files written", stdout)
+        self.assertIn("1 failed, 2 unreadable", stdout)
+        self.assertIn("2 files can't be read and weren't written, the first one because no chunk", err)
+
+    def test_every_destination_of_shared_data_is_counted(self):
+        shared = [FileSpec("{app}\\a.txt", b"x"), FileSpec("{app}\\b.txt", b"x", index=0),
+                  FileSpec("{app}\\c.txt", b"x", index=0)]
+        _, code, stdout, err = self.extract(build(files=shared, encrypted_chunk=True))
+        self.assertEqual(code, 1, err)
+        self.assertIn("0 files written", stdout)
+        self.assertIn("3 encrypted files skipped", err)
+        data = bytearray(build(files=shared, method="stored"))
+        start = data.index(b"zlb\x1a") + 4
+        data[start] ^= 1
+        _, code, stdout, err = self.extract(bytes(data))
+        self.assertEqual((code, err.count("hash mismatch, removed")), (1, 3), err)
+        _, code, stdout, err = self.extract(bytes(data[:start]))
+        self.assertEqual(code, 2, err)
+        self.assertIn("3 files can't be read", err)
+        self.assertIn(", 3 unreadable", stdout)
+
+    def test_encrypted_files_are_counted_in_one_line(self):
+        files = [FileSpec("{app}\\%d.txt" % index, b"x") for index in range(3)]
+        for version, advice in (("7.1.1", "--password decrypts them"), ("6.3.0", "need innoextract")):
+            with self.subTest(version=version):
+                _, code, stdout, err = self.extract(build(version, files, encrypted_chunk=True, arc4=version == "6.3.0"))
+                self.assertEqual(code, 1, err)
+                self.assertEqual(len(self.said(err)), 1, err)
+                self.assertIn("3 encrypted files skipped", err)
+                self.assertIn(advice, err)
+
+
 class Decryption(ToolCase):
     PASSWORD = "senha com espaço"
     # 6.4.0 only appeared in a prerelease, but its records match 6.4.0.1.
@@ -1410,7 +1809,7 @@ class Decryption(ToolCase):
     def test_without_a_password_the_files_are_skipped(self):
         out, code, stdout, err = self.extract(build("6.4.2", self.files(), password=self.PASSWORD))
         self.assertEqual(code, 1)
-        self.assertIn("encrypted, skipped", err)
+        self.assertIn("encrypted files skipped", err)
 
     def test_password_on_a_plain_installer_changes_nothing(self):
         out, code, stdout, err = self.extract(build("7.1.1", [FileSpec("{app}\\a.txt", b"x")]), "--password", "any")
@@ -1640,6 +2039,7 @@ class Malformed(ToolCase):
         code, out, err = self.run_tool("disasm", self.write(data[:position] + broken))
         self.assertEqual(code, 0, err)
         self.assertIn("\tret", out)
+        self.assertIn("the engine of this file can't be read", err)
 
     def test_disasm_of_a_script_without_a_main(self):
         script = bytearray(ifps([script_type(9)], [], b"\x09"))
@@ -2024,6 +2424,47 @@ class Disassembly(ToolCase):
         code, out, err = self.run_tool("disasm", path, "--proc", "other")
         self.assertEqual(code, 2)
         self.assertIn("no procedure named other", err)
+
+    def test_a_script_that_isnt_understood_in_full_gives_status_2(self):
+        def disasm(body, build_number=23, types=()):
+            script = bytearray(ifps(types, [], body))
+            struct.pack_into("<I", script, 4, build_number)
+            return self.run_tool("disasm", self.write(build(code=bytes(script))))
+
+        value = b"\x00" + struct.pack("<I", 0)
+        for body, shown in ((b"\x01\x63" + value * 2 + b"\x09", "G0 op_99= G0"),
+                            (b"\x0c\x4d" + value * 3 + b"\x09", "G0 := G0 op_77 G0"),
+                            (b"\x0b" + struct.pack("<I", 88) + b"\x09", "pushtype type_88")):
+            with self.subTest(shown=shown):
+                code, out, err = disasm(body, types=[script_type(5)])
+                self.assertEqual(code, 2, err)
+                self.assertIn(shown, out)
+                self.assertIn("\tret", out)
+                self.assertIn("1 operators or types aren't known", err)
+        # Setup refuses these types when it loads the script, even if no instruction uses them.
+        for kind in (script_type(30), script_type(127, "NAMED")):
+            for body in (b"\x0b" + struct.pack("<I", 1) + b"\x09", b"\x09"):
+                with self.subTest(kind=kind, body=body):
+                    code, out, err = disasm(body, types=[script_type(5), kind])
+                    self.assertEqual(code, 2, err)
+                    self.assertIn("\tret", out)
+                    self.assertIn("1 operators or types aren't known", err)
+        for number, expected in ((11, 2), (12, 0), (23, 0), (24, 2)):
+            with self.subTest(build=number):
+                code, out, err = disasm(b"\x09", number)
+                self.assertEqual(code, expected, err)
+                self.assertIn("\tret", out)
+                self.assertEqual("only runs scripts of builds 12 to 23" in err, bool(expected), err)
+
+    def test_unpaired_surrogates_of_a_script_are_shown_by_number(self):
+        raw = "a\ud800b".encode("utf-16-le", "surrogatepass")
+        value = b"\x00" + struct.pack("<I", 0)
+        body = b"\x00" + value + constant(1, struct.pack("<I", 3) + raw) + b"\x00" + value + constant(2, raw[2:4]) + b"\x09"
+        script = ifps([script_type(5), script_type(28), script_type(20)], [], body)
+        code, out, err = self.run_tool("disasm", self.write(build(code=script)))
+        self.assertEqual(code, 0, err)
+        self.assertIn('G0 := #"a\\ud800b"\n', out)
+        self.assertIn("G0 := #'\\\\ud800'\n", out)
 
     def test_absurd_counts_are_refused(self):
         script = b"IFPS" + struct.pack("<IIIIII", 23, 1 << 30, 0, 0, 0, 0)
