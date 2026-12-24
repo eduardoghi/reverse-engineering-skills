@@ -10,8 +10,10 @@ every entry under the name it has there, ".." and absolute paths included, and i
 same, reads the names from the central directory as Java does and, like the real one, opens a file
 as an archive by its content. RealVineflowerTest runs the same archives through the real Vineflower
 when it is installed. Every target is inside the temporary folder. VersionsTest checks the count of
-the classes of a multi-release JAR that Vineflower leaves out.
-RealResultTest checks that the real Vineflower writes the methods that it can hide.
+the classes of a multi-release JAR that Vineflower leaves out. ResultTest checks the exit status and
+what stderr says when the output is incomplete, wrong in places or leaves something of the input out,
+from the comments and log lines that Vineflower 1.12.0 writes and from the classes that have no source.
+RealResultTest checks the same with the real Vineflower, and that it writes the methods that it can hide.
 Run with `python3 -m unittest discover -s tests`.
 """
 import binascii
@@ -46,7 +48,9 @@ sources = [source] if os.path.isfile(source) else [
 for path in sources:
     if not zipfile.is_zipfile(path):
         if path.endswith(".class"):
-            with open(os.path.join(target, "A.java"), "w") as output:
+            path = os.path.join(target, os.path.relpath(path, source))[:-6] + ".java"
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w") as output:
                 output.write("class A {}")
         continue
     with zipfile.ZipFile(path) as jar:
@@ -85,7 +89,19 @@ def class_with_method(name, code, flags):
     return struct.pack(">IHHH", 0xCAFEBABE, 0, 49, 11) + pool + struct.pack(">6H", 0x21, 7, 8, 0, 0, 2) + methods + bytes(2)
 
 
+BROKEN_CODE = b"\x60\x60\x60\xac"  # iadd, iadd, iadd and ireturn, which Vineflower can't decompile with an empty stack
 PUBLIC_STATIC, SYNTHETIC, BRIDGE = 9, 0x1000, 0x40
+
+
+# Writes the tree of $SOURCES into the output folder, prints $LOG and, with $FAIL_ONLY, fails when it is given --only.
+RESULT_VINEFLOWER = """#!/bin/sh
+for last; do :; done
+for argument; do
+    case $argument in --only=*) [ -z "$FAIL_ONLY" ] || exit 1 ;; esac
+done
+cp -R "$SOURCES/." "$last/"
+cat "$LOG"
+"""
 
 
 def unicode_path(name, shown):
@@ -272,7 +288,16 @@ if sys.platform.startswith("linux"):
             self.assert_sources(self.archive("in/app.jar", ("p/note.txt", self.target, stat.S_IFLNK | 0o777, b""),
                                              ("BOOT-INF/classes/p/note.txt", "changed", 0, b""),
                                              ("BOOT-INF/classes/p/q/A.class", class_file("p/q/A"), 0, b"")),
-                                "--only=p", sources=self.expected("p/q/A.java"))
+                                "--only=p", sources=["p/q/A.java"])
+
+        def test_an_archive_that_the_only_fallback_extracts(self):
+            inner = self.archive("x.jar", self.CLASS, ("../../home/profile", "changed", 0, b""))
+            with open(inner, "rb") as source:
+                entry = ("BOOT-INF/classes/p/x.jar", source.read(), 0, b"")
+            given = self.archive("in/app.jar", ("BOOT-INF/classes/p/q/A.class", class_file("p/q/A"), 0, b""), entry)
+            result = self.run_tool(given, "--only=p")
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertIn("outside of the output", result.stderr)
 
         def test_an_earlier_output_survives_a_refusal(self):
             self.assert_sources(self.archive("in/app.jar", self.CLASS), sources=["p/A.java"])
@@ -280,16 +305,9 @@ if sys.platform.startswith("linux"):
             self.assertEqual(result.returncode, 1, result.stderr)
             self.assertTrue(os.path.exists(os.path.join(self.output, "p", "A.java")))
 
-        def expected(self, *names):
-            """The stand-in names every source of a directory A.java, at the top."""
-            return ["A.java"]
-
     if shutil.which("vineflower"):
         class RealVineflowerTest(HostileArchiveTest):
             real = True
-
-            def expected(self, *names):
-                return names
 
             def test_names_outside_of_ascii(self):
                 for locale in ("C.UTF-8", "C"):
@@ -315,7 +333,8 @@ if sys.platform.startswith("linux"):
             with tempfile.TemporaryDirectory() as folder:
                 fake = os.path.join(folder, "vineflower")
                 with open(fake, "w") as output:
-                    output.write('#!/bin/sh\nfor output; do :; done\necho "class A {}" > "$output/A.java"\n')
+                    output.write('#!/bin/sh\nfor output; do :; done\nfor name in p x/META-INF/versions/9/p; do\n'
+                                 'mkdir -p "$output/$name" && echo "class A {}" > "$output/$name/A.java"\ndone\n')
                 os.chmod(fake, stat.S_IRWXU)
                 with zipfile.ZipFile(os.path.join(folder, "app.jar"), "w") as jar:
                     for name in names:
@@ -334,7 +353,7 @@ if sys.platform.startswith("linux"):
 
         def test_other_entries_are_not(self):
             self.assertEqual(self.warned("p/A.class", "META-INF/versions/9/module-info.class", "META-INF/versions/9/p/a.txt",
-                                         "META-INF/versions//p/A.class", "x/META-INF/versions/9/p/A.class"), [])
+                                         "x/META-INF/versions/9/p/A.class"), [])
 
         def test_the_names_of_a_jar_that_ends_its_lines_with_a_carriage_return(self):
             # As jar does on Windows.
@@ -358,26 +377,259 @@ if sys.platform.startswith("linux"):
             self.assertEqual(self.warned(*names, only="a[b"), [1])
             self.assertEqual(self.warned(*names, only="q"), [])
 
-    class KotlinSourcesTest(unittest.TestCase):
-        def test_an_input_with_only_kotlin_classes(self):
-            # Vineflower writes the classes that Kotlin compiled as .kt files.
-            with tempfile.TemporaryDirectory() as folder:
-                fake = os.path.join(folder, "bin", "vineflower")
-                os.makedirs(os.path.dirname(fake))
-                with open(fake, "w") as script:
-                    script.write('#!/bin/sh\nfor last; do :; done\necho "class A" > "$last/A.kt"\n')
-                os.chmod(fake, stat.S_IRWXU)
-                archive = os.path.join(folder, "app.jar")
-                with zipfile.ZipFile(archive, "w") as jar:
-                    jar.writestr("A.class", "")
-                env = dict(os.environ, PATH=os.path.dirname(fake) + os.pathsep + os.environ["PATH"], TMPDIR=folder)
-                for options in ((), ("--only=p",)):
-                    with self.subTest(options=options):
-                        result = subprocess.run(["bash", TOOL, "--clean", *options, archive, os.path.join(folder, "out")],
-                                                capture_output=True, text=True, env=env, timeout=60)
-                        self.assertEqual(result.returncode, 0, result.stderr)
-                        self.assertIn("(1 files)", result.stdout)
+    class ResultTest(unittest.TestCase):
+        def setUp(self):
+            tmp = tempfile.TemporaryDirectory()
+            self.addCleanup(tmp.cleanup)
+            self.folder = tmp.name
+            fake = os.path.join(self.folder, "bin", "vineflower")
+            os.makedirs(os.path.dirname(fake))
+            with open(fake, "w") as output:
+                output.write(RESULT_VINEFLOWER)
+            os.chmod(fake, stat.S_IRWXU)
+            self.output = os.path.join(self.folder, "out")
+            self.env = dict(os.environ, PATH=os.path.dirname(fake) + os.pathsep + os.environ["PATH"], TMPDIR=self.folder,
+                            SOURCES=os.path.join(self.folder, "sources"), LOG=os.path.join(self.folder, "log"),
+                            FAIL_ONLY="", LC_ALL="C.UTF-8")
 
+        def write(self, path, text=""):
+            path = os.path.join(self.folder, path)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "wb") as output:
+                output.write(text if isinstance(text, bytes) else text.encode())
+            return path
+
+        def jar(self, *entries):
+            """entries are names, or (name, data)."""
+            path = os.path.join(self.folder, "app.jar")
+            with zipfile.ZipFile(path, "w") as jar:
+                for entry in entries:
+                    name, data = entry if isinstance(entry, tuple) else (entry, "")
+                    jar.writestr(name, data)
+            return path
+
+        def run_tool(self, *options, given=None, sources=None, log="", extra=()):
+            """Without sources, every class of the input that must have one does."""
+            given = given or self.jar("p/A.class")
+            if sources is None:
+                if os.path.isdir(given):
+                    names = [os.path.relpath(os.path.join(folder, name), given)
+                             for folder, _, found in os.walk(given) for name in found]
+                elif given.endswith(".class"):
+                    names = [os.path.basename(given)]
+                else:
+                    with zipfile.ZipFile(given) as jar:
+                        names = jar.namelist()
+                sources = {name[:-6] + ".java": "class A {}\n" for name in names
+                           if re.fullmatch(r"(?!META-INF/versions/\d)(.*/)?[^/$]*\.class", name)}
+            for name, text in sources.items():
+                self.write("sources/" + name, text)
+            self.write("log", log)
+            result = subprocess.run(["bash", TOOL, "--clean", *options, given, self.output, *extra], capture_output=True,
+                                    text=True, env=self.env, timeout=60)
+            shutil.rmtree(os.path.join(self.folder, "sources"))
+            return result
+
+        def assert_complete(self, result):
+            self.assertEqual((result.returncode, result.stderr), (0, ""))
+
+        def assert_line(self, result, status, *texts):
+            """One line in stderr that has each of the texts, after the output was written."""
+            self.assertEqual(result.returncode, status, result.stderr)
+            self.assertEqual(len(result.stderr.splitlines()), 1, result.stderr)
+            for text in texts:
+                self.assertIn(text, result.stderr)
+            self.assertIn(self.output + " (", result.stdout)
+
+        def test_code_that_was_not_written_is_counted_and_the_first_file_named(self):
+            method = "class %s {\n   void f() {\n      // $VF: Couldn't be decompiled\n   }\n}\n"
+            result = self.run_tool(sources={"p/B.java": method % "B", "p/A.java": method % "A", "p/C.java": "class C {}\n"})
+            self.assert_line(result, 1, "could not decompile: 2, such as " + os.path.join(self.output, "p", "A.java"))
+            self.assertIn("javap", result.stderr)
+            self.assertTrue(os.path.exists(os.path.join(self.output, "p", "C.java")))
+
+        def test_every_comment_for_code_that_was_not_written(self):
+            for name, text in (
+                    ("A.java", "   Runnable r = () -> // $VF: Couldn't be decompiled;\n"),
+                    ("A.java", "// $VF: Couldn't be decompiled\n// Please report this\n"),
+                    ("A.java", "/* $VF: Couldn't be decompiled. Class p/A wasn't processed yet! */\n"),
+                    ("A.java", "/*\n$VF: Unable to decompile class\nPlease report this\n*/\n"),
+                    ("A.java", "$ VF: Unable to decompile class p/A\n"),
+                    ("A.kt", "   return map(x, <unrepresentable>.INSTANCE)\n"),
+                    ("A.kt", "   // $VF: Could not decompile lambda - root function was not found. Is this a suspend lambda?\n")):
+                with self.subTest(text=text):
+                    self.assert_line(self.run_tool(sources={"p/" + name: text}), 1, "could not decompile: 1,")
+
+        def test_comments_that_say_the_code_is_wrong(self):
+            for comment in ("Accidentally destroyed if statement, the decompiled code is not correct!",
+                            "Variable merging failed for merge 3. Code has semantic differences!",
+                            "One or more variable merging failures!", "Made invalid labels!", "Invalid label!",
+                            "Irreducible bytecode has more than 5 nodes in sequence and was not entirely decomposed",
+                            "Could not properly define all variable types!",
+                            "Could not handle exception ranges with multiple entries",
+                            "Couldn't set local class definition as local class statement was null",
+                            "Variable merging added a var? 3", "Unable to simplify switch on enum",
+                            "Could not create synchronized statement, marking monitor enters and exits",
+                            "Could not fully resugar string concatentation!"):
+                with self.subTest(comment=comment):
+                    result = self.run_tool(sources={"p/A.java": "   // $VF: " + comment + "\n"})
+                    self.assert_line(result, 1, "wrong or unfinished: 1, such as ")
+
+        def test_comments_on_code_that_does_the_same_are_not_reported(self):
+            comments = ("Could not inline inconsistent finally blocks",
+                        "Unable to simplify switch-on-enum, as the enum class was not able to be found.",
+                        "Could not verify finally blocks. A semaphore variable has been added to preserve control flow.",
+                        "Could not resugar all assert statements!", "Removed empty exception range",
+                        "Irreducible bytecode was duplicated to produce valid code", "Class flags could not be determined",
+                        "synthetic method", "Please report this to the Vineflower issue tracker")
+            text = "".join("   // $VF: %s\n" % comment for comment in comments)
+            self.assert_complete(self.run_tool(sources={"p/A.java": text + "   /* $VF was: $$a */\n"}))
+
+        def test_a_string_with_the_words_of_a_comment_is_not_one(self):
+            text = ("""   String a = "// $VF: Couldn't be decompiled";\n"""
+                    """   char q = '"'; String b = "// $VF: Made invalid labels!";\n"""
+                    """   String b = "x \\" // $VF: Made invalid labels!";\n"""
+                    """   String c = "\\\\"; String d = "$VF: Unable to decompile class <unrepresentable>.INSTANCE";\n""")
+            self.assert_complete(self.run_tool(sources={"p/A.java": text}))
+
+        def test_a_comment_after_a_string_counts(self):
+            text = """   log("a \\" b", '"'); // $VF: Made invalid labels!\n"""
+            self.assert_line(self.run_tool(sources={"p/A.java": text}), 1, "wrong or unfinished: 1,")
+
+        def test_a_class_that_is_in_the_input_twice(self):
+            log = "".join("ERROR: Skipping %s already existing class: p/%s\n" % (step, name)
+                          for name in "AB" for step in ("processing", "writing"))
+            result = self.run_tool(log=log)
+            self.assert_line(result, 1, "decompiled from one copy only: 2, such as p/A.")
+            self.assertIn(log, result.stdout)
+            # The copy under another folder has no source of its own, and --only=p leaves q/A out.
+            given = self.jar("p/A.class", "BOOT-INF/classes/p/A.class")
+            log = "ERROR: Skipping writing already existing class: %s/A\n"
+            result = self.run_tool(given=given, sources={"p/A.java": ""}, log=log % "p")
+            self.assert_line(result, 1, "decompiled from one copy only: 1, such as p/A.")
+            self.assert_complete(self.run_tool("--only=p", log=log % "q"))
+
+        def test_other_errors_of_the_log(self):
+            self.assert_line(self.run_tool(log="ERROR: Cannot write class file x\njava.io.IOException\n\tat x\n"), 1,
+                             "errors that Vineflower printed above", ": 1, such as ERROR: Cannot write class file x")
+            self.assert_line(self.run_tool(log="warn: missing 'x', ignored\n"), 1, ": 1, such as warn: missing 'x'")
+            self.assert_complete(self.run_tool(extra=("--", "--log-level=warn"), log="WARN:  Mismatched field signature\n"))
+
+        def test_the_errors_behind_a_comment_are_not_reported_twice(self):
+            result = self.run_tool(sources={"p/A.java": "// $VF: Couldn't be decompiled\n"},
+                                   log="ERROR: Class p/A couldn't be fully decompiled.\n")
+            self.assert_line(result, 1, "could not decompile: 1,")
+
+        def test_archives_inside_the_input_are_counted_once(self):
+            given = self.jar("p/A.class", "BOOT-INF/lib/x.jar", "WEB-INF/lib/y.JAR", "z.war", "data.zip", "dir.jar/")
+            self.assert_line(self.run_tool(given=given), 0, "not decompiled: 3, such as BOOT-INF/lib/x.jar.")
+
+        def test_archives_inside_a_directory_input(self):
+            # Vineflower opens the .jar and .zip files of a directory, and what is inside them is copied.
+            self.write("in/a/x.war")
+            self.write("in/c.ZIP")
+            with zipfile.ZipFile(self.write("in/b.jar"), "w") as jar:
+                jar.writestr("lib/y.jar", "")
+            result = self.run_tool(given=os.path.join(self.folder, "in"), sources={"p/A.java": ""})
+            self.assert_line(result, 0, "not decompiled: 3,")
+
+        def test_classes_for_newer_versions_in_several_archives(self):
+            for name in ("a.jar", "b.jar"):
+                with zipfile.ZipFile(self.write("in/" + name), "w") as jar:
+                    jar.writestr("META-INF/versions/9/p/A.class", "")
+                    jar.writestr("META-INF/versions/9/p/B.class", "")
+            result = self.run_tool(given=os.path.join(self.folder, "in"), sources={"p/A.java": ""})
+            self.assert_line(result, 0, "warning: 4 classes under META-INF/versions in 2 archives such as ")
+
+        def test_a_class_without_a_source(self):
+            result = self.run_tool(given=self.jar("p/A.class", "p/B.class", "p/q/C.class", "p/A$1.class", "p/B.txt"),
+                                   sources={"p/A.java": "", "B.java": "", "p/q/C.kt": ""})
+            self.assert_line(result, 1, "no source in the output: 1, such as p/B.class.")
+            for name in ("p/A.class", "a.jar"):
+                self.write("in/" + name)
+            with zipfile.ZipFile(os.path.join(self.folder, "in", "a.jar"), "w") as jar:
+                jar.writestr("p/B.class", "")
+            result = self.run_tool(given=os.path.join(self.folder, "in"), sources={"p/C.java": ""})
+            self.assert_line(result, 1, "no source in the output: 2, such as p/A.class.")
+
+        def test_classes_that_have_their_source_under_the_name_of_the_entry(self):
+            for name in ("module-info", "p/package-info", "BOOT-INF/classes/p/A", "META-INF/versions/x/p/A", "a$b/C",
+                         "p/\u00e9"):
+                with self.subTest(name=name):
+                    given = self.jar(name + ".class")
+                    self.assert_complete(self.run_tool(given=given))
+                    self.assert_line(self.run_tool(given=given, sources={"p/X.java": ""}), 1, "no source in the output: 1,")
+
+            # jar writes another character for a letter that the locale lacks.
+            self.assert_complete(self.run_tool(given=self.jar("p/?.class"), sources={"p/\u00e9.java": ""}))
+
+        def test_the_versions_of_a_directory_are_decompiled(self):
+            # Unlike the ones of a JAR.
+            name = "META-INF/versions/9/p/A"
+            self.write("in/" + name + ".class")
+            for source, status in ((name, 0), ("p/A", 1)):
+                with self.subTest(source=source):
+                    result = self.run_tool(given=os.path.join(self.folder, "in"), sources={source + ".java": ""})
+                    self.assertEqual((result.returncode, len(result.stderr.splitlines())), (status, status), result.stderr)
+
+        def test_a_class_with_a_slash_after_its_name(self):
+            # Java loads it, and Vineflower takes it for a folder. A source in the archive doesn't stand for it.
+            for name in ("p/B.class/", "p/A$1.class/"):
+                with self.subTest(name=name):
+                    result = self.run_tool(given=self.jar("p/A.class", (name, "code")), sources={"p/A.java": "", "p/B.java": ""})
+                    self.assert_line(result, 1, "no source in the output: 1, such as %s. Extract" % name)
+
+        def test_options_that_choose_or_rename_classes(self):
+            given = self.jar("p/A.class", "p/B.class")
+            for option in ("--included-classes=p/A", "--excluded-classes=p/B", "--only=p/A", "--rename-members", "-ren=1"):
+                with self.subTest(option=option):
+                    self.assert_complete(self.run_tool(given=given, sources={"p/A.java": ""}, extra=("--", option)))
+            self.assertEqual(self.run_tool(given=given, sources={"p/A.java": ""}, extra=("--", "--banner=x")).returncode, 1)
+
+        def test_only_asks_for_the_classes_under_the_prefix(self):
+            given = self.jar("p/A.class", "BOOT-INF/classes/p/B.class", "pq/C.class", "BOOT-INF/classes/pq/D.class")
+            sources = {"p/A.java": "", "BOOT-INF/classes/p/B.java": ""}
+            self.assert_complete(self.run_tool("--only=p", given=given, sources=sources))
+            del sources["BOOT-INF/classes/p/B.java"]
+            self.assert_line(self.run_tool("--only=p", given=given, sources=sources), 1,
+                             "no source in the output: 1, such as BOOT-INF/classes/p/B.class.")
+
+        def test_layouts_that_only_merges(self):
+            self.env["FAIL_ONLY"] = "1"  # so that the entries are extracted and merged
+            layouts = ("BOOT-INF/classes/p/A.class", "WEB-INF/classes/p/B.class")
+            for names, sources, text in ((layouts, "AB", None), (layouts, "A", "no source in the output: 1, such as p/B.class."),
+                                         ((*layouts, "p/A.class"), "AB", "from one copy only: 1, such as p/A.")):
+                with self.subTest(names=names, sources=sources):
+                    result = self.run_tool("--only=p", given=self.jar(*names), sources={"p/%s.java" % n: "" for n in sources})
+                    lines = result.stderr.splitlines()
+                    self.assertIn("extracting matching entries", lines[0])
+                    self.assertEqual((result.returncode, len(lines)), (1, 2) if text else (0, 1), result.stderr)
+                    self.assertIn(text or "", lines[-1])
+
+        def test_inner_classes_next_to_a_class_file(self):
+            for name in ("in/A.class", "in/A$1.class", "in/A$B.class", "in/AB$1.class", "in/C.class"):
+                self.write(name)
+            result = self.run_tool(given=os.path.join(self.folder, "in", "A.class"))
+            self.assert_line(result, 0, "their code is missing: 2.")
+            self.assert_complete(self.run_tool(given=os.path.join(self.folder, "in", "C.class")))
+
+        def test_names_that_differ_only_in_case(self):
+            given = self.jar("p/a.class", "p/A.class", "P/b.class", "p/b$C.class", "p/b$c.class")
+            self.assert_complete(self.run_tool(given=given))
+            # What a file system that ignores case keeps.
+            result = self.run_tool(given=given, sources={"p/A.java": "", "p/b.java": ""})
+            self.assert_line(result, 1, "no source in the output: 1, such as p/")
+
+        def test_a_name_with_characters_that_a_terminal_acts_on_is_quoted(self):
+            result = self.run_tool(given=self.jar("p/A.class", "p/\x1b[2J.war"))
+            self.assert_line(result, 0, "p/\\E[2J.war")
+
+        def test_kotlin_sources_count(self):
+            for options in ((), ("--only=p",)):
+                with self.subTest(options=options):
+                    result = self.run_tool(*options, sources={"p/A.kt": "class A\n"})
+                    self.assert_complete(result)
+                    self.assertIn("(1 files)", result.stdout)
 
     if shutil.which("vineflower"):
         class RealResultTest(unittest.TestCase):
@@ -401,6 +653,10 @@ if sys.platform.startswith("linux"):
                         with open(path) as source:
                             return source.read()
 
+            def test_a_method_that_vineflower_cannot_decompile(self):
+                self.check({"p/B.class": class_with_method("p/B", BROKEN_CODE, PUBLIC_STATIC)}, 1,
+                           "could not decompile: 1, such as OUTPUT/p/B.java")
+
             def test_a_method_that_runs_is_written_whatever_its_flags(self):
                 for flag in (SYNTHETIC, BRIDGE, SYNTHETIC | BRIDGE):
                     with self.subTest(flag=hex(flag)):
@@ -408,6 +664,9 @@ if sys.platform.startswith("linux"):
                         source = self.check({"p/B.class": data}, 0, "")
                         self.assertIn("return f();", source)
                         self.assertIn("return 77;", source)
+
+            def test_a_class_with_a_slash_after_its_name(self):
+                self.assertIsNone(self.check({"p/B.class/": class_file("p/B")}, 1, "no source in the output: 1, such as p/B.class"))
 
 
 if __name__ == "__main__":
