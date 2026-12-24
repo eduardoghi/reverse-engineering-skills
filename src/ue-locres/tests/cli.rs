@@ -64,6 +64,41 @@ fn a_wrong_command_line_shows_the_usage() {
     assert_eq!(stderr, expected);
 }
 
+/// Checks that a file with text outside of ASCII prints as UTF-8, with success, when Python is asked for something else.
+fn prints_utf8_with(encoding: &str) {
+    let line = "caf\u{e9}\t\u{65e5}\t\u{1f600}\n";
+    let strings = line.trim_end().split('\t').map(|text| {
+        let units: Vec<u16> = text.encode_utf16().chain([0]).collect();
+        let size = -i32::try_from(units.len()).unwrap();
+        let units = units.into_iter().flat_map(u16::to_le_bytes);
+        size.to_le_bytes().into_iter().chain(units).collect()
+    });
+    let [namespace, key, text]: [Vec<u8>; 3] = strings.collect::<Vec<_>>().try_into().unwrap();
+    let one = [1, 0, 0, 0];
+    // A file of version 0, with one entry.
+    let data = [&one[..], &namespace, &one, &key, &[0; 4], &text].concat();
+    let path = write(&format!("utf8-{}", encoding.replace(':', "-")), &data);
+    let mut command = command(&[&path]);
+    let output = command.env("PYTHONIOENCODING", encoding).output().unwrap();
+    assert_eq!(output.status.code(), Some(0), "{encoding}");
+    assert_eq!(String::from_utf8_lossy(&output.stdout), line, "{encoding}");
+    assert_eq!(output.stderr, b"", "{encoding}");
+}
+
+// The next two are what the executable does where Cargo.toml lists a test of the Python tool as different.
+
+#[test]
+fn an_encoding_asked_for_is_ignored() {
+    prints_utf8_with("cp1252");
+}
+
+#[test]
+fn an_error_handler_asked_for_is_ignored() {
+    for encoding in [":replace", "ascii:"] {
+        prints_utf8_with(encoding);
+    }
+}
+
 #[test]
 fn a_warning_comes_after_the_lines_before_it() {
     let mut data = std::fs::read(FILE).unwrap();
