@@ -9,22 +9,40 @@ use pe_emu::{Emu, Error};
 use serde_json::{Value, json};
 use support::*;
 
-/// Sends lines and returns the replies after the first one, which says hello.
-fn raw(emu: &mut Emu, input: &[u8]) -> Vec<Value> {
+/// Sends lines and returns how the session ended, and the replies after the first one, which says hello.
+fn session(emu: &mut Emu, input: &[u8]) -> (pe_emu::Result<()>, Vec<Value>) {
     let mut output = Vec::new();
-    serve(emu, &mut &input[..], &mut output).expect("the session ends well");
+    let ended = serve(emu, &mut &input[..], &mut output);
     let text = String::from_utf8(output).expect("UTF-8");
     let mut lines: Vec<Value> = text
         .lines()
         .map(|l| serde_json::from_str(l).expect("JSON"))
         .collect();
     assert_eq!(lines.remove(0)["protocol"], 1);
-    lines
+    (ended, lines)
+}
+
+fn raw(emu: &mut Emu, input: &[u8]) -> Vec<Value> {
+    let (ended, replies) = session(emu, input);
+    ended.expect("the session ends well");
+    replies
+}
+
+fn lines(requests: &[Value]) -> Vec<u8> {
+    let lines: String = requests.iter().map(|r| format!("{r}\n")).collect();
+    lines.into_bytes()
 }
 
 fn talk(emu: &mut Emu, requests: &[Value]) -> Vec<Value> {
-    let input: String = requests.iter().map(|r| format!("{r}\n")).collect();
-    raw(emu, input.as_bytes())
+    raw(emu, &lines(requests))
+}
+
+/// The replies to requests that end while a handler is waiting.
+#[track_caller]
+fn cut(emu: &mut Emu, requests: &[Value]) -> Vec<Value> {
+    let (ended, replies) = session(emu, &lines(requests));
+    assert!(matches!(ended, Err(Error::Refused(text)) if text.contains("has no reply")));
+    replies
 }
 
 /// One request and its reply.
@@ -449,7 +467,7 @@ fn a_handler_asks_and_answers() {
 
     // Each end of a handler is one line of the client, and the fault goes to the call
     let end = |request: Value| {
-        talk(
+        cut(
             &mut pe.emu(),
             &[on.clone(), call.clone(), request, call.clone()],
         )
@@ -523,12 +541,9 @@ fn the_end_of_the_input_inside_a_handler_is_an_error() {
         json!({ "op": "call", "addr": pe.at(0) }),
         json!({ "op": "calls", "addr": pe.at(0), "cases": [[], []] }),
     ] {
-        let (input, mut output) = (format!("{on}\n{op}\n"), Vec::new());
-        let ended = serve(&mut emu, &mut input.as_bytes(), &mut output);
-        assert!(matches!(ended, Err(Error::Refused(text)) if text.contains("has no reply")));
-        let replies = String::from_utf8(output).unwrap();
-        let last: Value = serde_json::from_str(replies.lines().nth(2).unwrap()).unwrap();
-        assert_eq!((replies.lines().count(), &last["handler"]), (3, &json!(1)));
+        let replies = cut(&mut emu, &[on.clone(), op]);
+        assert_eq!(replies.len(), 2);
+        assert_eq!(replies[1]["handler"], 1);
     }
     assert_eq!(emu.read(pe.at(0), 1).unwrap(), [0xE9]);
 }
@@ -885,7 +900,7 @@ fn a_handler_calls_the_program() {
     ];
     let mut traced = divide(2);
     traced["trace"] = true.into();
-    let replies = talk(&mut emu, &[&requests[..], &[traced]].concat());
+    let replies = cut(&mut emu, &[&requests[..], &[traced]].concat());
     let value = |index: usize| &replies[index]["value"];
     assert_eq!((&replies[1]["handler"], value(2)), (&json!(1), &json!(3)));
     has(replies[3]["fault"].as_str().unwrap(), "division error");
