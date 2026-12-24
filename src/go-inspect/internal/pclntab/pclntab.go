@@ -277,8 +277,28 @@ func (t *Table) go12Files() {
 		return
 	}
 	t.NFiles = n
-	t.filetab = data[fileoff : fileoff+n*4]
+	entries := n
+	if t.hasEntry(fileoff, n) {
+		entries++
+	}
+	t.filetab = data[fileoff : fileoff+entries*4]
 	t.files = true
+}
+
+// hasEntry reports whether the file table at off has an entry n. Go 1.2 to 1.7 give the number of
+// files as the count, so their table goes from entry 0 to entry n, and later releases count entry 0
+// as well. The names follow the table, so it has the entry when every name starts after it.
+func (t *Table) hasEntry(off, n uint64) bool {
+	end := off + (n+1)*4
+	if n == 0 || end > uint64(len(t.data)) {
+		return false
+	}
+	for i := uint64(1); i <= n; i++ {
+		if name := uint64(t.ByteOrder.Uint32(t.data[off+4*i:])); name < end || name >= uint64(len(t.data)) {
+			return false
+		}
+	}
+	return true
 }
 
 // Data returns the bytes the table was read from.
@@ -462,7 +482,10 @@ func (t *Table) FirstFuncs(n int) *Listing {
 				f.StartLine = v
 			}
 		}
-		if !t.lines {
+		// Go 1.2 to 1.15 write the tables of a function one after another, so pcsp, pcfile and pcln
+		// that start at one place have no bytes, and what is there belongs to something else. Go 1.2
+		// to 1.4 leave C code like that.
+		if !t.lines || t.Version == Go12 && field(4) == field(6) && field(5) == field(6) {
 			continue
 		}
 		// Linker generated functions such as go:buildid have no line or file table (offset 0).
@@ -530,7 +553,7 @@ func (t *Table) fileOffset(cu uint64, fno int32) (uint32, bool, error) {
 		if fno <= 0 {
 			return 0, false, nil
 		}
-		if uint64(fno) >= t.NFiles {
+		if 4*uint64(fno) >= uint64(len(t.filetab)) {
 			return 0, false, fmt.Errorf("file number %d is outside the file table", fno)
 		}
 		return t.ByteOrder.Uint32(t.filetab[4*uint64(fno):]), true, nil
@@ -562,7 +585,8 @@ func (t *Table) firstValue(off uint64) (v int32, ok bool, err error) {
 	if n <= 0 {
 		return 0, false, errors.New("truncated value")
 	}
-	if uv == 0 {
+	// A first delta of 0 gives the value -1, for none, which C code has in Go 1.2 to 1.4.
+	if uv == 0 && t.Version != Go12 {
 		return 0, false, errors.New("empty table")
 	}
 	// Values start at -1 and the delta is zig-zag encoded, as in debug/gosym step.

@@ -414,3 +414,50 @@ func TestFunctionsWithoutAnEnd(t *testing.T) {
 		}
 	}
 }
+
+// Go 1.2 to 1.7 count the source files without entry 0 of the file table, which later releases count
+// too. Lowering the count of a Go 1.8 table by one gives the older form of the same table.
+func TestFileCountOfGo12To17(t *testing.T) {
+	const name = "go1.8.7-windows-386-strip.exe"
+	_, want, _ := cli("funcs", fixture(t, name))
+	path := patched(t, name, func(b []byte, res *inspect.Result) {
+		data := b[res.Pclntab.Offset:]
+		// The offset of the file table follows the function table.
+		off := binary.LittleEndian.Uint32(data[8+4+(2*res.Table.NFunc+1)*4:])
+		set(data[off:], uint32(res.Table.NFiles)-1)
+	})
+	if code, out, stderr := cli("funcs", path); code != exitOK || stderr != "" || out != want {
+		t.Errorf("exit %d, stderr %q, same listing %t", code, stderr, out == want)
+	}
+}
+
+// The C code of Go 1.2 to 1.4 programs has tables with no bytes, whose offsets are of whatever
+// follows, or tables that give no file and no line from the first byte.
+func TestTablesOfCCode(t *testing.T) {
+	const name = "go1.8.7-windows-386-strip.exe"
+	// Field 4 of a record of this layout is pcsp, 5 pcfile and 6 pcln, after the entry and the name.
+	record := func(b []byte, res *inspect.Result, i int) []byte {
+		data := b[res.Pclntab.Offset:]
+		return data[binary.LittleEndian.Uint32(data[8+4+(2*i+1)*4:]):]
+	}
+	_, whole, _ := cli("funcs", fixture(t, name))
+	line := strings.Split(whole, "\n")[2]
+	noBytes := patched(t, name, func(b []byte, res *inspect.Result) {
+		r := record(b, res, 2)
+		copy(r[4*4:][:4], r[4*6:])
+		copy(r[4*5:][:4], r[4*6:])
+	})
+	// The eight bytes of the header have two zeros at offset 4.
+	noValue := patched(t, name, func(b []byte, res *inspect.Result) {
+		r := record(b, res, 2)
+		set(r[4*5:], 4)
+		set(r[4*6:], 4)
+	})
+	for _, path := range []string{noBytes, noValue} {
+		code, out, stderr := cli("funcs", path)
+		got := strings.Split(out, "\n")[2]
+		if code != exitOK || stderr != "" || got == line || !strings.HasPrefix(line, strings.TrimRight(got, "\t")) || strings.Contains(got, ".go:") {
+			t.Errorf("exit %d, stderr %q, line %q instead of %q", code, stderr, got, line)
+		}
+	}
+}
