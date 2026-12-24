@@ -217,6 +217,13 @@ class LocresTest(Files):
                         self.assertEqual((code, out), (1, kept))
                         self.assertIn("ue-locres: greeting points past the text table\n", err)
 
+    def test_a_long_key_is_cut_in_its_message(self):
+        body = struct.pack("<I", 1) + fstring("") + struct.pack("<I", 1) + fstring("k" * 257) + struct.pack("<Ii", 0, 5)
+        head = LOCRES_MAGIC + b"\x01"
+        data = head + struct.pack("<q", len(head) + 8 + len(body)) + body + struct.pack("<I", 0)
+        code, _, err = run("ue-locres", self.write("key.locres", data))
+        self.assertEqual((code, err), (1, f"ue-locres: {'k' * 256}... points past the text table\n"))
+
     def test_texts_that_no_entry_uses_are_reported(self):
         path = self.write("unused.locres", self.index_of_greeting(locres(3), 0))
         code, out, err = run("ue-locres", path)

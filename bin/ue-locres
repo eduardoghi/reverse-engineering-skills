@@ -38,6 +38,7 @@ import sys
 
 MAGIC = struct.pack("<4I", 0x7574140E, 0xFC034A67, 0x9D90154A, 0x1B7F37C3)
 NAMED = 20  # entries past the text table that get a line of their own
+NAMED_KEY = 256  # characters of their key in it
 LATEST = 3
 
 
@@ -179,7 +180,8 @@ def main():
             text = ""
             astray += 1
             if astray <= NAMED:
-                print(f"ue-locres: {escape(key)} points past the text table", file=sys.stderr)
+                shown = escape(key[:NAMED_KEY]) + ("..." if len(key) > NAMED_KEY else "")
+                print(f"ue-locres: {shown} points past the text table", file=sys.stderr)
         if wanted and not any(w in fold(key) or w in fold(text) for w in wanted):
             continue
         print(f"{escape(namespace)}\t{escape(key)}\t{escape(text)}")
