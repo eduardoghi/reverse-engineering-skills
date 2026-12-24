@@ -51,6 +51,25 @@ def pe_file(sections, directories=()):
     return bytes(headers) + body
 
 
+def importing_file(thunks=0x1080, symbols=1, delayed=True):
+    """A PE file with one import and one delay import of DLLs that no system has."""
+    data = bytearray(0x200 + 8 * (symbols + 1))
+    struct.pack_into("<5I", data, 0, thunks, 0, 0, 0x1100, thunks)
+    struct.pack_into("<8I", data, 0x40, 1, 0x1120, 0x1180, 0x10B0, 0x10A0, 0, 0, 0)
+    for table in (0x80, 0xA0, 0xB0):
+        struct.pack_into("<Q", data, table, 0x1140)
+    if symbols > 1:  # the same ordinals in a long table after the rest
+        struct.pack_into("<I", data, 0, 0x1200)
+        struct.pack_into("<I", data, 16, 0x1200)
+        for number in range(symbols):
+            struct.pack_into("<Q", data, 0x200 + 8 * number, 0x8000000000000001)
+    data[0x100:0x112] = b"eager_missing.dll\0"
+    data[0x120:0x132] = b"delay_missing.dll\0"
+    data[0x142:0x146] = b"run\0"
+    directories = [(1, 0x1000, 40)] + [(13, 0x1040, 64)] * delayed
+    return pe_file([(b".idata", bytes(data))], directories)
+
+
 class SkillPrograms(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
@@ -93,6 +112,30 @@ class SkillPrograms(unittest.TestCase):
         result = run(code, self.folder / "absent")
         self.assertEqual((result.returncode, result.stdout), (1, ""))
         self.assertIn("absent", result.stderr)
+
+    def test_the_gaps_say_how_many_are_not_shown(self):
+        code = block("installer-triage", '".pdata"')
+        for gaps, note in ((20, ""), (25, "5 smaller gaps not shown, drop [:20] to compare builds\n")):
+            with self.subTest(gaps=gaps):
+                entries = b"".join(struct.pack("<III", 0x1008 + 16 * i, 0x1010 + 16 * i, 0) for i in range(gaps))
+                path = self.file("gaps.exe", pe_file([(b".text", (b"A" * 8 + b"\xc3" * 8) * gaps),
+                                                      (b".pdata", entries)]))
+                result = run(code, path)
+                self.assertEqual((result.returncode, len(result.stdout.splitlines()), result.stderr), (0, 20, note))
+
+    def test_the_missing_imports_cover_the_delayed_ones_and_say_what_was_not_read(self):
+        code = block("installer-triage", "DIRECTORY_ENTRY_IMPORT")
+        result = run(code, self.file("whole.exe", importing_file()))
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        self.assertEqual(result.stdout, "eager_missing.dll [b'run']\ndelay_missing.dll [b'run']\n")
+
+        result = run(code, self.file("damaged.exe", importing_file(thunks=0xFFFFFF00)))
+        self.assertEqual((result.returncode, result.stdout), (1, "delay_missing.dll [b'run']\n"))
+        self.assertIn("the imports weren't read in full", result.stderr)
+
+        result = run(code, self.file("long.exe", importing_file(symbols=9000, delayed=False)))  # past what pefile reads
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("the imports weren't read in full", result.stderr)
 
 
 if __name__ == "__main__":
