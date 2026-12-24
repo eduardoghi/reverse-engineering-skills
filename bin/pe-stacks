@@ -21,8 +21,9 @@ nothing tells where the instructions before them start. They repeat less than th
 real chain, so read the counts, not a single sample. Names come from the export table, so a nested or private
 function shows as the export before it plus an offset.
 
-The exit status is 0 with a report, 1 without one, when perf failed or when the
-image of --module couldn't be read, and 2 for a wrong command line. The images
+The exit status is 0 with a report, 1 without one, when perf failed or when no
+path can start at the image of --module, because no image of that name has code
+that was read, and 2 for a wrong command line. The images
 of the maps that can't be read, because the file is gone or isn't a PE image,
 are left out with a line on stderr that counts them and names one, an .exe
 before any other, and the report says how many samples ran outside the images
@@ -237,10 +238,11 @@ def main():
         sys.exit("pe-stacks: %s: no 32-bit PE image with code. Read the maps while the program is running. The stacks "
                  "of a 64-bit program can't be read" % printable(name))
     report(samples(args.perf_data), ranges, args, len(unread))
-    gone = {os.path.basename(path.removesuffix(" (deleted)")) for path in unread}
-    if args.module in gone and args.module not in {img.name for _, _, img in ranges}:
-        sys.exit("pe-stacks: no path starts at %s, the image of --module, since it couldn't be read"
-                 % printable(args.module))
+    # No path can start at an image whose code wasn't read, whatever keeps it out.
+    if args.module and args.module not in {img.name for _, _, img in ranges}:
+        gone = {os.path.basename(path.removesuffix(" (deleted)")) for path in unread}
+        why = "it couldn't be read" if args.module in gone else "no image with code in the maps has that name"
+        sys.exit("pe-stacks: no path starts at %s, the image of --module, since %s" % (printable(args.module), why))
 
 
 def area(frame):

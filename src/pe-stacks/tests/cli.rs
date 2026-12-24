@@ -421,10 +421,14 @@ fn options_choose_the_samples_and_what_is_shown() {
         out.ends_with("candidates):\n     1  hot.dll!middle+2\n"),
         "{out}"
     );
-    // The second one is only the start of a name.
+    // The second one is only the start of a name, and the maps have no image of either.
+    let maps = folder.maps(&hot_dll());
+    let path = folder.write("perf.data", &data);
     for module in ["other.dll", "hot.d"] {
-        let out = report(&folder, &data, &["--module", module]);
+        let (out, err) = expect(1, &["--maps", &maps, "--module", module, &path]);
         assert!(out.ends_with("     2  (none)\n"), "{out}");
+        let why = "since no image with code in the maps has that name";
+        assert!(err.contains(why), "{err}");
     }
 }
 

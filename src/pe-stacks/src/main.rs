@@ -13,7 +13,7 @@ mod zst;
 
 use std::fs::{self, File};
 use std::io::{self, BufWriter, ErrorKind, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::ExitCode;
 
 use cli::{Args, Parsed};
@@ -77,19 +77,25 @@ fn run(args: &Args) -> Result<ExitCode, String> {
     let mut out = BufWriter::new(io::stdout().lock());
     let shown = report.write(&mut out).and_then(|()| out.flush());
     let module = args.module.as_deref();
-    let module_unread = module.filter(|module| {
-        let has_name = |path: &PathBuf| maps::name_of(path) == *module;
-        unread.iter().any(has_name) && !images.iter().any(|image| image.name == escape_os(module))
+    // No path can start at an image whose code wasn't read, whatever keeps it out.
+    let module_without_code = module.filter(|module| {
+        let name = escape_os(module);
+        !images
+            .iter()
+            .any(|image| image.name == name && image.code().next().is_some())
     });
     if shown.is_ok()
-        && let Some(module) = module_unread
+        && let Some(module) = module_without_code
     {
+        let why = if unread.iter().any(|path| maps::name_of(path) == module) {
+            "it couldn't be read"
+        } else {
+            "no image with code in the maps has that name"
+        };
         let module = escape_os(module);
         complain(
             TOOL,
-            &format!(
-                "no path starts at {module}, the image of --module, since it couldn't be read"
-            ),
+            &format!("no path starts at {module}, the image of --module, since {why}"),
         );
         return Ok(ExitCode::from(FAILED));
     }

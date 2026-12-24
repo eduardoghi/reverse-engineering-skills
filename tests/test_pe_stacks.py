@@ -353,11 +353,24 @@ if sys.platform.startswith("linux"):
                     self.assertIn("running code, from the instruction pointer:", done.stdout)
                     self.assertIn("pe-stacks: no path starts at %s, the image of --module, since it couldn't be read\n" % module,
                                   done.stderr)
-            # An image that was read, or one that the maps don't have, is no failure.
-            for module in ("hot.dll", "other.dll"):
+            # An image that was read is no failure.
+            done = self.recorded([self.at["hot_leaf"] + 1], "--module", "hot.dll")
+            self.assertEqual(done.returncode, 0, done.stderr)
+
+        def test_a_module_that_no_image_of_the_maps_is_named_after_is_a_failure(self):
+            # The name is compared as it is.
+            for module in ("other.dll", "HOT.DLL", "hot"):
                 with self.subTest(module):
                     done = self.recorded([self.at["hot_leaf"] + 1], "--module", module)
-                    self.assertEqual(done.returncode, 0, done.stderr)
+                    self.assertEqual(done.returncode, 1, done.stderr)
+                    self.assertIn("running code, from the instruction pointer:", done.stdout)
+                    self.assertIn("(none)", done.stdout)
+                    self.assertEqual(done.stderr, "pe-stacks: no path starts at %s, the image of --module, since no image "
+                                     "with code in the maps has that name\n" % module)
+            # An image that was read is no failure when no sample is in it, and an empty name asks for none.
+            for ip, module in ((0x200000, "hot.dll"), (self.at["hot_leaf"] + 1, "")):
+                done = self.recorded([ip], "--module", module)
+                self.assertEqual((done.returncode, done.stderr), (0, ""), done.stdout)
 
         def test_maps_with_no_image_that_can_be_read_give_no_report(self):
             for name, maps in (("empty", ""), ("no image", "10000000-10003000 r-xp 00000000 00:00 0\n"),
