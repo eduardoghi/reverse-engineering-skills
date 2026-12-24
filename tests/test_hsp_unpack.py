@@ -596,6 +596,16 @@ class Commands(ToolCase):
         # A line break in a name would look like one more file in the list.
         code, out, err = self.run_tool("list", self.write(program([("a\r\n9\tb", b"x"), ("start.ax", plain)])))
         self.assertEqual((code, out.splitlines()[0]), (0, "1\ta\\u000d\\u000a9\\u0009b"), err)
+        # Or like one more line of what extract tells about each file, or of a refusal.
+        path = self.write(program([("a\r\nb", b"x"), ("c\r\nd.ax", b"text"), ("start.ax", plain)]))
+        code, out, err = self.run_tool("extract", path, os.path.join(self.folder.name, "out"))
+        self.assertEqual((code, out.splitlines()[1:]), (2, [
+            "c\\u000d\\u000ad.ax doesn't decode to an HSP3 script and was written as stored, as c__d.ax.scrambled",
+            "a\\u000d\\u000ab was written as a__b",
+        ]), err)
+        code, _, err = self.run_tool("list", self.write(archive([("a\r\nb", b"text")])[:-1]))
+        self.assertEqual((code, len(err.splitlines())), (2, 1), err)
+        self.assertIn("b runs past the end of the file", err)
 
 
 def chunk(kind, data, order="<"):
