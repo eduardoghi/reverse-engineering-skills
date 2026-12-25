@@ -161,6 +161,14 @@ class LauncherTests(ExampleTests):
         self.assertEqual(status, 127)
         self.assertIn("has to be rust or python", text)
 
+    def test_only_the_launcher_says_rust_or_python(self):
+        self.fall_back()
+        for command in self.shells():
+            with self.subTest(command=command):
+                status, out, text = self.launch("one", command=command, EXAMPLE_TOOL_BACKEND="rust-or-python")
+                self.assertEqual((status, out), (127, ""))
+                self.assertIn("has to be rust or python", text)
+
     def test_python_runs_when_asked_for(self):
         # Only the Python version takes an abbreviated option.
         self.assertEqual(self.launch("--stat", "7")[0], 2)

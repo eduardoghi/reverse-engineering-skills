@@ -1,6 +1,8 @@
 @echo off
 rem Runs a tool on cmd and PowerShell, by the rules in launch.sh. The launcher in bin sets native_tool,
 rem native_default, native_backend and native_bin, which ends with a backslash.
+rem Only the launcher may say rust-or-python.
+if "%native_backend%"=="rust-or-python" goto wrong
 if not defined native_backend set "native_backend=%native_default%"
 set "native_source=%native_bin%..\src"
 set "native_exe=%native_bin%native\windows-amd64\%native_tool%.exe"
@@ -11,6 +13,7 @@ for %%P in (python.exe) do set "native_python=%%~$PATH:P"
 if "%native_backend%"=="python" goto python
 if "%native_backend%"=="rust" goto rust
 if "%native_backend%"=="rust-or-python" goto rust
+:wrong
 >&2 echo %native_tool%: the backend has to be rust or python
 exit /b 127
 
