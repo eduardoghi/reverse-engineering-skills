@@ -1,0 +1,50 @@
+[package]
+name = "inno-unpack"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+license = "MIT"
+publish = false
+description = "Reader of Inno Setup installers that doesn't run them"
+
+[package.metadata.native]
+tests = ["test_inno_unpack", "test_output.Output"]
+
+[package.metadata.native.differs]
+"test_output.Output.test_an_encoding_asked_for_is_kept" = "The output is always UTF-8."
+"test_output.Output.test_an_error_handler_alone_leaves_utf8" = "PYTHONIOENCODING is an option of Python."
+
+[dependencies]
+blake2 = { version = "=0.11.0", default-features = false }
+bzip2 = "=0.6.1"
+chacha20 = { version = "=0.10.2", features = ["xchacha"] }
+crc32fast = "=1.5.6"
+ctrlc = { version = "=3.5.4", features = ["termination"] }
+flate2 = { version = "=1.1.11", default-features = false, features = ["zlib-rs"] }
+fs4 = "=1.1.1"
+lexopt = "=0.3.2"
+lzma-rust2 = { version = "=0.25.0", default-features = false, features = ["std"] }
+memchr = "=2.8.4"
+pbkdf2 = "=0.13.0"
+sha1 = "=0.11.0"
+sha2 = "=0.11.3"
+xxhash-rust = { version = "=0.8.21", features = ["xxh32", "xxh3"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+expect_used = "deny"
+indexing_slicing = "deny"
+panic = "deny"
+unwrap_used = "deny"
+
+[profile.release]
+overflow-checks = true
+strip = "debuginfo"
+
+# The tests decompress and hash.
+[profile.test]
+opt-level = 1
+
+[workspace]
