@@ -313,11 +313,16 @@ VMT targets are accepted only when `method_target` classifies them as
 file-backed code. Import slots, zero-fill, truncated regions and addresses
 outside executable code are not usable starts.
 
-Export names are classified as `Function`, `Data` or `Unknown`. Resourcestrings
-and class VMTs in CODE are kept in `exports()` with `Data` kind but are not
-promoted to function starts. Unknown names remain candidates with
-`EXPORT_UNKNOWN` evidence, and mangled `$` names stay functions even when they
-start with `@` or contain `_`.
+Export names are classified as `Function`, `Data` or `Unknown`. Resourcestrings,
+RTTI and class VMTs in CODE are kept in `exports()` with `Data` kind but are not
+promoted to function starts. A name of the form `@...@` is a VMT, that of a
+generic class too, such as `@Unit@%TList__1$i%@`, whose type arguments carry a
+`$` inside the name, and so is data. Unknown names remain candidates with
+`EXPORT_UNKNOWN` evidence, and any other mangled `$` name stays a function even
+when it starts with `@` or contains `_`. A resourcestring is recognized by the
+`_` of the component after the first `@`, or of the last component, which is
+where it falls for a unit with a dotted name, such as
+`@System@Sysconst@_SUnknown`.
 
 Every start keeps an evidence mask. Exported and published-method starts are
 metadata evidence. VMT slots, including the negative TObject slots allowed by
@@ -1709,8 +1714,24 @@ the Python digest (version 1); without it, the text of a function whose
 instructions are the same in both walkers hashes to the Python digest, as
 long as the renderer matches Capstone on them, which the corpus confirms and
 the forms listed under the renderer do not. The
-other output lines are those of the Python command, and an unknown name
-exits with status 1 after the lines before it.
+other output lines are those of the Python command, but for data, and an
+unknown name exits with status 1 after the lines before it.
+
+An address that only data names has no digest. That is one whose exports are
+all classified as data (resourcestrings, VMTs, RTTI), with no prologue and where
+the index of code has no start. The Python command hashes its bytes when they
+decode, and this command prints instead
+
+```text
+0xADDRESS: no function starts at 0xADDRESS (exported as data)
+```
+
+Any other sign of a function keeps the answer of the bytes. The signs are a code
+export at the same address, a published method, a virtual slot, a prologue at
+the address, wherever it stands, and a direct call to an address that the scan
+of the code index accepts as the start of a function. That call is one of the
+scan of the raw bytes, so a `call` byte inside other bytes that happens to reach
+a record at such an address keeps its digest.
 
 The instructions are those of the `FlowOptions::LOCATE` flow, read block by
 block with `visit_block`, plus the stub of each exception frame that the
@@ -1747,10 +1768,12 @@ of the queries. The evaluation uses an explicit stack. Its work grows with the
 distinct functions and keys reached, not with the paths, and the parent pays
 for the summaries, the reach sets and the memo, about 100 bytes per entry plus
 8 to 24 per address it keeps, and for each open frame, its stack entry and
-the tokens of its callees. The scan of the chain for a recursion and the
-search of the ancestors in a reach set are charged by the length of the
-chain before they run. The summary of a function reads the calls that its
-flow keeps, so every function is decoded once, by the hashing pass.
+the tokens of its callees. The search of the name of each queried address, the
+read of its prologue and the check that it is data are charged by the number of
+names, of sections and of starts before they run. The scan of the chain for a
+recursion and the search of the ancestors in a reach set are charged by the
+length of the chain before they run. The summary of a function reads the calls
+that its flow keeps, so every function is decoded once, by the hashing pass.
 
 ### Local dataflow
 

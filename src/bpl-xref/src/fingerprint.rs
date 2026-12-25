@@ -8,7 +8,9 @@
 //! the hashed text of version 2 apart from that of the Python digest
 //! (version 1) over the same lines. A flow that is not exact under
 //! [`claim::flow_doubt`], or work that a quota refused, gives
-//! [`Fingerprint::Partial`], never a digest. The crate README describes the
+//! [`Fingerprint::Partial`], never a digest. An address that only data names,
+//! such as a resourcestring record or a VMT, and that no sign says is a
+//! function gives [`Fingerprint::Data`]. The crate README describes the
 //! contract and the differences from the Python command.
 //!
 //! With a depth, the value of a function depends on its depth `d` and on the
@@ -26,12 +28,13 @@ use std::io;
 use crate::analysis::{Analysis, AnalysisError, FlowRefusal, FlowTables};
 use crate::cfg::{
     CallKind, CallRef, CfgBudget, CfgError, CfgResource, DataRange, Flow, FlowFailure, FlowStatus,
-    PartialReason, RedecodeKind, Visit,
+    PartialReason, RedecodeKind, Visit, search_work,
 };
 use crate::claim::{FlowDoubt, Weakness};
+use crate::code_index::CodeIndex;
 use crate::sha256::Sha256;
 use crate::strings::{self, LiteralSpan};
-use crate::symbols::ImportTarget;
+use crate::symbols::{ExportKind, ImportTarget};
 use crate::x86::{Instruction, Mnemonic, OperandKind};
 use crate::{Budget, Error, PeView, Rva, Va};
 
@@ -129,6 +132,9 @@ pub enum Fingerprint {
     /// Not an export, not a start of the export table and no `push ebp;
     /// mov ebp, esp` at the address, the Python rule for a queried start.
     NotAStart,
+    /// Every export at the address names data, no prologue is there and the
+    /// index of code has no start there, so its bytes are not hashed.
+    Data,
     Partial(Partial),
 }
 
@@ -244,7 +250,7 @@ impl<'a> Fingerprinter<'a> {
         analysis: &mut Analysis<'a, '_>,
         va: Va,
     ) -> Result<Fingerprint, AnalysisError> {
-        self.query(analysis, va, None)
+        Ok(self.query(analysis, va, None)?.0)
     }
 
     /// Like [`Fingerprinter::fingerprint`], and gives `visit` every
@@ -258,32 +264,69 @@ impl<'a> Fingerprinter<'a> {
         va: Va,
         mut visit: impl FnMut(Va, &str),
     ) -> Result<Fingerprint, AnalysisError> {
-        self.query(analysis, va, Some(&mut visit))
+        Ok(self.query(analysis, va, Some(&mut visit))?.0)
     }
 
-    /// Name of the export at `va`, the label of the output line.
+    /// Name of the export at `va`, the label of the output line. The search
+    /// is charged to the parent budget, whose refusal is the error.
     pub fn label(
         &mut self,
         analysis: &mut Analysis<'a, '_>,
         va: Va,
     ) -> Result<Option<&'a [u8]>, AnalysisError> {
         self.ensure_exports(analysis)?;
-        let image = analysis.image();
-        let exports = self.exports.as_deref().unwrap_or_default();
-        Ok(image.va_to_rva(va).and_then(|rva| export_at(exports, rva)))
+        self.search_name(analysis, va).map_err(AnalysisError::Index)
     }
 
+    /// [`Fingerprinter::label`] once the names are read.
+    fn search_name(
+        &self,
+        analysis: &mut Analysis<'a, '_>,
+        va: Va,
+    ) -> Result<Option<&'a [u8]>, Error> {
+        let exports = self.exports.as_deref().unwrap_or_default();
+        analysis.budget().work(search_work(exports.len()))?;
+        let rva = analysis.image().va_to_rva(va);
+        Ok(rva.and_then(|rva| export_at(exports, rva)))
+    }
+
+    /// The fingerprint of `va` and, when its name was searched, that name.
     fn query(
         &mut self,
         analysis: &mut Analysis<'a, '_>,
         va: Va,
         visit: Option<LineVisitor<'_>>,
-    ) -> Result<Fingerprint, AnalysisError> {
-        if self.label(analysis, va)?.is_none() && !prologue(analysis.image(), va) {
-            return Ok(Fingerprint::NotAStart);
+    ) -> Result<(Fingerprint, Option<&'a [u8]>), AnalysisError> {
+        let refused = |cause| {
+            Fingerprint::Partial(Partial {
+                callee: None,
+                cause,
+            })
+        };
+        self.ensure_exports(analysis)?;
+        let label = match self.search_name(analysis, va) {
+            Ok(label) => label,
+            Err(error) => return Ok((refused(budget_cause(&error)?), None)),
+        };
+        let cost = prologue_work(analysis.image());
+        if let Err(error) = analysis.budget().work(cost) {
+            return Ok((refused(budget_cause(&error)?), label));
+        }
+        // A prologue is a sign of a function wherever it stands, also where
+        // the scan of the index takes no start from it, so the bytes answer
+        // whatever names the address.
+        if !prologue(analysis.image(), va) {
+            if label.is_none() {
+                return Ok((Fingerprint::NotAStart, None));
+            }
+            match exported_as_data(analysis, va)? {
+                Ok(false) => {}
+                Ok(true) => return Ok((Fingerprint::Data, label)),
+                Err(cause) => return Ok((refused(cause), label)),
+            }
         }
         let mut lines = visit.is_some().then(Lines::default);
-        Ok(match self.evaluate(analysis, va, lines.as_mut())? {
+        let result = match self.evaluate(analysis, va, lines.as_mut())? {
             Ok(digest) => {
                 if let (Some(visit), Some(lines)) = (visit, &lines) {
                     let mut from = 0;
@@ -295,7 +338,8 @@ impl<'a> Fingerprinter<'a> {
                 Fingerprint::Digest(digest)
             }
             Err(partial) => Fingerprint::Partial(partial),
-        })
+        };
+        Ok((result, label))
     }
 
     fn ensure_exports(&mut self, analysis: &mut Analysis<'a, '_>) -> Result<(), AnalysisError> {
@@ -444,7 +488,7 @@ impl<'a> Fingerprinter<'a> {
             // One search of the reach set per ancestor, and the vector.
             let charged = analysis
                 .budget()
-                .work((chain.len() as u64).saturating_mul(crate::cfg::search_work(reach.len())))
+                .work((chain.len() as u64).saturating_mul(search_work(reach.len())))
                 .and_then(|()| analysis.budget().allocate(&mut ancestors, chain.len()));
             if let Err(error) = charged {
                 return refused(budget_cause(&error)?);
@@ -625,9 +669,52 @@ impl<'a> Fingerprinter<'a> {
     }
 }
 
+/// Whether the exported address `va` is data, or why that was not decided.
+fn exported_as_data(
+    analysis: &mut Analysis<'_, '_>,
+    va: Va,
+) -> Result<Result<bool, Cause>, AnalysisError> {
+    match analysis.with_tables(|tables, budget| only_data(tables.index, va, budget))? {
+        Ok(data) => Ok(Ok(data)),
+        Err(error) => budget_cause(&error).map(Err),
+    }
+}
+
+/// Whether every export at `va` names data and the index of code has no start
+/// there. A code export, a published method, a virtual slot and a call to an
+/// address that the scan accepts as a start each give one, the evidence that
+/// keeps an address from being known data for
+/// [`Locator`](crate::locate::Locator). The caller has asked for a prologue.
+fn only_data(index: &CodeIndex<'_>, va: Va, budget: &mut Budget) -> Result<bool, Error> {
+    let exports = index.exports();
+    budget.work(search_work(exports.len()))?;
+    let mut rest = exports[exports.partition_point(|export| export.va < va)..].iter();
+    let mut data = false;
+    loop {
+        budget.work(1)?;
+        match rest.next() {
+            Some(export) if export.va != va => break,
+            Some(export) if export.kind != ExportKind::Data => return Ok(false),
+            Some(_) => data = true,
+            None => break,
+        }
+    }
+    if !data {
+        return Ok(false);
+    }
+    budget.work(search_work(index.starts().len()))?;
+    Ok(index.start(va).is_none())
+}
+
 /// The export of `exports` at `rva`, the first in name table order.
 fn export_at<'a>(exports: &[(Rva, usize, &'a [u8])], rva: Rva) -> Option<&'a [u8]> {
     strings::export_name(exports, rva)
+}
+
+/// Work of [`prologue`], the search of the section of the address and the
+/// bytes compared.
+fn prologue_work(image: &PeView<'_>) -> u64 {
+    search_work(image.sections().len()) + PROLOGUE.len() as u64
 }
 
 /// `push ebp; mov ebp, esp` at `va`, in the bytes of the file.
@@ -1267,7 +1354,7 @@ impl<'a> Names<'_, 'a> {
     /// or the import whose slot is `value`, the Python `call_name` and IAT.
     fn name(&self, value: u64, budget: &mut Budget) -> Result<Option<Name<'a>>, Error> {
         let rva = Rva((value - self.base) as u32);
-        budget.work(crate::cfg::search_work(self.exports.len()))?;
+        budget.work(search_work(self.exports.len()))?;
         if let Some(name) = export_at(self.exports, rva) {
             return Ok(Some(Name::Export(name)));
         }
@@ -1370,8 +1457,7 @@ pub fn run<'a, W: io::Write>(
                 }
             },
         };
-        let result = fingerprinter.fingerprint(&mut analysis, va)?;
-        let label = fingerprinter.label(&mut analysis, va)?;
+        let (result, label) = fingerprinter.query(&mut analysis, va, None)?;
         write_line(out, va, result, label)?;
     }
     Ok(())
@@ -1395,6 +1481,11 @@ pub fn write_line<W: io::Write>(
         Fingerprint::NotAStart => writeln!(
             out,
             "0x{0:08x}: no function starts at 0x{0:08x} (not an export, a known start or push ebp; mov ebp, esp)",
+            va.0
+        ),
+        Fingerprint::Data => writeln!(
+            out,
+            "0x{0:08x}: no function starts at 0x{0:08x} (exported as data)",
             va.0
         ),
         Fingerprint::Partial(partial) => writeln!(out, "0x{:08x}: {partial}", va.0),
