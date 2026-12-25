@@ -17,6 +17,42 @@ Use `bpl-pe-inspect --tables` to inspect individual ordinals, aliases, forwarder
 slots and base relocations. Names are hex encoded so arbitrary input bytes are preserved
 and safe to write to a terminal. The text is a development format.
 
+## Command line
+
+The first `--` ends the options of every command, so a file or a needle that starts with
+a dash can follow it, as in `bpl-xref str FILE -- -x`. It stands after the command name.
+
+When the reader of standard output leaves, as in `bpl-xref ... | head`, the command ends
+without a message and with status 141, the one a shell shows for a program that
+`SIGPIPE` ended. The Rust runtime ignores the signal, so the binary tells the case from
+the error of the write. It is of kind `BrokenPipe`, which the standard library also gives
+to `ERROR_BROKEN_PIPE` and `ERROR_NO_DATA` on Windows, or of kind `ConnectionReset` when
+the output is a socket, as some programs give their children, and its reader closes it
+with data still unread. Any other error of the output, such as a full disk, prints
+`bpl-xref: cannot write output: ERROR` and exits with status 1, without naming the file
+that was analysed. These rules hold for the help texts too. A command that has nothing to
+write to a reader that left keeps its own status and message.
+
+A standard output that is closed, or open only for reading, takes the answer without an
+error, because the standard library puts `/dev/null` in the place of a closed one and
+ignores `EBADF`. The command then exits as if the answer had been read, with status 0
+when it succeeds.
+
+Diagnostics go to standard error under the same rules. A reader that left there, as in
+`2>&1 | head`, also gives status 141. A diagnostic lost to any other error leaves a
+failed run with its status 1 or 2, and makes a run that would have succeeded exit with
+status 1, since its summary or warnings are gone. When standard output also fails, the
+status is the one of its failure, whatever happens on standard error. A full disk on
+standard output with a closed pipe on standard error gives status 1, and a closed pipe
+on standard output with a full disk on standard error gives status 141.
+
+A path or an argument in an error message is escaped, so a file name can't move the
+cursor, break a line or reorder it in a terminal. Controls, format characters and line
+separators of Unicode 16 become escapes such as `\u{1b}`, bytes that are not UTF-8
+become `\xff`, a lone surrogate of Windows included, and every other character stays
+as it is. An unknown command, address or export name is quoted with the escapes of Rust
+or of Python.
+
 ## strings
 
 `strings` prints one sorted line per literal and string table entry, without addresses or
