@@ -22,8 +22,9 @@ import tempfile
 import unittest
 import zlib
 
+from tools import python_tool
+
 os.environ["WINEPREFIX"] = "/dev/null/no-wine-prefix"  # see test_no_wine.py
-BIN = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "bin")
 LOCRES_MAGIC = struct.pack("<4I", 0x7574140E, 0xFC034A67, 0x9D90154A, 0x1B7F37C3)
 ENTRIES = [("", "door_title", "Old Door"), ("", "door_hint", "Push\tthe door\nslowly"), ("UI", "greeting", "Olá")]
 
@@ -128,7 +129,7 @@ def chunked(data, block=64, prefix=b"SAVE"):
 
 def run(script, *args):
     env = dict(os.environ, PYTHONIOENCODING="utf-8")
-    r = subprocess.run([sys.executable, os.path.join(BIN, script), *args], capture_output=True, env=env, timeout=60)
+    r = subprocess.run([sys.executable, python_tool(script), *args], capture_output=True, env=env, timeout=60)
     # Windows writes text-mode output with CRLF.
     return (r.returncode, r.stdout.decode("utf-8").replace("\r\n", "\n"),
             r.stderr.decode("utf-8").replace("\r\n", "\n"))
@@ -323,7 +324,7 @@ class SaveTest(Files):
         path = os.path.join(os.curdir, "other.bin")
         for given, message in (("other.bin", f"runs its code. If you trust it, write {path}"), (path, f"{path} isn't an Oodle library")):
             with self.subTest(given):
-                result = subprocess.run([sys.executable, os.path.join(BIN, "ue-save"), "props", save, "--oodle", given],
+                result = subprocess.run([sys.executable, python_tool("ue-save"), "props", save, "--oodle", given],
                                         cwd=self.tmp.name, capture_output=True, text=True, timeout=60)
                 self.assertEqual(result.returncode, 1, result.stderr)
                 self.assertNotIn("Traceback", result.stderr)

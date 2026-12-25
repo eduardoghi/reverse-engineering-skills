@@ -2,13 +2,17 @@
 #
 #   launch TOOL DEFAULT BACKEND "$@"
 #
-# with $bin as the directory of the launcher. DEFAULT is rust, python, or rust-or-python, which is Python with
-# a warning when there is no executable for this machine. BACKEND is what the user asked for in <TOOL>_BACKEND,
-# rust or python, or empty. launch.cmd does the same on cmd and PowerShell.
+# with $bin as the directory of the launcher. DEFAULT is rust, python, or rust-or-python, which is Python when
+# there is no executable for this machine. BACKEND is what the user asked for in <TOOL>_BACKEND, rust or python,
+# or empty. launch.cmd does the same on cmd and PowerShell.
+#
+# Python in place of an executable is always said, on one line of stderr. Where nobody expects an executable, only
+# the first call says it. That is a copy that isn't a release, which has bin/native/release.json, or a system that
+# the releases don't have.
 #
 # The executable replaces the shell, so signals and the exit status are the ones of the tool. The status is 127
-# when nothing ran, or 126 when the system can't start the file, because the tools use 1 and 2 for what they
-# found in one.
+# when nothing ran, because the tools use 1 and 2 for what they found in a file. When the system can't start the
+# executable the status is the one of the system, which is 1 or 127 where glibc is older than the executable needs.
 # shellcheck shell=sh
 
 say() {
@@ -18,6 +22,37 @@ say() {
 refuse() {
     say "$1"
     exit 127
+}
+
+# Says that Python runs, unless an earlier call did. A directory remembers it, because mkdir follows no link and
+# writes over nothing. It only counts when it is of this user, since anyone can create one in /tmp. Where it can't
+# be created every call says it.
+say_once() {
+    once='' user=$(id -u 2>/dev/null)
+    said=${TMPDIR:-/tmp}/$tool-python-$user
+    if [ -n "$user" ]; then
+        if mkdir -- "$said" 2>/dev/null; then
+            once='. This is said once'
+        elif [ -n "$(find "$said" -prune -type d -user "$user" 2>/dev/null)" ]; then
+            return
+        fi
+    fi
+    say "$missing, so the Python version runs$once$1"
+}
+
+# Whether $exe starts as an executable of its system does. A shell takes any other file for a script, and one that
+# has only blank lines, or in busybox only zeros, for a script that worked. `read` starts no process, and it stops at
+# the first line break. A file that the user can't read is left to the system, and no shell can take it for a script.
+is_executable() {
+    start=''
+    [ -f "$exe" ] && [ -x "$exe" ] || return 1
+    [ -r "$exe" ] || return 0
+    IFS= read -r start <"$exe"
+    case $target:$start in
+        # No release has an executable for macOS, and there any first line will do.
+        linux-*:?ELF* | windows-*:MZ* | darwin-*:?*) ;;
+        *) return 1 ;;
+    esac
 }
 
 launch() {
@@ -31,34 +66,53 @@ launch() {
         *) refuse "the backend is '$backend', and has to be rust or python" ;;
     esac
 
-    python=python3 suffix='' machine=$(uname -sm)
+    # A release has the executables of the systems with released=yes.
+    python=python3 suffix='' released='' machine=$(uname -sm)
     case $machine in
-        'Linux x86_64') target=linux-amd64 ;;
+        'Linux x86_64') target=linux-amd64 released=yes ;;
         'Linux aarch64') target=linux-arm64 ;;
         'Darwin x86_64') target=darwin-amd64 ;;
         'Darwin arm64') target=darwin-arm64 ;;
         # Git Bash and Cygwin. Windows on ARM runs x86-64 executables.
-        MINGW* | MSYS* | CYGWIN*) target=windows-amd64 python=python suffix=.exe ;;
+        MINGW* | MSYS* | CYGWIN*) target=windows-amd64 released=yes python=python suffix=.exe ;;
         *) target=unknown ;;
     esac
+    reference=$source/$tool/reference/$tool
+    build=". To build it, which needs Rust, run: $python \"$source/native/build.py\" $tool"
+    # build.py has no name for this system either.
+    [ "$target" != unknown ] || build=''
 
     if [ "$backend" != python ]; then
         exe=$native/$target/$tool$suffix
-        # A shell takes an empty file for a script that does nothing, and that would be a success.
-        if [ -f "$exe" ] && [ -x "$exe" ] && [ -s "$exe" ]; then
+        if is_executable; then
             # Only a clone can hold an executable that was built from another version of the source.
             if [ -e "$bin/../.git" ]; then
                 command -v "$python" >/dev/null || refuse "$python is not on PATH"
-                "$python" "$source/native/build.py" --check --target "$target" "$tool" >&2 || exit 127
+                # It only needs the standard library, and Python starts faster without looking for more.
+                "$python" -I -S "$source/native/build.py" --check --target "$target" "$tool" >&2 || exit 127
             fi
             exec "$exe" "$@"
         fi
-        say "there is no executable for $machine. To build it, run: $python \"$source/native/build.py\" $tool"
-        [ "$backend" = rust-or-python ] || exit 127
-        say "using the Python version"
+        missing="there is no working executable for $machine" damaged=''
+        if [ -n "$released" ] && [ -e "$native/release.json" ]; then
+            damaged=yes missing="the executable for $machine is missing or damaged" build='. Install the plugin again'
+        fi
+        if [ "$backend" = rust ]; then
+            [ ! -f "$reference" ] ||
+                build="$build. To run the Python version, set $(echo "$tool" | tr 'a-z-' 'A-Z_')_BACKEND=python"
+            refuse "$missing$build"
+        fi
+        command -v "$python" >/dev/null || refuse "$missing, and $python is not on PATH to run the Python version"
+        if [ -n "$damaged" ]; then
+            say "$missing, so the Python version runs$build"
+        elif [ -e "$native/release.json" ]; then
+            say_once ''
+        else
+            say_once "$build"
+        fi
     fi
 
-    [ -f "$source/$tool/reference/$tool" ] || refuse "the Python version is not in this copy"
+    [ -f "$reference" ] || refuse "the Python version is not in this copy"
     command -v "$python" >/dev/null || refuse "$python is not on PATH"
-    exec "$python" "$source/$tool/reference/$tool" "$@"
+    exec "$python" "$reference" "$@"
 }

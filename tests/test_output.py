@@ -19,9 +19,9 @@ from test_inno_unpack import FileSpec, build
 from test_kismet_trace import at, call, string
 from test_nsis_script import CREATE_DIR, header, installer
 from test_ue_data import Gvas, fstring, locres
+from tools import python_tool
 
 os.environ["WINEPREFIX"] = "/dev/null/no-wine-prefix"  # see test_no_wine.py
-BIN = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "bin")
 TEXT = "Ol\u00e1"
 
 
@@ -89,7 +89,7 @@ class Output(unittest.TestCase):
         return kept | {"LC_ALL": "C", "PYTHONCOERCECLOCALE": "0", "PYTHONUTF8": "0", "PYTHONHASHSEED": "0"} | extra
 
     def start(self, case, **env):
-        return subprocess.Popen([sys.executable, os.path.join(BIN, case[0]), *case[1:]], stdout=subprocess.PIPE,
+        return subprocess.Popen([sys.executable, python_tool(case[0]), *case[1:]], stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE, env=self.environment(**env))
 
     def output(self, case, **env):
@@ -149,7 +149,7 @@ class Output(unittest.TestCase):
         def test_a_stream_that_the_caller_closed_is_not_an_error(self):
             for case in self.cases:
                 with self.subTest(case[0]):
-                    command = [sys.executable, os.path.join(BIN, case[0]), *case[1:]]
+                    command = [sys.executable, python_tool(case[0]), *case[1:]]
                     result = subprocess.run(["/bin/sh", "-c", 'exec "$@" >&- 2>&-', "sh", *command],
                                             env=self.environment(), timeout=60)
                     self.assertEqual(result.returncode, 0)
