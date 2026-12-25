@@ -192,6 +192,11 @@ ue-save props slot1.sav --oodle "$OODLE" --depth 2    # fields of structs and st
 ue-save unpack slot1.sav slot1.gvas --oodle "$OODLE"  # the plain GVAS, for a hex editor
 ```
 
+`props` decodes numbers, booleans, texts, names, enums and the structs that Unreal writes as raw
+bytes, and counts the items of arrays. Object and soft object references, texts (`TextProperty`),
+maps, sets and delegates show only their type and size. Their values are in the save, so read their
+bytes in the output of `unpack` when one matters.
+
 `OODLE` is the path of the library the exporter downloaded. Don't use one that came with the save, since
 its code runs. `ue-save` reads the custom version block from save
 version 2 on, as the format says, but one game built on UE 4.11 had no block in its header. A class
@@ -203,7 +208,11 @@ and `props` prints the GUID when there is one. A GUID is printed as Unreal print
 words as 32 hex digits, so it matches the one an asset exported by CUE4Parse shows, without the dashes. Games can append their own data after that, and
 `props` says how many bytes follow.
 `(N bytes after the fields aren't read)` marks a struct whose declared items end before its bytes do,
-so the listing of it may be missing fields. A compressed save cut in the middle of a chunk is an error.
+so the listing of it may be missing fields. `props` exits with status 1 when something is marked
+`(unreadable: ...)`, after listing the rest, and that covers an array with fewer items than it declares and
+a list of fields that breaks after one of them. `(not a tagged property list: ...)` marks a struct that
+doesn't start as a list of fields, such as a `GameplayTagContainer`, and leaves the status at 0. A
+compressed save cut in the middle of a chunk is an error.
 One cut right between two chunks looks complete, since the format doesn't store the total.
 Property tags of UE 5.4 and newer use a different layout and are refused.
 

@@ -81,7 +81,7 @@ and game files. New skills get added as they're needed.
   filters them by key or text.
 - `bin/ue-save`: reads Unreal Engine save files (GVAS), also inside Unreal's compressed chunk format
   with zlib or Oodle, and lists the header and the properties with their values (`props`) or writes
-  the plain GVAS (`unpack`).
+  the plain GVAS (`unpack`). `props` exits with status 1 when it has to mark something as unreadable.
 - `bin/inno-unpack` reads Inno Setup 5.5.7 Unicode installers and formats from 6.0 to 7.1 without running them.
   Prints the format and how the data is stored (`info`), the files with size and hash (`list`), what the
   installer does besides copying files (`actions`), the names and strings in the compiled `[Code]`

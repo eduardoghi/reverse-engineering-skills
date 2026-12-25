@@ -388,8 +388,51 @@ class SaveTest(Files):
         i = data.find(fstring("Records") + fstring("ArrayProperty"))
         count_at = data.find(struct.pack("<i", 2) + fstring("Key"), i)
         bad = data[:count_at] + struct.pack("<i", 0x7FFFFFFF) + data[count_at + 4:]
-        out = self.ok("ue-save", "props", self.write("count.sav", bad), "--depth", "1")
-        self.assertIn("declares 2147483647 items but its bytes end after 2", out)
+        out = self.unreadable("count.sav", bad, 1, "--depth", "1")
+        self.assertIn("\n  (unreadable: the array declares 2147483647 items but its bytes end after 2)\n", out)
+        self.assertIn("Player\tStructProperty PlayerData", out)
+
+    def test_a_list_that_breaks_after_one_of_its_fields_is_unreadable(self):
+        save = self.OLD
+        score = save.tag("Score", "IntProperty", struct.pack("<i", 42))
+        after = save.tag("Last", "IntProperty", struct.pack("<i", 2)) + fstring("None") + struct.pack("<i", 0)
+        # The list of each struct breaks after Score, or in the tag of its first field.
+        too_long = save.tag("Extra", "IntProperty", b"", size=99)
+        items = struct.pack("<i", 2) + score + fstring("None") + score
+        for name, broken in (
+                ("no end", save.struct_tag("S", "Data", score)),
+                ("size", save.struct_tag("S", "Data", too_long + fstring("None"))),
+                ("item", save.tag("S", "ArrayProperty", items, fstring("StructProperty")))):
+            with self.subTest(name):
+                out = self.unreadable(f"{name}.sav", save.head() + broken + after, 1, "--depth", "1")
+                self.assertIn("(unreadable: ", out)
+                self.assertNotIn("not a tagged property list", out)
+                self.assertIn("\nLast\tIntProperty\t4 bytes\t2\n", out)
+        # At --depth 0 the fields aren't listed, so nothing of the listing is missing.
+        self.ok("ue-save", "props", self.write("shallow.sav", save.head() + save.struct_tag("S", "Data", score) + after))
+
+    def test_a_struct_that_is_not_a_list_is_not_a_failure(self):
+        # A GameplayTagContainer is a count and names, and a soft object path from UE 5.1 is two names and a string.
+        # Both are written without tags.
+        for name, body in (("GameplayTagContainer", struct.pack("<i", 1) + fstring("Ability.Jump")),
+                           ("SoftObjectPath", fstring("/Game/Maps/A") + fstring("A") + fstring("")),
+                           ("SoftObjectPath", fstring("/Game/BP_DoorProperty") + fstring("BP_DoorProperty") + fstring(""))):
+            with self.subTest(name, size=len(body)):
+                data = self.OLD.head() + self.OLD.struct_tag("S", name, body) + fstring("None") + struct.pack("<i", 0)
+                code, out, err = run("ue-save", "props", self.write("own.sav", data), "--depth", "1")
+                self.assertEqual((code, err), (0, ""), out)
+                self.assertIn("  (not a tagged property list: ", out)
+
+    def test_bytes_after_a_value_are_counted(self):
+        texts = struct.pack("<i", 1) + fstring("a") + b"xyz"
+        data = (self.OLD.head() + self.OLD.tag("Long", "IntProperty", struct.pack("<i", 1) + b"\x09\x09")
+                + self.OLD.tag("Texts", "ArrayProperty", texts, fstring("NameProperty")) + fstring("None")
+                + struct.pack("<i", 0))
+        code, out, err = run("ue-save", "props", self.write("left.sav", data))
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("Long\tIntProperty\t6 bytes\t1\n  (2 bytes after the value aren't read)\n"
+                      "Texts\tArrayProperty NameProperty\t13 bytes\t1 items ['a']\n  (3 bytes after the value aren't read)\n",
+                      out)
 
     def test_zlib_block_larger_than_declared(self):
         data = bytearray(chunked(b"GVAS" + b"\0" * 60))
@@ -476,9 +519,42 @@ class SaveTest(Files):
 
     def test_negative_array_count_is_unreadable(self):
         save = self.OLD
-        data = save.head() + save.tag("Maps", "ArrayProperty", struct.pack("<i", -1), fstring("NameProperty")) + fstring("None")
-        out = self.ok("ue-save", "props", self.write("negcount.sav", data))
-        self.assertIn("Maps\tArrayProperty NameProperty\t4 bytes\t(unreadable: array count -1)", out)
+        data = (save.head() + save.tag("Maps", "ArrayProperty", struct.pack("<i", -1), fstring("NameProperty"))
+                + save.tag("Score", "IntProperty", struct.pack("<i", 42)) + fstring("None"))
+        out = self.unreadable("negcount.sav", data, 1)
+        self.assertIn("Maps\tArrayProperty NameProperty\t4 bytes\t(unreadable: array count -1)\nScore\tIntProperty\t4 bytes\t42\n",
+                      out)
+
+    def unreadable(self, name, data, count, *args):
+        """The listing of a save that has `count` things that can't be read, which is all of it and a status of 1."""
+        code, out, err = run("ue-save", "props", self.write(name, data), *args)
+        self.assertEqual(code, 1, err)
+        self.assertIn(f"{name}: the listing is incomplete, with {count} of its values unreadable\n", err)
+        return out
+
+    def test_texts_with_utf16_that_is_not_valid_are_counted(self):
+        def wide(text):
+            raw = text.encode("utf-16-le", "surrogatepass") + b"\0\0"
+            return struct.pack("<i", -(len(raw) // 2)) + raw
+
+        save = self.OLD
+        texts = struct.pack("<i", 3) + wide("\udbff") + wide("\U0001f600") + wide("\ufffd")
+        # The name of the array is read twice, to tell whether its items have a tag of their own.
+        half = wide("Key\udc00")
+        items = struct.pack("<i", 1) + half + fstring("IntProperty") + struct.pack("<iii", 4, 0, 7) + fstring("None")
+        data = (save.head() + save.tag("Name", "StrProperty", wide("a\ud83d b \ud800"))
+                + save.tag("Maps", "ArrayProperty", texts, fstring("NameProperty"))
+                + save.tag("S", "ArrayProperty", items, fstring("StructProperty")) + fstring("None"))
+        path = self.write("half.sav", data)
+        code, out, err = run("ue-save", "props", path, "--depth", "1")
+        self.assertEqual((code, err), (0, f"ue-save: {path}: 3 texts have UTF-16 that isn't valid, shown as U+FFFD\n"))
+        self.assertIn("\t'a\ufffd b \ufffd'\n", out)
+        self.assertIn("\t3 items ['\ufffd', '\U0001f600', '\ufffd']\n", out)
+        self.assertIn("    Key\ufffd\tIntProperty\t4 bytes\t7\n", out)
+        # It is said also when the listing fails after it.
+        code, _, err = run("ue-save", "props", self.write("cut.sav", data[:-6]))
+        self.assertEqual(code, 1)
+        self.assertIn(": 2 texts have UTF-16 that isn't valid", err)
 
     def test_fixed_array_elements_show_their_index(self):
         save = self.OLD
