@@ -61,8 +61,9 @@ Options of diff, besides --pid, --process, --names, --max-memory and --max-secon
     --only TEXT                 only the functions whose name or address has the text
     --limit N                   how many functions to list, 100 by default
 
-The exit status is 0 when the function returned or diff compared the code, 1 when the function stopped with a fault, 2
-for a wrong command line or a file or process that can't be used, and 141 when the reader of the output stopped early.
+The exit status is 0 when the function returned or diff compared all the code, 1 when the function stopped with a fault
+or diff couldn't compare all of it, 2 for a wrong command line, a file or process that can't be used, or an input of
+serve that ended inside a handler, and 141 when the reader of the output stopped early.
 ";
 
 const MAX_NAMES_FILE: u64 = 256 << 20;
@@ -230,9 +231,15 @@ fn run(mut parser: Parser) -> Result<u8> {
     let read_names = || names.as_deref().map_or(Ok(BTreeMap::new()), read_names);
     if let (true, Some(source)) = (diff, &source) {
         let limits = &options.limits;
-        let text = compared(&file, source, limits, read_names()?, only.as_deref(), limit)?;
+        let (text, whole) = compared(&file, source, limits, read_names()?, only.as_deref(), limit)?;
         io::stdout().write_all(text.as_bytes())?;
-        return Ok(0);
+        if !whole {
+            let _ = writeln!(
+                io::stderr(),
+                "pe-emu: some of the code wasn't compared, the end of the list says what"
+            );
+        }
+        return Ok(u8::from(!whole));
     }
     let open = |mut options: Options| {
         options.names = read_names()?;
@@ -257,7 +264,7 @@ fn run(mut parser: Parser) -> Result<u8> {
     Ok(status)
 }
 
-/// Text of `diff`.
+/// Text of `diff`, and whether all the code was compared.
 fn compared(
     file: &Path,
     source: &Source,
@@ -265,7 +272,7 @@ fn compared(
     names: BTreeMap<u64, String>,
     only: Option<&str>,
     limit: usize,
-) -> Result<String> {
+) -> Result<(String, bool)> {
     let data = image::read_file(file)?;
     let time = duration(limits.seconds);
     let live = Live::open(file, &data, source, time)?;

@@ -65,6 +65,9 @@ module that it leads to. Start here when a program doesn't do what its file says
 differently on two machines. Then run each suspect with the code of the file and with the code of the process, on the
 same cases, to see what the change does.
 
+When the process doesn't let some of the code be read, or after 65536 changes, the list ends with what wasn't compared
+and the exit status is 1. A `no code differs` is then only about the rest.
+
 It compares only the code of FILE. A hook in the import table, in a table of methods or in another DLL doesn't show. In
 a section that is code and that the program can also write, the variables that changed are listed too. A file that
 unpacks itself differs everywhere, and Windows points a few calls of its own programs, such as `cmd.exe`, to another
