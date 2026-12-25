@@ -1442,7 +1442,8 @@ fn the_preparation_charges_what_it_spends() {
     // the bytes of a row are paid once read from the image and once hashed, and the evidence
     // of the version one unit per export plus one
     let version = index.exports().len() as u64 + 1;
-    let own = 2 + names + 2 * u64::from(row.span) + version;
+    // one unit per local target and one per name walked at it, `local` and `exit`
+    let own = 2 + 2 + names + 2 * u64::from(row.span) + version;
     let session_work = effects_cfg.session_work();
     let charged = effects_cfg.parent_charged_bytes();
     assert!(session_work > 0);

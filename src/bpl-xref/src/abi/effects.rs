@@ -964,6 +964,10 @@ impl EffectCache {
         let mut info = NameInfo::None;
         let mut row = None;
         for export in exports[first..].iter().take_while(|export| export.va == va) {
+            // one unit per name walked, the names that say nothing included
+            if let Err(error) = budget.parent_mut().work(1) {
+                return Ok(Err(quota(error)));
+            }
             if export.kind != ExportKind::Function {
                 continue;
             }
@@ -1100,6 +1104,10 @@ impl EffectCache {
             let first = exports.partition_point(|export| export.va < va);
             let mut settled: Option<SelfKind> = None;
             for export in exports[first..].iter().take_while(|export| export.va == va) {
+                budget
+                    .parent_mut()
+                    .work(1)
+                    .map_err(|error| Exhaustion::Cfg(CfgStop::Budget(error).resource()))?;
                 if export.kind != ExportKind::Function {
                     continue;
                 }

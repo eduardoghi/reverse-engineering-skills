@@ -5,6 +5,7 @@ use object::endian::{LittleEndian as LE, U16, U32};
 use object::pe;
 
 use super::{TableIssue, TableStatus, advance};
+use crate::cfg::search_work;
 use crate::image::{MAX_NAME, head, table};
 use crate::{Budget, Error, ImageId, PeView, Result, Rva};
 
@@ -260,6 +261,17 @@ impl<'a> ExportTable<'a> {
         self.addresses.len()
     }
 
+    /// The work of the search that [`ExportTable::by_ordinal`] makes among
+    /// the slots without an address, and none where every slot has one. A
+    /// walk of many ordinals pays it for each before it searches.
+    pub(crate) fn ordinal_work(&self) -> u64 {
+        if self.non_addresses.is_empty() {
+            0
+        } else {
+            search_work(self.non_addresses.len())
+        }
+    }
+
     pub fn slots(&self) -> impl Iterator<Item = (u32, ExportTarget<'a>)> + '_ {
         let mut exceptions = self.non_addresses.iter().peekable();
         self.addresses
@@ -281,8 +293,10 @@ impl<'a> ExportTable<'a> {
         let entry = self.addresses.get(index)?;
         match self
             .non_addresses
-            .binary_search_by_key(&ordinal, |(ord, _)| *ord)
-        {
+            .binary_search_by_key(&ordinal, |(ord, _)| {
+                crate::look();
+                *ord
+            }) {
             Ok(index) => Some(self.non_addresses[index].1),
             Err(_) => Some(address_or_hole(entry.get(LE))),
         }

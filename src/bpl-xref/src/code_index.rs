@@ -10,6 +10,13 @@ use std::mem::size_of;
 
 use memchr::memchr_iter;
 
+mod routine_names;
+
+#[cfg(test)]
+pub(crate) use routine_names::NAME_WINDOW;
+pub(crate) use routine_names::{Routine, routine_by_name};
+use routine_names::{RoutineExport, charged_routine_by_name};
+
 use crate::rtti::{CandidateSource, ClassIndex, MethodTarget, method_target};
 use crate::sites::rel32_branches;
 use crate::strings::budgeted_sort;
@@ -179,10 +186,20 @@ pub struct IndexState {
     pub scan: ScanCounts,
 }
 
+/// What the exports of an image give to the index.
+#[derive(Default)]
+struct Exported<'a> {
+    functions: Vec<ExportFunction<'a>>,
+    routines: Vec<RoutineExport<'a>>,
+}
+
 pub struct CodeIndex<'a> {
     image_id: ImageId,
     starts: Vec<FunctionStart>,
     exports: Vec<ExportFunction<'a>>,
+    /// The first export named after an RTL routine at each address that has
+    /// one, ascending by address.
+    routines: Vec<RoutineExport<'a>>,
     state: IndexState,
     candidates: CandidateCounts,
 }
@@ -205,7 +222,7 @@ impl<'a> CodeIndex<'a> {
             return Err(Error::Malformed("image identity mismatch"));
         }
         let mut starts = StartSet::new();
-        let mut exported = Vec::new();
+        let mut exported = Exported::default();
         let mut candidates = CandidateCounts::default();
         let mut class_state = ClassAccumulators::default();
         let mut export_targets = TargetCounts::default();
@@ -220,12 +237,17 @@ impl<'a> CodeIndex<'a> {
             &mut exported,
             &mut export_targets,
         )?;
+        let Exported {
+            mut functions,
+            mut routines,
+        } = exported;
         budgeted_sort(
-            &mut exported,
+            &mut functions,
             budget,
             |a, b| (a.name.len().min(b.name.len()) + 1) as u64,
             |a, b| (a.va.0, a.name).cmp(&(b.va.0, b.name)),
         )?;
+        routine_names::first_per_address(&mut routines, budget)?;
 
         collect_classes(
             image,
@@ -293,7 +315,8 @@ impl<'a> CodeIndex<'a> {
         Ok(Self {
             image_id,
             starts,
-            exports: exported,
+            exports: functions,
+            routines,
             state,
             candidates,
         })
@@ -323,6 +346,13 @@ impl<'a> CodeIndex<'a> {
     /// separate records with the same address.
     pub fn exports(&self) -> &[ExportFunction<'a>] {
         &self.exports
+    }
+
+    /// The RTL routine that the export names at `va` give, the first in the
+    /// order of `exports`. The names are not read here, so the cost does not
+    /// depend on how many the address has.
+    pub(crate) fn routine_at(&self, va: Va) -> Option<Routine> {
+        routine_names::find(&self.routines, va)
     }
 
     pub fn state(&self) -> &IndexState {
@@ -393,7 +423,7 @@ fn collect_exports<'a>(
     imports: &ImportTable<'_>,
     budget: &mut Budget,
     starts: &mut StartSet,
-    exported: &mut Vec<ExportFunction<'a>>,
+    exported: &mut Exported<'a>,
     targets: &mut TargetCounts,
 ) -> Result<()> {
     for name in exports.names() {
@@ -403,6 +433,8 @@ fn collect_exports<'a>(
             continue;
         }
         let kind = classify_export_name(bytes);
+        // the search of the ordinal among the slots without an address
+        budget.work(exports.ordinal_work())?;
         let Some(ExportTarget::Address(rva)) = exports.by_ordinal(name.ordinal) else {
             continue;
         };
@@ -410,7 +442,7 @@ fn collect_exports<'a>(
             continue;
         };
         budget.push(
-            exported,
+            &mut exported.functions,
             ExportFunction {
                 va,
                 ordinal: name.ordinal,
@@ -418,6 +450,9 @@ fn collect_exports<'a>(
                 kind,
             },
         )?;
+        if let Some(routine) = charged_routine_by_name(bytes, budget)? {
+            budget.push(&mut exported.routines, (va, bytes, routine))?;
+        }
         if kind == ExportKind::Data {
             continue;
         }
@@ -692,9 +727,44 @@ impl StartSet {
                 boundary: false,
             });
         }
-        budgeted_sort(&mut starts, budget, |_, _| 1, |a, b| a.va.0.cmp(&b.va.0))?;
+        // The map yields its entries in an order that changes between processes,
+        // and so does the number of comparisons of the sort. Its worst case is
+        // charged up front, so the work depends only on the number of starts.
+        budget.work(sort_bound(starts.len())?)?;
+        budgeted_sort(
+            &mut starts,
+            budget,
+            |_, _| 0,
+            |a, b| {
+                crate::look();
+                a.va.0.cmp(&b.va.0)
+            },
+        )?;
         Ok(starts)
     }
+}
+
+/// Upper bound of the comparisons [`budgeted_sort`] makes on `entries` items. A
+/// sift makes at most two per level it goes through. Building the heap goes
+/// through at most `entries - entries.count_ones()` levels, the sum of the
+/// heights of its nodes, and each extraction from a heap of `end` items through
+/// at most `floor(log2 end)`, which adds up to
+/// `entries * k - 2^(k + 1) + 2` levels for `k = floor(log2 entries)`.
+fn sort_bound(entries: usize) -> Result<u64> {
+    if entries < 2 {
+        return Ok(0);
+    }
+    let count = entries as u64;
+    let k = count.ilog2();
+    // The product holds `2^(k + 1) - 2`, since `count` is at least `2^k`.
+    let extractions = count
+        .checked_mul(u64::from(k))
+        .map(|product| product - ((2u64 << k) - 2))
+        .ok_or(Error::Limit("work"))?;
+    (count - u64::from(count.count_ones()))
+        .checked_add(extractions)
+        .and_then(|levels| levels.checked_mul(2))
+        .ok_or(Error::Limit("work"))
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -778,8 +848,192 @@ fn boundary_reason(image: &PeView<'_>, va: Va, budget: &mut Budget) -> Result<Bo
 }
 
 #[cfg(test)]
+#[allow(clippy::duplicate_mod)]
+#[path = "../tests/support/locate_images.rs"]
+mod locate_images;
+
+#[cfg(test)]
 mod tests {
+    use super::locate_images::{self, Pe, TEXT_RVA};
     use super::*;
+    use crate::Limits;
+    use crate::strings::export_names_by_rva;
+
+    fn looked() -> u64 {
+        crate::LOOKED.with(std::cell::Cell::get)
+    }
+
+    fn forget_looks() {
+        crate::LOOKED.with(|looked| looked.set(0));
+    }
+
+    /// An image with `names` export names, the first `forwarders` of them of
+    /// forwarders and the rest of data in code, which no other search of the
+    /// image is made for.
+    fn image_with_forwarders(names: u32, forwarders: u32) -> Vec<u8> {
+        // the end of the data section, inside the export directory once it is
+        // stretched to there
+        let text = locate_images::DATA_RVA + locate_images::DATA_RAW as u32 - 4;
+        let mut pe = Pe::new();
+        pe.code(TEXT_RVA, &[0xc3]);
+        for at in 0..names {
+            let target = if at < forwarders { text } else { TEXT_RVA };
+            pe.export(&format!("@Unit@_data{at:03}"), target);
+        }
+        let mut data = pe.build();
+        let size = text + 4 - locate_images::EXPORT_RVA;
+        locate_images::put32(&mut data, locate_images::OPTIONAL + 100, size);
+        let at = locate_images::HEADERS
+            + locate_images::TEXT_RAW
+            + (text - locate_images::DATA_RVA) as usize;
+        data[at..at + 4].copy_from_slice(b"A.b\0");
+        data
+    }
+
+    /// Both walks of the export names that search an ordinal, the index and
+    /// the list by address, pay for each name the search among the slots
+    /// without an address before they search any.
+    #[test]
+    fn each_search_of_an_ordinal_is_paid_before_it_runs() {
+        const NAMES: u32 = 64;
+        for forwarders in [0, 1, 40] {
+            let data = image_with_forwarders(NAMES, forwarders);
+            let mut parse = Budget::default();
+            let image = PeView::parse(&data, &mut parse).unwrap();
+            let exports = ExportTable::parse(&image, &mut parse).unwrap();
+            let imports = ImportTable::parse(&image, &mut parse).unwrap();
+            assert_eq!(exports.names().len(), NAMES as usize);
+            let search = match forwarders {
+                0 => 0,
+                count => crate::cfg::search_work(count as usize),
+            };
+            assert_eq!(exports.ordinal_work(), search);
+            let read: u64 = exports
+                .names()
+                .iter()
+                .map(|name| name.name.len() as u64 + 1)
+                .sum();
+            let collect = |budget: &mut Budget| {
+                forget_looks();
+                collect_exports(
+                    &image,
+                    &exports,
+                    &imports,
+                    budget,
+                    &mut StartSet::new(),
+                    &mut Exported::default(),
+                    &mut TargetCounts::default(),
+                )
+            };
+            let mut budget = Budget::default();
+            collect(&mut budget).unwrap();
+            assert_eq!(budget.used().work, read + u64::from(NAMES) * search);
+            assert!(looked() <= u64::from(NAMES) * search, "{}", looked());
+            assert_eq!(looked() == 0, forwarders == 0);
+
+            let listed = (NAMES - forwarders) as usize;
+            let mut sorting = Budget::default();
+            sorting.sort(listed).unwrap();
+            let mut budget = Budget::default();
+            forget_looks();
+            let names = export_names_by_rva(&exports, &mut budget).unwrap();
+            assert_eq!(names.len(), listed);
+            let walk = u64::from(NAMES) * (1 + search);
+            assert_eq!(budget.used().work, walk + sorting.used().work);
+            assert!(looked() <= u64::from(NAMES) * search, "{}", looked());
+            assert_eq!(looked() == 0, forwarders == 0);
+
+            if forwarders == 0 {
+                continue;
+            }
+            // one unit short of what comes before the first search, none runs
+            let first = exports.names()[0].name.len() as u64 + 1;
+            let mut short = Budget::new(Limits {
+                work: first + search - 1,
+                ..Limits::default()
+            });
+            assert!(collect(&mut short).is_err());
+            assert_eq!(looked(), 0);
+            let mut short = Budget::new(Limits {
+                work: walk - 1,
+                ..Limits::default()
+            });
+            forget_looks();
+            assert!(export_names_by_rva(&exports, &mut short).is_err());
+            assert_eq!(looked(), 0);
+        }
+    }
+
+    /// A name with the prefix of the RTL routines is read for its routine
+    /// whatever its kind, and paid for it. A data name can carry the prefix.
+    #[test]
+    fn a_data_name_with_the_routine_prefix_is_paid_before_it_is_read() {
+        let collected = |name: &str| {
+            let mut pe = Pe::new();
+            pe.code(TEXT_RVA, &[0xc3]);
+            pe.export(name, TEXT_RVA);
+            let data = pe.build();
+            let mut parse = Budget::default();
+            let image = PeView::parse(&data, &mut parse).unwrap();
+            let exports = ExportTable::parse(&image, &mut parse).unwrap();
+            let imports = ImportTable::parse(&image, &mut parse).unwrap();
+            let mut budget = Budget::default();
+            let mut exported = Exported::default();
+            forget_looks();
+            collect_exports(
+                &image,
+                &exports,
+                &imports,
+                &mut budget,
+                &mut StartSet::new(),
+                &mut exported,
+                &mut TargetCounts::default(),
+            )
+            .unwrap();
+            assert_eq!(exported.functions[0].kind, ExportKind::Data);
+            (budget.used().work, looked())
+        };
+        // names of one length, which differ only in having the prefix
+        let (prefixed, read) = collected("@System@@RaiseExcept@");
+        let (other, unread) = collected("@Systex@@RaiseExcept@");
+        // the bytes after the prefix and the eight routines compared with them
+        assert_eq!(prefixed - other, "RaiseExcept@".len() as u64 + 8);
+        assert_eq!(unread, 0);
+        assert!(read <= "RaiseExcept@".len() as u64, "{read}");
+    }
+
+    /// The bound of the sort of the starts is paid before the sort compares
+    /// any of them.
+    #[test]
+    fn the_sort_of_the_starts_is_paid_before_it_compares() {
+        const STARTS: u32 = 100;
+        let bound = sort_bound(STARTS as usize).unwrap();
+        let sorted = |work: u64| {
+            let mut setup = Budget::default();
+            let mut starts = StartSet::new();
+            for index in 0..STARTS {
+                starts
+                    .insert(
+                        &mut setup,
+                        Va(u64::from(index) * 16),
+                        StartEvidence::PROLOGUE,
+                    )
+                    .unwrap();
+            }
+            let mut budget = Budget::new(Limits {
+                work,
+                ..Limits::default()
+            });
+            forget_looks();
+            (starts.into_sorted(&mut budget).is_ok(), looked())
+        };
+        // one unit per start copied, then the bound of the sort
+        let whole = u64::from(STARTS) + bound;
+        assert_eq!(sorted(whole - 1), (false, 0));
+        let (done, compared) = sorted(whole);
+        assert!(done);
+        assert!(compared > 0 && compared <= bound, "{compared}");
+    }
 
     #[test]
     fn evidence_flags_are_composable() {
@@ -793,6 +1047,64 @@ mod tests {
             evidence,
             StartEvidence(StartEvidence::EXPORT).union(StartEvidence(StartEvidence::DIRECT_CALL))
         );
+    }
+
+    #[test]
+    fn the_sort_bound_covers_every_order() {
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for length in (0..130).chain([255, 256, 257, 1023, 1024, 4096]) {
+            let ascending: Vec<u64> = (0..length as u64).collect();
+            let descending: Vec<u64> = ascending.iter().rev().copied().collect();
+            let mut orders = vec![ascending.clone(), descending];
+            for _ in 0..64 {
+                let mut shuffled = ascending.clone();
+                for i in (1..shuffled.len()).rev() {
+                    shuffled.swap(i, (next() % (i as u64 + 1)) as usize);
+                }
+                orders.push(shuffled);
+            }
+            for mut order in orders {
+                let mut budget = Budget::default();
+                let mut compared = 0u64;
+                budgeted_sort(
+                    &mut order,
+                    &mut budget,
+                    |_, _| 0,
+                    |a, b| {
+                        compared += 1;
+                        a.cmp(b)
+                    },
+                )
+                .unwrap();
+                assert_eq!(order, ascending);
+                assert!(
+                    compared <= sort_bound(length).unwrap(),
+                    "{length} {compared}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn sorting_the_starts_charges_their_copy_and_the_bound_of_the_sort() {
+        let mut budget = Budget::default();
+        let mut starts = StartSet::new();
+        for index in 0..100 {
+            starts
+                .insert(&mut budget, Va(index * 16), StartEvidence::PROLOGUE)
+                .unwrap();
+        }
+        let before = budget.used().work;
+        assert_eq!(starts.into_sorted(&mut budget).unwrap().len(), 100);
+        // One unit per start copied and two comparisons per level of the sort,
+        // 97 levels to build the heap of 100 starts and 474 to extract them.
+        assert_eq!(budget.used().work - before, 100 + 2 * (97 + 474));
     }
 
     #[test]
