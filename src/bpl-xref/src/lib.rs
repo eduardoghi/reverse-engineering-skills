@@ -17,6 +17,7 @@ mod dfm;
 mod events;
 mod file_map;
 pub mod fingerprint;
+mod hash_bytes;
 mod image;
 mod limits;
 pub mod locate;
