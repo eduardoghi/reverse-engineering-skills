@@ -447,6 +447,19 @@ class LauncherTests(ExampleTests):
                                             env={**os.environ, "EXAMPLE_TOOL_BACKEND": backend})
                     self.assertEqual(result.stdout.split(), expected.split(), result.stderr)
 
+        def test_a_batch_file_sees_the_status(self):
+            path = f"{self.launcher.parent}{os.pathsep}{os.environ['PATH']}"
+            with tempfile.TemporaryDirectory() as directory:
+                script = Path(directory, "caller.bat")
+                for arguments, backend, expected in (("--status 7 one", "", 7), ("one", "", 0), ("--status 2 one", "python", 2),
+                                                     ("one", "wrong", 127)):
+                    call = f"call {TOOL} {arguments} >nul 2>nul"
+                    script.write_text(f"@echo off\n{call}\necho %ERRORLEVEL%\n{call} && echo worked || echo failed\n")
+                    with self.subTest(arguments, backend=backend):
+                        result = subprocess.run(["cmd", "/d", "/c", script], capture_output=True, encoding="utf-8", timeout=60,
+                                                env={**os.environ, "PATH": path, "EXAMPLE_TOOL_BACKEND": backend})
+                        self.assertEqual(result.stdout.split(), [str(expected), "failed" if expected else "worked"], result.stderr)
+
         def test_the_current_directory_is_not_searched(self):
             """Its files can come with what is being analyzed."""
             self.clone()
