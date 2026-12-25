@@ -296,18 +296,27 @@ it a script of the size that it declares, when the runtime was changed or compre
 common, or when the file has more than one archive with a `start.ax`.
 Don't read this as a file without a script. A program whose options point elsewhere can run a `start.ax`
 or `data.dpm` beside it, so look for one. `--archive=OFFSET` reads an archive that the message lists, to
-see what it holds, which may not be what runs.
+see what it holds, and a warning says when that isn't what runs. An archive alone has no runtime to check, so
+a warning only says when an official one wouldn't start its `start.ax`. In a file with archives but no `start.ax`,
+`list` and `extract` read the first one, give the offsets of the others and exit with 2. Read each of them.
 
 A runtime with changed code or data can open something else even when the status is 0. Compare its
 `.text`, `.rdata` and `.data` sections with the ones of the official runtime, `hsprt` or a `.hrt` file of
 the same HSP release. Only the 36 bytes of the options in `.data` differ in an ordinary program, while its
 icon and version change `.rsrc` and the sizes in the header.
 A `#regcmd` line is a plug-in DLL that the runtime loads and runs before the
-script starts. `list` marks the files packed with `#epack`, and `extract` writes
-them as stored with `.encrypted` added, so their bytes say nothing about what they hold. An `.ax` that
-doesn't decode to a script is written as stored with `.scrambled` added.
-In both cases `extract` still writes every file, then says in stderr that the extraction is incomplete and
-exits with 2. Don't call a program clean from such an extraction, since what those files hold wasn't read.
+script starts. `list` marks the files packed with `#epack`. `extract` decodes the ones whose own format proves
+the key, such as a PNG with the right CRCs, and writes the others as stored with `.encrypted` added. Beside each
+of these, a file with `.unconfirmed` has what the key of the program gives. It is probably right, but nothing in it
+proves that, so say so when you use it, and look for proof in what the script does with the file. There is no such
+file when `start.ax` isn't encrypted, because nothing tells the key then. An `.ax` that
+doesn't decode to a script is written as stored with `.scrambled` added. A name that is repeated or isn't
+safe to write is changed, and the output of `extract` tells which file it is.
+An `.ax` can decode only with a key that the program doesn't use for it, because the key comes back from the
+start of a script. `extract` writes it as stored with `.scrambled` too, and the script goes beside it with
+`.unconfirmed`. The program can read something else from that file, so don't take the script for what runs.
+In these cases `extract` still writes every file, then says in stderr that the extraction is incomplete and
+exits with 2. Don't call a program clean from such an extraction, since nothing proves what those files hold.
 The archive doesn't say whether its names are in CP932 or CP1252. When they fit both, `list` and `extract`
 warn that the names may be wrong, and `--name-encoding cp932` or `cp1252` gives the other reading.
 `extract` refuses an archive whose entries add up to more than the file. HSP 3.7 programs
@@ -322,10 +331,11 @@ hsp-unpack disasm 'kg/$TEMP/keygen.exe'
 
 A clean script report describes declared imports and text. The disassembly shows built-in commands such
 as `exec`, typed operands and static targets. Select the HSP version explicitly if an opcode has
-different meanings in 3.6 and 3.7. HGIMG4 and other extensions can use opcodes outside the
-standard mnemonic table. A row marked `[problem: ...]` has an instruction with missing or malformed
-operands. The compiler accepts these, so the line can be dead code, but the rest of the listing is
-still complete. Run a keygen only in a disposable environment, with no network
+different meanings in 3.6 and 3.7. A row with `plug-in 'name.dll'` runs code of that DLL, which has to be
+read on its own. A row marked `[problem: ...]` has an instruction with missing or malformed
+operands. The compiler accepts these, so the line can be dead code. When the listing has such a row, an
+unknown opcode or an invalid reference, `disasm` counts them in stderr and exits with 2. The rest of the
+listing is complete, but don't call the program clean before looking at those rows. Run a keygen only in a disposable environment, with no network
 and no shared folders beyond an empty one for its output. A sandbox contains the program and proves nothing
 about it. One that notices the sandbox and stays quiet looks clean, so a quiet run isn't a reason to run it
 on the real machine. What matters is that only checked output leaves, such as a license file read as text.

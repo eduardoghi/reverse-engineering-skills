@@ -3,7 +3,8 @@
 use std::fmt::Write as _;
 use std::io::Write;
 
-use crate::ax::{LIBDAT_COM, LIBDAT_DLL, Script};
+use crate::ax::{LIBDAT_COM, LIBDAT_DLL, PLUGIN_LOADED, Script};
+use crate::counted;
 use crate::error::Result;
 use crate::output::Output;
 use crate::text::{Encoding, escape};
@@ -46,7 +47,7 @@ pub fn write(
     for plugin in &script.plugins {
         let (library, function) = (name(plugin.library, ""), name(plugin.function, ""));
         let loaded = match plugin.flag {
-            0 => "loaded at start".to_owned(),
+            PLUGIN_LOADED => "loaded at start".to_owned(),
             flag => format!("flag {flag}"),
         };
         out.line(&format!("{library}\t#regcmd {function} ({loaded})"))?;
@@ -83,7 +84,16 @@ pub fn write(
     for candidate in candidates(unexplained) {
         out.line(&escape(&candidate_encoding.decode(candidate)))?;
     }
-    Ok(())
+    match references.lost {
+        0 => Ok(()),
+        lost => {
+            let lost = counted(lost, "reference");
+            let message = format!(
+                "the report is incomplete, with {lost} of the bytecode that no string of DS has"
+            );
+            Err(message.into())
+        }
+    }
 }
 
 #[cfg(test)]

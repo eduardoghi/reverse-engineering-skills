@@ -102,13 +102,14 @@ fn a_variable_after_the_last_one_is_marked() {
 #[test]
 fn the_instructions_with_problems_are_counted() {
     let file = folder("problems").join("a.ax");
-    for (count, subject) in [(1, "1 instruction has"), (2, "2 instructions have")] {
+    for (count, noun) in [(1, "instruction"), (2, "instructions")] {
         // A string past the end of DS in each.
         let code = [2, 0x20, 9, 0].repeat(count);
         fs::write(&file, script(&code, b"a\0", b"")).unwrap();
-        let err = run(&mut tool(&["disasm"], &file)).2;
-        let problems = "operand problems, marked with [problem: ...] in the listing";
-        assert_eq!(err, format!("hsp-unpack: warning, {subject} {problems}\n"));
+        let (code, out, err) = run(&mut tool(&["disasm"], &file));
+        assert_eq!((code, out.lines().count()), (Some(2), 2 + count));
+        let marks = format!("{count} {noun} with operand problems and {count} invalid reference");
+        assert!(err.contains(&format!("incomplete, with {marks}")), "{err}");
     }
 }
 
@@ -205,6 +206,36 @@ fn a_script_over_the_limit_does_not_stop_the_extraction() {
     assert_eq!(fs::read(folder.join("last")).unwrap(), b"end");
 }
 
+#[test]
+fn a_script_that_the_program_may_not_read_keeps_its_bytes() {
+    let plain = script(&[], &[], &[]);
+    let mut last = 0_u8;
+    let hidden = plain.iter().map(|value| {
+        let step = value.wrapping_sub(last);
+        last = *value;
+        step ^ 90
+    });
+    let hidden: Vec<_> = hidden.collect();
+    let folder = folder("unconfirmed");
+    let (file, files) = (folder.join("a.dpm"), folder.join("files"));
+    fs::write(&file, archive(&[("start.ax", &hidden), ("a.ax", &hidden)])).unwrap();
+    let (code, out, err) = run(tool(&["extract"], &file).arg(&files));
+    assert_eq!(code, Some(2), "{err}");
+    assert!(out.contains("a.ax.unconfirmed has what decoding it gives, which isn't confirmed"));
+    assert!(
+        err.contains("an official runtime would read start.ax in the archive at 0x0 as stored")
+    );
+    assert!(err.contains("with 1 of 2 files written as stored"));
+    for (name, content) in [
+        ("start.ax", &plain),
+        ("a.ax.scrambled", &hidden),
+        ("a.ax.unconfirmed", &plain),
+    ] {
+        assert!(fs::read(files.join(name)).unwrap() == *content, "{name}");
+    }
+    assert_eq!(fs::read_dir(&files).unwrap().count(), 3);
+}
+
 #[cfg(unix)]
 #[test]
 fn a_full_disk_is_an_error_that_names_the_output() {
@@ -276,10 +307,18 @@ fn interrupt(trap: &str, signal: &str) -> (Option<i32>, String, bool) {
             .status();
         assert!(interrupt.unwrap().success());
     }
-    let mut read = vec![];
-    pipe.read_to_end(&mut read).unwrap();
+    // The tool notices the signal in a thread of its own. Without the pauses, a busy machine can write
+    // the whole file before that thread runs.
+    let (mut read, mut part) = (0, vec![0; 1 << 16]);
+    loop {
+        match pipe.read(&mut part).unwrap() {
+            0 => break,
+            taken => read += taken,
+        }
+        std::thread::sleep(std::time::Duration::from_millis(4));
+    }
     let done = child.wait_with_output().unwrap();
-    let is_whole = read.len() == content.len();
+    let is_whole = read == content.len();
     assert_eq!(folder.join("last").exists(), is_whole);
     let err = String::from_utf8(done.stderr).unwrap();
     (done.status.code(), err, is_whole)

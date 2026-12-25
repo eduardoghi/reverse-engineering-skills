@@ -97,7 +97,9 @@ and game files. New skills get added as they're needed.
   COM interfaces and vtable slots, plug-ins, module names and DS text candidates (`script`),
   disassembles the bytecode (`disasm`), and writes archive files (`extract`). It reads the archive that an
   official runtime would open and exits with status 2 when that isn't certain. `--archive` reads the one at
-  a given offset. `extract` also exits with 2 when it had to write a file as stored, after writing all of them.
+  a given offset. Each command also exits with 2 when its output lacks something, such as a file that had to
+  be written as stored or an instruction that it couldn't read, after giving all the rest.
+  `extract` decodes a file encrypted with `#epack` when the format of the file proves the key.
 
 - `bin/go-inspect` reads the Go metadata of ELF, PE and Mach-O executables from Go 1.2 to the newest
   release, with or without symbols, without running them. It prints the compiler version, module,
@@ -452,6 +454,23 @@ references resolve through the AX tables. COM methods are identified by their in
 Loop back edges that depend on the active runtime loop and jumps through variables have no direct
 static target in the listing.
 
+`extract` takes the key of a file encrypted with `#epack` from the options of the runtime, and the
+`start.ax` that it decodes tells which of the two ways of the official runtimes makes it. That doesn't
+prove the content of another file, so `extract` counts one as decoded only when the decoded bytes follow
+a format from the first to the last. For a PNG and an Ogg file that includes every CRC, for a BMP, a
+RIFF, a MIDI or an icon the declared sizes, and for a GIF or a JPEG the blocks that lead from one to the
+next. A key comes down to two bytes and one of two ways to apply them, 131,072 in all. Each of
+these was tried on 750 files of public programs, and no wrong one gave any of these structures. Wrong
+keys do give texts, mostly for a file with few different bytes, so a text counts only when no other key
+gives one from its first 4096 bytes. This proves the key, not that the author packed a good file. A table
+of numbers, a short text or a text that starts as one of these formats, such as with `BM`, isn't proven.
+Such a file is written as stored with `.encrypted`, and what the key gives goes beside it with
+`.unconfirmed`. An `.ax` that decodes only with a key that the program isn't known to use gives two files
+too, with `.scrambled` and `.unconfirmed`. Trying the keys takes time, so an archive has a limit of 1024
+texts, and of 65,536 keys that read the first 64 bytes of one as text. The texts after either limit are
+written as unproven. When `start.ax` isn't encrypted, nothing tells which of the two ways is right, and one
+file can follow a format in one and hold something else in the other, so none is decoded.
+
 An AX header of `0x0360` can come from HSP 3.6 or 3.7. Automatic mode shows both interpretations
 when the mnemonic tables disagree. For example, `0x1e` is `resume` in 3.6 and `varprop` in 3.7. Use
 `--hsp-version 3.51`, `3.6` or `3.7` to select a table explicitly. Automatic mode refuses other
@@ -464,9 +483,12 @@ A truncated token, an empty CS or a CS that doesn't start with an instruction en
 an error before printing a listing, because the token stream can't be framed. Within an instruction,
 the reader also checks parentheses, expressions and mandatory operand positions in standard
 commands. Optional positions can use the runtime's defaults. A problem there is marked on the
-instruction's row with `[problem: ...]`, the listing continues with the next instruction, and a
-warning gives the count. The official compilers accept a missing mandatory operand, which fails only
+instruction's row with `[problem: ...]` and the listing continues with the next instruction. After the
+listing, the count of these marks, of unknown opcodes and of invalid references goes to stderr and the
+status is 2. The official compilers accept a missing mandatory operand, which fails only
 if the runtime executes the instruction, so the reader doesn't decide whether the code is reachable.
+An opcode of a plug-in shows the name of the plug-in. Only its DLL tells what the opcode does, so a
+warning counts these and the status stays 0.
 A supplied expression that the runtime evaluates as a label is displayed as a dynamic target. A cut
 that leaves a legal instruction prefix can be indistinguishable if the AX section sizes are also
 rewritten. The operand rules follow the
