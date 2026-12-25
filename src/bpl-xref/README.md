@@ -1065,20 +1065,86 @@ A site is `jmp dword ptr [index*4 + disp32]` without a base register, with an
 index other than `esp`. Its bound must dominate it on a linear chain of at most
 `MAX_BOUND_CHAIN` kept instructions linked by fallthrough, the jump included.
 No instruction of the chain after the comparison may be the target of a kept
-branch, of a structure, or the entry. The accepted bounds are these:
+branch, of a structure, or the entry, nor of a direct jump or call that leaves
+for another function. Only what the flow itself holds is checked. An address
+that a `ret` takes from the stack, a jump or a call of another function into the
+middle of the chain, and another function that starts there are ways in that do
+not refuse the bound. The accepted bounds are these:
 
 - `cmp selector, imm` followed by `ja` (count `imm + 1`) or `jae` (count `imm`),
   with no flag write between them and the fallthrough leading to the jump;
-- `and selector, 2^k - 1`, count `2^k`.
+- `and selector, 2^k - 1`, count `2^k`, when any value may reach the mask.
 
 Between the comparison and the jump, the selector may only be copied with a
 32-bit `mov`, zero-extended with `movzx` from an 8-bit or 16-bit register, or
 replaced by one byte read from an index table (`movzx r32, byte [r + disp32]`, or
 `mov r8, [r32 + disp32]` into the low byte of the register that addresses it). A
 comparison of a narrow register is accepted only when the jump uses its zero
-extension. Adjustments before the comparison do not matter, because the
-unsigned comparison tests the adjusted value. Signed or reversed conditions,
-other masks and any other write to the selector make the site
+extension. The width of a narrow register is no bound. So a comparison of the
+32-bit register is accepted before the extension of its low part only when
+every value that it admits fits that part, never before the extension of `ah`
+and the like, and a comparison of a narrow register with its largest value,
+which excludes none, is refused. Adjustments before the comparison do not
+matter, because the unsigned comparison tests the adjusted value. Only the
+nearest bound is read, so a table may hold entries that a tighter comparison
+farther from the jump keeps out of reach, as in
+`cmp eax, 5; ja; cmp eax, 7; ja`. The two entries past the end are the bytes
+after the table. With relocations they are read only when they are relocated too,
+as the entries of another table that follows. The flow then takes the code that
+they reach for code of the function. It may give a wrong owner, and drop a true
+site inside the bytes that it decodes there. A `div`, `idiv` or `bound` between
+the comparison and the jump may trap on more values, and it is not read either.
+
+A mask caps the selector, but a test before it may leave some of its values
+out, and the table then has fewer than `2^k` entries. So the chain goes on
+above the `and`, within the same limit, up to the entry of the flow, where a
+register is taken to hold any value. On the way the value may be copied,
+extended, negated, inverted, shifted right by a constant, or added to a constant
+(`add`, `sub`, `inc`, `dec`, and `lea` of one register and a displacement), and
+no branch, call, `bound`, `div` or `idiv` may be crossed. The last three trap on
+some values, and what they test may be a copy of this one. The value must be
+wider than the mask, which otherwise is a zero extension, and not come from
+`esp`, whose low bits are not free. Other paths into the mask do not matter,
+because it admits every value that they bring. A test that a caller makes before
+a call or a jump to the entry is not seen. The other instructions that trap
+depending on a register, as a load of a segment register, `rdmsr` and `mov` to a
+control register, do not count as a test.
+
+These are the known forms that are refused even when the table does have every
+entry that the bound admits, because the chain does not tell them from the ones
+that have fewer. None of the 5,187 table jumps measured in 21 binaries and 17
+public Delphi packages loses a right table to them:
+
+- a mask of a value read from memory, as in
+  `mov eax, [m]; and eax, 7; jmp [eax*4 + table]`, or returned by a call. It
+  includes a parameter passed on the stack, as in
+  `mov eax, [ebp+8]; and eax, 7; jmp [eax*4 + table]`, which is how a compiler
+  may write `switch (x & 7)` in a `cdecl` or `stdcall` function. The program may
+  have tested the value in memory, before it was stored there, or
+  in a called function that does not return;
+- a mask below any branch or call, even one that has nothing to do with the
+  value, as in `test edx, edx; je; and eax, 7`;
+- a mask that only a `jmp` reaches;
+- a mask below a `bound`, `div` or `idiv`, even one that has nothing to do with
+  the value;
+- a mask whose chain to the entry of the flow has more than `MAX_BOUND_CHAIN`
+  instructions, the jump included, as after a long prologue without a branch;
+- a mask below any other write to the value, as in `add eax, ecx; and eax, 3`
+  and `xor eax, ecx; and eax, 7`;
+- a mask below a tighter test, when another way into the mask brings the values
+  that the test leaves out, since only the instructions that fall into the mask
+  are read;
+- a mask that keeps every bit that an extension or a right shift leaves, as in
+  `movzx eax, cl; shr eax, 5; and eax, 7`, since the width of the value is then
+  the bound;
+- a mask in bytes that no flow covers, which show no entry;
+- 256 entries that only the width of the register bounds, as in
+  `cmp cl, 255; ja; movzx eax, cl` and `cmp ecx, 1000; ja; movzx eax, cl`;
+- a chain that a direct jump or call of the flow enters where another function
+  starts.
+
+Signed or reversed conditions, other masks, a mask that some value may not
+reach and any other write to the selector make the site
 `JumpTableAmbiguousBound` when the chain holds evidence of a bound for the
 selector, which is a conditional branch, a `cmp` or `test` of the selector or
 an `and` of it with an immediate. Without such evidence, as when a call, an
@@ -1443,8 +1509,9 @@ address has every examined competitor of at least its strength excluded, and
 the window left no start out. `Reached` when the start holds the address with
 exact evidence but exclusivity is unknown, with the first `Gap` (a competitor
 not analyzed, an unsettled competitor, a competitor that is not exhaustive or
-knows of code there that it does not explore, the window, or a stronger start
-that holds the address with a weak flow). `Conflict` when two candidates of the winning strength hold
+knows of code there that it does not explore, the window, a stronger start
+that holds the address with a weak flow, or a jump table that may end before
+it). `Conflict` when two candidates of the winning strength hold
 the address, with how many of the two hold it with exact evidence, since a
 broken flow that reaches the address is no less a sign of another owner.
 `Probable` when only weak flows hold it, with the weakness, the candidates
@@ -1497,7 +1564,13 @@ or table, every other examined candidate of any strength either holding the
 site the same way with an exact flow or excluded as for owners, every one
 analyzed, no flow of any quality that starts an instruction
 there, holds the site in a recognized stub or knows of code there that it
-does not explore, and no start left out of the window. Every other site is
+does not explore, and no start left out of the window. The size of a jump
+table comes from the nearest bound of the selector, which may admit entries
+past its end, so only an entry that carries a relocation drops a site. The
+bytes of an index table and those of an address table in an image without
+relocations never do. The code that entries past the end reach is not told
+apart. It stays in the flow, with the owner that the flow gives, and its
+instructions can still drop a site read inside them. Every other site is
 kept as `Unverified` with its `SiteDoubt`. The doubt is a site probably
 inside, with the instruction or table that holds it (`within`) and the gap
 that kept the omission unproven, a conflict between a
@@ -1596,7 +1669,8 @@ answers depend on the set of addresses and the budget, not on their order.
   cannot see the entry of either flow.
 - Without a recovered flow, straight runs decoded from 1 to 0x40 bytes before the jump give the map only when the
   nearest run with a bound is not contradicted by another run that decodes the
-  same comparison, and its tables pass the checks of a recognized table. The
+  same comparison, and its tables pass the checks of a recognized table. A
+  mask gives no map there, since a run does not show the entry of a function. The
   map is labelled `evidence: unanchored`, and the arithmetic keeps the
   qualifier of the Python reference.
 - The arithmetic on the selector is read from the block of the comparison.

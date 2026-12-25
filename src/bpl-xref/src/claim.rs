@@ -68,7 +68,8 @@
 //! instruction at all. A flow that knows of code at the address that it does
 //! not explore does not exclude itself either. When
 //! exclusivity is not proven, the owner stays [`OwnerClaim::Reached`] with the
-//! first [`Gap`] that kept it unproven.
+//! first [`Gap`] that kept it unproven. So does the owner of an address in a
+//! jump table whose entry carries no relocation ([`Gap::TableEnd`], below).
 //!
 //! # Omission
 //!
@@ -80,8 +81,15 @@
 //! and not holding it), every one was analyzed, no flow of any quality starts
 //! an instruction
 //! there, holds the address in a recognized stub or knows of code there that
-//! it does not explore, and the window left no start out. Any doubt keeps
-//! the site, marked as unverified with its reason.
+//! it does not explore, and the window left no start out. The size of a jump
+//! table comes from the nearest bound of the selector, which may admit entries
+//! past its end. So its bytes drop a site only where each entry carries a
+//! relocation, which no instruction starts in. The index table never does, nor
+//! does the address table in an image without relocations ([`Gap::TableEnd`]).
+//! The code that entries past the end reach is not told apart from the rest of
+//! the flow, and with relocations they may be the entries of the table that
+//! follows.
+//! Any doubt keeps the site, marked as unverified with its reason.
 //!
 //! # Budget
 //!
@@ -266,8 +274,9 @@ pub enum Exclusion {
 /// Why exclusivity, or the exclusion of every other reading of a site, is
 /// not proven. Only the window, an unsettled competitor and a competitor
 /// that a quota stopped can be closed by examining more flows. Every other
-/// reason (`NotExhaustive`, `StrongerCovers`, `WeakCover`, `Unexplored`) is
-/// known evidence against the claim, which no exclusion can remove.
+/// reason (`NotExhaustive`, `StrongerCovers`, `WeakCover`, `Unexplored`,
+/// `TableEnd`) is known evidence against the claim, which no exclusion can
+/// remove.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Gap {
     /// A quota stopped the work for a competing candidate, so what it says
@@ -294,6 +303,9 @@ pub enum Gap {
     /// explore, after a call that does not return, at an unreached
     /// continuation or, for a site, in a recognized stub.
     Unexplored { other: Va },
+    /// The address lies in the index or address table at `table` of a jump,
+    /// and no relocation shows that the table reaches it.
+    TableEnd { table: Va },
 }
 
 impl Gap {
@@ -839,6 +851,9 @@ pub(crate) struct Evidence<'c> {
     pub refused: Option<Exhaustion>,
     /// The window left another start of the section out within the span.
     pub cut: bool,
+    /// The image has a relocation directory, so every entry of a recognized
+    /// address table carries a relocation.
+    pub relocated: bool,
     pub candidates: &'c [Candidate],
 }
 
@@ -1067,7 +1082,7 @@ impl Evidence<'_> {
                 Some(other) => Some(Gap::StrongerCovers {
                     other: other.start.va,
                 }),
-                None => self.gap(start, top),
+                None => self.gap(start, top).or_else(|| self.table_end(winner)),
             };
             return match gap {
                 Some(gap) => OwnerClaim::Reached {
@@ -1267,7 +1282,7 @@ impl Evidence<'_> {
             let Says::Covered(within) = first.says else {
                 unreachable!("an inside reading is a coverage")
             };
-            return match self.omission_gap(by) {
+            return match self.omission_gap(by).or_else(|| self.table_end(first)) {
                 Some(gap) => SiteClaim::Unverified(SiteDoubt::ProbablyInside { by, within, gap }),
                 None => dropped,
             };
@@ -1453,6 +1468,21 @@ impl Evidence<'_> {
             examined: self.examined(),
             stop: self.stop(),
         })
+    }
+
+    /// The doubt about the end of a jump table that holds the address for
+    /// `candidate`, `None` when something else holds it or a relocation marks
+    /// the entry.
+    fn table_end(&self, candidate: &Candidate) -> Option<Gap> {
+        match candidate.says {
+            Says::Covered(Coverage::Data { start, kind, .. })
+                if kind == DataKind::IndexTable
+                    || (kind == DataKind::AddressTable && !self.relocated) =>
+            {
+                Some(Gap::TableEnd { table: start })
+            }
+            _ => None,
+        }
     }
 
     /// The first doubt that keeps the site held inside by the exact flow of
