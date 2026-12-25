@@ -39,16 +39,6 @@ const SCRIPT_NAME_LESS: u8 = 40;
 const SCRIPT_NAME_SUM: u32 = 0x6cce_d385;
 const SCRIPT_NAME_REACH: usize = 512;
 
-/// The key in the options of the runtime, if they point to the archive at `pos`.
-pub fn key(source: &mut Source, pos: u64) -> Result<Option<u32>, String> {
-    if source.read(0, 2)? != b"MZ" {
-        return Ok(None);
-    }
-    let options =
-        read_options(source)?.filter(|options| opened_offset(options) == i64::try_from(pos).ok());
-    Ok(options.map(|options| key_of(&options)))
-}
-
 fn read_options(source: &mut Source) -> Result<Option<Vec<u8>>, String> {
     let at = find_options(source)?;
     at.map(|at| source.read(at, OPTIONS_SIZE)).transpose()
@@ -58,27 +48,33 @@ fn key_of(options: &[u8]) -> u32 {
     u32_at(options, 32)
 }
 
-/// Refuses the archive at `pos` unless the runtime starts it, and returns the key in its options.
-pub fn check(source: &mut Source, pos: u64) -> Result<u32, String> {
+/// The key in the options of the runtime, if they point to the archive at `pos`, and why the runtime
+/// may not start what that archive holds, or `None` when it does.
+pub fn check(source: &mut Source, pos: u64) -> Result<(Option<u32>, Option<String>), String> {
+    if source.read(0, 2)? != b"MZ" {
+        return Ok((None, None));
+    }
     let Some(options) = read_options(source)? else {
-        return Err(format!(
+        let doubt = format!(
             "the runtime was compressed or changed, or isn't an official one, so the archive at \
-             {pos:#x} may not be what it starts. Look at it with --archive=OFFSET"
-        ));
+             {pos:#x} may not be what it starts"
+        );
+        return Ok((None, Some(doubt)));
     };
     if opened_offset(&options) != i64::try_from(pos).ok() {
-        return Err(format!(
+        let doubt = format!(
             "the options of the runtime don't point to the archive at {pos:#x}, so it may start \
              another file, such as a start.ax or a data.dpm beside it"
-        ));
+        );
+        return Ok((None, Some(doubt)));
     }
-    if !adds_up(source, pos, &options)? {
-        return Err(format!(
+    let doubt = (!adds_up(source, pos, &options)?).then(|| {
+        format!(
             "the archive at {pos:#x} doesn't add up to the checksum in the options of the runtime, \
-             so the program stops before its script. Look at it with --archive=OFFSET"
-        ));
-    }
-    Ok(key_of(&options))
+             so the program stops before its script"
+        )
+    });
+    Ok((Some(key_of(&options)), doubt))
 }
 
 /// Whether the runtime takes the archive, which it does if every byte from there to the end of the
@@ -366,6 +362,7 @@ mod tests {
     /// name of the script.
     fn runtime(named: &[u32]) -> Vec<u8> {
         let mut data = vec![0; ARCHIVE];
+        put(&mut data, 0, b"MZ");
         put(&mut data, 60, &(PE as u32).to_le_bytes());
         put(&mut data, PE, b"PE\0\0");
         put(&mut data, PE + 6, &[2]);
@@ -412,7 +409,8 @@ mod tests {
     ];
 
     fn starts(data: Vec<u8>) -> bool {
-        check(&mut Source::from_bytes(data), ARCHIVE as u64).is_ok()
+        let (_, doubt) = check(&mut Source::from_bytes(data), ARCHIVE as u64).unwrap();
+        doubt.is_none()
     }
 
     /// Whether the runtime still starts its archive with these bytes in place of its own.

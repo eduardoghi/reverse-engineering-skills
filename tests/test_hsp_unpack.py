@@ -163,7 +163,8 @@ class ToolCase(unittest.TestCase):
     def run_tool(self, *args):
         env = dict(os.environ, PYTHONIOENCODING="utf-8")
         result = subprocess.run([sys.executable, TOOL, *args], capture_output=True, env=env, timeout=60)
-        return result.returncode, result.stdout.decode("utf-8"), result.stderr.decode("utf-8")
+        # On Windows the version in Python ends its lines with CRLF.
+        return result.returncode, result.stdout.decode("utf-8"), result.stderr.decode("utf-8").replace(os.linesep, "\n")
 
 
 class OfficialBuilds(ToolCase):
@@ -614,6 +615,19 @@ class Commands(ToolCase):
         self.assertEqual(code, 0, err)
         self.assertNotIn("\x1b", out)
         self.assertIn("\\u001b[31m", out)
+        # A line break in a name would look like one more file in the list.
+        code, out, err = self.run_tool("list", self.write(program([("a\r\n9\tb", b"x"), ("start.ax", plain)])))
+        self.assertEqual((code, out.splitlines()[0]), (0, "1\ta\\u000d\\u000a9\\u0009b"), err)
+        # Or like one more line of what extract tells about each file, or of a refusal.
+        path = self.write(program([("a\r\nb", b"x"), ("c\r\nd.ax", b"text"), ("start.ax", plain)]))
+        code, out, err = self.run_tool("extract", path, os.path.join(self.folder.name, "out"))
+        self.assertEqual((code, out.splitlines()[1:]), (2, [
+            "c\\u000d\\u000ad.ax doesn't decode to an HSP3 script and was written as stored, as c__d.ax.scrambled",
+            "a\\u000d\\u000ab was written as a__b",
+        ]), err)
+        code, _, err = self.run_tool("list", self.write(archive([("a\r\nb", b"text")])[:-1]))
+        self.assertEqual((code, len(err.splitlines())), (2, 1), err)
+        self.assertIn("b runs past the end of the file", err)
 
 
 class RuntimeOptions(ToolCase):
@@ -685,6 +699,7 @@ class RuntimeOptions(ToolCase):
                 code, out, err = self.run_tool("script", self.write(whole), "--archive=0x10024")
                 self.assertEqual(code, 0, err)
                 self.assertIn("never runs", out)
+                self.assertIn("doesn't give the runtime a script of the size", err)
         self.assert_refused(pack(runtime_image(), archive([("start.ax", plain + b"\0")])), "this can't tell what the program runs")
 
     def test_archive_that_does_not_add_up_is_refused(self):
@@ -699,6 +714,22 @@ class RuntimeOptions(ToolCase):
             self.assert_refused(data, f"the archive at {size:#x} doesn't add up to the checksum")
         code, _, err = self.run_tool("list", self.write(whole + b"\1"), f"--archive={size}")
         self.assertEqual(code, 0, err)
+        self.assertIn(f"the archive at {size:#x} doesn't add up to the checksum in the options of the runtime", err)
+        self.assertNotIn("--archive", err)
+
+    def test_chosen_archive_that_the_program_opens_has_no_warning(self):
+        size = len(runtime_image())
+        path = self.write(pack(runtime_image(), self.archive))
+        for command in ("list", "script"):
+            code, _, err = self.run_tool(command, path, f"--archive={size}")
+            self.assertEqual((code, err), (0, ""))
+        for image, doubt in ((runtime_image(options=packed_options(0x20000)), "the options of the runtime don't point to"),
+                             (runtime_image(name=b"OTHER.AX"), "the runtime was compressed or changed")):
+            for command in ("list", "script"):
+                with self.subTest(command=command, doubt=doubt):
+                    code, _, err = self.run_tool(command, self.write(image + self.archive), f"--archive={size}")
+                    self.assertEqual((code, err.count("\n")), (0, 1))
+                    self.assertIn(doubt, err)
 
     def test_fewer_fields_are_read_by_the_console_runtime(self):
         image = runtime_image(fields=(0, 9, 29, 32))
@@ -839,6 +870,67 @@ class Extraction(ToolCase):
         self.assertEqual((target / "old.ax.scrambled").read_bytes(), broken)
         self.assertIn("old.ax doesn't decode to an HSP3 script and was written as stored, as old.ax.scrambled", out)
 
+    def test_ax_that_the_program_may_not_read_is_unconfirmed(self):
+        plain, start = script(), ("start.ax", script())
+        hidden = scramble(plain, 13, 186, -1)
+        image, whole = runtime_image(), bytearray(archive([("a.ax", plain), start]))
+        whole[36] = 1
+        for name, data, is_told in (
+            ("scrambled without the mark", program([("a.ax", hidden), start]), True),
+            ("marked with a key of no runtime", program([("a.ax", hidden), start], encrypted=["a.ax"]), True),
+            ("plain with the mark", pack(image, bytes(whole)), True),
+            ("no runtime to tell the key", archive([("a.ax", plain), start], ["a.ax"]), True),
+            ("marked", program([("a.ax", plain), start], encrypted=["a.ax"]), False),
+            ("plain", program([("a.ax", plain), start]), False),
+            # What starts can only be a script.
+            ("start.ax", archive([start], ["start.ax"]), False),
+        ):
+            with self.subTest(name=name), tempfile.TemporaryDirectory(dir=self.folder.name) as target:
+                code, out, err = self.run_tool("extract", self.write(data), target)
+                written = {name: (Path(target) / name).read_bytes() for name in os.listdir(target)}
+                self.assertEqual(written.pop("start.ax"), plain)
+                self.assertEqual((code, err.count("\n")), (2, 1) if is_told else (0, 0))
+                if is_told:
+                    self.assertEqual(written, {"a.ax.scrambled": data[-2 * len(plain):-len(plain)], "a.ax.unconfirmed": plain})
+                    self.assertIn("a.ax decodes to a script that the program may not read and was written as stored, as "
+                                  "a.ax.scrambled. a.ax.unconfirmed has what decoding it gives, which isn't confirmed\n",
+                                  out.replace(os.linesep, "\n"))
+                    self.assertIn("incomplete, with 1 of 2 files written as stored\n", err)
+                else:
+                    self.assertTrue(all(blob == plain for blob in written.values()))
+
+    def test_names_of_an_unconfirmed_ax_are_unique(self):
+        hidden = scramble(script(), 13, 186, -1)
+        files = [("a.ax.unconfirmed", b"plain"), ("a.ax", hidden), ("A.ax", hidden), ("../b.ax", hidden),
+                 ("start.ax", script())]
+        with tempfile.TemporaryDirectory(dir=self.folder.name) as target:
+            code, out, err = self.run_tool("extract", self.write(program(files)), target)
+            self.assertEqual(sorted(os.listdir(target)), ["A.ax.scrambled~2", "A.ax.unconfirmed~3", "_b.ax.scrambled",
+                                                          "_b.ax.unconfirmed", "a.ax.scrambled", "a.ax.unconfirmed",
+                                                          "a.ax.unconfirmed~2", "start.ax"])
+            self.assertEqual((Path(target) / "a.ax.unconfirmed").read_bytes(), b"plain")
+        self.assertIn("as A.ax.scrambled~2. A.ax.unconfirmed~3 has", out)
+        self.assertEqual(code, 2)
+        self.assertIn("incomplete, with 3 of 5 files written as stored\n", err)
+
+    def test_scrambled_start_without_mark_or_runtime_is_told(self):
+        plain = script()
+        hidden = scramble(plain, 13, 186, -1)
+        for name, stored, encrypted, is_told in (("scrambled", hidden, (), True), ("plain", plain, (), False),
+                                                 ("marked", plain, ["start.ax"], False)):
+            path = self.write(archive([("start.ax", stored)], encrypted))
+            for command in ("list", "script", "extract"):
+                with self.subTest(name=name, command=command), tempfile.TemporaryDirectory(dir=self.folder.name) as target:
+                    code, _, err = self.run_tool(command, path, *([target] if command == "extract" else []))
+                    self.assertEqual((code, err.count("\n")), (0, int(is_told)), err)
+                    self.assertEqual("an official runtime would read start.ax in the archive at 0x0 as stored and wouldn't start it\n"
+                                     in err, is_told)
+                    if command == "extract":
+                        self.assertEqual((Path(target) / "start.ax").read_bytes(), plain)
+        # One that doesn't decode isn't a script of this HSP, and another runtime can start it.
+        path = self.write(archive([("start.ax", b"HSP2" + plain[4:])]))
+        self.assertEqual(self.run_tool("list", path, "--archive=0")[::2], (0, ""))
+
     def test_japanese_names_are_read_as_the_packer_writes_them(self):
         path = self.write(program([("日本語.txt", b"text")]))
         code, out, err = self.run_tool("list", path)
@@ -892,15 +984,80 @@ class Extraction(ToolCase):
         self.assertEqual(bool(warning), bool(err), err)
         with tempfile.TemporaryDirectory(dir=self.folder.name) as target:
             code, _, extract_err = self.run_tool("extract", path, target, *options)
-            self.assertEqual((code, extract_err), (0, err))
+            self.assertEqual(code, 0)
+            self.assertTrue(extract_err.startswith(err), extract_err)
+            self.assertEqual("got another name" in extract_err, any("\\" in name for name in expected))
             self.assertEqual(sorted(os.listdir(target)), sorted(name.replace("\\", "_") for name in expected))
+
+    def test_file_with_another_name_is_reported(self):
+        renamed = "got another name, since the one in the archive is repeated or isn't safe to write"
+        for files, count, lines in (
+            ([("a.txt", b"1"), ("a.txt", b"2"), ("con", b"3")], "2 files", ["a.txt was written as a.txt~2", "con was written as _con"]),
+            ([("x?", b"1")], "1 file", ["x? was written as x_"]),
+            ([("a.txt", b"1"), ("b.txt", b"2")], "", []),
+        ):
+            with self.subTest(files=files):
+                path = self.write(program(files))
+                with tempfile.TemporaryDirectory(dir=self.folder.name) as target:
+                    code, out, err = self.run_tool("extract", path, target)
+                self.assertEqual(code, 0, err)
+                self.assertEqual(out.splitlines()[1:], lines)
+                self.assertEqual(err.count("\n"), bool(count))
+                self.assertIn(f"{count} {renamed}" if count else "", err)
+
+    def test_other_archives_without_a_script_make_the_result_incomplete(self):
+        first, second, third = (archive([(name, b"text")]) for name in ("a.txt", "b.txt", "c.txt"))
+        inside = archive([("in.dpm", second)])
+        for data, offsets in ((first + second, [len(first)]), (first + second + third, [len(first), len(first + second)]),
+                              (inside, []), (inside + third, [len(inside)]), (runtime_image() + first + second, None)):
+            with self.subTest(offsets=offsets):
+                path = self.write(data)
+                start = len(runtime_image()) if offsets is None else 0
+                offsets = [start + len(first)] if offsets is None else offsets
+                count = f"there {'is 1 more archive' if len(offsets) == 1 else f'are {len(offsets)} more archives'} in the file"
+                where = ", ".join(map(hex, offsets))
+                with tempfile.TemporaryDirectory(dir=self.folder.name) as target:
+                    for args, result in ((("list", path), "list"), (("extract", path, target), "extraction")):
+                        code, out, err = self.run_tool(*args)
+                        self.assertIn("in.dpm" if data.startswith(inside) else "a.txt", out + str(os.listdir(target)))
+                        if offsets:
+                            self.assertEqual(code, 2)
+                            self.assertIn(f"the {result} is incomplete, since {count}. Look at each of them with "
+                                          f"--archive=OFFSET, at {where}\n", err)
+                            self.assertEqual(err.count("\n"), 1)
+                        else:
+                            self.assertEqual((code, err), (0, ""))
+        code, out, _ = self.run_tool("list", self.write(first + second), f"--archive={len(first)}")
+        self.assertEqual((code, out.splitlines()), (0, ["4\tb.txt"]))
+
+    def test_both_reasons_for_an_incomplete_extraction_are_told(self):
+        data = archive([("a.ax", b"text")]) + archive([("b.txt", b"text")])
+        code, _, err = self.run_tool("extract", self.write(data), os.path.join(self.folder.name, "out"))
+        self.assertEqual(code, 2)
+        self.assertIn("incomplete, with 1 of 1 files written as stored, and since there is 1 more archive in the file", err)
+
+    def test_bytes_that_no_file_has_are_reported(self):
+        files = [("a.txt", b"text"), ("start.ax", script())]
+        whole = archive(files)
+        for data, count, first in ((whole, 0, 0), (archive(files, gap=1), "1 byte", 80), (archive(files, gap=9) + b"end", "12 bytes", 80),
+                                   (whole + b"more", "4 bytes", len(whole))):
+            with self.subTest(count=count):
+                image = runtime_image()
+                path = self.write(pack(image, data))
+                code, _, err = self.run_tool("list", path)
+                self.assertEqual(code, 0)
+                verb = "is" if count == "1 byte" else "are"
+                self.assertEqual(err.replace("hsp-unpack: warning, ", "hsp-unpack warning. "),
+                                 count and f"hsp-unpack warning. {count} after the table of the archive, from "
+                                 f"{len(image) + first:#x} on, {verb} in none of its files\n" or "")
 
     def test_names_that_read_the_same_are_all_kept(self):
         # CP932 has the not sign in three places.
         path = self.write(archive([(b"\x81\xca.x", b"one"), (b"\xfa\x54.x", b"two"), (b"\xee\xf9.x", b"three")]))
         target = Path(self.folder.name) / "out"
         code, _, err = self.run_tool("extract", path, target, "--name-encoding", "cp932")
-        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(code, 0)
+        self.assertIn("2 files got another name", err)
         self.assertEqual({path.name: path.read_bytes() for path in target.iterdir()},
                          {"￢.x": b"one", "￢.x~2": b"two", "￢.x~3": b"three"})
 

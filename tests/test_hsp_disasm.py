@@ -14,8 +14,9 @@ DISASM = FIXTURES / "disasm"
 REVIEW = FIXTURES / "disasm-review"
 
 
-def with_code(ax, *words):
-    """Replace CS with the given words and leave the other sections at their original offsets."""
+def with_code(ax, *words, label=None):
+    """Replace CS with the given words and leave the other sections at their original offsets. label is the word of CS
+    that the first label leads to."""
     data = bytearray(ax)
     offset, size = struct.unpack_from("<II", data, 16)
     code = struct.pack(f"<{len(words)}H", *words)
@@ -23,14 +24,20 @@ def with_code(ax, *words):
         raise ValueError("replacement CS exceeds the fixture allocation")
     data[offset:offset + len(code)] = code
     struct.pack_into("<I", data, 20, len(code))
+    if label is not None:
+        labels, = struct.unpack_from("<I", data, 32)
+        struct.pack_into("<I", data, labels, label)
     return data
 
 
 class DisasmTests(ToolCase):
-    def disasm(self, *args):
+    def disasm(self, *args, marks=""):
         status, out, err = self.run_tool("disasm", *args)
-        self.assertEqual(status, 0, err)
-        self.assertEqual(err, "")
+        if marks:
+            self.assertEqual(status, 2)
+            self.assertTrue(err.endswith(f"the listing is incomplete, with {marks}, marked in it\n"), err)
+        else:
+            self.assertEqual((status, err), (0, ""))
         return out.splitlines()
 
     def test_fixture_hashes(self):
@@ -141,7 +148,7 @@ class DisasmTests(ToolCase):
 
     def test_unknown_records_preserve_alignment(self):
         data = with_code(script(), 0x2ffe, 0x1234, 0x200b, 0x55, 0, 0x200f, 0x10)
-        rows = self.disasm(self.write(data))[2:]
+        rows = self.disasm(self.write(data), marks="2 unknown opcodes")[2:]
         self.assertIn("TYPE_ffe", rows[0])
         self.assertTrue(rows[0].endswith("unknown opcode 0x1234"))
         self.assertTrue(rows[1].endswith("unknown opcode 0x55 skip 0 words -> CS+0x0000000a"))
@@ -151,12 +158,27 @@ class DisasmTests(ToolCase):
     def test_invalid_references_and_non_token_targets_are_explicit(self):
         data = with_code(script(extra=bytes(32)), 0x200b, 0, 1, 0x1004, 1,
                          0x2009, 0x0f, 0x0002, 0xffff, 0x2009, 0x0f, 0x0003, 0xffff,
-                         0x200f, 0, 0x0007, 0)
-        rows = self.disasm(self.write(data))[2:]
+                         0x200f, 0, 0x0007, 0, 0x2001, 0x7000, 0x0000, 0x77)
+        marks = "1 instruction with operand problems, 1 unknown opcode and 5 invalid references"
+        rows = self.disasm(self.write(data), marks=marks)[2:]
         self.assertTrue(rows[0].endswith("invalid CS target 0x8"))
         self.assertTrue(rows[3].endswith("DS+0xffff (invalid string reference)"))
         self.assertTrue(rows[5].endswith("DS+0xffff (invalid double reference)"))
         self.assertTrue(rows[7].endswith("OT[0] (invalid label index)"))
+        self.assertIn("var[28672] (invalid variable index) [problem: ", rows[8])
+        self.assertTrue(rows[9].endswith("unknown mark 0x77"))
+
+    def test_opcodes_of_plugins_name_the_plugin(self):
+        # The runtime loads the second one only on demand, so it has no opcodes, and nothing registers a third type.
+        ax = script(strings=["text " * 9], plugins=[(0, "first.dll", "init"), (-1, "second.dll", "init")])
+        code, out, err = self.run_tool("disasm", self.write(with_code(ax, 0x2012, 5, 0x0012, 6)))
+        self.assertEqual(code, 0, err)
+        self.assertEqual([row.split(maxsplit=5)[-1] for row in out.splitlines()[2:]],
+                         ["plug-in 'first.dll' opcode 0x5", "plug-in 'first.dll' opcode 0x6"])
+        self.assertIn("2 opcodes of plug-ins in the listing. Only the DLL of each plug-in tells", err)
+        self.assertEqual(err.count("\n"), 1)
+        rows = self.disasm(self.write(with_code(ax, 0x2013, 5, 0x2014, 6)), marks="2 unknown opcodes")
+        self.assertTrue(rows[2].endswith("unknown opcode 0x5"))
 
     def test_truncated_tokens_fail_without_printing_a_partial_listing(self):
         for words, message in (
@@ -263,8 +285,8 @@ class ReviewRegressions(ToolCase):
     def assert_marked(self, data, message, *args):
         """Check that the first instruction carries the problem and the listing goes on."""
         code, out, err = self.run_tool("disasm", self.write(data), *args)
-        self.assertEqual(code, 0, err)
-        self.assertIn("operand problems, marked with [problem: ...] in the listing", err)
+        self.assertEqual(code, 2, err)
+        self.assertRegex(err, r"the listing is incomplete, with (1 instruction|\d+ instructions) with operand problems.*, marked in it\n$")
         rows = out.splitlines()[2:]
         self.assertRegex(rows[0], r"\[problem: [^]]*(" + message + r")")
         return rows
@@ -291,7 +313,6 @@ class ReviewRegressions(ToolCase):
         ax = (DISASM / "3.7-flow.ax").read_bytes()
         for words in (
             (0x200f, 0, 0x0000, ord("?"), *end),
-            (0x200f, 1, 0x4007, 0, *end),
             (0x200f, 0, 0x1004, 7, *end),
             (0x200f, 0x17, *end),
             (0x200f, 0x20, *end),
@@ -310,13 +331,38 @@ class ReviewRegressions(ToolCase):
                     self.assertTrue(rows[-1].endswith("end"))
                     self.assertNotIn("[problem:", rows[-1])
 
+    def test_label_after_a_comma_is_a_target(self):
+        # Published programs have `goto , *label`, which jumps as without the comma.
+        ax = (DISASM / "3.7-flow.ax").read_bytes()
+        for words in ((0x200f, 0, 0x4007, 0), (0x200f, 1, 0x4007, 0), (0x2008, 1, 0x4007, 0),
+                      # Nothing reads what follows the label of a goto.
+                      (0x200f, 0, 0x0007, 0, 0x4004, 1), (0x2008, 0, 0x000f, 1, 0x4007, 0), (0x2008, 3, 0x200f, 0, 0x0007, 0)):
+            with self.subTest(words=words):
+                code, out, err = self.run_tool("disasm", self.write(with_code(ax, *words, 0x200f, 0x10, label=0)),
+                                               "--hsp-version", "3.7")
+                self.assertEqual((code, err), (0, ""))
+                self.assertNotIn("[problem:", out)
+        self.assert_marked(with_code(ax, 0x200f, 1, 0x0007, 0, 0x4004, 1), "incomplete CS expression", "--hsp-version", "3.7")
+        # Only the events and the jumps read a label like that, and only an event reads the next instruction.
+        self.assert_marked(with_code(ax, 0x200f, 0x17, 0x200f, 0, 0x0007, 0), "missing operands", "--hsp-version", "3.7")
+        self.assert_marked(with_code(ax, 0x2008, 3, 0x200f, 0x10), "missing operands", "--hsp-version", "3.7")
+        self.assert_marked(with_code(ax, 0x2008, 3, 0x0000, ord("?"), 0x200f, 0, 0x0007, 0), "missing operand", "--hsp-version", "3.7")
+        self.assert_marked(with_code(ax, 0x200f, 0x17, 0x4007, 0), "missing operands", "--hsp-version", "3.7")
+
+    def test_conditional_among_the_operands_has_no_displacement(self):
+        # `else if (stat = 65)`, as the compiler writes it without a colon after the else.
+        ax = (DISASM / "3.7-flow.ax").read_bytes()
+        code = (0x200b, 1, 10, 0x000b, 0, 0x0000, 40, 0x000e, 3, 0x0004, 65, 0x0000, 8, 0x0000, 41, 0x200f, 0x10)
+        rows = self.assert_marked(with_code(ax, *code), "conditional used as an operand at CS byte offset 0x6")
+        self.assertEqual([row.split(maxsplit=5)[-1] for row in rows[1:]], ["if", "(", "stat", "65", "eq", ")", "end"])
+
     def test_runtime_defaults_and_dynamic_arguments(self):
         ax = (DISASM / "3.7-flow.ax").read_bytes()
         data = with_code(ax, 0x200f, 0, 1, 0,                          # goto labelvar
                          0x200f, 0x17, 1, 0,                          # run pathvar
                          0x200f, 0x18, 1, 0, 0x4000, ord("?"),         # exgoto value,,,
                          0x4000, ord("?"), 0x4007, 0,                  # label
-                         0x200f, 0x10)
+                         0x200f, 0x10, label=0)
         code, out, err = self.run_tool("disasm", self.write(data))
         self.assertEqual(code, 0, err)
         rows = out.splitlines()
@@ -333,8 +379,18 @@ class ReviewRegressions(ToolCase):
         self.assertIn("[String literals]\ntext", out.replace("\r\n", "\n"))
         self.assertIn("[Text candidates from DS]\nuntyped data", out.replace("\r\n", "\n"))
         code, out, err = self.run_tool("disasm", path)
-        self.assertEqual(code, 0, err)
+        self.assertEqual(code, 2, err)
         self.assertRegex(out, r"run \[problem: [^]]*missing operands \(argument 1\)\]")
+
+    def test_script_reports_the_references_that_lead_to_no_string(self):
+        ax = script(strings=["text", "untyped data"])
+        for words, lost in (((0x2008, 0x23, 0x0002, 1, 0x4002, 0xffff), "1 reference"),
+                            ((0x2008, 0x23, 0x0002, 0xffff, 0x4002, 0xfffe, 0x4002, 0xffff), "2 references")):
+            with self.subTest(lost=lost):
+                code, out, err = self.run_tool("script", self.write(with_code(ax, *words)))
+                self.assertEqual(code, 2)
+                self.assertIn(f"the report is incomplete, with {lost} of the bytecode that no string of DS has", err)
+                self.assertIn("untyped data", out)
 
     def test_script_rejects_truncated_token_before_overwriting_dump(self):
         path = self.write(with_code(script(), 0xa004, 1))
@@ -348,16 +404,16 @@ class ReviewRegressions(ToolCase):
 
     def test_label_target_inside_a_token_group_is_invalid(self):
         ax = (DISASM / "3.7-flow.ax").read_bytes()
-        data = with_code(ax, 0x200f, 0, 0x0007, 0, 0x2009, 0x0f, 0x0004, 7, 0x200f, 0x10)
-        ot, = struct.unpack_from("<I", data, 32)
-        struct.pack_into("<I", data, ot, 6)
+        data = with_code(ax, 0x200f, 0, 0x0007, 0, 0x2009, 0x0f, 0x0004, 7, 0x200f, 0x10, label=6)
         code, out, err = self.run_tool("disasm", self.write(data))
-        self.assertEqual(code, 0, err)
+        self.assertEqual(code, 2)
         self.assertIn("OT[0] -> invalid CS target 0xc", out)
+        self.assertIn("with 1 invalid reference, marked in it", err)
 
     def test_hgimg4_opcode_and_operand_remain_in_the_listing(self):
         code, out, err = self.run_tool("disasm", REVIEW / "hgimg4.ax")
-        self.assertEqual(code, 0, err)
+        self.assertEqual(code, 2)
+        self.assertIn("the listing is incomplete, with 1 unknown opcode, marked in it", err)
         rows = [line.split(maxsplit=5) for line in out.splitlines()[2:]]
         self.assertEqual(rows[0], ["00000000", "2009", "0060", "EXTCMD", "statement", "unknown opcode 0x60"])
         self.assertEqual(rows[1], ["00000004", "1004", "0001", "INUM", "single", "1"])
@@ -388,8 +444,8 @@ class OperandRegressions(ToolCase):
         for name, (command, argument) in MISSING_OPERANDS.items():
             with self.subTest(name=name):
                 code, out, err = self.run_tool("disasm", OPERANDS / f"{name}.ax", "--hsp-version", "3.6")
-                self.assertEqual(code, 0, err)
-                self.assertIn("1 instruction has operand problems", err)
+                self.assertEqual(code, 2)
+                self.assertIn("the listing is incomplete, with 1 instruction with operand problems, marked in it", err)
                 rows = out.splitlines()[2:]
                 marked = [row for row in rows if "[problem:" in row]
                 self.assertEqual(len(marked), 1)
