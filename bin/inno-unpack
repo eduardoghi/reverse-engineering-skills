@@ -17,16 +17,27 @@ for each entry its conditions, the script code that runs before and after it, th
 versions of Windows it is limited to and whether a file is only for the script
 (dontcopy). `actions` prints what the installer does besides copying files, which
 means the commands it runs, registry and INI changes, deletions, shortcuts, DLLs
-it registers and files it fetches. `code`
+it registers and files it fetches. It leaves out what Setup does to a file as it
+installs it, such as permissions, fonts and type libraries, and what the uninstaller
+removes by itself. `code`
 lists the names and strings found in the compiled [Code] script. It scans the
 bytecode instead of decompiling it, so it says what the script can call, not
-when. `disasm` disassembles that script, with the full list of external functions
-it can reach. It exits with status 2 if a selected routine cannot be decoded in full.
+when. It leaves out text that is short, isn't ASCII or has no lower-case letter, which
+`disasm` shows. `disasm` disassembles that script, with the full list of external
+functions it can reach.
 `engine` writes the setup engine stored in the installer, the program
 that actually runs, with the call filter undone so its CALL targets are real.
 `extract` writes the embedded files under DIR and checks each one against the hash
 stored in the installer. It keeps the ones that match and, with a warning and status 1,
 the ones that Setup installs without checking (dontverifychecksum).
+
+The exit status is 0 when the output has all that the command shows, and 1 when `extract`
+skipped a file, found a wrong hash or couldn't check one, or when nothing matches --only.
+It is 2 when the installer is refused, when some of the data or of the script can't be
+read, when a file can't be written and when [Code] isn't a compiled script. What can be
+read comes out before that.
+A line in stderr with status 0 says what a complete result doesn't have, such as the
+files that Setup takes from outside the installer or what was added after its end.
 
 --password decrypts formats 6.4 and newer. Older ones use ARC4 and need innoextract,
 as does anything older than 6.0 except 5.5.7 (u), the Unicode build that release
@@ -47,6 +58,7 @@ by replacement. Metadata and engine blocks share a 256 MiB decoded size limit.
 """
 import argparse
 import bz2
+import errno
 import fnmatch
 import hashlib
 import lzma
@@ -168,6 +180,14 @@ class InnoError(Exception):
     pass
 
 
+class ChunkError(InnoError):
+    """The data of a chunk can't be read. The other chunks still can."""
+
+
+def warn(message):
+    print(f"inno-unpack: {message}", file=sys.stderr)
+
+
 class FileView:
     """The installer read by position. A mapping would kill the process if the file shrank meanwhile."""
 
@@ -214,7 +234,7 @@ class Reader:
         raw = self.take(self.u32())
         if len(raw) % 2:
             raise InnoError(f"odd UTF-16 length before {self.pos}, the layout doesn't fit this file")
-        return raw.decode("utf-16-le", "replace")
+        return raw.decode("utf-16-le", "surrogatepass")  # escape shows an unpaired surrogate as its number
 
     def blob(self):
         return self.take(self.u32())
@@ -420,18 +440,18 @@ def read_block(view, pos, checksum=zlib.crc32, decrypt=None, wide=True):
     return bytes(data), end
 
 
-Table = namedtuple("Table", "offset0 offset1 engine_offset engine_size engine_check checksum")
+Table = namedtuple("Table", "total_size offset0 offset1 engine_offset engine_size engine_check checksum")
 
 
 def parse_table(raw):
     """Read a table of either version, or return None for one of another size or version."""
     version = struct.unpack_from("<I", raw, 12)[0]
     if version == 1 and len(raw) >= 44:
-        engine_offset, engine_size, engine_check, offset0, offset1 = struct.unpack_from("<IIIII", raw, 20)
-        return Table(offset0, offset1, engine_offset, engine_size, engine_check, None), 44
+        total, engine_offset, engine_size, engine_check, offset0, offset1 = struct.unpack_from("<IIIIII", raw, 16)
+        return Table(total, offset0, offset1, engine_offset, engine_size, engine_check, None), 44
     if version == 2 and len(raw) >= 64:
-        engine_offset, engine_size, engine_check, offset0, offset1 = struct.unpack_from("<QIIQQ", raw, 24)
-        return Table(offset0, offset1, engine_offset, engine_size, engine_check, None), 64
+        total, engine_offset, engine_size, engine_check, offset0, offset1 = struct.unpack_from("<QQIIQQ", raw, 16)
+        return Table(total, offset0, offset1, engine_offset, engine_size, engine_check, None), 64
     return None
 
 
@@ -559,6 +579,33 @@ def find_table(view):
     raise InnoError("the checksum of the offset table in resource 11111 is wrong" if candidates and place else NO_TABLE)
 
 
+def signatures(view):
+    """Where each digital signature of a PE file starts and ends, without what was added to the certificate table."""
+    pe = int.from_bytes(view[0x3C:0x40], "little")
+    raw = bytes(view[pe + 24:pe + 184])
+    if view[:2] != b"MZ" or view[pe:pe + 4] != b"PE\0\0" or len(raw) < 160:
+        return
+    wide = 16 if raw[:2] == b"\x0b\x02" else 0
+    if struct.unpack_from("<I", raw, 92 + wide)[0] < 5:
+        return
+    pos, size = struct.unpack_from("<II", raw, 128 + wide)
+    end = min(pos + size, len(view))
+    for _ in range(16):  # more than a program has
+        if not pos or end - pos < 16:
+            return
+        # The size and the type of the entry, and then the size of the signature itself, in DER.
+        entry, _, kind, tag, form = struct.unpack("<IHHBB", view[pos:pos + 10])
+        digits = form - 0x80
+        if kind != 2 or tag != 0x30 or not 2 <= digits <= 4:
+            return
+        signed = 10 + digits + int.from_bytes(view[pos + 10:pos + 10 + digits], "big")
+        if signed > min(entry, end - pos):
+            return
+        padding = -signed % 8
+        yield pos, pos + signed + (0 if any(view[pos + signed:pos + signed + padding]) else padding)
+        pos += entry + -entry % 8
+
+
 class Installer:
     def __init__(self, view, password=None):
         self.view = view
@@ -566,6 +613,9 @@ class Installer:
         if not from_resource:
             print("inno-unpack: this file has no PE headers, so Windows can't run it. "
                   f"The offset table at {self.table_pos:#x} was found by searching", file=sys.stderr)
+        if self.table.total_size > len(view):
+            warn(f"the file was cut short, it has {len(view)} of {self.table.total_size} bytes. "
+                 "Setup refuses it, and files may be missing from its data")
         self.offset0, self.offset1 = self.table.offset0, self.table.offset1
         self.checksum = self.table.checksum
         self.modified = self.checksum is xxh32
@@ -778,6 +828,25 @@ class Installer:
             self.encryption = "files"
         return locations
 
+    def after_end(self):
+        """How many bytes come after everything the installer uses, without its signature, and where they start. It finds
+        what was only appended. All the sizes are claims of the file, so one that was edited can cover the bytes."""
+        end = self.table.total_size
+        try:
+            size, stored, _ = block_header(self.view, self.table.engine_offset, self.checksum, self.wide)
+            # The engine comes last. The size in the table is easier to change than the one of the engine.
+            end = self.table.engine_offset + size + stored
+        except InnoError:
+            pass
+        count, first = 0, None
+        for start, stop in [*signatures(self.view), (len(self.view),) * 2]:
+            # A signature starts at a multiple of 8, and so does what follows it.
+            if start - end >= 8 or any(self.view[end:start]):
+                count += start - end
+                first = end if first is None else first
+            end = max(end, stop)
+        return count, first
+
     def file_location(self, entry):
         return struct.unpack_from("<i", entry.fixed, 33 * self.layout.file_ansi + 20)[0]
 
@@ -796,13 +865,12 @@ class ChunkStream:
     def __init__(self, view, location, method, total, decrypt=None):
         pos = location.start_offset
         if bytes(view[pos:pos + 4]) != CHUNK_ID:
-            raise InnoError(f"no chunk at {pos:#x}")
+            raise ChunkError(f"no chunk at {pos:#x}")
         pos += 4
         self.view = view
         self.pos = pos
-        self.end = pos + location.compressed_size
-        if self.end > len(view):
-            raise InnoError("chunk runs past the end of the file")
+        # The files before the end of a cut chunk are still good, and their hashes prove it.
+        self.end = min(pos + location.compressed_size, len(view))
         self.decrypt = decrypt
         self.tail = b""
         self.method = method if location.compressed else "stored"
@@ -823,13 +891,19 @@ class ChunkStream:
     def _properties(self, size):
         props = self._input(size)
         if len(props) < size:
-            raise InnoError("incomplete LZMA properties in chunk")
+            raise ChunkError("incomplete LZMA properties in chunk")
         return props
 
     def _input(self, size=1 << 20):
         piece = bytes(self.view[self.pos:min(self.pos + size, self.end)])
         self.pos += len(piece)
         return self.decrypt(piece) if self.decrypt else piece
+
+    def _decode(self, data, size):
+        try:
+            return self.decoder.decompress(data, size)
+        except OSError as error:  # how bz2 reports bad data, which isn't a failure to read the installer
+            raise ChunkError(error) from error
 
     def read(self, size):
         out = bytearray()
@@ -840,7 +914,7 @@ class ChunkStream:
                 exhausted = not piece
             elif self.method == "zip":
                 self.tail = self.tail or self._input()
-                piece = self.decoder.decompress(self.tail, wanted)
+                piece = self._decode(self.tail, wanted)
                 self.tail = self.decoder.unconsumed_tail
                 exhausted = not piece and not self.tail and self.pos >= self.end
             else:
@@ -848,10 +922,10 @@ class ChunkStream:
                 if self.decoder.eof:
                     piece = b""
                 else:
-                    piece = self.decoder.decompress(feed, wanted)
+                    piece = self._decode(feed, wanted)
                 exhausted = not piece and (self.decoder.eof or (self.decoder.needs_input and self.pos >= self.end))
             if exhausted:
-                raise InnoError(f"chunk ended {wanted} bytes early")
+                raise ChunkError(f"chunk ended {wanted} bytes early")
             out += piece
         return out
 
@@ -884,19 +958,43 @@ def undo_call_filter(buffer, address_offset):
         position += 4
 
 
+SEPARATORS = re.compile(r"[\\/]+")
+
+
+def safe_name(part):
+    """A part of a destination as a name that every system takes, or nothing when none of it is left."""
+    part = re.sub("[\ud800-\udfff]", "\ufffd", re.sub(r"[{}]", "", part))
+    # Windows ignores trailing dots and spaces. Removing them also turns ".." into nothing.
+    part = re.sub(r'[<>:"|?*\x00-\x1f]', "_", part).rstrip(" .")
+    return "_" + part if part.split(".")[0].rstrip(" ").upper() in WINDOWS_DEVICES else part
+
+
 def safe_relative(destination):
     """Map a destination such as {app}\\sub\\file.exe to a path that stays under the output."""
-    parts = []
-    for part in re.split(r"[\\/]+", destination):
-        part = re.sub(r"[{}]", "", part)
-        # Windows ignores trailing dots and spaces. Removing them also turns ".." into nothing.
-        part = re.sub(r'[<>:"|?*\x00-\x1f]', "_", part).rstrip(" .")
-        if not part:
-            continue
-        if part.split(".")[0].rstrip(" ").upper() in WINDOWS_DEVICES:
-            part = "_" + part
-        parts.append(part)
+    parts = [name for name in map(safe_name, SEPARATORS.split(destination)) if name]
     return os.path.join(*parts) if parts else "unnamed"
+
+
+def without_constants(destination):
+    """The destination with x for each constant such as {app}, whose value only Setup knows. One constant can hold
+    others, as in {reg:HKLM\\Software\\X,Path|{pf}\\X}, one that isn't closed goes to the end, and {{ is a brace."""
+    out = []
+    depth = 0
+    for token in re.findall(r"\{\{|[^{}]+|[{}]", destination):
+        if token == "{":
+            out += "x" if not depth else ""
+            depth += 1
+        elif token == "}" and depth:
+            depth -= 1
+        elif not depth:
+            out.append(token)
+    return "".join(out)
+
+
+def loses_name(destination):
+    """Whether safe_relative changes more than the constants, which every installer has."""
+    parts = SEPARATORS.split(without_constants(destination))
+    return not any(parts) or any(safe_name(part) != part for part in parts)
 
 
 def unique_path(path, digest, taken):
@@ -917,10 +1015,13 @@ def new_digest(name):
     return hashlib.new(name)
 
 
+# What the system says about a name, unlike a disk that is full.
+NAME_ERRORS = {errno.ENAMETOOLONG, errno.ENOTDIR, errno.EISDIR, errno.EEXIST, errno.ENOTEMPTY, errno.ENOENT, errno.EINVAL,
+               errno.EACCES, errno.EPERM}
+
+
 @contextmanager
-def temporary_output(target):
-    directory = os.path.dirname(target)
-    os.makedirs(directory, exist_ok=True)
+def temporary_output(directory):
     descriptor, partial = tempfile.mkstemp(dir=directory, suffix=".part")
     try:
         yield descriptor, partial
@@ -929,13 +1030,33 @@ def temporary_output(target):
             os.remove(partial)
 
 
-def extract_location(stream, location, targets, unchecked):
+def write_copy(source, target):
+    with temporary_output(os.path.dirname(target)) as (descriptor, partial):
+        with os.fdopen(descriptor, "wb") as output, open(source, "rb") as data:
+            shutil.copyfileobj(data, output)
+        os.chmod(partial, 0o644)
+        os.replace(partial, target)
+
+
+def move(source, target):
+    """Move a file inside the output directory, where a folder can be another file system."""
+    try:
+        os.replace(source, target)
+    except OSError as error:
+        if error.errno != errno.EXDEV:
+            raise
+        write_copy(source, target)
+
+
+def extract_location(stream, location, directory, targets, unchecked):
     """Copy one file out of the chunk, restoring the bytes, and verify its hash when it can. Return whether the hash
-    matches and the targets that were written, which with a wrong hash are only the ones that Setup doesn't check."""
+    matches, the targets that were written, which with a wrong hash are only the ones that Setup doesn't check, and the
+    errors of the ones whose name the system doesn't take."""
     digest = new_digest(location.hash_name)
     left = location.size
     address = 0
-    with temporary_output(targets[0]) as (descriptor, partial):
+    written, errors = [], []
+    with temporary_output(directory) as (descriptor, partial):
         with os.fdopen(descriptor, "wb") as output:
             while left > 0:
                 buffer = stream.read(min(left, FILTER_BLOCK))
@@ -949,19 +1070,22 @@ def extract_location(stream, location, targets, unchecked):
         matches = not digest or digest.digest() == location.digest
         if not matches:
             targets = [target for target in targets if target in unchecked]
-            if not targets:
-                return matches, targets
-            os.makedirs(os.path.dirname(targets[0]), exist_ok=True)
         os.chmod(partial, 0o644)
-        os.replace(partial, targets[0])
-    # Replace every directory entry so an existing hard link keeps its original contents.
-    for extra in targets[1:]:
-        with temporary_output(extra) as (descriptor, partial):
-            with os.fdopen(descriptor, "wb") as output, open(targets[0], "rb") as source:
-                shutil.copyfileobj(source, output)
-            os.chmod(partial, 0o644)
-            os.replace(partial, extra)
-    return matches, targets
+        for target in targets:
+            try:
+                os.makedirs(os.path.dirname(target), exist_ok=True)
+                # Replace every directory entry so an existing hard link keeps its original contents.
+                if written:
+                    write_copy(written[0], target)
+                else:
+                    move(partial, target)
+            except OSError as error:
+                if error.errno not in NAME_ERRORS:
+                    raise
+                errors.append(error)
+            else:
+                written.append(target)
+    return matches, written, errors
 
 
 def escape(text):
@@ -1015,7 +1139,15 @@ def check_script_size(code):
         raise InnoError(f"a compiled script of {len(code)} bytes is larger than any this tool reads")
 
 
+def warn_after_end(installer):
+    count, first = installer.after_end()
+    if count:
+        warn(f"{count} bytes come after the end of the installer, from {first:#x} on. They aren't part of it or of its "
+             "signature, and they aren't shown")
+
+
 def command_info(installer, args):
+    warn_after_end(installer)
     header = installer.header.strings
     locations = installer.locations
     print(f"format\t{installer.version}")
@@ -1047,7 +1179,16 @@ def command_info(installer, args):
             print(f"{name}\tWindows {version}")
 
 
+def warn_unused(installer, what):
+    """Say how much data no entry uses, since it is in the installer and what the command shows doesn't have it."""
+    unused = len(installer.locations) - len({index for index in map(installer.file_location, installer.files) if index >= 0})
+    if unused:
+        warn(f"{unused} stored files belong to no entry, so Setup doesn't install them and they aren't {what}")
+
+
 def command_list(installer, args):
+    warn_after_end(installer)
+    warn_unused(installer, "listed")
     for entry in installer.files:
         strings = entry.strings
         index = installer.file_location(entry)
@@ -1168,9 +1309,8 @@ def command_code(installer, args):
         with open(args.dump, "wb") as output:
             output.write(code)
     print(f"bytes\t{len(code)}")
-    if code[:4] != b"IFPS":
-        print("not a compiled script, nothing to scan")
-        return
+    if code[:4] != IFPS_ID:
+        raise InnoError("not a compiled script, nothing to scan")
     check_script_size(code)
     interfaces = []
     if b"intf:." in code:
@@ -1253,6 +1393,7 @@ class Script:
         reader.u32()  # size of the import table
         if any(count > len(code) for count in counts):
             raise InnoError("entry counts make no sense for a compiled script")
+        self.unknown = 0  # operators and types that aren't in the tables below
         self.types = []
         for _ in range(counts[0]):
             self.types.append(self._type())
@@ -1292,6 +1433,8 @@ class Script:
         reader = self.reader
         raw = reader.u8()
         base = raw & ~IFPS_EXPORTED_TYPE
+        # Setup refuses the script, and if the type has fields of its own, everything after it is read wrong.
+        self.unknown += base not in IFPS_TYPE_NAMES
         detail = ""
         if base in (21, 25):
             detail = self._name()
@@ -1355,7 +1498,7 @@ class Script:
         if base == 18:
             return repr(escape(chr(reader.u8())))
         if base == 20:
-            return repr(escape(reader.take(2).decode("utf-16-le", "replace")))
+            return repr(escape(reader.take(2).decode("utf-16-le", "surrogatepass")))
         if base == 7:
             return str(struct.unpack("<f", reader.take(4))[0])
         if base == 9 and self.is_64bit is None:
@@ -1370,7 +1513,7 @@ class Script:
         if base in (10, 14):
             return f'"{escape(reader.take(reader.u32()).decode("latin1"))}"'
         if base in (19, 28):
-            return f'"{escape(reader.take(reader.u32() * 2).decode("utf-16-le", "replace"))}"'
+            return f'"{escape(reader.take(reader.u32() * 2).decode("utf-16-le", "surrogatepass"))}"'
         if base == 23:
             return reader.take((int(detail) + 7) // 8).hex()
         if base == 21:
@@ -1400,6 +1543,7 @@ class Script:
 
     def _type_name(self, index):
         if index >= len(self.types):
+            self.unknown += 1
             return f"type_{index}"
         base, name, _ = self.types[index]
         return escape(name) or IFPS_TYPE_NAMES.get(base, str(base))
@@ -1476,9 +1620,11 @@ class Script:
             return ""
         raise InnoError(f"opcode {op} isn't known")
 
-    @staticmethod
-    def _table(names, index):
-        return names[index] if index < len(names) else f"op_{index}"
+    def _table(self, names, index):
+        if index < len(names):
+            return names[index]
+        self.unknown += 1
+        return f"op_{index}"
 
     def events(self, index):
         """The events a procedure handles through the event attribute, which Setup calls with the
@@ -1527,7 +1673,8 @@ def command_disasm(installer, args):
         try:
             is_64bit = engine_is_64bit(installer)
         except (InnoError, lzma.LZMAError):
-            is_64bit = None  # only an Extended constant depends on it
+            # Only an Extended constant depends on it, and one of them ends the listing of its procedure.
+            warn("the engine of this file can't be read, so it isn't known if the script is for 32 or 64 bits")
     script = Script(code, is_64bit)
     print(f"build\t{script.build}")
     print(f"procedures\t{len(script.procs)}, "
@@ -1561,7 +1708,13 @@ def command_disasm(installer, args):
         print()
     if args.proc and not found:
         raise InnoError(f"no procedure named {escape(args.proc)}")
-    return 2 if incomplete else 0
+    if script.unknown:
+        warn(f"{script.unknown} operators or types aren't known, so the listing may be wrong. "
+             "The ones without a name are shown by number")
+    if not IFPS_MIN_BUILD <= script.build <= IFPS_MAX_BUILD:
+        warn(f"Setup only runs scripts of builds {IFPS_MIN_BUILD} to {IFPS_MAX_BUILD}, so this listing may be wrong")
+        incomplete = True
+    return 2 if incomplete or script.unknown else 0
 
 
 def engine_is_64bit(installer):
@@ -1606,17 +1759,32 @@ def command_extract(installer, args):
     ignored = {installer.file_location(entry) for entry in installer.files
                if installer.file_options(entry, 2) & FILE_DONTVERIFY}
     target_sizes = {}
+    numbered, unsafe = set(), set()
+    external = 0
+    unmatched = dict.fromkeys(args.only or ())
     for entry in installer.files:
         index = installer.file_location(entry)
         destination = entry.strings[FILE_DEST]
-        if index < 0:
+        if index < 0 and entry.fixed[-1] == FILE_UNINSTALLER:
             continue
-        if args.only and not any(fnmatch.fnmatch(destination.lower(), pattern.lower()) for pattern in args.only):
+        if args.only:
+            matched = [pattern for pattern in args.only if fnmatch.fnmatch(destination.lower(), pattern.lower())]
+            if not matched:
+                continue
+            for pattern in matched:
+                unmatched.pop(pattern, None)
+        if index < 0:
+            external += 1
             continue
         location = installer.locations[index]
         # A digest that Setup ignores says nothing, so it can't tell that two files are the same.
         identity = (location.digest, index) if index in ignored else location.digest
-        path = unique_path(os.path.join(output_root, safe_relative(destination)), identity, taken)
+        plain = os.path.join(output_root, safe_relative(destination))
+        path = unique_path(plain, identity, taken)
+        if path != plain:
+            numbered.add(path)
+        if loses_name(destination):
+            unsafe.add(path)
         if os.path.commonpath((output_root, os.path.realpath(path))) != output_root:
             raise InnoError(f"destination leaves the output directory: {escape(destination)}")
         target = os.path.normcase(path)
@@ -1634,7 +1802,8 @@ def command_extract(installer, args):
         location = installer.locations[index]
         chunks.setdefault(location.start_offset, []).append(location)
     written_paths = set()
-    skipped = failed = kept = unverified = 0
+    skipped = failed = kept = unverified = unreadable = unwritable = 0
+    reason = refusal = None
     for key in sorted(chunks):
         members = sorted(chunks[key], key=lambda location: location.chunk_suboffset)
         if len({(each.first_slice, each.last_slice, each.compressed_size, each.encrypted, each.compressed)
@@ -1643,9 +1812,7 @@ def command_extract(installer, args):
             raise InnoError(f"the files of the chunk at {key:#x} don't agree on how it is stored")
         encrypted = members[0].encrypted
         if encrypted and installer.key is None:
-            skipped += len(members)
-            for location in members:
-                print(f"encrypted, skipped\t{escape(wanted[location.index][0])}", file=sys.stderr)
+            skipped += sum(len(wanted[location.index]) for location in members)
             continue
         total = max(location.chunk_suboffset + location.size for location in members)
         base = members[0]._replace(start_offset=installer.offset1 + key)
@@ -1654,18 +1821,30 @@ def command_extract(installer, args):
             decrypt = installer.chunk_cipher(members[0].first_slice, key) if encrypted else None
             return ChunkStream(installer.view, base, installer.compression, total, decrypt)
 
-        stream = open_stream()
+        stream = None
         position = reopened = 0
-        for location in members:
+        for done, location in enumerate(members):
             if location.chunk_suboffset < position:
                 reopened += position
                 if reopened > MAX_REOPENED:
                     raise InnoError("too many files overlap in one chunk")
-                stream = open_stream()
-                position = 0
-            while position < location.chunk_suboffset:
-                position += len(stream.read(min(location.chunk_suboffset - position, 1 << 20)))
-            matches, written = extract_location(stream, location, wanted[location.index], unchecked)
+                stream = None
+            try:
+                if stream is None:
+                    stream = open_stream()
+                    position = 0
+                while position < location.chunk_suboffset:
+                    position += len(stream.read(min(location.chunk_suboffset - position, 1 << 20)))
+                matches, written, errors = extract_location(stream, location, output_root, wanted[location.index],
+                                                            unchecked)
+            except (ChunkError, lzma.LZMAError, zlib.error) as error:
+                # Nothing after this place of the chunk can be read, but the other chunks can.
+                unreadable += sum(len(wanted[location.index]) for location in members[done:])
+                reason = reason or error
+                break
+            if errors:
+                unwritable += len(errors)
+                refusal = refusal or errors[0]
             paths = {os.path.normcase(path) for path in written}
             if new_digest(location.hash_name) is None:
                 unverified += len(paths - written_paths)
@@ -1676,17 +1855,50 @@ def command_extract(installer, args):
                 for path in written:
                     print(f"hash mismatch, kept because Setup doesn't check it\t{escape(path)}", file=sys.stderr)
                 removed = [path for path in wanted[location.index] if path not in unchecked]
-                if removed:
-                    print(f"hash mismatch, removed\t{escape(removed[0])}", file=sys.stderr)
+                for path in removed:
+                    print(f"hash mismatch, removed\t{escape(path)}", file=sys.stderr)
             position += location.size
+    nothing = bool(args.only) and len(unmatched) == len(set(args.only))
+    if unmatched:
+        warn(f"no file matches {', '.join(map(escape, unmatched))}")
+    if external:
+        warn(f"{external} entries have no data in the installer, since Setup downloads or copies those files. "
+             "list shows them as external")
+    if not args.only:
+        warn_unused(installer, "written")
+        warn_after_end(installer)
+    for paths, change in ((numbered, "a number after their name, because another file has the same one"),
+                          (unsafe, "another name, because theirs isn't safe")):
+        changed = sum(os.path.normcase(path) in written_paths for path in paths)
+        if changed:
+            warn(f"{changed} files got {change}. list shows the original one")
+    if skipped:
+        warn(f"{skipped} encrypted files skipped, "
+             + ("--password decrypts them" if installer.scheme else "they use ARC4 and need innoextract"))
+    if unreadable:
+        warn(f"{unreadable} files can't be read and weren't written, the first one because {reason}")
+    if unwritable:
+        warn(f"{unwritable} files can't be written under their names, the first one because {refusal.strerror}")
+    older = {path for paths in wanted.values() for path in paths
+             if os.path.normcase(path) not in written_paths and (os.path.isfile(path) or os.path.islink(path))}
+    if older:
+        warn(f"{len(older)} files that weren't written have the name of one that was already there, which was left as it was")
     note = f", {kept} kept with a wrong hash" if kept else ""
     note += f", {unverified} not verified, XXH128 needs the xxhash module" if unverified else ""
+    note += f", {unreadable} unreadable" if unreadable else ""
+    note += f", {unwritable} unwritable" if unwritable else ""
     print(f"{len(written_paths)} files written to {escape(output_root)}, {skipped} skipped, {failed} failed{note}")
-    return 1 if failed or skipped or unverified else 0
+    if unreadable or unwritable:
+        return 2
+    return 1 if failed or skipped or unverified or nothing else 0
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Read Inno Setup 6.0 to 7.1 installers without running them.")
+    parser = argparse.ArgumentParser(
+        description="Read Inno Setup 6.0 to 7.1 installers without running them.",
+        epilog="Exit status: 0 when the output is complete, 1 when extract skipped a file, found a wrong hash or couldn't "
+               "check one, or when nothing matches --only, and 2 when the installer or a part of it can't be read. With 0, "
+               "a line in stderr says what the installer doesn't have or what the command leaves out.")
     commands = parser.add_subparsers(dest="command", required=True)
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("--password", help="decrypt formats 6.4 and newer with this password")
