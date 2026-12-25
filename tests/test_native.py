@@ -463,16 +463,20 @@ class ChangedTests(TreeTests):
 
     def test_a_file_that_moved_counts_under_both_names(self):
         def git(*arguments):
-            # Without the configuration of the user, which can have hooks and signatures. The file doesn't exist.
             subprocess.run(["git", "-c", "user.name=a", "-c", "user.email=a@b", *arguments], cwd=self.root, check=True,
-                           capture_output=True, env={**os.environ, "GIT_CONFIG_GLOBAL": "none", "GIT_CONFIG_NOSYSTEM": "1"})
+                           capture_output=True)
 
-        git("init")
-        git("add", "-A")
-        git("commit", "-m", "one")
-        git("mv", "src/ue-thing/src/main.rs", "ol\u00e1 there.rs")
-        git("commit", "-m", "two")
-        self.assertEqual(sorted(self.changed.changed_since("HEAD~1", self.root)), ["ol\u00e1 there.rs", "src/ue-thing/src/main.rs"])
+        # Git sets GIT_DIR for the hooks of a linked worktree, and the commits would go to that repository. The
+        # configuration of the user can have hooks and signatures, and a file that doesn't exist takes its place.
+        env = {name: value for name, value in os.environ.items() if not name.startswith("GIT")}
+        env |= {"GIT_CONFIG_GLOBAL": "none", "GIT_CONFIG_NOSYSTEM": "1"}
+        with mock.patch.dict(os.environ, env, clear=True):
+            git("init")
+            git("add", "-A")
+            git("commit", "-m", "one")
+            git("mv", "src/ue-thing/src/main.rs", "ol\u00e1 there.rs")
+            git("commit", "-m", "two")
+            self.assertEqual(sorted(self.changed.changed_since("HEAD~1", self.root)), ["ol\u00e1 there.rs", "src/ue-thing/src/main.rs"])
 
 
 class PrintableTests(unittest.TestCase):
