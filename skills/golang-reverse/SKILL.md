@@ -52,6 +52,9 @@ value, whether it was read from the file or inferred.
    - "pclntab none" in a file that has a `.gopclntab` section, or a build without version, usually
      means an obfuscator such as garble rewrote the header. go-inspect reports that and stops,
      instead of decoding a table whose layout it can't confirm.
+   - `info` exits with 3, after printing what it read, when the file has a table or build
+     information that it can't read. "pclntab none" or "build info none" with exit status 0 means
+     that the file has none that go-inspect can recognize.
 
 2. **List the functions.** `funcs` prints one line per function with address, size, name and the
    file and line of its `func` keyword. The JSON form adds the RVA, the file offset and the package.
@@ -70,11 +73,17 @@ value, whether it was read from the file or inferred.
    - Functions the compiler inlined everywhere have no entry, so a small helper you see in the
      source may be missing. The pclntab of Go 1.18 to 1.21 writes the type arguments of generic
      instances as `[...]`.
-   - `end` is the entry of the next function, so the size includes alignment padding.
+   - `end` is the next larger entry in the table, so the size includes alignment padding.
    - Text output writes control characters and bytes that are not UTF-8 in names and paths as
      `\xNN`, so a hostile file can't drive the terminal. Read the exact names from the JSON.
    - Functions of C code linked with cgo are not in the table. Their Go stubs are, as
      `main._Cfunc_<name>`, which tells you which C functions exist and who calls them.
+   - Exit status 3 means that the listing was written and something is missing from it, such as the
+     files of every function or the name, line or end of some of them. stderr says what and how many.
+     Don't read a missing value in such a listing as a fact about the program.
+   - `funcs` and `names` also exit with 3 when the table header counts another number of functions
+     than the moduledata, which is where the runtime of Go 1.5 and later takes them from. Such a
+     listing may leave functions of the program out. `info` shows it as a warning.
 
 3. **Name the functions in Ghidra.** Ghidra's own Go analyzer handles Go 1.18 to 1.26 well, with
    types and calling conventions. It fails on Go 1.27, aborts on some 1.16 binaries and doesn't
@@ -91,12 +100,15 @@ value, whether it was read from the file or inferred.
      address for PE, Mach-O and ELF files linked above 0. An ELF linked at 0, such as a PIE built
      by the external linker, goes to 0x100000 (0x10000 for 32-bit). `info` shows the base Ghidra
      uses when it differs.
-   - `names` refuses (exit status 4) when the text start the addresses rest on is only inferred,
-     because then every address may be shifted. `--allow-inferred-addresses` writes them anyway with
-     a warning, and then check a few functions against the disassembly before applying the list. It
-     also refuses a `--base` that would make an address overflow, before writing any line.
+   - `names` refuses (exit status 4) when the text start the addresses rest on is only inferred, or
+     when the sources that record it disagree, because then every address may be shifted.
+     `--allow-inferred-addresses` writes them anyway with a warning, and then check a few functions
+     against the disassembly before applying the list. It also refuses a `--base` that would make an
+     address overflow, before writing any line.
    - Ghidra rejects spaces in names, so `names` writes them as underscores, as Ghidra's Go
      analyzer does.
+   - `names` exits with 3 when it left out functions that have no name it can trust, after writing
+     the others.
    - `go:buildid` (`go.buildid` before Go 1.20) is in the table but sits on data, so ApplyNames
      reports one failure for it.
    - When Ghidra's analyzer does run, give it the source lines with
@@ -128,8 +140,10 @@ value, whether it was read from the file or inferred.
   as an inference with a warning, the start of the text section. With cgo the C code comes first, so
   the section start is wrong and the moduledata is the source to trust. The `addresses` field of
   `info --json` and `funcs --json` is `confirmed`, `inferred` or `unknown` accordingly.
+- When two of these sources give different starts, the addresses are `inferred` too, and the
+  warnings show both values.
 - A damaged file or line table leaves the functions with their names and addresses. The warnings
-  say which subtable was left out.
+  say which subtable was left out, and `funcs` exits with 3.
 
 ## Limits
 

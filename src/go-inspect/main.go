@@ -36,13 +36,20 @@ names  "0xADDRESS name" lines for ApplyNames.java at the link-time addresses. --
        the image base a disassembler used, and --base ghidra to the one Ghidra picks by default.
        It refuses addresses based on an inferred text start unless --allow-inferred-addresses
 
-Exit status 0 on success, 1 when the file has no Go function table, 2 for usage errors, 3 when
-the file can't be read, and 4 when the output is withheld (inferred or overflowing addresses, or
-an output larger than its budget).
+Exit status:
+  0  success. funcs says in stderr when the addresses rest on an inferred text start
+  1  funcs and names, when the file has no Go function table
+  2  usage error
+  3  the file or its Go function table can't be read, or a part of what the command reports can't be
+     read, after writing the rest: damaged build information for info, functions without names,
+     files, lines, ends or addresses for funcs, functions left without a name for names, and for
+     funcs and names a table that counts another number of functions than the program
+  4  the output is withheld (inferred or overflowing addresses, or an output larger than its budget)
 `
 
 // Exit codes. A file without a Go function table is not an error for info, but funcs and names have
-// nothing to print. exitRefused means the output was withheld, because the addresses can't be
+// nothing to print. exitFile also means that a part that the file has or names can't be read, after
+// writing the rest. exitRefused means the output was withheld, because the addresses can't be
 // established safely, an address would overflow, or the output would exceed its budget.
 const (
 	exitOK      = 0
@@ -116,10 +123,22 @@ func run(args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintf(stderr, "go-inspect: %s\n", safe(err.Error()))
 			return exitFile
 		}
-		return exitOK
+		code := exitOK
+		if res.BuildDamaged {
+			fmt.Fprintf(stderr, "go-inspect: %s: incomplete: the build information can't be read: %s\n", safe(path), safe(res.BuildError))
+			code = exitFile
+		}
+		if res.TableDamaged {
+			fmt.Fprintf(stderr, "go-inspect: %s: incomplete: the Go function table can't be read: %s\n", safe(path), safe(res.TableError))
+			code = exitFile
+		}
+		return code
 	}
 	if res.Table == nil {
 		fmt.Fprintf(stderr, "go-inspect: %s: %s\n", safe(path), safe(res.TableError))
+		if res.TableDamaged {
+			return exitFile
+		}
 		return exitNoTable
 	}
 	funcs, err := res.Functions()
@@ -128,18 +147,29 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return exitRefused
 	}
 	if cmd == "funcs" {
+		var bad flaws
 		if *jsonOut {
-			err = writeFuncsJSON(stdout, path, digest, res, funcs)
+			bad, err = writeFuncsJSON(stdout, path, digest, res, funcs)
 		} else {
-			err = writeFuncs(stdout, res, funcs)
+			bad, err = writeFuncs(stdout, res, funcs)
 		}
 		if err != nil {
 			fmt.Fprintf(stderr, "go-inspect: %s: %s\n", safe(path), safe(err.Error()))
 			return exitRefused
 		}
-		return exitOK
+		return funcsStatus(stderr, safe(path), res, funcs.Len(), bad)
 	}
 	// names
+	for _, w := range res.Warnings {
+		if w != res.Unlisted {
+			fmt.Fprintf(stderr, "go-inspect: %s: warning: %s\n", safe(path), safe(w))
+		}
+	}
+	code := exitOK
+	if res.Unlisted != "" {
+		fmt.Fprintf(stderr, "go-inspect: %s: incomplete: %s\n", safe(path), res.Unlisted)
+		code = exitFile
+	}
 	switch {
 	case !res.AddressesKnown():
 		fmt.Fprintf(stderr, "go-inspect: %s: the text start is unknown, so the functions have no addresses\n", safe(path))
@@ -168,9 +198,38 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return exitRefused
 	}
 	if skipped > 0 {
-		fmt.Fprintf(stderr, "go-inspect: %d of %d functions have no usable name and were left out\n", skipped, n+skipped)
+		fmt.Fprintf(stderr, "go-inspect: %s: incomplete: %d of %d functions have no usable name and were left out\n",
+			safe(path), skipped, n+skipped)
+		code = exitFile
 	}
-	return exitOK
+	return code
+}
+
+// funcsStatus says what a listing that was written lacks or can't vouch for.
+func funcsStatus(stderr io.Writer, path string, res *inspect.Result, total int, bad flaws) int {
+	code := exitOK
+	switch {
+	case !res.AddressesKnown():
+		fmt.Fprintf(stderr, "go-inspect: %s: incomplete: the text start is unknown, so no function has an address\n", path)
+		code = exitFile
+	case !res.AddressesConfirmed():
+		fmt.Fprintf(stderr, "go-inspect: %s: warning: the addresses are relative to an inferred text start (%s) and may all be shifted\n",
+			path, safe(res.TextStart.Source))
+	}
+	for _, w := range res.Table.Warnings {
+		fmt.Fprintf(stderr, "go-inspect: %s: incomplete: %s\n", path, safe(w))
+		code = exitFile
+	}
+	if res.Unlisted != "" {
+		fmt.Fprintf(stderr, "go-inspect: %s: incomplete: %s\n", path, res.Unlisted)
+		code = exitFile
+	}
+	if bad.n > 0 {
+		fmt.Fprintf(stderr, "go-inspect: %s: incomplete: %d of %d functions have problems, listed with each one. The first has: %s\n",
+			path, bad.n, total, safe(bad.first))
+		code = exitFile
+	}
+	return code
 }
 
 func analyzeFile(path string) (*inspect.Result, string, error) {
