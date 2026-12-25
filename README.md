@@ -37,6 +37,8 @@ and game files. New skills get added as they're needed.
 
 - `bin/gem-log.c` is an `LD_PRELOAD` library for the `native-memory-tracing` skill that records the size and
   stack of each i915 buffer a program creates.
+- `bin/ue-export.cs` is the source of `ue-export`, a program over CUE4Parse for the `unreal-engine` skill that
+  lists the files in the paks of a game and exports them as JSON or as their bytes. The skill says how to build it.
 - `bin/java-decompile`: wrapper around Vineflower used by the `java-decompile` skill. It refuses a JAR or ZIP
   with entry names that Vineflower could write outside of the output folder. Run it with `--help` for the
   options.
@@ -535,6 +537,13 @@ and x64 PE files built in code and take about two minutes. With Ghidra 12.2 and 
 
 ```sh
 GHIDRA_INSTALL_DIR=/path/to/ghidra python tests/run_ci.py tests/ghidra
+```
+
+The tests of `ue-export` are apart too, in `tests/ue_export`, and have a workflow of their own, since they need
+CUE4Parse and the .NET SDK. Build the program as the `unreal-engine` skill says and point `UE_EXPORT` at it:
+
+```sh
+UE_EXPORT=/path/to/ue-export/out/ue-export python tests/run_ci.py tests/ue_export
 ```
 
 For a local run that allows skips when optional dependencies or permissions are missing:

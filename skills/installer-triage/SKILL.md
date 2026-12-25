@@ -181,12 +181,17 @@ it also rules out reading the target with an interpreter started from inside its
    what doesn't resolve:
 
    ```python
-   import os, sys, pefile
+   import os, re, sys, pefile
    pe = pefile.PE(sys.argv[1], fast_load=True)
    pe.parse_data_directories()
-   for entry in pe.DIRECTORY_ENTRY_IMPORT:
+   for entry in getattr(pe, "DIRECTORY_ENTRY_IMPORT", []) + getattr(pe, "DIRECTORY_ENTRY_DELAY_IMPORT", []):
        if not os.path.exists(os.path.join(r"C:\Windows\System32", entry.dll.decode())):
            print(entry.dll.decode(), [i.name or f"#{i.ordinal}" for i in entry.imports])
+   # pefile drops what it can't parse or what passes its limits, and says so only in its warnings
+   cut = r"import (directory|data|table)|many imported|of imports"
+   broken = [w for w in pe.get_warnings() if re.search(cut, w, re.I)]
+   if broken:
+       sys.exit(f"the imports weren't read in full: {broken[0]}")
    ```
 
    Those imports are often by ordinal, and for a `ws2_32` replacement the numbers keep their meaning, such
@@ -220,6 +225,8 @@ it also rules out reading the target with an interpreter started from inside its
        position = max(position, end)
    for gap in sorted(gaps, reverse=True)[:20]:
        print(*gap)
+   if len(gaps) > 20:
+       print(len(gaps) - 20, "smaller gaps not shown, drop [:20] to compare builds", file=sys.stderr)
    ```
 
    A signature made with `/ph` holds a hash for each 4 KiB page, which pinpoints what a patch touched

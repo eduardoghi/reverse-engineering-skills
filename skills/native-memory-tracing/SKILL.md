@@ -18,20 +18,25 @@ buffers. Watch the system and the GPU counters from the start.
 the regions of a client, since i915 reports several and the last one may be 0.
 
 ```python
-import glob, re, sys
+import pathlib, re, sys
 units = {"KiB": 1 / 1024, "MiB": 1, "GiB": 1024, "": 1 / 1048576}
-clients = {}
-for path in glob.glob(f"/proc/{sys.argv[1]}/fdinfo/*"):
+clients, unknown = {}, set()
+for path in pathlib.Path(f"/proc/{sys.argv[1]}/fdinfo").iterdir():  # fails when it can't be listed
     try:
-        text = open(path).read()
-    except OSError:
+        text = path.read_text()
+    except FileNotFoundError:  # closed since it was listed
         continue
     client = re.search(r"drm-client-id:\s*(\d+)", text)
     if client:
-        clients[client.group(1)] = sum(int(v) * units[u] for v, u in
-            re.findall(r"drm-total-[\w-]+:\s*(\d+)\s*(KiB|MiB|GiB)?", text))
+        sizes = re.findall(r"drm-total-[\w-]+:\s*(\d+)\s*(KiB|MiB|GiB)?", text)
+        if sizes:
+            clients[client.group(1)] = sum(int(v) * units[u] for v, u in sizes)
+        else:
+            unknown.add(client.group(1))
 for cid, total in sorted(clients.items(), key=lambda c: -c[1]):
     print(f"{cid:>8} {total:9.1f} MB")
+if unknown:  # older kernels and some drivers give no drm-total-*
+    sys.exit(f"memory unknown, no drm-total-* keys, for clients {', '.join(sorted(unknown))}")
 ```
 
 Take two samples 30 seconds apart. A count of clients that matches the number of decoders plus one

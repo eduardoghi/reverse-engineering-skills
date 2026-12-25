@@ -40,36 +40,41 @@ Pass `--disable-updatecheck` on every call, otherwise each run checks NuGet for 
 
 1. **Sort the install folder.** A program ships its own assemblies, third-party libraries and native
    DLLs together. This lists each PE file as native, managed or mixed (C++/CLI, IL and machine code
-   in one file) with its architecture and target framework. It needs `pefile`.
+   in one file) with its architecture and target framework. It needs `pefile`. A file or folder that it
+   can't read is named on stderr, and it exits with 1.
 
    ```sh
    python3 - "$APP_DIR" <<'EOF'
    import os, re, struct, sys, pefile
-   for root, _, files in os.walk(sys.argv[1]):
+   unread = []
+   for root, _, files in os.walk(sys.argv[1], onerror=unread.append):
        for name in sorted(files):
            if not name.lower().endswith((".exe", ".dll")):
                continue
            path = os.path.join(root, name)
            try:
                pe = pefile.PE(path, fast_load=True)
-           except pefile.PEFormatError:
-               continue
-           bits = "x64" if pe.OPTIONAL_HEADER.Magic == 0x20B else "x86"
-           clr = pe.OPTIONAL_HEADER.DATA_DIRECTORY[14]
-           if not clr.VirtualAddress:
-               kind = "native " + bits
-           else:
-               flags = struct.unpack_from("<I", pe.__data__, pe.get_offset_from_rva(clr.VirtualAddress) + 16)[0]
-               if not flags & 1:
-                   kind = "mixed " + bits      # C++/CLI, IL and machine code
-               elif bits == "x86" and not flags & 2:
-                   kind = "managed AnyCPU"
+               bits = "x64" if pe.OPTIONAL_HEADER.Magic == 0x20B else "x86"
+               clr = pe.OPTIONAL_HEADER.DATA_DIRECTORY[14:15]  # a PE may have fewer than 15
+               if not clr or not clr[0].VirtualAddress:
+                   kind = "native " + bits
                else:
-                   kind = "managed " + bits
-               target = re.search(rb"\.NET[A-Za-z]*,Version=v[0-9.]+", pe.__data__)
-               kind += " " + (target.group().decode() if target else "?")
+                   flags = struct.unpack_from("<I", pe.__data__, pe.get_offset_from_rva(clr[0].VirtualAddress) + 16)[0]
+                   if not flags & 1:
+                       kind = "mixed " + bits      # C++/CLI, IL and machine code
+                   elif bits == "x86" and not flags & 2:
+                       kind = "managed AnyCPU"
+                   else:
+                       kind = "managed " + bits
+                   target = re.search(rb"\.NET[A-Za-z]*,Version=v[0-9.]+", pe.__data__)
+                   kind += " " + (target.group().decode() if target else "?")
+               pe.close()
+           except Exception:  # pefile raises a bare Exception for a file it can't open
+               unread.append(path)
+               continue
            print(f"{kind}\t{os.path.relpath(path, sys.argv[1])}")
-           pe.close()
+   if unread:
+       sys.exit(f"{len(unread)} folders or files left out, unreadable or not PE: " + ", ".join(map(str, unread[:20])))
    EOF
    ```
 
