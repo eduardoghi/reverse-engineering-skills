@@ -421,10 +421,14 @@ fn options_choose_the_samples_and_what_is_shown() {
         out.ends_with("candidates):\n     1  hot.dll!middle+2\n"),
         "{out}"
     );
-    // The second one is only the start of a name.
+    // The second one is only the start of a name, and the maps have no image of either.
+    let maps = folder.maps(&hot_dll());
+    let path = folder.write("perf.data", &data);
     for module in ["other.dll", "hot.d"] {
-        let out = report(&folder, &data, &["--module", module]);
+        let (out, err) = expect(1, &["--maps", &maps, "--module", module, &path]);
         assert!(out.ends_with("     2  (none)\n"), "{out}");
+        let why = "since none of the images whose code was read has that name";
+        assert!(err.contains(why), "{err}");
     }
 }
 
@@ -613,31 +617,31 @@ fn an_image_that_cannot_be_read_is_named_and_left_out() {
     let (out, err) = expect(0, &["--maps", &maps, &data]);
     assert!(
         out.starts_with(
-            "1 samples of 32-bit code\n25 images couldn't be read, so their frames are missing\n\n"
+            "1 samples of 32-bit code\n25 images couldn't be read, so their frames are missing. 0 of the samples ran outside the images read\n\n"
         ),
         "{out}"
     );
     assert!(out.ends_with(DEEPEST), "{out}");
-    assert!(err.starts_with("pe-stacks: /nowhere/\\u001b0.DLL: No such file or directory (os error 2), skipping it\n"), "{err}");
-    assert_eq!(err.lines().count(), 21);
-    assert!(
-        err.ends_with("pe-stacks: 25 images skipped in all\n"),
-        "{err}"
+    assert_eq!(
+        err,
+        "pe-stacks: couldn't read 25 of the 26 images in the maps, so their frames are missing, among them \
+         /nowhere/\\u001b0.DLL\n"
     );
 
-    for (path, message) in [
-        (&bad, "bad.exe: can't read it as a PE image, skipping it"),
-        (&folder_path, "not a regular file, skipping it"),
-        (
-            &hot.replace("hot.dll", "hot.so"),
-            "maps: no 32-bit PE image with code",
-        ),
-    ] {
-        fails(
+    for path in [&bad, &folder_path] {
+        let (out, err) = expect(
+            1,
             &["--maps", &folder.write("maps", line(BASE, path)), &data],
-            message,
         );
+        assert_eq!(out, "");
+        assert!(err.contains("couldn't read 1 of the 1 images"), "{err}");
+        assert!(err.contains("maps: no 32-bit PE image with code"), "{err}");
     }
+    let other = hot.replace("hot.dll", "hot.so");
+    fails(
+        &["--maps", &folder.write("maps", line(BASE, &other)), &data],
+        "maps: no 32-bit PE image with code",
+    );
     let high = line(BASE, &hot).replace("10000000-", "140000000-");
     fails(
         &["--maps", &folder.write("maps", high), &data],
@@ -1087,10 +1091,9 @@ fn the_maps_and_the_images_have_limits() {
     sections[0x86..0x88].copy_from_slice(&512u16.to_le_bytes());
     expect(0, &["--maps", &folder.maps(&sections), &data]);
     sections[0x86..0x88].copy_from_slice(&513u16.to_le_bytes());
-    fails(
-        &["--maps", &folder.maps(&sections), &data],
-        "can't read it as a PE image",
-    );
+    let (out, err) = expect(1, &["--maps", &folder.maps(&sections), &data]);
+    assert_eq!(out, "");
+    assert!(err.contains("couldn't read 1 of the 1 images"), "{err}");
 
     let exports: Vec<u32> = (0..(1 << 20) + 1).map(|i| CODE + i).collect();
     let maps = folder.maps(&image(&hot_code(), &exports, &[]));

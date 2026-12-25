@@ -316,10 +316,12 @@ impl<'a> Report<'a> {
             )?;
         }
         if self.unread > 0 {
+            let inside: u64 = self.running.values().map(|count| count.samples).sum();
             writeln!(
                 out,
-                "{} images couldn't be read, so their frames are missing",
-                self.unread
+                "{} images couldn't be read, so their frames are missing. {} of the samples ran outside the images read",
+                self.unread,
+                total.saturating_sub(inside)
             )?;
         }
         if !self.finished {
