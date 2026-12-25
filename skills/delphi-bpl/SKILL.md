@@ -30,6 +30,8 @@ Read only the file that matches the problem. Each one is self-contained.
   [references/running-process.md](references/running-process.md).
 - **A file written by `TWriter` or read by `TReader`.** See
   [references/stream-formats.md](references/stream-formats.md).
+- **The program keeps its rules in a database** (which screen edits a column, which query reads it,
+  which setting wins). See [references/database-apps.md](references/database-apps.md).
 
 ## Method
 
