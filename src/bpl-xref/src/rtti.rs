@@ -10,6 +10,7 @@ use std::mem::size_of;
 use memchr::memchr_iter;
 use object::pe;
 
+use crate::cfg::search_work;
 use crate::strings::{budgeted_sort, decode_cp1252, for_each_section_bytes, in_code};
 use crate::symbols::{
     ImportSlot, ImportTable, ImportTarget, Relocations, TableIssue, TableState, TableStatus,
@@ -73,9 +74,19 @@ impl VmtLayout {
 
 #[derive(Clone, Copy, Debug)]
 pub struct InterfaceEntry {
+    /// `None` when the entry holds only zeros, as for an interface that was
+    /// declared without a GUID.
     pub guid: Option<[u8; 16]>,
     pub vtable: Va,
-    pub flags: Option<u32>,
+    /// Offset in the instance of the pointer to `vtable`, as the file has it
+    /// and not checked against the size of the instance. The stubs of the
+    /// table take it back from the receiver, except those of an interface that
+    /// the class delegates to a field.
+    pub ioffset: u32,
+    /// What gives the interface when it is not the pointer in the instance.
+    /// Zero, a field (0xFF in the high byte), a virtual method (0xFE) or the
+    /// address of a method.
+    pub getter: u32,
 }
 
 #[derive(Clone, Debug)]
@@ -106,8 +117,18 @@ pub struct PublishedMethod {
 #[derive(Clone, Debug)]
 pub struct PublishedField {
     pub offset: u32,
+    /// Zero when the class table of the record does not give one.
+    class_cell: u32,
     pub name: Vec<u8>,
     pub class: Vec<u8>,
+}
+
+impl PublishedField {
+    /// The cell that names the class of the field, which is its identity.
+    /// `class` is only its name, and two classes can share it.
+    pub fn class_cell(&self) -> Option<Va> {
+        (self.class_cell != 0).then_some(Va(u64::from(self.class_cell)))
+    }
 }
 
 pub struct MethodTable {
@@ -164,9 +185,16 @@ pub struct ClassIndex {
 }
 
 impl ClassIndex {
-    pub fn discover(image: &PeView<'_>, budget: &mut Budget) -> Result<Self> {
+    pub fn discover<'a>(image: &PeView<'a>, budget: &mut Budget) -> Result<Self> {
+        // The reads of the scan and of each class pay for their searches here,
+        // and `read_span` for the bytes alone.
+        let section_work = section_work(image);
         let mut old = Vec::new();
         let mut modern = Vec::new();
+        // The part of the image that held the last address relocated. Those of
+        // a table are neighbours, so one search serves many of them, and one
+        // out of it pays for another.
+        let mut part: (Rva, &'a [u8]) = (Rva(0), &[]);
         let (source, relocation_state, relocation_issues) =
             match image.directory(pe::IMAGE_DIRECTORY_ENTRY_BASERELOC) {
                 Ok(None) => (
@@ -176,10 +204,22 @@ impl ClassIndex {
                 ),
                 Ok(Some(_)) => {
                     let status = Relocations::scan_highlow(image, budget, |budget, rva| {
-                        let va = Va(image.image_base().0 + u64::from(rva.0));
-                        let Some(value) = read_u32_at(image, va, budget)? else {
+                        let from = |(first, bytes): (Rva, &'a [u8])| {
+                            let at = rva.0.checked_sub(first.0)?;
+                            bytes.get(at as usize..).filter(|rest| !rest.is_empty())
+                        };
+                        let mut rest = from(part);
+                        if rest.is_none() {
+                            budget.work(section_work)?;
+                            part = image.mapped_part(rva).unwrap_or((Rva(0), &[]));
+                            rest = from(part);
+                        }
+                        let Some(raw) = rest.and_then(|rest| rest.first_chunk::<4>()) else {
                             return Ok(());
                         };
+                        budget.work(raw.len() as u64)?;
+                        let va = Va(image.image_base().0 + u64::from(rva.0));
+                        let value = u32::from_le_bytes(*raw);
                         consider(image, va, value, &mut old, &mut modern, budget)
                     })?;
                     let mut issues = Vec::new();
@@ -196,6 +236,7 @@ impl ClassIndex {
                 Err(err) => return Err(err),
             };
         if source == CandidateSource::AlignedDwords {
+            budget.work(section_work * image.sections().len() as u64)?;
             for_each_section_bytes(image, false, budget, |budget, va0, bytes| {
                 let len = bytes.len() & !3;
                 if len == 0 {
@@ -221,6 +262,9 @@ impl ClassIndex {
         let mut classes = Vec::new();
         budget.allocate(&mut classes, candidates.len())?;
         for (vmt, name) in candidates {
+            // The three reads of its interfaces and the eight fields of its
+            // structure that `build_marks` reads.
+            budget.work(11 * section_work)?;
             let (interfaces, interface_status) = read_interfaces(image, vmt, offsets, budget)?;
             budget.work(name.len() as u64)?;
             budget.reserve(name.len() as u64)?;
@@ -292,11 +336,79 @@ impl ClassIndex {
     }
 
     pub fn class(&self, vmt: Va) -> Option<&ClassEntry> {
-        let index = self
-            .classes
-            .binary_search_by_key(&vmt, |class| class.vmt)
-            .ok()?;
-        self.classes.get(index)
+        self.classes.get(self.position(vmt)?)
+    }
+
+    /// Where the class at `vmt` is in [`ClassIndex::classes`]. The search is
+    /// not charged by the index.
+    pub(crate) fn position(&self, vmt: Va) -> Option<usize> {
+        self.classes
+            .binary_search_by_key(&vmt, |class| {
+                crate::look();
+                class.vmt
+            })
+            .ok()
+    }
+
+    /// Visits the field for the parent of each structure of `image` with the
+    /// shape of a class that the index does not have. The index takes one
+    /// layout for the whole image and only names of printable ASCII, and it
+    /// looks only at the addresses relocated or, without relocations, at
+    /// aligned dwords. A candidate here has either layout, any name and any
+    /// address, since an image that loads at its own base runs without the
+    /// relocation of a class. It is not necessarily a class.
+    pub(crate) fn visit_unseen(
+        &self,
+        image: &PeView<'_>,
+        budget: &mut Budget,
+        mut visit: impl FnMut(&mut Budget, Va) -> Result<()>,
+    ) -> Result<()> {
+        let section_work = section_work(image);
+        let index_work = search_work(self.classes.len());
+        let mut consider = |budget: &mut Budget, va: Va, value: u32| -> Result<()> {
+            let vmt = Va(u64::from(value));
+            for layout in [VmtLayout::Delphi2To2007, VmtLayout::Delphi2009OrLater] {
+                let offsets = layout.offsets();
+                let at = |offset: i32| vmt.0.checked_add_signed(i64::from(offset)).map(Va);
+                if at(offsets.self_) != Some(va) {
+                    continue;
+                }
+                budget.work(index_work)?;
+                if layout == self.layout && self.position(vmt).is_some() {
+                    continue;
+                }
+                // The sections of the field for its name and of the name.
+                // Each part of a class is read alone, since two sections side
+                // by side can share one.
+                budget.work(2 * section_work)?;
+                if has_name(image, vmt, offsets.name, budget)?
+                    && let Some(field) = at(offsets.parent)
+                {
+                    visit(budget, field)?;
+                }
+            }
+            Ok(())
+        };
+        budget.work(1 + image.sections().len() as u64)?;
+        for (first, bytes) in image.mapped_parts() {
+            budget.work(bytes.len() as u64)?;
+            let first = image.image_base().0 + u64::from(first.0);
+            for (at, raw) in bytes.array_windows::<4>().enumerate() {
+                crate::look();
+                let va = Va(first + at as u64);
+                consider(budget, va, u32::from_le_bytes(*raw))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether the scan read every pointer that can mark a class. Damaged
+    /// relocations hide some of them.
+    pub(crate) fn is_complete(&self) -> bool {
+        matches!(
+            self.relocation_state,
+            TableState::Absent | TableState::Complete
+        )
     }
 
     pub fn find(&self, name: &str, budget: &mut Budget) -> Result<Vec<&ClassEntry>> {
@@ -387,8 +499,7 @@ impl ClassIndex {
         let mut imported = None;
         while let Some(va) = current {
             budget.work(1)?;
-            budget.reserve((size_of::<u64>() * 2 + 16) as u64)?;
-            seen.try_reserve(1).map_err(|_| Error::Allocation)?;
+            reserve_one(&mut seen, budget)?;
             if !seen.insert(va.0) {
                 status.damage(TableIssue::Ancestry);
                 break;
@@ -538,6 +649,7 @@ impl ClassIndex {
         };
         let count = u16::from_le_bytes([header[0], header[1]]);
         let class_table = u32::from_le_bytes([header[2], header[3], header[4], header[5]]);
+        let mut cells: &[[u8; 4]] = &[];
         let mut types = Vec::new();
         if class_table != 0 {
             class_status.present();
@@ -549,8 +661,9 @@ impl ClassIndex {
                     .and_then(|value| value.checked_add(2))
                     && let Some(raw) = read_span(image, class_table, total, budget)?
                 {
-                    for raw in raw[2..].as_chunks::<4>().0 {
-                        let cell = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+                    cells = raw[2..].as_chunks::<4>().0;
+                    for &cell in cells {
+                        let cell = u32::from_le_bytes(cell);
                         let name =
                             match class_name_in(self, image, imports, Va(u64::from(cell)), budget)?
                             {
@@ -619,6 +732,7 @@ impl ClassIndex {
                 &mut fields,
                 PublishedField {
                     offset: field_offset,
+                    class_cell: cells.get(index).map_or(0, |&cell| u32::from_le_bytes(cell)),
                     name,
                     class,
                 },
@@ -636,6 +750,11 @@ impl ClassIndex {
 
     pub fn parent_offset(&self) -> i32 {
         self.layout.offsets().parent
+    }
+
+    /// Offset from a VMT to the first field of its structure.
+    pub(crate) fn self_offset(&self) -> i32 {
+        self.layout.offsets().self_
     }
 
     pub fn vmt_end(&self, vmt: Va) -> Option<Va> {
@@ -1083,19 +1202,32 @@ fn consider(
         return Ok(());
     }
     let vmt = Va(u64::from(value));
-    if va.0.checked_add(0x4C) == Some(vmt.0)
+    let distance = vmt.0.checked_sub(va.0);
+    if !matches!(distance, Some(0x4C | 0x58)) {
+        return Ok(());
+    }
+    // The structure, the field for its name, the length of the name and the
+    // name.
+    budget.work(4 * section_work(image))?;
+    if distance == Some(0x4C)
         && vmt_header_valid(image, vmt, DELPHI_2_TO_2007, budget)?
         && let Some(name) = class_name_at(image, vmt, DELPHI_2_TO_2007.name, budget)?
     {
         budget.push(old, (vmt, name))?;
     }
-    if va.0.checked_add(0x58) == Some(vmt.0)
+    if distance == Some(0x58)
         && vmt_header_valid(image, vmt, DELPHI_2009_OR_LATER, budget)?
         && let Some(name) = class_name_at(image, vmt, DELPHI_2009_OR_LATER.name, budget)?
     {
         budget.push(modern, (vmt, name))?;
     }
     Ok(())
+}
+
+/// Work of finding the bytes at an address, a search of the sections with a
+/// look at the address and one at the section found.
+pub(crate) fn section_work(image: &PeView<'_>) -> u64 {
+    search_work(image.sections().len()) + 2
 }
 
 fn vmt_header_valid(
@@ -1145,6 +1277,15 @@ fn class_name_at(
         return Ok(None);
     };
     ident_at(image, Va(u64::from(name)), budget)
+}
+
+/// Whether the file has a name, which can be empty and can go on into the
+/// next section.
+fn has_name(image: &PeView<'_>, vmt: Va, offset: i32, budget: &mut Budget) -> Result<bool> {
+    let Some(name) = field_u32(image, vmt, offset, budget)? else {
+        return Ok(false);
+    };
+    Ok(read_span(image, Va(u64::from(name)), 1, budget)?.is_some())
 }
 
 fn ident_at(image: &PeView<'_>, va: Va, budget: &mut Budget) -> Result<Option<Vec<u8>>> {
@@ -1230,13 +1371,13 @@ fn read_interfaces(
         }
         let mut guid = [0u8; 16];
         guid.copy_from_slice(&entry[..16]);
-        let flags = u32::from_le_bytes([entry[20], entry[21], entry[22], entry[23]]);
         budget.push(
             &mut entries,
             InterfaceEntry {
-                guid: Some(guid),
+                guid: (guid != [0; 16]).then_some(guid),
                 vtable: Va(u64::from(vtable)),
-                flags: Some(flags),
+                ioffset: u32::from_le_bytes([entry[20], entry[21], entry[22], entry[23]]),
+                getter: u32::from_le_bytes([entry[24], entry[25], entry[26], entry[27]]),
             },
         )?;
     }
@@ -1308,6 +1449,29 @@ fn class_name_in(
     })
 }
 
+/// Upper bound of the heap of a hash table with room for `capacity` entries
+/// of `size` bytes. The table has a power of two of buckets and at least
+/// seven eighths of them can be used. Each bucket has an entry and one control
+/// byte, besides one more group of control bytes and the alignment.
+fn table_bytes(capacity: usize, size: usize) -> u64 {
+    let buckets = (capacity as u64)
+        .saturating_add(capacity as u64 / 7)
+        .saturating_add(1);
+    buckets.saturating_mul(size as u64 + 1).saturating_add(32)
+}
+
+/// Makes room for one more address. A full table is replaced by one with
+/// twice the buckets, whose memory is charged whole before it exists, since
+/// both are there while the entries move.
+fn reserve_one(seen: &mut HashSet<u64>, budget: &mut Budget) -> Result<()> {
+    if seen.len() < seen.capacity() {
+        return Ok(());
+    }
+    let next = (2 * seen.capacity() + 1).max(3);
+    budget.reserve(table_bytes(next, size_of::<u64>()))?;
+    seen.try_reserve(1).map_err(|_| Error::Allocation)
+}
+
 fn import_at<'a>(
     image: &PeView<'_>,
     imports: &ImportTable<'a>,
@@ -1364,7 +1528,7 @@ fn field_u32(image: &PeView<'_>, vmt: Va, offset: i32, budget: &mut Budget) -> R
     read_u32_at(image, Va(slot), budget)
 }
 
-fn read_u32_at(image: &PeView<'_>, va: Va, budget: &mut Budget) -> Result<Option<u32>> {
+pub(crate) fn read_u32_at(image: &PeView<'_>, va: Va, budget: &mut Budget) -> Result<Option<u32>> {
     let Some(raw) = read_span(image, va, 4, budget)? else {
         return Ok(None);
     };
@@ -1475,6 +1639,37 @@ fn suffix_matches(name: &[u8], query: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The budget counts these records by their size, so another size would
+    /// move the point where a command that runs out of memory stops.
+    #[test]
+    fn the_records_of_a_class_have_the_size_that_the_quotas_expect() {
+        assert_eq!(size_of::<PublishedField>(), 56);
+        assert_eq!(size_of::<InterfaceEntry>(), 40);
+    }
+
+    /// Every table that a set of addresses goes through is charged before it
+    /// exists, together with the one that it replaces.
+    #[test]
+    fn a_set_of_addresses_pays_for_each_table_that_it_has() {
+        let mut budget = Budget::default();
+        let mut seen = HashSet::new();
+        let mut paid = 0;
+        for address in 0..14_337u64 {
+            let before = table_bytes(seen.capacity(), size_of::<u64>());
+            crate::test_alloc::start();
+            reserve_one(&mut seen, &mut budget).unwrap();
+            assert!(seen.insert(address));
+            let peak = crate::test_alloc::stop().peak_real as u64;
+            let charged = budget.used().memory_bytes - paid;
+            paid += charged;
+            assert!(peak <= charged, "{address}: {peak} bytes for {charged}");
+            assert!(table_bytes(seen.capacity(), size_of::<u64>()) <= before.max(charged));
+            // The bound is not loose, so that a deep line still fits.
+            assert!(charged <= 2 * peak, "{address}: {charged} for {peak}");
+        }
+        assert!(paid > 0);
+    }
 
     #[test]
     fn imported_class_returns_the_last_segment() {

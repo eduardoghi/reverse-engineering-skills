@@ -426,6 +426,64 @@ for absent classes and types, and escape names from the file before writing. Vir
 slot and interface metadata are exposed through `ClassIndex` for the later `vcall`
 stage; call resolution is not implemented here.
 
+## Images and classes
+
+`ImageSet` holds the imports, the exports and the classes of the images of one analysis, all
+charged to one budget. It builds no code index and no flow, and it takes only PE32 images. An
+image given twice counts once. Its `ImageId` finds the repeated one and the bytes confirm it, so
+two files that share a digest are an error and never one image.
+
+An import names a module, which is looked up without case among the names that the images give
+themselves in their export directories. An import that leads to no address of the set says why:
+
+- no image has the name of the module, or more than one has it
+- the module does not export the symbol, which only a complete export table can say
+- the module exports the name more than once and not always at the same address
+- the module takes the symbol from another one, since forwarders are not followed
+- the export table is damaged where the symbol should be
+
+A cell is read from the file only when no import fills a byte of it, because the loader replaces
+what the file has there. When the import table is damaged, a lost import could fill any cell, so
+none is read.
+
+`ClassWorld` ties each class to its parent. A class is its VMT in its image and its name is only
+text, because two units can have a class of the same name and a search by name would join their
+descendants. The cell in `vmtParent` names the parent, in the same image or by an import. A
+published field keeps the cell that names its class for the same reason. Every link of a cycle of
+parents is cut, so the answer does not depend on where a walk starts.
+
+The files cannot prove that the image given for a module is the one that will be loaded, which can
+be another version of it. An answer that goes through an import says so in its `ProgramSet`, with
+`given-modules`, and `assert_under` gives the fact only to who accepts that. The parent, the last
+known class of a line, whether a class descends from another and the list of the classes below one
+have each their own set, with the imports on the way of that answer and no other.
+
+A list of the classes below another says why it may lack some. A class of another module names its
+parent by an import, so only a class below an exported one can be out of the images. The list is
+open when:
+
+- `exported`, the class or one known to descend from it is imported or exported, by any address of
+  its structure or by a cell with the address of its VMT, or the export table is damaged
+- `invalid-line`, a class of the images has a parent cell that names no class
+- `unseen-classes`, the relocations of an image are damaged, its file ends before the bytes that a
+  section declares, or something in it has the shape of a class that `ClassIndex` does not have and
+  a known class as its parent
+
+`ClassIndex` takes only names of printable ASCII, one VMT layout for the whole image, and only the
+relocated addresses or, without relocations, the aligned dwords. `ClassWorld` looks again without
+these conditions at every byte that the file has for the headers and the sections, in a scan of its
+own that the commands do not run. `Descendants::complete_under` gives the list only when it is not
+open.
+
+A closed list still supposes one thing of the images, which holds for the whole tool and which the
+answers do not repeat. Every class has the shape of a VMT in one of the two layouts, with its bytes
+in the file. The shape is a first cell with the address of the VMT, a name and a field for the
+parent, each of these dwords whole in the headers or in one section. So are the cell that the field
+for the parent leads to and each exported dword that has a VMT. What has that shape but no known
+class as its parent opens nothing, since any large image has such data. Under that condition a
+class that was not found but descends from a known one opens the list all the same, because the
+first one below the known class has it as its parent.
+
 ## Borland names and Delphi signatures
 
 `abi::signature` decodes a Borland decorated name (`@Unit@Class@Member$qqr...`) and lays out

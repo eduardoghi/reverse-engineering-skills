@@ -309,28 +309,64 @@ impl<'a> ExportTable<'a> {
 
     /// First matching name in the name pointer table. Names are case sensitive.
     pub fn by_name(&self, name: &[u8], budget: &mut Budget) -> Result<Option<ExportName<'a>>> {
+        let mut first = None;
+        self.visit_name(name, budget, |entry, _| {
+            first = Some(entry);
+            Ok(false)
+        })?;
+        Ok(first)
+    }
+
+    /// Visits the entries of `name`, which a table can repeat, in the order
+    /// of the name pointer table and until `visit` returns `false`. The
+    /// search of the first one is not charged.
+    pub(crate) fn visit_name(
+        &self,
+        name: &[u8],
+        budget: &mut Budget,
+        mut visit: impl FnMut(ExportName<'a>, &mut Budget) -> Result<bool>,
+    ) -> Result<()> {
         if name.len() >= MAX_NAME {
-            return Ok(None);
+            return Ok(());
         }
         budget.work(name.len() as u64 + 1)?;
         let hash = self.name_hash.hash_one(name);
-        let first = self.by_name.partition_point(|&(key, _)| key < hash);
+        let first = self.by_name.partition_point(|&(key, _)| {
+            crate::look();
+            key < hash
+        });
         for &(_, index) in self.by_name[first..]
             .iter()
             .take_while(|&&(key, _)| key == hash)
         {
             let candidate = self.names[index as usize];
             budget.work(name.len().min(candidate.name.len()) as u64 + 1)?;
-            if candidate.name == name {
-                return Ok(Some(candidate));
+            if candidate.name == name && !visit(candidate, budget)? {
+                break;
             }
         }
-        Ok(None)
+        Ok(())
+    }
+
+    /// The address of each export that has one, in order.
+    pub(crate) fn addresses(&self) -> impl Iterator<Item = Rva> + '_ {
+        self.by_rva.iter().map(|&(rva, _)| rva)
     }
 
     /// Addresses that a search of [`ExportTable::ordinals_at`] goes through.
     pub(crate) fn address_records(&self) -> usize {
         self.by_rva.len()
+    }
+
+    /// Whether an export has its address from `first` to `last`, both
+    /// included. The search is not charged.
+    pub(crate) fn exports_in(&self, first: Rva, last: Rva) -> bool {
+        let start = self.by_rva.partition_point(|&(key, _)| {
+            crate::look();
+            key < first
+        });
+        crate::look();
+        self.by_rva.get(start).is_some_and(|&(key, _)| key <= last)
     }
 
     pub fn ordinals_at(&self, rva: Rva) -> impl Iterator<Item = u32> + '_ {
