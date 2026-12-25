@@ -537,10 +537,28 @@ compatibility checks. The parser models a bounded static view of image mappings.
 
 The script uses the exact toolchain in `rust-toolchain.toml` and Cargo's locked
 resolver. `--offline` requires the toolchain and crate cache to be provisioned.
-`--verify` builds from two source trees with remapped paths and compares SHA-256
-on the same host and toolchain. CI exercises this check on Ubuntu and builds and
-tests the executable on Ubuntu and Windows. The development executable runs
-without Cargo or Python.
+
+The executables are meant to hold no path of the machine that built them, so the
+script remaps the source tree to `/bpl-xref`, the cargo home to `/cargo` and the
+standard library sources that the `rust-src` component installs to
+`/rustc/<commit>`, the name they have without it. These remaps are the only flags
+`rustc` gets. `RUSTFLAGS`,
+`CARGO_ENCODED_RUSTFLAGS` and the `rustflags` of config files are left out, so a
+flag such as `target-cpu=native` on one machine never reaches the executables. A
+different linker is set with `target.<triple>.linker`, which is not a flag and
+still applies.
+
+`--check-paths` fails if an executable holds the source tree, the cargo home, the
+rustup home, the sysroot, the home or the temporary build directory, or any path under a
+`home`, `Users`, `.cargo` or `.rustup` directory, in 8 bits or in UTF-16 and with
+either separator. The message names the kind of path and never the path. A
+directory already called `/cargo` or `/bpl-xref` is not searched, since the remaps
+write that name.
+
+`--verify` runs that check, then builds from two source trees and compares SHA-256
+on the same host and toolchain. CI runs `--verify` on Ubuntu and `--check-paths`
+on Windows, where two builds are not compared, and tests the crate on both. The
+development executable runs without Cargo or Python.
 
 ```sh
 cd src/bpl-xref
@@ -548,6 +566,25 @@ cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 ```
+
+## Third-party notices
+
+`THIRD-PARTY-NOTICES` carries the license of every crate in `Cargo.lock`, taken
+under MIT, and of the Unicode data behind `src/unicode_printable.rs`. It has to
+accompany a copy of the executables. The notices of the Rust standard library and
+of the C runtime are not in the file. After a change of `Cargo.lock` or of that
+table, write it again with `python src/bpl-xref/notices.py`, which reads the crate
+sources Cargo downloaded. The Python test suite compares the file with what the
+script writes.
+
+A crate gets its `LICENSE-MIT` and the lines of its `src/` that open a `//`, `///`
+or `//!` comment with `Copyright`. A crate with no legal file at all and such a line
+gets the standard MIT text with it. The script stops at a crate in any other case,
+at one that is not offered under MIT, and at one holding a file named `LICENSE*`,
+`LICENCE*`, `COPYING*`, `COPYRIGHT*`, `NOTICE*` or `UNLICENSE*`, Rust sources
+aside, other than `LICENSE-MIT`, `LICENSE-APACHE`, `COPYING` and `UNLICENSE` at
+its root. The last three are taken to state the other licenses of the crate and are
+not read.
 
 ## CFG
 
