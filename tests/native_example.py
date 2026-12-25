@@ -194,10 +194,18 @@ class LauncherTests(ExampleTests):
         self.hide(self.executable)
         missing = self.launch("one", **self.STARTS)
         self.assertEqual(missing[:2], (127, ""))
-        self.assertIn(f"{TOOL}: there is no working executable for ", missing[2])
-        self.assertIn("build.py", missing[2])
+        self.assertRegex(missing[2], f"^{TOOL}: there is no working executable for [^\n]+build.py[^\n]+[.]"
+                                     " To run the Python version, set EXAMPLE_TOOL_BACKEND=python\n$")
         self.fall_back()
         self.assertEqual(self.launch("one", EXAMPLE_TOOL_BACKEND="rust"), missing)
+
+    def test_a_tool_without_a_python_version_does_not_offer_it(self):
+        self.hide(self.executable)
+        self.hide(self.root / "src" / TOOL / "reference" / TOOL)
+        status, out, text = self.launch("one")
+        self.assertEqual((status, out), (127, ""))
+        self.assertIn("build.py", text)
+        self.assertNotIn("_BACKEND", text)
 
     def test_an_installed_executable_that_is_gone_is_said_in_every_call(self):
         place = self.fall_back()
@@ -210,6 +218,9 @@ class LauncherTests(ExampleTests):
         self.hide(self.executable)
         self.assertIn(f"{TOOL}: the executable for ", self.in_python(place, said=1))
         self.in_python(place, said=1)
+        status, out, text = self.launch("one", EXAMPLE_TOOL_BACKEND="rust")
+        self.assertEqual((status, out), (127, ""))
+        self.assertIn("missing or damaged. Install the plugin again. To run the Python version, set ", text)
         self.in_python(place, said=0, EXAMPLE_TOOL_BACKEND="python")
         self.assertEqual(list(place.iterdir()), [])
 

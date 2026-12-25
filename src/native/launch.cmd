@@ -38,17 +38,31 @@ set "native_script="
 goto last
 
 :missing
-if "%native_backend%"=="rust" (
-    >&2 echo %native_tool%: there is no working executable for Windows. To build it, which needs Rust, run: python "%native_source%\native\build.py" %native_tool%
-    exit /b 127
-)
+set "native_missing=there is no working executable for Windows"
+set native_build=. To build it, which needs Rust, run: python "%native_source%\native\build.py" %native_tool%
+if not exist "%native_bin%native\release.json" goto report
+set "native_missing=the executable for Windows is missing or damaged"
+set "native_build=. Install the plugin again"
+:report
+if "%native_backend%"=="rust" goto refuse
 if not defined native_python (
-    >&2 echo %native_tool%: there is no working executable for Windows, and python.exe is not on PATH to run the Python version
+    >&2 echo %native_tool%: %native_missing%, and python.exe is not on PATH to run the Python version
     exit /b 127
 )
 if not exist "%native_bin%native\release.json" goto copy
->&2 echo %native_tool%: the executable for Windows is missing or damaged, so the Python version runs. Install the plugin again
+>&2 echo %native_tool%: %native_missing%, so the Python version runs%native_build%
 goto python
+
+:refuse
+set "native_other="
+if not exist "%native_reference%" goto refused
+rem The name of the variable, in the capitals of the documentation.
+set "native_name=%native_tool:-=_%"
+for %%L in (A B C D E F G H I J K L M N O P Q R S T U V W X Y Z) do call set "native_name=%%native_name:%%L=%%L%%"
+set "native_other=. To run the Python version, set %native_name%_BACKEND=python"
+:refused
+>&2 echo %native_tool%: %native_missing%%native_build%%native_other%
+exit /b 127
 
 rem Nobody expects an executable in a copy that isn't a release, so only the first call says it. A directory
 rem remembers that, and where it can't be created every call says it.
@@ -56,11 +70,11 @@ rem remembers that, and where it can't be created every call says it.
 set "native_once="
 if not defined TEMP goto unbuilt
 if not exist "%TEMP%\" goto unbuilt
-mkdir "%TEMP%\%native_tool%-python" 2>nul && set "native_once= This is said once."
+mkdir "%TEMP%\%native_tool%-python" 2>nul && set "native_once=. This is said once"
 if defined native_once goto unbuilt
 if exist "%TEMP%\%native_tool%-python\" goto python
 :unbuilt
->&2 echo %native_tool%: there is no working executable for Windows, so the Python version runs.%native_once% To build it, which needs Rust, run: python "%native_source%\native\build.py" %native_tool%
+>&2 echo %native_tool%: %native_missing%, so the Python version runs%native_once%%native_build%
 
 :python
 if not exist "%native_reference%" (

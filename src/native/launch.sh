@@ -93,15 +93,22 @@ launch() {
             fi
             exec "$exe" "$@"
         fi
-        missing="there is no working executable for $machine"
-        [ "$backend" = rust-or-python ] || refuse "$missing$build"
+        missing="there is no working executable for $machine" damaged=''
+        if [ -n "$released" ] && [ -e "$native/release.json" ]; then
+            damaged=yes missing="the executable for $machine is missing or damaged" build='. Install the plugin again'
+        fi
+        if [ "$backend" = rust ]; then
+            [ ! -f "$reference" ] ||
+                build="$build. To run the Python version, set $(echo "$tool" | tr 'a-z-' 'A-Z_')_BACKEND=python"
+            refuse "$missing$build"
+        fi
         command -v "$python" >/dev/null || refuse "$missing, and $python is not on PATH to run the Python version"
-        if ! [ -e "$native/release.json" ]; then
-            say_once "$build"
-        elif [ -z "$released" ]; then
-            say_once ""
+        if [ -n "$damaged" ]; then
+            say "$missing, so the Python version runs$build"
+        elif [ -e "$native/release.json" ]; then
+            say_once ''
         else
-            say "the executable for $machine is missing or damaged, so the Python version runs. Install the plugin again"
+            say_once "$build"
         fi
     fi
 
