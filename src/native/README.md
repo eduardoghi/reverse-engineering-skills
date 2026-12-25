@@ -1,7 +1,8 @@
 # Tools written in Rust
 
 This directory builds, tests and launches the tools whose source is a crate in `src/<tool>/`. A crate belongs here
-when its `Cargo.toml` has a `[package.metadata.native]` table. `bpl-xref` has its own scripts and is not one of them.
+when its `Cargo.toml` has a `[package.metadata.native]` table. `bpl-xref` and `pe-emu` have scripts of their own
+and are not among them.
 
 | File | What it does |
 | --- | --- |
@@ -27,6 +28,10 @@ An executable is refused when it holds a path of the machine that built it, or a
 Windows. The flags of `rustc` and the release profile in the environment and in the Cargo configuration are left out.
 On Linux the executable needs the glibc of the machine that built it, and `--max-glibc 2.28` refuses one that needs a
 newer version.
+
+The bytes depend on the C compiler and the libraries of the machine. The ones of a release come from
+`src/release/container.py`, where these are pinned too. For Windows it passes `--self-contained`, which links with
+`rust-lld` and the C runtime that Rust publishes.
 
 A record of the source and of the bytes is written beside the executable. In a clone the launchers compare it with
 what is there and refuse an executable that was built from another version or put there by hand. A copy without
@@ -64,7 +69,15 @@ Run `python3 src/native/notices.py <tool>`. A text file that the crate includes 
 While `bin/<tool>` is the Python tool, nothing uses the executable but the tests. To switch, the Python code moves to
 `src/<tool>/reference/<tool>` and `bin/` gets the two launchers of `tests/fixtures/native/example/bin`, with the name of
 the tool and `eol=lf` for the shell script. They run the executable, and `<TOOL>_BACKEND=python` or `rust` picks one
-side. Nothing falls back to Python unless the launcher says `rust-or-python`, and then with a warning.
+side.
+
+Nothing falls back to Python unless the launcher says `rust-or-python`, and then a line on stderr says it. Where nobody
+expects an executable, only the first call says it, and an empty directory, `<tool>-python-<uid>` in the temporary one,
+remembers that. This is a system that the releases don't have, or a copy that isn't a release, such as a clone where
+nothing was built or a plugin installed from this repository. A release has `bin/native/release.json`, and when an
+executable of one is missing or empty, every call says it. An executable that is there and doesn't start, as on Alpine
+or with a glibc older than the one it was built for, is an error and never a fallback, and `<TOOL>_BACKEND=python` picks
+the other side without a message.
 
 ## Tests
 
