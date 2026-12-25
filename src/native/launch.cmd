@@ -16,7 +16,16 @@ exit /b 127
 
 :rust
 if not exist "%native_exe%" goto missing
-for %%F in ("%native_exe%") do if "%%~zF"=="0" goto missing
+if exist "%native_exe%\" goto missing
+rem An executable starts with MZ. The two letters can be anything in a damaged file, so cmd must not parse them.
+set "native_start="
+2>nul (set /p "native_start=" <"%native_exe%")
+setlocal EnableDelayedExpansion
+if "!native_start:~0,2!"=="MZ" (endlocal & goto started)
+endlocal
+rem This redirection only fails for a file that the user can't read, and the system decides about that one.
+2>nul (<"%native_exe%" (call )) && goto missing
+:started
 if not exist "%native_bin%..\.git" goto run
 if not defined native_python goto nopython
 "%native_python%" -I -S "%native_source%\native\build.py" --check --target windows-amd64 %native_tool% >&2 || exit /b 127
@@ -27,11 +36,11 @@ goto last
 
 :missing
 if "%native_backend%"=="rust" (
-    >&2 echo %native_tool%: there is no executable for Windows. To build it, which needs Rust, run: python "%native_source%\native\build.py" %native_tool%
+    >&2 echo %native_tool%: there is no working executable for Windows. To build it, which needs Rust, run: python "%native_source%\native\build.py" %native_tool%
     exit /b 127
 )
 if not defined native_python (
-    >&2 echo %native_tool%: there is no executable for Windows, and python.exe is not on PATH to run the Python version
+    >&2 echo %native_tool%: there is no working executable for Windows, and python.exe is not on PATH to run the Python version
     exit /b 127
 )
 if not exist "%native_bin%native\release.json" goto copy
@@ -48,7 +57,7 @@ mkdir "%TEMP%\%native_tool%-python" 2>nul && set "native_once= This is said once
 if defined native_once goto unbuilt
 if exist "%TEMP%\%native_tool%-python\" goto python
 :unbuilt
->&2 echo %native_tool%: there is no executable for Windows, so the Python version runs.%native_once% To build it, which needs Rust, run: python "%native_source%\native\build.py" %native_tool%
+>&2 echo %native_tool%: there is no working executable for Windows, so the Python version runs.%native_once% To build it, which needs Rust, run: python "%native_source%\native\build.py" %native_tool%
 
 :python
 if not exist "%native_reference%" (

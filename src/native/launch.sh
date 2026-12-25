@@ -11,8 +11,8 @@
 # the releases don't have.
 #
 # The executable replaces the shell, so signals and the exit status are the ones of the tool. The status is 127
-# when nothing ran, or 126 when the system can't start the file, because the tools use 1 and 2 for what they
-# found in one.
+# when nothing ran, because the tools use 1 and 2 for what they found in a file. When the system can't start the
+# executable the status is the one of the system, which is 1 or 127 where glibc is older than the executable needs.
 # shellcheck shell=sh
 
 say() {
@@ -38,6 +38,21 @@ say_once() {
         fi
     fi
     say "$missing, so the Python version runs$once$1"
+}
+
+# Whether $exe starts as an executable of its system does. A shell takes any other file for a script, and one that
+# has only blank lines, or in busybox only zeros, for a script that worked. `read` starts no process, and it stops at
+# the first line break. A file that the user can't read is left to the system, and no shell can take it for a script.
+is_executable() {
+    start=''
+    [ -f "$exe" ] && [ -x "$exe" ] || return 1
+    [ -r "$exe" ] || return 0
+    IFS= read -r start <"$exe"
+    case $target:$start in
+        # No release has an executable for macOS, and there any first line will do.
+        linux-*:?ELF* | windows-*:MZ* | darwin-*:?*) ;;
+        *) return 1 ;;
+    esac
 }
 
 launch() {
@@ -69,8 +84,7 @@ launch() {
 
     if [ "$backend" != python ]; then
         exe=$native/$target/$tool$suffix
-        # A shell takes an empty file for a script that does nothing, and that would be a success.
-        if [ -f "$exe" ] && [ -x "$exe" ] && [ -s "$exe" ]; then
+        if is_executable; then
             # Only a clone can hold an executable that was built from another version of the source.
             if [ -e "$bin/../.git" ]; then
                 command -v "$python" >/dev/null || refuse "$python is not on PATH"
@@ -79,7 +93,7 @@ launch() {
             fi
             exec "$exe" "$@"
         fi
-        missing="there is no executable for $machine"
+        missing="there is no working executable for $machine"
         [ "$backend" = rust-or-python ] || refuse "$missing$build"
         command -v "$python" >/dev/null || refuse "$missing, and $python is not on PATH to run the Python version"
         if ! [ -e "$native/release.json" ]; then

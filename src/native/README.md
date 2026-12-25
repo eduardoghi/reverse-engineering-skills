@@ -75,9 +75,10 @@ Nothing falls back to Python unless the launcher says `rust-or-python`, and then
 expects an executable, only the first call says it, and an empty directory, `<tool>-python-<uid>` in the temporary one,
 remembers that. This is a system that the releases don't have, or a copy that isn't a release, such as a clone where
 nothing was built or a plugin installed from this repository. A release has `bin/native/release.json`, and when an
-executable of one is missing or empty, every call says it. An executable that is there and doesn't start, as on Alpine
-or with a glibc older than the one it was built for, is an error and never a fallback, and `<TOOL>_BACKEND=python` picks
-the other side without a message.
+executable of one is missing or damaged, every call says it. A file is damaged when its first bytes aren't the ones of
+an executable of the system. One that has them and that the system can't start, as on Alpine or with a glibc older than
+the one it was built for, is an error and never a fallback, and `<TOOL>_BACKEND=python` picks the other side without a
+message.
 
 ## Tests
 
