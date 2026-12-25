@@ -1,15 +1,20 @@
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::mem::size_of;
+use std::ops::Range;
 
 use memchr::{memchr_iter, memmem};
 
 mod describe;
+#[cfg(test)]
+#[path = "../tests/support/string_table.rs"]
+mod string_table;
 
 pub use self::describe::ReferenceSummary;
 pub(crate) use self::describe::{Describer, write_detail};
 use self::describe::{Plan, Reference};
 use crate::analysis::{Analysis, AnalysisError};
+use crate::cfg::search_work;
 use crate::dfm::{json_form, list_line, read_forms, safe_text, text_lines};
 use crate::events::EventResolver;
 use crate::rtti::{
@@ -267,6 +272,7 @@ fn plan_str(
     budget: &mut Budget,
 ) -> Result<bool> {
     let mut any_match = false;
+    let tables = Coverage::build(catalog.string_ranges.iter().copied(), budget)?;
     for needle in needles {
         let needle_repr = repr_with_budget(needle, budget)?;
         let mut holders = Vec::new();
@@ -282,6 +288,7 @@ fn plan_str(
                 budget.push(&mut holders, literal)?;
             }
         }
+        let interiors = literal_interiors(&holders, budget)?;
         let mut raw_matches = Vec::new();
         for encoding in [RawEncoding::Ansi, RawEncoding::Utf16] {
             if let Some(pattern) = encoding.encode(needle, budget)? {
@@ -291,23 +298,10 @@ fn plan_str(
                     let kind = literal_kind(image.data(), offset, pattern.len(), encoding);
                     budget.work(step as u64)?;
                     let terminated = terminated(image.data(), offset, pattern.len(), step);
-                    let mut in_table = false;
-                    if !catalog.string_ranges.is_empty() {
-                        budget.work((catalog.string_ranges.len() + 1) as u64)?;
-                        in_table = catalog
-                            .string_ranges
-                            .iter()
-                            .any(|&(lo, hi)| lo <= offset as u64 && (offset as u64) < hi);
-                    }
+                    let in_table = tables.holds(offset as u64, budget)?;
                     for rva in rvas_for_offset(image, offset as u64, budget)? {
                         let va = Va(image.image_base().0 + u64::from(rva.0));
-                        let mut in_holder = false;
-                        if !holders.is_empty() {
-                            budget.work((holders.len() + 1) as u64)?;
-                            in_holder = holders
-                                .iter()
-                                .any(|lit| lit.va < va && va.0 < lit.va.0 + lit.size as u64);
-                        }
+                        let in_holder = interiors.holds(va.0, budget)?;
                         if (kind.is_some() || terminated)
                             && !in_table
                             && !in_holder
@@ -413,6 +407,71 @@ fn plan_str(
         plan_resstrings(plan, image, catalog, index, resources, budget)?;
     }
     Ok(any_match)
+}
+
+/// The union of half-open ranges, kept as disjoint ascending ranges, so that
+/// asking whether one of them holds a point is a binary search.
+struct Coverage(Vec<(u64, u64)>);
+
+impl Coverage {
+    /// The union of `spans`, which may overlap, nest, touch, repeat or be
+    /// empty.
+    fn build(
+        spans: impl ExactSizeIterator<Item = (u64, u64)>,
+        budget: &mut Budget,
+    ) -> Result<Self> {
+        let count = spans.len();
+        let mut ranges = Vec::new();
+        budget.allocate(&mut ranges, count)?;
+        budget.work(count as u64)?;
+        ranges.extend(spans.filter(|&(lo, hi)| lo < hi));
+        // The order of the ranges comes from the file, so each comparison is
+        // paid before it is made.
+        budgeted_sort(&mut ranges, budget, |_, _| 1, |a, b| a.cmp(b))?;
+        budget.work(ranges.len() as u64)?;
+        ranges.dedup_by(|next, kept| {
+            let joins = next.0 <= kept.1;
+            if joins {
+                kept.1 = kept.1.max(next.1);
+            }
+            joins
+        });
+        Ok(Self(ranges))
+    }
+
+    fn holds(&self, point: u64, budget: &mut Budget) -> Result<bool> {
+        if self.0.is_empty() {
+            return Ok(false);
+        }
+        // The search, and one more look at the range that it finds.
+        budget.work(search_work(self.0.len()).saturating_add(1))?;
+        let after = self.0.partition_point(|&(lo, _)| {
+            crate::look();
+            lo <= point
+        });
+        // The ranges are disjoint, so only the last one that starts at or
+        // before the point may hold it.
+        Ok(after.checked_sub(1).is_some_and(|last| {
+            crate::look();
+            point < self.0[last].1
+        }))
+    }
+}
+
+/// The addresses of `literals` past the first byte of each one. A match that
+/// starts at one of them is part of the text of a literal, not a string of its
+/// own.
+fn literal_interiors(literals: &[&CatalogLiteral], budget: &mut Budget) -> Result<Coverage> {
+    Coverage::build(
+        literals.iter().map(|literal| {
+            let start = literal.va.0;
+            (
+                start.saturating_add(1),
+                start.saturating_add(literal.size as u64),
+            )
+        }),
+        budget,
+    )
 }
 
 /// The references of `(site, target)` pairs, `ref` in code and `ptr`
@@ -724,13 +783,7 @@ fn plan_resstrings(
             let rendered = repr_with_budget(&text.text, budget)?;
             budgeted_format(budget, rendered.len() + 5, || format!(" in {rendered}"))?
         };
-        let start = catalog
-            .resources
-            .partition_point(|other| other.id < text.id);
-        let end = catalog
-            .resources
-            .partition_point(|other| other.id <= text.id);
-        let languages = end - start;
+        let languages = entries_of(&catalog.resources, text.id, |other| other.id, budget)?.len();
         let language = if languages > 1 {
             match text.language {
                 Some(language) => {
@@ -754,9 +807,8 @@ fn plan_resstrings(
             )
         })?;
         out.line(budget, line)?;
-        let rec_start = catalog.records.partition_point(|&(id, _)| id < text.id);
-        let rec_end = catalog.records.partition_point(|&(id, _)| id <= text.id);
-        if rec_start == rec_end {
+        let records = entries_of(&catalog.records, text.id, |&(id, _)| id, budget)?;
+        if records.is_empty() {
             out.line(
                 budget,
                 "    no resourcestring record, the string table may not come from Delphi code"
@@ -764,9 +816,16 @@ fn plan_resstrings(
             )?;
             continue;
         }
-        for &(_, record_va) in &catalog.records[rec_start..rec_end] {
-            let rva = image.va_to_rva(record_va);
-            let name = rva.and_then(|rva| export_name(&catalog.export_names, rva));
+        // The search of a name, and one more look at the entry that it finds.
+        let name_search = search_work(catalog.export_names.len()).saturating_add(1);
+        for &(_, record_va) in &catalog.records[records] {
+            let name = match image.va_to_rva(record_va) {
+                Some(rva) => {
+                    budget.work(name_search)?;
+                    export_name(&catalog.export_names, rva)
+                }
+                None => None,
+            };
             if let Some(name) = name {
                 let rendered = budgeted_safe_bytes(name, budget)?;
                 let capacity = rendered.len().saturating_add(32);
@@ -779,8 +838,7 @@ fn plan_resstrings(
                     budgeted_format(budget, 32, || format!("    record 0x{:08x}", record_va.0))?;
                 out.line(budget, line)?;
             }
-            let lookup = u64::from((groups.len().max(1) as u64).ilog2() + 1);
-            budget.work(lookup)?;
+            budget.work(search_work(groups.len()))?;
             let group = groups.binary_search_by_key(&record_va, |&(target, _)| target);
             if let Ok(index) = group {
                 out.references(budget, groups[index].1.iter().copied())?;
@@ -795,6 +853,20 @@ fn plan_resstrings(
         }
     }
     Ok(())
+}
+
+/// The entries of `sorted`, in the order of their ids, whose id is `id`. Both
+/// searches are paid before they run.
+fn entries_of<T>(
+    sorted: &[T],
+    id: i64,
+    key: impl Fn(&T) -> i64,
+    budget: &mut Budget,
+) -> Result<Range<usize>> {
+    budget.work(search_work(sorted.len()).saturating_mul(2))?;
+    let start = sorted.partition_point(|entry| key(entry) < id);
+    let end = sorted.partition_point(|entry| key(entry) <= id);
+    Ok(start..end)
 }
 
 type RefGroups = Vec<(Va, Vec<Reference>)>;
@@ -1030,11 +1102,8 @@ fn resource_plan<'a>(
     }
     let mut wanted = Vec::new();
     for text in &matches {
-        let lookup = u64::from((catalog.records.len().max(1) as u64).ilog2() + 1);
-        budget.work(lookup.saturating_mul(2))?;
-        let start = catalog.records.partition_point(|&(id, _)| id < text.id);
-        let end = catalog.records.partition_point(|&(id, _)| id <= text.id);
-        for &(_, va) in &catalog.records[start..end] {
+        let records = entries_of(&catalog.records, text.id, |&(id, _)| id, budget)?;
+        for &(_, va) in &catalog.records[records] {
             budget.push(&mut wanted, va)?;
         }
     }
@@ -1104,10 +1173,18 @@ fn emit_flag<W: Write>(
         unique = budgeted_format(budget, capacity, || format!("{name}_{suffix}"))?;
         suffix += 1;
     }
-    let table_entry = unique.len().saturating_add(name.len()).saturating_add(128);
-    budget.reserve(table_entry as u64)?;
-    budget.work((unique.len().saturating_add(name.len())) as u64)?;
+    // Each table keeps a copy of a name.
+    let copies = unique.len().saturating_add(name.len());
+    budget.reserve(copies as u64)?;
+    budget.work(copies as u64)?;
+    charge_table_growth(budget, used.len(), used.capacity(), size_of::<String>())?;
     used.try_reserve(1).map_err(|_| Error::Allocation)?;
+    charge_table_growth(
+        budget,
+        next_suffix.len(),
+        next_suffix.capacity(),
+        size_of::<(String, usize)>(),
+    )?;
     next_suffix.try_reserve(1).map_err(|_| Error::Allocation)?;
     next_suffix.insert(name.to_owned(), suffix);
     used.insert(unique.clone());
@@ -1116,6 +1193,36 @@ fn emit_flag<W: Write>(
         format!("f+ {unique} {size} @ 0x{:08x}", va.0)
     })?;
     write_line(out, budget, &line)
+}
+
+/// The most bytes that a standard hash table of `capacity` entries of `entry`
+/// bytes requests. It has at most `capacity + capacity / 7 + 1` buckets, each
+/// with its entry and a control byte, and 32 bytes cover the control bytes
+/// past the last bucket and the padding before them.
+fn table_bytes(capacity: usize, entry: usize) -> u64 {
+    let buckets = (capacity as u64).saturating_add(capacity as u64 / 7 + 1);
+    buckets.saturating_mul(entry as u64 + 1).saturating_add(32)
+}
+
+/// The most entries that the table of a full map of `capacity` entries holds
+/// after it grows for one more.
+fn grown_capacity(capacity: usize) -> usize {
+    capacity.saturating_mul(2).saturating_add(1).max(3)
+}
+
+/// Charges the table that room for one more entry can make a map allocate,
+/// before it does. The charge of the old table stays, and both tables live
+/// while the entries are copied. For maps that only grow.
+fn charge_table_growth(
+    budget: &mut Budget,
+    len: usize,
+    capacity: usize,
+    entry: usize,
+) -> Result<()> {
+    if len == capacity {
+        budget.reserve(table_bytes(grown_capacity(capacity), entry))?;
+    }
+    Ok(())
 }
 
 fn flag_name(prefix: &str, text: &str, limit: usize, budget: &mut Budget) -> Result<String> {
@@ -1607,6 +1714,483 @@ fn budgeted_safe_text(text: &str, budget: &mut Budget) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Limits;
+
+    fn coverage(spans: &[(u64, u64)], budget: &mut Budget) -> Result<Coverage> {
+        Coverage::build(spans.iter().copied(), budget)
+    }
+
+    /// Every point of `spans` and its neighbours, against a search of them one
+    /// by one.
+    fn assert_same_points(spans: &[(u64, u64)]) {
+        let union = coverage(spans, &mut Budget::default()).unwrap();
+        assert!(union.0.iter().all(|&(lo, hi)| lo < hi), "{spans:?}");
+        assert!(
+            union.0.windows(2).all(|pair| pair[0].1 < pair[1].0),
+            "{spans:?}"
+        );
+        for &(lo, hi) in spans {
+            for point in [lo, hi]
+                .into_iter()
+                .flat_map(|end| [end.saturating_sub(1), end, end.saturating_add(1)])
+            {
+                assert_eq!(
+                    union.holds(point, &mut Budget::default()).unwrap(),
+                    spans.iter().any(|&(lo, hi)| lo <= point && point < hi),
+                    "point {point}, {spans:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn coverage_holds_the_points_of_the_ranges_and_no_others() {
+        const TOP: u64 = u64::MAX;
+        // Touching, nested, repeated, empty, reversed, apart by one and at the
+        // ends of the address space.
+        for spans in [
+            &[][..],
+            &[(5, 5)],
+            &[(5, 9), (9, 12)],
+            &[(9, 12), (5, 9)],
+            &[(5, 9), (10, 12)],
+            &[(5, 20), (7, 9)],
+            &[(5, 9), (5, 9), (5, 9)],
+            &[(5, 9), (5, 20)],
+            &[(8, 3), (1, 2)],
+            &[(0, 1), (TOP - 1, TOP), (TOP, TOP)],
+            &[(1, 4), (3, 6), (5, 8), (20, 21)],
+        ] {
+            assert_same_points(spans);
+        }
+        // Pseudo-random ranges from a fixed seed, so that a failure repeats.
+        let mut state = 1u64;
+        let mut next = move |bound: u64| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) % bound
+        };
+        for _ in 0..4000 {
+            let space = 1 + next(80);
+            let spans: Vec<(u64, u64)> = (0..next(12))
+                .map(|_| {
+                    let lo = next(space);
+                    (lo, lo + next(10))
+                })
+                .collect();
+            assert_same_points(&spans);
+        }
+    }
+
+    #[test]
+    fn a_literal_holds_the_bytes_past_its_first_one() {
+        let literal = |va: u64, size: usize| CatalogLiteral {
+            va: Va(va),
+            text: String::new(),
+            size,
+        };
+        // Lengths of nothing, one byte and three bytes, one literal inside
+        // another and one at the top of the address space.
+        let literals = [
+            literal(10, 0),
+            literal(20, 1),
+            literal(30, 3),
+            literal(40, 8),
+            literal(42, 2),
+            literal(u64::MAX - 1, 8),
+        ];
+        let literals: Vec<&CatalogLiteral> = literals.iter().collect();
+        let interiors = literal_interiors(&literals, &mut Budget::default()).unwrap();
+        for point in (0..60).chain(u64::MAX - 4..=u64::MAX) {
+            assert_eq!(
+                interiors.holds(point, &mut Budget::default()).unwrap(),
+                literals.iter().any(|literal| {
+                    literal.va.0 < point && point < literal.va.0.saturating_add(literal.size as u64)
+                }),
+                "point {point}"
+            );
+        }
+    }
+
+    #[test]
+    fn coverage_charges_each_search_at_least_its_comparisons() {
+        for len in (0..=260).chain([1023, 1024, 1025, 65_535, 65_536, 65_537]) {
+            let spans: Vec<(u64, u64)> = (0..len).map(|n| (4 * n + 1, 4 * n + 3)).collect();
+            let union = coverage(&spans, &mut Budget::default()).unwrap();
+            let step = (len / 512).max(1) * 4 + 1;
+            let mut most = 0;
+            for point in (0..4 * len + 8).step_by(step as usize) {
+                let mut budget = Budget::default();
+                crate::LOOKED.set(0);
+                union.holds(point, &mut budget).unwrap();
+                let looked = crate::LOOKED.get();
+                assert!(looked <= budget.used().work, "len {len}, point {point}");
+                most = most.max(budget.used().work);
+            }
+            // The charge grows with the logarithm of the length.
+            assert!(most <= search_work(len as usize) + 1, "len {len}");
+        }
+        // An empty union has nothing to search and charges nothing.
+        let union = coverage(&[], &mut Budget::default()).unwrap();
+        let mut budget = Budget::default();
+        assert!(!union.holds(1, &mut budget).unwrap());
+        assert_eq!(budget.used().work, 0);
+    }
+
+    #[test]
+    fn coverage_is_refused_before_it_allocates_or_searches() {
+        let spans: Vec<(u64, u64)> = (0..100).map(|n| (4 * n, 4 * n + 2)).collect();
+        let mut budget = Budget::default();
+        let union = coverage(&spans, &mut budget).unwrap();
+        let used = budget.used();
+        // One entry to collect and one to merge for each range, and each
+        // comparison of the sort.
+        let mut sorting = Budget::default();
+        let mut sorted = spans.clone();
+        budgeted_sort(&mut sorted, &mut sorting, |_, _| 1, |a, b| a.cmp(b)).unwrap();
+        assert_eq!(used.work, 100 + sorting.used().work + 100);
+        assert_eq!(used.memory_bytes, 100 * 16);
+        let limited = |work, memory_bytes| {
+            Budget::new(Limits {
+                work,
+                memory_bytes,
+                ..Limits::default()
+            })
+        };
+        assert!(coverage(&spans, &mut limited(used.work, used.memory_bytes)).is_ok());
+        assert!(coverage(&spans, &mut limited(used.work - 1, used.memory_bytes)).is_err());
+        assert!(coverage(&spans, &mut limited(used.work, used.memory_bytes - 1)).is_err());
+        let mut budget = limited(search_work(100), 0);
+        crate::LOOKED.set(0);
+        assert!(union.holds(1, &mut budget).is_err());
+        assert_eq!(crate::LOOKED.get(), 0);
+    }
+
+    #[test]
+    fn both_searches_of_an_id_are_paid_before_they_run() {
+        for len in [0, 1, 2, 3, 7, 63, 64, 65, 1000] {
+            // Each id three times, so that a range has several entries.
+            let sorted: Vec<i64> = (0..len as i64).map(|n| n / 3).collect();
+            let need = 2 * search_work(len);
+            for id in -1..=len as i64 / 3 + 1 {
+                let search = |budget: &mut Budget| {
+                    crate::LOOKED.set(0);
+                    entries_of(
+                        &sorted,
+                        id,
+                        |&entry| {
+                            crate::look();
+                            entry
+                        },
+                        budget,
+                    )
+                };
+                let mut budget = Budget::default();
+                let found = search(&mut budget).unwrap();
+                assert!(crate::LOOKED.get() <= need, "len {len}, id {id}");
+                assert_eq!(budget.used().work, need);
+                assert_eq!(
+                    sorted[found],
+                    sorted
+                        .iter()
+                        .copied()
+                        .filter(|&n| n == id)
+                        .collect::<Vec<_>>()
+                );
+                let mut short = Budget::new(Limits {
+                    work: need - 1,
+                    ..Limits::default()
+                });
+                assert!(search(&mut short).is_err());
+                assert_eq!(crate::LOOKED.get(), 0);
+            }
+        }
+    }
+
+    /// The image of one string table, its records at these RVAs and an address
+    /// that only the data refers to.
+    const RECORDS: u64 = string_table::BASE + 0x1310;
+    const REFERENCED: u64 = string_table::BASE + 0x1320;
+
+    /// The work of the lines of one resourcestring with three records, at
+    /// `records` and the two addresses after it, among `names` named exports of
+    /// which none is at a record and `others` more texts and records of other
+    /// ids. `referenced` asks for the references of one more address, which no
+    /// record of the text has. The search of the references and their grouping
+    /// are not counted.
+    fn resstring_work(records: u64, names: u32, others: i64, referenced: bool) -> u64 {
+        let mut data = string_table::table_image(b"\x01\0Q\0");
+        string_table::put_u32(&mut data, string_table::at(0x1400), REFERENCED as u32);
+        let mut budget = Budget::default();
+        let image = PeView::parse(&data, &mut budget).unwrap();
+        let exports = ExportTable::parse(&image, &mut budget).unwrap();
+        let mut catalog = crate::strings::catalog(&image, &exports, &mut budget).unwrap();
+        let text = catalog.resources[0].clone();
+        let records = [0, 4, 8].map(|offset| Va(records + offset));
+        catalog.records = records.map(|record| (text.id, record)).to_vec();
+        for other in 1..=others {
+            let mut next = text.clone();
+            next.id += other;
+            catalog.records.push((next.id, Va(RECORDS)));
+            catalog.resources.push(next);
+        }
+        catalog.export_names = (0..names)
+            .map(|n| (Rva(0x10_0000 + n), n as usize, b"x".as_slice()))
+            .collect();
+        let mut wanted = records.to_vec();
+        if referenced {
+            wanted.push(Va(REFERENCED));
+        }
+        let mut index = ReferenceIndex::build(&image, &mut budget).unwrap();
+        index.prepare_targets(&image, &wanted, &mut budget).unwrap();
+        let mut apart = Budget::default();
+        let refs = index
+            .references_with_target(&image, &wanted, &mut apart)
+            .unwrap();
+        let groups = group_refs(refs, &mut apart).unwrap();
+        assert_eq!(groups.len(), usize::from(referenced));
+        let resources = ResourcePlan {
+            needle: "Q",
+            needle_repr: "'Q'",
+            matches: vec![&text],
+            wanted,
+        };
+        let mut budget = Budget::default();
+        let mut plan = Plan::default();
+        plan_resstrings(
+            &mut plan,
+            &image,
+            &catalog,
+            &mut index,
+            resources,
+            &mut budget,
+        )
+        .unwrap();
+        budget.used().work - apart.used().work
+    }
+
+    #[test]
+    fn a_resourcestring_line_pays_each_search_it_makes() {
+        let base = resstring_work(RECORDS, 0, 0, false);
+        // Each of the three records pays the search among the names, with one
+        // more look, and a record outside the image has no name to search.
+        assert_eq!(
+            base - resstring_work(string_table::BASE - 0x1_0000, 0, 0, false),
+            3 * (search_work(0) + 1)
+        );
+        for names in [1023, 4096] {
+            assert_eq!(
+                resstring_work(RECORDS, names, 0, false) - base,
+                3 * (search_work(names as usize) - search_work(0))
+            );
+        }
+        // Two searches among the texts and two among the records.
+        assert_eq!(
+            resstring_work(RECORDS, 0, 1000, false) - base,
+            2 * (search_work(1001) - search_work(1)) + 2 * (search_work(1003) - search_work(3))
+        );
+        // Each record searches the references of its address.
+        assert_eq!(
+            resstring_work(RECORDS, 0, 0, true) - base,
+            3 * (search_work(1) - search_work(0))
+        );
+    }
+
+    #[test]
+    fn each_resourcestring_pays_the_search_of_its_records() {
+        let data = string_table::table_image(b"\x01\0Q\0");
+        let mut budget = Budget::default();
+        let image = PeView::parse(&data, &mut budget).unwrap();
+        let exports = ExportTable::parse(&image, &mut budget).unwrap();
+        let mut catalog = crate::strings::catalog(&image, &exports, &mut budget).unwrap();
+        let other = (catalog.resources[0].id + 1, Va(RECORDS));
+        let mut work = |records: Vec<(i64, Va)>| {
+            catalog.records = records;
+            let mut budget = Budget::default();
+            let (matches, wanted) = resource_plan(&catalog, "Q", &mut budget).unwrap();
+            assert_eq!((matches.len(), wanted.len()), (1, 0));
+            budget.used().work
+        };
+        assert_eq!(
+            work(vec![other]) - work(Vec::new()),
+            2 * (search_work(1) - search_work(0))
+        );
+    }
+
+    #[test]
+    fn a_table_of_each_capacity_fits_its_bound() {
+        /// The bytes that a set requests for `capacity` entries, and the
+        /// capacity that it gets.
+        fn requested<T: std::hash::Hash + Eq>(capacity: usize) -> (usize, u64) {
+            let mut set = HashSet::<T>::new();
+            crate::test_alloc::start();
+            set.try_reserve(capacity).unwrap();
+            let report = crate::test_alloc::stop();
+            (set.capacity(), report.peak_real as u64)
+        }
+        for capacity in (3..=14).map(|bits| 7usize << (bits - 3)).chain([3]) {
+            for (got, bytes, entry) in [
+                {
+                    let (got, bytes) = requested::<String>(capacity);
+                    (got, bytes, size_of::<String>())
+                },
+                {
+                    let (got, bytes) = requested::<(String, usize)>(capacity);
+                    (got, bytes, size_of::<(String, usize)>())
+                },
+            ] {
+                assert_eq!(got, capacity);
+                assert!(
+                    bytes <= table_bytes(capacity, entry),
+                    "{capacity} entries of {entry} bytes ask {bytes}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_charge_for_a_table_covers_it_at_every_size() {
+        // The keys exist before the measure, so the heap it sees is that of
+        // the two tables alone.
+        let keys: Vec<(String, String)> = (0..14_337)
+            .map(|n: u32| (n.to_string(), n.to_string()))
+            .collect();
+        let mut budget = Budget::default();
+        let mut used = HashSet::new();
+        let mut next_suffix = HashMap::new();
+        crate::test_alloc::start();
+        for (name, unique) in keys {
+            let before = budget.used().memory_bytes;
+            charge_table_growth(
+                &mut budget,
+                used.len(),
+                used.capacity(),
+                size_of::<String>(),
+            )
+            .unwrap();
+            charge_table_growth(
+                &mut budget,
+                next_suffix.len(),
+                next_suffix.capacity(),
+                size_of::<(String, usize)>(),
+            )
+            .unwrap();
+            crate::test_alloc::charge((budget.used().memory_bytes - before) as i64);
+            let most = (
+                grown_capacity(used.capacity()),
+                grown_capacity(next_suffix.capacity()),
+            );
+            used.try_reserve(1).unwrap();
+            next_suffix.try_reserve(1).unwrap();
+            assert!(used.capacity() <= most.0 && next_suffix.capacity() <= most.1);
+            used.insert(unique);
+            next_suffix.insert(name, 1usize);
+        }
+        let report = crate::test_alloc::stop();
+        assert!(report.events > 0 && report.worst_excess <= 0, "{report:?}");
+    }
+
+    #[test]
+    fn the_table_of_a_flag_name_is_refused_before_it_grows() {
+        let limited = |memory_bytes| {
+            Budget::new(Limits {
+                memory_bytes,
+                ..Limits::default()
+            })
+        };
+        let bytes = table_bytes(3, size_of::<String>());
+        assert!(charge_table_growth(&mut limited(bytes), 0, 0, size_of::<String>()).is_ok());
+        assert!(charge_table_growth(&mut limited(bytes - 1), 0, 0, size_of::<String>()).is_err());
+        // A table with room grows nothing.
+        assert!(charge_table_growth(&mut limited(0), 2, 3, size_of::<String>()).is_ok());
+    }
+
+    #[test]
+    fn flag_names_cost_at_least_what_they_allocate() {
+        // Each side of growths of the tables, with distinct names and with one
+        // name repeated, which only the set of names keeps anew.
+        for count in [
+            1, 2, 3, 4, 7, 8, 14, 15, 28, 29, 56, 57, 448, 449, 14_336, 14_337u64,
+        ] {
+            for repeated in [false, true] {
+                let names: Vec<String> = (0..count)
+                    .map(|n| if repeated { 0 } else { n }.to_string())
+                    .collect();
+                let mut budget = Budget::default();
+                let mut used = HashSet::new();
+                let mut next_suffix = HashMap::new();
+                crate::test_alloc::start();
+                for (at, name) in names.iter().enumerate() {
+                    emit_flag(
+                        &mut std::io::sink(),
+                        &mut budget,
+                        &mut used,
+                        &mut next_suffix,
+                        name,
+                        1,
+                        Va(0x401000 + at as u64),
+                    )
+                    .unwrap();
+                }
+                let report = crate::test_alloc::stop();
+                let charged = budget.used().memory_bytes;
+                assert!(
+                    report.peak_real <= charged as i64,
+                    "{count} names, repeated {repeated}, {charged} charged, {report:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn one_flag_on_empty_tables_is_charged_exactly() {
+        const LEN: u64 = 100;
+        let name = "a".repeat(LEN as usize);
+        let emit = |out: &mut Vec<u8>,
+                    budget: &mut Budget,
+                    used: &mut HashSet<String>,
+                    next_suffix: &mut HashMap<String, usize>| {
+            emit_flag(out, budget, used, next_suffix, &name, 1, Va(0x401000))
+        };
+        let names = table_bytes(3, size_of::<String>());
+        let suffixes = table_bytes(3, size_of::<(String, usize)>());
+        // The name being built and the copy that each table keeps.
+        let before_tables = (LEN + 32) + 2 * LEN;
+
+        let mut out = Vec::new();
+        let mut budget = Budget::default();
+        emit(
+            &mut out,
+            &mut budget,
+            &mut HashSet::new(),
+            &mut HashMap::new(),
+        )
+        .unwrap();
+        let used = budget.used();
+        assert_eq!(
+            used.memory_bytes,
+            before_tables + names + suffixes + (LEN + 40)
+        );
+        // The scan of the name, its lookup, the copies, and the line, built and
+        // written without its end.
+        let written = out.len() as u64 - 1;
+        assert_eq!(used.work, LEN + (LEN + 8) + 2 * LEN + (LEN + 40) + written);
+
+        // Each table is paid before it exists.
+        for (memory_bytes, capacities) in [
+            (before_tables + names - 1, (0, 0)),
+            (before_tables + names + suffixes - 1, (3, 0)),
+        ] {
+            let mut budget = Budget::new(Limits {
+                memory_bytes,
+                ..Limits::default()
+            });
+            let (mut used, mut next_suffix) = (HashSet::new(), HashMap::new());
+            assert!(emit(&mut Vec::new(), &mut budget, &mut used, &mut next_suffix).is_err());
+            assert_eq!((used.capacity(), next_suffix.capacity()), capacities);
+        }
+    }
 
     #[test]
     fn flag_collisions_keep_order_and_cross_base_suffixes() {

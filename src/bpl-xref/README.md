@@ -110,6 +110,22 @@ The owner line says no more than the owner claim:
 | `NotRecovered` | `nearest prologue 0x..., not checked to reach it`, the line of the Python reference without Capstone |
 | `NotAnalyzed` | `owner not determined (work budget)`, or memory, re-decode budget, flow or batch limit, then the nearest prologue line |
 
+`str` places each raw match by binary search. A match inside a string table is
+left to the resourcestring lines, and one that starts past the first byte of a
+literal or PChar holding the needle is part of that text. The string tables are
+merged into disjoint ranges once, and the interiors of the holders once per
+needle, so a match costs the bits of their number and not one unit for each of
+them. A merge pays its ranges before taking them, and each comparison of its
+sort before making it, since the file chooses their order. A short needle held
+by many literals can still be refused, by memory, since the lines of its matches
+are kept until the claims are answered.
+
+The export names that `str` and `calls` read are paid too. The list of the
+exports around a site pays each name before classifying it, whether or not it is
+listed. A resourcestring line of `str` pays each search before making it, of its
+id among the texts and the records and, for each record, of its export name and
+of its references.
+
 A frame stub that links an owner adds where the stub starts. The nearest
 prologue (`55 8b ec` before the site in its section) and the exports around the
 site are structural, built from the literal catalog, so a query without
@@ -132,9 +148,13 @@ reference in code marked `?`, since no flow confirmed any operand, and says so
 on stderr. A partial attribution exits 0.
 
 `flags` prints no reference lines, as in the Python reference, so it does not
-use the claims. It reproduces the Rizin flag names, import thunks, literal sanitization, collision suffixes, range mode and
-stderr counts. The experimental commands use a bounded memory and work floor so dense
-small packages with large relocation tables still fit, while the absolute caps remain.
+use the claims. It reproduces the Rizin flag names, import thunks, literal
+sanitization, collision suffixes, range mode and stderr counts. The two tables
+that keep the flag names unique are paid in full before each growth, from a
+bound on what the standard hash table requests, with the old table still charged
+while the entries are copied. The experimental commands use a bounded memory and
+work floor so dense small packages with large relocation tables still fit, while
+the absolute caps remain.
 
 ## calls
 
