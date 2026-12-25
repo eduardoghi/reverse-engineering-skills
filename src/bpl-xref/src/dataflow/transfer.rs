@@ -14,19 +14,24 @@
 //!   gives `TopF`, never `Bits` nor `Top`.
 //! - A load from a stack position of the keys gives the value of the
 //!   position. A load through an address that may be in the frame without
-//!   being a known position gives `TopF`. A load from elsewhere, `fs:` and
-//!   `gs:` included, gives `Origin(site, Load, escaped)`, with the hypotheses
-//!   of its address and of the escape bit. A read of a register outside the
-//!   general registers (XMM, MMX, x87, segment, control) gives `TopF`.
+//!   being a known position gives `TopF`, or `Origin(site, Load, true)` when
+//!   the address is one `Origin` plus a displacement. A load from elsewhere,
+//!   `fs:` and `gs:` included, gives `Origin(site, Load, escaped)`. Both
+//!   origins have the hypotheses of the address and of the escape bit. A read
+//!   of a register outside the general registers (XMM, MMX, x87, segment,
+//!   control) gives `TopF`.
 //! - A write to a known position replaces it when it covers it, and makes it
 //!   unknown when it overlaps it. A write through an address that may be in
 //!   the frame without being known, or whose extent is not fixed (a repeated
-//!   string instruction), makes every position unknown. A write through an
-//!   address that is not in the frame changes no local position while the
-//!   escape is off, keeps the incoming arguments under H-NOALIAS, and makes
-//!   every position unknown once the escape is on. `fs:` and `gs:` never
+//!   string instruction, a bit instruction with its offset in a register),
+//!   makes every position unknown. A write through an address that is not in
+//!   the frame changes no local position while the escape is off, keeps the
+//!   incoming arguments under H-NOALIAS, and makes every position unknown
+//!   once the escape is on. `fs:` and `gs:` never
 //!   touch the stack. A possible frame address written anywhere but a known
 //!   local position turns the escape on.
+//! - A push of a segment register into 32 bits gives `TopF`, since current
+//!   processors write only the low 16 and the rest is what the stack held.
 //! - When ESP rises from `Entry(ESP, a)` to `Entry(ESP, b)`, the positions in
 //!   `[a, b)` become unknown. When ESP is not a known frame address, every
 //!   position is unknown.
@@ -66,14 +71,16 @@ pub(crate) struct View {
 }
 
 /// A memory operand. `size` is the number of bytes, zero when the extent is
-/// not fixed. `segment` is an `fs:` or `gs:` access, which never addresses
-/// the stack.
+/// not fixed. `bit` is the register that moves the access away from the
+/// address, above or below it, by a signed bit offset ([`bit_offset`]).
+/// `segment` is an `fs:` or `gs:` access, which never addresses the stack.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct Mem {
     pub base: u8,
     pub index: u8,
     pub scale: u8,
     pub size: u8,
+    pub bit: u8,
     pub segment: bool,
     pub disp: u32,
 }
@@ -84,6 +91,7 @@ impl Mem {
         index: NO_REG,
         scale: 1,
         size: 0,
+        bit: NO_REG,
         segment: false,
         disp: 0,
     };
@@ -95,6 +103,7 @@ impl Mem {
             index: NO_REG,
             scale: 1,
             size,
+            bit: NO_REG,
             segment: false,
             disp: disp as u32,
         }
@@ -106,6 +115,8 @@ pub(crate) enum Src {
     Reg(View),
     Imm(u32),
     Load(Mem),
+    /// Any value, a frame address included.
+    Unknown,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -199,8 +210,8 @@ pub(crate) enum Op {
         mem: Mem,
     },
     Cdq,
-    /// A push of `src`, or of a value that is no frame address (flags, a
-    /// segment register) without one.
+    /// A push of `src`, or of a value that is no frame address (flags, the
+    /// word of a segment register) without one.
     Push {
         delta: i32,
         src: Option<Src>,
@@ -432,6 +443,7 @@ fn mem_of(
         } else {
             size as u8
         },
+        bit: NO_REG,
         segment: matches!(segment, Register::FS | Register::GS),
         disp,
     }
@@ -500,9 +512,30 @@ pub(crate) fn lower(instruction: &Instruction, summary: impl FnOnce() -> u32) ->
     specific(instruction).unwrap_or_else(|| generic(instruction))
 }
 
+/// The register that gives the bit offset of a `bts`, `btr` or `btc` on
+/// memory, `NO_REG` for any other instruction. The offset is signed and not
+/// reduced to the operand, so the instruction changes the operand at the
+/// offset divided by its bits, above or below the address. An immediate
+/// offset stays inside the operand at the address. `bt` changes nothing, and
+/// no value depends on the bit it reads.
+fn bit_offset(instruction: &Instruction) -> u8 {
+    use Mnemonic as M;
+    let operands = instruction.operands();
+    match (instruction.mnemonic, operands.first(), operands.get(1)) {
+        (M::Bts | M::Btr | M::Btc, Some(first), Some(second)) => match (first.kind, second.kind) {
+            (OperandKind::Memory(_), OperandKind::Register(offset)) => {
+                gpr(offset).unwrap_or(NO_REG)
+            }
+            _ => NO_REG,
+        },
+        _ => NO_REG,
+    }
+}
+
 fn generic(instruction: &Instruction) -> Op {
     let access = &instruction.access;
     let repeated = repeated(instruction);
+    let bit = bit_offset(instruction);
     let mut load = None;
     let mut store = None;
     let mut more_loads = false;
@@ -523,7 +556,11 @@ fn generic(instruction: &Instruction) -> Op {
     };
     for operand in instruction.operands() {
         if let OperandKind::Memory(memory) = operand.kind {
-            add(mem_operand(memory, repeated), operand.access);
+            let mut mem = mem_operand(memory, repeated);
+            if bit != NO_REG {
+                (mem.bit, mem.size) = (bit, 0);
+            }
+            add(mem, operand.access);
         }
     }
     for memory in access.implicit_memory() {
@@ -664,10 +701,16 @@ fn specific(instruction: &Instruction) -> Option<Op> {
             },
         },
         M::Cdq => Op::Cdq,
-        M::Push if operands.len() == 1 => Op::Push {
-            delta: instruction.stack_pointer_increment,
-            src: src(first?, repeated),
-        },
+        M::Push if operands.len() == 1 => {
+            let delta = instruction.stack_pointer_increment;
+            // A segment register, the only operand without a source, may leave
+            // the high half of a slot of 32 bits as it was.
+            let segment = (delta != -2).then_some(Src::Unknown);
+            Op::Push {
+                delta,
+                src: src(first?, repeated).or(segment),
+            }
+        }
         M::Pushfd | M::Pushf => Op::Push {
             delta: instruction.stack_pointer_increment,
             src: None,
@@ -786,6 +829,7 @@ pub(crate) fn place(state: &State, mem: Mem, sets: &Sets) -> (Place, HypothesisS
         reg => state.reg(reg),
     };
     let (base, index) = (operand(mem.base), operand(mem.index));
+    let bit = operand(mem.bit);
     let scaled = match mem.scale {
         2 => domain::shift(ShiftOp::Shl, domain::flat(index, sets), 1),
         4 => domain::shift(ShiftOp::Shl, domain::flat(index, sets), 2),
@@ -796,13 +840,30 @@ pub(crate) fn place(state: &State, mem: Mem, sets: &Sets) -> (Place, HypothesisS
         domain::add(domain::flat(base, sets), scaled),
         Kind::Const(mem.disp),
     );
-    let hypotheses = base.hypotheses().union(index.hypotheses());
+    let hypotheses = base
+        .hypotheses()
+        .union(index.hypotheses())
+        .union(bit.hypotheses());
     let place = match sum {
+        // The bit offset moves the access to an offset the analysis does not
+        // know, as an index that may be a frame address does.
+        kind if mem.bit != NO_REG && (domain::is_frame(kind) || bit.may_be_frame()) => {
+            Place::AnyFrame
+        }
         Kind::Entry { reg: ESP, delta } => Place::Frame(delta),
         kind if domain::is_frame(kind) => Place::AnyFrame,
         _ => Place::Other,
     };
     (place, hypotheses)
+}
+
+/// Whether the address of `mem` is one `Origin` that may be a frame address, plus a
+/// displacement, without an index or a bit offset in a register.
+fn origin_base(state: &State, mem: Mem) -> bool {
+    mem.index == NO_REG
+        && mem.bit == NO_REG
+        && usize::from(mem.base) < GPRS
+        && matches!(state.reg(mem.base).kind(), Kind::Origin { frame: true, .. })
 }
 
 /// The value that `mem` holds in `state`, loaded by the instruction at
@@ -836,6 +897,19 @@ fn load(state: &State, mem: Mem, site: u32, cx: &mut Cx<'_>) -> Result<Value, Ex
                 _ => Value::top_f(hypotheses),
             }
         }
+        // The base is some value that one load or one call gave, which may be
+        // a frame address. Below it are only the same origin without the mark,
+        // whose load is this one at most, and above it only `TopF`, so naming
+        // the load keeps the transfer monotone. A known position is below
+        // `TopF` and not below an `Origin`, so no other base may do this.
+        Place::AnyFrame if origin_base(state, mem) => Value::new(
+            Kind::Origin {
+                site,
+                kind: OriginKind::Load,
+                frame: true,
+            },
+            hypotheses.union(state.memory),
+        ),
         // Any position, or a value the memory holds while the escape is off.
         Place::AnyFrame => {
             (cx.pay)(below_work(cx.keys, cx.ranks, 0))?;
@@ -959,6 +1033,7 @@ fn read(state: &State, src: Src, site: u32, cx: &mut Cx<'_>) -> Result<Value, Ex
         Src::Reg(view) => Ok(read_view(state, view, cx)),
         Src::Imm(value) => Ok(Value::constant(value)),
         Src::Load(mem) => load(state, mem, site, cx),
+        Src::Unknown => Ok(Value::top_f(HypothesisSet::EMPTY)),
     }
 }
 
@@ -1386,10 +1461,11 @@ fn shift(
 /// the function wrote where no position follows it already made the frame
 /// escape, so there the bytes no position covers do not count. When what
 /// it receives may hold a frame address, the callee may keep it, return it
-/// or store it, so the escape turns on, every position becomes unknown and
-/// the destroyed registers `TopF`. Otherwise, under H-ABI, the results are
-/// `Origin(site, CallResult)` and the other destroyed registers `Top`, and
-/// the positions above the arguments keep their values. The positions below
+/// or store it, so the escape turns on, every position becomes unknown, the
+/// results are `Origin(site, CallResult, true)` and the other destroyed
+/// registers `TopF`. Otherwise, under H-ABI, the results are
+/// `Origin(site, CallResult, false)` and the other destroyed registers `Top`,
+/// and the positions above the arguments keep their values. The positions below
 /// ESP (the frame of the callee and the return address) and the arguments it
 /// removes become `TopF`, since the callee may leave its own frame addresses
 /// there. For the same reason the escape turns on when the arguments it
@@ -1467,16 +1543,15 @@ pub(crate) fn call(
             Some(hypotheses) if destroyed & (1 << reg) == 0 => {
                 before[usize::from(reg)].assuming(hypotheses)
             }
-            _ if given => Value::top_f(abi),
             _ if results & (1 << reg) != 0 => Value::new(
                 Kind::Origin {
                     site,
                     kind: OriginKind::CallResult,
-                    frame: false,
+                    frame: given,
                 },
                 abi,
             ),
-            _ => Value::top(abi),
+            _ => Value::any(given, abi),
         };
     }
     state.regs[usize::from(ESP)] = match summary.stack {

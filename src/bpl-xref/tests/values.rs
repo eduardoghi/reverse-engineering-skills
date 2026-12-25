@@ -1430,9 +1430,9 @@ fn the_locations_read_the_frame_the_image_and_the_escape_of_a_call() {
                 HypothesisSet::EMPTY,
             )),
         ),
-        // The callee received an address of the frame, so the frame and the
-        // result of the call may hold anything, and the registers that the
-        // convention keeps, EBP included, rest on it.
+        // The callee received an address of the frame, so the frame may hold
+        // anything, the result of the call may be a frame address, and the
+        // registers that the convention keeps, EBP included, rest on it.
         (
             Point::AfterCall(va(call)),
             Location::Frame(-4),
@@ -1441,7 +1441,13 @@ fn the_locations_read_the_frame_the_image_and_the_escape_of_a_call() {
         (
             Point::AfterCall(va(call)),
             Location::Reg(EAX),
-            Some((Value::Top(TopCause::Any), HypothesisSet::EMPTY)),
+            Some((
+                Value::Top(TopCause::CallResult {
+                    site: va(call),
+                    frame: true,
+                }),
+                HypothesisSet::of(Hypothesis::AbiAssumed),
+            )),
         ),
         (
             Point::AfterCall(va(call)),
@@ -1709,4 +1715,111 @@ fn a_value_kept_across_calls_rests_on_every_kind_of_their_evidence() {
             other => panic!("{point:?} {other:?}"),
         }
     }
+}
+
+/// The values of `[ebp-8]` and `[ebp-16]`, which hold 7 and 9, after `bytes`,
+/// which run after `mov ecx, offset`.
+fn after_bit(offset: i32, bytes: &[u8]) -> [Value; 2] {
+    let mut pe = Pe::new();
+    pe.export("@Unit@Bits$qqrv", 0x1100);
+    let code: Vec<u8> = [
+        &[0x55, 0x89, 0xe5, 0x83, 0xc4, 0xf0][..],
+        &[0xc7, 0x45, 0xf8, 7, 0, 0, 0],
+        &[0xc7, 0x45, 0xf0, 9, 0, 0, 0],
+        &[0xb9],
+        &offset.to_le_bytes(),
+        bytes,
+        &[0x8b, 0x45, 0xf8, 0x8b, 0x55, 0xf0, 0xc9, 0xc3],
+    ]
+    .concat();
+    pe.code(0x1100, &code);
+    let read = 0x1100 + code.len() as u32 - 8;
+    let answers = full(
+        &pe.build(),
+        &[
+            reg(0x1100, Point::Before(va(read + 6)), EAX),
+            reg(0x1100, Point::Before(va(read + 6)), EDX),
+        ],
+    );
+    [value(&answers[0]), value(&answers[1])]
+}
+
+/// `bts`, `btr` and `btc` with the offset in a register change a dword or a
+/// word away from the address, on both sides of it, so no position of the
+/// frame keeps its value. With the offset in the instruction they change the
+/// operand at the address, and `bt` changes nothing.
+#[test]
+fn a_bit_instruction_with_its_offset_in_a_register_writes_away_from_its_address() {
+    let known = [Value::Const(7), Value::Const(9)];
+    let modrm = [0x4d, 0xf4]; // [ebp-12], ecx
+    for prefixes in [&[][..], &[0x66], &[0xf0], &[0xf0, 0x66]] {
+        for opcode in [0xab, 0xb3, 0xbb] {
+            let bytes = [prefixes, &[0x0f, opcode], &modrm].concat();
+            // The first bit of the position above and of the one below, and one inside.
+            for offset in [32, -32, 5] {
+                let found = after_bit(offset, &bytes);
+                assert!(
+                    found.iter().all(|value| matches!(value, Value::Top(_))),
+                    "{bytes:02x?} {offset} {found:?}"
+                );
+            }
+        }
+        // bts, btr and btc with the offset 37 in the instruction.
+        for extension in [5, 6, 7] {
+            let bytes = [prefixes, &[0x0f, 0xba, 0x45 | extension << 3, 0xf4, 37]].concat();
+            assert_eq!(after_bit(0, &bytes), known, "{bytes:02x?}");
+        }
+    }
+    for prefixes in [&[][..], &[0x66]] {
+        let bytes = [prefixes, &[0x0f, 0xa3], &modrm].concat();
+        assert_eq!(after_bit(32, &bytes), known, "{bytes:02x?}");
+    }
+}
+
+/// ECX and EDX after `bytes`, which run where the dword below ESP holds an
+/// address of the frame, also in ECX, and EDX is zero.
+fn over_an_address(bytes: &[u8]) -> [Value; 2] {
+    let mut pe = Pe::new();
+    pe.export("@Unit@Pushes$qqrv", 0x1100);
+    let code = [
+        // xor edx, edx; lea eax, [esp]; push eax; pop ecx
+        &[0x31, 0xd2, 0x8d, 0x04, 0x24, 0x50, 0x59][..],
+        bytes,
+        &[0xc3],
+    ]
+    .concat();
+    pe.code(0x1100, &code);
+    let end = Point::Before(va(0x1100 + code.len() as u32 - 1));
+    let answers = full(&pe.build(), &[reg(0x1100, end, ECX), reg(0x1100, end, EDX)]);
+    [value(&answers[0]), value(&answers[1])]
+}
+
+/// `push` of the six segment registers.
+const PUSH_SEGMENT: [&[u8]; 6] = [
+    &[0x06],
+    &[0x0e],
+    &[0x16],
+    &[0x1e],
+    &[0x0f, 0xa0],
+    &[0x0f, 0xa8],
+];
+
+/// A `push` of a segment register writes the low word of its slot, so the
+/// dword it leaves there may still be the address that the slot held.
+#[test]
+fn a_push_of_a_segment_register_keeps_the_high_half_of_its_slot() {
+    for push in PUSH_SEGMENT {
+        let [address, found] = over_an_address(&[push, &[0x5a]].concat());
+        assert_eq!(address, Value::Entry { reg: ESP, delta: 0 });
+        assert_eq!(found, Value::Top(TopCause::Any), "{push:02x?}");
+
+        // With 16 bits, the dword of the word and of the low half of the
+        // address, after sub esp, 2.
+        let word = [&[0x66], push].concat();
+        let [_, found] = over_an_address(&[&word, &[0x83, 0xec, 2, 0x5a][..]].concat());
+        assert_eq!(found, Value::Top(TopCause::Any), "{word:02x?}");
+    }
+    // The flags fill their slot, pushfd.
+    let [_, found] = over_an_address(&[0x9c, 0x5a]);
+    assert_eq!(found, Value::Top(TopCause::NotFrame));
 }

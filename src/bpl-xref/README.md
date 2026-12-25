@@ -1764,15 +1764,20 @@ to four of those atoms, known bits, any value that is not a frame address
 (`Top`), or any value (`TopF`). Partial writes keep the other bits. At a loop
 head a set or known bits become `Top`, which bounds the iterations, and a
 frame address joined with any other value becomes `TopF`, so it never loses
-its origin through arithmetic or through use as a base or an index.
+its origin through arithmetic on the value or through use as a base or an
+index. The flags carry no such mark (the known limits below).
 
 The state also follows the stack positions of the flow, the dwords at the
 offsets from the entry ESP that its accesses name (at most 128), found by a
 first fixed point without them and then solved with them, when there are
 any. A store through a frame address replaces the position it covers or
-makes the positions it may reach unknown. A frame address stored where no
-position follows it, given to a callee or left in arguments that the
-positions do not cover makes the frame escape. A callee receives the
+makes the positions it may reach unknown. A `bts`, `btr` or `btc` on the stack
+with its bit offset in a register may reach any of them, since the offset is
+signed and moves the access above or below the address. A `push` of a segment
+register into 32 bits gives any value, since the processor may leave the high
+half of the slot as it was. A frame address stored where no position follows
+it, given to a callee or left in arguments that the positions do not cover
+makes the frame escape. A callee receives the
 arguments it removes, and one that removes none or an unknown amount, whose
 arguments the convention does not bound, receives every position above ESP.
 The bound `[ESP, ESP+n)` of one that removes `n > 0` bytes holds under the
@@ -1783,8 +1788,9 @@ it untracked, so the escape stays off and a later store through a pointer
 from memory keeps a position it could change, under the hypotheses of the
 count that the stack pointer after the call carries but not those of the
 positions.
-After an escape a store through an unknown pointer may reach any position
-and a load from memory may give a frame address. Before an escape a store
+After an escape a store through an unknown pointer may reach any position,
+a load from memory and the result of a call may give a frame address, and a
+load through such a value keeps only its site. Before an escape a store
 through a pointer that is not a frame address keeps the locals, and keeps
 the incoming arguments under `NoAlias`. Positions left below ESP become unknown, and an exception handler
 starts with every register and position `TopF` and the escape on. The finally
@@ -1792,10 +1798,32 @@ body of a try/finally keeps the frame pointer that its frame saved, under
 `EbpHandler`, when `CallEffects::handler_ebp` gives the evidence of
 H-EBP-HANDLER and the block of the edge holds the `push ebp` of the frame.
 
+Three known limits let the engine state a wrong value without a hypothesis
+that says so. All must be closed before a command relies on its values.
+
+- A write at a known position through an address that rests on a hypothesis,
+  such as an EBP that a call keeps under `AbiBodyUnderAbi`, lists that
+  hypothesis only in the positions that it overlaps. When the hypothesis is
+  false the write lands elsewhere, and a position it changed, read through an
+  address that does not rest on it (`[esp]` after a write to `[ebp-4]`),
+  keeps the old value and does not list the hypothesis.
+- A register that takes the bits of a frame address only through the flags or
+  through branches on them is not a frame address for the engine. With ECX a
+  frame address and EAX zero, `add ecx, ecx` and `adc eax, eax` repeated 32
+  times copy it to EAX, and the engine calls EAX no frame address. While the
+  frame has not escaped, a write through that register keeps the locals that
+  it changes, and a load through it is called no frame address even where the
+  local holds one.
+- `clzero` clears the aligned line of 64 bytes that holds its address. The
+  engine takes it for a write of the 64 bytes from the address on, so a
+  position of the line below the address keeps its old value.
+
 Each value lists the hypotheses it used, from the `CallEffects` of each call
 (the convention, a proof by the body under the convention, or a measure of
-the RTL) and `NoAlias`, and `Solution::hypotheses` unites them over every
-point. A value made unknown keeps its hypotheses and takes those of the
+the RTL) and `NoAlias`. The convention (`AbiAssumed`) also supposes that a
+callee leaves the stack arguments it does not remove as they were.
+`Solution::hypotheses` unites the sets over every point. A value made
+unknown keeps its hypotheses and takes those of the
 operands that made it so, so every transfer is monotone with the hypotheses
 compared as sets. A call that may not return adds none; it marks the points
 reached only if it returns, whose reach depends on `Returns`. The result is
@@ -1893,7 +1921,13 @@ blocks of its points. A
 quota that refused the effect of one of the calls of a function, before its
 target or while reading its body, makes every answer of the function
 `Incomplete`, since with more budget the call could have another effect. So a
-`Proven` answer never changes with the budget.
+`Proven` answer never changes with the budget. The answers of a function are
+formed before the proof of the registers that its body keeps, which serves
+only later callers, so for a function asked alone a larger limit on the work
+never turns a `Proven` answer into `Incomplete`. A larger limit on the memory
+may, in a range above the smallest limit that answers. In a query of several functions, one that a
+small limit refuses leaves its work to the next ones, and a larger limit may
+answer it and refuse them.
 
 The queries are deduplicated, sorted by function and by the address of the
 point, and asked in batches of `VALUE_BATCH` (128). The sorts and the linear

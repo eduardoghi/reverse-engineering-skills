@@ -10,8 +10,13 @@ use std::fmt;
 /// One hypothesis. The bit order is fixed, since the sets are compared.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum Hypothesis {
-    /// A call without measured or proven preservation keeps EBX, ESI, EDI
-    /// and EBP, as the register convention documents (H-ABI).
+    /// What the analysis takes for granted of a call (H-ABI). Without
+    /// measured or proven preservation, the call keeps EBX, ESI, EDI and
+    /// EBP, as the register convention documents. Any call that receives no
+    /// frame address gives none back and leaves the stack above the bytes it
+    /// removes as it was. That includes the arguments it does not remove,
+    /// which the convention lets it change, so a value kept there holds only
+    /// if the callee did not.
     AbiAssumed,
     /// The body of the callee proves the preservation, assuming H-ABI for
     /// the calls that the body makes.
