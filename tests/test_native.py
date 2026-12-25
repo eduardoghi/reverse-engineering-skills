@@ -163,6 +163,8 @@ class HostPathTests(unittest.TestCase):
 
 
 class FlagTests(TreeTests):
+    sysroot = Path("/opt/Jos\u00e9")
+
     def directories(self, **env):
         with mock.patch.dict(os.environ, env):
             return build.host_directories(self.tool(), self.root / "work", self.root / "sysroot")
@@ -195,31 +197,42 @@ class FlagTests(TreeTests):
                                               f"--remap-path-prefix={library}=/rustc/0123"})
                 self.assertEqual(flags, sorted(flags, key=lambda flag: len(flag.split("=")[1])))
 
-    def commands(self, target, offline):
+    def commands(self, target, offline, self_contained=False):
         """The commands of a build, with the environment of each."""
         calls = []
 
         def answer(command, **options):
             calls.append((command, options["env"]))
             # rustc writes UTF-8 whatever the locale says.
-            text = "/opt/Jos\u00e9\n" if command[-1] == "sysroot" else "rustc 1.99.0\ncommit-hash: 0123abcd\n"
+            text = f"{self.sysroot}\n" if command[-1] == "sysroot" else "rustc 1.99.0\ncommit-hash: 0123abcd\n"
             return subprocess.CompletedProcess(command, 0, text.encode().decode(options["encoding"]))
 
         write(self.root / "src" / "ue-thing" / "rust-toolchain.toml", '[toolchain]\nchannel = "1.99.0"\n')
         with mock.patch.object(build.subprocess, "run", side_effect=answer):
-            build.compile_tool(self.tool(), target, self.root / "work", offline)
+            build.compile_tool(self.tool(), target, self.root / "work", offline, self_contained)
         return calls
 
     def test_the_flags_of_rustc_are_the_ones_of_the_build(self):
         with mock.patch.dict(os.environ, {"CARGO_ENCODED_RUSTFLAGS": "--cfg\x1fmachine"}):
             linux, windows = (self.commands(target, False)[-1] for target in ("linux-amd64", "windows-amd64"))
-        library = Path("/opt/Jos\u00e9") / "lib" / "rustlib" / "src" / "rust"
+        library = self.sysroot / "lib" / "rustlib" / "src" / "rust"
         flags = linux[1]["CARGO_ENCODED_RUSTFLAGS"].split("\x1f")
         self.assertEqual(len(flags), 3)
         self.assertIn(f"--remap-path-prefix={library}=/rustc/0123abcd", flags)
         self.assertEqual(windows[1]["CARGO_ENCODED_RUSTFLAGS"].split("\x1f"), [
-            *flags, "-Clink-arg=-Wl,--no-insert-timestamp", "-Cstrip=symbols"])
+            *flags, "-Cstrip=symbols", "-Clink-arg=-Wl,--no-insert-timestamp"])
         self.assertIn("x86_64-pc-windows-gnu", windows[0])
+
+    def test_a_self_contained_build_links_with_nothing_of_the_machine(self):
+        self.sysroot = self.root / "sysroot"
+        with self.assertRaisesRegex(SystemExit, "needs the rust-mingw component"):
+            self.commands("windows-amd64", True, True)
+        write(self.sysroot / "lib/rustlib/x86_64-pc-windows-gnu/lib/self-contained/libmingw32.a")
+        flags = self.commands("windows-amd64", True, True)[-1][1]["CARGO_ENCODED_RUSTFLAGS"].split("\x1f")
+        self.assertLessEqual({"-Clinker=rust-lld", "-Clink-self-contained=yes", "-Clink-arg=--stack=2097152"}, set(flags))
+        self.assertFalse([flag for flag in flags if "-Wl," in flag], "rust-lld is not a compiler")
+        plain, given = (self.commands("linux-amd64", True, value)[-1][1]["CARGO_ENCODED_RUSTFLAGS"] for value in (False, True))
+        self.assertEqual(plain, given)
 
     def test_offline_downloads_neither_crates_nor_a_toolchain(self):
         calls = self.commands("linux-amd64", True)
@@ -229,12 +242,12 @@ class FlagTests(TreeTests):
                 self.assertEqual(env.get("RUSTUP_AUTO_INSTALL"), "0")
 
 
-def pe_file(*names):
-    """A 64-bit PE file with nothing but an import table that names these DLLs."""
+def pe_file(*names, stack=2 << 20):
+    """A 64-bit PE file with nothing but an import table that names these DLLs and the size of its stack."""
     header, start, address = 0x40, 0x200, 0x1000
     table = b"".join(struct.pack("<12xII", address + 20 * (len(names) + 1) + 40 * index, 0) for index in range(len(names)))
     body = table + bytes(20) + b"".join(name.encode().ljust(40, b"\0") for name in names)
-    optional = struct.pack("<H", 0x20B).ljust(120, b"\0") + struct.pack("<II", address if names else 0, len(table)) + bytes(112)
+    optional = (struct.pack("<H", 0x20B).ljust(72, b"\0") + struct.pack("<Q", stack)).ljust(120, b"\0") + struct.pack("<II", address if names else 0, len(table)) + bytes(112)
     data = b"MZ".ljust(0x3C, b"\0") + struct.pack("<I", header)
     data += b"PE\0\0" + struct.pack("<HH12xHH", 0x8664, 1, len(optional), 0x22) + optional
     data += b".idata\0\0" + struct.pack("<4I16x", len(body), address, len(body), start)
@@ -252,6 +265,10 @@ class ProblemTests(unittest.TestCase):
                 self.assertEqual(build.problems(pe_file("KERNEL32.dll", name), "windows-amd64", [], None),
                                  [f"it needs {name}, which isn't part of Windows"])
 
+    def test_a_smaller_stack_than_the_one_of_gnu_ld_is_refused(self):
+        self.assertEqual(build.problems(pe_file(stack=1 << 20), "windows-amd64", [], None),
+                         ["it reserves 1048576 bytes of stack, and not 2097152"])
+
     def test_a_newer_glibc_than_the_one_asked_for_is_refused(self):
         data = b"\x7fELF\0GLIBC_2.2.5\0GLIBC_2.34\0GLIBC_2.9\0"
         self.assertEqual(build.problems(data, "linux-amd64", [], build.glibc("2.28")), ["it needs glibc 2.34"])
@@ -268,7 +285,7 @@ class DeliveryTests(TreeTests):
         """Run a build in which each compilation gives the next of these contents."""
         given = iter(contents)
 
-        def compiled(tool, target, work, offline):
+        def compiled(tool, target, work, offline, self_contained):
             path = write(self.root / "work" / "ue-thing", next(given))
             return {"ue-thing": path}, self.root / "sysroot"
 
@@ -316,6 +333,14 @@ class Tests(unittest.TestCase):
     def test_f_same_process(self):
         with mock.patch.object(sys, "argv", [TOOL, "0"]), self.assertRaises(SystemExit):
             runpy.run_path(TOOL, run_name="__main__")
+    def test_g_switched(self):
+        self.test_a_executable()
+        with open(TOOL, encoding="utf-8") as code:
+            values = {"__name__": "ue_thing", "__file__": TOOL}
+            exec(code.read(), values)
+        self.assertEqual(values["TABLE"], "table")
+        with open(os.path.join(os.path.dirname(TOOL), "..", "src", "other", "reference", "other")) as code:
+            self.assertEqual(code.read(), "python")
 '''
 
 
@@ -343,6 +368,15 @@ class SuiteTests(TreeTests):
         status, text = self.suite("test_a_executable", "test_c_python", "test_f_same_process")
         self.assertEqual(status, 0, text)
         self.assertIn("3 tests, 2 of them ran the executable", text)
+
+    def test_the_python_code_that_left_bin_is_found(self):
+        moved = self.root / "src" / "ue-thing" / "reference"
+        write(moved / "ue-thing", "from pathlib import Path\nTABLE = Path(__file__).with_name('table').read_text()\n")
+        write(moved / "table", "table")
+        write(self.root / "bin" / "ue-thing", "a launcher")
+        write(self.root / "src" / "other" / "reference" / "other", "python")
+        status, text = self.suite("test_g_switched")
+        self.assertEqual(status, 0, text)
 
     def test_what_proves_nothing_fails(self):
         for names, reason in ((["test_b_other_answer"], "test_b_other_answer fails"), (["test_d_skipped"], "was skipped"),

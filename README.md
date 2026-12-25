@@ -78,7 +78,9 @@ and game files. New skills get added as they're needed.
   functions as pseudocode with the start of each event marked (`list`), lists the events (`events`)
   and follows one event through the jumps of the ubergraph, branch by branch (`follow`).
 - `bin/ue-locres`: prints the strings of an Unreal Engine `.locres` file, any format version, and
-  filters them by key or text.
+  filters them by key or text. It exits with 1, after printing everything, when entries or their texts are
+  missing from what the file has. It is written in Rust, and a version in Python runs where there is no
+  executable, as described under Setup.
 - `bin/ue-save`: reads Unreal Engine save files (GVAS), also inside Unreal's compressed chunk format
   with zlib or Oodle, and lists the header and the properties with their values (`props`) or writes
   the plain GVAS (`unpack`).
@@ -192,6 +194,22 @@ code. It was studied before `pe-emu` was written, and none of its code is here.
 [i76-everywhere](https://github.com/therealjkvalentine/i76-everywhere) also looks for code that depends on the frame
 rate, in the assembly of one game. It was studied before `AuditTimestep.java` was written, and none of its code is here.
 
+### ue-locres
+
+`ue-locres` is a compiled program, with its source in `src/ue-locres`, a Rust crate without dependencies. A release of
+the plugin has it for Linux and Windows on x86-64. In a clone, build it with `rustup`, and again when its source
+changes, because an old one is refused:
+
+```sh
+python3 src/native/build.py ue-locres
+```
+
+Where there is no executable, which is macOS, Linux on ARM and any copy of this repository where nothing was built, the
+version in Python runs in its place, `src/ue-locres/reference/ue-locres`. The first call says so on stderr, and
+`ue-locres --version` always tells which one runs. Windows 11 on ARM runs the executable for x86-64. The one of a
+release for Linux needs glibc 2.28 or newer, so it doesn't start on Alpine or on an older system, and the status there
+isn't 0. With `UE_LOCRES_BACKEND=python` in the environment the version in Python runs, there or on any other system.
+
 ### Claude Code
 
 Install it as a plugin, inside Claude Code 2.1.275 or later:
@@ -298,8 +316,9 @@ Requirements for `delphi-bpl`:
 Requirements for `unreal-engine`:
 
 - The .NET 10 SDK to build CUE4Parse and the small exporter the skill shows
-- `kismet-trace`, below, and `ue-locres` and `ue-save`, which need only Python 3. `ue-save` needs the
-  Oodle library the exporter downloads for Oodle-compressed saves
+- `kismet-trace`, below, and `ue-save`, which need only Python 3. `ue-save` needs the Oodle library the
+  exporter downloads for Oodle-compressed saves
+- `ue-locres`, which needs nothing where its executable runs and Python 3 elsewhere (see Setup)
 
 Requirements for `dotnet-decompile`:
 

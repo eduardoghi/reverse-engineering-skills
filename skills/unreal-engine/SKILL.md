@@ -114,7 +114,16 @@ switch (cmd)
    ```
 
    It fails on a file with no magic number that has bytes left over, which is what a file of another kind
-   looks like, and reports bytes after the end of the others.
+   looks like, and reports on stderr what doesn't add up in the others, such as texts that no entry uses.
+   When entries or their texts are missing, or a reference count says that an entry has the text of another,
+   it says so on stderr and exits with 1 after printing the rest. With a status of 0 an empty result means that
+   no entry matches. Two entries with their texts swapped can't be noticed.
+
+   It is a compiled program on Linux and Windows on x86-64, and where there is no executable a version in
+   Python runs. `ue-locres --version` tells which one it is. Only the first call says on stderr that Python
+   runs, and that can have been in another session. If it doesn't start, as on Alpine or on a Linux with a
+   glibc older than 2.28, set `UE_LOCRES_BACKEND=python`. A text that starts with a hyphen goes after `--`,
+   as in `ue-locres Game.locres -- -5`.
 
    CUE4Parse's own culture lookup can fail on a game's custom localization folders, which is why the
    file is read directly. The key can carry the internal code of what it labels (a mission title key

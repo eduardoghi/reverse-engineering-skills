@@ -1,5 +1,6 @@
 """Tests for check.py, with the pull requests that it has to let through and to refuse."""
 import json
+import sys
 import unittest
 
 from repositories import MARKETPLACE, PLUGIN, URL, Repositories
@@ -206,6 +207,17 @@ class AfterTheFirstRelease(PullRequests):
         self.commit({"src/go-inspect/main.txt": "broken\n"})
         self.git("update-ref", "refs/heads/main", self.second["sha"], cwd=self.dist)
         self.pull_request(self.pinned(self.release("0.4.0")["sha"]))
+        self.assertNotEqual(self.run_tool("check.py", "suite").returncode, 0)
+
+    @unittest.skipUnless(sys.platform == "linux", "the tools in Rust of a release are built on Linux")
+    def test_tools_in_rust(self):
+        self.use_tools()
+        self.pull_request(self.pinned(self.release("0.4.0")["sha"]))
+        self.assert_passes("tree", "is what its source commit gives")
+        self.assert_passes("suite", "suite ue-thing ue-thing rust")
+        self.close()
+        self.commit({"src/ue-thing/main.rs": "broken\n"})
+        self.pull_request(self.pinned(self.release("0.5.0")["sha"]))
         self.assertNotEqual(self.run_tool("check.py", "suite").returncode, 0)
 
     def test_rollback(self):

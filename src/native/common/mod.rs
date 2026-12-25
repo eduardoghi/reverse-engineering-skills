@@ -18,6 +18,6 @@ mod text;
 
 pub use failure::{complain, output_failed, usage_error};
 pub use input::{read_file, read_open};
-pub use output::{is_device, write_file};
+pub use output::{is_device, stdout, write_file};
 pub use repr::{float, quote};
 pub use text::{escape, escape_os, is_printable, push_escaped};
