@@ -2,6 +2,7 @@
 import os
 import re
 import unittest
+from pathlib import Path
 
 from harness import Image, Project, Ref, Rel, needs_ghidra
 
@@ -9,6 +10,8 @@ os.environ["WINEPREFIX"] = "/dev/null/no-wine-prefix"  # see test_no_wine.py
 
 # x64 drivers and kernels live in the upper half of the address space, past the range of a signed number
 HIGH = 0xFFFFF80000400000
+# A file where every write fails, as in a full disk. Windows has none
+FULL = Path('/dev/full')
 UPDATE, TICK = '?Update@Physics@@YAXXZ', '?Tick@Body@Physics@@YAXXZ'
 
 
@@ -80,6 +83,9 @@ class AnalyzedCase(ExportCase):
         for i, arguments in enumerate(cls.REFUSED):
             options += ['-postScript', 'ExportFunctions.java',
                         *(project.path / f'refused{i}.txt' if a == 'OUT' else a for a in arguments)]
+        if FULL.exists():
+            options += ['-postScript', 'ExportFunctions.java', FULL, project.path / 'kept.c', image.hex('target'),
+                        '-postScript', 'ExportFunctions.java', project.path / 'again.txt', FULL, image.hex('target')]
         options += ['-postScript', 'ApplyNames.java', functions,
                     '-postScript', 'ExportFunctions.java', project.path / 'applied.txt']
         cls.log = project.headless(exe, *options)
@@ -110,6 +116,13 @@ class AnalyzedCase(ExportCase):
                 self.assertEqual(text.strip(), '')
             else:
                 self.assertIn('return', text, header)
+
+    if FULL.exists():
+        def test_a_file_that_was_not_written_whole_is_told(self):
+            self.assertEqual(self.log.count('ExportFunctions: /dev/full is incomplete, because writing it failed'), 2)
+            # Only the three lists that were written have a count, and the C is there without its list
+            self.assertEqual(self.log.count(f'ExportFunctions: {len(self.image.functions)} functions'), 3)
+            self.assertEqual(self.blocks('kept.c')[0], self.blocks('code of two.c')[1])
 
     def test_applying_the_list_to_the_same_program_changes_nothing(self):
         count = len(self.image.functions)
@@ -148,13 +161,17 @@ class RoundTripTest(ExportCase, unittest.TestCase):
         cls.want = listing(names(image) + [(image.address('huge'), 'huge')])
         source = project.path / 'names to apply.txt'
         source.write_text(''.join(line + '\n' for line in cls.want), encoding='utf-8')
+        # Without its end, as a full disk leaves a list
+        cut = project.path / 'cut.txt'
+        cut.write_text(f'{cls.want[0]}\n\n' + f'{cls.want[1].split()[0]}\n' * 21, encoding='utf-8')
         cls.log = project.headless(
             exe, '-noanalysis',
             '-postScript', 'ExportFunctions.java', project.path / 'empty.txt',
             '-postScript', 'ApplyNames.java', source,
             '-postScript', 'ExportFunctions.java', project.path / 'functions.txt', project.path / 'code.c',
             image.hex('huge'), image.hex('target'),
-            '-postScript', 'ApplyNames.java', project.path / 'functions.txt')
+            '-postScript', 'ApplyNames.java', project.path / 'functions.txt',
+            '-postScript', 'ApplyNames.java', cut)
 
     def test_program_without_functions(self):
         self.assertEqual(self.lines('empty.txt'), [])
@@ -164,6 +181,11 @@ class RoundTripTest(ExportCase, unittest.TestCase):
         self.assertIn(f'ApplyNames: renamed 0, created {len(self.want)}, unchanged 0, failed 0', self.log)
         self.assertEqual(self.lines('functions.txt'), self.want)
         self.assertIn(f'ApplyNames: renamed 0, created 0, unchanged {len(self.want)}, failed 0', self.log)
+
+    def test_a_line_without_a_name_fails(self):
+        # The last one is only counted
+        self.assertEqual(self.log.count(f'ApplyNames: {self.want[1].split()[0]}: there is no name after the address'), 20)
+        self.assertIn('ApplyNames: renamed 0, created 0, unchanged 1, failed 21', self.log)
 
     def test_a_function_that_does_not_decompile(self):
         (huge, why), (target, code) = self.blocks('code.c')

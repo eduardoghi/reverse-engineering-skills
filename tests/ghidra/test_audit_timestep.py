@@ -394,6 +394,9 @@ def program(x64):
     f('countTicks', MOV_EAX, v('ticks'), 'ffc0', MOV_FROM_EAX, v('ticks'))
     f('everyThirdTick', 'b856555555', 'f72d', v('ticks'), MOV_FROM_EAX, v('third2'))
     f('tickByte', MOV_EAX, v('ticks'), '83e03f', MOV_FROM_EAX, v('low'))
+    for name in ('laps', 'beats', 'waves'):
+        f(f'count_{name}', 'ff05', v(name))
+        f(f'mask_{name}', MOV_EAX, v(name), '83e03f', MOV_FROM_EAX, v('low'))
     f('setCookie', MOV_EAX, v('input'), MOV_FROM_EAX, v('cookie'))
     f('mixCookie', MOV_EAX, v('cookie'), '83e03f', MOV_FROM_EAX, v('mixed'))
     f('scaleMs', '660f6e0d', v('dtMs'), '0f5bc9', 'f30f590d', c('k001'), 'f30f110d', v('seconds'))
@@ -513,9 +516,12 @@ def program(x64):
         # More instructions than the decompiler takes, so that one function fails on purpose. Only one run
         # reads it, since the decompiler needs seconds to give up
         f('huge', '4048' * 51000)
+        # More sums than the audit follows, and only one run reads them
+        f('chain', LOAD, v('dtLong'), *(ADD, v('gain')) * 4100, TO_INT, MOV_FROM_EAX, v('chained'))
         # A short function that the decompiler follows into a longer one, as it follows a handler of an
         # interpreter into the others. The longer one is read with the limit of the decompiler
-        f('entersLong', '85c9', '0f84', Rel('longBody'))
+        f('entersLong', MOV_FROM_EAX, v('stuck'), '85c9', '0f84', Rel('longBody'))
+        f('mask_stuck', *(MOV_EAX, v('stuck'), '83e03f', MOV_FROM_EAX, v('low')) * 5)
         f('longBody', '4048' * 3000)
     return image
 
@@ -575,7 +581,8 @@ class AuditCase:
             places.update(huge=image.hex('huge'), toInt=image.hex('toInt'), entersLong=image.hex('entersLong'),
                           longBody=image.hex('longBody'))
             runs['unreadable'] = ['dt:{huge}@0+{entersLong}@0+{longBody}@0']
-            places.update(hiddenXmm=image.hex('hiddenXmm'))
+            places.update(hiddenXmm=image.hex('hiddenXmm'), dtLong=image.hex('dtLong'))
+            runs['chain'] = ['dt:{dtLong}']
             runs['named'] = ['dt:{dt}', 'ftol:{toInt}+{hiddenXmm}']
         mark = project.path / 'MarkLibrary.java'
         mark.write_text(MARK_LIBRARY, encoding='utf-8')
@@ -666,16 +673,22 @@ class AuditCase:
                      for line in part]
             return [(symbols[int(line[1], 16)], int(line[2])) for line in found]
 
-        steps = listed(lines[1:counters])
+        steps = listed(lines[1:counters - 1])
         self.assertEqual(steps[0][0], 'dt')
         self.assertTrue(lines[1].endswith('written by 3'))
         # dtMs is converted to a float before its products, in place, after a MOVD or with CVTSI2SS from a register,
         # and far is loaded some instructions before.
         # far and scale tie and far is read by more functions, as vel is read by more than drag
         self.assertEqual(steps[1:], [('dtMs', 4), ('far', 2), ('scale', 2), ('vel', 1), ('drag', 1)])
-        # The cookie is masked and written but never added one. On x64 the mask that follows the tail call of
-        # passesFrame counts as one more read
-        self.assertEqual(listed(lines[counters + 1:]), [('frame', 10 if self.x64 else 9), ('ticks', 2)])
+        self.assertEqual(lines[counters - 1], '  and 12 more')
+        # On x64 the mask that follows the tail call of passesFrame counts as one more read
+        self.assertEqual(listed(lines[counters + 1:counters + 5]),
+                         [('frame', 10 if self.x64 else 9), ('ticks', 2), ('laps', 2), ('beats', 2)])
+        # Four are enough, so waves is left with the ones that are masked and written but never added one
+        rest = [f'  and {5 if self.x64 else 6} more that were not checked for a sum of one']
+        if not self.x64:
+            rest.append(f'  what entersLong {self.image.hex("entersLong")} sums is not known, since it could not be decompiled')
+        self.assertEqual(lines[counters + 5:], rest)
 
     def test_refused_arguments_write_nothing(self):
         for name in self.REFUSED:
@@ -731,6 +744,11 @@ class AuditTimestepX86Test(AuditCase, unittest.TestCase):
         self.assertEqual(sorted(row[:2] for row in rows), [('entersLong', 'FAILED'), ('huge', 'FAILED')])
         for row in rows:
             self.assertIn('maximum allowable instructions', row[2])
+
+    def test_a_value_that_was_followed_only_in_part_is_said(self):
+        note = 'computes a value in too many steps to follow, so a use of the timestep or of the frame counter can be missing'
+        self.assertIn(f'# chain {self.image.hex("chain")} {note}', self.text('chain').splitlines())
+        self.assertNotIn(note, self.text('main'))
 
 
 @needs_ghidra

@@ -34,8 +34,9 @@
 // conversion that a called function makes with a value it doesn't take as a parameter. Nor is the argument of a
 // 32-bit function that ends by jumping to the conversion, which Ghidra may take for a function without parameters,
 // or a conversion by _ftol2_fast, _ftoul2_fast, _ftol2_sat, _ftoi2_sat or _ftoul2_sat of Visual C++ that isn't
-// imported or known to Function ID. FEEDBACK also leaves out a value computed from a call that shows no argument,
-// or kept in a register that a call changes, since it may come from the timestep.
+// imported or known to Function ID, or a change more than 8 sums away from the old value. FEEDBACK also leaves
+// out a new value more than 17 operations away from the old one, and one computed from a call that shows no
+// argument, or kept in a register that a call changes, since it may come from the timestep.
 //@category Analysis
 
 import java.nio.file.Files;
@@ -642,6 +643,9 @@ public class AuditTimestep extends GhidraScript {
         steps.stream().sorted(best).limit(6).forEach(c -> out.append(String.format(
             "  0x%s  %d multiplications, read by %d functions, written by %d%n", c.at, c.score, c.functions,
             c.writers.size())));
+        if (steps.size() > 6) {
+            out.append(String.format("  and %d more%n", steps.size() - 6));
+        }
 
         // A frame counter is added one somewhere. Telling needs the decompiler, so only the best are read
         out.append("frame counter candidates, by reads masked with 2^n-1 or divided\n");
@@ -650,15 +654,29 @@ public class AuditTimestep extends GhidraScript {
             decompiler.toggleCCode(false);
             decompiler.openProgram(currentProgram);
             Map<Function, Set<Place>> counted = new HashMap<>();
+            Set<Function> failed = new LinkedHashSet<>();
             int listed = 0;
+            int checked = 0;
             for (Candidate c : counters.stream().sorted(best).limit(40).toList()) {
+                if (listed == 4) {
+                    break;
+                }
+                checked++;
                 Place place = new Place("ram", c.at.getOffset());
-                if (listed < 4 && c.writers.stream()
-                    .anyMatch(f -> counted.computeIfAbsent(f, k -> addedOne(decompiler, k)).contains(place))) {
+                if (c.writers.stream()
+                    .anyMatch(f -> counted.computeIfAbsent(f, k -> addedOne(decompiler, k, failed)).contains(place))) {
                     listed++;
                     out.append(String.format("  0x%s  %d masked or divided reads, read by %d functions,"
                         + " written by %d%n", c.at, c.score, c.functions, c.writers.size()));
                 }
+            }
+            if (checked < counters.size()) {
+                out.append(String.format("  and %d more that were not checked for a sum of one%n",
+                    counters.size() - checked));
+            }
+            for (Function f : failed) {
+                out.append("  what " + where(f, f.getEntryPoint()) + " sums is not known, since it could not be"
+                    + " decompiled\n");
             }
         } finally {
             decompiler.dispose();
@@ -666,13 +684,17 @@ public class AuditTimestep extends GhidraScript {
         return out.toString();
     }
 
-    /** The places that a function adds one to. */
-    private Set<Place> addedOne(DecompInterface decompiler, Function f) {
+    /** The places that a function adds one to. A function that could not be read goes to failed. */
+    private Set<Place> addedOne(DecompInterface decompiler, Function f, Set<Function> failed) {
         Set<Place> places = new HashSet<>();
         decompiler.setOptions(options(isShort(f)));
         HighFunction h = decompiler.decompileFunction(f, 60, monitor).getHighFunction();
-        Iterator<PcodeOpAST> it = h == null ? null : h.getPcodeOps();
-        while (it != null && it.hasNext()) {
+        if (h == null) {
+            failed.add(f);
+            return places;
+        }
+        Iterator<PcodeOpAST> it = h.getPcodeOps();
+        while (it.hasNext()) {
             PcodeOpAST op = it.next();
             Place to = written(op);
             for (PcodeOp r : to == null ? Set.<PcodeOp>of() : results(op)) {
@@ -956,10 +978,15 @@ public class AuditTimestep extends GhidraScript {
         Address end = from.getDef() == null ? null : from.getDef().getSeqnum().getTarget();
         Set<Varnode> seen = new HashSet<>();
         ArrayDeque<Varnode> todo = new ArrayDeque<>(List.of(from));
-        while (!todo.isEmpty() && seen.size() < 4000) {
+        while (!todo.isEmpty()) {
             Varnode x = todo.pop();
             if (x.isConstant() || !seen.add(x)) {
                 continue;
+            }
+            if (seen.size() > 4000) {
+                notes.add(where(f, f.getEntryPoint()) + " computes a value in too many steps to follow, so a use of the"
+                    + " timestep or of the frame counter can be missing");
+                break;
             }
             if (memory(x)) {
                 s.time |= time.contains(x.getAddress());
