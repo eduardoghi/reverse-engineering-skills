@@ -32,6 +32,7 @@
 //! ever a result. The bytes of the entry states and of the sets are checked
 //! against the ceiling of the flow after every change.
 
+use std::cell::RefCell;
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 
@@ -39,9 +40,12 @@ use super::domain::{Arena, EBP, ESP, GPRS, Kind, Sets, VALUE_HEIGHT, Value};
 use super::effects::CallSummary;
 use super::hypotheses::{Hypothesis, HypothesisSet};
 use super::state::{Keys, MAX_KEYS, State, search_work};
-use super::transfer::{self, Cx, NO_REG, Op, Place, Ranks, Segment, apply, known_esp};
-use crate::cfg::{CfgBudget, WorkKind};
+use super::transfer::{
+    self, Cx, MEMORY_OPERANDS, NO_REG, Op, Place, Ranks, Segment, apply, known_esp,
+};
+use crate::cfg::{CfgBudget, WorkKind, sort_work};
 use crate::locate::Exhaustion;
+use crate::sorting::sort_held;
 
 /// Work of one transfer step.
 pub(crate) const STEP_WORK: u64 = 8;
@@ -354,6 +358,8 @@ pub(crate) struct Phase {
     pub counts: Counts,
     pub hypotheses: HypothesisSet,
     pub peak_bytes: u64,
+    /// The bytes that the phase still holds.
+    pub bytes: u64,
 }
 
 /// Bytes of the states of a phase that `solve` checks, besides the vectors
@@ -494,6 +500,7 @@ pub(crate) fn iterate(
         counts,
         hypotheses,
         peak_bytes: peak,
+        bytes: held(heap, sets),
     })
 }
 
@@ -505,6 +512,9 @@ pub(crate) fn iterate(
 /// make a call that may read the whole frame receive a possible frame
 /// address, and the code that opens the exception frame would lose values
 /// that do not depend on the hypothesis.
+///
+/// The list and what its sort needs are held with the states of phase 1, and
+/// each read of it is charged before.
 fn find_keys(
     program: &Program,
     summaries: &[CallSummary],
@@ -512,16 +522,20 @@ fn find_keys(
     sets: &Sets,
     meter: &mut dyn Meter,
 ) -> Result<(Vec<i32>, u32, u64), Exhaustion> {
-    let mut found = Vec::new();
+    let mut found: Vec<i32> = Vec::new();
     let mut work = 0;
+    // The transfers charge it while the list holds its memory.
+    let meter = RefCell::new(meter);
     for (at, block) in program.blocks.iter().enumerate() {
         let entry = &phase.entry[at];
         if !entry.reached() {
             continue;
         }
-        meter.charge(STEP_WORK * u64::from(block.ops))?;
+        meter
+            .borrow_mut()
+            .charge(STEP_WORK * u64::from(block.ops))?;
         work += STEP_WORK * u64::from(block.ops);
-        let mut pay = |units| charge(&mut *meter, &mut work, units);
+        let mut pay = |units| charge(&mut **meter.borrow_mut(), &mut work, units);
         let mut cx = Cx {
             summaries,
             keys: &[],
@@ -531,6 +545,15 @@ fn find_keys(
         };
         let mut state = transfer::start(entry, &mut cx)?;
         for (op, &site) in program.ops(block).iter().zip(program.sites(block)) {
+            if found.capacity() - found.len() < MEMORY_OPERANDS {
+                // The list before stays while the next one takes its items.
+                let next = (2 * found.capacity()).max(64);
+                let bytes = (found.capacity() + next) * size_of::<i32>();
+                meter
+                    .borrow_mut()
+                    .hold(phase.bytes.saturating_add(bytes as u64))?;
+                found.reserve_exact(next - found.len());
+            }
             transfer::memory_operands(op, |mem| {
                 if matches!(mem.base, ESP | EBP)
                     && mem.index == NO_REG
@@ -545,14 +568,38 @@ fn find_keys(
             apply(&mut state, op, site, &mut cx)?;
         }
     }
-    found.sort_unstable();
+    let meter = meter.into_inner();
+    // One comparison for each one drops the repeated ones.
+    let sort = found.len() as u64 + sort_work(found.len());
+    charge(meter, &mut work, sort)?;
+    let bytes = (found.capacity() + found.len() / 2) * size_of::<i32>();
+    meter.hold(phase.bytes.saturating_add(bytes as u64))?;
+    sort_held(&mut found);
     found.dedup();
     let distinct = found.len() as u32;
     if found.len() > MAX_KEYS {
-        found.sort_by_key(|&key| (key.unsigned_abs(), key));
-        found.truncate(MAX_KEYS);
-        found.sort_unstable();
+        charge(meter, &mut work, search_work(found.len()) + MAX_KEYS as u64)?;
+        // Those next to 0 are together in the list, and the lower one of two
+        // that are as near goes first.
+        let mut kept = {
+            let zero = found.partition_point(|&key| key < 0);
+            zero..zero
+        };
+        while kept.len() < MAX_KEYS {
+            let below = kept.start.checked_sub(1).map(|at| found[at]);
+            let above = found.get(kept.end);
+            if below.is_some_and(|below| {
+                above.is_none_or(|above| below.unsigned_abs() <= above.unsigned_abs())
+            }) {
+                kept.start -= 1;
+            } else {
+                kept.end += 1;
+            }
+        }
+        found.truncate(kept.end);
+        found.drain(..kept.start);
     }
+    found.shrink_to_fit();
     Ok((found, distinct, work))
 }
 

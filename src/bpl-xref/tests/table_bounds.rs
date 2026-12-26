@@ -107,8 +107,8 @@ fn outcome(data: &[u8], site: u32) -> CaseOutcome {
     let mut budget = Budget::default();
     let view = PeView::parse(data, &mut budget).unwrap();
     let mut analysis = Analysis::new(&view, &mut budget);
-    let mut report = case_maps(&mut analysis, &[va(site)]).unwrap();
-    report.outcomes.remove(0)
+    let report = case_maps(&mut analysis, &[va(site)]).unwrap();
+    report.outcomes().next().unwrap().clone()
 }
 
 /// Selector values of the map, `None` when `case` gives none.

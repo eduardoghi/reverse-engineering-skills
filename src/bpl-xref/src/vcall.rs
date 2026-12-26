@@ -512,6 +512,8 @@ impl<'t> Answer<'t> {
         match lists.of(traced, at, facts) {
             Ok(found) => {
                 answer.lists.extend(found);
+                // One for each table of a call, at most 17, which is what
+                // `write::site_bytes` pays for.
                 answer.lists.sort_unstable_by_key(|list| list.tables);
             }
             Err(stop) => {
@@ -640,7 +642,7 @@ impl Place<'_, '_, '_> {
     /// The quota that left it without an answer.
     fn stopped(&self) -> Option<Exhaustion> {
         let facts = self.traced.sites[self.at].1.facts.as_ref()?;
-        Answer::of(self.traced, self.lists, self.at, facts).stopped
+        self.lists.of(self.traced, self.at, facts).err()
     }
 }
 

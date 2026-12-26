@@ -5,6 +5,7 @@
 //! takes no more comparisons than the items that it joins, so `n` items take
 //! at most `n * (log2(n) + 1)`, with the logarithm rounded down, in any order.
 
+use std::cell::RefCell;
 use std::convert::Infallible;
 
 use crate::{Budget, Error, Result};
@@ -59,6 +60,24 @@ pub(crate) fn sort_moving_by_key<T, K: Ord>(
     Ok(())
 }
 
+/// Sorts `items`, keeping the order of those of which none is `less`, and pays
+/// for each comparison before it is made, one unit and the `width` of the two.
+/// What costs more to compare than a number is sorted so.
+pub(crate) fn sort_paying<T: Copy>(
+    items: &mut [T],
+    budget: &mut Budget,
+    width: impl Fn(&T, &T) -> u64,
+    less: impl Fn(&T, &T) -> bool,
+) -> Result<()> {
+    let budget = RefCell::new(budget);
+    let less = |a: &T, b: &T| {
+        budget.borrow_mut().work(1 + width(a, b))?;
+        Ok(less(a, b))
+    };
+    let grow = |room: &mut Vec<T>, half| budget.borrow_mut().allocate(room, half);
+    sort_with_room(items, less, grow)
+}
+
 /// The bytes that [`sort_held`] takes to sort `count` items.
 pub(crate) fn sort_room<T>(count: usize) -> u64 {
     if count <= 2 * ROOM + 1 {
@@ -69,11 +88,23 @@ pub(crate) fn sort_room<T>(count: usize) -> u64 {
 
 /// Sorts `items`, whose caller already holds [`sort_room`] for them.
 pub(crate) fn sort_held<T: Copy + Ord>(items: &mut [T]) {
+    sort_held_by_key(items, |&item| item);
+}
+
+/// [`sort_held`] by `key`, keeping the order of the equal ones. Returns the
+/// comparisons made.
+pub(crate) fn sort_held_by_key<T: Copy, K: Ord>(items: &mut [T], key: impl Fn(&T) -> K) -> u64 {
+    let mut compared = 0;
+    let less = |a: &T, b: &T| {
+        compared += 1;
+        key(a) < key(b)
+    };
     let grow = |room: &mut Vec<T>, half| {
         room.reserve_exact(half);
         Ok(())
     };
-    let Ok(()) = sort_with::<_, Infallible>(items, T::lt, grow);
+    let Ok(()) = sort_with::<_, Infallible>(items, less, grow);
+    compared
 }
 
 /// Sorts `items`, keeping the order of those of which none is `less`. `grow`
@@ -83,6 +114,15 @@ pub(crate) fn sort_held<T: Copy + Ord>(items: &mut [T]) {
 pub(crate) fn sort_with<T: Copy, E>(
     items: &mut [T],
     mut less: impl FnMut(&T, &T) -> bool,
+    grow: impl FnOnce(&mut Vec<T>, usize) -> std::result::Result<(), E>,
+) -> std::result::Result<(), E> {
+    sort_with_room(items, |a, b| Ok(less(a, b)), grow)
+}
+
+/// [`sort_with`] for a comparison that may be refused.
+fn sort_with_room<T: Copy, E>(
+    items: &mut [T],
+    mut less: impl FnMut(&T, &T) -> std::result::Result<bool, E>,
     grow: impl FnOnce(&mut Vec<T>, usize) -> std::result::Result<(), E>,
 ) -> std::result::Result<(), E> {
     let Some(&any) = items.first() else {
@@ -133,7 +173,7 @@ impl<T: Copy, G> Room<T, G> {
 fn sort_halves<T: Copy, E, G>(
     items: &mut [T],
     room: &mut Room<T, G>,
-    less: &mut impl FnMut(&T, &T) -> bool,
+    less: &mut impl FnMut(&T, &T) -> std::result::Result<bool, E>,
 ) -> std::result::Result<(), E>
 where
     G: FnOnce(&mut Vec<T>, usize) -> std::result::Result<(), E>,
@@ -144,7 +184,7 @@ where
     }
     sort_halves(&mut items[..middle], room, less)?;
     sort_halves(&mut items[middle..], room, less)?;
-    if !less(&items[middle], &items[middle - 1]) {
+    if !less(&items[middle], &items[middle - 1])? {
         return Ok(());
     }
     let first = room.keep(&items[..middle])?;
@@ -153,7 +193,16 @@ where
         if left == first.len() {
             break;
         }
-        if right < items.len() && less(&items[right], &first[left]) {
+        let after = right < items.len()
+            && match less(&items[right], &first[left]) {
+                Ok(after) => after,
+                Err(error) => {
+                    // What waits goes back to the places that are free.
+                    items[at..right].copy_from_slice(&first[left..]);
+                    return Err(error);
+                }
+            };
+        if after {
             items[at] = items[right];
             right += 1;
         } else {
@@ -287,6 +336,37 @@ mod tests {
             worst(&sorted, &mut keys);
             let looked = check(&keys);
             assert!(looked + count as u64 >= paid(count) * 3 / 4, "{count}");
+        }
+    }
+
+    /// Each comparison is paid for before it is made, and a quota that ends in
+    /// any of them leaves the items all there.
+    #[test]
+    fn a_sort_that_pays_as_it_goes_stops_before_what_it_cannot_pay() {
+        let width = |a: &u32, b: &u32| u64::from(a.min(b) % 7);
+        let list: Vec<u32> = (0..70).map(|at| at * 37 % 71).collect();
+        let sort = |work| {
+            let mut items = list.clone();
+            let mut budget = Budget::new(Limits {
+                work,
+                ..Limits::default()
+            });
+            let compared = std::cell::Cell::new(0);
+            let done = sort_paying(&mut items, &mut budget, width, |a, b| {
+                compared.set(compared.get() + 1 + width(a, b));
+                a < b
+            });
+            assert_eq!(budget.used().work, compared.get());
+            (items, compared.get(), done.is_ok())
+        };
+        let (items, all, done) = sort(u64::MAX);
+        assert!(done && items.is_sorted());
+        for work in 0..=all {
+            let (mut items, compared, done) = sort(work);
+            assert!(compared <= work);
+            assert_eq!(done, work == all);
+            items.sort_unstable();
+            assert!(items.is_sorted_by(|a, b| a < b) && items.len() == list.len());
         }
     }
 

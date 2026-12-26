@@ -2519,7 +2519,7 @@ mod tests {
                 })
                 .unwrap();
             assert_eq!(texts, 1, "{report:?}");
-            let Some(CaseOutcome::Map(map)) = report.outcomes.first() else {
+            let Some(CaseOutcome::Map(map)) = report.outcomes().next() else {
                 panic!("{report:?}");
             };
             let CaseEvidence::Unanchored { why } = map.evidence else {

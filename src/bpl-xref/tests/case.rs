@@ -85,11 +85,15 @@ fn printed(data: &[u8], sites: &[u32], limits: Option<CfgLimits>) -> String {
     String::from_utf8(out).unwrap()
 }
 
+fn answers(report: &CaseReport) -> Vec<CaseOutcome> {
+    report.outcomes().cloned().collect()
+}
+
 fn outcomes(data: &[u8], sites: &[Va]) -> Vec<CaseOutcome> {
     let mut budget = Budget::default();
     let view = PeView::parse(data, &mut budget).unwrap();
     let mut analysis = Analysis::new(&view, &mut budget);
-    case_maps(&mut analysis, sites).unwrap().outcomes
+    answers(&case_maps(&mut analysis, sites).unwrap())
 }
 
 #[test]
@@ -537,15 +541,14 @@ fn outcomes_under(data: &[u8], sites: &[Va], set: impl Fn(&mut CfgLimits)) -> Ve
     let mut analysis = Analysis::with_session_limits(&view, &mut budget, limits);
     let report = case_maps(&mut analysis, sites).unwrap();
     let missing = report
-        .outcomes
-        .iter()
+        .outcomes()
         .filter(|outcome| matches!(outcome, CaseOutcome::NotAnalyzed(_)))
         .count() as u64;
     assert_eq!(missing, report.not_analyzed, "{report:?}");
     assert_eq!(missing > 0, report.stopped_at.is_some(), "{report:?}");
     // The session quotas neither stop the check of a reading nor count it.
     assert_eq!((report.unchecked, report.unchecked_cause), (0, None));
-    report.outcomes
+    answers(&report)
 }
 
 /// Sets one quota of the session limits.
@@ -633,7 +636,7 @@ fn the_work_grows_with_the_entries_of_the_map() {
         let view = PeView::parse(&data, &mut budget).unwrap();
         let mut analysis = Analysis::new(&view, &mut budget);
         let report = case_maps(&mut analysis, &[va(0x110d)]).unwrap();
-        let CaseOutcome::Map(map) = &report.outcomes[0] else {
+        let CaseOutcome::Map(map) = &answers(&report)[0] else {
             panic!("no map {report:?}");
         };
         assert_eq!(map.slots.len(), entries as usize);
@@ -656,8 +659,7 @@ fn work_of_the_last(pe: &Pe, first: &[u32], last: u32) -> u64 {
         let report = case_maps(&mut analysis, &sites).unwrap();
         assert!(
             report
-                .outcomes
-                .iter()
+                .outcomes()
                 .all(|outcome| matches!(outcome, CaseOutcome::Map(_)))
         );
         drop(analysis);
@@ -2269,12 +2271,17 @@ fn the_memory_that_ends_at_the_order_of_the_flows_is_a_quota() {
     };
     let (stop, used) = run(Limits::default().memory_bytes);
     assert_eq!(stop.unwrap(), None);
-    let mut refused = 0;
+    let mut cut = 0;
     for memory_bytes in (used / 2..used).step_by(1_024) {
-        if let Err(error) = run(memory_bytes).0 {
-            assert!(!matches!(error, AnalysisError::Flow(_)), "{error:?}");
-            refused += 1;
+        match run(memory_bytes).0 {
+            Ok(None) => {}
+            Ok(Some((site, cause))) => {
+                assert_eq!(site, sites[0]);
+                assert_eq!(cause, Exhaustion::Cfg(CfgResource::ParentMemory));
+                cut += 1;
+            }
+            Err(error) => assert!(!matches!(error, AnalysisError::Flow(_)), "{error:?}"),
         }
     }
-    assert!(refused > 0);
+    assert!(cut > 0);
 }

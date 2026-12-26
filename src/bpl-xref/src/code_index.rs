@@ -1083,6 +1083,40 @@ mod tests {
         crate::LOOKED.with(|looked| looked.set(0));
     }
 
+    /// The sites of each block are put in order by themselves, in the room that
+    /// was paid for one block.
+    #[test]
+    fn two_blocks_of_sites_take_the_comparisons_of_each() {
+        const PAIRS: u32 = 60;
+        let block = crate::sites::SCAN_BLOCK as u32;
+        let mut pe = Pe::new();
+        for start in [TEXT_RVA, TEXT_RVA + block] {
+            for at in 0..PAIRS {
+                // jz near and call, both to the next pair.
+                let code = [0x0f, 0x84, 10, 0, 0, 0, 0xe8, 5, 0, 0, 0];
+                pe.code(start + 16 * at, &code);
+            }
+        }
+        let data = pe.build();
+        let mut budget = Budget::default();
+        let view = PeView::parse(&data, &mut budget).unwrap();
+        let mut scan = |blocks: u32| {
+            let sites = (0..blocks).flat_map(|at| (0..PAIRS).map(move |pair| (at, pair)));
+            let targets: Vec<_> = sites
+                .map(|(at, pair)| TEXT_RVA + at * block + 16 * pair + 16)
+                .map(|rva| Va(locate_images::BASE + u64::from(rva)))
+                .collect();
+            forget_looks();
+            let scan = crate::sites::scan_direct_sites(&view, &targets, &mut budget).unwrap();
+            (scan.sites.len(), looked())
+        };
+        let [none, one, both] = [0, 1, 2].map(&mut scan);
+        assert_eq!([none.0, one.0], [0, 2 * PAIRS as usize]);
+        assert_eq!(both.0, 2 * one.0);
+        assert!(one.1 - none.1 >= one.0 as u64);
+        assert_eq!(both.1 - one.1, one.1 - none.1);
+    }
+
     /// An image with `names` export names, the first `forwarders` of them of
     /// forwarders and the rest of data in code, which no other search of the
     /// image is made for.

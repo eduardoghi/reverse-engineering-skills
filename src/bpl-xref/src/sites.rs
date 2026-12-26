@@ -10,7 +10,8 @@
 //! The work is charged before the bytes are read, [`SCAN_UNITS_PER_BYTE`]
 //! units per byte for the three passes of a block of [`SCAN_BLOCK`] bytes,
 //! plus one binary search over the targets for each candidate, charged before
-//! it runs. A quota that refuses a block or a candidate stops the scan, and
+//! it runs, and [`ORDER_WORK`] for each site found, charged before it is kept.
+//! A quota that refuses a block, a candidate or a site stops the scan, and
 //! [`SiteScan::stopped`] keeps the last address of the last block scanned in
 //! full, so a caller never reads an interrupted scan as complete.
 //!
@@ -33,7 +34,7 @@ use memchr::{memchr_iter, memchr2_iter};
 use crate::cfg::{CfgResource, search_work};
 use crate::code_index::FunctionStart;
 use crate::locate::Exhaustion;
-use crate::sorting::sort_by_key;
+use crate::sorting::{sort_by_key, sort_held};
 use crate::strings::for_each_section_bytes;
 use crate::{Budget, Error, PeView, Result, Rva, Va};
 
@@ -42,6 +43,9 @@ pub const SCAN_UNITS_PER_BYTE: u64 = 3;
 /// Bytes scanned per charge. The scan stops at the first block it cannot
 /// pay for.
 pub const SCAN_BLOCK: usize = 1 << 12;
+/// Work of putting a site in the order of its block, which has at most one site
+/// for each byte, one comparison to tell the block and one for each level.
+pub const ORDER_WORK: u64 = SCAN_BLOCK.ilog2() as u64 + 1;
 
 const CALL: u8 = 0xe8;
 const JMP: u8 = 0xe9;
@@ -194,7 +198,13 @@ pub fn scan_direct_sites(
         if stopped.is_some() {
             return Ok(());
         }
+        let first = sites.len();
         let found = scan.section(base, chunk, budget, &mut reached, |budget, found| {
+            if sites.is_empty() {
+                // What the sort of a block needs besides the sites.
+                budget.reserve((SCAN_BLOCK / 2 * size_of::<DirectSite>()) as u64)?;
+            }
+            budget.work(ORDER_WORK)?;
             let site = DirectSite {
                 site: found.site,
                 target: found.target,
@@ -202,6 +212,13 @@ pub fn scan_direct_sites(
             };
             budget.push(&mut sites, site)
         });
+        // The passes of a block find its sites out of order. The blocks go up,
+        // and so do the sections, so the order of each block is that of all.
+        // What it takes is paid for, so a quota leaves those found in order.
+        let block = |site: &DirectSite| (site.site.0 - base.0) / SCAN_BLOCK as u64;
+        for sites in sites[first..].chunk_by_mut(|one, next| block(one) == block(next)) {
+            sort_held(sites);
+        }
         match found {
             Ok(()) => Ok(()),
             Err(error) => match parent_exhaustion(&error) {
@@ -213,17 +230,6 @@ pub fn scan_direct_sites(
             },
         }
     })?;
-    // The passes of a block find its sites out of order. Sorting is
-    // charged, and refused like the scan.
-    let sorted = budget
-        .sort(sites.len())
-        .and_then(|()| sort_by_key(&mut sites, budget, |&site| site));
-    if let Err(error) = sorted {
-        let cause = parent_exhaustion(&error).ok_or(error)?;
-        stopped.get_or_insert(ScanStop { reached, cause });
-        // Those found are still told, in order.
-        sites.sort_unstable();
-    }
     Ok(SiteScan { sites, stopped })
 }
 

@@ -350,10 +350,14 @@ pub enum CaseOutcome {
     NotCode(Place),
 }
 
-/// Answers for the sites of one query, in their order.
+/// Answers for the sites of one query. A site asked more than once has one
+/// answer.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CaseReport {
-    pub outcomes: Vec<CaseOutcome>,
+    /// Those of the distinct sites, by address.
+    answers: Vec<Option<CaseOutcome>>,
+    /// The place in `answers` of each site asked.
+    places: Vec<usize>,
     /// Distinct sites, and those that a quota stopped.
     pub distinct: u64,
     pub not_analyzed: u64,
@@ -371,6 +375,17 @@ pub struct CaseReport {
     /// keeps counting when a map read from the bytes answers it.
     pub cut_short: u64,
     pub cut_short_at: Option<(Va, Exhaustion)>,
+}
+
+impl CaseReport {
+    /// The answer of each site asked, in their order.
+    pub fn outcomes(&self) -> impl ExactSizeIterator<Item = &CaseOutcome> {
+        self.places.iter().map(|&place| {
+            self.answers[place]
+                .as_ref()
+                .expect("every distinct site is answered")
+        })
+    }
 }
 
 /// The sites of a command, their claims, and the positions of the distinct
@@ -762,7 +777,21 @@ pub(crate) fn answers<'a, 'b>(
     budget.sort(sites.len())?;
     order.extend(0..sites.len());
     sort_by_key(&mut order, budget, |&at| sites[at])?;
-    order.dedup_by_key(|at| sites[*at]);
+    // One pass drops the repeated ones and gives each site its place.
+    let mut places: Vec<usize> = Vec::new();
+    budget.allocate(&mut places, sites.len())?;
+    places.resize(sites.len(), 0);
+    budget.work(sites.len() as u64)?;
+    let mut kept = 0;
+    for next in 0..order.len() {
+        let at = order[next];
+        if kept == 0 || sites[order[kept - 1]] != sites[at] {
+            order[kept] = at;
+            kept += 1;
+        }
+        places[at] = kept - 1;
+    }
+    order.truncate(kept);
     let mut distinct: Vec<Option<CaseOutcome>> = Vec::new();
     budget.allocate(&mut distinct, order.len())?;
     distinct.resize(order.len(), None);
@@ -788,12 +817,9 @@ pub(crate) fn answers<'a, 'b>(
         &mut distinct,
         &mut stopped_at,
     )?;
-    let mut outcomes = Vec::new();
-    analysis.budget().allocate(&mut outcomes, sites.len())?;
-    let position = |site: Va| order.partition_point(|&at| sites[at] < site);
     let mut trial = analysis.budget().trial();
-    let written = sites.iter().enumerate().try_for_each(|(at, &site)| {
-        distinct[position(site)]
+    let written = places.iter().enumerate().try_for_each(|(at, &place)| {
+        distinct[place]
             .as_ref()
             .map_or(Ok(()), |outcome| text(analysis, at, outcome, &mut trial))
     });
@@ -872,15 +898,9 @@ pub(crate) fn answers<'a, 'b>(
             cut_short_at.get_or_insert((sites[at], cause));
         }
     }
-    for &site in sites {
-        outcomes.push(
-            distinct[position(site)]
-                .clone()
-                .expect("every distinct site is answered"),
-        );
-    }
     let report = CaseReport {
-        outcomes,
+        answers: distinct,
+        places,
         distinct: order.len() as u64,
         not_analyzed,
         stopped_at,
@@ -2002,7 +2022,7 @@ pub fn run_case<W: Write>(
     // charged.
     let mut budget = paid.map_or_else(|| analysis.budget().trial(), Budget::of);
     let mut written = Ok(());
-    for ((argument, _), outcome) in sites.iter().zip(&report.outcomes) {
+    for ((argument, _), outcome) in sites.iter().zip(report.outcomes()) {
         written =
             written.and_then(|()| write_outcome(out, analysis, &mut budget, argument, outcome));
     }
@@ -2537,6 +2557,29 @@ mod tests {
         (pe.build(), site)
     }
 
+    /// What a site costs each time that it is asked again, besides the order of
+    /// the sites, to the unit, so that nothing of it is read or kept without its
+    /// charge.
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn a_repeated_site_pays_for_its_place() {
+        let (data, site) = switch("Dispatch", false, false);
+        let used = |copies: usize| {
+            let mut budget = Budget::default();
+            let view = PeView::parse(&data, &mut budget).unwrap();
+            let mut analysis = Analysis::new(&view, &mut budget);
+            let at = Va(BASE + u64::from(site));
+            let report = case_maps(&mut analysis, &vec![at; copies]).unwrap();
+            assert_eq!((report.outcomes().len(), report.answers.len()), (copies, 1));
+            let mut sorted = Budget::default();
+            sorted.sort(copies).unwrap();
+            let used = analysis.budget().used();
+            (used.work - sorted.used().work, used.memory_bytes)
+        };
+        let [few, many] = [1_000, 3_000].map(used);
+        assert_eq!([many.0 - few.0, many.1 - few.1], [31 * 2_000, 132 * 2_000]);
+    }
+
     /// The check of the map of [`switch`], with `work` units of parent work
     /// left, given the work of the lookup of a start, and `memory` bytes of
     /// parent memory left. Returns the map, what the check returns, the work
@@ -2563,7 +2606,7 @@ mod tests {
         let mut analysis = Analysis::new(&view, &mut budget);
         let at = Va(BASE + u64::from(site));
         let report = case_maps(&mut analysis, &[at]).unwrap();
-        let mut distinct = vec![Some(report.outcomes[0].clone()); times];
+        let mut distinct = vec![report.answers[0].clone(); times];
         let pending: Vec<_> = (0..times)
             .map(|position| (Va(BASE + 0x1100), Hold::Exact, position))
             .collect();

@@ -9,6 +9,7 @@ use super::tables::{TableRecord, TableSet};
 use super::tests::fixture;
 use super::*;
 use crate::code_index::sort_bound;
+use crate::strings::counted_sort_bound;
 use crate::x86::Register;
 use crate::{Budget, ClassIndex, ExportTable};
 
@@ -782,7 +783,9 @@ fn the_points_of_the_frames_pay_their_sort_from_the_work_held_for_finish() {
             let points = 2 * count as usize;
             let frame = FINISH_WORK_PER_FRAME + 2 * EDGE_WORK;
             let held = u64::from(count) * frame + 3 * points as u64 + sort_bound(points).unwrap();
-            assert_eq!(builder.structure_finish.0, held);
+            // Each frame may have a data range too.
+            let ranges = counted_sort_bound(count as usize).unwrap();
+            assert_eq!(builder.structure_finish.0, held + ranges);
         }
         builder.structures = StructureState::default();
     });
@@ -834,5 +837,55 @@ fn the_conflicts_of_the_on_tables_pay_every_sort_and_every_search() {
                 assert!(looked <= work - (on + jump + targets), "{looked} {work}");
             }
         }
+    });
+}
+
+/// The two data ranges of each table and the one of each frame are sorted from
+/// the work held for `finish`. Of the tables of one address and kind the
+/// longest one stays.
+#[test]
+fn the_data_ranges_pay_their_sort_from_the_work_held_for_finish() {
+    with_resolved(&nops(4), |builder, _| {
+        for (tables_of, frames_of) in [(0usize, 0usize), (1, 0), (3, 0), (40, 5)] {
+            let state = StructureState {
+                tables: tables(tables_of, START),
+                frames: frames(frames_of),
+            };
+            builder.set_structure_reserve(&state).unwrap();
+            let table = FINISH_WORK_PER_TABLE + 2 * EDGE_WORK;
+            let frame = FINISH_WORK_PER_FRAME + 2 * EDGE_WORK;
+            let points = state
+                .frames
+                .active()
+                .map(FrameRecord::points)
+                .sum::<usize>();
+            let ranges = counted_sort_bound(2 * tables_of + frames_of).unwrap();
+            let held = tables_of as u64 * table
+                + frames_of as u64 * frame
+                + 3 * points as u64
+                + sort_bound(points).unwrap()
+                + ranges;
+            assert_eq!(builder.structure_finish.0, held, "{tables_of} {frames_of}");
+        }
+        let range = |start_rva, len, kind| DataRange {
+            start_rva,
+            len,
+            kind,
+        };
+        let (address, index) = (DataKind::AddressTable, DataKind::IndexTable);
+        let mut ranges = vec![
+            range(8, 4, address),
+            range(4, 2, index),
+            range(4, 8, address),
+            range(4, 16, address),
+        ];
+        builder.sort_counted(&mut ranges).unwrap();
+        let sorted = [
+            range(4, 16, address),
+            range(4, 8, address),
+            range(4, 2, index),
+            range(8, 4, address),
+        ];
+        assert_eq!(ranges, sorted);
     });
 }

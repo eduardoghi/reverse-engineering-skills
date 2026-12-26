@@ -1284,7 +1284,7 @@ fn a_long_name_is_paid_for_each_time() {
             panic!("{text}")
         };
         assert!(lists.rows(list).is_empty());
-        let paid = write::list_bytes(lists, list, &mut Budget::default())?;
+        let (paid, _) = write::list_price(lists, list, 0, &mut Budget::default())?;
         assert_eq!(paid as usize, line.unwrap().len() + 1);
         Ok(())
     };

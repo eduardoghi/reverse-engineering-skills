@@ -17,7 +17,7 @@ use crate::locate::Exhaustion;
 use crate::program::ProgramSet;
 use crate::rtti::section_work;
 use crate::slots::{Bound, Path, Receiver, SlotReader, SlotTarget};
-use crate::sorting::{sort_by_key, sort_with};
+use crate::sorting::{sort_by_key, sort_paying};
 use crate::symbols::{ExportTarget, ImportTarget};
 use crate::types::{ClassSymbol, SymbolId, Symbols};
 use crate::{Budget, ClassEntry, Error, Rva, Va};
@@ -96,6 +96,8 @@ pub(super) struct List {
     pub tables: Tables,
     pub offset: i32,
     rows: Range<usize>,
+    /// The classes of the rows.
+    pub classes: usize,
     pub open: OpenSet,
     /// What some of the rows suppose.
     pub program: ProgramSet,
@@ -123,6 +125,8 @@ pub(super) struct Lists<'s, 'a> {
     /// The name that each image gives itself, of the images that the quota
     /// got to.
     modules: Vec<Option<&'a [u8]>>,
+    /// The place of each of those names among all, one for the equal ones.
+    ranks: Vec<u32>,
     /// Modules that the images import Delphi code from and that were not
     /// given, by name.
     pub missing: Vec<&'a [u8]>,
@@ -173,7 +177,13 @@ impl<'s, 'a> Lists<'s, 'a> {
     /// The name that the image at `image` gives itself, if it gives one and the
     /// quota got to it.
     pub fn module(&self, image: usize) -> Option<&'a [u8]> {
-        module(&self.modules, image)
+        self.modules.get(image).copied().flatten()
+    }
+
+    /// Where the name of the image at `image` comes among those of all, the
+    /// same for the equal ones. An image without a name comes first.
+    pub fn rank(&self, image: usize) -> u32 {
+        self.ranks.get(image).copied().unwrap_or_default()
     }
 
     /// Whether `row`, of a list of a call whose tables come after those of
@@ -229,10 +239,6 @@ impl<'s, 'a> Lists<'s, 'a> {
     }
 }
 
-fn module<'a>(modules: &[Option<&'a [u8]>], image: usize) -> Option<&'a [u8]> {
-    modules.get(image).copied().flatten()
-}
-
 /// The lists that `facts` needs, each one once. All the alternatives of a call
 /// that reads a table have one form, so without a type the form says which
 /// tables. The tables of each known class have a list of their own.
@@ -274,6 +280,7 @@ pub(super) fn read<'s, 'a>(
         stop: None,
         unwritten: 0,
         modules: Vec::new(),
+        ranks: Vec::new(),
         missing: Vec::new(),
         #[cfg(test)]
         paid: 0,
@@ -372,6 +379,7 @@ impl<'s, 'a> Lists<'s, 'a> {
                 tables,
                 offset,
                 rows: start..start,
+                classes: 0,
                 open: OpenSet::CLOSED,
                 program: ProgramSet::EMPTY,
                 refused: ProgramSet::EMPTY,
@@ -418,14 +426,16 @@ impl<'s, 'a> Lists<'s, 'a> {
                 Tables::Any | Tables::AnyVmt => rows.len(),
                 _ => rows.len().saturating_mul(joined),
             };
-            if let Some(more) = most.checked_sub(widest) {
-                budget.reserve(write::sorting_memory(more))?;
+            if most > widest {
+                // The memory of a sort does not add up by parts.
+                budget.reserve(write::sorting_memory(most) - write::sorting_memory(widest))?;
                 widest = most;
             }
             // Paid before the list is ready, so that every row has its price
             // whatever ends the reading of the next ones.
-            let bytes = write::list_bytes(self, &list, budget)?;
-            self.pay(bytes, wanted.len(), budget)?;
+            let (price, classes) = write::list_price(self, &list, most, budget)?;
+            list.classes = classes;
+            self.pay(price, wanted.len(), budget)?;
             self.lists.push(list);
         }
         Ok(())
@@ -458,22 +468,23 @@ impl<'s, 'a> Lists<'s, 'a> {
     /// Orders the rows from `start` on as the Python reference does, by
     /// address, module, class and table, and drops the repeated ones.
     fn put_in_order(&mut self, start: usize, budget: &mut Budget) -> Result<(), Error> {
-        let modules = &self.modules;
-        let rows = &mut self.rows[start..];
-        // Only the rows with the same code get to compare the names of their
-        // modules, of at most 4,095 bytes, and of their classes, of at most
-        // 255.
-        budget.sort(rows.len())?;
-        budget.sort(rows.len())?;
-        sort_by_key(rows, budget, |row| {
-            (
-                row.target.code,
-                module(modules, row.vmt.image),
-                row.class,
-                path_order(row.target.path),
-                row.vmt,
-            )
+        let ranks = &self.ranks;
+        let place = |row: &Row<'_, '_>| {
+            let rank = ranks.get(row.vmt.image).copied().unwrap_or_default();
+            (row.target.code, rank)
+        };
+        // Only the rows of one address and module compare the names of their
+        // classes.
+        let width = |a: &Row<'_, '_>, b: &Row<'_, '_>| match place(a) == place(b) {
+            true => a.class.len().min(b.class.len()) as u64,
+            false => 0,
+        };
+        let rest = |row: &Row<'_, '_>| (path_order(row.target.path), row.vmt);
+        sort_paying(&mut self.rows[start..], budget, width, |a, b| {
+            let names = || a.class.cmp(b.class).then_with(|| rest(a).cmp(&rest(b)));
+            place(a).cmp(&place(b)).then_with(names).is_lt()
         })?;
+        budget.work((self.rows.len() - start) as u64)?;
         let mut kept = start;
         for at in start..self.rows.len() {
             let row = self.rows[at];
@@ -491,6 +502,33 @@ impl<'s, 'a> Lists<'s, 'a> {
             }
         }
         self.rows.truncate(kept);
+        Ok(())
+    }
+
+    /// Compares the names of the images once, so that the rows compare a number
+    /// for them.
+    fn rank_modules(&mut self, budget: &mut Budget) -> Result<(), Error> {
+        let modules = &self.modules;
+        let shared = |a: &u32, b: &u32| {
+            let length = |at: &u32| modules[*at as usize].map_or(0, <[u8]>::len);
+            length(a).min(length(b)) as u64
+        };
+        let mut order: Vec<u32> = Vec::new();
+        budget.allocate(&mut order, modules.len())?;
+        order.extend(0..modules.len() as u32);
+        sort_paying(&mut order, budget, shared, |&a, &b| {
+            modules[a as usize] < modules[b as usize]
+        })?;
+        budget.allocate(&mut self.ranks, modules.len())?;
+        self.ranks.resize(modules.len(), 0);
+        let mut rank = 0;
+        for (at, &image) in order.iter().enumerate() {
+            if let Some(before) = at.checked_sub(1).map(|at| order[at]) {
+                budget.work(1 + shared(&before, &image))?;
+                rank += u32::from(modules[before as usize] != modules[image as usize]);
+            }
+            self.ranks[image as usize] = rank;
+        }
         Ok(())
     }
 
@@ -521,13 +559,15 @@ impl<'s, 'a> Lists<'s, 'a> {
                 }
             }
         }
-        budget.sort(self.missing.len())?;
+        self.rank_modules(budget)?;
+        let shared = |a: &&'a [u8], b: &&'a [u8]| a.len().min(b.len()) as u64;
         let lower = |name: &&'a [u8]| name.iter().map(u8::to_ascii_lowercase);
-        sort_with(
-            &mut self.missing,
-            |a, b| lower(a).lt(lower(b)),
-            |room, half| budget.allocate(room, half),
-        )?;
+        sort_paying(&mut self.missing, budget, shared, |a, b| {
+            lower(a).lt(lower(b))
+        })?;
+        // Each one is compared with the one before it.
+        let names = self.missing.iter().map(|name| 1 + name.len() as u64);
+        budget.work(names.sum())?;
         self.missing.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
         Ok(())
     }

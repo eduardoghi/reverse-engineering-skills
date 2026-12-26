@@ -210,8 +210,10 @@ which takes a dash before a digit as a value. `sites::scan_direct_sites`
 finds the same sites as the Python scan, every `E8`/`E9`, `0F 8x` and `7x`/`EB` whose
 target is queried, in the file bytes of each executable section. It shares the loop
 over direct calls with the code index, charges three units per byte for each block of
-4 KiB before reading it and one search per candidate, and keeps the last address of the
-last block scanned in full when a quota stops it. A `jcc rel32` that ends at the last
+4 KiB before reading it, one search per candidate and 13 units per site found, which
+pay for its place in the order of its block, and keeps the last address of the
+last block scanned in full when a quota stops it. The sites found by then are in
+order. A `jcc rel32` that ends at the last
 byte of its section counts, which the Python scan misses by one byte. Pointers come from
 the reference index, as in `str`.
 
@@ -2648,8 +2650,10 @@ interface of the files, so such a call has candidates and no target.
   are `incomplete`, never with a shorter list, which the exit status shows. One quota serves all
   the sites of a run, so ask for those left again in more runs with fewer sites in each. In a
   large file 100 sites may not fit in one run.
-- What is written costs one unit of work for each byte, as many times as the site is asked and
-  the same in both formats. The answers for every call of a large package do not fit in one
+- What is written costs one unit of work for each byte and, in the text, one more for each
+  comparison that puts its rows in order. The price is that of the costlier format, so it is the
+  same in both, and it is paid as many times as the site is asked. The answers for
+  every call of a large package do not fit in one
   run, so most of them are `incomplete`, and the sites have to be divided among more runs.
 - The claims read the basic block of a call again for every 128 sites asked in it, so a block
   with more than a thousand of them may spend the quota of that reading before any site has an
@@ -2902,7 +2906,8 @@ constant time, one unit per key or listed position, as does the copy of the entr
 block. The ranks of the offsets among the keys, a table of one byte per offset that the keys
 span, turn the search of a key into one read. The flow builds them at once for a span of at
 most 1024 offsets and, up to 4096, once the searches made without them cost what building
-them costs, and their bytes count toward the memory ceiling.
+them costs, and their bytes count toward the memory ceiling. So does the list of the
+offsets that the first phase finds, with the memory of its sort.
 `examples/dataflow_probe.rs FILE LABEL [SAMPLE]`
 measures the steps, the work and the memory per instruction of every flow,
 counts per exact flow the points with an unknown ESP, the accesses through a

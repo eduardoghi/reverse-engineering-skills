@@ -7,8 +7,9 @@
 //!
 //! Nothing here keeps the text of an answer, which goes out a row at a time.
 //! It is paid for before it is written, at one unit of work for each byte
-//! ([`site_bytes`], [`list_bytes`]), as in `str` and `calls`. The price is
-//! that of the longer of the two formats, so the format changes no answer.
+//! ([`site_bytes`], [`list_price`]), as in `str` and `calls`, and the text at
+//! one more for each comparison that puts it in order. The price is that of the
+//! costlier of the two formats, so the format changes no answer.
 
 use std::io::{self, Write};
 
@@ -16,9 +17,10 @@ use super::lists::{List, Lists, Row, Tables};
 use super::trace::{Alternative, Form, Function, Trace, Typing};
 use super::{Answer, Level, Place, Solved};
 use crate::case::{exhaustion_text, gap_text};
+use crate::classes::ClassId;
 use crate::dataflow::Hypothesis;
-use crate::images::ImageVa;
 use crate::slots::Path;
+use crate::sorting::sort_held_by_key;
 use crate::strings::safe_bytes;
 use crate::symbols::ImportTarget;
 use crate::{Budget, Error};
@@ -95,7 +97,10 @@ pub(super) fn site_bytes(
         let alternatives = facts.flat_map(|facts| traced.alternatives(facts));
         outside(out, lists, alternatives.filter_map(|one| one.tables))
     })?;
-    Ok(bytes + LISTED)
+    // [`Answer::of`] orders the lists, at most 17 of them, by insertion.
+    let facts = traced.sites[at].1.facts.iter();
+    let known: usize = facts.map(|facts| traced.alternatives(facts).len()).sum();
+    Ok(bytes + LISTED + (known * (known + 1) / 2) as u64)
 }
 
 /// What `step` costs in one answer, with what comes around it.
@@ -110,32 +115,56 @@ pub(super) fn module_bytes(lists: &Lists<'_, '_>, budget: &mut Budget) -> Result
     })
 }
 
-/// What `list` costs in one answer. A site with more than one list
-/// joins the lines of an address in its text, which only makes it shorter.
-///
-/// It also pays for the order of the text. A row takes 45 bytes or more in the
-/// JSON, and the two sorts of `n` rows by integers take `2 * log2(n)` steps
-/// for each, fewer than that in any number of rows that fits in the memory.
-pub(super) fn list_bytes(
+/// What `list` costs in one answer, and the classes of its rows. The lists of
+/// the answer have at most `most` rows. A site with more than one list joins
+/// the lines of an address in its text, which only makes them shorter.
+pub(super) fn list_price(
     lists: &Lists<'_, '_>,
     list: &List,
+    most: usize,
     budget: &mut Budget,
-) -> Result<u64, Error> {
+) -> Result<(u64, usize), Error> {
     let rows = lists.rows(list);
+    // Measuring the text puts the list in order once more.
+    budget.work(order_work(rows.len(), rows.len()))?;
+    let mut compared = 0;
+    let ordered = by_address(rows.iter(), lists, &mut compared);
     let short = measured(budget, |out| {
         if list.tables.is_known() {
             without_slot(out, lists, list)?;
         }
-        addresses(out, &by_address(rows.iter(), lists), lists)
+        addresses(out, &ordered, lists, &mut compared)
     })?;
+    let count = classes(&ordered, &mut 0).len();
     let long = measured(budget, |out| lines(out, rows, lists))?;
-    Ok(short.max(long))
+    // The text of a site with this list alone does the same again, but for the
+    // count, and compares each row with the next one after each sort.
+    let order = if most > rows.len() {
+        order_work(rows.len(), most)
+    } else {
+        compared + 3 * rows.len() as u64
+    };
+    Ok(((short + order).max(long), count))
 }
 
-/// The memory that putting `rows` rows in the order of the text takes.
+/// The part of `rows` rows in what the text compares to order the `most` of a
+/// site. It sorts them by address, then by class to count the classes, and
+/// those of each address by class and by place, and compares each one with the
+/// next one after each sort. The parts of a site add up to at least the sorts
+/// of all its rows, since each one counts the levels of `most` and one more.
+pub(super) fn order_work(rows: usize, most: usize) -> u64 {
+    let levels = u64::from(most.max(1).ilog2()) + 1;
+    (rows as u64).saturating_mul(4 * (levels + 2))
+}
+
+/// The memory that putting `rows` rows in the order of the text takes, with
+/// what the sort of the places needs.
 pub(super) fn sorting_memory(rows: usize) -> u64 {
-    let row = size_of::<&Row<'_, '_>>() + size_of::<(ImageVa, usize)>();
-    (rows as u64).saturating_mul(row as u64)
+    let place = size_of::<(ClassId, usize)>();
+    let row = size_of::<&Row<'_, '_>>() + place;
+    (rows as u64)
+        .saturating_mul(row as u64)
+        .saturating_add((rows / 2 * place) as u64)
 }
 
 /// Writes the answers at `places` of `solved`, in that order.
@@ -271,9 +300,13 @@ fn described(known: &Known<'_>, typing: Typing) -> String {
 fn by_address<'t, 's, 'a>(
     rows: impl Iterator<Item = &'t Row<'s, 'a>>,
     lists: &Lists<'_, '_>,
+    compared: &mut u64,
 ) -> Vec<&'t Row<'s, 'a>> {
     let mut rows: Vec<_> = rows.collect();
-    rows.sort_by_key(|row| (row.target.code, lists.module(row.vmt.image), row.vmt.image));
+    *compared += sort_held_by_key(&mut rows, |row| {
+        let image = row.vmt.image;
+        (row.target.code, lists.rank(image), image)
+    });
     rows
 }
 
@@ -281,23 +314,16 @@ fn same_address(one: &&Row<'_, '_>, other: &&Row<'_, '_>) -> bool {
     (one.vmt.image, one.target.code) == (other.vmt.image, other.target.code)
 }
 
-/// How many classes `rows` have, with the first row of each of the first
-/// [`SHOWN`], in their order.
-fn classes<'t, 's, 'a>(rows: &[&'t Row<'s, 'a>]) -> (usize, Vec<&'t Row<'s, 'a>>) {
-    let mut first: Vec<_> = rows
+/// The classes of `rows`, each one once, with the place of its first row.
+fn classes(rows: &[&Row<'_, '_>], compared: &mut u64) -> Vec<(ClassId, usize)> {
+    let mut first: Vec<(ClassId, usize)> = rows
         .iter()
         .enumerate()
-        .map(|(at, row)| (row.vmt, at))
+        .map(|(at, row)| (row.target.class, at))
         .collect();
-    first.sort_unstable();
-    first.dedup_by_key(|&mut (vmt, _)| vmt);
-    let count = first.len();
-    if count > SHOWN {
-        first.select_nth_unstable_by_key(SHOWN, |&(_, at)| at);
-        first.truncate(SHOWN);
-    }
-    first.sort_unstable_by_key(|&(_, at)| at);
-    (count, first.into_iter().map(|(_, at)| rows[at]).collect())
+    *compared += sort_held_by_key(&mut first, |&(class, _)| class);
+    first.dedup_by_key(|&mut (class, _)| class);
+    first
 }
 
 /// `count` with its word in the singular or in the plural.
@@ -420,7 +446,13 @@ fn text<W: Write>(out: &mut W, place: &Place<'_, '_, '_>) -> io::Result<bool> {
         )?;
         return Ok(false);
     }
-    let rows = by_address(rows(lists, &answer), lists);
+    // What the order takes is paid for by now.
+    let mut compared = 0;
+    let rows = by_address(rows(lists, &answer), lists, &mut compared);
+    let count = match &answer.lists[..] {
+        [list] => list.classes,
+        _ => classes(&rows, &mut compared).len(),
+    };
     write!(
         out,
         "    {} at offset {}: {}, {}",
@@ -432,7 +464,7 @@ fn text<W: Write>(out: &mut W, place: &Place<'_, '_, '_>) -> io::Result<bool> {
         },
         hexadecimal(facts.offset),
         counted(rows.chunk_by(same_address).count(), "address", "addresses"),
-        counted(classes(&rows).0, "class", "classes"),
+        counted(count, "class", "classes"),
     )?;
     if !answer.level.has_targets() {
         write!(out, ", and the call may reach any of them or none")?;
@@ -459,7 +491,7 @@ fn text<W: Write>(out: &mut W, place: &Place<'_, '_, '_>) -> io::Result<bool> {
             without_slot(out, lists, list)?;
         }
     }
-    addresses(out, &rows, lists)
+    addresses(out, &rows, lists, &mut compared)
 }
 
 /// Writes a line for each class of `tables` whose table is not known from the
@@ -516,6 +548,7 @@ fn addresses<W: Write>(
     out: &mut W,
     rows: &[&Row<'_, '_>],
     lists: &Lists<'_, '_>,
+    compared: &mut u64,
 ) -> io::Result<bool> {
     let mut cut = false;
     for rows in rows.chunk_by(same_address) {
@@ -536,8 +569,11 @@ fn addresses<W: Write>(
         if row.is_abstract() {
             write!(out, " [abstract]")?;
         }
-        let (count, shown) = classes(rows);
-        let shown = shown.iter().map(|row| {
+        let mut classes = classes(rows, compared);
+        let count = classes.len();
+        *compared += sort_held_by_key(&mut classes, |&(_, at)| at);
+        let shown = classes.iter().take(SHOWN).map(|&(_, at)| {
+            let row = rows[at];
             // Two classes of one module may have the same name.
             let class = safe_bytes(row.class);
             format!("{class} at 0x{:08x} ({})", row.vmt.va.0, table(row, lists))

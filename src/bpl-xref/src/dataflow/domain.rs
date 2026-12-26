@@ -457,6 +457,9 @@ fn atom_leq(a: Value, b: Value) -> bool {
 
 /// The union of two lists of atoms, sorted, with one `Origin` per site and
 /// kind whose flag is the OR of the flags.
+///
+/// Each list has at most [`SET_ATOMS`], so the sort of the eight takes at most
+/// 28 comparisons, a constant of the unit that the join of two values costs.
 fn merge(a: &[Value], b: &[Value]) -> Vec<Value> {
     let mut all: Vec<Value> = a.iter().chain(b).copied().collect();
     all.sort_by_key(|atom| atom.order_key());
