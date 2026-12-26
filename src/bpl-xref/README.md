@@ -1922,9 +1922,10 @@ a decorated name gives (`stack_hypotheses` when not proven). A wrong `n`
 from an incomplete signature leaves a frame address the callee reads above
 it untracked, so the escape stays off and a later store through a pointer
 from memory keeps a position it could change. That position lists
-`AbiAssumed`, which the pointer carries. It lists the hypotheses of the count
-too when it was written before the call or a write through the stack pointer
-of after the call followed it, and does not otherwise.
+`AbiAssumed` and the hypotheses of the count, which the pointer carries. The
+results, the destroyed registers and the memory after every call list both,
+also with `n` zero, since a callee that removes more reads bytes that no
+position covers.
 After an escape a store through an unknown pointer may reach any position,
 a load from memory and the result of a call may give a frame address, and a
 load through such a value keeps only its site. Before an escape a store

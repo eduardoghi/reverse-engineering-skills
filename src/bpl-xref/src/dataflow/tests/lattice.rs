@@ -1341,7 +1341,8 @@ fn calls_destroy_keep_and_mark_hypotheses() {
         &[contradiction],
         &[],
     );
-    let assumed = HypothesisSet::of(Hypothesis::AbiAssumed);
+    // What it leaves there rests on the count of the arguments it reads.
+    let assumed = HypothesisSet::of(Hypothesis::AbiAssumed).with(Hypothesis::RtlMeasured);
     assert_eq!(out.reg(EBX), Value::top_f(assumed));
     assert_eq!(out.reg(domain::ESI), Value::top_f(assumed));
     assert_eq!(

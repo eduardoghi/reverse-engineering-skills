@@ -332,3 +332,64 @@ fn an_undefined_result_is_no_known_value() {
         assert_eq!(state.reg(ECX).kind(), unknown(word), "{bytes:02x?}");
     }
 }
+
+/// Which arguments a callee reads rests on the count of bytes it removes, so the claim that it
+/// received no frame address does too. When the callee removes 4 bytes more than the count, it
+/// may return the address that the function pushed, or one that an earlier callee left in a
+/// dword that no position covers, and the write through it changes the local.
+#[test]
+fn what_a_call_gives_back_lists_the_evidence_of_the_count() {
+    let pushed: &[&[u8]] = &[
+        &[0x83, 0xec, 4],    // sub esp, 4
+        &[0x8d, 0x45, 0xfc], // lea eax, [ebp-4]
+        &[0x50],             // push eax
+        &[0x6a, 0],          // push 0
+    ];
+    let left: &[&[u8]] = &[
+        &[0x83, 0xec, 8],                // sub esp, 8
+        &[0xc7, 0x45, 0xfc, 0, 0, 0, 0], // mov dword [ebp-4], 0
+    ];
+    for (bytes, before, keys) in [
+        (4, pushed, &[-20, -16, -12, -8, -4][..]),
+        (0, left, &[-16, -8, -4]),
+    ] {
+        for (stack, wanted) in [
+            (HypothesisSet::EMPTY, HypothesisSet::EMPTY),
+            (MEASURED, MEASURED),
+        ] {
+            let wanted = wanted.with(Hypothesis::AbiAssumed);
+            let summary = CallSummary {
+                stack: StackDelta::CalleePops(bytes),
+                ..callee(Preservation::BodyProven, stack)
+            };
+            let mut state = State::entry();
+            // push ebp; mov ebp, esp
+            run(&mut state, &[&[0x55], &[0x89, 0xe5]], summary, keys);
+            run(&mut state, before, summary, keys);
+            let call: [&[u8]; 4] = [
+                &[0x31, 0xc0],       // xor eax, eax
+                &[0x31, 0xc9],       // xor ecx, ecx
+                &[0x31, 0xd2],       // xor edx, edx
+                &[0xe8, 0, 0, 0, 0], // call
+            ];
+            run(&mut state, &call, summary, keys);
+            assert!(!state.escaped);
+            assert_eq!(state.memory, wanted, "{bytes}");
+            for reg in [EAX, ECX, EDX] {
+                assert!(!state.reg(reg).may_be_frame());
+                assert_eq!(state.reg(reg).hypotheses(), wanted, "{bytes} {reg}");
+            }
+            let write: [&[u8]; 3] = [
+                &[0xc7, 0x45, 0xfc, 1, 0, 0, 0], // mov dword [ebp-4], 1
+                &[0xc7, 0x00, 5, 0, 0, 0],       // mov dword [eax], 5
+                &[0x8b, 0x55, 0xfc],             // mov edx, [ebp-4]
+            ];
+            run(&mut state, &write, summary, keys);
+            assert_eq!(
+                state.reg(EDX),
+                Value::constant(1).assuming(wanted),
+                "{bytes}"
+            );
+        }
+    }
+}

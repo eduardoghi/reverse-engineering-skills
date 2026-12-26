@@ -77,11 +77,13 @@ pub struct CallSummary {
     pub preserved: [(Gpr, Preservation); 4],
     pub stack: StackDelta,
     pub flow: CallFlow,
-    /// Hypotheses that the stack delta depends on, added to ESP after the
-    /// call. A delta measured in the RTL carries `RtlMeasured`, one proven by
-    /// the body is empty, one assumed or proven under the convention carries
-    /// `AbiAssumed` or `AbiBodyUnderAbi`. An unknown delta makes ESP `TopF`
-    /// and does not use the field, so `ConservativeEffects` leaves it empty.
+    /// Hypotheses that the stack delta depends on, added after the call to
+    /// ESP and, since the count says which arguments the callee reads, to the
+    /// results, the destroyed registers and the memory. A delta measured in
+    /// the RTL carries `RtlMeasured`, one proven by the body is empty, one
+    /// assumed or proven under the convention carries `AbiAssumed` or
+    /// `AbiBodyUnderAbi`. An unknown delta makes ESP `TopF` and does not use
+    /// the field, so `ConservativeEffects` leaves it empty.
     pub stack_hypotheses: HypothesisSet,
 }
 

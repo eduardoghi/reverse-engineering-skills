@@ -1032,8 +1032,15 @@ impl Machine {
         let stack = self.frame[usize::from(ESP)];
         // A callee that removes an unknown amount takes the pushed arguments
         // up to the entry stack pointer, or all incoming arguments above it.
+        // One whose count is false takes more than the count says, and reads
+        // them as its own.
+        let extra = if breaks(summary.stack_hypotheses) && random.coin(2) {
+            4 * (1 + random.below(3) as u32)
+        } else {
+            0
+        };
         let pops = match summary.stack {
-            StackDelta::CalleePops(bytes) => u32::from(bytes),
+            StackDelta::CalleePops(bytes) => u32::from(bytes) + extra,
             StackDelta::Unknown if self.below(esp) => self.entry_esp().wrapping_sub(esp),
             StackDelta::Unknown => 4 * random.below(u64::from(ARGS / 4) + 1) as u32,
         }
@@ -1049,7 +1056,7 @@ impl Machine {
         // A callee that removes no bytes, or an unknown amount, has no
         // bound by the convention on what it reads above ESP. Under it, it
         // reads what the function wrote there and the incoming arguments.
-        if !matches!(summary.stack, StackDelta::CalleePops(bytes) if bytes > 0) {
+        if summary.stack == StackDelta::Unknown || pops == 0 {
             let start = esp.wrapping_add(pops);
             let end = self.entry_esp().wrapping_add(ARGS);
             let span = end.wrapping_sub(start);
@@ -1140,11 +1147,6 @@ impl Machine {
         }
         match summary.stack {
             StackDelta::CalleePops(bytes) => {
-                let extra = if breaks(summary.stack_hypotheses) && random.coin(2) {
-                    4 * (1 + random.below(3) as u32)
-                } else {
-                    0
-                };
                 self.regs[usize::from(ESP)] = esp.wrapping_add(u32::from(bytes) + extra);
             }
             StackDelta::Unknown => {

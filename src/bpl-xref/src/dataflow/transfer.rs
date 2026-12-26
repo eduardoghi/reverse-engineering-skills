@@ -1550,8 +1550,14 @@ pub(crate) fn call(
         StackDelta::CalleePops(bytes) if bytes > 0 => end,
         _ => end.map(|_| i32::MAX),
     };
-    // Where the arguments are depends on ESP.
-    let mut received = state.memory.union(esp.hypotheses());
+    // Where the arguments are depends on ESP, and which ones the callee reads
+    // on the count it removes. With a count of zero that is false, it reads
+    // dwords that no position covers.
+    let count = match summary.stack {
+        StackDelta::CalleePops(_) => summary.stack_hypotheses,
+        StackDelta::Unknown => HypothesisSet::EMPTY,
+    };
+    let mut received = state.memory.union(esp.hypotheses()).union(count);
     for reg in [EAX, ECX, EDX] {
         let value = state.reg(reg);
         given |= value.may_be_frame();
