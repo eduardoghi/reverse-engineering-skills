@@ -2,16 +2,27 @@
 
 use std::io::{self, ErrorKind, Write};
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// What a shell reports for a program that SIGPIPE ends.
 const PIPE_CLOSED: u8 = 141;
 const WRONG_USAGE: u8 = 2;
 
+static MESSAGE_LOST: AtomicBool = AtomicBool::new(false);
+
 /// Writes `tool: message` to stderr in one write. The caller escapes what isn't its own text.
 ///
 /// Unlike `eprintln`, it doesn't panic when stderr can't be written, so the exit code still says what happened.
 pub fn complain(tool: &str, message: &str) {
-    let _ = io::stderr().write_all(format!("{tool}: {message}\n").as_bytes());
+    let written = io::stderr().write_all(format!("{tool}: {message}\n").as_bytes());
+    if written.is_err() {
+        MESSAGE_LOST.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Whether stderr refused a message. A tool that says there what its output leaves out can't end with 0 then.
+pub fn message_lost() -> bool {
+    MESSAGE_LOST.load(Ordering::Relaxed)
 }
 
 /// Reports a wrong command line, with the usage before the message.

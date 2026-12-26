@@ -314,6 +314,21 @@ fn a_program_that_windows_may_read_in_another_way_is_refused() {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn a_message_that_is_lost_is_not_a_success() {
+    let folder = Folder::new("lost-message");
+    let whole = installer(b"data");
+    let size = whole.len();
+    let path = folder.write("setup.exe", &announce(whole, 0, size + 1));
+    for (stderr, expected) in [("/dev/null", 0), ("/dev/full", 2)] {
+        let stderr = fs::File::options().write(true).open(stderr).unwrap();
+        let mut list = Command::new(env!("CARGO_BIN_EXE_inno-unpack"));
+        let status = list.arg("list").arg(&path).stderr(stderr).status().unwrap();
+        assert_eq!(status.code(), Some(expected));
+    }
+}
+
 #[test]
 fn a_file_that_was_cut_short_is_still_listed() {
     let folder = Folder::new("smaller-than-announced");
