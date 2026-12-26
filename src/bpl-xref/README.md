@@ -1891,7 +1891,9 @@ other position takes that hypothesis, since the write lands elsewhere if it
 is false. The pushes and the return address of a call count too, through
 ESP. A `bts`, `btr` or `btc` on the stack
 with its bit offset in a register may reach any of them, since the offset is
-signed and moves the access above or below the address. A `push` of a segment
+signed and moves the access above or below the address. So may `clzero`
+through any pointer, since it clears the aligned line of 64 bytes that holds
+its address and not the 64 bytes from it on. A `push` of a segment
 register into 32 bits gives any value, since the processor may leave the high
 half of the slot as it was. A frame address stored where no position follows
 it, given to a callee or left in arguments that the positions do not cover
@@ -1917,8 +1919,8 @@ body of a try/finally keeps the frame pointer that its frame saved, under
 `EbpHandler`, when `CallEffects::handler_ebp` gives the evidence of
 H-EBP-HANDLER and the block of the edge holds the `push ebp` of the frame.
 
-Two known limits let the engine state a wrong value without a hypothesis
-that says so. Both must be closed before a command relies on its values.
+One known limit lets the engine state a wrong value without a hypothesis
+that says so. It must be closed before a command relies on its values.
 
 - A register that takes the bits of a frame address only through the flags or
   through branches on them is not a frame address for the engine. With ECX a
@@ -1927,9 +1929,6 @@ that says so. Both must be closed before a command relies on its values.
   frame has not escaped, a write through that register keeps the locals that
   it changes, and a load through it is called no frame address even where the
   local holds one.
-- `clzero` clears the aligned line of 64 bytes that holds its address. The
-  engine takes it for a write of the 64 bytes from the address on, so a
-  position of the line below the address keeps its old value.
 
 Each value lists the hypotheses it used, from the `CallEffects` of each call
 (the convention, a proof by the body under the convention, or a measure of

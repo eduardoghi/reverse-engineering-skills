@@ -161,3 +161,38 @@ fn a_write_through_an_assumed_address_marks_the_memory_with_it() {
     // a frame address under no hypothesis needs only the address
     assert_eq!(loaded(Value::entry(ESP, 0), at.assuming(BODY)), BODY);
 }
+
+/// `clzero` clears the aligned line that holds its address, which may start below it, so every
+/// position becomes unknown, also when the address is an object of the caller, above the frame.
+#[test]
+fn a_line_cleared_by_its_address_reaches_every_position() {
+    let keys = [-64, -12, -8, -4, 4];
+    for at in [
+        Value::entry(ESP, -8),
+        Value::entry(ESP, 32),
+        Value::entry(EBX, 0),
+        Value::top(HypothesisSet::EMPTY),
+    ] {
+        for bytes in [&[0x0f, 0x01, 0xfc][..], &[0x67, 0x0f, 0x01, 0xfc]] {
+            let mut state = State::entry();
+            state.regs[usize::from(ESP)] = Value::entry(ESP, -64);
+            state.regs[usize::from(EAX)] = at;
+            for index in 0..keys.len() {
+                state.set_slot(index, Value::constant(7), &keys);
+            }
+            run(
+                &mut state,
+                &[bytes],
+                callee(Preservation::Assumed, HypothesisSet::EMPTY),
+                &keys,
+            );
+            for index in 0..keys.len() {
+                let kind = state.slot(index, &keys).kind();
+                assert!(
+                    matches!(kind, Kind::Top | Kind::TopF),
+                    "{at:?} {index} {kind:?}"
+                );
+            }
+        }
+    }
+}

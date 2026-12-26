@@ -578,7 +578,10 @@ fn generic(instruction: &Instruction) -> Op {
             memory.access,
         );
     }
-    if more_stores {
+    // `clzero` clears the aligned line of 64 bytes that holds its address. The
+    // line may start in the frame although the address is above it, in an
+    // object of the caller, so no address says where it lands.
+    if more_stores || instruction.mnemonic == Mnemonic::Clzero {
         store = Some(Mem::UNKNOWN);
     }
     let other_read = access.other().iter().any(|other| reads(other.access))
