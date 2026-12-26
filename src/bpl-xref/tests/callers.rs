@@ -7,8 +7,11 @@ use bpl_xref::cfg::CfgLimits;
 use bpl_xref::program::{ProgramSet, Supposition};
 use bpl_xref::{Budget, Counters, Limits, PeView, Va};
 
+#[path = "support/constructor_images.rs"]
+mod constructor_images;
 #[path = "support/locate_images.rs"]
 mod locate_images;
+use constructor_images::{Code, closes_a_frame, opens_a_frame};
 use locate_images::*;
 
 const F: u32 = 0x1200;
@@ -289,6 +292,12 @@ fn the_callbacks_of_the_loader_are_entries() {
     for data in [tls(list, &[g, 0, f]), tls(list, &[]), tls(0, &[f])] {
         assert_eq!(asked(&data, F), (CallerState::Closed, vec![CALLED]));
     }
+    // One in the middle of a caller, and the entry point there.
+    let inside = OpenCause::InsideLoader;
+    assert_eq!(open(&tls(list, &[g + 5]), inside), [CALLED]);
+    let mut data = image().build();
+    put32(&mut data, OPTIONAL + 16, G + 5);
+    assert_eq!(open(&data, inside), [CALLED]);
     open(
         &tls(BASE as u32 + 0x00ff_0000, &[]),
         OpenCause::LoaderUnknown,
@@ -441,6 +450,22 @@ fn a_branch_of_16_bits_is_an_entry() {
     let set = analysis.callers(Va(u64::from(F))).unwrap();
     let sites: Vec<u64> = set.known().iter().map(|caller| caller.site.0).collect();
     assert_eq!(sites, [u64::from(G + 5), u64::from(H + 5)]);
+
+    // A jump of F to its own start is no loop of its flow, which leaves it.
+    let mut pe = image();
+    let mut bytes = vec![0x89, 0xc1, 0x4a, 0x66, 0x0f, 0x85];
+    bytes.extend((0u16.wrapping_sub(8)).to_le_bytes());
+    bytes.push(0xc3);
+    pe.code(F, &bytes);
+    let mut data = pe.build();
+    put32(&mut data, OPTIONAL + 28, 0);
+    put32(&mut data, HEADERS + TEXT_RAW + 0x10, 0x4020);
+    let mut budget = Budget::default();
+    let view = PeView::parse(&data, &mut budget).unwrap();
+    let mut analysis = Analysis::new(&view, &mut budget);
+    let set = analysis.callers(Va(u64::from(F))).unwrap();
+    let sites: Vec<u64> = set.known().iter().map(|caller| caller.site.0).collect();
+    assert_eq!(sites, [u64::from(G + 5), u64::from(F + 3)]);
 }
 
 /// Whatever quota ends the search, the answer is the whole one or a refusal.
@@ -448,11 +473,33 @@ fn a_branch_of_16_bits_is_an_entry() {
 fn a_quota_never_gives_a_shorter_list() {
     let mut pe = image();
     enters(&mut pe, H, &branch(&[0xe8], H + 5, F));
-    let data = pe.build();
-    let whole = asked(&data, F);
+    cut_everywhere(&pe.build(), CallerState::Closed, 2);
+
+    // Bytes of a call that no flow has, which prove that the list is open, and
+    // a longer caller after them, all in one lot.
+    let mut pe = image();
+    pe.code(G + 0x20, &branch(&[0xe8], G + 0x20, F));
+    let long = [&[0x90; 40][..], &branch(&[0xe8], H + 45, F)].concat();
+    enters(&mut pe, H, &long);
+    fence(&mut pe);
+    let state = CallerState::Open(OpenCause::SiteUnverified);
+    cut_everywhere(&pe.build(), state, 2);
+
+    // A long function before F, which only the question about F reads.
+    let mut pe = image();
+    pe.code(H, &[0x90; 0xbf]).code(F - 1, &[0xc3]);
+    pe.export("@Unit@H$qqrv", H);
+    cut_everywhere(&pe.build(), CallerState::Closed, 1);
+}
+
+/// Asks for the callers of F, which are `callers`, under quotas that stop the
+/// search at every point.
+fn cut_everywhere(data: &[u8], state: CallerState, callers: usize) {
+    let whole = asked(data, F);
+    assert_eq!((whole.0, whole.1.len()), (state, callers));
     let ask = |limits: Limits, session: Option<CfgLimits>| {
         let mut budget = Budget::new(limits);
-        let view = PeView::parse(&data, &mut budget).unwrap();
+        let view = PeView::parse(data, &mut budget).unwrap();
         let before = budget.used();
         let mut analysis = match session {
             Some(session) => Analysis::with_session_limits(&view, &mut budget, session),
@@ -506,7 +553,16 @@ fn a_quota_never_gives_a_shorter_list() {
         check(ask(
             Limits::default(),
             Some(CfgLimits {
-                session_work: 4 * work,
+                temp_live_bytes: 1024 * work,
+                ..limits
+            }),
+        ));
+    }
+    for session_work in 1..240 {
+        check(ask(
+            Limits::default(),
+            Some(CfgLimits {
+                session_work,
                 ..limits
             }),
         ));
@@ -581,4 +637,496 @@ fn a_closed_list_supposes_what_the_files_do_not_say() {
         both.map(Supposition::as_str),
         ["known-addresses", "indexed-owners"]
     );
+}
+
+/// The file `data` with one more section, of `size` bytes mapped.
+fn with_section(mut data: Vec<u8>, rva: u32, bytes: &[u8], size: u32, flags: u32) -> Vec<u8> {
+    let table = OPTIONAL + 96 + 16 * 8;
+    let count = usize::from(data[0x86]);
+    let word = |bytes: &[u8]| u32::from_le_bytes(bytes[12..16].try_into().unwrap());
+    let mut headers: Vec<[u8; 40]> = data[table..table + 40 * count]
+        .chunks(40)
+        .map(|header| header.try_into().unwrap())
+        .collect();
+    let mut header = [0; 40];
+    header[..5].copy_from_slice(b".more");
+    let fields = [size, rva, bytes.len() as u32, data.len() as u32];
+    for (at, field) in fields.into_iter().enumerate() {
+        put32(&mut header, 8 + 4 * at, field);
+    }
+    put32(&mut header, 36, flags);
+    headers.push(header);
+    headers.sort_by_key(|header| word(header));
+    for (at, header) in headers.iter().enumerate() {
+        data[table + 40 * at..][..40].copy_from_slice(header);
+    }
+    data[0x86] += 1;
+    data.extend_from_slice(bytes);
+    let end = (rva + size).next_multiple_of(0x1000);
+    if end > IMAGE_SIZE + 0x1000 {
+        put32(&mut data, OPTIONAL + 56, end);
+    }
+    data
+}
+
+const CODE: u32 = 0x6000_0020;
+const ZEROED_DATA: u32 = 0xc000_0040;
+
+/// The loader puts sections side by side and completes the last page of each
+/// with zeros, so a branch may start in one and end in what comes after it.
+#[test]
+fn a_branch_that_goes_on_past_its_section_leaves_the_list_open() {
+    // `mov eax, 7; jmp F`, with two bytes of the distance in the next section.
+    let mut pe = image();
+    let jump = branch(&[0xe9], 0x2ffd, F);
+    put(&mut pe, 0x2ff8, &[&[0xb8, 7, 0, 0, 0], &jump[..3]]);
+    pe.export("@Unit@H$qqrv", 0x2ff8);
+    let mut next = vec![0xcc; 0x1000];
+    next[..2].copy_from_slice(&jump[3..]);
+    for flags in [CODE, ZEROED_DATA] {
+        let data = with_section(pe.build(), 0x3000, &next, 0x1000, flags);
+        open(&data, OpenCause::NeighbourUnsettled);
+    }
+    // Without it the bytes are of no branch.
+    next[0] ^= 1;
+    let data = with_section(pe.build(), 0x3000, &next, 0x1000, CODE);
+    assert_eq!(asked(&data, F), (CallerState::Closed, vec![CALLED]));
+
+    // The two bytes are zeros of the page, with the function after it.
+    let far = 0x6000;
+    let mut pe = image();
+    enters(&mut pe, G, &branch(&[0xe8], G + 5, far));
+    pe.export("@Unit@H$qqrv", 0x31f8);
+    let jump = branch(&[0xe9], 0x31fd, far);
+    assert_eq!(jump[3..], [0, 0]);
+    let mut first = vec![0xcc; 0x200];
+    first[0x1f8..0x1fd].copy_from_slice(&[0xb8, 7, 0, 0, 0]);
+    first[0x1fd..].copy_from_slice(&jump[..3]);
+    let mut second = vec![0xcc; 0x200];
+    second[..3].copy_from_slice(&[0x89, 0xc1, 0xc3]);
+    let data = with_section(pe.build(), 0x3000, &first, 0x1000, CODE);
+    let data = with_section(data, far, &second, 0x200, CODE);
+    let (state, _) = asked(&data, far);
+    assert_eq!(state, CallerState::Open(OpenCause::NeighbourUnsettled));
+}
+
+/// The farthest of the four starts examined for F has an open path.
+#[test]
+fn each_neighbour_is_looked_at() {
+    let mut pe = image();
+    // `jmp eax`.
+    pe.code(H, &[0xff, 0xe0]).export("@Unit@H$qqrv", H);
+    for at in [0x11e0, 0x11f0] {
+        pe.code(at, &[0xc3])
+            .export(&format!("@Unit@B{at:x}$qqrv"), at);
+    }
+    open(&pe.build(), OpenCause::NeighbourUnsettled);
+}
+
+/// H is `call RaiseExcept` right before F, which starts where that call would
+/// return.
+#[test]
+fn what_follows_a_call_that_does_not_return_is_held() {
+    let mut pe = image();
+    let raise = 0x1300;
+    pe.code(raise, &[0xc3])
+        .export("@System@@RaiseExcept$qqrv", raise);
+    pe.code(F - 5, &branch(&[0xe8], F - 5, raise));
+    pe.export("@Unit@H$qqrv", F - 5);
+    open(&pe.build(), OpenCause::HeldElsewhere);
+}
+
+/// The RTL goes to the second jump of the stub of a finally, 5 bytes after
+/// the only address that the file has.
+#[test]
+fn the_stub_of_a_frame_is_entered_by_the_rtl() {
+    // The target of a call is a start only when it is aligned.
+    let framed = |padding| {
+        let mut code = Code::default();
+        // push ebp; mov ebp, esp
+        code.place("start").put(&[0x55, 0x8b, 0xec]);
+        opens_a_frame(&mut code, "handler of start");
+        code.put(&vec![0x90; padding]);
+        closes_a_frame(&mut code, ["handler of start", "body", "next"]);
+        code.put(&[0x5d, 0xc3]);
+        code.runtime("handler", &[0xc3], &[0xc3]);
+        code
+    };
+    let aligned = |code: &Code| (code.at("handler of start") + 5).is_multiple_of(4);
+    let code = (0..4).map(framed).find(aligned).unwrap();
+    let mut pe = code.image(true);
+    pe.relocations.extend(code.addresses());
+    let body = code.at("handler of start") + 5;
+    let caller = 0x1f00;
+    enters(&mut pe, caller, &branch(&[0xe8], caller + 5, body));
+    let edge = (caller, caller + 5, EdgeKind::Call);
+    let expected = CallerState::Open(OpenCause::HeldElsewhere);
+    let (state, edges) = asked(&pe.build(), body);
+    assert_eq!(state, expected);
+    assert!(edges.is_empty() || edges == [edge], "{edges:?}");
+}
+
+/// `mov eax, 7; <code>` at H, exported, before G.
+fn before(pe: &mut Pe, code: &[u8]) -> u32 {
+    let at = 0x10f0;
+    put(pe, at, &[&[0xb8, 7, 0, 0, 0], code]);
+    pe.export("@Unit@H$qqrv", at);
+    at + 5
+}
+
+/// Relocates the dword at 0x404014, with the address of `target`.
+fn point(pe: &mut Pe, target: u32) {
+    pe.data[0x14..0x18].copy_from_slice(&(BASE as u32 + target).to_le_bytes());
+    pe.relocations.push(0x4014);
+}
+
+/// `call [0x404014]; ret`.
+const BY_POINTER: [u8; 7] = [0xff, 0x15, 0x14, 0x40, 0x40, 0, 0xc3];
+
+/// The caller gives EAX a value before the call, and code that enters it after
+/// that gives another one.
+#[test]
+fn a_way_into_the_middle_of_a_caller_leaves_the_list_open() {
+    let pointed = |target| {
+        let mut pe = image();
+        let site = before(&mut pe, &BY_POINTER);
+        pe.relocations.push(site + 2);
+        point(&mut pe, target);
+        pe
+    };
+    let inside = OpenCause::InsidePointed;
+    assert_eq!(open(&pointed(G + 5).build(), inside), [CALLED]);
+    // Its start is no other way in.
+    closed(&pointed(G), &[CALLED]);
+    // `push offset G + 5; ret`.
+    let mut pe = image();
+    let site = before(&mut pe, &[0x68, 0, 0, 0, 0, 0xc3]);
+    pe.pointer(site + 1, G + 5);
+    assert_eq!(open(&pe.build(), inside), [CALLED]);
+    // The caller has no name.
+    let mut pe = pointed(H + 5);
+    enters(&mut pe, G, &branch(&[0xe8], G + 5, H));
+    let call = branch(&[0xe8], H + 5, F);
+    put(&mut pe, H, &[&[0xb8, 5, 0, 0, 0], &call, &[0xc3]]);
+    let edge = (H, H + 5, EdgeKind::Call);
+    assert_eq!(open(&pe.build(), inside), [edge]);
+
+    let mut pe = image();
+    let call = branch(&[0xe8], 0x10f5, G + 5);
+    before(&mut pe, &[&call[..], &[0xc3]].concat());
+    assert_eq!(open(&pe.build(), OpenCause::InsideCalled), [CALLED]);
+    // No flow has the call.
+    let mut pe = image();
+    pe.code(0x1800, &branch(&[0xe8], 0x1800, G + 5));
+    assert_eq!(open(&pe.build(), OpenCause::InsideCalled), [CALLED]);
+    // `mov esi, imm32; add al, al` has it from its second byte on.
+    let mut pe = image();
+    before(
+        &mut pe,
+        &[&[0xbe][..], &branch(&[0xe8], 0x10f6, G + 5), &[0xc0, 0xc3]].concat(),
+    );
+    closed(&pe, &[CALLED]);
+    // `mov esi, imm32; inc eax` has it, and `test edx, edx; je +2; jmp eax;
+    // jmp` to it is a flow that is not whole.
+    let mut pe = image();
+    let code = [&[0xbe][..], &branch(&[0xe8], 0x1821, G + 5), &[0xc0, 0xc3]].concat();
+    pe.code(0x1820, &code).export("@Unit@Whole$qqrv", 0x1820);
+    closed(&pe, &[CALLED]);
+    let weak = [0x85, 0xd2, 0x74, 2, 0xff, 0xe0, 0xeb, 0x19];
+    pe.code(0x1800, &weak).export("@Unit@Weak$qqrv", 0x1800);
+    assert_eq!(open(&pe.build(), OpenCause::InsideCalled), [CALLED]);
+
+    // An address in the middle that is a start too is a caller of its own, and
+    // so counts as one, by whatever it is entered.
+    let mut pe = pointed(G + 5);
+    pe.export("@Unit@Inner$qqrv", G + 5);
+    let inner = (G + 5, G + 5, EdgeKind::Call);
+    let (state, mut edges) = asked(&pe.build(), F);
+    edges.sort_unstable();
+    assert_eq!((state, edges), (CallerState::Closed, vec![CALLED, inner]));
+}
+
+/// `call F; dec edx; jne end; <code>; ret` in G. Who enters after the call
+/// matters when it goes back to it.
+#[test]
+fn what_enters_after_the_branch_counts_when_it_goes_back() {
+    let after = G + 13;
+    // `jmp` to the call, and `nop; nop`.
+    for (code, goes_back) in [([0xeb, 0xf6], true), ([0x90, 0x90], false)] {
+        let mut pe = image();
+        let call = branch(&[0xe8], G + 5, F);
+        let rest = [&[0x4a, 0x75, 2][..], &code, &[0xc3]].concat();
+        put(&mut pe, G, &[&[0xb8, 5, 0, 0, 0], &call, &rest]);
+        fence(&mut pe);
+        closed(&pe, &[CALLED]);
+        pe.export("@Unit@Again$qqrv", after);
+        if goes_back {
+            assert_eq!(open(&pe.build(), OpenCause::InsideNamed), [CALLED]);
+        } else {
+            closed(&pe, &[CALLED]);
+        }
+    }
+}
+
+/// K jumps to F, so that the flow of K has the code of F, and F has other
+/// callers. When F goes back to the jump, what they give it goes there too.
+#[test]
+fn a_function_that_goes_back_into_a_caller_leaves_the_list_open() {
+    // `mov ecx, eax; inc eax; dec edx; jne to the jump; ret`.
+    let jne = branch(&[0x0f, 0x85], F + 4, K + 5);
+    let f = [&[0x89, 0xc1, 0x40, 0x4a][..], &jne, &[0xc3]].concat();
+    let mut pe = image();
+    pe.code(F, &f);
+    fence(&mut pe);
+    enters(&mut pe, K, &branch(&[0xe9], K + 5, F));
+    let edges = [CALLED, (K, K + 5, EdgeKind::Tail)];
+    assert_eq!(open(&pe.build(), OpenCause::InsideCalled), edges);
+}
+
+/// What enters the function past its start matters only when it goes back to
+/// the start.
+#[test]
+fn a_way_into_the_middle_of_the_function_counts_when_it_goes_back() {
+    let pointed = |code: &[u8]| {
+        let mut pe = image();
+        pe.code(F, code);
+        let site = before(&mut pe, &BY_POINTER);
+        pe.relocations.push(site + 2);
+        point(&mut pe, F + 2);
+        pe.build()
+    };
+    // `mov ecx, eax; dec edx; ret` and `mov ecx, eax; dec edx; jne F; ret`.
+    let ends = pointed(&[0x89, 0xc1, 0x4a, 0xc3]);
+    assert_eq!(asked(&ends, F), (CallerState::Closed, vec![CALLED]));
+    let goes_back = pointed(&[0x89, 0xc1, 0x4a, 0x75, 0xfb, 0xc3]);
+    assert_eq!(open(&goes_back, OpenCause::InsidePointed), [CALLED]);
+}
+
+/// The image of `code`, which calls `function` and so holds it, with what the
+/// frames need.
+fn called(code: &mut Code) -> Pe {
+    let apart = ["one", "two", "three", "four"];
+    for name in apart {
+        code.align().place(name).put(&[0xc3]);
+    }
+    code.align().place("function").put(&[0x89, 0xc1, 0xc3]);
+    code.runtime("handler", &[0xc3], &[0xc3]);
+    let mut pe = code.image(true);
+    pe.relocations.extend(code.addresses());
+    for name in apart {
+        pe.export(&format!("@Unit1@{name}$qqrv"), code.at(name));
+    }
+    pe
+}
+
+type Writes<'a> = &'a dyn Fn(&mut Code);
+
+/// A caller with a finally frame before its call.
+fn framed(code: &mut Code) {
+    // push ebp; mov ebp, esp
+    code.put(&[0x55, 0x8b, 0xec]);
+    opens_a_frame(code, "handler of start");
+    code.put(&[0x90]);
+    // The address of `next` is where the finally body returns to.
+    closes_a_frame(code, ["handler of start", "body", "next"]);
+    code.place("site").call("function").put(&[0x5d, 0xc3]);
+}
+
+/// The addresses in the code of an exception frame and those of a jump table
+/// lead to the middle of the caller, and its flow counts with them.
+#[test]
+fn the_frames_and_the_tables_of_a_caller_are_no_other_way_in() {
+    let tabled = |code: &mut Code| {
+        // cmp eax, 1; ja last; jmp [4 * eax + table]
+        code.put(&[0x83, 0xf8, 1]).short(0x77, "last");
+        code.address(&[0xff, 0x24, 0x85], "table");
+        code.place("table")
+            .address(&[], "first")
+            .address(&[], "last");
+        code.place("first").put(&[0x90]).place("last");
+        code.place("site").call("function").put(&[0xc3]);
+    };
+    let bodies: [(Writes<'_>, _); 2] = [(&framed, "next"), (&tabled, "first")];
+    for (body, inner) in bodies {
+        for (named, place) in [(true, inner), (false, inner), (false, "site")] {
+            let mut code = Code::default();
+            code.place("start");
+            body(&mut code);
+            let mut pe = called(&mut code);
+            if !named {
+                // The same address in a dword of the data.
+                point(&mut pe, code.at(place));
+            }
+            let expected = if named {
+                CallerState::Closed
+            } else {
+                CallerState::Open(OpenCause::InsidePointed)
+            };
+            let edge = (code.at("start"), code.at("site"), EdgeKind::Call);
+            let found = asked(&pe.build(), code.at("function"));
+            assert_eq!(found, (expected, vec![edge]), "{named}");
+        }
+    }
+}
+
+/// Programs that enter F with another value in EAX and whose list is closed.
+/// Each one breaks what [`CLOSED`] says of the program.
+#[test]
+fn a_closed_list_does_not_show_what_it_supposes() {
+    let same = |data: &[u8]| assert_eq!(asked(data, F), (CallerState::Closed, vec![CALLED]));
+    let other = [0xb8, 7, 0, 0, 0];
+
+    // `known-addresses`. The code runs in the data and in the headers.
+    let mut pe = image();
+    pe.data[0x40..0x45].copy_from_slice(&other);
+    pe.data[0x45..0x4a].copy_from_slice(&branch(&[0xe9], 0x4045, F));
+    same(&pe.build());
+    let mut data = image().build();
+    data[0x300..0x305].copy_from_slice(&other);
+    data[0x305..0x30a].copy_from_slice(&branch(&[0xe9], 0x305, F));
+    same(&data);
+    // `push F; ret` with an address that no relocation shows.
+    let mut pe = image();
+    let mut push = vec![0x68];
+    push.extend((BASE as u32 + F).to_le_bytes());
+    put(&mut pe, H, &[&other, &push, &[0xc3]]);
+    pe.export("@Unit@H$qqrv", H);
+    same(&pe.build());
+
+    // `jmp 23h:F` and `xbegin F`, which no scan looks for.
+    let mut far = vec![0xea];
+    far.extend((BASE as u32 + F).to_le_bytes());
+    far.extend([0x23, 0]);
+    for code in [far, branch(&[0xc7, 0xf8], H + 5, F)] {
+        let mut pe = image();
+        put(&mut pe, H, &[&other, &code, &[0xc3]]);
+        pe.export("@Unit@H$qqrv", H);
+        fence(&mut pe);
+        same(&pe.build());
+    }
+
+    // `indexed-owners`. A function from afar jumps to code that falls into F.
+    let mut pe = image();
+    put(&mut pe, H, &[&other, &branch(&[0xe9], H + 5, 0x11f8)]);
+    pe.export("@Unit@H$qqrv", H);
+    fence(&mut pe);
+    pe.code(0x11f8, &[0x90; 8]);
+    same(&pe.build());
+    // One after F, which goes back to its start, jumps past it.
+    let mut pe = image();
+    pe.code(F, &[0x89, 0xc1, 0x4a, 0x75, 0xfb, 0xc3]);
+    put(&mut pe, 0x1240, &[&other, &branch(&[0xe9], 0x1245, F + 2)]);
+    pe.export("@Unit@H$qqrv", 0x1240);
+    same(&pe.build());
+    // One jumps into `test eax, imm32`, whose number has `jmp F`.
+    let mut pe = image();
+    let within = [0xa9, 0xeb, (F - (K + 8)) as u8, 0, 0];
+    put(&mut pe, K, &[&[0xb8, 1, 0, 0, 0], &within, &[0xc3]]);
+    pe.export("@Unit@K$qqrv", K);
+    put(&mut pe, 0x1240, &[&other, &branch(&[0xe9], 0x1245, K + 6)]);
+    pe.export("@Unit@H$qqrv", 0x1240);
+    same(&pe.build());
+}
+
+/// The work, the memory and the session work that each of `asked` costs, one
+/// after the other in the same session.
+#[cfg(target_pointer_width = "64")]
+fn costs(data: &[u8], limits: Option<CfgLimits>, asked: &[Option<u64>]) -> Vec<[u64; 3]> {
+    let mut budget = Budget::default();
+    let view = PeView::parse(data, &mut budget).unwrap();
+    let mut analysis = match limits {
+        Some(limits) => Analysis::with_session_limits(&view, &mut budget, limits),
+        None => Analysis::new(&view, &mut budget),
+    };
+    analysis.prepare_locator().unwrap();
+    let mut read = |function: &Option<u64>| {
+        let used = |analysis: &mut Analysis<'_, '_>| {
+            let used = analysis.budget().used();
+            let session = analysis
+                .session_stats()
+                .map_or(0, |(stats, _)| stats.construction_work + stats.query_work);
+            [used.work, used.memory_bytes, session]
+        };
+        let before = used(&mut analysis);
+        match *function {
+            None => drop(analysis.branches().unwrap()),
+            Some(function) => drop(analysis.callers(Va(function)).unwrap()),
+        }
+        let after = used(&mut analysis);
+        [0, 1, 2].map(|at| after[at] - before[at])
+    };
+    asked.iter().map(&mut read).collect()
+}
+
+/// What a scan and a question cost, to the unit, so that nothing is read or
+/// kept without its charge.
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn the_costs_of_the_callers() {
+    // Everything that a list looks at. Two callers, a TLS directory with two
+    // callbacks, a relocated address and a `call` in the middle of one.
+    let mut pe = image();
+    let site = before(&mut pe, &BY_POINTER);
+    pe.relocations.push(site + 2);
+    // `dec edx; jne +1; nop; ret` after the call of G. Who enters at the `nop`
+    // does not go back to it.
+    pe.code(G + 10, &[0x4a, 0x75, 1, 0x90, 0xc3]);
+    point(&mut pe, G + 13);
+    enters(&mut pe, K, &branch(&[0xe8], K + 5, F));
+    // One call to an address is enough, so the other is not read.
+    pe.code(0x1800, &branch(&[0xe8], 0x1800, G + 13));
+    pe.code(0x1810, &branch(&[0xe8], 0x1810, G + 13));
+    pe.data[0xc0c..0xc10].copy_from_slice(&(BASE as u32 + 0x4c40).to_le_bytes());
+    for (at, callback) in [(0xc40, 0x1700), (0xc44, 0x1704)] {
+        pe.data[at..at + 4].copy_from_slice(&(BASE as u32 + callback).to_le_bytes());
+    }
+    let mut data = pe.build();
+    put32(&mut data, OPTIONAL + 96 + 9 * 8, 0x4c00);
+    put32(&mut data, OPTIONAL + 96 + 9 * 8 + 4, 24);
+    let f = Some(BASE + u64::from(F));
+    let g = Some(BASE + u64::from(G));
+    assert_eq!(asked(&data, F).0, CallerState::Closed);
+    let mut found = vec![costs(&data, None, &[None, f, f, g])];
+
+    // An image at zero, where a branch may have 16 bits.
+    let mut pe = image();
+    pe.code(
+        H,
+        &[0x66, 0xe8, 0, 0, 0x66, 0x70, 0, 0x66, 0x0f, 0x80, 0, 0],
+    );
+    let mut data = pe.build();
+    put32(&mut data, OPTIONAL + 28, 0);
+    put32(&mut data, HEADERS + TEXT_RAW + 0x10, 0x4020);
+    found.push(costs(&data, None, &[None]));
+
+    // A caller with a frame.
+    let mut code = Code::default();
+    framed(code.place("start"));
+    let data = called(&mut code).build();
+    let function = Some(BASE + u64::from(code.at("function")));
+    found.push(costs(&data, None, &[None, function]));
+
+    // A refusal is kept when the same question would give it again, and not
+    // when it is of the whole session.
+    let data = image().build();
+    let limits = CfgLimits::for_budget(&Budget::default(), u64::from(IMAGE_SIZE));
+    let flow = CfgLimits {
+        flow_work: 8,
+        ..limits
+    };
+    let session = CfgLimits {
+        session_work: 90,
+        ..limits
+    };
+    for limits in [flow, session] {
+        found.push(costs(&data, Some(limits), &[None, f, f]));
+    }
+    let expected: [&[[u64; 3]]; 5] = [
+        &[[24719, 48, 0], [2298, 45035, 651], [2, 0, 0], [9, 64, 0]],
+        &[[32978, 48, 0]],
+        &[[24752, 144, 0], [2416, 49047, 740]],
+        &[[24672, 48, 0], [128, 32043, 49], [2, 0, 0]],
+        &[[24672, 48, 0], [124, 31979, 45], [65, 0, 25]],
+    ];
+    assert_eq!(found, expected);
 }

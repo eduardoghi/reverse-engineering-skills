@@ -105,6 +105,35 @@ impl ReferenceIndex {
         Ok(refs)
     }
 
+    /// Whether a relocated dword has the address `target`.
+    pub(crate) fn is_relocated(&self, target: Va, budget: &mut Budget) -> Result<bool> {
+        budget.work(crate::cfg::search_work(self.entries.len()))?;
+        let first = self.entries.partition_point(|&(value, _)| value < target);
+        Ok(self
+            .entries
+            .get(first)
+            .is_some_and(|&(value, _)| value == target))
+    }
+
+    /// The relocated dwords with an address from `from` up to `to`, by the
+    /// address and then by where the dword is.
+    pub(crate) fn relocated_between(
+        &self,
+        from: Va,
+        to: Va,
+        budget: &mut Budget,
+    ) -> Result<&[(Va, Va)]> {
+        if self.source != ReferenceSource::Relocation {
+            return Err(Error::Malformed("addresses without relocations"));
+        }
+        budget.work(2 * crate::cfg::search_work(self.entries.len()))?;
+        let first = self.entries.partition_point(|&(value, _)| value < from);
+        let last = self.entries.partition_point(|&(value, _)| value < to);
+        let found = &self.entries[first..last.max(first)];
+        budget.work(found.len() as u64)?;
+        Ok(found)
+    }
+
     pub fn prepare_targets(
         &mut self,
         image: &PeView<'_>,

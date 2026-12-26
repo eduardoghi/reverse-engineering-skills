@@ -77,8 +77,9 @@ pub enum ReceivedState {
     Open(OpenCause),
     /// The value before the branch at `site` has no name.
     Unnamed { site: Va },
-    /// Every known caller is in code that no execution reaches, or they only
-    /// call one another.
+    /// The known callers only call one another and hand on what they received,
+    /// so nothing enters them. One in code that no execution reaches is
+    /// [`ReceivedState::Unnamed`].
     Nothing,
     /// A quota stopped the search.
     Refused(Exhaustion),
@@ -103,7 +104,8 @@ impl Received {
     /// Everything that the function receives, when that is known and rests
     /// on no more than `values` and `program`, which has to have [`CLOSED`]
     /// and [`Received::program`]. What the second list names is not in the
-    /// first.
+    /// first. [`Received::reach`] is not asked for, since without it a caller
+    /// may only be none and the answer has more than there is.
     pub fn every(
         &self,
         values: HypothesisSet,

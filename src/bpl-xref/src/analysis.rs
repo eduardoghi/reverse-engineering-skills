@@ -296,6 +296,13 @@ impl<'a, 'p> Analysis<'a, 'p> {
         Ok(self.branches.as_ref().unwrap())
     }
 
+    /// [`Analysis::branches`] with the budget, for a query that charges as it
+    /// reads.
+    pub(crate) fn branches_and_budget(&mut self) -> Result<(&BranchIndex, &mut Budget), Error> {
+        self.branches()?;
+        Ok((self.branches.as_ref().unwrap(), self.funds.budget()))
+    }
+
     /// The string literal catalog of `str`.
     pub(crate) fn catalog(&mut self) -> Result<&StringCatalog<'a>, Error> {
         if self.catalog.is_none() {

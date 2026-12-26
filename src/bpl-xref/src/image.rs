@@ -540,6 +540,20 @@ impl<'a> PeView<'a> {
         Some((section.rva, self.section_bytes(section)))
     }
 
+    /// The byte that the loader leaves at `rva`, zero after those of the file
+    /// until the end of the last page of a section. `None` where nothing is
+    /// mapped or the file ends before its bytes.
+    pub(crate) fn loaded_byte(&self, rva: Rva) -> Option<u8> {
+        if rva.0 < self.headers {
+            return self.data.get(rva.0 as usize).copied();
+        }
+        let (section, delta) = self.section_at_inner(rva)?;
+        match self.section_bytes(section).get(delta as usize) {
+            Some(&byte) => Some(byte),
+            None => (delta >= section.mapped_raw).then_some(0),
+        }
+    }
+
     pub(crate) fn directory(&self, index: usize) -> Result<Option<Directory>> {
         let Some(dir) = self.directories.get(index) else {
             return Ok(None);

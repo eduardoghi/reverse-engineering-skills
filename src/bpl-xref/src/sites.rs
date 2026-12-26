@@ -19,7 +19,14 @@
 //! `loop`, `loope`, `loopne` and `jecxz` (`E0..E3 rel8`) and the branches with
 //! a 16-bit operand size, and it reads the executable sections to the end of
 //! the bytes that the loader maps, past the size that they declare, where code
-//! added to a finished file goes.
+//! added to a finished file goes. A branch there may end in the zeros that
+//! complete the page or in the next section. Each `call` to any other address
+//! of an executable section is in it too, since it may enter a function past
+//! its start. Its scan pays one more unit per byte, for a fourth pass, when the
+//! image has a start that a branch of 16 bits can reach, [`MAX_PREFIXES`] more
+//! for each branch that may have the prefix, and the last bytes of each
+//! section again with the few that follow them. It pays for bytes that it
+//! reads and never for the size that a section declares.
 
 use memchr::{memchr_iter, memchr2_iter};
 
@@ -27,7 +34,7 @@ use crate::cfg::{CfgResource, search_work};
 use crate::code_index::FunctionStart;
 use crate::locate::Exhaustion;
 use crate::strings::for_each_section_bytes;
-use crate::{Budget, Error, PeView, Result, Va};
+use crate::{Budget, Error, PeView, Result, Rva, Va};
 
 /// Work units per scanned byte, one for each pass over a block.
 pub const SCAN_UNITS_PER_BYTE: u64 = 3;
@@ -41,7 +48,7 @@ const TWO_BYTE: u8 = 0x0f;
 const SHORT_JMP: u8 = 0xeb;
 const OPERAND_SIZE: u8 = 0x66;
 /// An instruction has at most 15 bytes, the last ones not prefixes.
-const MAX_PREFIXES: usize = 14;
+pub(crate) const MAX_PREFIXES: usize = 14;
 
 /// Each rel32 branch whose opcode, `opsize` bytes long, is at one of
 /// `positions` in `chunk`, with its target, when the displacement fits in
@@ -177,7 +184,7 @@ pub fn scan_direct_sites(
     let mut reached = None;
     let mut stopped = None;
     let scan = Scan {
-        wanted: |target: Va| targets.binary_search(&target).is_ok(),
+        wanted: |target: Va, _| targets.binary_search(&target).is_ok(),
         lookup: u64::from((targets.len().max(1) as u64).ilog2() + 1),
         every: false,
         words: false,
@@ -236,7 +243,7 @@ struct Found {
     word: bool,
 }
 
-impl<W: Fn(Va) -> bool> Scan<W> {
+impl<W: Fn(Va, BranchForm) -> bool> Scan<W> {
     fn section(
         &self,
         base: Va,
@@ -253,7 +260,7 @@ impl<W: Fn(Va) -> bool> Scan<W> {
             let at = |position: usize| Va(base.0 + position as u64);
             let mut take = |budget: &mut Budget, position, target, form, word| {
                 budget.work(self.lookup)?;
-                if !(self.wanted)(target) {
+                if !(self.wanted)(target, form) {
                     return Ok(());
                 }
                 let site = at(position);
@@ -344,6 +351,35 @@ impl<W: Fn(Va) -> bool> Scan<W> {
     }
 }
 
+/// Bytes of the last branch that can start in a section, but for its opcode.
+const PAST_END: usize = 5;
+
+/// The last bytes of `bytes`, which are at `rva`, with those that the loader
+/// leaves after them, so that a branch that goes on past the end is whole.
+/// Gives the bytes used and the place of the first one in `bytes`.
+fn joined(
+    image: &PeView<'_>,
+    rva: u32,
+    bytes: &[u8],
+    seam: &mut [u8; MAX_PREFIXES + 2 * PAST_END],
+) -> (usize, usize) {
+    let from = bytes.len().saturating_sub(MAX_PREFIXES + PAST_END);
+    let kept = &bytes[from..];
+    seam[..kept.len()].copy_from_slice(kept);
+    let mut len = kept.len();
+    for past in 0..PAST_END as u32 {
+        let at = rva
+            .checked_add(bytes.len() as u32)
+            .and_then(|end| end.checked_add(past));
+        let Some(byte) = at.and_then(|at| image.loaded_byte(Rva(at))) else {
+            break;
+        };
+        seam[len] = byte;
+        len += 1;
+    }
+    (len, from)
+}
+
 /// Whether `byte` changes an instruction that starts after it.
 fn is_prefix(byte: u8) -> bool {
     matches!(
@@ -401,7 +437,8 @@ impl EntrySite {
 }
 
 /// Every direct branch of the executable sections of an image to a start of
-/// its code index, by target and then by address.
+/// its code index, and every other `call` to an address of those sections, by
+/// target and then by address.
 #[derive(Clone, Debug)]
 pub struct BranchIndex {
     sites: Vec<EntrySite>,
@@ -419,12 +456,17 @@ impl BranchIndex {
         let mut sites: Vec<EntrySite> = Vec::new();
         let mut reached = None;
         let scan = Scan {
-            wanted: |target: Va| {
-                starts
-                    .binary_search_by_key(&target, |start| start.va)
-                    .is_ok()
+            wanted: |target: Va, form| {
+                let start = starts.binary_search_by_key(&target, |start| start.va);
+                let code = || {
+                    let section = image
+                        .va_to_rva(target)
+                        .and_then(|rva| image.section_at(rva));
+                    section.is_some_and(|section| section.executable)
+                };
+                start.is_ok() || form == BranchForm::Call && code()
             },
-            lookup: search_work(starts.len()),
+            lookup: search_work(starts.len()) + search_work(image.sections().len()),
             every: true,
             words: starts.first().is_some_and(|start| start.va.0 <= 0xffff),
         };
@@ -437,7 +479,7 @@ impl BranchIndex {
                     continue;
                 };
                 let base = Va(image.image_base().0 + u64::from(rva.0));
-                scan.section(base, bytes, budget, &mut reached, |budget, found| {
+                let mut add = |budget: &mut Budget, found: Found| {
                     let site = EntrySite {
                         target: found.target.0 as u32,
                         site: found.site.0 as u32,
@@ -445,7 +487,28 @@ impl BranchIndex {
                         word: found.word,
                     };
                     budget.push(&mut sites, site)
-                })?;
+                };
+                scan.section(base, bytes, budget, &mut reached, &mut add)?;
+                budget.work(PAST_END as u64 * search)?;
+                let mut seam = [0; MAX_PREFIXES + 2 * PAST_END];
+                let (len, from) = joined(image, rva.0, bytes, &mut seam);
+                let end = base.0 + bytes.len() as u64;
+                let start = Va(base.0 + from as u64);
+                scan.section(
+                    start,
+                    &seam[..len],
+                    budget,
+                    &mut reached,
+                    |budget, found| {
+                        // The others were found above.
+                        let size = u64::from(found.form.size_as(found.word));
+                        if found.site.0 < end && found.site.0 + size > end {
+                            add(budget, found)
+                        } else {
+                            Ok(())
+                        }
+                    },
+                )?;
             }
             budget.sort(sites.len())
         };
@@ -478,6 +541,21 @@ impl BranchIndex {
         let first = self.sites.partition_point(|site| site.target() < target);
         let last = self.sites.partition_point(|site| site.target() <= target);
         Ok(&self.sites[first..last])
+    }
+
+    /// The branches whose target is from `from` up to `to`, as
+    /// [`BranchIndex::of`] gives them.
+    pub(crate) fn between(
+        &self,
+        from: Va,
+        to: Va,
+    ) -> std::result::Result<&[EntrySite], Exhaustion> {
+        if let Some(stop) = self.stopped {
+            return Err(stop.cause);
+        }
+        let first = self.sites.partition_point(|site| site.target() < from);
+        let last = self.sites.partition_point(|site| site.target() < to);
+        Ok(&self.sites[first..last.max(first)])
     }
 
     /// Every branch, by target and then by address.

@@ -2158,12 +2158,14 @@ The index has more than `calls` lists, which stays as it is.
   so that only an image loaded below 64 KiB has any to a start.
 - The branches past the declared size of an executable section, in the bytes that the file has
   for the rest of its last page. The loader maps them, and code added to a finished file often
-  goes there.
+  goes there. One whose bytes go on past those of the section is read as it is mapped, with the
+  zeros that complete the page and the start of the next section.
+- Every other `call rel32` to an address of an executable section, which may enter the middle of
+  a function.
 
 A branch is listed at its opcode, after any prefix, and `EntrySite::is` tells whether an
 instruction that starts before it is that branch. The bytes alone do not say that an
-instruction starts there, as in `calls`. A branch whose bytes go on into the next section is
-not found.
+instruction starts there, as in `calls`.
 
 `Analysis::callers` lists the callers of a function, each one with the start of an exact flow
 that has the branch, and says whether they are all of them (`callers` module). A branch that
@@ -2183,17 +2185,32 @@ list is closed only when all of these hold.
   is the instruction that starts at the first of them.
 - No start examined for the function or for one of the branches has a flow with an open path.
 - There is at least one caller.
+- Nothing enters a caller past its start and goes on to the branch, because a register would then
+  have another value there than the one read from the start. An export or a published method there, the
+  entry point or a TLS callback, a relocated dword with such an address or a `call` to it leaves
+  the list open (`inside-named`, `inside-loader`, `inside-pointed` and `inside-called`). The
+  dwords of a jump table or of an exception frame that the flow of the caller recognizes do not
+  count, nor does an address that is another caller by the same branch, nor the start of a block
+  from which the edges of the flow do not lead to the branch. The function itself is held to this
+  when it goes back to its own start. The bytes of a `call` to the middle do not count inside
+  another instruction of an exact flow, which `indexed-owners` says that nothing decodes
+  otherwise.
 
 A closed list still supposes what the file does not say, and `CallerSet::every` asks who reads
-it to accept that. `known-addresses` is that the code enters a function only by a direct branch
-or a relocated address, and not by one that it computes. `indexed-owners` is that every start
-whose code enters a caller past its beginning is in the index and among those examined.
+it to accept that. `known-addresses` is that only the code of the executable sections runs, and
+that it enters a function, at its start or past it, only by a near direct branch (`call`, `jmp`,
+one with a condition, `loop` or `jecxz`) or a relocated address. Code in a section of data or in
+the headers, a far branch, `xbegin` and an address that the code computes or that no relocation
+shows, as one that `push` and `ret` go to, are not looked for. `indexed-owners` is that no code
+outside of the examined flows, which code that the index does not have never is, runs into the
+function or into one of its callers, whether it falls into them, jumps past their start or begins
+to decode inside an instruction.
 
 The reasons are looked for in that order, from the cheapest, and the first one ends the search,
 with the branches asked by lots of 128. So an open list has some callers, or none that were
-looked for. A quota gives `Refused` and never an open or a shorter closed list, also when it
-only weakened a flow. An answer is kept for the session, unless a quota shared by the session
-refused it.
+looked for. A quota gives `Refused` and never a shorter list, closed or open, also when it only
+weakened a flow or when another branch of the lot has a reason. An answer is kept for the
+session, unless a quota shared by the session refused it.
 
 `Analysis::received` says what a function receives in EAX, EDX or ECX, by the value of the
 register before each branch of its closed list of callers. Each part names the caller and the
@@ -2214,7 +2231,9 @@ branch, and its value is in the terms of that caller.
 - The hypotheses are those of every value read, also of the callers that only handed the
   register on, and so is what the values suppose about the program (`Received::program`), as
   `constructor-frame` when a caller is a class constructor. `Received::every` asks who reads it
-  to accept them and the two suppositions of a closed list.
+  to accept them and the two suppositions of a closed list. It does not ask for those of
+  `Received::reach`, which say that some branch is reached only if a call returns. Without them
+  a caller may not be one, so the answer may have more than the function receives and never less.
 
 ### case
 

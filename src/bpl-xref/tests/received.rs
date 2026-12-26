@@ -167,6 +167,68 @@ fn a_caller_that_hands_on_is_asked_what_it_received() {
     }
 }
 
+/// Each branch and each register of a caller is asked for by itself.
+#[test]
+fn every_branch_and_register_of_a_caller_counts() {
+    let mut pe = image();
+    let mov = |register: u8, value: u8| [0xb8 + register, value, 0, 0, 0];
+    put(
+        &mut pe,
+        G,
+        &[
+            &mov(0, 5),
+            &call(G + 5, F),
+            &mov(0, 7),
+            &call(G + 15, F),
+            &[0xc3],
+        ],
+    );
+    pe.export("@Unit@G$qqrv", G);
+    let found = ask(&pe, Param::Eax);
+    assert_eq!(found.state(), ReceivedState::Every);
+    assert_eq!(values(&found), [(G, Value::Const(5)), (G, Value::Const(7))]);
+
+    let of_h = |code: &[u8]| {
+        let mut pe = image();
+        let site = put(&mut pe, H, &[code]);
+        pe.code(site, &[&call(site, F)[..], &[0xc3]].concat());
+        put(
+            &mut pe,
+            G,
+            &[
+                &mov(0, 5),
+                &mov(1, 8),
+                &mov(2, 9),
+                &call(G + 15, H),
+                &[0xc3],
+            ],
+        );
+        pe.export("@Unit@G$qqrv", G);
+        let found = ask(&pe, Param::Eax);
+        assert_eq!(found.state(), ReceivedState::Every);
+        let of_h = found.known().iter().filter(|part| part.callee == va(H));
+        let mut parts: Vec<_> = of_h
+            .map(|part| (part.param, *part.answer.assert().unwrap()))
+            .collect();
+        parts.sort_by_key(|part| part.0);
+        parts
+    };
+    let (eax, ecx, edx) = (
+        (Param::Eax, Value::Const(5)),
+        (Param::Ecx, Value::Const(8)),
+        (Param::Edx, Value::Const(9)),
+    );
+    // `test edx, edx; je +2; mov eax, ecx`.
+    let mut both = vec![eax, ecx];
+    both.sort_by_key(|part| part.0);
+    assert_eq!(of_h(&[0x85, 0xd2, 0x74, 2, 0x89, 0xc8]), both);
+    // `push edx; call F; pop eax`, with F called again after it.
+    let twice = [&[0x52][..], &call(H + 1, F), &[0x58]].concat();
+    let mut both = vec![eax, edx];
+    both.sort_by_key(|part| part.0);
+    assert_eq!(of_h(&twice), both);
+}
+
 /// A set where only one side is what the caller received is a part, and the
 /// caller is asked for that side.
 #[test]
@@ -227,14 +289,16 @@ fn a_cycle_without_an_outside_caller_receives_nothing() {
 fn a_value_without_a_name_ends_the_answer() {
     let mut pe = image();
     passes(&mut pe, G, 5, F);
-    // `add eax, edx; call F; ret`
-    put(&mut pe, H, &[&[0x01, 0xd0], &call(H + 2, F), &[0xc3]]);
     pe.export("@Unit@H$qqrv", H);
-    let site = va(H + 2);
-    let found = ask(&pe, Param::Eax);
-    assert_eq!(found.state(), ReceivedState::Unnamed { site });
-    // What the caller before it passes is still one of the values.
-    assert_eq!(values(&found), [(G, Value::Const(5))]);
+    // `add eax, edx` and `and al, -2`, which leaves one bit known.
+    for code in [[0x01, 0xd0], [0x24, 0xfe]] {
+        put(&mut pe, H, &[&code, &call(H + 2, F), &[0xc3]]);
+        let site = va(H + 2);
+        let found = ask(&pe, Param::Eax);
+        assert_eq!(found.state(), ReceivedState::Unnamed { site });
+        // What the caller before it passes is still one of the values.
+        assert_eq!(values(&found), [(G, Value::Const(5))]);
+    }
 }
 
 /// `test edx, edx; je +1; int3; mov eax, 5; call F; ret`. The flow is exact
@@ -468,4 +532,47 @@ fn the_registers_of_the_convention_are_the_parameters() {
     assert_eq!(regs.map(Param::of), Param::ALL.map(Some));
     let others = (0..8).filter(|reg| Param::of(*reg).is_none()).count();
     assert_eq!(others, 5);
+}
+
+/// What a question costs, to the unit, so that nothing is read or kept without
+/// its charge.
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn the_cost_of_what_a_function_receives() {
+    let mut pe = image();
+    passes(&mut pe, G, 5, H);
+    // A set with what H received, and a caller that is exported.
+    put(&mut pe, H, &[&[0x85, 0xd2, 0x74, 5, 0xb8, 9, 0, 0, 0]]);
+    put(&mut pe, H + 9, &[&call(H + 9, F), &[0xc3]]);
+    put(&mut pe, K, &[&call(K, F), &call(K + 5, F), &[0xc3]]);
+    pe.export("@Unit@K$qqrv", K);
+    // One caller with more branches than a lot has.
+    let mut code = Vec::new();
+    for n in 0..200u32 {
+        code.push(0xb8);
+        code.extend(n.to_le_bytes());
+        code.extend(call(0x1400 + 10 * n + 5, F));
+    }
+    code.push(0xc3);
+    pe.code(0x1400, &code);
+    pe.export("@Unit@Many$qqrv", 0x1400);
+    let data = pe.build();
+    let mut budget = Budget::default();
+    let view = PeView::parse(&data, &mut budget).unwrap();
+    let mut analysis = Analysis::new(&view, &mut budget);
+    analysis.callers(va(F)).unwrap();
+    let mut costs = Vec::new();
+    for param in [Param::Eax, Param::Edx] {
+        let used = |analysis: &mut Analysis<'_, '_>| {
+            let used = analysis.budget().used();
+            let (stats, _) = analysis.session_stats().unwrap();
+            let session = stats.construction_work + stats.query_work;
+            [used.work, used.memory_bytes, session]
+        };
+        let before = used(&mut analysis);
+        analysis.received(va(F), param).unwrap();
+        let after = used(&mut analysis);
+        costs.push([0, 1, 2].map(|at| after[at] - before[at]));
+    }
+    assert_eq!(costs, [[56633, 333308, 8835], [41627, 273892, 1650]]);
 }
