@@ -471,6 +471,9 @@ fn a_branch_of_16_bits_is_an_entry() {
 /// Whatever quota ends the search, the answer is the whole one or a refusal.
 #[test]
 fn a_quota_never_gives_a_shorter_list() {
+    // Without its only caller the list would be open for having none.
+    cut_everywhere(&image().build(), CallerState::Closed, 1);
+
     let mut pe = image();
     enters(&mut pe, H, &branch(&[0xe8], H + 5, F));
     cut_everywhere(&pe.build(), CallerState::Closed, 2);

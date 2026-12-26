@@ -131,6 +131,8 @@ impl OpenCause {
 pub enum CallerState {
     /// It has, under [`CLOSED`].
     Closed,
+    /// It may lack some, for a reason that stands alone. There may be others,
+    /// and with less work left another one may be found.
     Open(OpenCause),
     /// A quota stopped the search.
     Refused(Exhaustion),

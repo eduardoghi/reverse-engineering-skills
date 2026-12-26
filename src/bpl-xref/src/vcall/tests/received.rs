@@ -405,6 +405,34 @@ fn each_register_of_a_parameter_is_asked() {
     }
 }
 
+/// Whether the answer `cut` by a quota in the callers is the `first` one, with
+/// what says so. It is the `whole` one otherwise.
+fn is_first(
+    cut: &(String, Option<Exhaustion>),
+    whole: &(String, Option<Exhaustion>),
+    first: &(String, Option<Exhaustion>),
+    json: bool,
+) -> bool {
+    let Some(cause) = cut.1 else {
+        assert_eq!(cut, whole);
+        return false;
+    };
+    let quota = crate::case::exhaustion_text(cause);
+    let said = if json {
+        vec![(format!("\"quota\": \"{quota}\""), "\"quota\": null")]
+    } else {
+        let line = "    the callers of the function were not read\n";
+        vec![(line.to_owned(), ""), (format!("; quota {quota}"), "")]
+    };
+    let mut text = cut.0.clone();
+    for (said, before) in said {
+        assert_eq!(text.matches(&said).count(), 1, "{said} in {text}");
+        text = text.replace(&said, before);
+    }
+    assert_eq!(text, first.0);
+    true
+}
+
 /// The callers are read when every site has its answer. A quota that ends there
 /// leaves those that they did not narrow as they were, but for what says so.
 #[test]
@@ -435,9 +463,9 @@ fn a_quota_in_the_callers_leaves_every_first_answer() {
         memory_bytes: 1 << 40,
         ..free.limits()
     };
-    let run = |limits, json, accepted| {
+    let run_of = |sites: &[u32], limits, json, accepted| {
         let mut budget = Budget::new(limits);
-        let sites = sites.map(|site| Va(site.into()));
+        let sites: Vec<_> = sites.iter().map(|&site| Va(site.into())).collect();
         let options = VcallOptions {
             json,
             accepted,
@@ -458,6 +486,7 @@ fn a_quota_in_the_callers_leaves_every_first_answer() {
         let (each, report) = solve(&[&image], &sites, &options, &mut budget, then).unwrap();
         (each, report, budget.used())
     };
+    let run = |limits, json, accepted| run_of(&sites, limits, json, accepted);
     let alone = refusing(&["known-addresses"]).accepted;
     for json in [false, true] {
         let (first, report, before) = run(free, json, alone);
@@ -488,28 +517,13 @@ fn a_quota_in_the_callers_leaves_every_first_answer() {
                 assert_eq!(cut[1], cut[3]);
                 let mut unread = 0;
                 for ((cut, whole), first) in cut.iter().zip(&whole).zip(&first) {
-                    let Some(cause) = cut.1 else {
-                        assert_eq!(cut, whole, "{limit}");
-                        continue;
-                    };
-                    unread += 1;
-                    let quota = crate::case::exhaustion_text(cause);
-                    let said = if json {
-                        vec![(format!("\"quota\": \"{quota}\""), "\"quota\": null")]
-                    } else {
-                        let line = "    the callers of the function were not read\n";
-                        vec![(line.to_owned(), ""), (format!("; quota {quota}"), "")]
-                    };
-                    let mut text = cut.0.clone();
-                    for (said, before) in said {
-                        assert_eq!(text.matches(&said).count(), 1, "{said} in {text}");
-                        text = text.replace(&said, before);
-                    }
-                    assert_eq!(text, first.0, "{limit}");
+                    unread += u32::from(is_first(cut, whole, first, json));
                 }
                 assert!(unread > 0, "{limit} of {after}");
                 // One whose address is taken has no list of callers to read.
                 assert!(limit + 1 < after || cut[0].1.is_none());
+                let some_read = cut[1..].iter().any(|one| one.1.is_none());
+                assert!(!some_read || cut[0].1.is_none(), "{limit}");
                 some += u32::from(unread < 3);
                 none += u32::from(unread == 3);
                 apart += u32::from(unread == 3 && cut[0].1.is_none());
@@ -518,6 +532,21 @@ fn a_quota_in_the_callers_leaves_every_first_answer() {
             assert!(apart > 0);
         }
         assert!(none > 0 && some > 0, "{none} {some}");
+        // A request of one call.
+        let (first, _, before) = run_of(&[site], free, json, alone);
+        let (whole, _, after) = run_of(&[site], free, json, Assumptions::ALL);
+        let quotas: [(u64, u64, Limited<'_>); 2] = [
+            (before.work, after.work, &by_work),
+            (before.memory_bytes, after.memory_bytes, &by_memory),
+        ];
+        for (before, after, limits) in quotas {
+            let step = ((after - before) / 200).max(1) as usize;
+            for limit in (before..after).step_by(step) {
+                let (cut, report, _) = run_of(&[site], limits(limit), json, Assumptions::ALL);
+                assert_eq!(report.incomplete.sites, 0, "{limit}");
+                assert!(is_first(&cut[0], &whole[0], &first[0], json), "{limit}");
+            }
+        }
         // A quota that ends in the first answers leaves no callers to read.
         for (_, _, limits) in quotas {
             let mut stopped = 0;
