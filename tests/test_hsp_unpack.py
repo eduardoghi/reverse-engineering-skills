@@ -18,8 +18,10 @@ import zlib
 from collections import Counter
 from pathlib import Path
 
+from tools import python_tool
+
 os.environ["WINEPREFIX"] = "/dev/null/no-wine-prefix"  # see test_no_wine.py
-TOOL = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "bin", "hsp-unpack")
+TOOL = python_tool("hsp-unpack")
 loader = importlib.machinery.SourceFileLoader("hsp_unpack", TOOL)
 spec = importlib.util.spec_from_loader("hsp_unpack", loader)
 hsp = importlib.util.module_from_spec(spec)

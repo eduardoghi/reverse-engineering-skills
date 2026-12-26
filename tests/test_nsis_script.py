@@ -26,8 +26,10 @@ import unittest
 import unittest.mock
 import zlib
 
+from tools import python_tool
+
 os.environ["WINEPREFIX"] = "/dev/null/no-wine-prefix"  # see test_no_wine.py
-TOOL = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "bin", "nsis-script")
+TOOL = python_tool("nsis-script")
 MAGIC = b"\xef\xbe\xad\xdeNullsoftInst"
 COMMON_HEADER = 300
 TEMP = "\x03肙"  # $TEMP as NSIS stores it, code 3 and the number 25 split in 7-bit runs

@@ -25,8 +25,10 @@ try:
 except ImportError:
     raise unittest.SkipTest("pe-stacks needs the pefile module")
 
+from tools import python_tool
+
 os.environ["WINEPREFIX"] = "/dev/null/no-wine-prefix"  # see test_no_wine.py
-TOOL = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "bin", "pe-stacks")
+TOOL = python_tool("pe-stacks")
 BASE, TEXT_RVA, EDATA_RVA = 0x10000000, 0x1000, 0x2000
 
 

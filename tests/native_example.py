@@ -150,7 +150,8 @@ class LauncherTests(ExampleTests):
     def test_nothing_comes_from_the_environment(self):
         names = ("tool", "default", "backend", "bin", "native", "source", "python", "suffix", "machine", "target", "exe",
                  "native_tool", "native_default", "native_backend", "native_bin", "native_exe", "native_python",
-                 "native_program", "native_script", "refusal")
+                 "native_program", "native_script", "refusal", "released", "reference", "build", "missing", "said",
+                 "once", "user", "native_once")
         env = {name: "wrong" for name in names} | {"CDPATH": str(self.root)}
         self.assertEqual(self.launch("one", **env), (0, "one\n", ""))
         status, _, text = self.launch(EXAMPLE_TOOL_BACKEND="wrong")
@@ -162,18 +163,78 @@ class LauncherTests(ExampleTests):
         self.assertEqual(self.launch("--stat", "7")[0], 2)
         self.assertEqual(self.launch("--stat", "7", "", "a b", EXAMPLE_TOOL_BACKEND="python"), (7, "\na b\n", ""))
 
-    def test_a_missing_executable_is_said_and_never_replaced_in_silence(self):
-        self.hide(self.executable)
-        status, out, text = self.launch("one")
-        self.assertEqual((status, out), (127, ""))
-        self.assertIn(f"{TOOL}: there is no executable for ", text)
-        self.assertIn("build.py", text)
+    def fall_back(self):
+        """Make the launcher one of rust-or-python. Returns a temporary directory for it, with a space in the path."""
         self.change(self.launcher, self.launcher.read_bytes().replace(b"tool rust ", b"tool rust-or-python ")
                     .replace(b"default=rust", b"default=rust-or-python"))
-        status, out, text = self.launch("one")
-        self.assertEqual((status, out), (0, "one\n"))
-        self.assertIn(f"{TOOL}: using the Python version", text)
-        self.assertEqual(self.launch("one", EXAMPLE_TOOL_BACKEND="rust")[0], 127)
+        directory = tempfile.TemporaryDirectory(prefix="a temporary ")
+        self.addCleanup(directory.cleanup)
+        return Path(directory.name)
+
+    def in_python(self, place, *arguments, said, **options):
+        """Check that Python ran, and what was said about it. Returns that."""
+        status, out, text = self.launch("one", *arguments, TMPDIR=str(place), TEMP=str(place), **options)
+        self.assertEqual((status, out), (0, "one\n"), text)
+        self.assertEqual(text.count("the Python version runs"), said, text)
+        self.assertEqual(len(text.splitlines()), said, text)
+        return text
+
+    def test_a_missing_executable_is_an_error_when_nothing_replaces_it(self):
+        self.hide(self.executable)
+        missing = self.launch("one")
+        self.assertEqual(missing[:2], (127, ""))
+        self.assertIn(f"{TOOL}: there is no executable for ", missing[2])
+        self.assertIn("build.py", missing[2])
+        self.fall_back()
+        self.assertEqual(self.launch("one", EXAMPLE_TOOL_BACKEND="rust"), missing)
+
+    def test_an_installed_executable_that_is_gone_is_said_in_every_call(self):
+        place = self.fall_back()
+        release = self.root / "bin" / "native" / "release.json"
+        release.write_bytes(b"{}\n")
+        self.addCleanup(release.unlink)
+        self.assertEqual(self.launch("one"), (0, "one\n", ""))
+        self.change(self.executable, b"")
+        self.in_python(place, said=1)
+        self.hide(self.executable)
+        self.assertIn(f"{TOOL}: the executable for ", self.in_python(place, said=1))
+        self.in_python(place, said=1)
+        self.in_python(place, said=0, EXAMPLE_TOOL_BACKEND="python")
+        self.assertEqual(list(place.iterdir()), [])
+
+    def test_a_copy_that_is_not_a_release_says_it_once(self):
+        # As a plugin that was installed from the repository, which has no .git.
+        self.says_it_once()
+
+    def test_a_clone_without_an_executable_says_it_once(self):
+        self.clone()
+        self.says_it_once()
+
+    def says_it_once(self):
+        place = self.fall_back()
+        self.hide(self.executable)
+        self.in_python(place, said=0, EXAMPLE_TOOL_BACKEND="python")
+        self.assertEqual(list(place.iterdir()), [])
+        text = self.in_python(place, said=1)
+        self.assertIn(". This is said once. To build it, which needs Rust, run: ", text)
+        self.assertIn("build.py", text)
+        self.in_python(place, said=0)
+        self.assertEqual(len(list(place.iterdir())), 1)
+        # Nothing can remember it here, and nothing is written somewhere else.
+        for _ in range(2):
+            self.assertNotIn("said once", self.in_python(place / "absent", said=1))
+        self.assertFalse((place / "absent").exists())
+
+    def test_a_fallback_without_python_says_both_reasons(self):
+        self.fall_back()
+        self.hide(self.executable)
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(os.environ["SystemRoot"], "System32") if os.name == "nt" else directory
+            if os.name != "nt":
+                os.symlink(shutil.which("uname"), Path(directory, "uname"))
+            status, out, text = self.launch("one", PATH=path)
+        self.assertEqual((status, out), (127, ""))
+        self.assertRegex(text, "there is no executable for .* is not on PATH")
 
     def test_an_executable_of_another_source_is_refused_in_a_clone(self):
         self.change(self.root / "src" / "native" / "common" / "text.rs", b"changed")
@@ -200,12 +261,59 @@ class LauncherTests(ExampleTests):
         self.assertIn("is not in this copy", text)
 
     if os.name == "posix":
+        SHELLS = [[shutil.which(name), *more] for name, *more in (["sh"], ["bash"], ["dash"], ["zsh"], ["ksh"], ["busybox", "sh"])
+                  if shutil.which(name)]
+
         def test_every_shell_takes_it(self):
             self.clone()
-            for shell in ("sh", "bash", "dash", "zsh", "ksh"):
-                if shutil.which(shell):
-                    with self.subTest(shell):
-                        self.assertEqual(self.launch("a b", command=[shell, self.launcher]), (0, "a b\n", ""))
+            for shell in self.SHELLS:
+                with self.subTest(shell):
+                    self.assertEqual(self.launch("a b", command=[*shell, self.launcher]), (0, "a b\n", ""))
+
+        def system(self, name):
+            """The PATH of a machine whose uname gives this name."""
+            directory = tempfile.TemporaryDirectory()
+            self.addCleanup(directory.cleanup)
+            uname = Path(directory.name, "uname")
+            uname.write_text(f"#!/bin/sh\necho '{name}'\n", encoding="utf-8")
+            uname.chmod(0o755)
+            return directory.name + os.pathsep + os.environ["PATH"]
+
+        def test_a_system_that_the_releases_do_not_have_says_it_once(self):
+            for shell in self.SHELLS:
+                if self.launch("-c", "uname", command=shell, PATH=self.system("of PATH"))[1] != "of PATH\n":
+                    continue  # The busybox of Ubuntu runs its own uname
+                for name in ("Darwin arm64", "Linux aarch64", "FreeBSD amd64"):
+                    with self.subTest(shell, system=name):
+                        place, options = self.fall_back(), {"command": [*shell, self.launcher], "PATH": self.system(name)}
+                        text = self.in_python(place, said=1, **options)
+                        self.assertIn(f"{TOOL}: there is no executable for {name}, so", text)
+                        # build.py has no name for the last one.
+                        self.assertEqual("build.py" in text, not name.startswith("FreeBSD"), text)
+                        self.in_python(place, said=0, **options)
+                        self.assertEqual([entry.name for entry in place.iterdir()], [f"{TOOL}-python-{os.getuid()}"])
+                        self.doCleanups()
+
+        def test_only_a_directory_of_the_user_keeps_it_from_being_said(self):
+            place, path = self.fall_back(), self.system("Darwin arm64")
+            said = place / f"{TOOL}-python-{os.getuid()}"
+            said.write_bytes(b"")
+            self.in_python(place, said=1, PATH=path)
+            said.unlink()
+            (place / "other").mkdir()
+            said.symlink_to("other")
+            self.in_python(place, said=1, PATH=path)
+            self.assertEqual(list((place / "other").iterdir()), [])
+            # The directory is the one of the name, but this user, 12345 by that id, didn't make it.
+            fake = Path(path.split(os.pathsep)[0], "id")
+            fake.write_text("#!/bin/sh\necho 12345\n", encoding="utf-8")
+            fake.chmod(0o755)
+            (place / f"{TOOL}-python-12345").mkdir()
+            self.in_python(place, said=1, PATH=path)
+            fake.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+            before = sorted(place.iterdir())
+            self.assertNotIn("said once", self.in_python(place, said=1, PATH=path))
+            self.assertEqual(sorted(place.iterdir()), before)
 
         def test_it_is_found_through_links_and_path(self):
             with tempfile.TemporaryDirectory() as directory:

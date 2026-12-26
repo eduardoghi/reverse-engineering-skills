@@ -31,7 +31,8 @@ if __name__ == "__main__":
     if os.name == "nt" or os.getpid() == {tests}:
         sys.exit(subprocess.run(command).returncode)
     os.execv(command[0], command)
-exec(compile(open({python!r}, encoding="utf-8").read(), __file__, "exec"))
+__file__ = {python!r}  # what it reads is beside it
+exec(compile(open(__file__, encoding="utf-8").read(), __file__, "exec"))
 """
 
 
@@ -43,6 +44,10 @@ def prepare(tool, executable, place):
     # Once bin/ has the launcher, the Python code is in the crate.
     moved = tool.crate / "reference" / tool.name
     python = moved if moved.is_file() else tool.root / "bin" / tool.name
+    # The tests run the Python code of the other tools, and once bin/ has their launchers it is in their crates.
+    for reference in tool.root.glob("src/*/reference"):
+        if reference.parent != tool.crate:
+            shutil.copytree(reference, place / reference.relative_to(tool.root), ignore=ignored)
     calls = place / "calls"
     calls.touch()
     stand_in = STAND_IN.format(calls=str(calls), executable=str(executable), python=str(python),

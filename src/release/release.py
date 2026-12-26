@@ -6,8 +6,9 @@
 
 The release is the plugin of the commit checked out here, built and read from a clean clone of it, plus
 the executables of every target. It becomes one commit on the main branch of DIST, a bare clone of the
-distribution repository, and nothing is pushed. --native takes executables that were already built, in
-DIR/<os>-<arch>/, in place of building them.
+distribution repository, and nothing is pushed. go-inspect is built with Go, and the tools in Rust that
+the plugin runs, if any, with container.py and Docker. --native takes what both wrote to DIR in place of
+building it.
 
 The Git tree of that commit depends only on the source commit, the version and the executables, so
 whoever repeats the command gets the same tree hash. check.py relies on that, and on the options above.
@@ -21,10 +22,11 @@ import sys
 import tempfile
 from pathlib import Path
 
+import container
+from container import TARGETS
+
 ROOT = Path(__file__).resolve().parent.parent.parent
-TARGETS = ("linux-amd64", "windows-amd64")
-# Every executable of a release, with the files of the plugin that have the licenses of the code linked into it.
-NOTICES = {"go-inspect": ["src/go-inspect/THIRD-PARTY-NOTICES"]}
+GO_NOTICES = ["src/go-inspect/THIRD-PARTY-NOTICES"]
 # What only serves to develop the plugin, and the marketplace file, which names the previous release.
 LEFT_OUT = re.compile(r"tests/|src/[^/]+/tests/|src/release/|\.github/|\.gitignore$|\.gitattributes$|requirements-test\.txt$"
                       r"|\.claude-plugin/marketplace\.json$")
@@ -48,21 +50,41 @@ def line(*args, cwd):
     return git(*args, cwd=cwd).decode().strip()
 
 
+def contents(source):
+    """Every executable of a release by its path in bin/native, with the files of the plugin that have the licenses of
+    the code linked into it."""
+    found = {f"{target}/{container.file_name('go-inspect', target)}": GO_NOTICES for target in TARGETS}
+    for tool in container.switched(source).values():
+        for target in container.targets(tool):
+            notices = [f"src/{tool.name}/THIRD-PARTY-NOTICES", *container.NOTICES[target]]
+            found |= {f"{target}/{container.file_name(name, target)}": notices for name in tool.bins}
+    return found
+
+
 def build(source, native):
-    """Build every executable of NOTICES for every target into native."""
+    """Build every executable for every target into native, with the scripts of the source."""
     targets = [option for target in TARGETS for option in ("--target", target.replace("-", "/"))]
     subprocess.run([sys.executable, str(source / "src" / "go-inspect" / "build.py"), *targets, "--out", str(native)],
                    check=True, stdout=sys.stderr)
+    if container.switched(source):
+        script = source / "src" / "release" / "container.py"
+        building = subprocess.Popen([sys.executable, str(script), "--out", str(native)], stdout=sys.stderr)
+        try:
+            status = building.wait()
+        except KeyboardInterrupt:
+            # It got the interruption too, and needs longer to clean up than subprocess.run waits before it kills.
+            building.wait()
+            raise
+        if status:
+            sys.exit("release: the tools in Rust weren't built")
 
 
-def executables(native):
-    """Return the bytes of each executable by its path in native, and refuse a missing or unknown one."""
-    wanted = {f"{target}/{tool}{'.exe' if target.startswith('windows') else ''}": tool for tool in NOTICES for target in TARGETS}
+def built_files(native, wanted):
+    """Return the bytes of each file in native, and refuse a missing or unknown one."""
     found = {path.relative_to(native).as_posix(): path for path in native.glob("*/*")}
-    if wanted.keys() != found.keys():
-        sys.exit(f"release: missing executables {sorted(wanted.keys() - found.keys())}, "
-                 f"without an entry in NOTICES {sorted(found.keys() - wanted.keys())}")
-    return {name: (tool, found[name].read_bytes()) for name, tool in sorted(wanted.items())}
+    if wanted != found.keys():
+        sys.exit(f"release: missing files {sorted(wanted - found.keys())}, unknown files {sorted(found.keys() - wanted)} in {native}")
+    return {name: found[name].read_bytes() for name in sorted(wanted)}
 
 
 def source_files(source):
@@ -78,21 +100,25 @@ def source_files(source):
     return files
 
 
-def release_files(files, native, commit, version):
+def release_files(files, native, commit, version, notices):
     """Add the executables, the version, the origin and the checksums to the files of the plugin."""
-    record = {}
-    for name, (tool, data) in executables(native).items():
-        for path in NOTICES[tool]:
+    generated = {path.removeprefix("bin/native/") for paths in notices.values() for path in paths if path.startswith("bin/native/")}
+    for name, data in built_files(native, notices.keys() | generated).items():
+        files["bin/native/" + name] = ("100755" if name in notices else "100644", data)
+    for name, paths in sorted(notices.items()):
+        for path in paths:
             if path not in files:
                 sys.exit(f"release: {path} has to be in the plugin with {name}")
-        files["bin/native/" + name] = ("100755", data)
-        record[name] = {"sha256": hashlib.sha256(data).hexdigest(), "notices": NOTICES[tool]}
+    record = {name: {"sha256": hashlib.sha256(files["bin/native/" + name][1]).hexdigest(), "notices": paths}
+              for name, paths in sorted(notices.items())}
     manifest = json.loads(files[".claude-plugin/plugin.json"][1])
     # Codex prefers its own manifest, and without a version it installs every release in the same directory. That keeps
     # the PATH that its users set by hand, because it deletes the directory of the version that it replaces.
     codex = {key: value for key, value in manifest.items() if key != "version"}
     manifest["version"] = version
     release = {"version": version, "commit": commit, "executables": record}
+    if container.RUST_NOTICES in generated:
+        release["image"] = container.IMAGE
     for path, value in ((".claude-plugin/plugin.json", manifest), (".codex-plugin/plugin.json", codex),
                         ("bin/native/release.json", release)):
         files[path] = ("100644", (json.dumps(value, indent=4, ensure_ascii=False) + "\n").encode())
@@ -144,7 +170,7 @@ def main():
         files = source_files(source)
         if args.native is None:
             build(source, native)
-        files = release_files(files, args.native or native, commit, args.version)
+        files = release_files(files, args.native or native, commit, args.version, contents(source))
     commit_files(args.dist, files, f"release: {args.version}\n\nSource commit {commit}\n", parent)
     print(f"version {args.version}\nsource  {commit}\ntree    {line('rev-parse', 'main^{tree}', cwd=args.dist)}\n"
           f"sums    {hashlib.sha256(files['plugin/SHA256SUMS'][1]).hexdigest()}\nsha     {line('rev-parse', 'main', cwd=args.dist)}")
