@@ -155,7 +155,7 @@ pub enum CaseEvidence {
 /// Why a map read from the bytes does not come from the flow of a function.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FromBytes {
-    /// No recovered flow covers the jump. `nearest` is the nearest candidate
+    /// No owner was found for the jump. `nearest` is the nearest candidate
     /// start, not checked to reach it.
     Uncovered { nearest: Option<Va> },
     /// The quota `cause` kept the flow of a function from answering, so that
@@ -303,8 +303,8 @@ pub enum CaseOutcome {
         start: Va,
         weakness: Option<Weakness>,
     },
-    /// No recovered flow covers the jump, and the bytes before it hold no
-    /// bound evidence.
+    /// No owner was found for the jump, and the bytes before it hold no bound
+    /// evidence.
     NoBound,
     /// The flow of `start` holds the address inside the instruction or the
     /// table data at `at`.
@@ -328,7 +328,7 @@ pub enum CaseOutcome {
         first: Va,
         second: Va,
     },
-    /// No recovered flow covers the address, and the unanchored runs give no
+    /// No owner was found for the address, and the unanchored runs give no
     /// map.
     NotRecovered {
         nearest: Option<Va>,
@@ -1594,7 +1594,7 @@ struct Run {
     bound: Result<RunBound, UnresolvedReason>,
 }
 
-/// What the bytes before a jump that no recovered flow covers give.
+/// What the bytes before a jump without an owner give.
 enum Unanchored {
     Map(CaseMap),
     /// No run finds bound evidence before the jump.
@@ -1603,8 +1603,7 @@ enum Unanchored {
     Unsettled,
 }
 
-/// The map read from the bytes before `site`, which no recovered flow
-/// covers.
+/// The map read from the bytes before `site`, for which no owner was found.
 fn unanchored(
     image: &PeView<'_>,
     cfg: &mut CfgBudget<'_>,
