@@ -30,6 +30,7 @@
 //! must list one of them.
 
 mod definitions;
+mod exposure;
 mod frame;
 mod notes;
 
@@ -133,11 +134,11 @@ impl Random {
         xorshift(&mut self.0)
     }
 
-    fn below(&mut self, n: u64) -> u64 {
+    pub(super) fn below(&mut self, n: u64) -> u64 {
         self.next() % n
     }
 
-    fn coin(&mut self, one_in: u64) -> bool {
+    pub(super) fn coin(&mut self, one_in: u64) -> bool {
         self.below(one_in) == 0
     }
 
@@ -560,6 +561,8 @@ struct Machine {
     uniform: Option<u8>,
     /// What the instruction that runs read and wrote.
     accesses: Vec<Access>,
+    /// The stack and the block of the thread have only the frame addresses that are written there.
+    clean: bool,
 }
 
 /// Field of a register as iced names it, `(index, mask, shift)`.
@@ -622,6 +625,7 @@ impl Machine {
             down: false,
             uniform: None,
             accesses: Vec::new(),
+            clean: false,
         }
     }
 
@@ -664,7 +668,7 @@ impl Machine {
         let stack = self.below(address) && self.entry_esp().wrapping_sub(address) <= STACK;
         let byte = Byte {
             value: random.next() as u8,
-            frame: stack && random.coin(3),
+            frame: stack && !self.clean && random.coin(3),
             in_frame: stack,
             own: false,
         };
@@ -788,7 +792,10 @@ impl Machine {
                 // The block of the thread has addresses of the stack.
                 let thread = Self::mem_operand(instruction).segment == Register::FS;
                 let variables = address.wrapping_sub(THREAD + 0x2c) < 4;
-                (value, frame || (thread && !variables && random.coin(2)))
+                (
+                    value,
+                    frame || (thread && !variables && !self.clean && random.coin(2)),
+                )
             }
             kind => panic!("operand {kind:?}"),
         }

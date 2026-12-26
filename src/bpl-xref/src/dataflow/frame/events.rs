@@ -978,7 +978,7 @@ impl Reader<'_> {
 }
 
 /// The registers in the order in which `pushad` pushes them.
-const PUSHED: [Gpr; GPRS] = [EAX, ECX, EDX, EBX, ESP, EBP, ESI, EDI];
+pub(super) const PUSHED: [Gpr; GPRS] = [EAX, ECX, EDX, EBX, ESP, EBP, ESI, EDI];
 
 /// Whether `ops`, those of the block up to this one, end with the four that close a record.
 fn closes(state: &State, ops: &[Op], sets: &Sets) -> bool {

@@ -1108,10 +1108,10 @@ fn an_opening_that_the_flow_does_not_know_leaves() {
 
 /// Charges, checking before each payment that the work done is at most what was paid.
 #[derive(Default)]
-struct Paid {
-    units: u64,
-    ceiling: Option<u64>,
-    held: u64,
+pub(super) struct Paid {
+    pub units: u64,
+    pub ceiling: Option<u64>,
+    pub held: u64,
 }
 
 impl Meter for Paid {

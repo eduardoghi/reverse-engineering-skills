@@ -526,6 +526,14 @@ fn codes(sample: &Sample) -> Vec<Vec<crate::x86::Code>> {
     sample.code.iter().map(codes).collect()
 }
 
+/// The programs of the tests, one block in each line.
+pub(super) fn listing(sample: &Sample) -> String {
+    let codes = codes(sample);
+    let blocks = sample.program.blocks.iter().zip(codes);
+    let line = |(block, codes)| format!("{codes:?} -> {:?}\n", sample.program.succs(block));
+    blocks.map(line).collect()
+}
+
 /// Whether `kind` tells that the dword at `key` may change.
 fn touches(kind: EventKind, key: i32) -> bool {
     let over = |offset: i32, size: u8| {
