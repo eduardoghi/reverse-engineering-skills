@@ -4,6 +4,7 @@
 
 #![deny(unsafe_code)]
 
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::io::Write as _;
 use std::panic::{self, AssertUnwindSafe};
@@ -13,6 +14,7 @@ use bpl_xref::analysis::{Analysis, Enumeration};
 use bpl_xref::case::run_case;
 use bpl_xref::cfg::CfgLimits;
 use bpl_xref::values::{Location, Point, ValueQuery};
+use bpl_xref::vcall::{VcallOptions, run_vcall};
 use bpl_xref::{
     Budget, CallsError, CallsOptions, DfmCommandError, DfmOptions, EnumCommandError, ExportTable,
     ExportTarget, ImportTable, Limits, PeKind, PeView, TableIssue, TableState, Va, VmtCommandError,
@@ -32,11 +34,14 @@ mod mutation;
 mod seeds;
 #[path = "support/table_images.rs"]
 mod table_images;
+#[path = "support/robustness_vcall_seeds.rs"]
+mod vcall_seeds;
 
 use mutation::{Fields, Rng};
 
 const BASE_SEED: u64 = 0x6270_6c2d_7872_6566;
 const MUTANTS: u64 = 40;
+const VCALL_MUTANTS: u64 = 150;
 /// Heap that a command may hold beyond its charged memory, which covers the
 /// tables that the decoder builds on first use.
 const HEAP_SLACK: usize = 512 << 10;
@@ -705,4 +710,197 @@ fn the_command_line_writes_no_control_character_and_keeps_its_status() {
         }
     }
     assert!(faults.is_empty(), "{faults:#?}");
+}
+
+/// What `vcall` prints for one site.
+#[derive(Debug, Eq, PartialEq)]
+struct Answer {
+    text: String,
+    rank: u8,
+    rows: BTreeSet<String>,
+}
+
+impl Answer {
+    /// The blocks of the text output, one for each site, in the order asked.
+    fn all(output: &str) -> Vec<Self> {
+        let mut answers: Vec<Self> = Vec::new();
+        for line in output.lines() {
+            if line.starts_with("0x") {
+                answers.push(Self {
+                    text: String::new(),
+                    rank: 1,
+                    rows: BTreeSet::new(),
+                });
+            }
+            let answer = answers.last_mut().expect("a site before its lines");
+            answer.text.push_str(line);
+            answer.text.push('\n');
+            if let Some(level) = line.strip_prefix("    evidence: ") {
+                let levels = [
+                    "incomplete",
+                    "",
+                    "unknown",
+                    "candidate",
+                    "conditional",
+                    "proven",
+                ];
+                let word = level.split(|c: char| !c.is_ascii_lowercase()).next();
+                let found = levels.iter().position(|&l| Some(l) == word);
+                answer.rank = found.expect("a level") as u8;
+            } else if let Some(row) = line.strip_prefix("      0x") {
+                answer.rows.insert(row.to_owned());
+            }
+        }
+        answers
+    }
+}
+
+/// The sites of the seed, which are its indirect calls, and some addresses
+/// that are none.
+fn sites(data: &[u8]) -> Vec<Va> {
+    let mut budget = Budget::default();
+    let view = PeView::parse(data, &mut budget).unwrap();
+    let base = view.image_base().0;
+    let start = view.rva_to_offset(bpl_xref::Rva(0x1000)).unwrap().0 as usize;
+    let mut sites = Vec::new();
+    for (at, pair) in data[start..].windows(2).enumerate() {
+        // FF /2, with any operand.
+        if pair[0] == 0xff && (pair[1] >> 3) & 7 == 2 {
+            sites.push(Va(base + 0x1000 + at as u64));
+        }
+    }
+    sites.truncate(32);
+    let first = sites[0].0;
+    sites.extend([base, first + 1, first - 1, sites[0].0].map(Va));
+    sites
+}
+
+#[test]
+fn mutants_of_class_images_keep_vcall_honest() {
+    let seeds = [vcall_seeds::library(), vcall_seeds::application()];
+    let mut faults = Vec::new();
+    for (position, seed) in seeds.iter().enumerate() {
+        let sites = sites(&vcall_seeds::application());
+        let library_sites = [Va(0x40_1000), Va(0x40_1001)];
+        let asked: &[Va] = if position == 0 {
+            &library_sites
+        } else {
+            &sites
+        };
+        let fields = Fields::of(seed);
+        for index in 0..VCALL_MUTANTS {
+            let data = match index {
+                0 => seed.clone(),
+                _ => fields.mutant(seed, BASE_SEED ^ (0x10 + position as u64), index),
+            };
+            let mut rng = Rng::new(BASE_SEED, &[0x10 + position as u64, index]);
+            // The library alone, or the application with and without it.
+            let companion = position == 1 && index % 2 == 0;
+            let lot = [1, 8, 64][rng.below(3) as usize];
+            let run = |caps: Caps| {
+                let mut out = Vec::with_capacity(1 << 20);
+                let mut limits = Limits::for_inputs([data.len() as u64]).unwrap();
+                limits.memory_bytes = caps.memory.unwrap_or(256 << 20);
+                limits.work = caps.work.unwrap_or(512 << 20);
+                let mut budget = Budget::new(limits);
+                let (result, heap) = heap::peak_of(|| {
+                    panic::catch_unwind(AssertUnwindSafe(|| {
+                        let image = PeView::parse(&data, &mut budget).ok()?;
+                        let other = match companion {
+                            true => Some(PeView::parse(&seeds[0], &mut budget).ok()?),
+                            false => None,
+                        };
+                        let views: Vec<&PeView<'_>> = [Some(&image), other.as_ref()]
+                            .into_iter()
+                            .flatten()
+                            .collect();
+                        let mut options = VcallOptions {
+                            lot,
+                            ..VcallOptions::default()
+                        };
+                        if let Some(session) = caps.session {
+                            let mut limits = CfgLimits::for_budget(&budget, 1 << 20);
+                            limits.session_work = limits.session_work.min(session);
+                            limits.flow_work = limits.flow_work.min(session / 2 + 1);
+                            limits.redecode_work = limits.redecode_work.min(session / 4);
+                            options.session_limits = Some(limits);
+                        }
+                        run_vcall(&mut out, &views, asked, &options, &mut budget).ok()
+                    }))
+                });
+                let used = budget.used();
+                let charged = usize::try_from(used.memory_bytes).unwrap_or(usize::MAX);
+                let mut broken = Vec::new();
+                if result.is_err() {
+                    broken.push("panic".to_owned());
+                }
+                if let Some(bad) = unsafe_text(&out) {
+                    broken.push(format!("output has {bad}"));
+                }
+                if heap > charged.saturating_add(HEAP_SLACK) {
+                    broken.push(format!("heap of {heap} bytes over {charged} charged"));
+                }
+                let report = result.ok().flatten();
+                if let Some(report) = &report
+                    && report.stopped_at.is_some() != (report.incomplete > 0)
+                {
+                    broken.push("a status that the sites do not give".to_owned());
+                }
+                (
+                    report.is_some(),
+                    out,
+                    (used.work, used.memory_bytes),
+                    broken,
+                )
+            };
+            let first = run(Caps::default());
+            let again = run(Caps::default());
+            let (work, memory) = first.2;
+            let caps = match rng.below(3) {
+                0 => Caps {
+                    work: Some(rng.below(work + 1)),
+                    ..Caps::default()
+                },
+                1 => Caps {
+                    memory: Some(rng.below(memory + 1)),
+                    ..Caps::default()
+                },
+                _ => {
+                    let bits = 4 + rng.below(16);
+                    Caps {
+                        session: Some(rng.below(1 << bits)),
+                        ..Caps::default()
+                    }
+                }
+            };
+            let less = run(caps);
+            let mut found: Vec<String> = first.3.iter().chain(&less.3).cloned().collect();
+            if (first.0, &first.1, first.2) != (again.0, &again.1, again.2) {
+                found.push("two runs differ".to_owned());
+            }
+            if first.0 && less.0 {
+                let full = Answer::all(&String::from_utf8_lossy(&first.1));
+                let limited = Answer::all(&String::from_utf8_lossy(&less.1));
+                if full.len() != limited.len() {
+                    found.push(format!("another count of answers under {caps:?}"));
+                }
+                for (full, limited) in full.iter().zip(&limited) {
+                    if full.text != limited.text && limited.rank != 0 {
+                        found.push(format!(
+                            "another answer without incomplete under {caps:?}: \
+                             {full:?} and {limited:?}"
+                        ));
+                    }
+                }
+            }
+            let name = ["library", "application"][position];
+            faults.extend(found.iter().map(|f| format!("{name} mutant {index}: {f}")));
+        }
+    }
+    assert!(
+        faults.is_empty(),
+        "{} faults {:#?}",
+        faults.len(),
+        &faults[..faults.len().min(20)]
+    );
 }
