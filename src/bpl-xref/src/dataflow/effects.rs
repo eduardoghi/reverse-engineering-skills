@@ -6,7 +6,8 @@
 //! it returns. [`ConservativeEffects`] assumes only the register convention.
 //! A register that is in neither `clobbers` nor `preserved` is destroyed, and
 //! a register in both is destroyed too, so no missing or contradictory
-//! information ever keeps a value.
+//! information ever keeps a value. A destroyed register may hold any value,
+//! its old one included.
 
 use super::domain::{EBP, EBX, EDI, ESI, ESP, Gpr};
 use super::hypotheses::{Hypothesis, HypothesisSet};
@@ -67,8 +68,9 @@ pub enum CallFlow {
 /// The effect of one call on the registers and the stack.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct CallSummary {
-    /// Registers whose value is undefined after the call, the results
-    /// included.
+    /// Registers whose value is unknown after the call, the results included.
+    /// The callee may write them on some paths only, so the old value stays
+    /// possible.
     pub clobbers: GprMask,
     /// Registers that hold a result, `Origin(site, CallResult)` after the
     /// call. They are destroyed like the clobbers.

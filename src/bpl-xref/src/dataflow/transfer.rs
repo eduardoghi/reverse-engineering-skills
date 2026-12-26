@@ -1519,7 +1519,10 @@ fn shift(
 /// results are `Origin(site, CallResult, true)` and the other destroyed
 /// registers `TopF`. Otherwise, under H-ABI, the results are
 /// `Origin(site, CallResult, false)` and the other destroyed registers `Top`,
-/// and the positions above the arguments keep their values. The positions below
+/// and the positions above the arguments keep their values. A destroyed
+/// register may also hold its old value, since the callee may write it on
+/// some paths only, so EBX, ESI, EDI or EBP with a frame address, which the
+/// callee does not receive in them, becomes `TopF`. The positions below
 /// ESP (the frame of the callee and the return address) and the arguments it
 /// removes become `TopF`, since the callee may leave its own frame addresses
 /// there. For the same reason the escape turns on when the arguments it
@@ -1611,7 +1614,10 @@ pub(crate) fn call(
                 },
                 abi,
             ),
-            _ => Value::any(given, abi),
+            _ => {
+                let old = before[usize::from(reg)];
+                Value::any(given || old.may_be_frame(), abi.union(old.hypotheses()))
+            }
         };
     }
     state.regs[usize::from(ESP)] = match summary.stack {

@@ -1125,9 +1125,10 @@ impl Machine {
                 .fold(None, |set: Option<HypothesisSet>, (_, preservation)| {
                     Some(set.unwrap_or_default().union(preservation.hypotheses()))
                 });
+            // A callee may write a register that it destroys on some paths only.
             let write = match kept {
                 Some(set) if destroyed & (1 << reg) == 0 => breaks(set) && random.coin(2),
-                _ => true,
+                _ => (summary.result.0 as u8) & (1 << reg) != 0 || !random.coin(4),
             };
             if write {
                 // A register that the callee should have kept may come back

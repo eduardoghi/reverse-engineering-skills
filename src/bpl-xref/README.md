@@ -525,7 +525,8 @@ and may not return.
   the body has no tail and no other exit, such as a far return. The `ret` of a finally body
   goes to the pushed continuation and is left out. The body proves `NoReturn` only when it has no `ret`, tail, unresolved call or
   other exit. A callee-saved register it writes while it cannot give the entry value back
-  (no load or `pop` writes it, or nothing in the body reads it) is destroyed. A read and a
+  (no load or `pop` writes it, or nothing in the body reads it) is destroyed. The body may
+  write it on some paths only, so its old value stays possible after the call. A read and a
   reload prove no restore. The dataflow of the body, every call of it under
   `ConservativeEffects`, proves a register kept when every normal `ret` it reaches holds the
   entry value, restored from the stack or from another register, with no hypothesis

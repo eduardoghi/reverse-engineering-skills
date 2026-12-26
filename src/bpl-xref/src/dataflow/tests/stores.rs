@@ -458,3 +458,50 @@ fn a_push_or_a_call_after_a_measured_count_marks_the_positions_that_stay() {
         );
     }
 }
+
+/// A body that writes a saved register on some paths only leaves its old value on the others,
+/// so a frame address there stays possible, under what the old value rests on. The callee
+/// receives EAX, ECX and EDX, so there a frame address already makes the frame escape.
+#[test]
+fn a_destroyed_register_may_hold_its_old_value() {
+    let keys = [-8, -4];
+    let summary = CallSummary {
+        clobbers: GprMask(0xbf),
+        ..callee(Preservation::Assumed, HypothesisSet::EMPTY)
+    };
+    let abi = HypothesisSet::of(Hypothesis::AbiAssumed);
+    let after = |reg: u8, old: Value| {
+        let mut state = State::entry();
+        for at in [EAX, EBX, ECX, EDX, ESI, domain::EDI, EBP] {
+            state.regs[usize::from(at)] = Value::constant(0);
+        }
+        state.regs[usize::from(reg)] = old;
+        // push 1; push 0; call
+        let code: [&[u8]; 3] = [&[0x6a, 1], &[0x6a, 0], &[0xe8, 0, 0, 0, 0]];
+        run(&mut state, &code, summary, &keys);
+        state
+    };
+    for reg in [EBX, ESI, domain::EDI, EBP] {
+        let state = after(reg, Value::entry(ESP, -4).assuming(BODY));
+        assert_eq!(state.reg(reg), Value::top_f(abi.union(BODY)), "{reg}");
+        assert!(!state.escaped, "{reg}");
+        assert_eq!(state.slot(1, &keys).kind(), Kind::Const(1), "{reg}");
+        // a value that is no frame address stays none, under what says so
+        let state = after(reg, Value::constant(5).assuming(MEASURED));
+        assert_eq!(state.reg(reg), Value::top(abi.union(MEASURED)), "{reg}");
+    }
+    for reg in [EAX, ECX, EDX] {
+        let state = after(reg, Value::entry(ESP, -4).assuming(BODY));
+        assert!(state.escaped, "{reg}");
+        for at in [EAX, ECX, EDX] {
+            assert!(state.reg(at).may_be_frame(), "{reg} {at}");
+            assert!(
+                state
+                    .reg(at)
+                    .hypotheses()
+                    .contains(Hypothesis::AbiBodyUnderAbi)
+            );
+        }
+        assert!(state.slot(1, &keys).may_be_frame(), "{reg}");
+    }
+}

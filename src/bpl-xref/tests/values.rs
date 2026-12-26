@@ -1823,3 +1823,51 @@ fn a_push_of_a_segment_register_keeps_the_high_half_of_its_slot() {
     let [_, found] = over_an_address(&[0x9c, 0x5a]);
     assert_eq!(found, Value::Top(TopCause::NotFrame));
 }
+
+/// The shape of `IntToStr`, which gives a helper in ESI the end of a buffer in its frame. The
+/// helper writes the digits backwards and gives ESI back lower, still in the frame, so what
+/// the function then passes in EDX is a frame address and the frame escapes. The ESI that
+/// the function saved is no longer known at its `ret`, and neither is what it returns.
+#[test]
+fn a_pointer_that_a_helper_moves_back_in_a_saved_register_is_a_frame_address() {
+    const HELPER: u32 = 0x1200;
+    const OTHER: u32 = 0x1300;
+    let mut pe = Pe::new();
+    pe.export("@Unit@Text$qqrv", 0x1100);
+    pe.export("@Unit@Helper$qqrv", HELPER);
+    pe.export("@Unit@Other$qqrv", OTHER);
+    // push esi; mov esi, esp; sub esp, 16; xor ecx, ecx; push edx; xor edx, edx
+    pe.code(
+        0x1100,
+        &[
+            0x56, 0x89, 0xe6, 0x83, 0xec, 16, 0x31, 0xc9, 0x52, 0x31, 0xd2,
+        ],
+    );
+    pe.code(0x110b, &call(0x110b, HELPER));
+    // mov edx, esi; pop eax
+    pe.code(0x1110, &[0x89, 0xf2, 0x58]);
+    pe.code(0x1113, &call(0x1113, OTHER));
+    // add esp, 16; pop esi; ret
+    pe.code(0x1118, &[0x83, 0xc4, 16, 0x5e, 0xc3]);
+    // dec esi; mov byte [esi], 0x30; ret
+    pe.code(HELPER, &[0x4e, 0xc6, 0x06, 0x30, 0xc3]);
+    // mov dword [edx], 0; ret
+    pe.code(OTHER, &[0xc7, 0x02, 0, 0, 0, 0, 0xc3]);
+    let before = |at: u32, of: Gpr| reg(0x1100, Point::Before(va(at)), of);
+    let found = full(
+        &pe.build(),
+        &[
+            before(0x1110, ESI),
+            before(0x1113, EDX),
+            before(0x1118, EAX),
+            before(0x111c, ESI),
+        ],
+    );
+    for (answer, name) in found.iter().zip(["helper", "passed", "result", "saved"]) {
+        let frame = matches!(
+            value(answer),
+            Value::Top(TopCause::Any | TopCause::CallResult { frame: true, .. })
+        );
+        assert!(frame, "{name} {answer:?}");
+    }
+}

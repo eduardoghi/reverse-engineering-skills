@@ -607,7 +607,8 @@ fn shift(state: &mut State, op: ShiftOp, dst: View, count: Src, site: u32, cx: &
 /// the destroyed registers `TopF`, a result `Origin(site, CallResult, true)`.
 /// Otherwise, under H-ABI, the results are `Origin(site, CallResult, false)`
 /// and the other destroyed registers `Top`, and the positions above the
-/// arguments keep their values. The positions below
+/// arguments keep their values. A destroyed register may also hold its old
+/// value, since the callee may write it on some paths only. The positions below
 /// ESP (the frame of the callee and the return address) and the arguments it
 /// removes become `TopF`, since the callee may leave its own frame addresses
 /// there. For the same reason the escape turns on when the arguments it
@@ -690,8 +691,14 @@ fn call(state: &mut State, summary: &CallSummary, site: u32, cx: &mut Cx<'_>) {
                 },
                 abi,
             ),
-            _ if given => Value::top_f(abi),
-            _ => Value::top(abi),
+            _ => {
+                let new = if given {
+                    Value::top_f(abi)
+                } else {
+                    Value::top(abi)
+                };
+                domain::join(before[usize::from(reg)], new, &mut cx.arena)
+            }
         };
     }
     state.regs[usize::from(ESP)] = match summary.stack {
