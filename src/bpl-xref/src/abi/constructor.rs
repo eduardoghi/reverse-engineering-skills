@@ -35,7 +35,7 @@
 //! The search reads the finished flow and changes nothing in it. Each step is charged to the
 //! dataflow work of the session before it runs, with at most a few units per block, edge, call,
 //! exception frame and byte of the flow. Only the blocks before the test and after the closing are
-//! decoded, each of them once.
+//! decoded, each of them once, and their decoding is charged to the redecode quota.
 
 use memchr::memchr_iter;
 

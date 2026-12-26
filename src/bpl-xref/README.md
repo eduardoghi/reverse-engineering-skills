@@ -1532,7 +1532,7 @@ Nothing in the map tells about these, unless the flow also has one of the above:
 - the handler of a frame that is linked without a write through `fs`, that is
   linked inside a recognized frame, where the write looks like its unlinking,
   whose handler is replaced after it is linked, or that a called routine opens
-  and the flow does not unlink outside of one;
+  and the flow does not unlink outside of the recognized frames;
 - the code after a call to a routine that is taken as one that does not return,
   and does;
 - the code after a fault that the handler of another function resumes.
