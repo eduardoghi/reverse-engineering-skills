@@ -69,6 +69,10 @@ pub(crate) struct RelocationIndex {
     image_id: ImageId,
     state: RelocationState,
     targets: Vec<u32>,
+    /// No dword of the image is changed twice or in part.
+    exact: bool,
+    /// The headers say that the image has no relocations.
+    stripped: bool,
 }
 
 impl RelocationIndex {
@@ -91,20 +95,30 @@ impl RelocationIndex {
         let bound = Self::reserve_bound(image) / 4;
         // Exact capacity, so the index never grows past its reservation.
         let mut targets = Vec::with_capacity(bound as usize);
-        let status = Relocations::scan_highlow(image, budget, |_, rva| {
-            if (targets.len() as u64) < bound {
-                targets.push(rva.0);
+        let mut exact = true;
+        let status = Relocations::scan(image, budget, |_, entry| {
+            if !entry.is_highlow() {
+                exact = false;
+            } else if (targets.len() as u64) < bound {
+                targets.push(entry.rva.0);
             }
             Ok(())
         })?;
         targets.sort_unstable();
-        targets.dedup();
+        // The unit of work that the scan charged for each entry pays for this
+        // comparison too.
+        targets.dedup_by(|next, last| {
+            exact &= *next - *last >= 4;
+            next == last
+        });
         // The capacity stays at the reserved bound. Shrinking would copy the
         // index while both buffers are live.
         Ok(Self {
             image_id: image.id(),
             state: status.state(),
             targets,
+            exact,
+            stripped: image.relocations_stripped(),
         })
     }
 
@@ -118,7 +132,7 @@ impl RelocationIndex {
 
     /// Whether every absolute address must carry a relocation, or `None`
     /// when the relocation directory is damaged.
-    pub(super) fn required(&self) -> Option<bool> {
+    pub(crate) fn required(&self) -> Option<bool> {
         match self.state {
             RelocationState::Absent => Some(false),
             RelocationState::Complete => Some(true),
@@ -126,8 +140,24 @@ impl RelocationIndex {
         }
     }
 
-    pub(super) fn relocated(&self, rva: u32) -> bool {
+    pub(crate) fn relocated(&self, rva: u32) -> bool {
         self.targets.binary_search(&rva).is_ok()
+    }
+
+    /// Whether the address in the dword at `rva` stays right wherever the
+    /// image is loaded. No dword of a table that changes one twice or in part
+    /// is trusted, and an image without a table stays in place only when its
+    /// headers say so.
+    pub(crate) fn follows_image(&self, rva: u32) -> bool {
+        match self.state {
+            RelocationState::Complete => self.exact && self.relocated(rva),
+            RelocationState::Absent => self.stripped,
+            RelocationState::Partial | RelocationState::Invalid => false,
+        }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.targets.len()
     }
 }
 

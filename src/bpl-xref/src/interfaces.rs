@@ -123,6 +123,7 @@ pub(crate) struct Methods {
 
 /// The interface types of the images of a set, by image and address, and the
 /// entries of the classes, by class.
+#[derive(Default)]
 pub struct InterfaceWorld<'a> {
     /// The first type of each image.
     first: Vec<u32>,

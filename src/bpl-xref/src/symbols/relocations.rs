@@ -16,6 +16,11 @@ pub struct BaseRelocation {
 }
 
 impl BaseRelocation {
+    /// Whether the loader adds the distance to the whole dword.
+    pub(crate) fn is_highlow(self) -> bool {
+        self.kind == pe::IMAGE_REL_BASED_HIGHLOW.0 as u8
+    }
+
     pub fn highadj_addend(self) -> Option<i16> {
         (self.kind == pe::IMAGE_REL_BASED_HIGHADJ.0 as u8).then_some(self.adjustment)
     }
@@ -43,12 +48,19 @@ impl Relocations {
         budget: &mut Budget,
         mut callback: impl FnMut(&mut Budget, Rva) -> Result<()>,
     ) -> Result<TableStatus> {
-        walk(image, budget, |budget, entry| {
-            if entry.kind == pe::IMAGE_REL_BASED_HIGHLOW.0 as u8 {
-                callback(budget, entry.rva)?;
-            }
-            Ok(())
+        Self::scan(image, budget, |budget, entry| match entry.is_highlow() {
+            true => callback(budget, entry.rva),
+            false => Ok(()),
         })
+    }
+
+    /// Visits every entry, but not the padding, for one unit of work each.
+    pub(crate) fn scan(
+        image: &PeView<'_>,
+        budget: &mut Budget,
+        callback: impl FnMut(&mut Budget, BaseRelocation) -> Result<()>,
+    ) -> Result<TableStatus> {
+        walk(image, budget, callback)
     }
 
     pub fn status(&self) -> &TableStatus {
@@ -85,7 +97,7 @@ impl Iterator for HighlowEntries<'_> {
 
     fn next(&mut self) -> Option<Self::Item> {
         self.0
-            .find(|entry| entry.kind == pe::IMAGE_REL_BASED_HIGHLOW.0 as u8)
+            .find(|entry| entry.is_highlow())
             .map(|entry| entry.rva)
     }
 }

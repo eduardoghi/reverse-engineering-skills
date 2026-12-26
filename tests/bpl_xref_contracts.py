@@ -25,7 +25,7 @@ import test_bpl_xref as fixtures
 
 COMMANDS = ("str", "calls", "flags", "strings", "dfm", "vmt", "vcall", "enum", "case", "fingerprint")
 # Commands that a candidate may still lack while the migration goes on.
-PORTABLE = ("calls", "case", "fingerprint")
+PORTABLE = ("calls", "case", "fingerprint", "vcall")
 OPTIONS = {
     "dfm": ("--all", "--events", "--json", "--no-geometry"),
     "vmt": ("--names",),
@@ -47,6 +47,7 @@ class Case:
     thunk_prefix: bool = False
     # Exact lines of the candidate output that state less than the
     # reference, each of which must appear (see `str_caveats` and `calls_caveats`).
+    # For `vcall`, the level of each answer (see `vcall_forms`).
     candidate: tuple[str, ...] = ()
     # Lines of a version 2 candidate that replace the reference line of the
     # same address, for flows that the candidate does not trust.
@@ -217,10 +218,12 @@ def corpus(root):
     add("vmt names delphi 2009", "vmt", "--names", unicode, "tfbaseedit")
     add("vmt names missing class", "vmt", exe, "missing", "--names",
         mode="diagnostic", status=1, evidence=("no class",))
-    add("vcall text", "vcall", audit, f"{a['site_slot0']:x}")
+    add("vcall text", "vcall", audit, f"{a['site_slot0']:x}", candidate=("candidate",))
     add("vcall json repeated packages", "vcall", audit, f"{a['site_slot4']:x}",
-        f"{a['site_slot0']:x}", f"--with={moved}", "--with", orders, "--json", mode="json")
-    add("vcall valid and invalid sites", "vcall", audit, f"{a['site_slot0']:x}", "0", "--json", mode="json")
+        f"{a['site_slot0']:x}", f"--with={moved}", "--with", orders, "--json", mode="json",
+        candidate=("candidate", "candidate"))
+    add("vcall valid and invalid sites", "vcall", audit, f"{a['site_slot0']:x}", "0", "--json", mode="json",
+        candidate=("candidate",))
     add("vcall invalid dependency", "vcall", audit, f"{a['site_slot0']:x}", "--with", bad,
         mode="diagnostic", status=1, evidence=(bad.name, "PE"))
     add("vcall bad hex", "vcall", audit, "no", mode="diagnostic", status=1, evidence=("no", "hex address"))
@@ -237,7 +240,7 @@ def corpus(root):
         mode="diagnostic", status=2, evidence=("--depth", "one", "int"))
     add("strings fixture oracle", "strings", orders)
     add("vcall interface dispatch", "vcall", audit, f"{a['site_slot0']:x}", "--json", mode="json",
-        evidence=(str(a["get_base"]), str(a["get_sub"]), str(a["stub_reg"])))
+        evidence=(str(a["get_base"]), str(a["get_sub"]), str(a["stub_reg"])), candidate=("candidate",))
     return cases
 
 
@@ -388,6 +391,88 @@ def calls_caveats(case, result):
     if count:
         applied.append("work summary")
     return (status, stdout, stderr), applied
+
+
+# What the reference writes for one table of `vcall` text, and the candidate for
+# one address.
+VCALL_ROW = re.compile(r"      (0x[0-9a-f]{8}) (\S+) \((.*), ([^,()]+)\)(?: (\S+))?")
+VCALL_ADDRESS = re.compile(r"      (0x[0-9a-f]{8}) ([^\s,]+)(?: (\S+))?, (\d+) class(?:es)?: (.*?)(?: and \d+ more)?")
+VCALL_NO_END = ", end of the table unknown"
+# What the candidate `vcall` adds to the keys of the reference.
+VCALL_KEYS = {"evidence", "assumptions", "missing", "function", "reach", "form",
+              "candidates", "open", "modules", "without_slot", "quota"}
+
+
+def vcall_text(text, row):
+    """The call, the offset, and the addresses of each answer of `vcall`, with
+    the module, the method and the classes of each address in order."""
+    answers = []
+    for line in text.splitlines():
+        if not line.startswith(" "):
+            answers.append([line, None, {}])
+        elif found := re.match(r"    (?:targets|candidates) at offset (\S+): (\d+)", line):
+            answers[-1][1] = found.groups()
+        elif found := row.fullmatch(line):
+            if row is VCALL_ROW:
+                address, name, _, module, method = found.groups()
+                names = [name]
+            else:
+                address, module, method, count, shown = found.groups()
+                names = re.findall(r"(\w+) at 0x[0-9a-f]{8} \(", shown)
+                names += [None] * (int(count) - len(names))
+            classes = answers[-1][2].setdefault((address, module, method), [])
+            classes.extend(name for name in names if name is None or name not in classes)
+    return answers
+
+
+def vcall_forms(case, original, result):
+    """The `vcall` results of both in one form, with the differences between them.
+
+    `case.candidate` has the level of each answer of the candidate in order,
+    and every other field that both have must agree.
+    """
+    if case.mode == "text":
+        levels = re.findall(r"^    evidence: (\w+)", result[1], re.M)
+        expected = vcall_text(original[1], VCALL_ROW)
+        found = vcall_text(result[1], VCALL_ADDRESS)
+        for (*_, theirs), (*_, ours) in zip(expected, found):
+            for address, names in ours.items():
+                # Only the first classes of an address have a name in the text.
+                known = theirs.get(address, [])
+                if len(names) == len(known):
+                    ours[address] = [name or other for name, other in zip(names, known)]
+        original, shown = ((status, repr(answers) + "\n", stderr) for (status, _, stderr), answers
+                           in ((original, expected), (result, found)))
+    else:
+        documents = [json.loads(original[1]), json.loads(result[1])]
+        levels = [answer["evidence"] for answer in documents[1] if "error" not in answer]
+        for answer in documents[1]:
+            if "error" in answer:
+                continue
+            missing = VCALL_KEYS - set(answer)
+            if missing:
+                raise AssertionError(f"no {sorted(missing)} in {answer}")
+            if answer["targets"] and answer["candidates"]:
+                raise AssertionError(f"targets and candidates in {answer}")
+            answer["targets"] = [[*row[:3], row[3].replace(VCALL_NO_END, ""), row[4]]
+                                 for row in answer["targets"] + answer["candidates"]]
+            for key in VCALL_KEYS:
+                del answer[key]
+        for document in documents:
+            for answer in document:
+                if "error" in answer:
+                    answer["error"] = ""
+                    continue
+                for one in (answer, *answer["alternatives"]):
+                    if not one.pop("steps"):
+                        raise AssertionError(f"no steps in {answer}")
+                    one.pop("origin", None)
+                    one.pop("assumptions", None)
+        original, shown = ((status, json.dumps(document), stderr) for (status, _, stderr), document
+                           in zip((original, result), documents))
+    if tuple(levels) != case.candidate:
+        raise AssertionError(f"levels {levels}, expected {case.candidate}\n{result[1]}")
+    return original, shown, ["levels of evidence"]
 
 
 def observe(case, result, *, reference=False):
@@ -567,6 +652,9 @@ def check(candidate=None, select=(), report=None, pending=None):
                     if case.args[0] == "fingerprint" and case.mode == "text":
                         # The candidate prints version 2 digests.
                         original = fingerprint_v2(case, root)
+                        expected = observe(case, original, reference=True)
+                    if case.args[0] == "vcall" and case.mode in ("text", "json"):
+                        original, result, caveats = vcall_forms(case, original, result)
                         expected = observe(case, original, reference=True)
                     if case.args[0] == "str":
                         result, caveats = str_caveats(case, result)

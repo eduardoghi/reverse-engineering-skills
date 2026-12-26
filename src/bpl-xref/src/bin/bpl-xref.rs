@@ -1,6 +1,6 @@
 //! Experimental Rust command line. The public wrapper still runs the Python
 //! implementation; this binary exposes `strings`, `str`, `calls`, `flags`,
-//! `dfm`, `vmt`, `enum`, `case` and `fingerprint`.
+//! `dfm`, `vmt`, `vcall`, `enum`, `case` and `fingerprint`.
 
 #![forbid(unsafe_code)]
 // Every write handles its error, through `write_output`, `note` and `finish`.
@@ -15,6 +15,7 @@ use std::process::ExitCode;
 
 use bpl_xref::analysis::Analysis;
 use bpl_xref::case::{exhaustion_text, parse_site, run_case};
+use bpl_xref::vcall::{Assumptions, VcallOptions, VcallReport, run_vcall};
 use bpl_xref::{
     Budget, CallsError, CallsOptions, CommandError, DfmCommandError, DfmOptions, EnumCommandError,
     EventReport, ExportTable, ImageBytes, ImportTable, Limits, PeKind, PeView, TableIssue,
@@ -31,6 +32,7 @@ fn main() -> ExitCode {
         Some(command) if command == OsStr::new("flags") => flags(args.collect()),
         Some(command) if command == OsStr::new("dfm") => dfm(args.collect()),
         Some(command) if command == OsStr::new("vmt") => vmt(args.collect()),
+        Some(command) if command == OsStr::new("vcall") => vcall(args.collect()),
         Some(command) if command == OsStr::new("enum") => enumerated(args.collect()),
         Some(command) if command == OsStr::new("case") => case(args.collect()),
         Some(command) if command == OsStr::new("fingerprint") => fingerprint(args.collect()),
@@ -270,6 +272,7 @@ commands:
   strings    print every literal and resourcestring, sorted for diff
   dfm        list form resources or print them as text or JSON
   vmt        list classes or print their published methods and fields
+  vcall      list the methods a virtual or interface call can reach
   enum       print the names of an enumerated type from its RTTI
   case       print the value -> target map of a case jump
   fingerprint
@@ -421,6 +424,49 @@ positional arguments:
 
 options:
   -h, --help  show this help message and exit
+";
+
+const VCALL_USAGE: &str =
+    "usage: bpl-xref vcall [-h] [--with FILE] [--without NAME] [--json] file addr [addr ...]";
+
+const VCALL_HELP: &str = "\
+usage: bpl-xref vcall [-h] [--with FILE] [--without NAME] [--json] file addr [addr ...]
+
+For each `call dword [reg + offset]`, say what the register holds and list the
+methods that the tables of the files have at that offset. The type of the
+object is not traced, so a table loaded from an object may be of any class or
+interface.
+
+Each answer has one level of evidence. `proven` and `conditional` name the
+targets of the call, the second under what it assumes. `candidate` lists what
+the call may reach, without a proof that it reaches any of it. `unknown` has no
+table to look at, or one of a known class without the slot, and `incomplete` ran
+out of a quota. Every answer is about the executions that enter at the start of
+the function that it names and reach the call. When another function may have the
+call too, the answer says why.
+
+A call inside a class constructor is `unknown`, since a routine of the RTL links
+an exception frame there and the flow of the constructor does not show it. The
+tables and the code are read as the files have them, so a program that writes
+over its own is not followed.
+
+The text has one line for each address, with its method, and names the first
+three classes that have it, each at the address of its VMT. The JSON has every
+class.
+
+positional arguments:
+  file            PE image with the calls
+  addr            hex address of the call instruction
+
+options:
+  -h, --help      show this help message and exit
+  --with FILE     another package or EXE whose classes count (repeat for each)
+  --without NAME  refuse an assumption (repeat for each, or `all`)
+  --json          print the answers as JSON
+
+One quota serves all the sites and what is written of them. When it runs out,
+divide the list of sites among more runs. The status is then 2, with the answers
+found before it.
 ";
 
 const CASE_USAGE: &str = "usage: bpl-xref case [-h] file addr [addr ...]";
@@ -916,6 +962,72 @@ fn fingerprint(args: Vec<OsString>) -> ExitCode {
     }
 }
 
+/// The names that `--without` takes.
+fn assumption_names() -> String {
+    let names: Vec<_> = Assumptions::ALL.names().chain(["all"]).collect();
+    names.join(", ")
+}
+
+fn vcall(args: Vec<OsString>) -> ExitCode {
+    let usage = |message: fmt::Arguments<'_>| {
+        finish(2, format_args!("{VCALL_USAGE}\nbpl-xref: error: {message}"))
+    };
+    let mut options = VcallOptions::default();
+    let mut with_files = Vec::new();
+    let mut positional = Vec::new();
+    let mut literal = false;
+    let mut args = args.into_iter();
+    while let Some(arg) = args.next() {
+        let text = arg.to_str().unwrap_or_default();
+        if literal || !text.starts_with('-') || text == "-" || parse_site(text).is_some() {
+            positional.push(arg);
+            continue;
+        }
+        let (option, attached) = match text.split_once('=') {
+            Some((option, value)) => (option, Some(OsString::from(value))),
+            None => (text, None),
+        };
+        match (option, attached.is_some()) {
+            ("--", false) => literal = true,
+            ("-h" | "--help", false) => return help(VCALL_HELP),
+            ("--json", false) => options.json = true,
+            ("--with" | "--without", _) => {
+                let Some(value) = attached.or_else(|| args.next()) else {
+                    return usage(format_args!("argument {option}: expected one argument"));
+                };
+                if option == "--with" {
+                    with_files.push(PathBuf::from(value));
+                    continue;
+                }
+                let refused = match value.to_str() {
+                    Some("all") => Some(Assumptions::ALL),
+                    Some(name) => Assumptions::named(name),
+                    None => None,
+                };
+                let Some(refused) = refused else {
+                    return usage(format_args!(
+                        "argument --without: no assumption '{}' (choose from {})",
+                        shown(&value),
+                        assumption_names()
+                    ));
+                };
+                options.accepted = options.accepted.without(refused);
+            }
+            _ => return usage(format_args!("unrecognized arguments: {}", shown(&arg))),
+        }
+    }
+    if positional.len() < 2 {
+        return usage(format_args!(
+            "the following arguments are required: file, addr"
+        ));
+    }
+    let path = PathBuf::from(positional.remove(0));
+    match run_vcall_command(&path, &with_files, &positional, &options) {
+        Ok(code) => code,
+        Err((path, failure)) => failure.exit(path),
+    }
+}
+
 fn case(mut args: Vec<OsString>) -> ExitCode {
     let mut positional = Vec::new();
     let mut literal = false;
@@ -1030,6 +1142,77 @@ fn run_case_command(path: &Path, sites: &[(String, bpl_xref::Va)]) -> Result<Exi
         ))?;
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// Runs `vcall` with the images of `path` and of `with_files` under one budget.
+/// A failure comes with the file that it is about.
+fn run_vcall_command<'p>(
+    path: &'p Path,
+    with_files: &'p [PathBuf],
+    sites: &[OsString],
+    options: &VcallOptions,
+) -> Result<ExitCode, (&'p Path, Failure)> {
+    let paths = || std::iter::once(path).chain(with_files.iter().map(PathBuf::as_path));
+    let about = |path: &'p Path| move |message: String| (path, Failure::File(message));
+    let mut sizes = Vec::new();
+    for path in paths() {
+        let found = std::fs::metadata(path).map_err(|err| about(path)(err.to_string()))?;
+        sizes.push(found.len());
+    }
+    let mut limits = Limits::for_inputs(sizes).map_err(|err| about(path)(err.to_string()))?;
+    limits.memory_bytes = limits.memory_bytes.max(256 << 20);
+    limits.work = limits.work.max(512 << 20);
+    let mut budget = Budget::new(limits);
+    let mut files = Vec::new();
+    for path in paths() {
+        let bytes =
+            ImageBytes::open(path, &mut budget).map_err(|err| about(path)(err.to_string()))?;
+        files.push((path, bytes));
+    }
+    let mut images = Vec::new();
+    for (path, bytes) in &files {
+        let image = PeView::parse(bytes.as_slice(), &mut budget)
+            .map_err(|err| about(path)(err.to_string()))?;
+        if image.kind() != PeKind::Pe32 {
+            let message = "64-bit PE, only 32-bit code uses absolute pointers";
+            return Err(about(path)(message.to_owned()));
+        }
+        images.push(image);
+    }
+    let views: Vec<_> = images.iter().collect();
+    let mut addresses = Vec::new();
+    for site in sites {
+        let Some(va) = site.to_str().and_then(parse_site) else {
+            return Ok(finish(
+                1,
+                format_args!("bpl-xref: '{}' is not a hex address", shown(site)),
+            ));
+        };
+        addresses.push(bpl_xref::Va(va));
+    }
+    let report = write_output(|out| run_vcall(out, &views, &addresses, options, &mut budget))
+        .map_err(|err| (path, Failure::Output(err)))?
+        .map_err(|err| about(path)(err.to_string()))?;
+    Ok(match unanswered(&report) {
+        Some(text) => finish(2, format_args!("bpl-xref: vcall: {text}")),
+        None => ExitCode::SUCCESS,
+    })
+}
+
+/// What the quotas of a run left without an answer.
+fn unanswered(report: &VcallReport) -> Option<String> {
+    let (site, _) = report.stopped_at?;
+    let stops = report.stops.iter();
+    let quotas: Vec<_> = stops
+        .map(|&(cause, sites)| format!("{} for {sites}", exhaustion_text(cause)))
+        .collect();
+    Some(format!(
+        "{} of {} sites without an answer (quota {}, lowest address 0x{:08x}). Ask for fewer sites in each run",
+        report.incomplete,
+        report.distinct,
+        quotas.join(", "),
+        site.0
+    ))
 }
 
 fn run_vmt(path: &Path, options: &VmtOptions) -> Result<ExitCode, Failure> {
@@ -1353,7 +1536,29 @@ mod tests {
     use std::cell::Cell;
     use std::io::{self, Write};
 
-    use super::{Tracked, hidden, parse_depth, reader_left, shown, write_through};
+    use bpl_xref::Va;
+    use bpl_xref::cfg::CfgResource;
+    use bpl_xref::locate::Exhaustion;
+    use bpl_xref::vcall::VcallReport;
+
+    use super::{Tracked, hidden, parse_depth, reader_left, shown, unanswered, write_through};
+
+    #[test]
+    fn the_sites_without_an_answer_are_told_by_quota_and_by_their_lowest_address() {
+        let work = Exhaustion::Cfg(CfgResource::ParentWork);
+        let mut report = VcallReport {
+            distinct: 9,
+            functions: 1,
+            incomplete: 5,
+            stopped_at: Some((Va(0x40_1000), work)),
+            stops: vec![(work, 3), (Exhaustion::Cfg(CfgResource::Redecode), 2)],
+        };
+        let text = unanswered(&report).unwrap();
+        let told = "5 of 9 sites without an answer (quota ParentWork for 3, Redecode for 2, lowest address 0x00401000).";
+        assert!(text.starts_with(told), "{text}");
+        report.stopped_at = None;
+        assert_eq!(unanswered(&report), None);
+    }
 
     /// Fails each call with the next error of `errors`, then takes the rest.
     struct Failing(Vec<io::ErrorKind>);

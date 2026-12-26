@@ -10,8 +10,8 @@ python tests/bpl_xref_contracts.py --candidate /path/to/bpl-xref --report /tmp/b
 
 The default CI discovery runs the reference checks on generated fixtures. The original
 `test_bpl_xref.py` remains the reference suite. `--candidate` adds an executable to compare.
-Repeat `--select` for the commands to compare. A selected `calls`, `case` or `fingerprint`
-that the candidate rejects with a usage error naming an unknown command is pending, its cases
+Repeat `--select` for the commands to compare. A selected `calls`, `case`, `fingerprint` or
+`vcall` that the candidate rejects with a usage error naming an unknown command is pending, its cases
 run only on the reference and are counted and listed in the report as pending. Any other
 failure of the candidate in those commands still fails the run. `--report` includes versions, fixture hashes,
 arguments, and captured process observations. Keep reports from local corpora outside Git.
@@ -54,6 +54,22 @@ arguments, and captured process observations. Keep reports from local corpora ou
   - `reached, not proven exclusive`, as for `str`.
   - `work summary`. The candidate ends stderr with the enumeration, owner and site counts of
     its analysis session.
+- The `vcall` cases compare the candidate with the reference with Capstone in one form of both,
+  and each case lists the level of evidence of every answer of the candidate, so an answer that
+  gains or loses strength fails. The rest of the comparison covers the call, the offset, `kind`,
+  `type`, `exact` and every address with its module, class, table and method, in order. These
+  differences are left out of it.
+  - `levels of evidence`. The reference lists every method as a target. The candidate lists it as
+    a `target` only with a proof that the call goes there, and as a `candidate` otherwise.
+  - The candidate has keys that the reference has not, the evidence with what it assumes and what
+    it lacks, the function with whether it is the only one, why the list may lack methods, and
+    two more columns for each table. All of them must be there.
+  - A table whose end no known structure gives says so beside its kind.
+  - The steps that explain a call have other words, and must only exist in both. `origin` of an
+    alternative, the text of a Python tuple, has no counterpart.
+  - The text of the candidate has one line for each address, with how many classes have it and
+    the first three. The count and those names must be the ones of the reference.
+  - The reason of an answer with `error` has other words.
 - The reference-only decoder-blocked checks verify Python's documented fallback. The Rust
   executable will carry its decoder, so those invocations don't impose an optional Python
   dependency on the candidate.

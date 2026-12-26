@@ -56,6 +56,7 @@ pub(crate) fn look() {
 pub mod types;
 mod unicode_printable;
 pub mod values;
+pub mod vcall;
 pub mod x86;
 mod xref;
 
