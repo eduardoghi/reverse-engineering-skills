@@ -26,7 +26,7 @@ use std::process::ExitCode;
 
 use lexopt::prelude::*;
 
-use crate::common::{complain, escape, escape_os, output_failed, usage_error};
+use crate::common::{complain, escape, escape_os, message_lost, output_failed, usage_error};
 use crate::error::{Error, Result};
 use crate::extract::Extracted;
 use crate::output::Output;
@@ -216,6 +216,8 @@ fn main() -> ExitCode {
     let (code, message) = match run(&request, &mut out) {
         Ok(code) => {
             return match out.flush() {
+                // The message can be the only sign that something is missing.
+                Ok(()) if message_lost() => ExitCode::from(FAILURE),
                 Ok(()) => ExitCode::from(code),
                 Err(error) => output_failed(TOOL, &error, FAILURE),
             };
