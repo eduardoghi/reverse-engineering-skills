@@ -305,8 +305,8 @@ pub enum Gap {
     /// the address too.
     UnsettledCompetitor { competitor: Va, cause: Unsettled },
     /// The window left out another start of the section within the span,
-    /// whose flow could reach the address. `farthest` is the farthest
-    /// examined candidate, where the window ends.
+    /// whose flow could reach the address. `farthest` is where the window
+    /// ends, every start from it up to the address being examined.
     Window { farthest: Va },
     /// The flow of a competing candidate is settled and does not hold the
     /// address, but it is not exhaustive (a trap, a frame transition of a
@@ -957,6 +957,8 @@ pub(crate) struct Evidence<'c> {
     pub refused: Option<Exhaustion>,
     /// The window left another start of the section out within the span.
     pub cut: bool,
+    /// Where the window ends, when not at the farthest candidate.
+    pub limit: Option<Va>,
     /// The image has a relocation directory, so every entry of a recognized
     /// address table carries a relocation.
     pub relocated: bool,
@@ -1147,9 +1149,9 @@ impl Evidence<'_> {
 
     fn window(&self, winner: Va) -> Option<Gap> {
         let farthest = self
-            .candidates
-            .last()
-            .map_or(winner, |candidate| candidate.start.va);
+            .limit
+            .or_else(|| self.candidates.last().map(|candidate| candidate.start.va))
+            .unwrap_or(winner);
         self.cut.then_some(Gap::Window { farthest })
     }
 

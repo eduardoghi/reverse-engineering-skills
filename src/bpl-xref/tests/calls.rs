@@ -1184,3 +1184,57 @@ fn a_reference_in_a_function_found_by_its_caller_names_it() {
         "{out}"
     );
 }
+
+/// A call inside a function that only its caller tells about gets its owner
+/// from the second examination, as an operand does.
+#[test]
+fn a_call_in_a_function_found_by_its_caller_names_it() {
+    const NEXT: u32 = 0x11a0;
+    let mut pe = callee();
+    // Constants that end as no function does, then a function that calls
+    // `CALLEE`, and its caller.
+    pe.code(NEXT - 4, b"\x03ABC");
+    caller(&mut pe, NEXT, &[0x5d, 0xc3]);
+    pe.code(
+        0x1200,
+        &rel32(&[0xe8], va(0x1200).0 as u32, va(NEXT).0 as u32),
+    );
+    pe.code(0x1205, &[0xc3]);
+    assert_eq!(
+        output(&pe.build(), &[hex(va(CALLEE))]),
+        format!(
+            "{NO_RELOCATIONS}0x{:08x}\n    call 0x{:08x}\n        function 0x{:08x}\n        only a \
+             call or a jump says a function starts there\n",
+            va(CALLEE).0,
+            va(NEXT + 3).0,
+            va(NEXT).0,
+        )
+    );
+}
+
+/// A jump from another executable section names a start at a prologue that
+/// follows constants.
+#[test]
+fn a_jump_from_another_section_names_a_start_after_constants() {
+    const NEXT: u32 = 0x1200;
+    let mut pe = callee();
+    pe.code(NEXT - 4, b"\x03ABC");
+    caller(&mut pe, NEXT, &[0x5d, 0xc3]);
+    pe.data[0x10..0x15].copy_from_slice(&rel32(
+        &[0xe9],
+        va(DATA_RVA + 0x10).0 as u32,
+        va(NEXT).0 as u32,
+    ));
+    let mut data = pe.build();
+    // The second section header, executable like the first.
+    put32(&mut data, OPTIONAL + 96 + 16 * 8 + 40 + 36, 0x6000_0020);
+    let out = output(&data, &[hex(va(CALLEE))]);
+    assert!(
+        out.contains(&format!(
+            "    call 0x{:08x}\n        function 0x{:08x}\n        only a call or a jump says",
+            va(NEXT + 3).0,
+            va(NEXT).0
+        )),
+        "{out}"
+    );
+}

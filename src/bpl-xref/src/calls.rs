@@ -389,8 +389,8 @@ pub fn run_calls<W: Write>(
                         |claim| claim,
                         None,
                         |budget, positions, claim| {
-                            printer.pay(budget, &mut used, positions, |printer, out, budget, at| {
-                                printer.branch(out, budget, at, &claim)
+                            pay(budget, &mut used, positions, |budget, at| {
+                                printer.branch(&mut io::sink(), budget, at, &claim)
                             })
                         },
                     )
@@ -401,14 +401,9 @@ pub fn run_calls<W: Write>(
                             |claim| claim,
                             None,
                             |budget, positions, claim| {
-                                printer.pay(
-                                    budget,
-                                    &mut used,
-                                    positions,
-                                    |printer, out, budget, at| {
-                                        printer.pointer(out, budget, pointers[at].0, &claim)
-                                    },
-                                )
+                                pay(budget, &mut used, positions, |budget, at| {
+                                    printer.pointer(&mut io::sink(), budget, pointers[at].0, &claim)
+                                })
                             },
                         )
                     })
@@ -685,32 +680,30 @@ impl Printer<'_, '_> {
         }
         Ok(())
     }
+}
 
-    /// Pays what `write` charges for the claim of an address at its
-    /// `positions`, and adds it to `used`. The quota when there is no room for
-    /// it.
-    fn pay<K>(
-        &mut self,
-        budget: &mut Budget,
-        used: &mut Counters,
-        positions: &[(K, u32)],
-        mut write: impl FnMut(&mut Self, &mut io::Sink, &mut Budget, usize) -> Result<bool, CallsError>,
-    ) -> Result<(), Exhaustion> {
-        let mut trial = budget.trial();
-        let cause = |error: &Error| {
-            parent_exhaustion(error).unwrap_or(Exhaustion::Cfg(CfgResource::ParentWork))
-        };
-        for &(_, at) in positions {
-            match write(self, &mut io::sink(), &mut trial, at as usize) {
-                Ok(_) => {}
-                Err(CallsError::Error(error)) => return Err(cause(&error)),
-                Err(_) => return Err(cause(&Error::Limit("work"))),
-            }
+/// Pays what `write` charges for the claim of an address at its `positions`,
+/// and adds it to `used`. The quota when there is no room for it.
+fn pay<K>(
+    budget: &mut Budget,
+    used: &mut Counters,
+    positions: &[(K, u32)],
+    mut write: impl FnMut(&mut Budget, usize) -> Result<bool, CallsError>,
+) -> Result<(), Exhaustion> {
+    let mut trial = budget.trial();
+    let cause = |error: &Error| {
+        parent_exhaustion(error).unwrap_or(Exhaustion::Cfg(CfgResource::ParentWork))
+    };
+    for &(_, at) in positions {
+        match write(&mut trial, at as usize) {
+            Ok(_) => {}
+            Err(CallsError::Error(error)) => return Err(cause(&error)),
+            Err(_) => return Err(cause(&Error::Limit("work"))),
         }
-        budget.charge_trial(&trial).map_err(|error| cause(&error))?;
-        used.add(trial.used());
-        Ok(())
     }
+    budget.charge_trial(&trial).map_err(|error| cause(&error))?;
+    used.add(trial.used());
+    Ok(())
 }
 
 #[cfg(test)]
@@ -735,5 +728,26 @@ mod tests {
             assert_eq!(line.starts_with("    more references may exist"), listed);
         }
         assert!(!stopped_line(true, Exhaustion::BatchFlows).contains("budget"));
+    }
+
+    #[test]
+    fn a_new_line_is_charged_to_the_quota_that_it_is_paid_from() {
+        let mut budget = Budget::new(crate::Limits {
+            work: 100,
+            ..crate::Limits::default()
+        });
+        let mut used = Counters::default();
+        let positions = [((), 1), ((), 2)];
+        let mut line = |budget: &mut Budget, at: usize| -> Result<bool, CallsError> {
+            budget.work(20 + at as u64)?;
+            Ok(true)
+        };
+        assert!(pay(&mut budget, &mut used, &positions, &mut line).is_ok());
+        assert_eq!((budget.used().work, used.work), (43, 43));
+        assert!(pay(&mut budget, &mut used, &positions, &mut line).is_ok());
+        assert_eq!((budget.used().work, used.work), (86, 86));
+        // Without room for the whole of it, nothing is charged.
+        assert!(pay(&mut budget, &mut used, &positions, &mut line).is_err());
+        assert_eq!((budget.used().work, used.work), (86, 86));
     }
 }

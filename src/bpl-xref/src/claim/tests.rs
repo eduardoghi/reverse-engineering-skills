@@ -103,6 +103,7 @@ fn evidence(va: u64, candidates: &[Candidate], cut: bool) -> Evidence<'_> {
         cut,
         relocated: true,
         candidates,
+        limit: None,
     }
 }
 
@@ -790,6 +791,7 @@ fn places_refusals_and_empty_windows_keep_their_states() {
             cut: false,
             relocated: true,
             candidates: &[],
+            limit: None,
         },
         None,
     );
@@ -804,6 +806,7 @@ fn places_refusals_and_empty_windows_keep_their_states() {
             cut: false,
             relocated: true,
             candidates: &[],
+            limit: None,
         },
         None,
     );

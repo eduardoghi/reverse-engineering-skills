@@ -1730,3 +1730,99 @@ fn a_site_that_only_a_weak_flow_engulfs_keeps_its_first_answer() {
         "{claim:?}"
     );
 }
+
+/// The second examination takes the nearest starts that the first one left
+/// out, so its farthest one ends the window of both, and not a farther start
+/// of the first one.
+#[test]
+fn the_window_of_both_examinations_ends_where_the_second_one_does() {
+    let mut pe = Pe::new();
+    fill_window(&mut pe);
+    pe.code(0x1800, &[0x8b, 0xc0]);
+    for number in 0..5 {
+        let start = 0x1200 + 32 * number;
+        // Constants, then push ebp; mov ebp, esp; mov edx, [eax];
+        // call [edx+0x10]; pop ebp; ret
+        pe.code(start - 4, &[0x11, 0x22, 0x33, 0x44]).code(
+            start,
+            &[0x55, 0x8b, 0xec, 0x8b, 0x10, 0xff, 0x52, 0x10, 0x5d, 0xc3],
+        );
+        branch(&mut pe, 0xe8, 0x1802 + 5 * number, start);
+    }
+    pe.code(0x1802 + 5 * 5, &[0xc3]);
+    pe.export("D", 0x1800);
+    let claim = claim_at(&pe.build(), 0x1285);
+    assert!(
+        matches!(
+            claim.owner,
+            OwnerClaim::Reached {
+                start,
+                gap: Gap::Window { farthest },
+                ..
+            } if start == va(0x1280) && farthest == va(0x1220)
+        ),
+        "{claim:?}"
+    );
+}
+
+/// The candidates of both examinations are read nearest first, so the gap
+/// names the nearest competitor whose flow is not settled.
+#[test]
+fn the_nearest_competitor_of_both_examinations_is_named() {
+    let mut pe = Pe::new();
+    // push ebp; mov ebp, esp; jmp eax
+    let open = [0x55, 0x8b, 0xec, 0xff, 0xe0];
+    pe.code(0x1100, &open);
+    pe.export("P", 0x1100);
+    // push ebp; mov ebp, esp; jmp 0x1240
+    pe.code(0x11fc, &[0x11, 0x22, 0x33, 0x44])
+        .code(0x1200, &[0x55, 0x8b, 0xec, 0xeb, 0x3b]);
+    pe.code(0x1220, &[0x11, 0x22, 0x33, 0x44])
+        .code(0x1224, &open);
+    // mov edx, [eax]; call [edx+0x10]; pop ebp; ret
+    pe.code(0x1240, &[0x8b, 0x10, 0xff, 0x52, 0x10, 0x5d, 0xc3]);
+    pe.code(0x1800, &[0x8b, 0xc0]);
+    branch(&mut pe, 0xe8, 0x1802, 0x1200);
+    branch(&mut pe, 0xe8, 0x1807, 0x1224);
+    pe.code(0x180c, &[0xc3]);
+    pe.export("D", 0x1800);
+    let claim = claim_at(&pe.build(), 0x1242);
+    assert!(
+        matches!(
+            claim.owner,
+            OwnerClaim::Reached {
+                start,
+                gap: Gap::UnsettledCompetitor { competitor, .. },
+                ..
+            } if start == va(0x1200) && competitor == va(0x1224)
+        ),
+        "{claim:?}"
+    );
+}
+
+/// Only a start that needs its caller is never passed over when it holds the
+/// address. A start of metadata that holds it by a weak flow, left out of the
+/// window, does not keep the called start from owning it.
+#[test]
+fn a_weak_flow_of_a_start_of_metadata_lets_a_called_start_own_the_address() {
+    let mut pe = Pe::new();
+    // push ebp; mov ebp, esp; test eax, eax; jz +2; jmp eax; jmp 0x1207
+    pe.code(
+        0x1000,
+        &[0x55, 0x8b, 0xec, 0x85, 0xc0, 0x74, 0x02, 0xff, 0xe0],
+    );
+    branch(&mut pe, 0xe9, 0x1009, 0x1207);
+    pe.export("W", 0x1000);
+    fill_window(&mut pe);
+    // push ebp; mov ebp, esp; mov edx, [eax]; call [edx+0x10]; pop ebp; ret
+    pe.code(0x1200, &[0x11, 0x22, 0x33, 0x44]).code(
+        0x1204,
+        &[0x55, 0x8b, 0xec, 0x8b, 0x10, 0xff, 0x52, 0x10, 0x5d, 0xc3],
+    );
+    pe.code(0x1800, &[0x8b, 0xc0]);
+    branch(&mut pe, 0xe8, 0x1802, 0x1204);
+    pe.code(0x1807, &[0xc3]);
+    pe.export("D", 0x1800);
+    let claim = claim_at(&pe.build(), 0x1209);
+    assert!(reached_from(&claim, 0x1204), "{claim:?}");
+}

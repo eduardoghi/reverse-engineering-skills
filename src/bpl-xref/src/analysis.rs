@@ -2164,6 +2164,35 @@ mod tests {
         (pe.build(), bounded, hidden)
     }
 
+    #[test]
+    fn a_new_map_of_the_second_examination_is_charged_to_the_parent() {
+        // More than all the rest of the command takes.
+        const TEXT: u64 = 1_000_000;
+        let (data, bounded, hidden) = switches();
+        let sites: Vec<Va> = bounded
+            .iter()
+            .chain(&hidden)
+            .map(|&at| Va(u64::from(0x40_0000 + at + 18)))
+            .collect();
+        let mut budget = Budget::default();
+        let view = PeView::parse(&data, &mut budget).unwrap();
+        let mut analysis = Analysis::with_session_limits(&view, &mut budget, CfgLimits::default());
+        let mut texts = 0;
+        let (_, paid) = crate::case::answers(&mut analysis, &sites, &mut |_, _, _, budget| {
+            texts += 1;
+            budget
+                .work(TEXT)
+                .map_err(|_| Exhaustion::Cfg(CfgResource::ParentWork))
+        })
+        .unwrap();
+        drop(analysis);
+        // Each first answer, and each new one that the second examination
+        // gives.
+        assert_eq!(texts, sites.len() + hidden.len());
+        assert_eq!(paid.unwrap().work, texts as u64 * TEXT);
+        assert!(budget.used().work >= texts as u64 * TEXT);
+    }
+
     /// The output of a command under a parent quota, whether it failed, how
     /// many sites it says it could not analyze whole, and the work and memory
     /// that it used.

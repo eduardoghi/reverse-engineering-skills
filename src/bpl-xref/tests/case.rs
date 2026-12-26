@@ -1974,6 +1974,100 @@ fn a_map_from_a_start_that_only_a_call_gives_says_so() {
     );
 }
 
+/// The line that says a start needs its caller, for the start at `rva`.
+fn only_called(rva: u32) -> String {
+    format!(
+        "    evidence: only a call or a jump says that a function starts at 0x{:08x}\n",
+        va(rva).0
+    )
+}
+
+/// A switch in a function that only its caller tells about, at `0x1100`, with
+/// its jump at `0x110f`.
+fn called_dispatch() -> (Pe, u32) {
+    let (mut pe, site) = exported(&[0x83, 0xc0, 0xde]);
+    pe.exports.clear();
+    // Constants that end as no function does, and a call to 0x1100.
+    pe.code(0x10f5, b"\x0aABCDEFGHIJ");
+    pe.code(0x1180, &[0xe8, 0x7b, 0xff, 0xff, 0xff, 0xc3]);
+    (pe, site)
+}
+
+#[test]
+fn a_map_from_a_partial_flow_of_a_called_start_says_both() {
+    let (mut pe, site) = called_dispatch();
+    // `jmp eax` in place of the default return.
+    pe.code(0x1170, &[0xff, 0xe0]);
+    let text = printed(&pe.build(), &[site], None);
+    let mut lines = text.split_inclusive('\n').skip(1);
+    let partial = lines.next().unwrap();
+    assert!(
+        partial.starts_with("    evidence: flow is partial (")
+            && partial.ends_with("from the flow of 0x00401100\n"),
+        "{text}"
+    );
+    assert_eq!(lines.next(), Some(&*only_called(0x1100)), "{text}");
+}
+
+/// A start that does not hold the site and may still reach it keeps the owner
+/// from being exclusive. Only the starts that need their caller are said to.
+#[test]
+fn a_map_from_a_called_start_that_is_not_exclusive_says_so_of_each_called_start() {
+    for called in [false, true] {
+        let (mut pe, site) = called_dispatch();
+        // push ebp; mov ebp, esp; jmp eax
+        pe.code(0x10c0, &[0x55, 0x8b, 0xec, 0xff, 0xe0]);
+        if called {
+            pe.code(0x10bc, b"\x03ABC");
+            let rel = 0x10c0u32.wrapping_sub(0x118b);
+            pe.code(0x1186, &[0xe8])
+                .code(0x1187, &rel.to_le_bytes())
+                .code(0x118b, &[0xc3]);
+            pe.code(0x1185, &[0x90]);
+        } else {
+            pe.export("Other", 0x10c0);
+        }
+        let text = printed(&pe.build(), &[site], None);
+        let mut expected = format!(
+            "    evidence: reached from 0x00401100, not proven exclusive (the flow of \
+             0x004010c0 is not settled)\n{}",
+            only_called(0x1100)
+        );
+        if called {
+            expected.push_str(&only_called(0x10c0));
+        }
+        expected.push_str("    selector after ");
+        let rest = text.split_once('\n').unwrap().1;
+        assert!(rest.starts_with(&expected), "{called}: {text}");
+    }
+}
+
+/// The refusal of a partial flow names the flow, and says of its start what a
+/// map says.
+#[test]
+fn a_refusal_from_a_partial_flow_of_a_called_start_says_so() {
+    let mut pe = Pe::new();
+    pe.export("F", 0x1000);
+    // call 0x1040; ret
+    pe.code(0x1000, &[0xe8, 0x3b, 0x00, 0x00, 0x00, 0xc3]);
+    pe.code(0x103c, &[0x11, 0x22, 0x33, 0x44]);
+    // push ebp; mov ebp, esp; mov edx, [eax]; call [edx+0x10]; jmp
+    pe.code(0x1040, &[0x55, 0x8b, 0xec, 0x8b, 0x10, 0xff, 0x52, 0x10]);
+    table_jump(&mut pe, 0x1048, 0x85, 0x1060);
+    let targets = [0x1080, 0x1084, 0x1088, 0x108c];
+    table(&mut pe, 0x1060, &targets);
+    returns(&mut pe, &targets);
+    let text = printed(&pe.build(), &[0x1048], None);
+    let lines: Vec<&str> = text.split_inclusive('\n').collect();
+    assert!(
+        lines.len() == 3
+            && lines[1].starts_with("    evidence: flow is partial (")
+            && lines[1].ends_with("from the flow of 0x00401040\n")
+            && lines[2] == only_called(0x1040),
+        "{text}"
+    );
+}
+
 /// A jump planted elsewhere names constants that read as a prologue and the
 /// opcodes of `mov dword [disp32], imm32`, whose flow holds the switch inside
 /// that instruction. The site answers as without the jump.

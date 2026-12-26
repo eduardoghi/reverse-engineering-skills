@@ -509,6 +509,7 @@ impl Planned {
             place: self.place,
             refused: self.refused,
             cut: self.cut,
+            limit: None,
             seen: self.seen(),
         }
     }
@@ -525,6 +526,9 @@ struct Examined<'p> {
     place: Place,
     refused: Option<Exhaustion>,
     cut: bool,
+    /// The farthest candidate of the examination that left starts out, when
+    /// it is not the farthest of `seen`.
+    limit: Option<Va>,
     seen: &'p [Seen],
 }
 
@@ -549,7 +553,10 @@ fn joined<'p>(
         count += 1;
     }
     Examined {
+        // The second examination takes the nearest starts that the first one
+        // left out, so every start from its farthest one was examined.
         cut: second.cut,
+        limit: second.seen().last().map(|seen| seen.start.va),
         seen: &room[..count],
         ..first.examined()
     }
@@ -2167,6 +2174,7 @@ fn with_evidence<T>(
         place: examined.place,
         refused: examined.refused,
         cut: examined.cut,
+        limit: examined.limit,
         relocated,
         candidates: &[],
     };

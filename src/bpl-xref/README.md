@@ -2412,8 +2412,10 @@ answers depend on the set of addresses and the budget, not on their order.
   or `evidence: unanchored` when no flow reaches the jump any more. A selector
   changed after its bound (`FillChar` and `Move` in the RTL) is refused, where
   the Python reference prints a map that the jump does not follow.
-- A map from the flow of a start that only a call or a jump gives carries the
-  line `evidence: only a call or a jump says that a function starts at 0x...`.
+- Every answer that cites the flow of a start that only a call or a jump gives,
+  a map, a refusal for partial flow or a competitor that keeps an owner from
+  being exclusive, carries the line
+  `evidence: only a call or a jump says that a function starts at 0x...`.
   The sites that no function owns are answered again after all of them are
   read, paid and checked. A new answer takes the place of the first one only
   when its text is paid and its reading is checked (below), and a map read

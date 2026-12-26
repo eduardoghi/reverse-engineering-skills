@@ -596,7 +596,7 @@ pub fn case_maps(
 /// each new answer. Without room for the first text, there is no second
 /// examination and the check leaves every reading unchecked. Gives what was
 /// paid, `None` when nothing was.
-fn answers<'a, 'b>(
+pub(crate) fn answers<'a, 'b>(
     analysis: &mut Analysis<'a, 'b>,
     sites: &[Va],
     text: &mut Text<'_, 'a, 'b>,
@@ -1930,6 +1930,7 @@ fn write_outcome<W: Write>(
                     weakness_text(*weakness),
                     site(*start)
                 )?;
+                write_called_starts(out, analysis, [*start])?;
             }
         }
         CaseOutcome::Inside { start, at, data } => {
@@ -1944,6 +1945,7 @@ fn write_outcome<W: Write>(
                 site(*at),
                 site(*start)
             )?;
+            write_called_starts(out, analysis, [*start])?;
         }
         CaseOutcome::SitesDisagree { first, second } => {
             writeln!(
@@ -1959,6 +1961,7 @@ fn write_outcome<W: Write>(
                 "{argument}: the flow of {} starts no instruction here",
                 site(*start)
             )?;
+            write_called_starts(out, analysis, [*start])?;
         }
         CaseOutcome::OwnersDisagree { first, second } => {
             writeln!(
@@ -1967,6 +1970,7 @@ fn write_outcome<W: Write>(
                 site(*first),
                 site(*second)
             )?;
+            write_called_starts(out, analysis, [*first, *second])?;
         }
         CaseOutcome::NotRecovered { nearest } => match nearest {
             Some(nearest) => writeln!(
@@ -1991,6 +1995,42 @@ fn write_outcome<W: Write>(
         },
     }
     Ok(())
+}
+
+/// Says of each of the cited `starts` that needs its caller that only a call
+/// or a jump gives it.
+fn write_called_starts<W: Write>(
+    out: &mut W,
+    analysis: &mut Analysis<'_, '_>,
+    starts: impl IntoIterator<Item = Va>,
+) -> Result<(), CaseError> {
+    for start in starts {
+        if analysis
+            .code_index()?
+            .start(start)
+            .is_some_and(|start| start.needs_its_caller())
+        {
+            writeln!(
+                out,
+                "    evidence: only a call or a jump says that a function starts at 0x{:08x}",
+                start.0
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// The start of the competitor whose flow `gap` speaks of.
+fn competitor(gap: Gap) -> Option<Va> {
+    match gap {
+        Gap::StrongerCovers { other } | Gap::WeakCover { other } | Gap::Unexplored { other } => {
+            Some(other)
+        }
+        Gap::NotExhaustive { competitor }
+        | Gap::UnsettledCompetitor { competitor, .. }
+        | Gap::CompetitorNotAnalyzed { competitor, .. } => Some(competitor),
+        Gap::Window { .. } | Gap::TableEnd { .. } => None,
+    }
 }
 
 /// The qualifier of a reading that rests on bytes whose start the image does not state.
@@ -2053,20 +2093,14 @@ fn write_map<W: Write>(
             }
         }
     }
-    if let CaseEvidence::Flow { start }
-    | CaseEvidence::PartialFlow { start, .. }
-    | CaseEvidence::NotExclusive { start, .. } = map.evidence
-        && analysis
-            .code_index()?
-            .start(start)
-            .is_some_and(|start| start.needs_its_caller())
-    {
-        writeln!(
-            out,
-            "    evidence: only a call or a jump says that a function starts at 0x{:08x}",
-            start.0
-        )?;
-    }
+    let cited = match map.evidence {
+        CaseEvidence::Flow { start } | CaseEvidence::PartialFlow { start, .. } => {
+            [Some(start), None]
+        }
+        CaseEvidence::NotExclusive { start, gap } => [Some(start), competitor(gap)],
+        CaseEvidence::Unanchored { .. } => [None, None],
+    };
+    write_called_starts(out, analysis, cited.into_iter().flatten())?;
     if let (
         Some(unfollowed),
         CaseEvidence::Flow { start } | CaseEvidence::NotExclusive { start, .. },
