@@ -42,6 +42,10 @@ impl ClassId {
     }
 }
 
+/// The only class without a parent. The language gives any other one that
+/// declares none this parent.
+const ROOT: &[u8] = b"TObject";
+
 /// The class that a class cell names. A VMT has a cell for its parent, a
 /// published field one for its class, and code one for each class it uses.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -50,7 +54,8 @@ pub enum ClassLink<'a> {
     /// An import that the images do not resolve.
     External(External<'a>),
     /// The cell cannot be read or names no class of the images, or it closes
-    /// a cycle of parents, with what the way there supposes.
+    /// a cycle of parents, with what the way there supposes. A class with
+    /// no cell for its parent has this one too, unless it is `TObject`.
     Invalid(ProgramSet),
 }
 
@@ -59,8 +64,8 @@ pub enum ClassLink<'a> {
 pub enum OpenCause {
     /// Another module can import a class of the list and descend from it.
     Exported,
-    /// A class of the images has a parent cell that names no class, so it may
-    /// descend from any.
+    /// A class of the images has a parent cell that names no class, or none
+    /// and is not `TObject`, so it may descend from any.
     InvalidLine,
     /// An image may have classes that were not found, since its relocations
     /// are damaged, its file is cut or something in it has the shape of a
@@ -228,7 +233,7 @@ impl<'s, 'a> ClassWorld<'s, 'a> {
         for (image, tables) in set.images().iter().enumerate() {
             for class in tables.classes().classes() {
                 let id = ClassId(world.nodes.len() as u32);
-                let (link, program) = world.read_parent(image, id, class.vmt, budget)?;
+                let (link, program) = world.read_parent(image, id, class, budget)?;
                 let node = Node {
                     link,
                     program,
@@ -298,7 +303,7 @@ impl<'s, 'a> ClassWorld<'s, 'a> {
         })
     }
 
-    /// The parent of `class`, `None` for a class that declares none.
+    /// The parent of `class`, `None` for `TObject`.
     pub fn parent(&self, class: ClassId) -> Option<ClassLink<'a>> {
         let node = &self.nodes[class.index()];
         Some(match node.link {
@@ -472,15 +477,23 @@ impl<'s, 'a> ClassWorld<'s, 'a> {
         &mut self,
         image: usize,
         class: ClassId,
-        vmt: Va,
+        entry: &ClassEntry,
         budget: &mut Budget,
     ) -> Result<(Link, ProgramSet)> {
         let offset = self.set.images()[image].classes().parent_offset();
-        let Some(va) = vmt.0.checked_add_signed(i64::from(offset)).map(Va) else {
+        let field = entry.vmt.0.checked_add_signed(i64::from(offset));
+        let Some(va) = field.map(Va) else {
             return Ok((Link::Invalid, ProgramSet::EMPTY));
         };
         let link = match self.follow_parent(ImageVa { image, va }, budget)? {
-            None => Link::Root,
+            None => {
+                budget.work(ROOT.len() as u64)?;
+                if entry.name == ROOT {
+                    Link::Root
+                } else {
+                    Link::Invalid
+                }
+            }
             Some(ClassLink::Known(parent)) => {
                 return Ok((Link::Known(parent.fact), parent.program));
             }

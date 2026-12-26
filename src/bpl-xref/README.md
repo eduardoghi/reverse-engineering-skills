@@ -464,7 +464,8 @@ open when:
 
 - `exported`, the class or one known to descend from it is imported or exported, by any address of
   its structure or by a cell with the address of its VMT, or the export table is damaged
-- `invalid-line`, a class of the images has a parent cell that names no class
+- `invalid-line`, a class of the images has a parent cell that names no class, or has no parent and
+  is not `TObject`, the only class of the language without one
 - `unseen-classes`, the relocations of an image are damaged, its file ends before the bytes that a
   section declares, or something in it has the shape of a class that `ClassIndex` does not have and
   a known class as its parent

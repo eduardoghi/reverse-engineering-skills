@@ -143,11 +143,39 @@ fn three_packages() -> ([Vec<u8>; 3], [Vmt; 5]) {
     let mut app = Package::new("app.bpl");
     let slot = app.import("lib.bpl", "@Lib@TThing@");
     let mine = class(&mut app, "TMine", slot);
-    let alone = class(&mut app, "TAlone", 0);
+    let alone = class(&mut app, "TObject", 0);
     (
         [core.build(), lib.build(), app.build()],
         [object, thing, hidden, mine, alone],
     )
+}
+
+/// Only `TObject` has no parent, so a zero in the field of any other class
+/// hides what it descends from.
+#[test]
+fn a_class_without_a_parent_that_is_not_tobject_opens_every_list() {
+    for (name, root) in [("TObject", true), ("TObjects", false), ("tobject", false)] {
+        let mut app = Package::new("");
+        let object = class(&mut app, "TObject", 0);
+        let leaf = class(&mut app, "TLeaf", object.cell);
+        let other = class(&mut app, name, 0);
+        let files = [app.build()];
+        let views = views(&files);
+        let set = set(&views);
+        let world = world(&set);
+        let [object, leaf, other] = [object, leaf, other].map(|class| find(&world, 0, class));
+        let (link, bound, descends) = if root {
+            (None, OpenSet::CLOSED, Some(proven(false)))
+        } else {
+            let link = Some(ClassLink::Invalid(ProgramSet::EMPTY));
+            (link, INVALID, None)
+        };
+        assert_eq!(world.parent(other), link, "{name}");
+        assert_eq!(world.descends(other, object), descends, "{name}");
+        for class in [object, leaf] {
+            assert_eq!(open(&world, class), bound, "{name}");
+        }
+    }
 }
 
 /// An answer supposes the images given when the way from one class to the
@@ -204,7 +232,7 @@ fn an_answer_supposes_only_the_imports_on_its_way() {
 #[test]
 fn the_list_of_each_class_says_the_imports_below_it() {
     let mut lib = Package::new("lib.bpl");
-    let base = class(&mut lib, "TBase", 0);
+    let base = class(&mut lib, "TObject", 0);
     let middle = class(&mut lib, "TMiddle", base.cell);
     let side = class(&mut lib, "TSide", base.cell);
     lib.export("@Lib@TMiddle@", middle.vmt);
@@ -253,7 +281,7 @@ fn a_line_that_leaves_the_images_denies_nothing() {
 #[test]
 fn a_line_without_a_valid_end_opens_every_list() {
     let mut app = Package::new("");
-    let alone = class(&mut app, "TAlone", 0);
+    let alone = class(&mut app, "TObject", 0);
     let ring: Vec<_> = (0..3)
         .map(|n| class(&mut app, &format!("TRing{n}"), 0))
         .collect();
@@ -263,7 +291,7 @@ fn a_line_without_a_valid_end_opens_every_list() {
     let hangs = class(&mut app, "THangs", ring[1].cell);
     let last = class(&mut app, "TLast", hangs.cell);
     let mut broken = Package::new("");
-    let whole = class(&mut broken, "TAlone", 0);
+    let whole = class(&mut broken, "TObject", 0);
     class(&mut broken, "TBroken", BASE + 0x7fff_0000);
     let files = [app.build(), broken.build()];
     let views = views(&files);
@@ -291,7 +319,7 @@ fn a_line_without_a_valid_end_opens_every_list() {
 fn a_list_is_closed_only_when_no_module_can_add_to_it() {
     let opened = |edit: &dyn Fn(&mut Package, Vmt)| {
         let mut app = Package::new("app.bpl");
-        let base = class(&mut app, "TBase", 0);
+        let base = class(&mut app, "TObject", 0);
         let leaf = class(&mut app, "TLeaf", base.cell);
         edit(&mut app, leaf);
         let files = [app.build()];
@@ -346,7 +374,7 @@ fn a_list_is_closed_only_when_no_module_can_add_to_it() {
 fn an_exported_cell_opens_no_list_of_another_image() {
     let files = [("a.bpl", true), ("b.bpl", false)].map(|(name, exports)| {
         let mut package = Package::new(name);
-        let classes = ["TFirst", "TSecond"].map(|name| class(&mut package, name, 0));
+        let classes = [(); 2].map(|()| class(&mut package, "TObject", 0));
         if exports {
             package.align();
             let cell = package.pointer(classes[1].vmt);
@@ -372,7 +400,7 @@ fn an_exported_cell_opens_no_list_of_another_image() {
 #[test]
 fn an_export_table_with_one_lost_export_opens_every_list() {
     let mut app = Package::new("app.bpl");
-    let base = class(&mut app, "TBase", 0);
+    let base = class(&mut app, "TObject", 0);
     class(&mut app, "TLeaf", base.cell);
     let code = app.method();
     app.export("Good", code);
@@ -392,8 +420,8 @@ fn an_export_table_with_one_lost_export_opens_every_list() {
 #[test]
 fn a_list_says_every_reason_to_be_open() {
     let mut app = Package::new("app.bpl");
-    let base = class(&mut app, "TBase", 0);
-    let own = class(&mut app, "TOwn", 0);
+    let base = class(&mut app, "TObject", 0);
+    let own = class(&mut app, "TObject", 0);
     class(&mut app, "TBroken", BASE + 0x7fff_0000);
     app.export("@App@TBase@", base.vmt);
     app.damaged_relocations = true;
@@ -438,7 +466,7 @@ fn a_class_whose_name_is_refused_opens_the_lists() {
     let cut = cut_name();
     for name in [accented, b"TA\xe7\xe3o", &cut, b"T Space", b"\x01", b""] {
         let mut app = Package::new("");
-        let base = class(&mut app, "TBase", 0);
+        let base = class(&mut app, "TObject", 0);
         let put = |app: &mut Package, parent| {
             app.class(Class {
                 name,
@@ -448,7 +476,7 @@ fn a_class_whose_name_is_refused_opens_the_lists() {
         };
         // One without a parent is below no class.
         put(&mut app, 0);
-        let only = vec![b"TBase".to_vec()];
+        let only = vec![b"TObject".to_vec()];
         assert_eq!(list_of(&app, base), (OpenSet::CLOSED, only.clone()));
         // One of another module is below none of these, which are not exported.
         let outside = app.import("none.bpl", "@None@TThing@");
@@ -469,7 +497,7 @@ fn a_class_whose_name_is_refused_opens_the_lists() {
 #[test]
 fn a_class_below_one_that_was_not_found_opens_the_lists() {
     let mut app = Package::new("");
-    let base = class(&mut app, "TBase", 0);
+    let base = class(&mut app, "TObject", 0);
     let accented = app.class(Class {
         name: "T\u{c9}".as_bytes(),
         parent: 0,
@@ -484,8 +512,8 @@ fn a_class_below_one_that_was_not_found_opens_the_lists() {
 #[test]
 fn a_class_of_the_other_layout_opens_the_lists() {
     let mut app = Package::new("");
-    let base = class(&mut app, "TBase", 0);
-    class(&mut app, "TSide", 0);
+    let base = class(&mut app, "TObject", 0);
+    class(&mut app, "TObject", 0);
     app.class(Class {
         name: b"TModern",
         parent: base.cell,
@@ -501,7 +529,7 @@ fn a_class_of_the_other_layout_opens_the_lists() {
 fn a_class_out_of_alignment_opens_the_lists_of_a_fixed_image() {
     for shift in 0..4 {
         let mut app = Package::new("");
-        let base = class(&mut app, "TBase", 0);
+        let base = class(&mut app, "TObject", 0);
         app.class(Class {
             name: b"TBelow",
             parent: base.cell,
@@ -526,7 +554,7 @@ fn a_class_out_of_alignment_opens_the_lists_of_a_fixed_image() {
 #[test]
 fn a_class_without_a_relocation_opens_the_lists() {
     let mut app = Package::new("");
-    let base = class(&mut app, "TBase", 0);
+    let base = class(&mut app, "TObject", 0);
     let below = class(&mut app, "TBelow", base.cell);
     assert_eq!(list_of(&app, base).0, OpenSet::CLOSED);
     app.leave_unrelocated(below.cell);
@@ -539,7 +567,7 @@ fn a_class_without_a_relocation_opens_the_lists() {
 fn a_file_without_bytes_that_a_section_declares_opens_the_lists() {
     for fixed in [false, true] {
         let mut app = Package::new("");
-        let base = class(&mut app, "TBase", 0);
+        let base = class(&mut app, "TObject", 0);
         app.fixed = fixed;
         app.more_sections = 1;
         let whole = app.build();
@@ -557,7 +585,7 @@ fn a_file_without_bytes_that_a_section_declares_opens_the_lists() {
 #[test]
 fn a_class_after_the_virtual_size_of_its_section_opens_the_lists() {
     let mut app = Package::new("");
-    let base = class(&mut app, "TBase", 0);
+    let base = class(&mut app, "TObject", 0);
     app.align();
     let end = app.here();
     class(&mut app, "TBelow", base.cell);
@@ -577,7 +605,7 @@ fn a_class_between_two_sections_opens_the_lists() {
     // The name takes eight bytes and the field for the parent is the 11th.
     for before in [1, 8 + 4, 8 + 4 * 9, 8 + 4 * 10] {
         let mut app = Package::new("");
-        let base = class(&mut app, "TBase", 0);
+        let base = class(&mut app, "TObject", 0);
         app.put(&vec![0; (BASE + 0x2000 - before - app.here()) as usize]);
         class(&mut app, "TBelow_", base.cell);
         app.more_sections = 1;
@@ -609,7 +637,7 @@ fn a_class_between_two_sections_opens_the_lists() {
 fn a_class_in_the_headers_opens_the_lists() {
     const CELL: u32 = 0x800;
     let mut app = Package::new("");
-    let base = class(&mut app, "TBase", 0);
+    let base = class(&mut app, "TObject", 0);
     for fixed in [false, true] {
         app.fixed = fixed;
         let mut data = app.build();
@@ -630,7 +658,7 @@ fn a_class_in_the_headers_opens_the_lists() {
 #[test]
 fn data_without_the_shape_of_a_class_opens_nothing() {
     let mut app = Package::new("");
-    let base = class(&mut app, "TBase", 0);
+    let base = class(&mut app, "TObject", 0);
     let odd = |app: &mut Package, name| {
         app.class(Class {
             name,
@@ -652,9 +680,9 @@ fn data_without_the_shape_of_a_class_opens_nothing() {
 #[test]
 fn a_class_not_found_opens_the_lists_of_the_other_images() {
     let mut lib = Package::new("lib.bpl");
-    let base = class(&mut lib, "TBase", 0);
+    let base = class(&mut lib, "TObject", 0);
     let mut app = Package::new("app.bpl");
-    let own = class(&mut app, "TOwn", 0);
+    let own = class(&mut app, "TObject", 0);
     app.class(Class {
         name: b"\xc9",
         parent: own.cell,
@@ -677,12 +705,12 @@ fn a_class_not_found_opens_the_lists_of_the_other_images() {
 #[test]
 fn a_class_with_an_imported_child_is_never_closed() {
     let mut lib = Package::new("lib.bpl");
-    let base = class(&mut lib, "TBase", 0);
+    let base = class(&mut lib, "TObject", 0);
     lib.align();
     let cell = lib.pointer(base.vmt);
     lib.export("Cell", cell);
     let mut app = Package::new("app.bpl");
-    let own = class(&mut app, "TOwn", 0);
+    let own = class(&mut app, "TObject", 0);
     app.import("lib.bpl", "Cell");
     app.import_again(own.cell + PARENT);
     let files = [lib.build(), app.build()];
