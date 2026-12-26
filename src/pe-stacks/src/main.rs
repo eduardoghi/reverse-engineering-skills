@@ -65,7 +65,7 @@ fn run(args: &Args) -> Result<ExitCode, String> {
         ));
     }
     let mut report = Report::new(&images, args);
-    report.unread = unread;
+    report.unread = unread.len();
     let name = escape_os(args.perf_data.as_os_str());
     read_recording(&args.perf_data, &mut report).map_err(|reason| format!("{name}: {reason}"))?;
     if !report.finished {
@@ -76,6 +76,29 @@ fn run(args: &Args) -> Result<ExitCode, String> {
     }
     let mut out = BufWriter::new(io::stdout().lock());
     let shown = report.write(&mut out).and_then(|()| out.flush());
+    let module = args.module.as_deref();
+    // No path can start at an image whose code wasn't read, whatever keeps it out.
+    let module_without_code = module.filter(|module| {
+        let name = escape_os(module);
+        !images
+            .iter()
+            .any(|image| image.name == name && image.code().next().is_some())
+    });
+    if shown.is_ok()
+        && let Some(module) = module_without_code
+    {
+        let why = if unread.iter().any(|path| maps::name_of(path) == module) {
+            "it couldn't be read"
+        } else {
+            "none of the images whose code was read has that name"
+        };
+        let module = escape_os(module);
+        complain(
+            TOOL,
+            &format!("no path starts at {module}, the image of --module, since {why}"),
+        );
+        return Ok(ExitCode::from(FAILED));
+    }
     // Who only looks at the code would take it for a report of the whole recording.
     if shown.is_ok() && !report.finished {
         return Ok(ExitCode::from(FAILED));
