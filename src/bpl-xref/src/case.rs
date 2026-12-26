@@ -104,7 +104,7 @@ use crate::code_index::{CodeIndex, sort_bound};
 use crate::dataflow::DegradeCause;
 use crate::locate::{Coverage, Exhaustion, Place};
 use crate::sites::parent_exhaustion;
-use crate::strings::{budgeted_sort, safe_bytes};
+use crate::strings::{budgeted_sort, counted_sort, counted_sort_bound, safe_bytes};
 use crate::x86::{
     DecodeError, Decoder, Instruction, Mnemonic, OperandKind, Register, format_instruction,
 };
@@ -2221,6 +2221,37 @@ fn unknown_text(cause: UnknownArithmetic) -> String {
     }
 }
 
+/// The positions of `slots`, each with that of the first slot of the same
+/// target, in ascending order. So the values of a target are together, and the
+/// targets are in the order of their first value. Charges [`grouping_work`]
+/// whatever the order of the slots, as a map is written once to count what its
+/// text costs and once more with no more than that.
+fn by_target(slots: &[Slot], budget: &mut Budget) -> Result<Vec<(u64, u32)>, Error> {
+    budget.work(grouping_work(slots.len())?)?;
+    let mut order = Vec::new();
+    budget.allocate(&mut order, slots.len())?;
+    order.extend((0u32..).zip(slots).map(|(at, slot)| (slot.target.0, at)));
+    counted_sort(&mut order);
+    let mut group = None;
+    for (key, at) in &mut order {
+        let first = match group {
+            Some((target, first)) if target == *key => first,
+            _ => u64::from(*at),
+        };
+        group = Some((*key, first));
+        *key = first;
+    }
+    counted_sort(&mut order);
+    Ok(order)
+}
+
+/// The work of [`by_target`] on `slots` slots, with the most comparisons that its
+/// two sorts make.
+fn grouping_work(slots: usize) -> Result<u64, Error> {
+    let sort = counted_sort_bound(slots)?;
+    Ok((2 * slots as u64).saturating_add(sort.saturating_mul(2)))
+}
+
 fn write_map<W: Write>(
     out: &mut W,
     analysis: &mut Analysis<'_, '_>,
@@ -2359,38 +2390,26 @@ fn write_map<W: Write>(
             i64::from(offset).unsigned_abs()
         )?;
     }
-    // Values grouped by target, in the order of their first value.
-    let mut groups: Vec<(Va, bool, Vec<u32>)> = Vec::new();
-    for slot in &map.slots {
-        match groups
-            .iter_mut()
-            .find(|(target, _, _)| *target == slot.target)
-        {
-            Some((_, _, values)) => values.push(slot.value),
-            None => groups.push((slot.target, slot.outside_span, vec![slot.value])),
+    let order = by_target(&map.slots, budget)?;
+    for group in order.chunk_by(|one, next| one.0 == next.0) {
+        let first = &map.slots[group[0].1 as usize];
+        let name = target_name(analysis, budget, first.target)?;
+        for (at, &(_, slot)) in group.iter().enumerate() {
+            let value = map.slots[slot as usize].value;
+            write!(out, "{}", if at == 0 { "    " } else { ", " })?;
+            match map.label_offset {
+                Some(offset) => write!(out, "{} ({value})", (value as i32).wrapping_sub(offset))?,
+                None => write!(out, "{value}")?,
+            }
         }
-    }
-    budget.work(map.slots.len() as u64)?;
-    for (target, outside_span, values) in &groups {
-        let values: Vec<String> = values
-            .iter()
-            .map(|&value| match map.label_offset {
-                Some(offset) => {
-                    let label = (value as i32).wrapping_sub(offset);
-                    format!("{label} ({value})")
-                }
-                None => value.to_string(),
-            })
-            .collect();
-        let name = target_name(analysis, budget, *target)?;
-        write!(out, "    {} -> 0x{:08x}", values.join(", "), target.0)?;
+        write!(out, " -> 0x{:08x}", first.target.0)?;
         if let Some(name) = name {
             write!(out, " {name}")?;
         }
-        if *outside_span {
+        if first.outside_span {
             write!(out, " (outside the flow span)")?;
         }
-        if Some(*target) == map.default {
+        if Some(first.target) == map.default {
             write!(out, " (default)")?;
         }
         writeln!(out)?;
@@ -2447,7 +2466,7 @@ mod locate_images;
 mod tests {
     use super::locate_images::{BASE, Pe};
     use super::*;
-    use crate::Budget;
+    use crate::Limits;
     use crate::cfg::CfgLimits;
 
     #[test]
@@ -3049,5 +3068,54 @@ mod tests {
             assert_eq!(outcome, Some(fact));
         }
         assert_eq!(unchecked, Some((2, cause)));
+    }
+
+    /// Grouping the slots of a map pays for at least the comparisons that it
+    /// makes, the same whatever their order, and gives the groups that a search
+    /// of each slot among the earlier ones gives.
+    #[test]
+    fn grouping_the_slots_pays_for_what_it_compares() {
+        let mut state = 7u32;
+        for count in [0usize, 1, 2, 31, 32, 33, 1_024, 4_096] {
+            for kinds in [1, 2, 40, u32::MAX] {
+                let slots: Vec<Slot> = (0..count as u32)
+                    .map(|value| {
+                        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                        Slot {
+                            value,
+                            entry: value,
+                            target: Va(u64::from((state >> 8) % kinds)),
+                            outside_span: false,
+                        }
+                    })
+                    .collect();
+                let most = grouping_work(count).unwrap();
+                let mut budget = Budget::new(Limits {
+                    work: most,
+                    ..Limits::default()
+                });
+                crate::LOOKED.set(0);
+                let order = by_target(&slots, &mut budget).unwrap();
+                let compared = crate::LOOKED.get();
+                let paid = budget.used().work;
+                assert!(compared <= paid, "{count} {compared} {paid}");
+                assert_eq!(paid, most, "{count}");
+                let mut groups: Vec<(Va, Vec<u32>)> = Vec::new();
+                for slot in &slots {
+                    match groups.iter_mut().find(|(target, _)| *target == slot.target) {
+                        Some((_, values)) => values.push(slot.value),
+                        None => groups.push((slot.target, vec![slot.value])),
+                    }
+                }
+                let found: Vec<(Va, Vec<u32>)> = order
+                    .chunk_by(|one, next| one.0 == next.0)
+                    .map(|group| {
+                        let values = group.iter().map(|&(_, slot)| slot).collect();
+                        (slots[group[0].1 as usize].target, values)
+                    })
+                    .collect();
+                assert_eq!(found, groups);
+            }
+        }
     }
 }

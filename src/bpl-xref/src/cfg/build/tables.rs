@@ -16,7 +16,7 @@ use super::rounds::{KeptAt, KeptScan, MAX_INSTRUCTION_BYTES, Resolution};
 use super::*;
 use crate::code_index::sort_bound;
 use crate::semantics::ops::{Gpr, gpr};
-use crate::strings::{budgeted_sort, counted_sort};
+use crate::strings::{budgeted_sort, counted_sort, counted_sort_bound};
 use crate::symbols::{Relocations, TableState as RelocationState};
 use crate::x86::{CodeSize, Instruction, OperandKind, Register};
 use crate::{AddressRegion, Budget, ImageId, PeView, Rva};
@@ -607,9 +607,8 @@ impl Builder<'_, '_, '_> {
     /// Sorts `items` and charges the comparisons that it made, once the quotas cover the most
     /// that it may make. The lists that `finish` orders are part of the work that it holds.
     pub(super) fn sort_counted<T: Ord>(&mut self, items: &mut [T]) -> Result<(), CfgStop> {
-        let pass = items.len().saturating_sub(1) as u64;
-        let sort = sort_bound(items.len()).map_err(CfgStop::Budget)?;
-        self.budget.cover_construction(pass.saturating_add(sort))?;
+        let most = counted_sort_bound(items.len()).map_err(CfgStop::Budget)?;
+        self.budget.cover_construction(most)?;
         let compared = counted_sort(items);
         if self.budget.finishing() {
             self.budget.charge_work(compared, WorkKind::Construction)

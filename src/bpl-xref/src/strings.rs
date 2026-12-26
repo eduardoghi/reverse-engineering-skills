@@ -2,6 +2,7 @@ use std::cmp::{Ordering, Reverse};
 
 use memchr::memmem;
 
+use crate::code_index::sort_bound;
 use crate::resources::Resources;
 use crate::symbols::{ExportTable, ExportTarget, Relocations, TableIssue, TableState, TableStatus};
 use crate::unicode_printable::is_printable;
@@ -1361,6 +1362,12 @@ pub(crate) fn counted_sort<T: Ord>(items: &mut [T]) -> u64 {
         sift_through(&mut items[..end], 0, &mut less);
     }
     compared
+}
+
+/// The most comparisons that [`counted_sort`] makes on `entries` items.
+pub(crate) fn counted_sort_bound(entries: usize) -> Result<u64> {
+    let pass = entries.saturating_sub(1) as u64;
+    Ok(pass.saturating_add(sort_bound(entries)?))
 }
 
 /// Moves the item at `root` to its place in the heap below it, with at most two comparisons for
