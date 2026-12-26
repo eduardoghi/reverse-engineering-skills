@@ -354,6 +354,34 @@ fn bytes_no_flow_covers_give_an_unanchored_map_without_labels() {
     assert!(matches!(map.evidence, CaseEvidence::Unanchored { .. }));
 }
 
+/// Without a flow, the runs start at most 0x40 bytes before the jump, so a
+/// bound further back is not read.
+#[test]
+fn an_unanchored_bound_is_read_up_to_0x40_bytes_before_the_jump() {
+    for (distance, read) in [(0x3f, true), (0x40, true), (0x41, false)] {
+        let mut pe = Pe::new();
+        // cmp eax, 2; ja; moves to ecx and nops; jmp `distance` bytes after
+        // the cmp
+        pe.code(0x1200, &[0x83, 0xf8, 0x02]);
+        short(&mut pe, 0x1203, 0x77, 0x1270);
+        let site = 0x1200 + distance;
+        let rest = (site - 0x1205) as usize;
+        let mut filler = [0xb9, 0x90, 0x90, 0x90, 0x90].repeat(rest / 5);
+        filler.resize(rest, 0x90);
+        pe.code(0x1205, &filler);
+        table_jump(&mut pe, site, 0x85, 0x1250);
+        table(&mut pe, 0x1250, &[0x1260, 0x1264, 0x1260]);
+        returns(&mut pe, &[0x1260, 0x1264, 0x1270]);
+        let text = printed(&pe.build(), &[site], None);
+        let start = if read {
+            format!("0x{:08x} case on eax (0..2)", va(site).0)
+        } else {
+            format!("{:x}: no cmp and ja", va(site).0)
+        };
+        assert!(text.starts_with(&start), "{distance:#x}: {text}");
+    }
+}
+
 #[test]
 fn bytes_that_change_the_selector_after_the_bound_give_no_map() {
     // cmp eax, 2; ja; sub eax, 1; jmp [eax*4+T], reached by nothing
