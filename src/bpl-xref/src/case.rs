@@ -49,10 +49,11 @@
 //! `owners disagree`, since the claim does not resolve a conflict. An
 //! address outside code has its own line.
 //!
-//! The budget never decides an answer. When a quota stopped the work for a
-//! site, refused one of its candidates or weakened the flow of one
+//! The budget never turns one answer into another. When a quota stopped the
+//! work for a site, refused one of its candidates or weakened the flow of one
 //! ([`AddressClaim::weakened`]), the site is `not analyzed (work budget)`,
-//! so a smaller budget only turns answers into that line.
+//! so a smaller budget only turns answers into that line, or the arithmetic of
+//! a map into unknown.
 //!
 //! The arithmetic on the selector right before the comparison is listed as
 //! the Python reference lists it. In a flow it is read from the block of the
@@ -61,26 +62,58 @@
 //! steps are all `add reg, imm` on the 32-bit selector, right after a load
 //! of the selector in the same block, the Pascal labels are derived as
 //! `slot - imm` and printed with the slot in parentheses.
+//!
+//! The image states where a function starts only for an export of a function
+//! and a published method, and only the exact flow of such a start is taken
+//! as it reads. An export of the `Unknown` kind may point at data, and any
+//! other start (a VMT slot, a prologue, a call target) may point into an
+//! instruction, so the block of its flow may read bytes of an operand as
+//! arithmetic. The reading of such a flow, and of a partial flow, is listed
+//! only when a decoding of the bytes before it reaches it and none runs over
+//! it ([`resynchronizes`]), with the qualifier of a reading from the bytes.
+//! Otherwise the arithmetic is unknown, without labels, and the line shows
+//! what the flow reads. A mask takes the qualifier without a check.
+//!
+//! The check runs after every map of the query is read, so it takes nothing
+//! from any map. It is charged to the parent alone, since it reads bytes and
+//! builds no flow, and it leaves aside the work that printing the maps
+//! charges. A reading that the parent cannot pay to check is unknown, without
+//! labels, a mask whose start it cannot look up takes the qualifier, and
+//! [`CaseReport::unchecked`] counts both.
 
 use std::io::{self, Write};
 
 use crate::analysis::{Analysis, AnalysisError, Flows};
 use crate::cfg::{
-    CfgBudget, CfgError, CfgResource, Flow, FlowFailure, FlowStatus, JumpTable, OverlapResolution,
-    PartialReason, RedecodeKind, RunBound, Unfollowed, UnresolvedEdge, UnresolvedReason, Visit,
-    WorkKind, run_bound, run_table, search_work, table_form,
+    CfgBudget, CfgError, CfgResource, DECODE_WORK, Flow, FlowFailure, FlowStatus, JumpTable,
+    OverlapResolution, PartialReason, RedecodeKind, RunBound, Unfollowed, UnresolvedEdge,
+    UnresolvedReason, Visit, WorkKind, run_bound, run_table, search_work, table_form,
 };
 use crate::claim::{AddressClaim, Gap, OwnerClaim, SiteClaim, SiteDoubt, Weakness, budget_cause};
-use crate::code_index::sort_bound;
+use crate::code_index::{CodeIndex, sort_bound};
 use crate::dataflow::DegradeCause;
-use crate::locate::{Coverage, Exhaustion, Place, Symbol};
+use crate::locate::{CALL_TARGET_NAME_WORK, Coverage, Exhaustion, Place, Symbol};
 use crate::strings::{budgeted_sort, safe_bytes};
-use crate::x86::{Instruction, Mnemonic, OperandKind, Register, format_instruction};
+use crate::x86::{
+    DecodeError, Decoder, Instruction, Mnemonic, OperandKind, Register, format_instruction,
+};
 use crate::{Error, ImportTarget, PeView, Rva, Va};
 
 /// Bytes before the jump where the unanchored runs start, as the Python
 /// reference reads them.
 pub const WINDOW: u32 = 0x40;
+/// Bytes between a reading and the decodings that must reach it, when the
+/// image does not state the start of the flow.
+const SYNC_WINDOW: u32 = 0x20;
+/// Length of the longest x86 instruction.
+const LONGEST_INSTRUCTION: u32 = 15;
+/// Distances before a reading that [`resynchronizes`] looks at.
+const SPAN: usize = (SYNC_WINDOW + LONGEST_INSTRUCTION) as usize;
+/// The most that [`resynchronizes`] charges, one decode at each distance.
+const CHECK_WORK: u64 = (SPAN as u64 - 1) * DECODE_WORK;
+/// The most that printing one value of a map charges, the value itself and the
+/// name of its target.
+const PRINTED_VALUE_WORK: u64 = 1 + CALL_TARGET_NAME_WORK;
 /// Reading one value of a map, its index byte and its table entry.
 const SLOT_WORK: u64 = 4;
 /// Reading one instruction of an unanchored run, in each pass over the run.
@@ -117,9 +150,15 @@ pub enum UnknownArithmetic {
     /// The comparison starts a block that a fallthrough with arithmetic on
     /// the selector also enters, so that arithmetic does not dominate it.
     BranchTarget,
-    /// The unanchored runs read different steps, or none decodes anything
-    /// before the comparison.
+    /// The bytes do not settle where the instructions before the comparison
+    /// start. The unanchored runs read different steps or none decodes
+    /// anything before the comparison, or, in a flow whose start the image
+    /// does not state, a decoding of the bytes before the reading runs over
+    /// it, or none reaches it.
     RunsDisagree,
+    /// A quota of the parent ended before the reading of a flow was checked
+    /// against its start.
+    NotChecked(Exhaustion),
 }
 
 /// The selector arithmetic before the bound.
@@ -127,16 +166,26 @@ pub enum UnknownArithmetic {
 pub enum Arithmetic {
     /// The steps right before the comparison, in program order, as text
     /// (`add eax, -0x22`), empty when there is none. `checked` is false when
-    /// they were read from unanchored bytes.
+    /// they were read from unanchored bytes, from a partial flow or from a flow
+    /// whose start the image does not state.
     Steps {
         steps: Vec<String>,
         checked: bool,
     },
     Unknown(UnknownArithmetic),
+    /// The steps that a flow reads when its start is not taken as it reads and
+    /// the check of the bytes refused them or could not be paid, `cause`. They
+    /// give no labels.
+    Unconfirmed {
+        cause: UnknownArithmetic,
+        read: Vec<String>,
+    },
     /// A mask bounds the selector, which has no comparison and no default.
-    /// `mask` is its text (`and ebx, 3`).
+    /// `mask` is its text (`and ebx, 3`), and `checked` is false as in
+    /// [`Arithmetic::Steps`].
     Mask {
         mask: String,
+        checked: bool,
     },
 }
 
@@ -242,8 +291,13 @@ pub struct CaseReport {
     pub not_analyzed: u64,
     /// Where a quota stopped the work and which. The claims stop first, in
     /// ascending order, then the reading of the sites, in the order of
-    /// [`case_maps`].
+    /// [`case_maps`]. A parent that cannot pay the check of a reading is not
+    /// one of them.
     pub stopped_at: Option<(Va, Exhaustion)>,
+    /// Distinct sites whose map has less than it would have, because a quota
+    /// left the check of its reading unmade, and the quota of the first.
+    pub unchecked: u64,
+    pub unchecked_cause: Option<Exhaustion>,
 }
 
 /// The maps of `sites`, in their order. The claims of the distinct sites
@@ -252,7 +306,8 @@ pub struct CaseReport {
 /// in ascending order, so that each flow is fetched once for all its sites.
 /// The answers depend on the set of sites and the budget, not on their
 /// order. After a quota stops one site, every site still to answer is not
-/// analyzed.
+/// analyzed. The readings of the maps are checked once all sites are
+/// answered ([`check_readings`]).
 pub fn case_maps(
     analysis: &mut Analysis<'_, '_>,
     sites: &[Va],
@@ -268,7 +323,9 @@ pub fn case_maps(
     let mut distinct: Vec<Option<CaseOutcome>> = Vec::new();
     budget.allocate(&mut distinct, order.len())?;
     distinct.resize(order.len(), None);
-    // Sites that a flow answers, as (start, hold, position in `order`).
+    // Sites that a flow answers, as (start, hold, position in `order`). Once
+    // a map is read from a flow, its entry holds where the reading begins in
+    // place of the start, which the evidence of the map keeps.
     let mut pending: Vec<(Va, Hold, usize)> = Vec::new();
     budget.allocate(&mut pending, order.len())?;
     budget.sort(order.len())?;
@@ -303,7 +360,7 @@ pub fn case_maps(
             });
         }
         pending.sort_by_key(|&(start, _, position)| (start, position));
-        for group in pending.chunk_by(|first, second| first.0 == second.0) {
+        for group in pending.chunk_by_mut(|first, second| first.0 == second.0) {
             let start = group[0].0;
             let flow = match stop {
                 Some(_) => None,
@@ -333,15 +390,23 @@ pub fn case_maps(
                 }
                 _ => None,
             };
-            for &(_, hold, position) in group {
+            for entry in group {
+                let (_, hold, position) = *entry;
                 let (site, claim) = (sites[order[position]], &claims.claims[order[position]]);
                 let outcome = match (stop, flow) {
                     (None, Some(flow)) => {
-                        match with_flow(flows.image, flow, cfg, site, start, hold, claim) {
-                            Ok(CaseOutcome::Map(map)) if !matches!(hold, Hold::Weak(_)) => {
-                                Some(CaseOutcome::Map(CaseMap { unfollowed, ..map }))
+                        match with_flow(flows, flow, cfg, site, start, hold, claim) {
+                            Ok((outcome, since)) => {
+                                if let Some(since) = since {
+                                    entry.0 = since;
+                                }
+                                Some(match outcome {
+                                    CaseOutcome::Map(map) if !matches!(hold, Hold::Weak(_)) => {
+                                        CaseOutcome::Map(CaseMap { unfollowed, ..map })
+                                    }
+                                    outcome => outcome,
+                                })
                             }
-                            Ok(outcome) => Some(outcome),
                             Err(CfgError::Exhausted(resource)) => {
                                 halt(&mut stop, site, resource);
                                 None
@@ -373,10 +438,28 @@ pub fn case_maps(
     }
     let mut outcomes = Vec::new();
     analysis.budget().allocate(&mut outcomes, sites.len())?;
+    let position = |site: Va| order.partition_point(|&at| sites[at] < site);
+    // A ceiling on what printing every map charges, a map once for each time
+    // its site is asked. Printing charges a unit for each value and up to
+    // CALL_TARGET_NAME_WORK for the name of each distinct target, and the
+    // ceiling takes a name for each value. So a quota little above it may
+    // leave a reading unchecked that printing would not have needed.
+    let printing = sites
+        .iter()
+        .filter_map(|&site| match &distinct[position(site)] {
+            Some(CaseOutcome::Map(map)) => Some(map.slots.len() as u64),
+            _ => None,
+        })
+        .fold(0u64, |work, values| {
+            work.saturating_add(values.saturating_mul(PRINTED_VALUE_WORK))
+        });
+    let checked = analysis.with_flows(|flows, _, cfg| {
+        check_readings(flows, cfg, &pending, &mut distinct, printing)
+    })?;
+    let unchecked = checked.map_err(AnalysisError::Flow)?;
     for &site in sites {
-        let at = order.partition_point(|&at| sites[at] < site);
         outcomes.push(
-            distinct[at]
+            distinct[position(site)]
                 .clone()
                 .expect("every distinct site is answered"),
         );
@@ -386,6 +469,8 @@ pub fn case_maps(
         distinct: order.len() as u64,
         not_analyzed,
         stopped_at,
+        unchecked: unchecked.map_or(0, |(count, _)| count),
+        unchecked_cause: unchecked.map(|(_, cause)| cause),
     })
 }
 
@@ -557,20 +642,21 @@ fn prepare(
     Ok(Prepared::Flow { start, hold })
 }
 
-/// The answer of a site from the flow of `start` that its claim names.
+/// The answer of a site from the flow of `start` that its claim names, and
+/// where the reading of its arithmetic begins, for a map that has one.
 fn with_flow(
-    image: &PeView<'_>,
+    flows: &Flows<'_, '_>,
     flow: &Flow,
     cfg: &mut CfgBudget<'_>,
     site: Va,
     start: Va,
     hold: Hold,
     claim: &AddressClaim,
-) -> Result<CaseOutcome, CfgError> {
+) -> Result<(CaseOutcome, Option<Va>), CfgError> {
     // The claim saw no flow that the budget weakened. Built again under a
     // spent quota this one may be, and then nothing is analyzed.
     if let Some(cause) = budget_cause(flow.status, flow.overlap_resolution) {
-        return Ok(CaseOutcome::NotAnalyzed(cause));
+        return Ok((CaseOutcome::NotAnalyzed(cause), None));
     }
     let exact =
         flow.status == FlowStatus::Complete && flow.overlap_resolution == OverlapResolution::Exact;
@@ -579,19 +665,21 @@ fn with_flow(
             "the flow of an exact claim is not exact when built again",
         ));
     }
-    from_flow(image, flow, cfg, site, start, hold, claim)
+    from_flow(flows, flow, cfg, site, start, hold, claim)
 }
 
-/// The answer that the flow of `start` gives for the jump at `site`.
+/// The answer that the flow of `start` gives for the jump at `site`, as
+/// [`with_flow`] returns it.
 fn from_flow(
-    image: &PeView<'_>,
+    flows: &Flows<'_, '_>,
     flow: &Flow,
     cfg: &mut CfgBudget<'_>,
     site: Va,
     start: Va,
     hold: Hold,
     claim: &AddressClaim,
-) -> Result<CaseOutcome, CfgError> {
+) -> Result<(CaseOutcome, Option<Va>), CfgError> {
+    let image = flows.image;
     let base = image.image_base().0;
     let rva = (site.0 - base) as u32;
     if let Ok(at) = flow
@@ -604,7 +692,7 @@ fn from_flow(
             Hold::Weak(weakness) => CaseEvidence::PartialFlow { start, weakness },
         };
         return flow_map(image, flow, cfg, site, flow.jump_tables[at], evidence)
-            .map(CaseOutcome::Map);
+            .map(|(map, since)| (CaseOutcome::Map(map), since));
     }
     if let Some(edge) = flow
         .unresolved
@@ -613,18 +701,19 @@ fn from_flow(
     {
         // The refusal of an exact flow holds whoever else reaches the jump.
         // A weak flow proves no refusal, so it keeps its weakness.
-        return Ok(CaseOutcome::Refused {
+        let refused = CaseOutcome::Refused {
             reason: edge.reason,
             start,
             weakness: match hold {
                 Hold::Weak(weakness) => Some(weakness),
                 Hold::Exact | Hold::NotExclusive(_) => None,
             },
-        });
+        };
+        return Ok((refused, None));
     }
     // The flow does not start an instruction at the jump. The site axis of
     // the claim says where it holds the address.
-    Ok(match claim.site {
+    let held = match claim.site {
         SiteClaim::InsideInstruction { start: at, by, .. } => CaseOutcome::Inside {
             start: by,
             at,
@@ -652,7 +741,8 @@ fn from_flow(
             CaseOutcome::SitesDisagree { first, second }
         }
         _ => CaseOutcome::NotHeld { start },
-    })
+    };
+    Ok((held, None))
 }
 
 fn is_table_refusal(reason: UnresolvedReason) -> bool {
@@ -671,7 +761,8 @@ fn is_table_refusal(reason: UnresolvedReason) -> bool {
 }
 
 /// The map of a table of `flow`, with the arithmetic read from the block of
-/// its bound chain.
+/// its bound chain, and where that reading begins. The reading is listed as
+/// checked until [`check_readings`] settles it.
 fn flow_map(
     image: &PeView<'_>,
     flow: &Flow,
@@ -679,15 +770,21 @@ fn flow_map(
     site: Va,
     table: JumpTable,
     evidence: CaseEvidence,
-) -> Result<CaseMap, CfgError> {
+) -> Result<(CaseMap, Option<Va>), CfgError> {
     let base = image.image_base().0;
     let va = |rva: u32| Va(base + u64::from(rva));
     let chain = va(table.chain_rva);
-    let (arithmetic, label_offset) = if table.default_rva == 0 {
+    let (arithmetic, label_offset, since) = if table.default_rva == 0 {
         let mask = chain_text(image, flow, cfg, chain)?;
-        (Arithmetic::Mask { mask }, None)
+        let checked = true;
+        (Arithmetic::Mask { mask, checked }, None, None)
     } else {
-        flow_arithmetic(image, flow, cfg, chain, table.selector)?
+        let reading = flow_arithmetic(image, flow, cfg, chain, table.selector)?;
+        (
+            reading.arithmetic,
+            reading.label_offset,
+            Some(reading.since),
+        )
     };
     let index_table = (table.index_table_rva != 0).then(|| va(table.index_table_rva));
     let mut slots = read_slots(image, cfg, va(table.table_rva), index_table, table.bound)?;
@@ -700,7 +797,7 @@ fn flow_map(
             slot.outside_span = outside.binary_search(&target).is_ok();
         }
     }
-    Ok(CaseMap {
+    let map = CaseMap {
         site,
         selector: table.selector,
         bound: table.bound,
@@ -713,7 +810,8 @@ fn flow_map(
         slots,
         evidence,
         unfollowed: None,
-    })
+    };
+    Ok((map, since))
 }
 
 /// Targets of the table at `site` that lie outside the span of `flow`, sorted.
@@ -783,10 +881,15 @@ fn read_slots(
 }
 
 fn parent_error(error: &Error) -> CfgError {
-    CfgError::Exhausted(match error {
+    CfgError::Exhausted(parent_resource(error))
+}
+
+/// The quota of the parent behind `error`.
+fn parent_resource(error: &Error) -> CfgResource {
+    match error {
         Error::Limit("work") => CfgResource::ParentWork,
         _ => CfgResource::ParentMemory,
-    })
+    }
 }
 
 /// Text of the instruction at `chain` in `flow`.
@@ -871,6 +974,15 @@ fn loads(instruction: &Instruction, selector: Register) -> bool {
         )
 }
 
+/// What the block of a comparison reads before it.
+struct Reading {
+    arithmetic: Arithmetic,
+    label_offset: Option<i32>,
+    /// First instruction that the reading rests on, the one before the steps
+    /// when the walk saw it, and otherwise the first step or the comparison.
+    since: Va,
+}
+
 /// Steps right before the comparison at `chain`, within its block, and the
 /// label offset they give. The offset is known when the steps are all
 /// `add selector, imm` right after a load of the selector in the same block.
@@ -880,7 +992,7 @@ fn flow_arithmetic(
     cfg: &mut CfgBudget<'_>,
     chain: Va,
     selector: Register,
-) -> Result<(Arithmetic, Option<i32>), CfgError> {
+) -> Result<Reading, CfgError> {
     let name = crate::x86::register_name(selector);
     // The steps since the last instruction of the block that is not one, as
     // text and `add` immediate, and whether that instruction loads the
@@ -888,7 +1000,9 @@ fn flow_arithmetic(
     let mut steps: Vec<(String, Option<u32>)> = Vec::new();
     let mut loaded: Option<bool> = None;
     let mut found = false;
+    let mut since: Option<Va> = None;
     block_instructions(image, flow, cfg, chain, |instruction| {
+        since.get_or_insert(instruction.address);
         if instruction.address == chain {
             found = true;
             return Visit::Stop;
@@ -898,6 +1012,7 @@ fn flow_arithmetic(
             None => {
                 steps.clear();
                 loaded = Some(loads(instruction, selector));
+                since = Some(instruction.address);
             }
         }
         Visit::Continue
@@ -908,7 +1023,11 @@ fn flow_arithmetic(
     // Every instruction from the block start to the comparison is a step, so
     // the steps may go on in a block that falls into this one.
     if loaded.is_none() && falls_into_with_step(image, flow, cfg, chain, &name)? {
-        return Ok((Arithmetic::Unknown(UnknownArithmetic::BranchTarget), None));
+        return Ok(Reading {
+            arithmetic: Arithmetic::Unknown(UnknownArithmetic::BranchTarget),
+            label_offset: None,
+            since: chain,
+        });
     }
     let label_offset = match loaded {
         Some(true) if !steps.is_empty() => steps
@@ -917,13 +1036,160 @@ fn flow_arithmetic(
             .map(|sum| sum as i32),
         _ => None,
     };
-    Ok((
-        Arithmetic::Steps {
+    Ok(Reading {
+        arithmetic: Arithmetic::Steps {
             steps: steps.into_iter().map(|(text, _)| text).collect(),
             checked: true,
         },
         label_offset,
-    ))
+        since: since.unwrap_or(chain),
+    })
+}
+
+/// Settles the arithmetic of every map that a flow gave, in the order of
+/// `pending`, whose entries hold where each reading begins. `printing` is the
+/// parent work left aside for printing the maps. The check draws on the
+/// parent alone, so the session quotas neither stop it nor count it. Returns
+/// how many maps a quota left unchecked and the quota of the first.
+fn check_readings(
+    flows: &Flows<'_, '_>,
+    cfg: &mut CfgBudget<'_>,
+    pending: &[(Va, Hold, usize)],
+    distinct: &mut [Option<CaseOutcome>],
+    printing: u64,
+) -> Result<Option<(u64, Exhaustion)>, CfgError> {
+    let lookup = u64::from((flows.index.starts().len().max(1) as u64).ilog2() + 1);
+    let mut decoder = Decoder::new(flows.image, cfg.parent_mut()).map_err(|error| match error {
+        DecodeError::Budget(error) => Exhaustion::Cfg(parent_resource(&error)),
+        // Only a 32-bit x86 image has flows, so no map needs the decoder.
+        _ => Exhaustion::Cfg(CfgResource::ParentMemory),
+    });
+    let work = Exhaustion::Cfg(CfgResource::ParentWork);
+    let mut unchecked: Option<(u64, Exhaustion)> = None;
+    let mut count = |cause| unchecked.get_or_insert((0, cause)).0 += 1;
+    for &(since, _, position) in pending {
+        let Some(CaseOutcome::Map(map)) = &mut distinct[position] else {
+            continue;
+        };
+        let (start, exact) = match map.evidence {
+            CaseEvidence::Flow { start } | CaseEvidence::NotExclusive { start, .. } => {
+                (start, true)
+            }
+            CaseEvidence::PartialFlow { start, .. } => (start, false),
+            // Already read from unanchored bytes.
+            CaseEvidence::Unanchored { .. } => continue,
+        };
+        let parent = cfg.parent_mut();
+        // `None` when the parent cannot pay the lookup of the start.
+        let stated = if parent.remaining_work() < printing.saturating_add(lookup) {
+            None
+        } else {
+            parent.work(lookup).map_err(|error| parent_error(&error))?;
+            Some(exact && is_stated_start(flows.index, start))
+        };
+        if stated == Some(true) {
+            continue;
+        }
+        let (steps, checked) = match &mut map.arithmetic {
+            Arithmetic::Steps { steps, checked } => (steps, checked),
+            Arithmetic::Mask { checked, .. } => {
+                *checked = false;
+                // The lookup may have found that the image states the start.
+                if stated.is_none() && exact {
+                    count(work);
+                }
+                continue;
+            }
+            Arithmetic::Unknown(_) | Arithmetic::Unconfirmed { .. } => continue,
+        };
+        let paid = stated.is_some()
+            && cfg.parent_mut().remaining_work() >= printing.saturating_add(CHECK_WORK);
+        let cause = match &mut decoder {
+            _ if !paid => UnknownArithmetic::NotChecked(work),
+            Err(cause) => UnknownArithmetic::NotChecked(*cause),
+            Ok(decoder) => {
+                if resynchronizes(flows.image, cfg, decoder, since)? {
+                    *checked = false;
+                    continue;
+                }
+                UnknownArithmetic::RunsDisagree
+            }
+        };
+        if let UnknownArithmetic::NotChecked(cause) = cause {
+            count(cause);
+        }
+        let read = std::mem::take(steps);
+        map.arithmetic = Arithmetic::Unconfirmed { cause, read };
+        map.label_offset = None;
+    }
+    Ok(unchecked)
+}
+
+/// Whether the image states that a function starts at `start`, as an export
+/// of a function or a published method does. Any other evidence of a start,
+/// whatever finds it, leaves the reading of its flow to be checked.
+fn is_stated_start(index: &CodeIndex<'_>, start: Va) -> bool {
+    index
+        .start(start)
+        .is_some_and(|start| start.evidence.is_metadata())
+}
+
+/// Where a straight decoding ends with respect to an address.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Meets {
+    /// An instruction of it starts there.
+    Reaches,
+    /// One of its instructions runs over it.
+    Passes,
+    /// It meets bytes that decode as nothing first.
+    Stops,
+}
+
+/// Whether the straight decodings from the bytes before `at` put the start of
+/// an instruction there. The decodings begin at the 15 offsets that end
+/// [`SYNC_WINDOW`] bytes before `at`, the offsets before its section apart.
+/// None of them may run over `at`, and one must reach it. A decoding that
+/// meets invalid bytes counts for nothing, since code never runs through
+/// them.
+///
+/// Code that runs into `at` through those bytes starts an instruction at one
+/// of the offsets, since no instruction is longer, and the decoding from
+/// there is that code, so it then reaches `at` or runs over it as the code
+/// does. Data among the bytes, such as a literal or a table, breaks the
+/// argument, so the agreement is evidence and not proof.
+fn resynchronizes<'i>(
+    image: &'i PeView<'i>,
+    cfg: &mut CfgBudget<'_>,
+    decoder: &mut Decoder<'i>,
+    at: Va,
+) -> Result<bool, CfgError> {
+    let base = image.image_base().0;
+    let first = image
+        .section_at(Rva((at.0 - base) as u32))
+        .map_or(at.0, |section| base + u64::from(section.rva.0));
+    let farthest = (at.0 - first).min(SPAN as u64 - 1) as usize;
+    // Where the decoding from each distance before `at` ends.
+    let mut meets = [Meets::Stops; SPAN];
+    meets[0] = Meets::Reaches;
+    for distance in 1..=farthest {
+        let va = Va(at.0 - distance as u64);
+        cfg.parent_mut()
+            .work(DECODE_WORK)
+            .map_err(|error| parent_error(&error))?;
+        let mut allowance = crate::Budget::new(crate::Limits {
+            file_bytes: 0,
+            read_bytes: 0,
+            memory_bytes: 0,
+            work: DECODE_WORK,
+        });
+        if let Ok(instruction) = decoder.decode(va, &mut allowance) {
+            meets[distance] = distance
+                .checked_sub(usize::from(instruction.len))
+                .map_or(Meets::Passes, |rest| meets[rest]);
+        }
+    }
+    let window = &meets[farthest.min(SYNC_WINDOW as usize)..=farthest];
+    Ok(window.contains(&Meets::Reaches) && !window.contains(&Meets::Passes))
 }
 
 /// Whether the block of `flow` that ends where the block of `chain` starts
@@ -1441,6 +1707,24 @@ fn write_outcome<W: Write>(
     Ok(())
 }
 
+/// The qualifier of a reading that rests on bytes whose start the image does not state.
+const FROM_THE_BYTES: &str =
+    " (read from the bytes, since the function start or flow is unverified)";
+
+/// Why the arithmetic of a map is unknown.
+fn unknown_text(cause: UnknownArithmetic) -> String {
+    match cause {
+        UnknownArithmetic::RunsDisagree => {
+            "the function start or flow is unverified and the byte windows don't agree".to_owned()
+        }
+        UnknownArithmetic::NotChecked(quota) => format!(
+            "the budget {} ended before it was checked",
+            exhaustion_text(quota)
+        ),
+        UnknownArithmetic::BranchTarget => "other paths reach the cmp".to_owned(),
+    }
+}
+
 fn write_map<W: Write>(
     out: &mut W,
     analysis: &mut Analysis<'_, '_>,
@@ -1495,26 +1779,35 @@ fn write_map<W: Write>(
         )?;
     }
     match &map.arithmetic {
-        Arithmetic::Mask { mask } => {
-            writeln!(out, "    selector bounded by {mask}, without a default")?;
+        Arithmetic::Mask { mask, checked } => {
+            write!(out, "    selector bounded by {mask}, without a default")?;
+            if !checked {
+                write!(out, "{FROM_THE_BYTES}")?;
+            }
+            writeln!(out)?;
         }
-        Arithmetic::Unknown(UnknownArithmetic::RunsDisagree) => writeln!(
+        Arithmetic::Unknown(cause) => writeln!(
             out,
-            "    the arithmetic on the selector before the cmp is unknown, since the function start or flow \
-             is unverified and the byte windows don't agree"
+            "    the arithmetic on the selector before the cmp is unknown, since {}",
+            unknown_text(*cause)
         )?,
-        Arithmetic::Unknown(UnknownArithmetic::BranchTarget) => writeln!(
-            out,
-            "    the arithmetic on the selector before the cmp is unknown, since other paths reach the cmp"
-        )?,
+        Arithmetic::Unconfirmed { cause, read } => {
+            write!(
+                out,
+                "    the arithmetic on the selector before the cmp is unknown, since {} (the flow reads ",
+                unknown_text(*cause)
+            )?;
+            if read.is_empty() {
+                writeln!(out, "none)")?;
+            } else {
+                writeln!(out, "{})", read.join("; "))?;
+            }
+        }
         Arithmetic::Steps { steps, checked } => {
             if !steps.is_empty() {
                 write!(out, "    selector after {}", steps.join("; "))?;
                 if !checked {
-                    write!(
-                        out,
-                        " (read from the bytes, since the function start or flow is unverified)"
-                    )?;
+                    write!(out, "{FROM_THE_BYTES}")?;
                 }
                 writeln!(out)?;
             }
@@ -1607,4 +1900,188 @@ pub fn parse_site(text: &str) -> Option<u64> {
     }
     let value = u64::from_str_radix(&digits.replace('_', ""), 16).ok()?;
     (!negative || value == 0).then_some(value)
+}
+
+#[cfg(test)]
+#[allow(clippy::duplicate_mod)]
+#[path = "../tests/support/locate_images.rs"]
+mod locate_images;
+
+#[cfg(test)]
+mod tests {
+    use super::locate_images::{BASE, Pe};
+    use super::*;
+    use crate::Budget;
+    use crate::cfg::CfgLimits;
+
+    #[test]
+    fn the_check_of_a_reading_is_bounded_and_charged_to_the_parent_alone() {
+        let data = Pe::new().build();
+        let mut budget = Budget::default();
+        let view = PeView::parse(&data, &mut budget).unwrap();
+        let mut decoder = Decoder::new(&view, &mut budget).unwrap();
+        let mut cfg = CfgBudget::new(&mut budget, CfgLimits::default());
+        // The decodings stay in the section, so a reading near its start has
+        // fewer, and no reading has more, however far into the section it is.
+        let all = SPAN as u64 - 1;
+        for (rva, decodes) in [(0x1003, 3), (0x1100, all), (0x2800, all)] {
+            let before = cfg.parent_used_work();
+            let at = Va(BASE + rva);
+            assert!(resynchronizes(&view, &mut cfg, &mut decoder, at).unwrap());
+            assert_eq!(cfg.parent_used_work() - before, decodes * DECODE_WORK);
+        }
+        assert_eq!(all * DECODE_WORK, CHECK_WORK);
+        assert_eq!((cfg.session_work(), cfg.redecode_work()), (0, 0));
+    }
+
+    /// The printing work left aside in [`check_one`].
+    const PRINTING: u64 = 1000;
+
+    /// A function at 0x1100, exported as `name`, that jumps through a table
+    /// on a selector that it adds -0x22 to and compares, or, when `mask` is
+    /// set, that it copies and masks. When `open` is set, the first target is a
+    /// `jmp edx`, which leaves the flow partial. Returns the image and the RVA
+    /// of the jump.
+    fn switch(name: &str, mask: bool, open: bool) -> (Vec<u8>, u32) {
+        let mut pe = Pe::new();
+        pe.export(name, 0x1100);
+        // push ebp; mov ebp, esp
+        pe.code(0x1100, &[0x55, 0x8b, 0xec]);
+        let (site, targets) = if mask {
+            // mov eax, ecx; nop; and eax, 3
+            pe.code(0x1103, &[0x8b, 0xc1, 0x90, 0x83, 0xe0, 0x03]);
+            (0x1109, &[0x1150, 0x1160, 0x1150, 0x1160][..])
+        } else {
+            // movzx eax, byte [ebp+8]; add eax, -0x22; cmp eax, 2; ja 0x1170
+            pe.code(
+                0x1103,
+                &[
+                    0x0f, 0xb6, 0x45, 0x08, 0x83, 0xc0, 0xde, 0x83, 0xf8, 0x02, 0x77, 0x61,
+                ],
+            );
+            (0x110f, &[0x1150, 0x1160, 0x1150][..])
+        };
+        pe.code(site, &[0xff, 0x24, 0x85]);
+        pe.pointer(site + 3, 0x1140);
+        for (k, &target) in targets.iter().enumerate() {
+            pe.pointer(0x1140 + 4 * k as u32, target);
+        }
+        for target in [0x1150, 0x1160, 0x1170] {
+            pe.code(target, &[0x5d, 0xc3]);
+        }
+        if open {
+            pe.code(0x1150, &[0xff, 0xe2]);
+        }
+        (pe.build(), site)
+    }
+
+    /// The check of the map of [`switch`], with `work` units of parent work
+    /// left, given the work of the lookup of a start, and `memory` bytes of
+    /// parent memory left. Returns the map, what the check returns, the work
+    /// that it charged and the lookup.
+    fn check_one(
+        (name, mask, open): (&str, bool, bool),
+        work: impl Fn(u64) -> u64,
+        memory: u64,
+    ) -> (CaseMap, Option<(u64, Exhaustion)>, u64, u64) {
+        let (data, site) = switch(name, mask, open);
+        let mut budget = Budget::default();
+        let view = PeView::parse(&data, &mut budget).unwrap();
+        let mut analysis = Analysis::new(&view, &mut budget);
+        let at = Va(BASE + u64::from(site));
+        let report = case_maps(&mut analysis, &[at]).unwrap();
+        let mut distinct = vec![Some(report.outcomes[0].clone())];
+        let pending = [(Va(BASE + 0x1100), Hold::Exact, 0)];
+        let (unchecked, charged, lookup) = analysis
+            .with_flows(|flows, _, cfg| {
+                let lookup = u64::from((flows.index.starts().len().max(1) as u64).ilog2() + 1);
+                let parent = cfg.parent_mut();
+                parent.work(parent.remaining_work() - work(lookup)).unwrap();
+                let spare = parent.remaining_memory().saturating_sub(memory);
+                parent.reserve(spare).unwrap();
+                let before = cfg.parent_used_work();
+                let unchecked =
+                    check_readings(flows, cfg, &pending, &mut distinct, PRINTING).unwrap();
+                (unchecked, cfg.parent_used_work() - before, lookup)
+            })
+            .unwrap();
+        let map = match distinct.pop().unwrap() {
+            Some(CaseOutcome::Map(map)) => map,
+            outcome => panic!("no map: {outcome:?}"),
+        };
+        (map, unchecked, charged, lookup)
+    }
+
+    fn checked(map: &CaseMap) -> bool {
+        matches!(
+            map.arithmetic,
+            Arithmetic::Steps { checked: true, .. } | Arithmetic::Mask { checked: true, .. }
+        )
+    }
+
+    const WORK: Exhaustion = Exhaustion::Cfg(CfgResource::ParentWork);
+    const NAME: &str = "@Unit@Dispatch$qqrv";
+
+    #[test]
+    fn the_search_of_a_stated_start_is_charged() {
+        let (map, unchecked, charged, lookup) =
+            check_one((NAME, false, false), |_| 100_000, u64::MAX);
+        assert!(lookup > 0 && checked(&map));
+        assert_eq!((unchecked, charged), (None, lookup));
+    }
+
+    #[test]
+    fn no_search_is_paid_out_of_the_work_of_printing() {
+        let short = |lookup| PRINTING + lookup - 1;
+        let (map, unchecked, charged, _) = check_one((NAME, false, false), short, u64::MAX);
+        let cause = UnknownArithmetic::NotChecked(WORK);
+        assert!(
+            matches!(map.arithmetic, Arithmetic::Unconfirmed { cause: c, .. } if c == cause),
+            "{:?}",
+            map.arithmetic
+        );
+        assert_eq!((unchecked, charged), (Some((1, WORK)), 0));
+        let enough = |lookup| PRINTING + lookup;
+        let (map, unchecked, charged, lookup) = check_one((NAME, false, false), enough, u64::MAX);
+        assert!(checked(&map));
+        assert_eq!((unchecked, charged), (None, lookup));
+        // The mask of a start that the image states takes the qualifier only
+        // when the lookup cannot be paid.
+        let (map, unchecked, ..) = check_one((NAME, true, false), short, u64::MAX);
+        assert!(!checked(&map));
+        assert_eq!(unchecked, Some((1, WORK)));
+        let (map, unchecked, ..) = check_one((NAME, true, false), enough, u64::MAX);
+        assert!(checked(&map));
+        assert_eq!(unchecked, None);
+        // The mask of another start, and that of a partial flow, take it
+        // whatever the budget.
+        let (map, unchecked, ..) = check_one(("Dispatch", true, false), |_| 100_000, u64::MAX);
+        assert!(!checked(&map));
+        assert_eq!(unchecked, None);
+        let (map, unchecked, ..) = check_one((NAME, true, true), short, u64::MAX);
+        assert!(matches!(map.evidence, CaseEvidence::PartialFlow { .. }));
+        assert!(!checked(&map));
+        assert_eq!(unchecked, None);
+    }
+
+    #[test]
+    fn a_decoder_that_memory_cannot_hold_leaves_the_reading_unchecked() {
+        let memory = Decoder::factory_bytes() as u64 - 1;
+        let (map, unchecked, ..) = check_one(("Dispatch", false, false), |_| 100_000, memory);
+        let quota = Exhaustion::Cfg(CfgResource::ParentMemory);
+        let cause = UnknownArithmetic::NotChecked(quota);
+        assert!(
+            matches!(map.arithmetic, Arithmetic::Unconfirmed { cause: c, .. } if c == cause),
+            "{:?}",
+            map.arithmetic
+        );
+        assert_eq!((unchecked, map.label_offset), (Some((1, quota)), None));
+        assert_eq!(
+            unknown_text(cause),
+            "the budget ParentMemory ended before it was checked"
+        );
+        let (map, unchecked, ..) = check_one(("Dispatch", false, false), |_| 100_000, memory + 1);
+        assert!(!checked(&map));
+        assert_eq!(unchecked, None);
+    }
 }

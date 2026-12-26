@@ -2198,21 +2198,49 @@ answers depend on the set of addresses and the budget, not on their order.
   it is unknown. When the steps are all `add reg, imm` on a 32-bit selector
   right after a load of the selector in the same block, the Pascal labels are
   printed with the slot in parentheses.
+- The image states where a function starts only for an export of a function and
+  a published method, and only an exact flow from one of them is taken as it
+  reads. An export of the `Unknown` kind (see Code index) may point at data. When
+  the flow that answers is partial or starts anywhere else (such an export, a
+  VMT slot, a prologue or a call found in the bytes), its reading of the
+  arithmetic is listed only when the decodings of the bytes before it reach it
+  and none runs over it, with the qualifier `(read from the bytes, since the
+  function start or flow is unverified)`. Otherwise the arithmetic is unknown
+  and no label is derived, since the start may lie inside an instruction. The
+  line then shows in parentheses what the flow reads, which the bytes do not
+  confirm, as `(the flow reads add eax, -0x22)` or `(the flow reads none)`.
+  The decodings begin at the 15 offsets that end 0x20 bytes before the reading,
+  and the ones that meet invalid bytes count for nothing. The agreement is
+  evidence that the reading is aligned and not proof, which data among those
+  bytes would break. A mask of such a flow takes the qualifier without a check.
+- The flow goes on after a `call`. When the routine called does not come back
+  to the next instruction and data follows, what the flow reads past it is
+  wrong, also in an exact flow from an export of a function.
+- The check of a reading runs after every map of the query is read. It reads
+  bytes and builds no flow, so it is charged to the process budget alone and no
+  session quota stops it or counts it. It costs at most 46 decodes for each map
+  and leaves aside the work that printing the maps charges. When the process
+  budget cannot pay it, the map is printed with its arithmetic unknown, `since
+  the budget ParentWork ended before it was checked` (or `ParentMemory`), and
+  without labels, and a mask whose start it cannot look up takes the qualifier.
+  A line on stderr counts these maps, `N of M sites not checked`, apart from the
+  one for the addresses that are not analyzed, and the exit status stays 0.
 - A target that the flow keeps outside its span is marked `(outside the flow
   span)`. A mask bound prints the mask and no default.
 
 Each address gets one answer and the exit status stays 0. An address outside
 file-backed code, inside an instruction or table data of a flow, or stopped by
-a quota has its own line. The budget never decides an answer. When a quota
-stopped the work for an address, refused one of its candidates or weakened
-the flow of one (`AddressClaim::weakened`), it is `not analyzed (work
-budget)`, so a smaller quota of any kind only turns answers into that line. A quota leaves every later address `not analyzed
-(work budget)` and writes one summary line on stderr. A malformed address is
-a usage error with exit 2, where the Python reference ends with a traceback.
-A hexadecimal address is always read as an address. A far `jmp` (which Capstone
-names `ljmp`) prints the `no jump at` line of the Python reference unless an
-exact flow starts an instruction there, since nothing else shows that its
-bytes are code.
+a quota has its own line. The budget never turns one answer into another. When
+a quota stopped the work for an address, refused one of its candidates or
+weakened the flow of one (`AddressClaim::weakened`), it is `not analyzed (work
+budget)`, so a smaller budget only turns answers into that line, the
+arithmetic of a map into unknown or its mask into a qualified one. A quota
+leaves every later address `not analyzed (work budget)` and writes one summary
+line on stderr. A malformed address is a usage error with exit 2, where the
+Python reference ends with a traceback. A hexadecimal address is always read as
+an address. A far `jmp` (which Capstone names `ljmp`) prints the `no jump at`
+line of the Python reference unless an exact flow starts an instruction there,
+since nothing else shows that its bytes are code.
 
 ### vcall
 

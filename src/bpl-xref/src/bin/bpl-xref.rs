@@ -1149,6 +1149,14 @@ fn run_case_command(path: &Path, sites: &[(String, bpl_xref::Va)]) -> Result<Exi
             site.0
         ))?;
     }
+    if let Some(cause) = report.unchecked_cause {
+        note(format_args!(
+            "bpl-xref: case: {} of {} sites not checked (budget {})",
+            report.unchecked,
+            report.distinct,
+            exhaustion_text(cause)
+        ))?;
+    }
     Ok(ExitCode::SUCCESS)
 }
 
