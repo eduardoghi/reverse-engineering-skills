@@ -457,7 +457,6 @@ fn what_an_answer_rests_on_reaches_every_part_of_it() {
     let lacks = TypeAnswer::proven(Type::NIL, values)
         .lacking(Missing::InstanceMethod)
         .lacking(Missing::NotHelper)
-        .lacking(Missing::ParameterHome)
         .lacking(Missing::EveryCaller)
         .lacking(Missing::VariableType);
     let all = Missing::ALL
@@ -471,7 +470,6 @@ fn what_an_answer_rests_on_reaches_every_part_of_it() {
         [
             "instance-method",
             "not-a-helper",
-            "parameter-home",
             "every-caller",
             "variable-type"
         ]

@@ -1100,8 +1100,8 @@ impl<'t, 'w, 's, 'a> Tracer<'t, 'w, 's, 'a> {
         if origins.sources.is_some_and(|sources| sources.more) {
             let mut text = "the type comes from other places too".to_owned();
             // One of them may be the callers.
-            let every = Missing::Type(crate::types::Missing::EveryCaller);
-            if origins.others == Others::No && facts.lacks.has(every) {
+            let every = crate::types::Missing::EveryCaller;
+            if origins.others == Others::No && facts.lacks.types.contains(every) {
                 text.push_str(ANOTHER_CALLER);
             }
             texts.push(text);

@@ -62,6 +62,7 @@ use crate::cfg::{CfgLimits, search_work};
 use crate::classes::{ClassWorld, OpenCause, OpenSet};
 use crate::dataflow::{Hypothesis, HypothesisSet};
 use crate::images::ImageSet;
+use crate::listed::listed;
 use crate::locate::Exhaustion;
 use crate::methods::MethodWorld;
 use crate::program::{ProgramSet, Supposition};
@@ -108,46 +109,30 @@ impl Default for VcallOptions {
     }
 }
 
-/// How far an answer may be trusted. No two of them share a word.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Level {
-    /// The files alone say of what class the table is, and the targets are what
-    /// it has. Others may exist when the list is open.
-    Proven,
-    /// The same if what the answer assumes holds.
-    Conditional,
-    /// The call may go to any of the candidates, or to none.
-    Candidate,
-    /// The analysis has no table for the call, or the one of a known class,
-    /// which has no such slot.
-    Unknown,
-    /// A quota ended the work before the answer.
-    Incomplete,
+listed! {
+    /// How far an answer may be trusted. No two of them share a word.
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub enum Level {
+        /// The files alone say of what class the table is, and the targets are what
+        /// it has. Others may exist when the list is open.
+        Proven = "proven",
+        /// The same if what the answer assumes holds.
+        Conditional = "conditional",
+        /// The call may go to any of the candidates, or to none.
+        Candidate = "candidate",
+        /// The analysis has no table for the call, or the one of a known class,
+        /// which has no such slot.
+        Unknown = "unknown",
+        /// A quota ended the work before the answer.
+        Incomplete = "incomplete",
+    }
 }
 
 impl Level {
-    pub const ALL: [Level; 5] = [
-        Level::Proven,
-        Level::Conditional,
-        Level::Candidate,
-        Level::Unknown,
-        Level::Incomplete,
-    ];
-
     /// Whether the methods listed are where the call goes, and not only where
     /// it may go.
     pub fn has_targets(self) -> bool {
         matches!(self, Level::Proven | Level::Conditional)
-    }
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Level::Proven => "proven",
-            Level::Conditional => "conditional",
-            Level::Candidate => "candidate",
-            Level::Unknown => "unknown",
-            Level::Incomplete => "incomplete",
-        }
     }
 }
 
@@ -231,96 +216,64 @@ impl Assumptions {
     }
 }
 
-/// What an answer lacks to be a better one, besides the suppositions that the
-/// caller refused.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Missing {
-    /// The class or the interface of the object.
-    ObjectType,
-    /// The class whose reference the register holds.
-    ClassValue,
-    /// Which instructions give the register its value.
-    BaseDefinition,
-    /// What the memory that the call reads holds, which is no table of a class.
-    PointerValue,
-    /// An exact flow of the function that reaches the call.
-    ExactFlow,
-    /// Code in the slot. The table of the class ends before it, or the file
-    /// does not have what it holds.
-    Slot,
-    /// Where the table of the class ends, which may be before the slot.
-    TableEnd,
-    /// A relocation of the slot, whose address may not be the one of the method
-    /// where the image is loaded.
-    SlotRelocation,
-    /// The quota that ran out.
-    Budget,
-    /// Something that the type of the object lacks to be a proof.
-    Type(types::Missing),
+listed! {
+    /// What an answer lacks to be a better one, besides the suppositions that the
+    /// caller refused and what the type of the object lacks to be a proof.
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    enum Missing {
+        /// The class or the interface of the object.
+        ObjectType = "object-type",
+        /// The class whose reference the register holds.
+        ClassValue = "class-value",
+        /// Which instructions give the register its value.
+        BaseDefinition = "base-definition",
+        /// What the memory that the call reads holds, which is no table of a class.
+        PointerValue = "pointer-value",
+        /// An exact flow of the function that reaches the call.
+        ExactFlow = "exact-flow",
+        /// Code in the slot. The table of the class ends before it, or the file
+        /// does not have what it holds.
+        Slot = "slot",
+        /// Where the table of the class ends, which may be before the slot.
+        TableEnd = "table-end",
+        /// A relocation of the slot, whose address may not be the one of the method
+        /// where the image is loaded.
+        SlotRelocation = "slot-relocation",
+        /// The quota that ran out.
+        Budget = "budget",
+    }
 }
 
 impl Missing {
-    const ALL: [Missing; 14] = [
-        Missing::ObjectType,
-        Missing::ClassValue,
-        Missing::BaseDefinition,
-        Missing::PointerValue,
-        Missing::ExactFlow,
-        Missing::Slot,
-        Missing::TableEnd,
-        Missing::SlotRelocation,
-        Missing::Budget,
-        Missing::Type(types::Missing::InstanceMethod),
-        Missing::Type(types::Missing::NotHelper),
-        Missing::Type(types::Missing::ParameterHome),
-        Missing::Type(types::Missing::EveryCaller),
-        Missing::Type(types::Missing::VariableType),
-    ];
-
-    fn bit(self) -> u16 {
-        Self::ALL
-            .iter()
-            .position(|&one| one == self)
-            .map_or(0, |at| 1 << at)
-    }
-
-    fn as_str(self) -> &'static str {
-        match self {
-            Missing::ObjectType => "object-type",
-            Missing::ClassValue => "class-value",
-            Missing::BaseDefinition => "base-definition",
-            Missing::PointerValue => "pointer-value",
-            Missing::ExactFlow => "exact-flow",
-            Missing::Slot => "slot",
-            Missing::TableEnd => "table-end",
-            Missing::SlotRelocation => "slot-relocation",
-            Missing::Budget => "budget",
-            Missing::Type(missing) => missing.as_str(),
-        }
+    const fn bit(self) -> u16 {
+        1 << self as u16
     }
 }
+
+// Each reason has a bit of its own in the set.
+const _: () = assert!(Missing::ALL.len() <= u16::BITS as usize);
 
 /// Everything that an answer lacks.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 struct Lacks {
     refused: Assumptions,
-    others: u16,
+    own: u16,
+    types: MissingSet,
 }
 
 impl Lacks {
     fn with(self, one: Missing) -> Self {
         Self {
-            others: self.others | one.bit(),
+            own: self.own | one.bit(),
             ..self
         }
     }
 
-    fn has(self, one: Missing) -> bool {
-        self.others & one.bit() != 0
-    }
-
     fn with_type(self, missing: MissingSet) -> Self {
-        missing.iter().map(Missing::Type).fold(self, Self::with)
+        Self {
+            types: self.types.union(missing),
+            ..self
+        }
     }
 
     fn refusing(self, refused: Assumptions) -> Self {
@@ -331,11 +284,12 @@ impl Lacks {
     }
 
     fn names(self) -> impl Iterator<Item = &'static str> {
-        let others = Missing::ALL
+        let own = Missing::ALL
             .into_iter()
-            .filter(move |&one| self.others & one.bit() != 0)
+            .filter(move |&one| self.own & one.bit() != 0)
             .map(Missing::as_str);
-        self.refused.names().chain(others)
+        let types = self.types.iter().map(types::Missing::as_str);
+        self.refused.names().chain(own).chain(types)
     }
 }
 
