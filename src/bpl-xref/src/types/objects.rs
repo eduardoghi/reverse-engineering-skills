@@ -365,7 +365,9 @@ impl<'w, 's, 'a> ObjectReader<'w, 's, 'a> {
             };
         }
         if let Some(reason) = reason {
-            return Ok(*self.answers.get(self.stopped[reason as usize].0));
+            let stop = self.answers.get(self.stopped[reason as usize].0);
+            // Each side of a conflict rests on the flow of the list too.
+            return Ok(stop.under(Basis::on(asked.program)));
         }
         let found = self.found(trace, read, budget)?;
         if found.hint().is_some_and(|(found, _)| *found == Type::NONE) {

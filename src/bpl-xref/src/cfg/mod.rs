@@ -637,11 +637,12 @@ impl Flow {
     /// region normally is not told apart. A frame opened by a called routine
     /// counts as one the flow does not hold where the function unlinks it
     /// outside of the recognized frames, so a Delphi constructor that unlinks
-    /// the frame of `ClassCreate` is never exhaustive. A frame that shows no
-    /// transition is not seen, and neither is its handler. It may be linked
-    /// without a write through `fs`, linked inside a recognized frame, where
-    /// the write looks like its unlinking, or opened by a called routine and
-    /// unlinked inside a recognized frame, by another routine or never.
+    /// the frame of `ClassCreate` is never exhaustive. The flow does not show
+    /// the handler of a frame that is linked without a write through `fs`, of
+    /// one that is linked inside a recognized frame, where the write looks
+    /// like its unlinking, of one whose handler is replaced after it is
+    /// linked, nor of one that a called routine opens, unless the function
+    /// unlinks it outside of the recognized frames.
     pub fn exhaustive(&self) -> bool {
         let options = self.key.options;
         options.include_exceptions

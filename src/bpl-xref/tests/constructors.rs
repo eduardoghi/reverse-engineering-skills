@@ -457,12 +457,23 @@ fn a_frame_for_each_mode_is_what_the_supposition_leaves_out() {
     }
 }
 
-/// The engine supposes that the flow shows every frame with a handler in the function. Here `body`
-/// has the frame of H linked in a way that the flow does not show, and fails. H puts 2 in EDI and
-/// goes on at `read`, where the engine says that EDI is 1, in a constructor and in a function with
-/// the same body that is none. The test keeps a supposition, and not a fact.
+/// The engine supposes that the flow shows every handler in the function. Here `body` has a frame
+/// with one that the flow does not show, and fails. The handler is H, which unlinks the frame, or S,
+/// which leaves it linked. It puts 2 in EDI and goes on at `read`, where the engine says that EDI is
+/// 1, in a constructor and in a function with the same body that is none. The test keeps a
+/// supposition, and not a fact.
 fn does_not_see_the_handler(body: fn(&mut Code)) {
-    for (constructor, program) in [(true, SUPPOSED), (false, ProgramSet::EMPTY)] {
+    does_not_see_the_handler_in(&[true, false], body);
+}
+
+/// The same, in a constructor for `true` and in a function that is none for `false`.
+fn does_not_see_the_handler_in(forms: &[bool], body: fn(&mut Code)) {
+    for &constructor in forms {
+        let program = if constructor {
+            SUPPOSED
+        } else {
+            ProgramSet::EMPTY
+        };
         let mut code = Code::default();
         // push ebp; mov ebp, esp; push ebx; push esi; push edi
         code.place("start");
@@ -486,6 +497,15 @@ fn does_not_see_the_handler(body: fn(&mut Code)) {
         // mov ebp, [edx+8]; mov esi, [edx+0Ch]; mov ebx, [edx+10h]; lea esp, [edx+14h]; jmp read
         code.put(&[0x8b, 0x6a, 8, 0x8b, 0x72, 0x0c, 0x8b, 0x5a, 0x10]);
         code.put(&[0x8d, 0x62, 0x14]).jump("read");
+        // mov edx, [esp+8]; mov edi, 2
+        code.place("S")
+            .put(&[0x8b, 0x54, 0x24, 8, 0xbf, 2, 0, 0, 0]);
+        // mov ebp, [edx+8]; mov esi, [edx+0Ch]; mov ebx, [edx+10h]; mov esp, edx; jmp read
+        code.put(&[0x8b, 0x6a, 8, 0x8b, 0x72, 0x0c, 0x8b, 0x5a, 0x10]);
+        code.put(&[0x8b, 0xe2]).jump("read");
+        // mov dword [esp+8], S; ret
+        code.align().place("replace it");
+        code.address(&[0xc7, 0x44, 0x24, 8], "S").put(&[0xc3]);
         // pop ecx; pop dword fs:[0]; add esp, 10h; jmp ecx
         code.align().place("unlink it");
         code.put(&[
@@ -496,13 +516,17 @@ fn does_not_see_the_handler(body: fn(&mut Code)) {
             file: code.image(true).build(),
             code,
         };
-        let queries = ["read", "H"].map(|place| world.point("start", place, EDI));
+        let queries = ["read", "H", "S"].map(|place| world.point("start", place, EDI));
         world.session(SUPPOSED, CfgLimits::default(), |mut analysis| {
             let answers = values(&mut analysis, &queries);
             assert_eq!(answers[0].assert_under(program), Some(&Value::Const(1)));
             assert_eq!(answers[0].program(), program);
             let unseen = Evidence::NotAnalyzed(NotAnalyzed::NotInFlow);
-            assert_eq!(answers[1].evidence(), unseen);
+            assert!(
+                answers[1..]
+                    .iter()
+                    .all(|answer| answer.evidence() == unseen)
+            );
         });
     }
 }
@@ -552,8 +576,37 @@ fn a_frame_of_a_called_routine_that_a_try_hides_is_supposed_not_to_exist() {
     });
 }
 
-/// The path that links the frame ends in a call that raises, so no instruction unlinks it, and
-/// what `constructor-frame` says is true here too.
+/// The function replaces the handler in the frame of a `try` of its own, or a routine that it calls
+/// does.
+#[test]
+fn a_handler_that_replaces_another_is_supposed_not_to_exist() {
+    does_not_see_the_handler(|code| {
+        // push ebx; push esi
+        code.put(&[0x53, 0x56]);
+        opens_a_frame(code, "K");
+        // mov dword [esp+4], S; mov eax, [0]
+        code.address(&[0xc7, 0x44, 0x24, 4], "S");
+        code.put(&[0xa1, 0, 0, 0, 0]).place("read");
+        closes_a_frame(code, ["K", "finally", "next"]);
+        // add esp, 8
+        code.put(&[0x83, 0xc4, 8]);
+    });
+    does_not_see_the_handler(|code| {
+        // push ebx; push esi
+        code.put(&[0x53, 0x56]);
+        opens_a_frame(code, "K");
+        // call replace it; mov eax, [0]
+        code.call("replace it");
+        code.put(&[0xa1, 0, 0, 0, 0]).place("read");
+        closes_a_frame(code, ["K", "finally", "next"]);
+        // add esp, 8
+        code.put(&[0x83, 0xc4, 8]);
+    });
+}
+
+/// No instruction unlinks the frame. The path that links it ends in a call that raises, and what
+/// `constructor-frame` says is true here too, or the function returns with it linked, and
+/// `constructor-frame` says that no constructor does so.
 #[test]
 fn a_frame_of_a_called_routine_that_is_never_unlinked_is_supposed_not_to_exist() {
     does_not_see_the_handler(|code| {
@@ -563,6 +616,10 @@ fn a_frame_of_a_called_routine_that_is_never_unlinked_is_supposed_not_to_exist()
         // mov eax, edi; call raise
         code.place("read").put(&[0x8b, 0xc7]).call("raise");
         code.place("next");
+    });
+    does_not_see_the_handler_in(&[false], |code| {
+        links_the_frame_of_h(code);
+        code.place("read");
     });
 }
 

@@ -2169,6 +2169,50 @@ fn a_type_inside_a_constructor_supposes_its_frame() {
     });
 }
 
+/// Each side of a conflict supposes what the analysis of the flow does, as a type does.
+#[test]
+fn a_conflict_inside_a_constructor_supposes_its_frame() {
+    let mut app = Package::new("app.bpl");
+    let made = classes(&mut app);
+    let fields = app.fields(&[(8, "Again", made.other.cell)]);
+    let below = app.class(ClassParts {
+        name: b"TBelow",
+        parent: made.one.cell,
+        fields,
+        ..ClassParts::default()
+    });
+    let run = app.method();
+    app.export("@Unit@TBelow@", below.vmt);
+    app.export("@Unit@TBelow@Run$qqrv", run);
+    with_reader(&[app.build()], |mut reader| {
+        let field = [(1, load(entry(EAX), 8))];
+        for program in [
+            ProgramSet::EMPTY,
+            ProgramSet::of(Supposition::ConstructorFrame),
+        ] {
+            let read = AskedValue {
+                program,
+                ..asked(from(&[1]))
+            };
+            let all = list(run, &[], &field).origins().to_vec();
+            let budget = &mut Budget::default();
+            let trace = Trace::new(Va(run.into()), vec![read], all, budget).unwrap();
+            let TypeEvidence::Conflict { first, second } = reader.answers(&trace)[0].evidence()
+            else {
+                panic!()
+            };
+            let own = ProgramSet::of(Supposition::Declared);
+            let own = own.union(ProgramSet::of(Supposition::PublishedField));
+            for side in [first, second] {
+                let ConflictSide::Typed { basis, .. } = side else {
+                    panic!("{side:?}")
+                };
+                assert_eq!(basis, Basis::on(own.union(program)));
+            }
+        }
+    });
+}
+
 /// What says what a routine receives is the record, the names, or both when
 /// it is not known which of them counts.
 #[test]

@@ -742,8 +742,9 @@ who calls the function.
 - An exact class has no field past the size of its objects, and two published fields with different
   classes at one offset contradict each other. Both are conflicts, and none is chosen.
 - Inside a class constructor every type supposes `constructor-frame` besides its own suppositions
-  (Local dataflow). The object that the constructor makes has none, since one of the two ways to it
-  is the result of `@ClassCreate`, a call that these rules say nothing of.
+  (Local dataflow), and so does each side of a conflict. The object that the constructor makes has no
+  type, since one of the two ways to it is the result of `@ClassCreate`, a call that these rules say
+  nothing of.
 
 The definitions of a loop read each other. They start with no value and each one is read again when
 one that it reads changes, so the types are the smallest that agree with all. Each alternative of a
@@ -1529,8 +1530,9 @@ Nothing in the map tells about these, unless the flow also has one of the above:
 - code whose address the flow holds and does not explore, as with a `push` of it
   followed by `ret`, `retf` or `iretd`;
 - the handler of a frame that is linked without a write through `fs`, that is
-  linked inside a recognized frame, where the write looks like its unlinking, or
-  that a called routine opens and the flow does not unlink outside of one;
+  linked inside a recognized frame, where the write looks like its unlinking,
+  whose handler is replaced after it is linked, or that a called routine opens
+  and the flow does not unlink outside of one;
 - the code after a call to a routine that is taken as one that does not return,
   and does;
 - the code after a fault that the handler of another function resumes.
@@ -1809,16 +1811,17 @@ It does not prove that an absent address is data, that no other function holds
 it, that every function of the image was recovered, or that exceptional
 execution is fully described.
 
-Some frames show no transition at all. The flow may be exhaustive without their
-handlers, and then what the dataflow says of the function may be false for an
-execution that comes back from one:
+The flow does not show the handler of every frame. It may be exhaustive without
+one, and then what the dataflow says of the function may be false for an
+execution that comes back from that handler. The frames are these:
 
 - a frame that is linked without a write through `fs`;
 - one that is linked inside a recognized frame, where the write looks like its
   unlinking;
-- one that a called routine opens, when the function unlinks it inside a
-  recognized frame, when another called routine unlinks it, as in the code of
-  the Microsoft compiler, or when the path never returns.
+- one whose handler is replaced after it is linked;
+- one that a called routine opens, unless the function unlinks it outside of the
+  recognized frames. In the code of the Microsoft compiler another called routine
+  unlinks it.
 
 `FlowOptions::LOCATE` is the profile of the location queries, shared so they
 reuse the same cached flows. It has the default limits and recovers exception
