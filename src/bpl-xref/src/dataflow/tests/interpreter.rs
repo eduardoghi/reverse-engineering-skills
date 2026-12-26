@@ -413,7 +413,6 @@ pub(super) fn build(
             program.succs.push(Succ {
                 target,
                 exceptional,
-                ebp_at: None,
             });
         }
         program.blocks.push(Block {
@@ -422,6 +421,7 @@ pub(super) fn build(
             first_succ,
             succs: program.succs.len() as u32 - first_succ,
             return_pop: None,
+            saves_ebp: None,
         });
         code.push(instructions);
     }

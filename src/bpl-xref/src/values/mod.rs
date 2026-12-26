@@ -54,7 +54,7 @@ use crate::abi::{BodyReader, EffectCache};
 use crate::analysis::FlowTables;
 use crate::cfg::{
     CallRef, CfgBudget, CfgError, CfgStop, Flow, FlowCache, FlowFailure, FlowKey, FlowOptions,
-    FlowStatus, WorkKind, search_work as searched,
+    FlowStatus, FrameKind, WorkKind, search_work as searched,
 };
 pub(crate) use crate::dataflow::points::Buffers;
 use crate::dataflow::points::{self, Finder, Located, Position, Read, Reads, Wanted};
@@ -140,8 +140,9 @@ pub(crate) struct ValueSession {
     pub(crate) definitions: DefinitionStats,
     /// The calls of a function that still need preparation.
     calls: Vec<CallRef>,
-    /// The stubs of the try/finally frames of a function.
-    stubs: Vec<u32>,
+    /// The stubs of the exception frames of a function whose routine still
+    /// has to show its bytes.
+    stubs: Vec<(u32, FrameKind)>,
 }
 
 impl ValueSession {
@@ -398,16 +399,16 @@ fn answer(
         };
     }
 
-    // Three passes over the calls and the stubs of the try/finally frames,
-    // each a search among the effects, two to list the targets not prepared
-    // yet and one for the quota that their effects owe, after the
-    // preparation adds at most one effect per call and two per stub.
+    // Three passes over the calls and the stubs of the exception frames, each
+    // a search among the effects, two to list the targets not prepared yet
+    // and one for the quota that their effects owe, after the preparation
+    // adds at most one effect per call and one per stub.
     let calls = flow.calls.len();
-    let stubs = EffectCache::finally_stubs(flow).count();
+    let stubs = EffectCache::handler_stubs(flow).count();
     let work = cfg.session_work();
     let scanned = cfg.charge_work(
         CALL_PASSES
-            .saturating_mul(session.effects.search_work(calls + 2 * stubs))
+            .saturating_mul(session.effects.search_work(calls + stubs))
             .saturating_mul((calls + stubs) as u64),
         WorkKind::Query,
     );
@@ -426,7 +427,7 @@ fn answer(
         );
     }
     session.stubs.clear();
-    session.stubs.extend(EffectCache::finally_stubs(flow));
+    session.stubs.extend(EffectCache::handler_stubs(flow));
     let needed = flow
         .calls
         .iter()
@@ -471,17 +472,7 @@ fn answer(
                 cfg,
                 &session.calls,
             )
-            .and_then(|()| {
-                session.effects.prepare_handlers(
-                    image,
-                    index,
-                    tables.exports,
-                    imports,
-                    cache,
-                    cfg,
-                    &session.stubs,
-                )
-            });
+            .and_then(|()| session.effects.prepare_handlers(image, cfg, &session.stubs));
         session.stats.prepare_work += cfg.session_work() - work;
         prepared?;
         let key = FlowKey {
@@ -638,7 +629,8 @@ pub(crate) fn analyse(
             };
             let formed = form(budget, placed, solution)?;
             if formed.is_ok() && observer.reader.needs_dataflow() {
-                observer.proof = dataflow::kept_in_program(budget, flow, program, solution);
+                let proof = dataflow::kept_in_program(budget, flow, program, solution);
+                observer.proof = Some(proof);
             }
             Ok(Ok(formed))
         },

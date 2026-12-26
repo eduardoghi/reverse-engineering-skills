@@ -42,9 +42,12 @@ pub enum Hypothesis {
     /// kept across a write through such a pointer, or across a call that
     /// may write through one, depends on it.
     NoAlias,
-    /// The RTL routine that runs a finally handler gives it the frame
-    /// pointer that the exception frame saved (H-EBP-HANDLER), only with the
-    /// evidence of the measured RTL table for that routine.
+    /// The RTL routine that runs a handler of an exception frame gives it the
+    /// word that the function pushed as its EBP when it opened the frame, and
+    /// nothing changed that word (H-EBP-HANDLER). `TryFinallyExit` runs the
+    /// finally body with the EBP of its caller, so the function also reaches
+    /// it with the EBP that the frame saved. Only a routine known by its name,
+    /// or by its bytes up to where it gives control to the handler, has it.
     EbpHandler,
 }
 

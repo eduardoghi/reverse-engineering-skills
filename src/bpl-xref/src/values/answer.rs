@@ -299,7 +299,7 @@ pub enum Evidence {
     /// `RtlMeasured` for a measure of the RTL, `AbiBodyUnderAbi` for a body
     /// read under the convention, `AbiAssumed` for the convention alone,
     /// `NoAlias` for an incoming argument kept across a store through a
-    /// pointer, `EbpHandler` for the frame pointer of a finally body), those
+    /// pointer, `EbpHandler` for the frame pointer of a handler), those
     /// of EBP included for a position of the frame. For the calls crossed
     /// they give every kind of evidence that the value rests on, and not
     /// which calls those are. That identity is left out on purpose, so the
