@@ -91,6 +91,9 @@ pub struct Parameter {
     pub offset: i32,
 }
 
+/// The flag of a plug-in that the runtime loads before the first instruction.
+pub const PLUGIN_LOADED: i16 = 0;
+
 pub struct Plugin {
     pub flag: i16,
     pub library: i32,

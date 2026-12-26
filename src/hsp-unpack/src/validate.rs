@@ -68,7 +68,12 @@ fn required(name: &str) -> &'static [usize] {
 }
 
 /// Checks one instruction, its first token and the ones up to the next instruction.
-pub fn check(mnemonics: &Mnemonics, head: &Token, tokens: &[Token], has_successor: bool) -> Check {
+pub fn check(
+    mnemonics: &Mnemonics,
+    head: &Token,
+    tokens: &[Token],
+    successor: Option<&Token>,
+) -> Check {
     let (kind, value) = (head.kind, head.value);
     if matches!(
         kind,
@@ -78,6 +83,9 @@ pub fn check(mnemonics: &Mnemonics, head: &Token, tokens: &[Token], has_successo
             "operand token used as an instruction at CS byte offset {}",
             head,
         );
+    }
+    if let Some(token) = tokens.iter().find(|token| token.kind == CMPCMD) {
+        return problem("conditional used as an operand at CS byte offset {}", token);
     }
     let is_call = matches!(kind, MODCMD | DLLFUNC) || kind == DLLCTRL && value >= COM_FINFO_OFFSET;
     let is_assignment = matches!(kind, VAR | STRUCT);
@@ -91,7 +99,7 @@ pub fn check(mnemonics: &Mnemonics, head: &Token, tokens: &[Token], has_successo
     }
     if kind == CMPCMD && value == 0 {
         check_first_expression(head, &operands)?;
-        if !has_successor {
+        if successor.is_none() {
             let text = "incomplete CS conditional at byte offset {} with no next instruction";
             return problem(text, head);
         }
@@ -107,8 +115,15 @@ pub fn check(mnemonics: &Mnemonics, head: &Token, tokens: &[Token], has_successo
     }
     match opcode.and_then(|opcode| opcode.name) {
         None => Ok(()),
+        // code_getlb takes a direct label without looking at the comma that may come before it.
+        // The runtime fails on what follows the one of a gosub, when the subroutine returns.
+        Some(name @ ("goto" | "gosub"))
+            if starts_with_label(&operands) && (name == "goto" || operands.len() == 1) =>
+        {
+            Ok(())
+        }
         Some("goto" | "gosub") => {
-            // code_getlb reads either a direct label or a label-valued expression.
+            // Without a direct label it reads a label-valued expression.
             check_first_expression(head, &operands)?;
             match &operands[..] {
                 [only] if matches!(only.kind, INUM | DNUM | STRING) => problem(
@@ -118,8 +133,22 @@ pub fn check(mnemonics: &Mnemonics, head: &Token, tokens: &[Token], has_successo
                 _ => Ok(()),
             }
         }
+        // The runtime takes the goto after `onclick :` for an operand.
+        Some(name)
+            if is_event(name) && tokens.is_empty() && successor.is_some_and(Token::is_jump) =>
+        {
+            Ok(())
+        }
         Some(name) => check_required(head, name, &operands),
     }
+}
+
+fn is_event(name: &str) -> bool {
+    matches!(name, "onexit" | "onerror" | "onkey" | "onclick" | "oncmd")
+}
+
+fn starts_with_label(operands: &[Token]) -> bool {
+    operands.first().is_some_and(|first| first.kind == LABEL)
 }
 
 fn check_required(head: &Token, name: &str, mut operands: &[Token]) -> Check {
@@ -129,12 +158,12 @@ fn check_required(head: &Token, name: &str, mut operands: &[Token]) -> Check {
     }
     if let [first, rest @ ..] = operands
         && first.is_jump()
-        && matches!(
-            name,
-            "button" | "onexit" | "onerror" | "onkey" | "onclick" | "oncmd"
-        )
+        && (is_event(name) || name == "button")
     {
         operands = rest;
+    }
+    if is_event(name) && starts_with_label(operands) {
+        return Ok(());
     }
     // The compiler places the internal loop label or mcall receiver immediately before the first
     // comma-delimited operand.

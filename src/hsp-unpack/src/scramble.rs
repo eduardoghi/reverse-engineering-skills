@@ -112,6 +112,15 @@ pub fn runtime_reads(stored: &[u8], size: u64, keys: Option<[Key; 2]>) -> bool {
     })
 }
 
+/// Whether the program reads as a script an .ax that decodes to one. It takes a file without the mark
+/// as stored, and `keys` are missing when the runtime doesn't show its own.
+pub fn is_read_as_script(stored: &[u8], is_marked: bool, keys: Option<[Key; 2]>) -> bool {
+    if !is_marked {
+        return stored.starts_with(&SCRIPT_ID);
+    }
+    keys.is_some_and(|keys| runtime_reads(stored, stored.len() as u64, Some(keys)))
+}
+
 /// Decodes a script in place, or says why it isn't one. The key is one of the runtime or, when none
 /// of these decodes it, the one that the known start of the script gives.
 ///

@@ -1,11 +1,13 @@
 //! Listing of the bytecode, one line for each token.
 
+use std::cell::Cell;
 use std::fmt::{self, Write as _};
 use std::io::Write;
 
-use crate::ax::{LIBDAT_COM, Script};
+use crate::ax::{LIBDAT_COM, PLUGIN_LOADED, Plugin, Script};
 use crate::bytes::i32_at;
 use crate::common::{float, quote};
+use crate::counted;
 use crate::error::Result;
 use crate::mnemonics::Mnemonics;
 use crate::output::Output;
@@ -27,7 +29,20 @@ pub struct Disassembly<'s, 'a> {
     /// One bit for each word of CS, set where an instruction starts.
     starts: Vec<u64>,
     /// Offset of each instruction with a problem, in order.
-    pub problems: Vec<(u32, Problem)>,
+    problems: Vec<(u32, Problem)>,
+    unread: Unread,
+}
+
+/// What the listing can't tell, counted as its lines come out.
+#[derive(Default)]
+struct Unread {
+    opcodes: Cell<u64>,
+    references: Cell<u64>,
+    of_plugins: Cell<u64>,
+}
+
+fn count(what: &Cell<u64>) {
+    what.set(what.get() + 1);
 }
 
 impl<'s, 'a> Disassembly<'s, 'a> {
@@ -58,8 +73,7 @@ impl<'s, 'a> Disassembly<'s, 'a> {
             operands.extend(std::iter::from_fn(|| {
                 tokens.next_if(|token| !token.has(STATEMENT))
             }));
-            let has_successor = tokens.peek().is_some();
-            if let Err(problem) = check(&mnemonics, &head, &operands, has_successor) {
+            if let Err(problem) = check(&mnemonics, &head, &operands, tokens.peek()) {
                 problems.push((head.offset, problem));
             }
         }
@@ -69,7 +83,46 @@ impl<'s, 'a> Disassembly<'s, 'a> {
             mnemonics,
             starts,
             problems,
+            unread: Unread::default(),
         })
+    }
+
+    /// A note on the opcodes of plug-ins in the listing, once it is written.
+    pub fn note(&self) -> Option<String> {
+        let count = self.unread.of_plugins.get();
+        (count > 0).then(|| {
+            let opcodes = counted(count, "opcode");
+            format!(
+                "{opcodes} of plug-ins in the listing. Only the DLL of each plug-in tells what its \
+                 opcodes do"
+            )
+        })
+    }
+
+    /// Fails if the listing marked anything, once it is written.
+    pub fn finish(&self) -> Result<()> {
+        let problems =
+            counted(self.problems.len() as u64, "instruction") + " with operand problems";
+        let [opcodes, references] = [
+            (&self.unread.opcodes, "unknown opcode"),
+            (&self.unread.references, "invalid reference"),
+        ]
+        .map(|(count, noun)| (count.get(), counted(count.get(), noun)));
+        let found = [(self.problems.len() as u64, problems), opcodes, references];
+        let found: Vec<_> = found.into_iter().filter(|(count, _)| *count > 0).collect();
+        let Some(((_, last), others)) = found.split_last() else {
+            return Ok(());
+        };
+        let others: Vec<_> = others.iter().map(|(_, text)| text.as_str()).collect();
+        let and = if others.is_empty() { "" } else { " and " };
+        let others = others.join(", ");
+        Err(format!("the listing is incomplete, with {others}{and}{last}, marked in it").into())
+    }
+
+    /// Adds the mark of a reference that leads nowhere.
+    fn invalid(&self, out: &mut String, mark: &str) -> fmt::Result {
+        count(&self.unread.references);
+        out.write_str(mark)
     }
 
     pub fn write(&self, encoding: Encoding, out: &mut Output<impl Write>) -> Result<()> {
@@ -141,12 +194,15 @@ impl<'s, 'a> Disassembly<'s, 'a> {
                 (_, OPEN | CLOSE | OPEN_STRUCT | CLOSE_STRUCT | OMITTED) => {
                     out.write_char(char::from_u32(value).unwrap_or_default())
                 }
-                _ => write!(out, "unknown mark {value:#x}"),
+                _ => {
+                    count(&self.unread.opcodes);
+                    write!(out, "unknown mark {value:#x}")
+                }
             },
             VAR => {
                 write!(out, "var[{value}]")?;
                 if i64::from(value) >= i64::from(self.script.variables) {
-                    out.write_str(" (invalid variable index)")?;
+                    self.invalid(out, " (invalid variable index)")?;
                 }
                 Ok(())
             }
@@ -155,7 +211,7 @@ impl<'s, 'a> Disassembly<'s, 'a> {
                 write!(out, "DS+{value:#x} ")?;
                 match self.references.literal(self.script, value) {
                     Some(text) => quote(out, &encoding.decode(text)),
-                    None => out.push_str("(invalid string reference)"),
+                    None => self.invalid(out, "(invalid string reference)")?,
                 }
                 Ok(())
             }
@@ -164,7 +220,7 @@ impl<'s, 'a> Disassembly<'s, 'a> {
                 let bytes = self.script.data.get(value as usize..);
                 match bytes.and_then(<[u8]>::first_chunk) {
                     Some(bytes) => float(out, f64::from_le_bytes(*bytes)),
-                    None => out.push_str("(invalid double reference)"),
+                    None => self.invalid(out, "(invalid double reference)")?,
                 }
                 Ok(())
             }
@@ -175,9 +231,18 @@ impl<'s, 'a> Disassembly<'s, 'a> {
                 self.push_call(out, kind, value - COM_FINFO_OFFSET)
             }
             _ => {
-                match self.mnemonics.get(kind, value) {
-                    Some(opcode) => out.push_str(&opcode.description),
-                    None => write!(out, "unknown opcode {value:#x}")?,
+                match (self.mnemonics.get(kind, value), self.plugin(kind)) {
+                    (Some(opcode), _) => out.push_str(&opcode.description),
+                    (None, Some(plugin)) => {
+                        count(&self.unread.of_plugins);
+                        out.push_str("plug-in ");
+                        self.push_name(out, plugin.library, "");
+                        write!(out, " opcode {value:#x}")?;
+                    }
+                    (None, None) => {
+                        count(&self.unread.opcodes);
+                        write!(out, "unknown opcode {value:#x}")?;
+                    }
                 }
                 if let Some(skip) = token.skip {
                     write!(out, " skip {skip} words -> ")?;
@@ -195,6 +260,14 @@ impl<'s, 'a> Disassembly<'s, 'a> {
         }
     }
 
+    /// The plug-in whose opcodes have this type. The runtime gives each #regcmd the next one
+    /// (Hsp3ExtAddPlugin in hsp3extlib.cpp).
+    fn plugin(&self, kind: u16) -> Option<&Plugin> {
+        let index = usize::from(kind).checked_sub(TYPES.len())?;
+        let plugin = self.script.plugins.get(index)?;
+        (plugin.flag == PLUGIN_LOADED).then_some(plugin)
+    }
+
     fn push_target(&self, out: &mut String, offset: i64) -> fmt::Result {
         let is_start = u32::try_from(offset).is_ok_and(|offset| {
             let (word, bit) = start_bit(offset);
@@ -204,7 +277,8 @@ impl<'s, 'a> Disassembly<'s, 'a> {
             return write!(out, "CS+0x{offset:08x}");
         }
         let sign = if offset < 0 { "-" } else { "" };
-        write!(out, "invalid CS target {sign}{:#x}", offset.unsigned_abs())
+        let target = offset.unsigned_abs();
+        self.invalid(out, &format!("invalid CS target {sign}{target:#x}"))
     }
 
     fn push_label(&self, out: &mut String, index: i64) -> fmt::Result {
@@ -214,7 +288,7 @@ impl<'s, 'a> Disassembly<'s, 'a> {
                 write!(out, "OT[{index}] -> ")?;
                 self.push_target(out, i64::from(i32_at(words, 0)) * 2)
             }
-            None => write!(out, "OT[{index}] (invalid label index)"),
+            None => self.invalid(out, &format!("OT[{index}] (invalid label index)")),
         }
     }
 
@@ -224,7 +298,7 @@ impl<'s, 'a> Disassembly<'s, 'a> {
         }
         write!(out, "MINFO[{value}] ")?;
         let Some(parameter) = self.script.parameters.get(value as usize) else {
-            return out.write_str("(invalid parameter index)");
+            return self.invalid(out, "(invalid parameter index)");
         };
         let (kind, subid, offset) = (parameter.kind, parameter.subid, parameter.offset);
         if kind != STRUCT_TAG {
@@ -238,7 +312,7 @@ impl<'s, 'a> Disassembly<'s, 'a> {
                 self.push_name(out, function.name, "");
                 Ok(())
             }
-            None => write!(out, "(invalid structure index FINFO[{subid}])"),
+            None => self.invalid(out, &format!("(invalid structure index FINFO[{subid}])")),
         }
     }
 
@@ -253,7 +327,7 @@ impl<'s, 'a> Disassembly<'s, 'a> {
     fn push_call(&self, out: &mut String, kind: u16, index: u32) -> fmt::Result {
         write!(out, "FINFO[{index}] ")?;
         let Some(function) = self.script.functions.get(index as usize) else {
-            return out.write_str("(invalid function index)");
+            return self.invalid(out, "(invalid function index)");
         };
         let library = self.script.library(function);
         match (kind, library, function.role()) {
@@ -284,7 +358,7 @@ impl<'s, 'a> Disassembly<'s, 'a> {
             }
             _ => {
                 let kind = TYPES.get(usize::from(kind)).copied().unwrap_or_default();
-                write!(out, "(invalid function kind for {kind})")
+                self.invalid(out, &format!("(invalid function kind for {kind})"))
             }
         }
     }
