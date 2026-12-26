@@ -672,7 +672,11 @@ impl<'a> Builder<'a, '_, '_> {
         match kind {
             FrameKind::Finally => {
                 // The second stub jump leads back to the finally body.
-                let body = direct_jump(self.bytes_at(after_stub), after_stub).unwrap_or(0);
+                let back = self.bytes_at(after_stub);
+                if back.first() == Some(&0xeb) {
+                    record.flags |= FRAME_SHORT_BACK;
+                }
+                let body = direct_jump(back, after_stub).unwrap_or(0);
                 if body >= handler || body < record.link_end {
                     record.reject(UnresolvedReason::ExceptionStub);
                     return Ok(record);

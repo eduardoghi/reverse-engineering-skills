@@ -479,6 +479,9 @@ pub const FRAME_HAS_ELSE: u8 = 0x10;
 /// Frame flag. The normal exit of the finally frame is not in the flow, so
 /// `cont_rva` is not a successor.
 pub const FRAME_CONT_UNREACHED: u8 = 0x20;
+/// Frame flag. The finally stub leads back to the body with a short `jmp`, so
+/// it has 7 bytes and not 10.
+pub const FRAME_SHORT_BACK: u8 = 0x40;
 /// `ExceptionFrame::parent` of an outermost frame.
 pub const NO_PARENT: u16 = u16::MAX;
 

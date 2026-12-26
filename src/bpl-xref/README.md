@@ -2137,8 +2137,10 @@ What every examined candidate says about the address is gathered first and
 decided together. A candidate holds the address in a block, in table data it
 recognized, or in the stub of an exception frame it recognized. A stub is
 structural evidence, not reach, since the flow pushes the stub start as a handler
-address and does not decode the stub. The owner of an address in the stub
-is linked to the frame (`Link::FrameStub`, against `Link::Flow` for an
+address and does not decode the stub. The stub of a `finally` frame holds its
+two jumps, and it ends where `jmp L` does, short or near. The owner of an
+address in the stub is linked to the frame (`Link::FrameStub`, against
+`Link::Flow` for an
 address that a block or table of the flow holds). At the stub start, the
 Locator decodes the first instruction under the re-decode quota, and the site
 is confirmed (`SiteProof::FrameStub`, against `SiteProof::Flow`) only when

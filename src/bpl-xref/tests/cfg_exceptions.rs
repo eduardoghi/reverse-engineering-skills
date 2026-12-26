@@ -11,9 +11,9 @@ use bpl_xref::cfg::{
     CfgBudget, CfgLimits, CfgResource, DataKind, DataRange, EDGE_CONDITIONAL_FALSE,
     EDGE_CONDITIONAL_TRUE, EDGE_EXC_HANDLER, EDGE_EXC_RETURN, EDGE_FLAG_REGION_SUMMARY, EDGE_NEXT,
     EDGE_TABLE_CASE, EDGE_UNCONDITIONAL, Edge, ExceptionFrame, FRAME_CONT_UNREACHED,
-    FRAME_HAS_ELSE, FRAME_INDIRECT_TERMINAL, FRAME_REGION_APPROX, FRAME_STUB_BY_NAME,
-    FRAME_STUB_BY_SIGNATURE, FlowMetrics, FlowOptions, FlowStatus, FrameKind, JumpTable,
-    MAX_FRAME_DEPTH, MAX_ON_ENTRIES, NO_PARENT, OnEntry, PartialReason, UnresolvedEdge,
+    FRAME_HAS_ELSE, FRAME_INDIRECT_TERMINAL, FRAME_REGION_APPROX, FRAME_SHORT_BACK,
+    FRAME_STUB_BY_NAME, FRAME_STUB_BY_SIGNATURE, FlowMetrics, FlowOptions, FlowStatus, FrameKind,
+    JumpTable, MAX_FRAME_DEPTH, MAX_ON_ENTRIES, NO_PARENT, OnEntry, PartialReason, UnresolvedEdge,
     UnresolvedReason,
 };
 use bpl_xref::locate::{Coverage, DecodedAt, Exhaustion, Locator, Owner};
@@ -418,7 +418,7 @@ fn finally_adds_a_summary_edge_and_the_normal_exit() {
             parent: NO_PARENT,
             entries_len: 0,
             kind: FrameKind::Finally,
-            flags: FRAME_REGION_APPROX | FRAME_STUB_BY_SIGNATURE,
+            flags: FRAME_REGION_APPROX | FRAME_STUB_BY_SIGNATURE | FRAME_SHORT_BACK,
         }]
     );
     assert_eq!(

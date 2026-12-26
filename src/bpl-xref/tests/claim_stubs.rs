@@ -412,3 +412,95 @@ fn a_stub_start_of_a_weak_frame_keeps_an_exact_inside_reading() {
         }
     );
 }
+
+/// With a near jump back, the finally stub keeps its 10 bytes.
+#[test]
+fn a_near_finally_stub_has_ten_bytes() {
+    let mut code = Code::new(Mode::Signature);
+    code.at(FRAME, &[0x55, 0x8b, 0xec]);
+    let pc = code.open(FRAME + 3);
+    let pc = code.at(pc, &PROTECTED);
+    let push = code.close(pc);
+    let body = push + 5;
+    let terminal = code.at(body, &[0xb0, 0xb8, 0x90]);
+    code.at(terminal, &[0xc3]);
+    code.stub(HANDLER, Rtl::HandleFinally);
+    let cont = code.jmp(HANDLER + 5, body);
+    assert_eq!(cont, HANDLER + 10);
+    code.push(push, cont);
+    code.at(cont, &[0x5d, 0xc3]);
+    code.set_handler(FRAME + 3, HANDLER);
+    let data = image(&code, None);
+    let link = Link::FrameStub {
+        handler: va(HANDLER),
+    };
+    for claim in claims(&data, &code, &[va(HANDLER + 7), va(HANDLER + 9)]) {
+        assert_eq!(claim.owner.reached(), Some((va(FRAME), link)), "{claim:?}");
+    }
+}
+
+/// A finally stub at the end of the section, with its short jump back whole,
+/// cut after the opcode or absent. Only the whole one makes a frame.
+#[test]
+fn a_finally_stub_cut_by_the_end_of_the_section_is_no_frame() {
+    const START: u32 = 0x1fc0;
+    const END: u32 = TEXT_RVA + TEXT_RAW as u32;
+    for (handler, whole) in [(END - 7, true), (END - 6, false), (END - 5, false)] {
+        let mut code = Code::new(Mode::Signature);
+        code.at(START, &[0x55, 0x8b, 0xec]);
+        let pc = code.open(START + 3);
+        // Nops up to a jump to itself, so no continuation is needed.
+        let pad = handler - 17 - pc;
+        let pc = code.at(pc, &vec![0x90; pad as usize]);
+        let pc = code.at(pc, &[0xeb, 0xfe]);
+        let push = code.close(pc);
+        let body = push + 5;
+        assert_eq!(code.at(body, &[0x90, 0xc3]), handler);
+        code.push(push, handler + 7);
+        code.stub(handler, Rtl::HandleFinally);
+        let back = [0xeb, body.wrapping_sub(handler + 7) as u8];
+        let room = ((END - handler - 5) as usize).min(back.len());
+        code.at(handler + 5, &back[..room]);
+        code.set_handler(START + 3, handler);
+        let data = image(&code, None);
+        let [claim] = claims(&data, &code, &[va(handler)])[..] else {
+            unreachable!()
+        };
+        let link = Link::FrameStub {
+            handler: va(handler),
+        };
+        assert_eq!(
+            claim.owner.reached() == Some((va(START), link)),
+            whole,
+            "{handler:#x} {claim:?}"
+        );
+    }
+}
+
+/// A finally stub ends with its second jump, at 7 bytes when it is short and
+/// at 10 when it is near. No path of the protected body ends, so the flow does
+/// not read the continuation, which starts right after the stub.
+#[test]
+fn a_finally_stub_has_no_byte_after_its_second_jump() {
+    let link = Link::FrameStub {
+        handler: va(HANDLER),
+    };
+    for (near, len) in [(false, 7), (true, 10)] {
+        let mut code = Code::new(Mode::Signature);
+        // nop; nop; jmp to itself
+        frame(&mut code, &[0x90, 0x90, 0xeb, 0xfe]);
+        if near {
+            let body = HANDLER - 4;
+            let cont = code.jmp(HANDLER + 5, body);
+            code.push(body - 5, cont);
+            code.at(cont, &[0x5d, 0xc3]);
+        }
+        let end = HANDLER + len;
+        let data = image(&code, None);
+        let [last, after] = claims(&data, &code, &[va(end - 1), va(end)])[..] else {
+            unreachable!()
+        };
+        assert_eq!(last.owner.reached(), Some((va(FRAME), link)), "{last:?}");
+        assert_eq!(after.owner.reached(), None, "{after:?}");
+    }
+}
