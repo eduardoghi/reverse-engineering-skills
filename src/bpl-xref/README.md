@@ -95,8 +95,8 @@ exported name of their TResStringRec record. A literal has at most 65,536 charac
 ones are counted on stderr, by `str` and `flags` too, and so is a PChar of more than 4,095
 characters or a PWideChar of more than 4,096. They are all read to their end, to tell them from
 data, until what each kind of text has past its limit adds up to the size of the file. After
-that, as when many sections have the same bytes, a text counts as too long by its first bytes,
-which each address inside it reads again. A PChar with a letter outside ASCII is not
+that, as when sections share bytes, a literal counts as too long by its header and other texts
+by their first bytes, read again at each address. A PChar with a letter outside ASCII is not
 recognized. A file without a relocation directory uses
 the header scan and the aligned word-pair fallback for records. Such a file gets no PChar or
 PWideChar line from `strings`, nor a flag for one from `flags` without a range, and neither
