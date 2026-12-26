@@ -98,8 +98,11 @@ data, until what each kind of text has past its limit adds up to the size of the
 that, as when many sections have the same bytes, a text counts as too long by its first bytes,
 which each address inside it reads again. A PChar with a letter outside ASCII is not
 recognized. A file without a relocation directory uses
-the header scan and the aligned word-pair fallback for records. Malformed resources and
-records are skipped or reported as partial instead of hiding the usable entries.
+the header scan and the aligned word-pair fallback for records. Such a file gets no PChar or
+PWideChar line from `strings`, nor a flag for one from `flags` without a range, and neither
+command warns about it. With a range, `flags` reads a pointer at every address in it and still
+finds them. Malformed resources and records are skipped or reported as partial instead of
+hiding the usable entries.
 
 The resource walker is bounded by a per-directory entry
 count, a cumulative entry count, a depth limit and a cycle check per path. Metadata and
@@ -454,7 +457,8 @@ tables bound virtual slots and published tables, so a slot past the next structu
 not reported.
 
 The relocation state is kept in the index. An absent directory allows the aligned
-dword fallback. A present directory, even one that is damaged or has no readable
+dword fallback, and so does one of size 0, whatever its address, as the loader
+takes it. A present directory, even one that is damaged or has no readable
 bytes, is never silently replaced by that fallback. Partial relocations only expose
 validated records, and `vmt` reports the state and issue counts on stderr. Candidates
 also record whether they came from relocations or from the dword scan.

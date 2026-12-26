@@ -289,6 +289,10 @@ fn the_callbacks_of_the_loader_are_entries() {
     let list = BASE as u32 + 0x4c40;
     let (g, f) = (BASE as u32 + G, BASE as u32 + F);
     open(&tls(list, &[g, f]), OpenCause::LoaderEntry);
+    // Only relocations of size 0 are none, so the callbacks stay.
+    let mut data = tls(list, &[g, f]);
+    put32(&mut data, OPTIONAL + 96 + 9 * 8 + 4, 0);
+    open(&data, OpenCause::LoaderEntry);
     for data in [tls(list, &[g, 0, f]), tls(list, &[]), tls(0, &[f])] {
         assert_eq!(asked(&data, F), (CallerState::Closed, vec![CALLED]));
     }

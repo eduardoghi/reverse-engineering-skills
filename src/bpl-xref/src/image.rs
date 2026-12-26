@@ -565,13 +565,15 @@ impl<'a> PeView<'a> {
         }
     }
 
+    /// The data directory `index`, or `None` without one. Relocations of size
+    /// 0 are none, whatever their address, as the loader takes them.
     pub(crate) fn directory(&self, index: usize) -> Result<Option<Directory>> {
         let Some(dir) = self.directories.get(index) else {
             return Ok(None);
         };
         let rva = Rva(dir.virtual_address.get(LE));
         let size = dir.size.get(LE);
-        if rva.0 == 0 && size == 0 {
+        if size == 0 && (rva.0 == 0 || index == pe::IMAGE_DIRECTORY_ENTRY_BASERELOC) {
             Ok(None)
         } else if rva.0 == 0 {
             Err(Error::Malformed("directory size without an RVA"))

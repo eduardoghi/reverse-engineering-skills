@@ -245,6 +245,44 @@ fn a_table_that_is_empty_is_not_missing_from_the_answer() {
     }
 }
 
+/// Every command answers as for the file without the directory. The search for
+/// classes reads the directory apart from the parser of its entries.
+#[test]
+fn a_relocation_directory_without_a_size_answers_as_none() {
+    let probe = probe();
+    let mut data = probe.package.build();
+    let directory = RESOURCES + 3 * 8;
+    assert_ne!(data[directory..directory + 4], [0; 4]);
+    put32(&mut data, directory + 4, 0);
+    let file = File::new("sizeless-relocations", &data);
+    let sizeless: Vec<_> = probe
+        .commands()
+        .iter()
+        .map(|args| told(&file, args))
+        .collect();
+    put32(&mut data, directory, 0);
+    std::fs::write(&*file, &data).unwrap();
+    for (args, sizeless) in probe.commands().iter().zip(sizeless) {
+        assert_eq!(sizeless, told(&file, args), "{args:?}");
+    }
+}
+
+/// Only relocations of size 0 are none. A table of exports so declared stays
+/// damage, so that it does not vanish without a word.
+#[test]
+fn an_export_directory_without_a_size_is_damage() {
+    let mut data = probe().package.build();
+    let directory = RESOURCES - 2 * 8;
+    assert_ne!(data[directory..directory + 4], [0; 4]);
+    put32(&mut data, directory + 4, 0);
+    let file = File::new("sizeless-exports", &data);
+    let (status, _, stderr) = told(&file, &["strings", "{file}"]);
+    let said = stderr
+        .lines()
+        .any(|line| line == "bpl-xref: exports: invalid");
+    assert_eq!((status, said), (2, true), "{stderr}");
+}
+
 /// Each query finds nothing, with its last line on stderr.
 const ABSENT: &[(&[&str], &str)] = &[
     (&["str", "{file}", "absent"], "bpl-xref: no match"),
