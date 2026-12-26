@@ -2423,7 +2423,11 @@ answers depend on the set of addresses and the budget, not on their order.
   quota keeps a site with a start left out from any of this, a map stays and is
   counted as not checked, `no recovered code covers this address` and a bound
   that the bytes do not show become `not analyzed (work budget)`, and what the
-  bytes alone say (`no jump at`, `not a jump through a table`) stays.
+  bytes alone say (`no jump at`, `not a jump through a table`) stays. The kept
+  map no longer says `since no recovered code covers it`, but `since the budget
+  ParentWork ended before the flow of a function could answer`, with the quota
+  that ended. When not even the text of the first answers fits, the part that
+  still prints says the same of every address without an owner.
 - Two owners of the same strength print `owners disagree (0x... or 0x...)`,
   since the claim does not resolve a conflict and the bytes before the jump
   cannot see the entry of either flow.

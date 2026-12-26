@@ -149,7 +149,12 @@ pub enum CaseEvidence {
     PartialFlow { start: Va, weakness: Weakness },
     /// Read from the bytes before the jump, which no recovered flow covers.
     /// `nearest` is the nearest candidate start, not checked to reach it.
-    Unanchored { nearest: Option<Va> },
+    /// `cut` is the quota that kept the flow of a function from answering,
+    /// so that nothing says that none covers the jump.
+    Unanchored {
+        nearest: Option<Va>,
+        cut: Option<Exhaustion>,
+    },
 }
 
 /// Why the arithmetic before the comparison is unknown.
@@ -447,13 +452,19 @@ type Text<'t, 'a, 'b> = dyn FnMut(&mut Analysis<'a, 'b>, usize, &CaseOutcome, &m
 type Unchecked = Option<(u64, Exhaustion)>;
 
 /// What a quota that keeps a site from being answered again does to its
-/// answer. A map states something, so it stays and is counted. An answer that
+/// answer. A map states something, so it stays and is counted, and its
+/// evidence no longer says that no code covers it. An answer that
 /// found no code or no bound gives way, since the flow of a function could
 /// answer it. The others are facts of the bytes at the site, which no flow
 /// denies, so they stay.
 fn cut(outcome: &mut Option<CaseOutcome>, cause: Exhaustion, unchecked: &mut Unchecked) {
     match outcome {
-        Some(CaseOutcome::Map(_)) => unchecked.get_or_insert((0, cause)).0 += 1,
+        Some(CaseOutcome::Map(map)) => {
+            if let CaseEvidence::Unanchored { cut, .. } = &mut map.evidence {
+                cut.get_or_insert(cause);
+            }
+            unchecked.get_or_insert((0, cause)).0 += 1;
+        }
         Some(other @ (CaseOutcome::NotRecovered { .. } | CaseOutcome::NoBound)) => {
             *other = CaseOutcome::NotAnalyzed(cause);
         }
@@ -638,13 +649,13 @@ pub(crate) fn answers<'a, 'b>(
     analysis.budget().allocate(&mut outcomes, sites.len())?;
     let position = |site: Va| order.partition_point(|&at| sites[at] < site);
     let mut trial = analysis.budget().trial();
-    let written = sites.iter().enumerate().all(|(at, &site)| {
+    let written = sites.iter().enumerate().try_for_each(|(at, &site)| {
         distinct[position(site)]
             .as_ref()
-            .is_none_or(|outcome| text(analysis, at, outcome, &mut trial).is_ok())
+            .map_or(Ok(()), |outcome| text(analysis, at, outcome, &mut trial))
     });
     let mut paid = None;
-    if written {
+    if written.is_ok() {
         analysis.budget().charge_trial(&trial)?;
         paid = Some(trial.used());
     }
@@ -677,6 +688,16 @@ pub(crate) fn answers<'a, 'b>(
         // The sites that a quota kept from the second examination.
         for (outcome, &at) in distinct.iter_mut().zip(&order) {
             if let OwnerClaim::NotAnalyzed { cause, .. } = claims.claims[at].owner {
+                cut(outcome, cause, &mut unchecked);
+            }
+        }
+    }
+    // Without room for that text there is no second examination, and the part
+    // that still prints may not deny that code covers an address that none
+    // looked at again.
+    if let Err(cause) = written {
+        for (outcome, &at) in distinct.iter_mut().zip(&order) {
+            if matches!(claims.claims[at].owner, OwnerClaim::NotRecovered { .. }) {
                 cut(outcome, cause, &mut unchecked);
             }
         }
@@ -875,7 +896,7 @@ fn prepare(
             return Ok(Done(CaseOutcome::OwnersDisagree { first, second }));
         }
         OwnerClaim::NotRecovered { nearest, .. } => {
-            let evidence = CaseEvidence::Unanchored { nearest };
+            let evidence = CaseEvidence::Unanchored { nearest, cut: None };
             return Ok(Done(match unanchored(image, cfg, site, evidence)? {
                 Unanchored::Map(map) => CaseOutcome::Map(map),
                 Unanchored::NoBound => CaseOutcome::NoBound,
@@ -2082,11 +2103,19 @@ fn write_map<W: Write>(
             start.0,
             gap_text(gap)
         )?,
-        CaseEvidence::Unanchored { nearest } => {
+        CaseEvidence::Unanchored { nearest, cut } => {
             write!(
                 out,
-                "    evidence: unanchored, read from the bytes before the jump, since no recovered code covers it"
+                "    evidence: unanchored, read from the bytes before the jump, since "
             )?;
+            match cut {
+                Some(cause) => write!(
+                    out,
+                    "the budget {} ended before the flow of a function could answer",
+                    exhaustion_text(cause)
+                )?,
+                None => write!(out, "no recovered code covers it")?,
+            }
             match nearest {
                 Some(nearest) => writeln!(out, " (nearest start 0x{:08x})", nearest.0)?,
                 None => writeln!(out)?,
@@ -2478,7 +2507,10 @@ mod tests {
             },
             label_offset: None,
             slots: Vec::new(),
-            evidence: CaseEvidence::Unanchored { nearest: None },
+            evidence: CaseEvidence::Unanchored {
+                nearest: None,
+                cut: None,
+            },
             unfollowed: None,
         });
         let cause = Exhaustion::Cfg(CfgResource::SessionWork);
@@ -2486,7 +2518,15 @@ mod tests {
         let mut outcome = Some(map.clone());
         cut(&mut outcome, cause, &mut unchecked);
         cut(&mut outcome, Exhaustion::BatchFlows, &mut unchecked);
-        assert_eq!((&outcome, unchecked), (&Some(map), Some((2, cause))));
+        // The evidence keeps the first quota.
+        let mut kept = map;
+        if let CaseOutcome::Map(map) = &mut kept {
+            map.evidence = CaseEvidence::Unanchored {
+                nearest: None,
+                cut: Some(cause),
+            };
+        }
+        assert_eq!((&outcome, unchecked), (&Some(kept), Some((2, cause))));
 
         let nearest = None;
         for denial in [CaseOutcome::NotRecovered { nearest }, CaseOutcome::NoBound] {

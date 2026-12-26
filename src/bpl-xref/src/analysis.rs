@@ -2165,6 +2165,53 @@ mod tests {
     }
 
     #[test]
+    fn no_answer_that_a_quota_keeps_from_the_second_examination_denies_cover() {
+        let (data, _, hidden) = switches();
+        let jumps: Vec<u64> = hidden
+            .iter()
+            .map(|&at| u64::from(0x40_0000 + at + 18))
+            .collect();
+        let free = (u64::MAX >> 2, u64::MAX >> 2);
+        let whole = command("case", &data, &hidden, free);
+        assert!(
+            !whole.out.contains("ended before the flow"),
+            "{}",
+            whole.out
+        );
+        // The cuts that leave a map with the quota in it, in an answer that
+        // ends and in one that fails after a part of it.
+        let mut kept = [0; 2];
+        for step in 0..=512 {
+            let cut = (whole.used.0 * step / 512, free.1);
+            let run = command("case", &data, &hidden, cut);
+            for part in parts(&run.out, 0) {
+                if !jumps
+                    .iter()
+                    .any(|jump| part.contains(&format!("{jump:08x}")))
+                    || part.contains("only a call or a jump says")
+                {
+                    continue;
+                }
+                assert!(
+                    !part.contains("no recovered code covers"),
+                    "{cut:?}: {part}"
+                );
+                if part.contains("evidence: unanchored") {
+                    assert!(
+                        part.contains(
+                            "since the budget ParentWork ended before the flow of a function \
+                             could answer (nearest start 0x"
+                        ),
+                        "{cut:?}: {part}"
+                    );
+                    kept[usize::from(run.failed)] += 1;
+                }
+            }
+        }
+        assert!(kept[0] > 0 && kept[1] > 0, "{kept:?}");
+    }
+
+    #[test]
     fn a_new_map_of_the_second_examination_is_charged_to_the_parent() {
         // More than all the rest of the command takes.
         const TEXT: u64 = 1_000_000;
