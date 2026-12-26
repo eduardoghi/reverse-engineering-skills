@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import venv
 from pathlib import Path
 
 os.environ["WINEPREFIX"] = "/dev/null/no-wine-prefix"  # see test_no_wine.py
@@ -471,10 +472,40 @@ class LauncherTests(ExampleTests):
                 (place / "work" / "python.exe").write_bytes(b"planted")
                 path = f"{self.launcher.parent}{os.pathsep}{os.environ['PATH']}"
                 for name in (TOOL, f'"{TOOL}"', f'"{self.launcher}"'):
-                    with self.subTest(name):
-                        result = subprocess.run(f'cmd /d /s /c "{name} one"', capture_output=True, encoding="utf-8",
-                                                cwd=place / "work", env={**os.environ, "PATH": path}, timeout=60)
-                        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "one\n", ""))
+                    for first in ("", ";", ".;", "..\\work;"):  # an empty entry of PATH is the current directory too
+                        with self.subTest(name, first=first):
+                            result = subprocess.run(f'cmd /d /s /c "{name} one"', capture_output=True, encoding="utf-8",
+                                                    cwd=place / "work", env={**os.environ, "PATH": first + path}, timeout=60)
+                            self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "one\n", ""))
+
+        def test_the_python_of_path(self):
+            """It can be in quotes, or a version of pyenv-win, whose python.bat must not run."""
+            with tempfile.TemporaryDirectory() as directory:
+                pyenv, wrong, batch = Path(directory, "a (b) & 1% !c!"), Path(directory, "wrong"), Path(directory, "batch")
+                shims, versions, bad = pyenv / "shims", pyenv / "versions", wrong / "versions" / "3.0"
+                venv.create(versions)
+                (versions / "Scripts").rename(versions / "3.1")  # python.exe finds pyvenv.cfg one level above it
+                for place in (shims, wrong / "shims", bad, batch):
+                    place.mkdir(parents=True)
+                    (place / "python.bat").write_bytes(b"@echo wrong\r\n")
+                (bad / "python.exe").write_bytes(b"MZ")
+                for place, installed in ((wrong, "3.0"), (pyenv, "3.1")):  # the first one that pyenv.vbs says isn't there
+                    (place / "libexec").mkdir()
+                    (place / "libexec" / "pyenv.vbs").write_text(
+                        f'If WScript.Arguments(0) = "vname" Then WScript.Echo "2.0" & vbCrLf & "{installed}"\n')
+                real, long = Path(sys.executable).parent, ";".join([directory + "x" * 90] * 100)
+                for path in ("", ";;", '"', directory, str(batch), f"{long};{directory}"):
+                    self.assertEqual(self.launch("one", PATH=path, EXAMPLE_TOOL_BACKEND="python"),
+                                     (127, "", f"{TOOL}: python.exe is not on PATH\n"))
+                for backend in ("python", ""):
+                    if not backend:
+                        self.clone()  # there the executable needs Python too
+                    for number, path in enumerate((f"{shims}", f"{shims};{bad}", f"{real};{wrong}\\shims", f"{batch};{real};{bad}",
+                                                   f'"{shims}";{bad}', f'"{real}";{bad}', f'{batch};"{shims}"',
+                                                   f"{long};{real};{bad}", ";".join(["C:\\x"] * 900 + [str(shims)]))):
+                        with self.subTest(number, backend=backend):
+                            self.assertEqual(self.launch("--status", "7", "one", "a b", PATH=path, EXAMPLE_TOOL_BACKEND=backend),
+                                             (7, "one\na b\n", ""))
 
 
 if __name__ == "__main__":
