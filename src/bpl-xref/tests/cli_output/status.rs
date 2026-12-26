@@ -585,7 +585,7 @@ fn a_pchar_that_is_too_long_ends_with_2() {
             (&["str", "{file}", "absent"], 1),
         ] {
             let (status, stdout, stderr) = told(&file, args);
-            let said = "bpl-xref: 1 PChar strings past the limit of 4096 characters were skipped\n";
+            let said = "bpl-xref: 1 strings were skipped, each a PChar of more than 4095 characters or a PWideChar of more than 4096\n";
             assert_eq!(status, if long { 2 } else { found }, "{args:?} {length}");
             assert_eq!(stderr.contains(said), long, "{args:?} {length} {stderr}");
             let printed = stdout.contains("aaaaaaaa");
@@ -610,7 +610,7 @@ fn a_long_text_with_many_addresses_leaves_the_short_ones() {
     let file = File::new("pchars", &package.build());
     let (status, stdout, stderr) = told(&file, &["strings", "{file}"]);
     assert_eq!(stdout.matches("short text").count(), 500, "{stderr}");
-    let said = "bpl-xref: 200 PChar strings past the limit of 4096 characters were skipped\n";
+    let said = "bpl-xref: 200 strings were skipped, each a PChar of more than 4095 characters or a PWideChar of more than 4096\n";
     assert_eq!((status, stderr.as_str()), (2, said));
 }
 

@@ -1667,7 +1667,7 @@ fn literal_warnings(answer: &mut Answer, long: u64, pchars: u64) -> Result<(), F
     }
     if pchars > 0 {
         answer.missing(format_args!(
-            "bpl-xref: {pchars} PChar strings past the limit of 4096 characters were skipped"
+            "bpl-xref: {pchars} strings were skipped, each a PChar of more than 4095 characters or a PWideChar of more than 4096"
         ))?;
     }
     Ok(())
