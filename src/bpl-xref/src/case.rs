@@ -85,7 +85,8 @@
 //! examination of their claims ([`crate::locate`]) after every first map is
 //! read, paid and checked, so that it takes nothing from them. A new answer
 //! takes the place of the first one only when its text is paid and its reading
-//! is checked. When a quota keeps a site with a start left out from any of
+//! is checked, and only a map takes the place of a map or of an answer that a
+//! quota stopped. When a quota keeps a site with a start left out from any of
 //! that, a map stays and [`CaseReport::unchecked`] counts it, and an answer
 //! that found no map says that the site was not analyzed, since a flow could
 //! find one. What the bytes alone say of the site stays. A map from the flow
