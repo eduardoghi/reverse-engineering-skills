@@ -13,6 +13,7 @@ use crate::values::local::LocalQuery;
 
 mod received;
 mod typed;
+mod variables;
 
 /// An answer.
 #[derive(Clone, Debug, Eq, PartialEq)]

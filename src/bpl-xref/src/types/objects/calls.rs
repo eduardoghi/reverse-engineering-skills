@@ -131,6 +131,7 @@ impl ObjectReader<'_, '_, '_> {
                     made.proven(Type::of(*alt), ProgramSet::EMPTY);
                 }
                 (Role::Constructor(_), _, None) => made.stop(Unknown::ConstructorFlag),
+                (_, Alt::Variable(_), _) => made.stop(Unknown::Variable),
                 _ => made.stop(Unknown::NotAnObject),
             }
         }

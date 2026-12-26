@@ -1,10 +1,12 @@
 //! What gives the class of a value, on the way back from its definition.
 
-use super::{NOTHING, Node, Objects, Role, UNDECLARED, needed};
+use super::{NOTHING, Node, Objects, Role, Through, UNDECLARED, Variable, needed};
 use crate::dataflow::{DefSite, Gpr, Origin};
-use crate::types::{Basis, MAX_ALTS, TypeAnswer};
+use crate::images::ImageVa;
+use crate::types::{Basis, MAX_ALTS, Missing, TypeAnswer, TypeEvidence, Unknown};
+
 use crate::values::{AskedValue, Trace};
-use crate::{Budget, Result};
+use crate::{Budget, Result, Va};
 
 /// How a definition says of what class its value is.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -22,6 +24,9 @@ pub enum Source {
     Constructor,
     /// The cast of `as` gave it, of the class that it received.
     Cast,
+    /// It was read from the variable whose address is in this cell, by the
+    /// calls that use it ([`super::Variable`]).
+    Variable(ImageVa),
 }
 
 /// The sources of one definition, the nearest ones first.
@@ -127,6 +132,81 @@ impl Objects<'_> {
         Ok(entries)
     }
 
+    /// The cell of the first variable whose uses are of more than one class,
+    /// among those that leave `asked`, a place in [`Trace::asked`], without a
+    /// type.
+    pub fn divided(
+        &self,
+        trace: &Trace,
+        asked: usize,
+        budget: &mut Budget,
+    ) -> Result<Option<ImageVa>> {
+        let why = TypeEvidence::Unknown(Unknown::ImportedVariable);
+        let (true, Ok(value)) = (self.get(asked).evidence() == why, &trace.asked()[asked]) else {
+            return Ok(None);
+        };
+        for &site in value.read.sites() {
+            for (_, source) in self.sources(trace, site, budget)?.found {
+                if let Source::Variable(cell) = source
+                    && let Some(Variable::Several(..)) = self.variables.get(cell, budget)?
+                {
+                    return Ok(Some(cell));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// The variables that `found`, the type of `asked` or of a part of it, comes
+    /// from. `asked` is of the routine at `start`, and what its callers were
+    /// seen to pass counts too.
+    pub fn through(
+        &self,
+        trace: &Trace,
+        start: Va,
+        asked: &AskedValue,
+        found: &TypeAnswer,
+        budget: &mut Budget,
+    ) -> Result<Option<Through>> {
+        let missing = found.missing();
+        if missing.is_none_or(|missing| !missing.contains(Missing::VariableType)) {
+            return Ok(None);
+        }
+        let image = self.image;
+        let mut through = None;
+        let mut reached = Vec::new();
+        self.reach(&mut reached, asked.read.sites(), budget)?;
+        let mut at = 0;
+        while let Some(&site) = reached.get(at) {
+            at += 1;
+            let place = trace.position(site, budget)?;
+            let origin = &trace.origins()[place].1;
+            let one = match (site, origin) {
+                (DefSite::Entry(reg), Origin::Entry) => {
+                    let code = ImageVa { image, va: start };
+                    let passed = self.routines.passed((code, reg), budget)?;
+                    passed.and_then(|passed| passed.through)
+                }
+                (_, &Origin::Cell { at, .. }) => {
+                    let cell = ImageVa { image, va: at };
+                    match self.variables.get(cell, budget)? {
+                        Some(Variable::Of(_)) => Some(Through::of(cell)),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            };
+            through = Through::join(through, one);
+            let read = needed(origin, self.nodes[place].role);
+            self.reach(
+                &mut reached,
+                read.map_or(&[][..], |read| read.sites()),
+                budget,
+            )?;
+        }
+        Ok(through)
+    }
+
     /// Adds to `reached` those of `sites` that it does not have.
     fn reach(
         &self,
@@ -161,7 +241,15 @@ impl Objects<'_> {
             let source = match (origin, role) {
                 (Origin::Entry, _) => Some(Source::Received),
                 (Origin::Constant { value: 0, .. }, _) => None,
-                (Origin::Constant { .. } | Origin::Cell { .. }, _) => Some(Source::Reference),
+                (&Origin::Cell { at, .. }, _) => {
+                    let image = self.image;
+                    let cell = ImageVa { image, va: at };
+                    Some(match self.variables.get(cell, budget)? {
+                        None | Some(Variable::Unknown) => Source::Reference,
+                        Some(_) => Source::Variable(cell),
+                    })
+                }
+                (Origin::Constant { .. }, _) => Some(Source::Reference),
                 (Origin::Load { disp, .. }, _) => (*disp != 0).then_some(Source::Field),
                 (Origin::Call { .. }, Role::Constructor(_)) => Some(Source::Constructor),
                 (Origin::Call { .. }, Role::AsClass(_)) => Some(Source::Cast),

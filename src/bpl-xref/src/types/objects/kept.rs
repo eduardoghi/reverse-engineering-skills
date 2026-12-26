@@ -3,7 +3,7 @@
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 use super::super::TypeAnswer;
-use super::Role;
+use super::{Role, Through};
 use crate::dataflow::Gpr;
 use crate::images::ImageVa;
 use crate::{Budget, Result, Va};
@@ -130,6 +130,8 @@ pub struct Passed {
     pub branches: u32,
     /// The one with the lowest address, `None` without any.
     pub first: Option<Va>,
+    /// The variables of other modules that part of its type comes from.
+    pub through: Option<Through>,
 }
 
 impl Routines {

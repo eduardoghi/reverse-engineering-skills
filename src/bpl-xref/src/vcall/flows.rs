@@ -55,13 +55,33 @@ pub(super) enum Register {
         typed: Option<Typed>,
         /// Positions in [`Flows::left`], one for each definition.
         left: (u32, u32),
-        /// Whether it has no type because the function does not declare what it
-        /// received.
-        undeclared: bool,
+        /// What may still give it a type, when it has none.
+        open: Option<Open>,
     },
     Stopped(Exhaustion),
     /// The flow does not prove it, for what the evidence says.
     Unproven(DefEvidence),
+}
+
+/// What may say the class of an object that the flow of its function does not.
+/// Both only narrow an answer, so neither is read before every call has one.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Open {
+    /// The callers of the function, which declares nothing of what it received.
+    Callers,
+    /// The calls that use a variable of another module. When the value may also
+    /// be one that the function received undeclared, its callers too.
+    Variable,
+}
+
+impl Open {
+    fn of(answer: &TypeAnswer) -> Option<Self> {
+        match answer.evidence() {
+            TypeEvidence::Unknown(Unknown::NoSignature) => Some(Open::Callers),
+            TypeEvidence::Unknown(Unknown::ImportedVariable) => Some(Open::Variable),
+            _ => None,
+        }
+    }
 }
 
 /// What the type of a register is worth. What the type is comes with each
@@ -174,11 +194,10 @@ impl TraceReader for FlowReader<'_, '_, '_, '_> {
                     let other = |at: usize| queries.get(at).map(|other| other.point);
                     let alone = other(at + 1) != Some(query.point)
                         && at.checked_sub(1).and_then(other) != Some(query.point);
-                    let mut undeclared = false;
+                    let mut open = None;
                     let typed = if query.reg != EAX || alone {
                         let answer = objects.get(at);
-                        undeclared =
-                            answer.evidence() == TypeEvidence::Unknown(Unknown::NoSignature);
+                        open = Open::of(answer);
                         typed(answer)
                     } else {
                         None
@@ -207,7 +226,7 @@ impl TraceReader for FlowReader<'_, '_, '_, '_> {
                         }
                         budget.push(left, Left { load, typed })?;
                     }
-                    defined(asked, typed, (first, left.len() as u32), undeclared)
+                    defined(asked, typed, (first, left.len() as u32), open)
                 }
             };
             self.flows.registers.push((*query, register));
@@ -244,7 +263,7 @@ fn defined(
     asked: &AskedValue,
     typed: Option<Typed>,
     left: (u32, u32),
-    undeclared: bool,
+    open: Option<Open>,
 ) -> Register {
     Register::Defined {
         definitions: asked.read.from,
@@ -257,7 +276,7 @@ fn defined(
         },
         typed,
         left,
-        undeclared,
+        open,
     }
 }
 
@@ -301,7 +320,7 @@ mod tests {
             reach,
             program,
         };
-        let Register::Defined { rests, .. } = defined(&asked, None, (0, 0), false) else {
+        let Register::Defined { rests, .. } = defined(&asked, None, (0, 0), None) else {
             panic!()
         };
         assert_eq!(rests.assumed, Assumptions { values, program });

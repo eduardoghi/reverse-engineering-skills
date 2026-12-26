@@ -701,6 +701,7 @@ at the function:
 | zero | `nil` |
 | a constant that is the address of a VMT | a reference to exactly that class |
 | a load from the slot of the import of a class, or from the pointer that a VMT has to itself | the same. Any other cell can be a variable, whatever it has in the file |
+| a load from the slot of the import of a variable, and a load at offset 0 of what it gave | what the calls that use the variable say, only as a candidate and only for a reader made with `ObjectReader::with_variables` |
 | a load at offset 0 of an object | a reference to its class |
 | a load at the offset of a published field | `nil` or an object of the class of the field, supposing `published-field` |
 | a constructor called with a class reference in EAX and 1 to 0x7F in DL | an object of that class, exact when the reference is |
@@ -725,6 +726,23 @@ a call only because it defines EAX, and nothing yet from the field that some oth
   the helper of one take no flag, so their parameters are in other registers. In the layout of
   Delphi 2 to 2007, `declared-types` covers a unit `My.U` in the same image as a class `U` of a unit
   `My`. Both have one symbol, and a routine of the unit is taken for a method of the class.
+- No file gives the type of a variable of another module, so its class comes from the calls of the
+  same file that hand its value in EAX to a method that is known to receive an object. The answer is
+  always a candidate that lacks `variable-type`. All the places with the address of the slot are
+  read, and each one only along a straight line up to the first call, so a jump into the middle of
+  that line is not seen. A file whose relocations cannot all be read has none of those places. When
+  the methods are of more than one class there is no type, even if one class is below the other,
+  since nothing says which of the calls had a cast before. A method that only may receive an object
+  gives no class, and one of another class takes the type away. `TObject` counts as another class,
+  so a call of its `Free` next to one of a method of a class below it leaves no type, though both
+  can be right. An image reads the places of its imports once, and those of a variable once.
+- The class of a variable can be wrong, and then the target of the call may not be in the list. That
+  is so when all the calls have a cast to one class. It is so without any cast too, when a static
+  method receives the variable as its first parameter, since the name of one is that of a method
+  with an object in the layout of Delphi 2 to 2007. And it is so when two variables of different
+  classes are in one place, by `absolute` or in the variant part of a record, and only one of them
+  is in those calls. The answer says that the target may be missing, and `--without declared-types`
+  gives the list with every class.
 - By a name, only one pointer to a class is an object. An open array and a pointer to an object have
   two.
 - A constant or a fixed address is that of a class only when it follows the image, by a relocation or
@@ -2368,17 +2386,27 @@ interface of the files, so such a call has candidates and no target.
   names the first class without the slot, before any below it, and `without_slot` in the JSON has
   how many there are.
 - `maybe` before the class says that something lacks to prove it, which `missing` names
-  (`instance-method`, `not-a-helper`, `every-caller`). When that is `instance-method`, the function
-  can also be a class method, a static one or one of a record, and what it receives can be one
-  register before. The candidates are those of that class only, and not every one that has the slot.
+  (`instance-method`, `not-a-helper`, `every-caller`, `variable-type`). When that is
+  `instance-method`, the function can also be a class method, a static one or one of a record, and
+  what it receives can be one register before. The candidates are those of that class only, and not
+  every one that has the slot.
 - The class of an object is shown with where it comes from, a line for each place. That is the
   name or the RTTI of the function for what it receives, or the branches to it, a published field, a
   constructor, the cast of `as` or the reference of a class. After four places it says that there
   are others.
+- An object that a variable of another module holds has the class of the methods that the file of
+  the call calls on it. That is never proven, so the answer is a `candidate` that lacks
+  `variable-type`, and a line says how many calls there are, where the first one is and that the
+  target may be missing from the list. When they are of more than one class, the list has every
+  class with the slot, and a line names the first two classes and a call of each. A routine whose
+  name does not tell a method from a routine of a unit with a dot in its name is named by the start
+  of its name instead. The class of a variable of the file itself is not looked for. What a caller
+  passes can come from a variable too, and then a line names the first one, with its calls, and
+  another one says when there are others.
 - What the class of the object rests on is part of the answer. With `--without` of any of it, the
   whole class goes away. The answer is then the one with every class, and `missing` has what was
-  refused. When the class would come from the callers, `missing` has `object-type` instead, as if
-  they had not been read.
+  refused. When the class would come from the callers or from a variable, `missing` has `object-type`
+  instead, as if they had not been read.
 - The class of a VMT is also known when every instruction that gives the register its value is a
   `mov` of the address of a VMT that the image relocates, or of any in an image whose headers say
   that it has no relocations and that has no table. A table of relocations with a repeated entry,
@@ -2438,10 +2466,11 @@ interface of the files, so such a call has candidates and no target.
   need it, so an answer does not depend on the order or the repetition of the sites. The
   functions with fewer bytes for each site asked go first, by the distance between the starts
   around it, so a large function with few sites does not leave the others without an answer.
-- The callers of a function can only narrow an answer, so they are read once every site of the run
-  has its answer, in the same order. When a quota ends there, or before it, the answers that they
-  could still narrow stay as they are, each one says that the callers were not read, and the exit
-  status is 2. `--without known-addresses` and `--without indexed-owners` leave the callers out.
+- The callers of a function and the calls that use a variable can only narrow an answer, so they are
+  read once every site of the run has its answer, in the same order. When a quota ends there, or
+  before it, the answers that they could still narrow stay as they are, each one says that not all of
+  it was read, and the exit status is 2. `--without known-addresses` and `--without indexed-owners`
+  leave the callers out.
 - `quota` in the JSON names the quota that stopped part of the work of an answer. With the level
   `incomplete` there is no list. With any other, the answer holds as it is, and more work could
   only narrow it.

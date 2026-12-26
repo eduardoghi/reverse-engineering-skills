@@ -472,11 +472,11 @@ options:
   --json          print the answers as JSON
 
 One quota serves all the sites and what is written of them, and those that look
-cheaper are answered first. The callers are read after the last answer, and only
-to narrow the answers. When the quota runs out, the sites left are `incomplete`,
-or say that the callers were not read, and the status is 2. Ask for those again
-in more runs, with fewer sites in each. A large file may need it with 100 sites
-or less.
+cheaper are answered first. What only narrows an answer is read after the last
+one. When the quota runs out, the sites left are `incomplete`, or say that not
+all that could narrow them was read, and the status is 2. Ask for those again in
+more runs, with fewer sites in each. A large file may need it with 100 sites or
+less.
 ";
 
 const CASE_USAGE: &str = "usage: bpl-xref case [-h] file addr [addr ...]";
@@ -1217,8 +1217,8 @@ fn run_vcall_command<'p>(
     })
 }
 
-/// What the quotas of a run left without an answer, or with one that the
-/// callers of the function could have narrowed.
+/// What the quotas of a run left without an answer, or with one that more work
+/// could have narrowed.
 fn unanswered(report: &VcallReport) -> Option<String> {
     let told = |cut: &Cut, what: &str| {
         let (site, _) = cut.lowest?;
@@ -1238,7 +1238,7 @@ fn unanswered(report: &VcallReport) -> Option<String> {
         told(&report.incomplete, "without an answer"),
         told(
             &report.unread,
-            "answered without the callers of their function",
+            "answered without all that could narrow them",
         ),
     ];
     let cuts: Vec<_> = cuts.into_iter().flatten().collect();
@@ -1596,7 +1596,7 @@ mod tests {
             quotas: vec![(work, 1)],
         };
         let both = unanswered(&report).unwrap();
-        let more = " and 1 of 9 sites answered without the callers of their function (quota ParentWork for 1, lowest address 0x00402000). Ask for fewer";
+        let more = " and 1 of 9 sites answered without all that could narrow them (quota ParentWork for 1, lowest address 0x00402000). Ask for fewer";
         assert!(both.contains(more), "{both}");
         report.incomplete = Cut::default();
         let one = unanswered(&report).unwrap();

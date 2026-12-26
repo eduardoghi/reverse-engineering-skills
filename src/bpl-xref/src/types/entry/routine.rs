@@ -307,6 +307,7 @@ impl<'w, 's, 'a> EntryReader<'w, 's, 'a> {
                     Err(Unknown::Variable)
                 }
             }
+            Err(_) if imported => Err(Unknown::ImportedVariable),
             Err(_) => Err(Unknown::Variable),
         };
         Ok(class)

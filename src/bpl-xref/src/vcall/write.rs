@@ -28,7 +28,7 @@ const NO_END: &str = ", end of the table unknown";
 /// Classes that the text names for an address.
 const SHOWN: usize = 3;
 /// Bytes of an answer that its lists decide, but for its rows and the names of
-/// the modules not given, and the line that says that a quota left the callers
+/// the modules not given, and the line that says that a quota left something
 /// unread. They are numbers and words of this module.
 const LISTED: u64 = 512;
 
@@ -87,6 +87,7 @@ pub(super) fn site_bytes(
             traced,
             lists,
             at,
+            told: None,
             unread: None,
         };
         object(out, &place)?;
@@ -95,6 +96,11 @@ pub(super) fn site_bytes(
         outside(out, lists, alternatives.filter_map(|one| one.tables))
     })?;
     Ok(bytes + LISTED)
+}
+
+/// What `step` costs in one answer, with what comes around it.
+pub(super) fn step_bytes(step: &str, budget: &mut Budget) -> Result<u64, Error> {
+    Ok(measured(budget, |out| quoted(out, step))? + 8)
 }
 
 /// What the names of the modules not given cost in one answer.
@@ -239,7 +245,7 @@ fn known<'t>(one: &Alternative, lists: &Lists<'t, 't>) -> Option<Known<'t>> {
 }
 
 /// The name of the class of `symbol`, which has `@` around each part.
-fn last_name(symbol: &[u8]) -> &[u8] {
+pub(super) fn last_name(symbol: &[u8]) -> &[u8] {
     let parts = symbol.strip_suffix(b"@").unwrap_or(symbol);
     parts.rsplit(|&byte| byte == b'@').next().unwrap_or(parts)
 }
@@ -316,6 +322,7 @@ fn text<W: Write>(out: &mut W, place: &Place<'_, '_, '_>) -> io::Result<bool> {
         traced,
         lists,
         at,
+        told,
         unread,
     } = place;
     let (site, one) = &traced.sites[at];
@@ -360,13 +367,13 @@ fn text<W: Write>(out: &mut W, place: &Place<'_, '_, '_>) -> io::Result<bool> {
         )?,
     }
     if unread.is_some() {
-        writeln!(out, "    the callers of the function were not read")?;
+        writeln!(out, "    what could narrow the class was not all read")?;
     }
     if lists.is_unpaid(at) {
         writeln!(out, "    the methods were not listed")?;
         return Ok(false);
     }
-    for step in traced.steps(facts.steps) {
+    for step in traced.steps(facts.steps).chain(told) {
         writeln!(out, "    {step}")?;
     }
     let mut alternatives = traced.alternatives(facts).iter().peekable();
@@ -681,6 +688,7 @@ fn object<W: Write>(out: &mut W, place: &Place<'_, '_, '_>) -> io::Result<()> {
         traced,
         lists,
         at,
+        told,
         unread,
     } = place;
     let (site, one) = &traced.sites[at];
@@ -752,6 +760,7 @@ fn object<W: Write>(out: &mut W, place: &Place<'_, '_, '_>) -> io::Result<()> {
     // The alternatives of one instruction share its steps.
     let own = alternatives.filter(|one| last.replace(one.steps) != Some(one.steps));
     let steps = steps.chain(own.flat_map(|one| traced.steps(one.steps)));
+    let steps = steps.chain(told.filter(|_| paid));
     key(out, "steps")?;
     strings(out, steps)?;
     let targets = answer.level.has_targets();

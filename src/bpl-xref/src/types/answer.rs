@@ -27,14 +27,18 @@ pub enum Missing {
     /// The callers found are all that the routine has. They say what it
     /// receives when nothing declares it.
     EveryCaller,
+    /// The type of a variable, which no file gives. The class is that of the
+    /// methods that receive its value ([`super::Variable`]).
+    VariableType,
 }
 
 impl Missing {
-    pub const ALL: [Missing; 4] = [
+    pub const ALL: [Missing; 5] = [
         Missing::InstanceMethod,
         Missing::NotHelper,
         Missing::ParameterHome,
         Missing::EveryCaller,
+        Missing::VariableType,
     ];
 
     const fn bit(self) -> u8 {
@@ -47,6 +51,7 @@ impl Missing {
             Missing::NotHelper => "not-a-helper",
             Missing::ParameterHome => "parameter-home",
             Missing::EveryCaller => "every-caller",
+            Missing::VariableType => "variable-type",
         }
     }
 }
@@ -147,6 +152,9 @@ pub enum Unknown {
     /// The routine has neither a record in the RTTI nor a name that says what
     /// it receives.
     NoSignature,
+    /// The value is that of a variable of another module, whose type no file
+    /// gives ([`super::Variable`]).
+    ImportedVariable,
     /// The routine receives neither an object nor a class.
     NoSelf,
     /// The routine does not take `Self` in a register, or nothing says that

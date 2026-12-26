@@ -466,7 +466,7 @@ fn each_register_of_a_parameter_is_asked() {
 
 /// Whether the answer `cut` by a quota in the callers is the `first` one, with
 /// what says so. It is the `whole` one otherwise.
-fn is_first(
+pub(super) fn is_first(
     cut: &(String, Option<Exhaustion>),
     whole: &(String, Option<Exhaustion>),
     first: &(String, Option<Exhaustion>),
@@ -480,7 +480,7 @@ fn is_first(
     let said = if json {
         vec![(format!("\"quota\": \"{quota}\""), "\"quota\": null")]
     } else {
-        let line = "    the callers of the function were not read\n";
+        let line = "    what could narrow the class was not all read\n";
         vec![(line.to_owned(), ""), (format!("; quota {quota}"), "")]
     };
     let mut text = cut.0.clone();
@@ -841,7 +841,7 @@ fn the_costs_of_what_the_callers_pass() {
         whole.work - first.work,
         whole.memory_bytes - first.memory_bytes,
     ];
-    assert_eq!(spent, [43_396, 108_080]);
+    assert_eq!(spent, [43_396, 109_242]);
 }
 
 /// The words that count the branches are paid for by the most that they take.
