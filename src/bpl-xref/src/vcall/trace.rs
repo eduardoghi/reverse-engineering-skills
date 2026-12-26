@@ -376,19 +376,23 @@ struct Turn {
 /// that look cheaper for each site first, so that a large one with few sites
 /// spends the quotas after the others have their answers.
 fn turns(analysis: &mut Analysis<'_, '_>, sites: &[Va]) -> Result<Vec<Turn>, Error> {
-    let starts = analysis.code_index()?.starts().len();
+    // The starts that need no caller, which are those of the first
+    // examination of each address.
+    let starts = analysis.code_index()?.bounded_len();
     let budget = analysis.budget();
     budget.work((sites.len() as u64).saturating_mul(search_work(starts) + 2))?;
     budget.sort(sites.len())?;
     let mut turns: Vec<Turn> = Vec::new();
     budget.allocate(&mut turns, sites.len())?;
-    let starts = analysis.code_index()?.starts();
+    let index = analysis.code_index()?;
+    let starts = index.starts();
     turns.extend(sites.iter().enumerate().map(|(at, &site)| {
-        let start = starts.partition_point(|start| start.va <= site);
-        let first = start.checked_sub(1).and_then(|own| starts.get(own));
-        let span = first
-            .zip(starts.get(start))
-            .map_or(u64::MAX, |(own, next)| next.va.0 - own.va.0);
+        let end = starts.partition_point(|start| start.va <= site);
+        let own = index.bounded_before(end).next();
+        let span = own
+            .zip(index.bounded_from(end))
+            .map_or(u64::MAX, |(own, next)| starts[next].va.0 - starts[own].va.0);
+        let start = index.bounded_rank(end);
         Turn {
             cost: span,
             start,
@@ -522,7 +526,9 @@ impl<'t, 'w, 's, 'a> Tracer<'t, 'w, 's, 'a> {
         let mut sites: Vec<Va> = Vec::new();
         analysis.budget().allocate(&mut sites, lot.len())?;
         sites.extend(lot.iter().map(|turn| self.trace.sites[turn.at].0));
-        let claims = analysis.claims(&sites)?;
+        // Only the first examination, since the second one would spend what
+        // the lists of these answers still have to pay.
+        let claims = analysis.first_claims(&sites)?;
         let stop = claims
             .attribution
             .first_refusal

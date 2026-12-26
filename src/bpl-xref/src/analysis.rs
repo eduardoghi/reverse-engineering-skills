@@ -43,15 +43,18 @@ use crate::cfg::{
     FlowOptions, search_work,
 };
 use crate::claim::{
-    self, AddressClaim, ClaimQuery, FlowDoubt, Link, OperandClaim, OwnerClaim, SiteAxis, SiteLevel,
+    self, AddressClaim, ClaimQuery, FlowDoubt, Link, OperandClaim, OwnerClaim, Reclaimable,
+    SiteAxis, SiteLevel,
 };
 pub use crate::claim::{BranchSite, OperandSite};
 use crate::code_index::CodeIndex;
 use crate::dataflow::DefinitionStats;
 use crate::events::safe_budgeted;
-use crate::locate::{Exhaustion, ExportNeighbors, Locator, LocatorTables, Place, Symbol};
+use crate::locate::{
+    Again, Exhaustion, ExportNeighbors, LEFT_OUT_WORK, Locator, LocatorTables, Place, Symbol,
+};
 use crate::program::ProgramSet;
-use crate::sites::BranchIndex;
+use crate::sites::{BranchIndex, parent_exhaustion};
 use crate::strings::{StringCatalog, catalog};
 use crate::symbols::{ExportTable, ImportTable, ImportTarget};
 use crate::values::local::{LocalAnswer, LocalQuery, answer_locals};
@@ -61,6 +64,84 @@ use crate::values::{
 };
 use crate::xref::ReferenceIndex;
 use crate::{Budget, ClassIndex, Error, FileTables, PeView, Va};
+
+#[cfg(test)]
+thread_local! {
+    /// Turns the second examination off, for the test that compares runs with
+    /// and without it.
+    static NO_SECOND_EXAMINATION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The claims that have no owner, which the second examination may give one
+/// or find a quota hiding one. It reads what the query of the claims already
+/// paid to list, so it charges nothing.
+pub(crate) fn unowned_claims<T: Reclaimable>(claims: &Claims<T>) -> usize {
+    claims
+        .claims
+        .iter()
+        .filter(|claim| is_unowned(*claim))
+        .count()
+}
+
+fn is_unowned<T: Reclaimable>(claim: &T) -> bool {
+    matches!(claim.owner(), OwnerClaim::NotRecovered { .. })
+}
+
+/// For claims whose use charges nothing more.
+fn keep_all<K, T>(_: &mut Budget, _: &[(K, u32)], _: T) -> Result<(), Exhaustion> {
+    Ok(())
+}
+
+/// The quota that a refusal of the parent stands for.
+fn parent_cause(error: &Error) -> Exhaustion {
+    parent_exhaustion(error).unwrap_or(Exhaustion::Cfg(CfgResource::ParentWork))
+}
+
+/// Gives the claims at `positions`, those of one address, the quota that kept
+/// its second examination from being made, and counts the address so.
+fn cut_address<K: ClaimQuery, T: Reclaimable>(
+    claims: &mut Claims<T>,
+    positions: &[(K, u32)],
+    cause: Exhaustion,
+) {
+    let Some(&(key, _)) = positions.first() else {
+        return;
+    };
+    for &(_, at) in positions {
+        claims.claims[at as usize] = claims.claims[at as usize].cut(cause);
+    }
+    let attribution = &mut claims.attribution;
+    attribution.owners.not_recovered -= 1;
+    attribution.owners.not_analyzed += 1;
+    attribution.first_refusal.get_or_insert(Refusal {
+        site: key.va(),
+        cause,
+    });
+}
+
+/// [`cut_address`] for every address without an owner, for a command that
+/// cannot even tell which of them have starts left out. It allocates nothing.
+fn cut_unowned<K: ClaimQuery, T: Reclaimable>(
+    keys: &[K],
+    claims: &mut Claims<T>,
+    cause: Exhaustion,
+) {
+    let mut first: Option<Va> = None;
+    for (key, claim) in keys.iter().zip(&mut claims.claims) {
+        if is_unowned(claim) {
+            first = Some(first.map_or(key.va(), |first| first.min(key.va())));
+            *claim = claim.cut(cause);
+        }
+    }
+    let attribution = &mut claims.attribution;
+    attribution.owners.not_analyzed += attribution.owners.not_recovered;
+    attribution.owners.not_recovered = 0;
+    if let Some(site) = first {
+        attribution
+            .first_refusal
+            .get_or_insert(Refusal { site, cause });
+    }
+}
 
 /// Addresses asked of the Locator at once. Fixed, since the address where a
 /// quota stops the batches depends on it.
@@ -638,6 +719,24 @@ impl<'a, 'p> Analysis<'a, 'p> {
         locator.call_target_name(target, self.funds.budget())
     }
 
+    /// [`Analysis::call_target_name`] charged to `budget`, the trial or the
+    /// paid budget of a piece of writing.
+    pub(crate) fn call_target_name_on(
+        &mut self,
+        target: Va,
+        budget: &mut Budget,
+    ) -> Result<Option<Symbol<'_>>, Error> {
+        self.prepare_locator()?;
+        let locator = Locator::from_tables(
+            self.image,
+            self.imports.as_ref().unwrap(),
+            self.classes.as_ref().unwrap(),
+            self.code_index.as_ref().unwrap(),
+            self.tables.as_ref().unwrap(),
+        )?;
+        locator.call_target_name(target, budget)
+    }
+
     /// The same as a text, for a target that has a name.
     pub(crate) fn call_target_text(&mut self, target: Va) -> Result<Option<String>, Error> {
         self.prepare_locator()?;
@@ -665,7 +764,22 @@ impl<'a, 'p> Analysis<'a, 'p> {
     /// under the batch policy of the session. Without a target, the start
     /// of an exception stub is never confirmed (`StubCheck::TargetUnchecked`),
     /// so a branch scan asks [`Analysis::branch_claims`] instead.
+    ///
+    /// Every address is examined once, and then the ones that no candidate
+    /// holds are examined again with the starts left out
+    /// ([`crate::locate`]).
     pub fn claims(&mut self, vas: &[Va]) -> Result<Claims<AddressClaim>, AnalysisError> {
+        let mut claims = self.first_claims(vas)?;
+        self.reclaim(vas, &mut claims, |claim| claim, None, keep_all)?;
+        Ok(claims)
+    }
+
+    /// [`Analysis::claims`] without the second examination, for a command
+    /// that makes it with [`Analysis::reclaim`] after the rest of its work.
+    pub(crate) fn first_claims(
+        &mut self,
+        vas: &[Va],
+    ) -> Result<Claims<AddressClaim>, AnalysisError> {
         self.run(vas, |claim| claim)
     }
 
@@ -673,13 +787,25 @@ impl<'a, 'p> Analysis<'a, 'p> {
     /// the session. Each claim is the owner axis of [`Analysis::claims`],
     /// kept alone so that a query of many addresses pays for less memory.
     pub fn owner_claims(&mut self, vas: &[Va]) -> Result<Claims<OwnerClaim>, AnalysisError> {
-        self.run(vas, |claim| claim.owner)
+        let mut claims = self.run(vas, |claim| claim.owner)?;
+        self.reclaim(vas, &mut claims, |claim| claim.owner, None, keep_all)?;
+        Ok(claims)
     }
 
     /// Claims of sites found by a branch scan, in the same order. A site
     /// that only the start of an exception stub confirms has the branch
     /// decoded there checked against the target that the scan read.
     pub fn branch_claims(
+        &mut self,
+        sites: &[BranchSite],
+    ) -> Result<Claims<AddressClaim>, AnalysisError> {
+        let mut claims = self.first_branch_claims(sites)?;
+        self.reclaim(sites, &mut claims, |claim| claim, None, keep_all)?;
+        Ok(claims)
+    }
+
+    /// [`Analysis::branch_claims`] without the second examination.
+    pub(crate) fn first_branch_claims(
         &mut self,
         sites: &[BranchSite],
     ) -> Result<Claims<AddressClaim>, AnalysisError> {
@@ -694,7 +820,164 @@ impl<'a, 'p> Analysis<'a, 'p> {
         &mut self,
         sites: &[OperandSite],
     ) -> Result<Claims<AddressClaim<OperandClaim>>, AnalysisError> {
+        let mut claims = self.first_operand_claims(sites)?;
+        self.reclaim(sites, &mut claims, |claim| claim, None, keep_all)?;
+        Ok(claims)
+    }
+
+    /// [`Analysis::operand_claims`] without the second examination.
+    pub(crate) fn first_operand_claims(
+        &mut self,
+        sites: &[OperandSite],
+    ) -> Result<Claims<AddressClaim<OperandClaim>>, AnalysisError> {
         self.run(sites, |claim| claim)
+    }
+
+    /// Makes the second examination for the addresses of `keys` that no
+    /// candidate of the first one holds, in batches of [`CLAIM_BATCH`] in
+    /// ascending order. A command calls it after it has paid for everything
+    /// that the claims of the first examination still have to charge, so that
+    /// the second one takes nothing from that. `claims` are those of `keys`
+    /// and `project` turns a claim into one of them. `keep` is asked, with
+    /// each address and its positions in `keys`, whether the claim that the
+    /// second examination gives may take the place of theirs, and pays for
+    /// what the new one charges.
+    ///
+    /// Only an address with starts left out can gain an owner. When a quota
+    /// keeps the examination of such an address from being made whole, its
+    /// claim says so and no longer that nothing covers it
+    /// ([`Reclaimable::cut`]). There is no examination after a quota stopped
+    /// the batches of the first one, nor when the caller gives `halted`, the
+    /// quota that left no room for one. A parent that cannot even pay the
+    /// search for the starts left out, or hold the list of the addresses,
+    /// gives that quota to every address without an owner. An address that
+    /// the examination adds no owner to keeps its claim. Gives the positions
+    /// of `claims` that took an owner.
+    pub(crate) fn reclaim<K: ClaimQuery + Ord, T: Reclaimable>(
+        &mut self,
+        keys: &[K],
+        claims: &mut Claims<T>,
+        project: impl Fn(AddressClaim<K::Site>) -> T,
+        halted: Option<Exhaustion>,
+        mut keep: impl FnMut(&mut Budget, &[(K, u32)], T) -> Result<(), Exhaustion>,
+    ) -> Result<Vec<u32>, AnalysisError> {
+        let mut changed: Vec<u32> = Vec::new();
+        #[cfg(test)]
+        if NO_SECOND_EXAMINATION.get() {
+            return Ok(changed);
+        }
+        let count = unowned_claims(claims);
+        if count == 0 {
+            return Ok(changed);
+        }
+        let halted = claims
+            .attribution
+            .first_refusal
+            .map(|refusal| refusal.cause)
+            .or(halted);
+        // What the list of the addresses needs, and each address without an
+        // owner searched for starts left out, once to count those with any and
+        // once to list them.
+        let budget = self.funds.budget();
+        let passes = (claims.claims.len() as u64).saturating_mul(LINEAR_PASSES);
+        let search = (count as u64).saturating_mul(2 * LEFT_OUT_WORK);
+        if let Err(error) = budget.work(passes).and_then(|()| budget.work(search)) {
+            cut_unowned(keys, claims, halted.unwrap_or(parent_cause(&error)));
+            return Ok(changed);
+        }
+        let flagged = |locator: &Locator<'_>, key: &K, claim: &T| {
+            is_unowned(claim) && locator.has_left_out(key.va())
+        };
+        // Without any address with a start left out there is nothing to list.
+        let locator = self.locator()?;
+        let asked = keys
+            .iter()
+            .zip(&claims.claims)
+            .filter(|(key, claim)| flagged(&locator, key, claim))
+            .count();
+        if asked == 0 {
+            return Ok(changed);
+        }
+        let budget = self.funds.budget();
+        let mut waiting: Vec<(K, u32)> = Vec::new();
+        let mut sites: Vec<K> = Vec::new();
+        let mut answers: Vec<Again<K::Site>> = Vec::new();
+        let paid = budget
+            .sort(asked)
+            .and_then(|()| budget.allocate(&mut waiting, asked))
+            .and_then(|()| budget.allocate(&mut sites, asked))
+            .and_then(|()| budget.allocate(&mut answers, asked.min(CLAIM_BATCH)))
+            .and_then(|()| budget.allocate(&mut changed, asked));
+        if let Err(error) = paid {
+            cut_unowned(keys, claims, halted.unwrap_or(parent_cause(&error)));
+            return Ok(Vec::new());
+        }
+        let locator = self.locator()?;
+        for (at, (&key, claim)) in keys.iter().zip(&claims.claims).enumerate() {
+            if flagged(&locator, &key, claim) {
+                let at = u32::try_from(at).map_err(|_| Error::Limit("addresses"))?;
+                waiting.push((key, at));
+            }
+        }
+        waiting.sort_unstable();
+        sites.extend(waiting.iter().map(|&(key, _)| key));
+        sites.dedup();
+        // The positions in `keys` of one address.
+        let positions = |key: K| {
+            let from = waiting.partition_point(|&(other, _)| other < key);
+            let count = waiting[from..].partition_point(|&(other, _)| other == key);
+            &waiting[from..from + count]
+        };
+        let mut halted = halted;
+        let mut examined = 0;
+        for batch in sites.chunks(CLAIM_BATCH) {
+            if halted.is_some() {
+                break;
+            }
+            answers.clear();
+            let asked = self.with_locator(|locator, cache, cfg| {
+                locator.claims_again(cache, cfg, batch, &mut answers)
+            });
+            match asked {
+                Ok(Ok(())) => {}
+                Ok(Err(CfgError::Exhausted(resource))) => {
+                    halted = Some(Exhaustion::Cfg(resource));
+                    break;
+                }
+                Ok(Err(error)) => return Err(AnalysisError::Flow(error)),
+                Err(error @ Error::Limit(_)) => {
+                    halted = Some(parent_cause(&error));
+                    break;
+                }
+                Err(error) => return Err(error.into()),
+            }
+            for (&key, &answer) in batch.iter().zip(&answers) {
+                let positions = positions(key);
+                match answer {
+                    Again::Nothing => {}
+                    Again::Cut(cause) => cut_address(claims, positions, cause),
+                    Again::Owner(claim) => {
+                        let new = project(claim);
+                        if let Err(cause) = keep(self.funds.budget(), positions, new) {
+                            cut_address(claims, positions, cause);
+                            continue;
+                        }
+                        claims.attribution.claim_unowned(&claim);
+                        for &(_, at) in positions {
+                            claims.claims[at as usize] = new;
+                            changed.push(at);
+                        }
+                    }
+                }
+            }
+            examined += batch.len();
+        }
+        if let Some(cause) = halted {
+            for &key in &sites[examined..] {
+                cut_address(claims, positions(key), cause);
+            }
+        }
+        Ok(changed)
     }
 
     fn run<K: ClaimQuery + Ord, T: Copy>(
@@ -1400,6 +1683,14 @@ pub struct Attribution {
 }
 
 impl Attribution {
+    /// Counts `claim` in place of the claim without an owner that its address
+    /// had, whose site was not verified.
+    fn claim_unowned<S: SiteAxis>(&mut self, claim: &AddressClaim<S>) {
+        self.owners.not_recovered -= 1;
+        self.sites.unverified -= 1;
+        self.count(claim);
+    }
+
     fn count<S: SiteAxis>(&mut self, claim: &AddressClaim<S>) {
         let owners = &mut self.owners;
         let by_stub = |link: Link| matches!(link, Link::FrameStub { .. });
@@ -1544,5 +1835,490 @@ impl fmt::Display for WorkSummary {
             tail(f, sites.not_code)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::duplicate_mod)]
+#[path = "../tests/support/locate_images.rs"]
+mod locate_images;
+
+#[cfg(test)]
+mod tests {
+    use super::locate_images::{DATA_RVA, Pe, TEXT_RVA, put32};
+    use super::*;
+    use crate::Limits;
+    use crate::cfg::sort_work;
+    use crate::claim::HolderQuery;
+    use crate::locate::{PLACE_WORK, PLAN_WORK};
+
+    const FUNCTIONS: u32 = 8;
+
+    /// Functions that the first examination of their sites answers, and as
+    /// many that follow constants and only their callers tell about, with the
+    /// sites of all of them.
+    fn image() -> (Vec<u8>, Vec<Va>) {
+        let mut pe = Pe::new();
+        // push ebp; mov ebp, esp; pop ebp; ret
+        let function = [0x55, 0x8b, 0xec, 0x5d, 0xc3];
+        let base = 0x40_0000;
+        let mut sites = Vec::new();
+        for number in 0..FUNCTIONS {
+            let at = TEXT_RVA + 16 * number;
+            pe.code(at, &function);
+            pe.export(&format!("@Unit@Run{number}$qqrv"), at);
+            sites.push(Va(base + u64::from(at) + 3));
+        }
+        for number in 0..FUNCTIONS {
+            let at = TEXT_RVA + 0x400 + 32 * number;
+            pe.code(at - 4, b"\x03ABC").code(at, &function);
+            let call = TEXT_RVA + 0x800 + 8 * number;
+            let rel = at.wrapping_sub(call + 5);
+            pe.code(call, &[0xe8])
+                .code(call + 1, &rel.to_le_bytes())
+                .code(call + 5, &[0xc3]);
+            sites.push(Va(base + u64::from(at) + 3));
+        }
+        (pe.build(), sites)
+    }
+
+    /// The claims of `sites` in a session of `work`, after the first
+    /// examination alone or after both.
+    fn claimed(data: &[u8], sites: &[Va], work: u64, both: bool) -> Vec<AddressClaim> {
+        let mut budget = Budget::default();
+        let view = PeView::parse(data, &mut budget).unwrap();
+        let limits = CfgLimits {
+            session_work: work,
+            ..CfgLimits::default()
+        };
+        let mut analysis = Analysis::with_session_limits(&view, &mut budget, limits);
+        let claims = if both {
+            analysis.claims(sites)
+        } else {
+            analysis.first_claims(sites)
+        };
+        claims.unwrap().claims
+    }
+
+    /// The second examination denies no instruction.
+    #[test]
+    fn the_second_examination_keeps_a_site_it_would_drop() {
+        let mut pe = Pe::new();
+        let function = [0x55, 0x8b, 0xec, 0x5d, 0xc3];
+        pe.code(TEXT_RVA, &function);
+        pe.export("@Unit@Run$qqrv", TEXT_RVA);
+        let at = TEXT_RVA + 0x20;
+        pe.code(at - 4, b"\x03ABC").code(at, &function);
+        let call = TEXT_RVA + 0x40;
+        let rel = at.wrapping_sub(call + 5);
+        pe.code(call, &[0xe8])
+            .code(call + 1, &rel.to_le_bytes())
+            .code(call + 5, &[0xc3]);
+        let data = pe.build();
+        // The second byte of `mov ebp, esp`.
+        let site = Va(0x40_0000 + u64::from(at) + 2);
+        let mut budget = Budget::default();
+        let view = PeView::parse(&data, &mut budget).unwrap();
+        let mut analysis = Analysis::new(&view, &mut budget);
+        let claims = analysis.claims(&[site]).unwrap();
+        assert!(
+            matches!(claims.claims[0].owner, OwnerClaim::NotRecovered { .. }),
+            "{:?}",
+            claims.claims[0]
+        );
+        assert_eq!(claims.attribution.sites.omitted, 0);
+    }
+
+    /// The holders of an address deny what the claim of its instruction does,
+    /// also where that does not allow to omit it.
+    #[test]
+    fn the_holders_of_an_address_deny_what_its_claim_denies() {
+        let (data, sites) = image();
+        let mut budget = Budget::default();
+        let view = PeView::parse(&data, &mut budget).unwrap();
+        let mut analysis = Analysis::new(&view, &mut budget);
+        let first = sites.iter().map(|site| site.0).min().unwrap() - 3;
+        let all: Vec<Va> = (first..first + 0x400).map(Va).collect();
+        let holders: Vec<HolderQuery> = all.iter().map(|&va| HolderQuery(va)).collect();
+        let claims = analysis.run(&all, |claim| claim.site).unwrap().claims;
+        let holders = analysis.run(&holders, |claim| claim.site).unwrap().claims;
+        let mut denied = [0; 2];
+        for ((va, claim), holders) in all.iter().zip(&claims).zip(&holders) {
+            assert_eq!(holders.denies(), claim.denies(), "{va:?} {claim:?}");
+            denied[usize::from(holders.omitted)] += usize::from(claim.denies());
+        }
+        assert!(denied.iter().all(|&count| count > 0), "{denied:?}");
+    }
+
+    /// The claims that the second examination replaces are counted once.
+    #[test]
+    fn the_attribution_counts_the_replaced_claims() {
+        let (data, sites) = image();
+        let mut budget = Budget::default();
+        let view = PeView::parse(&data, &mut budget).unwrap();
+        let mut analysis = Analysis::new(&view, &mut budget);
+        let claims = analysis.claims(&sites).unwrap();
+        let owners = &claims.attribution.owners;
+        assert_eq!(owners.not_recovered, 0);
+        assert_eq!(
+            owners.exclusive.total() + owners.reached.total(),
+            sites.len() as u64
+        );
+        assert_eq!(claims.attribution.sites.unverified, 0);
+    }
+
+    /// The second examination that comes after every batch answers as the one
+    /// that the locator makes within a batch.
+    #[test]
+    fn the_session_answers_as_the_locator_does_by_hand() {
+        let (data, sites) = image();
+        let mut budget = Budget::default();
+        let view = PeView::parse(&data, &mut budget).unwrap();
+        let mut analysis = Analysis::new(&view, &mut budget);
+        let by_hand = analysis
+            .with_locator(|locator, cache, cfg| locator.claims_many(cache, cfg, &sites))
+            .unwrap()
+            .unwrap();
+        assert_eq!(claimed(&data, &sites, u64::MAX, true), by_hand);
+    }
+
+    /// The search for starts left out is paid, also when no address has one,
+    /// and claims that all have an owner cost nothing.
+    #[test]
+    fn the_search_for_starts_left_out_is_paid() {
+        let mut pe = Pe::new();
+        pe.code(TEXT_RVA, &[0x90; 0x80]);
+        let data = pe.build();
+        let sites: Vec<Va> = (0..100)
+            .map(|at| Va(0x40_0000 + u64::from(TEXT_RVA) + at))
+            .collect();
+        let mut budget = Budget::default();
+        let view = PeView::parse(&data, &mut budget).unwrap();
+        let mut analysis = Analysis::new(&view, &mut budget);
+        let mut claims = analysis.first_claims(&sites).unwrap();
+        let price =
+            |analysis: &mut Analysis<'_, '_>, before: u64| analysis.budget().used().work - before;
+
+        let before = analysis.budget().used().work;
+        let memory = analysis.budget().used().memory_bytes;
+        let changed = analysis
+            .reclaim(&sites, &mut claims, |claim| claim, None, keep_all)
+            .unwrap();
+        assert!(changed.is_empty());
+        assert!(price(&mut analysis, before) >= 100 * (LINEAR_PASSES + 2 * LEFT_OUT_WORK));
+        // Without an address to ask there is no list to hold.
+        assert_eq!(analysis.budget().used().memory_bytes, memory);
+
+        let mut owned = claims.clone();
+        for claim in &mut owned.claims {
+            claim.owner = OwnerClaim::NotCode(Place::Headers);
+        }
+        let before = analysis.budget().used().work;
+        let none = analysis.reclaim(&sites, &mut owned, |claim| claim, None, keep_all);
+        assert!(none.unwrap().is_empty());
+        assert_eq!(price(&mut analysis, before), 0);
+
+        // Two placements, the sort and the plan of one address, and then the
+        // search for the starts left out of it.
+        let before = analysis.budget().used().work;
+        analysis
+            .with_locator(|locator, cache, cfg| locator.claims_many(cache, cfg, &sites[..1]))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            price(&mut analysis, before),
+            2 * PLACE_WORK + sort_work(1) + PLAN_WORK + LEFT_OUT_WORK
+        );
+    }
+
+    /// A parent that cannot pay the search for the starts left out leaves no
+    /// address without an owner saying that nothing covers it.
+    #[test]
+    fn a_search_that_the_parent_cannot_pay_hides_no_owner_behind_a_denial() {
+        let (data, sites) = image();
+        let mut budget = Budget::default();
+        let view = PeView::parse(&data, &mut budget).unwrap();
+        let mut analysis = Analysis::new(&view, &mut budget);
+        let mut claims = analysis.first_claims(&sites).unwrap();
+        let first = claims.claims.clone();
+        let waiting = FUNCTIONS as usize;
+        assert_eq!(unowned_claims(&claims), waiting);
+        // The first examination leaves the parent with nothing.
+        let used = analysis.budget().used().work;
+        analysis
+            .budget()
+            .work(Limits::default().work - used)
+            .unwrap();
+        let changed = analysis
+            .reclaim(&sites, &mut claims, |claim| claim, None, keep_all)
+            .unwrap();
+        assert!(changed.is_empty());
+        let cause = Exhaustion::Cfg(CfgResource::ParentWork);
+        let (owned, unowned) = claims.claims.split_at(sites.len() - waiting);
+        assert_eq!(owned, &first[..owned.len()]);
+        for claim in unowned {
+            assert!(
+                matches!(claim.owner, OwnerClaim::NotAnalyzed { cause: given, .. } if given == cause),
+                "{claim:?}"
+            );
+            assert_eq!(claim.refusal, Some(cause));
+        }
+        let attribution = claims.attribution;
+        assert_eq!(attribution.owners.not_recovered, 0);
+        assert_eq!(attribution.owners.not_analyzed, waiting as u64);
+        assert_eq!(
+            attribution.first_refusal,
+            Some(Refusal {
+                site: sites[owned.len()],
+                cause
+            })
+        );
+    }
+
+    /// Whatever the session holds, the second examination only adds owners to
+    /// the addresses that the first one left without any, and says so of the
+    /// ones that it could not examine, so none keeps a denial.
+    #[test]
+    fn a_quota_that_ends_in_the_second_examination_takes_nothing_from_the_first() {
+        let (data, sites) = image();
+        let unowned = |claim: &AddressClaim| matches!(claim.owner, OwnerClaim::NotRecovered { .. });
+        let full = claimed(&data, &sites, u64::MAX, true);
+        let first = claimed(&data, &sites, u64::MAX, false);
+        let waiting = first.iter().filter(|claim| unowned(claim)).count();
+        assert_eq!(waiting, FUNCTIONS as usize);
+        assert!(!full.iter().any(unowned));
+
+        let (mut none, mut some) = (false, false);
+        for step in 0..4000 {
+            let first = claimed(&data, &sites, step * 8, false);
+            let both = claimed(&data, &sites, step * 8, true);
+            let mut added = 0;
+            for (before, after) in first.iter().zip(&both) {
+                assert!(!unowned(after), "{step}: {after:?}");
+                if before != after {
+                    let cut = matches!(after.owner, OwnerClaim::NotAnalyzed { .. })
+                        && after.site == before.site;
+                    assert!(
+                        unowned(before)
+                            && (cut
+                                || after.adds_an_owner()
+                                    && after.site.level() != SiteLevel::Omitted),
+                        "{step}: {before:?} {after:?}"
+                    );
+                    added += usize::from(!cut);
+                }
+            }
+            // Every address has its first answer and some none of the second.
+            let asked = first.iter().filter(|claim| unowned(claim)).count() == waiting;
+            none |= asked && added == 0;
+            some |= added > 0 && added < waiting;
+            if both == full {
+                break;
+            }
+        }
+        assert!(none && some, "{none} {some}");
+    }
+
+    /// Three functions that only a call to their prologue gives, two exported
+    /// ones, and in each a literal used, a call, and a switch.
+    fn switches() -> (Vec<u8>, Vec<u32>, Vec<u32>) {
+        const LITERAL: u32 = DATA_RVA + 0x10;
+        const TARGET: u32 = 0x1000;
+        let bounded = vec![0x1100, 0x1200];
+        let hidden = vec![0x1404, 0x1504, 0x1604];
+        let va = |rva: u32| (0x40_0000 + rva).to_le_bytes();
+        let mut pe = Pe::new();
+        let at = (LITERAL - DATA_RVA) as usize;
+        pe.data[at - 8..at - 4].fill(0xff);
+        put32(&mut pe.data, at - 4, 6);
+        pe.data[at..at + 6].copy_from_slice(b"needle");
+        pe.code(TARGET, &[0xc3]);
+        pe.export("@Unit@Target$qqrv", TARGET);
+        for &start in bounded.iter().chain(&hidden) {
+            // push ebp; mov ebp, esp; push LITERAL; call TARGET; cmp eax, 1;
+            // ja; jmp [eax*4+table]; pop ebp; ret; pop ebp; ret
+            let mut code = vec![0x55, 0x8b, 0xec, 0x68, 0, 0, 0, 0, 0xe8];
+            code.extend_from_slice(&TARGET.wrapping_sub(start + 13).to_le_bytes());
+            code.extend_from_slice(&[0x83, 0xf8, 0x01, 0x77, 0x09, 0xff, 0x24, 0x85]);
+            code.extend_from_slice(&va(start + 29));
+            code.extend_from_slice(&[0x5d, 0xc3, 0x5d, 0xc3]);
+            pe.code(start, &code);
+            pe.pointer(start + 4, LITERAL);
+            pe.relocations.push(start + 21);
+            pe.pointer(start + 29, start + 25)
+                .pointer(start + 33, start + 27);
+        }
+        for (number, &start) in bounded.iter().enumerate() {
+            pe.export(&format!("@Unit@Run{number}$qqrv"), start);
+        }
+        let caller = 0x1800;
+        pe.code(caller, &[0x55, 0x8b, 0xec]);
+        for (number, &start) in hidden.iter().enumerate() {
+            pe.code(start - 4, b"\x03ABC");
+            let at = caller + 3 + 5 * number as u32;
+            pe.code(at, &[0xe8])
+                .code(at + 1, &start.wrapping_sub(at + 5).to_le_bytes());
+        }
+        pe.code(caller + 18, &[0x5d, 0xc3]);
+        pe.export("@Unit@Caller$qqrv", caller);
+        (pe.build(), bounded, hidden)
+    }
+
+    /// The output of a command under a parent quota, whether it failed, how
+    /// many sites it says it could not analyze whole, and the work and memory
+    /// that it used.
+    struct Run {
+        out: String,
+        failed: bool,
+        short: u64,
+        used: (u64, u64),
+    }
+
+    fn command(name: &str, data: &[u8], sites: &[u32], cut: (u64, u64)) -> Run {
+        let mut budget = Budget::new(Limits {
+            work: cut.0,
+            memory_bytes: cut.1,
+            ..Limits::default()
+        });
+        let mut out = Vec::new();
+        let short = match PeView::parse(data, &mut budget) {
+            Err(_) => None,
+            Ok(view) if name == "calls" => {
+                let options = crate::CallsOptions {
+                    session_limits: Some(CfgLimits::default()),
+                };
+                let targets = ["@Unit@Target$qqrv".to_owned()];
+                crate::calls_command(&mut out, &view, &targets, options, &mut budget)
+                    .ok()
+                    .map(|report| report.summary.attribution.owners.not_analyzed)
+            }
+            Ok(view) => {
+                let limits = CfgLimits::default();
+                let mut analysis = Analysis::with_session_limits(&view, &mut budget, limits);
+                if name == "str" {
+                    crate::str_command(&mut out, &mut analysis, &["needle".to_owned()])
+                        .ok()
+                        .map(|report| match report.references {
+                            Some(crate::ReferenceSummary::Attributed(work)) => {
+                                work.attribution.owners.not_analyzed
+                            }
+                            Some(crate::ReferenceSummary::Unpaid { references }) => references,
+                            None => 0,
+                        })
+                } else {
+                    let sites: Vec<(String, Va)> = sites
+                        .iter()
+                        .map(|&at| Va(u64::from(0x40_0000 + at + 18)))
+                        .map(|site| (format!("{:08x}", site.0), site))
+                        .collect();
+                    crate::case::run_case(&mut out, &mut analysis, &sites)
+                        .ok()
+                        .map(|report| report.not_analyzed + report.unchecked)
+                }
+            }
+        };
+        let used = budget.used();
+        Run {
+            out: String::from_utf8(out).unwrap(),
+            failed: short.is_none(),
+            short: short.unwrap_or(0),
+            used: (used.work, used.memory_bytes),
+        }
+    }
+
+    /// The parts of an output, each a line that begins no deeper than `depth`
+    /// and the deeper ones below it.
+    fn parts(out: &str, depth: usize) -> Vec<String> {
+        let mut parts: Vec<String> = Vec::new();
+        for line in out.lines() {
+            match parts.last_mut() {
+                Some(part) if line.len() - line.trim_start().len() > depth => {
+                    part.push('\n');
+                    part.push_str(line);
+                }
+                _ => parts.push(line.to_owned()),
+            }
+        }
+        parts
+    }
+
+    /// Whatever quota of the parent ends, the second examination takes
+    /// nothing from the first answers, whose text is paid before it, and no
+    /// command fails because of it. An address that only a second examination
+    /// gives an owner either has it or counts as not analyzed.
+    #[test]
+    fn no_quota_of_the_parent_lets_the_second_examination_cost_a_first_answer() {
+        let (data, bounded, hidden) = switches();
+        let sites: Vec<u32> = bounded.iter().chain(&hidden).copied().collect();
+        let lines_of = |starts: &[u32]| -> Vec<String> {
+            starts
+                .iter()
+                .flat_map(|at| [at + 3, at + 8, at + 18])
+                .map(|at| format!("{:08x}", 0x40_0000 + at))
+                .collect()
+        };
+        let (kept, gained) = (lines_of(&bounded), lines_of(&hidden));
+        let of = |part: &str, addresses: &[String]| {
+            let line = part.lines().next().unwrap_or_default();
+            addresses.iter().any(|at| line.contains(at.as_str()))
+        };
+        for (name, depth) in [("calls", 4), ("case", 0), ("str", 4)] {
+            let run = |second: bool, cut| {
+                NO_SECOND_EXAMINATION.set(!second);
+                let run = command(name, &data, &sites, cut);
+                NO_SECOND_EXAMINATION.set(false);
+                run
+            };
+            let free = (u64::MAX >> 2, u64::MAX >> 2);
+            let (without, with) = (run(false, free), run(true, free));
+            assert_ne!(
+                without.out, with.out,
+                "{name}: the second examination says nothing"
+            );
+            let (work, memory) = with.used;
+            let cuts = (0..=256u64)
+                .flat_map(|step| [(work * step / 256, free.1), (free.0, memory * step / 256)]);
+            for cut in cuts {
+                let (first, both) = (run(false, cut), run(true, cut));
+                if first.failed {
+                    assert_eq!(
+                        (&both.out, both.failed),
+                        (&first.out, true),
+                        "{name} {cut:?}"
+                    );
+                    continue;
+                }
+                assert!(!both.failed, "{name} {cut:?}: {}", both.out);
+                let (before, after) = (parts(&first.out, depth), parts(&both.out, depth));
+                for address in kept.iter().chain(&gained) {
+                    assert!(
+                        !first.out.contains(address.as_str())
+                            || both.out.contains(address.as_str()),
+                        "{name} {cut:?}: {address}\n{}",
+                        both.out
+                    );
+                }
+                for part in before {
+                    if of(&part, &kept) {
+                        assert!(
+                            after.contains(&part),
+                            "{name} {cut:?}: {part}\n{}",
+                            both.out
+                        );
+                    }
+                }
+                let unexamined = after
+                    .iter()
+                    .filter(|part| of(part, &gained))
+                    .filter(|part| !part.contains("only a call or a jump says"))
+                    .count() as u64;
+                assert!(
+                    unexamined <= both.short,
+                    "{name} {cut:?}: {} short\n{}",
+                    both.short,
+                    both.out
+                );
+            }
+        }
     }
 }

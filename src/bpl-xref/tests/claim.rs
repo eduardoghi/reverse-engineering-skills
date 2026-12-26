@@ -11,9 +11,12 @@ use bpl_xref::claim::{
     OwnerClaim, SiteClaim, SiteDoubt, SiteProof, Stop, Unsettled,
 };
 use bpl_xref::locate::{
-    Coverage, Exhaustion, Locator, LocatorTables, MAX_CANDIDATES, Owner, Strength,
+    Coverage, Exhaustion, Locator, LocatorTables, MAX_CANDIDATES, Owner, Place, Strength,
 };
-use bpl_xref::{Budget, ClassIndex, CodeIndex, ExportTable, ImportTable, PeView, Va};
+use bpl_xref::{
+    Budget, ClassIndex, CodeIndex, ExportTable, FunctionStart, ImportTable, PeView, StartEvidence,
+    Va,
+};
 
 #[path = "support/locate_images.rs"]
 mod locate_images;
@@ -278,6 +281,7 @@ fn a_competitor_of_the_same_strength_that_covers_the_address_conflicts() {
         OwnerClaim::Conflict {
             first: va(INNER),
             second: va(OUTER),
+            strength: Strength::Weak,
             reached: 2,
         }
     );
@@ -512,6 +516,7 @@ fn a_broken_competitor_that_covers_the_address_conflicts() {
         OwnerClaim::Conflict {
             first: va(0x1110),
             second: va(0x1100),
+            strength: Strength::Weak,
             reached: 1,
         }
     );
@@ -576,6 +581,7 @@ fn a_start_left_out_of_the_window_keeps_exclusivity_unknown() {
         OwnerClaim::Conflict {
             first: va(0x1140),
             second: va(0x1100),
+            strength: Strength::Weak,
             reached: 2,
         }
     );
@@ -1011,4 +1017,716 @@ fn flow_doubt_reads_a_whole_flow_by_the_rule_of_the_claims() {
         doubt(0x1100, &|limits| limits.session_work = 100),
         Some(FlowDoubt::Budget(_))
     ));
+}
+
+/// A call from `0x1200` to the prologue at `target`, which the constants in
+/// `before` run into.
+fn after_constants(before: &[u8], target: u32) -> Pe {
+    let mut pe = Pe::new();
+    pe.code(0x1100, &PROLOGUE_NOP)
+        .code(0x1104, &POP_RET)
+        .code(target - before.len() as u32, before)
+        .code(target, &PROLOGUE_NOP)
+        .code(target + 4, &POP_RET);
+    let rel = target.wrapping_sub(0x1205);
+    pe.code(0x1200, &[0xe8]).code(0x1201, &rel.to_le_bytes());
+    pe.code(0x1205, &POP_RET);
+    pe
+}
+
+/// What an image gives to the index at `va`.
+fn start_at(data: &[u8], va: Va) -> Option<FunctionStart> {
+    let mut budget = Budget::default();
+    let view = PeView::parse(data, &mut budget).unwrap();
+    let exports = ExportTable::parse(&view, &mut budget).unwrap();
+    let imports = ImportTable::parse(&view, &mut budget).unwrap();
+    let classes = ClassIndex::discover(&view, &mut budget).unwrap();
+    let index = CodeIndex::build(&view, &exports, &imports, &classes, &mut budget).unwrap();
+    index.start(va).copied()
+}
+
+/// The constants of a function sit after its `ret`, and the next one starts
+/// where they end. Neither a `ShortString`, a GUID nor a real number ends as
+/// a function does.
+#[test]
+fn a_function_after_constants_is_found_by_its_caller() {
+    const NEXT: u32 = 0x1120;
+    let constants: [(&str, &[u8]); 4] = [
+        ("ShortString", b"\x0aABCDEFGHIJ"),
+        (
+            "GUID",
+            &[
+                0x4b, 0x1e, 0x2f, 0x6a, 0x10, 0x32, 0x54, 0x76, 0x98, 0xba, 0xdc, 0xfe, 0x21, 0x9b,
+                0x71, 0x4a,
+            ],
+        ),
+        ("Double", &[0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xf8, 0x3f]),
+        ("Single", &[0x00, 0x00, 0xc0, 0x3f]),
+    ];
+    for (name, before) in constants {
+        let data = after_constants(before, NEXT).build();
+        let start = start_at(&data, va(NEXT)).unwrap_or_else(|| panic!("{name}"));
+        assert!(start.needs_its_caller(), "{name}");
+        assert!(!start.boundary, "{name}");
+        assert_eq!(
+            start.evidence.bits(),
+            StartEvidence::DIRECT_CALL
+                | StartEvidence::PROLOGUE
+                | StartEvidence::BRANCH_WITHOUT_BOUNDARY,
+            "{name}"
+        );
+        let [(owner, claim)] = claims(&data, &[va(NEXT + 4)], None)[..] else {
+            unreachable!()
+        };
+        assert!(
+            matches!(owner, Owner::Verified { via } if via.flow.start == va(NEXT)),
+            "{name}: {owner:?}"
+        );
+        assert_eq!(claim.owner, exclusive(va(NEXT), Strength::Caller), "{name}");
+        assert_eq!(claim.site, confirmed(1, va(NEXT)), "{name}");
+    }
+}
+
+/// The bytes after the function are held by no start, so the one that needs
+/// its caller adds nothing to what the others say of them.
+#[test]
+fn a_start_that_needs_its_caller_speaks_only_for_what_it_holds() {
+    let constants = b"\x0aABCDEFGHIJ";
+    let data = after_constants(constants, 0x1120).build();
+    let mut without = Pe::new();
+    without
+        .code(0x1100, &PROLOGUE_NOP)
+        .code(0x1104, &POP_RET)
+        .code(0x1115, constants)
+        .code(0x1120, &PROLOGUE_NOP)
+        .code(0x1124, &POP_RET);
+    let without = without.build();
+    assert_eq!(start_at(&without, va(0x1120)), None);
+    for address in [0x1126, 0x1129, 0x1180] {
+        let kind = |data: &[u8]| {
+            let [(owner, claim)] = claims(data, &[va(address)], None)[..] else {
+                unreachable!()
+            };
+            (std::mem::discriminant(&owner), claim)
+        };
+        assert_eq!(kind(&data), kind(&without), "{address:#x}");
+    }
+}
+
+/// The call alone and the prologue alone add no start, and neither does a
+/// call to a prologue out of alignment.
+#[test]
+fn only_an_aligned_prologue_that_is_called_needs_no_boundary() {
+    let before = b"\x0aABCDEFGHIJ";
+    let data = after_constants(before, 0x1120).build();
+    assert!(start_at(&data, va(0x1120)).is_some());
+    let mut uncalled = Pe::new();
+    uncalled.code(0x1115, before).code(0x1120, &PROLOGUE_NOP);
+    assert_eq!(start_at(&uncalled.build(), va(0x1120)), None);
+    let unaligned = after_constants(before, 0x1121).build();
+    assert_eq!(start_at(&unaligned, va(0x1121)), None);
+}
+
+/// The call gives nothing to a start that an export names, and a call does not
+/// make code of what the name of the address says is data.
+#[test]
+fn a_call_without_a_boundary_changes_nothing_that_a_name_says() {
+    const NEXT: u32 = 0x1120;
+    let constants = b"\x0aABCDEFGHIJ";
+    let mut named = after_constants(constants, NEXT);
+    named.export("@Unit@Run$qqrv", NEXT);
+    let start = start_at(&named.build(), va(NEXT)).unwrap();
+    assert_eq!(start.evidence.bits(), StartEvidence::EXPORT);
+    assert!(!start.needs_its_caller());
+
+    let mut data = after_constants(constants, NEXT);
+    data.export("@Unit@_SName", NEXT);
+    let data = data.build();
+    assert!(start_at(&data, va(NEXT)).unwrap().needs_its_caller());
+    let [(_, claim)] = claims(&data, &[va(NEXT)], None)[..] else {
+        unreachable!()
+    };
+    assert!(
+        matches!(claim.owner, OwnerClaim::NotCode(Place::KnownData { .. })),
+        "{:?}",
+        claim.owner
+    );
+}
+
+/// An unexported function with four immediates that read as prologues, and an
+/// `opcode` inside another immediate for each, which names it as the target of
+/// a call (`e8`), of a near jump (`e9`), of a short one (`eb`) or of nothing.
+fn planted(opcode: u8) -> Vec<u8> {
+    let mut pe = Pe::new();
+    pe.code(0x1100, &PROLOGUE_NOP)
+        .code(0x1104, &[0x90, 0x90, 0x90]);
+    for (index, at) in [0x1107u32, 0x110f, 0x1117, 0x111f].into_iter().enumerate() {
+        // `mov eax, 0x90ec8b55`, then three `nop`s up to the next one.
+        pe.code(at, &[0xb8, 0x55, 0x8b, 0xec, 0x90, 0x90, 0x90, 0x90]);
+        let target = at + 1;
+        // A short jump reaches only near it.
+        if opcode == 0xeb {
+            let caller = 0x1140 + 0x10 * index as u32;
+            let rel = target.wrapping_sub(caller + 3) as u8;
+            pe.code(caller, &[0xb8, opcode, rel, 0x90, 0x90, 0xc3]);
+            continue;
+        }
+        let caller = 0x1300 + 0x10 * index as u32;
+        // `mov eax, imm32` over the opcode, `inc eax` over the last byte of
+        // the displacement, and `ret`.
+        let rel = target.wrapping_sub(caller + 6).to_le_bytes();
+        pe.code(
+            caller,
+            &[0xb8, opcode, rel[0], rel[1], rel[2], rel[3], 0xc0, 0xc3],
+        );
+    }
+    pe.code(0x1127, &POP_RET);
+    pe.build()
+}
+
+#[test]
+fn a_start_that_needs_its_caller_never_competes_with_one_that_holds_the_address() {
+    for opcode in [0xe8, 0xe9, 0xeb] {
+        planted_starts_change_nothing(opcode);
+    }
+}
+
+fn planted_starts_change_nothing(opcode: u8) {
+    let with = planted(opcode);
+    let without = planted(0x11);
+    for target in [0x1108, 0x1110, 0x1118, 0x1120] {
+        assert!(start_at(&with, va(target)).unwrap().needs_its_caller());
+        assert_eq!(start_at(&without, va(target)), None);
+    }
+    // Every address of the function, the planted ones included. The owners
+    // name the image of their flow, so only their starts compare.
+    let owners = |answers: Vec<(Owner, AddressClaim)>| -> Vec<(Option<Va>, AddressClaim)> {
+        answers
+            .into_iter()
+            .map(|(owner, claim)| match owner {
+                Owner::Verified { via } => (Some(via.flow.start), claim),
+                _ => (None, claim),
+            })
+            .collect()
+    };
+    let addresses: Vec<Va> = (0x1100..0x112c).map(va).collect();
+    let with_claims = owners(claims(&with, &addresses, None));
+    assert_eq!(with_claims, owners(claims(&without, &addresses, None)));
+    for (&address, expected) in addresses.iter().zip(&with_claims) {
+        assert_eq!(owners(claims(&with, &[address], None))[0], *expected);
+    }
+    let (owner, claim) = with_claims[0x28];
+    assert_eq!(owner, Some(va(0x1100)));
+    assert_eq!(claim.owner, exclusive(va(0x1100), Strength::Weak));
+}
+
+/// An address that no other start holds is asked of the start that needs its
+/// caller too, and what that flow says keeps its doubts. Here the call leads
+/// to bytes that end in no instruction.
+#[test]
+fn a_call_into_data_that_does_not_decode_confirms_nothing() {
+    let mut pe = Pe::new();
+    pe.code(0x1100, &PROLOGUE_NOP).code(0x1104, &POP_RET);
+    pe.code(0x1115, b"\x0aABCDEFGHIJ")
+        .code(0x1120, &[0x55, 0x8b, 0xec, 0xff, 0xff, 0xff, 0xff]);
+    pe.code(0x1200, &[0xe8])
+        .code(0x1201, &0x1120u32.wrapping_sub(0x1205).to_le_bytes())
+        .code(0x1205, &POP_RET);
+    let data = pe.build();
+    assert!(start_at(&data, va(0x1120)).unwrap().needs_its_caller());
+    let [(owner, claim)] = claims(&data, &[va(0x1121)], None)[..] else {
+        unreachable!()
+    };
+    assert!(!matches!(owner, Owner::Verified { .. }), "{owner:?}");
+    assert!(
+        matches!(
+            claim.owner,
+            OwnerClaim::Probable {
+                start,
+                strength: Strength::Caller,
+                ..
+            } if start == va(0x1120)
+        ),
+        "{:?}",
+        claim.owner
+    );
+    assert!(!claim.site.is_confirmed(), "{:?}", claim.site);
+}
+
+/// Neither of two called starts that hold an address is passed over for the
+/// other, so the first answer stands.
+#[test]
+fn two_starts_that_need_their_caller_and_hold_an_address_leave_the_first_answer() {
+    // Both readings end in `pop ebp; ret`, or in `jmp eax`, which leaves
+    // both flows partial.
+    for end in [[0x5du8, 0xc3], [0xff, 0xe0]] {
+        let mut pe = Pe::new();
+        pe.code(0x1115, b"\x0aABCDEFGHIJ");
+        // `push ebp; mov ebp, esp; inc eax` twice, then the end.
+        pe.code(0x1120, &[0x55, 0x8b, 0xec, 0x40, 0x55, 0x8b, 0xec, 0x40]);
+        pe.code(0x1128, &end);
+        for (caller, target) in [(0x1200u32, 0x1120u32), (0x1210, 0x1124)] {
+            let rel = target.wrapping_sub(caller + 5);
+            pe.code(caller, &[0xe8])
+                .code(caller + 1, &rel.to_le_bytes())
+                .code(caller + 5, &POP_RET);
+        }
+        let data = pe.build();
+        let [(_, claim)] = claims(&data, &[va(0x1128)], None)[..] else {
+            unreachable!()
+        };
+        assert!(
+            matches!(claim.owner, OwnerClaim::NotRecovered { .. }),
+            "{claim:?}"
+        );
+    }
+}
+
+/// An interface stub leads to its method with `jmp`, and the method may follow
+/// the constants of another function.
+#[test]
+fn a_function_after_constants_is_found_by_a_jump_to_it() {
+    const NEXT: u32 = 0x1120;
+    // add dword ptr [esp+4], -8, then jmp rel32; and jmp rel8.
+    let near = NEXT.wrapping_sub(0x120a).to_le_bytes();
+    let stub = [
+        0x83, 0x44, 0x24, 0x04, 0xf8, 0xe9, near[0], near[1], near[2], near[3],
+    ];
+    let short = [0xeb, NEXT.wrapping_sub(0x1182) as u8];
+    for (at, jump) in [(0x1200, &stub[..]), (0x1180, &short[..])] {
+        let mut pe = Pe::new();
+        pe.code(0x1100, &PROLOGUE_NOP)
+            .code(0x1104, &POP_RET)
+            .code(0x1115, b"\x0aABCDEFGHIJ")
+            .code(NEXT, &PROLOGUE_NOP)
+            .code(NEXT + 4, &POP_RET)
+            .code(at, jump);
+        let data = pe.build();
+        let start = start_at(&data, va(NEXT)).unwrap();
+        assert!(start.needs_its_caller());
+        assert_eq!(
+            start.evidence.bits(),
+            StartEvidence::PROLOGUE | StartEvidence::BRANCH_WITHOUT_BOUNDARY
+        );
+        let [(_, claim)] = claims(&data, &[va(NEXT + 4)], None)[..] else {
+            unreachable!()
+        };
+        assert_eq!(claim.owner, exclusive(va(NEXT), Strength::Caller));
+        assert_eq!(claim.site, confirmed(1, va(NEXT)));
+    }
+}
+
+/// A target without the prologue, or not aligned to four bytes, names no
+/// start after constants.
+#[test]
+fn a_jump_to_no_aligned_prologue_after_constants_adds_no_start() {
+    // jmp rel32 to `mov eax, 1; ret`, and to a prologue at an odd address.
+    for (next, body) in [
+        (0x1120, &[0xb8, 1, 0, 0, 0, 0xc3][..]),
+        (0x1122, &[0x55, 0x8b, 0xec, 0x5d, 0xc3][..]),
+    ] {
+        let near = 0u32.wrapping_add(next).wrapping_sub(0x1205).to_le_bytes();
+        let mut pe = Pe::new();
+        pe.code(0x1100, &PROLOGUE_NOP)
+            .code(0x1104, &POP_RET)
+            .code(0x1115, b"\x0aABCDEFGHIJ")
+            .code(next, body)
+            .code(0x1200, &[0xe9, near[0], near[1], near[2], near[3]]);
+        assert_eq!(start_at(&pe.build(), va(next)), None, "{next:x}");
+    }
+}
+
+/// A function whose code jumps over six labels that others call. The window of
+/// the first examination holds only labels, and the second one looks past them.
+#[test]
+fn a_start_behind_the_window_is_found_by_the_second_examination() {
+    const START: u32 = 0x1100;
+    const SITE: u32 = 0x1140;
+    let mut pe = Pe::new();
+    // push ebp; mov ebp, esp; jmp over the labels
+    pe.code(START, &[0x55, 0x8b, 0xec, 0xeb, (SITE - START - 5) as u8]);
+    pe.code(START + 5, &[0x90; 11]);
+    for number in 0..6 {
+        let label = 0x1110 + 4 * number;
+        pe.code(label, &[0x90, 0x90, 0x90, 0xc3]);
+        let call = 0x1200 + 8 * number;
+        let rel = label.wrapping_sub(call + 5);
+        pe.code(call, &[0xe8])
+            .code(call + 1, &rel.to_le_bytes())
+            .code(call + 5, &[0xc3]);
+    }
+    pe.code(0x1128, &[0xcc; 24]).code(SITE, &POP_RET);
+    let data = pe.build();
+    for number in 0..6 {
+        let label = start_at(&data, va(0x1110 + 4 * number)).unwrap();
+        assert!(!label.needs_its_caller(), "{number}");
+    }
+    let [(owner, claim)] = claims(&data, &[va(SITE)], None)[..] else {
+        unreachable!()
+    };
+    assert!(
+        matches!(owner, Owner::Verified { via } if via.flow.start == va(START)),
+        "{owner:?}"
+    );
+    assert_eq!(claim.owner, exclusive(va(START), Strength::Weak));
+    assert_eq!(claim.site, confirmed(1, va(START)));
+
+    // With a start before the function, the second window leaves one out and
+    // the owner is not exclusive.
+    let mut before = pe;
+    before
+        .code(0x10e0, &[0x55, 0x8b, 0xec, 0x5d, 0xc3])
+        .code(0x10f0, &[0x55, 0x8b, 0xec, 0x5d, 0xc3]);
+    let data = before.build();
+    let [(_, claim)] = claims(&data, &[va(SITE)], None)[..] else {
+        unreachable!()
+    };
+    assert!(
+        matches!(
+            claim.owner,
+            OwnerClaim::Reached {
+                gap: Gap::Window { .. },
+                ..
+            }
+        ),
+        "{claim:?}"
+    );
+}
+
+/// W, at the start of the section, runs into C through a `jmp`, with
+/// `between` functions in the way. Only the call of D says that C starts
+/// there, after constants. Gives the image and the call inside C.
+fn a_tail_behind_functions(between: u32, exported: bool) -> (Pe, u32) {
+    const C: u32 = 0x1204;
+    let mut pe = Pe::new();
+    // push ebp; mov ebp, esp; pop ebp; jmp C
+    let rel = C.wrapping_sub(0x1009);
+    pe.code(0x1000, &[0x55, 0x8b, 0xec, 0x5d, 0xe9])
+        .code(0x1005, &rel.to_le_bytes());
+    if exported {
+        pe.export("@Unit@Tail$qqrv", 0x1000);
+    }
+    for number in 0..between {
+        // push ebp; mov ebp, esp; pop ebp; ret
+        pe.code(0x1010 + 16 * number, &[0x55, 0x8b, 0xec, 0x5d, 0xc3]);
+    }
+    // push ebp; mov ebp, esp; mov edx, [eax]; call [edx+0x10]; pop ebp; ret
+    pe.code(C - 4, &[0x11, 0x22, 0x33, 0x44]).code(
+        C,
+        &[0x55, 0x8b, 0xec, 0x8b, 0x10, 0xff, 0x52, 0x10, 0x5d, 0xc3],
+    );
+    let rel = C.wrapping_sub(0x1807);
+    pe.code(0x1800, &[0x8b, 0xc0, 0xe8])
+        .code(0x1803, &rel.to_le_bytes())
+        .code(0x1807, &[0xc3]);
+    pe.export("@Unit@Caller$qqrv", 0x1800);
+    (pe, C + 5)
+}
+
+/// C holds the call with an exact flow, so the second examination does not
+/// answer with W, stronger, and leave C out. Without a W in reach it adds C.
+#[test]
+fn the_second_examination_passes_over_no_start_that_holds_the_address() {
+    for (between, exported) in [(4, true), (5, true), (4, false)] {
+        let (pe, site) = a_tail_behind_functions(between, exported);
+        let data = pe.build();
+        assert!(start_at(&data, va(0x1204)).unwrap().needs_its_caller());
+        let [(_, claim)] = claims(&data, &[va(site)], None)[..] else {
+            unreachable!()
+        };
+        assert!(
+            matches!(claim.owner, OwnerClaim::NotRecovered { .. }),
+            "{between} {exported}: {claim:?}"
+        );
+    }
+    let (pe, site) = a_tail_behind_functions(8, true);
+    let [(_, claim)] = claims(&pe.build(), &[va(site)], None)[..] else {
+        unreachable!()
+    };
+    assert!(
+        matches!(claim.owner, OwnerClaim::Reached { start, .. } if start == va(0x1204)),
+        "{claim:?}"
+    );
+}
+
+/// A function ends in `jmp eax`, and the code that only it reaches follows
+/// constants that read as the start of `mov eax, imm32`. A jump planted in
+/// data names them, and its flow holds the call inside that instruction.
+#[test]
+fn the_second_examination_denies_no_instruction_that_a_false_start_engulfs() {
+    let image = |planted: bool| {
+        let mut pe = Pe::new();
+        // push ebp; mov ebp, esp; mov eax, [ebp+8]; jmp eax
+        pe.code(0x1000, &[0x55, 0x8b, 0xec, 0x8b, 0x45, 0x08, 0xff, 0xe0]);
+        pe.export("@Unit@Run$qqrv", 0x1000);
+        pe.code(0x101c, &[0x11, 0x22, 0x33, 0x44]);
+        // push ebp; mov ebp, esp; mov eax, imm32 over `call [edx+0x10]; ret`
+        pe.code(0x1020, &[0x55, 0x8b, 0xec, 0xb8, 0xff, 0x52, 0x10, 0xc3]);
+        pe.code(0x1028, &[0x5d, 0xc3]);
+        if planted {
+            let rel = 0x1020u32.wrapping_sub(0x1049);
+            pe.code(0x1044, &[0xe9]).code(0x1045, &rel.to_le_bytes());
+        }
+        pe.build()
+    };
+    let (with, without) = (image(true), image(false));
+    assert!(start_at(&with, va(0x1020)).unwrap().needs_its_caller());
+    assert_eq!(start_at(&without, va(0x1020)), None);
+    let [(owner, claim)] = claims(&with, &[va(0x1024)], None)[..] else {
+        unreachable!()
+    };
+    let [(plain_owner, plain)] = claims(&without, &[va(0x1024)], None)[..] else {
+        unreachable!()
+    };
+    assert_eq!(claim, plain);
+    assert!(matches!(owner, Owner::NotRecovered { .. }), "{owner:?}");
+    assert!(matches!(plain_owner, Owner::NotRecovered { .. }));
+}
+
+/// An address as the four bytes of an image that has no relocations.
+fn bytes_of(rva: u32) -> [u8; 4] {
+    (BASE as u32 + rva).to_le_bytes()
+}
+
+/// Writes at `at` the branch `opcode` to `target`.
+fn branch(pe: &mut Pe, opcode: u8, at: u32, target: u32) {
+    let rel = target.wrapping_sub(at + 5);
+    pe.code(at, &[opcode]).code(at + 1, &rel.to_le_bytes());
+}
+
+/// Puts at `at` each of `parts`, one after the other.
+fn parts(pe: &mut Pe, at: u32, parts: &[&[u8]]) {
+    pe.code(at, &parts.concat());
+}
+
+/// Functions that fill the window between a start at the beginning of the
+/// section and the addresses after them.
+fn fill_window(pe: &mut Pe) {
+    for number in 0..5 {
+        // push ebp; mov ebp, esp; xor eax, eax; pop ebp; ret; nop
+        pe.code(
+            0x1040 + 16 * number,
+            &[0x55, 0x8b, 0xec, 0x33, 0xc0, 0x5d, 0xc3, 0x90],
+        );
+    }
+}
+
+/// W at `0x1000` jumps to `into`, past the window. C at `0x1204` follows
+/// constants, so only the call of D, at `0x1800`, says that it starts there.
+fn a_jump_into_a_called_function(into: Option<u32>, body: &[u8]) -> Pe {
+    let mut pe = Pe::new();
+    if let Some(into) = into {
+        // push ebp; mov ebp, esp; pop ebp; jmp into
+        pe.code(0x1000, &[0x55, 0x8b, 0xec, 0x5d]);
+        branch(&mut pe, 0xe9, 0x1004, into);
+        pe.export("W", 0x1000);
+    }
+    fill_window(&mut pe);
+    pe.code(0x1700, &[0xc3])
+        .code(0x1200, &[0x11, 0x22, 0x33, 0x44])
+        .code(0x1204, body)
+        .code(0x1800, &[0x8b, 0xc0]);
+    branch(&mut pe, 0xe8, 0x1802, 0x1204);
+    pe.code(0x1807, &[0xc3]);
+    pe.export("D", 0x1800);
+    pe
+}
+
+/// The claim of the one address `rva`.
+fn claim_at(data: &[u8], rva: u32) -> AddressClaim {
+    claims(data, &[va(rva)], None)[0].1
+}
+
+/// The function that the owner axis names.
+fn owner_start(claim: &AddressClaim<impl Copy>) -> Option<Va> {
+    match claim.owner {
+        OwnerClaim::Exclusive { start, .. }
+        | OwnerClaim::Reached { start, .. }
+        | OwnerClaim::Probable { start, .. } => Some(start),
+        _ => None,
+    }
+}
+
+/// Whether the owner axis names `start` as reached and not exclusive.
+fn reached_from(claim: &AddressClaim, start: u32) -> bool {
+    matches!(claim.owner, OwnerClaim::Reached { start: found, .. } if found == va(start))
+}
+
+/// C holds the site only by a weak flow, through a table with no bound, and W
+/// jumps past what weakens it. C speaks for the address either way.
+#[test]
+fn a_weak_flow_of_a_called_function_holds_the_address() {
+    let mut body = vec![0x55, 0x8b, 0xec, 0x85, 0xc0, 0x74, 0x07, 0xff, 0x24, 0x85];
+    body.extend_from_slice(&bytes_of(0x1900));
+    // mov edx, [eax]; call [edx+0x10]; pop ebp; ret
+    body.extend_from_slice(&[0x8b, 0x10, 0xff, 0x52, 0x10, 0x5d, 0xc3]);
+    let mut pe = a_jump_into_a_called_function(Some(0x1212), &body);
+    pe.export("@System@@RaiseExcept$qqrv", 0x1700);
+    pe.code(0x1900, &bytes_of(0x1212));
+    let claim = claim_at(&pe.build(), 0x1214);
+    assert!(
+        matches!(claim.owner, OwnerClaim::NotRecovered { .. }),
+        "{claim:?}"
+    );
+}
+
+/// C does not get to the site, past a `jmp eax` or a call that does not
+/// return, and does not show that the site is not its own, so W is not the
+/// exclusive owner.
+#[test]
+fn a_called_function_that_does_not_exclude_the_address_competes() {
+    // push ebp; mov ebp, esp; mov eax, [ebp+8]; jmp eax
+    let open = [0x55, 0x8b, 0xec, 0x8b, 0x45, 0x08, 0xff, 0xe0];
+    // push ebp; mov ebp, esp; call RaiseExcept
+    let mut lacuna = vec![0x55, 0x8b, 0xec, 0xe8];
+    lacuna.extend_from_slice(&0x1700u32.wrapping_sub(0x120c).to_le_bytes());
+    // mov edx, [eax]; call [edx+0x10]; pop ebp; ret
+    let rest = [0x8b, 0x10, 0xff, 0x52, 0x10, 0x5d, 0xc3];
+    for head in [&open[..], &lacuna[..]] {
+        let after = 0x1204 + head.len() as u32;
+        let body = [head, &rest[..]].concat();
+        let mut pe = a_jump_into_a_called_function(Some(after), &body);
+        pe.export("@System@@RaiseExcept$qqrv", 0x1700);
+        let claim = claim_at(&pe.build(), after + 2);
+        assert!(reached_from(&claim, 0x1000), "{claim:?}");
+    }
+}
+
+/// The site is where the stub of a frame of C starts, or inside its jump. The
+/// frame is of C, so W, which jumps into C, is not its owner. Alone, C owns
+/// the start of the stub and not the bytes inside its instruction.
+#[test]
+fn a_frame_stub_of_a_called_function_is_its_own() {
+    let mut body = vec![0x55, 0x8b, 0xec, 0x33, 0xc0, 0x55, 0x68];
+    body.extend_from_slice(&bytes_of(0x1224));
+    // push fs:[eax]; mov fs:[eax], esp; xor eax, eax; pop edx; pop ecx;
+    // pop ecx; mov fs:[eax], edx; push 0x122b
+    body.extend_from_slice(&[0x64, 0xff, 0x30, 0x64, 0x89, 0x20, 0x33, 0xc0]);
+    body.extend_from_slice(&[0x5a, 0x59, 0x59, 0x64, 0x89, 0x10, 0x68]);
+    body.extend_from_slice(&bytes_of(0x122b));
+    body.push(0xc3);
+    let image = |into| {
+        let mut pe = a_jump_into_a_called_function(into, &body);
+        pe.export("@System@@HandleFinally$qqrv", 0x1700);
+        branch(&mut pe, 0xe9, 0x1224, 0x1700);
+        // jmp back; pop ebp; ret
+        pe.code(0x1229, &[0xeb, 0xf8, 0x5d, 0xc3]);
+        pe.build()
+    };
+    let claim = claim_at(&image(Some(0x1204)), 0x1224);
+    assert!(
+        matches!(claim.owner, OwnerClaim::NotRecovered { .. }),
+        "{claim:?}"
+    );
+    let alone = image(None);
+    let claim = claim_at(&alone, 0x1224);
+    assert!(owner_start(&claim) == Some(va(0x1204)), "{claim:?}");
+    let claim = claim_at(&alone, 0x1225);
+    assert!(
+        matches!(claim.owner, OwnerClaim::NotRecovered { .. }),
+        "{claim:?}"
+    );
+}
+
+/// A false start owns the address by an exact flow, and a weak flow of W,
+/// past the window, starts another instruction there. The site is in
+/// dispute, so the first answer stands.
+#[test]
+fn a_site_in_dispute_keeps_its_first_answer() {
+    let image = |body: &[&[u8]]| {
+        let mut pe = Pe::new();
+        pe.export("W", 0x1000);
+        // push ebp; mov ebp, esp; test eax, eax; je 0x1204; jmp [eax*4+0x1900]
+        pe.code(0x1000, &[0x55, 0x8b, 0xec, 0x85, 0xc0, 0x0f, 0x84]);
+        pe.code(0x1007, &(0x1204u32 - 0x100b).to_le_bytes());
+        parts(&mut pe, 0x100b, &[&[0xff, 0x24, 0x85], &bytes_of(0x1900)]);
+        pe.code(0x1900, &bytes_of(0x1204))
+            .code(0x1910, &bytes_of(0x1240));
+        fill_window(&mut pe);
+        pe.code(0x11fc, &[0x11, 0x22, 0x33, 0x44]);
+        parts(&mut pe, 0x1200, body);
+        pe.code(0x1300, &[0x11, 0x22, 0x33, 0x44]);
+        branch(&mut pe, 0xe9, 0x1304, 0x1200);
+        pe.build()
+    };
+    // mov eax, imm32 over `call [edx+0x10]; nop`
+    let call = image(&[&[0x55, 0x8b, 0xec, 0xb8, 0xff, 0x52, 0x10, 0x90, 0x5d, 0xc3]]);
+    // mov eax, imm32 over `jmp [eax*4+0x1910]`
+    let switch = image(&[
+        &[0x55, 0x8b, 0xec, 0xb8, 0xff, 0x24, 0x85],
+        &bytes_of(0x1910),
+        &[0x5d, 0xc3],
+    ]);
+    for data in [call, switch] {
+        let claim = claim_at(&data, 0x1204);
+        assert!(
+            matches!(claim.owner, OwnerClaim::NotRecovered { .. }),
+            "{claim:?}"
+        );
+    }
+}
+
+/// The entry of an address table of a function that only its caller shows.
+/// The reference stays marked, and the function is named.
+#[test]
+fn a_table_entry_of_a_called_function_has_it_for_owner() {
+    let mut pe = Pe::new();
+    pe.export("D", 0x1800);
+    pe.code(0x1200, &[0x11, 0x22, 0x33, 0x44]);
+    // push ebp; mov ebp, esp; cmp eax, 3; ja 0x1225; jmp [eax*4+0x1214]; nop
+    parts(
+        &mut pe,
+        0x1204,
+        &[
+            &[
+                0x55, 0x8b, 0xec, 0x83, 0xf8, 0x03, 0x77, 0x19, 0xff, 0x24, 0x85,
+            ],
+            &bytes_of(0x1214),
+            &[0x90],
+        ],
+    );
+    let entry = bytes_of(0x1226);
+    parts(
+        &mut pe,
+        0x1214,
+        &[&entry, &entry, &entry, &entry, &[0x5d, 0xc3]],
+    );
+    pe.code(0x1226, &[0x5d, 0xc3]).code(0x1800, &[0x8b, 0xc0]);
+    branch(&mut pe, 0xe8, 0x1802, 0x1204);
+    pe.code(0x1807, &[0xc3]);
+    let site = OperandSite {
+        site: va(0x1214),
+        target: va(0x1226),
+    };
+    let claims = operands(&pe.build(), &[site], None);
+    assert_eq!(owner_start(&claims[0]), Some(va(0x1204)), "{:?}", claims[0]);
+}
+
+/// A false start holds the address inside one of its instructions by a weak
+/// flow only, which starts no instruction there, so the first answer stands.
+#[test]
+fn a_site_that_only_a_weak_flow_engulfs_keeps_its_first_answer() {
+    let mut pe = Pe::new();
+    pe.export("F", 0x1000).code(0x1000, &[0x8b, 0xc0, 0xc3]);
+    pe.code(0x11fc, &[0x11, 0x22, 0x33, 0x44]);
+    // push ebp; mov ebp, esp; mov eax, imm32 over `jmp [eax*4+0x1910]`;
+    // jmp [ecx*4+0x1910]
+    parts(
+        &mut pe,
+        0x1200,
+        &[
+            &[0x55, 0x8b, 0xec, 0xb8, 0xff, 0x24, 0x85],
+            &bytes_of(0x1910),
+            &[0xff, 0x24, 0x8d],
+            &bytes_of(0x1910),
+        ],
+    );
+    pe.code(0x1910, &bytes_of(0x1240))
+        .code(0x1300, &[0x11, 0x22, 0x33, 0x44]);
+    branch(&mut pe, 0xe9, 0x1304, 0x1200);
+    let claim = claim_at(&pe.build(), 0x1204);
+    assert!(
+        matches!(claim.owner, OwnerClaim::NotRecovered { .. }),
+        "{claim:?}"
+    );
 }

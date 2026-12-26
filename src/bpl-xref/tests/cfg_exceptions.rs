@@ -1912,27 +1912,34 @@ fn frame_transition_checks_grow_linearly_with_the_frames() {
 
 #[test]
 fn absent_needs_every_start_within_the_span_among_the_candidates() {
-    let mut code = Code::new(Mode::Signature);
     let target = TEXT_RVA + 0x100;
-    code.jmp(TEXT_RVA, target);
-    let weak: Vec<u32> = (0..4).map(|n| TEXT_RVA + 0x10 + 4 * n).collect();
-    for &start in &weak {
-        code.at(start, &[0x90, 0xc3]);
-    }
-    code.at(target, &[0x90, 0x90, 0xc3]);
-    code.call(0x1b00, TEXT_RVA);
-    for (n, &start) in weak.iter().enumerate() {
-        code.call(0x1b10 + 5 * n as u32, start);
-    }
-    let data = image(&code, None);
-    let whole = build_with(&data, locate_options(), None);
-    assert!(whole.exhaustive && whole.has_instruction(target));
-    // The four nearest starts leave the address out, the fifth holds it.
-    let (decoded, _) = locate_all(&data, &[target]);
-    assert!(
-        matches!(decoded[0], DecodedAt::NotRecovered { candidates: 4 }),
-        "{:?}",
+    let answer = |count: u32| {
+        let mut code = Code::new(Mode::Signature);
+        code.jmp(TEXT_RVA, target);
+        let weak: Vec<u32> = (0..count).map(|n| TEXT_RVA + 0x10 + 4 * n).collect();
+        for &start in &weak {
+            code.at(start, &[0x90, 0xc3]);
+        }
+        code.at(target, &[0x90, 0x90, 0xc3]);
+        code.call(0x1b00, TEXT_RVA);
+        for (n, &start) in weak.iter().enumerate() {
+            code.call(0x1b10 + 5 * n as u32, start);
+        }
+        let data = image(&code, None);
+        let whole = build_with(&data, locate_options(), None);
+        assert!(whole.exhaustive && whole.has_instruction(target));
+        let (decoded, _) = locate_all(&data, &[target]);
         decoded[0]
+    };
+    // The four nearest starts leave the address out, the fifth holds it, and
+    // the second examination looks at the next four.
+    let fifth = answer(4);
+    assert!(matches!(fifth, DecodedAt::Start { .. }), "{fifth:?}");
+    // The ninth is examined by neither.
+    let ninth = answer(8);
+    assert!(
+        matches!(ninth, DecodedAt::NotRecovered { candidates: 4 }),
+        "{ninth:?}"
     );
 }
 

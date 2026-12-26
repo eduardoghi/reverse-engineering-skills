@@ -44,13 +44,17 @@ pub struct Holder {
 }
 
 /// The readings of the starts that a claim of the address examines, the
-/// nearest first.
+/// nearest first. It has room for those of the first examination alone, since
+/// the second one adds as many again.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Holders {
     list: [Option<Holder>; MAX_CANDIDATES],
     /// No instruction starts at the address, under the rule of omission of
     /// the claims.
     pub omitted: bool,
+    /// The claim of the address denies or disputes that an instruction starts
+    /// there ([`SiteAxis::denies`]).
+    denied: bool,
     /// The quota that refused the address before any reading.
     pub refused: Option<Exhaustion>,
 }
@@ -59,6 +63,7 @@ impl Holders {
     const NONE: Holders = Holders {
         list: [None; MAX_CANDIDATES],
         omitted: false,
+        denied: false,
         refused: None,
     };
 
@@ -92,6 +97,10 @@ impl SiteAxis for Holders {
             SiteLevel::Unverified
         }
     }
+
+    fn denies(&self) -> bool {
+        self.denied
+    }
 }
 
 impl ClaimQuery for HolderQuery {
@@ -105,6 +114,7 @@ impl ClaimQuery for HolderQuery {
         let claim = decide(evidence, None);
         let mut site = Holders {
             omitted: claim.site.is_omitted(),
+            denied: claim.site.denies(),
             refused: evidence.refused,
             ..Holders::NONE
         };

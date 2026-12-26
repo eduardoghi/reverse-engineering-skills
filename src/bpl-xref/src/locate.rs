@@ -10,7 +10,16 @@
 //! address of the executable extent that metadata proves to be data, is
 //! answered by `place` without building a flow. For code, the candidates are
 //! at most [`MAX_CANDIDATES`] index starts at or before the address, in the
-//! same section and less than `FlowOptions::LOCATE.max_span` bytes before it.
+//! same section and less than `FlowOptions::LOCATE.max_span` bytes before it,
+//! leaving out those that only a call or a jump gives
+//! (`FunctionStart::needs_its_caller`). An address that none of their flows
+//! holds gets a second examination with as many of the nearest starts left
+//! out. It only adds an owner: it never denies what the address was asked
+//! about, and never answers over a start that needs its caller and holds the
+//! address (`only_adds`). Such a start that does not exclude the address
+//! keeps another owner from being exclusive. It comes after the first
+//! examination of every address of the batch, and in a session after every
+//! batch ([`crate::analysis`]).
 //! Each candidate flow is built with `FlowOptions::LOCATE`, which recovers
 //! exception handlers and jump tables, and the block that covers the address
 //! is decoded again under the CFG budget. An address in the table data that a
@@ -18,8 +27,9 @@
 //! examined, so the answer for an address depends only on the address, never
 //! on the cache, on the order of a batch or on the other addresses of a
 //! batch. A batch shares flows and block walks between addresses and so only
-//! reduces work. When a quota stops any part of the work for an address, the
-//! answer is `Budget` for that address and never another interpretation. The
+//! reduces work. When a quota stops any part of the first examination of an
+//! address, the answer is `Budget` for that address and never another
+//! interpretation. The
 //! only failure of a query or batch for lack of resources is the parent budget
 //! refusing the answers themselves and the placement of the addresses, which
 //! are charged before any other work.
@@ -40,7 +50,7 @@
 //!
 //! A negative answer is about the examined flows only. `DecodedAt::Absent`
 //! needs the candidates to be every index start of the section within the
-//! span, every candidate to be reliable and exhaustive and none of them to
+//! span that needs no caller, every candidate to be reliable and exhaustive and none of them to
 //! leave the address in code it knows of but does not explore, the gap after
 //! a call that does not return, an unreached finally continuation or the
 //! stub of a recognized frame, which only the RTL enters. Even then it does
@@ -59,7 +69,7 @@ use crate::cfg::{
 };
 use crate::claim::{
     self, AddressClaim, BranchSite, Candidate, ClaimQuery, Encoded, Evidence, OperandClaim,
-    OperandField, OperandSite, Says, StubStart,
+    OperandField, OperandSite, OwnerClaim, Says, StubStart,
 };
 use crate::code_index::{CodeIndex, ExportFunction, FunctionStart, StartEvidence};
 use crate::rtti::ClassEntry;
@@ -74,16 +84,16 @@ pub const MAX_CANDIDATES: usize = 4;
 pub const MAX_BATCH_FLOWS: usize = 1024;
 
 /// Placing one address and searching its candidates (a few binary searches).
-const PLAN_WORK: u64 = 16;
-/// The most that [`Locator::call_target_name`] charges, the placing of the
-/// target and the 6 bytes of an import thunk.
-pub(crate) const CALL_TARGET_NAME_WORK: u64 = PLAN_WORK + THUNK_BYTES as u64;
+pub(crate) const PLAN_WORK: u64 = 16;
 /// Length of `FF 25 imm32`.
 const THUNK_BYTES: u32 = 6;
 /// Placing one address (a few binary searches over sections, exports, starts,
 /// VMTs and import slots), prepaid twice per address of a batch, once to plan
 /// it and once to answer it from its place alone.
-const PLACE_WORK: u64 = 16;
+pub(crate) const PLACE_WORK: u64 = 16;
+/// The price of one `has_left_out`, which places an address and then searches
+/// the starts around it.
+pub(crate) const LEFT_OUT_WORK: u64 = 2 * PLACE_WORK;
 /// Least work of finding the block of one address in a flow, before the
 /// binary search over its blocks counts.
 const MEMBER_WORK: u64 = 4;
@@ -177,6 +187,9 @@ pub enum Symbol<'a> {
 /// Strength of the evidence of a start, used to rank owners.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum Strength {
+    /// Only a call or a jump to a prologue that has no boundary pattern before
+    /// it.
+    Caller,
     /// A raw call target, prologue or section start.
     Weak,
     /// A VMT slot or an export whose name does not classify it.
@@ -191,6 +204,8 @@ impl Strength {
             Strength::Strong
         } else if evidence.contains(StartEvidence::VMT_SLOT | StartEvidence::EXPORT_UNKNOWN) {
             Strength::Medium
+        } else if evidence.contains(StartEvidence::BRANCH_WITHOUT_BOUNDARY) {
+            Strength::Caller
         } else {
             Strength::Weak
         }
@@ -344,6 +359,18 @@ enum Reliability {
     Unreliable,
 }
 
+/// What the second examination of an address found.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Again<S> {
+    /// It adds an owner to the claim of the first one
+    /// ([`AddressClaim::adds_an_owner`]).
+    Owner(AddressClaim<S>),
+    /// It adds none, and had nothing left to look at or nothing to find.
+    Nothing,
+    /// A quota kept it from being made whole, so an owner may be hidden.
+    Cut(Exhaustion),
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Fact {
     Pending,
@@ -406,8 +433,125 @@ struct Planned {
 }
 
 impl Planned {
+    fn new(va: Va) -> Self {
+        Self {
+            va,
+            place: Place::OutsideImage,
+            refused: None,
+            count: 0,
+            cut: false,
+            seen: [unseen(); MAX_CANDIDATES],
+        }
+    }
+
+    /// Whether a candidate holds the address, or was stopped before it could
+    /// tell.
+    fn taken(&self) -> bool {
+        self.seen().iter().any(|seen| {
+            matches!(
+                seen.fact,
+                Fact::Covered(_) | Fact::Stub { .. } | Fact::Exhausted(_)
+            )
+        })
+    }
+
+    /// The quota that stopped or weakened a flow of a candidate, `stopped`
+    /// being the one that ended the observation before some flows were seen.
+    fn quota_cut(&self, stopped: Option<CfgResource>) -> Option<Exhaustion> {
+        let waiting = || Exhaustion::Cfg(stopped.unwrap_or(CfgResource::ParentWork));
+        self.seen().iter().find_map(|seen| {
+            let Some(via) = seen.via else {
+                return Some(waiting());
+            };
+            claim::budget_cause(via.status, via.overlap_resolution).or(match seen.fact {
+                Fact::Pending => Some(waiting()),
+                Fact::Exhausted(resource)
+                | Fact::Stub {
+                    start: StubStart::Undecoded(resource),
+                    ..
+                } => Some(Exhaustion::Cfg(resource)),
+                _ => None,
+            })
+        })
+    }
+
+    /// Whether the second examination of the address, `self`, is an answer.
+    /// One of its flows holds the address, and no quota stopped or weakened
+    /// any of them.
+    fn answers_for_itself(&self) -> bool {
+        let mut holds = false;
+        for seen in self.seen() {
+            let Some(via) = seen.via else { return false };
+            if claim::budget_cause(via.status, via.overlap_resolution).is_some() {
+                return false;
+            }
+            match seen.fact {
+                Fact::Pending
+                | Fact::Exhausted(_)
+                | Fact::Stub {
+                    start: StubStart::Undecoded(_),
+                    ..
+                } => return false,
+                Fact::Covered(_) | Fact::Stub { .. } => holds = true,
+                Fact::NotCovered | Fact::Unreached => {}
+            }
+        }
+        holds
+    }
+
     fn seen(&self) -> &[Seen] {
         &self.seen[..usize::from(self.count)]
+    }
+
+    fn examined(&self) -> Examined<'_> {
+        Examined {
+            va: self.va,
+            place: self.place,
+            refused: self.refused,
+            cut: self.cut,
+            seen: self.seen(),
+        }
+    }
+}
+
+/// The first examination of each distinct address of a batch, the second one
+/// of those it answered, and the planned entry of each address asked.
+type Observed = (Vec<Planned>, Vec<Planned>, Vec<u32>);
+
+/// What the decisions read about one address, the candidates nearest first.
+#[derive(Clone, Copy)]
+struct Examined<'p> {
+    va: Va,
+    place: Place,
+    refused: Option<Exhaustion>,
+    cut: bool,
+    seen: &'p [Seen],
+}
+
+/// The candidates of both examinations of one address, nearest first. Each
+/// list is in that order and no start is in both.
+fn joined<'p>(
+    first: &Planned,
+    second: &Planned,
+    room: &'p mut [Seen; 2 * MAX_CANDIDATES],
+) -> Examined<'p> {
+    let (mut one, mut other) = (first.seen(), second.seen());
+    let mut count = 0;
+    loop {
+        let from = match (one.first(), other.first()) {
+            (Some(a), Some(b)) if a.start.va > b.start.va => &mut one,
+            (Some(_), None) => &mut one,
+            (_, Some(_)) => &mut other,
+            (None, None) => break,
+        };
+        room[count] = from[0];
+        *from = &from[1..];
+        count += 1;
+    }
+    Examined {
+        cut: second.cut,
+        seen: &room[..count],
+        ..first.examined()
     }
 }
 
@@ -585,7 +729,13 @@ impl<'a> Locator<'a> {
     /// conflicts with it, and the address stays code for the flows to
     /// answer.
     fn data_evidence(&self, va: Va, rva: Rva) -> Option<DataEvidence> {
-        if self.index.start(va).is_some() {
+        // A call or a jump in the raw bytes does not outweigh what names the
+        // address data.
+        if self
+            .index
+            .start(va)
+            .is_some_and(|start| !start.needs_its_caller())
+        {
             return None;
         }
         if !self.exports_at(va).is_empty() {
@@ -743,12 +893,13 @@ impl<'a> Locator<'a> {
         budget: &mut CfgBudget<'_>,
         vas: &[Va],
     ) -> std::result::Result<Vec<DecodedAt>, CfgError> {
-        let decide = |planned: &Planned, _: &Va| decide(planned);
+        let decide = |examined: &Examined<'_>, _: &Va| decide(examined);
         self.answer_many(
             cache,
             budget,
             vas,
             |&va| va,
+            |examined, va| self.only_adds(examined, va),
             decide,
             |place, resource| {
                 if place.is_backed_code() {
@@ -780,12 +931,13 @@ impl<'a> Locator<'a> {
         budget: &mut CfgBudget<'_>,
         vas: &[Va],
     ) -> std::result::Result<Vec<Owner>, CfgError> {
-        let decide = |planned: &Planned, _: &Va| decide_owner(planned);
+        let decide = |examined: &Examined<'_>, _: &Va| decide_owner(examined);
         self.answer_many(
             cache,
             budget,
             vas,
             |&va| va,
+            |examined, va| self.only_adds(examined, va),
             decide,
             |place, resource| {
                 if place.is_backed_code() {
@@ -840,11 +992,13 @@ impl<'a> Locator<'a> {
     }
 
     /// The claim of a query from what the candidates of its address say.
-    fn decision<Q: ClaimQuery>(&self) -> impl Fn(&Planned, &Q) -> AddressClaim<Q::Site> + use<Q> {
+    fn decision<Q: ClaimQuery>(
+        &self,
+    ) -> impl Fn(&Examined<'_>, &Q) -> AddressClaim<Q::Site> + use<Q> {
         let base = self.image.image_base().0;
         let relocated = self.classes.relocation_state() != TableState::Absent;
-        move |planned, query| {
-            with_evidence(planned, base, relocated, |evidence| query.decide(evidence))
+        move |examined, query| {
+            with_evidence(examined, base, relocated, |evidence| query.decide(evidence))
         }
     }
 
@@ -859,6 +1013,7 @@ impl<'a> Locator<'a> {
             budget,
             queries,
             Q::va,
+            |examined, query| self.only_adds(examined, query),
             self.decision(),
             refused_claim,
         )
@@ -867,7 +1022,8 @@ impl<'a> Locator<'a> {
     /// The claims of `queries` into `answers`, a buffer that the caller
     /// owns, already paid for and keeps empty with room for every query
     /// (`answer_into`), so that a session asking many batches pays for one
-    /// buffer.
+    /// buffer. Only the first examination of each address is made, so that a
+    /// session asks `claims_again` after all the work that comes from it.
     pub(crate) fn claims_into<Q: ClaimQuery>(
         &self,
         cache: &mut FlowCache,
@@ -884,6 +1040,101 @@ impl<'a> Locator<'a> {
             refused_claim,
             answers,
         )
+    }
+
+    /// The second examination of `queries`, distinct and in ascending order
+    /// of address, whose first one, made by `claims_into`, gave no owner.
+    /// `answers`, empty and with room for every query, takes what it found of
+    /// each one ([`Again`]).
+    pub(crate) fn claims_again<Q: ClaimQuery>(
+        &self,
+        cache: &mut FlowCache,
+        budget: &mut CfgBudget<'_>,
+        queries: &[Q],
+        answers: &mut Vec<Again<Q::Site>>,
+    ) -> std::result::Result<(), CfgError> {
+        if !answers.is_empty() || answers.capacity() < queries.len() {
+            return Err(CfgError::Internal("the answer buffer is too small"));
+        }
+        budget
+            .parent_mut()
+            .work(BatchCharges::of::<Q>(queries.len()).place_work)
+            .map_err(|_| CfgError::Exhausted(CfgResource::ParentWork))?;
+        let mut bytes = BatchCharges::distinct_bytes(queries.len());
+        budget.reserve_temp(bytes)?;
+        let result = self.observe_again(cache, budget, queries, answers, &mut bytes);
+        budget.release_temp(bytes, FaultSite::LocatorBatch);
+        result
+    }
+
+    /// The work of `claims_again` once its planning was reserved. The first
+    /// candidates are observed again only for the addresses that a start left
+    /// out holds, since only their claims can change.
+    fn observe_again<Q: ClaimQuery>(
+        &self,
+        cache: &mut FlowCache,
+        budget: &mut CfgBudget<'_>,
+        queries: &[Q],
+        answers: &mut Vec<Again<Q::Site>>,
+        reserved: &mut u64,
+    ) -> std::result::Result<(), CfgError> {
+        let mut firsts: Vec<Planned> = Vec::with_capacity(queries.len());
+        for query in queries {
+            let mut item = Planned::new(query.va());
+            item.place = self.place(item.va);
+            firsts.push(item);
+        }
+        let mut members: Vec<Member> = Vec::with_capacity(queries.len() * MAX_CANDIDATES);
+        let mut offsets: Vec<u32> = Vec::with_capacity(queries.len());
+        answers.extend(queries.iter().map(|_| Again::Nothing));
+        let again = self.second_examination(
+            cache,
+            budget,
+            &firsts,
+            &mut members,
+            &mut offsets,
+            reserved,
+            &mut |at, cause| answers[at] = Again::Cut(cause),
+        )?;
+        members.clear();
+        for (number, item) in firsts.iter_mut().enumerate() {
+            let Place::Code { section, .. } = item.place else {
+                continue;
+            };
+            if again
+                .binary_search_by_key(&item.va, |other| other.va)
+                .is_ok()
+            {
+                let (positions, count, cut) = self.candidates(item.va, section);
+                let positions = &positions[..usize::from(count)];
+                self.assign(item, number, positions, cut, &mut members);
+            }
+        }
+        let stopped =
+            match self.observe_members(cache, budget, &mut firsts, &mut members, &mut offsets) {
+                Ok(()) => None,
+                Err(CfgError::Exhausted(resource)) => Some(resource),
+                Err(error) => return Err(error),
+            };
+        let decide = self.decision::<Q>();
+        for ((query, first), answer) in queries.iter().zip(&firsts).zip(answers) {
+            let Ok(at) = again.binary_search_by_key(&first.va, |other| other.va) else {
+                continue;
+            };
+            if let Some(cause) = first.quota_cut(stopped) {
+                *answer = Again::Cut(cause);
+                continue;
+            }
+            let mut room = [unseen(); 2 * MAX_CANDIDATES];
+            let both = joined(first, &again[at], &mut room);
+            let claim = decide(&both, query);
+            if self.only_adds(&both, query) {
+                *answer = Again::Owner(claim);
+            } else if let Some(cause) = claim.refusal.or(claim.weakened) {
+                *answer = Again::Cut(cause);
+            }
+        }
+        Ok(())
     }
 
     /// The place, owner and surrounding exports of `va`.
@@ -903,33 +1154,94 @@ impl<'a> Locator<'a> {
 
     /// Candidate start positions of a code address, nearest first.
     /// The nearest index starts at or before `va` in its section and within
-    /// the span, and whether a farther one that qualifies was left out.
+    /// the span, and whether a farther one that qualifies was left out. The
+    /// starts that need their caller are passed over.
     fn candidates(&self, va: Va, section: usize) -> ([u32; MAX_CANDIDATES], u8, bool) {
         let starts = self.index.starts();
-        let span = u64::from(FlowOptions::LOCATE.max_span);
-        let section_start = self
-            .image
-            .sections()
-            .get(section)
-            .and_then(|section| self.image.rva_to_va(section.rva))
-            .unwrap_or(va);
+        let end = starts.partition_point(|start| start.va <= va);
         let mut positions = [0u32; MAX_CANDIDATES];
         let mut count = 0u8;
-        let end = starts.partition_point(|start| start.va <= va);
-        let fits = |position: usize| {
-            let start = starts[position].va;
-            start >= section_start && va.0 - start.0 < span
-        };
-        for position in (0..end).rev().take(MAX_CANDIDATES) {
+        let fits = |position: usize| self.reaches(position, va, section);
+        let mut near = self.index.bounded_before(end);
+        for position in near.by_ref().take(MAX_CANDIDATES) {
             if !fits(position) {
                 break;
             }
             positions[usize::from(count)] = position as u32;
             count += 1;
         }
-        let cut = usize::from(count) == MAX_CANDIDATES
-            && end.checked_sub(MAX_CANDIDATES + 1).is_some_and(fits);
+        let cut = usize::from(count) == MAX_CANDIDATES && near.next().is_some_and(fits);
         (positions, count, cut)
+    }
+
+    /// The nearest index starts of any kind that `first`, the positions of the
+    /// candidates of the first examination, left out, and whether another one
+    /// remains.
+    fn left_out(&self, va: Va, section: usize, first: &[u32]) -> ([u32; MAX_CANDIDATES], u8, bool) {
+        let starts = self.index.starts();
+        let end = starts.partition_point(|start| start.va <= va);
+        let mut positions = [0u32; MAX_CANDIDATES];
+        let mut count = 0u8;
+        let others = (0..end)
+            .rev()
+            .take_while(|&position| self.reaches(position, va, section))
+            .filter(|&position| first.iter().all(|&taken| taken as usize != position));
+        for position in others {
+            if usize::from(count) == MAX_CANDIDATES {
+                return (positions, count, true);
+            }
+            positions[usize::from(count)] = position as u32;
+            count += 1;
+        }
+        (positions, count, false)
+    }
+
+    /// Whether the two examinations of an address, joined in `examined`, only
+    /// add an owner to what the first one answers about `query`
+    /// ([`AddressClaim::adds_an_owner`]). A start that needs its caller and
+    /// holds the address is never passed over, so it has to be that owner.
+    fn only_adds<Q: ClaimQuery>(&self, examined: &Examined<'_>, query: &Q) -> bool {
+        let claim = self.decision::<Q>()(examined, query);
+        let owner = match claim.owner {
+            OwnerClaim::Exclusive { start, .. }
+            | OwnerClaim::Reached { start, .. }
+            | OwnerClaim::Probable { start, .. } => Some(start),
+            _ => None,
+        };
+        claim.adds_an_owner()
+            && !examined.seen.iter().any(|seen| {
+                seen.start.needs_its_caller()
+                    && matches!(seen.fact, Fact::Covered(_) | Fact::Stub { .. })
+                    && owner != Some(seen.start.va)
+            })
+    }
+
+    /// Whether a second examination of `va` has starts to look at, when no
+    /// candidate of the first one holds it.
+    pub(crate) fn has_left_out(&self, va: Va) -> bool {
+        let place = self.place(va);
+        let Place::Code { section, .. } = place else {
+            return false;
+        };
+        if !place.is_backed_code() {
+            return false;
+        }
+        let (positions, count, _) = self.candidates(va, section);
+        let first = &positions[..usize::from(count)];
+        self.left_out(va, section, first).1 > 0
+    }
+
+    /// Whether the start at `position` lies in the section of `va` and within
+    /// the span before it.
+    fn reaches(&self, position: usize, va: Va, section: usize) -> bool {
+        let start = self.index.starts()[position].va;
+        let section_start = self
+            .image
+            .sections()
+            .get(section)
+            .and_then(|section| self.image.rva_to_va(section.rva))
+            .unwrap_or(va);
+        start >= section_start && va.0 - start.0 < u64::from(FlowOptions::LOCATE.max_span)
     }
 
     /// Charges the answers to the parent, reserves the working memory of the
@@ -940,13 +1252,15 @@ impl<'a> Locator<'a> {
     /// dropped before the reservation is released. When the reservation or
     /// the sorting work does not fit, each address is answered from its place
     /// alone, with the placement work already paid.
+    #[allow(clippy::too_many_arguments)]
     fn answer_many<K, T>(
         &self,
         cache: &mut FlowCache,
         budget: &mut CfgBudget<'_>,
         keys: &[K],
         address: impl Fn(&K) -> Va,
-        decide: impl Fn(&Planned, &K) -> T,
+        adds: impl Fn(&Examined<'_>, &K) -> bool,
+        decide: impl Fn(&Examined<'_>, &K) -> T,
         refused: impl Fn(Place, CfgResource) -> T,
     ) -> std::result::Result<Vec<T>, CfgError> {
         let charges = BatchCharges::of::<T>(keys.len());
@@ -977,13 +1291,22 @@ impl<'a> Locator<'a> {
             #[cfg(test)]
             crate::test_alloc::charge((capacity - charges.answer_bytes) as i64);
         }
-        self.fill(cache, budget, keys, address, decide, refused, &mut answers)?;
+        self.fill(
+            cache,
+            budget,
+            keys,
+            address,
+            Some(adds),
+            decide,
+            refused,
+            &mut answers,
+        )?;
         Ok(answers)
     }
 
     /// Answers into `answers`, which the caller owns and already paid for,
     /// with the batch behavior of `answer_many` and the placement work
-    /// charged the same way. It must be empty with room for every key, so
+    /// charged the same way, from the first examination alone. It must be empty with room for every key, so
     /// it is never reallocated. A caller that asks many batches reuses one
     /// buffer instead of paying for the answers of every batch.
     #[allow(clippy::too_many_arguments)]
@@ -993,7 +1316,7 @@ impl<'a> Locator<'a> {
         budget: &mut CfgBudget<'_>,
         keys: &[K],
         address: impl Fn(&K) -> Va,
-        decide: impl Fn(&Planned, &K) -> T,
+        decide: impl Fn(&Examined<'_>, &K) -> T,
         refused: impl Fn(Place, CfgResource) -> T,
         answers: &mut Vec<T>,
     ) -> std::result::Result<(), CfgError> {
@@ -1005,11 +1328,16 @@ impl<'a> Locator<'a> {
             .parent_mut()
             .work(charges.place_work)
             .map_err(|_| CfgError::Exhausted(CfgResource::ParentWork))?;
-        self.fill(cache, budget, keys, address, decide, refused, answers)
+        let first_only = None::<fn(&Examined<'_>, &K) -> bool>;
+        self.fill(
+            cache, budget, keys, address, first_only, decide, refused, answers,
+        )
     }
 
     /// Observes every key and writes its answer, the part of a batch after
-    /// the answers were paid for.
+    /// the answers were paid for. With `adds`, the addresses that no candidate
+    /// holds are examined again, and the second examination counts for a key
+    /// when `adds` accepts it.
     #[allow(clippy::too_many_arguments)]
     fn fill<K, T>(
         &self,
@@ -1017,7 +1345,8 @@ impl<'a> Locator<'a> {
         budget: &mut CfgBudget<'_>,
         keys: &[K],
         address: impl Fn(&K) -> Va,
-        decide: impl Fn(&Planned, &K) -> T,
+        adds: Option<impl Fn(&Examined<'_>, &K) -> bool>,
+        decide: impl Fn(&Examined<'_>, &K) -> T,
         refused: impl Fn(Place, CfgResource) -> T,
         answers: &mut Vec<T>,
     ) -> std::result::Result<(), CfgError> {
@@ -1041,14 +1370,21 @@ impl<'a> Locator<'a> {
                 keys.len(),
                 |at| address(&keys[at]),
                 &mut distinct_bytes,
+                adds.is_some(),
             )
-            .map(|(planned, slots)| {
-                answers.extend(
-                    slots
-                        .iter()
-                        .zip(keys)
-                        .map(|(&slot, key)| decide(&planned[slot as usize], key)),
-                );
+            .map(|(planned, more, slots)| {
+                answers.extend(slots.iter().zip(keys).map(|(&slot, key)| {
+                    let item = &planned[slot as usize];
+                    let second = more.binary_search_by_key(&item.va, |other| other.va);
+                    if let (Ok(at), Some(adds)) = (second, &adds) {
+                        let mut room = [unseen(); 2 * MAX_CANDIDATES];
+                        let both = joined(item, &more[at], &mut room);
+                        if adds(&both, key) {
+                            return decide(&both, key);
+                        }
+                    }
+                    decide(&item.examined(), key)
+                }));
             });
         budget.release_temp(
             charges.working_bytes.saturating_add(distinct_bytes),
@@ -1075,7 +1411,8 @@ impl<'a> Locator<'a> {
         count: usize,
         va_at: impl Fn(usize) -> Va,
         distinct_bytes: &mut u64,
-    ) -> std::result::Result<(Vec<Planned>, Vec<u32>), CfgError> {
+        second: bool,
+    ) -> std::result::Result<Observed, CfgError> {
         let Ok(len) = u32::try_from(count) else {
             return Err(CfgError::Exhausted(CfgResource::TempMemory));
         };
@@ -1100,14 +1437,7 @@ impl<'a> Locator<'a> {
             let at = at as usize;
             let va = va_at(at);
             if planned.last().is_none_or(|last| last.va != va) {
-                planned.push(Planned {
-                    va,
-                    place: Place::OutsideImage,
-                    refused: None,
-                    count: 0,
-                    cut: false,
-                    seen: [unseen(); MAX_CANDIDATES],
-                });
+                planned.push(Planned::new(va));
             }
             slots[at] = (planned.len() - 1) as u32;
         }
@@ -1143,23 +1473,184 @@ impl<'a> Locator<'a> {
                 continue;
             }
             distinct += new;
-            item.count = count;
-            item.cut = cut;
-            for (slot, &position) in positions[..usize::from(count)].iter().enumerate() {
+            for &position in &positions[..usize::from(count)] {
                 highest = Some(highest.map_or(position, |highest| highest.max(position)));
-                item.seen[slot].start = self.index.starts()[position as usize];
-                members.push(Member {
-                    position,
-                    planned: number as u32,
-                    slot: slot as u8,
-                });
+            }
+            self.assign(
+                item,
+                number,
+                &positions[..usize::from(count)],
+                cut,
+                &mut members,
+            );
+        }
+        let mut offsets: Vec<u32> = Vec::with_capacity(addresses);
+        self.observe_members(cache, budget, &mut planned, &mut members, &mut offsets)?;
+
+        let more = if second {
+            self.second_examination(
+                cache,
+                budget,
+                &planned,
+                &mut members,
+                &mut offsets,
+                distinct_bytes,
+                &mut |_, _| {},
+            )?
+        } else {
+            Vec::new()
+        };
+        if planned.iter().any(|item| {
+            item.refused.is_none() && item.seen().iter().any(|seen| seen.fact == Fact::Pending)
+        }) {
+            return Err(CfgError::Internal("location left an address unanswered"));
+        }
+        Ok((planned, more, slots))
+    }
+
+    /// Examines again each address that no candidate of the first examination
+    /// holds, with the nearest starts that it left out. It gives, in ascending
+    /// address order, the observations that are answers. `lost` is told the
+    /// position in `planned` of each address with a start left out that a
+    /// quota or the batch ceiling kept from being examined whole, and why.
+    /// `members` are those of the first examination.
+    #[allow(clippy::too_many_arguments)]
+    fn second_examination(
+        &self,
+        cache: &mut FlowCache,
+        budget: &mut CfgBudget<'_>,
+        planned: &[Planned],
+        members: &mut Vec<Member>,
+        offsets: &mut Vec<u32>,
+        distinct_bytes: &mut u64,
+        lost: &mut dyn FnMut(usize, Exhaustion),
+    ) -> std::result::Result<Vec<Planned>, CfgError> {
+        let unowned = || {
+            planned
+                .iter()
+                .enumerate()
+                .filter(|(_, item)| item.refused.is_none() && !item.taken())
+        };
+        // Finding the starts that were left out searches the index, paid first.
+        let count = unowned().count();
+        let search = (count as u64).saturating_mul(LEFT_OUT_WORK);
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        if budget.parent_mut().work(search).is_err() {
+            let cause = Exhaustion::Cfg(CfgResource::ParentWork);
+            unowned().for_each(|(at, _)| lost(at, cause));
+            return Ok(Vec::new());
+        }
+        // The observations, and the positions that count against the ceiling.
+        let bytes = (count as u64)
+            .saturating_mul(size_of::<Planned>() as u64)
+            .saturating_add((MAX_BATCH_FLOWS * size_of::<u32>()) as u64);
+        if let Err(stop) = budget.reserve_temp(bytes) {
+            let cause = Exhaustion::Cfg(stop.resource());
+            unowned().for_each(|(at, _)| lost(at, cause));
+            return Ok(Vec::new());
+        }
+        *distinct_bytes = distinct_bytes.saturating_add(bytes);
+        let mut again: Vec<Planned> = Vec::with_capacity(count);
+        // The flows of the first examination, in ascending order of position,
+        // as the sort of its members left them, and then the new ones.
+        let mut counted: Vec<u32> = Vec::with_capacity(MAX_BATCH_FLOWS);
+        for member in members.iter() {
+            if counted.last() != Some(&member.position) {
+                counted.push(member.position);
             }
         }
+        members.clear();
+        for (at, item) in unowned() {
+            let Place::Code { section, .. } = item.place else {
+                continue;
+            };
+            if !item.place.is_backed_code() {
+                continue;
+            }
+            let (first, seen, _) = self.candidates(item.va, section);
+            let (positions, found, cut) =
+                self.left_out(item.va, section, &first[..usize::from(seen)]);
+            if found == 0 {
+                continue;
+            }
+            if let Err(stop) = budget.charge_work(PLAN_WORK, WorkKind::Query) {
+                lost(at, Exhaustion::Cfg(stop.resource()));
+                continue;
+            }
+            let positions = &positions[..usize::from(found)];
+            let new = positions
+                .iter()
+                .filter(|position| counted.binary_search(position).is_err())
+                .count();
+            if counted.len() + new > MAX_BATCH_FLOWS {
+                lost(at, Exhaustion::BatchFlows);
+                continue;
+            }
+            for &position in positions {
+                if let Err(at) = counted.binary_search(&position) {
+                    counted.insert(at, position);
+                }
+            }
+            let mut entry = Planned::new(item.va);
+            entry.place = item.place;
+            self.assign(&mut entry, again.len(), positions, cut, members);
+            again.push(entry);
+        }
+        // A quota ends the observation, and the addresses that were seen
+        // whole by then keep what was seen.
+        let stopped = match self.observe_members(cache, budget, &mut again, members, offsets) {
+            Ok(()) => None,
+            Err(CfgError::Exhausted(resource)) => Some(resource),
+            Err(error) => return Err(error),
+        };
+        for item in &again {
+            if let Some(cause) = item.quota_cut(stopped)
+                && let Ok(at) = planned.binary_search_by_key(&item.va, |other| other.va)
+            {
+                lost(at, cause);
+            }
+        }
+        again.retain(Planned::answers_for_itself);
+        Ok(again)
+    }
+
+    /// Makes the starts at `positions` the candidates of `item`, the planned
+    /// address of that number.
+    fn assign(
+        &self,
+        item: &mut Planned,
+        number: usize,
+        positions: &[u32],
+        cut: bool,
+        members: &mut Vec<Member>,
+    ) {
+        item.count = positions.len() as u8;
+        item.cut = cut;
+        for (slot, &position) in positions.iter().enumerate() {
+            item.seen[slot].start = self.index.starts()[position as usize];
+            members.push(Member {
+                position,
+                planned: number as u32,
+                slot: slot as u8,
+            });
+        }
+    }
+
+    /// Fetches each candidate flow once and records what it says about its
+    /// addresses.
+    fn observe_members(
+        &self,
+        cache: &mut FlowCache,
+        budget: &mut CfgBudget<'_>,
+        planned: &mut [Planned],
+        members: &mut [Member],
+        offsets: &mut Vec<u32>,
+    ) -> std::result::Result<(), CfgError> {
         // Each address has distinct candidate positions, so the key is unique.
         budget.charge_work(sort_work(members.len()), WorkKind::Query)?;
         members.sort_unstable_by_key(|member| (member.position, member.planned));
-
-        let mut offsets: Vec<u32> = Vec::with_capacity(addresses);
         let mut group = 0usize;
         while group < members.len() {
             let position = members[group].position;
@@ -1168,21 +1659,10 @@ impl<'a> Locator<'a> {
                     .iter()
                     .take_while(|member| member.position == position)
                     .count();
-            self.observe_flow(
-                cache,
-                budget,
-                &mut planned,
-                &members[group..end],
-                &mut offsets,
-            )?;
+            self.observe_flow(cache, budget, planned, &members[group..end], offsets)?;
             group = end;
         }
-        if planned.iter().any(|item| {
-            item.refused.is_none() && item.seen().iter().any(|seen| seen.fact == Fact::Pending)
-        }) {
-            return Err(CfgError::Internal("location left an address unanswered"));
-        }
-        Ok((planned, slots))
+        Ok(())
     }
 
     /// Fetches the flow of one candidate start and records what it says
@@ -1574,9 +2054,9 @@ fn flow_reliability(
 }
 
 /// Observations of the candidates that cover the address, nearest first.
-fn covering(planned: &Planned) -> impl Iterator<Item = (Observation, Reliability)> + '_ {
-    planned
-        .seen()
+fn covering<'p>(examined: &Examined<'p>) -> impl Iterator<Item = (Observation, Reliability)> + 'p {
+    examined
+        .seen
         .iter()
         .filter_map(|seen| match (seen.fact, seen.via) {
             (Fact::Covered(coverage), Some(via)) => {
@@ -1588,17 +2068,17 @@ fn covering(planned: &Planned) -> impl Iterator<Item = (Observation, Reliability
 
 /// The answer that applies before any flow is read, when the address is not
 /// code, was refused, or one of its candidates was stopped by a quota.
-fn settled(planned: &Planned) -> Option<std::result::Result<Place, Exhaustion>> {
-    if !planned.place.is_backed_code() {
-        return Some(Ok(planned.place));
+fn settled(examined: &Examined<'_>) -> Option<std::result::Result<Place, Exhaustion>> {
+    if !examined.place.is_backed_code() {
+        return Some(Ok(examined.place));
     }
-    if let Some(exhaustion) = planned.refused {
+    if let Some(exhaustion) = examined.refused {
         return Some(Err(exhaustion));
     }
     // A refused stub start is a quota that stopped part of the work for the
     // address, so these answers turn it into `Budget`. The claims keep what
     // the frame says instead.
-    planned.seen().iter().find_map(|seen| match seen.fact {
+    examined.seen.iter().find_map(|seen| match seen.fact {
         Fact::Exhausted(resource)
         | Fact::Stub {
             start: StubStart::Undecoded(resource),
@@ -1618,17 +2098,17 @@ fn disagreement(
         .map(|second| (first, second))
 }
 
-fn decide(planned: &Planned) -> DecodedAt {
-    match settled(planned) {
+fn decide(examined: &Examined<'_>) -> DecodedAt {
+    match settled(examined) {
         Some(Ok(place)) => return DecodedAt::NotCode(place),
         Some(Err(exhaustion)) => return DecodedAt::Budget(exhaustion),
         None => {}
     }
-    if let Some((first, second)) = disagreement(covering(planned).map(|(seen, _)| seen)) {
+    if let Some((first, second)) = disagreement(covering(examined).map(|(seen, _)| seen)) {
         return DecodedAt::Conflict { first, second };
     }
     if let Some((seen, _)) =
-        covering(planned).find(|&(_, reliability)| reliability == Reliability::Reliable)
+        covering(examined).find(|&(_, reliability)| reliability == Reliability::Reliable)
     {
         return match seen.coverage {
             Coverage::Start { len } => DecodedAt::Start { len, via: seen.via },
@@ -1645,12 +2125,12 @@ fn decide(planned: &Planned) -> DecodedAt {
             },
         };
     }
-    if let Some((seen, _)) = covering(planned).next() {
+    if let Some((seen, _)) = covering(examined).next() {
         return DecodedAt::Insufficient(seen);
     }
-    let seen = planned.seen();
+    let seen = examined.seen;
     if let Some(nearest) = seen.first().and_then(|seen| seen.via)
-        && !planned.cut
+        && !examined.cut
         && seen.iter().all(|seen| {
             seen.fact == Fact::NotCovered
                 && seen.reliability == Reliability::Reliable
@@ -1660,7 +2140,7 @@ fn decide(planned: &Planned) -> DecodedAt {
         return DecodedAt::Absent { via: nearest };
     }
     DecodedAt::NotRecovered {
-        candidates: planned.count,
+        candidates: seen.len() as u8,
     }
 }
 
@@ -1676,23 +2156,23 @@ fn refused_claim<S: claim::SiteAxis>(place: Place, resource: CfgResource) -> Add
 /// The claim that `decide` makes from what every examined candidate says
 /// about an address.
 fn with_evidence<T>(
-    planned: &Planned,
+    examined: &Examined<'_>,
     base: u64,
     relocated: bool,
     decide: impl Fn(&Evidence<'_>) -> T,
 ) -> T {
     let evidence = Evidence {
-        va: planned.va,
+        va: examined.va,
         base,
-        place: planned.place,
-        refused: planned.refused,
-        cut: planned.cut,
+        place: examined.place,
+        refused: examined.refused,
+        cut: examined.cut,
         relocated,
         candidates: &[],
     };
     // Every examined candidate has a flow, and the slots past them are
     // never read.
-    let Some(filler) = planned.seen().iter().find_map(|seen| seen.via) else {
+    let Some(filler) = examined.seen.iter().find_map(|seen| seen.via) else {
         return decide(&evidence);
     };
     let mut candidates = [Candidate {
@@ -1702,9 +2182,9 @@ fn with_evidence<T>(
         open: None,
         says: Says::NotCovered,
         operand: None,
-    }; MAX_CANDIDATES];
+    }; 2 * MAX_CANDIDATES];
     let mut count = 0;
-    for seen in planned.seen() {
+    for seen in examined.seen {
         let Some(via) = seen.via else { continue };
         let says = match seen.fact {
             Fact::Covered(coverage) => Says::Covered(coverage),
@@ -1729,27 +2209,27 @@ fn with_evidence<T>(
     })
 }
 
-fn decide_owner(planned: &Planned) -> Owner {
-    match settled(planned) {
+fn decide_owner(examined: &Examined<'_>) -> Owner {
+    match settled(examined) {
         Some(Ok(place)) => return Owner::NotCode(place),
         Some(Err(exhaustion)) => return Owner::Budget(exhaustion),
         None => {}
     }
     let reliable = || {
-        covering(planned)
+        covering(examined)
             .filter(|&(_, reliability)| reliability == Reliability::Reliable)
             .map(|(seen, _)| seen)
     };
     // A weaker start never wins over a stronger one that covers the address,
     // even when the stronger flow is not reliable enough to answer alone.
-    let strongest = covering(planned)
+    let strongest = covering(examined)
         .map(|(seen, _)| Strength::of(seen.via.evidence))
         .max();
     let strength = reliable().map(|seen| Strength::of(seen.via.evidence)).max();
     if let Some(top) = strongest
         && strength.is_none_or(|strength| strength < top)
         && let Some((seen, _)) =
-            covering(planned).find(|(seen, _)| Strength::of(seen.via.evidence) == top)
+            covering(examined).find(|(seen, _)| Strength::of(seen.via.evidence) == top)
     {
         return Owner::Insufficient(seen);
     }
@@ -1762,11 +2242,11 @@ fn decide_owner(planned: &Planned) -> Owner {
             return Owner::Verified { via: seen.via };
         }
     }
-    if let Some((seen, _)) = covering(planned).next() {
+    if let Some((seen, _)) = covering(examined).next() {
         return Owner::Insufficient(seen);
     }
     Owner::NotRecovered {
-        nearest: planned.seen().first().map(|seen| seen.start),
+        nearest: examined.seen.first().map(|seen| seen.start),
     }
 }
 
@@ -1793,6 +2273,10 @@ mod tests {
             exhaustive,
             overlap_resolution: OverlapResolution::Exact,
         }
+    }
+
+    fn decide_one(planned: &Planned) -> DecodedAt {
+        decide(&planned.examined())
     }
 
     fn planned(seen: &[(Via, Reliability, Fact)]) -> Planned {
@@ -1842,6 +2326,29 @@ mod tests {
         start: Va(0x40_100e),
         len: 5,
     });
+
+    /// What keeps an address out of the second examination.
+    #[test]
+    fn a_flow_that_covers_a_stub_that_holds_or_a_refusal_takes_the_address() {
+        let flow = via(
+            0x40_1000,
+            StartEvidence::PROLOGUE,
+            FlowStatus::Complete,
+            false,
+        );
+        let taken = |fact| planned(&[(flow, Reliability::Unreliable, fact)]).taken();
+        let stub = Fact::Stub {
+            handler: 0x1000,
+            start: StubStart::NotStart,
+        };
+        let refused = Fact::Exhausted(CfgResource::Instructions);
+        for fact in [START, INSIDE, stub, refused] {
+            assert!(taken(fact), "{fact:?}");
+        }
+        for fact in [Fact::Pending, Fact::NotCovered, Fact::Unreached] {
+            assert!(!taken(fact), "{fact:?}");
+        }
+    }
 
     /// The overlap resolution of `Via` fits in its padding, so the answers
     /// that the parent pays per address did not grow, and a claim costs no
@@ -1899,22 +2406,22 @@ mod tests {
             false,
         );
         assert_eq!(
-            decide(&planned(&[(exhaustive, Reliable, Fact::NotCovered)])),
+            decide_one(&planned(&[(exhaustive, Reliable, Fact::NotCovered)])),
             DecodedAt::Absent { via: exhaustive }
         );
         assert_eq!(
-            decide(&planned(&[
+            decide_one(&planned(&[
                 (exhaustive, Reliable, Fact::NotCovered),
                 (not, Reliable, Fact::NotCovered)
             ])),
             DecodedAt::NotRecovered { candidates: 2 }
         );
         assert_eq!(
-            decide(&planned(&[(exhaustive, Unreliable, Fact::NotCovered)])),
+            decide_one(&planned(&[(exhaustive, Unreliable, Fact::NotCovered)])),
             DecodedAt::NotRecovered { candidates: 1 }
         );
         assert_eq!(
-            decide(&planned(&[])),
+            decide_one(&planned(&[])),
             DecodedAt::NotRecovered { candidates: 0 }
         );
     }
@@ -1939,11 +2446,11 @@ mod tests {
             (weak, Unreliable, Fact::Exhausted(CfgResource::ParentWork)),
         ]);
         assert_eq!(
-            decide(&item),
+            decide(&item.examined()),
             DecodedAt::Budget(Exhaustion::Cfg(CfgResource::ParentWork))
         );
         assert_eq!(
-            decide_owner(&item),
+            decide_owner(&item.examined()),
             Owner::Budget(Exhaustion::Cfg(CfgResource::ParentWork))
         );
     }
@@ -1961,19 +2468,30 @@ mod tests {
         );
         let alone = planned(&[(shaky, Unreliable, START)]);
         assert_eq!(
-            decide(&alone),
+            decide(&alone.examined()),
             DecodedAt::Insufficient(Observation {
                 via: shaky,
                 coverage: Coverage::Start { len: 2 }
             })
         );
-        assert!(matches!(decide_owner(&alone), Owner::Insufficient(_)));
+        assert!(matches!(
+            decide_owner(&alone.examined()),
+            Owner::Insufficient(_)
+        ));
         let disputed = planned(&[(shaky, Unreliable, START), (solid, Reliable, INSIDE)]);
-        assert!(matches!(decide(&disputed), DecodedAt::Conflict { .. }));
+        assert!(matches!(
+            decide(&disputed.examined()),
+            DecodedAt::Conflict { .. }
+        ));
         // The owner rests on reliable flows only.
-        assert_eq!(decide_owner(&disputed), Owner::Verified { via: solid });
+        assert_eq!(
+            decide_owner(&disputed.examined()),
+            Owner::Verified { via: solid }
+        );
         let agreed = planned(&[(shaky, Unreliable, INSIDE), (solid, Reliable, INSIDE)]);
-        assert!(matches!(decide(&agreed), DecodedAt::Inside { via, .. } if via == solid));
+        assert!(
+            matches!(decide(&agreed.examined()), DecodedAt::Inside { via, .. } if via == solid)
+        );
     }
 
     #[test]
@@ -2008,14 +2526,23 @@ mod tests {
             (medium, Reliable, INSIDE),
             (strong, Reliable, INSIDE),
         ]);
-        assert_eq!(decide_owner(&item), Owner::Verified { via: strong });
-        assert!(matches!(decide(&item), DecodedAt::Conflict { .. }));
+        assert_eq!(
+            decide_owner(&item.examined()),
+            Owner::Verified { via: strong }
+        );
+        assert!(matches!(
+            decide(&item.examined()),
+            DecodedAt::Conflict { .. }
+        ));
         let tie = planned(&[(strong, Reliable, START), (other, Reliable, INSIDE)]);
         assert!(
-            matches!(decide_owner(&tie), Owner::Ambiguous { first, .. } if first.via == strong)
+            matches!(decide_owner(&tie.examined()), Owner::Ambiguous { first, .. } if first.via == strong)
         );
         let same = planned(&[(strong, Reliable, INSIDE), (other, Reliable, INSIDE)]);
-        assert_eq!(decide_owner(&same), Owner::Verified { via: strong });
+        assert_eq!(
+            decide_owner(&same.examined()),
+            Owner::Verified { via: strong }
+        );
         // A stronger covering flow that is not reliable keeps a weaker
         // reliable one from owning the address.
         let shaky = via(
@@ -2026,7 +2553,7 @@ mod tests {
         );
         let item = planned(&[(weak, Reliable, START), (shaky, Unreliable, INSIDE)]);
         assert_eq!(
-            decide_owner(&item),
+            decide_owner(&item.examined()),
             Owner::Insufficient(Observation {
                 via: shaky,
                 coverage: Coverage::Inside {
@@ -2036,7 +2563,9 @@ mod tests {
             })
         );
         let item = planned(&[(weak, Reliable, START), (medium, Unreliable, START)]);
-        assert!(matches!(decide_owner(&item), Owner::Insufficient(seen) if seen.via == medium));
+        assert!(
+            matches!(decide_owner(&item.examined()), Owner::Insufficient(seen) if seen.via == medium)
+        );
     }
 
     #[test]

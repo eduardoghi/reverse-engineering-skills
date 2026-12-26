@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 use std::mem::size_of;
 
-use memchr::memchr_iter;
+use memchr::{memchr_iter, memchr3_iter};
 
 mod routine_names;
 
@@ -29,6 +29,8 @@ use crate::{Budget, Error, ImageId, PeView, Result, Rva, Va};
 
 const PROLOGUE: [u8; 3] = [0x55, 0x8b, 0xec];
 const CALL_OPCODE: u8 = 0xe8;
+const JMP32_OPCODE: u8 = 0xe9;
+const JMP8_OPCODE: u8 = 0xeb;
 
 /// Bit set of the evidence that contributed a start.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -42,6 +44,9 @@ impl StartEvidence {
     pub const PROLOGUE: u8 = 1 << 4;
     pub const EXPORT_UNKNOWN: u8 = 1 << 5;
     pub const SECTION_START: u8 = 1 << 6;
+    /// A direct call or jump to a prologue that has no boundary pattern
+    /// before it, which is all that gave the start.
+    pub const BRANCH_WITHOUT_BOUNDARY: u8 = 1 << 7;
 
     pub fn empty() -> Self {
         Self(0)
@@ -96,6 +101,15 @@ impl FunctionStart {
 
     pub fn is_candidate(self) -> bool {
         self.evidence.is_candidate()
+    }
+
+    /// Whether only a direct call or jump to its prologue put the start in
+    /// the index, without the boundary pattern before it. A stray `e8`, `e9`
+    /// or `eb` can name such an address too, so the start speaks only for an
+    /// address that no other start holds.
+    pub fn needs_its_caller(self) -> bool {
+        self.evidence
+            .contains(StartEvidence::BRANCH_WITHOUT_BOUNDARY)
     }
 }
 
@@ -196,6 +210,9 @@ struct Exported<'a> {
 pub struct CodeIndex<'a> {
     image_id: ImageId,
     starts: Vec<FunctionStart>,
+    /// Positions in `starts` of those that need a caller, ascending. They are
+    /// few, so the positions that need none are read as what is left.
+    callers: Vec<u32>,
     exports: Vec<ExportFunction<'a>>,
     /// The first export named after an RTL routine at each address that has
     /// one, ascending by address.
@@ -268,11 +285,24 @@ impl<'a> CodeIndex<'a> {
 
         let mut starts = starts.into_sorted(budget)?;
         budget.work(starts.len() as u64)?;
+        let mut waiting = 0;
         for start in &mut starts {
             start.boundary = boundary(image, start.va, budget)?;
             if start.boundary && is_section_start(image, start.va) {
                 start.evidence.insert(StartEvidence::SECTION_START);
             }
+            waiting += usize::from(start.needs_its_caller());
+        }
+        let mut callers = Vec::new();
+        if waiting > 0 {
+            budget.work(starts.len() as u64)?;
+            budget.allocate(&mut callers, waiting)?;
+            callers.extend(
+                (0u32..)
+                    .zip(&starts)
+                    .filter(|(_, start)| start.needs_its_caller())
+                    .map(|(position, _)| position),
+            );
         }
 
         let export_issues = {
@@ -315,6 +345,7 @@ impl<'a> CodeIndex<'a> {
         Ok(Self {
             image_id,
             starts,
+            callers,
             exports: functions,
             routines,
             state,
@@ -329,6 +360,28 @@ impl<'a> CodeIndex<'a> {
     /// All starts, ordered by address and with one record per address.
     pub fn starts(&self) -> &[FunctionStart] {
         &self.starts
+    }
+
+    /// How many starts need no caller.
+    pub(crate) fn bounded_len(&self) -> usize {
+        self.starts.len() - self.callers.len()
+    }
+
+    /// How many of the positions before `end` hold a start that needs none.
+    pub(crate) fn bounded_rank(&self, end: usize) -> usize {
+        end - callers_before(&self.callers, end)
+    }
+
+    /// The positions before `end` of the starts that need no caller, nearest
+    /// first. Each one costs one search at most, however long a run of the
+    /// others it passes.
+    pub(crate) fn bounded_before(&self, end: usize) -> impl Iterator<Item = usize> + '_ {
+        bounded_before(&self.callers, end)
+    }
+
+    /// The first position at or after `from` of a start that needs no caller.
+    pub(crate) fn bounded_from(&self, from: usize) -> Option<usize> {
+        bounded_from(&self.callers, from).filter(|&position| position < self.starts.len())
     }
 
     /// Alias for `starts`, matching the Python `function_starts` name.
@@ -602,18 +655,39 @@ fn scan_executable(
             .ok_or(Error::Overflow("code section address"))?;
 
         budget.work(u64::from(length).saturating_mul(2))?;
-        // The same loop finds the direct sites of `calls` (`sites`).
-        for (_, target) in rel32_branches(chunk, base, 1, memchr_iter(CALL_OPCODE, chunk)) {
-            candidates.direct_calls += 1;
-            consider_candidate(
-                image,
-                imports,
-                budget,
-                starts,
-                candidates,
-                target,
-                StartEvidence::DIRECT_CALL,
-            )?;
+        for position in memchr3_iter(CALL_OPCODE, JMP32_OPCODE, JMP8_OPCODE, chunk) {
+            let opcode = chunk[position];
+            let target = if opcode == JMP8_OPCODE {
+                chunk.get(position + 1).map(|&relative| {
+                    let next = base.0 + position as u64 + 2;
+                    let target = next.wrapping_add_signed(i64::from(i8::from_le_bytes([relative])));
+                    Va(target & u64::from(u32::MAX))
+                })
+            } else {
+                // `calls` finds its direct sites with the same loop (`sites`).
+                rel32_branches(chunk, base, 1, std::iter::once(position))
+                    .next()
+                    .map(|(_, target)| target)
+            };
+            let Some(target) = target else {
+                continue;
+            };
+            if opcode == CALL_OPCODE {
+                candidates.direct_calls += 1;
+                consider_candidate(
+                    image,
+                    imports,
+                    budget,
+                    starts,
+                    candidates,
+                    target,
+                    StartEvidence::DIRECT_CALL,
+                )?;
+            } else {
+                consider_jump(
+                    image, imports, budget, starts, candidates, base, chunk, target,
+                )?;
+            }
         }
 
         for position in memchr_iter(PROLOGUE[0], chunk) {
@@ -676,9 +750,90 @@ fn consider_candidate(
         BoundaryReason::NoFileByte => candidates.no_file_byte += 1,
         BoundaryReason::NoRoomBefore => candidates.no_room_before += 1,
         BoundaryReason::CrossRegion => candidates.cross_region += 1,
-        BoundaryReason::NoPattern => candidates.no_boundary += 1,
+        BoundaryReason::NoPattern => {
+            if evidence == StartEvidence::DIRECT_CALL
+                && opens_with_prologue(image, va, budget)?
+                && accept_without_boundary(budget, starts, candidates, va, evidence)?
+            {
+                return Ok(());
+            }
+            candidates.no_boundary += 1;
+        }
     }
     Ok(())
+}
+
+/// Takes the prologue at `va`, which no boundary pattern precedes, as a start
+/// that a call or a jump names. A start that an export or a class gave keeps
+/// its evidence, and the answer is then `false`.
+fn accept_without_boundary(
+    budget: &mut Budget,
+    starts: &mut StartSet,
+    candidates: &mut CandidateCounts,
+    va: Va,
+    evidence: u8,
+) -> Result<bool> {
+    if starts
+        .get(budget, va)?
+        .is_some_and(|known| !known.contains(StartEvidence::BRANCH_WITHOUT_BOUNDARY))
+    {
+        return Ok(false);
+    }
+    candidates.accepted += 1;
+    let evidence = evidence | StartEvidence::PROLOGUE | StartEvidence::BRANCH_WITHOUT_BOUNDARY;
+    starts.insert(budget, va, evidence)?;
+    Ok(true)
+}
+
+/// A direct jump names a start only where nothing else would, at a prologue
+/// without the boundary pattern. Other targets of jumps are mostly inside
+/// the function that jumps.
+#[allow(clippy::too_many_arguments)]
+fn consider_jump(
+    image: &PeView<'_>,
+    imports: &ImportTable<'_>,
+    budget: &mut Budget,
+    starts: &mut StartSet,
+    candidates: &mut CandidateCounts,
+    base: Va,
+    chunk: &[u8],
+    target: Va,
+) -> Result<()> {
+    if !target.0.is_multiple_of(4) {
+        return Ok(());
+    }
+    // A target in the section that is being scanned needs no read.
+    let here = target
+        .0
+        .checked_sub(base.0)
+        .and_then(|offset| usize::try_from(offset).ok())
+        .and_then(|offset| chunk.get(offset..offset.checked_add(PROLOGUE.len())?));
+    let prologue = match here {
+        Some(bytes) => bytes == PROLOGUE,
+        None => opens_with_prologue(image, target, budget)?,
+    };
+    if prologue
+        && matches!(
+            method_target(image, imports, target, budget)?,
+            MethodTarget::Code
+        )
+        && boundary_reason(image, target, budget)? == BoundaryReason::NoPattern
+    {
+        accept_without_boundary(budget, starts, candidates, target, 0)?;
+    }
+    Ok(())
+}
+
+/// Whether the bytes at `va` are `push ebp; mov ebp, esp`, all in one region.
+fn opens_with_prologue(image: &PeView<'_>, va: Va, budget: &mut Budget) -> Result<bool> {
+    let Some(rva) = image.va_to_rva(va) else {
+        return Ok(false);
+    };
+    match image.read(rva, PROLOGUE.len() as u32, budget) {
+        Ok(bytes) => Ok(bytes == PROLOGUE),
+        Err(Error::Malformed(_)) => Ok(false),
+        Err(error) => Err(error),
+    }
 }
 
 struct StartSet {
@@ -690,6 +845,11 @@ impl StartSet {
         Self {
             entries: HashMap::new(),
         }
+    }
+
+    fn get(&self, budget: &mut Budget, va: Va) -> Result<Option<StartEvidence>> {
+        budget.work(1)?;
+        Ok(self.entries.get(&va.0).copied())
     }
 
     fn insert(&mut self, budget: &mut Budget, va: Va, evidence: u8) -> Result<()> {
@@ -845,6 +1005,67 @@ fn boundary_reason(image: &PeView<'_>, va: Va, budget: &mut Budget) -> Result<Bo
     } else {
         BoundaryReason::NoPattern
     })
+}
+
+/// The first index in `low..high` of which `holds` is false, when it is true of
+/// all the ones before.
+fn partition(mut low: usize, mut high: usize, holds: impl Fn(usize) -> bool) -> usize {
+    while low < high {
+        let middle = low + (high - low) / 2;
+        crate::look();
+        if holds(middle) {
+            low = middle + 1;
+        } else {
+            high = middle;
+        }
+    }
+    low
+}
+
+/// How many of the ascending `callers` lie before the position `end`.
+fn callers_before(callers: &[u32], end: usize) -> usize {
+    partition(0, callers.len(), |at| (callers[at] as usize) < end)
+}
+
+/// The positions before `end` that are not in the ascending `callers`, nearest
+/// first. Along a run of consecutive positions, position minus index stays the
+/// same, so one search finds where a run starts.
+fn bounded_before(callers: &[u32], end: usize) -> impl Iterator<Item = usize> + '_ {
+    let mut next = end;
+    // How many callers lie before `next`.
+    let mut before = callers_before(callers, end);
+    std::iter::from_fn(move || {
+        let mut position = next.checked_sub(1)?;
+        if before > 0 && callers[before - 1] as usize == position {
+            let last = before - 1;
+            let run = position - last;
+            before = partition(0, last, |at| (callers[at] as usize) - at < run);
+            let Some(passed) = (callers[before] as usize).checked_sub(1) else {
+                next = 0;
+                return None;
+            };
+            position = passed;
+        }
+        next = position;
+        Some(position)
+    })
+}
+
+/// The first position at or after `from` that is not in the ascending
+/// `callers`.
+fn bounded_from(callers: &[u32], from: usize) -> Option<usize> {
+    let at = callers_before(callers, from);
+    if callers
+        .get(at)
+        .is_none_or(|&position| position as usize != from)
+    {
+        return Some(from);
+    }
+    let run = from - at;
+    let after = partition(at, callers.len(), |other| {
+        (callers[other] as usize) - other <= run
+    });
+    (callers[after - 1] as usize).checked_add(1)
 }
 
 #[cfg(test)]
@@ -1127,5 +1348,77 @@ mod tests {
                 invalid: 1,
             }
         );
+    }
+
+    /// Walking over the positions of the starts that need no caller, which the
+    /// index keeps as those left by the ones that do, answers as reading them
+    /// one by one.
+    #[test]
+    fn the_bounded_positions_are_those_that_no_caller_takes() {
+        let mut state = 0x6270_6c2d_u64;
+        let mut random = |below: u64| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) % below
+        };
+        for _ in 0..40 {
+            let (mut callers, mut len) = (Vec::new(), 0u32);
+            for _ in 0..12 {
+                len += [0, 1, 1, 3, 9][random(5) as usize];
+                let run = [0, 1, 4, 5, 4096][random(5) as usize];
+                callers.extend(len..len + run);
+                len += run;
+            }
+            let len = len as usize;
+            let needs_none = |position: &usize| callers.binary_search(&(*position as u32)).is_err();
+            let mut ends: Vec<usize> = (0..64).map(|_| random(len as u64 + 1) as usize).collect();
+            ends.extend([0, 1.min(len), len]);
+            for &at in callers.iter().step_by(511) {
+                ends.extend([at as usize, at as usize + 1]);
+            }
+            for end in ends {
+                let walked: Vec<usize> = bounded_before(&callers, end).take(6).collect();
+                let read: Vec<usize> = (0..end).rev().filter(needs_none).take(6).collect();
+                assert_eq!(walked, read, "{end}");
+                let next = bounded_from(&callers, end).filter(|&position| position < len);
+                assert_eq!(next, (end..len).find(needs_none), "{end}");
+                assert_eq!(
+                    end - callers_before(&callers, end),
+                    (0..end).filter(needs_none).count(),
+                    "{end}"
+                );
+            }
+            // A walk that reached the start of the positions stays there.
+            let mut walk = bounded_before(&callers, len);
+            while walk.next().is_some() {}
+            assert_eq!(walk.next(), None);
+        }
+    }
+
+    /// A long run of starts that need their caller is passed by one search.
+    #[test]
+    fn a_run_of_starts_that_need_their_caller_is_not_walked() {
+        for run in [5u32, 4096] {
+            // Five positions that need none, each before a run.
+            let callers: Vec<u32> = (0..5)
+                .flat_map(|group| {
+                    let first = group * (run + 1) + 1;
+                    first..first + run
+                })
+                .collect();
+            let end = 5 * (run as usize + 1);
+            let before = crate::LOOKED.get();
+            let walked: Vec<usize> = bounded_before(&callers, end).take(5).collect();
+            let looks = crate::LOOKED.get() - before;
+            let expected: Vec<usize> = (0..5)
+                .rev()
+                .map(|group| group * (run as usize + 1))
+                .collect();
+            assert_eq!(walked, expected);
+            // One search for the end and one for each run.
+            let searches = 6 * u64::from(callers.len().ilog2() + 1);
+            assert!(looks <= searches, "{run}: {looks} looks");
+        }
     }
 }

@@ -361,11 +361,17 @@ pub enum OwnerClaim {
     /// Two examined candidates of the winning strength hold the address.
     /// `reached` counts how many of the two hold it with exact evidence,
     /// `first` being one of them when it is not zero.
-    Conflict { first: Va, second: Va, reached: u8 },
+    Conflict {
+        first: Va,
+        second: Va,
+        strength: Strength,
+        reached: u8,
+    },
     /// Only weak flows hold the address. `start` is the strongest, nearest
     /// one, `examined` the candidates and `stop` why the search ended.
     Probable {
         start: Va,
+        strength: Strength,
         weakness: Weakness,
         examined: u8,
         stop: Stop,
@@ -655,6 +661,9 @@ pub trait SiteAxis: Copy {
     /// A site outside file-backed code.
     fn outside(place: Place) -> Self;
     fn level(&self) -> SiteLevel;
+    /// Whether the claim denies or disputes that an instruction starts at
+    /// the site. A second examination never answers with such a claim.
+    fn denies(&self) -> bool;
 }
 
 impl SiteAxis for SiteClaim {
@@ -680,6 +689,26 @@ impl SiteAxis for SiteClaim {
             Self::NotCode(_) => SiteLevel::NotCode,
         }
     }
+
+    fn denies(&self) -> bool {
+        match self {
+            Self::InsideInstruction { .. } | Self::InsideData { .. } => true,
+            Self::Unverified(doubt) => match doubt {
+                SiteDoubt::ProbablyInside { .. } | SiteDoubt::Conflict { .. } => true,
+                SiteDoubt::WeakOnly { start, .. } => !start,
+                SiteDoubt::Stub { check, .. } => match check {
+                    StubCheck::NotStubStart => true,
+                    StubCheck::WeakFlow(_)
+                    | StubCheck::NotDirectBranch
+                    | StubCheck::Undecoded(_)
+                    | StubCheck::TargetMismatch { .. }
+                    | StubCheck::TargetUnchecked { .. } => false,
+                },
+                SiteDoubt::NoCoverage { .. } => false,
+            },
+            Self::Confirmed { .. } | Self::NotAnalyzed { .. } | Self::NotCode(_) => false,
+        }
+    }
 }
 
 impl SiteAxis for OperandClaim {
@@ -702,6 +731,14 @@ impl SiteAxis for OperandClaim {
             Self::NotCode(_) => SiteLevel::NotCode,
         }
     }
+
+    /// A reference stays marked whatever the flows say of its operand, so a
+    /// second examination denies nothing and only names the owner. Turning
+    /// down a reading that does not encode the target would drop the right
+    /// owner of the entries of a table in a real function.
+    fn denies(&self) -> bool {
+        false
+    }
 }
 
 /// Both axes of one address, and the quota that refused any of its work.
@@ -723,6 +760,21 @@ pub struct AddressClaim<S = SiteClaim> {
 }
 
 impl<S: SiteAxis> AddressClaim<S> {
+    /// Whether this claim, of a second examination, may take the place of one
+    /// that gave no owner. It may when it gives one, no quota touched it and it denies
+    /// nothing that was asked.
+    pub(crate) fn adds_an_owner(&self) -> bool {
+        matches!(
+            self.owner,
+            OwnerClaim::Exclusive { .. }
+                | OwnerClaim::Reached { .. }
+                | OwnerClaim::Conflict { .. }
+                | OwnerClaim::Probable { .. }
+        ) && self.refusal.is_none()
+            && self.weakened.is_none()
+            && !self.site.denies()
+    }
+
     /// An address that a quota stopped before any work.
     pub fn not_analyzed(cause: Exhaustion) -> Self {
         Self {
@@ -743,6 +795,41 @@ impl<S: SiteAxis> AddressClaim<S> {
             refusal: None,
             weakened: None,
         }
+    }
+}
+
+/// A claim, or its owner axis alone, as the second examination changes one
+/// that has no owner.
+pub(crate) trait Reclaimable: Copy {
+    fn owner(&self) -> OwnerClaim;
+
+    /// The claim once a quota kept the second examination of its address
+    /// from being made whole, which no longer says that nothing covers it.
+    fn cut(self, cause: Exhaustion) -> Self;
+}
+
+impl Reclaimable for OwnerClaim {
+    fn owner(&self) -> OwnerClaim {
+        *self
+    }
+
+    fn cut(self, cause: Exhaustion) -> Self {
+        Self::NotAnalyzed {
+            cause,
+            covered_by: None,
+        }
+    }
+}
+
+impl<S: Copy> Reclaimable for AddressClaim<S> {
+    fn owner(&self) -> OwnerClaim {
+        self.owner
+    }
+
+    fn cut(mut self, cause: Exhaustion) -> Self {
+        self.owner = self.owner.cut(cause);
+        self.refusal = Some(cause);
+        self
     }
 }
 
@@ -1035,12 +1122,14 @@ impl Evidence<'_> {
     }
 
     /// The first obstacle to the exclusion of every competitor of `winner`
-    /// with evidence at least `floor`.
+    /// with evidence at least `floor`, or that needs its caller. The latter
+    /// are only examined the second time, and compete whatever their
+    /// evidence.
     fn gap(&self, winner: Va, floor: Strength) -> Option<Gap> {
-        let competitors = self
-            .candidates
-            .iter()
-            .filter(|candidate| candidate.start.va != winner && strength(candidate) >= floor);
+        let competitors = self.candidates.iter().filter(|candidate| {
+            candidate.start.va != winner
+                && (strength(candidate) >= floor || candidate.start.needs_its_caller())
+        });
         let mut open = None;
         for candidate in competitors {
             if let Says::Exhausted(resource) = candidate.says {
@@ -1092,6 +1181,7 @@ impl Evidence<'_> {
                 return OwnerClaim::Conflict {
                     first: start,
                     second: other.start.va,
+                    strength: top,
                     reached: 1 + u8::from(self.link(other).is_some()),
                 };
             }
@@ -1134,11 +1224,13 @@ impl Evidence<'_> {
                 return OwnerClaim::Conflict {
                     first: first.start.va,
                     second: second.start.va,
+                    strength: strength(first),
                     reached: 0,
                 };
             }
             return OwnerClaim::Probable {
                 start: first.start.va,
+                strength: strength(first),
                 weakness: weakness(first).expect("only weak flows hold the address"),
                 examined: self.examined(),
                 stop: self.stop(),

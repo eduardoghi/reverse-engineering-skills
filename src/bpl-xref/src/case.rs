@@ -76,14 +76,24 @@
 //!
 //! The check runs after every map of the query is read, so it takes nothing
 //! from any map. It is charged to the parent alone, since it reads bytes and
-//! builds no flow, and it leaves aside the work that printing the maps
-//! charges. A reading that the parent cannot pay to check is unknown, without
-//! labels, a mask whose start it cannot look up takes the qualifier, and
+//! builds no flow, and it runs after the text of the maps is paid. A reading
+//! that the parent cannot pay to check is unknown, without labels, a mask
+//! whose start it cannot look up takes the qualifier, and
 //! [`CaseReport::unchecked`] counts both.
+//!
+//! The sites that no function owns are answered again with the second
+//! examination of their claims ([`crate::locate`]) after every first map is
+//! read, paid and checked, so that it takes nothing from them. A new answer
+//! takes the place of the first one only when its text is paid and its reading
+//! is checked. When a quota keeps a site with a start left out from any of
+//! that, a map stays and [`CaseReport::unchecked`] counts it, and an answer
+//! that found no map says that the site was not analyzed, since a flow could
+//! find one. What the bytes alone say of the site stays. A map from the flow
+//! of a start that only a call or a jump gives carries a line that says so.
 
 use std::io::{self, Write};
 
-use crate::analysis::{Analysis, AnalysisError, Flows};
+use crate::analysis::{Analysis, AnalysisError, Flows, unowned_claims};
 use crate::cfg::{
     CfgBudget, CfgError, CfgResource, DECODE_WORK, Flow, FlowFailure, FlowStatus, JumpTable,
     OverlapResolution, PartialReason, RedecodeKind, RunBound, Unfollowed, UnresolvedEdge,
@@ -92,12 +102,13 @@ use crate::cfg::{
 use crate::claim::{AddressClaim, Gap, OwnerClaim, SiteClaim, SiteDoubt, Weakness, budget_cause};
 use crate::code_index::{CodeIndex, sort_bound};
 use crate::dataflow::DegradeCause;
-use crate::locate::{CALL_TARGET_NAME_WORK, Coverage, Exhaustion, Place, Symbol};
+use crate::locate::{Coverage, Exhaustion, Place, Symbol};
+use crate::sites::parent_exhaustion;
 use crate::strings::{budgeted_sort, safe_bytes};
 use crate::x86::{
     DecodeError, Decoder, Instruction, Mnemonic, OperandKind, Register, format_instruction,
 };
-use crate::{Error, ImportTarget, PeView, Rva, Va};
+use crate::{Budget, Counters, Error, ImportTarget, PeView, Rva, Va};
 
 /// Bytes before the jump where the unanchored runs start, as the Python
 /// reference reads them.
@@ -111,9 +122,6 @@ const LONGEST_INSTRUCTION: u32 = 15;
 const SPAN: usize = (SYNC_WINDOW + LONGEST_INSTRUCTION) as usize;
 /// The most that [`resynchronizes`] charges, one decode at each distance.
 const CHECK_WORK: u64 = (SPAN as u64 - 1) * DECODE_WORK;
-/// The most that printing one value of a map charges, the value itself and the
-/// name of its target.
-const PRINTED_VALUE_WORK: u64 = 1 + CALL_TARGET_NAME_WORK;
 /// Reading one value of a map, its index byte and its table entry.
 const SLOT_WORK: u64 = 4;
 /// Reading one instruction of an unanchored run, in each pass over the run.
@@ -304,39 +312,32 @@ pub struct CaseReport {
     pub cut_short_at: Option<(Va, Exhaustion)>,
 }
 
-/// The maps of `sites`, in their order. The claims of the distinct sites
-/// are asked together. The sites are then read in ascending order, and the
-/// ones that a flow answers are answered grouped by the start of that flow,
-/// in ascending order, so that each flow is fetched once for all its sites.
-/// The answers depend on the set of sites and the budget, not on their
-/// order. After a quota stops one site, every site still to answer is not
-/// analyzed. The readings of the maps are checked once all sites are
-/// answered ([`check_readings`]).
-pub fn case_maps(
+/// The sites of a command, their claims, and the positions of the distinct
+/// ones in ascending order of address.
+struct Sites<'s> {
+    sites: &'s [Va],
+    claims: &'s [AddressClaim],
+    order: &'s [usize],
+}
+
+/// Answers the sites at `positions` of the order into `distinct`. After a
+/// quota stops one of them, the ones still to answer are not analyzed, and
+/// `stopped_at` keeps the first site that a quota stopped. `pending` is room
+/// for the sites that a flow answers, and holds where the reading of each map
+/// begins when it returns.
+fn answer_sites(
     analysis: &mut Analysis<'_, '_>,
-    sites: &[Va],
-) -> Result<CaseReport, AnalysisError> {
-    let claims = analysis.claims(sites)?;
-    let budget = analysis.budget();
-    let mut order: Vec<usize> = Vec::new();
-    budget.allocate(&mut order, sites.len())?;
-    budget.sort(sites.len())?;
-    order.extend(0..sites.len());
-    order.sort_by_key(|&at| sites[at]);
-    order.dedup_by_key(|at| sites[*at]);
-    let mut distinct: Vec<Option<CaseOutcome>> = Vec::new();
-    budget.allocate(&mut distinct, order.len())?;
-    distinct.resize(order.len(), None);
-    // Sites that a flow answers, as (start, hold, position in `order`). Once
-    // a map is read from a flow, its entry holds where the reading begins in
-    // place of the start, which the evidence of the map keeps.
-    let mut pending: Vec<(Va, Hold, usize)> = Vec::new();
-    budget.allocate(&mut pending, order.len())?;
-    budget.sort(order.len())?;
-    let mut stopped_at = claims
-        .attribution
-        .first_refusal
-        .map(|refusal| (refusal.site, refusal.cause));
+    asked: &Sites<'_>,
+    positions: impl Iterator<Item = usize>,
+    pending: &mut Vec<(Va, Hold, usize)>,
+    distinct: &mut [Option<CaseOutcome>],
+    stopped_at: &mut Option<(Va, Exhaustion)>,
+) -> Result<(), AnalysisError> {
+    let &Sites {
+        sites,
+        claims,
+        order,
+    } = asked;
     let answered = analysis.with_flows(|flows, cache, cfg| {
         let mut stop: Option<Exhaustion> = None;
         let mut halt = |stop: &mut Option<Exhaustion>, site: Va, resource: CfgResource| {
@@ -345,8 +346,9 @@ pub fn case_maps(
             stopped_at.get_or_insert((site, cause));
             cause
         };
-        for (position, &at) in order.iter().enumerate() {
-            let (site, claim) = (sites[at], &claims.claims[at]);
+        for position in positions {
+            let at = order[position];
+            let (site, claim) = (sites[at], &claims[at]);
             distinct[position] = Some(match stop {
                 Some(cause) => stopped(flows.image, site, claim, cause),
                 None => match prepare(flows, cfg, site, claim) {
@@ -396,7 +398,7 @@ pub fn case_maps(
             };
             for entry in group {
                 let (_, hold, position) = *entry;
-                let (site, claim) = (sites[order[position]], &claims.claims[order[position]]);
+                let (site, claim) = (sites[order[position]], &claims[order[position]]);
                 let outcome = match (stop, flow) {
                     (None, Some(flow)) => {
                         match with_flow(flows, flow, cfg, site, start, hold, claim) {
@@ -432,7 +434,253 @@ pub fn case_maps(
         }
         Ok(())
     })?;
-    answered.map_err(AnalysisError::Flow)?;
+    answered.map_err(AnalysisError::Flow)
+}
+
+/// Writes the answer of the site at a position of the command, or counts what
+/// writing it charges, from the budget given. The quota when there is no room
+/// for it.
+type Text<'t, 'a, 'b> = dyn FnMut(&mut Analysis<'a, 'b>, usize, &CaseOutcome, &mut Budget) -> Result<(), Exhaustion>
+    + 't;
+
+/// Maps that have less than they could, and the quota of the first.
+type Unchecked = Option<(u64, Exhaustion)>;
+
+/// What a quota that keeps a site from being answered again does to its
+/// answer. A map states something, so it stays and is counted. An answer that
+/// found no code or no bound gives way, since the flow of a function could
+/// answer it. The others are facts of the bytes at the site, which no flow
+/// denies, so they stay.
+fn cut(outcome: &mut Option<CaseOutcome>, cause: Exhaustion, unchecked: &mut Unchecked) {
+    match outcome {
+        Some(CaseOutcome::Map(_)) => unchecked.get_or_insert((0, cause)).0 += 1,
+        Some(other @ (CaseOutcome::NotRecovered { .. } | CaseOutcome::NoBound)) => {
+            *other = CaseOutcome::NotAnalyzed(cause);
+        }
+        _ => {}
+    }
+}
+
+/// Answers again, from the claims that `asked` holds now, the sites at the
+/// positions in `changed`, after their first answers are read, paid and
+/// checked. A new answer takes the place of the first one only when its text
+/// is paid and its reading is checked, and only a map takes the place of a map.
+/// When a quota keeps a site from that, [`cut`] says what happens to its first
+/// answer. What each new text charges is added to `used`.
+fn answer_again<'a, 'b>(
+    analysis: &mut Analysis<'a, 'b>,
+    asked: &Sites<'_>,
+    mut changed: Vec<u32>,
+    distinct: &mut [Option<CaseOutcome>],
+    text: &mut Text<'_, 'a, 'b>,
+    used: &mut Counters,
+    unchecked: &mut Unchecked,
+) -> Result<(), AnalysisError> {
+    if changed.is_empty() {
+        return Ok(());
+    }
+    let &Sites { sites, order, .. } = asked;
+    let budget = analysis.budget();
+    let mut pending: Vec<(Va, Hold, usize)> = Vec::new();
+    let mut again: Vec<Option<CaseOutcome>> = Vec::new();
+    // The sites of each position of the order.
+    let mut counts: Vec<usize> = Vec::new();
+    let paid = budget
+        .sort(changed.len())
+        .and_then(|()| budget.sort(changed.len()))
+        .and_then(|()| budget.sort(sites.len()))
+        .and_then(|()| budget.work(order.len() as u64))
+        .and_then(|()| budget.allocate(&mut pending, changed.len()))
+        .and_then(|()| budget.allocate(&mut again, order.len()))
+        .and_then(|()| budget.allocate(&mut counts, order.len()));
+    changed.sort_unstable();
+    let positions = || {
+        (0..order.len()).filter(|&position| {
+            u32::try_from(order[position]).is_ok_and(|at| changed.binary_search(&at).is_ok())
+        })
+    };
+    if let Err(error) = paid {
+        let cause = parent_exhaustion(&error).ok_or(AnalysisError::Index(error))?;
+        for position in positions() {
+            cut(&mut distinct[position], cause, unchecked);
+        }
+        return Ok(());
+    }
+    again.resize(order.len(), None);
+    counts.resize(order.len(), 0);
+    for &site in sites {
+        counts[order.partition_point(|&at| sites[at] < site)] += 1;
+    }
+    let mut stopped_at = None;
+    answer_sites(
+        analysis,
+        asked,
+        positions(),
+        &mut pending,
+        &mut again,
+        &mut stopped_at,
+    )?;
+    // The text of each new answer is paid before it takes the place of the
+    // first one.
+    for position in positions() {
+        let new = match (&distinct[position], &again[position]) {
+            (_, &Some(CaseOutcome::NotAnalyzed(cause))) => {
+                cut(&mut distinct[position], cause, unchecked);
+                None
+            }
+            (Some(CaseOutcome::Map(_)), Some(new)) if !matches!(new, CaseOutcome::Map(_)) => None,
+            (_, new) => new.as_ref(),
+        };
+        let paid = new.map(|outcome| {
+            let mut trial = analysis.budget().trial();
+            (0..counts[position])
+                .try_for_each(|_| text(analysis, order[position], outcome, &mut trial))?;
+            analysis.budget().charge_trial(&trial).map_err(|error| {
+                parent_exhaustion(&error).unwrap_or(Exhaustion::Cfg(CfgResource::ParentWork))
+            })?;
+            used.add(trial.used());
+            Ok::<(), Exhaustion>(())
+        });
+        match paid {
+            Some(Ok(())) => {}
+            Some(Err(cause)) => {
+                cut(&mut distinct[position], cause, unchecked);
+                again[position] = None;
+            }
+            None => again[position] = None,
+        }
+    }
+    // A new map whose reading the parent cannot check leaves the first answer.
+    let checked = analysis.with_flows(|flows, _, cfg| {
+        let mut decoder = reading_decoder(flows, cfg);
+        for &(since, _, position) in &pending {
+            let Some(CaseOutcome::Map(map)) = &mut again[position] else {
+                continue;
+            };
+            if let Some(cause) = check_reading(flows, cfg, &mut decoder, since, map, 0)? {
+                again[position] = None;
+                cut(&mut distinct[position], cause, unchecked);
+            }
+        }
+        Ok(())
+    })?;
+    checked.map_err(AnalysisError::Flow)?;
+    for (outcome, new) in distinct.iter_mut().zip(again) {
+        if new.is_some() {
+            *outcome = new;
+        }
+    }
+    Ok(())
+}
+
+/// The maps of `sites`, in their order. The claims of the distinct sites
+/// are asked together. The sites are then read in ascending order, and the
+/// ones that a flow answers are answered grouped by the start of that flow,
+/// in ascending order, so that each flow is fetched once for all its sites.
+/// The answers depend on the set of sites and the budget, not on their
+/// order. After a quota stops one site, every site still to answer is not
+/// analyzed. The readings of the maps are checked once all sites are
+/// answered ([`check_readings`]). The sites that no function owns are then
+/// answered again, with the second examination of their claims.
+pub fn case_maps(
+    analysis: &mut Analysis<'_, '_>,
+    sites: &[Va],
+) -> Result<CaseReport, AnalysisError> {
+    // Nothing is written from it, so there is no text to pay.
+    Ok(answers(analysis, sites, &mut |_, _, _, _| Ok(()))?.0)
+}
+
+/// [`case_maps`] with what writes each answer. The text of the first answers
+/// is counted and paid before the check of their readings and the second
+/// examination, so that neither takes anything from it, and then the text of
+/// each new answer. Without room for the first text, there is no second
+/// examination and the check leaves every reading unchecked. Gives what was
+/// paid, `None` when nothing was.
+fn answers<'a, 'b>(
+    analysis: &mut Analysis<'a, 'b>,
+    sites: &[Va],
+    text: &mut Text<'_, 'a, 'b>,
+) -> Result<(CaseReport, Option<Counters>), AnalysisError> {
+    let mut claims = analysis.first_claims(sites)?;
+    let budget = analysis.budget();
+    let mut order: Vec<usize> = Vec::new();
+    budget.allocate(&mut order, sites.len())?;
+    budget.sort(sites.len())?;
+    order.extend(0..sites.len());
+    order.sort_by_key(|&at| sites[at]);
+    order.dedup_by_key(|at| sites[*at]);
+    let mut distinct: Vec<Option<CaseOutcome>> = Vec::new();
+    budget.allocate(&mut distinct, order.len())?;
+    distinct.resize(order.len(), None);
+    // Sites that a flow answers, as (start, hold, position in `order`). Once
+    // a map is read from a flow, its entry holds where the reading begins in
+    // place of the start, which the evidence of the map keeps.
+    let mut pending: Vec<(Va, Hold, usize)> = Vec::new();
+    budget.allocate(&mut pending, order.len())?;
+    budget.sort(order.len())?;
+    let mut stopped_at = claims
+        .attribution
+        .first_refusal
+        .map(|refusal| (refusal.site, refusal.cause));
+    answer_sites(
+        analysis,
+        &Sites {
+            sites,
+            claims: &claims.claims,
+            order: &order,
+        },
+        0..order.len(),
+        &mut pending,
+        &mut distinct,
+        &mut stopped_at,
+    )?;
+    let mut outcomes = Vec::new();
+    analysis.budget().allocate(&mut outcomes, sites.len())?;
+    let position = |site: Va| order.partition_point(|&at| sites[at] < site);
+    let mut trial = analysis.budget().trial();
+    let written = sites.iter().enumerate().all(|(at, &site)| {
+        distinct[position(site)]
+            .as_ref()
+            .is_none_or(|outcome| text(analysis, at, outcome, &mut trial).is_ok())
+    });
+    let mut paid = None;
+    if written {
+        analysis.budget().charge_trial(&trial)?;
+        paid = Some(trial.used());
+    }
+    // Work that the check leaves for the printing of the maps, which is
+    // everything when their text does not fit.
+    let reserved = if paid.is_some() { 0 } else { u64::MAX };
+    let checked = analysis.with_flows(|flows, _, cfg| {
+        check_readings(flows, cfg, &pending, &mut distinct, reserved)
+    })?;
+    let mut unchecked = checked.map_err(AnalysisError::Flow)?;
+    if let Some(used) = &mut paid
+        && unowned_claims(&claims) > 0
+    {
+        let changed =
+            analysis.reclaim(sites, &mut claims, |claim| claim, None, |_, _, _| Ok(()))?;
+        let asked = Sites {
+            sites,
+            claims: &claims.claims,
+            order: &order,
+        };
+        answer_again(
+            analysis,
+            &asked,
+            changed,
+            &mut distinct,
+            text,
+            used,
+            &mut unchecked,
+        )?;
+        // The sites that a quota kept from the second examination.
+        for (outcome, &at) in distinct.iter_mut().zip(&order) {
+            if let OwnerClaim::NotAnalyzed { cause, .. } = claims.claims[at].owner {
+                cut(outcome, cause, &mut unchecked);
+            }
+        }
+    }
     let mut not_analyzed = 0;
     let mut cut_short = 0;
     let mut cut_short_at = None;
@@ -451,27 +699,6 @@ pub fn case_maps(
             _ => {}
         }
     }
-    let mut outcomes = Vec::new();
-    analysis.budget().allocate(&mut outcomes, sites.len())?;
-    let position = |site: Va| order.partition_point(|&at| sites[at] < site);
-    // A ceiling on what printing every map charges, a map once for each time
-    // its site is asked. Printing charges a unit for each value and up to
-    // CALL_TARGET_NAME_WORK for the name of each distinct target, and the
-    // ceiling takes a name for each value. So a quota little above it may
-    // leave a reading unchecked that printing would not have needed.
-    let printing = sites
-        .iter()
-        .filter_map(|&site| match &distinct[position(site)] {
-            Some(CaseOutcome::Map(map)) => Some(map.slots.len() as u64),
-            _ => None,
-        })
-        .fold(0u64, |work, values| {
-            work.saturating_add(values.saturating_mul(PRINTED_VALUE_WORK))
-        });
-    let checked = analysis.with_flows(|flows, _, cfg| {
-        check_readings(flows, cfg, &pending, &mut distinct, printing)
-    })?;
-    let unchecked = checked.map_err(AnalysisError::Flow)?;
     for &site in sites {
         outcomes.push(
             distinct[position(site)]
@@ -479,7 +706,7 @@ pub fn case_maps(
                 .expect("every distinct site is answered"),
         );
     }
-    Ok(CaseReport {
+    let report = CaseReport {
         outcomes,
         distinct: order.len() as u64,
         not_analyzed,
@@ -488,7 +715,8 @@ pub fn case_maps(
         unchecked_cause: unchecked.map(|(_, cause)| cause),
         cut_short,
         cut_short_at,
-    })
+    };
+    Ok((report, paid))
 }
 
 /// The answer of a site after a quota stopped the work, from its claim
@@ -1075,71 +1303,90 @@ fn check_readings(
     distinct: &mut [Option<CaseOutcome>],
     printing: u64,
 ) -> Result<Option<(u64, Exhaustion)>, CfgError> {
-    let lookup = u64::from((flows.index.starts().len().max(1) as u64).ilog2() + 1);
-    let mut decoder = Decoder::new(flows.image, cfg.parent_mut()).map_err(|error| match error {
-        DecodeError::Budget(error) => Exhaustion::Cfg(parent_resource(&error)),
-        // Only a 32-bit x86 image has flows, so no map needs the decoder.
-        _ => Exhaustion::Cfg(CfgResource::ParentMemory),
-    });
-    let work = Exhaustion::Cfg(CfgResource::ParentWork);
+    let mut decoder = reading_decoder(flows, cfg);
     let mut unchecked: Option<(u64, Exhaustion)> = None;
-    let mut count = |cause| unchecked.get_or_insert((0, cause)).0 += 1;
     for &(since, _, position) in pending {
         let Some(CaseOutcome::Map(map)) = &mut distinct[position] else {
             continue;
         };
-        let (start, exact) = match map.evidence {
-            CaseEvidence::Flow { start } | CaseEvidence::NotExclusive { start, .. } => {
-                (start, true)
-            }
-            CaseEvidence::PartialFlow { start, .. } => (start, false),
-            // Already read from unanchored bytes.
-            CaseEvidence::Unanchored { .. } => continue,
-        };
-        let parent = cfg.parent_mut();
-        // `None` when the parent cannot pay the lookup of the start.
-        let stated = if parent.remaining_work() < printing.saturating_add(lookup) {
-            None
-        } else {
-            parent.work(lookup).map_err(|error| parent_error(&error))?;
-            Some(exact && is_stated_start(flows.index, start))
-        };
-        if stated == Some(true) {
-            continue;
+        if let Some(cause) = check_reading(flows, cfg, &mut decoder, since, map, printing)? {
+            unchecked.get_or_insert((0, cause)).0 += 1;
         }
-        let (steps, checked) = match &mut map.arithmetic {
-            Arithmetic::Steps { steps, checked } => (steps, checked),
-            Arithmetic::Mask { checked, .. } => {
-                *checked = false;
-                // The lookup may have found that the image states the start.
-                if stated.is_none() && exact {
-                    count(work);
-                }
-                continue;
-            }
-            Arithmetic::Unknown(_) | Arithmetic::Unconfirmed { .. } => continue,
-        };
-        let paid = stated.is_some()
-            && cfg.parent_mut().remaining_work() >= printing.saturating_add(CHECK_WORK);
-        let cause = match &mut decoder {
-            _ if !paid => UnknownArithmetic::NotChecked(work),
-            Err(cause) => UnknownArithmetic::NotChecked(*cause),
-            Ok(decoder) => {
-                if resynchronizes(flows.image, cfg, decoder, since)? {
-                    *checked = false;
-                    continue;
-                }
-                UnknownArithmetic::RunsDisagree
-            }
-        };
-        if let UnknownArithmetic::NotChecked(cause) = cause {
-            count(cause);
-        }
-        let read = std::mem::take(steps);
-        map.arithmetic = Arithmetic::Unconfirmed { cause, read };
-        map.label_offset = None;
     }
     Ok(unchecked)
+}
+
+/// The decoder of the check, or why the parent cannot hold one.
+fn reading_decoder<'i>(
+    flows: &Flows<'i, '_>,
+    cfg: &mut CfgBudget<'_>,
+) -> Result<Decoder<'i>, Exhaustion> {
+    Decoder::new(flows.image, cfg.parent_mut()).map_err(|error| match error {
+        DecodeError::Budget(error) => Exhaustion::Cfg(parent_resource(&error)),
+        // Only a 32-bit x86 image has flows, so no map needs the decoder.
+        _ => Exhaustion::Cfg(CfgResource::ParentMemory),
+    })
+}
+
+/// Settles the arithmetic of `map`, whose reading begins at `since`, as
+/// [`check_readings`] does. Gives the quota when it left the map with less
+/// than the check could give it.
+fn check_reading<'i>(
+    flows: &Flows<'i, '_>,
+    cfg: &mut CfgBudget<'_>,
+    decoder: &mut Result<Decoder<'i>, Exhaustion>,
+    since: Va,
+    map: &mut CaseMap,
+    printing: u64,
+) -> Result<Option<Exhaustion>, CfgError> {
+    let lookup = u64::from((flows.index.starts().len().max(1) as u64).ilog2() + 1);
+    let work = Exhaustion::Cfg(CfgResource::ParentWork);
+    let (start, exact) = match map.evidence {
+        CaseEvidence::Flow { start } | CaseEvidence::NotExclusive { start, .. } => (start, true),
+        CaseEvidence::PartialFlow { start, .. } => (start, false),
+        // Already read from unanchored bytes.
+        CaseEvidence::Unanchored { .. } => return Ok(None),
+    };
+    let parent = cfg.parent_mut();
+    // `None` when the parent cannot pay the lookup of the start.
+    let stated = if parent.remaining_work() < printing.saturating_add(lookup) {
+        None
+    } else {
+        parent.work(lookup).map_err(|error| parent_error(&error))?;
+        Some(exact && is_stated_start(flows.index, start))
+    };
+    if stated == Some(true) {
+        return Ok(None);
+    }
+    let (steps, checked) = match &mut map.arithmetic {
+        Arithmetic::Steps { steps, checked } => (steps, checked),
+        Arithmetic::Mask { checked, .. } => {
+            *checked = false;
+            // The lookup may have found that the image states the start.
+            return Ok((stated.is_none() && exact).then_some(work));
+        }
+        Arithmetic::Unknown(_) | Arithmetic::Unconfirmed { .. } => return Ok(None),
+    };
+    let paid = stated.is_some()
+        && cfg.parent_mut().remaining_work() >= printing.saturating_add(CHECK_WORK);
+    let cause = match decoder {
+        _ if !paid => UnknownArithmetic::NotChecked(work),
+        Err(cause) => UnknownArithmetic::NotChecked(*cause),
+        Ok(decoder) => {
+            if resynchronizes(flows.image, cfg, decoder, since)? {
+                *checked = false;
+                return Ok(None);
+            }
+            UnknownArithmetic::RunsDisagree
+        }
+    };
+    let read = std::mem::take(steps);
+    map.arithmetic = Arithmetic::Unconfirmed { cause, read };
+    map.label_offset = None;
+    Ok(match cause {
+        UnknownArithmetic::NotChecked(cause) => Some(cause),
+        _ => None,
+    })
 }
 
 /// Whether the image states that a function starts at `start`, as an export
@@ -1568,9 +1815,24 @@ pub fn run_case<W: Write>(
     let mut vas = Vec::new();
     analysis.budget().allocate(&mut vas, sites.len())?;
     vas.extend(sites.iter().map(|(_, va)| *va));
-    let report = case_maps(analysis, &vas)?;
+    let (report, paid) = answers(analysis, &vas, &mut |analysis, at, outcome, budget| {
+        write_outcome(&mut io::sink(), analysis, budget, &sites[at].0, outcome).map_err(|error| {
+            let quota = match &error {
+                CaseError::Analysis(AnalysisError::Index(error)) => parent_exhaustion(error),
+                _ => None,
+            };
+            // Any other error comes back when the text is written.
+            quota.unwrap_or(Exhaustion::Cfg(CfgResource::ParentWork))
+        })
+    })?;
+    // Text that was not paid ahead is written from what is left, and then
+    // charged.
+    let mut budget = paid.map_or_else(|| analysis.budget().trial(), Budget::of);
     for ((argument, _), outcome) in sites.iter().zip(&report.outcomes) {
-        write_outcome(out, analysis, argument, outcome)?;
+        write_outcome(out, analysis, &mut budget, argument, outcome)?;
+    }
+    if paid.is_none() {
+        analysis.budget().charge_trial(&budget)?;
     }
     Ok(report)
 }
@@ -1632,12 +1894,13 @@ fn section_name(name: &[u8; 8]) -> String {
 fn write_outcome<W: Write>(
     out: &mut W,
     analysis: &mut Analysis<'_, '_>,
+    budget: &mut Budget,
     argument: &str,
     outcome: &CaseOutcome,
 ) -> Result<(), CaseError> {
     let site = |va: Va| format!("0x{:08x}", va.0);
     match outcome {
-        CaseOutcome::Map(map) => write_map(out, analysis, map)?,
+        CaseOutcome::Map(map) => write_map(out, analysis, budget, map)?,
         CaseOutcome::NoJump => {
             let va = parse_site(argument).unwrap_or_default();
             writeln!(out, "{argument}: no jump at 0x{va:08x}")?;
@@ -1751,6 +2014,7 @@ fn unknown_text(cause: UnknownArithmetic) -> String {
 fn write_map<W: Write>(
     out: &mut W,
     analysis: &mut Analysis<'_, '_>,
+    budget: &mut Budget,
     map: &CaseMap,
 ) -> Result<(), CaseError> {
     let last = map.bound - 1;
@@ -1788,6 +2052,20 @@ fn write_map<W: Write>(
                 None => writeln!(out)?,
             }
         }
+    }
+    if let CaseEvidence::Flow { start }
+    | CaseEvidence::PartialFlow { start, .. }
+    | CaseEvidence::NotExclusive { start, .. } = map.evidence
+        && analysis
+            .code_index()?
+            .start(start)
+            .is_some_and(|start| start.needs_its_caller())
+    {
+        writeln!(
+            out,
+            "    evidence: only a call or a jump says that a function starts at 0x{:08x}",
+            start.0
+        )?;
     }
     if let (
         Some(unfollowed),
@@ -1855,7 +2133,7 @@ fn write_map<W: Write>(
             None => groups.push((slot.target, slot.outside_span, vec![slot.value])),
         }
     }
-    analysis.budget().work(map.slots.len() as u64)?;
+    budget.work(map.slots.len() as u64)?;
     for (target, outside_span, values) in &groups {
         let values: Vec<String> = values
             .iter()
@@ -1868,7 +2146,7 @@ fn write_map<W: Write>(
             })
             .collect();
         write!(out, "    {} -> 0x{:08x}", values.join(", "), target.0)?;
-        if let Some(name) = target_name(analysis, *target)? {
+        if let Some(name) = target_name(analysis, budget, *target)? {
             write!(out, " {name}")?;
         }
         if *outside_span {
@@ -1887,8 +2165,12 @@ fn write_map<W: Write>(
 
 /// Export or import name of a target, as the Python reference names a call
 /// target.
-fn target_name(analysis: &mut Analysis<'_, '_>, target: Va) -> Result<Option<String>, Error> {
-    Ok(match analysis.call_target_name(target)? {
+fn target_name(
+    analysis: &mut Analysis<'_, '_>,
+    budget: &mut Budget,
+    target: Va,
+) -> Result<Option<String>, Error> {
+    Ok(match analysis.call_target_name_on(target, budget)? {
         Some(Symbol::Export(export)) => Some(safe_bytes(export.name)),
         Some(Symbol::ImportThunk { target, .. }) => Some(match target {
             ImportTarget::Name { name, .. } => safe_bytes(name),
@@ -2141,5 +2423,53 @@ mod tests {
         let none = |lookup| PRINTING + lookup + CHECK_WORK - 1;
         let (_, unchecked, ..) = check_many(case, 1, none, memory);
         assert_eq!(unchecked, Some((1, WORK)));
+    }
+
+    /// A quota that keeps a site from being answered again leaves a map and
+    /// counts it, turns an answer that found no map into not analyzed and
+    /// leaves what the bytes say.
+    #[test]
+    fn a_cut_keeps_what_a_flow_could_not_change() {
+        let map = CaseOutcome::Map(CaseMap {
+            site: Va(0x40_100f),
+            selector: Register::EAX,
+            bound: 3,
+            default: None,
+            table: Va(0x40_1040),
+            index_table: None,
+            chain: Va(0x40_1000),
+            arithmetic: Arithmetic::Steps {
+                steps: Vec::new(),
+                checked: false,
+            },
+            label_offset: None,
+            slots: Vec::new(),
+            evidence: CaseEvidence::Unanchored { nearest: None },
+            unfollowed: None,
+        });
+        let cause = Exhaustion::Cfg(CfgResource::SessionWork);
+        let mut unchecked = None;
+        let mut outcome = Some(map.clone());
+        cut(&mut outcome, cause, &mut unchecked);
+        cut(&mut outcome, Exhaustion::BatchFlows, &mut unchecked);
+        assert_eq!((&outcome, unchecked), (&Some(map), Some((2, cause))));
+
+        let nearest = None;
+        for denial in [CaseOutcome::NotRecovered { nearest }, CaseOutcome::NoBound] {
+            let mut outcome = Some(denial);
+            cut(&mut outcome, cause, &mut unchecked);
+            assert_eq!(outcome, Some(CaseOutcome::NotAnalyzed(cause)));
+        }
+        for fact in [
+            CaseOutcome::NoJump,
+            CaseOutcome::NotThroughTable {
+                jump: "jmp eax".to_owned(),
+            },
+        ] {
+            let mut outcome = Some(fact.clone());
+            cut(&mut outcome, cause, &mut unchecked);
+            assert_eq!(outcome, Some(fact));
+        }
+        assert_eq!(unchecked, Some((2, cause)));
     }
 }

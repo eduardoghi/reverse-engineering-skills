@@ -1151,3 +1151,36 @@ fn calls_reads_only_claims() {
         }
     }
 }
+
+/// A reference through an operand inside a function that only its caller tells
+/// about gets its owner from the second examination too.
+#[test]
+fn a_reference_in_a_function_found_by_its_caller_names_it() {
+    const NEXT: u32 = 0x11a0;
+    let mut pe = Pe::new();
+    pe.code(START, &[0x55, 0x8b, 0xec, 0x5d, 0xc3]);
+    pe.code(CALLEE, &[0x55, 0x8b, 0xec, 0x5d, 0xc3]);
+    // Constants that end as no function does, then `push offset CALLEE`.
+    pe.code(NEXT - 4, b"\x03ABC");
+    pe.code(NEXT, &[0x55, 0x8b, 0xec, 0x68]);
+    pe.code(NEXT + 4, &(va(CALLEE).0 as u32).to_le_bytes());
+    pe.code(NEXT + 8, &[0x58, 0x5d, 0xc3]);
+    pe.code(
+        0x1200,
+        &rel32(&[0xe8], va(0x1200).0 as u32, va(NEXT).0 as u32),
+    );
+    pe.code(0x1205, &[0xc3]);
+    let args = [hex(va(CALLEE))];
+    let (out, report) = run(
+        &pe.build(),
+        &args,
+        CallsOptions::default(),
+        Limits::default(),
+    );
+    report.unwrap();
+    assert!(
+        out.contains(&format!("function 0x{:08x}\n", va(NEXT).0))
+            && out.contains("only a call or a jump says"),
+        "{out}"
+    );
+}

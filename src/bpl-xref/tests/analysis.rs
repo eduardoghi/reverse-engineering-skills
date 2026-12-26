@@ -45,6 +45,15 @@ fn sites() -> Vec<Va> {
     (FIRST..FIRST + 16 * FUNCTIONS).map(va).collect()
 }
 
+/// The sites that a function holds, without the padding after each `ret`, so
+/// that no address is examined a second time.
+fn held_sites() -> Vec<Va> {
+    sites()
+        .into_iter()
+        .filter(|site| (site.0 - va(FIRST).0) % 16 < 14)
+        .collect()
+}
+
 #[test]
 fn nothing_is_built_until_a_query_needs_it() {
     let data = image();
@@ -166,11 +175,11 @@ fn claims_build_the_locator_once_and_share_one_session() {
 }
 
 /// The session answers what the same batches answer by hand, with the
-/// same CFG work.
+/// same CFG work when no address is examined a second time.
 #[test]
 fn claims_equal_the_batches_of_the_locator_by_hand() {
     let data = image();
-    let sites = sites();
+    let sites = held_sites();
     let mut budget = Budget::default();
     let view = PeView::parse(&data, &mut budget).unwrap();
     let mut analysis = Analysis::new(&view, &mut budget);
@@ -253,8 +262,11 @@ fn the_first_refusal_stops_the_batches_whatever_the_order() {
     let position = sites.iter().position(|&at| at == site).unwrap();
     assert!(position > 0, "the first batch must answer something");
     let batch_end = (position / CLAIM_BATCH + 1) * CLAIM_BATCH;
+    let held = held_sites();
     for (at, claim) in ordered.claims.iter().enumerate() {
-        if at < position {
+        // No flow holds the padding after a `ret`, and a quota that keeps it
+        // from a second examination shows.
+        if at < position && held.contains(&sites[at]) {
             assert!(
                 !matches!(claim, OwnerClaim::NotAnalyzed { .. }),
                 "{at} {claim:?}"
@@ -290,7 +302,7 @@ fn the_first_refusal_stops_the_batches_whatever_the_order() {
 #[test]
 fn the_parent_pays_for_the_claims_and_one_answer_buffer() {
     let data = image();
-    let all = sites();
+    let all = held_sites();
     assert!(all.len() > 2 * CLAIM_BATCH);
     for (sites, owners) in [(&all[..10], true), (&all[..], true), (&all[..], false)] {
         let mut budget = Budget::default();
@@ -636,10 +648,11 @@ fn tight(session_work: u64, redecode_work: u64) -> CfgLimits {
     }
 }
 
-/// Claims of `sites()` under `limits`, and the work of the query. With
+/// Claims of `sites` under `limits`, and the work of the query. With
 /// `left`, the parent keeps only that work once the indexes are built,
 /// since the work of building them varies by a few units between runs.
 fn claims_under(
+    sites: &[Va],
     limits: CfgLimits,
     left: Option<u64>,
 ) -> (bpl_xref::analysis::Claims<OwnerClaim>, u64) {
@@ -653,7 +666,7 @@ fn claims_under(
         analysis.budget().work(spare).unwrap();
     }
     let before = analysis.budget().used().work;
-    let claims = analysis.owner_claims(&sites()).unwrap();
+    let claims = analysis.owner_claims(sites).unwrap();
     (claims, analysis.budget().used().work - before)
 }
 
@@ -664,7 +677,7 @@ fn the_session_work_and_the_redecode_quota_stop_the_batches_alone() {
         (tight(150_000, 1 << 40), CfgResource::SessionWork),
         (tight(1 << 40, 4_000), CfgResource::Redecode),
     ] {
-        let (claims, _) = claims_under(limits, None);
+        let (claims, _) = claims_under(&sites(), limits, None);
         let cause = Exhaustion::Cfg(resource);
         let refusal = claims.attribution.first_refusal.expect("a refusal");
         assert_eq!(refusal.cause, cause);
@@ -690,14 +703,17 @@ fn the_session_work_and_the_redecode_quota_stop_the_batches_alone() {
 #[test]
 fn unasked_batches_without_parent_work_are_not_analyzed_by_it() {
     let limits = tight(150_000, 1 << 40);
-    let (wide, used) = claims_under(limits, None);
+    // Without padding, the placement is the last work of the query.
+    let sites = held_sites();
+    let (wide, used) = claims_under(&sites, limits, None);
     let refusal = wide.attribution.first_refusal.expect("a refusal");
     // The work of the query with ample parent work, less the placement of
     // the batches that were not asked, leaves the first of them without it.
-    let position = sites().iter().position(|&at| at == refusal.site).unwrap();
+    let position = sites.iter().position(|&at| at == refusal.site).unwrap();
     let batch_end = (position / CLAIM_BATCH + 1) * CLAIM_BATCH;
-    let unasked = (sites().len() - batch_end) as u64;
-    let (claims, _) = claims_under(limits, Some(used - unasked));
+    assert!(batch_end < sites.len());
+    let unasked = (sites.len() - batch_end) as u64;
+    let (claims, _) = claims_under(&sites, limits, Some(used - unasked));
     assert_eq!(claims.attribution.first_refusal, Some(refusal));
     let parent =
         AddressClaim::<SiteClaim>::not_analyzed(Exhaustion::Cfg(CfgResource::ParentWork)).owner;
