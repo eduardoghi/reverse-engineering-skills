@@ -2727,11 +2727,50 @@ fn the_costs_of_the_lists_of_a_query() {
                 used.work - before.work,
                 used.memory_bytes - before.memory_bytes,
             ];
-            assert_eq!(spent, [758_185, 47_225]);
+            assert_eq!(spent, [758_205, 47_225]);
             Ok(())
         },
     )
     .unwrap();
+}
+
+/// The searches that pass the starts that only a call gives are paid, however few the others are.
+#[test]
+fn the_order_of_the_sites_pays_for_the_starts_that_it_passes() {
+    const CALLED: usize = 600;
+    let mut package = Package::new("Called.bpl");
+    // Text, then push ebp; mov ebp, esp; pop ebp; ret.
+    let starts: Vec<u32> = (0..CALLED)
+        .map(|_| {
+            package.align();
+            package.put(b"\x03ABC\x55\x8b\xec\x5d\xc3") + 4
+        })
+        .collect();
+    let caller = package.put(&[0xc3, 0x90]) + 2;
+    package.put(&[0x55, 0x8b, 0xec]);
+    for start in starts {
+        let next = package.here() + 5;
+        package.put(&[0xe8]);
+        package.put(&start.wrapping_sub(next).to_le_bytes());
+    }
+    package.put(&[0x5d, 0xc3]);
+    package.export("@Unit@Caller$qqrv", caller);
+    let file = package.build();
+    let mut budget = Budget::default();
+    let image = PeView::parse(&file, &mut budget).unwrap();
+    let mut analysis = Analysis::new(&image, &mut budget);
+    let index = analysis.code_index().unwrap();
+    assert!(index.starts().len() - index.bounded_len() >= CALLED);
+    let sites: Vec<Va> = (0..64).map(|at| Va(u64::from(caller) + at)).collect();
+    let mut order = Budget::default();
+    order.sort(sites.len()).unwrap();
+    let before = analysis.budget().used().work;
+    crate::LOOKED.set(0);
+    trace::order_sites(&mut analysis, &sites).unwrap();
+    let paid = analysis.budget().used().work - before - order.used().work;
+    // Those of the sort are in what it pays.
+    let looked = crate::LOOKED.get().saturating_sub(order.used().work);
+    assert!(looked <= paid, "{looked} {paid}");
 }
 
 /// The classes of one address come by the name of their module before their own.

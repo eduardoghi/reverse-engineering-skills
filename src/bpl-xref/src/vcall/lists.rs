@@ -374,8 +374,9 @@ impl<'s, 'a> Lists<'s, 'a> {
         self.name_modules(world, budget)?;
         budget.reserve(write::sorting_memory(KNOWN_ROWS))?;
         self.pay_for_texts(traced, sites, budget)?;
-        // Each site may look for as many lists as it has alternatives, twice.
-        // A list has one entry for each time that its rows are written.
+        // A site looks for each of its lists up to five times once a quota
+        // left others unread, twice to be counted and three times to be
+        // written. A list has one entry for each time that its rows are written.
         let mut wanted: Vec<(Tables, i32)> = Vec::new();
         // Most lists that the text of a site puts together.
         let mut joined = 1;
@@ -389,7 +390,7 @@ impl<'s, 'a> Lists<'s, 'a> {
             joined = joined.max(wanted.len() - first);
         }
         budget.sort(wanted.len())?;
-        let looks = 4 * wanted.len() as u64;
+        let looks = 5 * wanted.len() as u64;
         budget.work(looks * search_work(wanted.len()))?;
         sort_by_key(&mut wanted, budget, |&item| item)?;
         let Some(&(last, _)) = wanted.last() else {

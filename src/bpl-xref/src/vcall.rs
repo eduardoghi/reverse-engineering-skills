@@ -780,10 +780,16 @@ impl<'w, 's, 'a> World<'w, 's, 'a> {
         // Each site as many times as it was asked, by its position in `sites`.
         let mut asked: Vec<usize> = Vec::new();
         let budget = analysis.budget();
+        // One search of each here, one to be counted and one to be written.
+        let search = ascending.len() as u64 * search_work(sites.len());
         let paid = budget
-            .work(ascending.len() as u64 * search_work(sites.len()))
+            .work(3 * search)
             .and_then(|()| budget.allocate(&mut asked, ascending.len()));
         let ready = unless_spent(stop, paid)?.is_some();
+        if !ready {
+            // Saying that the quota ended takes work of its own.
+            Budget::default().work(2 * search)?;
+        }
         let symbols = slot.as_ref().map(|objects| objects.entries().symbols());
         let lists = if ready {
             asked.extend(

@@ -401,11 +401,18 @@ struct Turn {
 /// that look cheaper for each site first, so that a large one with few sites
 /// spends the quotas after the others have their answers.
 fn turns(analysis: &mut Analysis<'_, '_>, sites: &[Va]) -> Result<Vec<Turn>, Error> {
-    // The starts that need no caller, which are those of the first
-    // examination of each address.
-    let starts = analysis.code_index()?.bounded_len();
+    let index = analysis.code_index()?;
+    let starts = index.starts().len();
+    // The ones that only a call or a jump gives are searched to pass them. The
+    // walks to the start before and to the one after take two searches each,
+    // and the rank one.
+    let passed = match starts - index.bounded_len() {
+        0 => 0,
+        callers => 5 * search_work(callers),
+    };
     let budget = analysis.budget();
-    budget.work((sites.len() as u64).saturating_mul(search_work(starts) + 2))?;
+    let each = search_work(starts) + passed + 2;
+    budget.work((sites.len() as u64).saturating_mul(each))?;
     budget.sort(sites.len())?;
     let mut turns: Vec<Turn> = Vec::new();
     budget.allocate(&mut turns, sites.len())?;
@@ -432,6 +439,12 @@ fn turns(analysis: &mut Analysis<'_, '_>, sites: &[Va]) -> Result<Vec<Turn>, Err
     }
     sort_by_key(&mut turns, analysis.budget(), |&turn| turn)?;
     Ok(turns)
+}
+
+/// [`turns`] for a test of what it pays.
+#[cfg(test)]
+pub(super) fn order_sites(analysis: &mut Analysis<'_, '_>, sites: &[Va]) -> Result<(), Error> {
+    turns(analysis, sites).map(drop)
 }
 
 impl<'t, 'w, 's, 'a> Tracer<'t, 'w, 's, 'a> {
