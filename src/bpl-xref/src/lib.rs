@@ -6,6 +6,7 @@
 pub mod abi;
 mod address;
 pub mod analysis;
+pub mod callers;
 mod calls;
 pub mod case;
 pub mod cfg;

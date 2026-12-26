@@ -72,10 +72,18 @@ pub enum Supposition {
     /// got one does not use it after the stack goes above it. The record that `ClassCreate`
     /// links for a constructor is one of the function.
     StackBelowLocals,
+    /// The code enters a function only by a direct branch in the bytes of its
+    /// image or through a relocated address. One that is computed from
+    /// another address, or that code outside the image finds by itself,
+    /// would enter it unseen.
+    KnownAddresses,
+    /// Every start whose code enters a caller past its beginning is in the
+    /// index of the starts and near enough to be examined.
+    IndexedOwners,
 }
 
 impl Supposition {
-    pub const ALL: [Supposition; 8] = [
+    pub const ALL: [Supposition; 10] = [
         Supposition::GivenModules,
         Supposition::Declared,
         Supposition::PublishedField,
@@ -84,6 +92,8 @@ impl Supposition {
         Supposition::PrivateLocals,
         Supposition::UpwardBlocks,
         Supposition::StackBelowLocals,
+        Supposition::KnownAddresses,
+        Supposition::IndexedOwners,
     ];
 
     const fn bit(self) -> u16 {
@@ -100,6 +110,8 @@ impl Supposition {
             Supposition::PrivateLocals => "private-locals",
             Supposition::UpwardBlocks => "upward-blocks",
             Supposition::StackBelowLocals => "stack-below-locals",
+            Supposition::KnownAddresses => "known-addresses",
+            Supposition::IndexedOwners => "indexed-owners",
         }
     }
 }

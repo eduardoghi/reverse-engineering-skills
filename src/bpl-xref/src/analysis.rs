@@ -37,6 +37,7 @@
 
 use std::fmt;
 
+use crate::callers::CallerSession;
 use crate::cfg::{
     CacheStats, CfgBudget, CfgError, CfgLimits, CfgResource, CfgStats, Flow, FlowCache,
     FlowOptions, search_work,
@@ -171,6 +172,7 @@ pub struct Analysis<'a, 'p> {
     catalog: Option<StringCatalog<'a>>,
     tables: Option<LocatorTables>,
     values: ValueSession,
+    pub(crate) callers: CallerSession,
     builds: Builds,
 }
 
@@ -192,6 +194,7 @@ impl<'a, 'p> Analysis<'a, 'p> {
             catalog: None,
             tables: None,
             values: ValueSession::new(),
+            callers: CallerSession::default(),
             builds: Builds::default(),
         }
     }
@@ -404,6 +407,15 @@ impl<'a, 'p> Analysis<'a, 'p> {
             cfg: CfgBudget::new(parent, limits),
         };
         self.builds.sessions += 1;
+    }
+
+    /// Runs `query` with the CFG session, building no index.
+    pub(crate) fn with_session<R>(&mut self, query: impl FnOnce(&mut CfgBudget<'p>) -> R) -> R {
+        self.ensure_session();
+        let Funds::Session { cfg, .. } = &mut self.funds else {
+            unreachable!("the session was just opened")
+        };
+        query(cfg)
     }
 
     /// Runs `query` with the Locator, the flow cache and the CFG session,

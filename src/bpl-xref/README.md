@@ -2165,6 +2165,36 @@ instruction that starts before it is that branch. The bytes alone do not say tha
 instruction starts there, as in `calls`. A branch whose bytes go on into the next section is
 not found.
 
+`Analysis::callers` lists the callers of a function, each one with the start of an exact flow
+that has the branch, and says whether they are all of them (`callers` module). A branch that
+two flows have gives two callers, since an owner claim would name only the strongest one. The
+list is closed only when all of these hold.
+
+- The address is a start of the code index.
+- The image does not export it, by name or by ordinal, and its export table is not damaged.
+- It is not the entry point nor a TLS callback, and the TLS directory can be read.
+- The table of relocations is complete and changes no dword twice or in part, and no relocated
+  dword has the address.
+- No flow of another start holds the first instruction of the function, not even a weak one. A
+  jump to a start of weak evidence, such as a prologue, is followed, so the flow of a jump to
+  the function leaves the list open when its start is one of those examined for the function.
+- Every branch of the index to the function either is an instruction of an exact flow, and in no
+  other flow otherwise, or may be omitted under the rule of the claims. A branch with prefixes
+  is the instruction that starts at the first of them.
+- No start examined for the function or for one of the branches has a flow with an open path.
+- There is at least one caller.
+
+A closed list still supposes what the file does not say, and `CallerSet::every` asks who reads
+it to accept that. `known-addresses` is that the code enters a function only by a direct branch
+or a relocated address, and not by one that it computes. `indexed-owners` is that every start
+whose code enters a caller past its beginning is in the index and among those examined.
+
+The reasons are looked for in that order, from the cheapest, and the first one ends the search,
+with the branches asked by lots of 128. So an open list has some callers, or none that were
+looked for. A quota gives `Refused` and never an open or a shorter closed list, also when it
+only weakened a flow. An answer is kept for the session, unless a quota shared by the session
+refused it.
+
 ### case
 
 `case FILE ADDR...` prints the value to target map of each `jmp dword

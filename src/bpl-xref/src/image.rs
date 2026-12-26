@@ -155,6 +155,7 @@ pub struct PeView<'a> {
     machine: u16,
     relocations_stripped: bool,
     base: Va,
+    entry: Rva,
     image_size: u32,
     declared_image_size: u32,
     headers: u32,
@@ -200,6 +201,7 @@ impl<'a> PeView<'a> {
             fixed_size,
             section_alignment,
             file_alignment,
+            entry,
         ) = match magic {
             pe::IMAGE_NT_OPTIONAL_HDR32_MAGIC => {
                 let h =
@@ -213,6 +215,7 @@ impl<'a> PeView<'a> {
                     size_of::<pe::ImageOptionalHeader32>(),
                     h.section_alignment.get(LE),
                     h.file_alignment.get(LE),
+                    Rva(h.address_of_entry_point.get(LE)),
                 )
             }
             pe::IMAGE_NT_OPTIONAL_HDR64_MAGIC => {
@@ -227,6 +230,7 @@ impl<'a> PeView<'a> {
                     size_of::<pe::ImageOptionalHeader64>(),
                     h.section_alignment.get(LE),
                     h.file_alignment.get(LE),
+                    Rva(h.address_of_entry_point.get(LE)),
                 )
             }
             _ => return Err(Error::Malformed("optional header magic")),
@@ -299,6 +303,7 @@ impl<'a> PeView<'a> {
                 & pe::IMAGE_FILE_RELOCS_STRIPPED.0
                 != 0,
             base,
+            entry,
             image_size,
             declared_image_size,
             headers,
@@ -326,6 +331,13 @@ impl<'a> PeView<'a> {
     /// loader keeps it at its base.
     pub(crate) fn relocations_stripped(&self) -> bool {
         self.relocations_stripped
+    }
+
+    /// Where the loader enters the image, if the headers name an address.
+    pub(crate) fn entry_point(&self) -> Option<Va> {
+        (self.entry.0 != 0)
+            .then(|| self.base.checked_add_rva(self.entry))
+            .flatten()
     }
 
     pub fn image_base(&self) -> Va {

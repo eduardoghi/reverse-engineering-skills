@@ -116,6 +116,10 @@ use crate::cfg::{
 use crate::code_index::{FunctionStart, StartEvidence};
 use crate::locate::{self, Coverage, Exhaustion, Place, Strength, Via};
 
+mod holders;
+pub(crate) use holders::HolderQuery;
+pub use holders::{Holder, Holders, Reading};
+
 /// Whether an unresolved reference leaves a path whose code the flow did
 /// not follow. A tail jump to another function, a far branch, a target
 /// outside file-backed code or outside the image (`Near16`) and an invalid

@@ -385,6 +385,11 @@ impl EntrySite {
         Va(u64::from(self.site))
     }
 
+    /// `jecxz` reads ECX, and the other forms of its group change it.
+    pub(crate) fn is_jecxz(&self) -> bool {
+        self.form == BranchForm::Loop8 { opcode: 3 }
+    }
+
     /// Whether an instruction of `len` bytes is this branch, `before` its
     /// bytes until the opcode. A segment or a repeat prefix changes nothing in
     /// a branch, and an operand size prefix changes its target.
