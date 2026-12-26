@@ -263,7 +263,12 @@ fn origin_base(state: &State, mem: Mem) -> bool {
 
 /// The value that `mem` holds in `state`, loaded by the instruction at
 /// `site`.
-fn load(state: &State, mem: Mem, site: u32, cx: &mut Cx<'_>) -> Result<Value, Exhaustion> {
+pub(crate) fn load(
+    state: &State,
+    mem: Mem,
+    site: u32,
+    cx: &mut Cx<'_>,
+) -> Result<Value, Exhaustion> {
     let sets = cx.arena.sets();
     let (place, hypotheses) = place(state, mem, sets);
     Ok(match place {

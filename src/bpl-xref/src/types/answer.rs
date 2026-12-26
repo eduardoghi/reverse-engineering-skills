@@ -3,18 +3,20 @@
 use std::fmt;
 
 use super::Type;
+use crate::dataflow::Unfollowed;
 use crate::dataflow::{DegradeCause, HypothesisSet};
 use crate::locate::Exhaustion;
 use crate::program::ProgramSet;
-use crate::values::NotAnalyzed;
+use crate::values::{NotAnalyzed, Refusal};
 
 /// A supposition that is wrong too often for a proof to rest on it. It is not
 /// a [`crate::program::Supposition`], so no proof can have it.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum Missing {
-    /// The method receives an object in EAX. Its name does not tell it from a
-    /// class method nor from a static one, and no record of the RTTI says
-    /// which it is.
+    /// The routine is an instance method of a class. Its name does not tell it
+    /// from a class method nor from a static one, or can be that of a record or
+    /// of a unit, and no record of the RTTI says which it is. One without
+    /// `Self` has each parameter one register before.
     InstanceMethod,
     /// The class is not a helper. Its line leaves the images, and no class
     /// below the same import has data ([`super::EntryReader`]).
@@ -159,6 +161,36 @@ pub enum Unknown {
     /// The records and the exported names of the routine are not all of one
     /// method, as when the record of a generic method has its address.
     NotOneMethod,
+    /// The routine names a class that its image neither exports nor imports.
+    ClassNotNamed,
+    /// Nothing says what a register had when a handler started.
+    HandlerEntry,
+    /// The value came from the frame or from the stack.
+    Frame,
+    /// The value was loaded through an address that is not a register and a
+    /// constant.
+    Address,
+    /// The value was calculated.
+    Calculated,
+    /// A call left the value in a register that is not that of the result.
+    Clobbered,
+    /// More definitions reach the point than an answer lists.
+    ManyDefinitions,
+    /// The value is that of a variable, or of another address that the
+    /// program may write.
+    Variable,
+    /// The value is a number.
+    NotAnObject,
+    /// No record of the RTTI gives the class of what was read from an object.
+    NoField,
+    /// The value is what EAX has after a call that is not known to give an
+    /// object.
+    NoResult,
+    /// The flag of a constructor does not say whether it creates the object.
+    ConstructorFlag,
+    /// No value gets there, as when all that could was `nil` and an
+    /// instruction before read through it.
+    NoValue,
 }
 
 /// How far a type may be trusted.
@@ -245,6 +277,18 @@ impl TypeAnswer {
         Self { evidence, ..self }
     }
 
+    pub(super) fn lacking_all(self, missing: MissingSet) -> Self {
+        missing.iter().fold(self, Self::lacking)
+    }
+
+    /// The answer for no value at all, which any other one adds to.
+    pub(super) const fn nothing() -> Self {
+        Self {
+            found: Some(Type::NONE),
+            evidence: TypeEvidence::Proven(Basis::FILES),
+        }
+    }
+
     pub fn unknown(why: Unknown) -> Self {
         Self::without(TypeEvidence::Unknown(why))
     }
@@ -263,6 +307,19 @@ impl TypeAnswer {
 
     pub fn incomplete(cause: Exhaustion) -> Self {
         Self::without(TypeEvidence::Incomplete(cause))
+    }
+
+    /// The answer for a function without a list of its definitions.
+    pub fn refused(why: Refusal) -> Self {
+        match why {
+            Refusal::Degraded(cause) => Self::degraded(cause),
+            Refusal::Incomplete(cause) => Self::incomplete(cause),
+            Refusal::NotAnalyzed(cause) => Self::not_analyzed(cause),
+        }
+    }
+
+    pub(super) fn too_many() -> Self {
+        Self::without(TypeEvidence::TooMany)
     }
 
     fn without(evidence: TypeEvidence) -> Self {
@@ -356,7 +413,7 @@ impl TypeAnswer {
             };
         };
         let Some(found) = one.join(two) else {
-            return Self::without(TypeEvidence::TooMany);
+            return Self::too_many();
         };
         let ((one, two), (first, second)) = (
             (self.missing(), other.missing()),
@@ -379,7 +436,7 @@ impl TypeAnswer {
             })
     }
 
-    fn missing(&self) -> Option<MissingSet> {
+    pub(super) fn missing(&self) -> Option<MissingSet> {
         match self.evidence {
             TypeEvidence::Candidate { missing, .. } => Some(missing),
             _ => None,
@@ -387,7 +444,7 @@ impl TypeAnswer {
     }
 
     /// What the type rests on, nothing without one.
-    fn basis(&self) -> Basis {
+    pub(super) fn basis(&self) -> Basis {
         match self.evidence {
             TypeEvidence::Proven(basis) | TypeEvidence::Candidate { basis, .. } => basis,
             _ => Basis::FILES,
@@ -397,7 +454,7 @@ impl TypeAnswer {
     /// How far from a type the answer is. `TooMany` comes first, since the
     /// join of the same parts in another order may find another reason before
     /// the limit.
-    fn distance(&self) -> (u8, u8) {
+    pub(super) fn distance(&self) -> (u8, u8) {
         match self.evidence {
             TypeEvidence::Proven(_) | TypeEvidence::Candidate { .. } => (0, 0),
             TypeEvidence::TooMany => (1, 0),
@@ -406,6 +463,17 @@ impl TypeAnswer {
             TypeEvidence::Degraded(_) => (4, 0),
             TypeEvidence::NotAnalyzed(_) => (5, 0),
             TypeEvidence::Incomplete(_) => (6, 0),
+        }
+    }
+}
+
+impl From<Unfollowed> for Unknown {
+    fn from(why: Unfollowed) -> Self {
+        match why {
+            Unfollowed::Frame => Unknown::Frame,
+            Unfollowed::Address => Unknown::Address,
+            Unfollowed::Calculated => Unknown::Calculated,
+            Unfollowed::Clobbered => Unknown::Clobbered,
         }
     }
 }

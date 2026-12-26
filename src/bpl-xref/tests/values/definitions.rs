@@ -6,7 +6,7 @@ use bpl_xref::dataflow::{DefSite, DefinitionStats, Definitions};
 use bpl_xref::program::ProgramSet;
 use bpl_xref::values::{DefEvidence, DefinitionAnswer, DefinitionQuery};
 
-fn of(function: u32, point: Point, reg: Gpr) -> DefinitionQuery {
+pub(super) fn of(function: u32, point: Point, reg: Gpr) -> DefinitionQuery {
     DefinitionQuery {
         function: va(function),
         point,

@@ -37,14 +37,16 @@ mod definition;
 mod query;
 #[cfg(test)]
 mod tests;
+mod trace;
 
 pub use answer::{
     Atom, Atoms, Evidence, NotAnalyzed, Symbol, SymbolKind, TopCause, Value, ValueAnswer,
 };
 pub(crate) use answer::{Resolve, present, present_work};
 pub use definition::{DefEvidence, DefinitionAnswer, DefinitionQuery, Load};
-pub(crate) use definition::{answer_definitions, unasked};
+pub(crate) use definition::{TraceBuffers, answer_definitions, trace_function, unasked};
 pub use query::{Location, Point, ValueQuery, Width};
+pub use trace::{AskedValue, Refusal, Trace, TraceReader, Traced};
 
 use crate::PeView;
 use crate::Va;

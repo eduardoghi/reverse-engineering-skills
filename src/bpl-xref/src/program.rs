@@ -23,12 +23,25 @@ pub enum Supposition {
     /// from one, so a class with data is not one and neither is any above it.
     /// The record of a generic method can have the address of another routine,
     /// and it does not when neither a name nor another record of the routine
-    /// shows it.
+    /// shows it. A constructor gives back the object that it received or
+    /// created, and not another one that it put in `Self`.
     Declared,
+    /// A published field has `nil` or an object of the class that the RTTI
+    /// gives. The library writes the ones of a form by name, and does not
+    /// check the class.
+    PublishedField,
+    /// The `NewInstance` that a class overrides gives an object of that very
+    /// class, as those of the RTL do.
+    PlainNewInstance,
 }
 
 impl Supposition {
-    pub const ALL: [Supposition; 2] = [Supposition::GivenModules, Supposition::Declared];
+    pub const ALL: [Supposition; 4] = [
+        Supposition::GivenModules,
+        Supposition::Declared,
+        Supposition::PublishedField,
+        Supposition::PlainNewInstance,
+    ];
 
     const fn bit(self) -> u16 {
         1 << self as u16
@@ -38,6 +51,8 @@ impl Supposition {
         match self {
             Supposition::GivenModules => "given-modules",
             Supposition::Declared => "declared-types",
+            Supposition::PublishedField => "published-field",
+            Supposition::PlainNewInstance => "plain-new-instance",
         }
     }
 }
@@ -122,7 +137,14 @@ mod tests {
         assert_eq!(given.union(ProgramSet::EMPTY), given);
         assert!(ProgramSet::EMPTY.is_empty() && !given.is_empty());
         let both = given.union(ProgramSet::of(Supposition::Declared));
-        assert_eq!(both.iter().collect::<Vec<_>>(), Supposition::ALL);
+        assert_eq!(
+            both.iter().collect::<Vec<_>>(),
+            [Supposition::GivenModules, Supposition::Declared]
+        );
+        let each = Supposition::ALL.map(ProgramSet::of);
+        for (at, one) in each.iter().enumerate() {
+            assert_eq!(one.iter().collect::<Vec<_>>(), [Supposition::ALL[at]]);
+        }
         assert!(given.is_subset(both) && !both.is_subset(given));
         assert_eq!(ProgramSet::EMPTY.iter().count(), 0);
         assert_eq!(format!("{given:?}"), "{GivenModules}");

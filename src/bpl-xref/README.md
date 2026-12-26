@@ -686,7 +686,68 @@ a class without data right below the true one, which only a helper is meant to b
 The constructor of a helper of a record receives no flag in DL, as that of the record, so its first
 parameter is not in ECX. That register is not said when `Self` is of no class or of a type that
 cannot be read, nor when the class is a helper and the record does not have the type. When the class
-can be a helper, the register is a candidate that lacks `not-a-helper`.
+can be a helper, the register is a candidate that lacks `not-a-helper`, and a call of the
+constructor is not taken for one that gives back an object.
+
+### Objects of a function
+
+`ObjectReader` reads the list of a function that `Analysis::traces` gives (see Register definitions)
+and says what each register asked can be. It reads the list and not the code. The type of a
+definition is that of what any execution of it left in the register, for the executions that start
+at the function:
+
+| definition | type |
+|---|---|
+| entry of the function | what `EntryReader` says of EAX, and the declared class or `nil` for a parameter passed by value in EAX, EDX or ECX |
+| zero | `nil` |
+| a constant that is the address of a VMT | a reference to exactly that class |
+| a load from the slot of the import of a class, or from the pointer that a VMT has to itself | the same. Any other cell can be a variable, whatever it has in the file |
+| a load at offset 0 of an object | a reference to its class |
+| a load at the offset of a published field | `nil` or an object of the class of the field, supposing `published-field` |
+| a constructor called with a class reference in EAX and 1 to 0x7F in DL | an object of that class, exact when the reference is |
+| the same with 0 in DL | what EAX had |
+| the cast of `as` | an object of the class in EDX, or `nil` |
+| a load of a whole dword of the frame, through ESP or EBP, that holds what a register had on the entry of the function | what that register had |
+
+Any other definition has no type, and the answer has the reason. Nothing is taken from the result of
+a call only because it defines EAX, and nothing yet from the field that some other code writes or from
+who calls the function.
+
+- The class of a parameter comes from the record of the routine or from its name, by the rules of
+  `EntryReader` for the routines whose names and records do not agree. A name gives a class only when
+  the image of the routine exports or imports that symbol. A class of the same name in another file
+  may be another one, so the answer is then `ClassNotNamed`.
+- The name of a method places its parameters only when the image exports or imports its class, since
+  a record and a unit with a dot in its name can be in the same place of the name. Without the class
+  the answer is a candidate that lacks `instance-method`, since a routine without `Self` has each
+  parameter one register before, and for a constructor there is none. That of a record and that of
+  the helper of one take no flag, so their parameters are in other registers. In the layout of
+  Delphi 2 to 2007, `declared-types` covers a unit `My.U` in the same image as a class `U` of a unit
+  `My`. Both have one symbol, and a routine of the unit is taken for a method of the class.
+- By a name, only one pointer to a class is an object. An open array and a pointer to an object have
+  two.
+- A constant or a fixed address is that of a class only when it follows the image, by a relocation or
+  because the image cannot move. In an image that has relocations, one without them is a number.
+- What the frame holds comes from the states of the dataflow right before the load, so a write that
+  the dataflow cannot place, or a routine that can write in the frame of its caller, leaves the load
+  without a type. So does any value that is not exactly the one of the entry, such as a constant, an
+  address or one with something added. A `pop` is not followed.
+- A constructor calls the `NewInstance` of the class, which can be any routine. The answer supposes
+  `plain-new-instance` unless the slot of an exact class has the one of `TObject` or of
+  `TInterfacedObject`, by name or because it is the one of the class at the top of the line.
+- A load through `nil` fails, so what follows it has only the other alternatives, unless the offset
+  is large enough to reach memory in use.
+- An exact class has no field past the size of its objects, and two published fields with different
+  classes at one offset contradict each other. Both are conflicts, and none is chosen.
+
+The definitions of a loop read each other. They start with no value and each one is read again when
+one that it reads changes, so the types are the smallest that agree with all. Each alternative of a
+type is followed apart, which makes the answer the same in any order. An answer rests on all that
+its links rest on, the hypotheses of the values included, while those of reaching the point are only
+those of the point asked and of the loads of the frame. The reason of an answer without a type is
+that of the definition where it starts and does not depend on what else was asked. What a routine
+receives and gives back is read once, however many calls reach it, since a routine can have
+thousands of records.
 
 ## Borland names and Delphi signatures
 
@@ -2551,6 +2612,16 @@ handler starts with an instruction that writes the same register.
 bits through one register other than ESP and EBP (`mov ecx, [eax]`), what defines that register
 right before the load. A call through a table has the object there. Each answer is the one that a
 second query at the load would have, found in the same pass, without decoding the flow again.
+
+`Analysis::traces` follows the definitions further. For each function it lends to a `TraceReader` a
+list (`values::Trace`) with the registers asked and every definition that their answers can need.
+Each definition has what its instruction did (`dataflow::Origin`), such as a load with the
+definitions of its base, a constant or a call with those of EAX and EDX. The reader says by its
+target which calls matter, so the arguments of the others are not followed and the engine knows no
+name. The list is closed, a definition in it once whatever the paths to it, and one that is not
+followed says why. A function without a proof has its refusal and no list. The buffers are kept from
+one function to the next. Each block is read once more at most, and the work, linear in the blocks
+read and in the list, is charged to the session and not to the ceiling of the pass.
 
 The evidence is the one of a value query. A function whose flow is weak is `Degraded`, one that
 a quota stopped is `Incomplete`, and a point that the dataflow does not reach is `NotAnalyzed`.

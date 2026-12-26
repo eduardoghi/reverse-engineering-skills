@@ -228,6 +228,14 @@ fn is_metaclass(param: &Param, name: &[u8]) -> bool {
         .is_some_and(|text| text.ends_with(b"TMetaClass"))
 }
 
+/// The parameter of `name`, a constructor of a class, that goes in the register after its object
+/// and the flag. Work is one unit per parameter, which the caller pays.
+pub(crate) fn after_flag<'p>(signature: &'p Signature, name: &[u8]) -> Option<&'p Param> {
+    let on_stack = |param: &&Param| matches!(class_of(param, name), Class::Stack(_));
+    let first = signature.params().iter().find(|param| !on_stack(param))?;
+    (class_of(first, name) == Class::Word).then_some(first)
+}
+
 fn class_of(param: &Param, name: &[u8]) -> Class {
     let mods = param.mods();
     // A method pointer passed by value is written `ynp` before its procedural type, and the

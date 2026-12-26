@@ -51,8 +51,8 @@ use crate::locate::{Exhaustion, ExportNeighbors, Locator, LocatorTables, Place, 
 use crate::strings::{StringCatalog, catalog};
 use crate::symbols::{ExportTable, ImportTable};
 use crate::values::{
-    self, Buffers, DefinitionAnswer, DefinitionQuery, Load, VALUE_BATCH, ValueAnswer, ValueQuery,
-    ValueSession, ValueStats,
+    self, Buffers, DefinitionAnswer, DefinitionQuery, Load, TraceReader, Traced, VALUE_BATCH,
+    ValueAnswer, ValueQuery, ValueSession, ValueStats,
 };
 use crate::xref::ReferenceIndex;
 use crate::{Budget, ClassIndex, Error, PeView, Va};
@@ -927,6 +927,70 @@ impl<'a, 'p> Analysis<'a, 'p> {
             answers,
             first_refusal,
         })
+    }
+
+    /// Lends to `reader` the list of each function of `queries`, by address, with what its
+    /// answers need ([`crate::values::trace`]). Each function is read once whatever the order of
+    /// the questions. One that a quota refuses has no list, and the functions after a quota that
+    /// ends everything have the same refusal.
+    pub fn traces(
+        &mut self,
+        queries: &[DefinitionQuery],
+        reader: &mut dyn TraceReader,
+    ) -> Result<(), AnalysisError> {
+        if queries.is_empty() {
+            return Ok(());
+        }
+        self.ensure_code_index()?;
+        let budget = self.funds.budget();
+        let mut sites: Vec<DefinitionQuery> = Vec::new();
+        budget.allocate(&mut sites, queries.len())?;
+        budget.sort(queries.len())?;
+        budget
+            .work((queries.len() as u64).saturating_mul(self.values.search_work(queries.len())))?;
+        sites.extend_from_slice(queries);
+        sites.sort_unstable();
+        sites.dedup();
+
+        self.ensure_session();
+        let Funds::Session { cache, cfg } = &mut self.funds else {
+            unreachable!("the session was just opened")
+        };
+        let tables = FlowTables {
+            image: self.image,
+            exports: self.exports.as_ref().unwrap(),
+            imports: self.imports.as_ref().unwrap(),
+            index: self.code_index.as_ref().unwrap(),
+        };
+        let mut buffers = values::TraceBuffers::new();
+        let mut stop = None;
+        for queries in sites.chunk_by(|one, two| one.function == two.function) {
+            let refusal = match stop {
+                Some(refusal) => Err(refusal),
+                None => values::trace_function(
+                    &mut self.values,
+                    &tables,
+                    cache,
+                    cfg,
+                    queries,
+                    &mut |target, budget| reader.wants(target, budget),
+                    &mut buffers,
+                )
+                .map_err(AnalysisError::Flow)?,
+            };
+            if let Err(values::Refusal::Incomplete(exhaustion)) = refusal
+                && exhaustion.spent()
+            {
+                stop = refusal.err();
+            }
+            let traced = Traced {
+                function: queries[0].function,
+                queries,
+                list: refusal.map(|()| &buffers.trace),
+            };
+            reader.read(traced, cfg.parent_mut())?;
+        }
+        Ok(())
     }
 
     /// Counters of the queries of definitions of the session.

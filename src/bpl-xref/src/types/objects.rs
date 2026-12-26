@@ -1,0 +1,543 @@
+//! Of what class the objects of a function are.
+//!
+//! The type of a definition is that of what any execution of it leaves in its
+//! register, so it is the join over the definitions that its instruction
+//! reads. Those of a loop read each other, and the types are the smallest that
+//! agree with all of them, from no value up. Each alternative of a type is
+//! followed apart from the others and the results are joined, so a larger type
+//! never gives a smaller one and the answer does not depend on the order.
+//!
+//! What an alternative stops at gives a definition a reason to have no type,
+//! and all that is reached through it. The reasons are looked for once the
+//! types are settled, and the one given does not depend on what else was
+//! asked.
+
+use super::fields::{Fields, NIL_REACH};
+use super::{Alt, Basis, EntryReader, Type, TypeAnswer, TypeEvidence, Unknown};
+use crate::abi::Target;
+use crate::classes::ClassWorld;
+use crate::dataflow::{DefSite, EAX, ECX, EDX, Gpr, Part};
+use crate::dataflow::{Origin, Reaching};
+use crate::images::ImageVa;
+use crate::methods::MethodWorld;
+use crate::program::{ProgramSet, Supposing};
+use crate::values::{AskedValue, Trace};
+use crate::{Budget, Result, Rva, Va};
+use iced_x86::Register;
+
+mod answers;
+mod calls;
+mod kept;
+#[cfg(test)]
+mod tests;
+
+use answers::{Answers, Id};
+pub(super) use calls::Role;
+use kept::Routines;
+
+/// Work of joining two answers, with the search of the result among those
+/// that are kept.
+const JOIN_WORK: u64 = 4;
+
+/// Reads the lists of the functions of a set of images. It keeps its buffers
+/// from one to the next, and pays for them only when they grow.
+pub struct ObjectReader<'w, 's, 'a> {
+    entries: EntryReader<'w, 's, 'a>,
+    fields: Fields,
+    routines: Routines,
+    answers: Answers,
+    nodes: Vec<Node>,
+    /// The definitions that read each one, as pairs in order.
+    users: Vec<(u32, u32)>,
+    /// Those to look at again, or where a reason goes on from.
+    pending: Vec<u32>,
+    /// The definitions with a reason of their own.
+    stopped: Vec<(Id, u32)>,
+    asked: Vec<Id>,
+}
+
+/// What is known of a definition of the list being read.
+#[derive(Clone, Copy)]
+struct Node {
+    role: Role,
+    /// Its type so far.
+    found: Id,
+    /// Its place in `stopped`, or that of a definition that it needs.
+    reason: Option<u32>,
+    pending: bool,
+}
+
+/// The answers to the questions of one list, until the next one is read.
+pub struct Objects<'r> {
+    answers: &'r Answers,
+    asked: &'r [Id],
+}
+
+impl Objects<'_> {
+    pub fn len(&self) -> usize {
+        self.asked.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.asked.is_empty()
+    }
+
+    /// The type of the value of `asked`, a place in [`Trace::asked`].
+    pub fn get(&self, asked: usize) -> &TypeAnswer {
+        self.answers.get(self.asked[asked])
+    }
+}
+
+/// What one instruction makes of what it reads.
+struct Step {
+    /// The part with a type.
+    found: TypeAnswer,
+    /// Why the rest has none.
+    stop: Option<TypeAnswer>,
+}
+
+/// No value so far.
+const NOTHING: TypeAnswer = TypeAnswer::nothing();
+
+impl Step {
+    fn new() -> Self {
+        Self {
+            found: NOTHING,
+            stop: None,
+        }
+    }
+
+    /// One more thing that the value can be.
+    fn add(&mut self, answer: TypeAnswer) {
+        match answer.evidence() {
+            TypeEvidence::Proven(_) | TypeEvidence::Candidate { .. } | TypeEvidence::TooMany => {
+                self.found = self.found.join(answer);
+            }
+            _ => {
+                self.stop = Some(match self.stop {
+                    Some(stop) if stop.distance() >= answer.distance() => stop,
+                    _ => answer,
+                });
+            }
+        }
+    }
+
+    fn stop(&mut self, why: Unknown) {
+        self.add(TypeAnswer::unknown(why));
+    }
+
+    fn proven(&mut self, found: Type, program: ProgramSet) {
+        self.add(TypeAnswer::proven(found, Basis::on(program)));
+    }
+}
+
+impl<'w, 's, 'a> ObjectReader<'w, 's, 'a> {
+    pub fn new(
+        classes: &'w ClassWorld<'s, 'a>,
+        methods: &'w MethodWorld<'a>,
+        budget: &mut Budget,
+    ) -> Result<Self> {
+        Ok(Self {
+            entries: EntryReader::new(classes, methods, budget)?,
+            fields: Fields::new(classes, budget)?,
+            routines: Routines::default(),
+            answers: Answers::default(),
+            nodes: Vec::new(),
+            users: Vec::new(),
+            pending: Vec::new(),
+            stopped: Vec::new(),
+            asked: Vec::new(),
+        })
+    }
+
+    pub fn entries(&self) -> &EntryReader<'w, 's, 'a> {
+        &self.entries
+    }
+
+    /// Whether the arguments of a call to `target`, in the image at `image`,
+    /// say what it gives back, so that a list needs them.
+    pub fn wants(&mut self, image: usize, target: Target, budget: &mut Budget) -> Result<bool> {
+        Ok(self.role(image, target, budget)? != Role::Other)
+    }
+
+    /// Answers the questions of `trace`, of a function of the image at
+    /// `image`. A budget that ends leaves no answer.
+    pub fn read(
+        &mut self,
+        image: usize,
+        trace: &Trace,
+        budget: &mut Budget,
+    ) -> Result<Objects<'_>> {
+        self.start(image, trace, budget)?;
+        self.settle(image, trace, budget)?;
+        self.explain(image, trace, budget)?;
+        self.asked.clear();
+        budget.allocate(&mut self.asked, trace.asked().len())?;
+        for asked in trace.asked() {
+            let answer = match asked {
+                Ok(asked) => self.answer(trace, asked, budget)?,
+                Err(why) => TypeAnswer::not_analyzed(*why),
+            };
+            let id = self.answers.keep(answer, budget)?;
+            self.asked.push(id);
+        }
+        Ok(Objects {
+            answers: &self.answers,
+            asked: &self.asked,
+        })
+    }
+
+    /// Puts no value in every definition and finds which one reads which.
+    fn start(&mut self, image: usize, trace: &Trace, budget: &mut Budget) -> Result<()> {
+        let origins = trace.origins();
+        self.answers.clear(budget)?;
+        let nothing = self.answers.keep(NOTHING, budget)?;
+        self.nodes.clear();
+        self.users.clear();
+        self.stopped.clear();
+        self.pending.clear();
+        budget.work(origins.len() as u64)?;
+        budget.allocate(&mut self.nodes, origins.len())?;
+        budget.allocate(&mut self.pending, origins.len())?;
+        for (at, (_, origin)) in origins.iter().enumerate() {
+            let role = match *origin {
+                Origin::Call { target, .. } => self.role(image, target, budget)?,
+                _ => Role::Other,
+            };
+            self.nodes.push(Node {
+                role,
+                found: nothing,
+                reason: None,
+                pending: true,
+            });
+            if let Some(read) = needed(origin, role) {
+                for &site in read.sites() {
+                    let from = trace.position(site, budget)?;
+                    budget.push(&mut self.users, (from as u32, at as u32))?;
+                }
+            }
+        }
+        budget.sort(self.users.len())?;
+        self.users.sort_unstable();
+        // The last one is looked at first.
+        self.pending.extend((0..origins.len() as u32).rev());
+        Ok(())
+    }
+
+    fn settle(&mut self, image: usize, trace: &Trace, budget: &mut Budget) -> Result<()> {
+        while let Some(at) = self.pending.pop() {
+            self.nodes[at as usize].pending = false;
+            let step = self.step(image, trace, at as usize, budget)?;
+            budget.work(JOIN_WORK)?;
+            let before = *self.answers.get(self.nodes[at as usize].found);
+            let found = self.answers.keep(before.join(step.found), budget)?;
+            if found == self.nodes[at as usize].found {
+                continue;
+            }
+            self.nodes[at as usize].found = found;
+            self.visit_users(at, budget, |reader, user| {
+                let node = &mut reader.nodes[user as usize];
+                if !std::mem::replace(&mut node.pending, true) {
+                    reader.pending.push(user);
+                }
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Gives a reason to each definition that needs one that has no type.
+    fn explain(&mut self, image: usize, trace: &Trace, budget: &mut Budget) -> Result<()> {
+        for at in 0..self.nodes.len() {
+            let step = self.step(image, trace, at, budget)?;
+            let found = *self.answers.get(self.nodes[at].found);
+            let stop = step.stop.or(found.hint().is_none().then_some(found));
+            if let Some(stop) = stop {
+                let id = self.answers.keep(stop, budget)?;
+                budget.push(&mut self.stopped, (id, at as u32))?;
+            }
+        }
+        budget.sort(self.stopped.len())?;
+        let answers = &self.answers;
+        self.stopped.sort_unstable_by_key(|&(id, at)| {
+            crate::look();
+            (std::cmp::Reverse(answers.get(id).distance()), at)
+        });
+        // The first reason to get to a definition is the one that it has.
+        for reason in 0..self.stopped.len() {
+            budget.work(1)?;
+            let mut next = Some(self.stopped[reason].1);
+            while let Some(at) = next {
+                let node = &mut self.nodes[at as usize];
+                if node.reason.is_none() {
+                    node.reason = Some(reason as u32);
+                    self.visit_users(at, budget, |reader, user| {
+                        let node = &mut reader.nodes[user as usize];
+                        if node.reason.is_none() && !std::mem::replace(&mut node.pending, true) {
+                            reader.pending.push(user);
+                        }
+                    })?;
+                }
+                next = self.pending.pop();
+            }
+        }
+        Ok(())
+    }
+
+    fn visit_users(
+        &mut self,
+        at: u32,
+        budget: &mut Budget,
+        mut visit: impl FnMut(&mut Self, u32),
+    ) -> Result<()> {
+        budget.work(crate::cfg::search_work(self.users.len()) + 1)?;
+        let first = self.users.partition_point(|&(from, _)| {
+            crate::look();
+            from < at
+        });
+        for index in first..self.users.len() {
+            budget.work(1)?;
+            crate::look();
+            let (from, user) = self.users[index];
+            if from != at {
+                break;
+            }
+            visit(self, user);
+        }
+        Ok(())
+    }
+
+    /// The types so far of the definitions of `read`.
+    fn found(&self, trace: &Trace, read: &Reaching, budget: &mut Budget) -> Result<TypeAnswer> {
+        let mut found = NOTHING;
+        for &site in read.sites() {
+            budget.work(JOIN_WORK)?;
+            let node = &self.nodes[trace.position(site, budget)?];
+            found = found.join(*self.answers.get(node.found));
+        }
+        Ok(found.under(Basis {
+            values: read.values,
+            ..Basis::FILES
+        }))
+    }
+
+    fn answer(&self, trace: &Trace, asked: &AskedValue, budget: &mut Budget) -> Result<TypeAnswer> {
+        let read = &asked.read;
+        if read.sites().is_empty() {
+            return Ok(TypeAnswer::unknown(Unknown::ManyDefinitions));
+        }
+        let mut reason = None;
+        for &site in read.sites() {
+            let own = self.nodes[trace.position(site, budget)?].reason;
+            reason = match (reason, own) {
+                (Some(one), Some(two)) => Some(u32::min(one, two)),
+                (one, two) => one.or(two),
+            };
+        }
+        if let Some(reason) = reason {
+            return Ok(*self.answers.get(self.stopped[reason as usize].0));
+        }
+        let found = self.found(trace, read, budget)?;
+        if found.hint().is_some_and(|(found, _)| *found == Type::NONE) {
+            return Ok(TypeAnswer::unknown(Unknown::NoValue));
+        }
+        Ok(found.under(Basis {
+            reach: asked.reach,
+            ..Basis::FILES
+        }))
+    }
+
+    /// What the definition at `at` leaves in its register, by the types so far
+    /// of what it reads.
+    fn step(
+        &mut self,
+        image: usize,
+        trace: &Trace,
+        at: usize,
+        budget: &mut Budget,
+    ) -> Result<Step> {
+        budget.work(1)?;
+        let (site, origin) = trace.origins()[at];
+        let mut step = Step::new();
+        match origin {
+            Origin::Entry => {
+                let code = ImageVa {
+                    image,
+                    va: trace.function(),
+                };
+                step.add(match site {
+                    DefSite::Entry(reg) => self.entry(code, reg, budget)?,
+                    _ => TypeAnswer::unknown(Unknown::HandlerEntry),
+                });
+            }
+            Origin::Constant {
+                value: 0,
+                part: Part::Full,
+                ..
+            } => step.proven(Type::NIL, ProgramSet::EMPTY),
+            Origin::Constant {
+                value,
+                part: Part::Full,
+                address: true,
+            } => {
+                let va = Va(u64::from(value));
+                let vmt = ImageVa { image, va };
+                match self.classes().find(vmt, budget)? {
+                    Some(class) => step.proven(
+                        Type::of(Alt::Meta {
+                            class: super::Class::Known(class),
+                            exact: true,
+                        }),
+                        ProgramSet::EMPTY,
+                    ),
+                    None => step.stop(Unknown::NotAnObject),
+                }
+            }
+            Origin::Constant { .. } => step.stop(Unknown::NotAnObject),
+            Origin::Cell { at, address } => {
+                let cell = ImageVa { image, va: at };
+                let class = if address {
+                    self.entries.class_in(cell, budget)?
+                } else {
+                    Err(Unknown::Address)
+                };
+                match class {
+                    Ok((class, program)) => {
+                        step.proven(Type::of(Alt::Meta { class, exact: true }), program);
+                    }
+                    Err(why) => step.stop(why),
+                }
+            }
+            Origin::Load { ref base, disp } => {
+                if base.sites().is_empty() {
+                    step.stop(Unknown::ManyDefinitions);
+                }
+                let object = self.found(trace, base, budget)?;
+                self.load(&object, disp, &mut step, budget)?;
+            }
+            Origin::Held { ref entry, reach } => {
+                let held = self.found(trace, entry, budget)?;
+                step.add(held.under(Basis {
+                    reach,
+                    ..Basis::FILES
+                }));
+            }
+            Origin::Call { ref arguments, .. } => match arguments {
+                Some(arguments) => {
+                    let role = self.nodes[at].role;
+                    self.call(trace, role, arguments, &mut step, budget)?;
+                }
+                None => step.stop(Unknown::NoResult),
+            },
+            Origin::Unfollowed(why) => step.stop(why.into()),
+        }
+        Ok(step)
+    }
+
+    fn classes(&self) -> &'w ClassWorld<'s, 'a> {
+        self.entries.classes()
+    }
+
+    /// What `reg` has as the routine at `code` starts.
+    fn entry(&mut self, code: ImageVa, reg: Gpr, budget: &mut Budget) -> Result<TypeAnswer> {
+        if let Some(answer) = self.routines.entry((code, reg), budget)? {
+            return Ok(answer);
+        }
+        let answer = self.read_entry(code, reg, budget)?;
+        self.routines.keep_entry((code, reg), answer, budget)?;
+        Ok(answer)
+    }
+
+    fn read_entry(&mut self, code: ImageVa, reg: Gpr, budget: &mut Budget) -> Result<TypeAnswer> {
+        let register = match reg {
+            EAX => {
+                let own = self.entries.at(code, None, budget)?.eax;
+                if own.evidence() != TypeEvidence::Unknown(Unknown::NoSelf) {
+                    return Ok(own);
+                }
+                Register::EAX
+            }
+            EDX => Register::EDX,
+            ECX => Register::ECX,
+            _ => return Ok(TypeAnswer::unknown(Unknown::NotInRegister)),
+        };
+        self.entries.parameter(code, register, budget)
+    }
+
+    /// The dword at `disp` of each thing that `object` can be.
+    fn load(
+        &mut self,
+        object: &TypeAnswer,
+        disp: i32,
+        step: &mut Step,
+        budget: &mut Budget,
+    ) -> Result<()> {
+        let mut read = Step::new();
+        let Some((found, _)) = object.hint() else {
+            step.add(*object);
+            return Ok(());
+        };
+        // The load fails on `nil`, so nothing goes on with it.
+        if found.nil() && !(0..NIL_REACH).contains(&disp) {
+            read.stop(Unknown::NoField);
+        }
+        for alt in found.alts() {
+            match (*alt, u32::try_from(disp)) {
+                (Alt::Instance { class, exact }, Ok(0)) => {
+                    read.proven(Type::of(Alt::Meta { class, exact }), ProgramSet::EMPTY);
+                }
+                (Alt::Instance { class, exact }, Ok(disp)) => {
+                    let entries = &mut self.entries;
+                    read.add(self.fields.at(entries, (class, exact), disp, budget)?);
+                }
+                _ => read.stop(Unknown::NoField),
+            }
+        }
+        step.through(object, read);
+        Ok(())
+    }
+}
+
+impl Step {
+    /// `read`, which was found by what `from` is.
+    fn through(&mut self, from: &TypeAnswer, read: Step) {
+        let mut found = read.found.under(from.basis());
+        if let Some(missing) = from.missing() {
+            found = found.lacking_all(missing);
+        }
+        self.add(found);
+        if let Some(stop) = read.stop {
+            self.add(stop.under(from.basis()));
+        }
+    }
+}
+
+/// The register whose type gives that of `origin`.
+fn needed(origin: &Origin, role: Role) -> Option<&Reaching> {
+    match (origin, role) {
+        (Origin::Load { base, .. } | Origin::Held { entry: base, .. }, _) => Some(base),
+        (
+            Origin::Call {
+                arguments: Some(arguments),
+                ..
+            },
+            Role::Constructor(_),
+        ) => Some(&arguments.eax),
+        (
+            Origin::Call {
+                arguments: Some(arguments),
+                ..
+            },
+            Role::AsClass(_),
+        ) => Some(&arguments.edx),
+        _ => None,
+    }
+}
+
+/// The code or the cell that a call reaches.
+fn place(classes: &ClassWorld<'_, '_>, image: usize, rva: u32) -> Option<ImageVa> {
+    let va = classes.set().images()[image].view().rva_to_va(Rva(rva))?;
+    Some(ImageVa { image, va })
+}
+
+/// A fact about the routine that a call reaches.
+type Known<T> = Supposing<T>;

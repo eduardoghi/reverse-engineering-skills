@@ -16,7 +16,9 @@ use crate::program::{ProgramSet, Supposing};
 
 mod answer;
 mod entry;
+mod fields;
 mod helpers;
+mod objects;
 mod symbols;
 #[cfg(test)]
 mod tests;
@@ -25,6 +27,7 @@ pub use answer::{
     Basis, ConflictSide, Level, Missing, MissingSet, Proof, TypeAnswer, TypeEvidence, Unknown,
 };
 pub use entry::{Entry, EntryReader, FirstParameter};
+pub use objects::{ObjectReader, Objects};
 pub use symbols::{ClassSymbol, SymbolId, Symbols};
 
 /// Most alternatives of a type.

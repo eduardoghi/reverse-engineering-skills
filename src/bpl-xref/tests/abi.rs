@@ -54,7 +54,10 @@ fn rtl_routines_place_parameters_in_eax_edx_ecx_then_the_stack() {
     let s = sig(b"@Sysutils@Format$qqrx17System@AnsiStringpx14System@TVarRecxi");
     assert_eq!(locs(&s), [EAX, EDX, ECX]);
     assert_eq!(s.stack(), StackKnowledge::Range { min: 0, max: 1 });
-    assert_eq!(s.params()[1].mods(), Mods(Mods::POINTER | Mods::CONST));
+    assert_eq!(
+        s.params()[1].mods(),
+        Mods::new(Mods::POINTER | Mods::CONST, 1)
+    );
 }
 
 #[test]

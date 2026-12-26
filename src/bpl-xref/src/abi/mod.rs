@@ -28,6 +28,7 @@ pub use effects::{
     BodyInfo, CallEffect, Conflicts, EffectCache, EffectEvidence, EffectStats, Fields, NameInfo,
     Sourced, TableInfo, Target, VOLATILE, combine, target_of,
 };
+pub(crate) use signature::after_flag;
 pub use signature::{settle_self, signature};
 
 use crate::Error;
@@ -150,7 +151,10 @@ pub enum Marker {
 
 /// Type modifiers of a parameter, letters `p r x u w z y n`.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct Mods(pub u8);
+pub struct Mods {
+    bits: u8,
+    pointers: u8,
+}
 
 impl Mods {
     pub const POINTER: u8 = 1;
@@ -163,8 +167,19 @@ impl Mods {
     pub const CLOSURE: u8 = 64;
     pub const NEAR: u8 = 128;
 
+    /// The modifiers of `bits`, with `pointers` letters `p`.
+    pub fn new(bits: u8, pointers: u8) -> Self {
+        Self { bits, pointers }
+    }
+
     pub fn has(self, bit: u8) -> bool {
-        self.0 & bit != 0
+        self.bits & bit != 0
+    }
+
+    /// Whether the value is one pointer to the type, maybe `const`. An array and a pointer to a
+    /// pointer have two, and a parameter by reference has the address of its value.
+    pub fn is_pointer(self) -> bool {
+        self.pointers == 1 && self.bits & !Self::CONST == Self::POINTER
     }
 }
 

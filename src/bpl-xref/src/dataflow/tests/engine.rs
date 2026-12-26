@@ -715,6 +715,7 @@ fn the_memory_of_the_definitions_is_reserved_first() {
                     &setup.view,
                     flow,
                     &mut points,
+                    None,
                     &mut stats,
                 );
                 let report = test_alloc::stop();
@@ -755,6 +756,7 @@ fn the_ceiling_of_the_definitions_stops_only_the_pass() {
                         &setup.view,
                         flow,
                         &mut every_register(flow),
+                        None,
                         &mut stats,
                     )
                     .unwrap();
