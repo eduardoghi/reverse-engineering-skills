@@ -492,6 +492,35 @@ fn is_first(
     true
 }
 
+/// The answer of each of `sites` alone as it is written, with the quota that left
+/// its callers unread, and what the request spent.
+fn each_of(
+    image: &PeView<'_>,
+    sites: &[u32],
+    limits: crate::Limits,
+    options: &VcallOptions,
+) -> (
+    Vec<(String, Option<Exhaustion>)>,
+    VcallReport,
+    crate::Counters,
+) {
+    let mut budget = Budget::new(limits);
+    let sites: Vec<_> = sites.iter().map(|&site| Va(site.into())).collect();
+    let then = |report: VcallReport, solved: &Solved<'_, '_>, places: &[usize]| {
+        let each = places.iter().map(|&at| {
+            let mut out = Vec::new();
+            write::write(&mut out, solved, &[at], options.json).unwrap();
+            (String::from_utf8(out).unwrap(), solved.place(at).unread)
+        });
+        let each: Vec<_> = each.collect();
+        let written = each.iter().map(|(out, _)| out.len() as u64).sum::<u64>();
+        assert!(written <= solved.paid() || report.incomplete.sites > 0);
+        Ok((each, report))
+    };
+    let (each, report) = solve(&[image], &sites, options, &mut budget, then).unwrap();
+    (each, report, budget.used())
+}
+
 /// The callers are read when every site has its answer. A quota that ends there
 /// leaves those that they did not narrow as they were, but for what says so.
 #[test]
@@ -523,27 +552,12 @@ fn a_quota_in_the_callers_leaves_every_first_answer() {
         ..free.limits()
     };
     let run_of = |sites: &[u32], limits, json, accepted| {
-        let mut budget = Budget::new(limits);
-        let sites: Vec<_> = sites.iter().map(|&site| Va(site.into())).collect();
         let options = VcallOptions {
             json,
             accepted,
             ..VcallOptions::default()
         };
-        // The second answers alone, with what they say of the quota apart.
-        let then = |report: VcallReport, solved: &Solved<'_, '_>, places: &[usize]| {
-            let each = places.iter().map(|&at| {
-                let mut out = Vec::new();
-                write::write(&mut out, solved, &[at], json).unwrap();
-                (String::from_utf8(out).unwrap(), solved.place(at).unread)
-            });
-            let each: Vec<_> = each.collect();
-            let written = each.iter().map(|(out, _)| out.len() as u64).sum::<u64>();
-            assert!(written <= solved.paid() || report.incomplete.sites > 0);
-            Ok((each, report))
-        };
-        let (each, report) = solve(&[&image], &sites, &options, &mut budget, then).unwrap();
-        (each, report, budget.used())
+        each_of(&image, sites, limits, &options)
     };
     let run = |limits, json, accepted| run_of(&sites, limits, json, accepted);
     let alone = refusing(&["known-addresses"]).accepted;
@@ -730,6 +744,104 @@ fn a_flow_that_does_not_fit_leaves_only_its_own_calls() {
         made.assert_any(cut.answers[0].as_ref().unwrap());
         assert_eq!(cut.answers[1], whole.answers[1], "{case}");
     }
+}
+
+/// Functions of which some callers say less than the others, so that an answer by
+/// a part of them has a class that is too narrow, and their calls.
+fn partly_known() -> (Vec<u8>, Vec<u32>) {
+    let mut made = Passing::new();
+    let (leaf, base) = (made.app.leaf, made.app.base);
+    let mut sites = Vec::new();
+    // The widest class comes from the caller of a caller.
+    let (start, site) = made.unnamed(&BODY);
+    sites.push(site);
+    made.passes(leaf, start);
+    let (middle, _) = made.unnamed(&[KEEP, HAND, Call(start), LEAVE]);
+    made.passes(leaf, middle);
+    // More callers than a lot has, the widest one last.
+    let (many, site) = made.unnamed(&BODY);
+    sites.push(site);
+    for _ in 0..11 {
+        made.passes(leaf, many);
+    }
+    made.passes(base, middle);
+    made.passes(base, many);
+    (made.app.package.build(), sites)
+}
+
+/// The live memory may hold some flows and not others, and comes back after each.
+/// An answer that lacks a caller by it is the first one, and says so.
+#[test]
+fn live_memory_never_leaves_a_caller_out_in_silence() {
+    let (file, sites) = partly_known();
+    let mut free = Budget::default();
+    let image = PeView::parse(&file, &mut free).unwrap();
+    let limits = CfgLimits::for_budget(&free, 1 << 20);
+    let run = |session, accepted| {
+        let options = VcallOptions {
+            json: true,
+            accepted,
+            session_limits: Some(session),
+            ..VcallOptions::default()
+        };
+        let (each, report, _) = each_of(&image, &sites, free.limits(), &options);
+        (each, report)
+    };
+    let (first, _) = run(limits, refusing(&["known-addresses"]).accepted);
+    let whole = run(limits, Assumptions::ALL);
+    assert!(whole.0.iter().zip(&first).all(|(a, b)| a != b));
+    type Live = fn(&mut CfgLimits, u64);
+    let quotas: [Live; 3] = [
+        |limits, bytes| limits.temp_live_bytes = bytes,
+        |limits, bytes| limits.cache_live_bytes = bytes,
+        |limits, bytes| limits.total_live_bytes = bytes,
+    ];
+    for (which, set) in quotas.into_iter().enumerate() {
+        let (mut unread, mut done) = (0, 0);
+        for bytes in (0..40_000).step_by(97) {
+            let mut cut = limits;
+            set(&mut cut, bytes);
+            let (each, report) = run(cut, Assumptions::ALL);
+            let mut said = 0;
+            for ((cut, whole), first) in each.iter().zip(&whole.0).zip(&first) {
+                if cut.1.is_none() && cut.0.contains("\"incomplete\"") {
+                    continue;
+                }
+                let is_first = is_first(cut, whole, first, true);
+                said += u64::from(is_first);
+                done += u32::from(!is_first);
+            }
+            assert_eq!(report.unread.sites, said, "{which} {bytes}");
+            unread += said;
+        }
+        assert!(unread > 0 && done > 0, "{which} {unread} {done}");
+    }
+}
+
+/// What a question to the callers costs besides the first answers, to the unit,
+/// so that nothing of it is read or kept without its charge. The steps to find
+/// a kept answer depend on its hash, which has the bits of the suppositions, so
+/// a new one before others moves the work by a few units.
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn the_costs_of_what_the_callers_pass() {
+    let (file, sites) = partly_known();
+    let mut free = Budget::default();
+    let image = PeView::parse(&file, &mut free).unwrap();
+    let used = |accepted| {
+        let options = VcallOptions {
+            accepted,
+            ..VcallOptions::default()
+        };
+        each_of(&image, &sites, free.limits(), &options).2
+    };
+    let first = used(refusing(&["known-addresses"]).accepted);
+    let whole = used(Assumptions::ALL);
+    let spent = [
+        whole.work - first.work,
+        whole.memory_bytes - first.memory_bytes,
+    ];
+    assert_eq!(spent, [43_396, 108_080]);
 }
 
 /// The words that count the branches are paid for by the most that they take.

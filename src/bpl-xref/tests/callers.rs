@@ -495,6 +495,28 @@ fn a_quota_never_gives_a_shorter_list() {
     cut_everywhere(&pe.build(), CallerState::Closed, 1);
 }
 
+/// Without a `call` to the function no later question meets the quota again, so
+/// the one that ended the look at who holds its start is the answer.
+#[test]
+fn a_quota_never_says_that_a_function_has_no_caller() {
+    // push ebp; mov ebp, esp; pop ebp; ret
+    let body = [0x55, 0x8b, 0xec, 0x5d, 0xc3];
+    // G no longer calls F.
+    let mut alone = image();
+    alone.code(G, &[0xc3; 11]);
+    alone.code(F - 1, &[0xc3]).code(F, &body);
+    let mut held = image();
+    held.code(G, &[0xc3; 11]);
+    held.code(F - 4, &[0x90; 4]).code(F, &body);
+    held.export("@Unit@Before$qqrv", F - 4);
+    for (pe, cause) in [
+        (alone, OpenCause::NoCaller),
+        (held, OpenCause::HeldElsewhere),
+    ] {
+        cut_everywhere(&pe.build(), CallerState::Open(cause), 0);
+    }
+}
+
 /// Asks for the callers of F, which are `callers`, under quotas that stop the
 /// search at every point.
 fn cut_everywhere(data: &[u8], state: CallerState, callers: usize) {
