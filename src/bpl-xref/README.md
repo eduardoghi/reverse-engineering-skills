@@ -104,7 +104,7 @@ The owner line says no more than the owner claim:
 | Owner claim | Line |
 | --- | --- |
 | `Exclusive` | `function 0x...`, the line of the Python reference |
-| `Reached` | `reached from 0x..., not proven exclusive` |
+| `Reached` | `reached from 0x..., not proven exclusive`, and `(the table at 0x... may end before it)` when that is the only doubt |
 | `Conflict` | `owners disagree (0x... or 0x...)` |
 | `Probable` | `probably in 0x... (partial flow, not verified)`, or a greedy, open or unreliable flow |
 | `NotRecovered` | `nearest prologue 0x..., not checked to reach it`, the line of the Python reference without Capstone |

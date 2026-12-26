@@ -860,9 +860,11 @@ fn only_the_test_nearest_to_the_jump_is_read() {
     });
     assert_eq!(values(&data, site), Some(8));
     assert!(calls(&data, target).contains(&format!(
-        "    je? 0x{:08x}\n        reached from 0x{:08x}, not proven exclusive\n",
+        "    je? 0x{:08x}\n        reached from 0x{:08x}, not proven exclusive \
+         (the table at 0x{:08x} may end before it)\n",
         va(branch).0,
-        va(START).0
+        va(START).0,
+        va(TABLE).0
     )));
 }
 
