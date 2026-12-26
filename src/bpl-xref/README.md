@@ -2302,7 +2302,8 @@ it`). The note on the lines marked `?` in `calls`, and the one on stderr in
 `str`, ends with `and for some of them the work budget kept that from being
 checked`, or the budget that ended, when a quota left one of those sites
 unchecked. `str` pays its lines and a bound on every owner line before it asks any
-claim, and `vcall` makes no second examination.
+claim. `vcall` has every answer of the first examination before it makes a second
+one ([vcall](#vcall)).
 
 `str` is the first command on the session (see "Reference index, str and
 flags"). The commands that need flows start on it, as `calls` and `case` do.
@@ -2348,6 +2349,8 @@ list is closed only when all of these hold.
   is the instruction that starts at the first of them.
 - No start examined for the function or for one of the branches has a flow with an open path.
 - There is at least one caller.
+- More than a call or a jump says that the function starts there (`called-only`). Without the end
+  of another function, a name or a table, what comes before may run into it.
 - Nothing enters a caller past its start and goes on to the branch, because a register would then
   have another value there than the one read from the start. An export or a published method there, the
   entry point or a TLS callback, a relocated dword with such an address or a `call` to it leaves
@@ -2367,7 +2370,8 @@ the headers, a far branch, `xbegin` and an address that the code computes or tha
 shows, as one that `push` and `ret` go to, are not looked for. `indexed-owners` is that no code
 outside of the examined flows, which code that the index does not have never is, runs into the
 function or into one of its callers, whether it falls into them, jumps past their start or begins
-to decode inside an instruction.
+to decode inside an instruction. The flow of a start that only a call or a jump gives is not
+examined, so for an address that another flow holds it is one of those too.
 
 The reasons are looked for in that order, from the cheapest, and the first one ends the search,
 with the branches asked by lots of 128. So an open list has some callers, or none that were
@@ -2656,11 +2660,24 @@ interface of the files, so such a call has candidates and no target.
   before it, the answers that they could still narrow stay as they are, each one says that not all of
   it was read, and the exit status is 2. `--without known-addresses` and `--without indexed-owners`
   leave the callers out, and `--without private-locals` leaves the lost places out.
+- An object that the caller keeps in a field of a record of its own stack, or in a variable there,
+  and whose address it passes is not followed. The call then has every class with the slot, and
+  `missing` says that the type of the object is not known.
 - `quota` in the JSON names the quota that stopped part of the work of an answer. With the level
   `incomplete` there is no list. With any other, the answer holds as it is, and more work could
   only narrow it.
-- `vcall` asks only for the first examination of each site (see Location queries), so a site
-  that only a second examination would give an owner answers as without one.
+- After all of that, the second examination (see Location queries) looks for the function of each
+  site that has none, and what it finds goes through all of the above. It supposes `called-start`,
+  that what reads as a call or a jump is one and that the address that it goes to starts a function
+  though nothing else says so, and it takes nothing from the other answers. A site gets no function
+  when such a start and any other one hold it, or when the flow of one of them puts it inside another
+  instruction. A quota that keeps it from a site
+  without a function, when such a start was left out before it, leaves that site `incomplete` and
+  the exit status is 2, since code that covers it may exist. With `--without called-start` there is
+  no second examination, and a site without a function says when such a start was left out.
+- The list of the callers of a function that only a call or a jump gives never closes, so what they
+  pass gives at most a `candidate` that lacks `every-caller`. A branch that only such a start would
+  hold still leaves the list of callers open, of any function.
 - The first quota that stands for the rest of the session ends the questions. The sites left
   are `incomplete`, never with a shorter list, which the exit status shows. One quota serves all
   the sites of a run, so ask for those left again in more runs with fewer sites in each. In a

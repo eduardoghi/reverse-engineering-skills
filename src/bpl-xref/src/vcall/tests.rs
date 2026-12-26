@@ -11,6 +11,7 @@ use crate::symbols::Relocations;
 use crate::values::DefEvidence;
 use crate::values::local::LocalQuery;
 
+mod called;
 mod places;
 mod received;
 mod typed;
@@ -533,33 +534,6 @@ fn a_site_without_a_call_has_an_error_and_the_others_their_answers() {
     }
 }
 
-/// The function follows constants that end as none does, so only a call to its
-/// prologue says that it starts there, and `vcall` asks only for the first
-/// examination of a site.
-#[test]
-fn a_function_found_only_by_its_caller_covers_no_site() {
-    let mut app = App::new();
-    let leaf = app.leaf.vmt;
-    let package = &mut app.package;
-    package.align();
-    package.put(b"\x0bABCDEFGHIJK");
-    // push ebp; mov ebp, esp; mov edx, TLeaf; call [edx+4]; pop ebp; ret
-    let start = package.put(&[0x55, 0x8b, 0xec, 0xba]);
-    package.pointer(leaf);
-    let site = package.put(&[0xff, 0x52, 4]);
-    package.put(&[0x5d, 0xc3]);
-    app.function(&[Call(start), RET]);
-    let file = app.package.build();
-
-    let answer = ask(&[&file], &[site], &VcallOptions::default())
-        .answers
-        .remove(0);
-    assert!(
-        matches!(&answer, Err(text) if text.starts_with("no recovered code covers")),
-        "{answer:?}"
-    );
-}
-
 /// A jump planted elsewhere names constants that read as a prologue and the
 /// opcode of `mov eax, imm32`, whose flow holds the call inside that
 /// instruction. The site answers as without the jump.
@@ -586,7 +560,7 @@ fn a_false_start_that_engulfs_a_call_denies_no_instruction() {
     };
     let plain = answer(false);
     assert!(
-        matches!(&plain, Err(text) if text.starts_with("no recovered code covers")),
+        matches!(&plain, Err(text) if text.starts_with("no owner was found")),
         "{plain:?}"
     );
     assert_eq!(answer(true), plain);
@@ -1118,8 +1092,8 @@ fn the_work_of_the_budget_may_end_in_any_part() {
             memory_bytes,
             ..free.limits()
         });
-        // The callers, read after the last answer, have a test of their own.
-        let options = refusing(&["known-addresses"]);
+        // What is read after the last answer has tests of its own.
+        let options = refusing(&["known-addresses", "called-start"]);
         let answers = solve(
             &views,
             &sites,

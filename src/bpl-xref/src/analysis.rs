@@ -666,6 +666,14 @@ impl<'a, 'p> Analysis<'a, 'p> {
         )
     }
 
+    /// Whether the first examination of `va`, which no start holds, left out
+    /// one that only a call or a jump gives.
+    pub(crate) fn leaves_a_called_start(&mut self, va: Va) -> Result<bool, Error> {
+        self.prepare_locator()?;
+        self.funds.budget().work(LEFT_OUT_WORK)?;
+        Ok(self.locator()?.leaves_a_called_start(va))
+    }
+
     /// Where `va` lies in the image, without building any flow.
     pub fn place(&mut self, va: Va) -> Result<Place, Error> {
         self.prepare_locator()?;

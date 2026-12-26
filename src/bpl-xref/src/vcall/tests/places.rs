@@ -439,8 +439,8 @@ fn the_costs_of_the_places_in_the_answers() {
     made.passes(made.app.leaf, start);
     let file = made.app.package.build();
     let received = [&[][..], &["known-addresses"]].map(|names| costs(&file, site, names));
-    assert_eq!([place, both], [[8626, 27545], [9778, 31214]]);
-    assert_eq!(received, [[12002, 65870], [2556, 16229]]);
+    assert_eq!([place, both], [[8626, 27561], [9778, 31230]]);
+    assert_eq!(received, [[12006, 65886], [2556, 16245]]);
 }
 
 /// A list ends at a place that the dataflow lost, and does not go on to who gave the EBP of the

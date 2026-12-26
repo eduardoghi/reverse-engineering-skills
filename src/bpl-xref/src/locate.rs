@@ -1230,16 +1230,30 @@ impl<'a> Locator<'a> {
     /// Whether a second examination of `va` has starts to look at, when no
     /// candidate of the first one holds it.
     pub(crate) fn has_left_out(&self, va: Va) -> bool {
+        self.second_candidates(va).1 > 0
+    }
+
+    /// Whether only a call or a jump gives one of those starts.
+    pub(crate) fn leaves_a_called_start(&self, va: Va) -> bool {
+        let (positions, count) = self.second_candidates(va);
+        positions[..usize::from(count)]
+            .iter()
+            .any(|&position| self.index.starts()[position as usize].needs_its_caller())
+    }
+
+    /// The starts that only a second examination of `va` looks at.
+    fn second_candidates(&self, va: Va) -> ([u32; MAX_CANDIDATES], u8) {
         let place = self.place(va);
         let Place::Code { section, .. } = place else {
-            return false;
+            return ([0; MAX_CANDIDATES], 0);
         };
         if !place.is_backed_code() {
-            return false;
+            return ([0; MAX_CANDIDATES], 0);
         }
         let (positions, count, _) = self.candidates(va, section);
         let first = &positions[..usize::from(count)];
-        self.left_out(va, section, first).1 > 0
+        let (others, found, _) = self.left_out(va, section, first);
+        (others, found)
     }
 
     /// Whether the start at `position` lies in the section of `va` and within

@@ -293,19 +293,7 @@ pub(super) fn read<'s, 'a>(
     accepted: Assumptions,
     budget: &mut Budget,
 ) -> Result<Lists<'s, 'a>, Error> {
-    let mut lists = Lists {
-        world,
-        imports,
-        lists: Vec::new(),
-        rows: Vec::new(),
-        stop: None,
-        unwritten: 0,
-        modules: Vec::new(),
-        ranks: Vec::new(),
-        missing: Vec::new(),
-        #[cfg(test)]
-        paid: 0,
-    };
+    let mut lists = Lists::unread(world, imports, None);
     if let Err(error) = lists.fill(world, traced, sites, accepted, budget) {
         lists.stop = Some(quota(error)?);
     }
@@ -313,6 +301,27 @@ pub(super) fn read<'s, 'a>(
 }
 
 impl<'s, 'a> Lists<'s, 'a> {
+    /// Those of a run whose quota `stop` ended before any was read or paid for.
+    pub(super) fn unread(
+        world: &'s ClassWorld<'s, 'a>,
+        imports: Option<&'s Symbols<'a>>,
+        stop: Option<Exhaustion>,
+    ) -> Self {
+        Self {
+            world,
+            imports,
+            lists: Vec::new(),
+            rows: Vec::new(),
+            stop,
+            unwritten: 0,
+            modules: Vec::new(),
+            ranks: Vec::new(),
+            missing: Vec::new(),
+            #[cfg(test)]
+            paid: 0,
+        }
+    }
+
     /// Pays for writing `bytes` as many times as `copies`.
     fn pay(&mut self, bytes: u64, copies: usize, budget: &mut Budget) -> Result<(), Error> {
         let bytes = bytes.saturating_mul(copies as u64);

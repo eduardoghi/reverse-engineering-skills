@@ -25,6 +25,7 @@ use crate::classes::{ClassId, ClassWorld};
 use crate::dataflow::{DEFINITIONS, DefSite, Definitions, EAX, Gpr, HypothesisSet, Reaching};
 use crate::images::ImageVa;
 use crate::locate::{Coverage, Exhaustion};
+use crate::program::{ProgramSet, Supposition};
 use crate::sorting::sort_by_key;
 use crate::strings::safe_budgeted;
 use crate::symbols::ImportTarget;
@@ -39,6 +40,7 @@ use crate::x86::{
 };
 use crate::{Budget, CodeClass, Error, PeView, Va};
 
+pub(super) mod gained;
 pub(super) mod second;
 
 /// What the register of a call holds.
@@ -179,6 +181,12 @@ impl Trace {
         self.steps[span(steps)].iter().map(|&step| self.text(step))
     }
 
+    /// Whether no code of the first examination covers the site at `at`.
+    pub fn is_unowned(&self, at: usize) -> bool {
+        let traced = &self.sites[at].1;
+        traced.facts.is_none() && self.text(traced.text).starts_with(UNOWNED)
+    }
+
     pub fn text(&self, piece: (u32, u32)) -> &str {
         &self.text[span(piece)]
     }
@@ -245,6 +253,20 @@ fn field(operand: OperandKind) -> Option<(Gpr, i32)> {
 /// The answer of an address that no code can have.
 const NOT_CODE: &str = "not in the code of the file";
 
+/// How the answer starts of an address that the first examination gives no
+/// owner.
+const UNOWNED: &str = "no owner was found for this address";
+
+/// What the answer adds when [`CALLED`] is refused and there is such a start
+/// before the address.
+const LEFT_OUT: &str = ", and a start that only a call or a jump gives was left out (called-start)";
+
+/// What an answer that rests on the second examination of an address supposes.
+const CALLED: Assumptions = Assumptions {
+    values: HypothesisSet::EMPTY,
+    program: ProgramSet::of(Supposition::CalledStart),
+};
+
 /// A call through a register.
 #[derive(Clone, Copy)]
 struct Call {
@@ -273,6 +295,8 @@ struct Asked {
     call: Call,
     function: Va,
     gap: Option<Gap>,
+    /// Whether only the second examination gave it the function.
+    again: bool,
 }
 
 /// The classes whose VMTs a register may hold, each with a definition that loads
@@ -338,7 +362,7 @@ pub(super) fn trace<'w, 's, 'a>(
         let functions = rest.chunk_by(|one, next| one.start == next.start);
         let sites = functions.take(options.lot.max(1)).map(<[Turn]>::len).sum();
         let (lot, others) = rest.split_at(sites);
-        tracer.lot(analysis, lot, &mut stop)?;
+        tracer.lot(analysis, lot, None, &mut stop)?;
         rest = others;
     }
     // Without turns no site has an answer yet.
@@ -430,15 +454,17 @@ impl<'t, 'w, 's, 'a> Tracer<'t, 'w, 's, 'a> {
     }
 
     /// Answers the sites of `lot`, or leaves them incomplete once `stop` has a
-    /// quota that stands for the rest of the session.
+    /// quota that stands for the rest of the session. `claims` has those of the
+    /// second examination of every site, and without it the first one is made.
     fn lot(
         &mut self,
         analysis: &mut Analysis<'a, '_>,
         lot: &[Turn],
+        claims: Option<&[AddressClaim]>,
         stop: &mut Option<Exhaustion>,
     ) -> Result<(), AnalysisError> {
         if stop.is_none() {
-            match self.ask(analysis, lot) {
+            match self.ask(analysis, lot, claims) {
                 Ok(found) => *stop = found,
                 Err(error) => *stop = Some(analysis_quota(error)?),
             }
@@ -523,7 +549,19 @@ impl<'t, 'w, 's, 'a> Tracer<'t, 'w, 's, 'a> {
         &mut self,
         analysis: &mut Analysis<'a, '_>,
         lot: &[Turn],
+        again: Option<&[AddressClaim]>,
     ) -> Result<Option<Exhaustion>, AnalysisError> {
+        if let Some(claims) = again {
+            let mut asked: Vec<Asked> = Vec::new();
+            analysis.budget().allocate(&mut asked, lot.len())?;
+            for turn in lot {
+                let site = self.trace.sites[turn.at].0;
+                if let Some(one) = self.prepare(analysis, turn.at, site, &claims[turn.at], true)? {
+                    asked.push(one);
+                }
+            }
+            return self.answer(analysis, &mut asked);
+        }
         let mut sites: Vec<Va> = Vec::new();
         analysis.budget().allocate(&mut sites, lot.len())?;
         sites.extend(lot.iter().map(|turn| self.trace.sites[turn.at].0));
@@ -538,7 +576,7 @@ impl<'t, 'w, 's, 'a> Tracer<'t, 'w, 's, 'a> {
         let mut asked: Vec<Asked> = Vec::new();
         analysis.budget().allocate(&mut asked, sites.len())?;
         for ((turn, &site), claim) in lot.iter().zip(&sites).zip(&claims.claims) {
-            if let Some(one) = self.prepare(analysis.budget(), turn.at, site, claim)? {
+            if let Some(one) = self.prepare(analysis, turn.at, site, claim, false)? {
                 asked.push(one);
             }
         }
@@ -581,7 +619,10 @@ impl<'t, 'w, 's, 'a> Tracer<'t, 'w, 's, 'a> {
             analysis.budget().work(1)?;
             let base = flows.register(&asked[0], analysis.budget())?;
             let eax = flows.register(&asked[1], analysis.budget())?;
-            let facts = self.form(analysis, one, (base, eax), &flows)?;
+            let mut facts = self.form(analysis, one, (base, eax), &flows)?;
+            if one.again && facts.stopped.is_none() {
+                facts.assumed = facts.assumed.union(CALLED);
+            }
             if let Some(cause) = facts.stopped.filter(|cause| cause.spent()) {
                 stop.get_or_insert(cause);
             }
@@ -594,14 +635,16 @@ impl<'t, 'w, 's, 'a> Tracer<'t, 'w, 's, 'a> {
     }
 
     /// The answer of a site that its claim and its bytes give, or what to ask
-    /// of the flow.
+    /// of the flow. `again` tells that the claim is of the second examination.
     fn prepare(
         &mut self,
-        budget: &mut Budget,
+        analysis: &mut Analysis<'a, '_>,
         at: usize,
         site: Va,
         claim: &AddressClaim,
+        again: bool,
     ) -> Result<Option<Asked>, AnalysisError> {
+        let budget = analysis.budget();
         if let OwnerClaim::NotCode(_) = claim.owner {
             self.error(at, NOT_CODE, budget)?;
             return Ok(None);
@@ -653,6 +696,7 @@ impl<'t, 'w, 's, 'a> Tracer<'t, 'w, 's, 'a> {
                     call,
                     function: start,
                     gap,
+                    again,
                 }));
             }
             OwnerClaim::Conflict { first, second, .. } => {
@@ -673,14 +717,17 @@ impl<'t, 'w, 's, 'a> Tracer<'t, 'w, 's, 'a> {
                 ))
             }
             OwnerClaim::NotRecovered { nearest, .. } => {
-                let text = match nearest {
-                    Some(nearest) => format!(
-                        "no recovered code covers this address (nearest start 0x{:08x})",
-                        nearest.0
-                    ),
-                    None => "no recovered code covers this address".to_owned(),
-                };
-                self.error(at, &text, budget)?;
+                let mut text = UNOWNED.to_owned();
+                if let Some(nearest) = nearest {
+                    text.push_str(&format!(" (nearest start 0x{:08x})", nearest.0));
+                }
+                // Whoever accepts it gets the second examination.
+                if !CALLED.is_subset(self.options.accepted)
+                    && analysis.leaves_a_called_start(site)?
+                {
+                    text.push_str(LEFT_OUT);
+                }
+                self.error(at, &text, analysis.budget())?;
                 return Ok(None);
             }
             OwnerClaim::NotCode(_) | OwnerClaim::NotAnalyzed { .. } => None,
@@ -691,6 +738,8 @@ impl<'t, 'w, 's, 'a> Tracer<'t, 'w, 's, 'a> {
         });
         if let Some(cause) = cause {
             facts = Facts::stopped(call.offset, cause);
+        } else if again {
+            facts.assumed = CALLED;
         }
         let text = self.trace.push_text(&text, budget)?;
         if let Some(step) = step {

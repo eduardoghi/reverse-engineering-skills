@@ -13,9 +13,9 @@ pub(super) struct Passing {
 /// `mov edx, [eax]; call [edx+4]; ret`.
 pub(super) const BODY: [Code<'static>; 3] = [TABLE, BY_EDX, RET];
 /// `mov ebx, eax` after `push ebx`, and `mov eax, ebx`.
-const KEEP: Code<'static> = Bytes(&[0x53, 0x8b, 0xd8]);
-const HAND: Code<'static> = Bytes(&[0x8b, 0xc3]);
-const LEAVE: Code<'static> = Bytes(&[0x5b, 0xc3]);
+pub(super) const KEEP: Code<'static> = Bytes(&[0x53, 0x8b, 0xd8]);
+pub(super) const HAND: Code<'static> = Bytes(&[0x8b, 0xc3]);
+pub(super) const LEAVE: Code<'static> = Bytes(&[0x5b, 0xc3]);
 
 pub(super) const CLOSED: [&str; 2] = ["known-addresses", "indexed-owners"];
 
@@ -646,7 +646,7 @@ pub(super) fn is_first(
 
 /// The answer of each of `sites` alone as it is written, with the quota that left
 /// its callers unread, and what the request spent.
-fn each_of(
+pub(super) fn each_of(
     image: &PeView<'_>,
     sites: &[u32],
     limits: crate::Limits,
@@ -712,11 +712,13 @@ fn a_quota_in_the_callers_leaves_every_first_answer() {
         each_of(&image, sites, limits, &options)
     };
     let run = |limits, json, accepted| run_of(&sites, limits, json, accepted);
-    let alone = refusing(&["known-addresses"]).accepted;
+    // What comes after the callers has a test of its own.
+    let every = refusing(&["called-start"]).accepted;
+    let alone = refusing(&["called-start", "known-addresses"]).accepted;
     for json in [false, true] {
         let (first, report, before) = run(free, json, alone);
         assert_eq!((report.incomplete.sites, report.unread.sites), (0, 0));
-        let (whole, report, after) = run(free, json, Assumptions::ALL);
+        let (whole, report, after) = run(free, json, every);
         assert_eq!((report.incomplete.sites, report.unread.sites), (0, 0));
         assert_eq!(whole[0], first[0]);
         assert!(whole[1..].iter().zip(&first[1..]).all(|(a, b)| a != b));
@@ -737,7 +739,7 @@ fn a_quota_in_the_callers_leaves_every_first_answer() {
             let step = ((after - before) / 200).max(1) as usize;
             let edges = (before..after).take(50).chain(after - 50..after);
             for limit in edges.chain((before..after).step_by(step)) {
-                let (cut, report, _) = run(limits(limit), json, Assumptions::ALL);
+                let (cut, report, _) = run(limits(limit), json, every);
                 assert_eq!(report.incomplete.sites, 0, "{limit}");
                 assert_eq!(cut[1], cut[3]);
                 let mut unread = 0;
@@ -759,7 +761,7 @@ fn a_quota_in_the_callers_leaves_every_first_answer() {
         assert!(none > 0 && some > 0, "{none} {some}");
         // A request of one call.
         let (first, _, before) = run_of(&[site], free, json, alone);
-        let (whole, _, after) = run_of(&[site], free, json, Assumptions::ALL);
+        let (whole, _, after) = run_of(&[site], free, json, every);
         let quotas: [(u64, u64, Limited<'_>); 2] = [
             (before.work, after.work, &by_work),
             (before.memory_bytes, after.memory_bytes, &by_memory),
@@ -767,7 +769,7 @@ fn a_quota_in_the_callers_leaves_every_first_answer() {
         for (before, after, limits) in quotas {
             let step = ((after - before) / 200).max(1) as usize;
             for limit in (before..after).step_by(step) {
-                let (cut, report, _) = run_of(&[site], limits(limit), json, Assumptions::ALL);
+                let (cut, report, _) = run_of(&[site], limits(limit), json, every);
                 assert_eq!(report.incomplete.sites, 0, "{limit}");
                 assert!(is_first(&cut[0], &whole[0], &first[0], json), "{limit}");
             }
@@ -781,7 +783,7 @@ fn a_quota_in_the_callers_leaves_every_first_answer() {
                 } else {
                     before.memory_bytes
                 };
-                let (cut, report, _) = run(limits(before * part / 200), json, Assumptions::ALL);
+                let (cut, report, _) = run(limits(before * part / 200), json, every);
                 let mut unread = 0;
                 for (out, cause) in &cut {
                     let incomplete = out.contains("incomplete");
@@ -993,7 +995,7 @@ fn the_costs_of_what_the_callers_pass() {
         whole.work - first.work,
         whole.memory_bytes - first.memory_bytes,
     ];
-    assert_eq!(spent, [43_493, 109_434]);
+    assert_eq!(spent, [43_511, 109_466]);
 }
 
 /// The words that count the branches are paid for by the most that they take.

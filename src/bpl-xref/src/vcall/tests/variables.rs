@@ -158,6 +158,28 @@ fn the_methods_that_receive_a_variable_give_its_class() {
     }
 }
 
+/// Only a call says that the function of the site starts there, which the class
+/// that the variable gives takes nothing from.
+#[test]
+fn the_class_of_a_variable_in_a_called_start_supposes_the_start() {
+    let mut made = Shapes::new();
+    let shape = made.own[SHAPE];
+    made.hand(shape);
+    made.package.align();
+    made.package.put(b"\x0bABCDEFGHIJK");
+    let enters = Bytes(&[0x55, 0x8b, 0xec]);
+    let slot = Address(EAX_CELL, made.slot);
+    let leaves = Bytes(&[0x5d, 0xc3]);
+    let (start, site) = made.function(&[enters, slot, VALUE, TABLE, BY_EDX, leaves]);
+    let (caller, _) = made.function(&[Call(start), RET]);
+    made.package.export("@App@Run$qqrv", caller);
+    let file = made.package.build();
+    let seen = one(&[&file], site, &VcallOptions::default());
+    assert_eq!(seen.missing, ["variable-type"]);
+    assert_eq!(seen.assumed, ["declared-types", "called-start"]);
+    assert_eq!(seen.rows, made.rows(&[SHAPE, SQUARE]));
+}
+
 /// The way from the start of a function to `call TShape.Show`, by the slot of the
 /// variable and the classes.
 type Way<'t> = &'t dyn Fn(u32, &Shapes) -> Vec<Code<'static>>;
@@ -798,7 +820,8 @@ fn a_quota_in_the_uses_leaves_every_first_answer() {
     let mut free = Budget::default();
     let view = PeView::parse(&file, &mut free).unwrap();
     let free = free.limits();
-    let accepted = refusing(&["known-addresses"]).accepted;
+    // What is read after the uses has tests of its own.
+    let accepted = refusing(&["known-addresses", "called-start"]).accepted;
     for json in [false, true] {
         let run = |limits, accepted| {
             let mut budget = Budget::new(limits);
@@ -826,7 +849,7 @@ fn a_quota_in_the_uses_leaves_every_first_answer() {
             "{}",
             whole[1].0
         );
-        let refused = refusing(&["known-addresses", "declared-types"]).accepted;
+        let refused = refusing(&["known-addresses", "called-start", "declared-types"]).accepted;
         let (first, _, before) = run(free, refused);
         assert_ne!(whole[1], first[1]);
         assert_ne!(whole[0], first[0]);
