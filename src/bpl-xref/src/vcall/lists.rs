@@ -88,10 +88,13 @@ pub(super) struct Lists<'s, 'a> {
     rows: Vec<Row<'s, 'a>>,
     /// The quota that left the rest unread.
     stop: Option<Exhaustion>,
-    /// The first site whose own text the quota does not pay for.
-    unwritten: Option<usize>,
-    /// The name that each image gives itself.
-    pub modules: Vec<Option<&'a [u8]>>,
+    /// The first site whose own text is not paid for. It starts at the first
+    /// of all and goes on only as each one is paid for, so a quota that ends
+    /// before that leaves every site unpaid.
+    unwritten: usize,
+    /// The name that each image gives itself, of the images that the quota
+    /// got to.
+    modules: Vec<Option<&'a [u8]>>,
     /// Modules that the images import Delphi code from and that were not
     /// given, by name.
     pub missing: Vec<&'a [u8]>,
@@ -111,14 +114,26 @@ impl<'s, 'a> Lists<'s, 'a> {
         self.rows.len()
     }
 
+    /// The images whose names the quota got to.
+    #[cfg(test)]
+    pub fn named_modules(&self) -> usize {
+        self.modules.len()
+    }
+
     pub fn rows(&self, list: &List) -> &[Row<'s, 'a>] {
         &self.rows[list.rows.clone()]
     }
 
-    /// Whether the quota ended before the text of the site at `at` was paid
-    /// for, so that only a line that says it may be written.
+    /// The name that the image at `image` gives itself, if it gives one and the
+    /// quota got to it.
+    pub fn module(&self, image: usize) -> Option<&'a [u8]> {
+        module(&self.modules, image)
+    }
+
+    /// Whether the text of the site at `at` is not paid for, so that only a
+    /// line that says it may be written.
     pub fn is_unpaid(&self, at: usize) -> bool {
-        self.unwritten.is_some_and(|first| at >= first)
+        at >= self.unwritten
     }
 
     /// The lists of the site at `at`, which `facts` describes, or the quota
@@ -146,6 +161,10 @@ impl<'s, 'a> Lists<'s, 'a> {
             _ => Ok(keys(traced, facts).filter_map(find)),
         }
     }
+}
+
+fn module<'a>(modules: &[Option<&'a [u8]>], image: usize) -> Option<&'a [u8]> {
+    modules.get(image).copied().flatten()
 }
 
 /// The lists that `facts` needs. All the alternatives of a call that reads a
@@ -181,7 +200,7 @@ pub(super) fn read<'s, 'a>(
         lists: Vec::new(),
         rows: Vec::new(),
         stop: None,
-        unwritten: None,
+        unwritten: 0,
         modules: Vec::new(),
         missing: Vec::new(),
         #[cfg(test)]
@@ -217,6 +236,8 @@ impl<'s, 'a> Lists<'s, 'a> {
         let modules = write::module_bytes(self, budget)?;
         for copies in sites.chunk_by(|one, next| one == next) {
             let at = copies[0];
+            // Measured as it is written once paid for.
+            self.unwritten = at + 1;
             let paid = write::site_bytes(traced, self, at, budget).and_then(|own| {
                 let facts = traced.sites[at].1.facts.as_ref();
                 let lists = facts.is_some_and(|facts| facts.form.reads_table());
@@ -224,7 +245,7 @@ impl<'s, 'a> Lists<'s, 'a> {
                 self.pay(bytes, copies.len(), budget)
             });
             if let Err(error) = paid {
-                self.unwritten = Some(at);
+                self.unwritten = at;
                 return Err(error);
             }
         }
@@ -339,7 +360,7 @@ impl<'s, 'a> Lists<'s, 'a> {
             let key = |row: &Row<'s, 'a>| {
                 (
                     row.target.code,
-                    modules.get(row.vmt.image).copied().flatten(),
+                    module(modules, row.vmt.image),
                     row.class,
                     path_order(row.target.path),
                     row.vmt,

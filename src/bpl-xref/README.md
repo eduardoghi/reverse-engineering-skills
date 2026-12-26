@@ -2181,7 +2181,7 @@ target.
   large file 100 sites may not fit in one run.
 - What is written costs one unit of work for each byte, as many times as the site is asked and
   the same in both formats. The answers for every call of a large package do not fit in one
-  run, so some of them are `incomplete`, and the sites have to be divided among more runs.
+  run, so most of them are `incomplete`, and the sites have to be divided among more runs.
 - The claims read the basic block of a call again for every 128 sites asked in it, so a block
   with more than a thousand of them may spend the quota of that reading before any site has an
   answer. In the packages measured, the longest run of code between two known starts has 1,164

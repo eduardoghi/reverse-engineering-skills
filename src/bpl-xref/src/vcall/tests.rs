@@ -992,8 +992,35 @@ fn a_file_given_twice_changes_nothing() {
     assert_eq!(images.len(), 3);
 }
 
-/// The work of the budget that every part shares may end in any of them. The
-/// answers are then whole or incomplete, or the run fails before the first.
+/// Most bytes that a site takes when its text is not paid for. The longest is
+/// the JSON, which has the key of every field beside the call, its function
+/// and the quota.
+const TOLD: u64 = 600;
+
+/// What the text and the JSON of `places` take, that of the sites that were
+/// paid for and that of the others, whose lines only say the call, its
+/// function and the quota.
+fn written_and_told(traced: &Trace, lists: &Lists<'_, '_>, places: &[usize]) -> (u64, u64) {
+    let (mut most, mut told) = (0, 0);
+    for json in [false, true] {
+        let mut written = 0;
+        for &at in places {
+            let mut out = Vec::new();
+            write::write(&mut out, traced, lists, &[at], json).unwrap();
+            if lists.is_unpaid(at) {
+                told = told.max(out.len() as u64);
+            } else {
+                written += out.len() as u64;
+            }
+        }
+        most = most.max(written);
+    }
+    (most, told)
+}
+
+/// The work and the memory of the budget that every part shares may end in any
+/// of them. The answers are then whole or incomplete, or the run fails before
+/// the first, and nothing is written that was not paid for.
 #[test]
 fn the_work_of_the_budget_may_end_in_any_part() {
     let Across { library, app, site } = across("lib.bpl");
@@ -1002,12 +1029,13 @@ fn the_work_of_the_budget_may_end_in_any_part() {
     let (_, exact) = app.function(&[Address(0xba, leaf), BY_EDX, RET]);
     let (library, file) = (library.build(), app.package.build());
     let sites: Vec<_> = [site, exact].map(|site| Va(site.into())).to_vec();
-    let run = |work: u64| {
+    let run = |work: u64, memory_bytes: u64| {
         let mut free = Budget::default();
         let images = [&file, &library].map(|file| PeView::parse(file, &mut free).unwrap());
         let views: Vec<_> = images.iter().collect();
         let mut budget = Budget::new(crate::Limits {
             work,
+            memory_bytes,
             ..free.limits()
         });
         let options = VcallOptions::default();
@@ -1017,6 +1045,9 @@ fn the_work_of_the_budget_may_end_in_any_part() {
             &options,
             &mut budget,
             |report, traced, lists, places| {
+                let (written, told) = written_and_told(traced, lists, places);
+                assert!(written <= lists.paid, "{written} for {}", lists.paid);
+                assert!(told <= TOLD, "{told}");
                 let answers: Vec<_> = places
                     .iter()
                     .map(|&at| {
@@ -1026,17 +1057,36 @@ fn the_work_of_the_budget_may_end_in_any_part() {
                         (answer.level, rows.sum::<usize>())
                     })
                     .collect();
-                Ok((answers, report.incomplete))
+                Ok((answers, report.incomplete, lists.named_modules()))
             },
         );
-        (answers.unwrap(), budget.used().work)
+        (answers.unwrap(), budget.used())
     };
-    let ((whole, _), needed) = run(u64::MAX >> 1);
+    let free = 1 << 40;
+    let ((whole, ..), needed) = run(free, free);
     // The last units are for writing the last answer.
-    assert_eq!(run(needed - 1).0.1, 1);
+    assert_eq!(run(needed.work - 1, free).0.1, 1);
+    // Some of all the quotas, and between two that name another number of
+    // images, each one, so that some end among the names.
+    let limits = |needed: u64, named: &dyn Fn(u64) -> usize| {
+        let step = needed as usize / 1500 + 1;
+        let mut limits: Vec<_> = (0..=needed).step_by(step).chain([needed]).collect();
+        let names: Vec<_> = limits.iter().map(|&limit| named(limit)).collect();
+        for at in 1..names.len() {
+            if names[at - 1] != names[at] {
+                limits.extend(limits[at - 1] + 1..limits[at]);
+            }
+        }
+        limits
+    };
+    let works = limits(needed.work, &|work| run(work, free).0.2);
+    let memories = limits(needed.memory_bytes, &|memory| run(free, memory).0.2);
+    let works = works.into_iter().map(|work| (work, free));
+    let memories = memories.into_iter().map(|memory| (free, memory));
     let mut seen = std::collections::BTreeSet::new();
-    for work in (0..=needed).rev().step_by(needed as usize / 1500 + 1) {
-        let (answers, incomplete) = run(work).0;
+    let mut named = [0; 2];
+    for (work, memory) in works.chain(memories) {
+        let (answers, incomplete, names) = run(work, memory).0;
         let left = answers
             .iter()
             .filter(|&&answer| answer == (Level::Incomplete, 0));
@@ -1045,8 +1095,10 @@ fn the_work_of_the_budget_may_end_in_any_part() {
             assert!(answer.0 == Level::Incomplete || answer == whole);
         }
         seen.insert(incomplete);
+        named[usize::from(work == free)] += u32::from(names == 1);
     }
     assert_eq!(seen.into_iter().collect::<Vec<_>>(), [0, 1, 2]);
+    assert!(named.iter().all(|&some| some > 0), "{named:?}");
 }
 
 /// The text and the JSON of one answer say the same of what it assumes, of
@@ -1365,14 +1417,23 @@ fn a_copy_of_an_answer_costs_its_bytes_in_either_format() {
 #[test]
 fn every_row_is_paid_for_whatever_quota_ends_the_run() {
     let (file, sites) = wordy();
+    let library = across("lib.bpl").library.build();
     let sites = sites.repeat(10);
     let free = Budget::default().limits();
     for json in [false, true] {
-        let (_, needed, _) = spent(&[&file], &sites, json, free);
+        let run = |limits| spent(&[&file, &library], &sites, json, limits);
+        let (_, work, memory) = run(free);
+        let works = (0..work).step_by(work as usize / 100);
+        let memories = (0..memory).step_by(memory as usize / 100);
+        let works = works.map(|work| crate::Limits { work, ..free });
+        let memories = memories.map(|memory_bytes| crate::Limits {
+            memory_bytes,
+            ..free
+        });
         let mut some = 0;
-        for work in (0..needed).step_by(needed as usize / 100) {
-            let (out, used, _) = spent(&[&file], &sites, json, crate::Limits { work, ..free });
-            let left = 900 * sites.len() as u64;
+        for limits in works.chain(memories) {
+            let (out, used, _) = run(limits);
+            let left = TOLD * sites.len() as u64;
             assert!(out.len() as u64 <= used + left, "{} for {used}", out.len());
             some += u32::from(out.len() as u64 > left);
         }

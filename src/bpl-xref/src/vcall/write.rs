@@ -169,7 +169,7 @@ fn table(row: &Row<'_, '_>, lists: &Lists<'_, '_>) -> String {
 }
 
 fn module(row: &Row<'_, '_>, lists: &Lists<'_, '_>) -> String {
-    safe_bytes(lists.modules[row.vmt.image].unwrap_or(b"?"))
+    safe_bytes(lists.module(row.vmt.image).unwrap_or(b"?"))
 }
 
 fn import(row: &Row<'_, '_>) -> Option<String> {
@@ -193,7 +193,7 @@ fn by_address<'t, 's, 'a>(
     lists: &Lists<'_, '_>,
 ) -> Vec<&'t Row<'s, 'a>> {
     let mut rows: Vec<_> = rows.collect();
-    rows.sort_by_key(|row| (row.target.code, lists.modules[row.vmt.image], row.vmt.image));
+    rows.sort_by_key(|row| (row.target.code, lists.module(row.vmt.image), row.vmt.image));
     rows
 }
 
@@ -513,7 +513,7 @@ fn lines<'t, 's: 't, 'a: 't, W: Write>(
 
 fn line<W: Write>(out: &mut W, row: &Row<'_, '_>, lists: &Lists<'_, '_>) -> io::Result<()> {
     write!(out, "[{}, ", row.target.code.0)?;
-    quoted_name(out, lists.modules[row.vmt.image].unwrap_or(b"?"))?;
+    quoted_name(out, lists.module(row.vmt.image).unwrap_or(b"?"))?;
     write!(out, ", ")?;
     quoted_name(out, row.class)?;
     write!(out, ", ")?;
