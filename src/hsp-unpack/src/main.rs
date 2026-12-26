@@ -14,6 +14,7 @@ mod error;
 mod extract;
 mod mnemonics;
 mod output;
+mod proof;
 mod report;
 mod runtime;
 mod scramble;
@@ -98,7 +99,7 @@ fn read(command: &Command, out: &mut Output<impl Write>) -> Result<()> {
         }
         Action::Extract { folder, names } => {
             let archive = read_archive(&mut source, command.archive, *names)?;
-            let extracted = extract::extract(&mut source, input, &archive.entries, folder, out)?;
+            let extracted = extract::extract(&mut source, input, &archive, folder, out)?;
             if extracted.renamed > 0 {
                 out.flush()?;
                 warn(&format!(
