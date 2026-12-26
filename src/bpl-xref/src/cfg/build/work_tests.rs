@@ -2,6 +2,7 @@
 //! work and at two sizes or more. No test measures time.
 
 use super::exceptions::{FrameRecord, FrameSet, PointRole};
+use super::region::MAX_FLOW_WORK;
 use super::rounds::{
     Addresses, Candidates, KeptAt, MAX_INSTRUCTION_BYTES, Resolution, StructureState, with_maps,
 };
@@ -16,10 +17,10 @@ use crate::{Budget, ClassIndex, ExportTable};
 const START: u32 = 0x1000;
 const END: u32 = 0x2000;
 
-/// Runs `body` on the flow of `text`, decoded without structures.
-fn with_decoded<T>(
+/// Runs `body` on the image of `text`, with a budget for its flows.
+fn with_image<T>(
     text: &[u8],
-    body: impl FnOnce(&mut Builder<'_, '_, '_>, &mut Decoder<'_>) -> T,
+    body: impl FnOnce(&PeView<'_>, &CodeIndex<'_>, &ImportTable<'_>, &mut CfgBudget<'_>) -> T,
 ) -> T {
     let data = fixture(text);
     let mut parent = Budget::default();
@@ -31,18 +32,28 @@ fn with_decoded<T>(
     let limits = CfgLimits::for_budget(&parent, u64::from(END - START));
     let mut budget = CfgBudget::new(&mut parent, limits);
     budget.reset_flow_work();
-    let options = FlowOptions {
-        include_jump_tables: true,
-        include_exceptions: true,
-        ..FlowOptions::default()
-    };
-    let mut builder = Builder::new(&view, &index, &imports, options, START, END, &mut budget);
-    builder.enqueue(START);
-    let Ok(mut decoder) = builder.budget.lend_decoder(&view) else {
-        panic!("the decoder is lent");
-    };
-    builder.decode(&mut decoder, WorkKind::InitialDecode);
-    body(&mut builder, &mut decoder)
+    body(&view, &index, &imports, &mut budget)
+}
+
+/// Runs `body` on the flow of `text`, decoded without structures.
+fn with_decoded<T>(
+    text: &[u8],
+    body: impl FnOnce(&mut Builder<'_, '_, '_>, &mut Decoder<'_>) -> T,
+) -> T {
+    with_image(text, |view, index, imports, budget| {
+        let options = FlowOptions {
+            include_jump_tables: true,
+            include_exceptions: true,
+            ..FlowOptions::default()
+        };
+        let mut builder = Builder::new(view, index, imports, options, START, END, budget);
+        builder.enqueue(START);
+        let Ok(mut decoder) = builder.budget.lend_decoder(view) else {
+            panic!("the decoder is lent");
+        };
+        builder.decode(&mut decoder, WorkKind::InitialDecode);
+        body(&mut builder, &mut decoder)
+    })
 }
 
 /// [`with_decoded`] with the flow resolved too.
@@ -389,6 +400,105 @@ fn the_maps_and_the_marks_of_a_scan_give_the_same_answers() {
     });
     assert!(found.iter().all(|&count| count > 0), "{found:?}");
     assert!(entries > 2, "{entries}");
+}
+
+/// The lists that a scan of the second phase has more, one of the jumps into
+/// the instructions and one of the other addresses where they are entered.
+#[test]
+fn the_ways_into_a_region_pay_for_the_lists_that_hold_them() {
+    let mut alone = None;
+    for (branches, held, targets, handlers) in [
+        (0usize, 0usize, 0usize, 0usize),
+        (9, 0, 0, 0),
+        (0, 17, 0, 0),
+        (0, 0, 33, 0),
+        (0, 0, 0, 65),
+        (9, 17, 33, 65),
+    ] {
+        let context = format!("{branches} {held} {targets} {handlers}");
+        // je +0 / mov edx, START / jmp [ecx*4+T]
+        let mut text = [0x74, 0x00].repeat(branches);
+        text.extend([0xba, 0x00, 0x10, 0x40, 0x00].repeat(held));
+        text.extend([0xff, 0x24, 0x8d, 0x00, 0x19, 0x40, 0x00]);
+        with_resolved(&text, |builder, resolution| {
+            let count = branches + held + 1;
+            assert_eq!(resolution.keys.len(), count);
+            let mut set = tables(1, START);
+            set.records[0].site = START;
+            set.records[0].count = targets as u32;
+            set.targets = vec![START; targets];
+            let current = StructureState {
+                tables: set,
+                frames: frames(handlers),
+            };
+            let [without, with] = [None, Some(MAX_FLOW_WORK)].map(|region_work| {
+                builder.region_work = region_work;
+                let before = builder.temp_bytes;
+                let mut bytes = 0;
+                let work = paid(builder, |it| {
+                    let scan = it.scan_kept(&resolution, &current)?;
+                    bytes = it.temp_bytes - before;
+                    it.drop_scan(scan);
+                    Ok(())
+                });
+                assert_eq!(builder.temp_bytes, before, "{context}");
+                (work, bytes)
+            });
+            let (jumps, entered) = (branches + targets, held + handlers);
+            // Two units for each instruction and item, the search for the site
+            // of the table, and the two sorts.
+            let pass = 2 * (count as u64 + current.items()) + search_work(count);
+            let sorts = sort_bound(jumps).unwrap() + sort_bound(entered).unwrap();
+            assert_eq!(with.0 - without.0, pass + sorts, "{context}");
+            // Each list grows to a power of two, from four. The rest is the
+            // same for every flow.
+            let grown = |len: usize| match len {
+                0 => 0,
+                _ => len.next_power_of_two().max(4) as u64,
+            };
+            let lists = 8 * grown(jumps) + 4 * grown(entered);
+            let rest = with.1 - without.1 - lists;
+            assert_eq!(rest, *alone.get_or_insert(rest), "{context}");
+        });
+    }
+}
+
+/// The set of a round gives back what it took for the bounds of its regions,
+/// and the flow keeps them in its bytes.
+#[test]
+fn a_set_and_a_flow_hold_the_bytes_of_what_a_region_proved() {
+    // `mov ecx, [eax] / test ecx, ecx / jl X / cmp ecx, 1 / jg X /`
+    // `jmp [ecx*4+T] / X: ret / T: X, X`
+    let text = [
+        0x8b, 0x08, 0x85, 0xc9, 0x7c, 0x0c, 0x83, 0xf9, 0x01, 0x7f, 0x07, 0xff, 0x24, 0x8d, 0x14,
+        0x10, 0x40, 0x00, 0xc3, 0xcc, 0x12, 0x10, 0x40, 0x00, 0x12, 0x10, 0x40, 0x00,
+    ];
+    with_decoded(&text, |builder, decoder| {
+        builder.region_work = Some(MAX_FLOW_WORK);
+        let before = builder.temp_bytes;
+        let round = builder.recognize_round(&StructureState::default(), decoder);
+        let (state, resolution) = round.ok().unwrap();
+        builder.release_resolution(resolution);
+        assert_eq!(state.tables.bounds.len(), 1);
+        assert!(builder.temp_bytes > before);
+        builder.drop_state(state);
+        assert_eq!(builder.temp_bytes, before);
+    });
+    with_image(&text, |view, index, imports, budget| {
+        let mut extension = Extension::default();
+        let start = Va(view.image_base().0 + u64::from(START));
+        let (options, kind) = (FlowOptions::EXTENDED, BuildKind::InitialDecode);
+        let asked = Some(&mut extension);
+        let flow = build_flow_accounted(
+            view, index, imports, start, options, budget, kind, None, asked,
+        );
+        let flow = flow.unwrap();
+        assert_eq!(extension.bounds.len(), 1);
+        let held = retained_with(&flow, &mut extension.bounds);
+        assert_eq!(flow.live_bytes, held);
+        let bounds = extension.bounds.capacity() * size_of::<RegionBound>();
+        assert_eq!(held, retained_with(&flow, &mut Vec::new()) + bounds as u64);
+    });
 }
 
 #[test]
@@ -887,5 +997,46 @@ fn the_data_ranges_pay_their_sort_from_the_work_held_for_finish() {
             range(8, 4, address),
         ];
         assert_eq!(ranges, sorted);
+    });
+}
+
+#[test]
+fn a_quota_is_no_refusal_of_an_extended_flow() {
+    with_image(&nops(2), |view, index, imports, budget| {
+        let options = FlowOptions::EXTENDED;
+        let key = FlowKey {
+            image_id: view.id(),
+            start: Va(u64::from(START)),
+            options,
+        };
+        // How the extension ends for a flow of `status` with a reference that
+        // it does not follow, and the status that the flow is left with.
+        let mut checked = |status: FlowStatus, flow_work: u64| {
+            let mut extension = Extension {
+                ended: Ended::Accepted,
+                ..Extension::default()
+            };
+            let mut flow = Flow::empty(key, status);
+            flow.unresolved.push(UnresolvedEdge {
+                site_rva: START,
+                target_rva: 0,
+                target_known: false,
+                reason: UnresolvedReason::Indirect,
+            });
+            budget.limits.flow_work = flow_work;
+            let mut builder = Builder::new(view, index, imports, options, START, END, budget);
+            builder.extension = Some(&mut extension);
+            builder.check_extended(&mut flow);
+            drop(builder);
+            (extension.ended, flow.status)
+        };
+        let stopped = |quota| FlowStatus::Partial(PartialReason::Resource(quota));
+        let whole = FlowStatus::Complete;
+        assert_eq!(checked(whole, 1_000), (Ended::Refused, whole));
+        // A quota that stopped the flow before, and one that ends here.
+        let before = stopped(CfgResource::SessionWork);
+        assert_eq!(checked(before, 1_000), (Ended::Accepted, before));
+        let here = stopped(CfgResource::FlowWork);
+        assert_eq!(checked(whole, 0), (Ended::Accepted, here));
     });
 }

@@ -92,13 +92,21 @@
 //! of a start that only a call or a jump gives carries a line that says so.
 //!
 //! After both examinations of every site, one whose claim read a flow with a
-//! table refused for its bound can be answered again over the extended flows
+//! table refused for its bound is answered again over the extended flows
 //! ([`crate::cfg::FlowOptions::EXTENDED`]), first the sites without a map and
-//! then the ones whose map was read from the bytes. Only a map of this second
-//! pass takes the place of an answer, paid and checked as the ones of the second
-//! examination. A quota that keeps a site from it says that the site was not
-//! analyzed, since a larger budget could give the map. A map read from the bytes
-//! stays then, and [`CaseReport::unchecked`] counts it.
+//! then the ones whose map was read from the bytes. In these flows the bound may
+//! come from every path into the jump, and then it is one of the start whose flow
+//! proves it. So that answer reads every start whose exact flow reaches the jump,
+//! and says when a weak flow or a refused extension reaches it too. When the
+//! starts give different values, the map has the values of all of them
+//! ([`CaseEvidence::United`]). Only a map of this second pass takes the place of
+//! an answer, paid and checked as the ones of the second examination, and it
+//! keeps as a doubt a start that the answer named and that is none of its own. A
+//! map read from the bytes that stays and names no flow says which extended ones
+//! hold the jump without giving a map. A quota that keeps a site from this pass
+//! says that the site was not analyzed, since a larger budget could give the
+//! map. A map read from the bytes stays then, and [`CaseReport::unchecked`]
+//! counts it.
 
 use std::io::{self, Write};
 
@@ -162,6 +170,11 @@ pub enum CaseEvidence {
     /// Read from the bytes before the jump, for no flow gives the map. `why`
     /// is the reason.
     Unanchored { why: FromBytes },
+    /// Tables of the exact flows of several starts ([`CaseMap::starts`]), which
+    /// share the strongest evidence for the site or give it different values.
+    /// The map has the values of all of them. `gap` is what another start
+    /// that holds the site too leaves open.
+    United { gap: Option<Gap> },
 }
 
 /// Why a map read from the bytes does not come from the flow of a function.
@@ -221,6 +234,16 @@ fn without_map(answer: &CaseOutcome) -> Option<FromBytes> {
         | CaseOutcome::NotAnalyzed(_)
         | CaseOutcome::NotCode(_) => None,
     }
+}
+
+/// The selector values `low..=last` that reach the jump from `start`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct StartValues {
+    pub start: Va,
+    pub low: i32,
+    pub last: i32,
+    /// What the flow of `start` does not follow.
+    pub unfollowed: Option<Unfollowed>,
 }
 
 /// Why the arithmetic before the comparison is unknown.
@@ -302,8 +325,24 @@ pub struct CaseMap {
     pub slots: Vec<Slot>,
     pub evidence: CaseEvidence,
     /// What the exact flow of the evidence does not follow. `None` for the
-    /// other kinds of evidence, which already prove nothing alone.
+    /// other kinds of evidence, of which a weak flow proves nothing alone and
+    /// a united one says it of each start.
     pub unfollowed: Option<Unfollowed>,
+    /// Set when the bound comes from every path into the jump, in place of a
+    /// comparison or a mask. `bound` is then the number of values, and the
+    /// values of `slots` are signed.
+    pub region: Option<CaseRegion>,
+    /// Every start whose exact flow reaches the jump, in ascending order, when
+    /// there is more than one and the bound of some comes from a region.
+    pub starts: Vec<StartValues>,
+}
+
+/// Where the paths of the values that do not reach the table go.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct CaseRegion {
+    /// The two lowest addresses.
+    pub exits: Vec<Va>,
+    pub more_exits: bool,
 }
 
 /// The answer for one site.
@@ -784,7 +823,8 @@ fn pay_copies<'a, 'b>(
 /// order. After a quota stops one site, every site still to answer is not
 /// analyzed. The readings of the maps are checked once all sites are
 /// answered ([`check_readings`]). The sites that no function owns are then
-/// answered again, with the second examination of their claims.
+/// answered again, with the second examination of their claims, and last the
+/// ones that the second pass asks for.
 pub fn case_maps(
     analysis: &mut Analysis<'_, '_>,
     sites: &[Va],
@@ -814,7 +854,7 @@ pub(crate) fn answers<'a, 'b>(
     sites: &[Va],
     text: &mut Text<'_, 'a, 'b>,
 ) -> Result<(CaseReport, Option<Counters>), AnalysisError> {
-    answers_of(analysis, sites, false, text)
+    answers_of(analysis, sites, true, text)
 }
 
 /// [`answers`], with the second pass or without it.
@@ -1156,7 +1196,7 @@ fn prepare(
             let why = FromBytes::Uncovered { nearest };
             let evidence = CaseEvidence::Unanchored { why };
             return Ok(Done(match unanchored(image, cfg, site, evidence)? {
-                Unanchored::Map(map) => CaseOutcome::Map(map),
+                Unanchored::Map(map) => CaseOutcome::Map(*map),
                 Unanchored::NoBound => CaseOutcome::NoBound,
                 Unanchored::Unsettled => CaseOutcome::NotRecovered { nearest },
             }));
@@ -1334,6 +1374,8 @@ fn flow_map(
         slots,
         evidence,
         unfollowed: None,
+        region: None,
+        starts: Vec::new(),
     };
     Ok((map, since))
 }
@@ -1623,8 +1665,8 @@ fn check_reading<'i>(
     let (start, exact) = match map.evidence {
         CaseEvidence::Flow { start } | CaseEvidence::NotExclusive { start, .. } => (start, true),
         CaseEvidence::PartialFlow { start, .. } => (start, false),
-        // Already read from unanchored bytes.
-        CaseEvidence::Unanchored { .. } => return Ok(None),
+        // Already read from unanchored bytes, or without a reading.
+        CaseEvidence::Unanchored { .. } | CaseEvidence::United { .. } => return Ok(None),
     };
     let parent = cfg.parent_mut();
     // `None` when the parent cannot pay the lookup of the start.
@@ -1781,7 +1823,7 @@ struct Run {
 
 /// What the bytes before a jump without an owner give.
 enum Unanchored {
-    Map(CaseMap),
+    Map(Box<CaseMap>),
     /// No run finds bound evidence before the jump.
     NoBound,
     /// The runs disagree, or refuse the bound or the table they find.
@@ -1899,7 +1941,7 @@ fn unanchored(
     let va = |rva: u32| Va(base + u64::from(rva));
     let index_table = (table.index_rva != 0).then(|| va(table.index_rva));
     let slots = read_slots(image, cfg, va(table.table_rva), index_table, bound.count)?;
-    Ok(Unanchored::Map(CaseMap {
+    Ok(Unanchored::Map(Box::new(CaseMap {
         site,
         selector: bound.selector,
         bound: bound.count,
@@ -1912,7 +1954,9 @@ fn unanchored(
         slots,
         evidence,
         unfollowed: None,
-    }))
+        region: None,
+        starts: Vec::new(),
+    })))
 }
 
 /// The straight runs that start 1 to `WINDOW` bytes before `site` and
@@ -2055,6 +2099,7 @@ pub fn gap_text(gap: Gap) -> String {
             format!("the stronger start {} holds it with a weak flow", at(other))
         }
         Gap::WeakCover { other } => format!("the weak flow of {} holds it", at(other)),
+        Gap::ExactCover { other } => format!("the flow of {} holds it too", at(other)),
         Gap::NotExhaustive { competitor } => format!(
             "the flow of {} does not hold it but is not exhaustive",
             at(competitor)
@@ -2090,7 +2135,7 @@ pub fn run_case<W: Write>(
     analysis: &mut Analysis<'_, '_>,
     sites: &[(String, Va)],
 ) -> Result<CaseReport, CaseError> {
-    run_case_with(out, analysis, sites, false)
+    run_case_with(out, analysis, sites, true)
 }
 
 /// [`run_case`], with its second pass or without it.
@@ -2324,9 +2369,10 @@ fn write_called_starts<W: Write>(
 /// The start of the competitor whose flow `gap` speaks of.
 fn competitor(gap: Gap) -> Option<Va> {
     match gap {
-        Gap::StrongerCovers { other } | Gap::WeakCover { other } | Gap::Unexplored { other } => {
-            Some(other)
-        }
+        Gap::StrongerCovers { other }
+        | Gap::WeakCover { other }
+        | Gap::ExactCover { other }
+        | Gap::Unexplored { other } => Some(other),
         Gap::NotExhaustive { competitor }
         | Gap::UnsettledCompetitor { competitor, .. }
         | Gap::CompetitorNotAnalyzed { competitor, .. } => Some(competitor),
@@ -2391,9 +2437,13 @@ fn write_map<W: Write>(
 ) -> Result<(), CaseError> {
     let last = map.bound - 1;
     let selector = crate::x86::register_name(map.selector);
+    let values = match map.region {
+        Some(_) => value_runs(&map.slots),
+        None => format!("0..{last}"),
+    };
     write!(
         out,
-        "0x{:08x} case on {selector} (0..{last}), jump table 0x{:08x}",
+        "0x{:08x} case on {selector} ({values}), jump table 0x{:08x}",
         map.site.0, map.table.0
     )?;
     if let Some(index) = map.index_table {
@@ -2453,6 +2503,22 @@ fn write_map<W: Write>(
                 None => writeln!(out)?,
             }
         }
+        CaseEvidence::United { gap } => {
+            let starts: Vec<String> = map
+                .starts
+                .iter()
+                .map(|of| format!("0x{:08x} ({}..{})", of.start.0, of.low, of.last))
+                .collect();
+            write!(
+                out,
+                "    evidence: reached from {}, not proven exclusive",
+                starts.join(" and ")
+            )?;
+            match gap {
+                Some(gap) => writeln!(out, " ({})", gap_text(gap))?,
+                None => writeln!(out)?,
+            }
+        }
     }
     let cited = match map.evidence {
         CaseEvidence::Flow { start } | CaseEvidence::PartialFlow { start, .. } => {
@@ -2464,19 +2530,42 @@ fn write_map<W: Write>(
             FromBytes::NoMap { start, .. } => [Some(start), None],
             FromBytes::Disagree { first, second } => [Some(first), Some(second)],
         },
+        // No start that needs its caller is one of several.
+        CaseEvidence::United { gap } => [gap.and_then(competitor), None],
     };
     write_called_starts(out, analysis, cited.into_iter().flatten())?;
-    if let (
-        Some(unfollowed),
-        CaseEvidence::Flow { start } | CaseEvidence::NotExclusive { start, .. },
-    ) = (map.unfollowed, map.evidence)
-    {
+    let owner = match map.evidence {
+        CaseEvidence::Flow { start } | CaseEvidence::NotExclusive { start, .. } => Some(start),
+        CaseEvidence::PartialFlow { .. }
+        | CaseEvidence::Unanchored { .. }
+        | CaseEvidence::United { .. } => None,
+    };
+    // The owner is one of the starts, when the map has them.
+    let doubts: Vec<(Va, Unfollowed)> = if map.starts.is_empty() {
+        owner.zip(map.unfollowed).into_iter().collect()
+    } else {
+        let starts = map.starts.iter();
+        starts
+            .filter_map(|of| Some((of.start, of.unfollowed?)))
+            .collect()
+    };
+    for (start, unfollowed) in doubts {
         writeln!(
             out,
             "    evidence: the flow of 0x{:08x} does not follow {}, which may reach the jump with other values",
             start.0,
             unfollowed_text(unfollowed)
         )?;
+    }
+    if map.region.is_some() {
+        write!(
+            out,
+            "    bound from every path into the jump in the flow of "
+        )?;
+        match owner {
+            Some(start) => writeln!(out, "0x{:08x}", start.0)?,
+            None => writeln!(out, "each start")?,
+        }
     }
     match &map.arithmetic {
         Arithmetic::Mask { mask, checked } => {
@@ -2530,6 +2619,7 @@ fn write_map<W: Write>(
             write!(out, "{}", if at == 0 { "    " } else { ", " })?;
             match map.label_offset {
                 Some(offset) => write!(out, "{} ({value})", (value as i32).wrapping_sub(offset))?,
+                None if map.region.is_some() => write!(out, "{}", value as i32)?,
                 None => write!(out, "{value}")?,
             }
         }
@@ -2548,7 +2638,32 @@ fn write_map<W: Write>(
     if let Some(default) = map.default {
         writeln!(out, "    above {last} -> 0x{:08x} (default)", default.0)?;
     }
+    if let Some(region) = &map.region
+        && !region.exits.is_empty()
+    {
+        let mut exits: Vec<String> = region
+            .exits
+            .iter()
+            .map(|exit| format!("0x{:08x}", exit.0))
+            .collect();
+        if region.more_exits {
+            exits.push("elsewhere".to_owned());
+        }
+        writeln!(out, "    other values -> {}", exits.join(" or "))?;
+    }
     Ok(())
+}
+
+/// The runs of consecutive values of `slots`, signed and in order.
+fn value_runs(slots: &[Slot]) -> String {
+    slots
+        .chunk_by(|first, second| second.value == first.value.wrapping_add(1))
+        .map(|run| {
+            let value = |slot: &Slot| slot.value as i32;
+            format!("{}..{}", value(&run[0]), value(&run[run.len() - 1]))
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// Export or import name of a target, as the Python reference names a call
@@ -2910,6 +3025,8 @@ mod tests {
                 label_offset: None,
                 slots: Vec::new(),
                 evidence: CaseEvidence::Unanchored { why },
+                starts: Vec::new(),
+                region: None,
                 unfollowed: None,
             });
             let mut out = Vec::new();
@@ -3188,6 +3305,8 @@ mod tests {
                 why: FromBytes::Uncovered { nearest: None },
             },
             unfollowed: None,
+            region: None,
+            starts: Vec::new(),
         });
         let cause = Exhaustion::Cfg(CfgResource::SessionWork);
         let mut unchecked = None;

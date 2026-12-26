@@ -336,6 +336,91 @@ fn every_construction_event_is_covered_by_the_charge() {
     assert!(super::build::GROWTHS.with(std::cell::Cell::get) > growths);
 }
 
+/// Two jumps through tables, the second one bounded by a test above the first.
+/// The entries of the first alternate between two ways to the second, so each
+/// is a run of its own, but the ones of 4, 5 and 6 are one. With `split`, the 5
+/// goes into the first jump by a way of its own, and that run leaves two states
+/// on the other way. The flow asked before it has a jump that nothing bounds,
+/// so the cache keeps that its extension is refused.
+fn behind_a_table(entries: u32, split: bool) -> Case {
+    let mut text = tab::Text::new();
+    // `cmp eax, 2 / ja X / cmp eax, n-1 / ja X / J: jmp [eax*4+T]`, and before
+    // the jump, to split, cmp eax, 5 / je J / nop
+    text.at(0x1000, &[0x83, 0xf8, 0x02]);
+    text.short(0x1003, 0x77, 0x1040);
+    text.at(0x1005, &[0x3d]);
+    text.dword(0x1006, entries - 1);
+    text.short(0x100a, 0x77, 0x1040);
+    let mut jump = 0x100c;
+    if split {
+        text.at(jump, &[0x83, 0xf8, 0x05, 0x74, 0x01, 0x90]);
+        jump += 6;
+    }
+    text.table_jump(jump, 0x85, 0x1380);
+    text.at(0x1040, &[0xc3]);
+    // Two ways to and eax, 3 / jmp [eax*4+U]
+    text.short(0x1044, 0xeb, 0x1048);
+    text.short(0x1046, 0xeb, 0x1048);
+    text.at(0x1048, &[0x83, 0xe0, 0x03]);
+    text.table_jump(0x104b, 0x85, 0x1360);
+    text.table(0x1360, &[0x1040; 4]);
+    let ways: Vec<u32> = (0..entries)
+        .map(|entry| 0x1044 + 2 * u32::from(entry % 2 == 1 && entry != 5))
+        .collect();
+    text.table(0x1380, &ways);
+    text.table_jump(0x1060, 0x85, 0x1360);
+    text_case("a table in a region", text, vec![0x1060, 0x1000])
+}
+
+/// Asks for the extended flow of every start of `case`, in one session, and
+/// checks every allocation event.
+fn probe_extensions(case: &Case) -> (Report, ExtensionStats) {
+    let mut parent = Budget::default();
+    let indexes = indexes(&case.data, &mut parent);
+    let index = CodeIndex::build(
+        &indexes.view,
+        &indexes.exports,
+        &indexes.imports,
+        &indexes.classes,
+        &mut parent,
+    )
+    .unwrap();
+    let mut budget = CfgBudget::new(&mut parent, CfgLimits::default());
+    let mut cache = FlowCache::new();
+    test_alloc::start();
+    for &start in &case.starts {
+        cache
+            .get_extended(
+                &indexes.view,
+                &index,
+                &indexes.imports,
+                Va(BASE + u64::from(start)),
+                FlowOptions::EXTENDED,
+                &mut budget,
+                &mut |_, _| {},
+            )
+            .unwrap();
+        assert_conserved(&budget, &[], &cache);
+    }
+    let extensions = cache.stats.extensions;
+    drop(cache);
+    assert!(budget.accounting_consistent());
+    drop(budget);
+    (test_alloc::stop(), extensions)
+}
+
+#[test]
+fn every_extension_event_is_covered_by_the_charge() {
+    warm_up();
+    for (entries, split) in [(2, false), (40, false), (120, false), (60, true)] {
+        let case = behind_a_table(entries, split);
+        let (report, extensions) = probe_extensions(&case);
+        assert_covered(&format!("{} of {entries}, {split}", case.name), report);
+        let ended = (extensions.accepted, extensions.refused);
+        assert_eq!(ended, (1, 1), "{entries} {split} {extensions:?}");
+    }
+}
+
 /// The same builds with the tree algorithm from the start of every overlap
 /// resolution. It reserves its own arrays when it starts, and each of its
 /// allocations stays within the charge.

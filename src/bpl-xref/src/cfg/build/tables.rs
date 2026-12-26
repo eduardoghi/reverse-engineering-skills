@@ -317,37 +317,49 @@ impl TableRecord {
     }
 }
 
+/// What table recognition reads in one round.
+#[derive(Clone, Copy)]
+pub(super) struct Round<'r> {
+    pub resolution: &'r Resolution,
+    /// Tables of the state the resolution used.
+    pub current: &'r TableSet,
+    pub scan: &'r KeptScan,
+}
+
 /// Jump tables of a round. Two sets are equal when every record (site,
-/// reason, descriptor, targets and confirmation) is equal.
+/// reason, descriptor, targets and confirmation) and every bound are equal.
 #[derive(Debug, Default)]
 pub(super) struct TableSet {
     pub records: Vec<TableRecord>,
     pub targets: Vec<u32>,
-    /// Temporary bytes charged for the two vectors.
+    /// What a region proved of the tables that no chain bounds, by site. Only
+    /// the second phase of an extended flow has them.
+    pub bounds: Vec<RegionBound>,
+    /// Temporary bytes charged for the vectors.
     bytes: u64,
 }
 
 impl PartialEq for TableSet {
     fn eq(&self, other: &Self) -> bool {
         self.records.len() == other.records.len()
+            && self.bounds == other.bounds
             && self
                 .records
                 .iter()
                 .zip(&other.records)
-                .all(|(left, right)| {
-                    same_record(left, right) && self.targets(left) == other.targets(right)
-                })
+                .all(|(left, right)| self.same(left, other, right))
     }
 }
 
 impl Eq for TableSet {}
 
-/// Records are compared without their offset into the target vector.
-fn same_record(left: &TableRecord, right: &TableRecord) -> bool {
-    TableRecord { first: 0, ..*left } == TableRecord { first: 0, ..*right }
-}
-
 impl TableSet {
+    /// Records are compared without their offset into the target vector.
+    pub(super) fn same(&self, left: &TableRecord, other: &Self, right: &TableRecord) -> bool {
+        TableRecord { first: 0, ..*left } == TableRecord { first: 0, ..*right }
+            && self.targets(left) == other.targets(right)
+    }
+
     pub fn targets(&self, record: &TableRecord) -> &[u32] {
         let first = record.first as usize;
         self.targets
@@ -366,6 +378,14 @@ impl TableSet {
         self.records.iter().filter(|record| record.reason.is_none())
     }
 
+    /// The lowest value of the selector of `site`, which the first entry of
+    /// its table is for.
+    pub fn low(&self, site: u32) -> i32 {
+        self.bounds
+            .binary_search_by_key(&site, |bound| bound.site_rva)
+            .map_or(0, |index| self.bounds[index].low)
+    }
+
     pub(super) fn hash_into(&self, hasher: &mut impl Hasher) {
         for record in &self.records {
             TableRecord {
@@ -381,8 +401,7 @@ impl TableSet {
     fn intersect_into(&self, other: &Self, result: &mut Self) {
         for record in &self.records {
             if let Some(peer) = other.record(record.site)
-                && same_record(record, peer)
-                && self.targets(record) == other.targets(peer)
+                && self.same(record, other, peer)
             {
                 let first = result.targets.len() as u32;
                 result.targets.extend_from_slice(self.targets(record));
@@ -411,9 +430,9 @@ impl TableSet {
             .retain(|record| record.reason.is_some() || record.confirmed);
     }
 
-    /// Records and targets, one unit each to read or to compare.
+    /// Records, targets and bounds, one unit each to read or to compare.
     pub(super) fn items(&self) -> u64 {
-        (self.records.len() + self.targets.len()) as u64
+        (self.records.len() + self.targets.len() + self.bounds.len()) as u64
     }
 
     /// Temporary bytes charged for the set.
@@ -424,6 +443,7 @@ impl TableSet {
     fn data_bytes(&self) -> u64 {
         self.records.capacity() as u64 * size_of::<TableRecord>() as u64
             + self.targets.capacity() as u64 * 4
+            + self.bounds.capacity() as u64 * size_of::<RegionBound>() as u64
     }
 }
 
@@ -461,6 +481,8 @@ impl Builder<'_, '_, '_> {
         let mut result = TableSet {
             records: Vec::with_capacity(left.records.len()),
             targets: Vec::with_capacity(left.targets.len()),
+            // The states of the first phase have none.
+            bounds: Vec::new(),
             bytes,
         };
         left.intersect_into(right, &mut result);
@@ -479,19 +501,17 @@ impl Builder<'_, '_, '_> {
             return Ok(TableSet::default());
         }
         let mut set = TableSet::default();
+        let round = Round {
+            resolution,
+            current,
+            scan,
+        };
         let relocations = self.budget.take_relocations(self.image)?;
         let mut result = Ok(());
         for &index in &scan.tables {
             let site = resolution.keys[index];
             let first = set.targets.len();
-            let outcome = self.read_site(
-                resolution,
-                index,
-                scan,
-                &relocations,
-                decoder,
-                &mut set.targets,
-            );
+            let outcome = self.read_site(round, index, &relocations, decoder, &mut set);
             let record = match outcome {
                 Ok(Ok(record)) => record,
                 Ok(Err(reason)) => {
@@ -525,7 +545,7 @@ impl Builder<'_, '_, '_> {
         Ok(set)
     }
 
-    fn redecode(
+    pub(super) fn redecode(
         &mut self,
         decoder: &mut Decoder<'_>,
         pc: u32,
@@ -545,25 +565,43 @@ impl Builder<'_, '_, '_> {
         }
     }
 
-    /// The bound chain and the table bytes of one site. Distinct targets are
-    /// appended to `out`. The outer error is a quota stop, the inner one the
-    /// reason the site is not a table, after which the caller truncates `out`.
+    /// The bound and the table bytes of one site. Distinct targets, and what a
+    /// region proved when no chain gives the bound, are appended to `set`. The
+    /// outer error is a quota stop, the inner one the reason the site is not a
+    /// table, after which the caller truncates the targets.
     fn read_site(
         &mut self,
-        resolution: &Resolution,
+        round: Round<'_>,
         index: usize,
-        scan: &KeptScan,
         relocations: &RelocationIndex,
         decoder: &mut Decoder<'_>,
-        out: &mut Vec<u32>,
+        set: &mut TableSet,
     ) -> Result<Result<TableRecord, UnresolvedReason>, CfgStop> {
+        let Round {
+            resolution, scan, ..
+        } = round;
         let site = resolution.keys[index];
         let Some(form) = resolution.records[index].table() else {
             return Ok(Err(UnresolvedReason::JumpTableNoBound));
         };
+        let mut region = None;
         let bound = match self.bound_chain(resolution, index, form, scan, decoder)? {
             Ok(bound) => bound,
-            Err(reason) => return Ok(Err(reason)),
+            Err(reason) => {
+                if let Some(transfers) = &scan.transfers {
+                    region = self.region_bound(round, transfers, index, form, decoder)?;
+                }
+                let Some((count, _)) = region else {
+                    return Ok(Err(reason));
+                };
+                Bound {
+                    count,
+                    default_rva: 0,
+                    index: None,
+                    chain_start: site,
+                    selector: form.index,
+                }
+            }
         };
         if bound.count == 0 {
             return Ok(Err(UnresolvedReason::JumpTableAmbiguousBound));
@@ -611,7 +649,9 @@ impl Builder<'_, '_, '_> {
         };
         self.budget
             .charge_reserved_work(u64::from(entries).saturating_mul(TABLE_ENTRY_WORK))?;
-        let Some(table_rva) = self.data_rva(form.disp) else {
+        let low = region.map_or(0, |(_, bound)| bound.low as u32);
+        let first_entry = form.disp.wrapping_add(low.wrapping_mul(4));
+        let Some(table_rva) = self.data_rva(first_entry) else {
             return Ok(Err(UnresolvedReason::JumpTableUnbacked));
         };
         let Some(size) = entries.checked_mul(4) else {
@@ -621,6 +661,7 @@ impl Builder<'_, '_, '_> {
             Ok(bytes) => bytes,
             Err(reason) => return Ok(Err(reason)),
         };
+        let out = &mut set.targets;
         let first = out.len();
         for (entry, chunk) in bytes.as_chunks::<4>().0.iter().enumerate() {
             if check_relocation && !relocations.relocated(table_rva + entry as u32 * 4) {
@@ -651,6 +692,9 @@ impl Builder<'_, '_, '_> {
             }
         }
         out.truncate(write);
+        if let Some((_, bound)) = region {
+            push_accounted(&mut set.bounds, bound, self.budget, &mut self.temp_bytes)?;
+        }
         let index_rva = match bound.index {
             Some((index_va, _)) => self.data_rva(index_va).unwrap_or(0),
             None => 0,
@@ -878,7 +922,7 @@ impl Builder<'_, '_, '_> {
     ) -> Result<(), CfgStop> {
         let records = set.records.len() as u64;
         // Two ranges, an overlap flag, two prefix entries and a verdict per record.
-        let per_record = 2 * size_of::<(u32, u8, u32, usize)>()
+        let per_record = 2 * size_of::<DataUse>()
             + 1
             + 2 * size_of::<(u32, u32)>()
             + size_of::<(Option<UnresolvedReason>, bool)>();
@@ -905,45 +949,42 @@ impl Builder<'_, '_, '_> {
         set: &mut TableSet,
     ) -> Result<(), CfgStop> {
         let key_search = search_work(resolution.keys.len());
-        let mut ranges: Vec<(u32, u8, u32, usize)> = Vec::with_capacity(set.records.len() * 2);
+        if !set.bounds.is_empty() {
+            let searches = set.records.len() as u64 * search_work(set.bounds.len());
+            self.budget.charge_reserved_work(searches)?;
+        }
+        let mut ranges: Vec<DataUse> = Vec::with_capacity(set.records.len() * 2);
         for (position, record) in set.records.iter().enumerate() {
             for (start, end, kind) in record.ranges().into_iter().flatten() {
-                ranges.push((start, kind as u8, end, position));
+                // The address that the jump adds its index to, which two sites
+                // that read one table share whatever their bounds.
+                let base = match kind {
+                    DataKind::AddressTable => {
+                        start.wrapping_sub((set.low(record.site) as u32).wrapping_mul(4))
+                    }
+                    _ => start,
+                };
+                ranges.push((start, kind as u8, end, base, position));
             }
         }
         self.sort_paid(&mut ranges)?;
-        // One pass over the ranges, and one more to the end of each group.
+        // One pass in each direction.
         self.budget.charge_reserved_work(2 * ranges.len() as u64)?;
         // Intersecting ranges reject both tables unless they have the same
         // base and kind, which is one shared table read with each site's
-        // bound. A range meets another group when an earlier group reaches
-        // past its start, or when the next group starts before its end.
+        // bound. A range meets another table when one that starts before it
+        // reaches past its start, or one that starts after it does so before
+        // its end.
         let mut overlap = vec![false; set.records.len()];
-        let mut earlier_end = 0u32;
-        let mut group_end = 0u32;
-        let mut group = None;
-        let mut next = 0;
-        for index in 0..ranges.len() {
-            let (start, kind, end, position) = ranges[index];
-            if group != Some((start, kind)) {
-                earlier_end = earlier_end.max(group_end);
-                group = Some((start, kind));
-                group_end = 0;
-                while ranges
-                    .get(next)
-                    .is_some_and(|&(other, other_kind, _, _)| (other, other_kind) == (start, kind))
-                {
-                    next += 1;
-                }
-            }
-            group_end = group_end.max(end);
-            if earlier_end > start
-                || ranges
-                    .get(next)
-                    .is_some_and(|&(other, _, _, _)| other < end)
-            {
-                overlap[position] = true;
-            }
+        let mut ends = Extremes::default();
+        for &(start, kind, end, base, position) in &ranges {
+            overlap[position] |= ends.of_others((base, kind)) > start;
+            ends.add((base, kind), end);
+        }
+        let mut starts = Extremes::default();
+        for &(start, kind, end, base, position) in ranges.iter().rev() {
+            overlap[position] |= starts.of_others((base, kind)) > u32::MAX - end;
+            starts.add((base, kind), u32::MAX - start);
         }
         for (position, record) in set.records.iter_mut().enumerate() {
             if record.reason.is_some() {
@@ -990,11 +1031,11 @@ impl Builder<'_, '_, '_> {
         }
         // Prefix maximum of range ends, to test whether a target falls in
         // the data of any table that is still active.
-        ranges.retain(|&(_, _, _, position)| set.records[position].reason.is_none());
+        ranges.retain(|&(_, _, _, _, position)| set.records[position].reason.is_none());
         let mut reach_end = 0u32;
         let prefix: Vec<(u32, u32)> = ranges
             .iter()
-            .map(|&(start, _, end, _)| {
+            .map(|&(start, _, end, _, _)| {
                 reach_end = reach_end.max(end);
                 (start, reach_end)
             })
@@ -1058,8 +1099,43 @@ impl Builder<'_, '_, '_> {
     }
 }
 
+/// Start, kind and end of the data that a record reads, the base that its jump
+/// has written and the position of the record.
+type DataUse = (u32, u8, u32, u32, usize);
+
+/// The greatest value seen, with its group, and the greatest one of any other
+/// group. Zero for none.
+#[derive(Default)]
+struct Extremes {
+    group: (u32, u8),
+    most: u32,
+    of_others: u32,
+}
+
+impl Extremes {
+    fn add(&mut self, group: (u32, u8), value: u32) {
+        if group == self.group {
+            self.most = self.most.max(value);
+        } else if value > self.most {
+            self.of_others = self.most;
+            (self.group, self.most) = (group, value);
+        } else {
+            self.of_others = self.of_others.max(value);
+        }
+    }
+
+    /// The greatest value of a group other than `group`.
+    fn of_others(&self, group: (u32, u8)) -> u32 {
+        if group == self.group {
+            self.of_others
+        } else {
+            self.most
+        }
+    }
+}
+
 /// `len` file-backed bytes at `rva`, in the section of the jump.
-fn table_bytes<'a>(
+pub(super) fn table_bytes<'a>(
     image: &PeView<'a>,
     rva: u32,
     len: u32,

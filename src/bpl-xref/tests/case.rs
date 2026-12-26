@@ -495,27 +495,41 @@ fn the_answers_do_not_depend_on_the_order_or_repetition_of_the_sites() {
     );
 }
 
-/// Sites of every kind of answer, a structural map with labels, a mask, a
-/// map read from the bytes, two owners that disagree, an address that
-/// starts no jump, an address in table data and one past the code.
+/// `test eax, eax` and `test ecx, ecx`.
+const TEST_EAX: [u8; 2] = [0x85, 0xc0];
+const TEST_ECX: [u8; 2] = [0x85, 0xc9];
+
+/// An exported function at `bounded` that limits its selector with
+/// `cmp eax, 2; ja` and jumps through a table, and another 0x80 bytes before
+/// it that runs `test` and `je` straight to the jump. Returns the jump.
+fn two_owners(pe: &mut Pe, names: [&str; 2], bounded: u32, test: [u8; 2]) -> u32 {
+    let (other, jump) = (bounded - 0x80, bounded + 0xb);
+    pe.export(names[0], bounded).export(names[1], other);
+    // push ebp; mov ebp, esp; mov eax, [ebp+8]
+    let load = [0x55, 0x8b, 0xec, 0x8b, 0x45, 0x08];
+    pe.code(bounded, &load);
+    pe.code(bounded + 6, &[0x83, 0xf8, 0x02]);
+    short(pe, bounded + 9, 0x77, bounded + 0x70);
+    table_jump(pe, jump, 0x85, bounded + 0x40);
+    let bodies = [0x50, 0x60, 0x70].map(|at| bounded + at);
+    table(pe, bounded + 0x40, &[bodies[0], bodies[1], bodies[0]]);
+    returns(pe, &bodies);
+    pe.code(other, &load);
+    pe.code(other + 6, &test);
+    pe.code(other + 8, &[0x0f, 0x84]);
+    pe.code(other + 10, &(jump - (other + 14)).to_le_bytes());
+    pe.code(other + 14, &[0x5d, 0xc3]);
+    jump
+}
+
+/// Sites of every kind of answer, a structural map with labels, the union of
+/// two owners, a mask, a map read from the bytes, an address that starts no
+/// jump, an address in table data, one past the code, one without code and
+/// two owners that disagree.
 fn every_kind() -> (Vec<u8>, Vec<Va>) {
     let (mut pe, site) = exported(&[0x83, 0xc0, 0xde]);
-    pe.export("F1", 0x1300);
-    pe.export("F2", 0x1280);
-    pe.code(
-        0x1300,
-        &[0x55, 0x8b, 0xec, 0x8b, 0x45, 0x08, 0x83, 0xf8, 0x02],
-    );
-    short(&mut pe, 0x1309, 0x77, 0x1370);
-    table_jump(&mut pe, 0x130b, 0x85, 0x1340);
-    table(&mut pe, 0x1340, &[0x1350, 0x1360, 0x1350]);
-    returns(&mut pe, &[0x1350, 0x1360, 0x1370]);
-    pe.code(
-        0x1280,
-        &[0x55, 0x8b, 0xec, 0x8b, 0x45, 0x08, 0x85, 0xc0, 0x0f, 0x84],
-    );
-    pe.code(0x128a, &(0x130b_i32 - 0x128e).to_le_bytes());
-    pe.code(0x128e, &[0x5d, 0xc3]);
+    let united = two_owners(&mut pe, ["F1", "F2"], 0x1300, TEST_EAX);
+    let disagree = two_owners(&mut pe, ["G1", "G2"], 0x1900, TEST_ECX);
     pe.export("Mask", 0x1400);
     pe.code(
         0x1400,
@@ -529,7 +543,9 @@ fn every_kind() -> (Vec<u8>, Vec<Va>) {
     table_jump(&mut pe, 0x1608, 0x85, 0x1640);
     table(&mut pe, 0x1640, &[0x1650, 0x1660]);
     returns(&mut pe, &[0x1650, 0x1660, 0x1670]);
-    let sites = [site, 0x130b, 0x1409, 0x1608, 0x1100, 0x1140, 0x1fff, 0x1700];
+    let sites = [
+        site, united, 0x1409, 0x1608, 0x1100, 0x1140, 0x1fff, 0x1700, disagree,
+    ];
     (pe.build(), sites.iter().map(|&rva| va(rva)).collect())
 }
 
@@ -576,7 +592,7 @@ fn a_smaller_quota_only_turns_answers_into_not_analyzed() {
     let (data, sites) = every_kind();
     let full = outcomes_under(&data, &sites, |_| {});
     let count = |pattern: fn(&CaseOutcome) -> bool| full.iter().filter(|o| pattern(o)).count();
-    assert_eq!(count(|o| matches!(o, CaseOutcome::Map(_))), 3, "{full:?}");
+    assert_eq!(count(|o| matches!(o, CaseOutcome::Map(_))), 4, "{full:?}");
     assert_eq!(
         count(|o| matches!(o, CaseOutcome::OwnersDisagree { .. })),
         1,
@@ -894,11 +910,45 @@ fn bypassed(exported_f1: bool) -> Pe {
 
 #[test]
 fn owners_that_conflict_disagree_and_no_window_reads_past_them() {
-    let data = bypassed(true).build();
+    let mut pe = Pe::new();
+    let site = two_owners(&mut pe, ["F1", "F2"], 0x1100, TEST_ECX);
     assert_eq!(
-        printed(&data, &[0x110b], None),
-        "40110b: owners disagree (0x00401100 or 0x00401000)\n"
+        printed(&pe.build(), &[site], None),
+        "40110b: owners disagree (0x00401100 or 0x00401080)\n"
     );
+}
+
+#[test]
+fn the_values_of_two_owners_with_a_bound_each_are_united() {
+    for trap in [false, true] {
+        let mut pe = Pe::new();
+        let site = two_owners(&mut pe, ["F1", "F2"], 0x1100, TEST_EAX);
+        if trap {
+            // into / pop ebp / ret, where the default of F1 goes
+            pe.code(0x1170, &[0xce, 0x5d, 0xc3]);
+        }
+        // The map has the doubts of every start that gives it values.
+        let doubt = match trap {
+            true => {
+                "    evidence: the flow of 0x00401100 does not follow the code after an \
+                 interrupt or a trap, which may reach the jump with other values\n"
+            }
+            false => "",
+        };
+        assert_eq!(
+            printed(&pe.build(), &[site], None),
+            format!(
+                "0x0040110b case on eax (0..2), jump table 0x00401140\n\
+                 \x20   evidence: reached from 0x00401080 (0..0) and 0x00401100 (0..2), \
+                 not proven exclusive\n\
+                 {doubt}\
+                 \x20   bound from every path into the jump in the flow of each start\n\
+                 \x20   0, 2 -> 0x00401150\n\
+                 \x20   1 -> 0x00401160\n\
+                 \x20   other values -> 0x0040108e or 0x00401170\n"
+            )
+        );
+    }
 }
 
 #[test]
@@ -1051,6 +1101,10 @@ fn only_an_exclusive_owner_gives_a_map_without_evidence() {
                 }
                 CaseEvidence::Unanchored { .. } => {
                     assert!(matches!(claim.owner, OwnerClaim::NotRecovered { .. }))
+                }
+                CaseEvidence::United { gap } => {
+                    assert_eq!(gap, None);
+                    assert!(matches!(claim.owner, OwnerClaim::Conflict { .. }));
                 }
             }
             if exclusive {

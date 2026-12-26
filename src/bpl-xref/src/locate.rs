@@ -403,6 +403,8 @@ struct Seen {
     /// The flow refused a table for its bound, and no quota weakened it, so
     /// its extension may bound the table.
     extendable: bool,
+    /// The refused extension of the flow holds the jump at the address.
+    contested: bool,
     fact: Fact,
     /// The operand field that starts at the address inside the instruction
     /// that holds it, for the claims of operand sites.
@@ -420,6 +422,7 @@ fn unseen() -> Seen {
         reliability: Reliability::Unreliable,
         open: None,
         extendable: false,
+        contested: false,
         fact: Fact::Pending,
         operand: None,
     }
@@ -1716,6 +1719,23 @@ impl<'a> Locator<'a> {
         offsets: &mut Vec<u32>,
     ) -> std::result::Result<(), CfgError> {
         let start = self.index.starts()[members[0].position as usize];
+        let base = self.image.image_base().0;
+        let mut read = Ok(());
+        // Every table jump of a flow is in one of the two lists.
+        let contest = &mut |refused: &Flow, budget: &mut CfgBudget<'_>| {
+            let tables = refused.jump_tables.iter().map(|table| table.site_rva);
+            let others = refused.unresolved.iter().map(|edge| edge.site_rva);
+            let count = (refused.jump_tables.len() + refused.unresolved.len()) as u64;
+            let work = count.saturating_mul(search_work(members.len()));
+            read = budget.charge_work(work, WorkKind::Query);
+            for site in tables.chain(others).filter(|_| read.is_ok()) {
+                let rva = |member: &Member| (planned[member.planned as usize].va.0 - base) as u32;
+                if let Ok(at) = members.binary_search_by_key(&site, rva) {
+                    let item = &mut planned[members[at].planned as usize];
+                    item.seen[usize::from(members[at].slot)].contested = true;
+                }
+            }
+        };
         let (flow, _) = cache.get_extended(
             self.image,
             self.index,
@@ -1723,14 +1743,15 @@ impl<'a> Locator<'a> {
             start.va,
             self.profile,
             budget,
+            contest,
         )?;
         // The reliability, the exhaustiveness and the block search of every
         // member are paid before any of them runs.
         let work = (flow.unresolved.len() as u64)
             .saturating_add(flow.exhaustive_work())
             .saturating_add((members.len() as u64).saturating_mul(member_work(flow)));
-        let charged = budget
-            .charge_work(work, WorkKind::Query)
+        let charged = read
+            .and_then(|()| budget.charge_work(work, WorkKind::Query))
             .map_err(|stop| stop.resource());
         let via = Via {
             flow: flow.key,
@@ -1776,7 +1797,6 @@ impl<'a> Locator<'a> {
                 return Ok(());
             }
         };
-        let base = self.image.image_base().0;
         let mut at = 0usize;
         while at < members.len() {
             let va = planned[members[at].planned as usize].va;
@@ -2227,6 +2247,7 @@ fn with_evidence<T>(
         reliable: false,
         open: None,
         extendable: false,
+        contested: false,
         says: Says::NotCovered,
         operand: None,
     }; 2 * MAX_CANDIDATES];
@@ -2246,6 +2267,7 @@ fn with_evidence<T>(
             reliable: seen.reliability == Reliability::Reliable,
             open: seen.open,
             extendable: seen.extendable,
+            contested: seen.contested,
             says,
             operand: seen.operand,
         };
@@ -2365,6 +2387,7 @@ mod tests {
             fact: Fact::Pending,
             operand: None,
             extendable: false,
+            contested: false,
         };
         let mut item = Planned {
             va: Va(0x40_1010),
@@ -2391,6 +2414,7 @@ mod tests {
                 fact,
                 operand: None,
                 extendable: false,
+                contested: false,
             };
         }
         item

@@ -579,7 +579,9 @@ pub(crate) enum Ended {
     /// No table lacked a bound, so the flow is the one without the extension.
     #[default]
     Same,
-    /// By its rules, or by a limit that no budget changes. The flow is empty.
+    Accepted,
+    /// By its rules, or by a limit that no budget changes. The flow has the
+    /// bounds found until then and proves nothing, or is empty without any.
     Refused,
     /// By a quota, in any phase.
     Stopped,
@@ -595,7 +597,9 @@ pub(crate) struct Extension {
 }
 
 /// Descriptor of a confirmed jump table. The value-to-target map is not
-/// stored; it is read again from the image when a consumer needs it.
+/// stored; it is read again from the image when a consumer needs it. In an
+/// extended flow, the values of a table with a [`RegionBound`] start at its
+/// `low`, its chain is the jump alone, and its default is 0.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct JumpTable {
     pub site_rva: u32,

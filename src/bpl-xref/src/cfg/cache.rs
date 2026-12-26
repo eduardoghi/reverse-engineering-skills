@@ -59,6 +59,7 @@ pub struct ExtensionStats {
     pub asked: u64,
     /// Constructions with the extension, by how they ended. The ones without
     /// a table to bound are not here.
+    pub accepted: u64,
     pub refused: u64,
     pub stopped: u64,
     /// Requests answered by a refusal already known.
@@ -96,8 +97,8 @@ pub struct FlowCache {
     /// then on.
     bounds: Vec<Vec<RegionBound>>,
     recent_evictions: VecDeque<FlowKey>,
-    /// Keys whose extension was refused by its rules, never by a quota.
-    /// Forgetting one only costs its construction again.
+    /// Keys whose extension was refused by its rules, never by a quota, and
+    /// left no flow. Forgetting one only costs its construction again.
     refusals: VecDeque<FlowKey>,
     scratch: Option<Flow>,
     scratch_bounds: Vec<RegionBound>,
@@ -387,7 +388,9 @@ impl FlowCache {
             extend: false,
             ..options
         };
-        let (flow, _) = self.get_extended(image, index, imports, start, options, budget)?;
+        let contest = &mut |_: &Flow, _: &mut CfgBudget<'_>| {};
+        let (flow, _) =
+            self.get_extended(image, index, imports, start, options, budget, contest)?;
         Ok(flow)
     }
 
@@ -395,6 +398,11 @@ impl FlowCache {
     /// what the regions of the flow proved, by site. A flow whose extension
     /// is refused is the one without it, since the claims of the other sites
     /// read it too.
+    ///
+    /// `contest` reads the flow of an extension that is refused after it found
+    /// a bound. It proves nothing, but a jump that it holds is not proven to be
+    /// of another start alone.
+    #[allow(clippy::too_many_arguments)]
     pub fn get_extended<'b>(
         &'b mut self,
         image: &PeView<'_>,
@@ -403,6 +411,7 @@ impl FlowCache {
         start: Va,
         options: FlowOptions,
         budget: &mut CfgBudget<'_>,
+        contest: &mut dyn FnMut(&Flow, &mut CfgBudget<'_>),
     ) -> Result<(&'b Flow, &'b [RegionBound]), CfgError> {
         if image.id() != index.image_id() || image.id() != imports.image_id() {
             return Err(CfgError::ImageMismatch);
@@ -414,7 +423,7 @@ impl FlowCache {
             options,
         };
         let slot = if options.extend {
-            self.fetch_extended(image, index, imports, key, budget)?
+            self.fetch_extended(image, index, imports, key, budget, contest)?
         } else {
             self.fetch(image, index, imports, key, budget)?
         };
@@ -484,6 +493,7 @@ impl FlowCache {
         imports: &ImportTable<'_>,
         key: FlowKey,
         budget: &mut CfgBudget<'_>,
+        contest: &mut dyn FnMut(&Flow, &mut CfgBudget<'_>),
     ) -> Result<Slot, CfgError> {
         let plain = FlowKey {
             options: FlowOptions {
@@ -516,13 +526,22 @@ impl FlowCache {
             stats.work += budget.session_work().saturating_sub(before);
             match ended {
                 Ended::Same => flow.key = plain,
+                Ended::Accepted => stats.accepted += 1,
                 Ended::Stopped => stats.stopped += 1,
                 Ended::Refused => stats.refused += 1,
             }
             if ended != Ended::Refused {
                 return Ok(self.store(flow, extension.bounds, budget));
             }
-            self.remember(key, budget);
+            if flow.blocks.is_empty() {
+                self.remember(key, budget);
+            } else {
+                // Not remembered, since the next request reads it too.
+                contest(&flow, budget);
+                let bytes = flow.live_bytes;
+                drop((flow, extension));
+                budget.release_retained(bytes, FaultSite::CacheScratch);
+            }
         }
         let (flow, _) = self.build(image, index, imports, plain, budget)?;
         Ok(self.store(flow, Vec::new(), budget))

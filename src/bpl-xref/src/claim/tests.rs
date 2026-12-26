@@ -50,6 +50,7 @@ fn candidate(via: Via, reliable: bool, open: Option<UnresolvedReason>, says: Say
         reliable,
         open,
         extendable: false,
+        contested: false,
         says,
         operand: None,
     }
@@ -591,6 +592,34 @@ fn a_competitor_that_is_not_exhaustive_excludes_nothing() {
     );
     assert!(both.owner.is_exclusive(), "{both:?}");
     assert!(!both.site.is_omitted(), "{both:?}");
+}
+
+/// A refused extension that holds the jump is a doubt of any other start,
+/// whatever its own strength, and no start that reaches the jump.
+#[test]
+fn a_refused_extension_that_holds_the_jump_is_only_a_doubt() {
+    let winner = exact(0x40_1008, MEDIUM, START);
+    let other = Va(0x40_1000);
+    for bits in [WEAK, MEDIUM, STRONG] {
+        // The flow without the extension does not get to the jump.
+        let refused = Candidate {
+            contested: true,
+            ..open(other.0, bits, Says::NotCovered)
+        };
+        let claim = decide_jump(&evidence(SITE, &[winner, refused], false));
+        assert_eq!(
+            claim.owner,
+            OwnerClaim::Reached {
+                start: Va(0x40_1008),
+                strength: Strength::Medium,
+                link: Link::Flow,
+                gap: Gap::WeakCover { other },
+            }
+        );
+        let reaching: Vec<Va> = claim.site.exact.into_iter().flatten().collect();
+        assert_eq!(reaching, [Va(0x40_1008)]);
+        assert_eq!((claim.site.weak, claim.site.contested), (None, Some(other)));
+    }
 }
 
 #[test]
@@ -1385,7 +1414,8 @@ fn only_a_claim_that_denies_the_site_turns_a_second_examination_down() {
     let jump = |site| JumpClaim {
         site,
         exact: [None; MAX_CANDIDATES],
-        weak: Some(by),
+        weak: None,
+        contested: Some(by),
     };
     for claim in denying {
         assert!(claim.denies() && jump(claim).denies(), "{claim:?}");

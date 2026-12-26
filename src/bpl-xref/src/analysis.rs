@@ -1660,6 +1660,7 @@ impl Flows<'_, '_> {
             start,
             FlowOptions::EXTENDED,
             cfg,
+            &mut |_, _| {},
         )
     }
 }
@@ -2425,19 +2426,19 @@ mod tests {
 
     /// A function at 0x401404 that only a call reaches and that no end of a
     /// function precedes, with a `jmp` through a table whose bytes show a bound
-    /// that the flow reaches the `jmp` without. With `mask` the bytes show a
-    /// mask instead, which gives no map. With `shared`, four more bytes come
-    /// before the function and a second such start is at its first
+    /// that the flow reaches the `jmp` without, with any value. With `mask` the
+    /// bytes show a mask instead, which gives no map. With `shared`, four more
+    /// bytes come before the function and a second such start is at its first
     /// instruction, so that both reach the `jmp`. Gives the image and the
     /// address of the `jmp`.
     fn called_switch(shared: bool, mask: bool) -> (Vec<u8>, Va) {
         const FIRST: u32 = 0x1404;
         let start = FIRST + if shared { 4 } else { 0 };
         let va = |rva: u32| (0x40_0000 + rva).to_le_bytes();
-        // push ebp; mov ebp, esp; test eax, eax; je to the jmp; cmp eax, 1;
+        // push ebp; mov ebp, esp; test ecx, ecx; je to the jmp; cmp eax, 1;
         // ja, or and eax, 1; nop; nop; jmp [eax*4+table]; pop ebp; ret;
         // pop ebp; ret.
-        let mut code = vec![0x55, 0x8b, 0xec, 0x85, 0xc0, 0x74, 0x05];
+        let mut code = vec![0x55, 0x8b, 0xec, 0x85, 0xc9, 0x74, 0x05];
         code.extend_from_slice(if mask {
             &[0x83, 0xe0, 0x01, 0x90, 0x90]
         } else {
