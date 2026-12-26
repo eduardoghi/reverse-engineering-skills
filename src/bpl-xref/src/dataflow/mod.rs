@@ -77,11 +77,15 @@ mod transfer;
 mod tests;
 
 pub use census::Census;
+#[cfg(test)]
+pub(crate) use defs::LOST_AS_LOADS;
 pub use defs::{
     Arguments, DEFINITION_WORK_PER_FLOW, DEFINITION_WORK_PER_INSTRUCTION, DEFINITIONS, DefSite,
     DefSites, DefinitionStats, Definitions, Origin, Reaching, Unfollowed, definition_ceiling,
 };
-pub(crate) use defs::{Asked, Closing, Defined, DefinitionBuffers, Wants, most_loads};
+pub(crate) use defs::{
+    Asked, Closing, Defined, DefinitionBuffers, Listing, Past, Positions, Wants, most_loads,
+};
 pub use domain::{
     EAX, EBP, EBX, ECX, EDI, EDX, ESI, ESP, GPRS, Gpr, Kind, OriginKind, Part, SET_ATOMS, SetId,
     Sets, VALUE_HEIGHT, Value,

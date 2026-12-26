@@ -11,6 +11,7 @@ use crate::symbols::Relocations;
 use crate::values::DefEvidence;
 use crate::values::local::LocalQuery;
 
+mod places;
 mod received;
 mod typed;
 mod variables;
@@ -1992,11 +1993,6 @@ fn an_answer_inside_a_constructor_assumes_its_frame() {
         .names()
         .filter(|&name| name != "constructor-frame")
         .collect();
-    // No answer of a call rests on what the frame keeps, so these are no names to refuse.
-    for name in ["private-locals", "upward-blocks", "stack-below-locals"] {
-        assert_eq!(Assumptions::named(name), None);
-        assert!(!others.contains(&name));
-    }
     for ((start, site), level, rows) in asked {
         let seen = one(&[&file], site, &VcallOptions::default());
         assert_eq!((seen.level, &seen.rows), (level, &rows));

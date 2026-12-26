@@ -1,4 +1,4 @@
-//! What last changed the stack position that a load reads.
+//! What last changed the stack position that a load reads, asked alone, for the tests.
 //!
 //! The answer comes from a pass of its own over the flow that the dataflow solved
 //! ([`crate::dataflow::frame`]), so it exists also where the value is unknown. A function without a
@@ -43,10 +43,6 @@ pub(crate) struct LocalAnswer {
     program: ProgramSet,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "no command asks for the stack positions yet")
-)]
 impl LocalAnswer {
     fn without(refusal: LocalRefusal) -> Self {
         LocalAnswer {

@@ -64,6 +64,13 @@ pub trait TraceReader {
     /// asks once.
     fn wants(&mut self, target: Target, budget: &mut Budget) -> Result<bool>;
 
+    /// The hypotheses and the suppositions under which the lists go on through the places of the
+    /// frame whose value the dataflow does not know ([`crate::dataflow::Origin::Stored`]).
+    /// Without them they end there. The answer is the same for all the lists of a reader.
+    fn past(&self) -> Option<(HypothesisSet, ProgramSet)> {
+        None
+    }
+
     /// Reads what there is of a function. An error ends the lists.
     fn read(&mut self, traced: Traced<'_>, budget: &mut Budget) -> Result<()>;
 }
@@ -134,7 +141,9 @@ impl Trace {
             .collect();
         for (_, origin) in &self.origins {
             match origin {
-                Origin::Load { base, .. } | Origin::Held { entry: base, .. } => reads.push(*base),
+                Origin::Load { base, .. }
+                | Origin::Held { entry: base, .. }
+                | Origin::Stored { value: base, .. } => reads.push(*base),
                 Origin::Call {
                     arguments: Some(arguments),
                     ..

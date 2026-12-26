@@ -606,13 +606,20 @@ fn a_variable_is_named_after_its_middle_function_was_answered() {
     let mut made = Shapes::new();
     let (shape, slot) = (made.own[SHAPE], made.slot);
     made.hand(shape);
+    const NOPS: Code<'static> = Bytes(&[0x90; 32]);
     // mov esi, eax, and mov eax, esi before the call of the function after it
     let (keep, give) = (Bytes(&[0x89, 0xc6]), Bytes(&[0x89, 0xf0]));
     let (middle, first) = made.function(&[keep, TABLE, BY_EDX, give, Call(0), RET]);
     let after = made.package.here() - 1;
     let mut sites = vec![first];
-    sites.extend((0..FUNCTION_LOT).map(|_| made.site()));
-    let (start, site) = made.function(&[TABLE, BY_EDX, RET]);
+    // The shortest functions go first, and these fill the lot of the first one.
+    let long = [Address(EAX_CELL, slot), VALUE, TABLE, BY_EDX, NOPS, RET];
+    for _ in 0..FUNCTION_LOT {
+        let (other, site) = made.function(&long);
+        made.package.export(&format!("@App@F{other:x}$qqrv"), other);
+        sites.push(site);
+    }
+    let (start, site) = made.function(&[TABLE, BY_EDX, NOPS, NOPS, RET]);
     made.package.patch(after - 4, start.wrapping_sub(after));
     let caller = [Address(EAX_CELL, slot), VALUE, Call(middle), RET];
     let (caller, _) = made.function(&caller);

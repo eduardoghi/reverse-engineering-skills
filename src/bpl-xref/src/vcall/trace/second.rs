@@ -119,6 +119,7 @@ pub(in crate::vcall) fn may_read(open: Open, options: &VcallOptions) -> bool {
     let needed = match open {
         Open::Callers => CLOSED,
         Open::Variable => ProgramSet::of(Supposition::Declared),
+        Open::Place => ProgramSet::of(Supposition::PrivateLocals),
     };
     needed.is_subset(options.accepted.program)
 }
@@ -246,7 +247,7 @@ impl Second {
         for (one, needs) in asked.iter().zip(&mut needs) {
             // Another one was looked at above.
             let facts = first.sites[self.sites[one.at].0].1.facts;
-            let through = facts.is_some_and(|facts| facts.open == Some(Open::Variable));
+            let through = facts.is_some_and(|facts| facts.open != Some(Open::Callers));
             if let Needs::Callers(params) = needs
                 && through
                 && params.iter().next().is_some()

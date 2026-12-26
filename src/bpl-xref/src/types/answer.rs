@@ -155,6 +155,9 @@ pub enum Unknown {
     /// The value is that of a variable of another module, whose type no file
     /// gives ([`super::Variable`]).
     ImportedVariable,
+    /// The value came from a place of the frame that the dataflow lost
+    /// ([`crate::dataflow::Unfollowed::Lost`]).
+    LostPlace,
     /// The routine receives neither an object nor a class.
     NoSelf,
     /// The routine does not take `Self` in a register, or nothing says that
@@ -487,6 +490,7 @@ impl From<Unfollowed> for Unknown {
     fn from(why: Unfollowed) -> Self {
         match why {
             Unfollowed::Frame => Unknown::Frame,
+            Unfollowed::Lost | Unfollowed::Unread(_) => Unknown::LostPlace,
             Unfollowed::Address => Unknown::Address,
             Unfollowed::Calculated => Unknown::Calculated,
             Unfollowed::Clobbered => Unknown::Clobbered,

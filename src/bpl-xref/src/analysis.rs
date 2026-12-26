@@ -57,6 +57,7 @@ use crate::sites::{BranchIndex, parent_exhaustion};
 use crate::sorting::{sort_by_key, sort_held, sort_room};
 use crate::strings::{StringCatalog, catalog, safe_budgeted};
 use crate::symbols::{ExportTable, ImportTable, ImportTarget};
+#[cfg(test)]
 use crate::values::local::{LocalAnswer, LocalQuery, answer_locals};
 use crate::values::{
     self, Buffers, DefinitionAnswer, DefinitionQuery, Load, TraceReader, Traced, VALUE_BATCH,
@@ -1323,10 +1324,7 @@ impl<'a, 'p> Analysis<'a, 'p> {
     /// What the loads of `queries` find in the stack positions that they read, in the order of
     /// the queries, each function asked once as in [`Analysis::definitions`]. The queries after a
     /// cumulative quota of the session are answered with that quota.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "no command asks for the stack positions yet")
-    )]
+    #[cfg(test)]
     pub(crate) fn locals(
         &mut self,
         queries: &[LocalQuery],
@@ -1422,6 +1420,7 @@ impl<'a, 'p> Analysis<'a, 'p> {
             index: self.code_index.as_ref().unwrap(),
         };
         let mut buffers = values::TraceBuffers::new();
+        let past = reader.past();
         let mut stop = None;
         for queries in sites.chunk_by(|one, two| one.function == two.function) {
             let refusal = match stop {
@@ -1433,6 +1432,7 @@ impl<'a, 'p> Analysis<'a, 'p> {
                     cfg,
                     queries,
                     &mut |target, budget| reader.wants(target, budget),
+                    past,
                     &mut buffers,
                 )
                 .map_err(AnalysisError::Flow)?,

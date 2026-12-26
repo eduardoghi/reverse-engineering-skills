@@ -158,16 +158,9 @@ impl Assumptions {
         values: HypothesisSet::EMPTY,
         program: ProgramSet::EMPTY,
     };
-    /// Those that an answer of a call may need. No answer here reads what the frame keeps, so the
-    /// three that only such a reading rests on have no name for the caller. They are the ones left
-    /// out, and not the others listed, so that a new supposition is never missing here.
     pub const ALL: Assumptions = Assumptions {
         values: HypothesisSet::ALL,
-        program: ProgramSet::ALL.without(
-            ProgramSet::of(Supposition::PrivateLocals)
-                .union(ProgramSet::of(Supposition::UpwardBlocks))
-                .union(ProgramSet::of(Supposition::StackBelowLocals)),
-        ),
+        program: ProgramSet::ALL,
     };
 
     fn program(program: ProgramSet) -> Self {
@@ -224,9 +217,8 @@ impl Assumptions {
                 ..Self::NONE
             });
         value.or_else(|| {
-            Self::ALL
-                .program
-                .iter()
+            Supposition::ALL
+                .into_iter()
                 .find(|one| one.as_str() == name)
                 .map(|one| Self::program(ProgramSet::of(one)))
         })
@@ -735,8 +727,12 @@ fn solve<T>(
                 Some(cause) => Err(cause),
                 None => match ObjectReader::new(&classes, methods, analysis.budget()) {
                     Ok(objects) => {
+                        let accepted = options.accepted;
+                        let past = second::may_read(Open::Place, options)
+                            .then_some((accepted.values, accepted.program));
                         let wanted = second::may_read(Open::Variable, options);
-                        Ok(again.insert(objects.with_variables(wanted)))
+                        let objects = objects.with_variables(wanted).with_places(past);
+                        Ok(again.insert(objects))
                     }
                     Err(error) => Err(quota(error)?),
                 },

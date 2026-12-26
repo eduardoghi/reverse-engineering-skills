@@ -17,7 +17,7 @@ use super::{Alt, Basis, Declaration, EntryReader, Type, TypeAnswer, TypeEvidence
 use crate::abi::Target;
 use crate::classes::ClassWorld;
 use crate::dataflow::{DefSite, EAX, ECX, EDX, Gpr, Part};
-use crate::dataflow::{Origin, Reaching};
+use crate::dataflow::{HypothesisSet, Origin, Reaching, Unfollowed};
 use crate::images::ImageVa;
 use crate::methods::MethodWorld;
 use crate::program::{ProgramSet, Supposing};
@@ -53,6 +53,7 @@ pub struct ObjectReader<'w, 's, 'a> {
     fields: Fields,
     routines: Routines,
     variables: Variables<'a>,
+    past: Option<(HypothesisSet, ProgramSet)>,
     answers: Answers,
     nodes: Vec<Node>,
     /// The definitions that read each one, as pairs in order.
@@ -174,6 +175,7 @@ impl<'w, 's, 'a> ObjectReader<'w, 's, 'a> {
             fields: Fields::new(classes, budget)?,
             routines: Routines::default(),
             variables: Variables::default(),
+            past: None,
             answers: Answers::default(),
             nodes: Vec::new(),
             users: Vec::new(),
@@ -188,6 +190,18 @@ impl<'w, 's, 'a> ObjectReader<'w, 's, 'a> {
     pub fn with_variables(mut self, wanted: bool) -> Self {
         self.variables.wanted = wanted;
         self
+    }
+
+    /// Under what the lists go on through the places of the frame that the
+    /// dataflow lost, for who reads them for it
+    /// ([`crate::values::TraceReader::past`]).
+    pub fn with_places(mut self, past: Option<(HypothesisSet, ProgramSet)>) -> Self {
+        self.past = past;
+        self
+    }
+
+    pub fn past(&self) -> Option<(HypothesisSet, ProgramSet)> {
+        self.past
     }
 
     pub fn entries(&self) -> &EntryReader<'w, 's, 'a> {
@@ -505,6 +519,23 @@ impl<'w, 's, 'a> ObjectReader<'w, 's, 'a> {
                     ..Basis::FILES
                 }));
             }
+            Origin::Stored {
+                ref value,
+                nil,
+                reach,
+                program,
+                ..
+            } => {
+                let mut held = self.found(trace, value, budget)?;
+                if nil {
+                    held = held.join(TypeAnswer::proven(Type::NIL, Basis::FILES));
+                }
+                step.add(held.under(Basis {
+                    reach,
+                    program,
+                    ..Basis::FILES
+                }));
+            }
             Origin::Call { ref arguments, .. } => match arguments {
                 Some(arguments) => {
                     let role = self.nodes[at].role;
@@ -512,6 +543,9 @@ impl<'w, 's, 'a> ObjectReader<'w, 's, 'a> {
                 }
                 None => step.stop(Unknown::NoResult),
             },
+            Origin::Unfollowed(Unfollowed::Unread(cause)) => {
+                step.add(TypeAnswer::incomplete(cause));
+            }
             Origin::Unfollowed(why) => step.stop(why.into()),
         }
         Ok(step)
@@ -632,7 +666,12 @@ impl Step {
 /// The register whose type gives that of `origin`.
 fn needed(origin: &Origin, role: Role) -> Option<&Reaching> {
     match (origin, role) {
-        (Origin::Load { base, .. } | Origin::Held { entry: base, .. }, _) => Some(base),
+        (
+            Origin::Load { base, .. }
+            | Origin::Held { entry: base, .. }
+            | Origin::Stored { value: base, .. },
+            _,
+        ) => Some(base),
         (
             Origin::Call {
                 arguments: Some(arguments),

@@ -147,10 +147,6 @@ impl ProgramSet {
         ProgramSet(self.0 | other.0)
     }
 
-    pub const fn without(self, other: ProgramSet) -> Self {
-        ProgramSet(self.0 & !other.0)
-    }
-
     pub const fn contains(self, supposition: Supposition) -> bool {
         self.0 & supposition.bit() != 0
     }

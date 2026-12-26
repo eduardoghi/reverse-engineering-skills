@@ -75,6 +75,7 @@ use std::collections::BinaryHeap;
 
 use super::domain::{EBP, EDX, ESP, GPRS, Gpr, Part};
 use super::effects::{CallEffects, CallFlow, CallSummary, UNKNOWN_CALL};
+use super::frame::events::Noting;
 use super::hypotheses::HypothesisSet;
 use super::points::{Finder, Located, locate_work};
 use super::solve::{self, Meter, Program, VisitOrder};
@@ -86,12 +87,17 @@ use crate::cfg::{
     sort_work,
 };
 use crate::locate::Exhaustion;
+use crate::semantics::notes::Note;
 use crate::sorting::sort_held;
 use crate::x86::Instruction;
 use crate::{PeView, Va};
 
+#[cfg(test)]
+pub(crate) use close::LOST_AS_LOADS;
+#[cfg(test)]
+pub(super) use close::agrees;
 pub use close::{Arguments, Origin, Reaching, Unfollowed};
-pub(crate) use close::{Closing, Wants};
+pub(crate) use close::{Closing, Past, Positions, Wants};
 
 /// Most definitions that an answer lists. With more of them the register is unknown. Every
 /// register of every block keeps as many, and each one may bring another visit of the block.
@@ -149,7 +155,6 @@ pub enum Definitions {
 
 impl Definitions {
     /// The definitions `sites`, distinct and sorted, or unknown past the limit.
-    #[cfg(test)]
     pub(crate) fn of(sites: &[DefSite]) -> Self {
         match sites {
             &[site] => Definitions::One(site),
@@ -911,6 +916,15 @@ pub(crate) struct DefinitionBuffers {
     pub(crate) loads: Vec<Loaded>,
 }
 
+/// What makes the list of a query.
+pub(crate) struct Listing<'l, 'w> {
+    pub(crate) closing: &'l mut Closing,
+    pub(crate) relocations: &'l RelocationIndex,
+    pub(crate) wants: &'l mut Wants<'w>,
+    /// `None` for a list that ends at the places of the frame that the dataflow lost.
+    pub(crate) past: Option<Past<'l>>,
+}
+
 impl Observe for Finder<'_> {
     fn instruction(&mut self, block: usize, instruction: &Instruction) {
         Finder::instruction(self, block, instruction);
@@ -927,7 +941,7 @@ impl Solution {
         image: &PeView<'_>,
         flow: &Flow,
         points: &mut DefinitionBuffers,
-        closing: Option<(&mut Closing, &RelocationIndex, &mut Wants<'_>)>,
+        closing: Option<Listing<'_, '_>>,
         stats: &mut DefinitionStats,
     ) -> Result<Result<(), Exhaustion>, CfgError> {
         if flow.key != self.key || flow.blocks.len() != self.states.len() {
@@ -940,13 +954,20 @@ impl Solution {
             .map(|block| u64::from(block.instruction_count))
             .sum();
         let asked = points.asked.len() as u64;
+        // The notes that the pass over the frame needs.
+        let noted = closing
+            .as_ref()
+            .is_some_and(|closing| closing.past.is_some());
+        let noted = if noted { instructions } else { 0 };
         let work = locate_work(instructions, points.vas.len())
-            .saturating_add(asked.saturating_mul(ASKED_WORK));
+            .saturating_add(asked.saturating_mul(ASKED_WORK))
+            .saturating_add(noted);
         if let Err(stop) = budget.charge_work(work, WorkKind::Query) {
             return Ok(Err(quota(stop)));
         }
         let bytes = super::program_bytes(flow, instructions)
-            .saturating_add(solver_bytes(flow.blocks.len() as u64, asked));
+            .saturating_add(solver_bytes(flow.blocks.len() as u64, asked))
+            .saturating_add(noted.saturating_mul(size_of::<Note>() as u64));
         if let Err(stop) = budget.reserve_temp(bytes) {
             return Ok(Err(quota(stop)));
         }
@@ -961,67 +982,97 @@ impl Solution {
             solution: self,
         };
         let mut finder = Finder::new(&points.vas, &mut points.located);
-        let run = super::program(&mut meter, image, flow, &applied, instructions, &mut finder)
-            .and_then(|program| {
-                let solved = solve_definitions(
+        let mut noting = Noting {
+            notes: Vec::with_capacity(noted as usize),
+            other: &mut finder,
+        };
+        let decoded = match noted {
+            0 => super::program(
+                &mut meter,
+                image,
+                flow,
+                &applied,
+                instructions,
+                noting.other,
+            ),
+            _ => super::program(&mut meter, image, flow, &applied, instructions, &mut noting),
+        };
+        let notes = noting.notes;
+        let run = decoded.and_then(|program| {
+            let solved = solve_definitions(
+                &program,
+                &program.summaries,
+                image.image_base().0,
+                VisitOrder::ReversePostorder,
+                finder.located(),
+                &points.asked,
+                &mut points.found,
+                &mut meter,
+            )
+            .map_err(Stop::Exhausted)?;
+            if points.follow {
+                let mut apart = FlowMeter {
+                    budget: &mut *meter.budget,
+                    ceiling: u64::MAX,
+                    spent: 0,
+                    memory: u64::MAX,
+                };
+                let run = follow_loads(
                     &program,
                     &program.summaries,
                     image.image_base().0,
-                    VisitOrder::ReversePostorder,
-                    finder.located(),
-                    &points.asked,
-                    &mut points.found,
-                    &mut meter,
-                )
-                .map_err(Stop::Exhausted)?;
-                if points.follow {
-                    let mut apart = FlowMeter {
-                        budget: &mut *meter.budget,
-                        ceiling: u64::MAX,
-                        spent: 0,
-                        memory: u64::MAX,
-                    };
-                    let run = follow_loads(
-                        &program,
-                        &program.summaries,
-                        image.image_base().0,
-                        &solved,
-                        &points.found,
-                        &mut points.loads,
-                        &mut apart,
-                    );
-                    stats.load_work += apart.spent;
-                    stats.loads += points.loads.len() as u64;
-                    run.map_err(Stop::Exhausted)?;
-                }
-                if let Some((closing, relocations, wants)) = closing {
-                    let mut apart = FlowMeter {
-                        budget: &mut *meter.budget,
-                        ceiling: u64::MAX,
-                        spent: 0,
-                        memory: u64::MAX,
-                    };
-                    let before = apart.budget.parent_mut().used().work;
-                    let end = |at: usize| {
-                        let block = &flow.blocks[at];
-                        block.start_rva + u32::from(block.len)
-                    };
-                    let read = close::Read {
-                        program: &program,
-                        calls: &flow.calls,
-                        relocations,
-                        base: image.image_base().0,
-                        solved: &solved,
-                        solution: self,
-                        ends: &end,
-                    };
-                    let run = close::close(&read, &points.found, closing, wants, &mut apart);
-                    stats.close_work += apart.budget.parent_mut().used().work - before;
-                    stats.origins += closing.origins.len() as u64;
-                    run?;
-                }
-                Ok(solved.visits)
-            });
+                    &solved,
+                    &points.found,
+                    &mut points.loads,
+                    &mut apart,
+                );
+                stats.load_work += apart.spent;
+                stats.loads += points.loads.len() as u64;
+                run.map_err(Stop::Exhausted)?;
+            }
+            if let Some(listing) = closing {
+                let Listing {
+                    closing,
+                    relocations,
+                    wants,
+                    mut past,
+                } = listing;
+                let mut apart = FlowMeter {
+                    budget: &mut *meter.budget,
+                    ceiling: u64::MAX,
+                    spent: 0,
+                    memory: u64::MAX,
+                };
+                let before = apart.budget.parent_mut().used().work;
+                let end = |at: usize| {
+                    let block = &flow.blocks[at];
+                    block.start_rva + u32::from(block.len)
+                };
+                let read = close::Read {
+                    flow,
+                    program: &program,
+                    notes: &notes,
+                    calls: &flow.calls,
+                    relocations,
+                    base: image.image_base().0,
+                    solved: &solved,
+                    solution: self,
+                    ends: &end,
+                };
+                let run = close::close(
+                    &read,
+                    &points.found,
+                    closing,
+                    wants,
+                    past.as_mut(),
+                    &mut apart,
+                );
+                stats.close_work += apart.budget.parent_mut().used().work - before;
+                stats.origins += closing.origins.len() as u64;
+                run?;
+            }
+            Ok(solved.visits)
+        });
         stats.work += meter.spent;
         meter.budget.release_temp(bytes, FaultSite::DataflowTemp);
         stats.instructions += instructions;

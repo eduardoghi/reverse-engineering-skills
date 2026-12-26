@@ -40,6 +40,7 @@
 
 mod answer;
 mod definition;
+#[cfg(test)]
 pub(crate) mod local;
 mod query;
 #[cfg(test)]
@@ -68,7 +69,7 @@ pub(crate) use crate::dataflow::points::Buffers;
 use crate::dataflow::points::{self, Finder, Located, Position, Read, Reads, Wanted};
 use crate::dataflow::{
     self, DataflowOptions, DataflowResult, DefinitionStats, DegradeCause, EBP, FlowEvidence, Gpr,
-    HypothesisSet, KeptAtReturns, Observe, Part, SET_ATOMS, Solution, VisitOrder,
+    HypothesisSet, KeptAtReturns, Observe, Part, Positions, SET_ATOMS, Solution, VisitOrder,
 };
 use crate::locate::Exhaustion;
 use crate::program::{ProgramSet, Supposition};
@@ -150,6 +151,8 @@ pub(crate) struct ValueSession {
     pub(crate) stats: ValueStats,
     pub(crate) definitions: DefinitionStats,
     pub(crate) locals: LocalStats,
+    /// What the pass over the frame found in each function that a list went past it in.
+    positions: BTreeMap<Va, Positions>,
     /// The calls of a function that still need preparation.
     calls: Vec<CallRef>,
     /// The stubs of the exception frames of a function whose routine still
@@ -167,6 +170,7 @@ impl ValueSession {
             stats: ValueStats::default(),
             definitions: DefinitionStats::default(),
             locals: LocalStats::default(),
+            positions: BTreeMap::new(),
             calls: Vec::new(),
             stubs: Vec::new(),
         }
