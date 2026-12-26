@@ -538,6 +538,20 @@ impl ClassIndex {
         })
     }
 
+    /// The table of methods of the class at `vmt`, 0 without one. `None` in the
+    /// layout that has no second part in it.
+    pub(crate) fn method_table(
+        &self,
+        image: &PeView<'_>,
+        vmt: Va,
+        budget: &mut Budget,
+    ) -> Result<Option<u32>> {
+        if self.layout == VmtLayout::Delphi2To2007 {
+            return Ok(None);
+        }
+        field_u32(image, vmt, self.layout.offsets().methods, budget)
+    }
+
     pub fn published_methods(
         &self,
         image: &PeView<'_>,

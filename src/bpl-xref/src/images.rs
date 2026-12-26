@@ -161,7 +161,7 @@ impl<'a> ImageTables<'a> {
     /// Work of finding what fills one cell besides its bytes. Two searches of
     /// the slots for the import at the cell and two for one that covers each
     /// end of it, the search of the section and at most 6 looks more.
-    fn cell_work(&self) -> u64 {
+    pub(crate) fn cell_work(&self) -> u64 {
         6 + 6 * search_work(self.imports.slot_records()) + search_work(self.view.sections().len())
     }
 

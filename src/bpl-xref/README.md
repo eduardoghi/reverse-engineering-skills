@@ -562,6 +562,22 @@ list the entries of the other. Three reasons open the list besides those above:
   The call reads the table of the object that the property gives, which the list does not have
 - `unread-interfaces`, the interface table of some class cannot be read
 
+## Methods of the extended RTTI
+
+From Delphi 2010 on, the table of methods of a class has a second part with a record for each method
+that the compiler describes. `MethodWorld` reads it and finds the records of a routine by its
+address. No command uses it yet. A record gives the kind of the method, which is static, instance,
+class, constructor or destructor, and its entry gives the convention and where each parameter is,
+in a register or in the frame. Parameters whose places do not fit the format leave the entry without
+a signature.
+
+A table gives all its records or none, because a count or a size that is wrong puts everything after
+it out of place. The layout of Delphi 2 to 2007 has no second part. Delphi 2009 has the VMT of the
+later ones without it, and what follows its table is taken for a part only when each record leads to
+an entry that holds together, of code or of the one address in data that the linker of an executable
+gives to every method that it drops. Not every method has a record. The compiler describes the public and
+published ones by default, and a unit can ask for more or for none.
+
 ## Borland names and Delphi signatures
 
 `abi::signature` decodes a Borland decorated name (`@Unit@Class@Member$qqr...`) and lays out
