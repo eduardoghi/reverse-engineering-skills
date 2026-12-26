@@ -165,10 +165,12 @@ pub enum FromBytes {
         nearest: Option<Va>,
     },
     /// The flow of `start` covers the jump and gives no map there. `refusal`
-    /// is why, when it refused the table.
+    /// is why, when it refused the table, and `limit` is the limit that cut
+    /// that flow short, which leaves the refusal unproven.
     NoMap {
         start: Va,
         refusal: Option<UnresolvedReason>,
+        limit: Option<Exhaustion>,
     },
     /// The flows of two starts cover the jump, and nothing says which one owns
     /// it.
@@ -179,14 +181,20 @@ pub enum FromBytes {
 /// is of. `None` when `answer` names no flow.
 fn without_map(answer: &CaseOutcome) -> Option<FromBytes> {
     match *answer {
-        CaseOutcome::Refused { reason, start, .. } => Some(FromBytes::NoMap {
+        CaseOutcome::Refused {
+            reason,
+            start,
+            weakness,
+        } => Some(FromBytes::NoMap {
             start,
             refusal: Some(reason),
+            limit: weakness.and_then(|weakness| weakness.limit()),
         }),
         CaseOutcome::NotHeld { start } | CaseOutcome::Inside { start, .. } => {
             Some(FromBytes::NoMap {
                 start,
                 refusal: None,
+                limit: None,
             })
         }
         CaseOutcome::OwnersDisagree { first, second }
@@ -358,7 +366,8 @@ pub struct CaseReport {
     pub unchecked: u64,
     pub unchecked_cause: Option<Exhaustion>,
     /// Distinct sites whose table was refused in a flow that a limit cut
-    /// short, so the refusal is not proven, with the first of them.
+    /// short, so the refusal is not proven, with the first of them. A site
+    /// keeps counting when a map read from the bytes answers it.
     pub cut_short: u64,
     pub cut_short_at: Option<(Va, Exhaustion)>,
 }
@@ -778,18 +787,27 @@ pub(crate) fn answers<'a, 'b>(
     let mut cut_short = 0;
     let mut cut_short_at = None;
     for (&at, outcome) in order.iter().zip(&distinct) {
-        match outcome {
+        let limit = match outcome {
             Some(CaseOutcome::NotAnalyzed(cause)) => {
                 not_analyzed += 1;
                 stopped_at.get_or_insert((sites[at], *cause));
+                None
             }
             Some(CaseOutcome::Refused { weakness, .. }) => {
-                if let Some(cause) = weakness.and_then(|weakness| weakness.limit()) {
-                    cut_short += 1;
-                    cut_short_at.get_or_insert((sites[at], cause));
-                }
+                weakness.and_then(|weakness| weakness.limit())
             }
-            _ => {}
+            Some(CaseOutcome::Map(CaseMap {
+                evidence:
+                    CaseEvidence::Unanchored {
+                        why: FromBytes::NoMap { limit, .. },
+                    },
+                ..
+            })) => *limit,
+            _ => None,
+        };
+        if let Some(cause) = limit {
+            cut_short += 1;
+            cut_short_at.get_or_insert((sites[at], cause));
         }
     }
     for &site in sites {
@@ -2193,7 +2211,7 @@ fn write_map<W: Write>(
                     )?;
                     nearest
                 }
-                FromBytes::NoMap { start, refusal } => {
+                FromBytes::NoMap { start, refusal, .. } => {
                     write!(out, "the flow of 0x{:08x} gives no map there", start.0)?;
                     if let Some(reason) = refusal {
                         write!(out, " ({})", refusal_text(reason))?;
@@ -2628,6 +2646,7 @@ mod tests {
                 FromBytes::NoMap {
                     start: second,
                     refusal: None,
+                    limit: None,
                 },
                 format!(
                     "{since}the flow of 0x00401304 gives no map there\n{}",
@@ -2674,8 +2693,27 @@ mod tests {
             at: first,
             data: false,
         };
-        let no_map = |refusal| Some(FromBytes::NoMap { start, refusal });
+        let no_map = |refusal| {
+            Some(FromBytes::NoMap {
+                start,
+                refusal,
+                limit: None,
+            })
+        };
         assert_eq!(without_map(&refused), no_map(Some(reason)));
+        let cut_short = CaseOutcome::Refused {
+            reason,
+            start,
+            weakness: Some(Weakness::Greedy),
+        };
+        assert_eq!(
+            without_map(&cut_short),
+            Some(FromBytes::NoMap {
+                start,
+                refusal: Some(reason),
+                limit: Some(Exhaustion::Cfg(CfgResource::FlowWork)),
+            })
+        );
         assert_eq!(without_map(&CaseOutcome::NotHeld { start }), no_map(None));
         assert_eq!(without_map(&inside), no_map(None));
         let two = Some(FromBytes::Disagree { first, second });

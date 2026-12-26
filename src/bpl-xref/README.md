@@ -2498,13 +2498,14 @@ leave the map read from the bytes where the second examination gives the map of
 a flow, which the line of the maps not checked counts. A quota leaves every
 later address `not analyzed (work budget)`. The exit status is then 2, and one
 line on stderr counts those addresses. It is also 2, with a line of its own,
-when a quota left the reading of a map unchecked and when a table is refused in
-a flow that a limit cut short, since a longer flow could accept it. A malformed
-address is a usage error with exit 2, where the Python reference ends with a
-traceback. A hexadecimal address is always read as an address. A far `jmp`
-(which Capstone names `ljmp`) prints the `no jump at`
-line of the Python reference unless an exact flow starts an instruction there,
-since nothing else shows that its bytes are code.
+when a quota left the reading of a map unchecked and when a limit cut short the
+flow of a site before its table, since a longer flow could accept a table that
+this one refused, also when a map read from the bytes answers the site. A
+malformed address is a usage error with exit 2, where the Python reference ends
+with a traceback. A hexadecimal address is always read as an address. A far
+`jmp` (which Capstone names `ljmp`) prints the `no jump at` line of the Python
+reference unless an exact flow starts an instruction there, since nothing else
+shows that its bytes are code.
 
 ### vcall
 

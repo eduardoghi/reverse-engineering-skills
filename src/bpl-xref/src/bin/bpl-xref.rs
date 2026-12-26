@@ -1325,7 +1325,7 @@ fn run_case_command(path: &Path, sites: &[(String, bpl_xref::Va)]) -> Result<Ans
     answer.tables(&analysis.tables_read())?;
     if let Some((site, cause)) = report.cut_short_at {
         answer.missing(format_args!(
-            "bpl-xref: case: {} of {} sites without a map in a flow that a limit cut short (limit {}, first at site 0x{:08x})",
+            "bpl-xref: case: {} of {} sites whose flow a limit cut short before their table (limit {}, first at site 0x{:08x})",
             report.cut_short,
             report.distinct,
             exhaustion_text(cause),

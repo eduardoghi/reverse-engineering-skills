@@ -749,6 +749,74 @@ fn a_quota_that_ends_before_the_answer_ends_with_2() {
     );
 }
 
+/// A function whose flow the recovery rounds cut short before the table of its
+/// jump, which the bytes bound, and an exported function that calls it.
+/// `before` is what precedes it. Returns the image and the jump.
+fn cut_short_after_a_bound(before: &[u8; 4]) -> (Vec<u8>, u32) {
+    let mut package = Package::new("Bound.bpl");
+    package.put(before);
+    let start = package.here();
+    let mut code = vec![0xcc; 0x302];
+    for (at, bytes) in [
+        // push ebp; mov ebp, esp; cmp eax, 3; ja; jmp [eax * 4 + table]
+        (
+            0x00,
+            &[
+                0x55, 0x8b, 0xec, 0x83, 0xf8, 0x03, 0x77, 0x70, 0xff, 0x24, 0x85,
+            ][..],
+        ),
+        (0x78, &[0xc3]),
+        (0x80, &[0x83, 0xf8, 0x01, 0x77, 0xf3, 0xff, 0x24, 0x85]),
+        (0x300, &[0xc3, 0xc3]),
+    ] {
+        code[at..at + bytes.len()].copy_from_slice(bytes);
+    }
+    for (at, to) in [
+        (0x0b, 0x200),
+        (0x88, 0x208),
+        (0x200, 0x80),
+        (0x204, 0x80),
+        (0x208, 0x300),
+        (0x20c, 0x301),
+    ] {
+        code[at as usize..][..4].copy_from_slice(&(start + to).to_le_bytes());
+        package.relocate(start + at);
+    }
+    assert_eq!(package.put(&code), start);
+    package.align();
+    let caller = package.here();
+    let mut body = vec![0x55, 0x8b, 0xec, 0xe8];
+    body.extend_from_slice(&start.wrapping_sub(caller + 8).to_le_bytes());
+    body.extend_from_slice(&[0x5d, 0xc3]);
+    package.put(&body);
+    package.export("Caller", caller);
+    (package.build(), start + 8)
+}
+
+/// The cut counts also when a map read from the bytes answers the site. After
+/// bytes that end as no function does, only the call says that the function
+/// starts there, and the second examination finds its flow behind a map. After
+/// a `ret` the first one answers with the refusal of the table.
+#[test]
+fn a_map_of_the_bytes_does_not_hide_a_flow_that_a_limit_cuts_short() {
+    for (name, before, says) in [
+        ("called", b"\x03ABC", "gives no map there"),
+        ("bounded", b"\xc3\xcc\xcc\xcc", "jump table refused"),
+    ] {
+        let (data, jump) = cut_short_after_a_bound(before);
+        let file = File::new(name, &data);
+        let (status, stdout, stderr) = told(&file, &["case", "{file}", &format!("{jump:x}")]);
+        assert_eq!(status, 2, "{name} {stdout}{stderr}");
+        assert!(stdout.contains(says), "{name} {stdout}");
+        assert!(
+            stderr.starts_with(
+                "bpl-xref: case: 1 of 1 sites whose flow a limit cut short before their table (limit "
+            ),
+            "{name} {stderr}"
+        );
+    }
+}
+
 /// The rounds that settle the tables of a flow are a limit, not a quota of the
 /// run, but what they leave out is missing all the same.
 #[test]
@@ -786,7 +854,7 @@ fn a_flow_that_a_limit_cuts_short_leaves_no_digest_and_no_refusal_of_a_table() {
     assert_eq!(status, 2, "{stdout}{stderr}");
     assert!(
         stderr.starts_with(
-            "bpl-xref: case: 1 of 1 sites without a map in a flow that a limit cut short (limit "
+            "bpl-xref: case: 1 of 1 sites whose flow a limit cut short before their table (limit "
         ),
         "{stderr}"
     );
