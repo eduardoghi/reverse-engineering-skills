@@ -52,6 +52,9 @@ pub struct Save {
     zlib: Box<DecompressorOxide>,
     library: Option<OsString>,
     oodle: Option<Oodle>,
+    /// How many texts have UTF-16 that isn't valid, and where the last of them starts.
+    pub replaced: u64,
+    last_replaced: u64,
 }
 
 impl Save {
@@ -66,6 +69,8 @@ impl Save {
             zlib: Box::default(),
             library,
             oodle: None,
+            replaced: 0,
+            last_replaced: 0,
         };
         let mut at = Cursor {
             pos: 0,
@@ -242,6 +247,14 @@ impl Data for Save {
         self.window
             .get(pos, n)
             .ok_or_else(|| malformed!("read of {n} bytes at {pos} runs past the data"))
+    }
+
+    // A text can be read twice, when what follows it decides how to go on.
+    fn replaced(&mut self, at: u64) {
+        if at > self.last_replaced {
+            self.last_replaced = at;
+            self.replaced += 1;
+        }
     }
 }
 

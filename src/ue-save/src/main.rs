@@ -53,7 +53,10 @@ props prints the GVAS header and the top-level properties, one per line with
 name, type, size and value. Simple values are decoded, structs and arrays show
 their type and size. With --depth N, the fields of structs and of arrays of
 structs are listed N levels deep. The GUID of the save object follows when it
-has one, and any bytes after the object are counted.
+has one, and any bytes after the object are counted. Properties of other types,
+such as ObjectProperty, SoftObjectProperty, TextProperty, MapProperty,
+SetProperty and the delegates, show only their type and size. Their values are
+in the save and aren't read, and no mark or message says it.
 
 A save written by Unreal's SaveGame system starts with GVAS. Games may put it
 inside their own header and compress it in Unreal's chunk format, a 64-bit tag
@@ -79,8 +82,14 @@ Limits:
 
 Exit codes are 0 when the save was listed or unpacked, 1 when the file or one of its
 values couldn't be read or the output couldn't be written, 2 for a wrong command
-line and 141 when the reader of the output stops. A value that can't be read is
-marked in the listing, which goes on after it.
+line and 141 when the reader of the output stops. An array with fewer items than
+it declares and a list of fields that breaks after one of them are values that
+can't be read. What can't be read is marked (unreadable: ...) and the listing
+goes on. A struct that doesn't even start as a list of fields is marked (not a
+tagged property list: ...) and doesn't change the code, since Unreal writes some
+structs in its own way. Neither does a text with UTF-16 that isn't valid, such as
+one cut in the middle of a character. It shows U+FFFD there, and a line on stderr
+counts those texts.
 ";
 
 /// What the command line asks for.
@@ -186,7 +195,14 @@ fn run(command: &Command) -> Result<()> {
             let mut out = Output::new(BufWriter::with_capacity(64 << 10, io::stdout().lock()));
             let listed = props::print(&mut save, len, *depth, &mut out);
             // What was read before an error comes out before its message.
-            out.flush().and(listed)
+            let listed = out.flush().and(listed);
+            if save.replaced > 0 {
+                let (name, count) = (escape_os(command.file.as_os_str()), save.replaced);
+                warn(&format!(
+                    "{name}: {count} texts have UTF-16 that isn't valid, shown as U+FFFD"
+                ));
+            }
+            listed
         }
         Action::Unpack { out } => {
             unpack::unpack(&mut save, &command.file, out)?;

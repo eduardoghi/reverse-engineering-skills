@@ -14,7 +14,6 @@ tests = ["test_ue_data.SaveTest", "test_ue_data.GvasSaves", "test_output.Output"
 "test_output.Output.test_an_encoding_asked_for_is_kept" = "The output is always UTF-8."
 "test_output.Output.test_an_error_handler_alone_leaves_utf8" = "PYTHONIOENCODING is an option of Python."
 "test_ue_data.SaveTest.test_an_oodle_library_in_the_current_folder_has_to_be_asked_for" = "It loads an extension module of Python, which only a running interpreter can load."
-"test_ue_data.SaveTest.test_negative_array_count_is_unreadable" = "A value that can't be read gives status 1."
 "test_ue_data.SaveTest.test_newer_property_tags_are_refused" = "The tags of UE 5.4 and newer are read."
 
 [dependencies]
