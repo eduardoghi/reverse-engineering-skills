@@ -831,6 +831,37 @@ fn vmt_command_lists_names_and_details() {
     );
 }
 
+/// Two units can have a class of the same name, and `vmt` answers about each.
+#[test]
+fn vmt_command_answers_about_every_class_of_a_name() {
+    let mut text = Section::default();
+    let run = text.va();
+    text.put(b"\x55\x8b\xec\x5d\xc3");
+    let stop = text.va();
+    text.put(b"\x55\x8b\xec\x5d\xc3");
+    let base = vmt(&mut text, "TBase", 19, 0, 0, 0, 0, &[]);
+    let methods = method_table(&mut text, &[("Run", run)]);
+    let first = vmt(&mut text, "TSame", 19, 0, methods, 0, 0, &[]);
+    let methods = method_table(&mut text, &[("Stop", stop)]);
+    let second = vmt(&mut text, "TSame", 19, base.cell, methods, 0, 0, &[]);
+    let data = image(&text.body, &text.relocs, &[]);
+    let (view, mut budget) = parse(&data);
+    let imports = ImportTable::parse(&view, &mut budget).unwrap();
+    let mut out = Vec::new();
+    let options = VmtOptions {
+        classes: vec!["TSame".to_owned()],
+        names: false,
+    };
+    vmt_command(&mut out, &view, &imports, &options, &mut budget).unwrap();
+    assert_eq!(
+        String::from_utf8(out).unwrap(),
+        format!(
+            "0x{:08x} TSame\n  TSame\n    0x{run:08x} Run\n0x{:08x} TSame < TBase\n  TSame\n    0x{stop:08x} Stop\n",
+            first.vmt, second.vmt
+        )
+    );
+}
+
 /// A file with a copy of its types at its end has each one twice. The look for
 /// the ones of the copy grows with the file, and not with the pairs of types.
 #[test]

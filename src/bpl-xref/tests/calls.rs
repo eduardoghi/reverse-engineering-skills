@@ -334,6 +334,37 @@ fn the_edges_of_the_scan_keep_their_sites() {
     );
 }
 
+/// The scan reads a section in blocks of `SCAN_BLOCK` bytes, and a call that
+/// starts in one block and ends in the next is a site like any other.
+#[test]
+fn a_call_across_two_blocks_of_the_scan_is_listed() {
+    // Where the second block of the executable section starts.
+    let limit = TEXT_RVA + SCAN_BLOCK as u32;
+    let start = limit - 0x20;
+    // Each place from which the five bytes of the call cross the limit.
+    for before in 1..=4 {
+        let site = limit - before;
+        let mut pe = callee();
+        pe.code(start, &[0x55, 0x8b, 0xec]);
+        pe.code(start + 3, &vec![0x90; (site - start - 3) as usize]);
+        pe.code(
+            site,
+            &rel32(&[0xe8], va(site).0 as u32, va(CALLEE).0 as u32),
+        );
+        pe.code(site + 5, &[0x5d, 0xc3]);
+        assert_eq!(
+            output(&pe.build(), &[hex(va(CALLEE))]),
+            format!(
+                "{NO_RELOCATIONS}0x{:08x}\n    call 0x{:08x}\n        function 0x{:08x}\n",
+                va(CALLEE).0,
+                va(site).0,
+                va(start).0,
+            ),
+            "{before} bytes before the limit"
+        );
+    }
+}
+
 /// Each executable section is scanned, and its code has flows of its own.
 #[test]
 fn every_executable_section_is_scanned() {

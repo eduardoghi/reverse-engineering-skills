@@ -402,6 +402,29 @@ fn the_body_of_an_unnamed_callee_counts_only_with_depth() {
     }
 }
 
+/// A call to a thunk that jumps through an import takes the name of the import.
+#[test]
+fn a_call_to_an_import_thunk_names_the_import() {
+    let (thunk, slot) = (0x1200, 0x4700);
+    let mut pe = Pe::new();
+    pe.import = Some(("GetTickCount".to_owned(), slot));
+    pe.code(thunk, &[0xff, 0x25]);
+    pe.pointer(thunk + 2, slot);
+    pe.export("Caller", FIRST);
+    Function::new(FIRST).call(thunk).end().put(&mut pe);
+    let [(_, lines)] = lines_of(&pe.build(), 0, &[FIRST]).try_into().unwrap();
+    assert_eq!(
+        lines,
+        [
+            "push ebp",
+            "mov ebp, esp",
+            "call GetTickCount",
+            "pop ebp",
+            "ret ",
+        ]
+    );
+}
+
 #[test]
 fn an_address_that_starts_no_function_gets_the_python_reason() {
     let (file, start) = sample(0, |_, _, _| {});
