@@ -5,7 +5,7 @@ use std::path::Path;
 
 use super::class_images::{BASE, Class, Package, SECTIONS, put32};
 use super::probe_image::{
-    DAMAGED_FORM, FORM, OUTSIDE, Probe, case_of_two, probe, with_forms, with_resources,
+    DAMAGED_FORM, FORM, OUTSIDE, Probe, RESOURCES, case_of_two, probe, with_forms, with_resources,
 };
 use super::{CLOSED_PIPE, Sink, run, text};
 
@@ -136,6 +136,42 @@ fn a_table_read_in_part_ends_every_command_that_reads_it_with_2() {
     check_table("resources", &["strings", "str", "dfm"], |probe| {
         with_forms(probe.package.clone(), &[Some(FORM), None])
     });
+}
+
+/// Relocations with only the terminator and a resource directory of size 0
+/// without entries are whole. With anything else in them, both are damaged.
+#[test]
+fn a_table_that_is_empty_is_not_missing_from_the_answer() {
+    let mut probe = probe();
+    probe.package.fixed = true;
+    probe.package.align();
+    let empty = probe.package.put(&[0; 16]);
+    let build = |package: &Package| {
+        let mut data = package.build();
+        for (directory, size) in [(RESOURCES, 0), (RESOURCES + 3 * 8, 16)] {
+            put32(&mut data, directory, empty - BASE);
+            put32(&mut data, directory + 4, size);
+        }
+        data
+    };
+    let whole = File::new("empty-tables", &build(&probe.package));
+    // One entry with a name in the root, after the terminator.
+    probe.package.overwrite(empty + 12, &[1]);
+    let damaged = File::new("filled-tables", &build(&probe.package));
+    for (args, expected, tables) in [
+        (&["strings", "{file}"][..], 0, 2),
+        (&["str", "{file}", "absent"], 1, 2),
+        (&["flags", "{file}"], 0, 1),
+        // No relocation is at the address that a class has of itself.
+        (&["vmt", "{file}"], 1, 1),
+        (&["dfm", "{file}"], 1, 1),
+    ] {
+        let warnings = |stderr: &str| stderr.matches(": invalid\n").count();
+        let (status, _, stderr) = told(&whole, args);
+        assert_eq!((status, warnings(&stderr)), (expected, 0), "{stderr}");
+        let (status, _, stderr) = told(&damaged, args);
+        assert_eq!((status, warnings(&stderr)), (2, tables), "{stderr}");
+    }
 }
 
 /// Each query finds nothing, with its last line on stderr.
