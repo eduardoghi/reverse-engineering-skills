@@ -888,6 +888,32 @@ impl App {
     }
 }
 
+/// The class of an object rests on the frame of the class constructor that uses it, besides what
+/// says the class. Refusing one of the two leaves what the other one gives.
+#[test]
+fn a_type_inside_a_constructor_assumes_its_frame_too() {
+    let mut app = App::new();
+    let cast = app.package.method();
+    app.package.export("@System@@AsClass$qqrv", cast);
+    let code = cast_to(app.leaf.cell, cast);
+    let (start, site) = constructor(&mut app, &code[..5]);
+    let any = both(&app);
+    let file = app.package.build();
+    let seen = one(&[&file], site, &VcallOptions::default());
+    assert_eq!((seen.level, seen.form), ("conditional", "object"));
+    assert_eq!(seen.assumed, ["declared-types", "constructor-frame"]);
+    assert_eq!(seen.function, Some(Va(start.into())));
+    assert_eq!(seen.rows, [app.row(2, app.leaf)]);
+    let untyped = one(&[&file], site, &refusing(&["declared-types"]));
+    assert_eq!((untyped.level, &untyped.rows), ("candidate", &any));
+    assert_eq!(untyped.assumed, ["constructor-frame"]);
+    assert_eq!(untyped.missing, ["declared-types", "object-type"]);
+    let refused = one(&[&file], site, &refusing(&["constructor-frame"]));
+    assert_eq!((refused.level, refused.form), ("unknown", "unknown"));
+    assert_eq!(refused.missing, ["exact-flow"]);
+    assert!(refused.assumed.is_empty() && refused.rows.is_empty());
+}
+
 /// The class of the row has a line through a module that was given.
 #[test]
 fn a_class_below_in_another_module_supposes_that_it_is_the_one_loaded() {

@@ -49,6 +49,7 @@ use crate::code_index::CodeIndex;
 use crate::dataflow::DefinitionStats;
 use crate::events::safe_budgeted;
 use crate::locate::{Exhaustion, ExportNeighbors, Locator, LocatorTables, Place, Symbol};
+use crate::program::ProgramSet;
 use crate::strings::{StringCatalog, catalog};
 use crate::symbols::{ExportTable, ImportTable, ImportTarget};
 use crate::values::{
@@ -200,6 +201,15 @@ impl<'a, 'p> Analysis<'a, 'p> {
             session_limits: Some(limits),
             ..Self::new(image, budget)
         }
+    }
+
+    /// The session, with `accepted` as what its queries of values and of
+    /// definitions, and its lists, may suppose about the program. A new
+    /// session accepts [`crate::program::Supposition::ConstructorFrame`], the
+    /// only one that they use, and an answer that supposes it says so.
+    pub fn supposing(mut self, accepted: ProgramSet) -> Self {
+        self.values.accepted = accepted;
+        self
     }
 
     pub fn image(&self) -> &'a PeView<'a> {

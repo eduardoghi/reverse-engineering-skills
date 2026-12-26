@@ -140,11 +140,7 @@ impl TraceReader for FlowReader<'_, '_, '_, '_> {
         let trace = match traced.list {
             Ok(trace) => trace,
             Err(refusal) => {
-                let register = match refusal {
-                    Refusal::Degraded(cause) => Register::Unproven(DefEvidence::Degraded(cause)),
-                    Refusal::NotAnalyzed(why) => Register::Unproven(DefEvidence::NotAnalyzed(why)),
-                    Refusal::Incomplete(cause) => Register::Stopped(cause),
-                };
+                let register = refused(refusal);
                 let each = queries.iter().map(|&query| (query, register));
                 self.flows.registers.extend(each);
                 return Ok(());
@@ -154,7 +150,7 @@ impl TraceReader for FlowReader<'_, '_, '_, '_> {
         let mut received = false;
         for (at, (query, asked)) in queries.iter().zip(trace.asked()).enumerate() {
             let register = match asked {
-                Err(why) => Register::Unproven(DefEvidence::NotAnalyzed(*why)),
+                Err(refusal) => refused(*refusal),
                 Ok(asked) => {
                     // Of the two registers of a call, only the one that it
                     // reads through needs a type. EAX is that one when it is
@@ -205,6 +201,15 @@ impl TraceReader for FlowReader<'_, '_, '_, '_> {
             budget.push(&mut self.flows.declarations, (function, declared))?;
         }
         Ok(())
+    }
+}
+
+/// What is said of a register without definitions.
+fn refused(refusal: Refusal) -> Register {
+    match refusal {
+        Refusal::Degraded(cause) => Register::Unproven(DefEvidence::Degraded(cause)),
+        Refusal::NotAnalyzed(why) => Register::Unproven(DefEvidence::NotAnalyzed(why)),
+        Refusal::Incomplete(cause) => Register::Stopped(cause),
     }
 }
 

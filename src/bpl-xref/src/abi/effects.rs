@@ -70,6 +70,7 @@
 use std::collections::BTreeMap;
 
 use super::body::{BodyFacts, BodyRefusal, ReturnStack, SAVED, StackWrites, read_body, read_work};
+use super::constructor::ConstructorFrame;
 use super::handlers::gives_frame_pointer;
 use super::rtl_table::{self, RtlRow, VersionEvidence, saved_bits};
 use super::signature::constructed_class;
@@ -697,17 +698,22 @@ impl EffectCache {
     }
 
     /// [`EffectCache::analyse`] through [`dataflow::analyse_with`].
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn analyse_with<'p, O: dataflow::Observe, R>(
         &self,
         budget: &mut CfgBudget<'p>,
         image: &PeView<'_>,
         flow: &Flow,
+        frame: Option<ConstructorFrame>,
         options: DataflowOptions,
         observer: &mut O,
         then: impl FnOnce(&mut CfgBudget<'p>, &dataflow::Program, &Solution, &mut O) -> R,
     ) -> Result<(DataflowResult, Option<R>), CfgError> {
         self.check(flow)?;
-        dataflow::analyse_with(budget, image, flow, &Bound(self), options, observer, then)
+        let effects = Bound(self);
+        dataflow::analyse_with(
+            budget, image, flow, frame, &effects, options, observer, then,
+        )
     }
 
     /// The quota that a call of `calls` owes its effect to, in the order of the calls. That is

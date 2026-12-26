@@ -19,7 +19,11 @@
 //! with exception frames and jump tables, it has no frame transition of a
 //! frame it does not hold (`frame_orphans`), since a handler without a
 //! modeled edge is a path the dataflow cannot see, and no trap, and when the
-//! final states have no stack conflict.
+//! final states have no stack conflict. The one exception is the frame of a
+//! class constructor, whose unlink is the only orphan of its flow and whose
+//! link is a call that the caller of the analysis found
+//! ([`ConstructorFrame`]). The solution then says what it supposes
+//! ([`Solution::program`]).
 //!
 //! - A flow weakened or refused by a quota (`claim::budget_cause`, or a
 //!   shared quota that stopped it) gives [`DataflowResult::Incomplete`] with
@@ -88,12 +92,14 @@ pub use hypotheses::{Hypothesis, HypothesisSet};
 pub use solve::{Counts, PhaseCounts, STATE_HEIGHT, StackCheck, VisitOrder, state_height};
 pub use state::{MAX_KEYS, State, StateView};
 
+use crate::abi::ConstructorFrame;
 use crate::cfg::{
     BLOCK_FINALLY_RETURN, CfgBudget, CfgError, CfgResource, CfgSessionHandle, EDGE_EXC_HANDLER,
     FaultSite, Flow, FlowKey, RedecodeKind, Visit, WorkKind, search_work,
 };
 use crate::claim::{self, FlowDoubt, Weakness};
 use crate::locate::Exhaustion;
+use crate::program::{ProgramSet, Supposition};
 use crate::x86::Instruction;
 use crate::{PeView, Rva, Va};
 use domain::Arena;
@@ -192,6 +198,19 @@ pub fn flow_evidence(flow: &Flow) -> FlowEvidence {
     }
 }
 
+/// [`flow_evidence`], where the orphan of the constructor of `frame` is no
+/// doubt.
+pub(crate) fn evidence_with(flow: &Flow, frame: Option<ConstructorFrame>) -> FlowEvidence {
+    match flow_evidence(flow) {
+        FlowEvidence::Degraded(DegradeCause::FrameOrphans)
+            if frame.is_some_and(|frame| frame.call_in(flow).is_some()) =>
+        {
+            FlowEvidence::Exact
+        }
+        evidence => evidence,
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct DataflowOptions {
     /// Analyse a degraded flow too, for a diagnostic.
@@ -231,6 +250,7 @@ pub struct DataflowMetrics {
 pub struct Solution {
     key: FlowKey,
     exact: bool,
+    program: ProgramSet,
     states: Vec<State>,
     summaries: Vec<CallSummary>,
     keys: Vec<i32>,
@@ -246,6 +266,7 @@ impl std::fmt::Debug for Solution {
         f.debug_struct("Solution")
             .field("key", &self.key)
             .field("exact", &self.exact)
+            .field("program", &self.program)
             .field("hypotheses", &self.hypotheses)
             .field("metrics", &self.metrics)
             .finish_non_exhaustive()
@@ -294,6 +315,13 @@ impl Solution {
     /// facts. A diagnostic of a degraded flow is not.
     pub fn is_exact(&self) -> bool {
         self.exact
+    }
+
+    /// What everything that the solution says supposes about the program,
+    /// [`Supposition::ConstructorFrame`] for a constructor analysed with its
+    /// frame.
+    pub fn program(&self) -> ProgramSet {
+        self.program
     }
 
     /// Union of the hypotheses of the values at every point of the solution,
@@ -705,6 +733,7 @@ pub fn analyse(
         budget,
         image,
         flow,
+        None,
         effects,
         options,
         &mut Unobserved,
@@ -727,6 +756,7 @@ pub fn analyse_census(
         budget,
         image,
         flow,
+        None,
         effects,
         options,
         &mut Unobserved,
@@ -768,6 +798,7 @@ pub(crate) fn kept_at_returns(
         budget,
         image,
         flow,
+        None,
         &ConservativeEffects,
         DataflowOptions {
             diagnostics: false,
@@ -976,11 +1007,14 @@ impl Observe for Unobserved {
 /// and calls `then` with the program, the solution of an exact result and
 /// the observer, before the temporary memory of the program is released.
 /// What `then` does it charges itself. The decoding and the work of the
-/// analysis are the same as without them.
+/// analysis are the same as without them. A constructor is analysed with the
+/// `frame` found in its flow, and its solution supposes what `frame` does.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn analyse_with<'p, O: Observe, R>(
     budget: &mut CfgBudget<'p>,
     image: &PeView<'_>,
     flow: &Flow,
+    frame: Option<ConstructorFrame>,
     effects: &dyn CallEffects,
     options: DataflowOptions,
     observer: &mut O,
@@ -1005,7 +1039,7 @@ pub(crate) fn analyse_with<'p, O: Observe, R>(
     if let Err(exhaustion) = meter.charge(SETUP_WORK * (flow.unresolved.len() as u64 + 1)) {
         return Ok((DataflowResult::Incomplete(exhaustion), None));
     }
-    let degraded = match flow_evidence(flow) {
+    let degraded = match evidence_with(flow, frame) {
         FlowEvidence::Incomplete(exhaustion) => {
             return Ok((DataflowResult::Incomplete(exhaustion), None));
         }
@@ -1041,7 +1075,13 @@ pub(crate) fn analyse_with<'p, O: Observe, R>(
     let redecode_before = meter.budget.redecode_work();
     let mut sets = Sets::default();
     let run = (|| -> Result<_, Stop> {
-        let program = program(&mut meter, image, flow, effects, instructions, observer)?;
+        let mut program = program(&mut meter, image, flow, effects, instructions, observer)?;
+        if let Some(call) = frame.and_then(|frame| frame.call_in(flow)) {
+            // The frame stays in the stack, whatever `effects` says of the call.
+            let summary = &mut program.summaries[call];
+            summary.stack = StackDelta::LinksFrame;
+            summary.stack_hypotheses = HypothesisSet::EMPTY;
+        }
         let fixpoint = solve::solve(&program, options.order, &mut meter, &mut sets)?;
         let stack = solve::check_stack(&program, &fixpoint, &mut meter)?;
         Ok((program, fixpoint, stack))
@@ -1118,6 +1158,9 @@ pub(crate) fn analyse_with<'p, O: Observe, R>(
     let solution = Solution {
         key: flow.key,
         exact: cause.is_none(),
+        program: frame.map_or(ProgramSet::EMPTY, |_| {
+            ProgramSet::of(Supposition::ConstructorFrame)
+        }),
         states,
         summaries,
         keys,

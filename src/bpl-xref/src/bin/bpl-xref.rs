@@ -448,10 +448,13 @@ out of a quota. Every answer is about the executions that enter at the start of
 the function that it names and reach the call. When another function may have the
 call too, the answer says why.
 
-A call inside a class constructor is `unknown`, since a routine of the RTL links
-an exception frame there and the flow of the constructor does not show it. The
-tables and the code are read as the files have them, so a program that writes
-over its own is not followed.
+Inside a class constructor an answer assumes `constructor-frame`, that the
+exception frame unlinked at the end is the one that a routine of the RTL linked
+at the start, so the constructor has no other handler. A call in one that does
+not have both, in the form that the compilers give them, is `unknown`.
+
+The tables and the code are read as the files have them, so a program that
+writes over its own is not followed.
 
 The text has one line for each address, with its method, and names the first
 three classes that have it, each at the address of its VMT. The JSON has every

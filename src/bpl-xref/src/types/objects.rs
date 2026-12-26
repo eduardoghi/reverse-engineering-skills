@@ -21,7 +21,7 @@ use crate::dataflow::{Origin, Reaching};
 use crate::images::ImageVa;
 use crate::methods::MethodWorld;
 use crate::program::{ProgramSet, Supposing};
-use crate::values::{AskedValue, Trace};
+use crate::values::{AskedValue, Trace, doubt};
 use crate::{Budget, Result, Rva, Va};
 use iced_x86::Register;
 
@@ -74,6 +74,8 @@ pub struct Objects<'r> {
     answers: &'r Answers,
     asked: &'r [Id],
     nodes: &'r [Node],
+    /// What the flow of the list supposes about the program.
+    program: ProgramSet,
 }
 
 impl Objects<'_> {
@@ -97,9 +99,11 @@ impl Objects<'_> {
         trace: &Trace,
         site: DefSite,
         budget: &mut Budget,
-    ) -> Result<Option<&TypeAnswer>> {
+    ) -> Result<Option<TypeAnswer>> {
         let node = &self.nodes[trace.position(site, budget)?];
-        Ok(node.reason.is_none().then(|| self.answers.get(node.found)))
+        let found = self.answers.get(node.found);
+        let typed = node.reason.is_none();
+        Ok(typed.then(|| found.under(Basis::on(self.program))))
     }
 }
 
@@ -194,10 +198,14 @@ impl<'w, 's, 'a> ObjectReader<'w, 's, 'a> {
         self.explain(image, trace, budget)?;
         self.asked.clear();
         budget.allocate(&mut self.asked, trace.asked().len())?;
+        let mut program = ProgramSet::EMPTY;
         for asked in trace.asked() {
             let answer = match asked {
-                Ok(asked) => self.answer(trace, asked, budget)?,
-                Err(why) => TypeAnswer::not_analyzed(*why),
+                Ok(asked) => {
+                    program = program.union(asked.program);
+                    self.answer(trace, asked, budget)?
+                }
+                Err(why) => TypeAnswer::refused(*why),
             };
             let id = self.answers.keep(answer, budget)?;
             self.asked.push(id);
@@ -206,6 +214,7 @@ impl<'w, 's, 'a> ObjectReader<'w, 's, 'a> {
             answers: &self.answers,
             asked: &self.asked,
             nodes: &self.nodes,
+            program,
         })
     }
 
@@ -360,7 +369,10 @@ impl<'w, 's, 'a> ObjectReader<'w, 's, 'a> {
         }
         let found = self.found(trace, read, budget)?;
         if found.hint().is_some_and(|(found, _)| *found == Type::NONE) {
-            return Ok(TypeAnswer::unknown(Unknown::NoValue));
+            return Ok(match doubt(asked.program) {
+                Some(cause) => TypeAnswer::degraded(cause),
+                None => TypeAnswer::unknown(Unknown::NoValue),
+            });
         }
         Ok(found.under(Basis {
             reach: asked.reach,

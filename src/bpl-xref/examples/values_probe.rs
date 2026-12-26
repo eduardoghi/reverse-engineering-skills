@@ -10,7 +10,8 @@
 //!
 //! It prints one JSON summary to stdout, with `LABEL` as the only name of the
 //! file, and one CSV line per function to `BPL_XREF_LINES` when set, with a
-//! digest of its proven answers, so that two runs can be compared. With
+//! digest of its proven answers, whatever they suppose about the program, so
+//! that two runs can be compared. With
 //! `BPL_XREF_CHECK_BODIES=1` every body that the analysis of its own function
 //! kept is compared with `read_body` over the flow of the separate session.
 //! `BPL_XREF_MEMORY_LIMIT` replaces the memory of the parent budget of the
@@ -120,12 +121,17 @@ enum Role {
     Vcall(u32, Gpr),
 }
 
+/// The value of a proven answer, whatever it supposes about the program.
+fn proven_value(answer: &ValueAnswer) -> Option<&Value> {
+    answer.assert_under(answer.program())
+}
+
 /// An ESP is known when it is proven to be a constant or a register at the
 /// entry plus a constant, as `dataflow_probe` and the stack check count it.
 /// An address of the frame in the coordinate of EBP is still one.
 fn known(answer: &ValueAnswer) -> bool {
     matches!(
-        answer.assert(),
+        proven_value(answer),
         Some(Value::Entry { .. } | Value::Const(_) | Value::FrameAddr { .. })
     )
 }
@@ -173,7 +179,7 @@ fn legacy(value: &Value) -> String {
 
 /// The kind of an answer, for the counts of the extra queries.
 fn kind(answer: &ValueAnswer) -> String {
-    match (answer.assert(), answer.evidence()) {
+    match (proven_value(answer), answer.evidence()) {
         (Some(Value::Top(TopCause::Any)), _) => "top-any".into(),
         (Some(Value::Top(TopCause::NotFrame)), _) => "top-not-frame".into(),
         (Some(Value::Top(TopCause::Load { .. })), _) => "top-load".into(),
@@ -419,6 +425,8 @@ fn main() {
                 .classes
                 .entry(format!("{class}:{detail}"))
                 .or_default() += 1;
+            // The orphan of a constructor is no doubt for its analysis.
+            let constructor = !answers[0].program().is_empty();
             let mut state = 0xcbf2_9ce4_8422_2325u64;
             let mut typed = state;
             let mut proven = 0u64;
@@ -443,6 +451,7 @@ fn main() {
                     (_, Evidence::Incomplete(cause)) => {
                         !integral || cause == Exhaustion::Cfg(CfgResource::Dataflow)
                     }
+                    (FlowEvidence::Degraded(DegradeCause::FrameOrphans), _) if constructor => true,
                     (FlowEvidence::Degraded(cause), Evidence::Degraded(found)) => cause == found,
                     (FlowEvidence::Degraded(_), _) => false,
                     (FlowEvidence::Incomplete(_), _) => false,
@@ -467,7 +476,7 @@ fn main() {
                     }
                     Role::Vcall(site, reg) => {
                         if let Some(vcalls) = &mut vcalls {
-                            let (value, hypotheses) = match (answer.assert(), evidence) {
+                            let (value, hypotheses) = match (proven_value(answer), evidence) {
                                 (Some(value), Evidence::Proven { hypotheses, .. }) => (
                                     format!("{value:?}").replace(',', ";"),
                                     format!("{hypotheses:?}").replace(',', ";"),
@@ -489,7 +498,7 @@ fn main() {
                 }
                 // The proven answers with their place among the queries of
                 // the function, so two runs compare where both proved.
-                if let Some(value) = answer.assert() {
+                if let Some(value) = proven_value(answer) {
                     proven += 1;
                     digest(&mut state, &format!("{n}{}{evidence:?}", legacy(value)));
                     digest(&mut typed, &format!("{n}{value:?}{evidence:?}"));

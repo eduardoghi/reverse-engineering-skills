@@ -28,7 +28,7 @@ pub struct AskedValue {
     pub program: ProgramSet,
 }
 
-/// Why a function has no list.
+/// Why a function has no list, or a point of it no definitions.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Refusal {
     /// The flow or its final states do not allow facts.
@@ -42,7 +42,7 @@ pub enum Refusal {
 #[derive(Clone, Debug)]
 pub struct Trace {
     function: Va,
-    asked: Vec<std::result::Result<AskedValue, NotAnalyzed>>,
+    asked: Vec<std::result::Result<AskedValue, Refusal>>,
     /// In order and without repetition.
     origins: Vec<(DefSite, Origin)>,
 }
@@ -81,7 +81,7 @@ impl Trace {
     pub(super) fn refill(
         &mut self,
         function: Va,
-        asked: impl ExactSizeIterator<Item = std::result::Result<AskedValue, NotAnalyzed>>,
+        asked: impl ExactSizeIterator<Item = std::result::Result<AskedValue, Refusal>>,
         origins: &mut Vec<(DefSite, Origin)>,
         budget: &mut Budget,
     ) -> Result<()> {
@@ -109,6 +109,13 @@ impl Trace {
         trace.refill(function, asked.into_iter().map(Ok), &mut origins, budget)?;
         trace.check(budget)?;
         Ok(trace)
+    }
+
+    /// The list, with the point asked at `at` refused.
+    #[cfg(test)]
+    pub(crate) fn refusing(mut self, at: usize, why: Refusal) -> Self {
+        self.asked[at] = Err(why);
+        self
     }
 
     /// Whether every definition that is read is in the list, once.
@@ -145,7 +152,7 @@ impl Trace {
     }
 
     /// The registers asked, in the order of the questions.
-    pub fn asked(&self) -> &[std::result::Result<AskedValue, NotAnalyzed>] {
+    pub fn asked(&self) -> &[std::result::Result<AskedValue, Refusal>] {
         &self.asked
     }
 
