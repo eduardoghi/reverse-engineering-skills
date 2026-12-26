@@ -6,7 +6,6 @@
 //! the address is a valid instruction boundary or a confirmed function.
 
 use std::collections::HashMap;
-use std::mem::size_of;
 
 use memchr::{memchr_iter, memchr3_iter};
 
@@ -17,6 +16,7 @@ pub(crate) use routine_names::NAME_WINDOW;
 pub(crate) use routine_names::{Routine, routine_by_name};
 use routine_names::{RoutineExport, charged_routine_by_name};
 
+use crate::hash_bytes::table_bytes;
 use crate::rtti::{CandidateSource, ClassIndex, MethodTarget, method_target};
 use crate::sites::rel32_branches;
 use crate::strings::budgeted_sort;
@@ -862,12 +862,7 @@ impl StartSet {
             // Rehashing moves every resident entry.
             budget.work(self.entries.len() as u64)?;
             let next = self.entries.capacity().saturating_mul(2).max(32);
-            // Capacity plus hashbrown bucket and control-byte overhead. The
-            // factor is deliberately above the exact key and evidence size.
-            let bytes = next
-                .checked_mul(size_of::<u64>() + size_of::<StartEvidence>() + 32)
-                .ok_or(Error::Limit("memory"))?;
-            budget.reserve(bytes as u64)?;
+            budget.reserve(table_bytes::<(u64, StartEvidence)>(next))?;
             self.entries
                 .try_reserve(next - self.entries.len())
                 .map_err(|_| Error::Allocation)?;
@@ -1326,6 +1321,21 @@ mod tests {
         // One unit per start copied and two comparisons per level of the sort,
         // 97 levels to build the heap of 100 starts and 474 to extract them.
         assert_eq!(budget.used().work - before, 100 + 2 * (97 + 474));
+    }
+
+    #[test]
+    fn the_table_of_the_starts_is_charged_before_it_grows() {
+        let mut budget = Budget::default();
+        let mut starts = StartSet::new();
+        crate::test_alloc::start_following_budget();
+        for index in 0..crate::hash_bytes::TESTED_ENTRIES as u64 {
+            starts
+                .insert(&mut budget, Va(index * 16), StartEvidence::PROLOGUE)
+                .unwrap();
+        }
+        let report = crate::test_alloc::stop();
+        assert!(report.worst_excess <= 0, "{report:?}");
+        assert_eq!(starts.entries.len(), crate::hash_bytes::TESTED_ENTRIES);
     }
 
     #[test]

@@ -1060,7 +1060,9 @@ site, and with `table` measures the rows of a package. `BPL_XREF_EFFECTS=abi` ma
   allocates by `(t + 1) * (c + c / 7 + 1) + 32` bytes. The maps of the DFM event
   index and the map of the properties of the DFM JSON charge it before the table
   is made or grows, so the old table and the new one are both covered while both
-  live, and charge apart the text and the lists that the entries own. The sets of
+  live, and charge apart the text and the lists that the entries own. So do the
+  tables of `flags`, of `fingerprint`, of the ancestors of a class and of the starts of the
+  code index. The sets of
   the dataflow count their table by it, as Local dataflow describes. Counting
   allocator tests compare the bound with the real allocations at every size up
   to 14,337 for the entries charged, or for others of the same size. The maps
@@ -2717,8 +2719,9 @@ within that depth, so the results are kept by `(f, d, chain ∩ R(f, d))`, with
 the positions of those ancestors, and the answer does not depend on the order
 of the queries. The evaluation uses an explicit stack. Its work grows with the
 distinct functions and keys reached, not with the paths, and the parent pays
-for the summaries, the reach sets and the memo, about 100 bytes per entry plus
-8 to 24 per address it keeps, and for each open frame, its stack entry and
+for the tables of the summaries, the reach sets and the memo by the bound of a
+hash table (see [Reading policy](#reading-policy)), for the addresses that their
+entries keep, and for each open frame, its stack entry and
 the tokens of its callees. The search of the name of each queried address, the
 read of its prologue and the check that it is data are charged by the number of
 names, of sections and of starts before they run. The scan of the chain for a
