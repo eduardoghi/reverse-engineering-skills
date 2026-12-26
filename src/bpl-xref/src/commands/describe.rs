@@ -400,6 +400,15 @@ impl fmt::Display for ReferenceSummary {
                 "\nbpl-xref: a ref marked ? holds the pointer, but no exact flow confirms \
                  an instruction that reads it",
             )?;
+            if let Some(refusal) = work.attribution.first_refusal
+                && sites.not_analyzed > 0
+            {
+                write!(
+                    f,
+                    ", and for some of them the {} kept that from being checked",
+                    quota(refusal.cause)
+                )?;
+            }
         }
         Ok(())
     }
@@ -707,7 +716,7 @@ fn called_start_line(owner: OwnerClaim) -> Option<&'static str> {
 }
 
 /// The kind of quota that refused the work for a site.
-fn quota(cause: Exhaustion) -> &'static str {
+pub(crate) fn quota(cause: Exhaustion) -> &'static str {
     match cause {
         // The dataflow never decides an owner, so its quota keeps the work
         // text instead of adding one.

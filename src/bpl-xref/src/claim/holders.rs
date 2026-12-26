@@ -55,6 +55,9 @@ pub struct Holders {
     /// The claim of the address denies or disputes that an instruction starts
     /// there ([`SiteAxis::denies`]).
     denied: bool,
+    /// All that the claim of the address says of its site is that no
+    /// candidate holds it ([`SiteAxis::uncovered`]).
+    uncovered: bool,
     /// The quota that refused the address before any reading.
     pub refused: Option<Exhaustion>,
 }
@@ -64,6 +67,7 @@ impl Holders {
         list: [None; MAX_CANDIDATES],
         omitted: false,
         denied: false,
+        uncovered: false,
         refused: None,
     };
 
@@ -101,6 +105,14 @@ impl SiteAxis for Holders {
     fn denies(&self) -> bool {
         self.denied
     }
+
+    fn uncovered(&self) -> bool {
+        self.uncovered
+    }
+
+    fn unread(&self) -> Option<Exhaustion> {
+        self.refused
+    }
 }
 
 impl ClaimQuery for HolderQuery {
@@ -115,6 +127,7 @@ impl ClaimQuery for HolderQuery {
         let mut site = Holders {
             omitted: claim.site.is_omitted(),
             denied: claim.site.denies(),
+            uncovered: claim.site.uncovered(),
             refused: evidence.refused,
             ..Holders::NONE
         };

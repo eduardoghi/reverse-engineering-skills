@@ -107,12 +107,19 @@ fn cut_address<K: ClaimQuery, T: Reclaimable>(
     let Some(&(key, _)) = positions.first() else {
         return;
     };
+    let uncovered = positions
+        .iter()
+        .any(|&(_, at)| claims.claims[at as usize].uncovered());
     for &(_, at) in positions {
         claims.claims[at as usize] = claims.claims[at as usize].cut(cause);
     }
     let attribution = &mut claims.attribution;
     attribution.owners.not_recovered -= 1;
     attribution.owners.not_analyzed += 1;
+    if uncovered {
+        attribution.sites.unverified -= 1;
+        attribution.sites.not_analyzed += 1;
+    }
     attribution.first_refusal.get_or_insert(Refusal {
         site: key.va(),
         cause,
@@ -136,6 +143,8 @@ fn cut_unowned<K: ClaimQuery, T: Reclaimable>(
     let attribution = &mut claims.attribution;
     attribution.owners.not_analyzed += attribution.owners.not_recovered;
     attribution.owners.not_recovered = 0;
+    attribution.sites.unverified -= claims.uncovered;
+    attribution.sites.not_analyzed += claims.uncovered;
     if let Some(site) = first {
         attribution
             .first_refusal
@@ -991,6 +1000,7 @@ impl<'a, 'p> Analysis<'a, 'p> {
             return Ok(Claims {
                 claims: Vec::new(),
                 attribution: Attribution::default(),
+                uncovered: 0,
             });
         }
         self.prepare_locator()?;
@@ -1030,6 +1040,7 @@ impl<'a, 'p> Analysis<'a, 'p> {
         drop(order);
 
         let mut attribution = Attribution::default();
+        let mut uncovered = 0;
         let mut stop: Option<Refusal> = None;
         for batch in sites.chunks(CLAIM_BATCH) {
             // The answers of an asked batch, or whether the parent paid for
@@ -1076,6 +1087,7 @@ impl<'a, 'p> Analysis<'a, 'p> {
                     });
                 }
                 attribution.count(&claim);
+                uncovered += u64::from(claim.uncovered());
                 per_site.push(project(claim));
             }
         }
@@ -1087,6 +1099,7 @@ impl<'a, 'p> Analysis<'a, 'p> {
         Ok(Claims {
             claims,
             attribution,
+            uncovered,
         })
     }
 
@@ -1529,9 +1542,11 @@ impl<'a, 'p> Analysis<'a, 'p> {
         for key in keys {
             claims.push(per_site[distinct.partition_point(|&va| va < key.va())]);
         }
+        // No claim here is without an owner, since none was asked.
         Ok(Claims {
             claims,
             attribution,
+            uncovered: 0,
         })
     }
 
@@ -1615,6 +1630,9 @@ impl Loads {
 pub struct Claims<T> {
     pub claims: Vec<T>,
     pub attribution: Attribution,
+    /// The distinct addresses without an owner whose site says only that
+    /// nothing covers it, as the first examination left them.
+    pub(crate) uncovered: u64,
 }
 
 /// The first address, in ascending order, that a quota stopped, and the
@@ -1950,6 +1968,36 @@ mod tests {
         assert!(denied.iter().all(|&count| count > 0), "{denied:?}");
     }
 
+    /// The holders of an address are uncovered and unread where the claim of
+    /// its instruction is.
+    #[test]
+    fn the_holders_of_an_address_are_uncovered_where_its_claim_is() {
+        let (data, sites) = image();
+        let mut budget = Budget::default();
+        let view = PeView::parse(&data, &mut budget).unwrap();
+        let mut analysis = Analysis::new(&view, &mut budget);
+        let first = sites.iter().map(|site| site.0).min().unwrap() - 3;
+        let all: Vec<Va> = (first..first + 0x400).map(Va).collect();
+        let keys: Vec<crate::claim::HolderQuery> = all
+            .iter()
+            .map(|&va| crate::claim::HolderQuery(va))
+            .collect();
+        let claims = analysis.run(&all, |claim| claim.site).unwrap().claims;
+        let holders = analysis.run(&keys, |claim| claim.site).unwrap().claims;
+        let mut uncovered = [0; 2];
+        for ((va, claim), holders) in all.iter().zip(&claims).zip(&holders) {
+            assert_eq!(holders.uncovered(), claim.uncovered(), "{va:?} {claim:?}");
+            assert_eq!(holders.unread(), claim.unread(), "{va:?} {claim:?}");
+            uncovered[usize::from(claim.uncovered())] += 1;
+        }
+        assert!(uncovered.iter().all(|&count| count > 0), "{uncovered:?}");
+        // An address that a quota refused before any reading.
+        let cause = Exhaustion::BatchFlows;
+        let claim = AddressClaim::<crate::claim::SiteClaim>::not_analyzed(cause).site;
+        let holders = AddressClaim::<crate::claim::Holders>::not_analyzed(cause).site;
+        assert_eq!(holders.unread(), claim.unread());
+    }
+
     /// The claims that the second examination replaces are counted once.
     #[test]
     fn the_attribution_counts_the_replaced_claims() {
@@ -2096,8 +2144,12 @@ mod tests {
             for (before, after) in first.iter().zip(&both) {
                 assert!(!unowned(after), "{step}: {after:?}");
                 if before != after {
-                    let cut = matches!(after.owner, OwnerClaim::NotAnalyzed { .. })
-                        && after.site == before.site;
+                    let site = if before.site.uncovered() {
+                        after.site.unread().is_some()
+                    } else {
+                        after.site == before.site
+                    };
+                    let cut = matches!(after.owner, OwnerClaim::NotAnalyzed { .. }) && site;
                     assert!(
                         unowned(before)
                             && (cut
@@ -2212,6 +2264,101 @@ mod tests {
     }
 
     #[test]
+    fn a_quota_that_cuts_a_second_examination_counts_both_axes_and_says_so() {
+        let (data, bounded, hidden) = switches();
+        let sites: Vec<u32> = bounded.iter().chain(&hidden).copied().collect();
+        let free = (u64::MAX >> 2, u64::MAX >> 2);
+        for name in ["str", "calls"] {
+            let whole = command(name, &data, &sites, free);
+            // Cut answers, with owner lines that say so and without any.
+            let mut cuts = [0; 2];
+            for step in 0..=1024 {
+                for cut in [
+                    (whole.used.0 * step / 1024, free.1),
+                    (free.0, whole.used.1 * step / 1024),
+                ] {
+                    let run = command(name, &data, &sites, cut);
+                    let Some((attribution, summary)) = run.summary.filter(|_| !run.failed) else {
+                        continue;
+                    };
+                    let cut_sites = attribution.sites.not_analyzed;
+                    assert!(
+                        attribution.owners.not_analyzed == 0 || attribution.first_refusal.is_some(),
+                        "{name} {cut:?}: {summary}"
+                    );
+                    assert_eq!(
+                        attribution.owners.not_analyzed, cut_sites,
+                        "{name} {cut:?}: {}{summary}",
+                        run.out
+                    );
+                    let said = [&run.out, &summary]
+                        .iter()
+                        .any(|text| text.contains("budget kept that from being checked"));
+                    assert_eq!(said, cut_sites > 0, "{name} {cut:?}: {}{summary}", run.out);
+                    let lines = run.out.matches("owner not determined").count() as u64;
+                    assert!(
+                        lines == cut_sites || name == "calls" && lines == 0,
+                        "{name} {cut:?}: {}{summary}",
+                        run.out
+                    );
+                    if cut_sites > 0 {
+                        cuts[usize::from(lines == 0)] += 1;
+                    }
+                }
+            }
+            assert!(cuts[0] > 0, "{name}: {cuts:?}");
+        }
+    }
+
+    #[test]
+    fn an_answer_without_a_map_does_not_take_the_place_of_the_map_of_the_bytes() {
+        const START: u32 = 0x1404;
+        let va = |rva: u32| (0x40_0000 + rva).to_le_bytes();
+        // push ebp; mov ebp, esp; test eax, eax; je to the jmp; cmp eax, 1;
+        // ja; jmp [eax*4+table]; pop ebp; ret; pop ebp; ret. The flow of the
+        // function reaches the jmp without the bound that the bytes show.
+        let mut code = vec![0x55, 0x8b, 0xec, 0x85, 0xc0, 0x74, 0x05];
+        code.extend_from_slice(&[0x83, 0xf8, 0x01, 0x77, 0x09, 0xff, 0x24, 0x85]);
+        code.extend_from_slice(&va(START + 23));
+        code.extend_from_slice(&[0x5d, 0xc3, 0x5d, 0xc3]);
+        let mut pe = Pe::new();
+        pe.code(START - 4, b"\x03ABC").code(START, &code);
+        pe.relocations.push(START + 15);
+        pe.pointer(START + 23, START + 19)
+            .pointer(START + 27, START + 21);
+        let caller = 0x1800;
+        pe.code(caller, &[0x55, 0x8b, 0xec, 0xe8])
+            .code(caller + 4, &START.wrapping_sub(caller + 8).to_le_bytes())
+            .code(caller + 8, &[0x5d, 0xc3]);
+        pe.export("@Unit@Caller$qqrv", caller);
+        let data = pe.build();
+        let mut budget = Budget::default();
+        let view = PeView::parse(&data, &mut budget).unwrap();
+        let mut analysis = Analysis::new(&view, &mut budget);
+        let jump = Va(u64::from(0x40_0000 + START + 12));
+        let owner = analysis.claims(&[jump]).unwrap().claims[0].owner;
+        // The second examination gives the jmp to the function.
+        assert!(
+            matches!(
+                owner,
+                OwnerClaim::Probable { start, .. } if start == Va(u64::from(0x40_0000 + START))
+            ),
+            "{owner:?}"
+        );
+        let sites = [(format!("{:08x}", jump.0), jump)];
+        let report = crate::case::run_case(&mut std::io::sink(), &mut analysis, &sites).unwrap();
+        assert!(
+            matches!(
+                report.outcomes[0],
+                crate::case::CaseOutcome::Map(ref map)
+                    if matches!(map.evidence, crate::case::CaseEvidence::Unanchored { .. })
+            ),
+            "{:?}",
+            report.outcomes[0]
+        );
+    }
+
+    #[test]
     fn a_new_map_of_the_second_examination_is_charged_to_the_parent() {
         // More than all the rest of the command takes.
         const TEXT: u64 = 1_000_000;
@@ -2248,6 +2395,8 @@ mod tests {
         failed: bool,
         short: u64,
         used: (u64, u64),
+        /// The counts of an answer of `str` or `calls`, and its summary.
+        summary: Option<(Attribution, String)>,
     }
 
     fn command(name: &str, data: &[u8], sites: &[u32], cut: (u64, u64)) -> Run {
@@ -2257,16 +2406,21 @@ mod tests {
             ..Limits::default()
         });
         let mut out = Vec::new();
+        let mut summary = None;
         let short = match PeView::parse(data, &mut budget) {
             Err(_) => None,
             Ok(view) if name == "calls" => {
                 let options = crate::CallsOptions {
                     session_limits: Some(CfgLimits::default()),
                 };
-                let targets = ["@Unit@Target$qqrv".to_owned()];
+                // The function and the literal, for branches and pointers.
+                let targets = ["@Unit@Target$qqrv".to_owned(), "0x404010".to_owned()];
                 crate::calls_command(&mut out, &view, &targets, options, &mut budget)
                     .ok()
-                    .map(|report| report.summary.attribution.owners.not_analyzed)
+                    .map(|report| {
+                        summary = Some((report.summary.attribution, report.summary.to_string()));
+                        report.summary.attribution.owners.not_analyzed
+                    })
             }
             Ok(view) => {
                 let limits = CfgLimits::default();
@@ -2275,7 +2429,10 @@ mod tests {
                     crate::str_command(&mut out, &mut analysis, &["needle".to_owned()])
                         .ok()
                         .map(|report| match report.references {
-                            Some(crate::ReferenceSummary::Attributed(work)) => {
+                            Some(
+                                ref references @ crate::ReferenceSummary::Attributed(ref work),
+                            ) => {
+                                summary = Some((work.attribution, references.to_string()));
                                 work.attribution.owners.not_analyzed
                             }
                             Some(crate::ReferenceSummary::Unpaid { references }) => references,
@@ -2299,6 +2456,7 @@ mod tests {
             failed: short.is_none(),
             short: short.unwrap_or(0),
             used: (used.work, used.memory_bytes),
+            summary,
         }
     }
 
@@ -2316,6 +2474,58 @@ mod tests {
             }
         }
         parts
+    }
+
+    /// The smallest quota of the parent with which `calls` answers is the one
+    /// with which it answers without a second examination, in work and in
+    /// memory, though its notes then say more.
+    #[test]
+    fn the_second_examination_asks_calls_for_no_more_quota() {
+        let (data, ..) = switches();
+        let free = u64::MAX >> 2;
+        for memory in [false, true] {
+            let cut = |quota| {
+                if memory { (free, quota) } else { (quota, free) }
+            };
+            // The smallest quota that the command answers with, and the
+            // answer there.
+            let smallest = |second: bool| {
+                NO_SECOND_EXAMINATION.set(!second);
+                let (mut low, mut high) = (0, 1 << 32);
+                while high - low > 1 {
+                    let middle = (low + high) / 2;
+                    if command("calls", &data, &[], cut(middle)).failed {
+                        low = middle;
+                    } else {
+                        high = middle;
+                    }
+                }
+                let run = command("calls", &data, &[], cut(high));
+                NO_SECOND_EXAMINATION.set(false);
+                (high, run)
+            };
+            let (without, _) = smallest(false);
+            let (with, run) = smallest(true);
+            assert_eq!(with, without, "memory {memory}");
+            assert!(
+                !run.failed && run.out.contains("budget kept that from being checked"),
+                "memory {memory}: {}",
+                run.out
+            );
+        }
+    }
+
+    /// `out` without the end that a note gets when a quota kept one of its
+    /// sites from being checked.
+    fn without_note_ends(out: &str) -> String {
+        out.split_inclusive('\n')
+            .map(
+                |line| match line.split_once(", and for some of them the ") {
+                    Some((note, _)) => format!("{note}\n"),
+                    None => line.to_owned(),
+                },
+            )
+            .collect()
     }
 
     /// Whatever quota of the parent ends, the second examination takes
@@ -2357,9 +2567,11 @@ mod tests {
             for cut in cuts {
                 let (first, both) = (run(false, cut), run(true, cut));
                 if first.failed {
+                    // A note written before the failure says what was cut,
+                    // which costs nothing, so the two may differ in that end.
                     assert_eq!(
-                        (&both.out, both.failed),
-                        (&first.out, true),
+                        (without_note_ends(&both.out), both.failed),
+                        (without_note_ends(&first.out), true),
                         "{name} {cut:?}"
                     );
                     continue;

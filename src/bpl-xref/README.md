@@ -2261,7 +2261,9 @@ one, in batches of their own in ascending order, and it replaces only claims
 without an owner, when it only adds one. A quota that keeps it from being made
 whole for an address with starts left out is not silent. The owner claim of the
 address becomes not analyzed, with the quota, and no longer says that nothing
-covers it. The same holds after a quota stopped the batches of the first
+covers it. That holds on both axes. A site that said only that no candidate
+holds it becomes not analyzed too, so the two counts agree, and a site with any
+other doubt keeps it. The same holds after a quota stopped the batches of the first
 examination, after which there is no second one, and for a claim whose new text
 cannot be paid. Searching the index for the starts left out of each address
 without an owner, and listing those addresses, are charged to the parent first,
@@ -2274,7 +2276,10 @@ without an owner. When only the text of the first answers fits, there is no
 second examination, that text is written without the line and the addresses
 with starts left out count as not analyzed in the summary on stderr. The lines
 of such an address claim nothing (`nearest prologue 0x..., not checked to reach
-it`). `str` pays its lines and a bound on every owner line before it asks any
+it`). The note on the lines marked `?` in `calls`, and the one on stderr in
+`str`, ends with `and for some of them the work budget kept that from being
+checked`, or the budget that ended, when a quota left one of those sites
+unchecked. `str` pays its lines and a bound on every owner line before it asks any
 claim, and `vcall` makes no second examination.
 
 `str` is the first command on the session (see "Reference index, str and

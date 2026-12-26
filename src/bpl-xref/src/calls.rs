@@ -30,7 +30,7 @@ use crate::analysis::{
 };
 use crate::cfg::{CfgError, CfgLimits, CfgResource};
 use crate::claim::{AddressClaim, OperandClaim, OwnerClaim, Reclaimable, SiteAxis, SiteLevel};
-use crate::commands::{Describer, budgeted_format, write_detail, write_line};
+use crate::commands::{Describer, budgeted_format, quota, write_detail, write_line};
 use crate::locate::Exhaustion;
 use crate::sites::{DirectSite, parent_exhaustion, scan_direct_sites};
 use crate::strings::{export_names_by_rva, repr_with_budget};
@@ -365,7 +365,9 @@ pub fn run_calls<W: Write>(
     // analyzed, which it prints when a quota keeps it from being examined.
     // Without room for that, there is no examination and the text is that of
     // the first answers, whose unowned addresses claim nothing. The summary
-    // still counts the ones with a start left out as not analyzed.
+    // and the notes still say of the ones with a start left out that they are
+    // not analyzed. The end that a note gets for that is not charged, since
+    // it is short and written at most once per note.
     let mut paid: Option<Counters> = None;
     let mut halted: Option<Exhaustion> = None;
     if unowned_claims(&branch_claims) + unowned_claims(&operand_claims) > 0 {
@@ -424,33 +426,36 @@ pub fn run_calls<W: Write>(
             &branch_claims.claims,
             &operand_claims.claims,
         )?,
-        None => printer.write(
-            out,
-            analysis.budget(),
-            &branch_claims.claims,
-            &operand_claims.claims,
-        )?,
-    }
-    // Only the counts of the claims change, since their lines are written.
-    if let Some(cause) = halted {
-        analysis
-            .reclaim(
-                &branches,
-                &mut branch_claims,
-                |claim| claim,
-                Some(cause),
-                |_, _, _| Ok(()),
-            )
-            .and_then(|_| {
-                analysis.reclaim(
-                    &operands,
-                    &mut operand_claims,
-                    |claim| claim,
-                    Some(cause),
-                    |_, _, _| Ok(()),
-                )
-            })
-            .map_err(flow_error)?;
+        None => {
+            let budget = analysis.budget();
+            let marked =
+                printer.lines(out, budget, &branch_claims.claims, &operand_claims.claims)?;
+            let (notes, failed) = pay_notes(budget, marked);
+            // The second examination that the quota left no room for comes
+            // before the notes, which say what it counts.
+            if let Some(cause) = halted {
+                analysis
+                    .reclaim(
+                        &branches,
+                        &mut branch_claims,
+                        |claim| claim,
+                        Some(cause),
+                        |_, _, _| Ok(()),
+                    )
+                    .and_then(|_| {
+                        analysis.reclaim(
+                            &operands,
+                            &mut operand_claims,
+                            |claim| claim,
+                            Some(cause),
+                            |_, _, _| Ok(()),
+                        )
+                    })
+                    .map_err(flow_error)?;
+            }
+            printer.notes(out, notes, &branch_claims.claims, &operand_claims.claims)?;
+            failed?;
+        }
     }
     let attribution = join(&branch_claims.attribution, &operand_claims.attribution);
     drop((branches, operands));
@@ -551,6 +556,21 @@ impl Printer<'_, '_> {
         branch_claims: &[AddressClaim],
         operand_claims: &[AddressClaim<OperandClaim>],
     ) -> Result<(), CallsError> {
+        let marked = self.lines(out, budget, branch_claims, operand_claims)?;
+        let (notes, failed) = pay_notes(budget, marked);
+        self.notes(out, notes, branch_claims, operand_claims)?;
+        failed
+    }
+
+    /// Writes the answer up to its notes, and says whether a branch and a
+    /// pointer are marked.
+    fn lines<W: Write>(
+        &mut self,
+        out: &mut W,
+        budget: &mut Budget,
+        branch_claims: &[AddressClaim],
+        operand_claims: &[AddressClaim<OperandClaim>],
+    ) -> Result<[bool; 2], CallsError> {
         if self.no_relocations {
             write_line(
                 out,
@@ -595,19 +615,34 @@ impl Printer<'_, '_> {
                 None => {}
             }
         }
-        if marked {
-            write_line(
-                out,
-                budget,
-                "a call or jump marked ? was found in the bytes only, since no complete flow of its function confirms an instruction there, so it may be part of another instruction",
-            )?;
+        Ok([marked, marked_pointer])
+    }
+
+    /// Writes the notes of the marked branches and pointers that `paid` says,
+    /// each with the quota that kept one of its marked sites from being
+    /// checked.
+    fn notes<W: Write>(
+        &self,
+        out: &mut W,
+        paid: [bool; 2],
+        branch_claims: &[AddressClaim],
+        operand_claims: &[AddressClaim<OperandClaim>],
+    ) -> Result<(), CallsError> {
+        // A listed claim whose site a quota cut is marked.
+        let unread = |branch: bool| {
+            self.references
+                .iter()
+                .filter(|reference| reference.branch.is_some() == branch)
+                .find_map(|reference| match branch {
+                    true => branch_claims[reference.claim].site.unread(),
+                    false => operand_claims[reference.claim].site.unread(),
+                })
+        };
+        if paid[0] {
+            write_note(out, MARKED, unread(true))?;
         }
-        if marked_pointer {
-            write_line(
-                out,
-                budget,
-                "a ptr marked ? lies in code where no complete flow confirms an instruction whose operand holds the address, so it may be data or part of another instruction",
-            )?;
+        if paid[1] {
+            write_note(out, MARKED_POINTER, unread(false))?;
         }
         Ok(())
     }
@@ -682,6 +717,47 @@ impl Printer<'_, '_> {
     }
 }
 
+/// The note on the branches marked `?`.
+const MARKED: &str = "a call or jump marked ? was found in the bytes only, since no complete flow of its function confirms an instruction there, so it may be part of another instruction";
+
+/// The note on the pointers marked `?`.
+const MARKED_POINTER: &str = "a ptr marked ? lies in code where no complete flow confirms an instruction whose operand holds the address, so it may be data or part of another instruction";
+
+/// Charges the notes of the marked branches and pointers, as [`write_line`]
+/// charges a line. Gives the notes that the budget paid, and the failure of
+/// the one that it could not.
+fn pay_notes(budget: &mut Budget, marked: [bool; 2]) -> ([bool; 2], Result<(), CallsError>) {
+    let mut paid = [false; 2];
+    for (at, note) in [MARKED, MARKED_POINTER].into_iter().enumerate() {
+        if !marked[at] {
+            continue;
+        }
+        if let Err(error) = budget.work(note.len() as u64) {
+            return (paid, Err(error.into()));
+        }
+        paid[at] = true;
+    }
+    (paid, Ok(()))
+}
+
+/// Writes a note that [`pay_notes`] charged, which says when a quota kept one
+/// of the marked sites from being checked.
+fn write_note<W: Write>(
+    out: &mut W,
+    note: &str,
+    unread: Option<Exhaustion>,
+) -> Result<(), CallsError> {
+    let put = |out: &mut W, part: &str| out.write_all(part.as_bytes()).map_err(Error::from);
+    put(out, note)?;
+    if let Some(cause) = unread {
+        put(out, ", and for some of them the ")?;
+        put(out, quota(cause))?;
+        put(out, " kept that from being checked")?;
+    }
+    put(out, "\n")?;
+    Ok(())
+}
+
 /// Pays what `write` charges for the claim of an address at its `positions`,
 /// and adds it to `used`. The quota when there is no room for it.
 fn pay<K>(
@@ -709,6 +785,37 @@ fn pay<K>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A note costs what it costs without the end that says that a quota kept
+    /// a site from being checked, and it says so in full however little room
+    /// is left.
+    #[test]
+    fn the_end_of_a_note_about_a_cut_is_not_charged() {
+        let first = MARKED.len() as u64;
+        let both = first + MARKED_POINTER.len() as u64;
+        let cause = Some(Exhaustion::Cfg(CfgResource::ParentWork));
+        let end = ", and for some of them the work budget kept that from being checked\n";
+        for (work, expected) in [
+            (both, [true, true]),
+            (both - 1, [true, false]),
+            (first - 1, [false, false]),
+        ] {
+            let mut budget = Budget::new(crate::Limits {
+                work,
+                ..crate::Limits::default()
+            });
+            let (paid, failed) = pay_notes(&mut budget, [true, true]);
+            assert_eq!((paid, failed.is_ok()), (expected, expected == [true; 2]));
+            let mut out = Vec::new();
+            let mut charged = 0;
+            for (note, _) in [MARKED, MARKED_POINTER].iter().zip(paid).filter(|x| x.1) {
+                write_note(&mut out, note, cause).unwrap();
+                charged += note.len() as u64;
+                assert!(out.ends_with(end.as_bytes()));
+            }
+            assert_eq!(budget.used().work, charged);
+        }
+    }
 
     /// The memory budget can stop the generated images only before any site
     /// is listed, so the line after listed sites is checked here for both

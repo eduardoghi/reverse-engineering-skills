@@ -664,6 +664,11 @@ pub trait SiteAxis: Copy {
     /// Whether the claim denies or disputes that an instruction starts at
     /// the site. A second examination never answers with such a claim.
     fn denies(&self) -> bool;
+    /// Whether all that the claim says is that no examined candidate holds
+    /// the site, which a quota that cuts a second examination takes back.
+    fn uncovered(&self) -> bool;
+    /// The quota that kept the site from being analyzed.
+    fn unread(&self) -> Option<Exhaustion>;
 }
 
 impl SiteAxis for SiteClaim {
@@ -709,6 +714,17 @@ impl SiteAxis for SiteClaim {
             Self::Confirmed { .. } | Self::NotAnalyzed { .. } | Self::NotCode(_) => false,
         }
     }
+
+    fn uncovered(&self) -> bool {
+        matches!(self, Self::Unverified(SiteDoubt::NoCoverage { .. }))
+    }
+
+    fn unread(&self) -> Option<Exhaustion> {
+        match *self {
+            Self::NotAnalyzed { cause, .. } => Some(cause),
+            _ => None,
+        }
+    }
 }
 
 impl SiteAxis for OperandClaim {
@@ -738,6 +754,17 @@ impl SiteAxis for OperandClaim {
     /// owner of the entries of a table in a real function.
     fn denies(&self) -> bool {
         false
+    }
+
+    fn uncovered(&self) -> bool {
+        matches!(self, Self::Unverified(OperandDoubt::NoCoverage { .. }))
+    }
+
+    fn unread(&self) -> Option<Exhaustion> {
+        match *self {
+            Self::NotAnalyzed { cause, .. } => Some(cause),
+            _ => None,
+        }
     }
 }
 
@@ -804,8 +831,14 @@ pub(crate) trait Reclaimable: Copy {
     fn owner(&self) -> OwnerClaim;
 
     /// The claim once a quota kept the second examination of its address
-    /// from being made whole, which no longer says that nothing covers it.
+    /// from being made whole, which no longer says that nothing covers it,
+    /// on either axis.
     fn cut(self, cause: Exhaustion) -> Self;
+
+    /// Whether the claim gives no owner and says of its site only that
+    /// nothing covers it, so that a cut moves its site to not analyzed. An
+    /// owner alone counts as such, since it keeps no site.
+    fn uncovered(&self) -> bool;
 }
 
 impl Reclaimable for OwnerClaim {
@@ -819,17 +852,28 @@ impl Reclaimable for OwnerClaim {
             covered_by: None,
         }
     }
+
+    fn uncovered(&self) -> bool {
+        matches!(self, Self::NotRecovered { .. })
+    }
 }
 
-impl<S: Copy> Reclaimable for AddressClaim<S> {
+impl<S: SiteAxis> Reclaimable for AddressClaim<S> {
     fn owner(&self) -> OwnerClaim {
         self.owner
     }
 
     fn cut(mut self, cause: Exhaustion) -> Self {
+        if self.uncovered() {
+            self.site = S::refused(cause);
+        }
         self.owner = self.owner.cut(cause);
         self.refusal = Some(cause);
         self
+    }
+
+    fn uncovered(&self) -> bool {
+        matches!(self.owner, OwnerClaim::NotRecovered { .. }) && self.site.uncovered()
     }
 }
 
