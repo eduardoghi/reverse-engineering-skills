@@ -1628,23 +1628,14 @@ refuse the bound. The map of `case` has a line of evidence about these:
 
 Nothing in the map tells about these, unless the flow also has one of the above:
 
-- an address that the program calculates, reads from data or gets from another
-  function, and then calls, jumps to or returns to, as when a routine changes
-  the address that it returns to, and a TLS callback, which the loader calls;
-- code that a call of the flow reaches, near or far, as a routine that goes into
-  the chain instead of returning, and any other code that the flow does not hold
-  and any other function that `case` did not compare as an owner of the jump,
-  when it jumps, calls or falls into the middle of the chain or starts there;
-- a function that starts after the jump and goes back to it, even one with a name,
-  since only the starts at or before an address are examined ([Location
-  queries](#location-queries)). This holds for every map of `case`, whatever gave
+- what enters the chain past the start of the function by a way that the flow does
+  not show, which every flow supposes that nothing does ([Local
+  dataflow](#local-dataflow)). This holds for every map of `case`, whatever gave
   its bound;
 - the flow of a start that only a call or a jump gives, which no claim reads when
   another start holds the jump ([Location queries](#location-queries)), unless the
   first answer about the jump named it ([Bounds from every
   path](#bounds-from-every-path));
-- code whose address the flow holds and does not explore, as with a `push` of it
-  followed by `ret`;
 - the handler of a frame that the flow does not show ([Local
   dataflow](#local-dataflow) lists these frames);
 - the code after a call to a routine that is taken as one that does not return,
@@ -2795,12 +2786,12 @@ interface of the files, so such a call has candidates and no target.
   - the hypotheses of the values and of the reach, such as `abi-assumed` for `AbiAssumed` ([Local
     dataflow](#local-dataflow)).
 - An answer is about the executions that enter at the start of the function that it names and
-  reach the call. When every path to it has a call before that may not return, the answer says so
+  reach the call, and supposes what every one does ([Local dataflow](#local-dataflow)). When every path to it has a call before that may not return, the answer says so
   there (`returns`). When another function may have the call too, the text says `reached from
   0x..., not proven exclusive (...)`, as `case` does, and the level stays. When two functions are
   known to have it, the answer names none and is `unknown`.
 - The function counts as the only one against the starts before the call that the claim
-  examines (Claims), so a later function that jumps back into it is not seen.
+  examines (Claims).
 - The text has one line for each address of each module, with the first three classes that
   have it. The JSON has every class, and the `module` of the class of each alternative. Its rows
   keep the five elements of the Python reference and add the VMT and an object of marks
@@ -2913,7 +2904,9 @@ the Python walker, which decodes those bytes, separates them.
 
 Only an exact flow gets a digest, under the rule of the claims
 (`claim::flow_doubt`). It is complete, from the exact overlap resolution,
-reliable and with every path followed. Any other flow prints
+reliable and with every path followed, except the code after an interrupt, a trap or a far jump
+or return. That code is not in the digest, so two functions that differ only there have the same
+one. Any other flow prints
 `0xADDRESS: partial: REASON` instead of a digest, and a refused shared quota
 prints `partial: not analyzed (work budget RESOURCE)` as its reason, with
 `ParentWork` and `ParentMemory` for the work and memory of the parent budget.
@@ -3073,6 +3066,10 @@ stack pointer, when an earlier call left the address of a local that was in
 the same place, and when a limit of the stack or the address of the block of
 the thread comes from a register or from memory. The engine then keeps a
 local that a write changes, and lists no hypothesis for it.
+
+Every answer supposes one thing of the program that it does not list. A function is entered only
+at its start and where its flow shows, and every normal `ret` goes to the instruction after the
+call.
 
 Each value lists the hypotheses it used, from the `CallEffects` of each call
 (the convention, a proof by the body under the convention, or a measure of
