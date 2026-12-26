@@ -160,7 +160,8 @@ pub enum DegradeCause {
     /// handler may run on a path without a modeled edge.
     FrameOrphans,
     /// A routine that the function calls returns with an exception frame that
-    /// it links, so the handler of that frame may come back into the function.
+    /// it links, or no flow shows that it does not, so the handler of that
+    /// frame may come back into the function.
     FrameLinkedByCall,
     /// The flow holds a trap, whose successor is not modeled.
     Traps,

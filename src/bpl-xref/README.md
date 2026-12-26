@@ -3150,7 +3150,11 @@ last. A constant takes one out too, and after one that is written while a frame 
 what is put back may link a frame again. A routine that links more than three frames at a
 time, or whose flow does not know where a finally body goes on, is taken to return linked.
 The call of `ClassCreate` that the frame of a constructor explains does not count. A flow
-that a quota cut, and that may return linked, leaves the answer incomplete with that quota.
+that a quota or a limit of its own cut does not show that the routine links nothing, so it
+leaves the answer incomplete with that quota or limit. What no flow shows may link too. So a
+routine whose flow has an interrupt or a trap is taken to return linked, and a direct call that
+does not go to code of the image, as one to its data, past its end or by a far pointer, refuses
+the function that makes it.
 
 The body of a routine that calls such a routine proves nothing either, so who calls it
 takes the default. For those callees, the flow is built only when a reading of the
@@ -3159,7 +3163,8 @@ that it linked. The reading leaves the answer to the flow for a frame of the Del
 whose handler is not that of a `finally`, a link without that opening inside another frame,
 more than three frames linked at a time, what takes out the frame of an opening without the
 push of its closing, a link put back after a constant, a finally body whose `ret` goes
-where it did not see, a jump through a table and more than 1,024 readings of instructions.
+where it did not see, an interrupt or a trap, a jump through a table and more than 1,024 readings
+of instructions.
 It takes a frame for one of a `finally` when its handler stub jumps to
 `@System@@HandleFinally` and back to code before it. The reading is made once for each
 routine in a session and is charged to the parent budget, 32 units for each look for that
@@ -3167,6 +3172,8 @@ routine included, not to the quotas of the session.
 
 The rule does not see the forms below, and in them an answer may be `Proven` and wrong:
 
+- a link past a jump that the flow of the routine does not follow, as `jmp eax`, a jump by a
+  table without a proven bound, or `push` of an address and `ret`;
 - a routine that is imported or called through a register;
 - a link two calls below, or in a routine that the callee jumps to;
 - an address of the stack that is read from memory, which is taken for a saved link, as

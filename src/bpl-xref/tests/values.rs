@@ -2331,6 +2331,8 @@ fn a_function_that_runs_its_finally_body_by_a_call_keeps_no_register_that_it_doe
         let after = code.short(handler + 5, 0xeb, body);
         code.push(push, after);
         code.set_handler(open, handler);
+        // jmp to itself, where the real routine goes on
+        code.at(code.rtl(Rtl::RaiseExcept) + 0x23, &[0xeb, 0xfe]);
         // the end of the frame raises, and only the call returns
         let end = code.call_rtl(after, Rtl::RaiseExcept);
         code.jmp(leave, end);

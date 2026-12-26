@@ -1667,31 +1667,79 @@ fn a_body_that_a_quota_refused_leaves_the_answer_incomplete() {
     assert!(refused > 0);
 }
 
-/// A call into the data, where a flow does not start and the reading finds a link, is answered
-/// the same for each body that makes it.
+/// The bytes of a direct call that does not go to the code of the image, in the order of the
+/// names.
+fn calls_out_of_the_code(here: u32) -> [(&'static str, Vec<u8>); 5] {
+    let near = |to: u32| {
+        let distance = to.wrapping_sub(here + 5);
+        [&[0xe8][..], &distance.to_le_bytes()].concat()
+    };
+    [
+        ("to the data", near(DATA_RVA + 0x80)),
+        (
+            "to code that the file does not have",
+            near(TEXT_RVA + 0x2100),
+        ),
+        ("past the image", near(0x10_0000)),
+        // call 1b:callee
+        (
+            "by a far pointer",
+            [
+                &[0x9a][..],
+                &(BASE as u32 + TEXT_RVA).to_le_bytes(),
+                &[0x1b, 0],
+            ]
+            .concat(),
+        ),
+        // call rel16, whose target loses its high half
+        ("by 16 bits", vec![0x66, 0xe8, 0, 0]),
+    ]
+}
+
+/// What such a call runs may link a frame, so the function that makes it has no answer, and the
+/// body that makes it proves nothing.
 #[test]
-fn a_callee_that_no_flow_has_is_answered_the_same_twice() {
-    let mut code = Code::default();
-    caller(&mut code, |code| {
-        code.call("one").call("two");
-    });
-    code.align();
-    for name in ["one", "two"] {
-        code.place(name);
-        let to = DATA_RVA + 0x80;
-        let relative = to.wrapping_sub(code.here() + 5);
-        code.put(&[0xe8]).put(&relative.to_le_bytes()).put(&[0xc3]);
-        code.align();
+fn a_direct_call_that_leaves_the_code_refuses_who_makes_it() {
+    let cause = BodyRefusal::NotExact(DegradeCause::FrameLinkedByCall);
+    for at in 0..5 {
+        let out = |code: &mut Code| {
+            let (name, bytes) = &calls_out_of_the_code(code.here())[at];
+            println!("{name}");
+            code.put(bytes);
+        };
+        let data_of = |code: &Code| {
+            let mut pe = image_of(code);
+            pe.text_virtual = 0x2800;
+            pe.build()
+        };
+        let mut code = Code::default();
+        caller(&mut code, out);
+        runtime(&mut code);
+        let data = data_of(&code);
+        refused(answers(&data, None, code.at("start"), code.at("back"), EDI));
+        let code = calling(|code| {
+            out(code);
+            code.put(&[0xc3]);
+        });
+        let limits = CfgLimits::for_budget(&Budget::default(), 0x1000);
+        let (found, _) = prepared_image(&data_of(&code), code.at("start"), limits).unwrap();
+        assert_eq!(found[0].body, BodyInfo::Refused(cause));
     }
-    runtime(&mut code);
-    let mut pe = image_of(&code);
-    pe.data[0x80..0x88].copy_from_slice(&[0x64, 0x89, 0x25, 0, 0, 0, 0, 0xc3]);
-    let limits = CfgLimits::for_budget(&Budget::default(), 0x1000);
-    let (found, _) = prepared_image(&pe.build(), code.at("start"), limits).unwrap();
-    assert!(
-        matches!(found[0].body, BodyInfo::Facts(_)),
-        "{:?}",
-        found[0].body
-    );
-    assert_eq!(found[0].body, found[1].body);
+}
+
+/// What runs after a trap may link a frame, in a routine that the function calls or in one that a
+/// body calls.
+#[test]
+fn a_trap_in_the_routine_refuses_who_calls_it() {
+    let cause = BodyRefusal::NotExact(DegradeCause::FrameLinkedByCall);
+    // int3, int 2dh, ud2
+    for trap in [&[0xcc][..], &[0xcd, 0x2d], &[0x0f, 0x0b]] {
+        // `test eax, eax; jz over; the trap; over: ret`
+        let routine = |code: &mut Code| {
+            code.put(&[0x85, 0xc0]).short(0x74, "over").put(trap);
+            code.place("over").put(&[0xc3]);
+        };
+        refused(edi(&calling(routine)));
+        assert_eq!(effects(&through(routine))[0].body, BodyInfo::Refused(cause));
+    }
 }

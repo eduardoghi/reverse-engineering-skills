@@ -1285,10 +1285,7 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
                         }
                     }
                 }
-                if matches!(
-                    decoded.flow,
-                    FlowControl::Interrupt | FlowControl::Exception | FlowControl::XbeginXabortXend
-                ) {
+                if is_trap(decoded.flow) {
                     self.metrics.traps = self.metrics.traps.saturating_add(1);
                 }
                 if matches!(
@@ -2558,6 +2555,14 @@ fn writes_fs(instruction: &Instruction) -> bool {
                     | OpAccess::ReadCondWrite
             )
     })
+}
+
+/// Whether an instruction of the kind `flow` has a successor that no flow models.
+pub(crate) fn is_trap(flow: FlowControl) -> bool {
+    matches!(
+        flow,
+        FlowControl::Interrupt | FlowControl::Exception | FlowControl::XbeginXabortXend
+    )
 }
 
 /// Whether a flow goes on to the next instruction after one of the kind `flow`, unless it is a

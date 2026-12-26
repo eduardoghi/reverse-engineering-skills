@@ -2091,7 +2091,7 @@ pub fn degrade_text(cause: DegradeCause) -> String {
                 .to_owned()
         }
         DegradeCause::FrameLinkedByCall => {
-            "a routine that it calls returns with an exception frame that it links".to_owned()
+            "a routine that it calls may return with an exception frame that it links".to_owned()
         }
         DegradeCause::Traps => "it has a trap, and what runs after it is not known".to_owned(),
         DegradeCause::StackConflict => {

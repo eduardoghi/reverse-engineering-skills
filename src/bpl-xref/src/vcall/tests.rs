@@ -14,6 +14,7 @@ use crate::values::local::LocalQuery;
 mod called;
 mod created;
 mod interfaces;
+mod limits;
 mod places;
 mod received;
 mod typed;
@@ -41,50 +42,47 @@ struct Run {
 }
 
 fn ask(files: &[&[u8]], sites: &[u32], options: &VcallOptions) -> Run {
-    let mut budget = Budget::default();
+    ask_within(files, sites, options, &mut Budget::default())
+}
+
+fn ask_within(files: &[&[u8]], sites: &[u32], options: &VcallOptions, budget: &mut Budget) -> Run {
     let images: Vec<_> = files
         .iter()
-        .map(|file| PeView::parse(file, &mut budget).unwrap())
+        .map(|file| PeView::parse(file, budget).unwrap())
         .collect();
     let views: Vec<_> = images.iter().collect();
     let sites: Vec<_> = sites.iter().map(|&site| Va(u64::from(site))).collect();
-    solve(
-        &views,
-        &sites,
-        options,
-        &mut budget,
-        |report, solved, places| {
-            assert_noted(solved);
-            let see = |&at: &usize| {
-                let place = solved.place(at);
-                let Place {
-                    traced, lists, at, ..
-                } = place;
-                let one = &traced.sites[at].1;
-                let Some(facts) = &one.facts else {
-                    return Err(traced.text(one.text).to_owned());
-                };
-                let answer = Answer::of(traced, lists, at, facts);
-                let rows = answer.lists.iter().flat_map(|list| lists.rows(list));
-                Ok(Seen {
-                    level: answer.level.as_str(),
-                    form: facts.form.as_str(),
-                    assumed: answer.assumed.names().collect(),
-                    missing: answer.lacks.names().collect(),
-                    reach: !facts.reach.is_empty(),
-                    function: facts.function.map(|function| function.start),
-                    offset: facts.offset,
-                    rows: rows
-                        .map(|row| (row.vmt.image, row.target.code.0, row.vmt.va.0))
-                        .collect(),
-                })
+    solve(&views, &sites, options, budget, |report, solved, places| {
+        assert_noted(solved);
+        let see = |&at: &usize| {
+            let place = solved.place(at);
+            let Place {
+                traced, lists, at, ..
+            } = place;
+            let one = &traced.sites[at].1;
+            let Some(facts) = &one.facts else {
+                return Err(traced.text(one.text).to_owned());
             };
-            Ok(Run {
-                answers: places.iter().map(see).collect(),
-                report,
+            let answer = Answer::of(traced, lists, at, facts);
+            let rows = answer.lists.iter().flat_map(|list| lists.rows(list));
+            Ok(Seen {
+                level: answer.level.as_str(),
+                form: facts.form.as_str(),
+                assumed: answer.assumed.names().collect(),
+                missing: answer.lacks.names().collect(),
+                reach: !facts.reach.is_empty(),
+                function: facts.function.map(|function| function.start),
+                offset: facts.offset,
+                rows: rows
+                    .map(|row| (row.vmt.image, row.target.code.0, row.vmt.va.0))
+                    .collect(),
             })
-        },
-    )
+        };
+        Ok(Run {
+            answers: places.iter().map(see).collect(),
+            report,
+        })
+    })
     .unwrap()
 }
 
@@ -725,15 +723,18 @@ fn a_quota_leaves_sites_incomplete_and_never_with_less() {
 
 /// The text or the JSON of the answers for `sites`.
 fn written(file: &[u8], sites: &[u32], json: bool) -> String {
-    let mut budget = Budget::default();
-    let image = PeView::parse(file, &mut budget).unwrap();
+    written_within(file, sites, json, &mut Budget::default())
+}
+
+fn written_within(file: &[u8], sites: &[u32], json: bool, budget: &mut Budget) -> String {
+    let image = PeView::parse(file, budget).unwrap();
     let sites: Vec<_> = sites.iter().map(|&site| Va(u64::from(site))).collect();
     let options = VcallOptions {
         json,
         ..VcallOptions::default()
     };
     let mut out = Vec::new();
-    run_vcall(&mut out, &[&image], &sites, &options, &mut budget).unwrap();
+    run_vcall(&mut out, &[&image], &sites, &options, budget).unwrap();
     String::from_utf8(out).unwrap()
 }
 
@@ -1866,7 +1867,7 @@ fn a_call_in_a_function_refused_for_a_linked_frame_says_why() {
         let seen = one(&[&file], site, &VcallOptions::default());
         let step = format!(
             "the flow of 0x{start:08x} does not say what the register holds \
-             (a routine that it calls returns with an exception frame that it links)"
+             (a routine that it calls may return with an exception frame that it links)"
         );
         let text = written(&file, &[site], false);
         let json = written(&file, &[site], true);

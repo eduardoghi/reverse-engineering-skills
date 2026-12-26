@@ -21,7 +21,7 @@ pub(crate) use build::{
     RelocationIndex, RunBound, build_flow_accounted, run_bound, run_table, table_form,
 };
 pub(crate) use build::{
-    finally_body, goes_on, is_finally_stub, opening_handler, starts_a_function,
+    finally_body, goes_on, is_finally_stub, is_trap, opening_handler, starts_a_function,
 };
 pub use cache::{CacheStats, ExtensionStats, FlowCache};
 pub use redecode::{BlockWalk, InstructionAt, RangeWalk, RedecodeKind, Visit};

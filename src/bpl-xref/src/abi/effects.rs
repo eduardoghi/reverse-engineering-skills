@@ -350,8 +350,8 @@ pub struct CallEffect {
     /// quota that refused the body of this target alone is in `body`
     /// (`BodyRefusal::Exhausted`).
     pub refused: Option<Exhaustion>,
-    /// The routine returns with an exception frame that it links (`linked_frame`), so the
-    /// dataflow states nothing of a function that calls it.
+    /// The routine returns with an exception frame that it links (`linked_frame`), or has a trap,
+    /// past which it may link one, so the dataflow states nothing of a function that calls it.
     pub links_frame: bool,
 }
 
@@ -406,6 +406,12 @@ pub fn target_of(call: &CallRef) -> Target {
         CallKind::ImportAmbiguous => Target::AmbiguousImport(call.target_rva),
         CallKind::Unresolved(reason) => Target::Unresolved(reason),
     }
+}
+
+/// Whether a direct call to `target` runs what the image does not have as code. It may do all that
+/// a routine does.
+fn leaves_the_code(target: Target) -> bool {
+    matches!(target, Target::Unresolved(reason) if reason != UnresolvedReason::Indirect)
 }
 
 /// The bytes that a body removes, with the source that where its returns find the stack gives
@@ -565,7 +571,8 @@ pub struct EffectCache {
 /// What the answers of a function owe to the routines that it calls, when they cannot be given.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Owed {
-    /// One returns with an exception frame that it links.
+    /// One returns with an exception frame that it links, or may do it, since no flow shows all of
+    /// it ([`CallEffect::links_frame`], [`leaves_the_code`]).
     LinkedFrame,
     /// A quota refused what one of them does.
     Quota(Exhaustion),
@@ -793,7 +800,11 @@ impl EffectCache {
     ) -> Result<Option<Owed>, CfgError> {
         let mut quota = None;
         for (at, call) in calls.iter().enumerate() {
-            let Some(key) = key(target_of(call)) else {
+            let target = target_of(call);
+            if leaves_the_code(target) {
+                return Ok(Some(Owed::LinkedFrame));
+            }
+            let Some(key) = key(target) else {
                 continue;
             };
             match self.entries.get(&key) {
@@ -1213,14 +1224,28 @@ impl EffectCache {
         if let Err(exhaustion) = self.list_callees(flow, budget) {
             return Ok(Err(exhaustion));
         }
+        let leaves = flow
+            .calls
+            .iter()
+            .any(|call| leaves_the_code(target_of(call)));
         self.stats.bodies += 1;
         let redecode = budget.redecode_work();
         let mut body = read_body(budget, image, flow)?;
         self.stats.body_redecode += budget.redecode_work() - redecode;
+        // what a limit cut of the flow may link a frame
+        if let Err(BodyRefusal::NotExact(_)) = body
+            && let Some(cut) = cut_by_quota(flow)
+        {
+            body = Err(BodyRefusal::Exhausted(Exhaustion::Cfg(cut)));
+        }
         // a body that calls a routine that returns with a frame linked proves nothing, as a
         // flow of its own that the dataflow refuses
         if body.is_ok() {
-            match self.calls_a_linker(image, index, imports, flows, budget)? {
+            let linked = match leaves {
+                true => Ok(true),
+                false => self.calls_a_linker(image, index, imports, flows, budget)?,
+            };
+            match linked {
                 Ok(false) => {}
                 Ok(true) => {
                     body = Err(BodyRefusal::NotExact(DegradeCause::FrameLinkedByCall));
