@@ -921,8 +921,9 @@ and may not return.
   tells its amount, as in a loop that reserves a large frame page by page. One that moves ESP by
   a value, such as `sub esp, eax` with no frame to restore it, gives no count, and its name
   gives none either, since it may reserve a block of the stack for its caller, as `StackAlloc`
-  of the `Grids` unit does. One that leaves ESP at another known place contradicts the table and
-  the name too. The body proves `NoReturn` only when it has no `ret`, tail, unresolved call or
+  of the `Grids` unit does. One that leaves ESP at another known place, or whose `ret` finds a
+  known address that is not the one of the call (`ReturnStack::Elsewhere`), contradicts the table
+  and the name too. The body proves `NoReturn` only when it has no `ret`, tail, unresolved call or
   other exit. A callee-saved register it writes while it cannot give the entry value back (no
   load or `pop` writes it, or nothing in the body reads it) is destroyed. The body may write it
   on some paths only, so its old value stays possible after the call. A read and a reload prove
@@ -931,8 +932,9 @@ and may not return.
   stack or from another register, with no hypothesis (`BodyProven`) or only with the convention
   for its calls (`BodyProvenUnderAbi`). Any other hypothesis, such as `NoAlias`, proves nothing,
   and since those calls leave the stack unknown a save that crosses a call is not proven. A body
-  that writes none of the four, nor ESP but by its calls and returns, and has no exception
-  handler keeps them without the dataflow, under the convention when it makes calls. This
+  that writes none of the four, nor the word at ESP, nor ESP but by its calls and returns, and
+  has no exception handler keeps them without the dataflow, under the convention when it makes
+  calls. This
   dataflow has the ceilings of a flow of its own, apart from those of the analysis of the
   function, so a function whose body needs it may pay both. A body with an instruction that
   gives the control to other code (Local dataflow) proves no register kept. A quota that stops
@@ -3086,7 +3088,9 @@ marks the handler too. The result is
 `Exact` only for
 a flow that every claim may use (`claim::flow_doubt`), built with exception
 frames and jump tables, without frame orphans, traps or a jump or return to
-another code segment, and whose final states agree on the stack pointer; a weak flow is `Degraded` with its cause,
+another code segment, and whose final states agree on the stack pointer and have no return that finds a known address
+other than the one that the function received (`ReturnsElsewhere`); a weak flow
+is `Degraded` with its cause,
 and a quota gives `Incomplete` with no state. A refusal by `StackConflict` may
 rest on `EbpHandler`, as when a handler restores ESP from its frame pointer,
 and does not list it. One orphan does not stop the
@@ -3163,10 +3167,18 @@ that a quota or a limit of its own cut does not show that the routine links noth
 leaves the answer incomplete with that quota or limit. What no flow shows may link too. So a
 routine whose flow has an interrupt, a trap or a far jump or return is taken to return linked,
 and a direct call that does not go to code of the image, as one to its data, past its end or by a
-far pointer, refuses the function that makes it.
+far pointer, refuses the function that makes it. A routine whose `ret` finds a known address
+other than the one of the call, as after `add dword [esp], 5`, goes to another place of the
+function, and is taken to return linked too. That is seen only in a routine that makes no call,
+leaves only by `ret` and has no instruction of unknown effects, as `in` or `enter`, and only when
+it writes a known address over the one of the call, or adds a constant of a byte to that whole
+dword or takes one from it. After any other change the `ret` is taken to go back to the call, as
+after an `adc`, a write of one byte of the address, a sum made in a loop, a write through an
+address that the routine received or one that the dataflow does not know.
 
-The body of a routine that calls such a routine proves nothing either, so who calls it
-takes the default. For those callees, the flow is built only when a reading of the
+The body of a routine that calls one that may link proves nothing either, so who calls it
+takes the default. One that calls a routine that returns to another place is read as any other.
+For those callees, the flow is built only when a reading of the
 instructions of the routine does not show that every way out of it has unlinked the frames
 that it linked. The reading leaves the answer to the flow for a frame of the Delphi opening
 whose handler is not that of a `finally`, a link without that opening inside another frame,
@@ -3181,8 +3193,8 @@ routine included, not to the quotas of the session.
 
 The rule does not see the forms below, and in them an answer may be `Proven` and wrong:
 
-- a link past a jump that the flow of the routine does not follow, as `jmp eax`, a jump by a
-  table without a proven bound, or `push` of an address and `ret`;
+- a link past a jump that the flow of the routine does not follow, as `jmp eax` or a jump by a
+  table without a proven bound;
 - a routine that is imported or called through a register;
 - a link two calls below, or in a routine that the callee jumps to;
 - an address of the stack that is read from memory, which is taken for a saved link, as
@@ -3195,6 +3207,7 @@ The rule does not see the forms below, and in them an answer may be `Proven` and
 - a frame of a form that the flow holds, left linked at the return, as one that is built in
   the form of a `finally` and returns from inside it;
 - a handler replaced after its frame is linked;
+- a `ret` to another place in a routine, or after a change, where that is not seen;
 - a frame that a routine links inside another of its own with a write of the form of that
   frame's unlinking, as `mov ecx, esp; mov fs:[eax], ecx`.
 
@@ -3230,8 +3243,9 @@ a value.
   are, which the answer leaves out on purpose to keep its size.
   An answer about a class constructor supposes `constructor-frame` (Local
   dataflow), and no other supposes anything about the program.
-- `Degraded` gives the cause of a weak flow, of a stack conflict or of a routine that
-  returns with a frame linked, without a value. A constructor is `Degraded` in a session
+- `Degraded` gives the cause of a weak flow, of a stack conflict, of a return to a known
+  address that is not the one of the caller or of a routine that returns with a frame linked,
+  without a value. A constructor is `Degraded` in a session
   that does not accept what it supposes (`Analysis::supposing`), and so is a point of one
   that the dataflow does not reach, since that is said without a value to suppose anything
   of.

@@ -88,6 +88,7 @@ fn cause_name(cause: DegradeCause) -> String {
         DegradeCause::FarBranch => "far-branch".into(),
         DegradeCause::FrameLinkedByCall => "frame-linked-by-call".into(),
         DegradeCause::StackConflict => "stack-conflict".into(),
+        DegradeCause::ReturnsElsewhere => "returns-elsewhere".into(),
     }
 }
 

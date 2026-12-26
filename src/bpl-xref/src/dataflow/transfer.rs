@@ -242,6 +242,7 @@ pub(crate) fn lower(instruction: &Instruction, summary: impl FnOnce() -> u32) ->
             conditional: 0,
             untracked: true,
             incomplete: true,
+            adds: 0,
             load: None,
             store: None,
         };
@@ -568,6 +569,7 @@ fn step(state: &mut State, op: &Op, site: u32, cx: &mut Cx<'_>) -> Result<(), Ex
             conditional,
             untracked,
             incomplete,
+            adds,
             load: loaded,
             store: stored,
         } => {
@@ -591,9 +593,17 @@ fn step(state: &mut State, op: &Op, site: u32, cx: &mut Cx<'_>) -> Result<(), Ex
                 hypotheses = hypotheses.union(loaded.hypotheses());
                 frame |= loaded.may_be_frame();
             }
-            let new = Value::any(frame, hypotheses);
+            // of what it adds to, only the return address is followed
+            let moved = match loaded.map(Value::kind) {
+                Some(from @ Kind::Arg { offset: 0, .. }) if adds != 0 => {
+                    Some(domain::add(from, Kind::Const(i32::from(adds) as u32)))
+                }
+                _ => None,
+            };
+            let any = Value::any(frame, hypotheses);
+            let new = moved.map_or(any, |kind| Value::new(kind, hypotheses));
             if let Some(mem) = stored {
-                store(state, mem, new, false, cx)?;
+                store(state, mem, new, moved.is_some(), cx)?;
             }
             let before = state.regs;
             for reg in 0..GPRS as u8 {

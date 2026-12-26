@@ -3,10 +3,10 @@
 //! answers about a function that calls one, the body of a routine that calls one, and the forms
 //! that are not seen. Names are of the standard RTL or synthetic.
 
-use bpl_xref::abi::{BodyInfo, BodyRefusal, CallEffect, EffectCache, EffectStats};
+use bpl_xref::abi::{BodyInfo, BodyRefusal, CallEffect, EffectCache, EffectStats, ReturnStack};
 use bpl_xref::analysis::Analysis;
 use bpl_xref::cfg::{CfgBudget, CfgLimits, FlowCache, FlowOptions};
-use bpl_xref::dataflow::{DegradeCause, EDI, ESI};
+use bpl_xref::dataflow::{DegradeCause, EDI, ESI, StackDelta};
 use bpl_xref::values::{Evidence, Location, Point, Value, ValueAnswer, ValueQuery};
 use bpl_xref::{Budget, ClassIndex, CodeIndex, ExportTable, ImportTable, Limits, PeView, Va};
 
@@ -1770,4 +1770,132 @@ fn a_function_that_goes_to_another_segment_has_no_answer() {
         let cause = DegradeCause::FarBranch;
         assert_eq!(evidence, Evidence::Degraded(cause), "{way:x?}");
     }
+}
+
+/// Routines whose `ret` finds a known address that is not the one that the call left.
+const ELSEWHERE: [(&str, Program); 8] = [
+    ("past the instruction after the call", |code| {
+        // add dword ptr [esp], 5; ret
+        code.put(&[0x83, 0x04, 0x24, 5, 0xc3]);
+    }),
+    ("a constant", |code| {
+        // mov dword ptr [esp], word; ret
+        code.put(&[0xc7, 0x04, 0x24]);
+        code.put(&WORD.to_le_bytes()).put(&[0xc3]);
+    }),
+    ("a constant on one path", |code| {
+        code.put(&[0x85, 0xc0]).short(0x74, "same");
+        code.put(&[0xc7, 0x04, 0x24]).put(&WORD.to_le_bytes());
+        code.place("same").put(&[0xc3]);
+    }),
+    ("a constant that it pushes", |code| {
+        // push word; ret
+        code.put(&[0x68]).put(&WORD.to_le_bytes()).put(&[0xc3]);
+    }),
+    ("by the frame pointer", |code| {
+        // push ebp; mov ebp, esp; mov dword ptr [ebp+4], word; pop ebp; ret
+        code.put(&[0x55, 0x8b, 0xec, 0xc7, 0x45, 4]);
+        code.put(&WORD.to_le_bytes()).put(&[0x5d, 0xc3]);
+    }),
+    ("less than the address of the call", |code| {
+        // push ebx; sub dword ptr [esp+4], 5; pop ebx; ret
+        code.put(&[0x53, 0x83, 0x6c, 0x24, 4, 5, 0x5b, 0xc3]);
+    }),
+    ("an argument", |code| {
+        // mov eax, [esp+4]; mov [esp], eax; ret
+        code.put(&[0x8b, 0x44, 0x24, 4, 0x89, 0x04, 0x24, 0xc3]);
+    }),
+    ("what a register had", |code| {
+        // xchg [esp], eax; ret
+        code.put(&[0x87, 0x04, 0x24, 0xc3]);
+    }),
+];
+
+/// Routines whose `ret` finds the address that the call left.
+const BACK: [(&str, Program); 5] = [
+    ("with nothing added", |code| {
+        // add dword ptr [esp], 0; ret
+        code.put(&[0x83, 0x04, 0x24, 0, 0xc3]);
+    }),
+    ("taken out and put back", |code| {
+        // pop ecx; push ecx; ret
+        code.put(&[0x59, 0x51, 0xc3]);
+    }),
+    ("put back over the arguments that it takes out", |code| {
+        // pop ecx; pop eax; push ecx; ret
+        code.put(&[0x59, 0x58, 0x51, 0xc3]);
+    }),
+    ("copied over itself", |code| {
+        // mov eax, [esp]; mov [esp], eax; ret
+        code.put(&[0x8b, 0x04, 0x24, 0x89, 0x04, 0x24, 0xc3]);
+    }),
+    ("under what it writes", |code| {
+        // mov dword ptr [esp+4], 0; ret
+        code.put(&[0xc7, 0x44, 0x24, 4, 0, 0, 0, 0, 0xc3]);
+    }),
+];
+
+/// Routines whose `ret` finds another word, which the dataflow does not know and takes for the
+/// address that the call left. The answer about who calls them may be false.
+const UNSEEN: [(&str, Program); 2] = [
+    ("by an address that ESP does not tell", |code| {
+        // mov eax, esp; mov dword ptr [eax], word; ret
+        code.put(&[0x8b, 0xc4, 0xc7, 0x00]);
+        code.put(&WORD.to_le_bytes()).put(&[0xc3]);
+    }),
+    ("loaded from the memory", |code| {
+        // mov eax, [word]; mov [esp], eax; ret
+        code.put(&[0xa1]).put(&WORD.to_le_bytes());
+        code.put(&[0x89, 0x04, 0x24, 0xc3]);
+    }),
+];
+
+/// A routine that returns to another place may come back anywhere in the function that calls it.
+#[test]
+fn a_routine_that_returns_elsewhere_refuses_who_calls_it() {
+    for (name, routine) in ELSEWHERE {
+        println!("{name}");
+        refused(edi(&calling(routine)));
+        let callee = effects(&calling(routine))[0];
+        assert!(callee.links_frame);
+        assert!(
+            matches!(callee.body, BodyInfo::Facts(facts) if facts.stack == ReturnStack::Elsewhere)
+        );
+        assert_eq!(callee.fields.stack.value, StackDelta::Unknown);
+    }
+    for (name, routine) in BACK {
+        println!("{name}");
+        gives_one(edi(&calling(routine)));
+        assert!(!effects(&calling(routine))[0].links_frame);
+    }
+}
+
+/// This is a limit of the rule. Who calls these routines should have no value.
+#[test]
+fn a_return_to_a_word_that_is_not_known_goes_unseen() {
+    for (name, routine) in UNSEEN {
+        println!("{name}");
+        gives_one(edi(&calling(routine)));
+        assert!(!effects(&calling(routine))[0].links_frame);
+    }
+}
+
+/// The flow of a function shows each way back into it only when it returns to its caller.
+#[test]
+fn a_function_that_returns_elsewhere_has_no_answer() {
+    let asked = |last: &[u8]| {
+        let mut code = Code::default();
+        // mov edi, 1
+        code.place("start").put(&[0xbf, 1, 0, 0, 0]);
+        code.place("back").put(last).put(&[0xc3]);
+        runtime(&mut code);
+        edi(&code)
+    };
+    // add dword ptr [esp], 5; push word
+    for last in [&[0x83, 0x04, 0x24, 5][..], &[0x68, 0x40, 0x40, 0x40, 0]] {
+        let cause = DegradeCause::ReturnsElsewhere;
+        assert_eq!(asked(last).evidence(), Evidence::Degraded(cause));
+    }
+    // pop ecx; push ecx
+    gives_one(asked(&[0x59, 0x51]));
 }

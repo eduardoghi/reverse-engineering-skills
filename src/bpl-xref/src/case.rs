@@ -2100,6 +2100,9 @@ pub fn degrade_text(cause: DegradeCause) -> String {
         DegradeCause::StackConflict => {
             "two of its paths leave different stack pointers".to_owned()
         }
+        DegradeCause::ReturnsElsewhere => {
+            "it returns to an address that is not the one of its caller".to_owned()
+        }
     }
 }
 

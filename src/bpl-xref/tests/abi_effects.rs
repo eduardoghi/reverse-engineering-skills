@@ -176,12 +176,13 @@ type Sources = (
     Vec<Option<StackKnowledge>>,
 );
 
-const STACKS: [ReturnStack; 5] = [
+const STACKS: [ReturnStack; 6] = [
     ReturnStack::Proven,
     ReturnStack::UnderAbi,
     ReturnStack::Assumed,
     ReturnStack::Unknown,
     ReturnStack::Conflict,
+    ReturnStack::Elsewhere,
 ];
 
 fn sources() -> Sources {
@@ -287,7 +288,7 @@ fn every_combination_keeps_the_volatile_registers_and_the_hypotheses_of_its_stac
                     && !conflicts.has(Conflicts::TABLE_BODY)
                 {
                     let stands = match facts.stack {
-                        ReturnStack::Conflict => false,
+                        ReturnStack::Conflict | ReturnStack::Elsewhere => false,
                         ReturnStack::Unknown => {
                             row.is_some_and(|row| row.pops.is_some())
                                 || facts.stack_writes != StackWrites::Other
@@ -314,7 +315,9 @@ fn every_combination_keeps_the_volatile_registers_and_the_hypotheses_of_its_stac
                 }
                 assert_eq!(
                     conflicts.has(Conflicts::BODY_STACK),
-                    body.is_some_and(|facts| facts.stack == ReturnStack::Conflict)
+                    body.is_some_and(|facts| {
+                        matches!(facts.stack, ReturnStack::Conflict | ReturnStack::Elsewhere)
+                    })
                 );
                 // a body that contradicts a count never lets it through
                 if let StackDelta::CalleePops(count) = summary.stack
@@ -431,7 +434,7 @@ fn the_count_of_a_ret_rests_on_where_the_body_leaves_the_stack() {
         HypothesisSet::of(Hypothesis::AbiAssumed),
     ));
     // the call is at the fourth byte
-    let cases: [(&str, Vec<u8>, ReturnStack, Option<_>); 33] = [
+    let cases: [(&str, Vec<u8>, ReturnStack, Option<_>); 34] = [
         ("ret", ret.to_vec(), ReturnStack::Proven, proven),
         (
             "push eax; pop ecx; ret",
@@ -549,7 +552,7 @@ fn the_count_of_a_ret_rests_on_where_the_body_leaves_the_stack() {
         (
             "push eax; ret",
             [&[0x50], ret].concat(),
-            ReturnStack::Conflict,
+            ReturnStack::Elsewhere,
             None,
         ),
         (
@@ -636,6 +639,13 @@ fn the_count_of_a_ret_rests_on_where_the_body_leaves_the_stack() {
             ReturnStack::Unknown,
             None,
         ),
+        // push edx; push dword ptr [ecx]; ret 4
+        (
+            "a word from the memory over the return address",
+            [&[0x52, 0xff, 0x31], ret].concat(),
+            ReturnStack::Conflict,
+            None,
+        ),
         // the call, mov ebp, eax; mov esp, ebp
         (
             "a call and a stack from another value of EBP",
@@ -664,7 +674,8 @@ fn the_count_of_a_ret_rests_on_where_the_body_leaves_the_stack() {
             };
             assert_eq!((facts.pops, facts.stack), (Some(4), stack), "{name}");
             let conflict = effect.conflicts.has(Conflicts::BODY_STACK);
-            assert_eq!(conflict, stack == ReturnStack::Conflict, "{name}");
+            let differs = matches!(stack, ReturnStack::Conflict | ReturnStack::Elsewhere);
+            assert_eq!(conflict, differs, "{name}");
             let found = (effect.fields.stack.value != StackDelta::Unknown).then(|| {
                 assert_eq!(effect.fields.stack.value, pops(4), "{name}");
                 (

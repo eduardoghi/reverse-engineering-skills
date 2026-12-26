@@ -351,8 +351,8 @@ pub struct CallEffect {
     /// (`BodyRefusal::Exhausted`).
     pub refused: Option<Exhaustion>,
     /// The routine returns with an exception frame that it links (`linked_frame`), or has a trap or
-    /// a way to another code segment, past which it may link one. So the dataflow states nothing of
-    /// a function that calls it.
+    /// a way to another code segment, past which it may link one, or returns to another place than
+    /// the one after the call. So the dataflow states nothing of a function that calls it.
     pub links_frame: bool,
 }
 
@@ -422,7 +422,7 @@ fn count_of_body(facts: &BodyFacts) -> Option<(u16, EffectEvidence)> {
         ReturnStack::Proven => EffectEvidence::BodyProven,
         ReturnStack::UnderAbi => EffectEvidence::BodyUnderAbi,
         ReturnStack::Assumed => EffectEvidence::AbiAssumed,
-        ReturnStack::Unknown | ReturnStack::Conflict => return None,
+        ReturnStack::Unknown | ReturnStack::Conflict | ReturnStack::Elsewhere => return None,
     };
     facts.pops.map(|pops| (pops, source))
 }
@@ -452,7 +452,7 @@ pub fn combine(
         conflicts |= Conflicts::BODY_RETURNS;
     }
     let stack = body.map(|facts| facts.stack);
-    if stack == Some(ReturnStack::Conflict) {
+    if matches!(stack, Some(ReturnStack::Conflict | ReturnStack::Elsewhere)) {
         conflicts |= Conflicts::BODY_STACK;
     }
     let body_pops = body.and_then(count_of_body);
@@ -1444,6 +1444,8 @@ impl EffectCache {
             _ => None,
         };
         let (fields, conflicts) = combine(table, facts.as_ref(), name_stack(effect.name));
+        // it may go back to another place of the caller
+        effect.links_frame |= facts.is_some_and(|facts| facts.stack == ReturnStack::Elsewhere);
         if let (Some(row), Some(facts)) = (table, facts.as_ref()) {
             let proven = saved_bits(facts.kept) | saved_bits(facts.kept_under_abi);
             let unrestored = saved_bits(facts.unrestored);

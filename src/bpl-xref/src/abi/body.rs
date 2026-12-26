@@ -87,7 +87,8 @@ const EBP_BIT: u16 = 1 << crate::dataflow::EBP;
 pub enum StackWrites {
     #[default]
     None,
-    /// Only by amounts that its instructions tell, such as a `push` or `add esp, 8`, or back to
+    /// It writes the word at ESP, the return address while nothing moves ESP, or it moves ESP
+    /// only by amounts that its instructions tell, such as a `push` or `add esp, 8`, or back to
     /// its frame, such as `mov esp, ebp` or `leave`, when EBP holds nothing else in the body.
     Counted,
     /// By another value too, such as `sub esp, eax`.
@@ -113,6 +114,9 @@ pub enum ReturnStack {
     Unknown,
     /// Two paths of the body leave it at known places that differ, or one leaves it elsewhere.
     Conflict,
+    /// A `ret` finds a known address that is not the one of the call, and so it goes to another
+    /// place than the one after it.
+    Elsewhere,
 }
 
 /// Facts of an exact body.
@@ -270,6 +274,10 @@ pub(crate) fn with_proof(
                 facts.stack = ReturnStack::Conflict;
                 return facts;
             };
+            if found.elsewhere {
+                facts.stack = ReturnStack::Elsewhere;
+                return facts;
+            }
             if found.reached == 0 {
                 facts.stack = unproven;
                 return facts;
@@ -851,7 +859,19 @@ fn sets_ebp_as_data(instruction: &Instruction) -> bool {
         }
 }
 
-/// How `instruction` changes ESP, `None` for a call or a return.
+/// Whether `instruction` writes the word at ESP by an address from ESP.
+fn writes_at_esp(instruction: &Instruction) -> bool {
+    instruction.operands().iter().any(|operand| {
+        matches!(operand.kind, OperandKind::Memory(memory)
+            if memory.base == Register::ESP && (memory.displacement as i32) < 4)
+            && !matches!(
+                operand.access,
+                OpAccess::Read | OpAccess::CondRead | OpAccess::None
+            )
+    })
+}
+
+/// How `instruction` changes ESP or the word there, `None` for a call or a return.
 fn stack_writes(instruction: &Instruction) -> StackWrites {
     let access = &instruction.access;
     let written = access.write_gpr.0 | access.conditional_write_gpr.0;
@@ -861,7 +881,11 @@ fn stack_writes(instruction: &Instruction) -> StackWrites {
             FlowControl::Call | FlowControl::IndirectCall | FlowControl::Return
         )
     {
-        return StackWrites::None;
+        return if writes_at_esp(instruction) {
+            StackWrites::Counted
+        } else {
+            StackWrites::None
+        };
     }
     let operand = |at: usize| instruction.operands().get(at).map(|operand| operand.kind);
     let esp = |at| operand(at) == Some(OperandKind::Register(Register::ESP));

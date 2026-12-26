@@ -191,7 +191,8 @@ pub(crate) enum Op {
     /// decoder could not list every access, or the instruction gives the
     /// control to other code, which destroys every register and position.
     /// `load` is the memory it reads and `store` the memory it writes, with a
-    /// value it does not model.
+    /// value it does not model, but for `adds`, the constant that an `add` or a
+    /// `sub` of memory adds to what is there, 0 when it is not one of a byte.
     Generic {
         reads: u8,
         writes: u8,
@@ -199,6 +200,7 @@ pub(crate) enum Op {
         conditional: u8,
         untracked: bool,
         incomplete: bool,
+        adds: i8,
         load: Option<Mem>,
         store: Option<Mem>,
     },
@@ -595,6 +597,11 @@ fn generic(instruction: &Instruction) -> Op {
     } else {
         0
     };
+    let adds = match (instruction.mnemonic, instruction.operands()) {
+        (Mnemonic::Add, [_, by]) => immediate(by.kind),
+        (Mnemonic::Sub, [_, by]) => immediate(by.kind).wrapping_neg(),
+        _ => 0,
+    };
     Op::Generic {
         reads: access.read_gpr.0 as u8,
         writes: writes & full,
@@ -602,8 +609,16 @@ fn generic(instruction: &Instruction) -> Op {
         conditional: access.conditional_write_gpr.0 as u8 | kept,
         untracked: more_loads || other_read || reads_unlisted_state(instruction.mnemonic),
         incomplete: !instruction.lists_its_changes(),
+        adds: i8::try_from(adds).unwrap_or(0),
         load,
         store,
+    }
+}
+
+fn immediate(kind: OperandKind) -> i32 {
+    match kind {
+        OperandKind::Immediate { value, .. } => value as i32,
+        _ => 0,
     }
 }
 
