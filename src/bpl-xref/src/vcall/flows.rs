@@ -78,9 +78,16 @@ pub(super) enum Open {
     /// What was stored in a place of the frame that the dataflow lost. That can
     /// be a value of any of the others, and the value may also be one of them.
     Place,
+    /// The object of a constructor, which can be the function or a caller of it.
+    /// Only the first trace and the last pass read it. The value may also be one
+    /// of any of the others.
+    Created,
 }
 
 impl Open {
+    /// How many there are.
+    pub const COUNT: usize = Open::Created as usize + 1;
+
     fn of(answer: &TypeAnswer) -> Option<Self> {
         match answer.evidence() {
             TypeEvidence::Unknown(Unknown::NoSignature) => Some(Open::Callers),
@@ -217,7 +224,13 @@ impl TraceReader for FlowReader<'_, '_, '_, '_> {
                     let left = &mut self.flows.left;
                     let first = left.len() as u32;
                     for &site in asked.read.sites() {
-                        let load = match trace.origins()[trace.position(site, budget)?].1 {
+                        let place = trace.position(site, budget)?;
+                        // The passes before the last one do not have that object, so they would
+                        // not say what else it is.
+                        if open.is_some() && objects.has_created(place) {
+                            open = Some(Open::Created);
+                        }
+                        let load = match trace.origins()[place].1 {
                             Origin::Load { base, disp } => Some((base, disp)),
                             _ => None,
                         };

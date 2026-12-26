@@ -3,7 +3,7 @@
 use super::super::{Class, ConflictSide, Level, Missing};
 use super::*;
 use crate::Limits;
-use crate::cfg::{CfgResource, UnresolvedReason, search_work};
+use crate::cfg::{CfgResource, UnresolvedReason, search_work, sort_work};
 use crate::class_images::{BASE, Class as ClassParts, Method, Package, Vmt};
 use crate::dataflow::{Arguments, Unfollowed};
 use crate::dataflow::{Definitions, DegradeCause, Hypothesis, HypothesisSet};
@@ -37,6 +37,19 @@ fn entry(reg: Gpr) -> Reaching {
         from: Definitions::One(DefSite::Entry(reg)),
         values: HypothesisSet::EMPTY,
     }
+}
+
+/// What any of `sites`, which are in order, leaves.
+fn any_of(sites: &[DefSite]) -> Reaching {
+    Reaching {
+        from: Definitions::of(sites),
+        values: HypothesisSet::EMPTY,
+    }
+}
+
+/// `Self` in the body of a constructor whose call of `ClassCreate` is at `at`.
+fn past(at: u32) -> Reaching {
+    any_of(&[DefSite::Entry(EAX), site(at, EAX)])
 }
 
 fn constant(value: u32) -> Origin {
@@ -931,6 +944,299 @@ fn the_constructor_of_a_record_gives_no_object() {
         let object = call(create, entry(EAX), flagged(&[1]));
         let trace = list(given, &[from(&[1])], &[(1, object)]);
         assert_eq!(reader.answer(&trace), "NotAnObject");
+        let own = list(create, &[past(1), from(&[1])], &[(1, Origin::Created)]);
+        let own = reader.answers(&own);
+        let own: Vec<_> = own.iter().map(|answer| reader.show(answer)).collect();
+        assert_eq!(own, ["NotAClass"; 2]);
+    });
+}
+
+/// Past its call of `ClassCreate` a constructor has an object of its class or of one below it,
+/// whether that call created it or not. What it received can be the class too, and so can any value
+/// that is not from past the call.
+#[test]
+fn a_constructor_has_an_object_past_the_call_that_gives_it() {
+    let mut app = Package::new("app.bpl");
+    let made = classes(&mut app);
+    app.export("@Unit@TOne@", made.one.vmt);
+    app.export("@Unit@TTwo@", made.two.vmt);
+    let [create, second, run, twice, bare] = [(); 5].map(|()| app.method());
+    app.export("@Unit@TOne@$bctr$qqrv", create);
+    app.export("@Unit@TTwo@$bctr$qqrp9Unit@TOne", second);
+    app.export("@Unit@TOne@Run$qqrv", run);
+    app.export("@Unit@TOne@$bctr$qqrpv", twice);
+    app.export("@Unit@TOne@Walk$qqrv", twice);
+    let own = "TOne | nil +declared-types +plain-new-instance";
+    with_reader(&[app.build()], |mut reader| {
+        let mut of = |code, reads: &[Reaching], more: &[(u32, Origin)]| {
+            let origins = [&[(1, Origin::Created)][..], more].concat();
+            let answers = reader.answers(&list(code, reads, &origins));
+            let shown = answers.iter().map(|answer| reader.show(answer));
+            shown.collect::<Vec<_>>()
+        };
+        let whole = "TOne | class TOne | nil +declared-types";
+        assert_eq!(
+            of(create, &[past(1), from(&[1]), entry(EAX)], &[]),
+            [own, own, whole]
+        );
+        assert_eq!(of(second, &[past(1)], &[]), [own.replace("TOne", "TTwo")]);
+        // What is read through it, and through what the constructor received.
+        let loads = [
+            (2, load(past(1), 8)),
+            (3, load(past(1), 0)),
+            (4, load(entry(EAX), 8)),
+        ];
+        let reads = [2, 3, 4].map(|at| from(&[at]));
+        assert_eq!(
+            of(create, &reads, &loads),
+            [
+                "TTwo | nil +declared-types +published-field +plain-new-instance",
+                "class TOne +declared-types +plain-new-instance",
+                "NoField",
+            ]
+        );
+        // Another object in the same place, on some way or on every one.
+        let other = new(3, create, made.other.cell);
+        let three = any_of(&[DefSite::Entry(EAX), site(1, EAX), site(3, EAX)]);
+        assert_eq!(
+            of(create, &[three, past(3), from(&[3])], &other),
+            [
+                "TOne | =TOther | nil +declared-types +plain-new-instance",
+                "TOne | =TOther | class TOne | nil +declared-types +plain-new-instance",
+                "=TOther +declared-types +plain-new-instance",
+            ]
+        );
+        // Only the EAX that the constructor received is that object, and not its parameter.
+        let ecx = any_of(&[DefSite::Entry(ECX), site(1, EAX)]);
+        let both = "TOne | TTwo | nil +declared-types +plain-new-instance";
+        assert_eq!(of(second, &[ecx], &[]), [both]);
+        // And only past the call of its own list.
+        let next = list(create, &[past(1)], &[(1, constant(0))]);
+        assert_eq!(reader.answer(&next), whole);
+        // The routine is not known to be a constructor of a class.
+        for code in [run, twice, bare] {
+            let any = Origin::Call {
+                target: Target::Local(run - BASE),
+                arguments: None,
+            };
+            let trace = |origin| list(code, &[past(1), from(&[1])], &[(1, origin)]);
+            let answers = reader.answers(&trace(Origin::Created));
+            assert!(answers.iter().all(|answer| answer.hint().is_none()));
+            assert_eq!(answers, reader.answers(&trace(any)));
+        }
+    });
+}
+
+/// What was stored in a place of the frame past the call is that object too, and so is the part of
+/// a value whose other part the callers have to say.
+#[test]
+fn a_constructor_has_its_object_in_the_frame_too() {
+    let mut app = Package::new("app.bpl");
+    let made = classes(&mut app);
+    app.export("@Unit@TOne@", made.one.vmt);
+    let create = app.method();
+    app.export("@Unit@TOne@$bctr$qqrv", create);
+    let stored = |value| Origin::Stored {
+        value,
+        stores: Definitions::One(site(9, ECX)),
+        moved: false,
+        nil: false,
+        reach: HypothesisSet::EMPTY,
+        program: ProgramSet::EMPTY,
+    };
+    let own = "TOne | nil +declared-types +plain-new-instance";
+    let either = any_of(&[DefSite::Entry(EAX), DefSite::Entry(ECX), site(1, EAX)]);
+    let origins = [
+        (1, Origin::Created),
+        (2, stored(past(1))),
+        (3, stored(either)),
+    ];
+    with_reader(&[app.build()], |mut reader| {
+        let trace = list(create, &[from(&[2]), either, from(&[3])], &origins);
+        let answers = reader.answers(&trace);
+        assert_eq!(reader.show(&answers[0]), own);
+        let budget = &mut Budget::default();
+        for at in [1, 2] {
+            assert_eq!(answers[at].evidence(), UNDECLARED);
+            let objects = reader.objects.read(0, &trace, budget).unwrap();
+            assert_eq!(objects.undeclared(&trace, at, budget).unwrap(), [ECX]);
+            let asked = trace.asked()[at].as_ref().unwrap();
+            let handed = objects.handed(&trace, asked, budget).unwrap().unwrap();
+            assert_eq!(handed.entries, [ECX]);
+            assert_eq!(reader.show(&handed.found), own);
+        }
+    });
+}
+
+/// `has_created` tells the definitions that can leave the object of the constructor, or what comes
+/// from it, from the others of the list. A reader that does not want that object gives no class to
+/// them and tells none.
+#[test]
+fn a_value_that_comes_from_the_object_of_a_constructor_is_told() {
+    let mut app = Package::new("app.bpl");
+    let made = classes(&mut app);
+    app.export("@Unit@TOne@", made.one.vmt);
+    let create = app.method();
+    app.export("@Unit@TOne@$bctr$qqrv", create);
+    let origins = [
+        (1, Origin::Created),
+        (2, load(past(1), 8)),
+        (3, constant(0)),
+        (4, load(entry(EAX), 0)),
+        // Two loops, and only the first one reads what comes from the object.
+        (5, load(from(&[2, 6]), 0xC)),
+        (6, load(from(&[5]), 8)),
+        (7, load(from(&[3, 8]), 8)),
+        (8, load(from(&[7]), 0xC)),
+    ];
+    let of_self = [1, 2, 5, 6];
+    let reads = [1, 2, 3, 4, 5, 6, 7, 8].map(|at| from(&[at]));
+    let trace = list(create, &reads, &origins);
+    with_reader(&[app.build()], |mut reader| {
+        for wanted in [true, false] {
+            reader.objects = reader.objects.with_created(wanted);
+            let budget = &mut Budget::default();
+            let objects = reader.objects.read(0, &trace, budget).unwrap();
+            for (at, &(place, _)) in trace.origins().iter().enumerate() {
+                let expected = of_self.iter().any(|&of_self| place == site(of_self, EAX));
+                assert_eq!(objects.has_created(at), wanted && expected, "{place:?}");
+            }
+            for at in 1..=8 {
+                let why = objects.get(at as usize - 1).evidence();
+                let not_asked = why == TypeEvidence::Unknown(Unknown::Created);
+                assert_eq!(not_asked, !wanted && of_self.contains(&at), "{at}");
+            }
+        }
+    });
+}
+
+/// The search for the call among the definitions of a value is paid, and so is each class that the
+/// constructor can receive.
+#[test]
+fn the_object_of_a_constructor_is_paid_for() {
+    let mut far = Package::new("far.bpl");
+    let there = far.class(ClassParts {
+        name: b"TFar",
+        modern: true,
+        size: 40,
+        ..ClassParts::default()
+    });
+    let info = far.class_type("TFar", there.vmt);
+    far.export("@$xp$9Unit@TFar", info.info);
+    let far = far.build();
+    // The work to read a list whose routine is known, and how many definitions it has.
+    let work = |described, read| {
+        let mut app = Package::new("app.bpl");
+        let create = app.method();
+        let own: &[_] = &[(8, app.import("far.bpl", "@$xp$9Unit@TFar"), 0, "Self")];
+        let method = Method {
+            name: "Create",
+            code: create,
+            flags: 4,
+            signature: Some((0, 0, own)),
+            ..Method::default()
+        };
+        let method_table = app.method_table(&[], &[method]);
+        let parent = app.import("lib.bpl", "@Unit@TAbove@");
+        let class = app.class(ClassParts {
+            name: b"TMaybe",
+            parent,
+            modern: true,
+            size: 24,
+            method_table: if described { method_table } else { 0 },
+            ..ClassParts::default()
+        });
+        app.export("@Unit@TMaybe@", class.vmt);
+        app.export("@Unit@TMaybe@$bctr$qqrv", create);
+        with_reader(&[app.build(), far.clone()], |mut reader| {
+            let trace = list(create, &[read], &[(1, Origin::Created)]);
+            let [_, again] = [(); 2].map(|()| {
+                let mut budget = Budget::default();
+                reader.objects.read(0, &trace, &mut budget).unwrap();
+                budget.used().work
+            });
+            (again, trace.origins().len())
+        })
+    };
+    let (one, len) = work(false, from(&[1]));
+    // The record gives another class, each one received as an object or as itself. The type of the
+    // definition is made once to settle and once for its reason.
+    let (two, _) = work(true, from(&[1]));
+    assert_eq!(two - one, 2 * 2 * JOIN_WORK);
+    // The other definition is looked for in the list too, for its reason.
+    let (both, _) = work(false, past(1));
+    assert_eq!(both - one, 1 + (search_work(len) + 1));
+}
+
+/// What the object gets to is looked for once in a list, however many ways lead to a definition and
+/// however many questions there are, and that is paid for.
+#[test]
+fn the_object_of_a_constructor_is_followed_once_in_a_list() {
+    let mut app = Package::new("app.bpl");
+    let made = classes(&mut app);
+    app.export("@Unit@TOne@", made.one.vmt);
+    let [create, other] = [(); 2].map(|()| app.method());
+    app.export("@Unit@TOne@$bctr$qqrv", create);
+    with_reader(&[app.build()], |mut reader| {
+        // What it adds to the looks and to the work of a list with `loads` loads, each one through
+        // the two before it, and the work of finding and sorting the reads of that list.
+        let mut added = |loads: u32, questions: usize| {
+            let result = Origin::Call {
+                target: Target::Local(other - BASE),
+                arguments: None,
+            };
+            let mut reads = 0;
+            let [with, without] = [Origin::Created, result].map(|object| {
+                let mut origins = vec![(1, object), (2, Origin::Unfollowed(Unfollowed::Lost))];
+                let through = |at| load(from(&[at - 2, at - 1]), 4);
+                origins.extend((3..loads + 3).map(|at| (at, through(at))));
+                let trace = list(create, &vec![from(&[loads + 2]); questions], &origins);
+                let count = 2 * loads as usize;
+                reads = count as u64 * (search_work(trace.origins().len()) + 1) + sort_work(count);
+                let [_, again] = [(); 2].map(|()| {
+                    let mut budget = Budget::default();
+                    let last = trace.position(site(loads + 2, EAX), &mut budget).unwrap();
+                    crate::LOOKED.set(0);
+                    let objects = reader.objects.read(0, &trace, &mut budget).unwrap();
+                    assert_eq!(objects.has_created(last), object == Origin::Created);
+                    [crate::LOOKED.get(), budget.used().work]
+                });
+                again
+            });
+            [with[0] - without[0], with[1] - without[1], reads]
+        };
+        for loads in [100, 400] {
+            let one = added(loads, 1);
+            assert!(one.is_sorted(), "{loads} {one:?}");
+            assert_eq!(added(loads, 50), one);
+        }
+    });
+}
+
+/// The search is paid when the value does not come from the call too.
+#[test]
+fn a_search_that_does_not_find_the_call_is_paid_for() {
+    let mut app = Package::new("app.bpl");
+    let made = classes(&mut app);
+    app.export("@Unit@TOne@", made.one.vmt);
+    let create = app.method();
+    app.export("@Unit@TOne@$bctr$qqrv", create);
+    with_reader(&[app.build()], |mut reader| {
+        // The work that one question more takes.
+        let mut another = |first: Origin| {
+            let [one, two] = [1, 2].map(|count| {
+                let origins = [(1, first), (2, constant(0))];
+                let trace = list(create, &vec![past(2); count], &origins);
+                let [_, again] = [(); 2].map(|()| {
+                    let mut budget = Budget::default();
+                    reader.objects.read(0, &trace, &mut budget).unwrap();
+                    budget.used().work
+                });
+                again
+            });
+            two - one
+        };
+        assert_eq!(another(Origin::Created), another(constant(0)) + 1);
     });
 }
 
@@ -984,7 +1290,11 @@ fn a_record_counts_as_far_as_its_class_is_a_helper() {
             let mut answer = |code, reg| reader.answer(&list(code, &[entry(reg)], &[]));
             let params = [answer(run, EDX), answer(create, ECX)];
             let made = [create, untyped].map(|code| reader.last(&new(2, code, one.cell)));
-            [params, made].concat()
+            let own = [create, untyped].map(|code| {
+                let trace = list(code, &[past(1)], &[(1, Origin::Created)]);
+                reader.answer(&trace)
+            });
+            [params, made, own].concat()
         })
     };
     let app = app.build();
@@ -996,6 +1306,8 @@ fn a_record_counts_as_far_as_its_class_is_a_helper() {
             "=TOne +declared-types",
             // The object may be a record.
             "NoResult",
+            "TOne | THelp | nil without not-a-helper +declared-types +plain-new-instance",
+            "NoResult",
         ]
     );
     assert_eq!(
@@ -1004,6 +1316,8 @@ fn a_record_counts_as_far_as_its_class_is_a_helper() {
             "TTwo | nil +given-modules +declared-types",
             "TTwo | nil +given-modules +declared-types",
             "=TOne +given-modules +declared-types",
+            "NoResult",
+            "TOne | nil +given-modules +declared-types +plain-new-instance",
             "NoResult",
         ]
     );
@@ -1053,6 +1367,10 @@ fn a_constructor_supposes_what_its_record_and_its_name_do() {
         let own = reader.answer(&list(codes[0], &[entry(EAX)], &[]));
         let both = "TMaybe | TFar | class TMaybe | class TFar | nil without not-a-helper";
         assert_eq!(own, format!("{both} +given-modules +declared-types"));
+        let own = codes.map(|code| reader.answer(&list(code, &[past(1)], &[(1, Origin::Created)])));
+        let both = "TMaybe | TFar | nil without not-a-helper";
+        let both = format!("{both} +given-modules +declared-types +plain-new-instance");
+        assert_eq!(own, [&both[..], "NoResult"]);
     });
 }
 
@@ -2250,7 +2568,7 @@ fn a_list_that_the_budget_does_not_pay_has_no_answer() {
 /// function received or to a reference, one line for each and `nil` in none.
 #[test]
 fn a_type_has_what_gives_it() {
-    use Source::{Cast, Constructor, Field, Received, Reference};
+    use Source::{Cast, Constructor, Created, Field, Received, Reference};
     let mut app = Package::new("app.bpl");
     let made = classes(&mut app);
     app.export("@Unit@TTwo@", made.two.vmt);
@@ -2271,6 +2589,7 @@ fn a_type_has_what_gives_it() {
     let cases: Vec<(Vec<(u32, Origin)>, Sources)> = vec![
         (vec![(1, load(entry(EAX), 0))], vec![(self_, Received)]),
         (vec![(1, held)], vec![(self_, Received)]),
+        (vec![(1, Origin::Created)], vec![(eax(1), Created)]),
         (field.to_vec(), vec![(eax(1), Field), (self_, Received)]),
         (vec![(1, constant(0))], vec![]),
         (vec![(1, constant(made.one.vmt))], vec![(eax(1), Reference)]),

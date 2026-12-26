@@ -155,7 +155,10 @@ pub(super) struct Traced {
 /// The answers for the distinct sites, in ascending order.
 #[derive(Default)]
 pub(super) struct Trace {
+    /// [`Trace::put`] gives each one its answer.
     pub sites: Vec<(Va, Traced)>,
+    /// What the answers are open for, each one in its place.
+    open: [Option<Open>; Open::COUNT],
     alternatives: Vec<Alternative>,
     /// Pieces of `text`.
     steps: Vec<(u32, u32)>,
@@ -173,6 +176,14 @@ pub(super) fn span(range: (u32, u32)) -> Range<usize> {
 }
 
 impl Trace {
+    /// Gives the site at `at` its answer, the only one that it gets.
+    fn put(&mut self, at: usize, answer: Traced) {
+        if let Some(open) = answer.facts.as_ref().and_then(|facts| facts.open) {
+            self.open[open as usize] = Some(open);
+        }
+        self.sites[at].1 = answer;
+    }
+
     pub fn alternatives(&self, facts: &Facts) -> &[Alternative] {
         &self.alternatives[span(facts.alternatives)]
     }
@@ -368,7 +379,8 @@ pub(super) fn trace<'w, 's, 'a>(
     // Without turns no site has an answer yet.
     if let Some(cause) = stop.filter(|_| turns.is_empty()) {
         for (at, &site) in sites.iter().enumerate() {
-            tracer.trace.sites[at].1 = tracer.unasked(analysis, site, cause, located);
+            let answer = tracer.unasked(analysis, site, cause, located);
+            tracer.trace.put(at, answer);
         }
     }
     tracer.trace.turns = turns;
@@ -489,7 +501,8 @@ impl<'t, 'w, 's, 'a> Tracer<'t, 'w, 's, 'a> {
                 continue;
             }
             let cause = stop.unwrap_or(Exhaustion::BatchFlows);
-            self.trace.sites[at].1 = self.unasked(analysis, site, cause, true);
+            let answer = self.unasked(analysis, site, cause, true);
+            self.trace.put(at, answer);
         }
         Ok(())
     }
@@ -545,7 +558,7 @@ impl<'t, 'w, 's, 'a> Tracer<'t, 'w, 's, 'a> {
 
     fn error(&mut self, at: usize, text: &str, budget: &mut Budget) -> Result<(), AnalysisError> {
         let text = self.trace.push_text(text, budget)?;
-        self.trace.sites[at].1 = Traced { text, facts: None };
+        self.trace.put(at, Traced { text, facts: None });
         Ok(())
     }
 
@@ -639,10 +652,8 @@ impl<'t, 'w, 's, 'a> Tracer<'t, 'w, 's, 'a> {
             if let Some(cause) = facts.stopped.filter(|cause| cause.spent()) {
                 stop.get_or_insert(cause);
             }
-            self.trace.sites[one.at].1 = Traced {
-                text: one.text,
-                facts: Some(facts),
-            };
+            let (text, facts) = (one.text, Some(facts));
+            self.trace.put(one.at, Traced { text, facts });
         }
         Ok(stop)
     }
@@ -760,10 +771,8 @@ impl<'t, 'w, 's, 'a> Tracer<'t, 'w, 's, 'a> {
             self.trace.push_step(&step, budget)?;
             facts.steps.1 = position(self.trace.steps.len())?;
         }
-        self.trace.sites[at].1 = Traced {
-            text,
-            facts: Some(facts),
-        };
+        let facts = Some(facts);
+        self.trace.put(at, Traced { text, facts });
         Ok(None)
     }
 
@@ -1215,6 +1224,7 @@ impl<'t, 'w, 's, 'a> Tracer<'t, 'w, 's, 'a> {
             Some((_, Source::Reference)) => ", the reference of a class".to_owned(),
             Some((_, Source::Field)) => ", a published field".to_owned(),
             Some((_, Source::Constructor)) => ", a constructor".to_owned(),
+            Some((_, Source::Created)) => ", the object of this constructor".to_owned(),
             Some((_, Source::Cast)) => ", the cast of as".to_owned(),
             Some(&(_, Source::Variable(cell))) => {
                 let text = self.variable(cell, analysis.budget())?;

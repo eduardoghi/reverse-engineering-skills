@@ -212,8 +212,16 @@ fn an_answer_about_a_constructor_says_what_it_supposes() {
     });
 }
 
+/// What `list` has of the call at `site`.
+fn result_of(list: &Trace, site: Va) -> Origin {
+    let result = DefSite::Operation(site, EAX);
+    let found = list.origins().iter().find(|(site, _)| *site == result);
+    found.unwrap().1
+}
+
 /// Each register of a list has the definitions, the evidence and the supposition that a query of
-/// definitions gives, and what the call of `ClassCreate` receives is followed as that of any other.
+/// definitions gives. The call of `ClassCreate` has the object of the constructor, and the others
+/// are followed as those of any function.
 #[test]
 fn a_list_of_a_constructor_says_what_it_supposes() {
     let world = plain();
@@ -252,21 +260,23 @@ fn a_list_of_a_constructor_says_what_it_supposes() {
             assert_eq!(from, Some(&read.read.from));
         }
         assert_eq!(refused, 1);
-        // The object in EAX is the one received or the result of the call, which receives it too.
-        let create = DefSite::Operation(Va(world.va("room").0 + 3), EAX);
-        let (_, origin) = found
-            .origins()
+        let create = Va(world.va("room").0 + 3);
+        assert_eq!(result_of(&found, create), Origin::Created);
+        let created = |(_, origin): &&(DefSite, Origin)| *origin == Origin::Created;
+        assert_eq!(found.origins().iter().filter(created).count(), 1);
+        let body = found.asked()[asked
             .iter()
-            .find(|(site, _)| *site == create)
-            .unwrap();
-        let Origin::Call {
-            arguments: Some(arguments),
-            ..
-        } = origin
-        else {
-            panic!("{origin:?}")
-        };
-        assert_eq!(arguments.eax.sites(), [DefSite::Entry(EAX)]);
+            .position(|query| (query.point, query.reg) == (Point::Before(world.va("body")), EAX))
+            .unwrap()];
+        let object = [DefSite::Entry(EAX), DefSite::Operation(create, EAX)];
+        assert_eq!(body.unwrap().read.sites(), object);
+        // mov eax, esi; call after, which receives any of the two.
+        let after = result_of(&found, Va(world.va("unlink").0 - 5));
+        assert!(
+            matches!(after, Origin::Call { arguments: Some(arguments), .. }
+                if arguments.eax.sites() == object),
+            "{after:?}"
+        );
         let (_, caller) = list(&mut analysis, &world.outside());
         let caller = caller.unwrap();
         assert!(
@@ -276,6 +286,42 @@ fn a_list_of_a_constructor_says_what_it_supposes() {
                 .all(|read| read.unwrap().program.is_empty())
         );
     });
+}
+
+/// With a copy of what the constructor received from before the call, that call is listed as any
+/// other, and so is one that may not receive what the constructor did.
+#[test]
+fn a_call_that_may_not_give_the_object_back_is_followed_as_any_other() {
+    // mov ecx, eax, and mov eax, 5
+    for (before, received) in [(&[0x8b, 0xc8][..], true), (&[0xb8, 5, 0, 0, 0], false)] {
+        let mut code = Code::default();
+        code.place("start").put(&[0x53, 0x56]).put(before);
+        opening(&mut code);
+        // mov bl, dl; mov esi, eax
+        code.put(&[0x8a, 0xda, 0x8b, 0xf0]);
+        closing(&mut code);
+        // mov eax, esi; pop esi; pop ebx; ret
+        code.put(&[0x8b, 0xc6, 0x5e, 0x5b, 0xc3]);
+        code.runtime("handler", &[0xc3], &[0xc3]);
+        let world = World {
+            file: code.image(true).build(),
+            code,
+        };
+        let query = [world.point("start", "body", EAX)];
+        world.session(SUPPOSED, CfgLimits::default(), |mut analysis| {
+            let found = list(&mut analysis, &query).1.unwrap();
+            let result = result_of(&found, Va(world.va("room").0 + 3));
+            let Origin::Call {
+                arguments: Some(arguments),
+                ..
+            } = result
+            else {
+                panic!("{result:?}")
+            };
+            let entry = [DefSite::Entry(EAX)];
+            assert_eq!(arguments.eax.sites() == entry, received);
+        });
+    }
 }
 
 /// A session that does not accept the supposition does not look for the frame, whether it was

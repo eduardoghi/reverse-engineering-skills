@@ -1,10 +1,18 @@
 //! The calls through a parameter that the name of its function says to be an
 //! interface.
 
-use super::received::is_first;
+use super::received::{each_of, is_first};
 use super::*;
 
 const NO_GUID: [u8; 16] = [0; 16];
+
+/// `mov eax, esi`, `mov eax, [ebp-4]` and `mov eax, edi` in the constructors of
+/// [`Made::constructor`].
+const SELF: Code<'static> = Bytes(&[0x8b, 0xc6]);
+const KEPT: Code<'static> = Bytes(&[0x8b, 0x45, 0xfc]);
+const GIVEN: Code<'static> = Bytes(&[0x8b, 0xc7]);
+/// `test ecx, ecx; je` over [`KEPT`].
+const EITHER: Code<'static> = Bytes(&[0x85, 0xc9, 0x74, 3]);
 
 fn guid(first: u8) -> [u8; 16] {
     let mut guid = [7; 16];
@@ -145,6 +153,38 @@ impl Made {
         self.function(parameters, &[TABLE, BY_EDX, RET])
     }
 
+    /// One whose start only its call shows, with `piece` before its own call.
+    /// Gives the start too.
+    fn called(&mut self, piece: Code<'_>) -> (u32, u32) {
+        self.package.align();
+        self.package.put(b"\x0bABCDEFGHIJK");
+        let (first, last) = (Bytes(&[0x55, 0x8b, 0xec]), Bytes(&[0x5d, 0xc3]));
+        put(&mut self.package, &[first, piece, BY_EDX, last])
+    }
+
+    /// Adds a constructor of `TLeaf` that receives `parameters` and an object, and
+    /// gives its last site. Past the call that gives its own, `inner` has that one
+    /// in esi and [`KEPT`], and the first parameter in edi.
+    fn constructor(&mut self, parameters: &str, inner: &[Code<'_>]) -> u32 {
+        // mov [ebp-4], eax
+        let inner = [&[Bytes(&[0x89, 0x45, 0xfc])], inner].concat();
+        let body = framed(&mut self.package, &inner);
+        // Its flow is not exhaustive, so what is next to it could be of it.
+        let fence = |made: &mut Self| (0..4).for_each(|_| _ = made.function("v", &[RET]));
+        fence(self);
+        // push ebp; mov ebp, esp; push ecx; push edi; mov edi, ecx
+        let first = Bytes(&[0x55, 0x8b, 0xec, 0x51, 0x57, 0x8b, 0xf9]);
+        // pop edi; pop ecx; pop ebp; ret
+        let last = Bytes(&[0x5f, 0x59, 0x5d, 0xc3]);
+        let (start, site) = put(&mut self.package, &[&[first][..], &body, &[last]].concat());
+        // Each one has another name.
+        let other = format!("App@T{}", self.names);
+        let name = format!("$bctr$qqr{parameters}p{}{other}", other.len());
+        self.package.export(&format!("@App@TLeaf@{name}"), start);
+        fence(self);
+        site
+    }
+
     fn build(mut self) -> Vec<u8> {
         // The end of the last table.
         self.package.class(Class {
@@ -212,6 +252,23 @@ fn shapes() -> (Made, [Vec<(u64, u64)>; 3]) {
         made.implement("TOther", guid(3), other, 3),
     ];
     (made, classes)
+}
+
+/// `IShape` with one class, `TLeaf` and the cast of `as`.
+fn with_leaf() -> (Made, Vmt, u32) {
+    let mut app = App::new();
+    let cast = app.package.method();
+    app.package.export("@System@@AsClass$qqrv", cast);
+    let (object, leaf) = (app.base, app.leaf);
+    app.package.export("@App@TLeaf@", leaf.vmt);
+    let mut made = Made {
+        package: app.package,
+        object,
+        names: 0,
+    };
+    let shape = made.declare("App", "IShape", 0, guid(1));
+    made.implement("TShape", guid(1), shape, 3);
+    (made, leaf, cast)
 }
 
 /// The class below `IShape` counts, since a value of it is one of `IShape` too.
@@ -721,10 +778,7 @@ fn five(modifiers: &str, types: u16) -> (Vec<u8>, [u32; 5]) {
     let takes = takes(modifiers, "App@IShape");
     let received = made.calls(&takes);
     let called = |made: &mut Made, piece, parameters: &str| {
-        made.package.align();
-        made.package.put(b"\x0bABCDEFGHIJK");
-        let (first, last) = (Bytes(&[0x55, 0x8b, 0xec]), Bytes(&[0x5d, 0xc3]));
-        let (start, site) = put(&mut made.package, &[first, piece, BY_EDX, last]);
+        let (start, site) = made.called(piece);
         made.function(parameters, &[Call(start), RET]);
         site
     };
@@ -867,6 +921,91 @@ fn take_nothing<const N: usize>(files: [(Vec<u8>, [u32; N]); 2], interfaces: usi
             assert!(!is_cut || report.unread.sites > 0, "{limit}");
         }
         assert!(cut > 1 && better > 0, "{cut} {better}");
+    }
+}
+
+/// The object of a constructor is looked for after the interfaces too. In every
+/// limit the other answers are those of a request that does not look for it, and
+/// a quota that ends there leaves the answer that this one has.
+#[test]
+fn the_objects_of_constructors_take_nothing_from_any_other_answer() {
+    let (mut made, leaf, cast) = with_leaf();
+    let takes = takes("", "App@IShape");
+    // One constructor has the call of its object before that of the interface,
+    // and another has it after.
+    let call = Bytes(&[0xff, 0x52, 4]);
+    let given = made.constructor(&takes, &[KEPT, TABLE, call, GIVEN, TABLE, BY_EDX]);
+    let kept = made.constructor(&takes, &[GIVEN, TABLE, call, KEPT, TABLE, BY_EDX]);
+    let twice = made.constructor("", &[SELF, EITHER, KEPT, TABLE, BY_EDX]);
+    let (start, passed) = put(&mut made.package, &[TABLE, BY_EDX, RET]);
+    made.constructor("", &[SELF, Call(start)]);
+    let (start, passed_on) = made.called(TABLE);
+    made.constructor("", &[SELF, Call(start)]);
+    let constructors = [given - 7, kept, twice, passed, passed_on];
+    let (start, by_caller) = put(&mut made.package, &[TABLE, BY_EDX, RET]);
+    let [load, of, call, ..] = typed::cast_to(leaf.cell, cast);
+    made.function("v", &[load, of, call, Call(start), RET]);
+    let (start, called) = made.called(TABLE);
+    made.function(&takes, &[Call(start), RET]);
+    let received = made.calls(&takes);
+    let others = [given, kept - 8, by_caller, called, received];
+    let sites = [constructors, others].concat();
+    let file = made.build();
+    let mut free = Budget::default();
+    let view = PeView::parse(&file, &mut free).unwrap();
+    let free = free.limits();
+    let without = refusing(&["plain-new-instance"]).accepted;
+    for json in [false, true] {
+        let run = |limits, accepted| {
+            let options = VcallOptions {
+                json,
+                accepted,
+                ..VcallOptions::default()
+            };
+            each_of(&view, &sites, limits, &options)
+        };
+        let (first, _, before) = run(free, without);
+        let (whole, _, after) = run(free, Assumptions::ALL);
+        for (at, (whole, first)) in whole.iter().zip(&first).enumerate() {
+            assert!(whole.1.is_none() && first.1.is_none(), "{at}");
+            assert!(!whole.0.contains("object-type"), "{}", whole.0);
+            assert_eq!(whole != first, at < constructors.len(), "{}", whole.0);
+        }
+        for (before, after, by_work) in [
+            (before.work, after.work, true),
+            (before.memory_bytes, after.memory_bytes, false),
+        ] {
+            assert!(before < after);
+            let (mut early, mut cut, mut some) = (0, 0, 0);
+            let from = before / 2;
+            let step = ((after - from) / 120).max(1) as usize;
+            for limit in (from..after).step_by(step).chain([before, after]) {
+                let mut limits = free;
+                if by_work {
+                    limits.work = limit;
+                } else {
+                    limits.memory_bytes = limit;
+                }
+                let (seen, report, _) = run(limits, Assumptions::ALL);
+                let (alone, base, _) = run(limits, without);
+                assert_eq!(report.incomplete.sites, base.incomplete.sites, "{limit}");
+                let mut unread = 0;
+                for (at, (seen, alone)) in seen.iter().zip(&alone).enumerate() {
+                    if at >= constructors.len() || alone.0 != first[at].0 {
+                        assert_eq!(seen, alone, "{limit}");
+                    } else {
+                        unread += usize::from(is_first(seen, &whole[at], &first[at], json));
+                    }
+                }
+                early += usize::from(base.unread.sites > 0);
+                cut += usize::from(unread > 0);
+                some += usize::from((1..constructors.len()).contains(&unread));
+                // Nothing says that the quota ended a pass that was not made.
+                assert!(limit < before || base.unread.sites == 0, "{limit}");
+                assert!(limit < after || report.unread.sites == 0, "{limit}");
+            }
+            assert!(early > 0 && cut > 0 && some > 0, "{early} {cut} {some}");
+        }
     }
 }
 
@@ -1280,6 +1419,27 @@ fn the_costs_of_the_interfaces() {
     );
 }
 
+/// What the object of eight constructors costs besides all the rest, to the unit,
+/// where only the last pass gets to it. The steps to find a kept answer move it
+/// as above.
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn the_costs_of_the_objects_of_constructors() {
+    let (mut made, ..) = with_leaf();
+    let sites = [(); 8].map(|()| made.constructor("", &[KEPT, TABLE, BY_EDX]));
+    let file = made.build();
+    let mut free = Budget::default();
+    let view = PeView::parse(&file, &mut free).unwrap();
+    let [with, without] = [&[][..], &["plain-new-instance"]].map(|refused| {
+        let (_, _, used) = each_of(&view, &sites, free.limits(), &refusing(refused));
+        [used.work, used.memory_bytes]
+    });
+    assert_eq!(
+        [with[0] - without[0], with[1] - without[1]],
+        [84_532, 56_162]
+    );
+}
+
 /// A known table without the slot counts once, though the classes that may have
 /// the interface are looked for after it.
 #[test]
@@ -1445,16 +1605,12 @@ fn an_answer_is_looked_for_as_many_times_as_is_paid() {
         made.function(takes, &[Call(start), RET]);
         site
     };
-    // Only its call shows where the function starts.
     fn called(made: &mut Made, piece: Code<'_>, parameters: &str) -> u32 {
-        made.package.align();
-        made.package.put(b"\x0bABCDEFGHIJK");
-        let (first, last) = (Bytes(&[0x55, 0x8b, 0xec]), Bytes(&[0x5d, 0xc3]));
-        let (start, site) = put(&mut made.package, &[first, piece, BY_EDX, last]);
+        let (start, site) = made.called(piece);
         made.function(parameters, &[Call(start), RET]);
         site
     }
-    let kinds: [(&str, u64, Put); 6] = [
+    let kinds: [(&str, u64, Put); 10] = [
         ("no pass", 0, |made, leaf, _, _| {
             made.function("v", &[Address(0xba, leaf.vmt), BY_EDX, RET])
         }),
@@ -1468,20 +1624,27 @@ fn an_answer_is_looked_for_as_many_times_as_is_paid() {
         ("it and both", 10, |made, _, _, takes| {
             called(made, TABLE, takes)
         }),
+        ("a constructor", 7, |made, _, _, _| {
+            made.constructor("", &[KEPT, TABLE, BY_EDX])
+        }),
+        // Only the last pass has it.
+        ("a constructor that has it twice", 3, |made, _, _, _| {
+            made.constructor("", &[SELF, EITHER, KEPT, TABLE, BY_EDX])
+        }),
+        ("a constructor that passes it", 7, |made, _, _, _| {
+            let (start, site) = put(&mut made.package, &[TABLE, BY_EDX, RET]);
+            made.constructor("", &[SELF, Call(start)]);
+            site
+        }),
+        ("it and a constructor", 10, |made, _, _, _| {
+            let (start, site) = made.called(TABLE);
+            made.constructor("", &[SELF, Call(start)]);
+            site
+        }),
     ];
     for (kind, each, add) in kinds {
         for count in [1, 8, 64] {
-            let mut app = App::new();
-            let cast = app.package.method();
-            app.package.export("@System@@AsClass$qqrv", cast);
-            let (object, leaf) = (app.base, app.leaf);
-            let mut made = Made {
-                package: app.package,
-                object,
-                names: 0,
-            };
-            let shape = made.declare("App", "IShape", 0, guid(1));
-            made.implement("TShape", guid(1), shape, 3);
+            let (mut made, leaf, cast) = with_leaf();
             let takes = takes("", "App@IShape");
             let sites: Vec<_> = (0..count)
                 .map(|_| Va(add(&mut made, leaf, cast, &takes).into()))
@@ -1504,6 +1667,42 @@ fn an_answer_is_looked_for_as_many_times_as_is_paid() {
             }
         }
     }
+}
+
+/// A request that needs both of the last passes looks for each of its calls in
+/// the two, once to know which are for that pass and once to list them. Each
+/// pass pays for both, and asks only the calls that are for it.
+#[test]
+fn each_of_the_last_passes_looks_for_every_call() {
+    let (mut made, ..) = with_leaf();
+    let mut sites = Vec::new();
+    for _ in 0..8 {
+        let (start, site) = put(&mut made.package, &[TABLE, BY_EDX, RET]);
+        made.function(&takes("", "App@IShape"), &[Call(start), RET]);
+        let kept = made.constructor("", &[KEPT, TABLE, BY_EDX]);
+        sites.extend([site, kept]);
+    }
+    let file = made.build();
+    super::super::trace::second::SEARCHED.set(0);
+    let text = written(&file, &sites, false);
+    let searched = super::super::trace::second::SEARCHED.get();
+    assert!(!text.contains("object-type"), "{text}");
+    // Seven of them are of a request with only one of the passes.
+    assert_eq!(searched, (7 + 2) * sites.len() as u64);
+    let sites: Vec<_> = sites.iter().map(|&site| Va(site.into())).collect();
+    let mut budget = Budget::default();
+    let view = PeView::parse(&file, &mut budget).unwrap();
+    let options = VcallOptions::default();
+    let then = |_, solved: &Solved<'_, '_>, places: &[usize]| {
+        for (number, &at) in places.iter().enumerate() {
+            let came = |pass: &Option<(Second, _)>| pass.as_ref().unwrap().0.outcome(at).1;
+            let mut wanted = [Outcome::Better, Outcome::Same];
+            wanted.rotate_left(number % 2);
+            assert_eq!(solved.last.each_ref().map(came), wanted, "{number}");
+        }
+        Ok(())
+    };
+    solve(&[&view], &sites, &options, &mut budget, then).unwrap();
 }
 
 /// Joining the types of one name looks at each of them, and nothing is looked

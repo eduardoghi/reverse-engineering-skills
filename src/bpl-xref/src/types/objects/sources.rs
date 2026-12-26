@@ -1,6 +1,6 @@
 //! What gives the class of a value, on the way back from its definition.
 
-use super::{NOTHING, Node, Objects, Role, Through, UNDECLARED, Variable, needed};
+use super::{NOTHING, Node, Objects, Role, Through, UNDECLARED, Variable, needed, typing};
 use crate::dataflow::{DefSite, Definitions, Gpr, Origin};
 use crate::images::ImageVa;
 use crate::types::{Basis, MAX_ALTS, Missing, Type, TypeAnswer, TypeEvidence, Unknown};
@@ -22,6 +22,8 @@ pub enum Source {
     Field,
     /// A constructor gave it, of the class or for the object that it received.
     Constructor,
+    /// It is the object of the constructor that the function is ([`Origin::Created`]).
+    Created,
     /// The cast of `as` gave it, of the class that it received.
     Cast,
     /// It was read from the variable whose address is in this cell, by the
@@ -69,7 +71,8 @@ impl Objects<'_> {
         let mut found = NOTHING;
         let mut entries = Vec::new();
         let mut reached = Vec::new();
-        self.reach(&mut reached, asked.read.sites(), budget)?;
+        let sites = typing(self.created, &asked.read, budget)?;
+        self.reach(&mut reached, sites, budget)?;
         let mut at = 0;
         while let Some(&site) = reached.get(at) {
             at += 1;
@@ -114,7 +117,7 @@ impl Objects<'_> {
                     if nil {
                         found = found.join(TypeAnswer::proven(Type::NIL, Basis::FILES));
                     }
-                    self.reach(&mut reached, value.sites(), budget)?;
+                    self.reach(&mut reached, typing(self.created, value, budget)?, budget)?;
                 }
                 _ => return Ok(None),
             }
@@ -153,6 +156,12 @@ impl Objects<'_> {
             self.reach(&mut reached, read, budget)?;
         }
         Ok(entries)
+    }
+
+    /// Whether what the definition at `at` of [`Trace::origins`] leaves can come from the object of
+    /// the constructor that the routine is.
+    pub fn has_created(&self, at: usize) -> bool {
+        self.nodes[at].created
     }
 
     /// The cell of the first variable whose uses are of more than one class,
@@ -277,6 +286,7 @@ impl Objects<'_> {
                 }
                 (Origin::Constant { .. }, _) => Some(Source::Reference),
                 (Origin::Load { disp, .. }, _) => (*disp != 0).then_some(Source::Field),
+                (Origin::Created, _) => Some(Source::Created),
                 (Origin::Call { .. }, Role::Constructor(_)) => Some(Source::Constructor),
                 (Origin::Call { .. }, Role::AsClass(_)) => Some(Source::Cast),
                 (

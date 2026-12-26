@@ -30,7 +30,7 @@ use crate::dataflow::hypotheses::{Hypothesis, HypothesisSet};
 use crate::dataflow::solve::{Meter, Program, STEP_WORK};
 use crate::dataflow::state::{State, spend};
 use crate::dataflow::transfer::{self, BinOp, Cx, Mem, NO_REG, Op, Place, Segment, Src};
-use crate::dataflow::{FaultSite, FlowMeter, SET_ATOMS, Solution, Stop, Value};
+use crate::dataflow::{FaultSite, FlowMeter, SET_ATOMS, Solution, StackDelta, Stop, Value};
 use crate::locate::Exhaustion;
 use crate::program::{ProgramSet, Supposition};
 use crate::semantics::notes::Note;
@@ -99,7 +99,11 @@ pub enum Origin {
         /// What it supposes about the program, never nothing.
         program: ProgramSet,
     },
-    /// EAX after a call, which may not have written it.
+    /// The object of the class constructor that the function is, as `ClassCreate` gives it back. A
+    /// value that can also be the EAX that the constructor received is that object either way,
+    /// since that EAX gets past the call only when it already has the object.
+    Created,
+    /// EAX after any other call, which may not have written it.
     Call {
         target: Target,
         /// `None` for a call that who asked for the list did not want.
@@ -454,6 +458,11 @@ impl Read<'_> {
             Op::Call { summary } => {
                 if reg != EAX {
                     return unfollowed(Unfollowed::Clobbered);
+                }
+                let call = self.solution.summary(summary as usize);
+                let links = call.is_some_and(|call| call.stack == StackDelta::LinksFrame);
+                if links && self.solution.makes_self {
+                    return Ok(Origin::Created);
                 }
                 let Some(call) = self.calls.get(summary as usize) else {
                     return unfollowed(Unfollowed::Clobbered);

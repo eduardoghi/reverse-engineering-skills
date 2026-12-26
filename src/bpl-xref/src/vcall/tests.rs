@@ -12,6 +12,7 @@ use crate::values::DefEvidence;
 use crate::values::local::LocalQuery;
 
 mod called;
+mod created;
 mod interfaces;
 mod places;
 mod received;
@@ -53,6 +54,7 @@ fn ask(files: &[&[u8]], sites: &[u32], options: &VcallOptions) -> Run {
         options,
         &mut budget,
         |report, solved, places| {
+            assert_noted(solved);
             let see = |&at: &usize| {
                 let place = solved.place(at);
                 let Place {
@@ -84,6 +86,22 @@ fn ask(files: &[&[u8]], sites: &[u32], options: &VcallOptions) -> Run {
         },
     )
     .unwrap()
+}
+
+/// A trace has noted what its calls wait for, which is all that tells whether a
+/// pass has any to ask.
+fn assert_noted(solved: &Solved<'_, '_>) {
+    let gained = solved.gained.iter().map(|gained| &gained.solved.traced);
+    for traced in std::iter::once(&solved.traced).chain(gained) {
+        let facts = traced.sites.iter().filter_map(|(_, one)| one.facts);
+        let open: Vec<_> = facts.filter_map(|facts| facts.open).collect();
+        for last in LAST {
+            let wanted = Pass::Last(last, None).is_wanted(traced);
+            assert_eq!(wanted, open.contains(&last), "{last:?}");
+        }
+        let others = open.iter().any(|open| !LAST.contains(open));
+        assert_eq!(Pass::Others.is_wanted(traced), others, "{open:?}");
+    }
 }
 
 fn one(files: &[&[u8]], site: u32, options: &VcallOptions) -> Seen {

@@ -26,10 +26,12 @@ listed! {
         /// other class descends from one, so a class with data is not one and
         /// neither is any above it. The record of a generic method can have the
         /// address of another routine, and it does not when neither a name nor
-        /// another record of the routine shows it. A constructor gives back the
-        /// object that it received or created, and not another one that it put in
-        /// `Self`. An object keeps the class that it was created with. Code that
-        /// writes the address of another VMT over it is not followed.
+        /// another record of the routine shows it. The flag that the constructor
+        /// of a class receives in DL says whether EAX has a class or an object. A
+        /// constructor gives back the object that it received or created, and not
+        /// another one that it put in `Self`. An object keeps the class that it
+        /// was created with. Code that writes the address of another VMT over it
+        /// is not followed.
         Declared = "declared-types",
         /// A published field has `nil` or an object of the class that the RTTI
         /// gives. The library writes the ones of a form by name, and does not

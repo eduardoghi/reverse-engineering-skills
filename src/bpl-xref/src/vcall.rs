@@ -49,7 +49,8 @@
 //! of a function gives can only narrow the answer of a call, so they are read
 //! when every site has its answer and its text is paid for ([`second`]). A
 //! quota that ends there leaves the first answer as it is, and the answer names
-//! the quota. The type info comes after all the rest ([`second::Pass`]).
+//! the quota. The type info comes after all the rest, and after it the object of
+//! a constructor that the first reading did not get to ([`second::LAST`]).
 //!
 //! The second examination of an address comes last, under `called-start`, for
 //! the sites without an owner ([`gained`]). What it answers goes through all of
@@ -84,7 +85,7 @@ mod write;
 use flows::Open;
 use lists::{List, Lists};
 use trace::gained::{self, Gained};
-use trace::second::{self, Outcome, Pass, Second};
+use trace::second::{self, LAST, Outcome, Pass, Second};
 use trace::{Facts, Form, Trace, Typing};
 
 /// Functions traced together. The owner of a site and the definitions of its
@@ -547,8 +548,8 @@ struct Solved<'s, 'a> {
     lists: Lists<'s, 'a>,
     /// Those that what was read later narrowed, with their lists.
     second: Option<(Second, Lists<'s, 'a>)>,
-    /// Those that the type info of an interface did, after everything else.
-    last: Option<(Second, Lists<'s, 'a>)>,
+    /// Those that each of [`LAST`] did, after everything else.
+    last: [Option<(Second, Lists<'s, 'a>)>; LAST.len()],
     gained: Option<Owned<'s, 'a>>,
 }
 
@@ -584,22 +585,21 @@ impl<'s, 'a> Solved<'s, 'a> {
             return first;
         }
         // One search of each pass, since `Second::better` pays for no more.
-        let search = |pass: &'t Option<(Second, Lists<'s, 'a>)>| {
+        let search = |open: Open| {
+            let last = LAST.iter().position(|&last| last == open);
+            let pass = last.map_or(&self.second, |last| &self.last[last]);
             let (second, lists) = pass.as_ref()?;
             Some((second, lists, second.outcome(at)))
         };
-        let mut found = match open {
-            Open::Interface => search(&self.last),
-            _ => search(&self.second),
-        };
-        if let Some((.., (_, Outcome::Later))) = found {
-            found = search(&self.last);
+        let mut found = search(open);
+        if let Some((.., (_, Outcome::Later(last)))) = found {
+            found = search(last);
         }
         let Some((second, lists, outcome)) = found else {
             return first;
         };
         let unread = match outcome {
-            (_, Outcome::Waiting | Outcome::Same | Outcome::Later) => None,
+            (_, Outcome::Waiting | Outcome::Same | Outcome::Later(_)) => None,
             (_, Outcome::Told(step)) => {
                 let told = Some(second.trace.text(step));
                 return Place { told, ..first };
@@ -624,7 +624,7 @@ impl<'s, 'a> Solved<'s, 'a> {
 
     /// How many functions were asked, one asked twice counted twice.
     fn functions(&self) -> u64 {
-        let again = self.second.iter().chain(&self.last);
+        let again = self.second.iter().chain(self.last.iter().flatten());
         let again: u64 = again.map(|(second, _)| second.trace.functions).sum();
         let gained = self.gained.as_ref().map_or(0, |one| one.solved.functions());
         self.traced.functions + again + gained
@@ -633,7 +633,7 @@ impl<'s, 'a> Solved<'s, 'a> {
     /// The bytes paid for.
     #[cfg(test)]
     fn paid(&self) -> u64 {
-        let again = self.second.iter().chain(&self.last);
+        let again = self.second.iter().chain(self.last.iter().flatten());
         let again: u64 = again.map(|(_, lists)| lists.paid).sum();
         let gained = self.gained.as_ref().map_or(0, |one| one.solved.paid());
         self.lists.paid + again + gained
@@ -697,8 +697,8 @@ impl<'w, 's, 'a> World<'w, 's, 'a> {
     where
         'w: 'l,
     {
-        let interfaces = matches!(pass, Pass::Interfaces(_));
-        let refused = interfaces && !second::may_read(Open::Interface, self.options);
+        let reads = |last| matches!(pass, Pass::Last(open, _) if open == last);
+        let refused = matches!(pass, Pass::Last(open, _) if !second::may_read(open, self.options));
         if refused || !pass.is_wanted(traced) {
             return Ok(None);
         }
@@ -715,9 +715,10 @@ impl<'w, 's, 'a> World<'w, 's, 'a> {
                 let past = second::may_read(Open::Place, self.options)
                     .then_some((accepted.values, accepted.program));
                 let wanted = second::may_read(Open::Variable, self.options);
-                let interfaces = interfaces.then_some(self.interfaces);
+                let interfaces = reads(Open::Interface).then_some(self.interfaces);
                 let objects = objects.with_variables(wanted).with_places(past);
-                let objects = slot.insert(objects.with_interfaces(interfaces));
+                let objects = objects.with_interfaces(interfaces);
+                let objects = slot.insert(objects.with_created(reads(Open::Created)));
                 second::ask(analysis, self.classes, objects, traced, pass, self.options)?
             }
             (_, cause) => Second::stopped(cause.unwrap_or(Exhaustion::BatchFlows)),
@@ -806,7 +807,7 @@ impl<'w, 's, 'a> World<'w, 's, 'a> {
             traced: trace,
             lists,
             second: None,
-            last: None,
+            last: [None, None],
             gained: None,
         };
         solved.second =
@@ -892,13 +893,14 @@ fn solve<T>(
         methods: methods.as_ref(),
         options,
     };
-    let mut readers: [Option<ObjectReader<'_, '_, '_>>; 5] = [const { None }; 5];
-    let [again, last, owned, owned_again, owned_last] = &mut readers;
+    let mut readers: [Option<ObjectReader<'_, '_, '_>>; 3] = [const { None }; 3];
+    let [again, owned, owned_again] = &mut readers;
+    let mut lasts = [const { [const { None }; 2] }; LAST.len()];
     let mut solved = Solved {
         traced,
         lists,
         second: None,
-        last: None,
+        last: [None, None],
         gained: None,
     };
     let mut stop = solved.traced.stop.or(solved.lists.stop());
@@ -919,16 +921,20 @@ fn solve<T>(
     }
     // Reading the types can take most of a quota and only narrows an answer. By
     // now every answer that needs no interface has its text paid for, so a quota
-    // that ends here takes none of them away.
-    let before = solved.second.as_ref().map(|(second, _)| second);
-    let pass = Pass::Interfaces(before);
-    let traced = &solved.traced;
-    solved.last = world.ask_again(&mut analysis, last, traced, pass, sites, &mut stop)?;
-    if let Some(Owned { asked, solved, .. }) = &mut solved.gained {
+    // that ends here takes none of them away. Those of the interfaces have theirs
+    // before the object of a constructor is asked about.
+    for (at, [last, owned]) in lasts.iter_mut().enumerate() {
         let before = solved.second.as_ref().map(|(second, _)| second);
-        let pass = Pass::Interfaces(before);
+        let pass = Pass::Last(LAST[at], before);
         let traced = &solved.traced;
-        solved.last = world.ask_again(&mut analysis, owned_last, traced, pass, asked, &mut stop)?;
+        solved.last[at] = world.ask_again(&mut analysis, last, traced, pass, sites, &mut stop)?;
+        if let Some(Owned { asked, solved, .. }) = &mut solved.gained {
+            let before = solved.second.as_ref().map(|(second, _)| second);
+            let pass = Pass::Last(LAST[at], before);
+            let traced = &solved.traced;
+            solved.last[at] =
+                world.ask_again(&mut analysis, owned, traced, pass, asked, &mut stop)?;
+        }
     }
     drop(analysis);
     let mut report = VcallReport {

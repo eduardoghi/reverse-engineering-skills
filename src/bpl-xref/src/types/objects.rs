@@ -64,6 +64,9 @@ pub struct ObjectReader<'w, 's, 'a> {
     /// The definitions with a reason of their own.
     stopped: Vec<(Id, u32)>,
     asked: Vec<Id>,
+    wants_created: bool,
+    /// That of the [`Origin::Created`] of the list, when it is wanted.
+    created: Option<DefSite>,
 }
 
 /// What is known of a definition of the list being read.
@@ -75,6 +78,8 @@ struct Node {
     /// Its place in `stopped`, or that of a definition that it needs.
     reason: Option<u32>,
     pending: bool,
+    /// Whether what it leaves can come from the [`Origin::Created`] of the list.
+    created: bool,
 }
 
 /// The answers to the questions of one list, until the next one is read.
@@ -88,6 +93,7 @@ pub struct Objects<'r> {
     /// What the flow of the list supposes about the program.
     program: ProgramSet,
     stopped: &'r [(Id, u32)],
+    created: Option<DefSite>,
 }
 
 impl Objects<'_> {
@@ -183,6 +189,8 @@ impl<'w, 's, 'a> ObjectReader<'w, 's, 'a> {
             pending: Vec::new(),
             stopped: Vec::new(),
             asked: Vec::new(),
+            wants_created: true,
+            created: None,
         })
     }
 
@@ -209,6 +217,13 @@ impl<'w, 's, 'a> ObjectReader<'w, 's, 'a> {
     /// it receives, by the types of `interfaces`.
     pub(crate) fn with_interfaces(mut self, interfaces: Option<&'w Interfaces<'a>>) -> Self {
         self.entries.interfaces = interfaces;
+        self
+    }
+
+    /// Whether it also says of what class the object of a constructor is past
+    /// the call that gives it ([`Origin::Created`]), as a new reader does.
+    pub fn with_created(mut self, wanted: bool) -> Self {
+        self.wants_created = wanted;
         self
     }
 
@@ -269,6 +284,7 @@ impl<'w, 's, 'a> ObjectReader<'w, 's, 'a> {
             nodes: &self.nodes,
             program,
             stopped: &self.stopped,
+            created: self.created,
         })
     }
 
@@ -281,10 +297,16 @@ impl<'w, 's, 'a> ObjectReader<'w, 's, 'a> {
         self.users.clear();
         self.stopped.clear();
         self.pending.clear();
+        self.created = None;
         budget.work(origins.len() as u64)?;
         budget.allocate(&mut self.nodes, origins.len())?;
         budget.allocate(&mut self.pending, origins.len())?;
-        for (at, (_, origin)) in origins.iter().enumerate() {
+        for (at, (site, origin)) in origins.iter().enumerate() {
+            let created = self.wants_created && matches!(origin, Origin::Created);
+            if created {
+                self.created = Some(*site);
+                self.pending.push(at as u32);
+            }
             let role = match *origin {
                 Origin::Call { target, .. } => self.role(image, target, budget)?,
                 _ => Role::Other,
@@ -294,6 +316,7 @@ impl<'w, 's, 'a> ObjectReader<'w, 's, 'a> {
                 found: nothing,
                 reason: None,
                 pending: true,
+                created,
             });
             if let Some(read) = needed(origin, role) {
                 for &site in read.sites() {
@@ -304,6 +327,14 @@ impl<'w, 's, 'a> ObjectReader<'w, 's, 'a> {
         }
         budget.sort(self.users.len())?;
         sort_by_key(&mut self.users, budget, |&item| item)?;
+        // Marks each definition that the object of the constructor gets to, once.
+        while let Some(at) = self.pending.pop() {
+            self.visit_users(at, budget, |reader, user| {
+                if !std::mem::replace(&mut reader.nodes[user as usize].created, true) {
+                    reader.pending.push(user);
+                }
+            })?;
+        }
         // The last one is looked at first.
         self.pending.extend((0..origins.len() as u32).rev());
         Ok(())
@@ -393,7 +424,7 @@ impl<'w, 's, 'a> ObjectReader<'w, 's, 'a> {
     /// The types so far of the definitions of `read`.
     fn found(&self, trace: &Trace, read: &Reaching, budget: &mut Budget) -> Result<TypeAnswer> {
         let mut found = NOTHING;
-        for &site in read.sites() {
+        for &site in typing(self.created, read, budget)? {
             budget.work(JOIN_WORK)?;
             let node = &self.nodes[trace.position(site, budget)?];
             found = found.join(*self.answers.get(node.found));
@@ -467,6 +498,8 @@ impl<'w, 's, 'a> ObjectReader<'w, 's, 'a> {
                     _ => TypeAnswer::unknown(Unknown::HandlerEntry),
                 });
             }
+            Origin::Created if self.created.is_none() => step.stop(Unknown::Created),
+            Origin::Created => step = self.created(image, trace.function(), budget)?,
             Origin::Constant {
                 value: 0,
                 part: Part::Full,
@@ -672,6 +705,24 @@ impl Step {
             self.add(stop.under(from.basis()));
         }
     }
+}
+
+/// The definitions of `read` that give its type. A value that can be the object of `created` is
+/// past the call that gave it, where the EAX that the constructor received is an object of the
+/// same type. The type of that EAX has the class too, which a constructor only has before the call.
+fn typing<'t>(
+    created: Option<DefSite>,
+    read: &'t Reaching,
+    budget: &mut Budget,
+) -> Result<&'t [DefSite]> {
+    // The sites are in order.
+    if let (Some(created), [DefSite::Entry(EAX), others @ ..]) = (created, read.sites()) {
+        budget.work(others.len() as u64)?;
+        if others.contains(&created) {
+            return Ok(others);
+        }
+    }
+    Ok(read.sites())
 }
 
 /// The register whose type gives that of `origin`.

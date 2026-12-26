@@ -4,8 +4,9 @@
 //!
 //! What this spends, no first answer needed. A quota that ends here leaves
 //! those as they are ([`Outcome::Unread`]). What needs the type info of an
-//! interface has a pass of its own after all the others ([`Pass`]), so it takes
-//! nothing from them either.
+//! interface has a pass of its own after all the others, and what needs the
+//! object of a constructor has another one after that ([`LAST`]), so neither
+//! takes anything from what comes before it.
 
 use super::{Asked, CALLED, Open, Trace, Traced, Tracer, Turn};
 use crate::analysis::{Analysis, AnalysisError};
@@ -39,8 +40,8 @@ pub(in crate::vcall) fn searched() {
 pub(in crate::vcall) enum Outcome {
     /// Not asked yet, or cut by the quota that ended the rest.
     Waiting,
-    /// Only the last pass can say.
-    Later,
+    /// Only the pass of this one of [`LAST`] can say.
+    Later(Open),
     /// Nothing says the class.
     Same,
     /// Nothing does, and this piece of the text of the second trace says why.
@@ -51,13 +52,18 @@ pub(in crate::vcall) enum Outcome {
     Unread(Exhaustion),
 }
 
+/// What has a pass of its own after that of the others, in the order of the
+/// passes.
+pub(in crate::vcall) const LAST: [Open; 2] = [Open::Interface, Open::Created];
+
 /// Which calls to ask again.
 #[derive(Clone, Copy)]
 pub(in crate::vcall) enum Pass<'p> {
-    /// Those that something other than the type info of an interface can say.
+    /// Those that something not in [`LAST`] can say.
     Others,
-    /// Those that it can say, by the first trace or by the pass before.
-    Interfaces(Option<&'p Second>),
+    /// Those that only this one of [`LAST`] can say, by the first trace or by the
+    /// pass of the others.
+    Last(Open, Option<&'p Second>),
 }
 
 impl Pass<'_> {
@@ -65,23 +71,20 @@ impl Pass<'_> {
         let open = trace.sites[at].1.facts.and_then(|facts| facts.open);
         match (open, self) {
             (None, _) => false,
-            (Some(open), Pass::Others) => open != Open::Interface,
-            (Some(Open::Interface), _) => true,
-            (_, Pass::Interfaces(before)) => {
-                before.is_some_and(|before| before.outcome(at).1 == Outcome::Later)
+            (Some(open), Pass::Others) => !LAST.contains(&open),
+            (Some(open), Pass::Last(last, _)) if LAST.contains(&open) => open == last,
+            (_, Pass::Last(last, before)) => {
+                before.is_some_and(|before| before.outcome(at).1 == Outcome::Later(last))
             }
         }
     }
 
     /// Whether there is any in `trace`.
     pub fn is_wanted(self, trace: &Trace) -> bool {
-        let mut facts = trace.sites.iter().filter_map(|(_, one)| one.facts.as_ref());
         match self {
-            Pass::Interfaces(Some(before)) if before.later => true,
-            Pass::Interfaces(_) => facts.any(|facts| facts.open == Some(Open::Interface)),
-            Pass::Others => {
-                facts.any(|facts| facts.open.is_some_and(|open| open != Open::Interface))
-            }
+            Pass::Last(last, Some(before)) if before.later[last as usize] => true,
+            Pass::Last(last, _) => trace.open.contains(&Some(last)),
+            Pass::Others => trace.open.iter().flatten().any(|open| !LAST.contains(open)),
         }
     }
 }
@@ -94,8 +97,8 @@ pub(in crate::vcall) struct Second {
     /// The position in the first trace of each site of this one, in ascending
     /// order, with what came of it.
     sites: Vec<(usize, Outcome)>,
-    /// Whether one of them is [`Outcome::Later`].
-    later: bool,
+    /// Whether one of them is [`Outcome::Later`], by [`Open`].
+    later: [bool; Open::COUNT],
     /// The quota that ended the questions.
     pub stop: Option<Exhaustion>,
 }
@@ -166,9 +169,11 @@ pub(in crate::vcall) fn ask<'w, 's, 'a>(
 /// Whether `options` accept what every class that `open` gives rests on. What
 /// they refuse is not read, so a quota never shows in an answer because of it.
 pub(in crate::vcall) fn may_read(open: Open, options: &VcallOptions) -> bool {
+    let declared = ProgramSet::of(Supposition::Declared);
     let needed = match open {
         Open::Callers => CLOSED,
-        Open::Variable | Open::Interface => ProgramSet::of(Supposition::Declared),
+        Open::Variable | Open::Interface => declared,
+        Open::Created => declared.union(ProgramSet::of(Supposition::PlainNewInstance)),
         Open::Place => ProgramSet::of(Supposition::PrivateLocals),
     };
     needed.is_subset(options.accepted.program)
@@ -203,8 +208,8 @@ impl Second {
     ) -> Result<(), AnalysisError> {
         let budget = analysis.budget();
         let search = match pass {
-            Pass::Interfaces(Some(before)) => search_work(before.sites.len()),
-            Pass::Interfaces(None) | Pass::Others => 0,
+            Pass::Last(_, Some(before)) => search_work(before.sites.len()),
+            Pass::Last(_, None) | Pass::Others => 0,
         };
         budget.work(first.sites.len() as u64 * (1 + search))?;
         let unanswered = Traced {
@@ -348,15 +353,15 @@ impl Second {
                     self.sites[one.at].1 = Outcome::Told((start, end));
                     continue;
                 }
-                Needs::Later => Said::Later,
+                Needs::Later(open) => Said::Later(open),
                 Needs::Stopped(cause) => Said::Stopped(cause),
             };
             match said {
                 Said::Type => better.push(*one),
                 Said::Nothing => self.sites[one.at].1 = Outcome::Same,
-                Said::Later => {
-                    self.sites[one.at].1 = Outcome::Later;
-                    self.later = true;
+                Said::Later(open) => {
+                    self.sites[one.at].1 = Outcome::Later(open);
+                    self.later[open as usize] = true;
                 }
                 Said::Stopped(cause) if cause.spent() => {
                     self.stop = Some(cause);
