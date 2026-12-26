@@ -1431,7 +1431,7 @@ class LauncherTest(Case):
 
     def test_cmd_wrapper(self):
         wrapper = LAUNCHER.with_name('pe-emu.cmd')
-        self.assertIn(b'"%~dp0pe-emu" %*', wrapper.read_bytes())
+        self.assertIn(b'"%wrapper_bin%pe-emu" %*', wrapper.read_bytes())
         if os.name != 'nt':
             return
         self.assertTrue(wrapper.read_bytes().endswith(b'\r\n'))
