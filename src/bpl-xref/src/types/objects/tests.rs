@@ -91,6 +91,7 @@ fn asked(read: Reaching) -> AskedValue {
     AskedValue {
         read,
         reach: HypothesisSet::EMPTY,
+        program: ProgramSet::EMPTY,
     }
 }
 
@@ -1508,12 +1509,14 @@ fn the_hypotheses_of_every_link_are_kept() {
         let asked = AskedValue {
             read: from(&[4]),
             reach: each[5],
+            program: ProgramSet::of(Supposition::GivenModules),
         };
         let budget = &mut Budget::default();
         let trace = Trace::new(Va(FUNCTION.into()), vec![asked], all, budget).unwrap();
         let basis = reader.answers(&trace)[0].basis();
         assert_eq!(basis.reach, each[5]);
         assert!(!basis.values.contains(Hypothesis::ALL[4]));
+        assert!(basis.program.contains(Supposition::GivenModules));
     });
 }
 
@@ -1990,4 +1993,167 @@ fn a_list_that_the_budget_does_not_pay_has_no_answer() {
             assert!(reader.objects.read(0, &trace, &mut budget).is_err());
         });
     }
+}
+
+/// What gives the class of a value goes back from the value to what the
+/// function received or to a reference, one line for each and `nil` in none.
+#[test]
+fn a_type_has_what_gives_it() {
+    use Source::{Cast, Constructor, Field, Received, Reference};
+    let mut app = Package::new("app.bpl");
+    let made = classes(&mut app);
+    app.export("@Unit@TTwo@", made.two.vmt);
+    let run = app.method();
+    app.export("@Unit@TTwo@Run$qqrv", run);
+    let create = app.method();
+    app.export("@Unit@TOne@$bctr$qqrv", create);
+    let cast = app.method();
+    app.export("@System@@AsClass$qqrv", cast);
+    let self_ = DefSite::Entry(EAX);
+    let eax = |at| site(at, EAX);
+    let held = Origin::Held {
+        entry: entry(EAX),
+        reach: HypothesisSet::EMPTY,
+    };
+    let field = [(1, load(entry(EAX), 0xC))];
+    type Sources = Vec<(DefSite, Source)>;
+    let cases: Vec<(Vec<(u32, Origin)>, Sources)> = vec![
+        (vec![(1, load(entry(EAX), 0))], vec![(self_, Received)]),
+        (vec![(1, held)], vec![(self_, Received)]),
+        (field.to_vec(), vec![(eax(1), Field), (self_, Received)]),
+        (vec![(1, constant(0))], vec![]),
+        (vec![(1, constant(made.one.vmt))], vec![(eax(1), Reference)]),
+        (
+            new(2, create, made.one.cell).to_vec(),
+            vec![(eax(2), Constructor), (eax(1), Reference)],
+        ),
+        (
+            vec![
+                (1, cell(made.one.cell)),
+                (2, call(cast, entry(EAX), from(&[1]))),
+            ],
+            vec![(eax(2), Cast), (eax(1), Reference)],
+        ),
+        // A loop gets to each definition once.
+        (
+            vec![(2, held), (1, load(from(&[1, 2]), 0xC))],
+            vec![(eax(1), Field), (self_, Received)],
+        ),
+    ];
+    with_reader(&[app.build()], |mut reader| {
+        let budget = &mut Budget::default();
+        for (origins, sources) in cases {
+            let last = eax(origins.last().unwrap().0);
+            let trace = list(run, &[from(&[1])], &origins);
+            let objects = reader.objects.read(0, &trace, budget).unwrap();
+            let found = objects.sources(&trace, last, budget).unwrap();
+            assert_eq!((found.found, found.more), (sources, false), "{origins:?}");
+        }
+        // Four references and the fields read through them.
+        let mut origins: Vec<_> = (1..=4)
+            .map(|at| {
+                (
+                    at,
+                    constant([made.one, made.two, made.leaf, made.other][at as usize - 1].vmt),
+                )
+            })
+            .collect();
+        let of =
+            |reader: &mut Ready<'_, '_, '_>, origins: &[(u32, Origin)], budget: &mut Budget| {
+                let last = eax(origins.last().unwrap().0);
+                let trace = list(run, &[], origins);
+                let objects = reader.objects.read(0, &trace, budget).unwrap();
+                objects.sources(&trace, last, budget).unwrap()
+            };
+        origins.push((5, call(create, from(&[1, 2, 3, 4]), flagged(&[1]))));
+        let found = of(&mut reader, &origins, budget);
+        assert_eq!(found.found.len(), crate::types::MAX_ALTS);
+        assert_eq!(found.found[0], (eax(5), Constructor));
+        assert!(found.more);
+        origins[4].1 = load(from(&[1, 2, 3, 4]), 0);
+        let found = of(&mut reader, &origins, budget);
+        assert_eq!((found.found.len(), found.more), (4, false));
+    });
+}
+
+/// A definition has its own type, and none when a part of it has none.
+#[test]
+fn a_definition_has_the_type_of_what_it_leaves() {
+    let mut app = Package::new("app.bpl");
+    let made = classes(&mut app);
+    with_reader(&[app.build()], |mut reader| {
+        let origins = [
+            (1, constant(made.one.vmt)),
+            (2, constant(0)),
+            (3, Origin::Unfollowed(Unfollowed::Calculated)),
+            (4, load(from(&[2, 3]), 8)),
+        ];
+        let budget = &mut Budget::default();
+        let trace = list(FUNCTION, &[from(&[1, 2])], &origins);
+        let mut found = Vec::new();
+        for at in 1..=4 {
+            let objects = reader.objects.read(0, &trace, budget).unwrap();
+            let left = objects.left(&trace, site(at, EAX), budget).unwrap();
+            let left = left.copied();
+            found.push(left.map(|left| reader.show(&left)));
+        }
+        assert_eq!(
+            found,
+            [
+                Some("class =TOne".to_owned()),
+                Some("nil".to_owned()),
+                None,
+                None
+            ]
+        );
+    });
+}
+
+/// What says what a routine receives is the record, the names, or both when
+/// it is not known which of them counts.
+#[test]
+fn a_declaration_is_the_record_or_the_names() {
+    let mut app = Package::new("app.bpl");
+    let codes = [(); 4].map(|()| app.method());
+    let [described, named, twice, bare] = codes;
+    let method = Method {
+        name: "Run",
+        code: described,
+        flags: 2,
+        signature: Some((0, 0, &[])),
+        ..Method::default()
+    };
+    let method_table = app.method_table(&[], &[method]);
+    let root = app.class(ClassParts {
+        name: b"TObject",
+        modern: true,
+        method_table,
+        ..ClassParts::default()
+    });
+    app.export("@Unit@TObject@", root.vmt);
+    app.export("@Unit@TObject@Run$qqrv", described);
+    app.export("@Unit@TObject@Walk$qqrv", named);
+    app.export("@Unit@TObject@Step$qqrv", twice);
+    app.export("@Unit@TObject@Stop$qqrv", twice);
+    with_reader(&[app.build()], |mut reader| {
+        let class = reader.classes.classes().next().unwrap();
+        let mut said = |code: u32| {
+            let code = ImageVa {
+                image: 0,
+                va: Va(code.into()),
+            };
+            let budget = &mut Budget::default();
+            reader.objects.declaration(code, budget).unwrap()
+        };
+        let by = |record, name: Option<&'static [u8]>, others| Declaration {
+            record,
+            name,
+            others,
+        };
+        assert_eq!(said(described), by(Some((class, b"Run")), None, 0));
+        let walk: &[u8] = b"@Unit@TObject@Walk$qqrv";
+        assert_eq!(said(named), by(None, Some(walk), 0));
+        assert_eq!(said(twice).others, 1);
+        assert_eq!(said(bare), Declaration::default());
+    });
 }

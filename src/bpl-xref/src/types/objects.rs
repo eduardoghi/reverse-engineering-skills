@@ -13,7 +13,7 @@
 //! asked.
 
 use super::fields::{Fields, NIL_REACH};
-use super::{Alt, Basis, EntryReader, Type, TypeAnswer, TypeEvidence, Unknown};
+use super::{Alt, Basis, Declaration, EntryReader, Type, TypeAnswer, TypeEvidence, Unknown};
 use crate::abi::Target;
 use crate::classes::ClassWorld;
 use crate::dataflow::{DefSite, EAX, ECX, EDX, Gpr, Part};
@@ -28,12 +28,14 @@ use iced_x86::Register;
 mod answers;
 mod calls;
 mod kept;
+mod sources;
 #[cfg(test)]
 mod tests;
 
 use answers::{Answers, Id};
 pub(super) use calls::Role;
 use kept::Routines;
+pub use sources::{Source, Sources};
 
 /// Work of joining two answers, with the search of the result among those
 /// that are kept.
@@ -71,6 +73,7 @@ struct Node {
 pub struct Objects<'r> {
     answers: &'r Answers,
     asked: &'r [Id],
+    nodes: &'r [Node],
 }
 
 impl Objects<'_> {
@@ -85,6 +88,18 @@ impl Objects<'_> {
     /// The type of the value of `asked`, a place in [`Trace::asked`].
     pub fn get(&self, asked: usize) -> &TypeAnswer {
         self.answers.get(self.asked[asked])
+    }
+
+    /// The type of what `site`, a definition of `trace`, leaves, `None` when
+    /// it has none. The reasons are only in the answers to the questions.
+    pub fn left(
+        &self,
+        trace: &Trace,
+        site: DefSite,
+        budget: &mut Budget,
+    ) -> Result<Option<&TypeAnswer>> {
+        let node = &self.nodes[trace.position(site, budget)?];
+        Ok(node.reason.is_none().then(|| self.answers.get(node.found)))
     }
 }
 
@@ -154,6 +169,12 @@ impl<'w, 's, 'a> ObjectReader<'w, 's, 'a> {
         &self.entries
     }
 
+    /// What the routine at `code` declares of what it receives, for a
+    /// [`Source::Received`] of its list.
+    pub fn declaration(&mut self, code: ImageVa, budget: &mut Budget) -> Result<Declaration<'a>> {
+        self.entries.declaration(code, budget)
+    }
+
     /// Whether the arguments of a call to `target`, in the image at `image`,
     /// say what it gives back, so that a list needs them.
     pub fn wants(&mut self, image: usize, target: Target, budget: &mut Budget) -> Result<bool> {
@@ -184,6 +205,7 @@ impl<'w, 's, 'a> ObjectReader<'w, 's, 'a> {
         Ok(Objects {
             answers: &self.answers,
             asked: &self.asked,
+            nodes: &self.nodes,
         })
     }
 
@@ -342,6 +364,7 @@ impl<'w, 's, 'a> ObjectReader<'w, 's, 'a> {
         }
         Ok(found.under(Basis {
             reach: asked.reach,
+            program: asked.program,
             ..Basis::FILES
         }))
     }

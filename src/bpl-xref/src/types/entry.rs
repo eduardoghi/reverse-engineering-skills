@@ -179,6 +179,18 @@ impl Record<'_> {
     }
 }
 
+/// Where what a routine receives is declared.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Declaration<'a> {
+    /// The class of its `Self` and the name that the RTTI gives the method.
+    pub record: Option<(ClassId, &'a [u8])>,
+    /// One of the names that its image exports it by, when they count. With a
+    /// record too, the routine is what either of the two says.
+    pub name: Option<&'a [u8]>,
+    /// How many more names it has, which all have to agree.
+    pub others: usize,
+}
+
 /// The class that has a record.
 #[derive(Clone, Copy)]
 struct Owner {
@@ -345,6 +357,21 @@ impl<'w, 's, 'a> EntryReader<'w, 's, 'a> {
         };
         self.read = names;
         Ok(entry)
+    }
+
+    /// What the answers about the routine at `code` were read from.
+    pub fn declaration(&mut self, code: ImageVa, budget: &mut Budget) -> Result<Declaration<'a>> {
+        let (names, recorded) = self.recorded(code, budget)?;
+        let settled = recorded.as_ref().is_some_and(|recorded| recorded.settled);
+        let record = recorded.and_then(|recorded| recorded.record);
+        let said = if settled { &[][..] } else { &names[..] };
+        let declaration = Declaration {
+            record: record.and_then(|record| Some((record.class?, record.entry.name))),
+            name: said.first().map(|name| name.name),
+            others: said.len().saturating_sub(1),
+        };
+        self.read = names;
+        Ok(declaration)
     }
 
     /// The names of the routine at `code`, to be put back in `read`, and what

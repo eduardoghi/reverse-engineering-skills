@@ -142,14 +142,26 @@ fn an_origin_has_what_a_query_before_its_instruction_answers() {
         let mut reader = keep(|_| true);
         analysis.traces(&[*query], &mut reader).unwrap();
         let list = reader.lists.remove(0).2.unwrap();
-        let [Ok(AskedValue { read, reach })] = list.asked() else {
+        let [
+            Ok(AskedValue {
+                read,
+                reach,
+                program,
+            }),
+        ] = list.asked()
+        else {
             panic!("{query:?}")
         };
         same(*read, answer);
-        let DefEvidence::Proven { reach: own, .. } = answer.evidence() else {
+        let DefEvidence::Proven {
+            reach: own,
+            program: supposed,
+            ..
+        } = answer.evidence()
+        else {
             unreachable!()
         };
-        assert_eq!(*reach, own);
+        assert_eq!((*reach, *program), (own, supposed));
         assert!(list.origins().is_sorted_by(|one, two| one.0 < two.0));
         let mut needed: Vec<DefSite> = read.sites().to_vec();
         for &(site, origin) in list.origins() {

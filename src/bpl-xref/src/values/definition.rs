@@ -258,12 +258,17 @@ pub(crate) fn trace_function(
     if run.is_ok() {
         form(queries, points, answers)?;
         let asked = answers.iter().map(|answer| match answer.evidence {
-            DefEvidence::Proven { values, reach, .. } => Ok(AskedValue {
+            DefEvidence::Proven {
+                values,
+                reach,
+                program,
+            } => Ok(AskedValue {
                 read: Reaching {
                     from: answer.definitions.unwrap_or(Definitions::Unknown),
                     values,
                 },
                 reach,
+                program,
             }),
             DefEvidence::NotAnalyzed(cause) => Err(cause),
             // A function with a proof refuses its points only by where they are.

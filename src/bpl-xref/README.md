@@ -713,6 +713,9 @@ Any other definition has no type, and the answer has the reason. Nothing is take
 a call only because it defines EAX, and nothing yet from the field that some other code writes or from
 who calls the function.
 
+`Objects::sources` says which definitions gave the class, from the nearest one back, and
+`EntryReader::declaration` whether what a function receives is declared by a record or by a name.
+
 - The class of a parameter comes from the record of the routine or from its name, by the rules of
   `EntryReader` for the routines whose names and records do not agree. A name gives a class only when
   the image of the routine exports or imports that symbol. A class of the same name in another file

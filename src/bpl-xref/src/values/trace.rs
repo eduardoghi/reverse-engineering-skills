@@ -14,6 +14,7 @@ use crate::abi::Target;
 use crate::cfg::search_work;
 use crate::dataflow::{DefSite, DegradeCause, HypothesisSet, Origin, Reaching};
 use crate::locate::Exhaustion;
+use crate::program::ProgramSet;
 use crate::{Budget, Error, Result, Va};
 
 /// A register asked at a point, with the hypotheses of reaching it. Who gets to the point has
@@ -22,6 +23,9 @@ use crate::{Budget, Error, Result, Va};
 pub struct AskedValue {
     pub read: Reaching,
     pub reach: HypothesisSet,
+    /// What the definitions suppose about the program, as in [`DefEvidence::Proven`]. The reads
+    /// behind them are of the same flow.
+    pub program: ProgramSet,
 }
 
 /// Why a function has no list.
