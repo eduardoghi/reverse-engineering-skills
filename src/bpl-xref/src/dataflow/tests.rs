@@ -13,6 +13,7 @@ mod control;
 mod engine;
 mod interpreter;
 mod lattice;
+mod order;
 mod origins;
 mod points;
 mod reference;

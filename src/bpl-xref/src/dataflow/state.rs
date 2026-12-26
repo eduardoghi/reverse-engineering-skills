@@ -227,9 +227,19 @@ impl State {
 
     /// Every position `TopF`, with `locals` or `args` and the hypotheses of
     /// every position of its side, which keeps the transfers monotone. Any
-    /// value holds whatever its hypotheses, so their union loses nothing.
+    /// value holds whatever its hypotheses, so their union loses nothing. A
+    /// side with every position listed has none that holds its base, whose
+    /// hypotheses may then come from values that later writes replaced, so
+    /// the base does not count there.
     pub(crate) fn forget(&mut self, keys: &Keys, locals: HypothesisSet, args: HypothesisSet) {
-        let (mut low, mut high) = (self.base.locals.union(locals), self.base.args.union(args));
+        let (mut low, mut high) = (locals, args);
+        let (all_locals, all_args) = whole_sides(&self.slots, self.slots.locals(), keys);
+        if !all_locals {
+            low = low.union(self.base.locals);
+        }
+        if !all_args {
+            high = high.union(self.base.args);
+        }
         for &(at, value) in self.slots.iter() {
             spend(1);
             if keys[usize::from(at)] >= 0 {
@@ -922,24 +932,13 @@ impl Base {
     }
 
     /// Whether a key that `listed` leaves out changes from what `self` gives to what `other`
-    /// gives, `locals` being the number of listed locals. The listed keys are distinct and in
-    /// order, so a side is all listed when its listed keys run from its first key to its last
-    /// one, which the keys next to them tell. Two units.
+    /// gives, `locals` being the number of listed locals. Two units.
     fn rises_to(self, other: Base, listed: &[(u8, Value)], locals: usize, keys: &Keys) -> bool {
         spend(2);
         if self == other {
             return false;
         }
-        let is_local = |index: usize| keys.get(index).is_some_and(|&key| key < 0);
-        let all_locals = locals == 0 && !has_locals(keys)
-            || locals > 0 && usize::from(listed[locals - 1].0) == locals - 1 && !is_local(locals);
-        let all_args = match listed.get(locals) {
-            None => !has_args(keys),
-            Some(&(first, _)) => {
-                let first = usize::from(first);
-                (first == 0 || is_local(first - 1)) && listed.len() - locals == keys.len() - first
-            }
-        };
+        let (all_locals, all_args) = whole_sides(listed, locals, keys);
         (!all_locals && self.locals != other.locals)
             || (!all_args && (self.forgotten, self.args) != (other.forgotten, other.args))
     }
@@ -953,6 +952,24 @@ impl Base {
             entry_arg(key, self.args)
         }
     }
+}
+
+/// Whether `listed` holds every local and every incoming argument of `keys`, `locals` being the
+/// number of listed locals. The listed keys are distinct and in order, so a side is all listed
+/// when its listed keys run from its first key to its last one, which the keys next to them
+/// tell, with no walk of either.
+fn whole_sides(listed: &[(u8, Value)], locals: usize, keys: &Keys) -> (bool, bool) {
+    let is_local = |index: usize| keys.get(index).is_some_and(|&key| key < 0);
+    let all_locals = locals == 0 && !has_locals(keys)
+        || locals > 0 && usize::from(listed[locals - 1].0) == locals - 1 && !is_local(locals);
+    let all_args = match listed.get(locals) {
+        None => !has_args(keys),
+        Some(&(first, _)) => {
+            let first = usize::from(first);
+            (first == 0 || is_local(first - 1)) && listed.len() - locals == keys.len() - first
+        }
+    };
+    (all_locals, all_args)
 }
 
 /// The base that [`State::set_slots`] gives for the values that `list` and `base` hold, the
@@ -1280,6 +1297,25 @@ impl State {
         for &(at, value) in slots.iter() {
             self.set_slot(usize::from(at), domain::alpha(value), keys);
         }
+    }
+
+    /// [`State::forget`] by reading every position, against which the tests compare it.
+    pub(crate) fn forget_reference(
+        &mut self,
+        keys: &Keys,
+        locals: HypothesisSet,
+        args: HypothesisSet,
+    ) {
+        let (mut low, mut high) = (locals, args);
+        for (index, &key) in keys.iter().enumerate() {
+            let side = if key < 0 { &mut low } else { &mut high };
+            *side = side.union(self.slot(index, keys).hypotheses());
+        }
+        let values: Vec<Value> = keys
+            .iter()
+            .map(|&key| Value::top_f(if key < 0 { low } else { high }))
+            .collect();
+        self.set_slots(&values, keys);
     }
 
     /// [`State::assume_all`] by setting each listed position again, against which the tests

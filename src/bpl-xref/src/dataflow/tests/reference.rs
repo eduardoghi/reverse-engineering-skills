@@ -254,7 +254,7 @@ fn step(state: &mut State, op: &Op, site: u32, cx: &mut Cx<'_>) {
             if incomplete {
                 let any = Value::top_f(union_of(state, 0xff));
                 state.regs = [any; GPRS];
-                state.forget(cx.keys, any.hypotheses(), any.hypotheses());
+                state.forget_reference(cx.keys, any.hypotheses(), any.hypotheses());
                 state.escaped = true;
                 return;
             }
@@ -523,7 +523,7 @@ fn prune(state: &mut State, before: Value, cx: &Cx<'_>) {
         }
         (_, _) => {
             let esp = state.reg(ESP).hypotheses();
-            state.forget(keys, esp, esp);
+            state.forget_reference(keys, esp, esp);
         }
     }
 }
@@ -715,7 +715,7 @@ fn call(state: &mut State, summary: &CallSummary, site: u32, cx: &mut Cx<'_>) {
     let stack = esp.hypotheses().union(summary.stack_hypotheses).union(abi);
     let alias = stack.with(Hypothesis::NoAlias);
     if given {
-        state.forget(keys, stack, alias);
+        state.forget_reference(keys, stack, alias);
         state.escaped = true;
         state.memory = state.memory.union(abi);
     } else if let (Some(_), Some(end)) = (offset, end) {
@@ -733,7 +733,7 @@ fn call(state: &mut State, summary: &CallSummary, site: u32, cx: &mut Cx<'_>) {
         state.escaped |= reaches_args;
         state.memory = state.memory.union(abi);
     } else {
-        state.forget(keys, stack, alias);
+        state.forget_reference(keys, stack, alias);
         state.escaped |= reaches_args;
         state.memory = state.memory.union(abi);
     }

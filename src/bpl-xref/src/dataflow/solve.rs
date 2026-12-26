@@ -15,9 +15,12 @@
 //! edge. At a loop head, a target of a back edge of the depth-first search
 //! from the entry (exception edges included), the join is followed by
 //! [`domain::alpha`], an upper closure, so the fixed point is still the least
-//! one and the same for every visit order. A successor whose entry changed is
-//! queued again. Every change raises an entry strictly in a lattice of height
-//! [`state_height`], so a block is visited at most that many times plus one.
+//! one and the same for every visit order. That holds because every transfer
+//! is monotone and depends on the values of the positions only, never on which
+//! of them the state lists or on what its base says of a side with every
+//! position listed. A successor whose entry changed is queued again. Every
+//! change raises an entry strictly in a lattice of height [`state_height`], so
+//! a block is visited at most that many times plus one.
 //!
 //! Each visit also unites the hypotheses of the state after every
 //! operation. A state of an earlier visit is below the final one at the same
