@@ -578,6 +578,7 @@ fn watch(sample: &Sample, asked: &[u32]) -> Watch {
         ..
     } = solution.code();
     SPENT.with(|spent| spent.set(0));
+    crate::LOOKED.set(0);
     let mut meter = Watched::over(0);
     test_alloc::start();
     let events = events::read(program, solved, notes, &solution.frames, &mut meter).unwrap();
@@ -597,6 +598,9 @@ fn watch(sample: &Sample, asked: &[u32]) -> Watch {
     assert_eq!(stopped, None);
     let report = test_alloc::stop();
     meter.check();
+    // The comparisons of the sorts are paid besides the rest.
+    let done = SPENT.with(|spent| spent.get()) + crate::LOOKED.get();
+    assert!(done <= meter.units, "{done} of {}", meter.units);
     assert!(
         report.worst_excess <= 0,
         "{} bytes over with {} more, after {} units",
@@ -776,6 +780,53 @@ fn the_lists_of_the_search_are_reserved_before_they_grow() {
             assert_eq!(last.sites.iter().count(), 4);
         }
     }
+}
+
+/// The lists of the pass are sorted in bytes reserved before, when each one is long and in no
+/// order.
+#[test]
+fn the_sorts_of_long_lists_are_reserved_before() {
+    const COUNT: i32 = 400;
+    // Each position of a first half goes to one of the second half, and then all of those are
+    // read, in three other orders.
+    let place = |at: i32, step: i32| dword(-4 * (1 + at * step % COUNT));
+    let moved = |at: i32, step: i32| dword(-4 * (1 + COUNT + at * step % COUNT));
+    let mut text = format!("55 89e5 81ec{} ", dword(8 * COUNT + 64));
+    for at in 0..COUNT {
+        text += &format!("8b85{} 8985{} ", place(at, 153), moved(at, 207));
+    }
+    for at in 0..COUNT {
+        text += &format!("8b8d{} ", moved(at, 171));
+    }
+    let sample = blocks(&[&text], &[vec![]]);
+    let all = every(&sample);
+    let last = &all[all.len() - COUNT as usize..];
+    for asked in [last, &all] {
+        let seen = watch(&sample, asked);
+        assert!(seen.found.iter().flatten().count() >= COUNT as usize);
+        assert_eq!(seen.counts.positions, 2 * COUNT as u64);
+    }
+}
+
+/// So is the list of what else a long function reads, for a load that goes on through a few places.
+#[test]
+fn the_sort_of_what_is_left_is_reserved_before() {
+    const COUNT: i32 = 2000;
+    const PLACES: i32 = 40;
+    const LINKS: i32 = 6;
+    let place = |at: i32| dword(-4 * (1 + at));
+    let mut text = format!("55 89e5 81ec{} ", dword(4 * (PLACES + LINKS) + 64));
+    for at in 0..COUNT {
+        text += &format!("8b8d{} ", place(LINKS + 1 + at * 7 % PLACES));
+    }
+    for at in 0..LINKS {
+        text += &format!("8b85{} 8985{} ", place(at), place(at + 1));
+    }
+    text += &format!("8b85{} ", place(LINKS));
+    let sample = blocks(&[&text], &[vec![]]);
+    let all = every(&sample);
+    let seen = watch(&sample, &all[all.len() - 1..]);
+    assert!(seen.counts.positions > LINKS as u64);
 }
 
 /// The visits of the blocks pay for each position that changes at their entry.
