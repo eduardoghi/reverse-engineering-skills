@@ -38,8 +38,9 @@ and game files. New skills get added as they're needed.
 - `bin/gem-log.c` is an `LD_PRELOAD` library for the `native-memory-tracing` skill that records the size and
   stack of each i915 buffer a program creates.
 - `bin/java-decompile`: wrapper around Vineflower used by the `java-decompile` skill. It refuses a JAR or ZIP
-  with entry names that Vineflower could write outside of the output folder. Run it with `--help` for the
-  options.
+  with entry names that Vineflower could write outside of the output folder. It exits with 1 when the sources
+  are written but methods or classes are missing or marked as wrong. Run it with `--help` for the options and
+  exit statuses.
 - `bin/bpl-xref`: cross-references for 32-bit PE files, used by the `delphi-bpl` skill. Finds the code
   that uses a string literal or a resourcestring (`str`), the calls and pointers to an address
   (`calls`), prints rizin flags that name import thunks and string literals in the disassembly
