@@ -547,6 +547,49 @@ fn a_literal_that_is_too_long_ends_with_2() {
     }
 }
 
+/// The terminator of a PChar has to be in its first 4,096 bytes, and a
+/// PWideChar has at most as many characters.
+#[test]
+fn a_pchar_that_is_too_long_ends_with_2() {
+    const LIMIT: usize = 4096;
+    for (unit, length, end, long) in [
+        (&b"a"[..], LIMIT - 1, 0, false),
+        (b"a", LIMIT, 0, true),
+        (b"a", 3 * LIMIT, 0, true),
+        (b"a", LIMIT, 0xff, false),
+        (b"a\0", LIMIT, 0, false),
+        (b"a\0", LIMIT + 1, 0, true),
+        (b"a\0", LIMIT + 1, 0xff, false),
+    ] {
+        let mut package = Package::new("Pchar.bpl");
+        package.align();
+        let mut text = unit.repeat(length);
+        if unit.len() == 1 {
+            // So that the text is not the short string of a name.
+            text[1] = b'1';
+        }
+        let text = package.put(&text);
+        package.put(&[end, end, 1]);
+        let first = package.table(&[text]);
+        let range = [first, package.here()].map(|va| format!("{va:x}"));
+        let file = File::new("pchar", &package.build());
+        let whole = !long && end == 0;
+        for (args, found) in [
+            (&["strings", "{file}"][..], 0),
+            (&["flags", "{file}"], 0),
+            (&["flags", "{file}", &range[0], &range[1]], 0),
+            (&["str", "{file}", "absent"], 1),
+        ] {
+            let (status, stdout, stderr) = told(&file, args);
+            let said = "bpl-xref: 1 PChar strings past the limit of 4096 characters were skipped\n";
+            assert_eq!(status, if long { 2 } else { found }, "{args:?} {length}");
+            assert_eq!(stderr.contains(said), long, "{args:?} {length} {stderr}");
+            let printed = stdout.contains("aaaaaaaa");
+            assert_eq!(printed, whole && args[0] != "str", "{args:?} {length}");
+        }
+    }
+}
+
 /// The bytes of a type that no single address of the image has give no answer.
 #[test]
 fn a_type_without_one_address_ends_enum_with_2() {

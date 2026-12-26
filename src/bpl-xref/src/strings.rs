@@ -36,6 +36,18 @@ struct PcharSpan<'a> {
     wide: bool,
 }
 
+impl PcharSpan<'_> {
+    /// Whether the text is longer than an answer takes. The terminator of a
+    /// narrow one counts.
+    fn is_long(&self) -> bool {
+        if self.wide {
+            self.text.len() > 2 * MAX_PCHAR
+        } else {
+            self.text.len() >= MAX_PCHAR
+        }
+    }
+}
+
 /// A decoded string table entry. The sequence resolves a repeated language,
 /// where the last table wins as it does in the reference.
 #[derive(Clone, Debug)]
@@ -56,8 +68,9 @@ pub(crate) struct CatalogLiteral {
 pub(crate) struct LiteralTexts {
     pub(crate) literals: Vec<CatalogLiteral>,
     pub(crate) pchars: Vec<CatalogLiteral>,
-    /// Those left out for their length.
+    /// The literals and the PChar strings left out for their length.
     pub(crate) long: u64,
+    pub(crate) long_pchars: u64,
     pub(crate) relocations: TableStatus,
 }
 
@@ -69,6 +82,7 @@ pub(crate) struct StringCatalog<'a> {
     pub(crate) export_names: Vec<(Rva, usize, &'a [u8])>,
     pub(crate) string_ranges: Vec<(u64, u64)>,
     pub(crate) long_literals: u64,
+    pub(crate) long_pchars: u64,
     pub(crate) resource_state: TableState,
     pub(crate) resource_issues: Vec<(TableIssue, u64)>,
     pub(crate) relocation_state: TableState,
@@ -81,6 +95,8 @@ pub struct StringReport {
     pub lines: Vec<String>,
     /// Literals left out for their length.
     pub long_literals: u64,
+    /// PChar strings left out for their length.
+    pub long_pchars: u64,
     pub resources: TableState,
     pub resource_issues: Vec<(TableIssue, u64)>,
     pub relocations: TableState,
@@ -101,10 +117,10 @@ pub fn analyze(
     let relocation_state = samples.relocations.state();
     let relocation_issues = samples.relocations.issues().collect::<Vec<_>>();
     let (literals, long_literals) = literals(image, &samples.targets, budget)?;
-    let pchars = if samples.present {
+    let (pchars, long_pchars) = if samples.present {
         pchar_literals(image, &samples.targets, &samples.handlers, budget)?
     } else {
-        Vec::new()
+        (Vec::new(), 0)
     };
     let export_names = export_names_by_rva(exports, budget)?;
     let records = records_from_candidates(samples.candidates, budget)?;
@@ -187,6 +203,7 @@ pub fn analyze(
     Ok(StringReport {
         lines,
         long_literals,
+        long_pchars,
         resources: resource_state,
         resource_issues,
         relocations: relocation_state,
@@ -207,10 +224,10 @@ pub(crate) fn catalog<'a>(
     let relocation_state = samples.relocations.state();
     let relocation_issues = samples.relocations.issues().collect::<Vec<_>>();
     let (literal_spans, long_literals) = literals(image, &samples.targets, budget)?;
-    let pchar_spans = if samples.present {
+    let (pchar_spans, long_pchars) = if samples.present {
         pchar_literals(image, &samples.targets, &samples.handlers, budget)?
     } else {
-        Vec::new()
+        (Vec::new(), 0)
     };
     let export_names = export_names_by_rva(exports, budget)?;
     let records = records_from_candidates(samples.candidates, budget)?;
@@ -246,6 +263,7 @@ pub(crate) fn catalog<'a>(
         export_names,
         string_ranges,
         long_literals,
+        long_pchars,
         resource_state,
         resource_issues,
         relocation_state,
@@ -256,10 +274,10 @@ pub(crate) fn catalog<'a>(
 pub(crate) fn all_literals(image: &PeView<'_>, budget: &mut Budget) -> Result<LiteralTexts> {
     let samples = relocation_samples(image, &[], budget)?;
     let (literal_spans, long_literals) = literals(image, &samples.targets, budget)?;
-    let pchar_spans = if samples.present {
+    let (pchar_spans, long_pchars) = if samples.present {
         pchar_literals(image, &samples.targets, &samples.handlers, budget)?
     } else {
-        Vec::new()
+        (Vec::new(), 0)
     };
     let mut literals = Vec::new();
     for span in literal_spans {
@@ -289,6 +307,7 @@ pub(crate) fn all_literals(image: &PeView<'_>, budget: &mut Budget) -> Result<Li
         literals,
         pchars,
         long: long_literals,
+        long_pchars,
         relocations: samples.relocations,
     })
 }
@@ -315,14 +334,20 @@ pub(crate) fn literal_catalog_at(
     }))
 }
 
+/// The PChar at `va`, or one more in `long` when it is too long.
 pub(crate) fn pchar_catalog_at(
     image: &PeView<'_>,
     va: Va,
+    long: &mut u64,
     budget: &mut Budget,
 ) -> Result<Option<CatalogLiteral>> {
     let Some(span) = pchar_at(image, va, budget)? else {
         return Ok(None);
     };
+    if span.is_long() {
+        *long += 1;
+        return Ok(None);
+    }
     let text = decode_pchar(span, budget)?;
     Ok(Some(CatalogLiteral {
         va: span.va,
@@ -522,13 +547,15 @@ fn literals<'a>(
     Ok((result, long))
 }
 
+/// The PChar strings at `targets`, and how many more are too long.
 fn pchar_literals<'a>(
     image: &PeView<'a>,
     targets: &[Va],
     handlers: &[Va],
     budget: &mut Budget,
-) -> Result<Vec<PcharSpan<'a>>> {
+) -> Result<(Vec<PcharSpan<'a>>, u64)> {
     let mut result = Vec::new();
+    let mut long = 0;
     let handler_lookup = u64::from((handlers.len().max(1) as u64).ilog2() + 1);
     for &va in targets {
         budget.work(handler_lookup)?;
@@ -541,11 +568,13 @@ fn pchar_literals<'a>(
         if image.section_at(rva).is_none() {
             continue;
         }
-        if let Some(span) = pchar_at(image, va, budget)? {
-            budget.push(&mut result, span)?;
+        match pchar_at(image, va, budget)? {
+            Some(span) if span.is_long() => long += 1,
+            Some(span) => budget.push(&mut result, span)?,
+            None => {}
         }
     }
-    Ok(result)
+    Ok((result, long))
 }
 
 pub(crate) fn literal_at<'a>(
@@ -648,6 +677,23 @@ fn read_literal<'a>(
     }
 }
 
+/// The end of a text without a zero in its first `MAX_PCHAR` bytes. The first
+/// byte that is not text ends the search.
+fn long_text_end(tail: &[u8], budget: &mut Budget) -> Result<Option<usize>> {
+    for (index, block) in tail.chunks(256).enumerate() {
+        budget.work(block.len() as u64)?;
+        if let Some(at) = block.iter().position(|&byte| !pchar_byte_ok(byte)) {
+            return Ok((block[at] == 0).then_some(256 * index + at));
+        }
+    }
+    Ok(None)
+}
+
+fn pchar_byte_ok(byte: u8) -> bool {
+    (0x20..0x7f).contains(&byte) || matches!(byte, b'\t' | b'\r' | b'\n')
+}
+
+/// The PChar or PWideChar at `va`, whatever its length is.
 fn pchar_at<'a>(image: &PeView<'a>, va: Va, budget: &mut Budget) -> Result<Option<PcharSpan<'a>>> {
     let Some(rva) = image.va_to_rva(va) else {
         return Ok(None);
@@ -657,12 +703,11 @@ fn pchar_at<'a>(image: &PeView<'a>, va: Va, budget: &mut Budget) -> Result<Optio
         Err(Error::Malformed(_)) => return Ok(None),
         Err(err) => return Err(err),
     };
-    if literal_at(image, va, budget)?.is_some() {
+    if read_literal(image, va, budget)?.is_some() {
         return Ok(None);
     }
 
     let mut end = 0usize;
-    let limit = 2 * MAX_PCHAR;
     let mut wide = true;
     loop {
         if end + 1 >= tail.len() {
@@ -675,7 +720,7 @@ fn pchar_at<'a>(image: &PeView<'a>, va: Va, budget: &mut Budget) -> Result<Optio
         if low == 0 && high == 0 {
             break;
         }
-        if end >= limit || high != 0 || !wide_char_ok(latin1(low)) {
+        if high != 0 || !wide_char_ok(latin1(low)) {
             wide = false;
             break;
         }
@@ -690,7 +735,11 @@ fn pchar_at<'a>(image: &PeView<'a>, va: Va, budget: &mut Budget) -> Result<Optio
     }
 
     let hay = &tail[..tail.len().min(MAX_PCHAR)];
-    let Some(end) = find_nul(hay, budget)? else {
+    let end = match find_nul(hay, budget)? {
+        Some(end) => Some(end),
+        None => long_text_end(tail, budget)?,
+    };
+    let Some(end) = end else {
         return Ok(None);
     };
     let raw = &tail[..end];
@@ -707,10 +756,7 @@ fn pchar_at<'a>(image: &PeView<'a>, va: Va, budget: &mut Budget) -> Result<Optio
     if (low..high).contains(&u64::from(value)) {
         return Ok(None);
     }
-    if !raw
-        .iter()
-        .all(|&byte| (0x20..0x7f).contains(&byte) || matches!(byte, b'\t' | b'\r' | b'\n'))
-    {
+    if !raw.iter().all(|&byte| pchar_byte_ok(byte)) {
         return Ok(None);
     }
     Ok(Some(PcharSpan {

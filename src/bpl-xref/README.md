@@ -87,8 +87,9 @@ contract, including AnsiString and UnicodeString headers, PChar and PWideChar ca
 found through relocated pointers, CP1252 and UTF-16LE decoding with the reference
 replacement rules, control-character escaping, and RT_STRING entries labelled with the
 exported name of their TResStringRec record. A literal has at most 65,536 characters. The longer
-ones are counted on stderr, by `str` and `flags` too. A PChar has at most 4,095 characters and a
-PWideChar at most 4,096, and a longer one is left out without a count. A file without a relocation directory uses
+ones are counted on stderr, by `str` and `flags` too, and so is a PChar of more than 4,095
+characters or a PWideChar of more than 4,096. A PChar with a letter outside ASCII is not
+recognized. A file without a relocation directory uses
 the header scan and the aligned word-pair fallback for records. Malformed resources and
 records are skipped or reported as partial instead of hiding the usable entries.
 

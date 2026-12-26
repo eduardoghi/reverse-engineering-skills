@@ -42,6 +42,8 @@ pub struct CommandReport {
     pub export_issues: Vec<(TableIssue, u64)>,
     /// Literals left out for their length, any of which may have the text.
     pub long_literals: u64,
+    /// The same for the PChar strings.
+    pub long_pchars: u64,
     /// Attribution of the references in code, `None` when there is none.
     pub references: Option<ReferenceSummary>,
 }
@@ -93,6 +95,8 @@ pub struct FlagsReport {
     pub strings: usize,
     /// Literals left out for their length.
     pub long_literals: u64,
+    /// The same for the PChar strings.
+    pub long_pchars: u64,
     pub relocations: TableState,
     pub relocation_issues: Vec<(TableIssue, u64)>,
     pub imports: TableState,
@@ -285,6 +289,7 @@ pub fn run_str<W: Write>(
             catalog.relocation_state,
             catalog.relocation_issues.clone(),
             catalog.long_literals,
+            catalog.long_pchars,
         );
         (any_match, tables)
     };
@@ -299,7 +304,8 @@ pub fn run_str<W: Write>(
     }
     let exports = analysis.exports()?;
     let export_issues = exports.status().issues().collect::<Vec<_>>();
-    let (resources, resource_issues, relocations, relocation_issues, long_literals) = tables;
+    let (resources, resource_issues, relocations, relocation_issues, long_literals, long_pchars) =
+        tables;
     Ok(CommandReport {
         matched: any_match,
         resources,
@@ -309,6 +315,7 @@ pub fn run_str<W: Write>(
         exports: exports.status().state(),
         export_issues,
         long_literals,
+        long_pchars,
         references: claimed.summary,
     })
 }
@@ -786,6 +793,7 @@ pub fn run_flags<W: Write>(
         literals,
         pchars,
         long,
+        long_pchars,
         relocations: status,
     } = match range {
         Some((lo, hi)) => range_literals(image, lo, hi, budget)?,
@@ -824,6 +832,7 @@ pub fn run_flags<W: Write>(
         thunks,
         strings,
         long_literals: long,
+        long_pchars,
         relocations: status.state(),
         relocation_issues,
         imports: imports.status().state(),
@@ -1336,13 +1345,14 @@ fn range_literals(
     let mut literals = Vec::new();
     let mut pchars = Vec::new();
     let mut long = 0;
+    let mut long_pchars = 0;
     for va in targets.iter().copied() {
         if let Some(literal) = literal_catalog_at(image, va, &mut long, budget)? {
             budget.push(&mut literals, literal)?;
         }
     }
     for va in targets {
-        if let Some(pchar) = pchar_catalog_at(image, va, budget)? {
+        if let Some(pchar) = pchar_catalog_at(image, va, &mut long_pchars, budget)? {
             budget.push(&mut pchars, pchar)?;
         }
     }
@@ -1350,6 +1360,7 @@ fn range_literals(
         literals,
         pchars,
         long,
+        long_pchars,
         relocations: status,
     })
 }
