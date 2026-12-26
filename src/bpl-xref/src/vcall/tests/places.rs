@@ -204,6 +204,100 @@ fn what_is_refused_is_not_read_for_a_caller() {
     }
 }
 
+/// A method whose object is at `[ebp-8]`. It gives the address of `[ebp-10h]` to a callee, and its
+/// `finally` clears the string at `[ebp-place]`.
+fn clearing(place: i8) -> Shapes {
+    let kind = Kind {
+        cleans: true,
+        ..Kind::default()
+    };
+    shapes(kind, |cells| {
+        let [handler, end] = [0x3a, 0x41].map(|at| cells.start + at);
+        let place = match place {
+            8 => &[0x8d, 0x45, 0xf8][..],
+            12 => &[0x8d, 0x45, 0xf4],
+            20 => &[0x8d, 0x45, 0xec],
+            _ => unreachable!(),
+        };
+        vec![
+            ENTER,
+            KEEP,
+            // xor eax, eax; push ebp; push handler; push dword fs:[eax]; mov fs:[eax], esp
+            Bytes(&[0x31, 0xc0, 0x55]),
+            Address(0x68, handler),
+            Bytes(&[0x64, 0xff, 0x30, 0x64, 0x89, 0x20]),
+            // lea edx, [ebp-10h]
+            Bytes(&[0x8d, 0x55, 0xf0]),
+            UNKNOWN_CALL,
+            TAKE,
+            TABLE,
+            BY_EDX,
+            // xor eax, eax; pop edx; pop ecx; pop ecx; mov fs:[eax], edx; push end
+            Bytes(&[0x31, 0xc0, 0x5a, 0x59, 0x59, 0x64, 0x89, 0x10]),
+            Address(0x68, end),
+            // The body, the handler, which goes on to the body, and the epilogue.
+            Bytes(place),
+            Call(cells.clear),
+            RET,
+            Jump(cells.finally),
+            Bytes(&[0xeb, 0xf0]),
+            LEAVE,
+        ]
+    })
+}
+
+/// A block given away stops at the variable that the function clears above it, so the object that
+/// is past it keeps its class, under one more name. Without the name the answer is the one of a
+/// function that clears nothing there, and costs less.
+#[test]
+fn an_object_past_a_variable_that_the_function_clears_keeps_its_class() {
+    let name = "cleanup-bounds";
+    let run = |made: &Shapes, options: &VcallOptions| {
+        let file = made.package.build();
+        let mut budget = Budget::default();
+        let view = PeView::parse(&file, &mut budget).unwrap();
+        let mut out = Vec::new();
+        run_vcall(
+            &mut out,
+            &[&view],
+            &[Va(made.site.into())],
+            options,
+            &mut budget,
+        )
+        .unwrap();
+        (String::from_utf8(out).unwrap(), budget.used().work)
+    };
+    for place in [8, 12] {
+        let made = clearing(place);
+        let seen = made.answer(&VcallOptions::default());
+        assert_eq!(
+            (seen.level, seen.form),
+            ("conditional", "object"),
+            "{place}"
+        );
+        assert_eq!(seen.rows, [made.row(0), made.row(1)]);
+        assert!(seen.assumed.contains(&name), "{:?}", seen.assumed);
+        let refused = made.answer(&refusing(&[name]));
+        assert_eq!(refused.level, "candidate");
+        assert_eq!(refused.missing, ["object-type"]);
+        assert!(!refused.assumed.contains(&name));
+        let ((_, with), (_, without)) = (
+            run(&made, &VcallOptions::default()),
+            run(&made, &refusing(&[name])),
+        );
+        assert!(with > without, "{with} {without}");
+    }
+    // What is cleared below the block says nothing of what is above it.
+    let made = clearing(20);
+    let seen = made.answer(&VcallOptions::default());
+    assert_eq!(
+        (seen.level, &*seen.missing),
+        ("candidate", &["object-type"][..])
+    );
+    let texts = [&[][..], &[name]].map(|names| run(&made, &refusing(names)).0);
+    assert_eq!(texts[0], texts[1]);
+}
+
 /// What is in a place is read when every site has its answer. A quota that ends there leaves each
 /// one as it was, but for what says so, and never takes a place for one that has nothing.
 #[test]
@@ -217,8 +311,7 @@ fn a_quota_in_the_frame_leaves_every_first_answer() {
     ];
     let once = [KEEP, GIVE, UNKNOWN_CALL, TAKE];
     let twice = [&once[..], &[FIELD], &again].concat();
-    for pieces in [&once[..], &twice] {
-        let made = method(pieces);
+    for made in [method(&once), method(&twice), clearing(12)] {
         let file = made.package.build();
         let site = [Va(made.site.into())];
         let mut free = Budget::default();
@@ -346,8 +439,8 @@ fn the_costs_of_the_places_in_the_answers() {
     made.passes(made.app.leaf, start);
     let file = made.app.package.build();
     let received = [&[][..], &["known-addresses"]].map(|names| costs(&file, site, names));
-    assert_eq!([place, both], [[8618, 27497], [9770, 31166]]);
-    assert_eq!(received, [[11994, 65790], [2548, 16181]]);
+    assert_eq!([place, both], [[8626, 27545], [9778, 31214]]);
+    assert_eq!(received, [[12002, 65870], [2556, 16229]]);
 }
 
 /// A list ends at a place that the dataflow lost, and does not go on to who gave the EBP of the

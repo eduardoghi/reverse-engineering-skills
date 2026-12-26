@@ -10,7 +10,8 @@
 //! Self), it is `Loc::Unknown`, and the stack the callee removes is a `Range` or `Unknown`.
 //! Effects of a call (registers destroyed or kept, stack, return) come from `effects`, which
 //! joins the name with the RTL table (`rtl_table`) and with what the body of a local callee
-//! proves (`body`), and implements `crate::dataflow::CallEffects`.
+//! proves (`body`), and implements `crate::dataflow::CallEffects`. They also tell which callees are
+//! the routines that clear, initialize or copy managed values (`managed`).
 
 mod body;
 mod constructor;
@@ -18,6 +19,7 @@ mod demangle;
 mod effects;
 mod handlers;
 mod linked_frame;
+mod managed;
 pub mod rtl_table;
 mod signature;
 
@@ -33,6 +35,7 @@ pub use effects::{
     BodyInfo, CallEffect, Conflicts, EffectCache, EffectEvidence, EffectStats, Fields, NameInfo,
     Sourced, TableInfo, Target, VOLATILE, combine, target_of,
 };
+pub(crate) use managed::managed_type;
 pub(crate) use signature::after_flag;
 pub use signature::{settle_self, signature};
 

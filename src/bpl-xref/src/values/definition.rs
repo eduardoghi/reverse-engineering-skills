@@ -17,6 +17,7 @@ use super::{
     evidence, follows, grow, settled,
 };
 use crate::Va;
+use crate::abi::managed_type;
 use crate::analysis::FlowTables;
 use crate::cfg::{
     CfgBudget, CfgError, CfgStop, Flow, FlowCache, FlowOptions, RelocationIndex, search_work,
@@ -461,11 +462,15 @@ fn define(
     let image = tables.image;
     let program = solution.program();
     let stats = &mut session.locals;
+    let effects = &session.effects;
+    let types = |at| managed_type(image, tables.imports, at);
     let past = past.map(|(values, program, positions)| Past {
         values,
         program,
         positions,
         stats,
+        effects,
+        types: &types,
     });
     let closing = list.map(|(closing, relocations, wants)| Listing {
         closing,

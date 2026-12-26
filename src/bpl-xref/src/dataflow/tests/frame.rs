@@ -44,7 +44,7 @@ fn read(sample: &Sample, meter: &mut dyn Meter) -> Result<Events, Exhaustion> {
     let mut sets = Sets::default();
     let fixpoint = solve_sample(&sample.program, &mut sets);
     let solved = solved(&sample.program, &fixpoint, &sets);
-    events::read(&sample.program, solved, &notes_of(sample), &[], meter)
+    events::read(&sample.program, solved, &notes_of(sample), &[], &[], meter)
 }
 
 /// The events of one block after `push ebp`, `mov ebp, esp` and `sub esp, 32`, by operation of
@@ -1005,6 +1005,7 @@ fn of_flow(data: &[u8], check: impl FnOnce(&crate::cfg::Flow, &Program, &Events)
                         Solved::of(solution),
                         &noting.notes,
                         &flow.exception_frames,
+                        &[],
                         &mut paid,
                     );
                     assert!(SPENT.with(|spent| spent.get()) <= paid.units);
@@ -1012,7 +1013,7 @@ fn of_flow(data: &[u8], check: impl FnOnce(&crate::cfg::Flow, &Program, &Events)
                     // Each opening pays for the search of its frame.
                     let mut without = Paid::default();
                     let solved = Solved::of(solution);
-                    events::read(program, solved, &noting.notes, &[], &mut without).unwrap();
+                    events::read(program, solved, &noting.notes, &[], &[], &mut without).unwrap();
                     let frames = flow.exception_frames.len();
                     let searches = frames as u64 * search_work(frames);
                     assert_eq!(paid.units, without.units + searches);
@@ -1167,7 +1168,7 @@ fn work_of(sample: &Sample) -> (u64, u64) {
     let mut paid = Paid::default();
     let solved = solved(program, &fixpoint, &sets);
     let notes = notes_of(sample);
-    let events = events::read(program, solved, &notes, &[], &mut paid).expect("no ceiling");
+    let events = events::read(program, solved, &notes, &[], &[], &mut paid).expect("no ceiling");
     let done = SPENT.with(|spent| spent.get());
     assert!(done <= paid.units, "{done} > {}", paid.units);
     let steps = |(block, state): (&solve::Block, &State)| match state.reached() {
@@ -1270,7 +1271,7 @@ fn a_quota_stops_the_events_whole() {
             ..Paid::default()
         };
         let solved = solved(&sample.program, &fixpoint, &sets);
-        let result = events::read(&sample.program, solved, &notes, &[], &mut meter);
+        let result = events::read(&sample.program, solved, &notes, &[], &[], &mut meter);
         assert!(SPENT.with(|spent| spent.get()) <= meter.units);
         (result.is_ok(), meter.units)
     };

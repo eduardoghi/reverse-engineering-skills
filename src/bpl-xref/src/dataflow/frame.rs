@@ -8,8 +8,9 @@
 //! [`events`] reads the program once and leaves the list of what each operation does to the
 //! frame. The rest of the pass works on that list and on the operations, and asks nothing more
 //! of the values. [`space`] says what the function gave back of its stack, [`classes`] which
-//! registers may hold an address of the frame that did not leave, and [`exposure`] which
-//! positions the addresses that left may reach.
+//! registers may hold an address of the frame that did not leave, [`cleanup`] which variables the
+//! function clears before it returns, and [`exposure`] which positions the addresses that left may
+//! reach.
 //!
 //! # What every answer supposes
 //!
@@ -25,12 +26,14 @@
 #[cfg(test)]
 mod alone;
 pub(super) mod classes;
+pub(crate) mod cleanup;
 pub(super) mod events;
 pub(super) mod exposure;
 pub(super) mod solve;
 pub(super) mod space;
 
 use classes::Code;
+use cleanup::{Cleanup, Managing};
 use exposure::Pass;
 use solve::Frame;
 use space::Space;
@@ -133,6 +136,8 @@ pub(super) struct Decoded<'a> {
     pub program: &'a super::Program,
     /// The note of each operation of the program, which [`events::Noting`] takes in the same decoding.
     pub notes: &'a [Note],
+    /// The calls of the flow that clear or change managed values.
+    pub managing: Managing<'a>,
     /// Address of the image.
     pub base: u64,
 }
@@ -143,8 +148,9 @@ impl Solution {
     ///
     /// The caller has decoded the flow with the effects that this solution applied, and has
     /// already paid for all that it passes (the decoding, the notes, one unit for each and its
-    /// bytes, `asked` and `found`). This charges the session for the pass alone, as dataflow work,
-    /// and reserves what the pass holds until it returns. It decodes nothing.
+    /// bytes, the calls of `managing`, `asked` and `found`). This charges the session for the pass
+    /// alone, as dataflow work, and reserves what the pass holds until it returns. It decodes
+    /// nothing.
     ///
     /// `spent` is the work of the pass over this flow so far, zero at the first question. All the
     /// questions about a flow share the ceiling of [`local_ceiling`]. When a quota stops the pass
@@ -203,6 +209,7 @@ impl Solution {
             flow,
             program,
             notes,
+            managing,
             base,
         } = decoded;
         meter.charge((program.blocks.len() + asked.len()) as u64)?;
@@ -217,7 +224,8 @@ impl Solution {
             };
         }
         let solved = events::Solved::of(self);
-        let events = events::read(program, solved, notes, &flow.exception_frames, meter)?;
+        let (frames, calls) = (&flow.exception_frames, managing.calls);
+        let events = events::read(program, solved, notes, frames, calls, meter)?;
         if events.segments_change() {
             for found in found.iter_mut().filter(|one| **one == LocalRead::Unplaced) {
                 *found = LocalRead::Segments;
@@ -232,7 +240,9 @@ impl Solution {
         };
         let space = Space::of(code, meter)?;
         let classes = classes::classes(code, &space, meter)?;
-        let pass = Pass::new(code, &space, &classes, meter)?;
+        let held = events.heap_bytes() + space.heap_bytes() + classes.heap_bytes();
+        let cleanup = Cleanup::of(code, frames, managing.types, held, meter)?;
+        let pass = Pass::new(code, &space, &classes, &cleanup, meter)?;
         let frame = Frame::new(code, &space, &pass, base, meter)?;
         let (locals, stopped, counts) = solve::locals(&frame, asked, meter)?;
         stats.batches += counts.batches;

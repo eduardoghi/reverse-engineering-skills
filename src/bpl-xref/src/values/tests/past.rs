@@ -1,6 +1,7 @@
 //! The lists that go on through the places of the frame that the dataflow lost.
 
 use super::super::definition::{TraceBuffers, trace_function};
+use super::local::{HOLDER, TYPE_CELL, clear, clearing, typed};
 use super::*;
 use crate::dataflow::frame::{LocalStats, PRETENDED_LOCAL_CEILING};
 use crate::dataflow::{DefSite, Hypothesis, Origin, Unfollowed};
@@ -42,6 +43,14 @@ type Past = Option<(HypothesisSet, ProgramSet)>;
 type List = Result<Vec<(DefSite, Origin)>, Refusal>;
 const ALL: Past = Some((HypothesisSet::ALL, ProgramSet::ALL));
 
+/// All but what the function clears.
+fn without_areas() -> Past {
+    let others = Supposition::ALL.into_iter();
+    let others = others.filter(|&one| one != Supposition::CleanupBounds);
+    let others = others.fold(ProgramSet::EMPTY, |all, one| all.union(ProgramSet::of(one)));
+    Some((HypothesisSet::ALL, others))
+}
+
 /// The lists of each of `queries`, asked one after the other of one session.
 fn lists(
     indexed: &Indexed<'_>,
@@ -60,13 +69,35 @@ fn costly_lists(
     past: Past,
     queries: &[DefinitionQuery],
 ) -> (Vec<List>, LocalStats, [u64; 2]) {
+    let queries: Vec<_> = queries.iter().map(|&query| (past, query)).collect();
     let mut parent = Budget::default();
+    let (out, stats) = lists_paid(indexed, limits, &queries, &mut parent);
+    let used = parent.used();
+    (out, stats, [used.work, used.memory_bytes])
+}
+
+/// The same with what each one accepts.
+fn lists_of(
+    indexed: &Indexed<'_>,
+    limits: CfgLimits,
+    queries: &[(Past, DefinitionQuery)],
+) -> (Vec<List>, LocalStats) {
+    lists_paid(indexed, limits, queries, &mut Budget::default())
+}
+
+/// The same, paid by `parent`.
+fn lists_paid(
+    indexed: &Indexed<'_>,
+    limits: CfgLimits,
+    queries: &[(Past, DefinitionQuery)],
+    parent: &mut Budget,
+) -> (Vec<List>, LocalStats) {
     let mut cache = FlowCache::new();
-    let mut cfg = CfgBudget::new(&mut parent, limits);
+    let mut cfg = CfgBudget::new(parent, limits);
     let mut session = ValueSession::new();
     let mut buffers = TraceBuffers::new();
     let mut out = Vec::new();
-    for query in queries {
+    for (past, query) in queries {
         let list = trace_function(
             &mut session,
             &tables(indexed),
@@ -74,15 +105,14 @@ fn costly_lists(
             &mut cfg,
             std::slice::from_ref(query),
             &mut |_, _| Ok(false),
-            past,
+            *past,
             &mut buffers,
         )
         .unwrap();
         out.push(list.map(|()| buffers.trace.origins().to_vec()));
         assert_eq!(cfg.temp_bytes(), 0);
     }
-    let used = cfg.parent_mut().used();
-    (out, session.locals, [used.work, used.memory_bytes])
+    (out, session.locals)
 }
 
 fn count(list: &List, which: impl Fn(&Origin) -> bool) -> usize {
@@ -137,6 +167,75 @@ fn a_list_goes_on_through_the_lost_places() {
     for (query, list) in queries.into_iter().zip(together) {
         assert_eq!(ask(ALL, &[query]).0[0], list);
     }
+}
+
+/// What a function clears changes what the pass finds, and who asks with it or without it gets
+/// what it would get alone, whoever asked before.
+#[test]
+fn a_list_does_not_depend_on_what_an_earlier_one_accepted() {
+    let (data, load) = clearing(&[], 12, &clear(8, 0));
+    let mut parent = Budget::default();
+    let indexed = indexed(&data, &mut parent);
+    let query = DefinitionQuery {
+        function: va(HOLDER),
+        point: Point::Before(va(load + 3)),
+        reg: ECX,
+    };
+    let without = without_areas();
+    let ask = |asked: &[Past]| {
+        let queries: Vec<_> = asked.iter().map(|&past| (past, query)).collect();
+        lists_of(&indexed, large(), &queries)
+    };
+    let alone = [ALL, without].map(|past| ask(&[past]).0.remove(0));
+    assert_eq!(count(&alone[0], is_lost), 0, "{alone:?}");
+    assert_eq!(count(&alone[1], is_lost), 1, "{alone:?}");
+    let [with, bare] = alone;
+    let (found, stats) = ask(&[without, ALL, without, ALL]);
+    assert_eq!(
+        found,
+        [bare.clone(), with.clone(), bare.clone(), with.clone()]
+    );
+    assert_eq!(stats.runs, 2);
+    let (found, stats) = ask(&[ALL, without, ALL]);
+    assert_eq!(found, [with.clone(), bare, with]);
+    assert_eq!(stats.runs, 1);
+}
+
+/// What the record of the type says of an area that the function initializes takes the answer away.
+#[test]
+fn a_list_reads_the_types_of_what_the_function_clears() {
+    let (data, load) = clearing(&typed(12, 3, TYPE_CELL), 12, &clear(8, 0));
+    let mut parent = Budget::default();
+    let indexed = indexed(&data, &mut parent);
+    let query = DefinitionQuery {
+        function: va(HOLDER),
+        point: Point::Before(va(load + 3)),
+        reg: ECX,
+    };
+    let (found, _) = lists(&indexed, large(), ALL, &[query]);
+    assert_eq!(count(&found[0], is_lost), 1, "{found:?}");
+}
+
+/// The calls that clear are listed once for a function, however many times the pass runs, and the
+/// list is paid.
+#[test]
+fn the_calls_that_clear_are_listed_and_paid_once() {
+    let data = chain();
+    let mut parent = Budget::default();
+    let indexed = indexed(&data, &mut parent);
+    let used = |past, links| {
+        let mut parent = Budget::default();
+        let (_, stats) = lists_paid(&indexed, large(), &[(past, after(links))], &mut parent);
+        (stats.runs, parent.used().work)
+    };
+    let [once, twice] = [1, LINKS].map(|links| {
+        let [with, without] = [ALL, without_areas()].map(|past| used(past, links));
+        assert_eq!(with.0, without.0);
+        (with.0, with.1 - without.1)
+    });
+    assert_eq!((once.0, twice.0), (1, 2));
+    assert!(once.1 > 0);
+    assert_eq!(once.1, twice.1);
 }
 
 /// Where the dataflow only says what instruction gave the value, the place has what that left, and
@@ -224,7 +323,7 @@ fn the_costs_of_the_places_of_a_frame() {
         let whole = costs(&data, past, &queries);
         found.push([whole[0] - first[0], whole[1] - first[1]]);
     }
-    assert_eq!(found, [[4626, 8283], [4989, 17211]]);
+    assert_eq!(found, [[4626, 8331], [5005, 17259]]);
 }
 
 /// A smaller limit gives the same list, one that says where the quota ended it, or none.

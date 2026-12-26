@@ -5,7 +5,8 @@
 //! there. What the loaded value was before it went through the stack is one of the leaves. Two
 //! registers that hold loads of one position with the same only definition are equal.
 
-use super::super::locals::locals_of;
+use super::super::exposure::Solution;
+use super::super::locals::locals_in;
 use super::exposure::{Lapse, OFFSETS, Run, Writer};
 use super::*;
 use crate::Va;
@@ -27,7 +28,7 @@ pub(super) struct Seen {
     pub leaves: u64,
     pub pairs: u64,
     /// Loads that rest on each name.
-    pub names: [u64; 3],
+    pub names: [u64; 4],
 }
 
 /// What the passes say of a program.
@@ -42,8 +43,8 @@ pub(super) struct Known {
 }
 
 impl Known {
-    pub(super) fn of(sample: &Sample) -> Self {
-        let program = &sample.program;
+    pub(super) fn of(solution: &Solution<'_>) -> Self {
+        let program = &solution.sample.program;
         let (mut located, mut asked) = (Vec::new(), Vec::new());
         for (block, one) in (0..).zip(&program.blocks) {
             for op in 0..one.ops {
@@ -76,9 +77,10 @@ impl Known {
             Some((found.definitions.single()?, found.values))
         };
         let regs = found.chunks(GPRS);
+        let every: Vec<u32> = (0..program.ops.len() as u32).collect();
         let sites = program.sites.iter().enumerate();
         Known {
-            locals: locals_of(sample, &mut Unmetered)
+            locals: locals_in(solution, &every, &mut Unmetered)
                 .into_iter()
                 .map(|local| local.map(Result::unwrap))
                 .collect(),
@@ -175,6 +177,7 @@ impl Track {
                 | Some(Writer::Record { placed: false }) => {
                     (Supposition::StackBelowLocals, Lapse::Below)
                 }
+                Some(Writer::Beyond) => (Supposition::CleanupBounds, Lapse::Cleared),
                 _ => (Supposition::UpwardBlocks, Lapse::Block),
             };
             if rest.program.contains(needed.0) {
@@ -191,6 +194,7 @@ impl Track {
             Supposition::PrivateLocals,
             Supposition::UpwardBlocks,
             Supposition::StackBelowLocals,
+            Supposition::CleanupBounds,
         ]) {
             *count += u64::from(rest.program.contains(name));
         }

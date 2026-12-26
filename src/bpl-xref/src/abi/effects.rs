@@ -80,6 +80,7 @@ use super::body::{BodyFacts, BodyRefusal, ReturnStack, SAVED, StackWrites, read_
 use super::constructor::ConstructorFrame;
 use super::handlers::gives_frame_pointer;
 use super::linked_frame::{Walk, cut_by_quota, may_link, returns_linked};
+use super::managed::managed;
 use super::rtl_table::{self, RtlRow, VersionEvidence, saved_bits};
 use super::signature::constructed_class;
 use super::{SelfKind, SigCompleteness, StackKnowledge, Stop, settle_self, signature};
@@ -89,6 +90,7 @@ use crate::cfg::{
     search_work,
 };
 use crate::code_index::CodeIndex;
+use crate::dataflow::frame::cleanup::Managed;
 use crate::dataflow::{
     self, CallEffects, CallFlow, CallSummary, ConservativeEffects, DataflowOptions, DataflowResult,
     DegradeCause, EAX, EBP, EBX, EDI, ESI, ESP, Hypothesis, HypothesisSet, Preservation, Solution,
@@ -342,6 +344,8 @@ pub struct CallEffect {
     /// Role of EAX on entry, with the reading the body settles for a member whose first
     /// parameter is a metaclass. `None` without a name.
     pub self_kind: Option<Sourced<SelfKind>>,
+    /// What the callee does to managed values, by its name alone.
+    pub(crate) managed: Option<Managed>,
     /// The cumulative quota that stopped the preparation before this target, when it did. A
     /// quota that refused the body of this target alone is in `body`
     /// (`BodyRefusal::Exhausted`).
@@ -362,6 +366,7 @@ impl CallEffect {
             table: TableInfo::NoRow,
             conflicts: Conflicts(0),
             self_kind: None,
+            managed: None,
             refused: None,
             links_frame: false,
         }
@@ -674,6 +679,31 @@ impl EffectCache {
         } else {
             Err(CfgError::ImageMismatch)
         }
+    }
+
+    /// How many calls [`EffectCache::managed_calls`] gives, with the work of both charged. Each
+    /// call of `flow` takes a search among the effects.
+    pub(crate) fn count_managed(
+        &self,
+        flow: &Flow,
+        cfg: &mut CfgBudget<'_>,
+    ) -> Result<usize, CfgStop> {
+        let work = flow.calls.len() as u64 * 2 * (1 + self.search_work(0));
+        cfg.charge_work(work, WorkKind::Query)?;
+        Ok(self.managed_calls(flow).count())
+    }
+
+    /// What each call of `flow` does to managed values, by the address of the call, for those that
+    /// do something.
+    pub(crate) fn managed_calls<'f>(
+        &'f self,
+        flow: &'f Flow,
+    ) -> impl Iterator<Item = (u32, Managed)> + 'f {
+        let calls = flow.calls.iter();
+        calls.filter_map(|call| {
+            let effect = self.entries.get(&key(target_of(call))?)?;
+            Some((call.site_rva, effect.managed?))
+        })
     }
 
     fn lookup(&self, call: &CallRef) -> CallEffect {
@@ -1052,6 +1082,7 @@ impl EffectCache {
             if let Some(row) = rtl_table::row(name) {
                 effect.table = TableInfo::Unverified(row);
             }
+            effect.managed = managed(name);
             let class =
                 |class: &[u8], budget: &mut Budget| imports.imports_name(module, class, budget);
             match self.name_info(name, class, budget) {
@@ -1079,6 +1110,7 @@ impl EffectCache {
         });
         let mut info = NameInfo::None;
         let mut row = None;
+        let mut named: Option<Option<Managed>> = None;
         for export in functions[first..]
             .iter()
             .take_while(|export| export.va == va)
@@ -1100,8 +1132,13 @@ impl EffectCache {
                 Err(exhaustion) => return Ok(Err(exhaustion)),
             };
             info = join_names(info, next);
+            // A name that is not of such a routine says nothing against another one.
+            if let Some(does) = managed(export.name) {
+                named = Some(named.map_or(Some(does), |other| other.filter(|&one| one == does)));
+            }
         }
         effect.name = info;
+        effect.managed = named.flatten();
         if let Some(row) = row {
             let version = match self.version {
                 Some(version) => version,

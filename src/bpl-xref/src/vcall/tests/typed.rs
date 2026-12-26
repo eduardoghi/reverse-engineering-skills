@@ -25,6 +25,8 @@ pub(super) struct Kind {
     /// `TShape` describes the method in its RTTI, and the package exports
     /// nothing of the class.
     pub(super) described: bool,
+    /// The package has the routines of the RTL that [`Cells::clear`] and [`Cells::finally`] are.
+    pub(super) cleans: bool,
     /// Methods that `TSquare` has besides the two, or fewer.
     pub(super) more: i32,
 }
@@ -48,6 +50,11 @@ pub(super) struct Cells {
     pub(super) other: u32,
     pub(super) create: u32,
     pub(super) cast: u32,
+    /// `@LStrClr` and `@HandleFinally`, zero without [`Kind::cleans`].
+    pub(super) clear: u32,
+    pub(super) finally: u32,
+    /// The method itself.
+    pub(super) start: u32,
 }
 
 fn layout(
@@ -59,6 +66,7 @@ fn layout(
     let first = package.method();
     let draws = [(); 3].map(|()| package.method());
     let [create, cast] = [(); 2].map(|()| package.method());
+    let [clear, finally] = [(); 2].map(|()| if kind.cleans { package.method() } else { 0 });
     let (start, site) = put(&mut package, &code(cells));
     let described = Method {
         name: "Paint",
@@ -106,6 +114,10 @@ fn layout(
     }
     package.export("@App@TOther@$bctr$qqrv", create);
     package.export("@System@@AsClass$qqrv", cast);
+    if kind.cleans {
+        package.export("@System@@LStrClr$qqrpv", clear);
+        package.export("@System@@HandleFinally$qqrv", finally);
+    }
     let made = Shapes {
         package,
         shape,
@@ -120,6 +132,9 @@ fn layout(
         other: other.cell,
         create,
         cast,
+        clear,
+        finally,
+        start,
     };
     (made, cells)
 }

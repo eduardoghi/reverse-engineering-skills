@@ -2616,11 +2616,11 @@ interface of the files, so such a call has candidates and no target.
 - An object that the function keeps in its frame has the class of what was stored there, even after
   an address of the frame left the function, as when another local was passed by `var`. A place that
   such an address can reach has no class from it. The answer then assumes `private-locals`, and
-  `upward-blocks` or `stack-below-locals` when it needs them (Stack positions). A step says which
-  load reads what each instruction stored, and whether some of it was in another place of the frame
-  before. A store of zero has no step, nor has one in the frame of a caller. A register that a
-  caller fills from its frame has its class in the same way, and so has an object whose field gives
-  the one of the call.
+  `upward-blocks`, `stack-below-locals` or `cleanup-bounds` when it needs them (Stack positions).
+  A step says which load reads what each instruction stored, and whether some of it was in another
+  place of the frame before. A store of zero has no step, nor has one in the frame of a caller. A
+  register that a caller fills from its frame has its class in the same way, and so has an object
+  whose field gives the one of the call.
 - An object keeps the class that it was created with. Code that writes the address of another VMT
   over it is not followed.
 - The slots of a class and of the ones below it are read as the files have them, whatever the
@@ -3152,7 +3152,9 @@ followed says why. A load from a place of the frame that the dataflow lost ends 
 unless the reader accepts what the pass over the frame rests on (`TraceReader::past`). Then the list
 goes on through the registers that were stored there (`Origin::Stored`). A session runs that pass at
 most twice for one function, under one ceiling, and keeps what it found. The first time answers the
-loads that the list came to and the second one all the others of the function.
+loads that the list came to and the second one all the others of the function. It starts again once,
+under the same ceiling, when a reader accepts `cleanup-bounds` after one that did not and the
+function has calls that clear.
 A function without a proof has its refusal and no list. The buffers are kept from
 one function to the next. Each block is read once more at most, and the work, linear in the blocks
 read and in the list, is charged to the session and not to the ceiling of the pass.
@@ -3190,7 +3192,7 @@ had at the entry of the function, an argument, the entry of a handler, a store o
 with where they come from, or an operation that may have changed some of them. It also has where the
 value was before it went through the stack, followed from load to load.
 
-An answer lists the hypotheses of the dataflow that it rests on and three suppositions of
+An answer lists the hypotheses of the dataflow that it rests on and four suppositions of
 `program::Supposition`, which the documentation there states in full.
 
 - `private-locals`, that a callee reaches the frame only through an address that the function gave
@@ -3199,6 +3201,11 @@ An answer lists the hypotheses of the dataflow that it rests on and three suppos
   saved EBP. Then an address that left does not reach the positions below it.
 - `stack-below-locals`, that while ESP is unknown the stack is below every position that the
   function still reads.
+- `cleanup-bounds`, that each call in a `finally` of the function that goes on to its epilogue, to a
+  routine of the RTL that clears strings, interfaces and the like, takes whole variables. Then a
+  block given away does not get to a variable that is cleared above it, nor past the end of what is
+  cleared around its address. The routines are known by their names and the sizes by the records of
+  the types, so this is only for packages and other files with names.
 
 One condition holds for every answer and no answer lists it. What the function receives in a
 register or an argument, EBP too, what it reads from the memory out of the frame, and what a

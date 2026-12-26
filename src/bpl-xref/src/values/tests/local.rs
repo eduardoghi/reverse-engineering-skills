@@ -1,16 +1,21 @@
 //! The definitions of stack positions through a session. The answers and their evidence, who is
 //! refused and why, and the quotas, one by one from nothing to more than enough.
 
-use super::super::local::{LocalAnswer, LocalQuery, LocalRefusal, answer_locals, form};
+use super::super::local::{
+    LocalAnswer, LocalQuery, LocalRefusal, answer_locals, form, managed_calls,
+};
+use super::exception_images::{self, Code, Mode, Rtl};
 use super::*;
+use crate::abi::{EffectCache, managed_type};
 use crate::analysis::Analysis;
 use crate::dataflow::Hypothesis;
+use crate::dataflow::frame::cleanup::{Extent, Managed, ManagedType, TypeAt};
 use crate::dataflow::frame::{LocalRead, LocalSite, LocalStats, StoredFrom};
 use crate::dataflow::points::Located;
 use crate::program::Supposition;
 use crate::x86::FlowControl;
 
-const HOLDER: u32 = 0x1500;
+pub(super) const HOLDER: u32 = 0x1500;
 const SEGMENTS: u32 = 0x1600;
 /// The loads of [`HOLDER`], `mov eax, [ebp-8]`, the same after a call and `mov ecx, [eax]`.
 const LOADS: [u32; 3] = [0x1509, 0x1511, 0x1514];
@@ -340,5 +345,382 @@ fn a_load_that_nothing_reaches_says_on_what_that_rests() {
     ] {
         let answer = form(start, Some(LocalRead::Unreached), program);
         assert_eq!(answer.refusal(), Some(LocalRefusal::Evidence(evidence)));
+    }
+}
+
+/// The routines that clear, each a `ret`, and the records of the types, each with its cell before.
+const CLEARS: [(&str, u32); 4] = [
+    ("@System@@LStrClr$qqrpv", 0x1b00),
+    ("@System@@LStrArrayClr$qqrpvi", 0x1b10),
+    ("@System@@FinalizeRecord$qqrpvt1", 0x1b20),
+    ("@System@@InitializeRecord$qqrpvt1", 0x1b30),
+];
+pub(super) const TYPE_CELL: u32 = 0x1b40;
+const OTHER_CELL: u32 = 0x1b60;
+
+/// A function that sets `[ebp-4]`, gives the address of `[ebp-given]` to a callee and reads
+/// `[ebp-4]`, with a `finally` that has `last`. A part of `first` or of `last` is code, or the
+/// place of a routine to call. Gives the image and the address of the load.
+pub(super) fn clearing(first: &[Part], given: i8, last: &[Part]) -> (Vec<u8>, u32) {
+    let mut code = Code::new(Mode::Name);
+    let put = |code: &mut Code, mut pc: u32, parts: &[Part]| {
+        for part in parts {
+            pc = match part {
+                Part::Code(bytes) => code.at(pc, bytes),
+                Part::Call(target) => code.call(pc, *target),
+            };
+        }
+        pc
+    };
+    // push ebp; mov ebp, esp; add esp, -32; mov [ebp-4], eax
+    let pc = code.at(
+        HOLDER,
+        &[0x55, 0x89, 0xe5, 0x83, 0xc4, 0xe0, 0x89, 0x45, 0xfc],
+    );
+    let pc = put(&mut code, pc, first);
+    let open = pc;
+    let pc = code.open(open);
+    let pc = code.at(pc, &[0x8d, 0x45, -given as u8]);
+    let load = code.call(pc, LEAF);
+    // mov ecx, [ebp-4]
+    let pc = code.at(load, &[0x8b, 0x4d, 0xfc]);
+    let push = code.close(pc);
+    let body = push + 5;
+    let pc = put(&mut code, body, last);
+    let handler = code.at(pc, &[0xc3]);
+    code.stub(handler, Rtl::HandleFinally);
+    let end = code.short(handler + 5, 0xeb, body);
+    code.set_handler(open, handler);
+    code.push(push, end);
+    // mov esp, ebp; pop ebp; ret
+    code.at(end, &[0x89, 0xec, 0x5d, 0xc3]);
+    code.at(LEAF, &[0xc3]);
+    // The cell with the address of the record, and a record of twelve bytes with its name.
+    code.dword(TYPE_CELL, BASE as u32 + TYPE_CELL + 4);
+    code.at(TYPE_CELL + 4, b"\x0e\x02TR\x0c\0\0\0");
+    // A class, which no variable has.
+    code.dword(OTHER_CELL, BASE as u32 + OTHER_CELL + 4);
+    code.at(OTHER_CELL + 4, b"\x07\x02TC\x0c\0\0\0");
+    let mut pe = Pe::new();
+    // The handler gives EBP back because the import says which routine it is.
+    let finally = exception_images::NAMES[Rtl::HandleFinally as usize];
+    pe.import = Some((finally.into(), exception_images::IAT_RVA));
+    pe.text[..code.bytes.len()].copy_from_slice(&code.bytes);
+    pe.export("@Unit@Holder$qqrv", HOLDER);
+    pe.export("@Unit@Leaf$qqrv", LEAF);
+    for (name, rva) in CLEARS {
+        pe.code(rva, &[0xc3]);
+        pe.export(name, rva);
+    }
+    (pe.build(), load)
+}
+
+pub(super) enum Part {
+    Code(Vec<u8>),
+    Call(u32),
+}
+
+/// `lea eax, [ebp-place]` and the call.
+pub(super) fn clear(place: i8, routine: usize) -> Vec<Part> {
+    let lea = Part::Code(vec![0x8d, 0x45, -place as u8]);
+    vec![lea, Part::Call(CLEARS[routine].1)]
+}
+
+/// The same with `mov edx, number` before the call, or `mov edx, [cell]` for the cell of a type.
+pub(super) fn typed(place: i8, routine: usize, cell: u32) -> Vec<Part> {
+    let mut parts = clear(place, routine);
+    let mut load = vec![0x8b, 0x15];
+    load.extend_from_slice(&(BASE as u32 + cell).to_le_bytes());
+    parts.insert(1, Part::Code(load));
+    parts
+}
+
+/// F1 to F4 from the bytes of an image, with the names and the records of the types. In F1 and F2
+/// the field that the function clears by itself is of a record that a callee changes whole, so the
+/// supposition is false and the definition lists it.
+#[test]
+fn a_function_that_clears_a_field_by_itself_lists_the_supposition() {
+    let group = |count: u8| {
+        let mut parts = clear(8, 1);
+        parts.insert(1, Part::Code(vec![0xba, count, 0, 0, 0]));
+        parts
+    };
+    let nothing = Vec::new;
+    let cases = [
+        ("nothing", nothing(), 12, nothing(), false),
+        ("F1", nothing(), 12, clear(8, 0), true),
+        ("F2", nothing(), 8, clear(8, 0), true),
+        ("F3", nothing(), 12, typed(12, 2, TYPE_CELL), false),
+        ("F4", nothing(), 8, group(2), false),
+        ("one in the group", nothing(), 8, group(1), true),
+        // The initialization of the record says that the field is inside it.
+        ("guard", typed(12, 3, TYPE_CELL), 12, clear(8, 0), false),
+        // The record is finalized with a type that is not read, and one of its fields by itself.
+        (
+            "a field of it too",
+            typed(12, 3, TYPE_CELL),
+            12,
+            typed(12, 2, OTHER_CELL)
+                .into_iter()
+                .chain(clear(8, 0))
+                .collect(),
+            false,
+        ),
+        (
+            "another type",
+            typed(12, 3, OTHER_CELL),
+            12,
+            clear(8, 0),
+            true,
+        ),
+        (
+            "a type not read",
+            nothing(),
+            12,
+            typed(8, 2, OTHER_CELL),
+            true,
+        ),
+        (
+            "another routine",
+            nothing(),
+            12,
+            {
+                let mut parts = clear(8, 0);
+                parts[1] = Part::Call(LEAF);
+                parts
+            },
+            false,
+        ),
+    ];
+    for (what, first, given, last, kept) in cases {
+        let (data, load) = clearing(&first, given, &last);
+        let mut parent = Budget::default();
+        let indexed = indexed(&data, &mut parent);
+        let (answers, ..) = ask_locals(&indexed, u64::MAX, large(), &[at(HOLDER, load)]);
+        let DefEvidence::Proven {
+            values, program, ..
+        } = answers[0].evidence()
+        else {
+            panic!("{what}, {:?}", answers[0]);
+        };
+        let sites = answers[0].assert_under(values, program).unwrap();
+        let stored = LocalSite::Stored(va(HOLDER + 6), StoredFrom::Register(EAX));
+        assert_eq!(sites.single() == Some(stored), kept, "{what}, {sites:?}");
+        assert_eq!(program.contains(Supposition::CleanupBounds), kept, "{what}");
+        if kept {
+            let others: ProgramSet = Supposition::ALL
+                .into_iter()
+                .filter(|&one| one != Supposition::CleanupBounds)
+                .map(ProgramSet::of)
+                .fold(ProgramSet::EMPTY, |all, one| all.union(one));
+            assert!(answers[0].assert_under(values, others).is_none(), "{what}");
+        }
+    }
+}
+
+/// The calls that clear are read and paid before the pass, and a quota that ends there or later
+/// refuses the answer whole.
+#[test]
+fn a_quota_never_changes_what_an_area_tells() {
+    let (data, load) = clearing(&typed(20, 3, TYPE_CELL), 12, &clear(8, 0));
+    let mut parent = Budget::default();
+    let indexed = indexed(&data, &mut parent);
+    let session = |session_work| CfgLimits {
+        session_work,
+        ..large()
+    };
+    type Limited<'a> = &'a dyn Fn(u64) -> (u64, CfgLimits);
+    let quotas: [Limited<'_>; 2] = [&|work| (work, large()), &|work| (u64::MAX, session(work))];
+    for limits in quotas {
+        let run = |limit| {
+            let (parent, limits) = limits(limit);
+            let (answers, stats, stop) = ask_locals(&indexed, parent, limits, &[at(HOLDER, load)]);
+            (answers[0], stats, stop)
+        };
+        let (full, ..) = run(1 << 40);
+        let DefEvidence::Proven { program, .. } = full.evidence() else {
+            panic!("{full:?}");
+        };
+        assert!(program.contains(Supposition::CleanupBounds));
+        // The least limit that is enough.
+        let (mut short, mut enough) = (0, 1 << 40);
+        while enough - short > 1 {
+            let middle = (short + enough) / 2;
+            match run(middle).0 == full {
+                true => enough = middle,
+                false => short = middle,
+            }
+        }
+        let mut before = 0;
+        for limit in (0..enough).step_by(1 + enough as usize / 400) {
+            let (found, stats, stop) = run(limit);
+            let refused = matches!(found.evidence(), DefEvidence::Incomplete(_));
+            let leaves = matches!(found.leaves_evidence(), DefEvidence::Incomplete(_));
+            assert!(refused || leaves, "{limit} of {enough}, {found:?}");
+            assert!(stop.is_some(), "{limit} of {enough}");
+            before += u32::from(stats.refused == 1);
+        }
+        assert!(before > 0);
+        assert!((enough..enough + 50).all(|limit| run(limit).0 == full));
+    }
+}
+
+/// The list of the calls that clear takes a search for each call of the flow, and has its bytes.
+#[test]
+fn the_list_of_the_calls_that_clear_is_paid_before() {
+    let (data, load) = clearing(&typed(20, 3, TYPE_CELL), 12, &clear(8, 0));
+    let mut parent = Budget::default();
+    let indexed = indexed(&data, &mut parent);
+    let tables = tables(&indexed);
+    let mut parent = Budget::default();
+    let mut cache = FlowCache::new();
+    let mut cfg = CfgBudget::new(&mut parent, large());
+    let mut session = ValueSession::new();
+    let queries = [at(HOLDER, load)];
+    let buffers = &mut Default::default();
+    let mut out = Vec::new();
+    let stop = answer_locals(
+        &mut session,
+        &tables,
+        &mut cache,
+        &mut cfg,
+        &queries,
+        buffers,
+        &mut out,
+    );
+    assert_eq!(stop.unwrap(), None);
+    let flow = cache
+        .get(
+            tables.image,
+            tables.index,
+            tables.imports,
+            va(HOLDER),
+            FlowOptions::LOCATE,
+            &mut cfg,
+        )
+        .unwrap();
+    assert!(flow.calls.len() > 2);
+    let paid = 2 * flow.calls.len() as u64;
+    let before = cfg.session_work();
+    let calls = managed_calls(&session.effects, flow, &mut cfg).unwrap();
+    assert_eq!(calls.len(), 2);
+    assert!(cfg.session_work() - before >= paid);
+    assert_eq!(cfg.temp_bytes(), size_of_val(&*calls) as u64);
+}
+
+/// Which calls clear, by the names of a routine of the image and of an import, reached by a thunk
+/// or straight.
+#[test]
+fn the_calls_that_clear_are_known_by_their_names() {
+    const SLOT: u32 = 0x4f00;
+    let mut code = Code::new(Mode::Signature);
+    let mut calls = Vec::new();
+    let mut pc = HOLDER;
+    for (target, does) in [
+        (0x1b00, Some(Managed::Clear(Extent::Bytes(4)))),
+        // A name that is not of such a routine, and two that do not say the same.
+        (0x1b10, Some(Managed::Clear(Extent::Bytes(4)))),
+        (0x1b20, None),
+        (0x1b30, Some(Managed::Clear(Extent::Bytes(16)))),
+        (LEAF, None),
+    ] {
+        calls.extend(does.map(|does| (pc, does)));
+        pc = code.call(pc, target);
+    }
+    // call dword ptr [SLOT]
+    let slot = (BASE as u32 + SLOT).to_le_bytes();
+    calls.push((pc, Managed::Clear(Extent::Bytes(16))));
+    pc = code.at(pc, &[0xff, 0x15]);
+    pc = code.at(pc, &slot);
+    code.at(pc, &[0xc3]);
+    code.at(0x1b30, &[0xff, 0x25]);
+    code.at(0x1b32, &slot);
+    let mut pe = Pe::new();
+    pe.text[..code.bytes.len()].copy_from_slice(&code.bytes);
+    pe.import = Some(("@Variants@@VarClr$qqrr8TVarData".into(), SLOT));
+    pe.export("@Unit@Holder$qqrv", HOLDER);
+    for (name, rva) in [
+        ("@System@@LStrClr$qqrpv", 0x1b00),
+        ("@System@@LStrClr$qqrpv2", 0x1b10),
+        ("@System@@Other$qqrpv", 0x1b10),
+        ("@System@@UStrClr$qqrpv", 0x1b20),
+        ("@System@@VarClear$qqrpv", 0x1b20),
+        ("@Unit@Leaf$qqrv", LEAF),
+    ] {
+        pe.export(name, rva);
+        pe.code(rva, &[0xc3]);
+    }
+    let data = pe.build();
+    let mut parent = Budget::default();
+    let indexed = indexed(&data, &mut parent);
+    let mut cfg = CfgBudget::new(&mut parent, large());
+    let flow = lease(&indexed, &mut cfg, HOLDER);
+    let mut effects = EffectCache::new();
+    let mut cache = FlowCache::new();
+    effects
+        .prepare(
+            &indexed.view,
+            &indexed.index,
+            &indexed.exports,
+            &indexed.imports,
+            &mut cache,
+            &mut cfg,
+            &flow.calls,
+        )
+        .unwrap();
+    assert_eq!(effects.managed_calls(&flow).collect::<Vec<_>>(), calls);
+}
+
+/// The size of a type and whether it is of a record, from its own record or from a cell.
+#[test]
+fn a_type_is_read_only_from_the_code_of_the_image() {
+    const RECORD: u32 = 0x1800;
+    const CELL: u32 = 0x1900;
+    const SLOT: u32 = 0x1910;
+    const DATA: u32 = 0x4f00;
+    let address = |rva: u32| BASE as u32 + rva;
+    let read = |bytes: &[u8], at: TypeAt| {
+        let mut pe = Pe::new();
+        pe.code(RECORD, bytes);
+        pe.code(CELL, &address(RECORD).to_le_bytes());
+        pe.import = Some(("Beep".into(), SLOT));
+        let of_data = (DATA - locate_images::DATA_RVA) as usize;
+        pe.data[of_data..of_data + 4].copy_from_slice(&address(RECORD).to_le_bytes());
+        pe.data[of_data + 4..of_data + 4 + bytes.len()].copy_from_slice(bytes);
+        let mut data = pe.build();
+        // A cell of an import that already has the address of something.
+        let cell = locate_images::HEADERS + (SLOT - locate_images::TEXT_RVA) as usize;
+        data[cell..cell + 4].copy_from_slice(&address(RECORD).to_le_bytes());
+        let mut parent = Budget::default();
+        let indexed = indexed(&data, &mut parent);
+        managed_type(&indexed.view, &indexed.imports, at)
+    };
+    let of = |size, record| Some(ManagedType { size, record });
+    let record = TypeAt::Record(address(RECORD));
+    for (what, bytes, found) in [
+        ("a record", &b"\x0e\x03TRe\x0c\0\0\0"[..], of(12, true)),
+        ("an array", b"\x0d\x01A\x20\x01\0\0", of(0x120, true)),
+        ("one with routines", b"\x16\x01A\x08\0\0\0", of(8, true)),
+        ("a string", b"\x0a\x01S\0\0\0\0", of(4, false)),
+        ("a dynamic array", b"\x11\x01D\0\0\0\0", of(4, false)),
+        ("a variant", b"\x0c\x01V\0\0\0\0", of(16, false)),
+        ("a class", b"\x07\x01C\x0c\0\0\0", None),
+        ("no name", b"\x0e\0\x0c\0\0\0", None),
+        ("no size", b"\x0e\x01T\0\0\0\0", None),
+        ("a negative size", b"\x0e\x01T\0\0\0\x80", None),
+    ] {
+        assert_eq!(read(bytes, record), found, "{what}");
+        let cell = TypeAt::Cell(address(CELL));
+        assert_eq!(read(bytes, cell), found, "{what}, by a cell");
+    }
+    let bytes = b"\x0e\x03TRe\x0c\0\0\0";
+    for (what, at) in [
+        ("the cell of an import", TypeAt::Cell(address(SLOT))),
+        ("a cell that anyone may write", TypeAt::Cell(address(DATA))),
+        ("a record there", TypeAt::Record(address(DATA + 4))),
+        ("out of the image", TypeAt::Record(address(0x9000))),
+        ("the end of the code", TypeAt::Cell(address(0x2ffe))),
+    ] {
+        assert_eq!(read(bytes, at), None, "{what}");
     }
 }

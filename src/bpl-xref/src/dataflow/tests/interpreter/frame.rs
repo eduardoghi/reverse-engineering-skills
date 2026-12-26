@@ -98,6 +98,7 @@ fn events_of(sample: &Sample, fixpoint: &Fixpoint, sets: &Sets) -> Events {
         solved,
         &notes_of(sample),
         &[],
+        &[],
         &mut Unmetered,
     )
     .expect("unmetered")

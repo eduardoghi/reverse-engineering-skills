@@ -479,6 +479,8 @@ struct Point<'s> {
     /// The function gave back what is below this offset.
     given: i64,
     wanders: bool,
+    /// What the areas that the function clears rest on.
+    cleanup: HypothesisSet,
 }
 
 impl Point<'_> {
@@ -492,6 +494,10 @@ impl Point<'_> {
         let mut rest = Rest::on(exposed.hypotheses).supposing(Supposition::PrivateLocals);
         if exposed.spared & bit != 0 {
             rest = rest.supposing(Supposition::UpwardBlocks);
+        }
+        if exposed.cleaned & bit != 0 {
+            let areas = Rest::on(self.cleanup).supposing(Supposition::CleanupBounds);
+            rest = rest.union(areas);
         }
         if exposed.lost {
             rest = rest.supposing(Supposition::StackBelowLocals);
@@ -704,6 +710,7 @@ impl Loads {
                         exposed,
                         given,
                         wanders: frame.wanders,
+                        cleanup: frame.pass.cleanup_hypotheses(),
                     };
                     let id = operation(blocks, step.op);
                     for event in step.events {

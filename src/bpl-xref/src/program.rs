@@ -86,10 +86,19 @@ pub enum Supposition {
     /// start is in the index of the starts and near enough before the
     /// address, so code that the index does not have is never examined.
     IndexedOwners,
+    /// Each call to a routine of the RTL that clears managed values, in a `finally` of the function
+    /// that goes on to its epilogue, takes whole variables, from the address given up to the end of
+    /// what it clears. A block that the function gives away below that address does not get to it,
+    /// and one given away inside does not go past the end. That is also so of a pointer that the
+    /// function reads back from the memory or gets back from a callee. The compiler puts such a
+    /// `finally` there to clear the strings, interfaces and the like of the function, and one of
+    /// the program looks the same. Code there that clears a part of a variable, as a field of a
+    /// record, would show the same too.
+    CleanupBounds,
 }
 
 impl Supposition {
-    pub const ALL: [Supposition; 10] = [
+    pub const ALL: [Supposition; 11] = [
         Supposition::GivenModules,
         Supposition::Declared,
         Supposition::PublishedField,
@@ -100,6 +109,7 @@ impl Supposition {
         Supposition::StackBelowLocals,
         Supposition::KnownAddresses,
         Supposition::IndexedOwners,
+        Supposition::CleanupBounds,
     ];
 
     const fn bit(self) -> u16 {
@@ -118,6 +128,7 @@ impl Supposition {
             Supposition::StackBelowLocals => "stack-below-locals",
             Supposition::KnownAddresses => "known-addresses",
             Supposition::IndexedOwners => "indexed-owners",
+            Supposition::CleanupBounds => "cleanup-bounds",
         }
     }
 }

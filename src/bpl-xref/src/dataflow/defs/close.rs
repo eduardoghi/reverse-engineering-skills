@@ -9,20 +9,22 @@
 //! that the analysis solved say it, so a block with such a load is replayed from its state up to
 //! its last one, also once.
 //!
-//! Where the states know the position and not what it has, the list ends
-//! ([`Unfollowed::Lost`]) unless who asked for it lets it go on by the pass over the frame
-//! ([`crate::dataflow::frame`]). That pass costs much more than the rest, so a function gets it
-//! twice at most in a session ([`Positions`]). The first one answers the loads that the list
-//! came to. When what it finds leads to another one, the second one answers all the others that
-//! the function has, however long the chain is.
+//! Where the states know the position and not what it has, the list ends ([`Unfollowed::Lost`])
+//! unless who asked for it lets it go on by the pass over the frame ([`crate::dataflow::frame`]).
+//! That pass costs much more than the rest, so a function gets it twice at most in a session
+//! ([`Positions`]), and twice more when somebody asks with what the function clears after somebody
+//! who does not accept that. The first one answers the loads that the list came to. When what it
+//! finds leads to another one, the second one answers all the others that the function has,
+//! however long the chain is.
 
 use super::{
     DEFINITIONS, DefSite, Defined, Definitions, Effect, FUNCTION, Gpr, Held, Id, PLACES, Solved,
     handler, operation, step_work,
 };
-use crate::abi::{Target, target_of};
+use crate::abi::{EffectCache, Target, target_of};
 use crate::cfg::{CallRef, CfgError, Flow, RelocationIndex, search_work};
 use crate::dataflow::domain::{Arena, EAX, EBP, EDX, ESP, Kind, Part};
+use crate::dataflow::frame::cleanup::{Managed, ManagedType, Managing, TypeAt};
 use crate::dataflow::frame::{Decoded, Few, Leaf, LocalRead, LocalSite, LocalStats, StoredFrom};
 use crate::dataflow::hypotheses::{Hypothesis, HypothesisSet};
 use crate::dataflow::solve::{Meter, Program, STEP_WORK};
@@ -161,9 +163,12 @@ enum Finds {
 /// What the pass over the frame found of the lost loads of one function.
 #[derive(Debug, Default)]
 pub(crate) struct Positions {
-    /// How many times it ran, and its work, which has one ceiling.
+    /// How many times it ran for `found`, and the work of every time, which has one ceiling.
     runs: u8,
     spent: u64,
+    /// The calls of the function that clear or change managed values, listed the first time that
+    /// it runs with them.
+    managed: Option<Vec<(u32, Managed)>>,
     /// In the order of the operations.
     found: Vec<(u32, Position)>,
 }
@@ -193,6 +198,44 @@ pub(crate) struct Past<'p> {
     pub(crate) program: ProgramSet,
     pub(crate) positions: &'p mut Positions,
     pub(crate) stats: &'p mut LocalStats,
+    /// The effects of the calls of the function, and the types that they name.
+    pub(crate) effects: &'p EffectCache,
+    pub(crate) types: &'p dyn Fn(TypeAt) -> Option<ManagedType>,
+}
+
+impl Past<'_> {
+    /// Lists the calls that clear, unless the answers may not rest on what they tell. The pass is
+    /// then the one without them, in its answers and in its work.
+    fn list_managed(&mut self, flow: &Flow, meter: &mut FlowMeter<'_, '_>) -> Result<(), Stop> {
+        let wanted = self.program.contains(Supposition::CleanupBounds);
+        if !wanted || self.positions.managed.is_some() {
+            return Ok(());
+        }
+        let count = self.effects.count_managed(flow, meter.budget);
+        let count = count.map_err(|stop| Stop::Exhausted(Exhaustion::Cfg(stop.resource())))?;
+        let mut calls = Vec::new();
+        meter.budget.parent_mut().allocate(&mut calls, count)?;
+        calls.extend(self.effects.managed_calls(flow));
+        self.positions.managed = Some(calls);
+        Ok(())
+    }
+
+    /// Forgets what the pass found without the calls that clear, when these answers may rest on
+    /// them and there are some. What it found with them serves who does not accept that too, since
+    /// each place says what it rests on. The ceiling is one for every time, so a question may stop
+    /// there after another one and not by itself.
+    fn renew(&mut self, flow: &Flow, meter: &mut FlowMeter<'_, '_>) -> Result<(), Stop> {
+        if self.positions.runs == 0 || self.positions.managed.is_some() {
+            return Ok(());
+        }
+        self.list_managed(flow, meter)?;
+        let calls = self.positions.managed.as_ref();
+        if calls.is_some_and(|calls| !calls.is_empty()) {
+            self.positions.runs = 0;
+            self.positions.found.clear();
+        }
+        Ok(())
+    }
 }
 
 /// The buffers of the list, kept from one function to the next.
@@ -471,6 +514,7 @@ impl Read<'_> {
         closing: &mut Closing,
         meter: &mut FlowMeter<'_, '_>,
     ) -> Result<(), Stop> {
+        past.renew(self.flow, meter)?;
         let mut lost = std::mem::take(&mut closing.lost);
         for &(_, op) in &lost {
             if past.positions.find(op, meter)?.is_none() {
@@ -585,12 +629,17 @@ impl Read<'_> {
         }
         meter.budget.parent_mut().sort(asked.len())?;
         asked.sort_unstable();
+        past.list_managed(self.flow, meter)?;
         past.positions.runs += 1;
         past.stats.runs += 1;
         let decoded = Decoded {
             flow: self.flow,
             program: self.program,
             notes: self.notes,
+            managing: Managing {
+                calls: past.positions.managed.as_deref().unwrap_or_default(),
+                types: past.types,
+            },
             base: self.base,
         };
         let mut found = vec![LocalRead::Unreached; asked.len()];
@@ -833,7 +882,7 @@ pub(in crate::dataflow) fn agrees(
 impl Positions {
     /// Whether nothing was asked.
     pub(crate) fn is_empty(&self) -> bool {
-        self.runs == 0
+        self.runs == 0 && self.spent == 0
     }
 
     fn find(&self, op: u32, meter: &mut FlowMeter<'_, '_>) -> Result<Option<Position>, Stop> {

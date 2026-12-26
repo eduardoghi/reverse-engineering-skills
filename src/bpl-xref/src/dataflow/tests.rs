@@ -12,6 +12,7 @@
 //! the charges of both, and `points` checks the states at points of a kept solution and their
 //! charges.
 
+mod cleanup;
 mod control;
 mod defs;
 mod engine;

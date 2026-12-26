@@ -34,9 +34,10 @@
 //! value of each operation. The list has room for the most events of each operation
 //! ([`most`]), counted before it is allocated.
 
+use super::cleanup::{Managed, ManagedCall};
 use crate::cfg::ExceptionFrame;
 use crate::dataflow::domain::{
-    Arena, EAX, EBP, EBX, ECX, EDI, EDX, ESI, ESP, GPRS, Gpr, Kind, Part, Sets, Value,
+    Arena, EAX, EBP, EBX, ECX, EDI, EDX, ESI, ESP, GPRS, Gpr, Kind, OriginKind, Part, Sets, Value,
 };
 use crate::dataflow::effects::{CallSummary, StackDelta, UNKNOWN_CALL};
 use crate::dataflow::hypotheses::HypothesisSet;
@@ -188,10 +189,37 @@ pub(crate) struct Event {
     pub kind: EventKind,
 }
 
+/// What the dataflow knows of a register that a [`Managed`] routine receives.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Operand {
+    /// The address of the frame at this offset.
+    Frame(i32),
+    Number(u32),
+    /// What the instruction at this address loaded.
+    Loaded(u32),
+    Unknown,
+}
+
+impl Operand {
+    fn of(value: Value) -> Self {
+        match value.kind() {
+            Kind::Entry { reg: ESP, delta } => Operand::Frame(delta),
+            Kind::Const(number) => Operand::Number(number),
+            Kind::Origin {
+                site,
+                kind: OriginKind::Load,
+                ..
+            } => Operand::Loaded(site),
+            _ => Operand::Unknown,
+        }
+    }
+}
+
 /// The events of a program.
 #[derive(Debug, Default)]
 pub(crate) struct Events {
     all: Vec<Event>,
+    managed: Vec<ManagedCall>,
     /// Where the events of each block end.
     ends: Vec<u32>,
     /// A reached block writes a segment register.
@@ -259,8 +287,14 @@ impl Events {
         self.frames.have(offset)
     }
 
+    /// The calls to the routines that clear or change managed values, in the order of the program.
+    pub(crate) fn managed(&self) -> &[ManagedCall] {
+        &self.managed
+    }
+
     pub(crate) fn heap_bytes(&self) -> u64 {
-        bytes(self.all.capacity(), self.ends.capacity())
+        let managed = self.managed.capacity() * size_of::<ManagedCall>();
+        bytes(self.all.capacity(), self.ends.capacity()) + managed as u64
     }
 }
 
@@ -268,8 +302,9 @@ fn bytes(events: usize, blocks: usize) -> u64 {
     (events * size_of::<Event>() + blocks * size_of::<u32>()) as u64
 }
 
-/// Most bytes that [`read`] holds at once. They are the events, the table of the ranks and the positions of the state of the
-/// replay, twice while an operation rewrites them.
+/// Most bytes that [`read`] holds at once without a call to a [`Managed`] routine. They are the
+/// events, the table of the ranks and the positions of the state of the replay, twice while an
+/// operation rewrites them.
 #[cfg(test)]
 pub(crate) fn most_bytes(program: &Program, solved: Solved<'_>) -> u64 {
     replay_bytes(program, solved, room(program, solved.states))
@@ -355,13 +390,15 @@ impl<'a> Solved<'a> {
     }
 }
 
-/// The events of `program`, with the note of each of its operations and the frames of its flow.
-/// The steps and the table of the ranks are charged to `meter` before they run.
+/// The events of `program`, with the note of each of its operations, the frames of its flow and
+/// its calls to the [`Managed`] routines, by their address. The steps and the table of the ranks
+/// are charged to `meter` before they run.
 pub(crate) fn read(
     program: &Program,
     solved: Solved<'_>,
     notes: &[Note],
     frames: &[ExceptionFrame],
+    managed: &[(u32, Managed)],
     meter: &mut dyn Meter,
 ) -> Result<Events, Exhaustion> {
     let Solved {
@@ -371,9 +408,11 @@ pub(crate) fn read(
         sets,
     } = solved;
     let room = room(program, states);
-    meter.hold(replay_bytes(program, solved, room))?;
+    let taken = managed.len() * size_of::<ManagedCall>();
+    meter.hold(replay_bytes(program, solved, room) + taken as u64)?;
     let mut events = Events {
         all: Vec::with_capacity(room),
+        managed: Vec::with_capacity(managed.len()),
         ends: Vec::with_capacity(program.blocks.len()),
         segments: false,
         frames: Frames::default(),
@@ -385,6 +424,8 @@ pub(crate) fn read(
     {
         ranks.build(keys);
     }
+    meter.charge(managed.len() as u64)?;
+    let mut managed = managed.iter().peekable();
     for (block, entry) in program.blocks.iter().zip(states) {
         if entry.reached() {
             meter.charge(STEP_WORK * u64::from(block.ops))?;
@@ -412,6 +453,20 @@ pub(crate) fn read(
                 events.segments |= note.segment();
                 if let Some(offset) = exact(state.reg(EBP)) {
                     events.frames.add(offset);
+                }
+                while managed.next_if(|&&(other, _)| other < site).is_some() {
+                    spend(1);
+                }
+                if let Some(&(_, routine)) = managed.next_if(|&&(other, _)| other == site) {
+                    spend(1);
+                    events.managed.push(ManagedCall {
+                        op: at as u32,
+                        routine,
+                        regs: [EAX, ECX, EDX].map(|reg| {
+                            let value = state.reg(reg);
+                            (Operand::of(value), value.hypotheses())
+                        }),
+                    });
                 }
                 reader.op = at as u32;
                 reader.open(&state, &ops[at..], site, frames, &mut cx)?;
