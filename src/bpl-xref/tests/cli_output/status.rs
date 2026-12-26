@@ -138,6 +138,77 @@ fn a_table_read_in_part_ends_every_command_that_reads_it_with_2() {
     });
 }
 
+/// A command that reads the classes says which of their tables it could not
+/// read.
+#[test]
+fn a_table_of_a_class_that_is_not_read_ends_with_2() {
+    const LIST: &[&str] = &["vmt", "{file}"];
+    const CLASS: &[&str] = &["vmt", "{file}", "TForm1"];
+    const NAMES: &[&str] = &["vmt", "{file}", "--names"];
+    const EVENTS: &[&str] = &["dfm", "{file}", "--events"];
+    let far = Class {
+        name: b"TForm1",
+        size: 8,
+        ..Class::default()
+    };
+    for (table, readers, class) in [
+        (
+            "method tables",
+            &[LIST, CLASS, NAMES, EVENTS][..],
+            Class {
+                method_table: OUTSIDE,
+                ..far
+            },
+        ),
+        (
+            "field tables",
+            &[LIST, CLASS],
+            Class {
+                fields: OUTSIDE,
+                ..far
+            },
+        ),
+        ("field class tables", &[LIST, CLASS], far),
+        (
+            "interface tables",
+            &[LIST, CLASS, NAMES],
+            Class {
+                interfaces: OUTSIDE,
+                ..far
+            },
+        ),
+        (
+            "ancestry",
+            &[LIST, CLASS, EVENTS],
+            Class {
+                parent: OUTSIDE,
+                ..far
+            },
+        ),
+    ] {
+        let mut package = probe().package;
+        let mut class = class;
+        if table == "field class tables" {
+            // The field has a class that its table does not have.
+            class.fields = package.fields(&[(4, "Field", 0)]);
+            package.overwrite(class.fields + 10, &[1]);
+        }
+        package.class(class);
+        let file = File::new("class-table", &with_forms(package, &[Some(FORM)]));
+        for args in [LIST, CLASS, NAMES, EVENTS] {
+            let (status, stdout, stderr) = told(&file, args);
+            let expected = if readers.contains(&args) { 2 } else { 0 };
+            assert_eq!(status, expected, "{table} {args:?} {stderr}");
+            let about = format!("bpl-xref: {table}");
+            assert!(
+                stderr.lines().all(|line| line.starts_with(&about)),
+                "{args:?} {stderr}"
+            );
+            assert!(!stdout.is_empty(), "{table} {args:?}");
+        }
+    }
+}
+
 /// Relocations with only the terminator and a resource directory of size 0
 /// without entries are whole. With anything else in them, both are damaged.
 #[test]
