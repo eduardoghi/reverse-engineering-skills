@@ -973,6 +973,9 @@ pub fn enumerated_types(
         scan.types.push(Vec::new());
     }
     let data = image.data();
+    // The records of the image, and those of the bytes that no section has.
+    let mut inside: Vec<&[u8]> = Vec::new();
+    let mut outside: Vec<&[u8]> = Vec::new();
     budget.work(data.len() as u64)?;
     for position in memchr_iter(TK_ENUMERATION, data) {
         let Some(&length) = data.get(position + 1) else {
@@ -1041,7 +1044,7 @@ pub fn enumerated_types(
                 continue;
             }
             OffsetMapping::Unmapped => {
-                scan.unmapped = scan.unmapped.saturating_add(1);
+                budget.push(&mut outside, &data[position..][..total_length as usize])?;
                 continue;
             }
         };
@@ -1057,6 +1060,7 @@ pub fn enumerated_types(
             scan.unmapped = scan.unmapped.saturating_add(1);
             continue;
         };
+        budget.push(&mut inside, span)?;
         let values = if values_complete {
             EnumValues::Names(enum_value_names(span, after - position, count, budget)?)
         } else {
@@ -1091,6 +1095,24 @@ pub fn enumerated_types(
             };
             budget.work(1)?;
             budget.push(&mut scan.types[index], item)?;
+        }
+    }
+    // The copy of a program after itself says nothing that the image does not.
+    if outside.is_empty() {
+        return Ok(scan);
+    }
+    // The set has its whole table from the start, so each record is read once
+    // for its hash and once for the one that is equal to it.
+    budget.reserve(crate::hash_bytes::table_bytes::<&[u8]>(inside.len()))?;
+    let mut known = HashSet::with_capacity(inside.len());
+    for record in inside {
+        budget.work(2 * (record.len() as u64 + 1))?;
+        known.insert(record);
+    }
+    for record in outside {
+        budget.work(2 * (record.len() as u64 + 1))?;
+        if !known.contains(record) {
+            scan.unmapped = scan.unmapped.saturating_add(1);
         }
     }
     Ok(scan)

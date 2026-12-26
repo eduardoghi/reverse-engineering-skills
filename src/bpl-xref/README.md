@@ -442,7 +442,8 @@ table and a validated base stay distinct from a structure whose names or base co
 not be recovered. The output labels the last case instead of claiming a subrange.
 A file offset that maps to more than one RVA is reported as ambiguous and skipped.
 The whole record must fit in one mapped region; overlay candidates without an RVA are
-reported and skipped, avoiding the Python traceback.
+reported and skipped, avoiding the Python traceback. One with the same bytes as a record of the
+image, as in a file with a copy of itself at its end, is not reported.
 
 `vmt --names` only exports published methods whose address is a plausible byte in
 file-backed executable code. Import slots, zero-fill, padding without content,

@@ -773,6 +773,41 @@ fn vmt_command_lists_names_and_details() {
     );
 }
 
+/// A file with a copy of its types at its end has each one twice. The look for
+/// the ones of the copy grows with the file, and not with the pairs of types.
+#[test]
+fn the_types_of_a_copy_after_the_image_cost_as_much_as_their_bytes() {
+    let work = |count: usize, copied: usize| {
+        let mut text = Section::default();
+        for at in 0..count {
+            text.put(&[3]);
+            text.short_string("TKind");
+            text.put(&[1]);
+            text.u32(0);
+            text.u32(0);
+            text.u32(0);
+            text.short_string(&format!("kValue{at:05}"));
+        }
+        let mut data = image(&text.body, &[], &[]);
+        assert_eq!(text.body.len(), 32 * count);
+        data.extend_from_slice(&text.body[..32 * copied]);
+        let (view, mut budget) = parse(&data);
+        let imports = ImportTable::parse(&view, &mut budget).unwrap();
+        let before = budget.used().work;
+        let query = [b"TKind".to_vec()];
+        let scan = bpl_xref::enumerated_types(&view, &imports, &query, &mut budget).unwrap();
+        assert_eq!((scan.types[0].len(), scan.unmapped), (count, 0));
+        budget.used().work - before
+    };
+    let (once, twice) = (work(1_000, 1_000), work(2_000, 2_000));
+    // Twice the types are less than twice the file, and a tenth is to spare.
+    assert!(10 * twice <= 21 * once, "{once} {twice}");
+    // One type of the copy has each one of the image read, once for its hash
+    // and once more for the one that is equal to it.
+    let read = |count: usize| work(count, 1) - work(count, 0);
+    assert_eq!(read(2_000) - read(1_000), 1_000 * 2 * (32 + 1));
+}
+
 #[test]
 fn enum_command_prints_values_and_subranges() {
     let mut text = Section::default();

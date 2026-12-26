@@ -483,6 +483,28 @@ fn a_name_outside_ascii_that_the_answer_needs_ends_with_2() {
     assert_eq!((status, stderr.as_str()), (0, ""));
 }
 
+/// What is after the image counts only when the image does not say the same.
+#[test]
+fn a_copy_of_a_type_after_the_image_is_not_missing_from_the_answer() {
+    let whole = probe().package.build();
+    let name = whole.windows(6).position(|bytes| bytes == b"TColor");
+    let name = name.unwrap();
+    let twice = [&whole[..], &whole[..]].concat();
+    // The last byte of the name of the second value, `clBlue`.
+    let changed = whole.len() + name + 6 + 13 + 6 + 6;
+    let mut other = twice.clone();
+    other[changed] = b'f';
+    assert_eq!(twice[changed], b'e');
+    let answer = told(&File::new("once", &whole), &["enum", "{file}", "TColor"]);
+    for (data, expected) in [(&twice, 0), (&other, 2)] {
+        let file = File::new("twice", data);
+        let (status, stdout, stderr) = told(&file, &["enum", "{file}", "TColor"]);
+        assert_eq!((status, &stdout), (expected, &answer.1), "{stderr}");
+        let said = "bpl-xref: enum: 1 structures have no single mapped region and were skipped\n";
+        assert_eq!(stderr, if expected == 0 { "" } else { said });
+    }
+}
+
 /// A literal of 65,536 characters is in the answer, and one more leaves it
 /// out.
 #[test]
