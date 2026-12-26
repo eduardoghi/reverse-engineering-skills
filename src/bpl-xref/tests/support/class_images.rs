@@ -464,7 +464,7 @@ pub struct Interface {
     pub kind: u32,
 }
 
-/// Where the type info of an interface is and the cell that points at it.
+/// Where the type info of a type is and the cell that points at it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Kind {
     pub info: u32,
@@ -501,6 +501,17 @@ impl Package {
         // It has a GUID and descends from `IDispatch`.
         self.put(&[5]);
         self.put(&guid);
+        Kind { info, cell }
+    }
+
+    /// The type info of the class at `vmt`, up to the address of the VMT.
+    pub fn class_type(&mut self, name: &str, vmt: u32) -> Kind {
+        self.align();
+        let cell = self.here();
+        let info = self.pointer(cell + 4) + 4;
+        self.put(&[7, name.len() as u8]);
+        self.put(name.as_bytes());
+        self.pointer(vmt);
         Kind { info, cell }
     }
 

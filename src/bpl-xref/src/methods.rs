@@ -324,7 +324,7 @@ fn sized(bytes: &[u8]) -> Option<(Entry<'_>, &[u8])> {
 }
 
 /// What the file has from `at` to the end of its section.
-fn bytes_at<'a>(view: &PeView<'a>, at: u32) -> Option<&'a [u8]> {
+pub(crate) fn bytes_at<'a>(view: &PeView<'a>, at: u32) -> Option<&'a [u8]> {
     let rva = view.va_to_rva(Va(u64::from(at)))?;
     let (first, bytes) = view.mapped_part(rva)?;
     bytes.get((rva.0 - first.0) as usize..)

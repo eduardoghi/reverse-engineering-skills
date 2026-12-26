@@ -50,7 +50,7 @@ impl InterfaceId {
 }
 
 /// How a caller names an interface.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum InterfaceKey {
     Type(InterfaceId),
     Guid(Guid),

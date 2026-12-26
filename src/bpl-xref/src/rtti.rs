@@ -38,6 +38,7 @@ struct Offsets {
     fields: i32,
     methods: i32,
     name: i32,
+    size: i32,
     parent: i32,
 }
 
@@ -47,6 +48,7 @@ const DELPHI_2_TO_2007: Offsets = Offsets {
     fields: -0x38,
     methods: -0x34,
     name: -0x2C,
+    size: -0x28,
     parent: -0x24,
 };
 
@@ -56,6 +58,7 @@ const DELPHI_2009_OR_LATER: Offsets = Offsets {
     fields: -0x44,
     methods: -0x40,
     name: -0x38,
+    size: -0x34,
     parent: -0x30,
 };
 
@@ -179,6 +182,8 @@ pub enum MethodTarget {
 pub struct ClassIndex {
     image_id: ImageId,
     layout: VmtLayout,
+    /// Whether as many classes fit one layout as the other.
+    tied: bool,
     classes: Vec<ClassEntry>,
     by_name: Vec<(Vec<u8>, u32)>,
     marks: Vec<u64>,
@@ -256,6 +261,7 @@ impl ClassIndex {
         }
         sort_candidates(&mut old, budget)?;
         sort_candidates(&mut modern, budget)?;
+        let tied = old.len() == modern.len();
         let (layout, candidates) = if old.len() >= modern.len() {
             (VmtLayout::Delphi2To2007, old)
         } else {
@@ -301,6 +307,7 @@ impl ClassIndex {
         Ok(Self {
             image_id: image.id(),
             layout,
+            tied,
             classes,
             by_name,
             marks,
@@ -328,6 +335,12 @@ impl ClassIndex {
 
     pub fn layout(&self) -> VmtLayout {
         self.layout
+    }
+
+    /// The layout, `None` when as many classes fit one as the other, which
+    /// includes an image without classes.
+    pub(crate) fn settled_layout(&self) -> Option<VmtLayout> {
+        (!self.tied).then_some(self.layout)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -767,6 +780,11 @@ impl ClassIndex {
 
     pub fn parent_offset(&self) -> i32 {
         self.layout.offsets().parent
+    }
+
+    /// Offset from a VMT to the size of an instance.
+    pub(crate) fn size_offset(&self) -> i32 {
+        self.layout.offsets().size
     }
 
     /// Offset from a VMT to the first field of its structure.

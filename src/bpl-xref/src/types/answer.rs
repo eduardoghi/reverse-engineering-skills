@@ -1,0 +1,411 @@
+//! A type with what it rests on, or why there is none.
+
+use std::fmt;
+
+use super::Type;
+use crate::dataflow::{DegradeCause, HypothesisSet};
+use crate::locate::Exhaustion;
+use crate::program::ProgramSet;
+use crate::values::NotAnalyzed;
+
+/// A supposition that is wrong too often for a proof to rest on it. It is not
+/// a [`crate::program::Supposition`], so no proof can have it.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub enum Missing {
+    /// The method receives an object in EAX. Its name does not tell it from a
+    /// class method nor from a static one, and no record of the RTTI says
+    /// which it is.
+    InstanceMethod,
+    /// The class is not a helper. Its line leaves the images, and no class
+    /// below the same import has data ([`super::EntryReader`]).
+    NotHelper,
+    /// The position where a function keeps a register that it received is a
+    /// variable of its own, which no block that starts below it reaches.
+    ParameterHome,
+}
+
+impl Missing {
+    pub const ALL: [Missing; 3] = [
+        Missing::InstanceMethod,
+        Missing::NotHelper,
+        Missing::ParameterHome,
+    ];
+
+    const fn bit(self) -> u8 {
+        1 << self as u8
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Missing::InstanceMethod => "instance-method",
+            Missing::NotHelper => "not-a-helper",
+            Missing::ParameterHome => "parameter-home",
+        }
+    }
+}
+
+/// What a candidate lacks to be a proof.
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+pub struct MissingSet(u8);
+
+impl MissingSet {
+    pub const fn of(missing: Missing) -> Self {
+        MissingSet(missing.bit())
+    }
+
+    pub const fn union(self, other: MissingSet) -> Self {
+        MissingSet(self.0 | other.0)
+    }
+
+    pub const fn contains(self, missing: Missing) -> bool {
+        self.0 & missing.bit() != 0
+    }
+
+    pub fn iter(self) -> impl Iterator<Item = Missing> {
+        Missing::ALL
+            .into_iter()
+            .filter(move |&missing| self.contains(missing))
+    }
+}
+
+impl fmt::Debug for MissingSet {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_set().entries(self.iter()).finish()
+    }
+}
+
+/// Everything that a type rests on.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+pub struct Basis {
+    /// The hypotheses of the values that lead to the type.
+    pub values: HypothesisSet,
+    /// Those of reaching the point, as in [`crate::values::Evidence`].
+    pub reach: HypothesisSet,
+    pub program: ProgramSet,
+}
+
+impl Basis {
+    /// What the bytes of the files prove by themselves.
+    pub const FILES: Basis = Basis {
+        values: HypothesisSet::EMPTY,
+        reach: HypothesisSet::EMPTY,
+        program: ProgramSet::EMPTY,
+    };
+
+    pub const fn on(program: ProgramSet) -> Self {
+        Basis {
+            program,
+            ..Basis::FILES
+        }
+    }
+
+    pub const fn union(self, other: Basis) -> Self {
+        Basis {
+            values: self.values.union(other.values),
+            reach: self.reach.union(other.reach),
+            program: self.program.union(other.program),
+        }
+    }
+
+    pub const fn is_subset(self, other: Basis) -> bool {
+        self.values.is_subset(other.values)
+            && self.reach.is_subset(other.reach)
+            && self.program.is_subset(other.program)
+    }
+
+    /// Whether who accepts `values` and `program` accepts what depends on
+    /// this. The hypotheses of the reach are not of the fact, but of whether
+    /// the point is reached.
+    pub(super) const fn accepted(self, values: HypothesisSet, program: ProgramSet) -> bool {
+        self.values.is_subset(values) && self.program.is_subset(program)
+    }
+}
+
+/// One of two statements that cannot both hold.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ConflictSide {
+    Typed {
+        found: Type,
+        /// What it lacks to be a proof, `None` when it is one.
+        missing: Option<MissingSet>,
+        basis: Basis,
+    },
+    /// The statement gives no type, and does not say that the value has none.
+    NotKnown,
+}
+
+/// Why nothing is known of a value.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum Unknown {
+    /// The routine has neither a record in the RTTI nor a name that says what
+    /// it receives.
+    NoSignature,
+    /// The routine receives neither an object nor a class.
+    NoSelf,
+    /// The routine does not take `Self` in a register, or nothing says that
+    /// it does.
+    NotInRegister,
+    /// The name of the routine gives something that is not a class of the
+    /// images, as the methods of a record have.
+    NotAClass,
+    /// The method is of a helper, so its object is of the class that is
+    /// helped, which nothing gives.
+    Helper,
+    /// The RTTI has the kind of the method with a value that the compilers
+    /// are not known to write.
+    MethodKind,
+    /// The cell of the class cannot be read, or leads out of the images.
+    ClassNotRead,
+    /// The records and the exported names of the routine are not all of one
+    /// method, as when the record of a generic method has its address.
+    NotOneMethod,
+}
+
+/// How far a type may be trusted.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TypeEvidence {
+    Proven(Basis),
+    /// It would be proven if what is missing held.
+    Candidate {
+        missing: MissingSet,
+        basis: Basis,
+    },
+    /// More than [`super::MAX_ALTS`] alternatives.
+    TooMany,
+    Conflict {
+        first: ConflictSide,
+        second: ConflictSide,
+    },
+    Unknown(Unknown),
+    /// The flow does not allow facts.
+    Degraded(DegradeCause),
+    NotAnalyzed(NotAnalyzed),
+    /// A quota stopped the work.
+    Incomplete(Exhaustion),
+}
+
+/// What a consumer may say of an answer. No two of these can be shown the
+/// same way.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum Level {
+    /// The code proves it.
+    Proven,
+    /// It is proven under what the answer lists.
+    Conditional,
+    Candidate,
+    Unknown,
+    Incomplete,
+}
+
+/// The type of a value. It is read only through [`TypeAnswer::assert_under`]
+/// and [`TypeAnswer::hint`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TypeAnswer {
+    found: Option<Type>,
+    evidence: TypeEvidence,
+}
+
+/// A proven type. What it supposes was accepted, and the hypotheses of
+/// reaching the point go with it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Proof<'t> {
+    pub found: &'t Type,
+    pub basis: Basis,
+}
+
+impl TypeAnswer {
+    pub fn proven(found: Type, basis: Basis) -> Self {
+        Self {
+            found: Some(found),
+            evidence: TypeEvidence::Proven(basis),
+        }
+    }
+
+    pub fn candidate(found: Type, missing: MissingSet, basis: Basis) -> Self {
+        Self {
+            found: Some(found),
+            evidence: TypeEvidence::Candidate { missing, basis },
+        }
+    }
+
+    /// The same answer without `missing`, which leaves no proof.
+    pub fn lacking(self, missing: Missing) -> Self {
+        let missing = MissingSet::of(missing);
+        let evidence = match self.evidence {
+            TypeEvidence::Proven(basis) => TypeEvidence::Candidate { missing, basis },
+            TypeEvidence::Candidate {
+                missing: other,
+                basis,
+            } => TypeEvidence::Candidate {
+                missing: other.union(missing),
+                basis,
+            },
+            other => other,
+        };
+        Self { evidence, ..self }
+    }
+
+    pub fn unknown(why: Unknown) -> Self {
+        Self::without(TypeEvidence::Unknown(why))
+    }
+
+    pub fn conflict(first: ConflictSide, second: ConflictSide) -> Self {
+        Self::without(TypeEvidence::Conflict { first, second })
+    }
+
+    pub fn degraded(cause: DegradeCause) -> Self {
+        Self::without(TypeEvidence::Degraded(cause))
+    }
+
+    pub fn not_analyzed(why: NotAnalyzed) -> Self {
+        Self::without(TypeEvidence::NotAnalyzed(why))
+    }
+
+    pub fn incomplete(cause: Exhaustion) -> Self {
+        Self::without(TypeEvidence::Incomplete(cause))
+    }
+
+    fn without(evidence: TypeEvidence) -> Self {
+        Self {
+            found: None,
+            evidence,
+        }
+    }
+
+    pub fn evidence(&self) -> TypeEvidence {
+        self.evidence
+    }
+
+    /// The type, only when it is proven under no more than the hypotheses
+    /// `values` and the suppositions `program`. This is what a consumer may
+    /// state. Those of reaching the point are apart, in [`Proof::basis`].
+    pub fn assert_under(&self, values: HypothesisSet, program: ProgramSet) -> Option<Proof<'_>> {
+        match (&self.found, self.evidence) {
+            (Some(found), TypeEvidence::Proven(basis)) if basis.accepted(values, program) => {
+                Some(Proof { found, basis })
+            }
+            _ => None,
+        }
+    }
+
+    /// Any type that the answer has, with its evidence, for a consumer that
+    /// reports a guess as one.
+    pub fn hint(&self) -> Option<(&Type, TypeEvidence)> {
+        self.found.as_ref().map(|found| (found, self.evidence))
+    }
+
+    pub fn level(&self) -> Level {
+        match self.evidence {
+            TypeEvidence::Proven(Basis::FILES) => Level::Proven,
+            TypeEvidence::Proven(_) => Level::Conditional,
+            TypeEvidence::Candidate { .. } => Level::Candidate,
+            TypeEvidence::TooMany
+            | TypeEvidence::Conflict { .. }
+            | TypeEvidence::Unknown(_)
+            | TypeEvidence::Degraded(_)
+            | TypeEvidence::NotAnalyzed(_) => Level::Unknown,
+            TypeEvidence::Incomplete(_) => Level::Incomplete,
+        }
+    }
+
+    /// The same answer resting on `basis` too.
+    pub fn under(self, basis: Basis) -> Self {
+        let evidence = match self.evidence {
+            TypeEvidence::Proven(own) => TypeEvidence::Proven(own.union(basis)),
+            TypeEvidence::Candidate {
+                missing,
+                basis: own,
+            } => TypeEvidence::Candidate {
+                missing,
+                basis: own.union(basis),
+            },
+            TypeEvidence::Conflict { first, second } => {
+                let side = |side| match side {
+                    ConflictSide::Typed {
+                        found,
+                        missing,
+                        basis: own,
+                    } => ConflictSide::Typed {
+                        found,
+                        missing,
+                        basis: own.union(basis),
+                    },
+                    ConflictSide::NotKnown => ConflictSide::NotKnown,
+                };
+                TypeEvidence::Conflict {
+                    first: side(first),
+                    second: side(second),
+                }
+            }
+            other => other,
+        };
+        Self { evidence, ..self }
+    }
+
+    /// The answer for a value that is one of the two. A type is as good as
+    /// its worst part and rests on what each part does. One part without a
+    /// type leaves the whole without one, for the reason of the part that is
+    /// further from it. The order of the parts can only choose between two
+    /// conflicts, or between two causes that stopped the same work.
+    pub fn join(self, other: Self) -> Self {
+        let (Some(one), Some(two)) = (&self.found, &other.found) else {
+            return if self.distance() >= other.distance() {
+                self
+            } else {
+                other
+            };
+        };
+        let Some(found) = one.join(two) else {
+            return Self::without(TypeEvidence::TooMany);
+        };
+        let ((one, two), (first, second)) = (
+            (self.missing(), other.missing()),
+            (self.basis(), other.basis()),
+        );
+        let basis = first.union(second);
+        match one.into_iter().chain(two).reduce(MissingSet::union) {
+            None => Self::proven(found, basis),
+            Some(missing) => Self::candidate(found, missing, basis),
+        }
+    }
+
+    /// The answer as one side of a conflict.
+    pub fn side(&self) -> ConflictSide {
+        self.found
+            .map_or(ConflictSide::NotKnown, |found| ConflictSide::Typed {
+                found,
+                missing: self.missing(),
+                basis: self.basis(),
+            })
+    }
+
+    fn missing(&self) -> Option<MissingSet> {
+        match self.evidence {
+            TypeEvidence::Candidate { missing, .. } => Some(missing),
+            _ => None,
+        }
+    }
+
+    /// What the type rests on, nothing without one.
+    fn basis(&self) -> Basis {
+        match self.evidence {
+            TypeEvidence::Proven(basis) | TypeEvidence::Candidate { basis, .. } => basis,
+            _ => Basis::FILES,
+        }
+    }
+
+    /// How far from a type the answer is. `TooMany` comes first, since the
+    /// join of the same parts in another order may find another reason before
+    /// the limit.
+    fn distance(&self) -> (u8, u8) {
+        match self.evidence {
+            TypeEvidence::Proven(_) | TypeEvidence::Candidate { .. } => (0, 0),
+            TypeEvidence::TooMany => (1, 0),
+            TypeEvidence::Conflict { .. } => (2, 0),
+            TypeEvidence::Unknown(why) => (3, why as u8),
+            TypeEvidence::Degraded(_) => (4, 0),
+            TypeEvidence::NotAnalyzed(_) => (5, 0),
+            TypeEvidence::Incomplete(_) => (6, 0),
+        }
+    }
+}

@@ -217,17 +217,14 @@ struct Node {
     below: ProgramSet,
 }
 
-// `Node::given` counts the links of one supposition. One more needs its own
-// count, or an answer would drop it.
-const _: () = assert!(Supposition::ALL.len() == 1);
+/// The only supposition that a link between two classes makes, which is what
+/// `Node::given` counts. Another one would need its own count, or an answer
+/// would drop it.
+const LINKS: ProgramSet = ProgramSet::of(Supposition::GivenModules);
 
 /// What a way with `given` links that suppose the images given supposes.
 fn supposed(given: u32) -> ProgramSet {
-    if given == 0 {
-        ProgramSet::EMPTY
-    } else {
-        ProgramSet::of(Supposition::GivenModules)
-    }
+    if given == 0 { ProgramSet::EMPTY } else { LINKS }
 }
 
 /// The classes of the images of a set, by image and VMT.
@@ -357,6 +354,37 @@ impl<'s, 'a> ClassWorld<'s, 'a> {
             Link::External(at) => ClassLink::External(self.external[at as usize].1),
             Link::Invalid => ClassLink::Invalid(node.program),
         })
+    }
+
+    /// The parent of `class` when its own image has it, which no other image
+    /// changes. A cycle that goes through another one cuts the links here.
+    pub(crate) fn own_parent(
+        &self,
+        class: ClassId,
+        budget: &mut Budget,
+    ) -> Result<Option<ClassId>> {
+        budget.work(1)?;
+        let node = &self.nodes[class.index()];
+        let link = match node.link {
+            Link::Known(parent) => (parent, node.program),
+            Link::Invalid if !node.program.is_empty() => {
+                let ImageVa { image, va } = self.vmt(class);
+                let offset = self.set.images()[image].classes().parent_offset();
+                let Some(field) = va.0.checked_add_signed(i64::from(offset)) else {
+                    return Ok(None);
+                };
+                let field = ImageVa {
+                    image,
+                    va: Va(field),
+                };
+                match self.follow_parent(field, budget)? {
+                    Some(ClassLink::Known(parent)) => (parent.fact, parent.program),
+                    _ => return Ok(None),
+                }
+            }
+            _ => return Ok(None),
+        };
+        Ok(link.1.is_empty().then_some(link.0))
     }
 
     /// The classes whose parent is an import that the images do not resolve,
@@ -652,8 +680,9 @@ impl<'s, 'a> ClassWorld<'s, 'a> {
                 // The parent was placed before, so its count is known.
                 let given = match node.link {
                     Link::Known(parent) => {
+                        debug_assert!(node.program.is_subset(LINKS), "a supposition is dropped");
                         let above = self.nodes[parent.index()].given;
-                        above + u32::from(node.program.contains(Supposition::GivenModules))
+                        above + u32::from(!node.program.is_empty())
                     }
                     _ => 0,
                 };

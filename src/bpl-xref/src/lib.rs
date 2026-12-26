@@ -52,6 +52,7 @@ pub(crate) fn look() {
     #[cfg(test)]
     LOOKED.with(|looked| looked.set(looked.get() + 1));
 }
+pub mod types;
 mod unicode_printable;
 pub mod values;
 pub mod x86;
