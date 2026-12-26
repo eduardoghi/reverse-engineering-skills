@@ -147,3 +147,89 @@ fn a_long_text_is_read_once_for_all_the_addresses_inside_it() {
         }
     }
 }
+
+/// The four bytes 0xff and any number after them look like the header of a
+/// literal. The first byte that is not text ends the reading.
+#[test]
+fn a_false_length_costs_no_more_than_the_text_that_is_there() {
+    const LENGTH: usize = 280_000;
+    let work = |wide: bool, mark: u8| {
+        let mut package = Package::new("Long.bpl");
+        package.align();
+        package.put(&[0, 0, 2, 0, mark, 0xff, 0xff, 0xff]);
+        package.put(&(LENGTH as u32).to_le_bytes());
+        let text = package.put(&[b'a', 0, 0, 0]);
+        package.put(&vec![1; if wide { 2 * LENGTH } else { LENGTH } - 4]);
+        package.put(&[0, 0]);
+        let first = package.table(&[text]);
+        read(&package.build(), (first, first + 4))
+    };
+    for wide in [false, true] {
+        for (none, header) in work(wide, 0).into_iter().zip(work(wide, 0xff)) {
+            assert_eq!((none.0, header.0), (0, 0));
+            assert!(header.1 - none.1 < 1_024, "{wide} {none:?} {header:?}");
+        }
+    }
+}
+
+/// A literal past the limit is one text that is left out, and not a PChar too.
+#[test]
+fn a_long_literal_is_no_long_pchar() {
+    let mut package = Package::new("Long.bpl");
+    package.align();
+    package.put(&[0xff; 4]);
+    package.put(&70_000u32.to_le_bytes());
+    let text = package.put(&[b' '; 70_000]);
+    package.put(&[0; 4]);
+    let first = package.table(&[text]);
+    for (long, _) in read(&package.build(), (first, first + 4)) {
+        assert_eq!(long, 1);
+    }
+}
+
+/// A length without a zero byte takes 16 MiB, so only a file as large has a
+/// header inside the text of another one.
+#[test]
+fn the_headers_inside_a_literal_do_not_read_it_again() {
+    const LENGTH: usize = 0x0101_0101;
+    let work = |mark: u8| {
+        let mut package = Package::new("Long.bpl");
+        package.align();
+        let first = package.here();
+        let headers = [mark, 0xff, 0xff, 0xff, 1, 1, 1, 1].repeat(4);
+        package.put(&headers);
+        package.put(&vec![b'a'; LENGTH + 8 - headers.len()]);
+        package.put(&[0; 40]);
+        let table = package.table(&[8, 16, 24, 32].map(|at| first + at));
+        read(&package.build(), (table, package.here()))
+    };
+    for (none, header) in work(1).into_iter().zip(work(0xff)) {
+        assert_eq!((none.0, header.0), (0, 1));
+        // Once to list the literals and once to tell the PChar strings apart.
+        let more = header.1 - none.1;
+        assert!(more < 5 * LENGTH as u64 / 2, "{more}");
+    }
+}
+
+/// The same for a literal, whose length alone tells that it is too long.
+#[test]
+fn a_long_literal_that_many_sections_share_is_not_read_for_each_of_them() {
+    let all = COUNT as u64;
+    for (wide, last, long) in [
+        (false, &b"a"[..], all),
+        (false, &[0x81], all - 1),
+        (true, b"a\0", all),
+        (true, &[0xff, 0xff], all - 1),
+    ] {
+        let unit = if wide { &b"a\0"[..] } else { b"a" };
+        let text = |len: usize| {
+            let letters = (len / unit.len() + 1) as u32;
+            let head = [&[2, 0, 0xff, 0xff, 0xff, 0xff], &letters.to_le_bytes()[..]].concat();
+            let start = if wide { 0 } else { 2 };
+            let text = unit.repeat(len / unit.len());
+            [&head[start..], &text, last, &[0; 4]].concat()
+        };
+        let skip = if wide { 10 } else { 8 };
+        assert_eq!(costs_the_file(text, skip), [long; 2], "{wide} {last:?}");
+    }
+}

@@ -89,10 +89,11 @@ found through relocated pointers, CP1252 and UTF-16LE decoding with the referenc
 replacement rules, control-character escaping, and RT_STRING entries labelled with the
 exported name of their TResStringRec record. A literal has at most 65,536 characters. The longer
 ones are counted on stderr, by `str` and `flags` too, and so is a PChar of more than 4,095
-characters or a PWideChar of more than 4,096. Those of a PChar are read to their end, to tell
-them from data, until that adds up to the size of the file. Past it, as when many sections have
-the same bytes, a text counts as too long by its first bytes. A PChar with a letter outside
-ASCII is not recognized. A file without a relocation directory uses
+characters or a PWideChar of more than 4,096. They are all read to their end, to tell them from
+data, until what each kind of text has past its limit adds up to the size of the file. After
+that, as when many sections have the same bytes, a text counts as too long by its first bytes,
+which each address inside it reads again. A PChar with a letter outside ASCII is not
+recognized. A file without a relocation directory uses
 the header scan and the aligned word-pair fallback for records. Malformed resources and
 records are skipped or reported as partial instead of hiding the usable entries.
 

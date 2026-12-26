@@ -1346,8 +1346,9 @@ fn range_literals(
     let mut pchars = Vec::new();
     let mut long = 0;
     let mut long_pchars = 0;
+    let mut runs = Runs::default();
     for va in targets.iter().copied() {
-        if let Some(literal) = literal_catalog_at(image, va, &mut long, budget)? {
+        if let Some(literal) = literal_catalog_at(image, va, &mut long, &mut runs, budget)? {
             budget.push(&mut literals, literal)?;
         }
     }

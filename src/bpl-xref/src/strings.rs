@@ -105,6 +105,7 @@ impl Run {
 /// The last run of each kind of text, for addresses that are read in order.
 #[derive(Default)]
 pub(crate) struct Runs {
+    literal: Run,
     narrow: Run,
     wide: Run,
 }
@@ -378,9 +379,10 @@ pub(crate) fn literal_catalog_at(
     image: &PeView<'_>,
     va: Va,
     long: &mut u64,
+    runs: &mut Runs,
     budget: &mut Budget,
 ) -> Result<Option<CatalogLiteral>> {
-    let Some(span) = read_literal(image, va, budget)? else {
+    let Some(span) = read_literal(image, va, Some(&mut runs.literal), budget)? else {
         return Ok(None);
     };
     if span.is_long() {
@@ -584,8 +586,9 @@ fn literals<'a>(
 ) -> Result<(Vec<LiteralSpan<'a>>, u64)> {
     let mut result = Vec::new();
     let mut long = 0;
+    let mut run = Run::default();
     for &va in targets {
-        match read_literal(image, va, budget)? {
+        match read_literal(image, va, Some(&mut run), budget)? {
             Some(span) if span.is_long() => long += 1,
             Some(span) => budget.push(&mut result, span)?,
             None => {}
@@ -630,14 +633,15 @@ pub(crate) fn literal_at<'a>(
     va: Va,
     budget: &mut Budget,
 ) -> Result<Option<LiteralSpan<'a>>> {
-    let span = read_literal(image, va, budget)?;
-    Ok(span.filter(|span| !span.is_long()))
+    read_literal(image, va, None, budget)
 }
 
-/// The literal at `va`, whatever its length is.
+/// The literal at `va`. One that is too long is only read with `run`, the last
+/// text that such a literal had.
 fn read_literal<'a>(
     image: &PeView<'a>,
     va: Va,
+    run: Option<&mut Run>,
     budget: &mut Budget,
 ) -> Result<Option<LiteralSpan<'a>>> {
     let Some(header_va) = va.0.checked_sub(8) else {
@@ -665,6 +669,12 @@ fn read_literal<'a>(
         return Ok(None);
     }
     let n = n as usize;
+    if n > MAX_LITERAL as usize {
+        return match run {
+            Some(run) => read_long_literal(image, va, n, header_tail, run, budget),
+            None => Ok(None),
+        };
+    }
 
     // A UnicodeString structure starts two bytes before the RefCnt header.
     // Require the prefix, header, text and terminator in the same mapped
@@ -705,10 +715,6 @@ fn read_literal<'a>(
     if header_tail.len() < 8 + ansi_len {
         return Ok(None);
     }
-    // A long run of other bytes seldom has a zero where it would end.
-    if n > MAX_LITERAL as usize && header_tail[8 + n] != 0 {
-        return Ok(None);
-    }
     budget.work(ansi_len as u64)?;
     let text = &header_tail[8..8 + n];
     if header_tail[8 + n] != 0 {
@@ -725,12 +731,94 @@ fn read_literal<'a>(
     }
 }
 
-/// How many bytes of `tail` are text, and whether a zero ends them. Each block
-/// is paid before the look at it.
-fn text_end(tail: &[u8], budget: &mut Budget) -> Result<(usize, bool)> {
+/// The literal at `va` of `n` characters, more than an answer takes. The first
+/// one that is not text ends its reading, and each block is paid before the look
+/// at it, so a length that is not one costs little.
+///
+/// No text is read again and again for the headers inside it. The four bytes 0xff
+/// of a header are no wide text, and an ANSI text is in `run`.
+fn read_long_literal<'a>(
+    image: &PeView<'a>,
+    va: Va,
+    n: usize,
+    header_tail: &'a [u8],
+    run: &mut Run,
+    budget: &mut Budget,
+) -> Result<Option<LiteralSpan<'a>>> {
+    // Neither form of the text goes past what an index can say.
+    if n.checked_mul(2).is_none_or(|bytes| bytes > usize::MAX - 12) {
+        return Ok(None);
+    }
+    budget.work(12)?;
+    let prefix = va.0.checked_sub(10).and_then(|va| image.va_to_rva(Va(va)));
+    if let Some(tail) = prefix.and_then(|rva| image.tail(rva).ok())
+        && tail.starts_with(&[2, 0])
+        && tail.get(2..10) == Some(&header_tail[..8])
+        && let Some(text) = tail.get(10..10 + 2 * n)
+        && tail.get(10 + 2 * n..12 + 2 * n) == Some(&[0, 0])
+    {
+        // The addresses inside `run` are of ANSI texts.
+        let ansi = *run;
+        let (end, _) = run.read(image, va, text, 0, |part| long_utf16_end(part, budget))?;
+        *run = Run {
+            past: run.past,
+            ..ansi
+        };
+        return Ok((end == text.len()).then_some(LiteralSpan {
+            va,
+            text,
+            wide: true,
+        }));
+    }
+    let Some(text) = header_tail.get(8..8 + n) else {
+        return Ok(None);
+    };
+    if header_tail.get(8 + n) != Some(&0) {
+        return Ok(None);
+    }
+    let (end, _) = match run.after(va) {
+        Some(known) => known,
+        None => run.read(image, va, text, 0, |part| {
+            text_end(part, |byte| literal_char_ok(cp1252(byte)), budget)
+        })?,
+    };
+    Ok((end >= n).then_some(LiteralSpan {
+        va,
+        text,
+        wide: false,
+    }))
+}
+
+/// How many bytes of `text` are what [`utf16_acceptable`] takes, paid by the
+/// block. No zero ends them.
+fn long_utf16_end(text: &[u8], budget: &mut Budget) -> Result<(usize, bool)> {
+    let units = text.as_chunks::<2>().0.iter();
+    let mut chars = char::decode_utf16(units.map(|unit| u16::from_le_bytes(*unit)));
+    let (mut at, mut paid) = (0, 0);
+    while at < text.len() {
+        // A character takes at most two units.
+        if at + 4 > paid {
+            budget.work(256)?;
+            paid += 256;
+        }
+        let Some(next) = chars.next() else {
+            break;
+        };
+        let c = next.unwrap_or('\u{fffd}');
+        if !literal_char_ok(c) {
+            break;
+        }
+        at += 2 * c.len_utf16();
+    }
+    Ok((at, false))
+}
+
+/// How many bytes of `tail` are the text that `ok` takes, and whether a zero
+/// ends them. Each block is paid before the look at it.
+fn text_end(tail: &[u8], ok: fn(u8) -> bool, budget: &mut Budget) -> Result<(usize, bool)> {
     for (index, block) in tail.chunks(256).enumerate() {
         budget.work(block.len() as u64)?;
-        if let Some(at) = block.iter().position(|&byte| !pchar_byte_ok(byte)) {
+        if let Some(at) = block.iter().position(|&byte| !ok(byte)) {
             return Ok((256 * index + at, block[at] == 0));
         }
     }
@@ -769,7 +857,7 @@ fn pchar_at<'a>(
         Err(Error::Malformed(_)) => return Ok(None),
         Err(err) => return Err(err),
     };
-    if read_literal(image, va, budget)?.is_some() {
+    if read_literal(image, va, Some(&mut runs.literal), budget)?.is_some() {
         return Ok(None);
     }
 
@@ -796,9 +884,9 @@ fn pchar_at<'a>(
             budget.work(1)?;
             known
         }
-        None => runs
-            .narrow
-            .read(image, va, tail, MAX_PCHAR, |part| text_end(part, budget))?,
+        None => runs.narrow.read(image, va, tail, MAX_PCHAR, |part| {
+            text_end(part, pchar_byte_ok, budget)
+        })?,
     };
     if !zero {
         return Ok(None);
@@ -1569,6 +1657,25 @@ mod tests {
         for (count, found) in [(2, None), (3, Some((6, true)))] {
             let text = [vec![1; 8], b"a\0".repeat(count), vec![0, 0, 1]].concat();
             assert_eq!(pchars(&text, &[8])[0].0, found, "{count}");
+        }
+    }
+
+    /// Each unit of a long wide text is paid, also the two of a character
+    /// outside the first plane.
+    #[test]
+    fn a_long_wide_text_pays_for_each_of_its_units() {
+        for unit in ["a", "\u{1f600}"] {
+            let text: Vec<u8> = unit
+                .repeat(5_000)
+                .encode_utf16()
+                .flat_map(u16::to_le_bytes)
+                .collect();
+            let mut budget = Budget::default();
+            let read = long_utf16_end(&text, &mut budget).unwrap();
+            assert_eq!(read, (text.len(), false));
+            let paid = budget.used().work;
+            let size = text.len() as u64;
+            assert!((size..size + 512).contains(&paid), "{unit} {paid}");
         }
     }
 
