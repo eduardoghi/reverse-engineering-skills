@@ -379,11 +379,12 @@ impl ClassIndex {
         budget: &mut Budget,
         mut visit: impl FnMut(&mut Budget, Va) -> Result<()>,
     ) -> Result<()> {
+        const LAYOUTS: [VmtLayout; 2] = [VmtLayout::Delphi2To2007, VmtLayout::Delphi2009OrLater];
         let section_work = section_work(image);
         let index_work = search_work(self.classes.len());
         let mut consider = |budget: &mut Budget, va: Va, value: u32| -> Result<()> {
             let vmt = Va(u64::from(value));
-            for layout in [VmtLayout::Delphi2To2007, VmtLayout::Delphi2009OrLater] {
+            for layout in LAYOUTS {
                 let offsets = layout.offsets();
                 let at = |offset: i32| vmt.0.checked_add_signed(i64::from(offset)).map(Va);
                 if at(offsets.self_) != Some(va) {
@@ -406,13 +407,20 @@ impl ClassIndex {
             Ok(())
         };
         budget.work(1 + image.sections().len() as u64)?;
+        let before = LAYOUTS.map(|layout| u64::from(layout.offsets().self_.unsigned_abs()));
         for (first, bytes) in image.mapped_parts() {
             budget.work(bytes.len() as u64)?;
             let first = image.image_base().0 + u64::from(first.0);
             for (at, raw) in bytes.array_windows::<4>().enumerate() {
                 crate::look();
                 let va = Va(first + at as u64);
-                consider(budget, va, u32::from_le_bytes(*raw))?;
+                let value = u32::from_le_bytes(*raw);
+                // Every byte gets here, and almost none is at the right distance
+                // before the address that it starts.
+                let distance = u64::from(value).wrapping_sub(va.0);
+                if distance == before[0] || distance == before[1] {
+                    consider(budget, va, value)?;
+                }
             }
         }
         Ok(())
