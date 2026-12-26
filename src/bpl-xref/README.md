@@ -2741,6 +2741,13 @@ interface of the files, so such a call has candidates and no target.
   place of the frame before. A store of zero has no step, nor has one in the frame of a caller. A
   register that a caller fills from its frame has its class in the same way, and so has an object
   whose field gives the one of the call.
+- A call of a nested procedure, which gets the EBP of the function that contains it, may change
+  every variable of that function, since what the procedure does to them is not read. So what was
+  stored in a variable before such a call gives no class to the object that is read from it after
+  the call, even when the procedure only reads. Neither does what is stored after the call, once
+  another call comes before the load. The answer is then a `candidate` with every class that has the
+  slot, and `missing` has `object-type`. An object that stays in a register through the call keeps
+  its class.
 - An object keeps the class that it was created with. Code that writes the address of another VMT
   over it is not followed.
 - The slots of a class and of the ones below it are read as the files have them, whatever the
