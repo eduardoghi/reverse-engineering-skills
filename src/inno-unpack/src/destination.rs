@@ -184,21 +184,28 @@ pub fn shown(path: &Path) -> String {
 }
 
 /// Matches a name, as UTF-32, against a shell pattern the way fnmatch does in Python, where `*` also crosses separators.
-pub fn glob(pattern: &[char], name: &[u32]) -> bool {
-    let (mut p, mut n) = (0, 0);
+/// The name is read again from the last star and never kept, because the one of a file that isn't in the installer can be as
+/// long as the metadata.
+pub fn glob(pattern: &[char], mut name: impl Iterator<Item = u32> + Clone) -> bool {
+    let mut p = 0;
     let mut star = None;
-    while let Some(&char) = name.get(n) {
+    loop {
+        let mut after = name.clone();
+        let Some(char) = after.next() else {
+            break;
+        };
         let rest = pattern.get(p..).unwrap_or_default();
         if rest.first() == Some(&'*') {
             p += 1;
-            star = Some((p, n));
+            star = Some((p, after));
         } else if let Some(size) = match_one(rest, char) {
             p += size;
-            n += 1;
-        } else if let Some((after, from)) = star {
+            name = after;
+        } else if let Some((start, next)) = &mut star {
             // Give the last star one more character.
-            (p, n) = (after, from + 1);
-            star = Some((p, n));
+            p = *start;
+            name = next.clone();
+            next.next();
         } else {
             return false;
         }
@@ -381,7 +388,8 @@ mod tests {
         ] {
             let chars: Vec<char> = pattern.chars().collect();
             let name: Vec<u32> = name.chars().map(u32::from).collect();
-            assert_eq!(glob(&chars, &name), expected, "{pattern} {name:?}");
+            let found = glob(&chars, name.iter().copied());
+            assert_eq!(found, expected, "{pattern} {name:?}");
         }
         // Half of a pair is any character, but not the one that is shown in its place.
         for (pattern, expected) in [
@@ -391,7 +399,9 @@ mod tests {
             ("\u{fffd}", false),
         ] {
             let chars: Vec<char> = pattern.chars().collect();
-            assert_eq!(glob(&chars, &[0xD800]), expected, "{pattern}");
+            assert_eq!(glob(&chars, [0xD800].into_iter()), expected, "{pattern}");
         }
+        // A name is only read as far as the pattern needs.
+        assert!(!glob(&['a'], std::iter::repeat(u32::from('b'))));
     }
 }
