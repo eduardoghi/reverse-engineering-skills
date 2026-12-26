@@ -45,8 +45,9 @@ use super::super::solve::{
     self, Block, Fixpoint, Program, Succ, Unmetered, VisitOrder, state_height, xorshift,
 };
 use super::super::state::State;
-use super::super::transfer::{self, Cx, gpr};
+use super::super::transfer::{self, Cx};
 use crate::Va;
+use crate::semantics::ops::gpr;
 use crate::values::{
     self, Evidence, Resolve, Symbol, SymbolKind, TopCause, Value as Public, ValueAnswer,
 };

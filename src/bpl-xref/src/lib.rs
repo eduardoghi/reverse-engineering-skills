@@ -28,6 +28,7 @@ pub mod methods;
 pub mod program;
 mod resources;
 mod rtti;
+mod semantics;
 mod sha256;
 pub mod sites;
 pub mod slots;
