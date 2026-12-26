@@ -916,10 +916,8 @@ fn plan_resstrings(
                     budgeted_format(budget, 32, || format!("    record 0x{:08x}", record_va.0))?;
                 out.line(budget, line)?;
             }
-            budget.work(search_work(groups.len()))?;
-            let group = groups.binary_search_by_key(&record_va, |&(target, _)| target);
-            if let Ok(index) = group {
-                out.references(budget, groups[index].1.iter().copied())?;
+            if let Some(group) = group_of(&groups, record_va, budget)? {
+                out.references(budget, group.iter().copied())?;
             } else if name.is_some() {
                 out.line(
                     budget,
@@ -967,6 +965,24 @@ fn group_refs(refs: Vec<(bool, Va, Va)>, budget: &mut Budget) -> Result<RefGroup
         budget.push(&mut groups[index].1, Reference { code, site, target })?;
     }
     Ok(groups)
+}
+
+/// The references of `target`. Pays the search and one more look at the group
+/// that it finds.
+fn group_of<'g>(
+    groups: &'g RefGroups,
+    target: Va,
+    budget: &mut Budget,
+) -> Result<Option<&'g [Reference]>> {
+    budget.work(search_work(groups.len()).saturating_add(1))?;
+    let found = groups.binary_search_by(|(key, _)| {
+        crate::look();
+        key.cmp(&target)
+    });
+    Ok(found.ok().map(|at| {
+        crate::look();
+        groups[at].1.as_slice()
+    }))
 }
 
 #[derive(Clone, Copy)]
@@ -2034,6 +2050,23 @@ mod tests {
             resstring_work(RECORDS, 0, 0, true) - base,
             3 * (search_work(1) - search_work(0))
         );
+    }
+
+    #[test]
+    fn the_group_of_a_record_pays_the_search_and_the_entry_that_it_finds() {
+        for count in [0u64, 1, 2, 3, 100, 1_000] {
+            let groups: RefGroups = (0..count).map(|at| (Va(2 * at), Vec::new())).collect();
+            for target in 0..=2 * count {
+                let mut budget = Budget::default();
+                crate::LOOKED.set(0);
+                let found = group_of(&groups, Va(target), &mut budget).unwrap();
+                assert_eq!(found.is_some(), target % 2 == 0 && target < 2 * count);
+                assert!(
+                    crate::LOOKED.get() <= budget.used().work,
+                    "{target} of {count}"
+                );
+            }
+        }
     }
 
     #[test]
