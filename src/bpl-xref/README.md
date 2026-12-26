@@ -3188,9 +3188,10 @@ position. The lists of `Analysis::traces` go on through it, for `vcall`. It give
 nothing that it finds goes back to the dataflow.
 
 An answer has up to four definitions, or says that there are more. A definition is what the position
-had at the entry of the function, an argument, the entry of a handler, a store of the four bytes
-with where they come from, or an operation that may have changed some of them. It also has where the
-value was before it went through the stack, followed from load to load.
+had when the function took its space, with what the push that took it wrote there, an argument, the
+entry of a handler, a store of the four bytes with where they come from, or an operation that may
+have changed some of them. It also has where the value was before it went through the stack,
+followed from load to load.
 
 An answer lists the hypotheses of the dataflow that it rests on and four suppositions of
 `program::Supposition`, which the documentation there states in full.

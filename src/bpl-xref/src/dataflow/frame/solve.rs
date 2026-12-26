@@ -91,7 +91,9 @@ pub(crate) enum Leaf {
 pub(crate) struct Rest {
     pub hypotheses: HypothesisSet,
     pub program: ProgramSet,
-    /// Some point of it is reached only if a call that may not return returns.
+    /// The load asked is reached only if a call that may not return returns, or a store of a
+    /// register that the leaves go through is. Nothing here tells that of a load between them, nor
+    /// of a definition in one of the paths.
     pub needs_return: bool,
     /// Some part of it was in another position before.
     pub moved: bool,
