@@ -2436,7 +2436,10 @@ interface of the files, so such a call has candidates and no target.
   A caller that passes something without a type leaves the call without a class, whatever the others
   pass, and so does a field read from an object that the caller itself received undeclared. When the
   list of callers is open, the classes that those found pass are candidates that lack
-  `every-caller`, and without any found there is no class.
+  `every-caller`, and without any found there is no class. An answer that lacks `every-caller`
+  says that another caller may pass another class and that the target may then be missing from the
+  list, in the line of the variable when it has one. The branches that it counts are the confirmed
+  ones, and `calls` may show others with `?`.
 - An object keeps the class that it was created with. Code that writes the address of another VMT
   over it is not followed.
 - The slots of a class and of the ones below it are read as the files have them, whatever the

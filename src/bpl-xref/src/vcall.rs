@@ -316,6 +316,10 @@ impl Lacks {
         }
     }
 
+    fn has(self, one: Missing) -> bool {
+        self.others & one.bit() != 0
+    }
+
     fn with_type(self, missing: MissingSet) -> Self {
         missing.iter().map(Missing::Type).fold(self, Self::with)
     }

@@ -605,6 +605,61 @@ fn a_variable_is_named_after_its_middle_function_was_answered() {
     assert!(all.contains(&alone), "{alone} in {all}");
 }
 
+/// The line of a variable says what a caller that was not found leaves open
+/// too, whether the variable is what the callers pass or joins it.
+#[test]
+fn a_variable_and_a_missing_caller_are_told_in_one_line() {
+    // test edx, edx; je over the load of the variable
+    let either = Bytes(&[0x85, 0xd2, 0x74, 7]);
+    for joined in [false, true] {
+        for open in [false, true] {
+            let mut made = Shapes::new();
+            let (shape, slot) = (made.own[SHAPE], made.slot);
+            let first = made.hand(shape) + 7;
+            let mut pieces = vec![TABLE, BY_EDX, RET];
+            if joined {
+                pieces.splice(0..0, [either, Address(EAX_CELL, slot), VALUE]);
+            }
+            let (start, site) = made.function(&pieces);
+            let name = match joined {
+                // What a method of the class hands on is of its class.
+                true => {
+                    let (caller, _) = made.function(&[Call(start), RET]);
+                    made.package.export("@App@TShape@Caller$qqrv", caller);
+                    "its value"
+                }
+                false => {
+                    let caller = [Address(EAX_CELL, slot), VALUE, Call(start), RET];
+                    let (caller, _) = made.function(&caller);
+                    made.package.export("@App@Caller$qqrv", caller);
+                    "the value of the variable @Lib@Main of lib.bpl"
+                }
+            };
+            if open {
+                made.function(&[Call(start), RET]);
+            }
+            let file = made.package.build();
+            let seen = one(&[&file], site, &VcallOptions::default());
+            let missing = &["every-caller", "variable-type"][usize::from(!open)..];
+            assert_eq!(seen.missing, missing, "{joined}");
+            assert_eq!(seen.rows, made.rows(&[SHAPE, SQUARE]), "{joined}");
+            let text = written(&file, &[site], false);
+            let may = match open {
+                true => MAY.replace("class the", "class, or another caller passes one, the"),
+                false => MAY.to_owned(),
+            };
+            let line = format!(
+                "      1 call in this file gives {name} to methods of TShape, at \
+                 0x{first:08x}{may}\n"
+            );
+            assert!(text.contains(&line), "{line} in {text}");
+            assert_eq!(text.matches("may not be in the list").count(), 1, "{text}");
+            let confirmed = text.contains(", by the only confirmed branch to it, at 0x");
+            assert_eq!(confirmed, open, "{text}");
+        }
+    }
+}
+
 /// What the callers pass is named too when only a part of it is a variable.
 #[test]
 fn a_variable_that_joins_what_was_received_is_named() {

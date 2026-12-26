@@ -293,7 +293,7 @@ impl Second {
         }
         for (at, cell) in divided {
             let budget = analysis.budget();
-            self.sites[at].1 = match tracer.uses(cell, true, budget)? {
+            self.sites[at].1 = match tracer.uses(cell, true, super::Others::No, budget)? {
                 Some(text) => Outcome::Told(tracer.trace.push_text(&text, budget)?),
                 None => Outcome::Same,
             };

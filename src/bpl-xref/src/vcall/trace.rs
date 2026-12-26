@@ -961,9 +961,11 @@ impl<'t, 'w, 's, 'a> Tracer<'t, 'w, 's, 'a> {
         facts: &mut Facts,
     ) -> Result<Result<(), Exhaustion>, AnalysisError> {
         let typed = way.typed.filter(|_| facts.typing != Typing::Unknown);
+        let sources = typed.map(|(_, sources)| sources);
         let origins = Origins {
-            sources: typed.map(|(_, sources)| sources),
+            sources,
             said,
+            others: sources.map_or(Others::No, |sources| said.others(sources)),
         };
         let mut texts = Vec::with_capacity(4);
         let mut origin = Assumptions::NONE;
@@ -1011,9 +1013,11 @@ impl<'t, 'w, 's, 'a> Tracer<'t, 'w, 's, 'a> {
             }
             let budget = analysis.budget();
             match (source, said.passed(site).and_then(|passed| passed.through)) {
-                (Source::Variable(cell), _) => texts.extend(self.uses(cell, false, budget)?),
+                (Source::Variable(cell), _) => {
+                    texts.extend(self.uses(cell, false, origins.others, budget)?);
+                }
                 (Source::Received, Some(Through { cell, others })) => {
-                    texts.extend(self.uses(cell, true, budget)?);
+                    texts.extend(self.uses(cell, true, origins.others, budget)?);
                     if others {
                         texts.push("other variables of other modules give it a class too".into());
                     }
@@ -1022,7 +1026,13 @@ impl<'t, 'w, 's, 'a> Tracer<'t, 'w, 's, 'a> {
             }
         }
         if origins.sources.is_some_and(|sources| sources.more) {
-            texts.push("the type comes from other places too".to_owned());
+            let mut text = "the type comes from other places too".to_owned();
+            // One of them may be the callers.
+            let every = Missing::Type(crate::types::Missing::EveryCaller);
+            if origins.others == Others::No && facts.lacks.has(every) {
+                text.push_str(ANOTHER_CALLER);
+            }
+            texts.push(text);
         }
         let steps = self.steps(&texts, analysis.budget())?;
         let mut one = Alternative {
@@ -1110,7 +1120,12 @@ impl<'t, 'w, 's, 'a> Tracer<'t, 'w, 's, 'a> {
                 if let Some(passed) = said.passed(*site)
                     && let Some(first) = passed.first
                 {
-                    text.push_str(&by_callers(passed.branches, first, analysis.budget())?);
+                    let others = match passed.is_open() {
+                        true => origins.others,
+                        false => Others::No,
+                    };
+                    let budget = analysis.budget();
+                    text.push_str(&by_callers(passed.branches, first, others, budget)?);
                 }
                 text
             }
@@ -1138,11 +1153,12 @@ impl<'t, 'w, 's, 'a> Tracer<'t, 'w, 's, 'a> {
     }
 
     /// The calls that say of what class the variable of `cell` is, with its
-    /// name when `names`.
+    /// name when `names`, and what `others` leaves open.
     fn uses(
         &self,
         cell: ImageVa,
         names: bool,
+        others: Others,
         budget: &mut Budget,
     ) -> Result<Option<String>, Error> {
         let Some(objects) = &self.objects else {
@@ -1179,9 +1195,13 @@ impl<'t, 'w, 's, 'a> Tracer<'t, 'w, 's, 'a> {
                     true => format!("the value of {}", self.variable(cell, budget)?),
                     false => "its value".to_owned(),
                 };
+                let caller = match others {
+                    Others::No => "",
+                    Others::Callers | Others::WithVariable => ", or another caller passes one,",
+                };
                 format!(
                     "{calls} {give} {value} to {}{them} 0x{:08x}, and if the variable is of \
-                     another class the target may not be in the list",
+                     another class{caller} the target may not be in the list",
                     owner(&uses, budget)?,
                     uses.first.0
                 )
@@ -1345,20 +1365,36 @@ pub(super) fn declared(
     Ok(text)
 }
 
-/// How many branches say what a function receives, and the first of them.
-pub(super) fn by_callers(branches: u32, first: Va, budget: &mut Budget) -> Result<String, Error> {
-    // The text takes 96 bytes at most.
-    budget.work(96)?;
-    Ok(match branches {
-        1 => format!(
-            ", by the only branch to it that was found, at 0x{:08x}",
-            first.0
-        ),
-        count => format!(
-            ", by the {count} branches to it that were found, the first at 0x{:08x}",
-            first.0
-        ),
-    })
+/// What follows from a list of callers that may lack one.
+const ANOTHER_CALLER: &str =
+    ", and if another caller passes another class the target may not be in the list";
+
+/// How many branches say what a function receives, and the first of them, with
+/// what the callers not found, `others`, leave open.
+pub(super) fn by_callers(
+    branches: u32,
+    first: Va,
+    others: Others,
+    budget: &mut Budget,
+) -> Result<String, Error> {
+    // The text takes 96 bytes at most, and what follows it 80.
+    budget.work(if others == Others::Callers { 176 } else { 96 })?;
+    let first = first.0;
+    let mut text = match (branches, others) {
+        (1, Others::No) => format!(", by the only branch to it that was found, at 0x{first:08x}"),
+        (count, Others::No) => {
+            format!(", by the {count} branches to it that were found, the first at 0x{first:08x}")
+        }
+        // `calls` may show others, marked `?`.
+        (1, _) => format!(", by the only confirmed branch to it, at 0x{first:08x}"),
+        (count, _) => {
+            format!(", by the {count} confirmed branches to it, the first at 0x{first:08x}")
+        }
+    };
+    if others == Others::Callers {
+        text.push_str(ANOTHER_CALLER);
+    }
+    Ok(text)
 }
 
 /// The variable that `module` has as `target`.
@@ -1437,6 +1473,18 @@ struct Origins<'f> {
     /// `None` without a type.
     sources: Option<&'f Sources>,
     said: &'f Said<'f>,
+    others: Others,
+}
+
+/// Whether callers that were not found may pass another class, and which line
+/// says that the target may then be missing from the list.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Others {
+    No,
+    /// That of the callers found.
+    Callers,
+    /// That of a variable, which says the same of its own class.
+    WithVariable,
 }
 
 /// What says the class of what a function receives.
@@ -1453,6 +1501,23 @@ impl<'f> Said<'f> {
         let of = |param: Param| site == DefSite::Entry(param.reg());
         let found = self.passed.iter().find(|((_, param), _)| of(*param));
         found.map(|(_, passed)| passed)
+    }
+
+    /// What the callers not found leave open in a type that `sources` give.
+    fn others(&self, sources: &Sources) -> Others {
+        let mut open = false;
+        let mut variable = false;
+        for &(site, source) in &sources.found {
+            let passed = self.passed(site).filter(|_| source == Source::Received);
+            open |= passed.is_some_and(Passed::is_open);
+            variable |= matches!(source, Source::Variable(_))
+                || passed.is_some_and(|passed| passed.through.is_some());
+        }
+        match (open, variable) {
+            (false, _) => Others::No,
+            (true, false) => Others::Callers,
+            (true, true) => Others::WithVariable,
+        }
     }
 }
 
