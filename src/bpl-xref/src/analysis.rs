@@ -2548,6 +2548,20 @@ mod tests {
     }
 
     #[test]
+    fn asking_whether_a_called_start_was_left_out_is_paid() {
+        let (data, jump) = called_switch(false, false);
+        let mut budget = Budget::default();
+        let view = PeView::parse(&data, &mut budget).unwrap();
+        let mut analysis = Analysis::new(&view, &mut budget);
+        // The first question prepares the locator.
+        analysis.leaves_a_called_start(jump).unwrap();
+        let before = analysis.budget().used().work;
+        analysis.leaves_a_called_start(jump).unwrap();
+        let paid = analysis.budget().used().work - before;
+        assert_eq!(paid, crate::locate::LEFT_OUT_WORK);
+    }
+
+    #[test]
     fn a_new_map_of_the_second_examination_is_charged_to_the_parent() {
         // More than all the rest of the command takes.
         const TEXT: u64 = 1_000_000;
