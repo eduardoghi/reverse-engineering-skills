@@ -62,10 +62,53 @@ pub(crate) struct View {
     pub part: Part,
 }
 
+impl View {
+    /// The register that the view names, `Register::None` for a low byte that
+    /// 32-bit code cannot name.
+    pub(crate) fn register(self) -> Register {
+        use Register as R;
+        let names = match self.part {
+            Part::Full => [
+                R::EAX,
+                R::EBX,
+                R::ECX,
+                R::EDX,
+                R::ESI,
+                R::EDI,
+                R::ESP,
+                R::EBP,
+            ],
+            Part::Low16 => [R::AX, R::BX, R::CX, R::DX, R::SI, R::DI, R::SP, R::BP],
+            Part::Low8 => [
+                R::AL,
+                R::BL,
+                R::CL,
+                R::DL,
+                R::None,
+                R::None,
+                R::None,
+                R::None,
+            ],
+            Part::High8 => [
+                R::AH,
+                R::BH,
+                R::CH,
+                R::DH,
+                R::None,
+                R::None,
+                R::None,
+                R::None,
+            ],
+        };
+        names[usize::from(self.reg)]
+    }
+}
+
 /// A memory operand. `size` is the number of bytes, zero when the extent is
 /// not fixed. `bit` is the register that moves the access away from the
 /// address, above or below it, by a signed bit offset ([`bit_offset`]).
 /// `segment` is an `fs:` or `gs:` access, which never addresses the stack.
+/// `prefixed` when a prefix names the segment, whichever it is.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct Mem {
     pub base: u8,
@@ -74,6 +117,7 @@ pub(crate) struct Mem {
     pub size: u8,
     pub bit: u8,
     pub segment: bool,
+    pub prefixed: bool,
     pub disp: u32,
 }
 
@@ -85,6 +129,7 @@ impl Mem {
         size: 0,
         bit: NO_REG,
         segment: false,
+        prefixed: false,
         disp: 0,
     };
 
@@ -97,6 +142,7 @@ impl Mem {
             size,
             bit: NO_REG,
             segment: false,
+            prefixed: false,
             disp: disp as u32,
         }
     }
@@ -234,6 +280,39 @@ pub(crate) enum Op {
     },
 }
 
+impl Op {
+    /// The general registers that the operation may write, by the bits of
+    /// [`Gpr`]. A call and an access that the decoder could not list whole may
+    /// write others.
+    pub(crate) fn written(&self) -> u8 {
+        let bit = |reg: Gpr| 1u8 << reg;
+        match *self {
+            Op::Generic {
+                writes,
+                partial,
+                conditional,
+                ..
+            } => writes | partial | conditional,
+            Op::Move { dst, .. }
+            | Op::Binary { dst, .. }
+            | Op::Unary { dst, .. }
+            | Op::Shift { dst, .. }
+            | Op::Extend { dst, .. }
+            | Op::CondMove { dst, .. }
+            | Op::SetCond { dst }
+            | Op::XchgMem { reg: dst, .. } => bit(dst.reg),
+            Op::Lea { dst, .. } => bit(dst),
+            Op::Xchg { a, b } => bit(a.reg) | bit(b.reg),
+            Op::Cdq => bit(EDX),
+            Op::Push { .. } | Op::PushAll { .. } | Op::Call { .. } | Op::Ret { .. } => bit(ESP),
+            Op::Pop { dst, .. } => bit(ESP) | dst.map_or(0, |dst| bit(dst.reg)),
+            Op::PopAll { .. } => u8::MAX,
+            Op::Leave => bit(ESP) | bit(EBP),
+            Op::Store { .. } => 0,
+        }
+    }
+}
+
 /// The micro-operation of `instruction`. `summary` gives the index of the
 /// call summary of a call site, `NO_SUMMARY` when the flow has none.
 pub(crate) fn lower(instruction: &Instruction, summary: impl FnOnce() -> u32) -> Op {
@@ -313,12 +392,13 @@ fn mem_of(
         },
         bit: NO_REG,
         segment: matches!(segment, Register::FS | Register::GS),
+        prefixed: false,
         disp,
     }
 }
 
 fn mem_operand(memory: MemoryOperand, repeated: bool) -> Mem {
-    mem_of(
+    let mem = mem_of(
         memory.segment,
         memory.base,
         memory.index,
@@ -327,7 +407,11 @@ fn mem_operand(memory: MemoryOperand, repeated: bool) -> Mem {
         memory.size.size(),
         memory.address_size,
         repeated,
-    )
+    );
+    Mem {
+        prefixed: memory.segment_prefix != Register::None,
+        ..mem
+    }
 }
 
 /// Whether a repeat prefix makes the extent of the memory accesses depend
@@ -345,6 +429,12 @@ fn src(kind: OperandKind, repeated: bool) -> Option<Src> {
         OperandKind::Memory(memory) => Some(Src::Load(mem_operand(memory, repeated))),
         _ => None,
     }
+}
+
+/// What an operand of `instruction` holds, `Src::Unknown` when no operation
+/// models it.
+pub(crate) fn source_of(instruction: &Instruction, kind: OperandKind) -> Src {
+    src(kind, repeated(instruction)).unwrap_or(Src::Unknown)
 }
 
 fn dst(kind: OperandKind) -> Option<View> {

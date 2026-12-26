@@ -23,6 +23,7 @@ use crate::x86::{
 use crate::{PeView, Rva, Va};
 
 mod address_map;
+mod bound;
 mod exceptions;
 mod overlap;
 #[cfg(test)]
