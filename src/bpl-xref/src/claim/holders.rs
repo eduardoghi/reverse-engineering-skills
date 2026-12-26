@@ -151,6 +151,7 @@ impl ClaimQuery for HolderQuery {
             site,
             refusal: claim.refusal,
             weakened: claim.weakened,
+            extendable: claim.extendable,
         }
     }
 }

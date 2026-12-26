@@ -10,12 +10,16 @@
 //! `clear` or drop, so it is never read for a flow that the cache rebuilt or
 //! that left it. Its own bytes stay charged as retained memory, which the
 //! eviction of flows counts.
+//!
+//! What the regions of an extended flow proved stays beside it in the same
+//! way, and its bytes are part of the ones of the flow.
 
 use std::collections::VecDeque;
 use std::mem::size_of;
 
 use super::budget::{CfgSessionHandle, FaultSite};
 use super::*;
+use crate::claim::budget_cause;
 use crate::code_index::CodeIndex;
 use crate::dataflow::Solution;
 use crate::symbols::ImportTable;
@@ -24,6 +28,7 @@ use crate::{PeView, Va};
 const FLOW_SLOT_BYTES: u64 = size_of::<Flow>() as u64;
 const KEY_SLOT_BYTES: u64 = size_of::<FlowKey>() as u64;
 const FACT_SLOT_BYTES: u64 = size_of::<Option<Solution>>() as u64;
+const BOUNDS_SLOT_BYTES: u64 = size_of::<Vec<RegionBound>>() as u64;
 /// Linear lookup over at most `FLOW_CACHE_ENTRIES` keys and the LRU move.
 const QUERY_CHARGE: u64 = QUERY_WORK + LRU_WORK;
 const LRU_WORK: u64 = 4;
@@ -44,6 +49,30 @@ pub struct CacheStats {
     pub facts_kept: u64,
     /// Facts that left the cache with their flow.
     pub facts_evicted: u64,
+    /// Requests for extended flows ([`FlowOptions::extend`]).
+    pub extensions: ExtensionStats,
+}
+
+/// What the requests for extended flows built.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ExtensionStats {
+    pub asked: u64,
+    /// Constructions with the extension, by how they ended. The ones without
+    /// a table to bound are not here.
+    pub refused: u64,
+    pub stopped: u64,
+    /// Requests answered by a refusal already known.
+    pub remembered: u64,
+    /// Session work of the constructions with the extension.
+    pub work: u64,
+}
+
+/// Where the last answer of the cache is.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Slot {
+    Scratch,
+    /// The most recently used entry.
+    Last,
 }
 
 /// Administrative collections of the cache, each allocated once.
@@ -52,6 +81,8 @@ enum AdminVec {
     Entries,
     History,
     Facts,
+    Bounds,
+    Refusals,
 }
 
 pub struct FlowCache {
@@ -60,8 +91,16 @@ pub struct FlowCache {
     /// The fact of the flow at the same position of `entries`. Allocated
     /// with the first fact, and as long as `entries` from then on.
     facts: Vec<Option<Solution>>,
+    /// What the regions of the flow at the same position of `entries` proved.
+    /// Allocated with the first extended flow, and as long as `entries` from
+    /// then on.
+    bounds: Vec<Vec<RegionBound>>,
     recent_evictions: VecDeque<FlowKey>,
+    /// Keys whose extension was refused by its rules, never by a quota.
+    /// Forgetting one only costs its construction again.
+    refusals: VecDeque<FlowKey>,
     scratch: Option<Flow>,
+    scratch_bounds: Vec<RegionBound>,
     scratch_bytes: u64,
     admin_bytes: u64,
     handle: Option<CfgSessionHandle>,
@@ -73,8 +112,11 @@ impl FlowCache {
         Self {
             entries: Vec::new(),
             facts: Vec::new(),
+            bounds: Vec::new(),
             recent_evictions: VecDeque::new(),
+            refusals: VecDeque::new(),
             scratch: None,
+            scratch_bounds: Vec::new(),
             scratch_bytes: 0,
             admin_bytes: 0,
             handle: None,
@@ -176,6 +218,8 @@ impl FlowCache {
         self.entries.capacity() as u64 * FLOW_SLOT_BYTES
             + history
             + self.facts.capacity() as u64 * FACT_SLOT_BYTES
+            + self.bounds.capacity() as u64 * BOUNDS_SLOT_BYTES
+            + self.refusals.capacity() as u64 * KEY_SLOT_BYTES
     }
 
     fn bind_or_check(&mut self, budget: &CfgBudget<'_>) -> Result<(), CfgError> {
@@ -201,10 +245,13 @@ impl FlowCache {
         }
         let bytes = self.retained_bytes();
         self.scratch = None;
+        self.scratch_bounds = Vec::new();
         self.scratch_bytes = 0;
         self.facts = Vec::new();
+        self.bounds = Vec::new();
         self.entries = Vec::new();
         self.recent_evictions = VecDeque::new();
+        self.refusals = VecDeque::new();
         self.admin_bytes = 0;
         self.handle = None;
         budget.release_retained(bytes, FaultSite::CacheClear);
@@ -260,6 +307,18 @@ impl FlowCache {
                 FLOW_CACHE_ENTRIES,
                 FACT_SLOT_BYTES,
             ),
+            AdminVec::Bounds => (
+                self.bounds.capacity(),
+                self.bounds.is_empty(),
+                FLOW_CACHE_ENTRIES,
+                BOUNDS_SLOT_BYTES,
+            ),
+            AdminVec::Refusals => (
+                self.refusals.capacity(),
+                self.refusals.is_empty(),
+                RECENT_EVICTIONS,
+                KEY_SLOT_BYTES,
+            ),
         };
         if capacity >= slots {
             return true;
@@ -282,6 +341,8 @@ impl FlowCache {
             AdminVec::Entries => self.entries.try_reserve_exact(slots).is_ok(),
             AdminVec::History => self.recent_evictions.try_reserve_exact(slots).is_ok(),
             AdminVec::Facts => self.facts.try_reserve_exact(slots).is_ok(),
+            AdminVec::Bounds => self.bounds.try_reserve_exact(slots).is_ok(),
+            AdminVec::Refusals => self.refusals.try_reserve_exact(slots).is_ok(),
         };
         let expected = self.admin_bytes.saturating_add(charged);
         let real = self.admin_capacity_bytes();
@@ -300,6 +361,8 @@ impl FlowCache {
             AdminVec::Entries => self.entries = Vec::new(),
             AdminVec::History => self.recent_evictions = VecDeque::new(),
             AdminVec::Facts => self.facts = Vec::new(),
+            AdminVec::Bounds => self.bounds = Vec::new(),
+            AdminVec::Refusals => self.refusals = VecDeque::new(),
         }
         budget.release_retained(charged, FaultSite::CacheAdminRefused);
         false
@@ -319,6 +382,28 @@ impl FlowCache {
         options: FlowOptions,
         budget: &mut CfgBudget<'_>,
     ) -> Result<&'b Flow, CfgError> {
+        // The bounds of an extended flow would be lost here.
+        let options = FlowOptions {
+            extend: false,
+            ..options
+        };
+        let (flow, _) = self.get_extended(image, index, imports, start, options, budget)?;
+        Ok(flow)
+    }
+
+    /// [`FlowCache::get`] for options that may ask for the extension, with
+    /// what the regions of the flow proved, by site. A flow whose extension
+    /// is refused is the one without it, since the claims of the other sites
+    /// read it too.
+    pub fn get_extended<'b>(
+        &'b mut self,
+        image: &PeView<'_>,
+        index: &CodeIndex<'_>,
+        imports: &ImportTable<'_>,
+        start: Va,
+        options: FlowOptions,
+        budget: &mut CfgBudget<'_>,
+    ) -> Result<(&'b Flow, &'b [RegionBound]), CfgError> {
         if image.id() != index.image_id() || image.id() != imports.image_id() {
             return Err(CfgError::ImageMismatch);
         }
@@ -328,9 +413,24 @@ impl FlowCache {
             start,
             options,
         };
-        // Lookup and LRU update are paid before they run. Without that work
-        // the query gets an empty partial flow with the exhausted quota, and
-        // a stored entry and its LRU position stay unchanged.
+        let slot = if options.extend {
+            self.fetch_extended(image, index, imports, key, budget)?
+        } else {
+            self.fetch(image, index, imports, key, budget)?
+        };
+        Ok(match slot {
+            Slot::Scratch => (self.scratch.as_ref().unwrap(), &self.scratch_bounds),
+            Slot::Last => (
+                self.entries.last().unwrap(),
+                self.bounds.last().map_or(&[], Vec::as_slice),
+            ),
+        })
+    }
+
+    /// Lookup and LRU update, paid before they run. Without that work the
+    /// query gets an empty partial flow with the exhausted quota, and a
+    /// stored entry and its LRU position stay unchanged. `None` is a miss.
+    fn look(&mut self, key: FlowKey, budget: &mut CfgBudget<'_>) -> Option<Slot> {
         if let Err(stop) = budget.charge_work(QUERY_CHARGE, WorkKind::Query) {
             self.stats.exhausted_queries += 1;
             self.release_scratch(budget);
@@ -338,28 +438,111 @@ impl FlowCache {
                 key,
                 FlowStatus::Partial(PartialReason::Resource(stop.resource())),
             ));
-            return Ok(self.scratch.as_ref().unwrap());
+            return Some(Slot::Scratch);
         }
-        if let Some(position) = self.position(&key) {
-            self.stats.hits += 1;
-            let flow = self.entries.remove(position);
-            self.entries.push(flow);
-            if self.facts.len() > position {
-                let fact = self.facts.remove(position);
-                self.facts.push(fact);
-            }
-            return Ok(self.entries.last().unwrap());
+        let position = self.position(&key)?;
+        self.stats.hits += 1;
+        let flow = self.entries.remove(position);
+        self.entries.push(flow);
+        if self.facts.len() > position {
+            let fact = self.facts.remove(position);
+            self.facts.push(fact);
+        }
+        if self.bounds.len() > position {
+            let bounds = self.bounds.remove(position);
+            self.bounds.push(bounds);
+        }
+        Some(Slot::Last)
+    }
+
+    fn fetch(
+        &mut self,
+        image: &PeView<'_>,
+        index: &CodeIndex<'_>,
+        imports: &ImportTable<'_>,
+        key: FlowKey,
+        budget: &mut CfgBudget<'_>,
+    ) -> Result<Slot, CfgError> {
+        if let Some(slot) = self.look(key, budget) {
+            return Ok(slot);
         }
         self.stats.misses += 1;
         // The previous scratch flow is released before the build, so its
         // retained bytes cannot be what refuses the new flow.
         self.release_scratch(budget);
+        let (flow, _) = self.build(image, index, imports, key, budget)?;
+        Ok(self.store(flow, Vec::new(), budget))
+    }
+
+    /// The flow of `key`, which asks for the extension. One without a table to
+    /// bound is the flow without the extension, and answers the requests of
+    /// both kinds.
+    fn fetch_extended(
+        &mut self,
+        image: &PeView<'_>,
+        index: &CodeIndex<'_>,
+        imports: &ImportTable<'_>,
+        key: FlowKey,
+        budget: &mut CfgBudget<'_>,
+    ) -> Result<Slot, CfgError> {
+        let plain = FlowKey {
+            options: FlowOptions {
+                extend: false,
+                ..key.options
+            },
+            ..key
+        };
+        self.stats.extensions.asked += 1;
+        if let Some(slot) = self.look(key, budget) {
+            return Ok(slot);
+        }
+        // Only a complete flow is an entry, and it has no table to bound.
+        if let Some(slot) = self.look(plain, budget) {
+            return Ok(slot);
+        }
+        self.stats.misses += 1;
+        self.release_scratch(budget);
+        if self.refusals.contains(&key) {
+            self.stats.extensions.remembered += 1;
+        } else {
+            let before = budget.session_work();
+            let (mut flow, extension) = self.build(image, index, imports, key, budget)?;
+            let ended = if budget_cause(flow.status, flow.overlap_resolution).is_some() {
+                Ended::Stopped
+            } else {
+                extension.ended
+            };
+            let stats = &mut self.stats.extensions;
+            stats.work += budget.session_work().saturating_sub(before);
+            match ended {
+                Ended::Same => flow.key = plain,
+                Ended::Stopped => stats.stopped += 1,
+                Ended::Refused => stats.refused += 1,
+            }
+            if ended != Ended::Refused {
+                return Ok(self.store(flow, extension.bounds, budget));
+            }
+            self.remember(key, budget);
+        }
+        let (flow, _) = self.build(image, index, imports, plain, budget)?;
+        Ok(self.store(flow, Vec::new(), budget))
+    }
+
+    fn build(
+        &mut self,
+        image: &PeView<'_>,
+        index: &CodeIndex<'_>,
+        imports: &ImportTable<'_>,
+        key: FlowKey,
+        budget: &mut CfgBudget<'_>,
+    ) -> Result<(Flow, Extension), CfgError> {
         let reconstructed = self.recent_evictions.contains(&key);
         let kind = if reconstructed {
             BuildKind::Reconstruction
         } else {
             BuildKind::InitialDecode
         };
+        let mut extension = Extension::default();
         let flow = {
             let mut room = |budget: &mut CfgBudget<'_>, status: FlowStatus, needed: u64| {
                 self.make_room(budget, status, needed)
@@ -368,24 +551,27 @@ impl FlowCache {
                 image,
                 index,
                 imports,
-                start,
-                options,
+                key.start,
+                key.options,
                 budget,
                 kind,
                 Some(&mut room),
+                Some(&mut extension),
             )?
         };
         if reconstructed {
             self.stats.reconstructions += 1;
         }
+        Ok((flow, extension))
+    }
+
+    /// Keeps `flow`, as an entry when it is complete and fits.
+    fn store(&mut self, flow: Flow, bounds: Vec<RegionBound>, budget: &mut CfgBudget<'_>) -> Slot {
         if flow.status != FlowStatus::Complete
             || flow.live_bytes == 0
             || flow.live_bytes > budget.limits.single_flow_bytes
         {
-            self.stats.uncached += 1;
-            self.scratch_bytes = flow.live_bytes;
-            self.scratch = Some(flow);
-            return Ok(self.scratch.as_ref().unwrap());
+            return self.store_scratch(flow, bounds);
         }
         let admin_need = self.insert_admin_need();
         while self.entries.len() >= FLOW_CACHE_ENTRIES
@@ -397,20 +583,42 @@ impl FlowCache {
             }
             self.evict_one(budget, 0);
         }
-        if !self.can_insert(budget, admin_need) || !self.reserve_admin(budget, AdminVec::Entries, 0)
+        if !self.can_insert(budget, admin_need)
+            || !self.reserve_admin(budget, AdminVec::Entries, 0)
+            || (!bounds.is_empty() && !self.reserve_admin(budget, AdminVec::Bounds, 0))
         {
-            self.stats.uncached += 1;
-            self.scratch_bytes = flow.live_bytes;
-            self.scratch = Some(flow);
-            return Ok(self.scratch.as_ref().unwrap());
+            return self.store_scratch(flow, bounds);
         }
         debug_assert!(self.entries.len() < self.entries.capacity());
         self.entries.push(flow);
         if self.facts.capacity() > 0 {
             self.facts.push(None);
         }
+        if self.bounds.capacity() > 0 {
+            self.bounds.resize_with(self.entries.len() - 1, Vec::new);
+            self.bounds.push(bounds);
+        }
         self.scratch_bytes = 0;
-        Ok(self.entries.last().unwrap())
+        Slot::Last
+    }
+
+    fn store_scratch(&mut self, flow: Flow, bounds: Vec<RegionBound>) -> Slot {
+        self.stats.uncached += 1;
+        self.scratch_bytes = flow.live_bytes;
+        self.scratch_bounds = bounds;
+        self.scratch = Some(flow);
+        Slot::Scratch
+    }
+
+    /// Keeps that the extension of `key` is refused, if the list fits.
+    fn remember(&mut self, key: FlowKey, budget: &mut CfgBudget<'_>) {
+        if !self.reserve_admin(budget, AdminVec::Refusals, 0) {
+            return;
+        }
+        if self.refusals.len() >= RECENT_EVICTIONS {
+            self.refusals.pop_front();
+        }
+        self.refusals.push_back(key);
     }
 
     /// Whether the cache holds the flow of `key`.
@@ -487,6 +695,9 @@ impl FlowCache {
         }
         let flow = self.entries.remove(0);
         drop(self.remove_fact(0));
+        if !self.bounds.is_empty() {
+            self.bounds.remove(0);
+        }
         let (key, bytes) = (flow.key, flow.live_bytes);
         drop(flow);
         budget.release_retained(bytes, FaultSite::CacheEvict);
@@ -503,6 +714,7 @@ impl FlowCache {
     }
 
     fn release_scratch(&mut self, budget: &mut CfgBudget<'_>) {
+        self.scratch_bounds = Vec::new();
         if self.scratch.take().is_some() {
             budget.release_retained(self.scratch_bytes, FaultSite::CacheScratch);
             self.scratch_bytes = 0;
@@ -531,9 +743,12 @@ impl Drop for FlowCache {
         };
         let bytes = self.retained_bytes();
         self.facts = Vec::new();
+        self.bounds = Vec::new();
         self.entries = Vec::new();
         self.recent_evictions = VecDeque::new();
+        self.refusals = VecDeque::new();
         self.scratch = None;
+        self.scratch_bounds = Vec::new();
         self.scratch_bytes = 0;
         self.admin_bytes = 0;
         handle.release_retained(bytes, FaultSite::CacheDropped);
@@ -567,5 +782,39 @@ mod tests {
         assert!(!cache.can_insert(&budget, 0));
         cache.entries.clear();
         assert!(!cache.can_insert(&budget, 200));
+    }
+
+    #[test]
+    fn the_bounds_of_extended_flows_are_charged_and_go_with_their_flows() {
+        let mut parent = Budget::default();
+        let mut budget = CfgBudget::new(&mut parent, CfgLimits::default());
+        let mut cache = FlowCache::new();
+        cache.bind_or_check(&budget).unwrap();
+        // The list with the bounds of every entry.
+        assert!(cache.reserve_admin(&mut budget, AdminVec::Bounds, 0));
+        let slots = cache.bounds.capacity();
+        assert!(slots >= FLOW_CACHE_ENTRIES);
+        let bytes = (slots * size_of::<Vec<RegionBound>>()) as u64;
+        assert_eq!(
+            (cache.admin_bytes(), budget.retained_bytes()),
+            (bytes, bytes)
+        );
+        // The ones of a flow that is no entry, whose bytes count them.
+        let key = FlowKey {
+            image_id: crate::ImageId::of(&[0]),
+            start: Va(0),
+            options: FlowOptions::EXTENDED,
+        };
+        let bound = RegionBound {
+            site_rva: 0,
+            low: 0,
+            exits: [0; 2],
+            more_exits: false,
+        };
+        cache.store_scratch(Flow::empty(key, FlowStatus::Complete), vec![bound]);
+        cache.release_scratch(&mut budget);
+        assert_eq!(cache.scratch_bounds.capacity(), 0);
+        cache.clear(&mut budget).unwrap();
+        assert_eq!(budget.retained_bytes(), 0);
     }
 }

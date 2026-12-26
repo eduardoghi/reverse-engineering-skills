@@ -23,7 +23,7 @@ pub(crate) use build::{
 pub(crate) use build::{
     finally_body, goes_on, is_finally_stub, opening_handler, starts_a_function,
 };
-pub use cache::{CacheStats, FlowCache};
+pub use cache::{CacheStats, ExtensionStats, FlowCache};
 pub use redecode::{BlockWalk, InstructionAt, RangeWalk, RedecodeKind, Visit};
 
 use std::cmp::{Ordering, Reverse};
@@ -168,6 +168,10 @@ pub struct FlowOptions {
     pub confirm_calls: bool,
     pub include_exceptions: bool,
     pub include_jump_tables: bool,
+    /// The recovery goes on from its settled state with the bounds that every
+    /// path into a jump gives, all or nothing. A flow asked without a place for
+    /// them ([`FlowCache::get_extended`]) is the one without the extension.
+    pub extend: bool,
 }
 
 impl Default for FlowOptions {
@@ -180,6 +184,7 @@ impl Default for FlowOptions {
             confirm_calls: true,
             include_exceptions: false,
             include_jump_tables: false,
+            extend: false,
         }
     }
 }
@@ -202,6 +207,13 @@ impl FlowOptions {
         confirm_calls: true,
         include_exceptions: true,
         include_jump_tables: true,
+        extend: false,
+    };
+
+    /// [`FlowOptions::LOCATE`] with the extension.
+    pub const EXTENDED: Self = Self {
+        extend: true,
+        ..Self::LOCATE
     };
 }
 
@@ -393,6 +405,14 @@ pub enum UnresolvedReason {
     ExceptionOpening,
 }
 
+impl UnresolvedReason {
+    /// Whether it is a jump through a table that the chain does not bound,
+    /// which the paths into the jump may still do.
+    pub(crate) fn lacks_bound(self) -> bool {
+        matches!(self, Self::JumpTableNoBound | Self::JumpTableAmbiguousBound)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct UnresolvedEdge {
     pub site_rva: u32,
@@ -539,6 +559,39 @@ impl PartialOrd for DataRange {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
     }
+}
+
+/// What the paths into the jump of a table prove of its selector, which takes
+/// the values from `low` on. The first entry of the table is the one of `low`.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct RegionBound {
+    pub site_rva: u32,
+    pub low: i32,
+    /// The two lowest addresses where a path leaves the region without the
+    /// jump, 0 for none.
+    pub exits: [u32; 2],
+    pub more_exits: bool,
+}
+
+/// How the extension of a flow ended.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum Ended {
+    /// No table lacked a bound, so the flow is the one without the extension.
+    #[default]
+    Same,
+    /// By its rules, or by a limit that no budget changes. The flow is empty.
+    Refused,
+    /// By a quota, in any phase.
+    Stopped,
+}
+
+/// What the extension of a flow did. It stays outside [`Flow`], so that the
+/// flows without one keep their size.
+#[derive(Debug, Default)]
+pub(crate) struct Extension {
+    pub ended: Ended,
+    /// By site, for the tables that no chain bounds.
+    pub bounds: Vec<RegionBound>,
 }
 
 /// Descriptor of a confirmed jump table. The value-to-target map is not

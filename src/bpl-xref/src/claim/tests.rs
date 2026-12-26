@@ -49,6 +49,7 @@ fn candidate(via: Via, reliable: bool, open: Option<UnresolvedReason>, says: Say
         via,
         reliable,
         open,
+        extendable: false,
         says,
         operand: None,
     }
@@ -1334,7 +1335,8 @@ fn a_flow_that_a_budget_weakened_marks_the_claim_and_a_structural_limit_does_not
 }
 
 /// Which states of a site a second examination may not answer over a first
-/// one. A reference keeps its mark, so none of its states is one.
+/// one. A jump through a table has the ones of its site, and a reference keeps
+/// its mark, so none of its states is one.
 #[test]
 fn only_a_claim_that_denies_the_site_turns_a_second_examination_down() {
     let by = Va(0x40_1000);
@@ -1380,8 +1382,13 @@ fn only_a_claim_that_denies_the_site_turns_a_second_examination_down() {
         weak(false),
         stub(StubCheck::NotStubStart),
     ];
+    let jump = |site| JumpClaim {
+        site,
+        exact: [None; MAX_CANDIDATES],
+        weak: Some(by),
+    };
     for claim in denying {
-        assert!(claim.denies(), "{claim:?}");
+        assert!(claim.denies() && jump(claim).denies(), "{claim:?}");
     }
     let keeping = [
         weak(true),
@@ -1394,7 +1401,7 @@ fn only_a_claim_that_denies_the_site_turns_a_second_examination_down() {
         }),
     ];
     for claim in keeping {
-        assert!(!claim.denies(), "{claim:?}");
+        assert!(!claim.denies() && !jump(claim).denies(), "{claim:?}");
     }
 
     let weak = |encodes| {

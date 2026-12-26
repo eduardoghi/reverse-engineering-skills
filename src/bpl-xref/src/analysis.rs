@@ -40,11 +40,11 @@ use std::fmt;
 use crate::callers::CallerSession;
 use crate::cfg::{
     CacheStats, CfgBudget, CfgError, CfgLimits, CfgResource, CfgStats, Flow, FlowCache,
-    FlowOptions, search_work,
+    FlowOptions, RegionBound, search_work,
 };
 use crate::claim::{
-    self, AddressClaim, ClaimQuery, FlowDoubt, Link, OperandClaim, OwnerClaim, Reclaimable,
-    SiteAxis, SiteLevel,
+    self, AddressClaim, ClaimQuery, FlowDoubt, JumpClaim, JumpSite, Link, OperandClaim, OwnerClaim,
+    Reclaimable, SiteAxis, SiteLevel,
 };
 pub use crate::claim::{BranchSite, OperandSite};
 use crate::code_index::CodeIndex;
@@ -553,6 +553,16 @@ impl<'a, 'p> Analysis<'a, 'p> {
         &mut self,
         query: impl FnOnce(&Locator<'_>, &mut FlowCache, &mut CfgBudget<'p>) -> R,
     ) -> Result<R, Error> {
+        self.with_profile(FlowOptions::LOCATE, query)
+    }
+
+    /// [`Analysis::with_locator`] over the flows of `profile`. Only the second
+    /// pass of `case` asks for another one.
+    fn with_profile<R>(
+        &mut self,
+        profile: FlowOptions,
+        query: impl FnOnce(&Locator<'_>, &mut FlowCache, &mut CfgBudget<'p>) -> R,
+    ) -> Result<R, Error> {
         self.prepare_locator()?;
         self.ensure_session();
         let Funds::Session { cache, cfg } = &mut self.funds else {
@@ -564,7 +574,8 @@ impl<'a, 'p> Analysis<'a, 'p> {
             self.classes.as_ref().unwrap(),
             self.code_index.as_ref().unwrap(),
             self.tables.as_ref().unwrap(),
-        )?;
+        )?
+        .with_profile(profile);
         Ok(query(&locator, cache, cfg))
     }
 
@@ -795,6 +806,19 @@ impl<'a, 'p> Analysis<'a, 'p> {
         self.run(vas, |claim| claim)
     }
 
+    /// Claims of jumps through tables over the extended flows, which both
+    /// examinations read, in the same order and with every examined start that
+    /// reaches each jump.
+    pub fn jump_claims(
+        &mut self,
+        sites: &[JumpSite],
+    ) -> Result<Claims<AddressClaim<JumpClaim>>, AnalysisError> {
+        let profile = FlowOptions::EXTENDED;
+        let mut claims = self.run_with(sites, profile, |claim| claim)?;
+        self.reclaim_with(sites, profile, &mut claims, |claim| claim, None, keep_all)?;
+        Ok(claims)
+    }
+
     /// Owner claims of `vas`, in the same order, under the batch policy of
     /// the session. Each claim is the owner axis of [`Analysis::claims`],
     /// kept alone so that a query of many addresses pays for less memory.
@@ -868,6 +892,20 @@ impl<'a, 'p> Analysis<'a, 'p> {
     pub(crate) fn reclaim<K: ClaimQuery + Ord, T: Reclaimable>(
         &mut self,
         keys: &[K],
+        claims: &mut Claims<T>,
+        project: impl Fn(AddressClaim<K::Site>) -> T,
+        halted: Option<Exhaustion>,
+        keep: impl FnMut(&mut Budget, &[(K, u32)], T) -> Result<(), Exhaustion>,
+    ) -> Result<Vec<u32>, AnalysisError> {
+        self.reclaim_with(keys, FlowOptions::LOCATE, claims, project, halted, keep)
+    }
+
+    /// [`Analysis::reclaim`] over the flows of `profile`, the one of the first
+    /// examination.
+    fn reclaim_with<K: ClaimQuery + Ord, T: Reclaimable>(
+        &mut self,
+        keys: &[K],
+        profile: FlowOptions,
         claims: &mut Claims<T>,
         project: impl Fn(AddressClaim<K::Site>) -> T,
         halted: Option<Exhaustion>,
@@ -948,7 +986,7 @@ impl<'a, 'p> Analysis<'a, 'p> {
                 break;
             }
             answers.clear();
-            let asked = self.with_locator(|locator, cache, cfg| {
+            let asked = self.with_profile(profile, |locator, cache, cfg| {
                 locator.claims_again(cache, cfg, batch, &mut answers)
             });
             match asked {
@@ -967,7 +1005,13 @@ impl<'a, 'p> Analysis<'a, 'p> {
             for (&key, &answer) in batch.iter().zip(&answers) {
                 let positions = positions(key);
                 match answer {
-                    Again::Nothing => {}
+                    Again::Nothing { extendable: false } => {}
+                    Again::Nothing { extendable: true } => {
+                        for &(_, at) in positions {
+                            let claim = &mut claims.claims[at as usize];
+                            *claim = claim.extendable();
+                        }
+                    }
                     Again::Cut(cause) => cut_address(claims, positions, cause),
                     Again::Owner(claim) => {
                         let new = project(claim);
@@ -996,6 +1040,15 @@ impl<'a, 'p> Analysis<'a, 'p> {
     fn run<K: ClaimQuery + Ord, T: Copy>(
         &mut self,
         keys: &[K],
+        project: impl Fn(AddressClaim<K::Site>) -> T,
+    ) -> Result<Claims<T>, AnalysisError> {
+        self.run_with(keys, FlowOptions::LOCATE, project)
+    }
+
+    fn run_with<K: ClaimQuery + Ord, T: Copy>(
+        &mut self,
+        keys: &[K],
+        profile: FlowOptions,
         project: impl Fn(AddressClaim<K::Site>) -> T,
     ) -> Result<Claims<T>, AnalysisError> {
         let address = K::va;
@@ -1052,7 +1105,7 @@ impl<'a, 'p> Analysis<'a, 'p> {
             let mut refused = stop.map(|refusal| refusal.cause);
             answers.clear();
             if refused.is_none() {
-                let asked = self.with_locator(|locator, cache, cfg| {
+                let asked = self.with_profile(profile, |locator, cache, cfg| {
                     locator.claims_into(cache, cfg, batch, &mut answers)
                 })?;
                 match asked {
@@ -1588,6 +1641,24 @@ impl Flows<'_, '_> {
             self.imports,
             start,
             FlowOptions::LOCATE,
+            cfg,
+        )
+    }
+
+    /// The extended flow of `start`, the one of [`Analysis::jump_claims`], and
+    /// what its regions proved.
+    pub fn get_extended<'c>(
+        &self,
+        cache: &'c mut FlowCache,
+        cfg: &mut CfgBudget<'_>,
+        start: Va,
+    ) -> Result<(&'c Flow, &'c [RegionBound]), CfgError> {
+        cache.get_extended(
+            self.image,
+            self.index,
+            self.imports,
+            start,
+            FlowOptions::EXTENDED,
             cfg,
         )
     }

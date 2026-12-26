@@ -5,8 +5,8 @@
 
 use bpl_xref::analysis::{Analysis, AnalysisError};
 use bpl_xref::case::{
-    Arithmetic, CaseEvidence, CaseOutcome, CaseReport, UnknownArithmetic, case_maps, parse_site,
-    run_case,
+    Arithmetic, CaseEvidence, CaseOutcome, CaseReport, FromBytes, UnknownArithmetic, case_maps,
+    parse_site, run_case,
 };
 use bpl_xref::cfg::{CfgLimits, CfgResource, UnresolvedReason};
 use bpl_xref::claim::{Gap, OwnerClaim, Weakness};
@@ -546,9 +546,26 @@ fn outcomes_under(data: &[u8], sites: &[Va], set: impl Fn(&mut CfgLimits)) -> Ve
         .count() as u64;
     assert_eq!(missing, report.not_analyzed, "{report:?}");
     assert_eq!(missing > 0, report.stopped_at.is_some(), "{report:?}");
-    // The session quotas neither stop the check of a reading nor count it.
-    assert_eq!((report.unchecked, report.unchecked_cause), (0, None));
+    // The session quotas neither stop the check of a reading nor count it. They
+    // count a map read from the bytes that they keep from the second question.
+    let kept = report
+        .outcomes()
+        .filter(|&outcome| *outcome != uncut(outcome));
+    assert_eq!(report.unchecked, kept.count() as u64, "{report:?}");
+    assert_eq!(report.unchecked > 0, report.unchecked_cause.is_some());
     answers(&report)
+}
+
+/// `outcome` without the quota that a map read from the bytes says.
+fn uncut(outcome: &CaseOutcome) -> CaseOutcome {
+    let mut outcome = outcome.clone();
+    if let CaseOutcome::Map(map) = &mut outcome
+        && let CaseEvidence::Unanchored { why } = &mut map.evidence
+        && let FromBytes::Cut { nearest, .. } = *why
+    {
+        *why = FromBytes::Uncovered { nearest };
+    }
+    outcome
 }
 
 /// Sets one quota of the session limits.
@@ -595,7 +612,7 @@ fn a_smaller_quota_only_turns_answers_into_not_analyzed() {
             stopped += usize::from(outcomes != full);
             for (outcome, whole) in outcomes.iter().zip(&full) {
                 assert!(
-                    outcome == whole || matches!(outcome, CaseOutcome::NotAnalyzed(_)),
+                    uncut(outcome) == *whole || matches!(outcome, CaseOutcome::NotAnalyzed(_)),
                     "{name} = {value}: {outcome:?} where the full budget gives {whole:?}"
                 );
             }

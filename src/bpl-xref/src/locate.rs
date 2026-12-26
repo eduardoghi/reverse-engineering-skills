@@ -367,7 +367,8 @@ pub(crate) enum Again<S> {
     /// ([`AddressClaim::adds_an_owner`]).
     Owner(AddressClaim<S>),
     /// It adds none, and had nothing left to look at or nothing to find.
-    Nothing,
+    /// `extendable` when some flow that it read refused a table for its bound.
+    Nothing { extendable: bool },
     /// A quota kept it from being made whole, so an owner may be hidden.
     Cut(Exhaustion),
 }
@@ -399,6 +400,9 @@ struct Seen {
     /// Reason of the first reference of the flow that leaves a path open,
     /// for the claims.
     open: Option<UnresolvedReason>,
+    /// The flow refused a table for its bound, and no quota weakened it, so
+    /// its extension may bound the table.
+    extendable: bool,
     fact: Fact,
     /// The operand field that starts at the address inside the instruction
     /// that holds it, for the claims of operand sites.
@@ -415,6 +419,7 @@ fn unseen() -> Seen {
         via: None,
         reliability: Reliability::Unreliable,
         open: None,
+        extendable: false,
         fact: Fact::Pending,
         operand: None,
     }
@@ -577,6 +582,8 @@ pub struct Locator<'a> {
     classes: &'a ClassIndex,
     index: &'a CodeIndex<'a>,
     tables: Cow<'a, LocatorTables>,
+    /// The options of its flows, `FlowOptions::LOCATE` or `EXTENDED`.
+    profile: FlowOptions,
 }
 
 /// What a [`Locator`] derives once from the exports of an image. A session
@@ -658,6 +665,7 @@ impl<'a> Locator<'a> {
             classes,
             index,
             tables: Cow::Owned(tables),
+            profile: FlowOptions::LOCATE,
         })
     }
 
@@ -685,7 +693,13 @@ impl<'a> Locator<'a> {
             classes,
             index,
             tables: Cow::Borrowed(tables),
+            profile: FlowOptions::LOCATE,
         })
+    }
+
+    /// The same Locator over the flows of `profile`.
+    pub(crate) fn with_profile(self, profile: FlowOptions) -> Self {
+        Self { profile, ..self }
     }
 
     pub fn image_id(&self) -> crate::ImageId {
@@ -1097,7 +1111,8 @@ impl<'a> Locator<'a> {
         }
         let mut members: Vec<Member> = Vec::with_capacity(queries.len() * MAX_CANDIDATES);
         let mut offsets: Vec<u32> = Vec::with_capacity(queries.len());
-        answers.extend(queries.iter().map(|_| Again::Nothing));
+        let nothing = |extendable| Again::Nothing { extendable };
+        answers.extend(queries.iter().map(|_| nothing(false)));
         let again = self.second_examination(
             cache,
             budget,
@@ -1105,7 +1120,7 @@ impl<'a> Locator<'a> {
             &mut members,
             &mut offsets,
             reserved,
-            &mut |at, cause| answers[at] = Again::Cut(cause),
+            &mut |at, cut| answers[at] = cut.map_or(nothing(true), Again::Cut),
         )?;
         members.clear();
         for (number, item) in firsts.iter_mut().enumerate() {
@@ -1532,9 +1547,11 @@ impl<'a> Locator<'a> {
 
     /// Examines again each address that no candidate of the first examination
     /// holds, with the nearest starts that it left out. It gives, in ascending
-    /// address order, the observations that are answers. `lost` is told the
-    /// position in `planned` of each address with a start left out that a
-    /// quota or the batch ceiling kept from being examined whole, and why.
+    /// address order, the observations that are answers. `told` hears, by its
+    /// position in `planned`, of each address with a start left out that a
+    /// quota or the batch ceiling kept from being examined whole, and why. It
+    /// hears `None` of one examined whole of which some flow refused a table for
+    /// its bound.
     /// `members` are those of the first examination.
     #[allow(clippy::too_many_arguments)]
     fn second_examination(
@@ -1545,7 +1562,7 @@ impl<'a> Locator<'a> {
         members: &mut Vec<Member>,
         offsets: &mut Vec<u32>,
         distinct_bytes: &mut u64,
-        lost: &mut dyn FnMut(usize, Exhaustion),
+        told: &mut dyn FnMut(usize, Option<Exhaustion>),
     ) -> std::result::Result<Vec<Planned>, CfgError> {
         let unowned = || {
             planned
@@ -1561,7 +1578,7 @@ impl<'a> Locator<'a> {
         }
         if budget.parent_mut().work(search).is_err() {
             let cause = Exhaustion::Cfg(CfgResource::ParentWork);
-            unowned().for_each(|(at, _)| lost(at, cause));
+            unowned().for_each(|(at, _)| told(at, Some(cause)));
             return Ok(Vec::new());
         }
         // The observations, and the positions that count against the ceiling.
@@ -1570,7 +1587,7 @@ impl<'a> Locator<'a> {
             .saturating_add((MAX_BATCH_FLOWS * size_of::<u32>()) as u64);
         if let Err(stop) = budget.reserve_temp(bytes) {
             let cause = Exhaustion::Cfg(stop.resource());
-            unowned().for_each(|(at, _)| lost(at, cause));
+            unowned().for_each(|(at, _)| told(at, Some(cause)));
             return Ok(Vec::new());
         }
         *distinct_bytes = distinct_bytes.saturating_add(bytes);
@@ -1598,7 +1615,7 @@ impl<'a> Locator<'a> {
                 continue;
             }
             if let Err(stop) = budget.charge_work(PLAN_WORK, WorkKind::Query) {
-                lost(at, Exhaustion::Cfg(stop.resource()));
+                told(at, Some(Exhaustion::Cfg(stop.resource())));
                 continue;
             }
             let positions = &positions[..usize::from(found)];
@@ -1607,7 +1624,7 @@ impl<'a> Locator<'a> {
                 .filter(|position| counted.binary_search(position).is_err())
                 .count();
             if counted.len() + new > MAX_BATCH_FLOWS {
-                lost(at, Exhaustion::BatchFlows);
+                told(at, Some(Exhaustion::BatchFlows));
                 continue;
             }
             for &position in positions {
@@ -1628,10 +1645,11 @@ impl<'a> Locator<'a> {
             Err(error) => return Err(error),
         };
         for item in &again {
-            if let Some(cause) = item.quota_cut(stopped)
+            let cut = item.quota_cut(stopped);
+            if (cut.is_some() || item.seen().iter().any(|seen| seen.extendable))
                 && let Ok(at) = planned.binary_search_by_key(&item.va, |other| other.va)
             {
-                lost(at, cause);
+                told(at, cut);
             }
         }
         again.retain(Planned::answers_for_itself);
@@ -1698,12 +1716,12 @@ impl<'a> Locator<'a> {
         offsets: &mut Vec<u32>,
     ) -> std::result::Result<(), CfgError> {
         let start = self.index.starts()[members[0].position as usize];
-        let flow = cache.get(
+        let (flow, _) = cache.get_extended(
             self.image,
             self.index,
             self.imports,
             start.va,
-            FlowOptions::LOCATE,
+            self.profile,
             budget,
         )?;
         // The reliability, the exhaustiveness and the block search of every
@@ -1722,19 +1740,24 @@ impl<'a> Locator<'a> {
             overlap_resolution: flow.overlap_resolution,
         };
         // Read with the references that the reliability already paid for.
-        let open = if charged.is_ok() {
-            flow.unresolved
-                .iter()
-                .map(|edge| edge.reason)
-                .find(|&reason| claim::opens(reason))
-        } else {
-            None
-        };
+        let mut open = None;
+        let mut lacks_bound = false;
+        if charged.is_ok() {
+            for edge in &flow.unresolved {
+                if claim::opens(edge.reason) {
+                    open.get_or_insert(edge.reason);
+                }
+                lacks_bound |= edge.reason.lacks_bound();
+            }
+        }
+        let extendable =
+            lacks_bound && claim::budget_cause(flow.status, flow.overlap_resolution).is_none();
         let record = |planned: &mut [Planned], member: &Member, reliability, fact, operand| {
             let seen = &mut planned[member.planned as usize].seen[usize::from(member.slot)];
             seen.via = Some(via);
             seen.reliability = reliability;
             seen.open = open;
+            seen.extendable = extendable;
             seen.fact = fact;
             seen.operand = operand;
         };
@@ -2203,6 +2226,7 @@ fn with_evidence<T>(
         via: filler,
         reliable: false,
         open: None,
+        extendable: false,
         says: Says::NotCovered,
         operand: None,
     }; 2 * MAX_CANDIDATES];
@@ -2221,6 +2245,7 @@ fn with_evidence<T>(
             via,
             reliable: seen.reliability == Reliability::Reliable,
             open: seen.open,
+            extendable: seen.extendable,
             says,
             operand: seen.operand,
         };
@@ -2339,6 +2364,7 @@ mod tests {
             open: None,
             fact: Fact::Pending,
             operand: None,
+            extendable: false,
         };
         let mut item = Planned {
             va: Va(0x40_1010),
@@ -2364,6 +2390,7 @@ mod tests {
                 open: None,
                 fact,
                 operand: None,
+                extendable: false,
             };
         }
         item

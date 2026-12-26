@@ -114,7 +114,7 @@ use crate::cfg::{
     UnresolvedReason,
 };
 use crate::code_index::{FunctionStart, StartEvidence};
-use crate::locate::{self, Coverage, Exhaustion, Place, Strength, Via};
+use crate::locate::{self, Coverage, Exhaustion, MAX_CANDIDATES, Place, Strength, Via};
 
 mod holders;
 pub(crate) use holders::HolderQuery;
@@ -784,6 +784,11 @@ pub struct AddressClaim<S = SiteClaim> {
     /// any weak flow, and a command that must not let the budget change its
     /// answer reads this.
     pub weakened: Option<Exhaustion>,
+    /// The flow of some examined candidate refused a table for its bound. When
+    /// none did, the claims over the extended flows are these ones. In a
+    /// session, the candidates of the second examination count even when it
+    /// gives no owner.
+    pub extendable: bool,
 }
 
 impl<S: SiteAxis> AddressClaim<S> {
@@ -812,6 +817,7 @@ impl<S: SiteAxis> AddressClaim<S> {
             site: S::refused(cause),
             refusal: Some(cause),
             weakened: None,
+            extendable: false,
         }
     }
 
@@ -821,6 +827,7 @@ impl<S: SiteAxis> AddressClaim<S> {
             site: S::outside(place),
             refusal: None,
             weakened: None,
+            extendable: false,
         }
     }
 }
@@ -839,6 +846,13 @@ pub(crate) trait Reclaimable: Copy {
     /// nothing covers it, so that a cut moves its site to not analyzed. An
     /// owner alone counts as such, since it keeps no site.
     fn uncovered(&self) -> bool;
+
+    /// The claim once that examination gives it no owner and read a flow that
+    /// refused a table for its bound. One that keeps no such mark stays as it
+    /// is.
+    fn extendable(self) -> Self {
+        self
+    }
 }
 
 impl Reclaimable for OwnerClaim {
@@ -875,6 +889,13 @@ impl<S: SiteAxis> Reclaimable for AddressClaim<S> {
     fn uncovered(&self) -> bool {
         matches!(self.owner, OwnerClaim::NotRecovered { .. }) && self.site.uncovered()
     }
+
+    fn extendable(self) -> Self {
+        Self {
+            extendable: true,
+            ..self
+        }
+    }
 }
 
 /// A site found by a branch scan and the target that the scan read there.
@@ -882,6 +903,57 @@ impl<S: SiteAxis> Reclaimable for AddressClaim<S> {
 pub struct BranchSite {
     pub site: Va,
     pub target: Va,
+}
+
+/// A jump through a table, asked for every start that reaches it.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct JumpSite(pub Va);
+
+/// The site axis of a jump, and which candidates start an instruction there.
+/// The owner claim names one start, the strongest, and a bound that rests on
+/// the ways into the jump needs all of them.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct JumpClaim {
+    pub site: SiteClaim,
+    /// The starts whose exact flows do, in the order of the candidates. Only the
+    /// ones of one examination hold an address, so there is room for them all.
+    pub exact: [Option<Va>; MAX_CANDIDATES],
+    /// The first start of which only a weak flow does.
+    pub weak: Option<Va>,
+}
+
+impl SiteAxis for JumpClaim {
+    fn refused(cause: Exhaustion) -> Self {
+        Self {
+            site: SiteClaim::refused(cause),
+            exact: [None; MAX_CANDIDATES],
+            weak: None,
+        }
+    }
+
+    fn outside(place: Place) -> Self {
+        Self {
+            site: SiteClaim::outside(place),
+            exact: [None; MAX_CANDIDATES],
+            weak: None,
+        }
+    }
+
+    fn level(&self) -> SiteLevel {
+        self.site.level()
+    }
+
+    fn denies(&self) -> bool {
+        self.site.denies()
+    }
+
+    fn uncovered(&self) -> bool {
+        self.site.uncovered()
+    }
+
+    fn unread(&self) -> Option<Exhaustion> {
+        self.site.unread()
+    }
 }
 
 /// The address of an operand that a reference scan found, and the target
@@ -922,6 +994,18 @@ impl ClaimQuery for BranchSite {
 
     fn decide(&self, evidence: &Evidence<'_>) -> AddressClaim {
         decide(evidence, Some(self.target))
+    }
+}
+
+impl ClaimQuery for JumpSite {
+    type Site = JumpClaim;
+
+    fn va(&self) -> Va {
+        self.0
+    }
+
+    fn decide(&self, evidence: &Evidence<'_>) -> AddressClaim<JumpClaim> {
+        decide_jump(evidence)
     }
 }
 
@@ -985,6 +1069,8 @@ pub(crate) struct Candidate {
     pub reliable: bool,
     /// Reason of the first reference of its flow that leaves a path open.
     pub open: Option<UnresolvedReason>,
+    /// Its flow refused a table for its bound.
+    pub extendable: bool,
     pub says: Says,
     /// The operand field of the instruction that holds the address inside
     /// it (`Coverage::Inside`) when that field starts at the address.
@@ -1151,6 +1237,10 @@ impl Evidence<'_> {
         self.candidates.iter().find_map(|candidate| {
             budget_cause(candidate.via.status, candidate.via.overlap_resolution)
         })
+    }
+
+    fn extendable(&self) -> bool {
+        self.candidates.iter().any(|candidate| candidate.extendable)
     }
 
     /// How `candidate` holds the address, when its flow is exact.
@@ -1686,6 +1776,48 @@ pub(crate) fn decide(evidence: &Evidence<'_>, target: Option<Va>) -> AddressClai
         site: evidence.site(target),
         refusal: evidence.refusal(),
         weakened: evidence.weakened(),
+        extendable: evidence.extendable(),
+    }
+}
+
+/// The claim of a jump, with every start that reaches it.
+pub(crate) fn decide_jump(evidence: &Evidence<'_>) -> AddressClaim<JumpClaim> {
+    let AddressClaim {
+        owner,
+        site,
+        refusal,
+        weakened,
+        extendable,
+    } = decide(evidence, None);
+    let mut exact_starts = [None; MAX_CANDIDATES];
+    let mut weak = None;
+    if evidence.place.is_backed_code() {
+        let holding = || {
+            evidence
+                .candidates
+                .iter()
+                .filter(|candidate| matches!(candidate.says, Says::Covered(Coverage::Start { .. })))
+        };
+        for (slot, candidate) in exact_starts
+            .iter_mut()
+            .zip(holding().filter(|candidate| exact(candidate)))
+        {
+            *slot = Some(candidate.start.va);
+        }
+        weak = holding()
+            .find(|candidate| !exact(candidate))
+            .map(|candidate| candidate.start.va);
+    }
+    AddressClaim {
+        owner,
+        site: JumpClaim {
+            site,
+            exact: exact_starts,
+            weak,
+        },
+        refusal,
+        weakened,
+        extendable,
     }
 }
 
@@ -1700,6 +1832,7 @@ pub(crate) fn decide_operand(evidence: &Evidence<'_>, target: Va) -> AddressClai
         site: evidence.operand(target),
         refusal: evidence.refusal(),
         weakened: evidence.weakened(),
+        extendable: evidence.extendable(),
     }
 }
 

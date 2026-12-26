@@ -311,6 +311,10 @@ struct Builder<'a, 'b, 'c> {
     structural_roots: bool,
     /// The decoded instructions that a round reads.
     candidates: Candidates,
+    /// Set when the extension of the flow is refused, which leaves it empty.
+    withdrawn: Option<PartialReason>,
+    /// Where an extended flow says how it ended.
+    extension: Option<&'b mut Extension>,
     #[cfg(test)]
     reverse_pending: bool,
     /// Push candidates examined for finally continuations.
@@ -322,7 +326,8 @@ struct Builder<'a, 'b, 'c> {
 }
 
 /// Builds the flow of `start`. `make_room`, given by the cache, can evict
-/// cached flows when the finished flow does not fit the retained quota.
+/// cached flows when the finished flow does not fit the retained quota. Only
+/// options that ask for the extension use `extension`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_flow_accounted<'a, 'b, 'c>(
     image: &'a PeView<'a>,
@@ -333,6 +338,7 @@ pub(crate) fn build_flow_accounted<'a, 'b, 'c>(
     budget: &'b mut CfgBudget<'c>,
     build_kind: BuildKind,
     make_room: Option<MakeRoom<'b>>,
+    extension: Option<&'b mut Extension>,
 ) -> Result<Flow, CfgError> {
     let decode_kind = WorkKind::from(build_kind);
     if image.id() != index.image_id() || image.id() != imports.image_id() {
@@ -365,6 +371,7 @@ pub(crate) fn build_flow_accounted<'a, 'b, 'c>(
     let mut builder = Builder::new(image, index, imports, options, start_rva.0, end_rva, budget);
     builder.span_limited = span_end <= section_end;
     builder.make_room = make_room;
+    builder.extension = extension.filter(|_| options.extend);
     if let Err(stop) = builder.temp_reserve(FLOW_TREE_BYTES) {
         builder.stop(stop);
         return Ok(builder.finish(key));
@@ -428,6 +435,8 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
             resolved: false,
             structural_roots: false,
             candidates: Candidates::default(),
+            withdrawn: None,
+            extension: None,
             #[cfg(test)]
             reverse_pending: false,
             #[cfg(test)]
@@ -1011,6 +1020,10 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
         let pending_bytes = QUEUE_BYTES.saturating_mul(self.pending.len() as u64);
         self.pending = BTreeSet::new();
         self.temp_release(pending_bytes);
+        if let Some(reason) = self.withdrawn {
+            self.decoded = BTreeMap::new();
+            return self.empty_result(key, reason);
+        }
         #[cfg(test)]
         if !self.decoded.is_empty() {
             self.budget.arm_finish_probe(self.decoded.len());

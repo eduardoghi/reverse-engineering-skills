@@ -12,7 +12,7 @@ use super::address_map::AddressMap;
 use super::exceptions::FrameSet;
 use super::overlap;
 use super::rtl::Mark;
-use super::tables::TableSet;
+use super::tables::{TableRecord, TableSet};
 use super::*;
 use crate::code_index::sort_bound;
 use crate::strings::counted_sort_bound;
@@ -286,7 +286,11 @@ impl Builder<'_, '_, '_> {
             // not a fixed point.
             if next == current && !next.reject_unconfirmed() {
                 self.drop_state(next);
-                self.settle_final(current, resolution);
+                if self.can_extend(&current) {
+                    self.withdraw(current, resolution);
+                } else {
+                    self.settle_final(current, resolution);
+                }
                 return;
             }
             self.release_resolution(resolution);
@@ -309,6 +313,26 @@ impl Builder<'_, '_, '_> {
             }
             current = next;
         }
+    }
+
+    /// Whether the settled `state` leaves a site that the paths into it may
+    /// bound.
+    fn can_extend(&self, state: &StructureState) -> bool {
+        let lacks_bound =
+            |record: &TableRecord| record.reason.is_some_and(UnresolvedReason::lacks_bound);
+        self.extension.is_some() && state.tables.records.iter().any(lacks_bound)
+    }
+
+    /// Refuses the extension of the settled `state`, since nothing bounds its
+    /// other sites. The flow is left empty, because the one without the
+    /// extension is another request.
+    fn withdraw(&mut self, state: StructureState, resolution: Resolution) {
+        self.release_resolution(resolution);
+        self.drop_state(state);
+        if let Some(extension) = self.extension.as_mut() {
+            extension.ended = Ended::Refused;
+        }
+        self.withdrawn = Some(PartialReason::UnresolvedTarget);
     }
 
     /// Ends recovery without structures after a quota stop. The final
