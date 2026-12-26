@@ -1834,6 +1834,11 @@ fn a_call_in_an_unexplained_flow_says_what_the_flow_lacks() {
             &[0x85, 0xc9, 0x74, 2, 0x50, 0xc3],
             "(two of its paths leave different stack pointers)",
         ),
+        // test ecx, ecx; je over retf
+        (
+            &[0x85, 0xc9, 0x74, 1, 0xcb],
+            "(it goes to another code segment, and what runs there is not known)",
+        ),
     ] {
         let mut app = App::new();
         let (start, site) = app.function(&[Bytes(before), TABLE, BY_EDX, RET]);

@@ -766,6 +766,18 @@ impl Flow {
         other_function
     }
 
+    /// Whether a jump or a return of the flow goes to another code segment
+    /// (`UnresolvedReason::FarBranch`), whose code no flow shows.
+    pub(crate) fn leaves_the_segment(&self) -> bool {
+        self.unresolved.iter().any(|edge| {
+            edge.reason == UnresolvedReason::FarBranch
+                && self
+                    .calls
+                    .binary_search_by_key(&edge.site_rva, |call| call.site_rva)
+                    .is_err()
+        })
+    }
+
     /// Upper bound of the work of `exhaustive` and of `unfollowed`, one binary
     /// search over the calls for every unresolved reference, charged before
     /// each one runs.

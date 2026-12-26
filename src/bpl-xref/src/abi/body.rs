@@ -137,7 +137,7 @@ pub struct BodyFacts {
     /// Calls whose target the flow does not resolve, indirect calls included.
     pub unresolved_calls: u32,
     /// Blocks without a normal successor that end neither in a normal `ret` nor in a call the CFG
-    /// cuts, such as a far return or a finally terminal whose continuation the flow lacks.
+    /// cuts, such as a finally terminal whose continuation the flow lacks.
     pub other_exits: u32,
     /// Blocks that end in a call the CFG cuts.
     pub noreturn_calls: u32,
@@ -683,7 +683,7 @@ impl<'f> BodyReader<'f> {
         }
         let facts = &mut self.facts;
         facts.ret_pops = self.pops.filter(|_| !facts.pops_conflict);
-        // a far return or another exit may leave with another count
+        // another exit may leave with another count
         facts.pops = facts
             .ret_pops
             .filter(|_| facts.tails == 0 && facts.other_exits == 0);

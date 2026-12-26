@@ -85,6 +85,7 @@ fn cause_name(cause: DegradeCause) -> String {
         DegradeCause::Profile => "profile".into(),
         DegradeCause::FrameOrphans => "frame-orphans".into(),
         DegradeCause::Traps => "traps".into(),
+        DegradeCause::FarBranch => "far-branch".into(),
         DegradeCause::FrameLinkedByCall => "frame-linked-by-call".into(),
         DegradeCause::StackConflict => "stack-conflict".into(),
     }

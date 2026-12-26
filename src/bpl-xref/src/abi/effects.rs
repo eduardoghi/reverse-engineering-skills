@@ -350,8 +350,9 @@ pub struct CallEffect {
     /// quota that refused the body of this target alone is in `body`
     /// (`BodyRefusal::Exhausted`).
     pub refused: Option<Exhaustion>,
-    /// The routine returns with an exception frame that it links (`linked_frame`), or has a trap,
-    /// past which it may link one, so the dataflow states nothing of a function that calls it.
+    /// The routine returns with an exception frame that it links (`linked_frame`), or has a trap or
+    /// a way to another code segment, past which it may link one. So the dataflow states nothing of
+    /// a function that calls it.
     pub links_frame: bool,
 }
 

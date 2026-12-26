@@ -1536,8 +1536,8 @@ bound what one flow can spend.
 A branch to a kept instruction boundary splits the block, and blocks are never
 emitted with overlapping ranges. Blocks end at branch targets, after conditional
 or unconditional transfers and after terminators. Interrupt, exception and
-indirect-branch instructions end the flow without a fallthrough. A far branch is
-recorded as `FarBranch` without following a target.
+indirect-branch instructions end the flow without a fallthrough. A far branch and a far
+return (`retf`, `iretd`) are recorded as `FarBranch` without following a target.
 
 Every required successor of a block end is either an edge or an unresolved
 reference of that site. `OutsideSpan` marks a successor beyond the span or
@@ -1642,7 +1642,7 @@ Nothing in the map tells about these, unless the flow also has one of the above:
   first answer about the jump named it ([Bounds from every
   path](#bounds-from-every-path));
 - code whose address the flow holds and does not explore, as with a `push` of it
-  followed by `ret`, `retf` or `iretd`;
+  followed by `ret`;
 - the handler of a frame that the flow does not show ([Local
   dataflow](#local-dataflow) lists these frames);
 - the code after a call to a routine that is taken as one that does not return,
@@ -1895,7 +1895,7 @@ structure families, a `Complete` status, no trap (`FlowMetrics::traps`, a kept
 `int`, `int3`, `ud2`, `xbegin` or the like), no frame transition of a frame the
 flow does not hold (`FlowMetrics::frame_orphans`), and no unresolved reference
 other than an unresolved call or a direct jump to another function
-(`TargetFunction`). An indirect or far branch, a target outside the span or the
+(`TargetFunction`). An indirect or far branch, a far return, a target outside the span or the
 code, a deferred or overlapping target and a rejected jump table or exception
 frame leave a successor unknown.
 
@@ -2145,7 +2145,7 @@ invalid instruction, and a flow with a path left open (an unresolved jump
 with an unknown target, a branch into another instruction or a rejected
 overlap, an unsettled structure, `claim::opens`) are weak. A weak flow never
 reaches an owner, confirms a site or drops one, but it counts against a claim.
-Only a tail jump to another function, a far branch, a target outside
+Only a tail jump to another function, a far branch or return, a target outside
 file-backed code or outside the image and an invalid instruction end a path,
 and an unresolved call, which returns to the next instruction, leaves none
 open.
@@ -2456,8 +2456,8 @@ answers depend on the set of addresses and the budget, not on their order.
   with a path left open) gives its table under `evidence: flow is partial`.
 - An exact flow does not follow the code after an interrupt (`int`, `into`), a
   trap (`int3`, `ud2`) or a transaction start (`xbegin`), nor the handler of an exception
-  frame that it does not recognize, nor where a far `jmp` goes, nor another
-  function that a `jmp` or a `jcc` goes to. The program may go on there and come
+  frame that it does not recognize, nor where a far `jmp` or return goes, nor
+  another function that a `jmp` or a `jcc` goes to. The program may go on there and come
   back to the table jump with a value past the bound. The map then carries the
   line `evidence: the flow of 0x... does not follow ...`, with the first of
   these that the flow has (`Flow::unfollowed`). The flow stays exact for its
@@ -2588,7 +2588,7 @@ values are the same.
 
 The jump keeps the first answer when the flow does not show every way into it.
 That is a flow with an interrupt or a trap, an exception frame that it does not
-recognize, a far `jmp`, an indirect `jmp` through no table, another table that
+recognize, a far `jmp` or return, an indirect `jmp` through no table, another table that
 is still refused, two instructions over the same bytes, or a call that it takes
 as one that never returns. So what refuses a table may be in another part of its
 function. The flow that is given up is still a doubt for the jumps that it
@@ -3085,8 +3085,8 @@ reached only after the instruction that opens its frame, so a call before it
 marks the handler too. The result is
 `Exact` only for
 a flow that every claim may use (`claim::flow_doubt`), built with exception
-frames and jump tables, without frame orphans or traps, and whose final
-states agree on the stack pointer; a weak flow is `Degraded` with its cause,
+frames and jump tables, without frame orphans, traps or a jump or return to
+another code segment, and whose final states agree on the stack pointer; a weak flow is `Degraded` with its cause,
 and a quota gives `Incomplete` with no state. A refusal by `StackConflict` may
 rest on `EbpHandler`, as when a handler restores ESP from its frame pointer,
 and does not list it. One orphan does not stop the
@@ -3161,9 +3161,9 @@ time, or whose flow does not know where a finally body goes on, is taken to retu
 The call of `ClassCreate` that the frame of a constructor explains does not count. A flow
 that a quota or a limit of its own cut does not show that the routine links nothing, so it
 leaves the answer incomplete with that quota or limit. What no flow shows may link too. So a
-routine whose flow has an interrupt or a trap is taken to return linked, and a direct call that
-does not go to code of the image, as one to its data, past its end or by a far pointer, refuses
-the function that makes it.
+routine whose flow has an interrupt, a trap or a far jump or return is taken to return linked,
+and a direct call that does not go to code of the image, as one to its data, past its end or by a
+far pointer, refuses the function that makes it.
 
 The body of a routine that calls such a routine proves nothing either, so who calls it
 takes the default. For those callees, the flow is built only when a reading of the
@@ -3172,8 +3172,8 @@ that it linked. The reading leaves the answer to the flow for a frame of the Del
 whose handler is not that of a `finally`, a link without that opening inside another frame,
 more than three frames linked at a time, what takes out the frame of an opening without the
 push of its closing, a link put back after a constant, a finally body whose `ret` goes
-where it did not see, an interrupt or a trap, a jump through a table and more than 1,024 readings
-of instructions.
+where it did not see, an interrupt, a trap or a far jump or return, a jump through a table and
+more than 1,024 readings of instructions.
 It takes a frame for one of a `finally` when its handler stub jumps to
 `@System@@HandleFinally` and back to code before it. The reading is made once for each
 routine in a session and is charged to the parent budget, 32 units for each look for that

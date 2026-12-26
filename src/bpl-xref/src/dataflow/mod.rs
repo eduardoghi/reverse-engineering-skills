@@ -165,6 +165,9 @@ pub enum DegradeCause {
     FrameLinkedByCall,
     /// The flow holds a trap, whose successor is not modeled.
     Traps,
+    /// The flow holds a jump or a return to another code segment, whose code
+    /// may come back to it.
+    FarBranch,
     /// A return or a join of the final states has two different known stack
     /// pointers.
     StackConflict,
@@ -199,6 +202,8 @@ pub fn flow_evidence(flow: &Flow) -> FlowEvidence {
         FlowEvidence::Degraded(DegradeCause::FrameOrphans)
     } else if flow.metrics.traps > 0 {
         FlowEvidence::Degraded(DegradeCause::Traps)
+    } else if flow.leaves_the_segment() {
+        FlowEvidence::Degraded(DegradeCause::FarBranch)
     } else {
         FlowEvidence::Exact
     }

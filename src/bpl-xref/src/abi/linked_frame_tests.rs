@@ -275,9 +275,16 @@ fn each_way_out_of_the_routine_is_looked_at() {
         assert!(says(&[&LINK, way]), "{name}");
         assert!(!says(&[&LINK, &UNLINK, way]), "{name}");
     }
-    // int3; ud2
-    for trap in [&[0xcc][..], &[0x0f, 0x0b]] {
-        assert!(says(&[trap]), "{trap:x?}");
+    // int3; ud2; retf; iretd; jmp 1b:0
+    let lost = [
+        &[0xcc][..],
+        &[0x0f, 0x0b],
+        &[0xcb],
+        &[0xcf],
+        &[0xea, 0, 0, 0, 0, 0x1b, 0],
+    ];
+    for way in lost {
+        assert!(says(&[way]), "{way:x?}");
     }
 }
 

@@ -1727,19 +1727,47 @@ fn a_direct_call_that_leaves_the_code_refuses_who_makes_it() {
     }
 }
 
-/// What runs after a trap may link a frame, in a routine that the function calls or in one that a
-/// body calls.
+/// `test eax, eax; jz over; way; over:`.
+fn on_one_path(code: &mut Code, way: &[u8]) {
+    code.put(&[0x85, 0xc0]).short(0x74, "over").put(way);
+    code.place("over");
+}
+
+/// `jmp 1b:0`, `retf`, `retf 8` and `iretd`.
+const FAR_WAYS: [&[u8]; 4] = [
+    &[0xea, 0, 0, 0, 0, 0x1b, 0],
+    &[0xcb],
+    &[0xca, 8, 0],
+    &[0xcf],
+];
+
+/// What runs after a trap or in another code segment may link a frame, in a routine that the
+/// function calls or in one that a body calls.
 #[test]
-fn a_trap_in_the_routine_refuses_who_calls_it() {
+fn a_way_that_no_flow_shows_in_the_routine_refuses_who_calls_it() {
     let cause = BodyRefusal::NotExact(DegradeCause::FrameLinkedByCall);
     // int3, int 2dh, ud2
-    for trap in [&[0xcc][..], &[0xcd, 0x2d], &[0x0f, 0x0b]] {
-        // `test eax, eax; jz over; the trap; over: ret`
+    let traps = [&[0xcc][..], &[0xcd, 0x2d], &[0x0f, 0x0b]];
+    for way in traps.into_iter().chain(FAR_WAYS) {
+        println!("{way:x?}");
         let routine = |code: &mut Code| {
-            code.put(&[0x85, 0xc0]).short(0x74, "over").put(trap);
-            code.place("over").put(&[0xc3]);
+            on_one_path(code, way);
+            code.put(&[0xc3]);
         };
         refused(edi(&calling(routine)));
         assert_eq!(effects(&through(routine))[0].body, BodyInfo::Refused(cause));
+    }
+}
+
+/// The code of another segment may come back anywhere in the function that goes to it.
+#[test]
+fn a_function_that_goes_to_another_segment_has_no_answer() {
+    for way in FAR_WAYS {
+        let mut code = Code::default();
+        caller(&mut code, |code| on_one_path(code, way));
+        runtime(&mut code);
+        let evidence = edi(&code).evidence();
+        let cause = DegradeCause::FarBranch;
+        assert_eq!(evidence, Evidence::Degraded(cause), "{way:x?}");
     }
 }

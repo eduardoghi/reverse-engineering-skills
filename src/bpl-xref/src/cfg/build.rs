@@ -10,7 +10,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::mem::size_of;
 
-use iced_x86::{ConditionCode, FlowControl};
+use iced_x86::{ConditionCode, FlowControl, Mnemonic};
 
 use super::budget::{FaultSite, LoanError, parent_resource};
 use super::*;
@@ -579,6 +579,10 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
                 }
                 None => (None, None, CallClass::None),
             },
+            // it goes where the code segment that it takes from the stack is
+            FlowControl::Return if instruction.mnemonic != Mnemonic::Ret => {
+                (None, Some(UnresolvedReason::FarBranch), CallClass::None)
+            }
             _ => (self.held_address(instruction), None, CallClass::None),
         };
         let mut decoded = Decoded {
@@ -1317,6 +1321,18 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
                         }
                     }
                     Mark::NoReturn | Mark::FrameLink | Mark::FinallyReturn | Mark::None => {}
+                }
+                if let (FlowControl::Return, Some(reason)) = (decoded.flow, decoded.issue) {
+                    let edge = UnresolvedEdge {
+                        site_rva: site,
+                        target_rva: 0,
+                        target_known: false,
+                        reason,
+                    };
+                    if let Err(stop) = self.push_unresolved(&mut unresolved, edge) {
+                        edge_failure = Some(resource_reason(stop));
+                        break 'blocks;
+                    }
                 }
                 if decoded.flow == FlowControl::IndirectBranch {
                     let terminal = points
