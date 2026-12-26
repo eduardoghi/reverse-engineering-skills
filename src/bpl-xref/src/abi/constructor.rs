@@ -24,11 +24,13 @@
 //! ```
 //!
 //! Past the `pop` the function only returns, so an execution passes there once at most and unlinks
-//! one frame at most. If `ClassCreate` ran, that is the frame that it linked, and another one
-//! would still be linked after the return. If it did not run, neither does the `pop`. So the
-//! function has no other frame, and the handler of this one leaves through the RTL. What this takes
-//! for granted is [`crate::program::Supposition::ConstructorFrame`], and everything that is said of
-//! the function supposes it.
+//! one frame at most. If `ClassCreate` ran, that is the frame that it linked, whose handler leaves
+//! through the RTL. If it did not run, neither does the `pop`. What this takes for granted is
+//! [`crate::program::Supposition::ConstructorFrame`], and every answer that says something of the
+//! function supposes it.
+//!
+//! With its orphan explained, the constructor is as sure as a function whose flow has none, and no
+//! more, since a flow does not see every frame ([`crate::cfg::Flow::exhaustive`]).
 //!
 //! The search reads the finished flow and changes nothing in it. Each step is charged to the
 //! dataflow work of the session before it runs, with at most a few units per block, edge, call,

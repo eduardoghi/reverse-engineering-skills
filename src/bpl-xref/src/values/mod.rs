@@ -10,7 +10,7 @@
 //! ([`ValueAnswer::assert`]).
 //!
 //! The flow of a class constructor is exact only under a supposition about
-//! the program ([`Supposition::ConstructorFrame`]), which every answer about
+//! the program ([`Supposition::ConstructorFrame`]), which every value given of
 //! it carries ([`ValueAnswer::program`]). A session that does not accept it
 //! ([`crate::analysis::Analysis::supposing`]) never looks for the frame, and
 //! the function stays `Degraded`.

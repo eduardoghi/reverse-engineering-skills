@@ -448,10 +448,11 @@ out of a quota. Every answer is about the executions that enter at the start of
 the function that it names and reach the call. When another function may have the
 call too, the answer says why.
 
-Inside a class constructor an answer assumes `constructor-frame`, that the
-exception frame unlinked at the end is the one that a routine of the RTL linked
-at the start, so the constructor has no other handler. A call in one that does
-not have both, in the form that the compilers give them, is `unknown`.
+Inside a class constructor every answer that says something of the register
+assumes `constructor-frame`, that the exception frame unlinked at the end is the
+one that a routine of the RTL linked at the start, so every handler of the
+constructor is one that its code shows. A call in one that does not have both,
+in the form that the compilers give them, is `unknown`.
 
 The tables and the code are read as the files have them, so a program that
 writes over its own is not followed.

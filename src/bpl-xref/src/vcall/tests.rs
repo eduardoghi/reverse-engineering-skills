@@ -1804,8 +1804,8 @@ fn constructor(app: &mut App, inner: &[Code<'_>]) -> (u32, u32) {
     app.function(&[&start, inner, &end].concat())
 }
 
-/// Every answer inside a class constructor assumes that the frame that the RTL links there is the
-/// only one of the function, so none is proven. Refusing it leaves what the flow alone says.
+/// What is said of a register inside a class constructor assumes that its end unlinks the frame
+/// that the RTL linked, so no answer there is proven. Refusing it leaves what the flow alone says.
 #[test]
 fn an_answer_inside_a_constructor_assumes_its_frame() {
     let mut app = App::new();
@@ -1843,6 +1843,24 @@ fn an_answer_inside_a_constructor_assumes_its_frame() {
             assert!(text.contains(line), "{line} in {text}");
         }
     }
+}
+
+/// An answer that says nothing of the register assumes nothing, inside a class constructor too.
+#[test]
+fn an_answer_without_the_register_does_not_assume_the_frame_of_a_constructor() {
+    let mut app = App::new();
+    let inner = [UNKNOWN_CALL, Address(0xba, app.leaf.vmt), BY_EDX];
+    let (_, site) = constructor(&mut app, &inner);
+    let file = app.package.build();
+    let seen = one(&[&file], site, &VcallOptions::default());
+    assert!(seen.reach);
+    assert_eq!(seen.assumed, ["constructor-frame"]);
+    let refused = one(&[&file], site, &refusing(&["returns"]));
+    assert_eq!(
+        (refused.level, refused.missing),
+        ("unknown", vec!["returns"])
+    );
+    assert!(refused.assumed.is_empty(), "{:?}", refused.assumed);
 }
 
 /// The register of such a call may hold the table of an interface too, which

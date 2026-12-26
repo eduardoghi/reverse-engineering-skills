@@ -1530,7 +1530,7 @@ Nothing in the map tells about these, unless the flow also has one of the above:
   followed by `ret`, `retf` or `iretd`;
 - the handler of a frame that is linked without a write through `fs`, that is
   linked inside a recognized frame, where the write looks like its unlinking, or
-  that a called routine opens and the flow does not unlink;
+  that a called routine opens and the flow does not unlink outside of one;
 - the code after a call to a routine that is taken as one that does not return,
   and does;
 - the code after a fault that the handler of another function resumes.
@@ -1798,7 +1798,8 @@ recognized frame, and a call to `TryFinallyExit` outside every recognized
 finally frame count as frame orphans. An entry whose paths never leave such a
 region normally, because they all raise or exit through `TryFinallyExit`, shows
 no transition and is not told apart. A frame opened by a called routine counts
-as one the flow does not hold, so a Delphi constructor that unlinks the frame of
+as one the flow does not hold where the function unlinks it outside of the
+recognized frames, so a Delphi constructor that unlinks the frame of
 `ClassCreate` with `pop fs:[0]` is never exhaustive. Only the dataflow explains
 that orphan (Local dataflow). A finally body with no
 `ret` or `pop r; jmp r` right before its stub leaves the continuation unknown
@@ -1807,6 +1808,17 @@ always raises. An exhaustive flow therefore says nothing about other functions.
 It does not prove that an absent address is data, that no other function holds
 it, that every function of the image was recovered, or that exceptional
 execution is fully described.
+
+Some frames show no transition at all. The flow may be exhaustive without their
+handlers, and then what the dataflow says of the function may be false for an
+execution that comes back from one:
+
+- a frame that is linked without a write through `fs`;
+- one that is linked inside a recognized frame, where the write looks like its
+  unlinking;
+- one that a called routine opens, when the function unlinks it inside a
+  recognized frame, when another called routine unlinks it, as in the code of
+  the Microsoft compiler, or when the path never returns.
 
 `FlowOptions::LOCATE` is the profile of the location queries, shared so they
 reuse the same cached flows. It has the default limits and recovers exception
@@ -2251,11 +2263,11 @@ interface of the files, so such a call has candidates and no target.
   an interface.
 - When the flow of the function does not state what the registers hold, the answer is
   `unknown` and a step says why.
-- Inside a class constructor an answer assumes `constructor-frame`, that the exception frame
-  unlinked at the end is the one that `@ClassCreate` linked at the start, so no other handler is
-  in the function (Local dataflow). When it is refused, or when the constructor does not have
-  both in the form that the compilers give them, the answer is that of a flow that states
-  nothing.
+- Inside a class constructor every answer that says something of the register assumes
+  `constructor-frame`, that the exception frame unlinked at the end is the one that
+  `@ClassCreate` linked at the start, so every handler of the constructor is one that its code
+  shows (Local dataflow). When it is refused, or when the constructor does not have both in the
+  form that the compilers give them, the answer is that of a flow that states nothing.
 - The tables and the code are read as the files have them, so a program that writes over its
   own, even in the function of the call, is not followed.
 - An object keeps the class that it was created with. Code that writes the address of another VMT
@@ -2518,8 +2530,9 @@ and does not list it. One orphan does not stop the
 analysis that the value queries run, the `pop fs:[0]` of a class constructor
 that unlinks the frame of `ClassCreate`. The call that links it and the `pop`
 are found in the form that the compilers give them (`abi/constructor.rs`), and
-the solution then supposes that the function has no other frame
-(`Solution::program`, `Supposition::ConstructorFrame`). That call leaves ESP and
+the solution then supposes that both are of one frame (`Solution::program`,
+`Supposition::ConstructorFrame`), which makes the function as sure as one whose
+flow has no orphan. That call leaves ESP and
 every position unknown and turns the escape on, since the chain of frames has
 the address of the frame. The work is charged to the
 session before it runs and is bounded per analysis of a flow, both phases together, by

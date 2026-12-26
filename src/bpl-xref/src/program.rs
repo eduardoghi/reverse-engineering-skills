@@ -36,19 +36,22 @@ pub enum Supposition {
     /// class, as those of the RTL do.
     PlainNewInstance,
     /// The exception frame that a class constructor unlinks at its end is the
-    /// one that `ClassCreate` linked at its start, so the function has no
-    /// handler of another frame. The flow shows where both are, and each of
-    /// these is taken for granted. The routine imported under the name of
-    /// `ClassCreate` is that of the RTL, since the handler of its frame is in
-    /// the other module. Another one could give the frame a handler that is in
-    /// the function. The function gives back the chain of frames that it
-    /// received, and no routine that it calls unlinks a frame of its own.
-    /// Without that a frame that a called routine linked could be the one
-    /// unlinked here, with a handler that the flow does not show. And the
-    /// constructor unlinks a frame only when `ClassCreate` ran. The flow shows
-    /// that a test decides it and not what the test compares, so a function
-    /// that has another frame linked for it when it allocates no object, and
-    /// unlinks either at the same place, would have such a handler too.
+    /// one that `ClassCreate` linked at its start, so every handler of the
+    /// constructor is one that its code shows. That is as sure as in a
+    /// function whose flow has no orphan, and no more, since a flow does not
+    /// see every frame ([`crate::cfg::Flow::exhaustive`]). The flow shows
+    /// where both halves are, and each of these is taken for granted. The
+    /// routine imported under the name of `ClassCreate` is that of the RTL,
+    /// since the handler of its frame is in the other module. Another one
+    /// could give the frame a handler that is in the function. The function
+    /// gives back the chain of frames that it received, and no routine that it
+    /// calls unlinks a frame of its own. Without that a frame that a called
+    /// routine linked could be the one unlinked here, with a handler that the
+    /// flow does not show. And the constructor unlinks a frame only when
+    /// `ClassCreate` ran. The flow shows that a test decides it and not what
+    /// the test compares, so a function that has another frame linked for it
+    /// when it allocates no object, and unlinks either at the same place,
+    /// would have such a handler too.
     ConstructorFrame,
 }
 

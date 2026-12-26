@@ -1,14 +1,15 @@
 #![forbid(unsafe_code)]
 //! The answers of `Analysis::values` and of `Analysis::definitions`, and the lists of
 //! `Analysis::traces`, about class constructors, whose exception frame a routine of the RTL links.
-//! They suppose that the function has no other frame, say so, and are the doubt of the flow when
-//! the session refuses to suppose it.
+//! They suppose that the end of the constructor unlinks that frame, say so, and are the doubt of
+//! the flow when the session refuses to suppose it.
 
 use bpl_xref::abi::Target;
 use bpl_xref::analysis::Analysis;
 use bpl_xref::cfg::{CfgLimits, CfgResource};
 use bpl_xref::dataflow::{
-    DefSite, DegradeCause, EAX, EBP, EBX, ECX, ESI, ESP, Gpr, Hypothesis, HypothesisSet, Origin,
+    DefSite, DegradeCause, EAX, EBP, EBX, ECX, EDI, ESI, ESP, Gpr, Hypothesis, HypothesisSet,
+    Origin,
 };
 use bpl_xref::locate::Exhaustion;
 use bpl_xref::program::{ProgramSet, Supposition};
@@ -176,8 +177,8 @@ fn refuses_the_list(analysis: &mut Analysis<'_, '_>, queries: &[ValueQuery]) {
     assert_eq!(refusal, Refusal::Degraded(DegradeCause::FrameOrphans));
 }
 
-/// Every answer about the constructor says what it supposes, and gives nothing to who did not
-/// accept it.
+/// What is said of the constructor comes with what it supposes, and nothing is given to who did
+/// not accept it.
 #[test]
 fn an_answer_about_a_constructor_says_what_it_supposes() {
     let world = plain();
@@ -454,6 +455,125 @@ fn a_frame_for_each_mode_is_what_the_supposition_leaves_out() {
             assert!(proven || answer.evidence() == ORPHAN);
         });
     }
+}
+
+/// The engine supposes that the flow shows every frame with a handler in the function. Here `body`
+/// has the frame of H linked in a way that the flow does not show, and fails. H puts 2 in EDI and
+/// goes on at `read`, where the engine says that EDI is 1, in a constructor and in a function with
+/// the same body that is none. The test keeps a supposition, and not a fact.
+fn does_not_see_the_handler(body: fn(&mut Code)) {
+    for (constructor, program) in [(true, SUPPOSED), (false, ProgramSet::EMPTY)] {
+        let mut code = Code::default();
+        // push ebp; mov ebp, esp; push ebx; push esi; push edi
+        code.place("start");
+        code.put(&[0x55, 0x8b, 0xec, 0x53, 0x56, 0x57]);
+        if constructor {
+            opening(&mut code);
+            // mov bl, dl; mov esi, eax
+            code.put(&[0x8a, 0xda, 0x8b, 0xf0]);
+        }
+        // mov edi, 1
+        code.put(&[0xbf, 1, 0, 0, 0]);
+        body(&mut code);
+        if constructor {
+            closing(&mut code);
+        }
+        // lea esp, [ebp-0Ch]; pop edi; pop esi; pop ebx; pop ebp; ret
+        code.put(&[0x8d, 0x65, 0xf4, 0x5f, 0x5e, 0x5b, 0x5d, 0xc3]);
+        // mov edx, [esp+8]; mov eax, [edx]; mov fs:[0], eax; mov edi, 2
+        code.place("H").put(&[0x8b, 0x54, 0x24, 8, 0x8b, 2]);
+        code.put(&[0x64, 0xa3, 0, 0, 0, 0, 0xbf, 2, 0, 0, 0]);
+        // mov ebp, [edx+8]; mov esi, [edx+0Ch]; mov ebx, [edx+10h]; lea esp, [edx+14h]; jmp read
+        code.put(&[0x8b, 0x6a, 8, 0x8b, 0x72, 0x0c, 0x8b, 0x5a, 0x10]);
+        code.put(&[0x8d, 0x62, 0x14]).jump("read");
+        // pop ecx; pop dword fs:[0]; add esp, 10h; jmp ecx
+        code.align().place("unlink it");
+        code.put(&[
+            0x59, 0x64, 0x8f, 5, 0, 0, 0, 0, 0x83, 0xc4, 0x10, 0xff, 0xe1,
+        ]);
+        code.runtime("handler", &[0xc3], &[0xc3]);
+        let world = World {
+            file: code.image(true).build(),
+            code,
+        };
+        let queries = ["read", "H"].map(|place| world.point("start", place, EDI));
+        world.session(SUPPOSED, CfgLimits::default(), |mut analysis| {
+            let answers = values(&mut analysis, &queries);
+            assert_eq!(answers[0].assert_under(program), Some(&Value::Const(1)));
+            assert_eq!(answers[0].program(), program);
+            let unseen = Evidence::NotAnalyzed(NotAnalyzed::NotInFlow);
+            assert_eq!(answers[1].evidence(), unseen);
+        });
+    }
+}
+
+/// Links the frame of H, with the registers that H gives back, and loads from address 0.
+fn links_the_frame_of_h(code: &mut Code) {
+    // push ebx; push esi; push ebp; push H; call link; mov eax, [0]
+    code.put(&[0x53, 0x56, 0x55]).address(&[0x68], "H");
+    code.call("link").put(&[0xa1, 0, 0, 0, 0]);
+}
+
+/// The function links the frame itself. It does not write through `fs`, or it does so inside a
+/// `try` of its own, where the write looks like the one that closes the `try`.
+#[test]
+fn a_frame_that_shows_no_link_is_supposed_not_to_exist() {
+    does_not_see_the_handler(|code| {
+        // push ebx; push esi; push ebp; push H; mov eax, fs:[18h]; push dword [eax]
+        code.put(&[0x53, 0x56, 0x55]).address(&[0x68], "H");
+        code.put(&[0x64, 0xa1, 0x18, 0, 0, 0, 0xff, 0x30]);
+        // mov [eax], esp; mov eax, [0]
+        code.put(&[0x89, 0x20, 0xa1, 0, 0, 0, 0]).place("read");
+    });
+    does_not_see_the_handler(|code| {
+        opens_a_frame(code, "K");
+        // push ebx; push esi; push ebp; push H; push dword fs:[eax]
+        code.put(&[0x53, 0x56, 0x55]).address(&[0x68], "H");
+        code.put(&[0x64, 0xff, 0x30]);
+        // mov edx, esp; mov fs:[eax], edx; mov eax, [0]
+        code.put(&[0x8b, 0xd4, 0x64, 0x89, 0x10, 0xa1, 0, 0, 0, 0]);
+        code.place("read");
+        closes_a_frame(code, ["K", "finally", "next"]);
+    });
+}
+
+/// The function unlinks the frame inside a `try` of its own, and the flow takes the write for the
+/// one that closes the `try`. The end of the constructor still unlinks the frame of `ClassCreate`,
+/// as `constructor-frame` says.
+#[test]
+fn a_frame_of_a_called_routine_that_a_try_hides_is_supposed_not_to_exist() {
+    does_not_see_the_handler(|code| {
+        opens_a_frame(code, "K");
+        links_the_frame_of_h(code);
+        // xor eax, eax; pop edx; pop ecx, 4 times; mov fs:[eax], edx
+        code.put(&[0x33, 0xc0, 0x5a, 0x59, 0x59, 0x59, 0x59, 0x64, 0x89, 0x10]);
+        code.place("read");
+        closes_a_frame(code, ["K", "finally", "next"]);
+    });
+}
+
+/// The path that links the frame ends in a call that raises, so no instruction unlinks it, and
+/// what `constructor-frame` says is true here too.
+#[test]
+fn a_frame_of_a_called_routine_that_is_never_unlinked_is_supposed_not_to_exist() {
+    does_not_see_the_handler(|code| {
+        // test ecx, ecx; jne next
+        code.put(&[0x85, 0xc9]).short(0x75, "next");
+        links_the_frame_of_h(code);
+        // mov eax, edi; call raise
+        code.place("read").put(&[0x8b, 0xc7]).call("raise");
+        code.place("next");
+    });
+}
+
+/// Another called routine unlinks the frame. `constructor-frame` says that none does so, and in a
+/// function that is no constructor nothing says it.
+#[test]
+fn a_frame_that_called_routines_link_and_unlink_is_supposed_not_to_exist() {
+    does_not_see_the_handler(|code| {
+        links_the_frame_of_h(code);
+        code.call("unlink it").place("read");
+    });
 }
 
 /// The chain of frames has the address of the one that `ClassCreate` linked in the stack of the

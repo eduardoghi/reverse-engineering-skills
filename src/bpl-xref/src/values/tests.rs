@@ -5,7 +5,7 @@
 use super::definition::{TraceBuffers, trace_function};
 use super::*;
 use crate::abi::read_work;
-use crate::cfg::CfgLimits;
+use crate::cfg::{CfgLimits, CfgResource};
 use crate::dataflow::{EAX, EBX, ECX, ESP, Gpr, Origin};
 use crate::x86::decode_bytes;
 use crate::{Budget, ClassIndex, CodeIndex, ExportTable, ImportTable, PeView};
@@ -1434,6 +1434,22 @@ fn a_point_that_a_supposition_leaves_unreached_keeps_the_doubt() {
     assert_eq!(settled(unreached, frame), Err(DegradeCause::FrameOrphans));
     for cause in [NotAnalyzed::NotInFlow, NotAnalyzed::NoFrame] {
         assert_eq!(settled(cause, frame), Ok(cause));
+    }
+}
+
+/// A list has the reason of each point without definitions as the query of definitions gives it,
+/// the doubt of the flow of a constructor among them.
+#[test]
+fn a_list_keeps_why_a_point_of_a_constructor_has_no_definitions() {
+    let (doubt, why) = (DegradeCause::FrameOrphans, NotAnalyzed::Unreached);
+    let quota = Exhaustion::Cfg(CfgResource::Dataflow);
+    for (evidence, refusal) in [
+        (DefEvidence::Degraded(doubt), Refusal::Degraded(doubt)),
+        (DefEvidence::Incomplete(quota), Refusal::Incomplete(quota)),
+        (DefEvidence::NotAnalyzed(why), Refusal::NotAnalyzed(why)),
+    ] {
+        let answer = DefinitionAnswer::without(evidence);
+        assert_eq!(answer.listed(), Err(refusal));
     }
 }
 

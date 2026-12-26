@@ -102,7 +102,28 @@ impl DefinitionAnswer {
         }
     }
 
-    fn without(evidence: DefEvidence) -> Self {
+    /// What a list has of the register asked, or why it has nothing.
+    pub(super) fn listed(&self) -> Result<AskedValue, Refusal> {
+        match self.evidence {
+            DefEvidence::Proven {
+                values,
+                reach,
+                program,
+            } => Ok(AskedValue {
+                read: Reaching {
+                    from: self.definitions.unwrap_or(Definitions::Unknown),
+                    values,
+                },
+                reach,
+                program,
+            }),
+            DefEvidence::Degraded(cause) => Err(Refusal::Degraded(cause)),
+            DefEvidence::Incomplete(cause) => Err(Refusal::Incomplete(cause)),
+            DefEvidence::NotAnalyzed(cause) => Err(Refusal::NotAnalyzed(cause)),
+        }
+    }
+
+    pub(super) fn without(evidence: DefEvidence) -> Self {
         Self {
             definitions: None,
             evidence,
@@ -261,23 +282,7 @@ pub(crate) fn trace_function(
     let mut run = grow(budget, answers, queries.len());
     if run.is_ok() {
         form(queries, points, program, answers)?;
-        let asked = answers.iter().map(|answer| match answer.evidence {
-            DefEvidence::Proven {
-                values,
-                reach,
-                program,
-            } => Ok(AskedValue {
-                read: Reaching {
-                    from: answer.definitions.unwrap_or(Definitions::Unknown),
-                    values,
-                },
-                reach,
-                program,
-            }),
-            DefEvidence::Degraded(cause) => Err(Refusal::Degraded(cause)),
-            DefEvidence::Incomplete(cause) => Err(Refusal::Incomplete(cause)),
-            DefEvidence::NotAnalyzed(cause) => Err(Refusal::NotAnalyzed(cause)),
-        });
+        let asked = answers.iter().map(DefinitionAnswer::listed);
         let origins = &mut buffers.closing.origins;
         run = buffers.trace.refill(first.function, asked, origins, budget);
     }
