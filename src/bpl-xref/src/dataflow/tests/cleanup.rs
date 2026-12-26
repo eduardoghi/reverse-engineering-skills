@@ -622,6 +622,30 @@ fn every_last_finally_is_read() {
     assert_eq!(solution.cleanup.len(), 2);
 }
 
+/// The line of a body ends where another body starts, in any order of the frames.
+#[test]
+fn the_order_of_the_frames_changes_no_area() {
+    let texts = [
+        &format!("{FRAME} OPEN"),
+        "8d45ec clear4",
+        "8d45f8 clear4 c3",
+        EPILOGUE,
+    ];
+    let next = |to| vec![(to, false)];
+    let succs = [vec![(1, false), (2, true)], next(2), next(3), vec![]];
+    let mut parts = program(&texts, &succs);
+    parts.0.program.blocks[0].saves_ebp = Some(4);
+    for bodies in [[1, 2], [2, 1]] {
+        let solution = solve(&parts, |solution| {
+            finally(solution, &parts.0, bodies[0], 2, 3);
+            let first = solution.frames[0];
+            finally(solution, &parts.0, bodies[1], 2, 3);
+            solution.frames.push(first);
+        });
+        assert_eq!(solution.cleanup.len(), 1, "{bodies:?}");
+    }
+}
+
 /// The work of reading the areas grows with the function, is paid before it is done, and so are
 /// the bytes.
 #[test]
@@ -667,6 +691,7 @@ fn the_areas_pay_for_their_work_and_bytes() {
         let classes = classes::classes(code, &space, &mut Unmetered).unwrap();
         let held = solution.events.heap_bytes() + space.heap_bytes() + classes.heap_bytes();
         SPENT.with(|spent| spent.set(0));
+        crate::LOOKED.set(0);
         let mut meter = Watched::over(held);
         test_alloc::start();
         let cleanup = Cleanup::of(code, &solution.frames, &types, held, &mut meter);
@@ -674,6 +699,8 @@ fn the_areas_pay_for_their_work_and_bytes() {
         meter.check();
         assert!(report.worst_excess <= 0, "{report:?}");
         assert_eq!(cleanup.unwrap().len(), count);
+        let done = SPENT.with(|spent| spent.get()) + crate::LOOKED.get();
+        assert!(done <= meter.units, "{done} of {}", meter.units);
         meter.units
     };
     for (what, sizes) in [
@@ -762,7 +789,8 @@ fn many_bodies_in_one_line_are_linear() {
             .collect();
         let parts = program(&texts, &succs);
         let solution = solve(&parts, |solution| {
-            for at in 1..bodies {
+            // The last ones first, so that they are not in order.
+            for at in (1..bodies).rev() {
                 // Each one ends where no line gets.
                 finally(solution, &parts.0, at, at, last as usize);
                 solution.frames[0].terminal_rva = 0;
@@ -772,9 +800,15 @@ fn many_bodies_in_one_line_are_linear() {
         });
         let mut meter = Watched::over(0);
         SPENT.with(|spent| spent.set(0));
+        crate::LOOKED.set(0);
+        test_alloc::start();
         let cleanup = Cleanup::of(solution.code(), &solution.frames, &types, 0, &mut meter);
+        let report = test_alloc::stop();
+        assert!(report.worst_excess <= 0, "{report:?}");
         assert_eq!(cleanup.unwrap().len(), 0);
         meter.check();
+        let done = SPENT.with(|spent| spent.get()) + crate::LOOKED.get();
+        assert!(done <= meter.units, "{done} of {}", meter.units);
         meter.units
     };
     // One body that no other shares the line with.

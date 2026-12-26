@@ -31,6 +31,7 @@ use crate::dataflow::solve::{Block, Meter, Program};
 use crate::dataflow::state::spend;
 use crate::dataflow::transfer::{NO_REG, Op, Segment, Src};
 use crate::locate::Exhaustion;
+use crate::sorting::{sort_held, sort_room};
 
 /// What a routine of the RTL does to the values at the address in EAX.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -164,7 +165,9 @@ impl Cleanup {
         let bytes = frames.len() * size_of::<(u32, u32)>()
             + program.blocks.len() * size_of::<bool>()
             + count * size_of::<Area>();
-        meter.hold(held + bytes as u64)?;
+        // The bodies and the areas are sorted at different times.
+        let sorts = sort_room::<(u32, u32)>(frames.len()).max(sort_room::<Area>(count));
+        meter.hold(held + bytes as u64 + sorts)?;
         let finals = finals(program, frames, meter)?;
         let mut cleanup = Cleanup {
             areas: Vec::with_capacity(count),
@@ -217,7 +220,7 @@ impl Cleanup {
     /// Sorts the areas and makes one of those that are the same. `false` when two others are one
     /// over the other.
     fn settle(&mut self) -> bool {
-        self.areas.sort_unstable();
+        sort_held(&mut self.areas);
         let mut apart = true;
         self.areas.dedup_by(|next, area| {
             spend(1);
@@ -310,7 +313,7 @@ fn finals(
         }
     }
     meter.charge(sort_work(bodies.len()) + bodies.len() as u64 * (1 + search))?;
-    bodies.sort_unstable();
+    sort_held(&mut bodies);
     meter.charge(program.blocks.len() as u64)?;
     spend(program.blocks.len() as u64);
     let mut seen = vec![false; program.blocks.len()];

@@ -34,6 +34,7 @@ use crate::dataflow::{FaultSite, FlowMeter, SET_ATOMS, Solution, Stop, Value};
 use crate::locate::Exhaustion;
 use crate::program::{ProgramSet, Supposition};
 use crate::semantics::notes::Note;
+use crate::sorting::{sort_held, sort_held_by_key, sort_room};
 use crate::{Budget, Va};
 
 /// The definitions of a register where an instruction reads it.
@@ -595,7 +596,11 @@ impl Read<'_> {
             closing.framed.len()
         };
         let one = size_of::<u32>() + size_of::<LocalRead>();
-        let bytes = (most * one) as u64;
+        // The operations are sorted in the room of what is found for them, and all the positions
+        // once both are gone.
+        const { assert!(size_of::<u32>() <= 2 * size_of::<LocalRead>()) };
+        let sort = sort_room::<(u32, Position)>(past.positions.found.len() + most);
+        let bytes = sort.max((most * one) as u64);
         meter.charge(2 * most as u64)?;
         meter
             .budget
@@ -628,7 +633,7 @@ impl Read<'_> {
             }
         }
         meter.budget.parent_mut().sort(asked.len())?;
-        asked.sort_unstable();
+        sort_held(&mut asked);
         past.list_managed(self.flow, meter)?;
         past.positions.runs += 1;
         past.stats.runs += 1;
@@ -665,7 +670,7 @@ impl Read<'_> {
             budget.push(&mut past.positions.found, (op, position))?;
         }
         budget.sort(past.positions.found.len())?;
-        past.positions.found.sort_unstable_by_key(|&(op, _)| op);
+        sort_held_by_key(&mut past.positions.found, |&(op, _)| op);
         Ok(())
     }
 
