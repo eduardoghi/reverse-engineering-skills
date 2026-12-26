@@ -4,6 +4,12 @@
 //! The join and every transfer unite the sets of their operands, so a fact
 //! never loses a hypothesis it depends on, and a consumer can refuse a fact
 //! that rests on one it does not accept.
+//!
+//! One condition of every value has no hypothesis. The code of the function
+//! copies no address of its frame through the flags, nor through branches on
+//! them, as `add ecx, ecx` and `adc eax, eax` repeated 32 times do. After such
+//! a copy a value may be wrong and list nothing, so a consumer that shows
+//! values states it (README, Local dataflow).
 
 use std::fmt;
 

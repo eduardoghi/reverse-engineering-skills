@@ -1,6 +1,6 @@
 //! What a write leaves behind when the address that places it rests on a hypothesis.
 
-use super::super::domain::{self, EAX, EBP, EBX, EDX, ESI, ESP, Kind, OriginKind, Value};
+use super::super::domain::{self, EAX, EBP, EBX, ECX, EDX, ESI, ESP, Kind, OriginKind, Value};
 use super::super::effects::{CallFlow, CallSummary, Preservation, StackDelta};
 use super::super::hypotheses::{Hypothesis, HypothesisSet};
 use super::super::state::State;
@@ -195,4 +195,33 @@ fn a_line_cleared_by_its_address_reaches_every_position() {
             }
         }
     }
+}
+
+/// The known limit of the README. The carry copies an address of the frame bit by bit, and the
+/// engine takes the copy for no address of the frame. The processor gives 5 in ECX here.
+#[test]
+fn an_address_copied_through_the_carry_is_the_known_limit() {
+    let keys = [-8, -4];
+    let none = callee(Preservation::Assumed, HypothesisSet::EMPTY);
+    let mut state = State::entry();
+    let start: [&[u8]; 4] = [
+        &[0x83, 0xec, 0x08],             // sub esp, 8
+        &[0xc7, 0x04, 0x24, 1, 0, 0, 0], // mov dword [esp], 1
+        &[0x8d, 0x0c, 0x24],             // lea ecx, [esp]
+        &[0x31, 0xc0],                   // xor eax, eax
+    ];
+    run(&mut state, &start, none, &keys);
+    for _ in 0..32 {
+        // add ecx, ecx; adc eax, eax
+        run(&mut state, &[&[0x01, 0xc9], &[0x11, 0xc0]], none, &keys);
+    }
+    assert!(!state.reg(EAX).may_be_frame());
+    // mov dword [eax], 5; mov ecx, [esp]
+    run(
+        &mut state,
+        &[&[0xc7, 0x00, 5, 0, 0, 0], &[0x8b, 0x0c, 0x24]],
+        none,
+        &keys,
+    );
+    assert_eq!(state.reg(ECX), Value::constant(1));
 }

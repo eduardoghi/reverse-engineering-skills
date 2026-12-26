@@ -1879,7 +1879,7 @@ to four of those atoms, known bits, any value that is not a frame address
 head a set or known bits become `Top`, which bounds the iterations, and a
 frame address joined with any other value becomes `TopF`, so it never loses
 its origin through arithmetic on the value or through use as a base or an
-index. The flags carry no such mark (the known limits below).
+index. The flags carry no such mark (the known limit below).
 
 The state also follows the stack positions of the flow, the dwords at the
 offsets from the entry ESP that its accesses name (at most 128), found by a
@@ -1920,15 +1920,17 @@ body of a try/finally keeps the frame pointer that its frame saved, under
 H-EBP-HANDLER and the block of the edge holds the `push ebp` of the frame.
 
 One known limit lets the engine state a wrong value without a hypothesis
-that says so. It must be closed before a command relies on its values.
-
-- A register that takes the bits of a frame address only through the flags or
-  through branches on them is not a frame address for the engine. With ECX a
-  frame address and EAX zero, `add ecx, ecx` and `adc eax, eax` repeated 32
-  times copy it to EAX, and the engine calls EAX no frame address. While the
-  frame has not escaped, a write through that register keeps the locals that
-  it changes, and a load through it is called no frame address even where the
-  local holds one.
+that says so, and a command that shows its values repeats it. The engine
+follows a frame address through registers, memory and arithmetic, never
+through the flags. A register that takes the bits of one only from the flags,
+or from the way that a branch on them went, is no frame address for it. With
+ECX a frame address and EAX zero, `add ecx, ecx` and `adc eax, eax` repeated
+32 times copy it to EAX, and `setc`, `lahf`, `pushfd` or a `jc` around an
+`or eax, 1` can do the same. Only code that copies an address a few bits at a
+time does this. Then, while the frame has not escaped, a write through that
+register keeps the locals that it changes, a load through it is called no
+frame address even where the local holds one, and storing the register or
+giving it to a callee does not make the frame escape.
 
 Each value lists the hypotheses it used, from the `CallEffects` of each call
 (the convention, a proof by the body under the convention, or a measure of

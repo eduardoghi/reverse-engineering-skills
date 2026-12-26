@@ -126,7 +126,8 @@ impl Atoms {
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum TopCause {
-    /// Any value but an address of the frame.
+    /// Any value but an address of the frame, unless the code copied one through
+    /// the flags (README, Local dataflow).
     NotFrame,
     /// Any value.
     Any,
