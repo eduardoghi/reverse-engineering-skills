@@ -294,6 +294,11 @@ pub struct CallRef {
     pub site_rva: u32,
     pub target_rva: u32,
     pub target_known: bool,
+    /// The target is `TryFinallyExit`, which runs the innermost finally body
+    /// of the function and returns. The call has the flag of its block
+    /// (`BLOCK_TRY_FINALLY_EXIT`) for itself, only with
+    /// `include_exceptions`, as that flag.
+    pub runs_finally: bool,
     pub kind: CallKind,
 }
 

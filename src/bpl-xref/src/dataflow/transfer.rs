@@ -1527,6 +1527,10 @@ fn shift(
 /// removes become `TopF`, since the callee may leave its own frame addresses
 /// there. For the same reason the escape turns on when the arguments it
 /// removes may reach the incoming ones, or ESP is an unknown frame address.
+///
+/// A callee that works in the frame of its caller
+/// (`CallSummary::caller_frame`) receives the frame address in EBP, against
+/// the convention, so it counts as one that receives it in an argument.
 pub(crate) fn call(
     state: &mut State,
     summary: &CallSummary,
@@ -1554,6 +1558,7 @@ pub(crate) fn call(
     // address the analysis does not see, the garbage below the entry or a
     // frame address that an earlier callee left.
     let mut given = state.escaped
+        || summary.caller_frame
         || match (offset, end) {
             (Some(at), Some(end)) => !covered(keys, ranks, at, end, &mut cx.pay)?,
             _ => esp.may_be_frame(),

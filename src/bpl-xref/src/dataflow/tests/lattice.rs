@@ -319,6 +319,13 @@ pub(super) fn summaries() -> Vec<CallSummary> {
             stack: StackDelta::CalleePops(8),
             flow: CallFlow::Returns,
             stack_hypotheses: HypothesisSet::of(Hypothesis::RtlMeasured),
+            caller_frame: false,
+        },
+        CallSummary {
+            stack: StackDelta::CalleePops(0),
+            flow: CallFlow::Returns,
+            caller_frame: true,
+            ..ConservativeEffects::SUMMARY
         },
     ]
 }
@@ -543,6 +550,7 @@ fn a_frame_address_pushed_as_an_argument_reaches_the_callee() {
         stack,
         flow: CallFlow::Returns,
         stack_hypotheses: HypothesisSet::EMPTY,
+        caller_frame: false,
     };
     for (stack, caller_pops) in [
         (StackDelta::CalleePops(0), true),

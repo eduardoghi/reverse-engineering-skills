@@ -21,6 +21,7 @@ fn callee(evidence: Preservation, stack: HypothesisSet) -> CallSummary {
         stack: StackDelta::CalleePops(0),
         flow: CallFlow::Returns,
         stack_hypotheses: stack,
+        caller_frame: false,
     }
 }
 

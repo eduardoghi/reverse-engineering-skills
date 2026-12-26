@@ -364,6 +364,7 @@ fn summary(random: &mut Random) -> CallSummary {
         } else {
             HypothesisSet::of(Hypothesis::RtlMeasured)
         },
+        caller_frame: random.coin(4),
     }
 }
 
@@ -1047,6 +1048,7 @@ impl Machine {
         .min(ARGS + STACK);
         // What the callee receives.
         let mut given = self.escaped()
+            || summary.caller_frame
             || [EAX, ECX, EDX]
                 .iter()
                 .any(|&reg| self.frame[usize::from(reg)]);
@@ -1093,6 +1095,22 @@ impl Machine {
         let value = random.imm32();
         let mark = leak(random);
         self.write(own, 4, value, mark, false);
+        // A callee that works in the frame of its caller writes by EBP, or
+        // where an address kept before leads it.
+        if summary.caller_frame {
+            for _ in 0..2 {
+                let value = random.imm32();
+                let mark = random.coin(2);
+                let (base, frame) = if random.coin(2) {
+                    let ebp = usize::from(EBP);
+                    (self.regs[ebp].wrapping_sub(16), self.frame[ebp])
+                } else {
+                    (esp.wrapping_add(pops), true)
+                };
+                let at = base.wrapping_add(4 * random.below(8) as u32);
+                self.write(at, 4, value, mark, frame);
+            }
+        }
         // Out of the convention, the frame of the caller above the
         // arguments, and the incoming arguments of the caller.
         if abi && random.coin(2) {
@@ -1588,6 +1606,7 @@ fn every_falsified_value_lists_a_broken_hypothesis() {
         stack: StackDelta::CalleePops(0),
         flow: CallFlow::Returns,
         stack_hypotheses: HypothesisSet::EMPTY,
+        caller_frame: false,
     };
     let sample = build(&[vec![call, vec![0x89, 0xd8]]], &[vec![]], vec![summary]);
     let mut sets = Sets::default();

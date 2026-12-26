@@ -1935,3 +1935,252 @@ fn a_call_before_a_frame_marks_its_handler() {
         }
     }
 }
+
+/// What the call of [`left_by_a_call`] reaches.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Leaving {
+    /// `TryFinallyExit`, by a direct call to its body or to the thunk of its import.
+    Exit,
+    /// `TryFinallyExit`, by a call through its import slot.
+    ExitSlot,
+    /// Another routine.
+    Leaf,
+}
+
+/// A function with a try/finally whose protected body leaves by a call, and whose finally body
+/// writes 3 in EBX, ESI, EDI and `[ebp-4]`, which hold 1 before the frame. When `opened` is false
+/// a path that jumps over the opening of the frame is the only one to the call. The image and the
+/// address of the call.
+fn left_by_a_call(mode: exception_images::Mode, leaving: Leaving, opened: bool) -> (Vec<u8>, u32) {
+    use exception_images::{Code, IAT_RVA, Rtl, image};
+    let mut code = Code::new(mode);
+    // ret
+    code.at(LEAF, &[0xc3]);
+    // push ebp; mov ebp, esp; push ecx; push ebx; push esi; push edi
+    let pc = code.at(CALLER, &[0x55, 0x8b, 0xec, 0x51, 0x53, 0x56, 0x57]);
+    // mov ebx, 1; mov esi, 1; mov edi, 1; mov dword [ebp-4], 1; test eax, eax
+    let ones = |to: u8| {
+        [
+            0xbb, to, 0, 0, 0, 0xbe, to, 0, 0, 0, 0xbf, to, 0, 0, 0, 0xc7, 0x45, 0xfc, to, 0, 0, 0,
+        ]
+    };
+    let pc = code.at(pc, &ones(1));
+    let jump = code.at(pc, &[0x85, 0xc0]);
+    let open = if opened { jump } else { jump + 2 };
+    let pc = code.open(open);
+    // je or jmp to the end of the protected body, over the call
+    let over = if opened { pc + 2 } else { pc };
+    let pc = if opened {
+        code.at(pc, &[0x85, 0xc0])
+    } else {
+        pc
+    };
+    let site = pc + 2;
+    let leave = match leaving {
+        Leaving::Exit => code.call_rtl(site, Rtl::TryFinallyExit),
+        Leaving::ExitSlot => {
+            // call dword [slot]
+            let slot = exception_images::BASE + IAT_RVA + 4 * Rtl::TryFinallyExit as u32;
+            let pc = code.at(site, &[0xff, 0x15]);
+            code.dword(pc, slot)
+        }
+        Leaving::Leaf => code.call(site, LEAF),
+    };
+    code.short(over, if opened { 0x74 } else { 0xeb }, leave + 5);
+    if !opened {
+        code.short(jump, 0x74, site);
+    }
+    let push = code.close(leave + 5);
+    let handler = code.at(push + 5, &ones(3));
+    let handler = code.at(handler, &[0xc3]);
+    let end = handler + 7;
+    code.push(push, end);
+    code.stub(handler, Rtl::HandleFinally);
+    code.short(handler + 5, 0xeb, push + 5);
+    code.set_handler(open, handler);
+    code.jmp(leave, end);
+    // pop edi; pop esi; pop ebx; mov esp, ebp; pop ebp; ret
+    code.at(end, &[0x5f, 0x5e, 0x5b, 0x8b, 0xe5, 0x5d, 0xc3]);
+    (image(&code, None), site)
+}
+
+/// `TryFinallyExit` runs the finally body of the function that calls it, which may write EBX,
+/// ESI, EDI and every position of the frame. Only the frame pointer is kept, under the
+/// convention. Any other callee in its place keeps them all under it.
+#[test]
+fn a_call_that_runs_a_finally_body_keeps_only_the_frame_pointer() {
+    use exception_images::Mode;
+    for (mode, leaving, opened) in [
+        (Mode::Signature, Leaving::Exit, true),
+        (Mode::Name, Leaving::Exit, true),
+        (Mode::Name, Leaving::ExitSlot, true),
+        (Mode::Signature, Leaving::Exit, false),
+        (Mode::Name, Leaving::Exit, false),
+        (Mode::Name, Leaving::ExitSlot, false),
+        (Mode::Signature, Leaving::Leaf, true),
+        (Mode::Signature, Leaving::Leaf, false),
+    ] {
+        let (data, site) = left_by_a_call(mode, leaving, opened);
+        let places = [EBX, ESI, EDI]
+            .map(Location::Reg)
+            .into_iter()
+            .chain([Location::Frame(-4)]);
+        let queries: Vec<_> = places
+            .flat_map(|place| {
+                [Point::Before(va(site)), Point::After(va(site))].map(|at| query(CALLER, at, place))
+            })
+            .collect();
+        let found = full(&data, &queries);
+        let name = format!("{leaving:?}, opened {opened}");
+        for (query, answer) in queries.iter().zip(&found) {
+            let before = matches!(query.point, Point::Before(_));
+            // the opening of the frame lets every call reach its positions
+            let kept =
+                leaving == Leaving::Leaf && !(opened && query.location == Location::Frame(-4));
+            if before || kept {
+                assert_eq!(value(answer), Value::Const(1), "{name} {query:?}");
+            } else {
+                assert_eq!(value(answer), Value::Top(TopCause::Any), "{name} {query:?}");
+            }
+        }
+        let pointer = full(
+            &data,
+            &[
+                reg(CALLER, Point::Before(va(site)), EBP),
+                reg(CALLER, Point::After(va(site)), EBP),
+            ],
+        );
+        assert_eq!(value(&pointer[0]), value(&pointer[1]), "{name}");
+        let Evidence::Proven { hypotheses, .. } = pointer[1].evidence() else {
+            panic!("{name} {pointer:?}");
+        };
+        // the body of the other callee proves that it keeps EBP
+        let expected = if leaving == Leaving::Leaf {
+            HypothesisSet::EMPTY
+        } else {
+            HypothesisSet::of(Hypothesis::AbiAssumed)
+        };
+        assert_eq!(hypotheses, expected, "{name}");
+    }
+}
+
+/// A local routine that writes by the EBP it receives changes the positions of its caller, on
+/// one path as on all, and so does one that reads the EBP that its own frame saved. Any other
+/// one with a frame of its own keeps them under the convention, and so does
+/// one that leaves the received EBP to a routine that it calls, which no reading of its body
+/// alone shows.
+#[test]
+fn a_callee_without_a_frame_that_uses_the_frame_pointer_keeps_no_position_of_its_caller() {
+    const DEEP: u32 = 0x1300;
+    // mov dword [ebp-4], 2; ret
+    let writes: &[u8] = &[0xc7, 0x45, 0xfc, 2, 0, 0, 0, 0xc3];
+    // test eax, eax; je +5; push ebp; mov ebp, esp; pop ebp; ret, and the write
+    let branch = [&[0x85, 0xc0, 0x74, 5, 0x55, 0x8b, 0xec, 0x5d, 0xc3], writes].concat();
+    // push ebp; mov ebp, esp; push ecx; mov dword [ebp-4], 2; pop ecx; pop ebp; ret
+    let own = [
+        0x55, 0x8b, 0xec, 0x51, 0xc7, 0x45, 0xfc, 2, 0, 0, 0, 0x59, 0x5d, 0xc3,
+    ];
+    // push ebp; mov ebp, esp; mov eax, [ebp]; mov dword [eax-4], 2; pop ebp; ret
+    let saved = [
+        0x55, 0x8b, 0xec, 0x8b, 0x45, 0, 0xc7, 0x40, 0xfc, 2, 0, 0, 0, 0x5d, 0xc3,
+    ];
+    let passes = [call(LEAF, DEEP), vec![0xc3]].concat();
+    for (name, body, kept) in [
+        ("writes", writes, false),
+        ("writes on one path", &branch, false),
+        ("frame of its own", &own, true),
+        ("by the one that its frame saved", &saved, false),
+        ("passes it on", &passes, true),
+    ] {
+        let mut pe = Pe::new();
+        pe.export("@Unit@Caller$qqrv", CALLER);
+        // push ebp; mov ebp, esp; push ecx; push ebx; mov ebx, 1; mov dword [ebp-4], 1
+        pe.code(
+            CALLER,
+            &[
+                0x55, 0x8b, 0xec, 0x51, 0x53, 0xbb, 1, 0, 0, 0, 0xc7, 0x45, 0xfc, 1, 0, 0, 0,
+            ],
+        );
+        let site = CALLER + 17;
+        pe.code(site, &call(site, LEAF));
+        // mov eax, [ebp-4]; pop ebx; mov esp, ebp; pop ebp; ret
+        pe.code(site + 5, &[0x8b, 0x45, 0xfc, 0x5b, 0x8b, 0xe5, 0x5d, 0xc3]);
+        pe.code(LEAF, body);
+        pe.code(DEEP, writes);
+        let after = Point::Before(va(site + 5));
+        let found = full(
+            &pe.build(),
+            &[
+                query(CALLER, after, Location::Frame(-4)),
+                reg(CALLER, after, EBX),
+            ],
+        );
+        let expected = if kept {
+            Value::Const(1)
+        } else {
+            Value::Top(TopCause::Any)
+        };
+        assert_eq!(value(&found[0]), expected, "{name}");
+        // the body does not write EBX
+        assert_eq!(value(&found[1]), Value::Const(1), "{name}");
+    }
+}
+
+/// The finally body that `TryFinallyExit` runs may write a register that the function never
+/// saves, so the function does not keep it for its callers, even when its only return follows
+/// that call. With another callee in its place the convention keeps it.
+#[test]
+fn a_function_that_runs_its_finally_body_by_a_call_keeps_no_register_that_it_does_not_save() {
+    use bpl_xref::x86::Register;
+    use exception_images::{Code, Mode, Rtl, image};
+    for leaves in [true, false] {
+        let mut code = Code::new(Mode::Signature);
+        code.at(LEAF, &[0xc3]);
+        // push ebp; mov ebp, esp; call LEAF, whose body proves more than the convention
+        let pc = code.at(CALLER, &[0x55, 0x8b, 0xec]);
+        let open = code.call(pc, LEAF);
+        let pc = code.open(open);
+        // test eax, eax; je over the call that leaves the frame
+        let jump = code.at(pc, &[0x85, 0xc0]);
+        let site = jump + 2;
+        let leave = if leaves {
+            code.call_rtl(site, Rtl::TryFinallyExit)
+        } else {
+            code.call(site, LEAF)
+        };
+        code.short(jump, 0x74, leave + 5);
+        let push = code.close(leave + 5);
+        // mov ebx, 3; ret, or two nops and the ret, the finally body
+        let body = push + 5;
+        let handler = if leaves {
+            code.at(body, &[0xbb, 3, 0, 0, 0, 0xc3])
+        } else {
+            code.at(body, &[0x90, 0x90, 0xc3])
+        };
+        code.stub(handler, Rtl::HandleFinally);
+        let after = code.short(handler + 5, 0xeb, body);
+        code.push(push, after);
+        code.set_handler(open, handler);
+        // the end of the frame raises, and only the call returns
+        let end = code.call_rtl(after, Rtl::RaiseExcept);
+        code.jmp(leave, end);
+        // mov esp, ebp; pop ebp; ret
+        code.at(end, &[0x8b, 0xe5, 0x5d, 0xc3]);
+        let data = image(&code, None);
+        let mut budget = Budget::new(generous());
+        let view = PeView::parse(&data, &mut budget).unwrap();
+        let mut analysis = Analysis::new(&view, &mut budget);
+        let query = reg(CALLER, Point::Before(va(end + 3)), EBX);
+        let answer = analysis.values(&[query]).unwrap().answers[0];
+        assert_eq!(
+            matches!(value(&answer), Value::Top(TopCause::Any)),
+            leaves,
+            "{answer:?}"
+        );
+        let facts = *analysis.effects().kept_body(CALLER).unwrap();
+        assert_eq!(facts.returns, 1);
+        assert!(!facts.kept.contains(Register::EBX), "{facts:?}");
+        let kept = facts.kept_under_abi.contains(Register::EBX);
+        assert_eq!(kept, !leaves, "{facts:?}");
+    }
+}

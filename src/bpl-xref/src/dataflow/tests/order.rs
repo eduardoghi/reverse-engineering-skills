@@ -96,6 +96,7 @@ fn a_local_written_after_a_store_under_a_hypothesis_drops_that_hypothesis() {
         stack: StackDelta::CalleePops(0),
         flow: CallFlow::Returns,
         stack_hypotheses: HypothesisSet::EMPTY,
+        caller_frame: false,
     };
     same_in_every_order(
         [

@@ -633,6 +633,7 @@ fn call(state: &mut State, summary: &CallSummary, site: u32, cx: &mut Cx<'_>) {
     // address the analysis does not see, the garbage below the entry or a
     // frame address that an earlier callee left.
     let mut given = state.escaped
+        || summary.caller_frame
         || match (offset, end) {
             (Some(at), Some(end)) => !covered(keys, at, end),
             _ => esp.may_be_frame(),

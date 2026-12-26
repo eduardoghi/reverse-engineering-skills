@@ -29,6 +29,9 @@
 //!   the convention for its calls (`kept_under_abi`) gives `Preservation::BodyProvenUnderAbi`.
 //!   The rest is `Assumed`. [`EffectStats`] counts the registers a row measured kept that the
 //!   body also proves kept, those it does not prove, and those where the two disagree.
+//! - frame. A body that shows the routine reading the EBP it receives
+//!   (`body::BodyFacts::caller_frame`) works in the frame of its caller. Any other routine is
+//!   taken not to, under the convention.
 //! - result. Always EAX. No source states that a routine has no result.
 //!
 //! The work of a callee (its flow, the reading of its body, its name, the bytes of a table row)
@@ -120,6 +123,8 @@ pub struct Fields {
     pub preserved: [Sourced<Option<Preservation>>; 4],
     pub stack: Sourced<StackDelta>,
     pub flow: Sourced<CallFlow>,
+    /// Whether the callee works in the frame of its caller (`body::BodyFacts::caller_frame`).
+    pub caller_frame: Sourced<bool>,
 }
 
 /// EBX, ESI, EDI and EBP as indexes of the dataflow, in the order of `SAVED`.
@@ -136,6 +141,7 @@ impl Fields {
         preserved: [Sourced::new(Some(Preservation::Assumed), EffectEvidence::AbiAssumed); 4],
         stack: Sourced::new(StackDelta::Unknown, EffectEvidence::Unknown),
         flow: Sourced::new(CallFlow::MayNotReturn, EffectEvidence::Unknown),
+        caller_frame: Sourced::new(false, EffectEvidence::AbiAssumed),
     };
 
     /// The summary the dataflow reads. A destroyed callee-saved register is in `clobbers` and
@@ -162,6 +168,7 @@ impl Fields {
             stack: self.stack.value,
             flow: self.flow.value,
             stack_hypotheses,
+            caller_frame: self.caller_frame.value,
         }
     }
 
@@ -194,6 +201,7 @@ impl Fields {
             preserved,
             stack: same(self.stack, other.stack, StackDelta::Unknown),
             flow: same(self.flow, other.flow, CallFlow::MayNotReturn),
+            caller_frame: same(self.caller_frame, other.caller_frame, true),
         }
     }
 
@@ -211,6 +219,7 @@ impl Fields {
                 .all(|(mine, theirs)| theirs.value.is_none() || mine == theirs)
             && (other.stack.value == StackDelta::Unknown || self.stack == other.stack)
             && (other.flow.value == CallFlow::MayNotReturn || self.flow == other.flow)
+            && (other.caller_frame.value || self.caller_frame == other.caller_frame)
     }
 }
 
@@ -339,7 +348,8 @@ impl CallEffect {
     /// The summary the dataflow reads, the only one that [`EffectCache::analyse`],
     /// [`EffectCache::audit`] and the dataflow of the value queries use. An effect that a quota
     /// refused gives the default, whatever its name and the table say, since with more budget its
-    /// body could contradict them.
+    /// body could contradict them. It is the one of the target, and
+    /// [`CallSummary::at`] gives the one of a call to it.
     pub fn summary(&self) -> CallSummary {
         if self.refusal().is_some() {
             ConservativeEffects::SUMMARY
@@ -426,6 +436,9 @@ pub fn combine(
         && facts.no_return
     {
         fields.flow = Sourced::new(CallFlow::NoReturn, EffectEvidence::BodyProven);
+    }
+    if body.is_some_and(|facts| facts.caller_frame) {
+        fields.caller_frame = Sourced::new(true, EffectEvidence::BodyProven);
     }
     let body_unrestored = body.map_or(0, |facts| saved_bits(facts.unrestored));
     if body_unrestored != 0 {

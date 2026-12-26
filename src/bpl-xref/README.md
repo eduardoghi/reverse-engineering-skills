@@ -540,6 +540,26 @@ and may not return.
   kept. A quota
   that stops it refuses the whole body, the bytes removed included, and the callers take
   the default effect with that quota as its cause.
+- A body that uses the EBP it receives works in the frame of its caller
+  (`CallSummary::caller_frame`), so it may write any position there and keep the address of
+  one. A use is the received value in an address, a copy, a store or a result that depends on
+  it, on some path from the entry. A `push ebp`, a `pushad`, an `enter` of up to one level, a
+  write that does not depend on it, such as `xor ebp, ebp`, and a use of BP alone are none. An
+  `enter` of more levels reads the frame of the caller. After `push ebp; mov ebp, esp` or
+  `enter` the received value is in the frame of the body, and a read of `[ebp]` is a use while
+  EBP still is that frame, though not the one that a `pop ebp` or a `leave` does.
+- These bodies are taken to keep the frame of their caller under the convention, which the
+  answers list as `AbiAssumed`. One that is not read, and one that only leaves the EBP it
+  received to a routine that it calls or jumps to, as the `StartExe` of the Delphi runtime
+  does. One that copies the received EBP through the stack, by `push ebp; pop eax`, by a
+  `push ebp` that is an argument, or by a read of the saved one that is not `[ebp]`, such as
+  `[esp+4]` or one through a copy of the frame pointer. One that saves EBP under other
+  registers before `mov ebp, esp`. One that sets EBP, restores it by `pop ebp` and only then
+  uses it.
+- A call to `TryFinallyExit`, known by its name or its bytes (`CallRef::runs_finally`), runs
+  the innermost finally body of the function that makes it. It works in the frame of its
+  caller and destroys EBX, ESI and EDI, whatever the sources say. EBP is kept under the
+  convention.
 - A row of the table holds what the flow of an `@System@@` routine of a Delphi 5 package
   shows (the bytes removed, the callee-saved registers a leaf never writes, the ones it
   destroys) with the SHA-256 of its bytes. Only helpers that the public `System` unit of
@@ -1921,7 +1941,8 @@ its address and not the 64 bytes from it on. A `push` of a segment
 register into 32 bits gives any value, since the processor may leave the high
 half of the slot as it was. A frame address stored where no position follows
 it, given to a callee or left in arguments that the positions do not cover
-makes the frame escape. A callee receives the
+makes the frame escape. So does a call to a routine that works in the frame of
+its caller, after which every position is unknown. A callee receives the
 arguments it removes, and one that removes none or an unknown amount, whose
 arguments the convention does not bound, receives every position above ESP.
 The bound `[ESP, ESP+n)` of one that removes `n > 0` bytes holds under the

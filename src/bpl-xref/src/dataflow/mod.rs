@@ -574,7 +574,7 @@ fn program(
     };
     program
         .summaries
-        .extend(flow.calls.iter().map(|call| effects.effect(call)));
+        .extend(flow.calls.iter().map(|call| effects.effect(call).at(call)));
     let base = image.image_base().0;
     let starts = flow.block_starts();
     for (at, block) in flow.blocks.iter().enumerate() {
@@ -807,7 +807,8 @@ fn solved_kept(
     if solution
         .summaries
         .iter()
-        .all(|summary| *summary == ConservativeEffects::SUMMARY)
+        .zip(&flow.calls)
+        .all(|(summary, call)| *summary == ConservativeEffects::SUMMARY.at(call))
     {
         return returns_kept(
             budget,
@@ -838,7 +839,12 @@ fn solved_kept(
         .budget
         .reserve_temp(temp)
         .map_err(|stop| Exhaustion::Cfg(stop.resource()))?;
-    let summaries = vec![ConservativeEffects::SUMMARY; calls];
+    let mut summaries = Vec::with_capacity(calls);
+    summaries.extend(
+        flow.calls
+            .iter()
+            .map(|call| ConservativeEffects::SUMMARY.at(call)),
+    );
     let mut sets = Sets::default();
     let run = (|| {
         meter.charge(

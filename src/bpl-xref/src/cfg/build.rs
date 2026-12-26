@@ -1098,6 +1098,7 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
                         site_rva: site,
                         target_rva: decoded.target.unwrap_or(0),
                         target_known: decoded.target.is_some(),
+                        runs_finally: decoded.mark == Mark::TryFinallyExit,
                         kind,
                     };
                     if let Err(stop) =
