@@ -401,6 +401,88 @@ fn a_structure_that_enum_or_vmt_skips_ends_with_2() {
     }
 }
 
+/// Delphi 2009 and later take letters outside ASCII in a name, which these
+/// commands do not read.
+#[test]
+fn a_name_outside_ascii_that_the_answer_needs_ends_with_2() {
+    let form = "TPF0\x07TFormé\x05Form1\x07OnClick\x07\x05Click\0\0".as_bytes();
+    let build = |class: &str, method: &str, kind: &str| {
+        let mut package = probe().package;
+        let code = package.method();
+        let method_table = package.method_table(&[(code, method)], &[]);
+        package.class(Class {
+            name: class.as_bytes(),
+            method_table,
+            size: 8,
+            ..Class::default()
+        });
+        let mut bytes = vec![3, kind.len() as u8];
+        bytes.extend_from_slice(kind.as_bytes());
+        bytes.extend_from_slice(b"\x01\0\0\0\0\0\0\0\0\0\0\0\0\x04kOne");
+        package.put(&bytes);
+        with_forms(package, &[Some(form)])
+    };
+    let classes = "bpl-xref: 1 classes have names outside ASCII and were skipped";
+    let methods = "bpl-xref: vmt names: 1 published methods have names that are not ASCII identifiers and were skipped";
+    let types = "bpl-xref: enum: 1 structures have names outside ASCII and were skipped";
+    let queries: [(&[&str], Option<&str>); 13] = [
+        (&["vmt", "{file}"], Some(classes)),
+        (&["vmt", "{file}", "--names"], Some(classes)),
+        (&["vmt", "{file}", "tFormé"], Some(classes)),
+        (&["vmt", "{file}", "TFormé", "--names"], Some(classes)),
+        (&["vmt", "{file}", "TThing"], None),
+        (&["vmt", "{file}", "TThing", "--names"], None),
+        (&["dfm", "{file}", "--events"], Some(classes)),
+        (&["enum", "{file}", "TColor", "TFormé.tÉtat"], None),
+        (&["enum", "{file}", "TColor", "tÉtat"], Some(types)),
+        (
+            &["enum", "{file}", "TColor", "TClássico.TÉtat"],
+            Some(types),
+        ),
+        (&["enum", "{file}", "TColor", "TKind"], None),
+        (&["enum", "{file}", "tÉtat"], Some(types)),
+        (&["enum", "{file}", "TColor"], None),
+    ];
+    let file = File::new("names", &build("TFormé", "Click", "TClássico.TÉtat"));
+    for (args, missing) in queries {
+        let (status, _, stderr) = told(&file, args);
+        assert_eq!(
+            (status, stderr.lines().next()),
+            (if missing.is_some() { 2 } else { 0 }, missing),
+            "{args:?} {stderr}"
+        );
+    }
+    // The class of the type is the part of its name that is not ASCII.
+    let file = File::new("names", &build("TForm", "Botão", "TClássico.TKind"));
+    for (args, missing) in [
+        (&["enum", "{file}", "TKind"][..], Some(types)),
+        (&["vmt", "{file}", "--names"], Some(methods)),
+        (&["vmt", "{file}", "TForm", "--names"], Some(methods)),
+        (&["vmt", "{file}", "TThing", "--names"], None),
+        (&["vmt", "{file}"], None),
+        (&["dfm", "{file}", "--events"], None),
+    ] {
+        let (status, stdout, stderr) = told(&file, args);
+        assert_eq!(
+            (status, stderr.lines().next()),
+            (if missing.is_some() { 2 } else { 0 }, missing),
+            "{args:?} {stdout}{stderr}"
+        );
+    }
+    // Bytes with the shape of a class or of a type and no name.
+    let mut package = probe().package;
+    for name in [&b"T\xc3"[..], "T é".as_bytes(), "1é".as_bytes()] {
+        package.class(Class {
+            name,
+            size: 8,
+            ..Class::default()
+        });
+    }
+    let file = File::new("no-names", &package.build());
+    let (status, _, stderr) = told(&file, &["vmt", "{file}"]);
+    assert_eq!((status, stderr.as_str()), (0, ""));
+}
+
 /// The bytes of a type that no single address of the image has give no answer.
 #[test]
 fn a_type_without_one_address_ends_enum_with_2() {

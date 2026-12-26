@@ -209,6 +209,10 @@ pub struct VmtReport {
     pub interfaces: TableSummary,
     pub ancestry: TableSummary,
     pub skipped_methods: u64,
+    /// Published methods whose name is not an identifier in ASCII.
+    pub unread_methods: u64,
+    /// Classes that the answer is about and [`ClassIndex`] does not read.
+    pub unread_classes: u64,
 }
 
 #[derive(Debug)]
@@ -229,6 +233,7 @@ pub struct EnumReport {
     pub ambiguous: u64,
     pub unmapped: u64,
     pub unrecovered: u64,
+    pub unread: u64,
 }
 
 #[derive(Debug)]
@@ -1384,7 +1389,7 @@ fn read_u32_va(image: &PeView<'_>, va: Va, budget: &mut Budget) -> Result<Option
     }
 }
 
-fn vmt_report(index: &ClassIndex, budget: &mut Budget) -> Result<VmtReport> {
+fn vmt_report(index: &ClassIndex, wanted: &[String], budget: &mut Budget) -> Result<VmtReport> {
     let mut issues = Vec::new();
     for &(issue, count) in index.relocation_issues() {
         budget.push(&mut issues, (issue, count))?;
@@ -1392,6 +1397,7 @@ fn vmt_report(index: &ClassIndex, budget: &mut Budget) -> Result<VmtReport> {
     let mut report = VmtReport {
         relocations: index.relocation_state(),
         relocation_issues: issues,
+        unread_classes: index.unread(wanted, budget)?,
         ..VmtReport::default()
     };
     for class in index.classes() {
@@ -1408,7 +1414,7 @@ pub fn run_vmt<W: Write>(
     budget: &mut Budget,
 ) -> std::result::Result<VmtReport, VmtCommandError> {
     let index = ClassIndex::discover(image, budget)?;
-    let mut report = vmt_report(&index, budget)?;
+    let mut report = vmt_report(&index, &options.classes, budget)?;
     if index.is_empty() {
         return Err(VmtCommandError::NoClasses(Box::new(report)));
     }
@@ -1617,6 +1623,7 @@ fn write_vmt_names<W: Write>(
         report.methods.merge(&method_table.status, budget)?;
         for method in method_table.methods {
             if !identifier(&method.name) {
+                report.unread_methods = report.unread_methods.saturating_add(1);
                 continue;
             }
             if !matches!(
@@ -1669,29 +1676,20 @@ pub fn run_enum<W: Write>(
     for name in types {
         budget.work(name.len() as u64)?;
         budget.reserve(name.len() as u64)?;
-        let mut query = Vec::with_capacity(name.len());
-        let mut possible = true;
-        for character in name.chars() {
-            match u8::try_from(u32::from(character)) {
-                Ok(byte) => query.push(byte),
-                Err(_) => {
-                    possible = false;
-                    break;
-                }
-            }
-        }
-        budget.push(&mut queries, possible.then_some(query))?;
+        budget.push(&mut queries, name.as_bytes().to_vec())?;
     }
     let EnumScan {
         types: found,
         ambiguous,
         unmapped,
         unrecovered,
+        unread,
     } = enumerated_types(image, imports, &queries, budget)?;
     let report = EnumReport {
         ambiguous,
         unmapped,
         unrecovered,
+        unread,
     };
     let mut any = false;
     for result in found {

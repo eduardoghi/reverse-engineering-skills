@@ -445,8 +445,10 @@ reported and skipped, avoiding the Python traceback.
 `vmt --names` only exports published methods whose address is a plausible byte in
 file-backed executable code. Import slots, zero-fill, padding without content,
 truncated regions and addresses outside executable sections are counted and reported
-on stderr, not sent to Ghidra. This stage does not confirm that the byte is a real
-function start; that needs the decoder and CFG from a later stage. `vmt` and `enum` reject PE32+ images, keep the Python exit codes
+on stderr, not sent to Ghidra. So are the methods whose name is not an identifier in ASCII. This stage does not confirm that the byte is a real
+function start; that needs the decoder and CFG from a later stage. `vmt`, `enum` and `dfm --events` read
+only classes and types whose names are ASCII. Those that the answer is about and that have letters
+outside it, in UTF-8, are counted on stderr. `vmt` and `enum` reject PE32+ images, keep the Python exit codes
 for absent classes and types, and escape names from the file before writing.
 
 ## Images and classes

@@ -1524,7 +1524,17 @@ fn event_warnings(answer: &mut Answer, report: Option<&EventReport>) -> Result<(
         report.methods.state,
         &report.methods.issues,
     )?;
-    answer.table("ancestry", report.ancestry.state, &report.ancestry.issues)
+    answer.table("ancestry", report.ancestry.state, &report.ancestry.issues)?;
+    class_warnings(answer, report.unread_classes)
+}
+
+fn class_warnings(answer: &mut Answer, unread: u64) -> Result<(), Failure> {
+    if unread > 0 {
+        answer.missing(format_args!(
+            "bpl-xref: {unread} classes have names outside ASCII and were skipped"
+        ))?;
+    }
+    Ok(())
 }
 
 fn vmt_warnings(answer: &mut Answer, report: &bpl_xref::VmtReport) -> Result<(), Failure> {
@@ -1545,7 +1555,14 @@ fn vmt_warnings(answer: &mut Answer, report: &bpl_xref::VmtReport) -> Result<(),
         report.interfaces.state,
         &report.interfaces.issues,
     )?;
-    answer.table("ancestry", report.ancestry.state, &report.ancestry.issues)
+    answer.table("ancestry", report.ancestry.state, &report.ancestry.issues)?;
+    if report.unread_methods > 0 {
+        answer.missing(format_args!(
+            "bpl-xref: vmt names: {} published methods have names that are not ASCII identifiers and were skipped",
+            report.unread_methods
+        ))?;
+    }
+    class_warnings(answer, report.unread_classes)
 }
 
 fn import_warnings(answer: &mut Answer, imports: &ImportTable) -> Result<(), Failure> {
@@ -1570,6 +1587,12 @@ fn enum_warnings(answer: &mut Answer, report: &bpl_xref::EnumReport) -> Result<(
         answer.missing(format_args!(
             "bpl-xref: enum: {} structures have no recoverable names or base type",
             report.unrecovered
+        ))?;
+    }
+    if report.unread > 0 {
+        answer.missing(format_args!(
+            "bpl-xref: enum: {} structures have names outside ASCII and were skipped",
+            report.unread
         ))?;
     }
     Ok(())

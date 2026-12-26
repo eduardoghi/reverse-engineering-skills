@@ -689,11 +689,11 @@ fn enumerations_and_class_qualified_names() {
     let (view, mut budget) = parse(&data);
     let imports = ImportTable::parse(&view, &mut budget).unwrap();
     let queries = [
-        Some(b"tcolorish".to_vec()),
-        Some(b"TWarm".to_vec()),
-        Some(b"towner.tkind".to_vec()),
-        Some(b"TKind".to_vec()),
-        Some(b"Missing".to_vec()),
+        b"tcolorish".to_vec(),
+        b"TWarm".to_vec(),
+        b"towner.tkind".to_vec(),
+        b"TKind".to_vec(),
+        b"Missing".to_vec(),
     ];
     let scan = bpl_xref::enumerated_types(&view, &imports, &queries, &mut budget).unwrap();
     let found = &scan.types;
@@ -723,8 +723,8 @@ fn enum_scan_charges_the_file_and_fails_under_a_tight_budget() {
         ..Limits::default()
     });
     let imports = ImportTable::parse(&view, &mut budget).unwrap();
-    let error = bpl_xref::enumerated_types(&view, &imports, &[Some(b"T".to_vec())], &mut budget)
-        .unwrap_err();
+    let error =
+        bpl_xref::enumerated_types(&view, &imports, &[b"T".to_vec()], &mut budget).unwrap_err();
     assert!(matches!(error, bpl_xref::Error::Limit("work")));
 }
 
@@ -901,8 +901,7 @@ fn an_offset_with_two_rvas_is_reported_as_ambiguous() {
     let (view, mut budget) = parse(&data);
     let imports = ImportTable::parse(&view, &mut budget).unwrap();
     let scan =
-        bpl_xref::enumerated_types(&view, &imports, &[Some(b"TAmbig".to_vec())], &mut budget)
-            .unwrap();
+        bpl_xref::enumerated_types(&view, &imports, &[b"TAmbig".to_vec()], &mut budget).unwrap();
     assert_eq!(scan.ambiguous, 1);
     assert!(scan.types[0].is_empty());
 }
@@ -999,8 +998,7 @@ fn an_enum_without_names_or_a_valid_base_is_unrecovered() {
     let (view, mut budget) = parse(&data);
     let imports = ImportTable::parse(&view, &mut budget).unwrap();
     let scan =
-        bpl_xref::enumerated_types(&view, &imports, &[Some(b"TBroken".to_vec())], &mut budget)
-            .unwrap();
+        bpl_xref::enumerated_types(&view, &imports, &[b"TBroken".to_vec()], &mut budget).unwrap();
     assert_eq!(scan.unrecovered, 1);
     assert!(matches!(
         scan.types[0][0].values,
@@ -1162,8 +1160,7 @@ fn a_subrange_outside_its_base_is_not_confirmed() {
     let (view, mut budget) = parse(&data);
     let imports = ImportTable::parse(&view, &mut budget).unwrap();
     let scan =
-        bpl_xref::enumerated_types(&view, &imports, &[Some(b"TBadRange".to_vec())], &mut budget)
-            .unwrap();
+        bpl_xref::enumerated_types(&view, &imports, &[b"TBadRange".to_vec()], &mut budget).unwrap();
     assert_eq!(scan.unrecovered, 1);
     assert!(matches!(
         scan.types[0][0].values,
@@ -1189,7 +1186,7 @@ fn an_imported_enum_base_is_external_and_not_validated() {
     let scan = bpl_xref::enumerated_types(
         &view,
         &imports,
-        &[Some(b"TExternalSubrange".to_vec())],
+        &[b"TExternalSubrange".to_vec()],
         &mut budget,
     )
     .unwrap();
@@ -1254,7 +1251,7 @@ fn a_local_base_needs_valid_value_names() {
     let scan = bpl_xref::enumerated_types(
         &view,
         &imports,
-        &[Some(b"TChildOfBadNames".to_vec())],
+        &[b"TChildOfBadNames".to_vec()],
         &mut budget,
     )
     .unwrap();

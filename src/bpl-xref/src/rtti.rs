@@ -185,6 +185,9 @@ pub struct ClassIndex {
     /// Whether as many classes fit one layout as the other.
     tied: bool,
     classes: Vec<ClassEntry>,
+    /// The names of the classes that are not in `classes`, as they have
+    /// letters outside ASCII.
+    unread: Vec<Vec<u8>>,
     by_name: Vec<(Vec<u8>, u32)>,
     marks: Vec<u64>,
     source: CandidateSource,
@@ -269,8 +272,13 @@ impl ClassIndex {
         };
         let offsets = layout.offsets();
         let mut classes = Vec::new();
+        let mut unread = Vec::new();
         budget.allocate(&mut classes, candidates.len())?;
         for (vmt, name) in candidates {
+            if !name.is_ascii() {
+                budget.push(&mut unread, name)?;
+                continue;
+            }
             // The three reads of its interfaces and the eight fields of its
             // structure that `build_marks` reads.
             budget.work(11 * section_work)?;
@@ -309,12 +317,29 @@ impl ClassIndex {
             layout,
             tied,
             classes,
+            unread,
             by_name,
             marks,
             source,
             relocation_state,
             relocation_issues,
         })
+    }
+
+    /// How many classes the index leaves out for the letters outside ASCII of
+    /// their names. With `wanted`, only those with one of these names, whose
+    /// ASCII letters match in any case.
+    pub fn unread(&self, wanted: &[String], budget: &mut Budget) -> Result<u64> {
+        let mut count = 0;
+        for name in &self.unread {
+            let mut counts = wanted.is_empty();
+            for wanted in wanted {
+                budget.work((name.len().min(wanted.len()) + 1) as u64)?;
+                counts |= name.eq_ignore_ascii_case(wanted.as_bytes());
+            }
+            count += u64::from(counts);
+        }
+        Ok(count)
     }
 
     pub(crate) fn image_id(&self) -> ImageId {
@@ -930,12 +955,16 @@ pub struct EnumScan {
     pub ambiguous: u64,
     pub unmapped: u64,
     pub unrecovered: u64,
+    /// Types that a query names and that have letters outside ASCII.
+    pub unread: u64,
 }
 
+/// Finds the enumerated types that `queries` name in UTF-8. Only a type whose
+/// name is ASCII is read, and the others are counted.
 pub fn enumerated_types(
     image: &PeView<'_>,
     imports: &ImportTable<'_>,
-    queries: &[Option<Vec<u8>>],
+    queries: &[Vec<u8>],
     budget: &mut Budget,
 ) -> Result<EnumScan> {
     let mut scan = EnumScan::default();
@@ -960,7 +989,8 @@ pub fn enumerated_types(
             continue;
         };
         budget.work(name.len() as u64)?;
-        if !qualified(name) {
+        let read = qualified(name);
+        if !read && !foreign(name, budget)? {
             continue;
         }
         let Some(after) = end.checked_add(13) else {
@@ -982,15 +1012,16 @@ pub fn enumerated_types(
         }
         let mut matches = Vec::new();
         for (index, query) in queries.iter().enumerate() {
-            let Some(query) = query.as_deref() else {
-                continue;
-            };
             budget.work((name.len().min(query.len()) + 1) as u64)?;
             if suffix_matches(name, query) {
                 budget.push(&mut matches, index)?;
             }
         }
         if matches.is_empty() {
+            continue;
+        }
+        if !read {
+            scan.unread = scan.unread.saturating_add(1);
             continue;
         }
         let count = difference as usize + 1;
@@ -1382,7 +1413,11 @@ fn ident_at(image: &PeView<'_>, va: Va, budget: &mut Budget) -> Result<Option<Ve
         return Ok(None);
     };
     let name = &raw[1..];
-    if name.len() != length || !name.iter().all(|&byte| (0x21..=0x7E).contains(&byte)) {
+    if name.is_ascii() {
+        if !name.iter().all(|&byte| (0x21..=0x7E).contains(&byte)) {
+            return Ok(None);
+        }
+    } else if !foreign(name, budget)? {
         return Ok(None);
     }
     budget.work(name.len() as u64)?;
@@ -1833,6 +1868,24 @@ fn qualified(name: &[u8]) -> bool {
     !name.is_empty() && name.split(|&byte| byte == b'.').all(identifier)
 }
 
+/// Whether `name` is a name of the language with letters outside ASCII, which
+/// the files have in UTF-8.
+fn foreign(name: &[u8], budget: &mut Budget) -> Result<bool> {
+    if name.is_ascii() {
+        return Ok(false);
+    }
+    budget.work(name.len() as u64)?;
+    let Ok(text) = str::from_utf8(name) else {
+        return Ok(false);
+    };
+    // The marks are those of a nested and of a generic type.
+    let mut letters = text.chars();
+    Ok(letters
+        .next()
+        .is_some_and(|c| c.is_alphabetic() || c == '_')
+        && letters.all(|c| c.is_alphanumeric() || "_.<>,{}`$[]".contains(c)))
+}
+
 fn suffix_matches(name: &[u8], query: &[u8]) -> bool {
     if query.is_empty() || query.len() > name.len() {
         return false;
@@ -1841,7 +1894,7 @@ fn suffix_matches(name: &[u8], query: &[u8]) -> bool {
     if !name[split..].eq_ignore_ascii_case(query) {
         return false;
     }
-    split == 0 || (name[split - 1] == b'.' && qualified(&name[..split - 1]))
+    split == 0 || name[split - 1] == b'.'
 }
 
 #[cfg(test)]
