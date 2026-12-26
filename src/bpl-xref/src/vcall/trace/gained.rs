@@ -33,6 +33,7 @@ enum Waiting {
 /// What the first examination says of all of them.
 const NO_OWNER: OwnerClaim = OwnerClaim::NotRecovered {
     nearest: None,
+    limit: None,
     examined: 0,
     stop: Stop::Span,
 };
@@ -121,7 +122,7 @@ pub(in crate::vcall) fn ask<'t, 'w: 't, 's, 'a>(
     room(analysis, &mut own, &mut trace.sites, count, &mut stop)?;
     let unanswered = Traced {
         text: (0, 0),
-        facts: None,
+        facts: Err(None),
     };
     for ((at, &site), claim) in unowned().zip(&keys).zip(&claims.claims) {
         let owner = match *claim {

@@ -372,7 +372,7 @@ fn text<W: Write>(out: &mut W, place: &Place<'_, '_, '_>) -> io::Result<bool> {
         unread,
     } = place;
     let (site, one) = &traced.sites[at];
-    let Some(facts) = &one.facts else {
+    let Ok(facts) = &one.facts else {
         writeln!(out, "0x{:08x}: {}", site.0, traced.text(one.text))?;
         return Ok(false);
     };
@@ -814,7 +814,7 @@ fn object<W: Write>(out: &mut W, place: &Place<'_, '_, '_>) -> io::Result<()> {
     let (site, one) = &traced.sites[at];
     let text = traced.text(one.text);
     write!(out, " {{\n  \"site\": \"0x{:08x}\"", site.0)?;
-    let Some(facts) = &one.facts else {
+    let Ok(facts) = &one.facts else {
         key(out, "error")?;
         quoted(out, text)?;
         return write!(out, "\n }}");
@@ -897,7 +897,7 @@ fn object<W: Write>(out: &mut W, place: &Place<'_, '_, '_>) -> io::Result<()> {
     key(out, "without_slot")?;
     write!(out, "{}", answer.lacking())?;
     key(out, "quota")?;
-    match answer.stopped.or(unread) {
+    match answer.stopped.or(unread).or(facts.limit) {
         None => write!(out, "null")?,
         Some(cause) => quoted(out, &exhaustion_text(cause))?,
     }

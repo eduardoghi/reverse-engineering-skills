@@ -44,7 +44,10 @@ letters outside ASCII and counted. What the command found is written before,
 and a line on standard error always says what is missing. A search that found nothing also
 ends with 2 when a part of it is missing, since the absence is not proven. A doubt that the
 answer itself describes, such as `ref?`, `probably`, `reached from`, `owners disagree`, a line
-of `evidence:` or `partial: open path`, is not a missing part.
+of `evidence:` or `partial: open path`, is not a missing part. Neither is `nearest prologue` nor
+`no owner was found` in `calls`, `str` and `case`, though a limit of a single flow, such as the
+one of its edges, may have emptied the flow that held the address. Only `vcall` and `fingerprint`
+tell that limit.
 
 A quota or a limit that stops a command before its end, as `FILE: memory limit exceeded` or
 `FILE: file size limit exceeded` says on standard error, also ends it with 2, in every command
@@ -2829,7 +2832,13 @@ interface of the files, so such a call has candidates and no target.
   `missing` says that the type of the object is not known.
 - `quota` in the JSON names the quota that stopped part of the work of an answer. With the level
   `incomplete` there is no list. With any other, the answer holds as it is, and more work could
-  only narrow it.
+  only narrow it. It also names the limit of a single flow (blocks, edges, span, recovery rounds,
+  exception depth) that cut the flow of the function of a call, whose level is `unknown`.
+- A call that such a limit leaves `unknown`, or without a function when the cut flow could hold it,
+  is counted on standard error with the limit, and the exit status is 2. Fewer sites in a run do not
+  change that. A caller whose flow a limit cut is not counted, since the answer says that it lacks
+  a caller or the type. A routine called whose flow a limit cut leaves the answer `incomplete`
+  ([Local dataflow](#local-dataflow)).
 - After all of that, the second examination ([Location queries](#location-queries)) looks for the
   function of each
   site that has none, and what it finds goes through all of the above. It supposes `called-start`,

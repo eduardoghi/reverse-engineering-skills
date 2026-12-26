@@ -140,16 +140,19 @@ pub(super) struct Facts {
     pub steps: (u32, u32),
     /// The quota that ended the work for the call.
     pub stopped: Option<Exhaustion>,
+    /// The limit that cut the flow that holds the call.
+    pub limit: Option<Exhaustion>,
     /// What may still say the class of the object, when the options let it.
     pub open: Option<Open>,
 }
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Traced {
-    /// The instruction, or why there is no answer when `facts` is `None`, in
+    /// The instruction, or why there is no answer when `facts` is an error, in
     /// [`Trace::text`].
     pub text: (u32, u32),
-    pub facts: Option<Facts>,
+    /// The error is the limit that cut a flow that could hold the call.
+    pub facts: Result<Facts, Option<Exhaustion>>,
 }
 
 /// The answers for the distinct sites, in ascending order.
@@ -178,7 +181,7 @@ pub(super) fn span(range: (u32, u32)) -> Range<usize> {
 impl Trace {
     /// Gives the site at `at` its answer, the only one that it gets.
     fn put(&mut self, at: usize, answer: Traced) {
-        if let Some(open) = answer.facts.as_ref().and_then(|facts| facts.open) {
+        if let Some(open) = answer.facts.as_ref().ok().and_then(|facts| facts.open) {
             self.open[open as usize] = Some(open);
         }
         self.sites[at].1 = answer;
@@ -195,7 +198,7 @@ impl Trace {
     /// Whether no code of the first examination covers the site at `at`.
     pub fn is_unowned(&self, at: usize) -> bool {
         let traced = &self.sites[at].1;
-        traced.facts.is_none() && self.text(traced.text).starts_with(UNOWNED)
+        traced.facts.is_err() && self.text(traced.text).starts_with(UNOWNED)
     }
 
     pub fn text(&self, piece: (u32, u32)) -> &str {
@@ -356,7 +359,7 @@ pub(super) fn trace<'w, 's, 'a>(
     }
     let unanswered = Traced {
         text: (0, 0),
-        facts: None,
+        facts: Err(None),
     };
     answers.extend(sites.iter().map(|&site| (site, unanswered)));
     if stop.is_none() {
@@ -531,9 +534,9 @@ impl<'t, 'w, 's, 'a> Tracer<'t, 'w, 's, 'a> {
         };
         // A refusal of the work above cannot be, and says nothing of the site.
         let (text, facts) = match read {
-            Ok(Ok((text, call))) => (text, Some(Facts::stopped(call.offset, cause))),
-            Ok(Err(text)) => (text, None),
-            Err(_) => ("not analyzed".to_owned(), Some(Facts::stopped(0, cause))),
+            Ok(Ok((text, call))) => (text, Ok(Facts::stopped(call.offset, cause))),
+            Ok(Err(text)) => (text, Err(None)),
+            Err(_) => ("not analyzed".to_owned(), Ok(Facts::stopped(0, cause))),
         };
         let text = self.trace.push_text(&text, &mut own).unwrap_or((0, 0));
         Traced { text, facts }
@@ -558,7 +561,8 @@ impl<'t, 'w, 's, 'a> Tracer<'t, 'w, 's, 'a> {
 
     fn error(&mut self, at: usize, text: &str, budget: &mut Budget) -> Result<(), AnalysisError> {
         let text = self.trace.push_text(text, budget)?;
-        self.trace.put(at, Traced { text, facts: None });
+        let facts = Err(None);
+        self.trace.put(at, Traced { text, facts });
         Ok(())
     }
 
@@ -652,7 +656,7 @@ impl<'t, 'w, 's, 'a> Tracer<'t, 'w, 's, 'a> {
             if let Some(cause) = facts.stopped.filter(|cause| cause.spent()) {
                 stop.get_or_insert(cause);
             }
-            let (text, facts) = (one.text, Some(facts));
+            let (text, facts) = (one.text, Ok(facts));
             self.trace.put(one.at, Traced { text, facts });
         }
         Ok(stop)
@@ -734,13 +738,14 @@ impl<'t, 'w, 's, 'a> Tracer<'t, 'w, 's, 'a> {
                 start, weakness, ..
             } => {
                 facts.lacks = facts.lacks.with(Missing::ExactFlow);
+                facts.limit = weakness.limit();
                 Some(format!(
                     "the flow of 0x{:08x} is partial ({})",
                     start.0,
                     weakness_text(weakness)
                 ))
             }
-            OwnerClaim::NotRecovered { nearest, .. } => {
+            OwnerClaim::NotRecovered { nearest, limit, .. } => {
                 let mut text = UNOWNED.to_owned();
                 if let Some(nearest) = nearest {
                     text.push_str(&format!(" (nearest start 0x{:08x})", nearest.0));
@@ -752,6 +757,7 @@ impl<'t, 'w, 's, 'a> Tracer<'t, 'w, 's, 'a> {
                     text.push_str(LEFT_OUT);
                 }
                 self.error(at, &text, analysis.budget())?;
+                self.trace.sites[at].1.facts = Err(limit);
                 return Ok(None);
             }
             OwnerClaim::NotCode(_) | OwnerClaim::NotAnalyzed { .. } => None,
@@ -771,7 +777,7 @@ impl<'t, 'w, 's, 'a> Tracer<'t, 'w, 's, 'a> {
             self.trace.push_step(&step, budget)?;
             facts.steps.1 = position(self.trace.steps.len())?;
         }
-        let facts = Some(facts);
+        let facts = Ok(facts);
         self.trace.put(at, Traced { text, facts });
         Ok(None)
     }
@@ -1678,6 +1684,7 @@ impl Facts {
             lacks: Lacks::default(),
             steps: (0, 0),
             stopped: None,
+            limit: None,
             open: None,
         }
     }

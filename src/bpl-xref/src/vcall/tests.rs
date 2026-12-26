@@ -60,7 +60,7 @@ fn ask_within(files: &[&[u8]], sites: &[u32], options: &VcallOptions, budget: &m
                 traced, lists, at, ..
             } = place;
             let one = &traced.sites[at].1;
-            let Some(facts) = &one.facts else {
+            let Ok(facts) = &one.facts else {
                 return Err(traced.text(one.text).to_owned());
             };
             let answer = Answer::of(traced, lists, at, facts);
@@ -91,7 +91,7 @@ fn ask_within(files: &[&[u8]], sites: &[u32], options: &VcallOptions, budget: &m
 fn assert_noted(solved: &Solved<'_, '_>) {
     let gained = solved.gained.iter().map(|gained| &gained.solved.traced);
     for traced in std::iter::once(&solved.traced).chain(gained) {
-        let facts = traced.sites.iter().filter_map(|(_, one)| one.facts);
+        let facts = traced.sites.iter().filter_map(|(_, one)| one.facts.ok());
         let open: Vec<_> = facts.filter_map(|facts| facts.open).collect();
         for last in LAST {
             let wanted = Pass::Last(last, None).is_wanted(traced);

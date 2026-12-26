@@ -611,6 +611,7 @@ fn quotas_and_places_keep_their_own_states() {
         claim.owner,
         OwnerClaim::NotRecovered {
             nearest: Some(va(START)),
+            limit: Some(Exhaustion::Cfg(CfgResource::FlowWork)),
             examined: 1,
             stop: Stop::Span,
         }

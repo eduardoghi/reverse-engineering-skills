@@ -308,6 +308,9 @@ pub struct VcallReport {
     pub incomplete: Cut,
     /// Those with one that what was left unread could have narrowed.
     pub unread: Cut,
+    /// Those that the flow that a limit of its own cut does not settle. Fewer
+    /// sites would not give them more.
+    pub limited: Cut,
     /// The tables of every image, or none when a quota ended before them.
     pub tables: FileTables,
 }
@@ -578,7 +581,12 @@ impl<'s, 'a> Solved<'s, 'a> {
             told: None,
             unread: None,
         };
-        let Some(open) = self.traced.sites[at].1.facts.and_then(|facts| facts.open) else {
+        let Some(open) = self.traced.sites[at]
+            .1
+            .facts
+            .ok()
+            .and_then(|facts| facts.open)
+        else {
             return first;
         };
         if first.stopped().is_some() {
@@ -643,8 +651,16 @@ impl<'s, 'a> Solved<'s, 'a> {
 impl Place<'_, '_, '_> {
     /// The quota that left it without an answer.
     fn stopped(&self) -> Option<Exhaustion> {
-        let facts = self.traced.sites[self.at].1.facts.as_ref()?;
+        let facts = self.traced.sites[self.at].1.facts.as_ref().ok()?;
         self.lists.of(self.traced, self.at, facts).err()
+    }
+
+    /// The limit that cut the flow that could say more of it.
+    fn limit(&self) -> Option<Exhaustion> {
+        match &self.traced.sites[self.at].1.facts {
+            Ok(facts) => facts.limit,
+            Err(limit) => *limit,
+        }
     }
 }
 
@@ -949,6 +965,9 @@ fn solve<T>(
         }
         if let Some(cause) = place.unread {
             report.unread.add(site, cause);
+        }
+        if let Some(cause) = place.limit() {
+            report.limited.add(site, cause);
         }
     }
     for image in set.iter().flat_map(ImageSet::images) {

@@ -382,9 +382,11 @@ pub enum OwnerClaim {
         stop: Stop,
     },
     /// No examined candidate holds the address. `nearest` is the nearest
-    /// candidate start, not checked to reach it.
+    /// candidate start, not checked to reach it, and `limit` the first limit
+    /// that cut the flow of a candidate, which could hold it past the cut.
     NotRecovered {
         nearest: Option<Va>,
+        limit: Option<Exhaustion>,
         examined: u8,
         stop: Stop,
     },
@@ -1413,6 +1415,7 @@ impl Evidence<'_> {
         }
         OwnerClaim::NotRecovered {
             nearest: self.candidates.first().map(|candidate| candidate.start.va),
+            limit: (self.candidates.iter()).find_map(|candidate| weakness(candidate)?.limit()),
             examined: self.examined(),
             stop: self.stop(),
         }

@@ -114,6 +114,75 @@ fn pass(package: &mut Package, finally: u32, by: CfgResource) {
     }
 }
 
+/// An exported function with a call through the VMT of a leaf before and after the code of
+/// [`pass`], and both sites.
+fn passing(app: &mut App, finally: u32, by: Option<CfgResource>) -> [u32; 2] {
+    let call = [Address(0xba, app.leaf.vmt), BY_EDX];
+    let (_, before) = app.function(&call);
+    if let Some(by) = by {
+        pass(&mut app.package, finally, by);
+    }
+    app.package.put(&[0xba]);
+    app.package.pointer(app.leaf.vmt);
+    let after = app.package.put(&[0xff, 0x52, 4, 0xc3]);
+    [before, after]
+}
+
+/// A limit of the flow leaves the calls of its function without a class, or without the function,
+/// and the report names it. The other functions keep their answers.
+#[test]
+fn a_limit_that_cuts_the_flow_is_told() {
+    // Whether each of the two calls still has the function, and how many are told. The start is no
+    // candidate for a call past the span.
+    let cases = [
+        (CfgResource::Blocks, [true, false], 2),
+        (CfgResource::Span, [true, false], 1),
+        (CfgResource::Edges, [false, false], 1),
+        (CfgResource::RecoveryRounds, [true, true], 2),
+        (CfgResource::ExceptionDepth, [true, false], 2),
+    ];
+    for (by, held, count) in cases {
+        let mut app = App::new();
+        let finally = app.package.method();
+        app.package.export("@System@@HandleFinally$qqrv", finally);
+        let whole = passing(&mut app, finally, None);
+        let cut = passing(&mut app, finally, Some(by));
+        let file = built(app);
+        let sites = [whole, cut].concat();
+        let run = ask_within(&[&file], &sites, &VcallOptions::default(), &mut enough());
+        for answer in &run.answers[..2] {
+            let seen = answer.as_ref().unwrap();
+            assert_eq!((seen.level, seen.form), ("proven", "class-table"), "{by:?}");
+        }
+        let limit = Exhaustion::Cfg(by);
+        for (answer, held) in run.answers[2..].iter().zip(held) {
+            match answer {
+                Ok(seen) => {
+                    assert!(held, "{by:?} {seen:?}");
+                    assert_eq!((seen.level, seen.form), ("unknown", "unknown"));
+                    assert_eq!(seen.missing, ["exact-flow"]);
+                }
+                Err(text) => assert!(!held && text.contains("no owner"), "{by:?} {text}"),
+            }
+        }
+        let limited = |sites, lowest: u32| Cut {
+            sites,
+            lowest: Some((Va(lowest.into()), limit)),
+            quotas: vec![(limit, sites)],
+        };
+        assert_eq!(run.report.limited, limited(count, cut[0]), "{by:?}");
+        assert_eq!(run.report.incomplete, Cut::default());
+        assert_eq!(run.report.unread, Cut::default());
+        let json = written_within(&file, &sites, true, &mut enough());
+        let named = format!("\"quota\": \"{by:?}\"");
+        let named_in = held.iter().filter(|&&held| held).count();
+        assert_eq!(json.matches(&named).count(), named_in, "{json}");
+        assert_eq!(json.matches("\"quota\": null").count(), 2, "{json}");
+        let run = ask(&[&file], &whole, &VcallOptions::default());
+        assert_eq!(run.report.limited, Cut::default());
+    }
+}
+
 /// A routine that a limit cut before it links a frame does not show that it returns without one,
 /// and the handler of that frame may come back into who calls it with another table. The function
 /// has no answer then, called directly or by another routine, as it has none when the link is seen.
