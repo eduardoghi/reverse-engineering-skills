@@ -116,6 +116,7 @@ impl<'a> EventResolver<'a> {
             let unit = latin1_lower(unit, budget)?;
             let class = latin1_lower(class, budget)?;
             let method = latin1_lower(method, budget)?;
+            budget.work(exports.ordinal_work())?;
             let (valid, va, label) = match exports.by_ordinal(name.ordinal) {
                 Some(ExportTarget::Address(rva)) => match image.rva_to_va(rva) {
                     Some(va) => match method_target(image, imports, va, budget)? {
@@ -214,7 +215,9 @@ impl<'a> EventResolver<'a> {
     ) -> Result<Vec<String>> {
         let owner_lower = lower_text(owner, budget)?;
         let handler_lower = lower_text(handler, budget)?;
-        budget.work((owner_lower.len() + handler_lower.len() + 2) as u64)?;
+        // The copy of the key, and its search in each of the two maps.
+        let key_work = (owner_lower.len() + handler_lower.len() + 2) as u64;
+        budget.work(3 * key_work)?;
         budget.reserve((owner_lower.len() + handler_lower.len() + 64) as u64)?;
         let key = (owner_lower.clone(), handler_lower.clone());
         let exact = match self.by_class.get(&key) {
@@ -849,6 +852,7 @@ impl<'a> EventResolver<'a> {
             return Ok(true);
         }
         let lower = lower_text(value, budget)?;
+        budget.work((lower.len() + 1) as u64)?;
         Ok(methods.contains(&lower))
     }
 }
@@ -1258,6 +1262,46 @@ mod tests {
             let report = test_alloc::stop();
             assert!(methods.is_empty());
             assert!(report.worst_excess <= 0, "{owner} {report:?}");
+        }
+    }
+
+    /// The two maps that a handler is searched in, and the set of the methods
+    /// that a property is, each take the text of the key.
+    #[test]
+    fn each_search_of_a_handler_is_paid_before_it_runs() {
+        let mut text = tab::Text::new();
+        text.at(0x1000, &[0xc3]);
+        let data = tab::image(&text, None);
+        let mut budget = unbounded();
+        let view = PeView::parse(&data, &mut budget).unwrap();
+        let exports = ExportTable::parse(&view, &mut budget).unwrap();
+        let imports = ImportTable::parse(&view, &mut budget).unwrap();
+        let index = ClassIndex::discover(&view, &mut budget).unwrap();
+        let mut resolver =
+            EventResolver::new(&view, &imports, &index, &exports, &mut budget).unwrap();
+        for size in [1usize, 40, 1_000] {
+            let (owner, handler) = ("T".repeat(size), "r".repeat(size));
+            // the names in lower case, the key and its search in two maps
+            let work = 2 * size as u64 + 3 * (2 * size as u64 + 2);
+            let mut short = with_work(work - 1);
+            assert!(resolver.resolve(&owner, &handler, &mut short).is_err());
+            assert!(short.used().work <= 2 * size as u64);
+
+            let methods = HashSet::from([handler.clone()]);
+            let work = 2 * size as u64 + 1;
+            let mut exact = with_work(work);
+            assert!(
+                resolver
+                    .is_event("Name", &handler, &methods, &mut exact)
+                    .unwrap()
+            );
+            assert_eq!(exact.used().work, work);
+            let mut short = with_work(work - 1);
+            assert!(
+                resolver
+                    .is_event("Name", &handler, &methods, &mut short)
+                    .is_err()
+            );
         }
     }
 

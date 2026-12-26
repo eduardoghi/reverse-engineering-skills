@@ -474,6 +474,65 @@ mod tests {
         }
     }
 
+    /// The index of relocations in any order pays for each comparison, and one
+    /// of relocations in order costs no more than their scan.
+    #[test]
+    fn the_index_of_the_relocations_pays_for_its_sort() {
+        for count in [40u32, 200] {
+            let part = count / 4;
+            let orders: [Vec<u32>; 5] = [
+                (0..count).collect(),
+                (0..count).rev().collect(),
+                (0..count).map(|at| at * 7 % count).collect(),
+                // The last quarter before the second one, and two runs of
+                // which each one has every other place.
+                (0..part)
+                    .chain(3 * part..count)
+                    .chain(part..3 * part)
+                    .collect(),
+                (0..count).step_by(2).chain((1..count).step_by(2)).collect(),
+            ];
+            for (at, order) in orders.iter().enumerate() {
+                let words = order.iter().map(|at| highlow(4 * *at as u16)).collect();
+                let data = image(3, &[(page(1), words)]);
+                let view = view(&data);
+                let mut scanning = Budget::default();
+                Relocations::scan(&view, &mut scanning, |_, _| Ok(())).unwrap();
+                let mut budget = Budget::default();
+                crate::LOOKED.set(0);
+                let index = crate::cfg::RelocationIndex::build(&view, &mut budget).unwrap();
+                assert!(crate::LOOKED.get() <= budget.used().work);
+                assert!((0..count).all(|at| index.relocated(page(1) + 4 * at)));
+                let sorted = budget.used().work - scanning.used().work;
+                match at {
+                    0 => assert_eq!(sorted, 0),
+                    // the search of the place of a run and of its end, three
+                    // quarters moved and the look for repeated entries
+                    3 => {
+                        let searches = 2 * search_work(2 * part as usize);
+                        assert_eq!(sorted, searches + u64::from(3 * part + count));
+                    }
+                    _ => assert!(sorted >= 2 * u64::from(count) - 1, "{sorted}"),
+                }
+                let mut short = Budget::new(Limits {
+                    work: budget.used().work - 1,
+                    ..Limits::default()
+                });
+                assert!(crate::cfg::RelocationIndex::build(&view, &mut short).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn a_repeated_relocation_is_once_in_the_index() {
+        for order in [[0, 0, 4, 8], [0, 4, 8, 4], [8, 0, 8, 4]] {
+            let data = image(3, &[(page(1), order.map(highlow).to_vec())]);
+            let index = crate::cfg::RelocationIndex::build(&view(&data), &mut Budget::default());
+            let index = index.unwrap();
+            assert_eq!((index.len(), index.is_exact()), (3, false), "{order:?}");
+        }
+    }
+
     /// A target without a section, or one that ends past its section, is
     /// damage, after a target of the same region too.
     #[test]

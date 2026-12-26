@@ -1168,7 +1168,7 @@ mod tests {
                 continue;
             }
             // one unit short of what comes before the first search, none runs
-            let first = exports.names()[0].name.len() as u64 + 1;
+            let first = classify_work(exports.names()[0].name);
             let mut short = Budget::new(Limits {
                 work: first + search - 1,
                 ..Limits::default()

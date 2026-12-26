@@ -1547,8 +1547,11 @@ fn export_address(analysis: &mut Analysis<'_, '_>, name: &str) -> Result<Option<
     };
     let image = analysis.image();
     let target = analysis.with_tables(|tables, budget| {
-        let found = tables.exports.by_name(&bytes, budget)?;
-        Ok::<_, Error>(found.and_then(|export| tables.exports.by_ordinal(export.ordinal)))
+        let Some(found) = tables.exports.by_name(&bytes, budget)? else {
+            return Ok(None);
+        };
+        budget.work(tables.exports.ordinal_work())?;
+        Ok::<_, Error>(tables.exports.by_ordinal(found.ordinal))
     })??;
     Ok(match target {
         Some(crate::ExportTarget::Address(rva)) => image.rva_to_va(rva),

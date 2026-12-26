@@ -16,7 +16,7 @@ use super::rounds::{KeptAt, KeptScan, MAX_INSTRUCTION_BYTES, Resolution};
 use super::*;
 use crate::code_index::sort_bound;
 use crate::semantics::ops::{Gpr, gpr};
-use crate::strings::{budgeted_sort, counted_sort, counted_sort_bound};
+use crate::strings::{budgeted_sort, counted_sort, counted_sort_bound, sort_counted};
 use crate::symbols::{Relocations, TableState as RelocationState};
 use crate::x86::{CodeSize, Instruction, OperandKind, Register};
 use crate::{AddressRegion, Budget, ImageId, PeView, Rva};
@@ -64,6 +64,66 @@ pub(crate) fn table_form(instruction: &Instruction) -> Option<TableForm> {
     })
 }
 
+/// The places of a list where an ascending run ends and another starts.
+#[derive(Default)]
+struct Breaks {
+    places: [usize; Breaks::MOST],
+    count: usize,
+}
+
+impl Breaks {
+    /// The most runs that are moved to their places. With more, a sort is
+    /// cheaper.
+    const MOST: usize = 16;
+
+    fn add(&mut self, place: usize) {
+        if let Some(free) = self.places.get_mut(self.count) {
+            *free = place;
+        }
+        self.count += 1;
+    }
+
+    /// Moves the runs of `list` to their places, and pays for the searches of
+    /// the places and for the items moved. Gives `false`, with every item
+    /// still there, when it takes more moves than [`Self::MOST`].
+    fn join(&self, list: &mut [u32], budget: &mut Budget) -> crate::Result<bool> {
+        let Some(places) = self.places.get(..self.count) else {
+            return Ok(false);
+        };
+        let ends = places.iter().skip(1).copied().chain([list.len()]);
+        let mut moves = 0;
+        for (&start, end) in places.iter().zip(ends) {
+            // Those before `at` are in order, and so are those from it on.
+            let mut at = start;
+            while at < end {
+                budget.work(search_work(at))?;
+                let next = list[at];
+                let place = list[..at].partition_point(|&item| {
+                    crate::look();
+                    item <= next
+                });
+                if place == at {
+                    break;
+                }
+                if moves == Self::MOST {
+                    return Ok(false);
+                }
+                moves += 1;
+                budget.work(search_work(end - at))?;
+                let above = list[place];
+                let taken = list[at..end].partition_point(|&item| {
+                    crate::look();
+                    item < above
+                });
+                budget.work((at + taken - place) as u64)?;
+                list[place..at + taken].rotate_right(taken);
+                at += taken;
+            }
+        }
+        Ok(true)
+    }
+}
+
 /// HIGHLOW relocations of one image, sorted. Built once per session and image.
 pub(crate) struct RelocationIndex {
     image_id: ImageId,
@@ -96,21 +156,35 @@ impl RelocationIndex {
         // Exact capacity, so the index never grows past its reservation.
         let mut targets = Vec::with_capacity(bound as usize);
         let mut exact = true;
+        // Where a dword does not start past the one before it, which almost no
+        // image has. The unit of work that the scan charged for the entry pays
+        // for this comparison too.
+        let mut breaks = Breaks::default();
         let status = Relocations::scan(image, budget, |_, entry| {
             if !entry.is_highlow() {
                 exact = false;
             } else if (targets.len() as u64) < bound {
-                targets.push(entry.rva.0);
+                let rva = entry.rva.0;
+                if targets.last().is_some_and(|&last| {
+                    crate::look();
+                    rva.checked_sub(last).is_none_or(|gap| gap < 4)
+                }) {
+                    breaks.add(targets.len());
+                }
+                targets.push(rva);
             }
             Ok(())
         })?;
-        targets.sort_unstable();
-        // The unit of work that the scan charged for each entry pays for this
-        // comparison too.
-        targets.dedup_by(|next, last| {
-            exact &= *next - *last >= 4;
-            next == last
-        });
+        if breaks.count > 0 {
+            if !breaks.join(&mut targets, budget)? {
+                sort_counted(&mut targets, budget)?;
+            }
+            budget.work(targets.len() as u64)?;
+            targets.dedup_by(|next, last| {
+                exact &= *next - *last >= 4;
+                next == last
+            });
+        }
         // The capacity stays at the reserved bound. Shrinking would copy the
         // index while both buffers are live.
         Ok(Self {
@@ -1295,4 +1369,49 @@ pub(crate) fn run_table(
         index_rva: index_range.map_or(0, |(start, _)| start),
         entries,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The runs that `starts` end and begin, joined, with the work paid.
+    fn join(list: &mut [u32], starts: &[usize]) -> (bool, u64) {
+        let mut breaks = Breaks::default();
+        starts.iter().for_each(|&start| breaks.add(start));
+        let mut budget = Budget::default();
+        crate::LOOKED.set(0);
+        let joined = breaks.join(list, &mut budget).unwrap();
+        assert!(crate::LOOKED.get() <= budget.used().work);
+        (joined, budget.used().work)
+    }
+
+    #[test]
+    fn a_run_pays_for_its_searches_and_for_what_it_moves() {
+        let mut list: Vec<u32> = (10..17).chain(0..7).collect();
+        assert_eq!(join(&mut list, &[7]), (true, 2 * search_work(7) + 14));
+        assert!(list.is_sorted());
+        // One that starts with the last value is already in its place.
+        let mut list = vec![1, 5, 5, 9];
+        assert_eq!(join(&mut list, &[2]), (true, search_work(2)));
+        // What is not below the item above stays, and is searched for again.
+        let mut list = vec![1, 5, 2, 5];
+        let paid = 2 * search_work(2) + 2 + search_work(3);
+        assert_eq!(join(&mut list, &[2]), (true, paid));
+        assert_eq!(list, [1, 2, 5, 5]);
+    }
+
+    #[test]
+    fn runs_that_take_too_many_moves_are_left_to_a_sort() {
+        // Every odd number but the last goes between two even ones.
+        let most = Breaks::MOST as u32;
+        for (evens, joins) in [(most + 1, true), (most + 2, false)] {
+            let mut list: Vec<u32> = (0..evens).map(|at| 2 * at).collect();
+            list.extend((0..evens).map(|at| 2 * at + 1));
+            assert_eq!(join(&mut list, &[evens as usize]).0, joins);
+            assert_eq!(list.is_sorted(), joins);
+            list.sort_unstable();
+            assert!(list.into_iter().eq(0..2 * evens));
+        }
+    }
 }

@@ -1356,6 +1356,15 @@ pub(crate) fn counted_sort_bound(entries: usize) -> Result<u64> {
     Ok(pass.saturating_add(sort_bound(entries)?))
 }
 
+/// Sorts `items` and charges the comparisons that it made, once `budget` covers the most that it
+/// may make.
+pub(crate) fn sort_counted<T: Ord>(items: &mut [T], budget: &mut Budget) -> Result<()> {
+    if budget.remaining_work() < counted_sort_bound(items.len())? {
+        return Err(Error::Limit("work"));
+    }
+    budget.work(counted_sort(items))
+}
+
 /// Moves the item at `root` to its place in the heap below it, with at most two comparisons for
 /// each level.
 fn sift_through<T>(items: &mut [T], root: usize, less: &mut impl FnMut(&T, &T) -> bool) {

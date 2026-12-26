@@ -227,10 +227,15 @@ pub fn run_calls<W: Write>(
             },
             None => {
                 let rva = match exports.by_name(arg.as_bytes(), budget)? {
-                    Some(name) => match exports.by_ordinal(name.ordinal) {
-                        Some(ExportTarget::Address(rva) | ExportTarget::Invalid(rva)) => Some(rva),
-                        _ => None,
-                    },
+                    Some(name) => {
+                        budget.work(exports.ordinal_work())?;
+                        match exports.by_ordinal(name.ordinal) {
+                            Some(ExportTarget::Address(rva) | ExportTarget::Invalid(rva)) => {
+                                Some(rva)
+                            }
+                            _ => None,
+                        }
+                    }
                     None => None,
                 };
                 match rva {

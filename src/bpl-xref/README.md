@@ -1710,7 +1710,8 @@ index load and every address entry must carry a HIGHLOW relocation, and a
 damaged directory rejects every table (`JumpTableUnrelocated`). The relocation
 index is built once per session and image as session memory. Its scan spends only
 the work that the session and the parent have above the reserve of `finish`, and
-the quota that refuses it is the one of the two with less left. Every entry must
+the quota that refuses it is the one of the two with less left. Relocations out
+of order also pay for the comparisons and the moves that sort them. Every entry must
 point into executable code, and no target inside the span may start inside a
 kept instruction, at a failed decode or inside table data
 (`JumpTableTargetInvalid`).
