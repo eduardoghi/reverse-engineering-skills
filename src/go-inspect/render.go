@@ -259,6 +259,9 @@ func writeInfo(w io.Writer, path, digest string, res *inspect.Result) error {
 		for _, s := range b.Settings {
 			fmt.Fprintf(bw, "build        %s=%s\n", safe(s.Key), safe(s.Value))
 		}
+		if o.BuildInfoError != "" {
+			fmt.Fprintf(bw, "build info   incomplete (%s)\n", safe(o.BuildInfoError))
+		}
 	} else {
 		fmt.Fprintf(bw, "build info   none (%s)\n", safe(o.BuildInfoError))
 	}
@@ -326,7 +329,7 @@ var fieldSources = map[string]string{
 	"va":          "function table entry plus the text start for Go 1.18 and later, null when the text start is unknown. The addresses field says whether the text start is confirmed or inferred",
 	"rva":         "va minus file.image_base, null below the image base",
 	"file_offset": "va mapped through the loadable regions of the container, null when no file bytes back it",
-	"end":         "entry of the next function in the table, so it includes alignment padding. Null when the table gives no larger entry",
+	"end":         "next larger entry in the table, so it includes alignment padding. Null when the table gives no larger entry",
 	"size":        "end minus va",
 	"name":        "function name table, null when unreadable",
 	"package":     "inferred from the name with the rules of debug/gosym, and empty for compiler generated names",
@@ -384,9 +387,24 @@ func checkOutput(res *inspect.Result, fs *inspect.Functions) error {
 	return nil
 }
 
-func writeFuncsJSON(w io.Writer, path, digest string, res *inspect.Result, fs *inspect.Functions) error {
+// flaws counts the functions of a listing that have problems.
+type flaws struct {
+	n     int
+	first string // the problems of the first one
+}
+
+func (f *flaws) add(fn inspect.Function) {
+	if len(fn.Problems) == 0 {
+		return
+	}
+	if f.n++; f.n == 1 {
+		f.first = strings.Join(fn.Problems, ", ")
+	}
+}
+
+func writeFuncsJSON(w io.Writer, path, digest string, res *inspect.Result, fs *inspect.Functions) (bad flaws, err error) {
 	if err := checkOutput(res, fs); err != nil {
-		return err
+		return bad, err
 	}
 	bw := bufio.NewWriter(w)
 	head := funcsHead{Schema: schemaVersion, File: fileInfo(path, digest, res), TextStart: res.TextStart,
@@ -396,7 +414,7 @@ func writeFuncsJSON(w io.Writer, path, digest string, res *inspect.Result, fs *i
 	}
 	b, err := json.MarshalIndent(head, "", "  ")
 	if err != nil {
-		return err
+		return bad, err
 	}
 	bw.Write(b[:len(b)-2]) // drop the closing "\n}" to append the list
 	bw.WriteString(",\n  \"functions\": [")
@@ -408,18 +426,20 @@ func writeFuncsJSON(w io.Writer, path, digest string, res *inspect.Result, fs *i
 		var rec bytes.Buffer
 		e := json.NewEncoder(&rec)
 		e.SetEscapeHTML(false)
-		if err := e.Encode(funcRecord(fs.At(i))); err != nil {
-			return err
+		fn := fs.At(i)
+		bad.add(fn)
+		if err := e.Encode(funcRecord(fn)); err != nil {
+			return bad, err
 		}
 		bw.Write(bytes.TrimRight(rec.Bytes(), "\n"))
 	}
 	bw.WriteString("\n  ]\n}\n")
-	return bw.Flush()
+	return bad, bw.Flush()
 }
 
-func writeFuncs(w io.Writer, res *inspect.Result, fs *inspect.Functions) error {
+func writeFuncs(w io.Writer, res *inspect.Result, fs *inspect.Functions) (bad flaws, err error) {
 	if err := checkOutput(res, fs); err != nil {
-		return err
+		return bad, err
 	}
 	bw := bufio.NewWriter(w)
 	switch addressBasis(res) {
@@ -433,6 +453,7 @@ func writeFuncs(w io.Writer, res *inspect.Result, fs *inspect.Functions) error {
 	}
 	for i := 0; i < fs.Len(); i++ {
 		fn := fs.At(i)
+		bad.add(fn)
 		size := "?"
 		if fn.HasEnd {
 			size = fmt.Sprint(fn.End - fn.VA)
@@ -459,7 +480,7 @@ func writeFuncs(w io.Writer, res *inspect.Result, fs *inspect.Functions) error {
 		}
 		fmt.Fprintln(bw)
 	}
-	return bw.Flush()
+	return bad, bw.Flush()
 }
 
 // ghidraName replaces characters that Ghidra rejects in a symbol name, which in Go names are the
@@ -499,8 +520,8 @@ func rebase(va, imageBase, target, limit uint64) (uint64, bool) {
 }
 
 // writeNames writes "0xADDRESS name" lines, with addresses moved from the image base of the file to
-// target. Every address is checked before the first line is written, so the output is complete or
-// absent.
+// target. A function without a name, or with a doubtful one, is skipped. Every address is checked
+// before the first line is written, so an address that doesn't fit leaves the output empty.
 func writeNames(w io.Writer, res *inspect.Result, fs *inspect.Functions, target uint64) (written, skipped int, err error) {
 	if err := checkOutput(res, fs); err != nil {
 		return 0, 0, err
@@ -522,7 +543,7 @@ func writeNames(w io.Writer, res *inspect.Result, fs *inspect.Functions, target 
 	bw := bufio.NewWriter(w)
 	for i := 0; i < fs.Len(); i++ {
 		fn := fs.At(i)
-		if fn.Name == nil {
+		if len(fn.Name) == 0 || fn.NameDoubtful {
 			skipped++
 			continue
 		}
