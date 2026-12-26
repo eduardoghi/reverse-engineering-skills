@@ -1588,13 +1588,20 @@ one in, in a flow that is partial. `FlowMetrics` counts kept table sites (also
 with the option off), confirmed tables and recovery rounds.
 
 Rounds charge exploration as usual and charge in advance the resolution arrays,
-the recognizer scan, every re-decoded chain instruction, every table entry, the
-state comparison and every temporary vector. The other addresses that the kept
-instructions hold are in a list apart from the targets of the transfers. Its sort
-is charged in its worst case, and so is a search in it for each step of a chain.
-A flow that holds none pays for neither. The finish reserve grows with the
-tables of the state. The first round without a table site keeps the resolution
-without structures.
+one scan of the kept instructions for both families of structures, every
+re-decoded chain instruction, every table entry, the sorts of the tables in
+their worst case, the searches that check them, the comparison and the summary
+of the states and every temporary vector. While the explored set holds a table
+site, the scan fills two maps with one bit for each byte of the flow, and
+clearing 64 bits costs one unit. One map tells where the kept instructions start
+and the other which addresses are ways into them, so a step of a chain and the
+check of a target read one bit each. The maps grow with the distance between the
+blocks, so they are built only when clearing them costs at most the pass of the
+scan or the searches that would replace them. Otherwise each way in is searched
+in the instructions once and marked there, and each target is searched too. A
+resolution that keeps every instruction has nothing to remove and pays for no
+other pass. The finish reserve grows with the tables of the state. The first
+round without a table site keeps the resolution without structures.
 
 ### Exception frames
 

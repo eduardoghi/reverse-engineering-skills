@@ -683,6 +683,8 @@ fn oscillating_tables_are_left_unsettled() {
         flow.reasons()
             .contains(&UnresolvedReason::StructureUnsettled)
     );
+    // The state that comes back ends the search.
+    assert_eq!(flow.metrics.recovery_rounds, 3);
 }
 
 #[test]

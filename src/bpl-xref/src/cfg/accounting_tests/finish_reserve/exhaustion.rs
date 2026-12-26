@@ -94,6 +94,39 @@ fn a_late_overlap_never_costs_the_flow_in_finish() {
     assert!(outcomes.iter().all(|&count| count > 0), "{outcomes:?}");
 }
 
+/// The work held for `finish` pays the mark of the held addresses. At every
+/// quota, a flow whose instructions all hold one keeps its blocks, and has the
+/// reference of each instruction that it decoded.
+#[test]
+fn a_held_address_never_costs_the_flow_in_finish() {
+    warm_up();
+    let options = options(false, false);
+    let mut stopped = 0;
+    for n in [1u32, 2, 40, 700] {
+        let data = big_image(&push_inside(n));
+        let full = roomy(&data, TEXT_RVA, options);
+        assert_eq!(full.unresolved, n as usize);
+        for permille in 0..=1_000 {
+            let limits = CfgLimits {
+                flow_work: 2 * full.work * permille / 1_000,
+                ..CfgLimits::default()
+            };
+            let r = run(&data, TEXT_RVA, options, None, limits);
+            let context = format!("{n} addresses, {permille}");
+            assert_eq!(r.losses, [0; 5], "{context}: {r:?}");
+            assert!(r.coherent, "{context}: {r:?}");
+            assert_eq!(r.blocks > 0, r.probe.decoded > 0, "{context}: {r:?}");
+            // The first instruction holds none, and the `ret` neither. A flow
+            // that stops also refers to the instruction after its last one.
+            let held = r.probe.decoded.saturating_sub(1).min(n as usize);
+            let next = (1..n as usize + 2).contains(&r.probe.decoded);
+            assert_eq!(r.unresolved, held + usize::from(next), "{context}: {r:?}");
+            stopped += u32::from(next && held > 0);
+        }
+    }
+    assert!(stopped > 100, "{stopped}");
+}
+
 /// Capacity of a flow with one overlap at its start under the default
 /// limits. Up to 30,393 candidates it decodes entirely and keeps the exact
 /// result. Up to 31,300 it decodes entirely and ends in the fallback. Past

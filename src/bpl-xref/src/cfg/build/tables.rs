@@ -7,30 +7,17 @@
 //! `DataRange` to the next round.
 
 use std::hash::{Hash, Hasher};
+use std::ops::Range;
 
 use iced_x86::{Code, ConditionCode, FlowControl, Mnemonic};
 
-use super::rounds::{MAX_INSTRUCTION_BYTES, Resolution, StructureState};
+use super::rounds::{KeptAt, KeptScan, MAX_INSTRUCTION_BYTES, Resolution};
 use super::*;
 use crate::code_index::sort_bound;
 use crate::strings::budgeted_sort;
 use crate::symbols::{Relocations, TableState as RelocationState};
 use crate::x86::{CodeSize, Instruction, MemorySize, OperandKind, Register};
 use crate::{AddressRegion, Budget, ImageId, PeView, Rva};
-
-/// The ways into the kept instructions, each list sorted.
-#[derive(Default)]
-struct Incoming {
-    /// What a kept instruction, a structure or the entry reaches by a
-    /// transfer, with the targets of the jumps and calls that leave for
-    /// another function.
-    transfers: Vec<u32>,
-    /// The other addresses that the kept instructions hold, as many times as
-    /// they do. Every repetition pays its share of the sort, so a flow that
-    /// holds tens of thousands of them may lose its table to the quota.
-    held: Vec<u32>,
-    bytes: u64,
-}
 
 /// Address and index of a `jmp [index*4+disp32]` without a base register.
 #[derive(Clone, Copy, Debug)]
@@ -313,6 +300,11 @@ impl TableSet {
             .retain(|record| record.reason.is_some() || record.confirmed);
     }
 
+    /// Records and targets, one unit each to read or to compare.
+    pub(super) fn items(&self) -> u64 {
+        (self.records.len() + self.targets.len()) as u64
+    }
+
     /// Temporary bytes charged for the set.
     pub(super) fn bytes(&self) -> u64 {
         self.bytes
@@ -358,6 +350,8 @@ impl Builder<'_, '_, '_> {
         left: &TableSet,
         right: &TableSet,
     ) -> Result<TableSet, CfgStop> {
+        let searches = left.records.len() as u64 * search_work(right.records.len());
+        self.budget.charge_reserved_work(searches + left.items())?;
         let bytes = (left.records.len() * size_of::<TableRecord>() + left.targets.len() * 4) as u64;
         self.temp_reserve(bytes)?;
         let mut result = TableSet {
@@ -369,59 +363,27 @@ impl Builder<'_, '_, '_> {
         Ok(result)
     }
 
-    /// Recognizes every kept table site against the kept set.
+    /// Recognizes the kept table sites of `scan` against the kept set.
     pub(super) fn recognize_tables(
         &mut self,
         resolution: &Resolution,
-        current: &StructureState,
+        current: &TableSet,
+        scan: &KeptScan,
         decoder: &mut Decoder<'_>,
     ) -> Result<TableSet, CfgStop> {
-        let candidates = resolution.keys.len() as u64;
-        self.budget
-            .charge_reserved_work(candidates.saturating_mul(STRUCTURE_SCAN_WORK))?;
-        let site_count = (0..resolution.keys.len())
-            .filter(|&index| resolution.kept[index] && resolution.records[index].table().is_some())
-            .count();
-        let set = TableSet::default();
-        if site_count == 0 {
-            return Ok(set);
+        if scan.tables.is_empty() {
+            return Ok(TableSet::default());
         }
-        let sites_bytes = (site_count * size_of::<usize>()) as u64;
-        self.temp_reserve(sites_bytes)?;
-        let mut sites = Vec::with_capacity(site_count);
-        sites.extend((0..resolution.keys.len()).filter(|&index| {
-            resolution.kept[index] && resolution.records[index].table().is_some()
-        }));
-        let set = self.recognize_sites(resolution, current, decoder, &sites, set);
-        drop(sites);
-        self.temp_release(sites_bytes);
-        set
-    }
-
-    fn recognize_sites(
-        &mut self,
-        resolution: &Resolution,
-        current: &StructureState,
-        decoder: &mut Decoder<'_>,
-        sites: &[usize],
-        mut set: TableSet,
-    ) -> Result<TableSet, CfgStop> {
-        let incoming = self.incoming(resolution, current)?;
-        let relocations = match self.budget.take_relocations(self.image) {
-            Ok(relocations) => relocations,
-            Err(stop) => {
-                self.drop_incoming(incoming);
-                return Err(stop);
-            }
-        };
+        let mut set = TableSet::default();
+        let relocations = self.budget.take_relocations(self.image)?;
         let mut result = Ok(());
-        for &index in sites {
+        for &index in &scan.tables {
             let site = resolution.keys[index];
             let first = set.targets.len();
             let outcome = self.read_site(
                 resolution,
                 index,
-                &incoming,
+                scan,
                 &relocations,
                 decoder,
                 &mut set.targets,
@@ -449,89 +411,14 @@ impl Builder<'_, '_, '_> {
             }
         }
         self.budget.return_relocations(relocations);
-        self.drop_incoming(incoming);
         set.bytes = set.data_bytes();
         if let Err(stop) =
-            result.and_then(|()| self.check_conflicts(resolution, &current.tables, &mut set))
+            result.and_then(|()| self.check_conflicts(resolution, current, scan, &mut set))
         {
             self.drop_table_set(set);
             return Err(stop);
         }
         Ok(set)
-    }
-
-    /// The ways into the kept instructions that a bound chain must not contain.
-    /// The held addresses are the other ones that the kept instructions hold
-    /// ([`Decoded::other_entry`]), when they lie between the instructions of
-    /// the flow. Their sort is charged before it, in its worst case.
-    fn incoming(
-        &mut self,
-        resolution: &Resolution,
-        current: &StructureState,
-    ) -> Result<Incoming, CfgStop> {
-        let mut incoming = Incoming::default();
-        let filled = self.fill_incoming(resolution, current, &mut incoming);
-        self.temp_bytes = self.temp_bytes.saturating_add(incoming.bytes);
-        if let Err(stop) = filled {
-            self.drop_incoming(incoming);
-            return Err(stop);
-        }
-        incoming.transfers.sort_unstable();
-        incoming.transfers.dedup();
-        Ok(incoming)
-    }
-
-    fn fill_incoming(
-        &mut self,
-        resolution: &Resolution,
-        current: &StructureState,
-        incoming: &mut Incoming,
-    ) -> Result<(), CfgStop> {
-        let Incoming {
-            transfers,
-            held,
-            bytes,
-        } = incoming;
-        push_accounted(transfers, self.start_rva, self.budget, bytes)?;
-        let within = self.start_rva..=resolution.keys.last().copied().unwrap_or(0);
-        for index in 0..resolution.keys.len() {
-            if !resolution.kept[index] {
-                continue;
-            }
-            let record = &resolution.records[index];
-            let left_for = || record.left_for().filter(|target| within.contains(target));
-            if let Some(target) = record.followed_branch().or_else(left_for) {
-                push_accounted(transfers, target, self.budget, bytes)?;
-            } else if let Some(address) = record.other_entry().filter(|it| within.contains(it)) {
-                push_accounted(held, address, self.budget, bytes)?;
-            }
-        }
-        for target in current.targets() {
-            push_accounted(transfers, target, self.budget, bytes)?;
-        }
-        let units = sort_bound(held.len()).map_err(CfgStop::Budget)?;
-        self.budget.charge_reserved_work(units)?;
-        budgeted_sort(held, self.budget.parent_mut(), |_, _| 0, u32::cmp).map_err(CfgStop::Budget)
-    }
-
-    fn drop_incoming(&mut self, incoming: Incoming) {
-        let bytes = incoming.bytes;
-        drop(incoming);
-        self.temp_release(bytes);
-    }
-
-    /// Whether some way of `incoming` leads to the instruction at `rva`. The
-    /// search of the held addresses is charged before it.
-    fn entered(&mut self, incoming: &Incoming, rva: u32) -> Result<bool, CfgStop> {
-        if incoming.transfers.binary_search(&rva).is_ok() {
-            return Ok(true);
-        }
-        if incoming.held.is_empty() {
-            return Ok(false);
-        }
-        self.budget
-            .charge_reserved_work(search_work(incoming.held.len()))?;
-        Ok(incoming.held.binary_search(&rva).is_ok())
     }
 
     fn redecode(
@@ -561,7 +448,7 @@ impl Builder<'_, '_, '_> {
         &mut self,
         resolution: &Resolution,
         index: usize,
-        incoming: &Incoming,
+        scan: &KeptScan,
         relocations: &RelocationIndex,
         decoder: &mut Decoder<'_>,
         out: &mut Vec<u32>,
@@ -570,7 +457,7 @@ impl Builder<'_, '_, '_> {
         let Some(form) = resolution.records[index].table() else {
             return Ok(Err(UnresolvedReason::JumpTableNoBound));
         };
-        let bound = match self.bound_chain(resolution, index, form, incoming, decoder)? {
+        let bound = match self.bound_chain(resolution, index, form, scan, decoder)? {
             Ok(bound) => bound,
             Err(reason) => return Ok(Err(reason)),
         };
@@ -646,9 +533,12 @@ impl Builder<'_, '_, '_> {
             if !matches!(self.image.code_class(va), crate::CodeClass::Code) {
                 return Ok(Err(UnresolvedReason::JumpTableTargetInvalid));
             }
-            push_accounted(out, rva.0, self.budget, &mut self.temp_bytes)?;
+            // Entries in a row often share their target.
+            if out[first..].last() != Some(&rva.0) {
+                push_accounted(out, rva.0, self.budget, &mut self.temp_bytes)?;
+            }
         }
-        out[first..].sort_unstable();
+        self.sort_paid(&mut out[first..])?;
         let mut write = first;
         for read in first..out.len() {
             if write == first || out[read] != out[write - 1] {
@@ -677,6 +567,13 @@ impl Builder<'_, '_, '_> {
         }))
     }
 
+    /// Sorts `items`, with the comparisons of the worst case charged before.
+    pub(super) fn sort_paid<T: Ord>(&mut self, items: &mut [T]) -> Result<(), CfgStop> {
+        let units = sort_bound(items.len()).map_err(CfgStop::Budget)?;
+        self.budget.charge_reserved_work(units)?;
+        budgeted_sort(items, self.budget.parent_mut(), |_, _| 0, T::cmp).map_err(CfgStop::Budget)
+    }
+
     fn data_rva(&self, va: u32) -> Option<u32> {
         self.image.va_to_rva(Va(u64::from(va))).map(|rva| rva.0)
     }
@@ -689,7 +586,7 @@ impl Builder<'_, '_, '_> {
         resolution: &Resolution,
         site_index: usize,
         form: TableForm,
-        incoming: &Incoming,
+        scan: &KeptScan,
         decoder: &mut Decoder<'_>,
     ) -> Result<Result<Bound, UnresolvedReason>, CfgStop> {
         let mut needed = form.index;
@@ -714,7 +611,7 @@ impl Builder<'_, '_, '_> {
             // the chain shows bound evidence for the selector.
             let remaining = MAX_BOUND_CHAIN - step;
             let before_branch = matches!(phase, Phase::BeforeBranch);
-            if self.entered(incoming, current_rva)? {
+            if scan.is_entry(resolution, current) {
                 return self.stopped(
                     before_branch,
                     resolution,
@@ -976,10 +873,11 @@ impl Builder<'_, '_, '_> {
     /// Conflicts that need the whole state. Tables against each other,
     /// against kept instructions and against their own chain, and targets
     /// inside kept instructions, failed decodes or table data.
-    fn check_conflicts(
+    pub(super) fn check_conflicts(
         &mut self,
         resolution: &Resolution,
         current: &TableSet,
+        scan: &KeptScan,
         set: &mut TableSet,
     ) -> Result<(), CfgStop> {
         let records = set.records.len() as u64;
@@ -997,19 +895,29 @@ impl Builder<'_, '_, '_> {
             self.temp_release(bytes);
             return Err(stop);
         }
-        self.mark_conflicts(resolution, current, set);
+        let marked = self.mark_conflicts(resolution, current, scan, set);
         self.temp_release(bytes);
-        Ok(())
+        marked
     }
 
-    fn mark_conflicts(&self, resolution: &Resolution, current: &TableSet, set: &mut TableSet) {
+    /// Every sort and search is charged before it.
+    fn mark_conflicts(
+        &mut self,
+        resolution: &Resolution,
+        current: &TableSet,
+        scan: &KeptScan,
+        set: &mut TableSet,
+    ) -> Result<(), CfgStop> {
+        let key_search = search_work(resolution.keys.len());
         let mut ranges: Vec<(u32, u8, u32, usize)> = Vec::with_capacity(set.records.len() * 2);
         for (position, record) in set.records.iter().enumerate() {
             for (start, end, kind) in record.ranges().into_iter().flatten() {
                 ranges.push((start, kind as u8, end, position));
             }
         }
-        ranges.sort_unstable();
+        self.sort_paid(&mut ranges)?;
+        // One pass over the ranges, and one more to the end of each group.
+        self.budget.charge_reserved_work(2 * ranges.len() as u64)?;
         // Intersecting ranges reject both tables unless they have the same
         // base and kind, which is one shared table read with each site's
         // bound. A range meets another group when an earlier group reaches
@@ -1018,16 +926,21 @@ impl Builder<'_, '_, '_> {
         let mut earlier_end = 0u32;
         let mut group_end = 0u32;
         let mut group = None;
+        let mut next = 0;
         for index in 0..ranges.len() {
             let (start, kind, end, position) = ranges[index];
             if group != Some((start, kind)) {
                 earlier_end = earlier_end.max(group_end);
                 group = Some((start, kind));
                 group_end = 0;
+                while ranges
+                    .get(next)
+                    .is_some_and(|&(other, other_kind, _, _)| (other, other_kind) == (start, kind))
+                {
+                    next += 1;
+                }
             }
             group_end = group_end.max(end);
-            let next = ranges
-                .partition_point(|&(other, other_kind, _, _)| (other, other_kind) <= (start, kind));
             if earlier_end > start
                 || ranges
                     .get(next)
@@ -1044,6 +957,8 @@ impl Builder<'_, '_, '_> {
                 record.reject(UnresolvedReason::JumpTableOverlap);
                 continue;
             }
+            self.budget
+                .charge_reserved_work(key_search + search_work(current.records.len()))?;
             let site_end = resolution
                 .keys
                 .binary_search(&record.site)
@@ -1063,14 +978,16 @@ impl Builder<'_, '_, '_> {
                     && previous.index_rva == record.index_rva
                     && previous.entries == record.entries
             });
-            let conflict = record
-                .ranges()
-                .into_iter()
-                .flatten()
-                .any(|(start, end, _)| {
-                    let own = record.chain_rva < end && start < site_end;
-                    own || (persisted && intersects_kept(resolution, start, end))
-                });
+            let mut conflict = false;
+            for (start, end, _) in record.ranges().into_iter().flatten() {
+                conflict |= record.chain_rva < end && start < site_end;
+                if persisted && !conflict {
+                    self.budget.charge_reserved_work(2 * key_search)?;
+                    let near = near_range(resolution, start, end);
+                    self.budget.charge_reserved_work(near.len() as u64)?;
+                    conflict = any_kept_past(resolution, near, start);
+                }
+            }
             if conflict {
                 record.reject(UnresolvedReason::JumpTableOverlap);
             }
@@ -1086,10 +1003,12 @@ impl Builder<'_, '_, '_> {
                 (start, reach_end)
             })
             .collect();
-        let in_data = |target: u32| {
-            let below = prefix.partition_point(|&(start, _)| start <= target);
-            below > 0 && prefix[below - 1].1 > target
+        // Whether the data that starts up to `last` reaches past `first`.
+        let in_data = |first: u32, last: u32| {
+            let below = prefix.partition_point(|&(start, _)| start <= last);
+            below > 0 && prefix[below - 1].1 > first
         };
+        let range_search = search_work(prefix.len());
         let mut verdicts = Vec::with_capacity(set.records.len());
         for record in &set.records {
             if record.reason.is_some() {
@@ -1098,21 +1017,33 @@ impl Builder<'_, '_, '_> {
             }
             let mut all_kept = true;
             let mut invalid = false;
-            for &target in set.targets(record) {
+            // Targets are sorted, so most tables have none near the data.
+            let targets = set.targets(record);
+            self.budget.charge_reserved_work(range_search)?;
+            let near_data = targets
+                .first()
+                .zip(targets.last())
+                .is_some_and(|(&first, &last)| in_data(first, last));
+            for &target in targets {
                 if target < self.start_rva || target >= self.end_rva {
                     continue;
                 }
-                let inside = resolution
-                    .covering(target)
-                    .is_some_and(|index| resolution.keys[index] != target);
-                if in_data(target) || inside || self.failed.contains_key(&target) {
+                if near_data {
+                    self.budget.charge_reserved_work(range_search)?;
+                }
+                // The bytes of a kept instruction decode.
+                let at = self.kept_at(resolution, scan, target)?;
+                let kept = at == KeptAt::Start;
+                let misplaced = !kept && {
+                    self.budget
+                        .charge_reserved_work(search_work(self.failed.len()))?;
+                    at == KeptAt::Inside || self.failed.contains_key(&target)
+                };
+                if (near_data && in_data(target, target)) || misplaced {
                     invalid = true;
                     break;
                 }
-                all_kept &= resolution
-                    .keys
-                    .binary_search(&target)
-                    .is_ok_and(|index| resolution.kept[index]);
+                all_kept &= kept;
             }
             if invalid {
                 verdicts.push((Some(UnresolvedReason::JumpTableTargetInvalid), false));
@@ -1127,6 +1058,7 @@ impl Builder<'_, '_, '_> {
                 record.confirmed = confirmed;
             }
         }
+        Ok(())
     }
 }
 
@@ -1152,16 +1084,24 @@ fn table_bytes<'a>(
         .ok_or(UnresolvedReason::JumpTableTruncated)
 }
 
-pub(super) fn intersects_kept(resolution: &Resolution, start: u32, end: u32) -> bool {
-    let first = resolution
-        .keys
+/// Candidates that may hold bytes of `[start, end)`.
+fn near_range(resolution: &Resolution, start: u32, end: u32) -> Range<usize> {
+    let keys = &resolution.keys;
+    let first = keys
         .partition_point(|&key| key < start.saturating_sub(MAX_INSTRUCTION_BYTES))
         .saturating_sub(1);
-    (first..resolution.keys.len())
-        .take_while(|&index| resolution.keys[index] < end)
-        .any(|index| {
-            resolution.kept[index] && resolution.records[index].end(resolution.keys[index]) > start
-        })
+    first..keys.partition_point(|&key| key < end).max(first)
+}
+
+/// Whether a kept instruction of `candidates` ends past `start`.
+fn any_kept_past(resolution: &Resolution, mut candidates: Range<usize>, start: u32) -> bool {
+    candidates.any(|index| {
+        resolution.kept[index] && resolution.records[index].end(resolution.keys[index]) > start
+    })
+}
+
+pub(super) fn intersects_kept(resolution: &Resolution, start: u32, end: u32) -> bool {
+    any_kept_past(resolution, near_range(resolution, start, end), start)
 }
 
 /// Whether `instruction` may change the selector. While the selector is the
@@ -1712,6 +1652,7 @@ pub(crate) fn run_table(
         meets((rva, rva + 1), table_range)
             || index_range.is_some_and(|range| meets((rva, rva + 1), range))
     };
+    let run_start = run.first().and_then(|first| rva_of(first.address.0));
     let inside_run = |rva: u32| {
         run.iter().any(|instruction| {
             rva_of(instruction.address.0)
@@ -1729,9 +1670,14 @@ pub(crate) fn run_table(
         let Some(rva) = image.va_to_rva(va) else {
             return Ok(Err(UnresolvedReason::JumpTableTargetInvalid));
         };
+        // Only an address between the instructions of the run may be inside one.
+        let near = run_start.is_none_or(|start| start <= rva.0) && rva.0 < site_end;
+        if near {
+            budget.work(run.len() as u64)?;
+        }
         if !matches!(image.code_class(va), crate::CodeClass::Code)
             || in_tables(rva.0)
-            || inside_run(rva.0)
+            || (near && inside_run(rva.0))
         {
             return Ok(Err(UnresolvedReason::JumpTableTargetInvalid));
         }

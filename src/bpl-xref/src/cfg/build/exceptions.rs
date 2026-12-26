@@ -9,7 +9,7 @@
 
 use std::hash::{Hash, Hasher};
 
-use super::rounds::{Resolution, StructureState};
+use super::rounds::{KeptScan, Resolution, StructureState};
 use super::rtl::{self, Evidence, Mark, Routine};
 use super::tables::{RelocationIndex, intersects_kept};
 use super::*;
@@ -229,6 +229,11 @@ impl FrameSet {
         }
     }
 
+    /// Records, targets and `on` entries, one unit each to read or to compare.
+    pub(super) fn items(&self) -> u64 {
+        (self.records.len() + self.targets.len() + self.entries.len()) as u64
+    }
+
     /// Temporary bytes charged for the set.
     pub(super) fn bytes(&self) -> u64 {
         self.bytes
@@ -331,61 +336,17 @@ impl<'a> Builder<'a, '_, '_> {
         .then_some(form)
     }
 
-    /// Recognizes every kept frame opening against the kept set.
+    /// Recognizes every kept frame opening of `scan` against the kept set.
     pub(super) fn recognize_frames(
         &mut self,
         resolution: &Resolution,
         current: &FrameSet,
+        scan: &KeptScan,
     ) -> Result<FrameSet, CfgStop> {
-        let candidates = resolution.keys.len() as u64;
-        self.budget
-            .charge_reserved_work(candidates.saturating_mul(STRUCTURE_SCAN_WORK))?;
-        let site_count = (0..resolution.keys.len())
-            .filter(|&index| {
-                resolution.kept[index] && resolution.records[index].mark == Mark::FrameOpen
-            })
-            .count();
-        if site_count == 0 {
+        if scan.frames.is_empty() {
             return Ok(FrameSet::default());
         }
-        // Sites, and `(target, site)` of every kept direct jump, which a
-        // finally body may be entered from after its `push CONT`.
-        let jump_count = (0..resolution.keys.len())
-            .filter(|&index| {
-                resolution.kept[index]
-                    && resolution.records[index].flow == FlowControl::UnconditionalBranch
-                    && resolution.records[index].followed_branch().is_some()
-            })
-            .count();
-        let bytes = (site_count * size_of::<usize>() + jump_count * size_of::<(u32, u32)>()) as u64;
-        self.temp_reserve(bytes)?;
-        if let Err(stop) = self
-            .budget
-            .charge_reserved_work(candidates.saturating_mul(STRUCTURE_SCAN_WORK))
-        {
-            self.temp_release(bytes);
-            return Err(stop);
-        }
-        let mut sites = Vec::with_capacity(site_count);
-        sites.extend((0..resolution.keys.len()).filter(|&index| {
-            resolution.kept[index] && resolution.records[index].mark == Mark::FrameOpen
-        }));
-        let mut jumps = Vec::with_capacity(jump_count);
-        jumps.extend((0..resolution.keys.len()).filter_map(|index| {
-            let record = resolution.records[index];
-            (resolution.kept[index] && record.flow == FlowControl::UnconditionalBranch)
-                .then(|| {
-                    record
-                        .followed_branch()
-                        .map(|target| (target, resolution.keys[index]))
-                })
-                .flatten()
-        }));
-        jumps.sort_unstable();
-        let set = self.recognize_frame_sites(resolution, current, &sites, &jumps);
-        drop((sites, jumps));
-        self.temp_release(bytes);
-        set
+        self.recognize_frame_sites(resolution, current, &scan.frames, &scan.jumps)
     }
 
     fn recognize_frame_sites(
@@ -579,6 +540,8 @@ impl<'a> Builder<'a, '_, '_> {
         left: &FrameSet,
         right: &FrameSet,
     ) -> Result<FrameSet, CfgStop> {
+        let searches = left.records.len() as u64 * search_work(right.records.len());
+        self.budget.charge_reserved_work(searches + left.items())?;
         let bytes = (left.records.len() * size_of::<FrameRecord>()
             + left.targets.len() * 4
             + left.entries.len() * 8) as u64;

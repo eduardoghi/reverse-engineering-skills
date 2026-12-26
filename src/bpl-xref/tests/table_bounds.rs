@@ -749,6 +749,28 @@ fn a_transfer_to_another_function_inside_the_chain_leaves_no_bound() {
 }
 
 #[test]
+fn a_target_of_another_table_is_a_way_into_the_chain() {
+    const OTHER: u32 = 0x1380;
+    let bounded_by = |entry: u32| {
+        let (mut pe, site) = chain_beside(|code, _| {
+            // cmp ecx, 1; ja END; jmp [ecx*4 + OTHER]
+            code.raw("83f901").short(JA, END).raw("ff248d");
+            code.bytes(&(va(OTHER).0 as u32).to_le_bytes());
+        });
+        for (at, target) in [(OTHER, entry), (OTHER + 4, BODIES)] {
+            pe.code(at, &(va(target).0 as u32).to_le_bytes());
+        }
+        let data = pe.build();
+        (values(&data, START + 9), values(&data, site))
+    };
+    let jump = START + 0x17;
+    // The comparison, the branch after it and the jump.
+    assert_eq!(bounded_by(jump - 5), (Some(2), Some(3)));
+    assert_eq!(bounded_by(jump - 2), (Some(2), None));
+    assert_eq!(bounded_by(jump), (Some(2), None));
+}
+
+#[test]
 fn an_address_that_the_flow_holds_is_a_way_into_the_chain() {
     let open = Some(Cause::Flow(Weakness::OpenPath {
         edge: Some(UnresolvedReason::JumpTableAmbiguousBound),
@@ -1041,13 +1063,15 @@ fn looking_for_what_a_flow_does_not_follow_pays_a_search_of_the_calls_for_each_r
         case_maps(&mut analysis, &[va(site)]).unwrap();
         work(&analysis) - 2 * claims
     };
-    // The bits of the number of calls and one more, for each call.
+    // The bits of the number of calls and one more, for each call. The map
+    // itself reads every reference of its flow once.
     for (calls, search) in [(1, 2), (4, 4), (16, 6)] {
         let ret = [0xc3];
         let searches = paid(calls, &ret) - paid(0, &ret);
-        assert_eq!(searches, calls as u64 * search, "{calls}");
+        assert_eq!(searches, calls as u64 * (search + 1), "{calls}");
         // A weak flow is not asked.
         let inside = far(0xea, START + 1);
-        assert_eq!(paid(calls, &inside), paid(0, &inside), "{calls}");
+        let read = paid(calls, &inside) - paid(0, &inside);
+        assert_eq!(read, calls as u64, "{calls}");
     }
 }

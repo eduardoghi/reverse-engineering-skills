@@ -67,12 +67,13 @@ use std::io::{self, Write};
 use crate::analysis::{Analysis, AnalysisError, Flows};
 use crate::cfg::{
     CfgBudget, CfgError, CfgResource, Flow, FlowFailure, FlowStatus, JumpTable, OverlapResolution,
-    PartialReason, RedecodeKind, RunBound, Unfollowed, UnresolvedReason, Visit, WorkKind,
-    run_bound, run_table, table_form,
+    PartialReason, RedecodeKind, RunBound, Unfollowed, UnresolvedEdge, UnresolvedReason, Visit,
+    WorkKind, run_bound, run_table, search_work, table_form,
 };
 use crate::claim::{AddressClaim, Gap, OwnerClaim, SiteClaim, SiteDoubt, Weakness, budget_cause};
+use crate::code_index::sort_bound;
 use crate::locate::{Coverage, Exhaustion, Place, Symbol};
-use crate::strings::safe_bytes;
+use crate::strings::{budgeted_sort, safe_bytes};
 use crate::x86::{Instruction, Mnemonic, OperandKind, Register, format_instruction};
 use crate::{Error, ImportTarget, PeView, Rva, Va};
 
@@ -81,6 +82,8 @@ use crate::{Error, ImportTarget, PeView, Rva, Va};
 pub const WINDOW: u32 = 0x40;
 /// Reading one value of a map, its index byte and its table entry.
 const SLOT_WORK: u64 = 4;
+/// Reading one instruction of an unanchored run, in each pass over the run.
+const RUN_STEP_WORK: u64 = 1;
 /// Mnemonics whose step on the selector the listing shows, with the
 /// operand forms of the Python reference.
 const STEPS: [Mnemonic; 5] = [
@@ -687,13 +690,14 @@ fn flow_map(
     };
     let index_table = (table.index_table_rva != 0).then(|| va(table.index_table_rva));
     let mut slots = read_slots(image, cfg, va(table.table_rva), index_table, table.bound)?;
-    for slot in &mut slots {
-        let target = (slot.target.0 - base) as u32;
-        slot.outside_span = flow.unresolved.iter().any(|edge| {
-            edge.site_rva == table.site_rva
-                && edge.reason == UnresolvedReason::OutsideSpan
-                && edge.target() == Some(target)
-        });
+    let outside = targets_outside(flow, cfg, table.site_rva)?;
+    if !outside.is_empty() {
+        let searches = (slots.len() as u64).saturating_mul(search_work(outside.len()));
+        cfg.charge_work(searches, WorkKind::Query)?;
+        for slot in &mut slots {
+            let target = (slot.target.0 - base) as u32;
+            slot.outside_span = outside.binary_search(&target).is_ok();
+        }
     }
     Ok(CaseMap {
         site,
@@ -709,6 +713,33 @@ fn flow_map(
         evidence,
         unfollowed: None,
     })
+}
+
+/// Targets of the table at `site` that lie outside the span of `flow`, sorted.
+/// The passes over the references of the flow and the sort are charged before.
+fn targets_outside(flow: &Flow, cfg: &mut CfgBudget<'_>, site: u32) -> Result<Vec<u32>, CfgError> {
+    cfg.charge_work(flow.unresolved.len() as u64, WorkKind::Query)?;
+    let of_site = || {
+        flow.unresolved
+            .iter()
+            .filter(|edge| edge.site_rva == site && edge.reason == UnresolvedReason::OutsideSpan)
+            .filter_map(UnresolvedEdge::target)
+    };
+    let mut targets = Vec::new();
+    let count = of_site().count();
+    if count == 0 {
+        return Ok(targets);
+    }
+    let units = sort_bound(count).map_err(|error| parent_error(&error))?;
+    let work = units.saturating_add(flow.unresolved.len() as u64);
+    cfg.charge_work(work, WorkKind::Query)?;
+    cfg.parent_mut()
+        .allocate(&mut targets, count)
+        .map_err(|error| parent_error(&error))?;
+    targets.extend(of_site());
+    budgeted_sort(&mut targets, cfg.parent_mut(), |_, _| 0, u32::cmp)
+        .map_err(|error| parent_error(&error))?;
+    Ok(targets)
 }
 
 /// The value, entry and target of every selector value `0..bound`, read from
@@ -993,10 +1024,13 @@ fn unanchored(
         let agrees = match &run.bound {
             Ok(_) => key(run) == key(found),
             Err(UnresolvedReason::JumpTableNoBound) => true,
-            Err(_) => !run
-                .instructions
-                .iter()
-                .any(|instruction| instruction.address == chain),
+            Err(_) => {
+                let steps = (run.instructions.len() as u64).saturating_mul(RUN_STEP_WORK);
+                cfg.charge_work(steps, WorkKind::Query)?;
+                !run.instructions
+                    .iter()
+                    .any(|instruction| instruction.address == chain)
+            }
         };
         if !agrees {
             return Ok(Unanchored::Unsettled);
@@ -1087,6 +1121,7 @@ fn decode_runs(
         let mut instructions: Vec<Instruction> = Vec::new();
         let mut at = start;
         let ends_at_site = loop {
+            cfg.charge_work(RUN_STEP_WORK, WorkKind::Query)?;
             let distance = (site.0 - at) as usize;
             if decoded[distance].is_none() {
                 decoded[distance] = Some(cfg.decode_one(image, Va(at), RedecodeKind::Semantic)?);
@@ -1110,6 +1145,9 @@ fn decode_runs(
             }
         };
         if ends_at_site {
+            // The walk back from the jump reads each instruction once.
+            let steps = (instructions.len() as u64).saturating_mul(RUN_STEP_WORK);
+            cfg.charge_work(steps, WorkKind::Query)?;
             let bound = run_bound(&instructions);
             if runs.len() == runs.capacity() {
                 let next = (runs.capacity() * 2).max(8);
