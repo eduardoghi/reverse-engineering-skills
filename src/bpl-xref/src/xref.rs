@@ -1,3 +1,6 @@
+use std::cmp::Ordering;
+
+use crate::cfg::search_work;
 use crate::strings::{for_each_section_bytes, in_code};
 use crate::symbols::{Relocations, TableState, TableStatus};
 use crate::{Budget, Error, PeView, Result, Va};
@@ -70,10 +73,13 @@ impl ReferenceIndex {
         let mut refs = Vec::new();
         match self.source {
             ReferenceSource::Relocation => {
-                let lookup = u64::from((self.entries.len().max(1) as u64).ilog2() + 1);
+                let lookup = search_work(self.entries.len());
                 for &target in targets {
                     budget.work(lookup)?;
-                    let start = self.entries.partition_point(|&(key, _)| key < target);
+                    let start = self.entries.partition_point(|&(key, _)| {
+                        crate::look();
+                        key < target
+                    });
                     for &(_, site) in self.entries[start..]
                         .iter()
                         .take_while(|&&(key, _)| key == target)
@@ -84,12 +90,12 @@ impl ReferenceIndex {
             }
             ReferenceSource::CodeScan => {
                 self.prepare_targets(image, targets, budget)?;
-                let lookup = u64::from((self.cache.len().max(1) as u64).ilog2() + 1);
+                let lookup = search_work(self.cache.len());
                 for &target in targets {
                     budget.work(lookup)?;
                     let index = self
                         .cache
-                        .binary_search_by_key(&target, |&(key, _)| key)
+                        .binary_search_by_key(&target, looked_at)
                         .expect("prepared target");
                     for &site in &self.cache[index].1 {
                         budget.push(&mut refs, (site, target))?;
@@ -106,7 +112,7 @@ impl ReferenceIndex {
 
     /// Whether a relocated dword has the address `target`.
     pub(crate) fn is_relocated(&self, target: Va, budget: &mut Budget) -> Result<bool> {
-        budget.work(crate::cfg::search_work(self.entries.len()))?;
+        budget.work(search_work(self.entries.len()))?;
         let first = self.entries.partition_point(|&(value, _)| value < target);
         Ok(self
             .entries
@@ -125,7 +131,7 @@ impl ReferenceIndex {
         if self.source != ReferenceSource::Relocation {
             return Err(Error::Malformed("addresses without relocations"));
         }
-        budget.work(2 * crate::cfg::search_work(self.entries.len()))?;
+        budget.work(2 * search_work(self.entries.len()))?;
         let first = self.entries.partition_point(|&(value, _)| value < from);
         let last = self.entries.partition_point(|&(value, _)| value < to);
         let found = &self.entries[first..last.max(first)];
@@ -142,15 +148,11 @@ impl ReferenceIndex {
         if self.source == ReferenceSource::Relocation {
             return Ok(());
         }
-        let cache_lookup = u64::from((self.cache.len().max(1) as u64).ilog2() + 1);
+        let cache_lookup = search_work(self.cache.len());
         let mut missing = Vec::new();
         for &target in targets {
             budget.work(cache_lookup)?;
-            if self
-                .cache
-                .binary_search_by_key(&target, |&(key, _)| key)
-                .is_err()
-            {
+            if self.cache.binary_search_by_key(&target, looked_at).is_err() {
                 budget.push(&mut missing, target)?;
             }
         }
@@ -168,14 +170,14 @@ impl ReferenceIndex {
             if bytes.len() < 4 {
                 return Ok(());
             }
-            let lookup = u64::from((missing.len().max(1) as u64).ilog2() + 1);
+            let lookup = u64::from(missing.len().max(1).ilog2() + 1);
             budget.work((bytes.len() as u64).saturating_mul(lookup))?;
             for offset in 0..=bytes.len() - 4 {
                 let raw = &bytes[offset..offset + 4];
                 let value = Va(u64::from(u32::from_le_bytes([
                     raw[0], raw[1], raw[2], raw[3],
                 ])));
-                if let Ok(position) = missing.binary_search(&value) {
+                if let Some(position) = place_of(&missing, value) {
                     budget.push(&mut prepared[position].1, Va(va.0 + offset as u64))?;
                 }
             }
@@ -225,4 +227,27 @@ impl ReferenceIndex {
         }
         Ok(result)
     }
+}
+
+/// The place of `value` in `targets`, in ascending order. It looks at no more
+/// than `⌊log2 n⌋ + 1` of them, one less than the search of the standard library
+/// for most lengths, which counts here for each byte of the code.
+fn place_of(targets: &[Va], value: Va) -> Option<usize> {
+    let (mut low, mut high) = (0, targets.len());
+    while low < high {
+        let middle = low + (high - low) / 2;
+        crate::look();
+        match value.cmp(&targets[middle]) {
+            Ordering::Less => high = middle,
+            Ordering::Greater => low = middle + 1,
+            Ordering::Equal => return Some(middle),
+        }
+    }
+    None
+}
+
+/// The target of an entry of the cache that a search looks at.
+fn looked_at(entry: &(Va, Vec<Va>)) -> Va {
+    crate::look();
+    entry.0
 }

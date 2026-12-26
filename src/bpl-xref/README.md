@@ -122,7 +122,8 @@ while stdout stays identical for valid files.
 `str` and `flags` share a compact inverse reference index. With a relocation table,
 one pass over the HIGHLOW slots stores `(target, site)` pairs sorted by target, so each
 query is a binary search instead of another full scan. Without a relocation table the
-fallback scans code once for the requested targets and caches the result. Complete,
+fallback scans code once for the requested targets and caches the result, and `str`
+requests the targets of all its needles together. Complete,
 partial, invalid and absent relocation states remain distinct. A partial table only
 indexes validated slots, and an invalid table does not fall back to code scanning.
 

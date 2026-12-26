@@ -7,6 +7,10 @@ use memchr::{memchr_iter, memmem};
 
 mod describe;
 #[cfg(test)]
+#[allow(clippy::duplicate_mod)]
+#[path = "../tests/support/locate_images.rs"]
+mod locate_images;
+#[cfg(test)]
 #[path = "../tests/support/string_table.rs"]
 mod string_table;
 
@@ -269,9 +273,16 @@ struct RawMatch {
 
 struct ResourcePlan<'a> {
     needle: &'a str,
-    needle_repr: &'a str,
+    needle_repr: String,
     matches: Vec<&'a crate::strings::ResourceText>,
     wanted: Vec<Va>,
+}
+
+/// What one needle matched.
+struct Matches<'a> {
+    raw: Vec<RawMatch>,
+    holders: Vec<&'a CatalogLiteral>,
+    resources: ResourcePlan<'a>,
 }
 
 pub fn run_str<W: Write>(
@@ -331,7 +342,10 @@ fn plan_str(
     needles: &[String],
     budget: &mut Budget,
 ) -> Result<bool> {
-    let mut any_match = false;
+    // The references of every needle are searched together, so an image
+    // without relocations is read once.
+    let mut targets = Vec::new();
+    let mut found = Vec::new();
     let tables = Coverage::build(catalog.string_ranges.iter().copied(), budget)?;
     for needle in needles {
         let needle_repr = repr_with_budget(needle, budget)?;
@@ -376,8 +390,6 @@ fn plan_str(
             }
         }
         let (resource_matches, wanted) = resource_plan(catalog, needle, budget)?;
-        any_match |= !raw_matches.is_empty() || !holders.is_empty() || !resource_matches.is_empty();
-        let mut targets = Vec::new();
         for raw in &raw_matches {
             budget.push(&mut targets, raw.va)?;
             if raw.kind == Some("ShortString")
@@ -392,12 +404,31 @@ fn plan_str(
         for &record in &wanted {
             budget.push(&mut targets, record)?;
         }
-        budget.sort(targets.len())?;
-        targets.sort_unstable();
-        targets.dedup();
-        index.prepare_targets(image, &targets, budget)?;
+        let resources = ResourcePlan {
+            needle,
+            needle_repr,
+            matches: resource_matches,
+            wanted,
+        };
+        let matches = Matches {
+            raw: raw_matches,
+            holders,
+            resources,
+        };
+        budget.push(&mut found, matches)?;
+    }
+    index.prepare_targets(image, &targets, budget)?;
 
-        for raw in raw_matches {
+    let mut any_match = false;
+    for matches in found {
+        let Matches {
+            raw,
+            holders,
+            resources,
+        } = matches;
+        any_match |= !raw.is_empty() || !holders.is_empty() || !resources.matches.is_empty();
+        let needle_repr = &resources.needle_repr;
+        for raw in raw {
             let label = match raw.kind {
                 Some(kind) => budgeted_format(budget, 40, || format!(", {kind}"))?,
                 None => String::new(),
@@ -458,12 +489,6 @@ fn plan_str(
                 plan.references(budget, references(image, refs.iter().copied()))?;
             }
         }
-        let resources = ResourcePlan {
-            needle,
-            needle_repr: &needle_repr,
-            matches: resource_matches,
-            wanted,
-        };
         plan_resstrings(plan, image, catalog, index, resources, budget)?;
     }
     Ok(any_match)
@@ -1756,6 +1781,9 @@ fn budgeted_safe_text(text: &str, budget: &mut Budget) -> Result<String> {
 
 #[cfg(test)]
 mod tests {
+    use std::slice;
+
+    use super::locate_images::{Pe, TEXT_RVA};
     use super::*;
     use crate::Limits;
     use crate::hash_bytes::table_bytes;
@@ -1996,7 +2024,7 @@ mod tests {
         assert_eq!(groups.len(), usize::from(referenced));
         let resources = ResourcePlan {
             needle: "Q",
-            needle_repr: "'Q'",
+            needle_repr: "'Q'".to_owned(),
             matches: vec![&text],
             wanted,
         };
@@ -2012,6 +2040,55 @@ mod tests {
         )
         .unwrap();
         budget.used().work - apart.used().work
+    }
+
+    /// Without relocations the code is read once for every needle, and what is
+    /// said of each is the same as when it is asked alone.
+    #[test]
+    fn the_needles_of_a_query_share_the_scan_of_the_code() {
+        const POINTERS: u32 = TEXT_RVA + 0x1000;
+        let needles: Vec<String> = (0..100).map(|at| format!("needle{at:02}")).collect();
+        let mut pe = Pe::new();
+        for (at, needle) in (0..).zip(&needles) {
+            let text = TEXT_RVA + 16 * at;
+            pe.code(text, &[8]);
+            pe.code(text + 1, format!("{needle}\0").as_bytes());
+            let pointer = (locate_images::BASE as u32 + text + 1).to_le_bytes();
+            pe.code(POINTERS + 8 * at, &pointer);
+        }
+        let data = pe.build();
+        let run = |needles: &[String]| {
+            let mut parsing = Budget::default();
+            let image = PeView::parse(&data, &mut parsing).unwrap();
+            let mut budget = Budget::default();
+            let mut analysis = Analysis::new(&image, &mut budget);
+            analysis.literals_and_references().unwrap();
+            let mut out = Vec::new();
+            let before = analysis.budget().used().work;
+            crate::LOOKED.set(0);
+            run_str(&mut out, &mut analysis, needles).unwrap();
+            let paid = analysis.budget().used().work - before;
+            assert!(crate::LOOKED.get() <= paid);
+            (String::from_utf8(out).unwrap(), crate::LOOKED.get())
+        };
+        let alone: Vec<_> = needles
+            .iter()
+            .map(|needle| run(slice::from_ref(needle)))
+            .collect();
+        for count in [1, 10, 100] {
+            let (text, looked) = run(&needles[..count]);
+            let apart: String = alone[..count]
+                .iter()
+                .map(|(text, _)| text.as_str())
+                .collect();
+            assert_eq!(text, apart);
+            // Two targets for each needle, its text and the length before it.
+            let scan = locate_images::TEXT_RAW as u64 * search_work(2 * count);
+            assert!(
+                looked > 0 && looked <= scan + 100 * count as u64,
+                "{count} {looked}"
+            );
+        }
     }
 
     #[test]
