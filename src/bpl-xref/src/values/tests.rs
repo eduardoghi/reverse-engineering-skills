@@ -2,10 +2,11 @@
 //! analysis against counts made apart, and two images with the same RVAs in
 //! one flow cache and one session. Names are synthetic.
 
+use super::definition::{TraceBuffers, trace_function};
 use super::*;
 use crate::abi::read_work;
 use crate::cfg::CfgLimits;
-use crate::dataflow::{EAX, EBX, ECX, ESP, Gpr};
+use crate::dataflow::{EAX, EBX, ECX, ESP, Gpr, Origin};
 use crate::x86::decode_bytes;
 use crate::{Budget, ClassIndex, CodeIndex, ExportTable, ImportTable, PeView};
 
@@ -1479,4 +1480,73 @@ fn a_larger_limit_never_takes_an_answer_back() {
             assert_eq!(last, full, "{quota}");
         }
     }
+}
+
+/// The entries that the loads of the frame read are paid for before they are kept, however many
+/// blocks have one.
+#[test]
+fn the_loads_of_the_frame_of_many_blocks_are_paid_for() {
+    const PLAIN: u32 = 0x1100;
+    const FRAME: u32 = 0x1e00;
+    const LINKS: usize = 20;
+    const LOADS: usize = 40;
+    const ENTER: [u8; 4] = [0x55, 0x89, 0xe5, 0x51];
+    // `test edx, edx; je NEXT; the loads; NEXT: mov eax, [eax]`
+    const LINK: usize = 6 + 3 * LOADS;
+    let mut pe = Pe::new();
+    // mov eax, [ebx]; nop, or mov eax, [ebp-4], which holds the ECX of the entry
+    for (function, name, load) in [
+        (PLAIN, "@Unit@Plain$qqrv", [0x8b, 0x03, 0x90]),
+        (FRAME, "@Unit@Frame$qqrv", [0x8b, 0x45, 0xfc]),
+    ] {
+        pe.export(name, function);
+        let test = [0x85, 0xd2, 0x74, 3 * LOADS as u8];
+        let link = [&test[..], &load.repeat(LOADS), &[0x8b, 0]].concat();
+        // The ceilings grow with the instructions, and these add nothing else.
+        let code = [&ENTER[..], &link.repeat(LINKS), &[0x90; 400], &[0xc9, 0xc3]].concat();
+        pe.code(function, &code);
+    }
+    let data = pe.build();
+    let mut parent = Budget::default();
+    let indexed = indexed(&data, &mut parent);
+    let mut cache = FlowCache::new();
+    let mut cfg = CfgBudget::new(&mut parent, large());
+    let mut session = ValueSession::new();
+    let mut held = |function, buffers: &mut TraceBuffers| {
+        let end = function + (ENTER.len() + LINK * LINKS) as u32;
+        let query = DefinitionQuery {
+            function: va(function),
+            point: Point::Before(va(end)),
+            reg: EAX,
+        };
+        let before = cfg.parent_mut().used().memory_bytes;
+        let list = trace_function(
+            &mut session,
+            &tables(&indexed),
+            &mut cache,
+            &mut cfg,
+            &[query],
+            &mut |_, _| Ok(false),
+            buffers,
+        );
+        assert!(matches!(list, Ok(Ok(()))), "{list:?}");
+        let paid = cfg.parent_mut().used().memory_bytes - before;
+        let origins = buffers.trace.origins().iter();
+        let held = origins.filter(|(_, origin)| matches!(origin, Origin::Held { .. }));
+        (held.count(), paid)
+    };
+    // The first list pays for the flow, its solution and the most that the session has at once.
+    assert_eq!(held(FRAME, &mut TraceBuffers::new()).0, LINKS);
+    // Then lists as long, without loads of the frame, leave only their buffer to grow. They are
+    // two because one list and the next one exchange buffers.
+    let mut buffers = TraceBuffers::new();
+    for _ in 0..2 {
+        assert_eq!(held(PLAIN, &mut buffers).0, 0);
+    }
+    let (found, paid) = held(FRAME, &mut buffers);
+    assert_eq!(found, LINKS);
+    // Each one has the instruction, the register and two sets of hypotheses.
+    let least =
+        LINKS * LOADS * (size_of::<u32>() + size_of::<Gpr>() + 2 * size_of::<HypothesisSet>());
+    assert!(paid >= least as u64, "{paid} {least}");
 }

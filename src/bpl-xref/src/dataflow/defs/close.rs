@@ -385,10 +385,13 @@ impl Read<'_> {
         if !entry.reached() {
             return Ok(());
         }
-        meter
-            .budget
-            .parent_mut()
-            .allocate(&mut closing.framed, loads)?;
+        // The loads of this block join those of the ones before it.
+        let needed = closing.framed.len() + loads;
+        let held = closing.framed.capacity();
+        if needed > held {
+            let budget = meter.budget.parent_mut();
+            budget.allocate(&mut closing.framed, needed.max(2 * held))?;
+        }
         meter.charge(steps as u64 * STEP_WORK)?;
         let bytes = (self.solution.keys.len() * size_of::<(u8, Value)>()) as u64;
         meter
